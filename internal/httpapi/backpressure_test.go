@@ -44,7 +44,7 @@ func TestHTTPCommitBackpressureReturns429(t *testing.T) {
 }
 
 func TestHTTPCommitReusesWriteBackpressureCheck(t *testing.T) {
-	objects := &countTaskListStore{ObjectStore: storage.NewMemoryStore()}
+	objects := &countBackpressureStore{ObjectStore: storage.NewMemoryStore()}
 	store := storage.NewTenantStore(objects, "test")
 	store.Backpressure = storage.NewWritePressure(storage.BackpressureConfig{})
 	handler := (&Server{
@@ -57,8 +57,8 @@ func TestHTTPCommitReusesWriteBackpressureCheck(t *testing.T) {
 	if rr.Code != 200 {
 		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
 	}
-	if got := objects.taskLists(); got != 1 {
-		t.Fatalf("task list calls = %d, want one backpressure scan", got)
+	if got := objects.indexMarkerReads(); got != 1 {
+		t.Fatalf("index marker reads = %d, want one backpressure scan", got)
 	}
 }
 
@@ -229,22 +229,22 @@ type timeoutMatchingPutStore struct {
 	contains string
 }
 
-type countTaskListStore struct {
+type countBackpressureStore struct {
 	storage.ObjectStore
 	mu    sync.Mutex
 	count int
 }
 
-func (s *countTaskListStore) List(ctx context.Context, prefix string) ([]storage.ObjectInfo, error) {
-	if strings.Contains(prefix, "/tenants/tenant-a/tasks/") {
+func (s *countBackpressureStore) Get(ctx context.Context, key string) ([]byte, error) {
+	if strings.HasSuffix(key, "/tenants/tenant-a/indexes/running/rebuild.parquet") {
 		s.mu.Lock()
 		s.count++
 		s.mu.Unlock()
 	}
-	return s.ObjectStore.List(ctx, prefix)
+	return s.ObjectStore.Get(ctx, key)
 }
 
-func (s *countTaskListStore) taskLists() int {
+func (s *countBackpressureStore) indexMarkerReads() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.count

@@ -182,13 +182,15 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 		endStorageSpan(span, err)
 	}()
 
-	items := make([]graph.Entity, 0, normalizedScanLimit(options.Limit)+1)
-	shards := entityScanShards(catalog, options.Shard)
-	stats.shardsTotal = len(shards)
-	specs := make(map[string]EntityPageSpec, len(catalog.EntityPages))
-	for _, spec := range catalog.EntityPages {
-		specs[spec.Shard] = spec
+	compiled, err := s.compiledScanCatalog(tenantID, catalog, cursor.CatalogHash)
+	if err != nil {
+		return EntityScanResult{}, false, err
 	}
+	items := make([]graph.Entity, 0, normalizedScanLimit(options.Limit)+1)
+	shards := compiled.entityTargets(options.Shard)
+	stats.shardsTotal = len(shards)
+	specs := compiled.entitySpecs
+	shards = shards[entityScanStart(shards, cursor.After):]
 	objectRefCounts := make(map[string]int)
 	for _, shard := range shards {
 		if spec, ok := specs[shard]; ok && specFormat(spec.Format) == IndexFormatParquet {
@@ -317,7 +319,7 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 				stats.decodedCacheHits++
 				if !revalidate {
 					if consumePage(entry.page, shard, nil, false) {
-						return entityScanPage(tenantID, version, items, options, true, scanCatalogContentHash(catalog)), true, nil
+						return entityScanPage(tenantID, version, items, options, true, compiled.contentHash), true, nil
 					}
 					continue
 				}
@@ -339,7 +341,7 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 					return EntityScanResult{}, false, nil
 				}
 				if done {
-					return entityScanPage(tenantID, version, items, options, true, scanCatalogContentHash(catalog)), true, nil
+					return entityScanPage(tenantID, version, items, options, true, compiled.contentHash), true, nil
 				}
 				continue
 			}
@@ -372,13 +374,13 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 			s.putCachedIndexObject("entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash, loaded.data, loaded.meta)
 			s.putCachedEntityPage(tenantID, version, key, spec.ContentHash, spec.SchemaHash, loaded.page, loaded.meta.ETag)
 			if consumePage(loaded.page, shard, loaded.candidates, shouldScanParquetEntityCandidates(options, cursor)) {
-				return entityScanPage(tenantID, version, items, options, true, scanCatalogContentHash(catalog)), true, nil
+				return entityScanPage(tenantID, version, items, options, true, compiled.contentHash), true, nil
 			}
 			continue
 		}
 		return EntityScanResult{}, false, nil
 	}
-	return entityScanPage(tenantID, version, items, options, false, scanCatalogContentHash(catalog)), true, nil
+	return entityScanPage(tenantID, version, items, options, false, compiled.contentHash), true, nil
 }
 
 func pageEntities(candidates []graph.Entity, version int64, options EntityScanOptions, cursor scanCursor) ([]graph.Entity, string) {
@@ -447,18 +449,6 @@ func entityMatchesSource(entity graph.Entity, source string) bool {
 		}
 	}
 	return false
-}
-
-func entityScanShards(catalog IndexCatalog, requested string) []string {
-	if requested != "" {
-		return []string{requested}
-	}
-	shards := make([]string, 0, len(catalog.EntityPages))
-	for _, page := range catalog.EntityPages {
-		shards = append(shards, page.Shard)
-	}
-	sort.Strings(shards)
-	return shards
 }
 
 func entityPageSpec(catalog IndexCatalog, shard string) (EntityPageSpec, bool) {
