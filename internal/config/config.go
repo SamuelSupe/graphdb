@@ -91,7 +91,7 @@ func Load() (Config, error) {
 		WriteMaxConcurrent:                32,
 		WriteMaxPerTenant:                 1,
 		WriteQueueTimeout:                 2 * time.Second,
-		WriteExecutionTimeout:             90 * time.Second,
+		WriteExecutionTimeout:             5 * time.Second,
 		WriteObjectLatencyThreshold:       2 * time.Second,
 		WriteObjectErrorWindow:            30 * time.Second,
 		WriteObjectErrorThreshold:         1,

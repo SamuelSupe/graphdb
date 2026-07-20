@@ -6,6 +6,17 @@ import (
 	"time"
 )
 
+func TestLoadDefaultsWriteExecutionTimeoutToFiveSeconds(t *testing.T) {
+	setLocalConfigEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.WriteExecutionTimeout != 5*time.Second {
+		t.Fatalf("write execution timeout = %s, want 5s", cfg.WriteExecutionTimeout)
+	}
+}
+
 func TestLoadRejectsNegativeQueryAdmissionLimits(t *testing.T) {
 	cases := []string{
 		"GRAPHDB_QUERY_MAX_CONCURRENT",
