@@ -13,16 +13,27 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-func (s *Server) enterWrite(w http.ResponseWriter, r *http.Request, tenantID string) (func(), bool) {
+const writeQueueTimeoutParameter = "write_queue_timeout_ms"
+
+func (s *Server) enterWrite(w http.ResponseWriter, r *http.Request, tenantID string, queueTimeoutOverride *time.Duration) (func(), bool) {
 	enterCtx, enterSpan := startAPIPhase(r.Context(), "enter_write", attribute.String("graphdb.tenant", tenantID))
 	r = r.WithContext(enterCtx)
 	var enterErr error
 	defer func() { endHTTPSpan(enterSpan, enterErr) }()
+	queueTimeout := s.WriteAdmission.QueueTimeout()
+	overridden := queueTimeoutOverride != nil
+	if overridden {
+		queueTimeout = *queueTimeoutOverride
+	}
 
 	tracer := otel.Tracer("graphdb/http")
 	prefix := apiTracePrefix(r.Context(), "graphdb.commit")
-	acquireCtx, acquireSpan := tracer.Start(r.Context(), prefix+".write_admission.acquire", trace.WithAttributes(attribute.String("graphdb.tenant", tenantID)))
-	release, waited, err := s.WriteAdmission.Acquire(acquireCtx, tenantID)
+	acquireCtx, acquireSpan := tracer.Start(r.Context(), prefix+".write_admission.acquire", trace.WithAttributes(
+		attribute.String("graphdb.tenant", tenantID),
+		attribute.Int64("graphdb.write_admission.queue_timeout_ms", queueTimeout.Milliseconds()),
+		attribute.Bool("graphdb.write_admission.queue_timeout_overridden", overridden),
+	))
+	release, waited, err := s.WriteAdmission.AcquireWithQueueTimeout(acquireCtx, tenantID, queueTimeout)
 	acquireSpan.SetAttributes(attribute.Int64("graphdb.write_admission.wait_ms", waited.Milliseconds()))
 	if err != nil {
 		enterErr = err
@@ -31,8 +42,10 @@ func (s *Server) enterWrite(w http.ResponseWriter, r *http.Request, tenantID str
 		s.obs().Metrics.RecordWriteAdmissionQueue(tenantID, "rejected", waited)
 		s.writeBackpressure(w, tenantID, &storage.BackpressureError{
 			Reasons: []storage.BackpressureReason{{
-				Code:    "write_admission_queue_timeout",
-				Message: "write admission queue timeout",
+				Code:      "write_admission_queue_timeout",
+				Current:   float64(waited.Milliseconds()),
+				Threshold: float64(queueTimeout.Milliseconds()),
+				Message:   "write admission queue timeout",
 			}},
 			RetryAfter: retryAfterFromStore(s.Store),
 		})
@@ -58,6 +71,10 @@ func (s *Server) enterWrite(w http.ResponseWriter, r *http.Request, tenantID str
 	}
 	endHTTPSpan(checkSpan, nil)
 	return release, true
+}
+
+func writeQueueTimeoutFromRequest(r *http.Request) (*time.Duration, error) {
+	return optionalMillisecondsDurationFromRequest(r, writeQueueTimeoutParameter)
 }
 
 func (s *Server) writeBackpressureIfNeeded(w http.ResponseWriter, tenantID string, err error) bool {

@@ -36,10 +36,22 @@ tenant manifest is currently at that version.
 same key with the same payload returns the stored result; reusing it with a
 different payload returns `idempotency_conflict`.
 
+The optional `write_queue_timeout_ms` query parameter overrides the write
+admission queue timeout for this request. When omitted, GraphDB uses
+`GRAPHDB_WRITE_QUEUE_TIMEOUT`. Set it to `0` to wait without an admission queue
+deadline; client cancellation still stops the wait. This parameter does not
+change the commit execution timeout configured by `GRAPHDB_WRITE_EXECUTION_TIMEOUT`.
+
+The optional `write_execution_timeout_ms` query parameter overrides
+`GRAPHDB_WRITE_EXECUTION_TIMEOUT` for this request. It starts after admission
+and request-body decoding, and includes tenant write-lock waiting and commit
+storage work. Set it to `0` to disable the internal execution deadline; client
+cancellation still applies.
+
 Example:
 
 ```sh
-curl -sS -X POST "$WRITER/v1/commits" \
+curl -sS -X POST "$WRITER/v1/commits?write_queue_timeout_ms=10000&write_execution_timeout_ms=120000" \
   -H 'X-Tenant-ID: demo' \
   -H 'Content-Type: application/json' \
   -d @examples/commit-cmdb.json

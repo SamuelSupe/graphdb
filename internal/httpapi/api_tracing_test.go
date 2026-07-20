@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/query"
@@ -255,6 +256,28 @@ func TestCommitKeepsExistingTraceNames(t *testing.T) {
 			t.Fatalf("commit unexpectedly emitted generic API span")
 		}
 	}
+}
+
+func TestCommitTraceIncludesRequestTimeoutOverrides(t *testing.T) {
+	recorder := installSpanRecorder(t)
+	handler := (&Server{
+		Store:          storage.NewTenantStore(storage.NewMemoryStore(), "test"),
+		Mode:           "all",
+		WriteAdmission: NewWriteAdmission(1, 1, time.Second),
+	}).Handler()
+	rr := serveJSON(handler, http.MethodPost, "/v1/commits?write_queue_timeout_ms=250&write_execution_timeout_ms=500", "tenant-a", CommitRequest{Mutations: graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
+	}})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("commit = %d body=%s", rr.Code, rr.Body.String())
+	}
+
+	acquire := requireRecordedSpan(t, recorder.Ended(), "graphdb.commit.write_admission.acquire")
+	assertSpanAttribute(t, acquire, "graphdb.write_admission.queue_timeout_ms", int64(250))
+	assertSpanAttribute(t, acquire, "graphdb.write_admission.queue_timeout_overridden", true)
+	storeCommit := requireRecordedSpan(t, recorder.Ended(), "graphdb.commit.store_commit")
+	assertSpanAttribute(t, storeCommit, "graphdb.write_execution.timeout_ms", int64(500))
+	assertSpanAttribute(t, storeCommit, "graphdb.write_execution.timeout_overridden", true)
 }
 
 func installSpanRecorder(t *testing.T) *tracetest.SpanRecorder {

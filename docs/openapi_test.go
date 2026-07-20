@@ -37,6 +37,7 @@ func TestOpenAPIContractIncludesProductAPIs(t *testing.T) {
 		"FilterExpr:",
 		"ErrorResponse:",
 		"WriteBackpressureError:",
+		"RequestTimeout:",
 		"index_stale",
 		"reader_not_fresh",
 		"object_store_unavailable",
@@ -46,6 +47,8 @@ func TestOpenAPIContractIncludesProductAPIs(t *testing.T) {
 		"tenant_deleted",
 		"tenant_restore_drill",
 		"idempotency_key:",
+		"name: write_queue_timeout_ms",
+		"name: write_execution_timeout_ms",
 	}
 	for _, item := range required {
 		if !strings.Contains(spec, item) {

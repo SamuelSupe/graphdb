@@ -19,6 +19,12 @@ func TestCommitSetsTenantHeaderAndParsesResult(t *testing.T) {
 		if got := r.Header.Get("X-Tenant-ID"); got != "tenant-a" {
 			t.Fatalf("tenant header = %q", got)
 		}
+		if got := r.URL.Query().Get("write_queue_timeout_ms"); got != "250" {
+			t.Fatalf("write queue timeout = %q", got)
+		}
+		if got := r.URL.Query().Get("write_execution_timeout_ms"); got != "500" {
+			t.Fatalf("write execution timeout = %q", got)
+		}
 		var request CommitRequest
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			t.Fatalf("decode request: %v", err)
@@ -34,9 +40,15 @@ func TestCommitSetsTenantHeaderAndParsesResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	writeQueueTimeoutMS := int64(250)
+	writeExecutionTimeoutMS := int64(500)
 	result, err := client.Commit(context.Background(), Mutations{
 		UpsertEntities: []Entity{{ID: "host:1", Kind: "host"}},
-	}, &CommitOptions{IdempotencyKey: "idem-1"})
+	}, &CommitOptions{
+		IdempotencyKey:          "idem-1",
+		WriteQueueTimeoutMS:     &writeQueueTimeoutMS,
+		WriteExecutionTimeoutMS: &writeExecutionTimeoutMS,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -22,6 +22,23 @@ paths:
   /v1/commits:
     post:
       summary: Apply an atomic direct mutation commit.
+      parameters:
+        - name: write_queue_timeout_ms
+          in: query
+          required: false
+          description: Override the write-admission queue timeout for this request. Omit it to use GRAPHDB_WRITE_QUEUE_TIMEOUT; 0 disables the queue deadline while request cancellation still applies.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: write_execution_timeout_ms
+          in: query
+          required: false
+          description: Override the write execution timeout for this request. Omit it to use GRAPHDB_WRITE_EXECUTION_TIMEOUT; 0 disables the internal execution deadline while request cancellation still applies.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
       requestBody:
         required: true
         content:
@@ -41,6 +58,8 @@ paths:
           $ref: '#/components/responses/MethodNotAllowed'
         '429':
           $ref: '#/components/responses/WriteBackpressure'
+        '504':
+          $ref: '#/components/responses/RequestTimeout'
   /v1/ingest/batches:
     post:
       summary: Apply a collector ingestion batch with idempotency and partial failure reporting.
@@ -1091,6 +1110,12 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/WriteBackpressureError'
+    RequestTimeout:
+      description: The write execution exceeded its configured or request-level timeout.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
   schemas:
     ErrorResponse:
       type: object

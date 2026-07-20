@@ -15,7 +15,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	release, ok := s.enterWrite(w, r, tenantID)
+	release, ok := s.enterWrite(w, r, tenantID, nil)
 	if !ok {
 		return
 	}
@@ -24,7 +24,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &request, maxWriteRequestBytes) {
 		return
 	}
-	writeCtx, cancel := s.writeExecutionContext(r.Context())
+	writeCtx, cancel := s.writeExecutionContext(r.Context(), nil)
 	defer cancel()
 	result, err := s.Store.Ingest(writeCtx, tenantID, request)
 	if err != nil {

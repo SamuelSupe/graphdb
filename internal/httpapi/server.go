@@ -151,9 +151,32 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	span.SetAttributes(attribute.String("graphdb.tenant", tenantID))
+	queueTimeout, err := writeQueueTimeoutFromRequest(r)
+	if err != nil {
+		span.SetAttributes(attribute.String("graphdb.commit.result", "invalid_write_queue_timeout"))
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if queueTimeout != nil {
+		span.SetAttributes(
+			attribute.Int64("graphdb.write_admission.queue_timeout_ms", queueTimeout.Milliseconds()),
+			attribute.Bool("graphdb.write_admission.queue_timeout_overridden", true),
+		)
+	}
+	executionTimeout, err := writeExecutionTimeoutFromRequest(r)
+	if err != nil {
+		span.SetAttributes(attribute.String("graphdb.commit.result", "invalid_write_execution_timeout"))
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	effectiveExecutionTimeout := s.writeExecutionTimeout(executionTimeout)
+	span.SetAttributes(
+		attribute.Int64("graphdb.write_execution.timeout_ms", effectiveExecutionTimeout.Milliseconds()),
+		attribute.Bool("graphdb.write_execution.timeout_overridden", executionTimeout != nil),
+	)
 
 	enterCtx, enterSpan := tracer.Start(r.Context(), "graphdb.commit.enter_write", trace.WithAttributes(attribute.String("graphdb.tenant", tenantID)))
-	release, ok := s.enterWrite(w, r.WithContext(enterCtx), tenantID)
+	release, ok := s.enterWrite(w, r.WithContext(enterCtx), tenantID, queueTimeout)
 	if !ok {
 		span.SetAttributes(attribute.String("graphdb.commit.result", "write_admission_rejected"))
 		endHTTPSpan(enterSpan, traceError("write admission rejected"))
@@ -172,11 +195,13 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 	decodeSpan.SetAttributes(commitRequestAttributes(request)...)
 	endHTTPSpan(decodeSpan, nil)
 
-	writeCtx, cancel := s.writeExecutionContext(r.Context())
+	writeCtx, cancel := s.writeExecutionContext(r.Context(), executionTimeout)
 	defer cancel()
 
 	storeCtx, storeSpan := tracer.Start(writeCtx, "graphdb.commit.store_commit", trace.WithAttributes(append([]attribute.KeyValue{
 		attribute.String("graphdb.tenant", tenantID),
+		attribute.Int64("graphdb.write_execution.timeout_ms", effectiveExecutionTimeout.Milliseconds()),
+		attribute.Bool("graphdb.write_execution.timeout_overridden", executionTimeout != nil),
 	}, commitRequestAttributes(request)...)...))
 	result, err := s.Store.CommitWithReport(storeCtx, tenantID, request.Mutations, storage.CommitOptions{
 		ExpectedVersion:          request.ExpectedVersion,

@@ -474,7 +474,12 @@ configured retention policy.
 `idempotency_key` when the caller may retry the same commit request; replaying
 the same key and body returns the stored result with `idempotent_replay=true`.
 Reusing a key with a different body is rejected. Direct commit idempotency
-records are stored as Parquet objects.
+records are stored as Parquet objects. The optional `write_queue_timeout_ms`
+query parameter overrides `GRAPHDB_WRITE_QUEUE_TIMEOUT` for one commit request;
+`0` disables only the admission queue deadline, not request cancellation or the
+write execution timeout. The optional `write_execution_timeout_ms` query
+parameter similarly overrides `GRAPHDB_WRITE_EXECUTION_TIMEOUT`; it includes
+tenant write-lock waiting and the remaining commit execution work.
 
 `POST /v1/ingest/batches` accepts collector-oriented batches with `source`,
 `collector_id`, `batch_id`, optional `idempotency_key`, optional `cursor`, and
