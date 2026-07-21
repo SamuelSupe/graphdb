@@ -35,6 +35,7 @@ type Server struct {
 	UsageCacheTTL         time.Duration
 	maintenance           *maintenanceState
 	maintenanceOnce       sync.Once
+	maintenanceWG         sync.WaitGroup
 	usageCache            *tenantUsageCache
 }
 

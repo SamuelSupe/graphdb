@@ -63,7 +63,9 @@ func (s *Server) StartMaintenanceLoop(ctx context.Context, interval time.Duratio
 	if interval <= 0 || !s.writeAllowed() || s.Store == nil {
 		return
 	}
+	s.maintenanceWG.Add(1)
 	go func() {
+		defer s.maintenanceWG.Done()
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -75,6 +77,20 @@ func (s *Server) StartMaintenanceLoop(ctx context.Context, interval time.Duratio
 			}
 		}
 	}()
+}
+
+func (s *Server) WaitForMaintenance(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		s.maintenanceWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *Server) runMaintenanceOnce(ctx context.Context, now time.Time) (report MaintenanceReport) {

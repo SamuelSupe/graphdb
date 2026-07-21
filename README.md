@@ -517,9 +517,11 @@ Each tenant has an object-storage writer lease at
 `tenants/<tenant>/control/writer-lease.parquet`. The production model is one
 active writer process per tenant; the lease rejects accidental duplicate or
 stale writers. If the active writer is replaced, the replacement process can
-acquire the lease after the previous lease expires. Manifest publishing uses
-conditional writes and retries conflicts, leaving any unpublished commit objects
-for recovery.
+acquire the lease after the previous lease expires. On graceful shutdown,
+GraphDB drains HTTP requests and conditionally retires leases that are still
+owned by the exiting process; crashes and forced termination continue to rely on
+lease expiry. Manifest publishing uses conditional writes and retries conflicts,
+leaving any unpublished commit objects for recovery.
 
 Control endpoints:
 

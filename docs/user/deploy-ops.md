@@ -14,6 +14,11 @@ Production write boundary is one active writer process per tenant. Writer lease
 and manifest CAS protect against accidental duplicate or stale writer processes;
 they are not a multi-writer scheduler.
 
+On graceful shutdown, GraphDB drains HTTP requests and retires writer leases
+that still match the exiting instance's owner and fence. Active background-task
+leases and failed conditional updates are left to expire, as are leases after a
+crash or forced termination.
+
 Readers are independent. They keep local cache but object storage remains the
 source of truth.
 
