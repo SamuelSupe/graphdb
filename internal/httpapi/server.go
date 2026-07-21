@@ -163,6 +163,10 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 			attribute.Bool("graphdb.write_admission.queue_timeout_overridden", true),
 		)
 	}
+	effectiveQueueTimeout := s.WriteAdmission.QueueTimeout()
+	if queueTimeout != nil {
+		effectiveQueueTimeout = *queueTimeout
+	}
 	executionTimeout, err := writeExecutionTimeoutFromRequest(r)
 	if err != nil {
 		span.SetAttributes(attribute.String("graphdb.commit.result", "invalid_write_execution_timeout"))
@@ -171,6 +175,8 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 	}
 	effectiveExecutionTimeout := s.writeExecutionTimeout(executionTimeout)
 	span.SetAttributes(
+		attribute.Int64("graphdb.commit.write_queue_timeout_ms", effectiveQueueTimeout.Milliseconds()),
+		attribute.Int64("graphdb.commit.write_execution_timeout_ms", effectiveExecutionTimeout.Milliseconds()),
 		attribute.Int64("graphdb.write_execution.timeout_ms", effectiveExecutionTimeout.Milliseconds()),
 		attribute.Bool("graphdb.write_execution.timeout_overridden", executionTimeout != nil),
 	)
