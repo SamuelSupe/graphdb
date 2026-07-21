@@ -212,6 +212,29 @@ func TestQueryEmitsExecutionTrace(t *testing.T) {
 	assertSpanAttribute(t, filterProject, "graphdb.query.operator.scanned", int64(1))
 }
 
+func TestQueryTraceUsesEffectiveAllowStale(t *testing.T) {
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	if _, err := store.Commit(context.Background(), "tenant-a", graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
+	}, storage.CommitOptions{}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	recorder := installSpanRecorder(t)
+	handler := (&Server{Store: store, Mode: "all", Admission: NewQueryAdmission(1, 1, 0)}).Handler()
+	rr := serveJSON(handler, http.MethodPost, "/v1/query?allow_stale=true", "tenant-a", query.Request{Op: "match", Kind: "host"})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("query = %d body=%s", rr.Code, rr.Body.String())
+	}
+
+	spans := recorder.Ended()
+	assertSpanAttribute(t, requireRecordedSpan(t, spans, "graphdb.query.execute.http"), "graphdb.query.allow_stale", true)
+	assertSpanAttribute(t, requireRecordedSpan(t, spans, "graphdb.query.execute.execute_query"), "graphdb.query.allow_stale", true)
+	assertSpanAttribute(t, requireRecordedSpan(t, spans, "graphdb.query.execute.read_target"), "graphdb.read.allow_stale", true)
+	assertSpanAttribute(t, requireRecordedSpan(t, spans, "graphdb.query.execute.read_graph_view"), "graphdb.read.allow_stale", true)
+	assertSpanAttribute(t, requireRecordedSpan(t, spans, "graphdb.query.execute.load_graph"), "graphdb.read.allow_stale", true)
+}
+
 func TestLazyQueryNestsPersistedScanUnderQueryOperator(t *testing.T) {
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
 	if _, err := store.Commit(context.Background(), "tenant-a", graph.Mutations{

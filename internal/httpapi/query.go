@@ -236,6 +236,7 @@ func (s *Server) tryLazyQueryStreamAdmitted(w http.ResponseWriter, r *http.Reque
 		writeQueryError(w, err)
 		return true, err
 	}
+	setEffectiveQueryFreshnessTraceAttributes(r.Context(), span, target)
 	options, version, ok := s.lazyQueryOptions(r.Context(), tenantID, target.ManifestVersion)
 	if !ok || !target.requiresVersion(version) || !query.SupportsLazyRead(request, options.PlannerStats) {
 		return false, nil
@@ -396,6 +397,7 @@ func (s *Server) executeQueryAdmitted(r *http.Request, tenantID string, request 
 	if err != nil {
 		return query.Response{}, err
 	}
+	setEffectiveQueryFreshnessTraceAttributes(r.Context(), span, target)
 	lazy := s.selectLazyQueryOptions(r.Context(), tenantID, target.ManifestVersion)
 	if span != nil {
 		span.SetAttributes(
