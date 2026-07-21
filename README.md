@@ -474,7 +474,12 @@ configured retention policy.
 `idempotency_key` when the caller may retry the same commit request; replaying
 the same key and body returns the stored result with `idempotent_replay=true`.
 Reusing a key with a different body is rejected. Direct commit idempotency
-records are stored as Parquet objects.
+records are stored as Parquet objects. The optional `write_queue_timeout_ms`
+query parameter overrides `GRAPHDB_WRITE_QUEUE_TIMEOUT` for one commit request;
+`0` disables only the admission queue deadline, not request cancellation or the
+write execution timeout. The optional `write_execution_timeout_ms` query
+parameter similarly overrides `GRAPHDB_WRITE_EXECUTION_TIMEOUT`; it includes
+tenant write-lock waiting and the remaining commit execution work.
 
 `POST /v1/ingest/batches` accepts collector-oriented batches with `source`,
 `collector_id`, `batch_id`, optional `idempotency_key`, optional `cursor`, and
@@ -512,9 +517,11 @@ Each tenant has an object-storage writer lease at
 `tenants/<tenant>/control/writer-lease.parquet`. The production model is one
 active writer process per tenant; the lease rejects accidental duplicate or
 stale writers. If the active writer is replaced, the replacement process can
-acquire the lease after the previous lease expires. Manifest publishing uses
-conditional writes and retries conflicts, leaving any unpublished commit objects
-for recovery.
+acquire the lease after the previous lease expires. On graceful shutdown,
+GraphDB drains HTTP requests and conditionally retires leases that are still
+owned by the exiting process; crashes and forced termination continue to rely on
+lease expiry. Manifest publishing uses conditional writes and retries conflicts,
+leaving any unpublished commit objects for recovery.
 
 Control endpoints:
 
@@ -789,7 +796,8 @@ Error contract:
   Parquet entity pages, edge shards, and secondary index shards. Cache keys
   include tenant, catalog version, object key, and catalog content hash.
 - `GRAPHDB_READER_CATCHUP_TIMEOUT` controls the per-request reader catch-up
-  window for `min_version` reads. The default is `2s`.
+  window for strongly fresh reads, including `min_version` reads. The default is
+  `20s`.
 - `GRAPHDB_READ_MAX_CONCURRENT`, `GRAPHDB_READ_MAX_PER_TENANT`, and
   `GRAPHDB_READ_QUEUE_TIMEOUT` protect non-query read APIs such as scan, entity
   lookup, and snapshot export. Query APIs keep using the query admission
@@ -855,7 +863,7 @@ flags without changing process-wide defaults.
 - `GRAPHDB_ADDR=:8080`
 - `GRAPHDB_PREFIX=graphdb`
 - `GRAPHDB_DATA_DIR=.graphdb`
-- `GRAPHDB_POLL_INTERVAL=2s`
+- `GRAPHDB_POLL_INTERVAL=15s`
 - `GRAPHDB_QUERY_MAX_CONCURRENT=64`
 - `GRAPHDB_QUERY_MAX_PER_TENANT=32`
 - `GRAPHDB_QUERY_QUEUE_TIMEOUT=5s`

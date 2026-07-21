@@ -16,7 +16,11 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
 
-const httpShutdownTimeout = 10 * time.Second
+const (
+	httpShutdownTimeout        = 10 * time.Second
+	maintenanceShutdownTimeout = 5 * time.Second
+	writerLeaseReleaseTimeout  = 10 * time.Second
+)
 
 func run(args []string) error {
 	if len(args) == 0 {
@@ -173,7 +177,9 @@ func serve(cfg config.Config, store *storage.TenantStore) error {
 }
 
 func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantStore) error {
-	shutdownTrace, err := observability.SetupOTLP(ctx, observability.TraceConfig{
+	runtimeCtx, cancelRuntime := context.WithCancel(ctx)
+	defer cancelRuntime()
+	shutdownTrace, err := observability.SetupOTLP(runtimeCtx, observability.TraceConfig{
 		Endpoint:    cfg.OTLPEndpoint,
 		Insecure:    cfg.OTLPInsecure,
 		ServiceName: cfg.ServiceName,
@@ -192,7 +198,7 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 	}
 	store.BackpressureObserver = obs.Metrics
 	store.CacheObserver = obs.Metrics
-	obs.StartIndexHealthMonitor(ctx, cfg.IndexHealthInterval, func(checkCtx context.Context, tenantID string) (string, int, error) {
+	obs.StartIndexHealthMonitor(runtimeCtx, cfg.IndexHealthInterval, func(checkCtx context.Context, tenantID string) (string, int, error) {
 		health, err := store.IndexHealthWithOptions(checkCtx, tenantID, storage.IndexHealthOptions{})
 		if err != nil {
 			return "error", 1, err
@@ -201,7 +207,7 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 	})
 	cache := storage.NewReaderCache(store, cfg.PollInterval)
 	cache.Observer = obs.Metrics
-	cache.Start(ctx)
+	cache.Start(runtimeCtx)
 	admission := httpapi.NewQueryAdmission(cfg.QueryMaxConcurrent, cfg.QueryMaxPerTenant, cfg.QueryQueueTimeout)
 	readAdmission := httpapi.NewQueryAdmission(cfg.ReadMaxConcurrent, cfg.ReadMaxPerTenant, cfg.ReadQueueTimeout)
 	writeAdmission := httpapi.NewWriteAdmission(cfg.WriteMaxConcurrent, cfg.WriteMaxPerTenant, cfg.WriteQueueTimeout)
@@ -217,13 +223,47 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 		Observability:         obs,
 		UsageCacheTTL:         cfg.TenantUsageCacheTTL,
 	}
-	api.StartMaintenanceLoop(ctx, cfg.MaintenanceInterval)
+	api.StartMaintenanceLoop(runtimeCtx, cfg.MaintenanceInterval)
 	server := newHTTPServer(cfg, api)
 	obs.Logger.Info("server_start", map[string]any{
 		"addr": cfg.Addr, "mode": cfg.Mode, "storage": cfg.StoreKind, "prefix": cfg.Prefix,
 		"otlp_enabled": cfg.OTLPEndpoint != "",
 	})
-	return runHTTPServer(ctx, server, httpShutdownTimeout)
+	serverErr := runHTTPServer(runtimeCtx, server, httpShutdownTimeout)
+	cancelRuntime()
+	if serverErr != nil {
+		return serverErr
+	}
+
+	maintenanceCtx, cancelMaintenance := context.WithTimeout(context.Background(), maintenanceShutdownTimeout)
+	maintenanceErr := api.WaitForMaintenance(maintenanceCtx)
+	cancelMaintenance()
+	if maintenanceErr != nil {
+		obs.Logger.Error("maintenance_shutdown_failed", map[string]any{"error": maintenanceErr.Error()})
+		obs.Logger.Error("writer_leases_release_skipped", map[string]any{"reason": "maintenance_not_stopped"})
+		return nil
+	}
+
+	releaseCtx, cancelRelease := context.WithTimeout(context.Background(), writerLeaseReleaseTimeout)
+	releaseStarted := time.Now()
+	report, releaseErr := store.ReleaseOwnedWriterLeases(releaseCtx)
+	cancelRelease()
+	releaseFields := map[string]any{
+		"candidates":           report.Candidates,
+		"attempted":            report.Attempted,
+		"released":             report.Released,
+		"skipped_changed":      report.SkippedChanged,
+		"skipped_active_tasks": report.SkippedActiveTasks,
+		"failed":               report.Failed,
+		"duration_ms":          float64(time.Since(releaseStarted).Microseconds()) / 1000,
+	}
+	if releaseErr != nil {
+		releaseFields["error"] = releaseErr.Error()
+		obs.Logger.Error("writer_leases_release_failed", releaseFields)
+	} else {
+		obs.Logger.Info("writer_leases_released", releaseFields)
+	}
+	return nil
 }
 
 func newHTTPServer(cfg config.Config, api *httpapi.Server) *http.Server {
@@ -318,6 +358,7 @@ Environment:
   GRAPHDB_STORAGE=local|s3
   GRAPHDB_DATA_DIR=.graphdb
   GRAPHDB_PREFIX=graphdb
+  GRAPHDB_POLL_INTERVAL=15s
   GRAPHDB_QUERY_MAX_CONCURRENT=64
   GRAPHDB_QUERY_MAX_PER_TENANT=32
   GRAPHDB_QUERY_QUEUE_TIMEOUT=5s
@@ -340,7 +381,7 @@ Environment:
   GRAPHDB_INDEX_HEALTH_INTERVAL=30s
   GRAPHDB_MAINTENANCE_INTERVAL=30s
   GRAPHDB_TENANT_USAGE_CACHE_TTL=60s
-  GRAPHDB_READER_CATCHUP_TIMEOUT=2s
+  GRAPHDB_READER_CATCHUP_TIMEOUT=20s
   GRAPHDB_READER_INDEX_CACHE_ENTRIES=4096
   GRAPHDB_READER_INDEX_CACHE_MAX_BYTES=256MiB
   GRAPHDB_READER_INDEX_CACHE_DIR=.graphdb/cache/index-objects

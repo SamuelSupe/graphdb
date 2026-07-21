@@ -482,12 +482,12 @@ func (s *Server) recoverTenant(w http.ResponseWriter, r *http.Request) {
 	}
 	report, err := s.Store.RecoverTenant(r.Context(), tenantID)
 	if err != nil {
-		s.auditError("tenant_recovery_failed", tenantID, err, map[string]any{})
+		s.auditError(r.Context(), "tenant_recovery_failed", tenantID, err, map[string]any{})
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	s.invalidate(tenantID)
-	s.auditInfo("tenant_recovery_completed", tenantID, map[string]any{
+	s.auditInfo(r.Context(), "tenant_recovery_completed", tenantID, map[string]any{
 		"recovered": report.Recovered, "blocked": report.Blocked, "end_version": report.EndVersion,
 	})
 	writeJSON(w, http.StatusOK, report)
@@ -501,11 +501,11 @@ func (s *Server) integrityAudit(w http.ResponseWriter, r *http.Request) {
 	deep := r.URL.Query().Get("deep") != "false"
 	report, err := s.Store.AuditIntegrity(r.Context(), tenantID, storage.IntegrityAuditOptions{Deep: deep})
 	if err != nil {
-		s.auditError("integrity_audit_failed", tenantID, err, map[string]any{"deep": deep})
+		s.auditError(r.Context(), "integrity_audit_failed", tenantID, err, map[string]any{"deep": deep})
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.auditInfo("integrity_audit_completed", tenantID, map[string]any{
+	s.auditInfo(r.Context(), "integrity_audit_completed", tenantID, map[string]any{
 		"status": report.Status, "issues": len(report.Issues), "objects": report.Objects, "bytes": report.Bytes, "deep": deep,
 	})
 	writeJSON(w, http.StatusOK, report)
@@ -526,14 +526,14 @@ func (s *Server) repairTenant(w http.ResponseWriter, r *http.Request) {
 	}
 	report, err := s.Store.RepairTenant(r.Context(), tenantID, storage.RepairOptions{Apply: request.Apply})
 	if err != nil {
-		s.auditError("tenant_repair_failed", tenantID, err, map[string]any{"apply": request.Apply})
+		s.auditError(r.Context(), "tenant_repair_failed", tenantID, err, map[string]any{"apply": request.Apply})
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if request.Apply {
 		s.invalidate(tenantID)
 	}
-	s.auditInfo("tenant_repair_completed", tenantID, map[string]any{
+	s.auditInfo(r.Context(), "tenant_repair_completed", tenantID, map[string]any{
 		"apply": request.Apply, "status": report.Status, "issues": len(report.Issues), "remaining_issues": len(report.RemainingIssues), "actions": len(report.Actions),
 	})
 	writeJSON(w, http.StatusOK, report)
@@ -550,11 +550,11 @@ func (s *Server) cleanupCommits(w http.ResponseWriter, r *http.Request) {
 	}
 	report, err := s.Store.CleanupCommits(r.Context(), tenantID)
 	if err != nil {
-		s.auditError("commit_cleanup_failed", tenantID, err, map[string]any{})
+		s.auditError(r.Context(), "commit_cleanup_failed", tenantID, err, map[string]any{})
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.auditInfo("commit_cleanup_completed", tenantID, map[string]any{
+	s.auditInfo(r.Context(), "commit_cleanup_completed", tenantID, map[string]any{
 		"deleted": report.Deleted, "kept_future": report.KeptFuture, "invalid_keys": len(report.InvalidKeys),
 	})
 	writeJSON(w, http.StatusOK, report)
@@ -587,11 +587,11 @@ func (s *Server) runGC(w http.ResponseWriter, r *http.Request) {
 		DryRun:              request.DryRun,
 	})
 	if err != nil {
-		s.auditError("gc_failed", tenantID, err, map[string]any{})
+		s.auditError(r.Context(), "gc_failed", tenantID, err, map[string]any{})
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.auditInfo("gc_completed", tenantID, map[string]any{
+	s.auditInfo(r.Context(), "gc_completed", tenantID, map[string]any{
 		"manifest_version":      report.ManifestVersion,
 		"deleted_snapshots":     report.DeletedSnapshots,
 		"deleted_deadletters":   report.DeletedDeadLetters,

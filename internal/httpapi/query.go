@@ -43,7 +43,7 @@ func (s *Server) query(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(ctx)
 	start := time.Now()
 	response, err := s.executeQuery(r, tenantID, request)
-	s.observeQuery(tenantID, request, response, err, time.Since(start))
+	s.observeQuery(r.Context(), tenantID, request, response, err, time.Since(start))
 	if err != nil {
 		writeQueryError(w, err)
 		return
@@ -67,7 +67,7 @@ func (s *Server) queryGQL(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(ctx)
 	start := time.Now()
 	response, err := s.executeQuery(r, tenantID, request)
-	s.observeQuery(tenantID, request, response, err, time.Since(start))
+	s.observeQuery(r.Context(), tenantID, request, response, err, time.Since(start))
 	if err != nil {
 		writeQueryError(w, err)
 		return
@@ -161,17 +161,17 @@ func (s *Server) executeQueryStream(w http.ResponseWriter, r *http.Request, tena
 	start := time.Now()
 	release, err := s.acquireQuery(r.Context(), tenantID)
 	if err != nil {
-		s.observeQuery(tenantID, request, query.Response{}, err, time.Since(start))
+		s.observeQuery(r.Context(), tenantID, request, query.Response{}, err, time.Since(start))
 		writeQueryError(w, err)
 		return
 	}
 	defer release()
 	if handled, streamErr := s.tryLazyQueryStreamAdmitted(w, r, tenantID, request); handled {
-		s.observeQuery(tenantID, request, query.Response{}, streamErr, time.Since(start))
+		s.observeQuery(r.Context(), tenantID, request, query.Response{}, streamErr, time.Since(start))
 		return
 	}
 	response, err := s.executeQueryAdmitted(r, tenantID, request)
-	s.observeQuery(tenantID, request, response, err, time.Since(start))
+	s.observeQuery(r.Context(), tenantID, request, response, err, time.Since(start))
 	if err != nil {
 		writeQueryError(w, err)
 		return
@@ -348,7 +348,7 @@ func (s *Server) runQueryTemplate(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(ctx)
 	start := time.Now()
 	response, err := s.executeQuery(r, tenantID, saved.Request)
-	s.observeQuery(tenantID, saved.Request, response, err, time.Since(start))
+	s.observeQuery(r.Context(), tenantID, saved.Request, response, err, time.Since(start))
 	if err != nil {
 		writeQueryError(w, err)
 		return
@@ -502,7 +502,7 @@ func queryErrorResponse(err error) (int, ErrorResponse) {
 	return status, errorResponseFor(status, err, "", nil)
 }
 
-func (s *Server) observeQuery(tenantID string, request query.Request, response query.Response, err error, duration time.Duration) {
+func (s *Server) observeQuery(ctx context.Context, tenantID string, request query.Request, response query.Response, err error, duration time.Duration) {
 	status := "ok"
 	if err != nil {
 		status = "error"
@@ -536,8 +536,8 @@ func (s *Server) observeQuery(tenantID string, request query.Request, response q
 		s.recordReaderVisible(tenantID, response.Version)
 	}
 	if slow {
-		s.obs().Logger.Info("slow_query", fields)
+		s.obs().Logger.InfoContext(ctx, "slow_query", fields)
 		return
 	}
-	s.obs().Logger.Info("query_completed", fields)
+	s.obs().Logger.InfoContext(ctx, "query_completed", fields)
 }

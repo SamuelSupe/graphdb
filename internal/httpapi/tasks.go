@@ -27,11 +27,11 @@ func (s *Server) startTask(w http.ResponseWriter, r *http.Request) {
 	}
 	task, err := s.Store.StartTask(r.Context(), tenantID, request.Type, request.Params)
 	if err != nil {
-		s.auditError("task_start_failed", tenantID, err, map[string]any{"type": request.Type})
+		s.auditError(r.Context(), "task_start_failed", tenantID, err, map[string]any{"type": request.Type})
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.auditInfo("task_started", tenantID, map[string]any{"task_id": task.ID, "type": task.Type})
+	s.auditInfo(r.Context(), "task_started", tenantID, map[string]any{"task_id": task.ID, "type": task.Type})
 	writeJSON(w, http.StatusAccepted, task)
 }
 
@@ -95,11 +95,11 @@ func (s *Server) taskAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.auditError("task_action_failed", tenantID, err, map[string]any{"task_id": parts[0], "action": parts[1]})
+		s.auditError(r.Context(), "task_action_failed", tenantID, err, map[string]any{"task_id": parts[0], "action": parts[1]})
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.auditInfo("task_action_applied", tenantID, map[string]any{"task_id": task.ID, "action": parts[1], "status": task.Status})
+	s.auditInfo(r.Context(), "task_action_applied", tenantID, map[string]any{"task_id": task.ID, "action": parts[1], "status": task.Status})
 	if parts[1] == "retry" {
 		writeJSON(w, http.StatusAccepted, task)
 		return

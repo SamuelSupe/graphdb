@@ -49,7 +49,7 @@ type ReaderCacheStatus struct {
 
 func NewReaderCache(store *TenantStore, ttl time.Duration) *ReaderCache {
 	if ttl <= 0 {
-		ttl = 2 * time.Second
+		ttl = 15 * time.Second
 	}
 	return &ReaderCache{
 		Store:   store,

@@ -14,6 +14,11 @@ Production write boundary is one active writer process per tenant. Writer lease
 and manifest CAS protect against accidental duplicate or stale writer processes;
 they are not a multi-writer scheduler.
 
+On graceful shutdown, GraphDB drains HTTP requests and retires writer leases
+that still match the exiting instance's owner and fence. Active background-task
+leases and failed conditional updates are left to expire, as are leases after a
+crash or forced termination.
+
 Readers are independent. They keep local cache but object storage remains the
 source of truth.
 
@@ -51,7 +56,7 @@ Server:
 
 - `GRAPHDB_ADDR=:8080`
 - `GRAPHDB_PREFIX=graphdb`
-- `GRAPHDB_POLL_INTERVAL=2s`
+- `GRAPHDB_POLL_INTERVAL=15s`
 - `GRAPHDB_INSTANCE_ID=<stable-instance-name>`
 
 Query admission:
@@ -69,14 +74,14 @@ Read path:
 - `GRAPHDB_READ_OBJECT_SINGLEFLIGHT=true`
 - `GRAPHDB_PARQUET_DECODE_MAX_CONCURRENT=2`
 - `GRAPHDB_READER_INDEX_CACHE_MAX_BYTES=256MiB`
-- `GRAPHDB_READER_CATCHUP_TIMEOUT=2s`
+- `GRAPHDB_READER_CATCHUP_TIMEOUT=20s`
 
 Write path:
 
 - `GRAPHDB_WRITE_MAX_CONCURRENT=32`
 - `GRAPHDB_WRITE_MAX_PER_TENANT=1`
 - `GRAPHDB_WRITE_QUEUE_TIMEOUT=2s`
-- `GRAPHDB_WRITE_EXECUTION_TIMEOUT=90s`
+- `GRAPHDB_WRITE_EXECUTION_TIMEOUT=5s`
 - `GRAPHDB_WRITE_MAX_COMMIT_TAIL=300`
 - `GRAPHDB_WRITE_CACHE_MAX_BYTES=512MiB`
 - `GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES=32MiB`
