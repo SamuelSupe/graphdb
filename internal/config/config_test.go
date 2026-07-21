@@ -17,14 +17,25 @@ func TestLoadDefaultsWriteExecutionTimeoutToFiveSeconds(t *testing.T) {
 	}
 }
 
-func TestLoadDefaultsReaderCatchupTimeoutToFiveSeconds(t *testing.T) {
+func TestLoadDefaultsPollIntervalToFifteenSeconds(t *testing.T) {
 	setLocalConfigEnv(t)
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.ReaderCatchupTimeout != 5*time.Second {
-		t.Fatalf("reader catch-up timeout = %s, want 5s", cfg.ReaderCatchupTimeout)
+	if cfg.PollInterval != 15*time.Second {
+		t.Fatalf("poll interval = %s, want 15s", cfg.PollInterval)
+	}
+}
+
+func TestLoadDefaultsReaderCatchupTimeoutToTwentySeconds(t *testing.T) {
+	setLocalConfigEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.ReaderCatchupTimeout != 20*time.Second {
+		t.Fatalf("reader catch-up timeout = %s, want 20s", cfg.ReaderCatchupTimeout)
 	}
 }
 

@@ -795,7 +795,7 @@ Error contract:
   include tenant, catalog version, object key, and catalog content hash.
 - `GRAPHDB_READER_CATCHUP_TIMEOUT` controls the per-request reader catch-up
   window for strongly fresh reads, including `min_version` reads. The default is
-  `5s`.
+  `20s`.
 - `GRAPHDB_READ_MAX_CONCURRENT`, `GRAPHDB_READ_MAX_PER_TENANT`, and
   `GRAPHDB_READ_QUEUE_TIMEOUT` protect non-query read APIs such as scan, entity
   lookup, and snapshot export. Query APIs keep using the query admission
@@ -861,7 +861,7 @@ flags without changing process-wide defaults.
 - `GRAPHDB_ADDR=:8080`
 - `GRAPHDB_PREFIX=graphdb`
 - `GRAPHDB_DATA_DIR=.graphdb`
-- `GRAPHDB_POLL_INTERVAL=2s`
+- `GRAPHDB_POLL_INTERVAL=15s`
 - `GRAPHDB_QUERY_MAX_CONCURRENT=64`
 - `GRAPHDB_QUERY_MAX_PER_TENANT=32`
 - `GRAPHDB_QUERY_QUEUE_TIMEOUT=5s`
