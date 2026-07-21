@@ -65,7 +65,12 @@ func (s *Server) currentQueryCatalog(ctx context.Context, tenantID string, expec
 	defer func() {
 		setReadMemoSpanAttributes(span, cached, catalog.Version)
 		if span != nil {
-			span.SetAttributes(attribute.Bool("graphdb.index.catalog_available", err == nil))
+			span.SetAttributes(
+				attribute.Bool("graphdb.index.catalog_available", err == nil),
+				attribute.Int64("graphdb.index.catalog_version", catalog.Version),
+				attribute.Int("graphdb.index.entity_pages", len(catalog.EntityPages)),
+				attribute.Int("graphdb.index.edge_shards", len(catalog.EdgeShards)),
+			)
 		}
 		spanErr := err
 		if errors.Is(err, storage.ErrNotFound) {

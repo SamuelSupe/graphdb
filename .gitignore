@@ -5,6 +5,8 @@ coverage.out
 dist/
 soak-runs/
 .idea/
+__pycache__/
+*.pyc
 /graphdb
 /image/cmd/
 /image/linux-amd64/

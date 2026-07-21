@@ -241,6 +241,37 @@ func TestLazyQueryNestsPersistedScanUnderQueryOperator(t *testing.T) {
 	assertSpanAttribute(t, persistedScan, "graphdb.index_lookup.physical_entities_examined", int64(1))
 }
 
+func TestLazyQueryUsesExactCompactedSnapshotWhenIndexCatalogIsMissing(t *testing.T) {
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	if _, err := store.Commit(context.Background(), "tenant-a", graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "service:a", Kind: "service"}},
+	}, storage.CommitOptions{}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if _, err := store.Compact(context.Background(), "tenant-a"); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+
+	recorder := installSpanRecorder(t)
+	handler := (&Server{Store: store, Mode: "all", Admission: NewQueryAdmission(1, 1, 0)}).Handler()
+	rr := serveJSON(handler, http.MethodPost, "/v1/query", "tenant-a", query.Request{Op: "match", Kind: "service", Limit: 5})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("query = %d body=%s", rr.Code, rr.Body.String())
+	}
+
+	spans := recorder.Ended()
+	execute := requireRecordedSpan(t, spans, "graphdb.query.execute.execute_query")
+	assertSpanAttribute(t, execute, "graphdb.query.execution_path", "lazy_index")
+	assertSpanAttribute(t, execute, "graphdb.query.lazy_catalog_source", "snapshot_catalog")
+	assertSpanAttribute(t, execute, "graphdb.query.lazy_catalog_version", int64(1))
+	assertSpanAttribute(t, execute, "graphdb.query.lazy_eligible", true)
+	for _, span := range spans {
+		if span.Name() == "graphdb.query.execute.read_graph_view" {
+			t.Fatal("snapshot-backed lazy query unexpectedly materialized the graph")
+		}
+	}
+}
+
 func TestCommitKeepsExistingTraceNames(t *testing.T) {
 	recorder := installSpanRecorder(t)
 	handler := (&Server{Store: storage.NewTenantStore(storage.NewMemoryStore(), "test"), Mode: "reader"}).Handler()

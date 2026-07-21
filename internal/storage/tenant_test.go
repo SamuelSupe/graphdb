@@ -1099,8 +1099,8 @@ func TestReaderCacheRefreshAndLoadShareTenantLoad(t *testing.T) {
 		t.Fatal("load during refresh did not observe refreshed graph")
 	}
 	<-refreshDone
-	if got := counting.Count(); got != 2 {
-		t.Fatalf("commit object reads = %d, want one shared refresh/load of two commits", got)
+	if got := counting.Count(); got != 1 {
+		t.Fatalf("commit object reads = %d, want only the new commit during shared incremental refresh", got)
 	}
 }
 

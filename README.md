@@ -893,6 +893,7 @@ flags without changing process-wide defaults.
 - `GRAPHDB_PARQUET_DECODE_MAX_CONCURRENT=2`
 - `GRAPHDB_READER_INDEX_CACHE_MAX_BYTES=256MiB`
 - `GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES=32MiB`
+- `GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY=8` bounds parallel snapshot page and edge-shard loads on Reader cache misses.
 - `GRAPHDB_INDEX_ENTITY_RECORDS=false`
 - `GRAPHDB_INGEST_COLLECTOR_STATUS_MATERIALIZED=true`
 - `GRAPHDB_OTLP_ENDPOINT=http://otel-collector:4318/v1/traces`
