@@ -38,14 +38,14 @@ func (s *Server) replayDeadLetters(w http.ResponseWriter, r *http.Request) {
 		if replayReportChangedData(report) {
 			s.invalidate(tenantID)
 		}
-		s.auditError("deadletter_replay_failed", tenantID, err, map[string]any{"source": source, "limit": limit})
+		s.auditError(r.Context(), "deadletter_replay_failed", tenantID, err, map[string]any{"source": source, "limit": limit})
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if replayReportChangedData(report) {
 		s.invalidate(tenantID)
 	}
-	s.auditInfo("deadletter_replay_completed", tenantID, map[string]any{
+	s.auditInfo(r.Context(), "deadletter_replay_completed", tenantID, map[string]any{
 		"source": source, "limit": limit, "replayed": report.Replayed, "resolved": report.Resolved, "failed": report.Failed,
 	})
 	writeJSON(w, http.StatusOK, report)

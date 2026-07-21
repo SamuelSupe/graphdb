@@ -108,7 +108,7 @@ func Load() (Config, error) {
 		IndexHealthInterval:               30 * time.Second,
 		MaintenanceInterval:               30 * time.Second,
 		TenantUsageCacheTTL:               60 * time.Second,
-		ReaderCatchupTimeout:              2 * time.Second,
+		ReaderCatchupTimeout:              5 * time.Second,
 		ReaderIndexCacheEntries:           4096,
 		ReaderIndexCacheMaxBytes:          256 * 1024 * 1024,
 		IndexEntityRecords:                false,

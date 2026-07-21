@@ -70,7 +70,7 @@ func (o *Observability) checkKnownTenantIndexes(ctx context.Context, check func(
 		status, issues, err := check(ctx, tenantID)
 		if err != nil {
 			if o.Logger != nil {
-				o.Logger.Error("index_health_check_failed", map[string]any{"tenant": tenantID, "error": err.Error()})
+				o.Logger.ErrorContext(ctx, "index_health_check_failed", map[string]any{"tenant": tenantID, "error": err.Error()})
 			}
 			if o.Metrics != nil {
 				o.Metrics.RecordIndexHealth(tenantID, "error", 1)

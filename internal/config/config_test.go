@@ -17,6 +17,17 @@ func TestLoadDefaultsWriteExecutionTimeoutToFiveSeconds(t *testing.T) {
 	}
 }
 
+func TestLoadDefaultsReaderCatchupTimeoutToFiveSeconds(t *testing.T) {
+	setLocalConfigEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.ReaderCatchupTimeout != 5*time.Second {
+		t.Fatalf("reader catch-up timeout = %s, want 5s", cfg.ReaderCatchupTimeout)
+	}
+}
+
 func TestLoadRejectsNegativeQueryAdmissionLimits(t *testing.T) {
 	cases := []string{
 		"GRAPHDB_QUERY_MAX_CONCURRENT",

@@ -28,14 +28,14 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	result, err := s.Store.Ingest(writeCtx, tenantID, request)
 	if err != nil {
-		if s.writeBackpressureIfNeeded(w, tenantID, err) {
+		if s.writeBackpressureIfNeeded(r.Context(), w, tenantID, err) {
 			return
 		}
 		if writeCtx.Err() != nil {
 			if ingestMayHaveChangedData(result) {
 				s.invalidate(tenantID)
 			}
-			s.auditError("ingest_timeout", tenantID, err, map[string]any{
+			s.auditError(r.Context(), "ingest_timeout", tenantID, err, map[string]any{
 				"source": request.Source, "collector_id": request.CollectorID, "batch_id": result.BatchID,
 			})
 			writeRequestError(w, writeCtx.Err())
@@ -43,13 +43,13 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 		}
 		if ingestMayHaveChangedData(result) {
 			s.invalidate(tenantID)
-			s.auditError("ingest_metadata_failed", tenantID, err, map[string]any{
+			s.auditError(r.Context(), "ingest_metadata_failed", tenantID, err, map[string]any{
 				"source": request.Source, "collector_id": request.CollectorID, "batch_id": result.BatchID,
 			})
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		s.auditError("ingest_failed", tenantID, err, map[string]any{
+		s.auditError(r.Context(), "ingest_failed", tenantID, err, map[string]any{
 			"source": request.Source, "collector_id": request.CollectorID, "batch_id": request.BatchID,
 		})
 		writeErrorErr(w, http.StatusBadRequest, err)
@@ -62,7 +62,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 		s.obs().Metrics.RecordIngestSuppressed(tenantID, request.Source, result.Suppressed)
 		s.recordIngestConflictResources(tenantID, result.Conflicts)
 	}
-	s.auditInfo("ingest_completed", tenantID, map[string]any{
+	s.auditInfo(r.Context(), "ingest_completed", tenantID, map[string]any{
 		"source": request.Source, "collector_id": request.CollectorID, "batch_id": result.BatchID,
 		"applied": result.Applied, "failed": result.Failed, "suppressed": result.Suppressed, "skipped": result.Skipped,
 	})

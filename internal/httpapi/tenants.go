@@ -79,11 +79,11 @@ func (s *Server) createTenant(w http.ResponseWriter, r *http.Request) {
 		Name: request.Name, Description: request.Description, Labels: request.Labels, Metadata: request.Metadata, Config: request.Config, SourcePolicy: request.SourcePolicy,
 	})
 	if err != nil {
-		s.auditError("tenant_create_failed", request.TenantID, err, map[string]any{})
+		s.auditError(r.Context(), "tenant_create_failed", request.TenantID, err, map[string]any{})
 		writeTenantLifecycleError(w, err)
 		return
 	}
-	s.auditInfo("tenant_created", request.TenantID, map[string]any{"status": info.Status})
+	s.auditInfo(r.Context(), "tenant_created", request.TenantID, map[string]any{"status": info.Status})
 	writeJSON(w, http.StatusOK, info)
 }
 
@@ -117,11 +117,11 @@ func (s *Server) updateTenantMetadata(w http.ResponseWriter, r *http.Request) {
 		Name: request.Name, Description: request.Description, Labels: request.Labels, Metadata: request.Metadata,
 	})
 	if err != nil {
-		s.auditError("tenant_metadata_update_failed", tenantID, err, map[string]any{})
+		s.auditError(r.Context(), "tenant_metadata_update_failed", tenantID, err, map[string]any{})
 		writeTenantLifecycleError(w, err)
 		return
 	}
-	s.auditInfo("tenant_metadata_updated", tenantID, map[string]any{"status": info.Status})
+	s.auditInfo(r.Context(), "tenant_metadata_updated", tenantID, map[string]any{"status": info.Status})
 	writeJSON(w, http.StatusOK, info)
 }
 
@@ -136,12 +136,12 @@ func (s *Server) setTenantLifecycleStatus(w http.ResponseWriter, r *http.Request
 	}
 	info, err := s.Store.SetTenantStatus(r.Context(), tenantID, status)
 	if err != nil {
-		s.auditError("tenant_status_update_failed", tenantID, err, map[string]any{"status": status})
+		s.auditError(r.Context(), "tenant_status_update_failed", tenantID, err, map[string]any{"status": status})
 		writeTenantLifecycleError(w, err)
 		return
 	}
 	s.invalidate(tenantID)
-	s.auditInfo("tenant_status_updated", tenantID, map[string]any{"status": info.Status})
+	s.auditInfo(r.Context(), "tenant_status_updated", tenantID, map[string]any{"status": info.Status})
 	writeJSON(w, http.StatusOK, info)
 }
 
@@ -156,12 +156,12 @@ func (s *Server) softDeleteTenant(w http.ResponseWriter, r *http.Request) {
 	}
 	info, err := s.Store.SetTenantStatus(r.Context(), tenantID, storage.TenantStatusDeleted)
 	if err != nil {
-		s.auditError("tenant_status_update_failed", tenantID, err, map[string]any{"status": storage.TenantStatusDeleted})
+		s.auditError(r.Context(), "tenant_status_update_failed", tenantID, err, map[string]any{"status": storage.TenantStatusDeleted})
 		writeTenantLifecycleError(w, err)
 		return
 	}
 	s.invalidate(tenantID)
-	s.auditInfo("tenant_status_updated", tenantID, map[string]any{"status": info.Status})
+	s.auditInfo(r.Context(), "tenant_status_updated", tenantID, map[string]any{"status": info.Status})
 	writeJSON(w, http.StatusOK, info)
 }
 
@@ -177,12 +177,12 @@ func (s *Server) purgeTenant(w http.ResponseWriter, r *http.Request) {
 	force := r.URL.Query().Get("force") == "true"
 	report, err := s.Store.PurgeTenant(r.Context(), tenantID, force)
 	if err != nil {
-		s.auditError("tenant_purge_failed", tenantID, err, map[string]any{"force": force})
+		s.auditError(r.Context(), "tenant_purge_failed", tenantID, err, map[string]any{"force": force})
 		writeTenantLifecycleError(w, err)
 		return
 	}
 	s.invalidate(tenantID)
-	s.auditInfo("tenant_purged", tenantID, map[string]any{"deleted": report.Deleted, "force": force})
+	s.auditInfo(r.Context(), "tenant_purged", tenantID, map[string]any{"deleted": report.Deleted, "force": force})
 	writeJSON(w, http.StatusOK, report)
 }
 
@@ -207,11 +207,11 @@ func (s *Server) cloneTenant(w http.ResponseWriter, r *http.Request) {
 		Metadata:       request.Metadata,
 	})
 	if err != nil {
-		s.auditError("tenant_clone_failed", sourceTenantID, err, map[string]any{"target_tenant": request.TargetTenantID})
+		s.auditError(r.Context(), "tenant_clone_failed", sourceTenantID, err, map[string]any{"target_tenant": request.TargetTenantID})
 		writeTenantLifecycleError(w, err)
 		return
 	}
-	s.auditInfo("tenant_cloned", sourceTenantID, map[string]any{"target_tenant": info.TenantID, "version": info.ManifestVersion})
+	s.auditInfo(r.Context(), "tenant_cloned", sourceTenantID, map[string]any{"target_tenant": info.TenantID, "version": info.ManifestVersion})
 	writeJSON(w, http.StatusAccepted, info)
 }
 
@@ -226,11 +226,11 @@ func (s *Server) backupTenant(w http.ResponseWriter, r *http.Request) {
 	}
 	task, err := s.Store.StartTask(r.Context(), tenantID, storage.TaskTypeTenantBackup, nil)
 	if err != nil {
-		s.auditError("tenant_backup_start_failed", tenantID, err, map[string]any{})
+		s.auditError(r.Context(), "tenant_backup_start_failed", tenantID, err, map[string]any{})
 		writeTenantLifecycleError(w, err)
 		return
 	}
-	s.auditInfo("tenant_backup_started", tenantID, map[string]any{"task_id": task.ID})
+	s.auditInfo(r.Context(), "tenant_backup_started", tenantID, map[string]any{"task_id": task.ID})
 	writeJSON(w, http.StatusAccepted, task)
 }
 
@@ -253,11 +253,11 @@ func (s *Server) restoreTenant(w http.ResponseWriter, r *http.Request) {
 		"dry_run":    request.DryRun,
 	})
 	if err != nil {
-		s.auditError("tenant_restore_start_failed", tenantID, err, map[string]any{"backup_key": request.BackupKey})
+		s.auditError(r.Context(), "tenant_restore_start_failed", tenantID, err, map[string]any{"backup_key": request.BackupKey})
 		writeTenantLifecycleError(w, err)
 		return
 	}
-	s.auditInfo("tenant_restore_started", tenantID, map[string]any{"task_id": task.ID, "backup_key": request.BackupKey})
+	s.auditInfo(r.Context(), "tenant_restore_started", tenantID, map[string]any{"task_id": task.ID, "backup_key": request.BackupKey})
 	writeJSON(w, http.StatusAccepted, task)
 }
 
@@ -289,11 +289,11 @@ func (s *Server) restoreDrillTenant(w http.ResponseWriter, r *http.Request) {
 	}
 	task, err := s.Store.StartTask(r.Context(), tenantID, storage.TaskTypeTenantRestoreDrill, params)
 	if err != nil {
-		s.auditError("tenant_restore_drill_start_failed", tenantID, err, map[string]any{"backup_key": request.BackupKey, "target_tenant": request.TargetTenantID})
+		s.auditError(r.Context(), "tenant_restore_drill_start_failed", tenantID, err, map[string]any{"backup_key": request.BackupKey, "target_tenant": request.TargetTenantID})
 		writeTenantLifecycleError(w, err)
 		return
 	}
-	s.auditInfo("tenant_restore_drill_started", tenantID, map[string]any{"task_id": task.ID, "backup_key": request.BackupKey, "target_tenant": request.TargetTenantID})
+	s.auditInfo(r.Context(), "tenant_restore_drill_started", tenantID, map[string]any{"task_id": task.ID, "backup_key": request.BackupKey, "target_tenant": request.TargetTenantID})
 	writeJSON(w, http.StatusAccepted, task)
 }
 

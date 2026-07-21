@@ -3,8 +3,10 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +15,8 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/observability"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/query"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+
+	"go.opentelemetry.io/otel/trace"
 )
 
 func TestMetricsEndpointRecordsHTTPQueryAndSuppressedConflicts(t *testing.T) {
@@ -91,5 +95,62 @@ func TestSlowQueryWritesStructuredLog(t *testing.T) {
 	text := log.String()
 	if !strings.Contains(text, `"event":"slow_query"`) || !strings.Contains(text, `"tenant":"tenant-a"`) || !strings.Contains(text, `"op":"match"`) {
 		t.Fatalf("slow query log missing fields:\n%s", text)
+	}
+}
+
+func TestRequestLogsIncludeTraceID(t *testing.T) {
+	traceID, err := trace.TraceIDFromHex("99a153b268f158faf1a58241898f8c17")
+	if err != nil {
+		t.Fatalf("parse trace ID: %v", err)
+	}
+	spanID, err := trace.SpanIDFromHex("cc7d5b840fec3d46")
+	if err != nil {
+		t.Fatalf("parse span ID: %v", err)
+	}
+	ctx := trace.ContextWithSpanContext(context.Background(), trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: traceID,
+		SpanID:  spanID,
+	}))
+
+	var log bytes.Buffer
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	handler := (&Server{Store: store, Mode: "all", Observability: observability.New(&log, 0)}).Handler()
+	body, err := json.Marshal(CommitRequest{Mutations: graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
+	}})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/commits", bytes.NewReader(body)).WithContext(ctx)
+	req.Header.Set("X-Tenant-ID", "tenant-a")
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("commit = %d body=%s", rr.Code, rr.Body.String())
+	}
+
+	wantedEvents := map[string]bool{"commit_applied": false, "http_request": false}
+	for _, line := range strings.Split(strings.TrimSpace(log.String()), "\n") {
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("decode log %q: %v", line, err)
+		}
+		event, ok := record["event"].(string)
+		if !ok {
+			continue
+		}
+		if _, wanted := wantedEvents[event]; !wanted {
+			continue
+		}
+		if got := record["trace_id"]; got != traceID.String() {
+			t.Fatalf("%s trace_id = %v, want %s", event, got, traceID)
+		}
+		wantedEvents[event] = true
+	}
+	for event, found := range wantedEvents {
+		if !found {
+			t.Fatalf("missing %s log in:\n%s", event, log.String())
+		}
 	}
 }

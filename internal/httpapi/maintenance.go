@@ -144,14 +144,14 @@ func (s *Server) maybeAutoCompact(ctx context.Context, tenantID string, manifest
 	next, err := s.Store.Compact(ctx, tenantID)
 	if err != nil {
 		report.addError(tenantID, "compact", err)
-		s.auditError("maintenance_compact_failed", tenantID, err, map[string]any{"reason": decision.Reason, "current": decision.Current, "threshold": decision.Threshold})
+		s.auditError(ctx, "maintenance_compact_failed", tenantID, err, map[string]any{"reason": decision.Reason, "current": decision.Current, "threshold": decision.Threshold})
 		return manifest
 	}
 	s.invalidate(tenantID)
 	report.Compacted++
 	tenantReport.Compacted = true
 	tenantReport.CompactReason = decision.Reason
-	s.auditInfo("maintenance_compact_applied", tenantID, map[string]any{"version": next.Version, "reason": decision.Reason, "current": decision.Current, "threshold": decision.Threshold})
+	s.auditInfo(ctx, "maintenance_compact_applied", tenantID, map[string]any{"version": next.Version, "reason": decision.Reason, "current": decision.Current, "threshold": decision.Threshold})
 	return next
 }
 
@@ -190,7 +190,7 @@ func (s *Server) autoCompactDecision(ctx context.Context, tenantID string, manif
 	usage, err := s.Store.TenantUsage(ctx, tenantID)
 	if err != nil {
 		report.addError(tenantID, "tenant_usage", err)
-		s.auditError("maintenance_usage_failed", tenantID, err, map[string]any{})
+		s.auditError(ctx, "maintenance_usage_failed", tenantID, err, map[string]any{})
 		return autoCompactDecision{}
 	}
 	if objectThreshold > 0 && usage.ObjectCount >= objectThreshold {
@@ -230,13 +230,13 @@ func (s *Server) maybeRunGC(ctx context.Context, tenantID string, now time.Time,
 	})
 	if err != nil {
 		report.addError(tenantID, "gc", err)
-		s.auditError("maintenance_gc_failed", tenantID, err, map[string]any{"keep_snapshots": keepSnapshots})
+		s.auditError(ctx, "maintenance_gc_failed", tenantID, err, map[string]any{"keep_snapshots": keepSnapshots})
 		return
 	}
 	s.markGC(tenantID, now, gcReport.Checkpoint)
 	report.GCRuns++
 	tenantReport.GCRun = true
-	s.auditInfo("maintenance_gc_completed", tenantID, map[string]any{
+	s.auditInfo(ctx, "maintenance_gc_completed", tenantID, map[string]any{
 		"manifest_version":    gcReport.ManifestVersion,
 		"deleted_snapshots":   gcReport.DeletedSnapshots,
 		"deleted_deadletters": gcReport.DeletedDeadLetters,
@@ -254,7 +254,7 @@ func (s *Server) maybeRebuildIndexes(ctx context.Context, tenantID string, confi
 	health, err := s.Store.IndexHealthWithOptions(ctx, tenantID, storage.IndexHealthOptions{})
 	if err != nil {
 		report.addError(tenantID, "index_health", err)
-		s.auditError("maintenance_index_health_failed", tenantID, err, map[string]any{})
+		s.auditError(ctx, "maintenance_index_health_failed", tenantID, err, map[string]any{})
 		return
 	}
 	tenantReport.IndexStatus = health.Status
@@ -264,13 +264,13 @@ func (s *Server) maybeRebuildIndexes(ctx context.Context, tenantID string, confi
 	task, err := s.Store.StartIndexRebuild(ctx, tenantID)
 	if err != nil {
 		report.addError(tenantID, "index_rebuild", err)
-		s.auditError("maintenance_index_rebuild_failed", tenantID, err, map[string]any{"status": health.Status})
+		s.auditError(ctx, "maintenance_index_rebuild_failed", tenantID, err, map[string]any{"status": health.Status})
 		return
 	}
 	report.IndexRebuilds++
 	tenantReport.IndexTaskID = task.ID
 	tenantReport.IndexTaskReused = task.Phase != "queued"
-	s.auditInfo("maintenance_index_rebuild_started", tenantID, map[string]any{"task_id": task.ID, "status": health.Status})
+	s.auditInfo(ctx, "maintenance_index_rebuild_started", tenantID, map[string]any{"task_id": task.ID, "status": health.Status})
 }
 
 func (s *Server) storageLayoutFindings(ctx context.Context, tenantID string, config storage.TenantMaintenanceConfig, report *MaintenanceReport) []StorageLayoutFinding {
@@ -286,7 +286,7 @@ func (s *Server) storageLayoutFindings(ctx context.Context, tenantID string, con
 	}
 	if err != nil {
 		report.addError(tenantID, "storage_layout", err)
-		s.auditError("maintenance_storage_layout_failed", tenantID, err, map[string]any{})
+		s.auditError(ctx, "maintenance_storage_layout_failed", tenantID, err, map[string]any{})
 		return nil
 	}
 	findings := make([]StorageLayoutFinding, 0)

@@ -794,7 +794,8 @@ Error contract:
   Parquet entity pages, edge shards, and secondary index shards. Cache keys
   include tenant, catalog version, object key, and catalog content hash.
 - `GRAPHDB_READER_CATCHUP_TIMEOUT` controls the per-request reader catch-up
-  window for `min_version` reads. The default is `2s`.
+  window for strongly fresh reads, including `min_version` reads. The default is
+  `5s`.
 - `GRAPHDB_READ_MAX_CONCURRENT`, `GRAPHDB_READ_MAX_PER_TENANT`, and
   `GRAPHDB_READ_QUEUE_TIMEOUT` protect non-query read APIs such as scan, entity
   lookup, and snapshot export. Query APIs keep using the query admission
