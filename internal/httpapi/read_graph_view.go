@@ -14,6 +14,7 @@ func (s *Server) withReadOnlyGraphForRead(ctx context.Context, tenantID string, 
 	ctx, span := startAPIPhase(ctx, "read_graph_view",
 		attribute.String("graphdb.tenant", tenantID),
 		attribute.Int64("graphdb.read.target_version", target.TargetVersion),
+		attribute.Bool("graphdb.read.allow_stale", target.AllowStale),
 		attribute.Bool("graphdb.reader_cache.configured", s.Cache != nil),
 	)
 	defer func() { endHTTPSpan(span, err) }()

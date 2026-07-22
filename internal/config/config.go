@@ -56,6 +56,7 @@ type Config struct {
 	ReaderIndexCacheMaxBytes          int64
 	ReaderIndexCacheDir               string
 	IndexEntityRecords                bool
+	SnapshotLoadConcurrency           int
 	EntityPagePackMaxBytes            int64
 	FaultObjectReadDelay              time.Duration
 	OTLPEndpoint                      string
@@ -112,6 +113,7 @@ func Load() (Config, error) {
 		ReaderIndexCacheEntries:           4096,
 		ReaderIndexCacheMaxBytes:          256 * 1024 * 1024,
 		IndexEntityRecords:                false,
+		SnapshotLoadConcurrency:           8,
 		EntityPagePackMaxBytes:            32 * 1024 * 1024,
 		OTLPEndpoint:                      os.Getenv("GRAPHDB_OTLP_ENDPOINT"),
 		ServiceName:                       getenv("GRAPHDB_SERVICE_NAME", "graphdb"),
@@ -238,6 +240,9 @@ func Load() (Config, error) {
 	}
 	cfg.ReaderIndexCacheDir = strings.TrimSpace(os.Getenv("GRAPHDB_READER_INDEX_CACHE_DIR"))
 	if err := loadBoolEnv("GRAPHDB_INDEX_ENTITY_RECORDS", &cfg.IndexEntityRecords); err != nil {
+		return Config{}, err
+	}
+	if err := loadIntEnv("GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY", &cfg.SnapshotLoadConcurrency); err != nil {
 		return Config{}, err
 	}
 	if err := loadBytesEnv("GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES", &cfg.EntityPagePackMaxBytes); err != nil {

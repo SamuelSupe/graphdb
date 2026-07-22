@@ -61,6 +61,7 @@ func TestLoadRejectsNegativeQueryAdmissionLimits(t *testing.T) {
 		"GRAPHDB_WRITER_OBJECT_CACHE_MAX_KEYS",
 		"GRAPHDB_READER_INDEX_CACHE_ENTRIES",
 		"GRAPHDB_READER_INDEX_CACHE_MAX_BYTES",
+		"GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY",
 		"GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES",
 	}
 	for _, key := range cases {
@@ -317,6 +318,7 @@ func TestLoadParsesReaderIndexCacheConfig(t *testing.T) {
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_ENTRIES", "123")
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_MAX_BYTES", "48MiB")
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_DIR", "/tmp/graphdb-index-cache")
+	t.Setenv("GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY", "6")
 	t.Setenv("GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES", "12MiB")
 	cfg, err := Load()
 	if err != nil {
@@ -327,6 +329,9 @@ func TestLoadParsesReaderIndexCacheConfig(t *testing.T) {
 	}
 	if cfg.ReadMaxConcurrent != 17 || cfg.ReadMaxPerTenant != 5 || cfg.ReadObjectMaxConcurrent != 23 || cfg.ReadObjectSingleflight || cfg.ParquetDecodeMaxConcurrent != 7 {
 		t.Fatalf("reader read-path config = %#v", cfg)
+	}
+	if cfg.SnapshotLoadConcurrency != 6 {
+		t.Fatalf("snapshot load concurrency = %d, want 6", cfg.SnapshotLoadConcurrency)
 	}
 	if cfg.EntityPagePackMaxBytes != 12*1024*1024 {
 		t.Fatalf("entity page pack max bytes = %d, want %d", cfg.EntityPagePackMaxBytes, 12*1024*1024)
@@ -532,6 +537,7 @@ func setLocalConfigEnv(t *testing.T) {
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_MAX_BYTES", "")
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_DIR", "")
 	t.Setenv("GRAPHDB_INDEX_ENTITY_RECORDS", "")
+	t.Setenv("GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY", "")
 	t.Setenv("GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES", "")
 	t.Setenv("GRAPHDB_FAULT_OBJECT_READ_DELAY", "")
 	t.Setenv("GRAPHDB_OTLP_ENDPOINT", "")

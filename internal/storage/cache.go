@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 type ReaderCache struct {
@@ -145,19 +147,20 @@ func (c *ReaderCache) load(ctx context.Context, tenantID string, minVersion int6
 		}
 		c.mu.Unlock()
 
-		load, ok, err := c.beginLoad(ctx, tenantID)
+		hasEntry := ok
+		load, acquired, err := c.beginLoad(ctx, tenantID)
 		if err != nil {
 			return nil, Manifest{}, err
 		}
-		if !ok {
+		if !acquired {
 			c.recordCache(tenantID, "wait")
 			continue
 		}
-		c.recordCache(tenantID, "miss")
-		g, loaded, err := c.Store.LoadAtLeast(ctx, tenantID, minVersion)
+		g, loaded, loadStatus, err := c.loadForManifest(ctx, tenantID, entry, hasEntry, manifest, minVersion)
+		c.recordCache(tenantID, loadStatus)
 		if err != nil {
 			c.finishLoad(tenantID, load)
-			c.recordCache(tenantID, "miss_error")
+			c.recordCache(tenantID, loadStatus+"_error")
 			return nil, Manifest{}, err
 		}
 		c.mu.Lock()
@@ -190,6 +193,20 @@ func (c *ReaderCache) load(ctx context.Context, tenantID string, minVersion int6
 	}
 }
 
+func (c *ReaderCache) loadForManifest(ctx context.Context, tenantID string, entry cacheEntry, hasEntry bool, manifest Manifest, minVersion int64) (*graph.Graph, Manifest, string, error) {
+	if hasEntry && manifest.Version >= minVersion && manifest.Version > entry.manifest.Version {
+		g, available, err := c.Store.advanceGraphToManifest(ctx, tenantID, entry.graph, entry.manifest, manifest)
+		if err != nil {
+			return nil, Manifest{}, "incremental", err
+		}
+		if available {
+			return g, manifest, "incremental", nil
+		}
+	}
+	g, loaded, err := c.Store.LoadAtLeast(ctx, tenantID, minVersion)
+	return g, loaded, "miss", err
+}
+
 func (c *ReaderCache) recordCache(tenantID string, status string) {
 	if c.Observer != nil {
 		c.Observer.RecordReaderCache(tenantID, status)
@@ -206,7 +223,12 @@ func (c *ReaderCache) beginLoad(ctx context.Context, tenantID string) (*cacheLoa
 	c.mu.Lock()
 	if current := c.loading[tenantID]; current != nil {
 		c.mu.Unlock()
-		if err := waitCacheLoad(ctx, current); err != nil {
+		waitCtx, span := startStorageSpan(ctx, "graphdb.storage.reader_cache.wait", tenantTraceAttr(tenantID))
+		started := time.Now()
+		err := waitCacheLoad(waitCtx, current)
+		span.SetAttributes(attribute.Int64("graphdb.reader_cache.wait_ms", time.Since(started).Milliseconds()))
+		endStorageSpan(span, err)
+		if err != nil {
 			return nil, false, err
 		}
 		return nil, false, nil
@@ -308,9 +330,11 @@ func (c *ReaderCache) refresh(ctx context.Context, tenantID string, markAccess b
 		}
 		return c.Load(ctx, tenantID)
 	}
-	g, loaded, err := c.Store.Load(ctx, tenantID)
+	g, loaded, loadStatus, err := c.loadForManifest(ctx, tenantID, entry, ok, manifest, manifest.Version)
+	c.recordCache(tenantID, loadStatus)
 	if err != nil {
 		c.finishLoad(tenantID, load)
+		c.recordCache(tenantID, loadStatus+"_error")
 		return nil, Manifest{}, err
 	}
 	c.mu.Lock()

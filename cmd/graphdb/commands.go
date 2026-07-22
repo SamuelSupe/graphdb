@@ -50,6 +50,7 @@ func run(args []string) error {
 	store.MaxWriteCacheBytes = cfg.WriteCacheMaxBytes
 	store.WriteEntityRecords = cfg.IndexEntityRecords
 	store.UseEntityRecordsForRead = cfg.IndexEntityRecords
+	store.SnapshotLoadConcurrency = cfg.SnapshotLoadConcurrency
 	store.EntityPagePackMaxBytes = cfg.EntityPagePackMaxBytes
 	store.MaterializeCollectorStatus = cfg.IngestCollectorStatusMaterialized
 	store.ConfigureIndexObjectCache(storage.IndexObjectCacheConfig{
@@ -385,6 +386,7 @@ Environment:
   GRAPHDB_READER_INDEX_CACHE_ENTRIES=4096
   GRAPHDB_READER_INDEX_CACHE_MAX_BYTES=256MiB
   GRAPHDB_READER_INDEX_CACHE_DIR=.graphdb/cache/index-objects
+  GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY=8
   GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES=32MiB
   GRAPHDB_FAULT_OBJECT_READ_DELAY=25ms
   GRAPHDB_OTLP_ENDPOINT=http://otel-collector:4318/v1/traces

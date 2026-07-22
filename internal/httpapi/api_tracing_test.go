@@ -131,6 +131,7 @@ func TestEntityListEmitsDetailedAPITrace(t *testing.T) {
 		"graphdb.entity.list.read_admission.acquire",
 		"graphdb.entity.list.read_target",
 		"graphdb.storage.scan.entities",
+		"graphdb.entity.list.encode_response",
 	} {
 		span := requireRecordedSpan(t, spans, name)
 		if span.Parent().SpanID() != top.SpanContext().SpanID() {
@@ -139,6 +140,11 @@ func TestEntityListEmitsDetailedAPITrace(t *testing.T) {
 	}
 	assertSpanAttribute(t, top, "graphdb.api.route", "GET /v1/entities")
 	assertSpanAttribute(t, top, "graphdb.api.result", "ok")
+	assertSpanAttribute(t, top, "graphdb.scan.kind", "host")
+	assertSpanAttribute(t, top, "graphdb.scan.requested_limit", int64(0))
+	assertSpanAttribute(t, top, "graphdb.scan.returned", int64(1))
+	assertSpanAttribute(t, top, "graphdb.scan.indexed_read", false)
+	assertSpanAttribute(t, top, "graphdb.read.allow_stale", false)
 	scan := requireRecordedSpan(t, spans, "graphdb.storage.scan.entities")
 	assertSpanAttribute(t, scan, "graphdb.scan.returned", int64(1))
 }
@@ -212,6 +218,29 @@ func TestQueryEmitsExecutionTrace(t *testing.T) {
 	assertSpanAttribute(t, filterProject, "graphdb.query.operator.scanned", int64(1))
 }
 
+func TestQueryTraceUsesEffectiveAllowStale(t *testing.T) {
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	if _, err := store.Commit(context.Background(), "tenant-a", graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
+	}, storage.CommitOptions{}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	recorder := installSpanRecorder(t)
+	handler := (&Server{Store: store, Mode: "all", Admission: NewQueryAdmission(1, 1, 0)}).Handler()
+	rr := serveJSON(handler, http.MethodPost, "/v1/query?allow_stale=true", "tenant-a", query.Request{Op: "match", Kind: "host"})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("query = %d body=%s", rr.Code, rr.Body.String())
+	}
+
+	spans := recorder.Ended()
+	assertSpanAttribute(t, requireRecordedSpan(t, spans, "graphdb.query.execute.http"), "graphdb.query.allow_stale", true)
+	assertSpanAttribute(t, requireRecordedSpan(t, spans, "graphdb.query.execute.execute_query"), "graphdb.query.allow_stale", true)
+	assertSpanAttribute(t, requireRecordedSpan(t, spans, "graphdb.query.execute.read_target"), "graphdb.read.allow_stale", true)
+	assertSpanAttribute(t, requireRecordedSpan(t, spans, "graphdb.query.execute.read_graph_view"), "graphdb.read.allow_stale", true)
+	assertSpanAttribute(t, requireRecordedSpan(t, spans, "graphdb.query.execute.load_graph"), "graphdb.read.allow_stale", true)
+}
+
 func TestLazyQueryNestsPersistedScanUnderQueryOperator(t *testing.T) {
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
 	if _, err := store.Commit(context.Background(), "tenant-a", graph.Mutations{
@@ -239,6 +268,37 @@ func TestLazyQueryNestsPersistedScanUnderQueryOperator(t *testing.T) {
 		t.Fatalf("persisted scan parent = %s, want entity scan %s", persistedScan.Parent().SpanID(), entityScan.SpanContext().SpanID())
 	}
 	assertSpanAttribute(t, persistedScan, "graphdb.index_lookup.physical_entities_examined", int64(1))
+}
+
+func TestLazyQueryUsesExactCompactedSnapshotWhenIndexCatalogIsMissing(t *testing.T) {
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	if _, err := store.Commit(context.Background(), "tenant-a", graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "service:a", Kind: "service"}},
+	}, storage.CommitOptions{}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if _, err := store.Compact(context.Background(), "tenant-a"); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+
+	recorder := installSpanRecorder(t)
+	handler := (&Server{Store: store, Mode: "all", Admission: NewQueryAdmission(1, 1, 0)}).Handler()
+	rr := serveJSON(handler, http.MethodPost, "/v1/query", "tenant-a", query.Request{Op: "match", Kind: "service", Limit: 5})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("query = %d body=%s", rr.Code, rr.Body.String())
+	}
+
+	spans := recorder.Ended()
+	execute := requireRecordedSpan(t, spans, "graphdb.query.execute.execute_query")
+	assertSpanAttribute(t, execute, "graphdb.query.execution_path", "lazy_index")
+	assertSpanAttribute(t, execute, "graphdb.query.lazy_catalog_source", "snapshot_catalog")
+	assertSpanAttribute(t, execute, "graphdb.query.lazy_catalog_version", int64(1))
+	assertSpanAttribute(t, execute, "graphdb.query.lazy_eligible", true)
+	for _, span := range spans {
+		if span.Name() == "graphdb.query.execute.read_graph_view" {
+			t.Fatal("snapshot-backed lazy query unexpectedly materialized the graph")
+		}
+	}
 }
 
 func TestCommitKeepsExistingTraceNames(t *testing.T) {
