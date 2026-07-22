@@ -131,6 +131,7 @@ func TestEntityListEmitsDetailedAPITrace(t *testing.T) {
 		"graphdb.entity.list.read_admission.acquire",
 		"graphdb.entity.list.read_target",
 		"graphdb.storage.scan.entities",
+		"graphdb.entity.list.encode_response",
 	} {
 		span := requireRecordedSpan(t, spans, name)
 		if span.Parent().SpanID() != top.SpanContext().SpanID() {
@@ -139,6 +140,11 @@ func TestEntityListEmitsDetailedAPITrace(t *testing.T) {
 	}
 	assertSpanAttribute(t, top, "graphdb.api.route", "GET /v1/entities")
 	assertSpanAttribute(t, top, "graphdb.api.result", "ok")
+	assertSpanAttribute(t, top, "graphdb.scan.kind", "host")
+	assertSpanAttribute(t, top, "graphdb.scan.requested_limit", int64(0))
+	assertSpanAttribute(t, top, "graphdb.scan.returned", int64(1))
+	assertSpanAttribute(t, top, "graphdb.scan.indexed_read", false)
+	assertSpanAttribute(t, top, "graphdb.read.allow_stale", false)
 	scan := requireRecordedSpan(t, spans, "graphdb.storage.scan.entities")
 	assertSpanAttribute(t, scan, "graphdb.scan.returned", int64(1))
 }
