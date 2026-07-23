@@ -1,5 +1,7 @@
 # Deployment And Operations
 
+[中文](deploy-ops.zh-CN.md)
+
 ## Runtime Modes
 
 ```sh
@@ -75,6 +77,7 @@ Read path:
 - `GRAPHDB_PARQUET_DECODE_MAX_CONCURRENT=2`
 - `GRAPHDB_READER_INDEX_CACHE_MAX_BYTES=256MiB`
 - `GRAPHDB_READER_CATCHUP_TIMEOUT=20s`
+- `GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY=8`
 
 Write path:
 
