@@ -1,10 +1,21 @@
 package graphdb
 
-import "context"
+import (
+	"context"
+	"net/url"
+	"strconv"
+)
+
+const (
+	writeQueueTimeoutQueryParameter     = "write_queue_timeout_ms"
+	writeExecutionTimeoutQueryParameter = "write_execution_timeout_ms"
+)
 
 type CommitOptions struct {
-	ExpectedVersion *int64
-	IdempotencyKey  string
+	ExpectedVersion         *int64
+	IdempotencyKey          string
+	WriteQueueTimeoutMS     *int64
+	WriteExecutionTimeoutMS *int64
 }
 
 type CommitRequest struct {
@@ -47,11 +58,18 @@ type EdgeCanonicalization struct {
 
 func (c *Client) Commit(ctx context.Context, mutations Mutations, options *CommitOptions) (out CommitResult, err error) {
 	request := CommitRequest{Mutations: mutations}
+	query := url.Values{}
 	if options != nil {
 		request.ExpectedVersion = options.ExpectedVersion
 		request.IdempotencyKey = options.IdempotencyKey
+		if options.WriteQueueTimeoutMS != nil {
+			query.Set(writeQueueTimeoutQueryParameter, strconv.FormatInt(*options.WriteQueueTimeoutMS, 10))
+		}
+		if options.WriteExecutionTimeoutMS != nil {
+			query.Set(writeExecutionTimeoutQueryParameter, strconv.FormatInt(*options.WriteExecutionTimeoutMS, 10))
+		}
 	}
-	err = c.doJSON(ctx, "POST", "/v1/commits", "", nil, request, &out)
+	err = c.doJSON(ctx, "POST", "/v1/commits", "", query, request, &out)
 	return out, err
 }
 

@@ -1,10 +1,13 @@
 package observability
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"sync"
 	"time"
+
+	"go.opentelemetry.io/otel/trace"
 )
 
 type Logger struct {
@@ -17,14 +20,22 @@ func NewLogger(out io.Writer) *Logger {
 }
 
 func (l *Logger) Info(event string, fields map[string]any) {
-	l.write("info", event, fields)
+	l.write(nil, "info", event, fields)
+}
+
+func (l *Logger) InfoContext(ctx context.Context, event string, fields map[string]any) {
+	l.write(ctx, "info", event, fields)
 }
 
 func (l *Logger) Error(event string, fields map[string]any) {
-	l.write("error", event, fields)
+	l.write(nil, "error", event, fields)
 }
 
-func (l *Logger) write(level string, event string, fields map[string]any) {
+func (l *Logger) ErrorContext(ctx context.Context, event string, fields map[string]any) {
+	l.write(ctx, "error", event, fields)
+}
+
+func (l *Logger) write(ctx context.Context, level string, event string, fields map[string]any) {
 	if l == nil || l.out == nil {
 		return
 	}
@@ -35,6 +46,12 @@ func (l *Logger) write(level string, event string, fields map[string]any) {
 	}
 	for key, value := range fields {
 		record[key] = value
+	}
+	if ctx != nil {
+		spanContext := trace.SpanContextFromContext(ctx)
+		if spanContext.HasTraceID() {
+			record["trace_id"] = spanContext.TraceID().String()
+		}
 	}
 	data, err := json.Marshal(record)
 	if err != nil {

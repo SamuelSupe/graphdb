@@ -56,6 +56,7 @@ type Config struct {
 	ReaderIndexCacheMaxBytes          int64
 	ReaderIndexCacheDir               string
 	IndexEntityRecords                bool
+	SnapshotLoadConcurrency           int
 	EntityPagePackMaxBytes            int64
 	FaultObjectReadDelay              time.Duration
 	OTLPEndpoint                      string
@@ -79,7 +80,7 @@ func Load() (Config, error) {
 		Addr:                              getenv("GRAPHDB_ADDR", ":8080"),
 		Mode:                              getenv("GRAPHDB_MODE", "all"),
 		Prefix:                            getenv("GRAPHDB_PREFIX", "graphdb"),
-		PollInterval:                      2 * time.Second,
+		PollInterval:                      15 * time.Second,
 		DataDir:                           getenv("GRAPHDB_DATA_DIR", ".graphdb"),
 		StoreKind:                         os.Getenv("GRAPHDB_STORAGE"),
 		QueryMaxConcurrent:                64,
@@ -94,7 +95,7 @@ func Load() (Config, error) {
 		WriteMaxConcurrent:                32,
 		WriteMaxPerTenant:                 1,
 		WriteQueueTimeout:                 2 * time.Second,
-		WriteExecutionTimeout:             90 * time.Second,
+		WriteExecutionTimeout:             5 * time.Second,
 		WriteObjectLatencyThreshold:       2 * time.Second,
 		WriteObjectErrorWindow:            30 * time.Second,
 		WriteObjectErrorThreshold:         1,
@@ -111,10 +112,11 @@ func Load() (Config, error) {
 		IndexHealthInterval:               30 * time.Second,
 		MaintenanceInterval:               30 * time.Second,
 		TenantUsageCacheTTL:               60 * time.Second,
-		ReaderCatchupTimeout:              2 * time.Second,
+		ReaderCatchupTimeout:              20 * time.Second,
 		ReaderIndexCacheEntries:           4096,
 		ReaderIndexCacheMaxBytes:          256 * 1024 * 1024,
 		IndexEntityRecords:                false,
+		SnapshotLoadConcurrency:           8,
 		EntityPagePackMaxBytes:            32 * 1024 * 1024,
 		OTLPEndpoint:                      os.Getenv("GRAPHDB_OTLP_ENDPOINT"),
 		ServiceName:                       getenv("GRAPHDB_SERVICE_NAME", "graphdb"),
@@ -244,6 +246,9 @@ func Load() (Config, error) {
 	}
 	cfg.ReaderIndexCacheDir = strings.TrimSpace(os.Getenv("GRAPHDB_READER_INDEX_CACHE_DIR"))
 	if err := loadBoolEnv("GRAPHDB_INDEX_ENTITY_RECORDS", &cfg.IndexEntityRecords); err != nil {
+		return Config{}, err
+	}
+	if err := loadIntEnv("GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY", &cfg.SnapshotLoadConcurrency); err != nil {
 		return Config{}, err
 	}
 	if err := loadBytesEnv("GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES", &cfg.EntityPagePackMaxBytes); err != nil {

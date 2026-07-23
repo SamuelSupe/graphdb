@@ -35,6 +35,7 @@ type Server struct {
 	UsageCacheTTL         time.Duration
 	maintenance           *maintenanceState
 	maintenanceOnce       sync.Once
+	maintenanceWG         sync.WaitGroup
 	usageCache            *tenantUsageCache
 }
 
@@ -151,9 +152,38 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	span.SetAttributes(attribute.String("graphdb.tenant", tenantID))
+	queueTimeout, err := writeQueueTimeoutFromRequest(r)
+	if err != nil {
+		span.SetAttributes(attribute.String("graphdb.commit.result", "invalid_write_queue_timeout"))
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if queueTimeout != nil {
+		span.SetAttributes(
+			attribute.Int64("graphdb.write_admission.queue_timeout_ms", queueTimeout.Milliseconds()),
+			attribute.Bool("graphdb.write_admission.queue_timeout_overridden", true),
+		)
+	}
+	effectiveQueueTimeout := s.WriteAdmission.QueueTimeout()
+	if queueTimeout != nil {
+		effectiveQueueTimeout = *queueTimeout
+	}
+	executionTimeout, err := writeExecutionTimeoutFromRequest(r)
+	if err != nil {
+		span.SetAttributes(attribute.String("graphdb.commit.result", "invalid_write_execution_timeout"))
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	effectiveExecutionTimeout := s.writeExecutionTimeout(executionTimeout)
+	span.SetAttributes(
+		attribute.Int64("graphdb.commit.write_queue_timeout_ms", effectiveQueueTimeout.Milliseconds()),
+		attribute.Int64("graphdb.commit.write_execution_timeout_ms", effectiveExecutionTimeout.Milliseconds()),
+		attribute.Int64("graphdb.write_execution.timeout_ms", effectiveExecutionTimeout.Milliseconds()),
+		attribute.Bool("graphdb.write_execution.timeout_overridden", executionTimeout != nil),
+	)
 
 	enterCtx, enterSpan := tracer.Start(r.Context(), "graphdb.commit.enter_write", trace.WithAttributes(attribute.String("graphdb.tenant", tenantID)))
-	release, ok := s.enterWrite(w, r.WithContext(enterCtx), tenantID)
+	release, ok := s.enterWrite(w, r.WithContext(enterCtx), tenantID, queueTimeout)
 	if !ok {
 		span.SetAttributes(attribute.String("graphdb.commit.result", "write_admission_rejected"))
 		endHTTPSpan(enterSpan, traceError("write admission rejected"))
@@ -172,11 +202,13 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 	decodeSpan.SetAttributes(commitRequestAttributes(request)...)
 	endHTTPSpan(decodeSpan, nil)
 
-	writeCtx, cancel := s.writeExecutionContext(r.Context())
+	writeCtx, cancel := s.writeExecutionContext(r.Context(), executionTimeout)
 	defer cancel()
 
 	storeCtx, storeSpan := tracer.Start(writeCtx, "graphdb.commit.store_commit", trace.WithAttributes(append([]attribute.KeyValue{
 		attribute.String("graphdb.tenant", tenantID),
+		attribute.Int64("graphdb.write_execution.timeout_ms", effectiveExecutionTimeout.Milliseconds()),
+		attribute.Bool("graphdb.write_execution.timeout_overridden", executionTimeout != nil),
 	}, commitRequestAttributes(request)...)...))
 	result, err := s.Store.CommitWithReport(storeCtx, tenantID, request.Mutations, storage.CommitOptions{
 		ExpectedVersion:          request.ExpectedVersion,
@@ -193,7 +225,7 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 	endHTTPSpan(storeSpan, err)
 	if err != nil {
 		spanErr = err
-		if s.writeBackpressureIfNeeded(w, tenantID, err) {
+		if s.writeBackpressureIfNeeded(r.Context(), w, tenantID, err) {
 			span.SetAttributes(attribute.String("graphdb.commit.result", "write_backpressure"))
 			return
 		}
@@ -201,19 +233,19 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 			if commitMayHaveChangedData(result) {
 				s.invalidate(tenantID)
 			}
-			s.auditError("commit_timeout", tenantID, err, map[string]any{"idempotency_key": request.IdempotencyKey})
+			s.auditError(r.Context(), "commit_timeout", tenantID, err, map[string]any{"idempotency_key": request.IdempotencyKey})
 			span.SetAttributes(attribute.String("graphdb.commit.result", "write_context_error"))
 			writeRequestError(w, writeCtx.Err())
 			return
 		}
 		if commitMayHaveChangedData(result) {
 			s.invalidate(tenantID)
-			s.auditError("commit_metadata_failed", tenantID, err, map[string]any{"idempotency_key": request.IdempotencyKey})
+			s.auditError(r.Context(), "commit_metadata_failed", tenantID, err, map[string]any{"idempotency_key": request.IdempotencyKey})
 			span.SetAttributes(attribute.String("graphdb.commit.result", "metadata_failed"))
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		s.auditError("commit_failed", tenantID, err, map[string]any{})
+		s.auditError(r.Context(), "commit_failed", tenantID, err, map[string]any{})
 		span.SetAttributes(attribute.String("graphdb.commit.result", "failed"))
 		writeErrorErr(w, http.StatusBadRequest, err)
 		return
@@ -228,7 +260,7 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 	))
 	s.invalidate(tenantID)
 	s.recordSuppressed(tenantID, result.Suppressed)
-	s.auditInfo("commit_applied", tenantID, map[string]any{
+	s.auditInfo(r.Context(), "commit_applied", tenantID, map[string]any{
 		"version": result.Version, "suppressed": len(result.Suppressed), "canonical_entities": len(result.CanonicalEntities), "canonical_edges": len(result.CanonicalEdges),
 	})
 	endHTTPSpan(afterSpan, nil)
@@ -396,12 +428,12 @@ func (s *Server) compact(w http.ResponseWriter, r *http.Request) {
 	}
 	manifest, err := s.Store.Compact(r.Context(), tenantID)
 	if err != nil {
-		s.auditError("compact_failed", tenantID, err, map[string]any{})
+		s.auditError(r.Context(), "compact_failed", tenantID, err, map[string]any{})
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	s.invalidate(tenantID)
-	s.auditInfo("compact_applied", tenantID, map[string]any{"version": manifest.Version})
+	s.auditInfo(r.Context(), "compact_applied", tenantID, map[string]any{"version": manifest.Version})
 	writeJSON(w, http.StatusOK, manifest)
 }
 
@@ -469,7 +501,7 @@ func (s *Server) observeHTTP(next http.Handler) http.Handler {
 		if recorder.status >= 500 {
 			span.SetStatus(codes.Error, http.StatusText(recorder.status))
 		}
-		obs.Logger.Info("http_request", map[string]any{
+		obs.Logger.InfoContext(r.Context(), "http_request", map[string]any{
 			"tenant": tenantID, "method": r.Method, "path": r.URL.Path, "route": route,
 			"status": recorder.status, "duration_ms": float64(duration.Microseconds()) / 1000,
 		})
@@ -568,13 +600,13 @@ func (s *Server) recordSuppressed(tenantID string, conflicts []graph.FieldConfli
 	}
 }
 
-func (s *Server) auditInfo(event string, tenantID string, fields map[string]any) {
+func (s *Server) auditInfo(ctx context.Context, event string, tenantID string, fields map[string]any) {
 	fields["tenant"] = tenantID
-	s.obs().Logger.Info(event, fields)
+	s.obs().Logger.InfoContext(ctx, event, fields)
 }
 
-func (s *Server) auditError(event string, tenantID string, err error, fields map[string]any) {
+func (s *Server) auditError(ctx context.Context, event string, tenantID string, err error, fields map[string]any) {
 	fields["tenant"] = tenantID
 	fields["error"] = err.Error()
-	s.obs().Logger.Error(event, fields)
+	s.obs().Logger.ErrorContext(ctx, event, fields)
 }

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
@@ -92,6 +93,16 @@ func queryRequestTraceAttributes(request query.Request) []attribute.KeyValue {
 		attribute.Bool("graphdb.query.where_expr_present", request.WhereExpr != nil),
 		attribute.Bool("graphdb.query.edge_where_expr_present", request.EdgeWhereExpr != nil),
 		attribute.Bool("graphdb.query.profile", request.Profile),
+	}
+}
+
+func setEffectiveQueryFreshnessTraceAttributes(ctx context.Context, span trace.Span, target readTarget) {
+	attrs := []attribute.KeyValue{
+		attribute.Bool("graphdb.query.allow_stale", target.AllowStale),
+	}
+	setAPITraceAttributes(ctx, attrs...)
+	if span != nil {
+		span.SetAttributes(attrs...)
 	}
 }
 

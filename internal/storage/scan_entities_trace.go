@@ -24,16 +24,24 @@ type entityScanTraceStats struct {
 	candidateIDsMatched     int
 	candidateIDsSelected    int
 	candidateScanDuration   time.Duration
+	objectBytesDuration     time.Duration
 	decodedCacheHits        int
 	decodedCacheMisses      int
 	cacheRevalidations      int
+	cacheRevalidationTime   time.Duration
 	rawCacheHits            int
 	objectLoads             int
+	rawCacheStores          int
+	rawCacheStoreDuration   time.Duration
+	decodedCacheStores      int
+	decodedCacheStoreTime   time.Duration
 	parquetDecodes          int
 	parquetDecodeDuration   time.Duration
 	parquetAdmissions       int
 	parquetAdmissionWait    time.Duration
 	entitiesExamined        int
+	pagesConsumed           int
+	consumeDuration         time.Duration
 	earlyStop               bool
 }
 
@@ -70,16 +78,24 @@ func (s *entityScanTraceStats) attrs() []attribute.KeyValue {
 		attribute.Int("graphdb.scan.candidate_ids_matched", s.candidateIDsMatched),
 		attribute.Int("graphdb.scan.candidate_ids_selected", s.candidateIDsSelected),
 		attribute.Int64("graphdb.scan.candidate_scan_ms", s.candidateScanDuration.Milliseconds()),
+		attribute.Int64("graphdb.scan.object_bytes_load_ms", s.objectBytesDuration.Milliseconds()),
 		attribute.Int("graphdb.scan.decoded_cache_hits", s.decodedCacheHits),
 		attribute.Int("graphdb.scan.decoded_cache_misses", s.decodedCacheMisses),
 		attribute.Int("graphdb.scan.cache_revalidations", s.cacheRevalidations),
+		attribute.Int64("graphdb.scan.cache_revalidation_ms", s.cacheRevalidationTime.Milliseconds()),
 		attribute.Int("graphdb.scan.raw_cache_hits", s.rawCacheHits),
 		attribute.Int("graphdb.scan.object_loads", s.objectLoads),
+		attribute.Int("graphdb.scan.raw_cache_stores", s.rawCacheStores),
+		attribute.Int64("graphdb.scan.raw_cache_store_ms", s.rawCacheStoreDuration.Milliseconds()),
+		attribute.Int("graphdb.scan.decoded_cache_stores", s.decodedCacheStores),
+		attribute.Int64("graphdb.scan.decoded_cache_store_ms", s.decodedCacheStoreTime.Milliseconds()),
 		attribute.Int("graphdb.scan.parquet_decodes", s.parquetDecodes),
 		attribute.Int64("graphdb.scan.parquet_decode_ms", s.parquetDecodeDuration.Milliseconds()),
 		attribute.Int("graphdb.scan.parquet_admissions", s.parquetAdmissions),
 		attribute.Int64("graphdb.scan.parquet_admission_wait_ms", s.parquetAdmissionWait.Milliseconds()),
 		attribute.Int("graphdb.scan.entities_examined", s.entitiesExamined),
+		attribute.Int("graphdb.scan.pages_consumed", s.pagesConsumed),
+		attribute.Int64("graphdb.scan.consume_ms", s.consumeDuration.Milliseconds()),
 		attribute.Bool("graphdb.scan.early_stop", s.earlyStop),
 	}
 }

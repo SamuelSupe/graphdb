@@ -29,6 +29,16 @@ build-dep:
   tags:
     - cloudcare-multiarch
 
+build-engine:
+  stage: build-dep
+  when: manual
+  script:
+    - docker buildx ls
+    - docker buildx create --driver docker-container --use
+    - docker buildx ls
+  tags:
+    - cloudcare-multiarch
+
 build-testing:
   stage: build
   resource_group: production

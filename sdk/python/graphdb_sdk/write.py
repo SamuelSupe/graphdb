@@ -4,13 +4,25 @@ from typing import Any
 
 
 class WriteMixin:
-    def commit(self, mutations: dict, expected_version: int | None = None, idempotency_key: str = "") -> dict:
+    def commit(
+        self,
+        mutations: dict,
+        expected_version: int | None = None,
+        idempotency_key: str = "",
+        write_queue_timeout_ms: int | None = None,
+        write_execution_timeout_ms: int | None = None,
+    ) -> dict:
         body: dict[str, Any] = {"mutations": mutations}
         if expected_version is not None:
             body["expected_version"] = expected_version
         if idempotency_key:
             body["idempotency_key"] = idempotency_key
-        return self._json("POST", "/v1/commits", body=body)
+        query = {}
+        if write_queue_timeout_ms is not None:
+            query["write_queue_timeout_ms"] = str(write_queue_timeout_ms)
+        if write_execution_timeout_ms is not None:
+            query["write_execution_timeout_ms"] = str(write_execution_timeout_ms)
+        return self._json("POST", "/v1/commits", query=query or None, body=body)
 
     def ingest(self, batch: dict) -> dict:
         return self._json("POST", "/v1/ingest/batches", body=batch)

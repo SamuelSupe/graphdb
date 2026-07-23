@@ -13,8 +13,13 @@ GRAPHDB_MODE=all|writer|reader
 - `reader`：读取和查询进程。
 
 生产环境每个租户只能有一个活跃 writer。writer lease 和 manifest CAS
-用于防止重复或陈旧 writer，不是多 writer 调度器。reader 相互独立，维护
-本地缓存，但对象存储仍是事实来源。
+用于防止重复或陈旧 writer，不是多 writer 调度器。
+
+GraphDB 优雅退出时会先排空 HTTP 请求，然后退休仍与当前实例 owner 和 fence
+匹配的 writer lease。存在活跃后台任务的 lease、条件更新失败的 lease，以及
+进程崩溃或被强制终止后的 lease，仍依赖租约过期机制释放。
+
+reader 相互独立，维护本地缓存，但对象存储仍是事实来源。
 
 ## 对象存储
 
@@ -50,7 +55,7 @@ GRAPHDB_PREFIX=graphdb
 
 - `GRAPHDB_ADDR=:8080`
 - `GRAPHDB_PREFIX=graphdb`
-- `GRAPHDB_POLL_INTERVAL=2s`
+- `GRAPHDB_POLL_INTERVAL=15s`
 - `GRAPHDB_INSTANCE_ID=<stable-instance-name>`
 
 查询准入：
@@ -68,14 +73,15 @@ GRAPHDB_PREFIX=graphdb
 - `GRAPHDB_READ_OBJECT_SINGLEFLIGHT=true`
 - `GRAPHDB_PARQUET_DECODE_MAX_CONCURRENT=2`
 - `GRAPHDB_READER_INDEX_CACHE_MAX_BYTES=256MiB`
-- `GRAPHDB_READER_CATCHUP_TIMEOUT=2s`
+- `GRAPHDB_READER_CATCHUP_TIMEOUT=20s`
+- `GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY=8`
 
 写入路径：
 
 - `GRAPHDB_WRITE_MAX_CONCURRENT=32`
 - `GRAPHDB_WRITE_MAX_PER_TENANT=1`
 - `GRAPHDB_WRITE_QUEUE_TIMEOUT=2s`
-- `GRAPHDB_WRITE_EXECUTION_TIMEOUT=90s`
+- `GRAPHDB_WRITE_EXECUTION_TIMEOUT=5s`
 - `GRAPHDB_WRITE_MAX_COMMIT_TAIL=300`
 - `GRAPHDB_WRITE_CACHE_MAX_BYTES=512MiB`
 - `GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES=32MiB`

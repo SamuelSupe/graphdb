@@ -47,6 +47,8 @@ reader, _ := graphdb.NewClient("http://127.0.0.1:38081", graphdb.WithTenant("dem
 ### Go: Direct Commit
 
 ```go
+writeQueueTimeoutMS := int64(10000)
+writeExecutionTimeoutMS := int64(120000)
 result, err := writer.Commit(ctx, graphdb.Mutations{
     UpsertCITypes: []graphdb.CIType{{
         Name: "host",
@@ -64,7 +66,11 @@ result, err := writer.Commit(ctx, graphdb.Mutations{
     UpsertEdges: []graphdb.Edge{{
         ID: "collector-edge-1", Type: "runs_on", From: "service:api", To: "host:1",
     }},
-}, &graphdb.CommitOptions{IdempotencyKey: "batch-001"})
+}, &graphdb.CommitOptions{
+    IdempotencyKey: "batch-001",
+    WriteQueueTimeoutMS: &writeQueueTimeoutMS,
+    WriteExecutionTimeoutMS: &writeExecutionTimeoutMS,
+})
 if err != nil {
     return err
 }
@@ -182,6 +188,8 @@ result = writer.commit(
         ]
     },
     idempotency_key="batch-001",
+    write_queue_timeout_ms=10000,
+    write_execution_timeout_ms=120000,
 )
 print(result["version"], result.get("skipped"))
 ```

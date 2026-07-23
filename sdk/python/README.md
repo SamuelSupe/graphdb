@@ -16,7 +16,8 @@ result = client.commit({
     "upsert_entities": [
         {"id": "host:1", "kind": "host", "fields": {"hostname": "app-01"}}
     ]
-}, idempotency_key="batch-001")
+}, idempotency_key="batch-001", write_queue_timeout_ms=10000,
+   write_execution_timeout_ms=120000)
 ```
 
 See [../../docs/user/sdk.md](../../docs/user/sdk.md) for the full user guide.
