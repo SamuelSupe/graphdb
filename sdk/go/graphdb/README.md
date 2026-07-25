@@ -21,5 +21,8 @@ result, err := client.Commit(ctx, graphdb.Mutations{
 }, &graphdb.CommitOptions{IdempotencyKey: "batch-001"})
 ```
 
+Use `client.AsyncCommit(ctx, mutations)` when in-memory acceptance is
+sufficient and the caller does not require a durable per-request version.
+
 See [../../docs/user/sdk.md](../../../docs/user/sdk.md) for the full user
 guide.

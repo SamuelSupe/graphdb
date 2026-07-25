@@ -15,6 +15,8 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	writeMetrics := s.startWriteRequestMetrics(tenantID, "ingest")
+	defer writeMetrics.finish()
 	release, ok := s.enterWrite(w, r, tenantID, nil)
 	if !ok {
 		return
@@ -24,6 +26,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &request, maxWriteRequestBytes) {
 		return
 	}
+	writeMetrics.setPayload(ingestMutationCount(request), len(request.Items))
 	writeCtx, cancel := s.writeExecutionContext(r.Context(), nil)
 	defer cancel()
 	result, err := s.Store.Ingest(writeCtx, tenantID, request)
@@ -70,6 +73,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 	if result.Failed > 0 {
 		status = http.StatusMultiStatus
 	}
+	writeMetrics.succeed()
 	writeJSON(w, status, result)
 }
 

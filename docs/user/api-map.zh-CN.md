@@ -38,6 +38,7 @@
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
 | `POST` | `/v1/commits` | 原子图变更提交。 |
+| `POST` | `/v1/async_commits` | 按租户暂存于内存，达到阈值后合并持久化。 |
 | `POST` | `/v1/ingest/batches` | 采集批次写入。 |
 | `GET` | `/v1/ingest/collectors/{source}/{collector_id}` | 采集器状态。 |
 | `GET` | `/v1/ingest/deadletters/{source}` | 列出死信。 |

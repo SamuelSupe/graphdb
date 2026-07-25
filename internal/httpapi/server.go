@@ -33,10 +33,13 @@ type Server struct {
 	QueryRegistry         *RunningQueryRegistry
 	Observability         *observability.Observability
 	UsageCacheTTL         time.Duration
+	AsyncCommitConfig     AsyncCommitConfig
 	maintenance           *maintenanceState
 	maintenanceOnce       sync.Once
 	maintenanceWG         sync.WaitGroup
 	usageCache            *tenantUsageCache
+	asyncCommits          *asyncCommitBuffer
+	asyncCommitsOnce      sync.Once
 }
 
 type CommitRequest struct {
@@ -69,6 +72,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/tenants/", s.tenantLifecycle)
 	mux.HandleFunc("GET /v1/tenant-usage", s.tenantUsage)
 	mux.HandleFunc("POST /v1/commits", s.commit)
+	mux.HandleFunc("POST /v1/async_commits", s.asyncCommit)
 	mux.HandleFunc("POST /v1/ingest/batches", s.ingest)
 	mux.HandleFunc("GET /v1/ingest/collectors/", s.collectorStatus)
 	mux.HandleFunc("GET /v1/ingest/deadletters/", s.listDeadLetters)
@@ -151,6 +155,8 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		span.SetAttributes(attribute.String("graphdb.commit.result", "tenant_required"))
 		return
 	}
+	writeMetrics := s.startWriteRequestMetrics(tenantID, "commit")
+	defer writeMetrics.finish()
 	span.SetAttributes(attribute.String("graphdb.tenant", tenantID))
 	queueTimeout, err := writeQueueTimeoutFromRequest(r)
 	if err != nil {
@@ -199,22 +205,92 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		endHTTPSpan(decodeSpan, traceError("decode commit request failed"))
 		return
 	}
+	mutationTotal := mutationCount(request.Mutations)
+	writeMetrics.setPayload(mutationTotal, mutationTotal)
 	decodeSpan.SetAttributes(commitRequestAttributes(request)...)
 	endHTTPSpan(decodeSpan, nil)
 
 	writeCtx, cancel := s.writeExecutionContext(r.Context(), executionTimeout)
 	defer cancel()
 
+	commitMutations := request.Mutations
+	var idempotencyMutations *graph.Mutations
+	var pendingAsync asyncCommitBatch
+	restorePendingAsync := false
+	if s.AsyncCommitConfig.MergeOnCommit {
+		pendingAsync = s.asyncCommitRuntime().takePendingForCommit(tenantID)
+		if pendingAsync.Requests > 0 {
+			combined := graph.Mutations{}
+			appendMutations(&combined, pendingAsync.Mutations)
+			appendMutations(&combined, request.Mutations)
+			commitMutations = combined
+			original := request.Mutations
+			idempotencyMutations = &original
+			restorePendingAsync = true
+			defer func() {
+				if restorePendingAsync {
+					s.asyncCommitRuntime().restorePendingAfterCommit(tenantID, pendingAsync)
+				}
+			}()
+		}
+	}
+	span.SetAttributes(
+		attribute.Bool("graphdb.commit.async_merge_enabled", s.AsyncCommitConfig.MergeOnCommit),
+		attribute.Int("graphdb.commit.async_requests_merged", pendingAsync.Requests),
+		attribute.Int("graphdb.commit.async_mutations_merged", pendingAsync.MutationsCount),
+	)
+
 	storeCtx, storeSpan := tracer.Start(writeCtx, "graphdb.commit.store_commit", trace.WithAttributes(append([]attribute.KeyValue{
 		attribute.String("graphdb.tenant", tenantID),
 		attribute.Int64("graphdb.write_execution.timeout_ms", effectiveExecutionTimeout.Milliseconds()),
 		attribute.Bool("graphdb.write_execution.timeout_overridden", executionTimeout != nil),
+		attribute.Int("graphdb.commit.async_requests_merged", pendingAsync.Requests),
+		attribute.Int("graphdb.commit.async_mutations_merged", pendingAsync.MutationsCount),
 	}, commitRequestAttributes(request)...)...))
-	result, err := s.Store.CommitWithReport(storeCtx, tenantID, request.Mutations, storage.CommitOptions{
+	asyncFlushCtx := storeCtx
+	var asyncFlushSpan trace.Span
+	asyncFlushResult := asyncCommitFlushResultError
+	if pendingAsync.Requests > 0 {
+		asyncFlushBatch := pendingAsync
+		asyncFlushBatch.FlushAttempt++
+		asyncFlushBatch.FlushTrigger = asyncCommitFlushTriggerSyncCommit
+		asyncFlushBatch.MaxRetries = max(s.AsyncCommitConfig.MaxRetries, 0)
+		asyncFlushCtx, asyncFlushSpan = startAsyncCommitFlushSpan(storeCtx, tenantID, asyncFlushBatch)
+	}
+	asyncMergeStarted := time.Now()
+	result, err := s.Store.CommitWithReport(asyncFlushCtx, tenantID, commitMutations, storage.CommitOptions{
 		ExpectedVersion:          request.ExpectedVersion,
 		IdempotencyKey:           request.IdempotencyKey,
+		IdempotencyMutations:     idempotencyMutations,
 		WriteBackpressureChecked: true,
 	})
+	if pendingAsync.Requests > 0 {
+		switch {
+		case err != nil:
+			// A failure after publishing the commit may return both a result and
+			// an error. In that case the async mutations have already been
+			// consumed and restoring them would apply the batch twice.
+			if commitMayHaveChangedData(result) {
+				restorePendingAsync = false
+				asyncFlushResult = asyncCommitFlushResultPublishedError
+			}
+			s.recordAsyncCommitBatch(tenantID, pendingAsync, writeMetricStatusError, time.Since(asyncMergeStarted))
+		case result.IdempotentReplay:
+			// The replay did not apply the newly detached async batch.
+			asyncFlushResult = asyncCommitFlushResultReplay
+		default:
+			restorePendingAsync = false
+			asyncFlushResult = asyncCommitFlushResultOK
+			if result.Skipped {
+				asyncFlushResult = asyncCommitFlushResultSkipped
+			}
+			s.recordAsyncCommitBatch(tenantID, pendingAsync, writeMetricStatusOK, time.Since(asyncMergeStarted))
+		}
+		if !restorePendingAsync {
+			s.asyncCommitRuntime().consumeDetachedBatch(pendingAsync)
+		}
+		endAsyncCommitFlushSpan(asyncFlushSpan, result, asyncFlushResult, err)
+	}
 	storeSpan.SetAttributes(
 		attribute.Int64("graphdb.commit.version", result.Version),
 		attribute.Int64("graphdb.commit.readable_version", result.ReadableVersion),
@@ -262,6 +338,7 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 	s.recordSuppressed(tenantID, result.Suppressed)
 	s.auditInfo(r.Context(), "commit_applied", tenantID, map[string]any{
 		"version": result.Version, "suppressed": len(result.Suppressed), "canonical_entities": len(result.CanonicalEntities), "canonical_edges": len(result.CanonicalEdges),
+		"async_requests_merged": pendingAsync.Requests, "async_mutations_merged": pendingAsync.MutationsCount,
 	})
 	endHTTPSpan(afterSpan, nil)
 	span.SetAttributes(
@@ -269,6 +346,7 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		attribute.Int64("graphdb.commit.version", result.Version),
 		attribute.Int("graphdb.commit.index_warnings", len(result.IndexWarnings)),
 	)
+	writeMetrics.succeed()
 	writeJSON(w, http.StatusOK, result)
 }
 

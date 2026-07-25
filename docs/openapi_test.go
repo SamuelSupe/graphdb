@@ -15,6 +15,7 @@ func TestOpenAPIContractIncludesProductAPIs(t *testing.T) {
 	required := []string{
 		"/openapi.yaml:",
 		"/v1/commits:",
+		"/v1/async_commits:",
 		"/v1/ingest/batches:",
 		"/v1/tenants:",
 		"/v1/query:",

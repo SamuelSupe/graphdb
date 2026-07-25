@@ -40,10 +40,14 @@ type directCommitReservation struct {
 }
 
 func directCommitRequest(mutations graph.Mutations, opts CommitOptions) DirectCommitRequest {
+	idempotencyMutations := mutations
+	if opts.IdempotencyMutations != nil {
+		idempotencyMutations = *opts.IdempotencyMutations
+	}
 	return DirectCommitRequest{
 		ExpectedVersion: opts.ExpectedVersion,
 		IdempotencyKey:  strings.TrimSpace(opts.IdempotencyKey),
-		Mutations:       mutations,
+		Mutations:       idempotencyMutations,
 	}
 }
 

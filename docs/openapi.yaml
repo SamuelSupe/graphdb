@@ -22,6 +22,12 @@ paths:
   /v1/commits:
     post:
       summary: Apply an atomic direct mutation commit.
+      description: |
+        By default this request is independent from pending /v1/async_commits data.
+        With GRAPHDB_ASYNC_COMMIT_MERGE_ON_COMMIT=true, still-pending async
+        mutations for the tenant are placed before this request's mutations and
+        persisted together as one commit and one version. Already-flushing async
+        batches remain separate.
       parameters:
         - name: write_queue_timeout_ms
           in: query
@@ -60,6 +66,39 @@ paths:
           $ref: '#/components/responses/WriteBackpressure'
         '504':
           $ref: '#/components/responses/RequestTimeout'
+  /v1/async_commits:
+    post:
+      summary: Buffer a tenant mutation request in process memory and return immediately.
+      description: |
+        Returns 202 after the request is copied into the writer process memory. Per-tenant
+        buffers are merged and persisted as one commit when any configured time, request,
+        mutation, or byte threshold is reached. Individual requests do not receive a
+        version or idempotency record. Mutation arrays use normal single-commit category
+        ordering, not cross-request sequencing. Unflushed data can be lost if the process
+        crashes. Failed flushes are retried up to GRAPHDB_ASYNC_COMMIT_MAX_RETRIES;
+        setting that value to 0 discards a batch after its first failed flush.
+        GRAPHDB_ASYNC_COMMIT_TOTAL_MAX_BYTES limits aggregate buffered bytes
+        across tenants; GraphDB evicts the oldest pending tenant batch before
+        rejecting a request with 503 when non-evictable batches consume the limit.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AsyncCommitRequest'
+      responses:
+        '202':
+          description: Request accepted into the in-memory tenant buffer.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AsyncCommitResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /v1/ingest/batches:
     post:
       summary: Apply a collector ingestion batch with idempotency and partial failure reporting.
@@ -1116,6 +1155,12 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+    ServiceUnavailable:
+      description: The in-process service is not accepting new work.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
   schemas:
     ErrorResponse:
       type: object
@@ -1210,6 +1255,36 @@ components:
           description: Optional direct commit idempotency key. Same key must reuse the same request body.
         mutations:
           $ref: '#/components/schemas/Mutations'
+    AsyncCommitRequest:
+      type: object
+      required: [mutations]
+      properties:
+        mutations:
+          $ref: '#/components/schemas/Mutations'
+    AsyncCommitResult:
+      type: object
+      required: [accepted, buffered_requests, buffered_mutations, buffered_bytes, flush_triggered]
+      properties:
+        accepted:
+          type: boolean
+          description: True when the request has been copied into process memory.
+        buffered_requests:
+          type: integer
+          description: Requests currently buffered or being flushed for this tenant.
+        buffered_mutations:
+          type: integer
+          description: Mutations currently buffered or being flushed for this tenant.
+        buffered_bytes:
+          type: integer
+          format: int64
+          description: Approximate JSON bytes currently buffered or being flushed for this tenant.
+        flush_triggered:
+          type: boolean
+          description: Whether this request crossed a threshold and started a background flush.
+        flush_deadline:
+          type: string
+          format: date-time
+          description: Scheduled flush deadline when the request remains pending.
     CommitResult:
       type: object
       properties:

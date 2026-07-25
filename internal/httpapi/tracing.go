@@ -39,19 +39,7 @@ func commitRequestAttributes(request CommitRequest) []attribute.KeyValue {
 }
 
 func mutationAttributes(mutations graph.Mutations) []attribute.KeyValue {
-	total := len(mutations.UpsertCITypes) +
-		len(mutations.DeleteCITypes) +
-		len(mutations.UpsertRelationTypes) +
-		len(mutations.DeleteRelationTypes) +
-		len(mutations.UpsertEntities) +
-		len(mutations.DeleteEntities) +
-		len(mutations.DeleteEntityRequests) +
-		len(mutations.MarkSourceStale) +
-		len(mutations.UpsertEdges) +
-		len(mutations.DeleteEdges) +
-		len(mutations.DeleteEdgeRequests) +
-		len(mutations.MergeEntities) +
-		len(mutations.SplitEntities)
+	total := mutationCount(mutations)
 	return []attribute.KeyValue{
 		attribute.Int("graphdb.mutations.total", total),
 		attribute.Int("graphdb.mutations.upsert_ci_types", len(mutations.UpsertCITypes)),

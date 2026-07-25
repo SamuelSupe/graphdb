@@ -10,6 +10,7 @@ import (
 
 type ObjectOperationObserver interface {
 	RecordObjectStoreOperation(operation string, status string, duration time.Duration)
+	RecordObjectStoreWrite(tenantID string, objectKind string, status string)
 }
 
 type MeteredObjectStore struct {
@@ -99,9 +100,14 @@ func (s *MeteredObjectStore) List(ctx context.Context, prefix string) (items []O
 
 func (s *MeteredObjectStore) start(ctx context.Context, operation string, key string, bytes int) (context.Context, func(error)) {
 	start := time.Now()
+	objectKind := objectKeyKind(key)
+	tenantID := objectKeyTenant(key)
 	attrs := []attribute.KeyValue{
 		attribute.String("graphdb.object.operation", operation),
-		attribute.String("graphdb.object.kind", objectKeyKind(key)),
+		attribute.String("graphdb.object.kind", objectKind),
+	}
+	if tenantID != "" {
+		attrs = append(attrs, tenantTraceAttr(tenantID))
 	}
 	if bytes >= 0 {
 		attrs = append(attrs, attribute.Int("graphdb.object.bytes", bytes))
@@ -109,13 +115,17 @@ func (s *MeteredObjectStore) start(ctx context.Context, operation string, key st
 	ctx, span := startStorageSpan(ctx, "graphdb.object_store."+operation, attrs...)
 	return ctx, func(err error) {
 		duration := time.Since(start)
+		status := objectOperationStatus(err)
 		if s.Pressure != nil {
 			s.Pressure.RecordObjectOperation(duration, err)
 		}
 		if s.Observer != nil {
-			s.Observer.RecordObjectStoreOperation(operation, objectOperationStatus(err), duration)
+			s.Observer.RecordObjectStoreOperation(operation, status, duration)
+			if operation == "put" || operation == "put_conditional" {
+				s.Observer.RecordObjectStoreWrite(tenantID, objectKind, status)
+			}
 		}
-		span.SetAttributes(attribute.String("graphdb.object.status", objectOperationStatus(err)))
+		span.SetAttributes(attribute.String("graphdb.object.status", status))
 		endStorageSpan(span, err)
 	}
 }

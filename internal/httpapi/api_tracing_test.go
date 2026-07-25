@@ -40,6 +40,7 @@ func TestAPITraceRoutes(t *testing.T) {
 		{http.MethodPost, "/v1/tenants/tenant-a/backup", "tenant.backup", "POST /v1/tenants/{tenant_id}/backup"},
 		{http.MethodPost, "/v1/tenants/tenant-a/restore", "tenant.restore", "POST /v1/tenants/{tenant_id}/restore"},
 		{http.MethodPost, "/v1/tenants/tenant-a/restore-drill", "tenant.restore_drill", "POST /v1/tenants/{tenant_id}/restore-drill"},
+		{http.MethodPost, "/v1/async_commits", "async_commit", "POST /v1/async_commits"},
 		{http.MethodPost, "/v1/ingest/batches", "ingest", "POST /v1/ingest/batches"},
 		{http.MethodGet, "/v1/ingest/collectors/source-a/collector-a", "collector_status", "GET /v1/ingest/collectors/{source}/{collector_id}"},
 		{http.MethodGet, "/v1/ingest/deadletters/source-a", "deadletter.list", "GET /v1/ingest/deadletters/{source}"},

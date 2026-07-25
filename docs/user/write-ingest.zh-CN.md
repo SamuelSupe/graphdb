@@ -2,13 +2,15 @@
 
 [English](write-ingest.md)
 
-GraphDB 有两条写入路径：
+GraphDB 有三条写入路径：
 
 - `POST /v1/commits`：直接原子图变更。
+- `POST /v1/async_commits`：先按租户暂存于进程内存，达到阈值后合并为一次
+  commit。
 - `POST /v1/ingest/batches`：面向采集器的批量写入，支持 source、cursor、
   幂等、部分失败、死信和采集器状态。
 
-两者都需要 `X-Tenant-ID`；在 reader 模式都返回 `405`。
+三者都需要 `X-Tenant-ID`；在 reader 模式都返回 `405`。
 
 ## 直接提交
 
@@ -43,6 +45,65 @@ curl -sS -X POST "$WRITER/v1/commits" \
   -H 'Content-Type: application/json' \
   -d @examples/commit-cmdb.json
 ```
+
+## 异步 Commit
+
+`POST /v1/async_commits` 接收与直接 commit 相同的 `mutations` 对象。服务把
+请求复制到该租户的进程内缓存后立即返回 `202`，不会等待对象存储：
+
+```sh
+curl -sS -X POST "$WRITER/v1/async_commits" \
+  -H 'X-Tenant-ID: demo' \
+  -H 'Content-Type: application/json' \
+  -d '{"mutations":{"upsert_entities":[{"id":"host:1","kind":"host"}]}}'
+```
+
+响应中的 `buffered_requests`、`buffered_mutations` 和 `buffered_bytes`
+表示当前缓存或正在冲刷的数量。`flush_triggered=true` 只表示该请求触发了
+后台冲刷，不表示已经持久化完成。
+
+缓存按租户隔离。达到以下任一阈值时，GraphDB 会合并缓存请求中的 mutation
+数组，作为一个原子 commit 持久化，只产生一个 version：
+
+- `GRAPHDB_ASYNC_COMMIT_MAX_DELAY=5s`
+- `GRAPHDB_ASYNC_COMMIT_MAX_REQUESTS=100`
+- `GRAPHDB_ASYNC_COMMIT_MAX_MUTATIONS=1000`
+- `GRAPHDB_ASYNC_COMMIT_MAX_BYTES=64MiB`
+
+所有租户共享 `GRAPHDB_ASYNC_COMMIT_TOTAL_MAX_BYTES=2GiB` 配置的近似硬
+上限；设置为 `0` 可关闭该全局限制。总量包含 pending batch、正在 flush 的
+in-flight batch，以及为同步 commit 合并而临时取出的 batch。接收新请求会
+导致超限时，GraphDB 会淘汰 `OldestAt` 最早的整个租户 pending batch，并
+产生 `async_commit_buffer_evicted` 审计事件。in-flight 和同步合并中的 batch
+不可淘汰；如果淘汰全部 pending batch 后仍无法容纳新请求，则以 `503` 拒绝
+新请求，且不会把它报告为已接收。
+
+后台写入失败时批次仍保留在内存中，并按
+`GRAPHDB_ASYNC_COMMIT_RETRY_DELAY=1s` 重试；初次尝试后最多重试
+`GRAPHDB_ASYNC_COMMIT_MAX_RETRIES=1` 次。将重试上限设置为 `0` 时，初次
+flush 失败后立即丢弃该批次。单次冲刷最长
+`GRAPHDB_ASYNC_COMMIT_FLUSH_TIMEOUT=2m`。丢弃批次会产生
+`async_commit_flush_dropped` 审计事件，并把 flush span 的 result 标记为
+`dropped`。优雅停机会尝试冲刷剩余批次；如果最终必须丢弃批次，则返回错误。
+
+默认情况下，较早到达但仍在缓存中的异步批次不会影响同步
+`/v1/commits`，两者分别持久化。设置
+`GRAPHDB_ASYNC_COMMIT_MERGE_ON_COMMIT=true` 后，同步 commit 会取出该租户
+仍处于 pending 状态的异步 mutation，把异步 mutation 放在同步 mutation
+之前，合并成一个 commit 和一个 version；同步响应返回的 version 同时覆盖
+两部分数据。
+
+该开关只合并尚未开始 flush 的数据；已经进入后台 flush 的批次仍是独立
+commit。合并后的同步提交失败时，取出的异步批次会恢复到租户缓存。同步请求
+发生幂等重放时，后来进入缓存的新异步批次也会恢复，不会被误认为已经写入。
+请求带有 `expected_version` 时，版本检查针对合并后的整个 commit。
+
+该接口刻意不提供每个请求的 version、expected-version 检查或幂等记录。
+`202` 只确认进入内存：进程崩溃或强制终止会丢失未落盘数据；无法通过校验的
+mutation 也可能让其合并批次持续等待重试。合并数据按单个 commit 固有的
+mutation 类别顺序执行，调用方不能依赖不同异步请求之间的 delete/upsert
+先后顺序。如果调用方需要持久化确认、准确 version、严格顺序或请求边界、
+乐观并发控制或幂等重试，应使用 `/v1/commits`。
 
 ## 实体
 

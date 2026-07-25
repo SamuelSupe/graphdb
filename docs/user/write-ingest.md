@@ -2,13 +2,15 @@
 
 [中文](write-ingest.zh-CN.md)
 
-GraphDB has two write paths:
+GraphDB has three write paths:
 
 - `POST /v1/commits`: direct atomic graph mutation.
+- `POST /v1/async_commits`: low-latency in-memory buffering followed by a
+  threshold-triggered merged commit.
 - `POST /v1/ingest/batches`: collector-oriented batch ingestion with source,
   cursor, idempotency, partial failure, dead-letter, and collector status.
 
-Both require `X-Tenant-ID`. In reader mode both return `405`.
+All require `X-Tenant-ID`. In reader mode they return `405`.
 
 ## Direct Commit
 
@@ -58,6 +60,75 @@ curl -sS -X POST "$WRITER/v1/commits?write_queue_timeout_ms=10000&write_executio
   -H 'Content-Type: application/json' \
   -d @examples/commit-cmdb.json
 ```
+
+## Async Commit
+
+`POST /v1/async_commits` accepts the same `mutations` object, copies it into an
+in-process buffer for the tenant, and returns `202` without waiting for object
+storage:
+
+```sh
+curl -sS -X POST "$WRITER/v1/async_commits" \
+  -H 'X-Tenant-ID: demo' \
+  -H 'Content-Type: application/json' \
+  -d '{"mutations":{"upsert_entities":[{"id":"host:1","kind":"host"}]}}'
+```
+
+The response reports the current buffered request, mutation, and approximate
+byte counts. `flush_triggered=true` means this request crossed a threshold and
+started a background flush; it does not mean persistence has completed.
+
+Buffers are isolated by tenant. GraphDB merges the mutation arrays from the
+buffered requests and persists them as one atomic commit with one version when
+the first threshold is reached:
+
+- `GRAPHDB_ASYNC_COMMIT_MAX_DELAY=5s`
+- `GRAPHDB_ASYNC_COMMIT_MAX_REQUESTS=100`
+- `GRAPHDB_ASYNC_COMMIT_MAX_MUTATIONS=1000`
+- `GRAPHDB_ASYNC_COMMIT_MAX_BYTES=64MiB`
+
+All tenants share a hard approximate buffer limit configured by
+`GRAPHDB_ASYNC_COMMIT_TOTAL_MAX_BYTES=2GiB`; `0` disables this global limit.
+The total includes pending batches, in-flight flushes, and batches temporarily
+detached for synchronous commit merging. Before accepting a request that would
+cross the limit, GraphDB evicts the oldest whole tenant pending batch and emits
+an `async_commit_buffer_evicted` audit event. In-flight and synchronously
+detached batches cannot be evicted. If evicting all pending batches still
+cannot make room, the new request is rejected with `503` and is not reported
+as accepted.
+
+Failed background flushes keep the batch in memory and retry after
+`GRAPHDB_ASYNC_COMMIT_RETRY_DELAY=1s`, up to
+`GRAPHDB_ASYNC_COMMIT_MAX_RETRIES=1` retry after the initial attempt. Set the
+retry limit to `0` to discard the batch immediately after its first failed
+flush. Each attempt is bounded by `GRAPHDB_ASYNC_COMMIT_FLUSH_TIMEOUT=2m`.
+Discarded batches produce an `async_commit_flush_dropped` audit event and a
+flush span whose result is `dropped`. Graceful shutdown attempts to flush
+pending batches and reports an error if it has to discard one.
+
+By default, a synchronous `/v1/commits` request is persisted independently
+while an older async batch remains buffered. Set
+`GRAPHDB_ASYNC_COMMIT_MERGE_ON_COMMIT=true` to change this behavior. When
+enabled, `/v1/commits` takes that tenant's still-pending async mutations,
+places them before the synchronous mutations, and persists the combined data
+as one commit and one version. The returned version therefore covers both
+sets of mutations.
+
+This switch only absorbs mutations that are still pending. A batch whose
+background flush has already started remains a separate commit. If the
+combined synchronous commit fails, the pending async batch is restored to the
+tenant buffer. An idempotent replay also restores any newly pending async
+batch instead of consuming it. `expected_version`, when supplied, applies to
+the combined commit.
+
+This path intentionally has no per-request version, expected-version check, or
+idempotency record. A `202` response only confirms in-memory acceptance:
+unflushed writes can be lost on a crash or forced termination, and a mutation
+that fails validation can keep its merged batch pending. The merged data uses
+the normal single-commit mutation-category order; callers must not rely on
+delete/upsert ordering across separate async requests. Use `/v1/commits` when
+the caller needs a durable acknowledgement, exact version, strict request
+ordering or boundaries, optimistic concurrency, or idempotent retries.
 
 ## Entities
 

@@ -31,6 +31,15 @@ type Config struct {
 	WriteMaxPerTenant                 int
 	WriteQueueTimeout                 time.Duration
 	WriteExecutionTimeout             time.Duration
+	AsyncCommitMaxDelay               time.Duration
+	AsyncCommitMaxRequests            int
+	AsyncCommitMaxMutations           int
+	AsyncCommitMaxBytes               int64
+	AsyncCommitTotalMaxBytes          int64
+	AsyncCommitMaxRetries             int
+	AsyncCommitRetryDelay             time.Duration
+	AsyncCommitFlushTimeout           time.Duration
+	AsyncCommitMergeOnCommit          bool
 	WriteObjectLatencyThreshold       time.Duration
 	WriteObjectErrorWindow            time.Duration
 	WriteObjectErrorThreshold         int
@@ -96,6 +105,15 @@ func Load() (Config, error) {
 		WriteMaxPerTenant:                 1,
 		WriteQueueTimeout:                 2 * time.Second,
 		WriteExecutionTimeout:             5 * time.Second,
+		AsyncCommitMaxDelay:               5 * time.Second,
+		AsyncCommitMaxRequests:            100,
+		AsyncCommitMaxMutations:           1000,
+		AsyncCommitMaxBytes:               64 * 1024 * 1024,
+		AsyncCommitTotalMaxBytes:          2 * 1024 * 1024 * 1024,
+		AsyncCommitMaxRetries:             1,
+		AsyncCommitRetryDelay:             time.Second,
+		AsyncCommitFlushTimeout:           2 * time.Minute,
+		AsyncCommitMergeOnCommit:          false,
 		WriteObjectLatencyThreshold:       2 * time.Second,
 		WriteObjectErrorWindow:            30 * time.Second,
 		WriteObjectErrorThreshold:         1,
@@ -173,6 +191,33 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if err := loadDurationEnv("GRAPHDB_WRITE_EXECUTION_TIMEOUT", &cfg.WriteExecutionTimeout); err != nil {
+		return Config{}, err
+	}
+	if err := loadDurationEnv("GRAPHDB_ASYNC_COMMIT_MAX_DELAY", &cfg.AsyncCommitMaxDelay); err != nil {
+		return Config{}, err
+	}
+	if err := loadIntEnv("GRAPHDB_ASYNC_COMMIT_MAX_REQUESTS", &cfg.AsyncCommitMaxRequests); err != nil {
+		return Config{}, err
+	}
+	if err := loadIntEnv("GRAPHDB_ASYNC_COMMIT_MAX_MUTATIONS", &cfg.AsyncCommitMaxMutations); err != nil {
+		return Config{}, err
+	}
+	if err := loadBytesEnv("GRAPHDB_ASYNC_COMMIT_MAX_BYTES", &cfg.AsyncCommitMaxBytes); err != nil {
+		return Config{}, err
+	}
+	if err := loadBytesEnv("GRAPHDB_ASYNC_COMMIT_TOTAL_MAX_BYTES", &cfg.AsyncCommitTotalMaxBytes); err != nil {
+		return Config{}, err
+	}
+	if err := loadIntEnv("GRAPHDB_ASYNC_COMMIT_MAX_RETRIES", &cfg.AsyncCommitMaxRetries); err != nil {
+		return Config{}, err
+	}
+	if err := loadDurationEnv("GRAPHDB_ASYNC_COMMIT_RETRY_DELAY", &cfg.AsyncCommitRetryDelay); err != nil {
+		return Config{}, err
+	}
+	if err := loadDurationEnv("GRAPHDB_ASYNC_COMMIT_FLUSH_TIMEOUT", &cfg.AsyncCommitFlushTimeout); err != nil {
+		return Config{}, err
+	}
+	if err := loadBoolEnv("GRAPHDB_ASYNC_COMMIT_MERGE_ON_COMMIT", &cfg.AsyncCommitMergeOnCommit); err != nil {
 		return Config{}, err
 	}
 	if err := loadDurationEnv("GRAPHDB_WRITE_OBJECT_LATENCY_THRESHOLD", &cfg.WriteObjectLatencyThreshold); err != nil {
