@@ -20,7 +20,8 @@ type GCRequest struct {
 }
 
 type RepairRequest struct {
-	Apply bool `json:"apply,omitempty"`
+	Apply         bool `json:"apply,omitempty"`
+	AllowDataLoss bool `json:"allow_data_loss,omitempty"`
 }
 
 type ReaderFreshnessReport struct {
@@ -524,9 +525,16 @@ func (s *Server) repairTenant(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "repair apply is disabled in reader mode")
 		return
 	}
-	report, err := s.Store.RepairTenant(r.Context(), tenantID, storage.RepairOptions{Apply: request.Apply})
+	if request.AllowDataLoss && !request.Apply {
+		writeError(w, http.StatusBadRequest, "allow_data_loss requires apply=true")
+		return
+	}
+	report, err := s.Store.RepairTenant(r.Context(), tenantID, storage.RepairOptions{
+		Apply:         request.Apply,
+		AllowDataLoss: request.AllowDataLoss,
+	})
 	if err != nil {
-		s.auditError(r.Context(), "tenant_repair_failed", tenantID, err, map[string]any{"apply": request.Apply})
+		s.auditError(r.Context(), "tenant_repair_failed", tenantID, err, map[string]any{"apply": request.Apply, "allow_data_loss": request.AllowDataLoss})
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -534,7 +542,7 @@ func (s *Server) repairTenant(w http.ResponseWriter, r *http.Request) {
 		s.invalidate(tenantID)
 	}
 	s.auditInfo(r.Context(), "tenant_repair_completed", tenantID, map[string]any{
-		"apply": request.Apply, "status": report.Status, "issues": len(report.Issues), "remaining_issues": len(report.RemainingIssues), "actions": len(report.Actions),
+		"apply": request.Apply, "allow_data_loss": request.AllowDataLoss, "status": report.Status, "issues": len(report.Issues), "remaining_issues": len(report.RemainingIssues), "actions": len(report.Actions),
 	})
 	writeJSON(w, http.StatusOK, report)
 }

@@ -330,12 +330,24 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 		return CommitResult{}, err
 	}
 	commitPublished := false
+	manifestPublishUncertain := false
 	defer func() {
 		if err == nil || commitPublished || !commitMeta.Exists || commitMeta.ETag == "" {
 			return
 		}
+		// A non-conflict error after the manifest write reaches the object store
+		// is ambiguous: the store can accept the write while the client sees a
+		// timeout. Deleting the commit in that state can leave the published
+		// manifest with a permanently missing object. An unreferenced immutable
+		// commit is safe for later garbage collection.
+		if manifestPublishUncertain {
+			return
+		}
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		if cache := FindWriterObjectCache(s.Objects); cache != nil {
+			cache.ClearPrefix(s.manifestKey(tenantID))
+		}
 		current, _, manifestErr := s.getManifest(cleanupCtx, tenantID)
 		if manifestErr != nil || current.Version >= commit.Version {
 			return
@@ -393,7 +405,8 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 			tenantTraceAttr(tenantID),
 		}, manifestTraceAttrs("graphdb.manifest", manifest)...)...,
 	)
-	meta, err := s.putManifestMeta(putManifestCtx, tenantID, manifest, loaded.Meta)
+	meta, manifestWriteAttempted, err := s.putManifestMetaWithAttempt(putManifestCtx, tenantID, manifest, loaded.Meta)
+	manifestPublishUncertain = manifestWriteAttempted && err != nil && !errors.Is(err, ErrConflict)
 	endStorageSpan(putManifestSpan, err)
 	if err != nil {
 		s.deleteWriteCache(tenantID)

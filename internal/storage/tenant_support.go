@@ -51,38 +51,48 @@ func (s *TenantStore) putManifest(ctx context.Context, tenantID string, manifest
 }
 
 func (s *TenantStore) putManifestMeta(ctx context.Context, tenantID string, manifest Manifest, meta ObjectMeta) (ObjectMeta, error) {
+	next, _, err := s.putManifestMetaWithAttempt(ctx, tenantID, manifest, meta)
+	return next, err
+}
+
+func (s *TenantStore) putManifestMetaWithAttempt(ctx context.Context, tenantID string, manifest Manifest, meta ObjectMeta) (ObjectMeta, bool, error) {
 	lease, _, ok := s.getCachedWriterLeaseAny(tenantID)
 	if !ok {
 		if err := s.acquireWriterLease(ctx, tenantID); err != nil {
-			return ObjectMeta{}, err
+			return ObjectMeta{}, false, err
 		}
 		lease, _, ok = s.getCachedWriterLeaseAny(tenantID)
 		if !ok {
-			return ObjectMeta{}, fmt.Errorf("%w: tenant %q has no cached writer fence", ErrLeaseHeld, tenantID)
+			return ObjectMeta{}, false, fmt.Errorf("%w: tenant %q has no cached writer fence", ErrLeaseHeld, tenantID)
 		}
 	}
 	if lease.FenceToken == "" || lease.FenceEpoch <= 0 {
-		return ObjectMeta{}, fmt.Errorf("%w: tenant %q has an invalid writer fence", ErrLeaseHeld, tenantID)
+		return ObjectMeta{}, false, fmt.Errorf("%w: tenant %q has an invalid writer fence", ErrLeaseHeld, tenantID)
 	}
 	if manifest.WriterFence != "" && manifest.WriterFence != lease.FenceToken {
-		return ObjectMeta{}, fmt.Errorf("%w: tenant %q manifest belongs to another writer fence", ErrLeaseHeld, tenantID)
+		return ObjectMeta{}, false, fmt.Errorf("%w: tenant %q manifest belongs to another writer fence", ErrLeaseHeld, tenantID)
 	}
 	if manifest.WriterFenceEpoch > lease.FenceEpoch {
-		return ObjectMeta{}, fmt.Errorf("%w: tenant %q manifest belongs to a newer writer fence", ErrLeaseHeld, tenantID)
+		return ObjectMeta{}, false, fmt.Errorf("%w: tenant %q manifest belongs to a newer writer fence", ErrLeaseHeld, tenantID)
 	}
 	if err := s.EnsureTenantWritable(ctx, tenantID); err != nil {
-		return ObjectMeta{}, err
+		return ObjectMeta{}, false, err
 	}
 	manifest.WriterFence = lease.FenceToken
 	manifest.WriterFenceEpoch = lease.FenceEpoch
-	return s.putManifestMetaUnchecked(ctx, tenantID, manifest, meta)
+	return s.putManifestMetaUncheckedWithAttempt(ctx, tenantID, manifest, meta)
 }
 
 func (s *TenantStore) putManifestMetaUnchecked(ctx context.Context, tenantID string, manifest Manifest, meta ObjectMeta) (ObjectMeta, error) {
+	next, _, err := s.putManifestMetaUncheckedWithAttempt(ctx, tenantID, manifest, meta)
+	return next, err
+}
+
+func (s *TenantStore) putManifestMetaUncheckedWithAttempt(ctx context.Context, tenantID string, manifest Manifest, meta ObjectMeta) (ObjectMeta, bool, error) {
 	manifest.TenantID = tenantID
 	data, err := marshalParquetManifest(ctx, manifest)
 	if err != nil {
-		return ObjectMeta{}, err
+		return ObjectMeta{}, false, err
 	}
 	condition := PutCondition{}
 	if meta.Exists {
@@ -93,9 +103,9 @@ func (s *TenantStore) putManifestMetaUnchecked(ctx context.Context, tenantID str
 	next, err := s.Objects.PutConditional(ctx, s.manifestKey(tenantID), data, condition)
 	if errors.Is(err, ErrConflict) {
 		s.recordManifestCASConflict(tenantID)
-		return ObjectMeta{}, fmt.Errorf("%w: manifest for tenant %q changed while publishing", ErrConflict, tenantID)
+		return ObjectMeta{}, true, fmt.Errorf("%w: manifest for tenant %q changed while publishing", ErrConflict, tenantID)
 	}
-	return next, err
+	return next, true, err
 }
 
 func (s *TenantStore) publishWriterFence(ctx context.Context, tenantID string, lease WriterLease) error {

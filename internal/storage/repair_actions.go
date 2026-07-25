@@ -42,7 +42,7 @@ func repairPlan(report RepairReport) []RepairPlanStep {
 		steps = append(steps, step)
 	}
 	if reportNeedsManifestRebuild(report) {
-		add("rebuild_manifest", "manifest_unreadable", "manifest_missing")
+		add("rebuild_manifest", "manifest_unreadable", "manifest_missing", "manifest_commit_missing", "manifest_commit_segment_missing")
 	}
 	if reportNeedsTenantMetadataRepair(report) {
 		add("rebuild_tenant_metadata", "tenant_metadata_missing", "tenant_metadata_unreadable")

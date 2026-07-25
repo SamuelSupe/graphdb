@@ -135,6 +135,26 @@ curl -sS -X POST "$WRITER/v1/control/repair" \
 
 Use audit after repair to verify the remaining issue count.
 
+Check every tenant for manifests that reference missing commit or commit-segment
+objects:
+
+```sh
+go run ./cmd/graphdb repair-commit-references
+```
+
+The command is scan-only by default and reports the missing objects, current
+version, and reconstructable version for each tenant. If the objects cannot be
+restored from backup, explicitly allow rollback to the latest contiguous
+reconstructable version:
+
+```sh
+go run ./cmd/graphdb repair-commit-references --apply --allow-data-loss
+```
+
+Apply mode rebuilds the manifest and then uses the existing repair flow to
+compact, rebuild indexes, and verify integrity. Changes contained only in a
+missing commit cannot be recovered, so `--allow-data-loss` is mandatory.
+
 ## Recovery And Commit Cleanup
 
 Recover unpublished commits:
@@ -238,6 +258,8 @@ go run ./cmd/graphdb compact demo
 go run ./cmd/graphdb gc demo 604800 604800
 go run ./cmd/graphdb repair demo --apply
 go run ./cmd/graphdb integrity-audit demo
+go run ./cmd/graphdb repair-commit-references
+go run ./cmd/graphdb repair-commit-references --apply --allow-data-loss
 go run ./cmd/graphdb create-index demo host hostname host_hostname
 go run ./cmd/graphdb rebuild-indexes demo
 go run ./cmd/graphdb backup-tenant demo

@@ -134,6 +134,22 @@ curl -sS -X POST "$WRITER/v1/control/repair" \
 
 repair 后再次运行 audit，确认剩余问题数量。
 
+检查所有租户的 manifest 是否引用了不存在的 commit 或 commit segment：
+
+```sh
+go run ./cmd/graphdb repair-commit-references
+```
+
+该命令默认只扫描并输出每个租户的缺失对象、当前版本和可重建版本，不会修改
+数据。如果对象确实无法从备份恢复，可以显式允许回退到最近可连续重建的版本：
+
+```sh
+go run ./cmd/graphdb repair-commit-references --apply --allow-data-loss
+```
+
+修复会重建 manifest，并执行现有 repair 流程的 compact、索引重建和完整性复验。
+缺失 commit 中的变更无法恢复，因此 apply 必须显式提供 `--allow-data-loss`。
+
 ## 恢复与 Commit 清理
 
 恢复未发布 commit：
@@ -226,6 +242,8 @@ go run ./cmd/graphdb compact demo
 go run ./cmd/graphdb gc demo 604800 604800
 go run ./cmd/graphdb repair demo --apply
 go run ./cmd/graphdb integrity-audit demo
+go run ./cmd/graphdb repair-commit-references
+go run ./cmd/graphdb repair-commit-references --apply --allow-data-loss
 go run ./cmd/graphdb create-index demo host hostname host_hostname
 go run ./cmd/graphdb rebuild-indexes demo
 go run ./cmd/graphdb backup-tenant demo

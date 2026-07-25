@@ -158,6 +158,8 @@ func run(args []string) error {
 		return recoverTenant(args[1:], store)
 	case "repair":
 		return repairTenant(args[1:], store)
+	case "repair-commit-references":
+		return repairCommitReferences(args[1:], store)
 	case "cleanup-commits":
 		return cleanupCommits(args[1:], store)
 	case "gc":
@@ -364,7 +366,8 @@ func printHelp() {
   graphdb rebuild-indexes <tenant-id>
   graphdb writer-lease <tenant-id>
   graphdb recover <tenant-id>
-  graphdb repair <tenant-id> [--apply]
+  graphdb repair <tenant-id> [--apply] [--allow-data-loss]
+  graphdb repair-commit-references [--apply --allow-data-loss]
   graphdb cleanup-commits <tenant-id>
   graphdb gc <tenant-id> [deadletter-max-age-seconds] [task-max-age-seconds]
   graphdb compact <tenant-id>

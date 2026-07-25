@@ -7,8 +7,9 @@ import (
 )
 
 type RepairOptions struct {
-	Apply    bool               `json:"apply,omitempty"`
-	Progress RepairProgressFunc `json:"-"`
+	Apply         bool               `json:"apply,omitempty"`
+	AllowDataLoss bool               `json:"allow_data_loss,omitempty"`
+	Progress      RepairProgressFunc `json:"-"`
 }
 
 type RepairReport struct {
@@ -67,6 +68,9 @@ func (s *TenantStore) RepairTenant(ctx context.Context, tenantID string, options
 	working := report
 	structuralRepair := false
 	if reportNeedsManifestRebuild(working) {
+		if reportNeedsMissingCommitRepair(working) && !options.AllowDataLoss {
+			return report, fmt.Errorf("repairing missing manifest commit references requires allow_data_loss=true")
+		}
 		if err := runRepairAction(ctx, options, &report, "rebuild_manifest", func() (string, error) {
 			manifest, err := s.repairManifest(ctx, tenantID)
 			return fmt.Sprintf("manifest version %d rebuilt", manifest.Version), err
