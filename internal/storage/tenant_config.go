@@ -171,7 +171,7 @@ func (s *TenantStore) getTenantConfigWithMeta(ctx context.Context, tenantID stri
 		return TenantConfig{}, false, ObjectMeta{}, err
 	}
 	key := s.tenantConfigKey(tenantID)
-	data, meta, err := s.Objects.GetWithMeta(ctx, key)
+	data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return TenantConfig{}, false, ObjectMeta{Key: key}, nil
 	}

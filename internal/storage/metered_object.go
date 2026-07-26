@@ -24,6 +24,26 @@ type objectStoreUnwrapper interface {
 	UnwrapObjectStore() ObjectStore
 }
 
+type expectedObjectNotFoundContextKey struct{}
+
+// withExpectedObjectNotFound marks an object lookup whose absence is a normal
+// control-flow result. The object store still returns ErrNotFound and records a
+// "not_found" metric status, but its low-level span is not marked as an error.
+func withExpectedObjectNotFound(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, expectedObjectNotFoundContextKey{}, true)
+}
+
+func expectedObjectNotFound(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	expected, _ := ctx.Value(expectedObjectNotFoundContextKey{}).(bool)
+	return expected
+}
+
 func NewMeteredObjectStore(inner ObjectStore, pressure *WritePressure, observer ObjectOperationObserver) *MeteredObjectStore {
 	return &MeteredObjectStore{Inner: inner, Pressure: pressure, Observer: observer}
 }
@@ -102,6 +122,7 @@ func (s *MeteredObjectStore) start(ctx context.Context, operation string, key st
 	start := time.Now()
 	objectKind := objectKeyKind(key)
 	tenantID := objectKeyTenant(key)
+	notFoundExpected := expectedObjectNotFound(ctx)
 	attrs := []attribute.KeyValue{
 		attribute.String("graphdb.object.operation", operation),
 		attribute.String("graphdb.object.kind", objectKind),
@@ -111,6 +132,9 @@ func (s *MeteredObjectStore) start(ctx context.Context, operation string, key st
 	}
 	if bytes >= 0 {
 		attrs = append(attrs, attribute.Int("graphdb.object.bytes", bytes))
+	}
+	if notFoundExpected {
+		attrs = append(attrs, attribute.Bool("graphdb.object.not_found_expected", true))
 	}
 	ctx, span := startStorageSpan(ctx, "graphdb.object_store."+operation, attrs...)
 	return ctx, func(err error) {
@@ -126,7 +150,11 @@ func (s *MeteredObjectStore) start(ctx context.Context, operation string, key st
 			}
 		}
 		span.SetAttributes(attribute.String("graphdb.object.status", status))
-		endStorageSpan(span, err)
+		spanErr := err
+		if notFoundExpected && errors.Is(err, ErrNotFound) {
+			spanErr = nil
+		}
+		endStorageSpan(span, spanErr)
 	}
 }
 

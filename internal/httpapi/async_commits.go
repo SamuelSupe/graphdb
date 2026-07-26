@@ -189,7 +189,25 @@ func (s *Server) asyncCommit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	result, err := s.asyncCommitRuntime().EnqueueContext(r.Context(), tenantID, request.Mutations, mutations, int64(len(encoded)))
+	runtime := s.asyncCommitRuntime()
+	validationMutations := runtime.mutationsForValidation(tenantID)
+	appendMutations(&validationMutations, request.Mutations)
+	if s.Store == nil {
+		err := errors.New("tenant store is not configured")
+		s.auditError(r.Context(), "async_commit_rejected", tenantID, err, map[string]any{
+			"validation": "relation_references",
+		})
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	if err := s.Store.ValidateMutationRelationReferences(r.Context(), tenantID, validationMutations); err != nil {
+		s.auditError(r.Context(), "async_commit_rejected", tenantID, err, map[string]any{
+			"validation": "relation_references",
+		})
+		writeErrorErr(w, http.StatusBadRequest, err)
+		return
+	}
+	result, err := runtime.EnqueueContext(r.Context(), tenantID, request.Mutations, mutations, int64(len(encoded)))
 	if err != nil {
 		s.auditError(r.Context(), "async_commit_rejected", tenantID, err, map[string]any{})
 		writeError(w, http.StatusServiceUnavailable, err.Error())
@@ -353,6 +371,19 @@ func (b *asyncCommitBuffer) releaseBytesLocked(bytes int64) {
 	if b.totalBytes < 0 {
 		b.totalBytes = 0
 	}
+}
+
+func (b *asyncCommitBuffer) mutationsForValidation(tenantID string) graph.Mutations {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	tenant := b.tenants[tenantID]
+	if tenant == nil {
+		return graph.Mutations{}
+	}
+	mutations := graph.Mutations{}
+	appendMutations(&mutations, tenant.inFlight.Mutations)
+	appendMutations(&mutations, tenant.pending.Mutations)
+	return mutations
 }
 
 func (b *asyncCommitBuffer) takePendingForCommit(tenantID string) asyncCommitBatch {

@@ -25,7 +25,7 @@ func ValidateTenantID(tenantID string) error {
 func (s *TenantStore) getManifest(ctx context.Context, tenantID string) (Manifest, ObjectMeta, error) {
 	var manifest Manifest
 	key := s.manifestKey(tenantID)
-	data, meta, err := s.Objects.GetWithMeta(ctx, key)
+	data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return Manifest{TenantID: tenantID}, ObjectMeta{Key: key}, nil
 	}

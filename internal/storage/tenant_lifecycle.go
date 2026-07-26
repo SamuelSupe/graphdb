@@ -467,7 +467,7 @@ func (s *TenantStore) getTenantMetadataWithMeta(ctx context.Context, tenantID st
 	}
 	var metadata TenantMetadata
 	key := s.tenantMetadataKey(tenantID)
-	data, meta, err := s.Objects.GetWithMeta(ctx, key)
+	data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return TenantMetadata{}, false, ObjectMeta{Key: key}, nil
 	}

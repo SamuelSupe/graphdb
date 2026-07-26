@@ -2,9 +2,12 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
+
+	"go.opentelemetry.io/otel/codes"
 )
 
 func TestObjectOperationStatusClassifiesUnsupportedConditionalDelete(t *testing.T) {
@@ -54,6 +57,76 @@ func TestMeteredObjectStoreRecordsTenantObjectWrites(t *testing.T) {
 	}
 	if got := observer.writes[1]; got != (recordedObjectWrite{tenantID: "tenant-a", objectKind: "commit", status: "conflict"}) {
 		t.Fatalf("second write = %#v", got)
+	}
+}
+
+func TestMeteredObjectStoreDoesNotMarkExpectedNotFoundAsError(t *testing.T) {
+	recorder := installStorageSpanRecorder(t)
+	store := NewMeteredObjectStore(NewMemoryStore(), nil, nil)
+
+	_, _, err := store.GetWithMeta(
+		withExpectedObjectNotFound(context.Background()),
+		"test/tenants/tenant-a/control/tasks/_active/gc.parquet",
+	)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("get error = %v, want ErrNotFound", err)
+	}
+	span := requireStorageSpan(t, recorder.Ended(), "graphdb.object_store.get_with_meta")
+	if span.Status().Code == codes.Error {
+		t.Fatalf("expected not-found span status = %v, want non-error", span.Status().Code)
+	}
+	if len(span.Events()) != 0 {
+		t.Fatalf("expected not-found span events = %#v, want none", span.Events())
+	}
+	assertStorageSpanAttribute(t, span, "graphdb.object.status", "not_found")
+	assertStorageSpanAttribute(t, span, "graphdb.object.not_found_expected", true)
+}
+
+func TestMeteredObjectStoreKeepsUnexpectedNotFoundAsError(t *testing.T) {
+	recorder := installStorageSpanRecorder(t)
+	store := NewMeteredObjectStore(NewMemoryStore(), nil, nil)
+
+	_, err := store.Get(context.Background(), "test/tenants/tenant-a/commits/0001.parquet")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("get error = %v, want ErrNotFound", err)
+	}
+	span := requireStorageSpan(t, recorder.Ended(), "graphdb.object_store.get")
+	if span.Status().Code != codes.Error {
+		t.Fatalf("unexpected not-found span status = %v, want error", span.Status().Code)
+	}
+	if len(span.Events()) == 0 {
+		t.Fatal("unexpected not-found span did not record an error event")
+	}
+	assertStorageSpanAttribute(t, span, "graphdb.object.status", "not_found")
+}
+
+func TestWriteBackpressureMissingOptionalObjectsDoNotCreateErrorSpans(t *testing.T) {
+	recorder := installStorageSpanRecorder(t)
+	objects := NewMeteredObjectStore(NewMemoryStore(), nil, nil)
+	store := NewTenantStore(objects, "test")
+	store.Backpressure = NewWritePressure(BackpressureConfig{})
+
+	if err := store.CheckWriteBackpressure(context.Background(), "tenant-a"); err != nil {
+		t.Fatalf("check write backpressure: %v", err)
+	}
+	notFoundSpans := 0
+	for _, span := range recorder.Ended() {
+		if span.Status().Code == codes.Error {
+			t.Fatalf("span %q unexpectedly marked as error: %s", span.Name(), span.Status().Description)
+		}
+		if span.Name() != "graphdb.object_store.get" && span.Name() != "graphdb.object_store.get_with_meta" {
+			continue
+		}
+		for _, item := range span.Attributes() {
+			if string(item.Key) == "graphdb.object.status" && item.Value.AsString() == "not_found" {
+				notFoundSpans++
+				assertStorageSpanAttribute(t, span, "graphdb.object.not_found_expected", true)
+				break
+			}
+		}
+	}
+	if notFoundSpans < 3 {
+		t.Fatalf("expected not-found object spans = %d, want at least 3", notFoundSpans)
 	}
 }
 
