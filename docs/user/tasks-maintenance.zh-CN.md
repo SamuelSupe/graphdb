@@ -134,21 +134,25 @@ curl -sS -X POST "$WRITER/v1/control/repair" \
 
 repair 后再次运行 audit，确认剩余问题数量。
 
-检查所有租户的 manifest 是否引用了不存在的 commit 或 commit segment：
+检查所有租户的 manifest 是否引用了不存在的 commit 或 commit segment，并检查
+图中是否存在引用缺失 relation type 的边：
 
 ```sh
 go run ./cmd/graphdb repair-commit-references
 ```
 
-该命令默认只扫描并输出每个租户的缺失对象、当前版本和可重建版本，不会修改
-数据。如果对象确实无法从备份恢复，可以显式允许回退到最近可连续重建的版本：
+该命令默认只扫描并输出每个租户的缺失对象、图结构问题、当前版本和计划修复版本，
+不会修改数据。如果对象确实无法从备份恢复，或需要清理引用缺失 relation type 的
+无效边，可以显式允许数据丢失：
 
 ```sh
 go run ./cmd/graphdb repair-commit-references --apply --allow-data-loss
 ```
 
-修复会重建 manifest，并执行现有 repair 流程的 compact、索引重建和完整性复验。
-缺失 commit 中的变更无法恢复，因此 apply 必须显式提供 `--allow-data-loss`。
+修复会重建 manifest；对于 `missing_relation_type`，会删除无效边并发布一个新版本的
+修复快照，同时保留可读取的实体和其他提交数据。之后执行现有 repair 流程的 compact、
+索引重建和完整性复验。缺失 commit 中的变更和被删除的无效边无法恢复，因此 apply
+必须显式提供 `--allow-data-loss`。
 
 ## 恢复与 Commit 清理
 

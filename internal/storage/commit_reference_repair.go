@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
 
 type CommitReferenceRepairOptions struct {
@@ -18,17 +20,19 @@ type ManifestCommitReference struct {
 }
 
 type TenantCommitReferenceRepairResult struct {
-	TenantID         string                    `json:"tenant_id"`
-	Status           string                    `json:"status"`
-	ManifestVersion  int64                     `json:"manifest_version"`
-	PlannedVersion   int64                     `json:"planned_version"`
-	RepairedVersion  int64                     `json:"repaired_version"`
-	VersionRollback  bool                      `json:"version_rollback,omitempty"`
-	Missing          []ManifestCommitReference `json:"missing,omitempty"`
-	RemainingMissing []ManifestCommitReference `json:"remaining_missing,omitempty"`
-	CheckErrors      []string                  `json:"check_errors,omitempty"`
-	Repair           *RepairReport             `json:"repair,omitempty"`
-	Error            string                    `json:"error,omitempty"`
+	TenantID             string                    `json:"tenant_id"`
+	Status               string                    `json:"status"`
+	ManifestVersion      int64                     `json:"manifest_version"`
+	PlannedVersion       int64                     `json:"planned_version"`
+	RepairedVersion      int64                     `json:"repaired_version"`
+	VersionRollback      bool                      `json:"version_rollback,omitempty"`
+	Missing              []ManifestCommitReference `json:"missing,omitempty"`
+	RemainingMissing     []ManifestCommitReference `json:"remaining_missing,omitempty"`
+	GraphIssues          []RepairIssue             `json:"graph_issues,omitempty"`
+	RemainingGraphIssues []RepairIssue             `json:"remaining_graph_issues,omitempty"`
+	CheckErrors          []string                  `json:"check_errors,omitempty"`
+	Repair               *RepairReport             `json:"repair,omitempty"`
+	Error                string                    `json:"error,omitempty"`
 }
 
 type CommitReferenceRepairReport struct {
@@ -83,7 +87,7 @@ func (s *TenantStore) RepairAllCommitReferences(ctx context.Context, options Com
 		}
 		if !options.AllowDataLoss {
 			result.Status = "blocked"
-			result.Error = "repair requires --allow-data-loss because missing commit data cannot be reconstructed with certainty"
+			result.Error = "repair requires --allow-data-loss because unrecoverable commit data or invalid graph edges may be discarded"
 			report.BlockedTenants++
 			report.RemainingInconsistent++
 			report.Tenants = append(report.Tenants, result)
@@ -105,6 +109,7 @@ func (s *TenantStore) RepairAllCommitReferences(ctx context.Context, options Com
 			result.Status = "error"
 			result.Error = "commit references remain inconsistent after repair"
 			result.RemainingMissing = verified.Missing
+			result.RemainingGraphIssues = verified.GraphIssues
 			result.CheckErrors = verified.CheckErrors
 			report.FailedTenants++
 			report.RemainingInconsistent++
@@ -123,7 +128,7 @@ func (s *TenantStore) RepairAllCommitReferences(ctx context.Context, options Com
 func (s *TenantStore) inspectTenantCommitReferences(ctx context.Context, tenantID string) TenantCommitReferenceRepairResult {
 	result := TenantCommitReferenceRepairResult{TenantID: tenantID, Status: "healthy"}
 	s.clearWriterObjectCacheKey(s.manifestKey(tenantID))
-	manifest, _, err := s.getManifest(ctx, tenantID)
+	manifest, meta, err := s.getManifest(ctx, tenantID)
 	if err != nil {
 		result.Status = "error"
 		result.Error = err.Error()
@@ -145,6 +150,30 @@ func (s *TenantStore) inspectTenantCommitReferences(ctx context.Context, tenantI
 		return result
 	}
 	if len(result.Missing) == 0 {
+		_, loadErr := s.loadManifestGraph(ctx, tenantID, manifest, meta)
+		if loadErr == nil {
+			return result
+		}
+		var missingRelationType *graph.MissingRelationTypeError
+		if !errors.As(loadErr, &missingRelationType) {
+			result.Status = "error"
+			result.Error = loadErr.Error()
+			return result
+		}
+		_, dropped, repairErr := s.loadManifestGraphDroppingMissingRelationTypeEdges(ctx, tenantID, manifest, meta)
+		if repairErr != nil {
+			result.Status = "error"
+			result.Error = fmt.Sprintf("plan missing relation type repair: %v", repairErr)
+			return result
+		}
+		if len(dropped) == 0 {
+			result.Status = "error"
+			result.Error = loadErr.Error()
+			return result
+		}
+		result.Status = "inconsistent"
+		result.GraphIssues = missingRelationTypeRepairIssues(dropped)
+		result.PlannedVersion = manifest.Version + 1
 		return result
 	}
 	result.Status = "inconsistent"

@@ -50,6 +50,9 @@ func repairPlan(report RepairReport) []RepairPlanStep {
 	if reportNeedsTenantRegistryRepair(report) {
 		add("rebuild_tenant_registry", "tenant_registry_missing", "tenant_registry_unreadable")
 	}
+	if reportNeedsMissingRelationTypeRepair(report) {
+		add("drop_missing_relation_type_edges", "missing_relation_type")
+	}
 	if reportNeedsCompact(report) {
 		add("compact_snapshot", "index_health_issue")
 	}

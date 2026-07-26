@@ -53,6 +53,10 @@ func reportNeedsTenantRegistryRepair(report RepairReport) bool {
 	return hasAnyRepairIssueCode(report.Issues, "tenant_registry_missing", "tenant_registry_unreadable")
 }
 
+func reportNeedsMissingRelationTypeRepair(report RepairReport) bool {
+	return hasRepairIssueCode(report.Issues, "missing_relation_type")
+}
+
 func reportNeedsIndexRebuild(report RepairReport) bool {
 	for _, issue := range report.Issues {
 		if strings.HasPrefix(issue.Code, "index_health") {

@@ -158,6 +158,131 @@ func TestRepairAllCommitReferencesScansBlocksAndRepairs(t *testing.T) {
 	}
 }
 
+func TestRepairAllCommitReferencesRepairsMissingRelationTypeEdges(t *testing.T) {
+	ctx := context.Background()
+	memory := NewMemoryStore()
+	store := NewTenantStore(memory, "test")
+	manifest, err := store.Commit(ctx, "broken-relation", graph.Mutations{
+		UpsertRelationTypes: []graph.RelationType{{
+			Name:           "links",
+			Directed:       true,
+			AllowCrossKind: true,
+		}},
+		UpsertEntities: []graph.Entity{
+			{ID: "host:a", Kind: "host"},
+			{ID: "host:b", Kind: "host"},
+		},
+		UpsertEdges: []graph.Edge{{
+			ID:   "legacy-edge",
+			Type: "links",
+			From: "host:a",
+			To:   "host:b",
+		}},
+	}, CommitOptions{})
+	if err != nil {
+		t.Fatalf("seed tenant: %v", err)
+	}
+	if len(manifest.CommitKeys) != 1 {
+		t.Fatalf("commit keys = %#v, want one", manifest.CommitKeys)
+	}
+	commitKey := manifest.CommitKeys[0]
+	data, meta, err := memory.GetWithMeta(ctx, commitKey)
+	if err != nil {
+		t.Fatalf("read commit: %v", err)
+	}
+	commit, err := unmarshalCommitObjectWithContext(ctx, data)
+	if err != nil {
+		t.Fatalf("decode commit: %v", err)
+	}
+	commit.Mutations.UpsertRelationTypes = nil
+	data, err = marshalParquetCommitObject(ctx, commit)
+	if err != nil {
+		t.Fatalf("encode corrupt commit: %v", err)
+	}
+	if _, err := memory.PutConditional(ctx, commitKey, data, PutCondition{IfMatch: meta.ETag}); err != nil {
+		t.Fatalf("replace commit: %v", err)
+	}
+	store.deleteWriteCache("broken-relation")
+
+	if _, _, err := store.Load(ctx, "broken-relation"); err == nil {
+		t.Fatal("corrupt tenant loaded successfully")
+	} else {
+		var missingRelationType *graph.MissingRelationTypeError
+		if !errors.As(err, &missingRelationType) || missingRelationType.RelationType != "links" {
+			t.Fatalf("load error = %v, want missing links relation type", err)
+		}
+	}
+
+	dryRun, err := store.RepairAllCommitReferences(ctx, CommitReferenceRepairOptions{})
+	if err != nil {
+		t.Fatalf("dry-run: %v", err)
+	}
+	broken := tenantCommitReferenceResult(t, dryRun, "broken-relation")
+	if broken.Status != "inconsistent" || broken.ManifestVersion != 1 || broken.PlannedVersion != 2 {
+		t.Fatalf("dry-run result = %#v", broken)
+	}
+	if len(broken.GraphIssues) != 1 || broken.GraphIssues[0].Code != "missing_relation_type" ||
+		broken.GraphIssues[0].Details["type"] != "links" || !broken.GraphIssues[0].Repairable {
+		t.Fatalf("graph issues = %#v", broken.GraphIssues)
+	}
+	current, err := store.CurrentManifest(ctx, "broken-relation")
+	if err != nil || current.Version != 1 {
+		t.Fatalf("dry-run changed manifest: version=%d err=%v", current.Version, err)
+	}
+
+	blocked, err := store.RepairAllCommitReferences(ctx, CommitReferenceRepairOptions{Apply: true})
+	if err != nil {
+		t.Fatalf("blocked apply: %v", err)
+	}
+	if got := tenantCommitReferenceResult(t, blocked, "broken-relation"); got.Status != "blocked" {
+		t.Fatalf("blocked result = %#v", got)
+	}
+
+	applied, err := store.RepairAllCommitReferences(ctx, CommitReferenceRepairOptions{
+		Apply:         true,
+		AllowDataLoss: true,
+	})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if applied.RepairedTenants != 1 || applied.RemainingInconsistent != 0 || applied.FailedTenants != 0 {
+		t.Fatalf("apply summary = %#v", applied)
+	}
+	repaired := tenantCommitReferenceResult(t, applied, "broken-relation")
+	if repaired.Status != "repaired" || repaired.RepairedVersion != 2 || repaired.Repair == nil {
+		t.Fatalf("repaired result = %#v", repaired)
+	}
+	if !hasRepairAction(repaired.Repair.Actions, "drop_missing_relation_type_edges") {
+		t.Fatalf("repair actions = %#v", repaired.Repair.Actions)
+	}
+
+	g, repairedManifest, err := store.Load(ctx, "broken-relation")
+	if err != nil {
+		t.Fatalf("load repaired tenant: %v", err)
+	}
+	if repairedManifest.Version != 2 || repairedManifest.SnapshotVersion != 2 ||
+		len(repairedManifest.CommitKeys) != 0 || len(repairedManifest.CommitSegments) != 0 {
+		t.Fatalf("repaired manifest = %#v", repairedManifest)
+	}
+	if len(g.Edges) != 0 {
+		t.Fatalf("invalid edges remain: %#v", g.Edges)
+	}
+	for _, entityID := range []string{"host:a", "host:b"} {
+		if _, ok := g.GetEntity(entityID); !ok {
+			t.Fatalf("repair removed valid entity %q", entityID)
+		}
+	}
+	next, err := store.Commit(ctx, "broken-relation", graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:c", Kind: "host"}},
+	}, CommitOptions{})
+	if err != nil {
+		t.Fatalf("commit after repair: %v", err)
+	}
+	if next.Version != 3 {
+		t.Fatalf("version after repair = %d, want 3", next.Version)
+	}
+}
+
 func tenantCommitReferenceResult(t *testing.T, report CommitReferenceRepairReport, tenantID string) TenantCommitReferenceRepairResult {
 	t.Helper()
 	for _, result := range report.Tenants {

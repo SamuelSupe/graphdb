@@ -39,26 +39,38 @@ func New() *Graph {
 }
 
 func FromSnapshot(snapshot Snapshot) (*Graph, error) {
+	g, _, err := fromSnapshot(snapshot, false)
+	return g, err
+}
+
+// FromSnapshotDroppingMissingRelationTypeEdges is reserved for explicit
+// data-loss repair. It preserves all readable graph data while omitting edges
+// whose relation type is absent from the reconstructed schema.
+func FromSnapshotDroppingMissingRelationTypeEdges(snapshot Snapshot) (*Graph, []Edge, error) {
+	return fromSnapshot(snapshot, true)
+}
+
+func fromSnapshot(snapshot Snapshot, dropMissingRelationTypeEdges bool) (*Graph, []Edge, error) {
 	g := New()
 	g.Version = snapshot.Version
 	for _, ciType := range snapshot.CITypes {
 		normalized, err := normalizeCIType(ciType)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		g.CITypes[normalized.Name] = normalized
 	}
 	for _, relationType := range snapshot.RelationTypes {
 		normalized, err := normalizeRelationType(relationType)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		g.RelationTypes[normalized.Name] = normalized
 	}
 	for _, entity := range snapshot.Entities {
 		normalized, err := normalizeEntity(entity)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		g.Entities[normalized.ID] = normalized
 	}
@@ -68,7 +80,7 @@ func FromSnapshot(snapshot Snapshot) (*Graph, error) {
 	for _, edge := range snapshot.Edges {
 		normalized, err := normalizeEdge(edge)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if id := entityAliases[normalized.From]; id != "" {
 			normalized.From = id
@@ -79,11 +91,24 @@ func FromSnapshot(snapshot Snapshot) (*Graph, error) {
 		edges = append(edges, normalized)
 	}
 	g.Edges, _ = mergeEdgeList(edges, snapshot.Version, snapshotVersionTime(snapshot))
+	dropped := []Edge{}
+	if dropMissingRelationTypeEdges {
+		for edgeID, edge := range g.Edges {
+			if _, ok := g.RelationTypes[edge.Type]; ok {
+				continue
+			}
+			dropped = append(dropped, copyEdge(edge))
+			delete(g.Edges, edgeID)
+		}
+		sort.Slice(dropped, func(i, j int) bool {
+			return dropped[i].ID < dropped[j].ID
+		})
+	}
 	g.rebuildIndexes()
 	if err := g.validateAllEdges(); err != nil {
-		return nil, err
+		return nil, dropped, err
 	}
-	return g, nil
+	return g, dropped, nil
 }
 
 func (g *Graph) Clone() *Graph {
