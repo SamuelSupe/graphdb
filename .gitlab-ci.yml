@@ -9,6 +9,8 @@ variables:
   PUBREPO_IMAGE: pubrepo.jiagouyun.com/cloudcare-forethought/graphdb
   RUNTIME_BASE_IMAGE: registry.jiagouyun.com/basis/kodo-basis:kodo-basis-2026-03-25
   UOS_RUNTIME_BASE_IMAGE: registry.jiagouyun.com/basis/uos-kodo-basis:uos-kodo-basis-2025-01-07
+  GIT_STRATEGY: clone
+  GIT_DEPTH: "20"
 
 stages:
   - build-dep
@@ -21,6 +23,7 @@ build-dep:
   variables:
     BASE_IMAGE: $GLOBAL_BASE_IMAGE
   script:
+    - rm -rf /home/gitlab-runner/builds/U8v6ZNTr/0/guance/graphdb
     - echo "$DEP_IMAGE"
     - echo "$BASE_IMAGE"
     - docker rmi -f "$DEP_IMAGE:latest" || true
