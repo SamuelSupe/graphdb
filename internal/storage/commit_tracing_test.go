@@ -78,6 +78,13 @@ func TestCommitTracesIncrementalIndexUpdatePhases(t *testing.T) {
 		"graphdb.storage.index_update.ensure_current_before_build",
 		"graphdb.storage.index_update.build_secondary_indexes",
 		"graphdb.storage.index_update.build_entity_pages",
+		"graphdb.storage.index_update.entity_pages.plan",
+		"graphdb.storage.index_update.entity_pages.load_previous",
+		"graphdb.storage.index_update.entity_pages.merge_changes",
+		"graphdb.storage.index_update.entity_pages.sort",
+		"graphdb.storage.index_update.entity_pages.content_hash",
+		"graphdb.storage.index_update.entity_pages.decorate_catalog",
+		"graphdb.storage.index_update.entity_pages.merge_specs",
 		"graphdb.storage.index_update.build_edge_shards",
 		"graphdb.storage.index_update.sort_catalog",
 		"graphdb.storage.index_update.write_secondary_indexes",
@@ -97,4 +104,19 @@ func TestCommitTracesIncrementalIndexUpdatePhases(t *testing.T) {
 	if encoded := storageSpanInt64(t, marshal, "graphdb.index_catalog.encoded_bytes"); encoded == 0 {
 		t.Fatal("encoded index catalog bytes = 0")
 	}
+
+	loadPages := requireStorageSpan(t, spans, "graphdb.storage.index_update.entity_pages.load_previous")
+	assertStorageSpanAttribute(t, loadPages, "graphdb.index_update.entity_pages.pages_loaded", int64(1))
+	assertStorageSpanAttribute(t, loadPages, "graphdb.index_update.entity_pages.entities_loaded", int64(1))
+	decodedCacheHits := storageSpanInt64(t, loadPages, "graphdb.index_update.entity_pages.decoded_cache_hits")
+	parquetDecodes := storageSpanInt64(t, loadPages, "graphdb.index_update.entity_pages.parquet_decodes")
+	_ = storageSpanInt64(t, loadPages, "graphdb.index_update.entity_pages.parquet_admissions")
+	_ = storageSpanInt64(t, loadPages, "graphdb.index_update.entity_pages.parquet_admission_wait_ms")
+	_ = storageSpanInt64(t, loadPages, "graphdb.index_update.entity_pages.parquet_decode_work_ms")
+	if parquetDecodes == 0 && decodedCacheHits == 0 {
+		t.Fatal("entity page load reported neither a parquet decode nor a decoded-cache hit")
+	}
+	buildPages := requireStorageSpan(t, spans, "graphdb.storage.index_update.build_entity_pages")
+	assertStorageSpanAttribute(t, buildPages, "graphdb.index_update.entity_pages.changed_shards", int64(1))
+	assertStorageSpanAttribute(t, buildPages, "graphdb.index_update.entity_pages.entities_output", int64(1))
 }

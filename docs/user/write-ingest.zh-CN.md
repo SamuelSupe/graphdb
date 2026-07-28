@@ -24,6 +24,7 @@ GraphDB 有三条写入路径：
     "upsert_ci_types": [],
     "upsert_relation_types": [],
     "upsert_entities": [],
+    "conditional_entities": [],
     "upsert_edges": [],
     "delete_entities": [],
     "delete_entity_requests": [],
@@ -215,6 +216,55 @@ curl -sS -X PUT "$WRITER/v1/source-policy" \
 - 低优先级写入被 suppressed，不会失败。
 
 suppressed conflict 会出现在 commit 和 ingest 响应中，不会进入死信。
+
+## 实体条件 Mutation
+
+`conditional_entities` 在租户写锁内读取当前实体、判断条件，并原子执行字段
+patch 或强制删除。实体不存在、`kind` 不匹配或条件为 false 都是成功 no-op；
+如果整个 commit 没有产生其他变化，响应中 `skipped=true`，version 不递增。
+
+支持 `and/or/not/eq/neq/in/gt/gte/lt/lte/exists`。字段既可以写
+`last_report_at`，也可以写 `fields.last_report_at`。patch 的
+`set_fields` 是精确赋值，不会像普通 upsert 一样抑制空值；
+`unset_fields` 会真正删除字段。`delete=true` 与字段 patch 必须二选一，
+删除实体时会同时删除全部入边和出边。
+
+生命周期 touch 示例：只有上报时间前进时恢复 online，并清理离线时间。
+
+```json
+{
+  "mutations": {
+    "conditional_entities": [{
+      "id": "urn:service:default:api",
+      "kind": "service",
+      "condition": {
+        "op": "or",
+        "children": [
+          {"field": "last_report_at", "op": "exists", "value": false},
+          {"field": "last_report_at", "op": "lt", "value": 1785146400}
+        ]
+      },
+      "set_fields": {
+        "last_report_at": 1785146400,
+        "entity_status": "online"
+      },
+      "unset_fields": ["offline_at", "delete_at"],
+      "source": "kodo",
+      "source_priority": 100,
+      "confidence": 1
+    }]
+  }
+}
+```
+
+转离线可组合 `entity_status=online`、`lifecycle_managed=true` 和
+`last_report_at<=cutoff`；到期删除可设置 `delete=true`，并组合
+`entity_status=offline`、`lifecycle_protected=false` 和
+`delete_at<=now`。该 mutation 同时支持 `/v1/commits` 和
+`/v1/async_commits`。异步合批时普通实体 upsert 先执行，随后按
+`conditional_entities` 中的顺序执行字段 patch，最后再按数组顺序执行条件
+删除。因此同一批里即使删除请求先到，更新的上报 touch 仍可先恢复实体并使
+删除条件失效。
 
 ## 删除
 

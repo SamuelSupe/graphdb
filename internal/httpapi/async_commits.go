@@ -701,6 +701,7 @@ func appendMutations(target *graph.Mutations, source graph.Mutations) {
 	target.UpsertRelationTypes = append(target.UpsertRelationTypes, source.UpsertRelationTypes...)
 	target.DeleteRelationTypes = append(target.DeleteRelationTypes, source.DeleteRelationTypes...)
 	target.UpsertEntities = append(target.UpsertEntities, source.UpsertEntities...)
+	target.ConditionalEntities = append(target.ConditionalEntities, source.ConditionalEntities...)
 	target.DeleteEntities = append(target.DeleteEntities, source.DeleteEntities...)
 	target.DeleteEntityRequests = append(target.DeleteEntityRequests, source.DeleteEntityRequests...)
 	target.MarkSourceStale = append(target.MarkSourceStale, source.MarkSourceStale...)

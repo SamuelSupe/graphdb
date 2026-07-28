@@ -76,6 +76,76 @@ func TestHTTPCommitDoesNotMergePendingAsyncBufferWhenDisabled(t *testing.T) {
 	}
 }
 
+func TestAsyncConditionalEntityMutationFlushesAtomically(t *testing.T) {
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	server := &Server{
+		Store: store,
+		Mode:  "all",
+		AsyncCommitConfig: AsyncCommitConfig{
+			MaxDelay:     time.Hour,
+			MaxRequests:  100,
+			MaxMutations: 1,
+			MaxBytes:     1 << 20,
+		},
+	}
+	handler := server.Handler()
+	seed := serveJSON(handler, http.MethodPost, "/v1/commits", "tenant-a", CommitRequest{
+		Mutations: graph.Mutations{UpsertEntities: []graph.Entity{{
+			ID: "service:api", Kind: "service",
+			Fields: graph.Fields{"entity_status": "online", "last_report_at": 100},
+		}}},
+	})
+	if seed.Code != http.StatusOK {
+		t.Fatalf("seed commit = %d body=%s", seed.Code, seed.Body.String())
+	}
+	response := serveJSON(handler, http.MethodPost, "/v1/async_commits", "tenant-a", AsyncCommitRequest{
+		Mutations: graph.Mutations{ConditionalEntities: []graph.ConditionalEntityMutation{{
+			ID: "service:api",
+			Condition: &graph.EntityCondition{Op: "and", Children: []graph.EntityCondition{
+				{Field: "entity_status", Op: "eq", Value: "online"},
+				{Field: "last_report_at", Op: "lte", Value: 100},
+			}},
+			SetFields: graph.Fields{"entity_status": "offline", "delete_at": 200},
+			Source:    "kodo",
+		}}},
+	})
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("async conditional commit = %d body=%s", response.Code, response.Body.String())
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		entityGraph, manifest, err := store.Load(context.Background(), "tenant-a")
+		if err == nil && manifest.Version == 2 {
+			entity := entityGraph.Entities["service:api"]
+			if entity.Fields["entity_status"] != "offline" || entity.Fields["delete_at"] != float64(200) {
+				t.Fatalf("conditional entity fields = %#v", entity.Fields)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("conditional mutation was not flushed: version=%d err=%v", manifest.Version, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	shutdownAsyncServer(t, server)
+}
+
+func TestAsyncConditionalEntityMutationRejectsInvalidCondition(t *testing.T) {
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	server := &Server{Store: store, Mode: "all"}
+	response := serveJSON(server.Handler(), http.MethodPost, "/v1/async_commits", "tenant-a", AsyncCommitRequest{
+		Mutations: graph.Mutations{ConditionalEntities: []graph.ConditionalEntityMutation{{
+			ID:        "service:api",
+			Condition: &graph.EntityCondition{Field: "entity_status", Op: "invalid", Value: "online"},
+			SetFields: graph.Fields{"entity_status": "offline"},
+		}}},
+	})
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "unsupported operator") {
+		t.Fatalf("invalid conditional commit = %d body=%s", response.Code, response.Body.String())
+	}
+	shutdownAsyncServer(t, server)
+}
+
 func TestHTTPCommitMergesPendingAsyncBufferIntoOneVersionWhenEnabled(t *testing.T) {
 	objects := storage.NewMemoryStore()
 	store := storage.NewTenantStore(objects, "test")

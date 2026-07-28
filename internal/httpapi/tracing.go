@@ -47,6 +47,7 @@ func mutationAttributes(mutations graph.Mutations) []attribute.KeyValue {
 		attribute.Int("graphdb.mutations.upsert_relation_types", len(mutations.UpsertRelationTypes)),
 		attribute.Int("graphdb.mutations.delete_relation_types", len(mutations.DeleteRelationTypes)),
 		attribute.Int("graphdb.mutations.upsert_entities", len(mutations.UpsertEntities)),
+		attribute.Int("graphdb.mutations.conditional_entities", len(mutations.ConditionalEntities)),
 		attribute.Int("graphdb.mutations.delete_entities", len(mutations.DeleteEntities)),
 		attribute.Int("graphdb.mutations.delete_entity_requests", len(mutations.DeleteEntityRequests)),
 		attribute.Int("graphdb.mutations.mark_source_stale", len(mutations.MarkSourceStale)),

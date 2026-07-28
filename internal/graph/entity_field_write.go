@@ -13,6 +13,14 @@ func PrepareEntityFieldWrites(mutations Mutations) (Mutations, error) {
 			return Mutations{}, err
 		}
 	}
+	mutations.ConditionalEntities = append([]ConditionalEntityMutation(nil), mutations.ConditionalEntities...)
+	for i := range mutations.ConditionalEntities {
+		normalized, err := normalizeConditionalEntityMutation(mutations.ConditionalEntities[i])
+		if err != nil {
+			return Mutations{}, err
+		}
+		mutations.ConditionalEntities[i] = normalized
+	}
 	mutations.SplitEntities = append([]SplitRequest(nil), mutations.SplitEntities...)
 	for i := range mutations.SplitEntities {
 		mutations.SplitEntities[i].Entities = append([]Entity(nil), mutations.SplitEntities[i].Entities...)

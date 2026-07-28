@@ -7,6 +7,11 @@ import "fmt"
 // inspects relation-type dependencies, so callers can use it as a lightweight
 // admission check without cloning the complete graph.
 func (g *Graph) ValidateMutationRelationReferences(mutations Mutations) error {
+	for _, mutation := range mutations.ConditionalEntities {
+		if _, err := normalizeConditionalEntityMutation(mutation); err != nil {
+			return err
+		}
+	}
 	available := make(map[string]struct{}, len(g.RelationTypes)+len(mutations.UpsertRelationTypes))
 	for name := range g.RelationTypes {
 		available[name] = struct{}{}

@@ -24,6 +24,7 @@ Request shape:
     "upsert_ci_types": [],
     "upsert_relation_types": [],
     "upsert_entities": [],
+    "conditional_entities": [],
     "upsert_edges": [],
     "delete_entities": [],
     "delete_entity_requests": [],
@@ -249,6 +250,57 @@ Field merge rules:
 
 Suppressed conflicts appear in commit and ingest responses. They are not
 dead-lettered.
+
+## Conditional Entity Mutations
+
+`conditional_entities` reads the current entity, evaluates a condition, and
+atomically applies either an exact field patch or a force delete while holding
+the tenant write lock. A missing entity, a mismatched `kind`, or a false
+condition is a successful no-op. If the commit makes no other change, the
+response has `skipped=true` and the version does not advance.
+
+Conditions support `and/or/not/eq/neq/in/gt/gte/lt/lte/exists`. A field can be
+written as `last_report_at` or `fields.last_report_at`. `set_fields` performs
+exact assignment and does not suppress empty values like a normal upsert;
+`unset_fields` removes fields. Exactly one action is required: a field patch,
+or `delete=true`. Deleting an entity also deletes all incident edges.
+
+Lifecycle touch example:
+
+```json
+{
+  "mutations": {
+    "conditional_entities": [{
+      "id": "urn:service:default:api",
+      "kind": "service",
+      "condition": {
+        "op": "or",
+        "children": [
+          {"field": "last_report_at", "op": "exists", "value": false},
+          {"field": "last_report_at", "op": "lt", "value": 1785146400}
+        ]
+      },
+      "set_fields": {
+        "last_report_at": 1785146400,
+        "entity_status": "online"
+      },
+      "unset_fields": ["offline_at", "delete_at"],
+      "source": "kodo",
+      "source_priority": 100,
+      "confidence": 1
+    }]
+  }
+}
+```
+
+An offline transition can combine `entity_status=online`,
+`lifecycle_managed=true`, and `last_report_at<=cutoff`. Expiry deletion can set
+`delete=true` and combine `entity_status=offline`,
+`lifecycle_protected=false`, and `delete_at<=now`. The mutation works with both
+`/v1/commits` and `/v1/async_commits`. Within an async merged commit, regular
+entity upserts run first, conditional field patches run in array order, and
+conditional deletes run last in array order. A newer report touch can therefore
+recover an entity and invalidate an earlier expiry delete in the same batch.
 
 ## Deletes
 

@@ -1322,6 +1322,11 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Entity'
+        conditional_entities:
+          type: array
+          description: Atomically evaluate each condition against the current entity and apply an exact field patch or force delete. Missing entities and false conditions are successful no-ops. Field patches execute before conditional deletes so a newer report can invalidate an expiry delete in the same commit.
+          items:
+            $ref: '#/components/schemas/ConditionalEntityMutation'
         delete_entities:
           type: array
           items:
@@ -1400,6 +1405,52 @@ components:
         field_sources:
           type: object
           additionalProperties: true
+    ConditionalEntityMutation:
+      type: object
+      required: [id, condition]
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          description: Optional precondition on the current entity kind.
+        condition:
+          $ref: '#/components/schemas/EntityCondition'
+        set_fields:
+          type: object
+          additionalProperties: true
+          description: Exact field values to set; unlike an upsert, empty values are not suppressed.
+        unset_fields:
+          type: array
+          items:
+            type: string
+          description: Fields to remove from the entity.
+        delete:
+          type: boolean
+          description: Force-delete the entity and all incident edges when the condition matches.
+        source:
+          type: string
+        source_priority:
+          type: integer
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+      description: Exactly one action is required—delete=true, or a non-empty set_fields/unset_fields patch.
+    EntityCondition:
+      type: object
+      properties:
+        op:
+          type: string
+          enum: [and, or, not, eq, neq, in, gt, gte, lt, lte, exists]
+        field:
+          type: string
+          description: Entity field name, fields.<name>, or supported metadata such as id, kind, version, created_at, and updated_at.
+        value: {}
+        children:
+          type: array
+          items:
+            $ref: '#/components/schemas/EntityCondition'
     Edge:
       type: object
       required: [type, from, to]

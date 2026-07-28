@@ -64,6 +64,7 @@ func mutationCount(mutations graph.Mutations) int {
 		len(mutations.UpsertRelationTypes) +
 		len(mutations.DeleteRelationTypes) +
 		len(mutations.UpsertEntities) +
+		len(mutations.ConditionalEntities) +
 		len(mutations.DeleteEntities) +
 		len(mutations.DeleteEntityRequests) +
 		len(mutations.MarkSourceStale) +
