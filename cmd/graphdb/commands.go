@@ -48,6 +48,7 @@ func run(args []string) error {
 		objects = storage.NewWriterObjectCache(objects, cfg.WriterObjectCacheConfig())
 	}
 	store := storage.NewTenantStore(objects, cfg.Prefix)
+	store.MaxWriteCacheTenants = cfg.WriteCacheMaxTenants
 	store.MaxWriteCacheBytes = cfg.WriteCacheMaxBytes
 	store.WriteEntityRecords = cfg.IndexEntityRecords
 	store.UseEntityRecordsForRead = cfg.IndexEntityRecords
@@ -227,15 +228,16 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 		Observability:         obs,
 		UsageCacheTTL:         cfg.TenantUsageCacheTTL,
 		AsyncCommitConfig: httpapi.AsyncCommitConfig{
-			MaxDelay:      cfg.AsyncCommitMaxDelay,
-			MaxRequests:   cfg.AsyncCommitMaxRequests,
-			MaxMutations:  cfg.AsyncCommitMaxMutations,
-			MaxBytes:      cfg.AsyncCommitMaxBytes,
-			TotalMaxBytes: cfg.AsyncCommitTotalMaxBytes,
-			MaxRetries:    cfg.AsyncCommitMaxRetries,
-			RetryDelay:    cfg.AsyncCommitRetryDelay,
-			FlushTimeout:  cfg.AsyncCommitFlushTimeout,
-			MergeOnCommit: cfg.AsyncCommitMergeOnCommit,
+			MaxDelay:                  cfg.AsyncCommitMaxDelay,
+			MaxRequests:               cfg.AsyncCommitMaxRequests,
+			MaxMutations:              cfg.AsyncCommitMaxMutations,
+			MaxBytes:                  cfg.AsyncCommitMaxBytes,
+			TotalMaxBytes:             cfg.AsyncCommitTotalMaxBytes,
+			MaxRetries:                cfg.AsyncCommitMaxRetries,
+			RetryDelay:                cfg.AsyncCommitRetryDelay,
+			FlushTimeout:              cfg.AsyncCommitFlushTimeout,
+			MergeOnCommit:             cfg.AsyncCommitMergeOnCommit,
+			DisableRelationValidation: !cfg.AsyncCommitValidateRefs,
 		},
 	}
 	api.StartMaintenanceLoop(runtimeCtx, cfg.MaintenanceInterval)
@@ -243,6 +245,9 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 	obs.Logger.Info("server_start", map[string]any{
 		"addr": cfg.Addr, "mode": cfg.Mode, "storage": cfg.StoreKind, "prefix": cfg.Prefix,
 		"otlp_enabled": cfg.OTLPEndpoint != "",
+		"async_commit_validate_relation_references": cfg.AsyncCommitValidateRefs,
+		"write_cache_max_tenants":                   cfg.WriteCacheMaxTenants,
+		"write_cache_max_bytes":                     cfg.WriteCacheMaxBytes,
 	})
 	serverErr := runHTTPServer(runtimeCtx, server, httpShutdownTimeout)
 	asyncCommitCtx, cancelAsyncCommit := context.WithTimeout(context.Background(), asyncCommitShutdownTimeout)
@@ -391,10 +396,13 @@ Environment:
   GRAPHDB_WRITE_MAX_PER_TENANT=1 (1 is strict request serialization; 2-4 enables bounded request pipelining; 0 disables this admission dimension)
   GRAPHDB_WRITE_QUEUE_TIMEOUT=2s
   GRAPHDB_ASYNC_COMMIT_TOTAL_MAX_BYTES=2GiB
+  GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=true
   GRAPHDB_WRITE_OBJECT_LATENCY_THRESHOLD=2s
   GRAPHDB_WRITE_CAS_CONFLICT_WINDOW=30s
   GRAPHDB_WRITE_CAS_CONFLICT_THRESHOLD=5
   GRAPHDB_WRITE_MAX_COMMIT_TAIL=300
+  GRAPHDB_WRITE_CACHE_MAX_TENANTS=128
+  GRAPHDB_WRITE_CACHE_MAX_BYTES=512MiB
   GRAPHDB_WRITE_MAX_ENTITIES_PER_TENANT=0
   GRAPHDB_WRITE_MAX_EDGES_PER_TENANT=0
   GRAPHDB_SLOW_QUERY_THRESHOLD=500ms

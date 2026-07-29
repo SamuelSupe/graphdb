@@ -289,6 +289,7 @@ func (s *TenantStore) purgeTenantLocked(ctx context.Context, tenantID string, fo
 		return report, err
 	}
 	s.deleteWriteCache(tenantID)
+	s.deleteCachedRelationTypeCatalog(tenantID)
 	s.deleteCachedTenantMetadata(tenantID)
 	s.deleteCachedTenantConfig(tenantID)
 	s.deleteCachedSourcePolicy(tenantID)

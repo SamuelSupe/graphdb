@@ -85,3 +85,45 @@ func TestValidateMutationRelationReferences(t *testing.T) {
 		})
 	}
 }
+
+func TestRelationTypeCatalogCanAdvanceWithoutGraphData(t *testing.T) {
+	catalog, err := NewRelationTypeCatalog([]RelationType{{
+		Name: "existing", Directed: true, AllowCrossKind: true,
+	}})
+	if err != nil {
+		t.Fatalf("new relation type catalog: %v", err)
+	}
+	clone := catalog.Clone()
+	if err := clone.ApplyMutations(Mutations{
+		DeleteRelationTypes: []string{"existing"},
+		UpsertRelationTypes: []RelationType{{
+			Name: "replacement", Directed: true, AllowCrossKind: true,
+		}},
+	}); err != nil {
+		t.Fatalf("apply catalog mutations: %v", err)
+	}
+	if catalog.Len() != 1 || clone.Len() != 1 {
+		t.Fatalf("catalog sizes = original %d clone %d, want 1 and 1", catalog.Len(), clone.Len())
+	}
+	if err := clone.ValidateMutationReferences(Mutations{UpsertEdges: []Edge{{
+		ID: "edge:new", Type: "replacement", From: "host:a", To: "host:b",
+	}}}); err != nil {
+		t.Fatalf("validate replacement relation: %v", err)
+	}
+	var missing *MissingRelationTypeError
+	err = clone.ValidateMutationReferences(Mutations{UpsertEdges: []Edge{{
+		ID: "edge:old", Type: "existing", From: "host:a", To: "host:b",
+	}}})
+	if !errors.As(err, &missing) || missing.RelationType != "existing" {
+		t.Fatalf("validate removed relation error = %v", err)
+	}
+}
+
+func TestMutationsNeedRelationValidation(t *testing.T) {
+	if MutationsNeedRelationValidation(Mutations{UpsertEntities: []Entity{{ID: "host:a", Kind: "host"}}}) {
+		t.Fatal("entity-only mutation unexpectedly requires relation validation")
+	}
+	if !MutationsNeedRelationValidation(Mutations{UpsertEdges: []Edge{{ID: "edge:a"}}}) {
+		t.Fatal("edge mutation should require relation validation")
+	}
+}

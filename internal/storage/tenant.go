@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"container/list"
 	"context"
 	"fmt"
 	"sync"
@@ -87,6 +88,10 @@ type TenantStore struct {
 	tenantConfigCache          map[string]cachedTenantConfig
 	indexCatalogCache          map[string]cachedIndexCatalog
 	compiledScanCatalogCache   map[string]*compiledScanCatalog
+	relationTypeCatalogCache   map[string]cachedRelationTypeCatalog
+	relationTypeCatalogOrder   *list.List
+	relationTypeCatalogLRU     map[string]*list.Element
+	relationTypeCatalogLoading map[string]chan struct{}
 	indexCache                 *indexObjectCache
 	entityPageCache            *entityPageCache
 	taskMu                     sync.Mutex
@@ -104,6 +109,7 @@ type TenantStore struct {
 	MaxRetries                 int
 	MaxWriteCacheTenants       int
 	MaxWriteCacheBytes         int64
+	MaxRelationCatalogTenants  int
 	SnapshotLoadConcurrency    int
 	EntityPagePackMaxBytes     int64
 	IndexFormat                string
@@ -145,6 +151,10 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		tenantConfigCache:          map[string]cachedTenantConfig{},
 		indexCatalogCache:          map[string]cachedIndexCatalog{},
 		compiledScanCatalogCache:   map[string]*compiledScanCatalog{},
+		relationTypeCatalogCache:   map[string]cachedRelationTypeCatalog{},
+		relationTypeCatalogOrder:   list.New(),
+		relationTypeCatalogLRU:     map[string]*list.Element{},
+		relationTypeCatalogLoading: map[string]chan struct{}{},
 		indexCache:                 newIndexObjectCache(4096),
 		entityPageCache:            newEntityPageCache(2048),
 		indexTasks:                 map[string]IndexTask{},
@@ -159,8 +169,9 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		LifecycleCacheTTL:          time.Second,
 		TaskMarkerTTL:              30 * time.Second,
 		MaxRetries:                 3,
-		MaxWriteCacheTenants:       64,
+		MaxWriteCacheTenants:       128,
 		MaxWriteCacheBytes:         512 * 1024 * 1024,
+		MaxRelationCatalogTenants:  4096,
 		SnapshotLoadConcurrency:    8,
 		EntityPagePackMaxBytes:     defaultEntityPagePackMaxBytes,
 		WriteEntityRecords:         true,

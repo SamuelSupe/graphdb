@@ -52,15 +52,16 @@ var (
 )
 
 type AsyncCommitConfig struct {
-	MaxDelay      time.Duration
-	MaxRequests   int
-	MaxMutations  int
-	MaxBytes      int64
-	TotalMaxBytes int64
-	MaxRetries    int
-	RetryDelay    time.Duration
-	FlushTimeout  time.Duration
-	MergeOnCommit bool
+	MaxDelay                  time.Duration
+	MaxRequests               int
+	MaxMutations              int
+	MaxBytes                  int64
+	TotalMaxBytes             int64
+	MaxRetries                int
+	RetryDelay                time.Duration
+	FlushTimeout              time.Duration
+	MergeOnCommit             bool
+	DisableRelationValidation bool
 }
 
 type AsyncCommitRequest struct {
@@ -184,14 +185,17 @@ func (s *Server) asyncCommit(w http.ResponseWriter, r *http.Request) {
 	writeMetrics.setPayload(mutations, mutations)
 	setAPITraceAttributes(r.Context(), mutationAttributes(request.Mutations)...)
 
+	_, encodeSpan := startAPIPhase(r.Context(), "measure_payload")
 	encoded, err := json.Marshal(request)
+	if encodeSpan != nil {
+		encodeSpan.SetAttributes(attribute.Int("graphdb.async_commit.payload_bytes", len(encoded)))
+	}
+	endHTTPSpan(encodeSpan, err)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	runtime := s.asyncCommitRuntime()
-	validationMutations := runtime.mutationsForValidation(tenantID)
-	appendMutations(&validationMutations, request.Mutations)
 	if s.Store == nil {
 		err := errors.New("tenant store is not configured")
 		s.auditError(r.Context(), "async_commit_rejected", tenantID, err, map[string]any{
@@ -200,14 +204,62 @@ func (s *Server) asyncCommit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	if err := s.Store.ValidateMutationRelationReferences(r.Context(), tenantID, validationMutations); err != nil {
-		s.auditError(r.Context(), "async_commit_rejected", tenantID, err, map[string]any{
-			"validation": "relation_references",
-		})
-		writeErrorErr(w, http.StatusBadRequest, err)
-		return
+
+	validationEnabled := !runtime.config.DisableRelationValidation
+	validationRequired := graph.MutationsNeedRelationValidation(request.Mutations)
+	setAPITraceAttributes(r.Context(),
+		attribute.Bool("graphdb.async_commit.relation_validation.enabled", validationEnabled),
+		attribute.Bool("graphdb.async_commit.relation_validation.required", validationRequired),
+	)
+	switch {
+	case !validationEnabled:
+		setAPITraceAttributes(r.Context(),
+			attribute.Bool("graphdb.async_commit.relation_validation.skipped", true),
+			attribute.String("graphdb.async_commit.relation_validation.skip_reason", "disabled"),
+		)
+	case !validationRequired:
+		setAPITraceAttributes(r.Context(),
+			attribute.Bool("graphdb.async_commit.relation_validation.skipped", true),
+			attribute.String("graphdb.async_commit.relation_validation.skip_reason", "no_relation_mutations"),
+		)
+	default:
+		validationCtx, validationSpan := startAPIPhase(r.Context(), "validate_relation_references",
+			attribute.String("graphdb.tenant", tenantID),
+		)
+		validationMutations := runtime.mutationsForValidation(tenantID)
+		appendRelationValidationMutations(&validationMutations, request.Mutations)
+		if validationSpan != nil {
+			validationSpan.SetAttributes(
+				attribute.Int("graphdb.async_commit.relation_validation.edges", len(validationMutations.UpsertEdges)),
+				attribute.Int("graphdb.async_commit.relation_validation.upsert_relation_types", len(validationMutations.UpsertRelationTypes)),
+				attribute.Int("graphdb.async_commit.relation_validation.delete_relation_types", len(validationMutations.DeleteRelationTypes)),
+			)
+		}
+		err = s.Store.ValidateMutationRelationReferences(validationCtx, tenantID, validationMutations)
+		endHTTPSpan(validationSpan, err)
+		if err != nil {
+			s.auditError(r.Context(), "async_commit_rejected", tenantID, err, map[string]any{
+				"validation": "relation_references",
+			})
+			writeErrorErr(w, http.StatusBadRequest, err)
+			return
+		}
+		setAPITraceAttributes(r.Context(), attribute.Bool("graphdb.async_commit.relation_validation.skipped", false))
 	}
+
+	_, enqueueSpan := startAPIPhase(r.Context(), "enqueue", attribute.String("graphdb.tenant", tenantID))
+	// Keep the intake request span as the async flush link target. The enqueue
+	// phase is diagnostic detail, not the durable hand-off boundary.
 	result, err := runtime.EnqueueContext(r.Context(), tenantID, request.Mutations, mutations, int64(len(encoded)))
+	if enqueueSpan != nil {
+		enqueueSpan.SetAttributes(
+			attribute.Int("graphdb.async_commit.buffered_requests", result.BufferedRequests),
+			attribute.Int("graphdb.async_commit.buffered_mutations", result.BufferedMutations),
+			attribute.Int64("graphdb.async_commit.buffered_bytes", result.BufferedBytes),
+			attribute.Bool("graphdb.async_commit.flush_triggered", result.FlushTriggered),
+		)
+	}
+	endHTTPSpan(enqueueSpan, err)
 	if err != nil {
 		s.auditError(r.Context(), "async_commit_rejected", tenantID, err, map[string]any{})
 		writeError(w, http.StatusServiceUnavailable, err.Error())
@@ -381,9 +433,16 @@ func (b *asyncCommitBuffer) mutationsForValidation(tenantID string) graph.Mutati
 		return graph.Mutations{}
 	}
 	mutations := graph.Mutations{}
-	appendMutations(&mutations, tenant.inFlight.Mutations)
-	appendMutations(&mutations, tenant.pending.Mutations)
+	appendRelationValidationMutations(&mutations, tenant.inFlight.Mutations)
+	appendRelationValidationMutations(&mutations, tenant.pending.Mutations)
 	return mutations
+}
+
+func appendRelationValidationMutations(target *graph.Mutations, source graph.Mutations) {
+	target.ConditionalEntities = append(target.ConditionalEntities, source.ConditionalEntities...)
+	target.UpsertRelationTypes = append(target.UpsertRelationTypes, source.UpsertRelationTypes...)
+	target.DeleteRelationTypes = append(target.DeleteRelationTypes, source.DeleteRelationTypes...)
+	target.UpsertEdges = append(target.UpsertEdges, source.UpsertEdges...)
 }
 
 func (b *asyncCommitBuffer) takePendingForCommit(tenantID string) asyncCommitBatch {

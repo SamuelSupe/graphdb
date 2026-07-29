@@ -41,6 +41,17 @@ func TestLoadDefaultsReaderCatchupTimeoutToTwentySeconds(t *testing.T) {
 	}
 }
 
+func TestLoadDefaultsWriteCacheLimits(t *testing.T) {
+	setLocalConfigEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.WriteCacheMaxTenants != 128 || cfg.WriteCacheMaxBytes != 512*1024*1024 {
+		t.Fatalf("write cache defaults = tenants %d bytes %d", cfg.WriteCacheMaxTenants, cfg.WriteCacheMaxBytes)
+	}
+}
+
 func TestLoadDefaultsAsyncCommitBatching(t *testing.T) {
 	setLocalConfigEnv(t)
 	cfg, err := Load()
@@ -55,7 +66,8 @@ func TestLoadDefaultsAsyncCommitBatching(t *testing.T) {
 		cfg.AsyncCommitMaxRetries != 1 ||
 		cfg.AsyncCommitRetryDelay != time.Second ||
 		cfg.AsyncCommitFlushTimeout != 2*time.Minute ||
-		cfg.AsyncCommitMergeOnCommit {
+		cfg.AsyncCommitMergeOnCommit ||
+		!cfg.AsyncCommitValidateRefs {
 		t.Fatalf("async commit defaults = %#v", cfg)
 	}
 }
@@ -82,6 +94,7 @@ func TestLoadRejectsNegativeQueryAdmissionLimits(t *testing.T) {
 		"GRAPHDB_WRITE_MAX_BYTES_PER_TENANT",
 		"GRAPHDB_WRITE_MAX_ENTITIES_PER_TENANT",
 		"GRAPHDB_WRITE_MAX_EDGES_PER_TENANT",
+		"GRAPHDB_WRITE_CACHE_MAX_TENANTS",
 		"GRAPHDB_WRITE_CACHE_MAX_BYTES",
 		"GRAPHDB_WRITER_OBJECT_CACHE_MAX_BYTES",
 		"GRAPHDB_WRITER_OBJECT_CACHE_MAX_KEYS",
@@ -255,6 +268,7 @@ func TestLoadParsesAsyncCommitBatching(t *testing.T) {
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_RETRY_DELAY", "3s")
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_FLUSH_TIMEOUT", "45s")
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_MERGE_ON_COMMIT", "true")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES", "false")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -267,7 +281,8 @@ func TestLoadParsesAsyncCommitBatching(t *testing.T) {
 		cfg.AsyncCommitMaxRetries != 7 ||
 		cfg.AsyncCommitRetryDelay != 3*time.Second ||
 		cfg.AsyncCommitFlushTimeout != 45*time.Second ||
-		!cfg.AsyncCommitMergeOnCommit {
+		!cfg.AsyncCommitMergeOnCommit ||
+		cfg.AsyncCommitValidateRefs {
 		t.Fatalf("async commit config = %#v", cfg)
 	}
 }
@@ -278,6 +293,15 @@ func TestLoadRejectsInvalidAsyncCommitMergeOnCommit(t *testing.T) {
 	_, err := Load()
 	if err == nil || !strings.Contains(err.Error(), "GRAPHDB_ASYNC_COMMIT_MERGE_ON_COMMIT must be a boolean") {
 		t.Fatalf("Load err = %v, want async commit merge boolean validation", err)
+	}
+}
+
+func TestLoadRejectsInvalidAsyncCommitValidateRelations(t *testing.T) {
+	setLocalConfigEnv(t)
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES", "sometimes")
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES must be a boolean") {
+		t.Fatalf("Load err = %v, want async commit relation validation boolean validation", err)
 	}
 }
 
@@ -361,13 +385,14 @@ func TestLoadParsesWriterObjectCacheConfig(t *testing.T) {
 
 func TestLoadParsesWriteCacheMemoryLimit(t *testing.T) {
 	setLocalConfigEnv(t)
+	t.Setenv("GRAPHDB_WRITE_CACHE_MAX_TENANTS", "256")
 	t.Setenv("GRAPHDB_WRITE_CACHE_MAX_BYTES", "96MiB")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.WriteCacheMaxBytes != 96*1024*1024 {
-		t.Fatalf("write cache max bytes = %d, want %d", cfg.WriteCacheMaxBytes, 96*1024*1024)
+	if cfg.WriteCacheMaxTenants != 256 || cfg.WriteCacheMaxBytes != 96*1024*1024 {
+		t.Fatalf("write cache limits = tenants %d bytes %d", cfg.WriteCacheMaxTenants, cfg.WriteCacheMaxBytes)
 	}
 }
 
@@ -699,6 +724,7 @@ func setLocalConfigEnv(t *testing.T) {
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_RETRY_DELAY", "")
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_FLUSH_TIMEOUT", "")
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_MERGE_ON_COMMIT", "")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES", "")
 	t.Setenv("GRAPHDB_WRITE_OBJECT_LATENCY_THRESHOLD", "")
 	t.Setenv("GRAPHDB_WRITE_OBJECT_ERROR_WINDOW", "")
 	t.Setenv("GRAPHDB_WRITE_OBJECT_ERROR_THRESHOLD", "")
@@ -709,6 +735,7 @@ func setLocalConfigEnv(t *testing.T) {
 	t.Setenv("GRAPHDB_WRITE_MAX_BYTES_PER_TENANT", "")
 	t.Setenv("GRAPHDB_WRITE_MAX_ENTITIES_PER_TENANT", "")
 	t.Setenv("GRAPHDB_WRITE_MAX_EDGES_PER_TENANT", "")
+	t.Setenv("GRAPHDB_WRITE_CACHE_MAX_TENANTS", "")
 	t.Setenv("GRAPHDB_WRITE_CACHE_MAX_BYTES", "")
 	t.Setenv("GRAPHDB_WRITER_OBJECT_CACHE", "")
 	t.Setenv("GRAPHDB_WRITER_OBJECT_CACHE_MAX_BYTES", "")

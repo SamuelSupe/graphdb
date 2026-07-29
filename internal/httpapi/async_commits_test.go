@@ -146,6 +146,57 @@ func TestAsyncConditionalEntityMutationRejectsInvalidCondition(t *testing.T) {
 	shutdownAsyncServer(t, server)
 }
 
+func TestHTTPAsyncCommitRejectsMissingRelationTypeByDefault(t *testing.T) {
+	recorder := installSpanRecorder(t)
+	server := &Server{
+		Store: storage.NewTenantStore(storage.NewMemoryStore(), "test"),
+		Mode:  "all",
+	}
+	response := serveJSON(server.Handler(), http.MethodPost, "/v1/async_commits", "tenant-a", AsyncCommitRequest{
+		Mutations: graph.Mutations{UpsertEdges: []graph.Edge{{
+			ID: "edge:missing", Type: "missing", From: "host:a", To: "host:b",
+		}}},
+	})
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "missing relation type") {
+		t.Fatalf("missing relation response = %d body=%s", response.Code, response.Body.String())
+	}
+	shutdownAsyncServer(t, server)
+
+	spans := recorder.Ended()
+	top := requireRecordedSpan(t, spans, "graphdb.async_commit.http")
+	assertSpanAttribute(t, top, "graphdb.async_commit.relation_validation.enabled", true)
+	assertSpanAttribute(t, top, "graphdb.async_commit.relation_validation.required", true)
+	requireRecordedSpan(t, spans, "graphdb.async_commit.validate_relation_references")
+	requireRecordedSpan(t, spans, "graphdb.storage.load_relation_type_catalog")
+}
+
+func TestHTTPAsyncCommitCanDisableRelationValidation(t *testing.T) {
+	server := &Server{
+		Store: storage.NewTenantStore(storage.NewMemoryStore(), "test"),
+		Mode:  "all",
+		AsyncCommitConfig: AsyncCommitConfig{
+			MaxDelay:                  time.Hour,
+			MaxRequests:               100,
+			MaxMutations:              100,
+			MaxBytes:                  1 << 20,
+			DisableRelationValidation: true,
+		},
+	}
+	response := serveJSON(server.Handler(), http.MethodPost, "/v1/async_commits", "tenant-a", AsyncCommitRequest{
+		Mutations: graph.Mutations{UpsertEdges: []graph.Edge{{
+			ID: "edge:missing", Type: "missing", From: "host:a", To: "host:b",
+		}}},
+	})
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("disabled relation validation response = %d body=%s", response.Code, response.Body.String())
+	}
+
+	runtime := server.asyncCommitRuntime()
+	discarded := runtime.takePendingForCommit("tenant-a")
+	runtime.releaseBytes(discarded.Bytes)
+	shutdownAsyncServer(t, server)
+}
+
 func TestHTTPCommitMergesPendingAsyncBufferIntoOneVersionWhenEnabled(t *testing.T) {
 	objects := storage.NewMemoryStore()
 	store := storage.NewTenantStore(objects, "test")
@@ -567,6 +618,11 @@ func TestHTTPAsyncCommitFlushTraceLinksIntakeAndStorage(t *testing.T) {
 
 	spans := recorder.Ended()
 	intake := requireRecordedSpan(t, spans, "graphdb.async_commit.http")
+	assertSpanAttribute(t, intake, "graphdb.async_commit.relation_validation.enabled", true)
+	assertSpanAttribute(t, intake, "graphdb.async_commit.relation_validation.required", false)
+	assertSpanAttribute(t, intake, "graphdb.async_commit.relation_validation.skip_reason", "no_relation_mutations")
+	requireRecordedSpan(t, spans, "graphdb.async_commit.measure_payload")
+	requireRecordedSpan(t, spans, "graphdb.async_commit.enqueue")
 	flush := requireRecordedSpan(t, spans, asyncCommitFlushSpanName)
 	if flush.SpanKind() != trace.SpanKindConsumer {
 		t.Fatalf("flush span kind = %v, want consumer", flush.SpanKind())

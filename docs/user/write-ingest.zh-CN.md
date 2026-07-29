@@ -71,6 +71,12 @@ curl -sS -X POST "$WRITER/v1/async_commits" \
 - `GRAPHDB_ASYNC_COMMIT_MAX_MUTATIONS=1000`
 - `GRAPHDB_ASYNC_COMMIT_MAX_BYTES=64MiB`
 
+GraphDB 默认会在接收异步请求前校验关系类型引用。纯实体请求会跳过该校验；
+涉及边或关系类型的请求只加载关系 schema，并复用有界的内存目录缓存。设置
+`GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=false` 可关闭这项准入校验。后台
+flush 的权威提交仍会执行完整校验，因此无效关系可能先收到 `202`，随后在
+后台 flush 时失败；使用该配置时应监控 `async_commit_flush_dropped`。
+
 所有租户共享 `GRAPHDB_ASYNC_COMMIT_TOTAL_MAX_BYTES=2GiB` 配置的近似硬
 上限；设置为 `0` 可关闭该全局限制。总量包含 pending batch、正在 flush 的
 in-flight batch，以及为同步 commit 合并而临时取出的 batch。接收新请求会

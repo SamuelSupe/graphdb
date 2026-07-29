@@ -88,6 +88,14 @@ the first threshold is reached:
 - `GRAPHDB_ASYNC_COMMIT_MAX_MUTATIONS=1000`
 - `GRAPHDB_ASYNC_COMMIT_MAX_BYTES=64MiB`
 
+GraphDB normally validates relation-type references before accepting an async
+request. Entity-only requests skip this check, while relation-aware requests
+load only the relation schema and reuse a bounded in-memory catalog. Set
+`GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=false` to disable this admission
+check. The authoritative flush still validates the complete commit, so an
+invalid relation can then receive `202` and fail later during background
+flush; monitor `async_commit_flush_dropped` when using this setting.
+
 All tenants share a hard approximate buffer limit configured by
 `GRAPHDB_ASYNC_COMMIT_TOTAL_MAX_BYTES=2GiB`; `0` disables this global limit.
 The total includes pending batches, in-flight flushes, and batches temporarily

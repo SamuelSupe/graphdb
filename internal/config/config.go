@@ -40,6 +40,7 @@ type Config struct {
 	AsyncCommitRetryDelay             time.Duration
 	AsyncCommitFlushTimeout           time.Duration
 	AsyncCommitMergeOnCommit          bool
+	AsyncCommitValidateRefs           bool
 	WriteObjectLatencyThreshold       time.Duration
 	WriteObjectErrorWindow            time.Duration
 	WriteObjectErrorThreshold         int
@@ -50,6 +51,7 @@ type Config struct {
 	WriteMaxBytesPerTenant            int64
 	WriteMaxEntitiesPerTenant         int
 	WriteMaxEdgesPerTenant            int
+	WriteCacheMaxTenants              int
 	WriteCacheMaxBytes                int64
 	WriterObjectCache                 bool
 	WriterObjectCacheMaxBytes         int64
@@ -114,12 +116,14 @@ func Load() (Config, error) {
 		AsyncCommitRetryDelay:             time.Second,
 		AsyncCommitFlushTimeout:           2 * time.Minute,
 		AsyncCommitMergeOnCommit:          false,
+		AsyncCommitValidateRefs:           true,
 		WriteObjectLatencyThreshold:       2 * time.Second,
 		WriteObjectErrorWindow:            30 * time.Second,
 		WriteObjectErrorThreshold:         1,
 		WriteCASConflictWindow:            30 * time.Second,
 		WriteCASConflictThreshold:         5,
 		WriteMaxCommitTail:                300,
+		WriteCacheMaxTenants:              128,
 		WriteCacheMaxBytes:                512 * 1024 * 1024,
 		WriterObjectCache:                 true,
 		WriterObjectCacheMaxBytes:         512 * 1024 * 1024,
@@ -220,6 +224,9 @@ func Load() (Config, error) {
 	if err := loadBoolEnv("GRAPHDB_ASYNC_COMMIT_MERGE_ON_COMMIT", &cfg.AsyncCommitMergeOnCommit); err != nil {
 		return Config{}, err
 	}
+	if err := loadBoolEnv("GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES", &cfg.AsyncCommitValidateRefs); err != nil {
+		return Config{}, err
+	}
 	if err := loadDurationEnv("GRAPHDB_WRITE_OBJECT_LATENCY_THRESHOLD", &cfg.WriteObjectLatencyThreshold); err != nil {
 		return Config{}, err
 	}
@@ -248,6 +255,9 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if err := loadIntEnv("GRAPHDB_WRITE_MAX_EDGES_PER_TENANT", &cfg.WriteMaxEdgesPerTenant); err != nil {
+		return Config{}, err
+	}
+	if err := loadIntEnv("GRAPHDB_WRITE_CACHE_MAX_TENANTS", &cfg.WriteCacheMaxTenants); err != nil {
 		return Config{}, err
 	}
 	if err := loadBytesEnv("GRAPHDB_WRITE_CACHE_MAX_BYTES", &cfg.WriteCacheMaxBytes); err != nil {

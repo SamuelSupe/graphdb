@@ -80,6 +80,10 @@ paths:
         GRAPHDB_ASYNC_COMMIT_TOTAL_MAX_BYTES limits aggregate buffered bytes
         across tenants; GraphDB evicts the oldest pending tenant batch before
         rejecting a request with 503 when non-evictable batches consume the limit.
+        Relation references are checked before admission by default. Set
+        GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=false to skip that early check;
+        the authoritative background flush still validates the complete commit,
+        so invalid relations can be accepted with 202 and fail later.
       requestBody:
         required: true
         content:

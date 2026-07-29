@@ -94,7 +94,9 @@ Write path:
 - `GRAPHDB_ASYNC_COMMIT_RETRY_DELAY=1s`
 - `GRAPHDB_ASYNC_COMMIT_FLUSH_TIMEOUT=2m`
 - `GRAPHDB_ASYNC_COMMIT_MERGE_ON_COMMIT=false`
+- `GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=true`
 - `GRAPHDB_WRITE_MAX_COMMIT_TAIL=300`
+- `GRAPHDB_WRITE_CACHE_MAX_TENANTS=128`
 - `GRAPHDB_WRITE_CACHE_MAX_BYTES=512MiB`
 - `GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES=32MiB`
 - `GRAPHDB_INDEX_ENTITY_RECORDS=false`
@@ -105,6 +107,11 @@ such as `2`-`4` allow bounded pipelining of backpressure checks and post-commit
 metadata finalization; manifest publication remains protected by the per-tenant
 single-writer lock. `0` disables that admission dimension and should only be
 used for controlled testing.
+
+The writer graph cache keeps at most `GRAPHDB_WRITE_CACHE_MAX_TENANTS` active
+tenants and `GRAPHDB_WRITE_CACHE_MAX_BYTES` estimated bytes. Reaching either
+limit evicts least-recently-used tenants. Set either value to `0` to disable
+the writer graph cache.
 
 Observability:
 
