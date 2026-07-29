@@ -198,6 +198,30 @@ curl -fsS "$BASE/openapi.yaml"
 
 排查顺序建议是：先查 `/v1/health`，再查对象存储连通性、bucket/prefix、
 `/metrics` 中的写入 backpressure、CAS 冲突、reader 可见版本和索引健康。
+租户写入吞吐和对象写放大可使用：
+
+- `graphdb_write_requests_total{tenant,operation,status}`；
+- `graphdb_write_duration_seconds{tenant,operation,status}`；
+- `graphdb_write_mutations_total{tenant,operation}`；
+- `graphdb_write_batch_size{tenant,operation}`；
+- `graphdb_object_writes_total{tenant,object_kind,status}`。
+
+`operation` 当前包括 `commit`、`async_commit`、`async_commit_flush`、
+`ingest` 和 `deadletter_replay`，`status` 为 `ok` 或 `error`。mutation
+统计请求中的 mutation 数量；batch size 对 commit 统计 mutation 数，对 ingest
+统计 item 数，对 `async_commit_flush` 统计合并到一次持久化 commit 的 HTTP
+请求数。全局对象的对象存储指标使用空 tenant。
+
+每次异步持久化尝试都会产生一个 `graphdb.async_commit.flush` Consumer
+span，记录 tenant、触发原因、尝试次数、缓存请求数、mutation 数、字节数、
+缓存时长、重试上限、是否为最终尝试、执行结果和最终 version。达到重试上限
+并丢弃的批次使用 `dropped` result。后台 flush span 是独立 trace root，并
+通过 OpenTelemetry link 关联批次内的 `graphdb.async_commit.http` 请求
+span；写准入 span 和 `graphdb.storage.commit` 是它的子 span。当
+`/v1/commits` 吸收 pending async batch 时，flush span 改为
+`graphdb.commit.store_commit` 的子 span，同时保留指向异步请求的 links。
+单个 flush span 最多携带 128 个请求 links。
+
 错误响应中的 `code`、`retryable` 和 `detail` 比展示文本更适合程序处理；
 错误码表见 [errors-troubleshooting.md](errors-troubleshooting.zh-CN.md)。
 

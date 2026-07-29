@@ -300,7 +300,7 @@ func (s *TenantStore) getIndexRebuildRunningMarker(ctx context.Context, tenantID
 	if err := ValidateTenantID(tenantID); err != nil {
 		return IndexTask{}, err
 	}
-	data, err := s.Objects.Get(ctx, s.indexRebuildRunningTaskKey(tenantID))
+	data, err := s.Objects.Get(withExpectedObjectNotFound(ctx), s.indexRebuildRunningTaskKey(tenantID))
 	if err != nil {
 		return IndexTask{}, err
 	}

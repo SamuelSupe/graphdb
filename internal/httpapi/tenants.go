@@ -385,6 +385,7 @@ func tenantMutationRequest(r *http.Request) bool {
 	}
 	path := r.URL.Path
 	return path == "/v1/commits" ||
+		path == "/v1/async_commits" ||
 		path == "/v1/ingest/batches" ||
 		strings.HasPrefix(path, "/v1/ingest/deadletters/") ||
 		path == "/v1/source-policy" ||

@@ -24,7 +24,7 @@ func (s *TenantStore) getSourcePolicyWithMeta(ctx context.Context, tenantID stri
 	}
 	var record sourcePolicyRecord
 	key := s.sourcePolicyKey(tenantID)
-	data, meta, err := s.Objects.GetWithMeta(ctx, key)
+	data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return graph.SourcePolicy{}, false, ObjectMeta{Key: key}, nil
 	}

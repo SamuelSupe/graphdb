@@ -9,7 +9,7 @@ internal services, and operations tools.
 SDK scope:
 
 - tenant lifecycle basics.
-- direct commits and ingestion batches.
+- direct commits, asynchronous buffered commits, and ingestion batches.
 - source policy and tenant config.
 - entity lookup, list entities/edges, export streams.
 - JSON Query DSL and GQL.
@@ -75,6 +75,19 @@ if err != nil {
     return err
 }
 fmt.Println(result.Version, result.Skipped, result.Suppressed)
+```
+
+For low-latency, best-effort buffered writes, use `AsyncCommit`. Its result
+confirms in-memory acceptance and does not contain a durable commit version:
+
+```go
+accepted, err := writer.AsyncCommit(ctx, graphdb.Mutations{
+    UpsertEntities: []graphdb.Entity{{ID: "host:2", Kind: "host"}},
+})
+if err != nil {
+    return err
+}
+fmt.Println(accepted.BufferedRequests, accepted.FlushTriggered)
 ```
 
 For array fields declared with `MergeStrategy: "append_unique"`, repeated
@@ -192,6 +205,15 @@ result = writer.commit(
     write_execution_timeout_ms=120000,
 )
 print(result["version"], result.get("skipped"))
+```
+
+For best-effort in-memory buffering:
+
+```python
+accepted = writer.async_commit({
+    "upsert_entities": [{"id": "host:2", "kind": "host"}],
+})
+print(accepted["buffered_requests"], accepted["flush_triggered"])
 ```
 
 ### Python: Ingestion

@@ -1,6 +1,9 @@
 package graph
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func TestSnapshotPersistsIndexes(t *testing.T) {
 	g := New()
@@ -85,5 +88,43 @@ func TestFromSnapshotRebuildsAuthoritativeIndexes(t *testing.T) {
 	matches := loaded.MatchEntities("host", Fields{"hostname": "app-01"})
 	if len(matches) != 1 || matches[0].ID != "host:app-01" {
 		t.Fatalf("snapshot loaded stale embedded index: %#v", matches)
+	}
+}
+
+func TestFromSnapshotRepairDropsOnlyEdgesWithMissingRelationTypes(t *testing.T) {
+	snapshot := Snapshot{
+		Version: 4,
+		Entities: []Entity{
+			{ID: "host:a", Kind: "host"},
+			{ID: "host:b", Kind: "host"},
+		},
+		Edges: []Edge{
+			{Type: "links", From: "host:a", To: "host:b"},
+			{Type: "runs_on", From: "host:a", To: "host:b"},
+		},
+	}
+	if _, err := FromSnapshot(snapshot); err == nil {
+		t.Fatal("invalid snapshot loaded successfully")
+	} else {
+		var missingRelationType *MissingRelationTypeError
+		if !errors.As(err, &missingRelationType) || missingRelationType.RelationType != "links" {
+			t.Fatalf("error = %v, want missing links relation type", err)
+		}
+	}
+
+	repaired, dropped, err := FromSnapshotDroppingMissingRelationTypeEdges(snapshot)
+	if err != nil {
+		t.Fatalf("repair snapshot: %v", err)
+	}
+	if repaired.Version != 4 || len(repaired.Entities) != 2 || len(repaired.Edges) != 1 {
+		t.Fatalf("repaired graph = %#v", repaired)
+	}
+	if len(dropped) != 1 || dropped[0].Type != "links" {
+		t.Fatalf("dropped edges = %#v", dropped)
+	}
+	for _, edge := range repaired.Edges {
+		if edge.Type != "runs_on" {
+			t.Fatalf("unexpected retained edge = %#v", edge)
+		}
 	}
 }

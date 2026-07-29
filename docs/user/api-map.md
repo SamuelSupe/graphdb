@@ -38,6 +38,7 @@ This is a user-facing endpoint map. The detailed schema contract is
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `POST` | `/v1/commits` | Atomic graph mutation commit. |
+| `POST` | `/v1/async_commits` | In-memory per-tenant mutation buffer with threshold-triggered merged persistence. |
 | `POST` | `/v1/ingest/batches` | Collector ingestion batch. |
 | `GET` | `/v1/ingest/collectors/{source}/{collector_id}` | Collector status. |
 | `GET` | `/v1/ingest/deadletters/{source}` | List dead letters. |

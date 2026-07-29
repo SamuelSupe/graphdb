@@ -43,7 +43,7 @@ func (s *TenantStore) manifestRepairIssues(ctx context.Context, tenantID string,
 			}}
 		}
 	}
-	return nil
+	return s.manifestCommitReferenceRepairIssues(ctx, tenantID, manifest)
 }
 
 func (s *TenantStore) repairManifest(ctx context.Context, tenantID string) (Manifest, error) {

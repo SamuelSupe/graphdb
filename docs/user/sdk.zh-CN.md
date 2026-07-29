@@ -8,7 +8,7 @@ GraphDB 提供基于 HTTP API 的轻量 Go 和 Python SDK。SDK 不导入服务�
 SDK 覆盖：
 
 - 租户生命周期基础操作；
-- 直接 commit 和批量 ingest；
+- 直接 commit、异步缓存 commit 和批量 ingest；
 - source policy 和 tenant config；
 - 实体查询、实体/边列表和导出流；
 - JSON Query DSL 和 GQL；
@@ -68,6 +68,19 @@ if err != nil {
     return err
 }
 fmt.Println(result.Version, result.Skipped, result.Suppressed)
+```
+
+低延迟且允许纯内存暂存风险的写入可以使用 `AsyncCommit`。返回值只确认进入
+内存，不包含已持久化的 commit version：
+
+```go
+accepted, err := writer.AsyncCommit(ctx, graphdb.Mutations{
+    UpsertEntities: []graphdb.Entity{{ID: "host:2", Kind: "host"}},
+})
+if err != nil {
+    return err
+}
+fmt.Println(accepted.BufferedRequests, accepted.FlushTriggered)
 ```
 
 使用 `MergeStrategy: "append_unique"` 的数组字段会追加不重复值；加 `!`
@@ -183,6 +196,15 @@ result = writer.commit(
     idempotency_key="batch-001",
 )
 print(result["version"], result.get("skipped"))
+```
+
+使用尽力而为的纯内存缓存写入：
+
+```python
+accepted = writer.async_commit({
+    "upsert_entities": [{"id": "host:2", "kind": "host"}],
+})
+print(accepted["buffered_requests"], accepted["flush_triggered"])
 ```
 
 ### Python：Ingestion

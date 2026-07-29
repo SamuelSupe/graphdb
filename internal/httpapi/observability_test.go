@@ -21,7 +21,9 @@ import (
 
 func TestMetricsEndpointRecordsHTTPQueryAndSuppressedConflicts(t *testing.T) {
 	ctx := context.Background()
-	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	obs := observability.New(io.Discard, 0)
+	objects := storage.NewMeteredObjectStore(storage.NewMemoryStore(), nil, obs.Metrics)
+	store := storage.NewTenantStore(objects, "test")
 	if _, err := store.PutSourcePolicy(ctx, "tenant-a", graph.SourcePolicy{
 		DefaultPriority: 0,
 		Sources: []graph.SourcePolicyItem{
@@ -31,7 +33,6 @@ func TestMetricsEndpointRecordsHTTPQueryAndSuppressedConflicts(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("source policy: %v", err)
 	}
-	obs := observability.New(io.Discard, 0)
 	handler := (&Server{Store: store, Mode: "all", Observability: obs, ReadAdmission: NewQueryAdmission(1, 1, 0)}).Handler()
 	if rr := serveJSON(handler, http.MethodPost, "/v1/commits", "tenant-a", CommitRequest{Mutations: graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host", Source: "manual", Fields: graph.Fields{"region": "manual"}}},
@@ -42,6 +43,15 @@ func TestMetricsEndpointRecordsHTTPQueryAndSuppressedConflicts(t *testing.T) {
 		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host", Source: "agent", Fields: graph.Fields{"region": "agent"}}},
 	}}); rr.Code != http.StatusOK {
 		t.Fatalf("agent commit = %d body=%s", rr.Code, rr.Body.String())
+	}
+	if rr := serveJSON(handler, http.MethodPost, "/v1/ingest/batches", "tenant-b", storage.IngestRequest{
+		Source: "agent", CollectorID: "collector-a", BatchID: "batch-1",
+		Items: []storage.IngestItem{
+			{ExternalID: "host-b", Entity: &graph.Entity{ID: "host:b", Kind: "host"}},
+			{ExternalID: "host-c", Entity: &graph.Entity{ID: "host:c", Kind: "host"}},
+		},
+	}); rr.Code != http.StatusOK {
+		t.Fatalf("ingest = %d body=%s", rr.Code, rr.Body.String())
 	}
 	if rr := serveJSON(handler, http.MethodPost, "/v1/query", "tenant-a", query.Request{Op: "match", Kind: "host"}); rr.Code != http.StatusOK {
 		t.Fatalf("query = %d body=%s", rr.Code, rr.Body.String())
@@ -65,6 +75,13 @@ func TestMetricsEndpointRecordsHTTPQueryAndSuppressedConflicts(t *testing.T) {
 		`graphdb_reader_visible_version{tenant="tenant-a"} 1`,
 		`graphdb_reader_catchup_total{tenant="tenant-a",status="ok"} 1`,
 		`graphdb_http_requests_total{method="POST",route="POST /v1/query",status="200"} 1`,
+		`graphdb_write_requests_total{tenant="tenant-a",operation="commit",status="ok"} 2`,
+		`graphdb_write_mutations_total{tenant="tenant-a",operation="commit"} 2`,
+		`graphdb_write_batch_size_count{tenant="tenant-a",operation="commit"} 2`,
+		`graphdb_object_writes_total{tenant="tenant-a",object_kind="commit",status="ok"} 1`,
+		`graphdb_write_requests_total{tenant="tenant-b",operation="ingest",status="ok"} 1`,
+		`graphdb_write_mutations_total{tenant="tenant-b",operation="ingest"} 2`,
+		`graphdb_write_batch_size_sum{tenant="tenant-b",operation="ingest"} 2`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("metrics missing %q in:\n%s", want, body)
@@ -75,6 +92,31 @@ func TestMetricsEndpointRecordsHTTPQueryAndSuppressedConflicts(t *testing.T) {
 	}
 	if !strings.Contains(body, `graphdb_reader_catchup_seconds_bucket{tenant="tenant-a",status="ok",le=`) {
 		t.Fatalf("metrics missing reader catchup histogram in:\n%s", body)
+	}
+}
+
+func TestWriteMetricsRecordCommitError(t *testing.T) {
+	obs := observability.New(io.Discard, 0)
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	handler := (&Server{Store: store, Mode: "all", Observability: obs}).Handler()
+
+	rr := serveJSON(handler, http.MethodPost, "/v1/commits", "tenant-a", CommitRequest{Mutations: graph.Mutations{
+		UpsertEntities: []graph.Entity{{Kind: "host"}},
+	}})
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("commit = %d body=%s", rr.Code, rr.Body.String())
+	}
+
+	body := string(obs.Metrics.SnapshotPrometheus())
+	for _, want := range []string{
+		`graphdb_write_requests_total{tenant="tenant-a",operation="commit",status="error"} 1`,
+		`graphdb_write_duration_seconds_count{tenant="tenant-a",operation="commit",status="error"} 1`,
+		`graphdb_write_mutations_total{tenant="tenant-a",operation="commit"} 1`,
+		`graphdb_write_batch_size_sum{tenant="tenant-a",operation="commit"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics missing %q in:\n%s", want, body)
+		}
 	}
 }
 

@@ -20,6 +20,14 @@ class Handler(BaseHTTPRequestHandler):
         self.__class__.requests.append((self.command, self.path, dict(self.headers), body))
         if urlsplit(self.path).path == "/v1/commits":
             self._json({"version": 3, "readable_version": 3})
+        elif urlsplit(self.path).path == "/v1/async_commits":
+            self._json({
+                "accepted": True,
+                "buffered_requests": 1,
+                "buffered_mutations": 1,
+                "buffered_bytes": len(body),
+                "flush_triggered": False,
+            }, status=202)
         elif self.path == "/v1/query/gql":
             self._json({"version": 9, "results": [], "stats": {"returned": 0}})
         elif self.path == "/v1/query/gql/stream":
@@ -55,8 +63,8 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def _json(self, payload):
-        self.send_response(200)
+    def _json(self, payload, status=200):
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(json.dumps(payload).encode("utf-8"))
@@ -100,6 +108,22 @@ class ClientTest(unittest.TestCase):
         client = GraphDBClient(self.base_url, tenant_id="tenant-a")
         entity = client.get_entity("host:1")
         self.assertEqual(entity["fields"]["hostname"], "app-01")
+
+    def test_async_commit_returns_in_memory_acceptance(self):
+        client = GraphDBClient(self.base_url, tenant_id="tenant-a")
+        result = client.async_commit(
+            {"upsert_entities": [{"id": "host:async", "kind": "host"}]}
+        )
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["buffered_requests"], 1)
+        method, path, headers, body = Handler.requests[-1]
+        headers_lower = {key.lower(): value for key, value in headers.items()}
+        self.assertEqual((method, urlsplit(path).path), ("POST", "/v1/async_commits"))
+        self.assertEqual(headers_lower["x-tenant-id"], "tenant-a")
+        self.assertEqual(
+            json.loads(body)["mutations"]["upsert_entities"][0]["id"],
+            "host:async",
+        )
 
     def test_api_error(self):
         client = GraphDBClient(self.base_url, tenant_id="tenant-a")

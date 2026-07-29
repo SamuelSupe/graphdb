@@ -18,6 +18,7 @@ import (
 
 const (
 	httpShutdownTimeout        = 10 * time.Second
+	asyncCommitShutdownTimeout = 30 * time.Second
 	maintenanceShutdownTimeout = 5 * time.Second
 	writerLeaseReleaseTimeout  = 10 * time.Second
 )
@@ -157,6 +158,8 @@ func run(args []string) error {
 		return recoverTenant(args[1:], store)
 	case "repair":
 		return repairTenant(args[1:], store)
+	case "repair-commit-references":
+		return repairCommitReferences(args[1:], store)
 	case "cleanup-commits":
 		return cleanupCommits(args[1:], store)
 	case "gc":
@@ -223,6 +226,17 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 		ReaderCatchupTimeout:  cfg.ReaderCatchupTimeout,
 		Observability:         obs,
 		UsageCacheTTL:         cfg.TenantUsageCacheTTL,
+		AsyncCommitConfig: httpapi.AsyncCommitConfig{
+			MaxDelay:      cfg.AsyncCommitMaxDelay,
+			MaxRequests:   cfg.AsyncCommitMaxRequests,
+			MaxMutations:  cfg.AsyncCommitMaxMutations,
+			MaxBytes:      cfg.AsyncCommitMaxBytes,
+			TotalMaxBytes: cfg.AsyncCommitTotalMaxBytes,
+			MaxRetries:    cfg.AsyncCommitMaxRetries,
+			RetryDelay:    cfg.AsyncCommitRetryDelay,
+			FlushTimeout:  cfg.AsyncCommitFlushTimeout,
+			MergeOnCommit: cfg.AsyncCommitMergeOnCommit,
+		},
 	}
 	api.StartMaintenanceLoop(runtimeCtx, cfg.MaintenanceInterval)
 	server := newHTTPServer(cfg, api)
@@ -231,9 +245,12 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 		"otlp_enabled": cfg.OTLPEndpoint != "",
 	})
 	serverErr := runHTTPServer(runtimeCtx, server, httpShutdownTimeout)
+	asyncCommitCtx, cancelAsyncCommit := context.WithTimeout(context.Background(), asyncCommitShutdownTimeout)
+	asyncCommitErr := api.Shutdown(asyncCommitCtx)
+	cancelAsyncCommit()
 	cancelRuntime()
-	if serverErr != nil {
-		return serverErr
+	if asyncCommitErr != nil {
+		obs.Logger.Error("async_commit_shutdown_failed", map[string]any{"error": asyncCommitErr.Error()})
 	}
 
 	maintenanceCtx, cancelMaintenance := context.WithTimeout(context.Background(), maintenanceShutdownTimeout)
@@ -242,7 +259,7 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 	if maintenanceErr != nil {
 		obs.Logger.Error("maintenance_shutdown_failed", map[string]any{"error": maintenanceErr.Error()})
 		obs.Logger.Error("writer_leases_release_skipped", map[string]any{"reason": "maintenance_not_stopped"})
-		return nil
+		return errors.Join(serverErr, asyncCommitErr)
 	}
 
 	releaseCtx, cancelRelease := context.WithTimeout(context.Background(), writerLeaseReleaseTimeout)
@@ -264,7 +281,7 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 	} else {
 		obs.Logger.Info("writer_leases_released", releaseFields)
 	}
-	return nil
+	return errors.Join(serverErr, asyncCommitErr)
 }
 
 func newHTTPServer(cfg config.Config, api *httpapi.Server) *http.Server {
@@ -349,7 +366,8 @@ func printHelp() {
   graphdb rebuild-indexes <tenant-id>
   graphdb writer-lease <tenant-id>
   graphdb recover <tenant-id>
-  graphdb repair <tenant-id> [--apply]
+  graphdb repair <tenant-id> [--apply] [--allow-data-loss]
+  graphdb repair-commit-references [--apply --allow-data-loss]
   graphdb cleanup-commits <tenant-id>
   graphdb gc <tenant-id> [deadletter-max-age-seconds] [task-max-age-seconds]
   graphdb compact <tenant-id>
@@ -372,6 +390,7 @@ Environment:
   GRAPHDB_WRITE_MAX_CONCURRENT=32
   GRAPHDB_WRITE_MAX_PER_TENANT=1 (1 is strict request serialization; 2-4 enables bounded request pipelining; 0 disables this admission dimension)
   GRAPHDB_WRITE_QUEUE_TIMEOUT=2s
+  GRAPHDB_ASYNC_COMMIT_TOTAL_MAX_BYTES=2GiB
   GRAPHDB_WRITE_OBJECT_LATENCY_THRESHOLD=2s
   GRAPHDB_WRITE_CAS_CONFLICT_WINDOW=30s
   GRAPHDB_WRITE_CAS_CONFLICT_THRESHOLD=5

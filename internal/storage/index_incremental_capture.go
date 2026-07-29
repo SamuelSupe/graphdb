@@ -17,6 +17,22 @@ func captureIndexBefore(g *graph.Graph, mutations graph.Mutations) *graph.Graph 
 			before.Entities[entity.ID] = previous
 		}
 	}
+	for _, mutation := range mutations.ConditionalEntities {
+		entityID := g.ResolveEntityReference(mutation.ID)
+		if entityID == "" {
+			continue
+		}
+		if previous, ok := g.Entities[entityID]; ok {
+			before.Entities[entityID] = previous
+		}
+		if mutation.Delete {
+			for edgeID, edge := range g.Edges {
+				if edge.From == entityID || edge.To == entityID {
+					before.Edges[edgeID] = edge
+				}
+			}
+		}
+	}
 	for _, entityID := range mutations.DeleteEntities {
 		if previous, ok := g.Entities[entityID]; ok {
 			before.Entities[entityID] = previous

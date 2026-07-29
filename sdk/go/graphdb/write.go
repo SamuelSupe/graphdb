@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"strconv"
+	"time"
 )
 
 const (
@@ -40,6 +41,19 @@ type CommitResult struct {
 	IndexWarnings     []string                 `json:"index_warnings,omitempty"`
 }
 
+type AsyncCommitRequest struct {
+	Mutations Mutations `json:"mutations"`
+}
+
+type AsyncCommitResult struct {
+	Accepted          bool       `json:"accepted"`
+	BufferedRequests  int        `json:"buffered_requests"`
+	BufferedMutations int        `json:"buffered_mutations"`
+	BufferedBytes     int64      `json:"buffered_bytes"`
+	FlushTriggered    bool       `json:"flush_triggered"`
+	FlushDeadline     *time.Time `json:"flush_deadline,omitempty"`
+}
+
 type EntityCanonicalization struct {
 	CanonicalID string `json:"canonical_id"`
 	IncomingID  string `json:"incoming_id,omitempty"`
@@ -70,6 +84,11 @@ func (c *Client) Commit(ctx context.Context, mutations Mutations, options *Commi
 		}
 	}
 	err = c.doJSON(ctx, "POST", "/v1/commits", "", query, request, &out)
+	return out, err
+}
+
+func (c *Client) AsyncCommit(ctx context.Context, mutations Mutations) (out AsyncCommitResult, err error) {
+	err = c.doJSON(ctx, "POST", "/v1/async_commits", "", nil, AsyncCommitRequest{Mutations: mutations}, &out)
 	return out, err
 }
 

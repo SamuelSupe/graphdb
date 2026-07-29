@@ -211,7 +211,7 @@ func (s *TenantStore) getTenantPurgeTombstone(ctx context.Context, tenantID stri
 	if cache := FindWriterObjectCache(s.Objects); cache != nil {
 		cache.ClearPrefix(key)
 	}
-	data, meta, err := s.Objects.GetWithMeta(ctx, key)
+	data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return TenantMetadata{}, false, ObjectMeta{Key: key}, nil
 	}

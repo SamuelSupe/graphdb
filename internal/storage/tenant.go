@@ -56,6 +56,10 @@ type snapshotRecord struct {
 type CommitOptions struct {
 	ExpectedVersion *int64
 	IdempotencyKey  string
+	// IdempotencyMutations overrides only the request payload used to identify
+	// an idempotent direct commit. The applied mutations are still provided to
+	// CommitWithReport separately.
+	IdempotencyMutations *graph.Mutations
 	// WriteBackpressureChecked avoids repeating the full admission scan when
 	// the HTTP layer already completed it for this request.
 	WriteBackpressureChecked bool

@@ -57,6 +57,45 @@ func TestCommitSetsTenantHeaderAndParsesResult(t *testing.T) {
 	}
 }
 
+func TestAsyncCommitSetsTenantHeaderAndParsesAcceptedResult(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/async_commits" || r.Method != http.MethodPost {
+			t.Fatalf("request = %s %s", r.Method, r.URL.Path)
+		}
+		if got := r.Header.Get("X-Tenant-ID"); got != "tenant-a" {
+			t.Fatalf("tenant header = %q", got)
+		}
+		var request AsyncCommitRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		if len(request.Mutations.UpsertEntities) != 1 {
+			t.Fatalf("async commit request = %#v", request)
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(AsyncCommitResult{
+			Accepted:          true,
+			BufferedRequests:  1,
+			BufferedMutations: 1,
+		})
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, WithTenant("tenant-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := client.AsyncCommit(context.Background(), Mutations{
+		UpsertEntities: []Entity{{ID: "host:1", Kind: "host"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Accepted || result.BufferedRequests != 1 || result.BufferedMutations != 1 {
+		t.Fatalf("result = %#v", result)
+	}
+}
+
 func TestGetEntityEscapesPathSegmentExactlyOnce(t *testing.T) {
 	ids := []string{
 		"urn:host:default:我来添加一个主机看看",

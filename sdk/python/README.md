@@ -20,4 +20,7 @@ result = client.commit({
    write_execution_timeout_ms=120000)
 ```
 
+Use `client.async_commit(mutations)` when in-memory acceptance is sufficient
+and the caller does not require a durable per-request version.
+
 See [../../docs/user/sdk.md](../../docs/user/sdk.md) for the full user guide.
