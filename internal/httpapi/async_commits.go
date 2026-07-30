@@ -44,6 +44,10 @@ const (
 	asyncCommitFlushResultOK             = "ok"
 	asyncCommitFlushResultSkipped        = "skipped"
 	asyncCommitFlushResultReplay         = "idempotent_replay"
+
+	asyncCommitLifecycleCheckIntake = "intake"
+	asyncCommitLifecycleCheckCached = "cached"
+	asyncCommitLifecycleCheckFlush  = "flush"
 )
 
 var (
@@ -52,6 +56,8 @@ var (
 )
 
 type AsyncCommitConfig struct {
+	Noop                      bool
+	LifecycleCheck            string
 	MaxDelay                  time.Duration
 	MaxRequests               int
 	MaxMutations              int
@@ -70,6 +76,7 @@ type AsyncCommitRequest struct {
 
 type AsyncCommitResult struct {
 	Accepted          bool       `json:"accepted"`
+	Noop              bool       `json:"noop,omitempty"`
 	BufferedRequests  int        `json:"buffered_requests"`
 	BufferedMutations int        `json:"buffered_mutations"`
 	BufferedBytes     int64      `json:"buffered_bytes"`
@@ -118,6 +125,7 @@ type asyncCommitEviction struct {
 }
 
 func normalizeAsyncCommitConfig(config AsyncCommitConfig) AsyncCommitConfig {
+	config.LifecycleCheck = normalizeAsyncCommitLifecycleCheck(config.LifecycleCheck)
 	if config.MaxDelay <= 0 {
 		config.MaxDelay = defaultAsyncCommitMaxDelay
 	}
@@ -145,6 +153,15 @@ func normalizeAsyncCommitConfig(config AsyncCommitConfig) AsyncCommitConfig {
 	return config
 }
 
+func normalizeAsyncCommitLifecycleCheck(mode string) string {
+	switch mode {
+	case asyncCommitLifecycleCheckIntake, asyncCommitLifecycleCheckCached, asyncCommitLifecycleCheckFlush:
+		return mode
+	default:
+		return asyncCommitLifecycleCheckCached
+	}
+}
+
 func newAsyncCommitBuffer(config AsyncCommitConfig, persist func(context.Context, string, asyncCommitBatch) error) *asyncCommitBuffer {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &asyncCommitBuffer{
@@ -165,7 +182,31 @@ func (s *Server) asyncCommitRuntime() *asyncCommitBuffer {
 	return s.asyncCommits
 }
 
+func (s *Server) asyncCommitNoopRequest(r *http.Request) bool {
+	return s.AsyncCommitConfig.Noop &&
+		s.asyncCommitRequest(r)
+}
+
+func (s *Server) asyncCommitRequest(r *http.Request) bool {
+	return r.Method == http.MethodPost && r.URL.Path == "/v1/async_commits"
+}
+
+func (s *Server) asyncCommitLifecycleCheckMode() string {
+	return normalizeAsyncCommitLifecycleCheck(s.AsyncCommitConfig.LifecycleCheck)
+}
+
 func (s *Server) asyncCommit(w http.ResponseWriter, r *http.Request) {
+	if s.asyncCommitNoopRequest(r) {
+		setAPITraceAttributes(r.Context(),
+			attribute.Bool("graphdb.async_commit.noop", true),
+			attribute.String("graphdb.async_commit.result", "noop"),
+		)
+		writeJSON(w, http.StatusAccepted, AsyncCommitResult{Accepted: true, Noop: true})
+		return
+	}
+	setAPITraceAttributes(r.Context(),
+		attribute.String("graphdb.async_commit.lifecycle_check.mode", s.asyncCommitLifecycleCheckMode()),
+	)
 	if !s.writeAllowed() {
 		writeError(w, http.StatusMethodNotAllowed, "async commits are disabled in reader mode")
 		return
@@ -777,6 +818,9 @@ func (s *Server) persistAsyncCommitBatch(ctx context.Context, tenantID string, b
 	result := storage.CommitResult{}
 	flushResult := asyncCommitFlushResultError
 	ctx, flushSpan := startAsyncCommitFlushSpan(ctx, tenantID, batch)
+	flushSpan.SetAttributes(
+		attribute.String("graphdb.async_commit.lifecycle_check.mode", s.asyncCommitLifecycleCheckMode()),
+	)
 	defer func() {
 		if err != nil && batch.DropOnFailure {
 			flushResult = asyncCommitFlushResultDropped

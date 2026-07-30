@@ -63,6 +63,22 @@ curl -sS -X POST "$WRITER/v1/async_commits" \
 表示当前缓存或正在冲刷的数量。`flush_triggered=true` 只表示该请求触发了
 后台冲刷，不表示已经持久化完成。
 
+仅在需要主动丢弃请求时设置 `GRAPHDB_ASYNC_COMMIT_NOOP=true`。该模式会跳过
+实例模式和租户检查、请求体解析、校验、写入准入指标以及内存缓存，直接返回
+`202`、`accepted=true` 和 `noop=true`，请求数据不会持久化。
+
+租户生命周期准入由
+`GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK=cached` 控制：
+
+- `cached` 为默认值。有效期内的内存缓存为 `disabled` 或 `deleted` 时立即拒绝；
+  缓存未命中或已经过期时不访问对象存储，直接接收请求，flush 的权威提交会在写入前再次检查。
+- `intake` 在每次返回 `202` 前执行权威生命周期检查，保留即时 `403`、`410`
+  响应，但可能引入对象存储和缓存锁等待。
+- `flush` 在接收阶段完全跳过生命周期检查。禁用或删除租户可能先收到 `202`，
+  随后由 flush 拒绝并在达到重试上限后丢弃批次。
+
+三种模式都不会移除存储提交路径中的权威可写检查。
+
 缓存按租户隔离。达到以下任一阈值时，GraphDB 会合并缓存请求中的 mutation
 数组，作为一个原子 commit 持久化，只产生一个 version：
 

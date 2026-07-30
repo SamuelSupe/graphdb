@@ -28,6 +28,43 @@ func TestTenantStatusCachesPurgeTombstoneReads(t *testing.T) {
 	}
 }
 
+func TestCachedTenantStatusNeverReadsObjectStore(t *testing.T) {
+	ctx := context.Background()
+	objects := newCountingReadStore(NewMemoryStore())
+	store := NewTenantStore(objects, "test")
+
+	if status, cached := store.CachedTenantStatus("tenant-a"); cached || status != "" {
+		t.Fatalf("empty cached status = %q cached=%t", status, cached)
+	}
+	if got := objects.CountContains(""); got != 0 {
+		t.Fatalf("empty cache object reads = %d, want 0", got)
+	}
+
+	if _, err := store.CreateTenant(ctx, "tenant-a", TenantCreateOptions{}); err != nil {
+		t.Fatalf("create tenant: %v", err)
+	}
+	if _, err := store.SetTenantStatus(ctx, "tenant-a", TenantStatusDisabled); err != nil {
+		t.Fatalf("disable tenant: %v", err)
+	}
+	objects.Reset()
+	if status, cached := store.CachedTenantStatus("tenant-a"); !cached || status != TenantStatusDisabled {
+		t.Fatalf("cached status = %q cached=%t, want disabled", status, cached)
+	}
+	if got := objects.CountContains(""); got != 0 {
+		t.Fatalf("cached status object reads = %d, want 0", got)
+	}
+
+	store.LifecycleCacheTTL = time.Nanosecond
+	time.Sleep(time.Millisecond)
+	objects.Reset()
+	if status, cached := store.CachedTenantStatus("tenant-a"); cached || status != "" {
+		t.Fatalf("expired cached status = %q cached=%t, want cache miss", status, cached)
+	}
+	if got := objects.CountContains(""); got != 0 {
+		t.Fatalf("expired cached status object reads = %d, want 0", got)
+	}
+}
+
 func TestTenantStatusRefreshesCrossInstanceLifecycleChanges(t *testing.T) {
 	ctx := context.Background()
 	base := NewMemoryStore()

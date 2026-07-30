@@ -84,6 +84,16 @@ paths:
         GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=false to skip that early check;
         the authoritative background flush still validates the complete commit,
         so invalid relations can be accepted with 202 and fail later.
+        Set GRAPHDB_ASYNC_COMMIT_NOOP=true to make this endpoint discard every request
+        without tenant checks, body decoding, validation, or buffering. No-op responses
+        still return 202 with accepted=true and noop=true.
+        GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK controls when tenant lifecycle state is
+        checked. The default cached mode rejects disabled or deleted tenants found in
+        an unexpired memory cache, allows misses and expired entries without object-store
+        I/O, and relies on the flush commit for authoritative validation. intake performs the authoritative check
+        before returning 202. flush skips intake lifecycle checks completely; a request
+        can therefore return 202 and later be dropped when persistence finds the tenant
+        disabled or deleted.
       requestBody:
         required: true
         content:
@@ -1271,7 +1281,10 @@ components:
       properties:
         accepted:
           type: boolean
-          description: True when the request has been copied into process memory.
+          description: True when the request was accepted, including no-op responses.
+        noop:
+          type: boolean
+          description: True when no-op mode discarded the request without processing it.
         buffered_requests:
           type: integer
           description: Requests currently buffered or being flushed for this tenant.
