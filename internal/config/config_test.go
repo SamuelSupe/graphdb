@@ -66,6 +66,8 @@ func TestLoadDefaultsAsyncCommitBatching(t *testing.T) {
 		cfg.AsyncCommitMaxRetries != 1 ||
 		cfg.AsyncCommitRetryDelay != time.Second ||
 		cfg.AsyncCommitFlushTimeout != 2*time.Minute ||
+		cfg.AsyncCommitNoop ||
+		cfg.AsyncCommitLifecycleCheck != "cached" ||
 		cfg.AsyncCommitMergeOnCommit ||
 		!cfg.AsyncCommitValidateRefs {
 		t.Fatalf("async commit defaults = %#v", cfg)
@@ -267,6 +269,8 @@ func TestLoadParsesAsyncCommitBatching(t *testing.T) {
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_MAX_RETRIES", "7")
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_RETRY_DELAY", "3s")
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_FLUSH_TIMEOUT", "45s")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_NOOP", "true")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK", "flush")
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_MERGE_ON_COMMIT", "true")
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES", "false")
 	cfg, err := Load()
@@ -281,9 +285,29 @@ func TestLoadParsesAsyncCommitBatching(t *testing.T) {
 		cfg.AsyncCommitMaxRetries != 7 ||
 		cfg.AsyncCommitRetryDelay != 3*time.Second ||
 		cfg.AsyncCommitFlushTimeout != 45*time.Second ||
+		!cfg.AsyncCommitNoop ||
+		cfg.AsyncCommitLifecycleCheck != "flush" ||
 		!cfg.AsyncCommitMergeOnCommit ||
 		cfg.AsyncCommitValidateRefs {
 		t.Fatalf("async commit config = %#v", cfg)
+	}
+}
+
+func TestLoadRejectsInvalidAsyncCommitLifecycleCheck(t *testing.T) {
+	setLocalConfigEnv(t)
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK", "sometimes")
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK") {
+		t.Fatalf("Load err = %v, want async commit lifecycle check validation", err)
+	}
+}
+
+func TestLoadRejectsInvalidAsyncCommitNoop(t *testing.T) {
+	setLocalConfigEnv(t)
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_NOOP", "sometimes")
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "GRAPHDB_ASYNC_COMMIT_NOOP must be a boolean") {
+		t.Fatalf("Load err = %v, want async commit no-op boolean validation", err)
 	}
 }
 
@@ -715,6 +739,8 @@ func setLocalConfigEnv(t *testing.T) {
 	t.Setenv("GRAPHDB_WRITE_MAX_PER_TENANT", "")
 	t.Setenv("GRAPHDB_WRITE_QUEUE_TIMEOUT", "")
 	t.Setenv("GRAPHDB_WRITE_EXECUTION_TIMEOUT", "")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_NOOP", "")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK", "")
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_MAX_DELAY", "")
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_MAX_REQUESTS", "")
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_MAX_MUTATIONS", "")

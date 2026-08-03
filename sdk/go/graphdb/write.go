@@ -47,6 +47,7 @@ type AsyncCommitRequest struct {
 
 type AsyncCommitResult struct {
 	Accepted          bool       `json:"accepted"`
+	Noop              bool       `json:"noop,omitempty"`
 	BufferedRequests  int        `json:"buffered_requests"`
 	BufferedMutations int        `json:"buffered_mutations"`
 	BufferedBytes     int64      `json:"buffered_bytes"`

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +20,188 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 )
+
+func TestHTTPAsyncCommitNoopSkipsBusinessLogic(t *testing.T) {
+	recorder := installSpanRecorder(t)
+	server := &Server{
+		Mode: "reader",
+		AsyncCommitConfig: AsyncCommitConfig{
+			Noop: true,
+		},
+	}
+	request := httptest.NewRequest(http.MethodPost, "/v1/async_commits", strings.NewReader("{not-json"))
+	response := httptest.NewRecorder()
+
+	server.Handler().ServeHTTP(response, request)
+
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("no-op async commit = %d body=%s", response.Code, response.Body.String())
+	}
+	var result AsyncCommitResult
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode no-op response: %v", err)
+	}
+	if !result.Accepted || !result.Noop ||
+		result.BufferedRequests != 0 ||
+		result.BufferedMutations != 0 ||
+		result.BufferedBytes != 0 ||
+		result.FlushTriggered {
+		t.Fatalf("no-op result = %#v", result)
+	}
+	if server.asyncCommits != nil {
+		t.Fatal("no-op request initialized async commit runtime")
+	}
+
+	spans := recorder.Ended()
+	top := requireRecordedSpan(t, spans, "graphdb.async_commit.http")
+	assertSpanAttribute(t, top, "graphdb.async_commit.noop", true)
+	assertSpanAttribute(t, top, "graphdb.async_commit.result", "noop")
+	for _, span := range spans {
+		switch span.Name() {
+		case "graphdb.async_commit.tenant_lifecycle_gate",
+			"graphdb.async_commit.measure_payload",
+			"graphdb.async_commit.validate_relation_references",
+			"graphdb.async_commit.enqueue":
+			t.Fatalf("no-op request unexpectedly emitted business span %q", span.Name())
+		}
+	}
+}
+
+func TestHTTPAsyncCommitLifecycleCheckModes(t *testing.T) {
+	tests := []struct {
+		name       string
+		mode       string
+		wantStatus int
+		wantGate   bool
+	}{
+		{name: "intake", mode: asyncCommitLifecycleCheckIntake, wantStatus: http.StatusForbidden, wantGate: true},
+		{name: "cached", mode: asyncCommitLifecycleCheckCached, wantStatus: http.StatusForbidden, wantGate: true},
+		{name: "flush", mode: asyncCommitLifecycleCheckFlush, wantStatus: http.StatusAccepted, wantGate: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+			if _, err := store.CreateTenant(t.Context(), "tenant-a", storage.TenantCreateOptions{}); err != nil {
+				t.Fatalf("create tenant: %v", err)
+			}
+			if _, err := store.SetTenantStatus(t.Context(), "tenant-a", storage.TenantStatusDisabled); err != nil {
+				t.Fatalf("disable tenant: %v", err)
+			}
+			recorder := installSpanRecorder(t)
+			server := &Server{
+				Store: store,
+				Mode:  "all",
+				AsyncCommitConfig: AsyncCommitConfig{
+					LifecycleCheck: test.mode,
+					MaxDelay:       time.Hour,
+					MaxRequests:    100,
+					MaxMutations:   100,
+					MaxBytes:       1 << 20,
+				},
+			}
+			response := serveJSON(server.Handler(), http.MethodPost, "/v1/async_commits", "tenant-a", AsyncCommitRequest{
+				Mutations: graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:mode", Kind: "host"}}},
+			})
+			if response.Code != test.wantStatus {
+				t.Fatalf("%s async commit = %d body=%s", test.mode, response.Code, response.Body.String())
+			}
+			if response.Code == http.StatusAccepted {
+				batch := server.asyncCommitRuntime().takePendingForCommit("tenant-a")
+				server.asyncCommitRuntime().releaseBytes(batch.Bytes)
+			}
+			shutdownAsyncServer(t, server)
+
+			spans := recorder.Ended()
+			top := requireRecordedSpan(t, spans, "graphdb.async_commit.http")
+			assertSpanAttribute(t, top, "graphdb.async_commit.lifecycle_check.mode", test.mode)
+			var gate sdktrace.ReadOnlySpan
+			for _, span := range spans {
+				if span.Name() == "graphdb.async_commit.tenant_lifecycle_gate" {
+					gate = span
+					break
+				}
+			}
+			if test.wantGate && gate == nil {
+				t.Fatalf("%s mode did not emit lifecycle gate span", test.mode)
+			}
+			if !test.wantGate && gate != nil {
+				t.Fatalf("%s mode unexpectedly emitted lifecycle gate span", test.mode)
+			}
+			if gate != nil {
+				assertSpanAttribute(t, gate, "graphdb.tenant_gate.mode", test.mode)
+				if test.mode == asyncCommitLifecycleCheckCached {
+					assertSpanAttribute(t, gate, "graphdb.tenant_gate.cache_hit", true)
+				}
+			}
+		})
+	}
+}
+
+func TestHTTPAsyncCommitCachedLifecycleMissAllowsIntake(t *testing.T) {
+	recorder := installSpanRecorder(t)
+	server := &Server{
+		Store: storage.NewTenantStore(storage.NewMemoryStore(), "test"),
+		Mode:  "all",
+		AsyncCommitConfig: AsyncCommitConfig{
+			LifecycleCheck: asyncCommitLifecycleCheckCached,
+			MaxDelay:       time.Hour,
+			MaxRequests:    100,
+			MaxMutations:   100,
+			MaxBytes:       1 << 20,
+		},
+	}
+	response := serveJSON(server.Handler(), http.MethodPost, "/v1/async_commits", "tenant-a", AsyncCommitRequest{
+		Mutations: graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:cache-miss", Kind: "host"}}},
+	})
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("cached lifecycle miss = %d body=%s", response.Code, response.Body.String())
+	}
+	batch := server.asyncCommitRuntime().takePendingForCommit("tenant-a")
+	server.asyncCommitRuntime().releaseBytes(batch.Bytes)
+	shutdownAsyncServer(t, server)
+
+	gate := requireRecordedSpan(t, recorder.Ended(), "graphdb.async_commit.tenant_lifecycle_gate")
+	assertSpanAttribute(t, gate, "graphdb.tenant_gate.mode", asyncCommitLifecycleCheckCached)
+	assertSpanAttribute(t, gate, "graphdb.tenant_gate.cache_hit", false)
+	assertSpanAttribute(t, gate, "graphdb.tenant_gate.result", "allowed_cache_miss")
+}
+
+func TestHTTPAsyncCommitFlushLifecycleCheckRejectsAtPersistence(t *testing.T) {
+	recorder := installSpanRecorder(t)
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	if _, err := store.CreateTenant(t.Context(), "tenant-a", storage.TenantCreateOptions{}); err != nil {
+		t.Fatalf("create tenant: %v", err)
+	}
+	if _, err := store.SetTenantStatus(t.Context(), "tenant-a", storage.TenantStatusDisabled); err != nil {
+		t.Fatalf("disable tenant: %v", err)
+	}
+	server := &Server{
+		Store: store,
+		Mode:  "all",
+		AsyncCommitConfig: AsyncCommitConfig{
+			LifecycleCheck: asyncCommitLifecycleCheckFlush,
+			MaxDelay:       time.Hour,
+			MaxRequests:    1,
+			MaxMutations:   100,
+			MaxBytes:       1 << 20,
+			MaxRetries:     0,
+		},
+	}
+	response := serveJSON(server.Handler(), http.MethodPost, "/v1/async_commits", "tenant-a", AsyncCommitRequest{
+		Mutations: graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:flush-check", Kind: "host"}}},
+	})
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("flush lifecycle intake = %d body=%s", response.Code, response.Body.String())
+	}
+	shutdownAsyncServer(t, server)
+
+	flush := requireRecordedSpan(t, recorder.Ended(), asyncCommitFlushSpanName)
+	assertSpanAttribute(t, flush, "graphdb.async_commit.lifecycle_check.mode", asyncCommitLifecycleCheckFlush)
+	assertSpanAttribute(t, flush, "graphdb.async_commit.flush.result", asyncCommitFlushResultDropped)
+	if flush.Status().Code != codes.Error {
+		t.Fatalf("flush lifecycle status = %v, want error", flush.Status().Code)
+	}
+}
 
 func TestHTTPCommitDoesNotMergePendingAsyncBufferWhenDisabled(t *testing.T) {
 	objects := storage.NewMemoryStore()

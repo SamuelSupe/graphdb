@@ -115,6 +115,27 @@ func (s *TenantStore) deleteCachedTenantMetadata(tenantID string) {
 	delete(s.tenantMetadataCache, tenantID)
 }
 
+func (s *TenantStore) CachedTenantStatus(tenantID string) (string, bool) {
+	now := time.Now().UTC()
+	ttl := s.lifecycleCacheTTL()
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	if cached, ok := s.purgeTombstoneCache[tenantID]; ok &&
+		now.Sub(cached.checkedAt) < ttl &&
+		cached.exists &&
+		cached.phase != tenantPurgePhaseCleared {
+		return TenantStatusDeleted, true
+	}
+	cached, ok := s.tenantMetadataCache[tenantID]
+	if !ok || now.Sub(cached.checkedAt) >= ttl {
+		return "", false
+	}
+	if !cached.configured {
+		return TenantStatusActive, true
+	}
+	return normalizeTenantStatus(cached.metadata.Status), true
+}
+
 func copySourcePolicy(policy graph.SourcePolicy) graph.SourcePolicy {
 	policy.Sources = append([]graph.SourcePolicyItem(nil), policy.Sources...)
 	policy.FieldAliases = append([]graph.FieldAliasRule(nil), policy.FieldAliases...)

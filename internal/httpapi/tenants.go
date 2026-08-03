@@ -330,7 +330,26 @@ func (s *Server) tenantLifecycle(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) tenantLifecycleGate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.asyncCommitNoopRequest(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		asyncCommit := s.asyncCommitRequest(r)
+		lifecycleCheckMode := asyncCommitLifecycleCheckIntake
+		if asyncCommit {
+			lifecycleCheckMode = s.asyncCommitLifecycleCheckMode()
+			setAPITraceAttributes(r.Context(),
+				attribute.String("graphdb.async_commit.lifecycle_check.mode", lifecycleCheckMode),
+			)
+			if lifecycleCheckMode == asyncCommitLifecycleCheckFlush {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
 		ctx, span := startAPIPhase(r.Context(), "tenant_lifecycle_gate")
+		if span != nil {
+			span.SetAttributes(attribute.String("graphdb.tenant_gate.mode", lifecycleCheckMode))
+		}
 		if s.Store == nil || strings.HasPrefix(r.URL.Path, "/v1/tenants") {
 			if span != nil {
 				span.SetAttributes(attribute.String("graphdb.tenant_gate.result", "bypassed"))
@@ -349,11 +368,35 @@ func (s *Server) tenantLifecycleGate(next http.Handler) http.Handler {
 			return
 		}
 		setAPITraceTenant(ctx, tenantID)
-		status, err := s.Store.TenantStatus(ctx, tenantID)
-		if err != nil {
-			endHTTPSpan(span, err)
-			writeTenantLifecycleError(w, err)
-			return
+		var (
+			status string
+			err    error
+		)
+		if asyncCommit && lifecycleCheckMode == asyncCommitLifecycleCheckCached {
+			var cached bool
+			status, cached = s.Store.CachedTenantStatus(tenantID)
+			if span != nil {
+				span.SetAttributes(attribute.Bool("graphdb.tenant_gate.cache_hit", cached))
+			}
+			if !cached {
+				if span != nil {
+					span.SetAttributes(
+						attribute.String("graphdb.tenant", tenantID),
+						attribute.String("graphdb.tenant.status", "unknown"),
+						attribute.String("graphdb.tenant_gate.result", "allowed_cache_miss"),
+					)
+				}
+				endHTTPSpan(span, nil)
+				next.ServeHTTP(w, r)
+				return
+			}
+		} else {
+			status, err = s.Store.TenantStatus(ctx, tenantID)
+			if err != nil {
+				endHTTPSpan(span, err)
+				writeTenantLifecycleError(w, err)
+				return
+			}
 		}
 		if span != nil {
 			span.SetAttributes(

@@ -228,6 +228,8 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 		Observability:         obs,
 		UsageCacheTTL:         cfg.TenantUsageCacheTTL,
 		AsyncCommitConfig: httpapi.AsyncCommitConfig{
+			Noop:                      cfg.AsyncCommitNoop,
+			LifecycleCheck:            cfg.AsyncCommitLifecycleCheck,
 			MaxDelay:                  cfg.AsyncCommitMaxDelay,
 			MaxRequests:               cfg.AsyncCommitMaxRequests,
 			MaxMutations:              cfg.AsyncCommitMaxMutations,
@@ -244,7 +246,9 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 	server := newHTTPServer(cfg, api)
 	obs.Logger.Info("server_start", map[string]any{
 		"addr": cfg.Addr, "mode": cfg.Mode, "storage": cfg.StoreKind, "prefix": cfg.Prefix,
-		"otlp_enabled": cfg.OTLPEndpoint != "",
+		"otlp_enabled":                              cfg.OTLPEndpoint != "",
+		"async_commit_noop":                         cfg.AsyncCommitNoop,
+		"async_commit_lifecycle_check":              cfg.AsyncCommitLifecycleCheck,
 		"async_commit_validate_relation_references": cfg.AsyncCommitValidateRefs,
 		"write_cache_max_tenants":                   cfg.WriteCacheMaxTenants,
 		"write_cache_max_bytes":                     cfg.WriteCacheMaxBytes,
@@ -395,6 +399,8 @@ Environment:
   GRAPHDB_WRITE_MAX_CONCURRENT=32
   GRAPHDB_WRITE_MAX_PER_TENANT=1 (1 is strict request serialization; 2-4 enables bounded request pipelining; 0 disables this admission dimension)
   GRAPHDB_WRITE_QUEUE_TIMEOUT=2s
+  GRAPHDB_ASYNC_COMMIT_NOOP=false
+  GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK=cached
   GRAPHDB_ASYNC_COMMIT_TOTAL_MAX_BYTES=2GiB
   GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=true
   GRAPHDB_WRITE_OBJECT_LATENCY_THRESHOLD=2s

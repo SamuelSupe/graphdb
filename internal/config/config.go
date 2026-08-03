@@ -31,6 +31,8 @@ type Config struct {
 	WriteMaxPerTenant                 int
 	WriteQueueTimeout                 time.Duration
 	WriteExecutionTimeout             time.Duration
+	AsyncCommitNoop                   bool
+	AsyncCommitLifecycleCheck         string
 	AsyncCommitMaxDelay               time.Duration
 	AsyncCommitMaxRequests            int
 	AsyncCommitMaxMutations           int
@@ -107,6 +109,8 @@ func Load() (Config, error) {
 		WriteMaxPerTenant:                 1,
 		WriteQueueTimeout:                 2 * time.Second,
 		WriteExecutionTimeout:             5 * time.Second,
+		AsyncCommitNoop:                   false,
+		AsyncCommitLifecycleCheck:         "cached",
 		AsyncCommitMaxDelay:               5 * time.Second,
 		AsyncCommitMaxRequests:            100,
 		AsyncCommitMaxMutations:           1000,
@@ -197,6 +201,10 @@ func Load() (Config, error) {
 	if err := loadDurationEnv("GRAPHDB_WRITE_EXECUTION_TIMEOUT", &cfg.WriteExecutionTimeout); err != nil {
 		return Config{}, err
 	}
+	if err := loadBoolEnv("GRAPHDB_ASYNC_COMMIT_NOOP", &cfg.AsyncCommitNoop); err != nil {
+		return Config{}, err
+	}
+	cfg.AsyncCommitLifecycleCheck = getenv("GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK", cfg.AsyncCommitLifecycleCheck)
 	if err := loadDurationEnv("GRAPHDB_ASYNC_COMMIT_MAX_DELAY", &cfg.AsyncCommitMaxDelay); err != nil {
 		return Config{}, err
 	}
@@ -334,6 +342,14 @@ func Load() (Config, error) {
 	case "all", "writer", "reader":
 	default:
 		return Config{}, fmt.Errorf("unsupported GRAPHDB_MODE %q", cfg.Mode)
+	}
+	switch cfg.AsyncCommitLifecycleCheck {
+	case "intake", "cached", "flush":
+	default:
+		return Config{}, fmt.Errorf(
+			"unsupported GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK %q: expected intake, cached, or flush",
+			cfg.AsyncCommitLifecycleCheck,
+		)
 	}
 	if err := cfg.validateObjectStore(); err != nil {
 		return Config{}, err

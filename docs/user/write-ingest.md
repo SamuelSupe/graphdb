@@ -79,6 +79,26 @@ The response reports the current buffered request, mutation, and approximate
 byte counts. `flush_triggered=true` means this request crossed a threshold and
 started a background flush; it does not mean persistence has completed.
 
+Set `GRAPHDB_ASYNC_COMMIT_NOOP=true` only when requests should be deliberately
+discarded. In this mode the endpoint skips mode and tenant checks, body decoding,
+validation, metrics admission, and buffering, then returns `202` with
+`accepted=true` and `noop=true`. The request data is not persisted.
+
+Tenant lifecycle admission is controlled by
+`GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK=cached`:
+
+- `cached` is the default. It immediately rejects a disabled or deleted status
+  held in an unexpired memory cache. A miss or expired entry is accepted without
+  object-store I/O; the authoritative flush commit checks the current status
+  before writing.
+- `intake` performs the authoritative lifecycle check before accepting every
+  request. It preserves immediate `403` and `410` responses but can add
+  object-store and cache-lock latency.
+- `flush` skips lifecycle checking during intake. Disabled or deleted tenants
+  can receive `202`; the flush rejects and eventually drops those batches.
+
+All modes retain the authoritative checks inside the storage commit path.
+
 Buffers are isolated by tenant. GraphDB merges the mutation arrays from the
 buffered requests and persists them as one atomic commit with one version when
 the first threshold is reached:
