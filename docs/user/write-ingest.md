@@ -2,15 +2,21 @@
 
 [中文](write-ingest.zh-CN.md)
 
-GraphDB has three write paths:
+GGraphDB has four write paths:
 
 - `POST /v1/commits`: direct atomic graph mutation.
 - `POST /v1/async_commits`: low-latency in-memory buffering followed by a
   threshold-triggered merged commit.
 - `POST /v1/ingest/batches`: collector-oriented batch ingestion with source,
   cursor, idempotency, partial failure, dead-letter, and collector status.
+- `POST /v1/imports`: asynchronous CSV or JSONL bulk import built on ingestion
+  batches, with task checkpoints and resumability.
 
-All require `X-Tenant-ID`. In reader mode they return `405`.
+All four require `X-Tenant-ID`. In reader mode they return `405`.
+
+These are general graph write APIs. The request and file examples below use
+CMDB-style collector data where that makes the ingestion and reconciliation
+behavior concrete; other domains can omit CI types and source governance.
 
 ## Direct Commit
 
@@ -21,10 +27,9 @@ Request shape:
   "expected_version": 0,
   "idempotency_key": "cmdb-sync-001",
   "mutations": {
-    "upsert_ci_types": [],
+    "upsert_entity_types": [],
     "upsert_relation_types": [],
     "upsert_entities": [],
-    "conditional_entities": [],
     "upsert_edges": [],
     "delete_entities": [],
     "delete_entity_requests": [],
@@ -34,6 +39,10 @@ Request shape:
 }
 ```
 
+`upsert_entity_types` and `delete_entity_types` are the domain-neutral 1.1
+names. The 1.0 names `upsert_ci_types` and `delete_ci_types` remain accepted and
+use the same persisted structures. Do not send both names for the same mutation.
+
 `expected_version` is optional. When set, the commit is accepted only if the
 tenant manifest is currently at that version.
 
@@ -41,132 +50,48 @@ tenant manifest is currently at that version.
 same key with the same payload returns the stored result; reusing it with a
 different payload returns `idempotency_conflict`.
 
-The optional `write_queue_timeout_ms` query parameter overrides the write
-admission queue timeout for this request. When omitted, GraphDB uses
-`GRAPHDB_WRITE_QUEUE_TIMEOUT`. Set it to `0` to wait without an admission queue
-deadline; client cancellation still stops the wait. This parameter does not
-change the commit execution timeout configured by `GRAPHDB_WRITE_EXECUTION_TIMEOUT`.
-
-The optional `write_execution_timeout_ms` query parameter overrides
-`GRAPHDB_WRITE_EXECUTION_TIMEOUT` for this request. It starts after admission
-and request-body decoding, and includes tenant write-lock waiting and commit
-storage work. Set it to `0` to disable the internal execution deadline; client
-cancellation still applies.
-
 Example:
 
 ```sh
-curl -sS -X POST "$WRITER/v1/commits?write_queue_timeout_ms=10000&write_execution_timeout_ms=120000" \
+curl -sS -X POST "$WRITER/v1/commits" \
   -H 'X-Tenant-ID: demo' \
   -H 'Content-Type: application/json' \
   -d @examples/commit-cmdb.json
 ```
 
-## Async Commit
+The optional `write_queue_timeout_ms` and `write_execution_timeout_ms` query
+parameters override the corresponding server defaults for one direct commit.
 
-`POST /v1/async_commits` accepts the same `mutations` object, copies it into an
-in-process buffer for the tenant, and returns `202` without waiting for object
-storage:
+## Asynchronous Commit Buffer
+
+`POST /v1/async_commits` accepts the same `mutations` object, copies it into a
+per-tenant memory buffer, and returns `202` before persistence. A flush merges
+the buffered requests when the configured delay, request, mutation, or byte
+threshold is reached. Because the buffer is in process memory, an ungraceful
+process loss can discard requests that have not yet flushed.
 
 ```sh
 curl -sS -X POST "$WRITER/v1/async_commits" \
   -H 'X-Tenant-ID: demo' \
   -H 'Content-Type: application/json' \
-  -d '{"mutations":{"upsert_entities":[{"id":"host:1","kind":"host"}]}}'
+  -d '{"mutations":{"upsert_entities":[{"id":"host:a","kind":"host"}]}}'
 ```
 
-The response reports the current buffered request, mutation, and approximate
-byte counts. `flush_triggered=true` means this request crossed a threshold and
-started a background flush; it does not mean persistence has completed.
-
-Set `GRAPHDB_ASYNC_COMMIT_NOOP=true` only when requests should be deliberately
-discarded. In this mode the endpoint skips mode and tenant checks, body decoding,
-validation, metrics admission, and buffering, then returns `202` with
-`accepted=true` and `noop=true`. The request data is not persisted.
-
-Tenant lifecycle admission is controlled by
-`GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK=cached`:
-
-- `cached` is the default. It immediately rejects a disabled or deleted status
-  held in an unexpired memory cache. A miss or expired entry is accepted without
-  object-store I/O; the authoritative flush commit checks the current status
-  before writing.
-- `intake` performs the authoritative lifecycle check before accepting every
-  request. It preserves immediate `403` and `410` responses but can add
-  object-store and cache-lock latency.
-- `flush` skips lifecycle checking during intake. Disabled or deleted tenants
-  can receive `202`; the flush rejects and eventually drops those batches.
-
-All modes retain the authoritative checks inside the storage commit path.
-
-Buffers are isolated by tenant. GraphDB merges the mutation arrays from the
-buffered requests and persists them as one atomic commit with one version when
-the first threshold is reached:
-
-- `GRAPHDB_ASYNC_COMMIT_MAX_DELAY=5s`
-- `GRAPHDB_ASYNC_COMMIT_MAX_REQUESTS=100`
-- `GRAPHDB_ASYNC_COMMIT_MAX_MUTATIONS=1000`
-- `GRAPHDB_ASYNC_COMMIT_MAX_BYTES=64MiB`
-
-GraphDB normally validates relation-type references before accepting an async
-request. Entity-only requests skip this check, while relation-aware requests
-load only the relation schema and reuse a bounded in-memory catalog. Set
-`GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=false` to disable this admission
-check. The authoritative flush still validates the complete commit, so an
-invalid relation can then receive `202` and fail later during background
-flush; monitor `async_commit_flush_dropped` when using this setting.
-
-All tenants share a hard approximate buffer limit configured by
-`GRAPHDB_ASYNC_COMMIT_TOTAL_MAX_BYTES=2GiB`; `0` disables this global limit.
-The total includes pending batches, in-flight flushes, and batches temporarily
-detached for synchronous commit merging. Before accepting a request that would
-cross the limit, GraphDB evicts the oldest whole tenant pending batch and emits
-an `async_commit_buffer_evicted` audit event. In-flight and synchronously
-detached batches cannot be evicted. If evicting all pending batches still
-cannot make room, the new request is rejected with `503` and is not reported
-as accepted.
-
-Failed background flushes keep the batch in memory and retry after
-`GRAPHDB_ASYNC_COMMIT_RETRY_DELAY=1s`, up to
-`GRAPHDB_ASYNC_COMMIT_MAX_RETRIES=1` retry after the initial attempt. Set the
-retry limit to `0` to discard the batch immediately after its first failed
-flush. Each attempt is bounded by `GRAPHDB_ASYNC_COMMIT_FLUSH_TIMEOUT=2m`.
-Discarded batches produce an `async_commit_flush_dropped` audit event and a
-flush span whose result is `dropped`. Graceful shutdown attempts to flush
-pending batches and reports an error if it has to discard one.
-
-By default, a synchronous `/v1/commits` request is persisted independently
-while an older async batch remains buffered. Set
-`GRAPHDB_ASYNC_COMMIT_MERGE_ON_COMMIT=true` to change this behavior. When
-enabled, `/v1/commits` takes that tenant's still-pending async mutations,
-places them before the synchronous mutations, and persists the combined data
-as one commit and one version. The returned version therefore covers both
-sets of mutations.
-
-This switch only absorbs mutations that are still pending. A batch whose
-background flush has already started remains a separate commit. If the
-combined synchronous commit fails, the pending async batch is restored to the
-tenant buffer. An idempotent replay also restores any newly pending async
-batch instead of consuming it. `expected_version`, when supplied, applies to
-the combined commit.
-
-This path intentionally has no per-request version, expected-version check, or
-idempotency record. A `202` response only confirms in-memory acceptance:
-unflushed writes can be lost on a crash or forced termination, and a mutation
-that fails validation can keep its merged batch pending. The merged data uses
-the normal single-commit mutation-category order; callers must not rely on
-delete/upsert ordering across separate async requests. Use `/v1/commits` when
-the caller needs a durable acknowledgement, exact version, strict request
-ordering or boundaries, optimistic concurrency, or idempotent retries.
+`GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK` supports `cached` (default), `intake`,
+and `flush`. Relation-reference admission can be disabled with
+`GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=false`; authoritative commit
+validation still runs during flush. `GRAPHDB_ASYNC_COMMIT_NOOP=true` deliberately
+discards accepted requests and should only be used for controlled traffic tests.
 
 ## Entities
 
 Entity fields:
 
 - `id`: stable entity id.
-- `kind`: CI kind, for example `host`, `service`, `database`.
+- `kind`: application-defined entity kind, for example `host`, `service`, or
+  `database` in the CMDB examples.
 - `fields`: schemaless JSON object.
-- `source`, `external_id`, `confidence`, `source_priority`: source metadata.
+- `source`, `external_id`, `confidence`, `source_priority`: optional source metadata.
 - `identity_keys`: optional identity metadata used by CI type identity rules.
 
 Array field merge:
@@ -183,17 +108,21 @@ Example:
 {
   "id": "host:aws:i-001",
   "kind": "host",
+  "labels": ["asset", "production"],
   "source": "aws",
   "external_id": "i-001",
   "confidence": 0.9,
   "fields": {
     "hostname": "app-01",
     "region": "us-east-1",
-    "tags": ["prod"],
-    "labels!": ["owned"]
+    "tags!": ["prod"]
   }
 }
 ```
+
+`labels` is a top-level 1.1 convenience field. GGraphDB normalizes and stores it
+inside the 1.0-compatible fields map, so it can be queried with `labels
+CONTAINS "production"` without changing the persisted entity layout.
 
 ## Relation Types And Edges
 
@@ -206,7 +135,7 @@ Relation type fields:
 - `impact_direction`: used by impact queries.
 
 Edges use `(type, from, to)` as canonical identity. Incoming `edge.id` is kept
-as source alias; GraphDB rewrites the stored edge id to a stable canonical id.
+as source alias; GGraphDB rewrites the stored edge id to a stable canonical id.
 
 Example:
 
@@ -225,6 +154,25 @@ Example:
 
 To move an edge endpoint, delete the old `(type, from, to)` and create a new
 edge. Endpoint fields are identity, not mutable fields.
+
+Optional relation property schemas are managed separately from relation types:
+
+```sh
+curl -sS -X PUT "$WRITER/v1/relation-schemas/cites" \
+  -H 'X-Tenant-ID: demo' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "strict": true,
+    "fields": {
+      "confidence": {"type": "number", "required": true},
+      "source": {"type": "string", "default": "unknown"}
+    }
+  }'
+```
+
+The referenced relation type must already exist. Defaults and validation apply
+to direct commits, ingestion batches, and file-import batches. Delete its
+property schema before deleting the relation type.
 
 ## Source Policy
 
@@ -278,57 +226,6 @@ Field merge rules:
 
 Suppressed conflicts appear in commit and ingest responses. They are not
 dead-lettered.
-
-## Conditional Entity Mutations
-
-`conditional_entities` reads the current entity, evaluates a condition, and
-atomically applies either an exact field patch or a force delete while holding
-the tenant write lock. A missing entity, a mismatched `kind`, or a false
-condition is a successful no-op. If the commit makes no other change, the
-response has `skipped=true` and the version does not advance.
-
-Conditions support `and/or/not/eq/neq/in/gt/gte/lt/lte/exists`. A field can be
-written as `last_report_at` or `fields.last_report_at`. `set_fields` performs
-exact assignment and does not suppress empty values like a normal upsert;
-`unset_fields` removes fields. Exactly one action is required: a field patch,
-or `delete=true`. Deleting an entity also deletes all incident edges.
-
-Lifecycle touch example:
-
-```json
-{
-  "mutations": {
-    "conditional_entities": [{
-      "id": "urn:service:default:api",
-      "kind": "service",
-      "condition": {
-        "op": "or",
-        "children": [
-          {"field": "last_report_at", "op": "exists", "value": false},
-          {"field": "last_report_at", "op": "lt", "value": 1785146400}
-        ]
-      },
-      "set_fields": {
-        "last_report_at": 1785146400,
-        "entity_status": "online"
-      },
-      "unset_fields": ["offline_at", "delete_at"],
-      "source": "kodo",
-      "source_priority": 100,
-      "confidence": 1
-    }]
-  }
-}
-```
-
-An offline transition can combine `entity_status=online`,
-`lifecycle_managed=true`, and `last_report_at<=cutoff`. Expiry deletion can set
-`delete=true` and combine `entity_status=offline`,
-`lifecycle_protected=false`, and `delete_at<=now`. The mutation works with both
-`/v1/commits` and `/v1/async_commits`. Within an async merged commit, regular
-entity upserts run first, conditional field patches run in array order, and
-conditional deletes run last in array order. A newer report touch can therefore
-recover an entity and invalidate an earlier expiry delete in the same batch.
 
 ## Deletes
 
@@ -389,18 +286,179 @@ Supported item payloads:
 - `delete_edge`
 - `relation_type`
 - `ci_type`
+- `entity_type` (1.1 alias of `ci_type`)
 
 Response fields:
 
 - `applied`: items included in a commit.
 - `failed`: invalid items or commit failures.
 - `suppressed`: lower-priority field/delete conflicts.
-- `skipped`: idempotent replay or MD5-identical graph write.
+- `skipped`: the batch did not create a graph-data commit.
+- `skip_reason`: `logical_noop` when the resulting logical graph is unchanged,
+  or `idempotent_replay` when an earlier batch result is replayed.
 - `cursor`: returned collector cursor.
 - `failures`: item-level errors.
 - `conflicts`: suppressed conflicts and failed commit reasons.
 
-Collector batch sizing:
+### Local WAL mode
+
+`GRAPHDB_INGEST_MODE=direct` remains the default synchronous `200/207`
+behavior. A single-writer deployment using `GRAPHDB_COORDINATION=local` can
+explicitly enable `GRAPHDB_INGEST_MODE=wal`. Requests are first appended to one
+process-wide segmented WAL, so tenants share group fsync while the default
+single graph-write worker preserves per-tenant FIFO order. One tenant flush
+keeps the logical commit order of its requests, writes those commits to one
+Parquet commit segment, and publishes the manifest once.
+
+Sync durability returns `202 Accepted`, `Location`, and a status URL after the
+WAL fsync. Send `Prefer: wait=committed` to wait for the final `200/207` result,
+or query:
+
+```sh
+curl -sS "$WRITER/v1/ingest/batches/aws/collector-a/aws-batch-001" \
+  -H 'X-Tenant-ID: demo'
+```
+
+Main settings are `GRAPHDB_INGEST_WAL_DIR` (default
+`${GRAPHDB_DATA_DIR}/wal/ingest`), `GRAPHDB_INGEST_WAL_DURABILITY=sync|os`,
+`GRAPHDB_INGEST_WAL_BUFFER_BYTES=4MiB`,
+`GRAPHDB_INGEST_WAL_FSYNC_INTERVAL=5ms`,
+`GRAPHDB_INGEST_WAL_MAX_BYTES=10GiB`,
+`GRAPHDB_INGEST_QUEUE_MEMORY_MAX_BYTES=256MiB`,
+`GRAPHDB_INGEST_FLUSH_INTERVAL=10s`,
+`GRAPHDB_INGEST_FLUSH_MAX_REQUESTS=256`,
+`GRAPHDB_INGEST_FLUSH_MAX_BYTES=8MiB`,
+`GRAPHDB_INGEST_FLUSH_WORKERS=1`, and
+`GRAPHDB_INGEST_SHUTDOWN_TIMEOUT=30s`.
+
+#### Metadata segment mode (1.1.3+)
+
+GGraphDB 1.1.3 adds explicitly enabled metadata batching on top of local WAL
+ingest:
+
+```ini
+GRAPHDB_INGEST_MODE=wal
+GRAPHDB_COORDINATION=local
+GRAPHDB_INGEST_METADATA_MODE=segment
+GRAPHDB_INGEST_METADATA_FLUSH_INTERVAL=30s
+GRAPHDB_INGEST_METADATA_MAX_REQUESTS=256
+GRAPHDB_INGEST_METADATA_MAX_BYTES=8MiB
+GRAPHDB_INGEST_METADATA_FLUSH_WORKERS=4
+```
+
+`legacy` remains the default. Segment mode stores full requests, results,
+digests, and final collector snapshots from graph flushes of the same tenant in
+one content-addressed Parquet segment, then publishes it with one independent
+ingest-manifest CAS. Batch and idempotency identities point to the same segment
+row, so a normal 256-request window creates no per-request batch, idempotency,
+or collector-status objects.
+
+The manifest keeps 32 recent segment references. Older references move into
+tiered catalogs with at most eight catalogs per level. Catalog compaction
+rewrites only references and Bloom filters, never historical payload segments.
+Lookup order is active WAL, segment/index, then legacy objects. Existing history
+is neither migrated nor deleted; the first segment collector snapshot is seeded
+from legacy status or legacy batch records.
+
+A request becomes `published` after graph-manifest publication and `committed`
+only after the metadata manifest is durable. `Prefer: wait=committed` forces the
+current tenant metadata window; normal `202` requests may wait for a threshold
+or the 30-second interval. The WAL persists a metadata flush ID, LSN range, and
+content identity so crashes between segment PUT, manifest CAS, and `FINALIZED`
+do not duplicate graph versions, collector totals, or results.
+
+Upgrade all readers and writers to 1.1.3 in `legacy` mode before enabling
+`segment`. After a tenant has a segment manifest, a 1.1.3 legacy writer refuses
+old-format ingest. Do not run a 1.1.2 writer after activation; stop writes and
+export or convert with 1.1.3-compatible tooling before rollback. Direct mode,
+graph commits, logical versions, FIFO order, tenant isolation, and dead-letter
+object layout are unchanged.
+
+Recovery finishes before HTTP starts and holds an exclusive process lock on the
+WAL directory. Middle corruption fails closed; only an incomplete final record
+in the last segment is truncated. A durable accepted request continues after
+client disconnect. The fsynced PREPARED commit plan in the WAL prevents another
+graph version when recovering a manifest published before ingest metadata was
+finalized. The first flush that encounters a historical loose-commit tail folds
+it into the segment; later flushes do not pay that migration cost again.
+
+#### 1.1.4 sparse-tenant operation
+
+Metadata flush workers are independent of graph write workers. The default is
+four. For hundreds of mostly sparse tenants, tune that value against
+object-store p95 latency and the metadata deadline-overshoot metric. A tenant
+still has at most one in-flight metadata flush, and metadata segments never
+mix tenants; more workers therefore improve fairness rather than changing
+ordering or isolation.
+
+Each writer keeps a bounded, process-local LRU for ingest metadata manifests,
+catalogs, and immutable segments: at most 1,024 objects and 64 MiB of encoded
+data. Manifest entries expire after one second; immutable index and segment
+entries expire after 15 minutes. Concurrent cold reads of one object share a
+single object-store request; a warm lookup does not issue another GET. The
+cache is disposable and is rebuilt after restart. A successful metadata
+manifest CAS replaces the local manifest entry; it is not a cross-writer
+coherence mechanism.
+
+When WAL pruning advances past a known-safe position, the writer atomically
+records `checkpoint.json` in `GRAPHDB_INGEST_WAL_DIR`. Startup resumes from a
+valid checkpoint, scanning only the active tail. Missing, torn, or invalid
+checkpoint files fall back to a full WAL scan; corruption in the WAL itself
+continues to fail startup. Do not edit, copy independently, or restore a
+checkpoint without its corresponding WAL directory. It is an acceleration
+record, not a replacement for the WAL or object-store backup.
+
+Use `graphdb_ingest_metadata_deadline_overshoot_seconds`,
+`graphdb_ingest_metadata_cache_total`, and
+`graphdb_ingest_wal_checkpoint_{total,scanned_bytes,duration_seconds}` to
+separate worker saturation, lookup pressure, and recovery cost. JSON logs add
+`ingest_wal_checkpoint_written` and `ingest_wal_checkpoint_recovery`; their
+outcomes are `used`, `miss`, `fallback`, `written`, or `error` as applicable.
+
+`/metrics` exposes `graphdb_ingest_wal_*`, `graphdb_ingest_queue_*`,
+`graphdb_ingest_flush_*`, and `graphdb_ingest_metadata_*` metrics for
+append/fsync activity, WAL memory and disk
+usage, written/durable LSNs, pending work and oldest age, status-cache
+hits/evictions, flush latency, logical and physical segment/object counts,
+manifest conflicts, Bloom candidates, metadata cache results, checkpoint scan
+cost, replay bytes, and recovery results.
+These metrics use only fixed status labels; tenant, source,
+collector, and batch identifiers are deliberately excluded.
+
+JSON logs include `ingest_wal_recovery`, `ingest_wal_accepted`,
+`ingest_flush_started`, `ingest_flush_completed`,
+`ingest_metadata_flush_started`, `ingest_metadata_segment_completed`,
+`ingest_metadata_manifest_published`, WAL rotate/prune/fsync
+failures, and shutdown events. Tenant, batch, LSN, flush ID, latency, and error
+details remain in logs. When `GRAPHDB_OTLP_ENDPOINT` is set, accept, WAL
+append/group write, flush, batch apply, publish, metadata encode/PUT, manifest
+CAS, and Bloom/index lookup spans
+are exported over OTLP/HTTP. Asynchronous group writes and flushes use OTel
+links to the originating request span. Accepted records persist that trace
+context, so recovery can retain the association after a restart.
+
+#### 1.1.5 WAL fault handling
+
+Transient object-store or metadata-flush errors are retried. While retry work is
+pending, readiness remains unavailable; after a successful retry the writer
+clears its last error and becomes ready again without a restart. This does not
+change the durable `202` contract.
+
+A fatal WAL append, short-write, rotation, or fsync error fences the local WAL
+writer. New ingest appends are rejected with `503` and the stable
+`ingest_wal_unavailable` code (`retryable=true`), no new LSN is assigned, and the
+durable records already accepted in the WAL remain the recovery source of truth.
+Keep the WAL directory intact, repair or replace the failed storage, and restart
+only after the failure is understood. A fenced writer must not continue
+appending to a possibly damaged tail.
+
+The v1.1.5 release gate exercises this behavior with the real binary in
+`GRAPHDB_INGEST_MODE=wal`, `GRAPHDB_COORDINATION=local`, and explicit
+`GRAPHDB_INGEST_METADATA_MODE=segment`. Its commit-bound evidence covers a
+durable accepted batch across process restart and object-store interruption;
+direct ingest and `legacy` metadata remain the defaults.
+
+Collector batch sizing for CMDB workloads:
 
 - Start with 200 logical CMDB groups per batch, then move toward 500 when the
   object store and writer timeout budget are stable.
@@ -429,10 +487,55 @@ curl -sS "$WRITER/v1/ingest/deadletters/aws" -H 'X-Tenant-ID: demo'
 curl -sS -X POST "$WRITER/v1/ingest/deadletters/aws/replay?limit=10" -H 'X-Tenant-ID: demo'
 ```
 
+## CSV And JSONL Import
+
+JSONL contains one existing ingestion item per non-empty line:
+
+```jsonl
+{"external_id":"doc-1","entity":{"id":"document:1","kind":"document","labels":["article"],"fields":{"title":"Graph Storage"}}}
+{"external_id":"cite-1","edge":{"type":"cites","from":"document:1","to":"document:2","fields":{"confidence":0.95}}}
+```
+
+```sh
+curl -sS -X POST \
+  "$WRITER/v1/imports?source=knowledge-base&collector_id=files&batch_size=500&on_error=continue" \
+  -H 'X-Tenant-ID: demo' \
+  -H 'Content-Type: application/x-ndjson' \
+  --data-binary @graph.jsonl
+```
+
+CSV requires `record_type`. Entity/node and edge/relationship rows use the
+reserved columns below; any other non-empty column becomes a typed property.
+`labels` accepts a JSON string array or pipe-delimited text.
+
+```csv
+record_type,id,entity_type,labels,relation_type,from,to,title,confidence
+entity,document:1,document,article|published,,,,Graph Storage,
+edge,,,,cites,document:1,document:2,,0.95
+```
+
+```sh
+curl -sS -X POST "$WRITER/v1/imports?format=csv&on_error=abort" \
+  -H 'X-Tenant-ID: demo' \
+  -H 'Content-Type: text/csv' \
+  --data-binary @graph.csv
+```
+
+Supported CSV `record_type` values are `entity`/`node`, `edge`/`relationship`,
+`delete_entity`/`delete_node`, `delete_edge`/`delete_relationship`,
+`entity_type`, and `relation_type`. Type-definition rows carry their JSON in a
+`payload` or `definition` column.
+
+The endpoint returns `202` with a normal `bulk_import` task and a `Location`
+header. Poll `/v1/tasks/{id}` for checkpoint, progress, issue samples, and the
+final counts. `format` can be inferred from JSONL/CSV content type; `batch_size`
+defaults to 500 and is capped at 5000; `on_error` is `abort` or `continue`.
+The current upload limit is 32 MiB and only one bulk import runs per tenant.
+
 ## MD5 Skip
 
 Commits and ingestion apply mutations to the current graph. If the resulting
-data MD5 matches the stored current graph, GraphDB skips writing a new commit
+data MD5 matches the stored current graph, GGraphDB skips writing a new commit
 and returns `skipped=true`. This avoids commit tail growth for repeated
 collector payloads.
 
@@ -449,7 +552,7 @@ Write admission can return `429` with structured reasons:
     {
       "code": "commit_tail_too_long",
       "current": 301,
-      "threshold": 300,
+      "threshold": 1500,
       "message": "compact required"
     }
   ]

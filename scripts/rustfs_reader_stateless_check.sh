@@ -5,11 +5,24 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 PROJECT="${GRAPHDB_COLD_READER_PROJECT:-graphdb-cold-readers}"
-export GRAPHDB_PORT="${GRAPHDB_PORT:-38880}"
-export GRAPHDB_READER_PORT="${GRAPHDB_READER_PORT:-38881}"
-export GRAPHDB_READER2_PORT="${GRAPHDB_READER2_PORT:-38882}"
-export GRAPHDB_READER3_PORT="${GRAPHDB_READER3_PORT:-38883}"
-export RUSTFS_API_PORT="${RUSTFS_API_PORT:-39800}"
+read -r AUTO_GRAPHDB_PORT AUTO_READER_PORT AUTO_READER2_PORT AUTO_READER3_PORT < <(
+  python3 - <<'PY'
+import socket
+
+sockets = [socket.socket() for _ in range(4)]
+for sock in sockets:
+    sock.bind(("127.0.0.1", 0))
+print(*(sock.getsockname()[1] for sock in sockets))
+for sock in sockets:
+    sock.close()
+PY
+)
+export GRAPHDB_PORT="${GRAPHDB_PORT:-$AUTO_GRAPHDB_PORT}"
+export GRAPHDB_READER_PORT="${GRAPHDB_READER_PORT:-$AUTO_READER_PORT}"
+export GRAPHDB_READER2_PORT="${GRAPHDB_READER2_PORT:-$AUTO_READER2_PORT}"
+export GRAPHDB_READER3_PORT="${GRAPHDB_READER3_PORT:-$AUTO_READER3_PORT}"
+# This check reaches RustFS through the Compose network, so no fixed host port is needed.
+export RUSTFS_API_PORT="${RUSTFS_API_PORT:-0}"
 export GRAPHDB_READER_CATCHUP_TIMEOUT="${GRAPHDB_READER_CATCHUP_TIMEOUT:-20s}"
 export GRAPHDB_READ_OBJECT_MAX_CONCURRENT="${GRAPHDB_READ_OBJECT_MAX_CONCURRENT:-8}"
 export GRAPHDB_READ_OBJECT_SINGLEFLIGHT="${GRAPHDB_READ_OBJECT_SINGLEFLIGHT:-true}"
@@ -46,7 +59,11 @@ json_number() {
   sed -n "s/.*\"$field\":\\([0-9][0-9]*\\).*/\\1/p" | head -n 1
 }
 
-docker compose -p "$PROJECT" --profile scale-readers -f docker-compose.rustfs.yml up -d --build
+if [[ "${GRAPHDB_RELEASE_USE_PREBUILT_IMAGE:-0}" == "1" ]]; then
+  docker compose -p "$PROJECT" --profile scale-readers -f docker-compose.rustfs.yml up -d --no-build
+else
+  docker compose -p "$PROJECT" --profile scale-readers -f docker-compose.rustfs.yml up -d --build
+fi
 wait_health "$WRITER_URL"
 for reader in "${READERS[@]}"; do
   wait_health "$reader"

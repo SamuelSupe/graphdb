@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"gitlab.jiagouyun.com/guance/graphdb/internal/buildinfo"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/config"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/httpapi"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/observability"
@@ -26,6 +27,10 @@ const (
 func run(args []string) error {
 	if len(args) == 0 {
 		printHelp()
+		return nil
+	}
+	if args[0] == "version" || args[0] == "--version" {
+		printVersion()
 		return nil
 	}
 	cfg, err := config.Load()
@@ -55,6 +60,7 @@ func run(args []string) error {
 	store.SnapshotLoadConcurrency = cfg.SnapshotLoadConcurrency
 	store.EntityPagePackMaxBytes = cfg.EntityPagePackMaxBytes
 	store.MaterializeCollectorStatus = cfg.IngestCollectorStatusMaterialized
+	store.IngestMetadataMode = cfg.IngestMetadataMode
 	store.ConfigureIndexObjectCache(storage.IndexObjectCacheConfig{
 		MaxEntries: cfg.ReaderIndexCacheEntries,
 		MaxBytes:   cfg.ReaderIndexCacheMaxBytes,
@@ -67,6 +73,33 @@ func run(args []string) error {
 		store.ReaderID = fmt.Sprintf("%s|%s|%s|%s", hostname, cfg.Mode, cfg.Addr, cfg.Prefix)
 	}
 	store.Backpressure = pressure
+	store.CoordinatorRetryLimit = cfg.WriteCASMaxRetries
+	store.CoordinatorPendingTTL = cfg.CoordinatorPendingReservationTTL
+	store.CoordinatorCleanup = cfg.CoordinatorCleanupConfig()
+
+	coordinator, err := config.NewCoordinator(context.Background(), cfg)
+	if err != nil {
+		return err
+	}
+	if coordinator != nil {
+		defer coordinator.Close()
+	}
+	if args[0] == "coordinator" {
+		return coordinatorCommand(args[1:], store, coordinator)
+	}
+	if coordinator != nil {
+		if err := coordinator.CheckSchema(context.Background()); err != nil {
+			return err
+		}
+		store.SetCoordinator(coordinator)
+		if err := store.EnsurePostgresMarker(context.Background()); err != nil {
+			return err
+		}
+	} else if commandMayWrite(args[0], cfg.Mode) {
+		if err := store.EnsureLocalWriterAllowed(context.Background()); err != nil {
+			return err
+		}
+	}
 
 	switch args[0] {
 	case "serve":
@@ -119,6 +152,8 @@ func run(args []string) error {
 		return replayDeadLetters(args[1:], store)
 	case "query":
 		return runQuery(args[1:], store)
+	case "graphql":
+		return runGraphQL(args[1:], store)
 	case "gql":
 		return runGQL(args[1:], store)
 	case "save-query":
@@ -175,6 +210,25 @@ func run(args []string) error {
 	}
 }
 
+func commandMayWrite(command string, mode string) bool {
+	if command == "serve" {
+		return mode == "all" || mode == "writer"
+	}
+	switch command {
+	case "init-tenant", "create-tenant", "set-tenant-metadata",
+		"disable-tenant", "enable-tenant", "delete-tenant", "purge-tenant",
+		"clone-tenant", "backup-tenant", "restore-tenant", "restore-drill-tenant",
+		"commit", "ingest",
+		"set-source-policy", "set-tenant-config", "replay-deadletters",
+		"save-query", "start-task", "cancel-task", "retry-task",
+		"create-index", "drop-index", "rebuild-indexes", "recover",
+		"repair", "cleanup-commits", "gc", "compact":
+		return true
+	default:
+		return false
+	}
+}
+
 func serve(cfg config.Config, store *storage.TenantStore) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -198,11 +252,23 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 		_ = shutdownTrace(shutdownCtx)
 	}()
 	obs := observability.New(os.Stdout, cfg.SlowQueryThreshold)
+	var ingestService *storage.IngestService
+	if cfg.IngestMode == "wal" {
+		ingestConfig := cfg.IngestServiceConfig()
+		ingestConfig.Observer = obs.Metrics
+		ingestConfig.Logger = obs.Logger
+		ingestService, err = storage.OpenIngestService(store, ingestConfig)
+		if err != nil {
+			return fmt.Errorf("open ingest WAL service: %w", err)
+		}
+	}
 	if metered := storage.FindMeteredObjectStore(store.Objects); metered != nil {
 		metered.Observer = obs.Metrics
 	}
 	store.BackpressureObserver = obs.Metrics
 	store.CacheObserver = obs.Metrics
+	store.CoordinatorObserver = obs.Metrics
+	store.StartCoordinatorStatusMonitor(runtimeCtx, cfg.PollInterval, cfg.ReadinessTimeout)
 	obs.StartIndexHealthMonitor(runtimeCtx, cfg.IndexHealthInterval, func(checkCtx context.Context, tenantID string) (string, int, error) {
 		health, err := store.IndexHealthWithOptions(checkCtx, tenantID, storage.IndexHealthOptions{})
 		if err != nil {
@@ -225,6 +291,8 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 		WriteAdmission:        writeAdmission,
 		WriteExecutionTimeout: cfg.WriteExecutionTimeout,
 		ReaderCatchupTimeout:  cfg.ReaderCatchupTimeout,
+		ReadinessTimeout:      cfg.ReadinessTimeout,
+		IngestService:         ingestService,
 		Observability:         obs,
 		UsageCacheTTL:         cfg.TenantUsageCacheTTL,
 		AsyncCommitConfig: httpapi.AsyncCommitConfig{
@@ -243,9 +311,24 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 		},
 	}
 	api.StartMaintenanceLoop(runtimeCtx, cfg.MaintenanceInterval)
-	server := newHTTPServer(cfg, api)
+	if cfg.Mode == "all" || cfg.Mode == "writer" {
+		store.StartCoordinatorMaintenance(runtimeCtx, cfg.PollInterval)
+	}
+	var servers []*http.Server
+	if cfg.AdminAddr != "" {
+		servers = []*http.Server{
+			newDataHTTPServer(cfg, api),
+			newAdminHTTPServer(cfg, api),
+		}
+	} else {
+		servers = []*http.Server{newHTTPServer(cfg, api)}
+	}
 	obs.Logger.Info("server_start", map[string]any{
-		"addr": cfg.Addr, "mode": cfg.Mode, "storage": cfg.StoreKind, "prefix": cfg.Prefix,
+		"addr": cfg.Addr, "admin_addr": cfg.AdminAddr, "pprof_enabled": cfg.PprofEnabled,
+		"mode": cfg.Mode, "storage": cfg.StoreKind, "prefix": cfg.Prefix,
+		"coordination":                              store.CoordinationBackend(),
+		"ingest_mode":                               cfg.IngestMode,
+		"ingest_metadata_mode":                      cfg.IngestMetadataMode,
 		"otlp_enabled":                              cfg.OTLPEndpoint != "",
 		"async_commit_noop":                         cfg.AsyncCommitNoop,
 		"async_commit_lifecycle_check":              cfg.AsyncCommitLifecycleCheck,
@@ -253,13 +336,22 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 		"write_cache_max_tenants":                   cfg.WriteCacheMaxTenants,
 		"write_cache_max_bytes":                     cfg.WriteCacheMaxBytes,
 	})
-	serverErr := runHTTPServer(runtimeCtx, server, httpShutdownTimeout)
+	serverErr := runHTTPServers(runtimeCtx, servers, httpShutdownTimeout)
 	asyncCommitCtx, cancelAsyncCommit := context.WithTimeout(context.Background(), asyncCommitShutdownTimeout)
 	asyncCommitErr := api.Shutdown(asyncCommitCtx)
 	cancelAsyncCommit()
+	var ingestErr error
+	if ingestService != nil {
+		ingestCtx, cancelIngest := context.WithTimeout(context.Background(), cfg.IngestShutdownTimeout)
+		ingestErr = ingestService.Close(ingestCtx)
+		cancelIngest()
+	}
 	cancelRuntime()
 	if asyncCommitErr != nil {
 		obs.Logger.Error("async_commit_shutdown_failed", map[string]any{"error": asyncCommitErr.Error()})
+	}
+	if ingestErr != nil {
+		obs.Logger.Error("ingest_shutdown_failed", map[string]any{"error": ingestErr.Error()})
 	}
 
 	maintenanceCtx, cancelMaintenance := context.WithTimeout(context.Background(), maintenanceShutdownTimeout)
@@ -268,7 +360,7 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 	if maintenanceErr != nil {
 		obs.Logger.Error("maintenance_shutdown_failed", map[string]any{"error": maintenanceErr.Error()})
 		obs.Logger.Error("writer_leases_release_skipped", map[string]any{"reason": "maintenance_not_stopped"})
-		return errors.Join(serverErr, asyncCommitErr)
+		return errors.Join(serverErr, asyncCommitErr, ingestErr, maintenanceErr)
 	}
 
 	releaseCtx, cancelRelease := context.WithTimeout(context.Background(), writerLeaseReleaseTimeout)
@@ -290,13 +382,25 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 	} else {
 		obs.Logger.Info("writer_leases_released", releaseFields)
 	}
-	return errors.Join(serverErr, asyncCommitErr)
+	return errors.Join(serverErr, asyncCommitErr, ingestErr, releaseErr)
 }
 
 func newHTTPServer(cfg config.Config, api *httpapi.Server) *http.Server {
+	return newHTTPServerWithHandler(cfg.Addr, api.Handler())
+}
+
+func newDataHTTPServer(cfg config.Config, api *httpapi.Server) *http.Server {
+	return newHTTPServerWithHandler(cfg.Addr, api.DataHandler())
+}
+
+func newAdminHTTPServer(cfg config.Config, api *httpapi.Server) *http.Server {
+	return newHTTPServerWithHandler(cfg.AdminAddr, api.AdminHandler(cfg.PprofEnabled))
+}
+
+func newHTTPServerWithHandler(addr string, handler http.Handler) *http.Server {
 	return &http.Server{
-		Addr:              cfg.Addr,
-		Handler:           api.Handler(),
+		Addr:              addr,
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       60 * time.Second,
 		WriteTimeout:      10 * time.Minute,
@@ -305,33 +409,62 @@ func newHTTPServer(cfg config.Config, api *httpapi.Server) *http.Server {
 }
 
 func runHTTPServer(ctx context.Context, server *http.Server, shutdownTimeout time.Duration) error {
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- server.ListenAndServe()
-	}()
+	return runHTTPServers(ctx, []*http.Server{server}, shutdownTimeout)
+}
+
+func runHTTPServers(ctx context.Context, servers []*http.Server, shutdownTimeout time.Duration) error {
+	if len(servers) == 0 {
+		return nil
+	}
+	errCh := make(chan error, len(servers))
+	for _, server := range servers {
+		go func(server *http.Server) {
+			errCh <- server.ListenAndServe()
+		}(server)
+	}
+	var firstErr error
+	received := 0
 	select {
 	case err := <-errCh:
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
+		received++
+		if !errors.Is(err, http.ErrServerClosed) {
+			firstErr = err
 		}
-		return err
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer cancel()
-		if err := server.Shutdown(shutdownCtx); err != nil {
-			return err
-		}
-		err := <-errCh
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
-		}
-		return err
 	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	for _, server := range servers {
+		if err := server.Shutdown(shutdownCtx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	for received < len(servers) {
+		err := <-errCh
+		received++
+		if err != nil && !errors.Is(err, http.ErrServerClosed) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func printVersion() {
+	info := buildinfo.Current()
+	fmt.Printf("GGraphDB %s commit=%s built=%s go=%s\n", info.Version, info.Commit, info.Date, info.GoVersion)
 }
 
 func printHelp() {
 	fmt.Println(`graphdb commands:
   graphdb serve
+  graphdb version
+  graphdb coordinator migrate
+  graphdb coordinator bootstrap --dry-run|--apply
+  graphdb coordinator status
+  graphdb coordinator sync-legacy-manifest
+  graphdb coordinator rollback --dry-run
+  graphdb coordinator rollback --apply --writers-stopped
   graphdb init-tenant <tenant-id>
   graphdb list-tenants
   graphdb tenant <tenant-id>
@@ -356,7 +489,8 @@ func printHelp() {
   graphdb deadletters <tenant-id> <source>
   graphdb replay-deadletters <tenant-id> <source> [limit]
   graphdb query <tenant-id> <query.json>
-  graphdb gql <tenant-id> <query.gql>
+  graphdb graphql <tenant-id> <graphql-request.json>
+  graphdb gql <tenant-id> <legacy-query.gql> (deprecated legacy text DSL)
   graphdb save-query <tenant-id> <saved-query.json>
   graphdb list-queries <tenant-id>
   graphdb run-saved-query <tenant-id> <name>
@@ -382,7 +516,20 @@ func printHelp() {
   graphdb compact <tenant-id>
 
 Environment:
+  GRAPHDB_ADDR=:8080
+  GRAPHDB_ADMIN_ADDR=127.0.0.1:8081 (optional separate admin listener)
+  GRAPHDB_PPROF_ENABLED=false (requires GRAPHDB_ADMIN_ADDR)
   GRAPHDB_MODE=all|writer|reader
+  GRAPHDB_COORDINATION=local|postgres
+  GRAPHDB_POSTGRES_DSN=postgres://user:password@host:5432/graphdb
+  GRAPHDB_POSTGRES_SCHEMA=graphdb_coordination
+  GRAPHDB_COORDINATOR_NAMESPACE=<stable-cluster-id>
+  GRAPHDB_WRITE_CAS_MAX_RETRIES=8
+  GRAPHDB_COORDINATOR_IDEMPOTENCY_RETENTION=24h
+  GRAPHDB_COORDINATOR_OUTBOX_RETENTION=1h
+  GRAPHDB_COORDINATOR_CLEANUP_INTERVAL=1m
+  GRAPHDB_COORDINATOR_CLEANUP_BATCH_SIZE=5000
+  GRAPHDB_READINESS_TIMEOUT=2s
   GRAPHDB_STORAGE=local|s3
   GRAPHDB_DATA_DIR=.graphdb
   GRAPHDB_PREFIX=graphdb
@@ -411,6 +558,18 @@ Environment:
   GRAPHDB_WRITE_CACHE_MAX_BYTES=512MiB
   GRAPHDB_WRITE_MAX_ENTITIES_PER_TENANT=0
   GRAPHDB_WRITE_MAX_EDGES_PER_TENANT=0
+  GRAPHDB_INGEST_MODE=direct|wal
+  GRAPHDB_INGEST_WAL_DIR=${GRAPHDB_DATA_DIR}/wal/ingest
+  GRAPHDB_INGEST_WAL_DURABILITY=sync|os
+  GRAPHDB_INGEST_WAL_BUFFER_BYTES=4MiB
+  GRAPHDB_INGEST_WAL_FSYNC_INTERVAL=5ms
+  GRAPHDB_INGEST_WAL_MAX_BYTES=10GiB
+  GRAPHDB_INGEST_QUEUE_MEMORY_MAX_BYTES=256MiB
+  GRAPHDB_INGEST_FLUSH_INTERVAL=10s
+  GRAPHDB_INGEST_FLUSH_MAX_REQUESTS=256
+  GRAPHDB_INGEST_FLUSH_MAX_BYTES=8MiB
+  GRAPHDB_INGEST_FLUSH_WORKERS=1
+  GRAPHDB_INGEST_SHUTDOWN_TIMEOUT=30s
   GRAPHDB_SLOW_QUERY_THRESHOLD=500ms
   GRAPHDB_INDEX_HEALTH_INTERVAL=30s
   GRAPHDB_MAINTENANCE_INTERVAL=30s

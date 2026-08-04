@@ -113,6 +113,7 @@ type IngestItem struct {
 	DeleteEdge   *EdgeDeleteRequest   `json:"delete_edge,omitempty"`
 	Relation     *RelationType        `json:"relation_type,omitempty"`
 	CIType       *CIType              `json:"ci_type,omitempty"`
+	EntityType   *EntityType          `json:"entity_type,omitempty"`
 }
 
 type IngestResult struct {
@@ -122,6 +123,7 @@ type IngestResult struct {
 	Failed     int              `json:"failed"`
 	Suppressed int              `json:"suppressed,omitempty"`
 	Skipped    bool             `json:"skipped"`
+	SkipReason string           `json:"skip_reason,omitempty"`
 	Cursor     string           `json:"cursor,omitempty"`
 	Failures   []IngestFailure  `json:"failures,omitempty"`
 	Conflicts  []IngestConflict `json:"conflicts,omitempty"`

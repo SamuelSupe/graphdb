@@ -1,9 +1,12 @@
 package graph
 
 import (
+	"errors"
 	"fmt"
 	"time"
 )
+
+var ErrBatchApplyRequiresIsolation = errors.New("batch apply requires per-commit isolation")
 
 func (g *Graph) ApplyCommit(commit Commit) error {
 	_, err := g.ApplyCommitWithOptions(commit, ApplyOptions{})
@@ -21,8 +24,11 @@ func (g *Graph) ApplyCommitWithOptions(commit Commit, options ApplyOptions) (App
 
 func (g *Graph) replaceState(next *Graph) {
 	fingerprint, fingerprintReady := next.contentFingerprintState()
+	logicalHashCache := next.cloneLogicalHashCache()
 	g.contentFingerprintMu.Lock()
 	defer g.contentFingerprintMu.Unlock()
+	g.logicalHashMu.Lock()
+	defer g.logicalHashMu.Unlock()
 	g.Version = next.Version
 	g.CITypes = next.CITypes
 	g.Entities = next.Entities
@@ -30,11 +36,16 @@ func (g *Graph) replaceState(next *Graph) {
 	g.Edges = next.Edges
 	g.out = next.out
 	g.in = next.in
+	g.edgeAliasIndex = next.edgeAliasIndex
+	g.edgeTypeIndex = next.edgeTypeIndex
+	g.entityAliasIndex = next.entityAliasIndex
+	g.kindCounts = next.kindCounts
 	g.fieldIndex = next.fieldIndex
 	g.identityIndex = next.identityIndex
 	g.cow = next.cow
 	g.contentFingerprint = fingerprint
 	g.contentFingerprintReady = fingerprintReady
+	g.logicalHashCache = logicalHashCache
 }
 
 func (g *Graph) ApplyCommitCopyWithOptions(commit Commit, options ApplyOptions) (*Graph, ApplyReport, error) {
@@ -57,7 +68,72 @@ func (g *Graph) ApplyCommitStorageCopyWithOptions(commit Commit, options ApplyOp
 	if err := g.ensureContentFingerprint(); err != nil {
 		return nil, ApplyReport{}, err
 	}
-	return g.applyCommitToCopy(g.cloneForStorageMutation(), commit, options)
+	return g.applyCommitToCopy(g.cloneForStorageMutation(commit.Mutations), commit, options)
+}
+
+// ApplyCommitBatchStorageCopyWithOptions applies an ordered batch to one
+// private storage COW graph. A no-op or invalid commit asks the caller to
+// discard the private graph and retry with per-commit isolation.
+func (g *Graph) ApplyCommitBatchStorageCopyWithOptions(commits []Commit, options []ApplyOptions) (*Graph, []ApplyReport, error) {
+	if len(commits) == 0 {
+		return g, nil, nil
+	}
+	if len(options) != 0 && len(options) != len(commits) {
+		return nil, nil, fmt.Errorf("batch apply options length %d does not match commits length %d", len(options), len(commits))
+	}
+	if err := g.ensureContentFingerprint(); err != nil {
+		return nil, nil, err
+	}
+	impact := storageMutationImpact{}
+	previousVersion := g.Version
+	for _, commit := range commits {
+		if commit.Version <= previousVersion {
+			return nil, nil, fmt.Errorf("commit version %d must be greater than graph version %d", commit.Version, previousVersion)
+		}
+		commitImpact := storageMutationImpactFor(commit.Mutations)
+		impact.ciTypes = impact.ciTypes || commitImpact.ciTypes
+		impact.entities = impact.entities || commitImpact.entities
+		impact.relationTypes = impact.relationTypes || commitImpact.relationTypes
+		impact.edges = impact.edges || commitImpact.edges
+		previousVersion = commit.Version
+	}
+	next := g.cloneForStorageImpact(impact)
+	reports := make([]ApplyReport, 0, len(commits))
+	for index, commit := range commits {
+		option := ApplyOptions{}
+		if len(options) != 0 {
+			option = options[index]
+		}
+		if option.SourcePolicy != nil {
+			var policyReport ApplyReport
+			var err error
+			commit.Mutations, policyReport, err = ApplySourcePolicy(commit.Mutations, *option.SourcePolicy)
+			if err != nil {
+				return nil, reports, fmt.Errorf("%w: commit %d: %v", ErrBatchApplyRequiresIsolation, index, err)
+			}
+			next.Version = commit.Version
+			report, err := next.applyMutations(commit, ApplyOptions{})
+			if err != nil {
+				return nil, reports, fmt.Errorf("%w: commit %d: %v", ErrBatchApplyRequiresIsolation, index, err)
+			}
+			report.Suppressed = append(policyReport.Suppressed, report.Suppressed...)
+			if !report.Changed {
+				return nil, reports, fmt.Errorf("%w: commit %d is a logical no-op", ErrBatchApplyRequiresIsolation, index)
+			}
+			reports = append(reports, report)
+			continue
+		}
+		next.Version = commit.Version
+		report, err := next.applyMutations(commit, ApplyOptions{})
+		if err != nil {
+			return nil, reports, fmt.Errorf("%w: commit %d: %v", ErrBatchApplyRequiresIsolation, index, err)
+		}
+		if !report.Changed {
+			return nil, reports, fmt.Errorf("%w: commit %d is a logical no-op", ErrBatchApplyRequiresIsolation, index)
+		}
+		reports = append(reports, report)
+	}
+	return next, reports, nil
 }
 
 // ApplyCommitInPlaceForStorage replays a commit into a private graph being
@@ -142,7 +218,6 @@ func (g *Graph) applyMutations(commit Commit, _ ApplyOptions) (ApplyReport, erro
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	indexesDirty := false
 	for _, edgeID := range commit.Mutations.DeleteEdges {
 		if edgeID == "" {
 			return ApplyReport{}, fmt.Errorf("delete edge id is required")
@@ -225,116 +300,66 @@ func (g *Graph) applyMutations(commit Commit, _ ApplyOptions) (ApplyReport, erro
 		g.deleteEntityForce(resolved)
 		affected.add(resolved)
 	}
-	for _, relationName := range commit.Mutations.DeleteRelationTypes {
-		if relationName == "" {
-			return ApplyReport{}, fmt.Errorf("delete relation type name is required")
-		}
-		tracker.touchRelationType(relationName)
-		delete(g.RelationTypes, relationName)
-		for edgeID, edge := range g.Edges {
-			if edge.Type == relationName {
-				tracker.touchEdge(edgeID)
-				affectedEdges.add(edgeID)
-				g.removeEdgeFromIndexes(edgeID, edge)
-				delete(g.Edges, edgeID)
-			}
-		}
+	if err := g.applyRelationTypeDeletes(
+		commit.Mutations.DeleteRelationTypes,
+		tracker,
+		affectedEdges,
+	); err != nil {
+		return ApplyReport{}, err
 	}
-	for _, ciTypeName := range commit.Mutations.DeleteCITypes {
-		if ciTypeName == "" {
-			return ApplyReport{}, fmt.Errorf("delete ci type name is required")
-		}
-		for _, entity := range g.Entities {
-			if entity.Kind == ciTypeName {
-				return ApplyReport{}, fmt.Errorf("cannot delete ci type %q while entities of that kind exist", ciTypeName)
-			}
-		}
-		tracker.touchCIType(ciTypeName)
-		delete(g.CITypes, ciTypeName)
-		indexesDirty = true
+	if err := g.applyCITypeMutations(
+		commit.Mutations.DeleteCITypes,
+		commit.Mutations.UpsertCITypes,
+		tracker,
+	); err != nil {
+		return ApplyReport{}, err
 	}
-	for _, ciType := range commit.Mutations.UpsertCITypes {
-		normalized, err := normalizeCIType(ciType)
-		if err != nil {
-			return ApplyReport{}, err
-		}
-		tracker.touchCIType(normalized.Name)
-		g.CITypes[normalized.Name] = normalized
-		indexesDirty = true
+	if err := g.applyRelationTypeUpserts(
+		commit.Mutations.UpsertRelationTypes,
+		tracker,
+	); err != nil {
+		return ApplyReport{}, err
 	}
-	if indexesDirty {
-		if err := g.validateCITypes(); err != nil {
-			return ApplyReport{}, err
-		}
-		if err := g.validateEntitiesAgainstCITypes(); err != nil {
-			return ApplyReport{}, err
-		}
+	uniqueValidator, err := newUniqueEntityValidator(
+		g,
+		entityMutationKinds(g, commit.Mutations),
+	)
+	if err != nil {
+		return ApplyReport{}, err
 	}
-	for _, relationType := range commit.Mutations.UpsertRelationTypes {
-		normalized, err := normalizeRelationType(relationType)
-		if err != nil {
-			return ApplyReport{}, err
-		}
-		tracker.touchRelationType(normalized.Name)
-		g.RelationTypes[normalized.Name] = normalized
-		if err := g.validateAllEdges(); err != nil {
-			return ApplyReport{}, err
-		}
-	}
-	if indexesDirty {
-		g.rebuildIndexes()
-	}
+	fieldSpecsByKind := make(map[string]map[string]FieldSpec)
 	for _, entity := range commit.Mutations.UpsertEntities {
-		normalized, err := normalizeEntity(entity)
+		prepared, err := g.prepareEntityUpsert(
+			entity,
+			fieldSpecsByKind,
+			commit.Version,
+			now,
+		)
 		if err != nil {
 			return ApplyReport{}, err
 		}
-		sanitizeIncomingEntitySources(&normalized)
-		if err := g.applyEntitySchema(&normalized); err != nil {
-			return ApplyReport{}, err
-		}
-		incomingID := normalized.ID
-		targetID, err := g.resolveEntityID(normalized)
-		if err != nil {
-			return ApplyReport{}, err
-		}
-		tracker.touchEntity(targetID)
-		report.CanonicalEntities = append(report.CanonicalEntities, entityCanonicalization(normalized, incomingID, targetID))
-		normalized.ID = targetID
-		report.Suppressed = append(report.Suppressed, entityFieldConflictsForTarget(normalized, targetID)...)
-		normalized.FieldConflicts = nil
-		if previous, ok := g.Entities[normalized.ID]; ok {
-			if previous.Kind != normalized.Kind {
-				return ApplyReport{}, fmt.Errorf("entity %q kind change from %q to %q is not allowed", normalized.ID, previous.Kind, normalized.Kind)
-			}
-			normalized.ID = incomingID
-			var mergeReport ApplyReport
-			fields, err := g.EffectiveFields(previous.Kind)
-			if err != nil {
-				return ApplyReport{}, err
-			}
-			normalized, mergeReport = mergeEntityForUpsert(previous, normalized, targetID, fields, commit.Version, now)
-			report.Suppressed = append(report.Suppressed, mergeReport.Suppressed...)
-			if !previous.CreatedAt.IsZero() {
-				normalized.CreatedAt = previous.CreatedAt
-			}
-		} else if normalized.CreatedAt.IsZero() {
-			normalized.CreatedAt = now
-		}
-		if _, ok := g.Entities[normalized.ID]; !ok {
+		normalized := prepared.entity
+		tracker.touchEntity(prepared.targetID)
+		report.CanonicalEntities = append(report.CanonicalEntities, prepared.canonical)
+		report.Suppressed = append(report.Suppressed, prepared.suppressed...)
+		if !prepared.existed {
 			stampFieldSources(&normalized, commit.Version, now)
 		}
 		normalized.UpdatedAt = now
 		normalized.Version = commit.Version
-		if err := g.validateUniqueEntity(normalized); err != nil {
+		if err := uniqueValidator.validate(normalized); err != nil {
 			return ApplyReport{}, err
 		}
-		if previous, ok := g.Entities[normalized.ID]; ok {
-			g.removeEntityFromIndexes(normalized.ID, previous)
+		if err := g.validateIdentityIndexAvailable(normalized); err != nil {
+			return ApplyReport{}, err
+		}
+		if prepared.existed {
+			g.removeEntityFromIndexes(normalized.ID, prepared.previous)
 		}
 		clearEntityWriteMetadata(&normalized)
 		g.Entities[normalized.ID] = normalized
 		g.addEntityToIndexes(normalized.ID, normalized)
+		uniqueValidator.add(normalized)
 		affected.add(normalized.ID)
 	}
 	for _, mutation := range commit.Mutations.ConditionalEntities {
@@ -364,16 +389,32 @@ func (g *Graph) applyMutations(commit Commit, _ ApplyOptions) (ApplyReport, erro
 	}
 	for _, merge := range commit.Mutations.MergeEntities {
 		tracker.touchMerge(merge)
-		if err := g.applyMerge(merge, commit.Version, now); err != nil {
+		if err := g.applyMerge(
+			merge,
+			commit.Version,
+			now,
+			uniqueValidator,
+			fieldSpecsByKind,
+			tracker,
+			affected,
+			affectedEdges,
+		); err != nil {
 			return ApplyReport{}, err
 		}
 	}
 	for _, split := range commit.Mutations.SplitEntities {
 		tracker.touchSplit(split)
-		if err := g.applySplit(split, commit.Version, now); err != nil {
+		if err := g.applySplit(
+			split,
+			commit.Version,
+			now,
+			uniqueValidator,
+			fieldSpecsByKind,
+			affected,
+			affectedEdges,
+		); err != nil {
 			return ApplyReport{}, err
 		}
-		g.rebuildIndexes()
 	}
 	for _, edge := range commit.Mutations.UpsertEdges {
 		normalized, err := normalizeEdge(edge)

@@ -4,11 +4,15 @@ bin/
 coverage.out
 dist/
 soak-runs/
+capacity-runs/
+.ci-bin/
 .idea/
+.DS_Store
 __pycache__/
-*.pyc
+*.py[cod]
 /graphdb
 /image/cmd/
 /image/linux-amd64/
 /image/linux-arm64/
 /git/
+/site/node_modules/

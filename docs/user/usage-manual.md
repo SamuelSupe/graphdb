@@ -1,9 +1,10 @@
-# GraphDB Usage Manual
+# GGraphDB Usage Manual
 
 [中文](usage-manual.zh-CN.md)
 
-This manual gives the shortest path from creating a tenant and writing graph
-data to querying, CMDB governance, maintenance, and troubleshooting. See the
+This manual gives the shortest path from creating a tenant and writing general
+graph data to querying, optional CMDB governance, maintenance, and
+troubleshooting. See the
 [OpenAPI contract](../openapi.yaml) for the complete HTTP API and the
 [Data Model](data-model.md) for deeper model details.
 
@@ -103,13 +104,13 @@ curl -fsS -X POST "$BASE/v1/query" \
   --data @examples/query-match.json
 ```
 
-GQL:
+GraphQL:
 
 ```sh
-curl -fsS -X POST "$BASE/v1/query/gql" \
+curl -fsS -X POST "$BASE/v1/query/graphql" \
   -H "$TENANT_HEADER" \
-  -H 'Content-Type: text/plain' \
-  --data-binary 'FIND person WHERE name = "Alice" LIMIT 10'
+  -H 'Content-Type: application/json' \
+  -d '{"query":"query Find($request: QueryRequest!) { graph(request: $request) { version results } }","variables":{"request":{"op":"match","kind":"person","limit":10}}}'
 ```
 
 Common query operations:
@@ -143,7 +144,7 @@ curl -fsS "$BASE/v1/entities/person:alice?allow_stale=true" \
   -H "$TENANT_HEADER"
 ```
 
-## 6. CMDB capabilities
+## 6. CMDB scenario capabilities (optional)
 
 A CI type can declare field types, required/enum/default/index/unique
 constraints. Source policy controls priority when multiple collectors write
@@ -203,34 +204,7 @@ curl -fsS "$BASE/openapi.yaml"
 
 Recommended troubleshooting order: check `/v1/health`, object-store
 connectivity, bucket/prefix, write backpressure, CAS conflicts, reader
-visible version, and index health. Tenant write throughput and object write
-amplification are exposed through:
-
-- `graphdb_write_requests_total{tenant,operation,status}`;
-- `graphdb_write_duration_seconds{tenant,operation,status}`;
-- `graphdb_write_mutations_total{tenant,operation}`;
-- `graphdb_write_batch_size{tenant,operation}`;
-- `graphdb_object_writes_total{tenant,object_kind,status}`.
-
-The current write operations are `commit`, `async_commit`,
-`async_commit_flush`, `ingest`, and `deadletter_replay`; status is `ok` or
-`error`. Mutations count the requested mutation payloads. Batch size counts
-commit mutations and ingest items; for `async_commit_flush` it counts the
-number of HTTP requests merged into the persisted commit. Object-store writes
-for global objects use an empty tenant label.
-
-Each async persistence attempt emits a `graphdb.async_commit.flush` consumer
-span. It records the tenant, trigger, attempt number, buffered request,
-mutation and byte counts, buffer age, retry limit, whether the attempt is
-final, result, and resulting version. Exhausted batches use the `dropped`
-result. Background flush spans are independent trace roots with OpenTelemetry links to the
-`graphdb.async_commit.http` request spans represented by the batch; the write
-admission span and `graphdb.storage.commit` span are children of the flush
-span. When `/v1/commits` absorbs a pending async batch, the flush span is
-instead a child of `graphdb.commit.store_commit` and keeps the links to the
-async request spans. At most 128 request links are attached to one flush span.
-
-For programs, use the response `code`,
+visible version, and index health. For programs, use the response `code`,
 `retryable`, and `detail` fields rather than display text. See
 [Errors And Troubleshooting](errors-troubleshooting.md).
 
