@@ -162,6 +162,23 @@ func (s *TenantStore) refreshParquetIndexesAfterCommit(ctx context.Context, tena
 		return err
 	}
 	endStorageSpan(currentSpan, nil)
+	if err := s.refreshReverseIndexAfterCommit(
+		ctx,
+		tenantID,
+		before,
+		g,
+		report.AffectedEdgeIDs,
+		version,
+	); err != nil {
+		if err := s.rebuildReverseIndex(
+			ctx,
+			tenantID,
+			g,
+			version,
+		); err != nil {
+			return fmt.Errorf("refresh reverse index: %w", err)
+		}
+	}
 	return nil
 }
 

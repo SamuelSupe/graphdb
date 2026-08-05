@@ -34,10 +34,14 @@ The following top-level `code` values are stable:
 | `manifest_cas_conflict` | 409 | yes | Manifest CAS publish failed; retry may succeed. |
 | `object_write_conflict` | 409 | yes | Object conditional write conflict. |
 | `object_store_unavailable` | 503 | yes | Object store is unavailable or timing out. |
+| `ingest_wal_unavailable` | 503 | yes | The local ingest WAL writer was fenced after fatal I/O; preserve the WAL, repair the underlying storage, and restart before retrying. Durable accepted records remain recoverable and no new LSN is assigned while fenced. |
 | `task_conflict` | 409 | no | Task state does not allow the requested operation. |
 | `repair_required` | 409 | no | Operation requires repair before it can proceed. |
 | `version_conflict` | 409 | no | Expected version precondition failed. |
 | `idempotency_conflict` | 409 | no | Idempotency key belongs to a different request. |
+| `idempotency_in_progress` | 409 | yes | Another writer is still processing the same idempotency key. |
+| `write_conflict` | 409 | yes | The tenant head changed until the optimistic retry budget was exhausted. |
+| `coordinator_unavailable` | 503 | yes | The configured external write coordinator is unavailable. |
 | `commit_tail_too_long` | 429 | yes | Commit tail is above the write threshold. |
 | `index_rebuild_running` | 429 | yes | Index rebuild is running for this tenant. |
 | `maintenance_task_running` | 429 | yes | Maintenance work is blocking ordinary writes. |

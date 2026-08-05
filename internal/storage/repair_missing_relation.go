@@ -257,6 +257,7 @@ func (s *TenantStore) repairMissingRelationTypeEdges(ctx context.Context, tenant
 		s.deleteWriteCache(tenantID)
 		return Manifest{}, len(dropped), err
 	}
+	s.deleteWriteCache(tenantID)
 	s.setWriteCache(tenantID, loadedGraph{
 		Graph:      loaded.Graph,
 		Manifest:   manifest,

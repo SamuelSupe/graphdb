@@ -33,6 +33,7 @@ func TestMetricsEndpointRecordsHTTPQueryAndSuppressedConflicts(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("source policy: %v", err)
 	}
+	obs.Metrics.RecordCoordinatorCleanup("ok", 3, 0)
 	handler := (&Server{Store: store, Mode: "all", Observability: obs, ReadAdmission: NewQueryAdmission(1, 1, 0)}).Handler()
 	if rr := serveJSON(handler, http.MethodPost, "/v1/commits", "tenant-a", CommitRequest{Mutations: graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host", Source: "manual", Fields: graph.Fields{"region": "manual"}}},
@@ -74,6 +75,9 @@ func TestMetricsEndpointRecordsHTTPQueryAndSuppressedConflicts(t *testing.T) {
 		`graphdb_reader_not_fresh_total{tenant="tenant-a",reason="manifest_behind"} 1`,
 		`graphdb_reader_visible_version{tenant="tenant-a"} 1`,
 		`graphdb_reader_catchup_total{tenant="tenant-a",status="ok"} 1`,
+		`graphdb_coordinator_status{backend="local",metric="available"} 1`,
+		`graphdb_coordinator_cleanup_deleted_total{table="commit_idempotency"} 3`,
+		`graphdb_coordinator_cleanup_runs_total{status="ok"} 1`,
 		`graphdb_http_requests_total{method="POST",route="POST /v1/query",status="200"} 1`,
 		`graphdb_write_requests_total{tenant="tenant-a",operation="commit",status="ok"} 2`,
 		`graphdb_write_mutations_total{tenant="tenant-a",operation="commit"} 2`,
@@ -117,6 +121,33 @@ func TestWriteMetricsRecordCommitError(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("metrics missing %q in:\n%s", want, body)
 		}
+	}
+}
+
+func TestIngestLogicalNoopReportsReasonAndMetric(t *testing.T) {
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	obs := observability.New(io.Discard, 0)
+	handler := (&Server{Store: store, Mode: "all", Observability: obs}).Handler()
+	request := storage.IngestRequest{
+		Source:      "agent",
+		CollectorID: "collector-a",
+		BatchID:     "batch-1",
+		Items: []storage.IngestItem{{
+			ExternalID: "host-1",
+			Entity:     &graph.Entity{ID: "host:1", Kind: "host", Fields: graph.Fields{"hostname": "app-01"}},
+		}},
+	}
+	if rr := serveJSON(handler, http.MethodPost, "/v1/ingest/batches", "tenant-a", request); rr.Code != http.StatusOK {
+		t.Fatalf("first ingest = %d body=%s", rr.Code, rr.Body.String())
+	}
+	request.BatchID = "batch-2"
+	rr := serveJSON(handler, http.MethodPost, "/v1/ingest/batches", "tenant-a", request)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"skip_reason":"logical_noop"`) {
+		t.Fatalf("logical no-op ingest = %d body=%s", rr.Code, rr.Body.String())
+	}
+	metrics := string(obs.Metrics.SnapshotPrometheus())
+	if !strings.Contains(metrics, `graphdb_ingest_skipped_total{tenant="tenant-a",source="agent",reason="logical_noop"} 1`) {
+		t.Fatalf("logical no-op metric missing:\n%s", metrics)
 	}
 }
 

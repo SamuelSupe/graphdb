@@ -23,6 +23,9 @@ func ValidateTenantID(tenantID string) error {
 }
 
 func (s *TenantStore) getManifest(ctx context.Context, tenantID string) (Manifest, ObjectMeta, error) {
+	if s.coordinated() {
+		return s.getCoordinatedManifest(ctx, tenantID)
+	}
 	var manifest Manifest
 	key := s.manifestKey(tenantID)
 	data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
@@ -51,6 +54,11 @@ func (s *TenantStore) putManifest(ctx context.Context, tenantID string, manifest
 }
 
 func (s *TenantStore) putManifestMeta(ctx context.Context, tenantID string, manifest Manifest, meta ObjectMeta) (ObjectMeta, error) {
+	if s.coordinated() {
+		return s.putCoordinatedManifest(
+			ctx, tenantID, manifest, meta, nil, nil,
+		)
+	}
 	next, _, err := s.putManifestMetaWithAttempt(ctx, tenantID, manifest, meta)
 	return next, err
 }
@@ -109,14 +117,15 @@ func (s *TenantStore) putManifestMetaUncheckedWithAttempt(ctx context.Context, t
 }
 
 func (s *TenantStore) publishWriterFence(ctx context.Context, tenantID string, lease WriterLease) error {
+	if s.coordinated() {
+		return nil
+	}
 	if lease.FenceToken == "" || lease.FenceEpoch <= 0 {
 		return fmt.Errorf("writer fence token is required")
 	}
 	key := s.manifestKey(tenantID)
 	for attempt := 0; attempt < s.retryCount(); attempt++ {
-		if cache := FindWriterObjectCache(s.Objects); cache != nil {
-			cache.ClearPrefix(key)
-		}
+		s.clearWriterObjectKey(key)
 		manifest, meta, err := s.getManifest(ctx, tenantID)
 		if err != nil {
 			return err
@@ -240,6 +249,22 @@ func (s *TenantStore) tenantConfigKey(tenantID string) string {
 	return path.Join(s.Prefix, "tenants", tenantID, "config", "tenant-config.parquet")
 }
 
+func (s *TenantStore) relationSchemaCatalogKey(tenantID string) string {
+	return path.Join(s.Prefix, "tenants", tenantID, "extensions", "v1.1", "relation-schemas.json")
+}
+
+func (s *TenantStore) reverseIndexCatalogKey(tenantID string) string {
+	return path.Join(s.Prefix, "tenants", tenantID, "extensions", "v1.1", "reverse-index", "catalog.json")
+}
+
+func (s *TenantStore) reverseIndexPrefix(tenantID string) string {
+	return path.Join(s.Prefix, "tenants", tenantID, "extensions", "v1.1", "reverse-index") + "/"
+}
+
+func (s *TenantStore) reverseEdgeShardVersionKey(tenantID string, version int64, relationType string, shard string) string {
+	return path.Join(s.Prefix, "tenants", tenantID, "extensions", "v1.1", "reverse-index", "v"+strconv.FormatInt(version, 10), objectSegment(relationType), objectSegment(shard)+".parquet")
+}
+
 func (s *TenantStore) ingestBatchKey(tenantID string, source string, collectorID string, batchID string) string {
 	return path.Join(s.Prefix, "tenants", tenantID, "ingest", objectSegment(source), "batches", objectSegment(collectorID), objectSegment(batchID)+".parquet")
 }
@@ -262,6 +287,28 @@ func (s *TenantStore) legacyIngestIdempotencyKey(tenantID string, source string,
 
 func (s *TenantStore) collectorStatusKey(tenantID string, source string, collectorID string) string {
 	return path.Join(s.Prefix, "tenants", tenantID, "ingest", objectSegment(source), "collectors", objectSegment(collectorID)+".parquet")
+}
+
+func (s *TenantStore) ingestMetadataManifestKey(tenantID string) string {
+	return path.Join(s.Prefix, "tenants", tenantID, "ingest", "metadata", "manifest.parquet")
+}
+
+func (s *TenantStore) ingestMetadataSegmentKey(tenantID string, firstLSN uint64, lastLSN uint64, contentHash string) string {
+	hash := contentHash
+	if len(hash) > 16 {
+		hash = hash[:16]
+	}
+	name := fmt.Sprintf("%020d-%020d-%s.parquet", firstLSN, lastLSN, hash)
+	return path.Join(s.Prefix, "tenants", tenantID, "ingest", "metadata", "segments", name)
+}
+
+func (s *TenantStore) ingestMetadataIndexKey(tenantID string, level int, firstLSN uint64, lastLSN uint64, contentHash string) string {
+	hash := contentHash
+	if len(hash) > 16 {
+		hash = hash[:16]
+	}
+	name := fmt.Sprintf("%020d-%020d-%s.parquet", firstLSN, lastLSN, hash)
+	return path.Join(s.Prefix, "tenants", tenantID, "ingest", "metadata", "index", fmt.Sprintf("l%d", level), name)
 }
 
 func (s *TenantStore) deadLetterPrefix(tenantID string, source string) string {

@@ -2,15 +2,19 @@
 
 [English](write-ingest.md)
 
-GraphDB 有三条写入路径：
+GGraphDB 有四条写入路径：
 
 - `POST /v1/commits`：直接原子图变更。
-- `POST /v1/async_commits`：先按租户暂存于进程内存，达到阈值后合并为一次
-  commit。
+- `POST /v1/async_commits`：先按租户暂存于内存，达到阈值后合并持久化。
 - `POST /v1/ingest/batches`：面向采集器的批量写入，支持 source、cursor、
   幂等、部分失败、死信和采集器状态。
+- `POST /v1/imports`：基于 ingest batch 的异步 CSV/JSONL 批量导入，支持
+  task checkpoint 和恢复。
 
-三者都需要 `X-Tenant-ID`；在 reader 模式都返回 `405`。
+四者都需要 `X-Tenant-ID`；在 reader 模式都返回 `405`。
+
+这些都是通用图数据写入接口。下面的请求和文件示例在需要具体说明采集与
+身份合并时使用 CMDB 风格数据；其他领域可以不使用 CI type 和 source governance。
 
 ## 直接提交
 
@@ -21,10 +25,9 @@ GraphDB 有三条写入路径：
   "expected_version": 0,
   "idempotency_key": "cmdb-sync-001",
   "mutations": {
-    "upsert_ci_types": [],
+    "upsert_entity_types": [],
     "upsert_relation_types": [],
     "upsert_entities": [],
-    "conditional_entities": [],
     "upsert_edges": [],
     "delete_entities": [],
     "delete_entity_requests": [],
@@ -33,6 +36,10 @@ GraphDB 有三条写入路径：
   }
 }
 ```
+
+`upsert_entity_types`、`delete_entity_types` 是领域中立的 1.1 名称；1.0 的
+`upsert_ci_types`、`delete_ci_types` 仍然可用，并操作相同持久化结构。同一
+mutation 不要同时发送两种名称。
 
 `expected_version` 可选；设置后只有租户 manifest 仍处于该版本时才接受
 提交。`idempotency_key` 可选但建议使用。相同 key 和相同 payload 会返回
@@ -47,95 +54,39 @@ curl -sS -X POST "$WRITER/v1/commits" \
   -d @examples/commit-cmdb.json
 ```
 
-## 异步 Commit
+可选查询参数 `write_queue_timeout_ms` 和 `write_execution_timeout_ms` 可以
+仅为当前直接提交覆盖服务端默认超时。
 
-`POST /v1/async_commits` 接收与直接 commit 相同的 `mutations` 对象。服务把
-请求复制到该租户的进程内缓存后立即返回 `202`，不会等待对象存储：
+## 异步提交缓存
+
+`POST /v1/async_commits` 接收相同的 `mutations` 对象，将请求复制到租户级
+内存缓存并立即返回 `202`。达到延迟、请求数、mutation 数或字节数阈值后，
+后台会把缓存请求合并为一次提交。由于数据暂存在进程内存，进程异常退出时
+尚未 flush 的请求可能丢失。
 
 ```sh
 curl -sS -X POST "$WRITER/v1/async_commits" \
   -H 'X-Tenant-ID: demo' \
   -H 'Content-Type: application/json' \
-  -d '{"mutations":{"upsert_entities":[{"id":"host:1","kind":"host"}]}}'
+  -d '{"mutations":{"upsert_entities":[{"id":"host:a","kind":"host"}]}}'
 ```
 
-响应中的 `buffered_requests`、`buffered_mutations` 和 `buffered_bytes`
-表示当前缓存或正在冲刷的数量。`flush_triggered=true` 只表示该请求触发了
-后台冲刷，不表示已经持久化完成。
-
-仅在需要主动丢弃请求时设置 `GRAPHDB_ASYNC_COMMIT_NOOP=true`。该模式会跳过
-实例模式和租户检查、请求体解析、校验、写入准入指标以及内存缓存，直接返回
-`202`、`accepted=true` 和 `noop=true`，请求数据不会持久化。
-
-租户生命周期准入由
-`GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK=cached` 控制：
-
-- `cached` 为默认值。有效期内的内存缓存为 `disabled` 或 `deleted` 时立即拒绝；
-  缓存未命中或已经过期时不访问对象存储，直接接收请求，flush 的权威提交会在写入前再次检查。
-- `intake` 在每次返回 `202` 前执行权威生命周期检查，保留即时 `403`、`410`
-  响应，但可能引入对象存储和缓存锁等待。
-- `flush` 在接收阶段完全跳过生命周期检查。禁用或删除租户可能先收到 `202`，
-  随后由 flush 拒绝并在达到重试上限后丢弃批次。
-
-三种模式都不会移除存储提交路径中的权威可写检查。
-
-缓存按租户隔离。达到以下任一阈值时，GraphDB 会合并缓存请求中的 mutation
-数组，作为一个原子 commit 持久化，只产生一个 version：
-
-- `GRAPHDB_ASYNC_COMMIT_MAX_DELAY=5s`
-- `GRAPHDB_ASYNC_COMMIT_MAX_REQUESTS=100`
-- `GRAPHDB_ASYNC_COMMIT_MAX_MUTATIONS=1000`
-- `GRAPHDB_ASYNC_COMMIT_MAX_BYTES=64MiB`
-
-GraphDB 默认会在接收异步请求前校验关系类型引用。纯实体请求会跳过该校验；
-涉及边或关系类型的请求只加载关系 schema，并复用有界的内存目录缓存。设置
-`GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=false` 可关闭这项准入校验。后台
-flush 的权威提交仍会执行完整校验，因此无效关系可能先收到 `202`，随后在
-后台 flush 时失败；使用该配置时应监控 `async_commit_flush_dropped`。
-
-所有租户共享 `GRAPHDB_ASYNC_COMMIT_TOTAL_MAX_BYTES=2GiB` 配置的近似硬
-上限；设置为 `0` 可关闭该全局限制。总量包含 pending batch、正在 flush 的
-in-flight batch，以及为同步 commit 合并而临时取出的 batch。接收新请求会
-导致超限时，GraphDB 会淘汰 `OldestAt` 最早的整个租户 pending batch，并
-产生 `async_commit_buffer_evicted` 审计事件。in-flight 和同步合并中的 batch
-不可淘汰；如果淘汰全部 pending batch 后仍无法容纳新请求，则以 `503` 拒绝
-新请求，且不会把它报告为已接收。
-
-后台写入失败时批次仍保留在内存中，并按
-`GRAPHDB_ASYNC_COMMIT_RETRY_DELAY=1s` 重试；初次尝试后最多重试
-`GRAPHDB_ASYNC_COMMIT_MAX_RETRIES=1` 次。将重试上限设置为 `0` 时，初次
-flush 失败后立即丢弃该批次。单次冲刷最长
-`GRAPHDB_ASYNC_COMMIT_FLUSH_TIMEOUT=2m`。丢弃批次会产生
-`async_commit_flush_dropped` 审计事件，并把 flush span 的 result 标记为
-`dropped`。优雅停机会尝试冲刷剩余批次；如果最终必须丢弃批次，则返回错误。
-
-默认情况下，较早到达但仍在缓存中的异步批次不会影响同步
-`/v1/commits`，两者分别持久化。设置
-`GRAPHDB_ASYNC_COMMIT_MERGE_ON_COMMIT=true` 后，同步 commit 会取出该租户
-仍处于 pending 状态的异步 mutation，把异步 mutation 放在同步 mutation
-之前，合并成一个 commit 和一个 version；同步响应返回的 version 同时覆盖
-两部分数据。
-
-该开关只合并尚未开始 flush 的数据；已经进入后台 flush 的批次仍是独立
-commit。合并后的同步提交失败时，取出的异步批次会恢复到租户缓存。同步请求
-发生幂等重放时，后来进入缓存的新异步批次也会恢复，不会被误认为已经写入。
-请求带有 `expected_version` 时，版本检查针对合并后的整个 commit。
-
-该接口刻意不提供每个请求的 version、expected-version 检查或幂等记录。
-`202` 只确认进入内存：进程崩溃或强制终止会丢失未落盘数据；无法通过校验的
-mutation 也可能让其合并批次持续等待重试。合并数据按单个 commit 固有的
-mutation 类别顺序执行，调用方不能依赖不同异步请求之间的 delete/upsert
-先后顺序。如果调用方需要持久化确认、准确 version、严格顺序或请求边界、
-乐观并发控制或幂等重试，应使用 `/v1/commits`。
+`GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK` 支持 `cached`（默认）、`intake` 和
+`flush`。设置 `GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=false` 可
+关闭准入阶段的关系引用校验，但 flush 时仍会执行权威提交校验。
+`GRAPHDB_ASYNC_COMMIT_NOOP=true` 会主动丢弃已接受请求，仅适合受控流量测试。
+该开关也会让 direct 和 WAL 模式的 `POST /v1/ingest/batches` 跳过租户检查、
+请求解码、校验、WAL 追加和持久化，直接返回 `200`、`skipped=true` 和
+`skip_reason=noop`。
 
 ## 实体
 
 实体字段：
 
 - `id`：稳定实体 ID。
-- `kind`：CI 类型，例如 `host`、`service`、`database`。
+- `kind`：由应用定义的实体类型；下方 CMDB 示例使用 `host`、`service`、`database`。
 - `fields`：无模式 JSON 对象。
-- `source`、`external_id`、`confidence`、`source_priority`：来源元数据。
+- `source`、`external_id`、`confidence`、`source_priority`：可选的来源元数据。
 - `identity_keys`：由 CI type 身份规则使用的可选身份信息。
 
 数组字段合并：
@@ -149,17 +100,21 @@ mutation 类别顺序执行，调用方不能依赖不同异步请求之间的 d
 {
   "id": "host:aws:i-001",
   "kind": "host",
+  "labels": ["asset", "production"],
   "source": "aws",
   "external_id": "i-001",
   "confidence": 0.9,
   "fields": {
     "hostname": "app-01",
     "region": "us-east-1",
-    "tags": ["prod"],
-    "labels!": ["owned"]
+    "tags!": ["prod"]
   }
 }
 ```
+
+`labels` 是 1.1 的顶层便捷字段。GGraphDB 会规范化标签并保存在兼容 1.0 的
+fields map 内，因此不改变持久化实体布局，也可以使用 `labels CONTAINS
+"production"` 查询。
 
 ## 关系类型和边
 
@@ -173,7 +128,7 @@ mutation 类别顺序执行，调用方不能依赖不同异步请求之间的 d
 - `impact_direction`：影响分析的传播方向。
 
 边以 `(type, from, to)` 作为规范身份。输入的 `edge.id` 作为来源别名
-保留；GraphDB 会将保存的边 ID 改写为稳定的规范 ID。
+保留；GGraphDB 会将保存的边 ID 改写为稳定的规范 ID。
 
 ```json
 {
@@ -190,6 +145,24 @@ mutation 类别顺序执行，调用方不能依赖不同异步请求之间的 d
 
 移动边端点时，应删除旧的 `(type, from, to)`，再创建新边。端点是身份，
 不是可变字段。
+
+关系属性 schema 与关系类型分开管理：
+
+```sh
+curl -sS -X PUT "$WRITER/v1/relation-schemas/cites" \
+  -H 'X-Tenant-ID: demo' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "strict": true,
+    "fields": {
+      "confidence": {"type": "number", "required": true},
+      "source": {"type": "string", "default": "unknown"}
+    }
+  }'
+```
+
+被引用的关系类型必须已存在。默认值和校验同时作用于 direct commit、ingest
+batch 和文件导入批次；删除关系类型前先删除对应属性 schema。
 
 ## Source Policy
 
@@ -238,55 +211,6 @@ curl -sS -X PUT "$WRITER/v1/source-policy" \
 - 低优先级写入被 suppressed，不会失败。
 
 suppressed conflict 会出现在 commit 和 ingest 响应中，不会进入死信。
-
-## 实体条件 Mutation
-
-`conditional_entities` 在租户写锁内读取当前实体、判断条件，并原子执行字段
-patch 或强制删除。实体不存在、`kind` 不匹配或条件为 false 都是成功 no-op；
-如果整个 commit 没有产生其他变化，响应中 `skipped=true`，version 不递增。
-
-支持 `and/or/not/eq/neq/in/gt/gte/lt/lte/exists`。字段既可以写
-`last_report_at`，也可以写 `fields.last_report_at`。patch 的
-`set_fields` 是精确赋值，不会像普通 upsert 一样抑制空值；
-`unset_fields` 会真正删除字段。`delete=true` 与字段 patch 必须二选一，
-删除实体时会同时删除全部入边和出边。
-
-生命周期 touch 示例：只有上报时间前进时恢复 online，并清理离线时间。
-
-```json
-{
-  "mutations": {
-    "conditional_entities": [{
-      "id": "urn:service:default:api",
-      "kind": "service",
-      "condition": {
-        "op": "or",
-        "children": [
-          {"field": "last_report_at", "op": "exists", "value": false},
-          {"field": "last_report_at", "op": "lt", "value": 1785146400}
-        ]
-      },
-      "set_fields": {
-        "last_report_at": 1785146400,
-        "entity_status": "online"
-      },
-      "unset_fields": ["offline_at", "delete_at"],
-      "source": "kodo",
-      "source_priority": 100,
-      "confidence": 1
-    }]
-  }
-}
-```
-
-转离线可组合 `entity_status=online`、`lifecycle_managed=true` 和
-`last_report_at<=cutoff`；到期删除可设置 `delete=true`，并组合
-`entity_status=offline`、`lifecycle_protected=false` 和
-`delete_at<=now`。该 mutation 同时支持 `/v1/commits` 和
-`/v1/async_commits`。异步合批时普通实体 upsert 先执行，随后按
-`conditional_entities` 中的顺序执行字段 patch，最后再按数组顺序执行条件
-删除。因此同一批里即使删除请求先到，更新的上报 touch 仍可先恢复实体并使
-删除条件失效。
 
 ## 删除
 
@@ -346,18 +270,178 @@ patch 或强制删除。实体不存在、`kind` 不匹配或条件为 false 都
 - `delete_edge`
 - `relation_type`
 - `ci_type`
+- `entity_type`（`ci_type` 的 1.1 别名）
 
 响应字段：
 
 - `applied`：已纳入 commit 的 item；
 - `failed`：无效 item 或提交失败；
 - `suppressed`：低优先级字段/删除冲突；
-- `skipped`：幂等重放或 MD5 相同的图写入；
+- `skipped`：该批次未创建图数据 commit；
+- `skip_reason`：`logical_noop` 表示应用后的逻辑图未变化，
+  `idempotent_replay` 表示返回此前批次的幂等重放结果；
 - `cursor`：返回的采集器 cursor；
 - `failures`：item 级错误；
 - `conflicts`：被抑制冲突和提交失败原因。
 
-采集批次建议：
+### 本地 WAL 模式
+
+默认 `GRAPHDB_INGEST_MODE=direct` 保持原来的同步 `200/207` 行为。单 writer、
+`GRAPHDB_COORDINATION=local` 部署可以显式设置
+`GRAPHDB_INGEST_MODE=wal`。该模式会先把请求追加到进程级分段 WAL；不同租户
+可共享一次 group-fsync，而后台默认只使用一个 graph write worker，并保持
+同租户 FIFO 顺序。同一租户的一次 flush 保留每个请求的逻辑 commit 顺序，
+但把这些 commit 写入一个 Parquet commit segment，并只发布一次 manifest。
+
+同步耐久模式在 WAL fsync 后返回 `202 Accepted`、`Location` 和状态 URL：
+
+```json
+{
+  "batch_id": "aws-batch-001",
+  "state": "accepted",
+  "durability": "durable",
+  "accepted_at": "2026-07-30T00:00:00Z",
+  "estimated_flush_at": "2026-07-30T00:00:10Z",
+  "status_url": "/v1/ingest/batches/aws/collector-a/aws-batch-001"
+}
+```
+
+需要等待最终结果的兼容调用方可以发送 `Prefer: wait=committed`。查询状态：
+
+```sh
+curl -sS "$WRITER/v1/ingest/batches/aws/collector-a/aws-batch-001" \
+  -H 'X-Tenant-ID: demo'
+```
+
+主要配置：
+
+- `GRAPHDB_INGEST_WAL_DIR=${GRAPHDB_DATA_DIR}/wal/ingest`
+- `GRAPHDB_INGEST_WAL_DURABILITY=sync|os`（默认 `sync`）
+- `GRAPHDB_INGEST_WAL_BUFFER_BYTES=4MiB`
+- `GRAPHDB_INGEST_WAL_FSYNC_INTERVAL=5ms`
+- `GRAPHDB_INGEST_WAL_MAX_BYTES=10GiB`
+- `GRAPHDB_INGEST_QUEUE_MEMORY_MAX_BYTES=256MiB`
+- `GRAPHDB_INGEST_FLUSH_INTERVAL=10s`
+- `GRAPHDB_INGEST_FLUSH_MAX_REQUESTS=256`
+- `GRAPHDB_INGEST_FLUSH_MAX_BYTES=8MiB`
+- `GRAPHDB_INGEST_FLUSH_WORKERS=1`
+- `GRAPHDB_INGEST_SHUTDOWN_TIMEOUT=30s`
+
+#### metadata segment 模式（1.1.3+）
+
+1.1.3 在本地 WAL 模式上增加显式启用的 metadata 攒批：
+
+```ini
+GRAPHDB_INGEST_MODE=wal
+GRAPHDB_COORDINATION=local
+GRAPHDB_INGEST_METADATA_MODE=segment
+GRAPHDB_INGEST_METADATA_FLUSH_INTERVAL=30s
+GRAPHDB_INGEST_METADATA_MAX_REQUESTS=256
+GRAPHDB_INGEST_METADATA_MAX_BYTES=8MiB
+GRAPHDB_INGEST_METADATA_FLUSH_WORKERS=4
+```
+
+默认仍为 `GRAPHDB_INGEST_METADATA_MODE=legacy`。segment 模式把同一租户跨
+graph flush 的完整请求、结果、摘要和本窗口最终 collector status 写入一个
+内容寻址 Parquet segment，再用一次独立 ingest manifest CAS 发布。batch 和
+idempotency identity 可以同时指向 segment 内同一条记录；正常 256 请求窗口
+不再创建逐请求 batch/idempotency 对象或 collector status 对象。
+
+manifest 直接保存最近 32 个 segment 引用，更早的引用进入分层索引目录；
+每层最多 8 个目录对象。目录合并只重写引用和 Bloom，不重写或删除历史 payload
+segment。点查顺序为活跃 WAL、新 segment/index、旧 batch/idempotency 对象。
+旧历史不迁移也不删除，首次新格式 collector 状态会从旧状态或旧 batch 记录
+初始化累计值。
+
+graph manifest 发布后请求进入 `published`；metadata manifest 发布后才进入
+`committed` 并允许 WAL 回收。`Prefer: wait=committed` 会立即 flush 当前租户
+metadata 窗口，普通 `202` 允许等待阈值或 30 秒窗口。segment PUT、manifest
+CAS 和 `FINALIZED` 之间崩溃时，WAL 中持久化的 metadata flush ID、LSN 范围
+和内容哈希保证恢复不会重复 graph version、collector totals 或结果。
+
+升级必须分两步：
+
+1. 所有 reader 和 writer 先升级到 1.1.3，继续使用 `legacy`；
+2. 再停止写入、确认没有 1.1.2 writer 后显式切换到 `segment`。
+
+租户一旦存在 segment manifest，1.1.3 legacy writer 会拒绝继续旧格式写入。
+此后不能直接回退到 1.1.2 writer；回退前必须停止写入并用 1.1.3
+legacy-compatible 工具导出或转换。direct 模式、graph commit 格式、逻辑
+version、FIFO、租户隔离和 deadletter 对象布局不变。
+
+WAL 在 HTTP 监听前完成恢复并持有目录进程锁。损坏的中间记录会阻止启动；
+只有最后一个 segment 的不完整尾记录会被截断。已经 durable accepted 的
+请求即使客户端断开也会继续写入；manifest 已发布但 ingest metadata 尚未
+完成的请求会用 WAL 中已 fsync 的 PREPARED 提交计划恢复，不会重复增加
+graph version。首次遇到历史 loose commit 尾部时会将其并入 segment；该租户
+随后不再承担这次迁移成本。
+
+#### 1.1.4 稀疏多租户运行保障
+
+metadata flush worker 与 graph write worker 独立，默认值为 `4`。数百个以
+稀疏写入为主的租户可根据对象存储 p95 延迟和 metadata deadline-overshoot 指标
+继续调优。同一租户始终最多只有一个进行中的 metadata flush，metadata segment
+也绝不跨租户混装；提高 worker 数只改善公平性，不改变顺序或隔离语义。
+
+每个 writer 在进程内维护有界 LRU，缓存 ingest metadata manifest、目录和
+不可变 segment：最多 1,024 个对象、64 MiB 编码后数据。manifest 条目 TTL 为
+1 秒，不可变 index 和 segment 条目 TTL 为 15 分钟。同一个对象的并发冷读会合并
+为一次对象存储请求；热查不会再发起 GET。该缓存可随进程丢弃并在重启后重建；
+成功的 metadata manifest CAS 会替换本地 manifest 条目，它不是跨 writer 的
+一致性机制。
+
+WAL prune 推进到已知安全位置时，writer 会在
+`GRAPHDB_INGEST_WAL_DIR` 原子写入 `checkpoint.json`。启动时优先从有效
+checkpoint 恢复，只扫描活跃尾部；缺失、截断或无效 checkpoint 会回退为完整
+WAL 扫描，WAL 本身损坏仍会阻止启动。不要手工修改 checkpoint，也不要脱离
+对应 WAL 目录单独复制或恢复它；它只是恢复加速记录，不能替代 WAL 或对象存储
+备份。
+
+使用 `graphdb_ingest_metadata_deadline_overshoot_seconds`、
+`graphdb_ingest_metadata_cache_total` 和
+`graphdb_ingest_wal_checkpoint_{total,scanned_bytes,duration_seconds}` 分别观察
+worker 饱和、点查压力和恢复成本。JSON 日志新增
+`ingest_wal_checkpoint_written`、`ingest_wal_checkpoint_recovery`；相应结果为
+`used`、`miss`、`fallback`、`written` 或 `error`。
+
+`/metrics` 提供 `graphdb_ingest_wal_*`、`graphdb_ingest_queue_*`、
+`graphdb_ingest_flush_*` 和 `graphdb_ingest_metadata_*` 指标，包括
+append/fsync、WAL 内存与磁盘占用、
+written/durable LSN、待处理请求与最老等待时间、状态缓存命中/淘汰、flush
+延迟与请求/commit/segment/manifest 数、metadata 物理 PUT/字节、manifest
+冲突、Bloom 候选、metadata cache 结果、checkpoint 扫描成本、恢复重放字节，
+以及 recovery 结果。这些指标只有
+固定状态类标签，不包含 tenant、source、collector 或 batch 等高基数标签。
+
+进程日志会输出 `ingest_wal_recovery`、`ingest_wal_accepted`、
+`ingest_flush_started`、`ingest_flush_completed`、
+`ingest_metadata_flush_started`、`ingest_metadata_segment_completed`、
+`ingest_metadata_manifest_published`、WAL rotate/prune/fsync
+失败和 shutdown 等 JSON 事件；租户、batch、LSN、flush ID、耗时和错误原因
+留在日志中。设置 `GRAPHDB_OTLP_ENDPOINT` 后，accept、WAL append/group
+write、flush、batch apply、publish、metadata encode/PUT、manifest CAS 和
+Bloom/index lookup 会通过 OTLP/HTTP
+导出。异步 group write 和 flush 使用 OTel links 关联原请求 span；accepted
+记录还会保存 trace context，因此进程恢复后仍可关联原始写入请求。
+
+#### 1.1.5 WAL 故障处理
+
+瞬态对象存储或 metadata flush 错误会进入重试。重试尚未完成时，readiness
+保持不可用；重试成功后 writer 清除 last error，无需重启即可恢复就绪。这不会
+改变 durable `202` 的契约。
+
+本地 WAL 的 append、短写、rotate 或 fsync 发生致命错误时，writer 会被 fence。
+新的 ingest append 返回 `503` 和稳定错误码 `ingest_wal_unavailable`
+（`retryable=true`），不会分配新的 LSN；已经 durable accepted 的记录仍以 WAL
+作为恢复事实来源。请保留 WAL 目录，先修复或替换故障存储，确认原因后再重启。
+被 fence 的 writer 不得继续向可能损坏的尾部追加。
+
+v1.1.5 发行门禁使用真实二进制、`GRAPHDB_INGEST_MODE=wal`、
+`GRAPHDB_COORDINATION=local` 和显式 `GRAPHDB_INGEST_METADATA_MODE=segment`
+验证上述行为。提交绑定的证据覆盖 durable accepted 批次跨进程重启和对象存储
+中断；direct ingest 与 `legacy` metadata 仍是默认值。
+
+CMDB 采集场景的批次建议：
 
 - 从每批 200 个逻辑 CMDB 组开始，对象存储和 writer 超时稳定后再接近 500；
 - 优先扩大批次，而不是并发大量小批次；每批都有固定的 commit、manifest、
@@ -382,9 +466,54 @@ curl -sS "$WRITER/v1/ingest/deadletters/aws" -H 'X-Tenant-ID: demo'
 curl -sS -X POST "$WRITER/v1/ingest/deadletters/aws/replay?limit=10" -H 'X-Tenant-ID: demo'
 ```
 
+## CSV 与 JSONL 导入
+
+JSONL 的每个非空行都是一个已有的 ingestion item：
+
+```jsonl
+{"external_id":"doc-1","entity":{"id":"document:1","kind":"document","labels":["article"],"fields":{"title":"Graph Storage"}}}
+{"external_id":"cite-1","edge":{"type":"cites","from":"document:1","to":"document:2","fields":{"confidence":0.95}}}
+```
+
+```sh
+curl -sS -X POST \
+  "$WRITER/v1/imports?source=knowledge-base&collector_id=files&batch_size=500&on_error=continue" \
+  -H 'X-Tenant-ID: demo' \
+  -H 'Content-Type: application/x-ndjson' \
+  --data-binary @graph.jsonl
+```
+
+CSV 必须包含 `record_type`。entity/node 和 edge/relationship 行使用下方保留
+列，其他非空列会成为带类型的属性；`labels` 支持 JSON 字符串数组或 `|`
+分隔文本。
+
+```csv
+record_type,id,entity_type,labels,relation_type,from,to,title,confidence
+entity,document:1,document,article|published,,,,Graph Storage,
+edge,,,,cites,document:1,document:2,,0.95
+```
+
+```sh
+curl -sS -X POST "$WRITER/v1/imports?format=csv&on_error=abort" \
+  -H 'X-Tenant-ID: demo' \
+  -H 'Content-Type: text/csv' \
+  --data-binary @graph.csv
+```
+
+CSV `record_type` 支持 `entity`/`node`、`edge`/`relationship`、
+`delete_entity`/`delete_node`、`delete_edge`/`delete_relationship`、
+`entity_type`、`relation_type`。类型定义行把 JSON 放在 `payload` 或
+`definition` 列。
+
+接口返回 `202`、普通 `bulk_import` task 和 `Location` header。轮询
+`/v1/tasks/{id}` 获取 checkpoint、进度、问题样本和最终计数。`format` 可由
+JSONL/CSV Content-Type 推断；`batch_size` 默认 500、最大 5000；`on_error`
+为 `abort` 或 `continue`。当前上传上限是 32 MiB，每个租户同时只运行一个
+bulk import。
+
 ## MD5 Skip
 
-commit 和 ingest 作用于当前图。如果结果 MD5 与当前已存图相同，GraphDB
+commit 和 ingest 作用于当前图。如果结果 MD5 与当前已存图相同，GGraphDB
 会跳过新 commit 并返回 `skipped=true`，避免重复采集导致 commit tail
 增长。
 
@@ -401,7 +530,7 @@ commit 和 ingest 作用于当前图。如果结果 MD5 与当前已存图相同
     {
       "code": "commit_tail_too_long",
       "current": 301,
-      "threshold": 300,
+      "threshold": 1500,
       "message": "compact required"
     }
   ]

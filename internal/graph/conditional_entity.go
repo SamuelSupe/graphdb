@@ -380,7 +380,7 @@ func (g *Graph) applyConditionalEntityMutation(
 	if err := g.validateUniqueEntity(next); err != nil {
 		return err
 	}
-	if err := g.validateIdentityAvailable(next); err != nil {
+	if err := g.validateIdentityIndexAvailable(next); err != nil {
 		return err
 	}
 	g.removeEntityFromIndexes(entityID, current)

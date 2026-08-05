@@ -14,6 +14,7 @@ variables:
 
 stages:
   - build-dep
+  - test
   - build
   - deploy
 
@@ -42,6 +43,90 @@ build-engine:
   tags:
     - cloudcare-multiarch
 
+verify-release:
+  stage: test
+  when: manual
+  allow_failure: false
+  variables:
+    GIT_DEPTH: "0"
+  only:
+    - /^release(\/|-)?.*$/
+    - /\d+\.\d+\.\d+-\w+-\d+-prod/
+    - /\d+\.\d+\.\d+-\w+-\d+-uos-prod/
+    - /\d+\.\d+\.\d+\.\d+-\w+-prev/
+  script:
+    - docker run --rm -e RELEASE_GATE_VERIFY_ONLY=1 -v "$(pwd):$WORKDIR_IMAGE" -w "$WORKDIR_IMAGE" "$DEP_IMAGE" scripts/release_gate.sh
+    - docker run --rm -v "$(pwd):$WORKDIR_IMAGE" -w "$WORKDIR_IMAGE" python:3.12-alpine python3 -m unittest discover -s sdk/python/tests -p 'test_*.py'
+  tags:
+    - cloudcare-multiarch
+
+verify-coordination-release:
+  stage: test
+  when: manual
+  allow_failure: false
+  only:
+    - /^release(\/|-)?.*$/
+    - /\d+\.\d+\.\d+-\w+-\d+-prod/
+    - /\d+\.\d+\.\d+-\w+-\d+-uos-prod/
+    - /\d+\.\d+\.\d+\.\d+-\w+-prev/
+  script:
+    - mkdir -p .ci-bin
+    - docker run --rm -v "$(pwd):$WORKDIR_IMAGE" -w "$WORKDIR_IMAGE" "$DEP_IMAGE" go test -mod=readonly -c -o .ci-bin/graphdb-storage.test ./internal/storage
+    - GRAPHDB_STORAGE_TEST_BIN="$(pwd)/.ci-bin/graphdb-storage.test" scripts/postgres_cas_gate.sh integration
+  after_script:
+    - rm -f .ci-bin/graphdb-storage.test
+  tags:
+    - cloudcare-multiarch
+
+verify-cas-soak-release:
+  stage: test
+  when: manual
+  allow_failure: false
+  timeout: 50m
+  variables:
+    GIT_DEPTH: "0"
+  only:
+    - /^release(\/|-)?.*$/
+    - /\d+\.\d+\.\d+-\w+-\d+-prod/
+    - /\d+\.\d+\.\d+-\w+-\d+-uos-prod/
+    - /\d+\.\d+\.\d+\.\d+-\w+-prev/
+  script:
+    - mkdir -p .ci-bin
+    - docker run --rm -v "$(pwd):$WORKDIR_IMAGE" -w "$WORKDIR_IMAGE" "$DEP_IMAGE" go test -mod=readonly -c -o .ci-bin/graphdb-storage.test ./internal/storage
+    - GRAPHDB_COMPAT_BUILD_IMAGE="$DEP_IMAGE" GRAPHDB_TEST_BUILD_COMMIT="$CI_COMMIT_SHA" GRAPHDB_TEST_CAS_STRESS_REPORT="$(pwd)/.ci-artifacts/cas-stress.json" GRAPHDB_STORAGE_TEST_BIN="$(pwd)/.ci-bin/graphdb-storage.test" scripts/postgres_cas_gate.sh soak
+  artifacts:
+    when: always
+    paths:
+      - .ci-artifacts/cas-stress.json
+  after_script:
+    - rm -f .ci-bin/graphdb-storage.test
+  tags:
+    - cloudcare-multiarch
+
+verify-rollback-release:
+  stage: test
+  when: manual
+  allow_failure: false
+  variables:
+    GIT_DEPTH: "0"
+  only:
+    - /^release(\/|-)?.*$/
+    - /\d+\.\d+\.\d+-\w+-\d+-prod/
+    - /\d+\.\d+\.\d+-\w+-\d+-uos-prod/
+    - /\d+\.\d+\.\d+\.\d+-\w+-prev/
+  script:
+    - mkdir -p .ci-bin .ci-artifacts
+    - docker run --rm -v "$(pwd):$WORKDIR_IMAGE" -w "$WORKDIR_IMAGE" "$DEP_IMAGE" go test -mod=readonly -c -o .ci-bin/graphdb-storage.test ./internal/storage
+    - GRAPHDB_TEST_BUILD_COMMIT="$CI_COMMIT_SHA" GRAPHDB_TEST_ROLLBACK_REPORT="$(pwd)/.ci-artifacts/rollback-drill.json" GRAPHDB_STORAGE_TEST_BIN="$(pwd)/.ci-bin/graphdb-storage.test" scripts/postgres_cas_gate.sh rollback
+  artifacts:
+    when: always
+    paths:
+      - .ci-artifacts/rollback-drill.json
+  after_script:
+    - rm -f .ci-bin/graphdb-storage.test
+  tags:
+    - cloudcare-multiarch
+
 build-testing:
   stage: build
   resource_group: production
@@ -63,6 +148,7 @@ build-testing:
 
 build-release:
   stage: build
+  needs: []
   resource_group: production
   only:
     - /^release(\/|-)?.*$/
@@ -95,46 +181,127 @@ deployProd:
 
 buildRTM:
   stage: build
+  needs:
+    - job: verify-release
+      artifacts: false
+    - job: verify-coordination-release
+      artifacts: false
+    - job: verify-cas-soak-release
+      artifacts: true
+    - job: verify-rollback-release
+      artifacts: true
   resource_group: graphdb-production
   only:
     - /\d+\.\d+\.\d+-\w+-\d+-prod/
   script:
+    - |
+      set -e
+      grep -F '"schema_version": 2' .ci-artifacts/cas-stress.json
+      grep -F '"success": true' .ci-artifacts/cas-stress.json
+      grep -F "\"commit\": \"$CI_COMMIT_SHA\"" .ci-artifacts/cas-stress.json
+      grep -F '"legacy_v1_binary_validated": true' .ci-artifacts/cas-stress.json
+      grep -F '"schema_version": 1' .ci-artifacts/rollback-drill.json
+      grep -F '"success": true' .ci-artifacts/rollback-drill.json
+      grep -F "\"commit\": \"$CI_COMMIT_SHA\"" .ci-artifacts/rollback-drill.json
+      grep -F '"outbox_backlog": 0' .ci-artifacts/rollback-drill.json
+      grep -F '"legacy_mirror_lag": 0' .ci-artifacts/rollback-drill.json
+      grep -F '"marker_removed": true' .ci-artifacts/rollback-drill.json
+      grep -F '"postgres_writer_fenced": true' .ci-artifacts/rollback-drill.json
+      grep -F '"local_writer_succeeded": true' .ci-artifacts/rollback-drill.json
     - V=(${CI_COMMIT_REF_NAME//[\.-]/ })
     - VDIR=${V[0]}.${V[1]}.${V[2]}
     - REPO=dataflux/$VDIR
     - TAG=${PROJECT}-${V[3]}-${V[4]}
     - docker run --rm -v "$(pwd):$WORKDIR_IMAGE" -w "$WORKDIR_IMAGE" "$DEP_IMAGE" make build
     - make pub_pubrepo_image REPO="$REPO:$TAG" RUNTIME_BASE_IMAGE="$RUNTIME_BASE_IMAGE"
+  artifacts:
+    paths:
+      - .ci-artifacts/cas-stress.json
+      - .ci-artifacts/rollback-drill.json
   tags:
     - cloudcare-multiarch
 
 buildUOSRTM:
   stage: build
+  needs:
+    - job: verify-release
+      artifacts: false
+    - job: verify-coordination-release
+      artifacts: false
+    - job: verify-cas-soak-release
+      artifacts: true
+    - job: verify-rollback-release
+      artifacts: true
   resource_group: graphdb-production
   only:
     - /\d+\.\d+\.\d+-\w+-\d+-uos-prod/
   script:
+    - |
+      set -e
+      grep -F '"schema_version": 2' .ci-artifacts/cas-stress.json
+      grep -F '"success": true' .ci-artifacts/cas-stress.json
+      grep -F "\"commit\": \"$CI_COMMIT_SHA\"" .ci-artifacts/cas-stress.json
+      grep -F '"legacy_v1_binary_validated": true' .ci-artifacts/cas-stress.json
+      grep -F '"schema_version": 1' .ci-artifacts/rollback-drill.json
+      grep -F '"success": true' .ci-artifacts/rollback-drill.json
+      grep -F "\"commit\": \"$CI_COMMIT_SHA\"" .ci-artifacts/rollback-drill.json
+      grep -F '"outbox_backlog": 0' .ci-artifacts/rollback-drill.json
+      grep -F '"legacy_mirror_lag": 0' .ci-artifacts/rollback-drill.json
+      grep -F '"marker_removed": true' .ci-artifacts/rollback-drill.json
+      grep -F '"postgres_writer_fenced": true' .ci-artifacts/rollback-drill.json
+      grep -F '"local_writer_succeeded": true' .ci-artifacts/rollback-drill.json
     - V=(${CI_COMMIT_REF_NAME//[\.-]/ })
     - VDIR=${V[0]}.${V[1]}.${V[2]}
     - REPO=uos-dataflux/$VDIR
     - TAG=${PROJECT}-${V[3]}-${V[4]}
     - docker run --rm -v "$(pwd):$WORKDIR_IMAGE" -w "$WORKDIR_IMAGE" "$DEP_IMAGE" make build
     - make pub_pubrepo_uos_image REPO="$REPO:$TAG" UOS_RUNTIME_BASE_IMAGE="$UOS_RUNTIME_BASE_IMAGE"
+  artifacts:
+    paths:
+      - .ci-artifacts/cas-stress.json
+      - .ci-artifacts/rollback-drill.json
   tags:
     - cloudcare-multiarch
 
 buildRTMPrev:
   stage: build
+  needs:
+    - job: verify-release
+      artifacts: false
+    - job: verify-coordination-release
+      artifacts: false
+    - job: verify-cas-soak-release
+      artifacts: true
+    - job: verify-rollback-release
+      artifacts: true
   resource_group: graphdb-production
   only:
     - /\d+\.\d+\.\d+\.\d+-\w+-prev/
   script:
+    - |
+      set -e
+      grep -F '"schema_version": 2' .ci-artifacts/cas-stress.json
+      grep -F '"success": true' .ci-artifacts/cas-stress.json
+      grep -F "\"commit\": \"$CI_COMMIT_SHA\"" .ci-artifacts/cas-stress.json
+      grep -F '"legacy_v1_binary_validated": true' .ci-artifacts/cas-stress.json
+      grep -F '"schema_version": 1' .ci-artifacts/rollback-drill.json
+      grep -F '"success": true' .ci-artifacts/rollback-drill.json
+      grep -F "\"commit\": \"$CI_COMMIT_SHA\"" .ci-artifacts/rollback-drill.json
+      grep -F '"outbox_backlog": 0' .ci-artifacts/rollback-drill.json
+      grep -F '"legacy_mirror_lag": 0' .ci-artifacts/rollback-drill.json
+      grep -F '"marker_removed": true' .ci-artifacts/rollback-drill.json
+      grep -F '"postgres_writer_fenced": true' .ci-artifacts/rollback-drill.json
+      grep -F '"local_writer_succeeded": true' .ci-artifacts/rollback-drill.json
     - V=(${CI_COMMIT_REF_NAME//[\.-]/ })
     - VDIR=${V[0]}.${V[1]}.${V[2]}.${V[3]}
     - REPO=dataflux-prev/$VDIR
     - TAG=${PROJECT}-${V[4]}
     - docker run --rm -v "$(pwd):$WORKDIR_IMAGE" -w "$WORKDIR_IMAGE" "$DEP_IMAGE" make build
     - make pub_pubrepo_image REPO="$REPO:$TAG" RUNTIME_BASE_IMAGE="$RUNTIME_BASE_IMAGE"
+  artifacts:
+    paths:
+      - .ci-artifacts/cas-stress.json
+      - .ci-artifacts/rollback-drill.json
   tags:
     - cloudcare-multiarch
 
