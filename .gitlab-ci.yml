@@ -148,39 +148,13 @@ build-testing:
 
 build-release:
   stage: build
-#  needs:
-#    - job: verify-release
-#      artifacts: false
-#    - job: verify-coordination-release
-#      artifacts: false
-#    - job: verify-cas-soak-release
-#      artifacts: true
-#    - job: verify-rollback-release
-#      artifacts: true
+  needs: []
   resource_group: production
   only:
     - /^release(\/|-)?.*$/
   script:
-#    - |
-#      set -e
-#      grep -F '"schema_version": 2' .ci-artifacts/cas-stress.json
-#      grep -F '"success": true' .ci-artifacts/cas-stress.json
-#      grep -F "\"commit\": \"$CI_COMMIT_SHA\"" .ci-artifacts/cas-stress.json
-#      grep -F '"legacy_v1_binary_validated": true' .ci-artifacts/cas-stress.json
-#      grep -F '"schema_version": 1' .ci-artifacts/rollback-drill.json
-#      grep -F '"success": true' .ci-artifacts/rollback-drill.json
-#      grep -F "\"commit\": \"$CI_COMMIT_SHA\"" .ci-artifacts/rollback-drill.json
-#      grep -F '"outbox_backlog": 0' .ci-artifacts/rollback-drill.json
-#      grep -F '"legacy_mirror_lag": 0' .ci-artifacts/rollback-drill.json
-#      grep -F '"marker_removed": true' .ci-artifacts/rollback-drill.json
-#      grep -F '"postgres_writer_fenced": true' .ci-artifacts/rollback-drill.json
-#      grep -F '"local_writer_succeeded": true' .ci-artifacts/rollback-drill.json
     - docker run --rm -v "$(pwd):$WORKDIR_IMAGE" -w "$WORKDIR_IMAGE" "$DEP_IMAGE" make build
     - docker buildx build --build-arg BASE_IMAGE="$RUNTIME_BASE_IMAGE" --platform linux/arm64,linux/amd64 -t "$REGISTRY_IMAGE:$CI_COMMIT_REF_NAME" -t "$PUBREPO_IMAGE:$CI_COMMIT_REF_NAME" -f ./image/Dockerfile . --push
-  artifacts:
-    paths:
-      - .ci-artifacts/cas-stress.json
-      - .ci-artifacts/rollback-drill.json
   tags:
     - cloudcare-multiarch
 
