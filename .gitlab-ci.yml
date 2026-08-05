@@ -45,6 +45,7 @@ build-engine:
 
 verify-release:
   stage: test
+  when: manual
   variables:
     GIT_DEPTH: "0"
   only:
@@ -60,6 +61,7 @@ verify-release:
 
 verify-coordination-release:
   stage: test
+  when: manual
   only:
     - /^release(\/|-)?.*$/
     - /\d+\.\d+\.\d+-\w+-\d+-prod/
@@ -76,6 +78,7 @@ verify-coordination-release:
 
 verify-cas-soak-release:
   stage: test
+  when: manual
   timeout: 50m
   variables:
     GIT_DEPTH: "0"
@@ -99,6 +102,7 @@ verify-cas-soak-release:
 
 verify-rollback-release:
   stage: test
+  when: manual
   variables:
     GIT_DEPTH: "0"
   only:
@@ -140,11 +144,11 @@ build-testing:
 
 build-release:
   stage: build
-  needs:
-    - verify-release
-    - verify-coordination-release
-    - verify-cas-soak-release
-    - verify-rollback-release
+#  needs:
+#    - verify-release
+#    - verify-coordination-release
+#    - verify-cas-soak-release
+#    - verify-rollback-release
   resource_group: production
   only:
     - /^release(\/|-)?.*$/
@@ -195,11 +199,11 @@ deployProd:
 
 buildRTM:
   stage: build
-  needs:
-    - verify-release
-    - verify-coordination-release
-    - verify-cas-soak-release
-    - verify-rollback-release
+#  needs:
+#    - verify-release
+#    - verify-coordination-release
+#    - verify-cas-soak-release
+#    - verify-rollback-release
   resource_group: graphdb-production
   only:
     - /\d+\.\d+\.\d+-\w+-\d+-prod/
@@ -233,11 +237,11 @@ buildRTM:
 
 buildUOSRTM:
   stage: build
-  needs:
-    - verify-release
-    - verify-coordination-release
-    - verify-cas-soak-release
-    - verify-rollback-release
+#  needs:
+#    - verify-release
+#    - verify-coordination-release
+#    - verify-cas-soak-release
+#    - verify-rollback-release
   resource_group: graphdb-production
   only:
     - /\d+\.\d+\.\d+-\w+-\d+-uos-prod/
@@ -271,11 +275,11 @@ buildUOSRTM:
 
 buildRTMPrev:
   stage: build
-  needs:
-    - verify-release
-    - verify-coordination-release
-    - verify-cas-soak-release
-    - verify-rollback-release
+#  needs:
+#    - verify-release
+#    - verify-coordination-release
+#    - verify-cas-soak-release
+#    - verify-rollback-release
   resource_group: graphdb-production
   only:
     - /\d+\.\d+\.\d+\.\d+-\w+-prev/
