@@ -55,7 +55,7 @@ verify-release:
     - /\d+\.\d+\.\d+-\w+-\d+-uos-prod/
     - /\d+\.\d+\.\d+\.\d+-\w+-prev/
   script:
-    - docker run --rm -v "$(pwd):$WORKDIR_IMAGE" -w "$WORKDIR_IMAGE" "$DEP_IMAGE" bash -lc 'RELEASE_GATE_VERIFY_ONLY=1 scripts/release_gate.sh'
+    - docker run --rm -e RELEASE_GATE_VERIFY_ONLY=1 -v "$(pwd):$WORKDIR_IMAGE" -w "$WORKDIR_IMAGE" "$DEP_IMAGE" scripts/release_gate.sh
     - docker run --rm -v "$(pwd):$WORKDIR_IMAGE" -w "$WORKDIR_IMAGE" python:3.12-alpine python3 -m unittest discover -s sdk/python/tests -p 'test_*.py'
   tags:
     - cloudcare-multiarch
