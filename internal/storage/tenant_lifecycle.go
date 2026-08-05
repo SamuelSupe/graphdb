@@ -378,6 +378,7 @@ func (s *TenantStore) purgeTenantLockedAtGeneration(
 		return report, err
 	}
 	s.deleteWriteCache(tenantID)
+	s.deleteCachedCITypeCatalog(tenantID)
 	s.deleteCachedRelationTypeCatalog(tenantID)
 	s.deleteCachedTenantMetadata(tenantID)
 	s.deleteCachedTenantConfig(tenantID)

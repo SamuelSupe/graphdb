@@ -1,10 +1,14 @@
 package httpapi
 
 import (
+	"context"
 	"net/http"
+	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func (s *Server) entityTypes(w http.ResponseWriter, r *http.Request) {
@@ -21,21 +25,56 @@ func (s *Server) listEntityTypes(w http.ResponseWriter, r *http.Request, respons
 		return
 	}
 	defer release()
-	target, err := s.readTarget(r, tenantID, readFreshness{})
+	freshness, err := parseReadFreshness(r, readFreshness{})
 	if err != nil {
 		writeReadError(w, err)
 		return
 	}
-	var items []graph.EntityType
-	var version int64
-	err = s.withReadOnlyGraphForRead(r.Context(), tenantID, target, func(g *graph.Graph, manifest storage.Manifest) error {
-		items = g.ListCITypes()
-		version = manifest.Version
-		return nil
-	})
+	items, manifest, err := s.loadCITypeCatalogForRead(r.Context(), tenantID, freshness)
 	if err != nil {
 		writeReadError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"version": version, responseField: items})
+	writeJSON(w, http.StatusOK, map[string]any{"version": manifest.Version, responseField: items})
+}
+
+func (s *Server) loadCITypeCatalogForRead(ctx context.Context, tenantID string, freshness readFreshness) (items []graph.EntityType, manifest storage.Manifest, err error) {
+	ctx, span := startAPIPhase(ctx, "load_ci_type_catalog",
+		attribute.String("graphdb.tenant", tenantID),
+		attribute.Int64("graphdb.read.target_version", freshness.MinVersion),
+		attribute.Bool("graphdb.read.allow_stale", freshness.AllowStale),
+		attribute.Bool("graphdb.ci_type_catalog.best_effort", freshness.MinVersion == 0),
+	)
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("graphdb.read.visible_version", manifest.Version),
+			attribute.Int("graphdb.ci_type_catalog.returned", len(items)),
+		)
+		endHTTPSpan(span, err)
+	}()
+
+	loadCtx := ctx
+	cancel := func() {}
+	catchupStart := time.Time{}
+	if freshness.MinVersion > 0 {
+		loadCtx, cancel = context.WithTimeout(ctx, s.readerCatchupTimeout())
+		catchupStart = time.Now()
+	}
+	defer cancel()
+	items, manifest, err = s.Store.ListCITypesAtLeast(loadCtx, tenantID, freshness.MinVersion)
+	if err != nil {
+		if freshness.MinVersion > 0 {
+			s.recordReaderCatchup(tenantID, "error", catchupStart)
+		}
+		return nil, manifest, err
+	}
+	if freshness.MinVersion > 0 && manifest.Version < freshness.MinVersion {
+		s.recordReaderCatchup(tenantID, "version_lag", catchupStart)
+		return nil, manifest, s.readerNotFresh(tenantID, manifest.Version, freshness.MinVersion, "version_lag", nil)
+	}
+	if freshness.MinVersion > 0 {
+		s.recordReaderCatchup(tenantID, "ok", catchupStart)
+	}
+	s.recordReaderVisible(tenantID, manifest.Version)
+	return items, manifest, nil
 }

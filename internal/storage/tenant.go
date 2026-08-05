@@ -98,6 +98,10 @@ type TenantStore struct {
 	reverseIndexCatalogCache   map[string]cachedReverseIndexCatalog
 	reverseIndexCatalogLoads   map[string]*reverseIndexCatalogLoad
 	compiledScanCatalogCache   map[string]*compiledScanCatalog
+	ciTypeCatalogCache         map[string]cachedCITypeCatalog
+	ciTypeCatalogOrder         *list.List
+	ciTypeCatalogLRU           map[string]*list.Element
+	ciTypeCatalogLoading       map[string]chan struct{}
 	relationTypeCatalogCache   map[string]cachedRelationTypeCatalog
 	relationTypeCatalogOrder   *list.List
 	relationTypeCatalogLRU     map[string]*list.Element
@@ -124,6 +128,8 @@ type TenantStore struct {
 	CoordinatorCleanup         CoordinatorCleanupConfig
 	MaxWriteCacheTenants       int
 	MaxWriteCacheBytes         int64
+	MaxCITypeCatalogTenants    int
+	CITypeCatalogTTL           time.Duration
 	MaxRelationCatalogTenants  int
 	SnapshotLoadConcurrency    int
 	EntityPagePackMaxBytes     int64
@@ -176,6 +182,10 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		reverseIndexCatalogCache:   map[string]cachedReverseIndexCatalog{},
 		reverseIndexCatalogLoads:   map[string]*reverseIndexCatalogLoad{},
 		compiledScanCatalogCache:   map[string]*compiledScanCatalog{},
+		ciTypeCatalogCache:         map[string]cachedCITypeCatalog{},
+		ciTypeCatalogOrder:         list.New(),
+		ciTypeCatalogLRU:           map[string]*list.Element{},
+		ciTypeCatalogLoading:       map[string]chan struct{}{},
 		relationTypeCatalogCache:   map[string]cachedRelationTypeCatalog{},
 		relationTypeCatalogOrder:   list.New(),
 		relationTypeCatalogLRU:     map[string]*list.Element{},
@@ -201,6 +211,8 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		CoordinatorCleanup:         DefaultCoordinatorCleanupConfig(),
 		MaxWriteCacheTenants:       128,
 		MaxWriteCacheBytes:         512 * 1024 * 1024,
+		MaxCITypeCatalogTenants:    4096,
+		CITypeCatalogTTL:           15 * time.Second,
 		MaxRelationCatalogTenants:  4096,
 		SnapshotLoadConcurrency:    8,
 		EntityPagePackMaxBytes:     defaultEntityPagePackMaxBytes,

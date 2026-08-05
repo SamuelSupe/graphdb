@@ -72,6 +72,10 @@
 | `POST` | `/v1/query/templates` | 保存查询模板。 |
 | `POST` | `/v1/query/templates/{name}/run` | 执行保存的查询。 |
 
+`/v1/entity-types` 和 `/v1/ci-types` 使用轻量 Schema Catalog，可能返回进程内
+best-effort 缓存版本（通常最多缓存 15 秒）。如果响应必须包含至少某个已提交版本，
+请传入 `min_version` 或 `X-GraphDB-Min-Version`。
+
 ## 扫描与导出
 
 | 方法 | 路径 | 作用 |
