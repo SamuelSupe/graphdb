@@ -161,6 +161,10 @@ paths:
   /v1/ingest/batches:
     post:
       summary: Apply a collector ingestion batch with idempotency and partial failure reporting.
+      description: |
+        GRAPHDB_ASYNC_COMMIT_NOOP=true bypasses tenant checks, request decoding,
+        validation, WAL append, and persistence in both direct and WAL ingest modes.
+        The endpoint returns 200 with skipped=true and skip_reason=noop.
       requestBody:
         required: true
         content:
@@ -2391,7 +2395,7 @@ components:
           type: boolean
         skip_reason:
           type: string
-          enum: [logical_noop, idempotent_replay]
+          enum: [logical_noop, idempotent_replay, noop]
         cursor:
           type: string
         failures:

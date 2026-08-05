@@ -82,6 +82,9 @@ and `flush`. Relation-reference admission can be disabled with
 `GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=false`; authoritative commit
 validation still runs during flush. `GRAPHDB_ASYNC_COMMIT_NOOP=true` deliberately
 discards accepted requests and should only be used for controlled traffic tests.
+The same switch also makes `POST /v1/ingest/batches` skip tenant checks, request
+decoding, validation, WAL append, and persistence in both direct and WAL modes,
+returning `200` with `skipped=true` and `skip_reason=noop`.
 
 ## Entities
 

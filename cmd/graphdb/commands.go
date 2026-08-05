@@ -546,7 +546,7 @@ Environment:
   GRAPHDB_WRITE_MAX_CONCURRENT=32
   GRAPHDB_WRITE_MAX_PER_TENANT=1 (1 is strict request serialization; 2-4 enables bounded request pipelining; 0 disables this admission dimension)
   GRAPHDB_WRITE_QUEUE_TIMEOUT=2s
-  GRAPHDB_ASYNC_COMMIT_NOOP=false
+  GRAPHDB_ASYNC_COMMIT_NOOP=false (also bypasses /v1/ingest/batches in direct and WAL modes)
   GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK=cached
   GRAPHDB_ASYNC_COMMIT_TOTAL_MAX_BYTES=2GiB
   GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=true

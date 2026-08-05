@@ -7,9 +7,21 @@ import (
 	"strings"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
+	if s.ingestNoopRequest(r) {
+		setAPITraceAttributes(r.Context(),
+			attribute.Bool("graphdb.ingest.noop", true),
+			attribute.String("graphdb.ingest.result", "noop"),
+		)
+		writeJSON(w, http.StatusOK, storage.IngestResult{
+			Skipped:    true,
+			SkipReason: storage.IngestSkipReasonNoop,
+		})
+		return
+	}
 	if !s.writeAllowed() {
 		writeError(w, http.StatusMethodNotAllowed, "ingest is disabled in reader mode")
 		return
@@ -85,6 +97,12 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 	}
 	writeMetrics.succeed()
 	writeJSON(w, status, result)
+}
+
+func (s *Server) ingestNoopRequest(r *http.Request) bool {
+	return s.AsyncCommitConfig.Noop &&
+		r.Method == http.MethodPost &&
+		r.URL.Path == "/v1/ingest/batches"
 }
 
 func (s *Server) acceptWALIngest(w http.ResponseWriter, r *http.Request, tenantID string, request storage.IngestRequest) {
