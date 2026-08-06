@@ -6,6 +6,12 @@ func (s *TenantStore) clearWriterObjectKey(key string) {
 	}
 }
 
+func (s *TenantStore) clearWriterTenantObjectCache(tenantID string) {
+	if cache := FindWriterObjectCache(s.Objects); cache != nil {
+		cache.ClearPrefix(s.tenantObjectPrefix(tenantID))
+	}
+}
+
 func (s *TenantStore) clearCoordinatedWriterObjectKey(key string) {
 	if !s.coordinated() {
 		return

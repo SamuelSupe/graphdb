@@ -51,6 +51,7 @@ func (s *TenantStore) AuditIntegrity(ctx context.Context, tenantID string, optio
 		Status:    "ok",
 		CheckedAt: time.Now().UTC(),
 	}
+	s.clearWriterTenantObjectCache(tenantID)
 	manifest, _, err := s.getManifest(ctx, tenantID)
 	if err != nil {
 		report.addIssue("manifest_unreadable", "error", "manifest", "", s.manifestKey(tenantID), err.Error())

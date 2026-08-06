@@ -237,16 +237,17 @@ func (s *TenantStore) loadWithMeta(ctx context.Context, tenantID string) (loaded
 			tenantTraceAttr(tenantID),
 			attribute.Int("graphdb.load.manifest_attempt", attempt+1),
 		)
+		s.clearWriterTenantObjectCache(tenantID)
 		nextManifest, nextMeta, manifestErr := s.getManifest(reloadCtx, tenantID)
 		if manifestErr == nil {
-			reloadSpan.SetAttributes(manifestTraceAttrs("graphdb.manifest", nextManifest)...)
+			reloadSpan.SetAttributes(append(
+				manifestTraceAttrs("graphdb.manifest", nextManifest),
+				attribute.Bool("graphdb.load.manifest_changed", !sameManifestReadSet(manifest, nextManifest)),
+			)...)
 		}
 		endStorageSpan(reloadSpan, manifestErr)
 		if manifestErr != nil {
 			return loadedGraph{}, manifestErr
-		}
-		if sameManifestReadSet(manifest, nextManifest) {
-			return loadedGraph{}, err
 		}
 		manifest, meta = nextManifest, nextMeta
 	}
