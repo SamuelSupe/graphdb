@@ -187,6 +187,12 @@ func (s *Server) asyncCommitNoopRequest(r *http.Request) bool {
 		s.asyncCommitRequest(r)
 }
 
+func (s *Server) noopWriteRequest(r *http.Request) bool {
+	return s.commitNoopRequest(r) ||
+		s.asyncCommitNoopRequest(r) ||
+		s.ingestNoopRequest(r)
+}
+
 func (s *Server) asyncCommitRequest(r *http.Request) bool {
 	return r.Method == http.MethodPost && r.URL.Path == "/v1/async_commits"
 }

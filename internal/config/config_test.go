@@ -67,7 +67,8 @@ func TestLoadDefaultsAsyncCommitBatching(t *testing.T) {
 		cfg.AsyncCommitMaxRetries != 1 ||
 		cfg.AsyncCommitRetryDelay != time.Second ||
 		cfg.AsyncCommitFlushTimeout != 2*time.Minute ||
-		cfg.AsyncCommitNoop ||
+		cfg.CommitNoop ||
+		cfg.DeprecatedAsyncCommitNoopSet ||
 		cfg.AsyncCommitLifecycleCheck != "cached" ||
 		cfg.AsyncCommitMergeOnCommit ||
 		!cfg.AsyncCommitValidateRefs {
@@ -389,7 +390,7 @@ func TestLoadParsesAsyncCommitBatching(t *testing.T) {
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_MAX_RETRIES", "7")
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_RETRY_DELAY", "3s")
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_FLUSH_TIMEOUT", "45s")
-	t.Setenv("GRAPHDB_ASYNC_COMMIT_NOOP", "true")
+	t.Setenv("GRAPHDB_COMMIT_NOOP", "true")
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK", "flush")
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_MERGE_ON_COMMIT", "true")
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES", "false")
@@ -405,7 +406,7 @@ func TestLoadParsesAsyncCommitBatching(t *testing.T) {
 		cfg.AsyncCommitMaxRetries != 7 ||
 		cfg.AsyncCommitRetryDelay != 3*time.Second ||
 		cfg.AsyncCommitFlushTimeout != 45*time.Second ||
-		!cfg.AsyncCommitNoop ||
+		!cfg.CommitNoop ||
 		cfg.AsyncCommitLifecycleCheck != "flush" ||
 		!cfg.AsyncCommitMergeOnCommit ||
 		cfg.AsyncCommitValidateRefs {
@@ -422,12 +423,46 @@ func TestLoadRejectsInvalidAsyncCommitLifecycleCheck(t *testing.T) {
 	}
 }
 
-func TestLoadRejectsInvalidAsyncCommitNoop(t *testing.T) {
+func TestLoadRejectsInvalidCommitNoop(t *testing.T) {
+	setLocalConfigEnv(t)
+	t.Setenv("GRAPHDB_COMMIT_NOOP", "sometimes")
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "GRAPHDB_COMMIT_NOOP must be a boolean") {
+		t.Fatalf("Load err = %v, want commit no-op boolean validation", err)
+	}
+}
+
+func TestLoadSupportsDeprecatedAsyncCommitNoop(t *testing.T) {
+	setLocalConfigEnv(t)
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_NOOP", "true")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.CommitNoop || !cfg.DeprecatedAsyncCommitNoopSet {
+		t.Fatalf("deprecated async commit no-op config = %#v", cfg)
+	}
+}
+
+func TestLoadCommitNoopTakesPrecedenceOverDeprecatedAlias(t *testing.T) {
+	setLocalConfigEnv(t)
+	t.Setenv("GRAPHDB_COMMIT_NOOP", "false")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_NOOP", "true")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.CommitNoop || !cfg.DeprecatedAsyncCommitNoopSet {
+		t.Fatalf("commit no-op precedence config = %#v", cfg)
+	}
+}
+
+func TestLoadRejectsInvalidDeprecatedAsyncCommitNoop(t *testing.T) {
 	setLocalConfigEnv(t)
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_NOOP", "sometimes")
 	_, err := Load()
 	if err == nil || !strings.Contains(err.Error(), "GRAPHDB_ASYNC_COMMIT_NOOP must be a boolean") {
-		t.Fatalf("Load err = %v, want async commit no-op boolean validation", err)
+		t.Fatalf("Load err = %v, want deprecated async commit no-op boolean validation", err)
 	}
 }
 
@@ -970,6 +1005,7 @@ func setLocalConfigEnv(t *testing.T) {
 	t.Setenv("GRAPHDB_WRITE_MAX_PER_TENANT", "")
 	t.Setenv("GRAPHDB_WRITE_QUEUE_TIMEOUT", "")
 	t.Setenv("GRAPHDB_WRITE_EXECUTION_TIMEOUT", "")
+	t.Setenv("GRAPHDB_COMMIT_NOOP", "")
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_NOOP", "")
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK", "")
 	t.Setenv("GRAPHDB_ASYNC_COMMIT_MAX_DELAY", "")

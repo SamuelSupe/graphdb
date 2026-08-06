@@ -87,7 +87,8 @@ Write path:
 - `GRAPHDB_WRITE_MAX_COMMIT_TAIL=300`
 - `GRAPHDB_WRITE_CACHE_MAX_TENANTS=128`
 - `GRAPHDB_WRITE_CACHE_MAX_BYTES=512MiB`
-- `GRAPHDB_ASYNC_COMMIT_NOOP=false` (also controls `/v1/ingest/batches` in direct and WAL modes)
+- `GRAPHDB_COMMIT_NOOP=false` (controls `/v1/commits`, `/v1/async_commits`, and `/v1/ingest/batches` in direct and WAL modes)
+- `GRAPHDB_ASYNC_COMMIT_NOOP` is a deprecated alias, used only when `GRAPHDB_COMMIT_NOOP` is unset
 - `GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK=cached`
 - `GRAPHDB_ASYNC_COMMIT_MAX_DELAY=5s`
 - `GRAPHDB_ASYNC_COMMIT_MAX_REQUESTS=100`

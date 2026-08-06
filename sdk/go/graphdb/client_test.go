@@ -65,6 +65,25 @@ func TestCommitSetsTenantHeaderAndParsesResult(t *testing.T) {
 	}
 }
 
+func TestCommitParsesNoopResult(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"skipped": true, "noop": true})
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, WithTenant("tenant-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := client.Commit(context.Background(), Mutations{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Skipped || !result.Noop || result.Version != 0 {
+		t.Fatalf("result = %#v", result)
+	}
+}
+
 func TestAsyncCommitSetsTenantHeaderAndParsesAcceptedResult(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/async_commits" || r.Method != http.MethodPost {

@@ -330,7 +330,7 @@ func (s *Server) tenantLifecycle(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) tenantLifecycleGate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.asyncCommitNoopRequest(r) {
+		if s.noopWriteRequest(r) {
 			next.ServeHTTP(w, r)
 			return
 		}

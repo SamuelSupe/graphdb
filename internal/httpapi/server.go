@@ -50,6 +50,11 @@ type CommitRequest struct {
 	Mutations       graph.Mutations `json:"mutations"`
 }
 
+type commitNoopResult struct {
+	Skipped bool `json:"skipped"`
+	Noop    bool `json:"noop"`
+}
+
 func (s *Server) tenantUsageCacheTTL() time.Duration {
 	if s.UsageCacheTTL != 0 {
 		return s.UsageCacheTTL
@@ -156,6 +161,15 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 	var spanErr error
 	defer func() { endHTTPSpan(span, spanErr) }()
 	r = r.WithContext(ctx)
+	if s.commitNoopRequest(r) {
+		span.SetAttributes(
+			attribute.Bool("graphdb.commit.noop", true),
+			attribute.Bool("graphdb.commit.skipped", true),
+			attribute.String("graphdb.commit.result", "noop"),
+		)
+		writeJSON(w, http.StatusOK, commitNoopResult{Skipped: true, Noop: true})
+		return
+	}
 
 	if !s.writeAllowed() {
 		span.SetAttributes(attribute.String("graphdb.commit.result", "write_disabled"))
@@ -360,6 +374,12 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 	)
 	writeMetrics.succeed()
 	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) commitNoopRequest(r *http.Request) bool {
+	return s.AsyncCommitConfig.Noop &&
+		r.Method == http.MethodPost &&
+		r.URL.Path == "/v1/commits"
 }
 
 func commitMayHaveChangedData(result storage.CommitResult) bool {

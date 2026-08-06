@@ -74,10 +74,13 @@ curl -sS -X POST "$WRITER/v1/async_commits" \
 `GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK` 支持 `cached`（默认）、`intake` 和
 `flush`。设置 `GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=false` 可
 关闭准入阶段的关系引用校验，但 flush 时仍会执行权威提交校验。
-`GRAPHDB_ASYNC_COMMIT_NOOP=true` 会主动丢弃已接受请求，仅适合受控流量测试。
-该开关也会让 direct 和 WAL 模式的 `POST /v1/ingest/batches` 跳过租户检查、
-请求解码、校验、WAL 追加和持久化，直接返回 `200`、`skipped=true` 和
-`skip_reason=noop`。
+`GRAPHDB_COMMIT_NOOP=true` 会主动丢弃已接受请求，仅适合受控流量测试。
+该开关会让 `POST /v1/commits` 不处理请求并直接返回 `200`、`skipped=true`
+和 `noop=true`；也会让 direct 和 WAL 模式的 `POST /v1/ingest/batches` 跳过
+租户检查、请求解码、校验、WAL 追加和持久化，直接返回 `200`、
+`skipped=true` 和 `skip_reason=noop`。
+`GRAPHDB_ASYNC_COMMIT_NOOP` 已废弃，仅在未设置 `GRAPHDB_COMMIT_NOOP` 时作为
+兼容别名使用。
 
 ## 实体
 

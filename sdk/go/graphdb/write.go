@@ -33,6 +33,7 @@ type CommitResult struct {
 	ReadableVersion   int64                    `json:"readable_version,omitempty"`
 	ReadAfterCommitID string                   `json:"read_after_commit_id,omitempty"`
 	Skipped           bool                     `json:"skipped,omitempty"`
+	Noop              bool                     `json:"noop,omitempty"`
 	IdempotentReplay  bool                     `json:"idempotent_replay,omitempty"`
 	DataMD5           string                   `json:"data_md5,omitempty"`
 	Suppressed        []FieldConflict          `json:"suppressed,omitempty"`

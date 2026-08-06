@@ -34,7 +34,8 @@ type Config struct {
 	WriteMaxPerTenant                 int
 	WriteQueueTimeout                 time.Duration
 	WriteExecutionTimeout             time.Duration
-	AsyncCommitNoop                   bool
+	CommitNoop                        bool
+	DeprecatedAsyncCommitNoopSet      bool
 	AsyncCommitLifecycleCheck         string
 	AsyncCommitMaxDelay               time.Duration
 	AsyncCommitMaxRequests            int
@@ -144,7 +145,7 @@ func Load() (Config, error) {
 		WriteMaxPerTenant:                 1,
 		WriteQueueTimeout:                 2 * time.Second,
 		WriteExecutionTimeout:             5 * time.Second,
-		AsyncCommitNoop:                   false,
+		CommitNoop:                        false,
 		AsyncCommitLifecycleCheck:         "cached",
 		AsyncCommitMaxDelay:               5 * time.Second,
 		AsyncCommitMaxRequests:            100,
@@ -268,8 +269,18 @@ func Load() (Config, error) {
 	if err := loadDurationEnv("GRAPHDB_WRITE_EXECUTION_TIMEOUT", &cfg.WriteExecutionTimeout); err != nil {
 		return Config{}, err
 	}
-	if err := loadBoolEnv("GRAPHDB_ASYNC_COMMIT_NOOP", &cfg.AsyncCommitNoop); err != nil {
-		return Config{}, err
+	legacyCommitNoopSet := strings.TrimSpace(os.Getenv("GRAPHDB_ASYNC_COMMIT_NOOP")) != ""
+	commitNoopSet := strings.TrimSpace(os.Getenv("GRAPHDB_COMMIT_NOOP")) != ""
+	cfg.DeprecatedAsyncCommitNoopSet = legacyCommitNoopSet
+	switch {
+	case commitNoopSet:
+		if err := loadBoolEnv("GRAPHDB_COMMIT_NOOP", &cfg.CommitNoop); err != nil {
+			return Config{}, err
+		}
+	case legacyCommitNoopSet:
+		if err := loadBoolEnv("GRAPHDB_ASYNC_COMMIT_NOOP", &cfg.CommitNoop); err != nil {
+			return Config{}, err
+		}
 	}
 	cfg.AsyncCommitLifecycleCheck = getenv("GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK", cfg.AsyncCommitLifecycleCheck)
 	if err := loadDurationEnv("GRAPHDB_ASYNC_COMMIT_MAX_DELAY", &cfg.AsyncCommitMaxDelay); err != nil {

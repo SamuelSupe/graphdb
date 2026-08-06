@@ -69,6 +69,10 @@ paths:
         mutations for the tenant are placed before this request's mutations and
         persisted together as one commit and one version. Already-flushing async
         batches remain separate.
+        Set GRAPHDB_COMMIT_NOOP=true to discard the request before tenant checks,
+        body decoding, admission, or persistence and return 200 with skipped=true
+        and noop=true. GRAPHDB_ASYNC_COMMIT_NOOP is a deprecated alias used only
+        when GRAPHDB_COMMIT_NOOP is unset.
       parameters:
         - name: write_queue_timeout_ms
           in: query
@@ -129,9 +133,10 @@ paths:
         GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=false to skip that early check;
         the authoritative background flush still validates the complete commit,
         so invalid relations can be accepted with 202 and fail later.
-        Set GRAPHDB_ASYNC_COMMIT_NOOP=true to make this endpoint discard every request
+        Set GRAPHDB_COMMIT_NOOP=true to make this endpoint discard every request
         without tenant checks, body decoding, validation, or buffering. No-op responses
-        still return 202 with accepted=true and noop=true.
+        still return 202 with accepted=true and noop=true. GRAPHDB_ASYNC_COMMIT_NOOP
+        is a deprecated alias used only when GRAPHDB_COMMIT_NOOP is unset.
         GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK controls when tenant lifecycle state is
         checked. The default cached mode rejects disabled or deleted tenants found in
         an unexpired memory cache, allows misses and expired entries without object-store
@@ -162,9 +167,11 @@ paths:
     post:
       summary: Apply a collector ingestion batch with idempotency and partial failure reporting.
       description: |
-        GRAPHDB_ASYNC_COMMIT_NOOP=true bypasses tenant checks, request decoding,
+        GRAPHDB_COMMIT_NOOP=true bypasses tenant checks, request decoding,
         validation, WAL append, and persistence in both direct and WAL ingest modes.
         The endpoint returns 200 with skipped=true and skip_reason=noop.
+        GRAPHDB_ASYNC_COMMIT_NOOP is a deprecated alias used only when
+        GRAPHDB_COMMIT_NOOP is unset.
       requestBody:
         required: true
         content:
@@ -2053,6 +2060,9 @@ components:
           type: string
         skipped:
           type: boolean
+        noop:
+          type: boolean
+          description: True when no-op mode discarded the request without processing it.
         idempotent_replay:
           type: boolean
         data_md5:
