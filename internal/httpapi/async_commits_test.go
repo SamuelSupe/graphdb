@@ -836,6 +836,51 @@ func TestHTTPAsyncCommitFlushTraceLinksIntakeAndStorage(t *testing.T) {
 	}
 }
 
+func TestHTTPAsyncCommitCompactsLongCommitTailBeforeDroppingBatch(t *testing.T) {
+	recorder := installSpanRecorder(t)
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	for _, id := range []string{"host:a", "host:b"} {
+		if _, err := store.Commit(context.Background(), "tenant-a", graph.Mutations{
+			UpsertEntities: []graph.Entity{{ID: id, Kind: "host"}},
+		}, storage.CommitOptions{}); err != nil {
+			t.Fatalf("seed %s: %v", id, err)
+		}
+	}
+	store.Backpressure = storage.NewWritePressure(storage.BackpressureConfig{MaxCommitTail: 1})
+	server := &Server{
+		Store: store,
+		Mode:  "all",
+		AsyncCommitConfig: AsyncCommitConfig{
+			MaxDelay:     time.Hour,
+			MaxRequests:  1,
+			MaxMutations: 100,
+			MaxBytes:     1 << 20,
+			MaxRetries:   0,
+		},
+	}
+	response := serveJSON(server.Handler(), http.MethodPost, "/v1/async_commits", "tenant-a", AsyncCommitRequest{
+		Mutations: graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:c", Kind: "host"}}},
+	})
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("async commit = %d body=%s", response.Code, response.Body.String())
+	}
+	waitForAsyncEntity(t, store, "tenant-a", "host:c")
+	shutdownAsyncServer(t, server)
+
+	manifest, err := store.CurrentManifest(context.Background(), "tenant-a")
+	if err != nil {
+		t.Fatalf("current manifest: %v", err)
+	}
+	if manifest.Version != 3 || manifest.SnapshotVersion != 2 || storage.ManifestCommitTailLength(manifest) != 1 {
+		t.Fatalf("manifest after tail recovery = %#v", manifest)
+	}
+	flush := requireRecordedSpan(t, recorder.Ended(), asyncCommitFlushSpanName)
+	assertSpanAttribute(t, flush, "graphdb.async_commit.flush.result", asyncCommitFlushResultOK)
+	recovery := requireRecordedSpan(t, recorder.Ended(), asyncCommitFlushSpanName+".compact_commit_tail")
+	assertSpanAttribute(t, recovery, "graphdb.async_commit.commit_tail.recovery", "compacted")
+	assertSpanAttribute(t, recovery, "graphdb.async_commit.commit_tail.after", int64(0))
+}
+
 func TestHTTPCommitMergedAsyncFlushTraceLinksBothWritePaths(t *testing.T) {
 	recorder := installSpanRecorder(t)
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")

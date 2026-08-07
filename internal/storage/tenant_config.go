@@ -50,9 +50,11 @@ type TenantIndexConfig struct {
 	RebuildOnStale *bool `json:"rebuild_on_stale,omitempty"`
 }
 
+const DefaultCompactCommitTailThreshold = 200
+
 func DefaultTenantConfig() TenantConfig {
 	autoCompact := true
-	compactTail := 1000
+	compactTail := DefaultCompactCommitTailThreshold
 	smallObjects := 1000
 	smallBytes := int64(64 * 1024)
 	gcInterval := int64(30 * 60)

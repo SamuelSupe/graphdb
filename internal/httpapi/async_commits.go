@@ -856,7 +856,7 @@ func (s *Server) persistAsyncCommitBatch(ctx context.Context, tenantID string, b
 	s.obs().Metrics.RecordWriteAdmissionQueue(tenantID, "accepted", waited)
 	defer release()
 
-	result, err = s.Store.CommitWithReport(ctx, tenantID, batch.Mutations, storage.CommitOptions{})
+	result, err = s.commitAsyncBatchWithTailRecovery(ctx, tenantID, batch.Mutations)
 	if err != nil {
 		if commitMayHaveChangedData(result) {
 			flushResult = asyncCommitFlushResultPublishedError
@@ -879,6 +879,58 @@ func (s *Server) persistAsyncCommitBatch(ctx context.Context, tenantID string, b
 	})
 	status = writeMetricStatusOK
 	return nil
+}
+
+func (s *Server) commitAsyncBatchWithTailRecovery(ctx context.Context, tenantID string, mutations graph.Mutations) (storage.CommitResult, error) {
+	result, err := s.Store.CommitWithReport(ctx, tenantID, mutations, storage.CommitOptions{})
+	reason, recoverable := commitTailBackpressureReason(err)
+	if !recoverable {
+		return result, err
+	}
+
+	compactCtx, compactSpan := otel.Tracer("graphdb/async_commit").Start(
+		ctx,
+		asyncCommitFlushSpanName+".compact_commit_tail",
+		trace.WithAttributes(
+			attribute.String("graphdb.tenant", tenantID),
+			attribute.Float64("graphdb.async_commit.commit_tail.current", reason.Current),
+			attribute.Float64("graphdb.async_commit.commit_tail.threshold", reason.Threshold),
+		),
+	)
+	manifest, compactErr := s.Store.Compact(compactCtx, tenantID)
+	if compactErr != nil {
+		compactSpan.SetAttributes(attribute.String("graphdb.async_commit.commit_tail.recovery", "failed"))
+		endHTTPSpan(compactSpan, compactErr)
+		return result, errors.Join(err, fmt.Errorf("compact commit tail before async flush retry: %w", compactErr))
+	}
+	compactSpan.SetAttributes(
+		attribute.String("graphdb.async_commit.commit_tail.recovery", "compacted"),
+		attribute.Int64("graphdb.commit.version", manifest.Version),
+		attribute.Int("graphdb.async_commit.commit_tail.after", storage.ManifestCommitTailLength(manifest)),
+	)
+	endHTTPSpan(compactSpan, nil)
+	s.invalidate(tenantID)
+	s.auditInfo(ctx, "async_commit_tail_compacted", tenantID, map[string]any{
+		"version": manifest.Version,
+		"before":  reason.Current,
+		"after":   storage.ManifestCommitTailLength(manifest),
+		"limit":   reason.Threshold,
+	})
+
+	return s.Store.CommitWithReport(ctx, tenantID, mutations, storage.CommitOptions{})
+}
+
+func commitTailBackpressureReason(err error) (storage.BackpressureReason, bool) {
+	var pressure *storage.BackpressureError
+	if !errors.As(err, &pressure) {
+		return storage.BackpressureReason{}, false
+	}
+	for _, reason := range pressure.Reasons {
+		if reason.Code == "commit_tail_too_long" {
+			return reason, true
+		}
+	}
+	return storage.BackpressureReason{}, false
 }
 
 func startAsyncCommitFlushSpan(ctx context.Context, tenantID string, batch asyncCommitBatch) (context.Context, trace.Span) {

@@ -53,6 +53,22 @@ func TestLoadDefaultsWriteCacheLimits(t *testing.T) {
 	}
 }
 
+func TestDefaultAutoCompactRunsBeforeCommitTailBackpressure(t *testing.T) {
+	setLocalConfigEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	tenantConfig := storage.DefaultTenantConfig()
+	threshold := tenantConfig.Maintenance.CompactCommitTailThreshold
+	if threshold == nil {
+		t.Fatal("default compact commit tail threshold is nil")
+	}
+	if *threshold >= cfg.WriteMaxCommitTail {
+		t.Fatalf("default compact threshold %d must be below write backpressure limit %d", *threshold, cfg.WriteMaxCommitTail)
+	}
+}
+
 func TestLoadDefaultsAsyncCommitBatching(t *testing.T) {
 	setLocalConfigEnv(t)
 	cfg, err := Load()

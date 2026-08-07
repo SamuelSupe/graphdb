@@ -179,7 +179,7 @@ type autoCompactDecision struct {
 }
 
 func (s *Server) autoCompactDecision(ctx context.Context, tenantID string, manifest storage.Manifest, config storage.TenantMaintenanceConfig, report *MaintenanceReport) autoCompactDecision {
-	tailThreshold := intValue(config.CompactCommitTailThreshold, 1000)
+	tailThreshold := intValue(config.CompactCommitTailThreshold, storage.DefaultCompactCommitTailThreshold)
 	tailLength := storage.ManifestCommitTailLength(manifest)
 	if tailThreshold > 0 && tailLength >= tailThreshold {
 		return autoCompactDecision{Compact: true, Reason: "commit_tail", Current: int64(tailLength), Threshold: int64(tailThreshold)}
