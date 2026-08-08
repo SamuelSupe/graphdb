@@ -73,10 +73,13 @@ This is a user-facing endpoint map. The detailed schema contract is
 | `POST` | `/v1/query/templates` | Save query template. |
 | `POST` | `/v1/query/templates/{name}/run` | Run saved query. |
 
-`/v1/entity-types` and `/v1/ci-types` use a lightweight schema catalog and may
-serve a best-effort in-process cached version (normally for up to 15 seconds).
-Pass `min_version` or `X-GraphDB-Min-Version` when the response must include at
-least a specific committed version.
+`/v1/entity-types` and `/v1/ci-types` use a lightweight schema catalog. Without
+`min_version`, they return the in-process cache or the latest compacted snapshot
+schema and do not synchronously replay the commit tail. Stale cache entries are
+returned immediately and refreshed from snapshots in the background. Pass
+`min_version` or `X-GraphDB-Min-Version` when the response must include at least
+a specific committed version; that authoritative path may replay the commit
+tail and is therefore more expensive.
 
 ## Scan And Export
 

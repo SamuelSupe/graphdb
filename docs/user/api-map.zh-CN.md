@@ -72,9 +72,11 @@
 | `POST` | `/v1/query/templates` | 保存查询模板。 |
 | `POST` | `/v1/query/templates/{name}/run` | 执行保存的查询。 |
 
-`/v1/entity-types` 和 `/v1/ci-types` 使用轻量 Schema Catalog，可能返回进程内
-best-effort 缓存版本（通常最多缓存 15 秒）。如果响应必须包含至少某个已提交版本，
-请传入 `min_version` 或 `X-GraphDB-Min-Version`。
+`/v1/entity-types` 和 `/v1/ci-types` 使用轻量 Schema Catalog。未指定
+`min_version` 时，接口返回进程内缓存或最近一次 compact 生成的 snapshot schema，
+不会在请求路径中同步回放 commit tail。过期缓存会立即返回，并在后台从 snapshot
+刷新。如果响应必须包含至少某个已提交版本，请传入 `min_version` 或
+`X-GraphDB-Min-Version`；该权威读取路径可能回放 commit tail，因此开销更高。
 
 ## 扫描与导出
 

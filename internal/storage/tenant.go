@@ -212,7 +212,7 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		MaxWriteCacheTenants:       128,
 		MaxWriteCacheBytes:         512 * 1024 * 1024,
 		MaxCITypeCatalogTenants:    4096,
-		CITypeCatalogTTL:           15 * time.Second,
+		CITypeCatalogTTL:           defaultCITypeCatalogTTL,
 		MaxRelationCatalogTenants:  4096,
 		SnapshotLoadConcurrency:    8,
 		EntityPagePackMaxBytes:     defaultEntityPagePackMaxBytes,

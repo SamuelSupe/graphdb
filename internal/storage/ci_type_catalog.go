@@ -10,6 +10,11 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 )
 
+const (
+	defaultCITypeCatalogTTL            = time.Minute
+	defaultCITypeCatalogRefreshTimeout = 30 * time.Second
+)
+
 type cachedCITypeCatalog struct {
 	manifest Manifest
 	meta     ObjectMeta
@@ -18,19 +23,21 @@ type cachedCITypeCatalog struct {
 }
 
 type ciTypeCatalogLoadStats struct {
-	source          string
-	cacheHit        bool
-	baseVersion     int64
-	manifestVersion int64
-	snapshotObjects int
-	segmentsLoaded  int
-	commitsLoaded   int
-	commitsReplayed int
-	ciTypeCommits   int
-	ciTypes         int
-	loadShared      bool
-	loadWaitMS      int64
-	cacheAgeMS      int64
+	source           string
+	cacheHit         bool
+	baseVersion      int64
+	manifestVersion  int64
+	snapshotObjects  int
+	segmentsLoaded   int
+	commitsLoaded    int
+	commitsReplayed  int
+	ciTypeCommits    int
+	ciTypes          int
+	loadShared       bool
+	loadWaitMS       int64
+	cacheAgeMS       int64
+	tailSkipped      int
+	refreshScheduled bool
 }
 
 // ListCITypesAtLeast returns a lightweight CI type projection. A request with
@@ -56,14 +63,16 @@ func (s *TenantStore) ListCITypesAtLeast(ctx context.Context, tenantID string, m
 			if !cached.cachedAt.IsZero() {
 				stats.cacheAgeMS = time.Since(cached.cachedAt).Milliseconds()
 			}
-			if s.ciTypeCatalogCacheFresh(cached, time.Now()) {
-				stats.source = "ci_type_catalog_cache_best_effort"
-				stats.cacheHit = true
-				stats.baseVersion = cached.manifest.Version
-				stats.manifestVersion = cached.manifest.Version
-				stats.ciTypes = cached.catalog.Len()
-				return cached.catalog.List(), cached.manifest, nil
+			stats.source = "ci_type_catalog_cache_best_effort"
+			stats.cacheHit = true
+			stats.baseVersion = cached.manifest.Version
+			stats.manifestVersion = cached.manifest.Version
+			stats.ciTypes = cached.catalog.Len()
+			if !s.ciTypeCatalogCacheFresh(cached, time.Now()) {
+				stats.source = "ci_type_catalog_cache_stale"
+				stats.refreshScheduled = s.startCITypeCatalogSnapshotRefresh(ctx, tenantID)
 			}
+			return cached.catalog.List(), cached.manifest, nil
 		}
 	}
 
@@ -143,10 +152,15 @@ func (s *TenantStore) ListCITypesAtLeast(ctx context.Context, tenantID string, m
 			stats.source = "snapshot_schema"
 		}
 	}
-	if stats.baseVersion < manifest.Version {
+	if stats.baseVersion < manifest.Version && (minVersion > 0 || stats.baseVersion == 0) {
 		if err = s.advanceCITypeCatalog(ctx, tenantID, manifest, stats.baseVersion, &catalog, &stats); err != nil {
 			return nil, Manifest{}, err
 		}
+	}
+	if minVersion == 0 && stats.baseVersion > 0 && stats.baseVersion < manifest.Version {
+		stats.tailSkipped = int(manifest.Version - stats.baseVersion)
+		stats.source = "snapshot_schema_best_effort"
+		manifest.Version = stats.baseVersion
 	}
 	stats.ciTypes = catalog.Len()
 	s.setCachedCITypeCatalog(tenantID, cachedCITypeCatalog{
@@ -327,15 +341,101 @@ func ciTypeCatalogTraceAttrs(stats ciTypeCatalogLoadStats) []attribute.KeyValue 
 		attribute.Bool("graphdb.ci_type_catalog.load_shared", stats.loadShared),
 		attribute.Int64("graphdb.ci_type_catalog.load_wait_ms", stats.loadWaitMS),
 		attribute.Int64("graphdb.ci_type_catalog.cache_age_ms", stats.cacheAgeMS),
+		attribute.Int("graphdb.ci_type_catalog.commit_tail_skipped", stats.tailSkipped),
+		attribute.Bool("graphdb.ci_type_catalog.refresh_scheduled", stats.refreshScheduled),
 	}
 }
 
 func (s *TenantStore) ciTypeCatalogCacheFresh(cached cachedCITypeCatalog, now time.Time) bool {
 	ttl := s.CITypeCatalogTTL
 	if ttl <= 0 {
-		ttl = 15 * time.Second
+		ttl = defaultCITypeCatalogTTL
 	}
 	return !cached.cachedAt.IsZero() && now.Sub(cached.cachedAt) < ttl
+}
+
+func (s *TenantStore) startCITypeCatalogSnapshotRefresh(parent context.Context, tenantID string) bool {
+	wait, leader := s.beginCITypeCatalogLoad(tenantID)
+	if !leader {
+		return false
+	}
+	go func() {
+		defer s.finishCITypeCatalogLoad(tenantID, wait)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), defaultCITypeCatalogRefreshTimeout)
+		defer cancel()
+		_ = s.refreshCITypeCatalogFromSnapshot(ctx, tenantID)
+	}()
+	return true
+}
+
+func (s *TenantStore) refreshCITypeCatalogFromSnapshot(ctx context.Context, tenantID string) (err error) {
+	ctx, span := startStorageSpan(ctx, "graphdb.storage.load_ci_type_catalog.refresh_snapshot",
+		tenantTraceAttr(tenantID),
+	)
+	source := ""
+	version := int64(0)
+	defer func() {
+		span.SetAttributes(
+			attribute.String("graphdb.ci_type_catalog.refresh_source", source),
+			attribute.Int64("graphdb.ci_type_catalog.refresh_version", version),
+		)
+		endStorageSpan(span, err)
+	}()
+
+	manifest, meta, err := s.getManifest(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	if loaded, ok := s.getWriteCache(tenantID); ok && cachedManifestMatches(loaded, manifest, meta) {
+		catalog, catalogErr := graph.NewCITypeCatalog(loaded.Graph.ListCITypes())
+		err = catalogErr
+		if err != nil {
+			return err
+		}
+		source = "write_cache"
+		version = manifest.Version
+		s.setCachedCITypeCatalog(tenantID, cachedCITypeCatalog{
+			manifest: cloneManifestForRelationCatalog(manifest),
+			meta:     meta,
+			catalog:  catalog,
+			cachedAt: time.Now(),
+		})
+		return nil
+	}
+	if cached, ok := s.getCachedCITypeCatalog(tenantID); ok &&
+		cached.manifest.SnapshotVersion == manifest.SnapshotVersion &&
+		cached.manifest.SnapshotKey == manifest.SnapshotKey &&
+		cached.manifest.SnapshotCatalogKey == manifest.SnapshotCatalogKey {
+		catalogVersion := cached.manifest.Version
+		cached.manifest = cloneManifestForRelationCatalog(manifest)
+		cached.manifest.Version = catalogVersion
+		cached.meta = meta
+		cached.cachedAt = time.Now()
+		source = "unchanged_snapshot"
+		version = catalogVersion
+		s.setCachedCITypeCatalog(tenantID, cached)
+		return nil
+	}
+	catalog, snapshotVersion, _, err := s.loadSnapshotCITypeCatalog(ctx, tenantID, manifest)
+	if err != nil {
+		return err
+	}
+	// A tenant without a snapshot has no cheap authoritative schema source.
+	// Keep an existing catalog rather than replacing it with an empty value.
+	if snapshotVersion == 0 && manifest.Version > 0 {
+		source = "no_snapshot"
+		return nil
+	}
+	source = "snapshot_schema"
+	version = snapshotVersion
+	manifest.Version = snapshotVersion
+	s.setCachedCITypeCatalog(tenantID, cachedCITypeCatalog{
+		manifest: cloneManifestForRelationCatalog(manifest),
+		meta:     meta,
+		catalog:  catalog,
+		cachedAt: time.Now(),
+	})
+	return nil
 }
 
 func ciTypeCatalogMatchesManifest(cached cachedCITypeCatalog, manifest Manifest, meta ObjectMeta) bool {
