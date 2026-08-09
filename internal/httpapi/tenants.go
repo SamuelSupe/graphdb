@@ -46,19 +46,46 @@ type tenantRestoreDrillRequest struct {
 }
 
 func (s *Server) listTenants(w http.ResponseWriter, r *http.Request) {
+	includeLegacy := r.URL.Query().Get("include_legacy") == "true"
+	details := r.URL.Query().Get("details") == "true"
+	setAPITraceAttributes(r.Context(),
+		attribute.Bool("graphdb.tenant.list.include_legacy", includeLegacy),
+		attribute.Bool("graphdb.tenant.list.details", details),
+		attribute.Int("graphdb.tenant.list.concurrency", storage.TenantListLoadConcurrency),
+	)
+	if details {
+		var (
+			tenants []storage.TenantInfo
+			err     error
+		)
+		if includeLegacy {
+			tenants, err = s.Store.ListTenantInfosIncludingLegacy(r.Context())
+		} else {
+			tenants, err = s.Store.ListManagedTenantInfos(r.Context())
+		}
+		if err != nil {
+			writeErrorErr(w, http.StatusBadRequest, err)
+			return
+		}
+		setAPITraceAttributes(r.Context(), attribute.Int("graphdb.tenant.list.returned", len(tenants)))
+		writeJSON(w, http.StatusOK, map[string]any{"tenants": tenants})
+		return
+	}
+
 	var (
-		tenants []storage.TenantInfo
+		tenants []storage.TenantMetadata
 		err     error
 	)
-	if r.URL.Query().Get("include_legacy") == "true" {
-		tenants, err = s.Store.ListTenantInfosIncludingLegacy(r.Context())
+	if includeLegacy {
+		tenants, err = s.Store.ListTenantMetadataIncludingLegacy(r.Context())
 	} else {
-		tenants, err = s.Store.ListManagedTenantInfos(r.Context())
+		tenants, err = s.Store.ListManagedTenantMetadata(r.Context())
 	}
 	if err != nil {
 		writeErrorErr(w, http.StatusBadRequest, err)
 		return
 	}
+	setAPITraceAttributes(r.Context(), attribute.Int("graphdb.tenant.list.returned", len(tenants)))
 	writeJSON(w, http.StatusOK, map[string]any{"tenants": tenants})
 }
 

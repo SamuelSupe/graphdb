@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
@@ -101,4 +102,45 @@ func TestHTTPTenantListUsesManagedRegistryByDefault(t *testing.T) {
 	if legacy.Code != http.StatusOK || !strings.Contains(legacy.Body.String(), `"managed-tenant"`) || !strings.Contains(legacy.Body.String(), `"legacy-tenant"`) {
 		t.Fatalf("legacy list = %d body=%s", legacy.Code, legacy.Body.String())
 	}
+}
+
+func TestHTTPTenantListDefaultsToMetadataOnly(t *testing.T) {
+	ctx := context.Background()
+	objects := storage.NewMemoryStore()
+	seed := storage.NewTenantStore(objects, "test")
+	if _, err := seed.CreateTenant(ctx, "tenant-a", storage.TenantCreateOptions{Name: "Tenant A"}); err != nil {
+		t.Fatalf("create tenant: %v", err)
+	}
+
+	countingObjects := &tenantListObjectReadCounter{ObjectStore: objects}
+	store := storage.NewTenantStore(countingObjects, "test")
+	handler := (&Server{Store: store, Mode: "all"}).Handler()
+
+	list := serveJSON(handler, http.MethodGet, "/v1/tenants", "", nil)
+	if list.Code != http.StatusOK || !strings.Contains(list.Body.String(), `"tenant_id":"tenant-a"`) {
+		t.Fatalf("metadata list = %d body=%s", list.Code, list.Body.String())
+	}
+	if strings.Contains(list.Body.String(), `"manifest_version"`) || countingObjects.manifestReads.Load() != 0 {
+		t.Fatalf("metadata list loaded manifest: reads=%d body=%s", countingObjects.manifestReads.Load(), list.Body.String())
+	}
+
+	details := serveJSON(handler, http.MethodGet, "/v1/tenants?details=true", "", nil)
+	if details.Code != http.StatusOK || !strings.Contains(details.Body.String(), `"manifest_version"`) {
+		t.Fatalf("detail list = %d body=%s", details.Code, details.Body.String())
+	}
+	if countingObjects.manifestReads.Load() != 1 {
+		t.Fatalf("detail manifest reads=%d, want 1", countingObjects.manifestReads.Load())
+	}
+}
+
+type tenantListObjectReadCounter struct {
+	storage.ObjectStore
+	manifestReads atomic.Int64
+}
+
+func (s *tenantListObjectReadCounter) GetWithMeta(ctx context.Context, key string) ([]byte, storage.ObjectMeta, error) {
+	if strings.HasSuffix(key, "/manifest.parquet") {
+		s.manifestReads.Add(1)
+	}
+	return s.ObjectStore.GetWithMeta(ctx, key)
 }

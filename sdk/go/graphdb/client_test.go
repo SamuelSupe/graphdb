@@ -65,6 +65,36 @@ func TestCommitSetsTenantHeaderAndParsesResult(t *testing.T) {
 	}
 }
 
+func TestListTenantsDetailsOption(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if r.URL.Path != "/v1/tenants" || r.Method != http.MethodGet {
+			t.Fatalf("request = %s %s", r.Method, r.URL.Path)
+		}
+		if requests == 1 {
+			if got := r.URL.Query().Get("details"); got != "" {
+				t.Fatalf("default details = %q, want empty", got)
+			}
+		} else if got := r.URL.Query().Get("details"); got != "true" {
+			t.Fatalf("explicit details = %q, want true", got)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"tenants": []map[string]any{{"tenant_id": "tenant-a"}}})
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ListTenants(context.Background(), false); err != nil {
+		t.Fatalf("list tenant metadata: %v", err)
+	}
+	if _, err := client.ListTenantsWithDetails(context.Background(), false); err != nil {
+		t.Fatalf("list tenant details: %v", err)
+	}
+}
+
 func TestCommitParsesNoopResult(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"skipped": true, "noop": true})

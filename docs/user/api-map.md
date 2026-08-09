@@ -21,7 +21,7 @@ This is a user-facing endpoint map. The detailed schema contract is
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/v1/tenants` | List managed tenants. |
+| `GET` | `/v1/tenants` | List managed tenant metadata; use `details=true` for manifest-derived version details. |
 | `POST` | `/v1/tenants` | Create tenant. |
 | `GET` | `/v1/tenants/{tenant}` | Get tenant info. |
 | `PUT` | `/v1/tenants/{tenant}` | Update tenant metadata. |

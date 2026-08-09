@@ -21,7 +21,7 @@
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
-| `GET` | `/v1/tenants` | 列出租户。 |
+| `GET` | `/v1/tenants` | 列出租户元数据；使用 `details=true` 返回由 manifest 派生的版本详情。 |
 | `POST` | `/v1/tenants` | 创建租户。 |
 | `GET` | `/v1/tenants/{tenant}` | 获取租户信息。 |
 | `PUT` | `/v1/tenants/{tenant}` | 更新租户元数据。 |

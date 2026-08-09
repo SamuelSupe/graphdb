@@ -49,8 +49,17 @@ type TenantPurgeReport struct {
 }
 
 func (c *Client) ListTenants(ctx context.Context, includeLegacy bool) ([]TenantInfo, error) {
+	return c.listTenants(ctx, includeLegacy, false)
+}
+
+func (c *Client) ListTenantsWithDetails(ctx context.Context, includeLegacy bool) ([]TenantInfo, error) {
+	return c.listTenants(ctx, includeLegacy, true)
+}
+
+func (c *Client) listTenants(ctx context.Context, includeLegacy bool, details bool) ([]TenantInfo, error) {
 	values := url.Values{}
 	setBool(values, "include_legacy", includeLegacy)
+	setBool(values, "details", details)
 	var out struct {
 		Tenants []TenantInfo `json:"tenants"`
 	}
