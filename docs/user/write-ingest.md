@@ -70,6 +70,12 @@ the buffered requests when the configured delay, request, mutation, or byte
 threshold is reached. Because the buffer is in process memory, an ungraceful
 process loss can discard requests that have not yet flushed.
 
+Within a pending tenant batch, exact duplicate entity, edge, relation-type, and
+CI-type upserts are retained once. Flush request, mutation, and byte thresholds
+use the effective retained work; response and tracing fields expose both the
+accepted and effective counts. Distinct updates to the same resource remain in
+order, so source-priority and merge behavior are unchanged.
+
 ```sh
 curl -sS -X POST "$WRITER/v1/async_commits" \
   -H 'X-Tenant-ID: demo' \

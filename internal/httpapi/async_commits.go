@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"sync"
 	"time"
 
@@ -75,26 +76,45 @@ type AsyncCommitRequest struct {
 }
 
 type AsyncCommitResult struct {
-	Accepted          bool       `json:"accepted"`
-	Noop              bool       `json:"noop,omitempty"`
-	BufferedRequests  int        `json:"buffered_requests"`
-	BufferedMutations int        `json:"buffered_mutations"`
-	BufferedBytes     int64      `json:"buffered_bytes"`
-	FlushTriggered    bool       `json:"flush_triggered"`
-	FlushDeadline     *time.Time `json:"flush_deadline,omitempty"`
+	Accepted                   bool       `json:"accepted"`
+	Noop                       bool       `json:"noop,omitempty"`
+	BufferedRequests           int        `json:"buffered_requests"`
+	BufferedMutations          int        `json:"buffered_mutations"`
+	BufferedEffectiveRequests  int        `json:"buffered_effective_requests"`
+	BufferedEffectiveMutations int        `json:"buffered_effective_mutations"`
+	BufferedDuplicateMutations int        `json:"buffered_duplicate_mutations"`
+	BufferedBytes              int64      `json:"buffered_bytes"`
+	FlushTriggered             bool       `json:"flush_triggered"`
+	FlushDeadline              *time.Time `json:"flush_deadline,omitempty"`
 }
 
 type asyncCommitBatch struct {
-	Mutations      graph.Mutations
-	Requests       int
-	MutationsCount int
-	Bytes          int64
-	OldestAt       time.Time
-	FlushAttempt   int
-	FlushTrigger   string
-	MaxRetries     int
-	DropOnFailure  bool
-	TraceLinks     []trace.Link
+	Mutations          graph.Mutations
+	Requests           int
+	MutationsCount     int
+	EffectiveRequests  int
+	EffectiveMutations int
+	DuplicateMutations int
+	Bytes              int64
+	OldestAt           time.Time
+	FlushAttempt       int
+	FlushTrigger       string
+	MaxRetries         int
+	DropOnFailure      bool
+	TraceLinks         []trace.Link
+	deduper            *asyncMutationDeduper
+}
+
+type asyncMutationDeduper struct {
+	ciTypes       map[string]int
+	relationTypes map[string]int
+	entities      map[string]int
+	edges         map[string]int
+}
+
+type asyncMutationAppendStats struct {
+	Effective  int
+	Duplicates int
 }
 
 type asyncTenantBuffer struct {
@@ -302,6 +322,9 @@ func (s *Server) asyncCommit(w http.ResponseWriter, r *http.Request) {
 		enqueueSpan.SetAttributes(
 			attribute.Int("graphdb.async_commit.buffered_requests", result.BufferedRequests),
 			attribute.Int("graphdb.async_commit.buffered_mutations", result.BufferedMutations),
+			attribute.Int("graphdb.async_commit.buffered_effective_requests", result.BufferedEffectiveRequests),
+			attribute.Int("graphdb.async_commit.buffered_effective_mutations", result.BufferedEffectiveMutations),
+			attribute.Int("graphdb.async_commit.buffered_duplicate_mutations", result.BufferedDuplicateMutations),
 			attribute.Int64("graphdb.async_commit.buffered_bytes", result.BufferedBytes),
 			attribute.Bool("graphdb.async_commit.flush_triggered", result.FlushTriggered),
 		)
@@ -340,11 +363,21 @@ func (b *asyncCommitBuffer) EnqueueContext(ctx context.Context, tenantID string,
 	if tenant.pending.Requests == 0 {
 		tenant.pending.OldestAt = now
 	}
-	appendMutations(&tenant.pending.Mutations, mutations)
+	appendStats := appendAsyncMutations(&tenant.pending, mutations)
+	effectiveMutationTotal := mutationTotal - appendStats.Duplicates
+	if effectiveMutationTotal < appendStats.Effective {
+		effectiveMutationTotal = appendStats.Effective
+	}
+	effectivePayloadBytes := asyncCommitEffectivePayloadBytes(payloadBytes, mutationTotal, effectiveMutationTotal)
 	tenant.pending.Requests++
 	tenant.pending.MutationsCount += mutationTotal
-	tenant.pending.Bytes += payloadBytes
-	b.totalBytes += payloadBytes
+	tenant.pending.EffectiveMutations += effectiveMutationTotal
+	tenant.pending.DuplicateMutations += appendStats.Duplicates
+	if effectiveMutationTotal > 0 {
+		tenant.pending.EffectiveRequests++
+	}
+	tenant.pending.Bytes += effectivePayloadBytes
+	b.totalBytes += effectivePayloadBytes
 	if spanContext := trace.SpanContextFromContext(ctx); spanContext.IsValid() &&
 		len(tenant.pending.TraceLinks) < asyncCommitMaxTraceLinks {
 		tenant.pending.TraceLinks = append(tenant.pending.TraceLinks, trace.Link{SpanContext: spanContext})
@@ -355,11 +388,14 @@ func (b *asyncCommitBuffer) EnqueueContext(ctx context.Context, tenantID string,
 		b.scheduleTenantLocked(tenantID, tenant, b.nextFlushAtLocked(tenant, now))
 	}
 	result := AsyncCommitResult{
-		Accepted:          true,
-		BufferedRequests:  tenant.pending.Requests + tenant.inFlight.Requests,
-		BufferedMutations: tenant.pending.MutationsCount + tenant.inFlight.MutationsCount,
-		BufferedBytes:     tenant.pending.Bytes + tenant.inFlight.Bytes,
-		FlushTriggered:    triggered,
+		Accepted:                   true,
+		BufferedRequests:           tenant.pending.Requests + tenant.inFlight.Requests,
+		BufferedMutations:          tenant.pending.MutationsCount + tenant.inFlight.MutationsCount,
+		BufferedEffectiveRequests:  tenant.pending.EffectiveRequests + tenant.inFlight.EffectiveRequests,
+		BufferedEffectiveMutations: tenant.pending.EffectiveMutations + tenant.inFlight.EffectiveMutations,
+		BufferedDuplicateMutations: tenant.pending.DuplicateMutations + tenant.inFlight.DuplicateMutations,
+		BufferedBytes:              tenant.pending.Bytes + tenant.inFlight.Bytes,
+		FlushTriggered:             triggered,
 	}
 	if tenant.pending.Requests > 0 && !tenant.flushing {
 		deadline := b.nextFlushAtLocked(tenant, now)
@@ -368,6 +404,17 @@ func (b *asyncCommitBuffer) EnqueueContext(ctx context.Context, tenantID string,
 	b.mu.Unlock()
 	b.recordAsyncCommitEvictions(ctx, evictions)
 	return result, nil
+}
+
+func asyncCommitEffectivePayloadBytes(payloadBytes int64, mutations int, effectiveMutations int) int64 {
+	if payloadBytes <= 0 || effectiveMutations <= 0 {
+		return 0
+	}
+	if mutations <= 0 || effectiveMutations >= mutations {
+		return payloadBytes
+	}
+	effectiveBytes := payloadBytes * int64(effectiveMutations) / int64(mutations)
+	return max(effectiveBytes, 1)
 }
 
 func (b *asyncCommitBuffer) makeRoomForIncomingLocked(incomingBytes int64) ([]asyncCommitEviction, error) {
@@ -543,8 +590,8 @@ func (b *asyncCommitBuffer) maybeStartFlushLocked(tenantID string, tenant *async
 		b.scheduleTenantLocked(tenantID, tenant, tenant.retryNotBefore)
 		return false
 	}
-	thresholdReached := tenant.pending.Requests >= b.config.MaxRequests ||
-		tenant.pending.MutationsCount >= b.config.MaxMutations ||
+	thresholdReached := tenant.pending.EffectiveRequests >= b.config.MaxRequests ||
+		tenant.pending.EffectiveMutations >= b.config.MaxMutations ||
 		tenant.pending.Bytes >= b.config.MaxBytes
 	timeReached := !tenant.pending.OldestAt.IsZero() && !now.Before(tenant.pending.OldestAt.Add(b.config.MaxDelay))
 	if !thresholdReached && !timeReached {
@@ -554,9 +601,9 @@ func (b *asyncCommitBuffer) maybeStartFlushLocked(tenantID string, tenant *async
 	switch {
 	case batch.FlushAttempt > 0:
 		batch.FlushTrigger = asyncCommitFlushTriggerRetry
-	case tenant.pending.Requests >= b.config.MaxRequests:
+	case tenant.pending.EffectiveRequests >= b.config.MaxRequests:
 		batch.FlushTrigger = asyncCommitFlushTriggerMaxRequests
-	case tenant.pending.MutationsCount >= b.config.MaxMutations:
+	case tenant.pending.EffectiveMutations >= b.config.MaxMutations:
 		batch.FlushTrigger = asyncCommitFlushTriggerMaxMutations
 	case tenant.pending.Bytes >= b.config.MaxBytes:
 		batch.FlushTrigger = asyncCommitFlushTriggerMaxBytes
@@ -778,16 +825,45 @@ func prependAsyncCommitBatch(first asyncCommitBatch, second asyncCommitBatch) as
 	if second.Requests == 0 {
 		return first
 	}
-	merged := first
-	appendMutations(&merged.Mutations, second.Mutations)
-	merged.Requests += second.Requests
-	merged.MutationsCount += second.MutationsCount
-	merged.Bytes += second.Bytes
-	merged.TraceLinks = appendAsyncCommitTraceLinks(merged.TraceLinks, second.TraceLinks)
+	merged := asyncCommitBatch{
+		Requests:           first.Requests + second.Requests,
+		MutationsCount:     first.MutationsCount + second.MutationsCount,
+		EffectiveRequests:  asyncCommitBatchEffectiveRequests(first) + asyncCommitBatchEffectiveRequests(second),
+		EffectiveMutations: asyncCommitBatchEffectiveMutations(first) + asyncCommitBatchEffectiveMutations(second),
+		DuplicateMutations: first.DuplicateMutations + second.DuplicateMutations,
+		Bytes:              first.Bytes + second.Bytes,
+		OldestAt:           first.OldestAt,
+		FlushAttempt:       first.FlushAttempt,
+		FlushTrigger:       first.FlushTrigger,
+		MaxRetries:         first.MaxRetries,
+		DropOnFailure:      first.DropOnFailure,
+		TraceLinks:         appendAsyncCommitTraceLinks(first.TraceLinks, second.TraceLinks),
+	}
+	appendAsyncMutations(&merged, first.Mutations)
+	secondStats := appendAsyncMutations(&merged, second.Mutations)
+	merged.EffectiveMutations = max(merged.EffectiveMutations-secondStats.Duplicates, 0)
+	merged.DuplicateMutations += secondStats.Duplicates
+	if secondStats.Duplicates >= asyncCommitBatchEffectiveMutations(second) {
+		merged.EffectiveRequests = max(merged.EffectiveRequests-asyncCommitBatchEffectiveRequests(second), 0)
+	}
 	if merged.OldestAt.IsZero() || (!second.OldestAt.IsZero() && second.OldestAt.Before(merged.OldestAt)) {
 		merged.OldestAt = second.OldestAt
 	}
 	return merged
+}
+
+func asyncCommitBatchEffectiveRequests(batch asyncCommitBatch) int {
+	if batch.EffectiveRequests > 0 || batch.Requests == 0 {
+		return batch.EffectiveRequests
+	}
+	return batch.Requests
+}
+
+func asyncCommitBatchEffectiveMutations(batch asyncCommitBatch) int {
+	if batch.EffectiveMutations > 0 || batch.MutationsCount == 0 {
+		return batch.EffectiveMutations
+	}
+	return batch.MutationsCount
 }
 
 func appendAsyncCommitTraceLinks(target []trace.Link, source []trace.Link) []trace.Link {
@@ -816,6 +892,105 @@ func appendMutations(target *graph.Mutations, source graph.Mutations) {
 	target.DeleteEdgeRequests = append(target.DeleteEdgeRequests, source.DeleteEdgeRequests...)
 	target.MergeEntities = append(target.MergeEntities, source.MergeEntities...)
 	target.SplitEntities = append(target.SplitEntities, source.SplitEntities...)
+}
+
+func appendAsyncMutations(target *asyncCommitBatch, source graph.Mutations) asyncMutationAppendStats {
+	target.ensureMutationDeduper()
+	duplicates := 0
+	for _, ciType := range source.UpsertCITypes {
+		if appendUniqueAsyncMutation(&target.Mutations.UpsertCITypes, target.deduper.ciTypes, ciType.Name, ciType) {
+			duplicates++
+		}
+	}
+	target.Mutations.DeleteCITypes = append(target.Mutations.DeleteCITypes, source.DeleteCITypes...)
+	for _, relationType := range source.UpsertRelationTypes {
+		if appendUniqueAsyncMutation(&target.Mutations.UpsertRelationTypes, target.deduper.relationTypes, relationType.Name, relationType) {
+			duplicates++
+		}
+	}
+	target.Mutations.DeleteRelationTypes = append(target.Mutations.DeleteRelationTypes, source.DeleteRelationTypes...)
+	for _, entity := range source.UpsertEntities {
+		if appendUniqueAsyncMutation(&target.Mutations.UpsertEntities, target.deduper.entities, asyncEntityMutationKey(entity), entity) {
+			duplicates++
+		}
+	}
+	target.Mutations.ConditionalEntities = append(target.Mutations.ConditionalEntities, source.ConditionalEntities...)
+	target.Mutations.DeleteEntities = append(target.Mutations.DeleteEntities, source.DeleteEntities...)
+	target.Mutations.DeleteEntityRequests = append(target.Mutations.DeleteEntityRequests, source.DeleteEntityRequests...)
+	target.Mutations.MarkSourceStale = append(target.Mutations.MarkSourceStale, source.MarkSourceStale...)
+	for _, edge := range source.UpsertEdges {
+		if appendUniqueAsyncMutation(&target.Mutations.UpsertEdges, target.deduper.edges, asyncEdgeMutationKey(edge), edge) {
+			duplicates++
+		}
+	}
+	target.Mutations.DeleteEdges = append(target.Mutations.DeleteEdges, source.DeleteEdges...)
+	target.Mutations.DeleteEdgeRequests = append(target.Mutations.DeleteEdgeRequests, source.DeleteEdgeRequests...)
+	target.Mutations.MergeEntities = append(target.Mutations.MergeEntities, source.MergeEntities...)
+	target.Mutations.SplitEntities = append(target.Mutations.SplitEntities, source.SplitEntities...)
+	return asyncMutationAppendStats{
+		Effective:  max(mutationCount(source)-duplicates, 0),
+		Duplicates: duplicates,
+	}
+}
+
+func (b *asyncCommitBatch) ensureMutationDeduper() {
+	if b.deduper != nil {
+		return
+	}
+	b.deduper = &asyncMutationDeduper{
+		ciTypes:       make(map[string]int, len(b.Mutations.UpsertCITypes)),
+		relationTypes: make(map[string]int, len(b.Mutations.UpsertRelationTypes)),
+		entities:      make(map[string]int, len(b.Mutations.UpsertEntities)),
+		edges:         make(map[string]int, len(b.Mutations.UpsertEdges)),
+	}
+	indexAsyncMutations(b.deduper.ciTypes, b.Mutations.UpsertCITypes, func(value graph.CIType) string { return value.Name })
+	indexAsyncMutations(b.deduper.relationTypes, b.Mutations.UpsertRelationTypes, func(value graph.RelationType) string { return value.Name })
+	indexAsyncMutations(b.deduper.entities, b.Mutations.UpsertEntities, asyncEntityMutationKey)
+	indexAsyncMutations(b.deduper.edges, b.Mutations.UpsertEdges, asyncEdgeMutationKey)
+}
+
+func appendUniqueAsyncMutation[T any](target *[]T, indexes map[string]int, key string, value T) bool {
+	if key != "" {
+		if index, ok := indexes[key]; ok && reflect.DeepEqual((*target)[index], value) {
+			return true
+		}
+	}
+	*target = append(*target, value)
+	if key != "" {
+		indexes[key] = len(*target) - 1
+	}
+	return false
+}
+
+func indexAsyncMutations[T any](indexes map[string]int, values []T, key func(T) string) {
+	for index, value := range values {
+		if mutationKey := key(value); mutationKey != "" {
+			indexes[mutationKey] = index
+		}
+	}
+}
+
+func asyncEntityMutationKey(entity graph.Entity) string {
+	if entity.ID != "" {
+		return "id\x00" + entity.ID
+	}
+	if entity.Source != "" && entity.ExternalID != "" {
+		return "source\x00" + entity.Kind + "\x00" + entity.Source + "\x00" + entity.ExternalID
+	}
+	return ""
+}
+
+func asyncEdgeMutationKey(edge graph.Edge) string {
+	if edge.ID != "" {
+		return "id\x00" + edge.ID
+	}
+	if edge.Type != "" && edge.From != "" && edge.To != "" {
+		return "triple\x00" + edge.Type + "\x00" + edge.From + "\x00" + edge.To
+	}
+	if edge.Source != "" && edge.ExternalID != "" {
+		return "source\x00" + edge.Source + "\x00" + edge.ExternalID
+	}
+	return ""
 }
 
 func (s *Server) persistAsyncCommitBatch(ctx context.Context, tenantID string, batch asyncCommitBatch) (err error) {
@@ -847,7 +1022,9 @@ func (s *Server) persistAsyncCommitBatch(ctx context.Context, tenantID string, b
 		endHTTPSpan(admissionSpan, err)
 		s.obs().Metrics.RecordWriteAdmissionQueue(tenantID, "rejected", waited)
 		s.auditError(ctx, "async_commit_flush_failed", tenantID, err, map[string]any{
-			"requests": batch.Requests, "mutations": batch.MutationsCount, "bytes": batch.Bytes,
+			"requests": batch.Requests, "mutations": batch.MutationsCount,
+			"effective_requests": batch.EffectiveRequests, "effective_mutations": batch.EffectiveMutations,
+			"duplicate_mutations": batch.DuplicateMutations, "bytes": batch.Bytes,
 		})
 		return err
 	}
@@ -863,7 +1040,9 @@ func (s *Server) persistAsyncCommitBatch(ctx context.Context, tenantID string, b
 			s.invalidate(tenantID)
 		}
 		s.auditError(ctx, "async_commit_flush_failed", tenantID, err, map[string]any{
-			"requests": batch.Requests, "mutations": batch.MutationsCount, "bytes": batch.Bytes,
+			"requests": batch.Requests, "mutations": batch.MutationsCount,
+			"effective_requests": batch.EffectiveRequests, "effective_mutations": batch.EffectiveMutations,
+			"duplicate_mutations": batch.DuplicateMutations, "bytes": batch.Bytes,
 		})
 		return err
 	}
@@ -874,7 +1053,9 @@ func (s *Server) persistAsyncCommitBatch(ctx context.Context, tenantID string, b
 	s.invalidate(tenantID)
 	s.recordSuppressed(tenantID, result.Suppressed)
 	s.auditInfo(ctx, "async_commit_flushed", tenantID, map[string]any{
-		"requests": batch.Requests, "mutations": batch.MutationsCount, "bytes": batch.Bytes,
+		"requests": batch.Requests, "mutations": batch.MutationsCount,
+		"effective_requests": batch.EffectiveRequests, "effective_mutations": batch.EffectiveMutations,
+		"duplicate_mutations": batch.DuplicateMutations, "bytes": batch.Bytes,
 		"version": result.Version, "skipped": result.Skipped, "suppressed": len(result.Suppressed),
 	})
 	status = writeMetricStatusOK
@@ -956,11 +1137,22 @@ func startAsyncCommitFlushSpan(ctx context.Context, tenantID string, batch async
 			attribute.Bool("graphdb.async_commit.flush.final_attempt", batch.DropOnFailure),
 			attribute.Int("graphdb.async_commit.flush.requests", batch.Requests),
 			attribute.Int("graphdb.async_commit.flush.mutations", batch.MutationsCount),
+			attribute.Int("graphdb.async_commit.flush.effective_requests", batch.EffectiveRequests),
+			attribute.Int("graphdb.async_commit.flush.effective_mutations", batch.EffectiveMutations),
+			attribute.Int("graphdb.async_commit.flush.duplicate_mutations", batch.DuplicateMutations),
+			attribute.Float64("graphdb.async_commit.flush.coalesce_ratio", asyncCommitCoalesceRatio(batch)),
 			attribute.Int64("graphdb.async_commit.flush.bytes", batch.Bytes),
 			attribute.Int64("graphdb.async_commit.flush.age_ms", age.Milliseconds()),
 			attribute.Int("graphdb.async_commit.flush.trace_links", len(batch.TraceLinks)),
 		),
 	)
+}
+
+func asyncCommitCoalesceRatio(batch asyncCommitBatch) float64 {
+	if batch.MutationsCount <= 0 {
+		return 0
+	}
+	return float64(batch.DuplicateMutations) / float64(batch.MutationsCount)
 }
 
 func endAsyncCommitFlushSpan(span trace.Span, result storage.CommitResult, flushResult string, err error) {
@@ -984,20 +1176,24 @@ func endAsyncCommitFlushSpan(span trace.Span, result storage.CommitResult, flush
 
 func (s *Server) recordAsyncCommitBatch(tenantID string, batch asyncCommitBatch, status string, duration time.Duration) {
 	s.obs().Metrics.RecordWriteRequest(tenantID, asyncCommitFlushOperation, status, duration)
-	s.obs().Metrics.RecordWriteMutations(tenantID, asyncCommitFlushOperation, batch.MutationsCount)
+	s.obs().Metrics.RecordWriteMutations(tenantID, asyncCommitFlushOperation, batch.EffectiveMutations)
 	s.obs().Metrics.RecordWriteBatchSize(tenantID, asyncCommitFlushOperation, batch.Requests)
 }
 
 func (s *Server) recordDroppedAsyncCommitBatch(ctx context.Context, tenantID string, batch asyncCommitBatch, err error) {
 	s.auditError(ctx, "async_commit_flush_dropped", tenantID, err, map[string]any{
-		"requests": batch.Requests, "mutations": batch.MutationsCount, "bytes": batch.Bytes,
+		"requests": batch.Requests, "mutations": batch.MutationsCount,
+		"effective_requests": batch.EffectiveRequests, "effective_mutations": batch.EffectiveMutations,
+		"duplicate_mutations": batch.DuplicateMutations, "bytes": batch.Bytes,
 		"attempt": batch.FlushAttempt, "max_retries": batch.MaxRetries,
 	})
 }
 
 func (s *Server) recordEvictedAsyncCommitBatch(ctx context.Context, tenantID string, batch asyncCommitBatch) {
 	s.auditError(ctx, "async_commit_buffer_evicted", tenantID, errAsyncCommitBufferCapacity, map[string]any{
-		"requests": batch.Requests, "mutations": batch.MutationsCount, "bytes": batch.Bytes,
+		"requests": batch.Requests, "mutations": batch.MutationsCount,
+		"effective_requests": batch.EffectiveRequests, "effective_mutations": batch.EffectiveMutations,
+		"duplicate_mutations": batch.DuplicateMutations, "bytes": batch.Bytes,
 		"oldest_at": batch.OldestAt,
 	})
 }

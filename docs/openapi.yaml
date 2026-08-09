@@ -2022,7 +2022,7 @@ components:
           $ref: '#/components/schemas/Mutations'
     AsyncCommitResult:
       type: object
-      required: [accepted, buffered_requests, buffered_mutations, buffered_bytes, flush_triggered]
+      required: [accepted, buffered_requests, buffered_mutations, buffered_effective_requests, buffered_effective_mutations, buffered_duplicate_mutations, buffered_bytes, flush_triggered]
       properties:
         accepted:
           type: boolean
@@ -2035,7 +2035,16 @@ components:
           description: Requests currently buffered or being flushed for this tenant.
         buffered_mutations:
           type: integer
-          description: Mutations currently buffered or being flushed for this tenant.
+          description: Mutations accepted before exact duplicate coalescing for this tenant.
+        buffered_effective_requests:
+          type: integer
+          description: Requests that contributed at least one effective mutation to the current tenant batches.
+        buffered_effective_mutations:
+          type: integer
+          description: Mutations retained after exact duplicate coalescing for the current tenant batches.
+        buffered_duplicate_mutations:
+          type: integer
+          description: Exact duplicate upserts removed from the current tenant batches.
         buffered_bytes:
           type: integer
           format: int64

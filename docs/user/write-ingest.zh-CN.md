@@ -64,6 +64,11 @@ curl -sS -X POST "$WRITER/v1/commits" \
 后台会把缓存请求合并为一次提交。由于数据暂存在进程内存，进程异常退出时
 尚未 flush 的请求可能丢失。
 
+同一租户的 pending batch 会只保留一份完全相同的实体、边、关系类型和 CI
+type upsert。flush 的请求数、mutation 数和字节数阈值按去重后的有效工作量
+计算；响应与 tracing 会同时记录接收量和有效量。同一资源内容不同的更新仍
+按原顺序保留，因此不会改变来源优先级和字段合并语义。
+
 ```sh
 curl -sS -X POST "$WRITER/v1/async_commits" \
   -H 'X-Tenant-ID: demo' \

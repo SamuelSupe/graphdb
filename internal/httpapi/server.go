@@ -264,6 +264,9 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		attribute.Bool("graphdb.commit.async_merge_enabled", s.AsyncCommitConfig.MergeOnCommit),
 		attribute.Int("graphdb.commit.async_requests_merged", pendingAsync.Requests),
 		attribute.Int("graphdb.commit.async_mutations_merged", pendingAsync.MutationsCount),
+		attribute.Int("graphdb.commit.async_effective_requests_merged", pendingAsync.EffectiveRequests),
+		attribute.Int("graphdb.commit.async_effective_mutations_merged", pendingAsync.EffectiveMutations),
+		attribute.Int("graphdb.commit.async_duplicate_mutations_merged", pendingAsync.DuplicateMutations),
 	)
 
 	storeCtx, storeSpan := tracer.Start(writeCtx, "graphdb.commit.store_commit", trace.WithAttributes(append([]attribute.KeyValue{
@@ -272,6 +275,9 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		attribute.Bool("graphdb.write_execution.timeout_overridden", executionTimeout != nil),
 		attribute.Int("graphdb.commit.async_requests_merged", pendingAsync.Requests),
 		attribute.Int("graphdb.commit.async_mutations_merged", pendingAsync.MutationsCount),
+		attribute.Int("graphdb.commit.async_effective_requests_merged", pendingAsync.EffectiveRequests),
+		attribute.Int("graphdb.commit.async_effective_mutations_merged", pendingAsync.EffectiveMutations),
+		attribute.Int("graphdb.commit.async_duplicate_mutations_merged", pendingAsync.DuplicateMutations),
 	}, commitRequestAttributes(request)...)...))
 	asyncFlushCtx := storeCtx
 	var asyncFlushSpan trace.Span
@@ -365,6 +371,8 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 	s.auditInfo(r.Context(), "commit_applied", tenantID, map[string]any{
 		"version": result.Version, "suppressed": len(result.Suppressed), "canonical_entities": len(result.CanonicalEntities), "canonical_edges": len(result.CanonicalEdges),
 		"async_requests_merged": pendingAsync.Requests, "async_mutations_merged": pendingAsync.MutationsCount,
+		"async_effective_requests_merged": pendingAsync.EffectiveRequests, "async_effective_mutations_merged": pendingAsync.EffectiveMutations,
+		"async_duplicate_mutations_merged": pendingAsync.DuplicateMutations,
 	})
 	endHTTPSpan(afterSpan, nil)
 	span.SetAttributes(

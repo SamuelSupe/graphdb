@@ -821,6 +821,9 @@ func TestHTTPAsyncCommitFlushTraceLinksIntakeAndStorage(t *testing.T) {
 	assertSpanAttribute(t, flush, "graphdb.async_commit.flush.attempt", int64(1))
 	assertSpanAttribute(t, flush, "graphdb.async_commit.flush.requests", int64(1))
 	assertSpanAttribute(t, flush, "graphdb.async_commit.flush.mutations", int64(2))
+	assertSpanAttribute(t, flush, "graphdb.async_commit.flush.effective_requests", int64(1))
+	assertSpanAttribute(t, flush, "graphdb.async_commit.flush.effective_mutations", int64(2))
+	assertSpanAttribute(t, flush, "graphdb.async_commit.flush.duplicate_mutations", int64(0))
 	assertSpanAttribute(t, flush, "graphdb.async_commit.flush.trace_links", int64(1))
 	assertSpanAttribute(t, flush, "graphdb.async_commit.flush.result", asyncCommitFlushResultOK)
 	assertSpanAttribute(t, flush, "graphdb.commit.version", int64(1))
@@ -834,6 +837,56 @@ func TestHTTPAsyncCommitFlushTraceLinksIntakeAndStorage(t *testing.T) {
 	if storageCommit.Parent().SpanID() != flush.SpanContext().SpanID() {
 		t.Fatalf("storage commit parent = %s, want flush span %s", storageCommit.Parent().SpanID(), flush.SpanContext().SpanID())
 	}
+}
+
+func TestHTTPAsyncCommitFlushTraceReportsCoalescedMutations(t *testing.T) {
+	recorder := installSpanRecorder(t)
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	server := &Server{
+		Store: store,
+		Mode:  "all",
+		AsyncCommitConfig: AsyncCommitConfig{
+			MaxDelay:     time.Hour,
+			MaxRequests:  2,
+			MaxMutations: 100,
+			MaxBytes:     1 << 20,
+		},
+	}
+	handler := server.Handler()
+	entityA := AsyncCommitRequest{Mutations: graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
+	}}
+	for index := 0; index < 2; index++ {
+		response := serveJSON(handler, http.MethodPost, "/v1/async_commits", "tenant-a", entityA)
+		if response.Code != http.StatusAccepted {
+			t.Fatalf("async commit %d = %d body=%s", index, response.Code, response.Body.String())
+		}
+		if index == 1 {
+			var result AsyncCommitResult
+			if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+				t.Fatalf("decode duplicate response: %v", err)
+			}
+			if result.FlushTriggered || result.BufferedEffectiveRequests != 1 ||
+				result.BufferedEffectiveMutations != 1 || result.BufferedDuplicateMutations != 1 {
+				t.Fatalf("duplicate response = %#v", result)
+			}
+		}
+	}
+	response := serveJSON(handler, http.MethodPost, "/v1/async_commits", "tenant-a", AsyncCommitRequest{
+		Mutations: graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:b", Kind: "host"}}},
+	})
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("second effective async commit = %d body=%s", response.Code, response.Body.String())
+	}
+	waitForAsyncEntity(t, store, "tenant-a", "host:b")
+	shutdownAsyncServer(t, server)
+
+	flush := requireRecordedSpan(t, recorder.Ended(), asyncCommitFlushSpanName)
+	assertSpanAttribute(t, flush, "graphdb.async_commit.flush.requests", int64(3))
+	assertSpanAttribute(t, flush, "graphdb.async_commit.flush.mutations", int64(3))
+	assertSpanAttribute(t, flush, "graphdb.async_commit.flush.effective_requests", int64(2))
+	assertSpanAttribute(t, flush, "graphdb.async_commit.flush.effective_mutations", int64(2))
+	assertSpanAttribute(t, flush, "graphdb.async_commit.flush.duplicate_mutations", int64(1))
 }
 
 func TestHTTPAsyncCommitCompactsLongCommitTailBeforeDroppingBatch(t *testing.T) {
@@ -1463,6 +1516,193 @@ func TestAsyncCommitBufferFlushesAtMutationAndByteThresholds(t *testing.T) {
 				t.Fatalf("close: %v", err)
 			}
 		})
+	}
+}
+
+func TestAsyncCommitBufferCoalescesExactUpserts(t *testing.T) {
+	buffer := newAsyncCommitBuffer(AsyncCommitConfig{
+		MaxDelay:     time.Hour,
+		MaxRequests:  100,
+		MaxMutations: 100,
+		MaxBytes:     1 << 20,
+	}, func(_ context.Context, _ string, _ asyncCommitBatch) error {
+		return nil
+	})
+	mutations := graph.Mutations{
+		UpsertCITypes: []graph.CIType{{Name: "host", DisplayName: "Host"}},
+		UpsertRelationTypes: []graph.RelationType{{
+			Name: "runs_on", FromKind: "service", ToKind: "host", Directed: true,
+		}},
+		UpsertEntities: []graph.Entity{{
+			ID: "host:a", Kind: "host", Fields: graph.Fields{"name": "a"},
+		}},
+		UpsertEdges: []graph.Edge{{
+			ID: "edge:a", Type: "runs_on", From: "service:a", To: "host:a",
+		}},
+	}
+	first, err := buffer.Enqueue("tenant-a", mutations, 4, 400)
+	if err != nil {
+		t.Fatalf("enqueue first: %v", err)
+	}
+	second, err := buffer.Enqueue("tenant-a", mutations, 4, 400)
+	if err != nil {
+		t.Fatalf("enqueue duplicate: %v", err)
+	}
+	if first.BufferedEffectiveMutations != 4 || first.BufferedDuplicateMutations != 0 {
+		t.Fatalf("first result = %#v", first)
+	}
+	if second.BufferedRequests != 2 || second.BufferedMutations != 8 ||
+		second.BufferedEffectiveRequests != 1 || second.BufferedEffectiveMutations != 4 ||
+		second.BufferedDuplicateMutations != 4 || second.BufferedBytes != 400 {
+		t.Fatalf("duplicate result = %#v", second)
+	}
+
+	batch := buffer.takePendingForCommit("tenant-a")
+	buffer.consumeDetachedBatch(batch)
+	if batch.Requests != 2 || batch.MutationsCount != 8 || batch.EffectiveRequests != 1 ||
+		batch.EffectiveMutations != 4 || batch.DuplicateMutations != 4 {
+		t.Fatalf("coalesced batch counters = %#v", batch)
+	}
+	if len(batch.Mutations.UpsertCITypes) != 1 || len(batch.Mutations.UpsertRelationTypes) != 1 ||
+		len(batch.Mutations.UpsertEntities) != 1 || len(batch.Mutations.UpsertEdges) != 1 {
+		t.Fatalf("coalesced mutations = %#v", batch.Mutations)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := buffer.Close(ctx); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}
+
+func TestAsyncCommitBufferPreservesChangedUpdatesToSameEntity(t *testing.T) {
+	buffer := newAsyncCommitBuffer(AsyncCommitConfig{
+		MaxDelay:     time.Hour,
+		MaxRequests:  100,
+		MaxMutations: 100,
+		MaxBytes:     1 << 20,
+	}, func(_ context.Context, _ string, _ asyncCommitBatch) error {
+		return nil
+	})
+	for _, name := range []string{"first", "second", "first"} {
+		_, err := buffer.Enqueue("tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{
+			ID: "host:a", Kind: "host", Fields: graph.Fields{"name": name},
+		}}}, 1, 100)
+		if err != nil {
+			t.Fatalf("enqueue %q: %v", name, err)
+		}
+	}
+	batch := buffer.takePendingForCommit("tenant-a")
+	buffer.consumeDetachedBatch(batch)
+	if len(batch.Mutations.UpsertEntities) != 3 || batch.EffectiveMutations != 3 || batch.DuplicateMutations != 0 {
+		t.Fatalf("changed updates were coalesced: %#v", batch)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := buffer.Close(ctx); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}
+
+func TestAsyncCommitBufferThresholdsUseEffectiveWork(t *testing.T) {
+	persisted := make(chan asyncCommitBatch, 1)
+	buffer := newAsyncCommitBuffer(AsyncCommitConfig{
+		MaxDelay:     time.Hour,
+		MaxRequests:  2,
+		MaxMutations: 2,
+		MaxBytes:     1 << 20,
+	}, func(_ context.Context, _ string, batch asyncCommitBatch) error {
+		persisted <- batch
+		return nil
+	})
+	entityA := graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}}}
+	if result, err := buffer.Enqueue("tenant-a", entityA, 1, 100); err != nil || result.FlushTriggered {
+		t.Fatalf("enqueue first = result:%#v err:%v", result, err)
+	}
+	if result, err := buffer.Enqueue("tenant-a", entityA, 1, 100); err != nil || result.FlushTriggered {
+		t.Fatalf("enqueue duplicate = result:%#v err:%v", result, err)
+	}
+	select {
+	case batch := <-persisted:
+		t.Fatalf("duplicate request triggered flush: %#v", batch)
+	default:
+	}
+	result, err := buffer.Enqueue("tenant-a", graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:b", Kind: "host"}},
+	}, 1, 100)
+	if err != nil || !result.FlushTriggered {
+		t.Fatalf("enqueue second effective mutation = result:%#v err:%v", result, err)
+	}
+	select {
+	case batch := <-persisted:
+		if batch.Requests != 3 || batch.MutationsCount != 3 || batch.EffectiveRequests != 2 ||
+			batch.EffectiveMutations != 2 || batch.DuplicateMutations != 1 || batch.Bytes != 200 ||
+			len(batch.Mutations.UpsertEntities) != 2 {
+			t.Fatalf("persisted coalesced batch = %#v", batch)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for effective threshold flush")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := buffer.Close(ctx); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}
+
+func TestAsyncCommitBufferRetryCoalescesPendingDuplicates(t *testing.T) {
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	persisted := make(chan asyncCommitBatch, 1)
+	var mu sync.Mutex
+	attempts := 0
+	buffer := newAsyncCommitBuffer(AsyncCommitConfig{
+		MaxDelay:     time.Hour,
+		MaxRequests:  1,
+		MaxMutations: 100,
+		MaxBytes:     1 << 20,
+		MaxRetries:   1,
+		RetryDelay:   time.Millisecond,
+		FlushTimeout: time.Second,
+	}, func(_ context.Context, _ string, batch asyncCommitBatch) error {
+		mu.Lock()
+		attempts++
+		attempt := attempts
+		mu.Unlock()
+		if attempt == 1 {
+			close(firstStarted)
+			<-releaseFirst
+			return errors.New("temporary failure")
+		}
+		persisted <- batch
+		return nil
+	})
+	mutations := graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}}}
+	if _, err := buffer.Enqueue("tenant-a", mutations, 1, 100); err != nil {
+		t.Fatalf("enqueue first: %v", err)
+	}
+	select {
+	case <-firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first flush")
+	}
+	if _, err := buffer.Enqueue("tenant-a", mutations, 1, 100); err != nil {
+		t.Fatalf("enqueue pending duplicate: %v", err)
+	}
+	close(releaseFirst)
+	select {
+	case batch := <-persisted:
+		if batch.Requests != 2 || batch.MutationsCount != 2 || batch.EffectiveRequests != 1 ||
+			batch.EffectiveMutations != 1 || batch.DuplicateMutations != 1 ||
+			len(batch.Mutations.UpsertEntities) != 1 {
+			t.Fatalf("retried batch = %#v", batch)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for coalesced retry")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := buffer.Close(ctx); err != nil {
+		t.Fatalf("close: %v", err)
 	}
 }
 
