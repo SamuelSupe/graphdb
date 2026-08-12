@@ -35,6 +35,7 @@ func (s *TenantStore) ListEntities(ctx context.Context, tenantID string, options
 		return EntityScanResult{}, manifestErr
 	}
 	stats.manifestVersion = manifestVersion
+	cursorGraphFallback := false
 	if hasCursorVersion {
 		if options.MinVersion > 0 && cursorVersion < options.MinVersion {
 			return EntityScanResult{}, fmt.Errorf("cursor version %d is below required version %d", cursorVersion, options.MinVersion)
@@ -71,27 +72,39 @@ func (s *TenantStore) ListEntities(ctx context.Context, tenantID string, options
 			stats.fallbackReason = "cursor_page_unavailable"
 		} else if !errors.Is(catalogErr, ErrNotFound) {
 			return EntityScanResult{}, catalogErr
+		} else {
+			stats.fallbackReason = "cursor_catalog_unavailable"
 		}
 		if manifestVersion != cursorVersion {
 			return EntityScanResult{}, fmt.Errorf("cursor version %d is no longer available", cursorVersion)
 		}
+		// The cursor may have been created by a full graph scan because the
+		// index catalog lagged behind the manifest. If its pinned catalog is not
+		// available, stay on that graph path instead of selecting an older
+		// catalog and validating the cursor against the wrong version.
+		cursorGraphFallback = true
 	}
-	catalogCtx, catalogSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.get_catalog",
-		tenantTraceAttr(tenantID),
-		attribute.Int64("graphdb.scan.max_version", manifestVersion),
-	)
-	catalog, indexedRead, catalogErr := s.scanCatalog(catalogCtx, tenantID, manifestVersion)
-	catalogSpan.SetAttributes(
-		attribute.Bool("graphdb.scan.catalog_indexed", indexedRead),
-		attribute.Int64("graphdb.scan.catalog_version", catalog.Version),
-		attribute.Int("graphdb.scan.catalog_pages", len(catalog.EntityPages)),
-	)
-	endStorageSpan(catalogSpan, catalogErr)
-	if catalogErr != nil {
-		return EntityScanResult{}, catalogErr
+	var catalog IndexCatalog
+	indexedRead := false
+	if !cursorGraphFallback {
+		catalogCtx, catalogSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.get_catalog",
+			tenantTraceAttr(tenantID),
+			attribute.Int64("graphdb.scan.max_version", manifestVersion),
+		)
+		var catalogErr error
+		catalog, indexedRead, catalogErr = s.scanCatalog(catalogCtx, tenantID, manifestVersion)
+		catalogSpan.SetAttributes(
+			attribute.Bool("graphdb.scan.catalog_indexed", indexedRead),
+			attribute.Int64("graphdb.scan.catalog_version", catalog.Version),
+			attribute.Int("graphdb.scan.catalog_pages", len(catalog.EntityPages)),
+		)
+		endStorageSpan(catalogSpan, catalogErr)
+		if catalogErr != nil {
+			return EntityScanResult{}, catalogErr
+		}
+		stats.catalogVersion = catalog.Version
+		stats.catalogPages = len(catalog.EntityPages)
 	}
-	stats.catalogVersion = catalog.Version
-	stats.catalogPages = len(catalog.EntityPages)
 	scanVersion := manifestVersion
 	if indexedRead {
 		scanVersion = catalog.Version
@@ -132,6 +145,9 @@ func (s *TenantStore) ListEntities(ctx context.Context, tenantID string, options
 		loadSpan.SetAttributes(attribute.Int("graphdb.scan.loaded_entities", len(g.Entities)))
 	}
 	loadSpan.SetAttributes(attribute.Int64("graphdb.scan.loaded_version", loaded.Version))
+	if loadErr == nil && cursorGraphFallback && loaded.Version != cursorVersion {
+		loadErr = fmt.Errorf("cursor version %d is no longer available", cursorVersion)
+	}
 	endStorageSpan(loadSpan, loadErr)
 	if loadErr != nil {
 		return EntityScanResult{}, loadErr
