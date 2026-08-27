@@ -2,15 +2,16 @@
 
 [English](write-ingest.md)
 
-GGraphDB 有三条写入路径：
+GGraphDB 有四条写入路径：
 
 - `POST /v1/commits`：直接原子图变更。
+- `POST /v1/async_commits`：先按租户暂存于内存，达到阈值后合并持久化。
 - `POST /v1/ingest/batches`：面向采集器的批量写入，支持 source、cursor、
   幂等、部分失败、死信和采集器状态。
 - `POST /v1/imports`：基于 ingest batch 的异步 CSV/JSONL 批量导入，支持
   task checkpoint 和恢复。
 
-三者都需要 `X-Tenant-ID`；在 reader 模式都返回 `405`。
+四者都需要 `X-Tenant-ID`；在 reader 模式都返回 `405`。
 
 这些都是通用图数据写入接口。下面的请求和文件示例在需要具体说明采集与
 身份合并时使用 CMDB 风格数据；其他领域可以不使用 CI type 和 source governance。
@@ -52,6 +53,39 @@ curl -sS -X POST "$WRITER/v1/commits" \
   -H 'Content-Type: application/json' \
   -d @examples/commit-cmdb.json
 ```
+
+可选查询参数 `write_queue_timeout_ms` 和 `write_execution_timeout_ms` 可以
+仅为当前直接提交覆盖服务端默认超时。
+
+## 异步提交缓存
+
+`POST /v1/async_commits` 接收相同的 `mutations` 对象，将请求复制到租户级
+内存缓存并立即返回 `202`。达到延迟、请求数、mutation 数或字节数阈值后，
+后台会把缓存请求合并为一次提交。由于数据暂存在进程内存，进程异常退出时
+尚未 flush 的请求可能丢失。
+
+同一租户的 pending batch 会只保留一份完全相同的实体、边、关系类型和 CI
+type upsert。flush 的请求数、mutation 数和字节数阈值按去重后的有效工作量
+计算；响应与 tracing 会同时记录接收量和有效量。同一资源内容不同的更新仍
+按原顺序保留，因此不会改变来源优先级和字段合并语义。
+
+```sh
+curl -sS -X POST "$WRITER/v1/async_commits" \
+  -H 'X-Tenant-ID: demo' \
+  -H 'Content-Type: application/json' \
+  -d '{"mutations":{"upsert_entities":[{"id":"host:a","kind":"host"}]}}'
+```
+
+`GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK` 支持 `cached`（默认）、`intake` 和
+`flush`。设置 `GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=false` 可
+关闭准入阶段的关系引用校验，但 flush 时仍会执行权威提交校验。
+`GRAPHDB_COMMIT_NOOP=true` 会主动丢弃已接受请求，仅适合受控流量测试。
+该开关会让 `POST /v1/commits` 不处理请求并直接返回 `200`、`skipped=true`
+和 `noop=true`；也会让 direct 和 WAL 模式的 `POST /v1/ingest/batches` 跳过
+租户检查、请求解码、校验、WAL 追加和持久化，直接返回 `200`、
+`skipped=true` 和 `skip_reason=noop`。
+`GRAPHDB_ASYNC_COMMIT_NOOP` 已废弃，仅在未设置 `GRAPHDB_COMMIT_NOOP` 时作为
+兼容别名使用。
 
 ## 实体
 

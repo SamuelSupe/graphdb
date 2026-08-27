@@ -51,6 +51,7 @@ type IngestResult struct {
 const (
 	IngestSkipReasonIdempotentReplay = "idempotent_replay"
 	IngestSkipReasonLogicalNoop      = "logical_noop"
+	IngestSkipReasonNoop             = "noop"
 )
 
 type IngestFailure struct {

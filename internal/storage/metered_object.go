@@ -10,6 +10,7 @@ import (
 
 type ObjectOperationObserver interface {
 	RecordObjectStoreOperation(operation string, status string, duration time.Duration)
+	RecordObjectStoreWrite(tenantID string, objectKind string, status string)
 }
 
 type MeteredObjectStore struct {
@@ -21,6 +22,26 @@ type MeteredObjectStore struct {
 
 type objectStoreUnwrapper interface {
 	UnwrapObjectStore() ObjectStore
+}
+
+type expectedObjectNotFoundContextKey struct{}
+
+// withExpectedObjectNotFound marks an object lookup whose absence is a normal
+// control-flow result. The object store still returns ErrNotFound and records a
+// "not_found" metric status, but its low-level span is not marked as an error.
+func withExpectedObjectNotFound(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, expectedObjectNotFoundContextKey{}, true)
+}
+
+func expectedObjectNotFound(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	expected, _ := ctx.Value(expectedObjectNotFoundContextKey{}).(bool)
+	return expected
 }
 
 func NewMeteredObjectStore(inner ObjectStore, pressure *WritePressure, observer ObjectOperationObserver) *MeteredObjectStore {
@@ -99,24 +120,41 @@ func (s *MeteredObjectStore) List(ctx context.Context, prefix string) (items []O
 
 func (s *MeteredObjectStore) start(ctx context.Context, operation string, key string, bytes int) (context.Context, func(error)) {
 	start := time.Now()
+	objectKind := objectKeyKind(key)
+	tenantID := objectKeyTenant(key)
+	notFoundExpected := expectedObjectNotFound(ctx)
 	attrs := []attribute.KeyValue{
 		attribute.String("graphdb.object.operation", operation),
-		attribute.String("graphdb.object.kind", objectKeyKind(key)),
+		attribute.String("graphdb.object.kind", objectKind),
+	}
+	if tenantID != "" {
+		attrs = append(attrs, tenantTraceAttr(tenantID))
 	}
 	if bytes >= 0 {
 		attrs = append(attrs, attribute.Int("graphdb.object.bytes", bytes))
 	}
+	if notFoundExpected {
+		attrs = append(attrs, attribute.Bool("graphdb.object.not_found_expected", true))
+	}
 	ctx, span := startStorageSpan(ctx, "graphdb.object_store."+operation, attrs...)
 	return ctx, func(err error) {
 		duration := time.Since(start)
+		status := objectOperationStatus(err)
 		if s.Pressure != nil {
 			s.Pressure.RecordObjectOperation(duration, err)
 		}
 		if s.Observer != nil {
-			s.Observer.RecordObjectStoreOperation(operation, objectOperationStatus(err), duration)
+			s.Observer.RecordObjectStoreOperation(operation, status, duration)
+			if operation == "put" || operation == "put_conditional" {
+				s.Observer.RecordObjectStoreWrite(tenantID, objectKind, status)
+			}
 		}
-		span.SetAttributes(attribute.String("graphdb.object.status", objectOperationStatus(err)))
-		endStorageSpan(span, err)
+		span.SetAttributes(attribute.String("graphdb.object.status", status))
+		spanErr := err
+		if notFoundExpected && errors.Is(err, ErrNotFound) {
+			spanErr = nil
+		}
+		endStorageSpan(span, spanErr)
 	}
 }
 

@@ -167,6 +167,50 @@ func TestWriterObjectCacheConflictInvalidatesStaleEntry(t *testing.T) {
 	}
 }
 
+func TestWriterObjectCacheAmbiguousPutInvalidatesObjectAndLists(t *testing.T) {
+	ctx := context.Background()
+	const key = "objects/current.json"
+	memory := NewMemoryStore()
+	oldMeta, err := memory.PutConditional(ctx, key, []byte("old"), PutCondition{})
+	if err != nil {
+		t.Fatalf("put old value: %v", err)
+	}
+	base := newCountingObjectStore(memory)
+	ambiguous := &writeThenFailConditionalStore{ObjectStore: base, failNext: true}
+	cache := NewWriterObjectCache(ambiguous, WriterObjectCacheConfig{
+		MaxBytes:    1024 * 1024,
+		MaxKeys:     100,
+		NegativeTTL: time.Minute,
+	})
+	if _, _, err := cache.GetWithMeta(ctx, key); err != nil {
+		t.Fatalf("warm object cache: %v", err)
+	}
+	if _, err := cache.List(ctx, "objects/"); err != nil {
+		t.Fatalf("warm list cache: %v", err)
+	}
+	base.reset()
+
+	if _, err := cache.PutConditional(ctx, key, []byte("new"), PutCondition{IfMatch: oldMeta.ETag}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("PutConditional err = %v, want context deadline exceeded", err)
+	}
+	data, _, err := cache.GetWithMeta(ctx, key)
+	if err != nil {
+		t.Fatalf("GetWithMeta after ambiguous put: %v", err)
+	}
+	if string(data) != "new" {
+		t.Fatalf("data = %q, want remotely committed value", data)
+	}
+	if _, err := cache.List(ctx, "objects/"); err != nil {
+		t.Fatalf("List after ambiguous put: %v", err)
+	}
+	if base.getWithMetaCalls != 1 {
+		t.Fatalf("get_with_meta calls = %d, want stale object invalidated", base.getWithMetaCalls)
+	}
+	if base.listCalls != 1 {
+		t.Fatalf("list calls = %d, want related lists invalidated", base.listCalls)
+	}
+}
+
 func TestWriterObjectCacheKeyInvalidationRefreshesLists(t *testing.T) {
 	ctx := context.Background()
 	memory := NewMemoryStore()
@@ -218,6 +262,27 @@ type countingObjectStore struct {
 	getWithMetaCalls int
 	headCalls        int
 	listCalls        int
+}
+
+type writeThenFailConditionalStore struct {
+	ObjectStore
+	mu       sync.Mutex
+	failNext bool
+}
+
+func (s *writeThenFailConditionalStore) PutConditional(ctx context.Context, key string, data []byte, condition PutCondition) (ObjectMeta, error) {
+	meta, err := s.ObjectStore.PutConditional(ctx, key, data, condition)
+	if err != nil {
+		return meta, err
+	}
+	s.mu.Lock()
+	fail := s.failNext
+	s.failNext = false
+	s.mu.Unlock()
+	if fail {
+		return meta, context.DeadlineExceeded
+	}
+	return meta, nil
 }
 
 func newCountingObjectStore(inner ObjectStore) *countingObjectStore {

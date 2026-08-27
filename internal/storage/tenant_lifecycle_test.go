@@ -4,12 +4,49 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/query"
 )
+
+func TestLoadTenantListItemsUsesBoundedConcurrencyAndPreservesOrder(t *testing.T) {
+	tenants := make([]string, TenantListLoadConcurrency*2)
+	for index := range tenants {
+		tenants[index] = fmt.Sprintf("tenant-%02d", index)
+	}
+	var active atomic.Int64
+	var peak atomic.Int64
+	items, err := loadTenantListItems(context.Background(), tenants, func(ctx context.Context, tenantID string) (string, error) {
+		current := active.Add(1)
+		defer active.Add(-1)
+		for {
+			observed := peak.Load()
+			if current <= observed || peak.CompareAndSwap(observed, current) {
+				break
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(5 * time.Millisecond):
+			return tenantID, nil
+		}
+	})
+	if err != nil {
+		t.Fatalf("load tenant list: %v", err)
+	}
+	if got := peak.Load(); got <= 1 || got > TenantListLoadConcurrency {
+		t.Fatalf("peak concurrency=%d, want 2..%d", got, TenantListLoadConcurrency)
+	}
+	for index := range tenants {
+		if items[index] != tenants[index] {
+			t.Fatalf("item %d=%q, want %q", index, items[index], tenants[index])
+		}
+	}
+}
 
 func TestTenantLifecycleDisableDeletePurge(t *testing.T) {
 	ctx := context.Background()

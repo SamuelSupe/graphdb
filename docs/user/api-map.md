@@ -21,7 +21,7 @@ This is a user-facing endpoint map. The detailed schema contract is
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/v1/tenants` | List managed tenants. |
+| `GET` | `/v1/tenants` | List managed tenant metadata; use `details=true` for manifest-derived version details. |
 | `POST` | `/v1/tenants` | Create tenant. |
 | `GET` | `/v1/tenants/{tenant}` | Get tenant info. |
 | `PUT` | `/v1/tenants/{tenant}` | Update tenant metadata. |
@@ -39,6 +39,7 @@ This is a user-facing endpoint map. The detailed schema contract is
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `POST` | `/v1/commits` | Atomic graph mutation commit. |
+| `POST` | `/v1/async_commits` | In-memory per-tenant mutation buffer with threshold-triggered merged persistence. |
 | `POST` | `/v1/ingest/batches` | Collector ingestion batch. |
 | `POST` | `/v1/imports` | Queue a resumable CSV or JSONL bulk import. |
 | `GET` | `/v1/ingest/collectors/{source}/{collector_id}` | Collector status. |
@@ -71,6 +72,14 @@ This is a user-facing endpoint map. The detailed schema contract is
 | `GET` | `/v1/query/templates` | List saved queries. |
 | `POST` | `/v1/query/templates` | Save query template. |
 | `POST` | `/v1/query/templates/{name}/run` | Run saved query. |
+
+`/v1/entity-types` and `/v1/ci-types` use a lightweight schema catalog. Without
+`min_version`, they return the in-process cache or the latest compacted snapshot
+schema and do not synchronously replay the commit tail. Stale cache entries are
+returned immediately and refreshed from snapshots in the background. Pass
+`min_version` or `X-GraphDB-Min-Version` when the response must include at least
+a specific committed version; that authoritative path may replay the commit
+tail and is therefore more expensive.
 
 ## Scan And Export
 

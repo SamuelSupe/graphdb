@@ -3,8 +3,10 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -13,11 +15,15 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/observability"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/query"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+
+	"go.opentelemetry.io/otel/trace"
 )
 
 func TestMetricsEndpointRecordsHTTPQueryAndSuppressedConflicts(t *testing.T) {
 	ctx := context.Background()
-	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	obs := observability.New(io.Discard, 0)
+	objects := storage.NewMeteredObjectStore(storage.NewMemoryStore(), nil, obs.Metrics)
+	store := storage.NewTenantStore(objects, "test")
 	if _, err := store.PutSourcePolicy(ctx, "tenant-a", graph.SourcePolicy{
 		DefaultPriority: 0,
 		Sources: []graph.SourcePolicyItem{
@@ -27,7 +33,6 @@ func TestMetricsEndpointRecordsHTTPQueryAndSuppressedConflicts(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("source policy: %v", err)
 	}
-	obs := observability.New(io.Discard, 0)
 	obs.Metrics.RecordCoordinatorCleanup("ok", 3, 0)
 	handler := (&Server{Store: store, Mode: "all", Observability: obs, ReadAdmission: NewQueryAdmission(1, 1, 0)}).Handler()
 	if rr := serveJSON(handler, http.MethodPost, "/v1/commits", "tenant-a", CommitRequest{Mutations: graph.Mutations{
@@ -39,6 +44,15 @@ func TestMetricsEndpointRecordsHTTPQueryAndSuppressedConflicts(t *testing.T) {
 		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host", Source: "agent", Fields: graph.Fields{"region": "agent"}}},
 	}}); rr.Code != http.StatusOK {
 		t.Fatalf("agent commit = %d body=%s", rr.Code, rr.Body.String())
+	}
+	if rr := serveJSON(handler, http.MethodPost, "/v1/ingest/batches", "tenant-b", storage.IngestRequest{
+		Source: "agent", CollectorID: "collector-a", BatchID: "batch-1",
+		Items: []storage.IngestItem{
+			{ExternalID: "host-b", Entity: &graph.Entity{ID: "host:b", Kind: "host"}},
+			{ExternalID: "host-c", Entity: &graph.Entity{ID: "host:c", Kind: "host"}},
+		},
+	}); rr.Code != http.StatusOK {
+		t.Fatalf("ingest = %d body=%s", rr.Code, rr.Body.String())
 	}
 	if rr := serveJSON(handler, http.MethodPost, "/v1/query", "tenant-a", query.Request{Op: "match", Kind: "host"}); rr.Code != http.StatusOK {
 		t.Fatalf("query = %d body=%s", rr.Code, rr.Body.String())
@@ -65,6 +79,13 @@ func TestMetricsEndpointRecordsHTTPQueryAndSuppressedConflicts(t *testing.T) {
 		`graphdb_coordinator_cleanup_deleted_total{table="commit_idempotency"} 3`,
 		`graphdb_coordinator_cleanup_runs_total{status="ok"} 1`,
 		`graphdb_http_requests_total{method="POST",route="POST /v1/query",status="200"} 1`,
+		`graphdb_write_requests_total{tenant="tenant-a",operation="commit",status="ok"} 2`,
+		`graphdb_write_mutations_total{tenant="tenant-a",operation="commit"} 2`,
+		`graphdb_write_batch_size_count{tenant="tenant-a",operation="commit"} 2`,
+		`graphdb_object_writes_total{tenant="tenant-a",object_kind="commit",status="ok"} 1`,
+		`graphdb_write_requests_total{tenant="tenant-b",operation="ingest",status="ok"} 1`,
+		`graphdb_write_mutations_total{tenant="tenant-b",operation="ingest"} 2`,
+		`graphdb_write_batch_size_sum{tenant="tenant-b",operation="ingest"} 2`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("metrics missing %q in:\n%s", want, body)
@@ -101,6 +122,31 @@ func TestSuccessfulWALIngestHTTPLogsAreSampledButFailuresAreNot(t *testing.T) {
 	} {
 		if !strings.Contains(metrics, want) {
 			t.Fatalf("metrics missing %q in:\n%s", want, metrics)
+		}
+	}
+}
+
+func TestWriteMetricsRecordCommitError(t *testing.T) {
+	obs := observability.New(io.Discard, 0)
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	handler := (&Server{Store: store, Mode: "all", Observability: obs}).Handler()
+
+	rr := serveJSON(handler, http.MethodPost, "/v1/commits", "tenant-a", CommitRequest{Mutations: graph.Mutations{
+		UpsertEntities: []graph.Entity{{Kind: "host"}},
+	}})
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("commit = %d body=%s", rr.Code, rr.Body.String())
+	}
+
+	body := string(obs.Metrics.SnapshotPrometheus())
+	for _, want := range []string{
+		`graphdb_write_requests_total{tenant="tenant-a",operation="commit",status="error"} 1`,
+		`graphdb_write_duration_seconds_count{tenant="tenant-a",operation="commit",status="error"} 1`,
+		`graphdb_write_mutations_total{tenant="tenant-a",operation="commit"} 1`,
+		`graphdb_write_batch_size_sum{tenant="tenant-a",operation="commit"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics missing %q in:\n%s", want, body)
 		}
 	}
 }
@@ -149,5 +195,62 @@ func TestSlowQueryWritesStructuredLog(t *testing.T) {
 	text := log.String()
 	if !strings.Contains(text, `"event":"slow_query"`) || !strings.Contains(text, `"tenant":"tenant-a"`) || !strings.Contains(text, `"op":"match"`) {
 		t.Fatalf("slow query log missing fields:\n%s", text)
+	}
+}
+
+func TestRequestLogsIncludeTraceID(t *testing.T) {
+	traceID, err := trace.TraceIDFromHex("99a153b268f158faf1a58241898f8c17")
+	if err != nil {
+		t.Fatalf("parse trace ID: %v", err)
+	}
+	spanID, err := trace.SpanIDFromHex("cc7d5b840fec3d46")
+	if err != nil {
+		t.Fatalf("parse span ID: %v", err)
+	}
+	ctx := trace.ContextWithSpanContext(context.Background(), trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: traceID,
+		SpanID:  spanID,
+	}))
+
+	var log bytes.Buffer
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	handler := (&Server{Store: store, Mode: "all", Observability: observability.New(&log, 0)}).Handler()
+	body, err := json.Marshal(CommitRequest{Mutations: graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
+	}})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/commits", bytes.NewReader(body)).WithContext(ctx)
+	req.Header.Set("X-Tenant-ID", "tenant-a")
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("commit = %d body=%s", rr.Code, rr.Body.String())
+	}
+
+	wantedEvents := map[string]bool{"commit_applied": false, "http_request": false}
+	for _, line := range strings.Split(strings.TrimSpace(log.String()), "\n") {
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("decode log %q: %v", line, err)
+		}
+		event, ok := record["event"].(string)
+		if !ok {
+			continue
+		}
+		if _, wanted := wantedEvents[event]; !wanted {
+			continue
+		}
+		if got := record["trace_id"]; got != traceID.String() {
+			t.Fatalf("%s trace_id = %v, want %s", event, got, traceID)
+		}
+		wantedEvents[event] = true
+	}
+	for event, found := range wantedEvents {
+		if !found {
+			t.Fatalf("missing %s log in:\n%s", event, log.String())
+		}
 	}
 }

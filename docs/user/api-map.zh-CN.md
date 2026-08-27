@@ -21,7 +21,7 @@
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
-| `GET` | `/v1/tenants` | 列出租户。 |
+| `GET` | `/v1/tenants` | 列出租户元数据；使用 `details=true` 返回由 manifest 派生的版本详情。 |
 | `POST` | `/v1/tenants` | 创建租户。 |
 | `GET` | `/v1/tenants/{tenant}` | 获取租户信息。 |
 | `PUT` | `/v1/tenants/{tenant}` | 更新租户元数据。 |
@@ -71,6 +71,12 @@
 | `GET` | `/v1/query/templates` | 列出保存的查询。 |
 | `POST` | `/v1/query/templates` | 保存查询模板。 |
 | `POST` | `/v1/query/templates/{name}/run` | 执行保存的查询。 |
+
+`/v1/entity-types` 和 `/v1/ci-types` 使用轻量 Schema Catalog。未指定
+`min_version` 时，接口返回进程内缓存或最近一次 compact 生成的 snapshot schema，
+不会在请求路径中同步回放 commit tail。过期缓存会立即返回，并在后台从 snapshot
+刷新。如果响应必须包含至少某个已提交版本，请传入 `min_version` 或
+`X-GraphDB-Min-Version`；该权威读取路径可能回放 commit tail，因此开销更高。
 
 ## 扫描与导出
 

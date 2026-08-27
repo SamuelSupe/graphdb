@@ -35,6 +35,7 @@ func (s *TenantStore) ListEntities(ctx context.Context, tenantID string, options
 		return EntityScanResult{}, manifestErr
 	}
 	stats.manifestVersion = manifestVersion
+	cursorGraphFallback := false
 	if hasCursorVersion {
 		if options.MinVersion > 0 && cursorVersion < options.MinVersion {
 			return EntityScanResult{}, fmt.Errorf("cursor version %d is below required version %d", cursorVersion, options.MinVersion)
@@ -71,27 +72,39 @@ func (s *TenantStore) ListEntities(ctx context.Context, tenantID string, options
 			stats.fallbackReason = "cursor_page_unavailable"
 		} else if !errors.Is(catalogErr, ErrNotFound) {
 			return EntityScanResult{}, catalogErr
+		} else {
+			stats.fallbackReason = "cursor_catalog_unavailable"
 		}
 		if manifestVersion != cursorVersion {
 			return EntityScanResult{}, fmt.Errorf("cursor version %d is no longer available", cursorVersion)
 		}
+		// The cursor may have been created by a full graph scan because the
+		// index catalog lagged behind the manifest. If its pinned catalog is not
+		// available, stay on that graph path instead of selecting an older
+		// catalog and validating the cursor against the wrong version.
+		cursorGraphFallback = true
 	}
-	catalogCtx, catalogSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.get_catalog",
-		tenantTraceAttr(tenantID),
-		attribute.Int64("graphdb.scan.max_version", manifestVersion),
-	)
-	catalog, indexedRead, catalogErr := s.scanCatalog(catalogCtx, tenantID, manifestVersion)
-	catalogSpan.SetAttributes(
-		attribute.Bool("graphdb.scan.catalog_indexed", indexedRead),
-		attribute.Int64("graphdb.scan.catalog_version", catalog.Version),
-		attribute.Int("graphdb.scan.catalog_pages", len(catalog.EntityPages)),
-	)
-	endStorageSpan(catalogSpan, catalogErr)
-	if catalogErr != nil {
-		return EntityScanResult{}, catalogErr
+	var catalog IndexCatalog
+	indexedRead := false
+	if !cursorGraphFallback {
+		catalogCtx, catalogSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.get_catalog",
+			tenantTraceAttr(tenantID),
+			attribute.Int64("graphdb.scan.max_version", manifestVersion),
+		)
+		var catalogErr error
+		catalog, indexedRead, catalogErr = s.scanCatalog(catalogCtx, tenantID, manifestVersion)
+		catalogSpan.SetAttributes(
+			attribute.Bool("graphdb.scan.catalog_indexed", indexedRead),
+			attribute.Int64("graphdb.scan.catalog_version", catalog.Version),
+			attribute.Int("graphdb.scan.catalog_pages", len(catalog.EntityPages)),
+		)
+		endStorageSpan(catalogSpan, catalogErr)
+		if catalogErr != nil {
+			return EntityScanResult{}, catalogErr
+		}
+		stats.catalogVersion = catalog.Version
+		stats.catalogPages = len(catalog.EntityPages)
 	}
-	stats.catalogVersion = catalog.Version
-	stats.catalogPages = len(catalog.EntityPages)
 	scanVersion := manifestVersion
 	if indexedRead {
 		scanVersion = catalog.Version
@@ -132,6 +145,9 @@ func (s *TenantStore) ListEntities(ctx context.Context, tenantID string, options
 		loadSpan.SetAttributes(attribute.Int("graphdb.scan.loaded_entities", len(g.Entities)))
 	}
 	loadSpan.SetAttributes(attribute.Int64("graphdb.scan.loaded_version", loaded.Version))
+	if loadErr == nil && cursorGraphFallback && loaded.Version != cursorVersion {
+		loadErr = fmt.Errorf("cursor version %d is no longer available", cursorVersion)
+	}
 	endStorageSpan(loadSpan, loadErr)
 	if loadErr != nil {
 		return EntityScanResult{}, loadErr
@@ -200,7 +216,25 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 	}
 	candidateScans := make(map[string]parquetEntityCandidateScan)
 	objectBytes := make(map[string]entityScanObjectBytes)
-	consumePage := func(page EntityPageData, shard string, candidates map[string]struct{}, candidateFiltered bool) bool {
+	consumePage := func(consumeCtx context.Context, page EntityPageData, shard string, candidates map[string]struct{}, candidateFiltered bool) (done bool) {
+		_, consumeSpan := startStorageSpan(consumeCtx, "graphdb.storage.scan.entities.consume_page",
+			attribute.String("graphdb.scan.shard", shard),
+			attribute.Int("graphdb.scan.page_entities", len(page.Entities)),
+			attribute.Bool("graphdb.scan.candidate_filtered", candidateFiltered),
+			attribute.Int("graphdb.scan.candidates", len(candidates)),
+		)
+		started := time.Now()
+		itemsBefore := len(items)
+		defer func() {
+			duration := time.Since(started)
+			stats.pagesConsumed++
+			stats.consumeDuration += duration
+			consumeSpan.SetAttributes(
+				attribute.Int("graphdb.scan.matches_added", len(items)-itemsBefore),
+				attribute.Bool("graphdb.scan.early_stop", done),
+			)
+			endStorageSpan(consumeSpan, nil)
+		}()
 		for _, entity := range page.Entities {
 			stats.entitiesExamined++
 			if candidateFiltered {
@@ -219,7 +253,7 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 		}
 		return false
 	}
-	loadPage := func(spec EntityPageSpec, key string) (loaded loadedEntityScanPage, loadErr error) {
+	loadPage := func(loadCtx context.Context, spec EntityPageSpec, key string) (loaded loadedEntityScanPage, loadErr error) {
 		reusePhysicalObject := objectRefCounts[key] > 1
 		if object, ok := objectBytes[key]; reusePhysicalObject && ok {
 			loaded.data = object.data
@@ -228,7 +262,20 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 			loaded.available = true
 			stats.physicalObjectReuses++
 		} else {
-			loaded.data, loaded.meta, loaded.available, loaded.cached, loadErr = s.loadParquetEntityPageObjectBytes(ctx, tenantID, version, spec)
+			objectCtx, objectSpan := startStorageSpan(loadCtx, "graphdb.storage.scan.entities.load_object_bytes",
+				attribute.String("graphdb.scan.shard", spec.Shard),
+			)
+			started := time.Now()
+			loaded.data, loaded.meta, loaded.available, loaded.cached, loadErr = s.loadParquetEntityPageObjectBytes(objectCtx, tenantID, version, spec)
+			duration := time.Since(started)
+			stats.objectBytesDuration += duration
+			objectSpan.SetAttributes(
+				attribute.Bool("graphdb.scan.page_available", loaded.available),
+				attribute.Bool("graphdb.scan.raw_cache_hit", loaded.cached),
+				attribute.Bool("graphdb.scan.object_loaded", loaded.available && !loaded.cached),
+				attribute.Int("graphdb.scan.object_bytes", len(loaded.data)),
+			)
+			endStorageSpan(objectSpan, loadErr)
 			if loadErr != nil || !loaded.available {
 				return loaded, loadErr
 			}
@@ -248,7 +295,7 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 				ok = false
 			}
 			if !ok {
-				candidateCtx, candidateSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.candidate_filter",
+				candidateCtx, candidateSpan := startStorageSpan(loadCtx, "graphdb.storage.scan.entities.candidate_filter",
 					attribute.Int("graphdb.scan.object_bytes", len(loaded.data)),
 				)
 				started := time.Now()
@@ -281,7 +328,7 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 				return loaded, nil
 			}
 		}
-		decodeCtx, decodeSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.decode_page",
+		decodeCtx, decodeSpan := startStorageSpan(loadCtx, "graphdb.storage.scan.entities.decode_page",
 			attribute.String("graphdb.scan.shard", spec.Shard),
 			attribute.Int("graphdb.scan.object_bytes", len(loaded.data)),
 		)
@@ -318,7 +365,7 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 			if entry, revalidate, hit := s.borrowCachedEntityPage(tenantID, version, key, spec.ContentHash, spec.SchemaHash); hit {
 				stats.decodedCacheHits++
 				if !revalidate {
-					if consumePage(entry.page, shard, nil, false) {
+					if consumePage(ctx, entry.page, shard, nil, false) {
 						return entityScanPage(tenantID, version, items, options, true, compiled.contentHash), true, nil
 					}
 					continue
@@ -326,14 +373,25 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 				stats.cacheRevalidations++
 				pageReadable := false
 				done := false
-				ok, err := s.withParquetEntityPageObject(ctx, tenantID, version, spec, func(page EntityPageData, _ string, validated bool) error {
+				revalidateCtx, revalidateSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.revalidate_page",
+					attribute.String("graphdb.scan.shard", spec.Shard),
+				)
+				revalidateStarted := time.Now()
+				ok, err := s.withParquetEntityPageObject(revalidateCtx, tenantID, version, spec, func(page EntityPageData, _ string, validated bool) error {
 					if !validated {
 						return nil
 					}
 					pageReadable = true
-					done = consumePage(page, shard, nil, false)
+					done = consumePage(revalidateCtx, page, shard, nil, false)
 					return nil
 				})
+				revalidateDuration := time.Since(revalidateStarted)
+				stats.cacheRevalidationTime += revalidateDuration
+				revalidateSpan.SetAttributes(
+					attribute.Bool("graphdb.scan.page_available", ok),
+					attribute.Bool("graphdb.scan.page_readable", pageReadable),
+				)
+				endStorageSpan(revalidateSpan, err)
 				if err != nil || !ok {
 					return EntityScanResult{}, ok, err
 				}
@@ -346,7 +404,7 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 				continue
 			}
 			stats.decodedCacheMisses++
-			loaded, err := loadPage(spec, key)
+			loaded, err := loadPage(ctx, spec, key)
 			if !loaded.available || (err != nil && !loaded.cached) {
 				return EntityScanResult{}, loaded.available, err
 			}
@@ -357,7 +415,7 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 				s.dropCachedIndexObject("entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash)
 				delete(candidateScans, key)
 				delete(objectBytes, key)
-				loaded, err = loadPage(spec, key)
+				loaded, err = loadPage(ctx, spec, key)
 				if err != nil || !loaded.available {
 					return EntityScanResult{}, loaded.available, err
 				}
@@ -371,9 +429,32 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 			if !entityPageReadable(loaded.page, tenantID, version, spec) {
 				return EntityScanResult{}, false, nil
 			}
+			_, rawCacheSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.cache_raw_page",
+				attribute.String("graphdb.scan.shard", spec.Shard),
+				attribute.Int("graphdb.scan.object_bytes", len(loaded.data)),
+				attribute.Bool("graphdb.scan.raw_cache_hit", loaded.cached),
+				attribute.Bool("graphdb.scan.disk_cache_enabled", s.indexCache != nil && s.indexCache.disk != nil),
+			)
+			rawCacheStarted := time.Now()
 			s.putCachedIndexObject("entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash, loaded.data, loaded.meta)
+			rawCacheDuration := time.Since(rawCacheStarted)
+			stats.rawCacheStores++
+			stats.rawCacheStoreDuration += rawCacheDuration
+			endStorageSpan(rawCacheSpan, nil)
+
+			_, decodedCacheSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.cache_decoded_page",
+				attribute.String("graphdb.scan.shard", spec.Shard),
+				attribute.Int("graphdb.scan.decoded_entities", len(loaded.page.Entities)),
+				attribute.Int64("graphdb.scan.decoded_page_bytes", estimateEntityPageBytes(loaded.page)),
+			)
+			decodedCacheStarted := time.Now()
 			s.putCachedEntityPage(tenantID, version, key, spec.ContentHash, spec.SchemaHash, loaded.page, loaded.meta.ETag)
-			if consumePage(loaded.page, shard, loaded.candidates, shouldScanParquetEntityCandidates(options, cursor)) {
+			decodedCacheDuration := time.Since(decodedCacheStarted)
+			stats.decodedCacheStores++
+			stats.decodedCacheStoreTime += decodedCacheDuration
+			endStorageSpan(decodedCacheSpan, nil)
+
+			if consumePage(ctx, loaded.page, shard, loaded.candidates, shouldScanParquetEntityCandidates(options, cursor)) {
 				return entityScanPage(tenantID, version, items, options, true, compiled.contentHash), true, nil
 			}
 			continue

@@ -29,25 +29,29 @@ func (s *Server) replayDeadLetters(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	writeMetrics := s.startWriteRequestMetrics(tenantID, "deadletter_replay")
+	defer writeMetrics.finish()
 	limit, ok := replayLimitFromRequest(w, r)
 	if !ok {
 		return
 	}
 	report, err := s.Store.ReplayDeadLetters(r.Context(), tenantID, source, limit)
+	writeMetrics.setPayload(deadLetterReplayMutationCount(report), report.Replayed)
 	if err != nil {
 		if replayReportChangedData(report) {
 			s.invalidate(tenantID)
 		}
-		s.auditError("deadletter_replay_failed", tenantID, err, map[string]any{"source": source, "limit": limit})
+		s.auditError(r.Context(), "deadletter_replay_failed", tenantID, err, map[string]any{"source": source, "limit": limit})
 		writeStorageError(w, err)
 		return
 	}
 	if replayReportChangedData(report) {
 		s.invalidate(tenantID)
 	}
-	s.auditInfo("deadletter_replay_completed", tenantID, map[string]any{
+	s.auditInfo(r.Context(), "deadletter_replay_completed", tenantID, map[string]any{
 		"source": source, "limit": limit, "replayed": report.Replayed, "resolved": report.Resolved, "failed": report.Failed,
 	})
+	writeMetrics.succeed()
 	writeJSON(w, http.StatusOK, report)
 }
 

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -13,26 +14,39 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-func (s *Server) enterWrite(w http.ResponseWriter, r *http.Request, tenantID string) (func(), bool) {
+const writeQueueTimeoutParameter = "write_queue_timeout_ms"
+
+func (s *Server) enterWrite(w http.ResponseWriter, r *http.Request, tenantID string, queueTimeoutOverride *time.Duration) (func(), bool) {
 	enterCtx, enterSpan := startAPIPhase(r.Context(), "enter_write", attribute.String("graphdb.tenant", tenantID))
 	r = r.WithContext(enterCtx)
 	var enterErr error
 	defer func() { endHTTPSpan(enterSpan, enterErr) }()
+	queueTimeout := s.WriteAdmission.QueueTimeout()
+	overridden := queueTimeoutOverride != nil
+	if overridden {
+		queueTimeout = *queueTimeoutOverride
+	}
 
 	tracer := otel.Tracer("graphdb/http")
 	prefix := apiTracePrefix(r.Context(), "graphdb.commit")
-	acquireCtx, acquireSpan := tracer.Start(r.Context(), prefix+".write_admission.acquire", trace.WithAttributes(attribute.String("graphdb.tenant", tenantID)))
-	release, waited, err := s.WriteAdmission.Acquire(acquireCtx, tenantID)
+	acquireCtx, acquireSpan := tracer.Start(r.Context(), prefix+".write_admission.acquire", trace.WithAttributes(
+		attribute.String("graphdb.tenant", tenantID),
+		attribute.Int64("graphdb.write_admission.queue_timeout_ms", queueTimeout.Milliseconds()),
+		attribute.Bool("graphdb.write_admission.queue_timeout_overridden", overridden),
+	))
+	release, waited, err := s.WriteAdmission.AcquireWithQueueTimeout(acquireCtx, tenantID, queueTimeout)
 	acquireSpan.SetAttributes(attribute.Int64("graphdb.write_admission.wait_ms", waited.Milliseconds()))
 	if err != nil {
 		enterErr = err
 		acquireSpan.SetAttributes(attribute.String("graphdb.write_admission.result", "rejected"))
 		endHTTPSpan(acquireSpan, err)
 		s.obs().Metrics.RecordWriteAdmissionQueue(tenantID, "rejected", waited)
-		s.writeBackpressure(w, tenantID, &storage.BackpressureError{
+		s.writeBackpressure(acquireCtx, w, tenantID, &storage.BackpressureError{
 			Reasons: []storage.BackpressureReason{{
-				Code:    "write_admission_queue_timeout",
-				Message: "write admission queue timeout",
+				Code:      "write_admission_queue_timeout",
+				Current:   float64(waited.Milliseconds()),
+				Threshold: float64(queueTimeout.Milliseconds()),
+				Message:   "write admission queue timeout",
 			}},
 			RetryAfter: retryAfterFromStore(s.Store),
 		})
@@ -50,7 +64,7 @@ func (s *Server) enterWrite(w http.ResponseWriter, r *http.Request, tenantID str
 		enterErr = err
 		endHTTPSpan(checkSpan, err)
 		release()
-		if s.writeBackpressureIfNeeded(w, tenantID, err) {
+		if s.writeBackpressureIfNeeded(checkCtx, w, tenantID, err) {
 			return nil, false
 		}
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -60,16 +74,20 @@ func (s *Server) enterWrite(w http.ResponseWriter, r *http.Request, tenantID str
 	return release, true
 }
 
-func (s *Server) writeBackpressureIfNeeded(w http.ResponseWriter, tenantID string, err error) bool {
+func writeQueueTimeoutFromRequest(r *http.Request) (*time.Duration, error) {
+	return optionalMillisecondsDurationFromRequest(r, writeQueueTimeoutParameter)
+}
+
+func (s *Server) writeBackpressureIfNeeded(ctx context.Context, w http.ResponseWriter, tenantID string, err error) bool {
 	var pressure *storage.BackpressureError
 	if !errors.As(err, &pressure) {
 		return false
 	}
-	s.writeBackpressure(w, tenantID, pressure)
+	s.writeBackpressure(ctx, w, tenantID, pressure)
 	return true
 }
 
-func (s *Server) writeBackpressure(w http.ResponseWriter, tenantID string, pressure *storage.BackpressureError) {
+func (s *Server) writeBackpressure(ctx context.Context, w http.ResponseWriter, tenantID string, pressure *storage.BackpressureError) {
 	retryAfter := pressure.RetryAfter
 	if retryAfter <= 0 {
 		retryAfter = retryAfterFromStore(s.Store)
@@ -78,7 +96,7 @@ func (s *Server) writeBackpressure(w http.ResponseWriter, tenantID string, press
 	for _, reason := range pressure.Reasons {
 		s.obs().Metrics.RecordWriteBackpressure(tenantID, reason.Code)
 	}
-	s.auditInfo("write_backpressure", tenantID, map[string]any{
+	s.auditInfo(ctx, "write_backpressure", tenantID, map[string]any{
 		"retry_after_ms": retryAfter.Milliseconds(),
 		"reasons":        pressure.Reasons,
 	})

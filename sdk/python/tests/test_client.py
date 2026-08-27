@@ -6,6 +6,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib import parse
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -19,12 +20,20 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length)
         self.__class__.requests.append((self.command, self.path, dict(self.headers), body))
-        if self.path == "/v1/commits":
+        if urlsplit(self.path).path == "/v1/commits":
             self._json({"version": 3, "readable_version": 3})
         elif self.path == "/v1/ingest/batches" and self.headers.get("Prefer") == "wait=committed":
             self._json({"batch_id": "batch-1", "version": 7, "applied": 1})
         elif self.path == "/v1/ingest/batches":
             self._json({"batch_id": "batch-2", "state": "accepted", "durability": "durable", "status_url": "/v1/ingest/batches/agent/collector-a/batch-2"}, status=202)
+        elif urlsplit(self.path).path == "/v1/async_commits":
+            self._json({
+                "accepted": True,
+                "buffered_requests": 1,
+                "buffered_mutations": 1,
+                "buffered_bytes": len(body),
+                "flush_triggered": False,
+            }, status=202)
         elif self.path == "/v1/query/gql":
             self._json({"version": 9, "results": [], "stats": {"returned": 0}})
         elif self.path == "/v1/query/gql/stream":
@@ -103,12 +112,24 @@ class ClientTest(unittest.TestCase):
         Handler.requests = []
 
     def test_commit_sets_tenant_header(self):
-        client = GraphDBClient(self.base_url, tenant_id="tenant-a", bearer_token="test-token")
-        result = client.commit({"upsert_entities": [{"id": "host:1", "kind": "host"}]}, idempotency_key="idem-1")
+        client = GraphDBClient(
+            self.base_url,
+            tenant_id="tenant-a",
+            bearer_token="test-token",
+        )
+        result = client.commit(
+            {"upsert_entities": [{"id": "host:1", "kind": "host"}]},
+            idempotency_key="idem-1",
+            write_queue_timeout_ms=250,
+            write_execution_timeout_ms=500,
+        )
         self.assertEqual(result["version"], 3)
         method, path, headers, body = Handler.requests[-1]
         headers_lower = {key.lower(): value for key, value in headers.items()}
-        self.assertEqual((method, path), ("POST", "/v1/commits"))
+        parsed_path = urlsplit(path)
+        self.assertEqual((method, parsed_path.path), ("POST", "/v1/commits"))
+        self.assertEqual(parse_qs(parsed_path.query)["write_queue_timeout_ms"], ["250"])
+        self.assertEqual(parse_qs(parsed_path.query)["write_execution_timeout_ms"], ["500"])
         self.assertEqual(headers_lower["x-tenant-id"], "tenant-a")
         self.assertEqual(headers_lower["user-agent"], "graphdb-python-sdk/1.2.0")
         self.assertEqual(headers_lower["authorization"], "Bearer test-token")
@@ -130,6 +151,22 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(accepted["state"], "accepted")
         status = client.get_ingest_batch_status("agent", "collector-a", "batch-2")
         self.assertEqual(status["result"]["version"], 8)
+
+    def test_async_commit_returns_in_memory_acceptance(self):
+        client = GraphDBClient(self.base_url, tenant_id="tenant-a")
+        result = client.async_commit(
+            {"upsert_entities": [{"id": "host:async", "kind": "host"}]}
+        )
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["buffered_requests"], 1)
+        method, path, headers, body = Handler.requests[-1]
+        headers_lower = {key.lower(): value for key, value in headers.items()}
+        self.assertEqual((method, urlsplit(path).path), ("POST", "/v1/async_commits"))
+        self.assertEqual(headers_lower["x-tenant-id"], "tenant-a")
+        self.assertEqual(
+            json.loads(body)["mutations"]["upsert_entities"][0]["id"],
+            "host:async",
+        )
 
     def test_api_error(self):
         client = GraphDBClient(self.base_url, tenant_id="tenant-a")

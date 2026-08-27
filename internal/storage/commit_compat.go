@@ -16,19 +16,20 @@ type legacySplitRequest struct {
 }
 
 type legacyMutations struct {
-	UpsertCITypes        []graph.CIType              `json:"upsert_ci_types,omitempty"`
-	DeleteCITypes        []string                    `json:"delete_ci_types,omitempty"`
-	UpsertRelationTypes  []graph.RelationType        `json:"upsert_relation_types,omitempty"`
-	DeleteRelationTypes  []string                    `json:"delete_relation_types,omitempty"`
-	UpsertEntities       []legacyEntity              `json:"upsert_entities,omitempty"`
-	DeleteEntities       []string                    `json:"delete_entities,omitempty"`
-	DeleteEntityRequests []graph.EntityDeleteRequest `json:"delete_entity_requests,omitempty"`
-	MarkSourceStale      []graph.SourceStaleRequest  `json:"mark_source_stale,omitempty"`
-	UpsertEdges          []graph.Edge                `json:"upsert_edges,omitempty"`
-	DeleteEdges          []string                    `json:"delete_edges,omitempty"`
-	DeleteEdgeRequests   []graph.EdgeDeleteRequest   `json:"delete_edge_requests,omitempty"`
-	MergeEntities        []graph.MergeRequest        `json:"merge_entities,omitempty"`
-	SplitEntities        []legacySplitRequest        `json:"split_entities,omitempty"`
+	UpsertCITypes        []graph.CIType                    `json:"upsert_ci_types,omitempty"`
+	DeleteCITypes        []string                          `json:"delete_ci_types,omitempty"`
+	UpsertRelationTypes  []graph.RelationType              `json:"upsert_relation_types,omitempty"`
+	DeleteRelationTypes  []string                          `json:"delete_relation_types,omitempty"`
+	UpsertEntities       []legacyEntity                    `json:"upsert_entities,omitempty"`
+	ConditionalEntities  []graph.ConditionalEntityMutation `json:"conditional_entities,omitempty"`
+	DeleteEntities       []string                          `json:"delete_entities,omitempty"`
+	DeleteEntityRequests []graph.EntityDeleteRequest       `json:"delete_entity_requests,omitempty"`
+	MarkSourceStale      []graph.SourceStaleRequest        `json:"mark_source_stale,omitempty"`
+	UpsertEdges          []graph.Edge                      `json:"upsert_edges,omitempty"`
+	DeleteEdges          []string                          `json:"delete_edges,omitempty"`
+	DeleteEdgeRequests   []graph.EdgeDeleteRequest         `json:"delete_edge_requests,omitempty"`
+	MergeEntities        []graph.MergeRequest              `json:"merge_entities,omitempty"`
+	SplitEntities        []legacySplitRequest              `json:"split_entities,omitempty"`
 }
 
 type legacyCommit struct {
@@ -58,6 +59,7 @@ func legacyMutationWire(mutations graph.Mutations) legacyMutations {
 		UpsertRelationTypes:  mutations.UpsertRelationTypes,
 		DeleteRelationTypes:  mutations.DeleteRelationTypes,
 		UpsertEntities:       legacyEntities(mutations.UpsertEntities),
+		ConditionalEntities:  mutations.ConditionalEntities,
 		DeleteEntities:       mutations.DeleteEntities,
 		DeleteEntityRequests: mutations.DeleteEntityRequests,
 		MarkSourceStale:      mutations.MarkSourceStale,

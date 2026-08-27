@@ -24,6 +24,7 @@ List:
 ```sh
 curl -sS "$WRITER/v1/tenants"
 curl -sS "$WRITER/v1/tenants?include_legacy=true"
+curl -sS "$WRITER/v1/tenants?details=true"
 ```
 
 Get:

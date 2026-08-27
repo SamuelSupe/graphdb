@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/config"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/httpapi"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
@@ -42,6 +43,46 @@ func TestRunHTTPServerStopsOnContextCancellation(t *testing.T) {
 	})}
 	if err := runHTTPServer(ctx, server, time.Second); err != nil {
 		t.Fatalf("runHTTPServer err = %v, want nil graceful shutdown", err)
+	}
+}
+
+func TestServeContextReleasesWriterLeaseOnGracefulShutdown(t *testing.T) {
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	store.InstanceID = "writer-a"
+	store.LeaseTTL = time.Hour
+	if _, err := store.Commit(context.Background(), "tenant-a", graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
+	}, storage.CommitOptions{}); err != nil {
+		t.Fatalf("seed commit: %v", err)
+	}
+	before, err := store.GetWriterLease(context.Background(), "tenant-a")
+	if err != nil {
+		t.Fatalf("get lease before shutdown: %v", err)
+	}
+	if before.OwnerID != store.InstanceID {
+		t.Fatalf("lease owner before shutdown = %q, want %q", before.OwnerID, store.InstanceID)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := serveContext(ctx, config.Config{Addr: "127.0.0.1:0", Mode: "all"}, store); err != nil {
+		t.Fatalf("serveContext: %v", err)
+	}
+	after, err := store.GetWriterLease(context.Background(), "tenant-a")
+	if err != nil {
+		t.Fatalf("get lease after shutdown: %v", err)
+	}
+	if after.OwnerID != "" || !after.ExpiresAt.Before(time.Now().UTC()) || after.FenceEpoch != before.FenceEpoch {
+		t.Fatalf("lease after shutdown = %#v, before = %#v", after, before)
+	}
+
+	replacement := storage.NewTenantStore(store.Objects, "test")
+	replacement.InstanceID = "writer-b"
+	replacement.LeaseTTL = time.Hour
+	if _, err := replacement.Commit(context.Background(), "tenant-a", graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:b", Kind: "host"}},
+	}, storage.CommitOptions{}); err != nil {
+		t.Fatalf("replacement commit after shutdown: %v", err)
 	}
 }
 

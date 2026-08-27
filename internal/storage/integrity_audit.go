@@ -51,6 +51,7 @@ func (s *TenantStore) AuditIntegrity(ctx context.Context, tenantID string, optio
 		Status:    "ok",
 		CheckedAt: time.Now().UTC(),
 	}
+	s.clearWriterTenantObjectCache(tenantID)
 	manifest, _, err := s.getManifest(ctx, tenantID)
 	if err != nil {
 		report.addIssue("manifest_unreadable", "error", "manifest", "", s.manifestKey(tenantID), err.Error())
@@ -60,6 +61,7 @@ func (s *TenantStore) AuditIntegrity(ctx context.Context, tenantID string, optio
 	report.ManifestVersion = manifest.Version
 	report.SnapshotVersion = manifest.SnapshotVersion
 	s.auditManifestObject(ctx, tenantID, manifest, &report)
+	s.auditManifestCommitTail(ctx, tenantID, manifest, &report)
 	s.auditSnapshotCatalog(ctx, tenantID, manifest, &report)
 	s.auditIndexCatalog(ctx, tenantID, manifest, options, &report)
 	report.finish()

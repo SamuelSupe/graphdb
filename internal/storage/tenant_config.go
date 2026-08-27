@@ -50,9 +50,11 @@ type TenantIndexConfig struct {
 	RebuildOnStale *bool `json:"rebuild_on_stale,omitempty"`
 }
 
+const DefaultCompactCommitTailThreshold = 200
+
 func DefaultTenantConfig() TenantConfig {
 	autoCompact := true
-	compactTail := 1000
+	compactTail := DefaultCompactCommitTailThreshold
 	smallObjects := 1000
 	smallBytes := int64(64 * 1024)
 	gcInterval := int64(30 * 60)
@@ -182,7 +184,7 @@ func (s *TenantStore) getTenantConfigWithMeta(ctx context.Context, tenantID stri
 			coordinatedManifestMeta(s.tenantConfigKey(tenantID), head), nil
 	}
 	key := s.tenantConfigKey(tenantID)
-	data, meta, err := s.Objects.GetWithMeta(ctx, key)
+	data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return TenantConfig{}, false, ObjectMeta{Key: key}, nil
 	}

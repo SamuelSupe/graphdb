@@ -24,6 +24,7 @@ curl -sS -X POST "$WRITER/v1/tenants" \
 ```sh
 curl -sS "$WRITER/v1/tenants"
 curl -sS "$WRITER/v1/tenants?include_legacy=true"
+curl -sS "$WRITER/v1/tenants?details=true"
 ```
 
 查看：

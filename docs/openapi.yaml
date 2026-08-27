@@ -63,6 +63,33 @@ paths:
   /v1/commits:
     post:
       summary: Apply an atomic direct mutation commit.
+      description: |
+        By default this request is independent from pending /v1/async_commits data.
+        With GRAPHDB_ASYNC_COMMIT_MERGE_ON_COMMIT=true, still-pending async
+        mutations for the tenant are placed before this request's mutations and
+        persisted together as one commit and one version. Already-flushing async
+        batches remain separate.
+        Set GRAPHDB_COMMIT_NOOP=true to discard the request before tenant checks,
+        body decoding, admission, or persistence and return 200 with skipped=true
+        and noop=true. GRAPHDB_ASYNC_COMMIT_NOOP is a deprecated alias used only
+        when GRAPHDB_COMMIT_NOOP is unset.
+      parameters:
+        - name: write_queue_timeout_ms
+          in: query
+          required: false
+          description: Override the write-admission queue timeout for this request. Omit it to use GRAPHDB_WRITE_QUEUE_TIMEOUT; 0 disables the queue deadline while request cancellation still applies.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: write_execution_timeout_ms
+          in: query
+          required: false
+          description: Override the write execution timeout for this request. Omit it to use GRAPHDB_WRITE_EXECUTION_TIMEOUT; 0 disables the internal execution deadline while request cancellation still applies.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
       requestBody:
         required: true
         content:
@@ -86,9 +113,65 @@ paths:
           $ref: '#/components/responses/WriteBackpressure'
         '503':
           $ref: '#/components/responses/CoordinatorUnavailable'
+        '504':
+          $ref: '#/components/responses/RequestTimeout'
+  /v1/async_commits:
+    post:
+      summary: Buffer a tenant mutation request in process memory and return immediately.
+      description: |
+        Returns 202 after the request is copied into the writer process memory. Per-tenant
+        buffers are merged and persisted as one commit when any configured time, request,
+        mutation, or byte threshold is reached. Individual requests do not receive a
+        version or idempotency record. Mutation arrays use normal single-commit category
+        ordering, not cross-request sequencing. Unflushed data can be lost if the process
+        crashes. Failed flushes are retried up to GRAPHDB_ASYNC_COMMIT_MAX_RETRIES;
+        setting that value to 0 discards a batch after its first failed flush.
+        GRAPHDB_ASYNC_COMMIT_TOTAL_MAX_BYTES limits aggregate buffered bytes
+        across tenants; GraphDB evicts the oldest pending tenant batch before
+        rejecting a request with 503 when non-evictable batches consume the limit.
+        Relation references are checked before admission by default. Set
+        GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=false to skip that early check;
+        the authoritative background flush still validates the complete commit,
+        so invalid relations can be accepted with 202 and fail later.
+        Set GRAPHDB_COMMIT_NOOP=true to make this endpoint discard every request
+        without tenant checks, body decoding, validation, or buffering. No-op responses
+        still return 202 with accepted=true and noop=true. GRAPHDB_ASYNC_COMMIT_NOOP
+        is a deprecated alias used only when GRAPHDB_COMMIT_NOOP is unset.
+        GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK controls when tenant lifecycle state is
+        checked. The default cached mode rejects disabled or deleted tenants found in
+        an unexpired memory cache, allows misses and expired entries without object-store
+        I/O, and relies on the flush commit for authoritative validation. intake performs the authoritative check
+        before returning 202. flush skips intake lifecycle checks completely; a request
+        can therefore return 202 and later be dropped when persistence finds the tenant
+        disabled or deleted.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AsyncCommitRequest'
+      responses:
+        '202':
+          description: Request accepted into the in-memory tenant buffer.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AsyncCommitResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /v1/ingest/batches:
     post:
       summary: Apply a collector ingestion batch with idempotency and partial failure reporting.
+      description: |
+        GRAPHDB_COMMIT_NOOP=true bypasses tenant checks, request decoding,
+        validation, WAL append, and persistence in both direct and WAL ingest modes.
+        The endpoint returns 200 with skipped=true and skip_reason=noop.
+        GRAPHDB_ASYNC_COMMIT_NOOP is a deprecated alias used only when
+        GRAPHDB_COMMIT_NOOP is unset.
       parameters:
         - name: Prefer
           in: header
@@ -642,6 +725,12 @@ paths:
           schema:
             type: boolean
           description: Scan legacy tenant prefixes when true; default lists only lifecycle-managed tenants.
+        - name: details
+          in: query
+          required: false
+          schema:
+            type: boolean
+          description: Load manifest-derived version details when true. The default response contains only tenant metadata.
       responses:
         '200':
           description: Tenant list.
@@ -1727,8 +1816,20 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/WriteBackpressureError'
+    RequestTimeout:
+      description: The write execution exceeded its configured or request-level timeout.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
     Conflict:
       description: The expected version changed, another writer still owns the idempotency key, or the CAS retry budget was exhausted.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    ServiceUnavailable:
+      description: The in-process service is not accepting new work.
       content:
         application/json:
           schema:
@@ -1927,6 +2028,48 @@ components:
           description: Optional direct commit idempotency key. Same key must reuse the same request body.
         mutations:
           $ref: '#/components/schemas/Mutations'
+    AsyncCommitRequest:
+      type: object
+      required: [mutations]
+      properties:
+        mutations:
+          $ref: '#/components/schemas/Mutations'
+    AsyncCommitResult:
+      type: object
+      required: [accepted, buffered_requests, buffered_mutations, buffered_effective_requests, buffered_effective_mutations, buffered_duplicate_mutations, buffered_bytes, flush_triggered]
+      properties:
+        accepted:
+          type: boolean
+          description: True when the request was accepted, including no-op responses.
+        noop:
+          type: boolean
+          description: True when no-op mode discarded the request without processing it.
+        buffered_requests:
+          type: integer
+          description: Requests currently buffered or being flushed for this tenant.
+        buffered_mutations:
+          type: integer
+          description: Mutations accepted before exact duplicate coalescing for this tenant.
+        buffered_effective_requests:
+          type: integer
+          description: Requests that contributed at least one effective mutation to the current tenant batches.
+        buffered_effective_mutations:
+          type: integer
+          description: Mutations retained after exact duplicate coalescing for the current tenant batches.
+        buffered_duplicate_mutations:
+          type: integer
+          description: Exact duplicate upserts removed from the current tenant batches.
+        buffered_bytes:
+          type: integer
+          format: int64
+          description: Approximate JSON bytes currently buffered or being flushed for this tenant.
+        flush_triggered:
+          type: boolean
+          description: Whether this request crossed a threshold and started a background flush.
+        flush_deadline:
+          type: string
+          format: date-time
+          description: Scheduled flush deadline when the request remains pending.
     CommitResult:
       type: object
       properties:
@@ -1940,6 +2083,9 @@ components:
           type: string
         skipped:
           type: boolean
+        noop:
+          type: boolean
+          description: True when no-op mode discarded the request without processing it.
         idempotent_replay:
           type: boolean
         data_md5:
@@ -1978,6 +2124,11 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Entity'
+        conditional_entities:
+          type: array
+          description: Atomically evaluate each condition against the current entity and apply an exact field patch or force delete. Missing entities and false conditions are successful no-ops. Field patches execute before conditional deletes so a newer report can invalidate an expiry delete in the same commit.
+          items:
+            $ref: '#/components/schemas/ConditionalEntityMutation'
         delete_entities:
           type: array
           items:
@@ -2079,6 +2230,52 @@ components:
         field_sources:
           type: object
           additionalProperties: true
+    ConditionalEntityMutation:
+      type: object
+      required: [id, condition]
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          description: Optional precondition on the current entity kind.
+        condition:
+          $ref: '#/components/schemas/EntityCondition'
+        set_fields:
+          type: object
+          additionalProperties: true
+          description: Exact field values to set; unlike an upsert, empty values are not suppressed.
+        unset_fields:
+          type: array
+          items:
+            type: string
+          description: Fields to remove from the entity.
+        delete:
+          type: boolean
+          description: Force-delete the entity and all incident edges when the condition matches.
+        source:
+          type: string
+        source_priority:
+          type: integer
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+      description: Exactly one action is required—delete=true, or a non-empty set_fields/unset_fields patch.
+    EntityCondition:
+      type: object
+      properties:
+        op:
+          type: string
+          enum: [and, or, not, eq, neq, in, gt, gte, lt, lte, exists]
+        field:
+          type: string
+          description: Entity field name, fields.<name>, or supported metadata such as id, kind, version, created_at, and updated_at.
+        value: {}
+        children:
+          type: array
+          items:
+            $ref: '#/components/schemas/EntityCondition'
     Edge:
       type: object
       required: [type, from, to]
@@ -2231,7 +2428,7 @@ components:
           type: boolean
         skip_reason:
           type: string
-          enum: [logical_noop, idempotent_replay]
+          enum: [logical_noop, idempotent_replay, noop]
         cursor:
           type: string
         failures:

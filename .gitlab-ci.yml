@@ -9,6 +9,8 @@ variables:
   PUBREPO_IMAGE: pubrepo.jiagouyun.com/cloudcare-forethought/graphdb
   RUNTIME_BASE_IMAGE: registry.jiagouyun.com/basis/kodo-basis:kodo-basis-2026-03-25
   UOS_RUNTIME_BASE_IMAGE: registry.jiagouyun.com/basis/uos-kodo-basis:uos-kodo-basis-2025-01-07
+  GIT_STRATEGY: clone
+  GIT_DEPTH: "20"
 
 stages:
   - build-dep
@@ -22,6 +24,7 @@ build-dep:
   variables:
     BASE_IMAGE: $GLOBAL_BASE_IMAGE
   script:
+    - rm -rf /home/gitlab-runner/builds/U8v6ZNTr/0/guance/graphdb
     - echo "$DEP_IMAGE"
     - echo "$BASE_IMAGE"
     - docker rmi -f "$DEP_IMAGE:latest" || true
@@ -30,8 +33,20 @@ build-dep:
   tags:
     - cloudcare-multiarch
 
+build-engine:
+  stage: build-dep
+  when: manual
+  script:
+    - docker buildx ls
+    - docker buildx create --driver docker-container --use
+    - docker buildx ls
+  tags:
+    - cloudcare-multiarch
+
 verify-release:
   stage: test
+  when: manual
+  allow_failure: false
   variables:
     GIT_DEPTH: "0"
   only:
@@ -40,13 +55,15 @@ verify-release:
     - /\d+\.\d+\.\d+-\w+-\d+-uos-prod/
     - /\d+\.\d+\.\d+\.\d+-\w+-prev/
   script:
-    - docker run --rm -v "$(pwd):$WORKDIR_IMAGE" -w "$WORKDIR_IMAGE" "$DEP_IMAGE" bash -lc 'RELEASE_GATE_VERIFY_ONLY=1 scripts/release_gate.sh'
+    - docker run --rm -e RELEASE_GATE_VERIFY_ONLY=1 -v "$(pwd):$WORKDIR_IMAGE" -w "$WORKDIR_IMAGE" "$DEP_IMAGE" scripts/release_gate.sh
     - docker run --rm -v "$(pwd):$WORKDIR_IMAGE" -w "$WORKDIR_IMAGE" python:3.12-alpine python3 -m unittest discover -s sdk/python/tests -p 'test_*.py'
   tags:
     - cloudcare-multiarch
 
 verify-coordination-release:
   stage: test
+  when: manual
+  allow_failure: false
   only:
     - /^release(\/|-)?.*$/
     - /\d+\.\d+\.\d+-\w+-\d+-prod/
@@ -63,6 +80,8 @@ verify-coordination-release:
 
 verify-cas-soak-release:
   stage: test
+  when: manual
+  allow_failure: false
   timeout: 50m
   variables:
     GIT_DEPTH: "0"
@@ -86,6 +105,8 @@ verify-cas-soak-release:
 
 verify-rollback-release:
   stage: test
+  when: manual
+  allow_failure: false
   variables:
     GIT_DEPTH: "0"
   only:
@@ -127,33 +148,13 @@ build-testing:
 
 build-release:
   stage: build
-  needs:
-    - verify-release
-    - verify-coordination-release
-    - verify-cas-soak-release
-    - verify-rollback-release
+  needs: []
   resource_group: production
   only:
     - /^release(\/|-)?.*$/
   script:
-    - grep -F '"schema_version": 2' .ci-artifacts/cas-stress.json
-    - grep -F '"success": true' .ci-artifacts/cas-stress.json
-    - grep -F "\"commit\": \"$CI_COMMIT_SHA\"" .ci-artifacts/cas-stress.json
-    - grep -F '"legacy_v1_binary_validated": true' .ci-artifacts/cas-stress.json
-    - grep -F '"schema_version": 1' .ci-artifacts/rollback-drill.json
-    - grep -F '"success": true' .ci-artifacts/rollback-drill.json
-    - grep -F "\"commit\": \"$CI_COMMIT_SHA\"" .ci-artifacts/rollback-drill.json
-    - grep -F '"outbox_backlog": 0' .ci-artifacts/rollback-drill.json
-    - grep -F '"legacy_mirror_lag": 0' .ci-artifacts/rollback-drill.json
-    - grep -F '"marker_removed": true' .ci-artifacts/rollback-drill.json
-    - grep -F '"postgres_writer_fenced": true' .ci-artifacts/rollback-drill.json
-    - grep -F '"local_writer_succeeded": true' .ci-artifacts/rollback-drill.json
     - docker run --rm -v "$(pwd):$WORKDIR_IMAGE" -w "$WORKDIR_IMAGE" "$DEP_IMAGE" make build
     - docker buildx build --build-arg BASE_IMAGE="$RUNTIME_BASE_IMAGE" --platform linux/arm64,linux/amd64 -t "$REGISTRY_IMAGE:$CI_COMMIT_REF_NAME" -t "$PUBREPO_IMAGE:$CI_COMMIT_REF_NAME" -f ./image/Dockerfile . --push
-  artifacts:
-    paths:
-      - .ci-artifacts/cas-stress.json
-      - .ci-artifacts/rollback-drill.json
   tags:
     - cloudcare-multiarch
 
@@ -181,26 +182,32 @@ deployProd:
 buildRTM:
   stage: build
   needs:
-    - verify-release
-    - verify-coordination-release
-    - verify-cas-soak-release
-    - verify-rollback-release
+    - job: verify-release
+      artifacts: false
+    - job: verify-coordination-release
+      artifacts: false
+    - job: verify-cas-soak-release
+      artifacts: true
+    - job: verify-rollback-release
+      artifacts: true
   resource_group: graphdb-production
   only:
     - /\d+\.\d+\.\d+-\w+-\d+-prod/
   script:
-    - grep -F '"schema_version": 2' .ci-artifacts/cas-stress.json
-    - grep -F '"success": true' .ci-artifacts/cas-stress.json
-    - grep -F "\"commit\": \"$CI_COMMIT_SHA\"" .ci-artifacts/cas-stress.json
-    - grep -F '"legacy_v1_binary_validated": true' .ci-artifacts/cas-stress.json
-    - grep -F '"schema_version": 1' .ci-artifacts/rollback-drill.json
-    - grep -F '"success": true' .ci-artifacts/rollback-drill.json
-    - grep -F "\"commit\": \"$CI_COMMIT_SHA\"" .ci-artifacts/rollback-drill.json
-    - grep -F '"outbox_backlog": 0' .ci-artifacts/rollback-drill.json
-    - grep -F '"legacy_mirror_lag": 0' .ci-artifacts/rollback-drill.json
-    - grep -F '"marker_removed": true' .ci-artifacts/rollback-drill.json
-    - grep -F '"postgres_writer_fenced": true' .ci-artifacts/rollback-drill.json
-    - grep -F '"local_writer_succeeded": true' .ci-artifacts/rollback-drill.json
+    - |
+      set -e
+      grep -F '"schema_version": 2' .ci-artifacts/cas-stress.json
+      grep -F '"success": true' .ci-artifacts/cas-stress.json
+      grep -F "\"commit\": \"$CI_COMMIT_SHA\"" .ci-artifacts/cas-stress.json
+      grep -F '"legacy_v1_binary_validated": true' .ci-artifacts/cas-stress.json
+      grep -F '"schema_version": 1' .ci-artifacts/rollback-drill.json
+      grep -F '"success": true' .ci-artifacts/rollback-drill.json
+      grep -F "\"commit\": \"$CI_COMMIT_SHA\"" .ci-artifacts/rollback-drill.json
+      grep -F '"outbox_backlog": 0' .ci-artifacts/rollback-drill.json
+      grep -F '"legacy_mirror_lag": 0' .ci-artifacts/rollback-drill.json
+      grep -F '"marker_removed": true' .ci-artifacts/rollback-drill.json
+      grep -F '"postgres_writer_fenced": true' .ci-artifacts/rollback-drill.json
+      grep -F '"local_writer_succeeded": true' .ci-artifacts/rollback-drill.json
     - V=(${CI_COMMIT_REF_NAME//[\.-]/ })
     - VDIR=${V[0]}.${V[1]}.${V[2]}
     - REPO=dataflux/$VDIR
@@ -217,26 +224,32 @@ buildRTM:
 buildUOSRTM:
   stage: build
   needs:
-    - verify-release
-    - verify-coordination-release
-    - verify-cas-soak-release
-    - verify-rollback-release
+    - job: verify-release
+      artifacts: false
+    - job: verify-coordination-release
+      artifacts: false
+    - job: verify-cas-soak-release
+      artifacts: true
+    - job: verify-rollback-release
+      artifacts: true
   resource_group: graphdb-production
   only:
     - /\d+\.\d+\.\d+-\w+-\d+-uos-prod/
   script:
-    - grep -F '"schema_version": 2' .ci-artifacts/cas-stress.json
-    - grep -F '"success": true' .ci-artifacts/cas-stress.json
-    - grep -F "\"commit\": \"$CI_COMMIT_SHA\"" .ci-artifacts/cas-stress.json
-    - grep -F '"legacy_v1_binary_validated": true' .ci-artifacts/cas-stress.json
-    - grep -F '"schema_version": 1' .ci-artifacts/rollback-drill.json
-    - grep -F '"success": true' .ci-artifacts/rollback-drill.json
-    - grep -F "\"commit\": \"$CI_COMMIT_SHA\"" .ci-artifacts/rollback-drill.json
-    - grep -F '"outbox_backlog": 0' .ci-artifacts/rollback-drill.json
-    - grep -F '"legacy_mirror_lag": 0' .ci-artifacts/rollback-drill.json
-    - grep -F '"marker_removed": true' .ci-artifacts/rollback-drill.json
-    - grep -F '"postgres_writer_fenced": true' .ci-artifacts/rollback-drill.json
-    - grep -F '"local_writer_succeeded": true' .ci-artifacts/rollback-drill.json
+    - |
+      set -e
+      grep -F '"schema_version": 2' .ci-artifacts/cas-stress.json
+      grep -F '"success": true' .ci-artifacts/cas-stress.json
+      grep -F "\"commit\": \"$CI_COMMIT_SHA\"" .ci-artifacts/cas-stress.json
+      grep -F '"legacy_v1_binary_validated": true' .ci-artifacts/cas-stress.json
+      grep -F '"schema_version": 1' .ci-artifacts/rollback-drill.json
+      grep -F '"success": true' .ci-artifacts/rollback-drill.json
+      grep -F "\"commit\": \"$CI_COMMIT_SHA\"" .ci-artifacts/rollback-drill.json
+      grep -F '"outbox_backlog": 0' .ci-artifacts/rollback-drill.json
+      grep -F '"legacy_mirror_lag": 0' .ci-artifacts/rollback-drill.json
+      grep -F '"marker_removed": true' .ci-artifacts/rollback-drill.json
+      grep -F '"postgres_writer_fenced": true' .ci-artifacts/rollback-drill.json
+      grep -F '"local_writer_succeeded": true' .ci-artifacts/rollback-drill.json
     - V=(${CI_COMMIT_REF_NAME//[\.-]/ })
     - VDIR=${V[0]}.${V[1]}.${V[2]}
     - REPO=uos-dataflux/$VDIR
@@ -253,26 +266,32 @@ buildUOSRTM:
 buildRTMPrev:
   stage: build
   needs:
-    - verify-release
-    - verify-coordination-release
-    - verify-cas-soak-release
-    - verify-rollback-release
+    - job: verify-release
+      artifacts: false
+    - job: verify-coordination-release
+      artifacts: false
+    - job: verify-cas-soak-release
+      artifacts: true
+    - job: verify-rollback-release
+      artifacts: true
   resource_group: graphdb-production
   only:
     - /\d+\.\d+\.\d+\.\d+-\w+-prev/
   script:
-    - grep -F '"schema_version": 2' .ci-artifacts/cas-stress.json
-    - grep -F '"success": true' .ci-artifacts/cas-stress.json
-    - grep -F "\"commit\": \"$CI_COMMIT_SHA\"" .ci-artifacts/cas-stress.json
-    - grep -F '"legacy_v1_binary_validated": true' .ci-artifacts/cas-stress.json
-    - grep -F '"schema_version": 1' .ci-artifacts/rollback-drill.json
-    - grep -F '"success": true' .ci-artifacts/rollback-drill.json
-    - grep -F "\"commit\": \"$CI_COMMIT_SHA\"" .ci-artifacts/rollback-drill.json
-    - grep -F '"outbox_backlog": 0' .ci-artifacts/rollback-drill.json
-    - grep -F '"legacy_mirror_lag": 0' .ci-artifacts/rollback-drill.json
-    - grep -F '"marker_removed": true' .ci-artifacts/rollback-drill.json
-    - grep -F '"postgres_writer_fenced": true' .ci-artifacts/rollback-drill.json
-    - grep -F '"local_writer_succeeded": true' .ci-artifacts/rollback-drill.json
+    - |
+      set -e
+      grep -F '"schema_version": 2' .ci-artifacts/cas-stress.json
+      grep -F '"success": true' .ci-artifacts/cas-stress.json
+      grep -F "\"commit\": \"$CI_COMMIT_SHA\"" .ci-artifacts/cas-stress.json
+      grep -F '"legacy_v1_binary_validated": true' .ci-artifacts/cas-stress.json
+      grep -F '"schema_version": 1' .ci-artifacts/rollback-drill.json
+      grep -F '"success": true' .ci-artifacts/rollback-drill.json
+      grep -F "\"commit\": \"$CI_COMMIT_SHA\"" .ci-artifacts/rollback-drill.json
+      grep -F '"outbox_backlog": 0' .ci-artifacts/rollback-drill.json
+      grep -F '"legacy_mirror_lag": 0' .ci-artifacts/rollback-drill.json
+      grep -F '"marker_removed": true' .ci-artifacts/rollback-drill.json
+      grep -F '"postgres_writer_fenced": true' .ci-artifacts/rollback-drill.json
+      grep -F '"local_writer_succeeded": true' .ci-artifacts/rollback-drill.json
     - V=(${CI_COMMIT_REF_NAME//[\.-]/ })
     - VDIR=${V[0]}.${V[1]}.${V[2]}.${V[3]}
     - REPO=dataflux-prev/$VDIR

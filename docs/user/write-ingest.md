@@ -2,15 +2,17 @@
 
 [中文](write-ingest.zh-CN.md)
 
-GGraphDB has three write paths:
+GGraphDB has four write paths:
 
 - `POST /v1/commits`: direct atomic graph mutation.
+- `POST /v1/async_commits`: low-latency in-memory buffering followed by a
+  threshold-triggered merged commit.
 - `POST /v1/ingest/batches`: collector-oriented batch ingestion with source,
   cursor, idempotency, partial failure, dead-letter, and collector status.
 - `POST /v1/imports`: asynchronous CSV or JSONL bulk import built on ingestion
   batches, with task checkpoints and resumability.
 
-All three require `X-Tenant-ID`. In reader mode they return `405`.
+All four require `X-Tenant-ID`. In reader mode they return `405`.
 
 These are general graph write APIs. The request and file examples below use
 CMDB-style collector data where that makes the ingestion and reconciliation
@@ -56,6 +58,43 @@ curl -sS -X POST "$WRITER/v1/commits" \
   -H 'Content-Type: application/json' \
   -d @examples/commit-cmdb.json
 ```
+
+The optional `write_queue_timeout_ms` and `write_execution_timeout_ms` query
+parameters override the corresponding server defaults for one direct commit.
+
+## Asynchronous Commit Buffer
+
+`POST /v1/async_commits` accepts the same `mutations` object, copies it into a
+per-tenant memory buffer, and returns `202` before persistence. A flush merges
+the buffered requests when the configured delay, request, mutation, or byte
+threshold is reached. Because the buffer is in process memory, an ungraceful
+process loss can discard requests that have not yet flushed.
+
+Within a pending tenant batch, exact duplicate entity, edge, relation-type, and
+CI-type upserts are retained once. Flush request, mutation, and byte thresholds
+use the effective retained work; response and tracing fields expose both the
+accepted and effective counts. Distinct updates to the same resource remain in
+order, so source-priority and merge behavior are unchanged.
+
+```sh
+curl -sS -X POST "$WRITER/v1/async_commits" \
+  -H 'X-Tenant-ID: demo' \
+  -H 'Content-Type: application/json' \
+  -d '{"mutations":{"upsert_entities":[{"id":"host:a","kind":"host"}]}}'
+```
+
+`GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK` supports `cached` (default), `intake`,
+and `flush`. Relation-reference admission can be disabled with
+`GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=false`; authoritative commit
+validation still runs during flush. `GRAPHDB_COMMIT_NOOP=true` deliberately
+discards accepted requests and should only be used for controlled traffic tests.
+The same switch makes `POST /v1/commits` return `200` with `skipped=true` and
+`noop=true` without processing the request. It also makes `POST /v1/ingest/batches`
+skip tenant checks, request decoding, validation, WAL append, and persistence in
+both direct and WAL modes, returning `200` with `skipped=true` and
+`skip_reason=noop`.
+`GRAPHDB_ASYNC_COMMIT_NOOP` is a deprecated compatibility alias and is used only
+when `GRAPHDB_COMMIT_NOOP` is unset.
 
 ## Entities
 

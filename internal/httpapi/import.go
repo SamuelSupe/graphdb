@@ -19,7 +19,7 @@ func (s *Server) startImport(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	release, ok := s.enterWrite(w, r, tenantID)
+	release, ok := s.enterWrite(w, r, tenantID, nil)
 	if !ok {
 		return
 	}
@@ -45,14 +45,14 @@ func (s *Server) startImport(w http.ResponseWriter, r *http.Request) {
 		BatchSize: batchSize, OnError: r.URL.Query().Get("on_error"),
 	})
 	if err != nil {
-		if s.writeBackpressureIfNeeded(w, tenantID, err) {
+		if s.writeBackpressureIfNeeded(r.Context(), w, tenantID, err) {
 			return
 		}
-		s.auditError("import_start_failed", tenantID, err, map[string]any{"format": format})
+		s.auditError(r.Context(), "import_start_failed", tenantID, err, map[string]any{"format": format})
 		writeStorageError(w, err)
 		return
 	}
-	s.auditInfo("import_started", tenantID, map[string]any{"task_id": task.ID, "format": format})
+	s.auditInfo(r.Context(), "import_started", tenantID, map[string]any{"task_id": task.ID, "format": format})
 	w.Header().Set("Location", "/v1/tasks/"+task.ID)
 	writeJSON(w, http.StatusAccepted, task)
 }

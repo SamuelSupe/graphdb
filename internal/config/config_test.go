@@ -9,6 +9,89 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
 
+func TestLoadDefaultsWriteExecutionTimeoutToFiveSeconds(t *testing.T) {
+	setLocalConfigEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.WriteExecutionTimeout != 5*time.Second {
+		t.Fatalf("write execution timeout = %s, want 5s", cfg.WriteExecutionTimeout)
+	}
+}
+
+func TestLoadDefaultsPollIntervalToFifteenSeconds(t *testing.T) {
+	setLocalConfigEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.PollInterval != 15*time.Second {
+		t.Fatalf("poll interval = %s, want 15s", cfg.PollInterval)
+	}
+}
+
+func TestLoadDefaultsReaderCatchupTimeoutToTwentySeconds(t *testing.T) {
+	setLocalConfigEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.ReaderCatchupTimeout != 20*time.Second {
+		t.Fatalf("reader catch-up timeout = %s, want 20s", cfg.ReaderCatchupTimeout)
+	}
+}
+
+func TestLoadDefaultsWriteCacheLimits(t *testing.T) {
+	setLocalConfigEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.WriteCacheMaxTenants != 128 || cfg.WriteCacheMaxBytes != 4*1024*1024*1024 {
+		t.Fatalf("write cache defaults = tenants %d bytes %d", cfg.WriteCacheMaxTenants, cfg.WriteCacheMaxBytes)
+	}
+}
+
+func TestDefaultAutoCompactRunsBeforeCommitTailBackpressure(t *testing.T) {
+	setLocalConfigEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	tenantConfig := storage.DefaultTenantConfig()
+	threshold := tenantConfig.Maintenance.CompactCommitTailThreshold
+	if threshold == nil {
+		t.Fatal("default compact commit tail threshold is nil")
+	}
+	if *threshold >= cfg.WriteMaxCommitTail {
+		t.Fatalf("default compact threshold %d must be below write backpressure limit %d", *threshold, cfg.WriteMaxCommitTail)
+	}
+}
+
+func TestLoadDefaultsAsyncCommitBatching(t *testing.T) {
+	setLocalConfigEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.AsyncCommitMaxDelay != 5*time.Second ||
+		cfg.AsyncCommitMaxRequests != 100 ||
+		cfg.AsyncCommitMaxMutations != 1000 ||
+		cfg.AsyncCommitMaxBytes != 64*1024*1024 ||
+		cfg.AsyncCommitTotalMaxBytes != 2*1024*1024*1024 ||
+		cfg.AsyncCommitMaxRetries != 1 ||
+		cfg.AsyncCommitRetryDelay != time.Second ||
+		cfg.AsyncCommitFlushTimeout != 2*time.Minute ||
+		cfg.CommitNoop ||
+		cfg.DeprecatedAsyncCommitNoopSet ||
+		cfg.AsyncCommitLifecycleCheck != "cached" ||
+		cfg.AsyncCommitMergeOnCommit ||
+		!cfg.AsyncCommitValidateRefs {
+		t.Fatalf("async commit defaults = %#v", cfg)
+	}
+}
+
 func TestLoadRejectsNegativeQueryAdmissionLimits(t *testing.T) {
 	cases := []string{
 		"GRAPHDB_QUERY_MAX_CONCURRENT",
@@ -19,6 +102,11 @@ func TestLoadRejectsNegativeQueryAdmissionLimits(t *testing.T) {
 		"GRAPHDB_PARQUET_DECODE_MAX_CONCURRENT",
 		"GRAPHDB_WRITE_MAX_CONCURRENT",
 		"GRAPHDB_WRITE_MAX_PER_TENANT",
+		"GRAPHDB_ASYNC_COMMIT_MAX_REQUESTS",
+		"GRAPHDB_ASYNC_COMMIT_MAX_MUTATIONS",
+		"GRAPHDB_ASYNC_COMMIT_MAX_BYTES",
+		"GRAPHDB_ASYNC_COMMIT_TOTAL_MAX_BYTES",
+		"GRAPHDB_ASYNC_COMMIT_MAX_RETRIES",
 		"GRAPHDB_WRITE_OBJECT_ERROR_THRESHOLD",
 		"GRAPHDB_WRITE_CAS_CONFLICT_THRESHOLD",
 		"GRAPHDB_WRITE_CAS_MAX_RETRIES",
@@ -28,11 +116,13 @@ func TestLoadRejectsNegativeQueryAdmissionLimits(t *testing.T) {
 		"GRAPHDB_WRITE_MAX_BYTES_PER_TENANT",
 		"GRAPHDB_WRITE_MAX_ENTITIES_PER_TENANT",
 		"GRAPHDB_WRITE_MAX_EDGES_PER_TENANT",
+		"GRAPHDB_WRITE_CACHE_MAX_TENANTS",
 		"GRAPHDB_WRITE_CACHE_MAX_BYTES",
 		"GRAPHDB_WRITER_OBJECT_CACHE_MAX_BYTES",
 		"GRAPHDB_WRITER_OBJECT_CACHE_MAX_KEYS",
 		"GRAPHDB_READER_INDEX_CACHE_ENTRIES",
 		"GRAPHDB_READER_INDEX_CACHE_MAX_BYTES",
+		"GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY",
 		"GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES",
 	}
 	for _, key := range cases {
@@ -229,6 +319,9 @@ func TestLoadRejectsNegativeDurations(t *testing.T) {
 		"GRAPHDB_READ_QUEUE_TIMEOUT",
 		"GRAPHDB_WRITE_QUEUE_TIMEOUT",
 		"GRAPHDB_WRITE_EXECUTION_TIMEOUT",
+		"GRAPHDB_ASYNC_COMMIT_MAX_DELAY",
+		"GRAPHDB_ASYNC_COMMIT_RETRY_DELAY",
+		"GRAPHDB_ASYNC_COMMIT_FLUSH_TIMEOUT",
 		"GRAPHDB_WRITE_OBJECT_LATENCY_THRESHOLD",
 		"GRAPHDB_WRITE_OBJECT_ERROR_WINDOW",
 		"GRAPHDB_WRITE_CAS_CONFLICT_WINDOW",
@@ -333,6 +426,134 @@ func TestLoadParsesPositiveDurations(t *testing.T) {
 	}
 	if cfg.WriterObjectCacheNegativeTTL != 3*time.Minute {
 		t.Fatalf("writer object cache negative ttl = %s, want 3m", cfg.WriterObjectCacheNegativeTTL)
+	}
+}
+
+func TestLoadParsesAsyncCommitBatching(t *testing.T) {
+	setLocalConfigEnv(t)
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_MAX_DELAY", "250ms")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_MAX_REQUESTS", "25")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_MAX_MUTATIONS", "400")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_MAX_BYTES", "8MiB")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_TOTAL_MAX_BYTES", "512MiB")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_MAX_RETRIES", "7")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_RETRY_DELAY", "3s")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_FLUSH_TIMEOUT", "45s")
+	t.Setenv("GRAPHDB_COMMIT_NOOP", "true")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK", "flush")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_MERGE_ON_COMMIT", "true")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES", "false")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.AsyncCommitMaxDelay != 250*time.Millisecond ||
+		cfg.AsyncCommitMaxRequests != 25 ||
+		cfg.AsyncCommitMaxMutations != 400 ||
+		cfg.AsyncCommitMaxBytes != 8*1024*1024 ||
+		cfg.AsyncCommitTotalMaxBytes != 512*1024*1024 ||
+		cfg.AsyncCommitMaxRetries != 7 ||
+		cfg.AsyncCommitRetryDelay != 3*time.Second ||
+		cfg.AsyncCommitFlushTimeout != 45*time.Second ||
+		!cfg.CommitNoop ||
+		cfg.AsyncCommitLifecycleCheck != "flush" ||
+		!cfg.AsyncCommitMergeOnCommit ||
+		cfg.AsyncCommitValidateRefs {
+		t.Fatalf("async commit config = %#v", cfg)
+	}
+}
+
+func TestLoadRejectsInvalidAsyncCommitLifecycleCheck(t *testing.T) {
+	setLocalConfigEnv(t)
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK", "sometimes")
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK") {
+		t.Fatalf("Load err = %v, want async commit lifecycle check validation", err)
+	}
+}
+
+func TestLoadRejectsInvalidCommitNoop(t *testing.T) {
+	setLocalConfigEnv(t)
+	t.Setenv("GRAPHDB_COMMIT_NOOP", "sometimes")
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "GRAPHDB_COMMIT_NOOP must be a boolean") {
+		t.Fatalf("Load err = %v, want commit no-op boolean validation", err)
+	}
+}
+
+func TestLoadSupportsDeprecatedAsyncCommitNoop(t *testing.T) {
+	setLocalConfigEnv(t)
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_NOOP", "true")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.CommitNoop || !cfg.DeprecatedAsyncCommitNoopSet {
+		t.Fatalf("deprecated async commit no-op config = %#v", cfg)
+	}
+}
+
+func TestLoadCommitNoopTakesPrecedenceOverDeprecatedAlias(t *testing.T) {
+	setLocalConfigEnv(t)
+	t.Setenv("GRAPHDB_COMMIT_NOOP", "false")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_NOOP", "true")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.CommitNoop || !cfg.DeprecatedAsyncCommitNoopSet {
+		t.Fatalf("commit no-op precedence config = %#v", cfg)
+	}
+}
+
+func TestLoadRejectsInvalidDeprecatedAsyncCommitNoop(t *testing.T) {
+	setLocalConfigEnv(t)
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_NOOP", "sometimes")
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "GRAPHDB_ASYNC_COMMIT_NOOP must be a boolean") {
+		t.Fatalf("Load err = %v, want deprecated async commit no-op boolean validation", err)
+	}
+}
+
+func TestLoadRejectsInvalidAsyncCommitMergeOnCommit(t *testing.T) {
+	setLocalConfigEnv(t)
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_MERGE_ON_COMMIT", "sometimes")
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "GRAPHDB_ASYNC_COMMIT_MERGE_ON_COMMIT must be a boolean") {
+		t.Fatalf("Load err = %v, want async commit merge boolean validation", err)
+	}
+}
+
+func TestLoadRejectsInvalidAsyncCommitValidateRelations(t *testing.T) {
+	setLocalConfigEnv(t)
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES", "sometimes")
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES must be a boolean") {
+		t.Fatalf("Load err = %v, want async commit relation validation boolean validation", err)
+	}
+}
+
+func TestLoadAllowsZeroAsyncCommitRetries(t *testing.T) {
+	setLocalConfigEnv(t)
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_MAX_RETRIES", "0")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.AsyncCommitMaxRetries != 0 {
+		t.Fatalf("async commit max retries = %d, want 0", cfg.AsyncCommitMaxRetries)
+	}
+}
+
+func TestLoadAllowsZeroAsyncCommitTotalMaxBytes(t *testing.T) {
+	setLocalConfigEnv(t)
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_TOTAL_MAX_BYTES", "0")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.AsyncCommitTotalMaxBytes != 0 {
+		t.Fatalf("async commit total max bytes = %d, want 0", cfg.AsyncCommitTotalMaxBytes)
 	}
 }
 
@@ -501,13 +722,14 @@ func TestLoadParsesWriterObjectCacheConfig(t *testing.T) {
 
 func TestLoadParsesWriteCacheMemoryLimit(t *testing.T) {
 	setLocalConfigEnv(t)
+	t.Setenv("GRAPHDB_WRITE_CACHE_MAX_TENANTS", "256")
 	t.Setenv("GRAPHDB_WRITE_CACHE_MAX_BYTES", "96MiB")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.WriteCacheMaxBytes != 96*1024*1024 {
-		t.Fatalf("write cache max bytes = %d, want %d", cfg.WriteCacheMaxBytes, 96*1024*1024)
+	if cfg.WriteCacheMaxTenants != 256 || cfg.WriteCacheMaxBytes != 96*1024*1024 {
+		t.Fatalf("write cache limits = tenants %d bytes %d", cfg.WriteCacheMaxTenants, cfg.WriteCacheMaxBytes)
 	}
 }
 
@@ -548,6 +770,7 @@ func TestLoadParsesReaderIndexCacheConfig(t *testing.T) {
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_ENTRIES", "123")
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_MAX_BYTES", "48MiB")
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_DIR", "/tmp/graphdb-index-cache")
+	t.Setenv("GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY", "6")
 	t.Setenv("GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES", "12MiB")
 	cfg, err := Load()
 	if err != nil {
@@ -558,6 +781,9 @@ func TestLoadParsesReaderIndexCacheConfig(t *testing.T) {
 	}
 	if cfg.ReadMaxConcurrent != 17 || cfg.ReadMaxPerTenant != 5 || cfg.ReadObjectMaxConcurrent != 23 || cfg.ReadObjectSingleflight || cfg.ParquetDecodeMaxConcurrent != 7 {
 		t.Fatalf("reader read-path config = %#v", cfg)
+	}
+	if cfg.SnapshotLoadConcurrency != 6 {
+		t.Fatalf("snapshot load concurrency = %d, want 6", cfg.SnapshotLoadConcurrency)
 	}
 	if cfg.EntityPagePackMaxBytes != 12*1024*1024 {
 		t.Fatalf("entity page pack max bytes = %d, want %d", cfg.EntityPagePackMaxBytes, 12*1024*1024)
@@ -829,6 +1055,19 @@ func setLocalConfigEnv(t *testing.T) {
 	t.Setenv("GRAPHDB_WRITE_MAX_PER_TENANT", "")
 	t.Setenv("GRAPHDB_WRITE_QUEUE_TIMEOUT", "")
 	t.Setenv("GRAPHDB_WRITE_EXECUTION_TIMEOUT", "")
+	t.Setenv("GRAPHDB_COMMIT_NOOP", "")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_NOOP", "")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK", "")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_MAX_DELAY", "")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_MAX_REQUESTS", "")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_MAX_MUTATIONS", "")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_MAX_BYTES", "")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_TOTAL_MAX_BYTES", "")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_MAX_RETRIES", "")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_RETRY_DELAY", "")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_FLUSH_TIMEOUT", "")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_MERGE_ON_COMMIT", "")
+	t.Setenv("GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES", "")
 	t.Setenv("GRAPHDB_WRITE_OBJECT_LATENCY_THRESHOLD", "")
 	t.Setenv("GRAPHDB_WRITE_OBJECT_ERROR_WINDOW", "")
 	t.Setenv("GRAPHDB_WRITE_OBJECT_ERROR_THRESHOLD", "")
@@ -845,6 +1084,7 @@ func setLocalConfigEnv(t *testing.T) {
 	t.Setenv("GRAPHDB_WRITE_MAX_BYTES_PER_TENANT", "")
 	t.Setenv("GRAPHDB_WRITE_MAX_ENTITIES_PER_TENANT", "")
 	t.Setenv("GRAPHDB_WRITE_MAX_EDGES_PER_TENANT", "")
+	t.Setenv("GRAPHDB_WRITE_CACHE_MAX_TENANTS", "")
 	t.Setenv("GRAPHDB_WRITE_CACHE_MAX_BYTES", "")
 	t.Setenv("GRAPHDB_WRITER_OBJECT_CACHE", "")
 	t.Setenv("GRAPHDB_WRITER_OBJECT_CACHE_MAX_BYTES", "")
@@ -885,6 +1125,7 @@ func setLocalConfigEnv(t *testing.T) {
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_MAX_BYTES", "")
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_DIR", "")
 	t.Setenv("GRAPHDB_INDEX_ENTITY_RECORDS", "")
+	t.Setenv("GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY", "")
 	t.Setenv("GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES", "")
 	t.Setenv("GRAPHDB_FAULT_OBJECT_READ_DELAY", "")
 	t.Setenv("GRAPHDB_OTLP_ENDPOINT", "")

@@ -287,6 +287,61 @@ func TestHTTPScanMinVersionFallsBackWhenCatalogIsStale(t *testing.T) {
 	}
 }
 
+func TestHTTPListEntitiesCursorKeepsGraphFallbackWhenCatalogIsStale(t *testing.T) {
+	ctx := context.Background()
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	seedHTTPScanTenant(t, ctx, store)
+	if _, err := store.RebuildIndexes(ctx, "tenant-a"); err != nil {
+		t.Fatalf("rebuild indexes: %v", err)
+	}
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
+		UpsertRelationTypes: []graph.RelationType{{
+			Name: "depends_on", FromKind: "service", ToKind: "service", Directed: true,
+		}},
+	}, storage.CommitOptions{}); err != nil {
+		t.Fatalf("commit v2: %v", err)
+	}
+	handler := (&Server{Store: store, Mode: "reader"}).Handler()
+
+	cursor := ""
+	seen := map[string]struct{}{}
+	for pageNumber := 1; ; pageNumber++ {
+		path := "/v1/entities?kind=host&limit=1"
+		if cursor == "" {
+			path += "&min_version=2"
+		} else {
+			path += "&cursor=" + cursor
+		}
+		rr := serveJSON(handler, http.MethodGet, path, "tenant-a", nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("page %d = %d body=%s", pageNumber, rr.Code, rr.Body.String())
+		}
+		var page storage.EntityScanResult
+		if err := json.Unmarshal(rr.Body.Bytes(), &page); err != nil {
+			t.Fatalf("decode page %d: %v", pageNumber, err)
+		}
+		if page.Version != 2 || page.IndexedRead || len(page.Entities) != 1 {
+			t.Fatalf("page %d = %#v, want graph fallback at version 2", pageNumber, page)
+		}
+		seen[page.Entities[0].ID] = struct{}{}
+		cursor = page.NextCursor
+		if cursor == "" {
+			break
+		}
+		if pageNumber > 3 {
+			t.Fatalf("pagination did not finish: seen=%#v", seen)
+		}
+	}
+	if len(seen) != 2 {
+		t.Fatalf("paged entities = %#v, want both hosts", seen)
+	}
+	for _, id := range []string{"host:a", "host:b"} {
+		if _, ok := seen[id]; !ok {
+			t.Fatalf("paged entities = %#v, missing %s", seen, id)
+		}
+	}
+}
+
 func TestHTTPScanReadAdmissionReturns429(t *testing.T) {
 	ctx := context.Background()
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")

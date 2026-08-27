@@ -38,16 +38,25 @@ type Server struct {
 	IngestService         *storage.IngestService
 	Observability         *observability.Observability
 	UsageCacheTTL         time.Duration
+	AsyncCommitConfig     AsyncCommitConfig
 	maintenance           *maintenanceState
 	maintenanceOnce       sync.Once
+	maintenanceWG         sync.WaitGroup
 	usageCache            *tenantUsageCache
 	acceptedHTTPLogCount  atomic.Uint64
+	asyncCommits          *asyncCommitBuffer
+	asyncCommitsOnce      sync.Once
 }
 
 type CommitRequest struct {
 	ExpectedVersion *int64          `json:"expected_version,omitempty"`
 	IdempotencyKey  string          `json:"idempotency_key,omitempty"`
 	Mutations       graph.Mutations `json:"mutations"`
+}
+
+type commitNoopResult struct {
+	Skipped bool `json:"skipped"`
+	Noop    bool `json:"noop"`
 }
 
 func (s *Server) tenantUsageCacheTTL() time.Duration {
@@ -156,6 +165,15 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 	var spanErr error
 	defer func() { endHTTPSpan(span, spanErr) }()
 	r = r.WithContext(ctx)
+	if s.commitNoopRequest(r) {
+		span.SetAttributes(
+			attribute.Bool("graphdb.commit.noop", true),
+			attribute.Bool("graphdb.commit.skipped", true),
+			attribute.String("graphdb.commit.result", "noop"),
+		)
+		writeJSON(w, http.StatusOK, commitNoopResult{Skipped: true, Noop: true})
+		return
+	}
 
 	if !s.writeAllowed() {
 		span.SetAttributes(attribute.String("graphdb.commit.result", "write_disabled"))
@@ -167,10 +185,41 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		span.SetAttributes(attribute.String("graphdb.commit.result", "tenant_required"))
 		return
 	}
+	writeMetrics := s.startWriteRequestMetrics(tenantID, "commit")
+	defer writeMetrics.finish()
 	span.SetAttributes(attribute.String("graphdb.tenant", tenantID))
+	queueTimeout, err := writeQueueTimeoutFromRequest(r)
+	if err != nil {
+		span.SetAttributes(attribute.String("graphdb.commit.result", "invalid_write_queue_timeout"))
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if queueTimeout != nil {
+		span.SetAttributes(
+			attribute.Int64("graphdb.write_admission.queue_timeout_ms", queueTimeout.Milliseconds()),
+			attribute.Bool("graphdb.write_admission.queue_timeout_overridden", true),
+		)
+	}
+	effectiveQueueTimeout := s.WriteAdmission.QueueTimeout()
+	if queueTimeout != nil {
+		effectiveQueueTimeout = *queueTimeout
+	}
+	executionTimeout, err := writeExecutionTimeoutFromRequest(r)
+	if err != nil {
+		span.SetAttributes(attribute.String("graphdb.commit.result", "invalid_write_execution_timeout"))
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	effectiveExecutionTimeout := s.writeExecutionTimeout(executionTimeout)
+	span.SetAttributes(
+		attribute.Int64("graphdb.commit.write_queue_timeout_ms", effectiveQueueTimeout.Milliseconds()),
+		attribute.Int64("graphdb.commit.write_execution_timeout_ms", effectiveExecutionTimeout.Milliseconds()),
+		attribute.Int64("graphdb.write_execution.timeout_ms", effectiveExecutionTimeout.Milliseconds()),
+		attribute.Bool("graphdb.write_execution.timeout_overridden", executionTimeout != nil),
+	)
 
 	enterCtx, enterSpan := tracer.Start(r.Context(), "graphdb.commit.enter_write", trace.WithAttributes(attribute.String("graphdb.tenant", tenantID)))
-	release, ok := s.enterWrite(w, r.WithContext(enterCtx), tenantID)
+	release, ok := s.enterWrite(w, r.WithContext(enterCtx), tenantID, queueTimeout)
 	if !ok {
 		span.SetAttributes(attribute.String("graphdb.commit.result", "write_admission_rejected"))
 		endHTTPSpan(enterSpan, traceError("write admission rejected"))
@@ -186,20 +235,98 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		endHTTPSpan(decodeSpan, traceError("decode commit request failed"))
 		return
 	}
+	mutationTotal := mutationCount(request.Mutations)
+	writeMetrics.setPayload(mutationTotal, mutationTotal)
 	decodeSpan.SetAttributes(commitRequestAttributes(request)...)
 	endHTTPSpan(decodeSpan, nil)
 
-	writeCtx, cancel := s.writeExecutionContext(r.Context())
+	writeCtx, cancel := s.writeExecutionContext(r.Context(), executionTimeout)
 	defer cancel()
+
+	commitMutations := request.Mutations
+	var idempotencyMutations *graph.Mutations
+	var pendingAsync asyncCommitBatch
+	restorePendingAsync := false
+	if s.AsyncCommitConfig.MergeOnCommit {
+		pendingAsync = s.asyncCommitRuntime().takePendingForCommit(tenantID)
+		if pendingAsync.Requests > 0 {
+			combined := graph.Mutations{}
+			appendMutations(&combined, pendingAsync.Mutations)
+			appendMutations(&combined, request.Mutations)
+			commitMutations = combined
+			original := request.Mutations
+			idempotencyMutations = &original
+			restorePendingAsync = true
+			defer func() {
+				if restorePendingAsync {
+					s.asyncCommitRuntime().restorePendingAfterCommit(tenantID, pendingAsync)
+				}
+			}()
+		}
+	}
+	span.SetAttributes(
+		attribute.Bool("graphdb.commit.async_merge_enabled", s.AsyncCommitConfig.MergeOnCommit),
+		attribute.Int("graphdb.commit.async_requests_merged", pendingAsync.Requests),
+		attribute.Int("graphdb.commit.async_mutations_merged", pendingAsync.MutationsCount),
+		attribute.Int("graphdb.commit.async_effective_requests_merged", pendingAsync.EffectiveRequests),
+		attribute.Int("graphdb.commit.async_effective_mutations_merged", pendingAsync.EffectiveMutations),
+		attribute.Int("graphdb.commit.async_duplicate_mutations_merged", pendingAsync.DuplicateMutations),
+	)
 
 	storeCtx, storeSpan := tracer.Start(writeCtx, "graphdb.commit.store_commit", trace.WithAttributes(append([]attribute.KeyValue{
 		attribute.String("graphdb.tenant", tenantID),
+		attribute.Int64("graphdb.write_execution.timeout_ms", effectiveExecutionTimeout.Milliseconds()),
+		attribute.Bool("graphdb.write_execution.timeout_overridden", executionTimeout != nil),
+		attribute.Int("graphdb.commit.async_requests_merged", pendingAsync.Requests),
+		attribute.Int("graphdb.commit.async_mutations_merged", pendingAsync.MutationsCount),
+		attribute.Int("graphdb.commit.async_effective_requests_merged", pendingAsync.EffectiveRequests),
+		attribute.Int("graphdb.commit.async_effective_mutations_merged", pendingAsync.EffectiveMutations),
+		attribute.Int("graphdb.commit.async_duplicate_mutations_merged", pendingAsync.DuplicateMutations),
 	}, commitRequestAttributes(request)...)...))
-	result, err := s.Store.CommitWithReport(storeCtx, tenantID, request.Mutations, storage.CommitOptions{
+	asyncFlushCtx := storeCtx
+	var asyncFlushSpan trace.Span
+	asyncFlushResult := asyncCommitFlushResultError
+	if pendingAsync.Requests > 0 {
+		asyncFlushBatch := pendingAsync
+		asyncFlushBatch.FlushAttempt++
+		asyncFlushBatch.FlushTrigger = asyncCommitFlushTriggerSyncCommit
+		asyncFlushBatch.MaxRetries = max(s.AsyncCommitConfig.MaxRetries, 0)
+		asyncFlushCtx, asyncFlushSpan = startAsyncCommitFlushSpan(storeCtx, tenantID, asyncFlushBatch)
+	}
+	asyncMergeStarted := time.Now()
+	result, err := s.Store.CommitWithReport(asyncFlushCtx, tenantID, commitMutations, storage.CommitOptions{
 		ExpectedVersion:          request.ExpectedVersion,
 		IdempotencyKey:           request.IdempotencyKey,
+		IdempotencyMutations:     idempotencyMutations,
 		WriteBackpressureChecked: true,
 	})
+	if pendingAsync.Requests > 0 {
+		switch {
+		case err != nil:
+			// A failure after publishing the commit may return both a result and
+			// an error. In that case the async mutations have already been
+			// consumed and restoring them would apply the batch twice.
+			if commitMayHaveChangedData(result) {
+				restorePendingAsync = false
+				asyncFlushResult = asyncCommitFlushResultPublishedError
+			}
+			s.recordAsyncCommitBatch(tenantID, pendingAsync, writeMetricStatusError, time.Since(asyncMergeStarted))
+		case result.IdempotentReplay:
+			// The replay did not apply the newly detached async batch.
+			asyncFlushResult = asyncCommitFlushResultReplay
+		default:
+			restorePendingAsync = false
+			asyncFlushResult = asyncCommitFlushResultOK
+			if result.Skipped {
+				asyncFlushResult = asyncCommitFlushResultSkipped
+			}
+			s.recordAsyncCommitBatch(tenantID, pendingAsync, writeMetricStatusOK, time.Since(asyncMergeStarted))
+		}
+		if !restorePendingAsync {
+			s.asyncCommitRuntime().consumeDetachedBatch(pendingAsync)
+		}
+		endAsyncCommitFlushSpan(asyncFlushSpan, result, asyncFlushResult, err)
+	}
 	storeSpan.SetAttributes(
 		attribute.Int64("graphdb.commit.version", result.Version),
 		attribute.Int64("graphdb.commit.readable_version", result.ReadableVersion),
@@ -210,7 +337,7 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 	endHTTPSpan(storeSpan, err)
 	if err != nil {
 		spanErr = err
-		if s.writeBackpressureIfNeeded(w, tenantID, err) {
+		if s.writeBackpressureIfNeeded(r.Context(), w, tenantID, err) {
 			span.SetAttributes(attribute.String("graphdb.commit.result", "write_backpressure"))
 			return
 		}
@@ -218,19 +345,19 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 			if commitMayHaveChangedData(result) {
 				s.invalidate(tenantID)
 			}
-			s.auditError("commit_timeout", tenantID, err, map[string]any{"idempotency_key": request.IdempotencyKey})
+			s.auditError(r.Context(), "commit_timeout", tenantID, err, map[string]any{"idempotency_key": request.IdempotencyKey})
 			span.SetAttributes(attribute.String("graphdb.commit.result", "write_context_error"))
 			writeRequestError(w, writeCtx.Err())
 			return
 		}
 		if commitMayHaveChangedData(result) {
 			s.invalidate(tenantID)
-			s.auditError("commit_metadata_failed", tenantID, err, map[string]any{"idempotency_key": request.IdempotencyKey})
+			s.auditError(r.Context(), "commit_metadata_failed", tenantID, err, map[string]any{"idempotency_key": request.IdempotencyKey})
 			span.SetAttributes(attribute.String("graphdb.commit.result", "metadata_failed"))
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		s.auditError("commit_failed", tenantID, err, map[string]any{})
+		s.auditError(r.Context(), "commit_failed", tenantID, err, map[string]any{})
 		span.SetAttributes(attribute.String("graphdb.commit.result", "failed"))
 		writeStorageError(w, err)
 		return
@@ -245,8 +372,11 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 	))
 	s.invalidate(tenantID)
 	s.recordSuppressed(tenantID, result.Suppressed)
-	s.auditInfo("commit_applied", tenantID, map[string]any{
+	s.auditInfo(r.Context(), "commit_applied", tenantID, map[string]any{
 		"version": result.Version, "suppressed": len(result.Suppressed), "canonical_entities": len(result.CanonicalEntities), "canonical_edges": len(result.CanonicalEdges),
+		"async_requests_merged": pendingAsync.Requests, "async_mutations_merged": pendingAsync.MutationsCount,
+		"async_effective_requests_merged": pendingAsync.EffectiveRequests, "async_effective_mutations_merged": pendingAsync.EffectiveMutations,
+		"async_duplicate_mutations_merged": pendingAsync.DuplicateMutations,
 	})
 	endHTTPSpan(afterSpan, nil)
 	span.SetAttributes(
@@ -254,7 +384,14 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		attribute.Int64("graphdb.commit.version", result.Version),
 		attribute.Int("graphdb.commit.index_warnings", len(result.IndexWarnings)),
 	)
+	writeMetrics.succeed()
 	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) commitNoopRequest(r *http.Request) bool {
+	return s.AsyncCommitConfig.Noop &&
+		r.Method == http.MethodPost &&
+		r.URL.Path == "/v1/commits"
 }
 
 func commitMayHaveChangedData(result storage.CommitResult) bool {
@@ -390,12 +527,12 @@ func (s *Server) compact(w http.ResponseWriter, r *http.Request) {
 	}
 	manifest, err := s.Store.Compact(r.Context(), tenantID)
 	if err != nil {
-		s.auditError("compact_failed", tenantID, err, map[string]any{})
+		s.auditError(r.Context(), "compact_failed", tenantID, err, map[string]any{})
 		writeStorageError(w, err)
 		return
 	}
 	s.invalidate(tenantID)
-	s.auditInfo("compact_applied", tenantID, map[string]any{"version": manifest.Version})
+	s.auditInfo(r.Context(), "compact_applied", tenantID, map[string]any{"version": manifest.Version})
 	writeJSON(w, http.StatusOK, manifest)
 }
 
@@ -469,7 +606,7 @@ func (s *Server) observeHTTP(next http.Handler) http.Handler {
 			logRequest = count == 1 || count%acceptedHTTPLogEvery == 0
 		}
 		if logRequest {
-			obs.Logger.Info("http_request", map[string]any{
+			obs.Logger.InfoContext(r.Context(), "http_request", map[string]any{
 				"tenant": tenantID, "method": r.Method, "path": r.URL.Path, "route": route,
 				"status": recorder.status, "duration_ms": float64(duration.Microseconds()) / 1000,
 			})
@@ -571,13 +708,13 @@ func (s *Server) recordSuppressed(tenantID string, conflicts []graph.FieldConfli
 	}
 }
 
-func (s *Server) auditInfo(event string, tenantID string, fields map[string]any) {
+func (s *Server) auditInfo(ctx context.Context, event string, tenantID string, fields map[string]any) {
 	fields["tenant"] = tenantID
-	s.obs().Logger.Info(event, fields)
+	s.obs().Logger.InfoContext(ctx, event, fields)
 }
 
-func (s *Server) auditError(event string, tenantID string, err error, fields map[string]any) {
+func (s *Server) auditError(ctx context.Context, event string, tenantID string, err error, fields map[string]any) {
 	fields["tenant"] = tenantID
 	fields["error"] = err.Error()
-	s.obs().Logger.Error(event, fields)
+	s.obs().Logger.ErrorContext(ctx, event, fields)
 }

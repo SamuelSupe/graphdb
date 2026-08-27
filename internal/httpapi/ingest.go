@@ -7,9 +7,21 @@ import (
 	"strings"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
+	if s.ingestNoopRequest(r) {
+		setAPITraceAttributes(r.Context(),
+			attribute.Bool("graphdb.ingest.noop", true),
+			attribute.String("graphdb.ingest.result", "noop"),
+		)
+		writeJSON(w, http.StatusOK, storage.IngestResult{
+			Skipped:    true,
+			SkipReason: storage.IngestSkipReasonNoop,
+		})
+		return
+	}
 	if !s.writeAllowed() {
 		writeError(w, http.StatusMethodNotAllowed, "ingest is disabled in reader mode")
 		return
@@ -26,23 +38,26 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 		s.acceptWALIngest(w, r, tenantID, request)
 		return
 	}
-	release, ok := s.enterWrite(w, r, tenantID)
+	writeMetrics := s.startWriteRequestMetrics(tenantID, "ingest")
+	defer writeMetrics.finish()
+	writeMetrics.setPayload(ingestMutationCount(request), len(request.Items))
+	release, ok := s.enterWrite(w, r, tenantID, nil)
 	if !ok {
 		return
 	}
 	defer release()
-	writeCtx, cancel := s.writeExecutionContext(r.Context())
+	writeCtx, cancel := s.writeExecutionContext(r.Context(), nil)
 	defer cancel()
 	result, err := s.Store.Ingest(writeCtx, tenantID, request)
 	if err != nil {
-		if s.writeBackpressureIfNeeded(w, tenantID, err) {
+		if s.writeBackpressureIfNeeded(r.Context(), w, tenantID, err) {
 			return
 		}
 		if writeCtx.Err() != nil {
 			if ingestMayHaveChangedData(result) {
 				s.invalidate(tenantID)
 			}
-			s.auditError("ingest_timeout", tenantID, err, map[string]any{
+			s.auditError(r.Context(), "ingest_timeout", tenantID, err, map[string]any{
 				"source": request.Source, "collector_id": request.CollectorID, "batch_id": result.BatchID,
 			})
 			writeRequestError(w, writeCtx.Err())
@@ -50,13 +65,13 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 		}
 		if ingestMayHaveChangedData(result) {
 			s.invalidate(tenantID)
-			s.auditError("ingest_metadata_failed", tenantID, err, map[string]any{
+			s.auditError(r.Context(), "ingest_metadata_failed", tenantID, err, map[string]any{
 				"source": request.Source, "collector_id": request.CollectorID, "batch_id": result.BatchID,
 			})
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		s.auditError("ingest_failed", tenantID, err, map[string]any{
+		s.auditError(r.Context(), "ingest_failed", tenantID, err, map[string]any{
 			"source": request.Source, "collector_id": request.CollectorID, "batch_id": request.BatchID,
 		})
 		writeStorageError(w, err)
@@ -72,7 +87,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 		s.obs().Metrics.RecordIngestSuppressed(tenantID, request.Source, result.Suppressed)
 		s.recordIngestConflictResources(tenantID, result.Conflicts)
 	}
-	s.auditInfo("ingest_completed", tenantID, map[string]any{
+	s.auditInfo(r.Context(), "ingest_completed", tenantID, map[string]any{
 		"source": request.Source, "collector_id": request.CollectorID, "batch_id": result.BatchID,
 		"applied": result.Applied, "failed": result.Failed, "suppressed": result.Suppressed, "skipped": result.Skipped, "skip_reason": result.SkipReason,
 	})
@@ -80,18 +95,25 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 	if result.Failed > 0 {
 		status = http.StatusMultiStatus
 	}
+	writeMetrics.succeed()
 	writeJSON(w, status, result)
+}
+
+func (s *Server) ingestNoopRequest(r *http.Request) bool {
+	return s.AsyncCommitConfig.Noop &&
+		r.Method == http.MethodPost &&
+		r.URL.Path == "/v1/ingest/batches"
 }
 
 func (s *Server) acceptWALIngest(w http.ResponseWriter, r *http.Request, tenantID string, request storage.IngestRequest) {
 	accepted, err := s.IngestService.Accept(r.Context(), tenantID, request)
 	if err != nil {
-		if s.writeBackpressureIfNeeded(w, tenantID, err) {
+		if s.writeBackpressureIfNeeded(r.Context(), w, tenantID, err) {
 			return
 		}
 		switch {
 		case errors.Is(err, storage.ErrIngestQueueFull), errors.Is(err, storage.ErrIngestWALFull):
-			s.writeBackpressure(w, tenantID, &storage.BackpressureError{
+			s.writeBackpressure(r.Context(), w, tenantID, &storage.BackpressureError{
 				Reasons: []storage.BackpressureReason{{
 					Code:    "ingest_wal_queue_full",
 					Message: "ingest WAL queue is full",

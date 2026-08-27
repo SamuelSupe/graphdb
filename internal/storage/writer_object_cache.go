@@ -166,6 +166,7 @@ func (s *WriterObjectCache) Head(ctx context.Context, key string) (ObjectMeta, e
 
 func (s *WriterObjectCache) Put(ctx context.Context, key string, data []byte) error {
 	if err := s.Inner.Put(ctx, key, data); err != nil {
+		s.invalidateMutation(key)
 		return err
 	}
 	// Put does not return the store ETag. Keep cached bytes but do not synthesize
@@ -178,9 +179,7 @@ func (s *WriterObjectCache) Put(ctx context.Context, key string, data []byte) er
 func (s *WriterObjectCache) PutConditional(ctx context.Context, key string, data []byte, condition PutCondition) (ObjectMeta, error) {
 	meta, err := s.Inner.PutConditional(ctx, key, data, condition)
 	if err != nil {
-		if errors.Is(err, ErrConflict) {
-			s.invalidateKey(key)
-		}
+		s.invalidateMutation(key)
 		return meta, err
 	}
 	s.cachePositive(key, data, meta, true)
@@ -190,6 +189,7 @@ func (s *WriterObjectCache) PutConditional(ctx context.Context, key string, data
 
 func (s *WriterObjectCache) Delete(ctx context.Context, key string) error {
 	if err := s.Inner.Delete(ctx, key); err != nil {
+		s.invalidateMutation(key)
 		return err
 	}
 	s.cacheNegative(key)
@@ -200,9 +200,7 @@ func (s *WriterObjectCache) Delete(ctx context.Context, key string) error {
 func (s *WriterObjectCache) DeleteConditional(ctx context.Context, key string, condition PutCondition) error {
 	err := s.Inner.DeleteConditional(ctx, key, condition)
 	if err != nil {
-		if errors.Is(err, ErrConflict) {
-			s.invalidateKey(key)
-		}
+		s.invalidateMutation(key)
 		return err
 	}
 	s.cacheNegative(key)
@@ -463,6 +461,19 @@ func (s *WriterObjectCache) invalidateKey(key string) {
 		if s.lists[prefix] != nil {
 			s.removeListLocked(prefix)
 		}
+	}
+}
+
+// invalidateMutation discards both the object and related list entries after a
+// failed mutation. A timeout or transport error does not prove that the remote
+// store rejected the mutation, so neither the old object nor an incrementally
+// edited list is safe to retain.
+func (s *WriterObjectCache) invalidateMutation(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.removeObjectLocked(key)
+	for _, prefix := range writerObjectListPrefixes(key) {
+		s.removeListLocked(prefix)
 	}
 }
 

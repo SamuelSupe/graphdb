@@ -18,7 +18,7 @@ import (
 const (
 	headerReadMinVersion  = "X-GraphDB-Min-Version"
 	headerReadAllowStale  = "X-GraphDB-Allow-Stale"
-	defaultCatchupTimeout = 2 * time.Second
+	defaultCatchupTimeout = 20 * time.Second
 	defaultReadRetryAfter = time.Second
 	unconstrainedVersion  = int64(^uint64(0) >> 1)
 )

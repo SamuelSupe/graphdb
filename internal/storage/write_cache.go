@@ -107,15 +107,13 @@ func (s *TenantStore) loadForExpectedVersionLocked(ctx context.Context, tenantID
 		if err == nil || !errors.Is(err, ErrNotFound) || attempt >= manifestObjectMissingReloads {
 			return loaded, err
 		}
+		s.clearWriterTenantObjectCache(tenantID)
 		nextManifest, nextMeta, manifestErr := s.getManifest(ctx, tenantID)
 		if manifestErr != nil {
 			return loadedGraph{}, manifestErr
 		}
 		if nextManifest.Version != expectedVersion {
 			return loadedGraph{}, fmt.Errorf("expected version %d, current version %d", expectedVersion, nextManifest.Version)
-		}
-		if sameManifestReadSet(manifest, nextManifest) {
-			return loadedGraph{}, err
 		}
 		manifest, meta = nextManifest, nextMeta
 	}

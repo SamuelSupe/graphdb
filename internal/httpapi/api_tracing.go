@@ -120,6 +120,8 @@ func apiTraceRouteForRequest(r *http.Request) apiTraceRoute {
 		}
 	case strings.HasPrefix(path, "/v1/tenants/"):
 		return tenantAPITraceRoute(method, path)
+	case path == "/v1/async_commits":
+		return apiTraceRoute{"async_commit", "POST /v1/async_commits"}
 	case path == "/v1/ingest/batches":
 		return apiTraceRoute{"ingest", "POST /v1/ingest/batches"}
 	case strings.HasPrefix(path, "/v1/ingest/collectors/"):

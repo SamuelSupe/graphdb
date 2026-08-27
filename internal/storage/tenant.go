@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"container/list"
 	"context"
 	"fmt"
 	"sync"
@@ -56,6 +57,10 @@ type snapshotRecord struct {
 type CommitOptions struct {
 	ExpectedVersion *int64
 	IdempotencyKey  string
+	// IdempotencyMutations overrides only the request payload used to identify
+	// an idempotent direct commit. The applied mutations are still provided to
+	// CommitWithReport separately.
+	IdempotencyMutations *graph.Mutations
 	// WriteBackpressureChecked avoids repeating the full admission scan when
 	// the HTTP layer already completed it for this request.
 	WriteBackpressureChecked bool
@@ -93,6 +98,14 @@ type TenantStore struct {
 	reverseIndexCatalogCache   map[string]cachedReverseIndexCatalog
 	reverseIndexCatalogLoads   map[string]*reverseIndexCatalogLoad
 	compiledScanCatalogCache   map[string]*compiledScanCatalog
+	ciTypeCatalogCache         map[string]cachedCITypeCatalog
+	ciTypeCatalogOrder         *list.List
+	ciTypeCatalogLRU           map[string]*list.Element
+	ciTypeCatalogLoading       map[string]chan struct{}
+	relationTypeCatalogCache   map[string]cachedRelationTypeCatalog
+	relationTypeCatalogOrder   *list.List
+	relationTypeCatalogLRU     map[string]*list.Element
+	relationTypeCatalogLoading map[string]chan struct{}
 	indexCache                 *indexObjectCache
 	entityPageCache            *entityPageCache
 	edgeLookupCache            *edgeLookupCache
@@ -115,6 +128,10 @@ type TenantStore struct {
 	CoordinatorCleanup         CoordinatorCleanupConfig
 	MaxWriteCacheTenants       int
 	MaxWriteCacheBytes         int64
+	MaxCITypeCatalogTenants    int
+	CITypeCatalogTTL           time.Duration
+	MaxRelationCatalogTenants  int
+	SnapshotLoadConcurrency    int
 	EntityPagePackMaxBytes     int64
 	IndexFormat                string
 	WriteEntityRecords         bool
@@ -165,6 +182,14 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		reverseIndexCatalogCache:   map[string]cachedReverseIndexCatalog{},
 		reverseIndexCatalogLoads:   map[string]*reverseIndexCatalogLoad{},
 		compiledScanCatalogCache:   map[string]*compiledScanCatalog{},
+		ciTypeCatalogCache:         map[string]cachedCITypeCatalog{},
+		ciTypeCatalogOrder:         list.New(),
+		ciTypeCatalogLRU:           map[string]*list.Element{},
+		ciTypeCatalogLoading:       map[string]chan struct{}{},
+		relationTypeCatalogCache:   map[string]cachedRelationTypeCatalog{},
+		relationTypeCatalogOrder:   list.New(),
+		relationTypeCatalogLRU:     map[string]*list.Element{},
+		relationTypeCatalogLoading: map[string]chan struct{}{},
 		indexCache:                 newIndexObjectCache(4096),
 		entityPageCache:            newEntityPageCache(2048),
 		edgeLookupCache:            newEdgeLookupCache(2048, defaultEdgeLookupCacheMaxBytes),
@@ -184,8 +209,12 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		CoordinatorRetryLimit:      8,
 		CoordinatorPendingTTL:      coordinatorPendingReservationTTL,
 		CoordinatorCleanup:         DefaultCoordinatorCleanupConfig(),
-		MaxWriteCacheTenants:       64,
+		MaxWriteCacheTenants:       128,
 		MaxWriteCacheBytes:         4 * 1024 * 1024 * 1024,
+		MaxCITypeCatalogTenants:    4096,
+		CITypeCatalogTTL:           defaultCITypeCatalogTTL,
+		MaxRelationCatalogTenants:  4096,
+		SnapshotLoadConcurrency:    8,
 		EntityPagePackMaxBytes:     defaultEntityPagePackMaxBytes,
 		WriteEntityRecords:         true,
 		MaterializeCollectorStatus: true,

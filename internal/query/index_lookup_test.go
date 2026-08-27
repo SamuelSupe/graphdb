@@ -1144,6 +1144,45 @@ func TestLazyMatchReportsUnavailablePersistedIndexBeforeReturningEmptyResults(t 
 	}
 }
 
+func TestEmptyMaterializedGraphWithLookupReturnsZeroAggregates(t *testing.T) {
+	g := graph.New()
+	g.Version = 7
+	indexes := make([]PlannerIndexStat, 15)
+	for index := range indexes {
+		indexes[index] = PlannerIndexStat{
+			Kind:   fmt.Sprintf("kind-%d", index),
+			Field:  "name",
+			Status: "ready",
+		}
+	}
+	response, err := ExecuteContextWithOptions(context.Background(), g, Request{
+		Op: "match",
+		Aggregate: []Aggregation{
+			{Name: "catalog_total", Op: "count"},
+			{Name: "catalog_by_kind", Op: "count_by", Field: "kind"},
+		},
+	}, ExecuteOptions{
+		PlannerStats: PlannerStats{
+			Version: 7,
+			Indexes: indexes,
+		},
+		EntityLookup: unavailableLookup{},
+	})
+	if err != nil {
+		t.Fatalf("empty graph query: %v", err)
+	}
+	if response.Version != 7 || len(response.Results) != 0 {
+		t.Fatalf("response = %#v, want version 7 with no results", response)
+	}
+	if response.Aggregates["catalog_total"] != 0 {
+		t.Fatalf("catalog_total = %#v, want 0", response.Aggregates["catalog_total"])
+	}
+	byKind, ok := response.Aggregates["catalog_by_kind"].(map[string]int)
+	if !ok || len(byKind) != 0 {
+		t.Fatalf("catalog_by_kind = %#v, want empty counts", response.Aggregates["catalog_by_kind"])
+	}
+}
+
 func TestLazyStreamReportsUnavailableEntityBeforeEmitting(t *testing.T) {
 	g := graph.New()
 	g.Version = 1

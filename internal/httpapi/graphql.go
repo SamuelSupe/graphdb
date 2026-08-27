@@ -39,7 +39,7 @@ func (s *Server) queryGraphQL(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(ctx)
 	start := time.Now()
 	response, err := s.executeQuery(r, tenantID, request)
-	s.observeQuery(tenantID, request, response, err, time.Since(start))
+	s.observeQuery(r.Context(), tenantID, request, response, err, time.Since(start))
 	if err != nil {
 		status, apiError := queryErrorResponse(err)
 		writeJSON(w, http.StatusOK, graphQLResponse{

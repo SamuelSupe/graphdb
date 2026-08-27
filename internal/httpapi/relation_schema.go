@@ -58,11 +58,11 @@ func (s *Server) putRelationSchema(w http.ResponseWriter, r *http.Request, relat
 	schema.RelationType = relationType
 	catalog, err := s.Store.PutRelationSchema(r.Context(), tenantID, schema)
 	if err != nil {
-		s.auditError("relation_schema_update_failed", tenantID, err, map[string]any{"relation_type": relationType})
+		s.auditError(r.Context(), "relation_schema_update_failed", tenantID, err, map[string]any{"relation_type": relationType})
 		writeStorageError(w, err)
 		return
 	}
-	s.auditInfo("relation_schema_updated", tenantID, map[string]any{"relation_type": relationType, "revision": catalog.Revision})
+	s.auditInfo(r.Context(), "relation_schema_updated", tenantID, map[string]any{"relation_type": relationType, "revision": catalog.Revision})
 	writeJSON(w, http.StatusOK, catalog)
 }
 
@@ -77,11 +77,11 @@ func (s *Server) deleteRelationSchema(w http.ResponseWriter, r *http.Request, re
 	}
 	catalog, err := s.Store.DeleteRelationSchema(r.Context(), tenantID, relationType)
 	if err != nil {
-		s.auditError("relation_schema_delete_failed", tenantID, err, map[string]any{"relation_type": relationType})
+		s.auditError(r.Context(), "relation_schema_delete_failed", tenantID, err, map[string]any{"relation_type": relationType})
 		writeStorageError(w, err)
 		return
 	}
-	s.auditInfo("relation_schema_deleted", tenantID, map[string]any{"relation_type": relationType, "revision": catalog.Revision})
+	s.auditInfo(r.Context(), "relation_schema_deleted", tenantID, map[string]any{"relation_type": relationType, "revision": catalog.Revision})
 	writeJSON(w, http.StatusOK, catalog)
 }
 

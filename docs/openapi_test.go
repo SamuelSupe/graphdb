@@ -18,6 +18,7 @@ func TestOpenAPIContractIncludesProductAPIs(t *testing.T) {
 		"/v1/readiness:",
 		"/metrics:",
 		"/v1/commits:",
+		"/v1/async_commits:",
 		"/v1/ingest/batches:",
 		"/v1/imports:",
 		"/v1/ingest/collectors/{source}/{collector_id}:",
@@ -68,6 +69,7 @@ func TestOpenAPIContractIncludesProductAPIs(t *testing.T) {
 		"RelationSchemaCatalog:",
 		"ErrorResponse:",
 		"WriteBackpressureError:",
+		"RequestTimeout:",
 		"index_stale",
 		"reader_not_fresh",
 		"object_store_unavailable",
@@ -77,6 +79,8 @@ func TestOpenAPIContractIncludesProductAPIs(t *testing.T) {
 		"tenant_deleted",
 		"tenant_restore_drill",
 		"idempotency_key:",
+		"name: write_queue_timeout_ms",
+		"name: write_execution_timeout_ms",
 	}
 	for _, item := range required {
 		if !strings.Contains(spec, item) {

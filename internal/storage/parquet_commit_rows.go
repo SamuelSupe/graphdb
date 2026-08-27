@@ -103,6 +103,7 @@ const (
 	commitRowRelationToKind        = "relation_to_kind"
 	commitRowDeleteRelationType    = "delete_relation_type"
 	commitRowUpsertEntity          = "upsert_entity"
+	commitRowConditionalEntity     = "conditional_entity"
 	commitRowDeleteEntity          = "delete_entity"
 	commitRowDeleteEntityRequest   = "delete_entity_request"
 	commitRowMarkSourceStale       = "mark_source_stale"
@@ -398,6 +399,17 @@ func commitRows(commit graph.Commit) ([]parquetCommitRow, error) {
 			return nil, err
 		}
 		rows = append(rows, entityRows...)
+	}
+	for i, mutation := range commit.Mutations.ConditionalEntities {
+		payload, err := json.Marshal(mutation)
+		if err != nil {
+			return nil, fmt.Errorf("marshal conditional entity mutation %d: %w", i, err)
+		}
+		rows = append(rows, parquetCommitRow{
+			Kind:          commitRowConditionalEntity,
+			ParentOrdinal: i,
+			Value:         stringCommitValue(string(payload)),
+		})
 	}
 	for i, id := range commit.Mutations.DeleteEntities {
 		rows = append(rows, parquetCommitRow{Kind: commitRowDeleteEntity, ParentOrdinal: i, ID: id})
@@ -1003,6 +1015,16 @@ func (b *commitBuild) apply(row parquetCommitRow) error {
 			return err
 		}
 		return entity.apply(row)
+	case commitRowConditionalEntity:
+		payload, err := stringFromCommitValue(row.Value)
+		if err != nil {
+			return err
+		}
+		var mutation graph.ConditionalEntityMutation
+		if err := json.Unmarshal([]byte(payload), &mutation); err != nil {
+			return fmt.Errorf("decode conditional entity mutation %d: %w", row.ParentOrdinal, err)
+		}
+		b.commit.Mutations.ConditionalEntities = setConditionalEntityAt(b.commit.Mutations.ConditionalEntities, row.ParentOrdinal, mutation)
 	case commitRowDeleteEntity:
 		b.commit.Mutations.DeleteEntities = setStringAt(b.commit.Mutations.DeleteEntities, row.ParentOrdinal, row.ID)
 	case commitRowDeleteEntityRequest:
@@ -1324,6 +1346,14 @@ func setRelationTypeAt(values []graph.RelationType, index int, value graph.Relat
 func setEntityAt(values []graph.Entity, index int, value graph.Entity) []graph.Entity {
 	for len(values) <= index {
 		values = append(values, graph.Entity{})
+	}
+	values[index] = value
+	return values
+}
+
+func setConditionalEntityAt(values []graph.ConditionalEntityMutation, index int, value graph.ConditionalEntityMutation) []graph.ConditionalEntityMutation {
+	for len(values) <= index {
+		values = append(values, graph.ConditionalEntityMutation{})
 	}
 	values[index] = value
 	return values

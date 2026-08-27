@@ -2,6 +2,15 @@ package graph
 
 import "fmt"
 
+type MissingRelationTypeError struct {
+	EdgeID       string
+	RelationType string
+}
+
+func (e *MissingRelationTypeError) Error() string {
+	return fmt.Sprintf("edge %q references missing relation type %q", e.EdgeID, e.RelationType)
+}
+
 func (g *Graph) validateAllEdges() error {
 	for _, edge := range g.Edges {
 		if err := g.validateEdge(edge); err != nil {
@@ -73,7 +82,7 @@ func (g *Graph) validateAllCardinalities() error {
 func (g *Graph) validateEdge(edge Edge) error {
 	relationType, ok := g.RelationTypes[edge.Type]
 	if !ok {
-		return fmt.Errorf("edge %q references missing relation type %q", edge.ID, edge.Type)
+		return &MissingRelationTypeError{EdgeID: edge.ID, RelationType: edge.Type}
 	}
 	from, ok := g.Entities[edge.From]
 	if !ok {

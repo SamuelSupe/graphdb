@@ -17,7 +17,12 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
 
-const httpShutdownTimeout = 10 * time.Second
+const (
+	httpShutdownTimeout        = 10 * time.Second
+	asyncCommitShutdownTimeout = 30 * time.Second
+	maintenanceShutdownTimeout = 5 * time.Second
+	writerLeaseReleaseTimeout  = 10 * time.Second
+)
 
 func run(args []string) error {
 	if len(args) == 0 {
@@ -48,9 +53,11 @@ func run(args []string) error {
 		objects = storage.NewWriterObjectCache(objects, cfg.WriterObjectCacheConfig())
 	}
 	store := storage.NewTenantStore(objects, cfg.Prefix)
+	store.MaxWriteCacheTenants = cfg.WriteCacheMaxTenants
 	store.MaxWriteCacheBytes = cfg.WriteCacheMaxBytes
 	store.WriteEntityRecords = cfg.IndexEntityRecords
 	store.UseEntityRecordsForRead = cfg.IndexEntityRecords
+	store.SnapshotLoadConcurrency = cfg.SnapshotLoadConcurrency
 	store.EntityPagePackMaxBytes = cfg.EntityPagePackMaxBytes
 	store.MaterializeCollectorStatus = cfg.IngestCollectorStatusMaterialized
 	store.IngestMetadataMode = cfg.IngestMetadataMode
@@ -187,6 +194,8 @@ func run(args []string) error {
 		return recoverTenant(args[1:], store)
 	case "repair":
 		return repairTenant(args[1:], store)
+	case "repair-commit-references":
+		return repairCommitReferences(args[1:], store)
 	case "cleanup-commits":
 		return cleanupCommits(args[1:], store)
 	case "gc":
@@ -227,7 +236,9 @@ func serve(cfg config.Config, store *storage.TenantStore) error {
 }
 
 func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantStore) error {
-	shutdownTrace, err := observability.SetupOTLP(ctx, observability.TraceConfig{
+	runtimeCtx, cancelRuntime := context.WithCancel(ctx)
+	defer cancelRuntime()
+	shutdownTrace, err := observability.SetupOTLP(runtimeCtx, observability.TraceConfig{
 		Endpoint:    cfg.OTLPEndpoint,
 		Insecure:    cfg.OTLPInsecure,
 		ServiceName: cfg.ServiceName,
@@ -257,8 +268,8 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 	store.BackpressureObserver = obs.Metrics
 	store.CacheObserver = obs.Metrics
 	store.CoordinatorObserver = obs.Metrics
-	store.StartCoordinatorStatusMonitor(ctx, cfg.PollInterval, cfg.ReadinessTimeout)
-	obs.StartIndexHealthMonitor(ctx, cfg.IndexHealthInterval, func(checkCtx context.Context, tenantID string) (string, int, error) {
+	store.StartCoordinatorStatusMonitor(runtimeCtx, cfg.PollInterval, cfg.ReadinessTimeout)
+	obs.StartIndexHealthMonitor(runtimeCtx, cfg.IndexHealthInterval, func(checkCtx context.Context, tenantID string) (string, int, error) {
 		health, err := store.IndexHealthWithOptions(checkCtx, tenantID, storage.IndexHealthOptions{})
 		if err != nil {
 			return "error", 1, err
@@ -267,7 +278,7 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 	})
 	cache := storage.NewReaderCache(store, cfg.PollInterval)
 	cache.Observer = obs.Metrics
-	cache.Start(ctx)
+	cache.Start(runtimeCtx)
 	admission := httpapi.NewQueryAdmission(cfg.QueryMaxConcurrent, cfg.QueryMaxPerTenant, cfg.QueryQueueTimeout)
 	readAdmission := httpapi.NewQueryAdmission(cfg.ReadMaxConcurrent, cfg.ReadMaxPerTenant, cfg.ReadQueueTimeout)
 	writeAdmission := httpapi.NewWriteAdmission(cfg.WriteMaxConcurrent, cfg.WriteMaxPerTenant, cfg.WriteQueueTimeout)
@@ -284,10 +295,24 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 		IngestService:         ingestService,
 		Observability:         obs,
 		UsageCacheTTL:         cfg.TenantUsageCacheTTL,
+		AsyncCommitConfig: httpapi.AsyncCommitConfig{
+			Noop:                      cfg.CommitNoop,
+			LifecycleCheck:            cfg.AsyncCommitLifecycleCheck,
+			MaxDelay:                  cfg.AsyncCommitMaxDelay,
+			MaxRequests:               cfg.AsyncCommitMaxRequests,
+			MaxMutations:              cfg.AsyncCommitMaxMutations,
+			MaxBytes:                  cfg.AsyncCommitMaxBytes,
+			TotalMaxBytes:             cfg.AsyncCommitTotalMaxBytes,
+			MaxRetries:                cfg.AsyncCommitMaxRetries,
+			RetryDelay:                cfg.AsyncCommitRetryDelay,
+			FlushTimeout:              cfg.AsyncCommitFlushTimeout,
+			MergeOnCommit:             cfg.AsyncCommitMergeOnCommit,
+			DisableRelationValidation: !cfg.AsyncCommitValidateRefs,
+		},
 	}
-	api.StartMaintenanceLoop(ctx, cfg.MaintenanceInterval)
+	api.StartMaintenanceLoop(runtimeCtx, cfg.MaintenanceInterval)
 	if cfg.Mode == "all" || cfg.Mode == "writer" {
-		store.StartCoordinatorMaintenance(ctx, cfg.PollInterval)
+		store.StartCoordinatorMaintenance(runtimeCtx, cfg.PollInterval)
 	}
 	var servers []*http.Server
 	if cfg.AdminAddr != "" {
@@ -298,21 +323,72 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 	} else {
 		servers = []*http.Server{newHTTPServer(cfg, api)}
 	}
+	if cfg.DeprecatedAsyncCommitNoopSet {
+		obs.Logger.Info("deprecated_environment_variable", map[string]any{
+			"environment_variable": "GRAPHDB_ASYNC_COMMIT_NOOP",
+			"replacement":          "GRAPHDB_COMMIT_NOOP",
+		})
+	}
 	obs.Logger.Info("server_start", map[string]any{
 		"addr": cfg.Addr, "admin_addr": cfg.AdminAddr, "pprof_enabled": cfg.PprofEnabled,
 		"mode": cfg.Mode, "storage": cfg.StoreKind, "prefix": cfg.Prefix,
-		"coordination":         store.CoordinationBackend(),
-		"ingest_mode":          cfg.IngestMode,
-		"ingest_metadata_mode": cfg.IngestMetadataMode,
-		"otlp_enabled":         cfg.OTLPEndpoint != "",
+		"coordination":                 store.CoordinationBackend(),
+		"ingest_mode":                  cfg.IngestMode,
+		"ingest_metadata_mode":         cfg.IngestMetadataMode,
+		"otlp_enabled":                 cfg.OTLPEndpoint != "",
+		"commit_noop":                  cfg.CommitNoop,
+		"async_commit_lifecycle_check": cfg.AsyncCommitLifecycleCheck,
+		"async_commit_validate_relation_references": cfg.AsyncCommitValidateRefs,
+		"write_cache_max_tenants":                   cfg.WriteCacheMaxTenants,
+		"write_cache_max_bytes":                     cfg.WriteCacheMaxBytes,
 	})
-	serverErr := runHTTPServers(ctx, servers, httpShutdownTimeout)
-	if ingestService == nil {
-		return serverErr
+	serverErr := runHTTPServers(runtimeCtx, servers, httpShutdownTimeout)
+	asyncCommitCtx, cancelAsyncCommit := context.WithTimeout(context.Background(), asyncCommitShutdownTimeout)
+	asyncCommitErr := api.Shutdown(asyncCommitCtx)
+	cancelAsyncCommit()
+	var ingestErr error
+	if ingestService != nil {
+		ingestCtx, cancelIngest := context.WithTimeout(context.Background(), cfg.IngestShutdownTimeout)
+		ingestErr = ingestService.Close(ingestCtx)
+		cancelIngest()
 	}
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.IngestShutdownTimeout)
-	defer cancel()
-	return errors.Join(serverErr, ingestService.Close(shutdownCtx))
+	cancelRuntime()
+	if asyncCommitErr != nil {
+		obs.Logger.Error("async_commit_shutdown_failed", map[string]any{"error": asyncCommitErr.Error()})
+	}
+	if ingestErr != nil {
+		obs.Logger.Error("ingest_shutdown_failed", map[string]any{"error": ingestErr.Error()})
+	}
+
+	maintenanceCtx, cancelMaintenance := context.WithTimeout(context.Background(), maintenanceShutdownTimeout)
+	maintenanceErr := api.WaitForMaintenance(maintenanceCtx)
+	cancelMaintenance()
+	if maintenanceErr != nil {
+		obs.Logger.Error("maintenance_shutdown_failed", map[string]any{"error": maintenanceErr.Error()})
+		obs.Logger.Error("writer_leases_release_skipped", map[string]any{"reason": "maintenance_not_stopped"})
+		return errors.Join(serverErr, asyncCommitErr, ingestErr, maintenanceErr)
+	}
+
+	releaseCtx, cancelRelease := context.WithTimeout(context.Background(), writerLeaseReleaseTimeout)
+	releaseStarted := time.Now()
+	report, releaseErr := store.ReleaseOwnedWriterLeases(releaseCtx)
+	cancelRelease()
+	releaseFields := map[string]any{
+		"candidates":           report.Candidates,
+		"attempted":            report.Attempted,
+		"released":             report.Released,
+		"skipped_changed":      report.SkippedChanged,
+		"skipped_active_tasks": report.SkippedActiveTasks,
+		"failed":               report.Failed,
+		"duration_ms":          float64(time.Since(releaseStarted).Microseconds()) / 1000,
+	}
+	if releaseErr != nil {
+		releaseFields["error"] = releaseErr.Error()
+		obs.Logger.Error("writer_leases_release_failed", releaseFields)
+	} else {
+		obs.Logger.Info("writer_leases_released", releaseFields)
+	}
+	return errors.Join(serverErr, asyncCommitErr, ingestErr, releaseErr)
 }
 
 func newHTTPServer(cfg config.Config, api *httpapi.Server) *http.Server {
@@ -439,7 +515,8 @@ func printHelp() {
   graphdb rebuild-indexes <tenant-id>
   graphdb writer-lease <tenant-id>
   graphdb recover <tenant-id>
-  graphdb repair <tenant-id> [--apply]
+  graphdb repair <tenant-id> [--apply] [--allow-data-loss]
+  graphdb repair-commit-references [--apply --allow-data-loss]
   graphdb cleanup-commits <tenant-id>
   graphdb gc <tenant-id> [deadletter-max-age-seconds] [task-max-age-seconds]
   graphdb compact <tenant-id>
@@ -462,6 +539,7 @@ Environment:
   GRAPHDB_STORAGE=local|s3
   GRAPHDB_DATA_DIR=.graphdb
   GRAPHDB_PREFIX=graphdb
+  GRAPHDB_POLL_INTERVAL=15s
   GRAPHDB_QUERY_MAX_CONCURRENT=64
   GRAPHDB_QUERY_MAX_PER_TENANT=32
   GRAPHDB_QUERY_QUEUE_TIMEOUT=5s
@@ -474,10 +552,16 @@ Environment:
   GRAPHDB_WRITE_MAX_CONCURRENT=32
   GRAPHDB_WRITE_MAX_PER_TENANT=1 (1 is strict request serialization; 2-4 enables bounded request pipelining; 0 disables this admission dimension)
   GRAPHDB_WRITE_QUEUE_TIMEOUT=2s
+  GRAPHDB_COMMIT_NOOP=false (bypasses /v1/commits, /v1/async_commits, and /v1/ingest/batches in direct and WAL modes)
+  GRAPHDB_ASYNC_COMMIT_NOOP=deprecated alias for GRAPHDB_COMMIT_NOOP (used only when GRAPHDB_COMMIT_NOOP is unset)
+  GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK=cached
+  GRAPHDB_ASYNC_COMMIT_TOTAL_MAX_BYTES=2GiB
+  GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=true
   GRAPHDB_WRITE_OBJECT_LATENCY_THRESHOLD=2s
   GRAPHDB_WRITE_CAS_CONFLICT_WINDOW=30s
   GRAPHDB_WRITE_CAS_CONFLICT_THRESHOLD=5
   GRAPHDB_WRITE_MAX_COMMIT_TAIL=20000
+  GRAPHDB_WRITE_CACHE_MAX_TENANTS=128
   GRAPHDB_WRITE_CACHE_MAX_BYTES=4GiB
   GRAPHDB_WRITE_MAX_ENTITIES_PER_TENANT=0
   GRAPHDB_WRITE_MAX_EDGES_PER_TENANT=0
@@ -504,10 +588,11 @@ Environment:
   GRAPHDB_INDEX_HEALTH_INTERVAL=30s
   GRAPHDB_MAINTENANCE_INTERVAL=30s
   GRAPHDB_TENANT_USAGE_CACHE_TTL=60s
-  GRAPHDB_READER_CATCHUP_TIMEOUT=2s
+  GRAPHDB_READER_CATCHUP_TIMEOUT=20s
   GRAPHDB_READER_INDEX_CACHE_ENTRIES=4096
   GRAPHDB_READER_INDEX_CACHE_MAX_BYTES=256MiB
   GRAPHDB_READER_INDEX_CACHE_DIR=.graphdb/cache/index-objects
+  GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY=8
   GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES=32MiB
   GRAPHDB_FAULT_OBJECT_READ_DELAY=25ms
   GRAPHDB_OTLP_ENDPOINT=http://otel-collector:4318/v1/traces

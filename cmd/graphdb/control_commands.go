@@ -131,21 +131,56 @@ func recoverTenant(args []string, store *storage.TenantStore) error {
 }
 
 func repairTenant(args []string, store *storage.TenantStore) error {
-	if len(args) < 1 || len(args) > 2 {
-		return fmt.Errorf("usage: graphdb repair <tenant-id> [--apply]")
+	if len(args) < 1 || len(args) > 3 {
+		return fmt.Errorf("usage: graphdb repair <tenant-id> [--apply] [--allow-data-loss]")
 	}
 	options := storage.RepairOptions{}
-	if len(args) == 2 {
-		if args[1] != "--apply" {
-			return fmt.Errorf("usage: graphdb repair <tenant-id> [--apply]")
+	for _, arg := range args[1:] {
+		switch arg {
+		case "--apply":
+			options.Apply = true
+		case "--allow-data-loss":
+			options.AllowDataLoss = true
+		default:
+			return fmt.Errorf("usage: graphdb repair <tenant-id> [--apply] [--allow-data-loss]")
 		}
-		options.Apply = true
+	}
+	if options.AllowDataLoss && !options.Apply {
+		return fmt.Errorf("--allow-data-loss requires --apply")
 	}
 	report, err := store.RepairTenant(context.Background(), args[0], options)
 	if err != nil {
 		return err
 	}
 	return printJSON(report)
+}
+
+func repairCommitReferences(args []string, store *storage.TenantStore) error {
+	options := storage.CommitReferenceRepairOptions{}
+	for _, arg := range args {
+		switch arg {
+		case "--apply":
+			options.Apply = true
+		case "--allow-data-loss":
+			options.AllowDataLoss = true
+		default:
+			return fmt.Errorf("usage: graphdb repair-commit-references [--apply --allow-data-loss]")
+		}
+	}
+	if options.AllowDataLoss && !options.Apply {
+		return fmt.Errorf("--allow-data-loss requires --apply")
+	}
+	report, err := store.RepairAllCommitReferences(context.Background(), options)
+	if err != nil {
+		return err
+	}
+	if err := printJSON(report); err != nil {
+		return err
+	}
+	if options.Apply && report.RemainingInconsistent > 0 {
+		return fmt.Errorf("commit reference repair incomplete: %d tenants remain inconsistent", report.RemainingInconsistent)
+	}
+	return nil
 }
 
 func cleanupCommits(args []string, store *storage.TenantStore) error {

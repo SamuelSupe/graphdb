@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 
@@ -63,6 +64,110 @@ func (s *TenantStore) loadAtLeast(ctx context.Context, tenantID string, minVersi
 		return nil, Manifest{}, fmt.Errorf("loaded graph version %d is below required version %d", loaded.Manifest.Version, minVersion)
 	}
 	return loaded.Graph, loaded.Manifest, nil
+}
+
+func (s *TenantStore) advanceGraphToManifest(ctx context.Context, tenantID string, base *graph.Graph, baseManifest Manifest, target Manifest) (advanced *graph.Graph, available bool, err error) {
+	ctx, span := startStorageSpan(ctx, "graphdb.storage.load_incremental",
+		tenantTraceAttr(tenantID),
+		attribute.Int64("graphdb.incremental.base_version", baseManifest.Version),
+		attribute.Int64("graphdb.incremental.target_version", target.Version),
+		attribute.Int64("graphdb.incremental.snapshot_version", target.SnapshotVersion),
+	)
+	reason := "available"
+	applied := 0
+	cloneDuration := time.Duration(0)
+	replayStarted := time.Time{}
+	defer func() {
+		span.SetAttributes(
+			attribute.Bool("graphdb.incremental.available", available),
+			attribute.String("graphdb.incremental.reason", reason),
+			attribute.Int("graphdb.incremental.applied_commits", applied),
+			attribute.Int64("graphdb.incremental.clone_ms", cloneDuration.Milliseconds()),
+		)
+		if !replayStarted.IsZero() {
+			span.SetAttributes(attribute.Int64("graphdb.incremental.replay_ms", time.Since(replayStarted).Milliseconds()))
+		}
+		endStorageSpan(span, err)
+	}()
+	if err := ValidateTenantID(tenantID); err != nil {
+		return nil, false, err
+	}
+	if base == nil || base.Version != baseManifest.Version {
+		reason = "invalid_base"
+		return nil, false, nil
+	}
+	if target.TenantID != "" && target.TenantID != tenantID {
+		return nil, false, fmt.Errorf("manifest tenant mismatch: path tenant %q contains tenant %q", tenantID, target.TenantID)
+	}
+	if target.Version <= base.Version {
+		reason = "target_not_newer"
+		return nil, false, nil
+	}
+	if target.SnapshotVersion > base.Version {
+		reason = "snapshot_advanced"
+		return nil, false, nil
+	}
+	cloneStarted := time.Now()
+	advanced = base.Clone()
+	cloneDuration = time.Since(cloneStarted)
+	replayStarted = time.Now()
+	for _, segment := range target.CommitSegments {
+		if segment.LastVersion <= base.Version {
+			continue
+		}
+		items, loadErr := s.loadCommitSegment(ctx, tenantID, segment)
+		if loadErr != nil {
+			return nil, false, loadErr
+		}
+		for _, item := range items {
+			if item.Commit.Version > advanced.Version+1 {
+				reason = "commit_gap"
+				return nil, false, nil
+			}
+			before := advanced.Version
+			if applyErr := applyManifestCommit(advanced, item.Key, item.Commit); applyErr != nil {
+				return nil, false, applyErr
+			}
+			if advanced.Version > before {
+				applied++
+			}
+		}
+	}
+	for _, commitKey := range target.CommitKeys {
+		if version, _, ok := commitIdentityFromKey(commitKey); ok && version <= base.Version {
+			continue
+		}
+		if err := s.validateTenantObjectKey(tenantID, commitKey); err != nil {
+			return nil, false, err
+		}
+		commit, loadErr := s.getCommitObject(ctx, commitKey)
+		if loadErr != nil {
+			return nil, false, fmt.Errorf("load commit %q: %w", commitKey, loadErr)
+		}
+		if commit.TenantID != tenantID {
+			return nil, false, errTenantCommitMismatch(tenantID, commitKey, commit.TenantID)
+		}
+		if commit.Version > advanced.Version+1 {
+			reason = "commit_gap"
+			return nil, false, nil
+		}
+		before := advanced.Version
+		if applyErr := applyManifestCommit(advanced, commitKey, commit); applyErr != nil {
+			return nil, false, applyErr
+		}
+		if advanced.Version > before {
+			applied++
+		}
+	}
+	if advanced.Version != target.Version {
+		reason = "commit_gap"
+		return nil, false, nil
+	}
+	if _, err := advanced.ContentFingerprint(); err != nil {
+		return nil, false, err
+	}
+	available = true
+	return advanced, true, nil
 }
 
 func cloneLoadedGraph(loaded loadedGraph) (*graph.Graph, Manifest, error) {
@@ -132,16 +237,17 @@ func (s *TenantStore) loadWithMeta(ctx context.Context, tenantID string) (loaded
 			tenantTraceAttr(tenantID),
 			attribute.Int("graphdb.load.manifest_attempt", attempt+1),
 		)
+		s.clearWriterTenantObjectCache(tenantID)
 		nextManifest, nextMeta, manifestErr := s.getManifest(reloadCtx, tenantID)
 		if manifestErr == nil {
-			reloadSpan.SetAttributes(manifestTraceAttrs("graphdb.manifest", nextManifest)...)
+			reloadSpan.SetAttributes(append(
+				manifestTraceAttrs("graphdb.manifest", nextManifest),
+				attribute.Bool("graphdb.load.manifest_changed", !sameManifestReadSet(manifest, nextManifest)),
+			)...)
 		}
 		endStorageSpan(reloadSpan, manifestErr)
 		if manifestErr != nil {
 			return loadedGraph{}, manifestErr
-		}
-		if sameManifestReadSet(manifest, nextManifest) {
-			return loadedGraph{}, err
 		}
 		manifest, meta = nextManifest, nextMeta
 	}
@@ -189,12 +295,31 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 			endStorageSpan(snapshotSpan, err)
 			return loadedGraph{}, err
 		}
-		snapshot, err := s.loadSnapshotFromCatalog(snapshotCtx, tenantID, catalog)
+		snapshot, loadStats, err := s.loadSnapshotFromCatalog(snapshotCtx, tenantID, catalog)
 		if err != nil {
 			endStorageSpan(snapshotSpan, err)
 			return loadedGraph{}, err
 		}
+		_, buildSpan := startStorageSpan(snapshotCtx, "graphdb.storage.load_snapshot_graph_build",
+			tenantTraceAttr(tenantID),
+			attribute.Int("graphdb.snapshot.entities", len(snapshot.Entities)),
+			attribute.Int("graphdb.snapshot.edges", len(snapshot.Edges)),
+		)
+		buildStarted := time.Now()
 		g, err = graph.FromSnapshot(snapshot)
+		buildDuration := time.Since(buildStarted)
+		buildSpan.SetAttributes(attribute.Int64("graphdb.snapshot.graph_build_ms", buildDuration.Milliseconds()))
+		endStorageSpan(buildSpan, err)
+		snapshotSpan.SetAttributes(
+			attribute.Int("graphdb.snapshot.entities", loadStats.entities),
+			attribute.Int("graphdb.snapshot.edges", loadStats.edges),
+			attribute.Int("graphdb.snapshot.cache_hits", loadStats.cacheHits),
+			attribute.Int("graphdb.snapshot.load_concurrency", s.snapshotLoadConcurrency()),
+			attribute.Int64("graphdb.snapshot.object_load_total_ms", loadStats.objectLoadDuration.Milliseconds()),
+			attribute.Int64("graphdb.snapshot.parquet_decode_total_ms", loadStats.decodeDuration.Milliseconds()),
+			attribute.Int64("graphdb.snapshot.sort_ms", loadStats.sortDuration.Milliseconds()),
+			attribute.Int64("graphdb.snapshot.graph_build_ms", buildDuration.Milliseconds()),
+		)
 		endStorageSpan(snapshotSpan, err)
 		if err != nil {
 			return loadedGraph{}, err

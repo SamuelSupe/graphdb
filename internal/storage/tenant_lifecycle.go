@@ -7,12 +7,16 @@ import (
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
 	TenantStatusActive   = "active"
 	TenantStatusDisabled = "disabled"
 	TenantStatusDeleted  = "deleted"
+
+	// TenantListLoadConcurrency bounds object-store fan-out while listing tenant metadata and details.
+	TenantListLoadConcurrency = 24
 )
 
 type TenantMetadata struct {
@@ -152,6 +156,22 @@ func (s *TenantStore) ListTenantInfos(ctx context.Context) ([]TenantInfo, error)
 	return s.tenantInfos(ctx, tenants)
 }
 
+func (s *TenantStore) ListManagedTenantMetadata(ctx context.Context) ([]TenantMetadata, error) {
+	tenants, err := s.ListManagedTenants(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.tenantMetadataList(ctx, tenants)
+}
+
+func (s *TenantStore) ListTenantMetadataIncludingLegacy(ctx context.Context) ([]TenantMetadata, error) {
+	tenants, err := s.ListTenantsIncludingLegacy(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.tenantMetadataList(ctx, tenants)
+}
+
 func (s *TenantStore) ListManagedTenantInfos(ctx context.Context) ([]TenantInfo, error) {
 	tenants, err := s.ListManagedTenants(ctx)
 	if err != nil {
@@ -169,20 +189,54 @@ func (s *TenantStore) ListTenantInfosIncludingLegacy(ctx context.Context) ([]Ten
 }
 
 func (s *TenantStore) tenantInfos(ctx context.Context, tenants []string) ([]TenantInfo, error) {
-	items := make([]TenantInfo, 0, len(tenants))
-	for _, tenantID := range tenants {
+	return loadTenantListItems(ctx, tenants, func(ctx context.Context, tenantID string) (TenantInfo, error) {
 		metadata, configured, _, err := s.getTenantMetadataWithMeta(ctx, tenantID)
 		if err != nil {
-			return nil, err
+			return TenantInfo{}, err
 		}
 		if !configured {
 			metadata = legacyTenantMetadata(tenantID)
 		}
-		info, err := s.tenantInfoFromMetadata(ctx, metadata, true)
+		return s.tenantInfoFromMetadata(ctx, metadata, true)
+	})
+}
+
+func (s *TenantStore) tenantMetadataList(ctx context.Context, tenants []string) ([]TenantMetadata, error) {
+	return loadTenantListItems(ctx, tenants, func(ctx context.Context, tenantID string) (TenantMetadata, error) {
+		metadata, configured, _, err := s.getTenantMetadataWithMeta(ctx, tenantID)
 		if err != nil {
-			return nil, err
+			return TenantMetadata{}, err
 		}
-		items = append(items, info)
+		if !configured {
+			metadata = legacyTenantMetadata(tenantID)
+		}
+		return metadata, nil
+	})
+}
+
+func loadTenantListItems[T any](ctx context.Context, tenants []string, load func(context.Context, string) (T, error)) ([]T, error) {
+	items := make([]T, len(tenants))
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(TenantListLoadConcurrency)
+	for index, tenantID := range tenants {
+		if err := groupCtx.Err(); err != nil {
+			break
+		}
+		index, tenantID := index, tenantID
+		group.Go(func() error {
+			item, err := load(groupCtx, tenantID)
+			if err != nil {
+				return fmt.Errorf("load tenant %q: %w", tenantID, err)
+			}
+			items[index] = item
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return items, nil
 }
@@ -378,6 +432,8 @@ func (s *TenantStore) purgeTenantLockedAtGeneration(
 		return report, err
 	}
 	s.deleteWriteCache(tenantID)
+	s.deleteCachedCITypeCatalog(tenantID)
+	s.deleteCachedRelationTypeCatalog(tenantID)
 	s.deleteCachedTenantMetadata(tenantID)
 	s.deleteCachedTenantConfig(tenantID)
 	s.deleteCachedSourcePolicy(tenantID)
@@ -710,7 +766,7 @@ func (s *TenantStore) getTenantMetadataWithMeta(ctx context.Context, tenantID st
 	var metadata TenantMetadata
 	key := s.tenantMetadataKey(tenantID)
 	s.clearCoordinatedWriterObjectKey(key)
-	data, meta, err := s.Objects.GetWithMeta(ctx, key)
+	data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return TenantMetadata{}, false, ObjectMeta{Key: key}, nil
 	}

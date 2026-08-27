@@ -7,6 +7,8 @@ import (
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func (s *Server) listEntities(w http.ResponseWriter, r *http.Request) {
@@ -29,6 +31,18 @@ func (s *Server) listEntities(w http.ResponseWriter, r *http.Request) {
 	if enforceTarget {
 		options.MinVersion = target.TargetVersion
 	}
+	setAPITraceAttributes(r.Context(),
+		attribute.String("graphdb.scan.kind", options.Kind),
+		attribute.String("graphdb.scan.source", options.Source),
+		attribute.String("graphdb.scan.shard", options.Shard),
+		attribute.Int("graphdb.scan.requested_limit", options.Limit),
+		attribute.Bool("graphdb.scan.cursor_present", options.Cursor != ""),
+		attribute.Int64("graphdb.scan.min_version", options.MinVersion),
+		attribute.Bool("graphdb.scan.enforce_target", enforceTarget),
+		attribute.Bool("graphdb.read.allow_stale", target.AllowStale),
+		attribute.Int64("graphdb.read.manifest_version", target.ManifestVersion),
+		attribute.Int64("graphdb.read.target_version", target.TargetVersion),
+	)
 	result, err := s.Store.ListEntities(r.Context(), tenantID, options)
 	if err != nil {
 		writeReadError(w, err)
@@ -39,7 +53,20 @@ func (s *Server) listEntities(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.recordReaderVisible(tenantID, result.Version)
+	setAPITraceAttributes(r.Context(),
+		attribute.Int64("graphdb.scan.version", result.Version),
+		attribute.Int("graphdb.scan.returned", len(result.Entities)),
+		attribute.Bool("graphdb.scan.next_cursor_present", result.NextCursor != ""),
+		attribute.Bool("graphdb.scan.indexed_read", result.IndexedRead),
+	)
+	_, encodeSpan := startAPIPhase(r.Context(), "encode_response",
+		attribute.Int64("graphdb.scan.version", result.Version),
+		attribute.Int("graphdb.scan.returned", len(result.Entities)),
+		attribute.Bool("graphdb.scan.next_cursor_present", result.NextCursor != ""),
+		attribute.Bool("graphdb.scan.indexed_read", result.IndexedRead),
+	)
 	writeJSON(w, http.StatusOK, result)
+	endHTTPSpan(encodeSpan, nil)
 }
 
 func (s *Server) streamEntities(w http.ResponseWriter, r *http.Request) {

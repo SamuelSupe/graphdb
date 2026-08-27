@@ -9,6 +9,13 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
 
+func TestWriteCacheDefaultsTo128ActiveTenants(t *testing.T) {
+	store := NewTenantStore(NewMemoryStore(), "test")
+	if store.MaxWriteCacheTenants != 128 {
+		t.Fatalf("max write cache tenants = %d, want 128", store.MaxWriteCacheTenants)
+	}
+}
+
 func TestWriteCacheEvictsLeastRecentlyUsedTenant(t *testing.T) {
 	store := NewTenantStore(NewMemoryStore(), "test")
 	store.MaxWriteCacheTenants = 2

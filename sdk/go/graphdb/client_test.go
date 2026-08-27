@@ -21,6 +21,12 @@ func TestCommitSetsTenantHeaderAndParsesResult(t *testing.T) {
 		if got := r.Header.Get("X-Tenant-ID"); got != "tenant-a" {
 			t.Fatalf("tenant header = %q", got)
 		}
+		if got := r.URL.Query().Get("write_queue_timeout_ms"); got != "250" {
+			t.Fatalf("write queue timeout = %q", got)
+		}
+		if got := r.URL.Query().Get("write_execution_timeout_ms"); got != "500" {
+			t.Fatalf("write execution timeout = %q", got)
+		}
 		if got := r.Header.Get("User-Agent"); got != "graphdb-go-sdk/1.2.0" {
 			t.Fatalf("user agent = %q", got)
 		}
@@ -42,9 +48,15 @@ func TestCommitSetsTenantHeaderAndParsesResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	writeQueueTimeoutMS := int64(250)
+	writeExecutionTimeoutMS := int64(500)
 	result, err := client.Commit(context.Background(), Mutations{
 		UpsertEntities: []Entity{{ID: "host:1", Kind: "host"}},
-	}, &CommitOptions{IdempotencyKey: "idem-1"})
+	}, &CommitOptions{
+		IdempotencyKey:          "idem-1",
+		WriteQueueTimeoutMS:     &writeQueueTimeoutMS,
+		WriteExecutionTimeoutMS: &writeExecutionTimeoutMS,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,6 +98,94 @@ func TestIngestSupportsCommittedAndAsynchronousWALCalls(t *testing.T) {
 	status, err := client.GetIngestBatchStatus(context.Background(), "agent", "collector-a", "batch-2")
 	if err != nil || status.State != "committed" || status.Result == nil || status.Result.Version != 8 {
 		t.Fatalf("status = %#v err=%v", status, err)
+	}
+}
+
+func TestListTenantsDetailsOption(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if r.URL.Path != "/v1/tenants" || r.Method != http.MethodGet {
+			t.Fatalf("request = %s %s", r.Method, r.URL.Path)
+		}
+		if requests == 1 {
+			if got := r.URL.Query().Get("details"); got != "" {
+				t.Fatalf("default details = %q, want empty", got)
+			}
+		} else if got := r.URL.Query().Get("details"); got != "true" {
+			t.Fatalf("explicit details = %q, want true", got)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"tenants": []map[string]any{{"tenant_id": "tenant-a"}}})
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ListTenants(context.Background(), false); err != nil {
+		t.Fatalf("list tenant metadata: %v", err)
+	}
+	if _, err := client.ListTenantsWithDetails(context.Background(), false); err != nil {
+		t.Fatalf("list tenant details: %v", err)
+	}
+}
+
+func TestCommitParsesNoopResult(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"skipped": true, "noop": true})
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, WithTenant("tenant-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := client.Commit(context.Background(), Mutations{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Skipped || !result.Noop || result.Version != 0 {
+		t.Fatalf("result = %#v", result)
+	}
+}
+
+func TestAsyncCommitSetsTenantHeaderAndParsesAcceptedResult(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/async_commits" || r.Method != http.MethodPost {
+			t.Fatalf("request = %s %s", r.Method, r.URL.Path)
+		}
+		if got := r.Header.Get("X-Tenant-ID"); got != "tenant-a" {
+			t.Fatalf("tenant header = %q", got)
+		}
+		var request AsyncCommitRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		if len(request.Mutations.UpsertEntities) != 1 {
+			t.Fatalf("async commit request = %#v", request)
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(AsyncCommitResult{
+			Accepted:          true,
+			BufferedRequests:  1,
+			BufferedMutations: 1,
+		})
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, WithTenant("tenant-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := client.AsyncCommit(context.Background(), Mutations{
+		UpsertEntities: []Entity{{ID: "host:1", Kind: "host"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Accepted || result.BufferedRequests != 1 || result.BufferedMutations != 1 {
+		t.Fatalf("result = %#v", result)
 	}
 }
 

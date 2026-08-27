@@ -1193,6 +1193,59 @@ func TestHTTPQueryRejectsScalarInFilter(t *testing.T) {
 	}
 }
 
+func TestHTTPQueryEmptyGraphWithIndexDefinitionsReturnsZeroAggregates(t *testing.T) {
+	ctx := context.Background()
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	ciTypes := make([]graph.CIType, 15)
+	for index := range ciTypes {
+		ciTypes[index] = graph.CIType{
+			Name: fmt.Sprintf("kind-%d", index),
+			Fields: map[string]graph.FieldSpec{
+				"name": {Type: "string", Indexed: true},
+			},
+		}
+	}
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
+		UpsertCITypes: ciTypes,
+	}, storage.CommitOptions{}); err != nil {
+		t.Fatalf("commit types: %v", err)
+	}
+	catalog, err := store.RebuildIndexes(ctx, "tenant-a")
+	if err != nil {
+		t.Fatalf("rebuild indexes: %v", err)
+	}
+	manifest, err := store.CurrentManifest(ctx, "tenant-a")
+	if err != nil {
+		t.Fatalf("current manifest: %v", err)
+	}
+	if catalog.Version != manifest.Version || len(catalog.Indexes) != 15 || len(catalog.EntityPages) != 0 {
+		t.Fatalf("catalog = %#v, manifest version = %d", catalog, manifest.Version)
+	}
+
+	handler := (&Server{Store: store, Mode: "all"}).Handler()
+	rr := serveJSON(handler, http.MethodPost, "/v1/query", "tenant-a", query.Request{
+		Op: "match",
+		Aggregate: []query.Aggregation{
+			{Name: "catalog_total", Op: "count"},
+			{Name: "catalog_by_kind", Op: "count_by", Field: "kind"},
+		},
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("query status = %d body=%s", rr.Code, rr.Body.String())
+	}
+	var response query.Response
+	if err := json.Unmarshal(rr.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(response.Results) != 0 || response.Aggregates["catalog_total"] != float64(0) {
+		t.Fatalf("response = %#v, want empty results and zero count", response)
+	}
+	byKind, ok := response.Aggregates["catalog_by_kind"].(map[string]any)
+	if !ok || len(byKind) != 0 {
+		t.Fatalf("catalog_by_kind = %#v, want empty counts", response.Aggregates["catalog_by_kind"])
+	}
+}
+
 func TestHTTPLazyMatchProjectionDoesNotChangeSortOrAggregateInputs(t *testing.T) {
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
 	handler := (&Server{Store: store, Mode: "all"}).Handler()

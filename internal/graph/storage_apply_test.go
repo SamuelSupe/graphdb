@@ -147,6 +147,33 @@ func TestApplyCommitStorageCopyMutationClassesKeepSourceImmutable(t *testing.T) 
 			},
 		},
 		{
+			name: "conditional entity patch",
+			mutations: func(*Graph) Mutations {
+				return Mutations{ConditionalEntities: []ConditionalEntityMutation{{
+					ID: "node:a", Condition: &EntityCondition{Field: "state", Op: "eq", Value: "ready"},
+					SetFields: Fields{"state": "updated"},
+				}}}
+			},
+		},
+		{
+			name: "conditional entity unset",
+			mutations: func(*Graph) Mutations {
+				return Mutations{ConditionalEntities: []ConditionalEntityMutation{{
+					ID: "node:a", Condition: &EntityCondition{Field: "state", Op: "eq", Value: "ready"},
+					UnsetFields: []string{"state"},
+				}}}
+			},
+		},
+		{
+			name: "conditional entity delete",
+			mutations: func(*Graph) Mutations {
+				return Mutations{ConditionalEntities: []ConditionalEntityMutation{{
+					ID: "node:a", Condition: &EntityCondition{Field: "state", Op: "eq", Value: "ready"},
+					Delete: true,
+				}}}
+			},
+		},
+		{
 			name: "edge",
 			mutations: func(*Graph) Mutations {
 				return Mutations{UpsertEdges: []Edge{{
@@ -206,21 +233,36 @@ func TestApplyCommitStorageCopyMutationClassesKeepSourceImmutable(t *testing.T) 
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
-			source := storageCopyMutationFixture(t)
-			before := source.Snapshot()
-			_, report, err := source.ApplyCommitStorageCopyWithOptions(Commit{
-				ID:        "storage-copy-" + test.name,
-				Version:   2,
-				Mutations: test.mutations(source),
-			}, ApplyOptions{})
-			if err != nil {
-				t.Fatalf("apply storage copy: %v", err)
-			}
-			if !report.Changed {
-				t.Fatal("mutation did not change the copied graph")
-			}
-			if after := source.Snapshot(); !reflect.DeepEqual(after, before) {
-				t.Fatalf("storage copy mutated source graph: before=%#v after=%#v", before, after)
+			for _, mode := range []string{"single", "batch"} {
+				t.Run(mode, func(t *testing.T) {
+					source := storageCopyMutationFixture(t)
+					before := source.Snapshot()
+					commit := Commit{
+						ID:        "storage-copy-" + test.name,
+						Version:   2,
+						Mutations: test.mutations(source),
+					}
+					var report ApplyReport
+					var err error
+					if mode == "batch" {
+						var reports []ApplyReport
+						_, reports, err = source.ApplyCommitBatchStorageCopyWithOptions([]Commit{commit}, nil)
+						if err == nil && len(reports) == 1 {
+							report = reports[0]
+						}
+					} else {
+						_, report, err = source.ApplyCommitStorageCopyWithOptions(commit, ApplyOptions{})
+					}
+					if err != nil {
+						t.Fatalf("apply storage copy: %v", err)
+					}
+					if !report.Changed {
+						t.Fatal("mutation did not change the copied graph")
+					}
+					if after := source.Snapshot(); !reflect.DeepEqual(after, before) {
+						t.Fatalf("storage copy mutated source graph: before=%#v after=%#v", before, after)
+					}
+				})
 			}
 		})
 	}

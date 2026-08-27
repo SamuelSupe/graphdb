@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 type IndexSpec struct {
@@ -406,11 +407,26 @@ func (s *TenantStore) putIndexCatalogWithMetaFast(ctx context.Context, tenantID 
 func (s *TenantStore) putIndexCatalogWithMetaMode(ctx context.Context, tenantID string, catalog IndexCatalog, meta ObjectMeta, fast bool) (ObjectMeta, error) {
 	catalog.TenantID = tenantID
 	key := s.indexCatalogKey(tenantID)
-	data, err := marshalParquetIndexCatalog(ctx, catalog)
+	marshalCtx, marshalSpan := startStorageSpan(ctx, "graphdb.storage.index_catalog.marshal",
+		append([]attribute.KeyValue{
+			tenantTraceAttr(tenantID),
+			attribute.Bool("graphdb.index_catalog.fast", fast),
+		}, indexCatalogTraceAttrs("graphdb.index_catalog", catalog)...)...,
+	)
+	data, err := marshalParquetIndexCatalog(marshalCtx, catalog)
+	marshalSpan.SetAttributes(attribute.Int("graphdb.index_catalog.encoded_bytes", len(data)))
+	endStorageSpan(marshalSpan, err)
 	if err != nil {
 		return ObjectMeta{}, err
 	}
-	contentHash, err := s.putIndexCatalogVersion(ctx, tenantID, catalog, data, fast)
+	versionCtx, versionSpan := startStorageSpan(ctx, "graphdb.storage.index_catalog.publish_versions",
+		tenantTraceAttr(tenantID),
+		attribute.Int64("graphdb.index_catalog.version", catalog.Version),
+		attribute.Int("graphdb.index_catalog.encoded_bytes", len(data)),
+		attribute.Bool("graphdb.index_catalog.fast", fast),
+	)
+	contentHash, err := s.putIndexCatalogVersion(versionCtx, tenantID, catalog, data, fast)
+	endStorageSpan(versionSpan, err)
 	if err != nil {
 		return ObjectMeta{}, err
 	}
@@ -418,15 +434,21 @@ func (s *TenantStore) putIndexCatalogWithMetaMode(ctx context.Context, tenantID 
 	if writeMeta.Key != key {
 		writeMeta = ObjectMeta{Key: key}
 	}
+	currentCtx, currentSpan := startStorageSpan(ctx, "graphdb.storage.index_catalog.publish_current",
+		tenantTraceAttr(tenantID),
+		attribute.Int64("graphdb.index_catalog.version", catalog.Version),
+		attribute.Int("graphdb.index_catalog.encoded_bytes", len(data)),
+	)
 	var nextMeta ObjectMeta
 	if s.coordinated() {
-		nextMeta, err = s.putTenantGenerationConditional(ctx, tenantID, key, data, PutCondition{
+		nextMeta, err = s.putTenantGenerationConditional(currentCtx, tenantID, key, data, PutCondition{
 			IfNoneMatch: !writeMeta.Exists,
 			IfMatch:     writeMeta.ETag,
 		})
 	} else {
-		nextMeta, err = s.putBytesWithMetaResult(ctx, key, data, writeMeta)
+		nextMeta, err = s.putBytesWithMetaResult(currentCtx, key, data, writeMeta)
 	}
+	endStorageSpan(currentSpan, err)
 	if err != nil {
 		return ObjectMeta{}, err
 	}

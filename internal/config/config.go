@@ -34,6 +34,19 @@ type Config struct {
 	WriteMaxPerTenant                 int
 	WriteQueueTimeout                 time.Duration
 	WriteExecutionTimeout             time.Duration
+	CommitNoop                        bool
+	DeprecatedAsyncCommitNoopSet      bool
+	AsyncCommitLifecycleCheck         string
+	AsyncCommitMaxDelay               time.Duration
+	AsyncCommitMaxRequests            int
+	AsyncCommitMaxMutations           int
+	AsyncCommitMaxBytes               int64
+	AsyncCommitTotalMaxBytes          int64
+	AsyncCommitMaxRetries             int
+	AsyncCommitRetryDelay             time.Duration
+	AsyncCommitFlushTimeout           time.Duration
+	AsyncCommitMergeOnCommit          bool
+	AsyncCommitValidateRefs           bool
 	WriteObjectLatencyThreshold       time.Duration
 	WriteObjectErrorWindow            time.Duration
 	WriteObjectErrorThreshold         int
@@ -44,6 +57,7 @@ type Config struct {
 	WriteMaxBytesPerTenant            int64
 	WriteMaxEntitiesPerTenant         int
 	WriteMaxEdgesPerTenant            int
+	WriteCacheMaxTenants              int
 	WriteCacheMaxBytes                int64
 	WriterObjectCache                 bool
 	WriterObjectCacheMaxBytes         int64
@@ -83,6 +97,7 @@ type Config struct {
 	ReaderIndexCacheMaxBytes          int64
 	ReaderIndexCacheDir               string
 	IndexEntityRecords                bool
+	SnapshotLoadConcurrency           int
 	EntityPagePackMaxBytes            int64
 	FaultObjectReadDelay              time.Duration
 	OTLPEndpoint                      string
@@ -135,7 +150,7 @@ func Load() (Config, error) {
 		AdminAddr:                         strings.TrimSpace(os.Getenv("GRAPHDB_ADMIN_ADDR")),
 		Mode:                              mode,
 		Prefix:                            getenv("GRAPHDB_PREFIX", "graphdb"),
-		PollInterval:                      2 * time.Second,
+		PollInterval:                      15 * time.Second,
 		DataDir:                           getenv("GRAPHDB_DATA_DIR", ".graphdb"),
 		StoreKind:                         os.Getenv("GRAPHDB_STORAGE"),
 		QueryMaxConcurrent:                64,
@@ -150,13 +165,26 @@ func Load() (Config, error) {
 		WriteMaxConcurrent:                32,
 		WriteMaxPerTenant:                 1,
 		WriteQueueTimeout:                 2 * time.Second,
-		WriteExecutionTimeout:             90 * time.Second,
+		WriteExecutionTimeout:             5 * time.Second,
+		CommitNoop:                        false,
+		AsyncCommitLifecycleCheck:         "cached",
+		AsyncCommitMaxDelay:               5 * time.Second,
+		AsyncCommitMaxRequests:            100,
+		AsyncCommitMaxMutations:           1000,
+		AsyncCommitMaxBytes:               64 * 1024 * 1024,
+		AsyncCommitTotalMaxBytes:          2 * 1024 * 1024 * 1024,
+		AsyncCommitMaxRetries:             1,
+		AsyncCommitRetryDelay:             time.Second,
+		AsyncCommitFlushTimeout:           2 * time.Minute,
+		AsyncCommitMergeOnCommit:          false,
+		AsyncCommitValidateRefs:           true,
 		WriteObjectLatencyThreshold:       2 * time.Second,
 		WriteObjectErrorWindow:            30 * time.Second,
 		WriteObjectErrorThreshold:         1,
 		WriteCASConflictWindow:            30 * time.Second,
 		WriteCASConflictThreshold:         5,
 		WriteMaxCommitTail:                20000,
+		WriteCacheMaxTenants:              128,
 		WriteCacheMaxBytes:                4 * 1024 * 1024 * 1024,
 		WriterObjectCache:                 true,
 		WriterObjectCacheMaxBytes:         512 * 1024 * 1024,
@@ -189,11 +217,12 @@ func Load() (Config, error) {
 		IndexHealthInterval:               30 * time.Second,
 		MaintenanceInterval:               30 * time.Second,
 		TenantUsageCacheTTL:               60 * time.Second,
-		ReaderCatchupTimeout:              2 * time.Second,
+		ReaderCatchupTimeout:              20 * time.Second,
 		ReadinessTimeout:                  2 * time.Second,
 		ReaderIndexCacheEntries:           4096,
 		ReaderIndexCacheMaxBytes:          256 * 1024 * 1024,
 		IndexEntityRecords:                false,
+		SnapshotLoadConcurrency:           8,
 		EntityPagePackMaxBytes:            32 * 1024 * 1024,
 		OTLPEndpoint:                      os.Getenv("GRAPHDB_OTLP_ENDPOINT"),
 		ServiceName:                       getenv("GRAPHDB_SERVICE_NAME", "graphdb"),
@@ -265,6 +294,50 @@ func Load() (Config, error) {
 	if err := loadDurationEnv("GRAPHDB_WRITE_EXECUTION_TIMEOUT", &cfg.WriteExecutionTimeout); err != nil {
 		return Config{}, err
 	}
+	legacyCommitNoopSet := strings.TrimSpace(os.Getenv("GRAPHDB_ASYNC_COMMIT_NOOP")) != ""
+	commitNoopSet := strings.TrimSpace(os.Getenv("GRAPHDB_COMMIT_NOOP")) != ""
+	cfg.DeprecatedAsyncCommitNoopSet = legacyCommitNoopSet
+	switch {
+	case commitNoopSet:
+		if err := loadBoolEnv("GRAPHDB_COMMIT_NOOP", &cfg.CommitNoop); err != nil {
+			return Config{}, err
+		}
+	case legacyCommitNoopSet:
+		if err := loadBoolEnv("GRAPHDB_ASYNC_COMMIT_NOOP", &cfg.CommitNoop); err != nil {
+			return Config{}, err
+		}
+	}
+	cfg.AsyncCommitLifecycleCheck = getenv("GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK", cfg.AsyncCommitLifecycleCheck)
+	if err := loadDurationEnv("GRAPHDB_ASYNC_COMMIT_MAX_DELAY", &cfg.AsyncCommitMaxDelay); err != nil {
+		return Config{}, err
+	}
+	if err := loadIntEnv("GRAPHDB_ASYNC_COMMIT_MAX_REQUESTS", &cfg.AsyncCommitMaxRequests); err != nil {
+		return Config{}, err
+	}
+	if err := loadIntEnv("GRAPHDB_ASYNC_COMMIT_MAX_MUTATIONS", &cfg.AsyncCommitMaxMutations); err != nil {
+		return Config{}, err
+	}
+	if err := loadBytesEnv("GRAPHDB_ASYNC_COMMIT_MAX_BYTES", &cfg.AsyncCommitMaxBytes); err != nil {
+		return Config{}, err
+	}
+	if err := loadBytesEnv("GRAPHDB_ASYNC_COMMIT_TOTAL_MAX_BYTES", &cfg.AsyncCommitTotalMaxBytes); err != nil {
+		return Config{}, err
+	}
+	if err := loadIntEnv("GRAPHDB_ASYNC_COMMIT_MAX_RETRIES", &cfg.AsyncCommitMaxRetries); err != nil {
+		return Config{}, err
+	}
+	if err := loadDurationEnv("GRAPHDB_ASYNC_COMMIT_RETRY_DELAY", &cfg.AsyncCommitRetryDelay); err != nil {
+		return Config{}, err
+	}
+	if err := loadDurationEnv("GRAPHDB_ASYNC_COMMIT_FLUSH_TIMEOUT", &cfg.AsyncCommitFlushTimeout); err != nil {
+		return Config{}, err
+	}
+	if err := loadBoolEnv("GRAPHDB_ASYNC_COMMIT_MERGE_ON_COMMIT", &cfg.AsyncCommitMergeOnCommit); err != nil {
+		return Config{}, err
+	}
+	if err := loadBoolEnv("GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES", &cfg.AsyncCommitValidateRefs); err != nil {
+		return Config{}, err
+	}
 	if err := loadDurationEnv("GRAPHDB_WRITE_OBJECT_LATENCY_THRESHOLD", &cfg.WriteObjectLatencyThreshold); err != nil {
 		return Config{}, err
 	}
@@ -311,6 +384,9 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if err := loadIntEnv("GRAPHDB_WRITE_MAX_EDGES_PER_TENANT", &cfg.WriteMaxEdgesPerTenant); err != nil {
+		return Config{}, err
+	}
+	if err := loadIntEnv("GRAPHDB_WRITE_CACHE_MAX_TENANTS", &cfg.WriteCacheMaxTenants); err != nil {
 		return Config{}, err
 	}
 	if err := loadBytesEnv("GRAPHDB_WRITE_CACHE_MAX_BYTES", &cfg.WriteCacheMaxBytes); err != nil {
@@ -417,6 +493,9 @@ func Load() (Config, error) {
 	if err := loadBoolEnv("GRAPHDB_INDEX_ENTITY_RECORDS", &cfg.IndexEntityRecords); err != nil {
 		return Config{}, err
 	}
+	if err := loadIntEnv("GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY", &cfg.SnapshotLoadConcurrency); err != nil {
+		return Config{}, err
+	}
 	if err := loadBytesEnv("GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES", &cfg.EntityPagePackMaxBytes); err != nil {
 		return Config{}, err
 	}
@@ -448,6 +527,14 @@ func Load() (Config, error) {
 	case "all", "writer", "reader":
 	default:
 		return Config{}, fmt.Errorf("unsupported GRAPHDB_MODE %q", cfg.Mode)
+	}
+	switch cfg.AsyncCommitLifecycleCheck {
+	case "intake", "cached", "flush":
+	default:
+		return Config{}, fmt.Errorf(
+			"unsupported GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK %q: expected intake, cached, or flush",
+			cfg.AsyncCommitLifecycleCheck,
+		)
 	}
 	if err := cfg.validateObjectStore(); err != nil {
 		return Config{}, err

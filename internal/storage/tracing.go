@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"net/url"
 	"strings"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
@@ -38,6 +39,7 @@ func commitOptionTraceAttrs(opts CommitOptions) []attribute.KeyValue {
 	attrs := []attribute.KeyValue{
 		attribute.Bool("graphdb.commit.expected_version_present", opts.ExpectedVersion != nil),
 		attribute.Bool("graphdb.commit.idempotency_key_present", opts.IdempotencyKey != ""),
+		attribute.Bool("graphdb.commit.idempotency_mutations_overridden", opts.IdempotencyMutations != nil),
 		attribute.Bool("graphdb.commit.write_backpressure_checked", opts.WriteBackpressureChecked),
 	}
 	if opts.ExpectedVersion != nil {
@@ -52,6 +54,7 @@ func mutationTraceAttrs(mutations graph.Mutations) []attribute.KeyValue {
 		len(mutations.UpsertRelationTypes) +
 		len(mutations.DeleteRelationTypes) +
 		len(mutations.UpsertEntities) +
+		len(mutations.ConditionalEntities) +
 		len(mutations.DeleteEntities) +
 		len(mutations.DeleteEntityRequests) +
 		len(mutations.MarkSourceStale) +
@@ -67,6 +70,7 @@ func mutationTraceAttrs(mutations graph.Mutations) []attribute.KeyValue {
 		attribute.Int("graphdb.mutations.upsert_relation_types", len(mutations.UpsertRelationTypes)),
 		attribute.Int("graphdb.mutations.delete_relation_types", len(mutations.DeleteRelationTypes)),
 		attribute.Int("graphdb.mutations.upsert_entities", len(mutations.UpsertEntities)),
+		attribute.Int("graphdb.mutations.conditional_entities", len(mutations.ConditionalEntities)),
 		attribute.Int("graphdb.mutations.delete_entities", len(mutations.DeleteEntities)),
 		attribute.Int("graphdb.mutations.delete_entity_requests", len(mutations.DeleteEntityRequests)),
 		attribute.Int("graphdb.mutations.mark_source_stale", len(mutations.MarkSourceStale)),
@@ -110,8 +114,10 @@ func objectKeyKind(key string) string {
 	switch {
 	case key == "":
 		return "unknown"
-	case strings.Contains(key, "/manifests/"):
-		return "manifest"
+	case strings.Contains(key, "/ingest/") && strings.Contains(key, "/idempotency/"):
+		return "ingest_idempotency"
+	case strings.Contains(key, "/idempotency/"):
+		return "idempotency"
 	case strings.Contains(key, "/commits/segments/"):
 		return "commit_segment"
 	case strings.Contains(key, "/commits/"):
@@ -124,17 +130,58 @@ func objectKeyKind(key string) string {
 		return "snapshot_edge_shard"
 	case strings.Contains(key, "/snapshots/"):
 		return "snapshot"
-	case strings.Contains(key, "/idempotency/"):
-		return "idempotency"
+	case strings.Contains(key, "/backups/"):
+		return "backup"
+	case strings.HasSuffix(key, "/manifest.parquet"):
+		return "manifest"
+	case strings.HasSuffix(key, "/tenants/_registry.parquet"):
+		return "tenant_registry"
+	case strings.Contains(key, "/control/tenant-purges/"):
+		return "tenant_purge"
+	case strings.HasSuffix(key, "/control/writer-lease.parquet"):
+		return "writer_lease"
+	case strings.Contains(key, "/control/readers/"):
+		return "reader_heartbeat"
+	case strings.HasSuffix(key, "/metadata.parquet"):
+		return "tenant_metadata"
+	case strings.Contains(key, "/ingest/") && strings.Contains(key, "/deadletters/"):
+		return "deadletter"
+	case strings.Contains(key, "/ingest/") && strings.Contains(key, "/collectors/"):
+		return "collector_status"
+	case strings.Contains(key, "/ingest/") && strings.Contains(key, "/batches/"):
+		return "ingest_batch"
 	case strings.Contains(key, "/indexes/"):
 		return "index"
 	case strings.Contains(key, "/tasks/"):
 		return "task"
-	case strings.Contains(key, "/reader-heartbeats/"):
-		return "reader_heartbeat"
+	case strings.Contains(key, "/queries/"):
+		return "saved_query"
 	case strings.Contains(key, "/config/"):
 		return "config"
 	default:
 		return "other"
 	}
+}
+
+func objectKeyTenant(key string) string {
+	parts := strings.Split(strings.Trim(key, "/"), "/")
+	for i := len(parts) - 2; i >= 0; i-- {
+		if parts[i] != "tenants" {
+			continue
+		}
+		tenantID, err := url.PathUnescape(parts[i+1])
+		if err == nil && ValidateTenantID(tenantID) == nil {
+			return tenantID
+		}
+	}
+	for i := len(parts) - 2; i >= 0; i-- {
+		if parts[i] != "tenant-purges" {
+			continue
+		}
+		tenantID, err := url.PathUnescape(strings.TrimSuffix(parts[i+1], ".parquet"))
+		if err == nil && ValidateTenantID(tenantID) == nil {
+			return tenantID
+		}
+	}
+	return ""
 }

@@ -141,6 +141,29 @@ curl -sS -X POST "$WRITER/v1/control/repair" \
 
 Use audit after repair to verify the remaining issue count.
 
+Check every tenant for manifests that reference missing commit or commit-segment
+objects, and for edges that reference a missing relation type:
+
+```sh
+go run ./cmd/graphdb repair-commit-references
+```
+
+The command is scan-only by default and reports missing objects, graph
+consistency issues, the current version, and the planned repair version. If the
+objects cannot be restored from backup, or invalid edges with a missing
+relation type must be removed, explicitly allow data loss:
+
+```sh
+go run ./cmd/graphdb repair-commit-references --apply --allow-data-loss
+```
+
+Apply mode rebuilds the manifest. For `missing_relation_type`, it removes the
+invalid edges and publishes a new repair snapshot while preserving readable
+entities and other commit data. It then uses the existing repair flow to
+compact, rebuild indexes, and verify integrity. Changes contained only in a
+missing commit and removed invalid edges cannot be recovered, so
+`--allow-data-loss` is mandatory.
+
 ## Recovery And Commit Cleanup
 
 Recover unpublished commits:
@@ -244,6 +267,8 @@ go run ./cmd/graphdb compact demo
 go run ./cmd/graphdb gc demo 604800 604800
 go run ./cmd/graphdb repair demo --apply
 go run ./cmd/graphdb integrity-audit demo
+go run ./cmd/graphdb repair-commit-references
+go run ./cmd/graphdb repair-commit-references --apply --allow-data-loss
 go run ./cmd/graphdb create-index demo host hostname host_hostname
 go run ./cmd/graphdb rebuild-indexes demo
 go run ./cmd/graphdb backup-tenant demo

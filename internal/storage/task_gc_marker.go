@@ -178,7 +178,7 @@ func (s *TenantStore) abandonGCRunningMarker(ctx context.Context, task Task) {
 func (s *TenantStore) getGCRunningMarker(ctx context.Context, tenantID string) (Task, ObjectMeta, error) {
 	key := s.gcRunningTaskKey(tenantID)
 	s.clearWriterObjectKey(key)
-	data, meta, err := s.Objects.GetWithMeta(ctx, key)
+	data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if err != nil {
 		return Task{}, meta, err
 	}

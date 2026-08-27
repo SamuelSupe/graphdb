@@ -416,7 +416,7 @@ func (s *TenantStore) getIndexRebuildRunningMarker(ctx context.Context, tenantID
 	}
 	key := s.indexRebuildRunningTaskKey(tenantID)
 	s.clearWriterObjectKey(key)
-	data, err := s.Objects.Get(ctx, key)
+	data, err := s.Objects.Get(withExpectedObjectNotFound(ctx), key)
 	if err != nil {
 		return IndexTask{}, err
 	}

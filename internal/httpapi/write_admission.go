@@ -29,11 +29,15 @@ func NewWriteAdmission(maxGlobal int, maxPerTenant int, queueTimeout time.Durati
 }
 
 func (a *WriteAdmission) Acquire(ctx context.Context, tenantID string) (func(), time.Duration, error) {
+	return a.AcquireWithQueueTimeout(ctx, tenantID, a.QueueTimeout())
+}
+
+func (a *WriteAdmission) AcquireWithQueueTimeout(ctx context.Context, tenantID string, queueTimeout time.Duration) (func(), time.Duration, error) {
 	start := time.Now()
 	if a == nil {
 		return func() {}, 0, nil
 	}
-	ctx, cancel := a.withQueueTimeout(ctx)
+	ctx, cancel := withWriteQueueTimeout(ctx, queueTimeout)
 	tenant := a.retainTenant(tenantID)
 	if err := acquireWriteSlot(ctx, writeTenantSlot(tenant)); err != nil {
 		a.releaseTenant(tenantID, tenant)
@@ -54,11 +58,18 @@ func (a *WriteAdmission) Acquire(ctx context.Context, tenantID string) (func(), 
 	}, time.Since(start), nil
 }
 
-func (a *WriteAdmission) withQueueTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
-	if a.queueTimeout <= 0 {
+func (a *WriteAdmission) QueueTimeout() time.Duration {
+	if a == nil {
+		return 0
+	}
+	return a.queueTimeout
+}
+
+func withWriteQueueTimeout(ctx context.Context, queueTimeout time.Duration) (context.Context, context.CancelFunc) {
+	if queueTimeout <= 0 {
 		return ctx, func() {}
 	}
-	return context.WithTimeout(ctx, a.queueTimeout)
+	return context.WithTimeout(ctx, queueTimeout)
 }
 
 func (a *WriteAdmission) retainTenant(tenantID string) *writeTenantAdmission {

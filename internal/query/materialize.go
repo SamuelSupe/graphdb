@@ -61,7 +61,11 @@ func materializeEntities(g *graph.Graph, ids []string, request Request, budget *
 }
 
 func lazyExecution(g *graph.Graph, budget *budget) bool {
-	return g != nil && len(g.Entities) == 0 && budget != nil && budget.entities != nil
+	return g != nil &&
+		len(g.Entities) == 0 &&
+		budget != nil &&
+		budget.entities != nil &&
+		len(budget.planner.EntityPages) > 0
 }
 
 func materializeFields(request Request) []string {

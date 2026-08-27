@@ -44,7 +44,7 @@ func (s *TenantStore) manifestRepairIssues(ctx context.Context, tenantID string,
 			}}
 		}
 	}
-	return nil
+	return s.manifestCommitReferenceRepairIssues(ctx, tenantID, manifest)
 }
 
 func (s *TenantStore) repairManifest(ctx context.Context, tenantID string) (Manifest, error) {
@@ -77,6 +77,9 @@ func (s *TenantStore) repairManifest(ctx context.Context, tenantID string) (Mani
 		return Manifest{}, err
 	}
 	loaded.Meta = meta
+	// A data-loss repair may intentionally roll the manifest version back.
+	// Remove the newer cached graph so the repaired version can replace it.
+	s.deleteWriteCache(tenantID)
 	s.setWriteCache(tenantID, loaded)
 	return loaded.Manifest, nil
 }

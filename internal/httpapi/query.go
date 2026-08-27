@@ -43,7 +43,7 @@ func (s *Server) query(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(ctx)
 	start := time.Now()
 	response, err := s.executeQuery(r, tenantID, request)
-	s.observeQuery(tenantID, request, response, err, time.Since(start))
+	s.observeQuery(r.Context(), tenantID, request, response, err, time.Since(start))
 	if err != nil {
 		writeQueryError(w, err)
 		return
@@ -67,7 +67,7 @@ func (s *Server) queryGQL(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(ctx)
 	start := time.Now()
 	response, err := s.executeQuery(r, tenantID, request)
-	s.observeQuery(tenantID, request, response, err, time.Since(start))
+	s.observeQuery(r.Context(), tenantID, request, response, err, time.Since(start))
 	if err != nil {
 		writeQueryError(w, err)
 		return
@@ -161,17 +161,17 @@ func (s *Server) executeQueryStream(w http.ResponseWriter, r *http.Request, tena
 	start := time.Now()
 	release, err := s.acquireQuery(r.Context(), tenantID)
 	if err != nil {
-		s.observeQuery(tenantID, request, query.Response{}, err, time.Since(start))
+		s.observeQuery(r.Context(), tenantID, request, query.Response{}, err, time.Since(start))
 		writeQueryError(w, err)
 		return
 	}
 	defer release()
 	if handled, streamErr := s.tryLazyQueryStreamAdmitted(w, r, tenantID, request); handled {
-		s.observeQuery(tenantID, request, query.Response{}, streamErr, time.Since(start))
+		s.observeQuery(r.Context(), tenantID, request, query.Response{}, streamErr, time.Since(start))
 		return
 	}
 	response, err := s.executeQueryAdmitted(r, tenantID, request)
-	s.observeQuery(tenantID, request, response, err, time.Since(start))
+	s.observeQuery(r.Context(), tenantID, request, response, err, time.Since(start))
 	if err != nil {
 		writeQueryError(w, err)
 		return
@@ -236,6 +236,7 @@ func (s *Server) tryLazyQueryStreamAdmitted(w http.ResponseWriter, r *http.Reque
 		writeQueryError(w, err)
 		return true, err
 	}
+	setEffectiveQueryFreshnessTraceAttributes(r.Context(), span, target)
 	options, version, ok := s.lazyQueryOptions(
 		r.Context(), tenantID, target.ManifestVersion,
 		query.RequiresReverseIndex(request),
@@ -351,7 +352,7 @@ func (s *Server) runQueryTemplate(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(ctx)
 	start := time.Now()
 	response, err := s.executeQuery(r, tenantID, saved.Request)
-	s.observeQuery(tenantID, saved.Request, response, err, time.Since(start))
+	s.observeQuery(r.Context(), tenantID, saved.Request, response, err, time.Since(start))
 	if err != nil {
 		writeQueryError(w, err)
 		return
@@ -399,29 +400,60 @@ func (s *Server) executeQueryAdmitted(r *http.Request, tenantID string, request 
 	if err != nil {
 		return query.Response{}, err
 	}
-	options, version, ok := s.lazyQueryOptions(
+	setEffectiveQueryFreshnessTraceAttributes(r.Context(), span, target)
+	lazy := s.selectLazyQueryOptions(
 		r.Context(), tenantID, target.ManifestVersion,
 		query.RequiresReverseIndex(request),
 	)
-	if ok && target.requiresVersion(version) && query.SupportsLazyRead(request, options.PlannerStats) {
+	if span != nil {
+		span.SetAttributes(
+			attribute.Bool("graphdb.query.lazy_catalog_available", lazy.available),
+			attribute.String("graphdb.query.lazy_catalog_source", lazy.source),
+			attribute.Int64("graphdb.query.lazy_catalog_version", lazy.version),
+			attribute.Int("graphdb.query.lazy_catalog_entity_pages", len(lazy.options.PlannerStats.EntityPages)),
+		)
+	}
+	lazySupported := lazy.available && target.requiresVersion(lazy.version) && query.SupportsLazyRead(request, lazy.options.PlannerStats)
+	if lazySupported {
 		if span != nil {
-			span.SetAttributes(attribute.String("graphdb.query.execution_path", "lazy_index"))
+			span.SetAttributes(
+				attribute.Bool("graphdb.query.lazy_eligible", true),
+				attribute.String("graphdb.query.execution_path", "lazy_index"),
+			)
 		}
 		g := graph.New()
-		g.Version = version
-		response, err = query.ExecuteContextWithOptions(r.Context(), g, request, options)
+		g.Version = lazy.version
+		response, err = query.ExecuteContextWithOptions(r.Context(), g, request, lazy.options)
 		if err == nil || !errors.Is(err, query.ErrIndexUnavailable) {
 			return response, err
 		}
 		if span != nil {
-			span.SetAttributes(attribute.Bool("graphdb.query.lazy_fallback", true))
+			span.SetAttributes(
+				attribute.Bool("graphdb.query.lazy_fallback", true),
+				attribute.String("graphdb.query.lazy_skip_reason", "index_unavailable"),
+			)
 		}
+	} else if span != nil {
+		reason := lazy.reason
+		switch {
+		case reason != "":
+		case !lazy.available:
+			reason = "catalog_unavailable"
+		case !target.requiresVersion(lazy.version):
+			reason = "catalog_version_behind"
+		default:
+			reason = "query_unsupported"
+		}
+		span.SetAttributes(
+			attribute.Bool("graphdb.query.lazy_eligible", false),
+			attribute.String("graphdb.query.lazy_skip_reason", reason),
+		)
 	}
 	if span != nil {
 		span.SetAttributes(attribute.String("graphdb.query.execution_path", "materialized_graph"))
 	}
 	err = s.withReadOnlyGraphForRead(r.Context(), tenantID, target, func(g *graph.Graph, manifest storage.Manifest) error {
-		options = s.queryOptions(
+		options := s.queryOptions(
 			r.Context(), tenantID, manifest.Version,
 			query.RequiresReverseIndex(request),
 		)
@@ -474,17 +506,57 @@ func (s *Server) lazyQueryOptions(
 	maxVersion int64,
 	includeReverse bool,
 ) (query.ExecuteOptions, int64, bool) {
+	selected := s.selectLazyQueryOptions(ctx, tenantID, maxVersion, includeReverse)
+	return selected.options, selected.version, selected.available
+}
+
+type lazyQuerySelection struct {
+	options   query.ExecuteOptions
+	version   int64
+	available bool
+	source    string
+	reason    string
+}
+
+func (s *Server) selectLazyQueryOptions(
+	ctx context.Context,
+	tenantID string,
+	maxVersion int64,
+	includeReverse bool,
+) lazyQuerySelection {
 	expectedVersion := maxVersion
 	if maxVersion == unconstrainedVersion {
 		expectedVersion = 0
 	}
 	catalog, err := s.currentQueryCatalog(ctx, tenantID, expectedVersion)
-	if err != nil || catalog.Version <= 0 || catalog.Version > maxVersion {
-		return query.ExecuteOptions{}, 0, false
+	if err == nil && catalog.Version > 0 && catalog.Version <= maxVersion && len(catalog.EntityPages) > 0 {
+		if maxVersion == unconstrainedVersion || catalog.Version == maxVersion {
+			return lazyQuerySelection{options: s.queryOptionsForCatalog(ctx, tenantID, catalog, includeReverse), version: catalog.Version, available: true, source: "index_catalog"}
+		}
 	}
-	return s.queryOptionsForCatalog(
-		ctx, tenantID, catalog, includeReverse,
-	), catalog.Version, true
+	if maxVersion != unconstrainedVersion {
+		snapshotCatalog, snapshotErr := s.Store.SnapshotIndexCatalogAtVersion(ctx, tenantID, maxVersion)
+		if snapshotErr == nil && len(snapshotCatalog.EntityPages) > 0 {
+			return lazyQuerySelection{options: s.queryOptionsForCatalog(ctx, tenantID, snapshotCatalog, includeReverse), version: snapshotCatalog.Version, available: true, source: "snapshot_catalog"}
+		}
+	}
+	selection := lazyQuerySelection{source: "index_catalog"}
+	switch {
+	case err != nil:
+		selection.reason = "catalog_unavailable"
+	case catalog.Version <= 0:
+		selection.reason = "catalog_unavailable"
+	case catalog.Version > maxVersion:
+		selection.reason = "catalog_ahead"
+	case len(catalog.EntityPages) == 0:
+		selection.reason = "entity_pages_empty"
+	default:
+		selection.options = s.queryOptionsForCatalog(ctx, tenantID, catalog, includeReverse)
+		selection.version = catalog.Version
+		selection.available = true
+		selection.reason = "catalog_version_behind"
+	}
+	return selection
 }
 
 func (s *Server) queryOptionsForCatalog(
@@ -546,7 +618,7 @@ func queryErrorResponse(err error) (int, ErrorResponse) {
 	return status, errorResponseFor(status, err, "", nil)
 }
 
-func (s *Server) observeQuery(tenantID string, request query.Request, response query.Response, err error, duration time.Duration) {
+func (s *Server) observeQuery(ctx context.Context, tenantID string, request query.Request, response query.Response, err error, duration time.Duration) {
 	status := "ok"
 	if err != nil {
 		status = "error"
@@ -580,8 +652,8 @@ func (s *Server) observeQuery(tenantID string, request query.Request, response q
 		s.recordReaderVisible(tenantID, response.Version)
 	}
 	if slow {
-		s.obs().Logger.Info("slow_query", fields)
+		s.obs().Logger.InfoContext(ctx, "slow_query", fields)
 		return
 	}
-	s.obs().Logger.Info("query_completed", fields)
+	s.obs().Logger.InfoContext(ctx, "query_completed", fields)
 }

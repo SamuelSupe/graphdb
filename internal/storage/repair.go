@@ -2,13 +2,17 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
+
+	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
 
 type RepairOptions struct {
-	Apply    bool               `json:"apply,omitempty"`
-	Progress RepairProgressFunc `json:"-"`
+	Apply         bool               `json:"apply,omitempty"`
+	AllowDataLoss bool               `json:"allow_data_loss,omitempty"`
+	Progress      RepairProgressFunc `json:"-"`
 }
 
 type RepairReport struct {
@@ -80,6 +84,9 @@ func (s *TenantStore) RepairTenant(ctx context.Context, tenantID string, options
 	working := report
 	structuralRepair := false
 	if reportNeedsManifestRebuild(working) {
+		if reportNeedsMissingCommitRepair(working) && !options.AllowDataLoss {
+			return report, fmt.Errorf("repairing missing manifest commit references requires allow_data_loss=true")
+		}
 		if err := runRepairAction(ctx, options, &report, "rebuild_manifest", func() (string, error) {
 			manifest, err := s.repairManifest(ctx, tenantID)
 			return fmt.Sprintf("manifest version %d rebuilt", manifest.Version), err
@@ -100,6 +107,18 @@ func (s *TenantStore) RepairTenant(ctx context.Context, tenantID string, options
 		if err := runRepairAction(ctx, options, &report, "rebuild_tenant_registry", func() (string, error) {
 			count, err := s.repairTenantRegistry(ctx, tenantID, working.Issues)
 			return fmt.Sprintf("tenant registry rebuilt with %d tenants", count), err
+		}); err != nil {
+			return report, err
+		}
+		structuralRepair = true
+	}
+	if reportNeedsMissingRelationTypeRepair(working) {
+		if !options.AllowDataLoss {
+			return report, fmt.Errorf("removing edges with missing relation types requires allow_data_loss=true")
+		}
+		if err := runRepairAction(ctx, options, &report, "drop_missing_relation_type_edges", func() (string, error) {
+			manifest, removed, err := s.repairMissingRelationTypeEdges(ctx, tenantID)
+			return fmt.Sprintf("removed %d invalid edges and published repair snapshot version %d", removed, manifest.Version), err
 		}); err != nil {
 			return report, err
 		}
@@ -170,7 +189,7 @@ func (s *TenantStore) inspectTenantRepair(ctx context.Context, tenantID string) 
 	}
 	report.Issues = append(report.Issues, s.layoutIssues(ctx, tenantID)...)
 	report.Issues = append(report.Issues, s.tenantLifecycleIssues(ctx, tenantID)...)
-	manifest, _, err := s.getManifest(ctx, tenantID)
+	manifest, manifestMeta, err := s.getManifest(ctx, tenantID)
 	if err != nil {
 		report.Issues = append(report.Issues, s.manifestRepairIssues(ctx, tenantID, Manifest{}, err)...)
 		sortRepairIssues(report.Issues)
@@ -182,6 +201,17 @@ func (s *TenantStore) inspectTenantRepair(ctx context.Context, tenantID string) 
 	report.Issues = append(report.Issues, s.manifestRepairIssues(ctx, tenantID, manifest, nil)...)
 	loaded, err := s.loadWithMeta(ctx, tenantID)
 	if err != nil {
+		var missingRelationType *graph.MissingRelationTypeError
+		if errors.As(err, &missingRelationType) {
+			_, dropped, repairErr := s.loadManifestGraphDroppingMissingRelationTypeEdges(ctx, tenantID, manifest, manifestMeta)
+			if repairErr == nil && len(dropped) > 0 {
+				report.Issues = append(report.Issues, missingRelationTypeRepairIssues(dropped)...)
+				sortRepairIssues(report.Issues)
+				report.Status = statusForIssues(report.Issues)
+				report.Plan = repairPlan(report)
+				return report, nil
+			}
+		}
 		report.Issues = append(report.Issues, RepairIssue{
 			Code:         "graph_load_failed",
 			Severity:     "error",
