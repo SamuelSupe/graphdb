@@ -14,6 +14,7 @@ import (
 func (s *TenantStore) CommitWithReport(ctx context.Context, tenantID string, mutations graph.Mutations, opts CommitOptions) (result CommitResult, err error) {
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.commit", append([]attribute.KeyValue{
 		tenantTraceAttr(tenantID),
+		attribute.Bool("graphdb.commit.ingest_barrier_enabled", s.IngestBarrier != nil),
 	}, append(commitOptionTraceAttrs(opts), mutationTraceAttrs(mutations)...)...)...)
 	defer func() {
 		span.SetAttributes(
@@ -29,7 +30,10 @@ func (s *TenantStore) CommitWithReport(ctx context.Context, tenantID string, mut
 		return CommitResult{}, err
 	}
 	if s.IngestBarrier != nil {
-		if err := s.IngestBarrier(ctx, tenantID); err != nil {
+		barrierCtx, barrierSpan := startStorageSpan(ctx, "graphdb.storage.commit.ingest_barrier", tenantTraceAttr(tenantID))
+		err = s.IngestBarrier(barrierCtx, tenantID)
+		endStorageSpan(barrierSpan, err)
+		if err != nil {
 			return CommitResult{}, err
 		}
 	}

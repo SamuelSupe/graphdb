@@ -2,11 +2,130 @@ package storage
 
 import (
 	"context"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
+
+const ingestBarrierMaxTraceLinks = 8
+
+func (s *IngestService) recordIngestFlushSpan(items []*ingestPending, span trace.Span, phase string) {
+	if !span.IsRecording() {
+		return
+	}
+	s.mu.Lock()
+	for _, item := range items {
+		item.lastFlushSpan = span.SpanContext()
+		item.lastFlushPhase = phase
+	}
+	s.mu.Unlock()
+}
+
+// Keep barrier diagnostics bounded even when thousands of requests are pending.
+// Only the latest recorded flush context is retained, never the span itself.
+func (s *IngestService) ingestBarrierProgress(items []*ingestPending, waiting *ingestPending) ([]attribute.KeyValue, []trace.Link) {
+	links := make([]trace.Link, 0, ingestBarrierMaxTraceLinks)
+	addLink := func(item *ingestPending) {
+		if item == nil || !item.lastFlushSpan.IsValid() || len(links) >= ingestBarrierMaxTraceLinks {
+			return
+		}
+		for _, link := range links {
+			if link.SpanContext.TraceID() == item.lastFlushSpan.TraceID() && link.SpanContext.SpanID() == item.lastFlushSpan.SpanID() {
+				return
+			}
+		}
+		links = append(links, trace.Link{
+			SpanContext: item.lastFlushSpan,
+			Attributes:  []attribute.KeyValue{attribute.String("graphdb.ingest.flush.phase", item.lastFlushPhase)},
+		})
+	}
+	var completed, remaining, pendingErrors int
+	var remainingBytes int64
+	var oldest time.Time
+	var sampleErr, waitingErr error
+	var sampleErrorLSN uint64
+	var waitingState, waitingPhase string
+	var waitingFlush trace.SpanContext
+	states := make(map[string]int, 4)
+	s.mu.RLock()
+	if waiting != nil {
+		waitingState, waitingErr = waiting.state, waiting.err
+		waitingFlush, waitingPhase = waiting.lastFlushSpan, waiting.lastFlushPhase
+		addLink(waiting)
+	}
+	for _, item := range items {
+		addLink(item)
+		select {
+		case <-item.done:
+			completed++
+			continue
+		default:
+		}
+		remaining++
+		remainingBytes += item.bytes
+		states[item.state]++
+		if oldest.IsZero() || item.envelope.AcceptedAt.Before(oldest) {
+			oldest = item.envelope.AcceptedAt
+		}
+		if item.err != nil {
+			pendingErrors++
+			if sampleErr == nil || item.acceptedLSN < sampleErrorLSN {
+				sampleErr, sampleErrorLSN = item.err, item.acceptedLSN
+			}
+		}
+	}
+	s.mu.RUnlock()
+	var oldestMS int64
+	if !oldest.IsZero() {
+		oldestMS = max(0, time.Since(oldest).Milliseconds())
+	}
+	attrs := []attribute.KeyValue{
+		attribute.Int("graphdb.ingest.barrier.completed", completed),
+		attribute.Int("graphdb.ingest.barrier.remaining", remaining),
+		attribute.Int64("graphdb.ingest.barrier.remaining_bytes", remainingBytes),
+		attribute.Int64("graphdb.ingest.barrier.oldest_pending_ms", oldestMS),
+		attribute.Int("graphdb.ingest.barrier.accepted", states[IngestStateAccepted]),
+		attribute.Int("graphdb.ingest.barrier.prepared", states[IngestStatePrepared]),
+		attribute.Int("graphdb.ingest.barrier.published", states[IngestStatePublished]),
+		attribute.Int("graphdb.ingest.barrier.retrying", states[IngestStateRetrying]),
+		attribute.Int("graphdb.ingest.barrier.pending_errors", pendingErrors),
+		attribute.Int("graphdb.ingest.barrier.flush_links", len(links)),
+	}
+	if sampleErr != nil {
+		attrs = append(attrs,
+			attribute.Int64("graphdb.ingest.barrier.sample_error_lsn", int64(sampleErrorLSN)),
+			attribute.String("graphdb.ingest.barrier.sample_error", ingestBarrierErrorText(sampleErr)),
+		)
+	}
+	if waiting != nil {
+		attrs = append(attrs,
+			attribute.Int64("graphdb.ingest.barrier.waiting_lsn", int64(waiting.acceptedLSN)),
+			attribute.String("graphdb.ingest.barrier.waiting_state", waitingState),
+			attribute.String("graphdb.ingest.barrier.waiting_error", ingestBarrierErrorText(waitingErr)),
+			attribute.String("graphdb.ingest.barrier.waiting_flush_phase", waitingPhase),
+		)
+		if waitingFlush.IsValid() {
+			attrs = append(attrs,
+				attribute.String("graphdb.ingest.barrier.waiting_flush_trace_id", waitingFlush.TraceID().String()),
+				attribute.String("graphdb.ingest.barrier.waiting_flush_span_id", waitingFlush.SpanID().String()),
+			)
+		}
+	}
+	return attrs, links
+}
+
+func ingestBarrierErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	message := err.Error()
+	if len(message) > 1024 {
+		return message[:1024] + "..."
+	}
+	return message
+}
 
 type walTraceContext struct {
 	TraceID    string `json:"trace_id,omitempty"`

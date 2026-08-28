@@ -189,6 +189,7 @@ func (s *IngestService) flushMetadataGroup(
 	deadlineOvershoot time.Duration,
 ) []*ingestPending {
 	ctx, span := startIngestMetadataFlushSpan(s.runCtx, tenantID, items)
+	s.recordIngestFlushSpan(items, span, "metadata")
 	started := time.Now()
 	var flushErr error
 	var publishStats ingestMetadataPublishStats

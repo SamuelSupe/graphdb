@@ -15,6 +15,7 @@ import (
 
 	fastjson "github.com/goccy/go-json"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var (
@@ -238,6 +239,8 @@ type ingestPending struct {
 	err             error
 	finishedAt      time.Time
 	metadataRecord  *IngestBatchRecord
+	lastFlushSpan   trace.SpanContext
+	lastFlushPhase  string
 	done            chan struct{}
 	completedOnce   sync.Once
 }
@@ -712,36 +715,114 @@ func (s *IngestService) ObserveMetrics() {
 	s.observeQueueLocked()
 }
 
-func (s *IngestService) FlushTenant(ctx context.Context, tenantID string) error {
+func (s *IngestService) FlushTenant(ctx context.Context, tenantID string) (err error) {
+	ctx, span := startStorageSpan(ctx, "graphdb.storage.ingest.flush_tenant",
+		tenantTraceAttr(tenantID),
+		attribute.Int("graphdb.ingest.barrier.flush_workers", s.config.FlushWorkers),
+		attribute.Int64("graphdb.ingest.barrier.flush_timeout_ms", s.config.FlushTimeout.Milliseconds()),
+		attribute.Int64("graphdb.ingest.barrier.retry_interval_ms", s.config.RetryInterval.Milliseconds()),
+		attribute.String("graphdb.ingest.barrier.metadata_mode", s.config.Metadata.Mode),
+	)
+	if deadline, ok := ctx.Deadline(); ok {
+		span.SetAttributes(attribute.Int64("graphdb.ingest.barrier.deadline_remaining_ms", max(0, time.Until(deadline).Milliseconds())))
+	}
+	var pending []*ingestPending
+	var waiting *ingestPending
+	var waitSpan trace.Span
+	phase := "lock_queue"
+	defer func() {
+		if span.IsRecording() || (waitSpan != nil && waitSpan.IsRecording()) {
+			attrs, links := s.ingestBarrierProgress(pending, waiting)
+			span.SetAttributes(attrs...)
+			for _, link := range links {
+				span.AddLink(link)
+			}
+			if waitSpan != nil {
+				waitSpan.SetAttributes(attrs...)
+				for _, link := range links {
+					waitSpan.AddLink(link)
+				}
+			}
+		}
+		span.SetAttributes(
+			attribute.String("graphdb.ingest.barrier.phase", phase),
+			attribute.Bool("graphdb.ingest.barrier.timed_out", errors.Is(err, context.DeadlineExceeded)),
+			attribute.Bool("graphdb.ingest.barrier.canceled", errors.Is(err, context.Canceled)),
+		)
+		endStorageSpan(waitSpan, err)
+		endStorageSpan(span, err)
+	}()
+
+	_, lockSpan := startStorageSpan(ctx, "graphdb.storage.ingest.flush_tenant.lock_queue", tenantTraceAttr(tenantID))
 	s.mu.RLock()
+	endStorageSpan(lockSpan, nil)
 	if s.closed {
 		s.mu.RUnlock()
 		return ErrIngestWALClosed
 	}
-	pending := make([]*ingestPending, 0)
+	phase = "snapshot_pending"
+	_, snapshotSpan := startStorageSpan(ctx, "graphdb.storage.ingest.flush_tenant.snapshot_pending", tenantTraceAttr(tenantID))
+	activeRequests := len(s.active)
 	var throughLSN uint64
+	var pendingBytes int64
 	for _, item := range s.active {
 		if item.envelope.TenantID != tenantID {
 			continue
 		}
 		pending = append(pending, item)
 		throughLSN = max(throughLSN, item.acceptedLSN)
+		pendingBytes += item.bytes
 	}
 	s.mu.RUnlock()
+	attrs := []attribute.KeyValue{
+		attribute.Int("graphdb.ingest.barrier.active_requests_total", activeRequests),
+		attribute.Int("graphdb.ingest.barrier.pending_at_start", len(pending)),
+		attribute.Int64("graphdb.ingest.barrier.pending_bytes_at_start", pendingBytes),
+		attribute.Int64("graphdb.ingest.barrier.through_lsn", int64(throughLSN)),
+	}
+	span.SetAttributes(attrs...)
+	snapshotSpan.SetAttributes(attrs...)
+	endStorageSpan(snapshotSpan, nil)
 	if len(pending) == 0 {
+		phase = "empty"
 		return nil
 	}
+	phase = "force_flush"
+	_, forceSpan := startStorageSpan(ctx, "graphdb.storage.ingest.flush_tenant.force_flush",
+		tenantTraceAttr(tenantID),
+		attribute.Int64("graphdb.ingest.barrier.through_lsn", int64(throughLSN)),
+		attribute.Int("graphdb.ingest.barrier.force_queue_length", len(s.forceCh)),
+		attribute.Int("graphdb.ingest.barrier.force_queue_capacity", cap(s.forceCh)),
+	)
 	select {
 	case s.forceCh <- ingestForceRequest{tenantID: tenantID, throughLSN: throughLSN}:
 	case <-ctx.Done():
-		return ctx.Err()
+		err = ctx.Err()
 	case <-s.runCtx.Done():
-		return ErrIngestWALClosed
+		err = ErrIngestWALClosed
 	}
-	if err := s.forceMetadataThrough(ctx, tenantID, throughLSN); err != nil {
+	endStorageSpan(forceSpan, err)
+	if err != nil {
 		return err
 	}
+	phase = "force_metadata"
+	metadataCtx, metadataSpan := startStorageSpan(ctx, "graphdb.storage.ingest.flush_tenant.force_metadata",
+		tenantTraceAttr(tenantID),
+		attribute.Bool("graphdb.ingest.barrier.metadata_enabled", s.config.Metadata.Mode == IngestMetadataModeSegment),
+		attribute.Int64("graphdb.ingest.barrier.through_lsn", int64(throughLSN)),
+		attribute.Int("graphdb.ingest.barrier.force_queue_length", len(s.metadataForceCh)),
+		attribute.Int("graphdb.ingest.barrier.force_queue_capacity", cap(s.metadataForceCh)),
+	)
+	err = s.forceMetadataThrough(metadataCtx, tenantID, throughLSN)
+	endStorageSpan(metadataSpan, err)
+	if err != nil {
+		return err
+	}
+	phase = "wait_pending"
+	_, waitSpan = startStorageSpan(ctx, "graphdb.storage.ingest.flush_tenant.wait_pending", tenantTraceAttr(tenantID))
+	waitSpan.SetAttributes(attrs...)
 	for _, item := range pending {
+		waiting = item
 		select {
 		case <-item.done:
 		case <-ctx.Done():
@@ -750,6 +831,8 @@ func (s *IngestService) FlushTenant(ctx context.Context, tenantID string) error 
 			return ErrIngestWALClosed
 		}
 	}
+	waiting = nil
+	phase = "completed"
 	return nil
 }
 
@@ -1189,6 +1272,7 @@ func (s *IngestService) flushTenantGroup(items []*ingestPending) []*ingestPendin
 	firstLSN, lastLSN := ingestPendingLSNRange(items)
 	started := time.Now()
 	flushCtx, span := startIngestFlushSpan(s.runCtx, tenantID, items)
+	s.recordIngestFlushSpan(items, span, "data")
 	var (
 		stats    IngestBatchStats
 		flushErr error
