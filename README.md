@@ -5,38 +5,64 @@
 **A general-purpose current-state property graph for entities, relationships, and topology**
 
 [![Release workflow](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml/badge.svg)](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml)
-[![Release v1.2.0](https://img.shields.io/badge/release-v1.2.0-2563eb)](https://github.com/SamuelSupe/graphdb/releases/tag/v1.2.0)
+[![Release v1.2.4](https://img.shields.io/badge/release-v1.2.4-2563eb)](https://github.com/SamuelSupe/graphdb/releases/tag/v1.2.4)
 [![Go 1.25](https://img.shields.io/badge/go-1.25-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 
-[中文 README](README.zh-CN.md) · [v1.2.0 release](https://github.com/SamuelSupe/graphdb/releases/tag/v1.2.0) · [Latest releases](https://github.com/SamuelSupe/graphdb/releases)
+[中文 README](README.zh-CN.md) · [v1.2.4 release](https://github.com/SamuelSupe/graphdb/releases/tag/v1.2.4) · [Latest releases](https://github.com/SamuelSupe/graphdb/releases)
 
 </div>
 
-GGraphDB v1.2.0 is a Go-based, object-storage-backed property graph for
+GGraphDB v1.2.4 is a Go-based, object-storage-backed property graph for
 current-state entity and relationship data. Knowledge bases, asset graphs,
 service dependencies, data lineage, topology, impact analysis, and CMDB are
 application scenarios—not separate storage engines. The graph model remains
 generic: application-defined kinds, fields, relation types, edges, optional
 type metadata, and tenant isolation.
 
-For local writers, v1.2.0 makes the performance-first path the default:
+For local writers, v1.2.0 introduced the performance-first default path:
 one active writer per tenant, a process-wide segmented WAL with `sync`
 durability, and metadata segments. A durable ingest response is accepted only
 after WAL fsync. Shared object storage is the production persistence boundary;
 Parquet segments, manifests, snapshots, and indexes remain recoverable from it.
 
-> **Release status.** `v1.2.0` is the release identifier. A source checkout or
-> tag alone does not prove that the release gates passed. The authoritative
-> proof is the v1.2.0 GitHub Release assets together with their commit-bound
-> evidence; if the performance gate fails, no v1.2.0 Release archive is
-> produced.
+> **Release status.** `v1.2.4` is the current release identifier. A source
+> checkout or tag alone does not prove that the release gates passed. The
+> authoritative proof is the [v1.2.4 GitHub Release](https://github.com/SamuelSupe/graphdb/releases/tag/v1.2.4),
+> its [successful workflow](https://github.com/SamuelSupe/graphdb/actions/runs/33353939412),
+> and packaged commit-bound evidence for `c296adf6c62982c978718047613e00300cd4eb1e`.
 
-> **v1.2.0 operating contract.** The performance-first local WAL path is the
+> **v1.2.0 base operating contract.** The performance-first local WAL path is the
 > default: durable `202 Accepted` only follows WAL fsync, bounded pressure
 > returns `429` with `Retry-After`, and release assets are published only with
 > commit-bound verification evidence.
 
-## v1.2.0 at a glance
+## v1.2.4 query performance update
+
+- Large-bucket field-index lookups use a snapshot-level ordered cache, and a
+  stable streaming merge keeps result order deterministic without materializing
+  all matches.
+- Aggregate and Top-K paths no longer allocate a complete candidate-ID list
+  before selecting and merging results.
+- OrbStack Go 1.25.14 linux/arm64 process-internal relative evidence
+  (baseline→1.2.4): the original benchmark median is
+  `7.133→6.058 ms/op` with `304,849→35,800 B/op`; on 50,000-entity range
+  aggregate c64 wave, `43.765→31.192 ms`, throughput
+  `1,462→2,052 queries/s`, p95 `35.25→14.79 ms`, p99 `53.89→32.18 ms`, and
+  `34,614,535→13,642,518 B/wave`.
+- These are process-internal relative measurements, not an HTTP,
+  object-storage, or mixed read/write production SLO.
+
+## v1.2.3 read/write and query performance update
+
+| Area | Improvement |
+| --- | --- |
+| Commit tail and graph loading | Commit-tail replay is bounded and concurrent while preserving version order; when the head advances, compact retains the newer tail instead of conflicting with it. |
+| Reader memory and freshness | Arrow-backed entity-page strings are released promptly, and successful writes publish a write-through reader-cache update. |
+| Query allocations and bounds | Indexed range/aggregate paths use bounded top-K result collection; fuzzy matching avoids per-entity filters and string allocations. |
+| Fixed-environment evidence | Relative evidence, not a production SLO: storage tail-31 `-38.37%`, compact `-24.99%`, in-use heap `-43.75%`, and a 120s 8W/8R soak `PASS`; native query c64 range QPS `70.97→777.09` with p95 `1028.15→49.28 ms`, and fuzzy QPS `1251.31→2568.26` with p95 `48.955→12.305 ms`. |
+| Service-level boundary | HTTP, stream, saved-query, freshness, and mixed performance matrices remain `UNKNOWN`; the in-process and storage figures above do not claim those paths passed. |
+
+## v1.2.0 base at a glance
 
 | Area | Contract |
 | --- | --- |
@@ -241,13 +267,19 @@ service mesh.
 
 ## Release
 
-The current release is [GGraphDB v1.2.0](https://github.com/SamuelSupe/graphdb/releases/tag/v1.2.0), with [latest releases](https://github.com/SamuelSupe/graphdb/releases) kept as the public release index.
-Pushing a semantic-version tag triggers [GitHub Actions](.github/workflows/release.yml),
-but the release job depends on the verification, RustFS/WAL recovery, CAS
-soak, rollback, and fixed-host performance jobs. Before packaging it verifies
+The current release is [GGraphDB v1.2.4](https://github.com/SamuelSupe/graphdb/releases/tag/v1.2.4), with [latest releases](https://github.com/SamuelSupe/graphdb/releases) kept as the public release index.
+All CI release gates passed, including unit/vet/race, Python SDK, v1
+compatibility, and RustFS/CAS/load/restore integration. The 30-minute
+PostgreSQL CAS soak and rollback also passed; the packaged evidence is bound
+to commit `c296adf6c62982c978718047613e00300cd4eb1e`. See the [workflow run](https://github.com/SamuelSupe/graphdb/actions/runs/33353939412)
+and [v1.2.4 Release](https://github.com/SamuelSupe/graphdb/releases/tag/v1.2.4).
+
+The workflow on `main` retains the fixed-host local WAL performance gate for
+future tags. Before packaging it verifies
 `artifacts/wal-performance/gate.json` with five baseline and five candidate
 runs, threshold results, and commit binding. A failed performance gate means
-no v1.2.0 release archive is produced.
+no archive is produced. This is the v1.2.0 acceptance contract described below;
+it must not be presented as additional v1.2.3 evidence.
 
 The performance contract is intentionally explicit rather than a benchmark
 claim: an 8 CPU/8 GiB OrbStack host runs eight tenants and 16 collectors for

@@ -5,32 +5,55 @@
 **面向实体、关系与拓扑的通用当前态属性图数据库**
 
 [![Release workflow](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml/badge.svg)](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml)
-[![Release v1.2.0](https://img.shields.io/badge/release-v1.2.0-2563eb)](https://github.com/SamuelSupe/graphdb/releases/tag/v1.2.0)
+[![Release v1.2.4](https://img.shields.io/badge/release-v1.2.4-2563eb)](https://github.com/SamuelSupe/graphdb/releases/tag/v1.2.4)
 [![Go 1.25](https://img.shields.io/badge/go-1.25-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 
-[English README](README.md) · [v1.2.0 发行版](https://github.com/SamuelSupe/graphdb/releases/tag/v1.2.0) · [Latest releases](https://github.com/SamuelSupe/graphdb/releases)
+[English README](README.md) · [v1.2.4 发行版](https://github.com/SamuelSupe/graphdb/releases/tag/v1.2.4) · [Latest releases](https://github.com/SamuelSupe/graphdb/releases)
 
 </div>
 
-GGraphDB v1.2.0 是一个 Go 实现、以对象存储为持久化边界的通用当前态属性图，
+GGraphDB v1.2.4 是一个 Go 实现、以对象存储为持久化边界的通用当前态属性图，
 用于实体和关系数据。知识库、资产图、服务依赖、数据血缘、拓扑、影响分析和
 CMDB 都是应用场景，而不是不同的存储引擎。图模型保持通用：应用自定义的
 kind、字段、关系类型、边、可选类型元数据以及租户隔离。
 
-v1.2.0 将性能优先路径设为本地 writer 的默认值：每个租户一个活跃 writer，
+v1.2.0 引入了本地 writer 的性能优先默认路径：每个租户一个活跃 writer，
 进程级分段 WAL、`sync` 耐久性和 metadata segment。只有 WAL 完成 fsync 后，
 写入才会返回 durable ingest 响应。生产持久化建议使用共享对象存储；Parquet
 segment、manifest、snapshot 和 index 都可以从对象存储恢复。
 
-> **发行状态。** `v1.2.0` 是发行标识。源码工作区或 tag 本身不能证明发行门禁
-> 已通过。权威证据是 v1.2.0 GitHub Release 资产及其 commit-bound evidence；
-> 如果性能门禁失败，就不会产出 v1.2.0 Release 归档。
+> **发行状态。** `v1.2.4` 是当前发行标识。源码工作区或 tag 本身不能证明发行
+> 门禁已通过。权威证据是 [v1.2.4 GitHub Release](https://github.com/SamuelSupe/graphdb/releases/tag/v1.2.4)、
+> [成功的发布工作流](https://github.com/SamuelSupe/graphdb/actions/runs/33353939412)，以及
+> 与 commit `c296adf6c62982c978718047613e00300cd4eb1e` 绑定的发行证据。
 
-> **v1.2.0 运行合同。** 性能优先的本地 WAL 路径是默认模式：只有 WAL fsync
+> **v1.2.0 基础运行合同。** 性能优先的本地 WAL 路径是默认模式：只有 WAL fsync
 > 完成后才返回 durable `202 Accepted`；有界压力返回带 `Retry-After` 的
 > `429`；发行资产只有在通过 commit-bound 验证证据后才会发布。
 
-## v1.2.0 一览
+## v1.2.4 查询性能更新
+
+- 大 bucket 字段索引查询使用快照级有序缓存；稳定的流式归并保持结果顺序确定，
+  不需要先物化全部匹配项。
+- 聚合和 Top-K 路径不再为候选结果分配完整的候选 ID 列表，再进行选择和归并。
+- OrbStack Go 1.25.14 linux/arm64 进程内相对证据（基线→1.2.4）：原 benchmark
+  中位数 `7.133→6.058 ms/op`、分配 `304,849→35,800 B/op`；5 万实体
+  range aggregate c64 wave 为 `43.765→31.192 ms`，吞吐
+  `1,462→2,052 queries/s`，p95 `35.25→14.79 ms`，p99 `53.89→32.18 ms`，
+  `34,614,535→13,642,518 B/wave`。
+- 以上是进程内相对测量，不是 HTTP、对象存储或混合读写生产 SLO。
+
+## v1.2.3 读写与查询性能更新
+
+| 领域 | 改进 |
+| --- | --- |
+| Commit tail 与图加载 | commit-tail replay 支持有界并发并继续按版本顺序应用；head 前进时 compact 保留新 tail，避免与维护过程冲突。 |
+| Reader 内存与新鲜度 | entity page 的 Arrow 字符串及时释放；成功写入后通过 write-through reader cache 发布更新。 |
+| 查询分配与边界 | indexed range/aggregate 路径使用有界 top-K 收集结果；fuzzy 避免逐实体过滤器和字符串分配。 |
+| 固定环境证据 | 相对证据，不是生产 SLO：storage tail-31 `-38.37%`、compact `-24.99%`、in-use heap `-43.75%`，120s 8W/8R soak 为 `PASS`；native query c64 range QPS `70.97→777.09`、p95 `1028.15→49.28 ms`；fuzzy QPS `1251.31→2568.26`、p95 `48.955→12.305 ms`。 |
+| 服务级边界 | HTTP、stream、saved-query、freshness 和 mixed 性能矩阵仍为 `UNKNOWN`；以上进程内与存储数字不代表这些路径已通过。 |
+
+## v1.2.0 基础能力一览
 
 | 领域 | 合同 |
 | --- | --- |
@@ -222,11 +245,16 @@ named graph、blank node、RDF 多 `rdf:type`、typed/language literal、历史�
 
 ## 发行版
 
-当前发行版是 [GGraphDB v1.2.0](https://github.com/SamuelSupe/graphdb/releases/tag/v1.2.0)，[Latest releases](https://github.com/SamuelSupe/graphdb/releases) 是公开发行索引。
-推送语义化版本 tag 会触发 [GitHub Actions](.github/workflows/release.yml)，但
-release job 依赖验证、RustFS/WAL 恢复、CAS soak、回滚和固定主机性能 job。打包
-前会校验 `artifacts/wal-performance/gate.json`，其中必须有 5 次基线、5 次候选、
-阈值结果和 commit 绑定。性能门禁失败就不会产出 v1.2.0 发行归档。
+当前发行版是 [GGraphDB v1.2.4](https://github.com/SamuelSupe/graphdb/releases/tag/v1.2.4)，[Latest releases](https://github.com/SamuelSupe/graphdb/releases) 是公开发行索引。
+所有 CI 发行门禁均已通过，包括 unit/vet/race、Python SDK、v1 兼容以及
+RustFS/CAS/load/restore integration；30 分钟 PostgreSQL CAS soak 和回滚也已通过。
+发行证据绑定提交 `c296adf6c62982c978718047613e00300cd4eb1e`，见[工作流运行](https://github.com/SamuelSupe/graphdb/actions/runs/33353939412)
+和 [v1.2.4 Release](https://github.com/SamuelSupe/graphdb/releases/tag/v1.2.4)。
+
+`main` 上的工作流为未来 tag 保留固定主机本地 WAL 性能门禁。打包前会校验
+`artifacts/wal-performance/gate.json`，其中必须有 5 次基线、5 次候选、
+阈值结果和 commit 绑定。性能门禁失败就不会产出对应发行归档。
+这是下文记录的 v1.2.0 验收合同，不能把它表述成额外的 v1.2.3 证据。
 
 性能合同是明确的门禁，不是本文的 benchmark 结果：固定 8 CPU/8 GiB OrbStack
 主机运行 8 个租户、16 个采集器，v1.1.5 基线和 v1.2.0 候选各 5 次 30 分钟。
