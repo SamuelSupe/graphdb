@@ -38,6 +38,7 @@ type TenantMaintenanceReport struct {
 	CommitTail      int                    `json:"commit_tail"`
 	Compacted       bool                   `json:"compacted,omitempty"`
 	CompactReason   string                 `json:"compact_reason,omitempty"`
+	RecoveryCompact bool                   `json:"recovery_compact,omitempty"`
 	GCRun           bool                   `json:"gc_run,omitempty"`
 	IndexStatus     string                 `json:"index_status,omitempty"`
 	IndexTaskID     string                 `json:"index_task_id,omitempty"`
@@ -142,6 +143,21 @@ func (s *Server) maintainTenant(ctx context.Context, tenantID string, now time.T
 		config = storage.TenantConfigWithDefaults(config)
 	}
 	if s.IngestService != nil && s.IngestService.HasRecentTenantActivity(tenantID, now.Add(-ingestMaintenanceIdleWindow)) {
+		if reason, blocked := s.IngestService.CommitTailRecoveryReason(tenantID); blocked && boolValue(config.Maintenance.AutoCompact) {
+			decision := autoCompactDecision{
+				Compact:   true,
+				Reason:    "commit_tail_recovery",
+				Current:   int64(reason.Current),
+				Threshold: int64(reason.Threshold),
+			}
+			manifest = s.applyAutoCompactDecision(ctx, tenantID, manifest, decision, true, report, &tenantReport)
+			tenantReport.Manifest = manifest.Version
+			tenantReport.CommitTail = storage.ManifestCommitTailLength(manifest)
+			if !tenantReport.Compacted {
+				tenantReport.Skipped = "ingest_active_recovery_failed"
+			}
+			return tenantReport
+		}
 		tenantReport.Skipped = "ingest_active"
 		return tenantReport
 	}
@@ -162,17 +178,48 @@ func (s *Server) maybeAutoCompact(ctx context.Context, tenantID string, manifest
 	if !decision.Compact {
 		return manifest
 	}
-	next, err := s.Store.Compact(ctx, tenantID)
+	return s.applyAutoCompactDecision(ctx, tenantID, manifest, decision, false, report, tenantReport)
+}
+
+func (s *Server) applyAutoCompactDecision(
+	ctx context.Context,
+	tenantID string,
+	manifest storage.Manifest,
+	decision autoCompactDecision,
+	recovery bool,
+	report *MaintenanceReport,
+	tenantReport *TenantMaintenanceReport,
+) storage.Manifest {
+	var (
+		next storage.Manifest
+		err  error
+	)
+	if recovery {
+		next, err = s.Store.CompactForIngestRecovery(ctx, tenantID)
+	} else {
+		next, err = s.Store.Compact(ctx, tenantID)
+	}
+	action := "compact"
+	if recovery {
+		action = "compact_recovery"
+	}
 	if err != nil {
-		report.addError(tenantID, "compact", err)
-		s.auditError(ctx, "maintenance_compact_failed", tenantID, err, map[string]any{"reason": decision.Reason, "current": decision.Current, "threshold": decision.Threshold})
+		report.addError(tenantID, action, err)
+		s.auditError(ctx, "maintenance_compact_failed", tenantID, err, map[string]any{
+			"reason": decision.Reason, "current": decision.Current, "threshold": decision.Threshold,
+			"recovery_compact": recovery,
+		})
 		return manifest
 	}
 	s.invalidate(tenantID)
 	report.Compacted++
 	tenantReport.Compacted = true
 	tenantReport.CompactReason = decision.Reason
-	s.auditInfo(ctx, "maintenance_compact_applied", tenantID, map[string]any{"version": next.Version, "reason": decision.Reason, "current": decision.Current, "threshold": decision.Threshold})
+	tenantReport.RecoveryCompact = recovery
+	s.auditInfo(ctx, "maintenance_compact_applied", tenantID, map[string]any{
+		"version": next.Version, "reason": decision.Reason, "current": decision.Current,
+		"threshold": decision.Threshold, "recovery_compact": recovery,
+	})
 	return next
 }
 

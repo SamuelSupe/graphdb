@@ -268,10 +268,22 @@ func (s *TenantStore) Commit(ctx context.Context, tenantID string, mutations gra
 }
 
 func (s *TenantStore) Compact(ctx context.Context, tenantID string) (Manifest, error) {
+	return s.compact(ctx, tenantID, false)
+}
+
+// CompactForIngestRecovery compacts only the currently published graph. It
+// deliberately excludes active WAL requests, which remain pending and retry
+// against the compacted manifest. Callers must first verify that those requests
+// are blocked specifically by commit-tail backpressure.
+func (s *TenantStore) CompactForIngestRecovery(ctx context.Context, tenantID string) (Manifest, error) {
+	return s.compact(ctx, tenantID, true)
+}
+
+func (s *TenantStore) compact(ctx context.Context, tenantID string, skipIngestBarrier bool) (Manifest, error) {
 	if err := ValidateTenantID(tenantID); err != nil {
 		return Manifest{}, err
 	}
-	if s.IngestBarrier != nil {
+	if s.IngestBarrier != nil && !skipIngestBarrier {
 		if err := s.IngestBarrier(ctx, tenantID); err != nil {
 			return Manifest{}, err
 		}

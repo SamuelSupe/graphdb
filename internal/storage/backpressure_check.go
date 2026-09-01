@@ -63,7 +63,7 @@ func (s *TenantStore) checkWriteBackpressure(ctx context.Context, tenantID strin
 	}
 	if config.MaxCommitTail > 0 && tailLength > config.MaxCommitTail {
 		reasons = append(reasons, BackpressureReason{
-			Code:      "commit_tail_too_long",
+			Code:      backpressureReasonCommitTailTooLong,
 			Current:   float64(tailLength),
 			Threshold: float64(config.MaxCommitTail),
 			Message:   "compact required",

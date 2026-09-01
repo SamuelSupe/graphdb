@@ -709,6 +709,22 @@ func (s *IngestService) HasRecentTenantActivity(tenantID string, cutoff time.Tim
 	return s.tenantLastActive[tenantID].After(cutoff)
 }
 
+// CommitTailRecoveryReason reports whether a tenant has active WAL work that
+// cannot publish until the currently published commit tail is compacted.
+func (s *IngestService) CommitTailRecoveryReason(tenantID string) (BackpressureReason, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, pending := range s.active {
+		if pending.envelope.TenantID != tenantID || pending.state != IngestStateRetrying {
+			continue
+		}
+		if reason, ok := findBackpressureReason(pending.err, backpressureReasonCommitTailTooLong); ok {
+			return reason, true
+		}
+	}
+	return BackpressureReason{}, false
+}
+
 func (s *IngestService) ObserveMetrics() {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

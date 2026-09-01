@@ -108,6 +108,40 @@ func TestTenantStoreCommitLoadAndCompact(t *testing.T) {
 	}
 }
 
+func TestCompactForIngestRecoverySkipsIngestBarrier(t *testing.T) {
+	ctx := context.Background()
+	store := NewTenantStore(NewMemoryStore(), "test")
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
+	}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	barrierErr := errors.New("pending WAL cannot flush")
+	barrierCalls := 0
+	store.IngestBarrier = func(context.Context, string) error {
+		barrierCalls++
+		return barrierErr
+	}
+	if _, err := store.Compact(ctx, "tenant-a"); !errors.Is(err, barrierErr) {
+		t.Fatalf("regular compact error = %v, want barrier error", err)
+	}
+	if barrierCalls != 1 {
+		t.Fatalf("regular compact barrier calls = %d, want 1", barrierCalls)
+	}
+
+	manifest, err := store.CompactForIngestRecovery(ctx, "tenant-a")
+	if err != nil {
+		t.Fatalf("recovery compact: %v", err)
+	}
+	if barrierCalls != 1 {
+		t.Fatalf("recovery compact invoked barrier; calls = %d, want 1", barrierCalls)
+	}
+	if manifest.SnapshotVersion != manifest.Version || ManifestCommitTailLength(manifest) != 0 {
+		t.Fatalf("recovery compact manifest = %#v", manifest)
+	}
+}
+
 func TestCompactSnapshotBuildDoesNotBlockCommit(t *testing.T) {
 	ctx := context.Background()
 	base := NewMemoryStore()

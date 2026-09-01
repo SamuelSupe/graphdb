@@ -379,7 +379,7 @@ func (s *TenantStore) checkIngestProjectedCommitTail(
 		return nil
 	}
 	return newBackpressureError([]BackpressureReason{{
-		Code:      "commit_tail_too_long",
+		Code:      backpressureReasonCommitTailTooLong,
 		Current:   float64(projected),
 		Threshold: float64(config.MaxCommitTail),
 		Message:   "compact required before ingest flush",

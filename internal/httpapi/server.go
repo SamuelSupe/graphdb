@@ -525,14 +525,29 @@ func (s *Server) compact(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	manifest, err := s.Store.Compact(r.Context(), tenantID)
+	reason, recovery := storage.BackpressureReason{}, false
+	if s.IngestService != nil {
+		reason, recovery = s.IngestService.CommitTailRecoveryReason(tenantID)
+	}
+	var manifest storage.Manifest
+	var err error
+	if recovery {
+		manifest, err = s.Store.CompactForIngestRecovery(r.Context(), tenantID)
+	} else {
+		manifest, err = s.Store.Compact(r.Context(), tenantID)
+	}
 	if err != nil {
-		s.auditError(r.Context(), "compact_failed", tenantID, err, map[string]any{})
+		s.auditError(r.Context(), "compact_failed", tenantID, err, map[string]any{
+			"recovery_compact": recovery, "current": reason.Current, "threshold": reason.Threshold,
+		})
 		writeStorageError(w, err)
 		return
 	}
 	s.invalidate(tenantID)
-	s.auditInfo(r.Context(), "compact_applied", tenantID, map[string]any{"version": manifest.Version})
+	s.auditInfo(r.Context(), "compact_applied", tenantID, map[string]any{
+		"version": manifest.Version, "recovery_compact": recovery,
+		"current": reason.Current, "threshold": reason.Threshold,
+	})
 	writeJSON(w, http.StatusOK, manifest)
 }
 

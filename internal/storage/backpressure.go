@@ -11,6 +11,8 @@ import (
 
 var ErrBackpressure = errors.New("write backpressure")
 
+const backpressureReasonCommitTailTooLong = "commit_tail_too_long"
+
 type BackpressureConfig struct {
 	ObjectLatencyThreshold time.Duration
 	ObjectErrorWindow      time.Duration
@@ -40,6 +42,19 @@ type BackpressureReason struct {
 type BackpressureError struct {
 	Reasons    []BackpressureReason
 	RetryAfter time.Duration
+}
+
+func findBackpressureReason(err error, code string) (BackpressureReason, bool) {
+	var pressure *BackpressureError
+	if !errors.As(err, &pressure) {
+		return BackpressureReason{}, false
+	}
+	for _, reason := range pressure.Reasons {
+		if reason.Code == code {
+			return reason, true
+		}
+	}
+	return BackpressureReason{}, false
 }
 
 func (e *BackpressureError) Error() string {
