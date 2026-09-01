@@ -4,10 +4,46 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
+
+type concurrentSegmentReadStore struct {
+	ObjectStore
+	mu        sync.Mutex
+	active    int
+	maxActive int
+}
+
+func (s *concurrentSegmentReadStore) Get(ctx context.Context, key string) ([]byte, error) {
+	if !strings.Contains(key, "/commits/segments/") {
+		return s.ObjectStore.Get(ctx, key)
+	}
+	s.mu.Lock()
+	s.active++
+	s.maxActive = max(s.maxActive, s.active)
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.active--
+		s.mu.Unlock()
+	}()
+	select {
+	case <-time.After(20 * time.Millisecond):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return s.ObjectStore.Get(ctx, key)
+}
+
+func (s *concurrentSegmentReadStore) MaxActive() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.maxActive
+}
 
 func TestTenantStoreSegmentsCommitTailAndLoadsAfterLooseCleanup(t *testing.T) {
 	ctx := context.Background()
@@ -53,6 +89,49 @@ func TestTenantStoreSegmentsCommitTailAndLoadsAfterLooseCleanup(t *testing.T) {
 	for i := 0; i < commitSegmentTargetCount; i++ {
 		if _, ok := loaded.GetEntity(fmt.Sprintf("host:%03d", i)); !ok {
 			t.Fatalf("missing host:%03d", i)
+		}
+	}
+}
+
+func TestTenantStoreLoadsCommitSegmentsConcurrentlyAndAppliesInOrder(t *testing.T) {
+	ctx := context.Background()
+	objects := NewMemoryStore()
+	store := NewTenantStore(objects, "test")
+	commitCount := 4 * commitSegmentTargetCount
+	for i := 0; i < commitCount; i++ {
+		if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
+			UpsertEntities: []graph.Entity{{
+				ID: fmt.Sprintf("host:%03d", i), Kind: "host",
+			}},
+		}, CommitOptions{}); err != nil {
+			t.Fatalf("commit %d: %v", i, err)
+		}
+	}
+	manifest, err := store.CurrentManifest(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.CommitSegments) != 4 || len(manifest.CommitKeys) != 0 {
+		t.Fatalf("manifest tail = %#v", manifest)
+	}
+
+	tracked := &concurrentSegmentReadStore{ObjectStore: objects}
+	store.Objects = tracked
+	store.SegmentLoadConcurrency = 4
+	store.deleteWriteCache("tenant-a")
+	loaded, loadedManifest, err := store.Load(ctx, "tenant-a")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if tracked.MaxActive() < 2 {
+		t.Fatalf("max concurrent segment reads = %d, want at least 2", tracked.MaxActive())
+	}
+	if loadedManifest.Version != int64(commitCount) || loaded.Version != int64(commitCount) {
+		t.Fatalf("loaded versions = graph %d manifest %d, want %d", loaded.Version, loadedManifest.Version, commitCount)
+	}
+	for i := 0; i < commitCount; i++ {
+		if _, ok := loaded.GetEntity(fmt.Sprintf("host:%03d", i)); !ok {
+			t.Fatalf("missing host:%03d after ordered replay", i)
 		}
 	}
 }

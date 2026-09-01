@@ -53,7 +53,7 @@ func TestMaintenanceAutoCompactsLongCommitTail(t *testing.T) {
 	}
 }
 
-func TestMaintenanceYieldsUntilTenantIngestIsIdle(t *testing.T) {
+func TestMaintenanceCompactsPublishedTailWhileTenantIngestIsActive(t *testing.T) {
 	ctx := context.Background()
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
@@ -94,19 +94,84 @@ func TestMaintenanceYieldsUntilTenantIngestIsIdle(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := service.FlushTenant(ctx, "tenant-a"); err != nil {
-		t.Fatal(err)
-	}
-	if readiness := service.Readiness(); readiness.Pending != 0 {
-		t.Fatalf("ingest readiness = %#v, want an idle queue", readiness)
+	if readiness := service.Readiness(); readiness.Pending != 1 {
+		t.Fatalf("ingest readiness = %#v, want one pending request", readiness)
 	}
 
 	report := (&Server{Store: store, Mode: "all", IngestService: service}).runMaintenanceOnce(ctx, time.Now().UTC())
-	if report.Compacted != 0 || len(report.Errors) != 0 || len(report.Tenants) != 1 {
+	if report.Compacted != 1 || len(report.Errors) != 0 || len(report.Tenants) != 1 {
 		t.Fatalf("maintenance report = %#v", report)
 	}
-	if report.Tenants[0].Skipped != "ingest_active" {
-		t.Fatalf("tenant maintenance = %#v, want ingest_active", report.Tenants[0])
+	tenantReport := report.Tenants[0]
+	if !tenantReport.PublishedCompact || tenantReport.RecoveryCompact || tenantReport.CompactReason != "active_commit_tail" || tenantReport.Skipped != "" {
+		t.Fatalf("tenant maintenance = %#v, want active published compact", tenantReport)
+	}
+	manifest, err := store.CurrentManifest(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if storage.ManifestCommitTailLength(manifest) != 0 || manifest.SnapshotVersion != manifest.Version {
+		t.Fatalf("manifest after active compact = %#v", manifest)
+	}
+	if readiness := service.Readiness(); readiness.Pending != 1 {
+		t.Fatalf("pending WAL changed during published compact: %#v", readiness)
+	}
+	if err := service.FlushTenant(ctx, "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+	loaded, manifest, err := store.Load(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifest.Version != 2 || manifest.SnapshotVersion != 1 || storage.ManifestCommitTailLength(manifest) != 1 {
+		t.Fatalf("manifest after pending WAL flush = %#v", manifest)
+	}
+	if _, ok := loaded.GetEntity("host:pending"); !ok {
+		t.Fatal("pending WAL entity was lost during active compact")
+	}
+}
+
+func TestMaintenanceStillYieldsForActiveIngestBelowCompactThreshold(t *testing.T) {
+	ctx := context.Background()
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:seed", Kind: "host"}},
+	}, storage.CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	autoCompact := true
+	threshold := 2
+	if _, err := store.PutTenantConfig(ctx, "tenant-a", storage.TenantConfig{
+		Maintenance: storage.TenantMaintenanceConfig{
+			AutoCompact:                &autoCompact,
+			CompactCommitTailThreshold: &threshold,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	config := storage.DefaultIngestServiceConfig(t.TempDir())
+	config.FlushInterval = time.Hour
+	service, err := storage.OpenIngestService(store, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := service.Close(closeCtx); err != nil {
+			t.Errorf("close ingest service: %v", err)
+		}
+	}()
+	if _, err := service.Accept(ctx, "tenant-a", storage.IngestRequest{
+		Source: "agent", CollectorID: "collector-a", BatchID: "batch-1",
+		Items: []storage.IngestItem{{Entity: &graph.Entity{ID: "host:pending", Kind: "host"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	report := (&Server{Store: store, Mode: "all", IngestService: service}).runMaintenanceOnce(ctx, time.Now().UTC())
+	if report.Compacted != 0 || len(report.Errors) != 0 || len(report.Tenants) != 1 || report.Tenants[0].Skipped != "ingest_active" {
+		t.Fatalf("maintenance report = %#v, want ingest_active skip", report)
 	}
 }
 

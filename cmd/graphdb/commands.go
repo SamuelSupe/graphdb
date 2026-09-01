@@ -58,6 +58,7 @@ func run(args []string) error {
 	store.WriteEntityRecords = cfg.IndexEntityRecords
 	store.UseEntityRecordsForRead = cfg.IndexEntityRecords
 	store.SnapshotLoadConcurrency = cfg.SnapshotLoadConcurrency
+	store.SegmentLoadConcurrency = cfg.CommitSegmentLoadConcurrency
 	store.EntityPagePackMaxBytes = cfg.EntityPagePackMaxBytes
 	store.MaterializeCollectorStatus = cfg.IngestCollectorStatusMaterialized
 	store.IngestMetadataMode = cfg.IngestMetadataMode
@@ -277,6 +278,7 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 		return health.Status, len(health.Issues), nil
 	})
 	cache := storage.NewReaderCache(store, cfg.PollInterval)
+	cache.IdleTTL = cfg.ReaderCacheIdleTTL
 	cache.Observer = obs.Metrics
 	cache.Start(runtimeCtx)
 	admission := httpapi.NewQueryAdmission(cfg.QueryMaxConcurrent, cfg.QueryMaxPerTenant, cfg.QueryQueueTimeout)
@@ -540,6 +542,7 @@ Environment:
   GRAPHDB_DATA_DIR=.graphdb
   GRAPHDB_PREFIX=graphdb
   GRAPHDB_POLL_INTERVAL=15s
+  GRAPHDB_READER_CACHE_IDLE_TTL=5m (0 disables idle eviction)
   GRAPHDB_QUERY_MAX_CONCURRENT=64
   GRAPHDB_QUERY_MAX_PER_TENANT=32
   GRAPHDB_QUERY_QUEUE_TIMEOUT=5s
@@ -593,6 +596,7 @@ Environment:
   GRAPHDB_READER_INDEX_CACHE_MAX_BYTES=256MiB
   GRAPHDB_READER_INDEX_CACHE_DIR=.graphdb/cache/index-objects
   GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY=8
+  GRAPHDB_COMMIT_SEGMENT_LOAD_CONCURRENCY=8
   GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES=32MiB
   GRAPHDB_FAULT_OBJECT_READ_DELAY=25ms
   GRAPHDB_OTLP_ENDPOINT=http://otel-collector:4318/v1/traces

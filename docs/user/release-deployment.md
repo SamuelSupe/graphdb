@@ -197,6 +197,8 @@ GRAPHDB_PPROF_ENABLED=false
 Common runtime settings:
 
 - `GRAPHDB_POLL_INTERVAL`: interval for checking new manifests.
+- `GRAPHDB_READER_CACHE_IDLE_TTL`: idle eviction for Reader graph-cache entries; defaults to `5m`, and `0` disables idle eviction.
+- `GRAPHDB_COMMIT_SEGMENT_LOAD_CONCURRENCY`: bounded commit-segment load concurrency for cold reads; defaults to `8`.
 - `GRAPHDB_READER_CATCHUP_TIMEOUT`: maximum wait for a reader to reach
   `min_version`.
 - `GRAPHDB_WRITE_MAX_PER_TENANT`: write admission per tenant; keep the

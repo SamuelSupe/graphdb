@@ -13,8 +13,9 @@ import (
 )
 
 const (
-	commitSegmentCodecParquet = "commit-segment-arrow-parquet-v1"
-	commitSegmentTargetCount  = 64
+	commitSegmentCodecParquet           = "commit-segment-arrow-parquet-v1"
+	commitSegmentTargetCount            = 64
+	defaultCommitSegmentLoadConcurrency = 8
 )
 
 type storedCommitSegment struct {
@@ -43,6 +44,13 @@ type commitSegmentObject struct {
 type preparedCommitSegment struct {
 	Ref   CommitSegmentRef
 	Items []commitSegmentItem
+}
+
+func (s *TenantStore) commitSegmentLoadConcurrency() int {
+	if s.SegmentLoadConcurrency <= 0 {
+		return defaultCommitSegmentLoadConcurrency
+	}
+	return s.SegmentLoadConcurrency
 }
 
 func manifestCommitTailLength(manifest Manifest) int {

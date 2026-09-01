@@ -29,6 +29,12 @@ func TestLoadDefaultsPollIntervalToFifteenSeconds(t *testing.T) {
 	if cfg.PollInterval != 15*time.Second {
 		t.Fatalf("poll interval = %s, want 15s", cfg.PollInterval)
 	}
+	if cfg.ReaderCacheIdleTTL != 5*time.Minute {
+		t.Fatalf("reader cache idle TTL = %s, want 5m", cfg.ReaderCacheIdleTTL)
+	}
+	if cfg.CommitSegmentLoadConcurrency != 8 {
+		t.Fatalf("commit segment load concurrency = %d, want 8", cfg.CommitSegmentLoadConcurrency)
+	}
 }
 
 func TestLoadDefaultsReaderCatchupTimeoutToTwentySeconds(t *testing.T) {
@@ -123,6 +129,7 @@ func TestLoadRejectsNegativeQueryAdmissionLimits(t *testing.T) {
 		"GRAPHDB_READER_INDEX_CACHE_ENTRIES",
 		"GRAPHDB_READER_INDEX_CACHE_MAX_BYTES",
 		"GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY",
+		"GRAPHDB_COMMIT_SEGMENT_LOAD_CONCURRENCY",
 		"GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES",
 	}
 	for _, key := range cases {
@@ -315,6 +322,7 @@ func TestLoadAllowsZeroQueryAdmissionLimits(t *testing.T) {
 func TestLoadRejectsNegativeDurations(t *testing.T) {
 	cases := []string{
 		"GRAPHDB_POLL_INTERVAL",
+		"GRAPHDB_READER_CACHE_IDLE_TTL",
 		"GRAPHDB_QUERY_QUEUE_TIMEOUT",
 		"GRAPHDB_READ_QUEUE_TIMEOUT",
 		"GRAPHDB_WRITE_QUEUE_TIMEOUT",
@@ -767,10 +775,12 @@ func TestLoadParsesReaderIndexCacheConfig(t *testing.T) {
 	t.Setenv("GRAPHDB_READ_OBJECT_MAX_CONCURRENT", "23")
 	t.Setenv("GRAPHDB_READ_OBJECT_SINGLEFLIGHT", "false")
 	t.Setenv("GRAPHDB_PARQUET_DECODE_MAX_CONCURRENT", "7")
+	t.Setenv("GRAPHDB_READER_CACHE_IDLE_TTL", "12m")
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_ENTRIES", "123")
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_MAX_BYTES", "48MiB")
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_DIR", "/tmp/graphdb-index-cache")
 	t.Setenv("GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY", "6")
+	t.Setenv("GRAPHDB_COMMIT_SEGMENT_LOAD_CONCURRENCY", "11")
 	t.Setenv("GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES", "12MiB")
 	cfg, err := Load()
 	if err != nil {
@@ -782,8 +792,14 @@ func TestLoadParsesReaderIndexCacheConfig(t *testing.T) {
 	if cfg.ReadMaxConcurrent != 17 || cfg.ReadMaxPerTenant != 5 || cfg.ReadObjectMaxConcurrent != 23 || cfg.ReadObjectSingleflight || cfg.ParquetDecodeMaxConcurrent != 7 {
 		t.Fatalf("reader read-path config = %#v", cfg)
 	}
+	if cfg.ReaderCacheIdleTTL != 12*time.Minute {
+		t.Fatalf("reader cache idle TTL = %s, want 12m", cfg.ReaderCacheIdleTTL)
+	}
 	if cfg.SnapshotLoadConcurrency != 6 {
 		t.Fatalf("snapshot load concurrency = %d, want 6", cfg.SnapshotLoadConcurrency)
+	}
+	if cfg.CommitSegmentLoadConcurrency != 11 {
+		t.Fatalf("commit segment load concurrency = %d, want 11", cfg.CommitSegmentLoadConcurrency)
 	}
 	if cfg.EntityPagePackMaxBytes != 12*1024*1024 {
 		t.Fatalf("entity page pack max bytes = %d, want %d", cfg.EntityPagePackMaxBytes, 12*1024*1024)
@@ -1115,6 +1131,7 @@ func setLocalConfigEnv(t *testing.T) {
 	t.Setenv("GRAPHDB_INGEST_METADATA_FLUSH_WORKERS", "")
 	t.Setenv("GRAPHDB_INGEST_SHUTDOWN_TIMEOUT", "")
 	t.Setenv("GRAPHDB_POLL_INTERVAL", "")
+	t.Setenv("GRAPHDB_READER_CACHE_IDLE_TTL", "")
 	t.Setenv("GRAPHDB_SLOW_QUERY_THRESHOLD", "")
 	t.Setenv("GRAPHDB_INDEX_HEALTH_INTERVAL", "")
 	t.Setenv("GRAPHDB_MAINTENANCE_INTERVAL", "")
@@ -1126,6 +1143,7 @@ func setLocalConfigEnv(t *testing.T) {
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_DIR", "")
 	t.Setenv("GRAPHDB_INDEX_ENTITY_RECORDS", "")
 	t.Setenv("GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY", "")
+	t.Setenv("GRAPHDB_COMMIT_SEGMENT_LOAD_CONCURRENCY", "")
 	t.Setenv("GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES", "")
 	t.Setenv("GRAPHDB_FAULT_OBJECT_READ_DELAY", "")
 	t.Setenv("GRAPHDB_OTLP_ENDPOINT", "")

@@ -132,6 +132,7 @@ type TenantStore struct {
 	CITypeCatalogTTL           time.Duration
 	MaxRelationCatalogTenants  int
 	SnapshotLoadConcurrency    int
+	SegmentLoadConcurrency     int
 	EntityPagePackMaxBytes     int64
 	IndexFormat                string
 	WriteEntityRecords         bool
@@ -215,6 +216,7 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		CITypeCatalogTTL:           defaultCITypeCatalogTTL,
 		MaxRelationCatalogTenants:  4096,
 		SnapshotLoadConcurrency:    8,
+		SegmentLoadConcurrency:     8,
 		EntityPagePackMaxBytes:     defaultEntityPagePackMaxBytes,
 		WriteEntityRecords:         true,
 		MaterializeCollectorStatus: true,
@@ -271,12 +273,18 @@ func (s *TenantStore) Compact(ctx context.Context, tenantID string) (Manifest, e
 	return s.compact(ctx, tenantID, false)
 }
 
+// CompactPublished compacts the currently published graph without draining the
+// ingest WAL first. Requests that have only been accepted into the WAL remain
+// pending and will commit against the newly published snapshot.
+func (s *TenantStore) CompactPublished(ctx context.Context, tenantID string) (Manifest, error) {
+	return s.compact(ctx, tenantID, true)
+}
+
 // CompactForIngestRecovery compacts only the currently published graph. It
 // deliberately excludes active WAL requests, which remain pending and retry
-// against the compacted manifest. Callers must first verify that those requests
-// are blocked specifically by commit-tail backpressure.
+// against the compacted manifest.
 func (s *TenantStore) CompactForIngestRecovery(ctx context.Context, tenantID string) (Manifest, error) {
-	return s.compact(ctx, tenantID, true)
+	return s.CompactPublished(ctx, tenantID)
 }
 
 func (s *TenantStore) compact(ctx context.Context, tenantID string, skipIngestBarrier bool) (Manifest, error) {
@@ -287,6 +295,15 @@ func (s *TenantStore) compact(ctx context.Context, tenantID string, skipIngestBa
 		if err := s.IngestBarrier(ctx, tenantID); err != nil {
 			return Manifest{}, err
 		}
+	}
+	maintenanceLocked := false
+	if skipIngestBarrier && !s.coordinated() {
+		unlock, err := s.lockTenantMaintenance(ctx, tenantID)
+		if err != nil {
+			return Manifest{}, err
+		}
+		defer unlock()
+		maintenanceLocked = true
 	}
 	if s.coordinated() {
 		operationCtx, stop, err := s.startCoordinatorOperationLease(
@@ -337,11 +354,13 @@ func (s *TenantStore) compact(ctx context.Context, tenantID string, skipIngestBa
 		}
 	}
 
-	unlock, err := s.lockTenantMaintenance(ctx, tenantID)
-	if err != nil {
-		return Manifest{}, err
+	if !maintenanceLocked {
+		unlock, err := s.lockTenantMaintenance(ctx, tenantID)
+		if err != nil {
+			return Manifest{}, err
+		}
+		defer unlock()
 	}
-	defer unlock()
 	boundCtx, err = s.acquireAndBindWriterFence(ctx, tenantID)
 	if err != nil {
 		return Manifest{}, err

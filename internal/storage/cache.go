@@ -12,9 +12,15 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 )
 
+const (
+	defaultReaderCacheTTL     = 15 * time.Second
+	defaultReaderCacheIdleTTL = 5 * time.Minute
+)
+
 type ReaderCache struct {
 	Store    *TenantStore
 	TTL      time.Duration
+	IdleTTL  time.Duration
 	Observer ReaderCacheObserver
 
 	mu      sync.RWMutex
@@ -50,15 +56,17 @@ type ReaderCacheStatus struct {
 	ExpiresAt  time.Time
 	LastAccess time.Time
 	TTL        time.Duration
+	IdleTTL    time.Duration
 }
 
 func NewReaderCache(store *TenantStore, ttl time.Duration) *ReaderCache {
 	if ttl <= 0 {
-		ttl = 15 * time.Second
+		ttl = defaultReaderCacheTTL
 	}
 	return &ReaderCache{
 		Store:   store,
 		TTL:     ttl,
+		IdleTTL: defaultReaderCacheIdleTTL,
 		entries: map[string]cacheEntry{},
 		gens:    map[string]uint64{},
 		loading: map[string]*cacheLoad{},
@@ -525,7 +533,7 @@ func (c *ReaderCache) CachedAtLeast(tenantID string, minVersion int64) (*graph.G
 func (c *ReaderCache) Status(tenantID string) ReaderCacheStatus {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	status := ReaderCacheStatus{TTL: c.TTL}
+	status := ReaderCacheStatus{TTL: c.TTL, IdleTTL: c.IdleTTL}
 	if load := c.loading[tenantID]; load != nil {
 		status.Loading = true
 	}

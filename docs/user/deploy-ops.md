@@ -59,6 +59,7 @@ Server:
 - `GRAPHDB_PPROF_ENABLED=false` (requires a separate admin listener)
 - `GRAPHDB_PREFIX=graphdb`
 - `GRAPHDB_POLL_INTERVAL=15s`
+- `GRAPHDB_READER_CACHE_IDLE_TTL=5m` (independent of polling; `0` disables idle graph-cache eviction)
 - `GRAPHDB_INSTANCE_ID=<stable-instance-name>`
 
 Query admission:
@@ -77,6 +78,7 @@ Read path:
 - `GRAPHDB_PARQUET_DECODE_MAX_CONCURRENT=2`
 - `GRAPHDB_READER_INDEX_CACHE_MAX_BYTES=256MiB`
 - `GRAPHDB_READER_CATCHUP_TIMEOUT=20s`
+- `GRAPHDB_COMMIT_SEGMENT_LOAD_CONCURRENCY=8`
 
 Write path:
 
@@ -136,9 +138,12 @@ metadata finalization; manifest publication remains protected by the per-tenant
 single-writer lock in local mode or PG head CAS in PostgreSQL mode. `0` disables
 that admission dimension and should only be used for controlled testing.
 
-Automatic compaction, GC, and index catch-up wait until a tenant has been ingest
-idle for one minute. Heavy background task execution is single-concurrency by
-default; increase concurrency only with an explicit workload-specific review.
+GC and index catch-up wait until a tenant has been ingest idle for one minute.
+When the commit tail reaches the tenant compaction threshold, already-published
+data is compacted even while ingest remains active; unpublished WAL requests
+stay pending and retry on the new snapshot. Heavy background task execution is
+single-concurrency by default; increase concurrency only with an explicit
+workload-specific review.
 
 PostgreSQL coordination additionally requires `GRAPHDB_INGEST_MODE=direct`, `GRAPHDB_STORAGE=s3`,
 `S3_PROVIDER=generic-s3`, and `GRAPHDB_WRITER_TOPOLOGY=cas`. Run

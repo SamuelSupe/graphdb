@@ -187,6 +187,8 @@ GRAPHDB_PPROF_ENABLED=false
 常用运行参数：
 
 - `GRAPHDB_POLL_INTERVAL`：reader 检查对象存储新 manifest 的间隔。
+- `GRAPHDB_READER_CACHE_IDLE_TTL`：Reader 图缓存空闲淘汰时间，默认 `5m`，`0` 表示不按空闲时间淘汰。
+- `GRAPHDB_COMMIT_SEGMENT_LOAD_CONCURRENCY`：冷读时 commit segment 的有界并发加载数，默认 `8`。
 - `GRAPHDB_READER_CATCHUP_TIMEOUT`：reader 等待 `min_version` 的最长时间。
 - `GRAPHDB_WRITE_MAX_PER_TENANT`：每租户写入准入上限；生产默认保持 `1`。
 - `GRAPHDB_MAINTENANCE_INTERVAL`：compact、GC 和索引维护调度间隔。

@@ -414,8 +414,9 @@ p95 延迟和 metadata deadline-overshoot 指标继续调优。同一租户始�
 一个进行中的 metadata flush，metadata segment
 也绝不跨租户混装；提高 worker 数只改善公平性，不改变顺序或隔离语义。
 
-每租户自动 maintenance 会等待 ingest 空闲满 1 分钟，才运行 compact、GC 或
-索引追赶。后台重型任务默认单并发。
+每租户自动 maintenance 的 GC 和索引追赶会等待 ingest 空闲满 1 分钟。commit
+tail 达到 compact 阈值时，可在 ingest 活跃期间压缩已经发布的数据；未发布 WAL
+请求继续留在队列并在新 snapshot 上重试。后台重型任务默认单并发。
 
 每个 writer 在进程内维护有界 LRU，缓存 ingest metadata manifest、目录和
 不可变 segment：最多 1,024 个对象、64 MiB 计费驻留量。解码后的 segment 按

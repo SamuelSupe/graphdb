@@ -55,6 +55,7 @@ GRAPHDB_PREFIX=graphdb
 - `GRAPHDB_PPROF_ENABLED=false`（启用时必须使用独立管理 listener）
 - `GRAPHDB_PREFIX=graphdb`
 - `GRAPHDB_POLL_INTERVAL=15s`
+- `GRAPHDB_READER_CACHE_IDLE_TTL=5m`（独立于轮询间隔；设为 `0` 可关闭空闲图缓存淘汰）
 - `GRAPHDB_INSTANCE_ID=<stable-instance-name>`
 
 查询准入：
@@ -73,6 +74,7 @@ GRAPHDB_PREFIX=graphdb
 - `GRAPHDB_PARQUET_DECODE_MAX_CONCURRENT=2`
 - `GRAPHDB_READER_INDEX_CACHE_MAX_BYTES=256MiB`
 - `GRAPHDB_READER_CATCHUP_TIMEOUT=20s`
+- `GRAPHDB_COMMIT_SEGMENT_LOAD_CONCURRENCY=8`
 
 写入路径：
 
@@ -131,8 +133,10 @@ GRAPHDB_PREFIX=graphdb
 本地单 writer 锁或 PostgreSQL head CAS 保护。`0` 会关闭这一准入维度，
 只适合受控测试。
 
-自动 compact、GC 和索引追赶会等待每个租户 ingest 空闲满 1 分钟。后台重型
-任务默认单并发；只有经过明确的工作负载评审后才应提高并发。
+GC 和索引追赶会等待每个租户 ingest 空闲满 1 分钟。commit tail 达到租户
+compact 阈值时，即使 ingest 仍活跃，也会对已经发布的数据执行 compact；WAL
+中尚未发布的请求保留并在新 snapshot 上重试。后台重型任务默认单并发；只有
+经过明确的工作负载评审后才应提高并发。
 
 PostgreSQL 协调还要求 `GRAPHDB_INGEST_MODE=direct`、`GRAPHDB_STORAGE=s3`、
 `S3_PROVIDER=generic-s3` 和 `GRAPHDB_WRITER_TOPOLOGY=cas`。启动 writer

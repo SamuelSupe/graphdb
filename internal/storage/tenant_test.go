@@ -916,6 +916,7 @@ func TestReaderCacheRefreshCachedEvictsIdleTenants(t *testing.T) {
 	ctx := context.Background()
 	store := NewTenantStore(NewMemoryStore(), "test")
 	cache := NewReaderCache(store, time.Minute)
+	cache.IdleTTL = time.Minute
 	if _, err := store.Commit(ctx, "tenant-a", sampleMutations(), CommitOptions{}); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
@@ -932,6 +933,29 @@ func TestReaderCacheRefreshCachedEvictsIdleTenants(t *testing.T) {
 	cache.RefreshCached(ctx)
 	if cacheHasTenant(cache, "tenant-a") {
 		t.Fatal("idle tenant remained in reader cache")
+	}
+}
+
+func TestReaderCacheRefreshCachedKeepsIdleTenantWhenEvictionDisabled(t *testing.T) {
+	ctx := context.Background()
+	store := NewTenantStore(NewMemoryStore(), "test")
+	cache := NewReaderCache(store, time.Minute)
+	cache.IdleTTL = 0
+	if _, err := store.Commit(ctx, "tenant-a", sampleMutations(), CommitOptions{}); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if _, _, err := cache.Load(ctx, "tenant-a"); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	cache.mu.Lock()
+	entry := cache.entries["tenant-a"]
+	entry.lastAccess = time.Now().Add(-time.Hour)
+	cache.entries["tenant-a"] = entry
+	cache.mu.Unlock()
+
+	cache.RefreshCached(ctx)
+	if !cacheHasTenant(cache, "tenant-a") {
+		t.Fatal("idle tenant was evicted while idle eviction was disabled")
 	}
 }
 

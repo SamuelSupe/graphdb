@@ -19,6 +19,7 @@ type Config struct {
 	Mode                              string
 	Prefix                            string
 	PollInterval                      time.Duration
+	ReaderCacheIdleTTL                time.Duration
 	DataDir                           string
 	StoreKind                         string
 	QueryMaxConcurrent                int
@@ -98,6 +99,7 @@ type Config struct {
 	ReaderIndexCacheDir               string
 	IndexEntityRecords                bool
 	SnapshotLoadConcurrency           int
+	CommitSegmentLoadConcurrency      int
 	EntityPagePackMaxBytes            int64
 	FaultObjectReadDelay              time.Duration
 	OTLPEndpoint                      string
@@ -151,6 +153,7 @@ func Load() (Config, error) {
 		Mode:                              mode,
 		Prefix:                            getenv("GRAPHDB_PREFIX", "graphdb"),
 		PollInterval:                      15 * time.Second,
+		ReaderCacheIdleTTL:                5 * time.Minute,
 		DataDir:                           getenv("GRAPHDB_DATA_DIR", ".graphdb"),
 		StoreKind:                         os.Getenv("GRAPHDB_STORAGE"),
 		QueryMaxConcurrent:                64,
@@ -223,6 +226,7 @@ func Load() (Config, error) {
 		ReaderIndexCacheMaxBytes:          256 * 1024 * 1024,
 		IndexEntityRecords:                false,
 		SnapshotLoadConcurrency:           8,
+		CommitSegmentLoadConcurrency:      8,
 		EntityPagePackMaxBytes:            32 * 1024 * 1024,
 		OTLPEndpoint:                      os.Getenv("GRAPHDB_OTLP_ENDPOINT"),
 		ServiceName:                       getenv("GRAPHDB_SERVICE_NAME", "graphdb"),
@@ -253,6 +257,9 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if err := loadDurationEnv("GRAPHDB_POLL_INTERVAL", &cfg.PollInterval); err != nil {
+		return Config{}, err
+	}
+	if err := loadDurationEnv("GRAPHDB_READER_CACHE_IDLE_TTL", &cfg.ReaderCacheIdleTTL); err != nil {
 		return Config{}, err
 	}
 	if err := loadIntEnv("GRAPHDB_QUERY_MAX_CONCURRENT", &cfg.QueryMaxConcurrent); err != nil {
@@ -494,6 +501,9 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if err := loadIntEnv("GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY", &cfg.SnapshotLoadConcurrency); err != nil {
+		return Config{}, err
+	}
+	if err := loadIntEnv("GRAPHDB_COMMIT_SEGMENT_LOAD_CONCURRENCY", &cfg.CommitSegmentLoadConcurrency); err != nil {
 		return Config{}, err
 	}
 	if err := loadBytesEnv("GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES", &cfg.EntityPagePackMaxBytes); err != nil {

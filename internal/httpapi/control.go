@@ -86,6 +86,7 @@ type ReaderFreshnessCache struct {
 	ExpiresAt  time.Time `json:"expires_at,omitempty"`
 	LastAccess time.Time `json:"last_access,omitempty"`
 	TTLMS      int64     `json:"ttl_ms,omitempty"`
+	IdleTTLMS  int64     `json:"idle_ttl_ms,omitempty"`
 }
 
 type CommitTailFreshness struct {
@@ -399,6 +400,7 @@ func (s *Server) readerFreshnessReport(r *http.Request, tenantID string) (Reader
 			ExpiresAt:  status.ExpiresAt,
 			LastAccess: status.LastAccess,
 			TTLMS:      status.TTL.Milliseconds(),
+			IdleTTLMS:  status.IdleTTL.Milliseconds(),
 		}
 		report.VisibleVersion = 0
 		report.ReaderManifestVersion = 0

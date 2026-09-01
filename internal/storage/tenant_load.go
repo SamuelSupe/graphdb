@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
@@ -373,21 +374,44 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 	segmentsCtx, segmentsSpan := startStorageSpan(ctx, "graphdb.storage.load_commit_segments",
 		tenantTraceAttr(tenantID),
 		attribute.Int("graphdb.commit_segments.count", len(manifest.CommitSegments)),
+		attribute.Int("graphdb.commit_segments.load_concurrency", s.commitSegmentLoadConcurrency()),
 	)
 	segmentItems := 0
-	for _, segment := range manifest.CommitSegments {
-		items, err := s.loadCommitSegment(segmentsCtx, tenantID, segment)
-		if err != nil {
+	loadConcurrency := s.commitSegmentLoadConcurrency()
+	for start := 0; start < len(manifest.CommitSegments); start += loadConcurrency {
+		end := min(start+loadConcurrency, len(manifest.CommitSegments))
+		loaded := make([][]commitSegmentItem, end-start)
+		errs := make([]error, end-start)
+		var group sync.WaitGroup
+		group.Add(end - start)
+		for index := start; index < end; index++ {
+			batchIndex := index - start
+			segment := manifest.CommitSegments[index]
+			go func() {
+				defer group.Done()
+				loaded[batchIndex], errs[batchIndex] = s.loadCommitSegment(segmentsCtx, tenantID, segment)
+			}()
+		}
+		group.Wait()
+		for index, err := range errs {
+			if err == nil {
+				continue
+			}
+			for applied := 0; applied < index; applied++ {
+				segmentItems += len(loaded[applied])
+			}
 			segmentsSpan.SetAttributes(attribute.Int("graphdb.commit_segments.items", segmentItems))
 			endStorageSpan(segmentsSpan, err)
 			return loadedGraph{}, err
 		}
-		segmentItems += len(items)
-		for _, item := range items {
-			if err := applyManifestCommit(g, item.Key, item.Commit); err != nil {
-				segmentsSpan.SetAttributes(attribute.Int("graphdb.commit_segments.items", segmentItems))
-				endStorageSpan(segmentsSpan, err)
-				return loadedGraph{}, err
+		for _, items := range loaded {
+			segmentItems += len(items)
+			for _, item := range items {
+				if err := applyManifestCommit(g, item.Key, item.Commit); err != nil {
+					segmentsSpan.SetAttributes(attribute.Int("graphdb.commit_segments.items", segmentItems))
+					endStorageSpan(segmentsSpan, err)
+					return loadedGraph{}, err
+				}
 			}
 		}
 	}

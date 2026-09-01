@@ -430,9 +430,11 @@ still has at most one in-flight metadata flush, and metadata segments never
 mix tenants; more workers therefore improve fairness rather than changing
 ordering or isolation.
 
-Per-tenant automatic maintenance waits for one minute of ingest idleness before
-running compaction, GC, or index catch-up. Heavy background task execution is
-single-concurrency by default.
+Per-tenant GC and index catch-up wait for one minute of ingest idleness. When
+the commit tail reaches the compaction threshold, automatic maintenance may
+compact already-published data while ingest remains active; unpublished WAL
+requests stay queued and retry on the new snapshot. Heavy background task
+execution is single-concurrency by default.
 
 Each writer keeps a bounded, process-local LRU for ingest metadata manifests,
 catalogs, and immutable segments: at most 1,024 objects and 64 MiB of charged
