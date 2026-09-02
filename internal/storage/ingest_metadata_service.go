@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -385,7 +386,38 @@ func (s *IngestService) forceMetadataThrough(ctx context.Context, tenantID strin
 	}
 }
 
-func (s *IngestService) WaitCommitted(ctx context.Context, acceptance IngestAcceptance) (IngestResult, error) {
+func (s *IngestService) WaitCommitted(ctx context.Context, acceptance IngestAcceptance) (result IngestResult, err error) {
+	ctx, span := startStorageSpan(ctx, "graphdb.storage.ingest.wait_committed",
+		tenantTraceAttr(acceptance.tenantID),
+		attribute.Int64("graphdb.ingest.wait.accepted_lsn", int64(acceptance.acceptedLSN)),
+		attribute.String("graphdb.ingest.wait.accepted_state", acceptance.State),
+		attribute.String("graphdb.ingest.wait.durability", acceptance.Durability),
+		attribute.Int64("graphdb.ingest.wait.accepted_age_ms", max(int64(0), time.Since(acceptance.AcceptedAt).Milliseconds())),
+		attribute.String("graphdb.ingest.wait.metadata_mode", s.config.Metadata.Mode),
+	)
+	phase := "validate"
+	defer func() {
+		attrs, links := s.ingestWaitCommittedProgress(acceptance.pending)
+		span.SetAttributes(attrs...)
+		for _, link := range links {
+			span.AddLink(link)
+		}
+		span.SetAttributes(
+			attribute.String("graphdb.ingest.wait.phase", phase),
+			attribute.Bool("graphdb.ingest.wait.timed_out", errors.Is(err, context.DeadlineExceeded)),
+			attribute.Bool("graphdb.ingest.wait.canceled", errors.Is(err, context.Canceled)),
+		)
+		if err == nil {
+			span.SetAttributes(
+				attribute.Int64("graphdb.ingest.wait.result_version", result.Version),
+				attribute.Int("graphdb.ingest.wait.result_applied", result.Applied),
+				attribute.Int("graphdb.ingest.wait.result_failed", result.Failed),
+				attribute.Int("graphdb.ingest.wait.result_suppressed", result.Suppressed),
+				attribute.Bool("graphdb.ingest.wait.result_skipped", result.Skipped),
+			)
+		}
+		endStorageSpan(span, err)
+	}()
 	if acceptance.pending == nil {
 		return IngestResult{}, fmt.Errorf("invalid ingest acceptance")
 	}
@@ -393,15 +425,52 @@ func (s *IngestService) WaitCommitted(ctx context.Context, acceptance IngestAcce
 		tenantID:   acceptance.tenantID,
 		throughLSN: acceptance.acceptedLSN,
 	}
+	phase = "force_flush"
+	forceCtx, forceSpan := startStorageSpan(ctx, "graphdb.storage.ingest.wait_committed.force_flush",
+		tenantTraceAttr(force.tenantID),
+		attribute.Int64("graphdb.ingest.wait.through_lsn", int64(force.throughLSN)),
+		attribute.Int("graphdb.ingest.wait.force_queue_length", len(s.forceCh)),
+		attribute.Int("graphdb.ingest.wait.force_queue_capacity", cap(s.forceCh)),
+	)
 	select {
 	case s.forceCh <- force:
-	case <-ctx.Done():
-		return IngestResult{}, ctx.Err()
+	case <-forceCtx.Done():
+		err = forceCtx.Err()
 	case <-s.runCtx.Done():
-		return IngestResult{}, ErrIngestWALClosed
+		err = ErrIngestWALClosed
 	}
-	if err := s.forceMetadataThrough(ctx, force.tenantID, force.throughLSN); err != nil {
+	endStorageSpan(forceSpan, err)
+	if err != nil {
 		return IngestResult{}, err
 	}
-	return s.Wait(ctx, acceptance)
+	phase = "force_metadata"
+	metadataCtx, metadataSpan := startStorageSpan(ctx, "graphdb.storage.ingest.wait_committed.force_metadata",
+		tenantTraceAttr(force.tenantID),
+		attribute.Bool("graphdb.ingest.wait.metadata_enabled", s.config.Metadata.Mode == IngestMetadataModeSegment),
+		attribute.Int64("graphdb.ingest.wait.through_lsn", int64(force.throughLSN)),
+		attribute.Int("graphdb.ingest.wait.metadata_force_queue_length", len(s.metadataForceCh)),
+		attribute.Int("graphdb.ingest.wait.metadata_force_queue_capacity", cap(s.metadataForceCh)),
+	)
+	err = s.forceMetadataThrough(metadataCtx, force.tenantID, force.throughLSN)
+	endStorageSpan(metadataSpan, err)
+	if err != nil {
+		return IngestResult{}, err
+	}
+	phase = "wait_completion"
+	waitCtx, waitSpan := startStorageSpan(ctx, "graphdb.storage.ingest.wait_committed.wait_completion",
+		tenantTraceAttr(force.tenantID),
+		attribute.Int64("graphdb.ingest.wait.through_lsn", int64(force.throughLSN)),
+	)
+	result, err = s.Wait(waitCtx, acceptance)
+	waitAttrs, waitLinks := s.ingestWaitCommittedProgress(acceptance.pending)
+	waitSpan.SetAttributes(waitAttrs...)
+	for _, link := range waitLinks {
+		waitSpan.AddLink(link)
+	}
+	endStorageSpan(waitSpan, err)
+	if err != nil {
+		return IngestResult{}, err
+	}
+	phase = "completed"
+	return result, nil
 }

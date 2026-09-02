@@ -11,6 +11,7 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
 func TestIngestBarrierTracesCommitPhasesAndBackgroundFlush(t *testing.T) {
@@ -209,6 +210,43 @@ func TestIngestBarrierBoundsSpansAndLinksForLargeQueue(t *testing.T) {
 	}
 	if count != 6 {
 		t.Fatalf("barrier span count = %d, want 6 independent of queue length", count)
+	}
+}
+
+func TestWaitCommittedTraceReportsTimeoutAndPendingState(t *testing.T) {
+	recorder := installStorageSpanRecorder(t)
+	service, items := newBarrierTraceTestService(1)
+	lastErr := &BackpressureError{Reasons: []BackpressureReason{{Code: "object_store_errors_high"}}}
+	service.setPendingRetry(items[0], lastErr)
+	acceptance := acceptanceFromPending(items[0], IngestWALDurabilitySync)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	_, err := service.WaitCommitted(ctx, acceptance)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WaitCommitted error = %v, want deadline exceeded", err)
+	}
+
+	spans := recorder.Ended()
+	wait := requireStorageSpan(t, spans, "graphdb.storage.ingest.wait_committed")
+	force := requireStorageSpan(t, spans, "graphdb.storage.ingest.wait_committed.force_flush")
+	metadata := requireStorageSpan(t, spans, "graphdb.storage.ingest.wait_committed.force_metadata")
+	completion := requireStorageSpan(t, spans, "graphdb.storage.ingest.wait_committed.wait_completion")
+	for _, child := range []sdktrace.ReadOnlySpan{force, metadata, completion} {
+		if child.Parent().SpanID() != wait.SpanContext().SpanID() {
+			t.Fatalf("wait child %q has wrong parent", child.Name())
+		}
+	}
+	if wait.Status().Code != codes.Error || completion.Status().Code != codes.Error {
+		t.Fatal("wait timeout spans are not marked as errors")
+	}
+	assertStorageSpanAttribute(t, wait, "graphdb.ingest.wait.phase", "wait_completion")
+	assertStorageSpanAttribute(t, wait, "graphdb.ingest.wait.timed_out", true)
+	assertStorageSpanAttribute(t, wait, "graphdb.ingest.wait.completed", false)
+	assertStorageSpanAttribute(t, wait, "graphdb.ingest.wait.pending_state", IngestStateRetrying)
+	assertStorageSpanAttribute(t, wait, "graphdb.ingest.wait.pending_error", lastErr.Error())
+	assertStorageSpanAttribute(t, metadata, "graphdb.ingest.wait.metadata_enabled", false)
+	if len(recorder.Started()) != len(recorder.Ended()) {
+		t.Fatal("WaitCommitted timeout leaked an unfinished span")
 	}
 }
 

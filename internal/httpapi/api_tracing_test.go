@@ -179,6 +179,38 @@ func TestMalformedRequestRecordsDecodeFailure(t *testing.T) {
 	}
 }
 
+func TestDirectIngestEmitsDetailedAPITrace(t *testing.T) {
+	recorder := installSpanRecorder(t)
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	handler := (&Server{Store: store, Mode: "all"}).Handler()
+	rr := serveJSON(handler, http.MethodPost, "/v1/ingest/batches", "tenant-a", storage.IngestRequest{
+		Source:      "agent",
+		CollectorID: "collector-a",
+		BatchID:     "batch-a",
+		Items: []storage.IngestItem{{
+			Entity: &graph.Entity{ID: "host:a", Kind: "host"},
+		}},
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("direct ingest = %d body=%s", rr.Code, rr.Body.String())
+	}
+
+	spans := recorder.Ended()
+	top := requireRecordedSpan(t, spans, "graphdb.ingest.http")
+	direct := requireRecordedSpan(t, spans, "graphdb.ingest.direct_commit")
+	encode := requireRecordedSpan(t, spans, "graphdb.ingest.encode_response")
+	if direct.Parent().SpanID() != top.SpanContext().SpanID() || encode.Parent().SpanID() != top.SpanContext().SpanID() {
+		t.Fatal("direct ingest phases do not retain the API span parent")
+	}
+	assertSpanAttribute(t, top, "graphdb.ingest.mode", "direct")
+	assertSpanAttribute(t, top, "graphdb.ingest.wait_committed_requested", false)
+	assertSpanAttribute(t, top, "graphdb.ingest.items", int64(1))
+	assertSpanAttribute(t, top, "graphdb.ingest.entities", int64(1))
+	assertSpanAttribute(t, top, "graphdb.ingest.response_mode", "committed")
+	assertSpanAttribute(t, direct, "graphdb.ingest.result.applied", int64(1))
+	assertSpanAttribute(t, encode, "http.response.status_code", int64(http.StatusOK))
+}
+
 func TestQueryEmitsExecutionTrace(t *testing.T) {
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
 	if _, err := store.Commit(context.Background(), "tenant-a", graph.Mutations{

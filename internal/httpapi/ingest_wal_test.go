@@ -19,6 +19,7 @@ import (
 )
 
 func TestHTTPIngestWALAcceptedStatusAndPreferCommitted(t *testing.T) {
+	recorder := installSpanRecorder(t)
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
 	config := storage.DefaultIngestServiceConfig(t.TempDir())
 	config.WAL.FsyncInterval = time.Millisecond
@@ -113,6 +114,28 @@ func TestHTTPIngestWALAcceptedStatusAndPreferCommitted(t *testing.T) {
 	if result.Version != 2 {
 		t.Fatalf("wait result = %#v", result)
 	}
+
+	spans := recorder.Ended()
+	waitHTTPSpan := requireRecordedSpan(t, spans, "graphdb.ingest.wait_committed")
+	waitStorageSpan := requireRecordedSpan(t, spans, "graphdb.storage.ingest.wait_committed")
+	forceFlushSpan := requireRecordedSpan(t, spans, "graphdb.storage.ingest.wait_committed.force_flush")
+	forceMetadataSpan := requireRecordedSpan(t, spans, "graphdb.storage.ingest.wait_committed.force_metadata")
+	waitCompletionSpan := requireRecordedSpan(t, spans, "graphdb.storage.ingest.wait_committed.wait_completion")
+	if waitStorageSpan.Parent().SpanID() != waitHTTPSpan.SpanContext().SpanID() {
+		t.Fatalf("storage wait parent = %s, want HTTP wait span %s", waitStorageSpan.Parent().SpanID(), waitHTTPSpan.SpanContext().SpanID())
+	}
+	for _, child := range []sdktrace.ReadOnlySpan{forceFlushSpan, forceMetadataSpan, waitCompletionSpan} {
+		if child.Parent().SpanID() != waitStorageSpan.SpanContext().SpanID() {
+			t.Fatalf("wait child %q parent = %s, want %s", child.Name(), child.Parent().SpanID(), waitStorageSpan.SpanContext().SpanID())
+		}
+	}
+	assertSpanAttribute(t, waitStorageSpan, "graphdb.ingest.wait.phase", "completed")
+	assertSpanAttribute(t, waitStorageSpan, "graphdb.ingest.wait.completed", true)
+	assertSpanAttribute(t, waitStorageSpan, "graphdb.ingest.wait.result_version", int64(2))
+	assertSpanAttribute(t, forceMetadataSpan, "graphdb.ingest.wait.metadata_enabled", false)
+	assertSpanAttribute(t, waitHTTPSpan, "graphdb.ingest.result.version", int64(2))
+	requireRecordedSpan(t, spans, "graphdb.ingest.accept_wal")
+	requireRecordedSpan(t, spans, "graphdb.ingest.encode_response")
 }
 
 func TestHTTPIngestWALBackpressureBeforeCapacity(t *testing.T) {
@@ -301,8 +324,11 @@ func TestHTTPIngestWALMetricsLogsAndTraceLinks(t *testing.T) {
 
 	spans := recorder.Ended()
 	apiSpan := requireRecordedSpan(t, spans, "graphdb.ingest.http")
+	acceptHTTPSpan := requireRecordedSpan(t, spans, "graphdb.ingest.accept_wal")
 	acceptSpan := requireRecordedSpan(t, spans, "graphdb.storage.ingest.accept")
+	prepareSpan := requireRecordedSpan(t, spans, "graphdb.storage.ingest.accept.prepare")
 	appendSpan := requireRecordedSpan(t, spans, "graphdb.storage.ingest_wal.append")
+	enqueueSpan := requireRecordedSpan(t, spans, "graphdb.storage.ingest.accept.enqueue")
 	groupSpan := requireRecordedSpan(t, spans, "graphdb.storage.ingest_wal.write_group")
 	flushSpan := requireRecordedSpan(t, spans, "graphdb.storage.ingest.flush")
 	batchSpan := requireRecordedSpan(t, spans, "graphdb.storage.ingest.batch")
@@ -313,8 +339,14 @@ func TestHTTPIngestWALMetricsLogsAndTraceLinks(t *testing.T) {
 	metadataManifestSpan := requireRecordedSpan(t, spans, "graphdb.storage.ingest.metadata_manifest.cas")
 	metadataLookupSpan := requireRecordedSpan(t, spans, "graphdb.storage.ingest.metadata_lookup")
 
-	if acceptSpan.Parent().SpanID() != apiSpan.SpanContext().SpanID() {
-		t.Fatalf("accept parent = %s, want API span %s", acceptSpan.Parent().SpanID(), apiSpan.SpanContext().SpanID())
+	if acceptHTTPSpan.Parent().SpanID() != apiSpan.SpanContext().SpanID() {
+		t.Fatalf("HTTP accept parent = %s, want API span %s", acceptHTTPSpan.Parent().SpanID(), apiSpan.SpanContext().SpanID())
+	}
+	if acceptSpan.Parent().SpanID() != acceptHTTPSpan.SpanContext().SpanID() {
+		t.Fatalf("storage accept parent = %s, want HTTP accept span %s", acceptSpan.Parent().SpanID(), acceptHTTPSpan.SpanContext().SpanID())
+	}
+	if prepareSpan.Parent().SpanID() != acceptSpan.SpanContext().SpanID() || enqueueSpan.Parent().SpanID() != acceptSpan.SpanContext().SpanID() {
+		t.Fatal("accept prepare/enqueue spans do not retain the storage accept parent")
 	}
 	if appendSpan.Parent().SpanID() != acceptSpan.SpanContext().SpanID() {
 		t.Fatalf("append parent = %s, want accept span %s", appendSpan.Parent().SpanID(), acceptSpan.SpanContext().SpanID())

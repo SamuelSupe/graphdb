@@ -11,6 +11,47 @@ import (
 
 const ingestBarrierMaxTraceLinks = 8
 
+func (s *IngestService) ingestWaitCommittedProgress(pending *ingestPending) ([]attribute.KeyValue, []trace.Link) {
+	if pending == nil {
+		return []attribute.KeyValue{attribute.Bool("graphdb.ingest.wait.pending_valid", false)}, nil
+	}
+	s.mu.RLock()
+	state := pending.state
+	pendingErr := pending.err
+	acceptedAt := pending.envelope.AcceptedAt
+	bytes := pending.bytes
+	lastFlush := pending.lastFlushSpan
+	lastFlushPhase := pending.lastFlushPhase
+	completed := false
+	select {
+	case <-pending.done:
+		completed = true
+	default:
+	}
+	s.mu.RUnlock()
+
+	attrs := []attribute.KeyValue{
+		attribute.Bool("graphdb.ingest.wait.pending_valid", true),
+		attribute.Bool("graphdb.ingest.wait.completed", completed),
+		attribute.String("graphdb.ingest.wait.pending_state", state),
+		attribute.String("graphdb.ingest.wait.pending_error", ingestBarrierErrorText(pendingErr)),
+		attribute.Int64("graphdb.ingest.wait.pending_bytes", bytes),
+		attribute.Int64("graphdb.ingest.wait.pending_age_ms", max(int64(0), time.Since(acceptedAt).Milliseconds())),
+		attribute.String("graphdb.ingest.wait.last_flush_phase", lastFlushPhase),
+	}
+	if !lastFlush.IsValid() {
+		return attrs, nil
+	}
+	attrs = append(attrs,
+		attribute.String("graphdb.ingest.wait.last_flush_trace_id", lastFlush.TraceID().String()),
+		attribute.String("graphdb.ingest.wait.last_flush_span_id", lastFlush.SpanID().String()),
+	)
+	return attrs, []trace.Link{{
+		SpanContext: lastFlush,
+		Attributes:  []attribute.KeyValue{attribute.String("graphdb.ingest.flush.phase", lastFlushPhase)},
+	}}
+}
+
 func (s *IngestService) recordIngestFlushSpan(items []*ingestPending, span trace.Span, phase string) {
 	if !span.IsRecording() {
 		return

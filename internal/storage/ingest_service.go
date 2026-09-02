@@ -405,8 +405,10 @@ func OpenIngestService(store *TenantStore, config IngestServiceConfig) (*IngestS
 func (s *IngestService) Accept(ctx context.Context, tenantID string, request IngestRequest) (acceptance IngestAcceptance, err error) {
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.ingest.accept", tenantTraceAttr(tenantID))
 	defer func() { endStorageSpan(span, err) }()
+	_, prepareSpan := startStorageSpan(ctx, "graphdb.storage.ingest.accept.prepare", tenantTraceAttr(tenantID))
 	request, requestJSON, err := prepareIngestRequestJSON(tenantID, request)
 	if err != nil {
+		endStorageSpan(prepareSpan, err)
 		return IngestAcceptance{}, err
 	}
 	span.SetAttributes(
@@ -416,6 +418,7 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 	)
 	digestSum, err := ingestRequestDigest(request, requestJSON)
 	if err != nil {
+		endStorageSpan(prepareSpan, err)
 		return IngestAcceptance{}, err
 	}
 	digest := hex.EncodeToString(digestSum[:])
@@ -434,9 +437,15 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 	}
 	payload, err := marshalAcceptedIngestEnvelope(envelope, requestJSON)
 	if err != nil {
+		endStorageSpan(prepareSpan, err)
 		return IngestAcceptance{}, err
 	}
 	recordBytes := int64(len(payload) + ingestWALHeaderBytes + ingestWALChecksumBytes)
+	prepareSpan.SetAttributes(
+		attribute.Int("graphdb.ingest.accept.request_json_bytes", len(requestJSON)),
+		attribute.Int64("graphdb.ingest.accept.wal_record_bytes", recordBytes),
+	)
+	endStorageSpan(prepareSpan, nil)
 
 	for {
 		s.mu.Lock()
@@ -455,6 +464,11 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 			}
 			accepted := acceptanceFromPending(pending, s.config.WAL.Durability)
 			s.mu.Unlock()
+			span.SetAttributes(
+				attribute.String("graphdb.ingest.accept.outcome", "active_duplicate"),
+				attribute.Int64("graphdb.ingest.wal.accepted_lsn", int64(accepted.acceptedLSN)),
+				attribute.String("graphdb.ingest.wal.durability", accepted.Durability),
+			)
 			return accepted, nil
 		}
 		if flight := s.accepting[identity]; flight != nil {
@@ -464,18 +478,25 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 			}
 			done := flight.done
 			s.mu.Unlock()
+			_, waitSpan := startStorageSpan(ctx, "graphdb.storage.ingest.accept.wait_duplicate",
+				tenantTraceAttr(tenantID),
+			)
 			select {
 			case <-done:
 				if flight.err != nil {
+					endStorageSpan(waitSpan, flight.err)
 					return IngestAcceptance{}, flight.err
 				}
+				endStorageSpan(waitSpan, nil)
 				continue
 			case <-ctx.Done():
+				endStorageSpan(waitSpan, ctx.Err())
 				return IngestAcceptance{}, ctx.Err()
 			}
 		}
 		if reasons := s.acceptBackpressureReasonsLocked(recordBytes, acceptedAt); len(reasons) > 0 {
 			s.mu.Unlock()
+			span.SetAttributes(attribute.String("graphdb.ingest.accept.outcome", "backpressure"))
 			return IngestAcceptance{}, &BackpressureError{
 				Reasons:    reasons,
 				RetryAfter: 2 * time.Second,
@@ -536,6 +557,7 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 		logAccepted := s.acceptedLogCount == 1 || s.acceptedLogCount%ingestAcceptedLogEvery == 0
 		s.mu.Unlock()
 		span.SetAttributes(
+			attribute.String("graphdb.ingest.accept.outcome", "new"),
 			attribute.Int64("graphdb.ingest.wal.accepted_lsn", int64(appendResult.LSN)),
 			attribute.String("graphdb.ingest.wal.durability", accepted.Durability),
 			attribute.Int64("graphdb.ingest.wal.record_bytes", recordBytes),
@@ -552,10 +574,20 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 			s.config.Logger.Info("ingest_wal_accepted", fields)
 		}
 
+		_, enqueueSpan := startStorageSpan(ctx, "graphdb.storage.ingest.accept.enqueue",
+			tenantTraceAttr(tenantID),
+			attribute.Int64("graphdb.ingest.wal.accepted_lsn", int64(appendResult.LSN)),
+			attribute.Int("graphdb.ingest.accept.enqueue_queue_length", len(s.enqueueCh)),
+			attribute.Int("graphdb.ingest.accept.enqueue_queue_capacity", cap(s.enqueueCh)),
+		)
 		select {
 		case s.enqueueCh <- pending:
+			enqueueSpan.SetAttributes(attribute.Bool("graphdb.ingest.accept.enqueued", true))
+			endStorageSpan(enqueueSpan, nil)
 			return accepted, nil
 		case <-s.runCtx.Done():
+			enqueueSpan.SetAttributes(attribute.Bool("graphdb.ingest.accept.enqueued", false))
+			endStorageSpan(enqueueSpan, nil)
 			return accepted, nil
 		}
 	}

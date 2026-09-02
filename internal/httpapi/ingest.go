@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 	"go.opentelemetry.io/otel/attribute"
@@ -34,8 +35,17 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &request, maxWriteRequestBytes) {
 		return
 	}
+	waitCommitted := s.IngestService != nil && preferCommitted(r.Header.Get("Prefer"))
+	mode := "direct"
 	if s.IngestService != nil {
-		s.acceptWALIngest(w, r, tenantID, request)
+		mode = "wal"
+	}
+	setAPITraceAttributes(r.Context(), append(ingestRequestTraceAttributes(request),
+		attribute.String("graphdb.ingest.mode", mode),
+		attribute.Bool("graphdb.ingest.wait_committed_requested", waitCommitted),
+	)...)
+	if s.IngestService != nil {
+		s.acceptWALIngest(w, r, tenantID, request, waitCommitted)
 		return
 	}
 	writeMetrics := s.startWriteRequestMetrics(tenantID, "ingest")
@@ -48,7 +58,15 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 	defer release()
 	writeCtx, cancel := s.writeExecutionContext(r.Context(), nil)
 	defer cancel()
-	result, err := s.Store.Ingest(writeCtx, tenantID, request)
+	directCtx, directSpan := startAPIPhase(writeCtx, "direct_commit",
+		attribute.String("graphdb.tenant", tenantID),
+		attribute.Int("graphdb.ingest.items", len(request.Items)),
+	)
+	result, err := s.Store.Ingest(directCtx, tenantID, request)
+	if directSpan != nil {
+		directSpan.SetAttributes(ingestResultTraceAttributes(result)...)
+	}
+	endHTTPSpan(directSpan, err)
 	if err != nil {
 		if s.writeBackpressureIfNeeded(r.Context(), w, tenantID, err) {
 			return
@@ -91,12 +109,10 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 		"source": request.Source, "collector_id": request.CollectorID, "batch_id": result.BatchID,
 		"applied": result.Applied, "failed": result.Failed, "suppressed": result.Suppressed, "skipped": result.Skipped, "skip_reason": result.SkipReason,
 	})
-	status := http.StatusOK
-	if result.Failed > 0 {
-		status = http.StatusMultiStatus
-	}
+	setAPITraceAttributes(r.Context(), ingestResultTraceAttributes(result)...)
+	status := ingestResultHTTPStatus(result)
 	writeMetrics.succeed()
-	writeJSON(w, status, result)
+	writeIngestResponse(w, r, status, result, "committed")
 }
 
 func (s *Server) ingestNoopRequest(r *http.Request) bool {
@@ -105,8 +121,26 @@ func (s *Server) ingestNoopRequest(r *http.Request) bool {
 		r.URL.Path == "/v1/ingest/batches"
 }
 
-func (s *Server) acceptWALIngest(w http.ResponseWriter, r *http.Request, tenantID string, request storage.IngestRequest) {
-	accepted, err := s.IngestService.Accept(r.Context(), tenantID, request)
+func (s *Server) acceptWALIngest(
+	w http.ResponseWriter,
+	r *http.Request,
+	tenantID string,
+	request storage.IngestRequest,
+	waitCommitted bool,
+) {
+	acceptCtx, acceptSpan := startAPIPhase(r.Context(), "accept_wal",
+		attribute.String("graphdb.tenant", tenantID),
+		attribute.Int("graphdb.ingest.items", len(request.Items)),
+	)
+	accepted, err := s.IngestService.Accept(acceptCtx, tenantID, request)
+	if err == nil && acceptSpan != nil {
+		acceptSpan.SetAttributes(
+			attribute.String("graphdb.ingest.accepted_state", accepted.State),
+			attribute.String("graphdb.ingest.durability", accepted.Durability),
+			attribute.Int64("graphdb.ingest.estimated_flush_delay_ms", max(int64(0), accepted.EstimatedFlush.Sub(accepted.AcceptedAt).Milliseconds())),
+		)
+	}
+	endHTTPSpan(acceptSpan, err)
 	if err != nil {
 		if s.writeBackpressureIfNeeded(r.Context(), w, tenantID, err) {
 			return
@@ -129,26 +163,39 @@ func (s *Server) acceptWALIngest(w http.ResponseWriter, r *http.Request, tenantI
 	}
 	statusPath := ingestBatchStatusPath(accepted.Source, accepted.CollectorID, accepted.BatchID)
 	w.Header().Set("Location", statusPath)
-	if preferCommitted(r.Header.Get("Prefer")) {
-		result, waitErr := s.IngestService.WaitCommitted(r.Context(), accepted)
+	setAPITraceAttributes(r.Context(),
+		attribute.String("graphdb.ingest.accepted_state", accepted.State),
+		attribute.String("graphdb.ingest.durability", accepted.Durability),
+	)
+	if waitCommitted {
+		waitCtx, waitSpan := startAPIPhase(r.Context(), "wait_committed",
+			attribute.String("graphdb.tenant", tenantID),
+			attribute.Int64("graphdb.ingest.accepted_age_ms", max(int64(0), time.Since(accepted.AcceptedAt).Milliseconds())),
+		)
+		result, waitErr := s.IngestService.WaitCommitted(waitCtx, accepted)
+		if waitErr == nil && waitSpan != nil {
+			waitSpan.SetAttributes(ingestResultTraceAttributes(result)...)
+		}
+		endHTTPSpan(waitSpan, waitErr)
 		if waitErr != nil {
 			writeRequestError(w, waitErr)
 			return
 		}
-		s.writeCompletedIngest(w, tenantID, request, result)
+		setAPITraceAttributes(r.Context(), ingestResultTraceAttributes(result)...)
+		s.writeCompletedIngest(w, r, tenantID, request, result)
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{
+	writeIngestResponse(w, r, http.StatusAccepted, map[string]any{
 		"batch_id":           accepted.BatchID,
 		"state":              accepted.State,
 		"durability":         accepted.Durability,
 		"accepted_at":        accepted.AcceptedAt,
 		"estimated_flush_at": accepted.EstimatedFlush,
 		"status_url":         statusPath,
-	})
+	}, "accepted")
 }
 
-func (s *Server) writeCompletedIngest(w http.ResponseWriter, tenantID string, request storage.IngestRequest, result storage.IngestResult) {
+func (s *Server) writeCompletedIngest(w http.ResponseWriter, r *http.Request, tenantID string, request storage.IngestRequest, result storage.IngestResult) {
 	if result.Applied > 0 && !result.Skipped {
 		s.invalidate(tenantID)
 	}
@@ -159,11 +206,73 @@ func (s *Server) writeCompletedIngest(w http.ResponseWriter, tenantID string, re
 		s.obs().Metrics.RecordIngestSuppressed(tenantID, request.Source, result.Suppressed)
 		s.recordIngestConflictResources(tenantID, result.Conflicts)
 	}
-	status := http.StatusOK
+	writeIngestResponse(w, r, ingestResultHTTPStatus(result), result, "committed")
+}
+
+func writeIngestResponse(w http.ResponseWriter, r *http.Request, status int, value any, mode string) {
+	setAPITraceAttributes(r.Context(),
+		attribute.Int("http.response.status_code", status),
+		attribute.String("graphdb.ingest.response_mode", mode),
+	)
+	_, span := startAPIPhase(r.Context(), "encode_response",
+		attribute.Int("http.response.status_code", status),
+		attribute.String("graphdb.ingest.response_mode", mode),
+	)
+	writeJSON(w, status, value)
+	endHTTPSpan(span, nil)
+}
+
+func ingestResultHTTPStatus(result storage.IngestResult) int {
 	if result.Failed > 0 {
-		status = http.StatusMultiStatus
+		return http.StatusMultiStatus
 	}
-	writeJSON(w, status, result)
+	return http.StatusOK
+}
+
+func ingestRequestTraceAttributes(request storage.IngestRequest) []attribute.KeyValue {
+	attrs := []attribute.KeyValue{
+		attribute.String("graphdb.ingest.source", request.Source),
+		attribute.Int("graphdb.ingest.items", len(request.Items)),
+		attribute.Bool("graphdb.ingest.full_sync", request.FullSync),
+		attribute.Bool("graphdb.ingest.batch_id_present", request.BatchID != ""),
+		attribute.Bool("graphdb.ingest.idempotency_key_present", request.IdempotencyKey != ""),
+	}
+	var entities, edges, deleteEntities, deleteEdges, relationTypes, ciTypes int
+	for _, item := range request.Items {
+		switch {
+		case item.Entity != nil:
+			entities++
+		case item.Edge != nil:
+			edges++
+		case item.DeleteEntity != nil:
+			deleteEntities++
+		case item.DeleteEdge != nil:
+			deleteEdges++
+		case item.Relation != nil:
+			relationTypes++
+		case item.CIType != nil:
+			ciTypes++
+		}
+	}
+	return append(attrs,
+		attribute.Int("graphdb.ingest.entities", entities),
+		attribute.Int("graphdb.ingest.edges", edges),
+		attribute.Int("graphdb.ingest.delete_entities", deleteEntities),
+		attribute.Int("graphdb.ingest.delete_edges", deleteEdges),
+		attribute.Int("graphdb.ingest.relation_types", relationTypes),
+		attribute.Int("graphdb.ingest.ci_types", ciTypes),
+	)
+}
+
+func ingestResultTraceAttributes(result storage.IngestResult) []attribute.KeyValue {
+	return []attribute.KeyValue{
+		attribute.Int64("graphdb.ingest.result.version", result.Version),
+		attribute.Int("graphdb.ingest.result.applied", result.Applied),
+		attribute.Int("graphdb.ingest.result.failed", result.Failed),
+		attribute.Int("graphdb.ingest.result.suppressed", result.Suppressed),
+		attribute.Bool("graphdb.ingest.result.skipped", result.Skipped),
+		attribute.String("graphdb.ingest.result.skip_reason", result.SkipReason),
+	}
 }
 
 func (s *Server) ingestBatchStatus(w http.ResponseWriter, r *http.Request) {
