@@ -35,7 +35,7 @@ type Server struct {
 	ReaderCatchupTimeout  time.Duration
 	ReadinessTimeout      time.Duration
 	QueryRegistry         *RunningQueryRegistry
-	IngestService         *storage.IngestService
+	IngestService         IngestService
 	Observability         *observability.Observability
 	UsageCacheTTL         time.Duration
 	AsyncCommitConfig     AsyncCommitConfig
@@ -46,6 +46,16 @@ type Server struct {
 	acceptedHTTPLogCount  atomic.Uint64
 	asyncCommits          *asyncCommitBuffer
 	asyncCommitsOnce      sync.Once
+	lazyUnavailable       sync.Map
+}
+
+type IngestService interface {
+	WriterID() string
+	Accept(context.Context, string, storage.IngestRequest) (storage.IngestAcceptance, error)
+	Wait(context.Context, storage.IngestAcceptance) (storage.IngestResult, error)
+	Status(context.Context, string, string, string, string) (storage.IngestBatchStatus, error)
+	Readiness() storage.IngestServiceReadiness
+	ObserveMetrics()
 }
 
 type CommitRequest struct {
@@ -370,7 +380,7 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		attribute.Int("graphdb.commit.canonical_entities", len(result.CanonicalEntities)),
 		attribute.Int("graphdb.commit.canonical_edges", len(result.CanonicalEdges)),
 	))
-	s.invalidate(tenantID)
+	s.publishReadCacheAfterWrite(tenantID)
 	s.recordSuppressed(tenantID, result.Suppressed)
 	s.auditInfo(r.Context(), "commit_applied", tenantID, map[string]any{
 		"version": result.Version, "suppressed": len(result.Suppressed), "canonical_entities": len(result.CanonicalEntities), "canonical_edges": len(result.CanonicalEdges),
@@ -525,9 +535,17 @@ func (s *Server) compact(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	release, ok := s.enterMaintenance(w, tenantID)
+	if !ok {
+		return
+	}
+	defer release()
+
 	reason, recovery := storage.BackpressureReason{}, false
-	if s.IngestService != nil {
-		reason, recovery = s.IngestService.CommitTailRecoveryReason(tenantID)
+	if service, ok := s.IngestService.(interface {
+		CommitTailRecoveryReason(string) (storage.BackpressureReason, bool)
+	}); ok {
+		reason, recovery = service.CommitTailRecoveryReason(tenantID)
 	}
 	var manifest storage.Manifest
 	var err error
@@ -555,10 +573,6 @@ func (s *Server) writeAllowed() bool {
 	return s.Mode == "" || s.Mode == "all" || s.Mode == "writer"
 }
 
-func (s *Server) loadGraph(ctx context.Context, tenantID string) (*graph.Graph, storage.Manifest, error) {
-	return s.loadGraphAtLeast(ctx, tenantID, 0)
-}
-
 func (s *Server) loadGraphAtLeast(ctx context.Context, tenantID string, minVersion int64) (*graph.Graph, storage.Manifest, error) {
 	if s.Cache != nil {
 		if minVersion > 0 {
@@ -573,6 +587,13 @@ func (s *Server) invalidate(tenantID string) {
 	if s.Cache != nil {
 		s.Cache.Invalidate(tenantID)
 	}
+}
+
+func (s *Server) publishReadCacheAfterWrite(tenantID string) {
+	if s.Cache != nil && s.Cache.PublishFromWriteCache(tenantID) {
+		return
+	}
+	s.invalidate(tenantID)
 }
 
 func (s *Server) obs() *observability.Observability {

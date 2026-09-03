@@ -20,8 +20,9 @@ result = client.commit({
    write_execution_timeout_ms=120000)
 ```
 
-`client.ingest()` waits for `committed`; use `client.accept_ingest()` plus
-`client.get_ingest_batch_status()` for the default asynchronous WAL path.
+`client.ingest()` waits for `committed`; use `client.submit_ingest()` plus
+`client.get_ingest_status()` or `client.wait_ingest()` for the default
+asynchronous WAL path.
 
 Use `client.async_commit(mutations)` when in-memory acceptance is sufficient
 and the caller does not require a durable per-request version.

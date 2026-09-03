@@ -78,6 +78,18 @@ func writeQueueTimeoutFromRequest(r *http.Request) (*time.Duration, error) {
 	return optionalMillisecondsDurationFromRequest(r, writeQueueTimeoutParameter)
 }
 
+func (s *Server) enterMaintenance(w http.ResponseWriter, tenantID string) (func(), bool) {
+	release, err := s.Store.TryAcquireMaintenance(tenantID)
+	if err == nil {
+		return release, true
+	}
+	if errors.Is(err, storage.ErrMaintenanceBusy) {
+		w.Header().Set("Retry-After", strconv.FormatInt(retryAfterSeconds(retryAfterFromStore(s.Store)), 10))
+	}
+	writeStorageError(w, err)
+	return nil, false
+}
+
 func (s *Server) writeBackpressureIfNeeded(ctx context.Context, w http.ResponseWriter, tenantID string, err error) bool {
 	var pressure *storage.BackpressureError
 	if !errors.As(err, &pressure) {

@@ -281,34 +281,29 @@ func (s *TenantStore) ingestIdempotencyKey(tenantID string, source string, colle
 	return path.Join(s.Prefix, "tenants", tenantID, "ingest", objectSegment(source), "idempotency", objectSegment(collectorID), objectSegment(idempotencyKey)+".parquet")
 }
 
+func (s *TenantStore) ingestAttemptFailureKey(tenantID string, ownerID string, source string, collectorID string, batchID string) string {
+	if strings.TrimSpace(ownerID) == "" {
+		ownerID = "local"
+	}
+	return path.Join(
+		s.Prefix,
+		"tenants",
+		tenantID,
+		"ingest",
+		objectSegment(source),
+		"attempt-failures",
+		objectSegment(ownerID),
+		objectSegment(collectorID),
+		objectSegment(batchID)+".parquet",
+	)
+}
+
 func (s *TenantStore) legacyIngestIdempotencyKey(tenantID string, source string, idempotencyKey string) string {
 	return path.Join(s.Prefix, "tenants", tenantID, "ingest", objectSegment(source), "idempotency", objectSegment(idempotencyKey)+".parquet")
 }
 
 func (s *TenantStore) collectorStatusKey(tenantID string, source string, collectorID string) string {
 	return path.Join(s.Prefix, "tenants", tenantID, "ingest", objectSegment(source), "collectors", objectSegment(collectorID)+".parquet")
-}
-
-func (s *TenantStore) ingestMetadataManifestKey(tenantID string) string {
-	return path.Join(s.Prefix, "tenants", tenantID, "ingest", "metadata", "manifest.parquet")
-}
-
-func (s *TenantStore) ingestMetadataSegmentKey(tenantID string, firstLSN uint64, lastLSN uint64, contentHash string) string {
-	hash := contentHash
-	if len(hash) > 16 {
-		hash = hash[:16]
-	}
-	name := fmt.Sprintf("%020d-%020d-%s.parquet", firstLSN, lastLSN, hash)
-	return path.Join(s.Prefix, "tenants", tenantID, "ingest", "metadata", "segments", name)
-}
-
-func (s *TenantStore) ingestMetadataIndexKey(tenantID string, level int, firstLSN uint64, lastLSN uint64, contentHash string) string {
-	hash := contentHash
-	if len(hash) > 16 {
-		hash = hash[:16]
-	}
-	name := fmt.Sprintf("%020d-%020d-%s.parquet", firstLSN, lastLSN, hash)
-	return path.Join(s.Prefix, "tenants", tenantID, "ingest", "metadata", "index", fmt.Sprintf("l%d", level), name)
 }
 
 func (s *TenantStore) deadLetterPrefix(tenantID string, source string) string {

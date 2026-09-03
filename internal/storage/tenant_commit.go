@@ -14,7 +14,7 @@ import (
 func (s *TenantStore) CommitWithReport(ctx context.Context, tenantID string, mutations graph.Mutations, opts CommitOptions) (result CommitResult, err error) {
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.commit", append([]attribute.KeyValue{
 		tenantTraceAttr(tenantID),
-		attribute.Bool("graphdb.commit.ingest_barrier_enabled", s.IngestBarrier != nil),
+		attribute.Bool("graphdb.commit.ingest_barrier_enabled", s.ingestBarrier != nil),
 	}, append(commitOptionTraceAttrs(opts), mutationTraceAttrs(mutations)...)...)...)
 	defer func() {
 		span.SetAttributes(
@@ -29,9 +29,9 @@ func (s *TenantStore) CommitWithReport(ctx context.Context, tenantID string, mut
 	if err := ValidateTenantID(tenantID); err != nil {
 		return CommitResult{}, err
 	}
-	if s.IngestBarrier != nil {
+	if s.ingestBarrier != nil {
 		barrierCtx, barrierSpan := startStorageSpan(ctx, "graphdb.storage.commit.ingest_barrier", tenantTraceAttr(tenantID))
-		err = s.IngestBarrier(barrierCtx, tenantID)
+		err = s.ingestBarrier(barrierCtx, tenantID)
 		endStorageSpan(barrierSpan, err)
 		if err != nil {
 			return CommitResult{}, err
@@ -304,6 +304,9 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 	if err != nil {
 		return CommitResult{}, err
 	}
+	if err := evaluateIngestPreconditions(loaded.Graph, opts.ingestPreconditions, opts.ingestAcceptedAt); err != nil {
+		return CommitResult{}, err
+	}
 
 	var policyReport graph.ApplyReport
 	policyCtx, policySpan := startStorageSpan(ctx, "graphdb.storage.commit.resolve_source_policy", tenantTraceAttr(tenantID))
@@ -369,6 +372,9 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 		return CommitResult{}, err
 	}
 	report.Suppressed = append(policyReport.Suppressed, report.Suppressed...)
+	if opts.rejectSuppressed && len(report.Suppressed) > 0 {
+		return CommitResult{}, fmt.Errorf("%w: %d mutation conflicts", ErrIngestAtomicSuppressed, len(report.Suppressed))
+	}
 	quotaCtx, quotaSpan := startStorageSpan(ctx, "graphdb.storage.commit.check_quota_after_apply", tenantTraceAttr(tenantID))
 	err = s.checkQuotaAfterApply(quotaCtx, tenantID, loaded.Graph, nextGraph)
 	endStorageSpan(quotaSpan, err)

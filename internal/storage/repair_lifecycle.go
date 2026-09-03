@@ -3,7 +3,6 @@ package storage
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 )
 
@@ -71,7 +70,10 @@ func (s *TenantStore) repairTenantMetadata(ctx context.Context, tenantID string)
 	if err := ValidateTenantID(tenantID); err != nil {
 		return err
 	}
-	unlock := s.lockTenant(tenantID)
+	unlock, err := s.lockTenantMaintenance(ctx, tenantID)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	boundCtx, err := s.acquireAndBindWriterFence(ctx, tenantID)
 	if err != nil {
@@ -124,12 +126,4 @@ func stringSliceContains(values []string, want string) bool {
 		}
 	}
 	return false
-}
-
-func repairActionFailed(actionType string, err error) RepairAction {
-	return RepairAction{Type: actionType, Status: "failed", Message: err.Error()}
-}
-
-func repairActionApplied(actionType string, format string, args ...any) RepairAction {
-	return RepairAction{Type: actionType, Status: "applied", Message: fmt.Sprintf(format, args...)}
 }

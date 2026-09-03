@@ -318,6 +318,8 @@ func (g *Graph) applyConditionalEntityMutation(
 	mutation ConditionalEntityMutation,
 	version int64,
 	now time.Time,
+	uniqueValidator *uniqueEntityValidator,
+	fieldSpecsByKind map[string]map[string]FieldSpec,
 	tracker *mutationFingerprintTracker,
 	affected *uniqueStringCollector,
 	affectedEdges *uniqueStringCollector,
@@ -372,12 +374,16 @@ func (g *Graph) applyConditionalEntityMutation(
 			delete(next.Identity, field)
 		}
 	}
-	if err := g.applyEntitySchema(&next); err != nil {
+	fields, err := g.effectiveFieldsCached(next.Kind, fieldSpecsByKind)
+	if err != nil {
+		return err
+	}
+	if err := g.applyEntitySchemaWithSpecs(&next, fields); err != nil {
 		return err
 	}
 	next.Version = version
 	next.UpdatedAt = now
-	if err := g.validateUniqueEntity(next); err != nil {
+	if err := uniqueValidator.validate(next); err != nil {
 		return err
 	}
 	if err := g.validateIdentityIndexAvailable(next); err != nil {
@@ -387,6 +393,7 @@ func (g *Graph) applyConditionalEntityMutation(
 	clearEntityWriteMetadata(&next)
 	g.Entities[entityID] = next
 	g.addEntityToIndexes(entityID, next)
+	uniqueValidator.add(next)
 	affected.add(entityID)
 	return nil
 }

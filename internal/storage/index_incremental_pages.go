@@ -210,7 +210,7 @@ func (s *TenantStore) buildIncrementalEntityPages(ctx context.Context, tenantID 
 		attribute.Int("graphdb.index_update.entity_pages.page_specs", len(rawSpecs)),
 	)
 	mini := IndexCatalog{Version: version, EntityPages: rawSpecs}
-	s.decorateIndexCatalog(&mini, tenantID, IndexFormatParquet)
+	s.decorateIndexCatalog(&mini, tenantID)
 	endStorageSpan(decorateSpan, nil)
 
 	_, specsSpan := startStorageSpan(ctx, "graphdb.storage.index_update.entity_pages.merge_specs",

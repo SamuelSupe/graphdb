@@ -253,7 +253,11 @@ func validateDirectCommitRecord(tenantID string, request DirectCommitRequest, re
 		return fmt.Errorf("commit idempotency tenant mismatch: path tenant %q contains tenant %q", tenantID, record.TenantID)
 	}
 	if record.Request.IdempotencyKey != request.IdempotencyKey || !directCommitRequestEqual(record.Request, request) {
-		return fmt.Errorf("commit idempotency conflict for key %q: stored request differs from incoming request", request.IdempotencyKey)
+		return fmt.Errorf(
+			"%w for key %q: stored request differs from incoming request",
+			ErrIdempotencyConflict,
+			request.IdempotencyKey,
+		)
 	}
 	return nil
 }
@@ -270,21 +274,6 @@ func replayDirectCommitResult(record DirectCommitRecord) CommitResult {
 	result.Skipped = true
 	result.IdempotentReplay = true
 	return result
-}
-
-func directCommitRecordSameResult(stored DirectCommitRecord, incoming DirectCommitRecord) bool {
-	if !directCommitRequestEqual(stored.Request, incoming.Request) {
-		return false
-	}
-	storedResult, err := json.Marshal(stored.Result)
-	if err != nil {
-		return false
-	}
-	incomingResult, err := json.Marshal(incoming.Result)
-	if err != nil {
-		return false
-	}
-	return bytes.Equal(storedResult, incomingResult)
 }
 
 func directCommitRequestEqual(stored DirectCommitRequest, incoming DirectCommitRequest) bool {

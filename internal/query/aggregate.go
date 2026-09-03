@@ -1,75 +1,24 @@
 package query
 
-import "fmt"
+import (
+	"fmt"
 
-func aggregateResults(results []Result, specs []Aggregation) map[string]any {
+	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+)
+
+const maxAggregateBuckets = 10000
+
+func aggregateResults(results []Result, specs []Aggregation) (map[string]any, error) {
 	if len(specs) == 0 {
-		return nil
+		return nil, nil
 	}
 	acc := newAggregateAccumulator(specs)
 	for _, result := range results {
-		acc.add(result)
+		if err := acc.add(result); err != nil {
+			return nil, err
+		}
 	}
-	return acc.results()
-}
-
-func aggregateOne(results []Result, spec Aggregation) any {
-	switch spec.Op {
-	case "count":
-		return len(results)
-	case "count_by":
-		counts := map[string]int{}
-		for _, result := range results {
-			counts[fmt.Sprint(resultValue(result, spec.Field))]++
-		}
-		return counts
-	case "sum", "avg", "min", "max":
-		return numericAggregate(results, spec)
-	default:
-		return nil
-	}
-}
-
-func numericAggregate(results []Result, spec Aggregation) any {
-	var sum float64
-	var min float64
-	var max float64
-	count := 0
-	for _, result := range results {
-		value, ok := asFloat(resultValue(result, spec.Field))
-		if !ok {
-			continue
-		}
-		if count == 0 || value < min {
-			min = value
-		}
-		if count == 0 || value > max {
-			max = value
-		}
-		sum += value
-		count++
-	}
-	switch spec.Op {
-	case "sum":
-		return sum
-	case "avg":
-		if count == 0 {
-			return nil
-		}
-		return sum / float64(count)
-	case "min":
-		if count == 0 {
-			return nil
-		}
-		return min
-	case "max":
-		if count == 0 {
-			return nil
-		}
-		return max
-	default:
-		return nil
-	}
+	return acc.results(), nil
 }
 
 type aggregateAccumulator struct {
@@ -92,9 +41,21 @@ func newAggregateAccumulator(specs []Aggregation) *aggregateAccumulator {
 	return &aggregateAccumulator{specs: specs, states: make([]aggregateState, len(specs))}
 }
 
-func (a *aggregateAccumulator) add(result Result) {
+func (a *aggregateAccumulator) add(result Result) error {
+	return a.addValues(func(field string) any {
+		return resultValue(result, field)
+	})
+}
+
+func (a *aggregateAccumulator) addEntity(entity graph.Entity) error {
+	return a.addValues(func(field string) any {
+		return entityValue(entity, field)
+	})
+}
+
+func (a *aggregateAccumulator) addValues(valueFor func(string) any) error {
 	if a == nil {
-		return
+		return nil
 	}
 	for i, spec := range a.specs {
 		state := &a.states[i]
@@ -105,9 +66,13 @@ func (a *aggregateAccumulator) add(result Result) {
 			if state.counts == nil {
 				state.counts = map[string]int{}
 			}
-			state.counts[fmt.Sprint(resultValue(result, spec.Field))]++
+			key := fmt.Sprint(valueFor(spec.Field))
+			if _, exists := state.counts[key]; !exists && len(state.counts) >= maxAggregateBuckets {
+				return fmt.Errorf("%w: aggregate supports at most %d buckets", ErrLimitExceeded, maxAggregateBuckets)
+			}
+			state.counts[key]++
 		case "sum", "avg", "min", "max":
-			value, ok := asFloat(resultValue(result, spec.Field))
+			value, ok := asFloat(valueFor(spec.Field))
 			if !ok {
 				continue
 			}
@@ -121,6 +86,7 @@ func (a *aggregateAccumulator) add(result Result) {
 			state.count++
 		}
 	}
+	return nil
 }
 
 func (a *aggregateAccumulator) results() map[string]any {

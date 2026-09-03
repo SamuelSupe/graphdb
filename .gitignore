@@ -6,6 +6,7 @@ dist/
 soak-runs/
 capacity-runs/
 .ci-bin/
+.workflow/
 .idea/
 .DS_Store
 __pycache__/
@@ -14,5 +15,5 @@ __pycache__/
 /image/cmd/
 /image/linux-amd64/
 /image/linux-arm64/
-/git/
 /site/node_modules/
+/git/

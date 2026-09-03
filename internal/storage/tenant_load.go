@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
@@ -376,87 +375,28 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 		attribute.Int("graphdb.commit_segments.count", len(manifest.CommitSegments)),
 		attribute.Int("graphdb.commit_segments.load_concurrency", s.commitSegmentLoadConcurrency()),
 	)
-	segmentItems := 0
-	loadConcurrency := s.commitSegmentLoadConcurrency()
-	for start := 0; start < len(manifest.CommitSegments); start += loadConcurrency {
-		end := min(start+loadConcurrency, len(manifest.CommitSegments))
-		loaded := make([][]commitSegmentItem, end-start)
-		errs := make([]error, end-start)
-		var group sync.WaitGroup
-		group.Add(end - start)
-		for index := start; index < end; index++ {
-			batchIndex := index - start
-			segment := manifest.CommitSegments[index]
-			go func() {
-				defer group.Done()
-				loaded[batchIndex], errs[batchIndex] = s.loadCommitSegment(segmentsCtx, tenantID, segment)
-			}()
-		}
-		group.Wait()
-		for index, err := range errs {
-			if err == nil {
-				continue
-			}
-			for applied := 0; applied < index; applied++ {
-				segmentItems += len(loaded[applied])
-			}
-			segmentsSpan.SetAttributes(attribute.Int("graphdb.commit_segments.items", segmentItems))
-			endStorageSpan(segmentsSpan, err)
-			return loadedGraph{}, err
-		}
-		for _, items := range loaded {
-			segmentItems += len(items)
-			for _, item := range items {
-				if err := applyManifestCommit(g, item.Key, item.Commit); err != nil {
-					segmentsSpan.SetAttributes(attribute.Int("graphdb.commit_segments.items", segmentItems))
-					endStorageSpan(segmentsSpan, err)
-					return loadedGraph{}, err
-				}
-			}
-		}
-	}
+	segmentItems, err := s.applyCommitSegments(
+		segmentsCtx, tenantID, manifest.CommitSegments, g,
+	)
 	segmentsSpan.SetAttributes(attribute.Int("graphdb.commit_segments.items", segmentItems))
-	endStorageSpan(segmentsSpan, nil)
+	endStorageSpan(segmentsSpan, err)
+	if err != nil {
+		return loadedGraph{}, err
+	}
 
 	commitsCtx, commitsSpan := startStorageSpan(ctx, "graphdb.storage.load_commit_tail",
 		tenantTraceAttr(tenantID),
 		attribute.Int("graphdb.commit_keys.count", len(manifest.CommitKeys)),
+		attribute.Int("graphdb.commit_keys.load_concurrency", min(commitTailLoadConcurrency, len(manifest.CommitKeys))),
 	)
-	appliedCommits := 0
-	looseCommits := make(
-		[]commitSegmentItem, 0, len(manifest.CommitKeys),
+	looseCommits, appliedCommits, err := s.applyCommitTail(
+		commitsCtx, tenantID, manifest.CommitKeys, g,
 	)
-	for _, commitKey := range manifest.CommitKeys {
-		if err := s.validateTenantObjectKey(tenantID, commitKey); err != nil {
-			commitsSpan.SetAttributes(attribute.Int("graphdb.commit_keys.applied", appliedCommits))
-			endStorageSpan(commitsSpan, err)
-			return loadedGraph{}, err
-		}
-		commit, err := s.getCommitObject(commitsCtx, commitKey)
-		if err != nil {
-			err = fmt.Errorf("load commit %q: %w", commitKey, err)
-			commitsSpan.SetAttributes(attribute.Int("graphdb.commit_keys.applied", appliedCommits))
-			endStorageSpan(commitsSpan, err)
-			return loadedGraph{}, err
-		}
-		if commit.TenantID != tenantID {
-			err := errTenantCommitMismatch(tenantID, commitKey, commit.TenantID)
-			commitsSpan.SetAttributes(attribute.Int("graphdb.commit_keys.applied", appliedCommits))
-			endStorageSpan(commitsSpan, err)
-			return loadedGraph{}, err
-		}
-		if err := applyManifestCommit(g, commitKey, commit); err != nil {
-			commitsSpan.SetAttributes(attribute.Int("graphdb.commit_keys.applied", appliedCommits))
-			endStorageSpan(commitsSpan, err)
-			return loadedGraph{}, err
-		}
-		looseCommits = append(looseCommits, commitSegmentItem{
-			Key: commitKey, Commit: commit,
-		})
-		appliedCommits++
-	}
 	commitsSpan.SetAttributes(attribute.Int("graphdb.commit_keys.applied", appliedCommits))
-	endStorageSpan(commitsSpan, nil)
+	endStorageSpan(commitsSpan, err)
+	if err != nil {
+		return loadedGraph{}, err
+	}
 
 	if g.Version != manifest.Version {
 		return loadedGraph{}, fmt.Errorf("manifest version mismatch: manifest version %d loaded graph version %d", manifest.Version, g.Version)

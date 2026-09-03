@@ -21,8 +21,9 @@ result, err := client.Commit(ctx, graphdb.Mutations{
 }, &graphdb.CommitOptions{IdempotencyKey: "batch-001"})
 ```
 
-`Client.Ingest` waits for `committed`; use `Client.AcceptIngest` plus
-`Client.GetIngestBatchStatus` for the default asynchronous WAL path.
+`Client.Ingest` waits for `committed`; use `Client.SubmitIngest` plus
+`Client.GetIngestStatus` or `Client.WaitIngest` for the default asynchronous
+WAL path.
 
 Use `client.AsyncCommit(ctx, mutations)` when in-memory acceptance is
 sufficient and the caller does not require a durable per-request version.

@@ -81,6 +81,9 @@ func (s *TenantStore) ListEdges(ctx context.Context, tenantID string, options Ed
 			return result, nil
 		}
 	}
+	if options.SkipGraphFallback {
+		return EdgeScanResult{}, ErrGraphScanFallbackRequired
+	}
 	minVersion := manifestVersion
 	if options.MinVersion > minVersion {
 		minVersion = options.MinVersion
@@ -89,11 +92,7 @@ func (s *TenantStore) ListEdges(ctx context.Context, tenantID string, options Ed
 	if err != nil {
 		return EdgeScanResult{}, err
 	}
-	if cursorGraphFallback && loaded.Version != cursorVersion {
-		return EdgeScanResult{}, fmt.Errorf("cursor version %d is no longer available", cursorVersion)
-	}
-	edges, next := pageEdgeMap(g.Edges, loaded.Version, options, cursor)
-	return EdgeScanResult{TenantID: tenantID, Version: loaded.Version, Edges: edges, NextCursor: next}, nil
+	return ListEdgesFromGraph(ctx, tenantID, g, loaded, options)
 }
 
 func (s *TenantStore) listEdgesFromShards(ctx context.Context, tenantID string, version int64, catalog IndexCatalog, options EdgeScanOptions, cursor scanCursor) (EdgeScanResult, bool, error) {
@@ -201,15 +200,6 @@ func edgeMatchesSource(edge graph.Edge, source string) bool {
 type edgeShardTarget struct {
 	RelationType string
 	Shard        string
-}
-
-func edgeShardSpec(catalog IndexCatalog, relationType string, shard string) (EdgeShard, bool) {
-	for _, spec := range catalog.EdgeShards {
-		if spec.RelationType == relationType && spec.Shard == shard {
-			return spec, true
-		}
-	}
-	return EdgeShard{}, false
 }
 
 func edgeShardReadable(shard EdgeShardData, tenantID string, version int64, spec EdgeShard) bool {

@@ -132,6 +132,9 @@ func (s *TenantStore) ListEntities(ctx context.Context, tenantID string, options
 		stats.fallbackReason = "index_page_unavailable"
 	}
 	stats.path = "graph_fallback"
+	if options.SkipGraphFallback {
+		return EntityScanResult{}, ErrGraphScanFallbackRequired
+	}
 	minVersion := manifestVersion
 	if options.MinVersion > minVersion {
 		minVersion = options.MinVersion
@@ -156,10 +159,14 @@ func (s *TenantStore) ListEntities(ctx context.Context, tenantID string, options
 		attribute.Int("graphdb.scan.input_entities", len(g.Entities)),
 		attribute.String("graphdb.scan.fallback_strategy", "bounded_heap"),
 	)
-	entities, next := pageEntityMap(g.Entities, loaded.Version, options, cursor)
-	sortSpan.SetAttributes(attribute.Int("graphdb.scan.returned", len(entities)))
+	result, err = ListEntitiesFromGraph(ctx, tenantID, g, loaded, options)
+	if err != nil {
+		endStorageSpan(sortSpan, err)
+		return EntityScanResult{}, err
+	}
+	sortSpan.SetAttributes(attribute.Int("graphdb.scan.returned", len(result.Entities)))
 	endStorageSpan(sortSpan, nil)
-	return EntityScanResult{TenantID: tenantID, Version: loaded.Version, Entities: entities, NextCursor: next}, nil
+	return result, nil
 }
 
 type loadedEntityScanPage struct {
@@ -517,15 +524,6 @@ func entityMatchesSource(entity graph.Entity, source string) bool {
 		}
 	}
 	return false
-}
-
-func entityPageSpec(catalog IndexCatalog, shard string) (EntityPageSpec, bool) {
-	for _, spec := range catalog.EntityPages {
-		if spec.Shard == shard {
-			return spec, true
-		}
-	}
-	return EntityPageSpec{}, false
 }
 
 func entityPageReadable(page EntityPageData, tenantID string, version int64, spec EntityPageSpec) bool {

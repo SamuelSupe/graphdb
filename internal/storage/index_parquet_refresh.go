@@ -80,7 +80,7 @@ func (s *TenantStore) refreshParquetIndexesAfterCommit(ctx context.Context, tena
 		_, decorateSpan := startStorageSpan(buildCtx, "graphdb.storage.index_update.decorate_and_reuse",
 			tenantTraceAttr(tenantID),
 		)
-		s.decorateIndexCatalog(&artifacts.Catalog, tenantID, IndexFormatParquet)
+		s.decorateIndexCatalog(&artifacts.Catalog, tenantID)
 		s.reuseUnchangedIndexCatalogObjects(tenantID, &artifacts.Catalog, previous)
 		endStorageSpan(decorateSpan, nil)
 	}

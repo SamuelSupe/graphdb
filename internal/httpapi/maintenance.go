@@ -143,8 +143,11 @@ func (s *Server) maintainTenant(ctx context.Context, tenantID string, now time.T
 	} else {
 		config = storage.TenantConfigWithDefaults(config)
 	}
-	if s.IngestService != nil && s.IngestService.HasRecentTenantActivity(tenantID, now.Add(-ingestMaintenanceIdleWindow)) {
-		if reason, blocked := s.IngestService.CommitTailRecoveryReason(tenantID); blocked && boolValue(config.Maintenance.AutoCompact) {
+	if service, ok := s.IngestService.(interface {
+		HasRecentTenantActivity(string, time.Time) bool
+		CommitTailRecoveryReason(string) (storage.BackpressureReason, bool)
+	}); ok && service.HasRecentTenantActivity(tenantID, now.Add(-ingestMaintenanceIdleWindow)) {
+		if reason, blocked := service.CommitTailRecoveryReason(tenantID); blocked && boolValue(config.Maintenance.AutoCompact) {
 			decision := autoCompactDecision{
 				Compact:   true,
 				Reason:    "commit_tail_recovery",
@@ -227,6 +230,12 @@ func (s *Server) applyAutoCompactDecision(
 	report *MaintenanceReport,
 	tenantReport *TenantMaintenanceReport,
 ) storage.Manifest {
+	release, ok := s.enterScheduledMaintenance(tenantID, "compact", report, tenantReport)
+	if !ok {
+		return manifest
+	}
+	defer release()
+
 	var (
 		next storage.Manifest
 		err  error
@@ -252,7 +261,6 @@ func (s *Server) applyAutoCompactDecision(
 		})
 		return manifest
 	}
-	s.invalidate(tenantID)
 	report.Compacted++
 	tenantReport.Compacted = true
 	tenantReport.CompactReason = decision.Reason
@@ -330,6 +338,11 @@ func (s *Server) maybeRunGC(ctx context.Context, tenantID string, now time.Time,
 	if !s.gcDue(tenantID, now, interval) {
 		return
 	}
+	release, ok := s.enterScheduledMaintenance(tenantID, "gc", report, tenantReport)
+	if !ok {
+		return
+	}
+	defer release()
 	keepSnapshots := intValue(config.KeepSnapshots, 1)
 	gcReport, err := s.Store.RunGC(ctx, tenantID, storage.GCOptions{
 		KeepSnapshots:       keepSnapshots,
@@ -382,6 +395,21 @@ func (s *Server) maybeRebuildIndexes(ctx context.Context, tenantID string, confi
 	tenantReport.IndexTaskID = task.ID
 	tenantReport.IndexTaskReused = task.Phase != "queued"
 	s.auditInfo(ctx, "maintenance_index_rebuild_started", tenantID, map[string]any{"task_id": task.ID, "status": health.Status})
+}
+
+func (s *Server) enterScheduledMaintenance(tenantID string, action string, report *MaintenanceReport, tenantReport *TenantMaintenanceReport) (func(), bool) {
+	release, err := s.Store.TryAcquireMaintenance(tenantID)
+	if err == nil {
+		return release, true
+	}
+	if errors.Is(err, storage.ErrMaintenanceBusy) {
+		if tenantReport.Skipped == "" {
+			tenantReport.Skipped = "maintenance_busy"
+		}
+		return nil, false
+	}
+	report.addError(tenantID, action+"_admission", err)
+	return nil, false
 }
 
 func (s *Server) storageLayoutFindings(ctx context.Context, tenantID string, config storage.TenantMaintenanceConfig, report *MaintenanceReport) []StorageLayoutFinding {
