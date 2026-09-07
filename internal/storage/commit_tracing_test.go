@@ -32,7 +32,8 @@ func TestCommitTracesPreflightAndCriticalSection(t *testing.T) {
 
 func TestCommitTracesIncrementalIndexUpdatePhases(t *testing.T) {
 	ctx := context.Background()
-	store := newParquetIndexTenantStore(NewMemoryStore(), "test")
+	objects := newCountingReadStore(NewMemoryStore())
+	store := newParquetIndexTenantStore(objects, "test")
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
 		UpsertEntities: []graph.Entity{{
 			ID: "host:app-01", Kind: "host", Fields: graph.Fields{"hostname": "app-01"},
@@ -43,6 +44,7 @@ func TestCommitTracesIncrementalIndexUpdatePhases(t *testing.T) {
 	if _, err := store.RebuildIndexes(ctx, "tenant-a"); err != nil {
 		t.Fatalf("rebuild indexes: %v", err)
 	}
+	objects.Reset()
 
 	recorder := installStorageSpanRecorder(t)
 	result, err := store.CommitWithReport(ctx, "tenant-a", graph.Mutations{
@@ -79,7 +81,7 @@ func TestCommitTracesIncrementalIndexUpdatePhases(t *testing.T) {
 		"graphdb.storage.index_update.build_secondary_indexes",
 		"graphdb.storage.index_update.build_entity_pages",
 		"graphdb.storage.index_update.entity_pages.plan",
-		"graphdb.storage.index_update.entity_pages.load_previous",
+		"graphdb.storage.index_update.entity_pages.collect_from_graph",
 		"graphdb.storage.index_update.entity_pages.merge_changes",
 		"graphdb.storage.index_update.entity_pages.sort",
 		"graphdb.storage.index_update.entity_pages.content_hash",
@@ -105,18 +107,23 @@ func TestCommitTracesIncrementalIndexUpdatePhases(t *testing.T) {
 		t.Fatal("encoded index catalog bytes = 0")
 	}
 
-	loadPages := requireStorageSpan(t, spans, "graphdb.storage.index_update.entity_pages.load_previous")
-	assertStorageSpanAttribute(t, loadPages, "graphdb.index_update.entity_pages.pages_loaded", int64(1))
-	assertStorageSpanAttribute(t, loadPages, "graphdb.index_update.entity_pages.entities_loaded", int64(1))
-	decodedCacheHits := storageSpanInt64(t, loadPages, "graphdb.index_update.entity_pages.decoded_cache_hits")
-	parquetDecodes := storageSpanInt64(t, loadPages, "graphdb.index_update.entity_pages.parquet_decodes")
-	_ = storageSpanInt64(t, loadPages, "graphdb.index_update.entity_pages.parquet_admissions")
-	_ = storageSpanInt64(t, loadPages, "graphdb.index_update.entity_pages.parquet_admission_wait_ms")
-	_ = storageSpanInt64(t, loadPages, "graphdb.index_update.entity_pages.parquet_decode_work_ms")
-	if parquetDecodes == 0 && decodedCacheHits == 0 {
-		t.Fatal("entity page load reported neither a parquet decode nor a decoded-cache hit")
+	collectPages := requireStorageSpan(t, spans, "graphdb.storage.index_update.entity_pages.collect_from_graph")
+	assertStorageSpanAttribute(t, collectPages, "graphdb.index_update.phase_success", true)
+	assertStorageSpanAttribute(t, collectPages, "graphdb.index_update.entity_pages.source_version", result.Version)
+	assertStorageSpanAttribute(t, collectPages, "graphdb.index_update.entity_pages.graph_entities_scanned", int64(1))
+	assertStorageSpanAttribute(t, collectPages, "graphdb.index_update.entity_pages.entities_collected", int64(1))
+	if reads := objects.CountContains("/entities/pages/"); reads != 0 {
+		t.Fatalf("incremental rebuild read %d previous entity page objects, want none", reads)
+	}
+	for _, span := range spans {
+		if span.Name() == "graphdb.storage.index_update.entity_pages.load_previous" {
+			t.Fatal("graph-based rebuild still reported a previous-page load phase")
+		}
 	}
 	buildPages := requireStorageSpan(t, spans, "graphdb.storage.index_update.build_entity_pages")
+	assertStorageSpanAttribute(t, buildPages, "graphdb.index_update.entity_pages.build_source", "graph")
+	assertStorageSpanAttribute(t, buildPages, "graphdb.index_update.entity_pages.object_loads", int64(0))
+	assertStorageSpanAttribute(t, buildPages, "graphdb.index_update.entity_pages.parquet_decodes", int64(0))
 	assertStorageSpanAttribute(t, buildPages, "graphdb.index_update.entity_pages.changed_shards", int64(1))
 	assertStorageSpanAttribute(t, buildPages, "graphdb.index_update.entity_pages.entities_output", int64(1))
 }

@@ -12,14 +12,21 @@ import (
 )
 
 func (s *TenantStore) buildIncrementalEntityPages(ctx context.Context, tenantID string, previousVersion int64, previous []EntityPageSpec, before *graph.Graph, after *graph.Graph, entityIDs []string, version int64, now time.Time) ([]EntityPageData, []EntityPageSpec, error) {
+	if before.Version != previousVersion || after.Version != version {
+		return nil, nil, fmt.Errorf("incremental entity pages require graph versions %d and %d", previousVersion, version)
+	}
 	entityPagesSpan := trace.SpanFromContext(ctx)
+	entityPagesSpan.SetAttributes(
+		attribute.String("graphdb.index_update.entity_pages.build_source", "graph"),
+		attribute.Int("graphdb.index_update.entity_pages.object_loads", 0),
+		attribute.Int("graphdb.index_update.entity_pages.parquet_decodes", 0),
+	)
 
 	_, planSpan := startStorageSpan(ctx, "graphdb.storage.index_update.entity_pages.plan",
 		tenantTraceAttr(tenantID),
 		attribute.Int("graphdb.index_update.entity_pages.affected_entities", len(entityIDs)),
 		attribute.Int("graphdb.index_update.entity_pages.previous_specs", len(previous)),
 	)
-	previousByShard := entityPageSpecMap(IndexCatalog{EntityPages: previous})
 	changedByShard := map[string][]string{}
 	for _, entityID := range entityIDs {
 		_, oldOK := before.Entities[entityID]
@@ -31,139 +38,82 @@ func (s *TenantStore) buildIncrementalEntityPages(ctx context.Context, tenantID 
 		changedByShard[shard] = append(changedByShard[shard], entityID)
 	}
 	shards := sortedStringKeys(changedByShard)
-	physicalObjects := map[string]struct{}{}
-	previousPagesToLoad := 0
-	for _, shard := range shards {
-		spec, existed := previousByShard[shard]
-		if !existed {
-			continue
-		}
-		previousPagesToLoad++
-		key := firstIndexObjectKey(spec.Objects, "page", s.parquetEntityPageVersionKey(tenantID, previousVersion, spec.Shard))
-		if key != "" {
-			physicalObjects[key] = struct{}{}
-		}
-	}
 	planSpan.SetAttributes(
 		attribute.Int("graphdb.index_update.entity_pages.changed_shards", len(shards)),
-		attribute.Int("graphdb.index_update.entity_pages.previous_pages_to_load", previousPagesToLoad),
-		attribute.Int("graphdb.index_update.entity_pages.unique_physical_objects", len(physicalObjects)),
-		attribute.Int("graphdb.index_update.entity_pages.physical_object_reuses", max(previousPagesToLoad-len(physicalObjects), 0)),
+		attribute.Int("graphdb.index_update.entity_pages.previous_pages_to_load", 0),
 	)
 	endStorageSpan(planSpan, nil)
+	if len(shards) == 0 {
+		return nil, previous, ctx.Err()
+	}
 
-	type loadedEntityPage struct {
-		page    EntityPageData
-		existed bool
-	}
-	loadedByShard := make(map[string]loadedEntityPage, len(shards))
-	loadStats := &entityPageVisitTraceStats{uniqueObjects: map[string]struct{}{}}
-	decodeStats := &parquetDecodeTraceStats{}
-	loadCtx, loadSpan := startStorageSpan(ctx, "graphdb.storage.index_update.entity_pages.load_previous",
+	// The commit already owns the authoritative graph. Rebuilding only the
+	// affected shards avoids reading and decoding their previous packed pages.
+	_, collectSpan := startStorageSpan(ctx, "graphdb.storage.index_update.entity_pages.collect_from_graph",
 		tenantTraceAttr(tenantID),
-		attribute.Int64("graphdb.index_update.entity_pages.previous_version", previousVersion),
-		attribute.Int("graphdb.index_update.entity_pages.pages_requested", previousPagesToLoad),
-		attribute.Int("graphdb.index_update.entity_pages.unique_physical_objects", len(physicalObjects)),
+		attribute.Int64("graphdb.index_update.entity_pages.source_version", after.Version),
+		attribute.Int("graphdb.index_update.entity_pages.changed_shards", len(shards)),
 	)
-	loadCtx = withEntityPageVisitTraceStats(loadCtx, loadStats)
-	loadCtx = withParquetDecodeTraceStats(loadCtx, decodeStats)
-	loadedPages := 0
-	loadedEntities := 0
-	finishLoadSpan := func(loadErr error) {
-		admissions, admissionWait := decodeStats.snapshot()
-		decodeWork := loadStats.parquetDecodeDuration - admissionWait
-		if decodeWork < 0 {
-			decodeWork = 0
-		}
-		loadSpan.SetAttributes(
-			attribute.Bool("graphdb.index_update.phase_success", loadErr == nil),
-			attribute.Int("graphdb.index_update.entity_pages.pages_loaded", loadedPages),
-			attribute.Int("graphdb.index_update.entity_pages.entities_loaded", loadedEntities),
-			attribute.Int("graphdb.index_update.entity_pages.physical_object_reuses", max(previousPagesToLoad-len(physicalObjects), 0)),
-			attribute.Int("graphdb.index_update.entity_pages.decoded_cache_hits", loadStats.decodedCacheHits),
-			attribute.Int("graphdb.index_update.entity_pages.decoded_cache_misses", loadStats.decodedCacheMisses),
-			attribute.Int("graphdb.index_update.entity_pages.raw_cache_hits", loadStats.rawCacheHits),
-			attribute.Int("graphdb.index_update.entity_pages.object_loads", loadStats.objectLoads),
-			attribute.Int("graphdb.index_update.entity_pages.parquet_decodes", loadStats.parquetDecodes),
-			attribute.Int64("graphdb.index_update.entity_pages.parquet_decode_ms", loadStats.parquetDecodeDuration.Milliseconds()),
-			attribute.Int("graphdb.index_update.entity_pages.parquet_admissions", admissions),
-			attribute.Int64("graphdb.index_update.entity_pages.parquet_admission_wait_ms", admissionWait.Milliseconds()),
-			attribute.Int64("graphdb.index_update.entity_pages.parquet_decode_work_ms", decodeWork.Milliseconds()),
+	entitiesByShard := make(map[string][]graph.Entity, len(shards))
+	checked, collected := 0, 0
+	finishCollectSpan := func(collectErr error) {
+		collectSpan.SetAttributes(
+			attribute.Bool("graphdb.index_update.phase_success", collectErr == nil),
+			attribute.Int("graphdb.index_update.entity_pages.graph_entities_scanned", checked),
+			attribute.Int("graphdb.index_update.entity_pages.entities_collected", collected),
 		)
-		if loadErr != nil {
-			loadSpan.SetAttributes(attribute.String("graphdb.index_update.phase_failure_reason", loadErr.Error()))
+		if collectErr != nil {
+			collectSpan.SetAttributes(attribute.String("graphdb.index_update.phase_failure_reason", collectErr.Error()))
 		}
-		// The caller may recover this incremental-build failure by rebuilding
-		// all artifacts, so record it as phase data rather than an error status.
-		endStorageSpan(loadSpan, nil)
+		// The caller may recover an incremental-build failure with a full rebuild.
+		endStorageSpan(collectSpan, nil)
 	}
-	for _, shard := range shards {
-		spec, existed := previousByShard[shard]
-		page := EntityPageData{LayoutVersion: CurrentObjectLayoutVersion, TenantID: tenantID, Shard: shard}
-		if existed {
-			loaded, _, valid, err := s.loadValidatedParquetEntityPageObject(loadCtx, tenantID, previousVersion, spec)
-			if err != nil {
-				finishLoadSpan(err)
+	for id, entity := range after.Entities {
+		checked++
+		if checked&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				finishCollectSpan(err)
 				return nil, nil, err
 			}
-			if !valid {
-				err := fmt.Errorf("incremental entity page %s is not readable at version %d", shard, previousVersion)
-				finishLoadSpan(err)
-				return nil, nil, err
-			}
-			page = loaded
-			loadedPages++
-			loadedEntities += len(page.Entities)
 		}
-		loadedByShard[shard] = loadedEntityPage{page: page, existed: existed}
+		shard := entityShardID(id)
+		if _, changed := changedByShard[shard]; changed {
+			entitiesByShard[shard] = append(entitiesByShard[shard], graph.CopyEntity(entity))
+			collected++
+		}
 	}
-	finishLoadSpan(nil)
+	finishCollectSpan(nil)
 
 	_, mergeSpan := startStorageSpan(ctx, "graphdb.storage.index_update.entity_pages.merge_changes",
 		tenantTraceAttr(tenantID),
 		attribute.Int("graphdb.index_update.entity_pages.changed_shards", len(shards)),
 		attribute.Int("graphdb.index_update.entity_pages.affected_entities", len(entityIDs)),
-		attribute.Int("graphdb.index_update.entity_pages.entities_loaded", loadedEntities),
+		attribute.Int("graphdb.index_update.entity_pages.entities_collected", collected),
 	)
 	pages := make([]EntityPageData, 0, len(shards))
 	removed := map[string]struct{}{}
 	outputEntities := 0
 	for _, shard := range shards {
-		loaded := loadedByShard[shard]
-		page := loaded.page
-		existed := loaded.existed
-		entities := make(map[string]graph.Entity, len(page.Entities)+len(changedByShard[shard]))
-		for _, entity := range page.Entities {
-			entities[entity.ID] = entity
+		if err := ctx.Err(); err != nil {
+			mergeSpan.SetAttributes(
+				attribute.Bool("graphdb.index_update.phase_success", false),
+				attribute.String("graphdb.index_update.phase_failure_reason", err.Error()),
+			)
+			endStorageSpan(mergeSpan, nil)
+			return nil, nil, err
 		}
-		for _, entityID := range changedByShard[shard] {
-			delete(entities, entityID)
-			if entity, ok := after.Entities[entityID]; ok {
-				entities[entityID] = graph.CopyEntity(entity)
-			} else if !existed {
-				err := fmt.Errorf("incremental entity page %s is missing from the previous catalog", shard)
-				mergeSpan.SetAttributes(
-					attribute.Bool("graphdb.index_update.phase_success", false),
-					attribute.String("graphdb.index_update.phase_failure_reason", err.Error()),
-				)
-				endStorageSpan(mergeSpan, nil)
-				return nil, nil, err
-			}
-		}
+		entities := entitiesByShard[shard]
 		if len(entities) == 0 {
 			removed[shard] = struct{}{}
 			continue
 		}
-		page = EntityPageData{
+		page := EntityPageData{
 			LayoutVersion: CurrentObjectLayoutVersion,
 			TenantID:      tenantID,
 			Shard:         shard,
-			Entities:      make([]graph.Entity, 0, len(entities)),
+			Entities:      entities,
 			Version:       version,
 			UpdatedAt:     now,
-		}
-		for _, entity := range entities {
-			page.Entities = append(page.Entities, entity)
 		}
 		outputEntities += len(page.Entities)
 		pages = append(pages, page)
@@ -240,22 +190,11 @@ func (s *TenantStore) buildIncrementalEntityPages(ctx context.Context, tenantID 
 	specsSpan.SetAttributes(attribute.Int("graphdb.index_update.entity_pages.next_specs", len(next)))
 	endStorageSpan(specsSpan, nil)
 
-	admissions, admissionWait := decodeStats.snapshot()
-	decodeWork := loadStats.parquetDecodeDuration - admissionWait
-	if decodeWork < 0 {
-		decodeWork = 0
-	}
 	entityPagesSpan.SetAttributes(
 		attribute.Int("graphdb.index_update.entity_pages.changed_shards", len(shards)),
-		attribute.Int("graphdb.index_update.entity_pages.unique_physical_objects", len(physicalObjects)),
 		attribute.Int("graphdb.index_update.entity_pages.pages_built", len(pages)),
-		attribute.Int("graphdb.index_update.entity_pages.entities_loaded", loadedEntities),
+		attribute.Int("graphdb.index_update.entity_pages.graph_entities_scanned", checked),
 		attribute.Int("graphdb.index_update.entity_pages.entities_output", outputEntities),
-		attribute.Int("graphdb.index_update.entity_pages.parquet_decodes", loadStats.parquetDecodes),
-		attribute.Int64("graphdb.index_update.entity_pages.parquet_decode_ms", loadStats.parquetDecodeDuration.Milliseconds()),
-		attribute.Int("graphdb.index_update.entity_pages.parquet_admissions", admissions),
-		attribute.Int64("graphdb.index_update.entity_pages.parquet_admission_wait_ms", admissionWait.Milliseconds()),
-		attribute.Int64("graphdb.index_update.entity_pages.parquet_decode_work_ms", decodeWork.Milliseconds()),
 	)
 	return pages, next, nil
 }
