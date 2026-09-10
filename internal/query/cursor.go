@@ -47,10 +47,9 @@ func parseCursor(raw string) (cursorState, error) {
 	return cursor, nil
 }
 
-func validateCursor(cursor cursorState, version int64, request Request) error {
-	if cursor.Version != 0 && cursor.Version != version {
-		return fmt.Errorf("%w: cursor version %d does not match graph version %d", ErrInvalid, cursor.Version, version)
-	}
+// validateCursor permits continuation against the current graph version.
+// Pagination across commits does not provide snapshot consistency.
+func validateCursor(cursor cursorState, request Request) error {
 	if cursor.Query != "" && cursor.Query != cursorQueryHash(request) {
 		return fmt.Errorf("%w: cursor query does not match request", ErrInvalid)
 	}

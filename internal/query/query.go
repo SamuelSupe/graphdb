@@ -71,7 +71,7 @@ func ExecuteContextWithOptions(ctx context.Context, g *graph.Graph, request Requ
 		if err != nil {
 			return 0, err
 		}
-		return 0, validateCursor(cursor, g.Version, request)
+		return 0, validateCursor(cursor, request)
 	}); err != nil {
 		return Response{}, err
 	}
