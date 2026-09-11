@@ -10,15 +10,24 @@ import (
 )
 
 type maintenanceState struct {
-	mu       sync.Mutex
-	lastGC   map[string]time.Time
-	gcCursor map[string]string
+	mu             sync.Mutex
+	lastGC         map[string]time.Time
+	gcCursor       map[string]string
+	compactRetries map[string]compactRetryState
+}
+
+type compactRetryState struct {
+	version int64
+	delay   time.Duration
+	retryAt time.Time
 }
 
 const (
 	defaultMaintenanceGCMaxDeletes = 256
 	autoCompactObjectMinTail       = 16
 	ingestMaintenanceIdleWindow    = time.Minute
+	autoCompactRetryInitialDelay   = 30 * time.Second
+	autoCompactRetryMaxDelay       = 5 * time.Minute
 )
 
 type MaintenanceReport struct {
@@ -160,7 +169,7 @@ func (s *Server) maintainTenant(ctx context.Context, tenantID string, now time.T
 			}, report, &tenantReport)
 			tenantReport.Manifest = manifest.Version
 			tenantReport.CommitTail = storage.ManifestCommitTailLength(manifest)
-			if !tenantReport.Compacted {
+			if !tenantReport.Compacted && tenantReport.Skipped == "" {
 				tenantReport.Skipped = "ingest_active_recovery_failed"
 			}
 			return tenantReport
@@ -171,7 +180,7 @@ func (s *Server) maintainTenant(ctx context.Context, tenantID string, now time.T
 			}, report, &tenantReport)
 			tenantReport.Manifest = manifest.Version
 			tenantReport.CommitTail = storage.ManifestCommitTailLength(manifest)
-			if !tenantReport.Compacted {
+			if !tenantReport.Compacted && tenantReport.Skipped == "" {
 				tenantReport.Skipped = "ingest_active_compact_failed"
 			}
 			return tenantReport
@@ -236,6 +245,11 @@ func (s *Server) applyAutoCompactDecision(
 	}
 	defer release()
 
+	if !s.compactRetryDue(tenantID, manifest.Version, time.Now().UTC()) {
+		tenantReport.Skipped = "compact_backoff"
+		return manifest
+	}
+
 	var (
 		next storage.Manifest
 		err  error
@@ -254,13 +268,16 @@ func (s *Server) applyAutoCompactDecision(
 		action = "compact_published"
 	}
 	if err != nil {
+		retry := s.markCompactFailure(tenantID, manifest.Version, time.Now().UTC())
 		report.addError(tenantID, action, err)
 		s.auditError(ctx, "maintenance_compact_failed", tenantID, err, map[string]any{
 			"reason": decision.Reason, "current": decision.Current, "threshold": decision.Threshold,
 			"published_only": mode.publishedOnly, "recovery_compact": mode.recovery,
+			"retry_at": retry.retryAt, "retry_delay_ms": retry.delay.Milliseconds(),
 		})
 		return manifest
 	}
+	s.clearCompactRetry(tenantID)
 	report.Compacted++
 	tenantReport.Compacted = true
 	tenantReport.CompactReason = decision.Reason
@@ -272,6 +289,44 @@ func (s *Server) applyAutoCompactDecision(
 		"recovery_compact": mode.recovery,
 	})
 	return next
+}
+
+func (s *Server) compactRetryDue(tenantID string, version int64, now time.Time) bool {
+	state := s.maintenanceRuntime()
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	retry, ok := state.compactRetries[tenantID]
+	if !ok {
+		return true
+	}
+	// A new graph version writes different immutable snapshot keys and can
+	// escape a conflict on the old version without waiting for its backoff.
+	if retry.version != version {
+		delete(state.compactRetries, tenantID)
+		return true
+	}
+	return !now.Before(retry.retryAt)
+}
+
+func (s *Server) markCompactFailure(tenantID string, version int64, now time.Time) compactRetryState {
+	state := s.maintenanceRuntime()
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	previous := state.compactRetries[tenantID]
+	delay := autoCompactRetryInitialDelay
+	if previous.version == version && previous.delay > 0 {
+		delay = min(previous.delay*2, autoCompactRetryMaxDelay)
+	}
+	retry := compactRetryState{version: version, delay: delay, retryAt: now.Add(delay)}
+	state.compactRetries[tenantID] = retry
+	return retry
+}
+
+func (s *Server) clearCompactRetry(tenantID string) {
+	state := s.maintenanceRuntime()
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	delete(state.compactRetries, tenantID)
 }
 
 type autoCompactDecision struct {
@@ -511,6 +566,9 @@ func (s *Server) maintenanceRuntime() *maintenanceState {
 		}
 		if s.maintenance.gcCursor == nil {
 			s.maintenance.gcCursor = map[string]string{}
+		}
+		if s.maintenance.compactRetries == nil {
+			s.maintenance.compactRetries = map[string]compactRetryState{}
 		}
 	})
 	return s.maintenance

@@ -577,6 +577,7 @@ func (s *TenantStore) putSnapshotSchemaIfAbsentOrSame(ctx context.Context, key s
 }
 
 func (s *TenantStore) putShardedSnapshotCatalogIfAbsentOrSame(ctx context.Context, key string, catalog ShardedSnapshotCatalog) error {
+	catalog = normalizeShardedSnapshotCatalog(catalog)
 	data, err := marshalParquetShardedSnapshotCatalog(ctx, catalog)
 	if err != nil {
 		return err
@@ -591,10 +592,41 @@ func (s *TenantStore) putShardedSnapshotCatalogIfAbsentOrSame(ctx context.Contex
 		return err
 	}
 	decoded, err := decodeShardedSnapshotCatalogObject(ctx, existing)
-	if err != nil || shardedSnapshotCatalogContentHash(decoded) != shardedSnapshotCatalogContentHash(catalog) {
+	if err != nil {
+		return fmt.Errorf("%w: decode existing snapshot catalog %q: %w", ErrConflict, key, err)
+	}
+	if !equivalentShardedSnapshotCatalog(decoded, catalog) {
 		return fmt.Errorf("%w: object %q already exists with different content", ErrConflict, key)
 	}
 	return nil
+}
+
+func equivalentShardedSnapshotCatalog(left, right ShardedSnapshotCatalog) bool {
+	// Decode and verify the original order-sensitive hash before calling this.
+	// Older writers emitted edge shards in arbitrary order; changing the disk
+	// hash or normalizing that order on decode would invalidate those files.
+	return sameShardedSnapshotCatalogMetadata(left, right) &&
+		sameSnapshotCatalogSpecs(left.EntityPages, right.EntityPages) &&
+		sameSnapshotCatalogSpecs(left.EdgeShards, right.EdgeShards)
+}
+
+func sameSnapshotCatalogSpecs[T comparable](left, right []T) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	// Compare complete specs, including counts and content hashes. Count each
+	// occurrence so duplicate entries cannot hide a missing or changed shard.
+	counts := make(map[T]int, len(left))
+	for _, spec := range left {
+		counts[spec]++
+	}
+	for _, spec := range right {
+		if counts[spec] == 0 {
+			return false
+		}
+		counts[spec]--
+	}
+	return true
 }
 
 func decodeSnapshotSchemaObject(ctx context.Context, data []byte) (snapshotSchemaData, error) {
