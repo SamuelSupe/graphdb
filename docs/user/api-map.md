@@ -13,9 +13,13 @@ This is a user-facing endpoint map. The detailed schema contract is
 | `GET` | `/v1/readiness` | Traffic readiness; returns HTTP 503 when the object store or PostgreSQL coordinator is unavailable. |
 | `GET` | `/metrics` | Prometheus metrics. |
 | `GET` | `/openapi.yaml` | OpenAPI contract. |
-| `GET` | `/debug/pprof/` | Optional admin-listener-only profiling index; disabled by default. |
-| `GET` | `/debug/pprof/profile?seconds=30` | Optional admin-listener-only CPU profile. |
-| `GET` | `/debug/pprof/trace?seconds=1` | Optional admin-listener-only execution trace. |
+| `GET` | `/debug/pprof/` | Optional profiling index; disabled by default. |
+| `GET` | `/debug/pprof/profile?seconds=30` | Optional CPU profile. |
+| `GET` | `/debug/pprof/trace?seconds=1` | Optional execution trace. |
+
+With `GRAPHDB_PPROF_ENABLED=true`, profiling routes use the admin listener if
+`GRAPHDB_ADMIN_ADDR` is configured, otherwise the combined listener. Keep these
+routes private and protected by gateway authentication/authorization.
 
 ## Tenant Lifecycle
 

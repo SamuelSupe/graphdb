@@ -10,10 +10,11 @@ listener directly.
 ## Secure Defaults
 
 - `GRAPHDB_PPROF_ENABLED=false` by default.
-- The compatibility listener at `GRAPHDB_ADDR` never exposes pprof.
+- Set `GRAPHDB_PPROF_ENABLED=true` to expose pprof on the admin listener, or
+  on the combined listener at `GRAPHDB_ADDR` when no admin address is configured.
 - Set `GRAPHDB_ADMIN_ADDR` to create separate data and admin listeners.
-- Enabling pprof requires a distinct `GRAPHDB_ADMIN_ADDR`; startup fails if it
-  is absent or equal to `GRAPHDB_ADDR`.
+- If configured, `GRAPHDB_ADMIN_ADDR` must differ from `GRAPHDB_ADDR`.
+  The separate data listener never exposes pprof.
 - PostgreSQL coordination never falls back to an uncoordinated writer. Direct
   commits fail closed when PostgreSQL is unavailable; the 1.3 WAL ingest path
   may finish local durable admission until its bounded WAL high-water policy
@@ -30,10 +31,24 @@ GRAPHDB_PPROF_ENABLED=false
 Bind the admin listener to loopback, a private pod interface, or a dedicated
 management network. Enable pprof temporarily only while diagnosing an incident.
 
+For a private combined listener with profiling enabled, leave
+`GRAPHDB_ADMIN_ADDR` unset or empty:
+
+```sh
+GRAPHDB_ADDR=127.0.0.1:8080
+GRAPHDB_ADMIN_ADDR=
+GRAPHDB_PPROF_ENABLED=true
+```
+
+Data APIs, tenant administration, and `/debug/pprof/` now share this listener.
+Restrict both management and profiling paths with network controls and gateway
+authentication/authorization; do not expose them to untrusted clients.
+
 ## Listener Responsibilities
 
 When `GRAPHDB_ADMIN_ADDR` is unset, GGraphDB keeps the 1.0-compatible combined
-listener, except that pprof remains disabled. When it is set:
+listener; pprof is disabled by default and follows `GRAPHDB_PPROF_ENABLED`.
+When the admin address is set:
 
 | Listener | Surface |
 | --- | --- |

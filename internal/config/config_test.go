@@ -224,20 +224,33 @@ func TestLoadIngestWALDefaultsAndDeploymentBoundary(t *testing.T) {
 	})
 }
 
-func TestLoadRequiresSeparateAdminListenerForPprof(t *testing.T) {
-	setLocalConfigEnv(t)
-	t.Setenv("GRAPHDB_PPROF_ENABLED", "true")
-	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "GRAPHDB_ADMIN_ADDR is required") {
-		t.Fatalf("Load err = %v, want admin addr validation", err)
-	}
-
-	t.Setenv("GRAPHDB_ADMIN_ADDR", "127.0.0.1:8081")
-	cfg, err := Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !cfg.PprofEnabled || cfg.AdminAddr != "127.0.0.1:8081" {
-		t.Fatalf("admin config = addr %q pprof %t", cfg.AdminAddr, cfg.PprofEnabled)
+func TestLoadPprofWithCombinedOrSeparateListener(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		adminAddr string
+		enabled   bool
+	}{
+		{"combined_disabled", "", false},
+		{"combined_enabled", "", true},
+		{"separate_disabled", "127.0.0.1:8081", false},
+		{"separate_enabled", "127.0.0.1:8081", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			setLocalConfigEnv(t)
+			t.Setenv("GRAPHDB_ADMIN_ADDR", tt.adminAddr)
+			pprof := "false"
+			if tt.enabled {
+				pprof = "true"
+			}
+			t.Setenv("GRAPHDB_PPROF_ENABLED", pprof)
+			cfg, err := Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.PprofEnabled != tt.enabled || cfg.AdminAddr != tt.adminAddr {
+				t.Fatalf("admin config = addr %q pprof %t", cfg.AdminAddr, cfg.PprofEnabled)
+			}
+		})
 	}
 }
 

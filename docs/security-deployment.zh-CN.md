@@ -9,10 +9,11 @@ GGraphDB listener。
 ## 安全默认值
 
 - 默认 `GRAPHDB_PPROF_ENABLED=false`。
-- `GRAPHDB_ADDR` 兼容监听永不暴露 pprof。
+- 设置 `GRAPHDB_PPROF_ENABLED=true` 后，pprof 在管理 listener 开放；
+  未配置管理地址时，在 `GRAPHDB_ADDR` 合并 listener 开放。
 - 配置 `GRAPHDB_ADMIN_ADDR` 后，数据面和管理面使用独立 listener。
-- 启用 pprof 时必须配置不同于 `GRAPHDB_ADDR` 的
-  `GRAPHDB_ADMIN_ADDR`，否则启动失败。
+- 如果配置了 `GRAPHDB_ADMIN_ADDR`，其值必须不同于 `GRAPHDB_ADDR`。
+  独立的数据 listener 始终不开放 pprof。
 - PostgreSQL coordinator 不可用时绝不回退到未协调 writer。直接 commit 仍
   fail-closed；1.3 WAL ingest 可以继续本地 durable 准入，直到有界 WAL 高水位
   在写入新 payload 前拒绝请求。
@@ -28,10 +29,21 @@ GRAPHDB_PPROF_ENABLED=false
 管理 listener 应只绑定 loopback、Pod 私有网卡或独立管理网络。pprof
 只在故障诊断期间临时启用。
 
+如需在私有合并端口启用 pprof，可移除 `GRAPHDB_ADMIN_ADDR` 或将其设为空：
+
+```sh
+GRAPHDB_ADDR=127.0.0.1:8080
+GRAPHDB_ADMIN_ADDR=
+GRAPHDB_PPROF_ENABLED=true
+```
+
+此时数据接口、租户管理接口和 `/debug/pprof/` 共用该端口。必须通过网络
+访问限制及网关鉴权保护管理和 profiling 路径，不要向不可信客户端开放。
+
 ## Listener 职责
 
-未设置 `GRAPHDB_ADMIN_ADDR` 时，除默认关闭 pprof 外，仍保持 1.0
-兼容的合并 listener。设置后：
+未设置 `GRAPHDB_ADMIN_ADDR` 时，保持 1.0 兼容的合并 listener；pprof 默认
+关闭，可通过 `GRAPHDB_PPROF_ENABLED` 开启。设置管理地址后：
 
 | Listener | 接口范围 |
 | --- | --- |

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -86,6 +87,53 @@ func TestServeContextReleasesWriterLeaseOnGracefulShutdown(t *testing.T) {
 	}
 }
 
+func TestNewHTTPServerCombinedPprof(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		name := "disabled"
+		if enabled {
+			name = "enabled"
+		}
+		t.Run(name, func(t *testing.T) {
+			cfg := config.Config{Addr: "127.0.0.1:0", Mode: "writer", PprofEnabled: enabled}
+			store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+			server := newHTTPServer(cfg, &httpapi.Server{Store: store, Mode: cfg.Mode})
+			for _, request := range []struct {
+				method string
+				path   string
+				body   string
+				status int
+			}{
+				{http.MethodPost, "/v1/tenants", `{"tenant_id":"tenant-a"}`, http.StatusOK},
+				{http.MethodPost, "/v1/commits", `{"mutations":{"upsert_entities":[{"id":"host:a","kind":"host"}]}}`, http.StatusOK},
+				{http.MethodGet, "/v1/entities/host:a", "", http.StatusOK},
+			} {
+				req := httptest.NewRequest(request.method, request.path, strings.NewReader(request.body))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-Tenant-ID", "tenant-a")
+				rr := httptest.NewRecorder()
+				server.Handler.ServeHTTP(rr, req)
+				if rr.Code != request.status {
+					t.Fatalf("%s %s: status=%d body=%s", request.method, request.path, rr.Code, rr.Body.String())
+				}
+			}
+			want := http.StatusNotFound
+			if enabled {
+				want = http.StatusOK
+			}
+			for _, request := range []struct{ method, path string }{
+				{http.MethodGet, "/debug/pprof/"},
+				{http.MethodGet, "/debug/pprof/heap?debug=1"},
+				{http.MethodPost, "/debug/pprof/symbol"},
+			} {
+				rr := httptestResponse(server.Handler, request.method, request.path)
+				if rr.Code != want {
+					t.Fatalf("%s %s: status=%d, want %d", request.method, request.path, rr.Code, want)
+				}
+			}
+		})
+	}
+}
+
 func TestNewSeparateHTTPServersUseExpectedHandlers(t *testing.T) {
 	cfg := config.Config{
 		Addr:         "127.0.0.1:0",
@@ -101,11 +149,20 @@ func TestNewSeparateHTTPServersUseExpectedHandlers(t *testing.T) {
 	if metrics.Code != http.StatusNotFound {
 		t.Fatalf("data metrics status=%d, want 404", metrics.Code)
 	}
+	dataPprof := httptestResponse(data.Handler, http.MethodGet, "/debug/pprof/")
+	if dataPprof.Code != http.StatusNotFound {
+		t.Fatalf("data pprof status=%d, want 404 even when enabled on admin", dataPprof.Code)
+	}
 
 	admin := newAdminHTTPServer(cfg, api)
 	pprof := httptestResponse(admin.Handler, http.MethodGet, "/debug/pprof/")
 	if pprof.Code != http.StatusOK {
 		t.Fatalf("admin pprof status=%d, want 200", pprof.Code)
+	}
+	cfg.PprofEnabled = false
+	disabled := newAdminHTTPServer(cfg, api)
+	if response := httptestResponse(disabled.Handler, http.MethodGet, "/debug/pprof/"); response.Code != http.StatusNotFound {
+		t.Fatalf("disabled admin pprof status=%d, want 404", response.Code)
 	}
 }
 

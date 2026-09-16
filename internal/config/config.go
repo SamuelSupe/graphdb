@@ -520,9 +520,6 @@ func Load() (Config, error) {
 	if err := cfg.validateIngest(); err != nil {
 		return Config{}, err
 	}
-	if cfg.PprofEnabled && cfg.AdminAddr == "" {
-		return Config{}, fmt.Errorf("GRAPHDB_ADMIN_ADDR is required when GRAPHDB_PPROF_ENABLED=true")
-	}
 	if cfg.AdminAddr != "" && cfg.AdminAddr == cfg.Addr {
 		return Config{}, fmt.Errorf("GRAPHDB_ADMIN_ADDR must differ from GRAPHDB_ADDR")
 	}

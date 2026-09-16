@@ -286,7 +286,7 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 }
 
 func newHTTPServer(cfg config.Config, api *httpapi.Server) *http.Server {
-	return newHTTPServerWithHandler(cfg.Addr, api.Handler())
+	return newHTTPServerWithHandler(cfg.Addr, api.CombinedHandler(cfg.PprofEnabled))
 }
 
 func newDataHTTPServer(cfg config.Config, api *httpapi.Server) *http.Server {
@@ -366,7 +366,7 @@ func printHelp() {
 Environment:
   GRAPHDB_ADDR=:8080
   GRAPHDB_ADMIN_ADDR=127.0.0.1:8081 (optional separate admin listener)
-  GRAPHDB_PPROF_ENABLED=false (requires GRAPHDB_ADMIN_ADDR)
+  GRAPHDB_PPROF_ENABLED=false (admin listener if configured, otherwise combined listener)
   GRAPHDB_MODE=all|writer|reader
   GRAPHDB_COORDINATION=local|postgres
   GRAPHDB_POSTGRES_DSN=postgres://user:password@host:5432/graphdb

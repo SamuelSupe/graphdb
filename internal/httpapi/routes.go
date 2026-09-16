@@ -11,7 +11,13 @@ import (
 
 // Handler preserves the 1.0 single-listener API surface, with pprof disabled.
 func (s *Server) Handler() http.Handler {
-	return s.handler(true, true, false)
+	return s.CombinedHandler(false)
+}
+
+// CombinedHandler exposes data and admin routes on one listener. Enabling
+// pprof also exposes profiling routes there; callers must restrict access.
+func (s *Server) CombinedHandler(enablePprof bool) http.Handler {
+	return s.handler(true, true, enablePprof)
 }
 
 // DataHandler exposes graph reads, writes, and schema reads.

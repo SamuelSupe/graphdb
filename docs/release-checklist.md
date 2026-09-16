@@ -75,7 +75,7 @@ summaries remain separate from the release workflow gates below.
 
 ## Security
 
-- [ ] pprof is disabled or private on a separate admin listener.
+- [ ] pprof is disabled or private and access-controlled on the admin/combined listener; never exposed on a separate data listener.
 - [ ] Gateway authenticates callers and overwrites `X-Tenant-ID`.
 - [ ] Admin paths require operator/admin RBAC and TLS.
 - [ ] Data/admin listeners, PostgreSQL, and object store are private.

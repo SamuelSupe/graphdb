@@ -3,6 +3,15 @@
 All notable GGraphDB changes are recorded here. Versions follow semantic
 versioning; release tags and binaries expose the exact build commit and date.
 
+## [Unreleased]
+
+### Added
+
+- `GRAPHDB_PPROF_ENABLED=true` can enable pprof on the combined listener when
+  `GRAPHDB_ADMIN_ADDR` is unset. With separate listeners, pprof remains confined
+  to the admin listener. Profiling is still disabled by default; restrict access
+  to profiling and administration routes when sharing a listener.
+
 ## [1.3.3] - 2026-09-07
 
 ### Improved

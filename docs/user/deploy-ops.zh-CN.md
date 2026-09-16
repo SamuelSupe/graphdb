@@ -53,7 +53,7 @@ GRAPHDB_PREFIX=graphdb
 
 - `GRAPHDB_ADDR=:8080`
 - `GRAPHDB_ADMIN_ADDR=`（空值保持 1.0 兼容的合并 listener）
-- `GRAPHDB_PPROF_ENABLED=false`（启用时必须使用独立管理 listener）
+- `GRAPHDB_PPROF_ENABLED=false`（启用后在管理 listener 开放；未配置管理地址时在合并 listener 开放，须限制 profiling 访问）
 - `GRAPHDB_PREFIX=graphdb`
 - `GRAPHDB_POLL_INTERVAL=15s`
 - `GRAPHDB_READER_CACHE_IDLE_TTL=5m`（独立于轮询间隔；设为 `0` 可关闭空闲图缓存淘汰）

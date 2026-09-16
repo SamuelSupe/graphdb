@@ -13,9 +13,13 @@
 | `GET` | `/v1/readiness` | 流量就绪状态；对象存储或 PostgreSQL coordinator 不可用时返回 HTTP 503。 |
 | `GET` | `/metrics` | Prometheus 指标。 |
 | `GET` | `/openapi.yaml` | OpenAPI 合同。 |
-| `GET` | `/debug/pprof/` | 可选的仅管理 listener profiling 入口，默认关闭。 |
-| `GET` | `/debug/pprof/profile?seconds=30` | 可选的仅管理 listener CPU profile。 |
-| `GET` | `/debug/pprof/trace?seconds=1` | 可选的仅管理 listener execution trace。 |
+| `GET` | `/debug/pprof/` | 可选的 profiling 入口，默认关闭。 |
+| `GET` | `/debug/pprof/profile?seconds=30` | 可选的 CPU profile。 |
+| `GET` | `/debug/pprof/trace?seconds=1` | 可选的 execution trace。 |
+
+`GRAPHDB_PPROF_ENABLED=true` 时，profiling 路由在管理 listener 开放；
+未配置 `GRAPHDB_ADMIN_ADDR` 时在合并 listener 开放。须保持私有访问，
+并通过网关鉴权保护这些接口。
 
 ## 租户生命周期
 

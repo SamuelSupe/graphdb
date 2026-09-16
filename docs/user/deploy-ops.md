@@ -58,7 +58,7 @@ Server:
 
 - `GRAPHDB_ADDR=:8080`
 - `GRAPHDB_ADMIN_ADDR=` (empty keeps the 1.0-compatible combined listener)
-- `GRAPHDB_PPROF_ENABLED=false` (requires a separate admin listener)
+- `GRAPHDB_PPROF_ENABLED=false` (when enabled, uses the admin listener if configured, otherwise the combined listener; restrict profiling access)
 - `GRAPHDB_PREFIX=graphdb`
 - `GRAPHDB_POLL_INTERVAL=15s`
 - `GRAPHDB_READER_CACHE_IDLE_TTL=5m` (independent of polling; `0` disables idle graph-cache eviction)

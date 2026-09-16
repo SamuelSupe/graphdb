@@ -114,7 +114,7 @@ func TestHTTPCompactRejectsWhenMaintenanceCapacityIsBusy(t *testing.T) {
 	}
 }
 
-func TestHTTPPprofEnabledOnlyOnAdminHandler(t *testing.T) {
+func TestHTTPPprofEnabledOnAdminHandler(t *testing.T) {
 	handler := (&Server{Mode: "all"}).AdminHandler(true)
 	heap := httptest.NewRecorder()
 	handler.ServeHTTP(heap, httptest.NewRequest(http.MethodGet, "/debug/pprof/heap?debug=1", nil))
