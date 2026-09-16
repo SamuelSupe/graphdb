@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,13 @@ func TestLoadSnapshotFromCatalogUsesBoundedConcurrency(t *testing.T) {
 		seen[shard] = struct{}{}
 		mutations.UpsertEntities = append(mutations.UpsertEntities, graph.Entity{ID: id, Kind: "host"})
 	}
+	mutations.UpsertRelationTypes = []graph.RelationType{{Name: "linked", FromKind: "host", ToKind: "host", Directed: true}}
+	for i := 1; i < len(mutations.UpsertEntities); i++ {
+		mutations.UpsertEdges = append(mutations.UpsertEdges, graph.Edge{
+			ID: "edge:" + strconv.Itoa(i), Type: "linked",
+			From: mutations.UpsertEntities[i-1].ID, To: mutations.UpsertEntities[i].ID,
+		})
+	}
 	if _, err := writer.Commit(ctx, "tenant-a", mutations, CommitOptions{}); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
@@ -36,26 +44,89 @@ func TestLoadSnapshotFromCatalogUsesBoundedConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("snapshot catalog: %v", err)
 	}
-	reads := &trackedSnapshotReadStore{ObjectStore: base, delay: 10 * time.Millisecond}
-	reader := NewTenantStore(reads, "test")
-	reader.SnapshotLoadConcurrency = 4
-	recorder := installStorageSpanRecorder(t)
-	snapshot, stats, err := reader.loadSnapshotFromCatalog(ctx, "tenant-a", catalog)
-	if err != nil {
-		t.Fatalf("load snapshot: %v", err)
+	for _, concurrency := range []int{1, 3, 6} {
+		t.Run(strconv.Itoa(concurrency), func(t *testing.T) {
+			reads := &trackedSnapshotReadStore{ObjectStore: base, delay: 10 * time.Millisecond}
+			reader := NewTenantStore(reads, "test")
+			reader.SnapshotLoadConcurrency = concurrency
+			recorder := installStorageSpanRecorder(t)
+			snapshot, stats, err := reader.loadSnapshotFromCatalog(ctx, "tenant-a", catalog)
+			if err != nil {
+				t.Fatalf("load snapshot: %v", err)
+			}
+			if len(snapshot.Entities) != len(mutations.UpsertEntities) || len(snapshot.Edges) != len(mutations.UpsertEdges) {
+				t.Fatalf("snapshot has %d entities and %d edges, want %d and %d", len(snapshot.Entities), len(snapshot.Edges), len(mutations.UpsertEntities), len(mutations.UpsertEdges))
+			}
+			if reads.MaxInflight() < min(2, concurrency) || reads.MaxInflight() > concurrency {
+				t.Fatalf("max concurrent reads = %d, want %d..%d", reads.MaxInflight(), min(2, concurrency), concurrency)
+			}
+			if stats.entities != len(snapshot.Entities) || stats.edges != len(snapshot.Edges) {
+				t.Fatalf("trace stats = %#v", stats)
+			}
+			span := requireStorageSpan(t, recorder.Ended(), "graphdb.storage.load_snapshot_entity_pages")
+			assertStorageSpanAttribute(t, span, "graphdb.snapshot.load_concurrency", int64(concurrency))
+			assertStorageSpanAttribute(t, span, "graphdb.snapshot.entity_pages", int64(len(catalog.EntityPages)))
+			span = requireStorageSpan(t, recorder.Ended(), "graphdb.storage.load_snapshot_edge_shards")
+			assertStorageSpanAttribute(t, span, "graphdb.snapshot.edges", int64(len(snapshot.Edges)))
+		})
 	}
-	if len(snapshot.Entities) != len(mutations.UpsertEntities) {
-		t.Fatalf("entities = %d, want %d", len(snapshot.Entities), len(mutations.UpsertEntities))
+}
+
+func TestSnapshotWorkersPropagateErrorsAndCancellation(t *testing.T) {
+	want := errors.New("snapshot part failed")
+	for _, concurrency := range []int{1, 4} {
+		t.Run(strconv.Itoa(concurrency), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err := runSnapshotPartsWithConcurrency(ctx, 16, concurrency, func(workCtx context.Context, index int) error {
+				if index == 0 {
+					return want
+				}
+				<-workCtx.Done()
+				return workCtx.Err()
+			})
+			if !errors.Is(err, want) {
+				t.Fatalf("worker error = %v, want %v", err, want)
+			}
+			cancel()
+			if err := runSnapshotPartsWithConcurrency(ctx, 16, concurrency, func(context.Context, int) error { return nil }); !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled workers error = %v", err)
+			}
+		})
 	}
-	if reads.MaxInflight() < 2 || reads.MaxInflight() > reader.SnapshotLoadConcurrency {
-		t.Fatalf("max concurrent reads = %d, want 2..%d", reads.MaxInflight(), reader.SnapshotLoadConcurrency)
+	if err := runSnapshotParts(context.Background(), 8, func(context.Context, int) error {
+		panic("snapshot write failed")
+	}); err == nil || !strings.Contains(err.Error(), "panic: snapshot write failed") {
+		t.Fatalf("worker panic error = %v", err)
 	}
-	if stats.entities != len(mutations.UpsertEntities) {
-		t.Fatalf("trace stats entities = %d", stats.entities)
+}
+
+func TestLoadSnapshotPartsRecoversReadPanic(t *testing.T) {
+	store := NewTenantStore(panicSnapshotReadStore{ObjectStore: NewMemoryStore()}, "test")
+	for _, part := range []string{"entity", "edge"} {
+		t.Run(part, func(t *testing.T) {
+			catalog := ShardedSnapshotCatalog{Version: 1}
+			if part == "entity" {
+				catalog.EntityPages = []SnapshotEntityPageSpec{{Key: store.snapshotEntityPageKey("tenant-a", 1, "00"), Shard: "00", Format: IndexFormatParquet}}
+			} else {
+				catalog.EdgeShards = []SnapshotEdgeShardSpec{{Key: store.snapshotEdgeShardKey("tenant-a", 1, "linked", "00"), Shard: "00", RelationType: "linked", Format: IndexFormatParquet}}
+			}
+			_, _, _, err := store.loadSnapshotParts(context.Background(), "tenant-a", catalog)
+			if err == nil || !strings.Contains(err.Error(), "panic: snapshot read failed") {
+				t.Fatalf("snapshot read panic error = %v", err)
+			}
+		})
 	}
-	span := requireStorageSpan(t, recorder.Ended(), "graphdb.storage.load_snapshot_entity_pages")
-	assertStorageSpanAttribute(t, span, "graphdb.snapshot.load_concurrency", int64(4))
-	assertStorageSpanAttribute(t, span, "graphdb.snapshot.entity_pages", int64(len(catalog.EntityPages)))
+}
+
+type panicSnapshotReadStore struct{ ObjectStore }
+
+func (panicSnapshotReadStore) Get(context.Context, string) ([]byte, error) {
+	panic("snapshot read failed")
+}
+
+func (panicSnapshotReadStore) GetWithMeta(context.Context, string) ([]byte, ObjectMeta, error) {
+	panic("snapshot read failed")
 }
 
 func TestReaderCacheIncrementallyReplaysCommitsAfterCachedSnapshot(t *testing.T) {

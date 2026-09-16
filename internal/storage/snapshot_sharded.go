@@ -5,18 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 
 	"go.opentelemetry.io/otel/attribute"
-	"golang.org/x/sync/errgroup"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
 	snapshotFormatParquetSharded   = "parquet-sharded"
 	snapshotSchemaFormatParquet    = "parquet"
 	defaultSnapshotLoadConcurrency = 8
+	snapshotPartConcurrency        = 4
 )
 
 type snapshotPartLoadStats struct {
@@ -40,6 +42,75 @@ func (stats *snapshotCatalogLoadStats) add(part snapshotPartLoadStats) {
 	if part.cacheHit {
 		stats.cacheHits++
 	}
+}
+
+func runSnapshotParts(ctx context.Context, count int, fn func(context.Context, int) error) error {
+	return runSnapshotPartsWithConcurrency(ctx, count, snapshotPartConcurrency, fn)
+}
+
+func runSnapshotPartsWithConcurrency(ctx context.Context, count, concurrency int, fn func(context.Context, int) error) error {
+	if count == 0 {
+		return nil
+	}
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	workers := min(max(1, concurrency), count)
+	jobs := make(chan int)
+	errCh := make(chan error, 1)
+	var group sync.WaitGroup
+	group.Add(workers)
+	for range workers {
+		go func() {
+			defer group.Done()
+			for {
+				select {
+				case <-workCtx.Done():
+					return
+				case index, ok := <-jobs:
+					if !ok {
+						return
+					}
+					if err := runSnapshotPart(workCtx, index, fn); err != nil {
+						select {
+						case errCh <- err:
+						default:
+						}
+						cancel()
+						return
+					}
+				}
+			}
+		}()
+	}
+
+dispatch:
+	for index := 0; index < count; index++ {
+		select {
+		case jobs <- index:
+		case <-workCtx.Done():
+			break dispatch
+		}
+	}
+	close(jobs)
+	group.Wait()
+	select {
+	case err := <-errCh:
+		return err
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func runSnapshotPart(ctx context.Context, index int, fn func(context.Context, int) error) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("panic: %v", recovered)
+		}
+	}()
+	return fn(ctx, index)
 }
 
 type ShardedSnapshotCatalog struct {
@@ -109,36 +180,51 @@ func (s *TenantStore) putShardedSnapshot(ctx context.Context, tenantID string, s
 		Schema:        SnapshotSchemaSpec{Key: schemaKey, Format: snapshotSchemaFormatParquet, ContentHash: snapshotSchemaContentHash(schema)},
 		UpdatedAt:     updatedAt,
 	}
-	for _, page := range buildEntityPagesFromEntities(snapshot.Entities, snapshot.Version) {
-		page.TenantID = tenantID
-		page.UpdatedAt = updatedAt
-		key := s.snapshotEntityPageKey(tenantID, snapshot.Version, page.Shard)
-		if err := s.putSnapshotParquetEntityPageIfAbsentOrSame(ctx, key, tenantID, page); err != nil {
-			return ShardedSnapshotCatalog{}, err
-		}
-		catalog.EntityPages = append(catalog.EntityPages, SnapshotEntityPageSpec{
-			Shard:       page.Shard,
-			Key:         key,
-			Format:      IndexFormatParquet,
-			EntityCount: len(page.Entities),
-			ContentHash: entityPageContentHash(page),
-		})
+	entityPages := buildEntityPagesFromEntities(snapshot.Entities, snapshot.Version)
+	edgeShards := buildEdgeShardsFromEdges(snapshot.Edges, snapshot.Version)
+	if len(entityPages) > 0 {
+		catalog.EntityPages = make([]SnapshotEntityPageSpec, len(entityPages))
 	}
-	for _, shard := range buildEdgeShardsFromEdges(snapshot.Edges, snapshot.Version) {
+	if len(edgeShards) > 0 {
+		catalog.EdgeShards = make([]SnapshotEdgeShardSpec, len(edgeShards))
+	}
+	if err := runSnapshotParts(ctx, len(entityPages)+len(edgeShards), func(workCtx context.Context, index int) error {
+		if index < len(entityPages) {
+			page := entityPages[index]
+			page.TenantID = tenantID
+			page.UpdatedAt = updatedAt
+			key := s.snapshotEntityPageKey(tenantID, snapshot.Version, page.Shard)
+			if err := s.putSnapshotParquetEntityPageIfAbsentOrSame(workCtx, key, tenantID, page); err != nil {
+				return err
+			}
+			catalog.EntityPages[index] = SnapshotEntityPageSpec{
+				Shard:       page.Shard,
+				Key:         key,
+				Format:      IndexFormatParquet,
+				EntityCount: len(page.Entities),
+				ContentHash: entityPageContentHash(page),
+			}
+			return nil
+		}
+		index -= len(entityPages)
+		shard := edgeShards[index]
 		shard.TenantID = tenantID
 		shard.UpdatedAt = updatedAt
 		key := s.snapshotEdgeShardKey(tenantID, snapshot.Version, shard.RelationType, shard.Shard)
-		if err := s.putSnapshotParquetEdgeShardIfAbsentOrSame(ctx, key, tenantID, shard); err != nil {
-			return ShardedSnapshotCatalog{}, err
+		if err := s.putSnapshotParquetEdgeShardIfAbsentOrSame(workCtx, key, tenantID, shard); err != nil {
+			return err
 		}
-		catalog.EdgeShards = append(catalog.EdgeShards, SnapshotEdgeShardSpec{
+		catalog.EdgeShards[index] = SnapshotEdgeShardSpec{
 			RelationType: shard.RelationType,
 			Shard:        shard.Shard,
 			Key:          key,
 			Format:       IndexFormatParquet,
 			EdgeCount:    len(shard.Edges),
 			ContentHash:  edgeShardContentHash(shard),
-		})
+		}
+		return nil
+	}); err != nil {
+		return ShardedSnapshotCatalog{}, err
 	}
 	if err := s.putShardedSnapshotCatalogIfAbsentOrSame(ctx, catalog.Key, catalog); err != nil {
 		return ShardedSnapshotCatalog{}, err
@@ -329,22 +415,15 @@ func (s *TenantStore) loadSnapshotFromCatalog(ctx context.Context, tenantID stri
 		CITypes:       append([]graph.CIType(nil), schema.CITypes...),
 		RelationTypes: append([]graph.RelationType(nil), schema.RelationTypes...),
 	}
-	pages, pageStats, err := s.loadSnapshotEntityPages(ctx, tenantID, catalog)
-	stats.objectLoadDuration += pageStats.objectLoadDuration
-	stats.decodeDuration += pageStats.decodeDuration
-	stats.cacheHits += pageStats.cacheHits
+	pages, shards, partStats, err := s.loadSnapshotParts(ctx, tenantID, catalog)
+	stats.objectLoadDuration += partStats.objectLoadDuration
+	stats.decodeDuration += partStats.decodeDuration
+	stats.cacheHits += partStats.cacheHits
 	if err != nil {
 		return graph.Snapshot{}, stats, err
 	}
 	for _, page := range pages {
 		snapshot.Entities = append(snapshot.Entities, page.Entities...)
-	}
-	shards, shardStats, err := s.loadSnapshotEdgeShards(ctx, tenantID, catalog)
-	stats.objectLoadDuration += shardStats.objectLoadDuration
-	stats.decodeDuration += shardStats.decodeDuration
-	stats.cacheHits += shardStats.cacheHits
-	if err != nil {
-		return graph.Snapshot{}, stats, err
 	}
 	for _, shard := range shards {
 		snapshot.Edges = append(snapshot.Edges, shard.Edges...)
@@ -365,92 +444,89 @@ func (s *TenantStore) loadSnapshotFromCatalog(ctx context.Context, tenantID stri
 	return snapshot, stats, nil
 }
 
-func (s *TenantStore) loadSnapshotEntityPages(ctx context.Context, tenantID string, catalog ShardedSnapshotCatalog) ([]EntityPageData, snapshotCatalogLoadStats, error) {
-	ctx, span := startStorageSpan(ctx, "graphdb.storage.load_snapshot_entity_pages",
+func (s *TenantStore) loadSnapshotParts(ctx context.Context, tenantID string, catalog ShardedSnapshotCatalog) ([]EntityPageData, []EdgeShardData, snapshotCatalogLoadStats, error) {
+	concurrency := s.snapshotLoadConcurrency()
+	_, pageSpan := startStorageSpan(ctx, "graphdb.storage.load_snapshot_entity_pages",
 		tenantTraceAttr(tenantID),
 		attribute.Int64("graphdb.snapshot.version", catalog.Version),
 		attribute.Int("graphdb.snapshot.entity_pages", len(catalog.EntityPages)),
-		attribute.Int("graphdb.snapshot.load_concurrency", s.snapshotLoadConcurrency()),
+		attribute.Int("graphdb.snapshot.load_concurrency", concurrency),
+	)
+	_, shardSpan := startStorageSpan(ctx, "graphdb.storage.load_snapshot_edge_shards",
+		tenantTraceAttr(tenantID),
+		attribute.Int64("graphdb.snapshot.version", catalog.Version),
+		attribute.Int("graphdb.snapshot.edge_shards", len(catalog.EdgeShards)),
+		attribute.Int("graphdb.snapshot.load_concurrency", concurrency),
 	)
 	pages := make([]EntityPageData, len(catalog.EntityPages))
-	parts := make([]snapshotPartLoadStats, len(catalog.EntityPages))
-	group, groupCtx := errgroup.WithContext(ctx)
-	group.SetLimit(s.snapshotLoadConcurrency())
-	for i, pageSpec := range catalog.EntityPages {
-		i, pageSpec := i, pageSpec
-		group.Go(func() error {
+	shards := make([]EdgeShardData, len(catalog.EdgeShards))
+	pageParts := make([]snapshotPartLoadStats, len(pages))
+	shardParts := make([]snapshotPartLoadStats, len(shards))
+	// Entity and edge objects share one limit, including while their reads overlap.
+	err := runSnapshotPartsWithConcurrency(ctx, len(pages)+len(shards), concurrency, func(workCtx context.Context, index int) error {
+		if index < len(pages) {
+			pageSpec := catalog.EntityPages[index]
 			if err := s.validateTenantObjectKey(tenantID, pageSpec.Key); err != nil {
 				return err
 			}
-			page, part, err := s.loadSnapshotEntityPageMeasured(groupCtx, tenantID, catalog.Version, pageSpec, true)
+			page, part, err := s.loadSnapshotEntityPageMeasured(trace.ContextWithSpan(workCtx, pageSpan), tenantID, catalog.Version, pageSpec, true)
+			pageParts[index] = part
 			if err != nil {
 				return err
 			}
 			if !shardedEntityPageReadable(page, tenantID, catalog.Version, pageSpec) {
 				return fmt.Errorf("snapshot entity page %q failed validation", pageSpec.Key)
 			}
-			pages[i], parts[i] = page, part
+			pages[index] = page
 			return nil
-		})
+		}
+		index -= len(pages)
+		shardSpec := catalog.EdgeShards[index]
+		if err := s.validateTenantObjectKey(tenantID, shardSpec.Key); err != nil {
+			return err
+		}
+		shard, part, err := s.loadSnapshotEdgeShardMeasured(trace.ContextWithSpan(workCtx, shardSpan), tenantID, catalog.Version, shardSpec)
+		shardParts[index] = part
+		if err != nil {
+			return err
+		}
+		if !shardedEdgeShardReadable(shard, tenantID, catalog.Version, shardSpec) {
+			return fmt.Errorf("snapshot edge shard %q failed validation", shardSpec.Key)
+		}
+		shards[index] = shard
+		return nil
+	})
+	pageStats, shardStats := snapshotCatalogLoadStats{}, snapshotCatalogLoadStats{}
+	for i, part := range pageParts {
+		pageStats.add(part)
+		pageStats.entities += len(pages[i].Entities)
 	}
-	err := group.Wait()
-	stats := snapshotCatalogLoadStats{}
-	for i, part := range parts {
-		stats.add(part)
-		stats.entities += len(pages[i].Entities)
+	for i, part := range shardParts {
+		shardStats.add(part)
+		shardStats.edges += len(shards[i].Edges)
 	}
-	span.SetAttributes(
-		attribute.Int("graphdb.snapshot.entities", stats.entities),
-		attribute.Int("graphdb.snapshot.cache_hits", stats.cacheHits),
-		attribute.Int64("graphdb.snapshot.object_load_total_ms", stats.objectLoadDuration.Milliseconds()),
-		attribute.Int64("graphdb.snapshot.parquet_decode_total_ms", stats.decodeDuration.Milliseconds()),
+	pageSpan.SetAttributes(
+		attribute.Int("graphdb.snapshot.entities", pageStats.entities),
+		attribute.Int("graphdb.snapshot.cache_hits", pageStats.cacheHits),
+		attribute.Int64("graphdb.snapshot.object_load_total_ms", pageStats.objectLoadDuration.Milliseconds()),
+		attribute.Int64("graphdb.snapshot.parquet_decode_total_ms", pageStats.decodeDuration.Milliseconds()),
 	)
-	endStorageSpan(span, err)
-	return pages, stats, err
-}
-
-func (s *TenantStore) loadSnapshotEdgeShards(ctx context.Context, tenantID string, catalog ShardedSnapshotCatalog) ([]EdgeShardData, snapshotCatalogLoadStats, error) {
-	ctx, span := startStorageSpan(ctx, "graphdb.storage.load_snapshot_edge_shards",
-		tenantTraceAttr(tenantID),
-		attribute.Int64("graphdb.snapshot.version", catalog.Version),
-		attribute.Int("graphdb.snapshot.edge_shards", len(catalog.EdgeShards)),
-		attribute.Int("graphdb.snapshot.load_concurrency", s.snapshotLoadConcurrency()),
+	shardSpan.SetAttributes(
+		attribute.Int("graphdb.snapshot.edges", shardStats.edges),
+		attribute.Int("graphdb.snapshot.cache_hits", shardStats.cacheHits),
+		attribute.Int64("graphdb.snapshot.object_load_total_ms", shardStats.objectLoadDuration.Milliseconds()),
+		attribute.Int64("graphdb.snapshot.parquet_decode_total_ms", shardStats.decodeDuration.Milliseconds()),
 	)
-	shards := make([]EdgeShardData, len(catalog.EdgeShards))
-	parts := make([]snapshotPartLoadStats, len(catalog.EdgeShards))
-	group, groupCtx := errgroup.WithContext(ctx)
-	group.SetLimit(s.snapshotLoadConcurrency())
-	for i, shardSpec := range catalog.EdgeShards {
-		i, shardSpec := i, shardSpec
-		group.Go(func() error {
-			if err := s.validateTenantObjectKey(tenantID, shardSpec.Key); err != nil {
-				return err
-			}
-			shard, part, err := s.loadSnapshotEdgeShardMeasured(groupCtx, tenantID, catalog.Version, shardSpec)
-			if err != nil {
-				return err
-			}
-			if !shardedEdgeShardReadable(shard, tenantID, catalog.Version, shardSpec) {
-				return fmt.Errorf("snapshot edge shard %q failed validation", shardSpec.Key)
-			}
-			shards[i], parts[i] = shard, part
-			return nil
-		})
+	endStorageSpan(pageSpan, err)
+	endStorageSpan(shardSpan, err)
+	stats := snapshotCatalogLoadStats{
+		objectLoadDuration: pageStats.objectLoadDuration + shardStats.objectLoadDuration,
+		decodeDuration:     pageStats.decodeDuration + shardStats.decodeDuration,
+		cacheHits:          pageStats.cacheHits + shardStats.cacheHits,
+		entities:           pageStats.entities,
+		edges:              shardStats.edges,
 	}
-	err := group.Wait()
-	stats := snapshotCatalogLoadStats{}
-	for i, part := range parts {
-		stats.add(part)
-		stats.edges += len(shards[i].Edges)
-	}
-	span.SetAttributes(
-		attribute.Int("graphdb.snapshot.edges", stats.edges),
-		attribute.Int("graphdb.snapshot.cache_hits", stats.cacheHits),
-		attribute.Int64("graphdb.snapshot.object_load_total_ms", stats.objectLoadDuration.Milliseconds()),
-		attribute.Int64("graphdb.snapshot.parquet_decode_total_ms", stats.decodeDuration.Milliseconds()),
-	)
-	endStorageSpan(span, err)
-	return shards, stats, err
+	return pages, shards, stats, err
 }
 
 func (s *TenantStore) snapshotLoadConcurrency() int {

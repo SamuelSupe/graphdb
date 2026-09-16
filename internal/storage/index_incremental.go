@@ -10,7 +10,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-func (s *TenantStore) updateIndexesAfterCommit(ctx context.Context, tenantID string, before *graph.Graph, after *graph.Graph, mutations graph.Mutations, report graph.ApplyReport, version int64) error {
+func (s *TenantStore) updateIndexesAfterCommit(ctx context.Context, tenantID string, before *graph.Graph, after *graph.Graph, mutations graph.Mutations, report graph.ApplyReport, version int64, rebuildOnGap bool) error {
 	updateSpan := trace.SpanFromContext(ctx)
 	incrementalEligible := canIncrementIndexes(mutations)
 	updateSpan.SetAttributes(
@@ -46,7 +46,23 @@ func (s *TenantStore) updateIndexesAfterCommit(ctx context.Context, tenantID str
 		updateSpan.SetAttributes(attribute.String("graphdb.index_update.result", "error"))
 		return err
 	}
-	err = s.refreshParquetIndexesAfterCommit(ctx, tenantID, catalog, catalogMeta, before, after, report, version)
+	if catalog.Version >= version {
+		updateSpan.SetAttributes(
+			attribute.String("graphdb.index_update.result", "skipped"),
+			attribute.String("graphdb.index_update.skip_reason", "catalog_already_current"),
+		)
+		return nil
+	}
+	if catalog.Version != version-1 {
+		if !rebuildOnGap {
+			updateSpan.SetAttributes(attribute.String("graphdb.index_update.result", "error"))
+			return fmt.Errorf("index catalog version %d does not match previous graph version %d", catalog.Version, version-1)
+		}
+		updateSpan.SetAttributes(attribute.Bool("graphdb.index_update.rebuild_on_gap", true))
+		_, err = s.RebuildIndexes(ctx, tenantID)
+	} else {
+		err = s.refreshParquetIndexesAfterCommit(ctx, tenantID, catalog, catalogMeta, before, after, report, version)
+	}
 	if err != nil {
 		updateSpan.SetAttributes(attribute.String("graphdb.index_update.result", "error"))
 		return err

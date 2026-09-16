@@ -262,7 +262,7 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(parse_qs(parsed_path.query)["write_queue_timeout_ms"], ["250"])
         self.assertEqual(parse_qs(parsed_path.query)["write_execution_timeout_ms"], ["500"])
         self.assertEqual(headers_lower["x-tenant-id"], "tenant-a")
-        self.assertEqual(headers_lower["user-agent"], "graphdb-python-sdk/1.3.3")
+        self.assertEqual(headers_lower["user-agent"], "graphdb-python-sdk/1.3.4")
         self.assertEqual(headers_lower["authorization"], "Bearer test-token")
         self.assertEqual(json.loads(body)["idempotency_key"], "idem-1")
 
