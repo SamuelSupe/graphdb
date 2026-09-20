@@ -14,6 +14,8 @@ func SupportsLazyRead(request Request, stats PlannerStats) bool {
 	case "traverse", "shortest_path":
 		return target.ID != "" &&
 			lazyPathDirectionsSupported(target, stats)
+	case "neighbors_page", "neighbors_count":
+		return forwardEdgeIndexAvailable(stats)
 	case "neighbors":
 		return target.ID != "" && lazyDirectionSupported(target.Direction, stats)
 	case "impact":

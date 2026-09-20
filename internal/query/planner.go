@@ -23,6 +23,17 @@ func PlanQueryWithStats(g *graph.Graph, request Request, stats PlannerStats) Pla
 		planMatch(&plan, g, request, stats)
 	case "pattern":
 		planPattern(&plan, g, request, stats)
+	case "neighbors_page", "neighbors_count":
+		plan.Strategy = "distinct-adjacency"
+		plan.Index = "edge_adjacency+entity_id"
+		parents, _ := distinctNeighborParents(request)
+		for _, parent := range parents {
+			part := request
+			part.ID = parent
+			plan.EstimatedRows += estimateFanout(g, part, stats)
+		}
+		plan.EstimatedCost = len(parents) + 2*plan.EstimatedRows
+		plan.Steps = append(plan.Steps, PlanStep{Name: "distinct-neighbor-targets", Detail: "existing targets; exact count before offset", Cost: plan.EstimatedCost})
 	case "neighbors":
 		plan.Strategy = "adjacency"
 		plan.Index = "edge_adjacency"

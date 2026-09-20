@@ -83,6 +83,8 @@ func ExecuteContextWithOptions(ctx context.Context, g *graph.Graph, request Requ
 		return run(executeMatch(g, request, plan, cursor, budget))
 	case "pattern":
 		return run(executePattern(g, request, plan, cursor, budget))
+	case "neighbors_page", "neighbors_count":
+		return run(executeDistinctNeighbors(g, request, cursor, budget))
 	case "neighbors":
 		return run(executeNeighbors(g, request, cursor, budget))
 	case "traverse":

@@ -211,3 +211,22 @@ func fieldsMatch(fields Fields, filters Fields) bool {
 	}
 	return true
 }
+
+// VisitOutEdges visits the adjacency index without materializing neighboring entities.
+// The caller must use an immutable query snapshot, like other graph read methods.
+func (g *Graph) VisitOutEdges(id string, visit func(Edge) (bool, error)) error {
+	for edgeID := range g.out[id] {
+		edge, ok := g.Edges[edgeID]
+		if !ok {
+			continue
+		}
+		more, err := visit(copyEdge(edge))
+		if err != nil {
+			return err
+		}
+		if !more {
+			break
+		}
+	}
+	return nil
+}

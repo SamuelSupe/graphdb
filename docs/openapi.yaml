@@ -2903,10 +2903,10 @@ components:
       properties:
         op:
           type: string
-          enum: [match, pattern, neighbors, traverse, shortest_path, impact, explain, profile]
+          enum: [match, pattern, neighbors, neighbors_page, neighbors_count, traverse, shortest_path, impact, explain, profile]
         target_op:
           type: string
-          enum: [match, pattern, neighbors, traverse, shortest_path, impact]
+          enum: [match, pattern, neighbors, neighbors_page, neighbors_count, traverse, shortest_path, impact]
         kind:
           type: string
         filters:
