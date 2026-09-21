@@ -168,6 +168,32 @@ eligible for safe, post-grace-period garbage collection.
   together after a process restart. If the volume is permanently lost, 1.3
   does not claim that a previously acknowledged request can be recovered.
 
+### Recovery memory boundaries
+
+Both local and PostgreSQL WAL writers scan records incrementally, checking
+CRC/LSN and indexing only identity, state, and disk locations. Startup does not
+retain all raw payloads or expand every pending graph request. Finalized/failed
+requests leave the index; pending requests pin their original ACCEPTED LSN so
+pruning cannot remove unloaded data. Replay starts only after the complete scan
+and owner validation.
+
+Replay lazily loads ACCEPTED/PREPARED data. All recovery workers share an
+**encoded-input budget** of `GRAPHDB_INGEST_QUEUE_MEMORY_MAX_BYTES` (256MiB by
+default); ordinary recovery batches also honor the flush count/byte thresholds.
+Payloads are released after each attempt, including retries, which reload the
+latest persisted PREPARED record. Unloaded requests still support status,
+idempotency, and wait-for-commit. Pending bytes continue to account for all
+unfinished ACCEPTED WAL bytes for admission backpressure, not resident memory.
+
+Persisted PREPARED groups and non-atomic CAS cohorts sharing an expected_version
+cannot be arbitrarily split. A single request or indivisible group exceeding
+the budget takes the entire recovery loading window and logs
+`ingest_recovery_oversized_group`. This is not a hard RSS/Go heap limit: allow
+headroom for the metadata index, a WAL read buffer (up to the 64MiB payload
+limit), JSON expansion, and storage execution. The scan still reads all retained
+WAL bytes; startup time is not independent of WAL size. WAL format, ownership,
+durable `202`, and SDK contracts are unchanged.
+
 ## Configuration and deployment
 
 The coordinated WAL profile requires generic S3-compatible object storage,

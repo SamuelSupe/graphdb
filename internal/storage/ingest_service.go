@@ -14,6 +14,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/semaphore"
 )
 
 var (
@@ -190,6 +191,7 @@ type walPendingStateEnvelope struct {
 
 type ingestPending struct {
 	envelope         walIngestEnvelope
+	recovery         *ingestRecoveryPayload
 	acceptedLSN      uint64
 	acceptedSequence uint64
 	estimated        time.Time
@@ -225,9 +227,10 @@ type ingestGenerationFlight struct {
 }
 
 type IngestService struct {
-	store  IngestStore
-	wal    *IngestWAL
-	config IngestServiceConfig
+	store          IngestStore
+	wal            *IngestWAL
+	config         IngestServiceConfig
+	recoveryMemory *semaphore.Weighted
 
 	mu               sync.RWMutex
 	active           map[string]*ingestPending
@@ -290,9 +293,10 @@ func OpenIngestService(store IngestStore, config IngestServiceConfig) (*IngestSe
 	)
 	config.WAL.Observer = config.Observer
 	config.WAL.Logger = config.Logger
-	wal, records, err := OpenIngestWAL(config.WAL)
+	var index ingestRecoveryIndex
+	wal, err := openIngestWAL(config.WAL, index.visit)
 	if err != nil {
-		recordIngestRecovery(config, "error", 0, 0, 0, recoveryStarted, err)
+		recordIngestRecovery(config, "error", index.records, 0, 0, recoveryStarted, err)
 		endStorageSpan(recoverySpan, err)
 		return nil, err
 	}
@@ -301,6 +305,7 @@ func OpenIngestService(store IngestStore, config IngestServiceConfig) (*IngestSe
 		store:            store,
 		wal:              wal,
 		config:           config,
+		recoveryMemory:   semaphore.NewWeighted(config.QueueMemoryBytes),
 		active:           map[string]*ingestPending{},
 		activeByStatus:   map[string]*ingestPending{},
 		accepting:        map[string]*ingestAcceptFlight{},
@@ -317,28 +322,20 @@ func OpenIngestService(store IngestStore, config IngestServiceConfig) (*IngestSe
 		runCtx:           runCtx,
 		cancel:           cancel,
 	}
-	recovered, err := service.recover(records)
+	recovered, err := service.installRecovered(&index)
 	if err != nil {
-		recordIngestRecovery(config, "error", len(records), 0, 0, recoveryStarted, err)
+		recordIngestRecovery(config, "error", index.records, 0, 0, recoveryStarted, err)
 		endStorageSpan(recoverySpan, err)
 		cancel()
 		_ = wal.Close()
 		return nil, err
 	}
 	if err := service.prune(context.Background()); err != nil {
-		recordIngestRecovery(config, "error", len(records), len(recovered), 0, recoveryStarted, err)
+		recordIngestRecovery(config, "error", index.records, len(recovered), 0, recoveryStarted, err)
 		endStorageSpan(recoverySpan, err)
 		cancel()
 		_ = wal.Close()
 		return nil, fmt.Errorf("prune recovered ingest WAL: %w", err)
-	}
-	go service.schedule()
-	for range config.FlushWorkers {
-		service.workers.Add(1)
-		go service.runWorker()
-	}
-	for _, pending := range recovered {
-		service.enqueueCh <- pending
 	}
 	prepared := 0
 	for _, pending := range recovered {
@@ -346,9 +343,14 @@ func OpenIngestService(store IngestStore, config IngestServiceConfig) (*IngestSe
 			prepared++
 		}
 	}
-	recordIngestRecovery(config, "ok", len(records), len(recovered), prepared, recoveryStarted, nil)
+	go service.schedule(recovered...)
+	for range config.FlushWorkers {
+		service.workers.Add(1)
+		go service.runWorker()
+	}
+	recordIngestRecovery(config, "ok", index.records, len(recovered), prepared, recoveryStarted, nil)
 	recoverySpan.SetAttributes(
-		attribute.Int("graphdb.ingest.recovery.records", len(records)),
+		attribute.Int("graphdb.ingest.recovery.records", index.records),
 		attribute.Int("graphdb.ingest.recovery.pending", len(recovered)),
 		attribute.Int("graphdb.ingest.recovery.prepared", prepared),
 	)
@@ -1087,68 +1089,22 @@ func (s *IngestService) Close(ctx context.Context) error {
 }
 
 func (s *IngestService) recover(records []IngestWALRecord) ([]*ingestPending, error) {
+	var index ingestRecoveryIndex
+	for _, record := range records {
+		if err := index.visit(record); err != nil {
+			return nil, err
+		}
+	}
+	return s.installRecovered(&index)
+}
+
+func (s *IngestService) installRecovered(index *ingestRecoveryIndex) ([]*ingestPending, error) {
 	if s.tenantLastActive == nil {
 		s.tenantLastActive = make(map[string]time.Time)
 	}
-	recovered := map[string]*ingestPending{}
-	for _, record := range records {
-		if record.Type == IngestWALPrepared {
-			var batch walPreparedBatchEnvelope
-			if err := json.Unmarshal(record.Payload, &batch); err == nil && len(batch.Items) > 0 {
-				for _, prepared := range batch.Items {
-					pending := recovered[prepared.RecordID]
-					if pending == nil || prepared.Prepared == nil {
-						return nil, fmt.Errorf("%w: incomplete prepared batch at LSN %d", ErrIngestWALCorrupt, record.LSN)
-					}
-					pending.envelope.State = IngestStatePrepared
-					pending.envelope.Prepared = prepared.Prepared
-					pending.envelope.Result = &prepared.Prepared.Result
-					pending.envelope.Error = ""
-					pending.state = IngestStatePrepared
-				}
-				s.highestLSN = max(s.highestLSN, record.LSN)
-				continue
-			}
-		}
-		var envelope walIngestEnvelope
-		if err := json.Unmarshal(record.Payload, &envelope); err != nil {
-			return nil, fmt.Errorf("%w: decode LSN %d: %v", ErrIngestWALCorrupt, record.LSN, err)
-		}
-		if envelope.RecordID == "" || (record.Type == IngestWALAccepted && envelope.TenantID == "") {
-			return nil, fmt.Errorf("%w: incomplete envelope at LSN %d", ErrIngestWALCorrupt, record.LSN)
-		}
-		s.highestLSN = max(s.highestLSN, record.LSN)
-		switch record.Type {
-		case IngestWALAccepted:
-			envelope.AcceptedLSN = record.LSN
-			pending := &ingestPending{
-				envelope:    envelope,
-				acceptedLSN: record.LSN,
-				estimated:   time.Now().UTC(),
-				bytes:       int64(len(record.Payload) + ingestWALHeaderBytes + ingestWALChecksumBytes),
-				state:       IngestStateAccepted,
-				done:        make(chan struct{}),
-			}
-			recovered[envelope.RecordID] = pending
-		case IngestWALPrepared, IngestWALPublished:
-			if pending := recovered[envelope.RecordID]; pending != nil {
-				pending.envelope.State = envelope.State
-				if envelope.Prepared != nil {
-					pending.envelope.Prepared = envelope.Prepared
-				}
-				if envelope.Result != nil {
-					pending.envelope.Result = envelope.Result
-				}
-				pending.envelope.Error = envelope.Error
-				pending.envelope.FinishedAt = envelope.FinishedAt
-				pending.state = envelope.State
-			}
-		case IngestWALFinalized, IngestWALFailed:
-			delete(recovered, envelope.RecordID)
-		}
-	}
-	out := make([]*ingestPending, 0, len(recovered))
-	for _, pending := range recovered {
+	s.highestLSN = index.highestLSN
+	out := make([]*ingestPending, 0, len(index.pending))
+	for _, pending := range index.pending {
 		if pending.envelope.WriterID == "" {
 			pending.envelope.WriterID = s.config.OwnerID
 		} else if pending.envelope.WriterID != s.config.OwnerID {
@@ -1241,7 +1197,7 @@ func (h *ingestDeadlineHeap) Pop() any {
 	return queue
 }
 
-func (s *IngestService) schedule() {
+func (s *IngestService) schedule(recovered ...*ingestPending) {
 	defer close(s.schedulerOK)
 	defer close(s.readyCh)
 	queues := map[string]*ingestTenantQueue{}
@@ -1282,6 +1238,13 @@ func (s *IngestService) schedule() {
 			heap.Fix(&deadlines, queue.index)
 		}
 	}
+	// Install the entire lightweight recovery backlog before dispatching. A
+	// worker must not see just a prefix of a persisted flush or CAS cohort while
+	// startup is still feeding the admission channel.
+	for _, pending := range recovered {
+		enqueue(pending)
+	}
+	recovered = nil
 
 	resetTimer := func() <-chan time.Time {
 		if deadlines.Len() == 0 {
@@ -1433,12 +1396,26 @@ func (s *IngestService) flushTenant(items []*ingestPending) []*ingestPending {
 				end++
 			}
 		}
-		end = s.adaptiveFlushEnd(items, start, end)
-		retry := s.flushTenantGroup(items[start:end])
-		if len(retry) > 0 {
-			return append(retry, items[end:]...)
+		for start < end {
+			batchEnd := end
+			if items[start].recovery == nil || items[start].envelope.Prepared == nil {
+				batchEnd = s.adaptiveFlushEnd(items, start, end)
+			}
+			batchEnd = s.recoveryFlushEnd(items, start, batchEnd)
+			release, err := s.loadRecoveryPayloads(items[start:batchEnd])
+			if err != nil {
+				if !errors.Is(err, context.Canceled) {
+					s.recordError(err)
+				}
+				return items[start:]
+			}
+			retry := s.flushTenantGroup(items[start:batchEnd])
+			release()
+			if len(retry) > 0 {
+				return append(retry, items[batchEnd:]...)
+			}
+			start = batchEnd
 		}
-		start = end
 	}
 	return nil
 }
@@ -1831,6 +1808,10 @@ func (s *IngestService) appendPreparedBatchState(
 	}
 	s.mu.Lock()
 	s.highestLSN = max(s.highestLSN, appendResult.LSN)
+	preparedRef := ingestWALRecordRef{
+		kind: IngestWALPrepared, lsn: appendResult.LSN, segment: appendResult.Segment,
+		offset: appendResult.Offset, bytes: int64(ingestWALHeaderBytes + len(payload) + ingestWALChecksumBytes),
+	}
 	for index, pending := range items {
 		if plans[index] == nil {
 			continue
@@ -1848,6 +1829,9 @@ func (s *IngestService) appendPreparedBatchState(
 		current.envelope.State = IngestStatePrepared
 		current.envelope.Prepared = plans[index]
 		current.envelope.Result = &plans[index].Result
+		if current.recovery != nil {
+			current.recovery.prepared = &preparedRef
+		}
 		current.envelope.Error = ""
 		current.state = IngestStatePrepared
 		current.err = nil

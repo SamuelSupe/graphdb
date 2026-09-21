@@ -11,6 +11,60 @@ import (
 	"time"
 )
 
+func TestIngestWALStreamingVisitorReleasesLockOnError(t *testing.T) {
+	config := testIngestWALConfig(t)
+	wal, _, err := OpenIngestWAL(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wal.Append(context.Background(), IngestWALAccepted, []byte("record")); err != nil {
+		t.Fatal(err)
+	}
+	if err := wal.Close(); err != nil {
+		t.Fatal(err)
+	}
+	want := errors.New("stop recovery")
+	if _, err := openIngestWAL(config, func(IngestWALRecord) error { return want }); !errors.Is(err, want) {
+		t.Fatalf("visitor error = %v", err)
+	}
+	wal, records, err := OpenIngestWAL(config)
+	if err != nil {
+		t.Fatalf("visitor failure leaked process lock: %v", err)
+	}
+	defer wal.Close()
+	if len(records) != 1 || string(records[0].Payload) != "record" {
+		t.Fatal("visitor failure changed WAL")
+	}
+}
+
+func TestIngestWALTruncatesHeaderOnlyFinalRecord(t *testing.T) {
+	config := testIngestWALConfig(t)
+	wal, _, err := OpenIngestWAL(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wal.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(config.Dir, ingestWALSegmentName(1))
+	frame := encodeIngestWALFrame(IngestWALAccepted, 1, []byte("unfinished"))
+	if err := os.WriteFile(path, frame[:ingestWALHeaderBytes], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wal, records, err := OpenIngestWAL(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wal.Close()
+	if len(records) != 0 {
+		t.Fatal("recovered incomplete record")
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Size() != 0 {
+		t.Fatalf("header-only tail was not repaired: %v", err)
+	}
+}
+
 func TestIngestWALConcurrentAppendsRecoverInLSNOrder(t *testing.T) {
 	config := testIngestWALConfig(t)
 	wal, records, err := OpenIngestWAL(config)

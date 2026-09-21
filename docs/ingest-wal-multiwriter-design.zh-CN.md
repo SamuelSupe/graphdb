@@ -140,6 +140,27 @@ version 已不再当前的 guarded 请求遵循上面的 cohort 终态规则，�
 - 进程重启后必须以相同稳定实例身份重新挂载原 WAL 卷。若该卷永久丢失，1.3 不
   承诺恢复此前已经确认的请求。
 
+### 恢复内存边界
+
+local 和 PostgreSQL WAL writer 均使用逐条扫描：校验 CRC/LSN 后只索引请求身份、
+状态和磁盘位置，不常驻所有记录的原始 payload，也不在启动时展开所有待恢复图数据。
+已 finalized/failed 的请求从索引移除；未完成请求保留原 ACCEPTED LSN，防止尚未
+加载的 payload 被 prune。全部扫描和 owner 校验完成后才启动回放。
+
+回放时按需读取 ACCEPTED/PREPARED，所有恢复 worker 共享
+`GRAPHDB_INGEST_QUEUE_MEMORY_MAX_BYTES`（默认 256MiB）的**编码输入量预算**；
+普通请求同时受 flush 请求数和字节阈值限制。一次执行完成或进入重试后释放图 payload，
+重试从最新持久化的 PREPARED 位置重新加载。未加载请求仍支持状态查询、幂等去重和
+等待提交。pending bytes 仍表示全部未完成 ACCEPTED 的 WAL 字节量，用于准入背压，
+不等于当前驻留内存。
+
+已持久化的 PREPARED 组、相同 expected_version 的非 atomic CAS cohort 不能随意
+拆分。单个请求或不可拆分组超过预算时，独占恢复加载窗口，并记录
+`ingest_recovery_oversized_group`。因此此预算不是 RSS/Go heap 硬上限：还需为轻量索引、
+单条 WAL 读取缓冲（payload 上限 64MiB）、JSON 展开及存储执行预留内存。扫描仍需读取
+全部留存 WAL；本优化不把启动时间变成与 WAL 大小无关，也不改变 WAL 格式、owner
+校验、durable `202` 或 SDK 合同。
+
 ## 配置与部署
 
 协调 WAL profile 要求 generic S3 兼容对象存储、PostgreSQL 协调、CAS writer 拓扑

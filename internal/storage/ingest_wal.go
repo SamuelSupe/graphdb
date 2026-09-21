@@ -187,29 +187,47 @@ type IngestWAL struct {
 	closeErr  error
 }
 
+// OpenIngestWAL returns an owned record snapshot for callers that need one.
+// Ingest service startup uses openIngestWAL's streaming visitor instead, since
+// this compatibility API necessarily retains every payload in the snapshot.
 func OpenIngestWAL(config IngestWALConfig) (*IngestWAL, []IngestWALRecord, error) {
-	if err := config.validate(); err != nil {
+	var records []IngestWALRecord
+	wal, err := openIngestWAL(config, func(record IngestWALRecord) error {
+		record.Payload = append([]byte(nil), record.Payload...)
+		records = append(records, record)
+		return nil
+	})
+	if err != nil {
 		return nil, nil, err
 	}
+	return wal, records, nil
+}
+
+// openIngestWAL visits validated records before starting the writer. Payload is
+// borrowed until the visitor returns; recovery must not retain that buffer.
+func openIngestWAL(config IngestWALConfig, visit func(IngestWALRecord) error) (*IngestWAL, error) {
+	if err := config.validate(); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(config.Dir, 0o700); err != nil {
-		return nil, nil, fmt.Errorf("create ingest WAL directory: %w", err)
+		return nil, fmt.Errorf("create ingest WAL directory: %w", err)
 	}
 	if err := os.Chmod(config.Dir, 0o700); err != nil {
-		return nil, nil, fmt.Errorf("secure ingest WAL directory: %w", err)
+		return nil, fmt.Errorf("secure ingest WAL directory: %w", err)
 	}
 	lockFile, err := os.OpenFile(filepath.Join(config.Dir, ingestWALLockFile), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return nil, nil, fmt.Errorf("open ingest WAL process lock: %w", err)
+		return nil, fmt.Errorf("open ingest WAL process lock: %w", err)
 	}
 	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = lockFile.Close()
-		return nil, nil, fmt.Errorf("%w: %v", ErrIngestWALLocked, err)
+		return nil, fmt.Errorf("%w: %v", ErrIngestWALLocked, err)
 	}
-	records, segments, nextLSN, totalBytes, err := recoverIngestWAL(config.Dir)
+	segments, nextLSN, totalBytes, err := scanIngestWAL(config.Dir, visit)
 	if err != nil {
 		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
 		_ = lockFile.Close()
-		return nil, nil, err
+		return nil, err
 	}
 	wal := &IngestWAL{
 		config:   config,
@@ -226,9 +244,9 @@ func OpenIngestWAL(config IngestWALConfig) (*IngestWAL, []IngestWALRecord, error
 		if closeErr == nil {
 			closeErr = err
 		}
-		return nil, nil, fmt.Errorf("open ingest WAL writer: %w", closeErr)
+		return nil, fmt.Errorf("open ingest WAL writer: %w", closeErr)
 	}
-	return wal, records, nil
+	return wal, nil
 }
 
 func (w *IngestWAL) Append(ctx context.Context, kind IngestWALRecordType, payload []byte) (result IngestWALAppendResult, err error) {
@@ -807,9 +825,22 @@ func (s *ingestWALWriterState) observeState(bufferBytes int) {
 }
 
 func recoverIngestWAL(dir string) ([]IngestWALRecord, []ingestWALSegment, uint64, int64, error) {
-	entries, err := os.ReadDir(dir)
+	var records []IngestWALRecord
+	segments, nextLSN, totalBytes, err := scanIngestWAL(dir, func(record IngestWALRecord) error {
+		record.Payload = append([]byte(nil), record.Payload...)
+		records = append(records, record)
+		return nil
+	})
 	if err != nil {
 		return nil, nil, 0, 0, err
+	}
+	return records, segments, nextLSN, totalBytes, nil
+}
+
+func scanIngestWAL(dir string, visit func(IngestWALRecord) error) ([]ingestWALSegment, uint64, int64, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, 0, 0, err
 	}
 	paths := make([]string, 0)
 	for _, entry := range entries {
@@ -820,8 +851,8 @@ func recoverIngestWAL(dir string) ([]IngestWALRecord, []ingestWALSegment, uint64
 		}
 	}
 	sort.Strings(paths)
-	records := make([]IngestWALRecord, 0)
 	segments := make([]ingestWALSegment, 0, len(paths))
+	var scratch []byte
 	var lastLSN uint64
 	var totalBytes int64
 	for index, path := range paths {
@@ -829,89 +860,90 @@ func recoverIngestWAL(dir string) ([]IngestWALRecord, []ingestWALSegment, uint64
 		if index == 0 {
 			lastLSN = startLSN - 1
 		} else if startLSN != lastLSN+1 {
-			return nil, nil, 0, 0, fmt.Errorf(
+			return nil, 0, 0, fmt.Errorf(
 				"%w: segment %q starts at LSN %d after LSN %d",
 				ErrIngestWALCorrupt, path, startLSN, lastLSN,
 			)
 		}
 		isLast := index == len(paths)-1
-		segmentRecords, size, err := recoverIngestWALSegment(path, isLast, lastLSN)
+		segmentLastLSN, size, err := scanIngestWALSegment(path, isLast, lastLSN, &scratch, visit)
 		if err != nil {
-			return nil, nil, 0, 0, err
+			return nil, 0, 0, err
 		}
 		segment := ingestWALSegment{path: path, startLSN: startLSN, size: size}
-		if len(segmentRecords) > 0 {
-			segment.maxLSN = segmentRecords[len(segmentRecords)-1].LSN
+		if segmentLastLSN > lastLSN {
+			segment.maxLSN = segmentLastLSN
 			lastLSN = segment.maxLSN
 		}
-		records = append(records, segmentRecords...)
 		segments = append(segments, segment)
 		totalBytes += size
 	}
-	return records, segments, lastLSN + 1, totalBytes, nil
+	return segments, lastLSN + 1, totalBytes, nil
 }
 
-func recoverIngestWALSegment(path string, isLast bool, previousLSN uint64) ([]IngestWALRecord, int64, error) {
+func scanIngestWALSegment(path string, isLast bool, previousLSN uint64, scratch *[]byte, visit func(IngestWALRecord) error) (uint64, int64, error) {
 	file, err := os.OpenFile(path, os.O_RDWR, 0o600)
 	if err != nil {
-		return nil, 0, err
+		return 0, 0, err
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return nil, 0, err
+		return 0, 0, err
 	}
 	size := info.Size()
 	var offset int64
 	var lastLSN = previousLSN
-	records := make([]IngestWALRecord, 0)
 	for offset < size {
-		recordOffset := offset
-		header := make([]byte, ingestWALHeaderBytes)
-		read, readErr := io.ReadFull(file, header)
+		record, readErr := readIngestWALRecord(file, filepath.Base(path), offset, lastLSN, scratch)
 		if readErr != nil {
-			if isLast && errors.Is(readErr, io.ErrUnexpectedEOF) {
-				truncatedSize, truncateErr := truncateIngestWALTail(file, path, recordOffset)
-				return records, truncatedSize, truncateErr
+			if isLast && (errors.Is(readErr, io.ErrUnexpectedEOF) || errors.Is(readErr, io.EOF)) {
+				truncatedSize, truncateErr := truncateIngestWALTail(file, path, offset)
+				return lastLSN, truncatedSize, truncateErr
 			}
-			return nil, 0, fmt.Errorf("%w: read header at %s:%d: %v", ErrIngestWALCorrupt, path, recordOffset, readErr)
+			return 0, 0, readErr
 		}
-		offset += int64(read)
-		if string(header[:4]) != ingestWALMagic || binary.BigEndian.Uint16(header[4:6]) != ingestWALFormatVersion {
-			return nil, 0, fmt.Errorf("%w: invalid header at %s:%d", ErrIngestWALCorrupt, path, recordOffset)
+		if err := visit(record); err != nil {
+			return 0, 0, err
 		}
-		kind := IngestWALRecordType(header[6])
-		lsn := binary.BigEndian.Uint64(header[8:16])
-		payloadBytes := binary.BigEndian.Uint32(header[16:20])
-		if !validIngestWALRecordType(kind) || payloadBytes > ingestWALMaxPayload || lsn != lastLSN+1 {
-			return nil, 0, fmt.Errorf("%w: invalid record metadata at %s:%d", ErrIngestWALCorrupt, path, recordOffset)
-		}
-		body := make([]byte, int(payloadBytes)+ingestWALChecksumBytes)
-		read, readErr = io.ReadFull(file, body)
-		if readErr != nil {
-			if isLast && errors.Is(readErr, io.ErrUnexpectedEOF) {
-				truncatedSize, truncateErr := truncateIngestWALTail(file, path, recordOffset)
-				return records, truncatedSize, truncateErr
-			}
-			return nil, 0, fmt.Errorf("%w: read payload at %s:%d: %v", ErrIngestWALCorrupt, path, recordOffset, readErr)
-		}
-		offset += int64(read)
-		payload := body[:payloadBytes]
-		wantCRC := binary.BigEndian.Uint32(body[payloadBytes:])
-		checksumInput := append(append([]byte(nil), header...), payload...)
-		if crc32.Checksum(checksumInput, crc32.MakeTable(crc32.Castagnoli)) != wantCRC {
-			return nil, 0, fmt.Errorf("%w: checksum mismatch at %s:%d", ErrIngestWALCorrupt, path, recordOffset)
-		}
-		records = append(records, IngestWALRecord{
-			Type:    kind,
-			LSN:     lsn,
-			Segment: filepath.Base(path),
-			Offset:  recordOffset,
-			Payload: append([]byte(nil), payload...),
-		})
-		lastLSN = lsn
+		offset += int64(ingestWALHeaderBytes + len(record.Payload) + ingestWALChecksumBytes)
+		lastLSN = record.LSN
 	}
-	return records, size, nil
+	return lastLSN, size, nil
+}
+
+var ingestWALCRCTable = crc32.MakeTable(crc32.Castagnoli)
+
+// readIngestWALRecord is shared by sequential recovery and lazy payload reads.
+// Its payload aliases scratch, which can be reused after the caller consumes it.
+func readIngestWALRecord(reader io.Reader, segment string, offset int64, previousLSN uint64, scratch *[]byte) (IngestWALRecord, error) {
+	var header [ingestWALHeaderBytes]byte
+	if _, err := io.ReadFull(reader, header[:]); err != nil {
+		return IngestWALRecord{}, fmt.Errorf("%w: read header at %s:%d: %w", ErrIngestWALCorrupt, segment, offset, err)
+	}
+	if string(header[:4]) != ingestWALMagic || binary.BigEndian.Uint16(header[4:6]) != ingestWALFormatVersion {
+		return IngestWALRecord{}, fmt.Errorf("%w: invalid header at %s:%d", ErrIngestWALCorrupt, segment, offset)
+	}
+	kind := IngestWALRecordType(header[6])
+	lsn := binary.BigEndian.Uint64(header[8:16])
+	payloadBytes := int(binary.BigEndian.Uint32(header[16:20]))
+	if !validIngestWALRecordType(kind) || payloadBytes > ingestWALMaxPayload || lsn != previousLSN+1 {
+		return IngestWALRecord{}, fmt.Errorf("%w: invalid record metadata at %s:%d", ErrIngestWALCorrupt, segment, offset)
+	}
+	length := payloadBytes + ingestWALChecksumBytes
+	if cap(*scratch) < length {
+		*scratch = make([]byte, length)
+	}
+	body := (*scratch)[:length]
+	if _, err := io.ReadFull(reader, body); err != nil {
+		return IngestWALRecord{}, fmt.Errorf("%w: read payload at %s:%d: %w", ErrIngestWALCorrupt, segment, offset, err)
+	}
+	payload := body[:payloadBytes]
+	checksum := crc32.Update(crc32.Checksum(header[:], ingestWALCRCTable), ingestWALCRCTable, payload)
+	if checksum != binary.BigEndian.Uint32(body[payloadBytes:]) {
+		return IngestWALRecord{}, fmt.Errorf("%w: checksum mismatch at %s:%d", ErrIngestWALCorrupt, segment, offset)
+	}
+	return IngestWALRecord{Type: kind, LSN: lsn, Segment: segment, Offset: offset, Payload: payload}, nil
 }
 
 func truncateIngestWALTail(file *os.File, path string, size int64) (int64, error) {
@@ -935,7 +967,7 @@ func encodeIngestWALFrame(kind IngestWALRecordType, lsn uint64, payload []byte) 
 	checksumOffset := ingestWALHeaderBytes + len(payload)
 	binary.BigEndian.PutUint32(
 		frame[checksumOffset:],
-		crc32.Checksum(frame[:checksumOffset], crc32.MakeTable(crc32.Castagnoli)),
+		crc32.Checksum(frame[:checksumOffset], ingestWALCRCTable),
 	)
 	return frame
 }
