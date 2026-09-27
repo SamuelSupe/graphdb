@@ -44,10 +44,19 @@ type ciTypeCatalogLoadStats struct {
 // minVersion == 0 may use a stale in-memory result without reading the
 // manifest; callers that require a version force an authoritative refresh.
 func (s *TenantStore) ListCITypesAtLeast(ctx context.Context, tenantID string, minVersion int64) (items []graph.CIType, manifest Manifest, err error) {
+	return s.ListCITypesForRead(ctx, tenantID, minVersion, true)
+}
+
+// ListCITypesForRead returns a lightweight CI type projection with explicit
+// freshness semantics. Without allowStale it validates the current manifest and
+// replays the schema commit tail, even when minVersion is zero. Best-effort reads
+// retain the cache/snapshot fast path only when no minimum version is required.
+func (s *TenantStore) ListCITypesForRead(ctx context.Context, tenantID string, minVersion int64, allowStale bool) (items []graph.CIType, manifest Manifest, err error) {
+	bestEffort := allowStale && minVersion == 0
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.load_ci_type_catalog",
 		tenantTraceAttr(tenantID),
 		attribute.Int64("graphdb.ci_type_catalog.min_version", minVersion),
-		attribute.Bool("graphdb.ci_type_catalog.stale_cache_allowed", minVersion == 0),
+		attribute.Bool("graphdb.ci_type_catalog.stale_cache_allowed", bestEffort),
 	)
 	stats := ciTypeCatalogLoadStats{}
 	defer func() {
@@ -58,7 +67,7 @@ func (s *TenantStore) ListCITypesAtLeast(ctx context.Context, tenantID string, m
 	if err = ValidateTenantID(tenantID); err != nil {
 		return nil, Manifest{}, err
 	}
-	if minVersion == 0 {
+	if bestEffort {
 		if cached, ok := s.getCachedCITypeCatalog(tenantID); ok {
 			if !cached.cachedAt.IsZero() {
 				stats.cacheAgeMS = time.Since(cached.cachedAt).Milliseconds()
@@ -94,7 +103,7 @@ func (s *TenantStore) ListCITypesAtLeast(ctx context.Context, tenantID string, m
 		case <-wait:
 			stats.loadWaitMS = time.Since(waitStarted).Milliseconds()
 		}
-		if minVersion == 0 {
+		if bestEffort {
 			if cached, ok := s.getCachedCITypeCatalog(tenantID); ok {
 				if !cached.cachedAt.IsZero() {
 					stats.cacheAgeMS = time.Since(cached.cachedAt).Milliseconds()
@@ -152,12 +161,12 @@ func (s *TenantStore) ListCITypesAtLeast(ctx context.Context, tenantID string, m
 			stats.source = "snapshot_schema"
 		}
 	}
-	if stats.baseVersion < manifest.Version && (minVersion > 0 || stats.baseVersion == 0) {
+	if stats.baseVersion < manifest.Version && (!bestEffort || stats.baseVersion == 0) {
 		if err = s.advanceCITypeCatalog(ctx, tenantID, manifest, stats.baseVersion, &catalog, &stats); err != nil {
 			return nil, Manifest{}, err
 		}
 	}
-	if minVersion == 0 && stats.baseVersion > 0 && stats.baseVersion < manifest.Version {
+	if bestEffort && stats.baseVersion > 0 && stats.baseVersion < manifest.Version {
 		stats.tailSkipped = int(manifest.Version - stats.baseVersion)
 		stats.source = "snapshot_schema_best_effort"
 		manifest.Version = stats.baseVersion

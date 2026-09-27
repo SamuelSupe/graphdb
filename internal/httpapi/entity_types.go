@@ -39,11 +39,12 @@ func (s *Server) listEntityTypes(w http.ResponseWriter, r *http.Request, respons
 }
 
 func (s *Server) loadCITypeCatalogForRead(ctx context.Context, tenantID string, freshness readFreshness) (items []graph.EntityType, manifest storage.Manifest, err error) {
+	requireFresh := !freshness.AllowStale || freshness.MinVersion > 0
 	ctx, span := startAPIPhase(ctx, "load_ci_type_catalog",
 		attribute.String("graphdb.tenant", tenantID),
 		attribute.Int64("graphdb.read.target_version", freshness.MinVersion),
 		attribute.Bool("graphdb.read.allow_stale", freshness.AllowStale),
-		attribute.Bool("graphdb.ci_type_catalog.best_effort", freshness.MinVersion == 0),
+		attribute.Bool("graphdb.ci_type_catalog.best_effort", !requireFresh),
 	)
 	defer func() {
 		span.SetAttributes(
@@ -56,14 +57,14 @@ func (s *Server) loadCITypeCatalogForRead(ctx context.Context, tenantID string, 
 	loadCtx := ctx
 	cancel := func() {}
 	catchupStart := time.Time{}
-	if freshness.MinVersion > 0 {
+	if requireFresh {
 		loadCtx, cancel = context.WithTimeout(ctx, s.readerCatchupTimeout())
 		catchupStart = time.Now()
 	}
 	defer cancel()
-	items, manifest, err = s.Store.ListCITypesAtLeast(loadCtx, tenantID, freshness.MinVersion)
+	items, manifest, err = s.Store.ListCITypesForRead(loadCtx, tenantID, freshness.MinVersion, freshness.AllowStale)
 	if err != nil {
-		if freshness.MinVersion > 0 {
+		if requireFresh {
 			s.recordReaderCatchup(tenantID, "error", catchupStart)
 		}
 		return nil, manifest, err
@@ -72,7 +73,7 @@ func (s *Server) loadCITypeCatalogForRead(ctx context.Context, tenantID string, 
 		s.recordReaderCatchup(tenantID, "version_lag", catchupStart)
 		return nil, manifest, s.readerNotFresh(tenantID, manifest.Version, freshness.MinVersion, "version_lag", nil)
 	}
-	if freshness.MinVersion > 0 {
+	if requireFresh {
 		s.recordReaderCatchup(tenantID, "ok", catchupStart)
 	}
 	s.recordReaderVisible(tenantID, manifest.Version)

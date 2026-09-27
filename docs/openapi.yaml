@@ -449,6 +449,16 @@ paths:
   /v1/ci-types:
     get:
       summary: List legacy CI type metadata.
+      description: >-
+        Reads the current tenant manifest and replays the schema commit tail by
+        default, including when min_version is zero. Only allow_stale=true with
+        no positive min_version permits an unvalidated cached result or a
+        snapshot-only result that omits newer commits.
+      parameters:
+        - $ref: '#/components/parameters/ReadMinVersion'
+        - $ref: '#/components/parameters/ReadAllowStale'
+        - $ref: '#/components/parameters/ReadMinVersionHeader'
+        - $ref: '#/components/parameters/ReadAllowStaleHeader'
       responses:
         '200':
           description: Legacy alias of the entity type list.
@@ -459,6 +469,16 @@ paths:
   /v1/entity-types:
     get:
       summary: List domain-neutral entity type metadata.
+      description: >-
+        Uses the same freshness semantics as /v1/ci-types: allow_stale defaults
+        to false and validates the current tenant manifest, even without a
+        positive min_version. Explicit stale reads retain the lightweight cache
+        and snapshot fast path when min_version is zero.
+      parameters:
+        - $ref: '#/components/parameters/ReadMinVersion'
+        - $ref: '#/components/parameters/ReadAllowStale'
+        - $ref: '#/components/parameters/ReadMinVersionHeader'
+        - $ref: '#/components/parameters/ReadAllowStaleHeader'
       responses:
         '200':
           description: Entity types at the visible graph version.

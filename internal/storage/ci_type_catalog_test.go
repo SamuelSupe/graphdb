@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -9,6 +10,114 @@ import (
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
+
+func TestListCITypesFreshReplaysSnapshotTail(t *testing.T) {
+	for _, warmCache := range []bool{false, true} {
+		name := "cold"
+		if warmCache {
+			name = "cached"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			base := NewMemoryStore()
+			writer := NewTenantStore(base, "test")
+			if _, err := writer.Commit(ctx, "tenant-a", graph.Mutations{
+				UpsertCITypes: []graph.CIType{{Name: "host"}},
+			}, CommitOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writer.Compact(ctx, "tenant-a"); err != nil {
+				t.Fatal(err)
+			}
+			reads := newCITypeCatalogReadStore(base)
+			reader := NewTenantStore(reads, "test")
+			if warmCache {
+				if _, _, err := reader.ListCITypesAtLeast(ctx, "tenant-a", 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, mutations := range []graph.Mutations{
+				{UpsertCITypes: []graph.CIType{{Name: "service"}}},
+				{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}}},
+			} {
+				if _, err := writer.Commit(ctx, "tenant-a", mutations, CommitOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reads.reset()
+			items, manifest, err := reader.ListCITypesForRead(ctx, "tenant-a", 0, false)
+			if err != nil {
+				t.Fatalf("fresh list: %v", err)
+			}
+			if manifest.Version != 3 || len(items) != 2 || items[0].Name != "host" || items[1].Name != "service" {
+				t.Fatalf("fresh manifest=%#v items=%#v", manifest, items)
+			}
+			if got := reads.countContains("/commits/"); got != 2 {
+				t.Fatalf("commit reads=%d, want 2", got)
+			}
+			if got := reads.countContains("/entities/pages/"); got != 0 {
+				t.Fatalf("entity page reads=%d, want schema-only loading", got)
+			}
+			// A subsequent fresh read must validate the head, but can reuse the
+			// current projection without loading the snapshot or tail again.
+			reads.reset()
+			if _, manifest, err = reader.ListCITypesForRead(ctx, "tenant-a", 0, false); err != nil || manifest.Version != 3 {
+				t.Fatalf("validated list: version=%d err=%v", manifest.Version, err)
+			}
+			if got := reads.countContains("/manifest.parquet"); got != 1 {
+				t.Fatalf("manifest reads=%d, want 1", got)
+			}
+			if got := reads.countContains("/commits/") + reads.countContains("/snapshots/"); got != 0 {
+				t.Fatalf("validated catalog reloaded %d snapshot/tail objects", got)
+			}
+		})
+	}
+}
+
+func TestListCITypesFreshDoesNotFallBackOnManifestError(t *testing.T) {
+	ctx := context.Background()
+	reader := NewTenantStore(NewMemoryStore(), "test")
+	if _, _, err := reader.ListCITypesAtLeast(ctx, "tenant-a", 0); err != nil {
+		t.Fatal(err)
+	}
+	wantErr := errors.New("manifest unavailable")
+	reader.Objects = &ciTypeCatalogManifestErrorStore{ObjectStore: reader.Objects, err: wantErr}
+	if _, _, err := reader.ListCITypesForRead(ctx, "tenant-a", 0, false); !errors.Is(err, wantErr) {
+		t.Fatalf("fresh read error=%v, want %v", err, wantErr)
+	}
+	if items, manifest, err := reader.ListCITypesForRead(ctx, "tenant-a", 0, true); err != nil || manifest.Version != 0 || len(items) != 0 {
+		t.Fatalf("best-effort read: version=%d items=%v err=%v", manifest.Version, items, err)
+	}
+}
+
+func TestListCITypesFreshWaitHonorsCancellation(t *testing.T) {
+	reader := NewTenantStore(NewMemoryStore(), "test")
+	if _, _, err := reader.ListCITypesAtLeast(context.Background(), "tenant-a", 0); err != nil {
+		t.Fatal(err)
+	}
+	wait, leader := reader.beginCITypeCatalogLoad("tenant-a")
+	if !leader {
+		t.Fatal("unexpected existing catalog load")
+	}
+	defer reader.finishCITypeCatalogLoad("tenant-a", wait)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := reader.ListCITypesForRead(ctx, "tenant-a", 0, false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("fresh read error=%v, want context canceled instead of cached version 0", err)
+	}
+}
+
+type ciTypeCatalogManifestErrorStore struct {
+	ObjectStore
+	err error
+}
+
+func (s *ciTypeCatalogManifestErrorStore) GetWithMeta(ctx context.Context, key string) ([]byte, ObjectMeta, error) {
+	if strings.HasSuffix(key, "/manifest.parquet") {
+		return nil, ObjectMeta{}, s.err
+	}
+	return s.ObjectStore.GetWithMeta(ctx, key)
+}
 
 func TestListCITypesAtLeastUsesSchemaOnlyAndStaleCache(t *testing.T) {
 	ctx := context.Background()
