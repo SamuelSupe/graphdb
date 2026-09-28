@@ -147,6 +147,14 @@ local 和 PostgreSQL WAL writer 均使用逐条扫描：校验 CRC/LSN 后只索
 已 finalized/failed 的请求从索引移除；未完成请求保留原 ACCEPTED LSN，防止尚未
 加载的 payload 被 prune。全部扫描和 owner 校验完成后才启动回放。
 
+前缀分段清理可能移除已完成请求的 ACCEPTED，但其后续 PREPARED 和终态记录
+仍留在其他未完成请求保留的分段中。恢复时只记录缺少 ACCEPTED 的批量 PREPARED
+的 record ID 和首次 LSN，不保留其 payload。只有后续相同 ID 的 FINALIZED 或
+FAILED 才能消除该缺口；仅有 PUBLISHED 不够。扫描结束仍存在缺口、终态前又有
+同 ID 的新 ACCEPTED，或 prepared item 格式不完整，仍会在回放和清理前拒绝启动。
+CRC/LSN 校验保持不变；混合批次中正常待恢复请求的计划仍按需加载，不会被一并
+跳过。此类恢复不需要手工删除 WAL 文件。
+
 回放时按需读取 ACCEPTED/PREPARED，所有恢复 worker 共享
 `GRAPHDB_INGEST_QUEUE_MEMORY_MAX_BYTES`（默认 256MiB）的**编码输入量预算**；
 普通请求同时受 flush 请求数和字节阈值限制。一次执行完成或进入重试后释放图 payload，

@@ -1099,6 +1099,9 @@ func (s *IngestService) recover(records []IngestWALRecord) ([]*ingestPending, er
 }
 
 func (s *IngestService) installRecovered(index *ingestRecoveryIndex) ([]*ingestPending, error) {
+	if err := index.validate(); err != nil {
+		return nil, err
+	}
 	if s.tenantLastActive == nil {
 		s.tenantLastActive = make(map[string]time.Time)
 	}

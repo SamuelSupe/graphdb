@@ -64,6 +64,11 @@ type ingestRecoveryIndex struct {
 	pending    map[string]*ingestPending
 	highestLSN uint64
 	records    int
+	// Completed requests can lose their ACCEPTED segment to prefix pruning
+	// while their PREPARED/terminal records remain in a later retained segment.
+	// Keep only the first unmatched LSN until a subsequent terminal record
+	// proves completion; never retain these requests' graph payloads.
+	unmatchedPrepared map[string]uint64
 }
 
 func (r *ingestRecoveryIndex) visit(record IngestWALRecord) error {
@@ -76,9 +81,18 @@ func (r *ingestRecoveryIndex) visit(record IngestWALRecord) error {
 	ref := ingestWALRef(record)
 	if record.Type == IngestWALPrepared && len(decoded.Items) > 0 {
 		for _, item := range decoded.Items {
-			pending := r.pending[item.RecordID]
-			if pending == nil || item.Prepared == nil {
+			if item.RecordID == "" || item.Prepared == nil {
 				return fmt.Errorf("%w: incomplete prepared batch at LSN %d", ErrIngestWALCorrupt, record.LSN)
+			}
+			pending := r.pending[item.RecordID]
+			if pending == nil {
+				if r.unmatchedPrepared == nil {
+					r.unmatchedPrepared = make(map[string]uint64)
+				}
+				if _, exists := r.unmatchedPrepared[item.RecordID]; !exists {
+					r.unmatchedPrepared[item.RecordID] = record.LSN
+				}
+				continue
 			}
 			pending.envelope.Prepared = &item.Prepared.IngestPreparedRequest
 			pending.envelope.State = IngestStatePrepared
@@ -98,6 +112,11 @@ func (r *ingestRecoveryIndex) visit(record IngestWALRecord) error {
 	}
 	switch record.Type {
 	case IngestWALAccepted:
+		if lsn, unresolved := r.unmatchedPrepared[envelope.RecordID]; unresolved {
+			// A new attempt cannot supply the missing ACCEPTED of an earlier
+			// attempt, nor may its eventual terminal record hide that gap.
+			return fmt.Errorf("%w: incomplete prepared batch at LSN %d: record %q reused by ACCEPTED at LSN %d before a terminal record", ErrIngestWALCorrupt, lsn, envelope.RecordID, record.LSN)
+		}
 		if r.pending == nil {
 			r.pending = make(map[string]*ingestPending)
 		}
@@ -123,6 +142,23 @@ func (r *ingestRecoveryIndex) visit(record IngestWALRecord) error {
 		}
 	case IngestWALFinalized, IngestWALFailed:
 		delete(r.pending, envelope.RecordID)
+		delete(r.unmatchedPrepared, envelope.RecordID)
+	}
+	return nil
+}
+
+// Validate only after the full scan, before installing pending requests or
+// pruning/replaying anything. PUBLISHED is not proof of terminal completion.
+func (r *ingestRecoveryIndex) validate() error {
+	var firstID string
+	var firstLSN uint64
+	for id, lsn := range r.unmatchedPrepared {
+		if firstID == "" || lsn < firstLSN || (lsn == firstLSN && id < firstID) {
+			firstID, firstLSN = id, lsn
+		}
+	}
+	if firstID != "" {
+		return fmt.Errorf("%w: incomplete prepared batch at LSN %d: record %q has no ACCEPTED or subsequent FINALIZED/FAILED record", ErrIngestWALCorrupt, firstLSN, firstID)
 	}
 	return nil
 }

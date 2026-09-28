@@ -177,6 +177,17 @@ requests leave the index; pending requests pin their original ACCEPTED LSN so
 pruning cannot remove unloaded data. Replay starts only after the complete scan
 and owner validation.
 
+Prefix pruning may remove a completed request's ACCEPTED segment while later
+PREPARED and terminal records remain in segments pinned by another request.
+Recovery tracks each unmatched batched PREPARED by record ID and first LSN,
+without retaining its payload. Only a subsequent FINALIZED or FAILED record for
+that ID clears the gap; PUBLISHED alone is insufficient. An unresolved gap at
+end of scan, a new ACCEPTED reusing that ID before its terminal record, or a
+malformed prepared item still fails startup before replay or pruning. CRC/LSN
+checks remain mandatory, and valid pending members of a mixed prepared batch
+retain their own plans for lazy replay. No WAL files need to be manually removed
+for this recovery case.
+
 Replay lazily loads ACCEPTED/PREPARED data. All recovery workers share an
 **encoded-input budget** of `GRAPHDB_INGEST_QUEUE_MEMORY_MAX_BYTES` (256MiB by
 default); ordinary recovery batches also honor the flush count/byte thresholds.
