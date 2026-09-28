@@ -61,6 +61,29 @@ the tenant-scoped source and constructs the task parameters safely. The task
 checkpoint records source position, batch number, counts, and sampled issues so
 retry can resume without changing stable batch identities.
 
+### Index rebuild recovery
+
+For object-store coordination, a legacy index rebuild owned by the current writer
+is active only while its local worker is registered (including queueing and
+cleanup). A valid writer lease alone does not keep an exited task alive. Task
+lookups and write-admission checks on that writer automatically mark orphaned
+tasks as `failed` and clear their running marker when storage is available.
+This also handles restarts that reuse a StatefulSet instance ID. Remote owners
+still use writer leases; PostgreSQL coordination still uses task-scoped leases.
+
+`finished_at` is set at finalization, not when backfill enters cleanup. Failed
+terminal-state persistence emits `index_rebuild_task_finalize_failed`; orphan
+recovery emits `index_rebuild_task_recovered` or
+`index_rebuild_task_recovery_failed`. These events include the tenant and task ID.
+Marker deletion failures emit `index_rebuild_marker_cleanup_failed`.
+
+Legacy index tasks (`result.legacy_index_task=true`) do not support the unified
+cancel endpoint; retry requires a failed or canceled task. Do not delete WAL
+files to unblock them. After updating the writer, check the task state and
+whether pending WAL records decrease; other
+backpressure reasons can still prevent progress. No SDK or WAL-format migration
+is required for this recovery behavior.
+
 ## Compact
 
 Synchronous endpoint:

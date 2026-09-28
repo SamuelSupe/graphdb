@@ -60,6 +60,25 @@ curl -sS -X POST "$WRITER/v1/tasks/<task-id>/retry" -H 'X-Tenant-ID: demo'
 源文件并安全构造 task 参数。task checkpoint 记录源位置、批次号、计数和
 问题样本，使 retry 可以在保持稳定 batch identity 的前提下恢复。
 
+### 索引重建任务恢复
+
+使用对象存储协调时，属于当前 writer 的旧式索引重建任务，只有本机 worker
+仍在登记表中（包括排队和清理阶段）才算存活。有效的 writer 租约不能让已退出
+的任务继续保持运行状态。在该 writer 上查询任务或检查写入背压时，只要存储
+可用，就会自动将孤儿任务标记为 `failed` 并清理运行标记；StatefulSet 重启后
+复用实例 ID 的情况也适用。远端 owner 仍按 writer 租约判断，PostgreSQL 协调
+仍按任务级租约判断。
+
+`finished_at` 在任务收尾时设置，不再在 backfill 进入 cleanup 时提前填写。
+终态持久化失败会记录 `index_rebuild_task_finalize_failed`，孤儿任务恢复记录
+`index_rebuild_task_recovered` 或 `index_rebuild_task_recovery_failed`，日志包含
+租户和任务 ID。运行标记删除失败记录 `index_rebuild_marker_cleanup_failed`。
+
+旧式索引任务（`result.legacy_index_task=true`）不支持统一的 cancel 接口，
+retry 也要求任务已经失败或取消。不要通过删除 WAL 文件解除阻塞。更新 writer
+后，应核对任务状态及 WAL 待处理记录是否减少；其他背压原因仍可能阻止写入推进。这项恢复逻辑不需要升级
+SDK，也不改变 WAL 格式。
+
 ## Compact
 
 同步接口：

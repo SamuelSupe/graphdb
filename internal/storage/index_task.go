@@ -106,7 +106,11 @@ func (s *TenantStore) startIndexRebuild(ctx context.Context, tenantID string, re
 		s.taskMu.Unlock()
 		return active, nil
 	}
+	// Register before publishing: a concurrent task lookup must not mistake a
+	// newly published local task for an orphan before its worker is launched.
+	s.registerTaskCancel(tenantID, task.ID, cancel)
 	if err := s.publishQueuedIndexTask(ctx, task); err != nil {
+		s.unregisterTaskCancel(tenantID, task.ID)
 		stopQueueLease()
 		cancel()
 		s.releaseQueuedTask()
@@ -115,7 +119,6 @@ func (s *TenantStore) startIndexRebuild(ctx context.Context, tenantID string, re
 	s.taskMu.Lock()
 	s.indexTasks[tenantID] = task
 	s.taskMu.Unlock()
-	s.registerTaskCancel(tenantID, task.ID, cancel)
 	launchPending = false
 	go func() {
 		defer s.taskWorkers.Done()
@@ -304,10 +307,11 @@ func (s *TenantStore) scanRunningIndexRebuildTasks(ctx context.Context, tenantID
 }
 
 func (s *TenantStore) indexTaskActive(ctx context.Context, tenantID string, task IndexTask, now time.Time) (bool, error) {
-	// A local worker can outlive the writer lease while queued or cleaning up.
-	// Its registered runtime remains authoritative until finalization completes.
-	if !s.coordinated() && task.OwnerID == s.InstanceID && s.taskRuntimeActive(tenantID, task.ID) {
-		return true, nil
+	// The local runtime is authoritative in both directions. A writer lease
+	// belongs to the instance, not to this task: it can be renewed after the
+	// worker exits or by a restarted StatefulSet pod with the same instance ID.
+	if !s.coordinated() && task.OwnerID != "" && task.OwnerID == s.InstanceID {
+		return s.taskRuntimeActive(tenantID, task.ID), nil
 	}
 	if s.coordinated() {
 		reader, ok := s.Coordinator.(CoordinatorTaskLeaseReader)
@@ -531,8 +535,6 @@ func (s *TenantStore) runIndexRebuildTaskWithRelease(
 	task.UpdatedAt = time.Now().UTC()
 	s.trySaveIndexTask(ctx, task)
 	catalog, err := s.RebuildIndexes(ctx, tenantID)
-	task.FinishedAt = time.Now().UTC()
-	task.UpdatedAt = task.FinishedAt
 	if err != nil {
 		stopOperationLease()
 		releaseExecution()

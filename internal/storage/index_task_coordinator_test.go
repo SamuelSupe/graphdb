@@ -81,6 +81,7 @@ func TestIndexTaskActiveUsesPostgresTaskLeaseAfterStartupGrace(t *testing.T) {
 		},
 	}
 	store := NewTenantStore(NewMemoryStore(), "test")
+	store.InstanceID = "writer-a" // A task-scoped PostgreSQL lease remains authoritative even for the local owner.
 	store.LeaseTTL = time.Second
 	store.SetCoordinator(coordinator)
 	active, err := store.indexTaskActive(
@@ -120,6 +121,7 @@ func TestIndexTaskActiveUsesPostgresQueueLeaseBeforeExecution(t *testing.T) {
 		},
 	}
 	store := NewTenantStore(NewMemoryStore(), "test")
+	store.InstanceID = "writer-a"
 	store.LeaseTTL = time.Second
 	store.SetCoordinator(coordinator)
 	active, err := store.indexTaskActive(

@@ -135,6 +135,7 @@ type TenantStore struct {
 	LifecycleCacheTTL          time.Duration
 	TaskMarkerTTL              time.Duration
 	TaskPersistenceTimeout     time.Duration
+	TaskLogger                 TaskLogger
 	MaxRetries                 int
 	CoordinatorRetryLimit      int
 	CoordinatorPendingTTL      time.Duration
