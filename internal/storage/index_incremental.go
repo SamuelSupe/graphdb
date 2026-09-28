@@ -19,6 +19,7 @@ func (s *TenantStore) updateIndexesAfterCommit(ctx context.Context, tenantID str
 		attribute.Int("graphdb.index_update.affected_edges", len(report.AffectedEdgeIDs)),
 	)
 	if !incrementalEligible {
+		s.RequestMaintenance(tenantID, MaintenanceIndexGap)
 		updateSpan.SetAttributes(
 			attribute.String("graphdb.index_update.result", "skipped"),
 			attribute.String("graphdb.index_update.skip_reason", "schema_or_topology_mutation"),
@@ -32,6 +33,7 @@ func (s *TenantStore) updateIndexesAfterCommit(ctx context.Context, tenantID str
 	)
 	catalog, catalogMeta, err := s.getIndexCatalogForWriteWithMeta(catalogCtx, tenantID)
 	if errors.Is(err, ErrNotFound) {
+		s.RequestMaintenance(tenantID, MaintenanceIndexGap)
 		catalogSpan.SetAttributes(attribute.String("graphdb.index_update.catalog.result", "not_found"))
 		endStorageSpan(catalogSpan, nil)
 		updateSpan.SetAttributes(

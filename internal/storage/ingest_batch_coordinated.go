@@ -658,6 +658,10 @@ func (s *TenantStore) completeCoordinatedIngestBatch(
 	}
 	markCoordinatorIngestPublishLeaseReleased(ctx, tenantID)
 	s.observeCoordinatorCAS(tenantID, "committed", token.Revision)
+	// CompleteIngestBatch fenced this unchanged base by revision, generation,
+	// and write-context revision. Cache it only after that check succeeds;
+	// future reads still validate the cached head against the coordinator.
+	s.setWriteCache(tenantID, loaded)
 	return nil
 }
 

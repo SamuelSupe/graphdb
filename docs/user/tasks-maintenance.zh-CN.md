@@ -79,6 +79,33 @@ retry 也要求任务已经失败或取消。不要通过删除 WAL 文件解除
 后，应核对任务状态及 WAL 待处理记录是否减少；其他背压原因仍可能阻止写入推进。这项恢复逻辑不需要升级
 SDK，也不改变 WAL 格式。
 
+### 自动恢复的优先级与边界
+
+启用 writer 后台维护（`GRAPHDB_MAINTENANCE_INTERVAL > 0`）时，WAL 遇到
+`commit_tail_too_long` 会通知独立的串行恢复 worker；最多合并保留 256 个
+租户/原因通知，commit tail 优先，周期扫描负责溢出和重启后的兜底。
+恢复遵守租户 `maintenance.auto_compact` 和现有维护并发限制，只压实已发布
+数据；成功后立即唤醒 WAL flush。持续失败的 tail 重试采用递增退避，通常上限
+30 秒（若原始重试间隔更长则保留该间隔），新到批次不会绕过此退避。
+
+活跃租户仍会检查索引缺口，不再因持续 ingest 永久跳过。自动重建继续遵守
+`indexes.auto_rebuild` / `rebuild_on_stale`，每个 server 最多一个未结束的自动
+重建任务，失败冷却 5 分钟，成功后同租户至少冷却 1 分钟。仍使用现有任务、
+租约和发布校验；排队/运行中的重建仍可能对该租户写入施加背压。
+每次租户维护预算为 2 分钟，新建自动重建任务预算为 5 分钟（含排队），
+手动任务时限不变；超大租户可通过手动重建处理。
+
+排查恢复进度可查看 `maintenance_priority_finished` 的 `queue_wait_ms`、
+`duration_ms`、`compacted`、`skipped` 和 `errors`，结合 compact、index task
+日志及 WAL pending/oldest age 判断，不能只看 Pod Ready。
+
+写入无变化批次会尝试保留已校验的图缓存，仍受原有租户数/字节限制。
+实体页与快照边分片共用原有解码缓存预算；同一不可变分片的并发读取合并，
+完整性检查仍回源。快照 span 新增 `parquet_admission_wait_total_ms`、
+`parquet_active_total_ms`、`shared_load_wait_total_ms` 和 `shared_loads`
+（均带 `graphdb.snapshot.` 前缀）。前两者区分解码排队与实际解码/转换经过
+时间，并非 CPU 时间；多个分片的时间是累加值，不等于请求墙钟耗时。
+
 ## Compact
 
 同步接口：

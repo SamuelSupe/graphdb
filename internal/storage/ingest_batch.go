@@ -406,6 +406,12 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 		if err := s.completeCoordinatedIngestBatch(ctx, tenantID, loaded, candidates); err != nil {
 			return results, err
 		}
+	} else if !s.coordinated() && loaded.Graph != nil {
+		// Keep the validated base even when every mutation is a logical no-op.
+		// We still hold the tenant lock and writer fence here. Without this,
+		// an evicted tenant repeatedly reloads its snapshot on identical input.
+		s.setWriteCache(tenantID, loaded)
+		span.SetAttributes(attribute.Bool("graphdb.ingest.batch.noop_cache_refresh_attempted", true))
 	}
 	if foregroundUnlock != nil {
 		foregroundUnlock()

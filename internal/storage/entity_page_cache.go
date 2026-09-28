@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
 
 type entityPageCache struct {
@@ -19,7 +21,10 @@ type entityPageCache struct {
 }
 
 type cachedEntityPage struct {
-	page        EntityPageData
+	page EntityPageData
+	// Snapshot edge shards share the existing decoded-page LRU and byte budget;
+	// adding edge reuse must not silently double retained decode memory.
+	edgeShard   *EdgeShardData
 	etag        string
 	validatedAt time.Time
 	size        int64
@@ -105,6 +110,9 @@ func (c *entityPageCache) put(key string, entry cachedEntityPage) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry.size = estimateEntityPageBytes(entry.page)
+	if entry.edgeShard != nil {
+		entry.size = estimateSnapshotEdgeShardBytes(*entry.edgeShard, key)
+	}
 	if previous, ok := c.data[key]; ok {
 		c.bytes -= previous.size
 	}
@@ -126,6 +134,16 @@ func (c *entityPageCache) put(key string, entry cachedEntityPage) {
 		c.bytes -= c.data[evicted].size
 		delete(c.data, evicted)
 	}
+}
+
+func estimateSnapshotEdgeShardBytes(shard EdgeShardData, key string) int64 {
+	size := estimateEdgeLookupBytes(map[string][]graph.Edge{"": shard.Edges}) + int64(len(key)+len(shard.TenantID)+len(shard.RelationType)+len(shard.Shard))
+	// Use the same conservative structural-to-heap multiplier as entity pages
+	// when charging the shared decoded-object budget.
+	if size > (1<<63-1)/5 {
+		return 1<<63 - 1
+	}
+	return size * 5
 }
 
 func (c *entityPageCache) drop(key string) {

@@ -84,6 +84,39 @@ whether pending WAL records decrease; other
 backpressure reasons can still prevent progress. No SDK or WAL-format migration
 is required for this recovery behavior.
 
+### Automatic recovery priorities and limits
+
+With writer maintenance enabled (`GRAPHDB_MAINTENANCE_INTERVAL > 0`), WAL
+`commit_tail_too_long` errors notify a separate serial recovery worker. Up to
+256 tenant/reason hints are coalesced, with commit tails prioritized; periodic
+scans cover overflow and restarts. Recovery respects `maintenance.auto_compact`
+and existing maintenance admission, compacts only published data, and wakes WAL
+flush on success. Repeated tail failures back off up to 30 seconds (or the
+configured retry interval if longer); newly accepted batches cannot bypass it.
+
+Active ingestion no longer skips index-gap repair indefinitely. Automatic
+rebuilds respect `indexes.auto_rebuild` / `rebuild_on_stale`, with at most one
+outstanding automatic rebuild per server. Failed repairs cool down for five
+minutes; successful repairs cool down for at least one minute per tenant.
+Existing task fencing and publication checks remain in force. Queued/running
+rebuilds can still apply write backpressure to their tenant. Each tenant
+maintenance pass has a two-minute budget, and newly created automatic rebuilds
+have a five-minute budget including queueing. Manual task deadlines are
+unchanged; very large tenants can use manual rebuilds.
+
+Inspect `queue_wait_ms`, `duration_ms`, `compacted`, `skipped`, and `errors` in
+`maintenance_priority_finished`, together with compact/index-task logs and WAL
+pending/oldest age. Pod readiness alone does not prove recovery.
+
+No-op ingestion attempts to retain its validated graph within existing write
+cache limits. Snapshot edge shards and entity pages share the existing decoded
+cache budget; concurrent immutable-part loads are coalesced, while integrity
+checks still read storage. Snapshot spans expose
+`graphdb.snapshot.parquet_admission_wait_total_ms`, `parquet_active_total_ms`,
+`shared_load_wait_total_ms`, and `shared_loads` (all with the same
+`graphdb.snapshot.` prefix). Admission wait is separate from elapsed decode/row
+conversion time, not CPU time. Part times are summed, not request wall time.
+
 ## Compact
 
 Synchronous endpoint:

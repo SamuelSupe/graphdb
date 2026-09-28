@@ -14,6 +14,9 @@ type maintenanceState struct {
 	lastGC         map[string]time.Time
 	gcCursor       map[string]string
 	compactRetries map[string]compactRetryState
+	indexMu        sync.Mutex
+	autoIndexTask  storage.IndexTask
+	indexRetryAt   map[string]time.Time
 }
 
 type compactRetryState struct {
@@ -28,6 +31,7 @@ const (
 	ingestMaintenanceIdleWindow    = time.Minute
 	autoCompactRetryInitialDelay   = 30 * time.Second
 	autoCompactRetryMaxDelay       = 5 * time.Minute
+	maintenanceTenantTimeout       = 2 * time.Minute
 )
 
 type MaintenanceReport struct {
@@ -89,6 +93,64 @@ func (s *Server) StartMaintenanceLoop(ctx context.Context, interval time.Duratio
 			}
 		}
 	}()
+	// A blocked WAL tenant must not wait behind the full periodic tenant scan.
+	// This worker is serial and shares storage's tenant/global maintenance slots.
+	s.maintenanceWG.Add(1)
+	go func() {
+		defer s.maintenanceWG.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.Store.MaintenanceWake():
+				for ctx.Err() == nil {
+					hint, ok := s.Store.TakeMaintenanceHint()
+					if !ok {
+						break
+					}
+					s.runMaintenanceHint(ctx, hint)
+					s.Store.CompleteMaintenanceHint(hint)
+				}
+			}
+		}
+	}()
+}
+
+func (s *Server) runMaintenanceHint(ctx context.Context, hint storage.MaintenanceHint) {
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, maintenanceTenantTimeout)
+	defer cancel()
+	report := MaintenanceReport{StartedAt: started}
+	if hint.Reason == storage.MaintenanceIndexGap {
+		config, configured, err := s.Store.GetTenantConfig(ctx, hint.TenantID)
+		if err != nil {
+			s.auditError(ctx, "maintenance_index_config_failed", hint.TenantID, err, nil)
+			return
+		}
+		if !configured {
+			config = storage.DefaultTenantConfig()
+		} else {
+			config = storage.TenantConfigWithDefaults(config)
+		}
+		tenant := TenantMaintenanceReport{TenantID: hint.TenantID}
+		s.maybeRebuildIndexes(ctx, hint.TenantID, config.Indexes, &report, &tenant)
+	} else if hint.Reason == storage.MaintenanceCommitTail {
+		service, ok := s.IngestService.(interface {
+			CommitTailRecoveryReason(string) (storage.BackpressureReason, bool)
+		})
+		if !ok {
+			return
+		}
+		if _, blocked := service.CommitTailRecoveryReason(hint.TenantID); !blocked {
+			return
+		}
+		tenant := s.maintainTenant(ctx, hint.TenantID, started, &report)
+		s.auditInfo(ctx, "maintenance_priority_finished", hint.TenantID, map[string]any{
+			"reason": hint.Reason, "queue_wait_ms": started.Sub(hint.QueuedAt).Milliseconds(),
+			"duration_ms": time.Since(started).Milliseconds(), "compacted": tenant.Compacted,
+			"skipped": tenant.Skipped, "errors": len(report.Errors),
+		})
+	}
 }
 
 func (s *Server) WaitForMaintenance(ctx context.Context) error {
@@ -130,13 +192,15 @@ func (s *Server) runMaintenanceOnce(ctx context.Context, now time.Time) (report 
 	return report
 }
 
-func (s *Server) maintainTenant(ctx context.Context, tenantID string, now time.Time, report *MaintenanceReport) TenantMaintenanceReport {
+func (s *Server) maintainTenant(ctx context.Context, tenantID string, now time.Time, report *MaintenanceReport) (tenantReport TenantMaintenanceReport) {
+	ctx, cancel := context.WithTimeout(ctx, maintenanceTenantTimeout)
+	defer cancel()
 	manifest, err := s.Store.CurrentManifest(ctx, tenantID)
 	if err != nil {
 		report.addError(tenantID, "manifest", err)
 		return TenantMaintenanceReport{TenantID: tenantID, Skipped: "manifest_error"}
 	}
-	tenantReport := TenantMaintenanceReport{TenantID: tenantID, Manifest: manifest.Version, CommitTail: storage.ManifestCommitTailLength(manifest)}
+	tenantReport = TenantMaintenanceReport{TenantID: tenantID, Manifest: manifest.Version, CommitTail: storage.ManifestCommitTailLength(manifest)}
 	if uninitializedManifest(manifest) {
 		tenantReport.Skipped = "uninitialized"
 		return tenantReport
@@ -152,6 +216,9 @@ func (s *Server) maintainTenant(ctx context.Context, tenantID string, now time.T
 	} else {
 		config = storage.TenantConfigWithDefaults(config)
 	}
+	// Active ingestion only defers GC and layout work. Index gaps must still
+	// recover; missing catalogs otherwise never regain an incremental base.
+	defer s.maybeRebuildIndexes(ctx, tenantID, config.Indexes, report, &tenantReport)
 	if service, ok := s.IngestService.(interface {
 		HasRecentTenantActivity(string, time.Time) bool
 		CommitTailRecoveryReason(string) (storage.BackpressureReason, bool)
@@ -191,7 +258,6 @@ func (s *Server) maintainTenant(ctx context.Context, tenantID string, now time.T
 	manifest = s.maybeAutoCompact(ctx, tenantID, manifest, config.Maintenance, report, &tenantReport)
 	s.maybeRunGC(ctx, tenantID, now, config.Maintenance, report, &tenantReport)
 	tenantReport.StorageFindings = s.storageLayoutFindings(ctx, tenantID, config.Maintenance, report)
-	s.maybeRebuildIndexes(ctx, tenantID, config.Indexes, report, &tenantReport)
 	tenantReport.Manifest = manifest.Version
 	tenantReport.CommitTail = storage.ManifestCommitTailLength(manifest)
 	return tenantReport
@@ -254,6 +320,7 @@ func (s *Server) applyAutoCompactDecision(
 		next storage.Manifest
 		err  error
 	)
+	started := time.Now()
 	if mode.recovery {
 		next, err = s.Store.CompactForIngestRecovery(ctx, tenantID)
 	} else if mode.publishedOnly {
@@ -274,10 +341,20 @@ func (s *Server) applyAutoCompactDecision(
 			"reason": decision.Reason, "current": decision.Current, "threshold": decision.Threshold,
 			"published_only": mode.publishedOnly, "recovery_compact": mode.recovery,
 			"retry_at": retry.retryAt, "retry_delay_ms": retry.delay.Milliseconds(),
+			"duration_ms": time.Since(started).Milliseconds(),
 		})
 		return manifest
 	}
 	s.clearCompactRetry(tenantID)
+	if mode.recovery {
+		if service, ok := s.IngestService.(interface {
+			WakeTenantAfterRecovery(context.Context, string) error
+		}); ok {
+			if err := service.WakeTenantAfterRecovery(ctx, tenantID); err != nil {
+				report.addError(tenantID, "wake_ingest", err)
+			}
+		}
+	}
 	report.Compacted++
 	tenantReport.Compacted = true
 	tenantReport.CompactReason = decision.Reason
@@ -287,6 +364,7 @@ func (s *Server) applyAutoCompactDecision(
 		"version": next.Version, "reason": decision.Reason, "current": decision.Current,
 		"threshold": decision.Threshold, "published_only": mode.publishedOnly,
 		"recovery_compact": mode.recovery,
+		"duration_ms":      time.Since(started).Milliseconds(),
 	})
 	return next
 }
@@ -430,6 +508,24 @@ func (s *Server) maybeRebuildIndexes(ctx context.Context, tenantID string, confi
 	if !autoRebuild && !rebuildOnStale {
 		return
 	}
+	// Do not install an index task's write barrier while WAL tail recovery is
+	// still needed. Successful compaction wakes the pending flush first.
+	if service, ok := s.IngestService.(interface {
+		CommitTailRecoveryReason(string) (storage.BackpressureReason, bool)
+	}); ok {
+		if _, blocked := service.CommitTailRecoveryReason(tenantID); blocked {
+			return
+		}
+	}
+	state := s.maintenanceRuntime()
+	if !state.indexMu.TryLock() {
+		return
+	}
+	defer state.indexMu.Unlock()
+	now := time.Now()
+	if !s.autoIndexSlotAvailable(ctx, state, now, report) || now.Before(state.indexRetryAt[tenantID]) {
+		return
+	}
 	health, err := s.Store.IndexHealthWithOptions(ctx, tenantID, storage.IndexHealthOptions{})
 	if err != nil {
 		report.addError(tenantID, "index_health", err)
@@ -440,16 +536,58 @@ func (s *Server) maybeRebuildIndexes(ctx context.Context, tenantID string, confi
 	if !shouldRebuildIndex(health.Status, autoRebuild, rebuildOnStale) {
 		return
 	}
-	task, err := s.Store.StartIndexRebuild(ctx, tenantID)
+	task, err := s.Store.StartAutomaticIndexRebuild(ctx, tenantID)
 	if err != nil {
+		state.deferIndexRetry(tenantID, now, autoCompactRetryMaxDelay)
 		report.addError(tenantID, "index_rebuild", err)
 		s.auditError(ctx, "maintenance_index_rebuild_failed", tenantID, err, map[string]any{"status": health.Status})
 		return
 	}
+	state.autoIndexTask = task
 	report.IndexRebuilds++
 	tenantReport.IndexTaskID = task.ID
 	tenantReport.IndexTaskReused = task.Phase != "queued"
 	s.auditInfo(ctx, "maintenance_index_rebuild_started", tenantID, map[string]any{"task_id": task.ID, "status": health.Status})
+}
+
+// Only one automatic rebuild is outstanding in this server. Manual tasks keep
+// their existing shared admission limits and per-tenant running-task reuse.
+func (s *Server) autoIndexSlotAvailable(ctx context.Context, state *maintenanceState, now time.Time, report *MaintenanceReport) bool {
+	previous := state.autoIndexTask
+	if previous.ID == "" {
+		return true
+	}
+	task, err := s.Store.GetIndexTask(ctx, previous.TenantID, previous.ID)
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		report.addError(previous.TenantID, "index_task_status", err)
+		return false // Unknown status must not admit another task.
+	}
+	if err == nil && task.Status == "running" {
+		return false
+	}
+	delay := time.Minute
+	if err != nil || task.Status != "succeeded" {
+		delay = autoCompactRetryMaxDelay
+	}
+	state.deferIndexRetry(previous.TenantID, now, delay)
+	state.autoIndexTask = storage.IndexTask{}
+	return true
+}
+
+func (state *maintenanceState) deferIndexRetry(tenantID string, now time.Time, delay time.Duration) {
+	for tenant, retryAt := range state.indexRetryAt {
+		if !now.Before(retryAt) {
+			delete(state.indexRetryAt, tenant)
+		}
+	}
+	// Bounded bookkeeping; periodic health checks are the fallback on overflow.
+	if len(state.indexRetryAt) >= 256 {
+		for tenant := range state.indexRetryAt {
+			delete(state.indexRetryAt, tenant)
+			break
+		}
+	}
+	state.indexRetryAt[tenantID] = now.Add(delay)
 }
 
 func (s *Server) enterScheduledMaintenance(tenantID string, action string, report *MaintenanceReport, tenantReport *TenantMaintenanceReport) (func(), bool) {
@@ -569,6 +707,9 @@ func (s *Server) maintenanceRuntime() *maintenanceState {
 		}
 		if s.maintenance.compactRetries == nil {
 			s.maintenance.compactRetries = map[string]compactRetryState{}
+		}
+		if s.maintenance.indexRetryAt == nil {
+			s.maintenance.indexRetryAt = map[string]time.Time{}
 		}
 	})
 	return s.maintenance

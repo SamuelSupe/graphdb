@@ -14,7 +14,25 @@ const writeCacheLogicalBytesMultiplier = int64(8)
 
 func (s *TenantStore) loadForWriteLocked(ctx context.Context, tenantID string) (loaded loadedGraph, err error) {
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.load_for_write", tenantTraceAttr(tenantID))
+	cacheStatus := "miss"
 	defer func() {
+		if err != nil {
+			s.recordIndexCache(tenantID, "write", "error")
+		} else {
+			s.recordIndexCache(tenantID, "write", cacheStatus)
+		}
+		if span.IsRecording() {
+			s.lockMu.Lock()
+			span.SetAttributes(
+				attribute.Int("graphdb.write_cache.tenants", len(s.writeCache)),
+				attribute.Int64("graphdb.write_cache.bytes", s.writeCacheBytes),
+				attribute.Int64("graphdb.write_cache.max_bytes", s.MaxWriteCacheBytes),
+				attribute.Int("graphdb.write_cache.max_tenants", s.MaxWriteCacheTenants),
+				attribute.Int64("graphdb.write_cache.capacity_evictions", int64(s.writeCacheEvictions)),
+				attribute.Int64("graphdb.write_cache.oversized_rejections", int64(s.writeCacheOversized)),
+			)
+			s.lockMu.Unlock()
+		}
 		if err == nil {
 			span.SetAttributes(manifestTraceAttrs("graphdb.manifest", loaded.Manifest)...)
 		}
@@ -37,6 +55,7 @@ func (s *TenantStore) loadForWriteLocked(ctx context.Context, tenantID string) (
 				}
 			}
 			if exists && writeCacheMatchesCoordinatorHead(cached, head) {
+				cacheStatus = "hit"
 				span.SetAttributes(
 					attribute.Bool("graphdb.write_cache.found", true),
 					attribute.Bool("graphdb.write_cache.hit", true),
@@ -70,6 +89,7 @@ func (s *TenantStore) loadForWriteLocked(ctx context.Context, tenantID string) (
 				return loadedGraph{}, catchupErr
 			}
 			if applied {
+				cacheStatus = "catchup"
 				span.SetAttributes(
 					attribute.Bool("graphdb.write_cache.found", true),
 					attribute.Bool("graphdb.write_cache.hit", true),
@@ -89,6 +109,7 @@ func (s *TenantStore) loadForWriteLocked(ctx context.Context, tenantID string) (
 		return s.loadManifestGraph(ctx, tenantID, manifest, meta)
 	}
 	if cached, ok := s.getWriteCache(tenantID); ok {
+		cacheStatus = "hit"
 		span.SetAttributes(
 			attribute.Bool("graphdb.write_cache.found", true),
 			attribute.Bool("graphdb.write_cache.hit", true),
@@ -151,6 +172,9 @@ func (s *TenantStore) setWriteCache(tenantID string, loaded loadedGraph) {
 	defer s.lockMu.Unlock()
 	loaded.CacheBytes = normalizedWriteCacheBytes(loaded)
 	if s.MaxWriteCacheTenants <= 0 || s.MaxWriteCacheBytes <= 0 || loaded.CacheBytes > s.MaxWriteCacheBytes {
+		if s.MaxWriteCacheBytes > 0 && loaded.CacheBytes > s.MaxWriteCacheBytes {
+			s.writeCacheOversized++
+		}
 		s.removeWriteCacheLocked(tenantID)
 		return
 	}
@@ -171,6 +195,7 @@ func (s *TenantStore) setWriteCache(tenantID string, loaded loadedGraph) {
 	s.writeCacheBytes += loaded.CacheBytes
 	s.touchWriteCacheLocked(tenantID)
 	for len(s.writeCache) > s.MaxWriteCacheTenants || s.writeCacheBytes > s.MaxWriteCacheBytes {
+		s.writeCacheEvictions++
 		oldest := s.writeCacheOrder[0]
 		s.removeWriteCacheLocked(oldest)
 	}

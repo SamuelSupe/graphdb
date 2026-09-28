@@ -74,6 +74,8 @@ type CommitOptions struct {
 }
 
 type TenantStore struct {
+	maintenanceHints           maintenanceHintQueue
+	snapshotLoads              snapshotLoadGroup
 	Objects                    ObjectStore
 	Coordinator                WriteCoordinator
 	RequireCoordinationMarker  bool
@@ -88,6 +90,8 @@ type TenantStore struct {
 	tenantLocks                map[string]*tenantLock
 	tenantRegistryMu           sync.Mutex
 	writeCache                 map[string]loadedGraph
+	writeCacheEvictions        uint64
+	writeCacheOversized        uint64
 	writeCacheOrder            []string
 	writeCacheBytes            int64
 	writerLeaseCache           map[string]cachedWriterLease

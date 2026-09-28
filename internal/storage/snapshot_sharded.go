@@ -25,6 +25,9 @@ type snapshotPartLoadStats struct {
 	objectLoadDuration time.Duration
 	decodeDuration     time.Duration
 	cacheHit           bool
+	decodeWait         time.Duration
+	sharedWait         time.Duration
+	shared             bool
 }
 
 type snapshotCatalogLoadStats struct {
@@ -34,11 +37,19 @@ type snapshotCatalogLoadStats struct {
 	cacheHits          int
 	entities           int
 	edges              int
+	decodeWait         time.Duration
+	sharedWait         time.Duration
+	sharedLoads        int
 }
 
 func (stats *snapshotCatalogLoadStats) add(part snapshotPartLoadStats) {
 	stats.objectLoadDuration += part.objectLoadDuration
 	stats.decodeDuration += part.decodeDuration
+	stats.decodeWait += part.decodeWait
+	stats.sharedWait += part.sharedWait
+	if part.shared {
+		stats.sharedLoads++
+	}
 	if part.cacheHit {
 		stats.cacheHits++
 	}
@@ -397,11 +408,14 @@ func (s *TenantStore) loadSnapshotFromCatalog(ctx context.Context, tenantID stri
 		return graph.Snapshot{}, stats, err
 	}
 	decodeStarted := time.Now()
-	schema, err := decodeSnapshotSchemaObject(schemaCtx, data)
+	schemaDecode := &parquetDecodeTraceStats{}
+	schema, err := decodeSnapshotSchemaObject(withParquetDecodeTraceStats(schemaCtx, schemaDecode), data)
 	stats.decodeDuration += time.Since(decodeStarted)
+	_, stats.decodeWait = schemaDecode.snapshot()
 	schemaSpan.SetAttributes(
 		attribute.Int64("graphdb.snapshot.object_load_ms", stats.objectLoadDuration.Milliseconds()),
 		attribute.Int64("graphdb.snapshot.parquet_decode_ms", stats.decodeDuration.Milliseconds()),
+		attribute.Int64("graphdb.snapshot.parquet_admission_wait_ms", stats.decodeWait.Milliseconds()),
 	)
 	endStorageSpan(schemaSpan, err)
 	if err != nil {
@@ -418,6 +432,9 @@ func (s *TenantStore) loadSnapshotFromCatalog(ctx context.Context, tenantID stri
 	pages, shards, partStats, err := s.loadSnapshotParts(ctx, tenantID, catalog)
 	stats.objectLoadDuration += partStats.objectLoadDuration
 	stats.decodeDuration += partStats.decodeDuration
+	stats.decodeWait += partStats.decodeWait
+	stats.sharedWait += partStats.sharedWait
+	stats.sharedLoads += partStats.sharedLoads
 	stats.cacheHits += partStats.cacheHits
 	if err != nil {
 		return graph.Snapshot{}, stats, err
@@ -485,7 +502,7 @@ func (s *TenantStore) loadSnapshotParts(ctx context.Context, tenantID string, ca
 		if err := s.validateTenantObjectKey(tenantID, shardSpec.Key); err != nil {
 			return err
 		}
-		shard, part, err := s.loadSnapshotEdgeShardMeasured(trace.ContextWithSpan(workCtx, shardSpan), tenantID, catalog.Version, shardSpec)
+		shard, part, err := s.loadSnapshotEdgeShardMeasured(trace.ContextWithSpan(workCtx, shardSpan), tenantID, catalog.Version, shardSpec, true)
 		shardParts[index] = part
 		if err != nil {
 			return err
@@ -511,22 +528,37 @@ func (s *TenantStore) loadSnapshotParts(ctx context.Context, tenantID string, ca
 		attribute.Int64("graphdb.snapshot.object_load_total_ms", pageStats.objectLoadDuration.Milliseconds()),
 		attribute.Int64("graphdb.snapshot.parquet_decode_total_ms", pageStats.decodeDuration.Milliseconds()),
 	)
+	pageSpan.SetAttributes(snapshotDecodeTimingAttrs(pageStats)...)
 	shardSpan.SetAttributes(
 		attribute.Int("graphdb.snapshot.edges", shardStats.edges),
 		attribute.Int("graphdb.snapshot.cache_hits", shardStats.cacheHits),
 		attribute.Int64("graphdb.snapshot.object_load_total_ms", shardStats.objectLoadDuration.Milliseconds()),
 		attribute.Int64("graphdb.snapshot.parquet_decode_total_ms", shardStats.decodeDuration.Milliseconds()),
 	)
+	shardSpan.SetAttributes(snapshotDecodeTimingAttrs(shardStats)...)
 	endStorageSpan(pageSpan, err)
 	endStorageSpan(shardSpan, err)
 	stats := snapshotCatalogLoadStats{
 		objectLoadDuration: pageStats.objectLoadDuration + shardStats.objectLoadDuration,
 		decodeDuration:     pageStats.decodeDuration + shardStats.decodeDuration,
+		decodeWait:         pageStats.decodeWait + shardStats.decodeWait,
+		sharedWait:         pageStats.sharedWait + shardStats.sharedWait,
+		sharedLoads:        pageStats.sharedLoads + shardStats.sharedLoads,
 		cacheHits:          pageStats.cacheHits + shardStats.cacheHits,
 		entities:           pageStats.entities,
 		edges:              shardStats.edges,
 	}
 	return pages, shards, stats, err
+}
+
+func snapshotDecodeTimingAttrs(stats snapshotCatalogLoadStats) []attribute.KeyValue {
+	return []attribute.KeyValue{
+		attribute.Int64("graphdb.snapshot.parquet_admission_wait_total_ms", stats.decodeWait.Milliseconds()),
+		// Elapsed decode/row conversion time excluding semaphore admission, not CPU time.
+		attribute.Int64("graphdb.snapshot.parquet_active_total_ms", max(0, stats.decodeDuration-stats.decodeWait).Milliseconds()),
+		attribute.Int64("graphdb.snapshot.shared_load_wait_total_ms", stats.sharedWait.Milliseconds()),
+		attribute.Int("graphdb.snapshot.shared_loads", stats.sharedLoads),
+	}
 }
 
 func (s *TenantStore) snapshotLoadConcurrency() int {
@@ -542,15 +574,31 @@ func (s *TenantStore) loadSnapshotEntityPage(ctx context.Context, tenantID strin
 }
 
 func (s *TenantStore) loadSnapshotEntityPageMeasured(ctx context.Context, tenantID string, version int64, spec SnapshotEntityPageSpec, allowCache bool) (EntityPageData, snapshotPartLoadStats, error) {
+	if !allowCache || spec.Format != IndexFormatParquet {
+		return s.readSnapshotEntityPage(ctx, tenantID, version, spec, false)
+	}
+	key := ""
+	if spec.ContentHash != "" {
+		key = "entity\x00" + entityPageCacheKey(tenantID, version, spec.Key, spec.ContentHash, parquetEntityPageSchemaHash()) + "\x00" + spec.Shard
+	}
+	result, err := s.snapshotLoads.do(ctx, key, func() (snapshotLoadResult, error) {
+		page, stats, err := s.readSnapshotEntityPage(ctx, tenantID, version, spec, true)
+		return snapshotLoadResult{page: page, stats: stats}, err
+	})
+	s.recordIndexCache(tenantID, "snapshot_entity", snapshotCacheStatus(result.stats, err))
+	return copyEntityPage(result.page), result.stats, err
+}
+
+func (s *TenantStore) readSnapshotEntityPage(ctx context.Context, tenantID string, version int64, spec SnapshotEntityPageSpec, allowCache bool) (EntityPageData, snapshotPartLoadStats, error) {
 	stats := snapshotPartLoadStats{}
 	if spec.Format != IndexFormatParquet {
 		return EntityPageData{}, stats, fmt.Errorf("unsupported snapshot entity page format %q: only parquet pages are readable", spec.Format)
 	}
 	schemaHash := parquetEntityPageSchemaHash()
 	if allowCache {
-		if page, _, ok := s.cachedEntityPage(tenantID, version, spec.Key, spec.ContentHash, schemaHash); ok {
+		if entry, _, ok := s.borrowCachedEntityPage(tenantID, version, spec.Key, spec.ContentHash, schemaHash); ok {
 			stats.cacheHit = true
-			return page, stats, nil
+			return entry.page, stats, nil
 		}
 	}
 	started := time.Now()
@@ -560,8 +608,10 @@ func (s *TenantStore) loadSnapshotEntityPageMeasured(ctx context.Context, tenant
 		return EntityPageData{}, stats, err
 	}
 	started = time.Now()
-	page, err := decodeParquetEntityPage(ctx, data, tenantID, spec.Shard, version)
+	decodeStats := &parquetDecodeTraceStats{}
+	page, err := decodeParquetEntityPage(withParquetDecodeTraceStats(ctx, decodeStats), data, tenantID, spec.Shard, version)
 	stats.decodeDuration = time.Since(started)
+	_, stats.decodeWait = decodeStats.snapshot()
 	if err == nil && shardedEntityPageReadable(page, tenantID, version, spec) {
 		s.putCachedEntityPage(tenantID, version, spec.Key, spec.ContentHash, schemaHash, page, meta.ETag)
 	}
@@ -569,14 +619,39 @@ func (s *TenantStore) loadSnapshotEntityPageMeasured(ctx context.Context, tenant
 }
 
 func (s *TenantStore) loadSnapshotEdgeShard(ctx context.Context, tenantID string, version int64, spec SnapshotEdgeShardSpec) (EdgeShardData, error) {
-	shard, _, err := s.loadSnapshotEdgeShardMeasured(ctx, tenantID, version, spec)
+	// Integrity/health checks must still read storage, not a decoded cache.
+	shard, _, err := s.loadSnapshotEdgeShardMeasured(ctx, tenantID, version, spec, false)
 	return shard, err
 }
 
-func (s *TenantStore) loadSnapshotEdgeShardMeasured(ctx context.Context, tenantID string, version int64, spec SnapshotEdgeShardSpec) (EdgeShardData, snapshotPartLoadStats, error) {
+func (s *TenantStore) loadSnapshotEdgeShardMeasured(ctx context.Context, tenantID string, version int64, spec SnapshotEdgeShardSpec, allowCache bool) (EdgeShardData, snapshotPartLoadStats, error) {
+	if !allowCache || spec.Format != IndexFormatParquet {
+		return s.readSnapshotEdgeShard(ctx, tenantID, version, spec, false)
+	}
+	key := ""
+	if spec.ContentHash != "" {
+		key = snapshotEdgeCacheKey(tenantID, version, spec)
+	}
+	result, err := s.snapshotLoads.do(ctx, key, func() (snapshotLoadResult, error) {
+		shard, stats, err := s.readSnapshotEdgeShard(ctx, tenantID, version, spec, true)
+		return snapshotLoadResult{shard: shard, stats: stats}, err
+	})
+	s.recordIndexCache(tenantID, "snapshot_edge", snapshotCacheStatus(result.stats, err))
+	result.shard.Edges = copyEdgeSlice(result.shard.Edges)
+	return result.shard, result.stats, err
+}
+
+func (s *TenantStore) readSnapshotEdgeShard(ctx context.Context, tenantID string, version int64, spec SnapshotEdgeShardSpec, allowCache bool) (EdgeShardData, snapshotPartLoadStats, error) {
 	stats := snapshotPartLoadStats{}
 	if spec.Format != IndexFormatParquet {
 		return EdgeShardData{}, stats, fmt.Errorf("unsupported snapshot edge shard format %q: only parquet shards are readable", spec.Format)
+	}
+	key := snapshotEdgeCacheKey(tenantID, version, spec)
+	if allowCache && spec.ContentHash != "" {
+		if shard, ok := s.borrowedSnapshotEdgeShard(key); ok {
+			stats.cacheHit = true
+			return shard, stats, nil
+		}
 	}
 	started := time.Now()
 	data, err := s.Objects.Get(ctx, spec.Key)
@@ -585,9 +660,27 @@ func (s *TenantStore) loadSnapshotEdgeShardMeasured(ctx context.Context, tenantI
 		return EdgeShardData{}, stats, err
 	}
 	started = time.Now()
-	shard, err := decodeParquetEdgeShard(ctx, data, tenantID, spec.RelationType, spec.Shard, version)
+	decodeStats := &parquetDecodeTraceStats{}
+	shard, err := decodeParquetEdgeShard(withParquetDecodeTraceStats(ctx, decodeStats), data, tenantID, spec.RelationType, spec.Shard, version)
 	stats.decodeDuration = time.Since(started)
+	_, stats.decodeWait = decodeStats.snapshot()
+	if err == nil && spec.ContentHash != "" && shardedEdgeShardReadable(shard, tenantID, version, spec) {
+		s.putSnapshotEdgeShard(key, shard)
+	}
 	return shard, stats, err
+}
+
+func snapshotCacheStatus(stats snapshotPartLoadStats, err error) string {
+	if err != nil {
+		return "error"
+	}
+	if stats.shared {
+		return "shared"
+	}
+	if stats.cacheHit {
+		return "hit"
+	}
+	return "miss"
 }
 
 func (s *TenantStore) putSnapshotParquetEntityPageIfAbsentOrSame(ctx context.Context, key string, tenantID string, page EntityPageData) error {

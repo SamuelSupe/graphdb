@@ -40,6 +40,18 @@ func (s *TenantStore) StartIndexRebuild(ctx context.Context, tenantID string) (I
 	return s.startIndexRebuildLocked(ctx, tenantID)
 }
 
+// StartAutomaticIndexRebuild uses the same durable task/fencing path as manual
+// rebuilds, but bounds background recovery so it cannot block writes forever.
+func (s *TenantStore) StartAutomaticIndexRebuild(ctx context.Context, tenantID string) (IndexTask, error) {
+	if err := ValidateTenantID(tenantID); err != nil {
+		return IndexTask{}, err
+	}
+	if err := s.EnsureTenantWritable(ctx, tenantID); err != nil {
+		return IndexTask{}, err
+	}
+	return s.startIndexRebuildWithTimeout(ctx, tenantID, true, 5*time.Minute)
+}
+
 func (s *TenantStore) startIndexRebuildLocked(ctx context.Context, tenantID string) (IndexTask, error) {
 	return s.startIndexRebuild(ctx, tenantID, true)
 }
@@ -49,6 +61,10 @@ func (s *TenantStore) startIndexRebuildAfterDefinitionChangeLocked(ctx context.C
 }
 
 func (s *TenantStore) startIndexRebuild(ctx context.Context, tenantID string, reuseRunning bool) (IndexTask, error) {
+	return s.startIndexRebuildWithTimeout(ctx, tenantID, reuseRunning, 0)
+}
+
+func (s *TenantStore) startIndexRebuildWithTimeout(ctx context.Context, tenantID string, reuseRunning bool, timeout time.Duration) (IndexTask, error) {
 	startSlot := s.indexTaskStartSlot(tenantID)
 	if !acquireTaskSlot(ctx, startSlot) {
 		return IndexTask{}, ctx.Err()
@@ -90,7 +106,13 @@ func (s *TenantStore) startIndexRebuild(ctx context.Context, tenantID string, re
 			s.taskWorkers.Done()
 		}
 	}()
-	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	var runCtx context.Context
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		runCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	} else {
+		runCtx, cancel = context.WithCancel(context.WithoutCancel(ctx))
+	}
 	stopQueueLease, active, reused, err :=
 		s.claimCoordinatorQueuedIndexTask(ctx, task, cancel)
 	if err != nil {

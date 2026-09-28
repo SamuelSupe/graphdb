@@ -921,6 +921,19 @@ func (s *IngestService) ObserveMetrics() {
 	s.observeQueueLocked()
 }
 
+// WakeTenantAfterRecovery bypasses retry backoff, without waiting for WAL
+// completion. The scheduler remembers wakeups received during an active flush.
+func (s *IngestService) WakeTenantAfterRecovery(ctx context.Context, tenantID string) error {
+	select {
+	case s.forceCh <- ingestForceRequest{tenantID: tenantID, recovered: true}:
+		return nil
+	case <-s.schedulerOK:
+		return ErrIngestWALClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (s *IngestService) FlushTenant(ctx context.Context, tenantID string) (err error) {
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.ingest.flush_tenant",
 		tenantTraceAttr(tenantID),
@@ -1167,14 +1180,16 @@ type ingestWorkerCompletion struct {
 type ingestForceRequest struct {
 	tenantID   string
 	throughLSN uint64
+	recovered  bool
 }
 
 type ingestTenantQueue struct {
-	tenantID string
-	items    []*ingestPending
-	bytes    int64
-	deadline time.Time
-	index    int
+	tenantID       string
+	items          []*ingestPending
+	bytes          int64
+	deadline       time.Time
+	retryNotBefore time.Time
+	index          int
 }
 
 type ingestDeadlineHeap []*ingestTenantQueue
@@ -1206,6 +1221,7 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 	queues := map[string]*ingestTenantQueue{}
 	busy := map[string]bool{}
 	forceThrough := map[string]uint64{}
+	recoveryWake := map[string]bool{}
 	awaitingAdmission := map[uint64]*ingestPending{}
 	nextAcceptedSequence := uint64(1)
 	deadlines := ingestDeadlineHeap{}
@@ -1237,7 +1253,7 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 			queue.bytes >= s.config.FlushMaxBytes ||
 			pending.envelope.Request.FullSync ||
 			pending.acceptedLSN <= forceThrough[tenantID] {
-			queue.deadline = time.Now()
+			queue.deadline = maxDeadline(time.Now(), queue.retryNotBefore)
 			heap.Fix(&deadlines, queue.index)
 		}
 	}
@@ -1322,15 +1338,28 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 				enqueue(next)
 			}
 		case force := <-s.forceCh:
-			forceThrough[force.tenantID] = max(forceThrough[force.tenantID], force.throughLSN)
+			if force.throughLSN > 0 {
+				forceThrough[force.tenantID] = max(forceThrough[force.tenantID], force.throughLSN)
+			}
+			if force.recovered && busy[force.tenantID] {
+				recoveryWake[force.tenantID] = true
+			}
 			if queue := queues[force.tenantID]; queue != nil {
-				queue.deadline = time.Now()
+				if force.recovered {
+					queue.retryNotBefore = time.Time{}
+				}
+				queue.deadline = maxDeadline(time.Now(), queue.retryNotBefore)
 				heap.Fix(&deadlines, queue.index)
 			}
 		case completion := <-s.completeCh:
 			delete(busy, completion.tenantID)
+			woken := recoveryWake[completion.tenantID]
+			delete(recoveryWake, completion.tenantID)
 			if len(completion.retry) > 0 {
 				retryDeadline := time.Now().Add(s.ingestRetryDelay(completion.retry[0]))
+				if woken {
+					retryDeadline = time.Now()
+				}
 				queue := queues[completion.tenantID]
 				if queue == nil {
 					queue = &ingestTenantQueue{
@@ -1340,11 +1369,14 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 					}
 					queues[completion.tenantID] = queue
 					heap.Push(&deadlines, queue)
-				} else if queue.deadline.Before(retryDeadline) {
+				} else if woken || queue.deadline.Before(retryDeadline) {
 					queue.deadline = retryDeadline
 					heap.Fix(&deadlines, queue.index)
 				}
 				queue.items = append(append([]*ingestPending(nil), completion.retry...), queue.items...)
+				if _, blocked := findBackpressureReason(completion.retry[0].err, backpressureReasonCommitTailTooLong); blocked && !woken {
+					queue.retryNotBefore = retryDeadline
+				}
 				for _, pending := range completion.retry {
 					queue.bytes += pending.bytes
 				}
@@ -1864,6 +1896,11 @@ func (s *IngestService) setPendingRetry(pending *ingestPending, err error) {
 		pending.casConflicts++
 	}
 	s.mu.Unlock()
+	if _, blocked := findBackpressureReason(err, backpressureReasonCommitTailTooLong); blocked {
+		if notifier, ok := s.store.(interface{ RequestMaintenance(string, string) }); ok {
+			notifier.RequestMaintenance(pending.envelope.TenantID, MaintenanceCommitTail)
+		}
+	}
 }
 
 func (s *IngestService) ingestRetryDelay(pending *ingestPending) time.Duration {
@@ -1877,6 +1914,14 @@ func (s *IngestService) ingestRetryDelay(pending *ingestPending) time.Duration {
 	}
 	var pressure *BackpressureError
 	if errors.As(pending.err, &pressure) {
+		if _, blocked := findBackpressureReason(pending.err, backpressureReasonCommitTailTooLong); blocked {
+			delay := max(s.config.RetryInterval, pressure.RetryAfter, time.Millisecond)
+			maximum := max(30*time.Second, delay)
+			for attempt := 1; attempt < min(pending.retryAttempts, 8) && delay < maximum; attempt++ {
+				delay = min(maximum, delay*2)
+			}
+			return delay
+		}
 		if pressure.RetryAfter > 0 {
 			return pressure.RetryAfter
 		}
@@ -1889,6 +1934,13 @@ func (s *IngestService) ingestRetryDelay(pending *ingestPending) time.Duration {
 	}
 	jitterPercent := 80 + int((pending.acceptedLSN+uint64(pending.retryAttempts*17))%41)
 	return delay * time.Duration(jitterPercent) / 100
+}
+
+func maxDeadline(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return b
+	}
+	return a
 }
 
 func (s *IngestService) completePendingBatch(items []*ingestPending, results []IngestResult) {

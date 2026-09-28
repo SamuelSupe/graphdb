@@ -320,6 +320,7 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 			attribute.Int64("graphdb.snapshot.sort_ms", loadStats.sortDuration.Milliseconds()),
 			attribute.Int64("graphdb.snapshot.graph_build_ms", buildDuration.Milliseconds()),
 		)
+		snapshotSpan.SetAttributes(snapshotDecodeTimingAttrs(loadStats)...)
 		endStorageSpan(snapshotSpan, err)
 		if err != nil {
 			return loadedGraph{}, err

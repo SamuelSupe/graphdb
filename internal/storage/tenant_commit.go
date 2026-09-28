@@ -64,6 +64,9 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 		work.waitFor != nil,
 	)
 	endStorageSpan(indexSpan, indexErr)
+	if indexErr != nil {
+		s.RequestMaintenance(tenantID, MaintenanceIndexGap)
+	}
 	return indexErr
 }
 
