@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"go.opentelemetry.io/otel/attribute"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -66,18 +67,45 @@ type TenantPurgeReport struct {
 	DeletedKeysTruncated bool     `json:"deleted_keys_truncated,omitempty"`
 }
 
-func (s *TenantStore) CreateTenant(ctx context.Context, tenantID string, options TenantCreateOptions) (TenantInfo, error) {
+func (s *TenantStore) CreateTenant(ctx context.Context, tenantID string, options TenantCreateOptions) (info TenantInfo, err error) {
+	ctx, span := startStorageSpan(ctx, "graphdb.storage.tenant.create", tenantTraceAttr(tenantID))
+	defer func() { endStorageSpan(span, err) }()
 	if err := ValidateTenantID(tenantID); err != nil {
+		return TenantInfo{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return TenantInfo{}, err
 	}
 	if s.coordinated() {
 		return s.createCoordinatedTenant(ctx, tenantID, options)
 	}
-	unlock, err := s.lockTenantForeground(ctx, tenantID)
+	// Serialize creates separately from graph writes and maintenance. A second
+	// create must not observe metadata before the first applies its templates.
+	admissionCtx, admissionSpan := startStorageSpan(ctx, "graphdb.storage.tenant.create.admission_wait")
+	release, err := s.acquireTenantCreate(admissionCtx, tenantID)
+	endStorageSpan(admissionSpan, err)
 	if err != nil {
 		return TenantInfo{}, err
 	}
-	defer unlock()
+	defer release()
+	info, hit, err := s.existingTenantForCreate(ctx, tenantID)
+	span.SetAttributes(attribute.Bool("graphdb.tenant.create.fast_path", hit))
+	if err != nil || hit {
+		return info, err
+	}
+	lockCtx, lockSpan := startStorageSpan(ctx, "graphdb.storage.tenant.create.lock_wait")
+	unlock, err := s.lockTenantForeground(lockCtx, tenantID)
+	endStorageSpan(lockSpan, err)
+	if err != nil {
+		return TenantInfo{}, err
+	}
+	heldAt := time.Now()
+	ctx, criticalSpan := startStorageSpan(ctx, "graphdb.storage.tenant.create.critical_section")
+	defer func() {
+		unlock()
+		criticalSpan.SetAttributes(attribute.Int64("graphdb.tenant.create.lock_held_ms", time.Since(heldAt).Milliseconds()))
+		endStorageSpan(criticalSpan, err)
+	}()
 	boundCtx, err := s.prepareCreateAndBindWriterFence(ctx, tenantID)
 	if err != nil {
 		return TenantInfo{}, err
@@ -860,6 +888,10 @@ func (s *TenantStore) tenantInfoFromMetadata(ctx context.Context, metadata Tenan
 	if err != nil {
 		return TenantInfo{}, err
 	}
+	return tenantInfoWithManifest(metadata, manifest, exists), nil
+}
+
+func tenantInfoWithManifest(metadata TenantMetadata, manifest Manifest, exists bool) TenantInfo {
 	return TenantInfo{
 		TenantMetadata:   metadata,
 		ManifestVersion:  manifest.Version,
@@ -867,7 +899,7 @@ func (s *TenantStore) tenantInfoFromMetadata(ctx context.Context, metadata Tenan
 		CommitTailLength: manifestCommitTailLength(manifest),
 		Exists:           exists,
 		LastUpdatedAt:    manifest.UpdatedAt,
-	}, nil
+	}
 }
 
 func (s *TenantStore) tenantPrefixExists(ctx context.Context, tenantID string) (bool, error) {

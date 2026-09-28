@@ -88,6 +88,7 @@ type TenantStore struct {
 	objectProbeActive          *objectStoreProbeCall
 	lockMu                     sync.Mutex
 	tenantLocks                map[string]*tenantLock
+	tenantCreates              map[string]chan struct{}
 	tenantRegistryMu           sync.Mutex
 	writeCache                 map[string]loadedGraph
 	writeCacheEvictions        uint64

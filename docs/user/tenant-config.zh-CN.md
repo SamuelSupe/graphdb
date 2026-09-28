@@ -19,6 +19,22 @@ curl -sS -X POST "$WRITER/v1/tenants" \
   }'
 ```
 
+重复创建已存在且未软删除的租户会返回已有信息，不覆盖名称、配置或 Source
+Policy，也不会重新启用已禁用的租户。在 local 协调模式下，对于本实例已经确认注册
+且已知 writer fence 的租户，会先走只读快速通道：重新读取并校验元数据、manifest
+和 purge 状态，避免等待提交、索引重建或 GC 持有的租户锁。只读路径不续租、不写
+注册表；即使维护耗时超过缓存租约期限，只要 fence 与生命周期校验通过，也可返回。
+首次创建、缓存未预热、软删除或校验发现生命周期变化时，仍走原有加锁流程；PostgreSQL
+协调模式不变。这不是所有创建请求的固定延迟保证。
+
+排查创建延迟时，查看 `graphdb.storage.tenant.create` 下的 `admission_wait`
+（同租户创建排队）、`existing`（只读检查）、`lock_wait`（租户锁等待）和
+`critical_section`（持锁执行）。`graphdb.tenant.create.fast_path` 表示是否命中快速
+通道；`existing` 的 `graphdb.tenant.create.fast_path_result` 记录检查结果。
+生命周期 API 的请求取消记录为 HTTP 499，截止时间超时记录为 504，而不是 400。
+创建取消日志为 info 级别 `tenant_create_canceled`，超时日志为 error 级别
+`tenant_create_timeout`；真实创建失败仍为 `tenant_create_failed`。
+
 列出：
 
 ```sh

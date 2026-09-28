@@ -1,9 +1,11 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
@@ -90,6 +92,7 @@ func (s *Server) listTenants(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) createTenant(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	if !s.writeAllowed() {
 		writeError(w, http.StatusMethodNotAllowed, "tenant create is disabled in reader mode")
 		return
@@ -102,11 +105,23 @@ func (s *Server) createTenant(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "tenant_id is required")
 		return
 	}
-	info, err := s.Store.CreateTenant(r.Context(), request.TenantID, storage.TenantCreateOptions{
+	setAPITraceAttributes(r.Context(), attribute.String("graphdb.tenant", request.TenantID))
+	storeCtx, storeSpan := startAPIPhase(r.Context(), "store", attribute.String("graphdb.tenant", request.TenantID))
+	info, err := s.Store.CreateTenant(storeCtx, request.TenantID, storage.TenantCreateOptions{
 		Name: request.Name, Description: request.Description, Labels: request.Labels, Metadata: request.Metadata, Config: request.Config, SourcePolicy: request.SourcePolicy,
 	})
+	endHTTPSpan(storeSpan, err)
 	if err != nil {
-		s.auditError(r.Context(), "tenant_create_failed", request.TenantID, err, map[string]any{})
+		fields := map[string]any{"duration_ms": float64(time.Since(started).Microseconds()) / 1000}
+		switch {
+		case errors.Is(err, context.Canceled):
+			fields["error"] = err.Error()
+			s.auditInfo(r.Context(), "tenant_create_canceled", request.TenantID, fields)
+		case errors.Is(err, context.DeadlineExceeded):
+			s.auditError(r.Context(), "tenant_create_timeout", request.TenantID, err, fields)
+		default:
+			s.auditError(r.Context(), "tenant_create_failed", request.TenantID, err, fields)
+		}
 		writeTenantLifecycleError(w, err)
 		return
 	}
@@ -488,6 +503,8 @@ func tenantIDFromLifecyclePath(w http.ResponseWriter, r *http.Request, count int
 
 func writeTenantLifecycleError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		writeRequestError(w, err)
 	case errors.Is(err, storage.ErrCoordinatorUnavailable),
 		errors.Is(err, storage.ErrWriteConflict),
 		errors.Is(err, storage.ErrVersionConflict),

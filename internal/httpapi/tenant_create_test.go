@@ -1,0 +1,106 @@
+package httpapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"gitlab.jiagouyun.com/guance/graphdb/internal/observability"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+)
+
+func TestTenantCreateContextErrorsAreNotBadRequests(t *testing.T) {
+	for _, test := range []struct {
+		name, event, level string
+		err                error
+		status             int
+		code               ErrorCode
+	}{
+		{"canceled", "tenant_create_canceled", "info", context.Canceled, statusClientClosedRequest, ErrorCodeRequestCanceled},
+		{"timeout", "tenant_create_timeout", "error", context.DeadlineExceeded, http.StatusGatewayTimeout, ErrorCodeRequestTimeout},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			store := storage.NewTenantStore(&tenantCreateErrorStore{ObjectStore: storage.NewMemoryStore(), err: fmt.Errorf("read lifecycle: %w", test.err)}, "test")
+			handler := (&Server{Store: store, Mode: "all", Observability: observability.New(&logs, time.Second)}).Handler()
+			rr := serveJSON(handler, http.MethodPost, "/v1/tenants", "", tenantRequest{TenantID: "tenant-a"})
+			var body ErrorResponse
+			if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if rr.Code != test.status || body.Code != test.code {
+				t.Fatalf("response = %d %#v", rr.Code, body)
+			}
+			found := false
+			for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+				var entry map[string]any
+				if err := json.Unmarshal([]byte(line), &entry); err != nil {
+					t.Fatal(err)
+				}
+				if entry["event"] == "tenant_create_failed" {
+					t.Fatalf("request cancellation logged as create failure: %s", line)
+				}
+				if entry["event"] == test.event {
+					found = true
+					if entry["level"] != test.level || entry["tenant"] != "tenant-a" || entry["duration_ms"] == nil {
+						t.Fatalf("bad lifecycle log: %s", line)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("missing %s: %s", test.event, logs.String())
+			}
+		})
+	}
+}
+
+func TestTenantCreateTraceIncludesTenantAndStoragePhases(t *testing.T) {
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	if _, err := store.CreateTenant(context.Background(), "tenant-a", storage.TenantCreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	recorder := installSpanRecorder(t)
+	handler := (&Server{Store: store, Mode: "all"}).Handler()
+	rr := serveJSON(handler, http.MethodPost, "/v1/tenants", "", tenantRequest{TenantID: "tenant-a"})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("create = %d %s", rr.Code, rr.Body.String())
+	}
+	spans := recorder.Ended()
+	top := requireRecordedSpan(t, spans, "graphdb.tenant.create.http")
+	assertSpanAttribute(t, top, "graphdb.tenant", "tenant-a")
+	parent := requireRecordedSpan(t, spans, "graphdb.tenant.create.store")
+	if parent.Parent().SpanID() != top.SpanContext().SpanID() {
+		t.Fatal("storage API phase is not a child of the HTTP phase")
+	}
+	create := requireRecordedSpan(t, spans, "graphdb.storage.tenant.create")
+	assertSpanAttribute(t, create, "graphdb.tenant.create.fast_path", true)
+	if create.Parent().SpanID() != parent.SpanContext().SpanID() {
+		t.Fatal("storage create does not inherit the API phase context")
+	}
+	requireRecordedSpan(t, spans, "graphdb.storage.tenant.create.admission_wait")
+	requireRecordedSpan(t, spans, "graphdb.storage.tenant.create.existing")
+}
+
+func TestTenantCreateInvalidJSONStillReturnsBadRequest(t *testing.T) {
+	handler := (&Server{Store: storage.NewTenantStore(storage.NewMemoryStore(), "test"), Mode: "all"}).Handler()
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/v1/tenants", strings.NewReader("{")))
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("invalid JSON = %d", rr.Code)
+	}
+}
+
+type tenantCreateErrorStore struct {
+	storage.ObjectStore
+	err error
+}
+
+func (s *tenantCreateErrorStore) GetWithMeta(context.Context, string) ([]byte, storage.ObjectMeta, error) {
+	return nil, storage.ObjectMeta{}, s.err
+}

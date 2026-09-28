@@ -19,6 +19,26 @@ curl -sS -X POST "$WRITER/v1/tenants" \
   }'
 ```
 
+Repeating creation of an existing, non-deleted tenant returns its current info
+without overwriting its name, configuration or Source Policy, or re-enabling a
+disabled tenant. In local coordination mode, tenants already registered and
+associated with a known writer fence in this instance use a read-only fast path.
+It re-reads and validates metadata, the manifest and purge state without waiting
+for the tenant lock held by commits, index rebuilds or GC. It neither renews a
+lease nor writes the registry; an expired cached lease can still identify the
+fence for this read-only check. New tenants, cold caches, soft-deleted tenants and
+lifecycle changes retain the original locked path. PostgreSQL coordination is
+unchanged. This does not guarantee bounded latency for every create request.
+
+To diagnose creation latency, inspect `admission_wait` (concurrent creates),
+`existing` (read-only validation), `lock_wait` (tenant lock) and `critical_section`
+under `graphdb.storage.tenant.create`. `graphdb.tenant.create.fast_path` indicates
+a fast-path hit; the `existing` span's `graphdb.tenant.create.fast_path_result`
+records its validation outcome. Lifecycle APIs record request cancellation as
+HTTP 499 and deadline expiration as 504, not 400. Creation logs distinguish
+info-level `tenant_create_canceled`, error-level `tenant_create_timeout`, and
+ordinary `tenant_create_failed` errors.
+
 List:
 
 ```sh
