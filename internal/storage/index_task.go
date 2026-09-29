@@ -185,7 +185,7 @@ func (s *TenantStore) findRunningIndexRebuildTask(ctx context.Context, tenantID 
 	}
 	if errors.Is(err, errInvalidIndexTask) {
 		markerInvalid = true
-		_ = s.deleteTenantGenerationObject(ctx, tenantID, s.indexRebuildRunningTaskKey(tenantID))
+		_ = s.clearIndexRebuildRunningMarker(ctx, tenantID, "")
 		return IndexTask{}, false, false, nil
 	}
 	if err != nil {
@@ -461,6 +461,10 @@ func (s *TenantStore) getIndexRebuildRunningMarker(ctx context.Context, tenantID
 	if err != nil {
 		return IndexTask{}, err
 	}
+	return decodeIndexRebuildRunningMarker(ctx, tenantID, data)
+}
+
+func decodeIndexRebuildRunningMarker(ctx context.Context, tenantID string, data []byte) (IndexTask, error) {
 	if !isParquetBytes(data) {
 		return IndexTask{}, fmt.Errorf("%w: only parquet index rebuild running markers are readable", errInvalidIndexTask)
 	}
@@ -488,23 +492,6 @@ func (s *TenantStore) saveIndexRebuildRunningMarker(ctx context.Context, task In
 	return s.putTenantGenerationObject(ctx, task.TenantID, s.indexRebuildRunningTaskKey(task.TenantID), data)
 }
 
-func (s *TenantStore) clearIndexRebuildRunningMarker(ctx context.Context, tenantID string, taskID string) error {
-	task, err := s.getIndexRebuildRunningMarker(ctx, tenantID)
-	if errors.Is(err, ErrNotFound) {
-		return nil
-	}
-	if errors.Is(err, errInvalidIndexTask) {
-		return s.deleteTenantGenerationObject(ctx, tenantID, s.indexRebuildRunningTaskKey(tenantID))
-	}
-	if err != nil {
-		return err
-	}
-	if task.ID != taskID {
-		return nil
-	}
-	return s.deleteTenantGenerationObject(ctx, tenantID, s.indexRebuildRunningTaskKey(tenantID))
-}
-
 func (s *TenantStore) runIndexRebuildTask(ctx context.Context, tenantID string, task IndexTask) {
 	s.runIndexRebuildTaskWithRelease(ctx, tenantID, task, func() {})
 }
@@ -515,6 +502,20 @@ func (s *TenantStore) runIndexRebuildTaskWithRelease(
 	task IndexTask,
 	releaseExecution func(),
 ) {
+	ctx, taskSpan := startStorageSpan(ctx, "graphdb.storage.index_rebuild.task",
+		tenantTraceAttr(tenantID), attribute.String("graphdb.task.id", task.ID))
+	defer func() {
+		taskSpan.SetAttributes(
+			attribute.String("graphdb.task.status", task.Status),
+			attribute.String("graphdb.task.phase", task.Phase),
+			attribute.String("graphdb.task.detail", task.Error),
+		)
+		var taskErr error
+		if task.Status == "failed" {
+			taskErr = errors.New(task.Error)
+		}
+		endStorageSpan(taskSpan, taskErr)
+	}()
 	operationCtx, stopLease, leaseErr := s.startIndexRebuildTaskLease(
 		ctx,
 		task,
@@ -570,7 +571,7 @@ func (s *TenantStore) runIndexRebuildTaskWithRelease(
 	task.CatalogVersion = catalog.Version
 	task.UpdatedAt = time.Now().UTC()
 	s.trySaveIndexTask(ctx, task)
-	gcReport, cleanupErr := s.RunGC(ctx, tenantID, GCOptions{KeepSnapshots: 2, CleanupIndexOrphans: true, SkipEntityRecordCleanup: true})
+	gcReport, cleanupErr := s.runIndexRebuildCleanup(ctx, tenantID, indexRebuildCleanupBudget)
 	task.Status = "succeeded"
 	task.Phase = "done"
 	task.ProgressCompleted = 1

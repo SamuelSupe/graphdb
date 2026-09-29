@@ -95,6 +95,24 @@ SDK，也不改变 WAL 格式。
 每次租户维护预算为 2 分钟，新建自动重建任务预算为 5 分钟（含排队），
 手动任务时限不变；超大租户可通过手动重建处理。
 
+索引重建的反向索引构建和不可变对象上传在租户发布锁外执行；取得锁后仍须
+重新校验 manifest、索引定义和写入所有权，再条件发布目录。重建后的同步 GC
+清理单独限制为 5 秒，避免扫描历史对象占用整个重建预算。清理超时不撤销已发布
+的索引，任务可以是 `succeeded` 且 `error` 包含 `index cleanup failed`；尚未清理
+的对象继续保留，由后续常规 GC 回收。该预算不改变独立 GC 接口的执行时限。
+
+已接收的 WAL 批次在等待租户锁之前检查索引/GC 任务，遇到维护背压保留记录并
+沿用原有重试调度；取得锁后仍做完整校验。多提交批次按批次开始时的图版本更新
+正向和反向索引，不再假定每批只推进一个版本。已有索引缺口仍需后台重建恢复。
+终态运行标记使用同一次读取的 task ID 和 ETag 条件删除，避免误删新任务。
+
+查询缓存跨目录版本复用未变化的不可变索引对象，仍隔离租户、内容哈希和 schema，
+保留 ETag 重新验证、版本边界和原有容量限制；不复用可变旧式路径。
+新增 `graphdb.storage.index_rebuild.task`、`index_rebuild.lock_wait`、
+`index_rebuild.publish`、`index_rebuild.cleanup`、`gc.lock_wait` 和
+`gc.critical_section` span（省略项同样带 `graphdb.storage.` 前缀），用于区分
+构建、等待锁、发布和清理时间。无需调整 SDK、WAL 格式或新增环境变量。
+
 排查恢复进度可查看 `maintenance_priority_finished` 的 `queue_wait_ms`、
 `duration_ms`、`compacted`、`skipped` 和 `errors`，结合 compact、index task
 日志及 WAL pending/oldest age 判断，不能只看 Pod Ready。

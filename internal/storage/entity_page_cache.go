@@ -70,8 +70,8 @@ func (s *TenantStore) borrowCachedEntityPage(tenantID string, version int64, obj
 	if s.entityPageCache == nil || contentHash == "" || schemaHash == "" || objectKey == "" {
 		return cachedEntityPage{}, false, false
 	}
-	entry, ok := s.entityPageCache.get(entityPageCacheKey(tenantID, version, objectKey, contentHash, schemaHash))
-	if !ok {
+	entry, ok := s.entityPageCache.get(s.entityPageObjectCacheKey(tenantID, version, objectKey, contentHash, schemaHash))
+	if !ok || entry.page.Version > version {
 		return cachedEntityPage{}, false, false
 	}
 	return entry, s.entityPageCache.needsRevalidation(entry), true
@@ -81,15 +81,19 @@ func (s *TenantStore) dropCachedEntityPage(tenantID string, version int64, objec
 	if s.entityPageCache == nil || contentHash == "" || schemaHash == "" || objectKey == "" {
 		return
 	}
-	s.entityPageCache.drop(entityPageCacheKey(tenantID, version, objectKey, contentHash, schemaHash))
+	s.entityPageCache.drop(s.entityPageObjectCacheKey(tenantID, version, objectKey, contentHash, schemaHash))
 }
 
 func (s *TenantStore) putCachedEntityPage(tenantID string, version int64, objectKey string, contentHash string, schemaHash string, page EntityPageData, etag string) {
 	if s.entityPageCache == nil || contentHash == "" || schemaHash == "" || objectKey == "" {
 		return
 	}
-	key := entityPageCacheKey(tenantID, version, objectKey, contentHash, schemaHash)
+	key := s.entityPageObjectCacheKey(tenantID, version, objectKey, contentHash, schemaHash)
 	s.entityPageCache.put(key, cachedEntityPage{page: copyEntityPage(page), etag: etag, validatedAt: time.Now()})
+}
+
+func (s *TenantStore) entityPageObjectCacheKey(tenantID string, version int64, objectKey, contentHash, schemaHash string) string {
+	return entityPageCacheKey(tenantID, s.indexObjectCacheVersion(tenantID, version, objectKey), objectKey, contentHash, schemaHash)
 }
 
 func (c *entityPageCache) get(key string) (cachedEntityPage, bool) {

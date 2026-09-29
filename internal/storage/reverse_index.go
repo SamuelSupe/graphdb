@@ -36,9 +36,25 @@ func (s *TenantStore) GetReverseIndexCatalog(ctx context.Context, tenantID strin
 }
 
 func (s *TenantStore) rebuildReverseIndex(ctx context.Context, tenantID string, g *graph.Graph, version int64) error {
+	_, meta, err := s.getReverseIndexCatalogWithMeta(ctx, tenantID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	catalog, err := s.prepareReverseIndex(ctx, tenantID, g, version)
+	if err != nil {
+		return err
+	}
+	return s.putReverseIndexCatalogWithMeta(ctx, tenantID, catalog, meta)
+}
+
+// Build/upload immutable shards separately from publishing the mutable catalog.
+// RebuildIndexes performs this work before taking the tenant publication lock.
+func (s *TenantStore) prepareReverseIndex(ctx context.Context, tenantID string, g *graph.Graph, version int64) (catalog ReverseIndexCatalog, err error) {
+	ctx, span := startStorageSpan(ctx, "graphdb.storage.index_rebuild.prepare_reverse", tenantTraceAttr(tenantID))
+	defer func() { endStorageSpan(span, err) }()
 	shards := buildReverseEdgeShards(g, version)
 	now := time.Now().UTC()
-	catalog := ReverseIndexCatalog{
+	catalog = ReverseIndexCatalog{
 		LayoutVersion: reverseIndexLayoutVersion,
 		TenantID:      tenantID,
 		Version:       version,
@@ -73,7 +89,7 @@ func (s *TenantStore) rebuildReverseIndex(ctx context.Context, tenantID string, 
 		})
 	}
 	if err := s.writeChangedReverseEdgeShards(ctx, tenantID, shards, catalog.EdgeShards, version); err != nil {
-		return err
+		return ReverseIndexCatalog{}, err
 	}
 	sort.Slice(catalog.EdgeShards, func(i, j int) bool {
 		if catalog.EdgeShards[i].RelationType == catalog.EdgeShards[j].RelationType {
@@ -81,16 +97,7 @@ func (s *TenantStore) rebuildReverseIndex(ctx context.Context, tenantID string, 
 		}
 		return catalog.EdgeShards[i].RelationType < catalog.EdgeShards[j].RelationType
 	})
-	_, meta, err := s.getReverseIndexCatalogWithMeta(ctx, tenantID)
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		return err
-	}
-	return s.putReverseIndexCatalogWithMeta(
-		ctx,
-		tenantID,
-		catalog,
-		meta,
-	)
+	return catalog, nil
 }
 
 func (s *TenantStore) putReverseIndexCatalogWithMeta(

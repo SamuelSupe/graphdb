@@ -24,11 +24,15 @@ func (s *TenantStore) refreshReverseIndexAfterCommit(
 	if err != nil {
 		return err
 	}
-	if previous.Version != version-1 {
+	baseVersion := int64(0)
+	if before != nil {
+		baseVersion = before.Version
+	}
+	if before == nil || previous.Version != baseVersion {
 		return fmt.Errorf(
 			"reverse index catalog version %d does not match previous graph version %d",
 			previous.Version,
-			version-1,
+			baseVersion,
 		)
 	}
 	now := time.Now().UTC()

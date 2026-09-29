@@ -174,6 +174,13 @@ func (s *entityPageVisitSession) loadAndDecodePage(ctx context.Context, spec Ent
 	duration := time.Since(started)
 	s.stats.parquetDecodes++
 	s.stats.parquetDecodeDuration += duration
+	if err == nil {
+		// Validate the actual decoded content once. Tracing, retry validation and
+		// cache admission must not each normalize and hash the same full page.
+		_, validationSpan := startStorageSpan(decodeCtx, "graphdb.storage.index_lookup.visit_entities.validate_page")
+		loaded.page.logicalContentHash = entityPageContentHash(loaded.page)
+		endStorageSpan(validationSpan, nil)
+	}
 	decodeSpan.SetAttributes(
 		attribute.Int("graphdb.index_lookup.decoded_entities", len(loaded.page.Entities)),
 		attribute.Bool("graphdb.index_lookup.page_readable", err == nil && entityPageReadable(loaded.page, s.tenantID, s.version, spec)),

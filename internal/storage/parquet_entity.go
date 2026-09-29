@@ -944,7 +944,7 @@ func (s *TenantStore) withParquetEntityPageObject(ctx context.Context, tenantID 
 				s.dropCachedEntityPage(tenantID, version, key, spec.ContentHash, spec.SchemaHash)
 				cacheValid = false
 			} else {
-				s.entityPageCache.markValidated(entityPageCacheKey(tenantID, version, key, spec.ContentHash, spec.SchemaHash), meta.ETag)
+				s.entityPageCache.markValidated(s.entityPageObjectCacheKey(tenantID, version, key, spec.ContentHash, spec.SchemaHash), meta.ETag)
 				etag = meta.ETag
 			}
 		}

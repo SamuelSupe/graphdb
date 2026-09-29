@@ -146,6 +146,14 @@ type IndexCatalog struct {
 }
 
 func (s *TenantStore) RebuildIndexes(ctx context.Context, tenantID string) (IndexCatalog, error) {
+	ctx, span := startStorageSpan(ctx, "graphdb.storage.index_rebuild", tenantTraceAttr(tenantID))
+	catalog, err := s.rebuildIndexes(ctx, tenantID)
+	span.SetAttributes(attribute.Int64("graphdb.index_rebuild.version", catalog.Version))
+	endStorageSpan(span, err)
+	return catalog, err
+}
+
+func (s *TenantStore) rebuildIndexes(ctx context.Context, tenantID string) (IndexCatalog, error) {
 	if err := ValidateTenantID(tenantID); err != nil {
 		return IndexCatalog{}, err
 	}
@@ -201,10 +209,22 @@ func (s *TenantStore) RebuildIndexes(ctx context.Context, tenantID string) (Inde
 	if err := s.writeParquetEntityPages(ctx, tenantID, artifacts.EntityPages, manifest.Version); err != nil {
 		return IndexCatalog{}, err
 	}
+	_, reverseMeta, err := s.getReverseIndexCatalogWithMeta(ctx, tenantID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return IndexCatalog{}, err
+	}
+	reverseCatalog, err := s.prepareReverseIndex(ctx, tenantID, g, manifest.Version)
+	if err != nil {
+		return IndexCatalog{}, fmt.Errorf("prepare reverse index: %w", err)
+	}
+	_, lockSpan := startStorageSpan(ctx, "graphdb.storage.index_rebuild.lock_wait", tenantTraceAttr(tenantID))
 	unlock, err := s.lockTenantMaintenance(ctx, tenantID)
+	endStorageSpan(lockSpan, err)
 	if err != nil {
 		return IndexCatalog{}, err
 	}
+	ctx, criticalSpan := startStorageSpan(ctx, "graphdb.storage.index_rebuild.publish", tenantTraceAttr(tenantID))
+	defer criticalSpan.End()
 	defer unlock()
 	if err := s.acquireWriterLease(ctx, tenantID); err != nil {
 		return IndexCatalog{}, err
@@ -230,8 +250,8 @@ func (s *TenantStore) RebuildIndexes(ctx context.Context, tenantID string) (Inde
 	if err := s.ensureIndexRebuildCurrent(ctx, tenantID, manifest); err != nil {
 		return IndexCatalog{}, err
 	}
-	if err := s.rebuildReverseIndex(ctx, tenantID, g, manifest.Version); err != nil {
-		return IndexCatalog{}, fmt.Errorf("rebuild reverse index: %w", err)
+	if err := s.putReverseIndexCatalogWithMeta(ctx, tenantID, reverseCatalog, reverseMeta); err != nil {
+		return IndexCatalog{}, fmt.Errorf("publish reverse index: %w", err)
 	}
 	if acknowledger, ok := s.Coordinator.(CoordinatorDerivedTaskAcknowledger); ok {
 		if err := acknowledger.AcknowledgeDerivedTaskVersion(

@@ -20,11 +20,13 @@ func (s *TenantStore) checkWriteBackpressure(ctx context.Context, tenantID strin
 
 type writeBackpressureCheckOptions struct {
 	ignoreCASConflicts bool
+	checkMaintenance   bool
 }
 
 func (s *TenantStore) checkAcceptedWALBackpressure(ctx context.Context, tenantID string, authoritative bool) error {
 	return s.checkWriteBackpressureWithOptions(ctx, tenantID, authoritative, writeBackpressureCheckOptions{
 		ignoreCASConflicts: s.coordinated(),
+		checkMaintenance:   true,
 	})
 }
 
@@ -60,33 +62,37 @@ func (s *TenantStore) checkWriteBackpressureWithOptions(
 		attribute.Int("graphdb.write_backpressure.max_commit_tail", config.MaxCommitTail),
 		attribute.Int64("graphdb.write_backpressure.retry_after_ms", config.RetryAfter.Milliseconds()),
 	)
-	if !authoritative {
+	if !authoritative && (!options.checkMaintenance || len(reasons) > 0) {
 		span.SetAttributes(attribute.Int("graphdb.write_backpressure.reasons_final", len(reasons)))
 		return newCheckedBackpressureError(reasons, config.RetryAfter, options)
 	}
-	manifest, err := s.currentManifestForWriteAdmission(ctx, tenantID)
-	if err != nil {
-		if reason, ok := objectStoreUnavailableBackpressureReason(err); ok {
-			return newCheckedBackpressureError(appendBackpressureReasons(reasons, reason), config.RetryAfter, options)
+	// Accepted WAL must notice an active maintenance task BEFORE waiting for
+	// its tenant lock. Keep the manifest/tail check authoritative under the lock.
+	if authoritative {
+		manifest, err := s.currentManifestForWriteAdmission(ctx, tenantID)
+		if err != nil {
+			if reason, ok := objectStoreUnavailableBackpressureReason(err); ok {
+				return newCheckedBackpressureError(appendBackpressureReasons(reasons, reason), config.RetryAfter, options)
+			}
+			return err
 		}
-		return err
-	}
-	tailLength := manifestCommitTailLength(manifest)
-	span.SetAttributes(
-		attribute.Int("graphdb.write_backpressure.commit_tail_length", tailLength),
-		attribute.Int64("graphdb.write_backpressure.current_manifest_version", manifest.Version),
-	)
-	s.Backpressure.RecordCommitTail(tenantID, tailLength)
-	if s.backpressureObserver != nil {
-		s.backpressureObserver.RecordCommitTail(tenantID, tailLength)
-	}
-	if config.MaxCommitTail > 0 && tailLength > config.MaxCommitTail {
-		reasons = append(reasons, BackpressureReason{
-			Code:      backpressureReasonCommitTailTooLong,
-			Current:   float64(tailLength),
-			Threshold: float64(config.MaxCommitTail),
-			Message:   "compact required",
-		})
+		tailLength := manifestCommitTailLength(manifest)
+		span.SetAttributes(
+			attribute.Int("graphdb.write_backpressure.commit_tail_length", tailLength),
+			attribute.Int64("graphdb.write_backpressure.current_manifest_version", manifest.Version),
+		)
+		s.Backpressure.RecordCommitTail(tenantID, tailLength)
+		if s.backpressureObserver != nil {
+			s.backpressureObserver.RecordCommitTail(tenantID, tailLength)
+		}
+		if config.MaxCommitTail > 0 && tailLength > config.MaxCommitTail {
+			reasons = append(reasons, BackpressureReason{
+				Code:      backpressureReasonCommitTailTooLong,
+				Current:   float64(tailLength),
+				Threshold: float64(config.MaxCommitTail),
+				Message:   "compact required",
+			})
+		}
 	}
 	indexTask, indexTaskRunning, err := s.findRunningTask(
 		ctx, tenantID, TaskTypeIndexRebuild,

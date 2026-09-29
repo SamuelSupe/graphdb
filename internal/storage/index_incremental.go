@@ -12,8 +12,15 @@ import (
 
 func (s *TenantStore) updateIndexesAfterCommit(ctx context.Context, tenantID string, before *graph.Graph, after *graph.Graph, mutations graph.Mutations, report graph.ApplyReport, version int64, rebuildOnGap bool) error {
 	updateSpan := trace.SpanFromContext(ctx)
+	// A WAL batch publishes several logical commits at once. Its base graph,
+	// not finalVersion-1, is the catalog that incremental changes were built on.
+	baseVersion := int64(0)
+	if before != nil {
+		baseVersion = before.Version
+	}
 	incrementalEligible := canIncrementIndexes(mutations)
 	updateSpan.SetAttributes(
+		attribute.Int64("graphdb.index_update.base_version", baseVersion),
 		attribute.Bool("graphdb.index_update.incremental_eligible", incrementalEligible),
 		attribute.Int("graphdb.index_update.affected_entities", len(report.AffectedEntityIDs)),
 		attribute.Int("graphdb.index_update.affected_edges", len(report.AffectedEdgeIDs)),
@@ -55,10 +62,10 @@ func (s *TenantStore) updateIndexesAfterCommit(ctx context.Context, tenantID str
 		)
 		return nil
 	}
-	if catalog.Version != version-1 {
+	if before == nil || catalog.Version != baseVersion {
 		if !rebuildOnGap {
 			updateSpan.SetAttributes(attribute.String("graphdb.index_update.result", "error"))
-			return fmt.Errorf("index catalog version %d does not match previous graph version %d", catalog.Version, version-1)
+			return fmt.Errorf("index catalog version %d does not match previous graph version %d", catalog.Version, baseVersion)
 		}
 		updateSpan.SetAttributes(attribute.Bool("graphdb.index_update.rebuild_on_gap", true))
 		_, err = s.RebuildIndexes(ctx, tenantID)

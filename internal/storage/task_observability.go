@@ -17,6 +17,7 @@ func indexTaskLogFields(task IndexTask) map[string]any {
 		"status":          task.Status,
 		"phase":           task.Phase,
 		"catalog_version": task.CatalogVersion,
+		"task_error":      task.Error,
 	}
 }
 

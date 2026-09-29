@@ -104,6 +104,31 @@ maintenance pass has a two-minute budget, and newly created automatic rebuilds
 have a five-minute budget including queueing. Manual task deadlines are
 unchanged; very large tenants can use manual rebuilds.
 
+Reverse-index construction and immutable uploads run outside the tenant
+publication lock. Manifest, index definitions and writer ownership are still
+rechecked under the lock before conditional catalog publication. Post-rebuild
+synchronous GC has a separate five-second budget so scanning historical objects
+cannot consume the whole rebuild deadline. Cleanup timeout does not roll back
+published indexes: a task can be `succeeded` with `index cleanup failed` in its
+`error`. Remaining objects are retained safely for subsequent regular GC. This
+budget does not change standalone GC deadlines.
+
+Accepted WAL batches check index/GC tasks before waiting for the tenant lock,
+retain records on maintenance backpressure, and use the existing retry schedule.
+The full check still runs under the lock. Forward and reverse incremental indexes
+use the batch's actual base graph version, not an assumed single-version step.
+Existing index gaps still require background repair. Terminal markers are deleted
+conditionally using the task ID and ETag from the same read, preserving newer tasks.
+
+Query caches reuse unchanged immutable index objects across catalog versions,
+while preserving tenant/content/schema isolation, ETag revalidation, version
+bounds and existing capacity limits. Legacy mutable paths remain version-isolated.
+New spans under `graphdb.storage.` include `index_rebuild.task`,
+`index_rebuild.lock_wait`, `index_rebuild.publish`, `index_rebuild.cleanup`,
+`gc.lock_wait` and `gc.critical_section` to separate building, lock waits,
+publication and cleanup. No SDK, WAL-format or environment-variable change is
+required.
+
 Inspect `queue_wait_ms`, `duration_ms`, `compacted`, `skipped`, and `errors` in
 `maintenance_priority_finished`, together with compact/index-task logs and WAL
 pending/oldest age. Pod readiness alone does not prove recovery.

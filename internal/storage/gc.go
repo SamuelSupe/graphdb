@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const defaultGCReaderMaxAge = 5 * time.Minute
@@ -79,7 +81,9 @@ type gcReaderProtection struct {
 	Ignored          int
 }
 
-func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOptions) (GCReport, error) {
+func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOptions) (report GCReport, err error) {
+	ctx, span := startStorageSpan(ctx, "graphdb.storage.gc", tenantTraceAttr(tenantID))
+	defer func() { endStorageSpan(span, err) }()
 	if err := ValidateTenantID(tenantID); err != nil {
 		return GCReport{}, err
 	}
@@ -93,11 +97,19 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 		defer stop()
 		ctx = operationCtx
 	}
+	_, lockSpan := startStorageSpan(ctx, "graphdb.storage.gc.lock_wait", tenantTraceAttr(tenantID))
 	unlock, err := s.lockTenantMaintenance(ctx, tenantID)
+	endStorageSpan(lockSpan, err)
 	if err != nil {
 		return GCReport{}, err
 	}
-	defer unlock()
+	ctx, criticalSpan := startStorageSpan(ctx, "graphdb.storage.gc.critical_section", tenantTraceAttr(tenantID))
+	heldAt := time.Now()
+	defer func() {
+		unlock()
+		criticalSpan.SetAttributes(attribute.Int64("graphdb.gc.lock_held_ms", time.Since(heldAt).Milliseconds()))
+		endStorageSpan(criticalSpan, err)
+	}()
 	boundCtx, err := s.acquireAndBindWriterFence(ctx, tenantID)
 	if err != nil {
 		return GCReport{}, err
@@ -113,7 +125,7 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 	if err := s.validateGCSnapshotCursor(tenantID, manifest, options.CheckpointCursor); err != nil {
 		return GCReport{}, err
 	}
-	report := GCReport{TenantID: tenantID, ManifestVersion: manifest.Version}
+	report = GCReport{TenantID: tenantID, ManifestVersion: manifest.Version}
 	checkpoint := newGCCheckpointRunner(options)
 	finish := func(err error) (GCReport, error) {
 		sort.Strings(report.DeletedKeys)
