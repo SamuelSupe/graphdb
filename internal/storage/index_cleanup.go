@@ -102,7 +102,7 @@ func (s *TenantStore) deleteObsoleteIndexObjectIfSafe(ctx context.Context, targe
 	if target.Key == "" {
 		return nil
 	}
-	data, meta, err := s.Objects.GetWithMeta(ctx, target.Key)
+	data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), target.Key)
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
@@ -133,7 +133,7 @@ func (s *TenantStore) deleteObsoleteIndexObjectDataIfSafe(ctx context.Context, t
 }
 
 func (s *TenantStore) deleteListedObsoleteIndexObjectIfSafe(ctx context.Context, tenantID string, key string, currentVersion int64) error {
-	data, meta, err := s.Objects.GetWithMeta(ctx, key)
+	data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
@@ -151,7 +151,7 @@ func (s *TenantStore) deleteObsoleteIndexObjectWithLease(ctx context.Context, ta
 	if err := s.ensureIncrementalIndexCurrent(ctx, target.TenantID, currentVersion); err != nil {
 		return err
 	}
-	latest, err := s.Objects.Get(ctx, target.Key)
+	latest, err := s.Objects.Get(withExpectedObjectNotFound(ctx), target.Key)
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}

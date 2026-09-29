@@ -268,6 +268,12 @@ tail 长度、reader 可见版本、coordinator 可用性/head revision/mirror l
 和索引健康。日志以 JSON 行输出，覆盖 HTTP
 访问、写入/控制审计、采集、索引重建、慢查询和背压事件。设置
 `GRAPHDB_OTLP_ENDPOINT` 后通过 OTLP/HTTP 导出 trace。
+存在性/幂等探测、可选配置读取及清理路径中明确允许的对象不存在，不会把
+span 标记为 Error 或记录 exception 事件；span 仍保留
+`graphdb.object.status=not_found` 和 `graphdb.object.not_found_expected=true`。
+必需对象读取（包括查询索引对象）及其他错误仍正常报错。这一分类不改变
+API 返回、对象存储指标或重试行为，无需新增配置。
+
 listener 分离、网关租户绑定、RBAC 与 TLS 见
 [生产安全边界](../security-deployment.zh-CN.md)。
 

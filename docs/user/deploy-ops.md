@@ -296,6 +296,14 @@ Logs are JSON lines on stdout for HTTP access, write/control audit, ingestion,
 index rebuild, slow query, and backpressure events.
 
 Traces are exported over OTLP/HTTP when `GRAPHDB_OTLP_ENDPOINT` is set.
+Expected object-store misses during existence/idempotency probes, optional
+configuration reads, and cleanup do not mark spans as errors or record exception
+events. These spans remain visible with `graphdb.object.status=not_found` and
+`graphdb.object.not_found_expected=true`. Required reads (including query index
+objects) and other failures still report errors. This classification does not
+change API results, object-store metrics, or retry behavior, and needs no extra
+configuration.
+
 See [Production Security Boundary](../security-deployment.md) for listener
 separation, gateway tenant binding, RBAC, and TLS.
 

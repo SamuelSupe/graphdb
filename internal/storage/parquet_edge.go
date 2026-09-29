@@ -135,7 +135,7 @@ func (s *TenantStore) parquetEdgeShardUnchanged(ctx context.Context, key string,
 	if err != nil || !mayExist {
 		return false, err
 	}
-	data, _, err := s.Objects.GetWithMeta(ctx, key)
+	data, _, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return false, nil
 	}
@@ -154,7 +154,7 @@ func (s *TenantStore) existingParquetEdgeShardPackMeta(ctx context.Context, key 
 	if err != nil || !mayExist {
 		return ObjectMeta{}, false, err
 	}
-	data, meta, err := s.Objects.GetWithMeta(ctx, key)
+	data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return ObjectMeta{}, false, nil
 	}

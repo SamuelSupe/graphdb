@@ -100,6 +100,87 @@ func TestMeteredObjectStoreKeepsUnexpectedNotFoundAsError(t *testing.T) {
 	assertStorageSpanAttribute(t, span, "graphdb.object.status", "not_found")
 }
 
+type tracingFaultObjectStore struct {
+	ObjectStore
+	err error
+}
+
+func (s tracingFaultObjectStore) Get(context.Context, string) ([]byte, error) {
+	return nil, s.err
+}
+
+func (s tracingFaultObjectStore) GetWithMeta(context.Context, string) ([]byte, ObjectMeta, error) {
+	return nil, ObjectMeta{}, s.err
+}
+
+func (s tracingFaultObjectStore) Head(context.Context, string) (ObjectMeta, error) {
+	return ObjectMeta{}, s.err
+}
+
+func (s tracingFaultObjectStore) DeleteConditional(context.Context, string, PutCondition) error {
+	return s.err
+}
+
+type tracingOperationObserver struct {
+	operations []string
+	statuses   []string
+}
+
+func (o *tracingOperationObserver) RecordObjectStoreOperation(operation, status string, _ time.Duration) {
+	o.operations = append(o.operations, operation)
+	o.statuses = append(o.statuses, status)
+}
+
+func (*tracingOperationObserver) RecordObjectStoreWrite(string, string, string) {}
+
+func TestMeteredExpectedNotFoundPreservesErrorsAndMetrics(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		err    error
+		status string
+	}{
+		{"wrapped_not_found", fmt.Errorf("lookup: %w", ErrNotFound), "not_found"},
+		{"deadline", context.DeadlineExceeded, "error"},
+		{"canceled", context.Canceled, "error"},
+		{"permission", errors.New("permission denied"), "error"},
+		{"conflict", ErrConflict, "conflict"},
+	} {
+		for _, operation := range []string{"head", "get", "get_with_meta", "delete_conditional"} {
+			t.Run(test.name+"/"+operation, func(t *testing.T) {
+				recorder := installStorageSpanRecorder(t)
+				observer := &tracingOperationObserver{}
+				objects := NewMeteredObjectStore(tracingFaultObjectStore{ObjectStore: NewMemoryStore(), err: test.err}, nil, observer)
+				ctx := withExpectedObjectNotFound(context.Background())
+				const key = "test/tenants/a/indexes/probe.parquet"
+				var err error
+				switch operation {
+				case "head":
+					_, err = objects.Head(ctx, key)
+				case "get":
+					_, err = objects.Get(ctx, key)
+				case "get_with_meta":
+					_, _, err = objects.GetWithMeta(ctx, key)
+				case "delete_conditional":
+					err = objects.DeleteConditional(ctx, key, PutCondition{IfMatch: "etag"})
+				}
+				if err != test.err {
+					t.Fatalf("object error changed: got %v want %v", err, test.err)
+				}
+				span := requireStorageSpan(t, recorder.Ended(), "graphdb.object_store."+operation)
+				wantError := test.status != "not_found"
+				if (span.Status().Code == codes.Error) != wantError || (len(span.Events()) > 0) != wantError {
+					t.Fatalf("status=%v events=%#v wantError=%v", span.Status(), span.Events(), wantError)
+				}
+				assertStorageSpanAttribute(t, span, "graphdb.object.status", test.status)
+				assertStorageSpanAttribute(t, span, "graphdb.object.not_found_expected", true)
+				if len(observer.operations) != 1 || observer.operations[0] != operation || observer.statuses[0] != test.status {
+					t.Fatalf("metrics changed: operations=%v statuses=%v", observer.operations, observer.statuses)
+				}
+			})
+		}
+	}
+}
+
 func TestWriteBackpressureMissingOptionalObjectsDoNotCreateErrorSpans(t *testing.T) {
 	recorder := installStorageSpanRecorder(t)
 	objects := NewMeteredObjectStore(NewMemoryStore(), nil, nil)

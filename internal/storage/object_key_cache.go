@@ -16,7 +16,9 @@ func (s *TenantStore) objectKeyMayExist(ctx context.Context, key string) (bool, 
 	}
 	s.lockMu.Unlock()
 
-	meta, err := objectMeta(ctx, s.Objects, key)
+	// This is an existence probe, not a read of a required object. Keep the
+	// marker local to this call so a later authoritative read still reports loss.
+	meta, err := objectMeta(withExpectedObjectNotFound(ctx), s.Objects, key)
 	if errors.Is(err, ErrNotFound) {
 		return false, nil
 	}

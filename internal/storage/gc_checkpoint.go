@@ -50,7 +50,7 @@ func (r *gcCheckpointRunner) deleteExistingKeyIgnoringCursor(
 	objects ObjectStore,
 	key string,
 ) (bool, error) {
-	if _, err := objectMeta(ctx, objects, key); errors.Is(err, ErrNotFound) {
+	if _, err := objectMeta(withExpectedObjectNotFound(ctx), objects, key); errors.Is(err, ErrNotFound) {
 		return false, nil
 	} else if err != nil {
 		return false, err
@@ -63,7 +63,7 @@ func (r *gcCheckpointRunner) planExistingKeyIgnoringLimit(
 	objects ObjectStore,
 	key string,
 ) error {
-	if _, err := objectMeta(ctx, objects, key); errors.Is(err, ErrNotFound) {
+	if _, err := objectMeta(withExpectedObjectNotFound(ctx), objects, key); errors.Is(err, ErrNotFound) {
 		return nil
 	} else if err != nil {
 		return err

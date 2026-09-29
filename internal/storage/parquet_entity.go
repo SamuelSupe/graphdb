@@ -182,7 +182,7 @@ func (s *TenantStore) existingParquetEntityPageMeta(ctx context.Context, key str
 	if err != nil || !mayExist {
 		return ObjectMeta{}, false, err
 	}
-	data, meta, err := s.Objects.GetWithMeta(ctx, key)
+	data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return ObjectMeta{}, false, nil
 	}
@@ -205,7 +205,7 @@ func (s *TenantStore) existingParquetEntityPagePackMeta(ctx context.Context, key
 	if err != nil || !mayExist {
 		return ObjectMeta{}, false, err
 	}
-	data, meta, err := s.Objects.GetWithMeta(ctx, key)
+	data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return ObjectMeta{}, false, nil
 	}

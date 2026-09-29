@@ -109,7 +109,7 @@ func (s *TenantStore) parquetSecondaryIndexUnchanged(ctx context.Context, key st
 	if err != nil || !mayExist {
 		return false, err
 	}
-	data, _, err := s.Objects.GetWithMeta(ctx, key)
+	data, _, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return false, nil
 	}
