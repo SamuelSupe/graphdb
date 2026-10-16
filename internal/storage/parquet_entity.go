@@ -899,12 +899,22 @@ func (s *TenantStore) loadParquetEntityPageObject(ctx context.Context, tenantID 
 }
 
 func (s *TenantStore) loadValidatedParquetEntityPageObject(ctx context.Context, tenantID string, version int64, spec EntityPageSpec) (EntityPageData, string, bool, error) {
+	page, etag, ok, err := s.borrowValidatedParquetEntityPageObject(ctx, tenantID, version, spec)
+	if err != nil || !ok {
+		return EntityPageData{}, etag, ok, err
+	}
+	return copyEntityPage(page), etag, true, nil
+}
+
+// borrowValidatedParquetEntityPageObject returns an immutable page. Point lookup
+// indexes may retain it, but must copy projected entities before returning them.
+func (s *TenantStore) borrowValidatedParquetEntityPageObject(ctx context.Context, tenantID string, version int64, spec EntityPageSpec) (EntityPageData, string, bool, error) {
 	var result EntityPageData
 	var resultETag string
 	valid := false
 	ok, err := s.withParquetEntityPageObject(ctx, tenantID, version, spec, func(page EntityPageData, etag string, validated bool) error {
 		if validated {
-			result = copyEntityPage(page)
+			result = page
 			resultETag = etag
 			valid = true
 		}
@@ -969,12 +979,7 @@ func (s *TenantStore) withParquetEntityPageObject(ctx context.Context, tenantID 
 			traceStats.objectLoads++
 		}
 	}
-	decodeStart := time.Now()
-	page, err := decodeParquetEntityPage(ctx, data, tenantID, spec.Shard, 0)
-	if traceStats != nil {
-		traceStats.parquetDecodes++
-		traceStats.parquetDecodeDuration += time.Since(decodeStart)
-	}
+	page, err := s.decodeAndCacheEntityPage(ctx, tenantID, version, spec, data, meta)
 	readable := err == nil && entityPageReadable(page, tenantID, version, spec)
 	if !readable && cached {
 		s.dropCachedIndexObject("entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash)
@@ -990,20 +995,11 @@ func (s *TenantStore) withParquetEntityPageObject(ctx context.Context, tenantID 
 				traceStats.objectLoads++
 			}
 		}
-		decodeStart = time.Now()
-		page, err = decodeParquetEntityPage(ctx, data, tenantID, spec.Shard, 0)
-		if traceStats != nil {
-			traceStats.parquetDecodes++
-			traceStats.parquetDecodeDuration += time.Since(decodeStart)
-		}
+		page, err = s.decodeAndCacheEntityPage(ctx, tenantID, version, spec, data, meta)
 		readable = err == nil && entityPageReadable(page, tenantID, version, spec)
 	}
 	if err != nil {
 		return false, err
-	}
-	if readable {
-		s.putCachedIndexObject("entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash, data, meta)
-		s.putCachedEntityPage(tenantID, version, key, spec.ContentHash, spec.SchemaHash, page, meta.ETag)
 	}
 	return true, visit(page, meta.ETag, readable)
 }

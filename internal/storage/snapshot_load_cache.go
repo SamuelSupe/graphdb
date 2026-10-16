@@ -93,6 +93,9 @@ func (s *TenantStore) putSnapshotEdgeShard(key string, shard EdgeShardData) {
 	if s.entityPageCache == nil || s.entityPageCache.max <= 0 {
 		return
 	}
-	shard.Edges = copyEdgeSlice(shard.Edges)
-	s.entityPageCache.put(key, cachedEntityPage{edgeShard: &shard})
+	size := estimateSnapshotEdgeShardBytes(shard, key)
+	if size <= s.entityPageCache.maxBytes {
+		shard.Edges = copyEdgeSlice(shard.Edges)
+	}
+	s.entityPageCache.put(key, cachedEntityPage{edgeShard: &shard, size: size})
 }

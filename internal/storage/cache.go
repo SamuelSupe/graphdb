@@ -53,10 +53,12 @@ type cacheEntry struct {
 }
 
 type cacheLoad struct {
-	done     chan struct{}
-	err      error
-	uncached cacheEntry
-	bypass   bool
+	done       chan struct{}
+	err        error
+	result     cacheEntry
+	generation uint64
+	hasResult  bool
+	bypass     bool
 }
 
 type ReaderCacheStatus struct {
@@ -159,6 +161,9 @@ func (c *ReaderCache) WithCachedReadOnlyGraph(ctx context.Context, tenantID stri
 
 func (c *ReaderCache) load(ctx context.Context, tenantID string, minVersion int64, shared bool) (*graph.Graph, Manifest, error) {
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, Manifest{}, err
+		}
 		now := time.Now()
 		c.mu.RLock()
 		entry, ok := c.entries[tenantID]
@@ -177,10 +182,10 @@ func (c *ReaderCache) load(ctx context.Context, tenantID string, minVersion int6
 			return nil, Manifest{}, err
 		}
 		if !acquired {
-			if load.bypass && load.uncached.manifest.Version >= minVersion {
-				c.recordCache(tenantID, "miss_uncached")
-				c.recordVisible(tenantID, load.uncached.manifest.Version)
-				return cacheEntryGraph(load.uncached, shared)
+			if result, usable, err := c.completedLoadEntry(ctx, tenantID, minVersion, load); err != nil {
+				return nil, Manifest{}, err
+			} else if usable {
+				return cacheEntryGraph(result, shared)
 			}
 			c.recordCache(tenantID, "wait")
 			continue
@@ -190,7 +195,7 @@ func (c *ReaderCache) load(ctx context.Context, tenantID string, minVersion int6
 			minVersion,
 		)
 		if fresh {
-			c.finishLoad(tenantID, load, nil)
+			c.finishLoadResult(tenantID, load, entry, startGen, false)
 			c.recordCache(tenantID, "hit")
 			c.recordVisible(tenantID, entry.manifest.Version)
 			return cacheEntryGraph(entry, shared)
@@ -218,6 +223,7 @@ func (c *ReaderCache) load(ctx context.Context, tenantID string, minVersion int6
 		c.mu.Lock()
 		now = time.Now()
 		entry, ok = c.entries[tenantID]
+		startGen = c.gens[tenantID]
 		if ok && cacheEntryFresh(entry, now, minVersion) {
 			if entry.cachedAt.IsZero() {
 				entry.cachedAt = now
@@ -225,12 +231,11 @@ func (c *ReaderCache) load(ctx context.Context, tenantID string, minVersion int6
 			entry.lastAccess = now
 			c.entries[tenantID] = entry
 			c.mu.Unlock()
-			c.finishLoad(tenantID, load, nil)
+			c.finishLoadResult(tenantID, load, entry, startGen, false)
 			c.recordCache(tenantID, "hit")
 			c.recordVisible(tenantID, entry.manifest.Version)
 			return cacheEntryGraph(entry, shared)
 		}
-		startGen = c.gens[tenantID]
 		if ok &&
 			cacheEntryMatchesManifest(entry, manifest, manifestMeta) &&
 			entry.manifest.Version >= minVersion {
@@ -241,7 +246,7 @@ func (c *ReaderCache) load(ctx context.Context, tenantID string, minVersion int6
 			entry.lastAccess = now
 			c.entries[tenantID] = entry
 			c.mu.Unlock()
-			c.finishLoad(tenantID, load, nil)
+			c.finishLoadResult(tenantID, load, entry, startGen, false)
 			c.recordCache(tenantID, "revalidated")
 			c.recordVisible(tenantID, entry.manifest.Version)
 			return cacheEntryGraph(entry, shared)
@@ -258,7 +263,7 @@ func (c *ReaderCache) load(ctx context.Context, tenantID string, minVersion int6
 			entry.lastAccess = now
 			c.entries[tenantID] = entry
 			c.mu.Unlock()
-			c.finishLoad(tenantID, load, nil)
+			c.finishLoadResult(tenantID, load, entry, startGen, false)
 			c.recordCache(tenantID, "revalidated_logical_graph")
 			c.recordVisible(tenantID, entry.manifest.Version)
 			return cacheEntryGraph(entry, shared)
@@ -275,21 +280,11 @@ func (c *ReaderCache) load(ctx context.Context, tenantID string, minVersion int6
 		if err := waitCacheLoad(ctx, load); err != nil {
 			return nil, Manifest{}, err
 		}
-		if load.bypass && load.uncached.manifest.Version >= minVersion {
-			c.recordCache(tenantID, "miss_uncached")
-			c.recordVisible(tenantID, load.uncached.manifest.Version)
-			return cacheEntryGraph(load.uncached, shared)
+		if result, usable, err := c.completedLoadEntry(ctx, tenantID, minVersion, load); err != nil {
+			return nil, Manifest{}, err
+		} else if usable {
+			return cacheEntryGraph(result, shared)
 		}
-		c.mu.Lock()
-		entry, ok = c.entries[tenantID]
-		now = time.Now()
-		if ok && cacheEntryFresh(entry, now, minVersion) {
-			entry.lastAccess = now
-			c.entries[tenantID] = entry
-			c.mu.Unlock()
-			return cacheEntryGraph(entry, shared)
-		}
-		c.mu.Unlock()
 	}
 }
 
@@ -327,6 +322,13 @@ func (c *ReaderCache) startStoreLoad(
 			loadCtx, tenantID, minVersion,
 			cached, cachedOK, manifest, manifestMeta,
 		)
+		var entryBytes int64
+		if err == nil {
+			// Sizing can hash the entire graph. Keep it outside the cache mutex,
+			// but inside load admission so many cold tenants cannot size at once.
+			entryBytes = prepareReaderCacheEntryBytes(loadCtx, tenantID, loaded)
+			err = loadCtx.Err()
+		}
 		// Publish completion only after the global load slot is reusable. This
 		// keeps a waiter from observing a finished load and immediately being
 		// rejected by admission for work that has already stopped.
@@ -340,10 +342,16 @@ func (c *ReaderCache) startStoreLoad(
 		c.mu.Lock()
 		entry, ok := c.entries[tenantID]
 		if ok && cacheEntryNewerThanLoaded(entry, loaded) && entry.manifest.Version >= minVersion {
+			generation := c.gens[tenantID]
+			fresh := cacheEntryFresh(entry, time.Now(), minVersion)
 			c.mu.Unlock()
 			c.recordCache(tenantID, "hit_newer")
 			c.recordVisible(tenantID, entry.manifest.Version)
-			c.finishLoad(tenantID, load, nil)
+			if fresh {
+				c.finishLoadResult(tenantID, load, entry, generation, false)
+			} else {
+				c.finishLoad(tenantID, load, nil)
+			}
 			return
 		}
 		if c.gens[tenantID] != startGen {
@@ -355,14 +363,14 @@ func (c *ReaderCache) startStoreLoad(
 		next := cacheEntry{
 			graph: loaded.Graph, manifest: loaded.Manifest, meta: loaded.Meta,
 			cachedAt: now, expiresAt: now.Add(c.TTL), lastAccess: now,
-			bytes: readerCacheEntryBytes(loaded),
+			bytes: entryBytes,
 		}
 		if err := c.storeEntryLocked(tenantID, next); err != nil {
 			c.mu.Unlock()
 			if errors.Is(err, ErrReaderCacheEntryTooLarge) {
 				c.recordCache(tenantID, "miss_uncached")
 				c.recordVisible(tenantID, loaded.Manifest.Version)
-				c.finishUncachedLoad(tenantID, load, next)
+				c.finishLoadResult(tenantID, load, next, startGen, true)
 				return
 			}
 			c.recordCache(tenantID, "miss_error")
@@ -371,7 +379,7 @@ func (c *ReaderCache) startStoreLoad(
 		}
 		c.mu.Unlock()
 		c.recordVisible(tenantID, loaded.Manifest.Version)
-		c.finishLoad(tenantID, load, nil)
+		c.finishLoadResult(tenantID, load, next, startGen, false)
 	}()
 	return nil
 }
@@ -543,7 +551,7 @@ func (c *ReaderCache) beginLoad(ctx context.Context, tenantID string) (*cacheLoa
 		}
 		return current, false, nil
 	}
-	load := &cacheLoad{done: make(chan struct{})}
+	load := &cacheLoad{done: make(chan struct{}), generation: c.gens[tenantID]}
 	if c.loading == nil {
 		c.loading = map[string]*cacheLoad{}
 	}
@@ -555,6 +563,9 @@ func (c *ReaderCache) beginLoad(ctx context.Context, tenantID string) (*cacheLoa
 func waitCacheLoad(ctx context.Context, load *cacheLoad) error {
 	select {
 	case <-load.done:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return load.err
 	case <-ctx.Done():
 		return ctx.Err()
@@ -571,10 +582,12 @@ func (c *ReaderCache) finishLoad(tenantID string, load *cacheLoad, err error) {
 	c.mu.Unlock()
 }
 
-func (c *ReaderCache) finishUncachedLoad(tenantID string, load *cacheLoad, entry cacheEntry) {
+func (c *ReaderCache) finishLoadResult(tenantID string, load *cacheLoad, entry cacheEntry, generation uint64, bypass bool) {
 	c.mu.Lock()
-	load.uncached = entry
-	load.bypass = true
+	load.result = entry
+	load.generation = generation
+	load.hasResult = true
+	load.bypass = bypass
 	if c.loading[tenantID] == load {
 		delete(c.loading, tenantID)
 	}
@@ -608,6 +621,11 @@ func (c *ReaderCache) refresh(ctx context.Context, tenantID string, markAccess b
 	if !acquired {
 		if !markAccess {
 			return nil, Manifest{}, nil
+		}
+		if result, usable, err := c.completedLoadEntry(ctx, tenantID, 0, load); err != nil {
+			return nil, Manifest{}, err
+		} else if usable {
+			return cloneCacheEntry(result)
 		}
 		return c.Load(ctx, tenantID)
 	}
@@ -648,7 +666,7 @@ func (c *ReaderCache) refresh(ctx context.Context, tenantID string, markAccess b
 		}
 		c.entries[tenantID] = entry
 		c.mu.Unlock()
-		c.finishLoad(tenantID, load, nil)
+		c.finishLoadResult(tenantID, load, entry, startGen, false)
 		return cacheEntryGraph(entry, !markAccess)
 	}
 	if ok && cacheEntryMatchesLogicalGraph(entry, manifest) {
@@ -670,7 +688,7 @@ func (c *ReaderCache) refresh(ctx context.Context, tenantID string, markAccess b
 		}
 		c.entries[tenantID] = entry
 		c.mu.Unlock()
-		c.finishLoad(tenantID, load, nil)
+		c.finishLoadResult(tenantID, load, entry, startGen, false)
 		c.recordCache(tenantID, "revalidated_logical_graph")
 		return cacheEntryGraph(entry, !markAccess)
 	}
@@ -688,6 +706,11 @@ func (c *ReaderCache) refresh(ctx context.Context, tenantID string, markAccess b
 		loadCtx, tenantID, 0,
 		entry, ok, manifest, manifestMeta,
 	)
+	var entryBytes int64
+	if err == nil {
+		entryBytes = prepareReaderCacheEntryBytes(loadCtx, tenantID, loaded)
+		err = loadCtx.Err()
+	}
 	cancel()
 	release()
 	if err != nil {
@@ -708,12 +731,12 @@ func (c *ReaderCache) refresh(ctx context.Context, tenantID string, markAccess b
 	next := cacheEntry{
 		graph: loaded.Graph, manifest: loaded.Manifest, meta: loaded.Meta,
 		cachedAt: now, expiresAt: now.Add(c.TTL), lastAccess: lastAccess,
-		bytes: readerCacheEntryBytes(loaded),
+		bytes: entryBytes,
 	}
 	if err := c.storeEntryLocked(tenantID, next); err != nil {
 		c.mu.Unlock()
 		if errors.Is(err, ErrReaderCacheEntryTooLarge) {
-			c.finishUncachedLoad(tenantID, load, next)
+			c.finishLoadResult(tenantID, load, next, startGen, true)
 			c.recordCache(tenantID, "miss_uncached")
 			c.recordVisible(tenantID, loaded.Manifest.Version)
 			if !markAccess {
@@ -725,7 +748,7 @@ func (c *ReaderCache) refresh(ctx context.Context, tenantID string, markAccess b
 		return nil, Manifest{}, err
 	}
 	c.mu.Unlock()
-	c.finishLoad(tenantID, load, nil)
+	c.finishLoadResult(tenantID, load, next, startGen, false)
 	return cacheEntryGraph(next, !markAccess)
 }
 
@@ -775,19 +798,27 @@ func (c *ReaderCache) Invalidate(tenantID string) {
 // to readers without decoding the same manifest again. Public cache loads still
 // clone the graph, and shared callbacks retain their read-only contract.
 func (c *ReaderCache) PublishFromWriteCache(tenantID string) bool {
+	c.mu.RLock()
+	startGen := c.gens[tenantID]
+	c.mu.RUnlock()
 	loaded, ok := c.Store.getWriteCache(tenantID)
 	if !ok || loaded.Graph == nil {
 		c.Invalidate(tenantID)
 		return false
 	}
 
-	now := time.Now()
+	entryBytes := readerCacheEntryBytes(loaded)
 	c.mu.Lock()
 	if current, exists := c.entries[tenantID]; exists &&
 		cacheEntryNewerThanLoaded(current, loaded) {
 		c.mu.Unlock()
 		return true
 	}
+	if c.gens[tenantID] != startGen {
+		c.mu.Unlock()
+		return false
+	}
+	now := time.Now()
 	if c.gens == nil {
 		c.gens = map[string]uint64{}
 	}
@@ -799,7 +830,7 @@ func (c *ReaderCache) PublishFromWriteCache(tenantID string) bool {
 		cachedAt:   now,
 		expiresAt:  now.Add(c.TTL),
 		lastAccess: now,
-		bytes:      readerCacheEntryBytes(loaded),
+		bytes:      entryBytes,
 	}
 	if err := c.storeEntryLocked(tenantID, next); err != nil {
 		c.mu.Unlock()

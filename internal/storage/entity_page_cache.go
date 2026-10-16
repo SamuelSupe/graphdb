@@ -18,6 +18,8 @@ type entityPageCache struct {
 	data            map[string]cachedEntityPage
 	order           *list.List
 	nodes           map[string]*list.Element
+	evictions       int64
+	oversized       int64
 }
 
 type cachedEntityPage struct {
@@ -85,11 +87,17 @@ func (s *TenantStore) dropCachedEntityPage(tenantID string, version int64, objec
 }
 
 func (s *TenantStore) putCachedEntityPage(tenantID string, version int64, objectKey string, contentHash string, schemaHash string, page EntityPageData, etag string) {
-	if s.entityPageCache == nil || contentHash == "" || schemaHash == "" || objectKey == "" {
+	if s.entityPageCache == nil || s.entityPageCache.max <= 0 || contentHash == "" || schemaHash == "" || objectKey == "" {
 		return
 	}
 	key := s.entityPageObjectCacheKey(tenantID, version, objectKey, contentHash, schemaHash)
-	s.entityPageCache.put(key, cachedEntityPage{page: copyEntityPage(page), etag: etag, validatedAt: time.Now()})
+	entry := cachedEntityPage{page: page, etag: etag, validatedAt: time.Now(), size: estimateEntityPageBytes(page)}
+	// Do not deep-copy a page that cannot fit. put still removes an older value
+	// for this key, but never evicts other entries to accommodate an oversized page.
+	if entry.size <= s.entityPageCache.maxBytes {
+		entry.page = copyEntityPage(page)
+	}
+	s.entityPageCache.put(key, entry)
 }
 
 func (s *TenantStore) entityPageObjectCacheKey(tenantID string, version int64, objectKey, contentHash, schemaHash string) string {
@@ -111,11 +119,20 @@ func (c *entityPageCache) put(key string, entry cachedEntityPage) {
 	if c == nil || c.max <= 0 {
 		return
 	}
+	// Sizing walks the decoded object; keep it outside the shared LRU lock.
+	if entry.size == 0 {
+		entry.size = estimateEntityPageBytes(entry.page)
+		if entry.edgeShard != nil {
+			entry.size = estimateSnapshotEdgeShardBytes(*entry.edgeShard, key)
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	entry.size = estimateEntityPageBytes(entry.page)
-	if entry.edgeShard != nil {
-		entry.size = estimateSnapshotEdgeShardBytes(*entry.edgeShard, key)
+	if entry.size > c.maxBytes {
+		c.oversized++
+		c.dropLocked(key)
+		c.evictToBudgetLocked()
+		return
 	}
 	if previous, ok := c.data[key]; ok {
 		c.bytes -= previous.size
@@ -127,6 +144,10 @@ func (c *entityPageCache) put(key string, entry cachedEntityPage) {
 	}
 	c.data[key] = entry
 	c.bytes += entry.size
+	c.evictToBudgetLocked()
+}
+
+func (c *entityPageCache) evictToBudgetLocked() {
 	for len(c.data) > c.max || c.bytes > c.maxBytes {
 		front := c.order.Front()
 		if front == nil {
@@ -137,6 +158,7 @@ func (c *entityPageCache) put(key string, entry cachedEntityPage) {
 		delete(c.nodes, evicted)
 		c.bytes -= c.data[evicted].size
 		delete(c.data, evicted)
+		c.evictions++
 	}
 }
 
@@ -153,11 +175,33 @@ func estimateSnapshotEdgeShardBytes(shard EdgeShardData, key string) int64 {
 func (c *entityPageCache) drop(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.dropLocked(key)
+}
+
+func (c *entityPageCache) dropLocked(key string) {
 	c.bytes -= c.data[key].size
 	delete(c.data, key)
 	if node := c.nodes[key]; node != nil {
 		c.order.Remove(node)
 		delete(c.nodes, key)
+	}
+}
+
+type entityPageCacheState struct {
+	entries, maxEntries                   int
+	bytes, maxBytes, evictions, oversized int64
+}
+
+func (c *entityPageCache) state() entityPageCacheState {
+	if c == nil {
+		return entityPageCacheState{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return entityPageCacheState{
+		entries: len(c.data), maxEntries: c.max,
+		bytes: c.bytes, maxBytes: c.maxBytes,
+		evictions: c.evictions, oversized: c.oversized,
 	}
 }
 

@@ -95,8 +95,6 @@ func (s *entityPageVisitSession) visitPage(ctx context.Context, spec EntityPageS
 	if !entityPageReadable(loaded.page, s.tenantID, s.version, spec) {
 		return false, false, nil
 	}
-	s.store.putCachedIndexObject("entity_page", s.tenantID, s.version, key, spec.ContentHash, spec.SchemaHash, loaded.data, loaded.meta)
-	s.store.putCachedEntityPage(s.tenantID, s.version, key, spec.ContentHash, spec.SchemaHash, loaded.page, loaded.meta.ETag)
 	return true, false, visit(loaded.page)
 }
 
@@ -165,26 +163,6 @@ func (s *entityPageVisitSession) loadAndDecodePage(ctx context.Context, spec Ent
 		}
 	}
 
-	decodeCtx, decodeSpan := startStorageSpan(ctx, "graphdb.storage.index_lookup.visit_entities.decode_page",
-		attribute.String("graphdb.index_lookup.shard", spec.Shard),
-		attribute.Int("graphdb.index_lookup.object_bytes", len(loaded.data)),
-	)
-	started := time.Now()
-	loaded.page, err = decodeParquetEntityPage(decodeCtx, loaded.data, s.tenantID, spec.Shard, 0)
-	duration := time.Since(started)
-	s.stats.parquetDecodes++
-	s.stats.parquetDecodeDuration += duration
-	if err == nil {
-		// Validate the actual decoded content once. Tracing, retry validation and
-		// cache admission must not each normalize and hash the same full page.
-		_, validationSpan := startStorageSpan(decodeCtx, "graphdb.storage.index_lookup.visit_entities.validate_page")
-		loaded.page.logicalContentHash = entityPageContentHash(loaded.page)
-		endStorageSpan(validationSpan, nil)
-	}
-	decodeSpan.SetAttributes(
-		attribute.Int("graphdb.index_lookup.decoded_entities", len(loaded.page.Entities)),
-		attribute.Bool("graphdb.index_lookup.page_readable", err == nil && entityPageReadable(loaded.page, s.tenantID, s.version, spec)),
-	)
-	endStorageSpan(decodeSpan, err)
+	loaded.page, err = s.store.decodeAndCacheEntityPage(ctx, s.tenantID, s.version, spec, loaded.data, loaded.meta)
 	return loaded, err
 }

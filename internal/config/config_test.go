@@ -130,6 +130,8 @@ func TestLoadRejectsNegativeQueryAdmissionLimits(t *testing.T) {
 		"GRAPHDB_WRITER_OBJECT_CACHE_MAX_KEYS",
 		"GRAPHDB_READER_INDEX_CACHE_ENTRIES",
 		"GRAPHDB_READER_INDEX_CACHE_MAX_BYTES",
+		"GRAPHDB_READER_ENTITY_PAGE_CACHE_ENTRIES",
+		"GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES",
 		"GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY",
 		"GRAPHDB_COMMIT_SEGMENT_LOAD_CONCURRENCY",
 		"GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES",
@@ -761,6 +763,8 @@ func TestLoadParsesReaderIndexCacheConfig(t *testing.T) {
 	t.Setenv("GRAPHDB_READER_CACHE_LOAD_MAX_CONCURRENT", "3")
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_ENTRIES", "123")
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_MAX_BYTES", "48MiB")
+	t.Setenv("GRAPHDB_READER_ENTITY_PAGE_CACHE_ENTRIES", "8192")
+	t.Setenv("GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES", "4GiB")
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_DIR", "/tmp/graphdb-index-cache")
 	t.Setenv("GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY", "6")
 	t.Setenv("GRAPHDB_COMMIT_SEGMENT_LOAD_CONCURRENCY", "11")
@@ -771,6 +775,9 @@ func TestLoadParsesReaderIndexCacheConfig(t *testing.T) {
 	}
 	if cfg.ReaderIndexCacheEntries != 123 || cfg.ReaderIndexCacheMaxBytes != 48*1024*1024 || cfg.ReaderIndexCacheDir != "/tmp/graphdb-index-cache" {
 		t.Fatalf("reader index cache config = %#v", cfg)
+	}
+	if cfg.ReaderEntityPageCacheEntries != 8192 || cfg.ReaderEntityPageCacheMaxBytes != 4<<30 {
+		t.Fatalf("decoded page cache config = %d/%d", cfg.ReaderEntityPageCacheEntries, cfg.ReaderEntityPageCacheMaxBytes)
 	}
 	if cfg.ReadMaxConcurrent != 17 || cfg.ReadMaxPerTenant != 5 || cfg.ReadObjectMaxConcurrent != 23 || cfg.ReadObjectSingleflight || cfg.ParquetDecodeMaxConcurrent != 7 || cfg.ReaderCacheLoadMaxConcurrent != 3 {
 		t.Fatalf("reader read-path config = %#v", cfg)
@@ -1084,6 +1091,8 @@ func setLocalConfigEnv(t *testing.T) {
 	t.Setenv("GRAPHDB_READINESS_TIMEOUT", "")
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_ENTRIES", "")
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_MAX_BYTES", "")
+	t.Setenv("GRAPHDB_READER_ENTITY_PAGE_CACHE_ENTRIES", "")
+	t.Setenv("GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES", "")
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_DIR", "")
 	t.Setenv("GRAPHDB_INDEX_ENTITY_RECORDS", "")
 	t.Setenv("GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY", "")

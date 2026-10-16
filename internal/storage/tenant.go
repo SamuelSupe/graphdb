@@ -121,6 +121,7 @@ type TenantStore struct {
 	relationTypeCatalogLoading map[string]chan struct{}
 	indexCache                 *indexObjectCache
 	entityPageCache            *entityPageCache
+	entityPageDecodes          entityPageDecodeGroup
 	edgeLookupCache            *edgeLookupCache
 	taskMu                     sync.Mutex
 	indexTasks                 map[string]IndexTask

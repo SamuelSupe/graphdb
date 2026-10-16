@@ -92,6 +92,8 @@ type Config struct {
 	ReaderIndexCacheEntries           int
 	ReaderIndexCacheMaxBytes          int64
 	ReaderIndexCacheDir               string
+	ReaderEntityPageCacheEntries      int
+	ReaderEntityPageCacheMaxBytes     int64
 	IndexEntityRecords                bool
 	SnapshotLoadConcurrency           int
 	CommitSegmentLoadConcurrency      int
@@ -459,6 +461,12 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if err := loadBytesEnv("GRAPHDB_READER_INDEX_CACHE_MAX_BYTES", &cfg.ReaderIndexCacheMaxBytes); err != nil {
+		return Config{}, err
+	}
+	if err := loadIntEnv("GRAPHDB_READER_ENTITY_PAGE_CACHE_ENTRIES", &cfg.ReaderEntityPageCacheEntries); err != nil {
+		return Config{}, err
+	}
+	if err := loadBytesEnv("GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES", &cfg.ReaderEntityPageCacheMaxBytes); err != nil {
 		return Config{}, err
 	}
 	cfg.ReaderIndexCacheDir = strings.TrimSpace(os.Getenv("GRAPHDB_READER_INDEX_CACHE_DIR"))

@@ -996,6 +996,7 @@ func TestReaderCachePublishFromWriteCacheKeepsNewerCoordinatorRevision(t *testin
 	cache.mu.Lock()
 	if err := cache.storeEntryLocked("tenant-a", cacheEntry{
 		graph: g, manifest: manifest, meta: newerMeta,
+		bytes:    minimumWriteCacheBytes,
 		cachedAt: time.Now(), expiresAt: time.Now().Add(time.Minute), lastAccess: time.Now(),
 	}); err != nil {
 		cache.mu.Unlock()

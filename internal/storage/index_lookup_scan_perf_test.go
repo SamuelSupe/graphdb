@@ -179,9 +179,19 @@ func TestVisitEntitiesDecodesOnlyMatchingPackedShards(t *testing.T) {
 	span := requireStorageSpan(t, recorder.Ended(), "graphdb.storage.index_lookup.visit_entities")
 	assertStorageSpanAttribute(t, span, "graphdb.index_lookup.candidate_object_scans", int64(1))
 	assertStorageSpanAttribute(t, span, "graphdb.index_lookup.parquet_decodes", int64(2))
+	assertStorageSpanAttribute(t, span, "graphdb.index_lookup.decode_reuses", int64(0))
+	assertStorageSpanAttribute(t, span, "graphdb.index_lookup.decode_shared_wait_ms", int64(0))
+	cacheState := store.entityPageCache.state()
+	assertStorageSpanAttribute(t, span, "graphdb.index_lookup.decoded_cache_entries", int64(cacheState.entries))
+	assertStorageSpanAttribute(t, span, "graphdb.index_lookup.decoded_cache_max_entries", int64(cacheState.maxEntries))
+	assertStorageSpanAttribute(t, span, "graphdb.index_lookup.decoded_cache_bytes", cacheState.bytes)
+	assertStorageSpanAttribute(t, span, "graphdb.index_lookup.decoded_cache_max_bytes", cacheState.maxBytes)
+	assertStorageSpanAttribute(t, span, "graphdb.index_lookup.decoded_cache_evictions_total", cacheState.evictions)
+	assertStorageSpanAttribute(t, span, "graphdb.index_lookup.decoded_cache_oversized_total", cacheState.oversized)
 	assertStorageSpanAttribute(t, span, "graphdb.index_lookup.kind_matched", int64(2))
 	assertStorageSpanAttribute(t, span, "graphdb.index_lookup.pages_skipped_by_kind", int64(len(catalog.EntityPages)-2))
 	requireStorageSpan(t, recorder.Ended(), "graphdb.storage.index_lookup.visit_entities.decode_page")
+	requireStorageSpan(t, recorder.Ended(), "graphdb.storage.index_lookup.visit_entities.validate_page")
 }
 
 func TestVisitEntitiesResumesFromLegacyCatalogShard(t *testing.T) {

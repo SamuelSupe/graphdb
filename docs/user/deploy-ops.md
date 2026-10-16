@@ -79,12 +79,24 @@ Read path:
 - `GRAPHDB_READ_OBJECT_SINGLEFLIGHT=true`
 - `GRAPHDB_PARQUET_DECODE_MAX_CONCURRENT=2`
 - `GRAPHDB_READER_INDEX_CACHE_MAX_BYTES=256MiB`
+- `GRAPHDB_READER_ENTITY_PAGE_CACHE_ENTRIES=0` (inherit `GRAPHDB_READER_INDEX_CACHE_ENTRIES`; positive values independently limit decoded entries)
+- `GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES=0` (legacy automatic budget: 1MiB per decoded entry, capped at 512MiB; a positive value overrides the cap)
 - `GRAPHDB_READER_CACHE_IDLE_TTL=15m`
 - `GRAPHDB_READER_CACHE_LOAD_TIMEOUT=1m`
 - `GRAPHDB_READER_CACHE_LOAD_MAX_CONCURRENT=4`
 - `GRAPHDB_READER_CACHE_LOAD_QUEUE_TIMEOUT=2s`
 - `GRAPHDB_READER_CATCHUP_TIMEOUT=20s`
 - `GRAPHDB_COMMIT_SEGMENT_LOAD_CONCURRENCY=8`
+
+Decoded entity pages and snapshot edge shards share the decoded-entry budget, separate from raw index bytes and the full-graph cache. For example, `GRAPHDB_READER_ENTITY_PAGE_CACHE_ENTRIES=8192` and `GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES=2GiB` raise this budget without increasing query/decode concurrency. These are estimated memory limits, not reserved memory or a process RSS limit; leave room for graph/raw caches, in-flight decodes and GC. Zero overrides preserve existing behavior, including a disabled cache when inherited entries are zero.
+
+Concurrent point lookups and query entity scans share in-flight full-page decodes for the same tenant, requested version, object, shard, content/schema hashes and ETag. Waiting callers can cancel independently. Missing ETags disable in-flight sharing; validation and immutable cross-version cache reuse remain unchanged. Oversized pages bypass retention without evicting unrelated hot entries. Point lookups borrow immutable decoded pages and copy only returned entities.
+
+On `graphdb.storage.index_lookup.visit_entities`, inspect `graphdb.index_lookup.decode_reuses`, `decode_shared_wait_ms`, `decoded_cache_entries`, `decoded_cache_max_entries`, `decoded_cache_bytes`, `decoded_cache_max_bytes`, `decoded_cache_evictions_total` and `decoded_cache_oversized_total` (all with the same `graphdb.index_lookup.` prefix). The last two counters are process-cache totals since configuration, not per-request counts. `parquet_decodes` counts actual decodes, not followers sharing a result.
+
+Full-graph reader-cache sizing runs outside the global cache lock and remains inside load admission for cold loads and refreshes. Completed loads deliver their immutable result directly to existing waiters, even if the resident entry has been evicted or its TTL has elapsed. Future requests still revalidate expired entries; generation changes, a higher required version, and known newer coordinator revisions are not bypassed. Public loads still return isolated graph copies. This optimization requires no new settings or SDK changes.
+
+Inspect `graphdb.storage.reader_cache.prepare_entry` for `graphdb.reader_cache.prepare_ms` and `entry_bytes`, and `graphdb.storage.reader_cache.load_result` for `result_reused`, `result_reason`, `required_version`, `loaded_version` and `returned_version` (same attribute prefix). Successful result reasons include `resident`, `evicted`, `expired`, `uncached` and `newer_entry`. Retry reasons include `generation_changed`, `version_behind`, `no_result` and `newer_entry_expired`; corresponding cache events use `load_retry_<reason>`. The preparation span measures sizing, not cache-lock waiting.
 
 Write path:
 

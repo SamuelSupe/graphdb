@@ -75,9 +75,19 @@ GRAPHDB_PREFIX=graphdb
 - `GRAPHDB_READ_OBJECT_SINGLEFLIGHT=true`
 - `GRAPHDB_PARQUET_DECODE_MAX_CONCURRENT=2`
 - `GRAPHDB_READER_INDEX_CACHE_MAX_BYTES=256MiB`
+- `GRAPHDB_READER_ENTITY_PAGE_CACHE_ENTRIES=0`（继承 `GRAPHDB_READER_INDEX_CACHE_ENTRIES`；正数独立设置解码缓存条目数）
+- `GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES=0`（自动预算最高 512MiB；正数可覆盖此上限）
 - `GRAPHDB_READER_CATCHUP_TIMEOUT=20s`
 - `GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY=8`
 - `GRAPHDB_COMMIT_SEGMENT_LOAD_CONCURRENCY=8`
+
+已解码实体页与快照边分片共享此预算，它独立于原始索引字节缓存、完整图缓存。例如设置条目数 `8192`、字节预算 `2GiB`，并为其他缓存、在途解码和 GC 留出空间。预算为估算权重，不是预留内存或 RSS 上限；新参数为 0 时保留旧行为。
+
+点查和查询实体扫描共享相同版本及 ETag 等完整校验身份的在途页解码，等待者可独立取消。超大页不清空热点缓存，点查仅复制实际返回实体。观测 `graphdb.index_lookup.decode_reuses`、`decode_shared_wait_ms` 及 `decoded_cache_*` 字段（相同前缀）；`decoded_cache_evictions_total` 和 `decoded_cache_oversized_total` 为进程缓存累计值。
+
+完整图缓存的容量估算在全局锁外完成，冷加载和刷新仍受加载并发限制。已完成结果直接交付本次等待者，不因缓存淘汰或 TTL 到期而重做；新请求仍按 TTL 校验，交付仍检查失效代次、版本下限及更新版本。无需新增配置或更新 SDK。
+
+新增 `graphdb.storage.reader_cache.prepare_entry`（容量计算耗时）与 `graphdb.storage.reader_cache.load_result`（结果复用及重试原因）span。属性前缀为 `graphdb.reader_cache.`：重点关注 `prepare_ms`、`entry_bytes`、`result_reused`、`result_reason`，以及缓存事件 `load_retry_<reason>`。
 
 写入路径：
 

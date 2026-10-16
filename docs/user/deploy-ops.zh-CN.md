@@ -74,12 +74,24 @@ GRAPHDB_PREFIX=graphdb
 - `GRAPHDB_READ_OBJECT_SINGLEFLIGHT=true`
 - `GRAPHDB_PARQUET_DECODE_MAX_CONCURRENT=2`
 - `GRAPHDB_READER_INDEX_CACHE_MAX_BYTES=256MiB`
+- `GRAPHDB_READER_ENTITY_PAGE_CACHE_ENTRIES=0`（继承 `GRAPHDB_READER_INDEX_CACHE_ENTRIES`；正数可独立设置解码缓存条目数）
+- `GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES=0`（沿用每条目 1MiB、最高 512MiB 的自动预算；正数可覆盖此上限）
 - `GRAPHDB_READER_CACHE_IDLE_TTL=15m`
 - `GRAPHDB_READER_CACHE_LOAD_TIMEOUT=1m`
 - `GRAPHDB_READER_CACHE_LOAD_MAX_CONCURRENT=4`
 - `GRAPHDB_READER_CACHE_LOAD_QUEUE_TIMEOUT=2s`
 - `GRAPHDB_READER_CATCHUP_TIMEOUT=20s`
 - `GRAPHDB_COMMIT_SEGMENT_LOAD_CONCURRENCY=8`
+
+已解码实体页与快照边分片共享上述解码缓存预算，它独立于原始索引字节缓存、完整图缓存。例如配置 `GRAPHDB_READER_ENTITY_PAGE_CACHE_ENTRIES=8192` 和 `GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES=2GiB`，无需提高查询或解码并发。预算使用估算权重，不是预留内存或进程 RSS 上限；应为其他缓存、在途解码及 GC 留出空间。两个新参数为 0 时保留原行为，包括继承条目数为 0 时禁用缓存。
+
+点查和查询实体扫描可共享同一租户、请求版本、对象、分片、内容哈希、schema 哈希及 ETag 的在途整页解码。等待者可独立取消；没有 ETag 时不合并解码。现有校验及不可变对象的跨版本缓存复用语义不变。超大页不入缓存，也不会清空其他热点条目；点查借用只读页，只复制实际返回的实体。
+
+可在 `graphdb.storage.index_lookup.visit_entities` 中查看 `graphdb.index_lookup.decode_reuses`、`decode_shared_wait_ms`、`decoded_cache_entries`、`decoded_cache_max_entries`、`decoded_cache_bytes`、`decoded_cache_max_bytes`、`decoded_cache_evictions_total`、`decoded_cache_oversized_total`（均带 `graphdb.index_lookup.` 前缀）。最后两个是本进程该缓存自配置以来的累计值，不是单请求计数；`parquet_decodes` 仅统计实际解码，复用者不重复计数。
+
+完整图缓存的容量估算移至全局锁外，冷加载和刷新仍在加载并发限制内完成估算。已完成的加载可直接交付结果给本次等待者，不因条目被淘汰或 TTL 到期而重做；后续请求仍按 TTL 校验。租户失效代次变化、版本下限不满足、已知更新的协调器版本均不会被绕过，对外加载仍返回隔离副本。本项优化不需要新增配置或更新 SDK。
+
+观测 `graphdb.storage.reader_cache.prepare_entry` 的 `graphdb.reader_cache.prepare_ms`、`entry_bytes`，以及 `graphdb.storage.reader_cache.load_result` 的 `result_reused`、`result_reason`、`required_version`、`loaded_version`、`returned_version`（相同属性前缀）。成功原因包括 `resident`、`evicted`、`expired`、`uncached`、`newer_entry`；重试原因包括 `generation_changed`、`version_behind`、`no_result`、`newer_entry_expired`，对应缓存事件为 `load_retry_<reason>`。容量准备 span 衡量计算耗时，不代表锁等待时间。
 
 写入路径：
 

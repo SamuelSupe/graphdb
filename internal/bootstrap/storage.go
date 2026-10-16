@@ -48,9 +48,11 @@ func NewStorageRuntime(ctx context.Context, cfg config.Config) (*StorageRuntime,
 		CoordinatorPendingTTL:      cfg.CoordinatorPendingReservationTTL,
 		CoordinatorCleanup:         cfg.CoordinatorCleanupConfig(),
 		IndexObjectCache: storage.IndexObjectCacheConfig{
-			MaxEntries: cfg.ReaderIndexCacheEntries,
-			MaxBytes:   cfg.ReaderIndexCacheMaxBytes,
-			DiskDir:    cfg.ReaderIndexCacheDir,
+			MaxEntries:              cfg.ReaderIndexCacheEntries,
+			MaxBytes:                cfg.ReaderIndexCacheMaxBytes,
+			DiskDir:                 cfg.ReaderIndexCacheDir,
+			EntityPageCacheEntries:  cfg.ReaderEntityPageCacheEntries,
+			EntityPageCacheMaxBytes: cfg.ReaderEntityPageCacheMaxBytes,
 		},
 	})
 	coordinator, err := newCoordinator(ctx, cfg)

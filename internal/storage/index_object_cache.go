@@ -26,6 +26,10 @@ type IndexObjectCacheConfig struct {
 	DiskMaxBytes  int64
 	DiskTTL       time.Duration
 	RevalidateTTL time.Duration
+	// Zero preserves the legacy decoded-cache sizing derived from MaxEntries.
+	// Decoded entity pages and snapshot edge shards share this separate budget.
+	EntityPageCacheEntries  int
+	EntityPageCacheMaxBytes int64
 }
 
 type indexObjectCache struct {
@@ -102,7 +106,14 @@ func (s *TenantStore) ConfigureIndexObjectCache(config IndexObjectCacheConfig) {
 		cache.disk = newIndexDiskCache(config.DiskDir, cache.max, diskMaxBytes, ttl)
 	}
 	s.indexCache = cache
-	s.entityPageCache = newConfiguredEntityPageCache(config.MaxEntries)
+	pageEntries := config.EntityPageCacheEntries
+	if pageEntries == 0 {
+		pageEntries = config.MaxEntries
+	}
+	s.entityPageCache = newConfiguredEntityPageCache(pageEntries)
+	if config.EntityPageCacheMaxBytes > 0 {
+		s.entityPageCache.maxBytes = config.EntityPageCacheMaxBytes
+	}
 	s.edgeLookupCache = configuredEdgeLookupCache(
 		config.MaxEntries, config.MaxBytes,
 	)
