@@ -2,6 +2,26 @@ FROM registry.jiagouyun.com/middlewares/ubuntu-zy-root:v2 AS base
 
 MAINTAINER "tanbiao@jiagouyun.com"
 
+# Ubuntu 22.04 uses sources.list. Keep jammy suites and security updates unchanged.
+# ARM64 uses ubuntu-ports; bootstrap CA certificates before switching to HTTPS.
+RUN set -eu; \
+    if [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then \
+      apt-get update; \
+      apt-get install -y --no-install-recommends ca-certificates; \
+      update-ca-certificates; \
+    fi; \
+    for source_file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do \
+      [ -f "$source_file" ] || continue; \
+      sed -E \
+        -e '/^[[:space:]]*deb(-src)?[[:space:]]/!b' \
+        -e '/-security([[:space:]]|$)/b' \
+        -e 's|https?://([[:alnum:]-]+\.)?archive\.ubuntu\.com/ubuntu/?|https://mirrors.tuna.tsinghua.edu.cn/ubuntu/|g' \
+        -e 's|https?://ports\.ubuntu\.com/ubuntu-ports/?|https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/|g' \
+        "$source_file" > "$source_file.tuna.tmp"; \
+      cat "$source_file.tuna.tmp" > "$source_file"; \
+      rm -f "$source_file.tuna.tmp"; \
+    done
+
 RUN apt-get update -y && \
     apt-get install -y tzdata curl wget iputils-ping telnet dnsutils net-tools iftop jq && \
     apt-get -qq install -y --no-install-recommends ca-certificates && \

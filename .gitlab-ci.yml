@@ -7,7 +7,7 @@ variables:
   WORKDIR_IMAGE: /work/src/graphdb
   REGISTRY_IMAGE: registry.jiagouyun.com/cloudcare-forethought/graphdb
   PUBREPO_IMAGE: pubrepo.jiagouyun.com/cloudcare-forethought/graphdb
-  RUNTIME_BASE_IMAGE: registry.jiagouyun.com/basis/kodo-basis:kodo-basis-2026-03-25
+  RUNTIME_BASE_IMAGE: registry.jiagouyun.com/basis/graphdb-basis:graphdb-basis-2026-10-20
   UOS_RUNTIME_BASE_IMAGE: registry.jiagouyun.com/basis/uos-kodo-basis:uos-kodo-basis-2025-01-07
   GIT_STRATEGY: clone
   GIT_DEPTH: "20"
