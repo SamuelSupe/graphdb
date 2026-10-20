@@ -1,7 +1,7 @@
 ARG BASE_IMAGE=registry.jiagouyun.com/basis/kodo-basis:kodo-basis-2026-03-25
 FROM ${BASE_IMAGE}
 
-ARG TARGETARCH=amd64
+ARG TARGETARCH
 MAINTAINER "tanbiao@jiagouyun.com"
 
 COPY ./image/cmd/${TARGETARCH}/graphdb /graphdb/graphdb
