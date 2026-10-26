@@ -16,6 +16,7 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/ha"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/httpapi"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/observability"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/profiling"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/sharding"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
@@ -106,6 +107,8 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		_ = shutdownTrace(shutdownCtx)
 	}()
 	obs := observability.New(os.Stdout, cfg.SlowQueryThreshold)
+	stopProfiling := profiling.Start(ctx, cfg.ServiceName, obs.Logger)
+	defer stopProfiling()
 	store.TaskLogger = obs.Logger
 	cache := storage.NewReaderCache(store, cfg.PollInterval)
 	cache.IdleTTL = cfg.ReaderCacheIdleTTL
@@ -294,6 +297,10 @@ Environment:
   GRAPHDB_ADDR=:8080
   GRAPHDB_ADMIN_ADDR=127.0.0.1:8081 (optional separate admin listener)
   GRAPHDB_PPROF_ENABLED=false (admin listener if configured, otherwise combined listener)
+  DD_PROFILING_ENABLED=true (CPU/heap/goroutine: two one-minute batches every 15m)
+  DD_SERVICE (defaults to GRAPHDB_SERVICE_NAME, then graphdb)
+  DD_AGENT_HOST=datakit-service.datakit
+  DD_TRACE_AGENT_PORT=9529
   GRAPHDB_MODE=all
   GRAPHDB_COORDINATION=local
   GRAPHDB_WRITE_CAS_MAX_RETRIES=8

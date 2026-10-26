@@ -22,3 +22,38 @@ docker compose up -d --build
 ```
 
 Stop the service before using offline tools on its directory. Use HTTP for live administration.
+
+## Automatic profiling uploads
+
+`graphdb serve` enables dd-trace-go profiling independently of OpenTelemetry tracing
+and `GRAPHDB_PPROF_ENABLED`. At startup, it collects two consecutive one-minute
+CPU profiles, with heap and goroutine snapshots at the end of each round. It then
+pauses until the next 15-minute cycle, measured from startup. Normally uploads
+arrive near minutes 1, 2, 16, 17, plus collection and network overhead.
+
+Delta profiles are explicitly disabled, even if `DD_PROFILING_DELTA=true`:
+`heap.pprof` contains cumulative `alloc_*` and current `inuse_*` values. Each cycle
+uploads at most two distinct batches; network retries may produce additional HTTP
+requests. Collection may continue while uploads are pending. A cycle times out
+after five minutes on failure, and shutdown cancels unfinished work. Profiling
+failures do not prevent the business API from serving.
+
+| Environment variable | Default / meaning |
+| --- | --- |
+| `DD_PROFILING_ENABLED` | `true`; set `false` to disable automatic profiling |
+| `DD_SERVICE` | Falls back to `GRAPHDB_SERVICE_NAME`, then `graphdb`, when unset or empty |
+| `DD_AGENT_HOST` | `datakit-service.datakit` |
+| `DD_TRACE_AGENT_PORT` | `9529`; valid range 1–65535 |
+| `DD_ENV` / `DD_VERSION` / `DD_TAGS` | SDK profiling metadata |
+
+The default destination is `http://datakit-service.datakit:9529/profiling/v1/input`.
+The port variable uses the SDK's standard name, `DD_TRACE_AGENT_PORT`.
+No public pprof listener is required. The SDK includes
+`metrics.json` alongside profiles. Extra Go execution traces and SDK instrumentation
+telemetry default to disabled; their explicit SDK environment settings are honored.
+
+Search logs for `profiling_enabled`, `profiling_upload_completed` (`status=ok/error`),
+`profiling_start_failed`, `profiling_collect_failed`, or `profiling_window_timeout`.
+Go permits only one CPU profiler at a time, so manual `/debug/pprof/profile`
+requests can conflict with automatic CPU collection. Disable automatic profiling
+and restart before sustained manual CPU profiling.
