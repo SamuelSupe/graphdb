@@ -1,5 +1,10 @@
 # PostgreSQL-CAS 多 writer Ingest WAL（1.3）
 
+> 历史记录 / Historical record: 本文保留当时构建、版本及 PASS/FAIL/未运行结论。当前使用说明与发行状态见[文档入口](README.md)。
+
+> Historical 1.x document. For current 2.3.0 deployment use [local disk](local-disk.md); PostgreSQL coordination and separate reader/writer modes are unsupported.
+
+
 [English](ingest-wal-multiwriter-design.md)
 
 ## 状态与范围
@@ -92,6 +97,10 @@ status 请求。旧路径 `/v1/ingest/batches/{source}/{collector_id}/{batch_id}
 ```http
 Prefer: wait=committed
 ```
+
+请求取消、超时、WAL 服务故障或强制关闭都会结束等待。服务故障按存储错误返回，
+不会误报为请求超时。这不撤销持久化接管：保留 `Location`，恢复后查询状态，或复用
+相同批次身份重试。正常关闭前已完成的结果仍可取得。
 
 状态可以是 `accepted`、`prepared`、`retrying`、`published`、`committed` 或
 `failed`。writer 启动恢复期间应返回 `recovery_pending: true`，不能把已经持久接管

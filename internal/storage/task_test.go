@@ -3,11 +3,125 @@ package storage
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
+
+func TestPreparedMaintenanceRejectsSupersededGraphAndPublishesCurrent(t *testing.T) {
+	for _, kind := range []string{TaskTypeCompact, TaskTypeIndexRebuild} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := ReplicatedContext(context.Background(), "maintenance", time.Now().UTC())
+			files, err := OpenFileStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer files.Close()
+			store := NewTenantStore(files, "test")
+			defer store.ShutdownTasks(context.Background())
+			if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host", Fields: graph.Fields{"revision": "first"}}}}, CommitOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			task, err := store.StartTask(ctx, "tenant-a", kind, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			source, err := store.CaptureReplicatedMaintenance(ctx, task)
+			if err != nil {
+				t.Fatal(err)
+			}
+			replicaFiles, err := OpenFileStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer replicaFiles.Close()
+			replica := NewTenantStoreWithOptions(replicaFiles, store.Prefix, TenantStoreOptions{InstanceID: store.InstanceID})
+			defer replica.ShutdownTasks(context.Background())
+			objects, err := files.List(ctx, store.tenantObjectPrefix("tenant-a"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, object := range objects {
+				data, err := files.Get(ctx, object.Key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := replicaFiles.Put(ctx, object.Key, data); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host", Fields: graph.Fields{"revision": "second"}}, {ID: "host:b", Kind: "host"}}}, CommitOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			input, err := source.Build(ctx, 32<<20)
+			if err != nil {
+				source.Close()
+				t.Fatal(err)
+			}
+			if _, err := replica.PublishReplicatedMaintenance(ctx, "tenant-a", task.ID, input, 32<<20); err != nil {
+				t.Fatal(err)
+			}
+			captured, manifest, err := replica.Load(ctx, "tenant-a")
+			if err != nil || manifest.Version != 1 || captured.Entities.Len() != 1 {
+				t.Fatalf("captured graph changed with live writes: %+v, %v", manifest, err)
+			}
+			if entity, ok := captured.GetEntity("host:a"); !ok || entity.Fields["revision"] != "first" {
+				t.Fatal("live field update reached captured maintenance graph")
+			}
+			if _, err := input.Seek(0, io.SeekStart); err != nil {
+				t.Fatal(err)
+			}
+			_, err = store.PublishReplicatedMaintenance(ctx, "tenant-a", task.ID, input, 32<<20)
+			if !errors.Is(err, ErrConflict) {
+				t.Fatalf("superseded preparation: %v", err)
+			}
+			input.Close()
+			source.Close()
+			source, err = store.CaptureReplicatedMaintenance(ctx, task)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer source.Close()
+			input, err = source.Build(ctx, 32<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer input.Close()
+			if _, err := input.Seek(0, io.SeekStart); err != nil {
+				t.Fatal(err)
+			}
+			cache := NewReaderCache(store, time.Hour)
+			var before *graph.Graph
+			if err := cache.WithReadOnlyGraphAtLeast(ctx, "tenant-a", 2, func(g *graph.Graph, _ Manifest) error {
+				before = g
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			published, err := store.PublishReplicatedMaintenance(ctx, "tenant-a", task.ID, input, 32<<20)
+			if err != nil || published.Status != TaskStatusSucceeded {
+				t.Fatalf("publication: %+v, %v", published, err)
+			}
+			if err := cache.WithReadOnlyGraphAtLeast(ctx, "tenant-a", 2, func(g *graph.Graph, manifest Manifest) error {
+				if g != before || manifest.Version != 2 {
+					t.Fatal("layout maintenance reloaded the unchanged graph")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			g, manifest, err := store.Load(ctx, "tenant-a")
+			if err != nil || len(g.Snapshot().Entities) != 2 || manifest.Version != 2 {
+				t.Fatalf("graph after publication: %+v, %v", manifest, err)
+			}
+			if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:c", Kind: "host"}}}, CommitOptions{}); err != nil {
+				t.Fatalf("write after maintenance: %v", err)
+			}
+		})
+	}
+}
 
 func TestUnifiedTaskRunsCompactAndExportSnapshot(t *testing.T) {
 	ctx := context.Background()
@@ -48,6 +162,39 @@ func TestUnifiedTaskRunsCompactAndExportSnapshot(t *testing.T) {
 	assertTaskActionCompleted(t, compact, "write_snapshot_catalog")
 	assertTaskActionCompleted(t, compact, "write_snapshot_record")
 	assertTaskActionCompleted(t, compact, "publish_manifest")
+
+	for _, write := range []bool{false, true} {
+		if write {
+			if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
+				UpsertEntities: []graph.Entity{{ID: "host:c", Kind: "host"}},
+			}, CommitOptions{}); err != nil {
+				t.Fatalf("commit after compact: %v", err)
+			}
+		}
+		repeated, err := store.StartTask(ctx, "tenant-a", TaskTypeCompact, nil)
+		if err != nil {
+			t.Fatalf("repeat compact task: %v", err)
+		}
+		repeated = waitForTask(t, ctx, store, "tenant-a", repeated.ID)
+		if repeated.Status != TaskStatusSucceeded || repeated.ProgressCompleted != repeated.ProgressTotal {
+			t.Fatalf("repeat compact task = %#v", repeated)
+		}
+		reloaded, current, err := store.Load(ctx, "tenant-a")
+		if err != nil {
+			t.Fatalf("load after repeat compact: %v", err)
+		}
+		wantVersion, wantEntities := manifest.Version, 2
+		if write {
+			wantVersion++
+			wantEntities++
+		}
+		if current.Version != wantVersion || current.SnapshotVersion != wantVersion || reloaded.Entities.Len() != wantEntities {
+			t.Fatalf("repeat compact lost current data: manifest=%+v, entities=%d", current, reloaded.Entities.Len())
+		}
+		if !write && current.SnapshotKey != manifest.SnapshotKey {
+			t.Fatal("repeat compact replaced an unchanged snapshot")
+		}
+	}
 
 	exportTask, err := store.StartTask(ctx, "tenant-a", TaskTypeExportSnapshot, nil)
 	if err != nil {
@@ -126,11 +273,11 @@ func TestUnifiedTaskListIncludesLegacyIndexTasks(t *testing.T) {
 	}, CommitOptions{}); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
-	indexTask, err := store.StartIndexRebuild(ctx, "tenant-a")
-	if err != nil {
-		t.Fatalf("start index task: %v", err)
+	now := time.Now().UTC()
+	indexTask := IndexTask{ID: "old-rebuild", TenantID: "tenant-a", Type: "rebuild", Status: TaskStatusSucceeded, StartedAt: now, FinishedAt: now, CatalogVersion: 1}
+	if err := store.saveIndexTask(ctx, indexTask); err != nil {
+		t.Fatal(err)
 	}
-	waitForIndexTaskStatus(t, ctx, store, "tenant-a", indexTask.ID)
 	tasks, err := store.ListTasks(ctx, "tenant-a", TaskListOptions{Type: TaskTypeIndexRebuild})
 	if err != nil {
 		t.Fatalf("list tasks: %v", err)
@@ -386,22 +533,35 @@ func TestUpdateTaskProgressSeesPersistedCancel(t *testing.T) {
 
 func waitForTask(t *testing.T, ctx context.Context, store *TenantStore, tenantID string, taskID string) Task {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	task := waitForTerminalTask(t, ctx, store, tenantID, taskID)
+	if task.Status == TaskStatusFailed {
+		t.Fatalf("task failed: %#v", task)
+	}
+	return task
+}
+
+func waitForTerminalTask(t *testing.T, ctx context.Context, store *TenantStore, tenantID string, taskID string) Task {
+	t.Helper()
+	// Parquet restore and audit can outlast two seconds under race or CPU
+	// contention. This helper checks terminal state, not a latency SLA.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var last Task
+	for {
 		task, err := store.GetTask(ctx, tenantID, taskID)
 		if err != nil {
-			t.Fatalf("get task: %v", err)
+			t.Fatalf("get task after status=%s phase=%s: %v", last.Status, last.Phase, err)
 		}
+		last = task
 		if task.Status != "queued" && task.Status != "running" {
-			if task.Status == "failed" {
-				t.Fatalf("task failed: %#v", task)
-			}
 			return task
 		}
-		time.Sleep(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Fatalf("task %s did not finish: status=%s phase=%s: %v", taskID, last.Status, last.Phase, ctx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
-	t.Fatalf("task %s did not finish", taskID)
-	return Task{}
 }
 
 func assertTaskActionCompleted(t *testing.T, task Task, actionID string) {

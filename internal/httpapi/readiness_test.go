@@ -4,12 +4,46 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
+
+func TestHTTPReadinessRequiresWritableLocalDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission failure requires an unprivileged user")
+	}
+	root := t.TempDir()
+	files, err := storage.OpenFileStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	handler := (&Server{Store: storage.NewTenantStore(files, "test"), Mode: "all"}).Handler()
+	check := func(want int) {
+		t.Helper()
+		response := serveJSON(handler, http.MethodGet, "/v1/readiness", "", nil)
+		if response.Code != want {
+			t.Fatalf("readiness = %d %s, want %d", response.Code, response.Body.String(), want)
+		}
+	}
+	check(http.StatusOK)
+	if err := os.Chmod(root, 0500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(root, 0700)
+	if err := files.Put(context.Background(), "probe", []byte("x")); err == nil {
+		t.Fatal("test directory is still writable")
+	}
+	check(http.StatusServiceUnavailable)
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	check(http.StatusOK)
+}
 
 func TestHTTPReadinessTracksObjectStoreAvailability(t *testing.T) {
 	objects := &readinessProbeStore{ObjectStore: storage.NewMemoryStore()}
@@ -36,34 +70,6 @@ func TestHTTPReadinessTracksObjectStoreAvailability(t *testing.T) {
 	if health.Code != http.StatusOK || !strings.Contains(health.Body.String(), `"status":"ok"`) {
 		t.Fatalf("liveness response = %d body=%s", health.Code, health.Body.String())
 	}
-}
-
-func TestHTTPHealthAndMetricsDoNotProbeCoordinator(t *testing.T) {
-	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
-	store.SetCoordinator(noStatusProbeCoordinator{})
-	handler := (&Server{Store: store, Mode: "all"}).Handler()
-	for _, path := range []string{"/v1/health", "/v1/metrics"} {
-		response := serveJSON(handler, http.MethodGet, path, "", nil)
-		if response.Code != http.StatusOK {
-			t.Fatalf("%s response = %d body=%s", path, response.Code, response.Body.String())
-		}
-	}
-}
-
-type noStatusProbeCoordinator struct {
-	storage.WriteCoordinator
-}
-
-func (noStatusProbeCoordinator) Backend() string {
-	return storage.CoordinationPostgres
-}
-
-func (noStatusProbeCoordinator) Namespace() string {
-	return "no-probe"
-}
-
-func (noStatusProbeCoordinator) Status(context.Context) (storage.CoordinatorStatus, error) {
-	panic("health and metrics must use the cached coordinator status")
 }
 
 type readinessProbeStore struct {

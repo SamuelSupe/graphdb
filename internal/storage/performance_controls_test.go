@@ -166,37 +166,6 @@ func TestReaderHeartbeatLegacyCleanupHasTotalWorkBudget(t *testing.T) {
 	}
 }
 
-func TestGCFailsClosedWhenHeartbeatInventoryExceedsScanBudget(t *testing.T) {
-	ctx := context.Background()
-	objects := &putCountingStore{ObjectStore: NewMemoryStore()}
-	store := NewTenantStore(objects, "test")
-	if _, err := store.InitTenant(ctx, "tenant-a"); err != nil {
-		t.Fatalf("init tenant: %v", err)
-	}
-	for i := 0; i < 70; i++ {
-		_, err := store.PutReaderHeartbeat(ctx, "tenant-a", ReaderHeartbeat{
-			ReaderID:       fmt.Sprintf("reader-%03d", i),
-			Status:         "fresh",
-			VisibleVersion: 1,
-			LastSeenAt:     time.Now().UTC().Add(-time.Hour),
-		})
-		if err != nil {
-			t.Fatalf("put heartbeat %d: %v", i, err)
-		}
-	}
-	objects.gets = 0
-	objects.deletes = 0
-	objects.heartbeatGets = 0
-	objects.heartbeatDeletes = 0
-	_, err := store.RunGC(ctx, "tenant-a", GCOptions{ReaderMaxAge: time.Minute, ReaderScanLimit: 64, MaxDeletes: 1})
-	if !errors.Is(err, errReaderHeartbeatScanIncomplete) {
-		t.Fatalf("gc err = %v, want incomplete heartbeat scan", err)
-	}
-	if objects.heartbeatGets > 64 || objects.heartbeatDeletes > 64 {
-		t.Fatalf("gc heartbeat gets/deletes = %d/%d, want <=64", objects.heartbeatGets, objects.heartbeatDeletes)
-	}
-}
-
 func TestCollectorStatusCacheIsBoundedAndExpires(t *testing.T) {
 	store := NewTenantStore(NewMemoryStore(), "test")
 	for i := 0; i <= collectorStatusCacheLimit; i++ {
@@ -223,18 +192,18 @@ func TestTaskAdmissionDeduplicatesAndBoundsQueue(t *testing.T) {
 	tasks := make([]Task, 0, defaultTaskQueueLimit)
 	for i := 0; i < defaultTaskQueueLimit; i++ {
 		task := Task{ID: fmt.Sprintf("task-%03d", i), TenantID: "tenant-a", Type: fmt.Sprintf("type-%03d", i), Status: TaskStatusQueued}
-		if _, reused, err := store.admitTask(task); err != nil || reused {
+		if _, reused, err := store.admitTask(context.Background(), task); err != nil || reused {
 			t.Fatalf("admit task %d: reused=%v err=%v", i, reused, err)
 		}
 		tasks = append(tasks, task)
 	}
 	duplicate := tasks[0]
 	duplicate.ID = "duplicate"
-	active, reused, err := store.admitTask(duplicate)
+	active, reused, err := store.admitTask(context.Background(), duplicate)
 	if err != nil || !reused || active.ID != tasks[0].ID {
 		t.Fatalf("duplicate admission = active %#v reused=%v err=%v", active, reused, err)
 	}
-	if _, _, err := store.admitTask(Task{ID: "overflow", TenantID: "tenant-b", Type: "overflow"}); err == nil {
+	if _, _, err := store.admitTask(context.Background(), Task{ID: "overflow", TenantID: "tenant-b", Type: "overflow"}); err == nil {
 		t.Fatal("task admission accepted queue overflow")
 	}
 	for _, task := range tasks {
@@ -249,7 +218,7 @@ func TestQueuedTaskCancellationPersistsBeforeExecutionSlot(t *testing.T) {
 	ctx := context.Background()
 	store := NewTenantStore(NewMemoryStore(), "test")
 	task := Task{ID: "task-canceled-in-queue", TenantID: "tenant-a", Type: TaskTypeCompact, Status: TaskStatusQueued, Phase: TaskStatusQueued, StartedAt: time.Now().UTC()}
-	if _, reused, err := store.admitTask(task); err != nil || reused {
+	if _, reused, err := store.admitTask(context.Background(), task); err != nil || reused {
 		t.Fatalf("admit task: reused=%v err=%v", reused, err)
 	}
 	if err := store.saveTask(ctx, task); err != nil {

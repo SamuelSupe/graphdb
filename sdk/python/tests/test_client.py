@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from graphdb_sdk import GraphDBAPIError, GraphDBClient
+from graphdb_sdk import GraphDBAPIError, GraphDBClient, __version__
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -22,14 +22,6 @@ class Handler(BaseHTTPRequestHandler):
         self.__class__.requests.append((self.command, self.path, dict(self.headers), body))
         if urlsplit(self.path).path == "/v1/commits":
             self._json({"version": 3, "readable_version": 3})
-        elif urlsplit(self.path).path == "/v1/async_commits":
-            self._json({
-                "accepted": True,
-                "buffered_requests": 1,
-                "buffered_mutations": 1,
-                "buffered_bytes": len(body),
-                "flush_triggered": False,
-            })
         elif self.path == "/v1/query/gql":
             self._json({"version": 9, "results": [], "stats": {"returned": 0}})
         elif self.path == "/v1/query/gql/stream":
@@ -47,6 +39,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b'{"code":"write_backpressure","message":"slow down","retryable":true}')
         elif self.path.startswith("/v1/imports?"):
             self._json({"id": "task-import", "type": "bulk_import", "status": "queued"})
+        elif self.path == "/v1/tenants/target/restore":
+            self._json({"id": "task-restore", "type": "tenant_restore", "status": "queued"})
         else:
             self.send_error(404)
 
@@ -65,6 +59,13 @@ class Handler(BaseHTTPRequestHandler):
         self.__class__.requests.append((self.command, self.path, dict(self.headers), b""))
         if self.path == "/v1/entities/host%3A1":
             self._json({"id": "host:1", "kind": "host", "fields": {"hostname": "app-01"}})
+        elif self.path.startswith("/v1/export/snapshot/stream?"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.end_headers()
+            self.wfile.write(b'{"stream":"snapshot"}\n{"entity":{"fields":{"done":true}}}\n')
+            if parse.parse_qs(parse.urlsplit(self.path).query).get("min_version") == ["2"]:
+                self.wfile.write(b'{"done":true}\n')
         else:
             self.send_error(404)
 
@@ -262,7 +263,7 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(parse_qs(parsed_path.query)["write_queue_timeout_ms"], ["250"])
         self.assertEqual(parse_qs(parsed_path.query)["write_execution_timeout_ms"], ["500"])
         self.assertEqual(headers_lower["x-tenant-id"], "tenant-a")
-        self.assertEqual(headers_lower["user-agent"], "graphdb-python-sdk/1.3.4")
+        self.assertEqual(headers_lower["user-agent"], f"graphdb-python-sdk/{__version__}")
         self.assertEqual(headers_lower["authorization"], "Bearer test-token")
         self.assertEqual(json.loads(body)["idempotency_key"], "idem-1")
 
@@ -271,21 +272,19 @@ class ClientTest(unittest.TestCase):
         entity = client.get_entity("host:1")
         self.assertEqual(entity["fields"]["hostname"], "app-01")
 
-    def test_async_commit_returns_in_memory_acceptance(self):
+    def test_restore_declares_source_only_for_explicit_migration(self):
         client = GraphDBClient(self.base_url, tenant_id="tenant-a")
-        result = client.async_commit(
-            {"upsert_entities": [{"id": "host:async", "kind": "host"}]}
-        )
-        self.assertTrue(result["accepted"])
-        self.assertEqual(result["buffered_requests"], 1)
-        method, path, headers, body = Handler.requests[-1]
-        headers_lower = {key.lower(): value for key, value in headers.items()}
-        self.assertEqual((method, urlsplit(path).path), ("POST", "/v1/async_commits"))
-        self.assertEqual(headers_lower["x-tenant-id"], "tenant-a")
-        self.assertEqual(
-            json.loads(body)["mutations"]["upsert_entities"][0]["id"],
-            "host:async",
-        )
+        for source in (None, "source"):
+            with self.subTest(source=source):
+                result = client.restore_tenant("target", "backup-key", dry_run=True, source_tenant_id=source)
+                self.assertEqual(result["id"], "task-restore")
+                method, path, headers, body = Handler.requests[-1]
+                self.assertEqual((method, path), ("POST", "/v1/tenants/target/restore"))
+                self.assertNotIn("x-tenant-id", {key.lower(): value for key, value in headers.items()})
+                expected = {"backup_key": "backup-key", "overwrite": False, "dry_run": True}
+                if source is not None:
+                    expected["source_tenant_id"] = source
+                self.assertEqual(json.loads(body), expected)
 
     def test_api_error(self):
         client = GraphDBClient(self.base_url, tenant_id="tenant-a")
@@ -294,6 +293,14 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(caught.exception.code, "write_backpressure")
         self.assertEqual(caught.exception.retry_after_ms, 2000)
         self.assertTrue(caught.exception.retryable)
+
+    def test_snapshot_stream_requires_completion_marker(self):
+        client = GraphDBClient(self.base_url, tenant_id="tenant-a")
+        with client.stream_snapshot(min_version=1) as stream:
+            with self.assertRaises(EOFError):
+                list(stream)
+        with client.stream_snapshot(min_version=2) as stream:
+            self.assertEqual(len(list(stream)), 3)
 
     def test_gql_and_stream(self):
         client = GraphDBClient(self.base_url, tenant_id="tenant-a")

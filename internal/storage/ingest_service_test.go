@@ -7,6 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +20,184 @@ import (
 
 	"go.opentelemetry.io/otel"
 )
+
+func TestIngestServiceRecoveryBoundsTerminalHistory(t *testing.T) {
+	config := DefaultIngestServiceConfig(t.TempDir())
+	config.QueueMemoryBytes = 8 << 20
+	config.FlushInterval = time.Hour
+	file, err := os.Create(filepath.Join(config.WAL.Dir, ingestWALSegmentName(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lsn uint64
+	write := func(kind IngestWALRecordType, value any) {
+		t.Helper()
+		payload, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lsn++
+		if _, err := file.Write(encodeIngestWALFrame(kind, lsn, payload)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 128 {
+		id := fmt.Sprintf("history-%d", i)
+		request := ingestEntityRequest(id, id)
+		request.Items[0].Entity.Fields = map[string]any{"payload": strings.Repeat("x", 1<<20)}
+		write(IngestWALAccepted, walIngestEnvelope{RecordID: id, TenantID: "tenant-a", Request: request, AcceptedAt: time.Now().UTC(), State: IngestStateAccepted})
+		if i > 0 {
+			write(IngestWALFinalized, walPendingStateEnvelope{RecordID: id, State: IngestStateCommitted})
+		}
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+	previousLimit := debug.SetMemoryLimit(int64(before.HeapAlloc) + 48<<20)
+	defer debug.SetMemoryLimit(previousLimit)
+	stop := make(chan struct{})
+	peakResult := make(chan uint64, 1)
+	go func() {
+		var peak uint64
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			var stats runtime.MemStats
+			runtime.ReadMemStats(&stats)
+			peak = max(peak, stats.HeapAlloc)
+			select {
+			case <-stop:
+				peakResult <- peak
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	store := NewTenantStore(NewMemoryStore(), "test")
+	service, err := OpenIngestService(store, config)
+	close(stop)
+	peak := <-peakResult
+	t.Logf("recovery peak heap growth=%d bytes for 128 MiB retained history", peak-before.HeapAlloc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeIngestService(t, service)
+	// GOMEMLIMIT is soft: retaining the raw 128 MiB history still exceeds this
+	// allowance. Streaming recovery needs only live requests and one frame.
+	if peak > before.HeapAlloc+96<<20 {
+		t.Errorf("recovery retained terminal history: peak heap growth=%d", peak-before.HeapAlloc)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := service.FlushTenant(ctx, "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+	g, manifest, err := store.Load(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifest.Version != 1 || g.Entities.Len() != 1 {
+		t.Fatalf("replayed completed history: version=%d entities=%d", manifest.Version, g.Entities.Len())
+	}
+}
+
+func TestIngestSchedulerCollectsAcceptedWorkBeforeExpiredDispatch(t *testing.T) {
+	for _, recovered := range []bool{false, true} {
+		for range 32 {
+			ctx, cancel := context.WithCancel(context.Background())
+			service := &IngestService{
+				config: IngestServiceConfig{FlushInterval: time.Second, FlushMaxRequests: 4, FlushMaxBytes: 1024},
+				runCtx: ctx, enqueueCh: make(chan *ingestPending, 4), readyCh: make(chan ingestTenantFlush),
+				forceCh: make(chan ingestForceRequest), completeCh: make(chan ingestWorkerCompletion),
+				shutdownCh: make(chan struct{}), schedulerOK: make(chan struct{}),
+			}
+			order := []uint64{3, 1, 4, 2}
+			if recovered {
+				order = []uint64{1, 2, 3, 4, 5, 6, 7, 8}
+			}
+			var initial []*ingestPending
+			for _, sequence := range order {
+				pending := &ingestPending{acceptedLSN: sequence, acceptedSequence: sequence, bytes: 1,
+					envelope: walIngestEnvelope{RecordID: fmt.Sprint(sequence), TenantID: "tenant-a", AcceptedAt: time.Now().Add(-time.Hour)}}
+				if recovered {
+					pending.acceptedSequence = 0
+				}
+				if recovered {
+					initial = append(initial, pending)
+				} else {
+					service.enqueueCh <- pending
+				}
+			}
+			go service.schedule(initial...)
+			var flush ingestTenantFlush
+			select {
+			case flush = <-service.readyCh:
+			case <-time.After(time.Second):
+				cancel()
+				<-service.schedulerOK
+				t.Fatal("expired accepted work was not dispatched")
+			}
+			cancel()
+			<-service.schedulerOK
+			if len(flush.items) != len(order) {
+				t.Fatalf("split already accepted work into another publication: got %d items, recovered=%v", len(flush.items), recovered)
+			}
+			for index, pending := range flush.items {
+				if pending.envelope.RecordID != fmt.Sprint(index+1) {
+					t.Fatal("dispatch changed WAL admission order")
+				}
+			}
+		}
+	}
+}
+
+func TestIngestSchedulerPreservesForceDuringFailedFlush(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	service := &IngestService{
+		config:      IngestServiceConfig{FlushInterval: time.Hour, FlushMaxRequests: 1, FlushMaxBytes: 1024, RetryInterval: time.Hour},
+		runCtx:      ctx,
+		enqueueCh:   make(chan *ingestPending),
+		readyCh:     make(chan ingestTenantFlush),
+		forceCh:     make(chan ingestForceRequest),
+		completeCh:  make(chan ingestWorkerCompletion),
+		shutdownCh:  make(chan struct{}),
+		schedulerOK: make(chan struct{}),
+	}
+	go service.schedule()
+	defer func() { cancel(); <-service.schedulerOK }()
+	pending := &ingestPending{acceptedLSN: 1, envelope: walIngestEnvelope{TenantID: "tenant-a", AcceptedAt: time.Now()}}
+	service.enqueueCh <- pending
+	select {
+	case <-service.readyCh:
+	case <-time.After(time.Second):
+		t.Fatal("initial flush did not start")
+	}
+	// The unbuffered handoff fixes the ordering that recovery can encounter:
+	// a barrier is accepted while the worker is still returning its failure.
+	service.forceCh <- ingestForceRequest{tenantID: "tenant-a", throughLSN: 1}
+	completion := ingestWorkerCompletion{tenantID: "tenant-a", retry: []*ingestPending{pending}}
+	service.completeCh <- completion
+	select {
+	case <-service.readyCh:
+	case <-time.After(time.Second):
+		t.Fatal("forced flush was lost behind retry backoff")
+	}
+	service.completeCh <- completion
+	select {
+	case <-service.readyCh:
+		t.Fatal("one force request disabled backoff for subsequent failures")
+	case <-time.After(20 * time.Millisecond):
+	}
+	service.forceCh <- ingestForceRequest{tenantID: "tenant-a", throughLSN: 1}
+	select {
+	case <-service.readyCh:
+	case <-time.After(time.Second):
+		t.Fatal("subsequent force did not wake the queued retry")
+	}
+}
 
 func TestIngestServicePreservesTenantFIFOWithOneWriteWorker(t *testing.T) {
 	store := NewTenantStore(NewMemoryStore(), "test")
@@ -83,7 +265,7 @@ func TestIngestServiceTerminalBatchPublishesAndFinalizesInWALOrder(t *testing.T)
 	config.WAL.BufferBytes = 16 * 1024
 	config.WAL.Observer = observer
 	config.Observer = observer
-	wal, initial, err := OpenIngestWAL(config.WAL)
+	wal, initial, err := openIngestWALRecords(config.WAL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +373,7 @@ func TestIngestServiceTerminalBatchPublishesAndFinalizesInWALOrder(t *testing.T)
 		t.Fatal(err)
 	}
 	closed = true
-	reopened, recovered, err := OpenIngestWAL(config.WAL)
+	reopened, recovered, err := openIngestWALRecords(config.WAL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +530,7 @@ func TestIngestServiceRecoversDurableAcceptedRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wal, _, err := OpenIngestWAL(config.WAL)
+	wal, _, err := openIngestWALRecords(config.WAL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -420,7 +602,7 @@ func TestIngestServiceRejectsPendingWALOwnedByAnotherWriter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wal, _, err := OpenIngestWAL(config.WAL)
+	wal, _, err := openIngestWALRecords(config.WAL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -442,6 +624,7 @@ func TestIngestServiceClearsWALFullAfterShortCompletion(t *testing.T) {
 	config := testIngestServiceConfig(t)
 	config.FlushInterval = time.Hour
 	config.WAL.MaxBytes = 4096
+	config.QueueMemoryBytes = config.WAL.MaxBytes / 4
 	config.WAL.SegmentBytes = config.WAL.MaxBytes
 	config.WAL.ControlReserveBytes = 512
 	service, err := OpenIngestService(store, config)
@@ -460,7 +643,7 @@ func TestIngestServiceClearsWALFullAfterShortCompletion(t *testing.T) {
 		acceptance, acceptErr := service.Accept(context.Background(), "tenant-a", ingestEntityRequest(
 			fmt.Sprintf("batch-full-%d", index), fmt.Sprintf("host:%d", index),
 		))
-		if errors.Is(acceptErr, ErrIngestWALFull) {
+		if errors.Is(acceptErr, ErrIngestWALFull) || errors.Is(acceptErr, ErrIngestQueueFull) {
 			break
 		}
 		if acceptErr != nil {
@@ -468,16 +651,26 @@ func TestIngestServiceClearsWALFullAfterShortCompletion(t *testing.T) {
 		}
 		pending = append(pending, acceptance.pending)
 	}
+	// A queue larger than WAL payload capacity is now rejected at startup.
+	// Preserve the completion/readiness regression with the full signal already
+	// observed by an appender, without requiring an invalid configuration.
+	service.mu.Lock()
+	service.walFull = true
+	service.mu.Unlock()
 	if len(pending) == 0 || len(pending) >= 128 || service.Readiness().Writable {
 		t.Fatalf("WAL did not enter full state with a short pending queue: pending=%d readiness=%#v", len(pending), service.Readiness())
 	}
 
 	for index, item := range pending {
-		service.completePendingState(item, IngestResult{
+		// Completion must have a durable terminal record before history can
+		// be folded; an in-memory notification alone cannot release WAL data.
+		if _, err := service.appendTerminalBatch([]*ingestPending{item}, []IngestResult{{
 			BatchID: item.envelope.Request.BatchID,
 			Version: int64(index + 1),
 			Applied: 1,
-		}, nil, IngestStateCommitted)
+		}}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if readiness := service.Readiness(); !readiness.Writable {
 		t.Fatalf("readiness after %d completions = %#v, want writable after WAL prune", len(pending), readiness)
@@ -487,11 +680,13 @@ func TestIngestServiceClearsWALFullAfterShortCompletion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("accept after short completion = %v, want WAL capacity reclaimed", err)
 	}
-	service.completePendingState(acceptance.pending, IngestResult{
+	if _, err := service.appendTerminalBatch([]*ingestPending{acceptance.pending}, []IngestResult{{
 		BatchID: acceptance.BatchID,
 		Version: int64(len(pending) + 1),
 		Applied: 1,
-	}, nil, IngestStateCommitted)
+	}}); err != nil {
+		t.Fatal(err)
+	}
 	crashIngestService(t, service)
 	serviceClosed = true
 }
@@ -801,7 +996,7 @@ func TestIngestServiceRetriesAllPendingAfterAttemptFailure(t *testing.T) {
 
 			crashIngestService(t, service)
 			closed = true
-			recoveredWAL, recoveredRecords, err := OpenIngestWAL(config.WAL)
+			recoveredWAL, recoveredRecords, err := openIngestWALRecords(config.WAL)
 			if err != nil {
 				t.Fatalf("open WAL before recovery: %v", err)
 			}
@@ -846,7 +1041,7 @@ func TestIngestServiceRetriesAllPendingAfterAttemptFailure(t *testing.T) {
 				t.Fatalf("close recovered service: %v", err)
 			}
 			recoveredClosed = true
-			prunedWAL, prunedRecords, err := OpenIngestWAL(config.WAL)
+			prunedWAL, prunedRecords, err := openIngestWALRecords(config.WAL)
 			if err != nil {
 				t.Fatalf("open WAL after recovery prune: %v", err)
 			}
@@ -1206,7 +1401,7 @@ func TestIngestServiceFailsClosedAfterRuntimeWALFailure(t *testing.T) {
 	}()
 
 	prefixRequest := ingestEntityRequest("batch-wal-prefix", "host:prefix")
-	_, err = service.Accept(context.Background(), "tenant-a", prefixRequest)
+	prefixAccepted, err := service.Accept(context.Background(), "tenant-a", prefixRequest)
 	if err != nil {
 		t.Fatalf("accept valid WAL prefix: %v", err)
 	}
@@ -1234,6 +1429,12 @@ func TestIngestServiceFailsClosedAfterRuntimeWALFailure(t *testing.T) {
 	)
 	if !errors.Is(err, ErrIngestWALFailed) {
 		t.Fatalf("post-failure acceptance err = %v, want ErrIngestWALFailed", err)
+	}
+	waitCtx, stopWait := context.WithTimeout(context.Background(), time.Second)
+	_, waitErr := service.Wait(waitCtx, prefixAccepted)
+	stopWait()
+	if !errors.Is(waitErr, ErrIngestWALFailed) {
+		t.Errorf("wait after fatal WAL error = %v, want ErrIngestWALFailed", waitErr)
 	}
 
 	closeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -1287,11 +1488,12 @@ func TestIngestServiceFailsClosedWhenFlushRequiresRepair(t *testing.T) {
 	}
 	defer closeIngestService(t, service)
 
-	if _, err := service.Accept(
+	accepted, err := service.Accept(
 		context.Background(),
 		"tenant-a",
 		ingestEntityRequest("batch-repair", "host:repair"),
-	); err != nil {
+	)
+	if err != nil {
 		t.Fatalf("accept repair-triggering request: %v", err)
 	}
 	select {
@@ -1303,6 +1505,12 @@ func TestIngestServiceFailsClosedWhenFlushRequiresRepair(t *testing.T) {
 	case <-service.runCtx.Done():
 	case <-time.After(time.Second):
 		t.Fatal("ingest service did not fail closed after repair-required error")
+	}
+	waitCtx, stopWait := context.WithTimeout(context.Background(), time.Second)
+	_, waitErr := service.Wait(waitCtx, accepted)
+	stopWait()
+	if !errors.Is(waitErr, ErrIngestRepairRequired) {
+		t.Errorf("wait after repair-required error = %v, want ErrIngestRepairRequired", waitErr)
 	}
 
 	readiness := service.Readiness()
@@ -1715,6 +1923,7 @@ func testIngestServiceConfig(t *testing.T) IngestServiceConfig {
 	config.WAL.FsyncInterval = time.Millisecond
 	config.WAL.BufferBytes = 1024
 	config.WAL.MaxBytes = 16 * 1024 * 1024
+	config.QueueMemoryBytes = config.WAL.MaxBytes / 4
 	config.WAL.SegmentBytes = 1024 * 1024
 	config.FlushInterval = 10 * time.Millisecond
 	config.FlushTimeout = 5 * time.Second
@@ -1756,4 +1965,14 @@ func crashIngestService(t *testing.T, service *IngestService) {
 func sha256Sum(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+func (s *IngestService) recover(records []IngestWALRecord) ([]*ingestPending, error) {
+	var recovery ingestRecovery
+	for _, record := range records {
+		if err := recovery.apply(record); err != nil {
+			return nil, err
+		}
+	}
+	return recovery.finish(s)
 }

@@ -13,10 +13,8 @@ import (
 func TestHTTPDirectIngestNoopSkipsBusinessLogic(t *testing.T) {
 	recorder := installSpanRecorder(t)
 	server := &Server{
-		Mode: "reader",
-		AsyncCommitConfig: AsyncCommitConfig{
-			Noop: true,
-		},
+		Mode:       "reader",
+		CommitNoop: true,
 	}
 	request := httptest.NewRequest(http.MethodPost, "/v1/ingest/batches", strings.NewReader("{not-json"))
 	response := httptest.NewRecorder()
@@ -43,9 +41,7 @@ func TestHTTPIngestNoopAlsoBypassesWALMode(t *testing.T) {
 	server := &Server{
 		Mode:          "reader",
 		IngestService: &storage.IngestService{},
-		AsyncCommitConfig: AsyncCommitConfig{
-			Noop: true,
-		},
+		CommitNoop:    true,
 	}
 	request := httptest.NewRequest(http.MethodPost, "/v1/ingest/batches", strings.NewReader("{not-json"))
 	response := httptest.NewRecorder()

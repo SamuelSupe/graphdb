@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -87,7 +88,21 @@ func (s *TenantStore) tenantRestoreDrillTask(
 		return TenantRestoreDrillReport{}, err
 	}
 	targetPrefix := restoreDrillTargetPrefix(s.Prefix, task)
-	targetStore := s.restoreDrillTargetStore(targetPrefix)
+	targetObjects := s.Objects
+	if task.Type == TaskTypeTenantBackup && boolTaskParam(task.Params, "automatic") {
+		if files := s.localFileStore(); files != nil {
+			// Disposable builds have no publish journal. Reopening the data
+			// directory also removes them after a killed verification process.
+			dir, err := files.newRestoreDirectory()
+			if err != nil {
+				return report, err
+			}
+			defer func() { returnErr = errors.Join(returnErr, removeRestoreDirectory(dir)) }()
+			targetObjects = NewFileStore(filepath.Join(dir, "build"))
+		}
+	}
+	targetStore := s.restoreDrillTargetStore(targetPrefix, targetObjects)
+	defer targetStore.ShutdownTasks(context.Background())
 	dryRun := boolTaskParam(task.Params, "dry_run")
 	cleanup := restoreDrillCleanup(task.Params)
 	if !dryRun {
@@ -101,7 +116,7 @@ func (s *TenantStore) tenantRestoreDrillTask(
 		TargetPrefix:   cleanPrefix(targetPrefix),
 		DryRun:         dryRun,
 		Cleanup:        cleanup,
-		StartedAt:      time.Now().UTC(),
+		StartedAt:      mutationTime(ctx),
 	}
 	if err := s.updateTaskProgress(ctx, task, "restore_drill_backup", 1, total, map[string]any{"phase": "restore_drill_backup", "target_tenant_id": targetTenantID, "target_prefix": report.TargetPrefix}); err != nil {
 		return report, err
@@ -122,7 +137,7 @@ func (s *TenantStore) tenantRestoreDrillTask(
 	report.SourceUsage = &sourceUsage
 	if dryRun {
 		report.Proof = restoreDrillDryRunProof(report)
-		report.finish()
+		report.finish(mutationTime(ctx))
 		_ = s.updateTaskProgress(ctx, task, "restore_drill_dry_run_done", total, total, map[string]any{"phase": "restore_drill_dry_run_done", "backup_key": report.BackupKey, "backup_manifest_key": report.BackupManifestKey, "recoverable": report.Recoverable})
 		return report, nil
 	}
@@ -156,7 +171,7 @@ func (s *TenantStore) tenantRestoreDrillTask(
 					fmt.Errorf("cleanup restore drill target: %w", cleanupErr),
 				)
 			}
-			report.finish()
+			report.finish(mutationTime(ctx))
 		}()
 	}
 	if err := s.updateTaskProgress(ctx, task, "restore_drill_restore", 2, total, map[string]any{"phase": "restore_drill_restore", "backup_key": report.BackupKey}); err != nil {
@@ -169,11 +184,13 @@ func (s *TenantStore) tenantRestoreDrillTask(
 		Status:    TaskStatusRunning,
 		Phase:     "restore_drill_restore",
 		OwnerID:   s.InstanceID,
-		Params:    map[string]any{"backup_key": report.BackupKey, "overwrite": false},
-		StartedAt: time.Now().UTC(),
-		UpdatedAt: time.Now().UTC(),
+		Params:    map[string]any{"backup_key": report.BackupKey, "overwrite": false, "required_source_tenant": input.Record.TenantID},
+		StartedAt: mutationTime(ctx),
+		UpdatedAt: mutationTime(ctx),
 	}
-	restoreReport, err := targetStore.restoreTenantBackupInputTask(ctx, restoreTask, report.BackupKey, input)
+	restoreCtx, finishRestore := targetStore.inlineTask(ctx, restoreTask)
+	defer finishRestore()
+	restoreReport, err := targetStore.restoreTenantBackupInputTask(restoreCtx, restoreTask, report.BackupKey, input)
 	if err != nil {
 		return report, err
 	}
@@ -231,11 +248,11 @@ func (s *TenantStore) tenantRestoreDrillTask(
 			return report, err
 		}
 		if err := cleanupTarget(ctx); err != nil {
-			report.finish()
+			report.finish(mutationTime(ctx))
 			return report, fmt.Errorf("cleanup restore drill target: %w", err)
 		}
 	}
-	report.finish()
+	report.finish(mutationTime(ctx))
 	_ = s.updateTaskProgress(ctx, task, "restore_drill_done", total, total, map[string]any{"phase": "restore_drill_done", "recoverable": report.Recoverable, "status": report.Status})
 	return report, nil
 }
@@ -244,6 +261,9 @@ func (s *TenantStore) restoreDrillBackupInput(ctx context.Context, task Task) (t
 	backupKey := stringTaskParam(task.Params, "backup_key")
 	if backupKey != "" {
 		input, err := s.loadTenantBackupInput(ctx, backupKey)
+		if err == nil {
+			err = validateTenantRestoreSource(task, input.Record)
+		}
 		stats := BackupManifestStats{Entities: len(input.Record.Snapshot.Entities), Edges: len(input.Record.Snapshot.Edges)}
 		if input.ManifestKey != "" {
 			if manifest, manifestErr := s.loadBackupManifest(ctx, input.ManifestKey); manifestErr == nil {
@@ -270,7 +290,7 @@ func (s *TenantStore) createRestoreDrillBackup(ctx context.Context, tenantID str
 	if !configured {
 		metadata = legacyTenantMetadata(tenantID)
 	}
-	record := TenantBackupRecord{TenantID: tenantID, Version: manifest.Version, CreatedAt: time.Now().UTC(), Metadata: metadata, Snapshot: g.Snapshot()}
+	record := TenantBackupRecord{TenantID: tenantID, Version: manifest.Version, CreatedAt: mutationTime(ctx), Metadata: metadata, Snapshot: g.Snapshot()}
 	if config, ok, err := s.GetTenantConfig(ctx, tenantID); err != nil {
 		return tenantBackupInput{}, "", BackupManifestStats{}, err
 	} else if ok {
@@ -286,7 +306,7 @@ func (s *TenantStore) createRestoreDrillBackup(ctx context.Context, tenantID str
 		return tenantBackupInput{}, "", BackupManifestStats{}, err
 	}
 	backupManifest, err := s.buildBackupManifest(
-		ctx, tenantID, backupID, record, resultKey, manifest, loaded.Meta.Key,
+		ctx, tenantID, backupID, record, resultKey,
 	)
 	if err != nil {
 		return tenantBackupInput{}, "", BackupManifestStats{}, err
@@ -302,13 +322,16 @@ func (s *TenantStore) createRestoreDrillBackup(ctx context.Context, tenantID str
 	return tenantBackupInput{Record: record, ManifestKey: manifestKey, Integrity: integrity}, resultKey, backupManifest.Stats, nil
 }
 
-func (s *TenantStore) restoreDrillTargetStore(targetPrefix string) *TenantStore {
-	target := NewTenantStore(s.Objects, targetPrefix)
+func (s *TenantStore) restoreDrillTargetStore(targetPrefix string, objects ObjectStore) *TenantStore {
+	target := NewTenantStore(objects, targetPrefix)
 	target.InstanceID = s.InstanceID
-	target.LeaseTTL = s.LeaseTTL
 	target.TaskPersistenceTimeout = s.TaskPersistenceTimeout
 	target.IndexPrefetchTimeout = s.IndexPrefetchTimeout
+	target.WriteIndexRangePages = s.WriteIndexRangePages
+	target.WriteIndexAdjacencyPages = s.WriteIndexAdjacencyPages
 	target.MaxRetries = s.MaxRetries
+	target.MaxMaintenanceBytes = s.MaxMaintenanceBytes
+	target.maintenance = s.maintenance
 	target.Backpressure = s.Backpressure
 	target.backpressureObserver = s.backpressureObserver
 	return target
@@ -321,7 +344,7 @@ func (s *TenantStore) finishSyntheticRestoreTask(ctx context.Context, tenantID s
 	if err != nil {
 		return err
 	}
-	now := time.Now().UTC()
+	now := mutationTime(ctx)
 	task.Status = TaskStatusSucceeded
 	task.Phase = "done"
 	task.UpdatedAt = now
@@ -390,7 +413,10 @@ func (s *TenantStore) runRestoreDrillQueries(ctx context.Context, task Task, g *
 		queryCtx, cancel := context.WithTimeout(ctx, timeout)
 		response, err := query.ExecuteContext(queryCtx, g, item.Request)
 		cancel()
-		result := TenantRestoreDrillQueryResult{Name: item.Name, DurationMS: time.Since(start).Milliseconds()}
+		result := TenantRestoreDrillQueryResult{Name: item.Name}
+		if !IsReplicatedContext(ctx) {
+			result.DurationMS = time.Since(start).Milliseconds()
+		}
 		if err != nil {
 			result.Status = "error"
 			result.Error = err.Error()
@@ -487,8 +513,8 @@ func (p *TenantRestoreProof) finish() {
 	p.Message = "restore drill proof passed"
 }
 
-func (r *TenantRestoreDrillReport) finish() {
-	r.CompletedAt = time.Now().UTC()
+func (r *TenantRestoreDrillReport) finish(at time.Time) {
+	r.CompletedAt = at
 	r.Recoverable = r.Proof.Recoverable
 	if r.DryRun {
 		r.Status = "dry_run"
@@ -503,7 +529,7 @@ func (r *TenantRestoreDrillReport) finish() {
 
 func stringSliceTaskParam(params map[string]any, key string) []string {
 	value, ok := params[key]
-	if !ok {
+	if !ok || value == nil {
 		return nil
 	}
 	switch typed := value.(type) {

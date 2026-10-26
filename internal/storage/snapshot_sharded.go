@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go.opentelemetry.io/otel/trace"
 	"sort"
 	"sync"
 	"time"
@@ -11,7 +12,6 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -191,15 +191,15 @@ func (s *TenantStore) putShardedSnapshot(ctx context.Context, tenantID string, s
 		Schema:        SnapshotSchemaSpec{Key: schemaKey, Format: snapshotSchemaFormatParquet, ContentHash: snapshotSchemaContentHash(schema)},
 		UpdatedAt:     updatedAt,
 	}
-	entityPages := buildEntityPagesFromEntities(snapshot.Entities, snapshot.Version)
-	edgeShards := buildEdgeShardsFromEdges(snapshot.Edges, snapshot.Version)
+	entityPages := buildEntityPagesFromEntities(snapshot.Entities, snapshot.Version, mutationTime(ctx))
+	edgeShards := buildEdgeShardsFromEdges(snapshot.Edges, snapshot.Version, mutationTime(ctx))
 	if len(entityPages) > 0 {
 		catalog.EntityPages = make([]SnapshotEntityPageSpec, len(entityPages))
 	}
 	if len(edgeShards) > 0 {
 		catalog.EdgeShards = make([]SnapshotEdgeShardSpec, len(edgeShards))
 	}
-	if err := runSnapshotParts(ctx, len(entityPages)+len(edgeShards), func(workCtx context.Context, index int) error {
+	if err := s.runFileWriteJobs(ctx, len(entityPages)+len(edgeShards), func(workCtx context.Context, index int) error {
 		if index < len(entityPages) {
 			page := entityPages[index]
 			page.TenantID = tenantID
@@ -322,74 +322,6 @@ func (s *TenantStore) CurrentShardedSnapshotCatalog(ctx context.Context, tenantI
 		return ShardedSnapshotCatalog{}, manifest, fmt.Errorf("snapshot catalog version %d is ahead of manifest version %d", catalog.Version, manifest.Version)
 	}
 	return catalog, manifest, nil
-}
-
-// SnapshotIndexCatalogAtVersion exposes an immutable compacted snapshot through
-// the persisted-index reader. It is safe only for an exact snapshot version.
-func (s *TenantStore) SnapshotIndexCatalogAtVersion(ctx context.Context, tenantID string, version int64) (indexCatalog IndexCatalog, err error) {
-	ctx, span := startStorageSpan(ctx, "graphdb.storage.snapshot.index_catalog",
-		tenantTraceAttr(tenantID),
-		attribute.Int64("graphdb.snapshot.version", version),
-	)
-	defer func() {
-		span.SetAttributes(
-			attribute.Bool("graphdb.snapshot.index_catalog_available", err == nil),
-			attribute.Int("graphdb.snapshot.entity_pages", len(indexCatalog.EntityPages)),
-			attribute.Int("graphdb.snapshot.edge_shards", len(indexCatalog.EdgeShards)),
-		)
-		spanErr := err
-		if errors.Is(err, ErrNotFound) {
-			spanErr = nil
-		}
-		endStorageSpan(span, spanErr)
-	}()
-	if err := ValidateTenantID(tenantID); err != nil {
-		return IndexCatalog{}, err
-	}
-	if version <= 0 {
-		return IndexCatalog{}, ErrNotFound
-	}
-	catalog, err := s.getShardedSnapshotCatalog(ctx, tenantID, s.snapshotCatalogKey(tenantID, version))
-	if err != nil {
-		return IndexCatalog{}, err
-	}
-	if catalog.Version != version {
-		return IndexCatalog{}, ErrNotFound
-	}
-	indexCatalog = IndexCatalog{
-		LayoutVersion: catalog.LayoutVersion,
-		TenantID:      tenantID,
-		Version:       version,
-		UpdatedAt:     catalog.UpdatedAt,
-	}
-	for _, page := range catalog.EntityPages {
-		indexCatalog.EntityPages = append(indexCatalog.EntityPages, EntityPageSpec{
-			Shard:       page.Shard,
-			Format:      IndexFormatParquet,
-			Codec:       parquetEntityPageCodec,
-			Objects:     []IndexObject{{Role: "page", Key: page.Key, Format: IndexFormatParquet, Codec: parquetEntityPageCodec, RowCount: page.EntityCount, ContentHash: page.ContentHash, SchemaHash: parquetEntityPageSchemaHash()}},
-			RowCount:    page.EntityCount,
-			EntityCount: page.EntityCount,
-			ContentHash: page.ContentHash,
-			SchemaHash:  parquetEntityPageSchemaHash(),
-			UpdatedAt:   catalog.UpdatedAt,
-		})
-	}
-	for _, shard := range catalog.EdgeShards {
-		indexCatalog.EdgeShards = append(indexCatalog.EdgeShards, EdgeShard{
-			RelationType: shard.RelationType,
-			Shard:        shard.Shard,
-			Format:       IndexFormatParquet,
-			Codec:        parquetEdgeShardCodec,
-			Objects:      []IndexObject{{Role: "shard", Key: shard.Key, Format: IndexFormatParquet, Codec: parquetEdgeShardCodec, RowCount: shard.EdgeCount, ContentHash: shard.ContentHash, SchemaHash: parquetEdgeShardSchemaHash()}},
-			RowCount:     shard.EdgeCount,
-			EdgeCount:    shard.EdgeCount,
-			ContentHash:  shard.ContentHash,
-			SchemaHash:   parquetEdgeShardSchemaHash(),
-			UpdatedAt:    catalog.UpdatedAt,
-		})
-	}
-	return indexCatalog, nil
 }
 
 func (s *TenantStore) loadSnapshotFromCatalog(ctx context.Context, tenantID string, catalog ShardedSnapshotCatalog) (snapshot graph.Snapshot, stats snapshotCatalogLoadStats, err error) {
@@ -602,18 +534,19 @@ func (s *TenantStore) readSnapshotEntityPage(ctx context.Context, tenantID strin
 		}
 	}
 	started := time.Now()
-	data, meta, err := s.Objects.GetWithMeta(ctx, spec.Key)
+	reader, err := openFileReader(ctx, s.Objects, spec.Key)
 	stats.objectLoadDuration = time.Since(started)
 	if err != nil {
 		return EntityPageData{}, stats, err
 	}
+	defer reader.Close()
 	started = time.Now()
 	decodeStats := &parquetDecodeTraceStats{}
-	page, err := decodeParquetEntityPage(withParquetDecodeTraceStats(ctx, decodeStats), data, tenantID, spec.Shard, version)
+	page, err := decodeParquetEntityPageReader(withParquetDecodeTraceStats(ctx, decodeStats), reader, tenantID, spec.Shard, version)
 	stats.decodeDuration = time.Since(started)
 	_, stats.decodeWait = decodeStats.snapshot()
 	if err == nil && shardedEntityPageReadable(page, tenantID, version, spec) {
-		s.putCachedEntityPage(tenantID, version, spec.Key, spec.ContentHash, schemaHash, page, meta.ETag)
+		s.putCachedEntityPage(tenantID, version, spec.Key, spec.ContentHash, schemaHash, page, "")
 	}
 	return page, stats, err
 }
@@ -654,14 +587,15 @@ func (s *TenantStore) readSnapshotEdgeShard(ctx context.Context, tenantID string
 		}
 	}
 	started := time.Now()
-	data, err := s.Objects.Get(ctx, spec.Key)
+	reader, err := openFileReader(ctx, s.Objects, spec.Key)
 	stats.objectLoadDuration = time.Since(started)
 	if err != nil {
 		return EdgeShardData{}, stats, err
 	}
+	defer reader.Close()
 	started = time.Now()
 	decodeStats := &parquetDecodeTraceStats{}
-	shard, err := decodeParquetEdgeShard(withParquetDecodeTraceStats(ctx, decodeStats), data, tenantID, spec.RelationType, spec.Shard, version)
+	shard, err := decodeParquetEdgeShardReader(withParquetDecodeTraceStats(ctx, decodeStats), reader, tenantID, spec.RelationType, spec.Shard, version)
 	stats.decodeDuration = time.Since(started)
 	_, stats.decodeWait = decodeStats.snapshot()
 	if err == nil && spec.ContentHash != "" && shardedEdgeShardReadable(shard, tenantID, version, spec) {
@@ -740,4 +674,72 @@ func shardedEdgeShardReadable(shard EdgeShardData, tenantID string, version int6
 		shard.Version == version &&
 		spec.ContentHash != "" &&
 		edgeShardContentHash(shard) == spec.ContentHash
+}
+
+// SnapshotIndexCatalogAtVersion exposes an immutable compacted snapshot through
+// the persisted-index reader. It is safe only for an exact snapshot version.
+func (s *TenantStore) SnapshotIndexCatalogAtVersion(ctx context.Context, tenantID string, version int64) (indexCatalog IndexCatalog, err error) {
+	ctx, span := startStorageSpan(ctx, "graphdb.storage.snapshot.index_catalog",
+		tenantTraceAttr(tenantID),
+		attribute.Int64("graphdb.snapshot.version", version),
+	)
+	defer func() {
+		span.SetAttributes(
+			attribute.Bool("graphdb.snapshot.index_catalog_available", err == nil),
+			attribute.Int("graphdb.snapshot.entity_pages", len(indexCatalog.EntityPages)),
+			attribute.Int("graphdb.snapshot.edge_shards", len(indexCatalog.EdgeShards)),
+		)
+		spanErr := err
+		if errors.Is(err, ErrNotFound) {
+			spanErr = nil
+		}
+		endStorageSpan(span, spanErr)
+	}()
+	if err := ValidateTenantID(tenantID); err != nil {
+		return IndexCatalog{}, err
+	}
+	if version <= 0 {
+		return IndexCatalog{}, ErrNotFound
+	}
+	catalog, err := s.getShardedSnapshotCatalog(ctx, tenantID, s.snapshotCatalogKey(tenantID, version))
+	if err != nil {
+		return IndexCatalog{}, err
+	}
+	if catalog.Version != version {
+		return IndexCatalog{}, ErrNotFound
+	}
+	indexCatalog = IndexCatalog{
+		LayoutVersion: catalog.LayoutVersion,
+		TenantID:      tenantID,
+		Version:       version,
+		UpdatedAt:     catalog.UpdatedAt,
+	}
+	for _, page := range catalog.EntityPages {
+		indexCatalog.EntityPages = append(indexCatalog.EntityPages, EntityPageSpec{
+			Shard:       page.Shard,
+			Format:      IndexFormatParquet,
+			Codec:       parquetEntityPageCodec,
+			Objects:     []IndexObject{{Role: "page", Key: page.Key, Format: IndexFormatParquet, Codec: parquetEntityPageCodec, RowCount: page.EntityCount, ContentHash: page.ContentHash, SchemaHash: parquetEntityPageSchemaHash()}},
+			RowCount:    page.EntityCount,
+			EntityCount: page.EntityCount,
+			ContentHash: page.ContentHash,
+			SchemaHash:  parquetEntityPageSchemaHash(),
+			UpdatedAt:   catalog.UpdatedAt,
+		})
+	}
+	for _, shard := range catalog.EdgeShards {
+		indexCatalog.EdgeShards = append(indexCatalog.EdgeShards, EdgeShard{
+			RelationType: shard.RelationType,
+			Shard:        shard.Shard,
+			Format:       IndexFormatParquet,
+			Codec:        parquetEdgeShardCodec,
+			Objects:      []IndexObject{{Role: "shard", Key: shard.Key, Format: IndexFormatParquet, Codec: parquetEdgeShardCodec, RowCount: shard.EdgeCount, ContentHash: shard.ContentHash, SchemaHash: parquetEdgeShardSchemaHash()}},
+			RowCount:     shard.EdgeCount,
+			EdgeCount:    shard.EdgeCount,
+			ContentHash:  shard.ContentHash,
+			SchemaHash:   parquetEdgeShardSchemaHash(),
+			UpdatedAt:    catalog.UpdatedAt,
+		})
+	}
+	return indexCatalog, nil
 }

@@ -26,7 +26,7 @@ auto_tag() {
 
   newTag=${newTag//[\.\/]/_}
   git tag "$newTag"
-  git push && git push --tag
+  git push && git push origin "refs/tags/$newTag:refs/tags/$newTag"
 
   echo "$newTag"
 }

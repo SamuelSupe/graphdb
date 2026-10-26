@@ -77,7 +77,7 @@ func marshalParquetDirectCommitRecord(ctx context.Context, record DirectCommitRe
 }
 
 func decodeParquetDirectCommitRecord(ctx context.Context, data []byte) (DirectCommitRecord, error) {
-	table, release, err := readParquetTable(ctx, data)
+	table, release, err := readParquetControlTable(ctx, data)
 	if err != nil {
 		return DirectCommitRecord{}, err
 	}
@@ -143,6 +143,15 @@ func decodeParquetDirectCommitRecord(ctx context.Context, data []byte) (DirectCo
 		return DirectCommitRecord{}, err
 	}
 	if expectedHash == "" || expectedHash != hash {
+		// Older pending records hashed an empty result tenant, while the decoder
+		// derives it from the Parquet header. Validate that exact legacy payload.
+		if record.Status == directCommitStatusPending && record.Result.Version == 0 {
+			legacy := record
+			legacy.Result.TenantID = ""
+			if legacyHash, err := directCommitRecordContentHash(legacy); err == nil && expectedHash == legacyHash {
+				return record, nil
+			}
+		}
 		return DirectCommitRecord{}, fmt.Errorf("direct commit record content hash mismatch")
 	}
 	return record, nil
@@ -159,7 +168,7 @@ func applyDirectCommitRow(record *DirectCommitRecord, build *commitBuild, row pa
 		record.Result.ReadAfterCommitID = row.TargetID
 		record.Result.SnapshotKey = row.From
 		record.Result.SnapshotCatalogKey = row.To
-		record.Result.DataMD5 = row.ExternalID
+		record.Result.DataHash = row.ExternalID
 		record.Result.LayoutVersion = row.SourcePriority
 		record.Result.ReadableVersion = row.VersionValue
 		record.Result.SnapshotVersion = row.FieldSource.Version
@@ -255,7 +264,7 @@ func directCommitRecordRows(record DirectCommitRecord) ([]parquetCommitRow, erro
 		TargetID:       record.Result.ReadAfterCommitID,
 		From:           record.Result.SnapshotKey,
 		To:             record.Result.SnapshotCatalogKey,
-		ExternalID:     record.Result.DataMD5,
+		ExternalID:     record.Result.DataHash,
 		SourcePriority: record.Result.LayoutVersion,
 		Required:       record.Request.ExpectedVersion != nil,
 		Indexed:        record.Result.Skipped,
@@ -373,6 +382,10 @@ func normalizeDirectCommitRecordForParquet(record DirectCommitRecord) (DirectCom
 }
 
 func directCommitRecordPayloadJSON(record DirectCommitRecord) ([]byte, error) {
+	record.StartedAt = record.StartedAt.UTC()
+	record.FinishedAt = record.FinishedAt.UTC()
+	record.Result.UpdatedAt = record.Result.UpdatedAt.UTC()
+	record.Request.Mutations = mutationTimesUTC(record.Request.Mutations)
 	record.Request.IdempotencyKey = strings.TrimSpace(record.Request.IdempotencyKey)
 	return json.Marshal(record)
 }

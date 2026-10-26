@@ -37,7 +37,7 @@ func TestImpactQueryUsesRelationSemanticsInsteadOfOutEdgeIndex(t *testing.T) {
 		t.Fatalf("seed graph: %v", err)
 	}
 	lookup := &adjacencyLookup{
-		entities: map[string]graph.Entity{},
+		entities: graph.NewShardedMap[graph.Entity](),
 		edges:    map[string][]graph.Edge{},
 	}
 

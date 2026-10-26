@@ -11,8 +11,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
-	"github.com/apache/arrow-go/v18/parquet"
-	"github.com/apache/arrow-go/v18/parquet/compress"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 )
 
@@ -64,7 +62,7 @@ func marshalParquetIngestRecord(ctx context.Context, record IngestBatchRecord) (
 	if rowGroupSize < 1 {
 		rowGroupSize = 1
 	}
-	writerProps := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy))
+	writerProps := parquetDataWriterProperties(schema)
 	arrowProps := pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema(), pqarrow.WithAllocator(memory.DefaultAllocator))
 	if err := pqarrow.WriteTable(table, &buf, rowGroupSize, writerProps, arrowProps); err != nil {
 		return nil, err
@@ -440,6 +438,9 @@ func normalizeIngestRecordForParquet(record IngestBatchRecord) (IngestBatchRecor
 }
 
 func ingestRecordPayloadJSON(record IngestBatchRecord) ([]byte, error) {
+	record.StartedAt = record.StartedAt.UTC()
+	record.FinishedAt = record.FinishedAt.UTC()
+	record.Request = ingestRequestTimesUTC(record.Request)
 	if record.Request.Items == nil {
 		record.Request.Items = []IngestItem{}
 	}

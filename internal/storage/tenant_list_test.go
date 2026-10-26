@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"sync"
@@ -97,75 +98,6 @@ func TestTenantRegistryUpdateRetriesCASConflict(t *testing.T) {
 	tenants, err := store.ListManagedTenants(ctx)
 	if err != nil {
 		t.Fatalf("ListManagedTenants: %v", err)
-	}
-	if want := []string{"tenant-a"}; !reflect.DeepEqual(tenants, want) {
-		t.Fatalf("tenants = %#v, want %#v", tenants, want)
-	}
-}
-
-func TestCoordinatedTenantRegistrySkipsSameGenerationReload(t *testing.T) {
-	ctx := context.Background()
-	objects := &tenantRegistryReadStore{ObjectStore: NewMemoryStore()}
-	coordinator := &tenantRegistryHeadCoordinator{
-		head: CoordinationHead{
-			TenantID:   "tenant-a",
-			Generation: 1,
-			Status:     TenantStatusActive,
-		},
-	}
-	store := NewTenantStore(objects, "test")
-	store.SetCoordinator(coordinator)
-
-	if err := store.addTenantToRegistry(ctx, "tenant-a"); err != nil {
-		t.Fatalf("first addTenantToRegistry: %v", err)
-	}
-	if err := store.addTenantToRegistry(ctx, "tenant-a"); err != nil {
-		t.Fatalf("second addTenantToRegistry: %v", err)
-	}
-	if reads := objects.registryReads(); reads != 1 {
-		t.Fatalf("tenant registry reads = %d, want one for a stable generation", reads)
-	}
-}
-
-func TestCoordinatedTenantRegistryReloadsAfterGenerationChange(t *testing.T) {
-	ctx := context.Background()
-	objects := &tenantRegistryReadStore{ObjectStore: NewMemoryStore()}
-	coordinator := &tenantRegistryHeadCoordinator{
-		head: CoordinationHead{
-			TenantID:   "tenant-a",
-			Generation: 1,
-			Status:     TenantStatusActive,
-		},
-	}
-	store := NewTenantStore(objects, "test")
-	store.SetCoordinator(coordinator)
-	if err := store.addTenantToRegistry(ctx, "tenant-a"); err != nil {
-		t.Fatalf("add generation 1 tenant: %v", err)
-	}
-
-	peer := NewTenantStore(objects, "test")
-	if err := peer.updateTenantRegistry(ctx, func(seen map[string]struct{}) bool {
-		delete(seen, "tenant-a")
-		return true
-	}); err != nil {
-		t.Fatalf("remove tenant through peer: %v", err)
-	}
-	readsBeforeRecreate := objects.registryReads()
-	coordinator.setGeneration(2)
-
-	if err := store.addTenantToRegistry(ctx, "tenant-a"); err != nil {
-		t.Fatalf("add generation 2 tenant: %v", err)
-	}
-	if reads := objects.registryReads(); reads != readsBeforeRecreate+1 {
-		t.Fatalf(
-			"tenant registry reads after generation change = %d, want %d",
-			reads,
-			readsBeforeRecreate+1,
-		)
-	}
-	tenants, ok, err := store.getTenantRegistry(ctx)
-	if err != nil || !ok {
-		t.Fatalf("get tenant registry: tenants=%v ok=%v err=%v", tenants, ok, err)
 	}
 	if want := []string{"tenant-a"}; !reflect.DeepEqual(tenants, want) {
 		t.Fatalf("tenants = %#v, want %#v", tenants, want)
@@ -279,31 +211,71 @@ func (s *tenantRegistryReadStore) registryReads() int {
 	return s.reads
 }
 
-type tenantRegistryHeadCoordinator struct {
-	WriteCoordinator
-	mu   sync.Mutex
-	head CoordinationHead
+func TestTenantInfoPagesBoundDetailReadsAndResumeAfterDeletion(t *testing.T) {
+	ctx := context.Background()
+	base := NewMemoryStore()
+	store := NewTenantStore(base, "test")
+	ids := make([]string, 10000)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("tenant-%05d", i)
+	}
+	if err := store.putTenantRegistryWithMeta(ctx, tenantRegistry{TenantIDs: ids}, ObjectMeta{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range append(append([]string{}, ids[:50]...), ids[9990:]...) {
+		data, err := marshalParquetManifest(ctx, Manifest{TenantID: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := base.Put(ctx, store.manifestKey(id), data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	objects := &tenantPageReadStore{ObjectStore: noListTenantObjectStore{ObjectStore: base}}
+	store.Objects = objects
+	page, err := store.ListTenantInfoPage(ctx, TenantListOptions{Limit: 25})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Tenants) != 25 || page.Total != 10000 || page.NextCursor != "tenant-00024" || objects.detailReads != 50 {
+		t.Fatalf("page=%+v detail reads=%d", page, objects.detailReads)
+	}
+	// Removing earlier IDs must not shift the next page past unseen records.
+	_, meta, err := base.GetWithMeta(ctx, store.tenantRegistryKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.putTenantRegistryWithMeta(ctx, tenantRegistry{TenantIDs: ids[25:]}, meta); err != nil {
+		t.Fatal(err)
+	}
+	page, err = store.ListTenantInfoPage(ctx, TenantListOptions{Limit: 25, Cursor: page.NextCursor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Tenants[0].TenantID != "tenant-00025" || page.Total != 9975 {
+		t.Fatalf("resumed page=%+v", page)
+	}
+	page, err = store.ListTenantInfoPage(ctx, TenantListOptions{Limit: 25, Query: "TENANT-0999"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Tenants) != 10 || page.Total != 10 || page.NextCursor != "" || page.Tenants[9].TenantID != "tenant-09999" {
+		t.Fatalf("filtered page=%+v", page)
+	}
+	page, err = store.ListTenantInfoPage(ctx, TenantListOptions{Limit: 25, Query: "absent"})
+	if err != nil || page.Tenants == nil || len(page.Tenants) != 0 || page.Total != 0 {
+		t.Fatalf("empty page=%+v err=%v", page, err)
+	}
 }
 
-func (c *tenantRegistryHeadCoordinator) Backend() string {
-	return CoordinationPostgres
+type tenantPageReadStore struct {
+	ObjectStore
+	detailReads int
 }
 
-func (c *tenantRegistryHeadCoordinator) Namespace() string {
-	return "test"
-}
-
-func (c *tenantRegistryHeadCoordinator) Head(
-	context.Context,
-	string,
-) (CoordinationHead, bool, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.head, true, nil
-}
-
-func (c *tenantRegistryHeadCoordinator) setGeneration(generation int64) {
-	c.mu.Lock()
-	c.head.Generation = generation
-	c.mu.Unlock()
+func (s *tenantPageReadStore) GetWithMeta(ctx context.Context, key string) ([]byte, ObjectMeta, error) {
+	if strings.HasSuffix(key, "/metadata.parquet") || strings.HasSuffix(key, "/manifest.parquet") {
+		s.detailReads++
+	}
+	return s.ObjectStore.GetWithMeta(ctx, key)
 }

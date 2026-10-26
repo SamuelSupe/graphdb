@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
@@ -21,59 +22,77 @@ type incrementalSecondaryIndexWrite struct {
 	Index SecondaryIndex
 }
 
-func buildIndexArtifactsWithDefinitions(g *graph.Graph, version int64, definitions []IndexDefinition) (indexBuildArtifacts, error) {
-	indexes, err := buildSecondaryIndexesWithDefinitions(g, version, definitions)
+func buildIndexArtifactsWithDefinitions(g *graph.Graph, version int64, definitions []IndexDefinition, at ...time.Time) (indexBuildArtifacts, error) {
+	return buildIndexArtifacts(context.Background(), g, version, definitions, nil, at...)
+}
+
+func buildIndexArtifacts(ctx context.Context, g *graph.Graph, version int64, definitions []IndexDefinition, emit func(SecondaryIndex) error, at ...time.Time) (indexBuildArtifacts, error) {
+	return buildTenantIndexArtifacts(ctx, "", g, version, definitions, emit, at...)
+}
+
+func buildTenantIndexArtifacts(ctx context.Context, tenantID string, g *graph.Graph, version int64, definitions []IndexDefinition, emit func(SecondaryIndex) error, at ...time.Time) (indexBuildArtifacts, error) {
+	return buildTenantIndexArtifactsMode(ctx, tenantID, g, version, definitions, true, emit, at...)
+}
+
+func buildTenantIndexArtifactsMode(ctx context.Context, tenantID string, g *graph.Graph, version int64, definitions []IndexDefinition, ranges bool, emit func(SecondaryIndex) error, at ...time.Time) (indexBuildArtifacts, error) {
+	indexes, err := secondaryIndexDefinitions(g, version, definitions, at...)
 	if err != nil {
 		return indexBuildArtifacts{}, err
 	}
+
+	now := artifactTime(at)
+	catalog := IndexCatalog{LayoutVersion: CurrentObjectLayoutVersion, Version: version, UpdatedAt: now}
 	for i := range indexes {
-		prepareSecondaryIndexArtifact(&indexes[i])
+		index := &indexes[i]
+		if err := addEntitiesToIndexContext(ctx, g, index); err != nil {
+			return indexBuildArtifacts{}, err
+		}
+		prepareSecondaryIndexArtifact(index)
+		summary := secondaryIndexSummary(*index, 16)
+		catalog.Indexes = append(catalog.Indexes, IndexSpec{
+			Name:           index.Kind + "." + index.Field,
+			Kind:           index.Kind,
+			Field:          index.Field,
+			Type:           secondaryIndexType(*index),
+			Status:         "ready",
+			Objects:        secondaryIndexObjects(*index),
+			EntryCount:     summary.EntryCount,
+			DistinctValues: summary.DistinctValues,
+			TopValues:      summary.TopValues,
+			ContentHash:    secondaryIndexContentHash(*index),
+			UpdatedAt:      now,
+		})
+		if emit != nil {
+			if err := emit(*index); err != nil {
+				return indexBuildArtifacts{}, err
+			}
+			index.Values = nil
+			index.cachedObjectGroups = nil
+		}
 	}
-	edgeShards := buildEdgeShards(g, version)
-	entityPages := buildEntityPages(g, version)
+	if emit != nil {
+		indexes = nil
+	}
+	edgeShards := buildEdgeShards(g, version, at...)
+	entityPages := buildEntityPages(g, version, at...)
+	if ranges {
+		edgeShards, err = prepareBoundedEdgeShards(ctx, tenantID, edgeShards)
+		if err != nil {
+			return indexBuildArtifacts{}, err
+		}
+		entityPages, err = prepareBoundedEntityPages(ctx, tenantID, entityPages)
+		if err != nil {
+			return indexBuildArtifacts{}, err
+		}
+	}
 	for i := range edgeShards {
 		edgeShards[i].logicalContentHash = edgeShardContentHash(edgeShards[i])
 	}
 	for i := range entityPages {
 		entityPages[i].logicalContentHash = entityPageContentHash(entityPages[i])
 	}
-	now := time.Now().UTC()
-	catalog := IndexCatalog{LayoutVersion: CurrentObjectLayoutVersion, Version: version, UpdatedAt: now}
-	for _, index := range indexes {
-		summary := secondaryIndexSummary(index, 16)
-		catalog.Indexes = append(catalog.Indexes, IndexSpec{
-			Name:           index.Kind + "." + index.Field,
-			Kind:           index.Kind,
-			Field:          index.Field,
-			Type:           secondaryIndexType(index),
-			Status:         "ready",
-			Objects:        secondaryIndexObjects(index),
-			EntryCount:     summary.EntryCount,
-			DistinctValues: summary.DistinctValues,
-			TopValues:      summary.TopValues,
-			ContentHash:    secondaryIndexContentHash(index),
-			UpdatedAt:      now,
-		})
-	}
-	for _, shard := range edgeShards {
-		catalog.EdgeShards = append(catalog.EdgeShards, EdgeShard{
-			RelationType:    shard.RelationType,
-			ImpactDirection: relationImpactDirection(g, shard.RelationType),
-			Shard:           shard.Shard,
-			EdgeCount:       len(shard.Edges),
-			ContentHash:     edgeShardContentHash(shard),
-			UpdatedAt:       now,
-		})
-	}
-	for _, page := range entityPages {
-		catalog.EntityPages = append(catalog.EntityPages, EntityPageSpec{
-			Shard:          page.Shard,
-			EntityCount:    len(page.Entities),
-			ContentHash:    entityPageContentHash(page),
-			UpdatedAt:      now,
-			estimatedBytes: entityPagePackBytes(page),
-		})
-	}
+	catalog.EdgeShards = edgePageSpecs(edgeShards, g)
+	catalog.EntityPages = entityPageSpecs(entityPages)
 	sortIndexCatalog(&catalog)
 	return indexBuildArtifacts{
 		Catalog:     catalog,
@@ -108,4 +127,19 @@ func prepareSecondaryIndexArtifact(index *SecondaryIndex) {
 		}
 	}
 	index.cachedObjectGroups = groups
+}
+
+// Full rebuilds publish one field at a time. Only its postings remain live;
+// catalog publication still validates the captured manifest and definitions.
+func (s *TenantStore) buildAndWriteIndexArtifacts(ctx context.Context, tenantID string, g *graph.Graph, version int64, definitions []IndexDefinition) (indexBuildArtifacts, error) {
+	artifacts, err := buildTenantIndexArtifactsMode(s.rangeEncodeContext(ctx), tenantID, g, version, definitions, s.WriteIndexRangePages, func(index SecondaryIndex) error {
+		if err := objectContextErr(ctx); err != nil {
+			return err
+		}
+		return s.writeParquetSecondaryIndexes(ctx, tenantID, []SecondaryIndex{index})
+	}, mutationTime(ctx))
+	if err == nil {
+		err = s.buildAdjacencyRoots(ctx, tenantID, version, artifacts.Catalog.EdgeShards, artifacts.EdgeShards, false)
+	}
+	return artifacts, err
 }

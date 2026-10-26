@@ -13,7 +13,7 @@ func TestMaterializedKindPageUsesFullScanAdmissionCost(t *testing.T) {
 	g.Version = 1
 	for i := 0; i < 150; i++ {
 		id := fmt.Sprintf("host:%03d", i)
-		g.Entities[id] = graph.Entity{ID: id, Kind: "host"}
+		g.Entities.Set(id, graph.Entity{ID: id, Kind: "host"})
 	}
 	request := Request{
 		Op:        "match",
@@ -135,7 +135,7 @@ func TestMaterializedKindPagePreservesFilteredCursorOrder(t *testing.T) {
 		{ID: "host:b", Kind: "host", Fields: graph.Fields{"active": false}},
 		{ID: "host:a", Kind: "host", Fields: graph.Fields{"active": true}},
 	} {
-		g.Entities[entity.ID] = entity
+		g.Entities.Set(entity.ID, entity)
 	}
 	request := Request{
 		Op:        "match",
@@ -207,12 +207,13 @@ func TestMaterializedKindPageStopsAfterRequestedKindWindow(t *testing.T) {
 func TestMaterializedKindPageLegacyCursorPastEndIsEmpty(t *testing.T) {
 	g := graph.New()
 	g.Version = 1
-	g.Entities["host:a"] = graph.Entity{ID: "host:a", Kind: "host"}
+	g.Entities.Set("host:a", graph.Entity{ID: "host:a", Kind: "host"})
 	response, err := Execute(g, Request{
-		Op:        "match",
-		Kind:      "host",
-		Cursor:    "10",
-		CostLimit: 20,
+		Op:         "match",
+		Kind:       "host",
+		Cursor:     "10",
+		MinVersion: 1,
+		CostLimit:  20,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -230,4 +231,22 @@ func resultEntityIDs(results []Result) []string {
 		}
 	}
 	return ids
+}
+
+func TestLegacyKindPageBudgetExcludesUnrelatedKinds(t *testing.T) {
+	entities := []graph.Entity{{ID: "small:a", Kind: "small"}, {ID: "small:b", Kind: "small"}}
+	for i := range 1000 {
+		entities = append(entities, graph.Entity{ID: fmt.Sprintf("other:%d", i), Kind: "other"})
+	}
+	g, err := graph.FromSnapshot(graph.Snapshot{Version: 1, Entities: entities})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := Execute(g, Request{Op: "match", Kind: "small", Cursor: "0", MinVersion: 1, Limit: 10, CostLimit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Results) != 2 || response.NextCursor != "" || response.Stats.Scanned > 2 {
+		t.Fatalf("kind page consumed unrelated rows: %+v", response)
+	}
 }

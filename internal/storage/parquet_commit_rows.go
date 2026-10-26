@@ -13,8 +13,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
-	"github.com/apache/arrow-go/v18/parquet"
-	"github.com/apache/arrow-go/v18/parquet/compress"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 )
 
@@ -294,7 +292,7 @@ func marshalNormalizedParquetCommitItems(
 	if rowGroupSize < 1 {
 		rowGroupSize = 1
 	}
-	writerProps := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy))
+	writerProps := parquetDataWriterProperties(schema)
 	arrowProps := pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema(), pqarrow.WithAllocator(memory.DefaultAllocator))
 	if err := pqarrow.WriteTable(table, &buf, rowGroupSize, writerProps, arrowProps); err != nil {
 		return nil, err
@@ -327,6 +325,11 @@ func decodeParquetCommitItems(ctx context.Context, data []byte) ([]parquetCommit
 			return nil, err
 		}
 		for i := 0; i < int(batch.NumRows()); i++ {
+			for _, ordinal := range []int64{columns.parentOrdinal.Value(i), columns.childOrdinal.Value(i), columns.nestedOrdinal.Value(i)} {
+				if ordinal < 0 || ordinal >= table.NumRows() {
+					return nil, fmt.Errorf("invalid parquet commit ordinal %d for %d rows", ordinal, table.NumRows())
+				}
+			}
 			key := commitBuildKey(columns.segmentKey.Value(i), columns.commitID.Value(i), columns.version.Value(i))
 			build := builders[key]
 			if build == nil {
@@ -562,7 +565,6 @@ func relationTypeRows(ordinal int, relationType graph.RelationType) []parquetCom
 }
 
 func entityMutationRows(kind string, parent int, child int, entity graph.Entity) ([]parquetCommitRow, error) {
-	entity = graph.CopyEntity(entity)
 	components, err := entityPageRows(entity)
 	if err != nil {
 		return nil, err
@@ -597,7 +599,6 @@ func entityMutationRows(kind string, parent int, child int, entity graph.Entity)
 }
 
 func edgeMutationRows(kind string, parent int, edge graph.Edge) ([]parquetCommitRow, error) {
-	edge = graph.CopyEdge(edge)
 	components, err := edgeShardRows(edge)
 	if err != nil {
 		return nil, err

@@ -5,10 +5,11 @@ import (
 	"context"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 
+	"gitlab.jiagouyun.com/guance/graphdb/internal/backupstore"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"golang.org/x/sync/errgroup"
 )
 
 type Manifest struct {
@@ -24,7 +25,7 @@ type Manifest struct {
 	UpdatedAt          time.Time          `json:"updated_at"`
 	WriterFence        string             `json:"-"`
 	WriterFenceEpoch   int64              `json:"-"`
-	DataMD5            string             `json:"-"`
+	DataHash           string             `json:"-"`
 }
 
 type CommitSegmentRef struct {
@@ -42,7 +43,7 @@ type CommitResult struct {
 	ReadAfterCommitID string                         `json:"read_after_commit_id,omitempty"`
 	Skipped           bool                           `json:"skipped,omitempty"`
 	IdempotentReplay  bool                           `json:"idempotent_replay,omitempty"`
-	DataMD5           string                         `json:"data_md5,omitempty"`
+	DataHash          string                         `json:"data_hash,omitempty"`
 	Suppressed        []graph.FieldConflict          `json:"suppressed,omitempty"`
 	CanonicalEntities []graph.EntityCanonicalization `json:"canonical_entities,omitempty"`
 	CanonicalEdges    []graph.EdgeCanonicalization   `json:"canonical_edges,omitempty"`
@@ -54,15 +55,12 @@ type snapshotRecord struct {
 	LayoutVersion int    `json:"layout_version,omitempty"`
 	TenantID      string `json:"tenant_id,omitempty"`
 	graph.Snapshot
+	normalized bool
 }
 
 type CommitOptions struct {
 	ExpectedVersion *int64
 	IdempotencyKey  string
-	// IdempotencyMutations overrides only the request payload used to identify
-	// an idempotent direct commit. The applied mutations are still provided to
-	// CommitWithReport separately.
-	IdempotencyMutations *graph.Mutations
 	// WriteBackpressureChecked avoids repeating the full admission scan when
 	// the HTTP layer already completed it for this request.
 	WriteBackpressureChecked bool
@@ -74,102 +72,113 @@ type CommitOptions struct {
 }
 
 type TenantStore struct {
-	maintenanceHints           maintenanceHintQueue
-	snapshotLoads              snapshotLoadGroup
-	Objects                    ObjectStore
-	Coordinator                WriteCoordinator
-	RequireCoordinationMarker  bool
-	Prefix                     string
-	coordinationMarkerVerified atomic.Bool
-	coordinatorStatusMu        sync.RWMutex
-	coordinatorStatusCache     CoordinatorStatus
-	coordinatorStatusActive    *coordinatorStatusCall
-	objectProbeMu              sync.Mutex
-	objectProbeActive          *objectStoreProbeCall
-	lockMu                     sync.Mutex
-	tenantLocks                map[string]*tenantLock
-	tenantCreates              map[string]chan struct{}
-	tenantRegistryMu           sync.Mutex
-	writeCache                 map[string]loadedGraph
-	writeCacheEvictions        uint64
-	writeCacheOversized        uint64
-	writeCacheOrder            []string
-	writeCacheBytes            int64
-	writerLeaseCache           map[string]cachedWriterLease
-	registeredTenantCache      map[string]registeredTenantCacheEntry
-	collectorStatusCache       map[string]cachedCollectorStatus
-	readerHeartbeatCache       map[string]cachedReaderHeartbeat
-	objectKeyCache             map[string]struct{}
-	tenantMetadataCache        map[string]cachedTenantMetadata
-	purgeTombstoneCache        map[string]cachedTenantPurgeTombstone
-	sourcePolicyCache          map[string]cachedSourcePolicy
-	tenantConfigCache          map[string]cachedTenantConfig
-	indexCatalogCache          map[string]cachedIndexCatalog
-	indexCatalogLoads          map[string]*indexCatalogLoad
-	indexUpdateMu              sync.Mutex
-	indexUpdateTails           map[string]chan struct{}
-	reverseIndexCatalogCache   map[string]cachedReverseIndexCatalog
-	reverseIndexCatalogLoads   map[string]*reverseIndexCatalogLoad
-	compiledScanCatalogCache   map[string]*compiledScanCatalog
-	ciTypeCatalogCache         map[string]cachedCITypeCatalog
-	ciTypeCatalogOrder         *list.List
-	ciTypeCatalogLRU           map[string]*list.Element
-	ciTypeCatalogLoading       map[string]chan struct{}
-	relationTypeCatalogCache   map[string]cachedRelationTypeCatalog
-	relationTypeCatalogOrder   *list.List
-	relationTypeCatalogLRU     map[string]*list.Element
-	relationTypeCatalogLoading map[string]chan struct{}
-	indexCache                 *indexObjectCache
-	entityPageCache            *entityPageCache
-	entityPageDecodes          entityPageDecodeGroup
-	edgeLookupCache            *edgeLookupCache
-	taskMu                     sync.Mutex
-	indexTasks                 map[string]IndexTask
-	taskCancels                map[string]context.CancelFunc
-	taskActive                 map[string]Task
-	taskWorkers                sync.WaitGroup
-	taskClosing                bool
-	taskShutdownOnce           sync.Once
-	taskShutdownDone           chan struct{}
-	taskQueueSlots             chan struct{}
-	taskExecutionSlots         chan struct{}
-	taskTenantSlots            []chan struct{}
-	indexTaskStartSlots        []chan struct{}
-	InstanceID                 string
-	ReaderID                   string
-	LeaseTTL                   time.Duration
-	LifecycleCacheTTL          time.Duration
-	TaskMarkerTTL              time.Duration
-	TaskPersistenceTimeout     time.Duration
-	TaskLogger                 TaskLogger
-	MaxRetries                 int
-	CoordinatorRetryLimit      int
-	CoordinatorPendingTTL      time.Duration
-	CoordinatorCleanup         CoordinatorCleanupConfig
-	MaxWriteCacheTenants       int
-	MaxWriteCacheBytes         int64
-	MaxCITypeCatalogTenants    int
-	CITypeCatalogTTL           time.Duration
-	MaxRelationCatalogTenants  int
-	SnapshotLoadConcurrency    int
-	SegmentLoadConcurrency     int
-	EntityPagePackMaxBytes     int64
-	IndexPrefetchTimeout       time.Duration
+	snapshotLoads           snapshotLoadGroup
+	writeCacheEvictions     uint64
+	writeCacheOversized     uint64
+	maintenanceHints        maintenanceHintQueue
+	tenantCreates           map[string]chan struct{}
+	entityPageDecodes       entityPageDecodeGroup
+	TaskLogger              TaskLogger
+	SnapshotLoadConcurrency int
+	SegmentLoadConcurrency  int
+	MaxCITypeCatalogTenants int
+	CITypeCatalogTTL        time.Duration
+	ciTypeCatalogCache      map[string]cachedCITypeCatalog
+	ciTypeCatalogOrder      *list.List
+	ciTypeCatalogLRU        map[string]*list.Element
+	ciTypeCatalogLoading    map[string]chan struct{}
+	ReplicationMode         bool
+	queryMu                 sync.Mutex
+	queryUnavailable        map[string]queryIndexFailure
+	Objects                 ObjectStore
+	files                   *FileStore
+	viewsMu                 sync.RWMutex
+	readViews               []*ReaderCache
+	viewGenerations         sync.Map
+	unsubscribe             func()
+	Backups                 *backupstore.Repository
+
+	Prefix string
+
+	objectProbeMu            sync.Mutex
+	objectProbeActive        *objectStoreProbeCall
+	lockMu                   sync.Mutex
+	tenantLocks              map[string]*tenantLock
+	tenantRegistryMu         sync.Mutex
+	writeCache               map[string]loadedGraph
+	writeCacheOrder          []string
+	writeCacheBytes          int64
+	writerLeaseCache         map[string]cachedWriterLease
+	registeredTenantCache    map[string]struct{}
+	collectorStatusCache     map[string]cachedCollectorStatus
+	readerHeartbeatCache     map[string]cachedReaderHeartbeat
+	objectKeyCache           map[string]struct{}
+	tenantMetadataCache      map[string]cachedTenantMetadata
+	purgeTombstoneCache      map[string]cachedTenantPurgeTombstone
+	sourcePolicyCache        map[string]cachedSourcePolicy
+	tenantConfigCache        map[string]cachedTenantConfig
+	indexCatalogCache        map[string]cachedIndexCatalog
+	indexCatalogLoads        map[string]*indexCatalogLoad
+	indexUpdateMu            sync.Mutex
+	indexUpdateTails         map[string]chan struct{}
+	localIndexMaintenance    map[string]int
+	localMaintenanceWait     map[string]*localMaintenanceCompletion
+	indexUnreservedTails     map[string]chan struct{}
+	pendingIngestIndexes     map[string]*commitIndexUpdate
+	maintenance              *maintenanceResources
+	activeIngestIndexUpdates int
+	reverseIndexCatalogCache map[string]cachedReverseIndexCatalog
+	reverseIndexCatalogLoads map[string]*reverseIndexCatalogLoad
+	compiledScanCatalogCache map[string]*compiledScanCatalog
+	indexCache               *indexObjectCache
+	entityPageCache          *entityPageCache
+	edgeLookupCache          *edgeLookupCache
+	adjacencyCache           *decodedLookupCache[adjacencyNode]
+	fieldLookupCache         *decodedLookupCache[map[string][]string]
+	taskMu                   sync.Mutex
+	queuedTaskCatalogs       map[string]*queuedTaskCatalog
+	taskCancels              map[string]context.CancelFunc
+	taskActive               map[string]Task
+	taskWorkers              sync.WaitGroup
+	backgroundCtx            context.Context
+	stopBackground           context.CancelFunc
+	taskClosing              bool
+	taskShutdownOnce         sync.Once
+	taskShutdownDone         chan struct{}
+	taskQueueSlots           chan struct{}
+	taskExecutionSlots       chan struct{}
+	taskBackupSlots          chan struct{}
+	taskResidentSlots        chan struct{}
+	taskTenantSlots          []chan struct{}
+	InstanceID               string
+	ReaderID                 string
+	LifecycleCacheTTL        time.Duration
+	TaskPersistenceTimeout   time.Duration
+	MaxRetries               int
+
+	MaxWriteCacheTenants   int
+	MaxMaintenanceBytes    int64
+	MaxWriteCacheBytes     int64
+	EntityPagePackMaxBytes int64
+	IndexPrefetchTimeout   time.Duration
+	// WriteIndexRangePages requires all readers upgraded; false writes the downgrade-compatible layout.
+	WriteIndexRangePages       bool
+	WriteIndexAdjacencyPages   bool
 	WriteEntityRecords         bool
 	UseEntityRecordsForRead    bool
 	MaterializeCollectorStatus bool
 	Backpressure               *WritePressure
 	backpressureObserver       BackpressureObserver
 	cacheObserver              ReaderCacheObserver
-	coordinatorObserver        CoordinatorObserver
-	ingestBarrier              func(context.Context, string) error
+
+	ingestBarrier func(context.Context, string) error
 }
 
 type loadedGraph struct {
 	Graph      *graph.Graph
 	Manifest   Manifest
 	Meta       ObjectMeta
-	DataMD5    string
+	DataHash   string
 	CommitTail commitTailCache
 	CacheBytes int64
 }
@@ -179,66 +188,69 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 	if err != nil {
 		instanceID = fmt.Sprintf("%d", time.Now().UnixNano())
 	}
-	return &TenantStore{
-		Objects:                    objects,
-		Prefix:                     cleanPrefix(prefix),
-		tenantLocks:                map[string]*tenantLock{},
-		writeCache:                 map[string]loadedGraph{},
-		writerLeaseCache:           map[string]cachedWriterLease{},
-		registeredTenantCache:      map[string]registeredTenantCacheEntry{},
-		collectorStatusCache:       map[string]cachedCollectorStatus{},
-		readerHeartbeatCache:       map[string]cachedReaderHeartbeat{},
-		objectKeyCache:             map[string]struct{}{},
-		tenantMetadataCache:        map[string]cachedTenantMetadata{},
-		purgeTombstoneCache:        map[string]cachedTenantPurgeTombstone{},
-		sourcePolicyCache:          map[string]cachedSourcePolicy{},
-		tenantConfigCache:          map[string]cachedTenantConfig{},
-		indexCatalogCache:          map[string]cachedIndexCatalog{},
-		indexCatalogLoads:          map[string]*indexCatalogLoad{},
-		indexUpdateTails:           map[string]chan struct{}{},
-		reverseIndexCatalogCache:   map[string]cachedReverseIndexCatalog{},
-		reverseIndexCatalogLoads:   map[string]*reverseIndexCatalogLoad{},
-		compiledScanCatalogCache:   map[string]*compiledScanCatalog{},
-		ciTypeCatalogCache:         map[string]cachedCITypeCatalog{},
-		ciTypeCatalogOrder:         list.New(),
-		ciTypeCatalogLRU:           map[string]*list.Element{},
-		ciTypeCatalogLoading:       map[string]chan struct{}{},
-		relationTypeCatalogCache:   map[string]cachedRelationTypeCatalog{},
-		relationTypeCatalogOrder:   list.New(),
-		relationTypeCatalogLRU:     map[string]*list.Element{},
-		relationTypeCatalogLoading: map[string]chan struct{}{},
-		indexCache:                 newIndexObjectCache(4096),
-		entityPageCache:            newEntityPageCache(2048),
-		edgeLookupCache:            newEdgeLookupCache(2048, defaultEdgeLookupCacheMaxBytes),
-		indexTasks:                 map[string]IndexTask{},
-		taskCancels:                map[string]context.CancelFunc{},
-		taskActive:                 map[string]Task{},
-		taskQueueSlots:             make(chan struct{}, defaultTaskQueueLimit),
-		taskExecutionSlots:         make(chan struct{}, defaultTaskExecutionLimit),
-		taskTenantSlots:            newTaskTenantSlots(defaultTaskTenantStripes),
-		indexTaskStartSlots:        newTaskTenantSlots(defaultTaskTenantStripes),
-		InstanceID:                 instanceID,
-		ReaderID:                   instanceID,
-		LeaseTTL:                   30 * time.Second,
-		LifecycleCacheTTL:          time.Second,
-		TaskMarkerTTL:              30 * time.Second,
-		TaskPersistenceTimeout:     10 * time.Second,
-		MaxRetries:                 3,
-		CoordinatorRetryLimit:      8,
-		CoordinatorPendingTTL:      coordinatorPendingReservationTTL,
-		CoordinatorCleanup:         DefaultCoordinatorCleanupConfig(),
+	backgroundCtx, stopBackground := context.WithCancel(context.Background())
+	store := &TenantStore{
+		ciTypeCatalogCache:      map[string]cachedCITypeCatalog{},
+		ciTypeCatalogOrder:      list.New(),
+		ciTypeCatalogLRU:        map[string]*list.Element{},
+		ciTypeCatalogLoading:    map[string]chan struct{}{},
+		MaxCITypeCatalogTenants: 4096,
+		CITypeCatalogTTL:        defaultCITypeCatalogTTL,
+		SnapshotLoadConcurrency: 8,
+		SegmentLoadConcurrency:  8,
+		backgroundCtx:           backgroundCtx, stopBackground: stopBackground,
+		Objects:                  objects,
+		files:                    exclusiveFileStore(objects),
+		Prefix:                   cleanPrefix(prefix),
+		tenantLocks:              map[string]*tenantLock{},
+		writeCache:               map[string]loadedGraph{},
+		writerLeaseCache:         map[string]cachedWriterLease{},
+		registeredTenantCache:    map[string]struct{}{},
+		collectorStatusCache:     map[string]cachedCollectorStatus{},
+		readerHeartbeatCache:     map[string]cachedReaderHeartbeat{},
+		objectKeyCache:           map[string]struct{}{},
+		tenantMetadataCache:      map[string]cachedTenantMetadata{},
+		purgeTombstoneCache:      map[string]cachedTenantPurgeTombstone{},
+		sourcePolicyCache:        map[string]cachedSourcePolicy{},
+		tenantConfigCache:        map[string]cachedTenantConfig{},
+		indexCatalogCache:        map[string]cachedIndexCatalog{},
+		indexCatalogLoads:        map[string]*indexCatalogLoad{},
+		indexUpdateTails:         map[string]chan struct{}{},
+		indexUnreservedTails:     map[string]chan struct{}{},
+		reverseIndexCatalogCache: map[string]cachedReverseIndexCatalog{},
+		reverseIndexCatalogLoads: map[string]*reverseIndexCatalogLoad{},
+		compiledScanCatalogCache: map[string]*compiledScanCatalog{},
+		indexCache:               newIndexObjectCache(4096),
+		entityPageCache:          newEntityPageCache(2048),
+		edgeLookupCache:          newEdgeLookupCache(2048, defaultEdgeLookupCacheMaxBytes),
+		adjacencyCache:           newDecodedLookupCache(256, 16<<20, adjacencyNodeBytes),
+		fieldLookupCache:         newDecodedLookupCache(2048, 64<<20, estimateFieldLookupBytes),
+		taskCancels:              map[string]context.CancelFunc{},
+		taskActive:               map[string]Task{},
+		taskQueueSlots:           make(chan struct{}, defaultTaskQueueLimit),
+		taskExecutionSlots:       make(chan struct{}, defaultTaskExecutionLimit),
+		taskBackupSlots:          make(chan struct{}, 2),
+		taskResidentSlots:        make(chan struct{}, defaultTaskExecutionLimit),
+		taskTenantSlots:          newTaskTenantSlots(defaultTaskTenantStripes),
+		InstanceID:               instanceID,
+		ReaderID:                 instanceID,
+		LifecycleCacheTTL:        time.Second,
+		TaskPersistenceTimeout:   10 * time.Second,
+		MaxRetries:               3,
+
 		MaxWriteCacheTenants:       128,
 		MaxWriteCacheBytes:         512 * 1024 * 1024,
-		MaxCITypeCatalogTenants:    4096,
-		CITypeCatalogTTL:           defaultCITypeCatalogTTL,
-		MaxRelationCatalogTenants:  4096,
-		SnapshotLoadConcurrency:    8,
-		SegmentLoadConcurrency:     8,
+		MaxMaintenanceBytes:        defaultMaintenanceBytes,
+		maintenance:                &maintenanceResources{builds: make(chan struct{}, 2), encodes: make(chan struct{}, indexWriteConcurrency)},
 		EntityPagePackMaxBytes:     defaultEntityPagePackMaxBytes,
 		IndexPrefetchTimeout:       defaultIndexObjectPrefetchTimeout,
 		WriteEntityRecords:         true,
 		MaterializeCollectorStatus: true,
 	}
+	if source, ok := unwrapTenantMigrationStore(objects).(interface{ OnChange(func(string)) func() }); ok {
+		store.unsubscribe = source.OnChange(store.localFileChanged)
+	}
+	return store
 }
 
 func (s *TenantStore) InitTenant(ctx context.Context, tenantID string) (Manifest, error) {
@@ -255,11 +267,11 @@ func (s *TenantStore) InitTenant(ctx context.Context, tenantID string) (Manifest
 		return Manifest{}, err
 	}
 	ctx = boundCtx
-	g, dataMD5, cacheBytes, err := newEmptyTenantGraph()
+	g, dataHash, cacheBytes, err := newEmptyTenantGraph()
 	if err != nil {
 		return Manifest{}, err
 	}
-	manifest := Manifest{LayoutVersion: CurrentObjectLayoutVersion, TenantID: tenantID, UpdatedAt: time.Now().UTC(), DataMD5: dataMD5}
+	manifest := Manifest{LayoutVersion: CurrentObjectLayoutVersion, TenantID: tenantID, UpdatedAt: mutationTime(ctx), DataHash: dataHash}
 	meta, err := s.putManifestMeta(ctx, tenantID, manifest, ObjectMeta{Key: s.manifestKey(tenantID)})
 	if err != nil {
 		return manifest, err
@@ -269,7 +281,7 @@ func (s *TenantStore) InitTenant(ctx context.Context, tenantID string) (Manifest
 	}
 	s.setWriteCache(tenantID, loadedGraph{
 		Graph: g, Manifest: manifest, Meta: meta,
-		DataMD5:    dataMD5,
+		DataHash:   dataHash,
 		CommitTail: emptyCommitTailCache(),
 		CacheBytes: cacheBytes,
 	})
@@ -281,8 +293,8 @@ func newEmptyTenantGraph() (*graph.Graph, string, int64, error) {
 	if _, err := g.ContentFingerprint(); err != nil {
 		return nil, "", 0, err
 	}
-	dataMD5, logicalBytes, err := g.ContentMD5WithLogicalSize()
-	return g, dataMD5, writeCacheBytesForGraph(g, logicalBytes), err
+	dataHash, logicalBytes, err := g.ContentHashWithLogicalSize()
+	return g, dataHash, writeCacheBytesForGraph(g, logicalBytes), err
 }
 
 func (s *TenantStore) Commit(ctx context.Context, tenantID string, mutations graph.Mutations, opts CommitOptions) (Manifest, error) {
@@ -291,41 +303,13 @@ func (s *TenantStore) Commit(ctx context.Context, tenantID string, mutations gra
 }
 
 func (s *TenantStore) Compact(ctx context.Context, tenantID string) (Manifest, error) {
-	return s.compact(ctx, tenantID, false)
-}
-
-// CompactPublished compacts the currently published graph without draining the
-// ingest WAL first. Requests that have only been accepted into the WAL remain
-// pending and will commit against the newly published snapshot.
-func (s *TenantStore) CompactPublished(ctx context.Context, tenantID string) (Manifest, error) {
-	return s.compact(ctx, tenantID, true)
-}
-
-// CompactForIngestRecovery compacts only the currently published graph. It
-// deliberately excludes active WAL requests, which remain pending and retry
-// against the compacted manifest.
-func (s *TenantStore) CompactForIngestRecovery(ctx context.Context, tenantID string) (Manifest, error) {
-	return s.CompactPublished(ctx, tenantID)
-}
-
-func (s *TenantStore) compact(ctx context.Context, tenantID string, _ bool) (Manifest, error) {
 	if err := ValidateTenantID(tenantID); err != nil {
 		return Manifest{}, err
 	}
-	// Compaction is the recovery path for commit-tail backpressure, so it must
-	// not wait for WAL items that may themselves require compaction to proceed.
-	// Both publication paths preserve commits newer than the snapshot; lifecycle
-	// operations retain their separate ingest drain and fencing semantics.
-	if s.coordinated() {
-		operationCtx, stop, err := s.startCoordinatorOperationLease(
-			ctx, tenantID, TaskTypeCompact,
-		)
-		if err != nil {
-			return Manifest{}, err
-		}
-		defer stop()
-		ctx = operationCtx
+	if err := s.CheckTaskDiskSpace(ctx, Task{TenantID: tenantID, Type: TaskTypeCompact}); err != nil {
+		return Manifest{}, err
 	}
+
 	boundCtx, err := s.acquireAndBindWriterFence(ctx, tenantID)
 	if err != nil {
 		return Manifest{}, err
@@ -341,26 +325,53 @@ func (s *TenantStore) compact(ctx context.Context, tenantID string, _ bool) (Man
 	g := loaded.Graph
 	manifest := loaded.Manifest
 	alreadyCompacted := manifestCommitTailLength(manifest) == 0 && manifest.Version == manifest.SnapshotVersion && manifest.SnapshotKey != "" && manifest.SnapshotCatalogKey != ""
-	dataMD5 := loaded.DataMD5
-	if !alreadyCompacted && dataMD5 == "" {
-		dataMD5, err = g.ContentMD5()
+	dataHash := loaded.DataHash
+	if !alreadyCompacted && dataHash == "" {
+		dataHash, err = g.ContentHash()
 		if err != nil {
 			return Manifest{}, err
 		}
 	}
+	finishIndexMaintenance := s.beginLocalIndexMaintenance(ctx, tenantID)
+	defer finishIndexMaintenance()
+	ctx, releaseMemory, err := s.admitMaintenance(ctx, maintenanceGraphBytes(g))
+	if err != nil {
+		return Manifest{}, err
+	}
+	defer releaseMemory()
 	var snapshotCatalog ShardedSnapshotCatalog
 	var snapshotKey string
 	if !alreadyCompacted {
 		// Snapshot objects are versioned and immutable, so their expensive build
 		// can run concurrently with foreground commits.
-		snapshot := g.Snapshot()
-		snapshotCatalog, err = s.putShardedSnapshot(ctx, tenantID, snapshot)
+		snapshot := g.SnapshotForStorage()
+		snapshotKey = s.snapshotKey(tenantID, snapshot.Version)
+		record := snapshotRecord{LayoutVersion: CurrentObjectLayoutVersion, TenantID: tenantID, Snapshot: snapshot, normalized: true}
+		if s.localFileStore() != nil {
+			// Both immutable representations must finish before publication.
+			// Share the encode limit so parallel preparation stays bounded.
+			group, buildCtx := errgroup.WithContext(ctx)
+			group.Go(func() error {
+				catalog, buildErr := s.putShardedSnapshot(buildCtx, tenantID, snapshot)
+				snapshotCatalog = catalog
+				return buildErr
+			})
+			group.Go(func() error {
+				return s.runFileWriteJobs(buildCtx, 1, func(workCtx context.Context, _ int) error {
+					return s.putSnapshotRecordIfAbsentOrEquivalent(workCtx, snapshotKey, record)
+				})
+			})
+			err = group.Wait()
+		} else {
+			snapshotCatalog, err = s.putShardedSnapshot(ctx, tenantID, snapshot)
+			if err == nil {
+				err = s.putSnapshotRecordIfAbsentOrEquivalent(ctx, snapshotKey, record)
+			}
+		}
 		if err != nil {
 			return Manifest{}, err
 		}
-		snapshotKey = s.snapshotKey(tenantID, snapshot.Version)
-		record := snapshotRecord{LayoutVersion: CurrentObjectLayoutVersion, TenantID: tenantID, Snapshot: snapshot}
-		if err := s.putSnapshotRecordIfAbsentOrEquivalent(ctx, snapshotKey, record); err != nil {
+		if err := s.settleDirectCommitsBeforeCompaction(ctx, tenantID, manifest.Version); err != nil {
 			return Manifest{}, err
 		}
 	}
@@ -378,30 +389,7 @@ func (s *TenantStore) compact(ctx context.Context, tenantID string, _ bool) (Man
 	if err := s.EnsureTenantWritable(ctx, tenantID); err != nil {
 		return Manifest{}, err
 	}
-	if s.coordinated() {
-		manifest, meta, err := s.publishCoordinatedCompaction(
-			ctx,
-			tenantID,
-			loaded,
-			snapshotKey,
-			snapshotCatalog.Key,
-			dataMD5,
-		)
-		if err != nil {
-			return Manifest{}, err
-		}
-		if manifest.Version == loaded.Manifest.Version {
-			s.setWriteCache(tenantID, loadedGraph{
-				Graph: g, Manifest: manifest, Meta: meta,
-				DataMD5:    dataMD5,
-				CommitTail: emptyCommitTailCache(),
-				CacheBytes: writeCacheBytesWithoutCommitTail(
-					loaded,
-				),
-			})
-		}
-		return manifest, nil
-	}
+
 	if alreadyCompacted {
 		current, currentMeta, currentErr := s.getManifest(ctx, tenantID)
 		if currentErr != nil {
@@ -416,7 +404,7 @@ func (s *TenantStore) compact(ctx context.Context, tenantID string, _ bool) (Man
 		return current, nil
 	}
 	manifest, _, err = s.publishLocalCompaction(
-		ctx, tenantID, loaded, snapshotKey, snapshotCatalog.Key, dataMD5,
+		ctx, tenantID, loaded, snapshotKey, snapshotCatalog.Key, dataHash,
 	)
 	return manifest, err
 }

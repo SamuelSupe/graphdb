@@ -1,78 +1,83 @@
 # GGraphDB 用户指南
 
-[English](README.md)
+适用于 **GGraphDB 2.4.2**；[English](README.md) · [文档中心](../README.zh-CN.md) · [发布验证](../validation-v2.4.2.md)
 
-本指南面向服务负责人、写入客户端作者和运维人员，介绍如何使用 GGraphDB
-作为通用图数据库。CMDB 只是一个支持的场景，同一套实体、关系、查询和存储
-API 也可以服务其他实体关系应用。
+面向服务负责人、客户端开发者和运维人员，从一次完整的数据流程开始使用。
+GGraphDB 是通用属性图数据库；CMDB 是支持的场景之一。
+
+## 从一个完整流程开始
+
+1. [启动服务](quickstart.zh-CN.md)，通过[控制台](../management-ui.zh-CN.md)或 API 创建租户。
+2. 按[数据模型](data-model.zh-CN.md)定义实体和关系，通过[写入与采集](write-ingest.zh-CN.md)提交数据。
+3. 使用[查询](read-query.zh-CN.md)或[扫描导出](scan-export.zh-CN.md)读取结果。
+4. 配置[租户策略](tenant-config.zh-CN.md)，通过[任务与维护](tasks-maintenance.zh-CN.md)管理运行状态。
+
+## 文档地图
+
+| 阶段 | 阅读入口 |
+| --- | --- |
+| 上手与浏览器操作 | [快速开始](quickstart.zh-CN.md) · [管理控制台](../management-ui.zh-CN.md) · [使用手册](usage-manual.zh-CN.md) |
+| 建模与写入 | [数据模型](data-model.zh-CN.md) · [写入与采集](write-ingest.zh-CN.md) |
+| 查询与集成 | [读取与查询](read-query.zh-CN.md) · [扫描与导出](scan-export.zh-CN.md) · [Go/Python SDK](sdk.zh-CN.md) |
+| 配置与运维 | [租户与配置](tenant-config.zh-CN.md) · [任务与维护](tasks-maintenance.zh-CN.md) · [故障排查](errors-troubleshooting.zh-CN.md) |
+| 安装与部署 | [发行版部署](release-deployment.zh-CN.md) · [部署与运维](deploy-ops.zh-CN.md) |
+| API 参考 | [API 地图](api-map.zh-CN.md) · [OpenAPI](../openapi.yaml) · [错误码](../error_codes.md) |
+
+每份指南顶部均有对应英文链接。完整的双语对照见[文档中心](../README.zh-CN.md#用户指南)。
 
 ## GGraphDB 提供什么
 
-- 通过 `X-Tenant-ID` 隔离多租户图数据；
-- 无模式实体和可选类型定义，其中 CI type 适合 CMDB 风格的建模；
-- 以 `(type, from, to)` 作为规范身份的有向类型化边；
-- 每租户一个本地 writer，或 2–8 个 PostgreSQL 协调的乐观并发 writer；
-  reader 独立从对象存储重新加载不可变图对象；
-- 基于 Parquet manifest、commit、snapshot、entity page、edge shard 和索引
-  对象的对象存储持久化；
-- 1.3 协调 WAL profile 为每个 writer 使用独立持久 WAL；PostgreSQL 只保存
-  head CAS 和协调元数据，对象存储仍是图数据权威；
-- GraphQL、JSON Query DSL、scan/export、saved query 和运行中查询控制；
-- 可选的实体字段、边字段和边存在性 source priority 治理；
-- 租户生命周期、source policy、tenant config、索引、统一 task、维护、
-  完整性审计和 reader freshness。
+| 领域 | 行为 |
+| --- | --- |
+| 数据隔离 | `X-Tenant-ID` 选择租户；有向边以 `(type, from, to)` 为规范身份 |
+| 模型与治理 | 无模式实体、可选类型及 CI type；实体字段、边字段和边存在性的来源优先级 |
+| 查询与管理 | JSON DSL、GraphQL、保存查询、运行中查询控制、索引、租户生命周期和结构化控制台 |
+| 持久化 | 单进程独占本地目录；Parquet manifest、commit、snapshot、entity page、edge shard 和索引落盘；支持 direct/WAL |
+| 扩展与恢复 | 可选独立 Raft 副本、租户分片、S3 兼容快照备份与恢复 |
+
+单机内置备份调度、重试、保留清理和演练；Raft 通过集群 API 使用外部调度。
+提交使用 `data_hash` 契约，已有 2.0/2.1/2.2 单机目录兼容；不提供 1.x 迁移。
+详见[版本边界](../naming-and-compatibility.zh-CN.md)。
 
 ## HTTP 约定
 
-所有租户范围的数据 API 都需要：
+### 租户与请求头
+
+租户范围的数据 API 使用以下请求头；JSON 请求须设置内容类型：
 
 ```http
 X-Tenant-ID: <tenant-id>
 Content-Type: application/json
 ```
 
-读取新鲜度控制：
+### 读取新鲜度
 
-- body：`min_version`、`allow_stale`；
-- query：`?min_version=123&allow_stale=true`；
-- header：`X-GraphDB-Min-Version`、`X-GraphDB-Allow-Stale`。
+| 位置 | 参数 |
+| --- | --- |
+| JSON body | `min_version`、`allow_stale` |
+| URL query | `?min_version=123&allow_stale=true` |
+| HTTP header | `X-GraphDB-Min-Version`、`X-GraphDB-Allow-Stale` |
 
-运行模式：
+查询需要观察某次写入时，使用写入响应的 `version` 作为 `min_version`。
 
-- `GRAPHDB_MODE=writer`：启用写入/控制 API，读取 API 可用于检查；
-- `GRAPHDB_MODE=reader`：写入、配置和 task 变更返回 `405`，读取、查询、
-  scan、指标和 freshness API 仍可用；
-- `GRAPHDB_MODE=all`：本地或小规模单进程模式。
+### 示例地址与监听器
 
-示例变量：
+以下三个变量指向同一个进程，示例默认使用合并监听器：
 
 ```sh
-export WRITER=http://127.0.0.1:38080
-export READER=http://127.0.0.1:38081
+export WRITER=http://127.0.0.1:8080
+export READER=http://127.0.0.1:8080
 export BASE=http://127.0.0.1:8080
 ```
 
-## 文档地图
+仅支持 `GRAPHDB_MODE=all`。独立 reader/writer、远端在线存储和 PostgreSQL 协调
+配置会报错。设置 `GRAPHDB_ADMIN_ADDR` 后，管理请求发送到该监听器或对应的
+已认证网关路径，见[监听职责](../security-deployment.zh-CN.md#listener-职责)。
 
-- [快速开始](quickstart.zh-CN.md) · [English](quickstart.md)
-- [发行版部署](release-deployment.zh-CN.md) · [English](release-deployment.md)
-- [使用手册](usage-manual.zh-CN.md) · [English](usage-manual.md)
-- [数据模型](data-model.zh-CN.md) · [English](data-model.md)
-- [写入与采集](write-ingest.zh-CN.md) · [English](write-ingest.md)
-- [1.3 PostgreSQL-CAS 多 writer WAL](../ingest-wal-multiwriter-design.zh-CN.md) · [English](../ingest-wal-multiwriter-design.md)
-- [读取与查询](read-query.zh-CN.md) · [English](read-query.md)
-- [扫描与导出](scan-export.zh-CN.md) · [English](scan-export.md)
-- [租户与配置](tenant-config.zh-CN.md) · [English](tenant-config.md)
-- [部署与运维](deploy-ops.zh-CN.md) · [English](deploy-ops.md)
-- [任务与维护](tasks-maintenance.zh-CN.md) · [English](tasks-maintenance.md)
-- [错误与故障排查](errors-troubleshooting.zh-CN.md) · [English](errors-troubleshooting.md)
-- [Go 与 Python SDK](sdk.zh-CN.md) · [English](sdk.md)
-- [API Map](api-map.zh-CN.md) · [English](api-map.md)
+## 进一步阅读
 
-参考文档：
-
-- [GraphQL](../graphql.zh-CN.md) · [English](../graphql.md)
-- [旧文本 DSL 兼容入口](../gql.md)
-- [查询能力](../query_capabilities.md)
-- [错误码](../error_codes.md)
-- [OpenAPI](../openapi.yaml)
+| 主题 | 文档 |
+| --- | --- |
+| 查询语言 | [GraphQL](../graphql.zh-CN.md) · [查询能力](../query_capabilities.md) · [旧文本 DSL](../gql.md) |
+| 集群 | [Raft 运维与升级](../raft-operations.zh-CN.md) · [租户分片与迁移](../sharding.zh-CN.md) |
+| 观测 | [诊断指标](../diagnostics-metrics.zh-CN.md) |

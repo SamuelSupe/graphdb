@@ -9,6 +9,8 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"gitlab.jiagouyun.com/guance/graphdb/internal/backupstore"
 )
 
 const (
@@ -54,26 +56,53 @@ func (s *TenantStore) StartTask(ctx context.Context, tenantID string, taskType s
 	}
 	taskType, err := normalizeTaskType(taskType)
 	if err != nil {
-		return Task{}, err
+		return Task{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+	}
+	if s.ReplicationMode && boolTaskParam(params, "automatic") {
+		return Task{}, fmt.Errorf("%w: automatic task scheduling is unavailable in HA; start tasks through the cluster API", ErrInvalidArgument)
+	}
+	if s.ReplicationMode && taskType == TaskTypeTenantRestoreDrill && stringTaskParam(params, "backup_key") == "" {
+		return Task{}, fmt.Errorf("%w: HA restore drills require an explicit backup_key", ErrInvalidArgument)
 	}
 	params = cloneTaskParams(params)
 	if err := validateTaskParams(taskType, params); err != nil {
-		return Task{}, err
+		return Task{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
-	if s.coordinated() {
-		if _, exists, err := s.Coordinator.Head(ctx, tenantID); err != nil {
-			return Task{}, err
-		} else if !exists {
-			if _, err := s.ensureCoordinatedTenantHead(ctx, tenantID); err != nil {
-				return Task{}, err
-			}
+	namespace := s.Backups.Namespace()
+	if replicated, ok := ctx.Value(replicatedBackupNamespaceKey{}).(backupstore.Namespace); ok {
+		namespace = replicated
+	}
+	if taskType == TaskTypeTenantBackup && stringTaskParam(params, "destination") == "object" && namespace.Bucket == "" {
+		return Task{}, fmt.Errorf("%w: object backups are not configured; set GRAPHDB_BACKUP_S3_BUCKET", ErrInvalidArgument)
+	}
+	if (taskType == TaskTypeTenantRestore || taskType == TaskTypeTenantRestoreDrill) && strings.HasPrefix(stringTaskParam(params, "backup_key"), "s3://") {
+		if namespace.Bucket == "" {
+			return Task{}, fmt.Errorf("%w: object backups are not configured; set GRAPHDB_BACKUP_S3_BUCKET", ErrInvalidArgument)
+		}
+		if _, _, err := namespace.ParseURI(stringTaskParam(params, "backup_key")); err != nil {
+			return Task{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 		}
 	}
+
 	unlock, err := s.lockTenantForeground(ctx, tenantID)
 	if err != nil {
 		return Task{}, err
 	}
 	defer unlock()
+	return s.startTaskLocked(ctx, tenantID, taskType, params, false)
+}
+
+// The tenant lock serializes starts and definition changes. A new definition
+// may queue a replacement rebuild while its predecessor is still finishing.
+func (s *TenantStore) startTaskLocked(ctx context.Context, tenantID, taskType string, params map[string]any, replace bool) (Task, error) {
+	id, err := mutationID(ctx, "task")
+	if err != nil {
+		return Task{}, err
+	}
+	return s.startTaskIDLocked(ctx, tenantID, taskType, params, replace, id)
+}
+
+func (s *TenantStore) startTaskIDLocked(ctx context.Context, tenantID, taskType string, params map[string]any, replace bool, id string) (Task, error) {
 	boundCtx, err := s.acquireAndBindWriterFence(ctx, tenantID)
 	if err != nil {
 		return Task{}, err
@@ -82,12 +111,41 @@ func (s *TenantStore) StartTask(ctx context.Context, tenantID string, taskType s
 	if err := s.EnsureTenantWritable(ctx, tenantID); err != nil {
 		return Task{}, err
 	}
+	if s.ReplicationMode && !replace {
+		tasks, err := s.queuedTasksForStart(ctx, tenantID, taskType)
+		if err != nil {
+			return Task{}, err
+		}
+		if len(tasks) > 0 {
+			current, err := json.Marshal(tasks[0].Params)
+			if err != nil {
+				return Task{}, err
+			}
+			next, err := json.Marshal(params)
+			if err != nil {
+				return Task{}, err
+			}
+			if string(current) != string(next) {
+				return Task{}, fmt.Errorf("%w: a different %s task is already queued", ErrConflict, taskType)
+			}
+			return tasks[0], nil
+		}
+	}
+
+	_, resuming := params[taskResumeCheckpointParam]
+	resuming = resuming || stringTaskParam(params, "retry_of") != ""
 	checkpoint := taskInitialCheckpoint(params)
-	id, err := newCommitID()
+	checkpoint, err = s.prepareTaskIngestCheckpoint(ctx, tenantID, taskType, checkpoint, resuming)
 	if err != nil {
 		return Task{}, err
 	}
-	now := time.Now().UTC()
+	if digest, _ := ctx.Value(replicatedImportKey{}).(string); taskType == TaskTypeBulkImport && digest != "" {
+		if checkpoint == nil {
+			checkpoint = make(map[string]any)
+		}
+		checkpoint[importSourceDigestCheckpoint] = digest
+	}
+	now := mutationTime(ctx)
 	task := Task{
 		ID:            id,
 		TenantID:      tenantID,
@@ -101,7 +159,10 @@ func (s *TenantStore) StartTask(ctx context.Context, tenantID string, taskType s
 		StartedAt:     now,
 		UpdatedAt:     now,
 	}
-	if active, reused, err := s.admitTask(task); err != nil {
+	s.taskMu.Lock()
+	previous := s.taskActive[taskActiveKey(tenantID, taskType)]
+	s.taskMu.Unlock()
+	if active, reused, err := s.admitTaskMode(ctx, task, replace); err != nil {
 		return Task{}, err
 	} else if reused {
 		return active, nil
@@ -110,55 +171,37 @@ func (s *TenantStore) StartTask(ctx context.Context, tenantID string, taskType s
 	defer func() {
 		if launchPending {
 			s.taskWorkers.Done()
+			s.releaseTaskAdmission(task)
+			if previous.ID != "" {
+				s.taskMu.Lock()
+				key := taskActiveKey(tenantID, taskType)
+				if _, exists := s.taskActive[key]; !exists {
+					if _, running := s.taskCancels[taskRuntimeKey(tenantID, previous.ID)]; running {
+						s.taskActive[key] = previous
+					}
+				}
+				s.taskMu.Unlock()
+			}
 		}
 	}()
-	if task.Type == TaskTypeGC {
-		active, reused, err := s.claimGCRunningMarker(ctx, task)
-		if err != nil {
-			s.releaseTaskAdmission(task)
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	if err := s.saveTask(ctx, task); err != nil {
+		cancel()
+		return Task{}, err
+	}
+	if IsReplicatedContext(ctx) {
+		cancel()
+		// Replicated workers discover queued work through the tenant registry,
+		// including restores whose target graph does not exist yet.
+		if err := s.addTenantToRegistry(ctx, tenantID); err != nil {
 			return Task{}, err
 		}
-		if reused {
-			s.releaseTaskAdmission(task)
-			return active, nil
-		}
-	}
-	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	stopQueueLease, active, reused, err := s.claimCoordinatorQueuedTask(
-		ctx,
-		task,
-		cancel,
-	)
-	if err != nil {
-		cancel()
-		if task.Type == TaskTypeGC {
-			s.abandonGCRunningMarker(ctx, task)
-		}
-		s.releaseTaskAdmission(task)
-		return Task{}, err
-	}
-	if reused {
-		cancel()
-		if task.Type == TaskTypeGC {
-			s.abandonGCRunningMarker(ctx, task)
-		}
-		s.releaseTaskAdmission(task)
-		return active, nil
-	}
-	if err := s.saveTask(ctx, task); err != nil {
-		stopQueueLease()
-		cancel()
-		if task.Type == TaskTypeGC {
-			s.abandonGCRunningMarker(ctx, task)
-		}
-		s.releaseTaskAdmission(task)
-		return Task{}, err
+		return task, nil
 	}
 	s.registerTaskCancel(tenantID, id, cancel)
 	launchPending = false
 	go func() {
 		defer s.taskWorkers.Done()
-		defer stopQueueLease()
 		s.runTaskAdmitted(runCtx, cancel, task)
 	}()
 	return task, nil
@@ -189,7 +232,11 @@ func (s *TenantStore) GetTask(ctx context.Context, tenantID string, taskID strin
 	if task.ID != taskID {
 		return Task{}, fmt.Errorf("task id mismatch: path task %q contains task %q", taskID, task.ID)
 	}
-	return s.reconcileInactiveTask(ctx, task), nil
+	task = s.reconcileInactiveTask(ctx, task)
+	// A persisted terminal state can be read before its writer updates the
+	// runtime registry. Once observed, subsequent admission must see it too.
+	s.rememberTaskState(task)
+	return task, nil
 }
 
 func (s *TenantStore) ListTasks(ctx context.Context, tenantID string, options TaskListOptions) ([]Task, error) {
@@ -201,14 +248,12 @@ func (s *TenantStore) ListTasks(ctx context.Context, tenantID string, options Ta
 
 func (s *TenantStore) runTask(ctx context.Context, cancel context.CancelFunc, task Task) {
 	defer s.unregisterTaskCancel(task.TenantID, task.ID)
-	stopHeartbeat := s.startGCTaskHeartbeat(ctx, task, cancel)
-	defer stopHeartbeat()
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			task.Status = "failed"
 			task.Phase = "failed"
 			task.Error = fmt.Sprintf("panic: %v", recovered)
-			task.FinishedAt = time.Now().UTC()
+			task.FinishedAt = mutationTime(ctx)
 			task.UpdatedAt = task.FinishedAt
 			s.trySaveTaskFinal(ctx, task)
 		}
@@ -219,24 +264,10 @@ func (s *TenantStore) runTask(ctx context.Context, cancel context.CancelFunc, ta
 	if s.taskCancelRequested(ctx, task) || ctx.Err() != nil {
 		return
 	}
-	leaseCtx, stopCoordinatorLease, leaseErr := s.startCoordinatorTaskLease(
-		ctx, task, cancel,
-	)
-	if leaseErr != nil {
-		task.Status = TaskStatusFailed
-		task.Phase = TaskStatusFailed
-		task.Error = leaseErr.Error()
-		task.FinishedAt = time.Now().UTC()
-		task.UpdatedAt = task.FinishedAt
-		s.trySaveTaskFinal(ctx, task)
-		return
-	}
-	defer stopCoordinatorLease()
-	ctx = leaseCtx
 	task.Status = "running"
 	task.Phase = "running"
 	task.ProgressTotal = taskProgressTotal(task.Type)
-	task.UpdatedAt = time.Now().UTC()
+	task.UpdatedAt = mutationTime(ctx)
 	s.trySaveTask(ctx, task)
 	result, resultKey, err := s.runTaskOperation(ctx, task)
 	writeCtx, writeCancel := s.taskFinalizationContext(ctx)
@@ -252,7 +283,7 @@ func (s *TenantStore) runTask(ctx context.Context, cancel context.CancelFunc, ta
 		}
 	}
 	task = s.taskStateOrLocal(writeCtx, task)
-	task.FinishedAt = time.Now().UTC()
+	task.FinishedAt = mutationTime(ctx)
 	task.UpdatedAt = task.FinishedAt
 	if ctx.Err() != nil || taskCanceled(err) || task.Status == TaskStatusCanceled {
 		task.Status = "canceled"
@@ -282,6 +313,13 @@ func (s *TenantStore) runTask(ctx context.Context, cancel context.CancelFunc, ta
 }
 
 func (s *TenantStore) runTaskOperation(ctx context.Context, task Task) (map[string]any, string, error) {
+	if err := s.CheckTaskDiskSpace(ctx, task); err != nil {
+		return nil, "", err
+	}
+	ctx, err := s.taskIngestContext(ctx, task)
+	if err != nil {
+		return nil, "", err
+	}
 	total := taskProgressTotal(task.Type)
 	if err := s.updateTaskProgress(ctx, task, "starting", 0, total, map[string]any{"phase": "starting"}); err != nil {
 		return nil, "", err
@@ -339,7 +377,10 @@ func (s *TenantStore) runTaskOperation(ctx context.Context, task Task) (map[stri
 		if err == nil {
 			_ = s.updateTaskProgress(ctx, task, "index_rebuild_done", total, total, map[string]any{"phase": "index_rebuild_done", "version": catalog.Version})
 		}
-		return taskResult(catalog), "", err
+		if err != nil {
+			return nil, "", err
+		}
+		return s.finishIndexTaskCleanup(ctx, task, catalog)
 	case TaskTypeTenantBackup:
 		return s.tenantBackupTask(ctx, task)
 	case TaskTypeTenantRestore:
@@ -465,7 +506,13 @@ func (s *TenantStore) saveTask(ctx context.Context, task Task) error {
 			condition.IfMatch = meta.ETag
 		}
 		if _, err := s.putTenantConditional(ctx, task.TenantID, key, data, condition); err == nil {
-			return s.syncGCRunningMarker(ctx, task)
+			s.rememberTaskState(task)
+			if task.Status == TaskStatusFailed && current.Status != TaskStatusFailed {
+				if observer, ok := s.backpressureObserver.(interface{ RecordTaskFailure(string, string) }); ok {
+					observer.RecordTaskFailure(task.TenantID, task.Type)
+				}
+			}
+			return nil
 		} else if !errors.Is(err, ErrConflict) {
 			return err
 		}
@@ -532,6 +579,13 @@ func validateTaskParams(taskType string, params map[string]any) error {
 	case TaskTypeIndexRebuild:
 		if strings.TrimSpace(stringTaskParam(params, "format")) != "" {
 			return fmt.Errorf("index_rebuild task format is fixed to parquet")
+		}
+	case TaskTypeTenantBackup:
+		if value, exists := params["destination"]; exists && value != "" && value != "local" && value != "object" {
+			return fmt.Errorf("backup destination must be local or object")
+		}
+		if boolTaskParam(params, "automatic") && (intTaskParam(params, "keep_count") < 0 || intTaskParam(params, "keep_count") > 1000 || int64TaskParam(params, "max_age_seconds") < 0 || int64TaskParam(params, "max_age_seconds") > 10*365*86400) {
+			return fmt.Errorf("invalid automatic backup retention")
 		}
 	case TaskTypeTenantRestore:
 		if strings.TrimSpace(stringTaskParam(params, "backup_key")) == "" {

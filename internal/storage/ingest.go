@@ -122,6 +122,18 @@ func (s *TenantStore) ingest(ctx context.Context, tenantID string, request Inges
 	if err != nil {
 		return IngestResult{}, err
 	}
+	if err := s.validateTaskIngestGeneration(ctx, tenantID); err != nil {
+		return IngestResult{}, err
+	}
+	resumeIngest := func() {}
+	if s.localFileStore() != nil && s.ingestBarrier != nil {
+		resume, err := s.pauseLocalIngest(ctx, tenantID)
+		if err != nil {
+			return IngestResult{}, err
+		}
+		resumeIngest = sync.OnceFunc(resume)
+		defer resumeIngest()
+	}
 	if err := s.EnsureTenantWritable(ctx, tenantID); err != nil {
 		if pressure := s.objectStoreBackpressureError(err); pressure != nil {
 			return IngestResult{}, pressure
@@ -131,13 +143,17 @@ func (s *TenantStore) ingest(ctx context.Context, tenantID string, request Inges
 	if err := s.checkWriteBackpressure(ctx, tenantID, false); err != nil {
 		return IngestResult{}, err
 	}
-	if s.coordinated() {
-		return s.ingestCoordinated(ctx, tenantID, request, saveFailures)
+
+	ctx, releaseView, err := s.ReadViewContext(ctx, tenantID)
+	if err != nil {
+		return IngestResult{}, err
 	}
+	defer releaseView()
 	unlock, err := s.lockTenantForeground(ctx, tenantID)
 	if err != nil {
 		return IngestResult{}, err
 	}
+	resumeIngest()
 	var indexWork *commitIndexUpdate
 	foregroundLockHeld := true
 	defer func() {
@@ -148,6 +164,9 @@ func (s *TenantStore) ingest(ctx context.Context, tenantID string, request Inges
 			s.finishCommitIndexUpdate(ctx, tenantID, indexWork, nil)
 		}
 	}()
+	if err := s.validateTaskIngestGeneration(ctx, tenantID); err != nil {
+		return IngestResult{}, err
+	}
 	if err := s.acquireWriterLease(ctx, tenantID); err != nil {
 		if pressure := s.objectStoreBackpressureError(err); pressure != nil {
 			return IngestResult{}, pressure
@@ -165,7 +184,7 @@ func (s *TenantStore) ingest(ctx context.Context, tenantID string, request Inges
 	if err := s.checkWriteBackpressure(ctx, tenantID, true); err != nil {
 		return IngestResult{}, err
 	}
-	started := time.Now().UTC()
+	started := mutationTime(ctx)
 	if previousRecord, ok, err := s.loadIngestRecord(ctx, tenantID, request); err != nil {
 		if pressure := s.objectStoreBackpressureError(err); pressure != nil {
 			return IngestResult{}, pressure
@@ -212,12 +231,16 @@ func (s *TenantStore) ingest(ctx context.Context, tenantID string, request Inges
 			result.Conflicts = append(result.Conflicts, ingestConflicts(request, commitResult.Suppressed)...)
 		}
 	}
-	s.enqueueCommitIndexUpdate(tenantID, indexWork)
+	if indexWork != nil && s.localFileStore() != nil && s.enqueueLocalIngestIndexUpdate(ctx, tenantID, indexWork) {
+		indexWork = nil
+	} else {
+		s.enqueueCommitIndexUpdate(ctx, tenantID, indexWork)
+	}
 	if foregroundLockHeld {
 		unlock()
 		foregroundLockHeld = false
 	}
-	finished := time.Now().UTC()
+	finished := mutationTime(ctx)
 	metadataErr := s.saveIngestResultMetadata(ctx, tenantID, request, result, started, finished, saveFailures)
 	if metadataErr != nil {
 		return result, metadataErr
@@ -237,7 +260,7 @@ func (s *TenantStore) saveIngestResultMetadata(
 	finished time.Time,
 	saveFailures bool,
 ) error {
-	if !s.coordinated() {
+	{
 		var metadataErr error
 		if err := s.saveIngestBatch(ctx, tenantID, IngestBatchRecord{
 			Request: request, Result: result, StartedAt: started, FinishedAt: finished,
@@ -254,39 +277,6 @@ func (s *TenantStore) saveIngestResultMetadata(
 		}
 		return metadataErr
 	}
-
-	var batchErr, collectorErr, deadLetterErr error
-	var wait sync.WaitGroup
-	wait.Add(2)
-	go func() {
-		defer wait.Done()
-		batchErr = s.saveIngestBatch(ctx, tenantID, IngestBatchRecord{
-			Request: request, Result: result, StartedAt: started, FinishedAt: finished,
-		})
-	}()
-	go func() {
-		defer wait.Done()
-		collectorErr = s.saveCollectorStatus(ctx, tenantID, request, result, started, finished)
-	}()
-	if saveFailures && result.Failed > 0 {
-		wait.Add(1)
-		go func() {
-			defer wait.Done()
-			deadLetterErr = s.saveDeadLetter(ctx, tenantID, request, result)
-		}()
-	}
-	wait.Wait()
-	var metadataErr error
-	if batchErr != nil {
-		metadataErr = errors.Join(metadataErr, fmt.Errorf("save ingest batch: %w", batchErr))
-	}
-	if collectorErr != nil {
-		metadataErr = errors.Join(metadataErr, fmt.Errorf("save collector status: %w", collectorErr))
-	}
-	if deadLetterErr != nil {
-		metadataErr = errors.Join(metadataErr, fmt.Errorf("save dead letter: %w", deadLetterErr))
-	}
-	return metadataErr
 }
 
 func (s *TenantStore) PersistIngestFailure(
@@ -373,7 +363,7 @@ func (s *TenantStore) commitIngestMutationsLocked(
 		IdempotencyKey:  durableIngestCommitKey(tenantID, request),
 		Mutations:       mutations,
 	}
-	reservation, replay, err := s.beginDirectCommit(ctx, tenantID, commitRequest, time.Now().UTC())
+	reservation, replay, err := s.beginDirectCommit(ctx, tenantID, commitRequest, mutationTime(ctx))
 	if err != nil {
 		return CommitResult{}, err
 	}
@@ -385,7 +375,7 @@ func (s *TenantStore) commitIngestMutationsLocked(
 	if err != nil {
 		return CommitResult{}, err
 	}
-	if err := s.completeDirectCommit(ctx, reservation, result, time.Now().UTC()); err != nil {
+	if err := s.completeDirectCommit(ctx, reservation, result, mutationTime(ctx)); err != nil {
 		return result, fmt.Errorf("complete durable ingest commit: %w", err)
 	}
 	return result, nil
@@ -408,10 +398,10 @@ func PrepareIngestRequest(tenantID string, request IngestRequest) (IngestRequest
 	}
 	request = normalizeIngestRequest(request)
 	if request.Source == "" || request.CollectorID == "" {
-		return IngestRequest{}, fmt.Errorf("source and collector_id are required")
+		return IngestRequest{}, fmt.Errorf("%w: source and collector_id are required", ErrInvalidArgument)
 	}
 	if err := normalizeIngestTransactionalOptions(&request); err != nil {
-		return IngestRequest{}, err
+		return IngestRequest{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
 	if request.BatchID == "" {
 		batchID, err := defaultIngestBatchID(request)
@@ -440,7 +430,7 @@ func PrepareIngestRequest(tenantID string, request IngestRequest) (IngestRequest
 
 func validateIngestStatusPathIdentifier(name string, value string) error {
 	if value == "." || value == ".." {
-		return fmt.Errorf("%s must not be a dot path segment", name)
+		return fmt.Errorf("%w: %s must not be a dot path segment", ErrInvalidArgument, name)
 	}
 	return nil
 }

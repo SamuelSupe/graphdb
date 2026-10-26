@@ -37,7 +37,7 @@ type IngestPreparedRequest struct {
 	FinalHeadCommitID        string        `json:"final_head_commit_id,omitempty"`
 	Result                   IngestResult  `json:"result"`
 	Commit                   *graph.Commit `json:"commit,omitempty"`
-	DataMD5                  string        `json:"data_md5,omitempty"`
+	DataHash                 string        `json:"data_hash,omitempty"`
 	StartedAt                time.Time     `json:"started_at"`
 }
 
@@ -134,11 +134,7 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 	if err := ValidateTenantID(tenantID); err != nil {
 		return nil, err
 	}
-	if s.coordinated() && s.RequireCoordinationMarker && !s.coordinationMarkerVerified.Load() {
-		if err := s.EnsurePostgresMarker(ctx); err != nil {
-			return nil, err
-		}
-	}
+
 	preparedEntries := make([]IngestBatchEntry, len(entries))
 	for index, entry := range entries {
 		request, err := PrepareIngestRequest(tenantID, entry.Request)
@@ -147,7 +143,7 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 		}
 		entry.Request = request
 		if entry.AcceptedAt.IsZero() {
-			entry.AcceptedAt = time.Now().UTC()
+			entry.AcceptedAt = mutationTime(ctx)
 		}
 		preparedEntries[index] = entry
 	}
@@ -155,11 +151,7 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 	if err != nil {
 		return nil, err
 	}
-	if s.coordinated() {
-		if err := s.validateCoordinatedIngestGeneration(ctx, tenantID, acceptedGeneration); err != nil {
-			return nil, err
-		}
-	}
+
 	if err := s.EnsureTenantWritable(ctx, tenantID); err != nil {
 		return nil, err
 	}
@@ -167,7 +159,13 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 		return nil, err
 	}
 	var foregroundUnlock func()
-	if !s.coordinated() {
+	{
+		viewCtx, releaseView, err := s.ReadViewContext(ctx, tenantID)
+		if err != nil {
+			return nil, err
+		}
+		defer releaseView()
+		ctx = viewCtx
 		unlock, err := s.lockTenantForeground(ctx, tenantID)
 		if err != nil {
 			return nil, err
@@ -178,6 +176,9 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 				foregroundUnlock()
 			}
 		}()
+		if err := s.validateLocalIngestGeneration(ctx, tenantID, acceptedGeneration); err != nil {
+			return nil, err
+		}
 		if err := s.acquireWriterLease(ctx, tenantID); err != nil {
 			return nil, err
 		}
@@ -222,88 +223,56 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 			candidate.mutations = graph.Mutations{}
 			candidate.metadataOnly = true
 		}
-		if !s.coordinated() {
-			if previous, ok, err := s.loadIngestRecord(ctx, tenantID, request); err != nil {
-				if errors.Is(err, ErrIngestIdentityConflict) {
-					markIngestCandidateFailure(candidate, err)
-					candidate.metadataOnly = true
-					candidate.skipMetadata = true
-					candidates = append(candidates, candidate)
-					continue
+
+		if previous, ok, err := s.loadIngestRecord(ctx, tenantID, request); err != nil {
+			if errors.Is(err, ErrIngestIdentityConflict) {
+				markIngestCandidateFailure(candidate, err)
+				candidate.metadataOnly = true
+				candidate.skipMetadata = true
+				if entry.Prepared != nil {
+					if entry.Prepared.Commit != nil || entry.Prepared.Result.BatchID != request.BatchID ||
+						entry.Prepared.Result.Failed == 0 || entry.Prepared.Result.Applied != 0 {
+						return nil, fmt.Errorf("%w: prepared ingest outcome conflicts with saved identity", ErrIngestRepairRequired)
+					}
+					// The conflict is already prepared; only its attempt-failure
+					// marker or terminal WAL record may still need persistence.
+					candidate.preparedPlan = entry.Prepared
+					candidate.result = entry.Prepared.Result
 				}
-				return nil, err
-			} else if ok {
-				result := previous.Result
-				result.Skipped = true
-				result.SkipReason = IngestSkipReasonIdempotentReplay
-				results[index] = result
-				if err := s.repairIngestMetadataAfterSkip(ctx, tenantID, previous, true); err != nil {
-					return results, err
-				}
+				candidates = append(candidates, candidate)
 				continue
 			}
+			return nil, err
+		} else if ok {
+			result := previous.Result
+			result.Skipped = true
+			result.SkipReason = IngestSkipReasonIdempotentReplay
+			results[index] = result
+			if err := s.repairIngestMetadataAfterSkip(ctx, tenantID, previous, true); err != nil {
+				return results, err
+			}
+			continue
 		}
+
 		if entry.Prepared != nil {
 			if entry.Prepared.Result.BatchID != request.BatchID {
 				return results, fmt.Errorf("%w: prepared ingest batch identity changed", ErrIngestRepairRequired)
 			}
-			stale := false
-			if s.coordinated() {
-				stale, err = s.coordinatedPreparedIngestStale(ctx, tenantID, *entry.Prepared)
-				if err != nil {
-					return results, err
-				}
-			}
-			published := false
-			if !stale {
-				published, err = s.preparedIngestPublished(ctx, tenantID, *entry.Prepared)
-				if err != nil {
-					return results, err
-				}
+			published, err := s.preparedIngestPublished(ctx, tenantID, *entry.Prepared)
+			if err != nil {
+				return results, err
 			}
 			if published {
 				candidate.result = entry.Prepared.Result
 				candidate.metadataOnly = true
-			} else if entry.Prepared.Commit != nil && !stale {
+			} else if entry.Prepared.Commit != nil {
 				candidate.commit = *entry.Prepared.Commit
 				candidate.mutations = candidate.commit.Mutations
 				candidate.prepared = true
 			}
-			if !stale {
-				candidate.preparedPlan = entry.Prepared
-			}
+			candidate.preparedPlan = entry.Prepared
 		}
 		candidates = append(candidates, candidate)
-	}
-	if s.coordinated() {
-		if err := s.reserveCoordinatedIngestCandidates(ctx, tenantID, candidates); err != nil {
-			return results, err
-		}
-	}
-
-	batchCtx := ctx
-	var stopPublishSlot func()
-	if s.coordinated() && coordinatedBatchHasReservations(candidates) {
-		publishCtx, stop, err := s.startCoordinatorIngestPublishSlot(ctx, tenantID)
-		if err != nil {
-			return results, err
-		}
-		// The slot only avoids duplicate object-store work. PostgreSQL Head CAS
-		// remains authoritative so older writers can coexist during upgrades.
-		ctx = publishCtx
-		stopPublishSlot = stop
-		defer func() {
-			if stopPublishSlot != nil {
-				stopPublishSlot()
-			}
-		}()
-		if err := s.validateCoordinatedIngestGeneration(ctx, tenantID, acceptedGeneration); err != nil {
-			abortErr := s.abortCoordinatedIngestReservations(candidates, err)
-			return results, errors.Join(err, abortErr)
-		}
-		if err := s.EnsureTenantWritable(ctx, tenantID); err != nil {
-			return results, err
-		}
 	}
 
 	mutationCandidates := make([]*ingestBatchCandidate, 0, len(candidates))
@@ -339,7 +308,7 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 		fallback        bool
 		indexWork       *commitIndexUpdate
 	)
-	if len(mutationCandidates) > 0 || coordinatedBatchHasReservations(candidates) {
+	if len(mutationCandidates) > 0 {
 		loaded, err = s.loadForWriteLocked(ctx, tenantID)
 		if err != nil {
 			return results, err
@@ -370,7 +339,6 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 				return results, err
 			}
 		}
-		prepareCoordinatedMetadataOnlyResults(loaded.Manifest, candidates)
 	}
 	stats := ingestBatchStats(candidates, commitItems, fallback)
 	span.SetAttributes(
@@ -382,12 +350,8 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 		attribute.Bool("graphdb.ingest.batch.fallback", stats.Fallback),
 	)
 	if hooks.Prepared != nil {
-		plans, err := s.preparedIngestBatchPlans(ctx, tenantID, preparedEntries, candidates, loaded.Manifest, loaded.Meta, finalManifest)
+		plans, err := s.preparedIngestBatchPlans(ctx, tenantID, preparedEntries, candidates, loaded.Manifest, finalManifest)
 		if err != nil {
-			if errors.Is(err, ErrTenantDisabled) || errors.Is(err, ErrTenantDeleted) {
-				abortErr := s.abortCoordinatedIngestReservations(candidates, err)
-				return results, errors.Join(err, abortErr)
-			}
 			return results, err
 		}
 		if err := hooks.Prepared(ctx, plans); err != nil {
@@ -402,14 +366,7 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 		if hooks.Published != nil {
 			hooks.Published()
 		}
-	} else if s.coordinated() && coordinatedBatchHasReservations(candidates) {
-		if err := s.completeCoordinatedIngestBatch(ctx, tenantID, loaded, candidates); err != nil {
-			return results, err
-		}
-	} else if !s.coordinated() && loaded.Graph != nil {
-		// Keep the validated base even when every mutation is a logical no-op.
-		// We still hold the tenant lock and writer fence here. Without this,
-		// an evicted tenant repeatedly reloads its snapshot on identical input.
+	} else if loaded.Graph != nil {
 		s.setWriteCache(tenantID, loaded)
 		span.SetAttributes(attribute.Bool("graphdb.ingest.batch.noop_cache_refresh_attempted", true))
 	}
@@ -417,20 +374,7 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 		foregroundUnlock()
 		foregroundUnlock = nil
 	}
-	if stopPublishSlot != nil {
-		releasePublishSlot := stopPublishSlot
-		stopPublishSlot = nil
-		if _, releasedWithPublish := coordinatorIngestPublishStateFromContext(ctx, tenantID); releasedWithPublish {
-			// PostgreSQL released the slot in the publication transaction, so this
-			// only stops renewal and can stay on the current goroutine.
-			releasePublishSlot()
-		} else {
-			// Older coordinator implementations still release through a separate
-			// call; keep that compatibility work off the successful flush path.
-			go releasePublishSlot()
-		}
-		ctx = batchCtx
-	}
+
 	if hooks.Stats != nil {
 		hooks.Stats(stats)
 	}
@@ -450,9 +394,7 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 	if metadataErr != nil {
 		return results, metadataErr
 	}
-	if err := s.releaseFailedIngestReservations(candidates); err != nil {
-		return results, err
-	}
+
 	return results, nil
 }
 
@@ -488,7 +430,7 @@ func (s *TenantStore) saveIngestBatchResultMetadataWithFailures(
 			continue
 		}
 		candidate := candidate
-		finished := time.Now().UTC()
+		finished := mutationTime(ctx)
 		key := collectorKey{source: candidate.request.Source, collectorID: candidate.request.CollectorID}
 		group := collectorGroups[key]
 		if group == nil {
@@ -581,7 +523,9 @@ func (s *TenantStore) checkIngestProjectedCommitTail(
 	manifest Manifest,
 	changedCommits int,
 ) error {
-	if s.Backpressure == nil || changedCommits == 0 {
+	// Resource pressure defers proposals on the leader. Rejecting a committed
+	// flush would stop application on every replica and prevent compaction.
+	if IsReplicatedContext(ctx) || s.Backpressure == nil || changedCommits == 0 {
 		return nil
 	}
 	config, err := s.effectiveBackpressureConfig(ctx, tenantID)
@@ -723,7 +667,7 @@ func (s *TenantStore) applyIngestBatchCandidateGroup(
 				return nil, nil, false, fmt.Errorf("%w: prepared commit no longer follows the base manifest", ErrIngestRepairRequired)
 			}
 		} else {
-			commitID, err := newCommitID()
+			commitID, err := mutationID(ctx, "ingest_batch")
 			if err != nil {
 				return nil, nil, false, err
 			}
@@ -732,7 +676,7 @@ func (s *TenantStore) applyIngestBatchCandidateGroup(
 				ID:            commitID,
 				TenantID:      tenantID,
 				Version:       nextVersion,
-				CreatedAt:     time.Now().UTC(),
+				CreatedAt:     mutationTime(ctx),
 				Mutations:     candidate.mutations,
 			}
 		}
@@ -742,7 +686,7 @@ func (s *TenantStore) applyIngestBatchCandidateGroup(
 		for index, candidate := range candidates {
 			reports[index].Suppressed = append(candidate.policyReport.Suppressed, reports[index].Suppressed...)
 		}
-		if validateIngestBatchRelationSchemas(next, candidates, reports, s.coordinated(), loaded.Manifest.Version) == nil &&
+		if validateIngestBatchRelationSchemas(next, candidates, reports, loaded.Manifest.Version) == nil &&
 			s.checkQuotaAfterApply(ctx, tenantID, loaded.Graph, next) == nil {
 			items := make([]commitSegmentItem, 0, len(candidates))
 			for index, candidate := range candidates {
@@ -806,7 +750,6 @@ func validateIngestBatchRelationSchemas(
 	next *graph.Graph,
 	candidates []*ingestBatchCandidate,
 	reports []graph.ApplyReport,
-	coordinated bool,
 	baseVersion int64,
 ) error {
 	validations := make([]ingestRelationSchemaValidation, 0)
@@ -828,7 +771,7 @@ func validateIngestBatchRelationSchemas(
 			byVersion[version] = index
 			validations = append(validations, ingestRelationSchemaValidation{
 				catalog:     catalog,
-				incremental: relationSchemaCommitCanValidateIncrementally(coordinated, catalog, baseVersion),
+				incremental: relationSchemaCommitCanValidateIncrementally(catalog, baseVersion),
 				seen:        make(map[string]struct{}),
 			})
 		}
@@ -861,9 +804,6 @@ func (s *TenantStore) advanceIngestBatchRelationSchemaValidation(
 	candidates []*ingestBatchCandidate,
 	graphVersion int64,
 ) {
-	if s.coordinated() {
-		return
-	}
 	advanced := make(map[ingestRelationSchemaVersion]struct{})
 	for _, candidate := range candidates {
 		catalog := candidate.relationSchema
@@ -889,8 +829,6 @@ func (s *TenantStore) advanceIngestBatchRelationSchemaValidation(
 // prepareIngestCASCohort compares one writer's WAL cohort against its shared
 // base snapshot. The accepted requests retain WAL order and individual logical
 // versions, but can use the single-COW batch apply and one manifest publish.
-// A coordinated writer must still win the PostgreSQL head CAS before any
-// candidate in the cohort becomes visible.
 func (s *TenantStore) prepareIngestCASCohort(
 	base *graph.Graph,
 	candidates []*ingestBatchCandidate,
@@ -989,7 +927,7 @@ func (s *TenantStore) applyIngestBatchCandidatesIsolatedWithGuards(
 			}
 		} else {
 			if candidate.commit.ID == "" {
-				commitID, err := newCommitID()
+				commitID, err := mutationID(ctx, "ingest_batch")
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1001,7 +939,7 @@ func (s *TenantStore) applyIngestBatchCandidatesIsolatedWithGuards(
 				}
 			}
 			candidate.commit.Version = expectedVersion
-			candidate.commit.CreatedAt = time.Now().UTC()
+			candidate.commit.CreatedAt = mutationTime(ctx)
 		}
 		report, entityNoop, err := current.PreviewStorageEntityNoop(candidate.commit)
 		next := current
@@ -1009,7 +947,7 @@ func (s *TenantStore) applyIngestBatchCandidatesIsolatedWithGuards(
 			next, report, err = current.ApplyCommitStorageCopyWithOptions(candidate.commit, graph.ApplyOptions{})
 		}
 		if err == nil {
-			if relationSchemaCommitCanValidateIncrementally(false, candidate.relationSchema, current.Version) {
+			if relationSchemaCommitCanValidateIncrementally(candidate.relationSchema, current.Version) {
 				err = validateRelationSchemaCommit(next, candidate.relationSchema, report.AffectedEdgeIDs)
 			} else {
 				err = validateRelationSchemaGraph(next, candidate.relationSchema)
@@ -1045,7 +983,7 @@ func (s *TenantStore) applyIngestBatchCandidatesIsolatedWithGuards(
 				Version:       current.Version,
 				HeadCommitID:  currentHeadID,
 				UpdatedAt:     currentUpdatedAt,
-				DataMD5:       loaded.DataMD5,
+				DataHash:      loaded.DataHash,
 			}
 			continue
 		}
@@ -1101,7 +1039,7 @@ func (s *TenantStore) prepareIngestBatchManifest(
 	wait.Add(2)
 	go func() {
 		defer wait.Done()
-		digest, logicalBytes, err := finalGraph.ContentMD5WithLogicalSize()
+		digest, logicalBytes, err := finalGraph.ContentHashWithLogicalSize()
 		hashCh <- hashResult{digest: digest, logicalBytes: logicalBytes, err: err}
 	}()
 	go func() {
@@ -1132,7 +1070,7 @@ func (s *TenantStore) prepareIngestBatchManifest(
 	manifest.CommitSegments = append(append([]CommitSegmentRef(nil), manifest.CommitSegments...), segmented.prepared.ref)
 	manifest.CommitKeys = nil
 	manifest.UpdatedAt = last.CreatedAt
-	manifest.DataMD5 = hashed.digest
+	manifest.DataHash = hashed.digest
 	return manifest, hashed.logicalBytes, segmented.prepared, nil
 }
 
@@ -1162,33 +1100,21 @@ func (s *TenantStore) publishIngestBatch(
 	if ref != expected {
 		return nil, fmt.Errorf("prepared commit segment changed before publish")
 	}
-	var meta ObjectMeta
-	if s.coordinated() {
-		meta, err = s.putCoordinatedIngestBatchManifest(ctx, tenantID, manifest, loaded.Meta, candidates)
-	} else {
-		meta, err = s.putManifestMeta(ctx, tenantID, manifest, loaded.Meta)
-	}
-	if err != nil {
-		s.handleManifestPublishFailureCache(tenantID, loaded, err)
-		return nil, err
-	}
-	s.setWriteCache(tenantID, loadedGraph{
-		Graph:      finalGraph,
-		Manifest:   manifest,
-		Meta:       meta,
-		DataMD5:    manifest.DataMD5,
+	err = s.publishCommittedGraph(ctx, tenantID, loaded, loadedGraph{
+		Graph: finalGraph, Manifest: manifest, DataHash: manifest.DataHash,
 		CommitTail: emptyCommitTailCache(),
 		CacheBytes: writeCacheBytesForGraphWithCommitTail(finalGraph, logicalBytes, emptyCommitTailCache()),
 	})
+	if err != nil {
+		return nil, err
+	}
 	s.advanceIngestBatchRelationSchemaValidation(ctx, tenantID, candidates, manifest.Version)
 	span.SetAttributes(
 		attribute.Int("graphdb.ingest.publish.segment_commits", ref.Count),
 		attribute.Int64("graphdb.ingest.publish.segment_first_version", ref.FirstVersion),
 		attribute.Int64("graphdb.ingest.publish.segment_last_version", ref.LastVersion),
 	)
-	if s.coordinated() {
-		return nil, nil
-	}
+
 	aggregateMutations := graph.Mutations{}
 	aggregateReport := graph.ApplyReport{Changed: true}
 	for _, item := range newItems {
@@ -1205,13 +1131,19 @@ func (s *TenantStore) publishIngestBatch(
 		aggregateReport.AffectedEdgeIDs = append(aggregateReport.AffectedEdgeIDs, candidate.report.AffectedEdgeIDs...)
 	}
 	indexWork = &commitIndexUpdate{
-		before:    loaded.Graph,
-		after:     finalGraph,
-		mutations: aggregateMutations,
-		report:    aggregateReport,
-		version:   manifest.Version,
+		baseVersion: loaded.Manifest.Version,
+		before:      loaded.Graph,
+		after:       finalGraph,
+		mutations:   aggregateMutations,
+		report:      aggregateReport,
+		version:     manifest.Version,
 	}
-	s.enqueueCommitIndexUpdate(tenantID, indexWork)
+	if s.localFileStore() != nil && s.enqueueLocalIngestIndexUpdate(ctx, tenantID, indexWork) {
+		// The WAL and manifest are already durable. Index failures cannot undo
+		// acceptance or publication; reads retain their version-checked fallback.
+		return nil, nil
+	}
+	s.enqueueCommitIndexUpdate(ctx, tenantID, indexWork)
 	return indexWork, nil
 }
 
@@ -1297,7 +1229,6 @@ func (s *TenantStore) preparedIngestBatchPlans(
 	entries []IngestBatchEntry,
 	candidates []*ingestBatchCandidate,
 	base Manifest,
-	baseMeta ObjectMeta,
 	final Manifest,
 ) ([]*IngestPreparedRequest, error) {
 	if base.TenantID == "" {
@@ -1357,57 +1288,30 @@ func (s *TenantStore) preparedIngestBatchPlans(
 		}
 	} else {
 		var err error
-		flushID, err = newCommitID()
+		flushID, err = mutationID(ctx, "ingest_batch")
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	baseToken := coordinatedHeadToken{}
-	if s.coordinated() {
-		var err error
-		baseToken, err = parseCoordinatedHeadToken(baseMeta)
-		if err != nil {
-			return nil, err
-		}
-		acceptedGeneration, err := ingestBatchAcceptedGeneration(entries)
-		if err != nil {
-			return nil, err
-		}
-		if acceptedGeneration == legacyUnboundIngestGeneration && baseToken.Generation > 1 {
-			return nil, fmt.Errorf(
-				"%w: %w: tenant %q legacy WAL record is not bound to current generation %d",
-				ErrTenantDeleted, errIngestGenerationFenced, tenantID, baseToken.Generation,
-			)
-		}
-		if acceptedGeneration > 0 && baseToken.Generation != acceptedGeneration {
-			return nil, fmt.Errorf(
-				"%w: %w: tenant %q WAL generation changed from %d to %d",
-				ErrTenantDeleted, errIngestGenerationFenced, tenantID, acceptedGeneration, baseToken.Generation,
-			)
-		}
-	}
 	plans := make([]*IngestPreparedRequest, len(entries))
 	for _, candidate := range candidates {
 		if candidate.preparedPlan != nil {
-			if candidate.preparedPlan.DataMD5 != final.DataMD5 {
+			if candidate.preparedPlan.DataHash != final.DataHash {
 				return nil, fmt.Errorf("%w: prepared graph digest changed", ErrIngestRepairRequired)
 			}
 			plans[candidate.index] = candidate.preparedPlan
 			continue
 		}
 		plan := &IngestPreparedRequest{
-			FlushID:                  flushID,
-			BaseVersion:              base.Version,
-			BaseHeadCommitID:         base.HeadCommitID,
-			BaseHeadRevision:         baseToken.Revision,
-			BaseGeneration:           baseToken.Generation,
-			BaseWriteContextRevision: baseToken.ContextRevision,
-			FinalVersion:             final.Version,
-			FinalHeadCommitID:        final.HeadCommitID,
-			Result:                   candidate.result,
-			DataMD5:                  final.DataMD5,
-			StartedAt:                candidate.started,
+			FlushID:           flushID,
+			BaseVersion:       base.Version,
+			BaseHeadCommitID:  base.HeadCommitID,
+			FinalVersion:      final.Version,
+			FinalHeadCommitID: final.HeadCommitID,
+			Result:            candidate.result,
+			DataHash:          final.DataHash,
+			StartedAt:         candidate.started,
 		}
 		if candidate.changed {
 			commit := candidate.commit

@@ -7,22 +7,28 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
 
-func buildEdgeShards(g *graph.Graph, version int64) []EdgeShardData {
+func buildEdgeShards(g *graph.Graph, version int64, at ...time.Time) []EdgeShardData {
 	counts := edgeShardCounts(g)
 	now := time.Now().UTC()
+	if len(at) > 0 {
+		now = at[0]
+	}
 	shards := newEdgeShardBuckets(counts, version, now)
-	for _, edge := range g.Edges {
+	for _, edge := range g.Edges.All() {
 		appendEdgeShard(shards, edge)
 	}
 	return finishEdgeShards(shards)
 }
 
-func buildEdgeShardsFromEdges(edges []graph.Edge, version int64) []EdgeShardData {
+func buildEdgeShardsFromEdges(edges []graph.Edge, version int64, at ...time.Time) []EdgeShardData {
 	counts := make(map[string]int, len(edges))
 	for _, edge := range edges {
 		counts[edge.Type+"\x00"+edgeShardID(edge.From)]++
 	}
 	now := time.Now().UTC()
+	if len(at) > 0 {
+		now = at[0]
+	}
 	shards := newEdgeShardBuckets(counts, version, now)
 	for _, edge := range edges {
 		appendEdgeShard(shards, edge)
@@ -76,6 +82,9 @@ func finishEdgeShards(shards map[string]EdgeShardData) []EdgeShardData {
 func edgeShardPackIDs(shards []EdgeShard) map[string]string {
 	items := make([]indexPackItem, 0, len(shards))
 	for _, shard := range shards {
+		if hasIndexRanges(shard.Objects) {
+			continue
+		}
 		items = append(items, indexPackItem{ID: shard.Shard, Group: shard.RelationType, Rows: shard.EdgeCount})
 	}
 	return indexPackMap(planIndexPacks(items))
@@ -86,6 +95,16 @@ func edgeShardDataPackGroups(shards []EdgeShardData) []edgeShardDataPackGroup {
 }
 
 func edgeShardDataPackGroupsWithTargetRows(shards []EdgeShardData, targetRows int) []edgeShardDataPackGroup {
+	var bounded []edgeShardDataPackGroup
+	var legacy []EdgeShardData
+	for _, shard := range shards {
+		if shard.pageRole != "" {
+			bounded = append(bounded, edgeShardDataPackGroup{ID: boundedPageObjectID(shard.Shard, edgeShardContentHash(shard)), Shards: []EdgeShardData{shard}})
+		} else {
+			legacy = append(legacy, shard)
+		}
+	}
+	shards = legacy
 	items := make([]indexPackItem, 0, len(shards))
 	byKey := map[string]EdgeShardData{}
 	for _, shard := range shards {
@@ -94,7 +113,7 @@ func edgeShardDataPackGroupsWithTargetRows(shards []EdgeShardData, targetRows in
 		byKey[key] = shard
 	}
 	groups := planIndexPacksWithLimits(items, targetRows, 0)
-	out := make([]edgeShardDataPackGroup, 0, len(groups))
+	out := bounded
 	for _, group := range groups {
 		packed := edgeShardDataPackGroup{ID: group.ID}
 		for _, item := range group.Items {
@@ -134,7 +153,7 @@ func mergeEdgeShardPack(group edgeShardDataPackGroup) EdgeShardData {
 
 func edgeShardCounts(g *graph.Graph) map[string]int {
 	shards := map[string]int{}
-	for _, edge := range g.Edges {
+	for _, edge := range g.Edges.All() {
 		shards[edge.Type+"\x00"+edgeShardID(edge.From)]++
 	}
 	return shards

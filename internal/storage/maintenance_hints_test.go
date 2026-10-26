@@ -67,7 +67,8 @@ func TestIngestRecoveryWakeSurvivesWorkerCompletion(t *testing.T) {
 			}
 			pending := &ingestPending{envelope: walIngestEnvelope{TenantID: "a", AcceptedAt: time.Now()}, acceptedLSN: 1, retryAttempts: 1,
 				err: &BackpressureError{Reasons: []BackpressureReason{{Code: backpressureReasonCommitTailTooLong}}}}
-			go service.schedule(pending)
+			go service.schedule()
+			service.enqueueCh <- pending
 			defer func() { cancel(); <-service.schedulerOK }()
 			select {
 			case <-service.readyCh:

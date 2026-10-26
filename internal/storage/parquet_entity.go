@@ -15,7 +15,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
-	"github.com/apache/arrow-go/v18/parquet/compress"
 	pqfile "github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 )
@@ -67,7 +66,7 @@ const (
 )
 
 const (
-	parquetEntityPageRowGroupSize  int64 = 512
+	parquetEntityPageRowGroupSize  int64 = 4096
 	parquetEntityPageReadBatchSize int64 = 128
 )
 
@@ -76,61 +75,58 @@ func (s *TenantStore) writeParquetEntityPages(ctx context.Context, tenantID stri
 }
 
 func (s *TenantStore) writeParquetEntityPagesWithOptions(ctx context.Context, tenantID string, pages []EntityPageData, version int64, checkExisting bool) error {
+	writeRecords := s.WriteEntityRecords
+	groups := entityPageDataPackGroups(pages, !writeRecords, s.EntityPagePackMaxBytes)
+	metas, err := s.writeParquetEntityPageGroups(ctx, tenantID, groups, checkExisting)
+	if err != nil || !writeRecords {
+		return err
+	}
 	recordJobs := []entityRecordWriteJob{}
 	currentIDs := map[string]struct{}{}
-	writeRecords := s.WriteEntityRecords
-	for _, group := range entityPageDataPackGroups(pages, !s.WriteEntityRecords, s.EntityPagePackMaxBytes) {
+	for index, group := range groups {
+		for _, page := range group.Pages {
+			pageHash := entityPageContentHash(page)
+			for _, entity := range page.Entities {
+				record := newEntityRecord(tenantID, entity, page.Shard, pageHash, metas[index].ETag, page.Version, page.UpdatedAt)
+				key := s.entityRecordKey(tenantID, entity.ID)
+				currentIDs[entity.ID] = struct{}{}
+				recordJobs = append(recordJobs, entityRecordWriteJob{Key: key, Record: record})
+			}
+		}
+	}
+	if err := s.putEntityRecordBatch(ctx, recordJobs); err != nil {
+		return err
+	}
+	return s.tombstoneStaleEntityRecords(ctx, tenantID, currentIDs, version)
+}
+
+func (s *TenantStore) writeParquetEntityPageGroups(ctx context.Context, tenantID string, groups []entityPageDataPackGroup, checkExisting bool) ([]ObjectMeta, error) {
+	metas := make([]ObjectMeta, len(groups))
+	err := s.runFileWriteJobs(ctx, len(groups), func(workCtx context.Context, index int) error {
+		group := groups[index]
 		for i := range group.Pages {
 			group.Pages[i].TenantID = tenantID
 		}
 		pack := mergeEntityPagePack(group)
 		pack.TenantID = tenantID
 		key := s.parquetEntityPageVersionKey(tenantID, pack.Version, pack.Shard)
+		if pack.pageRole != "" {
+			key = s.parquetEntityPageVersionKey(tenantID, pack.Version, group.ID)
+		}
 		if len(group.Pages) > 1 {
 			key = s.parquetEntityPagePackVersionKey(tenantID, pack.Version, group.ID)
 			if checkExisting {
-				if pageMeta, ok, err := s.existingParquetEntityPagePackMeta(ctx, key, tenantID, group.Pages); err != nil || ok {
-					if err != nil {
-						return err
-					}
-					if writeRecords {
-						for _, page := range group.Pages {
-							pageHash := entityPageContentHash(page)
-							for _, entity := range page.Entities {
-								record := newEntityRecord(tenantID, entity, page.Shard, pageHash, pageMeta.ETag, page.Version, page.UpdatedAt)
-								recordKey := s.entityRecordKey(tenantID, entity.ID)
-								currentIDs[entity.ID] = struct{}{}
-								recordJobs = append(recordJobs, entityRecordWriteJob{Key: recordKey, Record: record})
-							}
-						}
-					}
-					continue
+				if pageMeta, ok, err := s.existingParquetEntityPagePackMeta(workCtx, key, tenantID, group.Pages); err != nil || ok {
+					metas[index] = pageMeta
+					return err
 				}
 			}
 		}
-		pageMeta, err := s.putParquetEntityPageObject(ctx, key, tenantID, pack, checkExisting)
-		if err != nil {
-			return err
-		}
-		if writeRecords {
-			for _, page := range group.Pages {
-				pageHash := entityPageContentHash(page)
-				for _, entity := range page.Entities {
-					record := newEntityRecord(tenantID, entity, page.Shard, pageHash, pageMeta.ETag, page.Version, page.UpdatedAt)
-					key := s.entityRecordKey(tenantID, entity.ID)
-					currentIDs[entity.ID] = struct{}{}
-					recordJobs = append(recordJobs, entityRecordWriteJob{Key: key, Record: record})
-				}
-			}
-		}
-	}
-	if !writeRecords {
-		return nil
-	}
-	if err := s.putEntityRecordBatch(ctx, recordJobs); err != nil {
+		pageMeta, err := s.putParquetEntityPageObject(workCtx, key, tenantID, pack, checkExisting)
+		metas[index] = pageMeta
 		return err
-	}
-	return s.tombstoneStaleEntityRecords(ctx, tenantID, currentIDs, version)
+	})
+	return metas, err
 }
 
 func (s *TenantStore) putParquetEntityPage(ctx context.Context, tenantID string, page EntityPageData) (ObjectMeta, error) {
@@ -228,28 +224,63 @@ func marshalParquetEntityPage(ctx context.Context, page EntityPageData) ([]byte,
 	schema := parquetEntityPageArrowSchema()
 	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
 	defer builder.Release()
+	pageUpdatedAt := formatParquetTime(page.UpdatedAt)
 
-	for _, entity := range page.Entities {
-		rowShard := page.Shard
-		if isIndexPackID(page.Shard) {
-			rowShard = entityShardID(entity.ID)
+	// Physical shard locality lets min/max statistics skip unrelated row groups.
+	// Keep page.Entities in its canonical order for logical content hashes.
+	type rowPosition struct {
+		index int
+		shard string
+	}
+	var order []rowPosition
+	if isIndexPackID(page.Shard) {
+		order = make([]rowPosition, len(page.Entities))
+		for i, entity := range page.Entities {
+			order[i] = rowPosition{index: i, shard: entityShardID(entity.ID)}
 		}
+		sort.Slice(order, func(i, j int) bool {
+			if order[i].shard != order[j].shard {
+				return order[i].shard < order[j].shard
+			}
+			return page.Entities[order[i].index].ID < page.Entities[order[j].index].ID
+		})
+	}
+	var shardRowEnds []int64
+	lastShard := ""
+	for i := range page.Entities {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		entity := page.Entities[i]
+		rowShard := page.Shard
+		if order != nil {
+			entity = page.Entities[order[i].index]
+			rowShard = order[i].shard
+		}
+		if i > 0 && rowShard != lastShard {
+			shardRowEnds = append(shardRowEnds, int64(builder.Field(0).Len()))
+		}
+		lastShard = rowShard
 		rows, err := entityPageRows(entity)
 		if err != nil {
 			return nil, err
 		}
+		createdAt := formatParquetTime(entity.CreatedAt)
+		updatedAt := formatParquetTime(entity.UpdatedAt)
 		for _, row := range rows {
 			builder.Field(parquetEntityColumnTenantID).(*array.StringBuilder).Append(page.TenantID)
 			builder.Field(parquetEntityColumnShard).(*array.StringBuilder).Append(rowShard)
 			builder.Field(parquetEntityColumnPageVersion).(*array.Int64Builder).Append(page.Version)
-			builder.Field(parquetEntityColumnPageUpdatedAt).(*array.StringBuilder).Append(formatParquetTime(page.UpdatedAt))
+			builder.Field(parquetEntityColumnPageUpdatedAt).(*array.StringBuilder).Append(pageUpdatedAt)
 			builder.Field(parquetEntityColumnID).(*array.StringBuilder).Append(entity.ID)
 			builder.Field(parquetEntityColumnKind).(*array.StringBuilder).Append(entity.Kind)
 			builder.Field(parquetEntityColumnSource).(*array.StringBuilder).Append(entity.Source)
 			builder.Field(parquetEntityColumnExternalID).(*array.StringBuilder).Append(entity.ExternalID)
 			builder.Field(parquetEntityColumnEntityVersion).(*array.Int64Builder).Append(entity.Version)
-			builder.Field(parquetEntityColumnEntityCreatedAt).(*array.StringBuilder).Append(formatParquetTime(entity.CreatedAt))
-			builder.Field(parquetEntityColumnEntityUpdatedAt).(*array.StringBuilder).Append(formatParquetTime(entity.UpdatedAt))
+			builder.Field(parquetEntityColumnEntityCreatedAt).(*array.StringBuilder).Append(createdAt)
+			builder.Field(parquetEntityColumnEntityUpdatedAt).(*array.StringBuilder).Append(updatedAt)
 			builder.Field(parquetEntityColumnConfidence).(*array.Float64Builder).Append(entity.Confidence)
 			builder.Field(parquetEntityColumnSourceRank).(*array.Int64Builder).Append(int64(entity.SourceRank))
 			builder.Field(parquetEntityColumnSplitFrom).(*array.StringBuilder).Append(entity.SplitFrom)
@@ -277,27 +308,57 @@ func marshalParquetEntityPage(ctx context.Context, page EntityPageData) ([]byte,
 
 	record := builder.NewRecordBatch()
 	defer record.Release()
-	table := array.NewTableFromRecords(schema, []arrow.RecordBatch{record})
-	defer table.Release()
-
 	var buf bytes.Buffer
-	rowGroupSize := parquetEntityPageRowGroupSize
-	if table.NumRows() > 0 && table.NumRows() < rowGroupSize {
-		rowGroupSize = table.NumRows()
-	}
-	if rowGroupSize < 1 {
-		rowGroupSize = 1
-	}
-	writerProps := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy))
+	writerProps := parquetDataWriterProperties(schema)
 	arrowProps := pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema(), pqarrow.WithAllocator(memory.DefaultAllocator))
-	if err := pqarrow.WriteTable(table, &buf, rowGroupSize, writerProps, arrowProps); err != nil {
+	writer, err := pqarrow.NewFileWriter(schema, &buf, writerProps, arrowProps)
+	if err != nil {
+		return nil, err
+	}
+	defer writer.Close()
+	// Align larger shards while avoiding a wide footer for each tiny shard.
+	// Small packs retain the existing 512-row statistics-pruning granularity.
+	shardRowEnds = append(shardRowEnds, record.NumRows())
+	rowGroupSize := parquetEntityPageRowGroupSize
+	previousEnd := int64(0)
+	for _, end := range shardRowEnds {
+		if end-previousEnd < 512 {
+			shardRowEnds = []int64{record.NumRows()}
+			rowGroupSize = 512
+			break
+		}
+		previousEnd = end
+	}
+	start := int64(0)
+	for _, end := range shardRowEnds {
+		for start < end {
+			stop := min(start+rowGroupSize, end)
+			slice := record.NewSlice(start, stop)
+			err := writer.Write(slice)
+			slice.Release()
+			if err != nil {
+				return nil, err
+			}
+			start = stop
+		}
+	}
+	if record.NumRows() == 0 {
+		if err := writer.Write(record); err != nil {
+			return nil, err
+		}
+	}
+	if err := writer.Close(); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), objectContextErr(ctx)
 }
 
 func decodeParquetEntityPage(ctx context.Context, data []byte, tenantID string, shard string, version int64) (EntityPageData, error) {
-	reader, err := pqfile.NewParquetReader(bytes.NewReader(data))
+	return decodeParquetEntityPageReader(ctx, bytes.NewReader(data), tenantID, shard, version)
+}
+
+func decodeParquetEntityPageReader(ctx context.Context, source parquet.ReaderAtSeeker, tenantID string, shard string, version int64) (EntityPageData, error) {
+	reader, err := pqfile.NewParquetReader(source)
 	if err != nil {
 		return EntityPageData{}, err
 	}
@@ -481,8 +542,11 @@ type parquetEntityPageColumnSet struct {
 }
 
 func entityPageRows(entity graph.Entity) ([]entityPageRow, error) {
-	entity = graph.CopyEntity(entity)
-	rows := []entityPageRow{}
+	rowCount := len(entity.Fields) + len(entity.FieldSources) + len(entity.Identity) + len(entity.Sources) + len(entity.MergedFrom)
+	if entity.ExistenceSource != nil {
+		rowCount++
+	}
+	rows := make([]entityPageRow, 0, max(1, rowCount))
 	fieldNames := sortedAnyMapKeys(entity.Fields)
 	for i, field := range fieldNames {
 		value, err := parquetValueFromAny(entity.Fields[field])
@@ -924,6 +988,13 @@ func (s *TenantStore) borrowValidatedParquetEntityPageObject(ctx context.Context
 }
 
 func (s *TenantStore) withParquetEntityPageObject(ctx context.Context, tenantID string, version int64, spec EntityPageSpec, visit func(EntityPageData, string, bool) error) (bool, error) {
+	if hasIndexRanges(spec.Objects) {
+		page, ok, err := s.loadEntityRangePage(ctx, tenantID, version, spec)
+		if err != nil || !ok {
+			return ok, err
+		}
+		return true, visit(page, "", true)
+	}
 	traceStats := entityPageVisitTraceStatsFromContext(ctx)
 	key := firstIndexObjectKey(spec.Objects, "page", s.parquetEntityPageVersionKey(tenantID, version, spec.Shard))
 	if entry, revalidate, ok := s.borrowCachedEntityPage(tenantID, version, key, spec.ContentHash, spec.SchemaHash); ok {
@@ -967,6 +1038,17 @@ func (s *TenantStore) withParquetEntityPageObject(ctx context.Context, tenantID 
 	}
 	if traceStats != nil {
 		traceStats.decodedCacheMisses++
+	}
+	if exclusiveFileStore(s.Objects) != nil {
+		loaded, err := s.loadLocalEntityPage(ctx, tenantID, version, spec, EntityScanOptions{}, scanCursor{})
+		if err != nil || !loaded.available {
+			return loaded.available, err
+		}
+		readable := entityPageReadable(loaded.page, tenantID, version, spec)
+		if readable {
+			s.putCachedEntityPage(tenantID, version, key, spec.ContentHash, spec.SchemaHash, loaded.page, "")
+		}
+		return true, visit(loaded.page, "", readable)
 	}
 	data, meta, ok, cached, err := s.loadParquetEntityPageObjectBytes(ctx, tenantID, version, spec)
 	if err != nil || !ok {

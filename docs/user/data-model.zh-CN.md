@@ -1,9 +1,11 @@
 # 数据模型
 
+适用于 **GGraphDB 2.4.2**；[发行验证](../validation-v2.4.2.md)与[版本边界](../naming-and-compatibility.zh-CN.md)。
+
 [English](data-model.md)
 
 GGraphDB 为每个租户保存一张当前态属性知识图谱，不提供历史版本查询；每次
-读取观察一个 manifest snapshot 版本。GGraphDB 1.1 不提供 RDF/OWL 存储、
+读取观察一个 manifest snapshot 版本。GGraphDB 2.x 不提供 RDF/OWL 存储、
 SPARQL、本体推理或向量检索。
 
 核心模型与具体领域无关：应用可以只使用无模式实体和类型化边，不必定义实体
@@ -19,8 +21,9 @@ SPARQL、本体推理或向量检索。
 - entity page 和按 ID 的实体记录；
 - edge shard；
 - 持久化二级索引；
-- source policy、tenant config、saved query、task、dead letter 和 reader
-  heartbeat。
+- source policy、tenant config、saved query、task 和 dead letter。
+
+本地读视图保护及兼容 reader 状态在进程内管理，GC 不依赖持久化的远端 reader heartbeat。
 
 ## 实体类型（`CIType` 兼容别名）
 
@@ -109,7 +112,7 @@ SPARQL、本体推理或向量检索。
 
 ## 关系属性 Schema
 
-GGraphDB 1.1 可以为已有关系类型选择性定义边属性校验和默认值：
+GGraphDB 2.x 可以为已有关系类型选择性定义边属性校验和默认值：
 
 ```json
 {
@@ -188,19 +191,9 @@ edge:<sha256(type + "\x00" + from + "\x00" + to) first 32 hex chars>
 每个可见 commit 都会增加租户 manifest 的 `version`。读响应包含其观察到的
 版本；读后写场景使用 `min_version`。
 
-如果写入后的 MD5 与当前图一致，GGraphDB 返回 `skipped=true`，不会发布
+如果写入后的 logical content hash 与当前图一致，GGraphDB 返回 `skipped=true`，不会发布
 新 commit。
 
-## 1.0 数据兼容性
+## 2.0 数据格式
 
-1.1 保持核心 manifest、snapshot、commit、entity、edge 和 Parquet 的对象
-布局版本为 2：
-
-- `EntityType` 只是已有 `CIType` 对象的 API/代码别名；
-- 标签编码在普通实体字段 `fields.__graphdb_labels` 中，1.1 API 同时以顶层
-  `labels` 便捷字段暴露；
-- 关系属性 schema 和反向邻接产物放在
-  `tenants/<tenant>/extensions/v1.1/` 下。
-因此 1.0 或 1.1 reader 可以继续读取核心图，并忽略保留字段和扩展
-sidecar。1.0 writer 不会执行 1.1 关系属性校验，所以受 schema 管理的边应
-继续由 1.1 或更高版本 writer 写入。
+2.0 使用本地数据布局和 `data_hash` 契约，见[版本边界](../naming-and-compatibility.zh-CN.md)。2.3.1 沿用 2.0/2.1/2.2 的单机格式，复用目录前须停止旧进程；Raft 另有协议与目录角色要求。替换 1.x 时须使用新目录；不提供 1.x 迁移，也不允许不同进程或版本同时写入。

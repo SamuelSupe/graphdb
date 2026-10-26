@@ -12,7 +12,7 @@ func materializedKindPageAvailable(
 	request Request,
 	plan Plan,
 ) bool {
-	return len(g.Entities) > 0 &&
+	return g.Entities.Len() > 0 &&
 		plan.Strategy == "kind-scan" &&
 		canPageMatchEarly(request)
 }
@@ -47,21 +47,23 @@ func executeMaterializedKindPage(
 			err := budget.measure(
 				"filter-project",
 				"",
-				len(g.Entities),
+				g.Entities.Len(),
 				func() (int, error) {
-					for _, entity := range g.Entities {
+					err := g.VisitEntitiesByID(request.Kind, "", func(entity graph.Entity) (bool, error) {
 						if err := budget.add(1); err != nil {
-							return ids.Len(), err
+							return false, err
 						}
 						budget.scanned++
-						if (request.Kind != "" && entity.Kind != request.Kind) ||
-							!requestEntityMatches(request, entity) ||
-							(afterID != "" &&
-								compareEntityPageOrder(entity.ID, afterID, order) <= 0) {
-							continue
+						if !requestEntityMatches(&request, &entity) || (afterID != "" && compareEntityPageOrder(entity.ID, afterID, order) <= 0) {
+							return true, nil
 						}
 						addBoundedEntityID(&ids, entity.ID, keep)
+						return true, nil
+					})
+					if err != nil {
+						return ids.Len(), err
 					}
+
 					return ids.Len(), nil
 				},
 			)
@@ -122,7 +124,7 @@ func executeMaterializedIdentityPage(
 							return false, err
 						}
 						budget.scanned++
-						if !requestEntityMatches(request, entity) {
+						if !requestEntityMatches(&request, &entity) {
 							return true, nil
 						}
 						matched = append(matched, graph.CopyEntity(entity))
@@ -164,10 +166,10 @@ func validateMaterializedMatchCursor(
 	if !ok {
 		return "", invalidCursorAfter(cursor)
 	}
-	entity, ok := g.Entities[id]
+	entity, ok := g.Entities.Get(id)
 	if !ok ||
 		(request.Kind != "" && entity.Kind != request.Kind) ||
-		!requestEntityMatches(request, entity) {
+		!requestEntityMatches(&request, &entity) {
 		return "", invalidCursorAfter(cursor)
 	}
 	return id, nil

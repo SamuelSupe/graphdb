@@ -1,8 +1,7 @@
 package storage
 
 import (
-	"encoding/json"
-	"fmt"
+	"context"
 	"sort"
 	"strings"
 	"time"
@@ -45,6 +44,21 @@ func (s *TenantStore) decorateIndexCatalog(catalog *IndexCatalog, tenantID strin
 	edgePackIDs := edgeShardPackIDs(catalog.EdgeShards)
 	for i := range catalog.EdgeShards {
 		shard := &catalog.EdgeShards[i]
+		if hasIndexRanges(shard.Objects) {
+			shard.RowCount = shard.EdgeCount
+			shard.Format = IndexFormatParquet
+			shard.Codec, shard.SchemaHash = parquetEdgeRangeCodec, parquetEdgeShardSchemaHash()
+			for j := range shard.Objects {
+				object := &shard.Objects[j]
+				object.Format, object.Codec, object.SchemaHash = IndexFormatParquet, parquetEdgeShardCodec, shard.SchemaHash
+				if object.Key == "" {
+					object.Key = s.parquetEdgeShardVersionKey(tenantID, catalog.Version, shard.RelationType, boundedPageObjectID(shard.Shard, object.ContentHash))
+				}
+			}
+			finishRangeBounds(shard.Objects)
+			shard.ContentHash = rangeObjectsHash(shard.Objects)
+			continue
+		}
 		shard.Format = IndexFormatParquet
 		shard.RowCount = shard.EdgeCount
 		packID := edgePackIDs[shard.RelationType+"\x00"+shard.Shard]
@@ -52,16 +66,31 @@ func (s *TenantStore) decorateIndexCatalog(catalog *IndexCatalog, tenantID strin
 		if packID != "" && packID != shard.Shard {
 			key = s.parquetEdgeShardPackVersionKey(tenantID, catalog.Version, shard.RelationType, packID)
 		}
-		shard.Codec = parquetEdgeShardCodec
+		shard.Codec = parquetEdgeSingleCodec
 		shard.SchemaHash = parquetEdgeShardSchemaHash()
 		shard.Objects = []IndexObject{{Role: "shard", Key: key, Format: IndexFormatParquet, Codec: parquetEdgeShardCodec, RowCount: shard.EdgeCount, ContentHash: shard.ContentHash, SchemaHash: shard.SchemaHash}}
 	}
 	entityPackIDs := entityPagePackIDs(catalog.EntityPages, !s.WriteEntityRecords, s.EntityPagePackMaxBytes)
 	for i := range catalog.EntityPages {
 		page := &catalog.EntityPages[i]
+		if hasIndexRanges(page.Objects) {
+			page.RowCount = page.EntityCount
+			page.Format = IndexFormatParquet
+			page.Codec, page.SchemaHash = parquetEntityRangeCodec, parquetEntityPageSchemaHash()
+			for j := range page.Objects {
+				object := &page.Objects[j]
+				object.Format, object.Codec, object.SchemaHash = IndexFormatParquet, parquetEntityPageCodec, page.SchemaHash
+				if object.Key == "" {
+					object.Key = s.parquetEntityPageVersionKey(tenantID, catalog.Version, boundedPageObjectID(page.Shard, object.ContentHash))
+				}
+			}
+			finishRangeBounds(page.Objects)
+			page.ContentHash = rangeObjectsHash(page.Objects)
+			continue
+		}
 		page.Format = IndexFormatParquet
 		page.RowCount = page.EntityCount
-		page.Codec = parquetEntityPageCodec
+		page.Codec = parquetEntitySingleCodec
 		page.SchemaHash = parquetEntityPageSchemaHash()
 		packID := entityPackIDs["entities\x00"+page.Shard]
 		key := s.parquetEntityPageVersionKey(tenantID, catalog.Version, page.Shard)
@@ -72,8 +101,8 @@ func (s *TenantStore) decorateIndexCatalog(catalog *IndexCatalog, tenantID strin
 	}
 }
 
-func buildSecondaryIndexesWithDefinitions(g *graph.Graph, version int64, definitions []IndexDefinition) ([]SecondaryIndex, error) {
-	now := time.Now().UTC()
+func secondaryIndexDefinitions(g *graph.Graph, version int64, definitions []IndexDefinition, at ...time.Time) ([]SecondaryIndex, error) {
+	now := artifactTime(at)
 	indexes := map[string]SecondaryIndex{}
 	for _, ciType := range g.ListCITypes() {
 		fields, err := g.EffectiveFields(ciType.Name)
@@ -94,7 +123,6 @@ func buildSecondaryIndexesWithDefinitions(g *graph.Graph, version int64, definit
 				UpdatedAt:     now,
 				hashCanonical: true,
 			}
-			addEntitiesToIndex(g, &index)
 			indexes[index.Kind+"\x00"+index.Field] = index
 		}
 	}
@@ -112,7 +140,6 @@ func buildSecondaryIndexesWithDefinitions(g *graph.Graph, version int64, definit
 		if existing, ok := indexes[index.Kind+"\x00"+index.Field]; ok && existing.Unique {
 			index.Unique = true
 		}
-		addEntitiesToIndex(g, &index)
 		indexes[index.Kind+"\x00"+index.Field] = index
 	}
 	items := make([]SecondaryIndex, 0, len(indexes))
@@ -127,24 +154,38 @@ func buildSecondaryIndexesWithDefinitions(g *graph.Graph, version int64, definit
 	return items, nil
 }
 
+func buildSecondaryIndexesWithDefinitions(g *graph.Graph, version int64, definitions []IndexDefinition, at ...time.Time) ([]SecondaryIndex, error) {
+	indexes, err := secondaryIndexDefinitions(g, version, definitions, at...)
+	if err != nil {
+		return nil, err
+	}
+	for i := range indexes {
+		addEntitiesToIndex(g, &indexes[i])
+	}
+	return indexes, nil
+}
+
 func addEntitiesToIndex(g *graph.Graph, index *SecondaryIndex) {
-	for id, entity := range g.Entities {
+	_ = addEntitiesToIndexContext(context.Background(), g, index)
+}
+
+func addEntitiesToIndexContext(ctx context.Context, g *graph.Graph, index *SecondaryIndex) error {
+	// The kind's ID order is shared by every field and graph snapshot. Avoid
+	// revisiting unrelated kinds and sorting every postings bucket again.
+	return g.VisitEntitiesByID(index.Kind, "", func(entity graph.Entity) (bool, error) {
+		if err := objectContextErr(ctx); err != nil {
+			return false, err
+		}
 		if entity.Kind != index.Kind {
-			continue
+			return true, nil
 		}
-		value, ok := entity.Fields[index.Field]
-		if !ok {
-			continue
+		if value, present := entity.Fields[index.Field]; present {
+			if key, ok := graph.ScalarIndexKey(value); ok {
+				index.Values[key] = append(index.Values[key], entity.ID)
+			}
 		}
-		key, ok := secondaryIndexValue(value)
-		if !ok {
-			continue
-		}
-		index.Values[key] = append(index.Values[key], id)
-	}
-	for key := range index.Values {
-		sort.Strings(index.Values[key])
-	}
+		return true, nil
+	})
 }
 
 type secondaryIndexSummaryData struct {
@@ -195,32 +236,4 @@ func splitShard(value string) (string, string) {
 		}
 	}
 	return value, "default"
-}
-
-func secondaryIndexValue(value any) (string, bool) {
-	switch typed := value.(type) {
-	case nil:
-		return "null", true
-	case string:
-		return "s:" + typed, true
-	case bool:
-		if typed {
-			return "b:true", true
-		}
-		return "b:false", true
-	case float64:
-		return fmt.Sprintf("n:%g", typed), true
-	case int:
-		return fmt.Sprintf("n:%d", typed), true
-	case int64:
-		return fmt.Sprintf("n:%d", typed), true
-	case json.Number:
-		value, err := typed.Float64()
-		if err != nil {
-			return "", false
-		}
-		return fmt.Sprintf("n:%g", value), true
-	default:
-		return "", false
-	}
 }

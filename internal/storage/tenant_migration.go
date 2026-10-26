@@ -40,6 +40,10 @@ type TenantMigrationObject struct {
 	SHA256    string `json:"sha256,omitempty"`
 }
 
+// CopyTenantObjects stages and validates a pinned tenant before replacement.
+// An exclusively opened local target uses recoverable directory publication;
+// other object stores publish individual objects and cannot guarantee atomic
+// replacement on target IO failure. DryRun inventories objects without validation.
 func CopyTenantObjects(ctx context.Context, source *TenantStore, sourceTenantID string, target *TenantStore, targetTenantID string, options TenantMigrationOptions) (TenantMigrationReport, error) {
 	if source == nil || target == nil {
 		return TenantMigrationReport{}, fmt.Errorf("source and target stores are required")
@@ -57,7 +61,7 @@ func CopyTenantObjects(ctx context.Context, source *TenantStore, sourceTenantID 
 		return TenantMigrationReport{}, fmt.Errorf("cross-tenant migration rewrites embedded tenant ids; use tenant backup/restore instead")
 	}
 
-	started := time.Now().UTC()
+	started := mutationTime(ctx)
 	sourcePrefix := source.tenantObjectPrefix(sourceTenantID)
 	targetPrefix := target.tenantObjectPrefix(targetTenantID)
 	report := TenantMigrationReport{
@@ -75,17 +79,6 @@ func CopyTenantObjects(ctx context.Context, source *TenantStore, sourceTenantID 
 		return report, fmt.Errorf(
 			"%w: source and target tenant locations are identical",
 			ErrConflict,
-		)
-	}
-	if target.coordinated() && !options.DryRun {
-		return copyTenantObjectsCoordinated(
-			ctx,
-			source,
-			sourceTenantID,
-			target,
-			targetTenantID,
-			options,
-			report,
 		)
 	}
 
@@ -117,9 +110,14 @@ func CopyTenantObjects(ctx context.Context, source *TenantStore, sourceTenantID 
 		if !found {
 			return report, ErrNotFound
 		}
-		report.FinishedAt = time.Now().UTC()
+		report.FinishedAt = mutationTime(ctx)
 		return report, nil
 	}
+	release, err := source.PinReadView(ctx, sourceTenantID)
+	if err != nil {
+		return report, err
+	}
+	defer release()
 	sourceManifest, meta, err := source.getManifest(ctx, sourceTenantID)
 	if err != nil {
 		return report, err
@@ -127,6 +125,13 @@ func CopyTenantObjects(ctx context.Context, source *TenantStore, sourceTenantID 
 	if !meta.Exists {
 		return report, ErrNotFound
 	}
+	return copyTenantMigrationStaged(ctx, source, sourceTenantID, target, targetTenantID, options, report, sourceManifest)
+}
+
+func copyTenantObjects(ctx context.Context, source *TenantStore, sourceTenantID string, target *TenantStore, targetTenantID string, options TenantMigrationOptions, report TenantMigrationReport, sourceManifest Manifest) (TenantMigrationReport, error) {
+	sourcePrefix := source.tenantObjectPrefix(sourceTenantID)
+	targetPrefix := target.tenantObjectPrefix(targetTenantID)
+	var err error
 	report.TargetExists, err = target.tenantDataExists(ctx, targetTenantID)
 	if err != nil {
 		return report, err
@@ -276,7 +281,7 @@ func CopyTenantObjects(ctx context.Context, source *TenantStore, sourceTenantID 
 	if !found || !manifestFound {
 		return report, fmt.Errorf("source tenant %q has no manifest object", sourceTenantID)
 	}
-	manifest := cloneTenantMigrationManifest(sourceManifest)
+	manifest := cloneManifest(sourceManifest)
 	rewriteTenantMigrationManifest(
 		&manifest,
 		targetTenantID,
@@ -301,16 +306,8 @@ func CopyTenantObjects(ctx context.Context, source *TenantStore, sourceTenantID 
 	if err := target.addTenantToRegistry(targetCtx, targetTenantID); err != nil {
 		return report, err
 	}
-	report.FinishedAt = time.Now().UTC()
+	report.FinishedAt = mutationTime(ctx)
 	return report, nil
-}
-
-func cloneTenantMigrationManifest(manifest Manifest) Manifest {
-	manifest.CommitKeys = append([]string(nil), manifest.CommitKeys...)
-	manifest.CommitSegments = append(
-		[]CommitSegmentRef(nil), manifest.CommitSegments...,
-	)
-	return manifest
 }
 
 func tenantMigrationObjectNeedsRewrite(relative string) bool {
@@ -379,6 +376,17 @@ func (s *TenantStore) rewriteTenantMigrationObject(ctx context.Context, data []b
 				catalog.EntityPages[i].Objects[j].Key = rewriteTenantObjectKey(catalog.EntityPages[i].Objects[j].Key, sourcePrefix, targetPrefix)
 			}
 		}
+		for i := range catalog.EntityPages {
+			if hasIndexRanges(catalog.EntityPages[i].Objects) {
+				catalog.EntityPages[i].ContentHash = rangeObjectsHash(catalog.EntityPages[i].Objects)
+			}
+		}
+		for i := range catalog.EdgeShards {
+			if hasIndexRanges(catalog.EdgeShards[i].Objects) {
+				catalog.EdgeShards[i].ContentHash = rangeObjectsHash(catalog.EdgeShards[i].Objects)
+			}
+		}
+		catalog.contentHash = ""
 		rewritten, err := marshalParquetIndexCatalog(ctx, catalog)
 		return rewritten, true, err
 	case relative == "extensions/v1.1/reverse-index/catalog.json":
@@ -390,6 +398,11 @@ func (s *TenantStore) rewriteTenantMigrationObject(ctx context.Context, data []b
 		for i := range catalog.EdgeShards {
 			for j := range catalog.EdgeShards[i].Objects {
 				catalog.EdgeShards[i].Objects[j].Key = rewriteTenantObjectKey(catalog.EdgeShards[i].Objects[j].Key, sourcePrefix, targetPrefix)
+			}
+		}
+		for i := range catalog.EdgeShards {
+			if hasIndexRanges(catalog.EdgeShards[i].Objects) {
+				catalog.EdgeShards[i].ContentHash = rangeObjectsHash(catalog.EdgeShards[i].Objects)
 			}
 		}
 		rewritten, err := json.Marshal(catalog)

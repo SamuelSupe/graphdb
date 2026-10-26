@@ -76,17 +76,12 @@ func TestCommitTracesIncrementalIndexUpdatePhases(t *testing.T) {
 		t.Fatal("incremental entity pages = 0, want at least one")
 	}
 
+	// Range-page updates no longer rebuild each entity shard from the graph.
+	// Validate the new pipeline's stable phases and the published catalog.
 	for _, name := range []string{
 		"graphdb.storage.index_update.ensure_current_before_build",
 		"graphdb.storage.index_update.build_secondary_indexes",
 		"graphdb.storage.index_update.build_entity_pages",
-		"graphdb.storage.index_update.entity_pages.plan",
-		"graphdb.storage.index_update.entity_pages.collect_from_graph",
-		"graphdb.storage.index_update.entity_pages.merge_changes",
-		"graphdb.storage.index_update.entity_pages.sort",
-		"graphdb.storage.index_update.entity_pages.content_hash",
-		"graphdb.storage.index_update.entity_pages.decorate_catalog",
-		"graphdb.storage.index_update.entity_pages.merge_specs",
 		"graphdb.storage.index_update.build_edge_shards",
 		"graphdb.storage.index_update.sort_catalog",
 		"graphdb.storage.index_update.write_secondary_indexes",
@@ -95,35 +90,16 @@ func TestCommitTracesIncrementalIndexUpdatePhases(t *testing.T) {
 		"graphdb.storage.index_update.ensure_current_before_publish",
 		"graphdb.storage.index_update.publish_catalog",
 		"graphdb.storage.index_update.ensure_current_after_publish",
-		"graphdb.storage.index_catalog.marshal",
-		"graphdb.storage.index_catalog.publish_versions",
-		"graphdb.storage.index_catalog.publish_current",
 	} {
 		requireStorageSpan(t, spans, name)
 	}
-
-	marshal := requireStorageSpan(t, spans, "graphdb.storage.index_catalog.marshal")
-	if encoded := storageSpanInt64(t, marshal, "graphdb.index_catalog.encoded_bytes"); encoded == 0 {
-		t.Fatal("encoded index catalog bytes = 0")
+	pages := requireStorageSpan(t, spans, "graphdb.storage.index_update.build_entity_pages")
+	assertStorageSpanAttribute(t, pages, "graphdb.index_update.phase_success", true)
+	if built := storageSpanInt64(t, pages, "graphdb.index_update.entity_pages_built"); built == 0 {
+		t.Fatal("incremental update built no entity pages")
 	}
-
-	collectPages := requireStorageSpan(t, spans, "graphdb.storage.index_update.entity_pages.collect_from_graph")
-	assertStorageSpanAttribute(t, collectPages, "graphdb.index_update.phase_success", true)
-	assertStorageSpanAttribute(t, collectPages, "graphdb.index_update.entity_pages.source_version", result.Version)
-	assertStorageSpanAttribute(t, collectPages, "graphdb.index_update.entity_pages.graph_entities_scanned", int64(1))
-	assertStorageSpanAttribute(t, collectPages, "graphdb.index_update.entity_pages.entities_collected", int64(1))
-	if reads := objects.CountContains("/entities/pages/"); reads != 0 {
-		t.Fatalf("incremental rebuild read %d previous entity page objects, want none", reads)
+	catalog, _, err := store.getIndexCatalogForWriteWithMeta(ctx, "tenant-a")
+	if err != nil || catalog.Version != result.Version {
+		t.Fatalf("published catalog version=%d want=%d err=%v", catalog.Version, result.Version, err)
 	}
-	for _, span := range spans {
-		if span.Name() == "graphdb.storage.index_update.entity_pages.load_previous" {
-			t.Fatal("graph-based rebuild still reported a previous-page load phase")
-		}
-	}
-	buildPages := requireStorageSpan(t, spans, "graphdb.storage.index_update.build_entity_pages")
-	assertStorageSpanAttribute(t, buildPages, "graphdb.index_update.entity_pages.build_source", "graph")
-	assertStorageSpanAttribute(t, buildPages, "graphdb.index_update.entity_pages.object_loads", int64(0))
-	assertStorageSpanAttribute(t, buildPages, "graphdb.index_update.entity_pages.parquet_decodes", int64(0))
-	assertStorageSpanAttribute(t, buildPages, "graphdb.index_update.entity_pages.changed_shards", int64(1))
-	assertStorageSpanAttribute(t, buildPages, "graphdb.index_update.entity_pages.entities_output", int64(1))
 }

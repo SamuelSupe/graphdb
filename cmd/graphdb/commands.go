@@ -13,20 +13,19 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/bootstrap"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/buildinfo"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/config"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/ha"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/httpapi"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/observability"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/sharding"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
 
 const (
 	httpShutdownTimeout           = 10 * time.Second
-	asyncCommitShutdownTimeout    = 30 * time.Second
-	maintenanceShutdownTimeout    = 5 * time.Second
-	writerLeaseReleaseTimeout     = 10 * time.Second
 	backgroundTaskShutdownTimeout = 30 * time.Second
 )
 
-func run(args []string) error {
+func run(args []string) (err error) {
 	if len(args) == 0 {
 		printHelp()
 		return nil
@@ -43,51 +42,39 @@ func run(args []string) error {
 		printHelp()
 		return nil
 	}
+	if command.kind == commandCoordinator {
+		return fmt.Errorf("coordinator commands are unsupported in the local disk edition")
+	}
+	if command.kind == commandRouter {
+		cfg, err := config.LoadRouter()
+		if err != nil {
+			return err
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		router := sharding.NewRouter(cfg.Catalog, cfg.Token)
+		defer router.Client.HTTP.CloseIdleConnections()
+		return runHTTPServer(ctx, newHTTPServerWithHandler(cfg.Addr, router), httpShutdownTimeout)
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		return err
+	}
+	if command.kind == commandRecovery {
+		return runRuntimeRecovery(args, cfg)
+	}
+	if cfg.Raft.Enabled && command.kind != commandServe {
+		return fmt.Errorf("offline commands are disabled in HA mode; use the cluster HTTP API")
 	}
 	runtime, err := bootstrap.NewStorageRuntime(context.Background(), cfg)
 	if err != nil {
 		return err
 	}
-	defer runtime.Close()
+	defer func() { err = errors.Join(err, runtime.Close()) }()
 	store := runtime.Store
-	coordinator := runtime.Coordinator
-	if command.kind == commandCoordinator {
-		return coordinatorCommand(args[1:], store, coordinator)
-	}
-	if coordinator != nil {
-		store.SetCoordinator(coordinator)
-		startupTimeout := cfg.ReadinessTimeout
-		if startupTimeout <= 0 {
-			startupTimeout = 2 * time.Second
-		}
-		startupCtx, cancel := context.WithTimeout(context.Background(), startupTimeout)
-		schemaErr := coordinator.CheckSchema(startupCtx)
-		cancel()
-		walServe := command.kind == commandServe && cfg.IngestMode == "wal"
-		if schemaErr != nil && !(walServe &&
-			(errors.Is(schemaErr, storage.ErrCoordinatorUnavailable) ||
-				errors.Is(schemaErr, context.DeadlineExceeded))) {
-			return schemaErr
-		}
-		markerCtx, markerCancel := context.WithTimeout(context.Background(), startupTimeout)
-		markerErr := store.EnsurePostgresMarker(markerCtx)
-		markerCancel()
-		if markerErr != nil && !(walServe &&
-			(errors.Is(markerErr, storage.ErrObjectStoreUnavailable) ||
-				errors.Is(markerErr, context.DeadlineExceeded))) {
-			return markerErr
-		}
-	} else if command.mayWrite(cfg.Mode) {
-		if err := store.EnsureLocalWriterAllowed(context.Background()); err != nil {
-			return err
-		}
-	}
 
 	if command.kind == commandServe {
-		return serve(cfg, store)
+		return serve(cfg, runtime)
 	}
 	if command.handler == nil {
 		return fmt.Errorf("command %q is not executable", command.name)
@@ -95,16 +82,17 @@ func run(args []string) error {
 	return command.handler(args[1:], store)
 }
 
-func serve(cfg config.Config, store *storage.TenantStore) error {
+func serve(cfg config.Config, runtime *bootstrap.StorageRuntime) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return serveContext(ctx, cfg, store)
+	return serveContext(ctx, cfg, runtime)
 }
 
-func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantStore) error {
-	runtimeCtx, cancelRuntime := context.WithCancel(ctx)
-	defer cancelRuntime()
-	shutdownTrace, err := observability.SetupOTLP(runtimeCtx, observability.TraceConfig{
+func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.StorageRuntime) error {
+	store := runtime.Store
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	shutdownTrace, err := observability.SetupOTLP(ctx, observability.TraceConfig{
 		Endpoint:    cfg.OTLPEndpoint,
 		Insecure:    cfg.OTLPInsecure,
 		ServiceName: cfg.ServiceName,
@@ -128,26 +116,23 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 		cfg.ReaderCacheLoadQueueTimeout,
 	)
 	var ingestService *storage.IngestService
-	if cfg.IngestMode == "wal" {
+	if cfg.IngestMode == "wal" && !cfg.Raft.Enabled {
 		ingestConfig := cfg.IngestServiceConfig()
 		ingestConfig.Observer = obs.Metrics
 		ingestConfig.Logger = obs.Logger
-		ingestConfig.OnGraphPublished = func(tenantID string) {
-			if !cache.PublishFromWriteCache(tenantID) {
-				cache.Invalidate(tenantID)
-			}
-		}
+
 		ingestService, err = storage.OpenIngestService(store, ingestConfig)
 		if err != nil {
 			return fmt.Errorf("open ingest WAL service: %w", err)
 		}
 	}
+	runtime.Ingest = ingestService
 	if metered := storage.FindMeteredObjectStore(store.Objects); metered != nil {
 		metered.Observer = obs.Metrics
 	}
-	store.SetObservers(obs.Metrics, obs.Metrics, obs.Metrics)
-	store.StartCoordinatorStatusMonitor(runtimeCtx, cfg.PollInterval, cfg.ReadinessTimeout)
-	obs.StartIndexHealthMonitor(runtimeCtx, cfg.IndexHealthInterval, func(checkCtx context.Context, tenantID string) (string, int, error) {
+	store.SetObservers(obs.Metrics, obs.Metrics)
+
+	obs.StartIndexHealthMonitor(ctx, cfg.IndexHealthInterval, func(checkCtx context.Context, tenantID string) (string, int, error) {
 		health, err := store.IndexHealthWithOptions(checkCtx, tenantID, storage.IndexHealthOptions{})
 		if err != nil {
 			return "error", 1, err
@@ -155,7 +140,7 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 		return health.Status, len(health.Issues), nil
 	})
 	cache.Observer = obs.Metrics
-	cache.Start(runtimeCtx)
+	cache.Start(ctx)
 	admission := httpapi.NewQueryAdmission(cfg.QueryMaxConcurrent, cfg.QueryMaxPerTenant, cfg.QueryQueueTimeout)
 	readAdmission := httpapi.NewQueryAdmission(cfg.ReadMaxConcurrent, cfg.ReadMaxPerTenant, cfg.ReadQueueTimeout)
 	writeAdmission := httpapi.NewWriteAdmission(cfg.WriteMaxConcurrent, cfg.WriteMaxPerTenant, cfg.WriteQueueTimeout)
@@ -176,24 +161,19 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 		IngestService:         apiIngestService,
 		Observability:         obs,
 		UsageCacheTTL:         cfg.TenantUsageCacheTTL,
-		AsyncCommitConfig: httpapi.AsyncCommitConfig{
-			Noop:                      cfg.CommitNoop,
-			LifecycleCheck:            cfg.AsyncCommitLifecycleCheck,
-			MaxDelay:                  cfg.AsyncCommitMaxDelay,
-			MaxRequests:               cfg.AsyncCommitMaxRequests,
-			MaxMutations:              cfg.AsyncCommitMaxMutations,
-			MaxBytes:                  cfg.AsyncCommitMaxBytes,
-			TotalMaxBytes:             cfg.AsyncCommitTotalMaxBytes,
-			MaxRetries:                cfg.AsyncCommitMaxRetries,
-			RetryDelay:                cfg.AsyncCommitRetryDelay,
-			FlushTimeout:              cfg.AsyncCommitFlushTimeout,
-			MergeOnCommit:             cfg.AsyncCommitMergeOnCommit,
-			DisableRelationValidation: !cfg.AsyncCommitValidateRefs,
-		},
+		CommitNoop:            cfg.CommitNoop,
 	}
-	api.StartMaintenanceLoop(runtimeCtx, cfg.MaintenanceInterval)
-	if cfg.Mode == "all" || cfg.Mode == "writer" {
-		store.StartCoordinatorMaintenance(runtimeCtx, cfg.PollInterval)
+	var cluster *ha.Cluster
+	if cfg.Raft.Enabled {
+		cluster = ha.New(cfg, store, runtime.Files)
+		api.Cluster = cluster
+		cluster.App.Handler = api.Handler()
+		if err := cluster.Start(ctx, cfg.Raft); err != nil {
+			return err
+		}
+		defer cluster.Close()
+	} else {
+		api.StartMaintenanceLoop(ctx, cfg.MaintenanceInterval)
 	}
 	var servers []*http.Server
 	if cfg.AdminAddr != "" {
@@ -204,86 +184,30 @@ func serveContext(ctx context.Context, cfg config.Config, store *storage.TenantS
 	} else {
 		servers = []*http.Server{newHTTPServer(cfg, api)}
 	}
-	if cfg.DeprecatedAsyncCommitNoopSet {
-		obs.Logger.Info("deprecated_environment_variable", map[string]any{
-			"environment_variable": "GRAPHDB_ASYNC_COMMIT_NOOP",
-			"replacement":          "GRAPHDB_COMMIT_NOOP",
-		})
+	if cluster != nil {
+		private := newHTTPServerWithHandler(cfg.Raft.Addr, cluster.PrivateHandler())
+		private.ReadTimeout = 10 * time.Minute
+		servers = append(servers, private)
 	}
 	obs.Logger.Info("server_start", map[string]any{
 		"addr": cfg.Addr, "admin_addr": cfg.AdminAddr, "pprof_enabled": cfg.PprofEnabled,
 		"mode": cfg.Mode, "storage": cfg.StoreKind, "prefix": cfg.Prefix,
-		"coordination":                 store.CoordinationBackend(),
-		"ingest_mode":                  cfg.IngestMode,
-		"otlp_enabled":                 cfg.OTLPEndpoint != "",
-		"commit_noop":                  cfg.CommitNoop,
-		"async_commit_lifecycle_check": cfg.AsyncCommitLifecycleCheck,
-		"async_commit_validate_relation_references": cfg.AsyncCommitValidateRefs,
-		"write_cache_max_tenants":                   cfg.WriteCacheMaxTenants,
-		"write_cache_max_bytes":                     cfg.WriteCacheMaxBytes,
+		"coordination":            store.CoordinationBackend(),
+		"ingest_mode":             cfg.IngestMode,
+		"otlp_enabled":            cfg.OTLPEndpoint != "",
+		"commit_noop":             cfg.CommitNoop,
+		"write_cache_max_tenants": cfg.WriteCacheMaxTenants,
+		"write_cache_max_bytes":   cfg.WriteCacheMaxBytes,
 	})
-	serverErr := runHTTPServers(runtimeCtx, servers, httpShutdownTimeout)
-
-	asyncCommitCtx, cancelAsyncCommit := context.WithTimeout(context.Background(), asyncCommitShutdownTimeout)
-	asyncCommitErr := api.Shutdown(asyncCommitCtx)
-	cancelAsyncCommit()
-
-	var ingestErr error
-	if ingestService != nil {
-		ingestCtx, cancelIngest := context.WithTimeout(context.Background(), cfg.IngestShutdownTimeout)
-		ingestErr = ingestService.Close(ingestCtx)
-		cancelIngest()
+	serverErr := runHTTPServers(ctx, servers, httpShutdownTimeout)
+	stop()
+	var clusterErr error
+	if cluster != nil {
+		clusterErr = cluster.Close()
 	}
-	cancelRuntime()
-	if asyncCommitErr != nil {
-		obs.Logger.Error("async_commit_shutdown_failed", map[string]any{"error": asyncCommitErr.Error()})
-	}
-	if ingestErr != nil {
-		obs.Logger.Error("ingest_shutdown_failed", map[string]any{"error": ingestErr.Error()})
-	}
-
-	maintenanceCtx, cancelMaintenance := context.WithTimeout(context.Background(), maintenanceShutdownTimeout)
-	maintenanceErr := api.WaitForMaintenance(maintenanceCtx)
-	cancelMaintenance()
-	if maintenanceErr != nil {
-		obs.Logger.Error("maintenance_shutdown_failed", map[string]any{"error": maintenanceErr.Error()})
-	}
-
-	taskShutdownCtx, taskShutdownCancel := context.WithTimeout(
-		context.Background(),
-		backgroundTaskShutdownTimeout,
-	)
-	taskShutdownErr := store.ShutdownTasks(taskShutdownCtx)
-	taskShutdownCancel()
-	if taskShutdownErr != nil {
-		obs.Logger.Error("background_task_shutdown_failed", map[string]any{"error": taskShutdownErr.Error()})
-	}
-
-	if maintenanceErr != nil {
-		obs.Logger.Error("writer_leases_release_skipped", map[string]any{"reason": "maintenance_not_stopped"})
-		return errors.Join(serverErr, asyncCommitErr, ingestErr, maintenanceErr, taskShutdownErr)
-	}
-
-	releaseCtx, cancelRelease := context.WithTimeout(context.Background(), writerLeaseReleaseTimeout)
-	releaseStarted := time.Now()
-	report, releaseErr := store.ReleaseOwnedWriterLeases(releaseCtx)
-	cancelRelease()
-	releaseFields := map[string]any{
-		"candidates":           report.Candidates,
-		"attempted":            report.Attempted,
-		"released":             report.Released,
-		"skipped_changed":      report.SkippedChanged,
-		"skipped_active_tasks": report.SkippedActiveTasks,
-		"failed":               report.Failed,
-		"duration_ms":          float64(time.Since(releaseStarted).Microseconds()) / 1000,
-	}
-	if releaseErr != nil {
-		releaseFields["error"] = releaseErr.Error()
-		obs.Logger.Error("writer_leases_release_failed", releaseFields)
-	} else {
-		obs.Logger.Info("writer_leases_released", releaseFields)
-	}
-	return errors.Join(serverErr, asyncCommitErr, ingestErr, maintenanceErr, taskShutdownErr, releaseErr)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), max(backgroundTaskShutdownTimeout, cfg.IngestShutdownTimeout))
+	defer cancel()
+	return errors.Join(serverErr, clusterErr, runtime.Shutdown(shutdownCtx))
 }
 
 func newHTTPServer(cfg config.Config, api *httpapi.Server) *http.Server {
@@ -337,8 +261,10 @@ func runHTTPServers(ctx context.Context, servers []*http.Server, shutdownTimeout
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	for _, server := range servers {
-		if err := server.Shutdown(shutdownCtx); err != nil && firstErr == nil {
-			firstErr = err
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			// Shutdown leaves active request contexts alive on timeout. Close
+			// their connections so canceled reads release their file views.
+			firstErr = errors.Join(firstErr, err, server.Close())
 		}
 	}
 	for received < len(servers) {
@@ -368,21 +294,26 @@ Environment:
   GRAPHDB_ADDR=:8080
   GRAPHDB_ADMIN_ADDR=127.0.0.1:8081 (optional separate admin listener)
   GRAPHDB_PPROF_ENABLED=false (admin listener if configured, otherwise combined listener)
-  GRAPHDB_MODE=all|writer|reader
-  GRAPHDB_COORDINATION=local|postgres
-  GRAPHDB_POSTGRES_DSN=postgres://user:password@host:5432/graphdb
-  GRAPHDB_POSTGRES_SCHEMA=graphdb_coordination
-  GRAPHDB_COORDINATOR_NAMESPACE=<stable-cluster-id>
+  GRAPHDB_MODE=all
+  GRAPHDB_COORDINATION=local
   GRAPHDB_WRITE_CAS_MAX_RETRIES=8
-  GRAPHDB_COORDINATOR_IDEMPOTENCY_RETENTION=24h
-  GRAPHDB_COORDINATOR_OUTBOX_RETENTION=1h
-  GRAPHDB_COORDINATOR_CLEANUP_INTERVAL=1m
-  GRAPHDB_COORDINATOR_CLEANUP_BATCH_SIZE=5000
   GRAPHDB_READINESS_TIMEOUT=2s
-  GRAPHDB_STORAGE=local|s3
+  GRAPHDB_STORAGE=local
   GRAPHDB_DATA_DIR=.graphdb
   GRAPHDB_PREFIX=graphdb
-  GRAPHDB_POLL_INTERVAL=2s
+  GRAPHDB_RAFT_NODE_ID= (set to enable HA; initial IDs 1,2,3)
+  GRAPHDB_RAFT_CLUSTER_ID= (required in HA)
+  GRAPHDB_RAFT_ADDR=:8082 (required separate private listener in HA)
+  GRAPHDB_RAFT_PEERS= (JSON map of IDs to private HTTP origins)
+  GRAPHDB_RAFT_TOKEN= (shared token, at least 32 bytes)
+  GRAPHDB_RAFT_BOOTSTRAP=true (false for a replacement learner)
+  GRAPHDB_RAFT_DIR=${GRAPHDB_DATA_DIR}/.graphdb-raft
+  GRAPHDB_RAFT_SNAPSHOT_ENTRIES=1000
+  GRAPHDB_RAFT_MAX_SNAPSHOT_BYTES=512MiB
+  GRAPHDB_RAFT_STREAM_SNAPSHOTS=true (negotiated format2; false forces inline compatibility)
+  GRAPHDB_RAFT_PROTOCOL_VERSION=1 (2 enables prepared compact/index maintenance)
+  GRAPHDB_DISK_MIN_FREE_BYTES=256MiB
+  GRAPHDB_DISK_MIN_FREE_PERCENT=5
   GRAPHDB_QUERY_MAX_CONCURRENT=64
   GRAPHDB_QUERY_MAX_PER_TENANT=32
   GRAPHDB_QUERY_QUEUE_TIMEOUT=5s
@@ -395,17 +326,10 @@ Environment:
   GRAPHDB_WRITE_MAX_CONCURRENT=32
   GRAPHDB_WRITE_MAX_PER_TENANT=1 (1 is strict request serialization; 2-4 enables bounded request pipelining; 0 disables this admission dimension)
   GRAPHDB_WRITE_QUEUE_TIMEOUT=2s
-  GRAPHDB_COMMIT_NOOP=false (bypasses /v1/commits, /v1/async_commits, and /v1/ingest/batches in direct and WAL modes)
-  GRAPHDB_ASYNC_COMMIT_NOOP=deprecated alias for GRAPHDB_COMMIT_NOOP (used only when GRAPHDB_COMMIT_NOOP is unset)
-  GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK=cached
-  GRAPHDB_ASYNC_COMMIT_TOTAL_MAX_BYTES=2GiB
-  GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=true
   GRAPHDB_WRITE_OBJECT_LATENCY_THRESHOLD=2s
   GRAPHDB_WRITE_CAS_CONFLICT_WINDOW=30s
   GRAPHDB_WRITE_CAS_CONFLICT_THRESHOLD=5
-	GRAPHDB_WRITE_MAX_COMMIT_TAIL=1500
-	GRAPHDB_WRITE_CACHE_MAX_TENANTS=128
-	GRAPHDB_WRITE_CACHE_MAX_BYTES=512MiB
+  GRAPHDB_WRITE_MAX_COMMIT_TAIL=300
   GRAPHDB_WRITE_MAX_ENTITIES_PER_TENANT=0
   GRAPHDB_WRITE_MAX_EDGES_PER_TENANT=0
   GRAPHDB_INGEST_MODE=direct|wal
@@ -424,29 +348,20 @@ Environment:
   GRAPHDB_INDEX_HEALTH_INTERVAL=30s
   GRAPHDB_MAINTENANCE_INTERVAL=30s
   GRAPHDB_TENANT_USAGE_CACHE_TTL=60s
-	GRAPHDB_READER_CACHE_IDLE_TTL=15m (0 disables idle eviction)
-	GRAPHDB_READER_CACHE_MAX_TENANTS=64
+  GRAPHDB_READER_CACHE_IDLE_TTL=15m
+  GRAPHDB_READER_CACHE_MAX_TENANTS=64
   GRAPHDB_READER_CACHE_MAX_BYTES=512MiB
   GRAPHDB_READER_CACHE_LOAD_TIMEOUT=1m
   GRAPHDB_READER_CACHE_LOAD_MAX_CONCURRENT=4
   GRAPHDB_READER_CACHE_LOAD_QUEUE_TIMEOUT=2s
-	GRAPHDB_READER_CATCHUP_TIMEOUT=20s
+  GRAPHDB_READER_CATCHUP_TIMEOUT=2s
   GRAPHDB_READER_INDEX_CACHE_ENTRIES=4096
   GRAPHDB_READER_INDEX_CACHE_MAX_BYTES=256MiB
-  GRAPHDB_READER_ENTITY_PAGE_CACHE_ENTRIES=0 (inherit reader index cache entries)
-  GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES=0 (automatic, up to 512MiB)
-  GRAPHDB_READER_INDEX_CACHE_DIR=.graphdb/cache/index-objects
-  GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY=8
-  GRAPHDB_COMMIT_SEGMENT_LOAD_CONCURRENCY=8
-  GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES=32MiB
+  GRAPHDB_READER_INDEX_CACHE_DIR= (optional; disabled by default)
+  GRAPHDB_INDEX_RANGE_PAGES=false (enable only after all readers upgrade)
+  GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES=32MiB (legacy layout only)
   GRAPHDB_FAULT_OBJECT_READ_DELAY=25ms
   GRAPHDB_OTLP_ENDPOINT=http://otel-collector:4318/v1/traces
   GRAPHDB_OTLP_INSECURE=true
-  GRAPHDB_SERVICE_NAME=graphdb
-  S3_ENDPOINT=http://localhost:9000
-  S3_BUCKET=graphdb
-  S3_PATH_STYLE=false
-  S3_REGION=us-east-1
-  S3_ACCESS_KEY_ID=minioadmin
-  S3_SECRET_ACCESS_KEY=minioadmin`)
+  GRAPHDB_SERVICE_NAME=graphdb`)
 }

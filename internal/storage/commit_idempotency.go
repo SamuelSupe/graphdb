@@ -35,25 +35,18 @@ type DirectCommitRecord struct {
 }
 
 type directCommitReservation struct {
-	key         string
-	record      DirectCommitRecord
-	meta        ObjectMeta
-	coordinated bool
-	requestHash string
-	ownerToken  string
-	renewal     *commitReservationRenewal
+	before []byte
+	key    string
+	record DirectCommitRecord
+	meta   ObjectMeta
 }
 
 func directCommitRequest(mutations graph.Mutations, opts CommitOptions) DirectCommitRequest {
-	idempotencyMutations := mutations
-	if opts.IdempotencyMutations != nil {
-		idempotencyMutations = *opts.IdempotencyMutations
-	}
 	return DirectCommitRequest{
 		ExpectedVersion: opts.ExpectedVersion,
 		IdempotencyKey:  strings.TrimSpace(opts.IdempotencyKey),
 		CollectorState:  opts.collectorState,
-		Mutations:       idempotencyMutations,
+		Mutations:       mutations,
 	}
 }
 
@@ -61,14 +54,13 @@ func (s *TenantStore) beginDirectCommit(ctx context.Context, tenantID string, re
 	if request.IdempotencyKey == "" {
 		return nil, nil, nil
 	}
-	if s.coordinated() {
-		return s.beginCoordinatedDirectCommit(ctx, tenantID, request, started)
-	}
+
 	key := s.commitIdempotencyKey(tenantID, request.IdempotencyKey)
 	pending := DirectCommitRecord{
 		TenantID:  tenantID,
 		Status:    directCommitStatusPending,
 		Request:   request,
+		Result:    CommitResult{Manifest: Manifest{TenantID: tenantID}},
 		StartedAt: started,
 	}
 	data, err := marshalParquetDirectCommitRecord(ctx, pending)
@@ -78,13 +70,13 @@ func (s *TenantStore) beginDirectCommit(ctx context.Context, tenantID string, re
 	meta, err := s.putTenantConditionalIfBound(ctx, tenantID, key, data, PutCondition{IfNoneMatch: true})
 	if err == nil {
 		s.markObjectKeyCached(key)
-		return &directCommitReservation{key: key, record: pending, meta: meta}, nil, nil
+		return &directCommitReservation{key: key, record: pending, meta: meta, before: data}, nil, nil
 	}
 	if !errors.Is(err, ErrConflict) {
 		return nil, nil, err
 	}
 
-	existing, meta, err := s.loadDirectCommitRecordWithMeta(ctx, key)
+	existing, meta, data, err := s.loadDirectCommitRecordWithData(ctx, key)
 	if err != nil {
 		return nil, nil, fmt.Errorf("load existing commit idempotency record: %w", err)
 	}
@@ -96,20 +88,24 @@ func (s *TenantStore) beginDirectCommit(ctx context.Context, tenantID string, re
 		result := replayDirectCommitResult(existing)
 		return nil, &result, nil
 	case directCommitStatusPending:
-		return &directCommitReservation{key: key, record: existing, meta: meta}, nil, nil
+		return &directCommitReservation{key: key, record: existing, meta: meta, before: data}, nil, nil
 	case directCommitStatusPrepared:
 		published, decisive, err := s.directCommitPreparedPublished(ctx, tenantID, existing)
 		if err != nil {
 			return nil, nil, err
 		}
 		if published {
+			reservation := &directCommitReservation{key: key, record: existing, meta: meta, before: data}
+			if err := s.completeDirectCommit(ctx, reservation, existing.Result, existing.FinishedAt); err != nil {
+				return nil, nil, err
+			}
 			result := replayDirectCommitResult(existing)
 			return nil, &result, nil
 		}
 		if !decisive {
 			return nil, nil, fmt.Errorf("%w: commit idempotency key %q has an ambiguous prepared outcome", ErrConflict, request.IdempotencyKey)
 		}
-		return &directCommitReservation{key: key, record: existing, meta: meta}, nil, nil
+		return &directCommitReservation{key: key, record: existing, meta: meta, before: data}, nil, nil
 	default:
 		return nil, nil, fmt.Errorf("unsupported commit idempotency status %q", existing.Status)
 	}
@@ -123,10 +119,7 @@ func (s *TenantStore) prepareDirectCommit(ctx context.Context, reservation *dire
 	record.Status = directCommitStatusPrepared
 	record.Result = result
 	record.FinishedAt = finished
-	if reservation.coordinated {
-		reservation.record = record
-		return nil
-	}
+
 	return s.updateDirectCommitReservation(ctx, reservation, record)
 }
 
@@ -134,87 +127,25 @@ func (s *TenantStore) completeDirectCommit(ctx context.Context, reservation *dir
 	if reservation == nil {
 		return nil
 	}
-	if reservation.coordinated {
-		return nil
-	}
+
 	record := reservation.record
 	record.Status = directCommitStatusCommitted
 	record.Result = result
 	record.FinishedAt = finished
-	return s.updateDirectCommitReservation(ctx, reservation, record)
-}
-
-func (s *TenantStore) abortDirectCommit(
-	reservation *directCommitReservation,
-	commitErr error,
-) error {
-	if reservation == nil || !reservation.coordinated || !definitiveCommitFailure(commitErr) {
+	err := s.updateDirectCommitReservation(ctx, reservation, record)
+	if !errors.Is(err, ErrConflict) {
+		return err
+	}
+	// A retry or compaction may have completed the same record while the
+	// original writer was finishing its indexes outside the tenant lock.
+	current, _, loadErr := s.loadDirectCommitRecordWithMeta(ctx, reservation.key)
+	if loadErr == nil && directCommitRecordStatus(current) == directCommitStatusCommitted &&
+		validateDirectCommitRecord(record.TenantID, record.Request, current) == nil &&
+		current.Result.Version == result.Version && current.Result.HeadCommitID == result.HeadCommitID &&
+		current.Result.DataHash == result.DataHash {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return s.Coordinator.AbortCommit(
-		ctx,
-		reservation.record.TenantID,
-		reservation.key,
-		reservation.requestHash,
-		reservation.ownerToken,
-	)
-}
-
-func definitiveCommitFailure(err error) bool {
-	return err != nil &&
-		!errors.Is(err, ErrCoordinatorUnavailable) &&
-		!errors.Is(err, context.Canceled) &&
-		!errors.Is(err, context.DeadlineExceeded)
-}
-
-func (s *TenantStore) beginCoordinatedDirectCommit(
-	ctx context.Context,
-	tenantID string,
-	request DirectCommitRequest,
-	started time.Time,
-) (*directCommitReservation, *CommitResult, error) {
-	data, err := json.Marshal(request)
-	if err != nil {
-		return nil, nil, err
-	}
-	requestHash := objectContentHash(data)
-	ownerToken, err := newCommitID()
-	if err != nil {
-		return nil, nil, err
-	}
-	reserved, err := s.Coordinator.ReserveCommit(
-		ctx,
-		tenantID,
-		request.IdempotencyKey,
-		requestHash,
-		ownerToken,
-		s.coordinatorPendingReservationTTL(),
-	)
-	if err != nil {
-		return nil, nil, err
-	}
-	if reserved.Committed {
-		var result CommitResult
-		if err := json.Unmarshal(reserved.Result, &result); err != nil {
-			return nil, nil, fmt.Errorf("decode coordinated commit result: %w", err)
-		}
-		result.IdempotentReplay = true
-		return nil, &result, nil
-	}
-	return &directCommitReservation{
-		key: request.IdempotencyKey,
-		record: DirectCommitRecord{
-			TenantID:  tenantID,
-			Status:    directCommitStatusPending,
-			Request:   request,
-			StartedAt: started,
-		},
-		coordinated: true,
-		requestHash: requestHash,
-		ownerToken:  ownerToken,
-	}, nil, nil
+	return err
 }
 
 func (s *TenantStore) updateDirectCommitReservation(ctx context.Context, reservation *directCommitReservation, record DirectCommitRecord) error {
@@ -225,11 +156,15 @@ func (s *TenantStore) updateDirectCommitReservation(ctx context.Context, reserva
 	condition := PutCondition{IfNoneMatch: !reservation.meta.Exists}
 	if reservation.meta.Exists {
 		condition.IfMatch = reservation.meta.ETag
+		if reservation.before != nil {
+			condition.previous = &objectBeforeImage{data: reservation.before, meta: reservation.meta}
+		}
 	}
 	meta, err := s.putTenantConditionalIfBound(ctx, record.TenantID, reservation.key, data, condition)
 	if err != nil {
 		return err
 	}
+	reservation.before = data
 	reservation.record = record
 	reservation.meta = meta
 	s.markObjectKeyCached(reservation.key)
@@ -237,15 +172,19 @@ func (s *TenantStore) updateDirectCommitReservation(ctx context.Context, reserva
 }
 
 func (s *TenantStore) loadDirectCommitRecordWithMeta(ctx context.Context, key string) (DirectCommitRecord, ObjectMeta, error) {
+	record, meta, _, err := s.loadDirectCommitRecordWithData(ctx, key)
+	return record, meta, err
+}
+func (s *TenantStore) loadDirectCommitRecordWithData(ctx context.Context, key string) (DirectCommitRecord, ObjectMeta, []byte, error) {
 	data, meta, err := s.Objects.GetWithMeta(ctx, key)
 	if err != nil {
-		return DirectCommitRecord{}, ObjectMeta{}, err
+		return DirectCommitRecord{}, meta, nil, err
 	}
 	if !isParquetBytes(data) {
-		return DirectCommitRecord{}, ObjectMeta{}, fmt.Errorf("unsupported commit idempotency record: only parquet records are readable")
+		return DirectCommitRecord{}, meta, nil, fmt.Errorf("unsupported commit idempotency record: only parquet records are readable")
 	}
 	record, err := decodeParquetDirectCommitRecord(ctx, data)
-	return record, meta, err
+	return record, meta, data, err
 }
 
 func validateDirectCommitRecord(tenantID string, request DirectCommitRequest, record DirectCommitRecord) error {
@@ -279,6 +218,8 @@ func replayDirectCommitResult(record DirectCommitRecord) CommitResult {
 func directCommitRequestEqual(stored DirectCommitRequest, incoming DirectCommitRequest) bool {
 	stored.IdempotencyKey = strings.TrimSpace(stored.IdempotencyKey)
 	incoming.IdempotencyKey = strings.TrimSpace(incoming.IdempotencyKey)
+	stored.Mutations = mutationTimesUTC(stored.Mutations)
+	incoming.Mutations = mutationTimesUTC(incoming.Mutations)
 	storedJSON, err := json.Marshal(stored)
 	if err != nil {
 		return false

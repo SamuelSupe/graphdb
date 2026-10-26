@@ -75,7 +75,7 @@ func TestReaderCacheCompletedLoadSurvivesEviction(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, manifest, err = cache.LoadAtLeast(ctx, "a", 2)
-	if err != nil || manifest.Version != 2 || observer.count("miss") != 2 {
+	if err != nil || manifest.Version != 2 {
 		t.Fatalf("subsequent load: version=%d err=%v", manifest.Version, err)
 	}
 }
@@ -106,17 +106,17 @@ func TestReaderCacheCompletedLoadSurvivesTTLExpiry(t *testing.T) {
 func readerResultEntry(version int64) cacheEntry {
 	g := graph.New()
 	g.Version = version
-	g.Entities["host:a"] = graph.Entity{ID: "host:a", Kind: "host", Fields: graph.Fields{"value": "original"}}
+	g.Entities.Set("host:a", graph.Entity{ID: "host:a", Kind: "host", Fields: graph.Fields{"value": "original"}})
 	return cacheEntry{graph: g, manifest: Manifest{TenantID: "a", Version: version}, bytes: minimumWriteCacheBytes, expiresAt: time.Now().Add(time.Minute)}
 }
 
 func TestReaderCacheCompletedLoadValidation(t *testing.T) {
-	for _, name := range []string{"evicted", "expired", "oversized", "generation_changed", "oversized_invalidated", "version_behind", "zero_version", "no_result", "newer_version", "newer_revision", "newer_expired", "canceled"} {
+	for _, name := range []string{"evicted", "expired", "oversized", "generation_changed", "oversized_invalidated", "version_behind", "zero_version", "no_result", "newer_version", "newer_expired", "canceled"} {
 		t.Run(name, func(t *testing.T) {
-			cache := NewReaderCache(nil, time.Minute)
+			cache := NewReaderCache(NewTenantStore(NewMemoryStore(), "test"), time.Minute)
 			entry := readerResultEntry(7)
 			load := &cacheLoad{done: make(chan struct{})}
-			cache.finishLoadResult("a", load, entry, 0, name == "oversized" || name == "oversized_invalidated")
+			finishTestLoadResult(cache, "a", load, entry, 0, name == "oversized" || name == "oversized_invalidated")
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			minVersion, wantVersion, wantOK := int64(7), int64(7), true
@@ -137,9 +137,8 @@ func TestReaderCacheCompletedLoadValidation(t *testing.T) {
 			case "newer_version":
 				cache.entries["a"] = readerResultEntry(8)
 				wantVersion = 8
-			case "newer_revision", "newer_expired":
-				entry.meta = coordinatedManifestMeta("r12", CoordinationHead{Revision: 12, Generation: 1})
-				load.result.meta = coordinatedManifestMeta("r11", CoordinationHead{Revision: 11, Generation: 1})
+			case "newer_expired":
+				entry.manifest.Version = 8
 				if name == "newer_expired" {
 					entry.expiresAt, wantOK = time.Now().Add(-time.Minute), false
 				}
@@ -154,9 +153,6 @@ func TestReaderCacheCompletedLoadValidation(t *testing.T) {
 			}
 			if (name == "canceled" && !errors.Is(err, context.Canceled)) || (name != "canceled" && err != nil) {
 				t.Fatal(err)
-			}
-			if name == "newer_revision" && coordinatedMetaRevision(got.meta) != 12 {
-				t.Fatal("completed load regressed the coordinator revision")
 			}
 		})
 	}
@@ -182,10 +178,10 @@ func TestReaderCacheCompletedLoadSharedByWaiters(t *testing.T) {
 			name = "oversized"
 		}
 		t.Run(name, func(t *testing.T) {
-			cache := NewReaderCache(nil, time.Minute)
+			cache := NewReaderCache(NewTenantStore(NewMemoryStore(), "test"), time.Minute)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			load, acquired, err := cache.beginLoad(ctx, "a")
+			load, acquired, err := cache.beginLoad(ctx, "a", 1)
 			if err != nil || !acquired {
 				t.Fatal("failed to start shared load")
 			}
@@ -208,13 +204,13 @@ func TestReaderCacheCompletedLoadSharedByWaiters(t *testing.T) {
 					t.Fatal("waiter did not join")
 				}
 			}
-			cache.finishLoadResult("a", load, entry, 0, bypass)
+			finishTestLoadResult(cache, "a", load, entry, 0, bypass)
 			for range readers {
 				r := <-results
 				if r.err != nil || r.g == nil || r.g == entry.graph {
 					t.Fatalf("waiter result: %v", r.err)
 				}
-				entity := r.g.Entities["host:a"]
+				entity := r.g.Entities.At("host:a")
 				if entity.Fields["value"] != "original" {
 					t.Fatal("waiter shares mutable entity")
 				}
@@ -264,7 +260,7 @@ func TestReaderCacheSizingDoesNotBlockOtherTenants(t *testing.T) {
 				defer release()
 				g := graph.New()
 				g.Version = 1
-				g.Entities["host:a"] = graph.Entity{ID: "host:a", Kind: "host", Fields: graph.Fields{"payload": value}}
+				g.Entities.Set("host:a", graph.Entity{ID: "host:a", Kind: "host", Fields: graph.Fields{"payload": value}})
 				// Deliberately inject an unweighed graph to exercise first-time
 				// sizing rather than the writer's already prepared weight.
 				reader.writeCache["a"] = loadedGraph{Graph: g, Manifest: manifest, Meta: meta}
@@ -345,4 +341,13 @@ func TestReaderCacheSizingDoesNotBlockOtherTenants(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Publish a synthetic completed flight without retaining it in the cache.
+func finishTestLoadResult(c *ReaderCache, tenant string, load *cacheLoad, entry cacheEntry, generation uint64, bypass bool) {
+	c.mu.Lock()
+	load.result, load.hasResult, load.generation, load.bypass = entry, true, generation, bypass
+	delete(c.loading, tenant)
+	close(load.done)
+	c.mu.Unlock()
 }

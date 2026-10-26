@@ -1,5 +1,7 @@
 # GGraphDB 使用手册
 
+适用于 **GGraphDB 2.4.2**；[发行验证](../validation-v2.4.2.md)与[版本边界](../naming-and-compatibility.zh-CN.md)。
+
 [English](usage-manual.md)
 
 本文档给出从创建租户、写入通用图数据到查询和维护的最短操作路径；其中的
@@ -123,7 +125,7 @@ curl -fsS -X POST "$BASE/v1/query/graphql" \
 
 ## 5. 读后写一致性
 
-单进程 `all` 模式通常可直接读取。writer/reader 分离时，使用写入响应的
+单进程 `all` 模式可以读取已发布的写入。需要明确版本下限时，使用写入响应的
 版本号：
 
 ```sh
@@ -196,7 +198,7 @@ curl -fsS "$BASE/v1/metrics"
 curl -fsS "$BASE/openapi.yaml"
 ```
 
-排查顺序建议是：先查 `/v1/health`，再查对象存储连通性、bucket/prefix、
+排查顺序建议是：先查 `/v1/health`，再查本地目录权限、剩余空间、prefix、
 `/v1/metrics` 中的写入 backpressure、CAS 冲突、reader 可见版本和索引健康。
 错误响应中的 `code`、`retryable` 和 `detail` 比展示文本更适合程序处理；
 错误码表见 [errors-troubleshooting.md](errors-troubleshooting.zh-CN.md)。

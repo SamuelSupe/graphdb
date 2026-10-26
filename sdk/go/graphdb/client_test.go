@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -27,7 +28,7 @@ func TestCommitSetsTenantHeaderAndParsesResult(t *testing.T) {
 		if got := r.URL.Query().Get("write_execution_timeout_ms"); got != "500" {
 			t.Fatalf("write execution timeout = %q", got)
 		}
-		if got := r.Header.Get("User-Agent"); got != "graphdb-go-sdk/1.3.4" {
+		if got := r.Header.Get("User-Agent"); got != "graphdb-go-sdk/"+SDKVersion {
 			t.Fatalf("user agent = %q", got)
 		}
 		if got := r.Header.Get("Authorization"); got != "Bearer test-token" {
@@ -114,45 +115,6 @@ func TestCommitParsesNoopResult(t *testing.T) {
 	}
 }
 
-func TestAsyncCommitSetsTenantHeaderAndParsesAcceptedResult(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/async_commits" || r.Method != http.MethodPost {
-			t.Fatalf("request = %s %s", r.Method, r.URL.Path)
-		}
-		if got := r.Header.Get("X-Tenant-ID"); got != "tenant-a" {
-			t.Fatalf("tenant header = %q", got)
-		}
-		var request AsyncCommitRequest
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-			t.Fatalf("decode request: %v", err)
-		}
-		if len(request.Mutations.UpsertEntities) != 1 {
-			t.Fatalf("async commit request = %#v", request)
-		}
-		w.WriteHeader(http.StatusAccepted)
-		_ = json.NewEncoder(w).Encode(AsyncCommitResult{
-			Accepted:          true,
-			BufferedRequests:  1,
-			BufferedMutations: 1,
-		})
-	}))
-	defer server.Close()
-
-	client, err := NewClient(server.URL, WithTenant("tenant-a"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := client.AsyncCommit(context.Background(), Mutations{
-		UpsertEntities: []Entity{{ID: "host:1", Kind: "host"}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !result.Accepted || result.BufferedRequests != 1 || result.BufferedMutations != 1 {
-		t.Fatalf("result = %#v", result)
-	}
-}
-
 func TestGetEntityEscapesPathSegmentExactlyOnce(t *testing.T) {
 	ids := []string{
 		"urn:host:default:我来添加一个主机看看",
@@ -185,6 +147,41 @@ func TestGetEntityEscapesPathSegmentExactlyOnce(t *testing.T) {
 			}
 			if entity.ID != id {
 				t.Fatalf("entity ID = %q, want %q", entity.ID, id)
+			}
+		})
+	}
+}
+
+func TestRestoreDeclaresSourceOnlyForExplicitMigration(t *testing.T) {
+	for _, source := range []string{"", "source"} {
+		t.Run("source="+source, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/v1/tenants/target/restore" || r.Header.Get("X-Tenant-ID") != "" {
+					t.Errorf("unexpected restore request: %s %s headers=%v", r.Method, r.URL.Path, r.Header)
+				}
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				got, declared := body["source_tenant_id"]
+				if declared != (source != "") || (declared && got != source) || body["backup_key"] != "backup-key" || body["dry_run"] != true {
+					t.Errorf("restore body = %v", body)
+				}
+				_ = json.NewEncoder(w).Encode(Task{ID: "task-restore"})
+			}))
+			defer server.Close()
+			client, err := NewClient(server.URL, WithTenant("tenant-a"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var result Task
+			if source == "" {
+				result, err = client.RestoreTenant(context.Background(), "target", "backup-key", false, true)
+			} else {
+				result, err = client.RestoreTenantFromSource(context.Background(), "target", source, "backup-key", false, true)
+			}
+			if err != nil || result.ID != "task-restore" {
+				t.Fatalf("restore = %+v, %v", result, err)
 			}
 		})
 	}
@@ -332,5 +329,38 @@ func TestStreamDecodesNDJSON(t *testing.T) {
 	}
 	if count != 2 {
 		t.Fatalf("stream item count = %d", count)
+	}
+}
+
+func TestSnapshotStreamRequiresCompletionMarker(t *testing.T) {
+	for _, complete := range []bool{false, true} {
+		t.Run(fmt.Sprint(complete), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/x-ndjson")
+				io.WriteString(w, "{\"stream\":\"snapshot\"}\n{\"entity\":{\"fields\":{\"done\":true}}}\n")
+				if complete {
+					io.WriteString(w, "{\"done\":true}\n")
+				}
+			}))
+			defer server.Close()
+			client, err := NewClient(server.URL, WithTenant("tenant-a"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream, err := client.StreamSnapshot(context.Background(), ReadOptions{}, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stream.Close()
+			var item map[string]any
+			for stream.Next(&item) {
+			}
+			if complete && stream.Err() != nil {
+				t.Fatal(stream.Err())
+			}
+			if !complete && !errors.Is(stream.Err(), io.ErrUnexpectedEOF) {
+				t.Fatalf("incomplete stream: %v", stream.Err())
+			}
+		})
 	}
 }

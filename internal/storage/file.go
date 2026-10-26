@@ -1,24 +1,44 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 type FileStore struct {
-	root        string
-	lockMu      sync.Mutex
-	objectLocks map[string]*fileObjectLock
+	caseMu                 sync.Mutex
+	caseMode               atomic.Int32
+	directorySpellings     map[string]directorySpellings
+	directorySpellingBytes int
+	diskPolicy             DiskSpacePolicy
+	diskProbe              func(string) (DiskSpaceStatus, error)
+	replicatedWrites       atomic.Bool
+	directoryMu            sync.RWMutex
+	pendingDirectorySync   string
+	runtime                *fileRuntime
+	root                   string
+	lockMu                 sync.Mutex
+	objectLocks            map[string]*fileObjectLock
 }
 
 func (s *FileStore) Probe(ctx context.Context) error {
+	// Probe only touches its own temporary file, never a published object.
+	// Waiting for directory publication would turn slow maintenance into an
+	// apparent disk outage and remove every healthy replica from the gateway.
+	releaseOperation, operationErr := s.beginLifecycleOperation(ctx)
+	if operationErr != nil {
+		err := operationErr
+		return err
+	}
+	defer releaseOperation()
 	if err := objectContextErr(ctx); err != nil {
 		return err
 	}
@@ -27,9 +47,6 @@ func (s *FileStore) Probe(ctx context.Context) error {
 		return err
 	}
 	info, err := os.Lstat(root)
-	if os.IsNotExist(err) {
-		return nil
-	}
 	if err != nil {
 		return err
 	}
@@ -39,23 +56,29 @@ func (s *FileStore) Probe(ctx context.Context) error {
 	if !info.IsDir() {
 		return fmt.Errorf("object root %q is not a directory", root)
 	}
-	dir, err := os.Open(root)
+	file, err := os.CreateTemp(root, ".tmp-probe-*")
 	if err != nil {
 		return err
 	}
-	defer dir.Close()
-	_, err = dir.Readdirnames(1)
-	if errors.Is(err, io.EOF) {
-		return nil
+	_, writeErr := file.Write([]byte{0})
+	if writeErr == nil {
+		writeErr = file.Sync()
 	}
-	return err
+	return errors.Join(writeErr, file.Close(), os.Remove(file.Name()), ctx.Err())
 }
 
 func NewFileStore(root string) *FileStore {
 	return &FileStore{root: root, objectLocks: map[string]*fileObjectLock{}}
 }
 
-func (s *FileStore) Get(ctx context.Context, key string) ([]byte, error) {
+func (s *FileStore) Get(ctx context.Context, key string) (result []byte, err error) {
+	defer func() { recordReplicationFailure(ctx, err) }()
+	releaseOperation, operationErr := s.beginOperation(ctx, key)
+	if operationErr != nil {
+		err := operationErr
+		return nil, err
+	}
+	defer releaseOperation()
 	if err := objectContextErr(ctx); err != nil {
 		return nil, err
 	}
@@ -94,7 +117,14 @@ func (s *FileStore) GetWithMeta(ctx context.Context, key string) ([]byte, Object
 	return data, ObjectMeta{Key: key, ETag: sha256Hex(data), Exists: true}, nil
 }
 
-func (s *FileStore) Head(ctx context.Context, key string) (ObjectMeta, error) {
+func (s *FileStore) Head(ctx context.Context, key string) (result ObjectMeta, err error) {
+	defer func() { recordReplicationFailure(ctx, err) }()
+	releaseOperation, operationErr := s.beginOperation(ctx, key)
+	if operationErr != nil {
+		err := operationErr
+		return ObjectMeta{Key: key}, err
+	}
+	defer releaseOperation()
 	if err := objectContextErr(ctx); err != nil {
 		return ObjectMeta{Key: key}, err
 	}
@@ -108,14 +138,7 @@ func (s *FileStore) Head(ctx context.Context, key string) (ObjectMeta, error) {
 	if err := s.verifySafeParent(path); err != nil {
 		return ObjectMeta{Key: key}, err
 	}
-	etag, exists, err := readFileStoreObjectState(path, true)
-	if err != nil {
-		return ObjectMeta{Key: key}, err
-	}
-	if !exists {
-		return ObjectMeta{Key: key}, ErrNotFound
-	}
-	return ObjectMeta{Key: key, ETag: etag, Exists: true}, nil
+	return s.readMeta(ctx, key, path)
 }
 
 func (s *FileStore) Put(ctx context.Context, key string, data []byte) error {
@@ -123,7 +146,17 @@ func (s *FileStore) Put(ctx context.Context, key string, data []byte) error {
 	return err
 }
 
-func (s *FileStore) PutConditional(ctx context.Context, key string, data []byte, condition PutCondition) (ObjectMeta, error) {
+func (s *FileStore) PutConditional(ctx context.Context, key string, data []byte, condition PutCondition) (result ObjectMeta, err error) {
+	defer func() { recordReplicationFailure(ctx, err) }()
+	if err := s.checkReplicatedWrite(ctx); err != nil {
+		return ObjectMeta{}, err
+	}
+	releaseOperation, operationErr := s.beginOperation(ctx, key)
+	if operationErr != nil {
+		err := operationErr
+		return ObjectMeta{Key: key}, err
+	}
+	defer releaseOperation()
 	if err := objectContextErr(ctx); err != nil {
 		return ObjectMeta{Key: key}, err
 	}
@@ -136,10 +169,10 @@ func (s *FileStore) PutConditional(ctx context.Context, key string, data []byte,
 	}
 	unlock := s.lockObject(key)
 	defer unlock()
-	if err := s.ensureSafeParent(path); err != nil {
+	if err := s.ensureSafeParent(path, s.replicationJournal(ctx)); err != nil {
 		return ObjectMeta{}, err
 	}
-	currentETag, exists, err := readFileStoreObjectState(path, fileStorePutNeedsCurrentETag(condition))
+	currentETag, exists, err := s.objectState(key, path, fileStorePutNeedsCurrentETag(condition))
 	if err != nil {
 		return ObjectMeta{}, err
 	}
@@ -149,17 +182,41 @@ func (s *FileStore) PutConditional(ctx context.Context, key string, data []byte,
 	if err := objectContextErr(ctx); err != nil {
 		return ObjectMeta{Key: key, ETag: currentETag, Exists: exists}, err
 	}
-	if err := writeFileAtomic(path, data); err != nil {
+	if _, batched := ctx.Value(fileBatchKey{}).(*FileStore); !batched {
+		// A reused immutable file may belong to another in-flight batch. Every
+		// standalone publication drains pending renames, including that batch.
+		if err := s.syncPendingDirectories(); err != nil {
+			return ObjectMeta{}, err
+		}
+	}
+	etag := ""
+	defer func() { s.changed(key, etag, false) }()
+	if err := s.journalObject(ctx, key); err != nil {
 		return ObjectMeta{}, err
 	}
-	return ObjectMeta{Key: key, ETag: sha256Hex(data), Exists: true}, nil
+	journal := s.replicationJournal(ctx)
+	if err := writeFileAtomicContext(ctx, path, data, journal); err != nil {
+		return ObjectMeta{}, err
+	}
+	etag = sha256Hex(data)
+	return ObjectMeta{Key: key, ETag: etag, Exists: true}, nil
 }
 
 func (s *FileStore) Delete(ctx context.Context, key string) error {
 	return s.DeleteConditional(ctx, key, PutCondition{})
 }
 
-func (s *FileStore) DeleteConditional(ctx context.Context, key string, condition PutCondition) error {
+func (s *FileStore) DeleteConditional(ctx context.Context, key string, condition PutCondition) (err error) {
+	defer func() { recordReplicationFailure(ctx, err) }()
+	if err := s.checkReplicatedWrite(ctx); err != nil {
+		return err
+	}
+	releaseOperation, operationErr := s.beginOperation(ctx, key)
+	if operationErr != nil {
+		err := operationErr
+		return err
+	}
+	defer releaseOperation()
 	if err := objectContextErr(ctx); err != nil {
 		return err
 	}
@@ -175,7 +232,7 @@ func (s *FileStore) DeleteConditional(ctx context.Context, key string, condition
 	}
 	unlock := s.lockObject(key)
 	defer unlock()
-	if err := s.verifySafeParent(path); err != nil {
+	if err := s.verifySafeMutationParent(ctx, path); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			if checkErr := checkCondition(condition, "", false); checkErr != nil {
 				return checkErr
@@ -200,7 +257,7 @@ func (s *FileStore) DeleteConditional(ctx context.Context, key string, condition
 		}
 		return nil
 	}
-	currentETag, exists, err := readFileStoreObjectState(path, condition.IfMatch != "")
+	currentETag, exists, err := s.objectState(key, path, condition.IfMatch != "")
 	if err != nil {
 		return err
 	}
@@ -213,99 +270,45 @@ func (s *FileStore) DeleteConditional(ctx context.Context, key string, condition
 	if err := objectContextErr(ctx); err != nil {
 		return err
 	}
+	if view, ok := ctx.Value(gcViewKey{}).(*gcView); ok && !view.canDelete(key) {
+		return errGCViewPinned
+	}
+	defer s.changed(key, "", true)
+	journal := s.replicationJournal(ctx)
+	files, batched := ctx.Value(fileBatchKey{}).(*FileStore)
+	batched = batched && files == s && journal == nil
+	if batched {
+		s.runtime.publicationMu.Lock()
+		defer s.runtime.publicationMu.Unlock()
+	}
+	if err := s.journalObject(ctx, key); err != nil {
+		return err
+	}
 	err = os.Remove(path)
 	if os.IsNotExist(err) {
 		return nil
+	}
+	if err == nil {
+		if journal != nil {
+			journal.forgetFileSync(path)
+			journal.deferDirectorySync(filepath.Dir(path))
+			return nil
+		}
+		if batched {
+			if s.runtime.pendingDirectories == nil {
+				s.runtime.pendingDirectories = make(map[string]struct{})
+			}
+			s.runtime.pendingDirectories[filepath.Dir(path)] = struct{}{}
+			return nil
+		}
+		return syncDir(filepath.Dir(path))
 	}
 	return err
 }
 
 func (s *FileStore) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
-	if err := objectContextErr(ctx); err != nil {
-		return nil, err
-	}
-	root, err := s.path("")
-	if err != nil {
-		return nil, err
-	}
-	walkRoot, err := s.listWalkRoot(root, prefix)
-	if err != nil {
-		return nil, err
-	}
-	items := make([]ObjectInfo, 0)
-	info, err := os.Lstat(root)
-	if os.IsNotExist(err) {
-		return items, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("object directory %q is a symlink", root)
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("object root %q is not a directory", root)
-	}
-	if err := objectContextErr(ctx); err != nil {
-		return nil, err
-	}
-	info, err = os.Lstat(walkRoot)
-	if os.IsNotExist(err) {
-		return items, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("object list prefix %q is a symlink", prefix)
-	}
-	if !info.IsDir() {
-		return items, nil
-	}
-	if err := s.walkSafeDir(walkRoot, false); err != nil {
-		return nil, err
-	}
-	err = filepath.WalkDir(walkRoot, func(path string, entry os.DirEntry, walkErr error) error {
-		if err := objectContextErr(ctx); err != nil {
-			return err
-		}
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.IsDir() {
-			return nil
-		}
-		if isFileStoreTemp(path) {
-			return nil
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		key := filepath.ToSlash(rel)
-		if !strings.HasPrefix(key, prefix) {
-			return nil
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		if err := objectContextErr(ctx); err != nil {
-			return err
-		}
-		items = append(items, ObjectInfo{Key: key, Size: info.Size()})
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	sort.Slice(items, func(i, j int) bool {
-		return items[i].Key < items[j].Key
-	})
-	return items, nil
+	items, _, err := s.ListPage(ctx, prefix, "", 0)
+	return items, err
 }
 
 func (s *FileStore) listWalkRoot(root string, prefix string) (string, error) {
@@ -361,10 +364,16 @@ func validateFileStoreKey(key string) error {
 	if key == "" {
 		return nil
 	}
+	if key == fileRestoreDirectory || strings.HasPrefix(key, fileRestoreDirectory+"/") || key == replicationDirectory || strings.HasPrefix(key, replicationDirectory+"/") || key == ".graphdb-raft" || strings.HasPrefix(key, ".graphdb-raft/") {
+		return fmt.Errorf("reserved object key %q", key)
+	}
 	if strings.Contains(key, "\\") || filepath.IsAbs(filepath.FromSlash(key)) {
 		return fmt.Errorf("invalid object key %q", key)
 	}
 	for _, part := range strings.Split(key, "/") {
+		if len(part) > 255 {
+			return fmt.Errorf("%w: path component exceeds 255 bytes", errFileStoreKey)
+		}
 		if part == "" || part == "." || part == ".." {
 			return fmt.Errorf("invalid object key %q", key)
 		}
@@ -373,6 +382,17 @@ func validateFileStoreKey(key string) error {
 }
 
 func writeFileAtomic(path string, data []byte) error {
+	return writeFileAtomicContext(context.Background(), path, data, nil)
+}
+
+func writeFileAtomicContext(ctx context.Context, path string, data []byte, journal *replicationJournal) error {
+	if bytes, ok := ctx.Value(fileBatchBytesKey{}).(*atomic.Int64); ok {
+		bytes.Add(int64(len(data)))
+	}
+	return writeReaderAtomicContext(ctx, path, bytes.NewReader(data), journal)
+}
+
+func writeReaderAtomicContext(ctx context.Context, path string, reader io.Reader, journal *replicationJournal) error {
 	dir := filepath.Dir(path)
 	file, err := os.CreateTemp(dir, ".tmp-"+filepath.Base(path)+"-")
 	if err != nil {
@@ -385,24 +405,45 @@ func writeFileAtomic(path string, data []byte) error {
 			_ = os.Remove(temp)
 		}
 	}()
-	if _, err := file.Write(data); err != nil {
+	if _, err := io.Copy(file, reader); err != nil {
 		_ = file.Close()
 		return err
 	}
-	if err := file.Sync(); err != nil {
+	if err := file.Chmod(0o644); err != nil {
 		_ = file.Close()
 		return err
+	}
+	if journal == nil {
+		if err := syncStorageFile(file); err != nil {
+			_ = file.Close()
+			return err
+		}
 	}
 	if err := file.Close(); err != nil {
 		return err
 	}
-	if err := os.Chmod(temp, 0o644); err != nil {
-		return err
+	files, batched := ctx.Value(fileBatchKey{}).(*FileStore)
+	batched = batched && journal == nil
+	if batched {
+		files.runtime.publicationMu.Lock()
+		defer files.runtime.publicationMu.Unlock()
 	}
 	if err := os.Rename(temp, path); err != nil {
 		return err
 	}
 	cleanup = false
+	if journal != nil {
+		journal.deferFileSync(path)
+		journal.deferDirectorySync(dir)
+		return nil
+	}
+	if batched {
+		if files.runtime.pendingDirectories == nil {
+			files.runtime.pendingDirectories = make(map[string]struct{})
+		}
+		files.runtime.pendingDirectories[dir] = struct{}{}
+		return nil
+	}
 	return syncDir(dir)
 }
 
@@ -412,11 +453,27 @@ func syncDir(dir string) error {
 		return err
 	}
 	defer file.Close()
-	return file.Sync()
+	return syncStorageFile(file)
+}
+
+// Dot-prefixed business names are valid. Only runtime-owned root paths and
+// unfinished atomic writes are excluded from a complete application snapshot.
+func fileStoreInternalPath(key string) bool {
+	root, _, _ := strings.Cut(key, "/")
+	if root == replicationDirectory || root == fileRestoreDirectory || root == ".graphdb-raft" || root == ".graphdb.lock" || root == ".graphdb-runtime-restore.json" {
+		return true
+	}
+	for _, prefix := range []string{".snapshot-view-", ".graphdb-replication-snapshot-", ".maintenance-", ".runtime-restore-"} {
+		if strings.HasPrefix(root, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func isFileStoreTemp(path string) bool {
-	return strings.HasPrefix(filepath.Base(path), ".tmp-")
+	name := filepath.Base(path)
+	return (strings.HasPrefix(name, ".tmp-") && !strings.HasSuffix(name, ".parquet")) || name == ".graphdb.lock"
 }
 
 func fileStorePutNeedsCurrentETag(condition PutCondition) bool {

@@ -36,6 +36,14 @@ func TestEncodedCursorRejectsMissingVersionForAfter(t *testing.T) {
 	}
 }
 
+func TestQueryAcceptsLegacyOffsetPagination(t *testing.T) {
+	for _, cursor := range []string{"1"} {
+		if _, err := Execute(seedGraph(t), Request{Op: "match", Kind: "person", Limit: 1, Cursor: cursor}); err != nil {
+			t.Fatalf("legacy cursor %q rejected: %v", cursor, err)
+		}
+	}
+}
+
 func rawTestCursor(t *testing.T, value any) string {
 	t.Helper()
 	data, err := json.Marshal(value)

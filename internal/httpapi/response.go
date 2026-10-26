@@ -9,49 +9,52 @@ import (
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/query"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
-
 	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
-	ErrorCodeBadRequest             ErrorCode = "bad_request"
-	ErrorCodeInvalidTenant          ErrorCode = "invalid_tenant"
-	ErrorCodeTenantRequired         ErrorCode = "tenant_required"
-	ErrorCodeTenantDisabled         ErrorCode = "tenant_disabled"
-	ErrorCodeTenantDeleted          ErrorCode = "tenant_deleted"
-	ErrorCodeOperationDisabled      ErrorCode = "operation_disabled"
-	ErrorCodeNotFound               ErrorCode = "not_found"
-	ErrorCodeMethodNotAllowed       ErrorCode = "method_not_allowed"
-	ErrorCodeRequestTooLarge        ErrorCode = "request_too_large"
-	ErrorCodeTooManyRequests        ErrorCode = "too_many_requests"
-	ErrorCodeInternal               ErrorCode = "internal_error"
-	ErrorCodeInvalidJSON            ErrorCode = "invalid_json"
-	ErrorCodeInvalidQuery           ErrorCode = "invalid_query"
-	ErrorCodeQueryLimitExceeded     ErrorCode = "query_limit_exceeded"
-	ErrorCodeIndexStale             ErrorCode = "index_stale"
-	ErrorCodeReaderNotFresh         ErrorCode = "reader_not_fresh"
-	ErrorCodeQuotaExceeded          ErrorCode = "quota_exceeded"
-	ErrorCodeLeaseHeld              ErrorCode = "lease_held"
-	ErrorCodeManifestCASConflict    ErrorCode = "manifest_cas_conflict"
-	ErrorCodeObjectWriteConflict    ErrorCode = "object_write_conflict"
-	ErrorCodeObjectStoreUnavailable ErrorCode = "object_store_unavailable"
-	ErrorCodeTaskConflict           ErrorCode = "task_conflict"
-	ErrorCodeRepairRequired         ErrorCode = "repair_required"
-	ErrorCodeVersionConflict        ErrorCode = "version_conflict"
-	ErrorCodePreconditionFailed     ErrorCode = "precondition_failed"
-	ErrorCodeAtomicValidationFailed ErrorCode = "atomic_validation_failed"
-	ErrorCodeAtomicSuppressed       ErrorCode = "atomic_suppressed"
-	ErrorCodeIdempotencyConflict    ErrorCode = "idempotency_conflict"
-	ErrorCodeIdempotencyInProgress  ErrorCode = "idempotency_in_progress"
-	ErrorCodeWriteConflict          ErrorCode = "write_conflict"
-	ErrorCodeCoordinatorUnavailable ErrorCode = "coordinator_unavailable"
-	ErrorCodeCommitTailTooLong      ErrorCode = "commit_tail_too_long"
-	ErrorCodeIndexRebuildRunning    ErrorCode = "index_rebuild_running"
-	ErrorCodeMaintenanceTaskRunning ErrorCode = "maintenance_task_running"
-	ErrorCodeWriteAdmissionTimeout  ErrorCode = "write_admission_queue_timeout"
-	ErrorCodeWriteBackpressure      ErrorCode = "write_backpressure"
-	ErrorCodeRequestTimeout         ErrorCode = "request_timeout"
-	ErrorCodeRequestCanceled        ErrorCode = "request_canceled"
+	ErrorCodeBadRequest              ErrorCode = "bad_request"
+	ErrorCodeInvalidTenant           ErrorCode = "invalid_tenant"
+	ErrorCodeTenantRequired          ErrorCode = "tenant_required"
+	ErrorCodeTenantDisabled          ErrorCode = "tenant_disabled"
+	ErrorCodeTenantDeleted           ErrorCode = "tenant_deleted"
+	ErrorCodeOperationDisabled       ErrorCode = "operation_disabled"
+	ErrorCodeNotFound                ErrorCode = "not_found"
+	ErrorCodeMethodNotAllowed        ErrorCode = "method_not_allowed"
+	ErrorCodeRequestTooLarge         ErrorCode = "request_too_large"
+	ErrorCodeTooManyRequests         ErrorCode = "too_many_requests"
+	ErrorCodeInternal                ErrorCode = "internal_error"
+	ErrorCodeInvalidJSON             ErrorCode = "invalid_json"
+	ErrorCodeInvalidQuery            ErrorCode = "invalid_query"
+	ErrorCodeQueryLimitExceeded      ErrorCode = "query_limit_exceeded"
+	ErrorCodeIndexStale              ErrorCode = "index_stale"
+	ErrorCodeReaderNotFresh          ErrorCode = "reader_not_fresh"
+	ErrorCodeQuotaExceeded           ErrorCode = "quota_exceeded"
+	ErrorCodeLeaseHeld               ErrorCode = "lease_held"
+	ErrorCodeManifestCASConflict     ErrorCode = "manifest_cas_conflict"
+	ErrorCodeObjectWriteConflict     ErrorCode = "object_write_conflict"
+	ErrorCodeObjectStoreUnavailable  ErrorCode = "object_store_unavailable"
+	ErrorCodeTaskConflict            ErrorCode = "task_conflict"
+	ErrorCodeRepairRequired          ErrorCode = "repair_required"
+	ErrorCodeVersionConflict         ErrorCode = "version_conflict"
+	ErrorCodePreconditionFailed      ErrorCode = "precondition_failed"
+	ErrorCodeAtomicValidationFailed  ErrorCode = "atomic_validation_failed"
+	ErrorCodeAtomicSuppressed        ErrorCode = "atomic_suppressed"
+	ErrorCodeIdempotencyConflict     ErrorCode = "idempotency_conflict"
+	ErrorCodeIdempotencyInProgress   ErrorCode = "idempotency_in_progress"
+	ErrorCodeWriteConflict           ErrorCode = "write_conflict"
+	ErrorCodeCoordinatorUnavailable  ErrorCode = "coordinator_unavailable"
+	ErrorCodeCommitTailTooLong       ErrorCode = "commit_tail_too_long"
+	ErrorCodeIndexRebuildRunning     ErrorCode = "index_rebuild_running"
+	ErrorCodeMaintenanceTaskRunning  ErrorCode = "maintenance_task_running"
+	ErrorCodeWriteAdmissionTimeout   ErrorCode = "write_admission_queue_timeout"
+	ErrorCodeWriteBackpressure       ErrorCode = "write_backpressure"
+	ErrorCodeRequestTimeout          ErrorCode = "request_timeout"
+	ErrorCodeRaftUnavailable         ErrorCode = "raft_unavailable"
+	ErrorCodeWriteOutcomeUnknown     ErrorCode = "write_outcome_unknown"
+	ErrorCodeTenantGenerationChanged ErrorCode = "tenant_generation_changed"
+	ErrorCodeIngestQueueFull         ErrorCode = "ingest_queue_full"
+	ErrorCodeRequestCanceled         ErrorCode = "request_canceled"
 )
 
 type ErrorCode string
@@ -94,6 +97,10 @@ var stableErrorCodes = []ErrorCode{
 	ErrorCodeWriteAdmissionTimeout,
 	ErrorCodeWriteBackpressure,
 	ErrorCodeRequestTimeout,
+	ErrorCodeRaftUnavailable,
+	ErrorCodeWriteOutcomeUnknown,
+	ErrorCodeTenantGenerationChanged,
+	ErrorCodeIngestQueueFull,
 	ErrorCodeRequestCanceled,
 }
 
@@ -151,7 +158,7 @@ func tenantFromRequest(w http.ResponseWriter, r *http.Request) (string, bool) {
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(value)
+	_ = json.NewEncoder(w).Encode(responseJSONValue(value))
 }
 
 func writeError(w http.ResponseWriter, status int, message string) {
@@ -165,12 +172,17 @@ func writeErrorErr(w http.ResponseWriter, status int, err error) {
 }
 
 func writeStorageError(w http.ResponseWriter, err error) {
-	response := errorResponseFor(http.StatusBadRequest, err, "", nil)
+	response := errorResponseFor(http.StatusInternalServerError, err, "", nil)
+	if response.Code == ErrorCodeInternal {
+		response = buildErrorResponse(ErrorCodeInternal, "internal storage error", false, nil)
+	}
 	writeJSON(w, storageErrorStatus(response.Code), response)
 }
 
 func storageErrorStatus(code ErrorCode) int {
 	switch code {
+	case ErrorCodeInternal:
+		return http.StatusInternalServerError
 	case ErrorCodeNotFound:
 		return http.StatusNotFound
 	case ErrorCodeTenantDisabled:
@@ -273,10 +285,6 @@ func classifyError(err error, fallback ErrorCode, retryable bool) (ErrorCode, bo
 		return ErrorCodeLeaseHeld, true
 	case errors.Is(err, storage.ErrObjectStoreUnavailable):
 		return ErrorCodeObjectStoreUnavailable, true
-	case errors.Is(err, storage.ErrCoordinatorUnavailable):
-		return ErrorCodeCoordinatorUnavailable, true
-	case errors.Is(err, storage.ErrCoordinatorFenced):
-		return ErrorCodeCoordinatorUnavailable, false
 	case errors.Is(err, storage.ErrWriteConflict):
 		return ErrorCodeWriteConflict, true
 	case errors.Is(err, storage.ErrVersionConflict):
@@ -285,8 +293,6 @@ func classifyError(err error, fallback ErrorCode, retryable bool) (ErrorCode, bo
 		return ErrorCodeIdempotencyInProgress, true
 	case errors.Is(err, storage.ErrIdempotencyConflict), errors.Is(err, storage.ErrIngestIdentityConflict):
 		return ErrorCodeIdempotencyConflict, false
-	case errors.Is(err, storage.ErrTaskLeaseHeld):
-		return ErrorCodeTaskConflict, false
 	case errors.Is(err, storage.ErrMaintenanceBusy):
 		return ErrorCodeMaintenanceTaskRunning, true
 	case errors.Is(err, storage.ErrIngestRepairRequired):
@@ -303,6 +309,8 @@ func classifyError(err error, fallback ErrorCode, retryable bool) (ErrorCode, bo
 		return ErrorCodeObjectWriteConflict, true
 	case errors.Is(err, storage.ErrNotFound):
 		return ErrorCodeNotFound, false
+	case errors.Is(err, storage.ErrInvalidArgument):
+		return ErrorCodeBadRequest, false
 	case errors.Is(err, query.ErrInvalid):
 		return ErrorCodeInvalidQuery, false
 	case errors.Is(err, query.ErrLimitExceeded):

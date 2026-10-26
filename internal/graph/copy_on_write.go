@@ -5,18 +5,19 @@ import "maps"
 // copyOnWriteState tracks index buckets shared with the source graph by a
 // storage-only mutation copy. Public graph copies continue to be fully deep.
 type copyOnWriteState struct {
-	outNodes        map[string]struct{}
-	inNodes         map[string]struct{}
-	edgeAliases     map[string]struct{}
-	edgeAliasCopy   bool
-	edgeTypes       map[string]struct{}
-	edgeTypeCopy    bool
-	entityAliases   map[string]struct{}
-	entityAliasCopy bool
-	identityKinds   map[string]struct{}
-	fieldKinds      map[string]struct{}
-	fieldNames      map[string]map[string]struct{}
-	fieldValues     map[string]map[string]map[string]struct{}
+	outNodes         map[string]struct{}
+	inNodes          map[string]struct{}
+	edgeAliases      map[string]struct{}
+	edgeAliasCopy    bool
+	edgeTypes        map[string]struct{}
+	edgeTypeCopy     bool
+	entityAliases    map[string]struct{}
+	entityAliasCopy  bool
+	identityKinds    map[string]struct{}
+	fieldKinds       map[string]struct{}
+	kindEntityCopies map[string]struct{}
+	fieldNames       map[string]map[string]struct{}
+	fieldValues      map[string]map[string]map[string]struct{}
 }
 
 type storageMutationImpact struct {
@@ -70,15 +71,17 @@ func (g *Graph) cloneForStorageImpact(impact storageMutationImpact) *Graph {
 	clone := &Graph{
 		Version:                 g.Version,
 		CITypes:                 storageMutationMap(g.CITypes, impact.ciTypes),
-		Entities:                storageMutationMap(g.Entities, impact.entities),
+		Entities:                g.Entities.Clone(),
 		RelationTypes:           storageMutationMap(g.RelationTypes, impact.relationTypes),
-		Edges:                   storageMutationMap(g.Edges, impact.edges),
-		out:                     storageMutationMap(g.out, impact.edges),
-		in:                      storageMutationMap(g.in, impact.edges),
+		Edges:                   g.Edges.Clone(),
+		out:                     g.out.Clone(),
+		in:                      g.in.Clone(),
 		edgeAliasIndex:          g.edgeAliasIndex,
 		edgeTypeIndex:           g.edgeTypeIndex,
 		entityAliasIndex:        g.entityAliasIndex,
 		kindCounts:              storageMutationMap(g.kindCounts, impact.entities),
+		kindEntityIDs:           g.kindEntityIDs.Clone(),
+		nonScalarFields:         g.nonScalarFields.Clone(),
 		fieldIndex:              storageMutationMap(g.fieldIndex, impact.entities),
 		identityIndex:           storageMutationMap(g.identityIndex, impact.entities || impact.ciTypes),
 		contentFingerprint:      fingerprint,
@@ -120,36 +123,36 @@ func copyStringSet(source map[string]struct{}) map[string]struct{} {
 
 func (g *Graph) writableOut(node string) map[string]struct{} {
 	if g.cow == nil {
-		if g.out[node] == nil {
-			g.out[node] = map[string]struct{}{}
+		if g.out.At(node) == nil {
+			g.out.Set(node, map[string]struct{}{})
 		}
-		return g.out[node]
+		return g.out.At(node)
 	}
 	if _, ok := g.cow.outNodes[node]; !ok {
-		g.out[node] = copyStringSet(g.out[node])
+		g.out.Set(node, copyStringSet(g.out.At(node)))
 		g.cow.outNodes[node] = struct{}{}
 	}
-	if g.out[node] == nil {
-		g.out[node] = map[string]struct{}{}
+	if g.out.At(node) == nil {
+		g.out.Set(node, map[string]struct{}{})
 	}
-	return g.out[node]
+	return g.out.At(node)
 }
 
 func (g *Graph) writableIn(node string) map[string]struct{} {
 	if g.cow == nil {
-		if g.in[node] == nil {
-			g.in[node] = map[string]struct{}{}
+		if g.in.At(node) == nil {
+			g.in.Set(node, map[string]struct{}{})
 		}
-		return g.in[node]
+		return g.in.At(node)
 	}
 	if _, ok := g.cow.inNodes[node]; !ok {
-		g.in[node] = copyStringSet(g.in[node])
+		g.in.Set(node, copyStringSet(g.in.At(node)))
 		g.cow.inNodes[node] = struct{}{}
 	}
-	if g.in[node] == nil {
-		g.in[node] = map[string]struct{}{}
+	if g.in.At(node) == nil {
+		g.in.Set(node, map[string]struct{}{})
 	}
-	return g.in[node]
+	return g.in.At(node)
 }
 
 func (g *Graph) writableEntityAlias(alias string) map[string]struct{} {
@@ -244,10 +247,10 @@ func (g *Graph) writableIdentityKind(kind string) map[string]string {
 	return g.identityIndex[kind]
 }
 
-func (g *Graph) writableFieldKind(kind string) map[string]map[string]map[string]struct{} {
+func (g *Graph) writableFieldKind(kind string) map[string]*fieldValueIndex {
 	if g.cow == nil {
 		if g.fieldIndex[kind] == nil {
-			g.fieldIndex[kind] = map[string]map[string]map[string]struct{}{}
+			g.fieldIndex[kind] = map[string]*fieldValueIndex{}
 		}
 		return g.fieldIndex[kind]
 	}
@@ -258,11 +261,11 @@ func (g *Graph) writableFieldKind(kind string) map[string]map[string]map[string]
 	return g.fieldIndex[kind]
 }
 
-func (g *Graph) writableFieldName(kind, field string) map[string]map[string]struct{} {
+func (g *Graph) writableFieldName(kind, field string) *fieldValueIndex {
 	byKind := g.writableFieldKind(kind)
 	if g.cow == nil {
 		if byKind[field] == nil {
-			byKind[field] = map[string]map[string]struct{}{}
+			byKind[field] = NewShardedMap[*ShardedMap[struct{}]]()
 		}
 		return byKind[field]
 	}
@@ -270,19 +273,19 @@ func (g *Graph) writableFieldName(kind, field string) map[string]map[string]stru
 		g.cow.fieldNames[kind] = map[string]struct{}{}
 	}
 	if _, ok := g.cow.fieldNames[kind][field]; !ok {
-		byKind[field] = shallowCopyMap(byKind[field])
+		byKind[field] = byKind[field].Clone()
 		g.cow.fieldNames[kind][field] = struct{}{}
 	}
 	return byKind[field]
 }
 
-func (g *Graph) writableFieldValue(kind, field, value string) map[string]struct{} {
+func (g *Graph) writableFieldValue(kind, field, value string) *ShardedMap[struct{}] {
 	byField := g.writableFieldName(kind, field)
 	if g.cow == nil {
-		if byField[value] == nil {
-			byField[value] = map[string]struct{}{}
+		if byField.At(value) == nil {
+			byField.Set(value, NewShardedMap[struct{}]())
 		}
-		return byField[value]
+		return byField.At(value)
 	}
 	if g.cow.fieldValues[kind] == nil {
 		g.cow.fieldValues[kind] = map[string]map[string]struct{}{}
@@ -291,11 +294,11 @@ func (g *Graph) writableFieldValue(kind, field, value string) map[string]struct{
 		g.cow.fieldValues[kind][field] = map[string]struct{}{}
 	}
 	if _, ok := g.cow.fieldValues[kind][field][value]; !ok {
-		byField[value] = copyStringSet(byField[value])
+		byField.Set(value, byField.At(value).Clone())
 		g.cow.fieldValues[kind][field][value] = struct{}{}
 	}
-	if byField[value] == nil {
-		byField[value] = map[string]struct{}{}
+	if byField.At(value) == nil {
+		byField.Set(value, NewShardedMap[struct{}]())
 	}
-	return byField[value]
+	return byField.At(value)
 }

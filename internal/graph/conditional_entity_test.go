@@ -30,7 +30,7 @@ func TestConditionalEntityLifecycleMutations(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("touch lifecycle: %v", err)
 	}
-	entity := g.Entities["service:api"]
+	entity := g.Entities.At("service:api")
 	if entity.Fields["last_report_at"] != float64(200) || entity.Fields["entity_status"] != "online" {
 		t.Fatalf("touched lifecycle fields = %#v", entity.Fields)
 	}
@@ -56,7 +56,7 @@ func TestConditionalEntityLifecycleMutations(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("stale offline mutation: %v", err)
 	}
-	if status := g.Entities["service:api"].Fields["entity_status"]; status != "online" {
+	if status := g.Entities.At("service:api").Fields["entity_status"]; status != "online" {
 		t.Fatalf("stale offline mutation changed status to %#v", status)
 	}
 
@@ -71,7 +71,7 @@ func TestConditionalEntityLifecycleMutations(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("offline mutation: %v", err)
 	}
-	entity = g.Entities["service:api"]
+	entity = g.Entities.At("service:api")
 	if entity.Fields["entity_status"] != "offline" || entity.Fields["delete_at"] != float64(500) {
 		t.Fatalf("offline lifecycle fields = %#v", entity.Fields)
 	}
@@ -90,10 +90,10 @@ func TestConditionalEntityLifecycleMutations(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("delete expired entity: %v", err)
 	}
-	if _, ok := g.Entities["service:api"]; ok {
+	if _, ok := g.Entities.Get("service:api"); ok {
 		t.Fatal("expired service was not deleted")
 	}
-	if len(g.Edges) != 0 {
+	if g.Edges.Len() != 0 {
 		t.Fatalf("incident edges were not deleted: %#v", g.Edges)
 	}
 }
@@ -122,7 +122,7 @@ func TestConditionalEntityMutationUsesCurrentStateWithinCommit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("apply ordered conditional mutations: %v", err)
 	}
-	entity := g.Entities["service:api"]
+	entity := g.Entities.At("service:api")
 	if entity.Fields["last_report_at"] != float64(200) || entity.Fields["entity_status"] != "online" {
 		t.Fatalf("later condition did not observe current state: %#v", entity.Fields)
 	}
@@ -155,7 +155,7 @@ func TestConditionalEntityPatchRunsBeforeDeleteSoNewReportWins(t *testing.T) {
 	if err != nil {
 		t.Fatalf("apply delete/touch race: %v", err)
 	}
-	entity, ok := g.Entities["service:api"]
+	entity, ok := g.Entities.Get("service:api")
 	if !ok {
 		t.Fatal("newer report lost to conditional delete")
 	}
@@ -183,8 +183,8 @@ func TestConditionalEntityMutationValidationIsAtomic(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "unsupported operator") {
 		t.Fatalf("error = %v, want unsupported operator", err)
 	}
-	if g.Version != 1 || g.Entities["service:api"].Fields["entity_status"] != "offline" {
-		t.Fatalf("invalid commit changed graph: version=%d entity=%#v", g.Version, g.Entities["service:api"])
+	if g.Version != 1 || g.Entities.At("service:api").Fields["entity_status"] != "offline" {
+		t.Fatalf("invalid commit changed graph: version=%d entity=%#v", g.Version, g.Entities.At("service:api"))
 	}
 }
 

@@ -2,9 +2,9 @@ package storage
 
 import (
 	"context"
-	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"golang.org/x/sync/errgroup"
 )
 
 func (s *TenantStore) compactTask(ctx context.Context, task Task) (map[string]any, string, error) {
@@ -23,8 +23,7 @@ func (s *TenantStore) compactTask(ctx context.Context, task Task) (map[string]an
 	}
 	g := loaded.Graph
 	current := loaded.Manifest
-	snapshot := g.Snapshot()
-	version := snapshot.Version
+	version := g.Version
 	if manifestCompacted(current, version) {
 		_ = s.updateTaskActionProgress(ctx, task, "compact_done", total, total, taskActionUpdate{
 			ID:     "publish_manifest",
@@ -37,9 +36,17 @@ func (s *TenantStore) compactTask(ctx context.Context, task Task) (map[string]an
 		}, map[string]any{"version": current.Version, "snapshot_catalog_key": current.SnapshotCatalogKey})
 		return taskResult(current), "", nil
 	}
-	dataMD5 := loaded.DataMD5
-	if dataMD5 == "" {
-		dataMD5, err = g.ContentMD5()
+	finishIndexMaintenance := s.beginLocalIndexMaintenance(ctx, task.TenantID)
+	defer finishIndexMaintenance()
+	ctx, releaseMemory, err := s.admitMaintenance(ctx, maintenanceGraphBytes(g))
+	if err != nil {
+		return nil, "", err
+	}
+	defer releaseMemory()
+	snapshot := g.SnapshotForStorage()
+	dataHash := loaded.DataHash
+	if dataHash == "" {
+		dataHash, err = g.ContentHash()
 		if err != nil {
 			return nil, "", err
 		}
@@ -56,12 +63,12 @@ func (s *TenantStore) compactTask(ctx context.Context, task Task) (map[string]an
 	}, map[string]any{"version": version}); err != nil {
 		return nil, "", err
 	}
-	catalog, err := s.compactTaskSnapshotCatalog(ctx, task, snapshot, total)
+	snapshotKey := s.snapshotKey(task.TenantID, snapshot.Version)
+	catalog, err := s.compactTaskSnapshots(ctx, task, snapshotKey, snapshot, total)
 	if err != nil {
 		return nil, "", err
 	}
-	snapshotKey := s.snapshotKey(task.TenantID, snapshot.Version)
-	if err := s.compactTaskSnapshotRecord(ctx, task, snapshotKey, snapshot, total); err != nil {
+	if err := s.settleDirectCommitsBeforeCompaction(ctx, task.TenantID, snapshot.Version); err != nil {
 		return nil, "", err
 	}
 	unlock, err := s.lockTenantMaintenance(ctx, task.TenantID)
@@ -89,8 +96,8 @@ func (s *TenantStore) compactTask(ctx context.Context, task Task) (map[string]an
 		SnapshotKey:        snapshotKey,
 		SnapshotCatalogKey: catalog.Key,
 		SnapshotVersion:    snapshot.Version,
-		UpdatedAt:          time.Now().UTC(),
-		DataMD5:            dataMD5,
+		UpdatedAt:          mutationTime(ctx),
+		DataHash:           dataHash,
 	}
 	if err := s.updateTaskActionProgress(ctx, task, "compact_publish_manifest", total-1, total, taskActionUpdate{
 		ID:     "publish_manifest",
@@ -99,26 +106,16 @@ func (s *TenantStore) compactTask(ctx context.Context, task Task) (map[string]an
 	}, map[string]any{"version": manifest.Version, "snapshot_key": manifest.SnapshotKey, "snapshot_catalog_key": manifest.SnapshotCatalogKey}); err != nil {
 		return nil, "", err
 	}
-	var meta ObjectMeta
-	if s.coordinated() {
-		manifest, meta, err = s.publishCoordinatedCompaction(
-			ctx,
-			task.TenantID,
-			loaded,
-			snapshotKey,
-			catalog.Key,
-			dataMD5,
-		)
-	} else {
-		manifest, meta, err = s.publishLocalCompaction(
-			ctx,
-			task.TenantID,
-			loaded,
-			snapshotKey,
-			catalog.Key,
-			dataMD5,
-		)
-	}
+
+	manifest, _, err = s.publishLocalCompaction(
+		ctx,
+		task.TenantID,
+		loaded,
+		snapshotKey,
+		catalog.Key,
+		dataHash,
+	)
+
 	if err != nil {
 		s.deleteWriteCache(task.TenantID)
 		_ = s.updateTaskActionProgress(context.WithoutCancel(ctx), task, "compact_publish_manifest", total-1, total, taskActionUpdate{
@@ -127,14 +124,7 @@ func (s *TenantStore) compactTask(ctx context.Context, task Task) (map[string]an
 		}, nil)
 		return nil, "", err
 	}
-	if s.coordinated() && manifest.Version == snapshot.Version {
-		s.setWriteCache(task.TenantID, loadedGraph{
-			Graph: g, Manifest: manifest, Meta: meta,
-			DataMD5:    dataMD5,
-			CommitTail: emptyCommitTailCache(),
-			CacheBytes: writeCacheBytesWithoutCommitTail(loaded),
-		})
-	}
+
 	unlock()
 	lockHeld = false
 	_ = s.updateTaskActionProgress(ctx, task, "compact_done", total, total, taskActionUpdate{
@@ -195,38 +185,54 @@ func (s *TenantStore) compactTaskSnapshotCatalog(ctx context.Context, task Task,
 	return catalog, nil
 }
 
-func (s *TenantStore) compactTaskSnapshotRecord(ctx context.Context, task Task, snapshotKey string, snapshot graph.Snapshot, total int) error {
+func (s *TenantStore) compactTaskSnapshots(ctx context.Context, task Task, snapshotKey string, snapshot graph.Snapshot, total int) (ShardedSnapshotCatalog, error) {
 	current := s.taskStateOrLocal(ctx, task)
-	if taskActionCompleted(current, "write_snapshot_record") && s.snapshotRecordMatches(ctx, snapshotKey, task.TenantID, snapshot.Version) {
-		return s.updateTaskActionProgress(ctx, task, "compact_snapshot_record_done", 3, total, taskActionUpdate{
-			ID:     "write_snapshot_record",
-			Status: "completed",
-			Output: map[string]any{"snapshot_key": snapshotKey, "version": snapshot.Version, "resumed": true},
-			Verification: map[string]any{
-				"snapshot_version": snapshot.Version,
-			},
-		}, map[string]any{"snapshot_key": snapshotKey})
+	resumed := taskActionCompleted(current, "write_snapshot_record") && s.snapshotRecordMatches(ctx, snapshotKey, task.TenantID, snapshot.Version)
+	if !resumed {
+		if err := s.updateTaskActionProgress(ctx, task, "compact_write_snapshot_record", 1, total, taskActionUpdate{
+			ID: "write_snapshot_record", Status: "running", Input: map[string]any{"snapshot_key": snapshotKey, "version": snapshot.Version},
+		}, nil); err != nil {
+			return ShardedSnapshotCatalog{}, err
+		}
 	}
-	if err := s.updateTaskActionProgress(ctx, task, "compact_write_snapshot_record", 3, total, taskActionUpdate{
-		ID:     "write_snapshot_record",
-		Status: "running",
-		Input:  map[string]any{"snapshot_key": snapshotKey, "version": snapshot.Version},
-	}, nil); err != nil {
-		return err
+	writeRecord := func(workCtx context.Context) error {
+		if resumed {
+			return nil
+		}
+		record := snapshotRecord{LayoutVersion: CurrentObjectLayoutVersion, TenantID: task.TenantID, Snapshot: snapshot, normalized: true}
+		return s.putSnapshotRecordIfAbsentOrEquivalent(workCtx, snapshotKey, record)
 	}
-	record := snapshotRecord{LayoutVersion: CurrentObjectLayoutVersion, TenantID: task.TenantID, Snapshot: snapshot}
-	if err := s.putSnapshotRecordIfAbsentOrEquivalent(ctx, snapshotKey, record); err != nil {
+	var catalog ShardedSnapshotCatalog
+	var err error
+	if s.localFileStore() != nil {
+		group, buildCtx := errgroup.WithContext(ctx)
+		group.Go(func() error {
+			var buildErr error
+			catalog, buildErr = s.compactTaskSnapshotCatalog(buildCtx, task, snapshot, total)
+			return buildErr
+		})
+		group.Go(func() error {
+			return s.runFileWriteJobs(buildCtx, 1, func(workCtx context.Context, _ int) error { return writeRecord(workCtx) })
+		})
+		err = group.Wait()
+	} else {
+		catalog, err = s.compactTaskSnapshotCatalog(ctx, task, snapshot, total)
+		if err == nil {
+			err = writeRecord(ctx)
+		}
+	}
+	if err != nil {
 		_ = s.updateTaskActionProgress(context.WithoutCancel(ctx), task, "compact_write_snapshot_record", 3, total, taskActionUpdate{ID: "write_snapshot_record", Err: err}, nil)
-		return err
+		return ShardedSnapshotCatalog{}, err
 	}
-	return s.updateTaskActionProgress(ctx, task, "compact_snapshot_record_done", 3, total, taskActionUpdate{
-		ID:     "write_snapshot_record",
-		Status: "completed",
-		Output: map[string]any{"snapshot_key": snapshotKey, "version": snapshot.Version},
-		Verification: map[string]any{
-			"snapshot_version": snapshot.Version,
-		},
+	output := map[string]any{"snapshot_key": snapshotKey, "version": snapshot.Version}
+	if resumed {
+		output["resumed"] = true
+	}
+	err = s.updateTaskActionProgress(ctx, task, "compact_snapshot_record_done", 3, total, taskActionUpdate{
+		ID: "write_snapshot_record", Status: "completed", Output: output, Verification: map[string]any{"snapshot_version": snapshot.Version},
 	}, map[string]any{"snapshot_key": snapshotKey})
+	return catalog, err
 }
 
 func manifestCompacted(manifest Manifest, version int64) bool {

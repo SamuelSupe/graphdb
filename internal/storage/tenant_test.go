@@ -129,7 +129,7 @@ func TestCompactForIngestRecoverySkipsIngestBarrier(t *testing.T) {
 		t.Fatalf("regular compact barrier calls = %d, want 0", barrierCalls)
 	}
 
-	manifest, err := store.CompactForIngestRecovery(ctx, "tenant-a")
+	manifest, err := store.Compact(ctx, "tenant-a")
 	if err != nil {
 		t.Fatalf("recovery compact: %v", err)
 	}
@@ -193,6 +193,79 @@ func TestCompactSnapshotBuildDoesNotBlockCommit(t *testing.T) {
 	}
 	if _, ok := g.GetEntity("person:bob"); !ok {
 		t.Fatal("concurrent commit entity missing")
+	}
+}
+
+func TestLocalCompactPreparesBothSnapshotsBeforePublication(t *testing.T) {
+	for _, taskMode := range []bool{false, true} {
+		t.Run(fmt.Sprintf("task=%v", taskMode), func(t *testing.T) {
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			files, err := OpenFileStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer files.Close()
+			blocking := &blockOncePutStore{ObjectStore: files, substring: "/snapshots/sharded/", paused: make(chan struct{}), resume: make(chan struct{})}
+			store := NewTenantStore(blocking, "test")
+			defer store.ShutdownTasks(context.Background())
+			store.maintenance.encodes = make(chan struct{}, 2)
+			if _, err := store.Commit(ctx, "tenant-a", sampleMutations(), CommitOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			var compactErr error
+			done := make(chan struct{})
+			var task Task
+			if taskMode {
+				task, compactErr = store.StartTask(ctx, "tenant-a", TaskTypeCompact, nil)
+				if compactErr != nil {
+					t.Fatal(compactErr)
+				}
+				close(done)
+			} else {
+				go func() { _, compactErr = store.Compact(ctx, "tenant-a"); close(done) }()
+			}
+			resume := sync.OnceFunc(func() { close(blocking.resume) })
+			defer func() { resume(); <-done }()
+			select {
+			case <-blocking.paused:
+			case <-ctx.Done():
+				t.Fatal("sharded snapshot preparation did not start")
+			}
+			for {
+				if _, err := files.Get(ctx, store.snapshotKey("tenant-a", 1)); err == nil {
+					break
+				} else if !errors.Is(err, ErrNotFound) {
+					t.Fatal(err)
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatal("compatibility snapshot waited for the blocked sharded snapshot")
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+			manifest, err := store.CurrentManifest(ctx, "tenant-a")
+			if err != nil || manifest.SnapshotVersion != 0 {
+				t.Fatalf("published an incomplete snapshot: %#v, %v", manifest, err)
+			}
+			resume()
+			<-done
+			if compactErr != nil {
+				t.Fatal(compactErr)
+			}
+			if taskMode {
+				finished := waitForTask(t, ctx, store, "tenant-a", task.ID)
+				if finished.Status != TaskStatusSucceeded {
+					t.Fatalf("compact task: %+v", finished)
+				}
+			}
+			manifest, err = store.CurrentManifest(ctx, "tenant-a")
+			if err != nil || manifest.SnapshotVersion != 1 || manifest.SnapshotCatalogKey == "" {
+				t.Fatalf("completed snapshots were not published: %#v, %v", manifest, err)
+			}
+
+		})
 	}
 }
 
@@ -974,47 +1047,6 @@ func TestReaderCachePublishFromWriteCacheSkipsObjectReads(t *testing.T) {
 	}
 }
 
-func TestReaderCachePublishFromWriteCacheKeepsNewerCoordinatorRevision(t *testing.T) {
-	store := NewTenantStore(NewMemoryStore(), "test")
-	g := graph.New()
-	g.Version = 7
-	manifest := Manifest{TenantID: "tenant-a", Version: 7, HeadCommitID: "commit-7"}
-	store.setWriteCache("tenant-a", loadedGraph{
-		Graph:    g,
-		Manifest: manifest,
-		Meta: coordinatedManifestMeta("manifest-r11", CoordinationHead{
-			TenantID: "tenant-a", Generation: 1, Status: TenantStatusActive,
-			Revision: 11, GraphVersion: 7, ManifestKey: "manifest-r11", CommitID: "commit-7",
-		}),
-	})
-
-	cache := NewReaderCache(store, time.Minute)
-	newerMeta := coordinatedManifestMeta("manifest-r12", CoordinationHead{
-		TenantID: "tenant-a", Generation: 1, Status: TenantStatusActive,
-		Revision: 12, GraphVersion: 7, ManifestKey: "manifest-r12", CommitID: "commit-7",
-	})
-	cache.mu.Lock()
-	if err := cache.storeEntryLocked("tenant-a", cacheEntry{
-		graph: g, manifest: manifest, meta: newerMeta,
-		bytes:    minimumWriteCacheBytes,
-		cachedAt: time.Now(), expiresAt: time.Now().Add(time.Minute), lastAccess: time.Now(),
-	}); err != nil {
-		cache.mu.Unlock()
-		t.Fatal(err)
-	}
-	cache.mu.Unlock()
-
-	if !cache.PublishFromWriteCache("tenant-a") {
-		t.Fatal("publish from write cache returned false")
-	}
-	cache.mu.Lock()
-	gotRevision := coordinatedMetaRevision(cache.entries["tenant-a"].meta)
-	cache.mu.Unlock()
-	if gotRevision != 12 {
-		t.Fatalf("cached coordinator revision = %d, want 12", gotRevision)
-	}
-}
-
 func TestReaderCacheEnforcesTenantAndByteCapacity(t *testing.T) {
 	ctx := context.Background()
 	store := NewTenantStore(NewMemoryStore(), "test")
@@ -1153,8 +1185,8 @@ func TestReaderCacheReturnsIsolatedGraphCopies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first load: %v", err)
 	}
-	delete(g.Entities, "person:alice")
-	g.Entities["person:poison"] = graph.Entity{ID: "person:poison", Kind: "person"}
+	g.Entities.Delete("person:alice")
+	g.Entities.Set("person:poison", graph.Entity{ID: "person:poison", Kind: "person"})
 
 	reloaded, _, err := cache.Load(ctx, "tenant-a")
 	if err != nil {
@@ -1239,7 +1271,7 @@ func TestReaderCacheRefreshCachedKeepsActiveStaleTenant(t *testing.T) {
 	if !ok {
 		t.Fatal("active tenant was evicted from reader cache")
 	}
-	if !entry.expiresAt.After(time.Now()) {
+	if !cacheEntryFresh(entry, time.Now(), entry.manifest.Version) {
 		t.Fatalf("active stale tenant was not refreshed: expires_at=%s", entry.expiresAt.Format(time.RFC3339Nano))
 	}
 }
@@ -1260,7 +1292,7 @@ func TestReaderCacheExpirationStartsAfterSlowLoad(t *testing.T) {
 	cache.mu.RLock()
 	entry := cache.entries["tenant-a"]
 	cache.mu.RUnlock()
-	if !entry.expiresAt.After(time.Now()) {
+	if !cacheEntryFresh(entry, time.Now(), entry.manifest.Version) {
 		t.Fatalf("cache entry expired during load: expires_at=%s now=%s", entry.expiresAt.Format(time.RFC3339Nano), time.Now().Format(time.RFC3339Nano))
 	}
 }
@@ -1371,6 +1403,7 @@ func TestReaderCacheRefreshAndLoadShareTenantLoad(t *testing.T) {
 	if _, _, err := cache.Load(ctx, "tenant-a"); err != nil {
 		t.Fatalf("warm cache: %v", err)
 	}
+	store.readViews = nil // Leave a stale base for the shared catch-up load.
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "person:bob", Kind: "person"}},
 	}, CommitOptions{}); err != nil {

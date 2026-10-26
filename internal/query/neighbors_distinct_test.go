@@ -169,7 +169,9 @@ func TestDistinctNeighborsMaterializedParityAndMissingParent(t *testing.T) {
 	if err := g.ApplyCommit(graph.Commit{ID: "seed", Version: 1, Mutations: graph.Mutations{UpsertEntities: entities, UpsertEdges: edges}}); err != nil {
 		t.Fatal(err)
 	}
-	l.entities = g.Entities // Compare the same committed entity metadata in both paths.
+	for id, entity := range g.Entities.All() {
+		l.entities[id] = entity
+	} // Compare the same committed entity metadata in both paths.
 	request := distinctRequest("neighbors_page")
 	request.ID = "parent"
 	request.Limit = 20

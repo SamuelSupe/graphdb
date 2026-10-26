@@ -3,7 +3,9 @@ package storage
 import (
 	"context"
 	"errors"
+	"sort"
 	"strings"
+	"time"
 )
 
 var errGCPaused = errors.New("gc checkpoint paused")
@@ -12,11 +14,25 @@ type gcCheckpointRunner struct {
 	options    GCOptions
 	checkpoint GCCheckpoint
 	prefixSeen map[string]struct{}
+	started    time.Time
+	visited    int
+	bytes      int64
 }
+
+type gcListing struct {
+	after, next string
+	items       []ObjectInfo
+}
+
+const (
+	gcBatchDuration = 50 * time.Millisecond
+	gcBatchBytes    = 16 << 20
+)
 
 func newGCCheckpointRunner(options GCOptions) *gcCheckpointRunner {
 	return &gcCheckpointRunner{
 		options: options,
+		started: time.Now(),
 		checkpoint: GCCheckpoint{
 			Cursor:     options.CheckpointCursor,
 			MaxDeletes: options.MaxDeletes,
@@ -24,6 +40,21 @@ func newGCCheckpointRunner(options GCOptions) *gcCheckpointRunner {
 		},
 		prefixSeen: map[string]struct{}{},
 	}
+}
+
+// Yield between objects, including ones that are retained rather than deleted.
+// A single object is always allowed so a large object cannot stall the cursor.
+func (r *gcCheckpointRunner) visit(object ObjectInfo) error {
+	if r.options.listings == nil {
+		return nil
+	}
+	if r.visited > 0 && (r.visited >= 512 || r.bytes >= gcBatchBytes || (!r.options.replicated && time.Since(r.started) >= gcBatchDuration)) {
+		r.pauseBeforeObject(object.Key)
+		return errGCPaused
+	}
+	r.visited++
+	r.bytes += object.Size
+	return nil
 }
 
 func (r *gcCheckpointRunner) addPrefix(prefix string) {
@@ -93,6 +124,10 @@ func (r *gcCheckpointRunner) deleteKeyWithCursor(ctx context.Context, objects Ob
 	r.checkpoint.ScannedKeys++
 	r.checkpoint.LastKey = key
 	if r.options.DryRun {
+		if !r.options.view.canDelete(key) {
+			r.checkpoint.DeferredFiles++
+			return false, objectContextErr(ctx)
+		}
 		r.checkpoint.Planned++
 		r.checkpoint.PlannedKeys = append(r.checkpoint.PlannedKeys, key)
 		if r.limitReached() {
@@ -100,7 +135,14 @@ func (r *gcCheckpointRunner) deleteKeyWithCursor(ctx context.Context, objects Ob
 		}
 		return false, objectContextErr(ctx)
 	}
+	if r.options.view != nil {
+		ctx = context.WithValue(ctx, gcViewKey{}, r.options.view)
+	}
 	if err := objects.Delete(ctx, key); err != nil {
+		if errors.Is(err, errGCViewPinned) {
+			r.checkpoint.DeferredFiles++
+			return false, nil
+		}
 		r.checkpoint.FailedKeys = append(r.checkpoint.FailedKeys, key)
 		return false, err
 	}
@@ -148,7 +190,8 @@ func (r *gcCheckpointRunner) scanPageLimit() int {
 	if r.options.MaxDeletes <= 0 {
 		return 0
 	}
-	return max(64, min(512, r.options.MaxDeletes*2))
+	limit := 512
+	return max(64, min(limit, r.options.MaxDeletes*2))
 }
 
 func (r *gcCheckpointRunner) pageCursor(prefix string) (string, bool) {
@@ -166,7 +209,23 @@ func (r *gcCheckpointRunner) listPage(ctx context.Context, objects ObjectStore, 
 	r.addPrefix(prefix)
 	cursor, skip := r.pageCursor(prefix)
 	if skip {
+		delete(r.options.listings, prefix)
 		return nil, "", true, nil
+	}
+	if r.options.listings != nil {
+		page, exists := r.options.listings[prefix]
+		if !exists || cursor < page.after || (page.next != "" && cursor >= page.next) {
+			var err error
+			ctx = context.WithValue(ctx, fileListBeforeKey{}, r.options.listBefore)
+			page = gcListing{after: cursor}
+			page.items, page.next, err = listObjectPage(ctx, objects, prefix, cursor, r.scanPageLimit())
+			if err != nil {
+				return nil, "", false, err
+			}
+			r.options.listings[prefix] = page
+		}
+		start := sort.Search(len(page.items), func(i int) bool { return page.items[i].Key > cursor })
+		return page.items[start:], page.next, false, objectContextErr(ctx)
 	}
 	items, next, err := listObjectPage(ctx, objects, prefix, cursor, r.scanPageLimit())
 	return items, next, false, err

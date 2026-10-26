@@ -1,5 +1,7 @@
 # Tasks And Maintenance
 
+Applies to **GGraphDB 2.4.2**; see [release validation](../validation-v2.4.2.md) and [version boundaries](../naming-and-compatibility.md).
+
 [中文](tasks-maintenance.zh-CN.md)
 
 Long-running operations use the unified task model.
@@ -27,6 +29,11 @@ Get:
 ```sh
 curl -sS "$WRITER/v1/tasks/<task-id>" -H 'X-Tenant-ID: demo'
 ```
+
+A missing task returns `404`. Cancellation, deadlines and unavailable storage retain
+their `499`, `504` and `503` statuses; unexpected storage failures return a sanitized
+`500`. Raft control barriers can interrupt in-flight reads. Reconnect and repeat the
+status GET with the same task ID instead of creating another task.
 
 Cancel:
 
@@ -180,7 +187,7 @@ curl -sS -X POST "$WRITER/v1/control/gc" \
   }'
 ```
 
-GC respects reader heartbeats and keeps objects needed by active readers. When
+GC defers files protected by older in-process read views while admitting new queries. When
 `max_deletes` pauses a run, pass returned `checkpoint.next_cursor` as `cursor`
 to continue.
 
@@ -304,6 +311,19 @@ curl -sS -X DELETE "$WRITER/v1/indexes/definitions/host_hostname" \
   -H 'X-Tenant-ID: demo'
 ```
 
+New rebuilds started through index endpoints also use the `index_rebuild` task model. Use the
+same task ID under `/v1/tasks` to inspect, cancel or retry them. Index endpoints retain their
+status response shape. Previously stored separate index task records remain readable, but
+cancellation of those legacy records is unsupported. Post-rebuild cleanup warnings appear in
+`result.cleanup_warning` and in the index status response's `error`; the rebuild can still succeed.
+
+Local rebuilds run in the ordered index queue while ingest continues publishing. Task success covers the captured graph version; concurrent writes can leave newer index work queued. Check `/v1/indexes/health` for current freshness. Replicated and remote backfills retain their write-admission barriers.
+
+The local runtime tracks task liveness and signals cancellation directly, without task heartbeats.
+After restart, inspecting an active record without an executor marks it failed. Retry explicitly
+to reuse supported checkpoints; maintenance tasks are not all replayed automatically.
+
+
 ## Backup, Restore, Restore Drill
 
 Start backup:
@@ -356,3 +376,12 @@ go run ./cmd/graphdb backup-tenant demo
 go run ./cmd/graphdb restore-tenant demo <backup-key> --overwrite
 go run ./cmd/graphdb restore-drill-tenant demo params.json
 ```
+
+## Automatic S3 Backups
+
+Automatic backups reuse `tenant_backup` tasks and the maintenance loop. Configure scheduling, retry, verification, restore drills and retention in the [object backup guide](../object-backup.md#automatic-backups). GC reports `checkpoint.deferred_files` when active older read views delay reclamation; a completed scan does not imply every orphan was deleted.
+
+In 2.3.8, tenant-scoped restores require a backup from the same tenant, including
+requests through `/v1/tasks`. Scoped restore drills keep automatic isolated
+targets; custom targets and cross-tenant migration use the private platform
+lifecycle API without a tenant header. See [the security contract](../security-deployment.md).

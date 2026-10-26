@@ -1,109 +1,27 @@
-# 快速开始
+# GGraphDB 2.x：quickstart
+
+适用于 **GGraphDB 2.4.2**；[发行验证](../validation-v2.4.2.md)与[版本边界](../naming-and-compatibility.zh-CN.md)。
 
 [English](quickstart.md)
 
-## 本地文件存储
+默认部署使用单机单进程和持久化本地目录。新安装及替换 1.x 使用新目录；已有 2.0/2.1/2.2
+目录可在停止旧进程后沿用。版本与兼容性见[版本边界](../naming-and-compatibility.zh-CN.md)。
 
-启动单个本地进程：
+同一发行程序支持独立副本目录的 [Raft](../raft-ha.zh-CN.md) 和[租户分片](../sharding.zh-CN.md)。集群管理与升级见 [Raft 运维手册](../raft-operations.zh-CN.md)；以下示例启动默认单机。
 
-```sh
-go run ./cmd/graphdb serve
-```
+- [启动、写入和查询](../../README.zh-CN.md)
+- [配置、目录独占、备份恢复与验证](../local-disk.zh-CN.md)
+- [API 用户手册](README.zh-CN.md)
 
-默认 API 地址为 `http://127.0.0.1:8080`。检查健康状态：
-
-```sh
-curl -sS http://127.0.0.1:8080/v1/health
-```
-
-## Docker Compose + MinIO
+容器启动：
 
 ```sh
-docker compose up --build
+docker compose up -d --build
 ```
 
-需要覆盖端口时：
+停止服务后才能对同一目录执行离线 CLI。在线操作使用 HTTP API。
 
-```sh
-MINIO_API_PORT=29000 MINIO_CONSOLE_PORT=29001 GRAPHDB_PORT=28080 docker compose up --build
-```
+## 管理控制台
 
-## Docker Compose + RustFS
-
-```sh
-docker compose -f docker-compose.rustfs.yml up --build
-```
-
-默认端口：
-
-- Writer：`http://127.0.0.1:38080`
-- Reader：`http://127.0.0.1:38081`
-- RustFS S3 API：`http://127.0.0.1:39000`
-
-## 创建租户
-
-```sh
-curl -sS -X POST http://127.0.0.1:8080/v1/tenants \
-  -H 'Content-Type: application/json' \
-  -d '{"tenant_id":"demo","name":"Demo"}'
-```
-
-CLI 等价命令：
-
-```sh
-go run ./cmd/graphdb create-tenant demo
-```
-
-## 写入数据
-
-```sh
-curl -sS -X POST http://127.0.0.1:8080/v1/commits \
-  -H 'X-Tenant-ID: demo' \
-  -H 'Content-Type: application/json' \
-  -d @examples/commit.json
-```
-
-CLI 等价命令：
-
-```sh
-go run ./cmd/graphdb commit demo examples/commit.json
-```
-
-响应包含 `version`、`readable_version`、`skipped`、
-`canonical_edges` 和可选的 `suppressed` 冲突信息。
-
-## 查询数据
-
-JSON DSL：
-
-```sh
-curl -sS -X POST http://127.0.0.1:8080/v1/query \
-  -H 'X-Tenant-ID: demo' \
-  -H 'Content-Type: application/json' \
-  -d @examples/query-match.json
-```
-
-GraphQL：
-
-```sh
-curl -sS -X POST http://127.0.0.1:8080/v1/query/graphql \
-  -H 'X-Tenant-ID: demo' \
-  -H 'Content-Type: application/json' \
-  -d '{"query":"query Find($request: QueryRequest!) { graph(request: $request) { version results } }","variables":{"request":{"op":"match","kind":"person","limit":10}}}'
-```
-
-## 写入后读取
-
-当 reader 必须追上某次写入时，把提交版本作为 `min_version`：
-
-```sh
-curl -sS 'http://127.0.0.1:8080/v1/entities/person:alice?min_version=1' \
-  -H 'X-Tenant-ID: demo'
-```
-
-如果允许读取旧版本：
-
-```sh
-curl -sS 'http://127.0.0.1:8080/v1/entities/person:alice?allow_stale=true' \
-  -H 'X-Tenant-ID: demo'
-```
+服务启动后，在合并或管理监听器打开 `/ui/`。控制台支持中英文切换、租户搜索／分页、
+数据浏览、查询、模型和运维。分离监听器时使用管理端口，见[控制台连接与授权](../management-ui.zh-CN.md#连接与授权)。

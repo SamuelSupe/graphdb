@@ -35,8 +35,16 @@ func (g *Graph) ScanFieldIndexRangeIDs(kind, field string, bounds []FieldIndexRa
 	if match == nil {
 		return nil, nil
 	}
+
+	var ids []string
+	err := g.VisitFilteredFieldIDs(kind, field, bounds, "", match, func(id string) (bool, error) { ids = append(ids, id); return true, nil })
+	return ids, err
+}
+
+// VisitFilteredFieldIDs seeks scalar ranges and then merges their immutable ID lists.
+func (g *Graph) VisitFilteredFieldIDs(kind, field string, bounds []FieldIndexRange, startID string, match func(string) (bool, error), visitor func(string) (bool, error)) error {
 	order := g.sortedFieldValues(kind, field)
-	ids := make([]string, 0)
+	var buckets [][]string
 	visit := func(values []orderedFieldValue) error {
 		for _, value := range values {
 			ok, err := match(value.key)
@@ -44,9 +52,7 @@ func (g *Graph) ScanFieldIndexRangeIDs(kind, field string, bounds []FieldIndexRa
 				return err
 			}
 			if ok {
-				for id := range g.fieldIndex[kind][field][value.key] {
-					ids = append(ids, id)
-				}
+				buckets = append(buckets, g.sortedFieldIndexIDs(kind, field, value.key))
 			}
 		}
 		return nil
@@ -64,10 +70,10 @@ func (g *Graph) ScanFieldIndexRangeIDs(kind, field string, bounds []FieldIndexRa
 			}
 		}
 		if err := visit(numeric); err != nil {
-			return nil, err
+			return err
 		}
 		if err := visit(other); err != nil {
-			return nil, err
+			return err
 		}
 	} else {
 		values := order.text
@@ -75,22 +81,22 @@ func (g *Graph) ScanFieldIndexRangeIDs(kind, field string, bounds []FieldIndexRa
 			values = fieldValuesInRange(values, bound, false)
 		}
 		if err := visit(values); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	sort.Strings(ids)
-	return ids, nil
+	return VisitSortedIDs(buckets, startID, visitor)
 }
 
 func (g *Graph) sortedFieldValues(kind, field string) fieldValueOrder {
-	g.fieldIndexOrderMu.Lock()
-	defer g.fieldIndexOrderMu.Unlock()
 	key := fieldValueOrderKey{kind: kind, field: field}
+	g.fieldIndexOrderMu.Lock()
 	if order, ok := g.fieldValueOrder[key]; ok {
+		g.fieldIndexOrderMu.Unlock()
 		return order
 	}
+	g.fieldIndexOrderMu.Unlock()
 	var order fieldValueOrder
-	for key := range g.fieldIndex[kind][field] {
+	for key := range g.fieldIndex[kind][field].Keys() {
 		value := orderedFieldValue{key: key}
 		switch {
 		case key == "null":
@@ -118,6 +124,11 @@ func (g *Graph) sortedFieldValues(kind, field string) fieldValueOrder {
 	sort.Slice(order.text, func(i, j int) bool { return order.text[i].text < order.text[j].text })
 	sort.Slice(order.nonNumeric, func(i, j int) bool { return order.nonNumeric[i].text < order.nonNumeric[j].text })
 	sort.Slice(order.numeric, func(i, j int) bool { return order.numeric[i].number < order.numeric[j].number })
+	g.fieldIndexOrderMu.Lock()
+	defer g.fieldIndexOrderMu.Unlock()
+	if existing, ok := g.fieldValueOrder[key]; ok {
+		return existing
+	}
 	if g.fieldValueOrder == nil {
 		g.fieldValueOrder = make(map[fieldValueOrderKey]fieldValueOrder)
 	}

@@ -14,47 +14,19 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-const writeQueueTimeoutParameter = "write_queue_timeout_ms"
-
-func (s *Server) enterWrite(w http.ResponseWriter, r *http.Request, tenantID string, queueTimeoutOverride *time.Duration) (func(), bool) {
+func (s *Server) enterWrite(w http.ResponseWriter, r *http.Request, tenantID string, override ...*time.Duration) (func(), bool) {
 	enterCtx, enterSpan := startAPIPhase(r.Context(), "enter_write", attribute.String("graphdb.tenant", tenantID))
 	r = r.WithContext(enterCtx)
 	var enterErr error
 	defer func() { endHTTPSpan(enterSpan, enterErr) }()
-	queueTimeout := s.WriteAdmission.QueueTimeout()
-	overridden := queueTimeoutOverride != nil
-	if overridden {
-		queueTimeout = *queueTimeoutOverride
-	}
 
-	tracer := otel.Tracer("graphdb/http")
-	prefix := apiTracePrefix(r.Context(), "graphdb.commit")
-	acquireCtx, acquireSpan := tracer.Start(r.Context(), prefix+".write_admission.acquire", trace.WithAttributes(
-		attribute.String("graphdb.tenant", tenantID),
-		attribute.Int64("graphdb.write_admission.queue_timeout_ms", queueTimeout.Milliseconds()),
-		attribute.Bool("graphdb.write_admission.queue_timeout_overridden", overridden),
-	))
-	release, waited, err := s.WriteAdmission.AcquireWithQueueTimeout(acquireCtx, tenantID, queueTimeout)
-	acquireSpan.SetAttributes(attribute.Int64("graphdb.write_admission.wait_ms", waited.Milliseconds()))
+	release, waited, err := s.acquireWriteSlot(w, r, tenantID, override...)
 	if err != nil {
 		enterErr = err
-		acquireSpan.SetAttributes(attribute.String("graphdb.write_admission.result", "rejected"))
-		endHTTPSpan(acquireSpan, err)
-		s.obs().Metrics.RecordWriteAdmissionQueue(tenantID, "rejected", waited)
-		s.writeBackpressure(acquireCtx, w, tenantID, &storage.BackpressureError{
-			Reasons: []storage.BackpressureReason{{
-				Code:      "write_admission_queue_timeout",
-				Current:   float64(waited.Milliseconds()),
-				Threshold: float64(queueTimeout.Milliseconds()),
-				Message:   "write admission queue timeout",
-			}},
-			RetryAfter: retryAfterFromStore(s.Store),
-		})
 		return nil, false
 	}
-	acquireSpan.SetAttributes(attribute.String("graphdb.write_admission.result", "accepted"))
-	endHTTPSpan(acquireSpan, nil)
-	s.obs().Metrics.RecordWriteAdmissionQueue(tenantID, "accepted", waited)
+	tracer := otel.Tracer("graphdb/http")
+	prefix := apiTracePrefix(r.Context(), "graphdb.commit")
 
 	checkCtx, checkSpan := tracer.Start(r.Context(), prefix+".check_backpressure", trace.WithAttributes(
 		attribute.String("graphdb.tenant", tenantID),
@@ -74,20 +46,55 @@ func (s *Server) enterWrite(w http.ResponseWriter, r *http.Request, tenantID str
 	return release, true
 }
 
-func writeQueueTimeoutFromRequest(r *http.Request) (*time.Duration, error) {
-	return optionalMillisecondsDurationFromRequest(r, writeQueueTimeoutParameter)
+// acquireWriteSlot bounds request decoding and execution without imposing graph
+// publication pressure on durable WAL acceptance.
+func (s *Server) acquireWriteSlot(w http.ResponseWriter, r *http.Request, tenantID string, override ...*time.Duration) (func(), time.Duration, error) {
+	tracer := otel.Tracer("graphdb/http")
+	prefix := apiTracePrefix(r.Context(), "graphdb.commit")
+	acquireCtx, acquireSpan := tracer.Start(r.Context(), prefix+".write_admission.acquire", trace.WithAttributes(attribute.String("graphdb.tenant", tenantID)))
+	queueTimeout := s.WriteAdmission.QueueTimeout()
+	if len(override) > 0 && override[0] != nil {
+		queueTimeout = *override[0]
+	}
+	acquireSpan.SetAttributes(attribute.Int64("graphdb.write_admission.queue_timeout_ms", queueTimeout.Milliseconds()), attribute.Bool("graphdb.write_admission.queue_timeout_overridden", len(override) > 0 && override[0] != nil))
+	release, waited, err := s.WriteAdmission.AcquireWithQueueTimeout(acquireCtx, tenantID, queueTimeout)
+	acquireSpan.SetAttributes(attribute.Int64("graphdb.write_admission.wait_ms", waited.Milliseconds()))
+	if err != nil {
+		acquireSpan.SetAttributes(attribute.String("graphdb.write_admission.result", "rejected"))
+		endHTTPSpan(acquireSpan, err)
+		s.obs().Metrics.RecordWriteAdmissionQueue(tenantID, "rejected", waited)
+		s.writeBackpressure(acquireCtx, w, tenantID, &storage.BackpressureError{
+			Reasons: []storage.BackpressureReason{{
+				Code:    "write_admission_queue_timeout",
+				Current: float64(waited.Milliseconds()), Threshold: float64(queueTimeout.Milliseconds()),
+				Message: "write admission queue timeout",
+			}},
+			RetryAfter: retryAfterFromStore(s.Store),
+		})
+		return nil, waited, err
+	}
+	acquireSpan.SetAttributes(attribute.String("graphdb.write_admission.result", "accepted"))
+	endHTTPSpan(acquireSpan, nil)
+	s.obs().Metrics.RecordWriteAdmissionQueue(tenantID, "accepted", waited)
+
+	return release, waited, nil
 }
 
 func (s *Server) enterMaintenance(w http.ResponseWriter, tenantID string) (func(), bool) {
-	release, err := s.Store.TryAcquireMaintenance(tenantID)
+	_, release, ok := s.enterMaintenanceContext(w, context.Background(), tenantID)
+	return release, ok
+}
+
+func (s *Server) enterMaintenanceContext(w http.ResponseWriter, ctx context.Context, tenantID string) (context.Context, func(), bool) {
+	ctx, release, err := s.Store.TryAcquireMaintenanceContext(ctx, tenantID)
 	if err == nil {
-		return release, true
+		return ctx, release, true
 	}
 	if errors.Is(err, storage.ErrMaintenanceBusy) {
 		w.Header().Set("Retry-After", strconv.FormatInt(retryAfterSeconds(retryAfterFromStore(s.Store)), 10))
 	}
 	writeStorageError(w, err)
-	return nil, false
+	return ctx, nil, false
 }
 
 func (s *Server) writeBackpressureIfNeeded(ctx context.Context, w http.ResponseWriter, tenantID string, err error) bool {
@@ -165,4 +172,10 @@ func retryAfterSeconds(duration time.Duration) int64 {
 		return 1
 	}
 	return int64((duration + time.Second - 1) / time.Second)
+}
+
+const writeQueueTimeoutParameter = "write_queue_timeout_ms"
+
+func writeQueueTimeoutFromRequest(r *http.Request) (*time.Duration, error) {
+	return optionalMillisecondsDurationFromRequest(r, writeQueueTimeoutParameter)
 }

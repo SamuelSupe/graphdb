@@ -1,18 +1,18 @@
 # Write And Ingest
 
+Applies to **GGraphDB 2.4.2**; see [release validation](../validation-v2.4.2.md) and [version boundaries](../naming-and-compatibility.md).
+
 [中文](write-ingest.zh-CN.md)
 
-GGraphDB has four write paths:
+GGraphDB has three write paths:
 
 - `POST /v1/commits`: direct atomic graph mutation.
-- `POST /v1/async_commits`: low-latency in-memory buffering followed by a
-  threshold-triggered merged commit.
 - `POST /v1/ingest/batches`: collector-oriented batch ingestion with source,
   cursor, idempotency, partial failure, dead-letter, and collector status.
 - `POST /v1/imports`: asynchronous CSV or JSONL bulk import built on ingestion
   batches, with task checkpoints and resumability.
 
-All four require `X-Tenant-ID`. In reader mode they return `405`.
+All three require `X-Tenant-ID`. The current runtime uses `mode=all`.
 
 These are general graph write APIs. The request and file examples below use
 CMDB-style collector data where that makes the ingestion and reconciliation
@@ -50,6 +50,10 @@ tenant manifest is currently at that version.
 same key with the same payload returns the stored result; reusing it with a
 different payload returns `idempotency_conflict`.
 
+The 32 MiB commit request limit counts the entire received body, including JSON
+whitespace. Raft removes outer JSON ASCII whitespace before journal replication;
+field values and JSON validation retain their existing semantics.
+
 Example:
 
 ```sh
@@ -62,39 +66,13 @@ curl -sS -X POST "$WRITER/v1/commits" \
 The optional `write_queue_timeout_ms` and `write_execution_timeout_ms` query
 parameters override the corresponding server defaults for one direct commit.
 
-## Asynchronous Commit Buffer
+## Traffic-Test No-op Mode
 
-`POST /v1/async_commits` accepts the same `mutations` object, copies it into a
-per-tenant memory buffer, and returns `202` before persistence. A flush merges
-the buffered requests when the configured delay, request, mutation, or byte
-threshold is reached. Because the buffer is in process memory, an ungraceful
-process loss can discard requests that have not yet flushed.
-
-Within a pending tenant batch, exact duplicate entity, edge, relation-type, and
-CI-type upserts are retained once. Flush request, mutation, and byte thresholds
-use the effective retained work; response and tracing fields expose both the
-accepted and effective counts. Distinct updates to the same resource remain in
-order, so source-priority and merge behavior are unchanged.
-
-```sh
-curl -sS -X POST "$WRITER/v1/async_commits" \
-  -H 'X-Tenant-ID: demo' \
-  -H 'Content-Type: application/json' \
-  -d '{"mutations":{"upsert_entities":[{"id":"host:a","kind":"host"}]}}'
-```
-
-`GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK` supports `cached` (default), `intake`,
-and `flush`. Relation-reference admission can be disabled with
-`GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=false`; authoritative commit
-validation still runs during flush. `GRAPHDB_COMMIT_NOOP=true` deliberately
-discards accepted requests and should only be used for controlled traffic tests.
-The same switch makes `POST /v1/commits` return `200` with `skipped=true` and
-`noop=true` without processing the request. It also makes `POST /v1/ingest/batches`
-skip tenant checks, request decoding, validation, WAL append, and persistence in
-both direct and WAL modes, returning `200` with `skipped=true` and
-`skip_reason=noop`.
-`GRAPHDB_ASYNC_COMMIT_NOOP` is a deprecated compatibility alias and is used only
-when `GRAPHDB_COMMIT_NOOP` is unset.
+`GRAPHDB_COMMIT_NOOP=true` deliberately discards requests and should only be
+used for controlled traffic tests. `POST /v1/commits` returns `200` with
+`skipped=true` and `noop=true`. `POST /v1/ingest/batches` returns `200` with
+`skipped=true` and `skip_reason=noop` in both direct and WAL modes.
+Tenant checks, request decoding, validation, WAL append, and persistence are skipped.
 
 ## Entities
 
@@ -218,7 +196,7 @@ Field priority rules:
 Field alias rules:
 
 - `field_aliases` maps incoming top-level `entity.fields` names to canonical
-  field names before merge, indexing, MD5 skip, query, scan, and export.
+  field names before merge, indexing, no-op detection, query, scan, and export.
 - `source + kind` rules are applied before source-global fallback rules.
 - Direct commit entities without `source` do not use aliases. Ingest entities
   inherit the batch `source` first, then aliases are applied.
@@ -342,7 +320,7 @@ Response fields:
 
 ### Per-writer WAL CAS cohorts
 
-For either `GRAPHDB_COORDINATION=local` or `GRAPHDB_COORDINATION=postgres`, a
+With `GRAPHDB_COORDINATION=local`, a
 flush containing at least two non-atomic mutation requests from one writer with
 present, identical `expected_version` values is a CAS cohort. The writer
 compares that value and every request precondition once against the common graph
@@ -358,7 +336,7 @@ and after a barrier can still form their own cohort or ordinary fast batch. A
 batch-apply fallback reuses the already-checked cohort guards rather than
 rechecking them against versions created earlier in the same flush.
 
-### Local WAL mode (1.2 compatibility profile)
+### Local WAL mode
 
 `GRAPHDB_INGEST_MODE=direct` remains the default synchronous `200/207`
 behavior. A single-writer deployment using `GRAPHDB_COORDINATION=local` can
@@ -370,19 +348,22 @@ Parquet commit segment, and publishes the manifest once.
 
 Sync durability returns `202 Accepted`, `Location`, and a status URL after the
 WAL fsync. Send `Prefer: wait=committed` to wait for the final `200/207` result,
-or query:
+or query status. Cancellation, timeout, service failure, or forced shutdown ends
+the wait without revoking durable acceptance. A service failure returns its
+storage error instead of a request timeout. Keep `Location` for a status query
+after recovery, or retry with the same batch identity:
 
 ```sh
 curl -sS "$WRITER/v1/ingest/batches/aws/collector-a/aws-batch-001" \
   -H 'X-Tenant-ID: demo'
 ```
 
-In the PostgreSQL-CAS profile the acceptance body identifies the stable owner;
-the `Location` header and `status_url` carry the same owner-routed resource:
+The acceptance body identifies the local instance;
+the `Location` header and `status_url` carry the same local status resource:
 
 ```http
 HTTP/1.1 202 Accepted
-Location: /v1/ingest/writers/writer-a/aws/collector-a/aws-batch-001
+Location: /v1/ingest/batches/aws/collector-a/aws-batch-001
 Content-Type: application/json
 
 {
@@ -392,12 +373,12 @@ Content-Type: application/json
   "durability": "durable",
   "accepted_at": "2026-07-30T00:00:00Z",
   "estimated_flush_at": "2026-07-30T00:00:10Z",
-  "status_url": "/v1/ingest/writers/writer-a/aws/collector-a/aws-batch-001"
+  "status_url": "/v1/ingest/batches/aws/collector-a/aws-batch-001"
 }
 ```
 
 Poll the returned resource until `state` is `committed` or `failed`. A terminal
-status embeds the final result; `recovery_pending=true` means the owner is
+status embeds the final result; `recovery_pending=true` means the service is
 rebuilding WAL state and the batch remains queryable:
 
 ```json
@@ -457,72 +438,19 @@ are exported over OTLP/HTTP. Asynchronous group writes and flushes use OTel
 links to the originating request span. Accepted records persist that trace
 context, so recovery can retain the association after a restart.
 
-### PostgreSQL-CAS multi-writer WAL (1.3 contract)
+### Local WAL publication
 
-The 1.3 profile combines an independent local WAL on every writer with
-PostgreSQL head CAS. It is release-gated; the contract below does not claim
-that a particular build has passed the required multi-writer or crash matrix.
-Use the [1.3 design](../ingest-wal-multiwriter-design.md) for the complete
-protocol.
-
-Configure every writer with `GRAPHDB_COORDINATION=postgres`,
-`GRAPHDB_WRITER_TOPOLOGY=cas`, `GRAPHDB_INGEST_MODE=wal`, generic S3-compatible
-object storage, and a unique stable `GRAPHDB_INSTANCE_ID`. Each writer must
-mount its own persistent `GRAPHDB_INGEST_WAL_DIR`; two writers must never share
-one WAL directory or volume. PostgreSQL schema v5 stores coordination metadata
-only (tenant head/generation, idempotency reservations/results, collector state,
-and batch metadata). It does not store ingest payloads, WAL records, commit
-segments, or graph data. Object storage remains the graph-data authority.
-
-After static validation and local WAL `fsync`, the writer returns `202 Accepted`
-without requiring PostgreSQL to be reachable. The response includes
-`writer_id` and an owner-routed `status_url`. Route that status URL to the
-writer named by the stable instance ID; while that writer is recovering, status
-must remain available and may report `recovery_pending=true`. A `202` means
-durable takeover by that writer, not a committed graph version.
-
-The 1.3 owner route is:
-
-```text
-GET /v1/ingest/writers/{writer_id}/{source}/{collector_id}/{batch_id}
-```
-
-The legacy `/v1/ingest/batches/{source}/{collector_id}/{batch_id}` status path
-remains available for compatibility, but an owner-routed URL must not be sent
-to a random writer.
-
-WAL flushes are bounded per-tenant batches. A writer preserves its local WAL
-FIFO; different writers are ordered by successful PostgreSQL head CAS, not by
-HTTP arrival time. CAS, PostgreSQL, and temporary object-store failures remain
-retryable: reload the newest head, rebase, apply exponential backoff with
-jitter, and shrink the batch prefix at request/cohort barriers after repeated
-conflicts. An accepted request cannot become terminally failed merely because a
-retry budget was exhausted. When a PostgreSQL writer loses head CAS, its
-candidate remains invisible and it reloads the new head. A losing
-`expected_version` cohort is not merged with another writer's payload or
-rebased to a different expected version; if the expected version is now stale,
-all of that cohort's members finalize as `version_conflict` without publication.
-Deterministic semantic errors and lifecycle fencing (freeze/delete/restore) may
-finalize as `failed`; lifecycle fencing wins over unpublished WAL and never
-rolls back a version already published by CAS.
-
-The profile supports two to eight concurrent writers for one tenant. This is a
-correctness and availability boundary; the throughput scale target is across
-tenants, not linear single-tenant speed-up. PostgreSQL unavailability does not
-fall back to local coordination. A writer may accept locally durable requests
-until its WAL high-water policy is reached, then rejects new admission before
-writing another payload while it continues to drain and serve owner status.
-
-For rolling upgrade, first deploy the 1.3 binary in direct mode and validate
-the existing v5 coordination plane. Enable WAL writer by writer. Before a
-downgrade, stop new WAL admission and wait for that writer's WAL to finalize;
-a pending WAL is a downgrade blocker. The 1.2 direct and 1.3 WAL profiles may
-coexist only under the documented rollout and shared object layout.
+One process owns the data directory and preserves per-tenant WAL order.
+`202 Accepted` follows WAL fsync; the returned local status URL reports
+publication and finalization. It may show `recovery_pending` during restart.
+Temporary storage failures remain retryable; semantic and lifecycle conflicts
+can finalize as failed. Preserve the data directory and instance ID, and drain
+pending WAL before downgrading. See [local disk operations](../local-disk.md).
 
 Collector batch sizing for CMDB workloads:
 
 - Start with 200 logical CMDB groups per batch, then move toward 500 when the
-  object store and writer timeout budget are stable.
+  local disk and request timeout budget are stable.
 - Prefer larger batches over many small concurrent batches. Every batch has
   fixed commit, manifest, idempotency, and collector metadata cost.
 - When `batch_id` already identifies the collector checkpoint, reuse the same
@@ -593,10 +521,10 @@ final counts. `format` can be inferred from JSONL/CSV content type; `batch_size`
 defaults to 500 and is capped at 5000; `on_error` is `abort` or `continue`.
 The current upload limit is 32 MiB and only one bulk import runs per tenant.
 
-## MD5 Skip
+## Content Hash / No-op Writes
 
 Commits and ingestion apply mutations to the current graph. If the resulting
-data MD5 matches the stored current graph, GGraphDB skips writing a new commit
+data logical content hash matches the stored current graph, GGraphDB skips writing a new commit
 and returns `skipped=true`. This avoids commit tail growth for repeated
 collector payloads.
 
@@ -627,6 +555,33 @@ Common reasons:
 
 - object store latency or errors.
 - manifest CAS conflicts.
-- index rebuild or maintenance task running.
+- a replicated/remote index rebuild, or other blocking maintenance. Local ordered rebuilds allow ingest publication.
 - commit tail too long.
 - tenant entity/edge/object/byte quota exceeded.
+
+WAL flush thresholds also bound each unprepared coalesced group. If an aggregate
+PREPARED record exceeds the WAL frame/segment size, the service splits the group
+before any plan is durable; prepared recovery groups retain their original
+atomic publication. Commit-tail pressure still requires compaction once the
+actual tail is full.
+
+WAL HTTP requests acquire a bounded write slot before decoding JSON, but do not
+apply graph-publication backpressure at acceptance. Commit-tail, object-store and
+CAS pressure are checked by the flush worker; accepted batch retries can still
+retrieve their acknowledgement. WAL disk/queue limits and tenant lifecycle checks
+remain enforced. Direct ingest still checks publication pressure before decoding.
+Unprepared groups split to use remaining commit-tail capacity, even when the group
+itself is smaller than the total limit. A full tail waits for compaction; prepared
+cohorts retain their original atomic publication and are never split.
+
+Background index publication makes at most three attempts, including the initial
+update. Only object-store-unavailable, CAS-conflict and operation-deadline errors
+are retried. Each retry releases the old read view, build/memory reservation and
+queue position before backoff, then captures the current head in a fresh ordered
+rebuild under the original writer fence. The eight-worker limit includes retrying
+workers so retries cannot create an unbounded background queue. Permanent failures
+and exhausted retries leave index health stale and eligible for automatic
+maintenance or an explicit rebuild. Published graph commits remain durable.
+Joined and predecessor waits honor cancellation; a canceled queue entry still
+preserves its predecessor's ordering barrier for successors. Cancellation after
+graph publication does not roll back the committed data.

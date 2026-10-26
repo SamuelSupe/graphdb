@@ -37,6 +37,10 @@ func copyEntity(entity Entity) Entity {
 	entity.FieldWriteModes = copyFieldWriteModes(entity.FieldWriteModes)
 	entity.FieldSources = copyFieldSources(entity.FieldSources)
 	entity.FieldConflicts = append([]FieldConflict(nil), entity.FieldConflicts...)
+	for i := range entity.FieldConflicts {
+		entity.FieldConflicts[i].ExistingValue = copyAny(entity.FieldConflicts[i].ExistingValue)
+		entity.FieldConflicts[i].IncomingValue = copyAny(entity.FieldConflicts[i].IncomingValue)
+	}
 	if entity.ExistenceSource != nil {
 		source := *entity.ExistenceSource
 		entity.ExistenceSource = &source
@@ -147,15 +151,16 @@ func copySetMap(values map[string]map[string]struct{}) map[string]map[string]str
 	return out
 }
 
-func copyFieldIndex(index map[string]map[string]map[string]map[string]struct{}) map[string]map[string]map[string]map[string]struct{} {
-	out := make(map[string]map[string]map[string]map[string]struct{}, len(index))
+func copyFieldIndex(index map[string]map[string]*fieldValueIndex) map[string]map[string]*fieldValueIndex {
+	out := make(map[string]map[string]*fieldValueIndex, len(index))
 	for kind, byField := range index {
-		out[kind] = make(map[string]map[string]map[string]struct{}, len(byField))
+		out[kind] = make(map[string]*fieldValueIndex, len(byField))
 		for field, byValue := range byField {
-			out[kind][field] = make(map[string]map[string]struct{}, len(byValue))
-			for value, ids := range byValue {
-				out[kind][field][value] = copySet(ids)
+			values := NewShardedMap[*ShardedMap[struct{}]]()
+			for value, ids := range byValue.All() {
+				values.Set(value, ids.Clone())
 			}
+			out[kind][field] = values
 		}
 	}
 	return out
@@ -178,4 +183,12 @@ func copySet(values map[string]struct{}) map[string]struct{} {
 		out[value] = struct{}{}
 	}
 	return out
+}
+
+func copyAdjacency(source *ShardedMap[map[string]struct{}]) *ShardedMap[map[string]struct{}] {
+	result := NewShardedMap[map[string]struct{}]()
+	for key, ids := range source.All() {
+		result.Set(key, copyStringSet(ids))
+	}
+	return result
 }

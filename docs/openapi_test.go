@@ -6,6 +6,15 @@ import (
 	"testing"
 )
 
+func TestOpenAPIDoesNotExposeRemovedAsyncCommit(t *testing.T) {
+	spec := readOpenAPISpec(t)
+	for _, removed := range []string{"/v1/async_commits", "AsyncCommitRequest", "AsyncCommitResult", "GRAPHDB_ASYNC_COMMIT_"} {
+		if strings.Contains(spec, removed) {
+			t.Errorf("removed API contract still contains %q", removed)
+		}
+	}
+}
+
 func TestOpenAPIContractIncludesProductAPIs(t *testing.T) {
 	spec := readOpenAPISpec(t)
 	required := []string{
@@ -14,7 +23,6 @@ func TestOpenAPIContractIncludesProductAPIs(t *testing.T) {
 		"/v1/readiness:",
 		"/v1/metrics:",
 		"/v1/commits:",
-		"/v1/async_commits:",
 		"/v1/ingest/batches:",
 		"/v1/imports:",
 		"/v1/ingest/collectors/{source}/{collector_id}:",
@@ -154,13 +162,6 @@ func TestOpenAPICommitAndIngestContractsAreTyped(t *testing.T) {
 	accepted := openAPIBlock(t, spec, "    IngestAccepted:")
 	if !strings.Contains(accepted, "required: [writer_id, source, collector_id, batch_id, state, durability, accepted_at, estimated_flush_at, status_url]") {
 		t.Fatalf("IngestAccepted required fields do not include owner/source identity: %s", accepted)
-	}
-}
-
-func TestOpenAPIPublicContractDoesNotExposeEvidenceSearch(t *testing.T) {
-	spec := readOpenAPISpec(t)
-	if strings.Contains(strings.ToLower(spec), "evidence") {
-		t.Fatal("OpenAPI public contract still exposes evidence search")
 	}
 }
 

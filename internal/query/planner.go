@@ -90,10 +90,10 @@ func planPattern(plan *Plan, g *graph.Graph, request Request, stats PlannerStats
 		entities += max(page.EntityCount, 0)
 	}
 	if edges == 0 {
-		edges = len(g.Edges)
+		edges = g.Edges.Len()
 	}
 	if entities == 0 {
-		entities = len(g.Entities)
+		entities = g.Entities.Len()
 	}
 	fanout := 1
 	if entities > 0 && edges > entities {
@@ -150,7 +150,7 @@ func planMatch(plan *Plan, g *graph.Graph, request Request, stats PlannerStats) 
 			}
 			continue
 		}
-		if indexScanFilterSupported(filter) {
+		if indexScanFilterSupported(filter) && scalarIndexCoversField(g, request.Kind, field) {
 			count, source := estimateIndexScanCount(g, request.Kind, field, stats)
 			if count < bestScan.count {
 				bestScan = indexChoice{field: field, op: "scan", count: count, source: source}
@@ -182,7 +182,7 @@ func planMatch(plan *Plan, g *graph.Graph, request Request, stats PlannerStats) 
 	}
 	plan.Strategy = "kind-scan"
 	plan.EstimatedRows = estimatedKindScanRows(g, request, stats)
-	if len(g.Entities) == 0 && stats.Version == g.Version && len(stats.EntityPages) > 0 {
+	if g.Entities.Len() == 0 && stats.Version == g.Version && len(stats.EntityPages) > 0 {
 		plan.StatsSource = "persisted-catalog"
 	}
 	plan.Steps = append(plan.Steps, PlanStep{Name: "scan-entities", Detail: request.Kind, Cost: plan.EstimatedRows})
@@ -193,8 +193,11 @@ func planMatch(plan *Plan, g *graph.Graph, request Request, stats PlannerStats) 
 }
 
 func estimatedKindScanRows(g *graph.Graph, request Request, stats PlannerStats) int {
-	rows := len(g.Entities)
-	lazyPageScan := len(g.Entities) == 0 && stats.Version == g.Version
+	rows := g.Entities.Len()
+	if request.Kind != "" && canPageMatchEarly(request) && g.KindCount(request.Kind) > 0 {
+		rows = g.KindCount(request.Kind)
+	}
+	lazyPageScan := g.Entities.Len() == 0 && stats.Version == g.Version
 	if lazyPageScan {
 		rows = estimateEntityPageTotal(stats)
 	}
@@ -298,7 +301,7 @@ func estimateFanout(g *graph.Graph, request Request, stats PlannerStats) int {
 		return count
 	}
 	if request.ID == "" {
-		return len(g.Edges)
+		return g.Edges.Len()
 	}
 	return g.NeighborCount(request.ID, request.Direction, relationTypeSet(request), request.Path.NodeKinds, request.Op == "impact" || request.DirectionStrategy == "impact")
 }
@@ -316,9 +319,19 @@ func estimateTraversalCost(g *graph.Graph, request Request, stats PlannerStats) 
 	}
 	cost := 0
 	level := 1
+	fanouts := map[string]int{}
 	for i := 0; i < depth; i++ {
 		levelRequest := requestForPathLevel(request, i)
-		fanout := estimateFanout(g, levelRequest, stats)
+		fanout, known := estimateFanoutFromStats(g, levelRequest, stats)
+		if !known {
+			key := fmt.Sprint(levelRequest.Direction, relationTypeSet(levelRequest), levelRequest.Path.NodeKinds, levelRequest.Op, levelRequest.DirectionStrategy)
+			var exists bool
+			fanout, exists = fanouts[key]
+			if !exists {
+				fanout = estimateFanout(g, levelRequest, stats)
+				fanouts[key] = fanout
+			}
+		}
 		if fanout < 1 {
 			break
 		}
@@ -454,7 +467,7 @@ func estimateEdgeCap(
 			}
 		}
 	}
-	return max(len(g.Edges), 1)
+	return max(g.Edges.Len(), 1)
 }
 
 func estimateEdgeShardTotal(stats PlannerStats, allowed map[string]struct{}) int {
@@ -482,4 +495,15 @@ func directionDetail(request Request) string {
 		direction = "both"
 	}
 	return "direction=" + direction
+}
+
+// Scalar postings omit arrays and objects, while range predicates can compare
+// their textual form. Without the graph's schema or values, use entity pages.
+func scalarIndexCoversField(g *graph.Graph, kind, field string) bool {
+	fields, _ := g.EffectiveFields(kind)
+	switch fields[field].Type {
+	case "string", "number", "bool":
+		return true
+	}
+	return g.ScalarIndexCoversField(kind, field)
 }

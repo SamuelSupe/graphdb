@@ -1,481 +1,117 @@
-# GGraphDB 图数据库整体架构
+# GGraphDB 2.x 本地磁盘架构
 
-本文说明 GGraphDB 作为通用实体关系图数据库的整体产品架构。GGraphDB 是一个基于 S3/MinIO/RustFS 兼容对象存储的多租户、读写分离图数据库，面向实体、关系、写入接入、查询、导出和运维控制场景；CMDB、IT 拓扑和依赖分析是其中的应用场景。
+适用于 **GGraphDB 2.4.2**；发行资格见[版本验证](validation-v2.4.2.md)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
 
-## 1. 产品定位
+[English](architecture.en.md)
 
-GGraphDB 的核心目标是作为通用实体关系图数据底座，并通过可选的领域能力支持 CMDB 等场景：
-
-- 本地协调以对象存储 manifest 为权威状态；PostgreSQL 协调只提供 tenant head
-  的原子 CAS 与必要元数据。对象存储中的不可变图对象和已发布 manifest 仍是
-  图数据真源，PG 不保存图数据或 WAL payload。
-- 以租户 prefix 隔离数据，HTTP 侧通过 `X-Tenant-ID` 选择租户。
-- 写入侧默认采用单租户单 writer；可选 PostgreSQL head CAS 允许同租户多 writer
-  乐观并发，二者复用同一 commit log 和对象布局。
-- 读取侧加载 manifest 对应快照和增量 commit，支持 reader cache 和最终一致读取。
-- 查询侧提供 JSON DSL、当前态 scan/export、流式查询和 persisted index 加速。
-- 采集侧支持 batch ingestion、source cursor、idempotency、dead-letter、source priority 治理。
-
-## 2. 总体部署架构
+默认采用单机、单进程、多租户并发读写。可选 [Raft 高可用](raft-ha.zh-CN.md) 默认每组使用三个独立本地盘副本，可用[租户分片](sharding.zh-CN.md) 将不同租户分配和迁移到多个数据组。图模型、JSON DSL、GraphQL、来源治理和运维功能
+保持独立于存储介质，底层继续使用 Parquet 提交、快照、索引与可选 WAL。
 
 ```mermaid
 flowchart LR
-  subgraph Clients["Internal Systems"]
-    Ingest["Applications / Ingest Clients"]
-    GraphApps["Graph Applications"]
-    Ops["Ops / Export Jobs"]
-  end
-
-  subgraph GGraphDB["GGraphDB Runtime"]
-    Writer["Writer API\nGRAPHDB_MODE=writer|all"]
-    ReaderA["Reader API\nGRAPHDB_MODE=reader|all"]
-    ReaderB["Reader API\nGRAPHDB_MODE=reader"]
-    CLI["CLI / Admin Commands"]
-  end
-
-  subgraph ObjectStore["Object Storage\nS3 / MinIO / RustFS"]
-    TenantPrefix["tenants/<tenant>/"]
-    CommitLog["immutable commits/"]
-    Manifest["manifest.parquet"]
-    Snapshots["snapshots/"]
-    Indexes["indexes/"]
-    Control["control + config + ingest metadata"]
-  end
-
-  subgraph Coordination["Optional PostgreSQL Coordination"]
-    Heads["tenant_heads"]
-    Idempotency["idempotency + collector state"]
-    Outbox["mirror + derived task outbox"]
-  end
-
-  subgraph Observability["Observability"]
-    Metrics["Prometheus /v1/metrics"]
-    Logs["JSON stdout logs"]
-    Traces["OTLP traces"]
-  end
-
-  Ingest -->|POST /v1/ingest/batches| Writer
-  GraphApps -->|POST /v1/commits| Writer
-  GraphApps -->|POST /v1/query| ReaderA
-  Ops -->|scan/export APIs| ReaderB
-  CLI --> Writer
-  CLI --> ReaderA
-
-  Writer --> TenantPrefix
-  Writer -. GRAPHDB_COORDINATION=postgres .-> Heads
-  Heads --> Idempotency
-  Heads --> Outbox
-  ReaderA --> TenantPrefix
-  ReaderB --> TenantPrefix
-  TenantPrefix --> CommitLog
-  TenantPrefix --> Manifest
-  TenantPrefix --> Snapshots
-  TenantPrefix --> Indexes
-  TenantPrefix --> Control
-
-  Writer --> Metrics
-  ReaderA --> Metrics
-  Writer --> Logs
-  ReaderA --> Logs
-  Writer --> Traces
-  ReaderA --> Traces
+  Client[HTTP / GraphQL / SDK] --> API[单进程 API 与并发准入]
+  API --> Read[存储层查询视图选择]
+  Read --> Graph[图模型与查询执行]
+  API --> Ingest[Direct / WAL 写入]
+  Graph --> Cache[有界缓存与版本通知]
+  Cache --> Files[本地文件随机读取]
+  Ingest --> Publish[数据文件同步 → manifest 发布]
+  Publish --> Disk[独占本地数据目录]
+  Files --> Disk
+  Maintenance[维护调度] --> Tasks[统一持久化任务执行器]
+  API --> Tasks
+  Tasks --> Disk
+  Views[活跃读视图] --> GC[GC / 恢复 / 清空保护]
+  GC --> Disk
 ```
 
-## 3. 逻辑模块架构
+## 写入
 
-```mermaid
-flowchart TB
-  HTTP["internal/httpapi\nHTTP routes, admission, responses"]
-  CLI["cmd/graphdb\nCLI commands"]
-  Graph["internal/graph\nmodel, validation, merge, source governance"]
-  Query["internal/query\nplanner, executor, profile, stream"]
-  Storage["internal/storage\nmanifest, commits, snapshots, indexes, ingest metadata"]
-  Config["internal/config\nenv config and store bootstrap"]
-  Obs["internal/observability\nmetrics, logs, traces"]
-  Object["ObjectStore interface\nlocal file or S3-compatible"]
+同一租户通过现有前台锁串行发布，不同租户并发处理。数据文件先落盘并同步，再原子发布
+manifest；读端只读取已发布版本。索引按租户顺序更新，索引落后时维持既有 freshness/回退契约。
+四个共享编码名额按文件数、16 MiB 和 50 ms 合作式预算分批发布，引用文件和目录全部同步后才发布 catalog。
+实体、边、邻接目录和字段索引按 256 个分片写时复制；不超过 32 项的小集合使用紧凑 map，增长后再分片。逻辑内容使用增量分片 SHA-256，提交返回 `data_hash`。
 
-  CLI --> Storage
-  CLI --> Query
-  HTTP --> Storage
-  HTTP --> Query
-  HTTP --> Obs
-  Query --> Graph
-  Query --> Storage
-  Storage --> Graph
-  Storage --> Object
-  Config --> Storage
-  Config --> HTTP
-  Storage --> Obs
-```
+[2.3.0 已包含的头部完整性修复](product-p0-p1-review2-2026-10-03.zh-CN.md)在 manifest 缺失但图对象仍存在时拒绝普通读取和发布，避免将已有租户当作空图重建。完整图冷加载还核对 `sha256-shards-v2` 摘要；缺省或旧算法摘要继续兼容，但没有这项额外校验。局部 Parquet/索引查询和已发布内存视图不逐次计算全图摘要；这不替代深度完整性审计，也不防止整个目录被替换为另一份自洽数据。
 
-模块职责：
+首次隐式写入先发布空 head，再暂存提交，保留失败重试边界。快照的显式来源身份为权威记录，来源所有者和外部 ID 可能来自不同来源，不能将二者拼接成新身份。来源身份修复的混部升级限制见上述审核记录。
 
-- `httpapi`: HTTP API、读写模式控制、query/write admission、429 backpressure、审计日志。
-- `graph`: Entity、Edge、可选 EntityType（CIType 兼容别名）、标签、RelationType、source priority、字段归属、关系三元组 canonical identity。
-- `storage`: 对象存储读写、manifest/head CAS、writer/task fencing、commit replay、snapshot compact、正反向 index rebuild、ingest/import、关系属性 schema 和 dead-letter。
-- `query`: JSON DSL、planner、index lookup、lazy materialization、path traversal、streaming。
-- `observability`: Prometheus 指标、stdout JSON 日志、OTLP trace。
-- `cmd`: 本地和运维 CLI。
+WAL 模式保留同步接管、分组发布、幂等和崩溃重放协议。202 与已提交版本仍然区分。
 
-## 4. 写入路径
+[2.3.0 已包含的迁移修复](product-p0-p1-review3-2026-10-03.zh-CN.md)在实际复制文件上验证完整图、当前摘要和关系 schema；本地独占目录以恢复日志发布暂存结果。源读取或校验失败不会覆盖旧目标，Raft 非法安装输入在修改代次和归属前拒绝。干运行只是对象清单；任意非本地对象存储的覆盖仍不具有目录级原子性。
 
-```mermaid
-sequenceDiagram
-  participant Client
-  participant HTTP as Writer HTTP API
-  participant BP as Write Admission / Backpressure
-  participant Store as TenantStore
-  participant PG as PostgreSQL CAS
-  participant Graph as Graph Apply
-  participant Obj as Object Storage
+## 读取和回收
 
-  Client->>HTTP: POST /v1/commits, /v1/ingest/batches, or /v1/imports
-  HTTP->>BP: queue slot + pressure check
-  BP-->>HTTP: allow or 429 Retry-After
-  alt 1.3 coordinated WAL ingest
-    HTTP->>Store: validate + append local WAL + fsync
-    Store-->>HTTP: 202 + writer_id + owner-routed status_url
-    Store->>Store: bounded same-tenant batch / rebase
-  else direct or local WAL path
-    HTTP->>Store: CommitWithReport / Ingest
-  end
-  alt local object-store coordination
-    Store->>Obj: acquire writer lease
-  else PostgreSQL head-CAS coordination
-    Store->>PG: read tenant head / immutable write context
-  end
-  Store->>Obj: read manifest + load write cache
-  Store->>Graph: apply mutations copy
-  Graph-->>Store: next graph + conflicts + canonical ids
-  Store->>Graph: content MD5 compare
-  alt unchanged
-    Store-->>HTTP: skipped=true, no new commit
-  else changed
-    Store->>Obj: put immutable commit object If-None-Match
-    Store->>Obj: publish manifest If-Match / If-None-Match
-    Store->>Obj: update persisted indexes incrementally
-    Store-->>HTTP: new version + readable_version
-  end
-  HTTP-->>Client: 200, 207, 400, 405, or 429
-```
+[2.3.0 已包含的复制完整性修复](product-p0-p1-review4-2026-10-03.zh-CN.md)将迁移分块的实际 SHA256 与总字节数保存在复制归属记录中；已确认分块的本地丢失或变化属于副本故障，不能消费为输入拒绝。Raft 快照在固定源视图和解码目标文件上冷加载图、核对当前摘要与关系 schema；传输校验和不能代替图完整性。流式源验证随后台构建执行，接收端在替换健康状态前验证。旧进行中迁移缺少分块绑定，需按运维流程取消后重启传输。
 
-写入关键点：
+同一修复把 Raft 数据目录绑定到 `GRAPHDB_PREFIX`：旧目录首次启动时检查所有业务对象的前缀，再保存本地身份；重启配置不符直接拒绝。新复制命令携带前缀并在写入前核对；源/目标快照检查全部业务对象属于配置前缀，不能因该前缀下没有租户就将其他命名空间当作合法空数据安装。快照不会替换目标的本地前缀身份。旧日志无此字段仍可重放，旧二进制混部时必须保持全组原前缀一致。
 
-- commit object 先写入，manifest 发布成功前读端不可见；loose commit object 使用 Parquet 保存 commit identity、payload hash 和 commit payload，JSON commit envelope 和裸 `graph.Commit` JSON 不再是合法数据面对象。
-- 长 commit tail 会折叠为 manifest 中的 `commit_segments`，segment 对象使用 Parquet 保存 commit key + commit，读端先回放 segment 再回放 loose commit；gzip NDJSON segment 不再是合法数据面对象。
-- `local` 协调下 manifest 使用 ETag 条件写，writer lease 防止误启的第二写端；
-  CAS 冲突会 retry 或暴露为 backpressure 信号。
-- `postgres` 协调下 writer 读取 PG head 和不可变 write-context，写不可变
-  commit/manifest 后条件更新 head；冲突会重新加载并重基。1.3 WAL flush 将
-  同租户请求组成有界批次，持续冲突时缩小发布前缀，最终退化为单请求；跨
-  writer 的顺序由成功 CAS 决定，不提供全局 HTTP 到达 FIFO。
-- PG head CAS、批内幂等结果、collector cursor、legacy mirror outbox 和派生
-  索引任务在同一事务提交；PostgreSQL 协调路径中的 `expected_version` 冲突
-  不重放。`local` 和 `postgres` 下，每个 writer 的同一 flush 都可把至少两个
-  非 atomic 且 `expected_version` 相同的请求组成 CAS cohort：版本和前置条件
-  针对共同基线只比较一次，成功请求按该 writer 的 WAL 顺序保留独立结果和连续
-  版本，并使用一次 COW、一个 commit segment 和一次 manifest 候选发布。没有
-  expected_version 且没有前置条件的普通请求仍走 fast batch；不同 expected
-  version 按 WAL 顺序切为不同 contiguous group，单个 CAS、atomic 或没有
-  expected_version 但带前置条件的请求作为隔离 barrier，barrier 前后不使整批
-  退化。共同 expected version 已过期时，cohort 成员全部得到 terminal
-  `version_conflict` 且不发布；PG writer 仍必须赢得 tenant head CAS，跨 writer
-  只按成功 CAS 排序，不交换或合并 payload，也不把败方 expected_version cohort
-  重基到新 head。PG 只保存协调元数据，不保存 WAL record、commit segment 或
-  graph payload。
-- 已提交幂等记录、超过窗口的遗留 pending reservation 和已完成 mirror
-  outbox 按保留窗口分批清理；outbox 只有在 mirror watermark 已越过对应
-  revision 后才能删除，outbox 的 pending/running 记录不清理。
-- MD5 一致时跳过提交，避免重复写入造成 commit tail 增长。
-- source priority 在字段级和 edge existence/field 级治理覆盖冲突。
-- 低优先级 suppressed conflict 不算失败，不进入 dead-letter。
+Parquet 基于文件句柄随机读取，支持列和行组筛选；现有解码准入与有界缓存继续限制内存。
+图缓存由本地版本变化通知更新，无需远端轮询。恢复、删除和配置变化也触发失效，防止同版本旧缓存复用。
+已提交的新图成功驻留缓存并满足共享冷加载的最低版本时，会取消过时的磁盘加载；解码工作、全局加载名额和本地 ReadView 释放后，再唤醒等待查询。单个 HTTP 请求取消仍不会放弃其他请求共享的加载，原加载时限继续生效。
+读视图覆盖一次 HTTP 读取。GC 按读视图进入的代次延迟回收旧文件，新查询可以继续进入；
+manifest/catalog 变化会使当批删除依据失效，同版本索引发布也受保护。回收标记有界，超限时保守
+延迟删除。恢复、清空、显式恢复检查/提交清理仍使用租户排他保护。扫描完成时仍可能存在
+`checkpoint.deferred_files`，维护调度会再次清理。读写缓存共用发布代次与不可变图，保留预算仍分别
+管理；空闲淘汰保留，freshness 不再依赖周期轮询。
 
-## 5. 读取和查询路径
+已持久化图的发布集中在 `TenantStore`。Direct、WAL、恢复与 compact 使用同一发布入口，
+HTTP 和 WAL 启动代码不再各自推动读缓存更新。读缓存可以复用不可变图；写缓存是否保留该图
+不影响本次读端发布。文件替换通知负责失效，包括恢复到较低版本或相同版本的情况。
 
-```mermaid
-sequenceDiagram
-  participant Client
-  participant HTTP as Reader HTTP API
-  participant Admission as Query Admission
-  participant Cache as Reader Cache
-  participant Store as TenantStore
-  participant Index as Persisted Index
-  participant Query as Query Executor
+普通和流式查询共用存储层的索引选择、版本约束与失败退避规则。一次请求内复用 manifest 和
+catalog 查询结果，绑定具体 store 与租户。该复用不代替活跃读视图保护，调用者仍需持有读视图。
 
-  Client->>HTTP: GET entity / POST query / scan / export
-  HTTP->>Admission: global + per-tenant gate
-  Admission-->>HTTP: allow or limit error
-  HTTP->>Cache: load tenant graph at required version
-  alt cache fresh
-    Cache-->>HTTP: graph snapshot
-  else reload
-    Cache->>Store: read manifest
-    Store->>Store: load snapshot and replay commit tail
-    Store-->>Cache: graph snapshot
-  end
-  HTTP->>Index: optional persisted index lookup
-  HTTP->>Query: execute DSL / stream results
-  Query-->>HTTP: results + stats + version
-  HTTP-->>Client: JSON or NDJSON
-```
+## 任务与本地协调
 
-读取关键点：
+新建索引重建任务使用普通 `index_rebuild` 任务执行器，共用有界排队、取消、重试、进度和终态
+持久化。索引接口保留原有响应结构；以前独立保存的索引任务记录仍可查询。索引定义变化可以
+排入替代任务，旧任务的进度和结束不会覆盖替代任务。清理阶段按批次让出执行容量。
 
-- reader 按 `GRAPHDB_POLL_INTERVAL` 或 writer invalidation 刷新。
-- 查询支持 GraphQL 入口，以及 `match`、1-8 步 `pattern`、`neighbors`、
-  `traverse`、`impact`、`shortest_path`、`explain`、`profile`；GraphQL 见
-  [graphql.zh-CN.md](graphql.zh-CN.md)，详细 JSON DSL 见
-  [query_capabilities.md](query_capabilities.md)。1.0 旧文本 DSL 仅保留兼容入口。
-- 当前态运维导出使用 scan/export API，不依赖复杂 DSL。
-- persisted index 可加速 field match、正向/反向 neighbors 与 pattern、entity by-id 和 entity page 读取。
+本地任务是否存活由进程内注册表判定，取消直接通知执行上下文。正常运行无需取消状态轮询或
+GC 任务心跳。重启后没有执行者的活动记录会在查询/恢复检查中标记失败，可按已有 checkpoint
+重试；这不等于自动重跑所有任务。WAL 仍使用自己的受理、发布和重放协议。
 
-## 6. 对象存储布局
+目录独占锁保证只有一个进程访问数据。持久化 writer 记录的 token/epoch 用于隔离租户代次，
+本地路径不依赖租约到期或续租。条件写、内容校验和发布前后的代次检查仍保留，避免恢复、删除
+或重建租户后旧任务继续写入。代次记录通过文件元数据验证缓存，减少重复 Parquet 解码。
 
-```mermaid
-flowchart TB
-  Tenant["GRAPHDB_PREFIX/tenants/<tenant>/"]
-  Manifest["manifest.parquet\ncurrent visible version"]
-  Commits["commits/\n00000000000000000001-<id>.parquet"]
-  CommitSegments["commits/segments/\n<first>-<last>-<hash>.parquet"]
-  CommitIdempotency["idempotency/commits/<key>.parquet"]
-  Snapshots["snapshots/\n<version>.parquet"]
-  SnapshotCatalog["snapshots/sharded/v<version>/catalog.parquet"]
-  SnapshotSchema["snapshots/sharded/v<version>/schema.parquet"]
-  IndexCatalog["indexes/catalog.parquet"]
-  IndexDefinitions["indexes/definitions.parquet"]
-  FieldIndexes["indexes/parquet/versions/v<version>/fields/<kind>/<field>.parquet"]
-  EdgeShards["indexes/parquet/versions/v<version>/edges/<relation>/<from-shard>.parquet"]
-  Extensions["extensions/v1.1/relation-schemas.json\nextensions/v1.1/reverse-index/"]
-  EntityPages["indexes/parquet/versions/v<version>/entities/pages/<shard>.parquet"]
-  EntityByID["indexes/entities/by-id/<entity-id>.parquet"]
-  TenantRegistry["../_registry.parquet"]
-  TenantMetadata["metadata.parquet"]
-  Config["config/source-policy.parquet\nconfig/tenant-config.parquet"]
-  SavedQueries["queries/<name>.parquet"]
-  Ingest["ingest/<source>/\nbatches/*.parquet\nidempotency/*.parquet\ncollectors/*.parquet\ndeadletters/*.parquet"]
-  Tasks["tasks/<task-id>.parquet\ntasks/results/<task-id>.parquet"]
-  IndexTasks["indexes/tasks/<task-id>.parquet"]
-  Control["control/writer-lease.parquet\ncontrol/readers/*.parquet"]
+运行时统一取消并等待普通任务、增量索引和维护循环退出，纳入 WAL 关闭并将错误返回服务/CLI。
+最后才释放数据目录锁；后台工作退出超时则保留独占锁，后续可重试关闭。
 
-  Tenant --> Manifest
-  Tenant --> TenantMetadata
-  Tenant --> Commits
-  Tenant --> CommitSegments
-  Tenant --> CommitIdempotency
-  Tenant --> Snapshots
-  Tenant --> SnapshotCatalog
-  SnapshotCatalog --> SnapshotSchema
-  Tenant --> IndexCatalog
-  Tenant --> IndexDefinitions
-  IndexCatalog --> FieldIndexes
-  IndexCatalog --> EdgeShards
-  Tenant --> Extensions
-  IndexCatalog --> EntityPages
-  IndexCatalog --> EntityByID
-  TenantRegistry --> Tenant
-  Tenant --> Config
-  Tenant --> SavedQueries
-  Tenant --> Ingest
-  Tenant --> Tasks
-  Tenant --> IndexTasks
-  Tenant --> Control
-```
+[2.3.0 已包含的离线恢复修复](product-p0-p1-review5-2026-10-03.zh-CN.md)为 Raft 持有独立目录锁，并复用 WAL 的固定锁文件。完整运行状态备份/恢复持有全部角色锁；恢复还锁定旧、新 `raft.db` inode 以保护旧程序。归档中的角色对象不能进入另一角色的嵌套根目录，旧归档中的锁对象只校验而不发布。恢复暂存文件以同文件系统硬链接发布，目标已出现时拒绝覆盖；中断恢复日志继续负责跨角色续跑。
 
-布局原则：
+## 备份自动化
 
-- 每个租户独立 prefix，禁止跨租户读取。
-- `manifest.parquet` 是读端可见性边界。
-- `commits/` 是不可变提交日志。
-- `idempotency/commits/` 保存直接提交幂等记录，使用 Parquet。
-- `snapshots/` 是 compact 后的基线；新的 full snapshot、sharded snapshot catalog/schema 和 shard data 都使用 Parquet。
-- `indexes/` 是可重建的读优化结构，不是最终真源；index definitions、catalog、secondary index、edge shard、entity page 和 by-id record 都使用 Parquet，非 Parquet index data 不会被解释为数据面对象。
-- `extensions/v1.1/` 保存不改变 1.0 核心布局的关系属性 schema 和可重建反向
-  邻接 shard；1.0 进程可以忽略该目录。
-- reader 进程对 Parquet secondary index、edge shard、entity page 使用本地版本化 cache；cache key 包含 tenant、catalog version、object key、catalog content hash 和 schema hash，内存 LRU 可配，磁盘 cache 位于 `GRAPHDB_READER_INDEX_CACHE_DIR`。
-- tenant registry、tenant metadata、writer lease 已使用 Parquet。
-- source policy、tenant config、saved query、task、index task 和 task result 已使用 Parquet。
-- `ingest/` 保存采集批次、幂等记录、collector status 和 dead-letter，均使用 Parquet 控制对象。
-- reader heartbeat 保存在 `control/readers/*.parquet`，reader fleet readiness 不读取 JSON heartbeat 对象。
+以下自动化适用于单机；Raft 由外部调度调用集群备份 API，见[运维手册](raft-operations.zh-CN.md)。
 
-## 7. 数据模型和治理
+维护循环调度持久化普通备份任务，支持重启续做、失败退避、完整下载校验、可选隔离恢复演练及
+有界 S3 保留清理，复用现有任务执行器。配置和边界见[对象备份指南](object-backup.zh-CN.md)。
 
-```mermaid
-classDiagram
-  class Entity {
-    id
-    kind
-    labels
-    fields
-    source
-    external_id
-    identity_keys
-    field_sources
-    existence_source
-  }
+## 模块边界
 
-  class Edge {
-    id
-    type
-    from
-    to
-    fields
-    source
-    external_id
-    sources
-    field_sources
-    existence_source
-  }
+| 模块 | 职责 |
+| --- | --- |
+| `internal/adminui` | Go 二进制内嵌双语控制台、图表与结构化操作；调用既有 API，授权由网关负责 |
+| `internal/httpapi` | HTTP/GraphQL 协议、租户路由、请求准入、响应与追踪；认证授权由外部网关负责 |
+| `internal/ha` / `internal/replication` | Raft 多数派复制、成员与协议、快照和副本恢复 |
+| `internal/sharding` | 目录组、租户归属、路由与跨数据组迁移 |
+| `internal/storage` | 持久化、租户代次、读视图与缓存发布、查询索引选择、任务生命周期 |
+| `internal/maintenance` | 维护调度和决策，复用存储任务与预算，通过回调接入用量缓存及审计 |
+| `internal/graph` / `internal/query` | 图结构、查询规划与执行 |
+| `internal/backupstore` | 可选对象存储备份传输，不参与在线读写 |
 
-  class EntityType {
-    name
-    fields
-    identity_keys
-  }
+文件存储直接使用本地随机读取与有界目录遍历；保留测试和观测所需的窄接口，移除无调用者的
+单写入者包装层。维护调度不依赖 HTTP，可由同进程其他入口调用。
 
-  class RelationType {
-    name
-    from_kind/from_kinds
-    to_kind/to_kinds
-    cardinality
-    impact_direction
-  }
+## 部署与数据格式
 
-  class RelationSchema {
-    relation_type
-    fields
-    strict
-  }
+服务与离线 CLI 独占 `GRAPHDB_DATA_DIR`。在线维护使用 HTTP，目录不能与另一个实例或旧版本共享。
+持久化布局仍为 `<prefix>/tenants/<tenant>/` 下的 manifest、commits、snapshots、indexes、config、tasks 等。
+本次精简保持已发布 2.0 的 Parquet/WAL 格式及数据目录兼容性，不引入第二种元数据编码。
+启动拒绝远端主存储配置和 PostgreSQL 协调标记。可选 Raft 模式提供复制和选主；需要新目录，其部署、恢复和任务限制见 [运行说明](raft-ha.zh-CN.md)。
 
-  class SourcePolicy {
-    default_priority
-    sources
-  }
+运行参数、兼容性和验收矩阵见[本地磁盘指南](local-disk.zh-CN.md)。
 
-  EntityType "1" --> "*" Entity
-  RelationType "1" --> "*" Edge
-  RelationType "1" --> "0..1" RelationSchema
-  Entity "1" --> "*" Edge : from/to
-  SourcePolicy --> Entity : resolves priority
-  SourcePolicy --> Edge : resolves priority
-```
-
-治理规则：
-
-- Entity 支持 schemaless `fields` 和标签；EntityType（1.0 的 CIType）提供可选字段规范和 identity key。
-- Entity 字段按 `field_sources` 记录来源归属，优先级高的 source 覆盖低优先级。
-- Edge 的真实身份是 `(type, from, to)`，`edge.id` 为 canonical ID，采集器原始 ID 作为 source alias。
-- Edge existence 和 edge field 同样受 source priority 治理。
-- RelationType 定义端点 kind、方向、基数和影响分析方向。
-- RelationSchema 选择性约束边属性类型、必填、枚举、默认值和 strict 模式。
-
-## 8. Ingestion 和运维导出
-
-```mermaid
-flowchart LR
-  Collector["Collector"]
-  Batch["Ingest Batch\nsource, collector_id, batch_id, cursor"]
-  Normalize["Normalize + source policy"]
-  Commit["Atomic commit"]
-  Status["Collector Status"]
-  DeadLetter["Dead Letter"]
-  Scan["Current-state scan"]
-  Export["Snapshot export"]
-
-  Collector --> Batch
-  Batch --> Normalize
-  Normalize --> Commit
-  Commit --> Status
-  Normalize -->|partial invalid items| DeadLetter
-  Status --> Collector
-
-  Scan --> Ops["Ops jobs"]
-  Export --> Ops
-```
-
-- Ingestion 适合采集器批量写入，支持 cursor、batch id、idempotency key。
-- 1.3 WAL ingest 在本地 `fsync` 后返回 durable `202`，并通过稳定
-  `GRAPHDB_INSTANCE_ID` 和 `/v1/ingest/writers/{writer_id}/{source}/{collector_id}/{batch_id}`
-  owner 路由查询状态；旧 batch status 路径继续兼容。
-- Direct commit 适合内部服务直接提交图 mutation。
-- Dead-letter 保存失败项，支持后续 replay。
-- Scan/export API 面向运维导出和同步，不走复杂查询 planner。
-
-## 9. 控制面和可靠性
-
-控制面能力：
-
-- writer lease: 防止同租户误启的第二写端或陈旧写端发布；不是多 writer 调度层。
-- recover: 扫描孤儿 commit，按连续版本恢复 manifest。
-- repair: dry-run 或 apply deterministic repair，包括 compact、rebuild index、cleanup。
-- cleanup-commits: 清理 manifest 已不引用的旧 commit。
-- gc: 清理过期 dead-letter、旧 snapshot、index orphan；支持 dry-run、删除预算和 cursor checkpoint 续跑。
-- index rebuild: 同步或异步重建 persisted index。
-- backpressure: 基于对象存储延迟、CAS 冲突、index rebuild、commit tail、tenant quota 返回 429。
-- storage maintenance: small-file 阈值可触发 compact，entity page / edge shard split/merge 阈值会进入维护报告，作为后续在线布局迁移的安全输入。
-
-可靠性边界：
-
-- 图 payload 和不可变图对象的持久化真源是对象存储；manifest 是 reader 可见性
-  边界，PostgreSQL tenant head 只作为 writer 的协调 CAS 记录，reader 本地缓存
-  和索引均可重建。
-- commit 原子性以 manifest 发布为可见边界。
-- snapshot compact 降低 replay 成本，但不改变可见版本语义。
-- persisted index 是优化结构，catalog stale 时查询可回退。
-- 直接 commit 等同步写入在 PostgreSQL 不可用时仍 fail-closed；1.3 WAL ingest
-  在本地 WAL `fsync` 后可在 PG 暂时不可用期间继续返回 `202`，直到 WAL 高水位
-  要求在写入下一条 payload 前背压。reader 仍只能从对象存储提供已发布且满足
-  `min_version` 的版本。
-- `manifest.parquet` 是给 1.0 reader 的单调最终一致镜像，不参与 1.1 head 决策。
-
-## 10. 运行模式
-
-| 模式 | 用途 | 写入 | 读取 |
-| --- | --- | --- | --- |
-| `all` | 本地或小规模单进程 | 支持 | 支持 |
-| `writer` | 生产写端 | 支持 | 可用于控制和校验 |
-| `reader` | 生产读端 | 拒绝写入 | 支持 |
-
-典型生产部署：
-
-- `GRAPHDB_COORDINATION=local` 使用 1 个 writer 实例负责 commit、ingest 和维护。
-- `GRAPHDB_COORDINATION=postgres` 可使用 2–8 个 writer；1.3 WAL profile 要求
-  每个 writer 使用唯一稳定 `GRAPHDB_INSTANCE_ID` 和独立持久 WAL 卷，仅支持
-  具备 `If-Match` 的 generic S3/RustFS，禁止任何未接入协调的 1.0 writer 接入。
-- 多个 reader 实例负责查询、scan、export。
-- 所有实例共享同一个对象存储 bucket 和 prefix。
-- 通过 `GRAPHDB_POLL_INTERVAL` 控制 reader 最终一致刷新间隔。
-
-## 11. 可观测性
-
-GGraphDB 提供三类观测信号：
-
-- Metrics: `/v1/metrics` 暴露 HTTP、query、write backpressure、object store latency、
-  CAS conflict、coordinator availability/head revision、mirror lag/outbox backlog、
-  commit tail、index health 等 Prometheus 指标。
-- Logs: HTTP access、write/control audit、ingest、index rebuild、slow query 以 JSON lines 写 stdout。
-- Traces: 设置 `GRAPHDB_OTLP_ENDPOINT` 后通过 OTLP/HTTP 导出 trace。
-
-建议生产告警：
-
-- writer 429 backpressure 持续升高。
-- object store p95/ewma 延迟超过阈值。
-- manifest CAS conflict 持续升高。
-- commit tail 超过 compact 阈值。
-- index health 非 `ready`。
-- reader lag 长时间大于预期。
-- coordinator unavailable、CAS conflict rate 或 legacy mirror lag 持续升高。
-
-## 12. 当前架构边界
-
-当前版本有意保持简单：
-
-- 只实现当前查询语言中的 1-8 步有界 `MATCH`，不实现完整 Cypher/Gremlin。
-- 不实现 RDF/OWL、SPARQL、本体推理、历史图查询或向量检索。
-- 不提供复杂 UI。
-- 不内置认证系统，默认由上游网关或内部平台控制访问。
-- 不提供跨租户事务；多 writer 只在 PostgreSQL 协调模式下提供同租户乐观 CAS，
-  目标规模为每租户 2–8 个 writer，更高吞吐需要图分区。
-- 1.3 WAL 只覆盖 `/v1/ingest/batches`；`202` 代表本地 WAL 已持久接管请求，
-  不承诺同步提交。WAL 持久性覆盖原卷仍可恢复时的进程故障，不覆盖 writer
-  节点及其 WAL 卷永久丢失。
-- 不把本地 reader cache 或 persisted index 作为真源。
+单机 2.3.0 沿用 2.0/2.1/2.2 数据格式；停止旧进程后可复用原目录。替换 1.x 时须使用新目录，
+不提供 1.x 数据迁移或旧 MD5 契约，见[版本边界](naming-and-compatibility.zh-CN.md)。

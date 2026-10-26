@@ -4,20 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go.opentelemetry.io/otel/attribute"
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
-	"go.opentelemetry.io/otel/attribute"
-	"golang.org/x/sync/errgroup"
 )
 
 const (
 	TenantStatusActive   = "active"
 	TenantStatusDisabled = "disabled"
 	TenantStatusDeleted  = "deleted"
-
-	// TenantListLoadConcurrency bounds object-store fan-out while listing tenant metadata and details.
-	TenantListLoadConcurrency = 24
 )
 
 type TenantMetadata struct {
@@ -73,39 +69,49 @@ func (s *TenantStore) CreateTenant(ctx context.Context, tenantID string, options
 	if err := ValidateTenantID(tenantID); err != nil {
 		return TenantInfo{}, err
 	}
-	if err := ctx.Err(); err != nil {
-		return TenantInfo{}, err
+	if options.Config != nil {
+		if err := validateTenantConfig(*options.Config); err != nil {
+			return TenantInfo{}, err
+		}
 	}
-	if s.coordinated() {
-		return s.createCoordinatedTenant(ctx, tenantID, options)
+	if options.SourcePolicy != nil {
+		if _, err := graph.NormalizeSourcePolicy(*options.SourcePolicy); err != nil {
+			return TenantInfo{}, err
+		}
 	}
-	// Serialize creates separately from graph writes and maintenance. A second
-	// create must not observe metadata before the first applies its templates.
-	admissionCtx, admissionSpan := startStorageSpan(ctx, "graphdb.storage.tenant.create.admission_wait")
-	release, err := s.acquireTenantCreate(admissionCtx, tenantID)
+	_, admissionSpan := startStorageSpan(ctx, "graphdb.storage.tenant.create.admission_wait", tenantTraceAttr(tenantID))
+	releaseCreate, err := s.acquireTenantCreate(ctx, tenantID)
 	endStorageSpan(admissionSpan, err)
 	if err != nil {
 		return TenantInfo{}, err
 	}
-	defer release()
-	info, hit, err := s.existingTenantForCreate(ctx, tenantID)
-	span.SetAttributes(attribute.Bool("graphdb.tenant.create.fast_path", hit))
-	if err != nil || hit {
-		return info, err
+	defer releaseCreate()
+	viewCtx, releaseView, err := s.ReadViewContext(ctx, tenantID)
+	if err != nil {
+		return TenantInfo{}, err
 	}
-	lockCtx, lockSpan := startStorageSpan(ctx, "graphdb.storage.tenant.create.lock_wait")
-	unlock, err := s.lockTenantForeground(lockCtx, tenantID)
+	info, hit, err := s.existingTenantForCreate(viewCtx, tenantID)
+	releaseView()
+	if err != nil {
+		return TenantInfo{}, err
+	}
+	span.SetAttributes(attribute.Bool("graphdb.tenant.create.fast_path", hit))
+	if hit {
+		return info, nil
+	}
+	if s.localFileStore() != nil {
+		return s.publishLocalTenantLifecycle(ctx, tenantID, false, func(stage *TenantStore) (TenantInfo, error) {
+			return stage.CreateTenant(ctx, tenantID, options)
+		})
+	}
+
+	_, lockSpan := startStorageSpan(ctx, "graphdb.storage.tenant.create.lock_wait", tenantTraceAttr(tenantID))
+	unlock, err := s.lockTenantForeground(ctx, tenantID)
 	endStorageSpan(lockSpan, err)
 	if err != nil {
 		return TenantInfo{}, err
 	}
-	heldAt := time.Now()
-	ctx, criticalSpan := startStorageSpan(ctx, "graphdb.storage.tenant.create.critical_section")
-	defer func() {
-		unlock()
-		criticalSpan.SetAttributes(attribute.Int64("graphdb.tenant.create.lock_held_ms", time.Since(heldAt).Milliseconds()))
-		endStorageSpan(criticalSpan, err)
-	}()
+	defer unlock()
 	boundCtx, err := s.prepareCreateAndBindWriterFence(ctx, tenantID)
 	if err != nil {
 		return TenantInfo{}, err
@@ -126,16 +132,16 @@ func (s *TenantStore) CreateTenant(ctx context.Context, tenantID string, options
 		return TenantInfo{}, err
 	}
 	if !meta.Exists {
-		_, dataMD5, _, err := newEmptyTenantGraph()
+		_, dataHash, _, err := newEmptyTenantGraph()
 		if err != nil {
 			return TenantInfo{}, err
 		}
-		manifest = Manifest{LayoutVersion: CurrentObjectLayoutVersion, TenantID: tenantID, UpdatedAt: time.Now().UTC(), DataMD5: dataMD5}
+		manifest = Manifest{LayoutVersion: CurrentObjectLayoutVersion, TenantID: tenantID, UpdatedAt: mutationTime(ctx), DataHash: dataHash}
 		if _, err := s.putManifestMeta(ctx, tenantID, manifest, meta); err != nil {
 			return TenantInfo{}, err
 		}
 	}
-	now := time.Now().UTC()
+	now := mutationTime(ctx)
 	metadata := TenantMetadata{
 		TenantID:    tenantID,
 		Status:      TenantStatusActive,
@@ -179,30 +185,6 @@ func (s *TenantStore) GetTenantInfo(ctx context.Context, tenantID string) (Tenan
 	return s.tenantInfoFromMetadata(ctx, legacyTenantMetadata(tenantID), false)
 }
 
-func (s *TenantStore) ListTenantInfos(ctx context.Context) ([]TenantInfo, error) {
-	tenants, err := s.ListTenants(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return s.tenantInfos(ctx, tenants)
-}
-
-func (s *TenantStore) ListManagedTenantMetadata(ctx context.Context) ([]TenantMetadata, error) {
-	tenants, err := s.ListManagedTenants(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return s.tenantMetadataList(ctx, tenants)
-}
-
-func (s *TenantStore) ListTenantMetadataIncludingLegacy(ctx context.Context) ([]TenantMetadata, error) {
-	tenants, err := s.ListTenantsIncludingLegacy(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return s.tenantMetadataList(ctx, tenants)
-}
-
 func (s *TenantStore) ListManagedTenantInfos(ctx context.Context) ([]TenantInfo, error) {
 	tenants, err := s.ListManagedTenants(ctx)
 	if err != nil {
@@ -220,54 +202,20 @@ func (s *TenantStore) ListTenantInfosIncludingLegacy(ctx context.Context) ([]Ten
 }
 
 func (s *TenantStore) tenantInfos(ctx context.Context, tenants []string) ([]TenantInfo, error) {
-	return loadTenantListItems(ctx, tenants, func(ctx context.Context, tenantID string) (TenantInfo, error) {
+	items := make([]TenantInfo, 0, len(tenants))
+	for _, tenantID := range tenants {
 		metadata, configured, _, err := s.getTenantMetadataWithMeta(ctx, tenantID)
 		if err != nil {
-			return TenantInfo{}, err
+			return nil, err
 		}
 		if !configured {
 			metadata = legacyTenantMetadata(tenantID)
 		}
-		return s.tenantInfoFromMetadata(ctx, metadata, true)
-	})
-}
-
-func (s *TenantStore) tenantMetadataList(ctx context.Context, tenants []string) ([]TenantMetadata, error) {
-	return loadTenantListItems(ctx, tenants, func(ctx context.Context, tenantID string) (TenantMetadata, error) {
-		metadata, configured, _, err := s.getTenantMetadataWithMeta(ctx, tenantID)
+		info, err := s.tenantInfoFromMetadata(ctx, metadata, true)
 		if err != nil {
-			return TenantMetadata{}, err
+			return nil, err
 		}
-		if !configured {
-			metadata = legacyTenantMetadata(tenantID)
-		}
-		return metadata, nil
-	})
-}
-
-func loadTenantListItems[T any](ctx context.Context, tenants []string, load func(context.Context, string) (T, error)) ([]T, error) {
-	items := make([]T, len(tenants))
-	group, groupCtx := errgroup.WithContext(ctx)
-	group.SetLimit(TenantListLoadConcurrency)
-	for index, tenantID := range tenants {
-		if err := groupCtx.Err(); err != nil {
-			break
-		}
-		index, tenantID := index, tenantID
-		group.Go(func() error {
-			item, err := load(groupCtx, tenantID)
-			if err != nil {
-				return fmt.Errorf("load tenant %q: %w", tenantID, err)
-			}
-			items[index] = item
-			return nil
-		})
-	}
-	if err := group.Wait(); err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+		items = append(items, info)
 	}
 	return items, nil
 }
@@ -278,24 +226,22 @@ func (s *TenantStore) UpdateTenantMetadata(ctx context.Context, tenantID string,
 		metadata.Description = options.Description
 		metadata.Labels = cloneStringMap(options.Labels)
 		metadata.Metadata = cloneAnyMap(options.Metadata)
-		metadata.UpdatedAt = time.Now().UTC()
+		metadata.UpdatedAt = mutationTime(ctx)
 	})
 }
 
 func (s *TenantStore) SetTenantStatus(ctx context.Context, tenantID string, status string) (TenantInfo, error) {
 	if status != TenantStatusActive && status != TenantStatusDisabled && status != TenantStatusDeleted {
-		return TenantInfo{}, fmt.Errorf("unsupported tenant status %q", status)
+		return TenantInfo{}, fmt.Errorf("%w: unsupported tenant status %q", ErrInvalidArgument, status)
 	}
-	if s.coordinated() {
-		return s.setCoordinatedTenantStatus(ctx, tenantID, status)
-	}
+
 	if status != TenantStatusActive && s.ingestBarrier != nil {
 		if err := s.ingestBarrier(ctx, tenantID); err != nil {
 			return TenantInfo{}, err
 		}
 	}
 	info, err := s.mutateTenantMetadata(ctx, tenantID, func(metadata *TenantMetadata) {
-		now := time.Now().UTC()
+		now := mutationTime(ctx)
 		metadata.Status = status
 		metadata.UpdatedAt = now
 		if status == TenantStatusDisabled {
@@ -311,32 +257,24 @@ func (s *TenantStore) SetTenantStatus(ctx context.Context, tenantID string, stat
 }
 
 func (s *TenantStore) PurgeTenant(ctx context.Context, tenantID string, force bool) (TenantPurgeReport, error) {
+	resumeIngest, err := s.pauseLocalIngest(ctx, tenantID)
+	if err != nil {
+		return TenantPurgeReport{}, err
+	}
+	defer resumeIngest()
+	releaseViews, viewErr := s.lockReadViews(ctx, tenantID, true)
+	if viewErr != nil {
+		return TenantPurgeReport{}, viewErr
+	}
+	defer releaseViews()
+	return s.purgeTenantWithViewsLocked(ctx, tenantID, force)
+}
+
+func (s *TenantStore) purgeTenantWithViewsLocked(ctx context.Context, tenantID string, force bool) (TenantPurgeReport, error) {
 	if err := ValidateTenantID(tenantID); err != nil {
 		return TenantPurgeReport{}, err
 	}
-	var (
-		purgeGeneration int64
-		candidateOnly   bool
-	)
-	if s.coordinated() {
-		purgeCtx, generation, onlyCandidate, stopLease, err :=
-			s.startCoordinatedPurge(
-				ctx, tenantID, force,
-			)
-		if err != nil {
-			return TenantPurgeReport{}, err
-		}
-		defer stopLease()
-		ctx = purgeCtx
-		purgeGeneration = generation
-		candidateOnly = onlyCandidate
-		s.deleteWriteCache(tenantID)
-		if !candidateOnly && s.ingestBarrier != nil {
-			if err := s.ingestBarrier(ctx, tenantID); err != nil {
-				return TenantPurgeReport{}, err
-			}
-		}
-	} else if s.ingestBarrier != nil {
+	if s.localFileStore() == nil && s.ingestBarrier != nil {
 		if err := s.ingestBarrier(ctx, tenantID); err != nil {
 			return TenantPurgeReport{}, err
 		}
@@ -346,9 +284,7 @@ func (s *TenantStore) PurgeTenant(ctx context.Context, tenantID string, force bo
 		return TenantPurgeReport{}, err
 	}
 	defer unlock()
-	if candidateOnly {
-		return s.purgeCoordinatedTenantCandidate(ctx, tenantID)
-	}
+
 	if metadata, exists, _, err := s.getTenantPurgeTombstone(ctx, tenantID); err != nil {
 		return TenantPurgeReport{}, err
 	} else if phase, _ := tenantPurgeState(metadata, exists); phase == tenantPurgePhaseComplete {
@@ -357,11 +293,6 @@ func (s *TenantStore) PurgeTenant(ctx context.Context, tenantID string, force bo
 			return TenantPurgeReport{}, err
 		}
 		if !residual {
-			if s.coordinated() {
-				if err := s.Coordinator.FinalizeTenantPurge(ctx, tenantID, purgeGeneration); err != nil {
-					return TenantPurgeReport{TenantID: tenantID}, err
-				}
-			}
 			return TenantPurgeReport{TenantID: tenantID}, nil
 		}
 		if err := s.reopenCompletedTenantPurge(ctx, tenantID); err != nil {
@@ -371,25 +302,21 @@ func (s *TenantStore) PurgeTenant(ctx context.Context, tenantID string, force bo
 	if err := s.acquireWriterLeaseForPurge(ctx, tenantID); err != nil {
 		return TenantPurgeReport{}, err
 	}
-	report, err := s.purgeTenantLockedAtGeneration(
-		ctx, tenantID, force, purgeGeneration,
+	report, err := s.purgeTenantLocked(
+		ctx, tenantID, force,
 	)
 	if err != nil {
 		return report, err
 	}
-	if s.coordinated() {
-		if err := s.Coordinator.FinalizeTenantPurge(ctx, tenantID, purgeGeneration); err != nil {
-			return report, err
-		}
-	}
+
 	return report, nil
 }
 
-func (s *TenantStore) purgeTenantLockedAtGeneration(
+func (s *TenantStore) purgeTenantLocked(
 	ctx context.Context,
 	tenantID string,
 	force bool,
-	purgeGeneration int64,
+
 ) (TenantPurgeReport, error) {
 	metadata, markerExists, _, err := s.getTenantPurgeTombstone(ctx, tenantID)
 	if err != nil {
@@ -405,17 +332,20 @@ func (s *TenantStore) purgeTenantLockedAtGeneration(
 			return TenantPurgeReport{}, err
 		}
 		if !force && info.Status != TenantStatusDeleted {
-			return TenantPurgeReport{}, fmt.Errorf("tenant must be soft deleted before purge")
+			return TenantPurgeReport{}, fmt.Errorf("%w: tenant must be soft deleted before purge", ErrInvalidArgument)
 		}
 	}
 	operationID, alreadyComplete, err := s.beginTenantPurge(
-		ctx, tenantID, purgeGeneration > 0,
+		ctx, tenantID, false,
 	)
 	if err != nil {
 		return TenantPurgeReport{}, err
 	}
 	if alreadyComplete {
 		return TenantPurgeReport{TenantID: tenantID}, nil
+	}
+	if err := s.advanceLocalIngestGeneration(ctx, tenantID); err != nil {
+		return TenantPurgeReport{}, err
 	}
 	report := TenantPurgeReport{TenantID: tenantID}
 	leaseKey := s.writerLeaseKey(tenantID)
@@ -424,9 +354,7 @@ func (s *TenantStore) purgeTenantLockedAtGeneration(
 		s.Objects,
 		s.tenantObjectPrefix(tenantID),
 		func(objects []ObjectInfo) error {
-			if err := s.ensureCoordinatedPurgeCurrent(
-				ctx, tenantID, purgeGeneration,
-			); err != nil {
+			if err := objectContextErr(ctx); err != nil {
 				return err
 			}
 			filtered := objects[:0]
@@ -436,32 +364,26 @@ func (s *TenantStore) purgeTenantLockedAtGeneration(
 				}
 			}
 			deletedKeys, err := s.deleteTenantPurgePage(
-				ctx, tenantID, filtered, purgeGeneration,
+				ctx, filtered,
 			)
 			report.Deleted += len(deletedKeys)
 			report.recordDeletedKeys(deletedKeys)
 			if err != nil {
 				return err
 			}
-			return s.ensureCoordinatedPurgeCurrent(
-				ctx, tenantID, purgeGeneration,
-			)
+			return objectContextErr(ctx)
 		},
 	)
 	if err != nil {
 		return report, err
 	}
-	if err := s.ensureCoordinatedPurgeCurrent(
-		ctx, tenantID, purgeGeneration,
-	); err != nil {
+	if err := objectContextErr(ctx); err != nil {
 		return report, err
 	}
 	if err := s.removeTenantFromRegistry(ctx, tenantID); err != nil {
 		return report, err
 	}
-	if err := s.ensureCoordinatedPurgeCurrent(
-		ctx, tenantID, purgeGeneration,
-	); err != nil {
+	if err := objectContextErr(ctx); err != nil {
 		return report, err
 	}
 	if err := s.completeTenantPurge(ctx, tenantID, operationID); err != nil {
@@ -471,8 +393,6 @@ func (s *TenantStore) purgeTenantLockedAtGeneration(
 		return report, err
 	}
 	s.deleteWriteCache(tenantID)
-	s.deleteCachedCITypeCatalog(tenantID)
-	s.deleteCachedRelationTypeCatalog(tenantID)
 	s.deleteCachedTenantMetadata(tenantID)
 	s.deleteCachedTenantConfig(tenantID)
 	s.deleteCachedSourcePolicy(tenantID)
@@ -495,7 +415,7 @@ func (s *TenantStore) CloneTenant(ctx context.Context, sourceTenantID string, op
 		return TenantInfo{}, err
 	}
 	if sourceTenantID == targetTenantID {
-		return TenantInfo{}, fmt.Errorf("target tenant must differ from source tenant")
+		return TenantInfo{}, fmt.Errorf("%w: target tenant must differ from source tenant", ErrInvalidArgument)
 	}
 	if s.ingestBarrier != nil {
 		if err := s.ingestBarrier(ctx, sourceTenantID); err != nil {
@@ -509,55 +429,30 @@ func (s *TenantStore) CloneTenant(ctx context.Context, sourceTenantID string, op
 	if sourceInfo.Status == TenantStatusDeleted {
 		return TenantInfo{}, ErrTenantDeleted
 	}
-	_, sourceRecord, dataMD5, err := s.captureTenantBackup(
+	_, sourceRecord, dataHash, err := s.captureTenantBackup(
 		ctx, sourceTenantID,
 	)
 	if err != nil {
 		return TenantInfo{}, err
 	}
-	var activationContext *WriteContextSnapshot
-	if s.coordinated() {
-		writeContext, err := tenantWriteContextFromBackupRecord(
-			sourceRecord, targetTenantID,
-		)
-		if err != nil {
-			return TenantInfo{}, err
-		}
-		if sourceRecord.Config != nil ||
-			sourceRecord.SourcePolicy != nil ||
-			len(sourceRecord.RelationSchemas) > 0 {
-			activationContext = &writeContext
-		}
+	if s.localFileStore() != nil {
+		return s.publishLocalTenantLifecycle(ctx, targetTenantID, true, func(stage *TenantStore) (TenantInfo, error) {
+			return stage.cloneTenantRecord(ctx, sourceTenantID, sourceInfo, sourceRecord, dataHash, options)
+		})
 	}
+	return s.cloneTenantRecord(ctx, sourceTenantID, sourceInfo, sourceRecord, dataHash, options)
+}
+
+func (s *TenantStore) cloneTenantRecord(ctx context.Context, sourceTenantID string, sourceInfo TenantInfo, sourceRecord TenantBackupRecord, dataHash string, options TenantCloneOptions) (TenantInfo, error) {
+	targetTenantID := options.TargetTenantID
+
 	targetLock, err := s.lockTenantMaintenance(ctx, targetTenantID)
 	if err != nil {
 		return TenantInfo{}, err
 	}
 	defer targetLock()
-	leaseCtx, stopLease, err := s.startCoordinatorOperationLease(ctx, targetTenantID, "clone")
-	if err != nil {
-		return TenantInfo{}, err
-	}
-	defer stopLease()
-	ctx = leaseCtx
-	coordinatedResume := false
-	var coordinatedCandidate coordinatedTenantCandidate
-	if s.coordinated() {
-		coordinatedCandidate = newCoordinatedTenantCandidate(
-			"clone",
-			sourceTenantID,
-			s.tenantObjectPrefix(sourceTenantID),
-			targetTenantID,
-		)
-		coordinatedResume, err = s.prepareCoordinatedCloneTarget(
-			ctx,
-			targetTenantID,
-			coordinatedCandidate,
-		)
-		if err != nil {
-			return TenantInfo{}, err
-		}
-	} else {
+
+	{
 		if exists, err := s.tenantPrefixExists(ctx, targetTenantID); err != nil {
 			return TenantInfo{}, err
 		} else if exists {
@@ -575,7 +470,7 @@ func (s *TenantStore) CloneTenant(ctx context.Context, sourceTenantID string, op
 	snapshot := sourceRecord.Snapshot
 	snapshotKey := ""
 	snapshotCatalogKey := ""
-	if snapshot.Version > 0 && !coordinatedResume {
+	if snapshot.Version > 0 {
 		catalog, err := s.putShardedSnapshot(ctx, targetTenantID, snapshot)
 		if err != nil {
 			return TenantInfo{}, err
@@ -594,44 +489,29 @@ func (s *TenantStore) CloneTenant(ctx context.Context, sourceTenantID string, op
 		SnapshotKey:        snapshotKey,
 		SnapshotCatalogKey: snapshotCatalogKey,
 		SnapshotVersion:    snapshot.Version,
-		DataMD5:            dataMD5,
-		UpdatedAt:          time.Now().UTC(),
+		DataHash:           dataHash,
+		UpdatedAt:          mutationTime(ctx),
 	}
-	if s.coordinated() && !coordinatedResume {
-		if _, err := s.putCoordinatedManifest(
-			ctx,
-			targetTenantID,
-			manifest,
-			ObjectMeta{Key: s.manifestKey(targetTenantID)},
-			nil,
-			activationContext,
+
+	{
+		// This new target already contains the verified source snapshot.
+		_, targetManifestMeta, err := s.readManifest(ctx, targetTenantID, true)
+		if err != nil {
+			return TenantInfo{}, err
+		}
+		if _, err := s.putManifestMeta(
+			ctx, targetTenantID, manifest, targetManifestMeta,
 		); err != nil {
 			return TenantInfo{}, err
 		}
-	} else {
-		if !s.coordinated() {
-			_, targetManifestMeta, err := s.getManifest(ctx, targetTenantID)
-			if err != nil {
-				return TenantInfo{}, err
-			}
-			if _, err := s.putManifestMeta(
-				ctx, targetTenantID, manifest, targetManifestMeta,
-			); err != nil {
-				return TenantInfo{}, err
-			}
-			if err := s.putLocalLifecycleWriteContext(
-				ctx, targetTenantID, sourceRecord, snapshot.Version,
-			); err != nil {
-				return TenantInfo{}, err
-			}
-		}
-	}
-	if s.coordinated() && activationContext != nil {
-		if err := s.mirrorLatestWriteContext(ctx, targetTenantID); err != nil {
+		if err := s.putLocalLifecycleWriteContext(
+			ctx, targetTenantID, sourceRecord, snapshot.Version,
+		); err != nil {
 			return TenantInfo{}, err
 		}
 	}
-	now := time.Now().UTC()
+
+	now := mutationTime(ctx)
 	metadata := TenantMetadata{
 		TenantID:    targetTenantID,
 		Status:      TenantStatusActive,
@@ -665,13 +545,7 @@ func (s *TenantStore) CloneTenant(ctx context.Context, sourceTenantID string, op
 	if err != nil {
 		return TenantInfo{}, err
 	}
-	if s.coordinated() {
-		if err := s.completeCoordinatedTenantCandidate(
-			ctx, targetTenantID, coordinatedCandidate,
-		); err != nil {
-			return TenantInfo{}, err
-		}
-	}
+
 	return info, nil
 }
 
@@ -688,70 +562,6 @@ func (s *TenantStore) EnsureTenantWritable(ctx context.Context, tenantID string)
 	default:
 		return nil
 	}
-}
-
-func (s *TenantStore) setCoordinatedTenantStatus(
-	ctx context.Context,
-	tenantID string,
-	status string,
-) (TenantInfo, error) {
-	if err := ValidateTenantID(tenantID); err != nil {
-		return TenantInfo{}, err
-	}
-	operationCtx, stopLease, err := s.startCoordinatorOperationLease(
-		ctx, tenantID, "status",
-	)
-	if err != nil {
-		return TenantInfo{}, err
-	}
-	defer stopLease()
-	ctx = operationCtx
-	if _, exists, err := s.Coordinator.Head(ctx, tenantID); err != nil {
-		return TenantInfo{}, err
-	} else if !exists {
-		if _, err := s.ensureCoordinatedTenantHead(ctx, tenantID); err != nil {
-			return TenantInfo{}, err
-		}
-	}
-	metadata, configured, _, err := s.getTenantMetadataWithMeta(ctx, tenantID)
-	if err != nil {
-		return TenantInfo{}, err
-	}
-	if !configured {
-		metadata = legacyTenantMetadata(tenantID)
-	}
-	now := time.Now().UTC()
-	metadata.Status = status
-	metadata.UpdatedAt = now
-	switch status {
-	case TenantStatusDisabled:
-		metadata.DisabledAt = now
-		metadata.DeletedAt = time.Time{}
-	case TenantStatusDeleted:
-		metadata.DeletedAt = now
-	case TenantStatusActive:
-		metadata.DisabledAt = time.Time{}
-		metadata.DeletedAt = time.Time{}
-	}
-	head, err := s.Coordinator.TransitionTenant(ctx, tenantID, status, true)
-	if err != nil {
-		return TenantInfo{}, err
-	}
-	data, err := marshalParquetTenantMetadata(ctx, metadata)
-	if err != nil {
-		return TenantInfo{}, err
-	}
-	if err := s.putLegacyLifecycleMirrorObject(
-		ctx, tenantID, s.tenantMetadataKey(tenantID), data, head,
-	); err != nil {
-		return TenantInfo{}, err
-	}
-	s.deleteWriteCache(tenantID)
-	s.deleteCachedTenantMetadata(tenantID)
-	if err := s.addTenantToRegistry(ctx, tenantID); err != nil {
-		return TenantInfo{}, err
-	}
-	return s.tenantInfoFromMetadata(ctx, metadata, true)
 }
 
 func (s *TenantStore) TenantStatus(ctx context.Context, tenantID string) (string, error) {
@@ -810,8 +620,8 @@ func (s *TenantStore) getTenantMetadataWithMeta(ctx context.Context, tenantID st
 	}
 	var metadata TenantMetadata
 	key := s.tenantMetadataKey(tenantID)
-	s.clearCoordinatedWriterObjectKey(key)
-	data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
+
+	data, meta, err := s.Objects.GetWithMeta(ctx, key)
 	if errors.Is(err, ErrNotFound) {
 		return TenantMetadata{}, false, ObjectMeta{Key: key}, nil
 	}
@@ -833,22 +643,6 @@ func (s *TenantStore) getTenantMetadataWithMeta(ctx context.Context, tenantID st
 }
 
 func (s *TenantStore) tenantMetadataStatus(ctx context.Context, tenantID string) (string, error) {
-	if s.coordinated() {
-		if publishState, ok := coordinatorIngestPublishStateFromContext(ctx, tenantID); ok {
-			if !publishState.headExists {
-				return TenantStatusActive, nil
-			}
-			return publishState.head.Status, nil
-		}
-		head, exists, err := s.Coordinator.Head(ctx, tenantID)
-		if err != nil {
-			return "", err
-		}
-		if !exists {
-			return TenantStatusActive, nil
-		}
-		return head.Status, nil
-	}
 	purged, err := s.tenantPurgeTombstoneExistsCached(ctx, tenantID)
 	if err != nil {
 		return "", err
@@ -867,7 +661,7 @@ func (s *TenantStore) tenantMetadataStatus(ctx context.Context, tenantID string)
 }
 
 func (s *TenantStore) getTenantMetadataForStatus(ctx context.Context, tenantID string) (TenantMetadata, bool, ObjectMeta, error) {
-	if metadata, configured, meta, ok := s.getCachedTenantMetadataFresh(tenantID, time.Now().UTC()); ok {
+	if metadata, configured, meta, ok := s.getCachedTenantMetadataFresh(tenantID, mutationTime(ctx)); ok {
 		return metadata, configured, meta, nil
 	}
 	metadata, configured, meta, err := s.getTenantMetadataWithMetaFresh(ctx, tenantID)

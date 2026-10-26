@@ -1,9 +1,9 @@
 package query
 
 import (
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"strings"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
@@ -12,6 +12,9 @@ import (
 const timeSortLayout = "2006-01-02T15:04:05.000000000Z07:00"
 
 func compareResults(left, right Result, specs []SortSpec) int {
+	if len(specs) == 0 && left.Path != nil && right.Path != nil {
+		return strings.Compare(resultIdentity(left), resultIdentity(right))
+	}
 	if len(specs) == 0 {
 		specs = []SortSpec{{Field: "id"}}
 	}
@@ -32,7 +35,7 @@ func compareResults(left, right Result, specs []SortSpec) int {
 
 func resultValue(result Result, field string) any {
 	if result.Entity != nil {
-		return entityValue(*result.Entity, field)
+		return entityValue(result.Entity, field)
 	}
 	if result.Edge != nil {
 		switch field {
@@ -54,11 +57,18 @@ func resultValue(result Result, field string) any {
 		case "end_id":
 			return pathEnd(*result.Path).ID
 		}
+		if len(result.Path.Entities) > 0 {
+			end := pathEnd(*result.Path)
+			return entityValue(&end, field)
+		}
 	}
 	return nil
 }
 
 func resultIdentity(result Result) string {
+	if result.identity != "" {
+		return result.identity
+	}
 	if result.Edge != nil {
 		if result.Direction != "" {
 			return "edge:" + result.Direction + ":" + result.Edge.ID
@@ -99,15 +109,15 @@ func compareAny(left, right any) int {
 	lf, lok := asFloat(left)
 	rf, rok := asFloat(right)
 	if lok && rok {
-		if lf < rf {
+		return cmp.Compare(lf, rf)
+	}
+	if lok != rok {
+		if lok {
 			return -1
 		}
-		if lf > rf {
-			return 1
-		}
-		return 0
+		return 1
 	}
-	return strings.Compare(fmt.Sprint(left), fmt.Sprint(right))
+	return strings.Compare(filterText(left), filterText(right))
 }
 
 func applyProjection(result *Result, fields []string) {
@@ -117,7 +127,7 @@ func applyProjection(result *Result, fields []string) {
 	projected := map[string]any{}
 	entityFields := graph.Fields{}
 	for _, field := range fields {
-		value := entityValue(*result.Entity, field)
+		value := entityValue(result.Entity, field)
 		projected[field] = value
 		name, ok := projectionEntityFieldName(field)
 		if !ok {

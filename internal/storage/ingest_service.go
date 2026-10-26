@@ -8,13 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"reflect"
 	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
-	"golang.org/x/sync/semaphore"
 )
 
 var (
@@ -72,6 +71,13 @@ func (c IngestServiceConfig) validate() error {
 		c.FlushMaxBytes <= 0 || c.FlushWorkers <= 0 || c.FlushTimeout <= 0 || c.RetryInterval <= 0 {
 		return fmt.Errorf("ingest WAL queue and flush limits must be positive")
 	}
+	reserve := c.WAL.ControlReserveBytes
+	if reserve == 0 {
+		reserve = defaultIngestWALControlReserve(c.WAL)
+	}
+	if c.QueueMemoryBytes >= c.WAL.MaxBytes-reserve {
+		return fmt.Errorf("ingest memory queue must be smaller than WAL payload capacity")
+	}
 	return nil
 }
 
@@ -123,7 +129,6 @@ type IngestServiceReadiness struct {
 }
 
 type IngestStore interface {
-	CoordinationBackend() string
 	SetIngestBarrier(func(context.Context, string) error)
 	GetIngestBatch(context.Context, string, string, string, string) (IngestBatchRecord, error)
 	IngestDurableBatchWithHooks(context.Context, string, []IngestBatchEntry, IngestBatchHooks) ([]IngestResult, error)
@@ -150,10 +155,12 @@ type ingestGenerationStore interface {
 	CaptureIngestWALGeneration(context.Context, string) (int64, error)
 }
 
+type ingestAdmissionStore interface {
+	beginIngestAcceptance(context.Context, string) (func(), error)
+}
+
 const (
-	ingestWALGenerationCaptureTimeout  = 25 * time.Millisecond
-	ingestWALGenerationCacheTTL        = time.Second
-	ingestWALGenerationCacheMaxTenants = 4096
+	ingestWALGenerationCaptureTimeout = 25 * time.Millisecond
 )
 
 type walIngestEnvelope struct {
@@ -191,7 +198,6 @@ type walPendingStateEnvelope struct {
 
 type ingestPending struct {
 	envelope         walIngestEnvelope
-	recovery         *ingestRecoveryPayload
 	acceptedLSN      uint64
 	acceptedSequence uint64
 	estimated        time.Time
@@ -202,10 +208,10 @@ type ingestPending struct {
 	finishedAt       time.Time
 	done             chan struct{}
 	completedOnce    sync.Once
-	casConflicts     int
-	retryAttempts    int
-	lastFlushSpan    trace.SpanContext
-	lastFlushPhase   string
+
+	lastFlushSpan  trace.SpanContext
+	lastFlushPhase string
+	retryAttempts  int
 }
 
 type ingestAcceptFlight struct {
@@ -215,42 +221,27 @@ type ingestAcceptFlight struct {
 	retainLSN uint64
 }
 
-type ingestGenerationCacheEntry struct {
-	generation int64
-	expiresAt  time.Time
-}
-
-type ingestGenerationFlight struct {
-	done       chan struct{}
-	generation int64
-	err        error
-}
-
 type IngestService struct {
-	store          IngestStore
-	wal            *IngestWAL
-	config         IngestServiceConfig
-	recoveryMemory *semaphore.Weighted
+	store  IngestStore
+	wal    *IngestWAL
+	config IngestServiceConfig
 
-	mu               sync.RWMutex
-	active           map[string]*ingestPending
-	activeByStatus   map[string]*ingestPending
-	accepting        map[string]*ingestAcceptFlight
-	acceptingStatus  map[string]*ingestAcceptFlight
-	pendingBytes     int64
-	highestLSN       uint64
-	completedSince   int
-	closed           bool
-	lastError        string
-	oldestPending    time.Time
-	failedStatuses   []string
-	tenantLastActive map[string]time.Time
-	walFull          bool
-	walFailed        bool
-	fatalErr         error
-	generationMu     sync.Mutex
-	generations      map[string]ingestGenerationCacheEntry
-	generationLoad   map[string]*ingestGenerationFlight
+	mu                sync.RWMutex
+	active            map[string]*ingestPending
+	activeByStatus    map[string]*ingestPending
+	accepting         map[string]*ingestAcceptFlight
+	acceptingStatus   map[string]*ingestAcceptFlight
+	pendingBytes      int64
+	highestLSN        uint64
+	completedBytes    int64
+	closed            bool
+	lastError         string
+	oldestPending     time.Time
+	failedStatuses    []ingestFailedStatus
+	failedStatusBytes int64
+	walFull           bool
+	walFailed         bool
+	fatalErr          error
 
 	enqueueCh   chan *ingestPending
 	forceCh     chan ingestForceRequest
@@ -263,6 +254,11 @@ type IngestService struct {
 	workers     sync.WaitGroup
 	acceptors   sync.WaitGroup
 	closeOnce   sync.Once
+	closeErr    error
+}
+
+func (s *IngestService) DiskSpace(ctx context.Context) (DiskSpaceStatus, error) {
+	return InspectDiskSpace(ctx, s.config.WAL.Dir, s.config.WAL.DiskSpace)
 }
 
 func OpenIngestService(store IngestStore, config IngestServiceConfig) (*IngestService, error) {
@@ -270,17 +266,7 @@ func OpenIngestService(store IngestStore, config IngestServiceConfig) (*IngestSe
 	if store == nil {
 		return nil, fmt.Errorf("tenant store is required")
 	}
-	if store.CoordinationBackend() == CoordinationPostgres && config.OwnerID == "" {
-		return nil, fmt.Errorf("ingest WAL with PostgreSQL coordination requires a stable owner ID")
-	}
-	if store.CoordinationBackend() == CoordinationPostgres {
-		if _, ok := store.(ingestGenerationStore); !ok {
-			return nil, fmt.Errorf("ingest WAL with PostgreSQL coordination requires tenant generation fencing")
-		}
-	}
-	if store.CoordinationBackend() != CoordinationLocal && store.CoordinationBackend() != CoordinationPostgres {
-		return nil, fmt.Errorf("unsupported ingest WAL coordination backend %q", store.CoordinationBackend())
-	}
+
 	if config.WAL.ControlReserveBytes == 0 {
 		config.WAL.ControlReserveBytes = defaultIngestWALControlReserve(config.WAL)
 	}
@@ -293,45 +279,43 @@ func OpenIngestService(store IngestStore, config IngestServiceConfig) (*IngestSe
 	)
 	config.WAL.Observer = config.Observer
 	config.WAL.Logger = config.Logger
-	var index ingestRecoveryIndex
-	wal, err := openIngestWAL(config.WAL, index.visit)
+	var recovery ingestRecovery
+	wal, err := OpenIngestWAL(config.WAL, recovery.apply)
 	if err != nil {
-		recordIngestRecovery(config, "error", index.records, 0, 0, recoveryStarted, err)
+		recordIngestRecovery(config, "error", 0, 0, 0, recoveryStarted, err)
 		endStorageSpan(recoverySpan, err)
 		return nil, err
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
 	service := &IngestService{
-		store:            store,
-		wal:              wal,
-		config:           config,
-		recoveryMemory:   semaphore.NewWeighted(config.QueueMemoryBytes),
-		active:           map[string]*ingestPending{},
-		activeByStatus:   map[string]*ingestPending{},
-		accepting:        map[string]*ingestAcceptFlight{},
-		acceptingStatus:  map[string]*ingestAcceptFlight{},
-		tenantLastActive: map[string]time.Time{},
-		generations:      map[string]ingestGenerationCacheEntry{},
-		generationLoad:   map[string]*ingestGenerationFlight{},
-		enqueueCh:        make(chan *ingestPending, config.WAL.AppendQueue),
-		forceCh:          make(chan ingestForceRequest),
-		completeCh:       make(chan ingestWorkerCompletion, config.FlushWorkers*2),
-		shutdownCh:       make(chan struct{}),
-		schedulerOK:      make(chan struct{}),
-		readyCh:          make(chan ingestTenantFlush, config.FlushWorkers*2),
-		runCtx:           runCtx,
-		cancel:           cancel,
+		store:           store,
+		wal:             wal,
+		config:          config,
+		active:          map[string]*ingestPending{},
+		activeByStatus:  map[string]*ingestPending{},
+		accepting:       map[string]*ingestAcceptFlight{},
+		acceptingStatus: map[string]*ingestAcceptFlight{},
+
+		enqueueCh:   make(chan *ingestPending, config.WAL.AppendQueue),
+		forceCh:     make(chan ingestForceRequest),
+		completeCh:  make(chan ingestWorkerCompletion, config.FlushWorkers*2),
+		shutdownCh:  make(chan struct{}),
+		schedulerOK: make(chan struct{}),
+		readyCh:     make(chan ingestTenantFlush, config.FlushWorkers*2),
+		runCtx:      runCtx,
+		cancel:      cancel,
 	}
-	recovered, err := service.installRecovered(&index)
+	recovered, err := recovery.finish(service)
+	service.highestLSN = max(service.highestLSN, wal.recoveredLSN)
 	if err != nil {
-		recordIngestRecovery(config, "error", index.records, 0, 0, recoveryStarted, err)
+		recordIngestRecovery(config, "error", recovery.records, 0, 0, recoveryStarted, err)
 		endStorageSpan(recoverySpan, err)
 		cancel()
 		_ = wal.Close()
 		return nil, err
 	}
 	if err := service.prune(context.Background()); err != nil {
-		recordIngestRecovery(config, "error", index.records, len(recovered), 0, recoveryStarted, err)
+		recordIngestRecovery(config, "error", recovery.records, len(recovered), 0, recoveryStarted, err)
 		endStorageSpan(recoverySpan, err)
 		cancel()
 		_ = wal.Close()
@@ -348,9 +332,9 @@ func OpenIngestService(store IngestStore, config IngestServiceConfig) (*IngestSe
 		service.workers.Add(1)
 		go service.runWorker()
 	}
-	recordIngestRecovery(config, "ok", index.records, len(recovered), prepared, recoveryStarted, nil)
+	recordIngestRecovery(config, "ok", recovery.records, len(recovered), prepared, recoveryStarted, nil)
 	recoverySpan.SetAttributes(
-		attribute.Int("graphdb.ingest.recovery.records", index.records),
+		attribute.Int("graphdb.ingest.recovery.records", recovery.records),
 		attribute.Int("graphdb.ingest.recovery.pending", len(recovered)),
 		attribute.Int("graphdb.ingest.recovery.prepared", prepared),
 	)
@@ -364,9 +348,16 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 	defer func() { endStorageSpan(span, err) }()
 	_, prepareSpan := startStorageSpan(ctx, "graphdb.storage.ingest.accept.prepare", tenantTraceAttr(tenantID))
 	request, err = PrepareIngestRequest(tenantID, request)
+	endStorageSpan(prepareSpan, err)
 	if err != nil {
-		endStorageSpan(prepareSpan, err)
 		return IngestAcceptance{}, err
+	}
+	if store, ok := s.store.(ingestAdmissionStore); ok {
+		release, err := store.beginIngestAcceptance(ctx, tenantID)
+		if err != nil {
+			return IngestAcceptance{}, err
+		}
+		defer release()
 	}
 	span.SetAttributes(
 		attribute.String("graphdb.ingest.source", request.Source),
@@ -379,11 +370,8 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 	}
 	requestJSON, err := json.Marshal(digestRequest)
 	if err != nil {
-		endStorageSpan(prepareSpan, err)
 		return IngestAcceptance{}, err
 	}
-	prepareSpan.SetAttributes(attribute.Int("graphdb.ingest.accept.request_json_bytes", len(requestJSON)))
-	endStorageSpan(prepareSpan, nil)
 	digestSum := sha256.Sum256(requestJSON)
 	digest := hex.EncodeToString(digestSum[:])
 	identity := ingestRequestIdentity(tenantID, request)
@@ -408,11 +396,6 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 			}
 			accepted := acceptanceFromPending(pending, s.config.OwnerID, s.config.WAL.Durability)
 			s.mu.Unlock()
-			span.SetAttributes(
-				attribute.String("graphdb.ingest.accept.outcome", "active_duplicate"),
-				attribute.Int64("graphdb.ingest.wal.accepted_lsn", int64(accepted.acceptedLSN)),
-				attribute.String("graphdb.ingest.wal.durability", accepted.Durability),
-			)
 			return accepted, nil
 		}
 		if pending := s.activeByStatus[statusKey]; pending != nil && pending.state != IngestStateFailed {
@@ -429,19 +412,13 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 			}
 			done := flight.done
 			s.mu.Unlock()
-			_, waitSpan := startStorageSpan(ctx, "graphdb.storage.ingest.accept.wait_duplicate",
-				tenantTraceAttr(tenantID),
-			)
 			select {
 			case <-done:
 				if flight.err != nil {
-					endStorageSpan(waitSpan, flight.err)
 					return IngestAcceptance{}, flight.err
 				}
-				endStorageSpan(waitSpan, nil)
 				continue
 			case <-ctx.Done():
-				endStorageSpan(waitSpan, ctx.Err())
 				return IngestAcceptance{}, ctx.Err()
 			}
 		}
@@ -467,17 +444,8 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 			return IngestAcceptance{}, ctxErr
 		}
 		if generationErr != nil {
-			// Admission is owned by the writer-local WAL, not PostgreSQL. If the
-			// coordinator cannot supply a generation promptly, retain the record
-			// as conservatively unbound: generation one may recover it, while a
-			// later lifecycle generation fences it instead of risking stale data.
-			generation = legacyUnboundIngestGeneration
-			if s.config.Logger != nil {
-				s.config.Logger.Info("ingest_wal_generation_capture_deferred", map[string]any{
-					"tenant": tenantID,
-					"error":  generationErr.Error(),
-				})
-			}
+			s.failAcceptFlight(identity, statusKey, flight, generationErr)
+			return IngestAcceptance{}, generationErr
 		}
 		acceptedAt := time.Now().UTC()
 		envelope := walIngestEnvelope{
@@ -497,7 +465,6 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 			return IngestAcceptance{}, marshalErr
 		}
 		recordBytes := int64(len(payload) + ingestWALHeaderBytes + ingestWALChecksumBytes)
-		span.SetAttributes(attribute.Int64("graphdb.ingest.accept.wal_record_bytes", recordBytes))
 		s.mu.Lock()
 		if s.closed {
 			delete(s.accepting, identity)
@@ -533,9 +500,10 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 		s.pendingBytes += recordBytes
 		s.mu.Unlock()
 
+		checkpointGeneration := s.wal.checkpointGeneration.Load()
 		appendResult, appendErr := s.wal.Append(ctx, IngestWALAccepted, payload)
 		if errors.Is(appendErr, ErrIngestWALFull) {
-			if pruneErr := s.prune(ctx); pruneErr == nil {
+			if pruneErr := s.prune(ctx, checkpointGeneration); pruneErr == nil {
 				appendResult, appendErr = s.wal.Append(ctx, IngestWALAccepted, payload)
 			}
 		}
@@ -589,7 +557,6 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 		}
 		s.active[identity] = pending
 		s.activeByStatus[statusKey] = pending
-		s.tenantLastActive[tenantID] = acceptedAt
 		s.highestLSN = max(s.highestLSN, appendResult.LSN)
 		if s.oldestPending.IsZero() || acceptedAt.Before(s.oldestPending) {
 			s.oldestPending = acceptedAt
@@ -599,7 +566,6 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 		accepted := acceptanceFromPending(pending, s.config.OwnerID, s.config.WAL.Durability)
 		s.mu.Unlock()
 		span.SetAttributes(
-			attribute.String("graphdb.ingest.accept.outcome", "new"),
 			attribute.Int64("graphdb.ingest.wal.accepted_lsn", int64(appendResult.LSN)),
 			attribute.String("graphdb.ingest.wal.durability", accepted.Durability),
 			attribute.Int64("graphdb.ingest.wal.record_bytes", recordBytes),
@@ -616,19 +582,12 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 			s.config.Logger.Info("ingest_wal_accepted", fields)
 		}
 
-		_, enqueueSpan := startStorageSpan(ctx, "graphdb.storage.ingest.accept.enqueue",
-			tenantTraceAttr(tenantID),
-			attribute.Int64("graphdb.ingest.wal.accepted_lsn", int64(appendResult.LSN)),
-			attribute.Int("graphdb.ingest.accept.enqueue_queue_length", len(s.enqueueCh)),
-			attribute.Int("graphdb.ingest.accept.enqueue_queue_capacity", cap(s.enqueueCh)),
-		)
+		_, enqueueSpan := startStorageSpan(ctx, "graphdb.storage.ingest.accept.enqueue", tenantTraceAttr(tenantID))
 		select {
 		case s.enqueueCh <- pending:
-			enqueueSpan.SetAttributes(attribute.Bool("graphdb.ingest.accept.enqueued", true))
 			endStorageSpan(enqueueSpan, nil)
 			return accepted, nil
 		case <-s.runCtx.Done():
-			enqueueSpan.SetAttributes(attribute.Bool("graphdb.ingest.accept.enqueued", false))
 			endStorageSpan(enqueueSpan, nil)
 			return accepted, nil
 		}
@@ -636,98 +595,10 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 }
 
 func (s *IngestService) captureIngestWALGeneration(ctx context.Context, tenantID string) (int64, error) {
-	if s.store.CoordinationBackend() != CoordinationPostgres {
-		return 0, nil
+	if store, ok := s.store.(ingestGenerationStore); ok {
+		return store.CaptureIngestWALGeneration(ctx, tenantID)
 	}
-	generationStore, ok := s.store.(ingestGenerationStore)
-	if !ok {
-		return 0, fmt.Errorf("ingest WAL tenant generation fencing is unavailable")
-	}
-	now := time.Now()
-	s.generationMu.Lock()
-	cached, cachedOK := s.generations[tenantID]
-	if cachedOK && now.Before(cached.expiresAt) {
-		s.generationMu.Unlock()
-		return cached.generation, nil
-	}
-	if active := s.generationLoad[tenantID]; active != nil {
-		if cachedOK {
-			s.generationMu.Unlock()
-			return cached.generation, nil
-		}
-		done := active.done
-		s.generationMu.Unlock()
-		select {
-		case <-done:
-			return active.generation, active.err
-		case <-ctx.Done():
-			return 0, ctx.Err()
-		}
-	}
-	flight := &ingestGenerationFlight{done: make(chan struct{})}
-	s.generationLoad[tenantID] = flight
-	s.generationMu.Unlock()
-	if cachedOK {
-		go func() {
-			refreshCtx, cancel := context.WithTimeout(s.runCtx, ingestWALGenerationCaptureTimeout)
-			defer cancel()
-			s.refreshIngestWALGeneration(refreshCtx, generationStore, tenantID, flight)
-		}()
-		return cached.generation, nil
-	}
-	s.refreshIngestWALGeneration(ctx, generationStore, tenantID, flight)
-	return flight.generation, flight.err
-}
-
-func (s *IngestService) refreshIngestWALGeneration(
-	ctx context.Context,
-	store ingestGenerationStore,
-	tenantID string,
-	flight *ingestGenerationFlight,
-) {
-	generation, err := store.CaptureIngestWALGeneration(ctx, tenantID)
-	if err == nil && generation <= 0 {
-		err = fmt.Errorf("invalid ingest WAL tenant generation %d", generation)
-	}
-	s.generationMu.Lock()
-	flight.generation = generation
-	flight.err = err
-	current := s.generationLoad[tenantID] == flight
-	if err == nil && current {
-		if _, exists := s.generations[tenantID]; !exists && len(s.generations) >= ingestWALGenerationCacheMaxTenants {
-			oldestTenant := ""
-			var oldestExpiry time.Time
-			for cachedTenant, cached := range s.generations {
-				if oldestTenant == "" || cached.expiresAt.Before(oldestExpiry) {
-					oldestTenant = cachedTenant
-					oldestExpiry = cached.expiresAt
-				}
-			}
-			delete(s.generations, oldestTenant)
-		}
-		s.generations[tenantID] = ingestGenerationCacheEntry{
-			generation: generation,
-			expiresAt:  time.Now().Add(ingestWALGenerationCacheTTL),
-		}
-	}
-	if current {
-		delete(s.generationLoad, tenantID)
-	}
-	close(flight.done)
-	s.generationMu.Unlock()
-}
-
-func (s *IngestService) invalidateIngestWALGeneration(tenantID string) {
-	if s.store.CoordinationBackend() != CoordinationPostgres {
-		return
-	}
-	s.generationMu.Lock()
-	delete(s.generations, tenantID)
-	// Detach an in-flight refresh so it cannot republish a generation observed
-	// before the lifecycle failure. Existing callers may still use that result;
-	// publish-time fencing keeps their already accepted WAL records safe.
-	delete(s.generationLoad, tenantID)
-	s.generationMu.Unlock()
+	return 0, nil
 }
 
 func (s *IngestService) failAcceptFlight(identity string, statusKey string, flight *ingestAcceptFlight, err error) {
@@ -743,6 +614,9 @@ func (s *IngestService) failAcceptFlight(identity string, statusKey string, flig
 	s.mu.Unlock()
 }
 
+// Wait returns a completed outcome or stops when the caller or service stops.
+// A service error does not revoke durable acceptance; recovery can still finish
+// the batch. Already completed outcomes remain available after shutdown.
 func (s *IngestService) Wait(ctx context.Context, acceptance IngestAcceptance) (result IngestResult, err error) {
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.ingest.wait_committed",
 		attribute.Int64("graphdb.ingest.wait.accepted_lsn", int64(acceptance.acceptedLSN)),
@@ -777,6 +651,19 @@ func (s *IngestService) Wait(ctx context.Context, acceptance IngestAcceptance) (
 		err = ctx.Err()
 		endStorageSpan(waitSpan, err)
 		return IngestResult{}, err
+	case <-s.runCtx.Done():
+		select {
+		case <-acceptance.completion:
+		default:
+			s.mu.Lock()
+			err := s.fatalErr
+			s.mu.Unlock()
+			if err == nil {
+				err = ErrIngestWALClosed
+			}
+			endStorageSpan(waitSpan, err)
+			return IngestResult{}, err
+		}
 	}
 	endStorageSpan(waitSpan, nil)
 	phase = "validate_completion"
@@ -883,55 +770,10 @@ func (s *IngestService) WriterID() string {
 	return s.config.OwnerID
 }
 
-func (s *IngestService) HasRecentTenantActivity(tenantID string, cutoff time.Time) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, pending := range s.active {
-		if pending.envelope.TenantID == tenantID {
-			return true
-		}
-	}
-	lastActive := s.tenantLastActive[tenantID]
-	if lastActive.IsZero() || !lastActive.After(cutoff) {
-		delete(s.tenantLastActive, tenantID)
-		return false
-	}
-	return true
-}
-
-// CommitTailRecoveryReason reports whether a tenant has active WAL work that
-// cannot publish until the currently published commit tail is compacted.
-func (s *IngestService) CommitTailRecoveryReason(tenantID string) (BackpressureReason, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, pending := range s.active {
-		if pending.envelope.TenantID != tenantID || pending.state != IngestStateRetrying {
-			continue
-		}
-		if reason, ok := findBackpressureReason(pending.err, backpressureReasonCommitTailTooLong); ok {
-			return reason, true
-		}
-	}
-	return BackpressureReason{}, false
-}
-
 func (s *IngestService) ObserveMetrics() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.observeQueueLocked()
-}
-
-// WakeTenantAfterRecovery bypasses retry backoff, without waiting for WAL
-// completion. The scheduler remembers wakeups received during an active flush.
-func (s *IngestService) WakeTenantAfterRecovery(ctx context.Context, tenantID string) error {
-	select {
-	case s.forceCh <- ingestForceRequest{tenantID: tenantID, recovered: true}:
-		return nil
-	case <-s.schedulerOK:
-		return ErrIngestWALClosed
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 }
 
 func (s *IngestService) FlushTenant(ctx context.Context, tenantID string) (err error) {
@@ -1051,7 +893,6 @@ func (s *IngestService) Close(ctx context.Context) error {
 			"pending": pending,
 		})
 	}
-	var closeErr error
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
@@ -1064,26 +905,26 @@ func (s *IngestService) Close(ctx context.Context) error {
 		select {
 		case <-accepted:
 		case <-ctx.Done():
-			closeErr = ctx.Err()
+			s.closeErr = ctx.Err()
 			s.cancel()
 		}
 		close(s.shutdownCh)
 		select {
 		case <-s.schedulerOK:
 		case <-ctx.Done():
-			closeErr = ctx.Err()
+			s.closeErr = ctx.Err()
 			s.cancel()
 			<-s.schedulerOK
 		}
 		s.workers.Wait()
 		s.cancel()
-		if closeErr == nil {
+		if s.closeErr == nil {
 			if err := s.prune(context.Background()); err != nil {
-				closeErr = err
+				s.closeErr = err
 			}
 		}
 		if err := s.wal.Close(); err != nil {
-			closeErr = errors.Join(closeErr, err)
+			s.closeErr = errors.Join(s.closeErr, err)
 		}
 	})
 	if s.config.Logger != nil {
@@ -1091,80 +932,14 @@ func (s *IngestService) Close(ctx context.Context) error {
 			"pending_at_start": pending,
 			"duration_ms":      float64(time.Since(started).Microseconds()) / 1000,
 		}
-		if closeErr != nil {
-			fields["error"] = closeErr.Error()
+		if s.closeErr != nil {
+			fields["error"] = s.closeErr.Error()
 			s.config.Logger.Error("ingest_wal_shutdown_completed", fields)
 		} else {
 			s.config.Logger.Info("ingest_wal_shutdown_completed", fields)
 		}
 	}
-	return closeErr
-}
-
-func (s *IngestService) recover(records []IngestWALRecord) ([]*ingestPending, error) {
-	var index ingestRecoveryIndex
-	for _, record := range records {
-		if err := index.visit(record); err != nil {
-			return nil, err
-		}
-	}
-	return s.installRecovered(&index)
-}
-
-func (s *IngestService) installRecovered(index *ingestRecoveryIndex) ([]*ingestPending, error) {
-	if err := index.validate(); err != nil {
-		return nil, err
-	}
-	if s.tenantLastActive == nil {
-		s.tenantLastActive = make(map[string]time.Time)
-	}
-	s.highestLSN = index.highestLSN
-	out := make([]*ingestPending, 0, len(index.pending))
-	for _, pending := range index.pending {
-		if pending.envelope.WriterID == "" {
-			pending.envelope.WriterID = s.config.OwnerID
-		} else if pending.envelope.WriterID != s.config.OwnerID {
-			return nil, fmt.Errorf(
-				"ingest WAL owner mismatch: volume belongs to %q, configured owner is %q",
-				pending.envelope.WriterID,
-				s.config.OwnerID,
-			)
-		}
-		identity := ingestRequestIdentity(pending.envelope.TenantID, pending.envelope.Request)
-		statusKey := ingestStatusKey(
-			pending.envelope.TenantID,
-			pending.envelope.Request.Source,
-			pending.envelope.Request.CollectorID,
-			pending.envelope.Request.BatchID,
-		)
-		if existing := s.active[identity]; existing != nil && existing.envelope.RecordID != pending.envelope.RecordID {
-			return nil, fmt.Errorf("%w: duplicate active ingest identity in WAL", ErrIngestWALCorrupt)
-		}
-		if existing := s.activeByStatus[statusKey]; existing != nil && existing.envelope.RecordID != pending.envelope.RecordID {
-			return nil, fmt.Errorf(
-				"%w: source %q collector %q batch %q has multiple active WAL identities",
-				ErrIngestWALCorrupt,
-				pending.envelope.Request.Source,
-				pending.envelope.Request.CollectorID,
-				pending.envelope.Request.BatchID,
-			)
-		}
-		s.active[identity] = pending
-		s.activeByStatus[statusKey] = pending
-		if pending.envelope.AcceptedAt.After(s.tenantLastActive[pending.envelope.TenantID]) {
-			s.tenantLastActive[pending.envelope.TenantID] = pending.envelope.AcceptedAt
-		}
-		s.pendingBytes += pending.bytes
-		if s.oldestPending.IsZero() || pending.envelope.AcceptedAt.Before(s.oldestPending) {
-			s.oldestPending = pending.envelope.AcceptedAt
-		}
-		out = append(out, pending)
-	}
-	s.observeQueueLocked()
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].acceptedLSN < out[j].acceptedLSN
-	})
-	return out, nil
+	return s.closeErr
 }
 
 type ingestTenantFlush struct {
@@ -1221,7 +996,7 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 	queues := map[string]*ingestTenantQueue{}
 	busy := map[string]bool{}
 	forceThrough := map[string]uint64{}
-	recoveryWake := map[string]bool{}
+	forceRetry := map[string]bool{}
 	awaitingAdmission := map[uint64]*ingestPending{}
 	nextAcceptedSequence := uint64(1)
 	deadlines := ingestDeadlineHeap{}
@@ -1257,11 +1032,27 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 			heap.Fix(&deadlines, queue.index)
 		}
 	}
-	// Install the entire lightweight recovery backlog before dispatching. A
-	// worker must not see just a prefix of a persisted flush or CAS cohort while
-	// startup is still feeding the admission channel.
+	admit := func(pending *ingestPending) {
+		if pending.acceptedSequence == 0 {
+			// Recovered records were already sorted by their persisted LSN.
+			enqueue(pending)
+			return
+		}
+		// WAL append responses can resume their callers in a different order.
+		// This process-local sequence excludes prepared and terminal records.
+		awaitingAdmission[pending.acceptedSequence] = pending
+		for awaitingAdmission[nextAcceptedSequence] != nil {
+			next := awaitingAdmission[nextAcceptedSequence]
+			delete(awaitingAdmission, nextAcceptedSequence)
+			nextAcceptedSequence++
+			enqueue(next)
+		}
+	}
+
+	// Install the entire recovered cohort before dispatching an expired queue.
+	// A prepared batch must not be split while its durable plan is replayed.
 	for _, pending := range recovered {
-		enqueue(pending)
+		admit(pending)
 	}
 	recovered = nil
 
@@ -1301,6 +1092,16 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 	}
 
 	for {
+		// Collect already accepted work before dispatching an expired queue.
+		// A bounded drain keeps completion, force and shutdown handling live.
+		for range min(len(s.enqueueCh), max(1, s.config.FlushMaxRequests)) {
+			select {
+			case pending := <-s.enqueueCh:
+				admit(pending)
+			case <-s.runCtx.Done():
+				return
+			}
+		}
 		queue := nextQueue(time.Now())
 		var readyCh chan ingestTenantFlush
 		var flush ingestTenantFlush
@@ -1323,26 +1124,11 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 			delete(queues, queue.tenantID)
 			busy[queue.tenantID] = true
 		case pending := <-s.enqueueCh:
-			if pending.acceptedSequence == 0 {
-				// Recovered records were already sorted by their persisted LSN.
-				enqueue(pending)
-				continue
-			}
-			// WAL append responses can resume their callers in a different order.
-			// This process-local sequence excludes prepared and terminal records.
-			awaitingAdmission[pending.acceptedSequence] = pending
-			for awaitingAdmission[nextAcceptedSequence] != nil {
-				next := awaitingAdmission[nextAcceptedSequence]
-				delete(awaitingAdmission, nextAcceptedSequence)
-				nextAcceptedSequence++
-				enqueue(next)
-			}
+			admit(pending)
 		case force := <-s.forceCh:
-			if force.throughLSN > 0 {
-				forceThrough[force.tenantID] = max(forceThrough[force.tenantID], force.throughLSN)
-			}
-			if force.recovered && busy[force.tenantID] {
-				recoveryWake[force.tenantID] = true
+			forceThrough[force.tenantID] = max(forceThrough[force.tenantID], force.throughLSN)
+			if busy[force.tenantID] && (force.recovered || !s.commitTailBlocked(force.tenantID)) {
+				forceRetry[force.tenantID] = true
 			}
 			if queue := queues[force.tenantID]; queue != nil {
 				if force.recovered {
@@ -1353,13 +1139,10 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 			}
 		case completion := <-s.completeCh:
 			delete(busy, completion.tenantID)
-			woken := recoveryWake[completion.tenantID]
-			delete(recoveryWake, completion.tenantID)
+			forced := forceRetry[completion.tenantID]
+			delete(forceRetry, completion.tenantID)
 			if len(completion.retry) > 0 {
 				retryDeadline := time.Now().Add(s.ingestRetryDelay(completion.retry[0]))
-				if woken {
-					retryDeadline = time.Now()
-				}
 				queue := queues[completion.tenantID]
 				if queue == nil {
 					queue = &ingestTenantQueue{
@@ -1369,18 +1152,21 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 					}
 					queues[completion.tenantID] = queue
 					heap.Push(&deadlines, queue)
-				} else if woken || queue.deadline.Before(retryDeadline) {
+				} else if queue.deadline.Before(retryDeadline) {
 					queue.deadline = retryDeadline
 					heap.Fix(&deadlines, queue.index)
 				}
-				queue.items = append(append([]*ingestPending(nil), completion.retry...), queue.items...)
-				if _, blocked := findBackpressureReason(completion.retry[0].err, backpressureReasonCommitTailTooLong); blocked && !woken {
+				if _, blocked := findBackpressureReason(completion.retry[0].err, backpressureReasonCommitTailTooLong); blocked && !forced {
 					queue.retryNotBefore = retryDeadline
 				}
+				queue.items = append(append([]*ingestPending(nil), completion.retry...), queue.items...)
 				for _, pending := range completion.retry {
 					queue.bytes += pending.bytes
 				}
-				if draining {
+				// A force received during this flush must survive a failed attempt,
+				// but only bypass backoff once so persistent faults cannot spin.
+				if forced {
+					queue.retryNotBefore = time.Time{}
 					queue.deadline = time.Now()
 					heap.Fix(&deadlines, queue.index)
 				}
@@ -1426,31 +1212,19 @@ func (s *IngestService) flushTenant(items []*ingestPending) []*ingestPending {
 			}
 		} else {
 			generation := s.pendingAcceptedGeneration(items[start])
-			for end < len(items) && items[end].envelope.Prepared == nil &&
+			bytes := items[start].bytes
+			for end < len(items) && end-start < s.config.FlushMaxRequests &&
+				bytes+items[end].bytes <= s.config.FlushMaxBytes && items[end].envelope.Prepared == nil &&
 				s.pendingAcceptedGeneration(items[end]) == generation {
+				bytes += items[end].bytes
 				end++
 			}
 		}
-		for start < end {
-			batchEnd := end
-			if items[start].recovery == nil || items[start].envelope.Prepared == nil {
-				batchEnd = s.adaptiveFlushEnd(items, start, end)
-			}
-			batchEnd = s.recoveryFlushEnd(items, start, batchEnd)
-			release, err := s.loadRecoveryPayloads(items[start:batchEnd])
-			if err != nil {
-				if !errors.Is(err, context.Canceled) {
-					s.recordError(err)
-				}
-				return items[start:]
-			}
-			retry := s.flushTenantGroup(items[start:batchEnd])
-			release()
-			if len(retry) > 0 {
-				return append(retry, items[batchEnd:]...)
-			}
-			start = batchEnd
+		retry := s.flushTenantGroup(items[start:end])
+		if len(retry) > 0 {
+			return append(retry, items[end:]...)
 		}
+		start = end
 	}
 	return nil
 }
@@ -1462,59 +1236,8 @@ func (s *IngestService) pendingAcceptedGeneration(pending *ingestPending) int64 
 	if pending.envelope.Prepared != nil && pending.envelope.Prepared.BaseGeneration > 0 {
 		return pending.envelope.Prepared.BaseGeneration
 	}
-	if s.store.CoordinationBackend() == CoordinationPostgres {
-		// WAL records written before generation fencing did not carry the accepted
-		// generation. They are safe only while the coordinator is still on its
-		// initial generation; later generations must prefer lifecycle fencing.
-		return legacyUnboundIngestGeneration
-	}
-	return 0
-}
 
-func (s *IngestService) adaptiveFlushEnd(items []*ingestPending, start int, end int) int {
-	if s.store.CoordinationBackend() != CoordinationPostgres || start >= end {
-		return end
-	}
-	conflicts := items[start].casConflicts
-	if conflicts <= 1 {
-		return end
-	}
-	batchSize := end - start
-	for range min(conflicts-1, 62) {
-		batchSize = max(1, batchSize/2)
-	}
-	return preserveIngestCASCohortBoundary(items, start, start+batchSize, end)
-}
-
-func preserveIngestCASCohortBoundary(items []*ingestPending, start int, split int, end int) int {
-	if split <= start || split >= end || !samePendingIngestCASCohort(items[split-1], items[split]) {
-		return split
-	}
-	left := split - 1
-	for left > start && samePendingIngestCASCohort(items[left-1], items[left]) {
-		left--
-	}
-	if left > start {
-		return left
-	}
-	right := split + 1
-	for right < end && samePendingIngestCASCohort(items[right-1], items[right]) {
-		right++
-	}
-	return right
-}
-
-func samePendingIngestCASCohort(left *ingestPending, right *ingestPending) bool {
-	if left == nil || right == nil {
-		return false
-	}
-	leftRequest := left.envelope.Request
-	rightRequest := right.envelope.Request
-	return leftRequest.ExpectedVersion != nil &&
-		rightRequest.ExpectedVersion != nil &&
-		!ingestRequestAtomic(leftRequest) &&
-		!ingestRequestAtomic(rightRequest) &&
-		*leftRequest.ExpectedVersion == *rightRequest.ExpectedVersion
+	return legacyUnboundIngestGeneration
 }
 
 func (s *IngestService) flushTenantGroup(items []*ingestPending) []*ingestPending {
@@ -1526,6 +1249,7 @@ func (s *IngestService) flushTenantGroup(items []*ingestPending) []*ingestPendin
 	var (
 		stats    IngestBatchStats
 		flushErr error
+		flushID  string
 	)
 	if s.config.Logger != nil {
 		fields := ingestTraceLogFields(items[0].envelope)
@@ -1555,8 +1279,8 @@ func (s *IngestService) flushTenantGroup(items []*ingestPending) []*ingestPendin
 			attribute.Int("graphdb.ingest.flush.cas_merged", stats.CASMerged),
 			attribute.Bool("graphdb.ingest.flush.fallback", stats.Fallback),
 		)
-		if items[0].envelope.Prepared != nil {
-			span.SetAttributes(attribute.String("graphdb.ingest.flush.id", items[0].envelope.Prepared.FlushID))
+		if flushID != "" {
+			span.SetAttributes(attribute.String("graphdb.ingest.flush.id", flushID))
 		}
 		endStorageSpan(span, flushErr)
 		if s.config.Observer != nil {
@@ -1589,8 +1313,8 @@ func (s *IngestService) flushTenantGroup(items []*ingestPending) []*ingestPendin
 			fields["cas_merged"] = stats.CASMerged
 			fields["fallback"] = stats.Fallback
 			fields["duration_ms"] = float64(duration.Microseconds()) / 1000
-			if items[0].envelope.Prepared != nil {
-				fields["flush_id"] = items[0].envelope.Prepared.FlushID
+			if flushID != "" {
+				fields["flush_id"] = flushID
 			}
 			if flushErr != nil {
 				fields["error"] = flushErr.Error()
@@ -1611,11 +1335,11 @@ func (s *IngestService) flushTenantGroup(items []*ingestPending) []*ingestPendin
 		}
 	}
 	var preparedHook func(context.Context, []*IngestPreparedRequest) error
-	if s.store.CoordinationBackend() != CoordinationPostgres {
-		preparedHook = func(ctx context.Context, plans []*IngestPreparedRequest) error {
-			return s.appendPreparedBatchState(ctx, items, plans)
-		}
+
+	preparedHook = func(ctx context.Context, plans []*IngestPreparedRequest) error {
+		return s.appendPreparedBatchState(ctx, items, plans)
 	}
+
 	flushCtx, cancel := context.WithTimeout(flushCtx, s.config.FlushTimeout)
 	results, err := s.store.IngestDurableBatchWithHooks(
 		flushCtx,
@@ -1634,11 +1358,40 @@ func (s *IngestService) flushTenantGroup(items []*ingestPending) []*ingestPendin
 		},
 	)
 	cancel()
+	if prepared := items[0].envelope.Prepared; prepared != nil {
+		flushID = prepared.FlushID
+	}
 	if err != nil {
 		flushErr = err
+		// A coalesced group can exceed publication or WAL frame limits even
+		// though every request was admitted. Split only before a durable plan
+		// exists: a prepared cohort must retain its original atomic publication.
+		var pressure *BackpressureError
+		split := errors.Is(err, ErrIngestWALRecordTooLarge) || errors.Is(err, ErrIngestWALRecordExceedsSegment)
+		if errors.As(err, &pressure) {
+			for _, reason := range pressure.Reasons {
+				if reason.Code == "commit_tail_too_long" {
+					split = true
+				}
+			}
+		}
+		if split && len(items) > 1 {
+			for _, item := range items {
+				if item.envelope.Prepared != nil {
+					split = false
+					break
+				}
+			}
+			if split {
+				middle := len(items) / 2
+				if retry := s.flushTenantGroup(items[:middle]); len(retry) > 0 {
+					return append(retry, items[middle:]...)
+				}
+				return s.flushTenantGroup(items[middle:])
+			}
+		}
 		if terminalIngestFlushError(err) {
 			if errors.Is(err, ErrTenantDisabled) || errors.Is(err, ErrTenantDeleted) {
-				s.invalidateIngestWALGeneration(tenantID)
 			}
 			failureCtx, failureCancel := context.WithTimeout(s.runCtx, s.config.FlushTimeout)
 			defer failureCancel()
@@ -1774,6 +1527,7 @@ func (s *IngestService) appendTerminalBatch(items []*ingestPending, results []In
 }
 
 func (s *IngestService) appendWALBatchWithPrune(records []ingestWALBatchRecord) []ingestWALAppendResponse {
+	checkpointGeneration := s.wal.checkpointGeneration.Load()
 	responses := s.wal.appendBatch(s.runCtx, records)
 	retryIndexes := make([]int, 0)
 	for index, response := range responses {
@@ -1782,7 +1536,7 @@ func (s *IngestService) appendWALBatchWithPrune(records []ingestWALBatchRecord) 
 		}
 	}
 	if len(retryIndexes) > 0 {
-		if err := s.prune(s.runCtx); err == nil {
+		if err := s.prune(s.runCtx, checkpointGeneration); err == nil {
 			retryRecords := make([]ingestWALBatchRecord, len(retryIndexes))
 			for index, recordIndex := range retryIndexes {
 				retryRecords[index] = records[recordIndex]
@@ -1816,10 +1570,27 @@ func (s *IngestService) appendPreparedBatchState(
 		return fmt.Errorf("prepared ingest plan count mismatch")
 	}
 	envelopes := make([]walPreparedEnvelope, 0, len(items))
+	planBytes := make(map[string]int64, len(items))
 	for index, pending := range items {
 		if plans[index] == nil {
 			continue
 		}
+		s.mu.Lock()
+		previous := pending.envelope.Prepared
+		s.mu.Unlock()
+		if previous != nil {
+			// Recovery reconstructs this same durable plan. Retrying a failed
+			// publication or metadata write must not consume WAL space again.
+			if !reflect.DeepEqual(previous, plans[index]) {
+				return fmt.Errorf("%w: durable prepared ingest plan changed", ErrIngestRepairRequired)
+			}
+			continue
+		}
+		encoded, err := json.Marshal(plans[index])
+		if err != nil {
+			return err
+		}
+		planBytes[pending.envelope.RecordID] = int64(len(encoded))
 		envelopes = append(envelopes, walPreparedEnvelope{
 			RecordID: pending.envelope.RecordID,
 			Prepared: plans[index],
@@ -1832,9 +1603,10 @@ func (s *IngestService) appendPreparedBatchState(
 	if err != nil {
 		return err
 	}
+	checkpointGeneration := s.wal.checkpointGeneration.Load()
 	appendResult, err := s.wal.Append(ctx, IngestWALPrepared, payload)
 	if errors.Is(err, ErrIngestWALFull) {
-		if pruneErr := s.prune(ctx); pruneErr == nil {
+		if pruneErr := s.prune(ctx, checkpointGeneration); pruneErr == nil {
 			appendResult, err = s.wal.Append(ctx, IngestWALPrepared, payload)
 		}
 	}
@@ -1843,10 +1615,6 @@ func (s *IngestService) appendPreparedBatchState(
 	}
 	s.mu.Lock()
 	s.highestLSN = max(s.highestLSN, appendResult.LSN)
-	preparedRef := ingestWALRecordRef{
-		kind: IngestWALPrepared, lsn: appendResult.LSN, segment: appendResult.Segment,
-		offset: appendResult.Offset, bytes: int64(ingestWALHeaderBytes + len(payload) + ingestWALChecksumBytes),
-	}
 	for index, pending := range items {
 		if plans[index] == nil {
 			continue
@@ -1861,12 +1629,11 @@ func (s *IngestService) appendPreparedBatchState(
 			s.mu.Unlock()
 			return fmt.Errorf("prepared ingest request is no longer active")
 		}
+		current.bytes += planBytes[current.envelope.RecordID]
+		s.pendingBytes += planBytes[current.envelope.RecordID]
 		current.envelope.State = IngestStatePrepared
 		current.envelope.Prepared = plans[index]
 		current.envelope.Result = &plans[index].Result
-		if current.recovery != nil {
-			current.recovery.prepared = &preparedRef
-		}
 		current.envelope.Error = ""
 		current.state = IngestStatePrepared
 		current.err = nil
@@ -1892,9 +1659,6 @@ func (s *IngestService) setPendingRetry(pending *ingestPending, err error) {
 	pending.state = IngestStateRetrying
 	pending.err = err
 	pending.retryAttempts++
-	if errors.Is(err, ErrConflict) || errors.Is(err, ErrWriteConflict) {
-		pending.casConflicts++
-	}
 	s.mu.Unlock()
 	if _, blocked := findBackpressureReason(err, backpressureReasonCommitTailTooLong); blocked {
 		if notifier, ok := s.store.(interface{ RequestMaintenance(string, string) }); ok {
@@ -1904,14 +1668,6 @@ func (s *IngestService) setPendingRetry(pending *ingestPending, err error) {
 }
 
 func (s *IngestService) ingestRetryDelay(pending *ingestPending) time.Duration {
-	if s.store.CoordinationBackend() == CoordinationPostgres &&
-		(errors.Is(pending.err, ErrConflict) || errors.Is(pending.err, ErrWriteConflict)) {
-		return coordinatorRetryBackoff(max(0, pending.casConflicts-1))
-	}
-	if s.store.CoordinationBackend() == CoordinationPostgres &&
-		errors.Is(pending.err, ErrTaskLeaseHeld) {
-		return max(25*time.Millisecond, coordinatorRetryBackoff(max(0, pending.retryAttempts+1)))
-	}
 	var pressure *BackpressureError
 	if errors.As(pending.err, &pressure) {
 		if _, blocked := findBackpressureReason(pending.err, backpressureReasonCommitTailTooLong); blocked {
@@ -1934,13 +1690,6 @@ func (s *IngestService) ingestRetryDelay(pending *ingestPending) time.Duration {
 	}
 	jitterPercent := 80 + int((pending.acceptedLSN+uint64(pending.retryAttempts*17))%41)
 	return delay * time.Duration(jitterPercent) / 100
-}
-
-func maxDeadline(a, b time.Time) time.Time {
-	if a.Before(b) {
-		return b
-	}
-	return a
 }
 
 func (s *IngestService) completePendingBatch(items []*ingestPending, results []IngestResult) {
@@ -1987,14 +1736,7 @@ func (s *IngestService) completePendingStateLocked(pending *ingestPending, resul
 	)
 	if s.activeByStatus[statusKey] == pending {
 		if state == IngestStateFailed {
-			s.failedStatuses = append(s.failedStatuses, statusKey)
-			if len(s.failedStatuses) > 1024 {
-				oldest := s.failedStatuses[0]
-				s.failedStatuses = s.failedStatuses[1:]
-				if cached := s.activeByStatus[oldest]; cached != nil && cached.state == IngestStateFailed {
-					delete(s.activeByStatus, oldest)
-				}
-			}
+			s.cacheFailedStatusLocked(statusKey, pending)
 		} else {
 			delete(s.activeByStatus, statusKey)
 			if s.config.Observer != nil {
@@ -2002,10 +1744,22 @@ func (s *IngestService) completePendingStateLocked(pending *ingestPending, resul
 			}
 		}
 	}
+	// Keep identity and FullSync immutable for callers and the scheduler.
+	// Wait keeps the result; the request body already has a durable record.
+	pending.envelope.Request.Items = nil
+	pending.envelope.Request.Preconditions = nil
+	pending.envelope.Request.IdempotencyKey = ""
+	pending.envelope.Request.Cursor = ""
+	pending.envelope.Request.StaleAction = ""
+	pending.envelope.Request.StaleKind = ""
+	pending.envelope.Request.FailureMode = ""
+	pending.envelope.Request.ExpectedVersion = nil
+	pending.envelope.Prepared = nil
+	pending.envelope.Result = nil
 	if pending.envelope.AcceptedAt.Equal(s.oldestPending) {
 		s.oldestPending = time.Time{}
 	}
-	s.completedSince++
+	s.completedBytes += pending.bytes
 	pending.completedOnce.Do(func() { close(pending.done) })
 }
 
@@ -2017,9 +1771,9 @@ func (s *IngestService) finishPendingCompletionsLocked() bool {
 			}
 		}
 	}
-	shouldPrune := s.walFull || s.completedSince >= 128
+	shouldPrune := s.walFull || s.completedBytes >= max(s.pendingBytes, s.config.WAL.SegmentBytes)
 	if shouldPrune {
-		s.completedSince = 0
+		s.completedBytes = 0
 	}
 	s.observeQueueLocked()
 	return shouldPrune
@@ -2055,20 +1809,11 @@ func failedIngestResult(request IngestRequest, failure error) IngestResult {
 	return result
 }
 
-func (s *IngestService) prune(ctx context.Context) error {
-	s.mu.Lock()
-	before := s.highestLSN + 1
-	// A durable append can still be returning to Accept and not yet be in active.
-	for _, flight := range s.accepting {
-		before = min(before, flight.retainLSN)
+func (s *IngestService) prune(ctx context.Context, generation ...uint64) error {
+	err := s.wal.prune(ctx, 0, true, generation...)
+	if err != nil {
+		s.recordError(err)
 	}
-	for _, pending := range s.active {
-		if pending.acceptedLSN < before {
-			before = pending.acceptedLSN
-		}
-	}
-	s.mu.Unlock()
-	err := s.wal.Prune(ctx, before)
 	if err == nil {
 		s.mu.Lock()
 		s.walFull = false
@@ -2203,4 +1948,44 @@ func ingestRecordID(identity string) string {
 
 func ingestStatusKey(tenantID string, source string, collectorID string, batchID string) string {
 	return tenantID + "\x00" + source + "\x00" + collectorID + "\x00" + batchID
+}
+
+// CommitTailRecoveryReason reports whether a tenant has active WAL work that
+// cannot publish until the currently published commit tail is compacted.
+func (s *IngestService) CommitTailRecoveryReason(tenantID string) (BackpressureReason, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, pending := range s.active {
+		if pending.envelope.TenantID != tenantID || pending.state != IngestStateRetrying {
+			continue
+		}
+		if reason, ok := findBackpressureReason(pending.err, backpressureReasonCommitTailTooLong); ok {
+			return reason, true
+		}
+	}
+	return BackpressureReason{}, false
+}
+
+// WakeTenantAfterRecovery bypasses retry backoff, without waiting for WAL
+// completion. The scheduler remembers wakeups received during an active flush.
+func (s *IngestService) WakeTenantAfterRecovery(ctx context.Context, tenantID string) error {
+	select {
+	case s.forceCh <- ingestForceRequest{tenantID: tenantID, recovered: true}:
+		return nil
+	case <-s.schedulerOK:
+		return ErrIngestWALClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *IngestService) commitTailBlocked(tenant string) bool {
+	_, blocked := s.CommitTailRecoveryReason(tenant)
+	return blocked
+}
+func maxDeadline(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return b
+	}
+	return a
 }

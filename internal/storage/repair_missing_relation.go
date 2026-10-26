@@ -133,7 +133,7 @@ func (s *TenantStore) loadManifestGraphDroppingMissingRelationTypeEdges(
 		Graph:    g,
 		Manifest: manifest,
 		Meta:     meta,
-		DataMD5:  manifest.DataMD5,
+		DataHash: manifest.DataHash,
 	}, uniqueDroppedEdges(dropped), nil
 }
 
@@ -222,7 +222,7 @@ func (s *TenantStore) repairMissingRelationTypeEdges(ctx context.Context, tenant
 
 	repairVersion := manifest.Version + 1
 	loaded.Graph.Version = repairVersion
-	dataMD5, logicalBytes, err := loaded.Graph.ContentMD5WithLogicalSize()
+	dataMD5, logicalBytes, err := loaded.Graph.ContentHashWithLogicalSize()
 	if err != nil {
 		return Manifest{}, len(dropped), err
 	}
@@ -251,7 +251,7 @@ func (s *TenantStore) repairMissingRelationTypeEdges(ctx context.Context, tenant
 	manifest.CommitSegments = nil
 	manifest.CommitKeys = nil
 	manifest.UpdatedAt = time.Now().UTC()
-	manifest.DataMD5 = dataMD5
+	manifest.DataHash = dataMD5
 	nextMeta, err := s.putManifestMeta(ctx, tenantID, manifest, meta)
 	if err != nil {
 		s.deleteWriteCache(tenantID)
@@ -262,7 +262,7 @@ func (s *TenantStore) repairMissingRelationTypeEdges(ctx context.Context, tenant
 		Graph:      loaded.Graph,
 		Manifest:   manifest,
 		Meta:       nextMeta,
-		DataMD5:    dataMD5,
+		DataHash:   dataMD5,
 		CacheBytes: writeCacheBytesForGraph(loaded.Graph, logicalBytes),
 	})
 	return manifest, len(dropped), nil

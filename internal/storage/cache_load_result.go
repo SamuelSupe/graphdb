@@ -35,7 +35,7 @@ func (c *ReaderCache) completedLoadEntry(ctx context.Context, tenantID string, m
 		reason = "canceled"
 		return cacheEntry{}, false, err
 	}
-	if c.gens[tenantID] != load.generation {
+	if c.Store.readGeneration(tenantID) != load.generation {
 		reason = "generation_changed"
 	} else if !load.hasResult || load.result.graph == nil {
 		reason = "no_result"

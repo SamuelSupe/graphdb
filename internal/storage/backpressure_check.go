@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
-
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -15,6 +14,12 @@ func (s *TenantStore) CheckWriteBackpressure(ctx context.Context, tenantID strin
 }
 
 func (s *TenantStore) checkWriteBackpressure(ctx context.Context, tenantID string, authoritative bool) (err error) {
+	if IsReplicatedContext(ctx) {
+		return nil
+	}
+	if err := s.checkDiskSpace(ctx, 0, false); err != nil {
+		return err
+	}
 	return s.checkWriteBackpressureWithOptions(ctx, tenantID, authoritative, writeBackpressureCheckOptions{})
 }
 
@@ -24,8 +29,14 @@ type writeBackpressureCheckOptions struct {
 }
 
 func (s *TenantStore) checkAcceptedWALBackpressure(ctx context.Context, tenantID string, authoritative bool) error {
+	if IsReplicatedContext(ctx) {
+		return nil
+	}
+	if err := s.checkDiskSpace(ctx, 0, true); err != nil {
+		return err
+	}
 	return s.checkWriteBackpressureWithOptions(ctx, tenantID, authoritative, writeBackpressureCheckOptions{
-		ignoreCASConflicts: s.coordinated(),
+		ignoreCASConflicts: false,
 		checkMaintenance:   true,
 	})
 }
@@ -103,51 +114,24 @@ func (s *TenantStore) checkWriteBackpressureWithOptions(
 		}
 		return err
 	}
-	var legacyIndexTask IndexTask
-	legacyIndexTaskRunning := false
-	if !indexTaskRunning {
-		legacyIndexTask, legacyIndexTaskRunning, _, err = s.findRunningIndexRebuildTask(ctx, tenantID)
-		if err != nil {
-			if reason, ok := objectStoreUnavailableBackpressureReason(err); ok {
-				return newCheckedBackpressureError(appendBackpressureReasons(reasons, reason), config.RetryAfter, options)
-			}
-			return err
-		}
+	if indexTask.Phase == "cleanup" {
+		indexTaskRunning = false
 	}
-	if indexTaskRunning || legacyIndexTaskRunning {
+	if indexTaskRunning {
 		taskID := indexTask.ID
-		if taskID == "" {
-			taskID = legacyIndexTask.ID
-		}
 		span.SetAttributes(
 			attribute.Bool("graphdb.write_backpressure.index_rebuild_running", true),
 			attribute.String("graphdb.write_backpressure.index_rebuild_task_id", taskID),
 		)
-		reasons = append(reasons, BackpressureReason{
-			Code:    "index_rebuild_running",
-			Current: 1,
-			Message: "index rebuild is running",
-		})
+		if s.localFileStore() == nil || s.ReplicationMode {
+			reasons = append(reasons, BackpressureReason{
+				Code:    "index_rebuild_running",
+				Current: 1,
+				Message: "index rebuild is running",
+			})
+		}
 	} else {
 		span.SetAttributes(attribute.Bool("graphdb.write_backpressure.index_rebuild_running", false))
-	}
-	if task, ok, err := s.findRunningTask(ctx, tenantID, TaskTypeGC); err != nil {
-		if reason, ok := objectStoreUnavailableBackpressureReason(err); ok {
-			return newCheckedBackpressureError(appendBackpressureReasons(reasons, reason), config.RetryAfter, options)
-		}
-		return err
-	} else if ok {
-		span.SetAttributes(
-			attribute.Bool("graphdb.write_backpressure.gc_running", true),
-			attribute.String("graphdb.write_backpressure.gc_task_id", task.ID),
-		)
-		reasons = append(reasons, BackpressureReason{
-			Code:    "gc_running",
-			Current: 1,
-			Message: "gc is running",
-		})
-	} else {
-		span.SetAttributes(attribute.Bool("graphdb.write_backpressure.gc_running", false))
 	}
 	reasons = filterCheckedBackpressureReasons(
 		appendBackpressureReasons(reasons, s.Backpressure.ReasonsWithConfig(tenantID, config)...),
@@ -190,40 +174,14 @@ func (s *TenantStore) currentManifestForWriteAdmission(ctx context.Context, tena
 		endStorageSpan(span, err)
 	}()
 	if loaded, ok := s.getWriteCache(tenantID); ok {
-		if !s.coordinated() {
-			if _, _, leaseOK := s.getCachedWriterLease(
-				tenantID, time.Now().UTC(),
-			); !leaseOK {
-				span.SetAttributes(
-					attribute.Bool("graphdb.write_cache.found", true),
-					attribute.Bool("graphdb.write_cache.hit", false),
-				)
-				return s.currentManifestWithoutWriteCache(ctx, tenantID)
-			}
-		} else {
-			head, exists, headErr := s.Coordinator.Head(ctx, tenantID)
-			if headErr != nil {
-				return Manifest{}, headErr
-			}
-			if !exists {
-				span.SetAttributes(
-					attribute.Bool("graphdb.write_cache.found", true),
-					attribute.Bool("graphdb.write_cache.hit", false),
-				)
-				return s.currentManifestWithoutWriteCache(ctx, tenantID)
-			}
-			if !writeCacheMatchesCoordinatorHead(loaded, head) {
-				manifest, _, err = s.getCoordinatedManifestAtHead(
-					ctx, tenantID, head,
-				)
-				span.SetAttributes(
-					attribute.Bool("graphdb.write_cache.found", true),
-					attribute.Bool("graphdb.write_cache.hit", false),
-					attribute.Int64("graphdb.write_cache.current_manifest_version", manifest.Version),
-				)
-				return manifest, err
-			}
+		if _, _, leaseOK := s.getCachedWriterLease(tenantID); !leaseOK {
+			span.SetAttributes(
+				attribute.Bool("graphdb.write_cache.found", true),
+				attribute.Bool("graphdb.write_cache.hit", false),
+			)
+			return s.currentManifestWithoutWriteCache(ctx, tenantID)
 		}
+
 		span.SetAttributes(
 			attribute.Bool("graphdb.write_cache.found", true),
 			attribute.Bool("graphdb.write_cache.hit", true),
@@ -244,15 +202,6 @@ func (s *TenantStore) currentManifestWithoutWriteCache(
 ) (Manifest, error) {
 	manifest, _, err := s.getManifest(ctx, tenantID)
 	return manifest, err
-}
-
-func writeCacheMatchesCoordinatorHead(
-	loaded loadedGraph,
-	head CoordinationHead,
-) bool {
-	return loaded.Graph != nil &&
-		loaded.Graph.Version == head.GraphVersion &&
-		manifestMetaMatchesCoordinatorHead(loaded.Manifest, loaded.Meta, head)
 }
 
 func objectStoreUnavailableBackpressureReason(err error) (BackpressureReason, bool) {
@@ -278,7 +227,8 @@ func (s *TenantStore) objectStoreBackpressureError(err error) error {
 }
 
 func (s *TenantStore) checkQuotaAfterApply(ctx context.Context, tenantID string, previous *graph.Graph, next *graph.Graph) error {
-	if s.Backpressure == nil || next == nil {
+	_, replicated := ctx.Value(replicatedBackpressureKey{}).(BackpressureConfig)
+	if (s.Backpressure == nil && !replicated) || next == nil {
 		return nil
 	}
 	config, err := s.effectiveBackpressureConfig(ctx, tenantID)
@@ -286,18 +236,18 @@ func (s *TenantStore) checkQuotaAfterApply(ctx context.Context, tenantID string,
 		return err
 	}
 	reasons := make([]BackpressureReason, 0, 2)
-	if config.MaxEntitiesPerTenant > 0 && len(next.Entities) > config.MaxEntitiesPerTenant {
+	if config.MaxEntitiesPerTenant > 0 && next.Entities.Len() > config.MaxEntitiesPerTenant {
 		reasons = append(reasons, BackpressureReason{
 			Code:      "tenant_entity_quota_exceeded",
-			Current:   float64(len(next.Entities)),
+			Current:   float64(next.Entities.Len()),
 			Threshold: float64(config.MaxEntitiesPerTenant),
 			Message:   "tenant entity quota exceeded",
 		})
 	}
-	if config.MaxEdgesPerTenant > 0 && len(next.Edges) > config.MaxEdgesPerTenant {
+	if config.MaxEdgesPerTenant > 0 && next.Edges.Len() > config.MaxEdgesPerTenant {
 		reasons = append(reasons, BackpressureReason{
 			Code:      "tenant_edge_quota_exceeded",
-			Current:   float64(len(next.Edges)),
+			Current:   float64(next.Edges.Len()),
 			Threshold: float64(config.MaxEdgesPerTenant),
 			Message:   "tenant edge quota exceeded",
 		})
@@ -312,8 +262,8 @@ func quotaDecreased(previous *graph.Graph, next *graph.Graph, config Backpressur
 	if previous == nil || next == nil {
 		return false
 	}
-	entityOK := config.MaxEntitiesPerTenant <= 0 || len(next.Entities) <= config.MaxEntitiesPerTenant || len(next.Entities) < len(previous.Entities)
-	edgeOK := config.MaxEdgesPerTenant <= 0 || len(next.Edges) <= config.MaxEdgesPerTenant || len(next.Edges) < len(previous.Edges)
+	entityOK := config.MaxEntitiesPerTenant <= 0 || next.Entities.Len() <= config.MaxEntitiesPerTenant || next.Entities.Len() < previous.Entities.Len()
+	edgeOK := config.MaxEdgesPerTenant <= 0 || next.Edges.Len() <= config.MaxEdgesPerTenant || next.Edges.Len() < previous.Edges.Len()
 	return entityOK && edgeOK
 }
 
@@ -366,14 +316,7 @@ func (s *TenantStore) findRunningTask(ctx context.Context, tenantID string, task
 		active, ok := s.taskActive[taskActiveKey(tenantID, taskType)]
 		s.taskMu.Unlock()
 		if ok {
-			return active, true, nil
-		}
-		if s.coordinated() {
-			active, ok := s.findCoordinatorQueuedTask(ctx, Task{
-				TenantID: tenantID,
-				Type:     taskType,
-			})
-			return active, ok, nil
+			return active, !taskTerminal(active.Status), nil
 		}
 	}
 	return Task{}, false, nil

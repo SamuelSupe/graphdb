@@ -34,17 +34,17 @@ func (g *Graph) FieldIndexCount(kind string, field string, values []any) int {
 		return 0
 	}
 	if len(values) == 1 {
-		key, ok := scalarKey(values[0])
+		key, ok := ScalarIndexKey(values[0])
 		if !ok {
 			return 0
 		}
-		return len(g.fieldIndex[kind][field][key])
+		return g.fieldIndex[kind][field].At(key).Len()
 	}
 	count := 0
 	// Each entity contributes one scalar key per field, so distinct value sets
 	// cannot overlap. De-duplicating the small key list avoids an ID-sized map.
 	for _, key := range distinctScalarKeys(values) {
-		count += len(g.fieldIndex[kind][field][key])
+		count += g.fieldIndex[kind][field].At(key).Len()
 	}
 	return count
 }
@@ -53,7 +53,7 @@ func (g *Graph) MatchFieldIndex(kind string, field string, values []any) []Entit
 	ids := g.MatchFieldIndexIDs(kind, field, values)
 	entities := make([]Entity, 0, len(ids))
 	for _, id := range ids {
-		if entity, ok := g.Entities[id]; ok {
+		if entity, ok := g.Entities.Get(id); ok {
 			entities = append(entities, copyEntity(entity))
 		}
 	}
@@ -64,7 +64,7 @@ func distinctScalarKeys(values []any) []string {
 	seen := make(map[string]struct{}, len(values))
 	keys := make([]string, 0, len(values))
 	for _, value := range values {
-		key, ok := scalarKey(value)
+		key, ok := ScalarIndexKey(value)
 		if !ok {
 			continue
 		}
@@ -79,7 +79,7 @@ func distinctScalarKeys(values []any) []string {
 
 func (g *Graph) KindCount(kind string) int {
 	if kind == "" {
-		return len(g.Entities)
+		return g.Entities.Len()
 	}
 	return g.kindCounts[kind]
 }
@@ -88,26 +88,26 @@ func (g *Graph) matchCandidates(kind string, filters Fields) []Entity {
 	if kind == "" || len(filters) == 0 {
 		return g.allEntities()
 	}
-	var best map[string]struct{}
+	var best *ShardedMap[struct{}]
 	for field, value := range filters {
-		key, ok := scalarKey(value)
+		key, ok := ScalarIndexKey(value)
 		if !ok {
 			continue
 		}
-		ids := g.fieldIndex[kind][field][key]
-		if len(ids) == 0 {
+		ids := g.fieldIndex[kind][field].At(key)
+		if ids.Len() == 0 {
 			return nil
 		}
-		if best == nil || len(ids) < len(best) {
+		if best == nil || ids.Len() < best.Len() {
 			best = ids
 		}
 	}
 	if best == nil {
 		return g.allEntities()
 	}
-	entities := make([]Entity, 0, len(best))
-	for id := range best {
-		if entity, ok := g.Entities[id]; ok {
+	entities := make([]Entity, 0, best.Len())
+	for id := range best.Keys() {
+		if entity, ok := g.Entities.Get(id); ok {
 			entities = append(entities, entity)
 		}
 	}
@@ -115,8 +115,8 @@ func (g *Graph) matchCandidates(kind string, filters Fields) []Entity {
 }
 
 func (g *Graph) allEntities() []Entity {
-	entities := make([]Entity, 0, len(g.Entities))
-	for _, entity := range g.Entities {
+	entities := make([]Entity, 0, g.Entities.Len())
+	for _, entity := range g.Entities.All() {
 		entities = append(entities, entity)
 	}
 	return entities
@@ -137,17 +137,17 @@ func (g *Graph) FilteredNeighbors(entityID, direction string, relationTypes map[
 	}
 	refs := make([]neighborRef, 0)
 	if direction == "out" || direction == "both" {
-		for edgeID := range g.out[entityID] {
+		for edgeID := range g.out.At(entityID) {
 			if charge != nil {
 				if err := charge(); err != nil {
 					return nil, err
 				}
 			}
-			edge := g.Edges[edgeID]
+			edge := g.Edges.At(edgeID)
 			if !neighborRelationAllowed(edge.Type, relationTypes) || !neighborImpactAllowed(g, edge.Type, "out", impact) {
 				continue
 			}
-			neighbor, ok := g.Entities[edge.To]
+			neighbor, ok := g.Entities.Get(edge.To)
 			if !ok {
 				continue
 			}
@@ -158,17 +158,17 @@ func (g *Graph) FilteredNeighbors(entityID, direction string, relationTypes map[
 		}
 	}
 	if direction == "in" || direction == "both" {
-		for edgeID := range g.in[entityID] {
+		for edgeID := range g.in.At(entityID) {
 			if charge != nil {
 				if err := charge(); err != nil {
 					return nil, err
 				}
 			}
-			edge := g.Edges[edgeID]
+			edge := g.Edges.At(edgeID)
 			if !neighborRelationAllowed(edge.Type, relationTypes) || !neighborImpactAllowed(g, edge.Type, "in", impact) {
 				continue
 			}
-			neighbor, ok := g.Entities[edge.From]
+			neighbor, ok := g.Entities.Get(edge.From)
 			if !ok {
 				continue
 			}
@@ -189,8 +189,8 @@ func (g *Graph) FilteredNeighbors(entityID, direction string, relationTypes map[
 	})
 	results := make([]Neighbor, 0, len(refs))
 	for _, ref := range refs {
-		edge := g.Edges[ref.edgeID]
-		entity := g.Entities[ref.entityID]
+		edge := g.Edges.At(ref.edgeID)
+		entity := g.Entities.At(ref.entityID)
 		results = append(results, Neighbor{Entity: copyEntity(entity), Edge: copyEdge(edge), Direction: ref.direction})
 	}
 	return results, nil
@@ -215,8 +215,8 @@ func fieldsMatch(fields Fields, filters Fields) bool {
 // VisitOutEdges visits the adjacency index without materializing neighboring entities.
 // The caller must use an immutable query snapshot, like other graph read methods.
 func (g *Graph) VisitOutEdges(id string, visit func(Edge) (bool, error)) error {
-	for edgeID := range g.out[id] {
-		edge, ok := g.Edges[edgeID]
+	for edgeID := range g.out.At(id) {
+		edge, ok := g.Edges.Get(edgeID)
 		if !ok {
 			continue
 		}

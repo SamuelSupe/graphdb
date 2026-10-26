@@ -1,0 +1,126 @@
+package storage
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync/atomic"
+)
+
+func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID string, checkpoint *gcCheckpointRunner, report *GCReport) error {
+	// Prefix order must match the exclusive object-key cursor used by GC.
+	if err := s.cleanupReverseIndexOrphans(ctx, tenantID, checkpoint); err != nil {
+		return err
+	}
+	if !checkpoint.options.SkipEntityRecordCleanup {
+		deleted, _, err := s.cleanupEntityRecordsLocked(ctx, tenantID, checkpoint)
+		report.DeletedEntityRecords += deleted
+		if err != nil {
+			return err
+		}
+	}
+	prefix := s.parquetVersionRootPrefix(tenantID)
+	objects, next, skip, err := checkpoint.listPage(ctx, s.Objects, prefix)
+	if err != nil || skip {
+		return err
+	}
+	catalog, err := s.GetIndexCatalog(ctx, tenantID)
+	if errors.Is(err, ErrNotFound) {
+		return checkpoint.pauseAfterPage(next)
+	}
+	if err != nil {
+		return err
+	}
+	keep := indexObjectKeys(s, tenantID, catalog)
+	markAdjacency := false
+	for _, spec := range catalog.EdgeShards {
+		markAdjacency = markAdjacency || spec.AdjacencyRoot != nil
+	}
+	for _, o := range objects {
+		markAdjacency = markAdjacency || isAdjacencyObjectKey(o.Key)
+	}
+	if markAdjacency {
+		adjacency, err := s.cachedRetainedAdjacencyKeys(ctx, tenantID, catalog, checkpoint.options.retainedAdjacency)
+		if err != nil {
+			return err
+		}
+		for key := range adjacency {
+			keep[key] = struct{}{}
+		}
+	}
+	for _, object := range objects {
+		if err := checkpoint.visit(object); err != nil {
+			return err
+		}
+		if _, referenced := keep[object.Key]; referenced {
+			continue
+		}
+		version, ok := s.parquetVersionFromKey(tenantID, object.Key)
+		if !ok || version >= catalog.Version || (!strings.HasSuffix(object.Key, ".parquet") && !isAdjacencyObjectKey(object.Key)) {
+			continue
+		}
+		// A pinned orphan cannot be removed in this pass. Retire it before
+		// decoding so active queries do not pay for repeated, unusable GC work.
+		// Delete rechecks the view in case roots change during validation.
+		if !checkpoint.options.view.canDelete(object.Key) {
+			checkpoint.checkpoint.ScannedKeys++
+			checkpoint.checkpoint.LastKey = object.Key
+			checkpoint.checkpoint.DeferredFiles++
+			continue
+		}
+		if isAdjacencyObjectKey(object.Key) {
+			if _, err := checkpoint.deleteKey(ctx, s.Objects, object.Key); err != nil {
+				return err
+			}
+			continue
+		}
+		source, err := openFileReader(ctx, s.Objects, object.Key)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		safe := s.listedParquetReaderSafeToDelete(ctx, tenantID, object.Key, source, version, catalog.Version)
+		closeErr := source.Close()
+		if closeErr != nil {
+			return closeErr
+		}
+		if !safe {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err := checkpoint.deleteKey(ctx, s.Objects, object.Key); err != nil {
+			return err
+		}
+	}
+	return checkpoint.pauseAfterPage(next)
+}
+
+// Only shared by sequential batches in one GC run. Any root publication
+// invalidates the mark set; deletion still checks the freshly acquired GC view.
+type gcAdjacencyCache struct {
+	generation       atomic.Uint64
+	markedGeneration uint64
+	version          int64
+	keys             map[string]struct{}
+}
+
+func (s *TenantStore) cachedRetainedAdjacencyKeys(ctx context.Context, tenant string, catalog IndexCatalog, cache *gcAdjacencyCache) (map[string]struct{}, error) {
+	if cache == nil {
+		return s.retainedAdjacencyKeys(ctx, tenant, catalog)
+	}
+	generation := cache.generation.Load()
+	if cache.keys != nil && cache.version == catalog.Version && cache.markedGeneration == generation {
+		return cache.keys, nil
+	}
+	keys, err := s.retainedAdjacencyKeys(ctx, tenant, catalog)
+	if err == nil && cache.generation.Load() == generation {
+		cache.keys = keys
+		cache.markedGeneration = generation
+		cache.version = catalog.Version
+	}
+	return keys, err
+}

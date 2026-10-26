@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
-	"go.opentelemetry.io/otel/attribute"
 )
 
 type IndexSpec struct {
@@ -39,6 +38,7 @@ type IndexObject struct {
 	ContentHash string `json:"content_hash,omitempty"`
 	SchemaHash  string `json:"schema_hash,omitempty"`
 
+	rangeBounds         *cachedIndexRange
 	inspectKind         string
 	inspectField        string
 	inspectUnique       bool
@@ -52,6 +52,7 @@ type IndexValueStat struct {
 }
 
 type EdgeShard struct {
+	AdjacencyRoot   *AdjacencyRef `json:"adjacency_root,omitempty"`
 	RelationType    string        `json:"relation_type"`
 	ImpactDirection string        `json:"impact_direction,omitempty"`
 	Shard           string        `json:"shard"`
@@ -94,6 +95,7 @@ type SecondaryIndex struct {
 }
 
 type EdgeShardData struct {
+	pageRole           string
 	LayoutVersion      int          `json:"layout_version,omitempty"`
 	TenantID           string       `json:"tenant_id,omitempty"`
 	RelationType       string       `json:"relation_type"`
@@ -108,6 +110,7 @@ type EdgeShardData struct {
 }
 
 type EntityPageData struct {
+	pageRole           string
 	LayoutVersion      int            `json:"layout_version,omitempty"`
 	TenantID           string         `json:"tenant_id,omitempty"`
 	Shard              string         `json:"shard"`
@@ -146,27 +149,65 @@ type IndexCatalog struct {
 }
 
 func (s *TenantStore) RebuildIndexes(ctx context.Context, tenantID string) (IndexCatalog, error) {
-	ctx, span := startStorageSpan(ctx, "graphdb.storage.index_rebuild", tenantTraceAttr(tenantID))
-	catalog, err := s.rebuildIndexes(ctx, tenantID)
-	span.SetAttributes(attribute.Int64("graphdb.index_rebuild.version", catalog.Version))
-	endStorageSpan(span, err)
-	return catalog, err
+	ctx = context.WithValue(ctx, adjacencyBuildKey{}, true)
+	return s.rebuildIndexes(ctx, tenantID)
 }
 
+// Business catch-up can rebuild missing derived indexes, but only an explicit
+// maintenance call opts existing buckets into the adjacency format.
 func (s *TenantStore) rebuildIndexes(ctx context.Context, tenantID string) (IndexCatalog, error) {
 	if err := ValidateTenantID(tenantID); err != nil {
 		return IndexCatalog{}, err
 	}
-	if s.coordinated() {
-		operationCtx, stop, err := s.startCoordinatorOperationLease(
-			ctx, tenantID, TaskTypeIndexRebuild,
-		)
-		if err != nil {
-			return IndexCatalog{}, err
-		}
-		defer stop()
-		ctx = operationCtx
+	if err := s.CheckTaskDiskSpace(ctx, Task{TenantID: tenantID, Type: TaskTypeIndexRebuild}); err != nil {
+		return IndexCatalog{}, err
 	}
+	ctx, releaseView, err := s.ReadViewContext(ctx, tenantID)
+	if err != nil {
+		return IndexCatalog{}, err
+	}
+	defer releaseView()
+	if s.localFileStore() != nil && !s.ReplicationMode && !IsReplicatedContext(ctx) {
+		return s.rebuildLocalIndexes(ctx, tenantID)
+	}
+	return s.rebuildIndexesWithView(ctx, tenantID)
+}
+
+func (s *TenantStore) rebuildLocalIndexes(ctx context.Context, tenantID string) (IndexCatalog, error) {
+	unlock, err := s.lockTenantForeground(ctx, tenantID)
+	if err != nil {
+		return IndexCatalog{}, err
+	}
+	work, runCtx, err := func() (*commitIndexUpdate, context.Context, error) {
+		defer unlock()
+		boundCtx, err := s.acquireAndBindWriterFence(ctx, tenantID)
+		if err != nil {
+			return nil, ctx, err
+		}
+		if err := s.EnsureTenantWritable(boundCtx, tenantID); err != nil {
+			return nil, ctx, err
+		}
+		loaded, err := s.loadForWriteLocked(boundCtx, tenantID)
+		if err != nil {
+			return nil, ctx, err
+		}
+		// Serialize catalog publication with incremental updates, while later
+		// graph commits remain free to publish and queue behind this rebuild.
+		work := &commitIndexUpdate{before: loaded.Graph, after: loaded.Graph, baseVersion: loaded.Manifest.Version, version: loaded.Manifest.Version, rebuild: true, onlineRebuild: true}
+		s.enqueueCommitIndexUpdate(boundCtx, tenantID, work)
+		return work, boundCtx, nil
+	}()
+	if err != nil {
+		return IndexCatalog{}, err
+	}
+	if err := s.runCommitIndexUpdate(runCtx, tenantID, work); err != nil {
+		return IndexCatalog{}, err
+	}
+	return s.GetIndexCatalog(runCtx, tenantID)
+}
+
+// The caller retains a shared or exclusive view until catalog publication.
+func (s *TenantStore) rebuildIndexesWithView(ctx context.Context, tenantID string) (IndexCatalog, error) {
 	if err := s.acquireWriterLease(ctx, tenantID); err != nil {
 		return IndexCatalog{}, err
 	}
@@ -181,14 +222,24 @@ func (s *TenantStore) rebuildIndexes(ctx context.Context, tenantID string) (Inde
 	if err != nil {
 		return IndexCatalog{}, err
 	}
-	g := loaded.Graph
-	manifest := loaded.Manifest
-	_, previousMeta, _ := s.previousIndexCatalog(ctx, tenantID)
+	return s.rebuildIndexesFromGraph(ctx, tenantID, loaded.Graph, loaded.Manifest)
+}
+
+func (s *TenantStore) rebuildIndexesFromGraph(ctx context.Context, tenantID string, g *graph.Graph, manifest Manifest) (IndexCatalog, error) {
+	previous, previousMeta, found := s.previousIndexCatalog(ctx, tenantID)
+	if found && previous.Version > manifest.Version {
+		return previous, nil
+	}
 	definitions, err := s.getIndexDefinitions(ctx, tenantID)
 	if err != nil {
 		return IndexCatalog{}, err
 	}
-	artifacts, err := buildIndexArtifactsWithDefinitions(g, manifest.Version, definitions)
+	ctx, releaseMemory, err := s.admitMaintenance(ctx, maintenanceGraphBytes(g))
+	if err != nil {
+		return IndexCatalog{}, err
+	}
+	defer releaseMemory()
+	artifacts, err := s.buildAndWriteIndexArtifacts(ctx, tenantID, g, manifest.Version, definitions)
 	if err != nil {
 		return IndexCatalog{}, err
 	}
@@ -209,22 +260,14 @@ func (s *TenantStore) rebuildIndexes(ctx context.Context, tenantID string) (Inde
 	if err := s.writeParquetEntityPages(ctx, tenantID, artifacts.EntityPages, manifest.Version); err != nil {
 		return IndexCatalog{}, err
 	}
-	_, reverseMeta, err := s.getReverseIndexCatalogWithMeta(ctx, tenantID)
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		return IndexCatalog{}, err
-	}
-	reverseCatalog, err := s.prepareReverseIndex(ctx, tenantID, g, manifest.Version)
+	reverseCatalog, reverseMeta, err := s.prepareReverseIndex(ctx, tenantID, g, manifest.Version)
 	if err != nil {
 		return IndexCatalog{}, fmt.Errorf("prepare reverse index: %w", err)
 	}
-	_, lockSpan := startStorageSpan(ctx, "graphdb.storage.index_rebuild.lock_wait", tenantTraceAttr(tenantID))
 	unlock, err := s.lockTenantMaintenance(ctx, tenantID)
-	endStorageSpan(lockSpan, err)
 	if err != nil {
 		return IndexCatalog{}, err
 	}
-	ctx, criticalSpan := startStorageSpan(ctx, "graphdb.storage.index_rebuild.publish", tenantTraceAttr(tenantID))
-	defer criticalSpan.End()
 	defer unlock()
 	if err := s.acquireWriterLease(ctx, tenantID); err != nil {
 		return IndexCatalog{}, err
@@ -251,22 +294,17 @@ func (s *TenantStore) rebuildIndexes(ctx context.Context, tenantID string) (Inde
 		return IndexCatalog{}, err
 	}
 	if err := s.putReverseIndexCatalogWithMeta(ctx, tenantID, reverseCatalog, reverseMeta); err != nil {
-		return IndexCatalog{}, fmt.Errorf("publish reverse index: %w", err)
+		return IndexCatalog{}, fmt.Errorf("rebuild reverse index: %w", err)
 	}
-	if acknowledger, ok := s.Coordinator.(CoordinatorDerivedTaskAcknowledger); ok {
-		if err := acknowledger.AcknowledgeDerivedTaskVersion(
-			ctx,
-			tenantID,
-			derivedTaskIndexes,
-			catalog.Version,
-		); err != nil {
-			return IndexCatalog{}, fmt.Errorf("acknowledge derived indexes: %w", err)
-		}
-	}
+	s.scheduleRangeCompaction(tenantID)
+
 	return catalog, nil
 }
 
 func (s *TenantStore) ensureIndexRebuildCurrent(ctx context.Context, tenantID string, loaded Manifest) error {
+	if ordered, _ := ctx.Value(orderedIndexUpdateKey{}).(bool); ordered {
+		return s.ensureIncrementalIndexCurrent(ctx, tenantID, loaded.Version)
+	}
 	if err := s.acquireWriterLease(ctx, tenantID); err != nil {
 		return err
 	}
@@ -372,7 +410,7 @@ func (s *TenantStore) GetIndexCatalogSnapshot(ctx context.Context, tenantID stri
 
 func (s *TenantStore) getIndexCatalogWithMeta(ctx context.Context, tenantID string) (IndexCatalog, ObjectMeta, error) {
 	key := s.indexCatalogKey(tenantID)
-	s.clearCoordinatedWriterObjectKey(key)
+
 	data, meta, err := s.Objects.GetWithMeta(ctx, key)
 	if err != nil {
 		return IndexCatalog{}, meta, err
@@ -414,28 +452,14 @@ func (s *TenantStore) putIndexCatalogWithMetaFast(ctx context.Context, tenantID 
 }
 
 func (s *TenantStore) putIndexCatalogWithMetaMode(ctx context.Context, tenantID string, catalog IndexCatalog, meta ObjectMeta, fast bool) (ObjectMeta, error) {
+	s.protectCatalogObjects(tenantID, catalog)
 	catalog.TenantID = tenantID
 	key := s.indexCatalogKey(tenantID)
-	marshalCtx, marshalSpan := startStorageSpan(ctx, "graphdb.storage.index_catalog.marshal",
-		append([]attribute.KeyValue{
-			tenantTraceAttr(tenantID),
-			attribute.Bool("graphdb.index_catalog.fast", fast),
-		}, indexCatalogTraceAttrs("graphdb.index_catalog", catalog)...)...,
-	)
-	data, err := marshalParquetIndexCatalog(marshalCtx, catalog)
-	marshalSpan.SetAttributes(attribute.Int("graphdb.index_catalog.encoded_bytes", len(data)))
-	endStorageSpan(marshalSpan, err)
+	data, err := marshalParquetIndexCatalog(ctx, catalog)
 	if err != nil {
 		return ObjectMeta{}, err
 	}
-	versionCtx, versionSpan := startStorageSpan(ctx, "graphdb.storage.index_catalog.publish_versions",
-		tenantTraceAttr(tenantID),
-		attribute.Int64("graphdb.index_catalog.version", catalog.Version),
-		attribute.Int("graphdb.index_catalog.encoded_bytes", len(data)),
-		attribute.Bool("graphdb.index_catalog.fast", fast),
-	)
-	contentHash, err := s.putIndexCatalogVersion(versionCtx, tenantID, catalog, data, fast)
-	endStorageSpan(versionSpan, err)
+	contentHash, err := s.putIndexCatalogVersion(ctx, tenantID, catalog, data, fast)
 	if err != nil {
 		return ObjectMeta{}, err
 	}
@@ -443,21 +467,10 @@ func (s *TenantStore) putIndexCatalogWithMetaMode(ctx context.Context, tenantID 
 	if writeMeta.Key != key {
 		writeMeta = ObjectMeta{Key: key}
 	}
-	currentCtx, currentSpan := startStorageSpan(ctx, "graphdb.storage.index_catalog.publish_current",
-		tenantTraceAttr(tenantID),
-		attribute.Int64("graphdb.index_catalog.version", catalog.Version),
-		attribute.Int("graphdb.index_catalog.encoded_bytes", len(data)),
-	)
 	var nextMeta ObjectMeta
-	if s.coordinated() {
-		nextMeta, err = s.putTenantGenerationConditional(currentCtx, tenantID, key, data, PutCondition{
-			IfNoneMatch: !writeMeta.Exists,
-			IfMatch:     writeMeta.ETag,
-		})
-	} else {
-		nextMeta, err = s.putBytesWithMetaResult(currentCtx, key, data, writeMeta)
-	}
-	endStorageSpan(currentSpan, err)
+
+	nextMeta, err = s.putBytesWithMetaResult(ctx, key, data, writeMeta)
+
 	if err != nil {
 		return ObjectMeta{}, err
 	}

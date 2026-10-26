@@ -13,7 +13,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
-	"github.com/apache/arrow-go/v18/parquet/compress"
 	pqfile "github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 )
@@ -68,29 +67,30 @@ func (s *TenantStore) writeParquetEdgeShards(ctx context.Context, tenantID strin
 }
 
 func (s *TenantStore) writeParquetEdgeShardsWithOptions(ctx context.Context, tenantID string, shards []EdgeShardData, checkExisting bool) error {
-	jobs := make([]func(context.Context) error, 0, len(shards))
-	for _, group := range edgeShardDataPackGroups(shards) {
-		group := group
+	return s.writeParquetEdgeShardGroups(ctx, tenantID, edgeShardDataPackGroups(shards), checkExisting)
+}
+
+func (s *TenantStore) writeParquetEdgeShardGroups(ctx context.Context, tenantID string, groups []edgeShardDataPackGroup, checkExisting bool) error {
+	return s.runFileWriteJobs(ctx, len(groups), func(workCtx context.Context, index int) error {
+		group := groups[index]
 		for i := range group.Shards {
 			group.Shards[i].TenantID = tenantID
 		}
-		jobs = append(jobs, func(workCtx context.Context) error {
-			pack := mergeEdgeShardPack(group)
-			pack.TenantID = tenantID
-			key := s.parquetEdgeShardVersionKey(tenantID, pack.Version, pack.RelationType, pack.Shard)
-			if len(group.Shards) > 1 {
-				key = s.parquetEdgeShardPackVersionKey(tenantID, pack.Version, pack.RelationType, group.ID)
-				if checkExisting {
-					if _, ok, err := s.existingParquetEdgeShardPackMeta(workCtx, key, tenantID, group.Shards); err != nil || ok {
-						return err
-					}
+		pack := mergeEdgeShardPack(group)
+		pack.TenantID = tenantID
+		key := s.parquetEdgeShardVersionKey(tenantID, pack.Version, pack.RelationType, pack.Shard)
+		if pack.pageRole != "" {
+			key = s.parquetEdgeShardVersionKey(tenantID, pack.Version, pack.RelationType, group.ID)
+		}
+		if len(group.Shards) > 1 {
+			key = s.parquetEdgeShardPackVersionKey(tenantID, pack.Version, pack.RelationType, group.ID)
+			if checkExisting {
+				if _, ok, err := s.existingParquetEdgeShardPackMeta(workCtx, key, tenantID, group.Shards); err != nil || ok {
+					return err
 				}
 			}
-			return s.putParquetEdgeShardObject(workCtx, key, tenantID, pack, checkExisting)
-		})
-	}
-	return runIndexWriteJobs(ctx, len(jobs), func(workCtx context.Context, index int) error {
-		return jobs[index](workCtx)
+		}
+		return s.putParquetEdgeShardObject(workCtx, key, tenantID, pack, checkExisting)
 	})
 }
 
@@ -177,6 +177,7 @@ func marshalParquetEdgeShard(ctx context.Context, shard EdgeShardData) ([]byte, 
 	schema := parquetEdgeShardArrowSchema()
 	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
 	defer builder.Release()
+	shardUpdatedAt := formatParquetTime(shard.UpdatedAt)
 
 	edges := append([]graph.Edge(nil), shard.Edges...)
 	sort.Slice(edges, func(i, j int) bool { return edges[i].ID < edges[j].ID })
@@ -193,12 +194,14 @@ func marshalParquetEdgeShard(ctx context.Context, shard EdgeShardData) ([]byte, 
 		if err != nil {
 			return nil, err
 		}
+		createdAt := formatParquetTime(edge.CreatedAt)
+		updatedAt := formatParquetTime(edge.UpdatedAt)
 		for _, row := range rows {
 			builder.Field(parquetEdgeColumnTenantID).(*array.StringBuilder).Append(shard.TenantID)
 			builder.Field(parquetEdgeColumnRelationType).(*array.StringBuilder).Append(shard.RelationType)
 			builder.Field(parquetEdgeColumnShard).(*array.StringBuilder).Append(rowShard)
 			builder.Field(parquetEdgeColumnVersion).(*array.Int64Builder).Append(shard.Version)
-			builder.Field(parquetEdgeColumnUpdatedAt).(*array.StringBuilder).Append(formatParquetTime(shard.UpdatedAt))
+			builder.Field(parquetEdgeColumnUpdatedAt).(*array.StringBuilder).Append(shardUpdatedAt)
 			builder.Field(parquetEdgeColumnEdgeID).(*array.StringBuilder).Append(edge.ID)
 			builder.Field(parquetEdgeColumnEdgeType).(*array.StringBuilder).Append(edge.Type)
 			builder.Field(parquetEdgeColumnFrom).(*array.StringBuilder).Append(edge.From)
@@ -206,8 +209,8 @@ func marshalParquetEdgeShard(ctx context.Context, shard EdgeShardData) ([]byte, 
 			builder.Field(parquetEdgeColumnSource).(*array.StringBuilder).Append(edge.Source)
 			builder.Field(parquetEdgeColumnExternalID).(*array.StringBuilder).Append(edge.ExternalID)
 			builder.Field(parquetEdgeColumnEdgeVersion).(*array.Int64Builder).Append(edge.Version)
-			builder.Field(parquetEdgeColumnEdgeCreatedAt).(*array.StringBuilder).Append(formatParquetTime(edge.CreatedAt))
-			builder.Field(parquetEdgeColumnEdgeUpdatedAt).(*array.StringBuilder).Append(formatParquetTime(edge.UpdatedAt))
+			builder.Field(parquetEdgeColumnEdgeCreatedAt).(*array.StringBuilder).Append(createdAt)
+			builder.Field(parquetEdgeColumnEdgeUpdatedAt).(*array.StringBuilder).Append(updatedAt)
 			builder.Field(parquetEdgeColumnConfidence).(*array.Float64Builder).Append(edge.Confidence)
 			builder.Field(parquetEdgeColumnSourceRank).(*array.Int64Builder).Append(int64(edge.SourceRank))
 			builder.Field(parquetEdgeColumnRowKind).(*array.StringBuilder).Append(row.Kind)
@@ -240,7 +243,7 @@ func marshalParquetEdgeShard(ctx context.Context, shard EdgeShardData) ([]byte, 
 	if rowGroupSize < 1 {
 		rowGroupSize = 1
 	}
-	writerProps := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy))
+	writerProps := parquetDataWriterProperties(schema)
 	arrowProps := pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema(), pqarrow.WithAllocator(memory.DefaultAllocator))
 	if err := pqarrow.WriteTable(table, &buf, rowGroupSize, writerProps, arrowProps); err != nil {
 		return nil, err
@@ -249,7 +252,11 @@ func marshalParquetEdgeShard(ctx context.Context, shard EdgeShardData) ([]byte, 
 }
 
 func decodeParquetEdgeShard(ctx context.Context, data []byte, tenantID string, relationType string, shardID string, version int64) (EdgeShardData, error) {
-	file, err := pqfile.NewParquetReader(bytes.NewReader(data))
+	return decodeParquetEdgeShardReader(ctx, bytes.NewReader(data), tenantID, relationType, shardID, version)
+}
+
+func decodeParquetEdgeShardReader(ctx context.Context, source parquet.ReaderAtSeeker, tenantID string, relationType string, shardID string, version int64) (EdgeShardData, error) {
+	file, err := pqfile.NewParquetReader(source)
 	if err != nil {
 		return EdgeShardData{}, err
 	}
@@ -422,8 +429,11 @@ type parquetEdgeShardColumnSet struct {
 }
 
 func edgeShardRows(edge graph.Edge) ([]edgeShardRow, error) {
-	edge = graph.CopyEdge(edge)
-	rows := []edgeShardRow{}
+	rowCount := len(edge.Fields) + len(edge.FieldSources) + len(edge.Sources)
+	if edge.ExistenceSource != nil {
+		rowCount++
+	}
+	rows := make([]edgeShardRow, 0, max(1, rowCount))
 	fieldNames := sortedAnyMapKeys(edge.Fields)
 	for i, field := range fieldNames {
 		value, err := parquetValueFromAny(edge.Fields[field])
@@ -684,7 +694,31 @@ func (l *PersistedIndexLookup) inEdgesFromParquetShard(ctx context.Context, spec
 }
 
 func (s *TenantStore) loadParquetEdgeShardObject(ctx context.Context, tenantID string, version int64, spec EdgeShard) (EdgeShardData, bool, error) {
+	if hasIndexRanges(spec.Objects) {
+		return s.loadEdgeRangePage(ctx, tenantID, version, spec)
+	}
 	key := firstIndexObjectKey(spec.Objects, "shard", s.parquetEdgeShardVersionKey(tenantID, version, spec.RelationType, spec.Shard))
+	if exclusiveFileStore(s.Objects) != nil {
+		releaseDecode, err := acquireParquetDecode(ctx)
+		if err != nil {
+			return EdgeShardData{}, false, err
+		}
+		defer releaseDecode()
+		ctx = context.WithValue(ctx, parquetDecodeAdmissionKey{}, true)
+		reader, err := openFileReader(ctx, s.Objects, key)
+		if errors.Is(err, ErrNotFound) {
+			return EdgeShardData{}, false, nil
+		}
+		if err != nil {
+			return EdgeShardData{}, false, err
+		}
+		defer reader.Close()
+		shard, err := decodeParquetEdgeShardReader(ctx, reader, tenantID, spec.RelationType, spec.Shard, 0)
+		if err == nil {
+			shard.cacheVerified = edgeShardObjectMatchesCatalog(shard, spec, version)
+		}
+		return shard, err == nil, err
+	}
 	if data, _, verified, ok, err := s.cachedIndexObjectWithVerification(ctx, "edge_shard", tenantID, version, key, spec.ContentHash, spec.SchemaHash); err != nil {
 		return EdgeShardData{}, false, err
 	} else if ok {

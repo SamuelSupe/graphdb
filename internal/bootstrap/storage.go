@@ -2,22 +2,47 @@ package bootstrap
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"time"
 
+	"gitlab.jiagouyun.com/guance/graphdb/internal/backupstore"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/config"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
 
 type StorageRuntime struct {
-	Store       *storage.TenantStore
-	Coordinator storage.WriteCoordinator
+	Store *storage.TenantStore
+
+	Files  *storage.FileStore
+	Ingest *storage.IngestService
 }
 
 func NewStorageRuntime(ctx context.Context, cfg config.Config) (*StorageRuntime, error) {
-	objects, err := newObjectStore(cfg)
+	if cfg.Mode != "" && cfg.Mode != "all" {
+		return nil, fmt.Errorf("only GRAPHDB_MODE=all is supported in the local disk edition")
+	}
+	if err := cfg.ValidateObjectStore(); err != nil {
+		return nil, err
+	}
+	if err := cfg.ValidateCoordination(); err != nil {
+		return nil, err
+	}
+	files, err := storage.OpenFileStore(cfg.DataDir)
+	var objects storage.ObjectStore = files
 	if err != nil {
 		return nil, err
+	}
+	if err := files.ConfigureDiskSpace(storage.DiskSpacePolicy{MinFreeBytes: cfg.DiskMinFreeBytes, MinFreePercent: cfg.DiskMinFreePercent}); err != nil {
+		files.Close()
+		return nil, err
+	}
+	if !cfg.Raft.Enabled {
+		if err := files.CheckStandaloneDirectory(); err != nil {
+			files.Close()
+			return nil, err
+		}
 	}
 	pressure := storage.NewWritePressure(cfg.BackpressureConfig())
 	objects = storage.NewDelayedReadObjectStore(objects, cfg.FaultObjectReadDelay)
@@ -34,19 +59,19 @@ func NewStorageRuntime(ctx context.Context, cfg config.Config) (*StorageRuntime,
 	store := storage.NewTenantStoreWithOptions(objects, cfg.Prefix, storage.TenantStoreOptions{
 		InstanceID:                 cfg.InstanceID,
 		ReaderID:                   readerID(cfg),
-		RequireCoordinationMarker:  cfg.CoordinationMode() == storage.CoordinationPostgres,
 		MaxWriteCacheTenants:       cfg.WriteCacheMaxTenants,
-		MaxWriteCacheBytes:         cfg.WriteCacheMaxBytes,
 		SnapshotLoadConcurrency:    cfg.SnapshotLoadConcurrency,
 		SegmentLoadConcurrency:     cfg.CommitSegmentLoadConcurrency,
+		MaxMaintenanceBytes:        cfg.MaintenanceMaxBytes,
+		MaxWriteCacheBytes:         cfg.WriteCacheMaxBytes,
+		WriteIndexRangePages:       cfg.IndexRangePages,
+		WriteIndexAdjacencyPages:   cfg.IndexAdjacencyPages,
 		WriteEntityRecords:         cfg.IndexEntityRecords,
 		UseEntityRecordsForRead:    cfg.IndexEntityRecords,
 		EntityPagePackMaxBytes:     cfg.EntityPagePackMaxBytes,
 		MaterializeCollectorStatus: cfg.IngestCollectorStatusMaterialized,
 		Backpressure:               pressure,
-		CoordinatorRetryLimit:      cfg.WriteCASMaxRetries,
-		CoordinatorPendingTTL:      cfg.CoordinatorPendingReservationTTL,
-		CoordinatorCleanup:         cfg.CoordinatorCleanupConfig(),
+
 		IndexObjectCache: storage.IndexObjectCacheConfig{
 			MaxEntries:              cfg.ReaderIndexCacheEntries,
 			MaxBytes:                cfg.ReaderIndexCacheMaxBytes,
@@ -55,17 +80,46 @@ func NewStorageRuntime(ctx context.Context, cfg config.Config) (*StorageRuntime,
 			EntityPageCacheMaxBytes: cfg.ReaderEntityPageCacheMaxBytes,
 		},
 	})
-	coordinator, err := newCoordinator(ctx, cfg)
-	if err != nil {
+	if err := store.EnsureLocalWriterAllowed(ctx); err != nil {
+		files.Close()
 		return nil, err
 	}
-	return &StorageRuntime{Store: store, Coordinator: coordinator}, nil
+	store.Backups, err = backupstore.New(ctx, cfg.Backup)
+	if err != nil {
+		files.Close()
+		return nil, err
+	}
+	return &StorageRuntime{Store: store, Files: files}, nil
 }
 
-func (r *StorageRuntime) Close() {
-	if r != nil && r.Coordinator != nil {
-		r.Coordinator.Close()
+func (r *StorageRuntime) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return r.Shutdown(ctx)
+}
+
+// Keep directory ownership until every worker has stopped using the data files.
+// A timeout leaves the lock held; callers can retry Shutdown with a new context.
+func (r *StorageRuntime) Shutdown(ctx context.Context) error {
+	if r == nil {
+		return nil
 	}
+	if r.Store != nil {
+		r.Store.StopBackground()
+	}
+	var ingestErr error
+	if r.Ingest != nil {
+		ingestErr = r.Ingest.Close(ctx)
+	}
+	if r.Store != nil {
+		if err := r.Store.ShutdownTasks(ctx); err != nil {
+			return errors.Join(ingestErr, err)
+		}
+	}
+	if r.Files != nil {
+		return errors.Join(ingestErr, r.Files.Close())
+	}
+	return ingestErr
 }
 
 func readerID(cfg config.Config) string {

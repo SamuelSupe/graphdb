@@ -2,20 +2,13 @@ package storage
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"path"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
-
-	"go.opentelemetry.io/otel/attribute"
 )
-
-const defaultGCReaderMaxAge = 5 * time.Minute
-const coordinatorCandidateGracePeriod = time.Hour
 
 type GCOptions struct {
 	KeepSnapshots           int
@@ -28,6 +21,11 @@ type GCOptions struct {
 	MaxDeletes              int
 	DryRun                  bool
 	SkipEntityRecordCleanup bool
+	listings                map[string]gcListing
+	listBefore              time.Time
+	view                    *gcView
+	retainedAdjacency       *gcAdjacencyCache
+	replicated              bool
 }
 
 type GCReport struct {
@@ -61,6 +59,7 @@ type GCCheckpoint struct {
 	LastKey         string   `json:"last_key,omitempty"`
 	ScannedPrefixes []string `json:"scanned_prefixes,omitempty"`
 	ScannedKeys     int      `json:"scanned_keys,omitempty"`
+	DeferredFiles   int      `json:"deferred_files,omitempty"`
 	SkippedByCursor int      `json:"skipped_by_cursor,omitempty"`
 	DeletedKeys     []string `json:"deleted_keys,omitempty"`
 	PlannedKeys     []string `json:"planned_keys,omitempty"`
@@ -73,48 +72,40 @@ type GCCheckpoint struct {
 	Completed       bool     `json:"completed"`
 }
 
-type gcReaderProtection struct {
-	SnapshotVersions []int64
-	VisibleVersions  []int64
-	Watermark        int64
-	Active           int
-	Ignored          int
-}
-
-func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOptions) (report GCReport, err error) {
-	ctx, span := startStorageSpan(ctx, "graphdb.storage.gc", tenantTraceAttr(tenantID))
-	defer func() { endStorageSpan(span, err) }()
+func (s *TenantStore) runGCBatch(ctx context.Context, tenantID string, options GCOptions) (report GCReport, err error) {
+	if !options.listBefore.IsZero() {
+		ctx = context.WithValue(ctx, fileListBeforeKey{}, options.listBefore)
+	}
+	viewStarted := time.Now()
+	releaseViews, viewErr := s.lockGCReadViews(ctx, tenantID)
+	s.recordMaintenance("gc_wait_views", viewStarted)
+	if viewErr != nil {
+		return GCReport{}, viewErr
+	}
+	defer releaseViews()
 	if err := ValidateTenantID(tenantID); err != nil {
 		return GCReport{}, err
 	}
-	if s.coordinated() {
-		operationCtx, stop, err := s.startCoordinatorOperationLease(
-			ctx, tenantID, TaskTypeGC,
-		)
-		if err != nil {
-			return GCReport{}, err
-		}
-		defer stop()
-		ctx = operationCtx
-	}
-	_, lockSpan := startStorageSpan(ctx, "graphdb.storage.gc.lock_wait", tenantTraceAttr(tenantID))
+
+	lockStarted := time.Now()
 	unlock, err := s.lockTenantMaintenance(ctx, tenantID)
-	endStorageSpan(lockSpan, err)
+	s.recordMaintenance("gc_wait_tenant", lockStarted)
 	if err != nil {
 		return GCReport{}, err
 	}
-	ctx, criticalSpan := startStorageSpan(ctx, "graphdb.storage.gc.critical_section", tenantTraceAttr(tenantID))
-	heldAt := time.Now()
-	defer func() {
-		unlock()
-		criticalSpan.SetAttributes(attribute.Int64("graphdb.gc.lock_held_ms", time.Since(heldAt).Milliseconds()))
-		endStorageSpan(criticalSpan, err)
-	}()
+	defer unlock()
+	defer s.recordMaintenance("gc_hold", time.Now())
 	boundCtx, err := s.acquireAndBindWriterFence(ctx, tenantID)
 	if err != nil {
 		return GCReport{}, err
 	}
 	ctx = boundCtx
+	options.view = s.gcView(tenantID)
+	if IsReplicatedContext(ctx) {
+		// HA serializes graph application against active reads. Retained cursors
+		// may expire after maintenance and cannot change replica deletion sets.
+		options.view = nil
+	}
 	if err := s.EnsureTenantWritable(ctx, tenantID); err != nil {
 		return GCReport{}, err
 	}
@@ -125,6 +116,19 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 	if err := s.validateGCSnapshotCursor(tenantID, manifest, options.CheckpointCursor); err != nil {
 		return GCReport{}, err
 	}
+	if files := s.localFileStore(); files != nil {
+		ctx = context.WithValue(ctx, fileBatchKey{}, files)
+		// Deletions share a directory barrier within this bounded batch. Flush
+		// even on cancellation, before releasing tenant and read-view locks.
+		defer func() {
+			started := time.Now()
+			err = errors.Join(err, files.syncPendingDirectories())
+			s.recordMaintenance("gc_sync", started)
+			if err != nil {
+				report.Checkpoint.Completed = false
+			}
+		}()
+	}
 	report = GCReport{TenantID: tenantID, ManifestVersion: manifest.Version}
 	checkpoint := newGCCheckpointRunner(options)
 	finish := func(err error) (GCReport, error) {
@@ -133,54 +137,38 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 		if gcPaused(err) {
 			return report, nil
 		}
+		if err != nil {
+			report.Checkpoint.Completed = false
+		}
 		return report, err
 	}
-	protection, err := s.gcReaderProtection(ctx, tenantID, options.ReaderMaxAge, options.ReaderScanLimit, time.Now().UTC())
+	commitReport, err := s.cleanupCommitsLocked(ctx, tenantID, manifest, checkpoint)
+	report.CommitCleanup = commitReport
+	report.DeletedKeys = append(report.DeletedKeys, commitReport.DeletedKeys...)
 	if err != nil {
 		return finish(err)
 	}
-	report.ReaderWatermarkVersion = protection.Watermark
-	report.ReaderWatermarkReaders = protection.Active
-	report.ReaderWatermarkIgnored = protection.Ignored
-	coordinatorMirrorPending := false
-	var coordinatorRoots CoordinatorReachability
-	if s.coordinated() {
-		coordinatorRoots, err = s.Coordinator.Reachability(ctx, tenantID)
+	var indexErr error
+	if options.CleanupIndexOrphans {
+		report.IndexCleanupAttempt = true
+		before := len(checkpoint.checkpoint.DeletedKeys)
+		err := s.cleanupIndexOrphansLocked(ctx, tenantID, checkpoint, &report)
+		report.DeletedKeys = append(report.DeletedKeys, checkpoint.checkpoint.DeletedKeys[before:]...)
 		if err != nil {
-			return finish(err)
-		}
-		coordinatorMirrorPending = coordinatorRoots.PendingLegacy > 0
-	}
-	if coordinatorMirrorPending {
-		report.CommitCleanupSkippedReason = "PostgreSQL legacy manifest outbox still has reachable manifests"
-	} else if protection.activeReaderBehind(manifest.Version) {
-		report.CommitCleanupSkippedReason = fmt.Sprintf("active reader watermark %d is behind manifest version %d", protection.Watermark, manifest.Version)
-	} else {
-		commitReport, err := s.cleanupCommitsLocked(ctx, tenantID, manifest, checkpoint)
-		report.CommitCleanup = commitReport
-		report.DeletedKeys = append(report.DeletedKeys, commitReport.DeletedKeys...)
-		if err != nil {
-			return finish(err)
-		}
-	}
-	if s.coordinated() {
-		manifests, contexts, keys, err := s.cleanupCoordinatorCandidatesLocked(
-			ctx, tenantID, coordinatorRoots, checkpoint,
-		)
-		report.DeletedCoordinatorManifests = manifests
-		report.DeletedWriteContexts = contexts
-		report.DeletedKeys = append(report.DeletedKeys, keys...)
-		if err != nil {
-			return finish(err)
+			if gcPaused(err) || ctx.Err() != nil {
+				return finish(errors.Join(indexErr, err))
+			}
+			report.IndexCleanupError = err.Error()
+			indexErr = err
 		}
 	}
 	var deleted int
 	var keys []string
 	if options.TaskMaxAge > 0 {
-		cutoff := time.Now().UTC().Add(-options.TaskMaxAge)
+		cutoff := mutationTime(ctx).Add(-options.TaskMaxAge)
 		taskReport := taskCleanupReport{}
 		if err := s.cleanupIndexTasksLocked(ctx, tenantID, cutoff, &taskReport, checkpoint); err != nil {
-			return finish(err)
+			return finish(errors.Join(indexErr, err))
 		}
 		report.DeletedIndexTasks = taskReport.DeletedIndexTasks
 		report.DeletedKeys = append(report.DeletedKeys, taskReport.DeletedKeys...)
@@ -190,21 +178,19 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 		report.DeletedDeadLetters = deleted
 		report.DeletedKeys = append(report.DeletedKeys, keys...)
 		if err != nil {
-			return finish(err)
+			return finish(errors.Join(indexErr, err))
 		}
 	}
-	if coordinatorMirrorPending {
-		report.SnapshotCleanupSkippedReason = "PostgreSQL legacy manifest outbox still has reachable snapshots"
-	} else {
-		deleted, keys, err = s.cleanupSnapshotsLocked(ctx, tenantID, manifest, options.KeepSnapshots, protection, checkpoint)
-		report.DeletedSnapshots = deleted
-		report.DeletedKeys = append(report.DeletedKeys, keys...)
-		if err != nil {
-			return finish(err)
-		}
+
+	deleted, keys, err = s.cleanupSnapshotsLocked(ctx, tenantID, manifest, options.KeepSnapshots, checkpoint)
+	report.DeletedSnapshots = deleted
+	report.DeletedKeys = append(report.DeletedKeys, keys...)
+	if err != nil {
+		return finish(errors.Join(indexErr, err))
 	}
+
 	if options.TaskMaxAge > 0 {
-		cutoff := time.Now().UTC().Add(-options.TaskMaxAge)
+		cutoff := mutationTime(ctx).Add(-options.TaskMaxAge)
 		taskReport := taskCleanupReport{}
 		err := s.cleanupUnifiedTasksLocked(ctx, tenantID, cutoff, &taskReport, checkpoint)
 		report.DeletedTasks = taskReport.DeletedTasks
@@ -212,213 +198,19 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 		report.DeletedImportSources = taskReport.DeletedImportSources
 		report.DeletedKeys = append(report.DeletedKeys, taskReport.DeletedKeys...)
 		if err != nil {
-			return finish(err)
+			return finish(errors.Join(indexErr, err))
 		}
 	}
-	if options.CleanupIndexOrphans {
-		if options.DryRun || options.CheckpointCursor != "" || options.MaxDeletes > 0 {
-			report.IndexCleanupSkippedReason = "checkpoint or dry-run mode skips index orphan cleanup"
-		} else if protection.activeReaderBehind(manifest.Version) {
-			report.IndexCleanupSkippedReason = fmt.Sprintf("active reader watermark %d is behind manifest version %d", protection.Watermark, manifest.Version)
-		} else {
-			report.IndexCleanupAttempt = true
-			if err := s.cleanupIndexOrphansLocked(ctx, tenantID); err != nil {
-				report.IndexCleanupError = err.Error()
-			}
-			if !options.SkipEntityRecordCleanup {
-				deletedRecords, recordKeys, err := s.cleanupEntityRecordsLocked(ctx, tenantID)
-				report.DeletedEntityRecords = deletedRecords
-				report.DeletedKeys = append(report.DeletedKeys, recordKeys...)
-				if err != nil && report.IndexCleanupError == "" {
-					report.IndexCleanupError = err.Error()
-				}
-			}
-		}
-	}
-	return finish(nil)
-}
 
-func (s *TenantStore) cleanupCoordinatorCandidatesLocked(
-	ctx context.Context,
-	tenantID string,
-	roots CoordinatorReachability,
-	checkpoint *gcCheckpointRunner,
-) (int, int, []string, error) {
-	cutoff := time.Now().UTC().Add(-coordinatorCandidateGracePeriod)
-	manifestPrefix := s.coordinatorManifestPrefix(tenantID)
-	contextPrefix := s.coordinatorWriteContextPrefix(tenantID)
-	manifestCount, manifestKeys, err := s.cleanupCoordinatorCandidatePrefix(
-		ctx,
-		manifestPrefix,
-		roots.ManifestKeys,
-		cutoff,
-		checkpoint,
-		roots.Head.Revision,
-		coordinatorManifestRevisionFromKey,
-		coordinatorManifestUpdatedAt,
-	)
-	if err != nil {
-		return manifestCount, 0, manifestKeys, err
-	}
-	contextCount, contextKeys, err := s.cleanupCoordinatorCandidatePrefix(
-		ctx,
-		contextPrefix,
-		roots.WriteContextKeys,
-		cutoff,
-		checkpoint,
-		roots.Head.WriteContextRevision,
-		coordinatorWriteContextRevisionFromKey,
-		coordinatorWriteContextUpdatedAt,
-	)
-	return manifestCount, contextCount, append(manifestKeys, contextKeys...), err
-}
-
-func (s *TenantStore) cleanupCoordinatorCandidatePrefix(
-	ctx context.Context,
-	prefix string,
-	roots map[string]struct{},
-	cutoff time.Time,
-	checkpoint *gcCheckpointRunner,
-	maxResolvedRevision int64,
-	revisionFromKey func(string) (int64, bool),
-	updatedAt func(context.Context, []byte) (time.Time, error),
-) (int, []string, error) {
-	objects, next, skip, err := checkpoint.listPage(ctx, s.Objects, prefix)
-	if err != nil || skip {
-		return 0, nil, err
-	}
-	deleted := 0
-	keys := make([]string, 0)
-	for _, object := range objects {
-		if _, reachable := roots[object.Key]; reachable {
-			continue
-		}
-		revision, ok := revisionFromKey(object.Key)
-		if !ok || revision > maxResolvedRevision {
-			continue
-		}
-		data, err := s.Objects.Get(ctx, object.Key)
-		if errors.Is(err, ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return deleted, keys, err
-		}
-		updated, err := updatedAt(ctx, data)
-		if err != nil || updated.IsZero() || updated.After(cutoff) {
-			continue
-		}
-		removed, err := checkpoint.deleteKey(ctx, s.Objects, object.Key)
-		if err != nil {
-			return deleted, keys, err
-		}
-		if removed {
-			deleted++
-			keys = append(keys, object.Key)
-		}
-	}
-	if err := checkpoint.pauseAfterPage(next); err != nil {
-		return deleted, keys, err
-	}
-	return deleted, keys, nil
-}
-
-func coordinatorManifestRevisionFromKey(key string) (int64, bool) {
-	name := strings.TrimSuffix(path.Base(key), ".parquet")
-	parts := strings.Split(name, "-")
-	if len(parts) != 3 {
-		return 0, false
-	}
-	revision, err := strconv.ParseInt(parts[1], 10, 64)
-	return revision, err == nil && revision > 0
-}
-
-func coordinatorWriteContextRevisionFromKey(key string) (int64, bool) {
-	parts := strings.Split(path.Base(key), "-")
-	if len(parts) != 2 {
-		return 0, false
-	}
-	revision, err := strconv.ParseInt(parts[0], 10, 64)
-	return revision, err == nil && revision > 0
-}
-
-func coordinatorManifestUpdatedAt(ctx context.Context, data []byte) (time.Time, error) {
-	if !isParquetBytes(data) {
-		return time.Time{}, fmt.Errorf("coordinator manifest is not parquet")
-	}
-	manifest, err := decodeParquetManifest(ctx, data)
-	return manifest.UpdatedAt, err
-}
-
-func coordinatorWriteContextUpdatedAt(_ context.Context, data []byte) (time.Time, error) {
-	var snapshot WriteContextSnapshot
-	if err := json.Unmarshal(data, &snapshot); err != nil {
-		return time.Time{}, err
-	}
-	return snapshot.UpdatedAt, nil
+	return finish(indexErr)
 }
 
 func (s *TenantStore) validateGCSnapshotCursor(tenantID string, manifest Manifest, cursor string) error {
 	version, ok := shardedSnapshotVersionFromCursor(s.snapshotPrefix(tenantID), cursor)
-	if !ok || manifest.SnapshotKey == "" || version != manifest.SnapshotVersion {
+	if !ok || manifest.SnapshotKey == "" || version < manifest.SnapshotVersion {
 		return nil
 	}
-	return fmt.Errorf("gc checkpoint cursor references current snapshot version %d", version)
-}
-
-func (p gcReaderProtection) activeReaderBehind(manifestVersion int64) bool {
-	return p.Active > 0 && p.Watermark > 0 && p.Watermark < manifestVersion
-}
-
-func (s *TenantStore) gcReaderProtection(ctx context.Context, tenantID string, maxAge time.Duration, scanLimit int, now time.Time) (gcReaderProtection, error) {
-	if maxAge < 0 {
-		return gcReaderProtection{}, nil
-	}
-	if maxAge == 0 {
-		maxAge = defaultGCReaderMaxAge
-	}
-	if scanLimit <= 0 {
-		scanLimit = readerHeartbeatScanLimit
-	}
-	heartbeats, err := s.ListReaderHeartbeatsWithOptions(ctx, tenantID, ReaderHeartbeatListOptions{
-		MaxAge:        maxAge,
-		Limit:         readerHeartbeatListLimit,
-		ScanLimit:     scanLimit,
-		DeleteExpired: true,
-	})
-	if err != nil {
-		return gcReaderProtection{}, err
-	}
-	out := gcReaderProtection{}
-	seenVisible := map[int64]struct{}{}
-	seenSnapshots := map[int64]struct{}{}
-	for _, heartbeat := range heartbeats {
-		if heartbeat.VisibleVersion <= 0 || heartbeat.LastSeenAt.IsZero() {
-			out.Ignored++
-			continue
-		}
-		if maxAge > 0 && now.Sub(heartbeat.LastSeenAt) > maxAge {
-			out.Ignored++
-			continue
-		}
-		if _, ok := seenVisible[heartbeat.VisibleVersion]; !ok {
-			seenVisible[heartbeat.VisibleVersion] = struct{}{}
-			out.VisibleVersions = append(out.VisibleVersions, heartbeat.VisibleVersion)
-		}
-		if heartbeat.SnapshotVersion > 0 {
-			if _, ok := seenSnapshots[heartbeat.SnapshotVersion]; !ok {
-				seenSnapshots[heartbeat.SnapshotVersion] = struct{}{}
-				out.SnapshotVersions = append(out.SnapshotVersions, heartbeat.SnapshotVersion)
-			}
-		}
-		out.Active++
-		if out.Watermark == 0 || heartbeat.VisibleVersion < out.Watermark {
-			out.Watermark = heartbeat.VisibleVersion
-		}
-	}
-	sort.Slice(out.SnapshotVersions, func(i, j int) bool { return out.SnapshotVersions[i] < out.SnapshotVersions[j] })
-	sort.Slice(out.VisibleVersions, func(i, j int) bool { return out.VisibleVersions[i] < out.VisibleVersions[j] })
-	return out, nil
+	return fmt.Errorf("gc checkpoint cursor references current or future snapshot version %d", version)
 }
 
 func (s *TenantStore) cleanupCommitsLocked(ctx context.Context, tenantID string, manifest Manifest, checkpoint *gcCheckpointRunner) (CleanupReport, error) {
@@ -431,19 +223,27 @@ func (s *TenantStore) cleanupCommitsLocked(ctx context.Context, tenantID string,
 	if cursor != "" && !strings.HasPrefix(cursor, commitPrefix) && cursor > commitPrefix {
 		return report, nil
 	}
-	pageLimit := checkpoint.scanPageLimit()
-	scan, err := s.loadCommitObjectsPage(ctx, tenantID, referenced, cursor, pageLimit)
+	objects, next, _, err := checkpoint.listPage(ctx, s.Objects, commitPrefix)
 	if err != nil {
 		return report, err
 	}
-	report.InvalidKeys = scan.InvalidKeys
-	for _, item := range scan.Items {
-		if s.coordinated() && !item.Commit.CreatedAt.IsZero() &&
-			item.Commit.CreatedAt.After(time.Now().UTC().Add(-coordinatorCandidateGracePeriod)) {
-			report.KeptFuture++
-			report.FutureKeys = append(report.FutureKeys, item.Key)
+	for _, object := range objects {
+		if strings.HasPrefix(object.Key, s.commitSegmentPrefix(tenantID)) {
+			next = ""
+			break
+		}
+		if err := checkpoint.visit(object); err != nil {
+			return report, err
+		}
+		var scan commitObjectScan
+		if err := s.appendCommitObject(ctx, tenantID, object, referenced, 0, &scan); err != nil {
+			return report, err
+		}
+		report.InvalidKeys = append(report.InvalidKeys, scan.InvalidKeys...)
+		if len(scan.Items) == 0 {
 			continue
 		}
+		item := scan.Items[0]
 		if item.Commit.Version > manifest.Version {
 			report.KeptFuture++
 			report.FutureKeys = append(report.FutureKeys, item.Key)
@@ -458,12 +258,8 @@ func (s *TenantStore) cleanupCommitsLocked(ctx context.Context, tenantID string,
 			report.DeletedKeys = append(report.DeletedKeys, item.Key)
 		}
 	}
-	if checkpoint.checkpoint.Paused {
-		return report, errGCPaused
-	}
-	if scan.Truncated && !checkpoint.checkpoint.Paused {
-		checkpoint.pauseAt(scan.NextCursor)
-		return report, errGCPaused
+	if err := checkpoint.pauseAfterPage(next); err != nil {
+		return report, err
 	}
 	if err := s.cleanupCommitSegmentsLocked(ctx, tenantID, manifest, referenced, &report, checkpoint); err != nil {
 		return report, err
@@ -481,6 +277,9 @@ func (s *TenantStore) cleanupCommitSegmentsLocked(ctx context.Context, tenantID 
 		return nil
 	}
 	for _, object := range objects {
+		if err := checkpoint.visit(object); err != nil {
+			return err
+		}
 		if _, ok := referenced[object.Key]; ok {
 			continue
 		}
@@ -507,15 +306,9 @@ func (s *TenantStore) cleanupCommitSegmentsLocked(ctx context.Context, tenantID 
 	return checkpoint.pauseAfterPage(next)
 }
 
-func (s *TenantStore) cleanupSnapshotsLocked(ctx context.Context, tenantID string, manifest Manifest, keepSnapshots int, protection gcReaderProtection, checkpoint *gcCheckpointRunner) (int, []string, error) {
+func (s *TenantStore) cleanupSnapshotsLocked(ctx context.Context, tenantID string, manifest Manifest, keepSnapshots int, checkpoint *gcCheckpointRunner) (int, []string, error) {
 	if keepSnapshots < 1 {
 		keepSnapshots = 1
-	}
-	// A reader can require the closest snapshot at or before its visible
-	// version. Conservatively defer snapshot retention while any reader is
-	// active instead of materializing every snapshot to rediscover that base.
-	if protection.Active > 0 {
-		return 0, nil, nil
 	}
 	type snapshotObject struct {
 		Key     string
@@ -602,7 +395,9 @@ func (s *TenantStore) cleanupSnapshotsLocked(ctx context.Context, tenantID strin
 		checkpoint.pauseAt(resume)
 		return deleted, keys, errGCPaused
 	}
-	return deleted, keys, nil
+	orphanKeys, err := s.cleanupShardedSnapshotOrphansLocked(ctx, tenantID, manifest, checkpoint)
+	keys = append(keys, orphanKeys...)
+	return deleted, keys, err
 }
 
 func (s *TenantStore) deleteShardedSnapshotVersionObjectsLocked(ctx context.Context, tenantID string, version int64, checkpoint *gcCheckpointRunner) ([]string, error) {
@@ -616,6 +411,9 @@ func (s *TenantStore) deleteShardedSnapshotVersionObjectsLocked(ctx context.Cont
 	}
 	keys := make([]string, 0, len(objects))
 	for _, object := range objects {
+		if err := checkpoint.visit(object); err != nil {
+			return keys, err
+		}
 		deleted, err := checkpoint.deleteKey(ctx, s.Objects, object.Key)
 		if err != nil {
 			return keys, err
@@ -652,10 +450,13 @@ func (s *TenantStore) cleanupDeadLettersLocked(ctx context.Context, tenantID str
 	if skip {
 		return 0, nil, nil
 	}
-	cutoff := time.Now().UTC().Add(-maxAge)
+	cutoff := mutationTime(ctx).Add(-maxAge)
 	deleted := 0
 	keys := make([]string, 0)
 	for _, object := range objects {
+		if err := checkpoint.visit(object); err != nil {
+			return deleted, keys, err
+		}
 		if !strings.Contains(object.Key, "/deadletters/") || !strings.HasSuffix(object.Key, ".parquet") {
 			continue
 		}
@@ -696,48 +497,30 @@ func (s *TenantStore) cleanupDeadLettersLocked(ctx context.Context, tenantID str
 	return deleted, keys, nil
 }
 
-func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID string) error {
-	catalog, err := s.GetIndexCatalog(ctx, tenantID)
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		return err
+func (s *TenantStore) cleanupEntityRecordsLocked(ctx context.Context, tenantID string, checkpoint *gcCheckpointRunner) (int, []string, error) {
+	objects, next, skip, err := checkpoint.listPage(ctx, s.Objects, s.entityRecordPrefix(tenantID))
+	if err != nil || skip {
+		return 0, nil, err
 	}
-	if err == nil {
-		if err := s.cleanupObsoleteIndexObjects(ctx, tenantID, IndexCatalog{}, catalog); err != nil {
-			return err
+	var keys []string
+	for _, object := range objects {
+		if err := checkpoint.visit(object); err != nil {
+			return len(keys), keys, err
+		}
+		if _, ok, err := s.entityIDFromRecordKey(tenantID, object.Key); err != nil {
+			return len(keys), keys, err
+		} else if !ok {
+			continue
+		}
+		removed, err := checkpoint.deleteKey(ctx, s.Objects, object.Key)
+		if err != nil {
+			return len(keys), keys, err
+		}
+		if removed {
+			keys = append(keys, object.Key)
 		}
 	}
-	return s.cleanupReverseIndexOrphans(ctx, tenantID)
-}
-
-func (s *TenantStore) cleanupEntityRecordsLocked(ctx context.Context, tenantID string) (int, []string, error) {
-	deleted := 0
-	keys := make([]string, 0)
-	err := scanObjectPrefix(
-		ctx,
-		s.Objects,
-		s.entityRecordPrefix(tenantID),
-		func(objects []ObjectInfo) error {
-			for _, object := range objects {
-				if _, ok, err := s.entityIDFromRecordKey(
-					tenantID, object.Key,
-				); err != nil {
-					return err
-				} else if !ok {
-					continue
-				}
-				if err := s.deleteListedObject(ctx, object); err != nil {
-					return err
-				}
-				deleted++
-				keys = append(keys, object.Key)
-			}
-			return nil
-		},
-	)
-	if err != nil {
-		return deleted, keys, err
-	}
-	return deleted, keys, nil
+	return len(keys), keys, checkpoint.pauseAfterPage(next)
 }
 
 type taskCleanupReport struct {
@@ -757,7 +540,14 @@ func (s *TenantStore) cleanupUnifiedTasksLocked(ctx context.Context, tenantID st
 	if skip {
 		return nil
 	}
+	schedule, err := s.BackupAutomationStatus(ctx, tenantID)
+	if err != nil {
+		return err
+	}
 	for _, object := range objects {
+		if err := checkpoint.visit(object); err != nil {
+			return err
+		}
 		rest := strings.TrimPrefix(object.Key, prefix)
 		if strings.Contains(rest, "/") {
 			continue
@@ -780,16 +570,21 @@ func (s *TenantStore) cleanupUnifiedTasksLocked(ctx context.Context, tenantID st
 		if err != nil {
 			continue
 		}
-		if task.TenantID != tenantID ||
+		if task.ID == schedule.TaskID || task.TenantID != tenantID ||
 			task.ID != taskID ||
 			(taskStillActive(task) &&
-				!s.taskOwnerStopped(ctx, task, time.Now().UTC())) ||
+				(s.ReplicationMode || !s.taskOwnerStopped(task))) ||
 			!taskExpired(
 				task.StartedAt,
 				task.UpdatedAt,
 				task.FinishedAt,
 				cutoff,
 			) {
+			continue
+		}
+		// Local manifests reference the task result as their durable backup.
+		// Task retention must not remove either the record or its lookup metadata.
+		if task.Type == TaskTypeTenantBackup && task.ResultKey != "" && stringTaskParam(task.Params, "destination") != "object" {
 			continue
 		}
 		if checkpoint.options.DryRun {
@@ -871,6 +666,9 @@ func (s *TenantStore) cleanupIndexTasksLocked(ctx context.Context, tenantID stri
 		return nil
 	}
 	for _, object := range objects {
+		if err := checkpoint.visit(object); err != nil {
+			return err
+		}
 		taskID, ok := indexTaskIDFromKey(object.Key)
 		if !ok {
 			continue
@@ -891,7 +689,7 @@ func (s *TenantStore) cleanupIndexTasksLocked(ctx context.Context, tenantID stri
 				ctx,
 				tenantID,
 				task,
-				time.Now().UTC(),
+				mutationTime(ctx),
 			)
 			if err != nil {
 				return err
@@ -937,4 +735,59 @@ func taskExpired(startedAt time.Time, updatedAt time.Time, finishedAt time.Time,
 		at = startedAt
 	}
 	return !at.IsZero() && at.Before(cutoff)
+}
+
+func (s *TenantStore) cleanupShardedSnapshotOrphansLocked(ctx context.Context, tenant string, manifest Manifest, checkpoint *gcCheckpointRunner) ([]string, error) {
+	prefix := s.snapshotPrefix(tenant) + "sharded/"
+	// The older sharded cursor resumes deletion of an entire snapshot version.
+	// An orphan scan also visits retained/current/future versions, so its cursor
+	// must identify this phase and cannot enter that deletion branch on resume.
+	cursorPrefix := s.snapshotPrefix(tenant) + "~sharded-orphans/"
+	optionsCursor, reportCursor := checkpoint.options.CheckpointCursor, checkpoint.checkpoint.Cursor
+	resume := optionsCursor
+	if strings.HasPrefix(resume, cursorPrefix) {
+		resume = prefix + strings.TrimPrefix(resume, cursorPrefix)
+	}
+	checkpoint.options.CheckpointCursor, checkpoint.checkpoint.Cursor = resume, resume
+	defer func() {
+		checkpoint.options.CheckpointCursor, checkpoint.checkpoint.Cursor = optionsCursor, reportCursor
+		if next := checkpoint.checkpoint.NextCursor; checkpoint.checkpoint.Paused && strings.HasPrefix(next, prefix) {
+			checkpoint.checkpoint.NextCursor = cursorPrefix + strings.TrimPrefix(next, prefix)
+		}
+	}()
+	objects, next, skip, err := checkpoint.listPage(ctx, s.Objects, prefix)
+	if err != nil || skip {
+		return nil, err
+	}
+	var keys []string
+	anchors := make(map[int64]bool)
+	for _, object := range objects {
+		if err := checkpoint.visit(object); err != nil {
+			return keys, err
+		}
+		version, ok := shardedSnapshotVersionFromCursor(s.snapshotPrefix(tenant), object.Key)
+		if !ok || version >= manifest.SnapshotVersion {
+			continue
+		}
+		anchored, checked := anchors[version]
+		if !checked {
+			_, err := objectMeta(ctx, s.Objects, s.snapshotKey(tenant, version))
+			if err != nil && !errors.Is(err, ErrNotFound) {
+				return keys, err
+			}
+			anchored = err == nil
+			anchors[version] = anchored
+		}
+		if anchored {
+			continue
+		}
+		removed, err := checkpoint.deleteKey(ctx, s.Objects, object.Key)
+		if err != nil {
+			return keys, err
+		}
+		if removed {
+			keys = append(keys, object.Key)
+		}
+	}
+	return keys, checkpoint.pauseAfterPage(next)
 }

@@ -18,6 +18,8 @@ type entityPageVisitSession struct {
 	objectRefCounts map[string]int
 	objectBytes     map[string]entityScanObjectBytes
 	candidateScans  map[string]parquetEntityCandidateScan
+	resumeID        string
+	skippedRows     int
 }
 
 func newEntityPageVisitSession(lookup *PersistedIndexLookup, kind string, stats *entityPageVisitTraceStats) *entityPageVisitSession {
@@ -55,16 +57,25 @@ func (s *entityPageVisitSession) objectKey(spec EntityPageSpec) string {
 }
 
 func (s *entityPageVisitSession) visitPage(ctx context.Context, spec EntityPageSpec, visit func(EntityPageData) error) (available bool, skipped bool, err error) {
+	if hasIndexRanges(spec.Objects) {
+		page, ok, err := s.store.loadEntityRangePage(ctx, s.tenantID, s.version, spec)
+		if err != nil || !ok {
+			return ok, false, err
+		}
+		return true, false, visit(page)
+	}
 	key := s.objectKey(spec)
 	s.stats.markObject(key)
 	if _, _, hit := s.store.borrowCachedEntityPage(s.tenantID, s.version, key, spec.ContentHash, spec.SchemaHash); hit {
+		readable := false
 		ok, err := s.store.withParquetEntityPageObject(ctx, s.tenantID, s.version, spec, func(page EntityPageData, _ string, validated bool) error {
 			if !validated {
 				return nil
 			}
+			readable = true
 			return visit(page)
 		})
-		return ok, false, err
+		return ok && readable, false, err
 	}
 
 	s.stats.decodedCacheMisses++
@@ -73,8 +84,7 @@ func (s *entityPageVisitSession) visitPage(ctx context.Context, spec EntityPageS
 		return loaded.available, false, err
 	}
 	if loaded.skip {
-		s.stats.pagesSkippedByKind++
-		return true, true, nil
+		return s.skipPage(ctx, spec, key, loaded)
 	}
 	if (err != nil || !entityPageReadable(loaded.page, s.tenantID, s.version, spec)) && loaded.cached {
 		s.store.dropCachedIndexObject("entity_page", s.tenantID, s.version, key, spec.ContentHash, spec.SchemaHash)
@@ -85,8 +95,7 @@ func (s *entityPageVisitSession) visitPage(ctx context.Context, spec EntityPageS
 			return loaded.available, false, err
 		}
 		if loaded.skip {
-			s.stats.pagesSkippedByKind++
-			return true, true, nil
+			return s.skipPage(ctx, spec, key, loaded)
 		}
 	}
 	if err != nil {
@@ -98,7 +107,41 @@ func (s *entityPageVisitSession) visitPage(ctx context.Context, spec EntityPageS
 	return true, false, visit(loaded.page)
 }
 
+func (s *entityPageVisitSession) skipPage(ctx context.Context, spec EntityPageSpec, key string, loaded loadedEntityScanPage) (bool, bool, error) {
+	s.skippedRows = spec.EntityCount
+	if s.resumeID != "" {
+		// Only the first partial range needs exact accounting. Read candidate
+		// columns, never the discarded field payload, using the same bytes/view.
+		var scan parquetEntityCandidateScan
+		var err error
+		if exclusiveFileStore(s.store.Objects) != nil {
+			reader, openErr := openFileReader(ctx, s.store.Objects, key)
+			if openErr != nil {
+				return false, false, openErr
+			}
+			scan, err = scanParquetEntityObjectCandidatesReader(ctx, reader, EntityScanOptions{})
+			reader.Close()
+		} else {
+			scan, err = scanParquetEntityObjectCandidates(ctx, loaded.data, EntityScanOptions{})
+		}
+		if err != nil {
+			return false, false, err
+		}
+		s.skippedRows = 0
+		for id := range filterParquetEntityCandidates(scan, spec.Shard, scanCursor{}) {
+			if id >= s.resumeID {
+				s.skippedRows++
+			}
+		}
+	}
+	s.stats.pagesSkippedByKind++
+	return true, true, nil
+}
+
 func (s *entityPageVisitSession) loadAndDecodePage(ctx context.Context, spec EntityPageSpec, key string) (loaded loadedEntityScanPage, err error) {
+	if exclusiveFileStore(s.store.Objects) != nil {
+		return s.store.loadLocalEntityPage(ctx, s.tenantID, s.version, spec, EntityScanOptions{Kind: s.kind}, scanCursor{})
+	}
 	reusePhysicalObject := s.objectRefCounts[key] > 1
 	if object, ok := s.objectBytes[key]; reusePhysicalObject && ok {
 		loaded.data = object.data

@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -10,7 +11,10 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/query"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	pqfile "github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 )
 
@@ -185,7 +189,7 @@ func TestParquetRebuildSkipsUnchangedObjectWrites(t *testing.T) {
 func TestParquetIngestRecordRoundTripsTransactionalOptionsAndErrorCode(t *testing.T) {
 	ctx := context.Background()
 	expectedVersion := int64(7)
-	now := time.Date(2026, 9, 1, 1, 2, 3, 4, time.UTC)
+	now := time.Date(2026, 9, 1, 1, 2, 3, 4, time.FixedZone("UTC-7", -7*60*60))
 	record := IngestBatchRecord{
 		TenantID: "tenant-a",
 		Request: IngestRequest{
@@ -267,7 +271,7 @@ func TestParquetIngestRecordRoundTripsTransactionalOptionsAndErrorCode(t *testin
 
 func TestParquetSchemasAvoidJSONPayloadColumns(t *testing.T) {
 	ctx := context.Background()
-	now := time.Now().UTC()
+	now := time.Date(2026, 10, 3, 10, 11, 12, 13, time.FixedZone("UTC+8", 8*60*60))
 	lease, err := marshalParquetWriterLease(ctx, WriterLease{
 		TenantID:  "tenant-a",
 		OwnerID:   "writer-a",
@@ -446,6 +450,9 @@ func TestParquetSchemasAvoidJSONPayloadColumns(t *testing.T) {
 		t.Fatalf("marshal saved query: %v", err)
 	}
 	assertNoJSONPayloadColumns(t, ctx, "saved query", savedQuery)
+	if _, err := decodeParquetSavedQuery(ctx, savedQuery); err != nil {
+		t.Fatalf("decode saved query: %v", err)
+	}
 
 	entity := graph.Entity{
 		ID:         "host:app-01",
@@ -476,6 +483,10 @@ func TestParquetSchemasAvoidJSONPayloadColumns(t *testing.T) {
 		t.Fatalf("marshal entity page: %v", err)
 	}
 	assertNoJSONPayloadColumns(t, ctx, "entity page", entityPage)
+	decodedPage, err := decodeParquetEntityPage(ctx, entityPage, "tenant-a", "ab", 4)
+	if err != nil || entityPageContentHash(decodedPage) != entityPageContentHash(EntityPageData{Shard: "ab", Entities: []graph.Entity{entity}}) {
+		t.Fatalf("entity page changed logical hash after timestamp encoding: %v", err)
+	}
 
 	entityRecord, err := marshalParquetEntityRecord(ctx, EntityRecord{
 		TenantID:    "tenant-a",
@@ -526,6 +537,10 @@ func TestParquetSchemasAvoidJSONPayloadColumns(t *testing.T) {
 		t.Fatalf("marshal edge shard: %v", err)
 	}
 	assertNoJSONPayloadColumns(t, ctx, "edge shard", edgeShard)
+	decodedShard, err := decodeParquetEdgeShard(ctx, edgeShard, "tenant-a", "runs_on", "ab", 4)
+	if err != nil || edgeShardContentHash(decodedShard) != edgeShardContentHash(EdgeShardData{RelationType: "runs_on", Shard: "ab", Edges: []graph.Edge{edge}}) {
+		t.Fatalf("edge shard changed logical hash after timestamp encoding: %v", err)
+	}
 
 	snapshotRecordBytes, err := marshalParquetSnapshotRecord(ctx, snapshotRecord{
 		TenantID: "tenant-a",
@@ -630,7 +645,7 @@ func TestParquetSchemasAvoidJSONPayloadColumns(t *testing.T) {
 			},
 			ReadableVersion:   4,
 			ReadAfterCommitID: "commit-1",
-			DataMD5:           "md5",
+			DataHash:          "md5",
 			Suppressed: []graph.FieldConflict{{
 				ResourceType:     "entity",
 				EntityID:         "host:app-01",
@@ -949,13 +964,127 @@ func assertCatalogParquet(t *testing.T, catalog IndexCatalog) {
 		}
 	}
 	for _, page := range catalog.EntityPages {
-		if page.Format != IndexFormatParquet || page.Codec != parquetEntityPageCodec || len(page.Objects) != 1 || page.SchemaHash == "" {
+		if page.Format != IndexFormatParquet || page.Codec != parquetEntitySingleCodec || len(page.Objects) != 1 || page.SchemaHash == "" {
 			t.Fatalf("page spec not parquet-ready: %#v", page)
 		}
 	}
 	for _, shard := range catalog.EdgeShards {
-		if shard.Format != IndexFormatParquet || shard.Codec != parquetEdgeShardCodec || len(shard.Objects) != 1 || shard.Objects[0].Format != IndexFormatParquet {
+		if shard.Format != IndexFormatParquet || shard.Codec != parquetEdgeSingleCodec || len(shard.Objects) != 1 || shard.Objects[0].Format != IndexFormatParquet {
 			t.Fatalf("edge shard should be parquet-ready: %#v", shard)
 		}
+	}
+}
+
+func TestParquetSnapshotRecordRoundTripAcrossRowGroups(t *testing.T) {
+	ctx := context.Background()
+	for _, fieldCount := range []int{0, 9000} {
+		t.Run(fmt.Sprintf("fields-%d", fieldCount), func(t *testing.T) {
+			g := graph.New()
+			if fieldCount > 0 {
+				fields := graph.Fields{"nested": map[string]any{"items": []any{"one", float64(2), true}}}
+				for i := 0; i < fieldCount; i++ {
+					fields[fmt.Sprintf("field-%05d", i)] = float64(i)
+				}
+				if err := g.ApplyCommit(graph.Commit{Version: 7, CreatedAt: time.Unix(1000, 0).UTC(), Mutations: graph.Mutations{
+					UpsertCITypes:       []graph.CIType{{Name: "host"}},
+					UpsertRelationTypes: []graph.RelationType{{Name: "connects", FromKind: "host", ToKind: "host", Directed: true}},
+					UpsertEntities: []graph.Entity{
+						{ID: "host:a", Kind: "host", Fields: fields, Source: "agent"},
+						{ID: "host:b", Kind: "host", Fields: graph.Fields{"name": "target"}},
+					},
+					UpsertEdges: []graph.Edge{{ID: "edge:1", Type: "connects", From: "host:a", To: "host:b", Fields: fields, Source: "agent"}},
+				}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			record := snapshotRecord{TenantID: "tenant-a", Snapshot: g.Snapshot()}
+			want, err := snapshotRecordPayloadJSON(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, normalized := range []bool{false, true} {
+				record.normalized = normalized
+				data, err := marshalParquetSnapshotRecord(ctx, record)
+				if err != nil {
+					t.Fatal(err)
+				}
+				reader, err := pqfile.NewParquetReader(bytes.NewReader(data))
+				if err != nil {
+					t.Fatal(err)
+				}
+				groups := reader.NumRowGroups()
+				reader.Close()
+				if fieldCount > 0 && groups < 3 {
+					t.Fatalf("wide entity and edge must cross row groups: got %d", groups)
+				}
+				decoded, err := decodeParquetSnapshotRecord(ctx, data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := snapshotRecordPayloadJSON(decoded)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(got, want) {
+					t.Fatal("snapshot lost content across row groups")
+				}
+			}
+
+		})
+	}
+}
+
+func TestManifestRejectsPreV2DigestColumn(t *testing.T) {
+	ctx := context.Background()
+	data, err := marshalParquetManifest(ctx, Manifest{TenantID: "tenant-a", Version: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	table, release, err := readParquetTable(ctx, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	defer table.Release()
+	fields := table.Schema().Fields()
+	fields[parquetManifestColumnDataHash].Name = "data_md5"
+	schema := arrow.NewSchema(fields, nil)
+	columns := make([]arrow.Column, table.NumCols())
+	for i := range columns {
+		columns[i] = *arrow.NewColumn(fields[i], table.Column(i).Data())
+	}
+	old := array.NewTable(schema, columns, table.NumRows())
+	defer old.Release()
+	for i := range columns {
+		columns[i].Release()
+	}
+	var buf bytes.Buffer
+	if err := pqarrow.WriteTable(old, &buf, 1024, nil, pqarrow.DefaultWriterProps()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decodeParquetManifest(ctx, buf.Bytes()); err == nil {
+		t.Fatal("pre-2.0 manifest accepted with a different digest contract")
+	}
+}
+
+func TestCorruptCommitOrdinalIsRejectedBeforeMutationAllocation(t *testing.T) {
+	for _, ordinal := range []int{-1, 1000000} {
+		t.Run(fmt.Sprint(ordinal), func(t *testing.T) {
+			schema := parquetCommitArrowSchema()
+			builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+			defer builder.Release()
+			appendParquetCommitRow(builder, "tenant-a", "key", graph.Commit{ID: "bad", TenantID: "tenant-a", Version: 1}, "hash", parquetCommitRow{Kind: commitRowDeleteEntity, ParentOrdinal: ordinal, ID: "host:a"})
+			batch := builder.NewRecordBatch()
+			defer batch.Release()
+			table := array.NewTableFromRecords(schema, []arrow.RecordBatch{batch})
+			defer table.Release()
+			var data bytes.Buffer
+			if err := pqarrow.WriteTable(table, &data, 1, parquetDataWriterProperties(schema), pqarrow.DefaultWriterProps()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := decodeParquetCommitItems(context.Background(), data.Bytes()); err == nil || !strings.Contains(err.Error(), "ordinal") {
+				t.Fatalf("invalid ordinal did not fail at decode boundary: %v", err)
+			}
+		})
 	}
 }

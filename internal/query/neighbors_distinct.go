@@ -199,7 +199,7 @@ func distinctNeighborEntities(g *graph.Graph, ids, fields []string, budget *budg
 		if err := budget.check(); err != nil {
 			return nil, err
 		}
-		if entity, ok := g.Entities[id]; ok {
+		if entity, ok := g.Entities.Get(id); ok {
 			if len(fields) == 1 && fields[0] == "id" {
 				result[id] = graph.Entity{ID: entity.ID, Kind: entity.Kind}
 			} else {

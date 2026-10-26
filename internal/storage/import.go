@@ -8,10 +8,11 @@ import (
 )
 
 const (
-	TaskTypeBulkImport   = "bulk_import"
-	defaultImportBatch   = 500
-	maxImportBatch       = 5000
-	maxImportSourceBytes = 32 << 20
+	TaskTypeBulkImport           = "bulk_import"
+	defaultImportBatch           = 500
+	maxImportBatch               = 5000
+	maxImportSourceBytes         = 32 << 20
+	importSourceDigestCheckpoint = "import_source_sha256"
 )
 
 type ImportOptions struct {
@@ -28,15 +29,15 @@ func (s *TenantStore) StartImport(ctx context.Context, tenantID string, data []b
 	}
 	options, err := normalizeImportOptions(options)
 	if err != nil {
-		return Task{}, err
+		return Task{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
 	if len(data) == 0 {
-		return Task{}, fmt.Errorf("import source must not be empty")
+		return Task{}, fmt.Errorf("%w: import source must not be empty", ErrInvalidArgument)
 	}
 	if len(data) > maxImportSourceBytes {
-		return Task{}, fmt.Errorf("import source exceeds %d bytes", maxImportSourceBytes)
+		return Task{}, fmt.Errorf("%w: import source exceeds %d bytes", ErrInvalidArgument, maxImportSourceBytes)
 	}
-	importID, err := newCommitID()
+	importID, err := mutationID(ctx, "import")
 	if err != nil {
 		return Task{}, err
 	}
@@ -52,6 +53,9 @@ func (s *TenantStore) StartImport(ctx context.Context, tenantID string, data []b
 		"collector_id": options.CollectorID,
 		"batch_size":   options.BatchSize,
 		"on_error":     options.OnError,
+	}
+	if IsReplicatedContext(ctx) {
+		ctx = context.WithValue(ctx, replicatedImportKey{}, sha256Hex(data))
 	}
 	task, err := s.StartTask(ctx, tenantID, TaskTypeBulkImport, params)
 	if err != nil {

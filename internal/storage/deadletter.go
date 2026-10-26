@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/url"
@@ -41,7 +42,7 @@ type ReplayReport struct {
 }
 
 func (s *TenantStore) saveDeadLetter(ctx context.Context, tenantID string, request IngestRequest, result IngestResult) error {
-	now := time.Now().UTC()
+	now := mutationTime(ctx)
 	failedRequest := deadLetterRequest(request, result)
 	record := DeadLetter{
 		ID:         deadLetterID(request),
@@ -66,7 +67,7 @@ func (s *TenantStore) ensureDeadLetterAfterSkip(ctx context.Context, tenantID st
 		request.Source,
 		deadLetterID(request),
 	)
-	s.clearCoordinatedWriterObjectKey(key)
+
 	_, _, err := s.Objects.GetWithMeta(ctx, key)
 	if err == nil {
 		return nil
@@ -164,12 +165,19 @@ func (s *TenantStore) replayDeadLetter(ctx context.Context, tenantID string, sou
 		return IngestResult{}, ok, err
 	}
 	request := claimed.Request
-	request.BatchID = request.BatchID + "-replay-" + time.Now().UTC().Format("20060102150405.000000000")
-	request.IdempotencyKey = ""
-	result, err := s.ingest(ctx, tenantID, request, false, false)
+	// Reclaiming an expired in-flight attempt must recover its original commit,
+	// even when the previous worker died before writing replay metadata.
+	identity := sha256.Sum256([]byte(fmt.Sprintf("%s/%d", deadLetterObjectKey(s, tenantID, source, claimed), claimed.Attempts)))
+	request.BatchID = fmt.Sprintf("replay-%x", identity)
+	request.IdempotencyKey = request.BatchID
+	result, err := s.ingest(ctx, tenantID, request, false, true)
 	claimed.LastResult = result
-	claimed.UpdatedAt = time.Now().UTC()
-	finalizeDeadLetterReplay(&claimed, result)
+	claimed.UpdatedAt = mutationTime(ctx)
+	if err == nil || result.Version > 0 {
+		finalizeDeadLetterReplay(&claimed, result)
+	} else {
+		claimed.Status = "pending"
+	}
 	if err != nil {
 		claimed.Error = err.Error()
 		_, saveErr := s.putDeadLetterWithMeta(ctx, tenantID, deadLetterObjectKey(s, tenantID, source, claimed), claimed, meta)
@@ -194,7 +202,7 @@ func (s *TenantStore) claimDeadLetterReplay(ctx context.Context, tenantID string
 	if status == "resolved" || status == "invalid" {
 		return DeadLetter{}, ObjectMeta{}, false, nil
 	}
-	if status == "replaying" && time.Now().UTC().Before(letter.UpdatedAt.Add(deadLetterReplayLease)) {
+	if status == "replaying" && mutationTime(ctx).Before(letter.UpdatedAt.Add(deadLetterReplayLease)) {
 		return DeadLetter{}, ObjectMeta{}, false, nil
 	}
 	key := deadLetterObjectKey(s, tenantID, source, letter)
@@ -228,10 +236,12 @@ func (s *TenantStore) claimDeadLetterReplay(ctx context.Context, tenantID string
 	if claimed.Source == "" {
 		claimed.Source = source
 	}
-	claimed.Attempts++
+	if letter.Status != "replaying" {
+		claimed.Attempts++
+	}
 	claimed.Status = "replaying"
 	claimed.Error = ""
-	claimed.UpdatedAt = time.Now().UTC()
+	claimed.UpdatedAt = mutationTime(ctx)
 	nextMeta, err := s.putDeadLetterWithMeta(ctx, tenantID, key, claimed, meta)
 	if errors.Is(err, ErrConflict) {
 		return DeadLetter{}, ObjectMeta{}, false, nil

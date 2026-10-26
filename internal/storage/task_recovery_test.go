@@ -5,12 +5,71 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
+
+func TestLocalTasksRecoverAfterDirectoryReopen(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	files, err := OpenFileStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := NewTenantStore(files, "test")
+	store.InstanceID = "fixed-local-node"
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "one", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	task := Task{
+		ID: "interrupted-backup", TenantID: "tenant-a", Type: TaskTypeTenantBackup,
+		Status: TaskStatusRunning, Phase: "backup_upload", OwnerID: store.InstanceID,
+		StartedAt: now, UpdatedAt: now,
+	}
+	if err := store.saveTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	index := IndexTask{
+		ID: "interrupted-index", TenantID: task.TenantID, Type: "rebuild",
+		Status: TaskStatusRunning, OwnerID: store.InstanceID,
+		StartedAt: now, UpdatedAt: now,
+	}
+	if err := store.saveIndexTask(ctx, index); err != nil {
+		t.Fatal(err)
+	}
+	if err := files.Close(); err != nil {
+		t.Fatal(err)
+	}
+	files, err = OpenFileStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	store = NewTenantStore(files, "test")
+	store.InstanceID = "fixed-local-node"
+	defer store.ShutdownTasks(ctx)
+	loaded, err := store.GetTask(ctx, task.TenantID, task.ID)
+	if err != nil || loaded.Status != TaskStatusFailed {
+		t.Fatalf("recovered task = %+v, %v", loaded, err)
+	}
+	loadedIndex, err := store.GetIndexTask(ctx, index.TenantID, index.ID)
+	if err != nil || loadedIndex.Status != TaskStatusFailed {
+		t.Fatalf("recovered index = %+v, %v", loadedIndex, err)
+	}
+	retry, err := store.RetryTask(ctx, task.TenantID, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry = waitForLocalRestoreTask(t, store, task.TenantID, retry.ID)
+	if retry.Status != TaskStatusSucceeded {
+		t.Fatalf("retried backup = %+v", retry)
+	}
+}
 
 func TestGetTaskFailsInactiveLocalOwnerAfterRecoveryGrace(t *testing.T) {
 	ctx := context.Background()
 	store := NewTenantStore(NewMemoryStore(), "test")
-	store.TaskMarkerTTL = time.Millisecond
 	now := time.Now().UTC().Add(-time.Minute)
 	task := Task{
 		ID:        "stale-local-task",
@@ -36,78 +95,9 @@ func TestGetTaskFailsInactiveLocalOwnerAfterRecoveryGrace(t *testing.T) {
 	}
 }
 
-func TestGetTaskKeepsActivePostgresQueueOwner(t *testing.T) {
-	ctx := context.Background()
-	coordinator := newTaskLeaseTestCoordinator()
-	store := NewTenantStore(NewMemoryStore(), "test")
-	store.SetCoordinator(coordinator)
-	store.TaskMarkerTTL = time.Millisecond
-	now := time.Now().UTC().Add(-time.Minute)
-	task := Task{
-		ID:        "active-queued-task",
-		TenantID:  "tenant-a",
-		Type:      TaskTypeCompact,
-		Status:    TaskStatusQueued,
-		Phase:     TaskStatusQueued,
-		OwnerID:   "remote-writer",
-		StartedAt: now,
-		UpdatedAt: now,
-	}
-	if _, acquired, err := coordinator.AcquireTaskLease(
-		ctx,
-		task.TenantID,
-		coordinatorQueuedTaskLeaseType(task),
-		task.OwnerID+"/"+task.ID,
-		time.Minute,
-	); err != nil || !acquired {
-		t.Fatalf("acquire queue lease: acquired=%v err=%v", acquired, err)
-	}
-	if err := store.saveTask(ctx, task); err != nil {
-		t.Fatalf("save task: %v", err)
-	}
-	loaded, err := store.GetTask(ctx, task.TenantID, task.ID)
-	if err != nil {
-		t.Fatalf("get task: %v", err)
-	}
-	if loaded.Status != TaskStatusQueued {
-		t.Fatalf("active queued task status = %q, want queued", loaded.Status)
-	}
-}
-
-func TestGetTaskFailsPostgresTaskAfterOwnerLeasesExpire(t *testing.T) {
-	ctx := context.Background()
-	coordinator := newTaskLeaseTestCoordinator()
-	store := NewTenantStore(NewMemoryStore(), "test")
-	store.SetCoordinator(coordinator)
-	store.TaskMarkerTTL = time.Millisecond
-	now := time.Now().UTC().Add(-time.Minute)
-	task := Task{
-		ID:        "stale-postgres-task",
-		TenantID:  "tenant-a",
-		Type:      TaskTypeCompact,
-		Status:    TaskStatusRunning,
-		Phase:     TaskStatusRunning,
-		OwnerID:   "dead-writer",
-		StartedAt: now,
-		UpdatedAt: now,
-	}
-	if err := store.saveTask(ctx, task); err != nil {
-		t.Fatalf("save task: %v", err)
-	}
-	loaded, err := store.GetTask(ctx, task.TenantID, task.ID)
-	if err != nil {
-		t.Fatalf("get task: %v", err)
-	}
-	if loaded.Status != TaskStatusFailed ||
-		loaded.Error != inactiveTaskError {
-		t.Fatalf("recovered task = %#v", loaded)
-	}
-}
-
 func TestRunGCCleansExpiredTaskAfterOwnerStops(t *testing.T) {
 	ctx := context.Background()
 	store := NewTenantStore(NewMemoryStore(), "test")
-	store.TaskMarkerTTL = time.Millisecond
 	old := time.Now().UTC().Add(-2 * time.Hour)
 	task := Task{
 		ID:        "expired-orphan-task",
@@ -177,7 +167,12 @@ func TestRunGCCleansExpiredTaskAfterOwnerStops(t *testing.T) {
 
 func TestGetIndexTaskKeepsRuntimeIndexTaskAfterWriterLeaseExpires(t *testing.T) {
 	ctx := context.Background()
-	store := NewTenantStore(NewMemoryStore(), "test")
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	store := NewTenantStore(files, "test")
 	if _, err := store.InitTenant(ctx, "tenant-a"); err != nil {
 		t.Fatalf("init tenant: %v", err)
 	}

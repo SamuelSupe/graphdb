@@ -1,5 +1,7 @@
 # GGraphDB Go SDK
 
+Version **2.4.2**, matching the [server release](../../../docs/validation-v2.4.2.md).
+
 Import path inside this repository:
 
 ```go
@@ -25,8 +27,9 @@ result, err := client.Commit(ctx, graphdb.Mutations{
 `Client.GetIngestStatus` or `Client.WaitIngest` for the default asynchronous
 WAL path.
 
-Use `client.AsyncCommit(ctx, mutations)` when in-memory acceptance is
-sufficient and the caller does not require a durable per-request version.
-
 See [../../docs/user/sdk.md](../../../docs/user/sdk.md) for the full user
 guide.
+
+Since 2.3.4: consume snapshot streams through EOF and check `Stream.Err()`; a
+missing final `done:true` is reported as `io.ErrUnexpectedEOF`. Early `Close()`
+remains a caller cancellation, not a successful export.

@@ -1,17 +1,18 @@
 # 写入与采集
 
+适用于 **GGraphDB 2.4.2**；[发行验证](../validation-v2.4.2.md)与[版本边界](../naming-and-compatibility.zh-CN.md)。
+
 [English](write-ingest.md)
 
-GGraphDB 有四条写入路径：
+GGraphDB 有三条写入路径：
 
 - `POST /v1/commits`：直接原子图变更。
-- `POST /v1/async_commits`：先按租户暂存于内存，达到阈值后合并持久化。
 - `POST /v1/ingest/batches`：面向采集器的批量写入，支持 source、cursor、
   幂等、部分失败、死信和采集器状态。
 - `POST /v1/imports`：基于 ingest batch 的异步 CSV/JSONL 批量导入，支持
   task checkpoint 和恢复。
 
-四者都需要 `X-Tenant-ID`；在 reader 模式都返回 `405`。
+三者都需要 `X-Tenant-ID`；当前运行时使用 `mode=all`。
 
 这些都是通用图数据写入接口。下面的请求和文件示例在需要具体说明采集与
 身份合并时使用 CMDB 风格数据；其他领域可以不使用 CI type 和 source governance。
@@ -45,6 +46,9 @@ mutation 不要同时发送两种名称。
 提交。`idempotency_key` 可选但建议使用。相同 key 和相同 payload 会返回
 已保存结果；相同 key 配合不同 payload 会返回 `idempotency_conflict`。
 
+提交请求的 32 MiB 上限按完整接收体计算，包括 JSON 空白。Raft 在写入复制日志前
+移除 JSON 外围的 ASCII 空白；字段值与 JSON 校验语义保持不变。
+
 示例：
 
 ```sh
@@ -57,35 +61,13 @@ curl -sS -X POST "$WRITER/v1/commits" \
 可选查询参数 `write_queue_timeout_ms` 和 `write_execution_timeout_ms` 可以
 仅为当前直接提交覆盖服务端默认超时。
 
-## 异步提交缓存
+## 流量测试 No-op 模式
 
-`POST /v1/async_commits` 接收相同的 `mutations` 对象，将请求复制到租户级
-内存缓存并立即返回 `202`。达到延迟、请求数、mutation 数或字节数阈值后，
-后台会把缓存请求合并为一次提交。由于数据暂存在进程内存，进程异常退出时
-尚未 flush 的请求可能丢失。
-
-同一租户的 pending batch 会只保留一份完全相同的实体、边、关系类型和 CI
-type upsert。flush 的请求数、mutation 数和字节数阈值按去重后的有效工作量
-计算；响应与 tracing 会同时记录接收量和有效量。同一资源内容不同的更新仍
-按原顺序保留，因此不会改变来源优先级和字段合并语义。
-
-```sh
-curl -sS -X POST "$WRITER/v1/async_commits" \
-  -H 'X-Tenant-ID: demo' \
-  -H 'Content-Type: application/json' \
-  -d '{"mutations":{"upsert_entities":[{"id":"host:a","kind":"host"}]}}'
-```
-
-`GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK` 支持 `cached`（默认）、`intake` 和
-`flush`。设置 `GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=false` 可
-关闭准入阶段的关系引用校验，但 flush 时仍会执行权威提交校验。
-`GRAPHDB_COMMIT_NOOP=true` 会主动丢弃已接受请求，仅适合受控流量测试。
-该开关会让 `POST /v1/commits` 不处理请求并直接返回 `200`、`skipped=true`
-和 `noop=true`；也会让 direct 和 WAL 模式的 `POST /v1/ingest/batches` 跳过
-租户检查、请求解码、校验、WAL 追加和持久化，直接返回 `200`、
-`skipped=true` 和 `skip_reason=noop`。
-`GRAPHDB_ASYNC_COMMIT_NOOP` 已废弃，仅在未设置 `GRAPHDB_COMMIT_NOOP` 时作为
-兼容别名使用。
+`GRAPHDB_COMMIT_NOOP=true` 会主动丢弃请求，仅适合受控流量测试。
+该开关会让 `POST /v1/commits` 直接返回 `200`、`skipped=true`
+和 `noop=true`；也会让 direct 和 WAL 模式的 `POST /v1/ingest/batches`
+直接返回 `200`、`skipped=true` 和 `skip_reason=noop`。
+租户检查、请求解码、校验、WAL 追加和持久化均会跳过。
 
 ## 实体
 
@@ -201,7 +183,7 @@ curl -sS -X PUT "$WRITER/v1/source-policy" \
 
 字段别名：
 
-- `field_aliases` 在合并、索引、MD5 skip、查询、scan 和 export 前，把
+- `field_aliases` 在合并、索引、no-op detection、查询、scan 和 export 前，把
   输入的顶层 `entity.fields` 名称映射为规范字段名。
 - `source + kind` 规则优先于 source 全局回退规则。
 - 没有 `source` 的直接提交实体不使用别名；ingest 实体先继承批次 source。
@@ -318,7 +300,7 @@ direct 模式成功返回 `200`；普通 item 级失败返回 `207`；过期的
 
 ### 每个 writer 的 WAL CAS cohort
 
-在 `GRAPHDB_COORDINATION=local` 或 `GRAPHDB_COORDINATION=postgres` 下，同一
+在 `GRAPHDB_COORDINATION=local` 下，同一
 writer 的一次 flush 中至少两个非 atomic mutation 请求存在且使用相同的
 `expected_version` 时，这些请求组成 CAS cohort。写入方只针对 flush 开始时的
 共同图快照比较一次该版本和各请求前置条件。每个请求仍保留独立结果；实际发生
@@ -330,7 +312,7 @@ atomic，或没有 expected version 但带前置条件的请求作为隔离 barr
 前后的请求仍可分别形成 cohort 或走普通 fast batch。批量 apply 回退时复用已经
 完成的 cohort 预检，不会针对同一 flush 中此前产生的版本再次逐请求比较。
 
-### 本地 WAL 模式（1.2 兼容 profile）
+### 本地 WAL 模式
 
 默认 `GRAPHDB_INGEST_MODE=direct` 保持原来的同步 `200/207` 行为。单 writer、
 `GRAPHDB_COORDINATION=local` 部署可以显式设置
@@ -352,19 +334,20 @@ atomic，或没有 expected version 但带前置条件的请求作为隔离 barr
 }
 ```
 
-需要等待最终结果的兼容调用方可以发送 `Prefer: wait=committed`。查询状态：
+需要等待最终结果的兼容调用方可以发送 `Prefer: wait=committed`。请求取消、超时、
+服务故障或强制关闭会结束等待，但不会撤销已持久化接管的批次。服务故障按存储错误
+返回，不会误报为请求超时。保留 `Location`，恢复后查询状态，或使用相同批次身份重试：
 
 ```sh
 curl -sS "$WRITER/v1/ingest/batches/aws/collector-a/aws-batch-001" \
   -H 'X-Tenant-ID: demo'
 ```
 
-在 PostgreSQL-CAS profile 中，acceptance body 会返回稳定 owner；`Location`
-header 和 `status_url` 指向同一个 owner 路由资源：
+acceptance body 返回本地实例标识；`Location` header 和 `status_url` 指向同一本地状态资源：
 
 ```http
 HTTP/1.1 202 Accepted
-Location: /v1/ingest/writers/writer-a/aws/collector-a/aws-batch-001
+Location: /v1/ingest/batches/aws/collector-a/aws-batch-001
 Content-Type: application/json
 
 {
@@ -374,12 +357,12 @@ Content-Type: application/json
   "durability": "durable",
   "accepted_at": "2026-07-30T00:00:00Z",
   "estimated_flush_at": "2026-07-30T00:00:10Z",
-  "status_url": "/v1/ingest/writers/writer-a/aws/collector-a/aws-batch-001"
+  "status_url": "/v1/ingest/batches/aws/collector-a/aws-batch-001"
 }
 ```
 
 轮询返回的资源，直到 `state` 变为 `committed` 或 `failed`。终态 status 会嵌入
-最终结果；`recovery_pending=true` 表示 owner 正在重建 WAL 状态，批次仍可查询：
+最终结果；`recovery_pending=true` 表示服务正在重建 WAL 状态，批次仍可查询：
 
 ```json
 {
@@ -435,60 +418,16 @@ write、flush、batch apply、publish 和 metadata finalize 会通过 OTLP/HTTP
 导出。异步 group write 和 flush 使用 OTel links 关联原请求 span；accepted
 记录还会保存 trace context，因此进程恢复后仍可关联原始写入请求。
 
-### PostgreSQL-CAS 多 writer WAL（1.3 合同）
+### 本地 WAL 发布
 
-1.3 profile 把每个 writer 的独立本地 WAL 与 PostgreSQL head CAS 组合起来。
-该能力仍受发行门禁约束；以下内容是合同，不宣称某个构建已经通过多 writer
-或崩溃恢复矩阵。完整协议见
-[1.3 设计文档](../ingest-wal-multiwriter-design.zh-CN.md)。
-
-每个 writer 都必须配置 `GRAPHDB_COORDINATION=postgres`、
-`GRAPHDB_WRITER_TOPOLOGY=cas`、`GRAPHDB_INGEST_MODE=wal`、generic S3 兼容
-对象存储和唯一稳定的 `GRAPHDB_INSTANCE_ID`。每个 writer 必须挂载自己的持久
-`GRAPHDB_INGEST_WAL_DIR`；两个 writer 绝不能共享 WAL 目录或卷。PostgreSQL
-schema v5 只保存协调元数据（tenant head/generation、幂等 reservation/result、
-collector state 和 batch metadata），不保存 ingest payload、WAL record、commit
-segment 或图数据。图数据真源仍是对象存储。
-
-完成静态校验并在本地 WAL `fsync` 后，writer 可以不等待 PostgreSQL 可达就返回
-`202 Accepted`。响应包含 `writer_id` 和 owner-routed `status_url`。网关必须
-根据稳定实例 ID 把 status URL 路由给 WAL 所有者；该 writer 正在恢复时，状态
-仍须可查询，并可报告 `recovery_pending=true`。`202` 表示 writer 已持久接管，
-不是图版本已经提交。
-
-1.3 owner 路径为：
-
-```text
-GET /v1/ingest/writers/{writer_id}/{source}/{collector_id}/{batch_id}
-```
-
-旧的 `/v1/ingest/batches/{source}/{collector_id}/{batch_id}` 状态路径继续
-保留以兼容已有客户端，但 owner-routed URL 不能发送给随机 writer。
-
-WAL flush 按租户组成有界批次。单个 writer 保持本地 WAL FIFO；不同 writer 按
-成功的 PostgreSQL head CAS 排序，不按 HTTP 到达时间排序。CAS、PostgreSQL 和
-对象存储暂时错误都必须可重试：重新加载最新 head、重基、指数退避加抖动，并在
-持续冲突后按请求/cohort barrier 缩小批次前缀。已接收请求不能仅因重试预算耗尽
-而进入终态失败。PostgreSQL head CAS 失败的候选保持不可见，败方 writer 必须
-重新加载新 head；败方 `expected_version` cohort 不与其他 writer 交换或合并
-payload，也不重基到另一个 expected version，若该版本已过期则 cohort 成员全部
-以 `version_conflict` 终止且不发布。确定性的语义错误和生命周期 fencing
-（freeze/delete/restore）可以最终 `failed`；生命周期 fencing 优先于未发布 WAL，
-但不会回滚已经 CAS 发布的版本。
-
-该 profile 支持同一租户 2–8 个并发 writer。这是正确性和可用性边界，吞吐扩展
-目标是跨租户，而不是单热点租户线性提速。PostgreSQL 不可用时不会回退到 local
-coordination。writer 可以继续接收本地已持久的请求，直到 WAL 高水位；达到高水位
-后，在再写入 payload 前拒绝新准入，同时继续排空 WAL 和提供 owner status。
-
-滚动升级先以 direct 模式部署 1.3 二进制并验证现有 v5 协调平面，再逐个 writer
-启用 WAL。降级前先停止新 WAL 准入，等待该 writer 的 WAL 全部 finalized，再切回
-direct；存在 pending WAL 时禁止降级。1.2 direct 与 1.3 WAL 只能在文档化的上线
-顺序和共享对象布局下混跑。
+单进程独占数据目录，保持每个租户的 WAL 顺序。WAL fsync 后返回 `202 Accepted`，
+本地状态 URL 报告发布和终态，重启恢复时可能显示 `recovery_pending`。
+临时存储错误继续重试，确定性的语义或生命周期冲突可进入失败终态。
+保留数据目录与实例 ID，降级前先排空待处理 WAL。详见[本地磁盘运维](../local-disk.zh-CN.md)。
 
 CMDB 采集场景的批次建议：
 
-- 从每批 200 个逻辑 CMDB 组开始，对象存储和 writer 超时稳定后再接近 500；
+- 从每批 200 个逻辑 CMDB 组开始，本地磁盘和请求超时稳定后再接近 500；
 - 优先扩大批次，而不是并发大量小批次；每批都有固定的 commit、manifest、
   幂等和采集器元数据开销；
 - 如果 `batch_id` 已代表采集器 checkpoint，复用它作为 `idempotency_key`，
@@ -556,9 +495,9 @@ JSONL/CSV Content-Type 推断；`batch_size` 默认 500、最大 5000；`on_erro
 为 `abort` 或 `continue`。当前上传上限是 32 MiB，每个租户同时只运行一个
 bulk import。
 
-## MD5 Skip
+## Content Hash / No-op Writes
 
-commit 和 ingest 作用于当前图。如果结果 MD5 与当前已存图相同，GGraphDB
+commit 和 ingest 作用于当前图。如果结果 logical content hash 与当前已存图相同，GGraphDB
 会跳过新 commit 并返回 `skipped=true`，避免重复采集导致 commit tail
 增长。
 
@@ -589,6 +528,22 @@ commit 和 ingest 作用于当前图。如果结果 MD5 与当前已存图相同
 
 - 对象存储延迟或错误；
 - manifest CAS 冲突；
-- 索引重建或维护任务运行中；
+- 副本／远程索引重建，或其他阻塞性维护；本地有序重建允许 ingest 继续发布；
 - commit tail 过长；
 - 租户实体/边/对象/字节配额超限。
+
+WAL flush 的条数和字节阈值也限制每个未准备的合并组。合并 PREPARED 超过帧／段上限时，
+只在计划尚未持久化前拆分；已准备的恢复组保持原子发布。实际 commit tail 满时仍须 compact。
+
+WAL HTTP 请求在解码 JSON 前获取有界写入槽，但受理时不执行图发布背压检查。
+commit tail、对象存储与 CAS 压力由 flush worker 检查；已受理批次重发仍能取得原确认。
+WAL 磁盘／队列上限及租户生命周期检查保持生效。直接 ingest 仍在解码前检查发布背压。
+未准备分组会拆分以利用剩余 commit-tail 容量，即使组大小未超过总上限；tail 满时仍等待
+compact。已持久化 PREPARED 的组保留原子发布，不能拆开。
+
+后台索引发布最多尝试三次，包含首次更新；只重试明确的对象存储不可用、CAS 冲突和
+操作超时。每次重试前释放旧读视图、构建／内存预留及队列位置，然后重新捕获当前图，
+在原 writer fence 下排队重建。八个后台 worker 的总限额包含正在退避的任务，避免重试
+扩张为无界队列。永久错误或重试耗尽后，索引健康仍显示 stale，由自动维护或显式 rebuild
+修复；已经发布的图提交仍然持久化。合并等待及前驱等待均响应取消，取消的队列项仍保留
+前驱顺序屏障，后继不能提前发布。图已发布后的取消不会回滚已提交数据。

@@ -1,5 +1,7 @@
 # Error Code Contract
 
+Applies to **GGraphDB 2.4.2**; see [release validation](validation-v2.4.2.md) and [version boundaries](naming-and-compatibility.md).
+
 All non-2xx HTTP errors use this envelope:
 
 ```json
@@ -28,30 +30,44 @@ The following top-level `code` values are stable:
 | `invalid_query` | 400 | no | Query DSL is invalid. |
 | `query_limit_exceeded` | 429 | yes | Query admission or cost limit was exceeded. |
 | `index_stale` | 400 | no | Persisted index is missing, stale, or unavailable. |
-| `reader_not_fresh` | 503 | yes | Reader or reader fleet is behind the required version. |
+| `reader_not_fresh` | 503 | yes | The local read view is behind the required version. |
 | `quota_exceeded` | 429 | no | Tenant entity or edge quota would be exceeded. |
 | `lease_held` | 409 | yes | Writer lease is held by a different process, usually an accidental duplicate or stale writer. |
 | `manifest_cas_conflict` | 409 | yes | Manifest CAS publish failed; retry may succeed. |
 | `object_write_conflict` | 409 | yes | Object conditional write conflict. |
-| `object_store_unavailable` | 503 | yes | Object store is unavailable or timing out. |
+| `object_store_unavailable` | 503 | yes | The file access layer is unavailable or timing out. |
 | `task_conflict` | 409 | no | Task state does not allow the requested operation. |
 | `repair_required` | 409 | no | Operation requires repair before it can proceed. |
-| `version_conflict` | 409 | no | Expected version precondition failed. In either local or PostgreSQL per-writer WAL CAS cohorts this is compared against the shared flush baseline; stale cohort members each receive this terminal result and no graph version is published. A PostgreSQL losing cohort is not merged or rebased onto another writer's payload. |
+| `version_conflict` | 409 | no | Expected version precondition failed. In local WAL CAS cohorts this is compared against the shared flush baseline; stale cohort members each receive this terminal result and no graph version is published. |
 | `precondition_failed` | 412 | no | An ingest entity or edge precondition did not match the graph snapshot selected for mutation. |
 | `atomic_validation_failed` | 422 | no | Atomic ingest contained an invalid item, so no item was published. |
 | `atomic_suppressed` | 409 | no | Source governance suppressed an atomic ingest mutation, so the whole request was rejected. |
 | `idempotency_conflict` | 409 | no | Idempotency key belongs to a different request. |
-| `idempotency_in_progress` | 409 | yes | Another writer is still processing the same idempotency key. |
-| `write_conflict` | 409 | yes | A direct/preconditioned write observed a changed tenant head. For a 1.3 WAL-accepted batch, CAS loss is an internal rebase/shrink retry condition rather than a terminal result. |
-| `coordinator_unavailable` | 503 | yes | The configured external write coordinator is unavailable for a synchronous operation; 1.3 WAL may continue local durable admission until its high-water policy is reached, without falling back to local coordination. |
+| `idempotency_in_progress` | 409 | yes | Another request is still processing the same idempotency key. |
+| `write_conflict` | 409 | yes | A direct/preconditioned write observed a changed tenant head. Inspect the local WAL status before retrying an accepted request. |
+| `coordinator_unavailable` | 503 | yes | Reserved compatibility code; external coordination is unsupported in the local-disk edition. |
 | `commit_tail_too_long` | 429 | yes | Commit tail is above the write threshold. |
-| `index_rebuild_running` | 429 | yes | Index rebuild is running for this tenant. |
+| `index_rebuild_running` | 429 | yes | A replicated or remote index backfill blocks admission; local ordered rebuilds allow ingest publication. |
 | `maintenance_task_running` | 429 | yes | Maintenance work is blocking ordinary writes. |
 | `write_admission_queue_timeout` | 429 | yes | Write admission queue timed out. |
 | `write_backpressure` | 429 | yes | Generic write backpressure category. |
 | `request_timeout` | 504 | yes | Request execution timed out. |
+| `raft_unavailable` | 503/504 | yes | Raft leader, quorum, application, or snapshot capacity is unavailable. Use the HA entry point and retain write idempotency on retries. |
+| `write_outcome_unknown` | 502/503/504 | no | A submitted or forwarded mutation may have committed but its result was not observed. Check its batch/idempotency status; repeat only the exact request with the same durable identity. |
+| `tenant_generation_changed` | 409 | no | Restore or purge replaced the tenant incarnation. Obtain a new generation before using min_version or retrying fenced mutations. |
+| `ingest_queue_full` | 503 | yes | Replicated accepted requests reached their byte budget. |
 | `request_canceled` | 499 | no | Client or caller canceled the request. |
 
 Write backpressure responses may include `reasons[]` with more specific reason
 codes. Those reason codes are intentionally scoped to the backpressure detail
 payload and do not replace the top-level contract above.
+
+Unclassified storage failures return HTTP 500 / `internal_error` with a generic
+message, without internal filesystem paths. Known validation errors remain 400;
+known transient storage/dependency errors retain their 429/503/504 contracts.
+Metadata failures after commit/ingest graph publication retain HTTP 500 /
+`internal_error`, a generic message and `retryable:false`, even for an underlying
+dependency outage: the graph may already be committed.
+Unsupported mutation Content-Type returns HTTP 415 / `bad_request` before execution.
+Do not blindly replay an uncertain non-idempotent mutation after a 500: check its
+batch or idempotency status first. Tenant scope denial uses 403 / `operation_disabled`.

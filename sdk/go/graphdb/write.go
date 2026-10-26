@@ -39,25 +39,11 @@ type CommitResult struct {
 	Skipped           bool                     `json:"skipped,omitempty"`
 	Noop              bool                     `json:"noop,omitempty"`
 	IdempotentReplay  bool                     `json:"idempotent_replay,omitempty"`
-	DataMD5           string                   `json:"data_md5,omitempty"`
+	DataHash          string                   `json:"data_hash,omitempty"`
 	Suppressed        []FieldConflict          `json:"suppressed,omitempty"`
 	CanonicalEntities []EntityCanonicalization `json:"canonical_entities,omitempty"`
 	CanonicalEdges    []EdgeCanonicalization   `json:"canonical_edges,omitempty"`
 	IndexWarnings     []string                 `json:"index_warnings,omitempty"`
-}
-
-type AsyncCommitRequest struct {
-	Mutations Mutations `json:"mutations"`
-}
-
-type AsyncCommitResult struct {
-	Accepted          bool       `json:"accepted"`
-	Noop              bool       `json:"noop,omitempty"`
-	BufferedRequests  int        `json:"buffered_requests"`
-	BufferedMutations int        `json:"buffered_mutations"`
-	BufferedBytes     int64      `json:"buffered_bytes"`
-	FlushTriggered    bool       `json:"flush_triggered"`
-	FlushDeadline     *time.Time `json:"flush_deadline,omitempty"`
 }
 
 type EntityCanonicalization struct {
@@ -90,11 +76,6 @@ func (c *Client) Commit(ctx context.Context, mutations Mutations, options *Commi
 		}
 	}
 	err = c.doJSON(ctx, "POST", "/v1/commits", "", query, request, &out)
-	return out, err
-}
-
-func (c *Client) AsyncCommit(ctx context.Context, mutations Mutations) (out AsyncCommitResult, err error) {
-	err = c.doJSON(ctx, "POST", "/v1/async_commits", "", nil, AsyncCommitRequest{Mutations: mutations}, &out)
 	return out, err
 }
 

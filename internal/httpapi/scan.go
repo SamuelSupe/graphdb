@@ -29,23 +29,14 @@ func (s *Server) listEntities(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	options := entityScanOptions(r)
+	setAPITraceAttributes(r.Context(), attribute.String("graphdb.scan.kind", options.Kind),
+		attribute.Int("graphdb.scan.requested_limit", options.Limit),
+		attribute.Bool("graphdb.read.allow_stale", false))
 	enforceTarget := options.Cursor == "" || hasExplicitReadMinVersion(r)
 	if enforceTarget {
 		options.MinVersion = target.TargetVersion
 	}
-	setAPITraceAttributes(r.Context(),
-		attribute.String("graphdb.scan.kind", options.Kind),
-		attribute.String("graphdb.scan.source", options.Source),
-		attribute.String("graphdb.scan.shard", options.Shard),
-		attribute.Int("graphdb.scan.requested_limit", options.Limit),
-		attribute.Bool("graphdb.scan.cursor_present", options.Cursor != ""),
-		attribute.Int64("graphdb.scan.min_version", options.MinVersion),
-		attribute.Bool("graphdb.scan.enforce_target", enforceTarget),
-		attribute.Bool("graphdb.read.allow_stale", target.AllowStale),
-		attribute.Int64("graphdb.read.manifest_version", target.ManifestVersion),
-		attribute.Int64("graphdb.read.target_version", target.TargetVersion),
-	)
-	result, err := s.listEntitiesPage(r.Context(), tenantID, options)
+	result, err := s.listEntitiesPage(r.Context(), tenantID, options, target)
 	if err != nil {
 		writeReadError(w, err)
 		return
@@ -102,7 +93,7 @@ func (s *Server) streamEntities(w http.ResponseWriter, r *http.Request) {
 		options.MinVersion = 0
 	}
 	options.Limit = scanStreamPageSize
-	result, err := s.listEntitiesPage(r.Context(), tenantID, options)
+	result, err := s.listEntitiesPage(r.Context(), tenantID, options, target)
 	if err != nil {
 		writeReadError(w, err)
 		return
@@ -133,7 +124,7 @@ func (s *Server) streamEntities(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		options.Cursor = result.NextCursor
-		result, err = s.listEntitiesPage(r.Context(), tenantID, options)
+		result, err = s.listEntitiesPage(r.Context(), tenantID, options, target)
 		if err != nil {
 			_ = encodeStreamItem(r.Context(), encoder, streamErrorResponse(buildErrorResponse(ErrorCodeBadRequest, err.Error(), false, nil)), flush)
 			return
@@ -197,7 +188,7 @@ func (s *Server) listEdges(w http.ResponseWriter, r *http.Request) {
 	if enforceTarget {
 		options.MinVersion = target.TargetVersion
 	}
-	result, err := s.listEdgesPage(r.Context(), tenantID, options)
+	result, err := s.listEdgesPage(r.Context(), tenantID, options, target)
 	if err != nil {
 		writeReadError(w, err)
 		return
@@ -241,7 +232,7 @@ func (s *Server) streamEdges(w http.ResponseWriter, r *http.Request) {
 		options.MinVersion = 0
 	}
 	options.Limit = scanStreamPageSize
-	result, err := s.listEdgesPage(r.Context(), tenantID, options)
+	result, err := s.listEdgesPage(r.Context(), tenantID, options, target)
 	if err != nil {
 		writeReadError(w, err)
 		return
@@ -272,7 +263,7 @@ func (s *Server) streamEdges(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		options.Cursor = result.NextCursor
-		result, err = s.listEdgesPage(r.Context(), tenantID, options)
+		result, err = s.listEdgesPage(r.Context(), tenantID, options, target)
 		if err != nil {
 			_ = encodeStreamItem(r.Context(), encoder, streamErrorResponse(buildErrorResponse(ErrorCodeBadRequest, err.Error(), false, nil)), flush)
 			return
@@ -316,14 +307,23 @@ func (s *Server) streamEdgesFromCatalog(w http.ResponseWriter, r *http.Request, 
 	}
 }
 
-func (s *Server) listEntitiesPage(ctx context.Context, tenantID string, options storage.EntityScanOptions) (storage.EntityScanResult, error) {
+func (s *Server) listEntitiesPage(ctx context.Context, tenantID string, options storage.EntityScanOptions, target readTarget) (result storage.EntityScanResult, err error) {
+	binding, err := s.Store.ValidateScanCursor(ctx, tenantID, options.Cursor)
+	if err != nil {
+		return result, err
+	}
+	defer func() {
+		if err == nil {
+			result.NextCursor, err = binding.PinGeneration(result.NextCursor)
+		}
+	}()
 	if options.Cursor == "" {
 		var result storage.EntityScanResult
-		used, err := s.withCachedScanGraph(ctx, tenantID, options.MinVersion, func(g *graph.Graph, manifest storage.Manifest, catalog storage.IndexCatalog) error {
+		used, err := s.withCachedScanGraph(ctx, tenantID, options.MinVersion, func(g *graph.Graph, manifest storage.Manifest, binding storage.ScanCursorBinding) error {
 			var err error
-			result, err = storage.ListEntitiesFromGraph(ctx, tenantID, g, manifest, options)
+			result, err = s.Cache.ListEntitiesFromReadView(ctx, tenantID, g, manifest, options)
 			if err == nil {
-				result.NextCursor, err = storage.PinScanCursor(result.NextCursor, catalog)
+				result.NextCursor, err = binding.Pin(result.NextCursor)
 			}
 			return err
 		})
@@ -333,25 +333,35 @@ func (s *Server) listEntitiesPage(ctx context.Context, tenantID string, options 
 	}
 	indexedOptions := options
 	indexedOptions.SkipGraphFallback = s.Cache != nil
-	result, err := s.Store.ListEntities(ctx, tenantID, indexedOptions)
+	result, err = s.Store.ListEntities(ctx, tenantID, indexedOptions)
 	if !errors.Is(err, storage.ErrGraphScanFallbackRequired) || s.Cache == nil {
 		return result, err
 	}
-	err = s.withReadOnlyGraphForRead(ctx, tenantID, readTarget{TargetVersion: options.MinVersion}, func(g *graph.Graph, manifest storage.Manifest) error {
-		result, err = storage.ListEntitiesFromGraph(ctx, tenantID, g, manifest, options)
+	target.TargetVersion = options.MinVersion
+	err = s.withReadOnlyGraphForRead(ctx, tenantID, target, func(g *graph.Graph, manifest storage.Manifest) error {
+		result, err = s.Cache.ListEntitiesFromReadView(ctx, tenantID, g, manifest, options)
 		return err
 	})
 	return result, err
 }
 
-func (s *Server) listEdgesPage(ctx context.Context, tenantID string, options storage.EdgeScanOptions) (storage.EdgeScanResult, error) {
+func (s *Server) listEdgesPage(ctx context.Context, tenantID string, options storage.EdgeScanOptions, target readTarget) (result storage.EdgeScanResult, err error) {
+	binding, err := s.Store.ValidateScanCursor(ctx, tenantID, options.Cursor)
+	if err != nil {
+		return result, err
+	}
+	defer func() {
+		if err == nil {
+			result.NextCursor, err = binding.PinGeneration(result.NextCursor)
+		}
+	}()
 	if options.Cursor == "" {
 		var result storage.EdgeScanResult
-		used, err := s.withCachedScanGraph(ctx, tenantID, options.MinVersion, func(g *graph.Graph, manifest storage.Manifest, catalog storage.IndexCatalog) error {
+		used, err := s.withCachedScanGraph(ctx, tenantID, options.MinVersion, func(g *graph.Graph, manifest storage.Manifest, binding storage.ScanCursorBinding) error {
 			var err error
 			result, err = storage.ListEdgesFromGraph(ctx, tenantID, g, manifest, options)
 			if err == nil {
-				result.NextCursor, err = storage.PinScanCursor(result.NextCursor, catalog)
+				result.NextCursor, err = binding.Pin(result.NextCursor)
 			}
 			return err
 		})
@@ -361,11 +371,12 @@ func (s *Server) listEdgesPage(ctx context.Context, tenantID string, options sto
 	}
 	indexedOptions := options
 	indexedOptions.SkipGraphFallback = s.Cache != nil
-	result, err := s.Store.ListEdges(ctx, tenantID, indexedOptions)
+	result, err = s.Store.ListEdges(ctx, tenantID, indexedOptions)
 	if !errors.Is(err, storage.ErrGraphScanFallbackRequired) || s.Cache == nil {
 		return result, err
 	}
-	err = s.withReadOnlyGraphForRead(ctx, tenantID, readTarget{TargetVersion: options.MinVersion}, func(g *graph.Graph, manifest storage.Manifest) error {
+	target.TargetVersion = options.MinVersion
+	err = s.withReadOnlyGraphForRead(ctx, tenantID, target, func(g *graph.Graph, manifest storage.Manifest) error {
 		result, err = storage.ListEdgesFromGraph(ctx, tenantID, g, manifest, options)
 		return err
 	})
@@ -387,22 +398,14 @@ func (s *Server) exportSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeReadError(w, err)
 		return
 	}
-	var snapshot graph.Snapshot
-	var version int64
+	started := false
 	err = s.withReadOnlyGraphForRead(r.Context(), tenantID, target, func(g *graph.Graph, manifest storage.Manifest) error {
-		snapshot = g.Snapshot()
-		version = manifest.Version
-		return nil
+		started = true
+		return writeGraphSnapshotJSON(w, r.Context(), tenantID, manifest.Version, g)
 	})
-	if err != nil {
+	if err != nil && !started {
 		writeReadError(w, err)
-		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"tenant_id": tenantID,
-		"version":   version,
-		"snapshot":  snapshot,
-	})
 }
 
 func (s *Server) streamSnapshot(w http.ResponseWriter, r *http.Request) {

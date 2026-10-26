@@ -114,7 +114,7 @@ func TestNeighborsWithoutSortStopsAfterPageBoundary(t *testing.T) {
 	if response.Stats.Visited != 6 {
 		t.Fatalf("visited = %d, want limit+1", response.Stats.Visited)
 	}
-	next, err := Execute(g, Request{Op: "neighbors", ID: "service:start", Direction: "out", Limit: 5, Cursor: response.NextCursor})
+	next, err := Execute(g, Request{Op: "neighbors", ID: "service:start", Direction: "out", Limit: 5, Cursor: response.NextCursor, CostLimit: 8})
 	if err != nil {
 		t.Fatalf("neighbors page 2: %v", err)
 	}
@@ -247,13 +247,13 @@ func TestStableCursorRejectsChangedFilterWithSameResultSetAnchor(t *testing.T) {
 func TestBlockingSortAddsCandidateCost(t *testing.T) {
 	g := seedPruneGraph(t, 50)
 	plan := PlanQuery(g, Request{Op: "match", Kind: "host", Sort: []SortSpec{{Field: "id"}}})
-	if plan.EstimatedRows != len(g.Entities) {
+	if plan.EstimatedRows != g.Entities.Len() {
 		t.Fatalf("estimated rows = %d", plan.EstimatedRows)
 	}
 	if plan.EstimatedCost <= plan.EstimatedRows {
 		t.Fatalf("estimated cost = %d, want sort cost included", plan.EstimatedCost)
 	}
-	if plan.Steps[len(plan.Steps)-1].Name != "sort" || plan.Steps[len(plan.Steps)-1].Cost != len(g.Entities) {
+	if plan.Steps[len(plan.Steps)-1].Name != "sort" || plan.Steps[len(plan.Steps)-1].Cost != g.Entities.Len() {
 		t.Fatalf("sort step = %#v", plan.Steps[len(plan.Steps)-1])
 	}
 }
@@ -595,4 +595,24 @@ func seedFilteredOutEdgeGraph(t *testing.T, ignoredEdges int) *graph.Graph {
 		t.Fatalf("seed filtered-out graph: %v", err)
 	}
 	return g
+}
+
+func BenchmarkPlannerUntypedRangeCoverage(b *testing.B) {
+	for _, size := range []int{1024, 65536} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			snapshot := graph.Snapshot{Entities: make([]graph.Entity, size)}
+			for i := range snapshot.Entities {
+				snapshot.Entities[i] = graph.Entity{ID: fmt.Sprintf("host:%d", i), Kind: "host", Fields: graph.Fields{"load": i}}
+			}
+			g, err := graph.FromSnapshot(snapshot)
+			if err != nil {
+				b.Fatal(err)
+			}
+			request := Request{Op: "match", Kind: "host", Where: []Filter{{Field: "load", Op: "gt", Value: 1}}}
+			b.ResetTimer()
+			for b.Loop() {
+				_ = PlanQuery(g, request)
+			}
+		})
+	}
 }

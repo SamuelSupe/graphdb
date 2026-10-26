@@ -535,7 +535,7 @@ func TestIngestRejectsAmbiguousItemPayload(t *testing.T) {
 	if _, ok := g.GetEntity("host:ambiguous"); ok {
 		t.Fatal("ambiguous entity was committed")
 	}
-	if len(g.Edges) != 0 {
+	if g.Edges.Len() != 0 {
 		t.Fatal("ambiguous edge was committed")
 	}
 	letters, err := store.ListDeadLetters(ctx, "tenant-a", "aws")
@@ -579,8 +579,8 @@ func TestConcurrentIngestIsSerializedPerTenant(t *testing.T) {
 	if manifest.Version != batches {
 		t.Fatalf("version = %d, want %d", manifest.Version, batches)
 	}
-	if len(g.Entities) != batches {
-		t.Fatalf("entities = %d, want %d", len(g.Entities), batches)
+	if g.Entities.Len() != batches {
+		t.Fatalf("entities = %d, want %d", g.Entities.Len(), batches)
 	}
 }
 
@@ -1684,43 +1684,6 @@ func TestSaveIngestBatchCanonicalizesReplayBeforePersisting(t *testing.T) {
 	canonical.Result.SkipReason = ""
 	if err := store.saveIngestBatch(ctx, "tenant-a", canonical); err != nil {
 		t.Fatalf("save canonical result after replay-first write: %v", err)
-	}
-}
-
-func TestCoordinatedSaveIngestBatchReplacesPriorLifecycleFailure(t *testing.T) {
-	ctx := context.Background()
-	store := NewTenantStore(NewMemoryStore(), "test")
-	request := ingestEntityRequest("batch-lifecycle-retry", "host:retry")
-	failed := IngestBatchRecord{
-		Request: request,
-		Result: IngestResult{
-			BatchID: request.BatchID,
-			Failed:  1,
-			Failures: []IngestFailure{{
-				Index:      0,
-				ExternalID: request.Items[0].ExternalID,
-				Error:      ErrTenantDisabled.Error(),
-			}},
-		},
-	}
-	if err := store.saveIngestBatch(ctx, "tenant-a", failed); err != nil {
-		t.Fatalf("save lifecycle failure: %v", err)
-	}
-
-	store.Coordinator = postgresWriteCacheTestCoordinator{}
-	committed := IngestBatchRecord{
-		Request: request,
-		Result:  IngestResult{BatchID: request.BatchID, Version: 1, Applied: 1},
-	}
-	if err := store.saveIngestBatch(ctx, "tenant-a", committed); err != nil {
-		t.Fatalf("replace lifecycle failure with committed result: %v", err)
-	}
-	stored, ok, err := store.loadIngestRecord(ctx, "tenant-a", request)
-	if err != nil {
-		t.Fatalf("load replaced lifecycle result: %v", err)
-	}
-	if !ok || stored.Result.Version != 1 || stored.Result.Applied != 1 || stored.Result.Failed != 0 {
-		t.Fatalf("stored lifecycle retry result = %#v, want committed version 1", stored.Result)
 	}
 }
 

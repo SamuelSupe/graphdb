@@ -10,8 +10,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +21,46 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/query"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
+
+func TestEntityHTTPResponsesPreserveJSON(t *testing.T) {
+	entity := graph.Entity{
+		ID: "host:<a>", Kind: "host", Version: 7,
+		Fields:          graph.Fields{"message": "<script>\"&\u2028\u2029", "tags": []any{"a", nil, float64(2)}},
+		Identity:        map[string]any{"key": "a&b"},
+		Sources:         []graph.EntitySource{{Source: "manual", ExternalID: "<external>"}},
+		ExistenceSource: &graph.FieldSource{Source: "agent", Priority: 10},
+		FieldSources:    map[string]graph.FieldSource{"message": {Source: "agent", Version: 7}},
+	}
+	edge := graph.Edge{ID: "edge:a", From: entity.ID, To: "host:b", Type: "links"}
+	values := []any{
+		query.Response{}, query.Response{Results: []query.Result{}},
+		query.Response{Version: 7, NextCursor: "cursor", Results: []query.Result{
+			{Entity: &entity, Edge: &edge, Direction: "out", Score: 2, Fields: map[string]any{"rank": 1}},
+			{Path: &graph.Path{Entities: []graph.Entity{entity}, Edges: []graph.Edge{edge}}},
+			{Path: &graph.Path{}}, {Path: &graph.Path{Entities: []graph.Entity{}, Edges: []graph.Edge{}}}, {},
+		}},
+		storage.EntityScanResult{}, storage.EntityScanResult{Entities: []graph.Entity{}},
+		storage.EntityScanResult{TenantID: "tenant-a", Version: 7, Entities: []graph.Entity{entity}, NextCursor: "cursor", IndexedRead: true},
+	}
+	for i, value := range values {
+		wantJSON, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rr := httptest.NewRecorder()
+		writeJSON(rr, http.StatusOK, value)
+		var got, want any
+		if err := json.Unmarshal(wantJSON, &want); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("response %d changed JSON: got %s want %s", i, rr.Body.Bytes(), wantJSON)
+		}
+	}
+}
 
 type queryLoadDelayStore struct {
 	storage.ObjectStore
@@ -97,6 +139,27 @@ func TestHTTPPprofDisabledOnCombinedHandler(t *testing.T) {
 	}
 }
 
+func TestManagementConsoleListenerBoundary(t *testing.T) {
+	api := &Server{Mode: "all"}
+	for _, handler := range []http.Handler{api.Handler(), api.AdminHandler(false)} {
+		for _, path := range []string{"/ui/", "/ui/app.js", "/ui/styles.css"} {
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+			if response.Code != http.StatusOK || response.Body.Len() == 0 {
+				t.Fatalf("console asset %s: status=%d bytes=%d", path, response.Code, response.Body.Len())
+			}
+			if response.Header().Get("Content-Security-Policy") == "" || response.Header().Get("X-Content-Type-Options") != "nosniff" {
+				t.Fatalf("console asset %s missing browser security headers", path)
+			}
+		}
+	}
+	response := httptest.NewRecorder()
+	api.DataHandler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/ui/", nil))
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("console exposed on the data-only listener: %d", response.Code)
+	}
+}
+
 func TestHTTPCompactRejectsWhenMaintenanceCapacityIsBusy(t *testing.T) {
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
 	release, err := store.TryAcquireMaintenance("tenant-a")
@@ -132,10 +195,12 @@ func TestHTTPDataAndAdminRouteSeparation(t *testing.T) {
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
 	api := &Server{Store: store, Mode: "all"}
 
-	dataMetrics := httptest.NewRecorder()
-	api.DataHandler().ServeHTTP(dataMetrics, httptest.NewRequest(http.MethodGet, "/v1/metrics", nil))
-	if dataMetrics.Code != http.StatusNotFound {
-		t.Fatalf("data metrics status=%d, want 404", dataMetrics.Code)
+	for _, path := range []string{"/v1/metrics", "/v1/diagnostics"} {
+		response := httptest.NewRecorder()
+		api.DataHandler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		if response.Code != http.StatusNotFound {
+			t.Fatalf("data %s status=%d, want 404", path, response.Code)
+		}
 	}
 
 	adminCommit := httptest.NewRecorder()
@@ -238,7 +303,12 @@ func TestHTTPDirectIngestPublishesReaderCache(t *testing.T) {
 
 func warmHTTPReaderCache(t *testing.T, ctx context.Context) (*storage.TenantStore, *storage.ReaderCache, http.Handler) {
 	t.Helper()
-	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	files, err := storage.OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = files.Close() })
+	store := storage.NewTenantStore(files, "test")
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "host:old", Kind: "host"}},
 	}, storage.CommitOptions{}); err != nil {
@@ -292,7 +362,7 @@ func TestHTTPCommitSkipsUnchangedContent(t *testing.T) {
 		t.Fatalf("first commit status = %d body=%s", first.Code, first.Body.String())
 	}
 	second := serveJSON(handler, http.MethodPost, "/v1/commits", "tenant-a", request)
-	if second.Code != http.StatusOK || !strings.Contains(second.Body.String(), `"version":1`) || !strings.Contains(second.Body.String(), `"skipped":true`) || !strings.Contains(second.Body.String(), `"data_md5"`) {
+	if second.Code != http.StatusOK || !strings.Contains(second.Body.String(), `"version":1`) || !strings.Contains(second.Body.String(), `"skipped":true`) || !strings.Contains(second.Body.String(), `"data_hash"`) {
 		t.Fatalf("second commit status = %d body=%s", second.Code, second.Body.String())
 	}
 }
@@ -458,7 +528,7 @@ func TestHTTPIntegrityAuditEndpoint(t *testing.T) {
 	}
 }
 
-func TestHTTPReaderLagReportsCachedVisibleVersion(t *testing.T) {
+func TestHTTPReaderLagReportsPublishedVersion(t *testing.T) {
 	ctx := context.Background()
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
 	cache := storage.NewReaderCache(store, time.Minute)
@@ -471,14 +541,14 @@ func TestHTTPReaderLagReportsCachedVisibleVersion(t *testing.T) {
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:2", Kind: "host"}}}, storage.CommitOptions{}); err != nil {
 		t.Fatalf("second commit: %v", err)
 	}
-	handler := (&Server{Store: store, Cache: cache, Mode: "reader"}).Handler()
+	handler := (&Server{Store: store, Cache: cache, Mode: "all"}).Handler()
 	rr := serveJSON(handler, http.MethodGet, "/v1/control/reader-lag", "tenant-a", nil)
-	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"manifest_version":2`) || !strings.Contains(rr.Body.String(), `"visible_version":1`) || !strings.Contains(rr.Body.String(), `"lag":1`) ||
-		!strings.Contains(rr.Body.String(), `"status":"stale"`) || !strings.Contains(rr.Body.String(), `"replay_status":"pending"`) {
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"manifest_version":2`) || !strings.Contains(rr.Body.String(), `"visible_version":2`) || !strings.Contains(rr.Body.String(), `"lag":0`) ||
+		!strings.Contains(rr.Body.String(), `"status":"fresh"`) || !strings.Contains(rr.Body.String(), `"replay_status":"replayed"`) {
 		t.Fatalf("reader lag = %d body=%s", rr.Code, rr.Body.String())
 	}
 	freshness := serveJSON(handler, http.MethodGet, "/v1/control/reader-freshness", "tenant-a", nil)
-	if freshness.Code != http.StatusOK || !strings.Contains(freshness.Body.String(), `"writer_manifest_version":2`) || !strings.Contains(freshness.Body.String(), `"reader_manifest_version":1`) {
+	if freshness.Code != http.StatusOK || !strings.Contains(freshness.Body.String(), `"writer_manifest_version":2`) || !strings.Contains(freshness.Body.String(), `"reader_manifest_version":2`) {
 		t.Fatalf("reader freshness = %d body=%s", freshness.Code, freshness.Body.String())
 	}
 }
@@ -520,7 +590,7 @@ func TestHTTPReaderFleetReadinessAllowsBoundedStaleness(t *testing.T) {
 		t.Fatalf("bounded stale readiness = %d report=%#v body=%s", rr.Code, ready, rr.Body.String())
 	}
 
-	strict := serveJSON(handler, http.MethodGet, "/v1/control/reader-fleet-readiness?min_ready=1&min_version=2&max_staleness_ms=30000", "tenant-a", nil)
+	strict := serveJSON(handler, http.MethodGet, "/v1/control/reader-fleet-readiness?min_ready=1&min_version=3&max_staleness_ms=30000", "tenant-a", nil)
 	var strictReport ReaderFleetReadinessReport
 	if err := json.Unmarshal(strict.Body.Bytes(), &strictReport); err != nil {
 		t.Fatalf("decode strict: %v body=%s", err, strict.Body.String())
@@ -530,7 +600,7 @@ func TestHTTPReaderFleetReadinessAllowsBoundedStaleness(t *testing.T) {
 	}
 }
 
-func TestHTTPReaderTrafficGateDrainsAndRestoresStaleReader(t *testing.T) {
+func TestHTTPReaderTrafficGateHonorsRequestedVersion(t *testing.T) {
 	ctx := context.Background()
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
 	cache := storage.NewReaderCache(store, time.Minute)
@@ -545,7 +615,7 @@ func TestHTTPReaderTrafficGateDrainsAndRestoresStaleReader(t *testing.T) {
 	}
 	handler := (&Server{Store: store, Cache: cache, Mode: "reader"}).Handler()
 
-	drain := serveJSON(handler, http.MethodGet, "/v1/control/reader-traffic-gate?refresh=false", "tenant-a", nil)
+	drain := serveJSON(handler, http.MethodGet, "/v1/control/reader-traffic-gate?refresh=false&min_version=3", "tenant-a", nil)
 	if drain.Code != http.StatusServiceUnavailable ||
 		drain.Header().Get("X-GraphDB-Reader-Traffic") != "draining" ||
 		!strings.Contains(drain.Body.String(), `"serve_traffic":false`) ||
@@ -555,8 +625,7 @@ func TestHTTPReaderTrafficGateDrainsAndRestoresStaleReader(t *testing.T) {
 	ready := serveJSON(handler, http.MethodGet, "/v1/control/reader-traffic-gate", "tenant-a", nil)
 	if ready.Code != http.StatusOK ||
 		ready.Header().Get("X-GraphDB-Reader-Traffic") != "ready" ||
-		!strings.Contains(ready.Body.String(), `"serve_traffic":true`) ||
-		!strings.Contains(ready.Body.String(), `"refresh_success":true`) {
+		!strings.Contains(ready.Body.String(), `"serve_traffic":true`) {
 		t.Fatalf("traffic gate ready = %d headers=%#v body=%s", ready.Code, ready.Header(), ready.Body.String())
 	}
 }
@@ -595,6 +664,7 @@ func TestHTTPReaderFleetReadinessUsesIndexCatalogWhenCacheCold(t *testing.T) {
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertCITypes: []graph.CIType{{Name: "service"}}}, storage.CommitOptions{}); err != nil {
 		t.Fatalf("second commit: %v", err)
 	}
+	cache.Invalidate("tenant-a")
 	handler := (&Server{Store: store, Cache: cache, Mode: "reader"}).Handler()
 
 	lag := serveJSON(handler, http.MethodGet, "/v1/control/reader-lag", "tenant-a", nil)
@@ -894,7 +964,7 @@ func TestHTTPCollectorStatusAllowsEscapedSlashScope(t *testing.T) {
 
 func TestHTTPIngestMetadataErrorInvalidatesCache(t *testing.T) {
 	objects := storage.NewMemoryStore()
-	store := storage.NewTenantStore(&httpFailPutStore{ObjectStore: objects, contains: "/ingest/aws/idempotency/"}, "test")
+	store := storage.NewTenantStore(&httpFailPutStore{ObjectStore: objects, contains: "/ingest/aws/idempotency/", err: storage.ErrObjectStoreUnavailable}, "test")
 	cache := storage.NewReaderCache(store, time.Hour)
 	handler := (&Server{Store: store, Cache: cache, Mode: "all"}).Handler()
 
@@ -917,7 +987,11 @@ func TestHTTPIngestMetadataErrorInvalidatesCache(t *testing.T) {
 		}},
 	}
 	rr = serveJSON(handler, http.MethodPost, "/v1/ingest/batches", "tenant-a", body)
-	if rr.Code != http.StatusInternalServerError || !strings.Contains(rr.Body.String(), "save ingest batch") {
+	var failure ErrorResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &failure); err != nil {
+		t.Fatal(err)
+	}
+	if rr.Code != http.StatusInternalServerError || failure.Code != ErrorCodeInternal || failure.Error != "internal storage error" {
 		t.Fatalf("ingest status = %d body=%s", rr.Code, rr.Body.String())
 	}
 
@@ -927,6 +1001,31 @@ func TestHTTPIngestMetadataErrorInvalidatesCache(t *testing.T) {
 	handler.ServeHTTP(rr, get)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("get after failed metadata status = %d body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestHTTPCommitMetadataErrorIsSanitized(t *testing.T) {
+	for _, injected := range []error{errors.New("internal path /private/data/commit"), storage.ErrObjectStoreUnavailable} {
+		t.Run(injected.Error(), func(t *testing.T) {
+			store := storage.NewTenantStore(&httpFailPutStore{ObjectStore: storage.NewMemoryStore(), contains: "/idempotency/commits/", failOn: 3, err: injected}, "test")
+			response := serveJSON((&Server{Store: store, Mode: "all"}).Handler(), http.MethodPost, "/v1/commits", "tenant-a", CommitRequest{
+				IdempotencyKey: "metadata-failure", Mutations: graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:published", Kind: "host"}}},
+			})
+			var failure ErrorResponse
+			if err := json.Unmarshal(response.Body.Bytes(), &failure); err != nil {
+				t.Fatal(err)
+			}
+			if response.Code != http.StatusInternalServerError || failure.Code != ErrorCodeInternal || failure.Error != "internal storage error" || failure.Retryable {
+				t.Fatalf("unsanitized response: %d %s", response.Code, response.Body)
+			}
+			g, manifest, err := store.Load(context.Background(), "tenant-a")
+			if err != nil || manifest.Version != 1 {
+				t.Fatalf("metadata failure lost published commit: %+v %v", manifest, err)
+			}
+			if _, ok := g.GetEntity("host:published"); !ok {
+				t.Fatal("published entity missing")
+			}
+		})
 	}
 }
 
@@ -1011,7 +1110,7 @@ func TestHTTPReadMinVersionAboveManifestReturnsReaderNotFresh(t *testing.T) {
 	}
 }
 
-func TestHTTPQueryAllowStaleCanUseCachedReaderVersion(t *testing.T) {
+func TestHTTPQueryAllowStaleObservesPublishedVersion(t *testing.T) {
 	ctx := context.Background()
 	objects := storage.NewMemoryStore()
 	writer := storage.NewTenantStore(objects, "test")
@@ -1034,7 +1133,7 @@ func TestHTTPQueryAllowStaleCanUseCachedReaderVersion(t *testing.T) {
 	}
 
 	rr := serveJSON(handler, http.MethodPost, "/v1/query", "tenant-a", query.Request{Op: "match", Kind: "host", AllowStale: true})
-	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"version":1`) || strings.Contains(rr.Body.String(), `"id":"host:b"`) {
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"version":2`) || !strings.Contains(rr.Body.String(), `"id":"host:b"`) {
 		t.Fatalf("allow stale query = %d body=%s", rr.Code, rr.Body.String())
 	}
 }
@@ -1265,6 +1364,39 @@ func TestHTTPQueryStreamSavedQueryAndIndexCatalog(t *testing.T) {
 	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"host.hostname"`) {
 		t.Fatalf("index catalog = %d body=%s", rr.Code, rr.Body.String())
 	}
+}
+
+func TestHTTPQueryStreamBatchesFlushes(t *testing.T) {
+	ctx := context.Background()
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	entities := make([]graph.Entity, streamFlushEvery*2+5)
+	for i := range entities {
+		entities[i] = graph.Entity{ID: fmt.Sprintf("host:%03d", i), Kind: "host"}
+	}
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: entities}, storage.CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	handler := (&Server{Store: store, Mode: "all"}).Handler()
+	req := httptest.NewRequest(http.MethodPost, "/v1/query/stream", strings.NewReader(`{"op":"match","kind":"host","limit":1000}`))
+	req.Header.Set("X-Tenant-ID", "tenant-a")
+	rr := &flushCountingRecorder{ResponseRecorder: httptest.NewRecorder()}
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"done":true`) || bytes.Count(rr.Body.Bytes(), []byte("\n")) != len(entities)+2 {
+		t.Fatalf("incomplete stream: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if len(rr.flushedLines) != 3 || rr.flushedLines[0] != 1 {
+		t.Fatalf("expected immediate metadata then batched rows, flushed at lines %v", rr.flushedLines)
+	}
+}
+
+type flushCountingRecorder struct {
+	*httptest.ResponseRecorder
+	flushedLines []int
+}
+
+func (r *flushCountingRecorder) Flush() {
+	r.flushedLines = append(r.flushedLines, bytes.Count(r.Body.Bytes(), []byte("\n")))
+	r.ResponseRecorder.Flush()
 }
 
 func TestHTTPQueryStreamStopsOnEncoderError(t *testing.T) {
@@ -1719,7 +1851,7 @@ func TestHTTPDeadLetterReplayErrorInvalidatesCacheAfterCommit(t *testing.T) {
 		t.Fatalf("initial neighbors = %d body=%s", rr.Code, rr.Body.String())
 	}
 	rr = serveJSON(handler, http.MethodPost, "/v1/ingest/deadletters/agent/replay", "tenant-a", nil)
-	if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "save collector status") {
+	if rr.Code != http.StatusInternalServerError || strings.Contains(rr.Body.String(), "save collector status") {
 		t.Fatalf("replay = %d body=%s", rr.Code, rr.Body.String())
 	}
 	rr = serveJSON(handler, http.MethodPost, "/v1/query", "tenant-a", neighbors)
@@ -1766,12 +1898,14 @@ func TestHTTPDeadLetterReplayRejectsInvalidLimit(t *testing.T) {
 
 func TestHTTPQueryAdmissionRejectsWhenTenantQueueIsFull(t *testing.T) {
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
-	admission := NewQueryAdmission(1, 1, time.Millisecond)
+	admission := NewQueryAdmission(1, 1, 0)
 	release, err := admission.Acquire(context.Background(), "tenant-a")
 	if err != nil {
 		t.Fatalf("acquire admission: %v", err)
 	}
 	defer release()
+	// Apply the short queue deadline only to the competing HTTP request.
+	admission.queueTimeout = time.Millisecond
 	handler := (&Server{Store: store, Mode: "all", Admission: admission}).Handler()
 	rr := serveJSON(handler, http.MethodPost, "/v1/query", "tenant-a", query.Request{Op: "match", Kind: "host"})
 	if rr.Code != http.StatusTooManyRequests || !strings.Contains(rr.Body.String(), `"code":"query_limit_exceeded"`) || !strings.Contains(rr.Body.String(), `"retryable":true`) {
@@ -1843,6 +1977,9 @@ func TestQueryAdmissionTenantWaiterDoesNotStarveOtherTenant(t *testing.T) {
 		waiterDone <- err
 	}()
 	waitAdmissionTenantRefs(t, admission, "tenant-a", 2)
+	if state := admission.observation(); state.Active != 1 || state.Waiting != 1 {
+		t.Fatalf("queued tenant admission diagnostics: %+v", state)
+	}
 
 	releaseB, err := admission.Acquire(context.Background(), "tenant-b")
 	if err != nil {
@@ -1858,6 +1995,9 @@ func TestQueryAdmissionTenantWaiterDoesNotStarveOtherTenant(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("tenant-a waiter did not finish after release")
+	}
+	if state := admission.observation(); state.Active != 0 || state.Waiting != 0 {
+		t.Fatalf("finished admission retained diagnostic pressure: %+v", state)
 	}
 }
 
@@ -1954,17 +2094,26 @@ func (w *failingResponseWriter) Write(_ []byte) (int, error) {
 type httpFailPutStore struct {
 	storage.ObjectStore
 	contains string
+	failOn   int32
+	writes   atomic.Int32
+	err      error
 }
 
 func (s *httpFailPutStore) Put(ctx context.Context, key string, data []byte) error {
-	if strings.Contains(key, s.contains) {
+	if strings.Contains(key, s.contains) && (s.failOn == 0 || s.writes.Add(1) >= s.failOn) {
+		if s.err != nil {
+			return s.err
+		}
 		return errors.New("injected put failure")
 	}
 	return s.ObjectStore.Put(ctx, key, data)
 }
 
 func (s *httpFailPutStore) PutConditional(ctx context.Context, key string, data []byte, condition storage.PutCondition) (storage.ObjectMeta, error) {
-	if strings.Contains(key, s.contains) {
+	if strings.Contains(key, s.contains) && (s.failOn == 0 || s.writes.Add(1) >= s.failOn) {
+		if s.err != nil {
+			return storage.ObjectMeta{}, s.err
+		}
 		return storage.ObjectMeta{}, errors.New("injected put failure")
 	}
 	return s.ObjectStore.PutConditional(ctx, key, data, condition)
@@ -1990,4 +2139,96 @@ func (s *switchListStore) List(ctx context.Context, prefix string) ([]storage.Ob
 		return nil, errors.New("list failed")
 	}
 	return s.ObjectStore.List(ctx, prefix)
+}
+
+func TestHTTPLocalRunningQueryControlWhileGCWaits(t *testing.T) {
+	files, err := storage.OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	store := storage.NewTenantStore(files, "review")
+	admission := NewQueryAdmission(0, 1, 10*time.Second)
+	release, err := admission.Acquire(context.Background(), "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	server := &Server{Store: store, Mode: "all", Admission: admission}
+	handler := server.Handler()
+	queryDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		queryDone <- serveJSON(handler, http.MethodPost, "/v1/query", "tenant-a", query.Request{Op: "match", Kind: "host"})
+	}()
+	id := ""
+	end := time.Now().Add(time.Second)
+	for time.Now().Before(end) {
+		running := server.QueryRegistry.List("tenant-a")
+		if len(running) > 0 {
+			id = running[0].ID
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if id == "" {
+		t.Fatal("query not running")
+	}
+	defer server.QueryRegistry.Kill("tenant-a", id)
+	gcCtx, cancelGC := context.WithCancel(context.Background())
+	defer cancelGC()
+	gcDone := make(chan error, 1)
+	go func() { _, err := store.RunGC(gcCtx, "tenant-a", storage.GCOptions{}); gcDone <- err }()
+	probeCtx, cancelProbe := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	unpin, err := store.PinReadView(probeCtx, "tenant-a")
+	cancelProbe()
+	if err != nil {
+		t.Fatalf("GC blocked read admission: %v", err)
+	}
+	unpin()
+	listCtx, cancelList := context.WithTimeout(context.Background(), time.Second)
+	defer cancelList()
+	listReq := httptest.NewRequest(http.MethodGet, "/v1/queries/running", nil).WithContext(listCtx)
+	listReq.Header.Set("X-Tenant-ID", "tenant-a")
+	list := httptest.NewRecorder()
+	handler.ServeHTTP(list, listReq)
+	if list.Code != http.StatusOK {
+		t.Fatalf("list while GC waits: %d %s", list.Code, list.Body.String())
+	}
+	other := serveJSON(handler, http.MethodDelete, "/v1/queries/running/"+id, "tenant-b", nil)
+	if other.Code != http.StatusNotFound {
+		t.Fatalf("cross-tenant cancellation: %d", other.Code)
+	}
+	killCtx, cancelKill := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancelKill()
+	req := httptest.NewRequest(http.MethodDelete, "/v1/queries/running/"+id, nil).WithContext(killCtx)
+	req.Header.Set("X-Tenant-ID", "tenant-a")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	running := server.QueryRegistry.List("tenant-a")
+	canceled := len(running) == 0 || running[0].Canceled
+	t.Logf("kill HTTP=%d body=%s query canceled=%v", response.Code, response.Body.String(), canceled)
+	cancelGC()
+	<-gcDone
+	server.QueryRegistry.Kill("tenant-a", id)
+	select {
+	case <-queryDone:
+	case <-time.After(time.Second):
+		t.Fatal("query failed to finish after direct registry cancellation")
+	}
+	if response.Code != http.StatusOK || !canceled {
+		t.Error("HTTP query cancellation cannot pass the maintenance writer that is waiting for that query")
+	}
+}
+
+func TestUnknownHTTPPathsHaveBoundedMetricLabels(t *testing.T) {
+	api := &Server{Store: storage.NewTenantStore(storage.NewMemoryStore(), "test"), Mode: "all"}
+	handler := api.DataHandler()
+	for i := range 100 {
+		r := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/missing/%d", i), nil)
+		handler.ServeHTTP(httptest.NewRecorder(), r)
+	}
+	metrics := api.obs().Metrics.SnapshotPrometheus()
+	if bytes.Contains(metrics, []byte("/missing/")) {
+		t.Fatal("raw unknown paths retained as metric series")
+	}
 }

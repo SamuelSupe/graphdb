@@ -1,5 +1,10 @@
 # PostgreSQL-CAS Multi-Writer Ingest WAL (1.3)
 
+> 历史记录 / Historical record: 本文保留当时构建、版本及 PASS/FAIL/未运行结论。当前使用说明与发行状态见[文档入口](README.md)。
+
+> Historical 1.x document. For current 2.3.0 deployment use [local disk](local-disk.md); PostgreSQL coordination and separate reader/writer modes are unsupported.
+
+
 [中文](ingest-wal-multiwriter-design.zh-CN.md)
 
 ## Status and scope
@@ -106,6 +111,12 @@ Clients that need to wait on the final result may send:
 ```http
 Prefer: wait=committed
 ```
+
+The wait ends on caller cancellation, deadline, WAL service failure, or forced
+shutdown. Service failures use the normal storage error response, rather than a
+request timeout. This does not revoke durable acceptance: retain `Location` and
+check status after recovery, or retry with the same batch identity. Completed
+results remain available after a graceful shutdown.
 
 The status response may report `accepted`, `prepared`, `retrying`, `published`,
 `committed`, or `failed`. During writer startup recovery it reports

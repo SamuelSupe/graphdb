@@ -1,103 +1,118 @@
-# GGraphDB 1.3.4 Release Checklist
+# GGraphDB 2.x release checklist
 
-The checklist is intentionally unchecked until commit-bound evidence is
-available. The 1.3 PostgreSQL-CAS multi-writer WAL profile is release-gated;
-the historical 1.2 gates below remain compatibility inputs, not proof of 1.3.
-The v1.3.4 patch preserves the existing WAL record format. Local verification
-summaries remain separate from the release workflow gates below.
+Complete this checklist against the exact candidate binary and retained evidence.
+A passing short test does not establish a performance claim. This is the default
+checklist, not a record that every published version passed every item.
 
-## 1.3 Contract And Durability
+## Current candidate qualification
 
-- [ ] `GRAPHDB_COORDINATION=postgres`, `GRAPHDB_WRITER_TOPOLOGY=cas`, and
-      `GRAPHDB_INGEST_MODE=wal` accept a unique stable `GRAPHDB_INSTANCE_ID`.
-- [ ] Every writer uses an independent persistent WAL volume; no WAL directory
-      is shared between writers.
-- [ ] `POST /v1/ingest/batches` returns `202` only after local WAL `fsync`, and
-      the response contains `writer_id` plus an owner-routed `status_url`.
-- [ ] PostgreSQL schema v5 stores coordination metadata/head CAS only; payload,
-      WAL records, commit segments, and graph data stay in object storage.
-- [ ] PostgreSQL outage permits bounded local durable admission, then rejects
-      before another WAL payload when the high-water policy is reached.
-- [ ] CAS and temporary dependency failures rebase, back off, and shrink the
-      batch without terminally failing an accepted request.
-- [ ] Permanent semantic and lifecycle fencing errors are visible as final
-      batch failures; lifecycle fencing wins over unpublished WAL.
-- [ ] WAL recovery reports `recovery_pending` through the owner route and
-      recovers with the original volume and stable writer identity.
-- [ ] Ingest accepts `expected_version`, `failure_mode` (`best_effort` or
-      `atomic`), and bounded entity/edge `preconditions`; terminal results expose
-      the corresponding `error_code` when a request is rejected.
-- [ ] Go and Python SDKs are version `1.3.4` and preserve direct `200/207`
-      behavior while exposing WAL `202` acceptance, `Location`/owner status,
-      and explicit poll/wait helpers without hiding HTTP status.
-- [ ] GraphQL, OpenAPI, and user-facing documentation expose only the supported
-      `graph` query root; unsupported retrieval extensions are not advertised.
+[2.4.2](validation-v2.4.2.md) records local qualification; exact-tag CI and independent
+downloaded-asset verification must complete before qualification. No gate waiver.
 
-## 1.3 Multi-Writer And Rolling Compatibility
+## Previous 2.4.0 qualification
 
-- [ ] Same-tenant 2-, 4-, and 8-writer runs preserve request effects, versions,
-      and cross-writer idempotency without loss or duplication.
-- [ ] Cross-tenant load demonstrates the intended horizontal scaling boundary;
-      no single-tenant linear-throughput claim is made.
-- [ ] 1.2 direct writers and 1.3 WAL writers coexist through schema v5 and the
-      existing object layout.
-- [ ] A WAL writer is not downgraded until new admission is stopped and its
-      pending WAL is finalized.
-- [ ] Permanent loss of a writer's WAL volume is documented as outside the
-      durability guarantee.
+[2.4.0](validation-v2.4.0.md) passed all exact-tag gates and independent downloaded-asset checks. Its tag and assets remain unchanged.
 
-## Historical 1.2 Contract And Compatibility Inputs
+## Previous 2.3.10 qualification
 
-- [ ] `release/freeze-1.1.yaml` is present and
-      `scripts/check_release_freeze.sh` passes.
-- [ ] Public product naming is GGraphDB; GraphQL is served by
-      `/v1/query/graphql`; legacy technical identifiers remain compatible.
-- [ ] `CHANGELOG.md` and API/error documentation match the tag.
-- [ ] `graphdb version` reports tag, commit, build date, and Go version.
-- [ ] Go and Python SDK versions match the historical compatibility release.
-- [ ] `scripts/compatibility_v1_0_v1_1.sh` passes both binary directions.
-- [ ] Object layout versions remain unchanged or have an approved migration.
+[2.3.10](validation-v2.3.10.md) passed all exact-tag gates, both thirty-minute soaks and independent downloaded-asset/runtime checks. Its immutable tag and assets remain unchanged.
 
-## Historical 1.2 Verification Inputs
+## Unpublished 2.3.9 qualification
 
-- [ ] Unit, vet, race, Python SDK, and OpenAPI contract tests pass.
-- [ ] RustFS e2e, load, restart, freshness, outage, repair, and restore drill pass.
-- [ ] PostgreSQL coordinator and RustFS CAS integration tests pass.
-- [ ] Local WAL recovery, idempotency, FIFO, readiness, and shutdown tests pass.
-- [ ] 8-writer concurrency correctness gate passes with no loss or duplicate version.
-- [ ] 2-active-writer, 20 commit/s, 30-minute CAS soak passes at 90% or better throughput.
-- [ ] Soak finishes with mirror lag, legacy outbox, and derived-task backlog at zero.
-- [ ] The tagged 1.0 binary reads the winning mirrored manifest after the soak.
-- [ ] CAS soak JSON is schema 2, reports `success=true`, is bound to the
-      release commit, and is included in the release archive.
-- [ ] Formal rollback JSON is schema 1, reports `success=true`, is bound to the
-      release commit, and is included in the release archive.
+The [2.3.9 tag](validation-v2.3.9.md) did not pass all required gates and produced no release assets. Its tag remains unchanged.
 
-## Security
+## Previous 2.3.8 qualification
 
-- [ ] pprof is disabled or private and access-controlled on the admin/combined listener; never exposed on a separate data listener.
-- [ ] Gateway authenticates callers and overwrites `X-Tenant-ID`.
-- [ ] Admin paths require operator/admin RBAC and TLS.
-- [ ] Data/admin listeners, PostgreSQL, and object store are private.
-- [ ] 1.0 writer routes and write credentials are revoked before PG bootstrap.
+[2.3.8](validation-v2.3.8.md) passed all required exact-tag jobs, both thirty-minute
+soaks and independent downloaded-asset/runtime/fault probes. No gate waiver.
 
-## Rollout
+## Previous 2.3.6 qualification
 
-- [ ] PostgreSQL schema migration and coordinator backup are complete.
-- [ ] Existing manifests pass integrity audit and bootstrap dry-run.
-- [ ] Old writers are stopped before writing the coordination marker.
-- [ ] Start one PG writer, verify mirror lag zero, then scale to 2–8.
-- [ ] Route 1.0 readers only after mirror lag reaches zero.
-- [ ] Rollback rehearsal confirms legacy manifest equals PG head.
-- [ ] Rollback rehearsal report is bound to the release commit, fences stale
-      PostgreSQL writers, removes the marker conditionally, and proves a local
-      writer can advance the mirrored manifest.
-- [ ] Rollback reports zero legacy mirror lag and outbox backlog before local
-      writer traffic is restored.
+[2.3.6](validation-v2.3.6.md) passed every exact-tag gate, both thirty-minute
+soaks and independent downloaded-asset/runtime checks, without a waiver. Matched
+C3/C7 performance replay is separate from official release qualification; stale
+frequency and seconds-long tails remain explicit limitations.
+The [v2.3.5 failed tag](validation-v2.3.5.md) remains unreleased.
 
-## Artifact
+## Previous 2.3.4 qualification
 
-- [ ] Release archive contains binaries, checksums, build metadata, license,
-      changelog, SDKs, OpenAPI, Compose files, and operations docs.
-- [ ] Extracted binaries run `graphdb version` on every target architecture.
-- [ ] Container image digest and archive checksum are recorded.
+[2.3.4](validation-v2.3.4.md) passed every exact-tag gate, both thirty-minute
+soaks and independent downloaded-asset/runtime checks, without a waiver. The failed
+2.3.2/2.3.3 tags and their limits remain recorded; production latency is unqualified.
+
+## Previous 2.3.1 qualification
+
+[2.3.1](validation-v2.3.1.md) passed all exact-tag gates, both thirty-minute
+soaks, released-v2.3.0 rolling and independent downloaded-asset checks without
+a waiver. Seconds-long standalone/Raft tails remain explicitly recorded; this
+qualification does not establish production latency or capacity.
+
+## Previous release qualification
+
+[2.3.0](validation-v2.3.0.md) passed every exact-tag gate and downloaded-asset
+verification with no waiver. The immutable tag and packaged evidence identify the
+qualified binary; later documentation commits do not rebuild or replace it.
+
+## Historical 2.1.2 exception
+
+For [2.1.2](validation-v2.1.2.md), the release owner explicitly requested stopping
+the 30-minute workload and publishing after the other checks. That run is
+**not completed**, not passed. The tag workflow was cancelled after its static,
+HTTP and S3 jobs succeeded; the archive was built and verified separately.
+The default workflow still requires the soak. Record any release-specific waiver,
+actual job conclusions and missing validation in its notes and packaged report;
+never convert a skipped/cancelled check to PASS.
+
+The 2.1.2 capacity envelope remains `performance_unqualified`.
+
+## Runtime and compatibility
+
+- [ ] Standalone accepts local storage, local coordination, and `all`; complete Raft configuration enables the separate replicated path.
+- [ ] The data directory is exclusively locked; clean exit and process death permit reopening.
+- [ ] PostgreSQL-marked data is rejected without automatic takeover.
+- [ ] The local Parquet/WAL format introduced in 2.0, `data_hash` and matching SDKs pass; existing 2.0/2.1/2.2 directory reuse is documented.
+- [ ] `expected_version`, `min_version`, cursors, idempotency, and WAL state contracts pass.
+- [ ] File/parent-directory sync and publication failures preserve a readable committed head.
+- [ ] Restore/delete wait for active read views; GC defers pinned files without excluding new reads, including shared loads after HTTP cancellation.
+
+## Verification
+
+- [ ] Full unit/integration, vet, race, binary identity, and SDK gates pass.
+- [ ] Real HTTP direct/WAL ingest, queries, export, backup, restore, and restart pass.
+- [ ] The real TLS gateway rejects ordinary and encoded writes from readers, preserves authenticated tenant headers, and separates admin routes (`scripts/gateway_gate.sh`).
+- [ ] S3 snapshot gate passes multipart publication/cancellation, corrupt backup rejection, retry after reopen, and restore on an empty local directory.
+- [ ] Thirty-minute mixed workload with compact/GC/index rebuild passes, or its release-specific waiver and NOT COMPLETED status are explicitly recorded.
+- [ ] Focused performance reports state fixed inputs, warmup/measurement durations, repetitions, latency, published throughput, resources, and page-cache conditions; omitted large comparisons are explicit.
+- [ ] Targets in `release/capacity-envelope.yaml` pass, or inconclusive results and regressions are explicitly reported without a performance claim.
+
+## Deployment and artifact
+
+- [ ] Compose starts GraphDB with a persistent local volume and no external storage service.
+- [ ] The service account exclusively controls the data directory.
+- [ ] Gateway authentication overwrites `X-Tenant-ID`; admin endpoints and pprof are private.
+- [ ] English and Chinese instructions match the supported configuration.
+- [ ] Binary checksums, source revision/diff, and verification reports are retained. Record the image digest when distributing an image; record a separate documentation revision when applicable.
+- [ ] The release archive contains matching binaries, SDKs, OpenAPI, deployment examples, and evidence.
+
+## Optional Raft and sharding release
+
+- [ ] The candidate passes `scripts/raft_gate.sh` using real containers; retain the image ID, binary SHA256, per-scenario results and logs.
+- [ ] Standalone direct/WAL and Raft remain usable concurrently with independent directories.
+- [ ] Live network isolation rejects reads/writes at the old leader while the majority continues; accepted writes survive takeover and reconnect.
+- [ ] Large restore, replica replacement, shard addition, migration interruption/cancellation and old-directory role protection pass.
+  The large-restore fixture allows 120 seconds for each 4 MiB setup commit; ordinary and isolation probes retain their five-second client budget. Rolling gates observe gateway readiness after transfer before starting a non-idempotent operation; background requests keep their 25-second identity-preserving retry budget.
+- [ ] Thirty-minute Raft WAL mixed workload with compact, GC and index rebuild passes; record its actual size and rate without a capacity claim.
+- [ ] Three independent fault domains pass host-loss/network/recovery qualification, or record NOT RUN with the release boundary explicitly restricted.
+- [ ] Qualified rolling windows, separate protocol activation, unsupported downgrade combinations, protected private transport, redundant entry points and backup recovery are documented and validated for the deployment.
+- [ ] Include both Raft Compose examples, HAProxy configuration, gate fixtures and reports in the extracted release archive; validate their configuration there.
+
+See [Raft release readiness](raft-release-readiness.zh-CN.md) for current gaps and
+[operations](raft-operations.zh-CN.md) for the qualified upgrade boundary.
+
+## Main release
+
+- [ ] Fast-forward GitHub `main` to the verified standalone/Raft implementation; preserve historical tags.
+- [ ] Publish a new annotated tag matching `VERSION` on that commit.
+- [ ] Publish as a stable Release with `latest=true`, after gates pass or the release-specific exception is recorded as above.
+- [ ] Verify remote main/tag, workflow conclusions and SDK/module versions; verify GitHub Pages when site content changes.
+- [ ] Download published assets, verify both checksum layers and execute the matching binary.

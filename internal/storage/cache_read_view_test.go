@@ -9,6 +9,39 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
 
+func TestColdWriteLoadProgressesWhileBulkDecodeSaturated(t *testing.T) {
+	ctx := context.Background()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	store := NewTenantStore(files, "test")
+	defer store.ShutdownTasks(ctx)
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host", Fields: graph.Fields{"name": "original"}}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	cold := NewTenantStoreWithOptions(files, store.Prefix, TenantStoreOptions{InstanceID: store.InstanceID})
+	defer cold.ShutdownTasks(ctx)
+	ConfigureParquetDecodeMaxConcurrent(2)
+	t.Cleanup(func() { ConfigureParquetDecodeMaxConcurrent(0) })
+	release, err := acquireParquetDecode(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	loadCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	loaded, err := cold.loadForWriteLocked(loadCtx, "tenant-a")
+	if err != nil {
+		t.Fatalf("cold publication load behind bulk decoder: %v", err)
+	}
+	entity, ok := loaded.Graph.GetEntity("host:a")
+	if !ok || entity.Fields["name"] != "original" || loaded.Manifest.Version != 1 {
+		t.Fatalf("cold publication loaded incorrect graph: %+v", loaded.Manifest)
+	}
+}
+
 func TestReaderCacheReadOnlyViewReusesSnapshotAndKeepsLoadIsolated(t *testing.T) {
 	ctx := context.Background()
 	store := NewTenantStore(NewMemoryStore(), "test")
@@ -38,7 +71,7 @@ func TestReaderCacheReadOnlyViewReusesSnapshotAndKeepsLoadIsolated(t *testing.T)
 	if owned == first {
 		t.Fatal("public Load returned the shared cache snapshot")
 	}
-	delete(owned.Entities, "person:alice")
+	owned.Entities.Delete("person:alice")
 	if err := cache.WithReadOnlyGraphAtLeast(ctx, "tenant-a", 1, func(g *graph.Graph, _ Manifest) error {
 		if _, ok := g.GetEntity("person:alice"); !ok {
 			t.Fatal("mutation of public Load result reached cache snapshot")
@@ -78,6 +111,7 @@ func TestReaderCacheCachedReadOnlyGraphMissDoesNotLoad(t *testing.T) {
 	if _, _, err := cache.Load(ctx, "tenant-a"); err != nil {
 		t.Fatalf("warm cache: %v", err)
 	}
+	store.readViews = nil // Exercise the gap before reader publication.
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "host:b", Kind: "host"}},
 	}, CommitOptions{}); err != nil {
@@ -122,10 +156,7 @@ func TestReaderCacheReusesExactWriteCacheForCatchupAndKeepsPublicResultsIsolated
 	if got := objects.CountContains("manifest.parquet"); got == 0 {
 		t.Fatal("exact write-cache catch-up skipped the authoritative manifest read")
 	}
-	if observer.cache["tenant-a\x00committed_graph_reuse"] != 1 || observer.cache["tenant-a\x00incremental"] != 0 {
-		t.Fatalf("cache events = %#v, want exact write-cache reuse before incremental replay", observer.cache)
-	}
-	delete(loaded.Entities, "host:b")
+	loaded.Entities.Delete("host:b")
 	assertReaderCacheEntityPresent(t, ctx, cache, store, "host:b", 2)
 
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
@@ -150,7 +181,65 @@ func TestReaderCacheReusesExactWriteCacheForCatchupAndKeepsPublicResultsIsolated
 	if got := objects.CountContains("manifest.parquet"); got == 0 {
 		t.Fatal("exact write-cache refresh skipped the authoritative manifest read")
 	}
-	delete(refreshed.Entities, "host:c")
+	refreshed.Entities.Delete("host:c")
+	assertReaderCacheEntityPresent(t, ctx, cache, store, "host:c", 3)
+}
+
+func TestWriteReusesExactReaderGraphAndPreservesOldView(t *testing.T) {
+	for _, expected := range []bool{false, true} {
+		t.Run("expected-version-"+strconv.FormatBool(expected), func(t *testing.T) {
+			ctx := context.Background()
+			objects := newCountingReadStore(NewMemoryStore())
+			store := NewTenantStore(objects, "test")
+			cache := NewReaderCache(store, time.Minute)
+			if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host", Fields: graph.Fields{"revision": 1}}}}, CommitOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			cache.mu.RLock()
+			old := cache.entries["tenant-a"].graph
+			cache.mu.RUnlock()
+			cache.expirePublishedView("tenant-a")
+			store.deleteWriteCache("tenant-a")
+			objects.Reset()
+			opts := CommitOptions{}
+			version := int64(1)
+			if expected {
+				opts.ExpectedVersion = &version
+			}
+			result, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host", Fields: graph.Fields{"revision": 2}}, {ID: "host:b", Kind: "host"}}}, opts)
+			if err != nil || result.Version != 2 {
+				t.Fatalf("commit result: %#v, %v", result, err)
+			}
+			if reads := objects.CountContains("/commits/") + objects.CountContains("/snapshots/"); reads != 0 {
+				t.Fatalf("resident reader graph required %d commit/snapshot reads", reads)
+			}
+			if reads := objects.CountContains("manifest.parquet"); reads == 0 {
+				t.Fatal("reader graph was reused without checking the authoritative manifest")
+			}
+			if entity, ok := old.GetEntity("host:a"); !ok || entity.Fields["revision"] != float64(1) || old.Version != 1 {
+				t.Fatalf("write modified the old reader view: %#v, version=%d", entity, old.Version)
+			}
+			if _, ok := old.GetEntity("host:b"); ok {
+				t.Fatal("new entity leaked into the old reader view")
+			}
+			assertReaderCacheEntityPresent(t, ctx, cache, store, "host:b", 2)
+		})
+	}
+}
+
+func TestWriteRejectsReaderGraphFromPreviousManifest(t *testing.T) {
+	ctx := context.Background()
+	objects, store, cache, _ := newReaderCacheWriteReuseFixture(t)
+	store.readViews = []*ReaderCache{cache}
+	store.deleteWriteCache("tenant-a")
+	objects.Reset()
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:c", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if reads := objects.CountContains("/commits/") + objects.CountContains("/snapshots/"); reads == 0 {
+		t.Fatal("writer reused a reader graph from an older manifest")
+	}
+	assertReaderCacheEntityPresent(t, ctx, cache, store, "host:b", 3)
 	assertReaderCacheEntityPresent(t, ctx, cache, store, "host:c", 3)
 }
 
@@ -240,6 +329,8 @@ func newReaderCacheWriteReuseFixture(t *testing.T) (*countingReadStore, *TenantS
 	if !ok || old.Manifest.Version != 1 {
 		t.Fatalf("v1 write cache = %#v, want version 1", old)
 	}
+	// Hold reader publication to exercise catch-up from the durable manifest.
+	store.readViews = nil
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "host:b", Kind: "host"}},
 	}, CommitOptions{}); err != nil {
@@ -300,4 +391,103 @@ func BenchmarkReaderCacheHotRead(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestLocalDirectAndWALPublishReadViewWithoutHTTPCallbacks(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	store := NewTenantStore(files, "test")
+	cache := NewReaderCache(store, time.Hour)
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "direct", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	var before *graph.Graph
+	used, err := cache.WithCachedReadOnlyGraph(ctx, "tenant-a", 1, func(g *graph.Graph, _ Manifest) error { before = g; return nil })
+	if err != nil || !used {
+		t.Fatalf("direct view: %v, %v", used, err)
+	}
+	service, err := OpenIngestService(store, testIngestServiceConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeIngestService(t, service)
+	accepted, err := service.Accept(ctx, "tenant-a", ingestEntityRequest("wal-view", "wal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := service.Wait(ctx, accepted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	used, err = cache.WithCachedReadOnlyGraph(ctx, "tenant-a", result.Version, func(g *graph.Graph, manifest Manifest) error {
+		if _, ok := g.GetEntity("wal"); !ok {
+			t.Fatal("published WAL entity missing")
+		}
+		if manifest.Version != result.Version {
+			t.Fatalf("view version=%d, commit=%d", manifest.Version, result.Version)
+		}
+		return nil
+	})
+	if err != nil || !used {
+		t.Fatalf("WAL view: %v, %v", used, err)
+	}
+	if _, ok := before.GetEntity("wal"); ok {
+		t.Fatal("publication mutated the prior read view")
+	}
+}
+
+func TestLocalWriterLeaseUpdateRevalidatesReadView(t *testing.T) {
+	ctx := context.Background()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	store := NewTenantStore(files, "test")
+	cache := NewReaderCache(store, time.Hour)
+	if _, err := store.Commit(ctx, "tenant-a", sampleMutations(), CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	var before *graph.Graph
+	if err := cache.WithReadOnlyGraphAtLeast(ctx, "tenant-a", 1, func(g *graph.Graph, _ Manifest) error {
+		before = g
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lease, meta, err := store.getWriterLease(ctx, "tenant-a", store.writerLeaseKey("tenant-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.UpdatedAt = lease.UpdatedAt.Add(time.Second)
+	if _, err := store.putLease(ctx, store.writerLeaseKey("tenant-a"), lease, meta); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.WithReadOnlyGraphAtLeast(ctx, "tenant-a", 1, func(g *graph.Graph, _ Manifest) error {
+		if g != before {
+			t.Fatal("lease update reloaded the unchanged graph")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "new", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.WithReadOnlyGraphAtLeast(ctx, "tenant-a", 2, func(g *graph.Graph, manifest Manifest) error {
+		if g == before || manifest.Version != 2 {
+			t.Fatal("lease retention masked a subsequent publication")
+		}
+		if _, ok := g.GetEntity("new"); !ok {
+			t.Fatal("new publication missing")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }

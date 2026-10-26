@@ -36,7 +36,7 @@ func parseCursor(raw string) (cursorState, error) {
 	if cursor.Offset < 0 {
 		return cursorState{}, fmt.Errorf("%w: invalid cursor offset", ErrInvalid)
 	}
-	if cursor.After != "" && cursor.Version <= 0 {
+	if cursor.Version <= 0 {
 		return cursorState{}, fmt.Errorf("%w: cursor version is required", ErrInvalid)
 	}
 	if cursor.Order != "" {

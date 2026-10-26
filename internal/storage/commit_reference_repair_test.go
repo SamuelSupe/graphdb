@@ -264,7 +264,7 @@ func TestRepairAllCommitReferencesRepairsMissingRelationTypeEdges(t *testing.T) 
 		len(repairedManifest.CommitKeys) != 0 || len(repairedManifest.CommitSegments) != 0 {
 		t.Fatalf("repaired manifest = %#v", repairedManifest)
 	}
-	if len(g.Edges) != 0 {
+	if g.Edges.Len() != 0 {
 		t.Fatalf("invalid edges remain: %#v", g.Edges)
 	}
 	for _, entityID := range []string{"host:a", "host:b"} {

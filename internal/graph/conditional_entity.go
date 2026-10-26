@@ -332,7 +332,7 @@ func (g *Graph) applyConditionalEntityMutation(
 	if entityID == "" {
 		return nil
 	}
-	current, ok := g.Entities[entityID]
+	current, ok := g.Entities.Get(entityID)
 	if !ok || (normalized.Kind != "" && current.Kind != normalized.Kind) || !entityConditionMatches(current, normalized.Condition) {
 		return nil
 	}
@@ -391,7 +391,7 @@ func (g *Graph) applyConditionalEntityMutation(
 	}
 	g.removeEntityFromIndexes(entityID, current)
 	clearEntityWriteMetadata(&next)
-	g.Entities[entityID] = next
+	g.Entities.Set(entityID, next)
 	g.addEntityToIndexes(entityID, next)
 	uniqueValidator.add(next)
 	affected.add(entityID)

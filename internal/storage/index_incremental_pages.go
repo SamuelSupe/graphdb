@@ -7,196 +7,181 @@ import (
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 )
 
 func (s *TenantStore) buildIncrementalEntityPages(ctx context.Context, tenantID string, previousVersion int64, previous []EntityPageSpec, before *graph.Graph, after *graph.Graph, entityIDs []string, version int64, now time.Time) ([]EntityPageData, []EntityPageSpec, error) {
 	if before.Version != previousVersion || after.Version != version {
 		return nil, nil, fmt.Errorf("incremental entity pages require graph versions %d and %d", previousVersion, version)
 	}
-	entityPagesSpan := trace.SpanFromContext(ctx)
-	entityPagesSpan.SetAttributes(
-		attribute.String("graphdb.index_update.entity_pages.build_source", "graph"),
-		attribute.Int("graphdb.index_update.entity_pages.object_loads", 0),
-		attribute.Int("graphdb.index_update.entity_pages.parquet_decodes", 0),
-	)
-
-	_, planSpan := startStorageSpan(ctx, "graphdb.storage.index_update.entity_pages.plan",
-		tenantTraceAttr(tenantID),
-		attribute.Int("graphdb.index_update.entity_pages.affected_entities", len(entityIDs)),
-		attribute.Int("graphdb.index_update.entity_pages.previous_specs", len(previous)),
-	)
-	changedByShard := map[string][]string{}
-	for _, entityID := range entityIDs {
-		_, oldOK := before.Entities[entityID]
-		_, newOK := after.Entities[entityID]
-		if !oldOK && !newOK {
-			continue
+	for _, spec := range previous {
+		if (hasIndexRanges(spec.Objects) && !s.WriteIndexRangePages) || (!hasIndexRanges(spec.Objects) && spec.Codec != parquetEntitySingleCodec) {
+			return nil, nil, fmt.Errorf("legacy entity pages require a controlled rebuild")
 		}
-		shard := entityShardID(entityID)
-		changedByShard[shard] = append(changedByShard[shard], entityID)
 	}
-	shards := sortedStringKeys(changedByShard)
-	planSpan.SetAttributes(
-		attribute.Int("graphdb.index_update.entity_pages.changed_shards", len(shards)),
-		attribute.Int("graphdb.index_update.entity_pages.previous_pages_to_load", 0),
-	)
-	endStorageSpan(planSpan, nil)
-	if len(shards) == 0 {
+	previousByShard := entityPageSpecMap(IndexCatalog{EntityPages: previous})
+	changed := map[string][]string{}
+	for _, id := range entityIDs {
+		_, oldOK := before.Entities.Get(id)
+		_, newOK := after.Entities.Get(id)
+		if oldOK || newOK {
+			shard := entityShardID(id)
+			changed[shard] = append(changed[shard], id)
+		}
+	}
+	if len(changed) == 0 {
 		return nil, previous, ctx.Err()
 	}
-
-	// The commit already owns the authoritative graph. Rebuilding only the
-	// affected shards avoids reading and decoding their previous packed pages.
-	_, collectSpan := startStorageSpan(ctx, "graphdb.storage.index_update.entity_pages.collect_from_graph",
-		tenantTraceAttr(tenantID),
-		attribute.Int64("graphdb.index_update.entity_pages.source_version", after.Version),
-		attribute.Int("graphdb.index_update.entity_pages.changed_shards", len(shards)),
-	)
-	entitiesByShard := make(map[string][]graph.Entity, len(shards))
-	checked, collected := 0, 0
-	finishCollectSpan := func(collectErr error) {
-		collectSpan.SetAttributes(
-			attribute.Bool("graphdb.index_update.phase_success", collectErr == nil),
-			attribute.Int("graphdb.index_update.entity_pages.graph_entities_scanned", checked),
-			attribute.Int("graphdb.index_update.entity_pages.entities_collected", collected),
-		)
-		if collectErr != nil {
-			collectSpan.SetAttributes(attribute.String("graphdb.index_update.phase_failure_reason", collectErr.Error()))
-		}
-		// The caller may recover an incremental-build failure with a full rebuild.
-		endStorageSpan(collectSpan, nil)
-	}
-	for id, entity := range after.Entities {
-		checked++
-		if checked&255 == 0 {
-			if err := ctx.Err(); err != nil {
-				finishCollectSpan(err)
-				return nil, nil, err
-			}
-		}
-		shard := entityShardID(id)
-		if _, changed := changedByShard[shard]; changed {
-			entitiesByShard[shard] = append(entitiesByShard[shard], graph.CopyEntity(entity))
-			collected++
-		}
-	}
-	finishCollectSpan(nil)
-
-	_, mergeSpan := startStorageSpan(ctx, "graphdb.storage.index_update.entity_pages.merge_changes",
-		tenantTraceAttr(tenantID),
-		attribute.Int("graphdb.index_update.entity_pages.changed_shards", len(shards)),
-		attribute.Int("graphdb.index_update.entity_pages.affected_entities", len(entityIDs)),
-		attribute.Int("graphdb.index_update.entity_pages.entities_collected", collected),
-	)
-	pages := make([]EntityPageData, 0, len(shards))
-	removed := map[string]struct{}{}
-	outputEntities := 0
-	for _, shard := range shards {
+	replacements := map[string]EntityPageSpec{}
+	removed := map[string]bool{}
+	var pages []EntityPageData
+	for _, shard := range sortedStringKeys(changed) {
 		if err := ctx.Err(); err != nil {
-			mergeSpan.SetAttributes(
-				attribute.Bool("graphdb.index_update.phase_success", false),
-				attribute.String("graphdb.index_update.phase_failure_reason", err.Error()),
-			)
-			endStorageSpan(mergeSpan, nil)
 			return nil, nil, err
 		}
-		entities := entitiesByShard[shard]
-		if len(entities) == 0 {
-			removed[shard] = struct{}{}
-			continue
+		old, exists := previousByShard[shard]
+		ranged := hasIndexRanges(old.Objects)
+		objects := old.Objects
+		if ranged {
+			if err := validateRangeObjects(objects, old.EntityCount, old.ContentHash); err != nil {
+				return nil, nil, err
+			}
+		} else {
+			objects = []IndexObject{{}}
 		}
-		page := EntityPageData{
-			LayoutVersion: CurrentObjectLayoutVersion,
-			TenantID:      tenantID,
-			Shard:         shard,
-			Entities:      entities,
-			Version:       version,
-			UpdatedAt:     now,
+		byRange := map[int][]string{}
+		for _, id := range changed[shard] {
+			n := 0
+			if ranged {
+				n = rangeObjectIndex(objects, id)
+			}
+			byRange[n] = append(byRange[n], id)
 		}
-		outputEntities += len(page.Entities)
-		pages = append(pages, page)
+		var nextObjects []IndexObject
+		shrank := map[string]bool{}
+		var nextLegacy EntityPageSpec
+		for n, object := range objects {
+			ids, touched := byRange[n]
+			if !touched {
+				nextObjects = append(nextObjects, object)
+				continue
+			}
+			rows := map[string]graph.Entity{}
+			if exists {
+				partSpec := old
+				if ranged {
+					partSpec = entityRangeSpec(old, object)
+				}
+				part, _, ok, err := s.borrowValidatedParquetEntityPageObject(ctx, tenantID, previousVersion, partSpec)
+				if err != nil {
+					return nil, nil, err
+				}
+				if !ok {
+					return nil, nil, fmt.Errorf("previous entity page is unavailable")
+				}
+				routing, _ := decodeIndexRange(object.Role)
+				for _, entity := range part.Entities {
+					if ranged && !routing.contains(entity.ID) {
+						return nil, nil, fmt.Errorf("record is outside its previous index range")
+					}
+					rows[entity.ID] = entity
+				}
+			}
+			for _, id := range ids {
+				if entity, ok := after.Entities.Get(id); ok {
+					rows[id] = entity
+				} else {
+					delete(rows, id)
+				}
+			}
+			if len(rows) == 0 {
+				continue
+			}
+			page := EntityPageData{LayoutVersion: CurrentObjectLayoutVersion, TenantID: tenantID, Shard: shard, Version: version, UpdatedAt: now, hashCanonical: true}
+			if ranged {
+				page.pageRole = object.Role
+			}
+			for _, entity := range rows {
+				page.Entities = append(page.Entities, entity)
+				page.hashCanonical = page.hashCanonical && graphEntityHashCanonical(entity)
+			}
+			sort.Slice(page.Entities, func(i, j int) bool { return page.Entities[i].ID < page.Entities[j].ID })
+			parts := []EntityPageData{page}
+			var err error
+			if s.WriteIndexRangePages {
+				parts, err = prepareBoundedEntityPages(s.rangeEncodeContext(ctx), tenantID, parts)
+			}
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, part := range parts {
+				part.logicalContentHash = entityPageContentHash(part)
+				if part.pageRole == "" {
+					nextLegacy = entityPageSpecs([]EntityPageData{part})[0]
+					if old.ContentHash == nextLegacy.ContentHash {
+						nextLegacy.Objects = append([]IndexObject(nil), old.Objects...)
+					}
+					pages = append(pages, part)
+				} else {
+					next := IndexObject{Role: part.pageRole, Key: s.parquetEntityPageVersionKey(tenantID, version, boundedPageObjectID(shard, part.logicalContentHash)), RowCount: len(part.Entities), ContentHash: part.logicalContentHash, SchemaHash: parquetEntityPageSchemaHash()}
+					if ranged && object.ContentHash == next.ContentHash && object.SchemaHash == next.SchemaHash {
+						next = object
+					} else {
+						pages = append(pages, part)
+					}
+					nextObjects = append(nextObjects, next)
+					if ranged && len(parts) == 1 && rangePageShrank(object, next) {
+						shrank[next.ContentHash] = true
+					}
+				}
+			}
+		}
+		if len(nextObjects) > 0 {
+			if len(shrank) > 0 {
+				var err error
+				nextObjects, pages, err = s.mergeEntityRanges(ctx, tenantID, version, old, nextObjects, pages, shrank)
+				if err != nil {
+					return nil, nil, err
+				}
+			}
+			routing, _ := decodeIndexRange(nextObjects[0].Role)
+			routing.Lower = ""
+			nextObjects[0].Role = encodeRangeRole(routing)
+			spec := EntityPageSpec{Shard: shard, Format: IndexFormatParquet, Objects: nextObjects, UpdatedAt: now}
+			for _, object := range nextObjects {
+				spec.EntityCount += object.RowCount
+			}
+			replacements[shard] = spec
+		} else if nextLegacy.EntityCount > 0 {
+			replacements[shard] = nextLegacy
+		} else {
+			removed[shard] = true
+		}
 	}
-	mergeSpan.SetAttributes(
-		attribute.Bool("graphdb.index_update.phase_success", true),
-		attribute.Int("graphdb.index_update.entity_pages.pages_built", len(pages)),
-		attribute.Int("graphdb.index_update.entity_pages.pages_removed", len(removed)),
-		attribute.Int("graphdb.index_update.entity_pages.entities_output", outputEntities),
-	)
-	endStorageSpan(mergeSpan, nil)
-
-	_, sortSpan := startStorageSpan(ctx, "graphdb.storage.index_update.entity_pages.sort",
-		tenantTraceAttr(tenantID),
-		attribute.Int("graphdb.index_update.entity_pages.pages", len(pages)),
-		attribute.Int("graphdb.index_update.entity_pages.entities", outputEntities),
-	)
-	for i := range pages {
-		sort.Slice(pages[i].Entities, func(left, right int) bool {
-			return pages[i].Entities[left].ID < pages[i].Entities[right].ID
-		})
+	mini := IndexCatalog{Version: version}
+	for _, shard := range sortedEntityPageSpecKeys(replacements) {
+		mini.EntityPages = append(mini.EntityPages, replacements[shard])
 	}
-	endStorageSpan(sortSpan, nil)
-
-	_, hashSpan := startStorageSpan(ctx, "graphdb.storage.index_update.entity_pages.content_hash",
-		tenantTraceAttr(tenantID),
-		attribute.Int("graphdb.index_update.entity_pages.pages", len(pages)),
-		attribute.Int("graphdb.index_update.entity_pages.entities", outputEntities),
-	)
-	rawSpecs := make([]EntityPageSpec, 0, len(pages))
-	for i := range pages {
-		pages[i].logicalContentHash = entityPageContentHash(pages[i])
-		rawSpecs = append(rawSpecs, EntityPageSpec{
-			Shard:       pages[i].Shard,
-			EntityCount: len(pages[i].Entities),
-			ContentHash: pages[i].logicalContentHash,
-			UpdatedAt:   now,
-		})
-	}
-	endStorageSpan(hashSpan, nil)
-
-	_, decorateSpan := startStorageSpan(ctx, "graphdb.storage.index_update.entity_pages.decorate_catalog",
-		tenantTraceAttr(tenantID),
-		attribute.Int("graphdb.index_update.entity_pages.page_specs", len(rawSpecs)),
-	)
-	mini := IndexCatalog{Version: version, EntityPages: rawSpecs}
 	s.decorateIndexCatalog(&mini, tenantID)
-	endStorageSpan(decorateSpan, nil)
-
-	_, specsSpan := startStorageSpan(ctx, "graphdb.storage.index_update.entity_pages.merge_specs",
-		tenantTraceAttr(tenantID),
-		attribute.Int("graphdb.index_update.entity_pages.previous_specs", len(previous)),
-		attribute.Int("graphdb.index_update.entity_pages.replacement_specs", len(mini.EntityPages)),
-	)
-	decorated := entityPageSpecMap(mini)
-	next := make([]EntityPageSpec, 0, len(previous)+len(decorated))
+	replacements = entityPageSpecMap(mini)
+	next := make([]EntityPageSpec, 0, len(previous)+len(replacements))
 	for _, spec := range previous {
-		if _, deleted := removed[spec.Shard]; deleted {
+		if removed[spec.Shard] {
 			continue
 		}
-		if replacement, ok := decorated[spec.Shard]; ok {
-			if replacement.ContentHash == spec.ContentHash && replacement.SchemaHash == spec.SchemaHash {
+		if replacement, ok := replacements[spec.Shard]; ok {
+			if !hasIndexRanges(replacement.Objects) && replacement.ContentHash == spec.ContentHash && replacement.SchemaHash == spec.SchemaHash {
 				replacement.Objects = append([]IndexObject(nil), spec.Objects...)
 			}
 			next = append(next, replacement)
-			delete(decorated, spec.Shard)
-			continue
+			delete(replacements, spec.Shard)
+		} else {
+			next = append(next, spec)
 		}
-		next = append(next, spec)
 	}
-	for _, shard := range sortedEntityPageSpecKeys(decorated) {
-		next = append(next, decorated[shard])
+	for _, shard := range sortedEntityPageSpecKeys(replacements) {
+		next = append(next, replacements[shard])
 	}
-	specsSpan.SetAttributes(attribute.Int("graphdb.index_update.entity_pages.next_specs", len(next)))
-	endStorageSpan(specsSpan, nil)
-
-	entityPagesSpan.SetAttributes(
-		attribute.Int("graphdb.index_update.entity_pages.changed_shards", len(shards)),
-		attribute.Int("graphdb.index_update.entity_pages.pages_built", len(pages)),
-		attribute.Int("graphdb.index_update.entity_pages.graph_entities_scanned", checked),
-		attribute.Int("graphdb.index_update.entity_pages.entities_output", outputEntities),
-	)
-	return pages, next, nil
+	return pages, next, ctx.Err()
 }
 
 func sortedEntityPageSpecKeys(values map[string]EntityPageSpec) []string {

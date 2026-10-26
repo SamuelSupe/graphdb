@@ -1,16 +1,147 @@
 package storage
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sync"
 	"testing"
+	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
+
+func TestCaseInsensitiveFilesystemRejectsTenantAliases(t *testing.T) {
+	root := t.TempDir()
+	probe := filepath.Join(root, "CaseProbe")
+	if err := os.Mkdir(probe, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "caseprobe")); os.IsNotExist(err) {
+		t.Skip("requires case-insensitive filesystem")
+	}
+	files, err := OpenFileStore(filepath.Join(root, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	store := NewTenantStore(files, "test")
+	defer store.ShutdownTasks(context.Background())
+	ctx := context.Background()
+	if _, err := store.Commit(ctx, "TenantA", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:secret", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RebuildIndexes(ctx, "TenantA"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.Load(ctx, "tenanta"); err == nil {
+		t.Fatal("alias read source graph")
+	}
+	if _, err := store.GetIndexCatalog(ctx, "tenanta"); err == nil {
+		t.Fatal("alias read source catalog")
+	}
+	if _, err := store.CreateTenant(ctx, "tenanta", TenantCreateOptions{}); err == nil {
+		t.Fatal("alias created a conflicting tenant")
+	}
+	if _, err := store.PurgeTenant(ctx, "tenanta", true); err == nil {
+		t.Fatal("alias purged source tenant")
+	}
+	g, _, err := store.Load(ctx, "TenantA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := g.GetEntity("host:secret"); !ok {
+		t.Fatal("source tenant changed")
+	}
+	keep := 37
+	legacy := tenantConfigRecord{Config: DefaultTenantConfig()}
+	legacy.Config.Maintenance.KeepSnapshots = &keep
+	data, err := marshalParquetTenantConfig(ctx, legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := files.Put(ctx, store.tenantConfigKey("TenantA"), data); err != nil {
+		t.Fatal(err)
+	}
+	if config, configured, err := store.GetTenantConfig(ctx, "tenanta"); err == nil {
+		t.Fatalf("alias exposed legacy tenant config: configured=%v config=%+v", configured, config)
+	}
+
+}
+
+func BenchmarkFileStoreExistingParentWalk(b *testing.B) {
+	files := NewFileStore(b.TempDir())
+	for i := range 32 {
+		if err := files.Put(context.Background(), fmt.Sprintf("tenants/t%d/objects/seed", i), []byte("seed")); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			name := filepath.Join(files.root, fmt.Sprintf("tenants/t%d/objects/next", i%32))
+			if err := files.ensureSafeParent(name, nil); err != nil {
+				b.Error(err)
+			}
+			i++
+		}
+	})
+}
+
+func TestFileStorePagesPreserveKeyOrderAndExcludeNewGCCandidates(t *testing.T) {
+	ctx := context.Background()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	want := []string{"objects/a.parquet", "objects/a/one", "objects/a/two", "objects/a0", "objects/b/one"}
+	for _, key := range want {
+		if err := files.Put(ctx, key, []byte(key)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cutoff := time.Now()
+	if err := files.Put(ctx, "objects/a/new", []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	// Make the boundary independent of the filesystem timestamp resolution.
+	newPath, _ := files.path("objects/a/new")
+	if err := os.Chtimes(newPath, cutoff.Add(time.Second), cutoff.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	ctx = context.WithValue(ctx, fileListBeforeKey{}, cutoff)
+	ctx = context.WithValue(ctx, fileListDirectoriesKey{}, make(fileListDirectories))
+	var got []string
+	cursor := ""
+	for {
+		page, next, err := files.ListPage(ctx, "objects/", cursor, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, object := range page {
+			got = append(got, object.Key)
+		}
+		if next == "" {
+			break
+		}
+		if next <= cursor {
+			t.Fatal("cursor did not advance")
+		}
+		cursor = next
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("pages = %v, want %v", got, want)
+	}
+}
 
 func TestObjectStoresHonorCanceledContext(t *testing.T) {
 	stores := []struct {
@@ -564,5 +695,642 @@ func TestFileStoreListRejectsSymlinkRoot(t *testing.T) {
 	store := NewFileStore(linkRoot)
 	if objects, err := store.List(ctx, ""); err == nil {
 		t.Fatalf("list through symlink root objects=%#v, want rejection", objects)
+	}
+}
+
+func TestFileStoreExclusiveRuntime(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	files, err := OpenFileStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	if _, err := OpenFileStore(root); !errors.Is(err, ErrDataDirectoryLocked) {
+		t.Fatalf("second open: %v", err)
+	}
+	meta, err := files.PutConditional(ctx, "tenant/head", []byte("first"), PutCondition{IfNoneMatch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := files.Head(ctx, "tenant/head"); err != nil {
+		t.Fatal(err)
+	}
+	next, err := files.PutConditional(ctx, "tenant/head", []byte("other"), PutCondition{IfMatch: meta.ETag})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := files.PutConditional(ctx, "tenant/head", []byte("stale"), PutCondition{IfMatch: meta.ETag}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale write: %v", err)
+	}
+	got, err := files.Head(ctx, "tenant/head")
+	if err != nil || got.ETag != next.ETag {
+		t.Fatalf("cached head after replacement: %+v %v", got, err)
+	}
+	files.Close()
+	reopened, err := OpenFileStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	data, err := reopened.Get(ctx, "tenant/head")
+	if err != nil || string(data) != "other" {
+		t.Fatalf("reopen: %q %v", data, err)
+	}
+}
+
+func TestFileStoreProcessDeathReleasesDirectory(t *testing.T) {
+	if root := os.Getenv("GRAPHDB_TEST_DISK_CHILD"); root != "" {
+		files, err := OpenFileStore(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := files.Put(context.Background(), "confirmed", []byte("durable")); err != nil {
+			t.Fatal(err)
+		}
+		view, err := files.CaptureObjectView(context.Background(), []string{"confirmed"}, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		temporary, err := view.CreateTemp()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := temporary.Write([]byte("unfinished export")); err != nil {
+			t.Fatal(err)
+		}
+		stop := make(chan os.Signal, 1)
+		signal.Notify(stop, os.Interrupt)
+		defer signal.Stop(stop)
+		fmt.Println("ready")
+		<-stop
+	}
+	root := t.TempDir()
+	unowned := filepath.Join(root, ".snapshot-view-unowned")
+	if err := os.Mkdir(unowned, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unowned, "keep"), []byte("unrelated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFileStoreProcessDeathReleasesDirectory$")
+	child.Env = append(os.Environ(), "GRAPHDB_TEST_DISK_CHILD="+root)
+	stdout, err := child.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.Stderr = os.Stderr
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer child.Process.Kill()
+	scanner := bufio.NewScanner(stdout)
+	if !scanner.Scan() || scanner.Text() != "ready" {
+		t.Fatalf("child startup: %s %v", scanner.Text(), scanner.Err())
+	}
+	if _, err := OpenFileStore(root); !errors.Is(err, ErrDataDirectoryLocked) {
+		t.Fatalf("process lock: %v", err)
+	}
+	if views, err := filepath.Glob(filepath.Join(root, ".snapshot-view-*")); err != nil || len(views) != 2 {
+		t.Fatalf("locked open removed the live export: %v %v", views, err)
+	}
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = child.Wait()
+	files, err := OpenFileStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	data, err := files.Get(ctx, "confirmed")
+	if err != nil || string(data) != "durable" {
+		t.Fatalf("confirmed write after process death: %q %v", data, err)
+	}
+	if views, err := filepath.Glob(filepath.Join(root, ".snapshot-view-*")); err != nil || len(views) != 1 {
+		t.Fatalf("abandoned export survived restart: %v %v", views, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(unowned, "keep")); err != nil || string(data) != "unrelated" {
+		t.Fatalf("restart changed an unowned directory: %q %v", data, err)
+	}
+}
+
+func TestFileStoreLocalReadViewsAndInvalidation(t *testing.T) {
+	ctx := context.Background()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	objects := NewMeteredObjectStore(NewReadProtectedObjectStore(files, ReadProtectionConfig{MaxConcurrent: 4}), nil, nil)
+	store := NewTenantStore(objects, "graphdb")
+	cache := NewReaderCache(store, time.Hour)
+	if _, err := store.InitTenant(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cache.Load(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	result, err := store.CommitWithReport(ctx, "a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "one", Kind: "host"}}}, CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, manifest, err := cache.Load(ctx, "a")
+	if err != nil || manifest.Version != result.Version {
+		t.Fatalf("published view: %+v %v", manifest, err)
+	}
+	if _, ok := got.GetEntity("one"); !ok {
+		t.Fatal("new graph not visible")
+	}
+	release, err := store.PinReadView(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	timeout, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer cancel()
+	if _, err := store.lockReadViews(timeout, "a", true); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("maintenance raced active view: %v", err)
+	}
+	other, err := store.lockReadViews(ctx, "b", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other()
+	release()
+	exclusive, err := store.lockReadViews(ctx, "a", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exclusive()
+	if _, err := store.Compact(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	cache.mu.RLock()
+	_, retained := cache.entries["a"]
+	cache.mu.RUnlock()
+	if !retained {
+		t.Fatal("compaction discarded the fixed graph needed for incremental catch-up")
+	}
+	if _, _, err := cache.Load(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	store.deleteWriteCache("a")
+	cache.Invalidate("a")
+	got, _, err = cache.Load(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got.GetEntity("one"); !ok {
+		t.Fatal("random-read snapshot lost entity")
+	}
+}
+
+func TestLocalReadViewGateAdmitsReadersBetweenMaintenanceWriters(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	store := NewTenantStore(files, "test")
+	first, err := store.lockReadViews(ctx, "tenant-a", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first = sync.OnceFunc(first)
+	defer first()
+	entered := make(chan bool, 2)
+	for _, write := range []bool{true, false} {
+		go func() {
+			release, err := store.lockReadViews(ctx, "tenant-a", write)
+			if err != nil {
+				return
+			}
+			defer release()
+			entered <- write
+			<-ctx.Done()
+		}()
+	}
+	for {
+		files.runtime.mu.Lock()
+		gate := files.runtime.views[store.tenantObjectPrefix("tenant-a")]
+		queued := gate.refs == 3
+		files.runtime.mu.Unlock()
+		if queued {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal(ctx.Err())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	first()
+	select {
+	case write := <-entered:
+		if write {
+			t.Fatal("another maintenance writer overtook the queued reader")
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	cancel()
+}
+
+func TestLocalReadViewGateCanceledWriterYieldsToReaders(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { files.Close() })
+	store := NewTenantStore(files, "test")
+	pinned, err := store.PinReadView(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pinned()
+	attempt, cancelAttempt := context.WithCancel(ctx)
+	defer cancelAttempt()
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	defer cancel()
+	entered := make(chan bool, 3)
+	for i := 0; i < 3; i++ {
+		workerCtx, write := ctx, i < 2
+		if i == 0 {
+			workerCtx = attempt
+		}
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			release, err := store.lockReadViews(workerCtx, "tenant-a", write)
+			if err != nil {
+				return
+			}
+			defer release()
+			entered <- write
+		}()
+		for {
+			files.runtime.mu.Lock()
+			gate := files.runtime.views[store.tenantObjectPrefix("tenant-a")]
+			queued := gate.waiting == i+1
+			if !write {
+				queued = gate.waitingReaders == 1
+			}
+			files.runtime.mu.Unlock()
+			if queued {
+				break
+			}
+			if ctx.Err() != nil {
+				t.Fatal(ctx.Err())
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	cancelAttempt()
+	select {
+	case write := <-entered:
+		if write {
+			t.Fatal("maintenance passed a pinned read view")
+		}
+	case <-ctx.Done():
+		t.Fatal("remaining maintenance waiter blocked the queued reader after cancellation")
+	}
+}
+
+func TestFileStoreRandomParquetReadAndCancellation(t *testing.T) {
+	ctx := context.Background()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	page := EntityPageData{LayoutVersion: CurrentObjectLayoutVersion, TenantID: "a", Shard: "00", Version: 1, Entities: []graph.Entity{{ID: "one", Kind: "host", Fields: graph.Fields{"name": "example"}}}}
+	data, err := marshalParquetEntityPage(ctx, page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := files.Put(ctx, "page.parquet", data); err != nil {
+		t.Fatal(err)
+	}
+	expected, err := decodeParquetEntityPage(ctx, data, "a", "00", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := openFileReader(ctx, files, "page.parquet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	actual, err := decodeParquetEntityPageReader(ctx, borrowedParquetSource{reader}, "a", "00", 1)
+	if err != nil || !reflect.DeepEqual(actual, expected) {
+		t.Fatalf("random read differs: %v", err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	handle, err := files.OpenReader(canceled, "page.parquet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if _, err := handle.ReadAt(make([]byte, 4), 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled read: %v", err)
+	}
+	if err := handle.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFileStoreFailedBatchKeepsPublishedHead(t *testing.T) {
+	for _, stage := range []string{"data", "directory", "manifest"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx := context.Background()
+			root := t.TempDir()
+			files, err := OpenFileStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer files.Close()
+			if err := files.Put(ctx, "head", []byte("old")); err != nil {
+				t.Fatal(err)
+			}
+			store := NewTenantStore(files, "")
+			err = store.runFileWriteJobs(ctx, 1, func(ctx context.Context, _ int) error {
+				if stage == "data" {
+					return files.Put(ctx, "../invalid", []byte("new"))
+				}
+				if err := files.Put(ctx, "new/data", []byte("new")); err != nil {
+					return err
+				}
+				if stage == "directory" {
+					// Simulate a directory becoming unavailable before its durability barrier.
+					return os.Rename(filepath.Join(root, "new"), filepath.Join(root, "orphan"))
+				}
+				return nil
+			})
+			if err == nil {
+				_, err = files.PutConditional(ctx, "head", []byte("new"), PutCondition{IfMatch: "wrong-generation"})
+			}
+			if err == nil {
+				t.Fatal("failed publication reported success")
+			}
+			if err := files.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := OpenFileStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			data, err := reopened.Get(ctx, "head")
+			if err != nil || string(data) != "old" {
+				t.Fatalf("old head lost after %s failure: %q %v", stage, data, err)
+			}
+		})
+	}
+}
+
+func TestFileStoreDeleteBatchReportsDirectoryBarrierFailure(t *testing.T) {
+	for _, canceled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("canceled_%t", canceled), func(t *testing.T) {
+			root := t.TempDir()
+			files, err := OpenFileStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer files.Close()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if err := files.Put(ctx, "parts/obsolete", []byte("old")); err != nil {
+				t.Fatal(err)
+			}
+			store := NewTenantStore(files, "")
+			err = store.runFileWriteJobs(ctx, 1, func(ctx context.Context, _ int) error {
+				if err := files.Delete(ctx, "parts/obsolete"); err != nil {
+					return err
+				}
+				if err := os.Rename(filepath.Join(root, "parts"), filepath.Join(root, "unavailable")); err != nil {
+					return err
+				}
+				if canceled {
+					cancel()
+					return ctx.Err()
+				}
+				return nil
+			})
+			if !errors.Is(err, os.ErrNotExist) || (canceled && !errors.Is(err, context.Canceled)) {
+				t.Fatalf("delete batch lost its durability failure: %v", err)
+			}
+			if err := os.Rename(filepath.Join(root, "unavailable"), filepath.Join(root, "parts")); err != nil {
+				t.Fatal(err)
+			}
+			if err := files.syncPendingDirectories(); err != nil {
+				t.Fatalf("retry directory barrier: %v", err)
+			}
+			if _, err := files.Get(context.Background(), "parts/obsolete"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("deleted file reappeared: %v", err)
+			}
+		})
+	}
+}
+
+func TestFileStoreReadViewSurvivesCallerCancellation(t *testing.T) {
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	store := NewTenantStore(files, "graphdb")
+	ctx, cancel := context.WithCancel(context.Background())
+	view, releaseRequest, err := store.ReadViewContext(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, releaseLoad, err := store.ReadViewContext(context.WithoutCancel(view), "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	releaseRequest()
+	timeout, stop := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer stop()
+	if _, err := store.lockReadViews(timeout, "a", true); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("GC entered while shared load was active: %v", err)
+	}
+	releaseLoad()
+	release, err := store.lockReadViews(context.Background(), "a", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+}
+
+func TestFileStoreManifestCacheTracksPublication(t *testing.T) {
+	ctx := context.Background()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	store := NewTenantStore(files, "graphdb")
+	if _, err := store.InitTenant(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	first, meta, err := store.getManifest(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, generation, _, err := files.cachedManifest(ctx, store.manifestKey("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := store.CommitWithReport(ctx, "a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "one", Kind: "host"}}}, CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files.cacheManifest(store.manifestKey("a"), first, meta, generation, false)
+	// A delayed wrapping-cache read can start after the file generation changes
+	// and still return the old bytes. It must not overwrite the published head.
+	_, _, generation, _, err = files.cachedManifest(ctx, store.manifestKey("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files.cacheManifest(store.manifestKey("a"), first, meta, generation, false)
+	current, err := store.CurrentManifest(ctx, "a")
+	if err != nil || current.Version != result.Version {
+		t.Fatalf("stale load replaced published head: %+v %v", current, err)
+	}
+	data, err := files.Get(ctx, store.manifestKey("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted, err := decodeParquetManifest(ctx, data)
+	if err != nil || !reflect.DeepEqual(current, persisted) {
+		t.Fatalf("cached and persisted heads differ: %+v %+v %v", current, persisted, err)
+	}
+	if len(current.CommitKeys) > 0 {
+		current.CommitKeys[0] = "caller-mutated"
+	}
+	if len(current.CommitSegments) > 0 {
+		current.CommitSegments[0].Key = "caller-mutated"
+	}
+	fresh, err := store.CurrentManifest(ctx, "a")
+	if err != nil || !reflect.DeepEqual(fresh, persisted) {
+		t.Fatalf("caller changed cached head: %+v %v", fresh, err)
+	}
+	// A delayed byte-cache fill may outlive publication and eviction of the
+	// bounded file metadata caches. Reload must still use the durable head.
+	oldData, err := marshalParquetManifest(ctx, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bytesCache := NewWriterObjectCache(files, WriterObjectCacheConfig{MaxBytes: 1 << 20, MaxKeys: 16})
+	bytesCache.cachePositive(store.manifestKey("a"), oldData, meta, true)
+	files.runtime.mu.Lock()
+	clear(files.runtime.manifests)
+	files.runtime.manifestBytes = 0
+	clear(files.runtime.etags)
+	files.runtime.mu.Unlock()
+	cachedStore := NewTenantStore(bytesCache, "graphdb")
+	fresh, err = cachedStore.CurrentManifest(ctx, "a")
+	if err != nil || !reflect.DeepEqual(fresh, persisted) {
+		t.Fatalf("evicted metadata reused a stale byte-cache head: %+v %+v %v", fresh, persisted, err)
+	}
+	if err := files.Put(ctx, store.manifestKey("a"), []byte("corrupt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CurrentManifest(ctx, "a"); err == nil {
+		t.Fatal("corrupt replacement was hidden by cached head")
+	}
+}
+
+func TestFileStorePublicationWaitsForOtherBatchDirectories(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	files, err := OpenFileStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	if err := files.Put(ctx, "head", []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	store := NewTenantStore(files, "")
+	renamed, finish := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- store.runFileWriteJobs(ctx, 1, func(ctx context.Context, _ int) error {
+			if err := files.Put(ctx, "parts/data", []byte("new")); err != nil {
+				close(renamed)
+				return err
+			}
+			close(renamed)
+			<-finish
+			return nil
+		})
+	}()
+	<-renamed
+	// A second publisher can see and reuse the first batch's file before that
+	// batch returns. An unavailable directory must still prevent head publication.
+	if err := os.Rename(filepath.Join(root, "parts"), filepath.Join(root, "unavailable")); err != nil {
+		close(finish)
+		<-done
+		t.Fatal(err)
+	}
+	publishErr := files.Put(ctx, "head", []byte("new"))
+	close(finish)
+	batchErr := <-done
+	if publishErr == nil || batchErr == nil {
+		t.Fatalf("publication bypassed pending barrier: publish=%v batch=%v", publishErr, batchErr)
+	}
+	data, err := files.Get(ctx, "head")
+	if err != nil || string(data) != "old" {
+		t.Fatalf("failed barrier changed head: %q %v", data, err)
+	}
+	if err := os.Rename(filepath.Join(root, "unavailable"), filepath.Join(root, "parts")); err != nil {
+		t.Fatal(err)
+	}
+	if err := files.Put(ctx, "head", []byte("new")); err != nil {
+		t.Fatalf("barrier retry failed: %v", err)
+	}
+}
+
+func TestFileStoreDirectoryWaitHonorsCancellation(t *testing.T) {
+	ctx := context.Background()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	if err := files.Put(ctx, "data", []byte("visible")); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := files.lockDirectoryIOWeight(ctx, directoryIOCapacity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock = sync.OnceFunc(unlock)
+	defer unlock()
+	blockedCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := files.Get(blockedCtx, "data"); done <- err }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("blocked Get: %v", err)
+		}
+	case <-time.After(time.Second):
+		unlock()
+		<-done
+		t.Fatal("file read ignored deadline while directory publication was blocked")
+	}
+	unlock()
+	data, err := files.Get(ctx, "data")
+	if err != nil || string(data) != "visible" {
+		t.Fatalf("read after canceled waiter: %q %v", data, err)
 	}
 }

@@ -42,6 +42,16 @@ func (s *TenantStore) RecoverTenant(ctx context.Context, tenantID string) (Recov
 	if err := ValidateTenantID(tenantID); err != nil {
 		return RecoveryReport{}, err
 	}
+	resumeIngest, err := s.pauseLocalIngest(ctx, tenantID)
+	if err != nil {
+		return RecoveryReport{}, err
+	}
+	defer resumeIngest()
+	releaseViews, err := s.lockReadViews(ctx, tenantID, true)
+	if err != nil {
+		return RecoveryReport{}, err
+	}
+	defer releaseViews()
 	unlock, err := s.lockTenantMaintenance(ctx, tenantID)
 	if err != nil {
 		return RecoveryReport{}, err
@@ -56,6 +66,15 @@ func (s *TenantStore) RecoverTenant(ctx context.Context, tenantID string) (Recov
 		return RecoveryReport{}, err
 	}
 	loaded, err := s.loadWithMeta(ctx, tenantID)
+	if errors.Is(err, errMissingGraphManifest) && !IsReplicatedContext(ctx) {
+		// Standalone recovery can adopt the first unpublished commit. A Raft
+		// replica must instead stop and recover its published head from a peer.
+		manifest, meta, readErr := s.readManifest(ctx, tenantID, true)
+		if readErr != nil {
+			return RecoveryReport{}, readErr
+		}
+		loaded, err = s.loadManifestGraph(ctx, tenantID, manifest, meta)
+	}
 	if err != nil {
 		return RecoveryReport{}, err
 	}
@@ -87,11 +106,16 @@ func (s *TenantStore) RecoverTenant(ctx context.Context, tenantID string) (Recov
 			continue
 		}
 		previousGraph := loaded.Graph
+		dataHash, err := nextGraph.ContentHash()
+		if err != nil {
+			return report, err
+		}
 		loaded.Manifest.LayoutVersion = CurrentObjectLayoutVersion
 		loaded.Manifest.Version = item.Commit.Version
 		loaded.Manifest.HeadCommitID = item.Commit.ID
 		loaded.Manifest.CommitKeys = append(loaded.Manifest.CommitKeys, item.Key)
 		loaded.Manifest.UpdatedAt = item.Commit.CreatedAt
+		loaded.Manifest.DataHash = dataHash
 		meta, err := s.putManifestMeta(ctx, tenantID, loaded.Manifest, loaded.Meta)
 		if err != nil {
 			s.deleteWriteCache(tenantID)
@@ -99,7 +123,8 @@ func (s *TenantStore) RecoverTenant(ctx context.Context, tenantID string) (Recov
 		}
 		loaded.Meta = meta
 		loaded.Graph = nextGraph
-		if err := s.updateIndexesAfterCommit(ctx, tenantID, previousGraph, nextGraph, item.Commit.Mutations, applyReport, item.Commit.Version, false); err != nil {
+		loaded.DataHash = dataHash
+		if err := s.updateIndexesAfterCommit(ctx, tenantID, previousGraph, nextGraph, item.Commit.Mutations, applyReport, item.Commit.Version-1, item.Commit.Version, false, false); err != nil {
 			report.IndexWarnings = append(report.IndexWarnings, "incremental index update failed for "+item.Key+": "+err.Error())
 		}
 		report.Recovered++
@@ -111,6 +136,11 @@ func (s *TenantStore) RecoverTenant(ctx context.Context, tenantID string) (Recov
 }
 
 func (s *TenantStore) CleanupCommits(ctx context.Context, tenantID string) (CleanupReport, error) {
+	releaseViews, viewErr := s.lockReadViews(ctx, tenantID, true)
+	if viewErr != nil {
+		return CleanupReport{}, viewErr
+	}
+	defer releaseViews()
 	if err := ValidateTenantID(tenantID); err != nil {
 		return CleanupReport{}, err
 	}
@@ -142,8 +172,6 @@ type commitObject struct {
 type commitObjectScan struct {
 	Items       []commitObject
 	InvalidKeys []string
-	NextCursor  string
-	Truncated   bool
 }
 
 func (s *TenantStore) loadCommitObjects(
@@ -186,47 +214,6 @@ func (s *TenantStore) loadCommitObjects(
 	return scan, nil
 }
 
-func (s *TenantStore) loadCommitObjectsPage(ctx context.Context, tenantID string, referenced map[string]struct{}, cursor string, limit int) (commitObjectScan, error) {
-	objects, nextCursor, err := listObjectPage(ctx, s.Objects, s.commitPrefix(tenantID), cursor, limit)
-	if err != nil {
-		return commitObjectScan{}, err
-	}
-	capacity := len(objects)
-	if limit > 0 && capacity > limit {
-		capacity = limit
-	}
-	scan := commitObjectScan{Items: make([]commitObject, 0, capacity)}
-	reachedSegments := false
-	for _, object := range objects {
-		if strings.HasPrefix(object.Key, s.commitSegmentPrefix(tenantID)) {
-			if limit > 0 {
-				reachedSegments = true
-				break
-			}
-			continue
-		}
-		scan.NextCursor = object.Key
-		if err := s.appendCommitObject(
-			ctx,
-			tenantID,
-			object,
-			referenced,
-			0,
-			&scan,
-		); err != nil {
-			return commitObjectScan{}, err
-		}
-	}
-	scan.Truncated = nextCursor != "" && !reachedSegments
-	if scan.Truncated {
-		scan.NextCursor = nextCursor
-	} else {
-		scan.NextCursor = ""
-	}
-	sortCommitObjectScan(&scan)
-	return scan, nil
-}
-
 func (s *TenantStore) appendCommitObject(
 	ctx context.Context,
 	tenantID string,
@@ -249,7 +236,7 @@ func (s *TenantStore) appendCommitObject(
 	if err != nil {
 		return err
 	}
-	commit, err := unmarshalCommitObject(data)
+	commit, err := unmarshalCommitObjectWithContext(ctx, data)
 	if err != nil || commit.TenantID != tenantID ||
 		validateCommitObjectIdentity(object.Key, commit) != nil {
 		scan.InvalidKeys = append(scan.InvalidKeys, object.Key)

@@ -3,7 +3,6 @@ package storage
 import (
 	"context"
 	"fmt"
-	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
@@ -27,31 +26,19 @@ func (s *TenantStore) prepareRelationSchemaMutations(ctx context.Context, tenant
 }
 
 func (s *TenantStore) advanceRelationSchemaValidation(ctx context.Context, tenantID string, catalog RelationSchemaCatalog, meta ObjectMeta, graphVersion int64) error {
-	if s.coordinated() {
-		// The immutable write-context records the graph version at which the
-		// schema was fully validated. Later commits can safely revalidate the
-		// full graph without creating a context revision for every graph write.
-		return nil
-	}
 	if len(catalog.RelationSchemas) == 0 || catalog.GraphVersion == graphVersion {
 		return nil
 	}
 	catalog.GraphVersion = graphVersion
-	catalog.UpdatedAt = time.Now().UTC()
+	catalog.UpdatedAt = mutationTime(ctx)
 	return s.putRelationSchemaCatalog(ctx, tenantID, catalog, meta)
 }
 
 func relationSchemaCommitCanValidateIncrementally(
-	coordinated bool,
 	catalog RelationSchemaCatalog,
 	currentGraphVersion int64,
 ) bool {
-	if catalog.GraphVersion == currentGraphVersion {
-		return true
-	}
-	return coordinated &&
-		catalog.GraphVersion > 0 &&
-		catalog.GraphVersion < currentGraphVersion
+	return catalog.GraphVersion == currentGraphVersion
 }
 
 func validateRelationSchemaGraph(g *graph.Graph, catalog RelationSchemaCatalog) error {
@@ -61,7 +48,7 @@ func validateRelationSchemaGraph(g *graph.Graph, catalog RelationSchemaCatalog) 
 	if err := validateRelationSchemaReferences(g, catalog); err != nil {
 		return err
 	}
-	for _, edge := range g.Edges {
+	for _, edge := range g.Edges.All() {
 		if err := validateRelationSchemaEdge(edge, catalog); err != nil {
 			return err
 		}
@@ -77,7 +64,7 @@ func validateRelationSchemaCommit(g *graph.Graph, catalog RelationSchemaCatalog,
 		return err
 	}
 	for _, edgeID := range affectedEdgeIDs {
-		edge, ok := g.Edges[edgeID]
+		edge, ok := g.Edges.Get(edgeID)
 		if !ok {
 			continue
 		}

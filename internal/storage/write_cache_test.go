@@ -2,9 +2,11 @@ package storage
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
@@ -49,52 +51,6 @@ func TestDeleteWriteCacheRemovesLRUState(t *testing.T) {
 	if _, ok := store.getWriteCache("tenant-a"); ok {
 		t.Fatal("deleted tenant remains cached")
 	}
-}
-
-func TestCoordinatedManifestConflictRetainsLoadedWriteBase(t *testing.T) {
-	store := NewTenantStore(NewMemoryStore(), "test")
-	store.Coordinator = postgresWriteCacheTestCoordinator{}
-	loaded := cachedGraph(7)
-	loaded.Meta = coordinatedManifestMeta("manifest-v7", CoordinationHead{
-		Revision: 7, Generation: 1, WriteContextRevision: 1,
-	})
-	store.setWriteCache("tenant-a", loaded)
-
-	store.handleManifestPublishFailureCache("tenant-a", loaded, ErrConflict)
-
-	cached, ok := store.getWriteCache("tenant-a")
-	if !ok || cached.Graph != loaded.Graph || cached.Manifest.Version != 7 {
-		t.Fatalf("retained cache = %#v exists=%v, want loaded version 7", cached.Manifest, ok)
-	}
-}
-
-func TestCoordinatedManifestConflictDoesNotReplaceNewerWriteCache(t *testing.T) {
-	store := NewTenantStore(NewMemoryStore(), "test")
-	store.Coordinator = postgresWriteCacheTestCoordinator{}
-	loaded := cachedGraph(7)
-	loaded.Meta = coordinatedManifestMeta("manifest-v7", CoordinationHead{
-		Revision: 7, Generation: 1, WriteContextRevision: 1,
-	})
-	newer := cachedGraph(8)
-	newer.Meta = coordinatedManifestMeta("manifest-v8", CoordinationHead{
-		Revision: 8, Generation: 1, WriteContextRevision: 1,
-	})
-	store.setWriteCache("tenant-a", newer)
-
-	store.handleManifestPublishFailureCache("tenant-a", loaded, ErrConflict)
-
-	cached, ok := store.getWriteCache("tenant-a")
-	if !ok || cached.Graph != newer.Graph || cached.Manifest.Version != 8 {
-		t.Fatalf("cache after stale conflict = %#v exists=%v, want newer version 8", cached.Manifest, ok)
-	}
-}
-
-type postgresWriteCacheTestCoordinator struct {
-	WriteCoordinator
-}
-
-func (postgresWriteCacheTestCoordinator) Backend() string {
-	return CoordinationPostgres
 }
 
 func TestWriteCacheEvictsLeastRecentlyUsedTenantByMemory(t *testing.T) {
@@ -149,11 +105,11 @@ func TestWriteCacheAccountsVariableLengthPayload(t *testing.T) {
 	store.MaxWriteCacheTenants = 10
 	store.MaxWriteCacheBytes = 1024 * 1024
 	g := graph.New()
-	g.Entities["host:large"] = graph.Entity{
+	g.Entities.Set("host:large", graph.Entity{
 		ID:     "host:large",
 		Kind:   "host",
 		Fields: graph.Fields{"payload": strings.Repeat("x", 200*1024)},
-	}
+	})
 	loaded := loadedGraph{Graph: g, Manifest: Manifest{Version: 1}}
 	if weight := normalizedWriteCacheBytes(loaded); weight <= store.MaxWriteCacheBytes {
 		t.Fatalf("variable-length graph weight = %d, want above %d", weight, store.MaxWriteCacheBytes)
@@ -204,8 +160,8 @@ func TestWriteCacheRetainsComputedContentHash(t *testing.T) {
 		t.Fatalf("first commit: %v", err)
 	}
 	cached, ok := store.getWriteCache("tenant-a")
-	if !ok || cached.DataMD5 == "" || cached.DataMD5 != first.DataMD5 {
-		t.Fatalf("cached hash = %q, result hash = %q", cached.DataMD5, first.DataMD5)
+	if !ok || cached.DataHash == "" || cached.DataHash != first.DataHash {
+		t.Fatalf("cached hash = %q, result hash = %q", cached.DataHash, first.DataHash)
 	}
 	if cached.CacheBytes < minimumWriteCacheBytes {
 		t.Fatalf("cached memory weight = %d, want at least %d", cached.CacheBytes, minimumWriteCacheBytes)
@@ -214,8 +170,41 @@ func TestWriteCacheRetainsComputedContentHash(t *testing.T) {
 	if err != nil {
 		t.Fatalf("skipped commit: %v", err)
 	}
-	if !second.Skipped || second.DataMD5 != first.DataMD5 {
+	if !second.Skipped || second.DataHash != first.DataHash {
 		t.Fatalf("second result = %#v, want skipped with retained hash", second)
+	}
+}
+
+func TestReplicatedLeaseRefreshRetainsGraphWithoutReplayingHistory(t *testing.T) {
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	objects := newPathCountingStore(files)
+	store := NewTenantStore(files, "test")
+	store.Objects = objects
+	for version := int64(1); version <= 3; version++ {
+		objects.reset()
+		_, err := files.ApplyReplicated(context.Background(), uint64(version), fmt.Sprint(version), time.Unix(version, 0), func(ctx context.Context) ([]byte, error) {
+			result, err := store.CommitWithReport(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{
+				ID: "host:a", Kind: "host", Fields: graph.Fields{"version": version},
+			}}}, CommitOptions{})
+			if err == nil && result.Version != version {
+				return nil, fmt.Errorf("version = %d, want %d", result.Version, version)
+			}
+			return nil, err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := objects.countContains("/commits/"); got != 0 {
+			t.Fatalf("version %d reread commit history %d times", version, got)
+		}
+		lease, err := store.GetWriterLease(context.Background(), "tenant-a")
+		if err != nil || !lease.UpdatedAt.Equal(time.Unix(version, 0)) {
+			t.Fatalf("lease refresh not persisted: %+v, %v", lease, err)
+		}
 	}
 }
 

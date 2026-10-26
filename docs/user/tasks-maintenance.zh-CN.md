@@ -1,5 +1,7 @@
 # 任务与维护
 
+适用于 **GGraphDB 2.4.2**；[发行验证](../validation-v2.4.2.md)与[版本边界](../naming-and-compatibility.zh-CN.md)。
+
 [English](tasks-maintenance.md)
 
 长时间运行的操作统一使用 task 模型。
@@ -27,6 +29,10 @@ curl -sS "$WRITER/v1/tasks?type=compact&status=running&limit=20" \
 ```sh
 curl -sS "$WRITER/v1/tasks/<task-id>" -H 'X-Tenant-ID: demo'
 ```
+
+任务不存在时返回 `404`。取消、超时和存储不可用分别保留 `499`、`504` 和 `503`
+状态，未分类的存储故障返回不包含内部细节的 `500`。Raft 控制操作屏障可能中断
+正在进行的读取；重新连接后使用同一个任务 ID 重试状态 GET，不要重复创建任务。
 
 取消：
 
@@ -162,7 +168,7 @@ curl -sS -X POST "$WRITER/v1/control/gc" \
   }'
 ```
 
-GC 遵守 reader heartbeat，保留活跃 reader 所需对象。当 `max_deletes` 暂停
+GC 按进程内活跃读视图延迟回收旧文件，期间继续允许新查询。当 `max_deletes` 暂停
 运行时，将返回的 `checkpoint.next_cursor` 作为 `cursor` 继续。
 
 task 方式：
@@ -252,6 +258,17 @@ curl -sS -X DELETE "$WRITER/v1/indexes/definitions/host_hostname" \
   -H 'X-Tenant-ID: demo'
 ```
 
+通过索引接口创建的新重建任务也使用 `index_rebuild` 任务模型，可以用同一个 task ID
+在 `/v1/tasks` 下查询、取消或重试。索引接口仍保留原有状态响应。以前单独保存的索引任务
+记录继续可读，但不支持取消旧任务记录。重建后的清理问题记录为 `result.cleanup_warning`；
+索引接口同时通过 `error` 展示该警告，此时重建本身仍可成功。
+
+本地重建进入有序索引队列，ingest 可继续发布。任务成功表示已处理捕获的图版本；持续写入时，更新的索引工作仍可能排队。请通过 `/v1/indexes/health` 核对当前新鲜度。副本和远程回填仍保留写入准入屏障。
+
+本地进程直接管理任务存活与取消，不需要任务心跳。重启后查询到没有执行者的活动任务时，
+将其标记为失败，可显式重试并复用支持的 checkpoint；不会自动重跑所有维护任务。
+
+
 ## 备份、恢复与恢复演练
 
 启动备份：
@@ -301,3 +318,11 @@ go run ./cmd/graphdb backup-tenant demo
 go run ./cmd/graphdb restore-tenant demo <backup-key> --overwrite
 go run ./cmd/graphdb restore-drill-tenant demo params.json
 ```
+
+## S3 自动备份
+
+自动备份复用 `tenant_backup` 任务和维护循环。定时、重试、校验、恢复演练及保留清理见[对象备份指南](../object-backup.zh-CN.md#自动备份)。GC 在旧读视图阻止回收时报告 `checkpoint.deferred_files`，扫描完成不代表所有孤儿文件都已删除。
+
+2.3.8 起，带租户作用域的恢复只接受同租户备份，包括 `/v1/tasks` 入口。
+恢复演练可使用自动隔离目标；自定义目标、跨租户迁移通过不带租户头的私有平台生命周期接口执行。
+具体鉴权约束见[安全部署](../security-deployment.zh-CN.md)。

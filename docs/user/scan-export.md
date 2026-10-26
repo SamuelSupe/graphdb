@@ -1,5 +1,7 @@
 # Scan And Export
 
+Applies to **GGraphDB 2.4.2**; see [release validation](../validation-v2.4.2.md) and [version boundaries](../naming-and-compatibility.md).
+
 [中文](scan-export.zh-CN.md)
 
 Scan/export APIs return current state without the query planner. Use them for
@@ -101,3 +103,9 @@ curl -sS "$READER/v1/export/snapshot/stream?min_version=123" \
 
 If the reader cannot reach the version within `GRAPHDB_READER_CATCHUP_TIMEOUT`,
 the response is `reader_not_fresh` with a retry hint.
+
+An explicit `min_version` and a cached view behind the target use that catch-up
+deadline. A default cold read still pins the committed manifest version, but
+uses the existing reader load timeout and request context for initial graph
+materialization. It does not serve an older version to avoid the wait. Cold
+loads remain subject to reader load admission; a client deadline still applies.

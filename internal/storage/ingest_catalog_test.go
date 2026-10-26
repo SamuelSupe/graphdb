@@ -82,7 +82,7 @@ func TestIngestServiceCatalogRelationBatch(t *testing.T) {
 			if result.Failed != 0 || result.Applied != len(request.Items) || result.Suppressed == 0 {
 				t.Fatalf("normal placeholder suppression must not fail the batch: %#v", result)
 			}
-			if _, ok := loaded.Edges[graph.CanonicalEdgeIDParts("catalog_test_runs_on", "service:api", "host:app")]; !ok {
+			if _, ok := loaded.Edges.Get(graph.CanonicalEdgeIDParts("catalog_test_runs_on", "service:api", "host:app")); !ok {
 				t.Fatal("relation was not published")
 			}
 			if _, ok := loaded.RelationTypes["catalog_test_runs_on"]; !ok {

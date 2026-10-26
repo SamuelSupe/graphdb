@@ -61,11 +61,28 @@ func materializeEntities(g *graph.Graph, ids []string, request Request, budget *
 }
 
 func lazyExecution(g *graph.Graph, budget *budget) bool {
-	return g != nil &&
-		len(g.Entities) == 0 &&
-		budget != nil &&
-		budget.entities != nil &&
-		len(budget.planner.EntityPages) > 0
+	if g == nil || g.Entities.Len() != 0 || budget == nil || budget.entities == nil {
+		return false
+	}
+	// A matching empty catalog can accompany a fully materialized empty graph.
+	// Missing statistics (or evidence of indexed data) must not silently turn
+	// an external lookup into an empty result.
+	if budget.planner.Version <= 0 || budget.planner.Version != g.Version || len(budget.planner.EntityPages) > 0 {
+		return true
+	}
+	for _, index := range budget.planner.Indexes {
+		if index.EntryCount > 0 {
+			return true
+		}
+	}
+	for _, shards := range [][]PlannerEdgeStat{budget.planner.EdgeShards, budget.planner.ReverseEdgeShards} {
+		for _, shard := range shards {
+			if shard.EdgeCount > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func materializeFields(request Request) []string {

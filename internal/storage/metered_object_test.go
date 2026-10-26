@@ -193,7 +193,7 @@ func TestWriteBackpressureMissingOptionalObjectsDoNotCreateErrorSpans(t *testing
 	notFoundSpans := 0
 	for _, span := range recorder.Ended() {
 		if span.Status().Code == codes.Error {
-			t.Fatalf("span %q unexpectedly marked as error: %s", span.Name(), span.Status().Description)
+			t.Fatalf("span %q unexpectedly marked as error: %s attributes=%v", span.Name(), span.Status().Description, span.Attributes())
 		}
 		if span.Name() != "graphdb.object_store.get" && span.Name() != "graphdb.object_store.get_with_meta" {
 			continue
@@ -206,9 +206,25 @@ func TestWriteBackpressureMissingOptionalObjectsDoNotCreateErrorSpans(t *testing
 			}
 		}
 	}
-	if notFoundSpans < 3 {
-		t.Fatalf("expected not-found object spans = %d, want at least 3", notFoundSpans)
+	// Config and manifest remain optional probes; active tasks now live in the
+	// task runtime and no longer require legacy object probes.
+	if notFoundSpans < 2 {
+		t.Fatalf("expected not-found object spans = %d, want at least 2", notFoundSpans)
 	}
+}
+
+func TestRequiredMissingManifestStillCreatesErrorSpan(t *testing.T) {
+	ctx := context.Background()
+	objects := NewMemoryStore()
+	store := NewTenantStore(NewMeteredObjectStore(objects, nil, nil), "test")
+	if _, err := store.InitTenant(ctx, "tenant-a"); err != nil { t.Fatal(err) }
+	if _, err := store.Compact(ctx, "tenant-a"); err != nil { t.Fatal(err) }
+	if err := objects.Delete(ctx, store.manifestKey("tenant-a")); err != nil { t.Fatal(err) }
+	recorder := installStorageSpanRecorder(t)
+	_, _, err := store.getManifest(ctx, "tenant-a")
+	if !errors.Is(err, errMissingGraphManifest) { t.Fatalf("missing manifest: %v", err) }
+	span := requireStorageSpan(t, recorder.Ended(), "graphdb.storage.read_manifest")
+	if span.Status().Code != codes.Error { t.Fatal("required manifest failure was hidden") }
 }
 
 func TestObjectKeyTenantAndKind(t *testing.T) {

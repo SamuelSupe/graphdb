@@ -1,5 +1,7 @@
 # Errors And Troubleshooting
 
+Applies to **GGraphDB 2.4.2**; see [release validation](../validation-v2.4.2.md) and [version boundaries](../naming-and-compatibility.md).
+
 [中文](errors-troubleshooting.zh-CN.md)
 
 ## Error Envelope
@@ -28,20 +30,20 @@ Full contract: [../error_codes.md](../error_codes.md).
 | `invalid_tenant` | Bad tenant id | Fix tenant id format. |
 | `tenant_disabled` | Mutations blocked | Enable tenant or route to active tenant. |
 | `tenant_deleted` | Soft-deleted tenant | Restore/clone or stop using tenant. |
-| `operation_disabled` | Reader mode write attempt | Send write/config/task mutation to writer. |
+| `operation_disabled` | Operation disabled | Check local service configuration and operation permissions. |
 | `reader_not_fresh` | Reader cannot reach required version | Retry later, lower `min_version`, or allow stale read. |
 | `write_admission_queue_timeout` | Write queue full | Retry with same idempotency key and reduce concurrency. |
 | `write_backpressure` | System pressure | Honor `Retry-After`; inspect `reasons`. |
 | `commit_tail_too_long` | Too many visible commits | Run compact or wait for auto compact. |
-| `index_rebuild_running` | Index rebuild blocks writes | Wait or cancel task if appropriate. |
+| `index_rebuild_running` | Replicated or remote index backfill blocks admission | Wait or cancel task if appropriate; local ordered rebuilds allow ingest publication. |
 | `quota_exceeded` | Tenant quota would be exceeded | Raise quota or delete data. |
 | `idempotency_conflict` | Same key, different payload | Use a new key or resend exact original body. |
-| `idempotency_in_progress` | Another writer owns the same key | Retry the exact request with the same key after backoff. |
-| `write_conflict` | Direct/preconditioned write observed a changed PG head | For a 1.3 WAL-accepted batch this is an internal retry condition, not a terminal result; inspect owner status and keep the same idempotency key. For direct writes, reload the head and resolve the precondition. |
+| `idempotency_in_progress` | Another request is processing the same key | Retry the exact request with the same key after backoff. |
+| `write_conflict` | Concurrent publication or precondition conflict | Inspect local status and retain the idempotency key. For preconditioned writes, reload the head and resolve the conflict. |
+| `write_outcome_unknown` | Write result was lost after submission or forwarding | Query its identity/status first; never create a new identity for a blind retry. An exact retry must retain the same idempotency key. |
 | `version_conflict` | `expected_version` no longer matches | Reload the head and resolve the caller's precondition; do not blind-retry. |
-| `coordinator_unavailable` | PostgreSQL coordinator unavailable | Restore PG connectivity for direct/synchronous writes; they never fall back to local mode. A 1.3 WAL-accepted batch remains with its owner and continues retrying until the coordinator recovers or the WAL high-water policy blocks new admission. |
 | `lease_held` | Duplicate/stale local writer protection | Ensure only one local-coordination writer per tenant. |
-| `index_stale` | Index missing/stale | Rebuild indexes or allow fallback where supported. |
+| `index_stale` | Missing/stale indexes | Check index health: wait for `updating` work to catch up; otherwise rebuild, or use supported fallback. |
 | `repair_required` | Integrity issue blocks operation | Run audit and repair. |
 
 ## 429 Handling
@@ -53,13 +55,11 @@ GGraphDB uses 429 for admission and backpressure. Clients should:
 3. Apply source-side concurrency backoff if repeated.
 4. Alert if the same reason remains for multiple retry windows.
 
-In 1.3 PostgreSQL-CAS WAL mode, a temporary PostgreSQL or object-store outage
-does not make an already accepted batch failed. The owning writer retries with
-the newest head, rebases, and shrinks the batch after repeated CAS conflicts.
-If the local WAL high-water policy is reached, new admission is rejected before
-the payload is written; query the owner-routed `status_url` for existing
-records. A `recovery_pending` status means the owner is rebuilding its WAL
-state, not that the batch is missing.
+Synchronous WAL accepts a request after fsync. Restart recovers accepted records
+from the same local directory; `recovery_pending` means that recovery is not yet
+complete. A WAL high-water condition rejects new admission; existing records
+remain queryable at their `status_url`. Check disk space, permissions and recovery
+logs. Object-backup failures do not make online storage unavailable.
 
 Example body:
 
@@ -73,28 +73,29 @@ Example body:
 }
 ```
 
-## Reader Freshness Problems
+## Local Read Freshness
 
-Symptoms:
-
-- `reader_not_fresh`
-- `version_lag` in `/v1/control/reader-freshness`
-- fleet readiness not ready
-
-Checks:
+`reader_not_fresh` or `version_lag` in `/v1/control/reader-freshness` means the
+local read view has not reached the requested version, not a separate reader service.
 
 ```sh
-curl -sS "$READER/v1/control/reader-freshness" -H 'X-Tenant-ID: demo'
-curl -sS "$READER/v1/control/reader-fleet-readiness?min_ready=1" -H 'X-Tenant-ID: demo'
-curl -sS "$READER/v1/control/reader-traffic-gate?min_ready=1" -H 'X-Tenant-ID: demo'
+curl -sS "$BASE/v1/readiness"
+curl -sS "$BASE/v1/control/reader-freshness" -H 'X-Tenant-ID: demo'
+curl -sS "$BASE/v1/control/reader-traffic-gate" -H 'X-Tenant-ID: demo'
 ```
 
-Actions:
+- Confirm local disk access and WAL recovery. A `202` is acceptance; check whether
+  the batch has reached `committed`.
+- Compare `min_version` with the committed version and check `GRAPHDB_READER_CATCHUP_TIMEOUT`.
+- Default cold reads use the graph load timeout and request deadline. The catch-up
+  timeout applies to explicit `min_version` requests and cached views behind the target.
+- Use `allow_stale=true` only when the application permits it; lowering the requested
+  version does not replace checking write completion.
+- For persistent lag, inspect WAL, index tasks and local recovery logs before restarting.
 
-- Confirm reader can reach object storage.
-- Check `GRAPHDB_POLL_INTERVAL` and `GRAPHDB_READER_CATCHUP_TIMEOUT`.
-- Use `allow_stale=true` only for workflows that tolerate stale reads.
-- If a reader remains behind, remove it from traffic and restart it.
+`reader-fleet-readiness` is a compatibility route over process-local reader status
+records. It does not discover other instances or certify cluster readiness. Use
+the single-instance endpoints above for routine diagnosis.
 
 ## Slow Or Expensive Queries
 
@@ -127,9 +128,9 @@ curl -sS "$READER/v1/indexes" -H 'X-Tenant-ID: demo'
 
 Actions:
 
-- Run async rebuild from writer.
+- Start an async rebuild through this instance’s management API.
 - Use `?deep=true` only for explicit validation.
-- After rebuild, GC can clean orphan index objects when reader watermark allows.
+- GC defers files still protected by active local read views. Inspect `checkpoint.deferred_files`; a completed scan need not have deleted every orphan.
 
 ## Integrity Problems
 
@@ -170,7 +171,7 @@ Useful signals:
 
 - write backpressure total by reason.
 - write admission queue latency.
-- object store operation latency and errors.
+- local file-store operation latency and errors; some metric names retain `object_store`.
 - manifest CAS conflicts.
 - commit tail length.
 - reader visible version and lag.

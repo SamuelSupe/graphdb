@@ -1,8 +1,11 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -11,63 +14,34 @@ import (
 	"time"
 )
 
-func TestIngestWALStreamingVisitorReleasesLockOnError(t *testing.T) {
+func TestIngestWALDiskPressureRejectsAcceptanceButPersistsTerminal(t *testing.T) {
 	config := testIngestWALConfig(t)
-	wal, _, err := OpenIngestWAL(config)
+	config.DiskSpace = DiskSpacePolicy{MinFreeBytes: math.MaxInt64 - ingestWALMaxPayload}
+	wal, _, err := openIngestWALRecords(config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := wal.Append(context.Background(), IngestWALAccepted, []byte("record")); err != nil {
-		t.Fatal(err)
+	_, err = wal.Append(context.Background(), IngestWALAccepted, []byte("new"))
+	assertBackpressureReason(t, err, "disk_space_low")
+	if _, err := wal.Append(context.Background(), IngestWALPublished, []byte("terminal")); err != nil {
+		t.Fatalf("terminal: %v", err)
 	}
 	if err := wal.Close(); err != nil {
 		t.Fatal(err)
 	}
-	want := errors.New("stop recovery")
-	if _, err := openIngestWAL(config, func(IngestWALRecord) error { return want }); !errors.Is(err, want) {
-		t.Fatalf("visitor error = %v", err)
-	}
-	wal, records, err := OpenIngestWAL(config)
-	if err != nil {
-		t.Fatalf("visitor failure leaked process lock: %v", err)
-	}
-	defer wal.Close()
-	if len(records) != 1 || string(records[0].Payload) != "record" {
-		t.Fatal("visitor failure changed WAL")
-	}
-}
-
-func TestIngestWALTruncatesHeaderOnlyFinalRecord(t *testing.T) {
-	config := testIngestWALConfig(t)
-	wal, _, err := OpenIngestWAL(config)
+	reopened, records, err := openIngestWALRecords(config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := wal.Close(); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(config.Dir, ingestWALSegmentName(1))
-	frame := encodeIngestWALFrame(IngestWALAccepted, 1, []byte("unfinished"))
-	if err := os.WriteFile(path, frame[:ingestWALHeaderBytes], 0o600); err != nil {
-		t.Fatal(err)
-	}
-	wal, records, err := OpenIngestWAL(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer wal.Close()
-	if len(records) != 0 {
-		t.Fatal("recovered incomplete record")
-	}
-	info, err := os.Stat(path)
-	if err != nil || info.Size() != 0 {
-		t.Fatalf("header-only tail was not repaired: %v", err)
+	defer reopened.Close()
+	if len(records) != 1 || records[0].Type != IngestWALPublished {
+		t.Fatalf("recovered: %#v", records)
 	}
 }
 
 func TestIngestWALConcurrentAppendsRecoverInLSNOrder(t *testing.T) {
 	config := testIngestWALConfig(t)
-	wal, records, err := OpenIngestWAL(config)
+	wal, records, err := openIngestWALRecords(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +82,7 @@ func TestIngestWALConcurrentAppendsRecoverInLSNOrder(t *testing.T) {
 		}
 	}
 
-	reopened, recovered, err := OpenIngestWAL(config)
+	reopened, recovered, err := openIngestWALRecords(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +99,7 @@ func TestIngestWALConcurrentAppendsRecoverInLSNOrder(t *testing.T) {
 
 func TestIngestWALTruncatesOnlyIncompleteFinalTail(t *testing.T) {
 	config := testIngestWALConfig(t)
-	wal, _, err := OpenIngestWAL(config)
+	wal, _, err := openIngestWALRecords(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +129,7 @@ func TestIngestWALTruncatesOnlyIncompleteFinalTail(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reopened, records, err := OpenIngestWAL(config)
+	reopened, records, err := openIngestWALRecords(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,11 +148,11 @@ func TestIngestWALTruncatesOnlyIncompleteFinalTail(t *testing.T) {
 
 func TestIngestWALRejectsChecksumCorruptionAndSecondProcess(t *testing.T) {
 	config := testIngestWALConfig(t)
-	wal, _, err := OpenIngestWAL(config)
+	wal, _, err := openIngestWALRecords(config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := OpenIngestWAL(config); !errors.Is(err, ErrIngestWALLocked) {
+	if _, _, err := openIngestWALRecords(config); !errors.Is(err, ErrIngestWALLocked) {
 		t.Fatalf("second open err = %v, want ErrIngestWALLocked", err)
 	}
 	if _, err := wal.Append(context.Background(), IngestWALAccepted, []byte("first")); err != nil {
@@ -203,8 +177,218 @@ func TestIngestWALRejectsChecksumCorruptionAndSecondProcess(t *testing.T) {
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := OpenIngestWAL(config); !errors.Is(err, ErrIngestWALCorrupt) {
+	if _, _, err := openIngestWALRecords(config); !errors.Is(err, ErrIngestWALCorrupt) {
 		t.Fatalf("corrupt open err = %v, want ErrIngestWALCorrupt", err)
+	}
+}
+
+func TestIngestWALRecoversUnacknowledgedCorruptTail(t *testing.T) {
+	for _, kind := range []string{"zero", "checksum"} {
+		t.Run(kind, func(t *testing.T) {
+			config := DefaultIngestWALConfig(t.TempDir())
+			wal, err := OpenIngestWAL(config, func(IngestWALRecord) error { return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			first, err := wal.Append(context.Background(), IngestWALAccepted, []byte("acknowledged"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := wal.Close(); err != nil {
+				t.Fatal(err)
+			}
+			name := filepath.Join(config.Dir, first.Segment)
+			prefix, err := os.ReadFile(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tail := encodeIngestWALFrame(IngestWALAccepted, first.LSN+1, []byte("not acknowledged"))
+			if kind == "zero" {
+				clear(tail)
+			} else {
+				tail[len(tail)-1] ^= 1
+			}
+			file, err := os.OpenFile(name, os.O_APPEND|os.O_WRONLY, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := file.Write(tail); err != nil {
+				t.Fatal(err)
+			}
+			if err := file.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			if err := file.Close(); err != nil {
+				t.Fatal(err)
+			}
+			var records []IngestWALRecord
+			wal, err = OpenIngestWAL(config, func(record IngestWALRecord) error { records = append(records, record); return nil })
+			if err != nil {
+				t.Fatalf("unacknowledged corrupt suffix blocked recovery: %v", err)
+			}
+			defer wal.Close()
+			if len(records) != 1 || string(records[0].Payload) != "acknowledged" {
+				t.Fatalf("recovered records: %+v", records)
+			}
+			data, err := os.ReadFile(name)
+			if err != nil || !bytes.Equal(data, prefix) {
+				t.Fatalf("acknowledged prefix changed: %v", err)
+			}
+			next, err := wal.Append(context.Background(), IngestWALAccepted, []byte("after recovery"))
+			if err != nil || next.LSN != first.LSN+1 {
+				t.Fatalf("append after recovery: %+v %v", next, err)
+			}
+		})
+	}
+}
+
+func TestIngestWALDurableBoundaryFailurePreventsAcknowledgement(t *testing.T) {
+	config := DefaultIngestWALConfig(t.TempDir())
+	wal, err := OpenIngestWAL(config, func(IngestWALRecord) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wal.Append(context.Background(), IngestWALAccepted, []byte("acknowledged")); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(config.Dir, ingestWALDurableFile)
+	marker, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(name); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(name, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := wal.Append(context.Background(), IngestWALAccepted, []byte("uncertain")); err == nil || result.Durable {
+		t.Fatalf("acknowledged without durable boundary: %+v %v", result, err)
+	}
+	if err := wal.Close(); err == nil {
+		t.Fatal("boundary persistence failure was not retained")
+	}
+	if err := os.Remove(name); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(name, marker, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var records []IngestWALRecord
+	wal, err = OpenIngestWAL(config, func(record IngestWALRecord) error { records = append(records, record); return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wal.Close()
+	if len(records) != 2 || string(records[0].Payload) != "acknowledged" {
+		t.Fatalf("lost acknowledged data: %+v", records)
+	}
+}
+
+func TestIngestWALDurableBoundaryRejectsAmbiguousDamage(t *testing.T) {
+	for _, kind := range []string{"boundary-checksum", "short-acknowledged-frame", "legacy-bad-frame"} {
+		t.Run(kind, func(t *testing.T) {
+			config := DefaultIngestWALConfig(t.TempDir())
+			wal, err := OpenIngestWAL(config, func(IngestWALRecord) error { return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			first, err := wal.Append(context.Background(), IngestWALAccepted, []byte("acknowledged"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := wal.Close(); err != nil {
+				t.Fatal(err)
+			}
+			marker := filepath.Join(config.Dir, ingestWALDurableFile)
+			segment := filepath.Join(config.Dir, first.Segment)
+			switch kind {
+			case "boundary-checksum":
+				data, err := os.ReadFile(marker)
+				if err != nil {
+					t.Fatal(err)
+				}
+				data[len(data)-1] ^= 1
+				if len(data) == 2*ingestWALTailSlotBytes {
+					data[ingestWALTailSlotBytes-1] ^= 1
+				}
+				if err := os.WriteFile(marker, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "short-acknowledged-frame":
+				if err := os.Truncate(segment, 12); err != nil {
+					t.Fatal(err)
+				}
+			case "legacy-bad-frame":
+				if err := os.Remove(marker); err != nil {
+					t.Fatal(err)
+				}
+				file, err := os.OpenFile(segment, os.O_APPEND|os.O_WRONLY, 0600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := file.Write(make([]byte, 24)); err != nil {
+					t.Fatal(err)
+				}
+				if err := file.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := os.ReadFile(segment)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if opened, err := OpenIngestWAL(config, func(IngestWALRecord) error { return nil }); !errors.Is(err, ErrIngestWALCorrupt) {
+				if opened != nil {
+					_ = opened.Close()
+				}
+				t.Fatalf("ambiguous damage accepted: %v", err)
+			}
+			after, err := os.ReadFile(segment)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("changed damaged evidence: %v", err)
+			}
+		})
+	}
+}
+
+func TestIngestWALPreservesCorruptAcknowledgedFinalFrame(t *testing.T) {
+	for _, zero := range []bool{false, true} {
+		t.Run(fmt.Sprint("zero=", zero), func(t *testing.T) {
+			config := testIngestWALConfig(t)
+			wal, _, err := openIngestWALRecords(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, payload := range []string{"first", "acknowledged"} {
+				if _, err := wal.Append(context.Background(), IngestWALAccepted, []byte(payload)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := wal.Close(); err != nil {
+				t.Fatal(err)
+			}
+			filename := filepath.Join(config.Dir, ingestWALSegmentName(1))
+			data, err := os.ReadFile(filename)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if zero {
+				clear(data[len(encodeIngestWALFrame(IngestWALAccepted, 1, []byte("first"))):])
+			} else {
+				data[len(data)-1] ^= 1
+			}
+			if err := os.WriteFile(filename, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := openIngestWALRecords(config); !errors.Is(err, ErrIngestWALCorrupt) {
+				t.Fatalf("corruption accepted: %v", err)
+			}
+			after, err := os.ReadFile(filename)
+			if err != nil || string(after) != string(data) {
+				t.Fatalf("acknowledged data was silently truncated: %v", err)
+			}
+		})
 	}
 }
 
@@ -219,7 +403,7 @@ func TestIngestWALRejectsLSNGaps(t *testing.T) {
 	if err := os.WriteFile(path, append(first, third...), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := OpenIngestWAL(config); !errors.Is(err, ErrIngestWALCorrupt) {
+	if _, _, err := openIngestWALRecords(config); !errors.Is(err, ErrIngestWALCorrupt) {
 		t.Fatalf("gap open err = %v, want ErrIngestWALCorrupt", err)
 	}
 }
@@ -227,7 +411,7 @@ func TestIngestWALRejectsLSNGaps(t *testing.T) {
 func TestIngestWALPruneReclaimsCompletedSegments(t *testing.T) {
 	config := testIngestWALConfig(t)
 	config.SegmentBytes = 96
-	wal, _, err := OpenIngestWAL(config)
+	wal, _, err := openIngestWALRecords(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +440,7 @@ func TestIngestWALReopensAtCapacityForRecovery(t *testing.T) {
 	config := testIngestWALConfig(t)
 	config.MaxBytes = int64(ingestWALHeaderBytes + len(payload) + ingestWALChecksumBytes)
 	config.SegmentBytes = config.MaxBytes
-	wal, _, err := OpenIngestWAL(config)
+	wal, _, err := openIngestWALRecords(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +451,7 @@ func TestIngestWALReopensAtCapacityForRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reopened, records, err := OpenIngestWAL(config)
+	reopened, records, err := openIngestWALRecords(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +470,7 @@ func TestIngestWALReservesControlStateCapacity(t *testing.T) {
 	config.SegmentBytes = config.MaxBytes
 	config.ControlReserveBytes = 512
 	acceptedPayload := make([]byte, 3560)
-	wal, _, err := OpenIngestWAL(config)
+	wal, _, err := openIngestWALRecords(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +490,7 @@ func TestIngestWALReservesControlStateCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reopened, records, err := OpenIngestWAL(config)
+	reopened, records, err := openIngestWALRecords(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,7 +553,7 @@ func TestIngestWALRuntimeWriteFailureFailsClosedAndRecovers(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			config := testIngestWALConfig(t)
-			wal, _, err := OpenIngestWAL(config)
+			wal, _, err := openIngestWALRecords(config)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -388,7 +572,7 @@ func TestIngestWALRuntimeWriteFailureFailsClosedAndRecovers(t *testing.T) {
 			}
 			faultConfig := config
 			faultConfig.openWriterFile = ingestWALFaultOpener(fault)
-			failedWAL, recovered, err := OpenIngestWAL(faultConfig)
+			failedWAL, recovered, err := openIngestWALRecords(faultConfig)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -417,7 +601,7 @@ func TestIngestWALRuntimeWriteFailureFailsClosedAndRecovers(t *testing.T) {
 			}
 
 			recoveryConfig := config
-			reopened, records, err := OpenIngestWAL(recoveryConfig)
+			reopened, records, err := openIngestWALRecords(recoveryConfig)
 			if err != nil {
 				t.Fatalf("reopen after injected failure: %v", err)
 			}
@@ -442,7 +626,7 @@ func TestIngestWALPruneReopensFromRemainingSegmentLSN(t *testing.T) {
 	config := testIngestWALConfig(t)
 	config.BufferBytes = 1
 	config.SegmentBytes = 96
-	wal, _, err := OpenIngestWAL(config)
+	wal, _, err := openIngestWALRecords(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -493,7 +677,7 @@ func TestIngestWALPruneReopensFromRemainingSegmentLSN(t *testing.T) {
 		t.Fatal(err)
 	}
 	closed = true
-	reopened, records, err := OpenIngestWAL(config)
+	reopened, records, err := openIngestWALRecords(config)
 	if err != nil {
 		t.Fatalf("reopen after prune: %v", err)
 	}
@@ -522,7 +706,7 @@ func TestIngestWALRuntimeRotateFailureFailsClosedAndRecovers(t *testing.T) {
 	config.SegmentBytes = 64
 	fault := &ingestWALFaultFile{failOpenAfter: 1}
 	config.openWriterFile = ingestWALFaultOpener(fault)
-	wal, _, err := OpenIngestWAL(config)
+	wal, _, err := openIngestWALRecords(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -546,7 +730,7 @@ func TestIngestWALRuntimeRotateFailureFailsClosedAndRecovers(t *testing.T) {
 		t.Fatalf("failed rotate WAL close err = %v, want ErrIngestWALFailed", err)
 	}
 
-	reopened, records, err := OpenIngestWAL(testIngestWALConfigWithDir(config.Dir))
+	reopened, records, err := openIngestWALRecords(testIngestWALConfigWithDir(config.Dir))
 	if err != nil {
 		t.Fatalf("reopen after rotate failure: %v", err)
 	}
@@ -673,4 +857,143 @@ func (o *ingestWALTestObserver) syncSnapshot() []ingestWALSyncObservation {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return append([]ingestWALSyncObservation(nil), o.syncs...)
+}
+
+func openIngestWALRecords(config IngestWALConfig) (*IngestWAL, []IngestWALRecord, error) {
+	var records []IngestWALRecord
+	wal, err := OpenIngestWAL(config, func(record IngestWALRecord) error {
+		records = append(records, record)
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return wal, records, nil
+}
+
+func recoverIngestWAL(dir string) ([]IngestWALRecord, []ingestWALSegment, uint64, int64, error) {
+	var records []IngestWALRecord
+	segments, nextLSN, totalBytes, err := scanIngestWAL(dir, func(record IngestWALRecord) error {
+		records = append(records, record)
+		return nil
+	})
+	return records, segments, nextLSN, totalBytes, err
+}
+
+func TestIngestWALPruneRetryKeepsAccurateBytes(t *testing.T) {
+	dir := t.TempDir()
+	first, blocked, current := filepath.Join(dir, "first"), filepath.Join(dir, "blocked"), filepath.Join(dir, "current")
+	if err := os.WriteFile(first, make([]byte, 10), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(blocked, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blocked, "child"), []byte{1}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	state := ingestWALWriterState{wal: &IngestWAL{config: IngestWALConfig{Dir: dir}}, current: 2, totalBytes: 60, segments: []ingestWALSegment{{path: first, size: 10, maxLSN: 1}, {path: blocked, size: 20, maxLSN: 2}, {path: current, size: 30, maxLSN: 3}}}
+	if err := state.prune(3); err == nil {
+		t.Fatal("expected removal failure")
+	}
+	if state.totalBytes != 50 || len(state.segments) != 2 || state.segments[state.current].path != current {
+		t.Fatalf("partial prune: %+v", state)
+	}
+	if err := os.RemoveAll(blocked); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.prune(3); err != nil {
+		t.Fatal(err)
+	}
+	if state.totalBytes != 30 || len(state.segments) != 1 || state.current != 0 {
+		t.Fatalf("retry: %+v", state)
+	}
+	if err := state.prune(3); err != nil || state.totalBytes != 30 {
+		t.Fatalf("repeated prune: bytes=%d err=%v", state.totalBytes, err)
+	}
+}
+
+func TestIngestWALTailSyncCostIsBounded(t *testing.T) {
+	config := DefaultIngestWALConfig(t.TempDir())
+	wal, err := OpenIngestWAL(config, func(IngestWALRecord) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wal.Close()
+	before, err := os.Stat(filepath.Join(config.Dir, ingestWALDurableFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := diskSyncCalls.Load()
+	if _, err := wal.Append(context.Background(), IngestWALAccepted, []byte("durable")); err != nil {
+		t.Fatal(err)
+	}
+	if count := diskSyncCalls.Load() - calls; count > 2 {
+		t.Errorf("group used %d syncs; want WAL plus durable-tail file", count)
+	}
+	after, err := os.Stat(filepath.Join(config.Dir, ingestWALDurableFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) {
+		t.Error("group recreated/renamed the durable boundary file")
+	}
+}
+
+func TestIngestWALRedundantBoundaryNeverHidesAcknowledgedDamage(t *testing.T) {
+	for _, damageFrame := range []bool{false, true} {
+		t.Run(fmt.Sprint(damageFrame), func(t *testing.T) {
+			cfg := DefaultIngestWALConfig(t.TempDir())
+			wal, err := OpenIngestWAL(cfg, func(IngestWALRecord) error { return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := wal.Append(context.Background(), IngestWALAccepted, []byte("ack"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = wal.Close(); err != nil {
+				t.Fatal(err)
+			}
+			tail, err := loadIngestWALDurableTail(cfg.Dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			name := filepath.Join(cfg.Dir, ingestWALDurableFile)
+			data, _ := os.ReadFile(name)
+			data[int(tail.sequence%2)*ingestWALTailSlotBytes+40] ^= 1
+			if err = os.WriteFile(name, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if damageFrame {
+				f, err := os.OpenFile(filepath.Join(cfg.Dir, result.Segment), os.O_RDWR, 0600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = f.WriteAt([]byte{0}, result.Offset)
+				f.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			recovered := 0
+			again, err := OpenIngestWAL(cfg, func(IngestWALRecord) error { recovered++; return nil })
+			if damageFrame {
+				if again != nil {
+					again.Close()
+				}
+				if !errors.Is(err, ErrIngestWALCorrupt) {
+					t.Fatalf("ACK corruption accepted: %v", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				again.Close()
+				if recovered != 1 {
+					t.Fatalf("recovered %d records", recovered)
+				}
+			}
+		})
+	}
 }

@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
-
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -30,18 +30,7 @@ func (s *TenantStore) LoadAtLeast(ctx context.Context, tenantID string, minVersi
 func (s *TenantStore) loadAtLeast(ctx context.Context, tenantID string, minVersion int64) (*graph.Graph, Manifest, error) {
 	if cached, ok := s.getWriteCache(tenantID); ok {
 		if cached.Manifest.Version >= minVersion {
-			if s.coordinated() {
-				head, exists, err := s.Coordinator.Head(ctx, tenantID)
-				if err != nil {
-					if errors.Is(err, ErrCoordinatorUnavailable) {
-						return cloneLoadedGraph(cached)
-					}
-					return nil, Manifest{}, err
-				}
-				if exists && writeCacheMatchesCoordinatorHead(cached, head) {
-					return cloneLoadedGraph(cached)
-				}
-			} else {
+			{
 				manifest, meta, err := s.getManifest(ctx, tenantID)
 				if err != nil {
 					return nil, Manifest{}, err
@@ -190,15 +179,7 @@ func (s *TenantStore) CurrentVersion(ctx context.Context, tenantID string) (int6
 	if err := ValidateTenantID(tenantID); err != nil {
 		return 0, err
 	}
-	if s.coordinated() {
-		head, exists, err := s.Coordinator.Head(ctx, tenantID)
-		if err != nil {
-			return 0, err
-		}
-		if exists {
-			return head.GraphVersion, nil
-		}
-	}
+
 	manifest, _, err := s.getManifest(ctx, tenantID)
 	return manifest.Version, err
 }
@@ -262,6 +243,11 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 	defer func() {
 		if err == nil {
 			span.SetAttributes(graphTraceAttrs("graphdb.graph", loaded.Graph)...)
+		} else {
+			// These objects are required by an already-published manifest.
+			// A missing or malformed dependency is a replica failure, even
+			// when a task converts the returned error into a failed outcome.
+			recordReplicationFailure(ctx, fmt.Errorf("load persisted graph for tenant %q: %v", tenantID, err))
 		}
 		endStorageSpan(span, err)
 	}()
@@ -402,12 +388,22 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 	if g.Version != manifest.Version {
 		return loadedGraph{}, fmt.Errorf("manifest version mismatch: manifest version %d loaded graph version %d", manifest.Version, g.Version)
 	}
+	// Legacy heads may have an empty digest or a different hash algorithm.
+	if strings.HasPrefix(manifest.DataHash, graph.ContentHashAlgorithm+":") {
+		digest, err := g.ContentHash()
+		if err != nil {
+			return loadedGraph{}, err
+		}
+		if digest != manifest.DataHash {
+			return loadedGraph{}, fmt.Errorf("graph content hash mismatch for tenant %q at version %d", tenantID, manifest.Version)
+		}
+	}
 	if _, err := g.ContentFingerprint(); err != nil {
 		return loadedGraph{}, err
 	}
 	return loadedGraph{
 		Graph: g, Manifest: manifest, Meta: meta,
-		DataMD5: manifest.DataMD5,
+		DataHash: manifest.DataHash,
 		CommitTail: buildCommitTailCache(
 			looseCommits, manifest.CommitKeys,
 		),

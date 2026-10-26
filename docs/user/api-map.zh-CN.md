@@ -1,5 +1,7 @@
 # API Map
 
+适用于 **GGraphDB 2.4.2**；[发行验证](../validation-v2.4.2.md)与[版本边界](../naming-and-compatibility.zh-CN.md)。
+
 [English](api-map.md)
 
 这是面向用户的 endpoint 速查表，详细 schema 见
@@ -10,22 +12,19 @@
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
 | `GET` | `/v1/health` | 进程存活、运行模式和 coordinator 状态；降级时仍返回 HTTP 200。 |
-| `GET` | `/v1/readiness` | 流量就绪状态；对象存储或 PostgreSQL coordinator 不可用时返回 HTTP 503。 |
+| `GET` | `/v1/readiness` | 流量就绪状态；本地磁盘不可写或 WAL 恢复未完成时返回 HTTP 503。 |
 | `GET` | `/v1/metrics` | Prometheus 指标。 |
 | `GET` | `/openapi.yaml` | OpenAPI 合同。 |
-| `GET` | `/debug/pprof/` | 可选的 profiling 入口，默认关闭。 |
-| `GET` | `/debug/pprof/profile?seconds=30` | 可选的 CPU profile。 |
-| `GET` | `/debug/pprof/trace?seconds=1` | 可选的 execution trace。 |
-
-`GRAPHDB_PPROF_ENABLED=true` 时，profiling 路由在管理 listener 开放；
-未配置 `GRAPHDB_ADMIN_ADDR` 时在合并 listener 开放。须保持私有访问，
-并通过网关鉴权保护这些接口。
+| `GET` | `/ui/` | 管理／合并监听器及 router 的内嵌双语控制台；数据监听器返回 404。 |
+| `GET` | `/debug/pprof/` | 可选的仅管理 listener profiling 入口，默认关闭。 |
+| `GET` | `/debug/pprof/profile?seconds=30` | 可选的仅管理 listener CPU profile。 |
+| `GET` | `/debug/pprof/trace?seconds=1` | 可选的仅管理 listener execution trace。 |
 
 ## 租户生命周期
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
-| `GET` | `/v1/tenants` | 列出租户元数据；使用 `details=true` 返回由 manifest 派生的版本详情。 |
+| `GET` | `/v1/tenants` | 列出租户；支持 ID 搜索和游标分页（`limit=1..200`、`q`、`cursor`）。 |
 | `POST` | `/v1/tenants` | 创建租户。 |
 | `GET` | `/v1/tenants/{tenant}` | 获取租户信息。 |
 | `PUT` | `/v1/tenants/{tenant}` | 更新租户元数据。 |
@@ -43,10 +42,9 @@
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
 | `POST` | `/v1/commits` | 原子图变更提交。 |
-| `POST` | `/v1/ingest/batches` | 采集批次写入，支持 `expected_version`、`failure_mode` 和 entity/edge `preconditions`；direct 模式返回终态 `200/207`，1.3 WAL 模式返回带 `writer_id` 和 owner 路由状态 URL 的 durable `202`。 |
-| `GET` | `/v1/ingest/writers/{writer_id}/{source}/{collector_id}/{batch_id}` | 1.3 owner 路由的活跃/已完成采集状态。 |
+| `POST` | `/v1/ingest/batches` | 采集批次写入，支持 `expected_version`、`failure_mode` 和 entity/edge `preconditions`；direct 模式返回终态 `200/207`，WAL 模式返回带 `writer_id` 和 本地状态 URL 的 durable `202`。 |
 | `POST` | `/v1/imports` | 提交可恢复的 CSV 或 JSONL 批量导入。 |
-| `GET` | `/v1/ingest/batches/{source}/{collector_id}/{batch_id}` | 活跃/已完成采集状态；1.3 WAL 状态必须路由给 owner writer。 |
+| `GET` | `/v1/ingest/batches/{source}/{collector_id}/{batch_id}` | 活跃/已完成采集状态；WAL 状态在同一本地服务查询。 |
 | `GET` | `/v1/ingest/collectors/{source}/{collector_id}` | 采集器状态。 |
 | `GET` | `/v1/ingest/deadletters/{source}` | 列出死信。 |
 | `POST` | `/v1/ingest/deadletters/{source}/replay` | 重放死信。 |
@@ -118,12 +116,12 @@
 | `POST` | `/v1/control/cleanup-commits` | 清理过期 commit。 |
 | `POST` | `/v1/control/gc` | 支持 checkpoint/dry-run 的 GC。 |
 
-## Reader 与 Writer 控制
+## 本地运行状态控制
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
-| `GET` | `/v1/control/writer-lease` | 查看 writer lease。 |
+| `GET` | `/v1/control/writer-lease` | 查看本地 writer 代次/隔离记录。 |
 | `GET` | `/v1/control/reader-freshness` | reader 新鲜度报告。 |
 | `GET` | `/v1/control/reader-lag` | freshness 兼容别名。 |
-| `GET` | `/v1/control/reader-fleet-readiness` | reader 集群就绪报告。 |
+| `GET` | `/v1/control/reader-fleet-readiness` | 本地进程 reader 状态的兼容报告，不发现其他实例。 |
 | `GET` | `/v1/control/reader-traffic-gate` | 部署检查使用的流量闸门结果。 |

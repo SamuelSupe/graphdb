@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -110,83 +111,6 @@ func TestIngestDurableBatchMetadataAggregatesCollectorStatusUpdates(t *testing.T
 	if statusB.LastBatchID != "batch-b-1" || statusB.LastCursor != "cursor-b-1" ||
 		statusB.LastVersion != 3 || statusB.AppliedTotal != 4 || statusB.FailedTotal != 0 {
 		t.Fatalf("collector-b status = %#v, want version 3", statusB)
-	}
-}
-
-func TestIngestDurableBatchMetadataPreservesCoordinatedCollectorMonotonicity(t *testing.T) {
-	objects := newIngestBatchCountingStore(NewMemoryStore())
-	store := NewTenantStore(objects, "test")
-	store.MaterializeCollectorStatus = true
-	store.SetCoordinator(newTaskLeaseTestCoordinator())
-	ctx := context.Background()
-	const (
-		tenantID  = "tenant-a"
-		source    = "agent"
-		collector = "collector-monotonic"
-	)
-	collectorStatusKey := store.collectorStatusKey(tenantID, source, collector)
-	if err := putCollectorStatusFixture(ctx, store, collectorStatusKey, CollectorStatus{
-		TenantID: tenantID, Source: source, CollectorID: collector,
-	}); err != nil {
-		t.Fatalf("seed coordinated collector status: %v", err)
-	}
-	objects.reset()
-
-	high := &ingestBatchCandidate{
-		request: IngestRequest{
-			Source: source, CollectorID: collector, BatchID: "batch-high", Cursor: "cursor-high",
-		},
-		result:  IngestResult{BatchID: "batch-high", Version: 7, Applied: 5},
-		started: time.Unix(20, 0).UTC(),
-	}
-	lowerReplay := &ingestBatchCandidate{
-		request: IngestRequest{
-			Source: source, CollectorID: collector, BatchID: "batch-replay", Cursor: "cursor-replay",
-		},
-		result:  IngestResult{BatchID: "batch-replay", Version: 0, Applied: 99},
-		started: time.Unix(21, 0).UTC(),
-	}
-	if err := store.saveIngestBatchResultMetadata(ctx, tenantID, []*ingestBatchCandidate{high, lowerReplay}); err != nil {
-		t.Fatalf("save high result followed by lower replay: %v", err)
-	}
-	status, err := decodeParquetCollectorStatus(ctx, mustGetObject(t, ctx, store, collectorStatusKey))
-	if err != nil {
-		t.Fatalf("decode monotonic collector status: %v", err)
-	}
-	if status.LastBatchID != high.result.BatchID || status.LastCursor != high.request.Cursor ||
-		status.LastVersion != high.result.Version || status.AppliedTotal != high.result.Applied || status.FailedTotal != 0 {
-		t.Fatalf("status after lower replay = %#v, want high result without replay totals", status)
-	}
-	if got := objects.count(collectorStatusKey); got != 1 {
-		t.Fatalf("collector status PUTs after high/lower batch = %d, want 1", got)
-	}
-
-	equalVersion := &ingestBatchCandidate{
-		request: IngestRequest{
-			Source: source, CollectorID: collector, BatchID: "batch-equal", Cursor: "cursor-equal",
-		},
-		result:  IngestResult{BatchID: "batch-equal", Version: high.result.Version, Applied: 3},
-		started: time.Unix(22, 0).UTC(),
-	}
-	exactReplay := &ingestBatchCandidate{
-		request: equalVersion.request,
-		result:  equalVersion.result,
-		started: time.Unix(23, 0).UTC(),
-	}
-	if err := store.saveIngestBatchResultMetadata(ctx, tenantID, []*ingestBatchCandidate{equalVersion, exactReplay}); err != nil {
-		t.Fatalf("save equal-version updates: %v", err)
-	}
-	status, err = decodeParquetCollectorStatus(ctx, mustGetObject(t, ctx, store, collectorStatusKey))
-	if err != nil {
-		t.Fatalf("decode equal-version collector status: %v", err)
-	}
-	if status.LastBatchID != equalVersion.result.BatchID || status.LastCursor != equalVersion.request.Cursor ||
-		status.LastVersion != equalVersion.result.Version || status.AppliedTotal != high.result.Applied+equalVersion.result.Applied ||
-		status.FailedTotal != 0 {
-		t.Fatalf("status after equal-version updates = %#v, want latter distinct batch once", status)
-	}
-	if got := objects.count(collectorStatusKey); got != 2 {
-		t.Fatalf("collector status PUTs after equal-version updates = %d, want 2", got)
 	}
 }
 
@@ -339,432 +263,6 @@ func (s *ingestMetadataDAGStore) PutConditional(
 	return s.ObjectStore.PutConditional(ctx, key, data, condition)
 }
 
-func TestCoordinatedIngestPublishSlotRejectsBeforeGraphLoadAndRestoresBatchContext(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	const tenantID = "tenant-a"
-	base := NewMemoryStore()
-	objects := &ingestPublishSlotObjectStore{
-		ObjectStore: base,
-		gets:        map[string]int{},
-	}
-	coordinator := &ingestPublishSlotCoordinator{
-		taskLeaseTestCoordinator: newTaskLeaseTestCoordinator(),
-	}
-	owner := NewTenantStore(objects, "test")
-	owner.InstanceID = "writer-a"
-	owner.LeaseTTL = time.Hour
-	owner.SetCoordinator(coordinator)
-	writer := NewTenantStore(objects, "test")
-	writer.InstanceID = "writer-b"
-	writer.LeaseTTL = time.Hour
-	writer.SetCoordinator(coordinator)
-
-	_, dataMD5, _, err := newEmptyTenantGraph()
-	if err != nil {
-		t.Fatalf("new empty graph: %v", err)
-	}
-	manifest := Manifest{
-		LayoutVersion: CurrentObjectLayoutVersion,
-		TenantID:      tenantID,
-		DataMD5:       dataMD5,
-		UpdatedAt:     time.Unix(1, 0).UTC(),
-	}
-	manifestData, err := marshalParquetManifest(ctx, manifest)
-	if err != nil {
-		t.Fatalf("marshal initial manifest: %v", err)
-	}
-	manifestHash := objectContentHash(manifestData)
-	manifestKey := owner.coordinatorManifestKey(tenantID, 0, 1, manifestHash)
-	if err := base.Put(ctx, manifestKey, manifestData); err != nil {
-		t.Fatalf("put initial manifest: %v", err)
-	}
-	registryData, err := marshalParquetTenantRegistry(ctx, tenantRegistry{TenantIDs: []string{tenantID}})
-	if err != nil {
-		t.Fatalf("marshal tenant registry: %v", err)
-	}
-	if err := base.Put(ctx, owner.tenantRegistryKey(), registryData); err != nil {
-		t.Fatalf("put tenant registry: %v", err)
-	}
-	coordinator.head = CoordinationHead{
-		TenantID:             tenantID,
-		Generation:           1,
-		Status:               TenantStatusActive,
-		Revision:             1,
-		GraphVersion:         0,
-		ManifestKey:          manifestKey,
-		ManifestHash:         manifestHash,
-		WriteContextRevision: 0,
-	}
-
-	_, releaseOwner, err := owner.startCoordinatorOperationLease(ctx, tenantID, coordinatorIngestPublishTaskType)
-	if err != nil {
-		t.Fatalf("hold ingest publish slot: %v", err)
-	}
-	defer releaseOwner()
-	objects.reset()
-	coordinator.contended = make(chan struct{})
-	request := ingestEntityRequest("batch-slot", "host:slot")
-	blockedDone := make(chan error, 1)
-	go func() {
-		_, err := writer.IngestDurableBatch(ctx, tenantID, []IngestBatchEntry{{Request: request}})
-		blockedDone <- err
-	}()
-	select {
-	case <-coordinator.contended:
-	case err := <-blockedDone:
-		t.Fatalf("second writer returned before slot contention was observed: %v", err)
-	case <-ctx.Done():
-		t.Fatalf("waiting for second writer slot attempt: %v", ctx.Err())
-	}
-	select {
-	case err := <-blockedDone:
-		if !errors.Is(err, ErrTaskLeaseHeld) {
-			t.Fatalf("second writer err = %v, want ErrTaskLeaseHeld", err)
-		}
-	case <-ctx.Done():
-		t.Fatalf("waiting for second writer rejection: %v", ctx.Err())
-	}
-	if got := objects.getCount(manifestKey); got != 0 {
-		t.Fatalf("manifest reads while publish slot was held = %d, want 0", got)
-	}
-	if got := objects.putCountPrefix(writer.commitSegmentPrefix(tenantID)); got != 0 {
-		t.Fatalf("segment PUTs while publish slot was held = %d, want 0", got)
-	}
-	if got := objects.putCountPrefix(writer.coordinatorManifestPrefix(tenantID)); got != 0 {
-		t.Fatalf("coordinator manifest PUTs while publish slot was held = %d, want 0", got)
-	}
-	if got := coordinator.publishCallCount(); got != 0 {
-		t.Fatalf("PublishIngestBatch calls while publish slot was held = %d, want 0", got)
-	}
-
-	releaseOwner()
-	objects.reset()
-	type batchCall struct {
-		results []IngestResult
-		err     error
-	}
-	releaseCallsBefore := coordinator.releaseTaskLeaseCallCount()
-	batchDone := make(chan batchCall, 1)
-	go func() {
-		results, err := writer.IngestDurableBatch(ctx, tenantID, []IngestBatchEntry{{Request: request}})
-		batchDone <- batchCall{results: results, err: err}
-	}()
-	select {
-	case batchResult := <-batchDone:
-		if batchResult.err != nil {
-			t.Fatalf("retry after publish slot release: %v", batchResult.err)
-		}
-		if len(batchResult.results) != 1 || batchResult.results[0].Version != 1 || batchResult.results[0].Applied != 1 || batchResult.results[0].Failed != 0 {
-			t.Fatalf("retry result = %#v", batchResult.results)
-		}
-	case <-ctx.Done():
-		t.Fatalf("successful publish slot retry did not return: %v", ctx.Err())
-	}
-	if got := objects.getCount(manifestKey); got == 0 {
-		t.Fatal("retry did not load the coordinator manifest after acquiring the publish slot")
-	}
-	if got := objects.putCountPrefix(writer.commitSegmentPrefix(tenantID)); got != 1 {
-		t.Fatalf("retry segment PUTs = %d, want 1", got)
-	}
-	if got := objects.putCountPrefix(writer.coordinatorManifestPrefix(tenantID)); got != 1 {
-		t.Fatalf("retry coordinator manifest PUTs = %d, want 1", got)
-	}
-	if got := coordinator.publishCallCount(); got != 1 {
-		t.Fatalf("retry PublishIngestBatch calls = %d, want 1", got)
-	}
-	if got := coordinator.publishLeaseReleaseCount(); got != 1 {
-		t.Fatalf("transactional publish lease releases = %d, want 1", got)
-	}
-	if got := coordinator.releaseTaskLeaseCallCount(); got != releaseCallsBefore {
-		t.Fatalf("successful publish called ReleaseTaskLease %d additional times", got-releaseCallsBefore)
-	}
-	if got := objects.canceledPutCount(); got != 0 {
-		t.Fatalf("metadata PUTs observed canceled context = %d, want 0", got)
-	}
-	if _, active, err := coordinator.TaskLease(ctx, tenantID, coordinatorIngestPublishTaskType); err != nil {
-		t.Fatalf("read publish slot after retry: %v", err)
-	} else if active {
-		t.Fatal("publish slot remained held after successful batch finalization")
-	}
-	for _, taskType := range coordinator.acquireTaskTypes() {
-		if taskType != coordinatorIngestPublishTaskType {
-			t.Fatalf("acquired task type = %q, want %q", taskType, coordinatorIngestPublishTaskType)
-		}
-	}
-	if got := len(coordinator.acquireTaskTypes()); got != 1 {
-		t.Fatalf("legacy task-lease acquisition attempts = %d, want only owner hold", got)
-	}
-	if got := coordinator.fastAcquireCallCount(); got != 2 {
-		t.Fatalf("fast publish-slot acquisition attempts = %d, want contention and retry", got)
-	}
-	lastAcquireHeadCalls := coordinator.fastAcquireHeadCallCount()
-	if got := coordinator.headCallCount(); got != lastAcquireHeadCalls {
-		t.Fatalf("Coordinator.Head calls after the last fast acquire = %d (snapshots=%v total=%d)", got-lastAcquireHeadCalls, coordinator.fastAcquireHeadCallCounts(), got)
-	}
-	for _, head := range coordinator.fastAcquireHeads() {
-		if head != coordinator.head {
-			t.Fatalf("fast acquire head = %#v, want %#v", head, coordinator.head)
-		}
-	}
-	record, err := writer.GetIngestBatch(ctx, tenantID, request.Source, request.CollectorID, request.BatchID)
-	if err != nil {
-		t.Fatalf("load finalized ingest metadata: %v", err)
-	}
-	if record.Result.Version != 1 || record.Result.Applied != 1 {
-		t.Fatalf("finalized ingest record = %#v", record)
-	}
-
-	writer.Objects = &failPutStore{ObjectStore: objects, contains: writer.commitSegmentPrefix(tenantID)}
-	errorReleaseStarted, errorReleaseGate, errorReleaseDone := coordinator.blockNextRelease()
-	errorDone := make(chan error, 1)
-	errorRequest := ingestEntityRequest("batch-slot-error", "host:slot-error")
-	go func() {
-		_, err := writer.IngestDurableBatch(ctx, tenantID, []IngestBatchEntry{{Request: errorRequest}})
-		errorDone <- err
-	}()
-	select {
-	case <-errorReleaseStarted:
-	case <-ctx.Done():
-		t.Fatalf("waiting for failed publish slot release: %v", ctx.Err())
-	}
-	select {
-	case err := <-errorDone:
-		t.Fatalf("error path returned before synchronous release completed: %v", err)
-	default:
-	}
-	close(errorReleaseGate)
-	select {
-	case <-errorReleaseDone:
-	case <-ctx.Done():
-		t.Fatalf("waiting for failed publish slot release completion: %v", ctx.Err())
-	}
-	if err := <-errorDone; err == nil || !strings.Contains(err.Error(), "injected put failure") {
-		t.Fatalf("failed publish result error = %v, want injected publish failure", err)
-	}
-	if _, active, err := coordinator.TaskLease(ctx, tenantID, coordinatorIngestPublishTaskType); err != nil {
-		t.Fatalf("read publish slot after failed batch: %v", err)
-	} else if active {
-		t.Fatal("publish slot remained held after failed batch release")
-	}
-}
-
-type ingestPublishSlotCoordinator struct {
-	*taskLeaseTestCoordinator
-	mu                    sync.Mutex
-	publishCalls          int
-	acquireTypes          []string
-	fastAcquireCalls      int
-	fastHeads             []CoordinationHead
-	fastAcquireHeadCalls  []int
-	headCalls             int
-	publishLeaseReleases  int
-	releaseTaskLeaseCalls int
-	releaseGate           chan struct{}
-	releaseStarted        chan struct{}
-	releaseFinished       chan struct{}
-}
-
-func (c *ingestPublishSlotCoordinator) AcquireIngestPublishSlot(
-	ctx context.Context,
-	tenantID string,
-	owner string,
-	ttl time.Duration,
-) (CoordinatorTaskLease, CoordinationHead, bool, bool, error) {
-	c.mu.Lock()
-	c.fastAcquireCalls++
-	c.fastAcquireHeadCalls = append(c.fastAcquireHeadCalls, c.headCalls)
-	head := c.taskLeaseTestCoordinator.head
-	c.fastHeads = append(c.fastHeads, head)
-	c.mu.Unlock()
-	lease, acquired, err := c.taskLeaseTestCoordinator.AcquireTaskLease(
-		ctx, tenantID, coordinatorIngestPublishTaskType, owner, ttl,
-	)
-	if err != nil || !acquired {
-		return CoordinatorTaskLease{}, CoordinationHead{}, false, acquired, err
-	}
-	return lease, head, true, true, nil
-}
-
-func (c *ingestPublishSlotCoordinator) Head(
-	_ context.Context,
-	_ string,
-) (CoordinationHead, bool, error) {
-	c.mu.Lock()
-	c.headCalls++
-	head := c.taskLeaseTestCoordinator.head
-	c.mu.Unlock()
-	return head, true, nil
-}
-
-func (c *ingestPublishSlotCoordinator) AcquireTaskLease(
-	ctx context.Context,
-	tenantID string,
-	taskType string,
-	owner string,
-	ttl time.Duration,
-) (CoordinatorTaskLease, bool, error) {
-	c.mu.Lock()
-	c.acquireTypes = append(c.acquireTypes, taskType)
-	c.mu.Unlock()
-	return c.taskLeaseTestCoordinator.AcquireTaskLease(ctx, tenantID, taskType, owner, ttl)
-}
-
-func (c *ingestPublishSlotCoordinator) ReserveCommit(
-	_ context.Context,
-	_ string,
-	key string,
-	requestHash string,
-	ownerToken string,
-	_ time.Duration,
-) (CommitReservation, error) {
-	return CommitReservation{Key: key, RequestHash: requestHash, OwnerToken: ownerToken}, nil
-}
-
-func (c *ingestPublishSlotCoordinator) PublishIngestBatch(
-	_ context.Context,
-	request IngestBatchPublishRequest,
-) (CoordinationHead, bool, error) {
-	c.mu.Lock()
-	c.publishCalls++
-	c.mu.Unlock()
-	head := CoordinationHead{
-		TenantID:             request.Head.TenantID,
-		Generation:           request.Head.ExpectedGeneration,
-		Status:               TenantStatusActive,
-		Revision:             request.Head.ExpectedRevision + 1,
-		GraphVersion:         request.Head.GraphVersion,
-		ManifestKey:          request.Head.ManifestKey,
-		ManifestHash:         request.Head.ManifestHash,
-		CommitID:             request.Head.CommitID,
-		WriteContextRevision: request.Head.ExpectedWriteContextRevision,
-	}
-	if request.PublishLease != nil {
-		if err := c.releasePublishedLease(*request.PublishLease); err != nil {
-			return CoordinationHead{}, false, err
-		}
-	}
-	return head, true, nil
-}
-
-func (c *ingestPublishSlotCoordinator) releasePublishedLease(lease CoordinatorTaskLease) error {
-	c.taskLeaseTestCoordinator.mu.Lock()
-	key := lease.TenantID + "\x00" + lease.TaskType
-	current := c.taskLeaseTestCoordinator.leases[key]
-	if current.OwnerToken != lease.OwnerToken || current.FenceEpoch != lease.FenceEpoch {
-		c.taskLeaseTestCoordinator.mu.Unlock()
-		return ErrConflict
-	}
-	current.OwnerToken = ""
-	current.ExpiresAt = time.Now().UTC().Add(-time.Second)
-	c.taskLeaseTestCoordinator.leases[key] = current
-	c.taskLeaseTestCoordinator.mu.Unlock()
-	c.mu.Lock()
-	c.publishLeaseReleases++
-	c.mu.Unlock()
-	return nil
-}
-
-func (c *ingestPublishSlotCoordinator) blockNextRelease() (chan struct{}, chan struct{}, chan struct{}) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.releaseGate != nil {
-		panic("publish slot release barrier already armed")
-	}
-	started := make(chan struct{})
-	gate := make(chan struct{})
-	finished := make(chan struct{})
-	c.releaseStarted = started
-	c.releaseGate = gate
-	c.releaseFinished = finished
-	return started, gate, finished
-}
-
-func (c *ingestPublishSlotCoordinator) ReleaseTaskLease(
-	ctx context.Context,
-	lease CoordinatorTaskLease,
-) error {
-	c.mu.Lock()
-	c.releaseTaskLeaseCalls++
-	gate := c.releaseGate
-	started := c.releaseStarted
-	finished := c.releaseFinished
-	if gate != nil {
-		c.releaseGate = nil
-		c.releaseStarted = nil
-		c.releaseFinished = nil
-	}
-	c.mu.Unlock()
-	if gate != nil {
-		close(started)
-		defer close(finished)
-		select {
-		case <-gate:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return c.taskLeaseTestCoordinator.ReleaseTaskLease(ctx, lease)
-}
-
-func (c *ingestPublishSlotCoordinator) publishCallCount() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.publishCalls
-}
-
-func (c *ingestPublishSlotCoordinator) publishLeaseReleaseCount() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.publishLeaseReleases
-}
-
-func (c *ingestPublishSlotCoordinator) releaseTaskLeaseCallCount() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.releaseTaskLeaseCalls
-}
-
-func (c *ingestPublishSlotCoordinator) fastAcquireCallCount() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.fastAcquireCalls
-}
-
-func (c *ingestPublishSlotCoordinator) fastAcquireHeads() []CoordinationHead {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return append([]CoordinationHead(nil), c.fastHeads...)
-}
-
-func (c *ingestPublishSlotCoordinator) fastAcquireHeadCallCount() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.fastAcquireHeadCalls) == 0 {
-		return 0
-	}
-	return c.fastAcquireHeadCalls[len(c.fastAcquireHeadCalls)-1]
-}
-
-func (c *ingestPublishSlotCoordinator) fastAcquireHeadCallCounts() []int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return append([]int(nil), c.fastAcquireHeadCalls...)
-}
-
-func (c *ingestPublishSlotCoordinator) headCallCount() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.headCalls
-}
-
-func (c *ingestPublishSlotCoordinator) acquireTaskTypes() []string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return append([]string(nil), c.acquireTypes...)
-}
-
 type ingestPublishSlotObjectStore struct {
 	ObjectStore
 	mu           sync.Mutex
@@ -875,6 +373,9 @@ func TestIngestDurableBatchMergesExistingLooseTail(t *testing.T) {
 	if len(before.CommitKeys) != 1 {
 		t.Fatalf("seed manifest = %#v, want one loose commit", before)
 	}
+	if _, err := store.RebuildIndexes(context.Background(), "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
 	results, err := store.IngestDurableBatch(context.Background(), "tenant-a", []IngestBatchEntry{
 		{Request: ingestEntityRequest("batch-1", "host:1")},
 		{Request: ingestEntityRequest("batch-2", "host:2")},
@@ -901,8 +402,454 @@ func TestIngestDurableBatchMergesExistingLooseTail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loadedManifest.Version != 3 || len(loaded.Entities) != 3 {
-		t.Fatalf("reloaded graph/manifest = %d entities, version %d", len(loaded.Entities), loadedManifest.Version)
+	if loadedManifest.Version != 3 || loaded.Entities.Len() != 3 {
+		t.Fatalf("reloaded graph/manifest = %d entities, version %d", loaded.Entities.Len(), loadedManifest.Version)
+	}
+	catalog, err := reloaded.GetIndexCatalog(context.Background(), "tenant-a")
+	if err != nil || catalog.Version != manifest.Version {
+		t.Fatalf("batch index version = %d, want %d: %v", catalog.Version, manifest.Version, err)
+	}
+	lookup := &PersistedIndexLookup{Store: reloaded, TenantID: "tenant-a", Version: catalog.Version, Catalog: catalog}
+	for _, id := range []string{"host:seed", "host:1", "host:2"} {
+		entity, ok, err := lookup.GetEntity(context.Background(), id, nil)
+		if err != nil || !ok || entity.ID != id {
+			t.Fatalf("batch indexed entity %s: entity=%v available=%v err=%v", id, entity, ok, err)
+		}
+	}
+	reverse, _, err := reloaded.getReverseIndexCatalogWithMeta(context.Background(), "tenant-a")
+	if err != nil || reverse.Version != manifest.Version {
+		t.Fatalf("batch reverse index version = %d, want %d: %v", reverse.Version, manifest.Version, err)
+	}
+}
+
+func TestLocalIngestPublishesWhileIndexesCatchUp(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { files.Close() })
+	store := NewTenantStore(files, "test")
+	store.WriteEntityRecords = false
+	if _, err := store.Commit(ctx, "tenant-a", indexMutations(), CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RebuildIndexes(ctx, "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+	blocked := &blockOncePutStore{ObjectStore: files, substring: "/indexes/parquet/", paused: make(chan struct{}), resume: make(chan struct{})}
+	resume := sync.OnceFunc(func() { close(blocked.resume) })
+	t.Cleanup(resume)
+	store.Objects = blocked
+	if _, err := store.IngestDurableBatch(ctx, "tenant-a", []IngestBatchEntry{
+		{Request: ingestEntityRequest("batch-1", "host:1")},
+		{Request: ingestEntityRequest("batch-2", "host:2")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-blocked.paused:
+	case <-ctx.Done():
+		t.Fatal("index update did not start")
+	}
+	for i, id := range []string{"host:3", "host:4", "host:3"} {
+		request := ingestEntityRequest("next-"+id, id)
+		request.BatchID += string(rune('a' + i))
+		request.Items[0].Entity.Fields["revision"] = i
+		if i == 0 {
+			// Cross the pending-delta bound. Ordered incremental batches must
+			// include both the large batch and its tail without a full rebuild.
+			for n := 0; n < maxPendingIndexChanges; n++ {
+				id := fmt.Sprintf("host:bulk-%d", n)
+				request.Items = append(request.Items, IngestItem{ExternalID: id, Entity: &graph.Entity{ID: id, Kind: "host"}})
+			}
+		}
+		var results []IngestResult
+		var err error
+		if i == 1 {
+			var result IngestResult
+			result, err = store.Ingest(ctx, "tenant-a", request)
+			results = []IngestResult{result}
+		} else {
+			results, err = store.IngestDurableBatch(ctx, "tenant-a", []IngestBatchEntry{{Request: request}})
+		}
+		if err != nil || results[0].Version != int64(4+i) {
+			t.Fatalf("WAL publication while indexes are blocked: %v, %v", results, err)
+		}
+	}
+	store.indexUpdateMu.Lock()
+	done := store.indexUpdateTails["tenant-a"]
+	store.indexUpdateMu.Unlock()
+	resume()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("indexes did not catch up after publication")
+	}
+	catalog, err := store.GetIndexCatalog(ctx, "tenant-a")
+	if err != nil || catalog.Version != 6 {
+		t.Fatalf("caught-up catalog: %d, %v", catalog.Version, err)
+	}
+	lookup := &PersistedIndexLookup{Store: store, TenantID: "tenant-a", Version: catalog.Version, Catalog: catalog}
+	for _, id := range []string{"host:1", "host:2", "host:3", "host:4", "host:bulk-8191"} {
+		entity, ok, err := lookup.GetEntity(ctx, id, nil)
+		if err != nil || !ok || entity.ID != id {
+			t.Fatalf("coalesced indexed entity %s: available=%v err=%v", id, ok, err)
+		}
+		if id == "host:3" && entity.Fields["revision"] != float64(2) {
+			t.Fatalf("coalesced update lost the last revision: %v", entity.Fields)
+		}
+	}
+}
+
+func TestLocalMaintenanceAllowsWALPublicationAndCatchesUp(t *testing.T) {
+	for _, maintenanceType := range []string{TaskTypeIndexRebuild, TaskTypeCompact, "direct_rebuild"} {
+		for _, byteLimit := range []int64{1, defaultMaintenanceBytes} {
+			t.Run(fmt.Sprintf("%s/budget_%d", maintenanceType, byteLimit), func(t *testing.T) {
+
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				files, err := OpenFileStore(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer files.Close()
+				store := NewTenantStore(files, "test")
+				store.WriteEntityRecords = false
+				store.MaxMaintenanceBytes = byteLimit
+				store.Backpressure = NewWritePressure(BackpressureConfig{})
+				defer store.ShutdownTasks(context.Background())
+				seed := indexMutations()
+				for i := range seed.UpsertEntities {
+					seed.UpsertEntities[i].Source = "agent"
+					seed.UpsertEntities[i].ExternalID = seed.UpsertEntities[i].ID
+				}
+				seed.UpsertEdges[0].Source = "agent"
+				if _, err := store.Commit(ctx, "tenant-a", seed, CommitOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				substring := "/indexes/parquet/"
+				if maintenanceType == TaskTypeCompact {
+					if _, err := store.RebuildIndexes(ctx, "tenant-a"); err != nil {
+						t.Fatal(err)
+					}
+					substring = "/snapshots/sharded/"
+				}
+				blocked := &blockOncePutStore{ObjectStore: files, substring: substring, paused: make(chan struct{}), resume: make(chan struct{})}
+				resume := sync.OnceFunc(func() { close(blocked.resume) })
+				defer resume()
+				store.Objects = blocked
+				var task Task
+				var directDone chan struct{}
+				var directErr error
+				if maintenanceType == "direct_rebuild" {
+					directDone = make(chan struct{})
+					go func() {
+						_, directErr = store.RebuildIndexes(ctx, "tenant-a")
+						close(directDone)
+					}()
+					defer func() { resume(); <-directDone }()
+				} else {
+					task, err = store.StartTask(ctx, "tenant-a", maintenanceType, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				select {
+				case <-blocked.paused:
+				case <-ctx.Done():
+					t.Fatal("rebuild did not start")
+				}
+				committed := make(chan error, 1)
+				go func() {
+					for i := 0; i < 32; i++ {
+						request := ingestEntityRequest(fmt.Sprint(i), fmt.Sprintf("host:online-%d", i))
+						request.Items = append(request.Items, IngestItem{ExternalID: "host:app-01", Entity: &graph.Entity{ID: "host:app-01", Kind: "host", Fields: graph.Fields{"hostname": fmt.Sprintf("renamed-%d", i)}}})
+						switch i {
+						case 0:
+							request.Items = append(request.Items, IngestItem{ExternalID: "old-edge", DeleteEdge: &graph.EdgeDeleteRequest{Type: "runs_on", From: "service:api", To: "host:app-01"}})
+						case 1, 3:
+							request.Items = append(request.Items, IngestItem{ExternalID: "new-edge", Edge: &graph.Edge{Type: "runs_on", From: "service:api", To: "host:online-0"}})
+						case 2:
+							request.Items = append(request.Items, IngestItem{ExternalID: "new-edge", DeleteEdge: &graph.EdgeDeleteRequest{Type: "runs_on", From: "service:api", To: "host:online-0"}})
+						}
+						results, err := store.IngestDurableBatch(ctx, "tenant-a", []IngestBatchEntry{{Request: request}})
+						if err != nil {
+							committed <- err
+							return
+						}
+						if results[0].Version != int64(i+2) {
+							committed <- fmt.Errorf("publication version = %d, want %d", results[0].Version, i+2)
+							return
+						}
+					}
+					committed <- nil
+				}()
+				select {
+				case err := <-committed:
+					if err != nil {
+						t.Fatalf("WAL publication during rebuild: %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					resume()
+					<-committed
+					t.Fatal("WAL acknowledgment waited for the blocked rebuild")
+				}
+				store.indexUpdateMu.Lock()
+				pending := store.pendingIngestIndexes["tenant-a"]
+				retainedGraphs := directDone == nil && (pending == nil || pending.before != nil || pending.after != nil)
+				done := store.indexUpdateTails["tenant-a"]
+				store.indexUpdateMu.Unlock()
+				if retainedGraphs {
+					t.Fatal("deferred catch-up retained intermediate graph inputs")
+				}
+				store.maintenance.mu.Lock()
+				queuedBytes := store.maintenance.queued
+				store.maintenance.mu.Unlock()
+				if directDone == nil && queuedBytes != 0 {
+					t.Fatalf("catch-up reserved %d bytes needed by its predecessor", queuedBytes)
+				}
+				resume()
+				if directDone != nil {
+					select {
+					case <-directDone:
+						if directErr != nil {
+							t.Fatalf("rebuild rejected its captured version after WAL publication advanced the head: %v", directErr)
+						}
+					case <-ctx.Done():
+						t.Fatal("direct rebuild did not finish")
+					}
+				}
+				select {
+				case <-done:
+				case <-ctx.Done():
+					t.Fatal("deferred index catch-up did not finish")
+				}
+				if directDone == nil {
+					if finished := waitForTask(t, ctx, store, "tenant-a", task.ID); finished.Status != TaskStatusSucceeded {
+						t.Fatalf("rebuild task: %+v", finished)
+					}
+				}
+				catalog, err := store.GetIndexCatalog(ctx, "tenant-a")
+				if err != nil || catalog.Version != 33 {
+					t.Fatalf("catalog version = %d, %v", catalog.Version, err)
+				}
+				lookup := &PersistedIndexLookup{Store: store, TenantID: "tenant-a", Version: 33, Catalog: catalog}
+				for i := 0; i < 32; i++ {
+					id := fmt.Sprintf("host:online-%d", i)
+					if entity, ok, err := lookup.GetEntity(ctx, id, nil); err != nil || !ok || entity.ID != id {
+						t.Fatalf("indexed entity %s: found=%v err=%v", id, ok, err)
+					}
+				}
+				ids, available, err := lookup.MatchFieldIndex(ctx, "host", "hostname", []any{"renamed-31"})
+				if err != nil || !available || len(ids) != 1 || ids[0] != "host:app-01" {
+					t.Fatalf("coalesced field update: %v, available=%v, %v", ids, available, err)
+				}
+				ids, available, err = lookup.MatchFieldIndex(ctx, "host", "hostname", []any{"app-01"})
+				if err != nil || !available || len(ids) != 0 {
+					t.Fatalf("old field value retained: %v, available=%v, %v", ids, available, err)
+				}
+				edges, available, err := lookup.OutEdges(ctx, "service:api", nil)
+				if err != nil || !available || len(edges) != 1 || edges[0].To != "host:online-0" {
+					t.Fatalf("coalesced edge replacement: %v, available=%v, %v", edges, available, err)
+				}
+				reverse, err := store.GetReverseIndexCatalog(ctx, "tenant-a", 33)
+				if err != nil {
+					t.Fatal(err)
+				}
+				lookup.ReverseCatalog = &reverse
+				edges, available, err = lookup.InEdges(ctx, "host:app-01", nil)
+				if err != nil || !available || len(edges) != 0 {
+					t.Fatalf("old reverse edge retained: %v, available=%v, %v", edges, available, err)
+				}
+				edges, available, err = lookup.InEdges(ctx, "host:online-0", nil)
+				if err != nil || !available || len(edges) != 1 {
+					t.Fatalf("new reverse edge missing: %v, available=%v, %v", edges, available, err)
+				}
+
+			})
+		}
+	}
+}
+
+func TestLocalIngestByteBudgetFallsBackAfterPublishing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { files.Close() })
+	store := NewTenantStore(files, "test")
+	store.MaxMaintenanceBytes = 1
+	if _, err := store.Commit(ctx, "tenant-a", indexMutations(), CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RebuildIndexes(ctx, "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+	blocked := &blockOncePutStore{ObjectStore: files, substring: "/indexes/parquet/", paused: make(chan struct{}), resume: make(chan struct{})}
+	resume := sync.OnceFunc(func() { close(blocked.resume) })
+	t.Cleanup(resume)
+	counted := newIngestBatchCountingStore(blocked)
+	store.Objects = counted
+	done := make(chan error, 1)
+	go func() { _, err := store.Ingest(ctx, "tenant-a", ingestEntityRequest("bytes", "host:new")); done <- err }()
+	select {
+	case <-blocked.paused:
+	case <-ctx.Done():
+		t.Fatal("index fallback did not start")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("oversized update escaped asynchronously: %v", err)
+	default:
+	}
+	manifest, _, err := store.getManifest(ctx, "tenant-a")
+	if err != nil || manifest.Version != 2 {
+		t.Fatalf("commit not published before waiting: %v %v", manifest, err)
+	}
+	unlock, err := store.lockTenantForeground(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	queued := make(chan error, 3)
+	for revision, id := range []string{"host:queued-a", "host:queued-b", "host:queued-a"} {
+		request := ingestEntityRequest(fmt.Sprintf("queued-%d", revision), id)
+		request.Items[0].Entity.Fields["revision"] = revision
+		go func() {
+			_, err := store.Ingest(ctx, "tenant-a", request)
+			queued <- err
+		}()
+		for {
+			manifest, err := store.CurrentManifest(ctx, "tenant-a")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if manifest.Version == int64(3+revision) {
+				break
+			}
+			if ctx.Err() != nil {
+				t.Fatal("queued commit did not publish")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	select {
+	case err := <-queued:
+		t.Fatalf("queued caller returned before index publication: %v", err)
+	default:
+	}
+	resume()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if err := <-queued; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := counted.count(store.indexCatalogKey("tenant-a")); got != 2 {
+		t.Fatalf("catalog publications = %d, want active update plus merged tail", got)
+	}
+	catalog, err := store.GetIndexCatalog(ctx, "tenant-a")
+	if err != nil || catalog.Version != 5 {
+		t.Fatalf("merged catalog version = %d, error = %v", catalog.Version, err)
+	}
+	lookup := &PersistedIndexLookup{Store: store, TenantID: "tenant-a", Version: catalog.Version, Catalog: catalog}
+	for _, id := range []string{"host:new", "host:queued-a", "host:queued-b"} {
+		entity, ok, err := lookup.GetEntity(ctx, id, nil)
+		if err != nil || !ok || (id == "host:queued-a" && entity.Fields["revision"] != float64(2)) {
+			t.Fatalf("merged entity %s: %#v, available=%v error=%v", id, entity, ok, err)
+		}
+	}
+}
+
+func TestLocalIngestBoundsBackgroundIndexWorkAcrossTenants(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { files.Close() })
+	store := NewTenantStore(files, "test")
+	store.WriteEntityRecords = false
+	var objects ObjectStore = files
+	blocked := make([]*blockOncePutStore, maxBackgroundIndexUpdates+1)
+	resumes := make([]func(), len(blocked))
+	for i := range blocked {
+		tenant := fmt.Sprintf("tenant-%d", i)
+		if _, err := store.Commit(ctx, tenant, indexMutations(), CommitOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.RebuildIndexes(ctx, tenant); err != nil {
+			t.Fatal(err)
+		}
+		blocked[i] = &blockOncePutStore{ObjectStore: objects, substring: "/tenants/" + tenant + "/indexes/parquet/", paused: make(chan struct{}), resume: make(chan struct{})}
+		objects = blocked[i]
+		resumes[i] = sync.OnceFunc(func() { close(blocked[i].resume) })
+		t.Cleanup(resumes[i])
+	}
+	store.Objects = objects
+	for i := 0; i < maxBackgroundIndexUpdates; i++ {
+		if _, err := store.Ingest(ctx, fmt.Sprintf("tenant-%d", i), ingestEntityRequest("batch", "host:new")); err != nil {
+			t.Fatal(err)
+		}
+		if i < 2 {
+			select {
+			case <-blocked[i].paused:
+			case <-ctx.Done():
+				t.Fatal("background index did not start")
+			}
+		}
+	}
+	tenant := fmt.Sprintf("tenant-%d", maxBackgroundIndexUpdates)
+	completed := make(chan error, 1)
+	go func() {
+		_, err := store.Ingest(ctx, tenant, ingestEntityRequest("batch", "host:new"))
+		completed <- err
+	}()
+	for {
+		manifest, _, err := store.getManifest(ctx, tenant)
+		if err == nil && manifest.Version == 2 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("foreground fallback did not publish")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	select {
+	case err := <-completed:
+		t.Fatalf("ingest escaped background limit before finishing indexes: %v", err)
+	default:
+	}
+	// Capacity pressure must not hold the publication lock while indexing.
+	unlock, err := store.lockTenantForeground(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	for i := 0; i < maxBackgroundIndexUpdates; i++ {
+		resumes[i]()
+	}
+	select {
+	case <-blocked[maxBackgroundIndexUpdates].paused:
+	case <-ctx.Done():
+		t.Fatal("foreground fallback did not resume after capacity release")
+	}
+	resumes[maxBackgroundIndexUpdates]()
+	select {
+	case err := <-completed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("foreground fallback did not finish")
 	}
 }
 
@@ -1628,4 +1575,46 @@ func (s *ingestBatchCountingStore) countLooseCommits(commitPrefix string, segmen
 		}
 	}
 	return count
+}
+
+func TestLocalShutdownCancelsPendingIncrementalIndex(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	store := NewTenantStore(files, "test")
+	defer store.ShutdownTasks(context.Background())
+	if _, err := store.Commit(ctx, "tenant-a", indexMutations(), CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RebuildIndexes(ctx, "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+	blocked := &blockOncePutStore{ObjectStore: files, substring: "/indexes/parquet/", paused: make(chan struct{}), resume: make(chan struct{})}
+	defer close(blocked.resume)
+	store.Objects = blocked
+	if _, err := store.Ingest(ctx, "tenant-a", ingestEntityRequest("shutdown", "host:new")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-blocked.paused:
+	case <-ctx.Done():
+		t.Fatal("index worker did not start")
+	}
+	if err := store.ShutdownTasks(ctx); err != nil {
+		t.Fatalf("incremental worker outlived shutdown: %v", err)
+	}
+	store.indexUpdateMu.Lock()
+	active := store.activeIngestIndexUpdates
+	store.indexUpdateMu.Unlock()
+	if active != 0 {
+		t.Fatalf("shutdown left %d incremental workers", active)
+	}
+	graph, _, err := store.Load(ctx, "tenant-a")
+	if err != nil || graph.Entities.At("host:new").ID != "host:new" {
+		t.Fatalf("shutdown lost a published write: %v", err)
+	}
 }

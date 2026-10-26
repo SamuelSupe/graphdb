@@ -1,49 +1,637 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"reflect"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/backupstore"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/query"
 )
 
-func TestLoadTenantListItemsUsesBoundedConcurrencyAndPreservesOrder(t *testing.T) {
-	tenants := make([]string, TenantListLoadConcurrency*2)
-	for index := range tenants {
-		tenants[index] = fmt.Sprintf("tenant-%02d", index)
-	}
-	var active atomic.Int64
-	var peak atomic.Int64
-	items, err := loadTenantListItems(context.Background(), tenants, func(ctx context.Context, tenantID string) (string, error) {
-		current := active.Add(1)
-		defer active.Add(-1)
-		for {
-			observed := peak.Load()
-			if current <= observed || peak.CompareAndSwap(observed, current) {
-				break
+func TestLocalObjectBackupDoesNotHoldMaintenanceDuringTransfer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	entered, resume := make(chan struct{}, 8), make(chan struct{})
+	resumeTransfer := sync.OnceFunc(func() { close(resume) })
+	var mu sync.Mutex
+	objects := make(map[string][]byte)
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			mu.Lock()
+			data, found := objects[r.URL.Path]
+			mu.Unlock()
+			if found {
+				w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+				_, _ = w.Write(data)
+				return
 			}
+			entered <- struct{}{}
+			select {
+			case <-resume:
+			case <-r.Context().Done():
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, "<Error><Code>NoSuchKey</Code></Error>")
+			return
 		}
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		objects[r.URL.Path] = data
+		mu.Unlock()
+		w.Header().Set("ETag", `"test"`)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer remote.Close()
+	defer resumeTransfer()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	store := NewTenantStore(files, "test")
+	defer func() {
+		resumeTransfer()
+		if err := store.ShutdownTasks(context.Background()); err != nil {
+			t.Error(err)
+		}
+	}()
+	store.taskExecutionSlots = make(chan struct{}, 1)
+	store.Backups, err = backupstore.New(ctx, backupstore.Config{Bucket: "test-backups", Endpoint: remote.URL, Region: "us-east-1", AccessKeyID: "test", SecretAccessKey: "test", PathStyle: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tasks []Task
+	for _, tenant := range []string{"a", "b"} {
+		if _, err := store.Commit(ctx, tenant, graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:one", Kind: "host"}}}, CommitOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		task, err := store.StartTask(ctx, tenant, TaskTypeTenantBackup, map[string]any{"destination": "object"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tasks = append(tasks, task)
 		select {
+		case <-entered:
 		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-time.After(5 * time.Millisecond):
-			return tenantID, nil
+			t.Fatal("backup transfer retained the maintenance slot")
 		}
+	}
+	release, err := store.TryAcquireMaintenance("unrelated")
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	maintenance, stop := context.WithTimeout(ctx, time.Second)
+	defer stop()
+	if _, err := store.RunGC(maintenance, "a", GCOptions{TaskMaxAge: time.Nanosecond}); err != nil {
+		t.Fatalf("GC blocked by upload: %v", err)
+	}
+	if _, err := store.PurgeTenant(maintenance, "a", true); err != nil {
+		t.Fatalf("purge blocked by upload: %v", err)
+	}
+	resumeTransfer()
+	if task := waitForTask(t, ctx, store, "b", tasks[1].ID); task.Status != TaskStatusSucceeded {
+		t.Fatalf("backup after GC: %+v", task)
+	}
+	if err := store.ShutdownTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	uri, err := store.Backups.URI("a", tasks[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := store.Backups.ReadManifest(ctx, uri)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var downloaded bytes.Buffer
+	if err := store.Backups.Download(ctx, manifest, &downloaded); err != nil {
+		t.Fatalf("open upload descriptor did not survive purge: %v", err)
+	}
+	if _, err := files.Get(ctx, store.taskKey("a", tasks[0].ID)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("late completion resurrected purged task: %v", err)
+	}
+}
+
+func TestLocalTenantInitializationFailureAndRetry(t *testing.T) {
+	for _, clone := range []bool{false, true} {
+		for _, phase := range []string{"config", "metadata", "registry"} {
+			name := "create/" + phase
+			if clone {
+				name = "clone/" + phase
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := context.Background()
+				root := t.TempDir()
+				files, err := OpenFileStore(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer files.Close()
+				store := NewTenantStore(files, "test")
+				one := 1
+				opts := TenantCreateOptions{Config: &TenantConfig{Quota: TenantQuotaConfig{MaxEntitiesPerTenant: &one}}, SourcePolicy: &graph.SourcePolicy{DefaultPriority: 17}}
+				sourceInfo, err := store.CreateTenant(ctx, "source", opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.Commit(ctx, "source", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}}}, CommitOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				_, record, md5, err := store.captureTenantBackup(ctx, "source")
+				if err != nil {
+					t.Fatal(err)
+				}
+				cloneOpts := TenantCloneOptions{TargetTenantID: "target"}
+				if phase == "registry" {
+					store.Objects = &localLifecycleFailureStore{&failPutStore{ObjectStore: files, contains: store.tenantRegistryKey()}}
+					if clone {
+						_, err = store.CloneTenant(ctx, "source", cloneOpts)
+					} else {
+						_, err = store.CreateTenant(ctx, "target", opts)
+					}
+				} else {
+					_, err = store.publishLocalTenantLifecycle(ctx, "target", clone, func(stage *TenantStore) (TenantInfo, error) {
+						key := stage.tenantConfigKey("target")
+						if phase == "metadata" {
+							key = stage.tenantMetadataKey("target")
+						}
+						stage.Objects = &failPutStore{ObjectStore: stage.Objects, contains: key}
+						if clone {
+							return stage.cloneTenantRecord(ctx, "source", sourceInfo, record, md5, cloneOpts)
+						}
+						return stage.CreateTenant(ctx, "target", opts)
+					})
+				}
+				if err == nil {
+					t.Fatal("expected initialization failure")
+				}
+				if exists, err := store.tenantDataExists(ctx, "target"); err != nil || exists {
+					t.Fatalf("partial tenant exposed: exists=%v err=%v", exists, err)
+				}
+				if err := files.Close(); err != nil {
+					t.Fatal(err)
+				}
+				reopened, err := OpenFileStore(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer reopened.Close()
+				store = NewTenantStore(reopened, "test")
+				store.Backpressure = NewWritePressure(BackpressureConfig{})
+				if clone {
+					_, err = store.CloneTenant(ctx, "source", cloneOpts)
+				} else {
+					_, err = store.CreateTenant(ctx, "target", opts)
+				}
+				if err != nil {
+					t.Fatalf("retry initialization: %v", err)
+				}
+				config, configured, err := store.GetTenantConfig(ctx, "target")
+				if err != nil || !configured || config.Quota.MaxEntitiesPerTenant == nil || *config.Quota.MaxEntitiesPerTenant != 1 {
+					t.Fatalf("config=%+v configured=%v err=%v", config, configured, err)
+				}
+				policy, configured, err := store.GetSourcePolicy(ctx, "target")
+				if err != nil || !configured || policy.DefaultPriority != 17 {
+					t.Fatalf("policy=%+v configured=%v err=%v", policy, configured, err)
+				}
+				if _, err := store.Commit(ctx, "target", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:b", Kind: "host"}, {ID: "host:c", Kind: "host"}}}, CommitOptions{}); !errors.Is(err, ErrBackpressure) {
+					t.Fatalf("quota bypass: %v", err)
+				}
+				g, _, err := store.Load(ctx, "target")
+				want := 0
+				if clone {
+					want = 1
+				}
+				if err != nil || g.Entities.Len() != want {
+					t.Fatalf("initialized graph count=%d err=%v", g.Entities.Len(), err)
+				}
+			})
+		}
+	}
+}
+
+type localLifecycleFailureStore struct{ *failPutStore }
+
+func (s *localLifecycleFailureStore) UnwrapObjectStore() ObjectStore { return s.ObjectStore }
+
+func TestLocalCreateRetainsExistingDataAndLateControlWrites(t *testing.T) {
+	ctx := context.Background()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	store := NewTenantStore(files, "test")
+	if _, err := store.Commit(ctx, "tenant", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}}}, CommitOptions{IdempotencyKey: "existing"}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.publishLocalTenantLifecycle(ctx, "tenant", false, func(stage *TenantStore) (TenantInfo, error) {
+		info, err := stage.CreateTenant(ctx, "tenant", TenantCreateOptions{Name: "managed"})
+		if err != nil {
+			return TenantInfo{}, err
+		}
+		// Task records can finish without the tenant lock while staging runs.
+		task := Task{ID: "late", TenantID: "tenant", Type: TaskTypeExportSnapshot, Status: TaskStatusSucceeded}
+		return info, store.saveTask(ctx, task)
 	})
 	if err != nil {
-		t.Fatalf("load tenant list: %v", err)
+		t.Fatal(err)
 	}
-	if got := peak.Load(); got <= 1 || got > TenantListLoadConcurrency {
-		t.Fatalf("peak concurrency=%d, want 2..%d", got, TenantListLoadConcurrency)
+	if task, err := store.GetTask(ctx, "tenant", "late"); err != nil || task.Status != TaskStatusSucceeded {
+		t.Fatalf("late task=%+v err=%v", task, err)
 	}
-	for index := range tenants {
-		if items[index] != tenants[index] {
-			t.Fatalf("item %d=%q, want %q", index, items[index], tenants[index])
+	result, err := store.CommitWithReport(ctx, "tenant", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}}}, CommitOptions{IdempotencyKey: "existing"})
+	if err != nil || !result.IdempotentReplay || result.Version != 1 {
+		t.Fatalf("preserved idempotency=%+v err=%v", result, err)
+	}
+	g, manifest, err := store.Load(ctx, "tenant")
+	if err != nil || manifest.Version != 1 || g.Entities.Len() != 1 {
+		t.Fatalf("preserved graph=%+v err=%v", manifest, err)
+	}
+}
+
+func TestObjectBackupRetryAfterReopenAndVerifiedRestore(t *testing.T) {
+	endpoint := os.Getenv("GRAPHDB_TEST_BACKUP_S3_ENDPOINT")
+	if endpoint == "" {
+		t.Skip("set GRAPHDB_TEST_BACKUP_S3_ENDPOINT for S3 integration")
+	}
+	ctx := context.Background()
+	dir := t.TempDir()
+	files, err := OpenFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { files.Close() }()
+	store := NewTenantStore(files, "test")
+	quota := 100
+	policy := graph.SourcePolicy{Sources: []graph.SourcePolicyItem{{Name: "manual", Priority: 1000}}}
+	if _, err := store.CreateTenant(ctx, "source", TenantCreateOptions{Name: "Backup Source", Config: &TenantConfig{Quota: TenantQuotaConfig{MaxEntitiesPerTenant: &quota}}, SourcePolicy: &policy}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Commit(ctx, "source", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host", Fields: graph.Fields{"name": "captured"}}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_, capture, _, err := store.captureTenantBackup(ctx, "source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reproduce death after the durable capture rename but before the
+	// snapshot_captured checkpoint; retry must not capture a newer version.
+	backupID := "captured-before-crash"
+	if err := store.putTaskResult(ctx, "source", backupID, taskResult(capture)); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	failed := Task{ID: backupID, TenantID: "source", Type: TaskTypeTenantBackup, Status: TaskStatusFailed, StartedAt: now, UpdatedAt: now, Params: map[string]any{"destination": "object"}, Checkpoint: map[string]any{"remote_backup_id": backupID}}
+	if err := store.saveTask(ctx, failed); err != nil {
+		t.Fatal(err)
+	}
+	if err := files.Close(); err != nil {
+		t.Fatal(err)
+	}
+	files, err = OpenFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store = NewTenantStore(files, "test")
+	defer store.ShutdownTasks(ctx)
+	backupCfg := backupstore.Config{
+		Endpoint: endpoint, Bucket: os.Getenv("GRAPHDB_TEST_BACKUP_S3_BUCKET"), Prefix: fmt.Sprintf("restore-%d", time.Now().UnixNano()), PathStyle: true,
+		AccessKeyID: os.Getenv("GRAPHDB_TEST_BACKUP_S3_ACCESS_KEY_ID"), SecretAccessKey: os.Getenv("GRAPHDB_TEST_BACKUP_S3_SECRET_ACCESS_KEY"),
+	}
+	store.Backups, err = backupstore.New(ctx, backupCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Commit(ctx, "source", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:later", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := store.RetryTask(ctx, "source", backupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry = waitForTask(t, ctx, store, "source", retry.ID)
+	if retry.Status != TaskStatusSucceeded {
+		t.Fatalf("backup: %+v", retry)
+	}
+	uri := stringTaskParam(retry.Result, "backup_key")
+	manifest, err := store.Backups.ReadManifest(ctx, uri)
+	if err != nil || manifest.Version != capture.Version {
+		t.Fatalf("snapshot changed on retry: %+v %v", manifest, err)
+	}
+	if _, err := store.PurgeTenant(ctx, "source", true); err != nil {
+		t.Fatal(err)
+	}
+	page, err := store.ListObjectBackups(ctx, "source", "", 20)
+	if err != nil || len(page.Backups) != 1 {
+		t.Fatalf("backup lost after source purge: %+v %v", page, err)
+	}
+	for _, dryRun := range []bool{true, false} {
+		restore, err := store.StartTask(ctx, "target", TaskTypeTenantRestore, map[string]any{"backup_key": uri, "dry_run": dryRun, "required_source_tenant": "source"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		restore = waitForTask(t, ctx, store, "target", restore.ID)
+		if restore.Status != TaskStatusSucceeded {
+			t.Fatalf("restore dry_run=%v: %+v", dryRun, restore)
+		}
+		if dryRun {
+			if exists, err := store.tenantRestoreDataExists(ctx, "target"); err != nil || exists {
+				t.Fatalf("dry run mutated target: %v %v", exists, err)
+			}
+		}
+	}
+	g, _, err := store.Load(ctx, "target")
+	if err != nil || !reflect.DeepEqual(g.Snapshot(), capture.Snapshot) {
+		t.Fatalf("restored graph differs: %v", err)
+	}
+	config, configured, err := store.GetTenantConfig(ctx, "target")
+	if err != nil || !configured || !reflect.DeepEqual(config, *capture.Config) {
+		t.Fatalf("config differs: %+v %v", config, err)
+	}
+	restoredPolicy, configured, err := store.GetSourcePolicy(ctx, "target")
+	if err != nil || !configured || !reflect.DeepEqual(restoredPolicy, *capture.SourcePolicy) {
+		t.Fatalf("source policy differs: %+v %v", restoredPolicy, err)
+	}
+	info, err := store.GetTenantInfo(ctx, "target")
+	if err != nil || info.Name != "Backup Source" {
+		t.Fatalf("metadata differs: %+v %v", info, err)
+	}
+	client := s3.NewFromConfig(aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider(backupCfg.AccessKeyID, backupCfg.SecretAccessKey, "")}, func(o *s3.Options) { o.BaseEndpoint = aws.String(endpoint); o.UsePathStyle = true })
+	if _, err := client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(backupCfg.Bucket), Key: aws.String(manifest.SnapshotKey), Body: bytes.NewReader([]byte("corrupted"))}); err != nil {
+		t.Fatal(err)
+	}
+	restore, err := store.StartTask(ctx, "target", TaskTypeTenantRestore, map[string]any{"backup_key": uri, "overwrite": true, "required_source_tenant": "source"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		restore, err = store.GetTask(ctx, "target", restore.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if taskTerminal(restore.Status) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if restore.Status != TaskStatusFailed {
+		t.Fatalf("corrupt backup accepted: %+v", restore)
+	}
+	after, _, err := store.Load(ctx, "target")
+	if err != nil || !reflect.DeepEqual(after.Snapshot(), capture.Snapshot) {
+		t.Fatalf("failed restore changed target: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".tmp-backup-") {
+			t.Fatalf("leaked staging file: %s", entry.Name())
+		}
+	}
+}
+
+func TestObjectBackupAutomationReopenRetryRetentionAndDrill(t *testing.T) {
+	endpoint := os.Getenv("GRAPHDB_TEST_BACKUP_S3_ENDPOINT")
+	if endpoint == "" {
+		t.Skip("set GRAPHDB_TEST_BACKUP_S3_ENDPOINT for S3 integration")
+	}
+	ctx := context.Background()
+	root := t.TempDir()
+	files, err := OpenFileStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { files.Close() }()
+	store := NewTenantStore(files, "test")
+	defer func() { store.ShutdownTasks(ctx) }()
+	cfg := backupstore.Config{Endpoint: endpoint, Bucket: os.Getenv("GRAPHDB_TEST_BACKUP_S3_BUCKET"), Prefix: fmt.Sprintf("automation-%d", time.Now().UnixNano()), PathStyle: true, AccessKeyID: os.Getenv("GRAPHDB_TEST_BACKUP_S3_ACCESS_KEY_ID"), SecretAccessKey: os.Getenv("GRAPHDB_TEST_BACKUP_S3_SECRET_ACCESS_KEY")}
+	store.Backups, err = backupstore.New(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Commit(ctx, "source", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "captured", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	enabled, keep, age, retry, drill := true, 1, int64(0), int64(1), int64(60)
+	if _, err := store.PutTenantConfig(ctx, "source", TenantConfig{Backup: TenantBackupConfig{Enabled: &enabled, KeepCount: &keep, MaxAgeSeconds: &age, RetryInitialSeconds: &retry, RestoreDrillIntervalSeconds: &drill}}); err != nil {
+		t.Fatal(err)
+	}
+	manual, err := store.StartTask(ctx, "source", TaskTypeTenantBackup, map[string]any{"destination": "object"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manual = waitForTask(t, ctx, store, "source", manual.ID)
+	if manual.Status != TaskStatusSucceeded {
+		t.Fatalf("manual backup: %+v", manual)
+	}
+	_, capture, _, err := store.captureTenantBackup(ctx, "source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	backupID := "scheduled-before-crash"
+	if err := store.putTaskResult(ctx, "source", backupID, taskResult(capture)); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	interrupted := Task{ID: "interrupted-auto", TenantID: "source", Type: TaskTypeTenantBackup, Status: TaskStatusRunning, OwnerID: store.InstanceID, StartedAt: now, UpdatedAt: now, Params: map[string]any{"destination": "object", "automatic": true, "keep_count": 1, "restore_drill": true}, Checkpoint: map[string]any{"remote_backup_id": backupID, "snapshot_captured": true}}
+	if err := store.saveTask(ctx, interrupted); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.saveBackupSchedule(ctx, "source", BackupAutomationStatus{TaskID: interrupted.ID}); err != nil {
+		t.Fatal(err)
+	}
+	store.ShutdownTasks(ctx)
+	if err := files.Close(); err != nil {
+		t.Fatal(err)
+	}
+	files, err = OpenFileStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store = NewTenantStore(files, "test")
+	store.Backups, err = backupstore.New(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Commit(ctx, "source", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "later", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.ScheduleObjectBackup(ctx, "source", now)
+	if err != nil || state.Failures != 1 || !state.NextRun.After(now) {
+		t.Fatalf("recovered retry delay: %+v %v", state, err)
+	}
+	if _, err := store.RunGC(ctx, "source", GCOptions{TaskMaxAge: time.Nanosecond}); err != nil {
+		t.Fatal(err)
+	}
+	state, err = store.ScheduleObjectBackup(ctx, "source", state.NextRun)
+	if err != nil || state.TaskID == interrupted.ID {
+		t.Fatalf("retry launch: %+v %v", state, err)
+	}
+	task := waitForTask(t, ctx, store, "source", state.TaskID)
+	if task.Status != TaskStatusSucceeded {
+		t.Fatalf("automatic retry: %+v", task)
+	}
+	uri := stringTaskParam(task.Result, "backup_key")
+	m, err := store.Backups.Verify(ctx, uri)
+	if err != nil || m.Version != capture.Version || !m.Automatic {
+		t.Fatalf("retry recaptured data: %+v %v", m, err)
+	}
+	automation, _ := task.Result["automation"].(map[string]any)
+	drillReport, _ := automation["restore_drill"].(map[string]any)
+	if drillReport["recoverable"] != true {
+		t.Fatalf("missing restore proof: %+v", automation)
+	}
+	disabled := false
+	if _, err := store.PutTenantConfig(ctx, "source", TenantConfig{Backup: TenantBackupConfig{Enabled: &disabled}}); err != nil {
+		t.Fatal(err)
+	}
+	// Disabling future runs must not abandon terminal observation or local cleanup.
+	for deadline := time.Now().Add(time.Second); ; {
+		state, err = store.ScheduleObjectBackup(ctx, "source", time.Now().UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !state.LastSuccess.IsZero() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("completed cycle was not observed")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if state.Failures != 0 || state.LastDrill.IsZero() {
+		t.Fatalf("success state: %+v", state)
+	}
+	if _, err := files.Get(ctx, store.taskResultKey("source", backupID)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("successful automatic backup retained its local capture: %v", err)
+	}
+	paused, err := store.ScheduleObjectBackup(ctx, "source", state.NextRun)
+	if err != nil || paused.TaskID != state.TaskID {
+		t.Fatalf("disabled policy started a new cycle: %+v %v", paused, err)
+	}
+	if _, err := store.PutTenantConfig(ctx, "source", TenantConfig{Backup: TenantBackupConfig{Enabled: &enabled, KeepCount: &keep, MaxAgeSeconds: &age, RestoreDrillIntervalSeconds: &drill}}); err != nil {
+		t.Fatal(err)
+	}
+	state, err = store.ScheduleObjectBackup(ctx, "source", state.NextRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := waitForTask(t, ctx, store, "source", state.TaskID)
+	if next.Status != TaskStatusSucceeded {
+		t.Fatalf("next cycle: %+v", next)
+	}
+	page, err := store.Backups.List(ctx, "source", "", 100)
+	if err != nil || len(page.Backups) != 2 {
+		t.Fatalf("retention: %+v %v", page, err)
+	}
+	if _, err := store.Backups.ReadManifest(ctx, stringTaskParam(manual.Result, "backup_key")); err != nil {
+		t.Fatalf("manual backup was pruned: %v", err)
+	}
+	if _, err := store.Backups.ReadManifest(ctx, uri); !errors.Is(err, backupstore.ErrNotFound) {
+		t.Fatalf("old automatic backup remains: %v", err)
+	}
+	if _, err := store.Backups.Verify(ctx, stringTaskParam(next.Result, "backup_key")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestObjectBackupRetentionStopsListingAtDeleteBudget(t *testing.T) {
+	endpoint := os.Getenv("GRAPHDB_TEST_BACKUP_S3_ENDPOINT")
+	if endpoint == "" {
+		t.Skip("set GRAPHDB_TEST_BACKUP_S3_ENDPOINT for S3 integration")
+	}
+	target, err := url.Parse(endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var deletedPayloads, extraLists atomic.Int32
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("list-type") == "2" && deletedPayloads.Load() >= 100 {
+			extraLists.Add(1)
+		}
+		if r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, ".parquet") {
+			deletedPayloads.Add(1)
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	defer remote.Close()
+	ctx := context.Background()
+	store := NewTenantStore(NewMemoryStore(), "test")
+	defer store.ShutdownTasks(ctx)
+	store.Backups, err = backupstore.New(ctx, backupstore.Config{
+		Endpoint: remote.URL, Bucket: os.Getenv("GRAPHDB_TEST_BACKUP_S3_BUCKET"), PathStyle: true,
+		Prefix:      fmt.Sprintf("retention-budget-%d", time.Now().UnixNano()),
+		AccessKeyID: os.Getenv("GRAPHDB_TEST_BACKUP_S3_ACCESS_KEY_ID"), SecretAccessKey: os.Getenv("GRAPHDB_TEST_BACKUP_S3_SECRET_ACCESS_KEY"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Equal timestamps exercise the stable key tie-break across multiple pages.
+	now := time.Now().UTC()
+	var verified backupstore.Entry
+	for i := range 205 {
+		payload := strings.NewReader("snapshot")
+		verified, err = store.Backups.Publish(ctx, backupstore.Manifest{
+			TenantID: "source", BackupID: fmt.Sprintf("scheduled-%03d", i),
+			Automatic: true, Version: 1, CreatedAt: now,
+		}, io.NewSectionReader(payload, 0, payload.Size()))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	task := Task{ID: "retention", TenantID: "source", Type: TaskTypeTenantBackup, Status: TaskStatusRunning,
+		OwnerID: store.InstanceID, StartedAt: now, UpdatedAt: now, Params: map[string]any{"keep_count": 3}}
+	ctx, release := store.inlineTask(ctx, task)
+	defer release()
+	if err := store.saveTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int{100, 100, 2} {
+		deletedPayloads.Store(0)
+		extraLists.Store(0)
+		deleted, err := store.retainObjectBackups(ctx, task, verified)
+		if err != nil || deleted != want {
+			t.Fatalf("retention deleted %d, want %d: %v", deleted, want, err)
+		}
+		if got := extraLists.Load(); got != 0 {
+			t.Fatalf("listed %d more pages after reaching the deletion budget", got)
+		}
+	}
+	page, err := store.Backups.List(ctx, task.TenantID, "", 100)
+	if err != nil || len(page.Backups) != 3 {
+		t.Fatalf("retained backups: %+v %v", page, err)
+	}
+	for i, entry := range page.Backups {
+		if entry.BackupID != fmt.Sprintf("scheduled-%03d", 202+i) {
+			t.Fatalf("retained wrong backup: %s", entry.BackupID)
 		}
 	}
 }
@@ -261,7 +849,24 @@ func TestTenantBackupAndRestoreTasks(t *testing.T) {
 	if integrity.Status != "ok" {
 		t.Fatalf("backup integrity = %#v", integrity)
 	}
-	dryRun, err := store.StartTask(ctx, "tenant-b", TaskTypeTenantRestore, map[string]any{"backup_key": backupManifestKey, "dry_run": true})
+	for _, key := range []string{backupManifestKey, backup.ResultKey} {
+		scoped, err := store.StartTask(ctx, "tenant-b", TaskTypeTenantRestore, map[string]any{"backup_key": key, "required_source_tenant": "tenant-b"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForTaskStatus(t, store, "tenant-b", scoped.ID, TaskStatusFailed)
+		scoped, err = store.GetTask(ctx, "tenant-b", scoped.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if scoped.Status != TaskStatusFailed {
+			t.Fatalf("cross-tenant scoped restore: %#v", scoped)
+		}
+		if exists, err := store.tenantRestoreDataExists(ctx, "tenant-b"); err != nil || exists {
+			t.Fatalf("scoped restore wrote data: %v %v", exists, err)
+		}
+	}
+	dryRun, err := store.StartTask(ctx, "tenant-b", TaskTypeTenantRestore, map[string]any{"backup_key": backupManifestKey, "dry_run": true, "required_source_tenant": "tenant-a"})
 	if err != nil {
 		t.Fatalf("start restore dry-run: %v", err)
 	}
@@ -274,7 +879,7 @@ func TestTenantBackupAndRestoreTasks(t *testing.T) {
 	if exists, err := store.tenantRestoreDataExists(ctx, "tenant-b"); err != nil || exists {
 		t.Fatalf("dry-run wrote target exists=%v err=%v", exists, err)
 	}
-	restore, err := store.StartTask(ctx, "tenant-b", TaskTypeTenantRestore, map[string]any{"backup_key": backupManifestKey})
+	restore, err := store.StartTask(ctx, "tenant-b", TaskTypeTenantRestore, map[string]any{"backup_key": backupManifestKey, "required_source_tenant": "tenant-a"})
 	if err != nil {
 		t.Fatalf("start restore: %v", err)
 	}
@@ -310,7 +915,7 @@ func TestTenantBackupAndRestoreTasks(t *testing.T) {
 	if err != nil || health.Status != "ready" {
 		t.Fatalf("restored index health=%#v err=%v", health, err)
 	}
-	overwrite, err := store.StartTask(ctx, "tenant-b", TaskTypeTenantRestore, map[string]any{"backup_key": backupManifestKey, "overwrite": true})
+	overwrite, err := store.StartTask(ctx, "tenant-b", TaskTypeTenantRestore, map[string]any{"backup_key": backupManifestKey, "overwrite": true, "required_source_tenant": "tenant-a"})
 	if err != nil {
 		t.Fatalf("start overwrite restore: %v", err)
 	}
@@ -405,7 +1010,7 @@ func TestTenantRestoreRetrySkipsCheckpointedSnapshot(t *testing.T) {
 	}
 	backup = waitForTask(t, ctx, store, "tenant-a", backup.ID)
 	backupManifestKey, _ := backup.Result["backup_manifest_key"].(string)
-	restore, err := store.StartTask(ctx, "tenant-c", TaskTypeTenantRestore, map[string]any{"backup_key": backupManifestKey})
+	restore, err := store.StartTask(ctx, "tenant-c", TaskTypeTenantRestore, map[string]any{"backup_key": backupManifestKey, "required_source_tenant": "tenant-a"})
 	if err != nil {
 		t.Fatalf("start restore: %v", err)
 	}
@@ -420,7 +1025,7 @@ func TestTenantRestoreRetrySkipsCheckpointedSnapshot(t *testing.T) {
 		Type:      TaskTypeTenantRestore,
 		Status:    TaskStatusFailed,
 		Phase:     TaskStatusFailed,
-		Params:    map[string]any{"backup_key": backupManifestKey},
+		Params:    map[string]any{"backup_key": backupManifestKey, "required_source_tenant": "tenant-a"},
 		StartedAt: now,
 		UpdatedAt: now,
 		Checkpoint: map[string]any{
@@ -464,7 +1069,7 @@ func TestTenantRestoreRetryRecoversPublishedSnapshotBeforeCheckpoint(t *testing.
 	}
 	backup = waitForTask(t, ctx, store, "tenant-a", backup.ID)
 	backupManifestKey, _ := backup.Result["backup_manifest_key"].(string)
-	restore, err := store.StartTask(ctx, "tenant-c", TaskTypeTenantRestore, map[string]any{"backup_key": backupManifestKey})
+	restore, err := store.StartTask(ctx, "tenant-c", TaskTypeTenantRestore, map[string]any{"backup_key": backupManifestKey, "required_source_tenant": "tenant-a"})
 	if err != nil {
 		t.Fatalf("start restore: %v", err)
 	}
@@ -480,7 +1085,7 @@ func TestTenantRestoreRetryRecoversPublishedSnapshotBeforeCheckpoint(t *testing.
 		Type:      TaskTypeTenantRestore,
 		Status:    TaskStatusFailed,
 		Phase:     TaskStatusFailed,
-		Params:    map[string]any{"backup_key": backupManifestKey},
+		Params:    map[string]any{"backup_key": backupManifestKey, "required_source_tenant": "tenant-a"},
 		StartedAt: now,
 		UpdatedAt: now,
 		Checkpoint: map[string]any{
@@ -556,5 +1161,159 @@ func TestTenantRestoreDrillRestoresToTargetPrefixAndRunsQueries(t *testing.T) {
 	results, ok := task.Result["query_results"].([]any)
 	if !ok || len(results) == 0 {
 		t.Fatalf("query results missing: %#v", task.Result["query_results"])
+	}
+}
+
+func TestLocalBackupSurvivesCommitsAndOverwriteRestore(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	files, err := OpenFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { files.Close() }()
+	store := NewTenantStore(files, "review")
+	if _, err = store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:before", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	backup, err := store.StartTask(ctx, "tenant-a", TaskTypeTenantBackup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup = waitForTask(t, ctx, store, "tenant-a", backup.ID)
+	if backup.Status != TaskStatusSucceeded {
+		t.Fatalf("backup failed: %+v", backup)
+	}
+	key := stringTaskParam(backup.Result, "backup_manifest_key")
+	if _, err = store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:after", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	task, err := store.StartTask(ctx, "tenant-a", TaskTypeTenantRestore, map[string]any{"backup_key": key, "overwrite": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task = waitForTask(t, ctx, store, "tenant-a", task.ID)
+	if task.Status != TaskStatusSucceeded {
+		t.Fatalf("successful backup becomes unrestorable after normal commit: %s", task.Error)
+	}
+
+	if _, err := store.loadTenantBackupInput(ctx, key); err != nil {
+		t.Fatalf("backup lost after overwrite: %v", err)
+	}
+	if err := files.Close(); err != nil {
+		t.Fatal(err)
+	}
+	files, err = OpenFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store = NewTenantStore(files, "review")
+	g, manifest, err := store.Load(ctx, "tenant-a")
+	if err != nil || manifest.Version != 1 {
+		t.Fatalf("restored manifest=%+v err=%v", manifest, err)
+	}
+	if _, ok := g.GetEntity("host:after"); ok {
+		t.Fatal("restored graph retained later entity")
+	}
+	if _, ok := g.GetEntity("host:before"); !ok {
+		t.Fatal("restored graph lost backup entity")
+	}
+	if _, err := store.GetTask(ctx, "tenant-a", task.ID); err != nil {
+		t.Fatalf("restore task missing: %v", err)
+	}
+	if input, err := store.loadTenantBackupInput(ctx, key); err != nil || input.Integrity.Status != "ok" {
+		t.Fatalf("backup after reopen: %+v %v", input.Integrity, err)
+	}
+}
+
+func TestLocalRestoreAdmissionDistinguishesDryRun(t *testing.T) {
+	ctx := context.Background()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	store := NewTenantStore(files, "review")
+	if _, err = store.Commit(ctx, "source", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:source", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	backup, err := store.StartTask(ctx, "source", TaskTypeTenantBackup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup = waitForTask(t, ctx, store, "source", backup.ID)
+	key := stringTaskParam(backup.Result, "backup_manifest_key")
+	release, err := store.PinReadView(ctx, "target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		release()
+		stop, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := store.ShutdownTasks(stop); err != nil {
+			t.Error(err)
+		}
+	}()
+	dryRun, err := store.StartTask(ctx, "target", TaskTypeTenantRestore, map[string]any{"backup_key": key, "dry_run": true, "required_source_tenant": "source"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	restore, err := store.StartTask(ctx, "target", TaskTypeTenantRestore, map[string]any{"backup_key": key, "overwrite": true, "required_source_tenant": "source"})
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("different restore params: task=%+v err=%v", restore, err)
+	}
+	release()
+	release = func() {}
+	dryRun = waitForTask(t, ctx, store, "target", dryRun.ID)
+	restore, err = store.StartTask(ctx, "target", TaskTypeTenantRestore, map[string]any{"backup_key": key, "overwrite": true, "required_source_tenant": "source"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	restore = waitForTask(t, ctx, store, "target", restore.ID)
+	if restore.ID == dryRun.ID {
+		t.Fatalf("real restore silently returned dry-run task: same_id=%s returned_dry_run=%v requested_overwrite=true", restore.ID, restore.Params["dry_run"])
+	}
+}
+
+func TestAutomaticBackupEventuallyRecapturesPoisonedInput(t *testing.T) {
+	for _, failures := range []int{3, 64} {
+		t.Run(fmt.Sprint(failures), func(t *testing.T) {
+			ctx := context.Background()
+			store := NewTenantStore(NewMemoryStore(), "test")
+			// Hold execution while inspecting the admitted replacement input.
+			store.taskExecutionSlots = make(chan struct{})
+			defer store.ShutdownTasks(ctx)
+			var err error
+			store.Backups, err = backupstore.New(ctx, backupstore.Config{Bucket: "test", Prefix: "backups", Endpoint: "http://127.0.0.1:1", AccessKeyID: "test", SecretAccessKey: "test", PathStyle: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = store.InitTenant(ctx, "tenant-a"); err != nil {
+				t.Fatal(err)
+			}
+			enabled := true
+			if _, err = store.PutTenantConfig(ctx, "tenant-a", TenantConfig{Backup: TenantBackupConfig{Enabled: &enabled}}); err != nil {
+				t.Fatal(err)
+			}
+			old := Task{ID: "poison", TenantID: "tenant-a", Type: TaskTypeTenantBackup, Status: TaskStatusFailed, Params: map[string]any{"automatic": true, "destination": "object"}, Checkpoint: map[string]any{"remote_backup_id": "scheduled-poison", "snapshot_captured": true}, FinishedAt: time.Now().Add(-time.Hour)}
+			if err = store.saveTask(ctx, old); err != nil {
+				t.Fatal(err)
+			}
+			if err = store.saveBackupSchedule(ctx, "tenant-a", BackupAutomationStatus{TaskID: old.ID, ObservedTaskID: old.ID, Failures: failures}); err != nil {
+				t.Fatal(err)
+			}
+			state, err := store.ScheduleObjectBackup(ctx, "tenant-a", time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			queued, err := store.GetTask(ctx, "tenant-a", state.TaskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if queued.ID == old.ID || stringTaskParam(queued.Checkpoint, "remote_backup_id") != "" || stringTaskParam(queued.Params, "retry_of") != "" {
+				t.Fatalf("poisoned capture reused indefinitely: %+v", queued)
+			}
+		})
 	}
 }

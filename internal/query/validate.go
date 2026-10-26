@@ -3,8 +3,10 @@ package query
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
+	"time"
 )
 
 const (
@@ -258,6 +260,9 @@ func validateRequestControls(request Request) error {
 	if request.Limit < 0 {
 		return fmt.Errorf("%w: limit must be >= 0", ErrInvalid)
 	}
+	if int64(request.TimeoutMS) > math.MaxInt64/int64(time.Millisecond) {
+		return fmt.Errorf("%w: timeout_ms exceeds duration range", ErrInvalid)
+	}
 	if request.TimeoutMS < 0 {
 		return fmt.Errorf("%w: timeout_ms must be >= 0", ErrInvalid)
 	}
@@ -302,6 +307,18 @@ func validateFilter(filter Filter) error {
 	}
 	if op == "in" && !isFilterListValue(filter.Value) {
 		return fmt.Errorf("%w: in filter value must be an array", ErrInvalid)
+	}
+	if (filter.Field == "created_at" || filter.Field == "updated_at") &&
+		(op == "" || op == "eq" || op == "neq" || op == "in" || op == "gt" || op == "gte" || op == "lt" || op == "lte") {
+		values := []any{filter.Value}
+		if op == "in" {
+			values = anySlice(filter.Value)
+		}
+		for _, value := range values {
+			if _, err := parseTimestampFilterValue(value); err != nil {
+				return fmt.Errorf("%w: %s: %v", ErrInvalid, filter.Field, err)
+			}
+		}
 	}
 	return nil
 }

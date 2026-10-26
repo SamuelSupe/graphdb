@@ -39,7 +39,6 @@ func commitOptionTraceAttrs(opts CommitOptions) []attribute.KeyValue {
 	attrs := []attribute.KeyValue{
 		attribute.Bool("graphdb.commit.expected_version_present", opts.ExpectedVersion != nil),
 		attribute.Bool("graphdb.commit.idempotency_key_present", opts.IdempotencyKey != ""),
-		attribute.Bool("graphdb.commit.idempotency_mutations_overridden", opts.IdempotencyMutations != nil),
 		attribute.Bool("graphdb.commit.write_backpressure_checked", opts.WriteBackpressureChecked),
 	}
 	if opts.ExpectedVersion != nil {
@@ -103,8 +102,8 @@ func graphTraceAttrs(prefix string, g *graph.Graph) []attribute.KeyValue {
 	}
 	return []attribute.KeyValue{
 		attribute.Int64(prefix+".version", g.Version),
-		attribute.Int(prefix+".entities", len(g.Entities)),
-		attribute.Int(prefix+".edges", len(g.Edges)),
+		attribute.Int(prefix+".entities", g.Entities.Len()),
+		attribute.Int(prefix+".edges", g.Edges.Len()),
 		attribute.Int(prefix+".ci_types", len(g.CITypes)),
 		attribute.Int(prefix+".relation_types", len(g.RelationTypes)),
 	}

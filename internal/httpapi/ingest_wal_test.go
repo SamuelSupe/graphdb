@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,6 +26,7 @@ func TestHTTPIngestWALAcceptedStatusAndPreferCommitted(t *testing.T) {
 	config.WAL.FsyncInterval = time.Millisecond
 	config.WAL.BufferBytes = 1024
 	config.WAL.MaxBytes = 16 * 1024 * 1024
+	config.QueueMemoryBytes = 4 << 20
 	config.WAL.SegmentBytes = 1024 * 1024
 	config.FlushInterval = time.Hour
 	config.FlushMaxRequests = 1
@@ -145,6 +147,7 @@ func TestHTTPIngestWALBatchIdentityConflictUsesStableErrorCode(t *testing.T) {
 	config.WAL.FsyncInterval = time.Millisecond
 	config.WAL.BufferBytes = 1024
 	config.WAL.MaxBytes = 16 * 1024 * 1024
+	config.QueueMemoryBytes = 4 << 20
 	config.WAL.SegmentBytes = 1024 * 1024
 	config.FlushInterval = time.Hour
 	config.FlushMaxRequests = 8
@@ -185,17 +188,64 @@ func TestHTTPIngestWALBatchIdentityConflictUsesStableErrorCode(t *testing.T) {
 	}
 }
 
+type repairRequiredWALStore struct{ *storage.TenantStore }
+
+func (s *repairRequiredWALStore) IngestDurableBatchWithHooks(context.Context, string, []storage.IngestBatchEntry, storage.IngestBatchHooks) ([]storage.IngestResult, error) {
+	return nil, storage.ErrIngestRepairRequired
+}
+
+func TestHTTPWALCommittedWaitReturnsServiceFailure(t *testing.T) {
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	config := storage.DefaultIngestServiceConfig(t.TempDir())
+	config.FlushMaxRequests = 1
+	config.WAL.FsyncInterval = time.Millisecond
+	service, err := storage.OpenIngestService(&repairRequiredWALStore{store}, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := service.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	admission := NewWriteAdmission(1, 1, time.Second)
+	server := &Server{Store: store, Mode: "all", IngestService: service, WriteAdmission: admission}
+	body := `{"source":"agent","collector_id":"collector-a","batch_id":"repair","items":[{"entity":{"id":"host:1","kind":"host"}}]}`
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	request := httptest.NewRequest(http.MethodPost, "/v1/ingest/batches", strings.NewReader(body)).WithContext(ctx)
+	request.Header.Set("X-Tenant-ID", "tenant-a")
+	request.Header.Set("Prefer", "wait=committed")
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	server.Handler().ServeHTTP(response, request)
+	var failure ErrorResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &failure); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusConflict || failure.Code != ErrorCodeRepairRequired {
+		t.Fatalf("service failure response=%d %+v, want repair_required conflict", response.Code, failure)
+	}
+	if response.Header().Get("Location") == "" {
+		t.Fatal("durable acceptance lost its status URL")
+	}
+	if admission.active.Load() != 0 || admission.waiting.Load() != 0 {
+		t.Fatal("failed committed wait retained HTTP admission")
+	}
+}
+
 func TestWriteIngestResultMapsAsynchronousIdentityConflict(t *testing.T) {
 	response := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodPost, "/v1/ingest/batches", nil)
-	writeIngestResult(response, request, storage.IngestResult{
+	writeIngestResult(response, storage.IngestResult{
 		BatchID:   "batch-conflict",
 		Failed:    1,
 		ErrorCode: storage.IngestErrorIdempotencyConflict,
 		Failures: []storage.IngestFailure{{
 			Error: "ingest identity conflict",
 		}},
-	}, "committed")
+	})
 	var body ErrorResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
 		t.Fatalf("decode conflict: %v body=%s", err, response.Body.String())
@@ -327,6 +377,7 @@ func TestHTTPIngestWALPreferCommittedStrictFailureStatusMappings(t *testing.T) {
 	config.WAL.FsyncInterval = time.Millisecond
 	config.WAL.BufferBytes = 1024
 	config.WAL.MaxBytes = 16 * 1024 * 1024
+	config.QueueMemoryBytes = 4 << 20
 	config.WAL.SegmentBytes = 1024 * 1024
 	config.FlushInterval = time.Millisecond
 	config.FlushMaxRequests = 1
@@ -454,6 +505,7 @@ func TestHTTPIngestWALMetricsLogsAndTraceLinks(t *testing.T) {
 	config.WAL.FsyncInterval = time.Millisecond
 	config.WAL.BufferBytes = 1024
 	config.WAL.MaxBytes = 16 * 1024 * 1024
+	config.QueueMemoryBytes = 4 << 20
 	config.WAL.SegmentBytes = 1024 * 1024
 	config.FlushInterval = time.Hour
 	config.FlushMaxRequests = 2
@@ -536,6 +588,10 @@ func TestHTTPIngestWALMetricsLogsAndTraceLinks(t *testing.T) {
 		`graphdb_ingest_flush_total{status="ok"} 1`,
 		`graphdb_ingest_flush_manifest_publishes_count{status="ok"} 1`,
 		`graphdb_ingest_wal_recovery_total{status="ok"} 1`,
+		`graphdb_filesystem_inspection_success{role="wal"} 1`,
+		`graphdb_filesystem_write_ready{role="wal"} 1`,
+		`graphdb_build_info{`,
+		`graphdb_go_heap_objects_bytes`,
 	} {
 		if !strings.Contains(metrics, want) {
 			t.Fatalf("metrics missing %q:\n%s", want, metrics)
@@ -634,4 +690,167 @@ func spanHasLink(span interface {
 		}
 	}
 	return false
+}
+
+func TestHTTPWALDiskPressurePreservesRetryContract(t *testing.T) {
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	config := storage.DefaultIngestServiceConfig(t.TempDir())
+	config.WAL.DiskSpace = storage.DiskSpacePolicy{MinFreeBytes: 1 << 60}
+	service, err := storage.OpenIngestService(store, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close(context.Background())
+	handler := (&Server{Store: store, Mode: "all", IngestService: service}).Handler()
+	request := storage.IngestRequest{Source: "agent", CollectorID: "collector", BatchID: "disk-pressure", Items: []storage.IngestItem{{Entity: &graph.Entity{ID: "host:disk", Kind: "host"}}}}
+	response := serveJSON(handler, http.MethodPost, "/v1/ingest/batches", "tenant-a", request)
+	var body struct {
+		Retryable bool `json:"retryable"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusTooManyRequests || response.Header().Get("Retry-After") == "" || !body.Retryable {
+		t.Fatalf("disk pressure classified as a permanent input error: %d %s", response.Code, response.Body.String())
+	}
+	status := serveJSON(handler, http.MethodGet, "/v1/ingest/batches/agent/collector/disk-pressure", "tenant-a", nil)
+	if status.Code != http.StatusNotFound {
+		t.Fatalf("rejected request was accepted: %d %s", status.Code, status.Body.String())
+	}
+	if !service.Readiness().Ready {
+		t.Fatal("disk admission rejection failed the WAL writer")
+	}
+}
+
+type unreadIngestBody struct{ reads int }
+
+func (b *unreadIngestBody) Read(p []byte) (int, error) { b.reads++; return 0, context.Canceled }
+func (b *unreadIngestBody) Close() error               { return nil }
+func TestIngestAdmissionPrecedesBodyDecode(t *testing.T) {
+	for _, wal := range []bool{false, true} {
+		store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+		admission := NewWriteAdmission(1, 1, time.Millisecond)
+		release, _, err := admission.Acquire(context.Background(), "tenant-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		server := &Server{Store: store, Mode: "all", WriteAdmission: admission}
+		if wal {
+			server.IngestService = &storage.IngestService{}
+		}
+		body := &unreadIngestBody{}
+		request := httptest.NewRequest(http.MethodPost, "/v1/ingest/batches", body)
+		request.Header.Set("X-Tenant-ID", "tenant-a")
+		rr := httptest.NewRecorder()
+		server.ingest(rr, request)
+		release()
+		if rr.Code != http.StatusTooManyRequests || body.reads != 0 {
+			t.Fatalf("wal=%v status=%d body reads=%d", wal, rr.Code, body.reads)
+		}
+	}
+}
+func TestUnroutedAndUnknownTenantsAreNotMonitored(t *testing.T) {
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	server := &Server{Store: store, Mode: "all"}
+	handler := server.Handler()
+	for _, tenant := range []string{"../invalid", "unknown"} {
+		serveJSON(handler, http.MethodGet, "/does-not-exist", tenant, nil)
+		serveJSON(handler, http.MethodGet, "/v1/readiness", tenant, nil)
+	}
+	if got := server.obs().Tenants(); len(got) != 0 {
+		t.Fatalf("untrusted tenants registered: %v", got)
+	}
+	if _, err := store.Commit(context.Background(), "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}}}, storage.CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	serveJSON(handler, http.MethodGet, "/v1/entities", "tenant-a", nil)
+	if !server.obs().HasTenant("tenant-a") {
+		t.Fatal("existing tenant was not registered")
+	}
+}
+
+func TestHTTPWALAcceptsAndReplaysDuringPublicationBackpressure(t *testing.T) {
+	for _, reason := range []string{"commit_tail", "cas_conflicts", "object_errors"} {
+		t.Run(reason, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+			for i := 0; i < 2; i++ {
+				if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:seed", Kind: "host", Fields: graph.Fields{"revision": i}}}}, storage.CommitOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pressureConfig := storage.BackpressureConfig{CASConflictThreshold: 1, CASConflictWindow: time.Hour, ObjectErrorThreshold: 1, ObjectErrorWindow: time.Hour}
+			if reason == "commit_tail" {
+				pressureConfig.MaxCommitTail = 1
+			}
+			pressure := storage.NewWritePressure(pressureConfig)
+			store.Backpressure = pressure
+			config := storage.DefaultIngestServiceConfig(t.TempDir())
+			config.FlushInterval, config.FlushMaxRequests = time.Hour, 100
+			service, err := storage.OpenIngestService(store, config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			closePending := func() {
+				stopCtx, stop := context.WithCancel(context.Background())
+				stop()
+				_ = service.Close(stopCtx)
+			}
+			defer closePending()
+			handler := (&Server{Store: store, Mode: "all", IngestService: service, WriteAdmission: NewWriteAdmission(1, 1, 2*time.Second)}).Handler()
+			request := storage.IngestRequest{Source: "agent", CollectorID: "c", BatchID: "first", Items: []storage.IngestItem{{Entity: &graph.Entity{ID: "host:first", Kind: "host"}}}}
+			first := serveJSON(handler, http.MethodPost, "/v1/ingest/batches", "tenant-a", request)
+			if first.Code != http.StatusAccepted {
+				t.Fatalf("initial acceptance: %d %s", first.Code, first.Body)
+			}
+			switch reason {
+			case "cas_conflicts":
+				pressure.RecordManifestCASConflict("tenant-a")
+			case "object_errors":
+				pressure.RecordObjectOperation(time.Millisecond, storage.ErrObjectStoreUnavailable)
+			}
+			if err := store.CheckWriteBackpressure(ctx, "tenant-a"); err == nil {
+				t.Fatal("test failed to establish publication pressure")
+			}
+			replay := serveJSON(handler, http.MethodPost, "/v1/ingest/batches", "tenant-a", request)
+			if replay.Code != http.StatusAccepted || replay.Body.String() != first.Body.String() {
+				t.Fatalf("replay lost original acknowledgement: first=%s replay=%d %s", first.Body, replay.Code, replay.Body)
+			}
+			request.BatchID = "second"
+			request.Items[0].Entity = &graph.Entity{ID: "host:second", Kind: "host"}
+			next := serveJSON(handler, http.MethodPost, "/v1/ingest/batches", "tenant-a", request)
+			if next.Code != http.StatusAccepted {
+				t.Fatalf("new WAL acceptance: %d %s", next.Code, next.Body)
+			}
+			direct := (&Server{Store: store, Mode: "all"}).Handler()
+			if response := serveJSON(direct, http.MethodPost, "/v1/ingest/batches", "tenant-a", request); response.Code != http.StatusTooManyRequests {
+				t.Fatalf("direct ingest bypassed pressure: %d %s", response.Code, response.Body)
+			}
+			flushCtx, stop := context.WithTimeout(ctx, 50*time.Millisecond)
+			err = service.FlushTenant(flushCtx, "tenant-a")
+			stop()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("publication should still wait: %v", err)
+			}
+			manifest, err := store.CurrentManifest(ctx, "tenant-a")
+			if err != nil || manifest.Version != 2 {
+				t.Fatalf("WAL bypassed publication pressure: version=%d err=%v", manifest.Version, err)
+			}
+			closePending()
+			store.Backpressure = nil // No workers remain; simulate pressure recovery at restart.
+			recovered, err := storage.OpenIngestService(store, config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer recovered.Close(ctx)
+			if err := recovered.FlushTenant(ctx, "tenant-a"); err != nil {
+				t.Fatal(err)
+			}
+			g, manifest, err := store.Load(ctx, "tenant-a")
+			if err != nil || manifest.Version != 4 || g.Entities.Len() != 3 {
+				t.Fatalf("accepted WAL was not recovered exactly once: version=%d err=%v", manifest.Version, err)
+			}
+		})
+	}
 }

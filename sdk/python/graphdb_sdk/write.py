@@ -26,9 +26,6 @@ class WriteMixin:
             query["write_execution_timeout_ms"] = str(write_execution_timeout_ms)
         return self._json("POST", "/v1/commits", query=query or None, body=body)
 
-    def async_commit(self, mutations: dict) -> dict:
-        return self._json("POST", "/v1/async_commits", body={"mutations": mutations})
-
     def ingest(self, batch: dict) -> dict:
         submission = self._submit_ingest(batch, wait_committed=True)
         if "status_url" not in submission:

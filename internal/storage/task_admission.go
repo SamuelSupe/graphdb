@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -37,35 +38,48 @@ func taskActiveKey(tenantID string, taskType string) string {
 // admission lock because compaction performs most work against immutable state
 // and should not block foreground commits for its entire duration.
 func (s *TenantStore) TryAcquireMaintenance(tenantID string) (func(), error) {
+	_, release, err := s.TryAcquireMaintenanceContext(context.Background(), tenantID)
+	return release, err
+}
+
+// TryAcquireMaintenanceContext lets a sequential maintenance operation release
+// its execution slots while draining WAL, then reacquire them before proceeding.
+// The returned context and release function belong to that one operation.
+func (s *TenantStore) TryAcquireMaintenanceContext(ctx context.Context, tenantID string) (context.Context, func(), error) {
 	if err := ValidateTenantID(tenantID); err != nil {
-		return nil, err
+		return ctx, nil, err
 	}
 	tenantSlot := s.taskTenantSlot(tenantID)
 	select {
 	case tenantSlot <- struct{}{}:
 	default:
-		return nil, ErrMaintenanceBusy
+		return ctx, nil, ErrMaintenanceBusy
 	}
 	select {
 	case s.taskExecutionSlots <- struct{}{}:
-		return func() {
-			releaseTaskSlot(s.taskExecutionSlots)
-			releaseTaskSlot(tenantSlot)
-		}, nil
+		admission := &taskExecutionAdmission{tenant: tenantSlot, execution: s.taskExecutionSlots, held: true}
+		return context.WithValue(ctx, taskIngestAdmissionKey{}, admission), admission.release, nil
 	default:
 		releaseTaskSlot(tenantSlot)
-		return nil, ErrMaintenanceBusy
+		return ctx, nil, ErrMaintenanceBusy
 	}
 }
 
-func (s *TenantStore) admitTask(task Task) (Task, bool, error) {
+func (s *TenantStore) admitTask(ctx context.Context, task Task) (Task, bool, error) {
+	return s.admitTaskMode(ctx, task, false)
+}
+
+func (s *TenantStore) admitTaskMode(ctx context.Context, task Task, replace bool) (Task, bool, error) {
 	s.taskMu.Lock()
 	defer s.taskMu.Unlock()
 	if s.taskClosing {
 		return Task{}, false, ErrTaskServiceClosed
 	}
 	key := taskActiveKey(task.TenantID, task.Type)
-	if active, ok := s.taskActive[key]; ok {
+	if active, ok := s.taskActive[key]; ok && !taskTerminal(active.Status) && !replace {
+		if !sameTaskParams(active.Params, task.Params) {
+			return Task{}, false, fmt.Errorf("%w: tenant %q already has %s task %q with different parameters", ErrConflict, task.TenantID, task.Type, active.ID)
+		}
 		return active, true, nil
 	}
 	select {
@@ -76,6 +90,15 @@ func (s *TenantStore) admitTask(task Task) (Task, bool, error) {
 	default:
 		return Task{}, false, fmt.Errorf("task queue is full")
 	}
+}
+
+func sameTaskParams(a, b map[string]any) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	left, leftErr := json.Marshal(a)
+	right, rightErr := json.Marshal(b)
+	return leftErr == nil && rightErr == nil && string(left) == string(right)
 }
 
 func (s *TenantStore) releaseTaskAdmission(task Task) {
@@ -92,21 +115,77 @@ func (s *TenantStore) releaseTaskAdmission(task Task) {
 }
 
 func (s *TenantStore) runTaskAdmitted(ctx context.Context, cancel context.CancelFunc, task Task) {
+	defer cancel()
 	defer s.releaseTaskAdmission(task)
 	defer s.unregisterTaskCancel(task.TenantID, task.ID)
-	stopWatch := s.watchTaskCancellation(task, cancel)
-	defer stopWatch()
-	if !acquireTaskSlot(ctx, s.taskTenantSlot(task.TenantID)) {
+	if task.Type == TaskTypeTenantBackup && stringTaskParam(task.Params, "destination") == "object" {
+		// Network waits must not occupy the pool that compaction needs to
+		// relieve WAL backpressure. Bound captures and uploads together.
+		if !acquireTaskSlot(ctx, s.taskBackupSlots) {
+			s.persistQueuedTaskCancellation(ctx, task)
+			return
+		}
+		defer releaseTaskSlot(s.taskBackupSlots)
+	}
+	if taskRetainsDataDuringWALWait(task.Type) {
+		// Acquire before the tenant/execution slots so waiting for memory cannot
+		// prevent compact from relieving another task's WAL backpressure.
+		if !acquireTaskSlot(ctx, s.taskResidentSlots) {
+			s.persistQueuedTaskCancellation(ctx, task)
+			return
+		}
+		defer releaseTaskSlot(s.taskResidentSlots)
+	}
+	admission := &taskExecutionAdmission{tenant: s.taskTenantSlot(task.TenantID), execution: s.taskExecutionSlots}
+	if !admission.acquire(ctx) {
 		s.persistQueuedTaskCancellation(ctx, task)
 		return
 	}
-	defer releaseTaskSlot(s.taskTenantSlot(task.TenantID))
-	if !acquireTaskSlot(ctx, s.taskExecutionSlots) {
-		s.persistQueuedTaskCancellation(ctx, task)
-		return
-	}
-	defer releaseTaskSlot(s.taskExecutionSlots)
+	defer admission.release()
+	ctx = context.WithValue(ctx, taskIngestAdmissionKey{}, admission)
 	s.runTask(ctx, cancel, task)
+}
+
+func taskRetainsDataDuringWALWait(taskType string) bool {
+	switch taskType {
+	case TaskTypeBulkImport, TaskTypeReplayDeadLetter, TaskTypeTenantRestore, TaskTypeTenantRestoreDrill:
+		return true
+	default:
+		return false
+	}
+}
+
+type taskIngestAdmissionKey struct{}
+
+// Used only by the task's sequential execution path. GC batches omit the tenant
+// slot because their read-view and tenant locks already serialize each batch.
+type taskExecutionAdmission struct {
+	tenant, execution chan struct{}
+	held              bool
+}
+
+func (a *taskExecutionAdmission) acquire(ctx context.Context) bool {
+	if a.tenant != nil && !acquireTaskSlot(ctx, a.tenant) {
+		return false
+	}
+	if !acquireTaskSlot(ctx, a.execution) {
+		if a.tenant != nil {
+			releaseTaskSlot(a.tenant)
+		}
+		return false
+	}
+	a.held = true
+	return true
+}
+
+func (a *taskExecutionAdmission) release() {
+	if a.held {
+		releaseTaskSlot(a.execution)
+		if a.tenant != nil {
+			releaseTaskSlot(a.tenant)
+		}
+		a.held = false
+	}
 }
 
 func (s *TenantStore) persistQueuedTaskCancellation(ctx context.Context, task Task) {
@@ -125,48 +204,10 @@ func (s *TenantStore) persistQueuedTaskCancellation(ctx context.Context, task Ta
 	s.trySaveTask(writeCtx, current)
 }
 
-func (s *TenantStore) reserveQueuedTask() bool {
-	select {
-	case s.taskQueueSlots <- struct{}{}:
-		return true
-	default:
-		return false
-	}
-}
-
-func (s *TenantStore) admitIndexTaskWorker() error {
-	s.taskMu.Lock()
-	defer s.taskMu.Unlock()
-	if s.taskClosing {
-		return ErrTaskServiceClosed
-	}
-	select {
-	case s.taskQueueSlots <- struct{}{}:
-		s.taskWorkers.Add(1)
-		return nil
-	default:
-		return fmt.Errorf("task queue is full")
-	}
-}
-
-func (s *TenantStore) releaseQueuedTask() {
-	select {
-	case <-s.taskQueueSlots:
-	default:
-	}
-}
-
 func (s *TenantStore) taskTenantSlot(tenantID string) chan struct{} {
 	return s.taskTenantSlots[taskTenantStripe(
 		tenantID,
 		len(s.taskTenantSlots),
-	)]
-}
-
-func (s *TenantStore) indexTaskStartSlot(tenantID string) chan struct{} {
-	return s.indexTaskStartSlots[taskTenantStripe(
-		tenantID,
-		len(s.indexTaskStartSlots),
 	)]
 }
 

@@ -138,7 +138,7 @@ func (s *TenantStore) ListCITypesForRead(ctx context.Context, tenantID string, m
 
 	var catalog graph.CITypeCatalog
 	if cached, ok := s.getCachedCITypeCatalog(tenantID); ok &&
-		relationTypeCatalogCanAdvance(cached.manifest, manifest) {
+		ciTypeCatalogCanAdvance(cached.manifest, manifest) {
 		catalog = cached.catalog.Clone()
 		stats.source = "ci_type_catalog_incremental"
 		stats.cacheHit = true
@@ -173,7 +173,7 @@ func (s *TenantStore) ListCITypesForRead(ctx context.Context, tenantID string, m
 	}
 	stats.ciTypes = catalog.Len()
 	s.setCachedCITypeCatalog(tenantID, cachedCITypeCatalog{
-		manifest: cloneManifestForRelationCatalog(manifest),
+		manifest: cloneManifestForCITypeCatalog(manifest),
 		meta:     meta,
 		catalog:  catalog.Clone(),
 		cachedAt: time.Now(),
@@ -404,7 +404,7 @@ func (s *TenantStore) refreshCITypeCatalogFromSnapshot(ctx context.Context, tena
 		source = "write_cache"
 		version = manifest.Version
 		s.setCachedCITypeCatalog(tenantID, cachedCITypeCatalog{
-			manifest: cloneManifestForRelationCatalog(manifest),
+			manifest: cloneManifestForCITypeCatalog(manifest),
 			meta:     meta,
 			catalog:  catalog,
 			cachedAt: time.Now(),
@@ -416,7 +416,7 @@ func (s *TenantStore) refreshCITypeCatalogFromSnapshot(ctx context.Context, tena
 		cached.manifest.SnapshotKey == manifest.SnapshotKey &&
 		cached.manifest.SnapshotCatalogKey == manifest.SnapshotCatalogKey {
 		catalogVersion := cached.manifest.Version
-		cached.manifest = cloneManifestForRelationCatalog(manifest)
+		cached.manifest = cloneManifestForCITypeCatalog(manifest)
 		cached.manifest.Version = catalogVersion
 		cached.meta = meta
 		cached.cachedAt = time.Now()
@@ -439,7 +439,7 @@ func (s *TenantStore) refreshCITypeCatalogFromSnapshot(ctx context.Context, tena
 	version = snapshotVersion
 	manifest.Version = snapshotVersion
 	s.setCachedCITypeCatalog(tenantID, cachedCITypeCatalog{
-		manifest: cloneManifestForRelationCatalog(manifest),
+		manifest: cloneManifestForCITypeCatalog(manifest),
 		meta:     meta,
 		catalog:  catalog,
 		cachedAt: time.Now(),
@@ -526,4 +526,32 @@ func (s *TenantStore) removeCITypeCatalogLRULocked(tenantID string) {
 		s.ciTypeCatalogOrder.Remove(element)
 		delete(s.ciTypeCatalogLRU, tenantID)
 	}
+}
+
+func ciTypeCatalogCanAdvance(cached Manifest, target Manifest) bool {
+	if cached.Version >= target.Version ||
+		cached.SnapshotVersion != target.SnapshotVersion ||
+		cached.SnapshotKey != target.SnapshotKey ||
+		cached.SnapshotCatalogKey != target.SnapshotCatalogKey ||
+		len(cached.CommitSegments) > len(target.CommitSegments) ||
+		len(cached.CommitKeys) > len(target.CommitKeys) {
+		return false
+	}
+	for i := range cached.CommitSegments {
+		if cached.CommitSegments[i] != target.CommitSegments[i] {
+			return false
+		}
+	}
+	for i := range cached.CommitKeys {
+		if cached.CommitKeys[i] != target.CommitKeys[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneManifestForCITypeCatalog(manifest Manifest) Manifest {
+	manifest.CommitSegments = append([]CommitSegmentRef(nil), manifest.CommitSegments...)
+	manifest.CommitKeys = append([]string(nil), manifest.CommitKeys...)
+	return manifest
 }

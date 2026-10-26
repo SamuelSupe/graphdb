@@ -3,14 +3,558 @@
 All notable GGraphDB changes are recorded here. Versions follow semantic
 versioning; release tags and binaries expose the exact build commit and date.
 
-## [Unreleased]
+## [2.4.0] - 2026-10-21
 
-### Added
+- Add opt-in bounded adjacency ID trees while retaining ID-ordered edge data,
+  existing global ListEdges cursors and legacy layouts. Copy only touched tree
+  paths; reuse roots for payload-only updates.
+- Merge neighboring underfilled data/adjacency pages with bounded work and
+  hysteresis. Limit standalone background maintenance concurrency and I/O;
+  retain replicated publication and flat-directory cost boundaries.
+- Compile range boundaries once, prune entity/edge scans conservatively,
+  prefetch at most one page and reuse decoded hot pages. Cache reverse-directory
+  fingerprints and charge only remaining continuation candidates.
+- Recover persistent snapshot failures using authenticated, term-fenced,
+  on-demand candidate snapshots before leadership transfer. Cover default
+  snapshot intervals, skewed replicas, shared failures and source cleanup.
+- Order cache publication with failed-load completion across metadata,
+  admission, shared reads and refresh. Preserve independent cancellation,
+  deadlines and real errors; release slots and read views before waking waiters.
+- Keep both range/adjacency write flags disabled by default. Upgrade all
+  readers and replicas before activation; rebuild legacy layouts before an
+  index downgrade. HTTP, module, data-hash and Raft protocol identifiers stay unchanged.
 
-- `GRAPHDB_PPROF_ENABLED=true` can enable pprof on the combined listener when
-  `GRAPHDB_ADMIN_ADDR` is unset. With separate listeners, pprof remains confined
-  to the admin listener. Profiling is still disabled by default; restrict access
-  to profiling and administration routes when sharing a listener.
+## [2.3.10] - 2026-10-21
+
+- Cancel obsolete shared cold loads when a committed resident graph satisfies
+  their version, releasing decode work, admission and read views before waking
+  readers. Preserve independent caller cancellation and cold-load timeouts.
+- Carry the bounded-index and reliability candidate fixes below forward from
+  the unpublished v2.3.9 qualification tag; keep that tag unchanged.
+- Re-select the current healthy leader after snapshot retry in the recovery
+  regression and cover a real leadership transfer during that interval.
+- Validate rolling catch-up against a committed barrier while writes continue;
+  restart that proof after leadership changes and reject stalled or failed replicas.
+  Preserve traffic, consistency, timeout and final per-replica export requirements.
+- Require the existing v2.3.0 rolling and full local thirty-minute soak gates
+  on main before tagging. Capture replica status and first-timeout profiles
+  for failures; keep both release soaks and their zero-error requirements.
+
+## [2.3.9] - Unpublished qualification tag
+
+- Reclaim unpinned historical index and snapshot files in one GC sweep;
+  historical removal no longer invalidates the current-root proof. Preserve
+  invalidation for every publication and for mutable-root removal.
+- Retry unpublished snapshot capture/build failures in default mode, including
+  ordinary temporary I/O errors. Retain write backpressure and quorum reads;
+  errors persisting or restoring durable Raft state still stop the node.
+- Merge peer addresses against the latest durable table inside the membership
+  transaction and publish only the requested in-memory member change. Preserve
+  unrelated addresses without holding the peer lock over disk I/O.
+
+- Candidate review: fold standalone WAL history into durable outstanding-request checkpoints so one poisoned tenant cannot pin healthy history; preserve PREPARED replay and fail closed on checkpoint damage.
+- Build default Raft snapshots in the background and persist large payloads outside the control loop while retaining legacy inline wire compatibility. Keep preparation retries; Raft persistence and restore failures remain fatal.
+- Seek unsorted field-index and materialized-neighbor pages; bound and share decoded postings. Honor graph-cache TTL and keep directory creation barriers exclusive while validating existing directories concurrently.
+- Release postings after writing each field during full rebuild, and move migration builds/network writes and membership disk transactions outside their shared control locks.
+- Add opt-in bounded entity, forward-edge and reverse-edge range pages within
+  the existing 64 logical buckets. Rewrite only touched pages, split at 1024
+  records or an 8 MiB encoded target, and retain oversized single records.
+- Seek physical pages for point/batch reads, scans and neighbor pagination;
+  charge discarded candidates to query budgets and retain cancellation, CAS,
+  read-view, GC and restore guarantees. Flat directory cost still grows with
+  page count. Low-occupancy page merging is deferred.
+- Keep `GRAPHDB_INDEX_RANGE_PAGES=false` through the reader rollout. Enable
+  explicitly after all readers and replicas upgrade; rebuild to the legacy
+  index layout before a version downgrade. Old binaries cannot safely page
+  range catalogs. Release soaks and the protocol-3 gate exercise the new mode.
+
+- Roll back and record deterministic HTTP application failures without poisoning
+  later Raft commands; isolate failed entries from successful batch neighbours.
+  Retain fail-closed handling for file/cancellation/rollback errors. Reject local
+  object path components over 255 bytes before filesystem I/O.
+- Persist a checksummed durable WAL boundary after frame fsync and before sync
+  ACKs. Recover only corrupt final suffixes proven outside that boundary; retain
+  acknowledged and ambiguous legacy damage. Move the boundary before pruning.
+- Enforce actual directory spelling on case-insensitive filesystems, covering
+  legacy tenant records that omit identity as well as current manifests.
+
+- Require same-tenant restore inputs by default, verify legacy backup key/record
+  identity, and require an explicit source tenant for private platform migrations.
+  Preserve that source through local staging and isolated restore drills.
+- Reject cross-origin browser mutations and unsupported write media types before
+  Raft proposal; retain the public Host including its port through NGINX, Raft and shard forwarding.
+  Preserve existing JSONL and CSV import media aliases.
+- Keep opaque preparation failures queued for fair retry; only recognized
+  permanent errors terminate a queued task. Sanitize post-publication errors.
+- Require an explicit matching `min_version` for legacy numeric query cursors;
+  encoded cursors always require their own version.
+
+- Stop WAL committed-result waits when the service fails or is forced to close,
+  returning the service error while preserving accepted batches for recovery.
+  HTTP waits report storage failures instead of misclassifying them as timeouts.
+- Recheck deferred index memory admission against the captured head; release and
+  reacquire an undersized reservation after concurrent ingest grows the graph.
+  Oversized builds retain exclusive access to the shared maintenance budget.
+
+## [2.3.8] - 2026-10-20
+
+- Bound background index retries to three attempts for recognized transient errors;
+  release read views, build reservations and publication queue positions before
+  retrying against a fresh head. Permanent failures remain eligible for repair.
+- Honor cancellation for joined and predecessor index waits without allowing
+  successor publications to overtake an unfinished predecessor.
+- Keep HTTP decode concurrency bounded while restoring WAL acceptance during
+  commit-tail, object-store and CAS publication pressure, including batch replay.
+- Split unprepared WAL groups to use remaining commit-tail capacity; preserve
+  prepared cohort atomicity, ordering and idempotency across restart/compaction.
+- Add regression probes for sustained faults, retry resource release, cancellation,
+  publication ordering, durable buffering and partial-tail recovery. Formats and
+  Raft protocol numbers remain unchanged.
+
+## [2.3.7] - 2026-10-20
+
+- Bound WAL groups and split oversized, still-unprepared groups; enforce generation
+  capture deadlines and HTTP admission before ingest JSON decoding.
+- Reserve tenant-sized deferred index work, retry temporary catch-up failures,
+  and prevent an ordered rebuild from replacing a newer catalog.
+- Fix split-shard equality, case-sensitive range pruning, signed-zero lookup,
+  scalar/non-scalar scan parity and legacy entity-page cursors. Accept date-only
+  and Unix-millisecond timestamp predicates; reject invalid timestamp literals.
+- Retry transient non-streaming snapshot preparation failures while keeping Raft
+  available. Hand off leadership if a drained node is elected again.
+- Enforce authenticated tenant scope on lifecycle and backup source operations;
+  preserve private platform migration and automatic isolated restore drills.
+  Require explicit isolated-cluster acknowledgement for Raft runtime restore.
+- Bind default Compose ports to loopback. Avoid registering unknown HTTP tenants
+  for monitoring and sanitize unclassified storage failures as HTTP 500.
+- Keep complete-frame WAL checksum failures fail-closed. No new performance or
+  cross-host availability claim accompanies this correctness patch.
+
+## [2.3.6] - 2026-10-20
+
+- Include the maintenance publication and Raft filesystem optimizations below.
+  Move all default Raft gate listeners below common Linux ephemeral ports and
+  print Compose startup/recovery errors. The v2.3.5 tag is retained without a
+  release after enhanced-gate Compose startup failed; its exact CI trigger lacked
+  captured stderr. A real outbound-port collision is independently reproduced.
+  Production Go source is unchanged from that optimization candidate.
+
+## [2.3.5] - 2026-10-20 (not released)
+
+- Order local rebuilds through the index queue, retaining writer fencing, read
+  views and catalog CAS while allowing concurrent WAL publication to advance.
+- Coalesce maintenance catch-up with bounded old scalar values and edge endpoints;
+  wait for existing build capacity before capturing the latest graph, with full
+  rebuild fallback for schema changes, gaps or metadata limits.
+- Drain buffered WAL admissions before an expired dispatch; prepare compact's two
+  durable representations within the shared encoder limit. Avoid redundant graph
+  copies and repeated edge-partition scans.
+- Reuse ancestry checks only inside a replicated maintenance application barrier,
+  bound directory fsync concurrency and wait before the commit marker, and omit
+  empty-directory recreation during streaming snapshot capture.
+- Record matched C3/C7 candidate replays: standalone write P99 9.470 → 3.948 seconds,
+  thirty-minute Raft query maximum 13.132 → 5.584 seconds. Stale frequency did not
+  improve (131/327 → 134/327); standalone container memory peak rose 6.4%. Seconds
+  tails remain, and Raft baseline resource counters are unavailable. These are not
+  measurements of published v2.3.4 versus v2.3.5 binaries.
+
+## [2.3.4] - 2026-10-19
+
+- Remove retired evidence-search tests and redundant scalar-key wrappers;
+  retain current compatibility, recovery and persistence regressions. Scope restore
+  fault injection to its admitted target instead of unrelated delayed responses.
+- Preserve membership changes applied during snapshot construction and rebuild
+  with the latest configuration even without further proposals. The v2.3.2 tag
+  failed this boundary in CI and was not released.
+- Move default rolling-gate listeners below the Linux ephemeral port range and
+  print captured command output on failure. Preserve the unreleased v2.3.3 tag
+  and its Compose startup failure; the exact CI trigger lacked retained stderr.
+- Enforce entity kinds after ID lookups, including pattern starts and lazy streams.
+- Share numeric index-key encoding across graph, persisted indexes and planner
+  statistics; preserve dotted kind names in lazy/streaming index lookups.
+- Compare timestamp predicates as instants, normalize timestamp sort keys to UTC,
+  and keep mixed numeric/text sorting transitive for pagination and top-K.
+- Accept GraphQL explain/profile wrappers through the common query validator.
+- Retry oversized non-streaming Raft snapshots independently of new proposals;
+  report missing outgoing snapshots to Raft without stopping the node. Cancel
+  removed-peer senders and retain transient task preparation failures for retry.
+- Allow symlink ancestors above local data roots, retain internal path checks,
+  and keep WAL disk accounting consistent after partially failed pruning.
+- Encode ordinary JSON exports record by record without a copied snapshot or a
+  tenant-sized JSON buffer; the materialized read view still requires memory.
+  Renew streaming write deadlines on progress and reject snapshot streams that
+  end without a completion marker in both SDKs.
+
+## [2.3.1] - 2026-10-13
+
+- Coalesce queued standalone synchronous-index writes under the existing writer
+  fence, preserving consecutive versions and publication acknowledgement.
+- Reserve Parquet decode capacity for control/publication loads, acquire read
+  admission before opening files, and reuse immutable graphs only after verifying
+  the authoritative manifest and complete read set. Protect cold-write progress.
+- Improve dense shard row groups and data-column compression; remove redundant
+  graph index rebuilds and normalized-snapshot decoding without changing hashes.
+- Reuse captured graphs for prepared Raft maintenance and omit non-transferable
+  staged GC during index preparation. Batch rollback before-images without
+  weakening pre-mutation durability or checkpoint recovery.
+- Give ordinary cold reads the bounded reader-load budget; preserve caller
+  deadlines and explicit minimum-version catch-up limits.
+- Use bounded terminal-task waits in restore-drill tests instead of a two-second
+  scheduling assumption; production recovery deadlines are unchanged.
+- Record fixed-data, identical-load before/after comparisons separately for
+  standalone and Raft. Transient index staleness and cold-query timeouts remain;
+  no universal latency or production-capacity claim is made.
+
+## [2.3.0] - 2026-10-11
+
+- Embed an English / Simplified Chinese management console at `/ui/` on the
+  management/combined listener and sharding router. Cover graph data, queries,
+  schemas, tenants, indexes, tasks/backups, ingestion, governance and cluster APIs;
+  show overview snapshots as status gauges and storage/workload/version charts,
+  use structured record/response details and typed forms with optional advanced JSON,
+  retain drafts across query-language switches, protect unfinished ingestion edits,
+  provide blank repeatable items, keyboard tabs and grouped connection settings,
+  defer collapsed details, coalesce input validation and avoid redundant list
+  requests and hidden query-result rendering; use server-paged tenant ID search,
+  bounded tenant switching and cluster placements with opt-in legacy discovery,
+  preserve existing authorization boundaries and keep tokens in page memory.
+- Add matching tenant-page support to Go/Python SDKs; retain unpaged list behavior
+  for existing clients and the current Parquet/WAL and Raft protocol contracts.
+- Remove obsolete duplicate source/report copies, unused storage/config helpers
+  and tenant registry cache metadata. Retire GitLab jobs for removed PostgreSQL
+  coordination and 1.x rollback gates; use the current local disk/WAL gate and
+  run the console boundary checks in GitHub/GitLab CI.
+
+## [2.2.4] - 2026-10-04
+
+- Retain immutable reader graphs across local writer-fence updates and prepared
+  maintenance publication. Expire and revalidate the manifest identity instead
+  of replaying the entire graph; writer/control/index caches and full tenant
+  invalidation boundaries remain intact. Preserve query deadlines and durability.
+- Preserve the failed v2.2.3 tag and its Raft saved-query 504 evidence. It was not
+  released; v2.2.4 independently repeats all official release gates.
+
+- Reuse directory checks during snapshot and maintenance capture, allow readers
+  through snapshot capture, and encode legacy snapshots outside the application
+  lock. Retain immutable-file pinning, full graph validation and snapshot budgets.
+- Pipeline up to four prepared-maintenance chunks after confirming the first
+  manifest, then publish only after all chunks are acknowledged. Preserve full
+  transfer digests, generation checks, rollback durability and resumable input.
+- Seed every environment traversal root before the soak readers start, avoiding
+  a startup race against the first writer; preserve failures rather than retrying
+  an invalid query into success.
+
+- Isolate backup worker failures by tenant and give each tenant its own polling
+  budget. Reject inconsistent persisted cycle/task state before admission, keep
+  corrupt state untouched, and let durable backups continue when only textfile
+  metrics publication fails.
+
+- Add a durable external backup worker for standalone and Raft entry points,
+  with interval scheduling, checkpoint-preserving retries, uncertain-admission
+  reconciliation, mandatory S3 readback, isolated restore drills, Prometheus
+  textfile diagnostics and Compose/systemd deployment examples. Retain the
+  standalone built-in policy; external remote retention uses explicit S3 lifecycle.
+
+- Pin the leader's committed position before sampling followers during rolling
+  upgrade preflight. Continuing writes no longer make healthy replicas appear
+  behind a later sample; lagging replicas and fresh-quorum drain checks still
+  block an unsafe restart. Apply the same sampling order to the rolling gate.
+- Settle historical direct-commit idempotency records before acquiring the
+  compaction publication lock, in both synchronous and background compaction.
+  Slow record scans no longer hold up foreground commits. Keep conditional
+  settlement, history validation and the concurrent commit tail at publication.
+
+- Preserve published tenant objects when post-write fence validation encounters
+  an I/O error. Return the original error instead of a retryable CAS conflict;
+  a Raft application records the failure and rolls back without advancing its
+  checkpoint. Conclusively stale leases and deleted tenant generations still
+  remove the stale publication.
+
+- Canonicalize typed timestamps to UTC before hashing Parquet commits, snapshots,
+  indexes, tasks, saved queries, ingest/dead-letter and idempotency records. This
+  prevents valid non-UTC timestamps from producing unreadable persisted objects.
+  Retain opaque field values and existing UTC encodings; idempotent retries compare
+  equivalent typed timestamps consistently. Existing inconsistent objects still
+  fail integrity checks and require a trusted restore or replay.
+
+- Fix encoded write-route authorization bypasses in the production NGINX template.
+  Capture the normalized public request path before the auth subrequest selects
+  required roles. Existing gateways must reload the updated configuration.
+  Preserve the original HTTP method for identity checks and replace forged client
+  method/URI headers. CI and release gates exercise real TLS, role rejection and tenant-header replacement;
+  archives retain the matching gateway configuration and validation evidence.
+  Include the diagnostic helper required by the packaged Raft gates.
+- Mark unavailable historical capacity-run artifacts as local paths instead of
+  broken repository links; retain the original historical result boundaries.
+
+- Reject runtime archives whose data/WAL/Raft objects would share a destination
+  subtree after relocating roots. Validate this before creating restore targets;
+  publish staged files without replacing unexpected existing files.
+- Hold data, WAL and Raft ownership locks throughout offline runtime backup and
+  restore, including interrupted restore cleanup. Raft retains a separate directory
+  lock and recovery also locks raft.db for older binaries. Process lock files are
+  not archived or replaced; older archives and journals that contain WAL .lock
+  remain readable without replacing the live lock inode.
+
+- Bind Raft data directories and new replicated commands to `GRAPHDB_PREFIX`.
+  Reject prefix changes on restart and foreign objects in incoming snapshots
+  before replacing healthy state. Existing directories without a prefix marker
+  are checked before the marker is first written; legacy commands remain readable.
+- Bind acknowledged migration chunks to their byte count and per-chunk SHA256
+  in replicated ownership. Missing or changed persisted chunks stop only the
+  faulty replica without advancing its checkpoint; invalid transfer requests
+  remain business conflicts. Legacy unfinished staging requires cancellation
+  and a fresh transfer before cutover.
+- Cold-validate tenant graphs and relation schemas in captured Raft snapshot
+  views and decoded incoming snapshots before replacement. Legacy and streaming
+  formats cannot export or install detected graph corruption while relying only
+  on the archive checksum. Streaming validation runs in the snapshot builder.
+
+- Validate tenant migration graphs and relation schemas from actual copied files,
+  including required commits/snapshots, the current logical digest, tenant controls
+  and objects that copy rewrites. Both export
+  formats and the Raft install path reject invalid graphs before cutover or source
+  cleanup; rejected installs preserve incarnation controls and keep replicas running.
+  Lost files already declared by the transfer remain replica faults; malformed
+  optional index catalogs cannot stop the entire destination group.
+- Stage tenant copies before replacement. Exclusively opened local targets publish
+  with the existing recoverable directory journal, preserving the old graph when
+  copying or validation fails. The offline tenantmigrate tool uses this path;
+  dry-run remains an inventory, and arbitrary object-store replacement is not atomic.
+
+- Reject missing tenant heads when graph objects remain, instead of exposing an
+  empty graph and resetting its version on the next write. Explicit standalone
+  repair and initial orphan recovery remain available; Raft faults stop replay.
+  Implicit first writes publish an empty head before staging a commit so failed
+  publication and idempotent retry do not look like a lost published head.
+- Verify the current logical graph digest on cold full-graph loads. Recovery and
+  manifest reconstruction publish a matching digest; legacy digests stay readable.
+- Preserve explicit entity and edge source identities when loading snapshots,
+  preventing provenance metadata from inventing aliases and merging independent
+  entities. Affected datasets require a separate upgrade qualification; mixing
+  the old and corrected interpretation is outside the rolling-upgrade window.
+
+- Preserve the S3 restore input digest across Raft leader changes by using the
+  admitted task time for the integrity report. Standalone checks retain real time.
+- Roll back and stop a replica when published graph dependencies are missing or
+  malformed, instead of consuming the Raft command as an ordinary failed task.
+  Healthy replicas continue; repaired replicas can replay the command.
+- Add fault/replay and S3 transfer failover regressions, including the existing
+  real S3 gate, and document recovery for partial transfers from older binaries.
+
+The performance candidate's 30-minute maintenance soak recorded four HTTP 503
+query failures; that failed result remains in the qualification report. Capture
+microbenchmarks show lower allocation costs, but overall throughput, cross-host
+availability and production capacity remain unqualified. The exact release
+binary is independently checked by the complete tag workflow.
+
+## [2.2.3] - Unpublished, 2026-10-04
+
+The exact-tag release workflow failed with one HTTP 504 in its 30-minute Raft
+maintenance workload. No Release or assets were created. Keep the original tag
+and [failure record](docs/validation-v2.2.3.md); the changes above are carried
+forward into the next candidate without treating this failure as a pass.
+
+## [2.2.2] - 2026-10-03
+
+- Publish the standalone, Raft, tenant sharding, rolling-upgrade and diagnostic
+  features with aligned SDK/OpenAPI versions and release evidence.
+- Correct bilingual product, deployment, architecture and documentation indexes
+  to describe tenant sharding and default standalone together. Scope internal S3
+  backup automation to standalone, and keep historical 2.1.2 qualification separate.
+- Retain the publication-handler and GC test-fixture corrections from the 2.2.1
+  candidate. The immutable 2.2.0 tag failed verification; the 2.2.1 distribution
+  candidate was cancelled for documentation corrections. Neither published assets.
+
+## [2.2.1] - 2026-10-03 (unreleased distribution candidate)
+
+- Prepare the 2.2 standalone, Raft, tenant sharding, rolling-upgrade and
+  diagnostic features through the qualified release pipeline.
+- Install the publication-batch test hook before starting Raft, matching the
+  real server and eliminating a test-only handler replacement race.
+- Keep the GC execution-handoff deadline separate from completion of all
+  filesystem deletions, preserving bounded batches and capacity-release checks.
+- Align SDK/OpenAPI, deployment examples and qualification documentation with
+  2.2.1. The immutable 2.2.0 tag failed release verification and did not publish
+  a formal distribution; its failure evidence remains available.
+
+## [2.2.0] - 2026-10-02 (unreleased distribution candidate)
+
+- Add optional Share-Nothing Raft with majority durability and strong reads,
+  alongside the default standalone direct/WAL deployment.
+- Add a replicated tenant catalog, independent data groups, stable placement,
+  shard expansion, explicit migration/cancellation, and disk-backed resumable
+  transfer. One tenant remains entirely within one data group.
+- Support qualified protocol-1 rolling upgrades with safe draining, leadership
+  transfer, follower forwarding, redundant routers and a serial coordinator.
+  Protocol 2/3 features require separate activation after all voters support them.
+- Fix replica admission divergence, accepted WAL application stalls, membership
+  races, stale tasks and migration flushes, and corrupted import publication.
+- Stream optional snapshots and large recovery input, preserve resumable transfer
+  identity, and protect full-runtime cold restore and replica directory roles.
+- Make maintenance fair across tenants, pause only conflicting tenant writes,
+  prepare protocol-3 GC outside the application barrier, and batch durable
+  before-images before final publication.
+- Separate Raft control transport, configure election timing independently,
+  isolate disk probes, and align gateway withdrawal with upgrade drain waits.
+- Retain verified active routes for a bounded catalog outage; unknown or expired
+  routes fail closed and data groups continue enforcing epoch and majority rules.
+- Expose local diagnostics, timing, queue, drain, maintenance and router metrics,
+  with operational alert examples and deployable failure/soak gates.
+- Align SDK/OpenAPI versions, build identity, deployment documentation and release
+  packages; verify protocol 1/2/3 evidence against the packaged Linux binary.
+
+Standalone 2.0/2.1 directories remain compatible after shutdown. Raft compatibility
+is limited to the tested source/target/protocol window; protocol 3 persists a
+minimum supported version and prevents reopening with a protocol-2-only binary.
+Cross-host, production capacity and day-scale stability remain pending. Tenant
+maintenance can return 429 and exhibit long waits; no general throughput or
+latency guarantee is claimed. See [2.2.0 qualification](docs/validation-v2.2.0.md).
+
+## [2.1.2] - 2026-09-29
+
+Compatible with existing 2.0/2.1 local data directories and HTTP contracts.
+
+- Check read-view protection before decoding orphan index files during GC,
+  avoiding repeated Parquet validation under the tenant lock for deferred files.
+- Preserve the retirement epoch through preflight and deletion checks so newly
+  admitted readers cannot repeatedly postpone eligible orphan collection.
+- Keep content/tenant validation before reclamation, same-version catalog
+  protection, checkpoint accounting and deletion-time view checks.
+- Update bilingual READMEs, deployment instructions, SDK versions and release
+  documentation. No data-format or durability-default changes.
+
+The focused 4-writer/16-reader workload observed write P95 fall from
+11.77–12.34 s to 8.08 s. Compaction showed an unresolved regression signal;
+this does not establish an overall performance-qualified capacity envelope.
+See [measurements and limits](docs/performance-write-tail.md) and
+[release validation](docs/validation-v2.1.2.md).
+
+## [2.1.1] - 2026-09-28
+
+Compatible with existing 2.0 local data directories and HTTP contracts.
+
+- Add opt-in tenant S3 backup schedules, durable retries, checksum verification,
+  optional restore drills, bounded retention, and status/reset APIs in both SDKs.
+- Finish observing and reclaiming successful captures even when scheduling is
+  disabled during a run; protect schedule writes with tenant-generation fencing.
+- Unify ordinary and index tasks, shutdown ownership, query view selection, and
+  direct/WAL graph publication. Remove unused distributed heartbeat/TTL paths.
+- Let GC defer files held by older read views without excluding new readers;
+  preserve same-version catalog and restore/delete lifecycle protections.
+- Avoid scanning unrelated tenant read views on every file publication and stop
+  S3 retention pagination at its deletion budget. Remove duplicate initialization.
+- Fix task terminal-state admission races and audit logging with empty fields.
+- Preserve a forced WAL flush across an in-flight publication failure, while
+  keeping backoff for subsequent failures. The unpublished 2.1.0 candidate was
+  cancelled after CI exposed this recovery timeout; 2.1.1 supersedes it.
+- Update SDKs, OpenAPI, deployment and bilingual operating instructions.
+
+See [2.1 validation and limitations](docs/validation-v2.1.1.md).
+No overall throughput or tail-latency improvement is claimed by this release.
+
+## [2.0.0] - 2026-09-28
+
+Local disk is now the main edition and stable release. One process owns a data
+directory and serves concurrent tenants; S3-compatible storage is reserved for
+snapshot backups and on-demand restore. This is a breaking release: use a fresh
+2.0 directory. No 1.x migration or cross-major rollback is provided.
+
+- Replace `data_md5` with `data_hash` (`sha256-shards-v2:<64 hex digits>`).
+  Update only changed logical hash buckets; hash a fixed-size root per version.
+- Copy only changed entity, edge, adjacency and field-index buckets across versions;
+  keep small field-index ID sets compact.
+- Reuse entity partitions for incremental indexes; bound queued delta batches
+  instead of rebuilding merely because a backlog threshold was crossed.
+- Avoid redundant automatic rebuilds while ordered incremental indexes are catching up.
+- Bound GC scan work and reopen read admission during long view waits, including
+  overlapping maintenance waiters. Share
+  memory admission across queued indexes, active builds and restore drills.
+- Bound file publication groups by count, bytes and elapsed time, retaining
+  data-before-manifest durability and directory barriers.
+- Reduce restore/backup lock scope; preserve tenant generations, recovery
+  journals, accepted WAL semantics and in-flight read protection.
+- Publish the Go module as `gitlab.jiagouyun.com/guance/graphdb`; Go and Python SDKs
+  are version 2.0.0. HTTP `/v1` routes remain the current transport API.
+- Align deployment, documentation, website and stable release gates with 2.0.
+  Build containers, CI and release binaries with Go 1.26.7, matching local validation.
+
+See [2.0 performance and validation](docs/performance-v2.0.md) for measurements
+and limits. Historical 1.x performance results do not qualify this release.
+
+## [1.3.4-local.9] - 2026-09-20
+
+Independent local disk prerelease on `codex/local-disk-v2`; `main` and the stable
+Latest release remain unchanged.
+
+- Enumerate dead-letter directories once per internal scan while preserving
+  cursors, early termination, and fresh metadata reads.
+- Partition the graph once during deep index validation and share the hash
+  calculation for current and legacy shard identifiers.
+- Remove unreachable PostgreSQL coordination code and its dedicated tests;
+  retain local locking, fencing, durable recovery, data formats, and explicit
+  rejection of unsupported coordination settings and markers.
+- Run local GC in batches of up to 4,096 deletions, releasing locks and rechecking
+  current references between batches. Index orphan cleanup now honors cursors,
+  deletion budgets, and dry runs.
+- Apply the 4,096-file batch bound even when an overall deletion budget is set,
+  admit queued readers between exclusive maintenance batches, and share
+  directory durability barriers within each deletion batch.
+- Release task admission across local GC batches so compaction can relieve WAL
+  backpressure, while reacquiring the global execution limit for each batch.
+- Deduplicate repeated WAL entity changes before updating index postings, and
+  create new secondary shards without attempting to read an empty object key.
+  Both cases previously triggered unnecessary full index rebuilds.
+- Keep a fixed GC candidate listing across the last-page deletion checkpoint,
+  preventing continuous writes from extending a cleanup run indefinitely.
+- Release the tenant maintenance slot during post-rebuild cleanup while retaining
+  the global worker limit; live local GC workers no longer expire solely because
+  their persisted heartbeat is delayed.
+- Classify tenant-usage sampling deadlines during soak shutdown consistently
+  with other sampling operations; retain failures outside shutdown grace.
+- Stop maintenance loops cleanly when the soak run ends; request deadlines and
+  actual maintenance failures remain errors.
+- Include the source required by the packaged Dockerfile, and verify a container
+  built from the extracted release archive before publication.
+- Flush streaming query/scan output in 32-row batches after immediate metadata,
+  fixing a counter reset that flushed every row; report materialized stream
+  encoding failures in query telemetry.
+- Update bundled Go/Python SDK versions to `1.3.4+local.9`.
+
+A focused 10K-entity deep-index benchmark measured 1.65 s/op before and 1.49 s/op
+after, with 5.08% fewer allocations. This small warm sample is not an overall
+throughput or cold-read guarantee. See
+`docs/performance-local-disk-code-simplification.md` for evidence and limits.
+
+## [1.3.4-local.1] - 2026-09-18
+
+Independent local disk prerelease from `codex/local-disk-v2`; the default `main`
+branch and stable Latest release are unchanged.
+
+- Run one process with concurrent tenant workloads and an exclusive data-directory
+  lock shared by the service and offline tools. Remote online-storage backends,
+  PostgreSQL coordination, separate reader/writer modes and owner routing are
+  retired; incompatible settings and coordinated data fail explicitly.
+- Preserve local Parquet/WAL formats and API contracts. File publication batches
+  directory syncs after durable file writes, with publication barriers before
+  catalog replacement. Bounded metadata caches track process-local generations.
+- Read Parquet directly through closable random-access files. Publication updates
+  reader caches; active read views protect files during GC, purge and restore.
+- Optionally back up committed tenant snapshots to S3-compatible object storage.
+  Discover published backups after local data loss, verify SHA-256 before restore,
+  and retry interrupted tasks using their original captured versions.
+- Deploy with GraphDB and one persistent local directory. Local release gates
+  cover compatibility, SDKs, HTTP recovery, restart and background maintenance;
+  focused before/after reports record measured gains and unresolved regressions
+  separately, without a general performance guarantee.
+- Optimize bounded Parquet decoding, projected/paginated reads, incremental
+  indexes, no-op compaction and deep index validation. Preserve recovery,
+  cancellation, read-view isolation and nested result ownership invariants.
+- Avoid repeated decoding and self-comparison hashes when GC validates listed
+  index orphans. Retain catalog hash checks, current references and tenant/version
+  protection; this fixes a maintenance bottleneck found by the release soak.
+- Publish Linux amd64/arm64 and macOS arm64 binaries with checksums, build
+  metadata, validation evidence and SDKs (`1.3.4+local.1`).
 
 ## [1.3.4] - 2026-09-15
 

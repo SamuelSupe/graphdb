@@ -9,10 +9,19 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 )
 
+func (s *TenantStore) clearWriterTenantObjectCache(tenantID string) {
+	if cache := FindWriterObjectCache(s.Objects); cache != nil {
+		cache.ClearPrefix(s.tenantObjectPrefix(tenantID))
+	}
+}
+
 const minimumWriteCacheBytes = int64(4 * 1024)
 const writeCacheLogicalBytesMultiplier = int64(8)
 
 func (s *TenantStore) loadForWriteLocked(ctx context.Context, tenantID string) (loaded loadedGraph, err error) {
+	// Publication must be able to load its base graph while cold query scans
+	// occupy bulk decode capacity. It still shares the process-wide total.
+	ctx = context.WithValue(ctx, parquetControlDecodeKey{}, true)
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.load_for_write", tenantTraceAttr(tenantID))
 	cacheStatus := "miss"
 	defer func() {
@@ -38,76 +47,7 @@ func (s *TenantStore) loadForWriteLocked(ctx context.Context, tenantID string) (
 		}
 		endStorageSpan(span, err)
 	}()
-	if s.coordinated() {
-		cached, cacheFound := s.getWriteCache(tenantID)
-		publishState, hasPublishState := coordinatorIngestPublishStateFromContext(ctx, tenantID)
-		var manifest Manifest
-		var meta ObjectMeta
-		var manifestErr error
-		if cacheFound {
-			head := publishState.head
-			exists := publishState.headExists
-			if !hasPublishState {
-				var headErr error
-				head, exists, headErr = s.Coordinator.Head(ctx, tenantID)
-				if headErr != nil {
-					return loadedGraph{}, headErr
-				}
-			}
-			if exists && writeCacheMatchesCoordinatorHead(cached, head) {
-				cacheStatus = "hit"
-				span.SetAttributes(
-					attribute.Bool("graphdb.write_cache.found", true),
-					attribute.Bool("graphdb.write_cache.hit", true),
-					attribute.Int64("graphdb.write_cache.version", cached.Manifest.Version),
-					attribute.Int64("graphdb.write_cache.current_manifest_version", head.GraphVersion),
-				)
-				return cached, nil
-			}
-			if exists {
-				manifest, meta, manifestErr = s.getCoordinatedManifestAtHead(
-					ctx, tenantID, head,
-				)
-			} else {
-				manifest, meta, manifestErr = s.getManifest(ctx, tenantID)
-			}
-		} else if hasPublishState && publishState.headExists {
-			manifest, meta, manifestErr = s.getCoordinatedManifestAtHead(
-				ctx, tenantID, publishState.head,
-			)
-		} else {
-			manifest, meta, manifestErr = s.getManifest(ctx, tenantID)
-		}
-		if manifestErr != nil {
-			return loadedGraph{}, manifestErr
-		}
-		if cacheFound {
-			caughtUp, applied, catchupErr := s.catchUpWriteCache(
-				ctx, tenantID, cached, manifest, meta,
-			)
-			if catchupErr != nil {
-				return loadedGraph{}, catchupErr
-			}
-			if applied {
-				cacheStatus = "catchup"
-				span.SetAttributes(
-					attribute.Bool("graphdb.write_cache.found", true),
-					attribute.Bool("graphdb.write_cache.hit", true),
-					attribute.Bool("graphdb.write_cache.incremental_catchup", true),
-					attribute.Int64("graphdb.write_cache.version", cached.Manifest.Version),
-					attribute.Int64("graphdb.write_cache.current_manifest_version", manifest.Version),
-				)
-				s.setWriteCache(tenantID, caughtUp)
-				return caughtUp, nil
-			}
-		}
-		span.SetAttributes(
-			attribute.Bool("graphdb.write_cache.found", cacheFound),
-			attribute.Bool("graphdb.write_cache.hit", false),
-			attribute.Int64("graphdb.write_cache.current_manifest_version", manifest.Version),
-		)
-		return s.loadManifestGraph(ctx, tenantID, manifest, meta)
-	}
+
 	if cached, ok := s.getWriteCache(tenantID); ok {
 		cacheStatus = "hit"
 		span.SetAttributes(
@@ -122,6 +62,15 @@ func (s *TenantStore) loadForWriteLocked(ctx context.Context, tenantID string) (
 		attribute.Bool("graphdb.write_cache.found", false),
 		attribute.Bool("graphdb.write_cache.hit", false),
 	)
+	if len(s.readerCaches()) > 0 {
+		manifest, meta, manifestErr := s.getManifest(ctx, tenantID)
+		if manifestErr != nil {
+			return loadedGraph{}, manifestErr
+		}
+		if cached, ok := s.readerGraphForWrite(tenantID, manifest, meta); ok {
+			return cached, nil
+		}
+	}
 	loaded, err = s.loadWithMeta(ctx, tenantID)
 	if err == nil {
 		span.SetAttributes(attribute.Int64("graphdb.write_cache.current_manifest_version", loaded.Manifest.Version))
@@ -130,8 +79,12 @@ func (s *TenantStore) loadForWriteLocked(ctx context.Context, tenantID string) (
 }
 
 func (s *TenantStore) loadForExpectedVersionLocked(ctx context.Context, tenantID string, expectedVersion int64, manifest Manifest, meta ObjectMeta) (loadedGraph, error) {
+	ctx = context.WithValue(ctx, parquetControlDecodeKey{}, true)
 	for attempt := 0; ; attempt++ {
 		if cached, ok := s.getWriteCache(tenantID); ok && cachedManifestMatches(cached, manifest, meta) {
+			return cached, nil
+		}
+		if cached, ok := s.readerGraphForWrite(tenantID, manifest, meta); ok {
 			return cached, nil
 		}
 		loaded, err := s.loadManifestGraph(ctx, tenantID, manifest, meta)
@@ -148,6 +101,32 @@ func (s *TenantStore) loadForExpectedVersionLocked(ctx context.Context, tenantID
 		}
 		manifest, meta = nextManifest, nextMeta
 	}
+}
+
+// Readers retain immutable graphs. Reuse only the exact authoritative read set;
+// later writes use storage copy-on-write and cannot modify the borrowed view.
+func (s *TenantStore) readerGraphForWrite(tenantID string, manifest Manifest, meta ObjectMeta) (loadedGraph, bool) {
+	for _, cache := range s.readerCaches() {
+		cache.mu.RLock()
+		entry, ok := cache.entries[tenantID]
+		cache.mu.RUnlock()
+		if !ok || entry.graph == nil || entry.graph.Version != manifest.Version {
+			continue
+		}
+		loaded := loadedGraph{Graph: entry.graph, Manifest: entry.manifest, Meta: entry.meta}
+		if cachedManifestMatches(loaded, manifest, meta) {
+			// A legacy manifest can carry an older hash format; the writer's
+			// loaded graph uses the current logical hash, just like a disk load.
+			dataHash, err := entry.graph.ContentHash()
+			if err != nil {
+				continue
+			}
+			loaded.DataHash = dataHash
+			loaded.CacheBytes = normalizedWriteCacheBytes(loaded)
+			return loaded, true
+		}
+	}
+	return loadedGraph{}, false
 }
 
 func cachedManifestMatches(cached loadedGraph, manifest Manifest, meta ObjectMeta) bool {
@@ -167,9 +146,22 @@ func (s *TenantStore) getWriteCache(tenantID string) (loadedGraph, bool) {
 	return cached, ok
 }
 
+// setWriteCache publishes an already-durable immutable graph to attached
+// readers, even when the writer cache has no capacity to retain it.
 func (s *TenantStore) setWriteCache(tenantID string, loaded loadedGraph) {
+	publish := true
+	defer func() {
+		if publish {
+			s.publishGraph(tenantID, loaded)
+		}
+	}()
 	s.lockMu.Lock()
 	defer s.lockMu.Unlock()
+	previous, exists := s.writeCache[tenantID]
+	if exists && previous.Manifest.Version > loaded.Manifest.Version {
+		publish = false
+		return
+	}
 	loaded.CacheBytes = normalizedWriteCacheBytes(loaded)
 	if s.MaxWriteCacheTenants <= 0 || s.MaxWriteCacheBytes <= 0 || loaded.CacheBytes > s.MaxWriteCacheBytes {
 		if s.MaxWriteCacheBytes > 0 && loaded.CacheBytes > s.MaxWriteCacheBytes {
@@ -178,17 +170,7 @@ func (s *TenantStore) setWriteCache(tenantID string, loaded loadedGraph) {
 		s.removeWriteCacheLocked(tenantID)
 		return
 	}
-	if previous, ok := s.writeCache[tenantID]; ok {
-		previousRevision := coordinatedMetaRevision(previous.Meta)
-		loadedRevision := coordinatedMetaRevision(loaded.Meta)
-		if s.coordinated() && previousRevision > 0 && loadedRevision > 0 {
-			if previousRevision > loadedRevision ||
-				(previousRevision == loadedRevision && previous.Manifest.Version > loaded.Manifest.Version) {
-				return
-			}
-		} else if previous.Manifest.Version > loaded.Manifest.Version {
-			return
-		}
+	if exists {
 		s.writeCacheBytes -= previous.CacheBytes
 	}
 	s.writeCache[tenantID] = loaded
@@ -199,14 +181,6 @@ func (s *TenantStore) setWriteCache(tenantID string, loaded loadedGraph) {
 		oldest := s.writeCacheOrder[0]
 		s.removeWriteCacheLocked(oldest)
 	}
-}
-
-func coordinatedMetaRevision(meta ObjectMeta) int64 {
-	revision, err := parseCoordinatedRevision(meta)
-	if err != nil {
-		return 0
-	}
-	return revision
 }
 
 func (s *TenantStore) deleteWriteCache(tenantID string) {
@@ -220,13 +194,6 @@ func (s *TenantStore) handleManifestPublishFailureCache(
 	loaded loadedGraph,
 	publishErr error,
 ) {
-	if s.coordinated() && errors.Is(publishErr, ErrConflict) {
-		// The candidate never became authoritative, but its loaded base still
-		// is. Keep that base so the retry can apply only the winning commits
-		// instead of reconstructing the whole graph from object storage.
-		s.setWriteCache(tenantID, loaded)
-		return
-	}
 	s.deleteWriteCache(tenantID)
 }
 
@@ -268,7 +235,7 @@ func normalizedWriteCacheBytes(loaded loadedGraph) int64 {
 	if loaded.Graph == nil {
 		return minimumWriteCacheBytes
 	}
-	_, logicalBytes, err := loaded.Graph.ContentMD5WithLogicalSize()
+	_, logicalBytes, err := loaded.Graph.ContentHashWithLogicalSize()
 	if err != nil {
 		return int64(^uint64(0) >> 1)
 	}
@@ -300,8 +267,8 @@ func writeCacheBytesForGraph(g *graph.Graph, logicalBytes int64) int64 {
 		count int
 		bytes int64
 	}{
-		{len(g.Entities), 1024},
-		{len(g.Edges), 768},
+		{g.Entities.Len(), 1024},
+		{g.Edges.Len(), 768},
 		{len(g.CITypes) + len(g.RelationTypes), 2048},
 	}
 	for _, part := range parts {

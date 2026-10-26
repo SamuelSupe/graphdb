@@ -1,111 +1,30 @@
-# Quick Start
+# GGraphDB 2.x: quickstart
+
+Applies to **GGraphDB 2.4.2**; see [release validation](../validation-v2.4.2.md) and [version boundaries](../naming-and-compatibility.md).
 
 [中文](quickstart.zh-CN.md)
 
-## Local File Storage
+GGraphDB 2.x defaults to standalone with one process and a persistent local directory. New installations
+and replacements of 1.x need a fresh directory; existing 2.0/2.1/2.2 directories can
+be reused after stopping the old process. See [version boundaries](../naming-and-compatibility.md).
 
-Start one local process:
+The same release supports optional [Raft](../raft-ha.zh-CN.md) and [tenant sharding](../sharding.zh-CN.md) with independent replica directories. For cluster administration and upgrades use the [Raft operations guide](../raft-operations.zh-CN.md). The examples below start standalone.
 
-```sh
-go run ./cmd/graphdb serve
-```
+- [Start, write, and query](../../README.md)
+- [Configuration, directory ownership, recovery, and validation](../local-disk.md)
+- [API user guide](README.md)
 
-The default API address is `http://127.0.0.1:8080`.
-
-Check health:
-
-```sh
-curl -sS http://127.0.0.1:8080/v1/health
-```
-
-## Docker Compose With MinIO
+Start the container:
 
 ```sh
-docker compose up --build
+docker compose up -d --build
 ```
 
-Override ports if needed:
+Stop the service before using offline tools on its directory. Use HTTP for live administration.
 
-```sh
-MINIO_API_PORT=29000 MINIO_CONSOLE_PORT=29001 GRAPHDB_PORT=28080 docker compose up --build
-```
+## Management console
 
-## Docker Compose With RustFS
-
-```sh
-docker compose -f docker-compose.rustfs.yml up --build
-```
-
-Default ports:
-
-- Writer: `http://127.0.0.1:38080`
-- Reader: `http://127.0.0.1:38081`
-- RustFS S3 API: `http://127.0.0.1:39000`
-
-## Create A Tenant
-
-```sh
-curl -sS -X POST http://127.0.0.1:8080/v1/tenants \
-  -H 'Content-Type: application/json' \
-  -d '{"tenant_id":"demo","name":"Demo"}'
-```
-
-CLI equivalent:
-
-```sh
-go run ./cmd/graphdb create-tenant demo
-```
-
-## Write Data
-
-```sh
-curl -sS -X POST http://127.0.0.1:8080/v1/commits \
-  -H 'X-Tenant-ID: demo' \
-  -H 'Content-Type: application/json' \
-  -d @examples/commit.json
-```
-
-CLI equivalent:
-
-```sh
-go run ./cmd/graphdb commit demo examples/commit.json
-```
-
-The response contains `version`, `readable_version`, `skipped`,
-`canonical_edges`, and optional `suppressed` conflicts.
-
-## Query Data
-
-JSON DSL:
-
-```sh
-curl -sS -X POST http://127.0.0.1:8080/v1/query \
-  -H 'X-Tenant-ID: demo' \
-  -H 'Content-Type: application/json' \
-  -d @examples/query-match.json
-```
-
-GraphQL:
-
-```sh
-curl -sS -X POST http://127.0.0.1:8080/v1/query/graphql \
-  -H 'X-Tenant-ID: demo' \
-  -H 'Content-Type: application/json' \
-  -d '{"query":"query Find($request: QueryRequest!) { graph(request: $request) { version results } }","variables":{"request":{"op":"match","kind":"person","limit":10}}}'
-```
-
-## Read After Write
-
-Use the committed version as `min_version` when a reader must catch up:
-
-```sh
-curl -sS 'http://127.0.0.1:8080/v1/entities/person:alice?min_version=1' \
-  -H 'X-Tenant-ID: demo'
-```
-
-If stale reads are acceptable:
-
-```sh
-curl -sS 'http://127.0.0.1:8080/v1/entities/person:alice?allow_stale=true' \
-  -H 'X-Tenant-ID: demo'
-```
+Open `/ui/` on the combined or management listener after starting the service.
+The console switches between English and Simplified Chinese and includes tenant
+search/paging, data browsing, queries, schemas and operations. With split listeners,
+use the management port; see [console connections and authorization](../management-ui.md#connections-and-authorization).

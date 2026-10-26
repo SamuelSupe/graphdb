@@ -10,37 +10,39 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
 
-func TestWriterLeaseBlocksOtherOwnersUntilExpiry(t *testing.T) {
+func TestLocalWriterReopenAdvancesFence(t *testing.T) {
 	ctx := context.Background()
-	objects := NewMemoryStore()
-	first := NewTenantStore(objects, "test")
-	first.LeaseTTL = time.Hour
-	second := NewTenantStore(objects, "test")
-	if _, err := first.Commit(ctx, "tenant-a", graph.Mutations{
-		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
-	}, CommitOptions{}); err != nil {
-		t.Fatalf("first commit: %v", err)
+	root := t.TempDir()
+	files, err := OpenFileStore(root)
+	if err != nil {
+		t.Fatal(err)
 	}
-	_, err := second.Commit(ctx, "tenant-a", graph.Mutations{
-		UpsertEntities: []graph.Entity{{ID: "host:b", Kind: "host"}},
-	}, CommitOptions{})
-	if !errors.Is(err, ErrLeaseHeld) {
-		t.Fatalf("second commit error = %v, want ErrLeaseHeld", err)
+	store := NewTenantStore(files, "test")
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "a", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
 	}
-
-	expiring := NewTenantStore(NewMemoryStore(), "test")
-	expiring.LeaseTTL = time.Millisecond
-	if _, err := expiring.Commit(ctx, "tenant-b", graph.Mutations{
-		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
-	}, CommitOptions{}); err != nil {
-		t.Fatalf("expiring commit: %v", err)
+	lease, err := store.GetWriterLease(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
 	}
-	time.Sleep(2 * time.Millisecond)
-	takeover := NewTenantStore(expiring.Objects, "test")
-	if _, err := takeover.Commit(ctx, "tenant-b", graph.Mutations{
-		UpsertEntities: []graph.Entity{{ID: "host:b", Kind: "host"}},
-	}, CommitOptions{}); err != nil {
-		t.Fatalf("takeover commit after lease expiry: %v", err)
+	if _, err := OpenFileStore(root); !errors.Is(err, ErrDataDirectoryLocked) {
+		t.Fatalf("directory lock: %v", err)
+	}
+	if err := files.Close(); err != nil {
+		t.Fatal(err)
+	}
+	files, err = OpenFileStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	store = NewTenantStore(files, "test")
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "b", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	next, err := store.GetWriterLease(ctx, "tenant-a")
+	if err != nil || next.FenceEpoch <= lease.FenceEpoch || next.FenceToken == lease.FenceToken {
+		t.Fatalf("reopen fence: %+v %v", next, err)
 	}
 }
 
@@ -78,7 +80,6 @@ func TestWriterLeaseAcceptsEmptyTenantObject(t *testing.T) {
 	ctx := context.Background()
 	objects := NewMemoryStore()
 	store := NewTenantStore(objects, "test")
-	store.LeaseTTL = time.Hour
 	key := store.writerLeaseKey("tenant-a")
 	now := time.Now().UTC()
 	if err := putWriterLeaseFixture(ctx, store, key, WriterLease{
@@ -97,8 +98,8 @@ func TestWriterLeaseAcceptsEmptyTenantObject(t *testing.T) {
 	}
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
-	}, CommitOptions{}); !errors.Is(err, ErrLeaseHeld) {
-		t.Fatalf("commit err = %v, want ErrLeaseHeld", err)
+	}, CommitOptions{}); err != nil {
+		t.Fatalf("commit err = %v, want successful local takeover", err)
 	}
 }
 
@@ -150,7 +151,6 @@ func TestCommitRetryReacquiresWriterLeaseAfterManifestConflict(t *testing.T) {
 	base := NewMemoryStore()
 	objects := &takeoverOnManifestPutStore{ObjectStore: base, base: base, tenantID: "tenant-a"}
 	store := NewTenantStore(objects, "test")
-	store.LeaseTTL = time.Hour
 	store.MaxRetries = 2
 
 	_, err := store.Commit(ctx, "tenant-a", graph.Mutations{
@@ -171,10 +171,10 @@ func TestCommitRetryReacquiresWriterLeaseAfterManifestConflict(t *testing.T) {
 	if manifest.Version != 1 {
 		t.Fatalf("manifest version = %d, want takeover version 1", manifest.Version)
 	}
-	if _, ok := g.Entities["host:takeover"]; !ok {
+	if _, ok := g.Entities.Get("host:takeover"); !ok {
 		t.Fatal("takeover entity missing")
 	}
-	if _, ok := g.Entities["host:first"]; ok {
+	if _, ok := g.Entities.Get("host:first"); ok {
 		t.Fatal("expired writer entity became visible after retry")
 	}
 }
@@ -224,7 +224,7 @@ func TestDeadLetterReplayResolvesFailedIngest(t *testing.T) {
 		t.Fatalf("load: %v", err)
 	}
 	edgeID := graph.CanonicalEdgeIDParts("connects_to", "host:a", "host:b")
-	edge, ok := g.Edges[edgeID]
+	edge, ok := g.Edges.Get(edgeID)
 	if !ok {
 		t.Fatal("replayed edge missing")
 	}
@@ -476,7 +476,7 @@ func TestDeadLetterKeepsAppliedItemsForAtomicCommitFailure(t *testing.T) {
 	if _, ok := g.GetEntity("host:a"); !ok {
 		t.Fatal("replayed entity missing")
 	}
-	if _, ok := g.Edges[graph.CanonicalEdgeIDParts("connects_to", "host:a", "host:b")]; !ok {
+	if _, ok := g.Edges.Get(graph.CanonicalEdgeIDParts("connects_to", "host:a", "host:b")); !ok {
 		t.Fatal("replayed edge missing")
 	}
 }
@@ -544,7 +544,7 @@ func TestDeadLettersAreScopedByCollector(t *testing.T) {
 		graph.CanonicalEdgeIDParts("connects_to", "host:a", "host:b"),
 		graph.CanonicalEdgeIDParts("connects_to", "host:c", "host:d"),
 	} {
-		if _, ok := g.Edges[edgeID]; !ok {
+		if _, ok := g.Edges.Get(edgeID); !ok {
 			t.Fatalf("replayed edge %s missing", edgeID)
 		}
 	}
@@ -730,12 +730,17 @@ func TestRecoverTenantAndCleanupStaleCommits(t *testing.T) {
 	if report.Recovered != 1 || report.EndVersion != 2 {
 		t.Fatalf("recovery report = %#v", report)
 	}
-	g, _, err := store.Load(ctx, "tenant-a")
+	store.deleteWriteCache("tenant-a")
+	g, manifest, err := store.Load(ctx, "tenant-a")
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
 	if _, ok := g.GetEntity("host:b"); !ok {
 		t.Fatal("recovered entity missing")
+	}
+	digest, err := g.ContentHash()
+	if err != nil || manifest.DataHash != digest {
+		t.Fatalf("recovered head does not bind its content: manifest=%q graph=%q error=%v", manifest.DataHash, digest, err)
 	}
 	stale := orphan
 	stale.ID = "stale-v2"
@@ -752,6 +757,31 @@ func TestRecoverTenantAndCleanupStaleCommits(t *testing.T) {
 	}
 	if _, err := store.Objects.Get(ctx, staleKey); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("stale commit still exists: %v", err)
+	}
+}
+
+func TestRecoverInitialUnpublishedCommit(t *testing.T) {
+	ctx := context.Background()
+	store := NewTenantStore(NewMemoryStore(), "test")
+	defer store.StopBackground()
+	commit := graph.Commit{
+		ID: "first-unpublished", TenantID: "tenant-a", Version: 1, CreatedAt: time.Now().UTC(),
+		Mutations: graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:first", Kind: "host"}}},
+	}
+	if err := store.putCommitObjectIfAbsent(ctx, store.commitKey("tenant-a", 1, commit.ID), commit); err != nil {
+		t.Fatal(err)
+	}
+	report, err := store.RecoverTenant(ctx, "tenant-a")
+	if err != nil || report.Recovered != 1 || report.EndVersion != 1 {
+		t.Fatalf("recover first unpublished commit: report=%+v error=%v", report, err)
+	}
+	store.deleteWriteCache("tenant-a")
+	g, manifest, err := store.Load(ctx, "tenant-a")
+	if err != nil || manifest.Version != 1 {
+		t.Fatalf("cold load after initial recovery: version=%d error=%v", manifest.Version, err)
+	}
+	if _, ok := g.GetEntity("host:first"); !ok {
+		t.Fatal("initial recovery lost the unpublished entity")
 	}
 }
 
@@ -1138,7 +1168,6 @@ func (s *takeoverOnManifestPutStore) PutConditional(ctx context.Context, key str
 			return ObjectMeta{}, err
 		}
 		takeover := NewTenantStore(s.base, "test")
-		takeover.LeaseTTL = time.Hour
 		if _, err := takeover.Commit(ctx, s.tenantID, graph.Mutations{
 			UpsertEntities: []graph.Entity{{ID: "host:takeover", Kind: "host"}},
 		}, CommitOptions{}); err != nil {
@@ -1244,4 +1273,102 @@ func (s *deleteListedCommitStore) List(ctx context.Context, prefix string) ([]Ob
 		break
 	}
 	return items, nil
+}
+
+func TestDeadLetterReplayTransientFailureStaysPending(t *testing.T) {
+	ctx := context.Background()
+	base := NewMemoryStore()
+	store := NewTenantStore(base, "test")
+	req := IngestRequest{Source: "agent", CollectorID: "collector", BatchID: "retry", Items: []IngestItem{{ExternalID: "a", Entity: &graph.Entity{ID: "host:a", Kind: "host"}}}}
+	if err := store.saveDeadLetter(ctx, "tenant-a", req, IngestResult{}); err != nil {
+		t.Fatal(err)
+	}
+	store.Backpressure = NewWritePressure(BackpressureConfig{ObjectLatencyThreshold: time.Millisecond})
+	store.Backpressure.RecordObjectLatency(time.Second)
+	_, err := store.ReplayDeadLetters(ctx, "tenant-a", "agent", 1)
+	if !errors.Is(err, ErrBackpressure) {
+		t.Fatalf("expected transient pressure: %v", err)
+	}
+	store.Backpressure = nil
+	letters, err := store.ListDeadLetters(ctx, "tenant-a", "agent")
+	if err != nil || len(letters) != 1 || letters[0].Status != "pending" {
+		t.Fatalf("failed replay lost retry eligibility: %+v %v", letters, err)
+	}
+	report, err := store.ReplayDeadLetters(ctx, "tenant-a", "agent", 1)
+	if err != nil || report.Resolved != 1 {
+		t.Fatalf("retry: %+v %v", report, err)
+	}
+}
+
+type failResolvedDeadLetterStore struct{ ObjectStore }
+
+func (s failResolvedDeadLetterStore) PutConditional(ctx context.Context, key string, data []byte, condition PutCondition) (ObjectMeta, error) {
+	if strings.Contains(key, "/deadletters/") {
+		if record, err := decodeParquetDeadLetter(ctx, data); err == nil && record.Status == "resolved" {
+			return ObjectMeta{}, errors.New("lost replay finalization")
+		}
+	}
+	return s.ObjectStore.PutConditional(ctx, key, data, condition)
+}
+func TestDeadLetterExpiredClaimReusesDurableAttempt(t *testing.T) {
+	ctx := context.Background()
+	base := NewMemoryStore()
+	store := NewTenantStore(base, "test")
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}, {ID: "host:b", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	request := IngestRequest{Source: "agent", CollectorID: "collector", BatchID: "expired", Items: []IngestItem{{ExternalID: "edge", Entity: &graph.Entity{ID: "host:replay", Kind: "host", Fields: graph.Fields{"state": "original"}}}}}
+	if err := store.saveDeadLetter(ctx, "tenant-a", request, IngestResult{}); err != nil {
+		t.Fatal(err)
+	}
+	store.Objects = failResolvedDeadLetterStore{base}
+	if _, err := store.ReplayDeadLetters(ctx, "tenant-a", "agent", 1); err == nil {
+		t.Fatal("expected finalization failure")
+	}
+	store.Objects = base
+	newer := request
+	newer.BatchID = "newer"
+	newer.Items = []IngestItem{{ExternalID: "edge", Entity: &graph.Entity{ID: "host:replay", Kind: "host", Fields: graph.Fields{"state": "newer"}}}}
+	if result, err := store.Ingest(ctx, "tenant-a", newer); err != nil || result.Failed > 0 {
+		t.Fatalf("intervening write: %+v %v", result, err)
+	}
+
+	letters, err := store.ListDeadLetters(ctx, "tenant-a", "agent")
+	if err != nil || len(letters) != 1 {
+		t.Fatalf("letters: %+v %v", letters, err)
+	}
+	letter := letters[0]
+	letter.UpdatedAt = time.Now().UTC().Add(-deadLetterReplayLease - time.Minute)
+	if _, err := store.putDeadLetterWithMeta(ctx, "tenant-a", letter.objectKey, letter, letter.objectMeta); err != nil {
+		t.Fatal(err)
+	}
+	report, err := store.ReplayDeadLetters(ctx, "tenant-a", "agent", 1)
+	if err != nil || report.Resolved != 1 {
+		t.Fatalf("retry: %+v %v", report, err)
+	}
+	_, manifest, err := store.Load(ctx, "tenant-a")
+	if err != nil || manifest.Version != 3 {
+		t.Fatalf("expired replay applied twice: %+v %v", manifest, err)
+	}
+}
+
+// A HA follower may have no local worker for legitimately queued work.
+func TestGCDoesNotExpireQueuedReplicatedTask(t *testing.T) {
+	ctx := context.Background()
+	store := NewTenantStore(NewMemoryStore(), "root")
+	store.ReplicationMode = true
+	if _, err := store.InitTenant(ctx, "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	task := Task{ID: "queued-old", TenantID: "tenant-a", Type: TaskTypeCompact, Status: TaskStatusQueued, OwnerID: "old-leader", StartedAt: old, UpdatedAt: old}
+	if err := store.saveTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RunGC(ctx, "tenant-a", GCOptions{TaskMaxAge: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetTask(ctx, "tenant-a", task.ID); err != nil {
+		t.Fatalf("queued replicated task expired: %v", err)
+	}
 }

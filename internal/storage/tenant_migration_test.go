@@ -14,6 +14,8 @@ import (
 func TestCopyTenantObjectsDryRunAndCopy(t *testing.T) {
 	ctx := context.Background()
 	source := NewTenantStore(NewMemoryStore(), "source")
+	source.WriteIndexRangePages = true
+	source.WriteIndexAdjacencyPages = true
 	target := NewTenantStore(NewMemoryStore(), "target")
 	if _, err := source.CreateTenant(ctx, "tenant-a", TenantCreateOptions{Name: "Tenant A"}); err != nil {
 		t.Fatalf("create tenant: %v", err)
@@ -71,6 +73,9 @@ func TestCopyTenantObjectsDryRunAndCopy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get migrated index catalog: %v", err)
 	}
+	if indexCatalog.EdgeShards[0].AdjacencyRoot == nil {
+		t.Fatal("migration lost adjacency root")
+	}
 	reverseCatalog, err := target.GetReverseIndexCatalog(ctx, "tenant-a", indexCatalog.Version)
 	if err != nil {
 		t.Fatalf("get migrated reverse catalog: %v", err)
@@ -87,6 +92,82 @@ func TestCopyTenantObjectsDryRunAndCopy(t *testing.T) {
 	}
 }
 
+func TestCopyTenantObjectsFailurePreservesLocalTarget(t *testing.T) {
+	for _, failure := range []string{"missing_commit", "wrong_digest", "read_error"} {
+		t.Run(failure, func(t *testing.T) {
+			ctx := context.Background()
+			sourceObjects := NewMemoryStore()
+			source := NewTenantStore(sourceObjects, "source")
+			result, err := source.Commit(ctx, "tenant-a", graph.Mutations{
+				UpsertEntities: []graph.Entity{{ID: "host:source", Kind: "host"}},
+			}, CommitOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := t.TempDir()
+			files, err := OpenFileStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := NewTenantStore(files, "target")
+			if _, err := target.Commit(ctx, "tenant-a", graph.Mutations{
+				UpsertEntities: []graph.Entity{{ID: "host:target", Kind: "host"}},
+			}, CommitOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			before, err := files.Get(ctx, target.manifestKey("tenant-a"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch failure {
+			case "missing_commit":
+				if err := sourceObjects.Delete(ctx, result.CommitKeys[0]); err != nil {
+					t.Fatal(err)
+				}
+			case "wrong_digest":
+				manifest := result
+				manifest.DataHash = "sha256-shards-v2:" + strings.Repeat("0", 64)
+				if err := putManifestFixture(ctx, source, "tenant-a", manifest); err != nil {
+					t.Fatal(err)
+				}
+			case "read_error":
+				source = NewTenantStore(&tenantMigrationReadFailureStore{ObjectStore: sourceObjects, key: result.CommitKeys[0]}, "source")
+			}
+			_, copyErr := CopyTenantObjects(ctx, source, "tenant-a", target, "tenant-a", TenantMigrationOptions{Overwrite: true})
+			after, headErr := files.Get(ctx, target.manifestKey("tenant-a"))
+			if err := files.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := OpenFileStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			cold := NewTenantStore(reopened, "target")
+			g, _, loadErr := cold.Load(ctx, "tenant-a")
+			preserved := false
+			if loadErr == nil {
+				_, preserved = g.GetEntity("host:target")
+			}
+			if copyErr == nil || headErr != nil || string(before) != string(after) || !preserved {
+				t.Fatalf("failed copy must reject input and preserve published target: copy=%v head=%v cold_load=%v preserved=%v head_equal=%v", copyErr, headErr, loadErr, preserved, string(before) == string(after))
+			}
+		})
+	}
+}
+
+type tenantMigrationReadFailureStore struct {
+	ObjectStore
+	key string
+}
+
+func (s *tenantMigrationReadFailureStore) Get(ctx context.Context, key string) ([]byte, error) {
+	if key == s.key {
+		return nil, errors.New("injected source read failure")
+	}
+	return s.ObjectStore.Get(ctx, key)
+}
+
 func TestCopyTenantObjectsRejectsTenantRename(t *testing.T) {
 	ctx := context.Background()
 	source := NewTenantStore(NewMemoryStore(), "source")
@@ -96,37 +177,6 @@ func TestCopyTenantObjectsRejectsTenantRename(t *testing.T) {
 	}
 	if _, err := CopyTenantObjects(ctx, source, "tenant-a", target, "tenant-b", TenantMigrationOptions{}); err == nil || !strings.Contains(err.Error(), "backup/restore") {
 		t.Fatalf("rename migration err = %v", err)
-	}
-}
-
-func TestCopyTenantObjectsRequiresTargetWriterFence(t *testing.T) {
-	ctx := context.Background()
-	source := NewTenantStore(NewMemoryStore(), "source")
-	if _, err := source.Commit(ctx, "tenant-a", graph.Mutations{
-		UpsertEntities: []graph.Entity{{ID: "host:source", Kind: "host"}},
-	}, CommitOptions{}); err != nil {
-		t.Fatalf("commit source: %v", err)
-	}
-	targetObjects := NewMemoryStore()
-	owner := NewTenantStore(targetObjects, "target")
-	owner.LeaseTTL = time.Hour
-	if _, err := owner.Commit(ctx, "tenant-a", graph.Mutations{
-		UpsertEntities: []graph.Entity{{ID: "host:target", Kind: "host"}},
-	}, CommitOptions{}); err != nil {
-		t.Fatalf("commit target: %v", err)
-	}
-
-	migrator := NewTenantStore(targetObjects, "target")
-	_, err := CopyTenantObjects(ctx, source, "tenant-a", migrator, "tenant-a", TenantMigrationOptions{Overwrite: true})
-	if !errors.Is(err, ErrLeaseHeld) {
-		t.Fatalf("migration err = %v, want ErrLeaseHeld", err)
-	}
-	g, _, err := owner.Load(ctx, "tenant-a")
-	if err != nil {
-		t.Fatalf("load target: %v", err)
-	}
-	if _, ok := g.GetEntity("host:target"); !ok {
-		t.Fatal("fenced migration changed active target")
 	}
 }
 
@@ -310,7 +360,6 @@ func TestCopyTenantObjectsRechecksTargetAfterWriterFence(t *testing.T) {
 		prefix:      "target/tenants/tenant-a/",
 	}
 	owner := NewTenantStore(targetObjects, "target")
-	owner.LeaseTTL = 5 * time.Millisecond
 	if _, err := owner.Commit(ctx, "tenant-a", graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "host:target", Kind: "host"}},
 	}, CommitOptions{}); err != nil {

@@ -3,8 +3,10 @@ package query
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -19,7 +21,10 @@ func requestFilters(request Request) []Filter {
 	return filters
 }
 
-func requestEntityMatches(request Request, entity graph.Entity) bool {
+func requestEntityMatches(request *Request, entity *graph.Entity) bool {
+	if request.Kind != "" && entity.Kind != request.Kind {
+		return false
+	}
 	if !entityMatches(entity, request.Where) {
 		return false
 	}
@@ -50,7 +55,7 @@ func indexedField(field string) (string, bool) {
 	return field, true
 }
 
-func entityMatches(entity graph.Entity, filters []Filter) bool {
+func entityMatches(entity *graph.Entity, filters []Filter) bool {
 	for _, filter := range filters {
 		actual, exists := entityFilterValue(entity, filter.Field)
 		if !filterMatches(actual, exists, filter) {
@@ -60,7 +65,7 @@ func entityMatches(entity graph.Entity, filters []Filter) bool {
 	return true
 }
 
-func entityExprMatches(entity graph.Entity, expr *FilterExpr) bool {
+func entityExprMatches(entity *graph.Entity, expr *FilterExpr) bool {
 	if expr == nil {
 		return true
 	}
@@ -145,6 +150,13 @@ func filterMatches(actual any, exists bool, filter Filter) bool {
 	if !exists {
 		return false
 	}
+	if timestamp, ok := actual.(time.Time); ok {
+		switch op {
+		case "eq", "neq", "in", "gt", "gte", "lt", "lte":
+			return timestampFilterMatches(timestamp, filter.Value, op)
+		}
+		actual = timestamp.UTC().Format(timeSortLayout)
+	}
 	switch op {
 	case "eq":
 		return valuesEqual(actual, filter.Value)
@@ -178,6 +190,59 @@ func filterMatches(actual any, exists bool, filter Filter) bool {
 	}
 }
 
+func timestampFilterMatches(actual time.Time, expected any, op string) bool {
+	if op == "in" {
+		for _, value := range anySlice(expected) {
+			if timestampFilterMatches(actual, value, "eq") {
+				return true
+			}
+		}
+		return false
+	}
+	right, err := parseTimestampFilterValue(expected)
+	if err != nil {
+		return false
+	}
+	comparison := actual.Compare(right)
+	switch op {
+	case "eq":
+		return comparison == 0
+	case "neq":
+		return comparison != 0
+	case "gt":
+		return comparison > 0
+	case "gte":
+		return comparison >= 0
+	case "lt":
+		return comparison < 0
+	case "lte":
+		return comparison <= 0
+	}
+	return false
+}
+
+// Date literals represent UTC midnight; numeric literals are Unix milliseconds.
+func parseTimestampFilterValue(value any) (time.Time, error) {
+	if timestamp, ok := value.(time.Time); ok {
+		return timestamp, nil
+	}
+	if number, ok := asFloat(value); ok {
+		if math.IsNaN(number) || math.IsInf(number, 0) || number < -62135596800000 || number >= 253402300800000 || math.Trunc(number) != number {
+			return time.Time{}, fmt.Errorf("invalid Unix millisecond timestamp")
+		}
+		return time.UnixMilli(int64(number)).UTC(), nil
+	}
+	if text, ok := value.(string); ok {
+		if timestamp, err := time.Parse(time.RFC3339Nano, text); err == nil {
+			return timestamp, nil
+		}
+		if timestamp, err := time.Parse("2006-01-02", text); err == nil {
+			return timestamp, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("timestamp must be RFC3339, YYYY-MM-DD, or integer Unix milliseconds")
+}
+
 func edgeFilterValue(edge graph.Edge, field string) (any, bool) {
 	switch field {
 	case "", "id":
@@ -197,9 +262,9 @@ func edgeFilterValue(edge graph.Edge, field string) (any, bool) {
 	case "source_priority":
 		return edge.SourceRank, true
 	case "created_at":
-		return edge.CreatedAt.Format(timeSortLayout), true
+		return edge.CreatedAt, true
 	case "updated_at":
-		return edge.UpdatedAt.Format(timeSortLayout), true
+		return edge.UpdatedAt, true
 	}
 	if strings.HasPrefix(field, "fields.") {
 		name := strings.TrimPrefix(field, "fields.")
@@ -213,7 +278,7 @@ func edgeFilterValue(edge graph.Edge, field string) (any, bool) {
 	return value, ok
 }
 
-func entityFilterValue(entity graph.Entity, field string) (any, bool) {
+func entityFilterValue(entity *graph.Entity, field string) (any, bool) {
 	if field == "labels" {
 		if value, ok := entity.Fields[graph.ReservedLabelsField]; ok {
 			return value, true
@@ -233,9 +298,9 @@ func entityFilterValue(entity graph.Entity, field string) (any, bool) {
 	case "source_priority":
 		return entity.SourceRank, true
 	case "created_at":
-		return entity.CreatedAt.Format(timeSortLayout), true
+		return entity.CreatedAt, true
 	case "updated_at":
-		return entity.UpdatedAt.Format(timeSortLayout), true
+		return entity.UpdatedAt, true
 	}
 	if strings.HasPrefix(field, "identity.") {
 		name := strings.TrimPrefix(field, "identity.")
@@ -257,7 +322,7 @@ func entityFilterValue(entity graph.Entity, field string) (any, bool) {
 	return value, ok
 }
 
-func entityValue(entity graph.Entity, field string) any {
+func entityValue(entity *graph.Entity, field string) any {
 	if field == "labels" {
 		if value, ok := entity.Fields[graph.ReservedLabelsField]; ok {
 			return value
@@ -277,9 +342,9 @@ func entityValue(entity graph.Entity, field string) any {
 	case "source_priority":
 		return entity.SourceRank
 	case "created_at":
-		return entity.CreatedAt.Format(timeSortLayout)
+		return entity.CreatedAt.UTC().Format(timeSortLayout)
 	case "updated_at":
-		return entity.UpdatedAt.Format(timeSortLayout)
+		return entity.UpdatedAt.UTC().Format(timeSortLayout)
 	}
 	if strings.HasPrefix(field, "identity.") {
 		name := strings.TrimPrefix(field, "identity.")
@@ -321,6 +386,13 @@ func compareFilter(actual any, expected any, op string) bool {
 }
 
 func valuesEqual(left any, right any) bool {
+	if timestamp, ok := left.(time.Time); ok {
+		return timestampFilterMatches(timestamp, right, "eq")
+	}
+	if text, ok := left.(string); ok {
+		other, ok := right.(string)
+		return ok && text == other
+	}
 	leftNumber, leftOK := asFloat(left)
 	rightNumber, rightOK := asFloat(right)
 	if leftOK && rightOK {

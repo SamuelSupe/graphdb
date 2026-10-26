@@ -90,7 +90,9 @@ func TestTenantCreateTraceIncludesTenantAndStoragePhases(t *testing.T) {
 func TestTenantCreateInvalidJSONStillReturnsBadRequest(t *testing.T) {
 	handler := (&Server{Store: storage.NewTenantStore(storage.NewMemoryStore(), "test"), Mode: "all"}).Handler()
 	rr := httptest.NewRecorder()
-	handler.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/v1/tenants", strings.NewReader("{")))
+	req := httptest.NewRequest(http.MethodPost, "/v1/tenants", strings.NewReader("{"))
+	req.Header.Set("Content-Type", "application/json")
+	handler.ServeHTTP(rr, req)
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("invalid JSON = %d", rr.Code)
 	}

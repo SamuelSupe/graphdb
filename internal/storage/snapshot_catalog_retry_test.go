@@ -91,8 +91,8 @@ func TestShardedSnapshotRetryAcceptsLegacyCatalogOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load compacted legacy snapshot: %v", err)
 	}
-	if len(loaded.Entities) != 2 || len(loaded.Edges) != 12 {
-		t.Fatalf("unexpected reloaded graph: %d entities, %d edges", len(loaded.Entities), len(loaded.Edges))
+	if loaded.Entities.Len() != 2 || loaded.Edges.Len() != 12 {
+		t.Fatalf("unexpected reloaded graph: %d entities, %d edges", loaded.Entities.Len(), loaded.Edges.Len())
 	}
 }
 

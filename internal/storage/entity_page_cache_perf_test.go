@@ -91,8 +91,8 @@ func BenchmarkEntityPageCacheOversizedAdmission(b *testing.B) {
 func TestEntityPageCacheIndependentCapacity(t *testing.T) {
 	store := NewTenantStore(NewMemoryStore(), "test")
 	store.ConfigureIndexObjectCache(IndexObjectCacheConfig{MaxEntries: 16, MaxBytes: 1 << 20})
-	if store.entityPageCache.max != 16 || store.entityPageCache.maxBytes != 16<<20 {
-		t.Fatal("zero overrides changed legacy decoded cache sizing")
+	if store.entityPageCache.max != 16 || store.entityPageCache.maxBytes != 1<<19 {
+		t.Fatal("zero overrides must inherit entry and byte limits from the shared cache configuration")
 	}
 	store.ConfigureIndexObjectCache(IndexObjectCacheConfig{MaxEntries: 16, MaxBytes: 1 << 20, EntityPageCacheEntries: 8192, EntityPageCacheMaxBytes: 4 << 30})
 	if store.entityPageCache.max != 8192 || store.entityPageCache.maxBytes != 4<<30 || store.indexCache.max != 16 || store.indexCache.maxBytes != 1<<20 {

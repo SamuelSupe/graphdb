@@ -6,29 +6,39 @@ import (
 	"time"
 )
 
+type fieldValueIndex = ShardedMap[*ShardedMap[struct{}]]
+
 type Graph struct {
-	Version       int64
-	CITypes       map[string]CIType
-	Entities      map[string]Entity
+	Version  int64
+	CITypes  map[string]CIType
+	Entities *ShardedMap[Entity]
+
 	RelationTypes map[string]RelationType
-	Edges         map[string]Edge
+	Edges         *ShardedMap[Edge]
 
-	out               map[string]map[string]struct{}
-	in                map[string]map[string]struct{}
-	edgeAliasIndex    map[string]map[string]struct{}
-	edgeTypeIndex     map[string]map[string]struct{}
-	entityAliasIndex  map[string]map[string]struct{}
-	kindCounts        map[string]int
-	fieldIndex        map[string]map[string]map[string]map[string]struct{}
-	identityIndex     map[string]map[string]string
-	cow               *copyOnWriteState
-	entityOrder       map[string][]string
-	entityOrderMu     sync.Mutex
-	fieldIndexOrder   map[fieldIndexOrderKey][]string
-	fieldValueOrder   map[fieldValueOrderKey]fieldValueOrder
-	fieldIndexOrderMu sync.Mutex
+	out                *ShardedMap[map[string]struct{}]
+	in                 *ShardedMap[map[string]struct{}]
+	edgeAliasIndex     map[string]map[string]struct{}
+	edgeTypeIndex      map[string]map[string]struct{}
+	entityAliasIndex   map[string]map[string]struct{}
+	kindCounts         map[string]int
+	kindEntityIDs      *ShardedMap[*ShardedMap[struct{}]]
+	nonScalarFields    *ShardedMap[int]
+	fieldIndex         map[string]map[string]*fieldValueIndex
+	identityIndex      map[string]map[string]string
+	entityPartitions   *entityPartitions
+	entityPartitionsMu sync.Mutex
+	cow                *copyOnWriteState
+	entityOrder        map[string][]string
+	entityOrderMu      sync.Mutex
+	fieldIndexOrder    map[fieldIndexOrderKey][]string
+	fieldValueOrder    map[fieldValueOrderKey]fieldValueOrder
+	fieldIndexOrderMu  sync.Mutex
+	neighborOrder      map[string][]neighborRef
+	neighborOrderMu    sync.Mutex
+	neighborOrderBytes int64
 
-	contentFingerprint      [16]byte
+	contentFingerprint      [32]byte
 	contentFingerprintReady bool
 	contentFingerprintMu    sync.Mutex
 	logicalHashCache        *logicalHashCache
@@ -38,9 +48,9 @@ type Graph struct {
 func New() *Graph {
 	g := &Graph{
 		CITypes:       map[string]CIType{},
-		Entities:      map[string]Entity{},
+		Entities:      NewShardedMap[Entity](),
 		RelationTypes: map[string]RelationType{},
-		Edges:         map[string]Edge{},
+		Edges:         NewShardedMap[Edge](),
 	}
 	for _, relationType := range StandardRelationTypes() {
 		g.RelationTypes[relationType.Name] = relationType
@@ -54,14 +64,11 @@ func FromSnapshot(snapshot Snapshot) (*Graph, error) {
 	return g, err
 }
 
-// FromSnapshotDroppingMissingRelationTypeEdges is reserved for explicit
-// data-loss repair. It preserves all readable graph data while omitting edges
-// whose relation type is absent from the reconstructed schema.
 func FromSnapshotDroppingMissingRelationTypeEdges(snapshot Snapshot) (*Graph, []Edge, error) {
 	return fromSnapshot(snapshot, true)
 }
 
-func fromSnapshot(snapshot Snapshot, dropMissingRelationTypeEdges bool) (*Graph, []Edge, error) {
+func fromSnapshot(snapshot Snapshot, dropMissing bool) (*Graph, []Edge, error) {
 	g := New()
 	g.Version = snapshot.Version
 	for _, ciType := range snapshot.CITypes {
@@ -83,9 +90,8 @@ func fromSnapshot(snapshot Snapshot, dropMissingRelationTypeEdges bool) (*Graph,
 		if err != nil {
 			return nil, nil, err
 		}
-		g.Entities[normalized.ID] = normalized
+		g.Entities.Set(normalized.ID, normalized)
 	}
-	g.rebuildIndexes()
 	entityAliases := g.canonicalizeEntitySet(snapshot.Version, snapshotVersionTime(snapshot))
 	edges := make([]Edge, 0, len(snapshot.Edges))
 	for _, edge := range snapshot.Edges {
@@ -103,21 +109,20 @@ func fromSnapshot(snapshot Snapshot, dropMissingRelationTypeEdges bool) (*Graph,
 	}
 	g.Edges, _ = mergeEdgeList(edges, snapshot.Version, snapshotVersionTime(snapshot))
 	dropped := []Edge{}
-	if dropMissingRelationTypeEdges {
-		for edgeID, edge := range g.Edges {
-			if _, ok := g.RelationTypes[edge.Type]; ok {
-				continue
+	if dropMissing {
+		for id, edge := range g.Edges.All() {
+			if _, ok := g.RelationTypes[edge.Type]; !ok {
+				dropped = append(dropped, copyEdge(edge))
+				g.Edges.Delete(id)
 			}
-			dropped = append(dropped, copyEdge(edge))
-			delete(g.Edges, edgeID)
 		}
-		sort.Slice(dropped, func(i, j int) bool {
-			return dropped[i].ID < dropped[j].ID
-		})
+		sort.Slice(dropped, func(i, j int) bool { return dropped[i].ID < dropped[j].ID })
 	}
-	g.rebuildIndexes()
+	for id, edge := range g.Edges.All() {
+		g.addEdgeToIndexes(id, edge)
+	}
 	if err := g.validateAllEdges(); err != nil {
-		return nil, dropped, err
+		return nil, nil, err
 	}
 	return g, dropped, nil
 }
@@ -128,15 +133,17 @@ func (g *Graph) Clone() *Graph {
 	clone := &Graph{
 		Version:                 g.Version,
 		CITypes:                 map[string]CIType{},
-		Entities:                map[string]Entity{},
+		Entities:                NewShardedMap[Entity](),
 		RelationTypes:           map[string]RelationType{},
-		Edges:                   map[string]Edge{},
-		out:                     copySetMap(g.out),
-		in:                      copySetMap(g.in),
+		Edges:                   NewShardedMap[Edge](),
+		out:                     copyAdjacency(g.out),
+		in:                      copyAdjacency(g.in),
 		edgeAliasIndex:          copySetMap(g.edgeAliasIndex),
 		edgeTypeIndex:           copySetMap(g.edgeTypeIndex),
 		entityAliasIndex:        copySetMap(g.entityAliasIndex),
 		kindCounts:              shallowCopyMap(g.kindCounts),
+		kindEntityIDs:           cloneKindEntityIDs(g.kindEntityIDs),
+		nonScalarFields:         g.nonScalarFields.Clone(),
 		fieldIndex:              copyFieldIndex(g.fieldIndex),
 		identityIndex:           copyStringMap(g.identityIndex),
 		contentFingerprint:      fingerprint,
@@ -146,14 +153,14 @@ func (g *Graph) Clone() *Graph {
 	for name, ciType := range g.CITypes {
 		clone.CITypes[name] = copyCIType(ciType)
 	}
-	for id, entity := range g.Entities {
-		clone.Entities[id] = copyEntity(entity)
+	for id, entity := range g.Entities.All() {
+		clone.Entities.Set(id, copyEntity(entity))
 	}
 	for name, relationType := range g.RelationTypes {
 		clone.RelationTypes[name] = copyRelationType(relationType)
 	}
-	for id, edge := range g.Edges {
-		clone.Edges[id] = copyEdge(edge)
+	for id, edge := range g.Edges.All() {
+		clone.Edges.Set(id, copyEdge(edge))
 	}
 	clone.inheritReadOrder(g)
 	return clone
@@ -173,25 +180,43 @@ func snapshotVersionTime(snapshot Snapshot) time.Time {
 	return time.Time{}
 }
 
-func (g *Graph) Snapshot() Snapshot {
+func (g *Graph) Snapshot() Snapshot { return g.snapshot(true) }
+
+// SnapshotForStorage borrows nested values from an immutable graph. Callers must
+// keep the graph alive and must not mutate any nested values in the snapshot.
+func (g *Graph) SnapshotForStorage() Snapshot { return g.snapshot(false) }
+
+func (g *Graph) snapshot(copyValues bool) Snapshot {
 	snapshot := Snapshot{
 		Version:       g.Version,
 		CITypes:       make([]CIType, 0, len(g.CITypes)),
-		Entities:      make([]Entity, 0, len(g.Entities)),
+		Entities:      make([]Entity, 0, g.Entities.Len()),
 		RelationTypes: make([]RelationType, 0, len(g.RelationTypes)),
-		Edges:         make([]Edge, 0, len(g.Edges)),
+		Edges:         make([]Edge, 0, g.Edges.Len()),
 	}
 	for _, ciType := range g.CITypes {
-		snapshot.CITypes = append(snapshot.CITypes, copyCIType(ciType))
+		if copyValues {
+			ciType = copyCIType(ciType)
+		}
+		snapshot.CITypes = append(snapshot.CITypes, ciType)
 	}
-	for _, entity := range g.Entities {
-		snapshot.Entities = append(snapshot.Entities, copyEntity(entity))
+	for _, entity := range g.Entities.All() {
+		if copyValues {
+			entity = copyEntity(entity)
+		}
+		snapshot.Entities = append(snapshot.Entities, entity)
 	}
 	for _, relationType := range g.RelationTypes {
-		snapshot.RelationTypes = append(snapshot.RelationTypes, copyRelationType(relationType))
+		if copyValues {
+			relationType = copyRelationType(relationType)
+		}
+		snapshot.RelationTypes = append(snapshot.RelationTypes, relationType)
 	}
-	for _, edge := range g.Edges {
-		snapshot.Edges = append(snapshot.Edges, copyEdge(edge))
+	for _, edge := range g.Edges.All() {
+		if copyValues {
+			edge = copyEdge(edge)
+		}
+		snapshot.Edges = append(snapshot.Edges, edge)
 	}
 	sort.Slice(snapshot.CITypes, func(i, j int) bool {
 		return snapshot.CITypes[i].Name < snapshot.CITypes[j].Name
@@ -209,7 +234,7 @@ func (g *Graph) Snapshot() Snapshot {
 }
 
 func (g *Graph) GetEntity(id string) (Entity, bool) {
-	entity, ok := g.Entities[id]
+	entity, ok := g.Entities.Get(id)
 	return copyEntity(entity), ok
 }
 
@@ -225,7 +250,7 @@ func (g *Graph) ResolveEntityReference(id string) string {
 	if id == "" {
 		return ""
 	}
-	if _, ok := g.Entities[id]; ok {
+	if _, ok := g.Entities.Get(id); ok {
 		return id
 	}
 	matches := g.entityAliasIndex[id]
@@ -233,7 +258,7 @@ func (g *Graph) ResolveEntityReference(id string) string {
 		return ""
 	}
 	for entityID := range matches {
-		if _, ok := g.Entities[entityID]; ok {
+		if _, ok := g.Entities.Get(entityID); ok {
 			return entityID
 		}
 	}

@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,6 +13,334 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
 
+type pausedManifestReadStore struct {
+	ObjectStore
+	block   atomic.Bool
+	started chan struct{}
+	release chan struct{}
+	failure error
+}
+
+func TestReaderCacheTTLRevalidatesExternalPublication(t *testing.T) {
+	ctx := context.Background()
+	objects := NewMemoryStore()
+	writer := NewTenantStore(objects, "test")
+	reader := NewTenantStore(objects, "test")
+	if _, err := writer.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "one", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	cache := NewReaderCache(reader, 5*time.Millisecond)
+	if _, _, err := cache.Load(ctx, "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+	expiry := cache.Status("tenant-a").ExpiresAt
+	if expiry.IsZero() {
+		t.Fatal("cache entry has no revalidation deadline")
+	}
+	if _, err := writer.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "two", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(max(0, time.Until(expiry)))
+	g, manifest, err := cache.Load(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := g.GetEntity("two"); !ok || manifest.Version != 2 {
+		t.Fatalf("external publication remained stale: version=%d present=%v", manifest.Version, ok)
+	}
+}
+
+func (s *pausedManifestReadStore) GetWithMeta(ctx context.Context, key string) ([]byte, ObjectMeta, error) {
+	data, meta, err := s.ObjectStore.GetWithMeta(ctx, key)
+	if err == nil && strings.HasSuffix(key, "/manifest.parquet") && s.block.Swap(false) {
+		close(s.started)
+		select {
+		case <-ctx.Done():
+			if s.failure != nil {
+				return nil, ObjectMeta{}, s.failure
+			}
+			return nil, ObjectMeta{}, ctx.Err()
+		case <-s.release:
+		}
+		if s.failure != nil {
+			return nil, ObjectMeta{}, s.failure
+		}
+	}
+	return data, meta, err
+}
+
+func TestReaderCachePublicationSupersedesManifestFailure(t *testing.T) {
+	for _, refresh := range []bool{false, true} {
+		t.Run(fmt.Sprint(refresh), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			base := NewMemoryStore()
+			writer := NewTenantStore(base, "test")
+			if _, err := writer.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "one", Kind: "host"}}}, CommitOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			published, _ := writer.getWriteCache("tenant-a")
+			blocked := &pausedManifestReadStore{ObjectStore: base, started: make(chan struct{}), release: make(chan struct{}), failure: errors.New("old manifest reader closed")}
+			blocked.block.Store(true)
+			release := sync.OnceFunc(func() { close(blocked.release) })
+			defer release()
+			reader := NewTenantStore(blocked, "test")
+			cache := NewReaderCache(reader, time.Minute)
+			done := make(chan error, 1)
+			go func() {
+				var g *graph.Graph
+				var manifest Manifest
+				var err error
+				if refresh {
+					g, manifest, err = cache.Refresh(ctx, "tenant-a")
+				} else {
+					g, manifest, err = cache.Load(ctx, "tenant-a")
+				}
+				if err == nil && (g == nil || manifest.Version != 1) {
+					err = errors.New("missing published graph")
+				}
+				done <- err
+			}()
+			select {
+			case <-blocked.started:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			reader.setWriteCache("tenant-a", published)
+			release()
+			if err := <-done; err != nil {
+				t.Fatalf("manifest failure escaped after publication: %v", err)
+			}
+		})
+	}
+}
+
+func TestReaderCachePublicationSupersedesQueuedLoad(t *testing.T) {
+	for _, queueTimeout := range []time.Duration{time.Second, 0} {
+		t.Run(queueTimeout.String(), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			files, err := OpenFileStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer files.Close()
+			writer := NewTenantStore(files, "test")
+			if _, err := writer.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "one", Kind: "host"}}}, CommitOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			published, _ := writer.getWriteCache("tenant-a")
+			reader := NewTenantStore(files, "test")
+			cache := NewReaderCache(reader, time.Minute)
+			cache.ConfigureLoadAdmission(1, queueTimeout)
+			releaseSlot, err := cache.acquireStoreLoad(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer releaseSlot()
+			done := make(chan error, 1)
+			go func() { _, _, err := cache.Load(ctx, "tenant-a"); done <- err }()
+			for {
+				files.runtime.mu.Lock()
+				views := len(files.runtime.views)
+				files.runtime.mu.Unlock()
+				if views != 0 {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				case <-time.After(time.Millisecond):
+				}
+			}
+			reader.setWriteCache("tenant-a", published)
+			if err := <-done; err != nil {
+				t.Fatalf("publication did not bypass obsolete admission: %v", err)
+			}
+			if cache.Status("tenant-a").Loading || len(cache.loadSlots) != 1 {
+				t.Fatal("publication retained load registration or changed another load's admission")
+			}
+			files.runtime.mu.Lock()
+			views := len(files.runtime.views)
+			files.runtime.mu.Unlock()
+			if views != 0 {
+				t.Fatal("queued load retained its read view")
+			}
+		})
+	}
+}
+
+func TestReaderCachePublicationSupersedesRefresh(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	base := NewMemoryStore()
+	writer := NewTenantStore(base, "test")
+	if _, err := writer.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "one", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Compact(ctx, "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+	published, _ := writer.getWriteCache("tenant-a")
+	blocked := &blockingGraphReadStore{ObjectStore: base, started: make(chan struct{}), release: make(chan struct{}), cancelError: errors.New("obsolete object reader closed")}
+	release := sync.OnceFunc(func() { close(blocked.release) })
+	defer release()
+	reader := NewTenantStore(blocked, "test")
+	cache := NewReaderCache(reader, time.Minute)
+	cache.LoadTimeout = 100 * time.Millisecond
+	done := make(chan error, 1)
+	go func() { _, _, err := cache.Refresh(ctx, "tenant-a"); done <- err }()
+	select {
+	case <-blocked.started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	reader.setWriteCache("tenant-a", published)
+	if err := <-done; err != nil {
+		t.Fatalf("refresh ignored publication: %v", err)
+	}
+	if cache.Status("tenant-a").Loading || len(cache.loadSlots) != 0 {
+		t.Fatal("obsolete refresh retained registration or admission")
+	}
+}
+
+func TestReaderCacheCanceledHotLoadDoesNotInvokeCallback(t *testing.T) {
+	store := NewTenantStore(NewMemoryStore(), "test")
+	cache := NewReaderCache(store, time.Minute)
+	if _, err := store.Commit(context.Background(), "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "one", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	called := false
+	err := cache.WithReadOnlyGraphAtLeast(ctx, "tenant-a", 1, func(*graph.Graph, Manifest) error { called = true; return nil })
+	if !errors.Is(err, context.Canceled) || called {
+		t.Fatalf("canceled hot load: callback=%v err=%v", called, err)
+	}
+}
+
+type cacheWaitContext struct {
+	context.Context
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (c *cacheWaitContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.entered) })
+	return c.Context.Done()
+}
+
+func TestReaderCacheInitiatorCancellationDoesNotFailLiveWaiter(t *testing.T) {
+	for _, phase := range []string{"load-metadata", "refresh-metadata", "refresh-graph"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			base := NewMemoryStore()
+			writer := NewTenantStore(base, "test")
+			if _, err := writer.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "one", Kind: "host"}}}, CommitOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			started, release := make(chan struct{}), make(chan struct{})
+			var objects ObjectStore
+			if phase == "refresh-graph" {
+				objects = &blockingGraphReadStore{ObjectStore: base, started: started, release: release}
+			} else {
+				blocked := &pausedManifestReadStore{ObjectStore: base, started: started, release: release}
+				blocked.block.Store(true)
+				objects = blocked
+			}
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			cache := NewReaderCache(NewTenantStore(objects, "test"), time.Minute)
+			ownerCtx, cancelOwner := context.WithCancel(ctx)
+			defer cancelOwner()
+			owner := make(chan error, 1)
+			go func() {
+				var err error
+				if phase == "load-metadata" {
+					_, _, err = cache.Load(ownerCtx, "tenant-a")
+				} else {
+					_, _, err = cache.Refresh(ownerCtx, "tenant-a")
+				}
+				owner <- err
+			}()
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			waitCtx := &cacheWaitContext{Context: ctx, entered: make(chan struct{})}
+			waiter := make(chan error, 1)
+			go func() {
+				g, manifest, err := cache.Load(waitCtx, "tenant-a")
+				if err == nil && (g == nil || manifest.Version != 1) {
+					err = errors.New("waiter did not load its own valid view")
+				}
+				waiter <- err
+			}()
+			select {
+			case <-waitCtx.entered:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			cancelOwner()
+			if err := <-owner; !errors.Is(err, context.Canceled) {
+				t.Fatalf("initiator cancellation lost: %v", err)
+			}
+			unblock()
+			if err := <-waiter; err != nil {
+				t.Fatalf("another caller's cancellation failed the live waiter: %v", err)
+			}
+		})
+	}
+}
+
+func TestReaderCacheRevalidationPreservesConcurrentPublication(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	objects := &pausedManifestReadStore{ObjectStore: NewMemoryStore(), started: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(objects.release) })
+	defer release()
+	store := NewTenantStore(objects, "test")
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "one", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	cache := NewReaderCache(store, time.Hour)
+	if _, _, err := cache.Load(ctx, "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+	cache.expirePublishedView("tenant-a")
+	objects.block.Store(true)
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := cache.Load(ctx, "tenant-a")
+		done <- err
+	}()
+	select {
+	case <-objects.started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "two", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// MemoryStore has no publication notifications; deliver the event that a
+	// local manifest publication sends while the old manifest read is paused.
+	cache.expirePublishedView("tenant-a")
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	g, manifest, err := cache.Load(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, present := g.GetEntity("two")
+	if manifest.Version != 2 || !present {
+		t.Fatalf("lost publication: version=%d new_entity=%v", manifest.Version, present)
+	}
+}
+
 type delayedGraphReadStore struct {
 	ObjectStore
 	delay time.Duration
@@ -19,9 +348,11 @@ type delayedGraphReadStore struct {
 
 type blockingGraphReadStore struct {
 	ObjectStore
-	started chan struct{}
-	release chan struct{}
-	once    sync.Once
+	started      chan struct{}
+	release      chan struct{}
+	once         sync.Once
+	cancelError  error
+	holdCanceled bool
 }
 
 func (s *delayedGraphReadStore) Get(ctx context.Context, key string) ([]byte, error) {
@@ -42,131 +373,93 @@ func (s *blockingGraphReadStore) Get(ctx context.Context, key string) ([]byte, e
 		s.once.Do(func() { close(s.started) })
 		select {
 		case <-ctx.Done():
+			if s.holdCanceled {
+				<-s.release
+			}
+			if s.cancelError != nil {
+				return nil, s.cancelError
+			}
 			return nil, ctx.Err()
 		case <-s.release:
+		}
+		if s.cancelError != nil {
+			return nil, s.cancelError
 		}
 	}
 	return s.ObjectStore.Get(ctx, key)
 }
 
-type blockingHeadCoordinator struct {
-	WriteCoordinator
-	head    CoordinationHead
-	release <-chan struct{}
-	calls   atomic.Int64
-}
+func (s *blockingGraphReadStore) UnwrapObjectStore() ObjectStore { return s.ObjectStore }
 
-func (c *blockingHeadCoordinator) Backend() string {
-	return CoordinationPostgres
-}
-
-func (c *blockingHeadCoordinator) Namespace() string {
-	return "test"
-}
-
-func (c *blockingHeadCoordinator) Head(
-	context.Context,
-	string,
-) (CoordinationHead, bool, error) {
-	c.calls.Add(1)
-	<-c.release
-	return c.head, true, nil
-}
-
-type unavailableHeadCoordinator struct {
-	WriteCoordinator
-	calls atomic.Int64
-}
-
-func (c *unavailableHeadCoordinator) Backend() string {
-	return CoordinationPostgres
-}
-
-func (c *unavailableHeadCoordinator) Namespace() string {
-	return "test"
-}
-
-func (c *unavailableHeadCoordinator) Head(
-	context.Context,
-	string,
-) (CoordinationHead, bool, error) {
-	c.calls.Add(1)
-	return CoordinationHead{}, false, ErrCoordinatorUnavailable
-}
-
-func TestReaderCacheExpiredEntrySharesCoordinatorRevalidation(t *testing.T) {
-	const readers = 16
-	cache, store, head := newExpiredCoordinatedReaderCache(t)
-	release := make(chan struct{})
-	coordinator := &blockingHeadCoordinator{
-		head:    head,
-		release: release,
-	}
-	store.SetCoordinator(coordinator)
-
-	start := make(chan struct{})
-	var ready sync.WaitGroup
-	var done sync.WaitGroup
-	errs := make(chan error, readers)
-	ready.Add(readers)
-	done.Add(readers)
-	for range readers {
-		go func() {
-			defer done.Done()
-			ready.Done()
-			<-start
-			_, _, err := cache.Load(context.Background(), "tenant-a")
-			errs <- err
-		}()
-	}
-	ready.Wait()
-	close(start)
-	time.Sleep(50 * time.Millisecond)
-	close(release)
-	done.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatalf("load: %v", err)
+func TestReaderCachePublicationReleasesObsoleteSharedLoad(t *testing.T) {
+	for _, timeout := range []time.Duration{0, time.Minute} {
+		for _, cancelError := range []error{nil, errors.New("read on closed connection")} {
+			t.Run(fmt.Sprintf("%s/%v", timeout, cancelError), func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				files, err := OpenFileStore(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer files.Close()
+				writer := NewTenantStore(files, "test")
+				defer writer.ShutdownTasks(context.Background())
+				if _, err := writer.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "one", Kind: "host"}}}, CommitOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				if cancelError != nil {
+					if _, err := writer.Compact(ctx, "tenant-a"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				published, ok := writer.getWriteCache("tenant-a")
+				if !ok {
+					t.Fatal("committed graph was not retained")
+				}
+				blocked := &blockingGraphReadStore{ObjectStore: files, started: make(chan struct{}), release: make(chan struct{}), cancelError: cancelError}
+				release := sync.OnceFunc(func() { close(blocked.release) })
+				defer release()
+				reader := NewTenantStore(blocked, "test")
+				defer reader.ShutdownTasks(context.Background())
+				cache := NewReaderCache(reader, time.Minute)
+				cache.LoadTimeout = timeout
+				cache.ConfigureLoadAdmission(1, time.Second)
+				done := make(chan error, 2)
+				read := func() {
+					err := cache.WithReadOnlyGraphAtLeast(ctx, "tenant-a", 1, func(g *graph.Graph, manifest Manifest) error {
+						if _, ok := g.GetEntity("one"); !ok || manifest.Version != 1 {
+							return errors.New("published graph was not returned")
+						}
+						return nil
+					})
+					done <- err
+				}
+				go read()
+				select {
+				case <-blocked.started:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				go read()
+				// Deliver the same durable graph publication used by direct/WAL
+				// commits while the shared disk read still owns its view and slot.
+				reader.setWriteCache("tenant-a", published)
+				for range 2 {
+					if err := <-done; err != nil {
+						t.Fatalf("read waited for obsolete disk work despite publication: %v", err)
+					}
+				}
+				if cache.Status("tenant-a").Loading || len(cache.loadSlots) != 0 {
+					t.Fatal("obsolete shared load retained registration or global admission")
+				}
+				files.runtime.mu.Lock()
+				views := len(files.runtime.views)
+				files.runtime.mu.Unlock()
+				if views != 0 {
+					t.Fatal("obsolete shared load retained its local read view")
+				}
+			})
 		}
-	}
-	if calls := coordinator.calls.Load(); calls != 1 {
-		t.Fatalf("coordinator head calls = %d, want one shared revalidation", calls)
-	}
-}
-
-func TestReaderCacheCoordinatorOutageSharesStaleFallback(t *testing.T) {
-	const readers = 16
-	cache, store, _ := newExpiredCoordinatedReaderCache(t)
-	coordinator := &unavailableHeadCoordinator{}
-	store.SetCoordinator(coordinator)
-
-	start := make(chan struct{})
-	var ready sync.WaitGroup
-	var done sync.WaitGroup
-	errs := make(chan error, readers)
-	ready.Add(readers)
-	done.Add(readers)
-	for range readers {
-		go func() {
-			defer done.Done()
-			ready.Done()
-			<-start
-			_, _, err := cache.Load(context.Background(), "tenant-a")
-			errs <- err
-		}()
-	}
-	ready.Wait()
-	close(start)
-	done.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatalf("stale load: %v", err)
-		}
-	}
-	if calls := coordinator.calls.Load(); calls != 1 {
-		t.Fatalf("coordinator outage calls = %d, want one shared fallback", calls)
 	}
 }
 
@@ -227,112 +520,7 @@ func TestReaderCacheReusesLogicalGraphAfterCompaction(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("load after compact: %v", err)
 	}
-	if observer.cache["tenant-a\x00revalidated_logical_graph"] != 1 {
-		t.Fatalf("cache events = %#v", observer.cache)
-	}
-}
 
-func TestReaderCacheCoordinatedHeadCatchUpKeepsSharedGraphAndFallsBack(t *testing.T) {
-	for _, tc := range []struct {
-		name            string
-		failIncremental bool
-	}{
-		{name: "incremental_catchup"},
-		{name: "full_load_after_incremental_failure", failIncremental: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			cache, store, head := newExpiredCoordinatedReaderCache(t)
-			observer := &testCacheObserver{}
-			cache.Observer = observer
-			oldEntry := cache.entries["tenant-a"]
-			oldGraph := oldEntry.graph
-
-			commit := graph.Commit{
-				LayoutVersion: CurrentObjectLayoutVersion,
-				ID:            "commit-8",
-				TenantID:      "tenant-a",
-				Version:       8,
-				CreatedAt:     time.Now().UTC(),
-				Mutations: graph.Mutations{UpsertEntities: []graph.Entity{{
-					ID: "host:new", Kind: "host",
-				}}},
-			}
-			commitKey := store.commitKey("tenant-a", commit.Version, commit.ID)
-			if err := store.putCommitObjectIfAbsent(ctx, commitKey, commit); err != nil {
-				t.Fatalf("seed commit: %v", err)
-			}
-			manifest := oldEntry.manifest
-			manifest.Version = commit.Version
-			manifest.HeadCommitID = commit.ID
-			manifest.CommitKeys = []string{commitKey}
-			manifest.CommitSegments = nil
-			manifest.UpdatedAt = commit.CreatedAt
-			if tc.failIncremental {
-				snapshotKey := store.snapshotKey("tenant-a", oldEntry.manifest.Version)
-				if err := store.putSnapshotRecordIfAbsentOrEquivalent(
-					ctx,
-					snapshotKey,
-					snapshotRecord{
-						TenantID: "tenant-a",
-						Snapshot: oldGraph.Snapshot(),
-					},
-				); err != nil {
-					t.Fatalf("seed fallback snapshot: %v", err)
-				}
-				manifest.SnapshotKey = snapshotKey
-				manifest.SnapshotVersion = oldEntry.manifest.Version
-			}
-			data, err := marshalParquetManifest(ctx, manifest)
-			if err != nil {
-				t.Fatalf("marshal current manifest: %v", err)
-			}
-			head.Revision++
-			head.GraphVersion = manifest.Version
-			head.CommitID = manifest.HeadCommitID
-			head.ManifestHash = objectContentHash(data)
-			head.ManifestKey = store.coordinatorManifestKey(
-				"tenant-a", manifest.Version, head.Revision, head.ManifestHash,
-			)
-			if err := store.Objects.Put(ctx, head.ManifestKey, data); err != nil {
-				t.Fatalf("seed current manifest: %v", err)
-			}
-
-			if tc.failIncremental {
-				store.Objects = newFaultMatrixStore(store.Objects, faultMatrixRule{
-					name:      "incremental-catchup-read",
-					op:        "get",
-					contains:  commitKey,
-					err:       errors.New("injected incremental catch-up read failure"),
-					remaining: 1,
-				})
-			}
-			store.SetCoordinator(fixedHeadCoordinator{head: head})
-			loaded, loadedManifest, err := cache.Load(ctx, "tenant-a")
-			if err != nil {
-				t.Fatalf("load after coordinated head advance: %v", err)
-			}
-			if loadedManifest.Version != manifest.Version || loaded.Version != manifest.Version {
-				t.Fatalf("loaded graph/manifest = %d/%d, want %d", loaded.Version, loadedManifest.Version, manifest.Version)
-			}
-			if _, ok := loaded.GetEntity("host:new"); !ok {
-				t.Fatal("loaded graph is missing the head-8 entity")
-			}
-			if oldGraph.Version != oldEntry.manifest.Version {
-				t.Fatalf("shared stale graph version = %d, want %d", oldGraph.Version, oldEntry.manifest.Version)
-			}
-			if _, ok := oldGraph.GetEntity("host:new"); ok {
-				t.Fatal("incremental catch-up mutated the shared stale graph")
-			}
-			if tc.failIncremental {
-				if observer.cache["tenant-a\x00incremental_catchup"] != 0 {
-					t.Fatalf("fallback observer events = %#v, want no incremental success", observer.cache)
-				}
-			} else if observer.cache["tenant-a\x00incremental_catchup"] != 1 {
-				t.Fatalf("catch-up observer events = %#v, want one incremental catch-up", observer.cache)
-			}
-		})
-	}
 }
 
 func TestReaderCacheColdLoadContinuesAfterCallerTimeout(t *testing.T) {
@@ -459,47 +647,129 @@ func TestReaderCacheRefreshLoadTimeoutReleasesAdmission(t *testing.T) {
 	}
 }
 
-func newExpiredCoordinatedReaderCache(
-	t *testing.T,
-) (*ReaderCache, *TenantStore, CoordinationHead) {
-	t.Helper()
-	ctx := context.Background()
+func TestReaderCacheFailedLoadRequiresValidReplacement(t *testing.T) {
+	for _, scenario := range []struct {
+		invalidate, refresh, tooOld bool
+	}{{}, {invalidate: true}, {refresh: true}, {refresh: true, invalidate: true}, {tooOld: true}} {
+		t.Run(fmt.Sprintf("invalidate=%v/refresh=%v/tooOld=%v", scenario.invalidate, scenario.refresh, scenario.tooOld), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			base := NewMemoryStore()
+			writer := NewTenantStore(base, "test")
+			if _, err := writer.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}}}, CommitOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writer.Compact(ctx, "tenant-a"); err != nil {
+				t.Fatal(err)
+			}
+			published, ok := writer.getWriteCache("tenant-a")
+			if !ok {
+				t.Fatal("missing graph")
+			}
+			failure := errors.New("object read failed")
+			blocked := &blockingGraphReadStore{ObjectStore: base, started: make(chan struct{}), release: make(chan struct{}), cancelError: failure, holdCanceled: true}
+			release := sync.OnceFunc(func() { close(blocked.release) })
+			defer release()
+			reader := NewTenantStore(blocked, "test")
+			cache := NewReaderCache(reader, time.Minute)
+			done := make(chan error, 1)
+			go func() {
+				var err error
+				if scenario.refresh {
+					_, _, err = cache.Refresh(ctx, "tenant-a")
+				} else if scenario.tooOld {
+					_, _, err = cache.LoadAtLeast(ctx, "tenant-a", 2)
+				} else {
+					_, _, err = cache.Load(ctx, "tenant-a")
+				}
+				done <- err
+			}()
+			select {
+			case <-blocked.started:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if scenario.invalidate || scenario.tooOld {
+				reader.setWriteCache("tenant-a", published)
+			}
+			if scenario.invalidate {
+				reader.invalidateReadViews("tenant-a", false)
+			}
+			release()
+			if err := <-done; !errors.Is(err, failure) {
+				t.Fatalf("real failure without usable replacement was hidden: %v", err)
+			}
+			if cache.Status("tenant-a").Loading || len(cache.loadSlots) != 0 {
+				t.Fatal("failed load retained resources")
+			}
+		})
+	}
+}
+
+func TestReaderCachePublicationFencesLoadErrorAcrossCaches(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	base := NewMemoryStore()
-	store := NewTenantStore(base, "test")
-	manifest := Manifest{
-		LayoutVersion: CurrentObjectLayoutVersion,
-		TenantID:      "tenant-a",
-		Version:       7,
-		HeadCommitID:  "commit-7",
+	writer := NewTenantStore(base, "test")
+	defer writer.ShutdownTasks(ctx)
+	if _, err := writer.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "one", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
 	}
-	data, err := marshalParquetManifest(ctx, manifest)
-	if err != nil {
-		t.Fatalf("marshal manifest: %v", err)
+	if _, err := writer.Compact(ctx, "tenant-a"); err != nil {
+		t.Fatal(err)
 	}
-	head := CoordinationHead{
-		TenantID:             "tenant-a",
-		Generation:           3,
-		Status:               TenantStatusActive,
-		Revision:             11,
-		GraphVersion:         manifest.Version,
-		ManifestKey:          "test/tenants/tenant-a/coordination/manifests/v7.parquet",
-		ManifestHash:         objectContentHash(data),
-		CommitID:             manifest.HeadCommitID,
-		WriteContextRevision: 2,
+	published, _ := writer.getWriteCache("tenant-a")
+	blocked := &blockingGraphReadStore{ObjectStore: base, started: make(chan struct{}), release: make(chan struct{}), cancelError: errors.New("closed object reader"), holdCanceled: true}
+	release := sync.OnceFunc(func() { close(blocked.release) })
+	defer release()
+	reader := NewTenantStore(blocked, "test")
+	first := NewReaderCache(reader, time.Minute)
+	cache := NewReaderCache(reader, time.Minute)
+	done := make(chan error, 1)
+	go func() { _, _, err := cache.Load(ctx, "tenant-a"); done <- err }()
+	select {
+	case <-blocked.started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
-	if err := base.Put(ctx, head.ManifestKey, data); err != nil {
-		t.Fatalf("put manifest: %v", err)
+	first.mu.Lock()
+	unlock := sync.OnceFunc(first.mu.Unlock)
+	defer unlock()
+	before := reader.readGeneration("tenant-a")
+	publishedDone := make(chan struct{})
+	go func() { reader.publishGraph("tenant-a", published); close(publishedDone) }()
+	for reader.readGeneration("tenant-a") == before {
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
 	}
-	g := graph.New()
-	g.Version = manifest.Version
-	cache := NewReaderCache(store, time.Second)
-	cache.entries["tenant-a"] = cacheEntry{
-		graph:      g,
-		manifest:   manifest,
-		meta:       coordinatedManifestMeta(head.ManifestKey, head),
-		cachedAt:   time.Now().Add(-2 * time.Second),
-		expiresAt:  time.Now().Add(-time.Second),
-		lastAccess: time.Now(),
+	release()
+	var early error
+	completed := false
+	select {
+	case early = <-done:
+		completed = true
+	case <-time.After(200 * time.Millisecond):
 	}
-	return cache, store, head
+	unlock()
+	select {
+	case <-publishedDone:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if !completed {
+		select {
+		case early = <-done:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	if early != nil {
+		t.Fatalf("publication leaked obsolete read failure: %v", early)
+	}
+	if cache.Status("tenant-a").Loading {
+		t.Fatal("load registration retained")
+	}
 }

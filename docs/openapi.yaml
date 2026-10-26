@@ -1,14 +1,187 @@
 openapi: 3.0.3
 info:
   title: GGraphDB API
-  version: 1.3.2
-  description: Object-store backed multi-tenant current-state property knowledge graph API. The 1.3 contract adds opt-in PostgreSQL-CAS multi-writer WAL for ingest batches; v1.3.2 preserves the existing graph/object layout and WAL record format.
+  version: 2.4.2
+  description: GGraphDB 2.x local-disk, multi-tenant graph API. The default is single-process; optional Raft HA uses three independent replicas and majority durability. Optional tenant sharding uses an independent catalog group and multiple data groups, with stable placements and complete-tenant migration through serve-router. HA clients pair min_version with X-GraphDB-Read-Generation from the prior X-GraphDB-Tenant-Generation response header. Standalone 2.2 retains the 2.0/2.1 data format and optional S3 backup automation; Raft has separate replica-directory and protocol upgrade requirements. Stop the old process before reusing a 2.0/2.1 directory. Replacing 1.x requires a fresh directory; no 1.x migration is provided.
 servers:
   - url: http://localhost:8080
 security:
   - GatewayBearer: []
     TenantHeader: []
 paths:
+  /ui/:
+    get:
+      security: []
+      summary: Open the embedded English and Simplified Chinese management console.
+      description: Static UI shell on management or combined database listeners and serve-router. Data-only listeners return 404. Every API call from the console retains its own authorization requirements. A deployment gateway can require session login for the shell as well.
+      responses:
+        '200':
+          description: Management console HTML. Assets are served under the same path.
+          content:
+            text/html:
+              schema:
+                type: string
+        '404':
+          description: Console unavailable on a data-only listener.
+  /v1/router/drain:
+    post:
+      security:
+        - GatewayBearer: []
+      summary: Remove this router from readiness during rolling maintenance (serve-router only).
+      description: Requires the router token and a direct connection to the selected router. Existing data routes remain usable until the process exits. Wait for the load balancer health check to remove this router before restarting it. Process restart clears draining state.
+      responses:
+        '204':
+          description: Router readiness now returns 503.
+        '401':
+          description: Router token missing or invalid.
+  /v1/router/resume:
+    post:
+      security:
+        - GatewayBearer: []
+      summary: Resume this router after canceling rolling maintenance (serve-router only).
+      description: Requires the router token and a direct connection to the selected router. Readiness still checks the catalog group.
+      responses:
+        '204':
+          description: Router draining state cleared.
+        '401':
+          description: Router token missing or invalid.
+  /v1/cluster:
+    get:
+      security:
+        - GatewayBearer: []
+      summary: Read the strongly consistent shard catalog (serve-router only).
+      description: Requires the router token. Returns shard definitions, persistent tenant placements and resumable migration phases. Optional tenant paging bounds the placements map while retaining all shard definitions. Data-shard health is reported separately by each node.
+      parameters:
+        - $ref: '#/components/parameters/TenantListLimit'
+        - $ref: '#/components/parameters/TenantListQuery'
+        - $ref: '#/components/parameters/TenantListCursor'
+      responses:
+        '200':
+          description: Current catalog.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ShardCatalog'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Router token missing or invalid.
+        '503':
+          description: Catalog majority or leader unavailable.
+  /v1/cluster/shards:
+    post:
+      security:
+        - GatewayBearer: []
+      summary: Register a data Raft group or update its peer seeds (serve-router only).
+      description: Probes the leader and verifies shard ID, cluster ID and object prefix. Registering a shard preserves existing placements. A registered cluster ID is immutable.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DataShard'
+      responses:
+        '202':
+          description: Shard registration persisted by the catalog majority.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DataShard'
+        '400':
+          description: Invalid shard definition.
+        '401':
+          description: Router token missing or invalid.
+        '409':
+          description: Shard identity, role or prefix conflicts.
+        '503':
+          description: Catalog or target shard unavailable.
+  /v1/cluster/placements:
+    post:
+      security:
+        - GatewayBearer: []
+      summary: Persist a tenant assignment (serve-router only).
+      description: Without target, selects the shard with the fewest assigned tenants, with stable ID ordering for ties. Existing placements are never overwritten. Poll GET /v1/cluster until state is active.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant_id]
+              properties:
+                tenant_id:
+                  type: string
+                target:
+                  type: string
+      responses:
+        '202':
+          description: Assignment persisted; data-group ownership may still be pending.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ShardPlacement'
+        '401':
+          description: Router token missing or invalid.
+        '409':
+          description: Invalid tenant, no registered target, or conflicting placement.
+        '503':
+          description: Catalog unavailable.
+  /v1/cluster/moves:
+    post:
+      security:
+        - GatewayBearer: []
+      summary: Move a complete tenant to another Raft group (serve-router only).
+      description: Pauses this tenant's reads and writes until the source is drained and frozen, the target is installed and activated, and placement advances to a new routing epoch. Other tenants continue serving. Repeating an in-progress request for the same target returns its current state. Poll the catalog for completion and errors.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant_id, target]
+              properties:
+                tenant_id:
+                  type: string
+                target:
+                  type: string
+      responses:
+        '202':
+          description: Migration persisted; completes when active at target with no move.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ShardPlacement'
+        '401':
+          description: Router token missing or invalid.
+        '409':
+          description: Invalid placement, same source and target, or another unfinished move.
+        '503':
+          description: Catalog unavailable.
+  /v1/cluster/moves/{tenant_id}/cancel:
+    post:
+      security:
+        - GatewayBearer: []
+      summary: Cancel a tenant move before catalog cutover (serve-router only).
+      description: Advances the source routing epoch before resuming service. Destination cleanup resumes when its group is available. After cutover, cancellation is rejected; activation and cleanup continue retrying.
+      parameters:
+        - name: tenant_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '202':
+          description: Cancellation persisted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ShardPlacement'
+        '401':
+          description: Router token missing or invalid.
+        '409':
+          description: Move absent or already cut over.
+        '503':
+          description: Catalog unavailable.
   /openapi.yaml:
     get:
       security: []
@@ -37,22 +210,36 @@ paths:
       summary: Report whether this process is ready to receive traffic.
       responses:
         '200':
-          description: The process, object store, and configured coordinator are ready.
+          description: The process, object store, and configured coordinator are ready. Raft HA additionally requires leader majority confirmation without waiting for committed application; graph operations still wait for application. Router readiness may use bounded verified active-route fallback during catalog outages.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProcessReadiness'
         '503':
-          description: The object store or configured coordinator is unavailable.
+          description: The object store or configured coordinator is unavailable, or Raft cannot admit leader traffic.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ProcessReadiness'
+                oneOf:
+                  - $ref: '#/components/schemas/ProcessReadiness'
+                  - $ref: '#/components/schemas/ErrorResponse'
+  /v1/diagnostics:
+    get:
+      summary: Report local disk, admission, replication, WAL and optional tenant task state.
+      description: Admin listener on database nodes. Local observations remain available without Raft quorum. HTTP 200 can contain degraded status. An optional X-Tenant-ID selects up to 100 local task observations. Router exposes local cache and drain observations without contacting catalog and requires the router Bearer token. Protect with the management network or gateway.
+      responses:
+        '200':
+          description: Local diagnostic observations, build identity and machine-readable problems.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
   /v1/metrics:
     get:
       security: []
       summary: Export Prometheus metrics from the admin listener.
-      description: This endpoint has no tenant scope and must be protected by the management network or gateway.
+      description: This endpoint has no tenant scope, remains locally readable without Raft quorum, and must be protected by the management network or gateway. Router exposes its own metrics on its listener and requires the router Bearer token; scrape each process directly rather than a load balancer.
       responses:
         '200':
           description: Prometheus text exposition.
@@ -64,15 +251,9 @@ paths:
     post:
       summary: Apply an atomic direct mutation commit.
       description: |
-        By default this request is independent from pending /v1/async_commits data.
-        With GRAPHDB_ASYNC_COMMIT_MERGE_ON_COMMIT=true, still-pending async
-        mutations for the tenant are placed before this request's mutations and
-        persisted together as one commit and one version. Already-flushing async
-        batches remain separate.
         Set GRAPHDB_COMMIT_NOOP=true to discard the request before tenant checks,
         body decoding, admission, or persistence and return 200 with skipped=true
-        and noop=true. GRAPHDB_ASYNC_COMMIT_NOOP is a deprecated alias used only
-        when GRAPHDB_COMMIT_NOOP is unset.
+        and noop=true.
       parameters:
         - name: write_queue_timeout_ms
           in: query
@@ -98,7 +279,7 @@ paths:
               $ref: '#/components/schemas/CommitRequest'
       responses:
         '200':
-          description: Commit applied, skipped by md5, or idempotently replayed.
+          description: Commit applied, skipped because logical content is unchanged, or idempotently replayed.
           content:
             application/json:
               schema:
@@ -115,68 +296,13 @@ paths:
           $ref: '#/components/responses/CoordinatorUnavailable'
         '504':
           $ref: '#/components/responses/RequestTimeout'
-  /v1/async_commits:
-    post:
-      summary: Buffer a tenant mutation request in process memory and return immediately.
-      description: |
-        Returns 202 after the request is copied into the writer process memory. Per-tenant
-        buffers are merged and persisted as one commit when any configured time, request,
-        mutation, or byte threshold is reached. Individual requests do not receive a
-        version or idempotency record. Mutation arrays use normal single-commit category
-        ordering, not cross-request sequencing. Unflushed data can be lost if the process
-        crashes. Failed flushes are retried up to GRAPHDB_ASYNC_COMMIT_MAX_RETRIES;
-        setting that value to 0 discards a batch after its first failed flush.
-        GRAPHDB_ASYNC_COMMIT_TOTAL_MAX_BYTES limits aggregate buffered bytes
-        across tenants; GraphDB evicts the oldest pending tenant batch before
-        rejecting a request with 503 when non-evictable batches consume the limit.
-        Relation references are checked before admission by default. Set
-        GRAPHDB_ASYNC_COMMIT_VALIDATE_RELATION_REFERENCES=false to skip that early check;
-        the authoritative background flush still validates the complete commit,
-        so invalid relations can be accepted with 202 and fail later.
-        Set GRAPHDB_COMMIT_NOOP=true to make this endpoint discard every request
-        without tenant checks, body decoding, validation, or buffering. No-op responses
-        still return 202 with accepted=true and noop=true. GRAPHDB_ASYNC_COMMIT_NOOP
-        is a deprecated alias used only when GRAPHDB_COMMIT_NOOP is unset.
-        GRAPHDB_ASYNC_COMMIT_LIFECYCLE_CHECK controls when tenant lifecycle state is
-        checked. The default cached mode rejects disabled or deleted tenants found in
-        an unexpired memory cache, allows misses and expired entries without object-store
-        I/O, and relies on the flush commit for authoritative validation. intake performs the authoritative check
-        before returning 202. flush skips intake lifecycle checks completely; a request
-        can therefore return 202 and later be dropped when persistence finds the tenant
-        disabled or deleted.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/AsyncCommitRequest'
-      responses:
-        '202':
-          description: Request accepted into the in-memory tenant buffer.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AsyncCommitResult'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '405':
-          $ref: '#/components/responses/MethodNotAllowed'
-        '503':
-          $ref: '#/components/responses/ServiceUnavailable'
   /v1/ingest/batches:
     post:
-      summary: Apply a collector ingestion batch with idempotency, preconditions, and partial failure reporting.
+      summary: Apply a collector batch with idempotency and partial failure reporting. Synchronous WAL returns durable 202 acceptance.
       description: |
-        In WAL mode, durable local takeover returns 202 with the WAL owner identity.
-        In either local or PostgreSQL coordination, a writer flush containing at least two non-atomic mutation candidates with present and identical `expected_version` values forms a per-writer CAS cohort. The writer compares the expected version and all request preconditions once against the common flush baseline. Each request retains an independent result; changed requests receive consecutive logical versions in that writer's WAL order, while the changed cohort uses one copy-on-write apply, one commit segment, and one candidate manifest.
+        A local WAL flush containing at least two non-atomic mutation candidates with present and identical `expected_version` values forms a CAS cohort. The writer compares the expected version and all request preconditions once against the common flush baseline. Each request retains an independent result; changed requests receive consecutive logical versions in that writer's WAL order, while the changed cohort uses one copy-on-write apply, one commit segment, and one candidate manifest.
 
-        A stale cohort gives every member a `409` `version_conflict` result and publishes no graph version. A request-local precondition failure only fails that request; other accepted cohort members may still publish. Requests without `expected_version` and without preconditions remain on the ordinary fast batch path. Contiguous requests with different expected versions form separate WAL-order groups; a single CAS request, an atomic request, or a no-`expected_version` request with preconditions is an isolation barrier. In PostgreSQL coordination, the complete candidate must still win the tenant-head CAS; across writers, successful CAS order decides visibility, and a losing expected-version cohort is reloaded and then terminates as a cohort if its expected version is stale. Writers never exchange or merge payloads across WALs.
-
-        GRAPHDB_COMMIT_NOOP=true bypasses tenant checks, request decoding,
-        validation, WAL append, and persistence in both direct and WAL ingest modes.
-        The endpoint returns 200 with skipped=true and skip_reason=noop.
-        GRAPHDB_ASYNC_COMMIT_NOOP is a deprecated alias used only when
-        GRAPHDB_COMMIT_NOOP is unset.
+        A stale cohort gives every member a `409` `version_conflict` result and publishes no graph version. A request-local precondition failure only fails that request; other accepted cohort members may still publish. Requests without `expected_version` and without preconditions remain on the ordinary fast batch path. Contiguous requests with different expected versions form separate WAL-order groups; a single CAS request, an atomic request, or a no-`expected_version` request with preconditions is an isolation barrier.
       parameters:
         - name: Prefer
           in: header
@@ -184,7 +310,7 @@ paths:
           schema:
             type: string
             enum: [wait=committed]
-          description: In WAL mode, wait for a terminal ingest result instead of returning after durable local takeover. Servers that cannot finish before the request context ends return a request error; clients may omit this preference and poll the 202 status_url instead.
+          description: In WAL mode, wait for a terminal ingest result instead of returning after durable local takeover. Caller cancellation or deadline ends the wait with a request error; WAL service failure or forced shutdown ends it with a storage error. These wait errors do not revoke durable acceptance. Retain Location to check status after recovery, or retry with the same batch identity. Clients may omit this preference and poll the 202 status_url instead.
       requestBody:
         required: true
         content:
@@ -217,12 +343,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/IngestResult'
         '202':
-          description: Batch durably appended to this writer's local ingest WAL. Returned only when GRAPHDB_INGEST_MODE=wal; in the 1.3 PostgreSQL-CAS profile the response identifies the stable owner writer and does not require PostgreSQL to be reachable.
+          description: Batch durably accepted. Standalone WAL uses its configured local durability barrier; Raft HA majority-persists the logical acceptance and returns durability=raft_majority. Status is available through the cluster leader.
           headers:
             Location:
               schema:
                 type: string
-              description: Batch status resource. In 1.3 PostgreSQL-CAS WAL mode this is the owner-routed /v1/ingest/writers/{writer_id}/{source}/{collector_id}/{batch_id} path.
+              description: 'Local batch status resource: /v1/ingest/batches/{source}/{collector_id}/{batch_id}.'
           content:
             application/json:
               schema:
@@ -271,47 +397,18 @@ paths:
           $ref: '#/components/responses/NotFound'
   /v1/ingest/writers/{writer_id}/{source}/{collector_id}/{batch_id}:
     get:
-      summary: Get an ingest batch status from its stable WAL owner.
-      description: The 1.3 owner-routed status endpoint. The writer_id must be the stable GRAPHDB_INSTANCE_ID returned with the durable 202 response. During WAL startup recovery, the endpoint returns 200 with recovery_pending=true instead of treating an owned batch as missing.
+      summary: Retired writer-routed batch status
+      description: Local disk deployments use /v1/ingest/batches/{source}/{collector_id}/{batch_id}.
+      deprecated: true
       parameters:
-        - name: writer_id
-          in: path
-          required: true
-          schema:
-            type: string
-          description: Stable GRAPHDB_INSTANCE_ID of the writer that owns the local WAL.
-        - name: source
-          in: path
-          required: true
-          schema:
-            type: string
-        - name: collector_id
-          in: path
-          required: true
-          schema:
-            type: string
-        - name: batch_id
-          in: path
-          required: true
-          schema:
-            type: string
+        - {name: writer_id, in: path, required: true, schema: {type: string}}
+        - {name: source, in: path, required: true, schema: {type: string}}
+        - {name: collector_id, in: path, required: true, schema: {type: string}}
+        - {name: batch_id, in: path, required: true, schema: {type: string}}
       responses:
-        '200':
-          description: Active, recovering, retrying, or finalized batch status.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/IngestBatchStatus'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '405':
-          $ref: '#/components/responses/MethodNotAllowed'
-        '404':
-          $ref: '#/components/responses/NotFound'
-        '409':
-          $ref: '#/components/responses/Conflict'
-        '503':
-          $ref: '#/components/responses/CoordinatorUnavailable'
+        '501':
+          description: Writer routing is unsupported in the local disk edition.
+
   /v1/imports:
     post:
       summary: Upload CSV or JSONL and start a resumable bulk import task.
@@ -802,7 +899,11 @@ paths:
   /v1/tenants:
     get:
       summary: List tenants.
+      description: Optional limit, q and cursor bound detail reads to the page. The store still reads the ID registry; the router reads the catalog and loads only selected tenant details from their owning shards with routing epochs. Without paging parameters the original full list remains available.
       parameters:
+        - $ref: '#/components/parameters/TenantListLimit'
+        - $ref: '#/components/parameters/TenantListQuery'
+        - $ref: '#/components/parameters/TenantListCursor'
         - name: include_legacy
           in: query
           required: false
@@ -823,10 +924,18 @@ paths:
               schema:
                 type: object
                 properties:
+                  total:
+                    type: integer
+                    description: Count across all matching pages before applying the cursor; present in paged mode.
+                  next_cursor:
+                    type: string
+                    description: Last returned tenant ID when more matches remain; absent on the final page.
                   tenants:
                     type: array
                     items:
                       $ref: '#/components/schemas/TenantInfo'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '503':
           $ref: '#/components/responses/CoordinatorUnavailable'
     post:
@@ -993,6 +1102,18 @@ paths:
       summary: Start a tenant backup task.
       parameters:
         - $ref: '#/components/parameters/TenantID'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                destination:
+                  type: string
+                  enum: [local, object]
+                  default: local
+                  description: Object captures a committed snapshot in the configured S3 backup repository. The completed task result contains an s3:// backup_key.
       responses:
         '202':
           description: Tenant backup task queued.
@@ -1006,6 +1127,40 @@ paths:
           $ref: '#/components/responses/Conflict'
         '503':
           $ref: '#/components/responses/CoordinatorUnavailable'
+  /v1/tenants/{tenant_id}/backups:
+    get:
+      summary: List completed object-storage snapshots for a source tenant, including after local data loss.
+      parameters:
+        - $ref: '#/components/parameters/TenantID'
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - in: query
+          name: cursor
+          schema:
+            type: string
+          description: next_cursor from the previous page; scoped to this tenant and configured repository.
+      responses:
+        '200':
+          description: Published manifests in lexicographic backup-key order, not time order.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [backups]
+                properties:
+                  backups:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ObjectBackup'
+                  next_cursor:
+                    type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
   /v1/tenants/{tenant_id}/restore:
     post:
       summary: Start a tenant restore task from a backup key.
@@ -1410,7 +1565,8 @@ paths:
                 $ref: '#/components/schemas/ReaderFreshness'
   /v1/control/reader-fleet-readiness:
     get:
-      summary: Aggregate reader heartbeat readiness for this tenant.
+      summary: Report local reader readiness for this tenant.
+      description: Compatibility route over process-local reader status records; it does not discover other instances or provide cluster readiness.
       parameters:
         - name: min_version
           in: query
@@ -1429,7 +1585,7 @@ paths:
           description: Heartbeat freshness window; default 30000.
       responses:
         '200':
-          description: Reader fleet readiness.
+          description: Local reader readiness in the compatibility fleet response format.
           content:
             application/json:
               schema:
@@ -1628,6 +1784,32 @@ paths:
           $ref: '#/components/responses/Conflict'
         '503':
           $ref: '#/components/responses/CoordinatorUnavailable'
+  /v1/backup-automation/reset:
+    post:
+      summary: Explicitly abandon the current automatic-backup retry checkpoint.
+      description: Preserves successful backup history and remote snapshots. An enabled policy starts a fresh capture on its next maintenance tick. Refuses while any backup task for the tenant is active.
+      responses:
+        '200':
+          description: Reset scheduling state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupAutomationStatus'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /v1/backup-automation:
+    get:
+      summary: Get the last observed automatic backup cycle for the current tenant.
+      description: Configure scheduling through tenant-config.backup. Status updates on maintenance ticks; inspect task_id through the task API for current progress.
+      responses:
+        '200':
+          description: Durable backup scheduling state, or an empty initial state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupAutomationStatus'
+        '503':
+          $ref: '#/components/responses/CoordinatorUnavailable'
   /v1/tenant-config:
     get:
       summary: Get tenant runtime config overrides.
@@ -1786,12 +1968,35 @@ components:
       type: apiKey
       in: header
       name: X-Tenant-ID
-      description: Tenant routing metadata injected by a trusted gateway; this header is not proof of identity.
+      description: Tenant routing metadata injected by a trusted gateway; this header is not proof of identity. When present, lifecycle paths and create/clone targets must match it, and restore backup sources must belong to that tenant. A private platform restore without this header must explicitly declare source_tenant_id for cross-tenant migration; otherwise the source must match the target. The gateway must authenticate and isolate access independently.
   parameters:
+    TenantListLimit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 50
+      description: Supplying limit, q or cursor enables bounded tenant paging; when none are supplied the original unpaged response is retained. Only page tenant details are loaded.
+    TenantListQuery:
+      name: q
+      in: query
+      schema:
+        type: string
+        maxLength: 128
+      description: Case-insensitive substring of tenant ID, at most 128 UTF-8 bytes; names and metadata are not searched.
+    TenantListCursor:
+      name: cursor
+      in: query
+      schema:
+        type: string
+      description: Last tenant ID from the previous page. IDs use ascending case-sensitive order. Reuse the same q; pages are live and concurrent inserts before the cursor require restarting at page one.
     TenantID:
       name: tenant_id
       in: path
       required: true
+      description: Must match X-Tenant-ID when the trusted gateway supplies that header.
       schema:
         type: string
     Kind:
@@ -1913,7 +2118,7 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
     Conflict:
-      description: The expected version changed or another writer still owns the idempotency key. A 1.3 WAL-accepted request does not become terminally failed because an internal CAS retry budget was exhausted; it remains under owner recovery/retry.
+      description: The expected version changed or another request is processing the idempotency key. Resolve version preconditions; retain the same key when retrying the same request.
       content:
         application/json:
           schema:
@@ -1925,7 +2130,7 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
     CoordinatorUnavailable:
-      description: A required coordinator or object-store dependency is unavailable for the synchronous operation; writes never fall back to local coordination. In 1.3 WAL mode, locally durable ingest acceptance may continue until the WAL high-water policy is reached.
+      description: The local storage or recovery state does not permit the operation. Check service readiness and disk health.
       headers:
         Retry-After:
           schema:
@@ -1936,13 +2141,83 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
   schemas:
+    DataShard:
+      type: object
+      required: [id, cluster_id, peers]
+      properties:
+        id:
+          type: string
+        cluster_id:
+          type: string
+        peers:
+          type: object
+          minProperties: 3
+          description: Positive node IDs mapped to distinct private HTTP origins.
+          additionalProperties:
+            type: string
+            format: uri
+    ShardPlacement:
+      type: object
+      required: [tenant_id, shard_id, epoch, state]
+      properties:
+        tenant_id:
+          type: string
+        shard_id:
+          type: string
+        epoch:
+          type: integer
+          format: int64
+          minimum: 1
+        state:
+          type: string
+          enum: [assigning, active, moving, activating, cancelling]
+        move:
+          type: object
+          required: [id, source, target, epoch, phase]
+          properties:
+            id:
+              type: string
+            source:
+              type: string
+            target:
+              type: string
+            epoch:
+              type: integer
+              format: int64
+            phase:
+              type: string
+              enum: [copy, activate, cleanup, cancel, discard]
+            error:
+              type: string
+              description: Last attempt's error; the coordinator retries until progress or explicit cancellation.
+    ShardCatalog:
+      type: object
+      required: [version, shards, tenants]
+      properties:
+        total:
+          type: integer
+          description: Matching placement count, present in paged mode.
+        next_cursor:
+          type: string
+          description: Last returned tenant ID if more placements remain.
+        version:
+          type: integer
+          format: int64
+        shards:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/DataShard'
+        tenants:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/ShardPlacement'
     CoordinatorStatus:
       type: object
       required: [backend, available, schema_version, tenants, outbox_backlog, derived_backlog, max_legacy_mirror_lag, checked_at]
       properties:
         backend:
           type: string
-          enum: [local, postgres]
+          enum: [local]
         available:
           type: boolean
         schema_version:
@@ -1987,6 +2262,22 @@ components:
           $ref: '#/components/schemas/CoordinatorStatus'
         build:
           $ref: '#/components/schemas/BuildInfo'
+        raft:
+          type: object
+          description: Present only in Raft HA. Liveness does not imply leader readiness.
+          properties:
+            node_id:
+              type: integer
+            leader_id:
+              type: integer
+            applied_index:
+              type: integer
+            ready:
+              type: boolean
+            error:
+              type: string
+            snapshot_error:
+              type: string
     ProcessReadiness:
       type: object
       required: [status, mode, coordination, object_store, build]
@@ -2062,6 +2353,10 @@ components:
             - write_admission_queue_timeout
             - write_backpressure
             - request_timeout
+            - raft_unavailable
+            - write_outcome_unknown
+            - tenant_generation_changed
+            - ingest_queue_full
             - request_canceled
         message:
           type: string
@@ -2114,48 +2409,6 @@ components:
           description: Optional direct commit idempotency key. Same key must reuse the same request body.
         mutations:
           $ref: '#/components/schemas/Mutations'
-    AsyncCommitRequest:
-      type: object
-      required: [mutations]
-      properties:
-        mutations:
-          $ref: '#/components/schemas/Mutations'
-    AsyncCommitResult:
-      type: object
-      required: [accepted, buffered_requests, buffered_mutations, buffered_effective_requests, buffered_effective_mutations, buffered_duplicate_mutations, buffered_bytes, flush_triggered]
-      properties:
-        accepted:
-          type: boolean
-          description: True when the request was accepted, including no-op responses.
-        noop:
-          type: boolean
-          description: True when no-op mode discarded the request without processing it.
-        buffered_requests:
-          type: integer
-          description: Requests currently buffered or being flushed for this tenant.
-        buffered_mutations:
-          type: integer
-          description: Mutations accepted before exact duplicate coalescing for this tenant.
-        buffered_effective_requests:
-          type: integer
-          description: Requests that contributed at least one effective mutation to the current tenant batches.
-        buffered_effective_mutations:
-          type: integer
-          description: Mutations retained after exact duplicate coalescing for the current tenant batches.
-        buffered_duplicate_mutations:
-          type: integer
-          description: Exact duplicate upserts removed from the current tenant batches.
-        buffered_bytes:
-          type: integer
-          format: int64
-          description: Approximate JSON bytes currently buffered or being flushed for this tenant.
-        flush_triggered:
-          type: boolean
-          description: Whether this request crossed a threshold and started a background flush.
-        flush_deadline:
-          type: string
-          format: date-time
-          description: Scheduled flush deadline when the request remains pending.
     CommitResult:
       type: object
       properties:
@@ -2178,9 +2431,10 @@ components:
           description: True when no-op mode discarded the request without processing it.
         idempotent_replay:
           type: boolean
-        data_md5:
+        data_hash:
           type: string
-          description: MD5 of the canonical logical graph content, encoded as 32 hexadecimal characters.
+          description: Logical graph digest with an algorithm prefix. Independent of version and operational timestamps.
+          pattern: "^sha256-shards-v2:[0-9a-f]{64}$"
         suppressed:
           type: array
           items:
@@ -2210,12 +2464,12 @@ components:
             type: string
         upsert_entity_types:
           type: array
-          description: GGraphDB 1.1 alias of upsert_ci_types; both forms cannot appear together.
+          description: Alias of upsert_ci_types; both forms cannot appear together.
           items:
             $ref: '#/components/schemas/CIType'
         delete_entity_types:
           type: array
-          description: GGraphDB 1.1 alias of delete_ci_types.
+          description: Alias of delete_ci_types.
           items:
             type: string
         upsert_relation_types:
@@ -2557,7 +2811,7 @@ components:
           type: array
           items: {}
         default: {}
-      description: Relation properties intentionally do not support merge_strategy, indexed, or unique in 1.1.
+      description: Relation properties intentionally do not support merge_strategy, indexed, or unique.
     RelationSchemaCatalog:
       type: object
       properties:
@@ -2649,7 +2903,7 @@ components:
         expected_version:
           type: integer
           minimum: 0
-          description: Optional tenant graph version precondition, evaluated when the WAL request is committed rather than when its 202 response is returned. In local and PostgreSQL WAL modes, at least two contiguous non-atomic requests from one writer with the same value in one flush compare it once against the common flush baseline and receive independent consecutive versions in WAL order when changed. Requests with different values use separate WAL-order groups; a single CAS request, atomic request, or no-expected-version request with preconditions is isolated. A stale PostgreSQL losing cohort is terminally rejected as a cohort after head reload; it is not merged with another writer's payload.
+          description: Optional graph version precondition evaluated at commit, not WAL acceptance. Contiguous non-atomic requests with identical expected versions compare against the same flush baseline and receive independent consecutive versions when changed. Atomic requests, different expected versions, or unversioned preconditions create isolation barriers. A stale expected version is rejected without publishing a graph version.
         failure_mode:
           type: string
           enum: [best_effort, atomic]
@@ -2758,7 +3012,7 @@ components:
       properties:
         writer_id:
           type: string
-          description: Stable GRAPHDB_INSTANCE_ID of the writer that owns the local WAL.
+          description: Stable GRAPHDB_INSTANCE_ID of the standalone WAL owner, or the stable cluster writer ID in Raft HA.
         source:
           type: string
         collector_id:
@@ -2767,10 +3021,16 @@ components:
           type: string
         state:
           type: string
-          enum: [accepted]
+          enum: [accepted, committed, failed]
         durability:
           type: string
-          enum: [durable, memory]
+          enum: [durable, memory, raft_majority]
+        generation:
+          type: integer
+          description: Tenant incarnation in Raft HA; pair later min_version reads with this generation.
+        accepted_lsn:
+          type: integer
+          description: Raft log index for HA acceptance.
         accepted_at:
           type: string
           format: date-time
@@ -2779,7 +3039,7 @@ components:
           format: date-time
         status_url:
           type: string
-          description: Owner-routed status resource. In 1.3 PostgreSQL-CAS WAL mode this uses /v1/ingest/writers/{writer_id}/{source}/{collector_id}/{batch_id}.
+          description: 'Local batch status resource: /v1/ingest/batches/{source}/{collector_id}/{batch_id}.'
     IngestBatchStatus:
       type: object
       required: [tenant_id, source, collector_id, batch_id, state, durability]
@@ -2797,7 +3057,7 @@ components:
           enum: [accepted, prepared, published, retrying, committed, failed]
         durability:
           type: string
-          enum: [durable, memory]
+          enum: [durable, memory, raft_majority]
         accepted_lsn:
           type: integer
         accepted_at:
@@ -2811,7 +3071,7 @@ components:
           format: date-time
         status_url:
           type: string
-          description: Optional owner-routed status resource. Clients must retain the status_url from the 202 response or Location header because a finalized status response may omit this convenience field.
+          description: Optional local batch status resource. Clients must retain the status_url from the 202 response or Location header because a finalized status response may omit this convenience field.
         writer_id:
           type: string
           description: Stable GRAPHDB_INSTANCE_ID of the WAL owner, when this batch was accepted through WAL.
@@ -3336,6 +3596,8 @@ components:
     EdgeShardSpec:
       type: object
       properties:
+        adjacency_root:
+          $ref: '#/components/schemas/AdjacencyRoot'
         relation_type:
           type: string
         shard:
@@ -3356,6 +3618,40 @@ components:
         content_hash:
           type: string
         schema_hash:
+          type: string
+    AdjacencyRoot:
+      type: object
+      description: Optional copy-on-write adjacency tree, available in v2.4.0 through explicit format rollout and index rebuild. Payload pages remain ordered by edge ID.
+      required: [key, hash, count, height, bytes, first, last]
+      properties:
+        key:
+          type: string
+          description: Immutable object key relative to the configured storage prefix.
+        hash:
+          type: string
+          description: SHA-256 of the encoded node.
+        count:
+          type: integer
+          minimum: 1
+        height:
+          type: integer
+          minimum: 0
+          maximum: 32
+        bytes:
+          type: integer
+          minimum: 1
+        first:
+          $ref: '#/components/schemas/AdjacencyTuple'
+        last:
+          $ref: '#/components/schemas/AdjacencyTuple'
+    AdjacencyTuple:
+      type: object
+      description: Endpoint and edge ID are compared as separate string fields.
+      required: [endpoint, id]
+      properties:
+        endpoint:
+          type: string
+        id:
           type: string
     EntityPageSpec:
       type: object
@@ -3407,11 +3703,13 @@ components:
           type: integer
         catalog_version:
           type: integer
+        updating:
+          type: boolean
+          description: An ordered local index update is still running or queued. Automatic maintenance defers a redundant rebuild until it finishes.
         issues:
           type: array
           items:
-            type: object
-            additionalProperties: true
+            type: string
     ReaderFreshness:
       type: object
       properties:
@@ -3916,12 +4214,46 @@ components:
           properties:
             target_tenant_id:
               type: string
+    ObjectBackup:
+      type: object
+      required: [format, tenant_id, backup_id, version, created_at, snapshot_key, bytes, sha256, backup_key]
+      properties:
+        automatic:
+          type: boolean
+          description: Only automatic backups are eligible for configured retention.
+        format:
+          type: string
+          enum: [graphdb-object-snapshot-v1]
+        tenant_id:
+          type: string
+        backup_id:
+          type: string
+        version:
+          type: integer
+          format: int64
+        created_at:
+          type: string
+          format: date-time
+        snapshot_key:
+          type: string
+        bytes:
+          type: integer
+          format: int64
+        sha256:
+          type: string
+        backup_key:
+          type: string
+          description: s3:// URI accepted by restore and restore-drill in the configured repository.
     TenantRestoreRequest:
       type: object
       required: [backup_key]
       properties:
+        source_tenant_id:
+          type: string
+          description: Defaults to the target tenant. An alternate source is allowed only for private platform calls without a tenant header; tenant-scoped callers cannot override their authenticated source. Generic restore tasks use params.required_source_tenant.
         backup_key:
           type: string
+          description: Local backup key or s3:// manifest URI from an object backup task or backup listing. Remote files are verified before changing the target.
         overwrite:
           type: boolean
         dry_run:
@@ -3929,6 +4261,9 @@ components:
     TenantRestoreDrillRequest:
       type: object
       properties:
+        source_tenant_id:
+          type: string
+          description: Defaults to the task tenant. Private platform calls may explicitly name another backup source; tenant-scoped calls cannot override their authenticated source.
         backup_key:
           type: string
           description: Optional backup result key or backup manifest key. If omitted, the drill creates a fresh backup first.
@@ -4001,9 +4336,71 @@ components:
           type: boolean
         config:
           $ref: '#/components/schemas/TenantConfig'
+    BackupAutomationStatus:
+      type: object
+      properties:
+        task_id:
+          type: string
+        next_run:
+          type: string
+          format: date-time
+        last_success:
+          type: string
+          format: date-time
+        last_backup_key:
+          type: string
+        last_drill:
+          type: string
+          format: date-time
+        consecutive_failures:
+          type: integer
+        last_error:
+          type: string
+    TenantBackupConfig:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+          default: false
+        interval_seconds:
+          type: integer
+          minimum: 60
+          maximum: 31536000
+          default: 86400
+        keep_count:
+          type: integer
+          minimum: 0
+          maximum: 1000
+          default: 30
+          description: Zero disables count retention. Manual backups and the newest automatic backup are protected.
+        max_age_seconds:
+          type: integer
+          minimum: 0
+          maximum: 315360000
+          default: 2592000
+          description: Zero disables age retention. Age is measured from snapshot capture.
+        retry_initial_seconds:
+          type: integer
+          minimum: 1
+          maximum: 86400
+          default: 60
+        retry_max_seconds:
+          type: integer
+          minimum: 1
+          maximum: 86400
+          default: 3600
+          description: Must be at least retry_initial_seconds.
+        restore_drill_interval_seconds:
+          type: integer
+          minimum: 0
+          maximum: 315360000
+          default: 0
+          description: Zero disables restore drills. Enabled drills rebuild and audit the newly uploaded snapshot in disposable local storage.
     TenantConfig:
       type: object
       properties:
+        backup:
+          $ref: '#/components/schemas/TenantBackupConfig'
         backpressure:
           type: object
           properties:

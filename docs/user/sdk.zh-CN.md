@@ -5,14 +5,14 @@
 GGraphDB 提供基于 HTTP API 的轻量 Go 和 Python SDK。SDK 不导入服务端
 `internal` 包，可以安全地 vendoring 到采集器、内部服务和运维工具。
 
-1.3 SDK 已对齐当前 ingest 合同。两套 SDK 都保留 direct 模式的终态
-`200/207` 结果，并提供 WAL 的 `202` acceptance、`Location`/owner status
+当前 SDK 已对齐当前 ingest 合同。两套 SDK 都保留 direct 模式的终态
+`200/207` 结果，并提供 WAL 的 `202` acceptance、`Location`/local status
 资源、轮询/等待，以及 ingest CAS、条件和 atomic 选项。Go 和 Python SDK
-包版本均为 `1.3.2`。
+包版本均为 `2.3.9`。
 
 SDK 覆盖：
 
-- 租户生命周期基础操作；
+- 租户生命周期、S3 快照备份恢复和备份自动化状态/重置；
 - 直接 commit、批量 ingest 和 CSV/JSONL 导入；
 - 实体类型别名和关系属性 schema；
 - source policy 和 tenant config；
@@ -21,6 +21,21 @@ SDK 覆盖：
 - saved query 和运行中查询控制；
 - task、索引健康/重建、reader freshness、writer lease、审计/修复；
 - 带错误码和重试提示的结构化 API 错误。
+
+SDK 不自动重试结果不确定的变更，也不自动保存 Raft 租户代次。HA 的 `min_version` 读取须保存写响应的 `X-GraphDB-Tenant-Generation`，并传 `X-GraphDB-Read-Generation`；需要响应头时使用 HTTP 客户端显式处理。集群管理、迁移和滚动升级使用专用 API/脚本，见 [Raft 运维](../raft-operations.zh-CN.md)。
+
+2.3.9 起，恢复默认只接受同租户备份。私有平台跨租户迁移须显式声明来源，
+Python 使用 `restore_tenant("target", backup_key, source_tenant_id="source")`，
+Go 使用 `RestoreTenantFromSource(ctx, "target", "source", backupKey, false, false)`。
+这些平台请求不带租户头；受限租户调用方无法覆盖来源。见[对象备份](../object-backup.zh-CN.md)。
+
+## 租户分页
+
+Go 使用 `ListTenantPage(ctx, TenantListOptions{Limit: 25, Query: "team"})`；Python
+使用 `list_tenants(limit=25, q="team")`。返回匹配总数 `total` 和可选的 `next_cursor`；
+保持搜索条件，用最后一条租户 ID 请求下一页。Go 的零 limit 默认 50，服务端接受
+1–200 条。原 Go `ListTenants` 和不传分页参数的 Python 调用保持全量行为。搜索匹配
+ID，不匹配名称；历史发现需显式启用，会扫描存储对象。分页读取实时数据。
 
 ## Go SDK
 
@@ -43,11 +58,11 @@ if err != nil {
 }
 ```
 
-读写分离时使用不同客户端：
+可以使用不同客户端配置，但它们应指向同一个单机服务或已鉴权的 HA 入口；不提供独立 reader/writer 进程：
 
 ```go
 writer, _ := graphdb.NewClient("http://127.0.0.1:38080", graphdb.WithTenant("demo"))
-reader, _ := graphdb.NewClient("http://127.0.0.1:38081", graphdb.WithTenant("demo"))
+reader, _ := graphdb.NewClient("http://127.0.0.1:38080", graphdb.WithTenant("demo"))
 ```
 
 ### Go：直接 Commit
@@ -121,11 +136,11 @@ if err != nil {
 fmt.Println(result.Version, result.ErrorCode, result.Applied, result.Failed)
 ```
 
-需要非阻塞地接收 WAL 时使用 `SubmitIngest`，并保存返回的 owner URL。direct
+需要非阻塞地接收 WAL 时使用 `SubmitIngest`，并保存返回的 status URL。direct
 模式会在 `Result` 中返回终态结果（状态为 `200` 或 `207`）；WAL 模式会在
 `Accepted` 中返回 durable acceptance（状态为 `202`）。`SubmitIngest` 优先
 读取 `status_url`，没有时使用 HTTP `Location` header，因此可以把状态请求
-路由给 owner writer：
+路由给 本地服务：
 
 ```go
 submission, err := writer.SubmitIngest(ctx, request)
@@ -152,7 +167,7 @@ if submission.StatusCode == 202 {
 失败会在 `IngestResult.ErrorCode` 中返回：`version_conflict`、
 `precondition_failed`、`atomic_validation_failed` 或 `atomic_suppressed`。
 
-### Go：Schema 与文件导入（兼容 1.1）
+### Go：Schema 与文件导入（2.0）
 
 ```go
 catalog, err := writer.PutRelationSchema(ctx, graphdb.RelationSchema{
@@ -306,12 +321,12 @@ print(result["version"], result.get("error_code"), result["applied"], result["fa
 
 `ingest` 是阻塞式兼容便利调用：服务端先以 `202` 确认 WAL 请求时，它会等待
 终态结果。需要显式接收并轮询时，使用 `submit_ingest`，保存返回的
-`status_url`/owner 信息，再调用 `get_ingest_status` 或 `wait_ingest`。direct
+`status_url`/实例信息，再调用 `get_ingest_status` 或 `wait_ingest`。direct
 模式返回 HTTP `200` 或 `207` 的终态结果；WAL 模式返回 HTTP `202` acceptance。
 终态响应可能包含 `error_code`：`version_conflict`、`precondition_failed`、
 `atomic_validation_failed` 或 `atomic_suppressed`。
 
-### Python：Schema 与文件导入（兼容 1.1）
+### Python：Schema 与文件导入（2.0）
 
 ```python
 catalog = writer.put_relation_schema("cites", {
@@ -463,7 +478,7 @@ freshness = reader.reader_freshness()
 - 始终设置 `idempotency_key`；
 - 429 时遵守 SDK 重试提示，用相同 payload 和相同 key 重试；
 - 将 WAL `202` 视为 durable takeover，而不是已提交图版本；在将 mutation
-  视为 committed 前轮询 owner 路由的 status URL（或使用阻塞式 ingest helper）；
+  视为 committed 前轮询 本地的 status URL（或使用阻塞式 ingest helper）；
 - `idempotency_conflict` 表示 payload 不同，除非 payload 与原请求完全一致，
   不要继续使用同一个 key；
 - 被抑制的 source-priority 冲突会在成功响应中返回，不会成为 SDK 异常。

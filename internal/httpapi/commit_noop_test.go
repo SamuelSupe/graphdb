@@ -20,11 +20,9 @@ func TestHTTPCommitNoopSkipsBusinessLogic(t *testing.T) {
 	}
 	recorder := installSpanRecorder(t)
 	server := &Server{
-		Store: store,
-		Mode:  "reader",
-		AsyncCommitConfig: AsyncCommitConfig{
-			Noop: true,
-		},
+		Store:      store,
+		Mode:       "reader",
+		CommitNoop: true,
 	}
 	request := httptest.NewRequest(http.MethodPost, "/v1/commits", strings.NewReader("{not-json"))
 	request.Header.Set("X-Tenant-ID", "tenant-a")

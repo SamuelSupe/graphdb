@@ -1,5 +1,7 @@
 # GGraphDB 1.3.4 performance report
 
+> 历史记录 / Historical record: 本文保留当时构建、版本及 PASS/FAIL/未运行结论。当前使用说明与发行状态见[文档入口](README.md)。
+
 This report records the bounded source-level optimizations included in the
 v1.3.4 release candidate. It is not an end-to-end capacity or production SLO
 claim.

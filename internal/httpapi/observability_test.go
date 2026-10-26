@@ -144,7 +144,8 @@ func TestSuccessfulWALIngestHTTPLogsAreSampledButFailuresAreNot(t *testing.T) {
 	var logs bytes.Buffer
 	obs := observability.New(&logs, 0)
 	status := http.StatusAccepted
-	handler := (&Server{Observability: obs}).observeHTTP(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	handler := (&Server{Observability: obs}).observeHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Pattern = "POST /v1/ingest/batches"
 		w.WriteHeader(status)
 	}))
 

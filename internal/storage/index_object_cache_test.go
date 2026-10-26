@@ -139,6 +139,17 @@ func TestIndexObjectCacheAvoidsRepeatedFieldIndexReads(t *testing.T) {
 }
 
 func TestIndexObjectMemoryCacheHonorsByteLimit(t *testing.T) {
+	store := NewTenantStore(NewMemoryStore(), "test")
+	page := EntityPageData{TenantID: "tenant-a", Shard: "00", Version: 1}
+	store.ConfigureIndexObjectCache(IndexObjectCacheConfig{MaxEntries: 16, MaxBytes: 2 * estimateEntityPageBytes(page)})
+	store.putCachedEntityPage("tenant-a", 1, "page-a", "hash-a", "schema", page, "")
+	store.putCachedEntityPage("tenant-a", 1, "page-b", "hash-b", "schema", page, "")
+	if _, _, ok := store.cachedEntityPage("tenant-a", 1, "page-a", "hash-a", "schema"); ok {
+		t.Fatal("decoded pages ignored the configured byte budget")
+	}
+	if _, _, ok := store.cachedEntityPage("tenant-a", 1, "page-b", "hash-b", "schema"); !ok {
+		t.Fatal("decoded page eviction discarded the newest page")
+	}
 	cache := newIndexObjectCache(10)
 	cache.maxBytes = 420
 	cache.put("first", cachedIndexObject{data: make([]byte, 300), meta: ObjectMeta{Key: "first"}})
@@ -226,14 +237,14 @@ func TestIndexObjectCacheAvoidsRepeatedEdgeShardReads(t *testing.T) {
 	}
 }
 
-func TestIndexObjectCacheAvoidsRepeatedEntityPageReadsAcrossScanPages(t *testing.T) {
+func TestIndexObjectCacheAvoidsRepeatedEntityPageReadsAndIsolatesResults(t *testing.T) {
 	ctx := context.Background()
 	base := NewMemoryStore()
 	store := NewTenantStore(base, "test")
 	ids := sameEntityShardIDs(t, "host:cache-page-", 2)
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
 		UpsertEntities: []graph.Entity{
-			{ID: ids[0], Kind: "host"},
+			{ID: ids[0], Kind: "host", Fields: graph.Fields{"labels": map[string]any{"values": []any{"original"}}}},
 			{ID: ids[1], Kind: "host"},
 		},
 	}, CommitOptions{}); err != nil {
@@ -255,7 +266,21 @@ func TestIndexObjectCacheAvoidsRepeatedEntityPageReadsAcrossScanPages(t *testing
 	if err != nil || len(second.Entities) != 1 {
 		t.Fatalf("second page=%#v err=%v", second, err)
 	}
-	pageKey := store.parquetEntityPageVersionKey("tenant-a", catalog.Version, entityShardID(ids[0]))
+	for _, fields := range [][]string{nil, {"fields.labels"}} {
+		lookup := &PersistedIndexLookup{Store: store, TenantID: "tenant-a", Version: catalog.Version, Catalog: catalog}
+		entities, ok, err := lookup.GetEntities(ctx, ids, fields)
+		if err != nil || !ok || len(entities) != len(ids) {
+			t.Fatalf("batch lookup entities=%#v ok=%v err=%v", entities, ok, err)
+		}
+		entities[ids[0]].Fields["labels"].(map[string]any)["values"].([]any)[0] = "changed"
+		for _, reader := range []*PersistedIndexLookup{lookup, {Store: store, TenantID: "tenant-a", Version: catalog.Version, Catalog: catalog}} {
+			entity, ok, err := reader.GetEntity(ctx, ids[0], fields)
+			if err != nil || !ok || entity.Fields["labels"].(map[string]any)["values"].([]any)[0] != "original" {
+				t.Fatalf("lookup result changed cached page: entity=%#v ok=%v err=%v", entity, ok, err)
+			}
+		}
+	}
+	pageKey := requireIndexObjectKey(t, requireEntityPageSpec(t, catalog, entityShardID(ids[0])).Objects, "page")
 	if got := counting.GetWithMetaCount(pageKey); got != 1 {
 		t.Fatalf("entity page GetWithMeta count = %d, want one object-store read", got)
 	}

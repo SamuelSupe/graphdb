@@ -47,7 +47,7 @@ func TestIngestRecoveryPrunedPreparedBatch(t *testing.T) {
 					}
 					config.WAL.SegmentBytes = max(config.WAL.SegmentBytes, int64(len(payload)+ingestWALHeaderBytes+ingestWALChecksumBytes))
 				}
-				wal, _, err := OpenIngestWAL(config.WAL)
+				wal, _, err := openIngestWALRecords(config.WAL)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -100,8 +100,8 @@ func TestIngestRecoveryPrunedPreparedBatch(t *testing.T) {
 				if err := wal.Close(); err != nil {
 					t.Fatal(err)
 				}
-				var index ingestRecoveryIndex
-				if _, _, _, err := scanIngestWAL(config.WAL.Dir, index.visit); err != nil {
+				var index ingestRecovery
+				if _, _, _, err := scanIngestWAL(config.WAL.Dir, index.apply); err != nil {
 					t.Fatal(err)
 				}
 				if err := index.validate(); err != nil {
@@ -111,8 +111,8 @@ func TestIngestRecoveryPrunedPreparedBatch(t *testing.T) {
 					t.Fatalf("pending=%d unmatched=%d, want only B pending", len(index.pending), len(index.unmatchedPrepared))
 				}
 				pendingB := index.pending[envelopes[1].RecordID]
-				if pendingB == nil || pendingB.envelope.Prepared == nil || pendingB.envelope.Prepared.Commit != nil || len(pendingB.envelope.Request.Items) != 0 {
-					t.Fatal("pending B lost its prepared metadata or eagerly retained graph payloads")
+				if pendingB == nil || pendingB.envelope.Prepared == nil || pendingB.envelope.Prepared.Commit == nil || len(pendingB.envelope.Request.Items) == 0 {
+					t.Fatal("pending B lost its accepted or prepared payload")
 				}
 				var calls atomic.Int32
 				store := &recoveryTestStore{TenantStore: NewTenantStore(NewMemoryStore(), "test")}
@@ -181,14 +181,14 @@ func TestIngestRecoveryUnmatchedPreparedRequiresSubsequentTerminal(t *testing.T)
 		{"missing_record_id_even_with_terminal", []step{{IngestWALPrepared, prepared("", plan)}, final}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var index ingestRecoveryIndex
+			var index ingestRecovery
 			var err error
 			for i, step := range tc.steps {
 				data, marshalErr := json.Marshal(step.payload)
 				if marshalErr != nil {
 					t.Fatal(marshalErr)
 				}
-				err = index.visit(IngestWALRecord{Type: step.kind, LSN: uint64(100 + i), Payload: data})
+				err = index.apply(IngestWALRecord{Type: step.kind, LSN: uint64(100 + i), Payload: data})
 				if err != nil {
 					break
 				}
@@ -209,7 +209,7 @@ func TestIngestRecoveryUnmatchedPreparedRequiresSubsequentTerminal(t *testing.T)
 
 func TestIngestRecoveryUnresolvedPreparedFailsBeforeInstall(t *testing.T) {
 	config := testIngestServiceConfig(t)
-	wal, _, err := OpenIngestWAL(config.WAL)
+	wal, _, err := openIngestWALRecords(config.WAL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +238,7 @@ func TestIngestRecoveryUnresolvedPreparedFailsBeforeInstall(t *testing.T) {
 	if calls.Load() != 0 {
 		t.Fatal("replay started before recovery validation")
 	}
-	wal, records, err := OpenIngestWAL(config.WAL)
+	wal, records, err := openIngestWALRecords(config.WAL)
 	if err != nil {
 		t.Fatalf("failed startup left WAL locked or damaged: %v", err)
 	}
@@ -259,7 +259,7 @@ func TestIngestRecoveryUnresolvedPreparedFailsBeforeInstall(t *testing.T) {
 
 func TestIngestRecoveryPrunedPreparedStillValidatesTerminalChecksum(t *testing.T) {
 	config := testIngestServiceConfig(t)
-	wal, _, err := OpenIngestWAL(config.WAL)
+	wal, _, err := openIngestWALRecords(config.WAL)
 	if err != nil {
 		t.Fatal(err)
 	}

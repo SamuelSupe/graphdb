@@ -4,9 +4,14 @@
 
 | Version | Security fixes |
 | --- | --- |
-| 1.1.x | Yes |
-| 1.0.x | Critical compatibility and migration fixes during the 1.1 rollout |
+| 2.x | Yes; use the latest 2.x release |
+| 1.x / local prereleases | Superseded by 2.x; no migration support |
 | Older | No |
+
+See [the latest stable release](https://github.com/SamuelSupe/graphdb/releases/latest) and its release validation record.
+Security fixes are delivered in the current 2.x release line; separate patch
+backports to each older minor version are not promised. Current version and data
+compatibility are documented in [version boundaries](docs/naming-and-compatibility.md).
 
 ## Reporting A Vulnerability
 
@@ -27,11 +32,12 @@ disclosure.
 
 ## Deployment Boundary
 
-GGraphDB does not authenticate callers itself. `X-Tenant-ID` is routing metadata,
-not identity. Production deployments must use the controls in
+Business APIs rely on gateway authentication and authorization. `X-Tenant-ID` is
+routing metadata, not identity. Private Raft, catalog and router administration
+validate their shared Bearer token; this does not provide per-user tenant authorization. Production deployments must use the controls in
 [docs/security-deployment.md](docs/security-deployment.md), including TLS,
 authentication, tenant-header replacement, RBAC, listener isolation, and
 credential scoping.
 
-Never attach object-store data, PostgreSQL coordination rows, access tokens, or
+Never attach object-store data, access tokens, or
 customer graph exports to a public report.

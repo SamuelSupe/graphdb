@@ -1,5 +1,7 @@
 # GGraphDB Usage Manual
 
+Applies to **GGraphDB 2.4.2**; see [release validation](../validation-v2.4.2.md) and [version boundaries](../naming-and-compatibility.md).
+
 [中文](usage-manual.zh-CN.md)
 
 This manual gives the shortest path from creating a tenant and writing general
@@ -128,8 +130,8 @@ for the complete structure.
 
 ## 5. Read-after-write consistency
 
-The `all` mode normally reads its own writes. In a writer/reader deployment,
-pass the write response version to a reader:
+The single-process `all` mode reads published writes. To require an explicit
+version, pass the write response version to the next request:
 
 ```sh
 curl -fsS "$BASE/v1/entities/person:alice?min_version=1" \

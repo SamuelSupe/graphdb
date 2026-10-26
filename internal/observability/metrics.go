@@ -18,12 +18,15 @@ var ingestGroupBuckets = []float64{1, 2, 4, 8, 16, 32, 64, 128, 256}
 var ingestSegmentBuckets = []float64{0, 1, 2, 4, 8}
 
 type Metrics struct {
-	mu sync.Mutex
+	mu           sync.Mutex
+	tenantLabels map[string]struct{}
 
-	httpRequests   map[string]float64
-	httpDuration   map[string]*histogram
-	objectDuration map[string]*histogram
-	objectWrites   map[string]float64
+	httpRequests        map[string]float64
+	httpDuration        map[string]*histogram
+	objectDuration      map[string]*histogram
+	objectWrites        map[string]float64
+	maintenanceDuration map[string]*histogram
+	maintenanceMemory   map[string]float64
 
 	queries              map[string]float64
 	queryDuration        map[string]*histogram
@@ -36,6 +39,7 @@ type Metrics struct {
 	readerCache          map[string]float64
 
 	writeBackpressure      map[string]float64
+	taskFailures           map[string]float64
 	writeAdmission         map[string]*histogram
 	writeRequests          map[string]float64
 	writeDuration          map[string]*histogram
@@ -94,6 +98,8 @@ func NewMetrics() *Metrics {
 		httpDuration:           map[string]*histogram{},
 		objectDuration:         map[string]*histogram{},
 		objectWrites:           map[string]float64{},
+		maintenanceDuration:    map[string]*histogram{},
+		maintenanceMemory:      map[string]float64{},
 		queries:                map[string]float64{},
 		queryDuration:          map[string]*histogram{},
 		slowQueries:            map[string]float64{},
@@ -104,6 +110,7 @@ func NewMetrics() *Metrics {
 		readerCatchupLatency:   map[string]*histogram{},
 		readerCache:            map[string]float64{},
 		writeBackpressure:      map[string]float64{},
+		taskFailures:           map[string]float64{},
 		writeAdmission:         map[string]*histogram{},
 		writeRequests:          map[string]float64{},
 		writeDuration:          map[string]*histogram{},
@@ -138,12 +145,35 @@ func NewMetrics() *Metrics {
 	}
 }
 
+func (m *Metrics) RecordMaintenanceMemory(pool string, bytes int64) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.maintenanceMemory[pool] = float64(bytes)
+}
+
+func (m *Metrics) RecordMaintenancePhase(phase string, duration time.Duration) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.observe(m.maintenanceDuration, phase, writeBuckets, duration.Seconds())
+}
+
 func (m *Metrics) RecordHTTPRequest(method string, route string, status int, duration time.Duration) {
 	if m == nil {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	switch method {
+	case "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE":
+	default:
+		method = "OTHER"
+	}
 	key := labelKey(method, route, strconv.Itoa(status))
 	m.httpRequests[key]++
 	m.observe(m.httpDuration, key, httpBuckets, duration.Seconds())
@@ -158,13 +188,24 @@ func (m *Metrics) RecordObjectStoreOperation(operation string, status string, du
 	m.observe(m.objectDuration, labelKey(operation, status), writeBuckets, duration.Seconds())
 }
 
-func (m *Metrics) RecordObjectStoreWrite(tenantID string, objectKind string, status string) {
+func (m *Metrics) RecordObjectStoreWrite(tenantID, objectKind, status string) {
 	if m == nil {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	tenantID = m.metricTenantLocked(tenantID)
 	m.objectWrites[labelKey(tenantID, objectKind, status)]++
+}
+
+func (m *Metrics) RecordTaskFailure(tenantID, taskType string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tenantID = m.metricTenantLocked(tenantID)
+	m.taskFailures[labelKey(tenantID, taskType)]++
 }
 
 func (m *Metrics) RecordWriteBackpressure(tenantID string, reason string) {
@@ -173,6 +214,7 @@ func (m *Metrics) RecordWriteBackpressure(tenantID string, reason string) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	tenantID = m.metricTenantLocked(tenantID)
 	m.writeBackpressure[labelKey(tenantID, reason)]++
 }
 
@@ -182,6 +224,7 @@ func (m *Metrics) RecordWriteAdmissionQueue(tenantID string, status string, dura
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	tenantID = m.metricTenantLocked(tenantID)
 	m.observe(m.writeAdmission, labelKey(tenantID, status), writeBuckets, duration.Seconds())
 }
 
@@ -220,6 +263,7 @@ func (m *Metrics) RecordManifestCASConflict(tenantID string) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	tenantID = m.metricTenantLocked(tenantID)
 	m.manifestConflicts[tenantID]++
 }
 
@@ -229,6 +273,7 @@ func (m *Metrics) RecordCommitTail(tenantID string, length int) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	tenantID = m.metricTenantLocked(tenantID)
 	m.commitTailLength[tenantID] = float64(length)
 }
 
@@ -238,6 +283,7 @@ func (m *Metrics) RecordCoordinatorCAS(tenantID string, status string) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	tenantID = m.metricTenantLocked(tenantID)
 	m.coordinatorCAS[labelKey(tenantID, status)]++
 }
 
@@ -247,6 +293,7 @@ func (m *Metrics) RecordCoordinatorHeadRevision(tenantID string, revision int64)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	tenantID = m.metricTenantLocked(tenantID)
 	if value := float64(revision); value > m.coordinatorHeads[tenantID] {
 		m.coordinatorHeads[tenantID] = value
 	}
@@ -285,6 +332,7 @@ func (m *Metrics) RecordQuery(tenantID string, op string, status string, duratio
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	tenantID = m.metricTenantLocked(tenantID)
 	key := labelKey(tenantID, op, status)
 	m.queries[key]++
 	m.observe(m.queryDuration, key, queryBuckets, duration.Seconds())
@@ -299,6 +347,7 @@ func (m *Metrics) RecordReadAdmissionQueue(tenantID string, status string, durat
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	tenantID = m.metricTenantLocked(tenantID)
 	m.observe(m.readAdmission, labelKey(tenantID, status), writeBuckets, duration.Seconds())
 }
 
@@ -308,6 +357,7 @@ func (m *Metrics) RecordReaderNotFresh(tenantID string, reason string) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	tenantID = m.metricTenantLocked(tenantID)
 	m.readerNotFresh[labelKey(tenantID, reason)]++
 }
 
@@ -317,6 +367,7 @@ func (m *Metrics) RecordReaderVisibleVersion(tenantID string, version int64) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	tenantID = m.metricTenantLocked(tenantID)
 	m.readerVisibleVersion[tenantID] = float64(version)
 }
 
@@ -326,6 +377,7 @@ func (m *Metrics) RecordReaderCatchup(tenantID string, status string, duration t
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	tenantID = m.metricTenantLocked(tenantID)
 	key := labelKey(tenantID, status)
 	m.readerCatchup[key]++
 	m.observe(m.readerCatchupLatency, key, queryBuckets, duration.Seconds())
@@ -337,6 +389,7 @@ func (m *Metrics) RecordReaderCache(tenantID string, status string) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	tenantID = m.metricTenantLocked(tenantID)
 	m.readerCache[labelKey(tenantID, status)]++
 }
 
@@ -346,6 +399,7 @@ func (m *Metrics) RecordSuppressed(tenantID string, resourceType string, count i
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	tenantID = m.metricTenantLocked(tenantID)
 	m.suppressed[labelKey(tenantID, resourceType)] += float64(count)
 }
 
@@ -355,6 +409,7 @@ func (m *Metrics) RecordIngestSuppressed(tenantID string, source string, count i
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	tenantID = m.metricTenantLocked(tenantID)
 	m.ingestSuppressed[labelKey(tenantID, source)] += float64(count)
 }
 
@@ -364,6 +419,7 @@ func (m *Metrics) RecordIngestSkipped(tenantID string, source string, reason str
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	tenantID = m.metricTenantLocked(tenantID)
 	m.ingestSkipped[labelKey(tenantID, source, reason)]++
 }
 
@@ -469,6 +525,7 @@ func (m *Metrics) RecordIndexHealth(tenantID string, status string, issues int) 
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	tenantID = m.metricTenantLocked(tenantID)
 	m.indexHealthChecks[labelKey(tenantID, status)]++
 	m.indexHealthStatus[tenantID] = status
 	m.indexHealthIssues[tenantID] = float64(issues)
@@ -482,6 +539,8 @@ func (m *Metrics) SnapshotPrometheus() []byte {
 	defer m.mu.Unlock()
 	var b bytes.Buffer
 	writeCounter(&b, "graphdb_http_requests_total", "HTTP requests by method, route and status.", []string{"method", "route", "status"}, m.httpRequests)
+	writeGaugeValues(&b, "graphdb_maintenance_estimated_bytes", "Estimated bytes charged to maintenance admission pools, not RSS.", []string{"pool"}, m.maintenanceMemory)
+	writeHistogram(&b, "graphdb_maintenance_phase_seconds", "Local maintenance wait and processing time.", []string{"phase"}, m.maintenanceDuration)
 	writeHistogram(&b, "graphdb_http_request_duration_seconds", "HTTP request latency.", []string{"method", "route", "status"}, m.httpDuration)
 	writeHistogram(&b, "graphdb_object_store_operation_seconds", "Object store operation latency.", []string{"operation", "status"}, m.objectDuration)
 	writeCounter(&b, "graphdb_object_writes_total", "Object store write attempts by tenant, object kind and status.", []string{"tenant", "object_kind", "status"}, m.objectWrites)
@@ -494,6 +553,7 @@ func (m *Metrics) SnapshotPrometheus() []byte {
 	writeCounter(&b, "graphdb_reader_catchup_total", "Reader request-time catch-up attempts by tenant and status.", []string{"tenant", "status"}, m.readerCatchup)
 	writeHistogram(&b, "graphdb_reader_catchup_seconds", "Reader request-time catch-up latency.", []string{"tenant", "status"}, m.readerCatchupLatency)
 	writeCounter(&b, "graphdb_reader_cache_total", "Reader cache events by tenant and status.", []string{"tenant", "status"}, m.readerCache)
+	writeCounter(&b, "graphdb_task_failures_total", "Tasks transitioning to failed in this process.", []string{"tenant", "type"}, m.taskFailures)
 	writeCounter(&b, "graphdb_write_backpressure_total", "Rejected writes by tenant and backpressure reason.", []string{"tenant", "reason"}, m.writeBackpressure)
 	writeHistogram(&b, "graphdb_write_admission_queue_seconds", "Write admission queue wait time.", []string{"tenant", "status"}, m.writeAdmission)
 	writeCounter(&b, "graphdb_write_requests_total", "Write requests by tenant, operation and status.", []string{"tenant", "operation", "status"}, m.writeRequests)
@@ -547,6 +607,10 @@ func writeScalar(b *bytes.Buffer, name string, help string, metricType string, v
 }
 
 func (m *Metrics) observe(values map[string]*histogram, key string, buckets []float64, value float64) {
+	observeHistogram(values, key, buckets, value)
+}
+
+func observeHistogram(values map[string]*histogram, key string, buckets []float64, value float64) {
 	h := values[key]
 	if h == nil {
 		h = &histogram{Buckets: append([]float64(nil), buckets...), Counts: make([]uint64, len(buckets)+1)}
@@ -677,4 +741,28 @@ func sortedKeysString(values map[string]string) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// Invalid or excess tenant labels are aggregated, never discarded. The same
+// process-wide bound covers all tenant metric families, including failed reads.
+func (m *Metrics) metricTenantLocked(tenant string) string {
+	if tenant == "" {
+		return ""
+	}
+	if len(tenant) > 128 || strings.IndexFunc(tenant, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-')
+	}) >= 0 {
+		return "__other__"
+	}
+	if _, ok := m.tenantLabels[tenant]; ok {
+		return tenant
+	}
+	if len(m.tenantLabels) >= 1024 {
+		return "__other__"
+	}
+	if m.tenantLabels == nil {
+		m.tenantLabels = make(map[string]struct{})
+	}
+	m.tenantLabels[tenant] = struct{}{}
+	return tenant
 }

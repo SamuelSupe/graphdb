@@ -1,7 +1,12 @@
 package graph
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"reflect"
 	"testing"
 	"time"
@@ -31,7 +36,7 @@ func TestApplyCommitStorageCopyKeepsSourceGraphImmutable(t *testing.T) {
 	}}}}); err != nil {
 		t.Fatalf("add source age: %v", err)
 	}
-	beforeHash, err := source.ContentMD5()
+	beforeHash, err := source.ContentHash()
 	if err != nil {
 		t.Fatalf("hash source: %v", err)
 	}
@@ -58,7 +63,7 @@ func TestApplyCommitStorageCopyKeepsSourceGraphImmutable(t *testing.T) {
 	if got := next.MatchFieldIndex("person", "age", []any{float64(32)}); len(got) != 1 {
 		t.Fatalf("next age index = %#v", got)
 	}
-	afterHash, err := source.ContentMD5()
+	afterHash, err := source.ContentHash()
 	if err != nil {
 		t.Fatalf("hash source after copy: %v", err)
 	}
@@ -69,7 +74,7 @@ func TestApplyCommitStorageCopyKeepsSourceGraphImmutable(t *testing.T) {
 
 func TestApplyCommitStorageCopyFailureDoesNotLeakMutations(t *testing.T) {
 	source := graphWithCompany(t)
-	beforeHash, err := source.ContentMD5()
+	beforeHash, err := source.ContentHash()
 	if err != nil {
 		t.Fatalf("hash source: %v", err)
 	}
@@ -85,12 +90,53 @@ func TestApplyCommitStorageCopyFailureDoesNotLeakMutations(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected invalid edge error")
 	}
-	afterHash, hashErr := source.ContentMD5()
+	afterHash, hashErr := source.ContentHash()
 	if hashErr != nil {
 		t.Fatalf("hash source after failure: %v", hashErr)
 	}
 	if afterHash != beforeHash {
 		t.Fatalf("failed storage copy changed source hash from %q to %q", beforeHash, afterHash)
+	}
+}
+
+func TestStorageCopyFieldIndexesKeepEarlierVersions(t *testing.T) {
+	for _, size := range []int{32, 128} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			source := New()
+			entities := make([]Entity, size)
+			for i := range entities {
+				entities[i] = Entity{ID: fmt.Sprintf("host:%d", i), Kind: "host", Fields: Fields{"group": "all", "ordinal": i}}
+			}
+			if err := source.ApplyCommit(Commit{ID: "seed", Version: 1, Mutations: Mutations{UpsertEntities: entities}}); err != nil {
+				t.Fatal(err)
+			}
+			next, _, err := source.ApplyCommitStorageCopyWithOptions(Commit{ID: "insert", Version: 2, Mutations: Mutations{
+				UpsertEntities: []Entity{{ID: "host:new", Kind: "host", Fields: Fields{"group": "all", "ordinal": size}}},
+			}}, ApplyOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			last, _, err := next.ApplyCommitStorageCopyWithOptions(Commit{ID: "delete", Version: 3, Mutations: Mutations{DeleteEntities: []string{"host:0"}}}, ApplyOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, version := range []*Graph{source, next, last} {
+				want := []int{size, size + 1, size}[i]
+				if ids := version.MatchFieldIndexIDs("host", "group", []any{"all"}); len(ids) != want {
+					t.Fatalf("version %d shared-value IDs = %d, want %d", i+1, len(ids), want)
+				}
+				wantNew, wantOld := 1, 1
+				if i == 0 {
+					wantNew = 0
+				}
+				if i == 2 {
+					wantOld = 0
+				}
+				if version.FieldIndexCount("host", "ordinal", []any{size}) != wantNew || version.FieldIndexCount("host", "ordinal", []any{0}) != wantOld {
+					t.Fatalf("version %d point index changed across a copy", i+1)
+				}
+			}
+		})
 	}
 }
 
@@ -143,33 +189,6 @@ func TestApplyCommitStorageCopyMutationClassesKeepSourceImmutable(t *testing.T) 
 			mutations: func(*Graph) Mutations {
 				return Mutations{UpsertEntities: []Entity{{
 					ID: "node:a", Kind: "node", Fields: Fields{"state": "updated"},
-				}}}
-			},
-		},
-		{
-			name: "conditional entity patch",
-			mutations: func(*Graph) Mutations {
-				return Mutations{ConditionalEntities: []ConditionalEntityMutation{{
-					ID: "node:a", Condition: &EntityCondition{Field: "state", Op: "eq", Value: "ready"},
-					SetFields: Fields{"state": "updated"},
-				}}}
-			},
-		},
-		{
-			name: "conditional entity unset",
-			mutations: func(*Graph) Mutations {
-				return Mutations{ConditionalEntities: []ConditionalEntityMutation{{
-					ID: "node:a", Condition: &EntityCondition{Field: "state", Op: "eq", Value: "ready"},
-					UnsetFields: []string{"state"},
-				}}}
-			},
-		},
-		{
-			name: "conditional entity delete",
-			mutations: func(*Graph) Mutations {
-				return Mutations{ConditionalEntities: []ConditionalEntityMutation{{
-					ID: "node:a", Condition: &EntityCondition{Field: "state", Op: "eq", Value: "ready"},
-					Delete: true,
 				}}}
 			},
 		},
@@ -233,36 +252,71 @@ func TestApplyCommitStorageCopyMutationClassesKeepSourceImmutable(t *testing.T) 
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
-			for _, mode := range []string{"single", "batch"} {
-				t.Run(mode, func(t *testing.T) {
-					source := storageCopyMutationFixture(t)
-					before := source.Snapshot()
-					commit := Commit{
-						ID:        "storage-copy-" + test.name,
-						Version:   2,
-						Mutations: test.mutations(source),
-					}
-					var report ApplyReport
-					var err error
-					if mode == "batch" {
-						var reports []ApplyReport
-						_, reports, err = source.ApplyCommitBatchStorageCopyWithOptions([]Commit{commit}, nil)
-						if err == nil && len(reports) == 1 {
-							report = reports[0]
+			source := storageCopyMutationFixture(t)
+			before := source.Snapshot()
+			borrowed := source.SnapshotForStorage()
+			borrowedBefore, _ := json.Marshal(borrowed)
+			updated, report, err := source.ApplyCommitStorageCopyWithOptions(Commit{
+				ID:        "storage-copy-" + test.name,
+				Version:   2,
+				Mutations: test.mutations(source),
+			}, ApplyOptions{})
+			if err != nil {
+				t.Fatalf("apply storage copy: %v", err)
+			}
+			if !report.Changed {
+				t.Fatal("mutation did not change the copied graph")
+			}
+			borrowedAfter, _ := json.Marshal(borrowed)
+			if !bytes.Equal(borrowedBefore, borrowedAfter) {
+				t.Fatal("borrowed snapshot changed across a commit")
+			}
+			for _, g := range []*Graph{source, updated} {
+				for _, reverse := range []bool{false, true} {
+					allEdges := NewShardedMap[Edge]()
+					for shard := range 64 {
+						if err := g.VisitEdgeStorageShard(context.Background(), "", fmt.Sprintf("%02x", shard), reverse, func(edge Edge) error {
+							allEdges.Set(edge.ID, edge)
+							return nil
+						}); err != nil {
+							t.Fatal(err)
 						}
-					} else {
-						_, report, err = source.ApplyCommitStorageCopyWithOptions(commit, ApplyOptions{})
 					}
-					if err != nil {
-						t.Fatalf("apply storage copy: %v", err)
+					if !reflect.DeepEqual(maps.Collect(allEdges.All()), maps.Collect(g.Edges.All())) {
+						t.Fatal("unfiltered partition adjacency differs from graph edges")
 					}
-					if !report.Changed {
-						t.Fatal("mutation did not change the copied graph")
+				}
+				entities := NewShardedMap[Entity]()
+				for shard := 0; shard < 64; shard++ {
+					if err := g.VisitEntityStorageShard(fmt.Sprintf("%02x", shard), func(entity Entity) error {
+						entities.Set(entity.ID, entity)
+						return nil
+					}); err != nil {
+						t.Fatal(err)
 					}
-					if after := source.Snapshot(); !reflect.DeepEqual(after, before) {
-						t.Fatalf("storage copy mutated source graph: before=%#v after=%#v", before, after)
+				}
+				if !reflect.DeepEqual(maps.Collect(entities.All()), maps.Collect(g.Entities.All())) {
+					t.Fatal("partition membership lost or retained an entity")
+				}
+				for _, reverse := range []bool{false, true} {
+					edges := NewShardedMap[Edge]()
+					for kind := range g.RelationTypes {
+						for shard := 0; shard < 64; shard++ {
+							if err := g.VisitEdgeStorageShard(context.Background(), kind, fmt.Sprintf("%02x", shard), reverse, func(edge Edge) error {
+								edges.Set(edge.ID, edge)
+								return nil
+							}); err != nil {
+								t.Fatal(err)
+							}
+						}
 					}
-				})
+					if !reflect.DeepEqual(maps.Collect(edges.All()), maps.Collect(g.Edges.All())) {
+						t.Fatal("partition adjacency differs from graph edges")
+					}
+				}
+			}
+			if after := source.Snapshot(); !reflect.DeepEqual(after, before) {
+				t.Fatalf("storage copy mutated source graph: before=%#v after=%#v", before, after)
 			}
 		})
 	}
@@ -344,7 +398,7 @@ func TestApplyCommitBatchStorageCopyWithOptionsPreservesOrder(t *testing.T) {
 	if _, ok := next.GetEntity("host:1"); ok {
 		t.Fatal("upsert then delete was reordered")
 	}
-	if source.Version != 0 || len(source.Entities) != 0 {
+	if source.Version != 0 || source.Entities.Len() != 0 {
 		t.Fatal("batch apply mutated the source graph")
 	}
 }

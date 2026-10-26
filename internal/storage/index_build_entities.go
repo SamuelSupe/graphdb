@@ -13,22 +13,22 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
 
-func buildEntityPages(g *graph.Graph, version int64) []EntityPageData {
+func buildEntityPages(g *graph.Graph, version int64, at ...time.Time) []EntityPageData {
 	counts := entityPageCounts(g)
-	now := time.Now().UTC()
+	now := artifactTime(at)
 	pages := newEntityPageBuckets(counts, version, now)
-	for _, entity := range g.Entities {
+	for _, entity := range g.Entities.All() {
 		appendEntityPage(pages, entity)
 	}
 	return finishEntityPages(pages)
 }
 
-func buildEntityPagesFromEntities(entities []graph.Entity, version int64) []EntityPageData {
+func buildEntityPagesFromEntities(entities []graph.Entity, version int64, at ...time.Time) []EntityPageData {
 	counts := make(map[string]int, len(entities))
 	for _, entity := range entities {
 		counts[entityShardID(entity.ID)]++
 	}
-	now := time.Now().UTC()
+	now := artifactTime(at)
 	pages := newEntityPageBuckets(counts, version, now)
 	for _, entity := range entities {
 		appendEntityPage(pages, entity)
@@ -75,14 +75,27 @@ func entityPagePackIDs(pages []EntityPageSpec, packPages bool, maxBytes int64) m
 	}
 	items := make([]indexPackItem, 0, len(pages))
 	for _, page := range pages {
+		if hasIndexRanges(page.Objects) {
+			continue
+		}
 		items = append(items, indexPackItem{ID: page.Shard, Group: "entities", Rows: page.EntityCount, Bytes: page.estimatedBytes})
 	}
 	return indexPackMap(planIndexPacksWithMaxBytes(items, maxBytes))
 }
 
 func entityPageDataPackGroups(pages []EntityPageData, packPages bool, maxBytes int64) []entityPageDataPackGroup {
+	var bounded []entityPageDataPackGroup
+	var legacy []EntityPageData
+	for _, page := range pages {
+		if page.pageRole != "" {
+			bounded = append(bounded, entityPageDataPackGroup{ID: boundedPageObjectID(page.Shard, entityPageContentHash(page)), Pages: []EntityPageData{page}})
+		} else {
+			legacy = append(legacy, page)
+		}
+	}
+	pages = legacy
 	if !packPages {
-		out := make([]entityPageDataPackGroup, 0, len(pages))
+		out := bounded
 		for _, page := range pages {
 			out = append(out, entityPageDataPackGroup{ID: page.Shard, Pages: []EntityPageData{page}})
 		}
@@ -95,7 +108,7 @@ func entityPageDataPackGroups(pages []EntityPageData, packPages bool, maxBytes i
 		byShard[page.Shard] = page
 	}
 	groups := planIndexPacksWithMaxBytes(items, maxBytes)
-	out := make([]entityPageDataPackGroup, 0, len(groups))
+	out := bounded
 	for _, group := range groups {
 		packed := entityPageDataPackGroup{ID: group.ID}
 		for _, item := range group.Items {
@@ -134,14 +147,14 @@ func mergeEntityPagePack(group entityPageDataPackGroup) EntityPageData {
 
 func entityPageCounts(g *graph.Graph) map[string]int {
 	pages := map[string]int{}
-	for _, entity := range g.Entities {
+	for _, entity := range g.Entities.All() {
 		pages[entityShardID(entity.ID)]++
 	}
 	return pages
 }
 
 func entityShardID(id string) string {
-	return hashedIndexShardID(id)
+	return graph.EntityStorageShard(id)
 }
 
 func (s *TenantStore) tombstoneStaleEntityRecords(ctx context.Context, tenantID string, currentIDs map[string]struct{}, version int64) error {
@@ -151,7 +164,6 @@ func (s *TenantStore) tombstoneStaleEntityRecords(ctx context.Context, tenantID 
 		s.entityRecordPrefix(tenantID),
 		func(objects []ObjectInfo) error {
 			for _, object := range objects {
-				s.clearCoordinatedWriterObjectKey(object.Key)
 				entityID, ok, err := s.entityIDFromRecordKey(
 					tenantID, object.Key,
 				)
@@ -193,7 +205,7 @@ func (s *TenantStore) tombstoneStaleEntityRecords(ctx context.Context, tenantID 
 					Page:          entityShardID(entityID),
 					Deleted:       true,
 					Version:       version,
-					UpdatedAt:     time.Now().UTC(),
+					UpdatedAt:     mutationTime(ctx),
 				}
 				stampEntityRecordHash(&record)
 				if err := s.putEntityRecordWithMeta(
@@ -232,17 +244,4 @@ func (s *TenantStore) entityIDFromRecordKey(tenantID string, key string) (string
 		return "", false, nil
 	}
 	return id, true, nil
-}
-
-func (s *TenantStore) deleteListedObject(ctx context.Context, object ObjectInfo) error {
-	if object.ETag != "" {
-		err := s.Objects.DeleteConditional(ctx, object.Key, PutCondition{IfMatch: object.ETag})
-		if err == nil || errors.Is(err, ErrNotFound) {
-			return nil
-		}
-		if !errors.Is(err, ErrConditionalDeleteUnsupported) {
-			return err
-		}
-	}
-	return s.Objects.Delete(ctx, object.Key)
 }

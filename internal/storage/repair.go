@@ -60,16 +60,7 @@ func (s *TenantStore) RepairTenant(ctx context.Context, tenantID string, options
 	if err := ValidateTenantID(tenantID); err != nil {
 		return RepairReport{}, err
 	}
-	if options.Apply && s.coordinated() {
-		operationCtx, stop, err := s.startCoordinatorOperationLease(
-			ctx, tenantID, TaskTypeRepair,
-		)
-		if err != nil {
-			return RepairReport{}, err
-		}
-		defer stop()
-		ctx = operationCtx
-	}
+
 	report, err := s.inspectTenantRepair(ctx, tenantID)
 	if err != nil {
 		return RepairReport{}, err
@@ -183,7 +174,7 @@ func (s *TenantStore) inspectTenantRepair(ctx context.Context, tenantID string) 
 	report := RepairReport{
 		TenantID:         tenantID,
 		Status:           "ready",
-		CheckedAt:        time.Now().UTC(),
+		CheckedAt:        mutationTime(ctx),
 		CurrentLayout:    CurrentObjectLayoutVersion,
 		SupportedLayouts: []int{LegacyObjectLayoutVersion, CurrentObjectLayoutVersion},
 	}

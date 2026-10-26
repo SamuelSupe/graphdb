@@ -1,0 +1,79 @@
+{
+  "version": "2.3.5",
+  "status": "NOT_RELEASED",
+  "commit": "84d269daebf1e7440341239a0dc297f4e96edd60",
+  "workflow": "https://github.com/SamuelSupe/graphdb/actions/runs/39307798093",
+  "reason": "Enhanced recovery Compose up failed before business checks; original stderr was not retained",
+  "exact_ci_trigger": "UNCONFIRMED",
+  "local_port_reproducer": {
+    "environment": "OrbStack Linux host network",
+    "outgoing_client_port": 36082,
+    "docker_bind_old_exit": 125,
+    "fixed_port": 16082,
+    "fixed_exit": 0
+  },
+  "jobs_at_failure": [
+    {
+      "name": "Unit, vet, race, and 2.0 contracts",
+      "status": "in_progress",
+      "conclusion": ""
+    },
+    {
+      "name": "Local disk, WAL recovery, load, and restore",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "object-backup / Object snapshots and fresh-directory restore",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Local disk 30-minute mixed read/write soak",
+      "status": "in_progress",
+      "conclusion": ""
+    },
+    {
+      "name": "gateway / gateway",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "raft / raft",
+      "status": "completed",
+      "conclusion": "failure"
+    }
+  ],
+  "follow_up": "v2.3.6 moves default gate listeners below common ephemeral ports and retains Compose error diagnostics; production optimization source unchanged",
+  "final_workflow_conclusion": "cancelled",
+  "final_jobs": [
+    {
+      "name": "Unit, vet, race, and 2.0 contracts",
+      "conclusion": "cancelled"
+    },
+    {
+      "name": "Local disk, WAL recovery, load, and restore",
+      "conclusion": "success"
+    },
+    {
+      "name": "object-backup / Object snapshots and fresh-directory restore",
+      "conclusion": "success"
+    },
+    {
+      "name": "Local disk 30-minute mixed read/write soak",
+      "conclusion": "cancelled"
+    },
+    {
+      "name": "gateway / gateway",
+      "conclusion": "success"
+    },
+    {
+      "name": "raft / raft",
+      "conclusion": "failure"
+    },
+    {
+      "name": "Build and publish release assets",
+      "conclusion": "cancelled"
+    }
+  ]
+}

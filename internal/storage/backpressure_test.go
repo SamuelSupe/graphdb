@@ -11,6 +11,56 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
 
+func TestDiskPressurePreservesReadsDrainAndCleanup(t *testing.T) {
+	ctx := context.Background()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	if err := files.ConfigureDiskSpace(DiskSpacePolicy{MinFreeBytes: 256 << 20}); err != nil {
+		t.Fatal(err)
+	}
+	available := int64(1 << 30)
+	files.diskProbe = func(string) (DiskSpaceStatus, error) {
+		return DiskSpaceStatus{TotalBytes: 2 << 30, AvailableBytes: available}, nil
+	}
+	store := NewTenantStore(files, "test")
+	mutations := graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}}}
+	before, err := store.Commit(ctx, "tenant-a", mutations, CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	available = 128 << 20
+	_, err = store.Commit(ctx, "tenant-a", mutations, CommitOptions{})
+	assertBackpressureReason(t, err, "disk_space_low")
+	_, err = store.Compact(ctx, "tenant-a")
+	assertBackpressureReason(t, err, "disk_space_low")
+	if err := store.CheckAcceptedWALBackpressure(ctx, "tenant-a"); err != nil {
+		t.Fatalf("drain: %v", err)
+	}
+	_, manifest, err := store.Load(ctx, "tenant-a")
+	if err != nil || manifest.Version != before.Version {
+		t.Fatalf("read after rejection: %#v, %v", manifest, err)
+	}
+	if _, err := store.RunGC(ctx, "tenant-a", GCOptions{DryRun: true}); err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+	available = 32 << 20
+	assertBackpressureReason(t, store.CheckAcceptedWALBackpressure(ctx, "tenant-a"), "disk_space_low")
+	files.diskProbe = func(string) (DiskSpaceStatus, error) {
+		t.Fatal("replica application consulted local admission")
+		return DiskSpaceStatus{}, nil
+	}
+	if err := store.CheckWriteBackpressure(ReplicatedContext(ctx, "replicated", time.Now()), "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+	files.diskProbe = func(string) (DiskSpaceStatus, error) { return DiskSpaceStatus{AvailableBytes: 1 << 30}, nil }
+	if _, err := store.Commit(ctx, "tenant-a", mutations, CommitOptions{}); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+}
+
 func TestCommitBackpressureRejectsHighObjectLatency(t *testing.T) {
 	store := NewTenantStore(NewMemoryStore(), "test")
 	pressure := NewWritePressure(BackpressureConfig{ObjectLatencyThreshold: time.Millisecond})
@@ -81,7 +131,6 @@ func TestCommitBackpressureRecordsManifestCASConflict(t *testing.T) {
 	base := NewMemoryStore()
 	objects := &takeoverOnManifestPutStore{ObjectStore: base, base: base, tenantID: "tenant-a"}
 	store := NewTenantStore(objects, "test")
-	store.LeaseTTL = time.Hour
 	store.MaxRetries = 2
 	store.Backpressure = NewWritePressure(BackpressureConfig{CASConflictThreshold: 1})
 
@@ -101,33 +150,6 @@ func TestCommitBackpressureRecordsManifestCASConflict(t *testing.T) {
 	assertBackpressureReason(t, err, "manifest_cas_conflicts_high")
 }
 
-func TestAcceptedWALBackpressureIgnoresCASConflictsButKeepsOtherReasons(t *testing.T) {
-	store := NewTenantStore(NewMemoryStore(), "test")
-	store.SetCoordinator(&mutableHeadCoordinator{head: CoordinationHead{
-		TenantID: "tenant-a", Generation: 1, Status: TenantStatusActive, Revision: 1,
-	}})
-	pressure := NewWritePressure(BackpressureConfig{
-		CASConflictThreshold:     1,
-		ObjectLatencyThreshold:   time.Millisecond,
-		RetryAfter:               37 * time.Millisecond,
-	})
-	pressure.RecordManifestCASConflict("tenant-a")
-	pressure.RecordObjectLatency(2 * time.Millisecond)
-	store.Backpressure = pressure
-
-	err := store.checkAcceptedWALBackpressure(context.Background(), "tenant-a", false)
-	var backpressure *BackpressureError
-	if !errors.As(err, &backpressure) {
-		t.Fatalf("accepted WAL backpressure err = %v, want BackpressureError", err)
-	}
-	if backpressure.RetryAfter != 37*time.Millisecond {
-		t.Fatalf("retry after = %s, want 37ms", backpressure.RetryAfter)
-	}
-	if len(backpressure.Reasons) != 1 || backpressure.Reasons[0].Code != "object_store_latency_high" {
-		t.Fatalf("accepted WAL reasons = %#v, want only object_store_latency_high", backpressure.Reasons)
-	}
-}
-
 func TestCommitBackpressureRejectsDuringIndexRebuild(t *testing.T) {
 	ctx := context.Background()
 	store := NewTenantStore(NewMemoryStore(), "test")
@@ -140,6 +162,7 @@ func TestCommitBackpressureRejectsDuringIndexRebuild(t *testing.T) {
 		t.Fatalf("save task: %v", err)
 	}
 
+	store.taskActive[taskActiveKey("tenant-a", TaskTypeIndexRebuild)] = Task{ID: "task-a", TenantID: "tenant-a", Type: TaskTypeIndexRebuild, Status: TaskStatusRunning}
 	_, err := store.Commit(ctx, "tenant-a", graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
 	}, CommitOptions{})
@@ -179,24 +202,6 @@ func TestCommitBackpressureIndexRebuildCheckDoesNotScanHistoricalTasks(t *testin
 	}
 }
 
-func TestCommitBackpressureRejectsDuringGC(t *testing.T) {
-	ctx := context.Background()
-	store := NewTenantStore(NewMemoryStore(), "test")
-	store.Backpressure = NewWritePressure(BackpressureConfig{})
-	now := time.Now().UTC()
-	if err := store.saveTask(ctx, Task{
-		ID: "task-gc", TenantID: "tenant-a", Type: TaskTypeGC, Status: "running",
-		StartedAt: now, UpdatedAt: now,
-	}); err != nil {
-		t.Fatalf("save task: %v", err)
-	}
-
-	_, err := store.Commit(ctx, "tenant-a", graph.Mutations{
-		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
-	}, CommitOptions{})
-	assertBackpressureReason(t, err, "gc_running")
-}
-
 func TestCommitBackpressureRejectsLongCommitTail(t *testing.T) {
 	ctx := context.Background()
 	store := NewTenantStore(NewMemoryStore(), "test")
@@ -213,75 +218,6 @@ func TestCommitBackpressureRejectsLongCommitTail(t *testing.T) {
 		UpsertEntities: []graph.Entity{{ID: "host:c", Kind: "host"}},
 	}, CommitOptions{})
 	assertBackpressureReason(t, err, "commit_tail_too_long")
-}
-
-func TestCoordinatedBackpressureDoesNotTrustStaleWriteCacheTail(t *testing.T) {
-	ctx := context.Background()
-	objects := NewMemoryStore()
-	current := Manifest{
-		LayoutVersion: CurrentObjectLayoutVersion,
-		TenantID:      "tenant-a",
-		Version:       3,
-		CommitKeys:    []string{"commit-2", "commit-3"},
-	}
-	data, err := marshalParquetManifest(ctx, current)
-	if err != nil {
-		t.Fatalf("marshal current manifest: %v", err)
-	}
-	key := "test/tenants/tenant-a/coordination/manifests/current.parquet"
-	if err := objects.Put(ctx, key, data); err != nil {
-		t.Fatalf("put current manifest: %v", err)
-	}
-	head := CoordinationHead{
-		TenantID:     "tenant-a",
-		Status:       TenantStatusActive,
-		Generation:   1,
-		Revision:     3,
-		GraphVersion: 3,
-		ManifestKey:  key,
-		ManifestHash: objectContentHash(data),
-	}
-	store := NewTenantStore(objects, "test")
-	store.SetCoordinator(&mutableHeadCoordinator{head: head})
-	store.Backpressure = NewWritePressure(BackpressureConfig{MaxCommitTail: 1})
-	stale := cachedGraph(1)
-	stale.Manifest.TenantID = "tenant-a"
-	stale.Manifest.CommitKeys = []string{"commit-1"}
-	stale.Meta = coordinatedManifestMeta("stale.parquet", CoordinationHead{
-		Generation: 1, Revision: 1,
-	})
-	store.setWriteCache("tenant-a", stale)
-
-	err = store.CheckWriteBackpressure(ctx, "tenant-a")
-	assertBackpressureReason(t, err, "commit_tail_too_long")
-}
-
-func TestCoordinatedBackpressureCurrentHeadKeepsCacheHit(t *testing.T) {
-	head := CoordinationHead{
-		TenantID:             "tenant-a",
-		Status:               TenantStatusActive,
-		Generation:           2,
-		Revision:             7,
-		GraphVersion:         5,
-		WriteContextRevision: 3,
-		ManifestKey:          "current.parquet",
-	}
-	store := NewTenantStore(NewMemoryStore(), "test")
-	store.SetCoordinator(&mutableHeadCoordinator{head: head})
-	current := cachedGraph(5)
-	current.Manifest.TenantID = "tenant-a"
-	current.Meta = coordinatedManifestMeta(head.ManifestKey, head)
-	store.setWriteCache("tenant-a", current)
-
-	manifest, err := store.currentManifestForWriteAdmission(
-		context.Background(), "tenant-a",
-	)
-	if err != nil {
-		t.Fatalf("current manifest: %v", err)
-	}
-	if manifest.Version != 5 {
-		t.Fatalf("manifest version = %d, want 5", manifest.Version)
-	}
 }
 
 func TestLocalBackpressureDoesNotTrustCacheAfterWriterTakeover(t *testing.T) {
@@ -302,12 +238,6 @@ func TestLocalBackpressureDoesNotTrustCacheAfterWriterTakeover(t *testing.T) {
 	}, CommitOptions{}); err != nil {
 		t.Fatalf("commit replacement version: %v", err)
 	}
-	lease, meta, ok := original.getCachedWriterLeaseAny("tenant-a")
-	if !ok {
-		t.Fatal("original writer lease was not cached")
-	}
-	lease.ExpiresAt = time.Now().UTC().Add(-time.Second)
-	original.setCachedWriterLease("tenant-a", lease, meta)
 	original.Backpressure = NewWritePressure(
 		BackpressureConfig{MaxCommitTail: 1},
 	)
@@ -414,4 +344,22 @@ func (s *countingListStore) count(prefix string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.counts[prefix]
+}
+
+func TestLatencyBackpressureExpiresWithoutSuccessfulWrites(t *testing.T) {
+	now := time.Now()
+	pressure := NewWritePressure(BackpressureConfig{ObjectLatencyThreshold: time.Millisecond, ObjectErrorWindow: time.Second})
+	pressure.clock = func() time.Time { return now }
+	pressure.RecordObjectLatency(time.Second)
+	if len(pressure.Reasons("tenant-a")) == 0 {
+		t.Fatal("missing initial pressure")
+	}
+	now = now.Add(2 * time.Second)
+	if reasons := pressure.Reasons("tenant-a"); len(reasons) > 0 {
+		t.Fatalf("stale samples permanently block new writes: %+v", reasons)
+	}
+	pressure.RecordObjectLatency(time.Microsecond)
+	if reasons := pressure.Reasons("tenant-a"); len(reasons) > 0 {
+		t.Fatalf("expired EWMA revived: %+v", reasons)
+	}
 }

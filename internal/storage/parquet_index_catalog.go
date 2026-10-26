@@ -1,8 +1,12 @@
 package storage
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -130,7 +134,11 @@ func marshalParquetIndexCatalog(ctx context.Context, catalog IndexCatalog) ([]by
 }
 
 func decodeParquetIndexCatalog(ctx context.Context, data []byte) (IndexCatalog, error) {
-	table, release, err := readParquetTable(ctx, data)
+	return decodeParquetIndexCatalogReader(ctx, bytes.NewReader(data))
+}
+
+func decodeParquetIndexCatalogReader(ctx context.Context, source parquet.ReaderAtSeeker) (IndexCatalog, error) {
+	table, release, err := readParquetTableReader(context.WithValue(ctx, parquetControlDecodeKey{}, true), source)
 	if err != nil {
 		return IndexCatalog{}, err
 	}
@@ -264,7 +272,17 @@ type parquetIndexCatalogColumnSet struct {
 }
 
 func indexCatalogRows(catalog IndexCatalog) []indexCatalogRow {
-	rows := []indexCatalogRow{}
+	count := len(catalog.Indexes) + len(catalog.EdgeShards) + len(catalog.EntityPages)
+	for _, index := range catalog.Indexes {
+		count += len(index.Objects) + len(index.TopValues)
+	}
+	for _, shard := range catalog.EdgeShards {
+		count += len(shard.Objects)
+	}
+	for _, page := range catalog.EntityPages {
+		count += len(page.Objects)
+	}
+	rows := make([]indexCatalogRow, 0, count)
 	for i, index := range catalog.Indexes {
 		rows = append(rows, indexCatalogRow{
 			Kind:           indexCatalogRowIndex,
@@ -312,6 +330,10 @@ func indexCatalogRows(catalog IndexCatalog) []indexCatalogRow {
 		})
 		for j, object := range shard.Objects {
 			rows = append(rows, indexCatalogRowFromObject(indexCatalogRowEdgeShardObject, i, j, object))
+		}
+		if shard.AdjacencyRoot != nil {
+			data, _ := json.Marshal(shard.AdjacencyRoot)
+			rows = append(rows, indexCatalogRow{Kind: "edge_adjacency_v1", ParentOrdinal: i, Role: string(data)})
 		}
 	}
 	for i, page := range catalog.EntityPages {
@@ -397,6 +419,18 @@ func applyIndexCatalogRow(catalog *IndexCatalog, row indexCatalogRow) error {
 			SchemaHash:   row.SchemaHash,
 			UpdatedAt:    row.UpdatedAt,
 		})
+	case "edge_adjacency_v1":
+		if row.ParentOrdinal >= len(catalog.EdgeShards) || catalog.EdgeShards[row.ParentOrdinal].AdjacencyRoot != nil {
+			return fmt.Errorf("invalid adjacency root ordinal")
+		}
+		var root AdjacencyRef
+		if err := json.Unmarshal([]byte(row.Role), &root); err != nil {
+			return err
+		}
+		if root.Count != catalog.EdgeShards[row.ParentOrdinal].EdgeCount || root.Height < 0 || root.Height > 32 || root.Key == "" || len(root.Hash) != 64 {
+			return fmt.Errorf("invalid adjacency root")
+		}
+		catalog.EdgeShards[row.ParentOrdinal].AdjacencyRoot = &root
 	case indexCatalogRowEdgeShardObject:
 		if row.ParentOrdinal >= len(catalog.EdgeShards) || len(catalog.EdgeShards[row.ParentOrdinal].Objects) != row.ChildOrdinal {
 			return fmt.Errorf("index catalog edge shard object ordinal mismatch")
@@ -670,10 +704,26 @@ func indexCatalogContentHash(catalog IndexCatalog) (string, error) {
 		formatInt64ForHash(int64(len(catalog.EdgeShards))),
 		formatInt64ForHash(int64(len(catalog.EntityPages))),
 	}
-	for _, row := range indexCatalogRows(catalog) {
-		parts = append(parts, indexCatalogRowHashParts(row)...)
+	hash := sha256.New()
+	buffer := bufio.NewWriterSize(hash, 4096)
+	// Preserve the NUL-separated on-disk hash without materializing all scalar
+	// values and their concatenation for every cursor or catalog publication.
+	for i, part := range parts {
+		if i != 0 {
+			_ = buffer.WriteByte(0)
+		}
+		_, _ = buffer.WriteString(part)
 	}
-	return parquetScalarContentHash(parts...), nil
+	for _, row := range indexCatalogRows(catalog) {
+		for _, part := range indexCatalogRowHashParts(row) {
+			_ = buffer.WriteByte(0)
+			_, _ = buffer.WriteString(part)
+		}
+	}
+	if err := buffer.Flush(); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 func indexCatalogRowHashParts(row indexCatalogRow) []string {

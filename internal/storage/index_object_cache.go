@@ -26,7 +26,7 @@ type IndexObjectCacheConfig struct {
 	DiskMaxBytes  int64
 	DiskTTL       time.Duration
 	RevalidateTTL time.Duration
-	// Zero preserves the legacy decoded-cache sizing derived from MaxEntries.
+	// Zero preserves decoded-cache sizing derived from MaxEntries and MaxBytes.
 	// Decoded entity pages and snapshot edge shards share this separate budget.
 	EntityPageCacheEntries  int
 	EntityPageCacheMaxBytes int64
@@ -113,10 +113,20 @@ func (s *TenantStore) ConfigureIndexObjectCache(config IndexObjectCacheConfig) {
 	s.entityPageCache = newConfiguredEntityPageCache(pageEntries)
 	if config.EntityPageCacheMaxBytes > 0 {
 		s.entityPageCache.maxBytes = config.EntityPageCacheMaxBytes
+	} else if config.MaxBytes > 0 {
+		// Preserve the shared configuration budget unless explicitly overridden.
+		s.entityPageCache.maxBytes = min(s.entityPageCache.maxBytes, config.MaxBytes/2)
 	}
 	s.edgeLookupCache = configuredEdgeLookupCache(
 		config.MaxEntries, config.MaxBytes,
 	)
+	fieldBytes := config.MaxBytes / 4
+	if config.MaxBytes <= 0 {
+		fieldBytes = indexCacheByteLimit(config.MaxEntries, defaultEdgeLookupCacheMaxBytes) / 4
+	}
+	adjacencyBytes := min(fieldBytes/4, 16<<20)
+	s.fieldLookupCache = newDecodedLookupCache(config.MaxEntries, fieldBytes-adjacencyBytes, estimateFieldLookupBytes)
+	s.adjacencyCache = newDecodedLookupCache(min(config.MaxEntries, 256), adjacencyBytes, adjacencyNodeBytes)
 }
 
 func (s *TenantStore) cachedIndexObject(ctx context.Context, kind string, tenantID string, version int64, objectKey string, contentHash string, schemaHash string) ([]byte, ObjectMeta, bool, error) {
@@ -174,10 +184,16 @@ func (s *TenantStore) recordIndexCache(tenantID string, kind string, status stri
 }
 
 func (s *TenantStore) putCachedIndexObject(kind string, tenantID string, version int64, objectKey string, contentHash string, schemaHash string, data []byte, meta ObjectMeta) {
+	if len(data) == 0 {
+		return
+	}
 	s.putCachedIndexObjectState(kind, tenantID, version, objectKey, contentHash, schemaHash, data, meta, false)
 }
 
 func (s *TenantStore) putVerifiedCachedIndexObject(kind string, tenantID string, version int64, objectKey string, contentHash string, schemaHash string, data []byte, meta ObjectMeta) {
+	if len(data) == 0 {
+		return
+	}
 	s.putCachedIndexObjectState(kind, tenantID, version, objectKey, contentHash, schemaHash, data, meta, true)
 }
 
@@ -218,6 +234,9 @@ func (s *TenantStore) indexObjectCacheVersion(tenantID string, version int64, ke
 }
 
 func (s *TenantStore) prefetchIndexObject(ctx context.Context, kind string, tenantID string, version int64, objectKey string, contentHash string, schemaHash string) {
+	if exclusiveFileStore(s.Objects) != nil {
+		return
+	}
 	if s.indexCache == nil || s.indexCache.max == 0 ||
 		contentHash == "" || schemaHash == "" || objectKey == "" {
 		return

@@ -6,13 +6,14 @@ func pathMatches(path graph.Path, filter PathFilter) bool {
 	if !pathStepsMatch(path, filter, true) {
 		return false
 	}
-	if filter.EndKind != "" && pathEnd(path).Kind != filter.EndKind {
+	end := pathEnd(path)
+	if filter.EndKind != "" && end.Kind != filter.EndKind {
 		return false
 	}
-	if len(filter.EndWhere) > 0 && !entityMatches(pathEnd(path), filter.EndWhere) {
+	if len(filter.EndWhere) > 0 && !entityMatches(&end, filter.EndWhere) {
 		return false
 	}
-	if !entityExprMatches(pathEnd(path), filter.EndWhereExpr) {
+	if !entityExprMatches(&end, filter.EndWhereExpr) {
 		return false
 	}
 	if len(filter.NodeKinds) > 0 {
@@ -43,13 +44,14 @@ func pathPrefixMatches(path graph.Path, filter PathFilter, final bool) bool {
 	if !final {
 		return true
 	}
-	if filter.EndKind != "" && pathEnd(path).Kind != filter.EndKind {
+	end := pathEnd(path)
+	if filter.EndKind != "" && end.Kind != filter.EndKind {
 		return false
 	}
-	if len(filter.EndWhere) > 0 && !entityMatches(pathEnd(path), filter.EndWhere) {
+	if len(filter.EndWhere) > 0 && !entityMatches(&end, filter.EndWhere) {
 		return false
 	}
-	if !entityExprMatches(pathEnd(path), filter.EndWhereExpr) {
+	if !entityExprMatches(&end, filter.EndWhereExpr) {
 		return false
 	}
 	return true
@@ -77,10 +79,10 @@ func pathStepsMatch(path graph.Path, filter PathFilter, final bool) bool {
 		if !stringSliceAllows(entity.Kind, step.NodeKinds) {
 			return false
 		}
-		if len(step.Where) > 0 && !entityMatches(entity, step.Where) {
+		if len(step.Where) > 0 && !entityMatches(&entity, step.Where) {
 			return false
 		}
-		if !entityExprMatches(entity, step.WhereExpr) {
+		if !entityExprMatches(&entity, step.WhereExpr) {
 			return false
 		}
 	}
@@ -124,6 +126,7 @@ func pathResults(paths []graph.Path, projection []string) []Result {
 
 func pathResult(path graph.Path, projection []string) Result {
 	result := Result{Path: &path}
+	result.identity = resultIdentity(result)
 	if len(path.Entities) > 0 {
 		entity := pathEnd(path)
 		result.Entity = &entity
@@ -190,7 +193,6 @@ func normalizedDepth(depth int) int {
 type pendingPath struct {
 	entityID string
 	path     graph.Path
-	visited  map[string]struct{}
 }
 
 func clonePath(path graph.Path) graph.Path {
@@ -199,10 +201,13 @@ func clonePath(path graph.Path) graph.Path {
 	return graph.Path{Entities: entities, Edges: edges}
 }
 
-func copyVisited(visited map[string]struct{}) map[string]struct{} {
-	out := make(map[string]struct{}, len(visited)+1)
-	for key := range visited {
-		out[key] = struct{}{}
+// Query depth is capped at16; a bounded path scan avoids cloning a map on
+// every expansion without changing breadth-first traversal or cycle semantics.
+func pathContainsEntity(path graph.Path, id string) bool {
+	for _, entity := range path.Entities {
+		if entity.ID == id {
+			return true
+		}
 	}
-	return out
+	return false
 }

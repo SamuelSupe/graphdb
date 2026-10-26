@@ -17,9 +17,6 @@ type WriterLease struct {
 }
 
 func (s *TenantStore) acquireWriterLease(ctx context.Context, tenantID string) error {
-	if s.coordinated() {
-		return nil
-	}
 	if bound, ok := s.writerFenceFromContext(ctx, tenantID); ok {
 		return s.ensureBoundWriterLease(ctx, tenantID, bound.fence)
 	}
@@ -27,15 +24,12 @@ func (s *TenantStore) acquireWriterLease(ctx context.Context, tenantID string) e
 }
 
 func (s *TenantStore) acquireWriterLeaseForPurge(ctx context.Context, tenantID string) error {
-	if s.coordinated() {
-		return nil
-	}
 	return s.acquireWriterLeaseMode(ctx, tenantID, true)
 }
 
 func (s *TenantStore) acquireWriterLeaseMode(ctx context.Context, tenantID string, allowPurged bool) error {
-	now := time.Now().UTC()
-	if _, _, ok := s.getCachedWriterLease(tenantID, now); ok {
+	now := mutationTime(ctx)
+	if _, _, ok := s.getCachedWriterLease(tenantID); ok && !IsReplicatedContext(ctx) {
 		return nil
 	}
 	if !allowPurged {
@@ -47,7 +41,7 @@ func (s *TenantStore) acquireWriterLeaseMode(ctx context.Context, tenantID strin
 			return ErrTenantDeleted
 		}
 	}
-	token, err := newCommitID()
+	token, err := mutationID(ctx, "lease")
 	if err != nil {
 		return fmt.Errorf("create writer fence: %w", err)
 	}
@@ -57,7 +51,6 @@ func (s *TenantStore) acquireWriterLeaseMode(ctx context.Context, tenantID strin
 		FenceToken: token,
 		FenceEpoch: 1,
 		UpdatedAt:  now,
-		ExpiresAt:  now.Add(s.leaseTTL()),
 	}
 	if allowPurged {
 		metadata, exists, _, err := s.getTenantPurgeTombstone(ctx, tenantID)
@@ -82,7 +75,7 @@ func (s *TenantStore) acquireWriterLeaseMode(ctx context.Context, tenantID strin
 			}
 		case err != nil:
 			return err
-		case current.OwnerID == s.InstanceID || current.ExpiresAt.Before(now):
+		default:
 			if current.OwnerID == s.InstanceID {
 				if current.FenceToken != "" {
 					next.FenceToken = current.FenceToken
@@ -93,17 +86,32 @@ func (s *TenantStore) acquireWriterLeaseMode(ctx context.Context, tenantID strin
 			} else if current.FenceEpoch >= next.FenceEpoch {
 				next.FenceEpoch = current.FenceEpoch + 1
 			}
+			var cached loadedGraph
+			retainCache := IsReplicatedContext(ctx) && s.localFileStore() != nil &&
+				current.OwnerID == s.InstanceID && current.FenceToken == next.FenceToken && current.FenceEpoch == next.FenceEpoch
+			if retainCache {
+				cached, retainCache = s.getWriteCache(tenantID)
+			}
 			if meta, err := s.putLease(ctx, key, next, meta); err == nil {
 				if current.OwnerID != s.InstanceID || current.FenceToken != next.FenceToken {
 					s.invalidateWriterTakeoverState(tenantID)
 				}
-				return s.finishWriterLeaseAcquire(ctx, tenantID, next, meta)
+				if err := s.finishWriterLeaseAcquire(ctx, tenantID, next, meta); err != nil {
+					return err
+				}
+				// Local lease notifications invalidate writer caches. An
+				// unchanged fence can retain its immutable graph after checking
+				// the manifest identity, including restore/recreation boundaries.
+				if retainCache {
+					manifest, manifestMeta, err := s.getManifest(ctx, tenantID)
+					if err == nil && cachedManifestMatches(cached, manifest, manifestMeta) {
+						s.setWriteCache(tenantID, cached)
+					}
+				}
+				return nil
 			} else if !errors.Is(err, ErrConflict) {
 				return err
 			}
-		default:
-			s.deleteCachedWriterLease(tenantID)
-			return fmt.Errorf("%w: tenant %q lease owner %q until %s", ErrLeaseHeld, tenantID, current.OwnerID, current.ExpiresAt.Format(time.RFC3339))
 		}
 		s.deleteCachedWriterLease(tenantID)
 		if err := retryDelay(ctx, attempt); err != nil {
@@ -123,9 +131,6 @@ func (s *TenantStore) finishWriterLeaseAcquire(ctx context.Context, tenantID str
 }
 
 func (s *TenantStore) releaseWriterLeaseForPurge(ctx context.Context, tenantID string) error {
-	if s.coordinated() {
-		return nil
-	}
 	key := s.writerLeaseKey(tenantID)
 	s.clearWriterObjectKey(key)
 	lease, meta, err := s.getWriterLease(ctx, tenantID, key)
@@ -150,7 +155,7 @@ func (s *TenantStore) releaseWriterLeaseForPurge(ctx context.Context, tenantID s
 	}
 	// Some object stores cannot conditionally delete. Retire the lease in
 	// place there so a replacement still has to advance the fence epoch.
-	now := time.Now().UTC()
+	now := mutationTime(ctx)
 	lease.OwnerID = ""
 	lease.ExpiresAt = now.Add(-time.Nanosecond)
 	lease.UpdatedAt = now
@@ -170,6 +175,15 @@ func (s *TenantStore) GetWriterLease(ctx context.Context, tenantID string) (Writ
 }
 
 func (s *TenantStore) getWriterLease(ctx context.Context, tenantID string, key string) (WriterLease, ObjectMeta, error) {
+	if cached, meta, ok := s.getCachedWriterLeaseAny(tenantID); ok {
+		current, err := objectMeta(ctx, s.Objects, key)
+		if err != nil {
+			return WriterLease{}, current, err
+		}
+		if current.ETag == meta.ETag {
+			return cached, current, nil
+		}
+	}
 	data, meta, err := s.Objects.GetWithMeta(ctx, key)
 	if err != nil {
 		return WriterLease{}, meta, err
@@ -202,13 +216,6 @@ func (s *TenantStore) putLease(ctx context.Context, key string, lease WriterLeas
 		condition.IfNoneMatch = true
 	}
 	return s.Objects.PutConditional(ctx, key, data, condition)
-}
-
-func (s *TenantStore) leaseTTL() time.Duration {
-	if s.LeaseTTL <= 0 {
-		return 30 * time.Second
-	}
-	return s.LeaseTTL
 }
 
 func (s *TenantStore) retryCount() int {

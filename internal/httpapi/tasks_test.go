@@ -3,7 +3,9 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +13,43 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
+
+type taskLookupErrorStore struct {
+	storage.ObjectStore
+	err error
+}
+
+func (s taskLookupErrorStore) GetWithMeta(context.Context, string) ([]byte, storage.ObjectMeta, error) {
+	return nil, storage.ObjectMeta{}, s.err
+}
+
+func TestHTTPTaskLookupPreservesStorageErrors(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		err    error
+		status int
+		code   ErrorCode
+	}{
+		{"missing", storage.ErrNotFound, http.StatusNotFound, ErrorCodeNotFound},
+		{"canceled", context.Canceled, statusClientClosedRequest, ErrorCodeRequestCanceled},
+		{"deadline", context.DeadlineExceeded, http.StatusGatewayTimeout, ErrorCodeRequestTimeout},
+		{"unavailable", storage.ErrObjectStoreUnavailable, http.StatusServiceUnavailable, ErrorCodeObjectStoreUnavailable},
+		{"private IO failure", errors.New("read /private/tenant/tasks: device error"), http.StatusInternalServerError, ErrorCodeInternal},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := storage.NewTenantStore(taskLookupErrorStore{ObjectStore: storage.NewMemoryStore(), err: test.err}, "test")
+			request := httptest.NewRequest(http.MethodGet, "/v1/tasks/task-a", nil)
+			request.Header.Set("X-Tenant-ID", "tenant-a")
+			response := httptest.NewRecorder()
+			(&Server{Store: store, Mode: "all"}).task(response, request)
+			var body ErrorResponse
+			decodeResponse(t, response, &body)
+			if response.Code != test.status || body.Code != test.code || strings.Contains(body.Message, "/private/") {
+				t.Fatalf("task lookup: status=%d body=%+v", response.Code, body)
+			}
+		})
+	}
+}
 
 func TestHTTPTaskStartGetAndList(t *testing.T) {
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
@@ -100,4 +139,31 @@ func waitForHTTPTask(t *testing.T, store *storage.TenantStore, tenantID string, 
 	}
 	t.Fatalf("task %s did not finish", taskID)
 	return storage.Task{}
+}
+
+func TestScopedRestoreTaskCannotOverrideSource(t *testing.T) {
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	defer store.ShutdownTasks(context.Background())
+	handler := (&Server{Store: store, Mode: "all"}).Handler()
+	response := serveJSON(handler, http.MethodPost, "/v1/tasks", "tenant-a", TaskStartRequest{
+		Type: " tenant_restore ", Params: map[string]any{"backup_key": "foreign/backup.parquet", "required_source_tenant": "tenant-b", "dry_run": true},
+	})
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("start = %d: %s", response.Code, response.Body.String())
+	}
+	var task storage.Task
+	if err := json.Unmarshal(response.Body.Bytes(), &task); err != nil {
+		t.Fatal(err)
+	}
+	if task.Params["required_source_tenant"] != "tenant-a" {
+		t.Fatalf("source scope was overridden: %+v", task.Params)
+	}
+	for _, param := range []string{"target_tenant_id", "target_prefix"} {
+		response = serveJSON(handler, http.MethodPost, "/v1/tasks", "tenant-a", TaskStartRequest{
+			Type: " tenant_restore_drill ", Params: map[string]any{param: "tenant-b"},
+		})
+		if response.Code != http.StatusForbidden {
+			t.Fatalf("explicit target %s = %d: %s", param, response.Code, response.Body.String())
+		}
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,9 +14,13 @@ import (
 const statusClientClosedRequest = 499
 const writeExecutionTimeoutParameter = "write_execution_timeout_ms"
 
-func (s *Server) writeExecutionContext(parent context.Context, override *time.Duration) (context.Context, context.CancelFunc) {
-	timeout := s.writeExecutionTimeout(override)
-	if timeout <= 0 {
+func (s *Server) writeExecutionContext(parent context.Context, override ...*time.Duration) (context.Context, context.CancelFunc) {
+	var requested *time.Duration
+	if len(override) > 0 {
+		requested = override[0]
+	}
+	timeout := s.writeExecutionTimeout(requested)
+	if timeout <= 0 || storage.IsReplicatedContext(parent) {
 		return parent, func() {}
 	}
 	return context.WithTimeout(parent, timeout)

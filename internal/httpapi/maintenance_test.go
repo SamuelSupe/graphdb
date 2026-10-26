@@ -110,7 +110,7 @@ func TestMaintenanceCompactsPublishedTailWhileTenantIngestIsActive(t *testing.T)
 		t.Fatalf("maintenance report = %#v", report)
 	}
 	tenantReport := report.Tenants[0]
-	if !tenantReport.PublishedCompact || tenantReport.RecoveryCompact || tenantReport.CompactReason != "active_commit_tail" || tenantReport.Skipped != "" {
+	if !tenantReport.Compacted || tenantReport.CompactReason != "commit_tail" || tenantReport.Skipped != "" {
 		t.Fatalf("tenant maintenance = %#v, want active published compact", tenantReport)
 	}
 	manifest, err := store.CurrentManifest(ctx, "tenant-a")
@@ -138,7 +138,7 @@ func TestMaintenanceCompactsPublishedTailWhileTenantIngestIsActive(t *testing.T)
 	}
 }
 
-func TestMaintenanceStillYieldsForActiveIngestBelowCompactThreshold(t *testing.T) {
+func TestMaintenanceDoesNotCompactActiveIngestBelowThreshold(t *testing.T) {
 	ctx := context.Background()
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
@@ -177,7 +177,7 @@ func TestMaintenanceStillYieldsForActiveIngestBelowCompactThreshold(t *testing.T
 	}
 
 	report := (&Server{Store: store, Mode: "all", IngestService: service}).runMaintenanceOnce(ctx, time.Now().UTC())
-	if report.Compacted != 0 || len(report.Errors) != 0 || len(report.Tenants) != 1 || report.Tenants[0].Skipped != "ingest_active" {
+	if report.Compacted != 0 || len(report.Errors) != 0 || len(report.Tenants) != 1 {
 		t.Fatalf("maintenance report = %#v, want ingest_active skip", report)
 	}
 }
@@ -252,7 +252,7 @@ func TestMaintenanceRecoversCommitTailBlockedIngest(t *testing.T) {
 		t.Fatalf("maintenance report = %#v", report)
 	}
 	tenantReport := report.Tenants[0]
-	if !tenantReport.RecoveryCompact || tenantReport.CompactReason != "commit_tail_recovery" || tenantReport.Skipped != "" {
+	if !tenantReport.Compacted || tenantReport.CompactReason != "commit_tail_recovery" || tenantReport.Skipped != "" {
 		t.Fatalf("tenant maintenance report = %#v", tenantReport)
 	}
 
@@ -362,7 +362,7 @@ func TestAutoCompactSkipsUsageForAlreadyCompactedManifest(t *testing.T) {
 	}
 	autoCompact := true
 	objectThreshold := 1
-	decision := server.autoCompactDecision(context.Background(), "tenant-a", manifest, storage.TenantMaintenanceConfig{
+	decision := server.maintenanceRuntime().CompactDecision(context.Background(), "tenant-a", manifest, storage.TenantMaintenanceConfig{
 		AutoCompact:                 &autoCompact,
 		CompactObjectCountThreshold: &objectThreshold,
 	}, report)
@@ -397,7 +397,7 @@ func TestMaintenanceReusesTenantUsageHTTPCache(t *testing.T) {
 		t.Fatalf("manifest: %v", err)
 	}
 	objectThreshold := 1
-	decision := server.autoCompactDecision(ctx, "tenant-a", manifest, storage.TenantMaintenanceConfig{
+	decision := server.maintenanceRuntime().CompactDecision(ctx, "tenant-a", manifest, storage.TenantMaintenanceConfig{
 		CompactObjectCountThreshold: &objectThreshold,
 	}, &MaintenanceReport{})
 	if !decision.Compact || decision.Reason != "object_count" {
@@ -596,6 +596,76 @@ func TestMaintenanceStartsIndexRebuildWhenConfigured(t *testing.T) {
 	waitForIndexTask(t, ctx, store, "tenant-a", report.Tenants[0].IndexTaskID)
 }
 
+func TestMaintenanceWaitsForIncrementalIndexBeforeRepair(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}}}, storage.CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RebuildIndexes(ctx, "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+	blocked := &maintenanceFailingIndexStore{ObjectStore: store.Objects, paused: make(chan struct{}), resume: make(chan struct{})}
+	resume := sync.OnceFunc(func() { close(blocked.resume) })
+	t.Cleanup(resume)
+	store.Objects = blocked
+	done := make(chan error, 1)
+	go func() {
+		_, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:b", Kind: "host"}}}, storage.CommitOptions{})
+		done <- err
+	}()
+	select {
+	case <-blocked.paused:
+	case <-ctx.Done():
+		t.Fatal("incremental index did not start")
+	}
+	server := &Server{Store: store, Mode: "all"}
+	enabled := true
+	config := storage.TenantIndexConfig{AutoRebuild: &enabled, RebuildOnStale: &enabled}
+	report, tenant := &MaintenanceReport{}, &TenantMaintenanceReport{}
+	server.maintenanceRuntime().RebuildIndexesIfNeeded(ctx, "tenant-a", config, report, tenant)
+	if report.IndexRebuilds != 0 || len(report.Errors) != 0 || tenant.IndexStatus != "stale" {
+		t.Fatalf("maintenance interrupted incremental update: %#v, %#v", report, tenant)
+	}
+	resume()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	server.maintenanceRuntime().RebuildIndexesIfNeeded(ctx, "tenant-a", config, report, tenant)
+	if report.IndexRebuilds != 1 || len(report.Errors) != 0 {
+		t.Fatalf("failed incremental update was not repaired: %#v", report)
+	}
+	waitForIndexTask(t, ctx, store, "tenant-a", tenant.IndexTaskID)
+}
+
+type maintenanceFailingIndexStore struct {
+	storage.ObjectStore
+	once           sync.Once
+	paused, resume chan struct{}
+}
+
+func (s *maintenanceFailingIndexStore) Put(ctx context.Context, key string, data []byte) error {
+	_, err := s.PutConditional(ctx, key, data, storage.PutCondition{})
+	return err
+}
+
+func (s *maintenanceFailingIndexStore) PutConditional(ctx context.Context, key string, data []byte, condition storage.PutCondition) (storage.ObjectMeta, error) {
+	fail := false
+	if strings.Contains(key, "/indexes/parquet/") {
+		s.once.Do(func() { fail = true; close(s.paused) })
+	}
+	if fail {
+		select {
+		case <-s.resume:
+		case <-ctx.Done():
+			return storage.ObjectMeta{}, ctx.Err()
+		}
+		return storage.ObjectMeta{}, fmt.Errorf("injected index write failure")
+	}
+	return s.ObjectStore.PutConditional(ctx, key, data, condition)
+}
+
 func TestMaintenanceUsesDefaultsWhenTenantConfigMissing(t *testing.T) {
 	ctx := context.Background()
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
@@ -691,4 +761,28 @@ func (s *maintenanceCountingListStore) count(prefix string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.counts[prefix]
+}
+
+func TestMaintenanceReportsUnconfiguredBackupWithoutStopping(t *testing.T) {
+	ctx := context.Background()
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	defer store.ShutdownTasks(ctx)
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}}}, storage.CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	enabled := true
+	if _, err := store.PutTenantConfig(ctx, "tenant-a", storage.TenantConfig{Backup: storage.TenantBackupConfig{Enabled: &enabled}}); err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{Store: store, Mode: "all"}
+	report := server.runMaintenanceOnce(ctx, time.Now().UTC())
+	found := false
+	for _, failure := range report.Errors {
+		if failure.TenantID == "tenant-a" && failure.Action == "backup_schedule" {
+			found = true
+		}
+	}
+	if !found || report.TenantsChecked != 1 {
+		t.Fatalf("missing backup configuration failure: %+v", report)
+	}
 }

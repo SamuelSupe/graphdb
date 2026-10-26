@@ -19,6 +19,7 @@ type IndexHealth struct {
 	SnapshotVersion        int64     `json:"snapshot_version,omitempty"`
 	SnapshotCatalogVersion int64     `json:"snapshot_catalog_version,omitempty"`
 	CatalogVersion         int64     `json:"catalog_version,omitempty"`
+	Updating               bool      `json:"updating,omitempty"`
 	CheckedAt              time.Time `json:"checked_at"`
 	Issues                 []string  `json:"issues,omitempty"`
 }
@@ -52,6 +53,9 @@ func (s *TenantStore) IndexHealthWithOptions(ctx context.Context, tenantID strin
 	health.CatalogVersion = catalog.Version
 	if catalog.Version != manifest.Version {
 		health.Status = "stale"
+		s.indexUpdateMu.Lock()
+		health.Updating = catalog.Version < manifest.Version && s.indexUpdateTails[tenantID] != nil
+		s.indexUpdateMu.Unlock()
 		health.Issues = append(health.Issues, "index catalog version does not match manifest")
 		return health, nil
 	}
@@ -86,6 +90,7 @@ func (s *TenantStore) IndexHealthWithOptions(ctx context.Context, tenantID strin
 	}
 	s.checkFieldIndexObjects(ctx, tenantID, catalog, loaded.Graph, definitions, &health)
 	s.checkEdgeShardObjects(ctx, tenantID, catalog, loaded.Graph, &health)
+	s.checkAdjacencyShards(ctx, tenantID, catalog.EdgeShards, loaded.Graph, false, &health)
 	s.checkReverseIndexObjects(ctx, tenantID, catalog.Version, loaded.Graph, &health)
 	s.checkEntityPageObjects(ctx, tenantID, catalog, loaded.Graph, &health)
 	s.checkOrphanIndexObjects(ctx, tenantID, catalog, &health)
@@ -339,6 +344,7 @@ func normalizeSecondaryIndexValues(values map[string][]string) map[string][]stri
 }
 
 func (s *TenantStore) checkEdgeShardObjects(ctx context.Context, tenantID string, catalog IndexCatalog, g *graph.Graph, health *IndexHealth) {
+	expected := expectedEdgeShards(g, catalog.EdgeShards)
 	for _, shardSpec := range catalog.EdgeShards {
 		shard, ok := s.loadEdgeShardForHealth(ctx, tenantID, shardSpec, health)
 		if !ok {
@@ -351,6 +357,8 @@ func (s *TenantStore) checkEdgeShardObjects(ctx context.Context, tenantID string
 		if shard.Version > catalog.Version {
 			health.Issues = append(health.Issues, "edge shard "+shardSpec.RelationType+"/"+shardSpec.Shard+" version is ahead of catalog")
 		}
+		shard.Edges = normalizeGraphEdges(shard.Edges)
+		shard.hashCanonical = true
 		if shardSpec.ContentHash == "" {
 			health.Issues = append(health.Issues, "edge shard "+shardSpec.RelationType+"/"+shardSpec.Shard+" content hash missing")
 		} else if edgeShardContentHash(shard) != shardSpec.ContentHash {
@@ -362,7 +370,7 @@ func (s *TenantStore) checkEdgeShardObjects(ctx context.Context, tenantID string
 		if len(shard.Edges) != shardSpec.EdgeCount {
 			health.Issues = append(health.Issues, "edge shard "+shardSpec.RelationType+"/"+shardSpec.Shard+" count mismatch")
 		}
-		if !reflect.DeepEqual(normalizeGraphEdges(shard.Edges), normalizeGraphEdges(expectedShardEdges(g, shardSpec.RelationType, shardSpec.Shard))) {
+		if !reflect.DeepEqual(shard.Edges, normalizeGraphEdges(expected[shardSpec.RelationType+"\x00"+shardSpec.Shard])) {
 			health.Issues = append(health.Issues, "edge shard "+shardSpec.RelationType+"/"+shardSpec.Shard+" content mismatch")
 		}
 	}
@@ -385,15 +393,23 @@ func (s *TenantStore) loadEdgeShardForHealth(ctx context.Context, tenantID strin
 	return EdgeShardData{}, false
 }
 
-func expectedShardEdges(g *graph.Graph, relationType string, shardID string) []graph.Edge {
-	edges := make([]graph.Edge, 0)
-	for _, edge := range g.Edges {
-		if edge.Type == relationType && indexShardIDMatches(edge.From, shardID) {
-			edges = append(edges, edge)
+func expectedEdgeShards(g *graph.Graph, specs []EdgeShard) map[string][]graph.Edge {
+	shards := make(map[string][]graph.Edge, len(specs))
+	for _, spec := range specs {
+		shards[spec.RelationType+"\x00"+spec.Shard] = nil
+	}
+	for _, edge := range g.Edges.All() {
+		for _, shard := range indexShardIDCandidates(edge.From) {
+			key := edge.Type + "\x00" + shard
+			if _, wanted := shards[key]; wanted {
+				shards[key] = append(shards[key], edge)
+			}
 		}
 	}
-	sort.Slice(edges, func(i, j int) bool { return edges[i].ID < edges[j].ID })
-	return edges
+	for _, edges := range shards {
+		sort.Slice(edges, func(i, j int) bool { return edges[i].ID < edges[j].ID })
+	}
+	return shards
 }
 
 func normalizeGraphEdges(edges []graph.Edge) []graph.Edge {
@@ -427,6 +443,7 @@ func normalizeGraphEntities(entities []graph.Entity) []graph.Entity {
 }
 
 func (s *TenantStore) checkEntityPageObjects(ctx context.Context, tenantID string, catalog IndexCatalog, g *graph.Graph, health *IndexHealth) {
+	expected := expectedEntityPages(g, catalog.EntityPages)
 	expectedRecords := map[string]entityRecordExpectation{}
 	checkRecords := false
 	for _, pageSpec := range catalog.EntityPages {
@@ -441,9 +458,15 @@ func (s *TenantStore) checkEntityPageObjects(ctx context.Context, tenantID strin
 		if page.Version > catalog.Version {
 			health.Issues = append(health.Issues, "entity page "+pageSpec.Shard+" version is ahead of catalog")
 		}
+		// Hashing and graph comparison use JSON normalization. Keep the original
+		// decoded entities for the stricter entity-record comparison below.
+		normalized := page
+		normalized.Entities = normalizeGraphEntities(page.Entities)
+		normalized.hashCanonical = true
+		pageHash := entityPageContentHash(normalized)
 		if pageSpec.ContentHash == "" {
 			health.Issues = append(health.Issues, "entity page "+pageSpec.Shard+" content hash missing")
-		} else if entityPageContentHash(page) != pageSpec.ContentHash {
+		} else if pageHash != pageSpec.ContentHash {
 			health.Issues = append(health.Issues, "entity page "+pageSpec.Shard+" content hash mismatch")
 		}
 		if page.Shard != pageSpec.Shard {
@@ -452,13 +475,29 @@ func (s *TenantStore) checkEntityPageObjects(ctx context.Context, tenantID strin
 		if len(page.Entities) != pageSpec.EntityCount {
 			health.Issues = append(health.Issues, "entity page "+pageSpec.Shard+" count mismatch")
 		}
-		if !reflect.DeepEqual(normalizeGraphEntities(page.Entities), normalizeGraphEntities(expectedPageEntities(g, pageSpec.Shard))) {
+		if !reflect.DeepEqual(normalized.Entities, normalizeGraphEntities(expected[pageSpec.Shard])) {
 			health.Issues = append(health.Issues, "entity page "+pageSpec.Shard+" content mismatch")
 		}
 		checkRecords = true
-		pageHash := entityPageContentHash(page)
+		rangeETags := map[string]string{}
 		for _, entity := range page.Entities {
-			expectedRecords[entity.ID] = entityRecordExpectation{Entity: entity, Page: page.Shard, PageHash: pageHash, PageETag: pageETag}
+			hash, etag := pageHash, pageETag
+			if hasIndexRanges(pageSpec.Objects) {
+				object := pageSpec.Objects[rangeObjectIndex(pageSpec.Objects, entity.ID)]
+				hash = object.ContentHash
+				var found bool
+				etag, found = rangeETags[object.Key]
+				if !found {
+					meta, err := objectMeta(ctx, s.Objects, object.Key)
+					if err != nil {
+						health.Issues = append(health.Issues, err.Error())
+						return
+					}
+					etag = meta.ETag
+					rangeETags[object.Key] = etag
+				}
+			}
+			expectedRecords[entity.ID] = entityRecordExpectation{Entity: entity, Page: page.Shard, PageHash: hash, PageETag: etag}
 		}
 	}
 	if checkRecords {
@@ -490,15 +529,22 @@ func (s *TenantStore) loadEntityPageForHealth(ctx context.Context, tenantID stri
 	return EntityPageData{}, "", false
 }
 
-func expectedPageEntities(g *graph.Graph, shardID string) []graph.Entity {
-	entities := make([]graph.Entity, 0)
-	for _, entity := range g.Entities {
-		if indexShardIDMatches(entity.ID, shardID) {
-			entities = append(entities, entity)
+func expectedEntityPages(g *graph.Graph, specs []EntityPageSpec) map[string][]graph.Entity {
+	pages := make(map[string][]graph.Entity, len(specs))
+	for _, spec := range specs {
+		pages[spec.Shard] = nil
+	}
+	for _, entity := range g.Entities.All() {
+		for _, shard := range indexShardIDCandidates(entity.ID) {
+			if _, wanted := pages[shard]; wanted {
+				pages[shard] = append(pages[shard], entity)
+			}
 		}
 	}
-	sort.Slice(entities, func(i, j int) bool { return entities[i].ID < entities[j].ID })
-	return entities
+	for _, entities := range pages {
+		sort.Slice(entities, func(i, j int) bool { return entities[i].ID < entities[j].ID })
+	}
+	return pages
 }
 
 func secondaryIndexCounts(index SecondaryIndex) (entryCount int, distinctValues int) {

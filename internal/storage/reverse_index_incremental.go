@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"sort"
-	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
@@ -15,7 +14,7 @@ func (s *TenantStore) refreshReverseIndexAfterCommit(
 	before *graph.Graph,
 	after *graph.Graph,
 	affectedEdgeIDs []string,
-	version int64,
+	baseVersion, version int64,
 ) error {
 	previous, meta, err := s.getReverseIndexCatalogWithMeta(
 		ctx,
@@ -24,18 +23,14 @@ func (s *TenantStore) refreshReverseIndexAfterCommit(
 	if err != nil {
 		return err
 	}
-	baseVersion := int64(0)
-	if before != nil {
-		baseVersion = before.Version
-	}
-	if before == nil || previous.Version != baseVersion {
+	if previous.Version != baseVersion {
 		return fmt.Errorf(
 			"reverse index catalog version %d does not match previous graph version %d",
 			previous.Version,
 			baseVersion,
 		)
 	}
-	now := time.Now().UTC()
+	now := mutationTime(ctx)
 	shards, specs, err := s.buildIncrementalEdgeShardsFor(
 		ctx,
 		tenantID,
@@ -46,6 +41,7 @@ func (s *TenantStore) refreshReverseIndexAfterCommit(
 		affectedEdgeIDs,
 		version,
 		now,
+		true,
 		func(edge graph.Edge) string {
 			return edgeShardID(edge.To)
 		},
@@ -94,6 +90,21 @@ func (s *TenantStore) decorateReverseEdgeCatalog(
 ) {
 	for i := range catalog.EdgeShards {
 		spec := &catalog.EdgeShards[i]
+		if hasIndexRanges(spec.Objects) {
+			spec.RowCount = spec.EdgeCount
+			spec.Format = IndexFormatParquet
+			spec.Codec, spec.SchemaHash = parquetEdgeRangeCodec, parquetEdgeShardSchemaHash()
+			for j := range spec.Objects {
+				object := &spec.Objects[j]
+				object.Format, object.Codec, object.SchemaHash = IndexFormatParquet, parquetEdgeShardCodec, spec.SchemaHash
+				if object.Key == "" {
+					object.Key = s.reverseEdgeShardVersionKey(tenantID, catalog.Version, spec.RelationType, boundedPageObjectID(spec.Shard, object.ContentHash))
+				}
+			}
+			finishRangeBounds(spec.Objects)
+			spec.ContentHash = rangeObjectsHash(spec.Objects)
+			continue
+		}
 		key := s.reverseEdgeShardVersionKey(
 			tenantID,
 			catalog.Version,
@@ -101,7 +112,7 @@ func (s *TenantStore) decorateReverseEdgeCatalog(
 			spec.Shard,
 		)
 		spec.Format = IndexFormatParquet
-		spec.Codec = parquetEdgeShardCodec
+		spec.Codec = parquetEdgeSingleCodec
 		spec.RowCount = spec.EdgeCount
 		spec.SchemaHash = parquetEdgeShardSchemaHash()
 		spec.Objects = []IndexObject{{
@@ -128,7 +139,35 @@ func (s *TenantStore) writeChangedReverseEdgeShards(
 		byKey[edgeShardTargetKey(spec.RelationType, spec.Shard)] = i
 	}
 	changed := make([]EdgeShardData, 0, len(shards))
+	var bounded []EdgeShardData
 	for _, shard := range shards {
+		if shard.pageRole == "" {
+			continue
+		}
+		index, ok := byKey[edgeShardTargetKey(shard.RelationType, shard.Shard)]
+		if !ok {
+			continue
+		}
+		key := s.reverseEdgeShardVersionKey(tenantID, version, shard.RelationType, boundedPageObjectID(shard.Shard, edgeShardContentHash(shard)))
+		for _, object := range specs[index].Objects {
+			if object.Key == key {
+				shard.TenantID = tenantID
+				bounded = append(bounded, shard)
+				break
+			}
+		}
+	}
+	if err := s.runFileWriteJobs(ctx, len(bounded), func(workCtx context.Context, index int) error {
+		shard := bounded[index]
+		key := s.reverseEdgeShardVersionKey(tenantID, version, shard.RelationType, boundedPageObjectID(shard.Shard, edgeShardContentHash(shard)))
+		return s.putParquetEdgeShardObject(workCtx, key, tenantID, shard, false)
+	}); err != nil {
+		return err
+	}
+	for _, shard := range shards {
+		if shard.pageRole != "" {
+			continue
+		}
 		index, ok := byKey[edgeShardTargetKey(
 			shard.RelationType,
 			shard.Shard,
@@ -150,18 +189,20 @@ func (s *TenantStore) writeChangedReverseEdgeShards(
 	}
 	// Reverse point reads decode the selected pack. Keep packs small so fewer
 	// writes do not turn into large cold-read amplification.
-	for _, group := range edgeShardDataPackGroupsWithTargetRows(changed, 128) {
+	groups := edgeShardDataPackGroupsWithTargetRows(changed, 128)
+	return s.runFileWriteJobs(ctx, len(groups), func(workCtx context.Context, index int) error {
+		group := groups[index]
 		pack := mergeEdgeShardPack(group)
 		// Reverse index rows must retain their destination shard inside a pack.
 		pack.reverse = true
 		key := s.reverseEdgeShardVersionKey(tenantID, version, pack.RelationType, pack.Shard)
-		if err := s.putParquetEdgeShardObject(ctx, key, tenantID, pack, false); err != nil {
+		if err := s.putParquetEdgeShardObject(workCtx, key, tenantID, pack, false); err != nil {
 			return err
 		}
 		for _, shard := range group.Shards {
 			index := byKey[edgeShardTargetKey(shard.RelationType, shard.Shard)]
 			specs[index].Objects[0].Key = key
 		}
-	}
-	return nil
+		return nil
+	})
 }

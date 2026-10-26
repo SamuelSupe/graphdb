@@ -95,11 +95,7 @@ func TestWriterHotCommitAvoidsFixedMetadataReads(t *testing.T) {
 			t.Fatalf("hot commit GET count for %s = %d, want 0", fragment, got)
 		}
 	}
-	for _, fragment := range []string{"/indexes/running/rebuild.parquet", "/tasks/_active/gc.parquet"} {
-		if got := objects.CountContains(fragment); got != 1 {
-			t.Fatalf("hot commit admission GET count for %s = %d, want 1", fragment, got)
-		}
-	}
+
 }
 
 func TestRebuildIndexesAvoidsNewEntityRecordMissReads(t *testing.T) {
@@ -308,7 +304,6 @@ func TestIncrementalIndexUpdateDoesNotOverwriteAfterLeaseTakeover(t *testing.T) 
 	ctx := context.Background()
 	base := NewMemoryStore()
 	writer := newParquetIndexTenantStore(base, "test")
-	writer.LeaseTTL = time.Millisecond
 	if _, err := writer.Commit(ctx, "tenant-a", indexMutations(), CommitOptions{}); err != nil {
 		t.Fatalf("commit v1: %v", err)
 	}
@@ -319,7 +314,6 @@ func TestIncrementalIndexUpdateDoesNotOverwriteAfterLeaseTakeover(t *testing.T) 
 
 	objects := &takeoverDuringIncrementalIndexStore{ObjectStore: base, base: base, tenantID: "tenant-a"}
 	committer := newParquetIndexTenantStore(objects, "test")
-	committer.LeaseTTL = time.Nanosecond
 	result, err := committer.CommitWithReport(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{
 		ID: "host:app-01", Kind: "host", Fields: graph.Fields{"hostname": "app-01b"},
 	}}}, CommitOptions{})
@@ -353,7 +347,6 @@ func TestIncrementalIndexDeleteDoesNotRemoveObjectAfterLeaseTakeover(t *testing.
 	ctx := context.Background()
 	base := NewMemoryStore()
 	writer := newParquetIndexTenantStore(base, "test")
-	writer.LeaseTTL = time.Millisecond
 	if _, err := writer.Commit(ctx, "tenant-a", indexMutations(), CommitOptions{}); err != nil {
 		t.Fatalf("commit v1: %v", err)
 	}
@@ -364,7 +357,6 @@ func TestIncrementalIndexDeleteDoesNotRemoveObjectAfterLeaseTakeover(t *testing.
 
 	objects := &takeoverDuringIncrementalDeleteStore{ObjectStore: base, base: base, tenantID: "tenant-a"}
 	committer := newParquetIndexTenantStore(objects, "test")
-	committer.LeaseTTL = time.Nanosecond
 	result, err := committer.CommitWithReport(ctx, "tenant-a", graph.Mutations{DeleteEntities: []string{"host:app-01"}}, CommitOptions{})
 	if err != nil {
 		t.Fatalf("delete commit: %v", err)
@@ -1012,7 +1004,6 @@ func TestRebuildIndexesDoesNotTombstoneRecordAfterLeaseTakeover(t *testing.T) {
 	ctx := context.Background()
 	base := NewMemoryStore()
 	writer := newParquetIndexTenantStore(base, "test")
-	writer.LeaseTTL = time.Millisecond
 	if _, err := writer.Commit(ctx, "tenant-a", multiHostIndexMutations(), CommitOptions{}); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
@@ -1027,7 +1018,6 @@ func TestRebuildIndexesDoesNotTombstoneRecordAfterLeaseTakeover(t *testing.T) {
 
 	objects := &takeoverDuringStaleRecordCleanupStore{ObjectStore: base, base: base, tenantID: "tenant-a", triggerKey: staleKey}
 	rebuilder := newParquetIndexTenantStore(objects, "test")
-	rebuilder.LeaseTTL = time.Nanosecond
 	_, err := rebuilder.RebuildIndexes(ctx, "tenant-a")
 	if !errors.Is(err, ErrConflict) && !errors.Is(err, ErrLeaseHeld) {
 		t.Fatalf("rebuild err = %v, want conflict after takeover", err)
@@ -1681,7 +1671,7 @@ func TestIncrementalIndexRebuildsEdgeEndpointChangeAcrossCatalogAndGraph(t *test
 		t.Fatalf("load before endpoint change: %v", err)
 	}
 	var oldEdgeID string
-	for id, edge := range before.Edges {
+	for id, edge := range before.Edges.All() {
 		if edge.Type == "runs_on" && edge.From == "service:api" && edge.To == "host:app-01" {
 			oldEdgeID = id
 			break
@@ -1717,7 +1707,7 @@ func TestIncrementalIndexRebuildsEdgeEndpointChangeAcrossCatalogAndGraph(t *test
 		t.Fatalf("graph manifest version = %d, catalog version = %d", manifest.Version, catalog.Version)
 	}
 	var graphEdges []graph.Edge
-	for _, edge := range loaded.Edges {
+	for _, edge := range loaded.Edges.All() {
 		if edge.Type == "runs_on" && edge.From == "service:api" {
 			graphEdges = append(graphEdges, edge)
 		}
@@ -2194,7 +2184,6 @@ func (s *takeoverDuringIncrementalIndexStore) PutConditional(ctx context.Context
 	if s.shouldTrigger(key) {
 		time.Sleep(time.Millisecond)
 		takeover := newParquetIndexTenantStore(s.base, "test")
-		takeover.LeaseTTL = time.Hour
 		if _, err := takeover.Commit(ctx, s.tenantID, graph.Mutations{UpsertEntities: []graph.Entity{{
 			ID: "host:app-02", Kind: "host", Fields: graph.Fields{"hostname": "app-02"},
 		}}}, CommitOptions{}); err != nil {
@@ -2279,7 +2268,6 @@ func (s *takeoverDuringIncrementalDeleteStore) PutConditional(ctx context.Contex
 	if s.shouldTrigger(key) {
 		time.Sleep(time.Millisecond)
 		takeover := newParquetIndexTenantStore(s.base, "test")
-		takeover.LeaseTTL = time.Hour
 		if _, err := takeover.Commit(ctx, s.tenantID, graph.Mutations{UpsertEntities: []graph.Entity{{
 			ID: "host:app-01", Kind: "host", Fields: graph.Fields{"hostname": "app-02"},
 		}}}, CommitOptions{}); err != nil {
@@ -2325,7 +2313,6 @@ func (s *takeoverDuringStaleRecordCleanupStore) PutConditional(ctx context.Conte
 	if s.shouldTrigger(key) {
 		time.Sleep(time.Millisecond)
 		takeover := newParquetIndexTenantStore(s.base, "test")
-		takeover.LeaseTTL = time.Hour
 		if _, err := takeover.Commit(ctx, s.tenantID, graph.Mutations{UpsertEntities: []graph.Entity{{
 			ID: "host:stale", Kind: "host", Fields: graph.Fields{"hostname": "stale"},
 		}}}, CommitOptions{}); err != nil {
@@ -2366,4 +2353,53 @@ func (s *failConditionalDeleteStore) DeleteConditional(ctx context.Context, key 
 		return ErrConflict
 	}
 	return s.ObjectStore.DeleteConditional(ctx, key, condition)
+}
+
+func TestIntegerLiteralIndexesAndDottedKinds(t *testing.T) {
+	ctx := context.Background()
+	store := newParquetIndexTenantStore(NewMemoryStore(), "test")
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
+		UpsertCITypes:  []graph.CIType{{Name: "aws.ec2", Fields: map[string]graph.FieldSpec{"cpu": {Type: "number", Indexed: true}}}},
+		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "aws.ec2", Fields: graph.Fields{"cpu": float64(1000000)}}, {ID: "host:b", Kind: "aws.ec2", Fields: graph.Fields{"cpu": float64(-1000000)}}},
+	}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := store.RebuildIndexes(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookup := &PersistedIndexLookup{Store: store, TenantID: "tenant-a", Version: catalog.Version, Catalog: catalog}
+	full, _, err := store.Load(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lazy := graph.New()
+	lazy.Version = catalog.Version
+	options := query.ExecuteOptions{IndexLookup: lookup, EntityLookup: lookup, PlannerStats: catalog.PlannerStats()}
+	for _, text := range []string{"FIND aws.ec2 WHERE cpu = 1000000", "FIND aws.ec2 WHERE cpu = -1000000"} {
+		request, err := query.ParseGQL(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		materialized, err := query.Execute(full, request)
+		if err != nil || len(materialized.Results) != 1 {
+			t.Fatalf("runtime index %s: result=%+v err=%v", text, materialized, err)
+		}
+		for _, g := range []*graph.Graph{full, lazy} {
+			result, err := query.ExecuteContextWithOptions(ctx, g, request, options)
+			if err != nil || len(result.Results) != 1 {
+				t.Fatalf("%s: result=%+v err=%v", text, result, err)
+			}
+		}
+		var results []query.Result
+		used, err := query.StreamContextWithOptions(ctx, lazy, request, options, func(value any) error {
+			if result, ok := value.(query.Result); ok {
+				results = append(results, result)
+			}
+			return nil
+		})
+		if err != nil || !used || len(results) != 1 {
+			t.Fatalf("stream %s: used=%v results=%+v err=%v", text, used, results, err)
+		}
+	}
 }

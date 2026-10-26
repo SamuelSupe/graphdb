@@ -3,7 +3,6 @@ package storage
 import (
 	"context"
 	"fmt"
-	"time"
 )
 
 func (s *TenantStore) publishLocalCompaction(
@@ -12,7 +11,7 @@ func (s *TenantStore) publishLocalCompaction(
 	loaded loadedGraph,
 	snapshotKey string,
 	snapshotCatalogKey string,
-	dataMD5 string,
+	dataHash string,
 ) (Manifest, ObjectMeta, error) {
 	current, currentMeta, err := s.getManifest(ctx, tenantID)
 	if err != nil {
@@ -41,7 +40,6 @@ func (s *TenantStore) publishLocalCompaction(
 	); err != nil {
 		return Manifest{}, ObjectMeta{}, err
 	}
-
 	candidate := current
 	candidate.LayoutVersion = CurrentObjectLayoutVersion
 	candidate.TenantID = tenantID
@@ -55,9 +53,9 @@ func (s *TenantStore) publishLocalCompaction(
 		return Manifest{}, ObjectMeta{}, err
 	}
 	if candidate.Version == snapshotVersion {
-		candidate.DataMD5 = dataMD5
+		candidate.DataHash = dataHash
 	}
-	candidate.UpdatedAt = time.Now().UTC()
+	candidate.UpdatedAt = mutationTime(ctx)
 	meta, err := s.putManifestMeta(ctx, tenantID, candidate, currentMeta)
 	if err != nil {
 		s.deleteWriteCache(tenantID)
@@ -144,7 +142,7 @@ func (s *TenantStore) updateWriteCacheAfterLocalCompaction(
 	)
 	cached.Manifest = candidate
 	cached.Meta = meta
-	cached.DataMD5 = candidate.DataMD5
+	cached.DataHash = candidate.DataHash
 	cached.CacheBytes = addWriteCacheBytes(
 		writeCacheBytesWithoutCommitTail(cached), tail.bytes,
 	)
@@ -176,4 +174,41 @@ func compactedCommitTailCache(
 		current++
 	}
 	return buildCommitTailCache(items, remainingKeys)
+}
+
+func (s *TenantStore) commitTailAfterVersion(
+	ctx context.Context,
+	tenantID string,
+	manifest Manifest,
+	version int64,
+) ([]CommitSegmentRef, []string, error) {
+	segments := make([]CommitSegmentRef, 0, len(manifest.CommitSegments))
+	for _, ref := range manifest.CommitSegments {
+		lastVersion := ref.LastVersion
+		if lastVersion <= 0 {
+			items, err := s.loadCommitSegment(ctx, tenantID, ref)
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(items) == 0 {
+				return nil, nil, fmt.Errorf("empty commit segment %q", ref.Key)
+			}
+			lastVersion = items[len(items)-1].Commit.Version
+		}
+		if lastVersion > version {
+			segments = append(segments, ref)
+		}
+	}
+
+	keys := make([]string, 0, len(manifest.CommitKeys))
+	for _, key := range manifest.CommitKeys {
+		commitVersion, _, ok := commitIdentityFromKey(key)
+		if !ok {
+			return nil, nil, fmt.Errorf("invalid commit key %q", key)
+		}
+		if commitVersion > version {
+			keys = append(keys, key)
+		}
+	}
+	return segments, keys, nil
 }

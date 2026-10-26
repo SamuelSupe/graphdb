@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
@@ -12,23 +13,74 @@ import (
 )
 
 type commitIndexUpdate struct {
-	before    *graph.Graph
-	after     *graph.Graph
-	mutations graph.Mutations
-	report    graph.ApplyReport
-	version   int64
-	waitFor   <-chan struct{}
-	done      chan struct{}
+	maintenanceDone    <-chan struct{}
+	before             *graph.Graph
+	after              *graph.Graph
+	mutations          graph.Mutations
+	report             graph.ApplyReport
+	version            int64
+	baseVersion        int64
+	reservation        *maintenanceReservation
+	background         bool
+	rebuild            bool
+	onlineRebuild      bool
+	deferredEntities   map[string]graph.Entity
+	deferredEdges      map[string]graph.Edge
+	deferredBytes      int64
+	deferredGraphBytes int64
+	fence              writerFenceRef
+	waitFor            <-chan struct{}
+	done               chan struct{}
+	joined             *commitIndexUpdate
+	err                error
 }
 
-func (s *TenantStore) enqueueCommitIndexUpdate(tenantID string, work *commitIndexUpdate) {
+func (work *commitIndexUpdate) retainIndexInputs() {
+	m := work.mutations
+	work.mutations = graph.Mutations{UpsertCITypes: m.UpsertCITypes, DeleteCITypes: m.DeleteCITypes, UpsertRelationTypes: m.UpsertRelationTypes, DeleteRelationTypes: m.DeleteRelationTypes}
+	work.report = graph.ApplyReport{AffectedEntityIDs: work.report.AffectedEntityIDs, AffectedEdgeIDs: work.report.AffectedEdgeIDs}
+}
+
+type orderedIndexUpdateKey struct{}
+
+func (s *TenantStore) enqueueCommitIndexUpdate(ctx context.Context, tenantID string, work *commitIndexUpdate) {
 	if work == nil {
 		return
 	}
+	work.retainIndexInputs()
 	work.done = make(chan struct{})
+	bound, local := s.writerFenceFromContext(ctx, tenantID)
+	local = local && s.localFileStore() != nil && !IsReplicatedContext(ctx)
+	if local {
+		work.fence = bound.fence
+	}
 	s.indexUpdateMu.Lock()
+	if pending := s.pendingIngestIndexes[tenantID]; local && !work.rebuild && pending != nil && !pending.onlineRebuild && pending.reservation == nil &&
+		s.indexUpdateTails[tenantID] == pending.done && pending.version == work.baseVersion && pending.fence == work.fence &&
+		len(pending.report.AffectedEntityIDs)+len(work.report.AffectedEntityIDs)+
+			len(pending.report.AffectedEdgeIDs)+len(work.report.AffectedEdgeIDs) <= maxPendingIndexChanges {
+		mergePendingIndexUpdate(pending, work)
+		// Both callers wait for the merged catalog publication. Drop the later
+		// work's graph references instead of retaining every intermediate view.
+		*work = commitIndexUpdate{joined: pending}
+		s.indexUpdateMu.Unlock()
+		return
+	}
 	work.waitFor = s.indexUpdateTails[tenantID]
 	s.indexUpdateTails[tenantID] = work.done
+	s.indexUnreservedTails[tenantID] = work.done
+	if work.onlineRebuild {
+		if s.localIndexMaintenance == nil {
+			s.localIndexMaintenance = make(map[string]int)
+		}
+		s.localIndexMaintenance[tenantID]++
+	}
+	if local && !work.rebuild {
+		if s.pendingIngestIndexes == nil {
+			s.pendingIngestIndexes = make(map[string]*commitIndexUpdate)
+		}
+		s.pendingIngestIndexes[tenantID] = work
+	}
 	s.indexUpdateMu.Unlock()
 }
 
@@ -36,23 +88,138 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 	if work == nil {
 		return nil
 	}
-	if work.waitFor != nil {
-		<-work.waitFor
+	if work.joined != nil {
+		select {
+		case <-work.joined.done:
+			return work.joined.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
+	defer s.recordMaintenance("index_work", time.Now())
 	defer func() {
-		close(work.done)
+		work.err = indexErr
 		s.indexUpdateMu.Lock()
-		if s.indexUpdateTails[tenantID] == work.done {
-			delete(s.indexUpdateTails, tenantID)
+		if s.pendingIngestIndexes[tenantID] == work {
+			delete(s.pendingIngestIndexes, tenantID)
+		}
+		if work.onlineRebuild {
+			s.localIndexMaintenance[tenantID]--
+			if s.localIndexMaintenance[tenantID] == 0 {
+				delete(s.localIndexMaintenance, tenantID)
+			}
 		}
 		s.indexUpdateMu.Unlock()
+		// Cancellation releases inputs immediately, but successors must still
+		// wait for the predecessor. The bridge retains only completion channels.
+		if previous := work.waitFor; previous != nil {
+			select {
+			case <-previous:
+			default:
+				go func(done chan struct{}) {
+					<-previous
+					s.completeIndexUpdate(tenantID, done)
+				}(work.done)
+				return
+			}
+		}
+		s.completeIndexUpdate(tenantID, work.done)
+		if indexErr == nil {
+			s.scheduleRangeCompaction(tenantID)
+		}
 	}()
+	if work.waitFor != nil {
+		started := time.Now()
+		select {
+		case <-work.waitFor:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		s.recordMaintenance("index_wait_previous", started)
+	}
+	s.indexUpdateMu.Lock()
+	deferred := work.onlineRebuild && work.after == nil
+	if !deferred && s.pendingIngestIndexes[tenantID] == work {
+		delete(s.pendingIngestIndexes, tenantID)
+	}
+	s.indexUpdateMu.Unlock()
+	if work.maintenanceDone != nil {
+		select {
+		case <-work.maintenanceDone:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if work.reservation != nil {
+		var err error
+		ctx, err = work.reservation.activate(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	if deferred {
+		for {
+			buildCtx := context.WithValue(ctx, maintenanceBudgetKey{}, (*TenantStore)(nil))
+			s.indexUpdateMu.Lock()
+			estimatedBytes := addWriteCacheBytes(work.deferredGraphBytes, work.deferredBytes)
+			s.indexUpdateMu.Unlock()
+			buildCtx, releaseMemory, err := s.admitMaintenance(buildCtx, estimatedBytes)
+			if err != nil {
+				return err
+			}
+			unlock, err := s.lockTenantForeground(buildCtx, tenantID)
+			if err != nil {
+				releaseMemory()
+				return err
+			}
+			loaded, err := s.loadForWriteLocked(buildCtx, tenantID)
+			if err != nil {
+				unlock()
+				releaseMemory()
+				return err
+			}
+			s.indexUpdateMu.Lock()
+			work.deferredGraphBytes = maintenanceGraphBytes(loaded.Graph)
+			actualBytes := addWriteCacheBytes(work.deferredGraphBytes, work.deferredBytes)
+			limit := s.backgroundIndexByteLimit()
+			// Demand can grow during admission. Release an undersized reservation
+			// before retrying; growing it in place can deadlock concurrent builds.
+			// Keep coalescing without retaining a graph until its budget fits.
+			if min(actualBytes, limit) > min(estimatedBytes, limit) {
+				s.indexUpdateMu.Unlock()
+				unlock()
+				releaseMemory()
+				continue
+			}
+			// A direct commit or rebuild can have joined behind this demand. Its
+			// changes are not in our delta, so only a full build can cover that head.
+			if s.pendingIngestIndexes[tenantID] != work || s.indexUpdateTails[tenantID] != work.done || loaded.Manifest.Version != work.version {
+				work.baseVersion = -1
+			}
+			if s.pendingIngestIndexes[tenantID] == work {
+				delete(s.pendingIngestIndexes, tenantID)
+			}
+			work.after = loaded.Graph
+			work.version = loaded.Manifest.Version
+			s.indexUpdateMu.Unlock()
+			unlock()
+			defer releaseMemory()
+			ctx = buildCtx
+			break
+		}
+		if err := s.prepareDeferredIndexBase(ctx, tenantID, work); err != nil {
+			return err
+		}
+	}
 	indexCtx, indexSpan := startStorageSpan(ctx, "graphdb.storage.commit.update_indexes",
 		tenantTraceAttr(tenantID),
 		attribute.Int64("graphdb.commit.version", work.version),
 		attribute.Int("graphdb.commit.affected_entities", len(work.report.AffectedEntityIDs)),
 		attribute.Bool("graphdb.commit.outside_tenant_lock", true),
 	)
+	if s.localFileStore() != nil && s.writerFenceBound(ctx, tenantID) {
+		indexCtx = context.WithValue(indexCtx, orderedIndexUpdateKey{}, true)
+	}
 	indexErr = s.updateIndexesAfterCommit(
 		indexCtx,
 		tenantID,
@@ -60,14 +227,25 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 		work.after,
 		work.mutations,
 		work.report,
+		work.baseVersion,
 		work.version,
-		work.waitFor != nil,
+		work.rebuild,
+		work.waitFor != nil || work.background,
 	)
 	endStorageSpan(indexSpan, indexErr)
-	if indexErr != nil {
-		s.RequestMaintenance(tenantID, MaintenanceIndexGap)
-	}
 	return indexErr
+}
+
+func (s *TenantStore) completeIndexUpdate(tenantID string, done chan struct{}) {
+	s.indexUpdateMu.Lock()
+	defer s.indexUpdateMu.Unlock()
+	if s.indexUnreservedTails[tenantID] == done {
+		delete(s.indexUnreservedTails, tenantID)
+	}
+	if s.indexUpdateTails[tenantID] == done {
+		delete(s.indexUpdateTails, tenantID)
+	}
+	close(done)
 }
 
 func (s *TenantStore) finishCommitIndexUpdate(ctx context.Context, tenantID string, work *commitIndexUpdate, result *CommitResult) {
@@ -80,7 +258,6 @@ func (s *TenantStore) finishCommitIndexUpdate(ctx context.Context, tenantID stri
 func (s *TenantStore) CommitWithReport(ctx context.Context, tenantID string, mutations graph.Mutations, opts CommitOptions) (result CommitResult, err error) {
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.commit", append([]attribute.KeyValue{
 		tenantTraceAttr(tenantID),
-		attribute.Bool("graphdb.commit.ingest_barrier_enabled", s.ingestBarrier != nil),
 	}, append(commitOptionTraceAttrs(opts), mutationTraceAttrs(mutations)...)...)...)
 	defer func() {
 		span.SetAttributes(
@@ -95,11 +272,12 @@ func (s *TenantStore) CommitWithReport(ctx context.Context, tenantID string, mut
 	if err := ValidateTenantID(tenantID); err != nil {
 		return CommitResult{}, err
 	}
-	if s.ingestBarrier != nil {
+	span.SetAttributes(attribute.Bool("graphdb.commit.ingest_barrier_enabled", s.ingestBarrier != nil))
+	if s.localFileStore() == nil && s.ingestBarrier != nil {
 		barrierCtx, barrierSpan := startStorageSpan(ctx, "graphdb.storage.commit.ingest_barrier", tenantTraceAttr(tenantID))
-		err = s.ingestBarrier(barrierCtx, tenantID)
-		endStorageSpan(barrierSpan, err)
-		if err != nil {
+		barrierErr := s.ingestBarrier(barrierCtx, tenantID)
+		endStorageSpan(barrierSpan, barrierErr)
+		if err := barrierErr; err != nil {
 			return CommitResult{}, err
 		}
 	}
@@ -130,20 +308,10 @@ func (s *TenantStore) CommitWithReport(ctx context.Context, tenantID string, mut
 	endStorageSpan(preflightSpan, nil)
 
 	result, reservation, err := s.commitWithinTenantLock(ctx, tenantID, mutations, opts, request)
-	if renewalErr := stopCommitReservationRenewal(reservation); renewalErr != nil {
-		if err == nil {
-			err = renewalErr
-		} else {
-			err = errors.Join(err, renewalErr)
-		}
-	}
 	if err != nil {
-		if abortErr := s.abortDirectCommit(reservation, err); abortErr != nil {
-			err = errors.Join(err, fmt.Errorf("release commit idempotency reservation: %w", abortErr))
-		}
 		return CommitResult{}, err
 	}
-	finished := time.Now().UTC()
+	finished := mutationTime(ctx)
 	completeCtx, completeSpan := startStorageSpan(ctx, "graphdb.storage.commit.complete_idempotency_record",
 		tenantTraceAttr(tenantID),
 		attribute.Int64("graphdb.commit.version", result.Version),
@@ -158,9 +326,22 @@ func (s *TenantStore) CommitWithReport(ctx context.Context, tenantID string, mut
 }
 
 func (s *TenantStore) commitWithinTenantLock(ctx context.Context, tenantID string, mutations graph.Mutations, opts CommitOptions, request DirectCommitRequest) (result CommitResult, reservation *directCommitReservation, err error) {
-	if s.coordinated() {
-		return s.commitWithoutTenantLock(ctx, tenantID, mutations, opts, request)
+	resumeIngest := func() {}
+	if s.localFileStore() != nil && s.ingestBarrier != nil {
+		barrierCtx, barrierSpan := startStorageSpan(ctx, "graphdb.storage.commit.ingest_barrier", tenantTraceAttr(tenantID))
+		resume, err := s.pauseLocalIngest(barrierCtx, tenantID)
+		endStorageSpan(barrierSpan, err)
+		if err != nil {
+			return CommitResult{}, nil, err
+		}
+		resumeIngest = sync.OnceFunc(resume)
+		defer resumeIngest()
 	}
+	ctx, releaseView, err := s.ReadViewContext(ctx, tenantID)
+	if err != nil {
+		return CommitResult{}, nil, err
+	}
+	defer releaseView()
 	_, lockSpan := startStorageSpan(ctx, "graphdb.storage.commit.lock_tenant", tenantTraceAttr(tenantID))
 	lockStarted := time.Now()
 	unlock, err := s.lockTenantForeground(ctx, tenantID)
@@ -173,6 +354,9 @@ func (s *TenantStore) commitWithinTenantLock(ctx context.Context, tenantID strin
 	if err != nil {
 		return CommitResult{}, nil, err
 	}
+	// New WAL requests can be admitted now: their preparation must acquire
+	// this same tenant lock after the direct publication.
+	resumeIngest()
 	criticalCtx, criticalSpan := startStorageSpan(ctx, "graphdb.storage.commit.critical_section", tenantTraceAttr(tenantID))
 	criticalStarted := time.Now()
 	criticalReleased := false
@@ -220,7 +404,7 @@ func (s *TenantStore) commitWithinTenantLock(ctx context.Context, tenantID strin
 		}
 		return CommitResult{}, nil, err
 	}
-	started := time.Now().UTC()
+	started := mutationTime(ctx)
 	idemCtx, idemSpan := startStorageSpan(criticalCtx, "graphdb.storage.commit.reserve_idempotency_record", tenantTraceAttr(tenantID), attribute.Bool("graphdb.commit.idempotency_key_present", request.IdempotencyKey != ""))
 	reservation, replay, err := s.beginDirectCommit(idemCtx, tenantID, request, started)
 	idemSpan.SetAttributes(attribute.Bool("graphdb.commit.idempotency_replay_found", replay != nil))
@@ -244,49 +428,15 @@ func (s *TenantStore) commitWithinTenantLock(ctx context.Context, tenantID strin
 	}
 	indexWork := result.indexUpdate
 	result.indexUpdate = nil
-	s.enqueueCommitIndexUpdate(tenantID, indexWork)
+	s.enqueueCommitIndexUpdate(criticalCtx, tenantID, indexWork)
 	releaseCritical()
-	s.finishCommitIndexUpdate(ctx, tenantID, indexWork, &result)
-	return result, reservation, nil
-}
-
-func (s *TenantStore) commitWithoutTenantLock(
-	ctx context.Context,
-	tenantID string,
-	mutations graph.Mutations,
-	opts CommitOptions,
-	request DirectCommitRequest,
-) (CommitResult, *directCommitReservation, error) {
-	if err := s.EnsureTenantWritable(ctx, tenantID); err != nil {
-		return CommitResult{}, nil, err
-	}
-	if err := s.addTenantToRegistry(ctx, tenantID); err != nil {
-		return CommitResult{}, nil, err
-	}
-	started := time.Now().UTC()
-	reservation, replay, err := s.beginDirectCommit(ctx, tenantID, request, started)
-	if err != nil {
-		return CommitResult{}, nil, err
-	}
-	if replay != nil {
-		return *replay, nil, nil
-	}
-	ctx = s.startCommitReservationRenewal(ctx, reservation)
-	opts.directCommit = reservation
-	result, err := s.commitWithRetryLocked(ctx, tenantID, mutations, opts)
-	if err != nil {
-		return CommitResult{}, reservation, err
-	}
+	s.finishCommitIndexUpdate(criticalCtx, tenantID, indexWork, &result)
 	return result, reservation, nil
 }
 
 func (s *TenantStore) commitWithRetryLocked(ctx context.Context, tenantID string, mutations graph.Mutations, opts CommitOptions) (result CommitResult, err error) {
 	attempts := s.MaxRetries
-	if s.coordinated() {
-		// The public setting is the maximum number of replays after the
-		// initial optimistic attempt.
-		attempts = s.CoordinatorRetryLimit + 1
-	}
+
 	if attempts < 1 {
 		attempts = 1
 	}
@@ -312,27 +462,20 @@ func (s *TenantStore) commitWithRetryLocked(ctx context.Context, tenantID string
 		if !errors.Is(err, ErrConflict) {
 			return CommitResult{}, err
 		}
-		if s.coordinated() && opts.ExpectedVersion != nil {
-			return CommitResult{}, fmt.Errorf("%w: expected version %d changed while publishing", ErrVersionConflict, *opts.ExpectedVersion)
-		}
-		if !s.coordinated() {
-			s.deleteWriteCache(tenantID)
-		}
+
+		s.deleteWriteCache(tenantID)
+
 		if attempt+1 >= attempts {
 			break
 		}
 		var delayErr error
-		if s.coordinated() {
-			delayErr = coordinatorRetryDelay(ctx, attempt)
-		} else {
-			delayErr = retryDelay(ctx, attempt)
-		}
+
+		delayErr = retryDelay(ctx, attempt)
+
 		if delayErr != nil {
 			return CommitResult{}, delayErr
 		}
-		if s.coordinated() {
-			continue
-		}
+
 		leaseCtx, leaseSpan := startStorageSpan(ctx, "graphdb.storage.commit.reacquire_writer_lease",
 			tenantTraceAttr(tenantID),
 			attribute.Int("graphdb.commit.attempt", attempt+1),
@@ -346,9 +489,7 @@ func (s *TenantStore) commitWithRetryLocked(ctx context.Context, tenantID string
 			return CommitResult{}, err
 		}
 	}
-	if s.coordinated() && errors.Is(last, ErrConflict) {
-		return CommitResult{}, fmt.Errorf("%w: tenant %q head changed after %d attempts", ErrWriteConflict, tenantID, attempts)
-	}
+
 	return CommitResult{}, last
 }
 
@@ -356,9 +497,7 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.commit.once", append([]attribute.KeyValue{
 		tenantTraceAttr(tenantID),
 	}, append(commitOptionTraceAttrs(opts), mutationTraceAttrs(mutations)...)...)...)
-	if s.coordinated() {
-		ctx = withFreshCoordinatedWriteContextMemo(ctx)
-	}
+
 	defer func() {
 		span.SetAttributes(
 			attribute.Int64("graphdb.commit.version", result.Version),
@@ -402,7 +541,7 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 	manifest := loaded.Manifest
 	span.SetAttributes(manifestTraceAttrs("graphdb.loaded_manifest", manifest)...)
 	version := manifest.Version + 1
-	commitID, err := newCommitID()
+	commitID, err := mutationID(ctx, "tenant_commit")
 	if err != nil {
 		return CommitResult{}, err
 	}
@@ -411,7 +550,7 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 		ID:            commitID,
 		TenantID:      tenantID,
 		Version:       version,
-		CreatedAt:     time.Now().UTC(),
+		CreatedAt:     mutationTime(ctx),
 		Mutations:     mutations,
 	}
 	_, applySpan := startStorageSpan(ctx, "graphdb.storage.commit.apply_mutations",
@@ -428,9 +567,7 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 	}
 	applySpan.SetAttributes(attribute.Bool("graphdb.commit.entity_noop_fast_path", entityNoop))
 	if err == nil {
-		if relationSchemaCommitCanValidateIncrementally(
-			s.coordinated(),
-			relationSchemas,
+		if relationSchemaCommitCanValidateIncrementally(relationSchemas,
 			loaded.Manifest.Version,
 		) {
 			err = validateRelationSchemaCommit(nextGraph, relationSchemas, report.AffectedEdgeIDs)
@@ -448,7 +585,7 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 	}
 	endStorageSpan(applySpan, err)
 	if err != nil {
-		return CommitResult{}, err
+		return CommitResult{}, fmt.Errorf("%w: %w", ErrInvalidArgument, err)
 	}
 	report.Suppressed = append(policyReport.Suppressed, report.Suppressed...)
 	if opts.rejectSuppressed && len(report.Suppressed) > 0 {
@@ -465,75 +602,63 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 	fingerprintSpan.SetAttributes(attribute.Bool("graphdb.commit.content_changed", report.Changed))
 	endStorageSpan(fingerprintSpan, nil)
 	if !report.Changed {
-		noopToken, err := s.prepareCoordinatedNoop(
-			ctx, tenantID, loaded.Meta,
-		)
-		if err != nil {
-			return CommitResult{}, err
+		previousHash := loaded.DataHash
+		if previousHash == "" {
+			previousHash = manifest.DataHash
 		}
-		if s.coordinated() && noopToken.Revision == 0 {
-			manifest.LayoutVersion = CurrentObjectLayoutVersion
-			manifest.TenantID = tenantID
-			if manifest.UpdatedAt.IsZero() {
-				manifest.UpdatedAt = time.Now().UTC()
-			}
-		}
-		previousMD5 := loaded.DataMD5
-		if previousMD5 == "" {
-			previousMD5 = manifest.DataMD5
-		}
-		if previousMD5 == "" || loaded.CacheBytes <= 0 {
-			computedMD5, logicalBytes, hashErr := loaded.Graph.ContentMD5WithLogicalSize()
+		if previousHash == "" || loaded.CacheBytes <= 0 {
+			computedHash, logicalBytes, hashErr := loaded.Graph.ContentHashWithLogicalSize()
 			if hashErr != nil {
 				return CommitResult{}, hashErr
 			}
-			if previousMD5 == "" {
-				previousMD5 = computedMD5
+			if previousHash == "" {
+				previousHash = computedHash
 			}
 			loaded.CacheBytes = writeCacheBytesForGraph(loaded.Graph, logicalBytes)
 		}
-		if previousMD5 == "" {
-			return CommitResult{}, fmt.Errorf("logical graph content md5 is empty")
+		if previousHash == "" {
+			return CommitResult{}, fmt.Errorf("logical graph content hash is empty")
 		}
-		loaded.DataMD5 = previousMD5
-		loaded.Manifest.DataMD5 = previousMD5
-		manifest.DataMD5 = previousMD5
+		loaded.DataHash = previousHash
+		loaded.Manifest.DataHash = previousHash
+		manifest.DataHash = previousHash
 		result := CommitResult{
 			Manifest:          manifest,
 			ReadableVersion:   manifest.Version,
 			Skipped:           true,
-			DataMD5:           previousMD5,
+			DataHash:          previousHash,
 			Suppressed:        report.Suppressed,
 			CanonicalEntities: report.CanonicalEntities,
 			CanonicalEdges:    report.CanonicalEdges,
 		}
-		if err := s.prepareDirectCommit(ctx, opts.directCommit, result, time.Now().UTC()); err != nil {
+		if err := s.prepareDirectCommit(ctx, opts.directCommit, result, mutationTime(ctx)); err != nil {
 			return CommitResult{}, err
 		}
-		if s.coordinated() {
-			meta, err := s.completeCoordinatedNoop(
-				ctx,
-				tenantID,
-				manifest,
-				loaded.Meta,
-				noopToken,
-				opts.directCommit,
-				result,
-			)
-			if err != nil {
-				return CommitResult{}, err
-			}
-			loaded.Meta = meta
-		}
+
 		loaded.Manifest = manifest
 		s.setWriteCache(tenantID, loaded)
 		return result, nil
 	}
-	_, md5Span := startStorageSpan(ctx, "graphdb.storage.commit.compute_content_md5", tenantTraceAttr(tenantID))
-	nextMD5, logicalBytes, err := nextGraph.ContentMD5WithLogicalSize()
-	endStorageSpan(md5Span, err)
+	_, hashSpan := startStorageSpan(ctx, "graphdb.storage.commit.compute_content_hash", tenantTraceAttr(tenantID))
+	nextHash, logicalBytes, err := nextGraph.ContentHashWithLogicalSize()
+	endStorageSpan(hashSpan, err)
 	if err != nil {
 		return CommitResult{}, err
+	}
+	if !loaded.Meta.Exists {
+		// Persist the initial head before staging a commit. A failed first
+		// publication must remain distinguishable from a lost published head.
+		initial := loaded.Manifest
+		initial.LayoutVersion = CurrentObjectLayoutVersion
+		initial.DataHash, err = loaded.Graph.ContentHash()
+		if err != nil {
+			return CommitResult{}, err
+		}
+		loaded.Meta, err = s.putManifestMeta(ctx, tenantID, initial, loaded.Meta)
+		if err != nil {
+			s.deleteWriteCache(tenantID)
+			return CommitResult{}, err
+		}
 	}
 	commitKey := s.commitKey(tenantID, version, commitID)
 	putCommitCtx, putCommitSpan := startStorageSpan(ctx, "graphdb.storage.commit.put_commit_object",
@@ -551,24 +676,12 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 		return CommitResult{}, err
 	}
 	commitPublished := false
-	manifestPublishUncertain := false
 	defer func() {
 		if err == nil || commitPublished || !commitMeta.Exists || commitMeta.ETag == "" {
 			return
 		}
-		// A non-conflict error after the manifest write reaches the object store
-		// is ambiguous: the store can accept the write while the client sees a
-		// timeout. Deleting the commit in that state can leave the published
-		// manifest with a permanently missing object. An unreferenced immutable
-		// commit is safe for later garbage collection.
-		if manifestPublishUncertain {
-			return
-		}
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if cache := FindWriterObjectCache(s.Objects); cache != nil {
-			cache.ClearPrefix(s.manifestKey(tenantID))
-		}
 		current, _, manifestErr := s.getManifest(cleanupCtx, tenantID)
 		if manifestErr != nil || current.Version >= commit.Version {
 			return
@@ -584,7 +697,7 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 	manifest.HeadCommitID = commitID
 	manifest.CommitKeys = append(append([]string(nil), manifest.CommitKeys...), commitKey)
 	manifest.UpdatedAt = commit.CreatedAt
-	manifest.DataMD5 = nextMD5
+	manifest.DataHash = nextHash
 	commitTail := appendCommitTailCache(
 		loaded.CommitTail,
 		loaded.Manifest.CommitKeys,
@@ -612,7 +725,7 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 		Manifest:          manifest,
 		ReadableVersion:   version,
 		ReadAfterCommitID: commitID,
-		DataMD5:           nextMD5,
+		DataHash:          nextHash,
 		Suppressed:        report.Suppressed,
 		CanonicalEntities: report.CanonicalEntities,
 		CanonicalEdges:    report.CanonicalEdges,
@@ -621,7 +734,7 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 		tenantTraceAttr(tenantID),
 		attribute.Int64("graphdb.commit.version", version),
 	)
-	err = s.prepareDirectCommit(prepareCtx, opts.directCommit, result, time.Now().UTC())
+	err = s.prepareDirectCommit(prepareCtx, opts.directCommit, result, mutationTime(ctx))
 	endStorageSpan(prepareSpan, err)
 	if err != nil {
 		s.deleteWriteCache(tenantID)
@@ -633,38 +746,28 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 			tenantTraceAttr(tenantID),
 		}, manifestTraceAttrs("graphdb.manifest", manifest)...)...,
 	)
-	var meta ObjectMeta
-	if s.coordinated() {
-		meta, err = s.putManifestForCommit(putManifestCtx, tenantID, manifest, loaded.Meta, opts.directCommit)
-	} else {
-		var manifestWriteAttempted bool
-		meta, manifestWriteAttempted, err = s.putManifestMetaWithAttempt(putManifestCtx, tenantID, manifest, loaded.Meta)
-		manifestPublishUncertain = manifestWriteAttempted && err != nil && !errors.Is(err, ErrConflict)
-	}
+	err = s.publishCommittedGraph(putManifestCtx, tenantID, loaded, loadedGraph{
+		Graph: nextGraph, Manifest: manifest, DataHash: nextHash,
+		CommitTail: commitTail,
+		CacheBytes: writeCacheBytesForGraphWithCommitTail(nextGraph, logicalBytes, commitTail),
+	})
 	endStorageSpan(putManifestSpan, err)
 	if err != nil {
-		s.handleManifestPublishFailureCache(tenantID, loaded, err)
 		return CommitResult{}, err
 	}
 	commitPublished = true
-	s.setWriteCache(tenantID, loadedGraph{
-		Graph: nextGraph, Manifest: manifest, Meta: meta, DataMD5: nextMD5,
-		CommitTail: commitTail,
-		CacheBytes: writeCacheBytesForGraphWithCommitTail(
-			nextGraph, logicalBytes, commitTail,
-		),
-	})
 	if schemaErr := s.advanceRelationSchemaValidation(ctx, tenantID, relationSchemas, relationSchemaMeta, version); schemaErr != nil {
 		result.IndexWarnings = append(result.IndexWarnings, "relation schema validation checkpoint update failed: "+schemaErr.Error())
 	}
-	if !s.coordinated() {
-		result.indexUpdate = &commitIndexUpdate{
-			before:    loaded.Graph,
-			after:     nextGraph,
-			mutations: mutations,
-			report:    report,
-			version:   version,
-		}
+
+	result.indexUpdate = &commitIndexUpdate{
+		baseVersion: loaded.Manifest.Version,
+		before:      loaded.Graph,
+		after:       nextGraph,
+		mutations:   mutations,
+		report:      report,
+		version:     version,
 	}
+
 	return result, nil
 }

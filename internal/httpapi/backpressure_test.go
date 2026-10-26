@@ -44,25 +44,6 @@ func TestHTTPCommitBackpressureReturns429(t *testing.T) {
 	}
 }
 
-func TestHTTPCommitReusesWriteBackpressureCheck(t *testing.T) {
-	objects := &countBackpressureStore{ObjectStore: storage.NewMemoryStore()}
-	store := storage.NewTenantStore(objects, "test")
-	store.Backpressure = storage.NewWritePressure(storage.BackpressureConfig{})
-	handler := (&Server{
-		Store: store, Mode: "all", WriteAdmission: NewWriteAdmission(1, 1, time.Second),
-	}).Handler()
-
-	rr := serveJSON(handler, httpMethodPost, "/v1/commits", "tenant-a", CommitRequest{Mutations: graph.Mutations{
-		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
-	}})
-	if rr.Code != 200 {
-		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
-	}
-	if got := objects.indexMarkerReads(); got != 1 {
-		t.Fatalf("index marker reads = %d, want one backpressure scan", got)
-	}
-}
-
 func TestHTTPWriteAdmissionQueueTimeoutReturns429(t *testing.T) {
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
 	store.Backpressure = storage.NewWritePressure(storage.BackpressureConfig{})
@@ -80,6 +61,12 @@ func TestHTTPWriteAdmissionQueueTimeoutReturns429(t *testing.T) {
 	body := rr.Body.String()
 	if rr.Code != 429 || !strings.Contains(body, `"code":"write_admission_queue_timeout"`) {
 		t.Fatalf("status=%d body=%s, want admission backpressure", rr.Code, body)
+	}
+	metrics := serveJSON(handler, "GET", "/v1/metrics", "", nil)
+	for _, want := range []string{`graphdb_admission_active{pool="write"} 1`, `graphdb_admission_waiting{pool="write"} 0`, `graphdb_admission_global_limit{pool="write"} 1`} {
+		if metrics.Code != 200 || !strings.Contains(metrics.Body.String(), want) {
+			t.Fatalf("write admission saturation diagnostics missing %s: %s", want, metrics.Body)
+		}
 	}
 }
 
@@ -402,27 +389,6 @@ type timeoutMatchingPutStore struct {
 	hitOnce  sync.Once
 }
 
-type countBackpressureStore struct {
-	storage.ObjectStore
-	mu    sync.Mutex
-	count int
-}
-
-func (s *countBackpressureStore) Get(ctx context.Context, key string) ([]byte, error) {
-	if strings.HasSuffix(key, "/tenants/tenant-a/indexes/running/rebuild.parquet") {
-		s.mu.Lock()
-		s.count++
-		s.mu.Unlock()
-	}
-	return s.ObjectStore.Get(ctx, key)
-}
-
-func (s *countBackpressureStore) indexMarkerReads() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.count
-}
-
 func (s *timeoutMatchingPutStore) PutConditional(ctx context.Context, key string, data []byte, condition storage.PutCondition) (storage.ObjectMeta, error) {
 	if strings.Contains(key, s.contains) {
 		s.hitOnce.Do(func() {
@@ -433,4 +399,18 @@ func (s *timeoutMatchingPutStore) PutConditional(ctx context.Context, key string
 		return storage.ObjectMeta{Key: key}, context.DeadlineExceeded
 	}
 	return s.ObjectStore.PutConditional(ctx, key, data, condition)
+}
+
+func TestReplicatedWriteKeepsCallerCancellationWithoutLocalTimeout(t *testing.T) {
+	server := &Server{WriteExecutionTimeout: time.Nanosecond}
+	parent, cancelParent := context.WithCancel(context.Background())
+	ctx, release := server.writeExecutionContext(storage.ReplicatedContext(parent, "committed", time.Now()))
+	defer release()
+	if _, ok := ctx.Deadline(); ok {
+		t.Fatal("local execution deadline applied to committed replication")
+	}
+	cancelParent()
+	if ctx.Err() != context.Canceled {
+		t.Fatalf("caller cancellation lost: %v", ctx.Err())
+	}
 }

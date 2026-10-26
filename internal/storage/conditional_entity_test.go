@@ -37,7 +37,7 @@ func TestConditionalEntityCommitSkipsFalseConditionWithoutAdvancingVersion(t *te
 	if err != nil {
 		t.Fatalf("load graph: %v", err)
 	}
-	if status := entityGraph.Entities["service:api"].Fields["entity_status"]; status != "online" {
+	if status := entityGraph.Entities.At("service:api").Fields["entity_status"]; status != "online" {
 		t.Fatalf("false condition changed entity status to %#v", status)
 	}
 }
@@ -81,7 +81,7 @@ func TestConditionalEntityCommitReplaysFromCommitObject(t *testing.T) {
 	if manifest.Version != 2 {
 		t.Fatalf("manifest version = %d, want 2", manifest.Version)
 	}
-	entity := replayed.Entities["service:api"]
+	entity := replayed.Entities.At("service:api")
 	if entity.Fields["entity_status"] != "offline" || entity.Fields["delete_at"] != float64(200) {
 		t.Fatalf("replayed fields = %#v", entity.Fields)
 	}

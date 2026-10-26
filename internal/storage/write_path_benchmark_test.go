@@ -3,12 +3,60 @@ package storage
 import (
 	"context"
 	"fmt"
-	"os"
 	"testing"
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
+
+func BenchmarkReplicatedFilePublication(b *testing.B) {
+	benchmarkReplicatedFilePublication(b, false)
+}
+
+func BenchmarkReplicatedDirectoryCreation(b *testing.B) {
+	benchmarkReplicatedFilePublication(b, true)
+}
+
+func benchmarkReplicatedFilePublication(b *testing.B, newDirectories bool) {
+	files, err := OpenFileStore(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = files.Close() })
+	if err := files.RequireReplicatedWrites(); err != nil {
+		b.Fatal(err)
+	}
+	keys := make([]string, 16)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("graphdb/objects/%d/%d", i%4, i)
+	}
+	data := make([]byte, 1024)
+	b.ReportAllocs()
+	b.ResetTimer()
+	syncsBefore := diskSyncCalls.Load()
+	for i := 0; i < b.N; i++ {
+		if newDirectories {
+			for j := range keys {
+				keys[j] = fmt.Sprintf("graphdb/objects/%d/%d/%d", i, j%4, j)
+			}
+		}
+		_, err := files.ApplyReplicated(context.Background(), uint64(i+1), "publication", time.Unix(int64(i+1), 0), func(ctx context.Context) ([]byte, error) {
+			for repeat := 0; repeat < 2; repeat++ {
+				data[0] = byte(i + repeat)
+				for _, key := range keys {
+					if err := files.Put(ctx, key, data); err != nil {
+						return nil, err
+					}
+				}
+			}
+			return nil, nil
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(diskSyncCalls.Load()-syncsBefore)/float64(b.N), "data-directory-syncs/op")
+}
 
 func BenchmarkSingleEntityIndexedCommit(b *testing.B) {
 	benchmarkSingleEntityIndexedCommit(b, false)
@@ -16,49 +64,6 @@ func BenchmarkSingleEntityIndexedCommit(b *testing.B) {
 
 func BenchmarkSingleEntityIndexedCommitWithEntityRecords(b *testing.B) {
 	benchmarkSingleEntityIndexedCommit(b, true)
-}
-
-func BenchmarkSingleEntityPostgresCoordinatedCommit(b *testing.B) {
-	dsn := os.Getenv("GRAPHDB_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		b.Skip("GRAPHDB_TEST_POSTGRES_DSN is not set")
-	}
-	ctx := context.Background()
-	schema := fmt.Sprintf("graphdb_bench_%d", time.Now().UnixNano())
-	coordinator, err := NewPostgresCoordinator(
-		ctx, dsn, schema, "single-entity-commit",
-	)
-	if err != nil {
-		b.Fatal(err)
-	}
-	if err := coordinator.Migrate(ctx); err != nil {
-		coordinator.Close()
-		b.Fatal(err)
-	}
-	b.Cleanup(func() {
-		_, _ = coordinator.pool.Exec(
-			context.Background(),
-			`DROP SCHEMA IF EXISTS "`+schema+`" CASCADE`,
-		)
-		coordinator.Close()
-	})
-	store := NewTenantStore(NewMemoryStore(), "bench")
-	store.SetCoordinator(coordinator)
-	seedBenchmarkEntities(b, ctx, store)
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_, err := store.Commit(ctx, "tenant-a", graph.Mutations{
-			UpsertEntities: []graph.Entity{{
-				ID:     "host:00000",
-				Kind:   "host",
-				Fields: graph.Fields{"state": fmt.Sprintf("updated-%d", i)},
-			}},
-		}, CommitOptions{})
-		if err != nil {
-			b.Fatal(err)
-		}
-	}
 }
 
 func benchmarkSingleEntityIndexedCommit(b *testing.B, writeEntityRecords bool) {
