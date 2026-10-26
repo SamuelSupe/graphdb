@@ -50,7 +50,7 @@ verify-release:
   variables:
     GIT_DEPTH: "0"
   only:
-    - /^release(\/|-)?.*$/
+    - /^release[-_][^\/]*$/
     - /\d+\.\d+\.\d+-\w+-\d+-prod/
     - /\d+\.\d+\.\d+-\w+-\d+-uos-prod/
     - /\d+\.\d+\.\d+\.\d+-\w+-prev/
@@ -65,7 +65,7 @@ build-testing:
   stage: build
   resource_group: production
   only:
-    - /^testing-.*$/
+    - /^testing[-_][^\/]*$/
   script:
     - docker rm -f "$CONTAINER_NAME" || true
     - start_time=`date +%s`
@@ -85,7 +85,7 @@ build-release:
   needs: []
   resource_group: production
   only:
-    - /^release(\/|-)?.*$/
+    - /^release[-_][^\/]*$/
   script:
     - docker run --rm -v "$(pwd):$WORKDIR_IMAGE" -w "$WORKDIR_IMAGE" "$DEP_IMAGE" make build
     - docker buildx build --build-arg BASE_IMAGE="$RUNTIME_BASE_IMAGE" --platform linux/arm64,linux/amd64 -t "$REGISTRY_IMAGE:$CI_COMMIT_REF_NAME" -t "$PUBREPO_IMAGE:$CI_COMMIT_REF_NAME" -f ./image/Dockerfile . --push
@@ -96,7 +96,7 @@ build-preprod:
   stage: build
   resource_group: production
   only:
-    - /^pre(\/|-)?.*$/
+    - /^pre[-_][^\/]*$/
   script:
     - docker run --rm -v "$(pwd):$WORKDIR_IMAGE" -w "$WORKDIR_IMAGE" "$DEP_IMAGE" make build
     - make pub_registry_image VERSION="$CI_COMMIT_REF_NAME" RUNTIME_BASE_IMAGE="$RUNTIME_BASE_IMAGE"
@@ -168,7 +168,7 @@ buildBasisImage:
   stage: build
   resource_group: graphdb-production
   only:
-    - /^graphdb-basis[\/-_]?.*$/
+    - /^graphdb-basis[-_]?[^\/]*$/
   script:
     - docker buildx build --platform linux/arm64,linux/amd64 -t "registry.jiagouyun.com/basis/graphdb-basis:$CI_COMMIT_REF_NAME" -f image/Dockerfile.basis . --push
   tags:
@@ -178,7 +178,7 @@ buildUOSBasisImage:
   stage: build
   resource_group: graphdb-production
   only:
-    - /^uos-graphdb-basis[\/-_]?.*$/
+    - /^uos-graphdb-basis[-_]?[^\/]*$/
   script:
     - docker buildx build --platform linux/arm64,linux/amd64 -t "registry.jiagouyun.com/basis/uos-graphdb-basis:$CI_COMMIT_REF_NAME" -f image/Dockerfile.uos.basis . --push
   tags:
