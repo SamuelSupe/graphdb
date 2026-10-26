@@ -408,7 +408,7 @@ docker compose -f docker-compose.rustfs.yml up -d --build
 
 二进制部署则下载新 Release，停止旧进程后替换二进制并保留
 `GRAPHDB_DATA_DIR` 或 S3 前缀不变。升级后检查 `/v1/health`、reader 就绪、
-`/metrics` 和一个真实租户的读写链路。
+`/v1/metrics` 和一个真实租户的读写链路。
 
 回滚时固定回滚二进制或镜像版本，不要删除对象存储中的 manifest、commit、
 snapshot 或 index 对象。涉及 schema 或存储格式变化时，先在副本 bucket

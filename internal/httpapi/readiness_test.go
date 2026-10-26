@@ -42,7 +42,7 @@ func TestHTTPHealthAndMetricsDoNotProbeCoordinator(t *testing.T) {
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
 	store.SetCoordinator(noStatusProbeCoordinator{})
 	handler := (&Server{Store: store, Mode: "all"}).Handler()
-	for _, path := range []string{"/v1/health", "/metrics"} {
+	for _, path := range []string{"/v1/health", "/v1/metrics"} {
 		response := serveJSON(handler, http.MethodGet, path, "", nil)
 		if response.Code != http.StatusOK {
 			t.Fatalf("%s response = %d body=%s", path, response.Code, response.Body.String())

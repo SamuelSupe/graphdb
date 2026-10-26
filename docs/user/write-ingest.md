@@ -441,7 +441,7 @@ compact already-published data while ingest remains active; unpublished WAL
 requests stay queued and retry on the new snapshot. Heavy background task
 execution is single-concurrency by default.
 
-`/metrics` exposes `graphdb_ingest_wal_*`, `graphdb_ingest_queue_*`, and
+`/v1/metrics` exposes `graphdb_ingest_wal_*`, `graphdb_ingest_queue_*`, and
 `graphdb_ingest_flush_*` metrics for append/fsync activity, WAL memory and disk
 usage, written/durable LSNs, pending work and oldest age, status-cache
 hits/evictions, flush latency and request/commit/segment/manifest counts, and

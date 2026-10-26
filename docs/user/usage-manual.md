@@ -198,7 +198,7 @@ go run ./cmd/graphdb recover demo
 Metrics and OpenAPI:
 
 ```sh
-curl -fsS "$BASE/metrics"
+curl -fsS "$BASE/v1/metrics"
 curl -fsS "$BASE/openapi.yaml"
 ```
 

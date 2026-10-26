@@ -133,7 +133,7 @@ func TestHTTPDataAndAdminRouteSeparation(t *testing.T) {
 	api := &Server{Store: store, Mode: "all"}
 
 	dataMetrics := httptest.NewRecorder()
-	api.DataHandler().ServeHTTP(dataMetrics, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	api.DataHandler().ServeHTTP(dataMetrics, httptest.NewRequest(http.MethodGet, "/v1/metrics", nil))
 	if dataMetrics.Code != http.StatusNotFound {
 		t.Fatalf("data metrics status=%d, want 404", dataMetrics.Code)
 	}

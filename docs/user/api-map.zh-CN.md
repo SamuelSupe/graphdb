@@ -11,7 +11,7 @@
 | --- | --- | --- |
 | `GET` | `/v1/health` | 进程存活、运行模式和 coordinator 状态；降级时仍返回 HTTP 200。 |
 | `GET` | `/v1/readiness` | 流量就绪状态；对象存储或 PostgreSQL coordinator 不可用时返回 HTTP 503。 |
-| `GET` | `/metrics` | Prometheus 指标。 |
+| `GET` | `/v1/metrics` | Prometheus 指标。 |
 | `GET` | `/openapi.yaml` | OpenAPI 合同。 |
 | `GET` | `/debug/pprof/` | 可选的 profiling 入口，默认关闭。 |
 | `GET` | `/debug/pprof/profile?seconds=30` | 可选的 CPU profile。 |

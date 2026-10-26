@@ -48,7 +48,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProcessReadiness'
-  /metrics:
+  /v1/metrics:
     get:
       security: []
       summary: Export Prometheus metrics from the admin listener.

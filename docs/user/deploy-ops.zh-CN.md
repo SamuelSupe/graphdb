@@ -206,7 +206,7 @@ PostgreSQL 故障期间可以继续本地 durable 接收，直到 WAL 高水位�
 
 `/v1/readiness` 会执行有界 bucket list（`max-keys=1`），因此 reader 和
 writer 使用的对象存储身份都必须具备 bucket list 权限。`/v1/health` 和
-`/metrics` 只读取后台采样的 coordinator 状态，不在请求路径同步访问
+`/v1/metrics` 只读取后台采样的 coordinator 状态，不在请求路径同步访问
 PostgreSQL；readiness 仍然是主动依赖探测。
 
 可观测性：
@@ -272,8 +272,12 @@ curl -sS "$READER/v1/control/reader-traffic-gate?min_ready=1" \
 指标：
 
 ```sh
-curl -sS "$ADMIN/metrics"
+curl -sS "$ADMIN/v1/metrics"
 ```
+
+指标路径已统一为 `/v1/metrics`，旧 `/metrics` 路径不再提供服务。
+升级时请同步更新 Prometheus 的 `metrics_path` 或 Datakit 的抓取 URL。
+监听端口不变：分离部署时使用管理端口，合并部署时使用共享端口。
 
 重点指标包括 HTTP/查询延迟、写入背压、对象存储延迟、CAS 冲突、commit
 tail 长度、reader 可见版本、coordinator 可用性/head revision/mirror lag

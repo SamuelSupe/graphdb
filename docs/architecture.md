@@ -49,7 +49,7 @@ flowchart LR
   end
 
   subgraph Observability["Observability"]
-    Metrics["Prometheus /metrics"]
+    Metrics["Prometheus /v1/metrics"]
     Logs["JSON stdout logs"]
     Traces["OTLP traces"]
   end
@@ -449,7 +449,7 @@ flowchart LR
 
 GGraphDB 提供三类观测信号：
 
-- Metrics: `/metrics` 暴露 HTTP、query、write backpressure、object store latency、
+- Metrics: `/v1/metrics` 暴露 HTTP、query、write backpressure、object store latency、
   CAS conflict、coordinator availability/head revision、mirror lag/outbox backlog、
   commit tail、index health 等 Prometheus 指标。
 - Logs: HTTP access、write/control audit、ingest、index rebuild、slow query 以 JSON lines 写 stdout。

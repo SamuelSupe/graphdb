@@ -227,7 +227,7 @@ with an external archival and pruning procedure.
 
 `/v1/readiness` performs a bounded bucket list (`max-keys=1`) and therefore the
 runtime object-store identity must have bucket-list permission in reader and
-writer modes. `/v1/health` and `/metrics` use the background-sampled coordinator
+writer modes. `/v1/health` and `/v1/metrics` use the background-sampled coordinator
 status instead of querying PostgreSQL on the request path; readiness remains the
 active dependency probe.
 
@@ -296,8 +296,13 @@ check.
 Metrics:
 
 ```sh
-curl -sS "$ADMIN/metrics"
+curl -sS "$ADMIN/v1/metrics"
 ```
+
+The metrics path is `/v1/metrics`; the legacy `/metrics` path is no longer served.
+Update Prometheus `metrics_path` or the Datakit scrape URL when upgrading.
+The listener port is unchanged: use the admin port with separate listeners or
+the shared port with a combined listener.
 
 Important metric families include HTTP latency, query latency, write
 backpressure, object store latency, CAS conflicts, commit tail length, reader

@@ -106,6 +106,7 @@ func TestNewHTTPServerCombinedPprof(t *testing.T) {
 				{http.MethodPost, "/v1/tenants", `{"tenant_id":"tenant-a"}`, http.StatusOK},
 				{http.MethodPost, "/v1/commits", `{"mutations":{"upsert_entities":[{"id":"host:a","kind":"host"}]}}`, http.StatusOK},
 				{http.MethodGet, "/v1/entities/host:a", "", http.StatusOK},
+				{http.MethodGet, "/v1/metrics", "", http.StatusOK},
 			} {
 				req := httptest.NewRequest(request.method, request.path, strings.NewReader(request.body))
 				req.Header.Set("Content-Type", "application/json")
@@ -145,7 +146,7 @@ func TestNewSeparateHTTPServersUseExpectedHandlers(t *testing.T) {
 	api := &httpapi.Server{Store: store, Mode: cfg.Mode}
 
 	data := newDataHTTPServer(cfg, api)
-	metrics := httptestResponse(data.Handler, http.MethodGet, "/metrics")
+	metrics := httptestResponse(data.Handler, http.MethodGet, "/v1/metrics")
 	if metrics.Code != http.StatusNotFound {
 		t.Fatalf("data metrics status=%d, want 404", metrics.Code)
 	}
@@ -155,6 +156,10 @@ func TestNewSeparateHTTPServersUseExpectedHandlers(t *testing.T) {
 	}
 
 	admin := newAdminHTTPServer(cfg, api)
+	adminMetrics := httptestResponse(admin.Handler, http.MethodGet, "/v1/metrics")
+	if adminMetrics.Code != http.StatusOK {
+		t.Fatalf("admin metrics status=%d, want 200", adminMetrics.Code)
+	}
 	pprof := httptestResponse(admin.Handler, http.MethodGet, "/debug/pprof/")
 	if pprof.Code != http.StatusOK {
 		t.Fatalf("admin pprof status=%d, want 200", pprof.Code)

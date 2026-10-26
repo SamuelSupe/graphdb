@@ -19,6 +19,47 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+func TestMetricsEndpointRoutes(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		handler func(*Server) http.Handler
+		status  int
+	}{
+		{"combined", (*Server).Handler, http.StatusOK},
+		{"admin", func(s *Server) http.Handler { return s.AdminHandler(false) }, http.StatusOK},
+		{"data", (*Server).DataHandler, http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+			obs := observability.New(io.Discard, 0)
+			obs.Metrics.RecordHTTPRequest(http.MethodGet, "GET /v1/health", http.StatusOK, time.Millisecond)
+			handler := tc.handler(&Server{Store: store, Mode: "all", Observability: obs})
+
+			// Metrics must remain accessible without a tenant header.
+			rr := serveJSON(handler, http.MethodGet, "/v1/metrics", "", nil)
+			if rr.Code != tc.status {
+				t.Fatalf("metrics status=%d, want %d; body=%s", rr.Code, tc.status, rr.Body.String())
+			}
+			if tc.status == http.StatusOK {
+				if got := rr.Header().Get("Content-Type"); got != "text/plain; version=0.0.4" {
+					t.Fatalf("metrics content type=%q", got)
+				}
+				want := `graphdb_http_requests_total{method="GET",route="GET /v1/health",status="200"} 1`
+				if !strings.Contains(rr.Body.String(), want) {
+					t.Fatalf("metrics missing %q in:\n%s", want, rr.Body.String())
+				}
+				if response := serveJSON(handler, http.MethodPost, "/v1/metrics", "", nil); response.Code != http.StatusMethodNotAllowed {
+					t.Fatalf("POST metrics status=%d, want 405", response.Code)
+				}
+			}
+
+			if legacy := serveJSON(handler, http.MethodGet, "/metrics", "", nil); legacy.Code != http.StatusNotFound {
+				t.Fatalf("legacy metrics status=%d, want 404", legacy.Code)
+			}
+		})
+	}
+}
+
 func TestMetricsEndpointRecordsHTTPQueryAndSuppressedConflicts(t *testing.T) {
 	ctx := context.Background()
 	obs := observability.New(io.Discard, 0)
@@ -63,7 +104,7 @@ func TestMetricsEndpointRecordsHTTPQueryAndSuppressedConflicts(t *testing.T) {
 	if rr := serveJSON(handler, http.MethodPost, "/v1/query", "tenant-a", query.Request{Op: "match", Kind: "host", MinVersion: 99}); rr.Code != http.StatusServiceUnavailable {
 		t.Fatalf("stale query = %d body=%s", rr.Code, rr.Body.String())
 	}
-	rr := serveJSON(handler, http.MethodGet, "/metrics", "", nil)
+	rr := serveJSON(handler, http.MethodGet, "/v1/metrics", "", nil)
 	body := rr.Body.String()
 	if rr.Code != http.StatusOK || !strings.Contains(body, "graphdb_http_requests_total") {
 		t.Fatalf("metrics = %d body=%s", rr.Code, body)

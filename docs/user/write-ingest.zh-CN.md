@@ -421,7 +421,7 @@ graph version。首次遇到历史 loose commit 尾部时会将其并入 segment
 tail 达到 compact 阈值时，可在 ingest 活跃期间压缩已经发布的数据；未发布 WAL
 请求继续留在队列并在新 snapshot 上重试。后台重型任务默认单并发。
 
-`/metrics` 提供 `graphdb_ingest_wal_*`、`graphdb_ingest_queue_*` 和
+`/v1/metrics` 提供 `graphdb_ingest_wal_*`、`graphdb_ingest_queue_*` 和
 `graphdb_ingest_flush_*` 指标，包括 append/fsync、WAL 内存与磁盘占用、
 written/durable LSN、待处理请求与最老等待时间、状态缓存命中/淘汰、flush
 延迟与请求/commit/segment/manifest 数，以及 recovery 结果。这些指标只有

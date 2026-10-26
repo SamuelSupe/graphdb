@@ -12,7 +12,7 @@ func TestOpenAPIContractIncludesProductAPIs(t *testing.T) {
 		"/openapi.yaml:",
 		"/v1/health:",
 		"/v1/readiness:",
-		"/metrics:",
+		"/v1/metrics:",
 		"/v1/commits:",
 		"/v1/async_commits:",
 		"/v1/ingest/batches:",
@@ -82,6 +82,19 @@ func TestOpenAPIContractIncludesProductAPIs(t *testing.T) {
 		if !strings.Contains(spec, item) {
 			t.Fatalf("openapi.yaml missing %q", item)
 		}
+	}
+}
+
+func TestOpenAPIMetricsUsesVersionedPath(t *testing.T) {
+	spec := readOpenAPISpec(t)
+	metricsPath := openAPIBlock(t, spec, "  /v1/metrics:")
+	for _, item := range []string{"security: []", "text/plain:"} {
+		if !strings.Contains(metricsPath, item) {
+			t.Fatalf("metrics contract missing %q: %s", item, metricsPath)
+		}
+	}
+	if strings.Contains(spec, "\n  /metrics:") {
+		t.Fatal("OpenAPI must not expose the legacy /metrics path")
 	}
 }
 

@@ -188,7 +188,7 @@ curl -sS "$READER/v1/control/reader-traffic-gate?min_ready=1" \
 指标：
 
 ```sh
-curl -sS "$BASE/metrics"
+curl -sS "$BASE/v1/metrics"
 ```
 
 重要的指标系列包括 HTTP 延迟、查询延迟、写入背压、对象存储延迟、CAS 冲突、

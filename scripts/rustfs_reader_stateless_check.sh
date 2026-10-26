@@ -106,7 +106,7 @@ check_reader() {
   fi
 
   local metrics
-  metrics=$(curl -fsS --max-time 10 "$reader/metrics")
+  metrics=$(curl -fsS --max-time 10 "$reader/v1/metrics")
   if [[ "$metrics" != *"graphdb_reader_catchup_total"* || "$metrics" != *"graphdb_object_store_operation_seconds"* ]]; then
     echo "missing reader catchup/object-store metrics from $reader" >&2
     return 1

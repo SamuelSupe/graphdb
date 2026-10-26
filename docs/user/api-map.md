@@ -11,7 +11,7 @@ This is a user-facing endpoint map. The detailed schema contract is
 | --- | --- | --- |
 | `GET` | `/v1/health` | Process liveness, mode, and coordinator status; remains HTTP 200 when degraded. |
 | `GET` | `/v1/readiness` | Traffic readiness; returns HTTP 503 when the object store or PostgreSQL coordinator is unavailable. |
-| `GET` | `/metrics` | Prometheus metrics. |
+| `GET` | `/v1/metrics` | Prometheus metrics. |
 | `GET` | `/openapi.yaml` | OpenAPI contract. |
 | `GET` | `/debug/pprof/` | Optional profiling index; disabled by default. |
 | `GET` | `/debug/pprof/profile?seconds=30` | Optional CPU profile. |

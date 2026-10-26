@@ -520,7 +520,7 @@ func TestHTTPIngestWALMetricsLogsAndTraceLinks(t *testing.T) {
 	closeCancel()
 	serviceClosed = true
 
-	metricsRequest := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	metricsRequest := httptest.NewRequest(http.MethodGet, "/v1/metrics", nil)
 	metricsResponse := httptest.NewRecorder()
 	handler.ServeHTTP(metricsResponse, metricsRequest)
 	if metricsResponse.Code != http.StatusOK {
