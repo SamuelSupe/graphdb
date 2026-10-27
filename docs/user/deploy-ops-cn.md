@@ -75,13 +75,13 @@ GRAPHDB_PREFIX=graphdb
 - `GRAPHDB_READ_OBJECT_SINGLEFLIGHT=true`
 - `GRAPHDB_PARQUET_DECODE_MAX_CONCURRENT=2`
 - `GRAPHDB_READER_INDEX_CACHE_MAX_BYTES=256MiB`
-- `GRAPHDB_READER_ENTITY_PAGE_CACHE_ENTRIES=0`（继承 `GRAPHDB_READER_INDEX_CACHE_ENTRIES`；正数独立设置解码缓存条目数）
-- `GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES=0`（自动预算最高 512MiB；正数可覆盖此上限）
+- `GRAPHDB_READER_ENTITY_PAGE_CACHE_ENTRIES=8192`（默认独立设置解码缓存条目数；显式设为 `0` 时继承 `GRAPHDB_READER_INDEX_CACHE_ENTRIES`）
+- `GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES=1GiB`（默认独立设置解码缓存字节预算；显式设为 `0` 时恢复自动预算，最高 512MiB；原始索引缓存字节预算为正数时，还受其一半的约束）
 - `GRAPHDB_READER_CATCHUP_TIMEOUT=20s`
 - `GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY=8`
 - `GRAPHDB_COMMIT_SEGMENT_LOAD_CONCURRENCY=8`
 
-已解码实体页与快照边分片共享此预算，它独立于原始索引字节缓存、完整图缓存。例如设置条目数 `8192`、字节预算 `2GiB`，并为其他缓存、在途解码和 GC 留出空间。预算为估算权重，不是预留内存或 RSS 上限；新参数为 0 时保留旧行为。
+已解码实体页与快照边分片共享此预算，它独立于原始索引字节缓存、完整图缓存。未配置环境变量时，默认条目数为 `8192`、字节预算为 `1GiB`；环境变量可显式覆盖。需为其他缓存、在途解码和 GC 留出空间。预算为估算权重，不是预留内存或 RSS 上限；两个参数均显式设为 `0` 时保留旧的自动配置行为。
 
 点查和查询实体扫描共享相同版本及 ETag 等完整校验身份的在途页解码，等待者可独立取消。超大页不清空热点缓存，点查仅复制实际返回实体。观测 `graphdb.index_lookup.decode_reuses`、`decode_shared_wait_ms` 及 `decoded_cache_*` 字段（相同前缀）；`decoded_cache_evictions_total` 和 `decoded_cache_oversized_total` 为进程缓存累计值。
 
@@ -186,6 +186,13 @@ HTTP access、写入/控制审计、数据摄取、索引重建、慢查询和�
 Lines 格式输出到 stdout。
 
 设置 `GRAPHDB_OTLP_ENDPOINT` 后，链路数据会通过 OTLP/HTTP 导出。
+
+排查 `/v1/commits` 等待 WAL 发布的长尾时，可查看
+`graphdb.storage.ingest.batch.wait_read_view`、`graphdb.storage.ingest.batch.lock_tenant`
+及 `graphdb.storage.gc.list_candidates`。单机本地 GC 在租户写锁外枚举候选文件，
+删除前重新加锁并校验当前引用；Raft 应用仍在原有边界内执行。
+本地 `list`、`list_page` 和 `read_file` 的整体耗时保留在 tracing/指标中，
+但不计入写入延迟背压；存储不可用及超时错误仍计入错误背压。
 
 ## 生产运维规则
 

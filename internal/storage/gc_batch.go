@@ -12,9 +12,25 @@ import (
 const gcBatchDeletes = 4096
 
 func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOptions) (report GCReport, err error) {
+	ctx, span := startStorageSpan(ctx, "graphdb.storage.gc", tenantTraceAttr(tenantID))
+	defer func() { endStorageSpan(span, err) }()
 	if s.localFileStore() == nil {
 		return s.runGCBatch(ctx, tenantID, options)
 	}
+	var indexCleanupErr error
+	defer func() {
+		// A listing handoff can advance beyond the index prefix. Preserve an
+		// earlier catalog failure while independent retention continues.
+		if indexCleanupErr != nil {
+			report.IndexCleanupError = indexCleanupErr.Error()
+			report.Checkpoint.Completed = false
+			if err == nil {
+				err = indexCleanupErr
+			}
+		}
+		report.listing, report.indexCleanupErr = nil, nil
+		sort.Strings(report.DeletedKeys)
+	}()
 	cache := &gcAdjacencyCache{}
 	options.retainedAdjacency = cache
 	prefix := s.tenantObjectPrefix(tenantID)
@@ -48,6 +64,7 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 	options.replicated = IsReplicatedContext(ctx)
 	if !options.replicated {
 		options.listBefore = time.Now()
+		options.deferListings = true
 	}
 	ctx = context.WithValue(ctx, fileListDirectoriesKey{}, make(fileListDirectories))
 	var admission *taskExecutionAdmission
@@ -70,10 +87,30 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 			admission.release()
 		}
 		mergeGCReport(&report, batch)
+		if indexCleanupErr == nil {
+			indexCleanupErr = batch.indexCleanupErr
+		}
 		report.Checkpoint.MaxDeletes = maxDeletes
 		used := report.Checkpoint.Deleted + report.Checkpoint.Planned
-		if err != nil || !batch.Checkpoint.Paused || batch.IndexCleanupError != "" || (maxDeletes > 0 && used >= maxDeletes) {
-			sort.Strings(report.DeletedKeys)
+		// A failed directory sync or other real error must never be hidden by
+		// a pending listing. Only a successful paused batch may be resumed.
+		if err != nil {
+			return report, err
+		}
+		if listing := batch.listing; listing != nil {
+			if maxDeletes > 0 && used >= maxDeletes {
+				return report, nil
+			}
+			options.CheckpointCursor = batch.Checkpoint.NextCursor
+			if maxDeletes > 0 {
+				options.MaxDeletes = min(gcBatchDeletes, maxDeletes-used)
+			}
+			if err := s.prefetchGCListing(ctx, tenantID, options, listing); err != nil {
+				return report, err
+			}
+			continue
+		}
+		if !batch.Checkpoint.Paused || batch.IndexCleanupError != "" || (maxDeletes > 0 && used >= maxDeletes) {
 			return report, err
 		}
 		next := batch.Checkpoint.NextCursor

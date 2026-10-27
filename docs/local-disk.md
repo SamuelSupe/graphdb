@@ -158,9 +158,15 @@ and rebuild with the new binary before downgrading.
 
 With the legacy write layout, entity page packing defaults to a 32 MiB estimated-memory budget
 (`GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES`). One logical shard can exceed this budget.
-The decoded entity-page cache is capped at half of the configured
-`GRAPHDB_READER_INDEX_CACHE_MAX_BYTES`. The decoded edge cache uses a quarter of
-that budget; the field-postings share allocates up to 16 MiB to adjacency nodes.
+Decoded entity pages and snapshot edge shards share a separate cache with defaults
+of `GRAPHDB_READER_ENTITY_PAGE_CACHE_ENTRIES=8192` and
+`GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES=1GiB`. Explicit environment values
+override these defaults. Setting entries to `0` inherits the raw index-cache entry
+limit; setting bytes to `0` restores automatic sizing, capped at 512 MiB and, when
+positive, half of `GRAPHDB_READER_INDEX_CACHE_MAX_BYTES`. This is an estimated
+retained-memory budget, not preallocated memory or an RSS limit.
+The separate decoded edge lookup cache uses a quarter of the raw index-cache
+byte budget; the field-postings share allocates up to 16 MiB to adjacency nodes.
 Field postings are immutable, bounded by LRU capacity, and shared across pages at
 the same catalog version.
 
@@ -336,7 +342,11 @@ When the write cache is empty, a resident reader graph can serve the first write
 
 Compaction encodes its already-normalized graph snapshot directly instead of decoding a second full graph through JSON. The stored content hash still uses the same legacy JSON payload, and externally supplied snapshot records continue through normalization. Full snapshot records, sharded snapshots and their publication barriers remain present.
 
-`graphdb_maintenance_phase_seconds` exposes `gc_wait_views`, `gc_wait_tenant`, `gc_hold`, `gc_sync`, `index_wait_previous`, `index_work`, `memory_wait`, `tenant_wait`, `tenant_hold`, and `file_batch_sync`. Phases can nest and must not be added as independent durations. `graphdb_maintenance_estimated_bytes{pool="active"}` and `{pool="pending_indexes"}` report charged estimates, not measured RSS.
+Standalone local GC enumerates candidate pages outside the tenant mutation lock and maintenance execution slot. Each deletion batch reacquires the locks and reloads the manifest/catalogs before using those candidates; pinned-reader protection, the run-start file modification-time cutoff, and directory sync barriers still apply. Raft application keeps enumeration inline. A slow scan therefore no longer holds the tenant mutation lock while `/v1/commits` waits for accepted WAL batches to publish.
+
+Local `list`, `list_page`, and `read_file` durations measure complete walks or reader lifetimes, including decoding. They remain visible in traces and object-operation metrics but no longer enter write-pressure latency samples. Storage-unavailable errors and deadlines still enter error-pressure accounting; latency sampling for ordinary get/write operations is unchanged. Trace attribute `graphdb.object.write_pressure_latency_sampled` identifies the sampling decision. GC enumeration has a `graphdb.storage.gc.list_candidates` span; WAL batch admission exposes `graphdb.storage.ingest.batch.wait_read_view` and `graphdb.storage.ingest.batch.lock_tenant`.
+
+`graphdb_maintenance_phase_seconds` exposes `gc_wait_views`, `gc_wait_tenant`, `gc_list`, `gc_hold`, `gc_sync`, `index_wait_previous`, `index_work`, `memory_wait`, `tenant_wait`, `tenant_hold`, and `file_batch_sync`. Phases can nest and must not be added as independent durations. `graphdb_maintenance_estimated_bytes{pool="active"}` and `{pool="pending_indexes"}` report charged estimates, not measured RSS.
 
 Entity, edge, top-level adjacency and field-index maps use 256 copy-on-write buckets;
 maps with at most 32 entries retain a compact representation. Published versions

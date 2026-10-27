@@ -183,6 +183,8 @@ func Load() (Config, error) {
 		ReadinessTimeout:                  2 * time.Second,
 		ReaderIndexCacheEntries:           4096,
 		ReaderIndexCacheMaxBytes:          256 * 1024 * 1024,
+		ReaderEntityPageCacheEntries:      8192,
+		ReaderEntityPageCacheMaxBytes:     1 << 30,
 		IndexEntityRecords:                false,
 		SnapshotLoadConcurrency:           8,
 		CommitSegmentLoadConcurrency:      8,

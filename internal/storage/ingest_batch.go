@@ -160,13 +160,17 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 	}
 	var foregroundUnlock func()
 	{
+		_, viewSpan := startStorageSpan(ctx, "graphdb.storage.ingest.batch.wait_read_view", tenantTraceAttr(tenantID))
 		viewCtx, releaseView, err := s.ReadViewContext(ctx, tenantID)
+		endStorageSpan(viewSpan, err)
 		if err != nil {
 			return nil, err
 		}
 		defer releaseView()
 		ctx = viewCtx
+		_, lockSpan := startStorageSpan(ctx, "graphdb.storage.ingest.batch.lock_tenant", tenantTraceAttr(tenantID))
 		unlock, err := s.lockTenantForeground(ctx, tenantID)
+		endStorageSpan(lockSpan, err)
 		if err != nil {
 			return nil, err
 		}

@@ -17,11 +17,13 @@ type gcCheckpointRunner struct {
 	started    time.Time
 	visited    int
 	bytes      int64
+	listing    *gcListingRequest
 }
 
 type gcListing struct {
 	after, next string
 	items       []ObjectInfo
+	limit       int
 }
 
 const (
@@ -212,23 +214,39 @@ func (r *gcCheckpointRunner) listPage(ctx context.Context, objects ObjectStore, 
 		delete(r.options.listings, prefix)
 		return nil, "", true, nil
 	}
+	items, next, err := r.loadListing(ctx, objects, prefix, cursor, r.scanPageLimit())
+	return items, next, false, err
+}
+
+func (r *gcCheckpointRunner) loadListing(ctx context.Context, objects ObjectStore, prefix, cursor string, limit int) ([]ObjectInfo, string, error) {
 	if r.options.listings != nil {
 		page, exists := r.options.listings[prefix]
-		if !exists || cursor < page.after || (page.next != "" && cursor >= page.next) {
+		if !exists || page.limit != limit || cursor < page.after || (page.next != "" && cursor >= page.next) {
+			if r.options.deferListings {
+				// Return to RunGC before enumerating directories. It releases the
+				// tenant lock and reloads the roots in the next batch; candidates
+				// alone never authorize a deletion.
+				r.checkpoint.Paused = true
+				r.checkpoint.NextCursor = r.checkpoint.LastKey
+				if r.checkpoint.NextCursor == "" {
+					r.checkpoint.NextCursor = r.options.CheckpointCursor
+				}
+				r.listing = &gcListingRequest{prefix: prefix, after: cursor, limit: limit}
+				return nil, "", errGCPaused
+			}
 			var err error
 			ctx = context.WithValue(ctx, fileListBeforeKey{}, r.options.listBefore)
-			page = gcListing{after: cursor}
-			page.items, page.next, err = listObjectPage(ctx, objects, prefix, cursor, r.scanPageLimit())
+			page = gcListing{after: cursor, limit: limit}
+			page.items, page.next, err = listObjectPage(ctx, objects, prefix, cursor, limit)
 			if err != nil {
-				return nil, "", false, err
+				return nil, "", err
 			}
 			r.options.listings[prefix] = page
 		}
 		start := sort.Search(len(page.items), func(i int) bool { return page.items[i].Key > cursor })
-		return page.items[start:], page.next, false, objectContextErr(ctx)
+		return page.items[start:], page.next, objectContextErr(ctx)
 	}
-	items, next, err := listObjectPage(ctx, objects, prefix, cursor, r.scanPageLimit())
-	return items, next, false, err
+	return listObjectPage(ctx, objects, prefix, cursor, limit)
 }
 
 func (r *gcCheckpointRunner) pauseAfterPage(next string) error {

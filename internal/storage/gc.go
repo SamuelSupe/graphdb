@@ -22,6 +22,7 @@ type GCOptions struct {
 	DryRun                  bool
 	SkipEntityRecordCleanup bool
 	listings                map[string]gcListing
+	deferListings           bool
 	listBefore              time.Time
 	view                    *gcView
 	retainedAdjacency       *gcAdjacencyCache
@@ -51,6 +52,8 @@ type GCReport struct {
 	CommitCleanup                CleanupReport `json:"commit_cleanup"`
 	DeletedKeys                  []string      `json:"deleted_keys,omitempty"`
 	Checkpoint                   GCCheckpoint  `json:"checkpoint,omitempty"`
+	listing                      *gcListingRequest
+	indexCleanupErr              error
 }
 
 type GCCheckpoint struct {
@@ -134,6 +137,7 @@ func (s *TenantStore) runGCBatch(ctx context.Context, tenantID string, options G
 	finish := func(err error) (GCReport, error) {
 		sort.Strings(report.DeletedKeys)
 		report.Checkpoint = checkpoint.result()
+		report.listing = checkpoint.listing
 		if gcPaused(err) {
 			return report, nil
 		}
@@ -159,6 +163,7 @@ func (s *TenantStore) runGCBatch(ctx context.Context, tenantID string, options G
 				return finish(errors.Join(indexErr, err))
 			}
 			report.IndexCleanupError = err.Error()
+			report.indexCleanupErr = err
 			indexErr = err
 		}
 	}
@@ -348,7 +353,7 @@ func (s *TenantStore) cleanupSnapshotsLocked(ctx context.Context, tenantID strin
 	if pageLimit > 0 {
 		pageLimit += keepSnapshots
 	}
-	objects, next, err := listObjectPage(ctx, s.Objects, prefix, pageCursor, pageLimit)
+	objects, next, err := checkpoint.loadListing(ctx, s.Objects, prefix, pageCursor, pageLimit)
 	if err != nil {
 		return deleted, keys, err
 	}

@@ -123,9 +123,18 @@ func (s *MeteredObjectStore) start(ctx context.Context, operation string, key st
 	objectKind := objectKeyKind(key)
 	tenantID := objectKeyTenant(key)
 	notFoundExpected := expectedObjectNotFound(ctx)
+	// Local enumeration includes sorting/stat loops, and read_file spans cover
+	// the reader's entire decoding lifetime. Neither is a single I/O latency
+	// sample. Keep their metrics and real errors, without making a successful
+	// maintenance scan reject unrelated foreground writes.
+	sampleLatency := true
+	if operation == "list" || operation == "list_page" || operation == "read_file" {
+		sampleLatency = exclusiveFileStore(s.Inner) == nil
+	}
 	attrs := []attribute.KeyValue{
 		attribute.String("graphdb.object.operation", operation),
 		attribute.String("graphdb.object.kind", objectKind),
+		attribute.Bool("graphdb.object.write_pressure_latency_sampled", s.Pressure != nil && sampleLatency),
 	}
 	if tenantID != "" {
 		attrs = append(attrs, tenantTraceAttr(tenantID))
@@ -145,7 +154,11 @@ func (s *MeteredObjectStore) start(ctx context.Context, operation string, key st
 		duration := time.Since(start)
 		status := objectOperationStatus(err)
 		if s.Pressure != nil {
-			s.Pressure.RecordObjectOperation(duration, err)
+			pressureDuration := duration
+			if !sampleLatency {
+				pressureDuration = 0
+			}
+			s.Pressure.RecordObjectOperation(pressureDuration, err)
 		}
 		if s.Observer != nil {
 			s.Observer.RecordObjectStoreOperation(operation, status, duration)
