@@ -5,6 +5,13 @@ versioning; release tags and binaries expose the exact build commit and date.
 
 ## [Unreleased]
 
+- Create complete management metadata before the first automatic tenant write;
+  reject writes to published graphs with missing metadata. Retain blocked,
+  operation-bound initialization records across failed create/clone/restore or
+  object-store replacement, and require completed metadata for local directory
+  publication. Report missing metadata accurately in tenant lists. Upgrade all
+  instances sharing storage before using the new pending-record format.
+
 - Reject tenant migration when source or staged management metadata is missing,
   including overwrite and empty-target copies. Preserve lifecycle status and
   reject invalid shard transfers before publishing target incarnation controls;

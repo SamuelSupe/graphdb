@@ -107,6 +107,10 @@ func TestTenantCreateMetadataDiagnostics(t *testing.T) {
 	recorder := installStorageSpanRecorder(t)
 	logger := &tenantMetadataTestLogger{}
 	store.TaskLogger = logger
+	if err := store.Objects.Delete(ctx, store.tenantMetadataKey("legacy")); err != nil {
+		t.Fatal(err)
+	}
+	store.deleteCachedTenantMetadata("legacy")
 	if _, err := store.CreateTenant(ctx, "legacy", TenantCreateOptions{Metadata: map[string]any{"secret": "must-not-be-logged"}}); err != nil {
 		t.Fatal(err)
 	}

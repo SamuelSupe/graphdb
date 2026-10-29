@@ -11,6 +11,9 @@ func prepareTenantRestoreContext(
 	record TenantBackupRecord,
 	tenantID string,
 ) (WriteContextSnapshot, string, error) {
+	if record.Metadata.Status == TenantStatusInitializing || record.Metadata.InitializationOperation != "" || record.Metadata.InitializationHash != "" {
+		return WriteContextSnapshot{}, "", fmt.Errorf("%w: backup contains an incomplete tenant", ErrInvalidArgument)
+	}
 	if record.Version != record.Snapshot.Version {
 		return WriteContextSnapshot{}, "", fmt.Errorf(
 			"backup version %d does not match snapshot version %d",

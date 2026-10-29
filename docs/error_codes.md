@@ -72,6 +72,12 @@ Unsupported mutation Content-Type returns HTTP 415 / `bad_request` before execut
 Do not blindly replay an uncertain non-idempotent mutation after a 500: check its
 batch or idempotency status first. Tenant scope denial uses 403 / `operation_disabled`.
 
+Writes to a published tenant missing management metadata, or data access to an
+`initializing` tenant, return 409 / `repair_required` with `retryable:false`.
+Explicitly repair missing legacy metadata after checking the intended lifecycle
+state, or resume the original incomplete lifecycle operation. Ordinary retries
+and `enable` do not complete a partial create, clone, restore or migration.
+
 An accepted shard migration (`202`) may subsequently fail source or install
 validation; inspect the catalog's `move.error`. Missing tenant management metadata
 is a rejected migration input, not permission to initialize the destination as
@@ -79,5 +85,5 @@ active. Restore or explicitly initialize the source metadata with its intended
 lifecycle state before retrying. Invalid transfer installation retains the
 existing internal HTTP 409 conflict response; it does not replace target data or
 incarnation controls. The offline copier returns `ErrInvalidArgument` for missing
-management metadata, including when overwrite is requested. No new API fields or
-error codes are introduced.
+management metadata, including when overwrite is requested. It also rejects an
+`initializing` source. These errors use the existing API error codes.

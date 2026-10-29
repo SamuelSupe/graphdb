@@ -463,6 +463,18 @@ func (s *Server) tenantLifecycleGate(mutation bool, next http.Handler) http.Hand
 				attribute.String("graphdb.tenant.status", status),
 			)
 		}
+		if status == storage.TenantStatusInitializing {
+			endHTTPSpan(span, storage.ErrTenantInitializing)
+			writeStorageError(w, storage.ErrTenantInitializing)
+			return
+		}
+		if mutation {
+			if err := s.Store.EnsureTenantWritable(ctx, tenantID); err != nil {
+				endHTTPSpan(span, err)
+				writeStorageError(w, err)
+				return
+			}
+		}
 		if status == storage.TenantStatusDeleted {
 			endHTTPSpan(span, storage.ErrTenantDeleted)
 			writeErrorErr(w, http.StatusGone, storage.ErrTenantDeleted)

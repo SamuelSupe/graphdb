@@ -35,6 +35,9 @@ func (s *TenantStore) tenantResidualObjectsExist(ctx context.Context, tenantID s
 	leaseKey := s.writerLeaseKey(tenantID)
 	return objectPrefixMatches(
 		ctx, s.Objects, s.tenantObjectPrefix(tenantID),
-		func(object ObjectInfo) bool { return object.Key != leaseKey },
+		func(object ObjectInfo) bool {
+			_, retained := s.retainedRestoreMetadata(ctx, tenantID)
+			return object.Key != leaseKey && !(retained && object.Key == s.tenantMetadataKey(tenantID))
+		},
 	)
 }

@@ -263,6 +263,10 @@ func TestCreateTenantWaitsForConcurrentCreateTemplates(t *testing.T) {
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{}, CommitOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	if err := objects.Delete(ctx, store.tenantMetadataKey("tenant-a")); err != nil {
+		t.Fatal(err)
+	}
+	store.deleteCachedTenantMetadata("tenant-a")
 	entered, release := objects.blockNextPut(store.tenantConfigKey("tenant-a"))
 	defer close(release)
 	runCtx, cancel := context.WithCancel(ctx)

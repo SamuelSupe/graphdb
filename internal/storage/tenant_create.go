@@ -91,6 +91,10 @@ func (s *TenantStore) existingTenantForCreate(ctx context.Context, tenantID stri
 		reason = "metadata_etag_missing"
 		return TenantInfo{}, false, nil
 	}
+	if metadata.Status == TenantStatusInitializing {
+		reason = "metadata_initializing"
+		return TenantInfo{}, false, nil
+	}
 	reason = "manifest_fence_changed"
 	s.clearWriterObjectKey(s.manifestKey(tenantID))
 	manifest, manifestMeta, err := s.getManifest(ctx, tenantID)

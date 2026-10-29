@@ -68,7 +68,7 @@ func (s *TenantStore) publishLocalTenantLifecycle(ctx context.Context, tenantID 
 		if err != nil {
 			return TenantInfo{}, err
 		}
-		if configured && metadata.Status != TenantStatusDeleted {
+		if configured && metadata.Status != TenantStatusDeleted && metadata.Status != TenantStatusInitializing {
 			if err := s.addTenantToRegistry(ctx, tenantID); err != nil {
 				return TenantInfo{}, err
 			}

@@ -254,6 +254,7 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 	return store
 }
 
+// InitTenant publishes lifecycle metadata through the fenced manifest guard.
 func (s *TenantStore) InitTenant(ctx context.Context, tenantID string) (Manifest, error) {
 	if err := ValidateTenantID(tenantID); err != nil {
 		return Manifest{}, err

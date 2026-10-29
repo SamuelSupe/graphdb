@@ -43,9 +43,10 @@ const (
 )
 
 const (
-	tenantMetadataRowMetadata = "metadata"
-	tenantMetadataRowLabel    = "label"
-	tenantMetadataRowValue    = "value"
+	tenantMetadataRowMetadata       = "metadata"
+	tenantMetadataRowLabel          = "label"
+	tenantMetadataRowValue          = "value"
+	tenantMetadataRowInitialization = "initialization"
 )
 
 const (
@@ -480,6 +481,10 @@ func tenantMetadataContentHash(metadata TenantMetadata) (string, error) {
 
 func normalizeTenantMetadataForParquet(metadata TenantMetadata) (TenantMetadata, error) {
 	metadata.Status = normalizeTenantStatus(metadata.Status)
+	if (metadata.InitializationOperation != "" && metadata.Status != TenantStatusInitializing) ||
+		(metadata.InitializationHash != "" && metadata.InitializationOperation == "") {
+		return TenantMetadata{}, fmt.Errorf("invalid tenant initialization marker")
+	}
 	payload, err := json.Marshal(metadata)
 	if err != nil {
 		return TenantMetadata{}, err
@@ -494,6 +499,12 @@ func normalizeTenantMetadataForParquet(metadata TenantMetadata) (TenantMetadata,
 
 func tenantMetadataEntries(metadata TenantMetadata) ([]tenantMetadataEntry, error) {
 	entries := []tenantMetadataEntry{}
+	if metadata.InitializationOperation != "" {
+		entries = append(entries, tenantMetadataEntry{
+			RowKind: tenantMetadataRowInitialization, Key: metadata.InitializationOperation,
+			ValueKind: tenantMetadataKindString, StringValue: metadata.InitializationHash,
+		})
+	}
 	labelKeys := make([]string, 0, len(metadata.Labels))
 	for key := range metadata.Labels {
 		labelKeys = append(labelKeys, key)
@@ -559,6 +570,12 @@ func applyTenantMetadataEntry(metadata *TenantMetadata, entry tenantMetadataEntr
 	switch entry.RowKind {
 	case tenantMetadataRowMetadata:
 		return nil
+	case tenantMetadataRowInitialization:
+		if metadata.InitializationOperation != "" || metadata.Status != TenantStatusInitializing || entry.Key == "" {
+			return fmt.Errorf("invalid tenant initialization marker")
+		}
+		metadata.InitializationOperation = entry.Key
+		metadata.InitializationHash = entry.StringValue
 	case tenantMetadataRowLabel:
 		if len(metadata.Labels) != entry.Ordinal {
 			return fmt.Errorf("tenant metadata label ordinal mismatch")

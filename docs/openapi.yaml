@@ -4292,7 +4292,16 @@ components:
           properties:
             status:
               type: string
-              enum: [active, disabled, deleted]
+              enum: [active, disabled, deleted, initializing]
+              description: Initializing means a lifecycle operation is incomplete and ordinary data access is blocked. Retry that operation; enable cannot complete it.
+            initialization_operation:
+              type: string
+              readOnly: true
+              description: Present only for incomplete lifecycle operations.
+            initialization_hash:
+              type: string
+              readOnly: true
+              description: Digest used to match retries of an incomplete create request.
             cloned_from:
               type: string
             created_at:

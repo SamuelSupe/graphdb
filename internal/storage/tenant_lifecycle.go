@@ -11,9 +11,10 @@ import (
 )
 
 const (
-	TenantStatusActive   = "active"
-	TenantStatusDisabled = "disabled"
-	TenantStatusDeleted  = "deleted"
+	TenantStatusActive       = "active"
+	TenantStatusDisabled     = "disabled"
+	TenantStatusDeleted      = "deleted"
+	TenantStatusInitializing = "initializing"
 )
 
 type TenantMetadata struct {
@@ -28,6 +29,9 @@ type TenantMetadata struct {
 	UpdatedAt   time.Time         `json:"updated_at"`
 	DisabledAt  time.Time         `json:"disabled_at,omitempty"`
 	DeletedAt   time.Time         `json:"deleted_at,omitempty"`
+	// Internal completion marker. These fields are absent after publication.
+	InitializationOperation string `json:"initialization_operation,omitempty"`
+	InitializationHash      string `json:"initialization_hash,omitempty"`
 }
 
 type TenantInfo struct {
@@ -118,31 +122,29 @@ func (s *TenantStore) CreateTenant(ctx context.Context, tenantID string, options
 		return TenantInfo{}, err
 	}
 	ctx = boundCtx
-	existing, configured, _, err := s.getTenantMetadataWithMeta(ctx, tenantID)
+	existing, configured, metadataMeta, err := s.getTenantMetadataWithMeta(ctx, tenantID)
 	if err != nil {
 		return TenantInfo{}, err
 	}
-	if configured && existing.Status != TenantStatusDeleted {
+	if configured && existing.Status != TenantStatusDeleted && existing.Status != TenantStatusInitializing {
 		if err := s.addTenantToRegistry(ctx, tenantID); err != nil {
 			return TenantInfo{}, err
 		}
 		return s.tenantInfoFromMetadata(ctx, existing, true)
+	}
+	requestHash, err := tenantCreateRequestHash(options)
+	if err != nil {
+		return TenantInfo{}, err
+	}
+	if configured && existing.Status == TenantStatusInitializing &&
+		(existing.InitializationOperation != "create" || existing.InitializationHash != requestHash) {
+		return TenantInfo{}, fmt.Errorf("%w: resume the original %s request", ErrTenantInitializing, existing.InitializationOperation)
 	}
 	manifest, meta, err := s.getManifest(ctx, tenantID)
 	if err != nil {
 		return TenantInfo{}, err
 	}
 	s.logTenantCreateState(ctx, tenantID, existing, configured, manifest, meta)
-	if !meta.Exists {
-		_, dataHash, _, err := newEmptyTenantGraph()
-		if err != nil {
-			return TenantInfo{}, err
-		}
-		manifest = Manifest{LayoutVersion: CurrentObjectLayoutVersion, TenantID: tenantID, UpdatedAt: mutationTime(ctx), DataHash: dataHash}
-		if _, err := s.putManifestMeta(ctx, tenantID, manifest, meta); err != nil {
-			return TenantInfo{}, err
-		}
-	}
 	now := mutationTime(ctx)
 	metadata := TenantMetadata{
 		TenantID:    tenantID,
@@ -153,6 +155,22 @@ func (s *TenantStore) CreateTenant(ctx context.Context, tenantID string, options
 		Metadata:    cloneAnyMap(options.Metadata),
 		CreatedAt:   firstTime(existing.CreatedAt, now),
 		UpdatedAt:   now,
+	}
+	ctx = s.initializingTenant(ctx, tenantID)
+	pending := initializingMetadata(metadata, "create")
+	pending.InitializationHash = requestHash
+	if _, err := s.putTenantMetadataWithMeta(ctx, tenantID, pending, metadataMeta); err != nil {
+		return TenantInfo{}, err
+	}
+	if !meta.Exists {
+		_, dataHash, _, err := newEmptyTenantGraph()
+		if err != nil {
+			return TenantInfo{}, err
+		}
+		manifest = Manifest{LayoutVersion: CurrentObjectLayoutVersion, TenantID: tenantID, UpdatedAt: mutationTime(ctx), DataHash: dataHash}
+		if _, err := s.putManifestMeta(ctx, tenantID, manifest, meta); err != nil {
+			return TenantInfo{}, err
+		}
 	}
 	// Active metadata is the create completion marker. A failed template write
 	// must leave create retryable instead of making the existing-tenant path
@@ -221,7 +239,7 @@ func (s *TenantStore) tenantInfos(ctx context.Context, tenants []string) ([]Tena
 		if !configured {
 			metadata = legacyTenantMetadata(tenantID)
 		}
-		info, err := s.tenantInfoFromMetadata(ctx, metadata, true)
+		info, err := s.tenantInfoFromMetadata(ctx, metadata, configured)
 		if err != nil {
 			return nil, err
 		}
@@ -339,13 +357,24 @@ func (s *TenantStore) purgeTenantLocked(
 	if phase == tenantPurgePhaseComplete {
 		return TenantPurgeReport{TenantID: tenantID}, nil
 	}
-	if phase != tenantPurgePhaseRunning {
+	retainedMetadata, retainMetadata := s.retainedRestoreMetadata(ctx, tenantID)
+	if phase != tenantPurgePhaseRunning && !retainMetadata {
 		info, err := s.GetTenantInfo(ctx, tenantID)
 		if err != nil {
 			return TenantPurgeReport{}, err
 		}
 		if !force && info.Status != TenantStatusDeleted {
 			return TenantPurgeReport{}, fmt.Errorf("%w: tenant must be soft deleted before purge", ErrInvalidArgument)
+		}
+	}
+	if retainMetadata {
+		boundCtx, err := s.bindCurrentWriterFence(ctx, tenantID)
+		if err != nil {
+			return TenantPurgeReport{}, err
+		}
+		ctx = boundCtx
+		if err := s.putTenantMetadata(withTenantMetadataOperation(ctx, "restore"), tenantID, retainedMetadata); err != nil {
+			return TenantPurgeReport{}, err
 		}
 	}
 	operationID, alreadyComplete, err := s.beginTenantPurge(
@@ -372,7 +401,7 @@ func (s *TenantStore) purgeTenantLocked(
 			}
 			filtered := objects[:0]
 			for _, object := range objects {
-				if object.Key != leaseKey {
+				if object.Key != leaseKey && !(retainMetadata && object.Key == s.tenantMetadataKey(tenantID)) {
 					filtered = append(filtered, object)
 				}
 			}
@@ -475,16 +504,49 @@ func (s *TenantStore) cloneTenantRecord(ctx context.Context, sourceTenantID stri
 		if exists, err := s.tenantPrefixExists(ctx, targetTenantID); err != nil {
 			return TenantInfo{}, err
 		} else if exists {
-			return TenantInfo{}, fmt.Errorf(
-				"%w: target tenant %q already exists",
-				ErrConflict, targetTenantID,
-			)
+			metadata, configured, _, err := s.getTenantMetadataWithMetaFresh(ctx, targetTenantID)
+			if err != nil {
+				return TenantInfo{}, err
+			}
+			if !configured || metadata.Status != TenantStatusInitializing || metadata.InitializationOperation != "clone" || metadata.ClonedFrom != sourceTenantID {
+				return TenantInfo{}, fmt.Errorf("%w: target tenant %q already exists", ErrConflict, targetTenantID)
+			}
 		}
+
 		boundCtx, err := s.prepareCreateAndBindWriterFence(ctx, targetTenantID)
 		if err != nil {
 			return TenantInfo{}, err
 		}
 		ctx = boundCtx
+	}
+	now := mutationTime(ctx)
+	metadata := TenantMetadata{
+		TenantID:    targetTenantID,
+		Status:      TenantStatusActive,
+		Name:        options.Name,
+		Description: options.Description,
+		Labels:      cloneStringMap(options.Labels),
+		Metadata:    cloneAnyMap(options.Metadata),
+		ClonedFrom:  sourceTenantID,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if metadata.Name == "" {
+		metadata.Name = sourceInfo.Name
+	}
+	if metadata.Description == "" {
+		metadata.Description = sourceInfo.Description
+	}
+	if metadata.Labels == nil {
+		metadata.Labels = cloneStringMap(sourceInfo.Labels)
+	}
+	if metadata.Metadata == nil {
+		metadata.Metadata = cloneAnyMap(sourceInfo.Metadata)
+	}
+	ctx = s.initializingTenant(ctx, targetTenantID)
+	pending := initializingMetadata(metadata, "clone")
+	if err := s.putTenantMetadata(ctx, targetTenantID, pending); err != nil {
+		return TenantInfo{}, err
 	}
 	snapshot := sourceRecord.Snapshot
 	snapshotKey := ""
@@ -530,30 +592,6 @@ func (s *TenantStore) cloneTenantRecord(ctx context.Context, sourceTenantID stri
 		}
 	}
 
-	now := mutationTime(ctx)
-	metadata := TenantMetadata{
-		TenantID:    targetTenantID,
-		Status:      TenantStatusActive,
-		Name:        options.Name,
-		Description: options.Description,
-		Labels:      cloneStringMap(options.Labels),
-		Metadata:    cloneAnyMap(options.Metadata),
-		ClonedFrom:  sourceTenantID,
-		CreatedAt:   now,
-		UpdatedAt:   now,
-	}
-	if metadata.Name == "" {
-		metadata.Name = sourceInfo.Name
-	}
-	if metadata.Description == "" {
-		metadata.Description = sourceInfo.Description
-	}
-	if metadata.Labels == nil {
-		metadata.Labels = cloneStringMap(sourceInfo.Labels)
-	}
-	if metadata.Metadata == nil {
-		metadata.Metadata = cloneAnyMap(sourceInfo.Metadata)
-	}
 	if err := s.putTenantMetadata(ctx, targetTenantID, metadata); err != nil {
 		return TenantInfo{}, err
 	}
@@ -569,18 +607,7 @@ func (s *TenantStore) cloneTenantRecord(ctx context.Context, sourceTenantID stri
 }
 
 func (s *TenantStore) EnsureTenantWritable(ctx context.Context, tenantID string) error {
-	status, err := s.tenantMetadataStatus(ctx, tenantID)
-	if err != nil {
-		return err
-	}
-	switch status {
-	case TenantStatusDisabled:
-		return ErrTenantDisabled
-	case TenantStatusDeleted:
-		return ErrTenantDeleted
-	default:
-		return nil
-	}
+	return s.ensureTenantManagementMetadata(ctx, tenantID)
 }
 
 func (s *TenantStore) TenantStatus(ctx context.Context, tenantID string) (string, error) {
@@ -605,6 +632,9 @@ func (s *TenantStore) mutateTenantMetadata(ctx context.Context, tenantID string,
 		metadata, configured, meta, err := s.getTenantMetadataWithMeta(ctx, tenantID)
 		if err != nil {
 			return TenantInfo{}, err
+		}
+		if configured && metadata.Status == TenantStatusInitializing {
+			return TenantInfo{}, ErrTenantInitializing
 		}
 		if !configured {
 			if exists, err := s.tenantPrefixExists(ctx, tenantID); err != nil {
@@ -727,7 +757,15 @@ func (s *TenantStore) getTenantMetadataWithMetaFresh(ctx context.Context, tenant
 }
 
 func (s *TenantStore) tenantInfoFromMetadata(ctx context.Context, metadata TenantMetadata, exists bool) (TenantInfo, error) {
-	manifest, _, err := s.getManifest(ctx, metadata.TenantID)
+	var manifest Manifest
+	var err error
+	if metadata.Status == TenantStatusInitializing {
+		// A partial lifecycle can legitimately have objects but no published
+		// head. Keep its management state inspectable while data access is blocked.
+		manifest, _, err = s.readManifest(ctx, metadata.TenantID, true)
+	} else {
+		manifest, _, err = s.getManifest(ctx, metadata.TenantID)
+	}
 	if err != nil {
 		return TenantInfo{}, err
 	}
@@ -821,7 +859,7 @@ func legacyTenantMetadata(tenantID string) TenantMetadata {
 
 func normalizeTenantStatus(status string) string {
 	switch status {
-	case TenantStatusDisabled, TenantStatusDeleted:
+	case TenantStatusDisabled, TenantStatusDeleted, TenantStatusInitializing:
 		return status
 	default:
 		return TenantStatusActive

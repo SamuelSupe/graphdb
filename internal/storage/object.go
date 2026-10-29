@@ -14,6 +14,8 @@ var ErrConditionalDeleteUnsupported = errors.New("conditional delete unsupported
 var ErrObjectStoreUnavailable = errors.New("object store unavailable")
 var ErrTenantDisabled = errors.New("tenant disabled")
 var ErrTenantDeleted = errors.New("tenant deleted")
+var ErrTenantMetadataMissing = errors.New("tenant management metadata missing")
+var ErrTenantInitializing = errors.New("tenant initialization incomplete; retry the lifecycle operation")
 
 type ObjectInfo struct {
 	Key  string

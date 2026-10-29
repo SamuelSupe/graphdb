@@ -103,12 +103,25 @@ func (s *TenantStore) startTaskLocked(ctx context.Context, tenantID, taskType st
 }
 
 func (s *TenantStore) startTaskIDLocked(ctx context.Context, tenantID, taskType string, params map[string]any, replace bool, id string) (Task, error) {
+	if taskType == TaskTypeTenantRestore {
+		var err error
+		ctx, err = s.resumeTenantRestoreAdmission(ctx, tenantID)
+		if err != nil {
+			return Task{}, err
+		}
+	}
 	boundCtx, err := s.acquireAndBindWriterFence(ctx, tenantID)
 	if err != nil {
 		return Task{}, err
 	}
 	ctx = boundCtx
-	if err := s.EnsureTenantWritable(ctx, tenantID); err != nil {
+	checkCtx := context.WithValue(ctx, tenantMetadataAdmissionKey{}, true)
+	if taskType == TaskTypeTenantRestore {
+		checkCtx = s.initializingTenant(checkCtx, tenantID)
+	} else if taskType == TaskTypeRepair {
+		checkCtx = s.repairingTenant(checkCtx, tenantID)
+	}
+	if err := s.EnsureTenantWritable(checkCtx, tenantID); err != nil {
 		return Task{}, err
 	}
 	if s.ReplicationMode && !replace {

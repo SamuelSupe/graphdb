@@ -106,6 +106,11 @@ func (s *TenantStore) putManifestMeta(ctx context.Context, tenantID string, mani
 	if manifest.WriterFenceEpoch > lease.FenceEpoch {
 		return ObjectMeta{}, fmt.Errorf("%w: tenant %q manifest belongs to a newer writer fence", ErrLeaseHeld, tenantID)
 	}
+	boundCtx, err := s.bindCurrentWriterFence(ctx, tenantID)
+	if err != nil {
+		return ObjectMeta{}, err
+	}
+	ctx = boundCtx
 	if err := s.EnsureTenantWritable(ctx, tenantID); err != nil {
 		return ObjectMeta{}, err
 	}

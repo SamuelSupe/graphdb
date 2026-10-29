@@ -74,11 +74,16 @@ func ValidateTenantMigrationSource(ctx context.Context, source *TenantStore, ten
 
 // A missing management object is valid for legacy graph reads, but cannot be a
 // migration completion state: replacement would erase the destination's status
-// and the ordinary legacy fallback would then allow writes as an active tenant.
+// and lose the source's intended lifecycle state.
 func (s *TenantStore) validateTenantMigrationMetadata(ctx context.Context, tenantID string) error {
 	ctx = withTenantMetadataOperation(ctx, "migration")
-	_, configured, _, err := s.getTenantMetadataWithMetaFresh(ctx, tenantID)
+	metadata, configured, _, err := s.getTenantMetadataWithMetaFresh(ctx, tenantID)
 	if err != nil {
+		return err
+	}
+	if metadata.Status == TenantStatusInitializing {
+		err := fmt.Errorf("%w: migration source initialization is incomplete", ErrInvalidArgument)
+		s.logTenantMetadata(ctx, "tenant_migration_rejected", tenantID, map[string]any{"reason": "metadata_initializing"}, err)
 		return err
 	}
 	if !configured {

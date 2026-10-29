@@ -19,6 +19,10 @@ func TestCopyTenantObjectsRejectsMissingManagementMetadata(t *testing.T) {
 				if _, err := source.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:source", Kind: "host"}}}, CommitOptions{}); err != nil {
 					t.Fatal(err)
 				}
+				if err := source.Objects.Delete(ctx, source.tenantMetadataKey("tenant-a")); err != nil {
+					t.Fatal(err)
+				}
+				source.deleteCachedTenantMetadata("tenant-a")
 				logger := &tenantMetadataTestLogger{}
 				source.TaskLogger = logger
 				target := newMigrationMetadataTarget(t, backend)

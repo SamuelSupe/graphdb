@@ -359,6 +359,17 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 		}
 		defer release()
 	}
+	if store, ok := s.store.(interface {
+		EnsureTenantWritable(context.Context, string) error
+	}); ok {
+		// Disabled/deleted tenants retain the existing persisted-replay path;
+		// flush rejects any new mutation. Missing/incomplete controls must not
+		// admit new WAL work that cannot be safely interpreted.
+		if err := store.EnsureTenantWritable(ctx, tenantID); err != nil &&
+			!errors.Is(err, ErrTenantDisabled) && !errors.Is(err, ErrTenantDeleted) {
+			return IngestAcceptance{}, err
+		}
+	}
 	span.SetAttributes(
 		attribute.String("graphdb.ingest.source", request.Source),
 		attribute.Bool("graphdb.ingest.idempotency_key_present", request.IdempotencyKey != ""),

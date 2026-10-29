@@ -21,7 +21,7 @@ curl -sS -X POST "$WRITER/v1/tenants" \
   }'
 ```
 
-Repeating creation of an existing, non-deleted tenant returns its current info
+Repeating creation of a fully initialized, non-deleted tenant returns its current info
 without overwriting its name, configuration or Source Policy, or re-enabling a
 disabled tenant. In local coordination mode, tenants already registered and
 associated with a known writer fence in this instance use a read-only fast path.
@@ -50,6 +50,32 @@ tenant read/ingest/maintenance gates before temporary-directory cleanup. The
 request still waits for cleanup; store closure also waits to prevent concurrent
 startup recovery of the same directory.
 
+The first write to a new tenant still initializes it automatically, but now saves
+active management metadata, including creation/update times, before graph data.
+`InitTenant` uses the same metadata guard. A published manifest with missing
+metadata is not a new tenant: writes and new WAL acceptance return HTTP 409 /
+`repair_required`. Tenant detail and list responses report `exists:false` for
+missing management metadata. Establish the intended lifecycle state before
+explicitly repairing it; automatic writes do not recreate a missing record.
+
+Individual-object create, clone, restore and migration save an `initializing`
+record before publishing graph objects. Failed operations retain that record and
+block ordinary data reads/writes. Retry the original lifecycle operation;
+`enable` and generic repair cannot activate a partially initialized tenant.
+Creation retries must match the original options; `initialization_operation`
+and `initialization_hash` identify an unfinished request without storing its
+body. Local directory publication requires valid, completed metadata in staging.
+Migration also rejects an `initializing` source. Object-store replacement is
+still not atomic: this guard blocks access to a failed partial replacement but
+does not roll it back to the old graph.
+
+Upgrade all instances sharing tenant storage, including all Raft replicas,
+before resuming writes and lifecycle operations. Mixed-version writes are not
+supported: old writers do not create the new management records, and older
+readers cannot read the pending metadata representation.
+Explicit purge, including HA replica retirement/discard, still intentionally
+removes a tenant's management metadata together with its graph.
+
 Correlate these events by `tenant` and `trace_id` when investigating missing metadata:
 
 | Event | Evidence |
@@ -61,6 +87,7 @@ Correlate these events by `tenant` and `trace_id` when investigating missing met
 | `tenant_metadata_missing_after_present` | A cached positive observation became missing on refresh; this history is not retained across restart, invalidation or eviction |
 | `tenant_lifecycle_phase_started` / `tenant_lifecycle_phase` | Phase start/end, duration, success, error and cancellation; `metadata.write` identifies metadata writes |
 | `tenant_metadata_deleted` | Confirmed metadata deletion by purge, with its operation ID |
+| `tenant_write_rejected` | `reason=metadata_missing`: a published graph has no management metadata |
 | `tenant_migration_rejected` | `reason=metadata_missing`: source or staged migration input lacks management metadata; `operation=migration` |
 | `tenant_create_cleanup_deferred` | Staging retained because a journal remains or cannot be checked |
 

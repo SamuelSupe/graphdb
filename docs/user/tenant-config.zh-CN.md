@@ -21,7 +21,7 @@ curl -sS -X POST "$WRITER/v1/tenants" \
   }'
 ```
 
-重复创建已存在且未软删除的租户会返回已有信息，不覆盖名称、配置或 Source
+重复创建已完成初始化且未软删除的租户会返回已有信息，不覆盖名称、配置或 Source
 Policy，也不会重新启用已禁用的租户。在 local 协调模式下，对于本实例已经确认注册
 且已知 writer fence 的租户，会先走只读快速通道：重新读取并校验元数据、manifest
 和 purge 状态，避免等待提交、索引重建或 GC 持有的租户锁。只读路径不续租、不写
@@ -42,6 +42,25 @@ Policy，也不会重新启用已禁用的租户。在 local 协调模式下，�
 本地创建仍需在保护范围内遍历和发布目录，但临时目录清理在租户读写保护释放后进行；
 请求本身仍会等待清理结束，清理期间也禁止关闭存储后重新打开同一目录。
 
+新租户首次写入仍可自动初始化，但会先保存完整的 `active` 管理元数据及创建、更新时间，
+再发布图数据；`InitTenant` 也使用相同的元数据保护。已有 manifest 却缺少元数据时，
+不会视为新租户，写入及新 WAL 接收返回 HTTP 409 / `repair_required`。
+详情和列表中的 `exists:false` 表示管理元数据缺失。应先核实预期生命周期状态再显式
+修复，普通写入不会自动补回记录。
+
+逐对象创建、克隆、恢复和迁移会在图数据发布前写入 `initializing` 管理记录。
+中途失败保留该记录，并阻止普通数据 API 读写；应重试原生命周期操作，不能用
+`enable` 或普通 repair 将半成品直接启用。创建重试必须使用原请求参数；
+`initialization_operation` 和 `initialization_hash` 标识未完成操作，不保存请求正文。
+本地目录发布要求临时副本包含有效且已完成的管理元数据；迁移也拒绝尚在
+`initializing` 的源租户。对象存储覆盖仍非原子操作：失败后阻止访问部分替换的数据，
+但不会自动回滚旧图。
+
+应升级所有共享租户存储的实例（包括全部 Raft 副本）后再恢复写入和生命周期操作。
+不支持新旧版本混合写入：旧写入方不会创建新的管理记录，旧读取方不能读取新的未完成
+元数据表示。显式 purge（包括 HA 副本退役/丢弃）仍会按原设计连同图数据一起删除
+管理元数据。
+
 定位管理元数据缺失时，按 `tenant` 和 `trace_id` 关联以下日志：
 
 | event | 关键证据 |
@@ -53,6 +72,7 @@ Policy，也不会重新启用已禁用的租户。在 local 协调模式下，�
 | `tenant_metadata_missing_after_present` | 同一缓存项曾确认元数据存在，刷新后首次发现缺失；进程重启或缓存失效/淘汰后不保证保留这段历史 |
 | `tenant_lifecycle_phase_started` / `tenant_lifecycle_phase` | 阶段开始/结束、`duration_ms`、`success`、错误和取消状态；`metadata.write` 表示元数据写入 |
 | `tenant_metadata_deleted` | purge 确认删除了管理元数据，包含 `operation_id` |
+| `tenant_write_rejected` | `reason=metadata_missing`：已有图数据却缺少管理元数据，拒绝写入 |
 | `tenant_migration_rejected` | `reason=metadata_missing`：源租户或迁移临时副本缺少管理元数据；`operation=migration` |
 | `tenant_create_cleanup_deferred` | journal 尚需恢复或无法检查时保留临时目录 |
 

@@ -294,6 +294,7 @@ func (s *TenantStore) restoreTenantBackupInputTask(ctx context.Context, task Tas
 	if s.localFileStore() != nil && !boolTaskParam(task.Params, "dry_run") {
 		return s.restoreLocalTenantBackupTask(ctx, task, backupKey, input)
 	}
+	ctx = s.initializingTenant(ctx, task.TenantID)
 	releaseViews, viewErr := s.lockReadViews(ctx, task.TenantID, true)
 	if viewErr != nil {
 		return TenantRestoreReport{}, viewErr
@@ -356,6 +357,8 @@ func (s *TenantStore) restoreTenantBackupInputTask(ctx context.Context, task Tas
 			}, map[string]any{"phase": "restore_purge_existing", "backup_key": backupKey}); err != nil {
 				return TenantRestoreReport{}, err
 			}
+			pending := initializingMetadata(restoredTenantMetadata(record.Metadata, task.TenantID, mutationTime(ctx)), "restore")
+			ctx = context.WithValue(ctx, retainedRestoreMetadataKey{s, task.TenantID}, pending)
 			purge, err := s.purgeTenantWithViewsLocked(ctx, task.TenantID, true)
 			if err != nil {
 				_ = s.updateTaskActionProgress(context.WithoutCancel(ctx), task, "restore_purge_existing", 2, total, taskActionUpdate{ID: "purge_existing", Err: err}, nil)
@@ -366,6 +369,7 @@ func (s *TenantStore) restoreTenantBackupInputTask(ctx context.Context, task Tas
 				return TenantRestoreReport{}, err
 			}
 			ctx = boundCtx
+
 			if err := s.updateTaskActionProgress(ctx, task, "restore_purge_done", 2, total, taskActionUpdate{
 				ID:     "purge_existing",
 				Status: "completed",
@@ -401,6 +405,12 @@ func (s *TenantStore) restoreTenantBackupInputTask(ctx context.Context, task Tas
 			return TenantRestoreReport{}, err
 		}
 		ctx = boundCtx
+		pending := initializingMetadata(restoredTenantMetadata(record.Metadata, task.TenantID, mutationTime(ctx)), "restore")
+		if err := s.putTenantMetadata(withTenantMetadataOperation(ctx, "restore"), task.TenantID, pending); err != nil {
+			unlock()
+			return TenantRestoreReport{}, err
+		}
+
 		catalog, err := s.putShardedSnapshot(ctx, task.TenantID, snapshot)
 		if err != nil {
 			unlock()
@@ -476,13 +486,14 @@ func (s *TenantStore) restoreTenantBackupInputTask(ctx context.Context, task Tas
 			return TenantRestoreReport{}, err
 		}
 		metadata := restoredTenantMetadata(record.Metadata, task.TenantID, mutationTime(ctx))
-		if err := s.putTenantMetadata(withTenantMetadataOperation(ctx, "restore"), task.TenantID, metadata); err != nil {
-			return TenantRestoreReport{}, err
-		}
 
 		if err := s.putLocalLifecycleWriteContext(
 			ctx, task.TenantID, record, manifest.Version,
 		); err != nil {
+			return TenantRestoreReport{}, err
+		}
+
+		if err := s.putTenantMetadata(withTenantMetadataOperation(ctx, "restore"), task.TenantID, metadata); err != nil {
 			return TenantRestoreReport{}, err
 		}
 

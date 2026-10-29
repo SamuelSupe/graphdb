@@ -92,9 +92,14 @@ func TestCreateTenantRetryCompletesTemplates(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if state == "new" && configured || state == "deleted" && (!configured || metadata.Status != TenantStatusDeleted) {
-					t.Fatalf("failed create published completion: configured=%v metadata=%+v", configured, metadata)
+				if failedObject == "metadata" {
+					if state == "new" && configured || state == "deleted" && (!configured || metadata.Status != TenantStatusDeleted) {
+						t.Fatalf("failed initial metadata write changed lifecycle: %+v", metadata)
+					}
+				} else if !configured || metadata.Status != TenantStatusInitializing {
+					t.Fatalf("failed create must remain initializing: %+v", metadata)
 				}
+
 				// Retry with fresh caches, as after a process restart, retaining writer identity.
 				retry := NewTenantStore(base, "test")
 				retry.InstanceID = store.InstanceID

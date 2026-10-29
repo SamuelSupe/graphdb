@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,9 +12,65 @@ import (
 	"testing"
 	"time"
 
+	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/observability"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
+
+func TestMissingTenantMetadataRejectsHTTPWrite(t *testing.T) {
+	ctx := context.Background()
+	objects := storage.NewMemoryStore()
+	store := storage.NewTenantStore(objects, "test")
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}}}, storage.CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := objects.Delete(ctx, "test/tenants/tenant-a/metadata.parquet"); err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{Store: storage.NewTenantStore(objects, "test")}
+	called := false
+	handler := server.tenantLifecycleGate(true, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
+	rr := serveJSON(handler, http.MethodPost, "/v1/commits", "tenant-a", map[string]any{})
+	var body ErrorResponse
+	decodeResponse(t, rr, &body)
+	if called || rr.Code != http.StatusConflict || body.Code != ErrorCodeRepairRequired || body.Retryable {
+		t.Fatalf("write reached handler=%v, response=%d %+v", called, rr.Code, body)
+	}
+}
+
+type failTenantCompletionStore struct {
+	storage.ObjectStore
+	writes int
+}
+
+func (s *failTenantCompletionStore) PutConditional(ctx context.Context, key string, data []byte, condition storage.PutCondition) (storage.ObjectMeta, error) {
+	if strings.HasSuffix(key, "/metadata.parquet") {
+		s.writes++
+		if s.writes == 2 {
+			return storage.ObjectMeta{}, errors.New("injected completion failure")
+		}
+	}
+	return s.ObjectStore.PutConditional(ctx, key, data, condition)
+}
+
+func TestInitializingTenantRejectsHTTPDataAccess(t *testing.T) {
+	objects := storage.NewMemoryStore()
+	store := storage.NewTenantStore(&failTenantCompletionStore{ObjectStore: objects}, "test")
+	if _, err := store.CreateTenant(context.Background(), "tenant-a", storage.TenantCreateOptions{}); err == nil {
+		t.Fatal("expected completion failure")
+	}
+	server := &Server{Store: storage.NewTenantStore(objects, "test")}
+	for _, mutation := range []bool{false, true} {
+		called := false
+		handler := server.tenantLifecycleGate(mutation, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
+		rr := serveJSON(handler, http.MethodPost, "/v1/query", "tenant-a", map[string]any{})
+		var body ErrorResponse
+		decodeResponse(t, rr, &body)
+		if called || rr.Code != http.StatusConflict || body.Code != ErrorCodeRepairRequired || body.Retryable {
+			t.Fatalf("mutation=%v reached handler=%v, response=%d %+v", mutation, called, rr.Code, body)
+		}
+	}
+}
 
 func TestTenantCreateContextErrorsAreNotBadRequests(t *testing.T) {
 	for _, test := range []struct {

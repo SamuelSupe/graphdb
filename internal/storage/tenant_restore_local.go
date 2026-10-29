@@ -199,6 +199,27 @@ func (s *TenantStore) publishLocalTenantRestore(ctx context.Context, files *File
 // Retained files are prepared under the subtree barrier. Only the recoverable
 // directory switch and cache generation change need the global IO gate.
 func (files *FileStore) publishTenantDirectory(ctx context.Context, dir, targetKey string) error {
+	// Every directory replacement must carry a completed management record,
+	// independent of the caller's graph or archive validation.
+	tenant := filepath.Base(targetKey)
+	incoming := filepath.Join(dir, "build", filepath.FromSlash(targetKey), "metadata.parquet")
+	data, err := os.ReadFile(incoming)
+	if os.IsNotExist(err) {
+		return fmt.Errorf("%w: staged tenant %q", ErrTenantMetadataMissing, tenant)
+	}
+	if err != nil {
+		return err
+	}
+	metadata, err := decodeParquetTenantMetadata(ctx, data)
+	if err != nil {
+		return err
+	}
+	if metadata.TenantID != tenant {
+		return fmt.Errorf("%w: staged tenant metadata identity mismatch", ErrInvalidArgument)
+	}
+	if metadata.Status == TenantStatusInitializing {
+		return ErrTenantInitializing
+	}
 	unlock, err := files.lockDirectoryIOWeight(ctx, directoryIOCapacity)
 	if err != nil {
 		return err
