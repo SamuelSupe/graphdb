@@ -207,8 +207,20 @@ func (s *Runner) maybeAutoCompact(ctx context.Context, tenantID string, manifest
 		return manifest
 	}
 	s.clearCompactRetry(tenantID)
-	if s.Ingest != nil && decision.Reason == "commit_tail_recovery" {
-		_ = s.Ingest.WakeTenantAfterRecovery(ctx, tenantID)
+	if s.Ingest != nil {
+		// A normal compaction can take long enough for WAL publication to hit
+		// the tail limit after the initial decision. Recheck after publication
+		// so that successful recovery does not wait for another retry deadline.
+		_, blocked := s.Ingest.CommitTailRecoveryReason(tenantID)
+		if decision.Reason == "commit_tail_recovery" || blocked {
+			fields := map[string]any{"version": next.Version, "compact_reason": decision.Reason, "commit_tail_blocked": blocked}
+			if err := s.Ingest.WakeTenantAfterRecovery(ctx, tenantID); err != nil {
+				report.addError(tenantID, "ingest_recovery_wake", err)
+				s.auditError("maintenance_ingest_recovery_wake_failed", tenantID, err, fields)
+			} else {
+				s.auditInfo("maintenance_ingest_recovery_woken", tenantID, fields)
+			}
+		}
 	}
 	report.Compacted++
 	tenantReport.Compacted = true

@@ -51,7 +51,9 @@ func (s *TenantStore) lockReadViews(ctx context.Context, tenantID string, write 
 	return s.lockLocalGate(ctx, tenantID, write, false)
 }
 
-func (s *TenantStore) beginIngestAcceptance(ctx context.Context, tenantID string) (func(), error) {
+func (s *TenantStore) beginIngestAcceptance(ctx context.Context, tenantID string) (release func(), err error) {
+	ctx, span := startStorageSpan(ctx, "graphdb.storage.ingest.accept.local_gate", tenantTraceAttr(tenantID))
+	defer func() { endStorageSpan(span, err) }()
 	return s.lockLocalGate(ctx, tenantID, false, true)
 }
 

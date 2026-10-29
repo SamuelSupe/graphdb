@@ -36,6 +36,9 @@ func (s *TenantStore) compactTask(ctx context.Context, task Task) (map[string]an
 		}, map[string]any{"version": current.Version, "snapshot_catalog_key": current.SnapshotCatalogKey})
 		return taskResult(current), "", nil
 	}
+	if err := s.checkCompactionDiskSpace(ctx, task.TenantID, g); err != nil {
+		return nil, "", err
+	}
 	finishIndexMaintenance := s.beginLocalIndexMaintenance(ctx, task.TenantID)
 	defer finishIndexMaintenance()
 	ctx, releaseMemory, err := s.admitMaintenance(ctx, maintenanceGraphBytes(g))

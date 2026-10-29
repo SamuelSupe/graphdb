@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"math"
 	"time"
+
+	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 type DiskSpacePolicy struct {
@@ -168,6 +171,13 @@ func (s *TenantStore) CheckTaskDiskSpace(ctx context.Context, task Task) error {
 	switch task.Type {
 	case TaskTypeGC, TaskTypeReplayDeadLetter:
 		return nil
+	case TaskTypeCompact:
+		if err := ValidateTenantID(task.TenantID); err != nil {
+			return err
+		}
+		// The build checks its actual input graph before writing snapshots. Do
+		// not scan historical tenant objects just to admit recovery compaction.
+		return s.checkDiskSpace(ctx, 8<<20, false)
 	case TaskTypeRepair:
 		if !boolTaskParam(task.Params, "apply") {
 			return nil
@@ -191,4 +201,35 @@ func (s *TenantStore) CheckTaskDiskSpace(ctx context.Context, task Task) error {
 		return fmt.Errorf("tenant disk space estimate is too large")
 	}
 	return s.checkDiskSpace(ctx, max(8<<20, usage.TotalBytes*2), false)
+}
+
+// Compaction writes two representations of the current graph. Estimate their
+// temporary space from that immutable input, not retained snapshots, commits,
+// indexes and ingest records that compaction will not copy. The graph weight
+// includes logical data and per-item overhead, with headroom for both builds.
+func (s *TenantStore) checkCompactionDiskSpace(ctx context.Context, tenantID string, g *graph.Graph) (err error) {
+	files := s.localFileStore()
+	if IsReplicatedContext(ctx) || files == nil || (files.diskPolicy.MinFreeBytes == 0 && files.diskPolicy.MinFreePercent == 0) {
+		return nil
+	}
+	ctx, span := startStorageSpan(ctx, "graphdb.storage.compact.disk_space_check", tenantTraceAttr(tenantID))
+	defer func() { endStorageSpan(span, err) }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, logicalBytes, err := g.ContentHashWithLogicalSize()
+	if err != nil {
+		return err
+	}
+	bytes := writeCacheBytesForGraph(g, logicalBytes)
+	if bytes > math.MaxInt64/2 {
+		return fmt.Errorf("compaction disk space estimate is too large")
+	}
+	estimate := max(8<<20, bytes*2)
+	span.SetAttributes(
+		attribute.Int64("graphdb.compact.version", g.Version),
+		attribute.Int64("graphdb.compact.logical_bytes", logicalBytes),
+		attribute.Int64("graphdb.compact.estimated_disk_bytes", estimate),
+	)
+	return s.checkDiskSpace(ctx, estimate, false)
 }

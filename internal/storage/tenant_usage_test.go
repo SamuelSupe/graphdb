@@ -3,6 +3,8 @@ package storage
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
@@ -97,4 +99,69 @@ func usageCategoryMap(items []TenantUsageCategory) map[string]TenantUsageCategor
 		result[item.Name] = item
 	}
 	return result
+}
+
+type usageDirectoryProbe struct {
+	*FileStore
+	pageCacheSizes []int
+}
+
+func (s *usageDirectoryProbe) UnwrapObjectStore() ObjectStore { return s.FileStore }
+
+func (s *usageDirectoryProbe) ListPage(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, string, error) {
+	cache, ok := ctx.Value(fileListDirectoriesKey{}).(fileListDirectories)
+	if !ok {
+		return nil, "", fmt.Errorf("usage scan did not provide a directory cache")
+	}
+	s.pageCacheSizes = append(s.pageCacheSizes, len(cache))
+	return s.FileStore.ListPage(ctx, prefix, after, limit)
+}
+
+func TestTenantUsageReusesDirectoriesOnlyWithinScan(t *testing.T) {
+	ctx := context.Background()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	store := NewTenantStore(files, "test")
+	defer store.ShutdownTasks(ctx)
+	if _, err := store.InitTenant(ctx, "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := files.path(store.tenantObjectPrefix("tenant-a") + "historical")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < objectPrefixScanPageSize+1; i++ {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%06d", i)), []byte("data"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	probe := &usageDirectoryProbe{FileStore: files}
+	store.Objects = probe
+	first, err := store.TenantUsage(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(probe.pageCacheSizes) != 2 || probe.pageCacheSizes[0] != 0 || probe.pageCacheSizes[1] == 0 {
+		t.Fatalf("directory cache not reused across pages: %v", probe.pageCacheSizes)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "new-object"), []byte("new"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	probe.pageCacheSizes = nil
+	second, err := store.TenantUsage(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.ObjectCount != first.ObjectCount+1 || second.TotalBytes != first.TotalBytes+3 {
+		t.Fatalf("second scan reused stale data: first=%+v second=%+v", first, second)
+	}
+	if len(probe.pageCacheSizes) != 2 || probe.pageCacheSizes[0] != 0 || probe.pageCacheSizes[1] == 0 {
+		t.Fatalf("scan cache lifetime: %v", probe.pageCacheSizes)
+	}
 }
