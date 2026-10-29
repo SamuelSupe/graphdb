@@ -476,7 +476,7 @@ func (s *TenantStore) restoreTenantBackupInputTask(ctx context.Context, task Tas
 			return TenantRestoreReport{}, err
 		}
 		metadata := restoredTenantMetadata(record.Metadata, task.TenantID, mutationTime(ctx))
-		if err := s.putTenantMetadata(ctx, task.TenantID, metadata); err != nil {
+		if err := s.putTenantMetadata(withTenantMetadataOperation(ctx, "restore"), task.TenantID, metadata); err != nil {
 			return TenantRestoreReport{}, err
 		}
 

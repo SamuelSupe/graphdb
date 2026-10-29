@@ -10,9 +10,10 @@ import (
 
 // ValidateTenantMigrationSource cold-loads the published graph and relation
 // schemas, including required objects and the current graph digest. It also
-// validates tenant controls and encodings that copy will rewrite. The caller
-// must pin or freeze the input until it is copied. Invalid imported data is a
-// rejected input; local object IO failures still poison a replicated application.
+// requires management metadata and validates tenant controls and encodings that
+// copy will rewrite. The caller must pin or freeze the input until it is copied.
+// Invalid imported data is a rejected input; local object IO failures still
+// poison a replicated application.
 // declared, when non-nil, is the complete set of objects decoded from a transfer:
 // losing an object in that set is local corruption, not an omitted input object.
 func ValidateTenantMigrationSource(ctx context.Context, source *TenantStore, tenantID string, declared map[string]bool) error {
@@ -31,6 +32,9 @@ func ValidateTenantMigrationSource(ctx context.Context, source *TenantStore, ten
 	// replica's live graph. Object reads restore the journal for actual IO errors.
 	ctx = context.WithValue(ctx, replicationJournalKey{}, struct{}{})
 	cold := NewTenantStore(objects, source.Prefix)
+	cold.TaskLogger = source.TaskLogger
+	cold.InstanceID = source.InstanceID
+	cold.tenantMetadataStaging = source.tenantMetadataStaging || declared != nil
 	manifest, meta, err := cold.readManifest(ctx, tenantID, true)
 	if err != nil {
 		return err
@@ -49,7 +53,7 @@ func ValidateTenantMigrationSource(ctx context.Context, source *TenantStore, ten
 	if err := validateRelationSchemaGraph(loaded.Graph, schemas); err != nil {
 		return err
 	}
-	if _, _, _, err := cold.getTenantMetadataWithMeta(ctx, tenantID); err != nil {
+	if err := cold.validateTenantMigrationMetadata(ctx, tenantID); err != nil {
 		return err
 	}
 	if _, _, err := cold.GetTenantConfig(ctx, tenantID); err != nil {
@@ -66,6 +70,23 @@ func ValidateTenantMigrationSource(ctx context.Context, source *TenantStore, ten
 		return err
 	}
 	return objects.validateEncodings(ctx, cold, tenantID)
+}
+
+// A missing management object is valid for legacy graph reads, but cannot be a
+// migration completion state: replacement would erase the destination's status
+// and the ordinary legacy fallback would then allow writes as an active tenant.
+func (s *TenantStore) validateTenantMigrationMetadata(ctx context.Context, tenantID string) error {
+	ctx = withTenantMetadataOperation(ctx, "migration")
+	_, configured, _, err := s.getTenantMetadataWithMetaFresh(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	if !configured {
+		err := fmt.Errorf("%w: migration source tenant %q is missing management metadata; restore or explicitly initialize the source metadata before migrating", ErrInvalidArgument, tenantID)
+		s.logTenantMetadata(ctx, "tenant_migration_rejected", tenantID, map[string]any{"reason": "metadata_missing"}, err)
+		return err
+	}
+	return nil
 }
 
 type tenantMigrationValidationStore struct {

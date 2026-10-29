@@ -97,6 +97,14 @@ func (s *Server) createTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setAPITraceAttributes(r.Context(), attribute.String("graphdb.tenant", request.TenantID))
+	requestFields := map[string]any{
+		"remote_addr": r.RemoteAddr, "user_agent": r.UserAgent(),
+		"has_config": request.Config != nil, "has_source_policy": request.SourcePolicy != nil,
+	}
+	if deadline, ok := r.Context().Deadline(); ok {
+		requestFields["deadline_remaining_ms"] = time.Until(deadline).Milliseconds()
+	}
+	s.auditInfo(r.Context(), "tenant_create_started", request.TenantID, requestFields)
 	storeCtx, storeSpan := startAPIPhase(r.Context(), "store", attribute.String("graphdb.tenant", request.TenantID))
 	info, err := s.Store.CreateTenant(storeCtx, request.TenantID, storage.TenantCreateOptions{
 		Name: request.Name, Description: request.Description, Labels: request.Labels, Metadata: request.Metadata, Config: request.Config, SourcePolicy: request.SourcePolicy,

@@ -44,6 +44,8 @@ type TenantMigrationObject struct {
 // An exclusively opened local target uses recoverable directory publication;
 // other object stores publish individual objects and cannot guarantee atomic
 // replacement on target IO failure. DryRun inventories objects without validation.
+// Actual migration requires source management metadata, including for an empty
+// destination. Overwrite does not bypass source validation.
 func CopyTenantObjects(ctx context.Context, source *TenantStore, sourceTenantID string, target *TenantStore, targetTenantID string, options TenantMigrationOptions) (TenantMigrationReport, error) {
 	if source == nil || target == nil {
 		return TenantMigrationReport{}, fmt.Errorf("source and target stores are required")
@@ -124,6 +126,12 @@ func CopyTenantObjects(ctx context.Context, source *TenantStore, sourceTenantID 
 	}
 	if !meta.Exists {
 		return report, ErrNotFound
+	}
+	// Reject missing or unreadable lifecycle controls before acquiring a target
+	// writer fence or changing any target objects. The staged copy is validated
+	// again before publication, so source loss during copying cannot slip through.
+	if err := source.validateTenantMigrationMetadata(ctx, sourceTenantID); err != nil {
+		return report, err
 	}
 	return copyTenantMigrationStaged(ctx, source, sourceTenantID, target, targetTenantID, options, report, sourceManifest)
 }

@@ -88,17 +88,42 @@ func (s *TenantStore) setCachedTenantMetadata(tenantID string, metadata TenantMe
 	s.lockMu.Lock()
 	defer s.lockMu.Unlock()
 	evictOneCacheEntry(s.tenantMetadataCache, tenantID, maxWriterMetadataCacheEntries)
-	s.tenantMetadataCache[tenantID] = cachedTenantMetadata{metadata: metadata, configured: configured, meta: meta, checkedAt: time.Now().UTC()}
+	s.tenantMetadataCache[tenantID] = &cachedTenantMetadata{metadata: metadata, configured: configured, meta: meta, checkedAt: time.Now().UTC()}
 }
 
 func (s *TenantStore) getCachedTenantMetadataFresh(tenantID string, now time.Time) (TenantMetadata, bool, ObjectMeta, bool) {
 	s.lockMu.Lock()
 	defer s.lockMu.Unlock()
 	cached, ok := s.tenantMetadataCache[tenantID]
-	if !ok || now.Sub(cached.checkedAt) >= s.lifecycleCacheTTL() {
+	if !ok || cached.checkedAt.IsZero() || now.Sub(cached.checkedAt) >= s.lifecycleCacheTTL() {
 		return TenantMetadata{}, false, ObjectMeta{}, false
 	}
 	return cached.metadata, cached.configured, cached.meta, true
+}
+
+// The entry identity fences reads across mutations, invalidation and eviction.
+// A placeholder also protects a read which began with an empty cache, without
+// retaining an unbounded per-tenant generation map.
+func (s *TenantStore) tenantMetadataReadToken(tenantID string) *cachedTenantMetadata {
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	if cached := s.tenantMetadataCache[tenantID]; cached != nil {
+		return cached
+	}
+	evictOneCacheEntry(s.tenantMetadataCache, tenantID, maxWriterMetadataCacheEntries)
+	token := &cachedTenantMetadata{}
+	s.tenantMetadataCache[tenantID] = token
+	return token
+}
+
+func (s *TenantStore) cacheTenantMetadataRead(tenantID string, token *cachedTenantMetadata, metadata TenantMetadata, configured bool, meta ObjectMeta) bool {
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	if s.tenantMetadataCache[tenantID] != token {
+		return false
+	}
+	s.tenantMetadataCache[tenantID] = &cachedTenantMetadata{metadata: metadata, configured: configured, meta: meta, checkedAt: time.Now().UTC()}
+	return true
 }
 
 func (s *TenantStore) deleteCachedTenantMetadata(tenantID string) {

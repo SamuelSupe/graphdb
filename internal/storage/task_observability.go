@@ -2,8 +2,8 @@ package storage
 
 import "context"
 
-// TaskLogger reports background task persistence and recovery outcomes.
-// Configure it before starting task workers.
+// TaskLogger reports background task and tenant lifecycle outcomes.
+// Configure it before serving requests or starting task workers.
 type TaskLogger interface {
 	InfoContext(context.Context, string, map[string]any)
 	ErrorContext(context.Context, string, map[string]any)

@@ -131,7 +131,7 @@ paths:
       security:
         - GatewayBearer: []
       summary: Move a complete tenant to another Raft group (serve-router only).
-      description: Pauses this tenant's reads and writes until the source is drained and frozen, the target is installed and activated, and placement advances to a new routing epoch. Other tenants continue serving. Repeating an in-progress request for the same target returns its current state. Poll the catalog for completion and errors.
+      description: Pauses this tenant's reads and writes until the source is drained and frozen, the target is installed and activated, and placement advances to a new routing epoch. Other tenants continue serving. Repeating an in-progress request for the same target returns its current state. Poll the catalog for completion and errors. Source management metadata must exist and be valid; migration preserves its lifecycle status and never synthesizes an active record. Missing metadata prevents export or installation after acceptance and is reported in move.error; restore or explicitly initialize source metadata with its intended lifecycle state before retrying.
       requestBody:
         required: true
         content:

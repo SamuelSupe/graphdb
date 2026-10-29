@@ -33,13 +33,66 @@ lifecycle changes retain the original locked path. PostgreSQL coordination is
 unchanged. This does not guarantee bounded latency for every create request.
 
 To diagnose creation latency, inspect `admission_wait` (concurrent creates),
-`existing` (read-only validation), `lock_wait` (tenant lock) and `critical_section`
-under `graphdb.storage.tenant.create`. `graphdb.tenant.create.fast_path` indicates
+`existing` (read-only validation) and the local phases listed below under
+`graphdb.storage.tenant.create`. The individual-object publication path uses
+`lock_wait` for the tenant lock. `graphdb.tenant.create.fast_path` indicates
 a fast-path hit; the `existing` span's `graphdb.tenant.create.fast_path_result`
 records its validation outcome. Lifecycle APIs record request cancellation as
 HTTP 499 and deadline expiration as 504, not 400. Creation logs distinguish
 info-level `tenant_create_canceled`, error-level `tenant_create_timeout`, and
 ordinary `tenant_create_failed` errors.
+
+Creation publishes active management metadata only after configuration and Source
+Policy templates succeed, so a failed template write remains retryable. Status
+cache fills validate their read token against concurrent mutations/invalidation.
+Local creation still protects directory traversal and publication, but releases
+tenant read/ingest/maintenance gates before temporary-directory cleanup. The
+request still waits for cleanup; store closure also waits to prevent concurrent
+startup recovery of the same directory.
+
+Correlate these events by `tenant` and `trace_id` when investigating missing metadata:
+
+| Event | Evidence |
+|---|---|
+| `tenant_create_started` | Caller `remote_addr`, `user_agent`, available request deadline, and template presence |
+| `tenant_create_fallback` | Fast-path miss reason, including `metadata_missing`, `metadata_deleted`, `metadata_read_error`, or cold caches |
+| `tenant_create_state` | Metadata existence/status and manifest existence/version; `unmanaged_existing` means a manifest exists without management metadata |
+| `tenant_metadata_read_failed` | Read, format, decode or tenant-identity error, distinguished from a missing object |
+| `tenant_metadata_missing_after_present` | A cached positive observation became missing on refresh; this history is not retained across restart, invalidation or eviction |
+| `tenant_lifecycle_phase_started` / `tenant_lifecycle_phase` | Phase start/end, duration, success, error and cancellation; `metadata.write` identifies metadata writes |
+| `tenant_metadata_deleted` | Confirmed metadata deletion by purge, with its operation ID |
+| `tenant_migration_rejected` | `reason=metadata_missing`: source or staged migration input lacks management metadata; `operation=migration` |
+| `tenant_create_cleanup_deferred` | Staging retained because a journal remains or cannot be checked |
+
+Storage events include `instance_id`, logical `metadata_key` and `staging`, without
+metadata contents. A successful write with `staging=true` is only a staging write;
+local publication requires a successful `create.publish` phase. Local backup
+restoration uses `restore.publish` for its directory publication.
+
+The `graphdb.storage.tenant.metadata.read` span reports
+`graphdb.tenant.metadata.result` as `present`, `missing`, `read_error`,
+`invalid_format`, `decode_error`, or `tenant_mismatch`. Creation phase spans use
+the prefix `graphdb.storage.tenant.` with `create.pause_ingest`,
+`create.lock_read_views`, `create.lock_maintenance`, `create.build`,
+`create.templates`, `create.lock_directory`, `create.link_tree`, `create.publish`,
+and `create.cleanup`. Tree linking also reports directories, files, linked files
+and retained staging files.
+
+Older partially initialized tenants and missing objects caused by external
+deletion, volume replacement or migration still require change-history evidence.
+A missing observation alone does not identify who removed an object. Existing
+tenant configuration is not automatically rewritten.
+
+Actual tenant migration requires valid source management metadata
+(`tenants/<tenant>/metadata.parquet` under the storage prefix), even when the
+destination is empty or overwrite is requested. The offline copier checks it
+before touching the target and revalidates the staged copy before publication;
+shard export and install enforce the same requirement. Migration preserves the
+source's active, disabled or soft-deleted status without synthesizing an active
+record. For a legacy or damaged source without metadata, first establish the
+intended lifecycle state and restore or explicitly initialize its management
+metadata, then retry. Do not assume missing metadata means active. `-dry-run`
+still only inventories objects; success does not establish migration readiness.
 
 List:
 

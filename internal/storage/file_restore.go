@@ -228,6 +228,14 @@ func linkRestoreTree(ctx context.Context, from, to string) error {
 }
 
 func linkTenantTree(ctx context.Context, from, to string, keepExisting bool) error {
+	return linkTenantTreeWithStats(ctx, from, to, keepExisting, nil)
+}
+
+type tenantTreeLinkStats struct {
+	directories, files, linked, retained int64
+}
+
+func linkTenantTreeWithStats(ctx context.Context, from, to string, keepExisting bool, stats *tenantTreeLinkStats) error {
 	if _, err := os.Lstat(from); os.IsNotExist(err) {
 		return nil
 	} else if err != nil {
@@ -247,6 +255,9 @@ func linkTenantTree(ctx context.Context, from, to string, keepExisting bool) err
 		}
 		target := filepath.Join(to, rel)
 		if entry.IsDir() {
+			if stats != nil {
+				stats.directories++
+			}
 			return ensureDurableDirectory(target)
 		}
 		info, err := entry.Info()
@@ -256,10 +267,16 @@ func linkTenantTree(ctx context.Context, from, to string, keepExisting bool) err
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("restore cannot preserve non-regular file %q", name)
 		}
+		if stats != nil {
+			stats.files++
+		}
 		if keepExisting {
 			if existing, err := os.Lstat(target); err == nil {
 				if !existing.Mode().IsRegular() {
 					return fmt.Errorf("staged tenant file is not regular: %q", target)
+				}
+				if stats != nil {
+					stats.retained++
 				}
 				return nil
 			} else if !os.IsNotExist(err) {
@@ -268,6 +285,9 @@ func linkTenantTree(ctx context.Context, from, to string, keepExisting bool) err
 		}
 		if err := os.Link(name, target); err != nil {
 			return err
+		}
+		if stats != nil {
+			stats.linked++
 		}
 		dirs[filepath.Dir(target)] = struct{}{}
 		return nil

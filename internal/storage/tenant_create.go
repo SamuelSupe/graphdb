@@ -50,6 +50,9 @@ func (s *TenantStore) existingTenantForCreate(ctx context.Context, tenantID stri
 			attribute.Bool("graphdb.tenant.create.fast_path", hit),
 			attribute.String("graphdb.tenant.create.fast_path_result", reason),
 		)
+		if !hit {
+			s.logTenantMetadata(ctx, "tenant_create_fallback", tenantID, map[string]any{"reason": reason}, err)
+		}
 		endStorageSpan(span, err)
 	}()
 	if !s.isRegisteredTenantCached(tenantID) {
@@ -71,12 +74,21 @@ func (s *TenantStore) existingTenantForCreate(ctx context.Context, tenantID stri
 	if phase, _ := tenantPurgeState(purge, exists); phase != tenantPurgePhaseCleared || (exists && purgeMeta.ETag == "") {
 		return TenantInfo{}, false, nil
 	}
-	reason = "metadata_unavailable"
+	reason = "metadata_read_error"
 	metadata, configured, metadataMeta, err := s.getTenantMetadataWithMetaFresh(ctx, tenantID)
 	if err != nil {
 		return TenantInfo{}, false, err
 	}
-	if !configured || metadata.Status == TenantStatusDeleted || metadataMeta.ETag == "" {
+	if !configured {
+		reason = "metadata_missing"
+		return TenantInfo{}, false, nil
+	}
+	if metadata.Status == TenantStatusDeleted {
+		reason = "metadata_deleted"
+		return TenantInfo{}, false, nil
+	}
+	if metadataMeta.ETag == "" {
+		reason = "metadata_etag_missing"
 		return TenantInfo{}, false, nil
 	}
 	reason = "manifest_fence_changed"

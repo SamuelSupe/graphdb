@@ -69,6 +69,8 @@ func (s *TenantStore) restoreLocalTenantBackupTask(ctx context.Context, task Tas
 	stageFiles := NewFileStore(filepath.Join(dir, "build"))
 	stage := NewTenantStore(stageFiles, s.Prefix)
 	stage.InstanceID = s.InstanceID
+	stage.TaskLogger = s.TaskLogger
+	stage.tenantMetadataStaging = true
 	// Constructor defaults enable per-entity files, unlike the service defaults.
 	// Preserve the live index layout and pack budget during the staged rebuild.
 	stage.WriteIndexRangePages = s.WriteIndexRangePages
@@ -123,7 +125,9 @@ func (s *TenantStore) restoreLocalTenantBackupTask(ctx context.Context, task Tas
 	if err := s.addTenantToRegistry(ctx, task.TenantID); err != nil {
 		return report, err
 	}
-	err = s.publishLocalTenantRestore(ctx, files, stage, dir, stagedTask)
+	publishCtx, publishDone := s.startTenantLifecyclePhase(withTenantMetadataOperation(ctx, "restore"), task.TenantID, "restore.publish", map[string]any{"task_id": task.ID})
+	err = s.publishLocalTenantRestore(publishCtx, files, stage, dir, stagedTask)
+	publishDone(err)
 	s.invalidateLocalRestoredTenant(task.TenantID)
 	return report, err
 }

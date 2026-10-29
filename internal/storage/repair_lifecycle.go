@@ -66,6 +66,7 @@ func (s *TenantStore) tenantLifecycleIssues(ctx context.Context, tenantID string
 }
 
 func (s *TenantStore) repairTenantMetadata(ctx context.Context, tenantID string) error {
+	ctx = withTenantMetadataOperation(ctx, "repair")
 	if err := ValidateTenantID(tenantID); err != nil {
 		return err
 	}

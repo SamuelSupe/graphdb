@@ -113,7 +113,8 @@ type TenantStore struct {
 	collectorStatusCache     map[string]cachedCollectorStatus
 	readerHeartbeatCache     map[string]cachedReaderHeartbeat
 	objectKeyCache           map[string]struct{}
-	tenantMetadataCache      map[string]cachedTenantMetadata
+	tenantMetadataCache      map[string]*cachedTenantMetadata
+	tenantMetadataStaging    bool
 	purgeTombstoneCache      map[string]cachedTenantPurgeTombstone
 	sourcePolicyCache        map[string]cachedSourcePolicy
 	tenantConfigCache        map[string]cachedTenantConfig
@@ -209,7 +210,7 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		collectorStatusCache:     map[string]cachedCollectorStatus{},
 		readerHeartbeatCache:     map[string]cachedReaderHeartbeat{},
 		objectKeyCache:           map[string]struct{}{},
-		tenantMetadataCache:      map[string]cachedTenantMetadata{},
+		tenantMetadataCache:      map[string]*cachedTenantMetadata{},
 		purgeTombstoneCache:      map[string]cachedTenantPurgeTombstone{},
 		sourcePolicyCache:        map[string]cachedSourcePolicy{},
 		tenantConfigCache:        map[string]cachedTenantConfig{},

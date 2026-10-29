@@ -98,6 +98,39 @@ func TestTenantCreateInvalidJSONStillReturnsBadRequest(t *testing.T) {
 	}
 }
 
+func TestTenantCreateStartedLogIdentifiesCaller(t *testing.T) {
+	var logs bytes.Buffer
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	handler := (&Server{Store: store, Mode: "all", Observability: observability.New(&logs, time.Second)}).Handler()
+	req := httptest.NewRequest(http.MethodPost, "/v1/tenants", strings.NewReader(`{"tenant_id":"tenant-a","metadata":{"secret":"do-not-log"}}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "metadata-test-client")
+	req.RemoteAddr = "192.0.2.10:1234"
+	ctx, cancel := context.WithTimeout(req.Context(), 5*time.Second)
+	defer cancel()
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req.WithContext(ctx))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("create: %d %s", rr.Code, rr.Body.String())
+	}
+	if strings.Contains(logs.String(), "do-not-log") {
+		t.Fatal("request metadata leaked to logs")
+	}
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatal(err)
+		}
+		if entry["event"] == "tenant_create_started" {
+			if entry["tenant"] != "tenant-a" || entry["remote_addr"] != req.RemoteAddr || entry["user_agent"] != "metadata-test-client" || entry["deadline_remaining_ms"] == nil {
+				t.Fatalf("caller context missing: %+v", entry)
+			}
+			return
+		}
+	}
+	t.Fatal("missing tenant_create_started")
+}
+
 type tenantCreateErrorStore struct {
 	storage.ObjectStore
 	err error

@@ -229,6 +229,8 @@ func (a *Application) installTenantTransfer(ctx context.Context, action sharding
 		return invalid("migration is missing tenant incarnation metadata")
 	}
 	source := storage.NewTenantStore(objects, a.Store.Prefix)
+	source.TaskLogger = a.Store.TaskLogger
+	source.InstanceID = a.Store.InstanceID
 	if err := storage.ValidateTenantMigrationSource(ctx, source, action.Tenant, seen); err != nil {
 		return fmt.Errorf("%w: tenant graph validation failed: %v", errInvalidTenantTransfer, err)
 	}

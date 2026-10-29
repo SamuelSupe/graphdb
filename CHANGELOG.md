@@ -3,6 +3,14 @@
 All notable GGraphDB changes are recorded here. Versions follow semantic
 versioning; release tags and binaries expose the exact build commit and date.
 
+## [Unreleased]
+
+- Reject tenant migration when source or staged management metadata is missing,
+  including overwrite and empty-target copies. Preserve lifecycle status and
+  reject invalid shard transfers before publishing target incarnation controls;
+  emit metadata rejection diagnostics. Legacy sources must restore or explicitly
+  initialize their metadata before migration. Dry-run remains an inventory only.
+
 ## [2.4.0] - 2026-10-21
 
 - Add opt-in bounded adjacency ID trees while retaining ID-ordered edge data,
