@@ -54,10 +54,10 @@ func TestPublishedTenantMissingMetadataRejectsWrites(t *testing.T) {
 			if _, err := s.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:original", Kind: "host"}}}, CommitOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.Objects.Delete(ctx, s.tenantMetadataKey("tenant-a")); err != nil {
-				t.Fatal(err)
-			}
-			s.invalidateTenantState("tenant-a")
+			// Exercise the interval before any background repair completes. A
+			// valid backup is now recoverable and is not missing management state.
+			s.ShutdownTasks(ctx)
+			removeTenantMetadataFixture(t, s, "tenant-a")
 			checks := map[string]func() error{
 				"commit": func() error {
 					_, err := s.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:forbidden", Kind: "host"}}}, CommitOptions{})

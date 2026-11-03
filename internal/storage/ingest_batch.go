@@ -136,8 +136,10 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 	}
 
 	preparedEntries := make([]IngestBatchEntry, len(entries))
+	validatePlans := hooks.Prepared != nil
 	for index, entry := range entries {
-		request, err := PrepareIngestRequest(tenantID, entry.Request)
+		validatePlans = validatePlans || entry.Prepared != nil
+		request, err := prepareIngestRequest(tenantID, entry.Request, entry.Prepared == nil && commitIdentityEncoding(ctx) != 0)
 		if err != nil {
 			return nil, err
 		}
@@ -342,6 +344,9 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 			if err != nil {
 				return results, err
 			}
+		} else if finalGraph != loaded.Graph {
+			loaded.Graph = finalGraph
+			s.setWriteCache(tenantID, loaded)
 		}
 	}
 	stats := ingestBatchStats(candidates, commitItems, fallback)
@@ -353,13 +358,15 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 		attribute.Int("graphdb.ingest.batch.cas_merged", stats.CASMerged),
 		attribute.Bool("graphdb.ingest.batch.fallback", stats.Fallback),
 	)
-	if hooks.Prepared != nil {
+	if validatePlans {
 		plans, err := s.preparedIngestBatchPlans(ctx, tenantID, preparedEntries, candidates, loaded.Manifest, finalManifest)
 		if err != nil {
 			return results, err
 		}
-		if err := hooks.Prepared(ctx, plans); err != nil {
-			return results, err
+		if hooks.Prepared != nil {
+			if err := hooks.Prepared(ctx, plans); err != nil {
+				return results, err
+			}
 		}
 	}
 	if len(commitItems) > 0 {
@@ -676,12 +683,13 @@ func (s *TenantStore) applyIngestBatchCandidateGroup(
 				return nil, nil, false, err
 			}
 			candidate.commit = graph.Commit{
-				LayoutVersion: CurrentObjectLayoutVersion,
-				ID:            commitID,
-				TenantID:      tenantID,
-				Version:       nextVersion,
-				CreatedAt:     mutationTime(ctx),
-				Mutations:     candidate.mutations,
+				LayoutVersion:    CurrentObjectLayoutVersion,
+				IdentityEncoding: commitIdentityEncoding(ctx),
+				ID:               commitID,
+				TenantID:         tenantID,
+				Version:          nextVersion,
+				CreatedAt:        mutationTime(ctx),
+				Mutations:        candidate.mutations,
 			}
 		}
 		commits[index] = candidate.commit
@@ -936,19 +944,25 @@ func (s *TenantStore) applyIngestBatchCandidatesIsolatedWithGuards(
 					return nil, nil, err
 				}
 				candidate.commit = graph.Commit{
-					LayoutVersion: CurrentObjectLayoutVersion,
-					ID:            commitID,
-					TenantID:      tenantID,
-					Mutations:     candidate.mutations,
+					LayoutVersion:    CurrentObjectLayoutVersion,
+					IdentityEncoding: commitIdentityEncoding(ctx),
+					ID:               commitID,
+					TenantID:         tenantID,
+					Mutations:        candidate.mutations,
 				}
 			}
 			candidate.commit.Version = expectedVersion
 			candidate.commit.CreatedAt = mutationTime(ctx)
 		}
-		report, entityNoop, err := current.PreviewStorageEntityNoop(candidate.commit)
-		next := current
+		identityGraph, err := current.WithCommitIdentity(candidate.commit)
+		if err != nil {
+			markIngestCandidateFailure(candidate, err)
+			continue
+		}
+		report, entityNoop, err := identityGraph.PreviewStorageEntityNoop(candidate.commit)
+		next := identityGraph
 		if err == nil && !entityNoop {
-			next, report, err = current.ApplyCommitStorageCopyWithOptions(candidate.commit, graph.ApplyOptions{})
+			next, report, err = identityGraph.ApplyCommitStorageCopyWithOptions(candidate.commit, graph.ApplyOptions{})
 		}
 		if err == nil {
 			if relationSchemaCommitCanValidateIncrementally(candidate.relationSchema, current.Version) {
@@ -976,6 +990,7 @@ func (s *TenantStore) applyIngestBatchCandidatesIsolatedWithGuards(
 			if candidate.prepared {
 				return nil, nil, fmt.Errorf("%w: prepared commit became a logical no-op", ErrIngestRepairRequired)
 			}
+			current = identityGraph
 			candidate.result.Version = current.Version
 			candidate.result.Skipped = true
 			candidate.result.SkipReason = IngestSkipReasonLogicalNoop
@@ -1096,6 +1111,9 @@ func (s *TenantStore) publishIngestBatch(
 		attribute.Int64("graphdb.ingest.publish.final_version", manifest.Version),
 	)
 	defer func() { endStorageSpan(span, err) }()
+	if err := s.persistInitialTenantHead(ctx, tenantID, &loaded); err != nil {
+		return nil, err
+	}
 	ref, err := s.putPreparedCommitSegment(ctx, tenantID, preparedSegment)
 	if err != nil {
 		return nil, err
@@ -1331,7 +1349,27 @@ func validatePreparedIngestResults(candidates []*ingestBatchCandidate) error {
 		if candidate.preparedPlan == nil || candidate.preparedPlan.Commit == nil {
 			continue
 		}
-		actual, err := json.Marshal(candidate.result)
+		result := candidate.result
+		durable := candidate.preparedPlan.Result
+		// Alias decisions precede graph conflicts in the durable result. The
+		// prepared commit already has canonical fields, so replay cannot emit
+		// that prefix again. Restore only this missing prefix; every recomputed
+		// field, graph conflict, commit identity and graph digest must still agree.
+		missing := len(durable.Conflicts) - len(result.Conflicts)
+		if candidate.prepared && missing > 0 && durable.Suppressed-result.Suppressed == missing {
+			aliases := true
+			for _, conflict := range durable.Conflicts[:missing] {
+				if conflict.AliasField == "" {
+					aliases = false
+					break
+				}
+			}
+			if aliases {
+				result.Conflicts = append(append([]IngestConflict(nil), durable.Conflicts[:missing]...), result.Conflicts...)
+				result.Suppressed += missing
+			}
+		}
+		actual, err := json.Marshal(result)
 		if err != nil {
 			return err
 		}
@@ -1342,6 +1380,7 @@ func validatePreparedIngestResults(candidates []*ingestBatchCandidate) error {
 		if string(actual) != string(expected) {
 			return fmt.Errorf("%w: prepared ingest result changed", ErrIngestRepairRequired)
 		}
+		candidate.result = result
 	}
 	return nil
 }

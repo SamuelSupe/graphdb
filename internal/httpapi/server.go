@@ -585,8 +585,8 @@ func (s *Server) observeHTTP(next http.Handler) http.Handler {
 			attribute.Int("http.response.status_code", recorder.status),
 			attribute.String("graphdb.tenant", tenantID),
 		)
-		if recorder.status >= 500 {
-			span.SetStatus(codes.Error, http.StatusText(recorder.status))
+		if recorder.status >= 500 || recorder.status == statusClientClosedRequest {
+			span.SetStatus(codes.Error, traceHTTPStatusText(recorder.status))
 		}
 		logRequest := true
 		if route == "POST /v1/ingest/batches" && recorder.status == http.StatusAccepted {

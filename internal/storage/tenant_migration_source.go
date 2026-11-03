@@ -10,10 +10,10 @@ import (
 
 // ValidateTenantMigrationSource cold-loads the published graph and relation
 // schemas, including required objects and the current graph digest. It also
-// requires management metadata and validates tenant controls and encodings that
-// copy will rewrite. The caller must pin or freeze the input until it is copied.
-// Invalid imported data is a rejected input; local object IO failures still
-// poison a replicated application.
+// requires valid management metadata and validates the remaining tenant controls
+// and encodings that copy will rewrite. The caller
+// must pin or freeze the input until it is copied. Invalid imported data is a
+// rejected input; local object IO failures still poison a replicated application.
 // declared, when non-nil, is the complete set of objects decoded from a transfer:
 // losing an object in that set is local corruption, not an omitted input object.
 func ValidateTenantMigrationSource(ctx context.Context, source *TenantStore, tenantID string, declared map[string]bool) error {
@@ -42,6 +42,17 @@ func ValidateTenantMigrationSource(ctx context.Context, source *TenantStore, ten
 	if !meta.Exists {
 		return ErrNotFound
 	}
+	// Reject incomplete management state before decoding the graph, which can
+	// be large even though its manifest and tenant metadata are small.
+	if err := cold.validateTenantMigrationMetadata(ctx, tenantID); err != nil {
+		return err
+	}
+	if _, _, err := cold.GetTenantConfig(ctx, tenantID); err != nil {
+		return err
+	}
+	if _, _, err := cold.GetSourcePolicy(ctx, tenantID); err != nil {
+		return err
+	}
 	loaded, err := cold.loadManifestGraph(ctx, tenantID, manifest, meta)
 	if err != nil {
 		return err
@@ -51,15 +62,6 @@ func ValidateTenantMigrationSource(ctx context.Context, source *TenantStore, ten
 		return err
 	}
 	if err := validateRelationSchemaGraph(loaded.Graph, schemas); err != nil {
-		return err
-	}
-	if err := cold.validateTenantMigrationMetadata(ctx, tenantID); err != nil {
-		return err
-	}
-	if _, _, err := cold.GetTenantConfig(ctx, tenantID); err != nil {
-		return err
-	}
-	if _, _, err := cold.GetSourcePolicy(ctx, tenantID); err != nil {
 		return err
 	}
 	catalog, err := cold.GetIndexCatalog(ctx, tenantID)
@@ -87,7 +89,7 @@ func (s *TenantStore) validateTenantMigrationMetadata(ctx context.Context, tenan
 		return err
 	}
 	if !configured {
-		err := fmt.Errorf("%w: migration source tenant %q is missing management metadata; restore or explicitly initialize the source metadata before migrating", ErrInvalidArgument, tenantID)
+		err := fmt.Errorf("%w: %w: migration source tenant %q is missing management metadata; restore or initialize the source metadata before migrating", ErrInvalidArgument, ErrTenantMetadataMissing, tenantID)
 		s.logTenantMetadata(ctx, "tenant_migration_rejected", tenantID, map[string]any{"reason": "metadata_missing"}, err)
 		return err
 	}

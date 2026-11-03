@@ -6,7 +6,9 @@ versioning; release tags and binaries expose the exact build commit and date.
 ## [Unreleased]
 
 - Create complete management metadata before the first automatic tenant write;
-  reject writes to published graphs with missing metadata. Retain blocked,
+  reject writes to published graphs until valid management metadata is available.
+  Preserve blocked initialization state when recovering pending/backup records,
+  including first writes whose manifest has not yet been published. Retain blocked,
   operation-bound initialization records across failed create/clone/restore or
   object-store replacement, and require completed metadata for local directory
   publication. Report missing metadata accurately in tenant lists. Upgrade all
@@ -15,8 +17,50 @@ versioning; release tags and binaries expose the exact build commit and date.
 - Reject tenant migration when source or staged management metadata is missing,
   including overwrite and empty-target copies. Preserve lifecycle status and
   reject invalid shard transfers before publishing target incarnation controls;
-  emit metadata rejection diagnostics. Legacy sources must restore or explicitly
-  initialize their metadata before migration. Dry-run remains an inventory only.
+  emit metadata rejection diagnostics. Legacy sources must complete metadata
+  recovery or explicit initialization before migration. Dry-run remains an
+  inventory only.
+
+## [2.4.4] - 2026-10-30
+
+- Encode composite CI and source identities without delimiter ambiguity. Persist
+  matching semantics per commit, preserve historical replay, and retain upgraded
+  indexes across no-op writes without changing entity metadata.
+- Reject unpersistable ingest identifiers before WAL acceptance. Record durable
+  failures for invalid legacy unprepared batches and continue valid writes;
+  use bounded temporary file names for maximum-length object paths.
+- Replace quadratic append_unique scans with indexed deduplication while retaining
+  order, existing duplicates and scalar/composite equality semantics.
+- Compute finite averages without an overflowing sum, report sum overflow, and
+  return a structured error when JSON encoding fails before sending HTTP success.
+- Add Raft protocol 4 for new identity semantics and invalid accepted-batch
+  retirement. Defaults and protocols 1–3 retain old semantics; activate 4 only
+  after every voter is upgraded. Preserve all existing release gates and add
+  protocol-4 process/recovery qualification. Previously merged data is not undone.
+
+## [2.4.3] - 2026-10-29
+
+- Check available inodes as well as bytes on data, WAL and Raft filesystems;
+  expose inode diagnostics and backpressure. Prune empty object directories and
+  safely reclaim abandoned local staging directories under exclusive ownership.
+- Recover standalone tenant management metadata online for all tenants without
+  configuration. Preserve valid pending/backup state and fields, respect purge
+  fences, and reconstruct active metadata only from a valid manifest when no
+  valid copy remains. Bound background repair work and honor cancellation.
+  Invalidate stale conditional-write digests after directly observed disk damage
+  so recovery does not loop on conflicts from pre-damage cache entries.
+- Persist management metadata before an initial manifest in direct writes,
+  batch ingest and init-tenant. Reject missing, corrupt or mismatched migration
+  metadata before graph decoding and before replacing the target tenant.
+- Avoid whole-tree linking for metadata-only tenant creation and move completed
+  staging cleanup off request locks. Repair only the secondary copy when the
+  primary remains valid, and avoid redundant metadata decoding.
+- Replay legacy prepared ingest alias results consistently after resource
+  failures while retaining commit identity, version, graph hash and result checks.
+  Mark HTTP 499 spans as canceled errors.
+- Include post-2.4.2 read-drain ordering, implicit mutation-replay prevention and
+  cached-router migration-status repairs. HTTP/module namespaces, logical graph
+  hashes and Raft protocol identifiers remain unchanged.
 
 ## [2.4.0] - 2026-10-21
 

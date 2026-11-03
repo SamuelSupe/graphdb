@@ -206,6 +206,120 @@ func TestRouterCatalogFallbackRemainsBoundedAndFenced(t *testing.T) {
 	}
 }
 
+func TestRouterCachedPlacementDuringMigration(t *testing.T) {
+	const fenced = `{"code":"shard_epoch_changed","error":"tenant is moving or belongs to another shard","retryable":true}`
+	for _, tc := range []struct {
+		name, method, state, rejection string
+		status, refreshes              int
+	}{
+		{"read", http.MethodGet, "moving", fenced, 503, 1},
+		{"write", http.MethodPost, "moving", fenced, 503, 1},
+		{"completed_move", http.MethodGet, "active", fenced, 409, 1},
+		{"catalog_unavailable", http.MethodPost, "unavailable", fenced, 409, 2},
+		{"catalog_timeout", http.MethodGet, "timeout", fenced, 409, 1},
+		{"business_conflict", http.MethodPost, "moving", `{"code":"batch_conflict","retryable":false}`, 409, 0},
+		{"nonretryable", http.MethodPost, "moving", `{"code":"shard_epoch_changed","retryable":false}`, 409, 0},
+		{"large_conflict", http.MethodGet, "moving", `{"code":"shard_epoch_changed","retryable":true,"error":"` + strings.Repeat("x", 8192) + `"}`, 409, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var moving atomic.Bool
+			var lookups, attempts atomic.Int64
+			shard := Shard{ID: "data", ClusterID: "data", Peers: map[uint64]string{}}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+				switch request.URL.Path {
+				case "/raft/status":
+					json.NewEncoder(w).Encode(map[string]any{"leader_id": 1})
+				case "/cluster/placement/tenant-a":
+					lookups.Add(1)
+					if moving.Load() && tc.state == "unavailable" {
+						http.Error(w, "catalog unavailable", http.StatusServiceUnavailable)
+						return
+					}
+					if moving.Load() && tc.state == "timeout" {
+						<-request.Context().Done()
+						return
+					}
+					placement := Placement{Tenant: "tenant-a", Shard: "data", Epoch: 1, State: "active"}
+					if moving.Load() {
+						placement.State = tc.state
+						placement.Epoch = 2
+					}
+					json.NewEncoder(w).Encode(Resolution{Placement: placement, Shard: shard})
+				case "/cluster/action":
+					moving.Store(true)
+					io.WriteString(w, `{}`)
+				default:
+					attempts.Add(1)
+					if request.Header.Get(EpochHeader) != "1" {
+						t.Error("request was replayed with a different epoch")
+					}
+					if moving.Load() {
+						w.Header().Set("Content-Type", "application/json")
+						w.Header().Set("Content-Length", fmt.Sprint(len(tc.rejection)))
+						w.WriteHeader(http.StatusConflict)
+						io.WriteString(w, tc.rejection)
+					} else {
+						io.WriteString(w, `{}`)
+					}
+				}
+			}))
+			defer server.Close()
+			shard.Peers[1] = server.URL
+			first, second := NewRouter(shard, "secret"), NewRouter(shard, "secret")
+			defer first.Client.HTTP.CloseIdleConnections()
+			defer second.Client.HTTP.CloseIdleConnections()
+			call := func(router *Router, method, path, body string) *httptest.ResponseRecorder {
+				request := httptest.NewRequest(method, path, strings.NewReader(body))
+				request.Header.Set("Authorization", "Bearer secret")
+				request.Header.Set("X-Tenant-ID", "tenant-a")
+				writer := httptest.NewRecorder()
+				router.ServeHTTP(writer, request)
+				return writer
+			}
+			for _, router := range []*Router{first, second} {
+				for range 2 {
+					if w := call(router, http.MethodGet, "/v1/entities/host:1", ""); w.Code != http.StatusOK {
+						t.Fatalf("warm route: %d %s", w.Code, w.Body)
+					}
+				}
+			}
+			if lookups.Load() != 2 {
+				t.Fatalf("normal requests stopped using the placement cache: %d", lookups.Load())
+			}
+			if w := call(first, http.MethodPost, "/v1/cluster/moves", `{"tenant_id":"tenant-a","target":"other"}`); w.Code != http.StatusAccepted {
+				t.Fatalf("move: %d %s", w.Code, w.Body)
+			}
+			path, body := "/v1/entities/host:1", ""
+			if tc.method == http.MethodPost {
+				path, body = "/v1/commits", `{"source":"test"}`
+			}
+			started := time.Now()
+			w := call(second, tc.method, path, body)
+			if w.Code != tc.status {
+				t.Fatalf("cached router response: %d %s, want %d", w.Code, w.Body, tc.status)
+			}
+			if attempts.Load() != 5 || lookups.Load() > int64(2+tc.refreshes) {
+				t.Fatalf("request replay or unbounded catalog work: data=%d catalog=%d", attempts.Load(), lookups.Load())
+			}
+			if tc.state == "timeout" && time.Since(started) >= 2*time.Second {
+				t.Fatal("placement refresh exceeded the bounded catalog probe")
+			}
+			if tc.status == 409 && w.Body.String() != tc.rejection {
+				t.Fatalf("conflict response was changed: %s", w.Body)
+			}
+			if tc.status == 503 {
+				var result struct {
+					Code      string `json:"code"`
+					Retryable bool   `json:"retryable"`
+				}
+				if json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Code != "shard_unavailable" || !result.Retryable || w.Header().Get("Retry-After") != "1" || w.Header().Get("Content-Length") != fmt.Sprint(w.Body.Len()) {
+					t.Fatalf("migration response lost retry contract: %s %v", w.Body, w.Header())
+				}
+			}
+		})
+	}
+}
+
 func TestRouterTenantPagesUseCatalogOrderAndOwnershipHeaders(t *testing.T) {
 	state := Catalog{Shards: map[string]Shard{}, Tenants: map[string]Placement{}}
 	var detailReads atomic.Int64
@@ -307,14 +421,65 @@ func TestLeaderDiscoveryHedgesAndCoalesces(t *testing.T) {
 }
 
 func TestRouterLostMutationResponseIsNotRetryable(t *testing.T) {
-	var mutations atomic.Int64
+	for _, test := range []struct{ name, path, body, key string }{
+		{"commit", "/v1/commits", "{}", ""},
+		{"bodyless", "/v1/tasks/task-a/retry", "", "Idempotency-Key"},
+		{"bodyless-alternate-key", "/v1/tasks/task-a/retry", "", "X-Idempotency-Key"},
+		{"template-save", "/v1/query/templates", "{}", "Idempotency-Key"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var mutations atomic.Int64
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/raft/status" {
+					json.NewEncoder(w).Encode(map[string]any{"leader_id": 1})
+					return
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil || string(body) != test.body || (test.key != "" && r.Header.Get(test.key) != "caller-key") {
+					t.Errorf("forwarded mutation changed: body=%q headers=%v err=%v", body, r.Header, err)
+				}
+				mutations.Add(1)
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err == nil {
+					conn.Close()
+				}
+			}))
+			defer backend.Close()
+			shard := Shard{ID: "a", ClusterID: "c", Peers: map[uint64]string{1: backend.URL}}
+			router := NewRouter(shard, "token")
+			defer router.Client.HTTP.CloseIdleConnections()
+			response := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPost, test.path, nil)
+			if test.body != "" {
+				request.Body = io.NopCloser(strings.NewReader(test.body))
+				request.ContentLength = int64(len(test.body))
+			}
+			if test.key != "" {
+				request.Header.Set(test.key, "caller-key")
+			}
+			router.proxy(response, request, shard, 1, "tenant-a")
+			var failure struct {
+				Code      string
+				Error     string
+				Message   string
+				Retryable bool
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &failure); err != nil || failure.Code != "write_outcome_unknown" || failure.Message == "" || failure.Message != failure.Error || failure.Retryable || response.Code != http.StatusBadGateway || mutations.Load() != 1 {
+				t.Fatalf("lost response outcome: %d %s mutations=%d err=%v", response.Code, response.Body.String(), mutations.Load(), err)
+			}
+		})
+	}
+}
+
+func TestRouterLostQueryResponseRemainsRetryable(t *testing.T) {
+	var queries atomic.Int64
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/raft/status" {
 			json.NewEncoder(w).Encode(map[string]any{"leader_id": 1})
 			return
 		}
 		_, _ = io.Copy(io.Discard, r.Body)
-		mutations.Add(1)
+		queries.Add(1)
 		conn, _, err := w.(http.Hijacker).Hijack()
 		if err == nil {
 			conn.Close()
@@ -324,16 +489,53 @@ func TestRouterLostMutationResponseIsNotRetryable(t *testing.T) {
 	shard := Shard{ID: "a", ClusterID: "c", Peers: map[uint64]string{1: backend.URL}}
 	router := NewRouter(shard, "token")
 	defer router.Client.HTTP.CloseIdleConnections()
-	response := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodPost, "/v1/commits", strings.NewReader("{}"))
-	router.proxy(response, request, shard, 1, "tenant-a")
-	var failure struct {
-		Code      string
-		Error     string
-		Message   string
-		Retryable bool
+	for _, path := range []string{"/v1/query", "/v1/query/stream", "/v1/query/graphql", "/v1/query/gql", "/v1/query/gql/stream", "/v1/query/templates/example"} {
+		t.Run(path, func(t *testing.T) {
+			before := queries.Load()
+			response := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPost, path, strings.NewReader("{}"))
+			router.proxy(response, request, shard, 1, "tenant-a")
+			var failure struct {
+				Code      string
+				Retryable bool
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &failure); err != nil || failure.Code != "shard_unavailable" || !failure.Retryable || queries.Load()-before != 1 {
+				t.Fatalf("lost query response: %d %s attempts=%d err=%v", response.Code, response.Body, queries.Load()-before, err)
+			}
+		})
 	}
-	if err := json.Unmarshal(response.Body.Bytes(), &failure); err != nil || failure.Code != "write_outcome_unknown" || failure.Message == "" || failure.Message != failure.Error || failure.Retryable || response.Code != http.StatusBadGateway || mutations.Load() != 1 {
-		t.Fatalf("lost response outcome: %d %s mutations=%d err=%v", response.Code, response.Body.String(), mutations.Load(), err)
+}
+
+func TestClientLostMutationResponseDoesNotReplay(t *testing.T) {
+	for _, body := range []any{nil, map[string]any{"operation": "cancel"}} {
+		t.Run(fmt.Sprint(body), func(t *testing.T) {
+			var attempts atomic.Int64
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/raft/status" {
+					json.NewEncoder(w).Encode(map[string]any{"leader_id": 1})
+					return
+				}
+				_, _ = io.Copy(io.Discard, r.Body)
+				attempts.Add(1)
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err == nil {
+					conn.Close()
+				}
+			}))
+			defer backend.Close()
+			shard := Shard{ID: "a", ClusterID: "c", Peers: map[uint64]string{1: backend.URL}}
+			client := NewClient("token")
+			defer client.HTTP.CloseIdleConnections()
+			for _, key := range []string{"Idempotency-Key", "X-Idempotency-Key"} {
+				before := attempts.Load()
+				response, err := client.Do(context.Background(), shard, http.MethodPost, "/cluster/action", body, http.Header{key: []string{"caller-key"}})
+				if response != nil {
+					response.Body.Close()
+				}
+				if err == nil || attempts.Load()-before != 1 {
+					t.Errorf("lost mutation response with %s: attempts=%d err=%v", key, attempts.Load()-before, err)
+				}
+			}
+		})
 	}
 }

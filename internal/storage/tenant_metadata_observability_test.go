@@ -105,13 +105,20 @@ func TestTenantCreateMetadataDiagnostics(t *testing.T) {
 		t.Fatal(err)
 	}
 	recorder := installStorageSpanRecorder(t)
+	ctx, rootSpan := startStorageSpan(ctx, "test.tenant.create")
+	defer rootSpan.End()
 	logger := &tenantMetadataTestLogger{}
 	store.TaskLogger = logger
-	if err := store.Objects.Delete(ctx, store.tenantMetadataKey("legacy")); err != nil {
+	removeTenantMetadataFixture(t, store, "legacy")
+	// Start under the lifecycle lock so online recovery cannot win the race;
+	// adding config exercises directory publication, not the metadata-only path.
+	if _, err := store.publishLocalTenantLifecycle(ctx, "legacy", false, func(stage *TenantStore) (TenantInfo, error) {
+		return stage.CreateTenant(ctx, "legacy", TenantCreateOptions{Config: &TenantConfig{}, Metadata: map[string]any{"secret": "must-not-be-logged"}})
+	}); err != nil {
 		t.Fatal(err)
 	}
-	store.deleteCachedTenantMetadata("legacy")
-	if _, err := store.CreateTenant(ctx, "legacy", TenantCreateOptions{Metadata: map[string]any{"secret": "must-not-be-logged"}}); err != nil {
+	store.ShutdownTasks(ctx)
+	if err := files.Close(); err != nil {
 		t.Fatal(err)
 	}
 	spans := recorder.Ended()
@@ -173,16 +180,22 @@ func TestTenantMetadataReadErrorIsNotMissing(t *testing.T) {
 
 func TestTenantMetadataMissingTransitionAndPurgeAudit(t *testing.T) {
 	ctx := context.Background()
-	store := NewTenantStore(NewMemoryStore(), "test")
+	objects := NewMemoryStore()
+	store := NewTenantStore(objects, "test")
 	if _, err := store.CreateTenant(ctx, "tenant-a", TenantCreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	logger := &tenantMetadataTestLogger{}
 	store.TaskLogger = logger
 	// Simulate an externally missing object after a known, cached metadata read.
-	if err := store.Objects.Delete(ctx, store.tenantMetadataKey("tenant-a")); err != nil {
+	if _, err := store.TenantStatus(ctx, "tenant-a"); err != nil {
 		t.Fatal(err)
 	}
+	// Bypass mutation notifications, as an external deletion would.
+	objects.mu.Lock()
+	delete(objects.objects, store.tenantMetadataKey("tenant-a"))
+	delete(objects.etags, store.tenantMetadataKey("tenant-a"))
+	objects.mu.Unlock()
 	store.lockMu.Lock()
 	store.tenantMetadataCache["tenant-a"].checkedAt = time.Now().Add(-2 * store.lifecycleCacheTTL())
 	store.lockMu.Unlock()

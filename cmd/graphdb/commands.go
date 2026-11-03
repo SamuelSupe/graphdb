@@ -110,6 +110,7 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 	stopProfiling := profiling.Start(ctx, cfg.ServiceName, obs.Logger)
 	defer stopProfiling()
 	store.TaskLogger = obs.Logger
+	store.MetadataRecoveryLogger = obs.Logger
 	cache := storage.NewReaderCache(store, cfg.PollInterval)
 	cache.IdleTTL = cfg.ReaderCacheIdleTTL
 	cache.ConfigureCapacity(cfg.ReaderCacheMaxTenants, cfg.ReaderCacheMaxBytes)

@@ -250,7 +250,7 @@ func (s *TenantStore) tenantInfos(ctx context.Context, tenants []string) ([]Tena
 
 func (s *TenantStore) UpdateTenantMetadata(ctx context.Context, tenantID string, options TenantCreateOptions) (TenantInfo, error) {
 	ctx = withTenantMetadataOperation(ctx, "update")
-	return s.mutateTenantMetadata(ctx, tenantID, func(metadata *TenantMetadata) {
+	return s.mutateTenantMetadata(ctx, tenantID, false, func(metadata *TenantMetadata) {
 		metadata.Name = options.Name
 		metadata.Description = options.Description
 		metadata.Labels = cloneStringMap(options.Labels)
@@ -270,7 +270,7 @@ func (s *TenantStore) SetTenantStatus(ctx context.Context, tenantID string, stat
 			return TenantInfo{}, err
 		}
 	}
-	info, err := s.mutateTenantMetadata(ctx, tenantID, func(metadata *TenantMetadata) {
+	info, err := s.mutateTenantMetadata(ctx, tenantID, true, func(metadata *TenantMetadata) {
 		now := mutationTime(ctx)
 		metadata.Status = status
 		metadata.UpdatedAt = now
@@ -614,7 +614,7 @@ func (s *TenantStore) TenantStatus(ctx context.Context, tenantID string) (string
 	return s.tenantMetadataStatus(ctx, tenantID)
 }
 
-func (s *TenantStore) mutateTenantMetadata(ctx context.Context, tenantID string, mutate func(*TenantMetadata)) (TenantInfo, error) {
+func (s *TenantStore) mutateTenantMetadata(ctx context.Context, tenantID string, allowMissing bool, mutate func(*TenantMetadata)) (TenantInfo, error) {
 	if err := ValidateTenantID(tenantID); err != nil {
 		return TenantInfo{}, err
 	}
@@ -629,6 +629,13 @@ func (s *TenantStore) mutateTenantMetadata(ctx context.Context, tenantID string,
 	}
 	ctx = boundCtx
 	for attempt := 0; attempt < s.retryCount(); attempt++ {
+		// A cleared marker is historical. Running, complete and unknown purge
+		// phases remain fenced; metadata repair must never clear that fence.
+		if purged, err := s.tenantPurgeTombstoneExists(ctx, tenantID); err != nil {
+			return TenantInfo{}, err
+		} else if purged {
+			return TenantInfo{}, ErrTenantDeleted
+		}
 		metadata, configured, meta, err := s.getTenantMetadataWithMeta(ctx, tenantID)
 		if err != nil {
 			return TenantInfo{}, err
@@ -637,10 +644,14 @@ func (s *TenantStore) mutateTenantMetadata(ctx context.Context, tenantID string,
 			return TenantInfo{}, ErrTenantInitializing
 		}
 		if !configured {
-			if exists, err := s.tenantPrefixExists(ctx, tenantID); err != nil {
+			_, manifestMeta, err := s.getManifest(ctx, tenantID)
+			if err != nil {
 				return TenantInfo{}, err
-			} else if !exists {
+			} else if !manifestMeta.Exists {
 				return TenantInfo{}, ErrNotFound
+			}
+			if !allowMissing && s.recoverableMetadataFiles(ctx) == nil {
+				return TenantInfo{}, ErrTenantMetadataMissing
 			}
 			metadata = legacyTenantMetadata(tenantID)
 		}
@@ -679,6 +690,17 @@ func (s *TenantStore) getTenantMetadataWithMeta(ctx context.Context, tenantID st
 		}
 		endStorageSpan(span, err)
 	}()
+
+	if files := s.recoverableMetadataFiles(ctx); files != nil && files.Exclusive() {
+		metadata, configured, meta, err = s.getLocalTenantMetadata(ctx, tenantID)
+		if err == nil {
+			result = "missing"
+			if configured {
+				result = "present"
+			}
+		}
+		return metadata, configured, meta, err
+	}
 
 	data, meta, err := s.Objects.GetWithMeta(ctx, key)
 	if errors.Is(err, ErrNotFound) {
@@ -823,6 +845,14 @@ func (s *TenantStore) applyTenantCreateTemplates(ctx context.Context, tenantID s
 func (s *TenantStore) putTenantMetadata(ctx context.Context, tenantID string, metadata TenantMetadata) (err error) {
 	ctx, done := s.startTenantLifecyclePhase(ctx, tenantID, "metadata.write", map[string]any{"status": metadata.Status})
 	defer func() { done(err) }()
+	if s.recoverableMetadataFiles(ctx) != nil {
+		_, meta, err := s.Objects.GetWithMeta(ctx, s.tenantMetadataKey(tenantID))
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		_, err = s.putTenantMetadataWithMeta(ctx, tenantID, metadata, meta)
+		return err
+	}
 	metadata.TenantID = tenantID
 	data, err := marshalParquetTenantMetadata(ctx, metadata)
 	if err != nil {
@@ -845,7 +875,11 @@ func (s *TenantStore) putTenantMetadataWithMeta(ctx context.Context, tenantID st
 	if err != nil {
 		return ObjectMeta{}, err
 	}
-	next, err = s.putTenantBytesWithMetaResult(ctx, tenantID, s.tenantMetadataKey(tenantID), data, meta)
+	if s.recoverableMetadataFiles(ctx) != nil {
+		next, err = s.putRecoverableTenantMetadata(ctx, tenantID, data, meta)
+	} else {
+		next, err = s.putTenantBytesWithMetaResult(ctx, tenantID, s.tenantMetadataKey(tenantID), data, meta)
+	}
 	if err != nil {
 		return ObjectMeta{}, err
 	}

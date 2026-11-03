@@ -239,7 +239,7 @@ func (r *Router) assign(ctx context.Context, tenant, shard string) (Resolution, 
 
 func (r *Router) proxy(w http.ResponseWriter, request *http.Request, shard Shard, epoch uint64, tenant string) {
 	operation := "proxy_write"
-	if request.Method == http.MethodGet || request.Method == http.MethodHead {
+	if readRequest(request) {
 		operation = "proxy_read"
 	}
 	finish := r.metrics.Start(operation)
@@ -275,11 +275,25 @@ func (r *Router) proxy(w http.ResponseWriter, request *http.Request, shard Shard
 			p.Out.Header.Set("Authorization", "Bearer "+r.Client.Token)
 			p.Out.Header.Set("X-Raft-Cluster", shard.ClusterID)
 			p.Out.Header.Set(EpochHeader, fmt.Sprint(epoch))
+			if !readRequest(p.In) {
+				PreventMutationReplay(p.Out)
+			}
 			if !strings.HasPrefix(p.In.URL.Path, "/v1/tenants") {
 				p.Out.Header.Set("X-Tenant-ID", tenant)
 			}
 		},
 		ModifyResponse: func(response *http.Response) error {
+			if response.StatusCode == http.StatusConflict || response.StatusCode >= 500 {
+				r.forgetPlacement(tenant)
+			}
+			if response.StatusCode == http.StatusServiceUnavailable {
+				r.Client.ForgetLeader(shard)
+			}
+			if response.StatusCode == http.StatusConflict && tenant != "" {
+				if err := r.migrationResponse(request.Context(), response, tenant); err != nil {
+					return err
+				}
+			}
 			switch {
 			case response.StatusCode < 300:
 				r.metrics.Event("proxy_response_2xx")
@@ -296,12 +310,6 @@ func (r *Router) proxy(w http.ResponseWriter, request *http.Request, shard Shard
 			if response.StatusCode == http.StatusTooManyRequests {
 				r.metrics.Event("proxy_backpressure")
 			}
-			if response.StatusCode == http.StatusConflict || response.StatusCode >= 500 {
-				r.forgetPlacement(tenant)
-			}
-			if response.StatusCode == http.StatusServiceUnavailable {
-				r.Client.ForgetLeader(shard)
-			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, failure error) {
@@ -309,7 +317,7 @@ func (r *Router) proxy(w http.ResponseWriter, request *http.Request, shard Shard
 			r.metrics.Event("proxy_transport_failure")
 			r.Client.ForgetLeader(shard)
 			r.forgetPlacement(tenant)
-			if request.Method != http.MethodGet && request.Method != http.MethodHead && request.Method != http.MethodOptions {
+			if !readRequest(request) {
 				message := "the write response was lost; check its status or reuse the same idempotency key"
 				r.writeJSON(w, http.StatusBadGateway, map[string]any{"code": "write_outcome_unknown", "error": message, "message": message, "retryable": false})
 			} else {
@@ -318,6 +326,41 @@ func (r *Router) proxy(w http.ResponseWriter, request *http.Request, shard Shard
 		},
 	}
 	proxy.ServeHTTP(w, request)
+}
+
+func (r *Router) migrationResponse(ctx context.Context, response *http.Response, tenant string) error {
+	// Another router can start a move while this router still has a cached
+	// active placement. Refresh only explicit fencing rejections; never replay
+	// the data request or turn an ordinary business conflict into a retry.
+	body, err := io.ReadAll(io.LimitReader(response.Body, 4097))
+	if err != nil {
+		return err
+	}
+	response.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(body), response.Body), response.Body}
+	var rejection struct {
+		Code      string `json:"code"`
+		Retryable bool   `json:"retryable"`
+	}
+	if len(body) > 4096 || json.Unmarshal(body, &rejection) != nil || rejection.Code != "shard_epoch_changed" || !rejection.Retryable {
+		return nil
+	}
+	var resolution Resolution
+	if r.catalogRead(ctx, "/cluster/placement/"+url.PathEscape(tenant), &resolution) != nil || resolution.Placement.State == "active" {
+		return nil
+	}
+	response.Body.Close()
+	body = []byte(`{"code":"shard_unavailable","error":"tenant assignment or migration is in progress","message":"tenant assignment or migration is in progress","retryable":true}` + "\n")
+	response.StatusCode = http.StatusServiceUnavailable
+	response.Status = "503 Service Unavailable"
+	response.Header.Set("Content-Type", "application/json")
+	response.Header.Set("Content-Length", fmt.Sprint(len(body)))
+	response.Header.Set("Retry-After", "1")
+	response.ContentLength = int64(len(body))
+	response.Body = io.NopCloser(bytes.NewReader(body))
+	return nil
 }
 
 func (r *Router) admin(w http.ResponseWriter, request *http.Request) {
@@ -509,9 +552,24 @@ func publicDataRoute(r *http.Request) bool {
 	}
 	if r.Method == http.MethodPost {
 		switch r.URL.Path {
-		case "/v1/commits", "/v1/ingest/batches", "/v1/imports", "/v1/query", "/v1/query/stream", "/v1/query/graphql", "/v1/query/gql", "/v1/query/gql/stream":
+		case "/v1/commits", "/v1/ingest/batches", "/v1/imports":
 			return true
 		}
+		return readRequest(r)
+	}
+	return false
+}
+
+func readRequest(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	case http.MethodPost:
+		switch r.URL.Path {
+		case "/v1/query", "/v1/query/stream", "/v1/query/graphql", "/v1/query/gql", "/v1/query/gql/stream":
+			return true
+		}
+		// Executing a saved template reads; POST /v1/query/templates saves one.
 		return strings.HasPrefix(r.URL.Path, "/v1/query/templates/")
 	}
 	return false

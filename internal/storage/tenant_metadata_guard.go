@@ -100,9 +100,16 @@ func (s *TenantStore) ensureTenantManagementMetadata(ctx context.Context, tenant
 		if admission, _ := ctx.Value(tenantMetadataAdmissionKey{}).(bool); admission || !s.writerFenceBound(ctx, tenant) {
 			return nil
 		}
-		now := mutationTime(ctx)
-		metadata = TenantMetadata{TenantID: tenant, Status: TenantStatusActive, CreatedAt: now, UpdatedAt: now}
-		_, err = s.putTenantMetadataWithMeta(withTenantMetadataOperation(ctx, "auto_initialize"), tenant, metadata, meta)
+		writeCtx := withTenantMetadataOperation(ctx, "auto_initialize")
+		if files := s.recoverableMetadataFiles(ctx); files != nil && files.Exclusive() {
+			// A failed first publication may have only a pending/backup record.
+			// Preserve its lifecycle state instead of overwriting it as active.
+			err = s.ensureInitialTenantMetadata(writeCtx, tenant)
+		} else {
+			now := mutationTime(ctx)
+			metadata = TenantMetadata{TenantID: tenant, Status: TenantStatusActive, CreatedAt: now, UpdatedAt: now}
+			_, err = s.putTenantMetadataWithMeta(writeCtx, tenant, metadata, meta)
+		}
 		if errors.Is(err, ErrConflict) {
 			s.deleteCachedTenantMetadata(tenant)
 			s.clearWriterObjectKey(s.tenantMetadataKey(tenant))

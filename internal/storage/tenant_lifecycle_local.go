@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 )
 
@@ -22,16 +22,15 @@ func (s *TenantStore) publishLocalTenantLifecycle(ctx context.Context, tenantID 
 	defer releaseOperation()
 	var dir string
 	defer func() {
-		if dir == "" {
-			return
-		}
-		if _, err := os.Lstat(filepath.Join(dir, "journal.json")); os.IsNotExist(err) {
-			_, done := s.startTenantLifecyclePhase(ctx, tenantID, "create.cleanup", map[string]any{"staging_directory": filepath.Base(dir)})
-			// Cleanup failures do not roll back an already published tenant. The
-			// unjournaled directory remains recoverable on the next startup.
-			done(removeRestoreDirectory(dir))
-		} else {
-			s.logTenantMetadata(ctx, "tenant_create_cleanup_deferred", tenantID, map[string]any{"staging_directory": filepath.Base(dir), "journal_present": err == nil}, err)
+		if dir != "" {
+			// Preserve request correlation while cleanup outlives the request.
+			cleanupCtx := context.WithoutCancel(ctx)
+			files.scheduleRestoreCleanupWith(dir, func(dir string) error {
+				_, done := s.startTenantLifecyclePhase(cleanupCtx, tenantID, "create.cleanup", map[string]any{"staging_directory": filepath.Base(dir)})
+				err := removeRestoreDirectory(dir)
+				done(err)
+				return err
+			})
 		}
 	}()
 	pauseCtx, pauseDone := s.startTenantLifecyclePhase(ctx, tenantID, "create.pause_ingest", map[string]any{})
@@ -77,11 +76,11 @@ func (s *TenantStore) publishLocalTenantLifecycle(ctx context.Context, tenantID 
 	}
 	// Check the live directory before building an empty stage; the stage does
 	// not yet contain the existing graph objects needed to detect a lost head.
-	manifest, manifestMeta, err := s.getManifest(ctx, tenantID)
+	liveManifest, liveManifestMeta, err := s.getManifest(ctx, tenantID)
 	if err != nil {
 		return TenantInfo{}, err
 	}
-	s.logTenantCreateState(ctx, tenantID, metadata, configured, manifest, manifestMeta)
+	s.logTenantCreateState(ctx, tenantID, metadata, configured, liveManifest, liveManifestMeta)
 	if err := s.prepareTenantCreateLease(ctx, tenantID); err != nil {
 		return TenantInfo{}, err
 	}
@@ -98,6 +97,22 @@ func (s *TenantStore) publishLocalTenantLifecycle(ctx context.Context, tenantID 
 	// semantics. All untouched files are linked at publication, so task progress
 	// and idempotency finalization written during the build are not rolled back.
 	for _, key := range []string{s.writerLeaseKey(tenantID), s.manifestKey(tenantID), s.tenantMetadataKey(tenantID)} {
+		if key == s.tenantMetadataKey(tenantID) {
+			metadata, configured, _, err := s.getTenantMetadataWithMeta(ctx, tenantID)
+			if err != nil {
+				return TenantInfo{}, err
+			}
+			if configured {
+				data, err := marshalParquetTenantMetadata(ctx, metadata)
+				if err != nil {
+					return TenantInfo{}, err
+				}
+				if err := stageFiles.Put(ctx, key, data); err != nil {
+					return TenantInfo{}, err
+				}
+			}
+			continue
+		}
 		data, err := files.Get(ctx, key)
 		if errors.Is(err, ErrNotFound) {
 			continue
@@ -118,7 +133,18 @@ func (s *TenantStore) publishLocalTenantLifecycle(ctx context.Context, tenantID 
 	if err := s.addTenantToRegistry(ctx, tenantID); err != nil {
 		return TenantInfo{}, err
 	}
+	if !requireEmpty && liveManifestMeta.Exists {
+		published, err := s.publishStagedTenantMetadata(ctx, tenantID, stage, liveManifest)
+		if err != nil || published {
+			return info, err
+		}
+	}
 	targetKey := strings.TrimSuffix(s.tenantObjectPrefix(tenantID), "/")
+	unlockMetadata, err := s.lockLocalTenantMetadata(ctx, tenantID)
+	if err != nil {
+		return TenantInfo{}, err
+	}
+	defer unlockMetadata()
 	ioCtx, ioDone := s.startTenantLifecyclePhase(ctx, tenantID, "create.lock_directory", map[string]any{})
 	unlockIO, err := files.beginDirectoryChange(ioCtx, targetKey)
 	ioDone(err)
@@ -147,6 +173,11 @@ func (s *TenantStore) publishLocalTenantLifecycle(ctx context.Context, tenantID 
 	if err != nil {
 		return TenantInfo{}, err
 	}
+	// The completed stage supersedes any intent from an interrupted lifecycle
+	// write in the old tree. Keep that intent only in the rollback directory.
+	if err := stage.Objects.Delete(ctx, stage.tenantMetadataPendingKey(tenantID)); err != nil {
+		return TenantInfo{}, err
+	}
 	publishCtx, publishDone := s.startTenantLifecyclePhase(ctx, tenantID, "create.publish", map[string]any{})
 	err = files.publishTenantDirectory(publishCtx, dir, targetKey)
 	publishDone(err)
@@ -154,4 +185,43 @@ func (s *TenantStore) publishLocalTenantLifecycle(ctx context.Context, tenantID 
 		return TenantInfo{}, err
 	}
 	return info, nil
+}
+
+// An implicit tenant already has a published graph. Registering its management
+// metadata needs one atomic file replacement, not a copy of every graph file.
+// Templates and graph changes still use the journaled directory transaction.
+func (s *TenantStore) publishStagedTenantMetadata(ctx context.Context, tenantID string, stage *TenantStore, live Manifest) (bool, error) {
+	staged, _, err := stage.getManifest(ctx, tenantID)
+	if err != nil {
+		return false, err
+	}
+	if !reflect.DeepEqual(staged, live) {
+		return false, nil
+	}
+	objects, err := stage.Objects.List(ctx, stage.tenantObjectPrefix(tenantID))
+	if err != nil {
+		return false, err
+	}
+	for _, object := range objects {
+		if object.Key != s.manifestKey(tenantID) && object.Key != s.writerLeaseKey(tenantID) && object.Key != s.tenantMetadataKey(tenantID) && object.Key != s.tenantMetadataBackupKey(tenantID) {
+			return false, nil
+		}
+	}
+	metadata, configured, _, err := stage.getTenantMetadataWithMeta(ctx, tenantID)
+	if err != nil {
+		return false, err
+	}
+	if !configured {
+		return false, nil
+	}
+	_, _, meta, err := s.getTenantMetadataWithMeta(ctx, tenantID)
+	if err != nil {
+		return false, err
+	}
+	ctx, err = s.bindCurrentWriterFence(ctx, tenantID)
+	if err != nil {
+		return false, err
+	}
+	_, err = s.putTenantMetadataWithMeta(ctx, tenantID, metadata, meta)
+	return err == nil, err
 }
