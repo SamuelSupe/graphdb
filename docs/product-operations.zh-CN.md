@@ -37,6 +37,8 @@
 
 对于 `ENOSPC` 后持续出现 `prepared ingest result changed` 的单机，先停止新写入，保留 WAL、PREPARED 与 manifest，并在其他磁盘保存完整离线备份。修复版可重放 2.4.2 已持久化的字段别名冲突结果，不要求重写 WAL；提交身份、版本、图摘要和其他结果校验继续生效。恢复资源后启动，确认 WAL pending 清零、readiness 恢复和重复批次返回原结果，再恢复流量。其他无法证明一致性的 PREPARED 错误仍停止写入，不能删除日志或跳过校验强行恢复。inode 为零时 GC 自身也可能无法创建必要文件，应先恢复余量；如果启动清理释放不足，应迁移到有足够 inode 的磁盘。
 
+启动目录扫描会向 stderr 输出 JSON 日志：`startup_cleanup_started`、每 5 秒一次的 `startup_cleanup_progress`、`startup_cleanup_completed` 或 `startup_cleanup_failed`。日志在 HTTP/tracing 初始化前生效，包含 `data_dir`、`current_dir`、`operation`、`duration_ms`、`scanned_entries`、`scanned_directories`、`deleted_files` 和 `deleted_directories`；失败另带 `error`。`scanned_entries` 包含读取到但被保护规则跳过的目录项，`scanned_directories` 包含已打开的根目录，删除计数仅在删除成功后增加。进度由独立定时器输出，磁盘操作阻塞时仍会报告当前操作和未变化的计数，不逐文件刷日志。若进程被强制终止，可能只有开始和进度而没有结束日志；`startup_cleanup_completed` 也只代表该扫描阶段结束，后续恢复或 HTTP 启动仍可能失败。
+
 ## 快照和维护
 
 2.4.3：已有 manifest、缺少管理元数据且未附带配置/来源策略模板的创建请求，只原子发布管理元数据，保持图目录、历史文件和幂等记录原位，不遍历或硬链接整棵图目录。包含模板、克隆或图替换的流程继续使用带恢复日志的目录发布。已完成发布或放弃构建的暂存目录交给单个后台清理工作协程，创建/恢复请求和租户锁不再等待递归删除；队列满时保留垃圾供下次启动回收，未完成的恢复日志始终保留。关闭文件存储会等待清理工作退出后再释放目录锁。

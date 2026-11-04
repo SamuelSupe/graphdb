@@ -9,6 +9,7 @@ import (
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/backupstore"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/config"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/observability"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
 
@@ -29,7 +30,9 @@ func NewStorageRuntime(ctx context.Context, cfg config.Config) (*StorageRuntime,
 	if err := cfg.ValidateCoordination(); err != nil {
 		return nil, err
 	}
-	files, err := storage.OpenFileStore(cfg.DataDir)
+	// Startup scans run before serve initializes its logger/tracer. Stderr also
+	// keeps JSON command results on stdout usable by offline callers.
+	files, err := storage.OpenFileStoreWithStartupLogger(cfg.DataDir, observability.NewLogger(os.Stderr))
 	var objects storage.ObjectStore = files
 	if err != nil {
 		return nil, err

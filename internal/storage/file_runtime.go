@@ -19,14 +19,20 @@ var ErrFileStoreClosed = errors.New("file store is closed")
 // OpenFileStore owns the entire directory until Close. All processes, including
 // offline tools, must acquire this lock before accessing a live database.
 func OpenFileStore(root string) (*FileStore, error) {
-	return openFileStore(root, false)
+	return openFileStore(root, false, nil)
+}
+
+// OpenFileStoreWithStartupLogger reports startup scanning before service-level
+// observability exists. The logger must support concurrent calls.
+func OpenFileStoreWithStartupLogger(root string, logger StartupCleanupLogger) (*FileStore, error) {
+	return openFileStore(root, false, logger)
 }
 
 // OpenFileStoreForRecovery holds the normal directory lock while allowing the
 // runtime-restore tool to finish an interrupted, journaled installation.
-func OpenFileStoreForRecovery(root string) (*FileStore, error) { return openFileStore(root, true) }
+func OpenFileStoreForRecovery(root string) (*FileStore, error) { return openFileStore(root, true, nil) }
 
-func openFileStore(root string, recovery bool) (*FileStore, error) {
+func openFileStore(root string, recovery bool, logger StartupCleanupLogger) (*FileStore, error) {
 	root, err := filepath.Abs(root)
 	if err != nil {
 		return nil, err
@@ -63,7 +69,7 @@ func openFileStore(root string, recovery bool) (*FileStore, error) {
 			return nil, fmt.Errorf("runtime restore is incomplete; rerun runtime-restore with the original archive")
 		}
 	}
-	if err := cleanAbandonedObjectFiles(root); err != nil {
+	if err := cleanAbandonedObjectFiles(root, logger); err != nil {
 		_ = s.Close()
 		return nil, fmt.Errorf("clean abandoned object files: %w", err)
 	}

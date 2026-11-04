@@ -5,6 +5,11 @@ versioning; release tags and binaries expose the exact build commit and date.
 
 ## [Unreleased]
 
+- Log startup directory cleanup before HTTP/tracing initialization, including
+  start, five-second progress heartbeats, completion and failure. Report the
+  current directory/operation, scanned entries, reclaimed files/directories and
+  elapsed time even while filesystem IO is stalled.
+
 - Create complete management metadata before the first automatic tenant write;
   reject writes to published graphs until valid management metadata is available.
   Preserve blocked initialization state when recovering pending/backup records,

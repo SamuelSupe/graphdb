@@ -154,22 +154,29 @@ func (s *FileStore) emptyObjectParent(ctx context.Context, filename string) (boo
 // The process owns the data-directory lock and no writers have started yet.
 // Walk in bounded batches, do not follow symlinks, and preserve all recovery
 // namespaces. This also reclaims directories left by older binaries.
-func cleanAbandonedObjectFiles(root string) error {
+func cleanAbandonedObjectFiles(root string, logger StartupCleanupLogger) (err error) {
+	progress := startStartupCleanupProgress(root, logger)
+	defer func() { progress.finish(err) }()
 	var walk func(string, string) error
 	walk = func(dir, prefix string) (result error) {
+		progress.setOperation(dir, "open_dir")
 		file, err := os.Open(dir)
 		if err != nil {
 			return err
 		}
+		progress.count(0, 1, 0, 0)
 		defer file.Close()
 		changed := false
 		defer func() {
 			if changed {
+				progress.setOperation(dir, "sync_dir")
 				result = errors.Join(result, syncDir(dir))
 			}
 		}()
 		for {
+			progress.setOperation(dir, "read_dir")
 			entries, err := file.ReadDir(256)
+			progress.count(int64(len(entries)), 0, 0, 0)
 			if err != nil && !errors.Is(err, io.EOF) {
 				return err
 			}
@@ -183,16 +190,20 @@ func cleanAbandonedObjectFiles(root string) error {
 					if err := walk(path, key+"/"); err != nil {
 						return err
 					}
+					progress.setOperation(path, "remove_dir")
 					if err := syscall.Rmdir(path); err == nil {
 						changed = true
+						progress.count(0, 0, 0, 1)
 					} else if !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EEXIST) {
 						return err
 					}
 				} else if entry.Type().IsRegular() && isFileStoreTemp(path) {
+					progress.setOperation(dir, "remove_temp_file")
 					if err := os.Remove(path); err != nil {
 						return err
 					}
 					changed = true
+					progress.count(0, 0, 1, 0)
 				}
 			}
 			if errors.Is(err, io.EOF) {
