@@ -20,7 +20,15 @@
 
 估算不是并发空间预留，也不能替代 OS 配额和容量监控。已提交日志在副本上不能因本地空闲空间不同而产生不同业务结果；副本实际发生 I/O 错误时停止应用，需要修复该副本。不要删除 Raft 日志、WAL 或当前图文件来腾空间。优先清理已确认不再使用的外部归档，按正常 API 执行 GC，或扩展磁盘。
 
-此修复在单机本地文件删除及 GC 的持久化屏障完成后回收空父目录，并通过目录 IO 锁避开并发创建、原子写入和目录替换。进入独占 IO 屏障前只读取父目录的一个条目，已有文件时跳过清理，避免普通控制文件删除等待其他租户的读写；真正删除目录时仍在屏障内重新确认。启动取得数据目录独占锁后，分批扫描并清理旧版残留的空目录和未完成原子写入的 `.tmp-*` 文件，保留正式 `.parquet` 对象、根锁、恢复和快照内部命名空间，不跟随符号链接。大量历史文件会延长启动扫描时间。历史批次与幂等记录继续保留原有重试语义，仍需纳入 inode 容量规划；本次不自动删除或迁移这些记录。
+此修复在单机本地文件删除及 GC 的持久化屏障完成后回收空父目录，并通过目录 IO 锁避开并发创建、原子写入和目录替换。进入独占 IO 屏障前只读取父目录的一个条目，已有文件时跳过清理，避免普通控制文件删除等待其他租户的读写；真正删除目录时仍在屏障内重新确认。当前普通启动不再全盘扫描历史对象目录；它仍取得数据目录独占锁、检查未完成的完整运行状态恢复，处理租户目录恢复与复制应用日志，并在配置 WAL 时完成原有 WAL 校验与恢复流程。历史批次与幂等记录继续保留原有重试语义，仍需纳入 inode 容量规划；本次不自动删除或迁移这些记录。
+
+旧版本遗留的空目录和未完成原子写入的 `.tmp-*` 文件，改为在停止占用该数据目录的服务后显式执行离线维护。使用与服务相同的 `GRAPHDB_DATA_DIR`，例如：
+
+```sh
+GRAPHDB_DATA_DIR=/data/graphdb3 graphdb cleanup-storage
+```
+
+命令仅支持单机数据目录，取得正常独占锁并完成必要日志恢复后才扫描；服务仍占用目录、目录属于 Raft 或恢复状态不完整/损坏时拒绝清理。保留正式 `.parquet` 对象、根锁和扫描器保护的内部命名空间，不跟随符号链接；它不按版本号删除索引数据，也不代替正常 GC。Ctrl-C/SIGTERM 会在扫描操作之间检查取消并释放目录锁，正在执行的文件系统调用与必要恢复仍需完成。大量历史文件仍会使这项显式维护耗时，但不会再作为服务启动的必经步骤。日常文件删除/GC 后的空父目录回收继续生效；已经没有文件可删的历史空目录由该离线命令处理。
 
 此修复默认启用单机管理元数据在线自愈，不需要配置租户名单或重启。正常访问发现 `metadata.parquet` 缺失或校验失败时，优先采用有效的未完成写入记录，其次采用有效主文件，再采用 `control/tenant-metadata-backup.parquet` 恢复副本；有可信副本时保留原状态及名称、标签等字段。没有有效副本时，只有有效且属于该租户的 manifest 存在、purge 标记缺失或已 `cleared`，才按 legacy 兼容语义重建为 active。此默认值不能证明历史状态；原始字段和创建时间不可推导，新记录以恢复时间为创建时间。`running`、`complete`、未知或损坏的 purge 标记阻止恢复。manifest 缺失或损坏时不会凭空创建新图。
 
@@ -35,9 +43,9 @@
 恢复读取会将磁盘上实际存在性和摘要与条件写缓存核对，仅清除不一致项；磁盘损坏或外部删除未经过存储接口通知时，也不会因旧摘要反复产生写入冲突。正常摘要缓存继续保留，修复写入仍执行条件校验。
 
 
-对于 `ENOSPC` 后持续出现 `prepared ingest result changed` 的单机，先停止新写入，保留 WAL、PREPARED 与 manifest，并在其他磁盘保存完整离线备份。修复版可重放 2.4.2 已持久化的字段别名冲突结果，不要求重写 WAL；提交身份、版本、图摘要和其他结果校验继续生效。恢复资源后启动，确认 WAL pending 清零、readiness 恢复和重复批次返回原结果，再恢复流量。其他无法证明一致性的 PREPARED 错误仍停止写入，不能删除日志或跳过校验强行恢复。inode 为零时 GC 自身也可能无法创建必要文件，应先恢复余量；如果启动清理释放不足，应迁移到有足够 inode 的磁盘。
+对于 `ENOSPC` 后持续出现 `prepared ingest result changed` 的单机，先停止新写入，保留 WAL、PREPARED 与 manifest，并在其他磁盘保存完整离线备份。修复版可重放 2.4.2 已持久化的字段别名冲突结果，不要求重写 WAL；提交身份、版本、图摘要和其他结果校验继续生效。恢复资源后启动，确认 WAL pending 清零、readiness 恢复和重复批次返回原结果，再恢复流量。其他无法证明一致性的 PREPARED 错误仍停止写入，不能删除日志或跳过校验强行恢复。inode 为零时 GC 自身也可能无法创建必要文件，应先恢复余量；如果离线清理无法执行或释放不足，应迁移到有足够 inode 的磁盘。
 
-启动目录扫描会向 stderr 输出 JSON 日志：`startup_cleanup_started`、每 5 秒一次的 `startup_cleanup_progress`、`startup_cleanup_completed` 或 `startup_cleanup_failed`。日志在 HTTP/tracing 初始化前生效，包含 `data_dir`、`current_dir`、`operation`、`duration_ms`、`scanned_entries`、`scanned_directories`、`deleted_files` 和 `deleted_directories`；失败另带 `error`。`scanned_entries` 包含读取到但被保护规则跳过的目录项，`scanned_directories` 包含已打开的根目录，删除计数仅在删除成功后增加。进度由独立定时器输出，磁盘操作阻塞时仍会报告当前操作和未变化的计数，不逐文件刷日志。若进程被强制终止，可能只有开始和进度而没有结束日志；`startup_cleanup_completed` 也只代表该扫描阶段结束，后续恢复或 HTTP 启动仍可能失败。
+普通启动向 stderr 输出一条 `startup_cleanup_skipped` JSON 日志，`reason=offline_maintenance`，表示仅将历史全盘扫描留给离线维护，不表示跳过恢复校验或服务已经就绪。`cleanup-storage` 为兼容已有检索继续使用 `startup_cleanup_started`、每 5 秒一次的 `startup_cleanup_progress`、`startup_cleanup_completed` 或 `startup_cleanup_failed`，均输出到 stderr。日志包含 `data_dir`、`current_dir`、`operation`、`duration_ms`、`scanned_entries`、`scanned_directories`、`deleted_files` 和 `deleted_directories`；失败另带 `error`。`scanned_entries` 包含读取到但被保护规则跳过的目录项，`scanned_directories` 包含已打开的根目录，删除计数仅在删除成功后增加。进度由独立定时器输出，磁盘操作阻塞时仍会报告当前操作和未变化的计数，不逐文件刷日志。若进程被强制终止，可能只有开始和进度而没有结束日志；completed 只代表这次目录扫描完成，不代表业务服务已启动或完成全部图数据审计。
 
 ## 快照和维护
 

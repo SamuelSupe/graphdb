@@ -18,12 +18,14 @@ var ErrFileStoreClosed = errors.New("file store is closed")
 
 // OpenFileStore owns the entire directory until Close. All processes, including
 // offline tools, must acquire this lock before accessing a live database.
+// Opening performs journal recovery, but never scans the ordinary object tree
+// for historical garbage. Use CleanupFileStore during offline maintenance.
 func OpenFileStore(root string) (*FileStore, error) {
 	return openFileStore(root, false, nil)
 }
 
-// OpenFileStoreWithStartupLogger reports startup scanning before service-level
-// observability exists. The logger must support concurrent calls.
+// OpenFileStoreWithStartupLogger reports that full-tree cleanup is deferred to
+// offline maintenance. Required journal recovery still completes before return.
 func OpenFileStoreWithStartupLogger(root string, logger StartupCleanupLogger) (*FileStore, error) {
 	return openFileStore(root, false, logger)
 }
@@ -69,9 +71,10 @@ func openFileStore(root string, recovery bool, logger StartupCleanupLogger) (*Fi
 			return nil, fmt.Errorf("runtime restore is incomplete; rerun runtime-restore with the original archive")
 		}
 	}
-	if err := cleanAbandonedObjectFiles(root, logger); err != nil {
-		_ = s.Close()
-		return nil, fmt.Errorf("clean abandoned object files: %w", err)
+	if logger != nil {
+		logger.Info("startup_cleanup_skipped", map[string]any{
+			"data_dir": root, "reason": "offline_maintenance", "command": "graphdb cleanup-storage",
+		})
 	}
 	if err := s.recoverRestoreDirectories(); err != nil {
 		_ = s.Close()

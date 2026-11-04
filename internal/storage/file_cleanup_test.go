@@ -82,7 +82,7 @@ func TestFileStoreReclaimsEmptyParentsWithConcurrentWrites(t *testing.T) {
 	}
 }
 
-func TestFileStoreStartupReclaimsLegacyGarbage(t *testing.T) {
+func TestFileStoreOfflineCleanupReclaimsLegacyGarbage(t *testing.T) {
 	root := t.TempDir()
 	outside := t.TempDir()
 	for _, dir := range []string{"objects/old/empty", "objects/current", ".graphdb-raft/empty", ".maintenance-kept/empty"} {
@@ -111,6 +111,9 @@ func TestFileStoreStartupReclaimsLegacyGarbage(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer files.Close()
+	if err := cleanAbandonedObjectFiles(context.Background(), root, nil); err != nil {
+		t.Fatal(err)
+	}
 	for _, key := range []string{"objects/old", ".tmp-probe-456"} {
 		if _, err := os.Lstat(filepath.Join(root, key)); !os.IsNotExist(err) {
 			t.Fatalf("garbage retained %s: %v", key, err)

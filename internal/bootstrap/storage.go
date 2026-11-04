@@ -30,8 +30,8 @@ func NewStorageRuntime(ctx context.Context, cfg config.Config) (*StorageRuntime,
 	if err := cfg.ValidateCoordination(); err != nil {
 		return nil, err
 	}
-	// Startup scans run before serve initializes its logger/tracer. Stderr also
-	// keeps JSON command results on stdout usable by offline callers.
+	// Required recovery runs before serve initializes its logger/tracer. Report
+	// deferred full-tree cleanup on stderr, keeping CLI JSON stdout usable.
 	files, err := storage.OpenFileStoreWithStartupLogger(cfg.DataDir, observability.NewLogger(os.Stderr))
 	var objects storage.ObjectStore = files
 	if err != nil {

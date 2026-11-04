@@ -39,6 +39,8 @@
 也不能在运行中从外部修改数据文件。目录锁覆盖服务和离线 CLI；在线管理使用 HTTP API。
 第二个进程立即失败，进程异常退出后操作系统自动释放锁。
 
+普通启动不再全盘扫描历史临时文件和空目录，但仍执行目录锁、未完成恢复检查、租户恢复、复制日志恢复和已配置的 WAL 校验。服务通过 `startup_cleanup_skipped`（`reason=offline_maintenance`）记录这一行为。历史残留改为在停止单机服务后，使用相同的 `GRAPHDB_DATA_DIR` 执行 `graphdb cleanup-storage`；命令持有正常独占锁，拒绝 Raft 目录，保留正式 Parquet 对象，继续通过 stderr 输出 `startup_cleanup_*` 进度日志，并在扫描操作之间响应取消。正常删除/GC 后的空父目录回收继续生效。
+
 [2.3.0 已包含的完整恢复保护](product-p0-p1-review5-2026-10-03.zh-CN.md)还锁定独立 WAL/Raft 目录，避免在 data 目录空闲时备份活动日志或在恢复续跑时替换它。完整运行状态命令及嵌套目录限制见[产品运维](product-operations.zh-CN.md#完整运行状态灾备)。锁文件保留原 inode，不能手工删除来解除占用。
 
 ## 持久化和读取

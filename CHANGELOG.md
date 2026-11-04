@@ -5,10 +5,13 @@ versioning; release tags and binaries expose the exact build commit and date.
 
 ## [Unreleased]
 
-- Log startup directory cleanup before HTTP/tracing initialization, including
-  start, five-second progress heartbeats, completion and failure. Report the
-  current directory/operation, scanned entries, reclaimed files/directories and
-  elapsed time even while filesystem IO is stalled.
+- Move historical full-tree cleanup out of ordinary service startup. Keep data
+  directory ownership, incomplete-restore checks, restore/replication recovery
+  and WAL validation. Add explicit standalone `graphdb cleanup-storage` offline
+  maintenance, with exclusive ownership and cooperative cancellation. Startup
+  reports `startup_cleanup_skipped`; explicit cleanup retains the existing
+  `startup_cleanup_*` start, five-second progress and outcome logs, including
+  directory/operation, scanned and deleted counts, and elapsed time.
 
 - Create complete management metadata before the first automatic tenant write;
   reject writes to published graphs until valid management metadata is available.

@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -151,14 +152,38 @@ func (s *FileStore) emptyObjectParent(ctx context.Context, filename string) (boo
 	return false, err
 }
 
+// CleanupFileStore is explicit offline maintenance for a standalone data root.
+// It acquires the normal ownership lock and completes required journal recovery
+// before scanning. No FileStore is exposed to concurrent readers or writers.
+func CleanupFileStore(ctx context.Context, root string, logger StartupCleanupLogger) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	files, err := OpenFileStore(root)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, files.Close()) }()
+	if err := files.CheckStandaloneDirectory(); err != nil {
+		return err
+	}
+	if err := cleanAbandonedObjectFiles(ctx, files.root, logger); err != nil {
+		return fmt.Errorf("clean abandoned object files: %w", err)
+	}
+	return nil
+}
+
 // The process owns the data-directory lock and no writers have started yet.
 // Walk in bounded batches, do not follow symlinks, and preserve all recovery
 // namespaces. This also reclaims directories left by older binaries.
-func cleanAbandonedObjectFiles(root string, logger StartupCleanupLogger) (err error) {
+func cleanAbandonedObjectFiles(ctx context.Context, root string, logger StartupCleanupLogger) (err error) {
 	progress := startStartupCleanupProgress(root, logger)
 	defer func() { progress.finish(err) }()
 	var walk func(string, string) error
 	walk = func(dir, prefix string) (result error) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		progress.setOperation(dir, "open_dir")
 		file, err := os.Open(dir)
 		if err != nil {
@@ -174,6 +199,9 @@ func cleanAbandonedObjectFiles(root string, logger StartupCleanupLogger) (err er
 			}
 		}()
 		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			progress.setOperation(dir, "read_dir")
 			entries, err := file.ReadDir(256)
 			progress.count(int64(len(entries)), 0, 0, 0)
@@ -181,6 +209,9 @@ func cleanAbandonedObjectFiles(root string, logger StartupCleanupLogger) (err er
 				return err
 			}
 			for _, entry := range entries {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				key := prefix + entry.Name()
 				if fileStoreInternalPath(key) {
 					continue

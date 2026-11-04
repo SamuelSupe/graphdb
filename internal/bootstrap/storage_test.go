@@ -3,6 +3,8 @@ package bootstrap
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -10,6 +12,27 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/config"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
+
+func TestStorageRuntimeLeavesHistoricalCleanupOffline(t *testing.T) {
+	root := t.TempDir()
+	temp := filepath.Join(root, "graphdb/tenants/tenant-a/indexes/parquet/versions/v1/.tmp-part-123")
+	if err := os.MkdirAll(filepath.Dir(temp), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(temp, []byte("abandoned"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := NewStorageRuntime(context.Background(), config.Config{DataDir: root, Prefix: "graphdb"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(temp); err != nil {
+		t.Fatalf("service bootstrap performed historical cleanup: %v", err)
+	}
+}
 
 func TestStandaloneReopensExistingData(t *testing.T) {
 	cfg := config.Config{DataDir: t.TempDir(), Prefix: "graphdb", InstanceID: "standalone"}

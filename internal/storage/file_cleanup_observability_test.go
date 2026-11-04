@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -54,11 +55,14 @@ func TestStartupCleanupLogsCountsAndPreservesData(t *testing.T) {
 		}
 	}
 	logger := &startupCleanupTestLogger{}
-	files, err := OpenFileStoreWithStartupLogger(root, logger)
+	files, err := OpenFileStore(root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer files.Close()
+	if err := cleanAbandonedObjectFiles(context.Background(), root, logger); err != nil {
+		t.Fatal(err)
+	}
 	records := logger.snapshot()
 	if len(records) < 2 || records[0].event != "startup_cleanup_started" || records[len(records)-1].event != "startup_cleanup_completed" {
 		t.Fatalf("cleanup lifecycle: %+v", records)
@@ -90,7 +94,7 @@ func TestStartupCleanupLogsCountsAndPreservesData(t *testing.T) {
 func TestStartupCleanupLogsFailure(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "missing")
 	logger := &startupCleanupTestLogger{}
-	err := cleanAbandonedObjectFiles(root, logger)
+	err := cleanAbandonedObjectFiles(context.Background(), root, logger)
 	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("changed cleanup failure: %v", err)
 	}
