@@ -71,6 +71,21 @@ func TestFileStoreReclaimsEmptyParentsWithConcurrentWrites(t *testing.T) {
 		})
 	}
 	workers.Wait()
+	// Busy writers can defer optional parent pruning. Subsequent GC passes
+	// drain the bounded retry set even when no new objects were deleted.
+	retryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for {
+		if err := files.pruneEmptyObjectParents(retryCtx, nil); err != nil {
+			t.Fatal(err)
+		}
+		files.runtime.mu.Lock()
+		pending := len(files.runtime.pendingPrunes)
+		files.runtime.mu.Unlock()
+		if pending == 0 {
+			break
+		}
+	}
 	if _, err := os.Stat(filepath.Join(root, "objects")); !os.IsNotExist(err) {
 		t.Fatalf("empty object tree retained: %v", err)
 	}

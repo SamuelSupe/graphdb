@@ -94,6 +94,8 @@ const directoryIOCapacity = math.MaxInt64
 type fileRuntime struct {
 	ioGate             *semaphore.Weighted
 	directoryChanges   map[string]chan struct{}
+	directoryScans     map[*fileDirectoryScan]struct{}
+	pendingPrunes      map[string]string
 	ingestAdmissions   map[string]*localViewGate
 	walGenerations     map[string]int64
 	publicationMu      sync.Mutex
@@ -336,6 +338,28 @@ func (s *FileStore) lockDirectoryIOWeight(ctx context.Context, weight int64) (fu
 		return nil, err
 	}
 	return func() { s.runtime.ioGate.Release(weight) }, nil
+}
+
+// Optional maintenance must not queue an exclusive waiter: semaphore fairness
+// would otherwise block subsequent foreground IO behind a slow shared reader.
+func (s *FileStore) tryLockDirectoryIO(ctx context.Context, weight int64) (func(), bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if s.runtime == nil {
+		return func() {}, true, nil
+	}
+	if !s.runtime.ioGate.TryAcquire(weight) {
+		return nil, false, nil
+	}
+	s.runtime.mu.Lock()
+	operationErr := s.runtime.restoreErr
+	s.runtime.mu.Unlock()
+	if err := errors.Join(ctx.Err(), operationErr); err != nil {
+		s.runtime.ioGate.Release(weight)
+		return nil, false, err
+	}
+	return func() { s.runtime.ioGate.Release(weight) }, true, nil
 }
 
 func (s *FileStore) beginLifecycleOperation(ctx context.Context) (func(), error) {

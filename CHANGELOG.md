@@ -5,6 +5,13 @@ versioning; release tags and binaries expose the exact build commit and date.
 
 ## [Unreleased]
 
+- Release local listing IO permits between directory-read batches and file
+  stats. Pin overlapping directory replacements separately to preserve restore
+  safety. Empty-parent pruning now tries exclusive IO without queuing ahead of
+  foreground reads/writes, bounds each pass, and retains up to 1024 parents for
+  retry by later deletes/GC. Overflow and restart leftovers remain eligible for
+  explicit offline cleanup; write-backpressure thresholds are unchanged.
+
 - Move historical full-tree cleanup out of ordinary service startup. Keep data
   directory ownership, incomplete-restore checks, restore/replication recovery
   and WAL validation. Add explicit standalone `graphdb cleanup-storage` offline

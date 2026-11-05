@@ -25,7 +25,7 @@ func (s *blockedGCListingStore) UnwrapObjectStore() ObjectStore { return s.Objec
 
 func (s *blockedGCListingStore) ListPage(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, string, error) {
 	if prefix == s.prefix {
-		// Model the FileStore permit held during a real slow enumeration,
+		// Model the FileStore permit held by one stalled filesystem call,
 		// in addition to the surrounding GC locks.
 		if files := exclusiveFileStore(s.ObjectStore); files != nil {
 			release, err := files.beginOperation(ctx, prefix)

@@ -11,11 +11,12 @@ import (
 	"time"
 )
 
-// Pruning runs after object operations and their publication barriers. Taking
-// all IO permits excludes the gap between another writer's mkdir and rename.
+// Pruning runs after object operations and their publication barriers. Trying
+// all IO permits excludes the gap between another writer's mkdir and rename
+// without queuing an exclusive waiter ahead of foreground IO.
 // Replication retains its directories until journal recovery/commit completes.
 func (s *FileStore) pruneEmptyObjectParents(ctx context.Context, keys []string) error {
-	if s.runtime == nil || len(keys) == 0 || IsReplicatedContext(ctx) {
+	if s.runtime == nil || IsReplicatedContext(ctx) {
 		return nil
 	}
 	release, err := s.beginLifecycleOperation(ctx)
@@ -23,6 +24,9 @@ func (s *FileStore) pruneEmptyObjectParents(ctx context.Context, keys []string) 
 		return err
 	}
 	defer release()
+	keys = s.takePendingParentPrunes(keys)
+	processed := 0
+	defer func() { s.deferParentPrunes(keys[processed:]) }()
 	var unlock func()
 	defer func() {
 		if unlock != nil {
@@ -34,8 +38,9 @@ func (s *FileStore) pruneEmptyObjectParents(ctx context.Context, keys []string) 
 		return err
 	}
 	seen := make(map[string]bool)
-	var started time.Time
-	for index, key := range keys {
+	started := time.Now()
+	for ; processed < len(keys); processed++ {
+		key := keys[processed]
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -43,12 +48,10 @@ func (s *FileStore) pruneEmptyObjectParents(ctx context.Context, keys []string) 
 		if err != nil {
 			return err
 		}
-		// Share the IO gate with foreground work even when a GC batch retires
-		// many directories. Never leave a pending directory barrier behind.
-		if unlock != nil && (index%64 == 0 || time.Since(started) >= 50*time.Millisecond) {
-			unlock()
-			unlock = nil
-			clear(seen)
+		// Retain a bounded retry set for later deletes/GC, including GC passes
+		// with no new deletions. Optional pruning never extends a busy batch.
+		if processed >= maxParentPruneKeys || time.Since(started) >= parentPruneBudget {
+			return nil
 		}
 		if seen[filepath.Dir(filename)] {
 			continue
@@ -63,17 +66,29 @@ func (s *FileStore) pruneEmptyObjectParents(ctx context.Context, keys []string) 
 			if !empty {
 				continue
 			}
-			unlock, err = s.lockDirectoryIOWeight(ctx, directoryIOCapacity)
+			if time.Since(started) >= parentPruneBudget {
+				return nil
+			}
+			var acquired bool
+			unlock, acquired, err = s.tryLockDirectoryIO(ctx, directoryIOCapacity)
 			if err != nil {
 				return err
+			}
+			if !acquired {
+				return nil
 			}
 			if err := s.syncPendingDirectories(); err != nil {
 				return err
 			}
-			started = time.Now()
 			clear(seen)
 		}
 		for dir := filepath.Dir(filename); dir != root; dir = filepath.Dir(dir) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if time.Since(started) >= parentPruneBudget {
+				return nil
+			}
 			if seen[dir] {
 				break
 			}
@@ -120,6 +135,49 @@ func (s *FileStore) pruneEmptyObjectParents(ctx context.Context, keys []string) 
 		}
 	}
 	return nil
+}
+
+const (
+	maxPendingParentPrunes = 1024
+	maxParentPruneKeys     = 64
+	parentPruneBudget      = 50 * time.Millisecond
+)
+
+func (s *FileStore) takePendingParentPrunes(keys []string) []string {
+	r := s.runtime
+	r.mu.Lock()
+	pending := r.pendingPrunes
+	r.pendingPrunes = nil
+	r.mu.Unlock()
+	if len(pending) == 0 {
+		return keys
+	}
+	result := make([]string, 0, len(pending)+len(keys))
+	for _, key := range pending {
+		result = append(result, key)
+	}
+	return append(result, keys...)
+}
+
+// Only empty-directory reclamation is deferred; object deletion and its
+// durability barrier have already completed. Bound memory and leave overflow
+// or restart leftovers to explicit offline cleanup, never a full-tree scan.
+func (s *FileStore) deferParentPrunes(keys []string) {
+	r := s.runtime
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, key := range keys {
+		parent := pathPrefixDir(key)
+		if parent == "" {
+			continue
+		}
+		if r.pendingPrunes == nil {
+			r.pendingPrunes = make(map[string]string)
+		}
+		if _, exists := r.pendingPrunes[parent]; exists || len(r.pendingPrunes) < maxPendingParentPrunes {
+			r.pendingPrunes[parent] = key
+		}
+	}
 }
 
 // This is only a hint: rmdir rechecks emptiness under the exclusive IO gate.

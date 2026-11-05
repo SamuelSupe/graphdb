@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -19,11 +20,16 @@ type fileListDirectories map[string][]os.DirEntry
 // Completed subtrees are skipped using the exclusive object-key cursor.
 func (s *FileStore) ListPage(ctx context.Context, prefix, after string, limit int) (result []ObjectInfo, next string, err error) {
 	defer func() { recordReplicationFailure(ctx, err) }()
-	release, err := s.beginOperation(ctx, prefix)
+	release, err := s.beginLifecycleOperation(ctx)
 	if err != nil {
 		return nil, "", err
 	}
 	defer release()
+	finishScan, err := s.beginDirectoryScan(ctx, prefix)
+	if err != nil {
+		return nil, "", err
+	}
+	defer finishScan()
 	root, err := s.path("")
 	if err != nil {
 		return nil, "", err
@@ -32,7 +38,13 @@ func (s *FileStore) ListPage(ctx context.Context, prefix, after string, limit in
 	if err != nil {
 		return nil, "", err
 	}
-	if err := s.walkSafeDir(walkRoot, false, nil); err != nil {
+	unlock, err := s.lockDirectoryIO(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	err = s.walkSafeDir(walkRoot, false, nil)
+	unlock()
+	if err != nil {
 		if errors.Is(err, ErrNotFound) || os.IsNotExist(err) {
 			return []ObjectInfo{}, "", nil
 		}
@@ -66,7 +78,7 @@ func (s *FileStore) ListPage(ctx context.Context, prefix, after string, limit in
 		}
 		entries, cached := directories[dir]
 		if !cached {
-			entries, err = os.ReadDir(dir)
+			entries, err = s.readListDirectory(ctx, dir)
 			if os.IsNotExist(err) {
 				return nil
 			}
@@ -121,7 +133,12 @@ func (s *FileStore) ListPage(ctx context.Context, prefix, after string, limit in
 			if key <= after || !strings.HasPrefix(key, prefix) {
 				continue
 			}
+			unlock, err := s.lockDirectoryIO(ctx)
+			if err != nil {
+				return err
+			}
 			info, err := entry.Info()
+			unlock()
 			if os.IsNotExist(err) {
 				continue
 			}
@@ -146,4 +163,36 @@ func (s *FileStore) ListPage(ctx context.Context, prefix, after string, limit in
 		return items[:limit], items[limit-1].Key, nil
 	}
 	return items, "", nil
+}
+
+// Read in bounded batches, releasing the IO permit between filesystem calls.
+// The scan's subtree pin prevents restore from replacing these directories;
+// concurrent GC may remove empty directories, which the caller tolerates.
+func (s *FileStore) readListDirectory(ctx context.Context, dir string) ([]os.DirEntry, error) {
+	unlock, err := s.lockDirectoryIO(ctx)
+	if err != nil {
+		return nil, err
+	}
+	file, err := os.Open(dir)
+	unlock()
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	var entries []os.DirEntry
+	for {
+		unlock, err := s.lockDirectoryIO(ctx)
+		if err != nil {
+			return nil, err
+		}
+		batch, readErr := file.ReadDir(256)
+		unlock()
+		entries = append(entries, batch...)
+		if errors.Is(readErr, io.EOF) {
+			return entries, nil
+		}
+		if readErr != nil {
+			return nil, readErr
+		}
+	}
 }
