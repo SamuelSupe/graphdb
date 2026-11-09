@@ -15,7 +15,9 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 	started := time.Now()
 	initialCursor := options.CheckpointCursor
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.gc", tenantTraceAttr(tenantID))
-	defer func() { endStorageSpan(span, err) }()
+	changes := &gcFileChanges{}
+	ctx = context.WithValue(ctx, gcFileChangesKey{}, changes)
+	defer func() { s.finishGCObservation(ctx, span, tenantID, options, &report, changes, started, err) }()
 	if s.localFileStore() == nil {
 		return s.runGCBatch(ctx, tenantID, options)
 	}
@@ -207,6 +209,7 @@ func mergeGCReport(total *GCReport, batch GCReport) {
 	cp.DeferredFiles += bp.DeferredFiles
 	cp.DeferredReadViews += bp.DeferredReadViews
 	cp.DeferredRootChanges += bp.DeferredRootChanges
+	mergeGCObjectCounts(&cp.ObjectsByKind, bp.ObjectsByKind)
 	cp.ReadViewBarrier = cp.ReadViewBarrier.Merge(bp.ReadViewBarrier)
 	cp.SkippedByCursor += bp.SkippedByCursor
 	cp.Deleted += bp.Deleted

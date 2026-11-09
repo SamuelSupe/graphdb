@@ -29,6 +29,7 @@ type FileStore struct {
 	root                   string
 	lockMu                 sync.Mutex
 	objectLocks            map[string]*fileObjectLock
+	inodes                 inodeMetrics
 }
 
 func (s *FileStore) Probe(ctx context.Context) error {
@@ -197,6 +198,7 @@ func (s *FileStore) PutConditional(ctx context.Context, key string, data []byte,
 		return ObjectMeta{}, err
 	}
 	journal := s.replicationJournal(ctx)
+	ctx = context.WithValue(ctx, filePublicationKey{}, filePublication{files: s, key: key, exists: exists})
 	if err := writeFileAtomicContext(ctx, path, data, journal); err != nil {
 		return ObjectMeta{}, err
 	}
@@ -297,6 +299,7 @@ func (s *FileStore) DeleteConditional(ctx context.Context, key string, condition
 		return nil
 	}
 	if err == nil {
+		s.recordFileChange(ctx, key, inodeDeleted)
 		if journal != nil {
 			journal.forgetFileSync(path)
 			journal.deferDirectorySync(filepath.Dir(path))
@@ -411,11 +414,22 @@ func writeReaderAtomicContext(ctx context.Context, path string, reader io.Reader
 	if err != nil {
 		return err
 	}
+	publication, observed := ctx.Value(filePublicationKey{}).(filePublication)
+	if observed {
+		publication.files.inodes.temp[0].Add(1)
+	}
 	temp := file.Name()
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.Remove(temp)
+			err := os.Remove(temp)
+			if observed {
+				if err == nil {
+					publication.files.inodes.temp[2].Add(1)
+				} else if !os.IsNotExist(err) {
+					publication.files.inodes.temp[3].Add(1)
+				}
+			}
 		}
 	}()
 	if _, err := io.Copy(file, reader); err != nil {
@@ -445,6 +459,14 @@ func writeReaderAtomicContext(ctx context.Context, path string, reader io.Reader
 		return err
 	}
 	cleanup = false
+	if observed {
+		operation := inodeCreated
+		if publication.exists {
+			operation = inodeReplaced
+		}
+		publication.files.inodes.temp[1].Add(1)
+		publication.files.recordFileChange(ctx, publication.key, operation)
+	}
 	if journal != nil {
 		journal.deferFileSync(path)
 		journal.deferDirectorySync(dir)

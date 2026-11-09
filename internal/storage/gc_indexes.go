@@ -26,6 +26,7 @@ func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID st
 	}
 	catalog, err := s.GetIndexCatalog(ctx, tenantID)
 	if errors.Is(err, ErrNotFound) {
+		report.IndexCleanupSkippedReason = "catalog_missing"
 		return checkpoint.pauseAfterPage(next)
 	}
 	if err != nil {
@@ -53,10 +54,16 @@ func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID st
 			return err
 		}
 		if _, referenced := keep[object.Key]; referenced {
+			checkpoint.recordObject(object.Key, "kept_referenced")
 			continue
 		}
 		version, ok := s.parquetVersionFromKey(tenantID, object.Key)
-		if !ok || version >= catalog.Version || (!strings.HasSuffix(object.Key, ".parquet") && !isAdjacencyObjectKey(object.Key)) {
+		if !ok || (!strings.HasSuffix(object.Key, ".parquet") && !isAdjacencyObjectKey(object.Key)) {
+			checkpoint.recordObject(object.Key, "kept_unrecognized")
+			continue
+		}
+		if version >= catalog.Version {
+			checkpoint.recordObject(object.Key, "kept_current_or_future")
 			continue
 		}
 		// A pinned orphan cannot be removed in this pass. Retire it before
@@ -89,6 +96,7 @@ func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID st
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			checkpoint.recordObject(object.Key, "kept_validation")
 			continue
 		}
 		if _, err := checkpoint.deleteKey(ctx, s.Objects, object.Key); err != nil {

@@ -60,6 +60,39 @@ func TestMetricsEndpointRoutes(t *testing.T) {
 	}
 }
 
+func TestMetricsEndpointExposesLocalInodeDiagnostics(t *testing.T) {
+	files, err := storage.OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	ctx := context.Background()
+	if err := files.Put(ctx, "test/tenants/a/indexes/parquet/versions/v1/entities/pages/0.parquet", []byte("page")); err != nil {
+		t.Fatal(err)
+	}
+	store := storage.NewTenantStore(storage.NewMeteredObjectStore(files, nil, nil), "test")
+	_, release, err := store.ReadViewContext(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	handler := (&Server{Store: store, Mode: "all", Observability: observability.New(io.Discard, 0)}).Handler()
+	rr := serveJSON(handler, http.MethodGet, "/v1/metrics", "", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("metrics status=%d body=%s", rr.Code, rr.Body)
+	}
+	for _, want := range []string{
+		`graphdb_local_entries_total{entry="file",kind="index_entity_page",operation="created"} 1`,
+		`graphdb_local_read_views_active 1`,
+		`graphdb_local_parent_prune_pending 0`,
+		`graphdb_gc_runs_total{outcome="completed"} 0`,
+	} {
+		if !strings.Contains(rr.Body.String(), want+"\n") {
+			t.Fatalf("missing inode diagnostic %s", want)
+		}
+	}
+}
+
 func TestMetricsEndpointRecordsHTTPQueryAndSuppressedConflicts(t *testing.T) {
 	ctx := context.Background()
 	obs := observability.New(io.Discard, 0)

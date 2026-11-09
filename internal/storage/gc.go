@@ -33,6 +33,11 @@ type GCOptions struct {
 }
 
 type GCReport struct {
+	// Process-local diagnostics must not enter replicated/persisted task results.
+	TraceID     string                `json:"-"`
+	ReadViews   GCReadViewDiagnostics `json:"-"`
+	FileChanges GCFileChanges         `json:"-"`
+
 	TenantID                     string        `json:"tenant_id"`
 	ManifestVersion              int64         `json:"manifest_version"`
 	DeletedSnapshots             int           `json:"deleted_snapshots"`
@@ -61,6 +66,7 @@ type GCReport struct {
 }
 
 type GCCheckpoint struct {
+	ObjectsByKind       GCObjectCounts     `json:"-"`
 	Cursor              string             `json:"cursor,omitempty"`
 	NextCursor          string             `json:"next_cursor,omitempty"`
 	LastKey             string             `json:"last_key,omitempty"`

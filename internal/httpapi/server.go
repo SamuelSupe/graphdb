@@ -178,6 +178,7 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	s.writeResourceMetrics(w, r.Context())
 	_, _ = w.Write(s.obs().Metrics.SnapshotPrometheus())
 	storage.WriteDiskMetrics(w)
+	s.Store.WriteInodeMetrics(w)
 }
 
 func (s *Server) commit(w http.ResponseWriter, r *http.Request) {

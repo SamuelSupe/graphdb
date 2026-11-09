@@ -3,11 +3,14 @@ package storage
 import (
 	"context"
 	"sync"
+	"time"
+
+	"go.opentelemetry.io/otel/trace"
 )
 
 type localViewGate struct {
 	clock                  uint64
-	active                 map[uint64]struct{}
+	active                 map[uint64]localReadView
 	retired                map[string]uint64
 	rootGeneration         uint64
 	refs, readers, waiting int
@@ -35,9 +38,9 @@ func (s *TenantStore) PinReadView(ctx context.Context, tenantID string) (func(),
 	g.clock++
 	epoch := g.clock
 	if g.active == nil {
-		g.active = make(map[uint64]struct{})
+		g.active = make(map[uint64]localReadView)
 	}
-	g.active[epoch] = struct{}{}
+	g.active[epoch] = localReadView{started: time.Now(), span: trace.SpanContextFromContext(ctx)}
 	r.mu.Unlock()
 	return sync.OnceFunc(func() {
 		r.mu.Lock()

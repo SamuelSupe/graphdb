@@ -49,6 +49,7 @@ func newGCCheckpointRunner(options GCOptions) *gcCheckpointRunner {
 func (r *gcCheckpointRunner) visit(object ObjectInfo) error {
 	if r.options.listings == nil {
 		r.checkpoint.VisitedObjects++
+		r.recordObject(object.Key, "visited")
 		return nil
 	}
 	if r.visited > 0 && (r.visited >= 512 || r.bytes >= gcBatchBytes || (!r.options.replicated && time.Since(r.started) >= gcBatchDuration)) {
@@ -57,6 +58,7 @@ func (r *gcCheckpointRunner) visit(object ObjectInfo) error {
 	}
 	r.visited++
 	r.checkpoint.VisitedObjects++
+	r.recordObject(object.Key, "visited")
 	r.bytes += object.Size
 	return nil
 }
@@ -106,6 +108,7 @@ func (r *gcCheckpointRunner) planExistingKeyIgnoringLimit(
 	r.checkpoint.ScannedKeys++
 	r.checkpoint.LastKey = key
 	r.checkpoint.Planned++
+	r.recordObject(key, "planned")
 	r.checkpoint.PlannedKeys = append(r.checkpoint.PlannedKeys, key)
 	return objectContextErr(ctx)
 }
@@ -134,6 +137,7 @@ func (r *gcCheckpointRunner) deleteKeyWithCursor(ctx context.Context, objects Ob
 	}
 	if r.options.DryRun {
 		r.checkpoint.Planned++
+		r.recordObject(key, "planned")
 		r.checkpoint.PlannedKeys = append(r.checkpoint.PlannedKeys, key)
 		if r.limitReached() {
 			r.pause()
@@ -149,6 +153,7 @@ func (r *gcCheckpointRunner) deleteKeyWithCursor(ctx context.Context, objects Ob
 			// change between preflight and that check, or finish just after it.
 			if !r.deferPinnedKey(key) {
 				r.checkpoint.DeferredFiles++
+				r.recordObject(key, "deferred_recheck")
 			}
 			return false, nil
 		}
@@ -156,6 +161,7 @@ func (r *gcCheckpointRunner) deleteKeyWithCursor(ctx context.Context, objects Ob
 		return false, err
 	}
 	r.checkpoint.Deleted++
+	r.recordObject(key, "deleted")
 	r.checkpoint.DeletedKeys = append(r.checkpoint.DeletedKeys, key)
 	if r.limitReached() {
 		r.pause()
@@ -171,8 +177,10 @@ func (r *gcCheckpointRunner) deferPinnedKey(key string) bool {
 	r.checkpoint.DeferredFiles++
 	if blocked == gcDeletionRootChanged {
 		r.checkpoint.DeferredRootChanges++
+		r.recordObject(key, "deferred_root_changed")
 	} else {
 		r.checkpoint.DeferredReadViews++
+		r.recordObject(key, "deferred_read_view")
 		v := r.options.view
 		barrier := r.checkpoint.ReadViewBarrier
 		// Most candidates share the same oldest reader. Retain one hint per

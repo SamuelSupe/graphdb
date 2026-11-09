@@ -31,6 +31,8 @@
 
 指标的精确定义随 `/v1/metrics` 的 HELP 输出。未发生过的操作/事件可能尚无样本；累计 counter、直方图的 count/sum 及 leader 变化从进程启动计数，重启后归零。
 
+inode 持续紧张时，可使用新增的本地文件/目录变化、空目录清理、GC 保留分类和活跃读视图观测；具体指标、日志字段、链路关联及统计边界见 [inode 诊断](inode-diagnostics.zh-CN.md)。
+
 ## 操作耗时
 
 `graphdb_{raft,ha,router,sharding_client}_operation_seconds{operation,status}` 为直方图，提供 `_bucket`、`_sum` 和 `_count`；`*_operations_inflight{operation}` 为当前执行数。status 固定为 `ok/error/timeout/canceled`。操作名固定，不使用租户、URL、请求身份或错误内容作为标签。

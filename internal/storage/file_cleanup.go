@@ -9,13 +9,15 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // Pruning runs after object operations and their publication barriers. Trying
 // all IO permits excludes the gap between another writer's mkdir and rename
 // without queuing an exclusive waiter ahead of foreground IO.
 // Replication retains its directories until journal recovery/commit completes.
-func (s *FileStore) pruneEmptyObjectParents(ctx context.Context, keys []string) error {
+func (s *FileStore) pruneEmptyObjectParents(ctx context.Context, keys []string) (err error) {
 	if s.runtime == nil || IsReplicatedContext(ctx) {
 		return nil
 	}
@@ -25,6 +27,23 @@ func (s *FileStore) pruneEmptyObjectParents(ctx context.Context, keys []string) 
 	}
 	defer release()
 	keys = s.takePendingParentPrunes(keys)
+	if len(keys) == 0 {
+		return nil
+	}
+	ctx, span := startStorageSpan(ctx, "graphdb.storage.gc.prune_empty_directories")
+	outcome, removed := 0, 0
+	defer func() {
+		if err != nil {
+			outcome = 4
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				outcome = 3
+			}
+		}
+		s.inodes.prune[outcome].Add(1)
+		span.SetAttributes(attribute.String("graphdb.prune.result", pruneOutcomes[outcome]),
+			attribute.Int("graphdb.prune.candidate_keys", len(keys)), attribute.Int("graphdb.prune.deleted_directories", removed))
+		endStorageSpan(span, err)
+	}()
 	processed := 0
 	defer func() { s.deferParentPrunes(keys[processed:]) }()
 	var unlock func()
@@ -51,6 +70,7 @@ func (s *FileStore) pruneEmptyObjectParents(ctx context.Context, keys []string) 
 		// Retain a bounded retry set for later deletes/GC, including GC passes
 		// with no new deletions. Optional pruning never extends a busy batch.
 		if processed >= maxParentPruneKeys || time.Since(started) >= parentPruneBudget {
+			outcome = 2
 			return nil
 		}
 		if seen[filepath.Dir(filename)] {
@@ -67,6 +87,7 @@ func (s *FileStore) pruneEmptyObjectParents(ctx context.Context, keys []string) 
 				continue
 			}
 			if time.Since(started) >= parentPruneBudget {
+				outcome = 2
 				return nil
 			}
 			var acquired bool
@@ -75,6 +96,7 @@ func (s *FileStore) pruneEmptyObjectParents(ctx context.Context, keys []string) 
 				return err
 			}
 			if !acquired {
+				outcome = 1
 				return nil
 			}
 			if err := s.syncPendingDirectories(); err != nil {
@@ -87,6 +109,7 @@ func (s *FileStore) pruneEmptyObjectParents(ctx context.Context, keys []string) 
 				return err
 			}
 			if time.Since(started) >= parentPruneBudget {
+				outcome = 2
 				return nil
 			}
 			if seen[dir] {
@@ -120,6 +143,8 @@ func (s *FileStore) pruneEmptyObjectParents(ctx context.Context, keys []string) 
 				}
 				return err
 			}
+			s.recordDirectoryChange(ctx, dir, inodeDeleted)
+			removed++
 			seen[dir] = true
 			s.caseMu.Lock()
 			for _, path := range []string{dir, filepath.Dir(dir)} {
@@ -176,6 +201,8 @@ func (s *FileStore) deferParentPrunes(keys []string) {
 		}
 		if _, exists := r.pendingPrunes[parent]; exists || len(r.pendingPrunes) < maxPendingParentPrunes {
 			r.pendingPrunes[parent] = key
+		} else {
+			s.inodes.pruneDropped.Add(1)
 		}
 	}
 }

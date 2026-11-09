@@ -153,7 +153,9 @@ func (s *FileStore) ensureSafeDirComponent(path string, create bool, journal *re
 		if !create {
 			return ErrNotFound
 		}
-		if err := os.Mkdir(path, 0o755); err != nil && !os.IsExist(err) {
+		if err := os.Mkdir(path, 0o755); err == nil {
+			s.recordDirectoryChange(context.Background(), path, inodeCreated)
+		} else if !os.IsExist(err) {
 			return err
 		}
 		if journal != nil {

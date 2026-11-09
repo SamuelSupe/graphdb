@@ -11,7 +11,48 @@ import (
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+	"go.opentelemetry.io/otel/trace"
 )
+
+func TestGCAuditIncludesInodeDiagnosticsAndTraceCorrelation(t *testing.T) {
+	files, err := storage.OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	store, _ := gcBacklogFixture(t, files, 4)
+	sc := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: trace.TraceID{1, 2, 3}, SpanID: trace.SpanID{4, 5, 6}, TraceFlags: trace.FlagsSampled,
+	})
+	ctx := trace.ContextWithSpanContext(context.Background(), sc)
+	release, err := store.PinReadView(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	var records []map[string]any
+	runner := &Runner{Store: store, Audit: func(event, tenant string, err error, fields map[string]any) {
+		if event == "maintenance_gc_completed" {
+			records = append(records, fields)
+		}
+	}}
+	report, tenantReport := MaintenanceReport{}, TenantMaintenanceReport{TenantID: "tenant-a"}
+	runner.maybeRunGC(ctx, "tenant-a", time.Now(), storage.DefaultTenantConfig().Maintenance, &report, &tenantReport)
+	if len(report.Errors) != 0 || len(records) != 1 {
+		t.Fatalf("GC audit missing: %+v records=%d", report, len(records))
+	}
+	fields := records[0]
+	if fields["gc_trace_id"] != sc.TraceID().String() || fields["oldest_read_view_trace_id"] != sc.TraceID().String() || fields["active_read_views"] != 1 {
+		t.Fatalf("missing view/trace correlation: %+v", fields)
+	}
+	if fields["deleted_files"] != uint64(0) || fields["deleted_directories"] != uint64(0) {
+		t.Fatalf("pinned files reported as physically deleted: %+v", fields)
+	}
+	counts, ok := fields["objects_by_kind"].(storage.GCObjectCounts)
+	if !ok || counts["index_edge"]["deferred_read_view"] == 0 {
+		t.Fatalf("missing per-kind deferrals: %+v", fields)
+	}
+}
 
 func gcBacklogFixture(t *testing.T, objects storage.ObjectStore, count int) (*storage.TenantStore, string) {
 	t.Helper()

@@ -27,6 +27,7 @@ func (s *TenantStore) cleanupReverseIndexOrphans(ctx context.Context, tenantID s
 			return err
 		}
 		if _, keep := referenced[object.Key]; keep {
+			checkpoint.recordObject(object.Key, "kept_referenced")
 			continue
 		}
 		if _, err := checkpoint.deleteKey(ctx, s.Objects, object.Key); err != nil {
