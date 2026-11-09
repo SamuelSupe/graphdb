@@ -16,6 +16,7 @@ type compactionNoListStore struct {
 	rejectLists    atomic.Bool
 	listCalls      atomic.Int64
 	snapshotWrites atomic.Int64
+	failSnapshots  atomic.Bool
 }
 
 func (s *compactionNoListStore) UnwrapObjectStore() ObjectStore { return s.FileStore }
@@ -39,6 +40,9 @@ func (s *compactionNoListStore) ListPage(ctx context.Context, prefix, after stri
 func (s *compactionNoListStore) PutConditional(ctx context.Context, key string, data []byte, condition PutCondition) (ObjectMeta, error) {
 	if strings.Contains(key, "/snapshots/") {
 		s.snapshotWrites.Add(1)
+		if s.failSnapshots.Load() {
+			return ObjectMeta{}, errors.New("injected snapshot write failure")
+		}
 	}
 	return s.FileStore.PutConditional(ctx, key, data, condition)
 }

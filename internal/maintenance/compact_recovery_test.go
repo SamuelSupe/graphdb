@@ -3,11 +3,59 @@ package maintenance
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
+
+func TestAutoCompactSmallFilesUnderInodePressure(t *testing.T) {
+	ctx := context.Background()
+	files, err := storage.OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	status, err := files.DiskSpace(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !status.InodesKnown {
+		t.Skip("filesystem does not report finite inode capacity")
+	}
+	store := storage.NewTenantStore(files, "test")
+	defer store.ShutdownTasks(ctx)
+	manifest, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}}}, storage.CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Make the ordinary inode admission floor unreachable without filling
+	// the test filesystem. Automatic small-file compaction must still run.
+	if err := files.ConfigureDiskSpace(storage.DiskSpacePolicy{MinFreeInodes: math.MaxInt64}); err != nil {
+		t.Fatal(err)
+	}
+	var pressure *storage.BackpressureError
+	if err := store.CheckWriteBackpressure(ctx, "tenant-a"); !errors.As(err, &pressure) || len(pressure.Reasons) != 1 || pressure.Reasons[0].Code != "disk_inodes_low" {
+		t.Fatalf("expected ordinary write inode backpressure: %v", err)
+	}
+	var applied bool
+	runner := &Runner{Store: store, Audit: func(event, _ string, err error, fields map[string]any) {
+		if event == "maintenance_compact_applied" && err == nil && fields["reason"] == "small_files" {
+			applied = true
+		}
+	}}
+	enabled, smallFiles, tailThreshold, smallBytes := true, 1, 1000, int64(1<<30)
+	config := storage.TenantMaintenanceConfig{
+		AutoCompact: &enabled, CompactCommitTailThreshold: &tailThreshold,
+		SmallFileObjectThreshold: &smallFiles, SmallFileBytesThreshold: &smallBytes,
+	}
+	report, tenantReport := MaintenanceReport{}, TenantMaintenanceReport{}
+	next := runner.maybeAutoCompact(ctx, "tenant-a", manifest, config, &report, &tenantReport)
+	if report.Compacted != 1 || len(report.Errors) != 0 || !applied || tenantReport.CompactReason != "small_files" || next.SnapshotVersion != manifest.Version || storage.ManifestCommitTailLength(next) != 0 {
+		t.Fatalf("recovery compact failed: report=%+v tenant=%+v manifest=%+v", report, tenantReport, next)
+	}
+}
 
 type compactionRecoveryProbe struct {
 	store         *storage.TenantStore

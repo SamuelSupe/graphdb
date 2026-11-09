@@ -20,6 +20,8 @@ type FileStore struct {
 	directorySpellingBytes int
 	diskPolicy             DiskSpacePolicy
 	diskProbe              func(string) (DiskSpaceStatus, error)
+	compactionDiskMu       sync.Mutex
+	compactionInodes       int64
 	replicatedWrites       atomic.Bool
 	directoryMu            sync.RWMutex
 	pendingDirectorySync   string

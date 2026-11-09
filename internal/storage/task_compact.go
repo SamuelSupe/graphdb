@@ -36,9 +36,6 @@ func (s *TenantStore) compactTask(ctx context.Context, task Task) (map[string]an
 		}, map[string]any{"version": current.Version, "snapshot_catalog_key": current.SnapshotCatalogKey})
 		return taskResult(current), "", nil
 	}
-	if err := s.checkCompactionDiskSpace(ctx, task.TenantID, g); err != nil {
-		return nil, "", err
-	}
 	finishIndexMaintenance := s.beginLocalIndexMaintenance(ctx, task.TenantID)
 	defer finishIndexMaintenance()
 	ctx, releaseMemory, err := s.admitMaintenance(ctx, maintenanceGraphBytes(g))
@@ -46,6 +43,11 @@ func (s *TenantStore) compactTask(ctx context.Context, task Task) (map[string]an
 		return nil, "", err
 	}
 	defer releaseMemory()
+	releaseDisk, err := s.reserveCompactionDiskSpace(ctx, task.TenantID, g)
+	if err != nil {
+		return nil, "", err
+	}
+	defer releaseDisk()
 	snapshot := g.SnapshotForStorage()
 	dataHash := loaded.DataHash
 	if dataHash == "" {

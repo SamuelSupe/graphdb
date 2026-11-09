@@ -331,11 +331,6 @@ func (s *TenantStore) Compact(ctx context.Context, tenantID string) (Manifest, e
 	g := loaded.Graph
 	manifest := loaded.Manifest
 	alreadyCompacted := manifestCommitTailLength(manifest) == 0 && manifest.Version == manifest.SnapshotVersion && manifest.SnapshotKey != "" && manifest.SnapshotCatalogKey != ""
-	if !alreadyCompacted {
-		if err := s.checkCompactionDiskSpace(ctx, tenantID, g); err != nil {
-			return Manifest{}, err
-		}
-	}
 	dataHash := loaded.DataHash
 	if !alreadyCompacted && dataHash == "" {
 		dataHash, err = g.ContentHash()
@@ -350,6 +345,13 @@ func (s *TenantStore) Compact(ctx context.Context, tenantID string) (Manifest, e
 		return Manifest{}, err
 	}
 	defer releaseMemory()
+	if !alreadyCompacted {
+		releaseDisk, err := s.reserveCompactionDiskSpace(ctx, tenantID, g)
+		if err != nil {
+			return Manifest{}, err
+		}
+		defer releaseDisk()
+	}
 	var snapshotCatalog ShardedSnapshotCatalog
 	var snapshotKey string
 	if !alreadyCompacted {
