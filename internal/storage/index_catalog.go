@@ -228,6 +228,9 @@ func (s *TenantStore) rebuildIndexesWithView(ctx context.Context, tenantID strin
 func (s *TenantStore) rebuildIndexesFromGraph(ctx context.Context, tenantID string, g *graph.Graph, manifest Manifest) (IndexCatalog, error) {
 	previous, previousMeta, found := s.previousIndexCatalog(ctx, tenantID)
 	if found && previous.Version > manifest.Version {
+		if err := s.acquireWriterLease(ctx, tenantID); err != nil {
+			return IndexCatalog{}, err
+		}
 		return previous, nil
 	}
 	definitions, err := s.getIndexDefinitions(ctx, tenantID)
@@ -239,6 +242,22 @@ func (s *TenantStore) rebuildIndexesFromGraph(ctx context.Context, tenantID stri
 		return IndexCatalog{}, err
 	}
 	defer releaseMemory()
+	// Admission can wait behind another publication. Revalidate its CAS token
+	// before encoding any files, and do not rebuild an already superseded graph.
+	current, currentMeta, err := s.getIndexCatalogWithMeta(ctx, tenantID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return IndexCatalog{}, err
+	}
+	if err == nil && current.Version > manifest.Version {
+		if err := s.acquireWriterLease(ctx, tenantID); err != nil {
+			return IndexCatalog{}, err
+		}
+		return current, nil
+	}
+	previousMeta = currentMeta
+	if errors.Is(err, ErrNotFound) {
+		previousMeta = ObjectMeta{Key: s.indexCatalogKey(tenantID)}
+	}
 	artifacts, err := s.buildAndWriteIndexArtifacts(ctx, tenantID, g, manifest.Version, definitions)
 	if err != nil {
 		return IndexCatalog{}, err

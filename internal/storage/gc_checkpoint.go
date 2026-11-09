@@ -127,11 +127,12 @@ func (r *gcCheckpointRunner) deleteKeyWithCursor(ctx context.Context, objects Ob
 	}
 	r.checkpoint.ScannedKeys++
 	r.checkpoint.LastKey = key
+	// All retention paths preflight view protection, not only index files and
+	// dry runs. Avoid filesystem permits and error spans for known deferrals.
+	if r.deferPinnedKey(key) {
+		return false, objectContextErr(ctx)
+	}
 	if r.options.DryRun {
-		if !r.options.view.canDelete(key) {
-			r.checkpoint.DeferredFiles++
-			return false, objectContextErr(ctx)
-		}
 		r.checkpoint.Planned++
 		r.checkpoint.PlannedKeys = append(r.checkpoint.PlannedKeys, key)
 		if r.limitReached() {
@@ -144,7 +145,11 @@ func (r *gcCheckpointRunner) deleteKeyWithCursor(ctx context.Context, objects Ob
 	}
 	if err := objects.Delete(ctx, key); err != nil {
 		if errors.Is(err, errGCViewPinned) {
-			r.checkpoint.DeferredFiles++
+			// Delete rechecks under the directory barrier. A reader/root may
+			// change between preflight and that check, or finish just after it.
+			if !r.deferPinnedKey(key) {
+				r.checkpoint.DeferredFiles++
+			}
 			return false, nil
 		}
 		r.checkpoint.FailedKeys = append(r.checkpoint.FailedKeys, key)
@@ -156,6 +161,27 @@ func (r *gcCheckpointRunner) deleteKeyWithCursor(ctx context.Context, objects Ob
 		r.pause()
 	}
 	return true, objectContextErr(ctx)
+}
+
+func (r *gcCheckpointRunner) deferPinnedKey(key string) bool {
+	blocked, epoch := r.options.view.deletionBlock(key)
+	if blocked == gcDeletionAllowed {
+		return false
+	}
+	r.checkpoint.DeferredFiles++
+	if blocked == gcDeletionRootChanged {
+		r.checkpoint.DeferredRootChanges++
+	} else {
+		r.checkpoint.DeferredReadViews++
+		v := r.options.view
+		barrier := r.checkpoint.ReadViewBarrier
+		// Most candidates share the same oldest reader. Retain one hint per
+		// batch without allocating a barrier for every deferred file.
+		if barrier == nil || barrier.files != v.files || barrier.gate != v.gate || epoch < barrier.epoch {
+			r.checkpoint.ReadViewBarrier = barrier.Merge(&GCReadViewBarrier{files: v.files, gate: v.gate, epoch: epoch})
+		}
+	}
+	return true
 }
 
 func (r *gcCheckpointRunner) limitReached() bool {

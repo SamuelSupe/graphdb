@@ -61,23 +61,26 @@ type GCReport struct {
 }
 
 type GCCheckpoint struct {
-	Cursor          string   `json:"cursor,omitempty"`
-	NextCursor      string   `json:"next_cursor,omitempty"`
-	LastKey         string   `json:"last_key,omitempty"`
-	ScannedPrefixes []string `json:"scanned_prefixes,omitempty"`
-	ScannedKeys     int      `json:"scanned_keys,omitempty"`
-	VisitedObjects  int      `json:"visited_objects,omitempty"`
-	DeferredFiles   int      `json:"deferred_files,omitempty"`
-	SkippedByCursor int      `json:"skipped_by_cursor,omitempty"`
-	DeletedKeys     []string `json:"deleted_keys,omitempty"`
-	PlannedKeys     []string `json:"planned_keys,omitempty"`
-	FailedKeys      []string `json:"failed_keys,omitempty"`
-	Deleted         int      `json:"deleted,omitempty"`
-	Planned         int      `json:"planned,omitempty"`
-	MaxDeletes      int      `json:"max_deletes,omitempty"`
-	DryRun          bool     `json:"dry_run,omitempty"`
-	Paused          bool     `json:"paused,omitempty"`
-	Completed       bool     `json:"completed"`
+	Cursor              string             `json:"cursor,omitempty"`
+	NextCursor          string             `json:"next_cursor,omitempty"`
+	LastKey             string             `json:"last_key,omitempty"`
+	ScannedPrefixes     []string           `json:"scanned_prefixes,omitempty"`
+	ScannedKeys         int                `json:"scanned_keys,omitempty"`
+	VisitedObjects      int                `json:"visited_objects,omitempty"`
+	DeferredFiles       int                `json:"deferred_files,omitempty"`
+	DeferredReadViews   int                `json:"deferred_read_views,omitempty"`
+	DeferredRootChanges int                `json:"deferred_root_changes,omitempty"`
+	ReadViewBarrier     *GCReadViewBarrier `json:"-"`
+	SkippedByCursor     int                `json:"skipped_by_cursor,omitempty"`
+	DeletedKeys         []string           `json:"deleted_keys,omitempty"`
+	PlannedKeys         []string           `json:"planned_keys,omitempty"`
+	FailedKeys          []string           `json:"failed_keys,omitempty"`
+	Deleted             int                `json:"deleted,omitempty"`
+	Planned             int                `json:"planned,omitempty"`
+	MaxDeletes          int                `json:"max_deletes,omitempty"`
+	DryRun              bool               `json:"dry_run,omitempty"`
+	Paused              bool               `json:"paused,omitempty"`
+	Completed           bool               `json:"completed"`
 }
 
 func (s *TenantStore) runGCBatch(ctx context.Context, tenantID string, options GCOptions) (report GCReport, err error) {

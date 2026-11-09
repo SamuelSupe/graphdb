@@ -133,6 +133,17 @@ shares this capacity. Imports/restores retaining data while waiting keep a
 separate limit of four. Maintenance memory budgets, build/encode concurrency
 and backup upload limits do not grow with the execution pool.
 
+After a pass encounters files protected by active read views, automatic GC polls
+the old readers every 30 seconds without enumerating directories or acquiring a
+maintenance execution slot. New readers do not extend that wait. GC starts a
+fresh pass once the blocking readers finish, or after five minutes even if they
+remain active, so newly reclaimable files still make progress. Partial cursors
+continue normally; changing retention resets the wait and starts a fresh pass.
+Every deletion still validates current roots and read-view protection.
+`maintenance_gc_completed` reports `deferred_read_views` and
+`deferred_root_changes` separately within `deferred_files`. Known deferrals are
+checked before object deletion, avoiding unnecessary filesystem work and errors.
+
 ## Readiness and memory budgets
 
 `/v1/readiness` checks that the data directory exists and can create, write, sync
@@ -340,7 +351,16 @@ The same bounded coalescing applies to local updates waiting behind a synchronou
 
 Index health reports `updating: true` while a published graph is ahead of its queued or running index update. Automatic maintenance waits for that update instead of starting a redundant full rebuild that competes for maintenance resources. Failed updates remain eligible for repair on the next maintenance cycle. Explicit rebuild requests still run.
 
-`GRAPHDB_MAINTENANCE_MAX_BYTES` defaults to `512MiB`. It is one shared estimate budget for active index/snapshot builds and queued asynchronous index graphs. Queue reservations transfer into execution without releasing and reacquiring memory. At most two builds and four partition encoding/write jobs run concurrently. An oversized build runs alone to preserve progress. On the retained-byte or eight-work-item limit, callers catch up synchronously after releasing the tenant lock.
+`GRAPHDB_MAINTENANCE_MAX_BYTES` defaults to `1GiB`. It is one shared estimate budget for active index/snapshot builds and queued asynchronous index graphs. Queue reservations transfer into execution without releasing and reacquiring memory. `GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT` sets the index/snapshot build limit (default `4`, positive integer, restart required); partition encoding/write concurrency remains four. Increasing the build limit does not increase the memory budget or shared maintenance execution pool. An oversized build runs alone to preserve progress. On the retained-byte or eight-work-item limit, callers catch up synchronously after releasing the tenant lock.
+
+Ordered standalone commits repair an existing catalog version gap from their
+immutable committed graph, including changes missed by a failed predecessor.
+They retain the writer fence and read view through publication. Unsupported
+unordered/replicated gaps fail before resource admission. Incremental updates
+reload the current catalog and CAS token after admission, skipping work
+already covered by a newer publication. Graph commits remain durable when index
+publication fails; HTTP responses and `commit_applied` logs include
+`index_warnings` in that case.
 
 During local compact or rebuild, ingest coalesces bounded catch-up demand without retaining intermediate graphs or reserving memory needed by maintenance. Demand retains only old scalar values and edge endpoints, bounded by 8192 changed IDs and an estimated byte cap of min(maintenance budget / 64, 8 MiB). The worker waits for its predecessor and the graph-build budget before loading the latest head. If concurrent writes grew the graph beyond its reservation, it releases the reservation and retries admission with the latest estimate. Budget waits hold neither the tenant lock nor intermediate graphs, and demand continues coalescing; oversized builds run alone. Once adequately admitted, the worker freezes its inputs and catches up incrementally against a matching base catalog. Limit overflow, schema changes or a catalog gap fall back to a full build. Explicit commit requests still wait for their own ordered index work. A process interruption can lose in-memory catch-up demand; configured automatic maintenance repairs a stale catalog, or an operator can explicitly rebuild when automatic repair is disabled.
 
@@ -364,7 +384,7 @@ Standalone local GC enumerates candidate pages outside the tenant mutation lock 
 
 Local `list`, `list_page`, and `read_file` durations measure complete walks or reader lifetimes, including decoding. They remain visible in traces and object-operation metrics but no longer enter write-pressure latency samples. Storage-unavailable errors and deadlines still enter error-pressure accounting; latency sampling for ordinary get/write operations is unchanged. Trace attribute `graphdb.object.write_pressure_latency_sampled` identifies the sampling decision. GC enumeration has a `graphdb.storage.gc.list_candidates` span; WAL batch admission exposes `graphdb.storage.ingest.batch.wait_read_view` and `graphdb.storage.ingest.batch.lock_tenant`.
 
-`graphdb_maintenance_phase_seconds` exposes `gc_wait_views`, `gc_wait_tenant`, `gc_list`, `gc_hold`, `gc_sync`, `index_wait_previous`, `index_work`, `memory_wait`, `tenant_wait`, `tenant_hold`, and `file_batch_sync`. Phases can nest and must not be added as independent durations. `graphdb_maintenance_estimated_bytes{pool="active"}` and `{pool="pending_indexes"}` report charged estimates, not measured RSS.
+`graphdb_maintenance_phase_seconds` exposes `gc_wait_views`, `gc_wait_tenant`, `gc_list`, `gc_hold`, `gc_sync`, `index_wait_previous`, `index_work`, `memory_wait`, `memory_budget_wait`, `build_slot_wait`, `tenant_wait`, `tenant_hold`, and `file_batch_sync`. `memory_budget_wait` measures memory admission; `build_slot_wait` measures build concurrency admission, including queued index activation. The existing `memory_wait` remains their combined duration for ordinary builds. Phases can nest and must not be added as independent durations. `graphdb_maintenance_estimated_bytes{pool="active"}` and `{pool="pending_indexes"}` report charged estimates, not measured RSS.
 
 Entity, edge, top-level adjacency and field-index maps use 256 copy-on-write buckets;
 maps with at most 32 entries retain a compact representation. Published versions

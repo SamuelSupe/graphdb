@@ -9,7 +9,10 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
-const defaultMaintenanceBytes int64 = 512 << 20
+const (
+	defaultMaintenanceBytes           int64 = 1 << 30
+	defaultMaintenanceBuildConcurrent       = 4
+)
 
 type maintenanceBudgetKey struct{}
 
@@ -46,10 +49,13 @@ func (s *TenantStore) admitMaintenance(ctx context.Context, bytes int64) (contex
 	budget := resources.memory
 	resources.mu.Unlock()
 	weight := min(bytes, limit)
-	if err := budget.Acquire(ctx, weight); err != nil {
+	waitStarted := time.Now()
+	err := budget.Acquire(ctx, weight)
+	s.recordMaintenance("memory_budget_wait", waitStarted)
+	if err != nil {
 		return ctx, nil, err
 	}
-	if !acquireTaskSlot(ctx, resources.builds) {
+	if !s.acquireMaintenanceBuild(ctx) {
 		budget.Release(weight)
 		return ctx, nil, ctx.Err()
 	}
@@ -65,6 +71,12 @@ func (s *TenantStore) admitMaintenance(ctx context.Context, bytes int64) (contex
 		budget.Release(weight)
 		releaseTaskSlot(resources.builds)
 	}), nil
+}
+
+func (s *TenantStore) acquireMaintenanceBuild(ctx context.Context) bool {
+	started := time.Now()
+	defer s.recordMaintenance("build_slot_wait", started)
+	return acquireTaskSlot(ctx, s.maintenance.builds)
 }
 
 type MaintenanceObserver interface {
@@ -134,7 +146,7 @@ func (r *maintenanceReservation) resize(bytes int64) bool {
 
 func (r *maintenanceReservation) activate(ctx context.Context) (context.Context, error) {
 	resources := r.store.maintenance
-	if !acquireTaskSlot(ctx, resources.builds) {
+	if !r.store.acquireMaintenanceBuild(ctx) {
 		return ctx, ctx.Err()
 	}
 	resources.mu.Lock()

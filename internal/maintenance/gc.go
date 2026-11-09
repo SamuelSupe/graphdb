@@ -16,6 +16,7 @@ const (
 	maintenanceGCErrorRetry        = 5 * time.Second
 	maintenanceGCMaxErrorRetry     = time.Minute
 	maintenanceGCDeferredRetry     = 30 * time.Second
+	maintenanceGCDeferredRescan    = 5 * time.Minute
 )
 
 type gcWorkState struct {
@@ -25,6 +26,8 @@ type gcWorkState struct {
 	retryDelay                time.Duration
 	policy                    gcRetentionPolicy
 	policySet                 bool
+	readViewBarrier           *storage.GCReadViewBarrier
+	rescanAt                  time.Time
 }
 
 type gcRetentionPolicy struct {
@@ -99,6 +102,7 @@ func (s *Runner) maybeRunGC(ctx context.Context, tenantID string, now time.Time,
 		"deleted_deadletters": gcReport.DeletedDeadLetters, "deleted_tasks": gcReport.DeletedTasks,
 		"deleted_index_objects": gcReport.DeletedIndexObjects, "deleted_objects": gcReport.Checkpoint.Deleted,
 		"visited_objects": gcReport.Checkpoint.VisitedObjects, "deferred_files": gcReport.Checkpoint.DeferredFiles,
+		"deferred_read_views": gcReport.Checkpoint.DeferredReadViews, "deferred_root_changes": gcReport.Checkpoint.DeferredRootChanges,
 		"cursor": cursor, "next_cursor": gcReport.Checkpoint.NextCursor,
 		"paused": gcReport.Checkpoint.Paused, "completed": gcReport.Checkpoint.Completed,
 		"duration_ms": float64(time.Since(started)) / float64(time.Millisecond),
@@ -135,8 +139,20 @@ func (s *Runner) claimGC(tenant string, now time.Time, interval time.Duration, p
 		delete(state.gcCursor, tenant)
 		delete(state.lastGC, tenant)
 		work.deferred = false
+		work.readViewBarrier, work.rescanAt = nil, time.Time{}
 	}
 	work.policy, work.policySet = policy, true
+	if state.gcCursor[tenant] == "" {
+		// A completed pass already visited every candidate. Rechecking the same
+		// long-lived readers needs no directory scan or maintenance slot. New
+		// readers do not extend this barrier; periodically rescan even if an old
+		// reader is stuck, so unrelated newly reclaimable objects still progress.
+		if now.Before(work.rescanAt) && work.readViewBarrier.Pending() {
+			state.queueGC(tenant, maintenanceGCDeferredRetry)
+			return "", false
+		}
+		work.readViewBarrier, work.rescanAt = nil, time.Time{}
+	}
 	if last, ok := state.lastGC[tenant]; ok && state.gcCursor[tenant] == "" && !work.deferred && now.Before(last.Add(interval)) {
 		return "", false
 	}
@@ -182,6 +198,7 @@ func (s *Runner) markGC(tenant string, now time.Time, checkpoint storage.GCCheck
 	work := state.gcWorkFor(tenant)
 	work.running, work.retryDelay = false, 0
 	work.deferred = work.deferred || checkpoint.DeferredFiles > 0
+	work.readViewBarrier = work.readViewBarrier.Merge(checkpoint.ReadViewBarrier)
 	if state.gcCursor == nil {
 		state.gcCursor = make(map[string]string)
 	}
@@ -195,6 +212,7 @@ func (s *Runner) markGC(tenant string, now time.Time, checkpoint storage.GCCheck
 		// Remember pins seen in earlier batches until the entire pass ends.
 		// A fresh pass rechecks them without spinning on a long-lived reader.
 		work.deferred = false
+		work.rescanAt = now.Add(maintenanceGCDeferredRescan)
 		delete(state.lastGC, tenant)
 		state.queueGC(tenant, maintenanceGCDeferredRetry)
 		return
@@ -203,6 +221,7 @@ func (s *Runner) markGC(tenant string, now time.Time, checkpoint storage.GCCheck
 		state.lastGC = make(map[string]time.Time)
 	}
 	state.lastGC[tenant] = now
+	work.readViewBarrier, work.rescanAt = nil, time.Time{}
 	work.retryAt = time.Time{}
 }
 

@@ -10,6 +10,56 @@ type gcViewKey struct{}
 
 var errGCViewPinned = errors.New("gc file is pinned by a read view")
 
+// GCReadViewBarrier is a process-local scheduling hint, never permission to
+// delete a file. Once these old readers finish, GC must still reload all roots.
+// It retains one epoch per tenant rather than a list of millions of file keys.
+type GCReadViewBarrier struct {
+	files *FileStore
+	gate  *localViewGate
+	epoch uint64
+}
+
+func (b *GCReadViewBarrier) Pending() bool {
+	if b == nil {
+		return false
+	}
+	b.files.runtime.mu.Lock()
+	defer b.files.runtime.mu.Unlock()
+	for active := range b.gate.active {
+		if active <= b.epoch {
+			return true
+		}
+	}
+	return false
+}
+
+// Merge waits only for the earliest blocked retirement epoch. Later readers
+// must not continually extend a completed pass's retry barrier.
+func (b *GCReadViewBarrier) Merge(other *GCReadViewBarrier) *GCReadViewBarrier {
+	if b == nil {
+		return other
+	}
+	if other == nil {
+		return b
+	}
+	if b.gate != other.gate || b.files != other.files {
+		// Tenant replacement changed the view domain; force revalidation.
+		return nil
+	}
+	if other.epoch < b.epoch {
+		return other
+	}
+	return b
+}
+
+type gcDeletionBlock uint8
+
+const (
+	gcDeletionAllowed gcDeletionBlock = iota
+	gcDeletionReadView
+	gcDeletionRootChanged
+)
+
 type gcView struct {
 	files          *FileStore
 	gate           *localViewGate
@@ -23,15 +73,20 @@ type gcView struct {
 // Root publication during a batch invalidates the proof, including same-version
 // catalog rebuilds. File replacement also removes the old retirement marker.
 func (v *gcView) canDelete(key string) bool {
+	blocked, _ := v.deletionBlock(key)
+	return blocked == gcDeletionAllowed
+}
+
+func (v *gcView) deletionBlock(key string) (gcDeletionBlock, uint64) {
 	if v == nil {
-		return true
+		return gcDeletionAllowed, 0
 	}
 	r := v.files.runtime
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	g := v.gate
 	if g.rootGeneration != v.rootGeneration {
-		return false
+		return gcDeletionRootChanged, 0
 	}
 	epoch, exists := g.retired[key]
 	if !exists {
@@ -45,13 +100,13 @@ func (v *gcView) canDelete(key string) bool {
 				}
 				g.retired[key] = epoch
 			}
-			return false
+			return gcDeletionReadView, epoch
 		}
 	}
 	// Keep the retirement epoch through preflight and deletion checks. The
 	// actual file mutation clears it; clearing it here would make a newer
 	// reader pin this orphan again before Delete reaches the filesystem.
-	return true
+	return gcDeletionAllowed, 0
 }
 
 func (s *TenantStore) gcView(tenant string) *gcView {

@@ -131,6 +131,10 @@ func (s *TenantStore) lockLocalGate(ctx context.Context, tenantID string, write,
 		g.refs--
 		if g.refs == 0 {
 			delete(gates, key)
+			// A completed GC pass may still hold this gate as a retry hint.
+			// No operation can use its retirement proofs after removal, so do
+			// not retain thousands of file keys until the next scheduler poll.
+			g.retired = nil
 		}
 		close(g.changed)
 		g.changed = make(chan struct{})

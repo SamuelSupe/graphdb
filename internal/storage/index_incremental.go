@@ -31,14 +31,18 @@ func (s *TenantStore) updateIndexesAfterCommit(ctx context.Context, tenantID str
 		mode = "skipped"
 		return nil
 	}
-	loadCtx, loadSpan := startStorageSpan(ctx, "graphdb.storage.index_update.load_catalog", tenantTraceAttr(tenantID))
-	catalog, catalogMeta, err := s.getIndexCatalogForWriteWithMeta(loadCtx, tenantID)
-	loadSpan.SetAttributes(attribute.Int64("graphdb.index_update.catalog.version", catalog.Version))
-	traceErr := err
-	if errors.Is(err, ErrNotFound) {
-		traceErr = nil
+	loadCatalog := func(phase string) (IndexCatalog, ObjectMeta, error) {
+		loadCtx, loadSpan := startStorageSpan(ctx, "graphdb.storage.index_update."+phase, tenantTraceAttr(tenantID))
+		catalog, meta, err := s.getIndexCatalogForWriteWithMeta(loadCtx, tenantID)
+		loadSpan.SetAttributes(attribute.Int64("graphdb.index_update.catalog.version", catalog.Version))
+		traceErr := err
+		if errors.Is(err, ErrNotFound) {
+			traceErr = nil
+		}
+		endStorageSpan(loadSpan, traceErr)
+		return catalog, meta, err
 	}
-	endStorageSpan(loadSpan, traceErr)
+	catalog, catalogMeta, err := loadCatalog("load_catalog")
 	if errors.Is(err, ErrNotFound) {
 		mode = "skipped"
 		return nil
@@ -50,14 +54,35 @@ func (s *TenantStore) updateIndexesAfterCommit(ctx context.Context, tenantID str
 		mode = "skipped"
 		return nil
 	}
+	// Ordered local work owns an immutable graph and the writer fence through
+	// publication. Heal a failed predecessor instead of making every subsequent
+	// direct commit repeat the same stale-catalog warning. Replicated/unordered
+	// callers retain their explicit rebuild policy.
+	repairGap := rebuildOnGap || (ordered && !IsReplicatedContext(ctx))
+	if catalog.Version != baseVersion && !rebuild && !repairGap {
+		return fmt.Errorf("index catalog version %d does not match previous graph version %d", catalog.Version, baseVersion)
+	}
 	ctx, releaseMemory, err := s.admitMaintenance(ctx, pendingIndexBytes(before, after))
 	if err != nil {
 		return err
 	}
 	defer releaseMemory()
+	// A rebuild may have published while this update waited for memory or a
+	// build slot. Neither the old version nor its CAS token is valid evidence
+	// after that wait; skip superseded work and base any repair on fresh roots.
+	// Local file-change notifications invalidate cached roots on publication,
+	// so uncontended hot commits still avoid another metadata read/decode.
+	catalog, catalogMeta, err = loadCatalog("reload_catalog")
+	if errors.Is(err, ErrNotFound) || (err == nil && catalog.Version >= version) {
+		mode = "skipped"
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	if rebuild || catalog.Version != baseVersion {
 		mode = "full"
-		if !rebuild && !rebuildOnGap {
+		if !rebuild && !repairGap {
 			return fmt.Errorf("index catalog version %d does not match previous graph version %d", catalog.Version, baseVersion)
 		}
 		if ordered {

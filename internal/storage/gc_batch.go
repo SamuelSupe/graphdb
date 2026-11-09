@@ -205,6 +205,9 @@ func mergeGCReport(total *GCReport, batch GCReport) {
 	cp.ScannedKeys += bp.ScannedKeys
 	cp.VisitedObjects += bp.VisitedObjects
 	cp.DeferredFiles += bp.DeferredFiles
+	cp.DeferredReadViews += bp.DeferredReadViews
+	cp.DeferredRootChanges += bp.DeferredRootChanges
+	cp.ReadViewBarrier = cp.ReadViewBarrier.Merge(bp.ReadViewBarrier)
 	cp.SkippedByCursor += bp.SkippedByCursor
 	cp.Deleted += bp.Deleted
 	cp.Planned += bp.Planned

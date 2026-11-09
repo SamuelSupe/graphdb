@@ -84,6 +84,7 @@ type Config struct {
 	IndexHealthInterval               time.Duration
 	MaintenanceInterval               time.Duration
 	MaintenanceMaxConcurrent          int
+	MaintenanceBuildMaxConcurrent     int
 	GCWorkers                         int
 	TenantUsageCacheTTL               time.Duration
 	ReaderCatchupTimeout              time.Duration
@@ -161,7 +162,7 @@ func Load() (Config, error) {
 		WriteCASConflictThreshold:         5,
 		WriteCacheMaxTenants:              128,
 		WriteMaxCommitTail:                1500,
-		MaintenanceMaxBytes:               512 * 1024 * 1024,
+		MaintenanceMaxBytes:               1 << 30,
 		WriteCacheMaxBytes:                512 * 1024 * 1024,
 		WriterObjectCache:                 true,
 		WriterObjectCacheMaxBytes:         512 * 1024 * 1024,
@@ -185,6 +186,7 @@ func Load() (Config, error) {
 		IndexHealthInterval:               30 * time.Second,
 		MaintenanceInterval:               30 * time.Second,
 		MaintenanceMaxConcurrent:          8,
+		MaintenanceBuildMaxConcurrent:     4,
 		GCWorkers:                         4,
 		TenantUsageCacheTTL:               60 * time.Second,
 		ReaderCatchupTimeout:              20 * time.Second,
@@ -388,6 +390,12 @@ func Load() (Config, error) {
 	}
 	if cfg.MaintenanceMaxConcurrent < 1 {
 		return Config{}, fmt.Errorf("GRAPHDB_MAINTENANCE_MAX_CONCURRENT must be >= 1")
+	}
+	if err := loadIntEnv("GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT", &cfg.MaintenanceBuildMaxConcurrent); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaintenanceBuildMaxConcurrent < 1 {
+		return Config{}, fmt.Errorf("GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT must be >= 1")
 	}
 	if err := loadIntEnv("GRAPHDB_GC_WORKERS", &cfg.GCWorkers); err != nil {
 		return Config{}, err

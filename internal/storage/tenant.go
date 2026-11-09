@@ -246,7 +246,7 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		MaxWriteCacheTenants:       128,
 		MaxWriteCacheBytes:         512 * 1024 * 1024,
 		MaxMaintenanceBytes:        defaultMaintenanceBytes,
-		maintenance:                &maintenanceResources{builds: make(chan struct{}, 2), encodes: make(chan struct{}, indexWriteConcurrency)},
+		maintenance:                &maintenanceResources{builds: make(chan struct{}, defaultMaintenanceBuildConcurrent), encodes: make(chan struct{}, indexWriteConcurrency)},
 		EntityPagePackMaxBytes:     defaultEntityPagePackMaxBytes,
 		IndexPrefetchTimeout:       defaultIndexObjectPrefetchTimeout,
 		WriteEntityRecords:         true,

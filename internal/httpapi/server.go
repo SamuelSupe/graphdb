@@ -318,9 +318,13 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		attribute.Int("graphdb.commit.canonical_edges", len(result.CanonicalEdges)),
 	))
 	s.recordSuppressed(tenantID, result.Suppressed)
-	s.auditInfo(r.Context(), "commit_applied", tenantID, map[string]any{
+	fields := map[string]any{
 		"version": result.Version, "suppressed": len(result.Suppressed), "canonical_entities": len(result.CanonicalEntities), "canonical_edges": len(result.CanonicalEdges),
-	})
+	}
+	if len(result.IndexWarnings) > 0 {
+		fields["index_warnings"] = result.IndexWarnings
+	}
+	s.auditInfo(r.Context(), "commit_applied", tenantID, fields)
 	endHTTPSpan(afterSpan, nil)
 	span.SetAttributes(
 		attribute.String("graphdb.commit.result", "ok"),

@@ -13,15 +13,18 @@ type TenantStoreOptions struct {
 	MaxMaintenanceBytes     int64
 	// MaxMaintenanceConcurrent sets shared task/maintenance execution capacity
 	// at construction. Values <= 0 use the default; resident-data limits are separate.
-	MaxMaintenanceConcurrent   int
-	MaxWriteCacheBytes         int64
-	WriteIndexRangePages       bool
-	WriteIndexAdjacencyPages   bool
-	WriteEntityRecords         bool
-	UseEntityRecordsForRead    bool
-	EntityPagePackMaxBytes     int64
-	MaterializeCollectorStatus bool
-	Backpressure               *WritePressure
+	MaxMaintenanceConcurrent int
+	// MaxMaintenanceBuildConcurrent bounds index/snapshot builds independently
+	// of task execution and the shared memory budget. Set only at construction.
+	MaxMaintenanceBuildConcurrent int
+	MaxWriteCacheBytes            int64
+	WriteIndexRangePages          bool
+	WriteIndexAdjacencyPages      bool
+	WriteEntityRecords            bool
+	UseEntityRecordsForRead       bool
+	EntityPagePackMaxBytes        int64
+	MaterializeCollectorStatus    bool
+	Backpressure                  *WritePressure
 
 	IndexObjectCache IndexObjectCacheConfig
 }
@@ -37,6 +40,9 @@ func NewTenantStoreWithOptions(objects ObjectStore, prefix string, options Tenan
 	store.MaxMaintenanceBytes = options.MaxMaintenanceBytes
 	if options.MaxMaintenanceConcurrent > 0 {
 		store.taskExecutionSlots = make(chan struct{}, options.MaxMaintenanceConcurrent)
+	}
+	if options.MaxMaintenanceBuildConcurrent > 0 {
+		store.maintenance.builds = make(chan struct{}, options.MaxMaintenanceBuildConcurrent)
 	}
 	store.MaxWriteCacheBytes = options.MaxWriteCacheBytes
 	store.MaxWriteCacheTenants = options.MaxWriteCacheTenants
