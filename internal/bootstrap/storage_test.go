@@ -3,6 +3,7 @@ package bootstrap
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -12,6 +13,44 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/config"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
+
+func TestStorageRuntimeMaintenanceConcurrency(t *testing.T) {
+	for _, tt := range []struct{ configured, want int }{{0, 8}, {1, 1}, {3, 3}, {12, 12}} {
+		t.Run(fmt.Sprint(tt.configured), func(t *testing.T) {
+			runtime, err := NewStorageRuntime(context.Background(), config.Config{
+				DataDir: t.TempDir(), Prefix: "graphdb", MaintenanceMaxConcurrent: tt.configured,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer runtime.Close()
+			var releases []func()
+			defer func() {
+				for _, release := range releases {
+					release()
+				}
+			}()
+			// Probe enough tenants to avoid mistaking a tenant-stripe collision
+			// for the global limit, without depending on the private hash function.
+			for i := 0; i < 128; i++ {
+				release, err := runtime.Store.TryAcquireMaintenance(fmt.Sprintf("tenant-%d", i))
+				if errors.Is(err, storage.ErrMaintenanceBusy) {
+					continue
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				releases = append(releases, release)
+				if len(releases) > tt.want {
+					t.Fatalf("configured capacity %d exceeded", tt.want)
+				}
+			}
+			if len(releases) != tt.want {
+				t.Fatalf("admitted=%d want=%d", len(releases), tt.want)
+			}
+		})
+	}
+}
 
 func TestStorageRuntimeLeavesHistoricalCleanupOffline(t *testing.T) {
 	root := t.TempDir()

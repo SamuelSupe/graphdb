@@ -11,14 +11,17 @@ import (
 )
 
 type GCOptions struct {
-	KeepSnapshots           int
-	DeadLetterMaxAge        time.Duration
-	TaskMaxAge              time.Duration
-	CleanupIndexOrphans     bool
-	ReaderMaxAge            time.Duration
-	ReaderScanLimit         int
-	CheckpointCursor        string
-	MaxDeletes              int
+	KeepSnapshots       int
+	DeadLetterMaxAge    time.Duration
+	TaskMaxAge          time.Duration
+	CleanupIndexOrphans bool
+	ReaderMaxAge        time.Duration
+	ReaderScanLimit     int
+	CheckpointCursor    string
+	MaxDeletes          int
+	// MaxDuration is a cooperative local run budget, checked between batches
+	// after making resumable progress. It never changes replicated deletion sets.
+	MaxDuration             time.Duration
 	DryRun                  bool
 	SkipEntityRecordCleanup bool
 	listings                map[string]gcListing
@@ -39,6 +42,7 @@ type GCReport struct {
 	DeletedImportSources         int           `json:"deleted_import_sources"`
 	DeletedIndexTasks            int           `json:"deleted_index_tasks"`
 	DeletedEntityRecords         int           `json:"deleted_entity_records"`
+	DeletedIndexObjects          int           `json:"deleted_index_objects"`
 	DeletedCoordinatorManifests  int           `json:"deleted_coordinator_manifests"`
 	DeletedWriteContexts         int           `json:"deleted_write_contexts"`
 	ReaderWatermarkVersion       int64         `json:"reader_watermark_version,omitempty"`
@@ -62,6 +66,7 @@ type GCCheckpoint struct {
 	LastKey         string   `json:"last_key,omitempty"`
 	ScannedPrefixes []string `json:"scanned_prefixes,omitempty"`
 	ScannedKeys     int      `json:"scanned_keys,omitempty"`
+	VisitedObjects  int      `json:"visited_objects,omitempty"`
 	DeferredFiles   int      `json:"deferred_files,omitempty"`
 	SkippedByCursor int      `json:"skipped_by_cursor,omitempty"`
 	DeletedKeys     []string `json:"deleted_keys,omitempty"`
@@ -160,7 +165,13 @@ func (s *TenantStore) runGCBatch(ctx context.Context, tenantID string, options G
 		report.IndexCleanupAttempt = true
 		before := len(checkpoint.checkpoint.DeletedKeys)
 		err := s.cleanupIndexOrphansLocked(ctx, tenantID, checkpoint, &report)
-		report.DeletedKeys = append(report.DeletedKeys, checkpoint.checkpoint.DeletedKeys[before:]...)
+		deleted := checkpoint.checkpoint.DeletedKeys[before:]
+		report.DeletedKeys = append(report.DeletedKeys, deleted...)
+		for _, key := range deleted {
+			if strings.HasPrefix(key, s.tenantObjectPrefix(tenantID)+"indexes/") {
+				report.DeletedIndexObjects++
+			}
+		}
 		if err != nil {
 			if gcPaused(err) || ctx.Err() != nil {
 				return finish(errors.Join(indexErr, err))
@@ -315,6 +326,10 @@ func (s *TenantStore) cleanupCommitSegmentsLocked(ctx context.Context, tenantID 
 }
 
 func (s *TenantStore) cleanupSnapshotsLocked(ctx context.Context, tenantID string, manifest Manifest, keepSnapshots int, checkpoint *gcCheckpointRunner) (int, []string, error) {
+	optionsCursor, reportCursor := checkpoint.options.CheckpointCursor, checkpoint.checkpoint.Cursor
+	defer func() {
+		checkpoint.options.CheckpointCursor, checkpoint.checkpoint.Cursor = optionsCursor, reportCursor
+	}()
 	if keepSnapshots < 1 {
 		keepSnapshots = 1
 	}
@@ -333,7 +348,7 @@ func (s *TenantStore) cleanupSnapshotsLocked(ctx context.Context, tenantID strin
 		if err != nil {
 			return deleted, keys, err
 		}
-		removed, err := checkpoint.deleteKeyIgnoringCursor(ctx, s.Objects, s.snapshotKey(tenantID, version))
+		removed, err := checkpoint.deleteExistingKeyIgnoringCursor(ctx, s.Objects, s.snapshotKey(tenantID, version))
 		if err != nil {
 			return deleted, keys, err
 		}
@@ -345,6 +360,10 @@ func (s *TenantStore) cleanupSnapshotsLocked(ctx context.Context, tenantID strin
 			return deleted, keys, errGCPaused
 		}
 		pageCursor = s.snapshotKey(tenantID, version)
+		// The group cursor orders children before their flat anchor. Once the
+		// group is finished, resume the flat traversal even when its candidate
+		// page is already cached (and no listing handoff rebases the cursor).
+		checkpoint.options.CheckpointCursor, checkpoint.checkpoint.Cursor = pageCursor, pageCursor
 	} else {
 		var skip bool
 		pageCursor, skip = checkpoint.pageCursor(prefix)
@@ -359,6 +378,16 @@ func (s *TenantStore) cleanupSnapshotsLocked(ctx context.Context, tenantID strin
 	objects, next, err := checkpoint.loadListing(ctx, s.Objects, prefix, pageCursor, pageLimit)
 	if err != nil {
 		return deleted, keys, err
+	}
+	// A cached page may have only its retention lookahead left. Reusing that
+	// suffix cannot prove another snapshot obsolete and pauses at the same
+	// anchor forever. Refill from the anchor outside the tenant lock.
+	if page, ok := checkpoint.options.listings[prefix]; ok && pageCursor > page.after && next != "" && len(objects) <= keepSnapshots {
+		delete(checkpoint.options.listings, prefix)
+		objects, next, err = checkpoint.loadListing(ctx, s.Objects, prefix, pageCursor, pageLimit)
+		if err != nil {
+			return deleted, keys, err
+		}
 	}
 	items := make([]snapshotObject, 0, min(len(objects), pageLimit))
 	reachedSharded := false
@@ -379,10 +408,10 @@ func (s *TenantStore) cleanupSnapshotsLocked(ctx context.Context, tenantID strin
 			continue
 		}
 		shardedKeys, err := s.deleteShardedSnapshotVersionObjectsLocked(ctx, tenantID, item.Version, checkpoint)
+		keys = append(keys, shardedKeys...)
 		if err != nil {
 			return deleted, keys, err
 		}
-		keys = append(keys, shardedKeys...)
 		removedSnapshot, err := checkpoint.deleteKey(ctx, s.Objects, item.Key)
 		if err != nil {
 			return deleted, keys, err

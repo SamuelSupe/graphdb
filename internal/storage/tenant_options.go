@@ -5,12 +5,15 @@ import (
 )
 
 type TenantStoreOptions struct {
-	InstanceID                 string
-	ReaderID                   string
-	MaxWriteCacheTenants       int
-	SnapshotLoadConcurrency    int
-	SegmentLoadConcurrency     int
-	MaxMaintenanceBytes        int64
+	InstanceID              string
+	ReaderID                string
+	MaxWriteCacheTenants    int
+	SnapshotLoadConcurrency int
+	SegmentLoadConcurrency  int
+	MaxMaintenanceBytes     int64
+	// MaxMaintenanceConcurrent sets shared task/maintenance execution capacity
+	// at construction. Values <= 0 use the default; resident-data limits are separate.
+	MaxMaintenanceConcurrent   int
 	MaxWriteCacheBytes         int64
 	WriteIndexRangePages       bool
 	WriteIndexAdjacencyPages   bool
@@ -32,6 +35,9 @@ func NewTenantStoreWithOptions(objects ObjectStore, prefix string, options Tenan
 		store.ReaderID = options.ReaderID
 	}
 	store.MaxMaintenanceBytes = options.MaxMaintenanceBytes
+	if options.MaxMaintenanceConcurrent > 0 {
+		store.taskExecutionSlots = make(chan struct{}, options.MaxMaintenanceConcurrent)
+	}
 	store.MaxWriteCacheBytes = options.MaxWriteCacheBytes
 	store.MaxWriteCacheTenants = options.MaxWriteCacheTenants
 	store.SnapshotLoadConcurrency = options.SnapshotLoadConcurrency

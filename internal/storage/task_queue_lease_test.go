@@ -176,45 +176,71 @@ func TestShutdownTasksCancelsIndexRebuild(t *testing.T) {
 }
 
 func TestTryAcquireMaintenanceBoundsTenantAndGlobalConcurrency(t *testing.T) {
-	store := NewTenantStore(NewMemoryStore(), "test")
-	releaseTenant, err := store.TryAcquireMaintenance("tenant-a")
-	if err != nil {
-		t.Fatalf("acquire tenant-a: %v", err)
-	}
-	if _, err := store.TryAcquireMaintenance("tenant-a"); !errors.Is(err, ErrMaintenanceBusy) {
-		t.Fatalf("second tenant-a acquire err = %v, want ErrMaintenanceBusy", err)
-	}
-	releaseTenant()
+	for _, tt := range []struct {
+		name        string
+		limit, want int
+		options     bool
+	}{
+		{"default", 0, 8, false}, {"options_default", 0, 8, true},
+		{"one", 1, 1, true}, {"three", 3, 3, true}, {"sixteen", 16, 16, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var store *TenantStore
+			if tt.options {
+				store = NewTenantStoreWithOptions(NewMemoryStore(), "test", TenantStoreOptions{MaxMaintenanceConcurrent: tt.limit})
+			} else {
+				store = NewTenantStore(NewMemoryStore(), "test")
+			}
+			defer store.ShutdownTasks(context.Background())
+			if cap(store.taskResidentSlots) != 4 {
+				t.Fatalf("execution capacity changed resident-data limit: %d", cap(store.taskResidentSlots))
+			}
+			releaseTenant, err := store.TryAcquireMaintenance("tenant-a")
+			if err != nil {
+				t.Fatalf("acquire tenant-a: %v", err)
+			}
+			if _, err := store.TryAcquireMaintenance("tenant-a"); !errors.Is(err, ErrMaintenanceBusy) {
+				t.Fatalf("second tenant-a acquire err = %v, want ErrMaintenanceBusy", err)
+			}
+			releaseTenant()
 
-	tenantIDs := make([]string, 0, defaultTaskExecutionLimit+1)
-	usedStripes := map[int]struct{}{}
-	for i := 0; len(tenantIDs) < defaultTaskExecutionLimit+1; i++ {
-		tenantID := fmt.Sprintf("tenant-%d", i)
-		stripe := taskTenantStripe(tenantID, len(store.taskTenantSlots))
-		if _, exists := usedStripes[stripe]; exists {
-			continue
-		}
-		usedStripes[stripe] = struct{}{}
-		tenantIDs = append(tenantIDs, tenantID)
-	}
-	releases := make([]func(), 0, defaultTaskExecutionLimit)
-	for _, tenantID := range tenantIDs[:defaultTaskExecutionLimit] {
-		release, err := store.TryAcquireMaintenance(tenantID)
-		if err != nil {
-			t.Fatalf("acquire %s: %v", tenantID, err)
-		}
-		releases = append(releases, release)
-	}
-	if _, err := store.TryAcquireMaintenance(tenantIDs[defaultTaskExecutionLimit]); !errors.Is(err, ErrMaintenanceBusy) {
-		t.Fatalf("global overflow acquire err = %v, want ErrMaintenanceBusy", err)
-	}
-	for _, release := range releases {
-		release()
-	}
-	if release, err := store.TryAcquireMaintenance(tenantIDs[defaultTaskExecutionLimit]); err != nil {
-		t.Fatalf("acquire after release: %v", err)
-	} else {
-		release()
+			tenantIDs := make([]string, 0, tt.want+1)
+			usedStripes := map[int]struct{}{}
+			for i := 0; len(tenantIDs) < tt.want+1; i++ {
+				tenantID := fmt.Sprintf("tenant-%d", i)
+				stripe := taskTenantStripe(tenantID, len(store.taskTenantSlots))
+				if _, exists := usedStripes[stripe]; exists {
+					continue
+				}
+				usedStripes[stripe] = struct{}{}
+				tenantIDs = append(tenantIDs, tenantID)
+			}
+			releases := make([]func(), 0, tt.want)
+			defer func() {
+				for _, release := range releases {
+					release()
+				}
+			}()
+			for _, tenantID := range tenantIDs[:tt.want] {
+				release, err := store.TryAcquireMaintenance(tenantID)
+				if err != nil {
+					t.Fatalf("acquire %s: %v", tenantID, err)
+				}
+				releases = append(releases, release)
+			}
+			if _, err := store.TryAcquireMaintenance(tenantIDs[tt.want]); !errors.Is(err, ErrMaintenanceBusy) {
+				t.Fatalf("global overflow acquire err = %v, want ErrMaintenanceBusy", err)
+			}
+			for _, release := range releases {
+				release()
+			}
+			releases = nil
+			if release, err := store.TryAcquireMaintenance(tenantIDs[tt.want]); err != nil {
+				t.Fatalf("acquire after release: %v", err)
+			} else {
+				release()
+			}
+		})
 	}
 }
 

@@ -267,6 +267,59 @@ func TestLoadRejectsNegativeDurations(t *testing.T) {
 	}
 }
 
+func TestLoadMaintenanceMaxConcurrent(t *testing.T) {
+	for _, tt := range []struct {
+		value string
+		want  int
+	}{
+		{"", 8}, {"1", 1}, {"2", 2}, {"8", 8}, {"16", 16},
+		{"0", 0}, {"-1", 0}, {"1.5", 0}, {"invalid", 0}, {"999999999999999999999999", 0},
+	} {
+		t.Run(tt.value, func(t *testing.T) {
+			setLocalConfigEnv(t)
+			t.Setenv("GRAPHDB_MAINTENANCE_MAX_CONCURRENT", tt.value)
+			cfg, err := Load()
+			if tt.want == 0 {
+				if err == nil || !strings.Contains(err.Error(), "GRAPHDB_MAINTENANCE_MAX_CONCURRENT") {
+					t.Fatalf("invalid maintenance capacity accepted: %v", err)
+				}
+				return
+			}
+			if err != nil || cfg.MaintenanceMaxConcurrent != tt.want {
+				t.Fatalf("capacity=%d err=%v want=%d", cfg.MaintenanceMaxConcurrent, err, tt.want)
+			}
+			if cfg.GCWorkers != 4 {
+				t.Fatalf("maintenance capacity changed GC worker default: %d", cfg.GCWorkers)
+			}
+		})
+	}
+}
+
+func TestLoadGCWorkers(t *testing.T) {
+	for _, tt := range []struct {
+		value string
+		want  int
+	}{
+		{"", 4}, {"1", 1}, {"2", 2}, {"4", 4}, {"16", 16},
+		{"0", 0}, {"-1", 0}, {"1.5", 0}, {"invalid", 0},
+	} {
+		t.Run(tt.value, func(t *testing.T) {
+			setLocalConfigEnv(t)
+			t.Setenv("GRAPHDB_GC_WORKERS", tt.value)
+			cfg, err := Load()
+			if tt.want == 0 {
+				if err == nil || !strings.Contains(err.Error(), "GRAPHDB_GC_WORKERS") {
+					t.Fatalf("invalid workers accepted: %v", err)
+				}
+				return
+			}
+			if err != nil || cfg.GCWorkers != tt.want {
+				t.Fatalf("workers=%d err=%v want=%d", cfg.GCWorkers, err, tt.want)
+			}
+		})
+	}
+}
+
 func TestLoadAllowsZeroDurations(t *testing.T) {
 	setLocalConfigEnv(t)
 	t.Setenv("GRAPHDB_POLL_INTERVAL", "0")
@@ -717,6 +770,8 @@ func setLocalConfigEnv(t *testing.T) {
 	t.Setenv("GRAPHDB_SLOW_QUERY_THRESHOLD", "")
 	t.Setenv("GRAPHDB_INDEX_HEALTH_INTERVAL", "")
 	t.Setenv("GRAPHDB_MAINTENANCE_INTERVAL", "")
+	t.Setenv("GRAPHDB_MAINTENANCE_MAX_CONCURRENT", "")
+	t.Setenv("GRAPHDB_GC_WORKERS", "")
 	t.Setenv("GRAPHDB_TENANT_USAGE_CACHE_TTL", "")
 	t.Setenv("GRAPHDB_READER_CATCHUP_TIMEOUT", "")
 	t.Setenv("GRAPHDB_READINESS_TIMEOUT", "")

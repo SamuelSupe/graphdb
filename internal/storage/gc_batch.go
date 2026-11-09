@@ -12,6 +12,8 @@ import (
 const gcBatchDeletes = 4096
 
 func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOptions) (report GCReport, err error) {
+	started := time.Now()
+	initialCursor := options.CheckpointCursor
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.gc", tenantTraceAttr(tenantID))
 	defer func() { endStorageSpan(span, err) }()
 	if s.localFileStore() == nil {
@@ -97,6 +99,14 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 		if err != nil {
 			return report, err
 		}
+		// Yield only at a resumable boundary, never at an initial listing
+		// handoff with no progress. Otherwise every retry could spend its budget
+		// loading the same roots without ever visiting an object.
+		if !options.replicated && options.MaxDuration > 0 && time.Since(started) >= options.MaxDuration &&
+			batch.Checkpoint.Paused && batch.Checkpoint.NextCursor != "" &&
+			(s.gcCursorAdvanced(tenantID, initialCursor, batch.Checkpoint.NextCursor) || used > 0) {
+			return report, nil
+		}
 		if listing := batch.listing; listing != nil {
 			if maxDeletes > 0 && used >= maxDeletes {
 				return report, nil
@@ -114,7 +124,7 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 			return report, err
 		}
 		next := batch.Checkpoint.NextCursor
-		if next == "" || next <= options.CheckpointCursor {
+		if next == "" || (!s.gcCursorAdvanced(tenantID, options.CheckpointCursor, next) && batch.Checkpoint.Deleted+batch.Checkpoint.Planned == 0) {
 			return report, fmt.Errorf("gc checkpoint did not advance from %q", options.CheckpointCursor)
 		}
 		options.CheckpointCursor = next
@@ -132,6 +142,27 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 	}
 }
 
+// A snapshot group visits sharded/vN/... before its padded flat snapshot key.
+// Raw object-key order reverses at the anchor and at decimal boundaries (v9 ->
+// v10). Compare traversal positions, while still rejecting a genuinely stalled
+// scan. Orphan-snapshot and other prefix cursors keep their existing order.
+func (s *TenantStore) gcCursorAdvanced(tenant, previous, next string) bool {
+	position := func(cursor string) string {
+		prefix := s.snapshotPrefix(tenant)
+		if version, ok := shardedSnapshotVersionFromCursor(prefix, cursor); ok {
+			child := strings.TrimPrefix(cursor, s.snapshotVersionPrefix(tenant, version)+"/")
+			return s.snapshotKey(tenant, version) + "/0/" + child
+		}
+		if strings.HasPrefix(cursor, prefix) && !strings.Contains(strings.TrimPrefix(cursor, prefix), "/") {
+			if _, ok := snapshotIdentityFromKey(cursor); ok {
+				return cursor + "/1"
+			}
+		}
+		return cursor
+	}
+	return position(next) > position(previous)
+}
+
 func mergeGCReport(total *GCReport, batch GCReport) {
 	if total.TenantID == "" {
 		*total = batch
@@ -145,6 +176,7 @@ func mergeGCReport(total *GCReport, batch GCReport) {
 	total.DeletedImportSources += batch.DeletedImportSources
 	total.DeletedIndexTasks += batch.DeletedIndexTasks
 	total.DeletedEntityRecords += batch.DeletedEntityRecords
+	total.DeletedIndexObjects += batch.DeletedIndexObjects
 	total.ReaderWatermarkVersion = batch.ReaderWatermarkVersion
 	total.ReaderWatermarkReaders = batch.ReaderWatermarkReaders
 	total.ReaderWatermarkIgnored = batch.ReaderWatermarkIgnored
@@ -171,6 +203,7 @@ func mergeGCReport(total *GCReport, batch GCReport) {
 	cp, bp := &total.Checkpoint, batch.Checkpoint
 	cp.NextCursor, cp.LastKey = bp.NextCursor, bp.LastKey
 	cp.ScannedKeys += bp.ScannedKeys
+	cp.VisitedObjects += bp.VisitedObjects
 	cp.DeferredFiles += bp.DeferredFiles
 	cp.SkippedByCursor += bp.SkippedByCursor
 	cp.Deleted += bp.Deleted

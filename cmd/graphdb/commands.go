@@ -168,6 +168,7 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		IngestService:         apiIngestService,
 		Observability:         obs,
 		UsageCacheTTL:         cfg.TenantUsageCacheTTL,
+		GCWorkers:             cfg.GCWorkers,
 		CommitNoop:            cfg.CommitNoop,
 	}
 	var cluster *ha.Cluster
@@ -358,6 +359,8 @@ Environment:
   GRAPHDB_SLOW_QUERY_THRESHOLD=500ms
   GRAPHDB_INDEX_HEALTH_INTERVAL=30s
   GRAPHDB_MAINTENANCE_INTERVAL=30s
+  GRAPHDB_MAINTENANCE_MAX_CONCURRENT=8
+  GRAPHDB_GC_WORKERS=4
   GRAPHDB_TENANT_USAGE_CACHE_TTL=60s
   GRAPHDB_READER_CACHE_IDLE_TTL=15m
   GRAPHDB_READER_CACHE_MAX_TENANTS=64

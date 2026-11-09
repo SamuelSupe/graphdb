@@ -235,7 +235,7 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		taskQueueSlots:           make(chan struct{}, defaultTaskQueueLimit),
 		taskExecutionSlots:       make(chan struct{}, defaultTaskExecutionLimit),
 		taskBackupSlots:          make(chan struct{}, 2),
-		taskResidentSlots:        make(chan struct{}, defaultTaskExecutionLimit),
+		taskResidentSlots:        make(chan struct{}, defaultTaskResidentLimit),
 		taskTenantSlots:          newTaskTenantSlots(defaultTaskTenantStripes),
 		InstanceID:               instanceID,
 		ReaderID:                 instanceID,

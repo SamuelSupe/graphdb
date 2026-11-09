@@ -48,6 +48,7 @@ func newGCCheckpointRunner(options GCOptions) *gcCheckpointRunner {
 // A single object is always allowed so a large object cannot stall the cursor.
 func (r *gcCheckpointRunner) visit(object ObjectInfo) error {
 	if r.options.listings == nil {
+		r.checkpoint.VisitedObjects++
 		return nil
 	}
 	if r.visited > 0 && (r.visited >= 512 || r.bytes >= gcBatchBytes || (!r.options.replicated && time.Since(r.started) >= gcBatchDuration)) {
@@ -55,6 +56,7 @@ func (r *gcCheckpointRunner) visit(object ObjectInfo) error {
 		return errGCPaused
 	}
 	r.visited++
+	r.checkpoint.VisitedObjects++
 	r.bytes += object.Size
 	return nil
 }

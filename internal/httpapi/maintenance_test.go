@@ -463,6 +463,17 @@ func TestMaintenanceHistoricalObjectsDoNotRetriggerCompactForOneNewCommit(t *tes
 	}
 }
 
+func TestMaintenancePassesGCWorkersToRunner(t *testing.T) {
+	server := &Server{Store: storage.NewTenantStore(storage.NewMemoryStore(), "test"), Mode: "all", GCWorkers: 3}
+	runner := server.maintenanceRuntime()
+	if runner.GCWorkers != 3 {
+		t.Fatalf("GC worker setting was lost: %d", runner.GCWorkers)
+	}
+	if server.maintenanceRuntime() != runner {
+		t.Fatal("maintenance runtime recreated")
+	}
+}
+
 func TestMaintenanceRunsGCOnConfiguredInterval(t *testing.T) {
 	ctx := context.Background()
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")

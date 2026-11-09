@@ -14,7 +14,10 @@ type Runner struct {
 		CommitTailRecoveryReason(string) (storage.BackpressureReason, bool)
 		WakeTenantAfterRecovery(context.Context, string) error
 	}
-	Store       *storage.TenantStore
+	Store *storage.TenantStore
+	// GCWorkers bounds background GC dispatch across tenants. Zero uses four
+	// workers for callers constructing Runner directly. Set before Start.
+	GCWorkers   int
 	Usage       func(context.Context, string) (storage.TenantUsageReport, error)
 	Audit       func(event, tenant string, err error, fields map[string]any)
 	maintenance state
@@ -42,11 +45,15 @@ type state struct {
 	mu             sync.Mutex
 	lastGC         map[string]time.Time
 	gcCursor       map[string]string
+	gcWork         map[string]*gcWorkState
+	gcQueue        []string
+	gcWake         chan struct{}
+	gcOnce         sync.Once
+	gcStarted      bool
 }
 
 const (
-	defaultMaintenanceGCMaxDeletes = 256
-	autoCompactObjectMinTail       = 16
+	autoCompactObjectMinTail = 16
 )
 
 type MaintenanceReport struct {
@@ -93,6 +100,20 @@ func (s *Runner) Start(ctx context.Context, interval time.Duration) {
 	if interval <= 0 || s.Store == nil {
 		return
 	}
+	s.maintenance.gcOnce.Do(func() {
+		s.maintenance.mu.Lock()
+		workers := s.GCWorkers
+		if workers <= 0 {
+			workers = 4
+		}
+		for range workers {
+			if !s.Store.StartBackground(ctx, s.runGCWorker) {
+				break
+			}
+			s.maintenance.gcStarted = true
+		}
+		s.maintenance.mu.Unlock()
+	})
 	s.Store.StartBackground(ctx, func(ctx context.Context) {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
@@ -174,7 +195,7 @@ func (s *Runner) maintainTenant(ctx context.Context, tenantID string, now time.T
 		}
 	}
 	manifest = s.maybeAutoCompact(ctx, tenantID, manifest, config.Maintenance, report, &tenantReport)
-	s.maybeRunGC(ctx, tenantID, now, config.Maintenance, report, &tenantReport)
+	s.scheduleGC(ctx, tenantID, now, config.Maintenance, report, &tenantReport)
 	tenantReport.StorageFindings = s.storageLayoutFindings(ctx, tenantID, config.Maintenance, report)
 	s.RebuildIndexesIfNeeded(ctx, tenantID, config.Indexes, report, &tenantReport)
 	tenantReport.Manifest = manifest.Version
@@ -290,45 +311,6 @@ func (s *Runner) CompactDecision(ctx context.Context, tenantID string, manifest 
 	return CompactDecision{}
 }
 
-func (s *Runner) maybeRunGC(ctx context.Context, tenantID string, now time.Time, config storage.TenantMaintenanceConfig, report *MaintenanceReport, tenantReport *TenantMaintenanceReport) {
-	if config.GCIntervalSeconds == nil || *config.GCIntervalSeconds <= 0 {
-		return
-	}
-	interval := time.Duration(*config.GCIntervalSeconds) * time.Second
-	if !s.gcDue(tenantID, now, interval) {
-		return
-	}
-	ctx, release, ok := s.enterScheduledMaintenance(ctx, tenantID, "gc", report, tenantReport)
-	if !ok {
-		return
-	}
-	defer release()
-	keepSnapshots := intValue(config.KeepSnapshots, 1)
-	gcReport, err := s.Store.RunGC(ctx, tenantID, storage.GCOptions{
-		KeepSnapshots:       keepSnapshots,
-		DeadLetterMaxAge:    time.Duration(int64Value(config.DeadLetterMaxAgeSeconds, 0)) * time.Second,
-		TaskMaxAge:          time.Duration(int64Value(config.TaskMaxAgeSeconds, 0)) * time.Second,
-		CleanupIndexOrphans: boolPtrValue(config.CleanupIndexOrphans, true),
-		CheckpointCursor:    s.gcCursor(tenantID),
-		MaxDeletes:          defaultMaintenanceGCMaxDeletes,
-	})
-	if err != nil {
-		report.addError(tenantID, "gc", err)
-		s.auditError("maintenance_gc_failed", tenantID, err, map[string]any{"keep_snapshots": keepSnapshots})
-		return
-	}
-	s.markGC(tenantID, now, gcReport.Checkpoint)
-	report.GCRuns++
-	tenantReport.GCRun = true
-	s.auditInfo("maintenance_gc_completed", tenantID, map[string]any{
-		"manifest_version":    gcReport.ManifestVersion,
-		"deleted_snapshots":   gcReport.DeletedSnapshots,
-		"deleted_deadletters": gcReport.DeletedDeadLetters,
-		"deleted_tasks":       gcReport.DeletedTasks,
-		"deleted_commits":     gcReport.CommitCleanup.Deleted,
-	})
-}
-
 func (s *Runner) RebuildIndexesIfNeeded(ctx context.Context, tenantID string, config storage.TenantIndexConfig, report *MaintenanceReport, tenantReport *TenantMaintenanceReport) {
 	autoRebuild := boolValue(config.AutoRebuild)
 	rebuildOnStale := boolValue(config.RebuildOnStale)
@@ -417,46 +399,6 @@ func (s *Runner) storageLayoutFindings(ctx context.Context, tenantID string, con
 		}
 	}
 	return findings
-}
-
-func (s *Runner) gcDue(tenantID string, now time.Time, interval time.Duration) bool {
-	state := &s.maintenance
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if state.gcCursor[tenantID] != "" {
-		return true
-	}
-	last, ok := state.lastGC[tenantID]
-	return !ok || !now.Before(last.Add(interval))
-}
-
-func (s *Runner) gcCursor(tenantID string) string {
-	state := &s.maintenance
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	return state.gcCursor[tenantID]
-}
-
-func (s *Runner) markGC(tenantID string, now time.Time, checkpoint storage.GCCheckpoint) {
-	state := &s.maintenance
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if state.lastGC == nil {
-		state.lastGC = map[string]time.Time{}
-	}
-	if state.gcCursor == nil {
-		state.gcCursor = map[string]string{}
-	}
-	if checkpoint.Paused && checkpoint.NextCursor != "" {
-		state.gcCursor[tenantID] = checkpoint.NextCursor
-		return
-	}
-	delete(state.gcCursor, tenantID)
-	if checkpoint.DeferredFiles > 0 {
-		delete(state.lastGC, tenantID)
-		return
-	}
-	state.lastGC[tenantID] = now
 }
 
 func (r *MaintenanceReport) addError(tenantID string, action string, err error) {

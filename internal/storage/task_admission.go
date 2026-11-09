@@ -9,9 +9,12 @@ import (
 )
 
 const (
-	defaultTaskExecutionLimit = 4
+	defaultTaskExecutionLimit = 8
 	defaultTaskQueueLimit     = 128
 	defaultTaskTenantStripes  = 64
+	// Waiting imports/restores can retain decoded data after releasing execution
+	// capacity. Keep their memory admission independent of the execution limit.
+	defaultTaskResidentLimit = 4
 )
 
 var ErrMaintenanceBusy = errors.New("maintenance execution capacity is busy")

@@ -45,6 +45,7 @@ type Server struct {
 	IngestService         IngestService
 	Observability         *observability.Observability
 	UsageCacheTTL         time.Duration
+	GCWorkers             int
 	CommitNoop            bool
 	maintenance           *maintenance.Runner
 	maintenanceOnce       sync.Once

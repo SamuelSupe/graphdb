@@ -83,6 +83,8 @@ type Config struct {
 	SlowQueryThreshold                time.Duration
 	IndexHealthInterval               time.Duration
 	MaintenanceInterval               time.Duration
+	MaintenanceMaxConcurrent          int
+	GCWorkers                         int
 	TenantUsageCacheTTL               time.Duration
 	ReaderCatchupTimeout              time.Duration
 	ReadinessTimeout                  time.Duration
@@ -182,6 +184,8 @@ func Load() (Config, error) {
 		SlowQueryThreshold:                500 * time.Millisecond,
 		IndexHealthInterval:               30 * time.Second,
 		MaintenanceInterval:               30 * time.Second,
+		MaintenanceMaxConcurrent:          8,
+		GCWorkers:                         4,
 		TenantUsageCacheTTL:               60 * time.Second,
 		ReaderCatchupTimeout:              20 * time.Second,
 		ReadinessTimeout:                  2 * time.Second,
@@ -378,6 +382,18 @@ func Load() (Config, error) {
 	}
 	if err := loadDurationEnv("GRAPHDB_MAINTENANCE_INTERVAL", &cfg.MaintenanceInterval); err != nil {
 		return Config{}, err
+	}
+	if err := loadIntEnv("GRAPHDB_MAINTENANCE_MAX_CONCURRENT", &cfg.MaintenanceMaxConcurrent); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaintenanceMaxConcurrent < 1 {
+		return Config{}, fmt.Errorf("GRAPHDB_MAINTENANCE_MAX_CONCURRENT must be >= 1")
+	}
+	if err := loadIntEnv("GRAPHDB_GC_WORKERS", &cfg.GCWorkers); err != nil {
+		return Config{}, err
+	}
+	if cfg.GCWorkers < 1 {
+		return Config{}, fmt.Errorf("GRAPHDB_GC_WORKERS must be >= 1")
 	}
 	if err := loadDurationEnv("GRAPHDB_TENANT_USAGE_CACHE_TTL", &cfg.TenantUsageCacheTTL); err != nil {
 		return Config{}, err
