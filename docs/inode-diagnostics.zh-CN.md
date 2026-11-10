@@ -39,7 +39,7 @@ sum by (instance, operation) (
 | `graphdb_local_parent_prune_dropped_total` | 延期集合已满而未能记录新父目录的次数；可能重复遇到同一目录，不能当作唯一残留目录数 |
 | `graphdb_local_temp_files_total{outcome}` | 普通对象写入的临时文件 `created`、`published`、失败后成功 `removed`、`cleanup_failed` 次数 |
 
-若文件删除很多而目录删除很少，同时 `busy/budget` 及延期队列持续上升，说明目录回收受并发 I/O 或时间预算影响。`dropped_total` 持续增长表示有一部分目录未进入重试集合，需要核实历史空目录占用。不能根据计数器直接删除版本目录；原有离线 `cleanup-storage` 工具的停机、目录所有权与引用安全要求仍适用。
+若文件删除很多而目录删除很少，同时 `busy/budget` 及延期队列持续上升，说明目录回收受并发 I/O 或时间预算影响。`dropped_total` 持续增长表示有一部分目录未进入重试集合，可结合下述历史空目录扫描进度判断。不能根据计数器直接删除版本目录；原有离线 `cleanup-storage` 工具的停机、目录所有权与引用安全要求仍适用。
 
 ```promql
 sum by (instance, outcome) (rate(graphdb_local_parent_prune_total[5m]))
@@ -47,6 +47,30 @@ graphdb_local_parent_prune_pending
 increase(graphdb_local_parent_prune_dropped_total[5m])
 increase(graphdb_local_temp_files_total{outcome="cleanup_failed"}[5m])
 ```
+
+## 历史空目录的在线续跑清理
+
+单机 writer/all 开启后台维护时，独立的单 worker 会扫描 `<prefix>/tenants`，不依赖租户清单、对象 GC 的进度或本进程的删除记录。`GRAPHDB_EMPTY_DIRECTORY_GC_INTERVAL` 默认 `250ms`，表示每批完成后让行的时间；调大可降低扫描负载，设置为 `0` 关闭，重启生效。`GRAPHDB_MAINTENANCE_INTERVAL=0` 同样关闭此后台工作；reader、Raft 和非本地存储不执行。它不占共享维护任务池，不随 `GRAPHDB_GC_WORKERS` 增加并发；租户对象保留策略不影响空目录回收。
+
+- 每批最多 256 个扫描步骤、16 次成功 rmdir，目标工作预算 20ms；目录流分块读取，不为历史目录全量排序或建立全树清单。最多保留 64 层遍历状态/目录句柄。检查点最大 1MiB。
+- 只递归租户的 `indexes`、`snapshots`、`commits` 子树；保留租户根及这三个入口目录，不扫描 WAL、ingest、task、backup、Raft、恢复控制目录或隐藏路径，不跟随符号链接、不跨文件系统。普通文件（包括孤儿文件和临时文件）完全不删除，有效对象的引用和保留规则不变。
+- 删除前重新验证路径、设备和 inode 身份，使用 **rmdir** 确认目录确实为空。在线读写仍持有原有共享 I/O 许可；清理只尝试立即取得独占许可，繁忙就让行，不排入全局独占等待队列。未完成的目录持久化屏障和正在替换的目录也会阻止本批删除；批次间不持有目录扫描 pin。
+- 检查点为数据目录根下的 `.graphdb-empty-directory-gc.json`，不进入对象列表和复制快照。进度约每 5 秒、整轮结束及正常关闭时原子保存；重启恢复到最近保存位置。Linux 保存目录 cookie 和预读名称；其他平台分批重放当前目录，目录顺序变化造成的遗漏留给下一轮。检查点损坏/不兼容时只停止并报告清理错误，不影响普通读写，也不会据此执行删除。
+- 一轮结束后等待 5 分钟再扫描，补查并发变更或上轮遗漏。崩溃可能重放最近数秒的工作；每次仍重新确认空目录。清理不等待对象写入背压，也不降低写入背压阈值。rmdir 不增加额外目录 fsync；掉电最多使空目录重新出现，由后续扫描回收。
+
+20ms 是协作式预算，**不能打断正在执行的文件系统调用**，检查点落盘也可能超过该时间。清理仍消耗少量磁盘 I/O；持续繁忙时会延期。inode 完全耗尽时检查点临时文件可能创建失败，但已执行的空目录删除不会回滚，进程内进度保留以便重试。该机制不能回收仍被引用的非空索引文件，不能保证某个时刻的 inode 余量。
+
+| 指标 | 含义 |
+| --- | --- |
+| `graphdb_empty_directory_gc_batches_total{outcome}` | 每批 `paused/busy/completed/idle/canceled/error/disabled` 结果 |
+| `graphdb_empty_directory_gc_scanned_entries_total` | 检查的目录项数（包含文件和重复访问），不是存量统计 |
+| `graphdb_empty_directory_gc_visited_directories_total` | 成功打开扫描的目录次数 |
+| `graphdb_empty_directory_gc_deleted_directories_total` | 实际成功 rmdir 数，也计入 `local_entries_total`，两者不能相加 |
+| `graphdb_empty_directory_gc_protected_entries_total` | 命名空间、符号链接、设备或深度等保护导致的跳过次数 |
+| `graphdb_empty_directory_gc_resumes_total` | 从未完成检查点恢复的次数 |
+| `graphdb_empty_directory_gc_depth` / `graphdb_empty_directory_gc_passes` | 当前遍历深度 / 已完成轮数；轮数随检查点恢复 |
+
+搜索日志 `maintenance_empty_directory_gc_progress`（最多每 30 秒汇总一次）、`maintenance_empty_directory_gc_completed`、`maintenance_empty_directory_gc_failed`。`scanned_entries`、`visited_directories`、`deleted_directories`、`busy_batches` 是上次日志以来的累计，`depth`、`passes`、`cursor` 是当前进度。用 `gc_trace_id` 关联 `graphdb.storage.gc.empty_directories` span；没有逐目录日志或高基数指标标签。所有指标读取内存，不触发目录遍历。
 
 ## GC 扫过什么，为什么保留
 

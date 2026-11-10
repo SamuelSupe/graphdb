@@ -63,13 +63,14 @@ var pruneOutcomes = [...]string{"completed", "busy", "budget", "canceled", "erro
 var tempOutcomes = [...]string{"created", "published", "removed", "cleanup_failed"}
 
 type inodeMetrics struct {
-	files        [len(inodeKinds)][len(inodeOperations)]atomic.Uint64
-	directories  [len(inodeKinds)][len(inodeOperations)]atomic.Uint64
-	temp         [len(tempOutcomes)]atomic.Uint64
-	prune        [len(pruneOutcomes)]atomic.Uint64
-	pruneDropped atomic.Uint64
-	gcObjects    [len(inodeKinds)][len(gcObjectOutcomes)]atomic.Uint64
-	gcRuns       [4]atomic.Uint64 // completed, paused, error, dry_run
+	emptyDirectories emptyDirectoryMetrics
+	files            [len(inodeKinds)][len(inodeOperations)]atomic.Uint64
+	directories      [len(inodeKinds)][len(inodeOperations)]atomic.Uint64
+	temp             [len(tempOutcomes)]atomic.Uint64
+	prune            [len(pruneOutcomes)]atomic.Uint64
+	pruneDropped     atomic.Uint64
+	gcObjects        [len(inodeKinds)][len(gcObjectOutcomes)]atomic.Uint64
+	gcRuns           [4]atomic.Uint64 // completed, paused, error, dry_run
 }
 
 type gcFileChangesKey struct{}
@@ -171,6 +172,7 @@ func (s *TenantStore) WriteInodeMetrics(w io.Writer) {
 		return
 	}
 	m := &files.inodes
+	m.emptyDirectories.write(w)
 	fmt.Fprint(w, "# HELP graphdb_local_entries_total Observed object-file publications, replacements, unlinks and directory mkdir/rmdir calls; not an on-disk inventory.\n# TYPE graphdb_local_entries_total counter\n")
 	for k, kind := range inodeKinds {
 		for o, op := range inodeOperations {

@@ -133,6 +133,19 @@ shares this capacity. Imports/restores retaining data while waiting keep a
 separate limit of four. Maintenance memory budgets, build/encode concurrency
 and backup upload limits do not grow with the execution pool.
 
+Historical empty directories have a separate single background worker, enabled
+for standalone writers with maintenance enabled. `GRAPHDB_EMPTY_DIRECTORY_GC_INTERVAL`
+defaults to `250ms` of yielding after each batch; `0` disables it. Each batch has
+256 traversal steps, at most 16 successful directory removals and a cooperative
+20ms budget. Streaming directory traversal avoids full-directory sorting; bounded
+checkpoints resume across restarts, and complete passes repeat after five minutes.
+Only empty directories below tenant index, snapshot and commit roots are removed
+with `rmdir`. Files, root directories, WAL/control paths, symlinks and other
+filesystems remain protected. Cleanup never queues an exclusive IO waiter and
+defers to ongoing IO, publication barriers and directory replacement. Individual
+filesystem calls and checkpoint persistence can exceed the time budget. See the
+[inode diagnostics](inode-diagnostics.zh-CN.md) for progress metrics and logs.
+
 After a pass encounters files protected by active read views, automatic GC polls
 the old readers every 30 seconds without enumerating directories or acquiring a
 maintenance execution slot. New readers do not extend that wait. GC starts a

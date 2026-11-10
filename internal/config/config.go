@@ -86,6 +86,7 @@ type Config struct {
 	MaintenanceMaxConcurrent          int
 	MaintenanceBuildMaxConcurrent     int
 	GCWorkers                         int
+	EmptyDirectoryGCInterval          time.Duration
 	TenantUsageCacheTTL               time.Duration
 	ReaderCatchupTimeout              time.Duration
 	ReadinessTimeout                  time.Duration
@@ -188,6 +189,7 @@ func Load() (Config, error) {
 		MaintenanceMaxConcurrent:          8,
 		MaintenanceBuildMaxConcurrent:     4,
 		GCWorkers:                         4,
+		EmptyDirectoryGCInterval:          250 * time.Millisecond,
 		TenantUsageCacheTTL:               60 * time.Second,
 		ReaderCatchupTimeout:              20 * time.Second,
 		ReadinessTimeout:                  2 * time.Second,
@@ -398,6 +400,9 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT must be >= 1")
 	}
 	if err := loadIntEnv("GRAPHDB_GC_WORKERS", &cfg.GCWorkers); err != nil {
+		return Config{}, err
+	}
+	if err := loadDurationEnv("GRAPHDB_EMPTY_DIRECTORY_GC_INTERVAL", &cfg.EmptyDirectoryGCInterval); err != nil {
 		return Config{}, err
 	}
 	if cfg.GCWorkers < 1 {

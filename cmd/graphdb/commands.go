@@ -156,20 +156,21 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		apiIngestService = ingestService
 	}
 	api := &httpapi.Server{
-		Store:                 store,
-		Cache:                 cache,
-		Mode:                  cfg.Mode,
-		Admission:             admission,
-		ReadAdmission:         readAdmission,
-		WriteAdmission:        writeAdmission,
-		WriteExecutionTimeout: cfg.WriteExecutionTimeout,
-		ReaderCatchupTimeout:  cfg.ReaderCatchupTimeout,
-		ReadinessTimeout:      cfg.ReadinessTimeout,
-		IngestService:         apiIngestService,
-		Observability:         obs,
-		UsageCacheTTL:         cfg.TenantUsageCacheTTL,
-		GCWorkers:             cfg.GCWorkers,
-		CommitNoop:            cfg.CommitNoop,
+		Store:                    store,
+		Cache:                    cache,
+		Mode:                     cfg.Mode,
+		Admission:                admission,
+		ReadAdmission:            readAdmission,
+		WriteAdmission:           writeAdmission,
+		WriteExecutionTimeout:    cfg.WriteExecutionTimeout,
+		ReaderCatchupTimeout:     cfg.ReaderCatchupTimeout,
+		ReadinessTimeout:         cfg.ReadinessTimeout,
+		IngestService:            apiIngestService,
+		Observability:            obs,
+		UsageCacheTTL:            cfg.TenantUsageCacheTTL,
+		GCWorkers:                cfg.GCWorkers,
+		EmptyDirectoryGCInterval: cfg.EmptyDirectoryGCInterval,
+		CommitNoop:               cfg.CommitNoop,
 	}
 	var cluster *ha.Cluster
 	if cfg.Raft.Enabled {

@@ -320,6 +320,32 @@ func TestLoadGCWorkers(t *testing.T) {
 	}
 }
 
+func TestLoadEmptyDirectoryGCInterval(t *testing.T) {
+	for _, tt := range []struct {
+		value   string
+		want    time.Duration
+		invalid bool
+	}{
+		{"", 250 * time.Millisecond, false}, {"0", 0, false},
+		{"1s", time.Second, false}, {"-1s", 0, true}, {"invalid", 0, true},
+	} {
+		t.Run(tt.value, func(t *testing.T) {
+			setLocalConfigEnv(t)
+			t.Setenv("GRAPHDB_EMPTY_DIRECTORY_GC_INTERVAL", tt.value)
+			cfg, err := Load()
+			if tt.invalid {
+				if err == nil || !strings.Contains(err.Error(), "GRAPHDB_EMPTY_DIRECTORY_GC_INTERVAL") {
+					t.Fatalf("invalid interval accepted: %v", err)
+				}
+				return
+			}
+			if err != nil || cfg.EmptyDirectoryGCInterval != tt.want {
+				t.Fatalf("interval=%s want=%s err=%v", cfg.EmptyDirectoryGCInterval, tt.want, err)
+			}
+		})
+	}
+}
+
 func TestLoadMaintenanceBuildMaxConcurrent(t *testing.T) {
 	for _, tt := range []struct {
 		value string

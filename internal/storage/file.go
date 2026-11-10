@@ -30,6 +30,7 @@ type FileStore struct {
 	lockMu                 sync.Mutex
 	objectLocks            map[string]*fileObjectLock
 	inodes                 inodeMetrics
+	emptyDirectoryGC       emptyDirectorySweep
 }
 
 func (s *FileStore) Probe(ctx context.Context) error {
@@ -379,6 +380,9 @@ func validateFileStoreKey(key string) error {
 	if key == "" {
 		return nil
 	}
+	if key == emptyDirectoryCheckpoint || strings.HasPrefix(key, emptyDirectoryCheckpoint+"/") {
+		return fmt.Errorf("reserved object key %q", key)
+	}
 	if key == fileRestoreDirectory || strings.HasPrefix(key, fileRestoreDirectory+"/") || key == replicationDirectory || strings.HasPrefix(key, replicationDirectory+"/") || key == ".graphdb-raft" || strings.HasPrefix(key, ".graphdb-raft/") {
 		return fmt.Errorf("reserved object key %q", key)
 	}
@@ -495,6 +499,9 @@ func syncDir(dir string) error {
 // unfinished atomic writes are excluded from a complete application snapshot.
 func fileStoreInternalPath(key string) bool {
 	root, _, _ := strings.Cut(key, "/")
+	if root == emptyDirectoryCheckpoint {
+		return true
+	}
 	if root == replicationDirectory || root == fileRestoreDirectory || root == ".graphdb-raft" || root == ".graphdb.lock" || root == ".graphdb-runtime-restore.json" {
 		return true
 	}

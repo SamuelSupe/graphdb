@@ -17,10 +17,12 @@ type Runner struct {
 	Store *storage.TenantStore
 	// GCWorkers bounds background GC dispatch across tenants. Zero uses four
 	// workers for callers constructing Runner directly. Set before Start.
-	GCWorkers   int
-	Usage       func(context.Context, string) (storage.TenantUsageReport, error)
-	Audit       func(event, tenant string, err error, fields map[string]any)
-	maintenance state
+	GCWorkers int
+	// Zero disables historical empty-directory scanning for embedded callers.
+	EmptyDirectoryGCInterval time.Duration
+	Usage                    func(context.Context, string) (storage.TenantUsageReport, error)
+	Audit                    func(event, tenant string, err error, fields map[string]any)
+	maintenance              state
 }
 
 func (s *Runner) tenantUsage(ctx context.Context, tenant string) (storage.TenantUsageReport, error) {
@@ -101,6 +103,9 @@ func (s *Runner) Start(ctx context.Context, interval time.Duration) {
 		return
 	}
 	s.maintenance.gcOnce.Do(func() {
+		if s.EmptyDirectoryGCInterval > 0 {
+			s.Store.StartBackground(ctx, s.runEmptyDirectoryGC)
+		}
 		s.maintenance.mu.Lock()
 		workers := s.GCWorkers
 		if workers <= 0 {

@@ -31,28 +31,29 @@ type ClusterGate interface {
 }
 
 type Server struct {
-	Cluster               ClusterGate
-	Store                 *storage.TenantStore
-	Cache                 *storage.ReaderCache
-	Mode                  string
-	Admission             *QueryAdmission
-	ReadAdmission         *QueryAdmission
-	WriteAdmission        *WriteAdmission
-	WriteExecutionTimeout time.Duration
-	ReaderCatchupTimeout  time.Duration
-	ReadinessTimeout      time.Duration
-	QueryRegistry         *RunningQueryRegistry
-	IngestService         IngestService
-	Observability         *observability.Observability
-	UsageCacheTTL         time.Duration
-	GCWorkers             int
-	CommitNoop            bool
-	maintenance           *maintenance.Runner
-	maintenanceOnce       sync.Once
-	maintenanceWG         sync.WaitGroup
-	usageCache            *tenantUsageCache
-	acceptedHTTPLogCount  atomic.Uint64
-	lazyUnavailable       sync.Map
+	Cluster                  ClusterGate
+	Store                    *storage.TenantStore
+	Cache                    *storage.ReaderCache
+	Mode                     string
+	Admission                *QueryAdmission
+	ReadAdmission            *QueryAdmission
+	WriteAdmission           *WriteAdmission
+	WriteExecutionTimeout    time.Duration
+	ReaderCatchupTimeout     time.Duration
+	ReadinessTimeout         time.Duration
+	QueryRegistry            *RunningQueryRegistry
+	IngestService            IngestService
+	Observability            *observability.Observability
+	UsageCacheTTL            time.Duration
+	GCWorkers                int
+	EmptyDirectoryGCInterval time.Duration
+	CommitNoop               bool
+	maintenance              *maintenance.Runner
+	maintenanceOnce          sync.Once
+	maintenanceWG            sync.WaitGroup
+	usageCache               *tenantUsageCache
+	acceptedHTTPLogCount     atomic.Uint64
+	lazyUnavailable          sync.Map
 }
 
 type IngestService interface {
