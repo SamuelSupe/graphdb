@@ -363,12 +363,15 @@ func TestLocalRestoreRetainsEntityIndexLayout(t *testing.T) {
 		packBytes int64
 		packed    bool
 		ranges    bool
+		flat      bool
 	}{
-		{"records", true, 1 << 20, false, false},
-		{"packed", false, 1 << 20, true, false},
-		{"bounded-packs", false, 1, false, false},
-		{"ranges", false, 1 << 20, false, true},
-		{"ranges-records", true, 1 << 20, false, true},
+		{"records", true, 1 << 20, false, false, false},
+		{"packed", false, 1 << 20, true, false, false},
+		{"bounded-packs", false, 1, false, false, false},
+		{"ranges", false, 1 << 20, false, true, false},
+		{"ranges-records", true, 1 << 20, false, true, false},
+		{"flat-packed", false, 1 << 20, true, false, true},
+		{"flat-ranges", false, 1 << 20, false, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -383,6 +386,7 @@ func TestLocalRestoreRetainsEntityIndexLayout(t *testing.T) {
 			store.UseEntityRecordsForRead = tc.records
 			store.EntityPagePackMaxBytes = tc.packBytes
 			store.WriteIndexRangePages = tc.ranges
+			store.WriteIndexFlatLayout = tc.flat
 			entities := make([]graph.Entity, 32)
 			for i := range entities {
 				id := fmt.Sprintf("host:%02d", i)
@@ -420,6 +424,9 @@ func TestLocalRestoreRetainsEntityIndexLayout(t *testing.T) {
 			for _, page := range catalog.EntityPages {
 				for _, object := range page.Objects {
 					keys[object.Key] = true
+					if flat := logicalParquetObjectKey(object.Key) != object.Key; flat != tc.flat {
+						t.Errorf("restored index object layout changed: %s flat=%v want %v", object.Key, flat, tc.flat)
+					}
 				}
 			}
 			if packed := len(keys) < len(catalog.EntityPages); packed != tc.packed {

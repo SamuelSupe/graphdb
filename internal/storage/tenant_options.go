@@ -18,6 +18,7 @@ type TenantStoreOptions struct {
 	// of task execution and the shared memory budget. Set only at construction.
 	MaxMaintenanceBuildConcurrent int
 	MaxWriteCacheBytes            int64
+	WriteIndexFlatLayout          bool
 	WriteIndexRangePages          bool
 	WriteIndexAdjacencyPages      bool
 	WriteEntityRecords            bool
@@ -49,6 +50,7 @@ func NewTenantStoreWithOptions(objects ObjectStore, prefix string, options Tenan
 	store.SnapshotLoadConcurrency = options.SnapshotLoadConcurrency
 	store.SegmentLoadConcurrency = options.SegmentLoadConcurrency
 	store.WriteIndexRangePages = options.WriteIndexRangePages
+	store.WriteIndexFlatLayout = options.WriteIndexFlatLayout
 	store.WriteIndexAdjacencyPages = options.WriteIndexAdjacencyPages
 	store.WriteEntityRecords = options.WriteEntityRecords
 	store.UseEntityRecordsForRead = options.UseEntityRecordsForRead

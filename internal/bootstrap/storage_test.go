@@ -73,6 +73,23 @@ func TestStorageRuntimeLeavesHistoricalCleanupOffline(t *testing.T) {
 	}
 }
 
+func TestStorageRuntimeFlatIndexLayout(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
+			runtime, err := NewStorageRuntime(context.Background(), config.Config{
+				DataDir: t.TempDir(), Prefix: "graphdb", IndexFlatLayout: enabled,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer runtime.Close()
+			if runtime.Store.WriteIndexFlatLayout != enabled {
+				t.Fatalf("flat index layout = %v, want %v", runtime.Store.WriteIndexFlatLayout, enabled)
+			}
+		})
+	}
+}
+
 func TestStandaloneReopensExistingData(t *testing.T) {
 	cfg := config.Config{DataDir: t.TempDir(), Prefix: "graphdb", InstanceID: "standalone"}
 	ctx := context.Background()

@@ -6,6 +6,7 @@ import (
 )
 
 func (s *TenantStore) parquetSecondaryIndexIdentityFromKey(tenantID string, key string) (string, string, bool) {
+	key = logicalParquetObjectKey(key)
 	version, ok := s.parquetVersionFromKey(tenantID, key)
 	if !ok {
 		return "", "", false

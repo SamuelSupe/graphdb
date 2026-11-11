@@ -22,6 +22,7 @@ var inodeKinds = [...]string{
 }
 
 func inodeObjectKind(key string) int {
+	key = logicalParquetObjectKey(key)
 	switch {
 	case strings.Contains(key, "/indexes/"):
 		switch {

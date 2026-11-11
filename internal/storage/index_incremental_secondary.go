@@ -3,7 +3,6 @@ package storage
 import (
 	"context"
 	"fmt"
-	"path"
 	"sort"
 	"strings"
 	"time"
@@ -132,7 +131,7 @@ func (s *TenantStore) buildIncrementalSecondaryIndexes(ctx context.Context, tena
 			}
 		}
 
-		for _, group := range groups {
+		for _, group := range packNewIncrementalSecondaryGroups(groups) {
 			if !group.changed {
 				continue
 			}
@@ -300,5 +299,5 @@ func (s *TenantStore) rebaseParquetIndexObject(tenantID string, key string, vers
 	if suffix == key {
 		return "", false
 	}
-	return path.Join(s.parquetVersionPrefix(tenantID, version), suffix), true
+	return s.parquetVersionObjectKey(tenantID, version, suffix), true
 }

@@ -12,6 +12,22 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
 
+func persistedIndexObjectKeys(t *testing.T, store *TenantStore, tenant string, catalog IndexCatalog) map[string]struct{} {
+	t.Helper()
+	keys := indexObjectKeys(store, tenant, catalog)
+	for key := range keys {
+		_, err := store.Objects.Get(context.Background(), key)
+		// The reference mark set now includes both historical hash aliases;
+		// this fixture's writer creates just one of them.
+		if errors.Is(err, ErrNotFound) && isVersionedIndexCatalogKey(key) {
+			delete(keys, key)
+		} else if err != nil {
+			t.Fatalf("catalog object %s: %v", key, err)
+		}
+	}
+	return keys
+}
+
 func TestLocalGCWaitingForPinnedViewAllowsNewReads(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -185,7 +201,7 @@ func TestRebuildIndexesDefersOrphanIndexObjectCleanupToGC(t *testing.T) {
 		t.Fatalf("initial rebuild: %v", err)
 	}
 
-	initialKeys := indexObjectKeys(store, "tenant-a", initialCatalog)
+	initialKeys := persistedIndexObjectKeys(t, store, "tenant-a", initialCatalog)
 	for key := range initialKeys {
 		if _, err := store.Objects.Get(ctx, key); err != nil {
 			t.Fatalf("expected initial index object %s: %v", key, err)
@@ -240,7 +256,7 @@ func TestRebuildIndexesDefersOrphanCleanupWhenCatalogMissing(t *testing.T) {
 		t.Fatalf("initial rebuild: %v", err)
 	}
 
-	initialKeys := indexObjectKeys(store, "tenant-a", initialCatalog)
+	initialKeys := persistedIndexObjectKeys(t, store, "tenant-a", initialCatalog)
 	for key := range initialKeys {
 		if _, err := store.Objects.Get(ctx, key); err != nil {
 			t.Fatalf("expected initial index object %s: %v", key, err)
@@ -415,8 +431,8 @@ func TestCleanupRemovesVersionedParquetObjectsWhenConditionalDeleteUnsupported(t
 	if err != nil {
 		t.Fatalf("current rebuild parquet: %v", err)
 	}
-	oldKeys := indexObjectKeys(store, "tenant-a", previous)
-	currentKeys := indexObjectKeys(store, "tenant-a", current)
+	oldKeys := persistedIndexObjectKeys(t, store, "tenant-a", previous)
+	currentKeys := persistedIndexObjectKeys(t, store, "tenant-a", current)
 	store.Objects = unsupportedConditionalDeleteStore{ObjectStore: base}
 	if err := store.cleanupObsoleteIndexObjects(ctx, "tenant-a", IndexCatalog{}, current); err != nil {
 		t.Fatalf("cleanup obsolete parquet objects: %v", err)

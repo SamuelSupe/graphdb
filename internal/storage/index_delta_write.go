@@ -123,6 +123,7 @@ func indexObjectsReusable(s *TenantStore, tenantID string, objects []IndexObject
 }
 
 func (s *TenantStore) parquetObjectSuffix(tenantID string, key string) string {
+	key = logicalParquetObjectKey(key)
 	prefix := s.parquetVersionRootPrefix(tenantID) + "v"
 	if !strings.HasPrefix(key, prefix) {
 		return key

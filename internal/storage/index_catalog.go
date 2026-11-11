@@ -397,8 +397,18 @@ func (s *TenantStore) GetIndexCatalogSnapshot(ctx context.Context, tenantID stri
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return IndexCatalog{}, err
 	}
-	key := s.indexCatalogVersionHashKey(tenantID, version, contentHash)
-	data, _, err := s.Objects.GetWithMeta(ctx, key)
+	var data []byte
+	keys := s.indexCatalogVersionHashKeys(tenantID, version, contentHash)
+	for i, key := range keys {
+		readCtx := ctx
+		if i < len(keys)-1 {
+			readCtx = withExpectedObjectNotFound(ctx)
+		}
+		data, _, err = s.Objects.GetWithMeta(readCtx, key)
+		if !errors.Is(err, ErrNotFound) {
+			break
+		}
+	}
 	if err != nil {
 		return IndexCatalog{}, err
 	}

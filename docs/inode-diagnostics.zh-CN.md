@@ -32,6 +32,8 @@ sum by (instance, operation) (
 
 ## 空目录清理是否跟得上
 
+新版默认启用 `GRAPHDB_INDEX_FLAT_LAYOUT=true`；同批新增字段小分片合包也随升级自动生效。两者分别减少新目录与新文件，历史存量仍依赖 GC。多节点混合版本升级期间应显式关闭扁平写入，待全部相关节点升级后再统一开启。对比指标时按实例区分重启后的 counter，详见[文件布局与启用边界](index-flat-layout.zh-CN.md)。
+
 | 指标 | 含义 |
 | --- | --- |
 | `graphdb_local_parent_prune_total{outcome}` | 非空清理调用的结果：`completed`、`busy`、`budget`、`canceled`、`error`。`completed` 也可能表示父目录仍有有效文件，无需删除 |

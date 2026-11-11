@@ -214,6 +214,24 @@ file access and other caches. Validate the actual dataset with maintenance enabl
 
 ## Ingestion
 
+`GRAPHDB_INDEX_FLAT_LAYOUT=true` writes new versioned Parquet index objects and
+hashed catalogs directly under their version directory, using reversible,
+lowercase Base32hex filenames. Names exceeding 255 bytes retain the nested path.
+It defaults to `true`. During mixed-version upgrades, explicitly set it to
+`false` until every reader, writer, GC node and replica has been upgraded, then
+enable it consistently or remove the override. A standalone process can use the
+new default on its first upgraded startup. New binaries read both layouts regardless of this
+write flag. Existing objects are reused, not moved; disabling the flag does not
+make retained flat objects compatible with older binaries. Snapshot, WAL,
+adjacency-tree and dedicated reverse-index namespaces are unchanged.
+
+Incremental secondary-index updates also pack new small shards from the same
+field and update into at most 2048 postings, 64 logical shards and 8 MiB of
+estimated logical payload per new merged object. This applies independently of
+the flat-layout flag. Existing physical groups retain their rewrite boundary;
+an oversized single shard remains legal. No batching delay is added. See
+[layout, compatibility and inode validation](index-flat-layout.zh-CN.md).
+
 `GRAPHDB_INDEX_RANGE_PAGES=true` enables bounded ID range pages for entities,
 forward edges and reverse edges: at most 1024 records and an 8 MiB encoded target
 per file; one oversized record remains legal. The default is `false` for a staged

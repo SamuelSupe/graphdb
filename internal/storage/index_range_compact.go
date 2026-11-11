@@ -115,6 +115,7 @@ func (s *TenantStore) compactRangeSlice(ctx context.Context, tenant string, skip
 	worker.InstanceID = s.InstanceID
 	worker.maintenance = s.maintenance
 	worker.WriteIndexRangePages = true
+	worker.WriteIndexFlatLayout = s.WriteIndexFlatLayout
 	worker.WriteEntityRecords = false
 	defer worker.ShutdownTasks(context.Background())
 	defer func() { bytes = io.bytes.Load() }()

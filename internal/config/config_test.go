@@ -646,6 +646,23 @@ func TestLoadRangePagesRequireExplicitEnable(t *testing.T) {
 	}
 }
 
+func TestLoadFlatIndexLayoutDefaultsEnabledAndAllowsOptOut(t *testing.T) {
+	setLocalConfigEnv(t)
+	for _, value := range []string{"", "true", "false", "invalid"} {
+		t.Setenv("GRAPHDB_INDEX_FLAT_LAYOUT", value)
+		cfg, err := Load()
+		if value == "invalid" {
+			if err == nil {
+				t.Fatal("invalid flat-layout toggle accepted")
+			}
+			continue
+		}
+		if err != nil || cfg.IndexFlatLayout != (value != "false") {
+			t.Fatalf("flat-layout toggle %q: enabled=%v err=%v", value, cfg.IndexFlatLayout, err)
+		}
+	}
+}
+
 func TestLoadAdjacencyPagesRequireIndependentExplicitEnable(t *testing.T) {
 	setLocalConfigEnv(t)
 	t.Setenv("GRAPHDB_INDEX_RANGE_PAGES", "true")
@@ -865,6 +882,7 @@ func setLocalConfigEnv(t *testing.T) {
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_MAX_BYTES", "")
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_DIR", "")
 	t.Setenv("GRAPHDB_INDEX_ENTITY_RECORDS", "")
+	t.Setenv("GRAPHDB_INDEX_FLAT_LAYOUT", "")
 	t.Setenv("GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES", "")
 	t.Setenv("GRAPHDB_FAULT_OBJECT_READ_DELAY", "")
 	t.Setenv("GRAPHDB_OTLP_ENDPOINT", "")

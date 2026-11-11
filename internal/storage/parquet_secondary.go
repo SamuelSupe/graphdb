@@ -418,7 +418,7 @@ func (l *PersistedIndexLookup) ScanFieldIndexWithFilters(ctx context.Context, ki
 }
 
 func (s *TenantStore) loadParquetSecondaryIndexObject(ctx context.Context, tenantID string, version int64, spec IndexSpec) (SecondaryIndex, bool, error) {
-	fallback := IndexObject{Role: "postings", Key: s.parquetSecondaryIndexVersionKey(tenantID, version, spec.Kind, spec.Field), ContentHash: spec.ContentHash, SchemaHash: spec.SchemaHash}
+	fallback := IndexObject{Role: "postings", Key: logicalParquetObjectKey(s.parquetSecondaryIndexVersionKey(tenantID, version, spec.Kind, spec.Field)), ContentHash: spec.ContentHash, SchemaHash: spec.SchemaHash}
 	if object, ok := indexObjectByRole(spec.Objects, "postings"); ok && object.Key != "" {
 		if object.ContentHash == "" {
 			object.ContentHash = spec.ContentHash

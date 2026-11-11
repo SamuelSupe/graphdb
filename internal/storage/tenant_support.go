@@ -370,7 +370,7 @@ func (s *TenantStore) indexCatalogVersionHashKey(tenantID string, version int64,
 	if hash == "" {
 		return s.indexCatalogVersionKey(tenantID, version)
 	}
-	return path.Join(s.parquetVersionPrefix(tenantID, version), "catalogs", objectSegment(hash)+".parquet")
+	return s.parquetVersionObjectKey(tenantID, version, path.Join("catalogs", objectSegment(hash)+".parquet"))
 }
 
 func (s *TenantStore) indexDefinitionsKey(tenantID string) string {
@@ -414,27 +414,27 @@ func (s *TenantStore) edgeShardPrefix(tenantID string) string {
 }
 
 func (s *TenantStore) parquetEntityPageVersionKey(tenantID string, version int64, shard string) string {
-	return path.Join(s.parquetVersionPrefix(tenantID, version), "entities", "pages", objectSegment(shard)+".parquet")
+	return s.parquetVersionObjectKey(tenantID, version, path.Join("entities", "pages", objectSegment(shard)+".parquet"))
 }
 
 func (s *TenantStore) parquetEntityPagePackVersionKey(tenantID string, version int64, packID string) string {
-	return path.Join(s.parquetVersionPrefix(tenantID, version), "entities", "pages", "packs", objectSegment(packID)+".parquet")
+	return s.parquetVersionObjectKey(tenantID, version, path.Join("entities", "pages", "packs", objectSegment(packID)+".parquet"))
 }
 
 func (s *TenantStore) parquetSecondaryIndexVersionKey(tenantID string, version int64, kind string, field string) string {
-	return path.Join(s.parquetVersionPrefix(tenantID, version), "fields", objectSegment(kind), objectSegment(field)+".parquet")
+	return s.parquetVersionObjectKey(tenantID, version, path.Join("fields", objectSegment(kind), objectSegment(field)+".parquet"))
 }
 
 func (s *TenantStore) parquetSecondaryIndexShardVersionKey(tenantID string, version int64, kind string, field string, shard string) string {
-	return path.Join(s.parquetVersionPrefix(tenantID, version), "fields", objectSegment(kind), objectSegment(field), "shards", objectSegment(shard)+".parquet")
+	return s.parquetVersionObjectKey(tenantID, version, path.Join("fields", objectSegment(kind), objectSegment(field), "shards", objectSegment(shard)+".parquet"))
 }
 
 func (s *TenantStore) parquetEdgeShardVersionKey(tenantID string, version int64, relationType string, shard string) string {
-	return path.Join(s.parquetVersionPrefix(tenantID, version), "edges", objectSegment(relationType), objectSegment(shard)+".parquet")
+	return s.parquetVersionObjectKey(tenantID, version, path.Join("edges", objectSegment(relationType), objectSegment(shard)+".parquet"))
 }
 
 func (s *TenantStore) parquetEdgeShardPackVersionKey(tenantID string, version int64, relationType string, packID string) string {
-	return path.Join(s.parquetVersionPrefix(tenantID, version), "edges", objectSegment(relationType), "packs", objectSegment(packID)+".parquet")
+	return s.parquetVersionObjectKey(tenantID, version, path.Join("edges", objectSegment(relationType), "packs", objectSegment(packID)+".parquet"))
 }
 
 func (s *TenantStore) parquetVersionPrefix(tenantID string, version int64) string {

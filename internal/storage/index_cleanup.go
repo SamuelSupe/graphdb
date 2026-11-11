@@ -273,6 +273,7 @@ func (s *TenantStore) listedParquetObjectSafeToDelete(ctx context.Context, tenan
 }
 
 func (s *TenantStore) listedParquetReaderSafeToDelete(ctx context.Context, tenantID, key string, source parquet.ReaderAtSeeker, version, currentVersion int64) bool {
+	key = logicalParquetObjectKey(key)
 	prefix := s.parquetVersionPrefix(tenantID, version) + "/"
 	if !strings.HasPrefix(key, prefix) {
 		return false
@@ -321,12 +322,16 @@ func (s *TenantStore) parquetVersionFromKey(tenantID string, key string) (int64,
 	return version, err == nil
 }
 
+// Includes both possible hash aliases for mixed-layout publication. An alias
+// may not exist on disk; marking it must not depend on the current write policy.
 func indexObjectKeys(s *TenantStore, tenantID string, catalog IndexCatalog) map[string]struct{} {
 	keys := map[string]struct{}{}
 	if catalog.Version > 0 {
 		keys[s.indexCatalogVersionKey(tenantID, catalog.Version)] = struct{}{}
 		if hash, err := indexCatalogContentHash(catalog); err == nil && hash != "" {
-			keys[s.indexCatalogVersionHashKey(tenantID, catalog.Version, hash)] = struct{}{}
+			for _, key := range s.indexCatalogVersionHashKeys(tenantID, catalog.Version, hash) {
+				keys[key] = struct{}{}
+			}
 		}
 	}
 	for _, index := range catalog.Indexes {

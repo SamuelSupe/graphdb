@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -11,6 +12,14 @@ import (
 )
 
 func TestLocalIndexCatalogVersionsShareInodesAndPreserveHistoricalReads(t *testing.T) {
+	for _, flat := range []bool{false, true} {
+		t.Run(fmt.Sprintf("flat=%v", flat), func(t *testing.T) {
+			testLocalIndexCatalogVersionsShareInodes(t, flat)
+		})
+	}
+}
+
+func testLocalIndexCatalogVersionsShareInodes(t *testing.T, flat bool) {
 	ctx := context.Background()
 	root := t.TempDir()
 	files, err := OpenFileStore(root)
@@ -18,6 +27,7 @@ func TestLocalIndexCatalogVersionsShareInodesAndPreserveHistoricalReads(t *testi
 		t.Fatal(err)
 	}
 	store := NewTenantStore(files, "test")
+	store.WriteIndexFlatLayout = flat
 	catalog := IndexCatalog{TenantID: "tenant-a", Version: 1}
 	meta := ObjectMeta{}
 	var hashes []string
@@ -59,14 +69,15 @@ func TestLocalIndexCatalogVersionsShareInodesAndPreserveHistoricalReads(t *testi
 	if err := files.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// Reopen to eliminate all caches and exercise the exact persisted paths
-	// also used by older readers, including two catalogs at the same version.
+	// Reopen with the opposite write policy and cold caches, including two
+	// distinct historical catalogs at the same version.
 	files, err = OpenFileStore(root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer files.Close()
 	store = NewTenantStore(files, "test")
+	store.WriteIndexFlatLayout = !flat
 	defer store.ShutdownTasks(ctx)
 	for i, hash := range hashes[:2] {
 		got, err := store.GetIndexCatalogSnapshot(ctx, "tenant-a", 1, hash)
@@ -81,6 +92,14 @@ func TestLocalIndexCatalogVersionsShareInodesAndPreserveHistoricalReads(t *testi
 }
 
 func TestLinkedCatalogGCStillHonorsReadViews(t *testing.T) {
+	for _, flat := range []bool{false, true} {
+		t.Run(fmt.Sprintf("flat=%v", flat), func(t *testing.T) {
+			testLinkedCatalogGCStillHonorsReadViews(t, flat)
+		})
+	}
+}
+
+func testLinkedCatalogGCStillHonorsReadViews(t *testing.T, flat bool) {
 	ctx := context.Background()
 	files, err := OpenFileStore(t.TempDir())
 	if err != nil {
@@ -88,6 +107,7 @@ func TestLinkedCatalogGCStillHonorsReadViews(t *testing.T) {
 	}
 	defer files.Close()
 	store := NewTenantStore(files, "test")
+	store.WriteIndexFlatLayout = flat
 	defer store.ShutdownTasks(ctx)
 	if _, err := store.Commit(ctx, "tenant-a", indexMutations(), CommitOptions{}); err != nil {
 		t.Fatal(err)
@@ -135,6 +155,14 @@ func TestLinkedCatalogGCStillHonorsReadViews(t *testing.T) {
 }
 
 func TestReplicatedCatalogPublicationDoesNotUseLinks(t *testing.T) {
+	for _, flat := range []bool{false, true} {
+		t.Run(fmt.Sprintf("flat=%v", flat), func(t *testing.T) {
+			testReplicatedCatalogPublicationDoesNotUseLinks(t, flat)
+		})
+	}
+}
+
+func testReplicatedCatalogPublicationDoesNotUseLinks(t *testing.T, flat bool) {
 	files, err := OpenFileStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -144,6 +172,7 @@ func TestReplicatedCatalogPublicationDoesNotUseLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := NewTenantStore(files, "test")
+	store.WriteIndexFlatLayout = flat
 	defer store.ShutdownTasks(context.Background())
 	store.ReplicationMode = true
 	catalog := IndexCatalog{TenantID: "tenant-a", Version: 1}

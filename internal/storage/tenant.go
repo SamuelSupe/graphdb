@@ -166,6 +166,8 @@ type TenantStore struct {
 	MaxWriteCacheBytes     int64
 	EntityPagePackMaxBytes int64
 	IndexPrefetchTimeout   time.Duration
+	// WriteIndexFlatLayout changes new object paths; all readers/GC nodes must be upgraded first.
+	WriteIndexFlatLayout bool
 	// WriteIndexRangePages requires all readers upgraded; false writes the downgrade-compatible layout.
 	WriteIndexRangePages       bool
 	WriteIndexAdjacencyPages   bool
