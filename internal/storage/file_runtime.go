@@ -95,11 +95,13 @@ type fileRuntime struct {
 	ioGate             *semaphore.Weighted
 	directoryChanges   map[string]chan struct{}
 	directoryScans     map[*fileDirectoryScan]struct{}
+	directoryMutations map[string]int
+	directoryPrunes    map[string]chan struct{}
 	pendingPrunes      map[string]string
 	ingestAdmissions   map[string]*localViewGate
 	walGenerations     map[string]int64
 	publicationMu      sync.Mutex
-	pendingDirectories map[string]struct{}
+	pendingDirectories map[string]struct{} // mu protects the map; publicationMu serializes barriers
 	generation         uint64
 	manifests          map[string]localManifestEntry
 	manifestBytes      int

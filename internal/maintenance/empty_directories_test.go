@@ -5,11 +5,78 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
+
+func TestEmptyDirectoryGCAuditIncludesDeferredBusyReasons(t *testing.T) {
+	files, err := storage.OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	store := storage.NewTenantStore(files, "test")
+	defer store.ShutdownTasks(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	const key = "test/tenants/tenant-a/indexes/active/part"
+	entered, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	removeListener := files.OnChange(func(changed string) {
+		if changed == key {
+			close(entered)
+			<-resume
+		}
+	})
+	defer removeListener()
+	writeDone := make(chan error, 1)
+	go func() { writeDone <- files.Put(ctx, key, []byte("valid data")) }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("writer did not publish")
+	}
+	// The live mutation holds a pin but does not own the historical sibling.
+	if err := files.Put(ctx, "test/tenants/tenant-b/indexes/obsolete/part", []byte("obsolete")); err != nil {
+		t.Fatal(err)
+	}
+	// A delete while the other writer is active defers legacy parent pruning,
+	// leaving an empty directory for the independent historical scanner.
+	if err := files.Delete(ctx, "test/tenants/tenant-b/indexes/obsolete/part"); err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan map[string]any, 1)
+	runner := &Runner{Store: store, EmptyDirectoryGCInterval: time.Millisecond,
+		Audit: func(event, tenant string, err error, fields map[string]any) {
+			if event == "maintenance_empty_directory_gc_completed" {
+				select {
+				case results <- fields:
+				default:
+				}
+			}
+		}}
+	runner.Start(ctx, time.Hour)
+	select {
+	case fields := <-results:
+		reasons, ok := fields["busy_reasons"].(map[string]int)
+		if !ok || reasons["active_mutation"] != 1 || fields["deferred_directories"] != 1 || fields["busy_batches"].(int) < 1 || fields["deleted_directories"] != 1 {
+			t.Fatalf("missing busy diagnostics or unrelated progress: %+v", fields)
+		}
+	case <-ctx.Done():
+		t.Fatal("hot writer prevented background sweep completion")
+	}
+	release()
+	if err := <-writeDone; err != nil {
+		t.Fatal(err)
+	}
+	if data, err := files.Get(ctx, key); err != nil || string(data) != "valid data" {
+		t.Fatalf("background sweep changed data: %q %v", data, err)
+	}
+}
 
 func TestEmptyDirectoryGCBackgroundIndependentOfTenantGC(t *testing.T) {
 	root := t.TempDir()

@@ -64,18 +64,30 @@ type emptyDirectoryBudget struct {
 
 // EmptyDirectoryGCReport is a batch observation, not a count of on-disk garbage.
 type EmptyDirectoryGCReport struct {
-	Result             string  `json:"result"`
-	ScannedEntries     int     `json:"scanned_entries"`
-	VisitedDirectories int     `json:"visited_directories"`
-	DeletedDirectories int     `json:"deleted_directories"`
-	Protected          int     `json:"protected"`
-	Steps              int     `json:"steps"`
-	Depth              int     `json:"depth"`
-	Passes             uint64  `json:"passes"`
-	Cursor             string  `json:"cursor,omitempty"`
-	Resumed            bool    `json:"resumed"`
-	DurationMS         float64 `json:"duration_ms"`
-	TraceID            string  `json:"trace_id,omitempty"`
+	Result              string         `json:"result"`
+	ScannedEntries      int            `json:"scanned_entries"`
+	VisitedDirectories  int            `json:"visited_directories"`
+	DeletedDirectories  int            `json:"deleted_directories"`
+	Protected           int            `json:"protected"`
+	Steps               int            `json:"steps"`
+	Depth               int            `json:"depth"`
+	Passes              uint64         `json:"passes"`
+	Cursor              string         `json:"cursor,omitempty"`
+	Resumed             bool           `json:"resumed"`
+	DurationMS          float64        `json:"duration_ms"`
+	TraceID             string         `json:"trace_id,omitempty"`
+	BusyReason          string         `json:"busy_reason,omitempty"`
+	BusyCursor          string         `json:"busy_cursor,omitempty"`
+	BusyReasons         map[string]int `json:"busy_reasons,omitempty"`
+	DeferredDirectories int            `json:"deferred_directories"`
+}
+
+func (r *EmptyDirectoryGCReport) busy(reason, cursor string) {
+	if r.BusyReasons == nil {
+		r.BusyReasons = make(map[string]int)
+	}
+	r.BusyReasons[reason]++
+	r.BusyReason, r.BusyCursor = reason, cursor
 }
 
 // RunEmptyDirectoryGC is independent of object GC/tenant locks and admission
@@ -109,7 +121,15 @@ func (s *FileStore) sweepEmptyDirectories(ctx context.Context, scope string, bud
 		span.SetAttributes(attribute.String("graphdb.empty_directory_gc.result", report.Result),
 			attribute.Int("graphdb.empty_directory_gc.scanned_entries", report.ScannedEntries),
 			attribute.Int("graphdb.empty_directory_gc.deleted_directories", report.DeletedDirectories),
-			attribute.Int("graphdb.empty_directory_gc.depth", report.Depth))
+			attribute.Int("graphdb.empty_directory_gc.depth", report.Depth),
+			attribute.String("graphdb.empty_directory_gc.busy_reason", report.BusyReason),
+			attribute.String("graphdb.empty_directory_gc.busy_cursor", report.BusyCursor),
+			attribute.Int("graphdb.empty_directory_gc.deferred_directories", report.DeferredDirectories))
+		for _, reason := range emptyDirectoryBusyReasons {
+			if count := report.BusyReasons[reason]; count != 0 {
+				span.SetAttributes(attribute.Int("graphdb.empty_directory_gc.busy."+reason, count))
+			}
+		}
 		endStorageSpan(span, err)
 	}()
 	if s.runtime == nil || s.replicatedWrites.Load() || IsReplicatedContext(ctx) {
@@ -130,6 +150,7 @@ func (s *FileStore) sweepEmptyDirectories(ctx context.Context, scope string, bud
 	g := &s.emptyDirectoryGC
 	if !g.mu.TryLock() {
 		report.Result = "busy"
+		report.busy("scanner_running", "")
 		return report, nil
 	}
 	defer g.mu.Unlock()
@@ -175,15 +196,29 @@ func (s *FileStore) sweepEmptyDirectories(ctx context.Context, scope string, bud
 		}
 		if !acquired {
 			report.Result = "busy"
+			report.busy("io_gate", frame.Key)
 			break
 		}
 		s.runtime.mu.Lock()
-		changing := s.directoryChangeLocked(frame.Key+"/") != nil
+		// A frozen child does not freeze enumeration of all its siblings.
+		// The shared permit still excludes the actual directory switch.
+		changing := false
+		for prefix := range s.runtime.directoryChanges {
+			if strings.HasPrefix(frame.Key+"/", prefix) {
+				changing = true
+				break
+			}
+		}
 		s.runtime.mu.Unlock()
 		if changing {
 			unlock()
-			report.Result = "busy"
-			break
+			report.busy("directory_change", frame.Key)
+			report.DeferredDirectories++
+			s.finishEmptyDirectoryFrame(&report)
+			if report.Result == "completed" {
+				break
+			}
+			continue
 		}
 		stepErr := s.emptyDirectoryStep(frame, &report)
 		unlock()
@@ -194,36 +229,49 @@ func (s *FileStore) sweepEmptyDirectories(ctx context.Context, scope string, bud
 			if time.Since(started) >= budget.duration {
 				break
 			}
-			// Readers/writers may have populated or replaced this directory since
-			// enumeration. Only rmdir, under a fresh nonblocking exclusive permit,
-			// decides whether it is empty. Never hold the gate for an entire batch.
+			// rmdir rechecks emptiness under a shared IO permit and a guard for
+			// this directory only. Unrelated readers/writers do not prevent it.
 			if s.emptyDirectoryRemovable(scope, frame.Key) {
-				removed, busy, pruneErr := s.removeHistoricalEmptyDirectory(ctx, frame)
+				removed, reason, pruneErr := s.removeHistoricalEmptyDirectory(ctx, frame)
 				if pruneErr != nil {
 					return report, pruneErr
 				}
-				if busy {
-					report.Result = "busy"
-					break
+				if reason != "" {
+					report.busy(reason, frame.Key)
+					if reason == "io_gate" {
+						report.Result = "busy"
+						break
+					}
+					// A hot directory must not pin the cursor ahead of all other
+					// tenants. Retain it on disk and revisit on the next pass.
+					report.DeferredDirectories++
 				}
 				if removed {
 					report.DeletedDirectories++
 				}
 			}
-			if frame.file != nil {
-				_ = frame.file.Close()
-			}
-			g.state.Stack = g.state.Stack[:len(g.state.Stack)-1]
-			g.dirty = true
-			if len(g.state.Stack) == 0 {
-				g.state.Passes++
-				g.state.NextPass = time.Now().Add(emptyDirectoryPassDelay)
-				report.Result = "completed"
+			s.finishEmptyDirectoryFrame(&report)
+			if report.Result == "completed" {
 				break
 			}
 		}
 	}
 	return report, nil
+}
+
+func (s *FileStore) finishEmptyDirectoryFrame(report *EmptyDirectoryGCReport) {
+	g := &s.emptyDirectoryGC
+	frame := g.state.Stack[len(g.state.Stack)-1]
+	if frame.file != nil {
+		_ = frame.file.Close()
+	}
+	g.state.Stack = g.state.Stack[:len(g.state.Stack)-1]
+	g.dirty = true
+	if len(g.state.Stack) == 0 {
+		g.state.Passes++
+		g.state.NextPass = time.Now().Add(emptyDirectoryPassDelay)
+		report.Result = "completed"
+	}
 }
 
 // The scope and tenant roots are retained. Only generated object trees are
@@ -332,45 +380,37 @@ func (s *FileStore) emptyDirectoryStep(frame *emptyDirectoryFrame, report *Empty
 	return nil
 }
 
-func (s *FileStore) removeHistoricalEmptyDirectory(ctx context.Context, frame *emptyDirectoryFrame) (removed, busy bool, err error) {
-	unlock, acquired, err := s.tryLockDirectoryIO(ctx, directoryIOCapacity)
-	if err != nil || !acquired {
-		return false, !acquired, err
+func (s *FileStore) removeHistoricalEmptyDirectory(ctx context.Context, frame *emptyDirectoryFrame) (removed bool, reason string, err error) {
+	unlock, acquired, err := s.tryLockDirectoryIO(ctx, 1)
+	if err != nil {
+		return false, "", err
+	}
+	if !acquired {
+		return false, "io_gate", nil
 	}
 	defer unlock()
-	r := s.runtime
-	r.mu.Lock()
-	changing := s.directoryChangeLocked(frame.Key+"/") != nil
-	r.mu.Unlock()
-	if changing || !r.publicationMu.TryLock() {
-		return false, true, nil
+	release, reason := s.tryBeginDirectoryPrune(frame.Key)
+	if reason != "" {
+		return false, reason, nil
 	}
-	defer r.publicationMu.Unlock()
+	defer release()
 	filename := filepath.Join(s.root, filepath.FromSlash(frame.Key))
-	// Do not steal a directory that an object batch still needs to fsync.
-	if _, pending := r.pendingDirectories[filename]; pending {
-		return false, true, nil
-	}
-	if !s.directoryMu.TryRLock() {
-		return false, true, nil
-	}
-	defer s.directoryMu.RUnlock()
-	if s.pendingDirectorySync == filename {
-		return false, true, nil
-	}
 	info, safe, err := s.emptyDirectoryInfo(frame.Key)
 	if err != nil || !safe {
-		return false, false, err
+		return false, "", err
 	}
 	stat := info.Sys().(*syscall.Stat_t)
 	if frame.Inode != uint64(stat.Ino) || frame.Device != uint64(stat.Dev) {
-		return false, false, nil // a replacement belongs to a subsequent pass
+		return false, "", nil // a replacement belongs to a subsequent pass
 	}
 	if err := syscall.Rmdir(filename); err != nil {
-		if os.IsNotExist(err) || errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) || errors.Is(err, syscall.EBUSY) {
-			return false, false, nil
+		if errors.Is(err, syscall.EBUSY) {
+			return false, "filesystem_busy", nil
 		}
-		return false, false, err
+		if os.IsNotExist(err) || errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
+			return false, "", nil
+		}
+		return false, "", err
 	}
 	s.recordDirectoryChange(ctx, filename, inodeDeleted)
 	s.caseMu.Lock()
@@ -384,7 +424,7 @@ func (s *FileStore) removeHistoricalEmptyDirectory(ctx context.Context, frame *e
 	// Empty-directory reclamation has no data durability obligation. Avoid
 	// fsync under the global gate; a crash can at worst resurrect an empty dir,
 	// which a later pass rediscovers. Object publication barriers remain intact.
-	return true, false, nil
+	return true, "", nil
 }
 
 // The caller owns a shared/exclusive IO permit against GraphDB directory

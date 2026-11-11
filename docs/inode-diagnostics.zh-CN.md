@@ -54,7 +54,8 @@ increase(graphdb_local_temp_files_total{outcome="cleanup_failed"}[5m])
 
 - 每批最多 256 个扫描步骤、16 次成功 rmdir，目标工作预算 20ms；目录流分块读取，不为历史目录全量排序或建立全树清单。最多保留 64 层遍历状态/目录句柄。检查点最大 1MiB。
 - 只递归租户的 `indexes`、`snapshots`、`commits` 子树；保留租户根及这三个入口目录，不扫描 WAL、ingest、task、backup、Raft、恢复控制目录或隐藏路径，不跟随符号链接、不跨文件系统。普通文件（包括孤儿文件和临时文件）完全不删除，有效对象的引用和保留规则不变。
-- 删除前重新验证路径、设备和 inode 身份，使用 **rmdir** 确认目录确实为空。在线读写仍持有原有共享 I/O 许可；清理只尝试立即取得独占许可，繁忙就让行，不排入全局独占等待队列。未完成的目录持久化屏障和正在替换的目录也会阻止本批删除；批次间不持有目录扫描 pin。
+- 删除前重新验证路径、设备和 inode 身份，使用 **rmdir** 确认目录确实为空。清理只尝试取得共享 I/O 许可，避免与目录切换并发；不再要求所有在线读写结束，也不等待全局发布锁或 mkdir 锁。写入/删除从检查父目录前到发布及落盘结束（或登记批量落盘屏障）保护父目录及其祖先；清理仅与目标目录下的这些操作互斥。只有写入被清理目录的操作可能短暂等待该目录的 rmdir，其他目录的读写继续进行。
+- 全局 I/O 许可不可用时保留游标并让行，不加入独占等待队列。某个目录有活跃写入、未完成的目录持久化屏障或正在替换时，本轮保留该目录并继续扫描其他目录，下一轮重新检查，避免热点目录长期阻断后面的租户。冻结子树的祖先仍可枚举其他子树；批次间不持有目录扫描 pin。
 - 检查点为数据目录根下的 `.graphdb-empty-directory-gc.json`，不进入对象列表和复制快照。进度约每 5 秒、整轮结束及正常关闭时原子保存；重启恢复到最近保存位置。Linux 保存目录 cookie 和预读名称；其他平台分批重放当前目录，目录顺序变化造成的遗漏留给下一轮。检查点损坏/不兼容时只停止并报告清理错误，不影响普通读写，也不会据此执行删除。
 - 一轮结束后等待 5 分钟再扫描，补查并发变更或上轮遗漏。崩溃可能重放最近数秒的工作；每次仍重新确认空目录。清理不等待对象写入背压，也不降低写入背压阈值。rmdir 不增加额外目录 fsync；掉电最多使空目录重新出现，由后续扫描回收。
 
@@ -63,6 +64,8 @@ increase(graphdb_local_temp_files_total{outcome="cleanup_failed"}[5m])
 | 指标 | 含义 |
 | --- | --- |
 | `graphdb_empty_directory_gc_batches_total{outcome}` | 每批 `paused/busy/completed/idle/canceled/error/disabled` 结果 |
+| `graphdb_empty_directory_gc_busy_total{reason}` | 按原因累计冲突次数；一批可遇到多个局部冲突，并继续推进 |
+| `graphdb_empty_directory_gc_deferred_directories_total` | 本轮保留、下一轮再检查的目录/子树次数，不是当前积压量 |
 | `graphdb_empty_directory_gc_scanned_entries_total` | 检查的目录项数（包含文件和重复访问），不是存量统计 |
 | `graphdb_empty_directory_gc_visited_directories_total` | 成功打开扫描的目录次数 |
 | `graphdb_empty_directory_gc_deleted_directories_total` | 实际成功 rmdir 数，也计入 `local_entries_total`，两者不能相加 |
@@ -70,7 +73,22 @@ increase(graphdb_local_temp_files_total{outcome="cleanup_failed"}[5m])
 | `graphdb_empty_directory_gc_resumes_total` | 从未完成检查点恢复的次数 |
 | `graphdb_empty_directory_gc_depth` / `graphdb_empty_directory_gc_passes` | 当前遍历深度 / 已完成轮数；轮数随检查点恢复 |
 
-搜索日志 `maintenance_empty_directory_gc_progress`（最多每 30 秒汇总一次）、`maintenance_empty_directory_gc_completed`、`maintenance_empty_directory_gc_failed`。`scanned_entries`、`visited_directories`、`deleted_directories`、`busy_batches` 是上次日志以来的累计，`depth`、`passes`、`cursor` 是当前进度。用 `gc_trace_id` 关联 `graphdb.storage.gc.empty_directories` span；没有逐目录日志或高基数指标标签。所有指标读取内存，不触发目录遍历。
+搜索日志 `maintenance_empty_directory_gc_progress`（最多每 30 秒汇总一次）、`maintenance_empty_directory_gc_completed`、`maintenance_empty_directory_gc_failed`。`scanned_entries`、`visited_directories`、`deleted_directories`、`busy_batches`、`busy_reasons`、`deferred_directories` 是上次日志以来的累计；`busy_batches` 包含遇到冲突但仍继续推进的批次。`depth`、`passes`、`cursor` 是当前进度，`busy_reason` 和 `busy_cursor` 是最近一批最后遇到的冲突及其位置，没有冲突时为空。`completed` 表示本轮遍历结束，可能仍有局部暂缓目录，不表示所有历史空目录已清完。
+
+`reason` 是固定枚举，不带租户或路径标签：
+
+| 原因 | 含义及处理 |
+| --- | --- |
+| `scanner_running` | 另一个清理批次仍在运行，本次立即让行 |
+| `io_gate` | 全局目录切换/旧父目录清理持有许可，或独占操作已排队；保留游标让行 |
+| `directory_change` | 目标子树正在恢复或替换，本轮保留后继续扫描其他目录 |
+| `active_mutation` | 目标目录下有未完成的写入/删除，保护 mkdir 到发布/落盘的间隙 |
+| `pending_batch_sync` | 目标目录有尚未完成的批量目录 fsync |
+| `pending_mkdir_sync` | 目标目录有尚未完成的 mkdir 持久化屏障 |
+| `directory_prune` | 与另一次目录删除范围重叠 |
+| `filesystem_busy` | 文件系统对 rmdir 返回 EBUSY，本轮保留 |
+
+用 `gc_trace_id` 关联 `graphdb.storage.gc.empty_directories` span，查看 `graphdb.empty_directory_gc.busy_reason`、`busy_cursor`、`deferred_directories` 及 `busy.<reason>` 计数。没有逐目录日志或高基数指标标签。所有指标读取内存，不触发目录遍历。持续排查时同时比较扫描/删除速率、实际 inode 余量和各 busy 原因；局部暂缓计数不能当作唯一目录数。
 
 ## GC 扫过什么，为什么保留
 

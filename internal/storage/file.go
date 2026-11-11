@@ -24,7 +24,7 @@ type FileStore struct {
 	compactionInodes       int64
 	replicatedWrites       atomic.Bool
 	directoryMu            sync.RWMutex
-	pendingDirectorySync   string
+	pendingDirectorySync   atomic.Pointer[string]
 	runtime                *fileRuntime
 	root                   string
 	lockMu                 sync.Mutex
@@ -155,7 +155,7 @@ func (s *FileStore) PutConditional(ctx context.Context, key string, data []byte,
 	if err := s.checkReplicatedWrite(ctx); err != nil {
 		return ObjectMeta{}, err
 	}
-	releaseOperation, operationErr := s.beginOperation(ctx, key)
+	releaseOperation, operationErr := s.beginFileMutation(ctx, key)
 	if operationErr != nil {
 		err := operationErr
 		return ObjectMeta{Key: key}, err
@@ -216,7 +216,7 @@ func (s *FileStore) DeleteConditional(ctx context.Context, key string, condition
 	if err := s.checkReplicatedWrite(ctx); err != nil {
 		return err
 	}
-	releaseOperation, operationErr := s.beginOperation(ctx, key)
+	releaseOperation, operationErr := s.beginFileMutation(ctx, key)
 	if operationErr != nil {
 		err := operationErr
 		return err
@@ -307,10 +307,7 @@ func (s *FileStore) DeleteConditional(ctx context.Context, key string, condition
 			return nil
 		}
 		if batched {
-			if s.runtime.pendingDirectories == nil {
-				s.runtime.pendingDirectories = make(map[string]struct{})
-			}
-			s.runtime.pendingDirectories[filepath.Dir(path)] = struct{}{}
+			s.deferBatchDirectorySync(filepath.Dir(path))
 			return nil
 		}
 		if err := syncDir(filepath.Dir(path)); err != nil {
@@ -477,10 +474,7 @@ func writeReaderAtomicContext(ctx context.Context, path string, reader io.Reader
 		return nil
 	}
 	if batched {
-		if files.runtime.pendingDirectories == nil {
-			files.runtime.pendingDirectories = make(map[string]struct{})
-		}
-		files.runtime.pendingDirectories[dir] = struct{}{}
+		files.deferBatchDirectorySync(dir)
 		return nil
 	}
 	return syncDir(dir)

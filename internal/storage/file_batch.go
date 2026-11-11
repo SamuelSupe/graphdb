@@ -68,18 +68,35 @@ func (s *FileStore) syncPendingDirectories() error {
 	r := s.runtime
 	r.publicationMu.Lock()
 	defer r.publicationMu.Unlock()
+	r.mu.Lock()
 	dirs := make([]string, 0, len(r.pendingDirectories))
 	for dir := range r.pendingDirectories {
 		dirs = append(dirs, dir)
 	}
+	r.mu.Unlock()
 	sort.Strings(dirs)
 	var result error
 	for _, dir := range dirs {
 		if err := syncDir(dir); err != nil {
 			result = errors.Join(result, err)
 		} else {
+			r.mu.Lock()
 			delete(r.pendingDirectories, dir)
+			r.mu.Unlock()
 		}
 	}
 	return result
+}
+
+// The caller holds publicationMu and a mutation pin until this barrier is
+// registered. Cleanup can inspect the pending paths without waiting for an
+// unrelated batch's fsync; publicationMu still orders all batch publications.
+func (s *FileStore) deferBatchDirectorySync(dir string) {
+	r := s.runtime
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pendingDirectories == nil {
+		r.pendingDirectories = make(map[string]struct{})
+	}
+	r.pendingDirectories[dir] = struct{}{}
 }

@@ -147,7 +147,7 @@ func (s *FileStore) putReader(ctx context.Context, key string, reader io.Reader)
 	if err := s.checkReplicatedWrite(ctx); err != nil {
 		return err
 	}
-	release, err := s.beginOperation(ctx, key)
+	release, err := s.beginFileMutation(ctx, key)
 	if err != nil {
 		return err
 	}

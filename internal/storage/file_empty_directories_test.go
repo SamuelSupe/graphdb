@@ -246,8 +246,8 @@ func TestEmptyDirectoryGCDoesNotBlockForegroundOrDeleteUnpublishedParent(t *test
 	defer cancel()
 	files := openEmptyDirectoryTestStore(t, t.TempDir())
 	key := emptyDirectoryTestScope + "/tenant-a/indexes/new/part.parquet"
-	// Exercise the mkdir -> publication gap under the writer's real IO permit.
-	release, err := files.beginOperation(ctx, key)
+	// Exercise the mkdir -> publication gap under the writer's mutation pin.
+	release, err := files.beginFileMutation(ctx, key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +258,7 @@ func TestEmptyDirectoryGCDoesNotBlockForegroundOrDeleteUnpublishedParent(t *test
 		t.Fatal(err)
 	}
 	report, err := files.sweepEmptyDirectories(ctx, emptyDirectoryTestScope, emptyDirectoryBudget{256, 16, time.Second})
-	if err != nil || report.Result != "busy" || report.DeletedDirectories != 0 {
+	if err != nil || report.BusyReasons["active_mutation"] != 1 || report.DeletedDirectories != 0 || report.DeferredDirectories != 1 {
 		t.Fatalf("scanner waited for or deleted an unpublished parent: %+v %v", report, err)
 	}
 	// A queued ALL-permit waiter would prevent both these independent calls.
@@ -279,7 +279,7 @@ func TestEmptyDirectoryGCDoesNotBlockForegroundOrDeleteUnpublishedParent(t *test
 }
 
 func TestEmptyDirectoryGCDefersPendingPublicationAndRestore(t *testing.T) {
-	for _, kind := range []string{"batch_sync", "mkdir_sync", "publication_lock", "restore"} {
+	for _, kind := range []string{"pending_batch_sync", "pending_mkdir_sync", "directory_change"} {
 		t.Run(kind, func(t *testing.T) {
 			files := openEmptyDirectoryTestStore(t, t.TempDir())
 			key := emptyDirectoryTestScope + "/tenant-a/indexes/old"
@@ -288,16 +288,13 @@ func TestEmptyDirectoryGCDefersPendingPublicationAndRestore(t *testing.T) {
 			defer cancel()
 			var release func()
 			switch kind {
-			case "batch_sync":
+			case "pending_batch_sync":
 				files.runtime.pendingDirectories = map[string]struct{}{filename: {}}
 				release = func() { delete(files.runtime.pendingDirectories, filename) }
-			case "mkdir_sync":
-				files.pendingDirectorySync = filename
-				release = func() { files.pendingDirectorySync = "" }
-			case "publication_lock":
-				files.runtime.publicationMu.Lock()
-				release = files.runtime.publicationMu.Unlock
-			case "restore":
+			case "pending_mkdir_sync":
+				files.pendingDirectorySync.Store(&filename)
+				release = func() { files.pendingDirectorySync.Store(nil) }
+			case "directory_change":
 				// Start a partial traversal first, then freeze its subtree. The
 				// scanner must not retain a scan pin between batches.
 				if _, err := files.sweepEmptyDirectories(ctx, emptyDirectoryTestScope, emptyDirectoryBudget{2, 1, time.Second}); err != nil {
@@ -312,13 +309,15 @@ func TestEmptyDirectoryGCDefersPendingPublicationAndRestore(t *testing.T) {
 			release = sync.OnceFunc(release)
 			defer release()
 			report, err := files.sweepEmptyDirectories(ctx, emptyDirectoryTestScope, emptyDirectoryBudget{256, 16, time.Second})
-			if err != nil || report.Result != "busy" || report.DeletedDirectories != 0 {
+			if err != nil || report.BusyReasons[kind] != 1 || report.DeferredDirectories != 1 || report.DeletedDirectories != 0 {
 				t.Fatalf("did not yield to %s: %+v %v", kind, report, err)
 			}
 			if _, err := os.Stat(filename); err != nil {
 				t.Fatal("removed protected pending directory", err)
 			}
 			release()
+			// Local conflicts advance the cursor; retry them on the next pass.
+			files.emptyDirectoryGC.state.NextPass = time.Time{}
 			deleted, _ := finishEmptyDirectoryPass(t, files, emptyDirectoryBudget{64, 8, time.Second})
 			if deleted != 1 {
 				t.Fatalf("did not retry %s after release: deleted=%d", kind, deleted)
@@ -334,14 +333,16 @@ func TestEmptyDirectoryGCRechecksReplacementAndSymlinks(t *testing.T) {
 			const key = emptyDirectoryTestScope + "/tenant-a/indexes/old"
 			name := historicalDirectory(t, files, key)
 			ctx := context.Background()
-			release, err := files.beginOperation(ctx, "unrelated/slow-io")
-			if err != nil {
-				t.Fatal(err)
-			}
-			report, err := files.sweepEmptyDirectories(ctx, emptyDirectoryTestScope, emptyDirectoryBudget{256, 16, time.Second})
-			release()
-			if err != nil || report.Result != "busy" || report.Cursor != key {
-				t.Fatalf("failed to pause before rmdir: %+v %v", report, err)
+			// A one-step budget pauses after opening the target, before rmdir.
+			for {
+				report, err := files.sweepEmptyDirectories(ctx, emptyDirectoryTestScope, emptyDirectoryBudget{1, 1, time.Second})
+				if err != nil || report.DeletedDirectories != 0 || report.Result == "completed" {
+					t.Fatalf("failed to pause before rmdir: %+v %v", report, err)
+				}
+				frames := files.emptyDirectoryGC.state.Stack
+				if frame := frames[len(frames)-1]; frame.Key == key && frame.file != nil {
+					break
+				}
 			}
 			// Keep the old inode alive, as directory publication does, so the
 			// replacement cannot accidentally reuse the same inode in this test.

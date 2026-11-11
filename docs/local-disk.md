@@ -141,8 +141,12 @@ defaults to `250ms` of yielding after each batch; `0` disables it. Each batch ha
 checkpoints resume across restarts, and complete passes repeat after five minutes.
 Only empty directories below tenant index, snapshot and commit roots are removed
 with `rmdir`. Files, root directories, WAL/control paths, symlinks and other
-filesystems remain protected. Cleanup never queues an exclusive IO waiter and
-defers to ongoing IO, publication barriers and directory replacement. Individual
+filesystems remain protected. Cleanup takes a nonblocking shared IO permit and
+guards only the directory being removed; unrelated reads, writes and batch fsyncs
+do not block it. Mutations pin their parent and ancestors through publication and
+durability. Busy subtrees are retained for the next pass while other directories
+continue; global IO contention preserves the current cursor and yields. Fixed
+busy reasons are exposed in metrics, progress logs and spans. Individual
 filesystem calls and checkpoint persistence can exceed the time budget. See the
 [inode diagnostics](inode-diagnostics.zh-CN.md) for progress metrics and logs.
 
