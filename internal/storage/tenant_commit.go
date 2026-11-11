@@ -32,6 +32,7 @@ type commitIndexUpdate struct {
 	waitFor            <-chan struct{}
 	done               chan struct{}
 	joined             *commitIndexUpdate
+	coalesced          int
 	err                error
 }
 
@@ -139,7 +140,8 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 	}
 	s.indexUpdateMu.Lock()
 	deferred := work.onlineRebuild && work.after == nil
-	if !deferred && s.pendingIngestIndexes[tenantID] == work {
+	coalesceAdmission := !deferred && work.reservation == nil && s.pendingIngestIndexes[tenantID] == work && ctx.Value(maintenanceBudgetKey{}) != s
+	if !deferred && !coalesceAdmission && s.pendingIngestIndexes[tenantID] == work {
 		delete(s.pendingIngestIndexes, tenantID)
 	}
 	s.indexUpdateMu.Unlock()
@@ -156,6 +158,14 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 		if err != nil {
 			return err
 		}
+	}
+	if coalesceAdmission {
+		buildCtx, release, err := s.admitCoalescingIndexUpdate(ctx, tenantID, work)
+		if err != nil {
+			return err
+		}
+		defer release()
+		ctx = buildCtx
 	}
 	if deferred {
 		for {
@@ -215,6 +225,7 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 		tenantTraceAttr(tenantID),
 		attribute.Int64("graphdb.commit.version", work.version),
 		attribute.Int("graphdb.commit.affected_entities", len(work.report.AffectedEntityIDs)),
+		attribute.Int("graphdb.index_update.coalesced_updates", work.coalesced),
 		attribute.Bool("graphdb.commit.outside_tenant_lock", true),
 	)
 	if s.localFileStore() != nil && s.writerFenceBound(ctx, tenantID) {

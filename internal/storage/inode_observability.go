@@ -56,9 +56,10 @@ const (
 	inodeCreated = iota
 	inodeReplaced
 	inodeDeleted
+	inodeLinked
 )
 
-var inodeOperations = [...]string{"created", "replaced", "deleted"}
+var inodeOperations = [...]string{"created", "replaced", "deleted", "linked"}
 var pruneOutcomes = [...]string{"completed", "busy", "budget", "canceled", "error"}
 var tempOutcomes = [...]string{"created", "published", "removed", "cleanup_failed"}
 
@@ -173,11 +174,11 @@ func (s *TenantStore) WriteInodeMetrics(w io.Writer) {
 	}
 	m := &files.inodes
 	m.emptyDirectories.write(w)
-	fmt.Fprint(w, "# HELP graphdb_local_entries_total Observed object-file publications, replacements, unlinks and directory mkdir/rmdir calls; not an on-disk inventory.\n# TYPE graphdb_local_entries_total counter\n")
+	fmt.Fprint(w, "# HELP graphdb_local_entries_total Observed object-file publications, links, replacements, unlinks and directory mkdir/rmdir calls; not an on-disk inventory.\n# TYPE graphdb_local_entries_total counter\n")
 	for k, kind := range inodeKinds {
 		for o, op := range inodeOperations {
 			fmt.Fprintf(w, "graphdb_local_entries_total{entry=\"file\",kind=%q,operation=%q} %d\n", kind, op, m.files[k][o].Load())
-			if o != inodeReplaced {
+			if o == inodeCreated || o == inodeDeleted {
 				fmt.Fprintf(w, "graphdb_local_entries_total{entry=\"directory\",kind=%q,operation=%q} %d\n", kind, op, m.directories[k][o].Load())
 			}
 		}

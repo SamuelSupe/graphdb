@@ -17,6 +17,8 @@ const (
 	maintenanceGCMaxErrorRetry     = time.Minute
 	maintenanceGCDeferredRetry     = 30 * time.Second
 	maintenanceGCDeferredRescan    = 5 * time.Minute
+	maintenanceGCDiscoveryInterval = 30 * time.Second
+	maintenanceGCPressureInterval  = time.Minute
 )
 
 type gcWorkState struct {
@@ -24,10 +26,14 @@ type gcWorkState struct {
 	dispatched                bool
 	retryAt                   time.Time
 	retryDelay                time.Duration
-	policy                    gcRetentionPolicy
-	policySet                 bool
-	readViewBarrier           *storage.GCReadViewBarrier
-	rescanAt                  time.Time
+	// Periodic deadlines may move when configuration or disk pressure changes;
+	// continuation, busy, error and read-view retries must keep their backoff.
+	periodic        bool
+	interval        time.Duration
+	policy          gcRetentionPolicy
+	policySet       bool
+	readViewBarrier *storage.GCReadViewBarrier
+	rescanAt        time.Time
 }
 
 type gcRetentionPolicy struct {
@@ -55,10 +61,13 @@ func (s *Runner) scheduleGC(ctx context.Context, tenant string, now time.Time, c
 	started := state.gcStarted
 	if started {
 		work := state.gcWorkFor(tenant)
-		last, completed := state.lastGC[tenant]
-		interval := time.Duration(*config.GCIntervalSeconds) * time.Second
-		if !work.running && !work.dispatched && !work.queued && (!completed || state.gcCursor[tenant] != "" || work.deferred || !now.Before(last.Add(interval))) {
-			state.queueGC(tenant, max(0, time.Until(work.retryAt)))
+		work.interval = time.Duration(*config.GCIntervalSeconds) * time.Second
+		if !work.running && !work.dispatched && (!work.queued || work.periodic) {
+			if last, completed := state.lastGC[tenant]; completed && state.gcCursor[tenant] == "" && !work.deferred {
+				state.queuePeriodicGC(tenant, last.Add(state.gcInterval(work.interval)))
+			} else {
+				state.queueGC(tenant, max(0, time.Until(work.retryAt)))
+			}
 		}
 	}
 	state.mu.Unlock()
@@ -129,6 +138,13 @@ func (s *Runner) maybeRunGC(ctx context.Context, tenantID string, now time.Time,
 		return
 	}
 	s.markGC(tenantID, now.Add(time.Since(started)), gcReport.Checkpoint)
+	s.maintenance.mu.Lock()
+	if work := s.maintenance.gcWork[tenantID]; work != nil {
+		fields["next_run_at"] = work.retryAt
+		fields["gc_interval_seconds"] = s.maintenance.gcInterval(work.interval).Seconds()
+	}
+	fields["inode_pressure"] = s.maintenance.gcInodePressure
+	s.maintenance.mu.Unlock()
 	report.GCRuns++
 	tenantReport.GCRun = true
 	s.auditInfo("maintenance_gc_completed", tenantID, fields)
@@ -139,9 +155,11 @@ func (s *Runner) claimGC(tenant string, now time.Time, interval time.Duration, p
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	work := state.gcWorkFor(tenant)
-	if work.running || time.Now().Before(work.retryAt) {
+	if work.running || (!work.periodic && time.Now().Before(work.retryAt)) {
 		return "", false
 	}
+	work.interval = interval
+	interval = state.gcInterval(interval)
 	// A sharded snapshot cursor authorizes finishing a previously selected
 	// group. Changed retention invalidates that selection, so start a fresh
 	// pass rather than deleting a snapshot the new policy intends to retain.
@@ -164,8 +182,12 @@ func (s *Runner) claimGC(tenant string, now time.Time, interval time.Duration, p
 		work.readViewBarrier, work.rescanAt = nil, time.Time{}
 	}
 	if last, ok := state.lastGC[tenant]; ok && state.gcCursor[tenant] == "" && !work.deferred && now.Before(last.Add(interval)) {
+		if state.gcStarted {
+			state.queuePeriodicGC(tenant, last.Add(interval))
+		}
 		return "", false
 	}
+	work.periodic = false
 	work.running = true
 	return state.gcCursor[tenant], true
 }
@@ -183,8 +205,19 @@ func (s *state) gcWorkFor(tenant string) *gcWorkState {
 // The queue contains at most one entry per tenant. Successful partial runs go
 // to its tail, so a large tenant cannot monopolize the continuation worker.
 func (s *state) queueGC(tenant string, delay time.Duration) {
+	s.queueGCAt(tenant, time.Now().Add(delay), false)
+}
+
+func (s *state) queuePeriodicGC(tenant string, at time.Time) {
+	s.queueGCAt(tenant, at, true)
+}
+
+func (s *state) queueGCAt(tenant string, at time.Time, periodic bool) {
 	work := s.gcWorkFor(tenant)
-	work.retryAt = time.Now().Add(delay)
+	if work.queued && work.retryAt.Equal(at) && work.periodic == periodic {
+		return
+	}
+	work.retryAt, work.periodic = at, periodic
 	if !work.queued {
 		work.queued = true
 		s.gcQueue = append(s.gcQueue, tenant)
@@ -233,6 +266,9 @@ func (s *Runner) markGC(tenant string, now time.Time, checkpoint storage.GCCheck
 	state.lastGC[tenant] = now
 	work.readViewBarrier, work.rescanAt = nil, time.Time{}
 	work.retryAt = time.Time{}
+	if state.gcStarted && work.interval > 0 {
+		state.queuePeriodicGC(tenant, now.Add(state.gcInterval(work.interval)))
+	}
 }
 
 func (s *Runner) retryGC(tenant string, failed bool) {

@@ -502,8 +502,17 @@ func (s *TenantStore) putIndexCatalogVersion(ctx context.Context, tenantID strin
 	if err != nil {
 		return "", err
 	}
-	if err := s.putImmutableIndexCatalogVersion(ctx, s.indexCatalogVersionHashKey(tenantID, catalog.Version, hash), catalog.Version, data, fast); err != nil {
+	hashKey := s.indexCatalogVersionHashKey(tenantID, catalog.Version, hash)
+	if err := s.putImmutableIndexCatalogVersion(ctx, hashKey, catalog.Version, data, fast); err != nil {
 		return "", err
+	}
+	if files := s.localFileStore(); files != nil && !s.ReplicationMode && !IsReplicatedContext(ctx) {
+		// Keep both historical lookup paths (including old readers/cursors),
+		// but allocate only one inode for identical immutable catalog contents.
+		// The ordinary object-store call still performs CAS and wrapper hooks.
+		ctx = context.WithValue(ctx, immutableFileLinkKey{}, immutableFileLink{
+			files: files, source: hashKey, target: s.indexCatalogVersionKey(tenantID, catalog.Version),
+		})
 	}
 	if err := s.putLegacyIndexCatalogVersion(ctx, tenantID, catalog.Version, data, fast); err != nil {
 		return "", err

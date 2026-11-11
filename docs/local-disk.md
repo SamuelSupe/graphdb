@@ -133,6 +133,32 @@ shares this capacity. Imports/restores retaining data while waiting keep a
 separate limit of four. Maintenance memory budgets, build/encode concurrency
 and backup upload limits do not grow with the execution pool.
 
+Automatic GC discovers initialized tenants independently at startup and at most
+30-second intervals, without usage scans, compaction or index builds. Completed
+passes schedule their own next deadline. When free inodes fall below the reserve
+plus 1% of total inodes, the effective interval is the smaller of the tenant's
+configured interval and one minute. The normal interval resumes at the reserve
+plus 2%, avoiding oscillation. Disabled GC, retention, read views, backoff and
+resource admission still apply; this is a scheduling interval, not a completion
+deadline. `maintenance_gc_pressure_changed` reports transitions;
+`maintenance_gc_completed` includes `next_run_at`, `gc_interval_seconds` and
+`inode_pressure`.
+
+Local index updates remain mergeable while waiting for build resources. A group
+publishes the latest consecutive tenant version once, after reserving enough
+memory; all joined callers wait for that publication. Uncontended updates have no
+batching delay. The `graphdb.index_update.coalesced_updates` span attribute counts
+joined updates. Change limits, writer fences and publication ordering still apply.
+
+Standalone local catalog publication hard-links the version compatibility path
+to its immutable hash path, saving one file inode and temporary-file write per
+new version on supported filesystems. Both old lookup paths remain readable;
+distinct catalogs at the same version retain separate hash files, and the version
+path still holds the first publication. Unsupported filesystems fall back to
+copying; replicated publication is unchanged. Existing files are not rewritten,
+and version directories are still created. GC unlinks only unreferenced paths;
+the file inode is reclaimed after the last hard link is removed.
+
 Historical empty directories have a separate single background worker, enabled
 for standalone writers with maintenance enabled. `GRAPHDB_EMPTY_DIRECTORY_GC_INTERVAL`
 defaults to `250ms` of yielding after each batch; `0` disables it. Each batch has

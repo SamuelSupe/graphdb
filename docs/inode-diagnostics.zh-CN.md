@@ -6,7 +6,7 @@
 
 `graphdb_local_entries_total{entry,kind,operation}` 记录本进程普通对象存储路径已执行的文件/目录变化：
 
-- `entry="file"`：`created` 是发布到原本不存在的对象键；`replaced` 是替换已有对象；`deleted` 是实际成功 unlink。条件冲突、删除已不存在的对象不会记作创建/删除。
+- `entry="file"`：`created` 是创建新文件发布到原本不存在的对象键；`linked` 是本地 catalog 发布复用已有 inode 创建硬链接；`replaced` 是替换已有对象；`deleted` 是实际成功 unlink。条件冲突、删除已不存在的对象不会记作创建/删除。
 - `entry="directory"`：`created` 是成功 mkdir；`deleted` 是在线空父目录清理中成功 rmdir。共享父目录按自身路径分类，可能归入 `index_other` 或 `other`。
 - `kind` 固定为 `index_field`、`index_entity_page`、`index_edge`、`index_catalog`、`index_other`、`snapshot`、`commit`、`ingest`、`task`、`control`、`other`。字段名、版本、租户和对象路径不会进入指标标签。
 
@@ -16,8 +16,8 @@ sum by (instance, kind, operation) (
   rate(graphdb_local_entries_total{entry="file",operation=~"created|deleted"}[5m])
 )
 
-# 对象文件的观测净增长速率；覆盖写不应加到这里
-sum by (instance, kind) (rate(graphdb_local_entries_total{entry="file",operation="created"}[5m]))
+# 对象路径的观测净增长速率；硬链接增加路径，不增加文件 inode
+sum by (instance, kind) (rate(graphdb_local_entries_total{entry="file",operation=~"created|linked"}[5m]))
 - sum by (instance, kind) (rate(graphdb_local_entries_total{entry="file",operation="deleted"}[5m]))
 
 # 目录可能比文件回收慢，独立对比
@@ -26,7 +26,7 @@ sum by (instance, operation) (
 )
 ```
 
-这些 counter 是**进程启动后的变化事件，不是当前存量文件数或磁盘实际净 inode 变化**。不补扫升级前历史；不覆盖直接执行的 WAL/Raft 文件操作、恢复/迁移目录替换、硬链接、离线清理及进程外操作。成功 rename/unlink 后即计数，即使后续同步或业务提交失败；Raft 回滚也可能改变最终存量。打开的已删除文件、硬链接等也会使 unlink 数与立即释放的 inode 数不一致。结合现有 `graphdb_filesystem_available_inodes` 的实际变化判断是否改善，相同文件系统的 data/wal 角色不能相加。
+这些 counter 是**进程启动后的变化事件，不是当前存量文件数或磁盘实际净 inode 变化**。不补扫升级前历史；不覆盖直接执行的 WAL/Raft 文件操作、恢复/迁移目录替换、catalog 发布以外的硬链接、离线清理及进程外操作。成功 rename/link/unlink 后即计数，即使后续同步或业务提交失败；Raft 回滚也可能改变最终存量。打开的已删除文件、硬链接等也会使 unlink 数与立即释放的 inode 数不一致。结合现有 `graphdb_filesystem_available_inodes` 的实际变化判断是否改善，相同文件系统的 data/wal 角色不能相加。
 
 如果观测平台将 Prometheus 的 `graphdb_` 前缀转换为指标集 `graphdb`，在该指标集中选择 `local_entries_total` 等去掉前缀后的字段；以实际入库字段为准。
 

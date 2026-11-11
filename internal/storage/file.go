@@ -198,6 +198,16 @@ func (s *FileStore) PutConditional(ctx context.Context, key string, data []byte,
 	if err := s.journalObject(ctx, key); err != nil {
 		return ObjectMeta{}, err
 	}
+	if !exists && condition.IfNoneMatch {
+		linked, linkErr := s.tryLinkImmutableFile(ctx, key, path, data)
+		if linkErr != nil {
+			return ObjectMeta{}, linkErr
+		}
+		if linked {
+			etag = sha256Hex(data)
+			return ObjectMeta{Key: key, ETag: etag, Exists: true}, nil
+		}
+	}
 	journal := s.replicationJournal(ctx)
 	ctx = context.WithValue(ctx, filePublicationKey{}, filePublication{files: s, key: key, exists: exists})
 	if err := writeFileAtomicContext(ctx, path, data, journal); err != nil {

@@ -43,15 +43,16 @@ func (s *Runner) auditInfo(event, tenant string, fields map[string]any) {
 }
 
 type state struct {
-	compactRetries map[string]compactRetryState
-	mu             sync.Mutex
-	lastGC         map[string]time.Time
-	gcCursor       map[string]string
-	gcWork         map[string]*gcWorkState
-	gcQueue        []string
-	gcWake         chan struct{}
-	gcOnce         sync.Once
-	gcStarted      bool
+	compactRetries  map[string]compactRetryState
+	mu              sync.Mutex
+	lastGC          map[string]time.Time
+	gcCursor        map[string]string
+	gcWork          map[string]*gcWorkState
+	gcQueue         []string
+	gcWake          chan struct{}
+	gcOnce          sync.Once
+	gcStarted       bool
+	gcInodePressure bool
 }
 
 const (
@@ -118,6 +119,9 @@ func (s *Runner) Start(ctx context.Context, interval time.Duration) {
 			s.maintenance.gcStarted = true
 		}
 		s.maintenance.mu.Unlock()
+		s.Store.StartBackground(ctx, func(ctx context.Context) {
+			s.runGCDiscovery(ctx, min(interval, maintenanceGCDiscoveryInterval))
+		})
 	})
 	s.Store.StartBackground(ctx, func(ctx context.Context) {
 		ticker := time.NewTicker(interval)
