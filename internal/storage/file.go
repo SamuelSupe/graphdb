@@ -31,6 +31,7 @@ type FileStore struct {
 	objectLocks            map[string]*fileObjectLock
 	inodes                 inodeMetrics
 	emptyDirectoryGC       emptyDirectorySweep
+	emptyDirectoryGCPool   emptyDirectoryPool
 }
 
 func (s *FileStore) Probe(ctx context.Context) error {

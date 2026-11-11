@@ -8,9 +8,9 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
 
-// One low-duty worker, independent of slow object listing and the GC task pool.
+// Each worker owns disjoint tenants, independent of slow object listing and the GC task pool.
 // Store shutdown cancels it; batches never enqueue a global exclusive waiter.
-func (s *Runner) runEmptyDirectoryGC(ctx context.Context) {
+func (s *Runner) runEmptyDirectoryGC(ctx context.Context, worker, workers int) {
 	timer := time.NewTimer(s.EmptyDirectoryGCInterval)
 	defer timer.Stop()
 	logged := time.Now()
@@ -23,7 +23,7 @@ func (s *Runner) runEmptyDirectoryGC(ctx context.Context) {
 			return
 		case <-timer.C:
 		}
-		report, err := s.Store.RunEmptyDirectoryGC(ctx)
+		report, err := s.Store.RunEmptyDirectoryGCWorker(ctx, worker, workers)
 		if ctx.Err() != nil || errors.Is(err, storage.ErrFileStoreClosed) || report.Result == "disabled" {
 			return
 		}
@@ -38,7 +38,7 @@ func (s *Runner) runEmptyDirectoryGC(ctx context.Context) {
 			busyReasons[reason] += count
 		}
 		if err != nil || report.Result == "completed" || (report.Result != "idle" && time.Since(logged) >= 30*time.Second) {
-			fields := map[string]any{"result": report.Result, "scanned_entries": entries,
+			fields := map[string]any{"result": report.Result, "worker": worker, "workers": workers, "scanned_entries": entries,
 				"visited_directories": directories, "deleted_directories": deleted, "busy_batches": busy,
 				"depth": report.Depth, "passes": report.Passes, "cursor": report.Cursor,
 				"busy_reason": report.BusyReason, "busy_cursor": report.BusyCursor,

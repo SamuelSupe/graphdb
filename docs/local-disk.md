@@ -159,12 +159,18 @@ copying; replicated publication is unchanged. Existing files are not rewritten,
 and version directories are still created. GC unlinks only unreferenced paths;
 the file inode is reclaimed after the last hard link is removed.
 
-Historical empty directories have a separate single background worker, enabled
-for standalone writers with maintenance enabled. `GRAPHDB_EMPTY_DIRECTORY_GC_INTERVAL`
-defaults to `250ms` of yielding after each batch; `0` disables it. Each batch has
+Historical empty directories have a separate background worker pool, enabled
+for standalone writers with maintenance enabled. `GRAPHDB_EMPTY_DIRECTORY_GC_WORKERS`
+defaults to `8`, accepts `1` through `32`, and requires a restart. Stable tenant
+partitions have independent cursors; one tenant is never scanned by two workers.
+This setting is independent of `GRAPHDB_GC_WORKERS`. `GRAPHDB_EMPTY_DIRECTORY_GC_INTERVAL`
+defaults to `250ms` of yielding after each worker's batch; `0` disables it. Each batch has
 256 traversal steps, at most 16 successful directory removals and a cooperative
 20ms budget. Streaming directory traversal avoids full-directory sorting; bounded
-checkpoints resume across restarts, and complete passes repeat after five minutes.
+checkpoints resume across restarts with the same worker count, and complete passes
+repeat after five minutes. Legacy single-worker progress is migrated; changing an
+existing multi-worker layout starts a fresh complete pass. Worker count increases
+directory handles, scan state and metadata IO; a single large tenant remains serial.
 Only empty directories below tenant index, snapshot and commit roots are removed
 with `rmdir`. Files, root directories, WAL/control paths, symlinks and other
 filesystems remain protected. Cleanup takes a nonblocking shared IO permit and

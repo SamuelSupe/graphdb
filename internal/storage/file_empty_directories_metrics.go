@@ -18,8 +18,15 @@ type emptyDirectoryMetrics struct {
 	deleted   atomic.Uint64
 	protected atomic.Uint64
 	resumed   atomic.Uint64
-	depth     atomic.Int64
-	passes    atomic.Uint64
+	workers   atomic.Int64
+	active    atomic.Int64
+	progress  [MaxEmptyDirectoryGCWorkers]emptyDirectoryWorkerMetrics
+}
+
+type emptyDirectoryWorkerMetrics struct {
+	depth   atomic.Int64
+	passes  atomic.Uint64
+	deleted atomic.Uint64
 }
 
 func (s *FileStore) recordEmptyDirectorySweep(report EmptyDirectoryGCReport) {
@@ -40,14 +47,26 @@ func (s *FileStore) recordEmptyDirectorySweep(report EmptyDirectoryGCReport) {
 	if report.Resumed {
 		m.resumed.Add(1)
 	}
-	// A concurrent TryLock miss must not overwrite the running scanner's state.
-	if report.Steps != 0 || report.Result == "idle" || report.Result == "completed" {
-		m.depth.Store(int64(report.Depth))
-		m.passes.Store(report.Passes)
+	if report.Worker >= 0 && report.Worker < int(m.workers.Load()) {
+		progress := &m.progress[report.Worker]
+		progress.deleted.Add(uint64(report.DeletedDirectories))
+		// A concurrent TryLock miss must not overwrite this worker's progress.
+		if report.Steps != 0 || report.Result == "idle" || report.Result == "completed" {
+			progress.depth.Store(int64(report.Depth))
+			progress.passes.Store(report.Passes)
+		}
 	}
 }
 
 func (m *emptyDirectoryMetrics) write(w io.Writer) {
+	workers := int(m.workers.Load())
+	var depth, passes uint64
+	for i := range workers {
+		depth = max(depth, uint64(m.progress[i].depth.Load()))
+		if i == 0 || m.progress[i].passes.Load() < passes {
+			passes = m.progress[i].passes.Load()
+		}
+	}
 	fmt.Fprint(w, "# HELP graphdb_empty_directory_gc_busy_total Cleanup conflicts by reason, including directories deferred within a batch.\n# TYPE graphdb_empty_directory_gc_busy_total counter\n")
 	for i, reason := range emptyDirectoryBusyReasons {
 		fmt.Fprintf(w, "graphdb_empty_directory_gc_busy_total{reason=%q} %d\n", reason, m.busy[i].Load())
@@ -66,9 +85,31 @@ func (m *emptyDirectoryMetrics) write(w io.Writer) {
 		{"protected_entries_total", "Entries skipped by namespace, symlink, filesystem or depth protection.", "counter", m.protected.Load()},
 		{"resumes_total", "Checkpoints loaded with unfinished directory traversal.", "counter", m.resumed.Load()},
 		{"deferred_directories_total", "Busy directories retained for a later pass; not unique directory inventory.", "counter", m.deferred.Load()},
-		{"depth", "Current bounded traversal stack depth.", "gauge", uint64(m.depth.Load())},
-		{"passes", "Completed directory passes, including passes restored from checkpoint.", "gauge", m.passes.Load()},
+		{"depth", "Maximum current traversal stack depth across workers.", "gauge", depth},
+		{"passes", "Minimum completed passes across worker partitions, including restored checkpoints.", "gauge", passes},
+		{"workers", "Configured historical directory scan workers after scanner initialization.", "gauge", uint64(workers)},
+		{"active_workers", "Historical directory scan workers currently executing a batch.", "gauge", uint64(m.active.Load())},
 	} {
 		fmt.Fprintf(w, "# HELP graphdb_empty_directory_gc_%s %s\n# TYPE graphdb_empty_directory_gc_%s %s\ngraphdb_empty_directory_gc_%s %d\n", v.name, v.help, v.name, v.typ, v.name, v.value)
+	}
+	for _, v := range []struct{ name, help, typ string }{
+		{"depth", "Current traversal depth of a worker partition.", "gauge"},
+		{"passes", "Completed passes of a worker partition, including restored checkpoints.", "gauge"},
+		{"deleted_directories_total", "Successful historical rmdir calls by worker since startup.", "counter"},
+	} {
+		fmt.Fprintf(w, "# HELP graphdb_empty_directory_gc_worker_%s %s\n# TYPE graphdb_empty_directory_gc_worker_%s %s\n", v.name, v.help, v.name, v.typ)
+		for i := range workers {
+			progress := &m.progress[i]
+			var value uint64
+			switch v.name {
+			case "depth":
+				value = uint64(progress.depth.Load())
+			case "passes":
+				value = progress.passes.Load()
+			default:
+				value = progress.deleted.Load()
+			}
+			fmt.Fprintf(w, "graphdb_empty_directory_gc_worker_%s{worker=\"%d\"} %d\n", v.name, i, value)
+		}
 	}
 }

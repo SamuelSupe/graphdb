@@ -320,6 +320,31 @@ func TestLoadGCWorkers(t *testing.T) {
 	}
 }
 
+func TestLoadEmptyDirectoryGCWorkers(t *testing.T) {
+	for _, tt := range []struct {
+		value string
+		want  int
+	}{
+		{"", 8}, {"1", 1}, {"4", 4}, {"8", 8}, {"16", 16}, {"32", 32},
+		{"0", 0}, {"-1", 0}, {"33", 0}, {"1.5", 0}, {"invalid", 0},
+	} {
+		t.Run(tt.value, func(t *testing.T) {
+			setLocalConfigEnv(t)
+			t.Setenv("GRAPHDB_EMPTY_DIRECTORY_GC_WORKERS", tt.value)
+			cfg, err := Load()
+			if tt.want == 0 {
+				if err == nil || !strings.Contains(err.Error(), "GRAPHDB_EMPTY_DIRECTORY_GC_WORKERS") {
+					t.Fatalf("invalid workers accepted: %v", err)
+				}
+				return
+			}
+			if err != nil || cfg.EmptyDirectoryGCWorkers != tt.want || cfg.GCWorkers != 4 {
+				t.Fatalf("empty workers=%d object workers=%d err=%v", cfg.EmptyDirectoryGCWorkers, cfg.GCWorkers, err)
+			}
+		})
+	}
+}
+
 func TestLoadEmptyDirectoryGCInterval(t *testing.T) {
 	for _, tt := range []struct {
 		value   string
@@ -831,6 +856,8 @@ func setLocalConfigEnv(t *testing.T) {
 	t.Setenv("GRAPHDB_MAINTENANCE_MAX_CONCURRENT", "")
 	t.Setenv("GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT", "")
 	t.Setenv("GRAPHDB_GC_WORKERS", "")
+	t.Setenv("GRAPHDB_EMPTY_DIRECTORY_GC_WORKERS", "")
+	t.Setenv("GRAPHDB_EMPTY_DIRECTORY_GC_INTERVAL", "")
 	t.Setenv("GRAPHDB_TENANT_USAGE_CACHE_TTL", "")
 	t.Setenv("GRAPHDB_READER_CATCHUP_TIMEOUT", "")
 	t.Setenv("GRAPHDB_READINESS_TIMEOUT", "")

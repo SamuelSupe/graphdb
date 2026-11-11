@@ -170,6 +170,7 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		UsageCacheTTL:            cfg.TenantUsageCacheTTL,
 		GCWorkers:                cfg.GCWorkers,
 		EmptyDirectoryGCInterval: cfg.EmptyDirectoryGCInterval,
+		EmptyDirectoryGCWorkers:  cfg.EmptyDirectoryGCWorkers,
 		CommitNoop:               cfg.CommitNoop,
 	}
 	var cluster *ha.Cluster

@@ -2,14 +2,12 @@ package storage
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -51,9 +49,9 @@ type emptyDirectoryState struct {
 
 type emptyDirectorySweep struct {
 	mu      sync.Mutex
-	loaded  bool
 	dirty   bool
-	savedAt time.Time
+	worker  int
+	workers int
 	state   emptyDirectoryState
 }
 
@@ -64,6 +62,8 @@ type emptyDirectoryBudget struct {
 
 // EmptyDirectoryGCReport is a batch observation, not a count of on-disk garbage.
 type EmptyDirectoryGCReport struct {
+	Worker              int            `json:"worker"`
+	Workers             int            `json:"workers"`
 	Result              string         `json:"result"`
 	ScannedEntries      int            `json:"scanned_entries"`
 	VisitedDirectories  int            `json:"visited_directories"`
@@ -94,18 +94,32 @@ func (r *EmptyDirectoryGCReport) busy(reason, cursor string) {
 // backpressure. Only standalone writers start it. It never removes files,
 // follows symlinks, or scans WAL, recovery, backup, task or Raft namespaces.
 func (s *TenantStore) RunEmptyDirectoryGC(ctx context.Context) (EmptyDirectoryGCReport, error) {
+	return s.RunEmptyDirectoryGCWorker(ctx, 0, 1)
+}
+
+// RunEmptyDirectoryGCWorker scans the worker's stable tenant partition. The
+// worker count is fixed for the lifetime of a FileStore, preventing overlapping
+// layouts from running concurrently. Configure workers before starting them.
+func (s *TenantStore) RunEmptyDirectoryGCWorker(ctx context.Context, worker, workers int) (EmptyDirectoryGCReport, error) {
 	files := s.localFileStore()
 	if files == nil || s.ReplicationMode || files.replicatedWrites.Load() || IsReplicatedContext(ctx) {
-		return EmptyDirectoryGCReport{Result: "disabled"}, nil
+		return EmptyDirectoryGCReport{Result: "disabled", Worker: worker, Workers: workers}, nil
 	}
 	scope := path.Join(s.Prefix, "tenants")
-	return files.sweepEmptyDirectories(ctx, scope, emptyDirectoryBudget{256, 16, 20 * time.Millisecond})
+	return files.sweepEmptyDirectoriesWorker(ctx, scope, emptyDirectoryBudget{256, 16, 20 * time.Millisecond}, worker, workers)
 }
 
 func (s *FileStore) sweepEmptyDirectories(ctx context.Context, scope string, budget emptyDirectoryBudget) (report EmptyDirectoryGCReport, err error) {
+	return s.sweepEmptyDirectoriesWorker(ctx, scope, budget, 0, 1)
+}
+
+func (s *FileStore) sweepEmptyDirectoriesWorker(ctx context.Context, scope string, budget emptyDirectoryBudget, worker, workers int) (report EmptyDirectoryGCReport, err error) {
 	report.Result = "paused"
+	report.Worker, report.Workers = worker, workers
 	started := time.Now()
-	ctx, span := startStorageSpan(ctx, "graphdb.storage.gc.empty_directories")
+	ctx, span := startStorageSpan(ctx, "graphdb.storage.gc.empty_directories",
+		attribute.Int("graphdb.empty_directory_gc.worker", worker),
+		attribute.Int("graphdb.empty_directory_gc.workers", workers))
 	if span.SpanContext().IsValid() {
 		report.TraceID = span.SpanContext().TraceID().String()
 	}
@@ -142,37 +156,35 @@ func (s *FileStore) sweepEmptyDirectories(ctx context.Context, scope string, bud
 	if budget.steps <= 0 || budget.deletes <= 0 || budget.duration <= 0 {
 		return report, fmt.Errorf("invalid empty-directory scan budget")
 	}
+	if workers < 1 || workers > MaxEmptyDirectoryGCWorkers || worker < 0 || worker >= workers {
+		return report, fmt.Errorf("invalid empty-directory worker %d of %d", worker, workers)
+	}
 	release, err := s.beginLifecycleOperation(ctx)
 	if err != nil {
 		return report, err
 	}
 	defer release()
-	g := &s.emptyDirectoryGC
+	g, err := s.emptyDirectorySweepFor(scope, worker, workers)
+	if err != nil {
+		return report, err
+	}
 	if !g.mu.TryLock() {
 		report.Result = "busy"
 		report.busy("scanner_running", "")
 		return report, nil
 	}
 	defer g.mu.Unlock()
-	if !g.loaded {
-		if err := s.loadEmptyDirectorySweep(scope); err != nil {
-			return report, err
-		}
-		report.Resumed = len(g.state.Stack) != 0
-	}
-	if g.state.Scope != scope {
-		return report, fmt.Errorf("empty-directory scan scope changed")
-	}
+	s.inodes.emptyDirectories.active.Add(1)
+	defer s.inodes.emptyDirectories.active.Add(-1)
+	report.Resumed = s.emptyDirectoryGCPool.takeResumed(worker)
 	defer func() {
 		report.Depth, report.Passes = len(g.state.Stack), g.state.Passes
 		if report.Depth != 0 {
 			report.Cursor = g.state.Stack[report.Depth-1].Key
 		}
-		// Checkpoint IO never holds the foreground IO gate. A failed save keeps
-		// dirty state for retry, and an old checkpoint is safe to replay.
-		if g.dirty && (time.Since(g.savedAt) >= emptyDirectorySaveEvery || report.Result == "completed") {
-			err = errors.Join(err, s.saveEmptyDirectorySweep())
-		}
+		// Each worker publishes an immutable snapshot. Saving never locks another
+		// worker or holds the foreground IO gate, and persists all partitions.
+		err = errors.Join(err, s.checkpointEmptyDirectorySweep(g, report.Result == "completed"))
 	}()
 	if len(g.state.Stack) == 0 {
 		if time.Now().Before(g.state.NextPass) {
@@ -214,13 +226,13 @@ func (s *FileStore) sweepEmptyDirectories(ctx context.Context, scope string, bud
 			unlock()
 			report.busy("directory_change", frame.Key)
 			report.DeferredDirectories++
-			s.finishEmptyDirectoryFrame(&report)
+			g.finishFrame(&report)
 			if report.Result == "completed" {
 				break
 			}
 			continue
 		}
-		stepErr := s.emptyDirectoryStep(frame, &report)
+		stepErr := s.emptyDirectoryStep(g, frame, &report)
 		unlock()
 		if stepErr != nil {
 			return report, stepErr
@@ -250,7 +262,7 @@ func (s *FileStore) sweepEmptyDirectories(ctx context.Context, scope string, bud
 					report.DeletedDirectories++
 				}
 			}
-			s.finishEmptyDirectoryFrame(&report)
+			g.finishFrame(&report)
 			if report.Result == "completed" {
 				break
 			}
@@ -259,8 +271,7 @@ func (s *FileStore) sweepEmptyDirectories(ctx context.Context, scope string, bud
 	return report, nil
 }
 
-func (s *FileStore) finishEmptyDirectoryFrame(report *EmptyDirectoryGCReport) {
-	g := &s.emptyDirectoryGC
+func (g *emptyDirectorySweep) finishFrame(report *EmptyDirectoryGCReport) {
 	frame := g.state.Stack[len(g.state.Stack)-1]
 	if frame.file != nil {
 		_ = frame.file.Close()
@@ -299,8 +310,7 @@ func (s *FileStore) emptyDirectoryRemovable(scope, key string) bool {
 	return s.emptyDirectoryAllowed(scope, key) && strings.Count(strings.TrimPrefix(key, scope+"/"), "/") >= 2 && key != scope
 }
 
-func (s *FileStore) emptyDirectoryStep(frame *emptyDirectoryFrame, report *EmptyDirectoryGCReport) error {
-	g := &s.emptyDirectoryGC
+func (s *FileStore) emptyDirectoryStep(g *emptyDirectorySweep, frame *emptyDirectoryFrame, report *EmptyDirectoryGCReport) error {
 	filename := filepath.Join(s.root, filepath.FromSlash(frame.Key))
 	if frame.file == nil && (!frame.EOF || len(frame.Pending) != 0) {
 		// Verify every ancestor before opening; symlinks/mounts are never
@@ -346,6 +356,9 @@ func (s *FileStore) emptyDirectoryStep(frame *emptyDirectoryFrame, report *Empty
 		report.ScannedEntries++
 		g.dirty = true
 		key := frame.Key + "/" + name
+		if frame.Key == g.state.Scope && emptyDirectoryTenantWorker(name, g.workers) != g.worker {
+			return nil
+		}
 		if !s.emptyDirectoryAllowed(g.state.Scope, key) || len(g.state.Stack) >= emptyDirectoryMaxDepth {
 			report.Protected++
 			return nil
@@ -454,76 +467,4 @@ func (s *FileStore) emptyDirectoryInfo(key string) (os.FileInfo, bool, error) {
 		}
 	}
 	return info, true, nil
-}
-
-func (s *FileStore) loadEmptyDirectorySweep(scope string) error {
-	if err := s.CheckStandaloneDirectory(); err != nil {
-		return err
-	}
-	g := &s.emptyDirectoryGC
-	state := emptyDirectoryState{Version: 1, Platform: runtime.GOOS, Scope: scope}
-	filename := filepath.Join(s.root, emptyDirectoryCheckpoint)
-	info, err := os.Lstat(filename)
-	if err == nil {
-		if !info.Mode().IsRegular() || info.Size() > emptyDirectoryStateBytes {
-			return fmt.Errorf("unsafe empty-directory checkpoint")
-		}
-		data, err := os.ReadFile(filename)
-		if err != nil {
-			return err
-		}
-		if err := json.Unmarshal(data, &state); err != nil {
-			return fmt.Errorf("read empty-directory checkpoint: %w", err)
-		}
-		if state.Version != 1 || state.Scope != scope || state.Platform != runtime.GOOS || len(state.Stack) > emptyDirectoryMaxDepth {
-			return fmt.Errorf("incompatible empty-directory checkpoint")
-		}
-		for i, frame := range state.Stack {
-			if frame == nil || frame.Offset < 0 || !s.emptyDirectoryAllowed(scope, frame.Key) ||
-				(i == 0 && frame.Key != scope) || (i > 0 && path.Dir(frame.Key) != state.Stack[i-1].Key) || len(frame.Pending) > 256 {
-				return fmt.Errorf("invalid empty-directory checkpoint frame")
-			}
-			for _, name := range frame.Pending {
-				if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") || len(name) > 255 {
-					return fmt.Errorf("invalid empty-directory checkpoint entry")
-				}
-			}
-		}
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	g.state, g.loaded = state, true
-	return nil
-}
-
-func (s *FileStore) saveEmptyDirectorySweep() error {
-	g := &s.emptyDirectoryGC
-	data, err := json.Marshal(g.state)
-	if err != nil {
-		return err
-	}
-	if len(data) > emptyDirectoryStateBytes {
-		return fmt.Errorf("empty-directory checkpoint exceeds size bound")
-	}
-	if err := writeFileAtomic(filepath.Join(s.root, emptyDirectoryCheckpoint), data); err != nil {
-		return fmt.Errorf("save empty-directory checkpoint: %w", err)
-	}
-	g.dirty, g.savedAt = false, time.Now()
-	return nil
-}
-
-func (s *FileStore) closeEmptyDirectorySweep() error {
-	g := &s.emptyDirectoryGC
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	for _, frame := range g.state.Stack {
-		if frame.file != nil {
-			_ = frame.file.Close()
-			frame.file = nil
-		}
-	}
-	if g.loaded && g.dirty {
-		return s.saveEmptyDirectorySweep()
-	}
-	return nil
 }

@@ -50,7 +50,7 @@ func TestEmptyDirectoryGCAuditIncludesDeferredBusyReasons(t *testing.T) {
 		t.Fatal(err)
 	}
 	results := make(chan map[string]any, 1)
-	runner := &Runner{Store: store, EmptyDirectoryGCInterval: time.Millisecond,
+	runner := &Runner{Store: store, EmptyDirectoryGCInterval: time.Millisecond, EmptyDirectoryGCWorkers: 1,
 		Audit: func(event, tenant string, err error, fields map[string]any) {
 			if event == "maintenance_empty_directory_gc_completed" {
 				select {
@@ -99,7 +99,7 @@ func TestEmptyDirectoryGCBackgroundIndependentOfTenantGC(t *testing.T) {
 	}
 	results := make(chan map[string]any, 4)
 	errors := make(chan error, 4)
-	runner := &Runner{Store: store, EmptyDirectoryGCInterval: time.Millisecond,
+	runner := &Runner{Store: store, EmptyDirectoryGCInterval: time.Millisecond, EmptyDirectoryGCWorkers: 1,
 		Audit: func(event, tenant string, err error, fields map[string]any) {
 			if err != nil {
 				select {
@@ -171,6 +171,72 @@ func TestEmptyDirectoryGCDisabledDoesNotScan(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(root, ".graphdb-empty-directory-gc.json")); !os.IsNotExist(err) {
 				t.Fatalf("disabled cleanup wrote checkpoint: %v", err)
+			}
+		})
+	}
+}
+
+func TestEmptyDirectoryGCBackgroundWorkers(t *testing.T) {
+	for _, tt := range []struct{ configured, want int }{{0, 8}, {1, 1}, {3, 3}} {
+		t.Run(fmt.Sprint(tt.configured), func(t *testing.T) {
+			root := t.TempDir()
+			files, err := storage.OpenFileStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer files.Close()
+			store := storage.NewTenantStore(files, "test")
+			defer store.ShutdownTasks(context.Background())
+			const tenants = 24
+			for i := range tenants {
+				if err := os.MkdirAll(filepath.Join(root, "test/tenants", fmt.Sprint(i), "indexes/old/empty"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			results := make(chan map[string]any, tt.want)
+			failures := make(chan error, tt.want)
+			runner := &Runner{Store: store, EmptyDirectoryGCInterval: time.Millisecond, EmptyDirectoryGCWorkers: tt.configured,
+				Audit: func(event, _ string, err error, fields map[string]any) {
+					if event == "maintenance_empty_directory_gc_failed" {
+						select {
+						case failures <- err:
+						default:
+						}
+					}
+					if event == "maintenance_empty_directory_gc_completed" {
+						select {
+						case results <- fields:
+						default:
+						}
+					}
+				}}
+			runner.Start(ctx, time.Hour)
+			seen, deleted := make(map[int]bool), 0
+			for len(seen) < tt.want {
+				select {
+				case fields := <-results:
+					worker := fields["worker"].(int)
+					if seen[worker] || worker < 0 || worker >= tt.want || fields["workers"] != tt.want {
+						t.Fatalf("unexpected worker completion: %+v", fields)
+					}
+					seen[worker] = true
+					deleted += fields["deleted_directories"].(int)
+				case err := <-failures:
+					t.Fatal(err)
+				case <-ctx.Done():
+					t.Fatalf("missing workers: got=%v want=%d", seen, tt.want)
+				}
+			}
+			if deleted != tenants*2 {
+				t.Fatalf("partitions skipped or repeated directories: deleted=%d want=%d", deleted, tenants*2)
+			}
+			if err := store.ShutdownTasks(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := files.Close(); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

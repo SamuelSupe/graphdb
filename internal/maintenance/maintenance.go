@@ -20,9 +20,11 @@ type Runner struct {
 	GCWorkers int
 	// Zero disables historical empty-directory scanning for embedded callers.
 	EmptyDirectoryGCInterval time.Duration
-	Usage                    func(context.Context, string) (storage.TenantUsageReport, error)
-	Audit                    func(event, tenant string, err error, fields map[string]any)
-	maintenance              state
+	// Independent of object GC workers. Zero uses eight; set before Start.
+	EmptyDirectoryGCWorkers int
+	Usage                   func(context.Context, string) (storage.TenantUsageReport, error)
+	Audit                   func(event, tenant string, err error, fields map[string]any)
+	maintenance             state
 }
 
 func (s *Runner) tenantUsage(ctx context.Context, tenant string) (storage.TenantUsageReport, error) {
@@ -105,7 +107,18 @@ func (s *Runner) Start(ctx context.Context, interval time.Duration) {
 	}
 	s.maintenance.gcOnce.Do(func() {
 		if s.EmptyDirectoryGCInterval > 0 {
-			s.Store.StartBackground(ctx, s.runEmptyDirectoryGC)
+			workers := s.EmptyDirectoryGCWorkers
+			if workers <= 0 {
+				workers = 8
+			}
+			workers = min(workers, storage.MaxEmptyDirectoryGCWorkers)
+			for worker := range workers {
+				if !s.Store.StartBackground(ctx, func(ctx context.Context) {
+					s.runEmptyDirectoryGC(ctx, worker, workers)
+				}) {
+					break
+				}
+			}
 		}
 		s.maintenance.mu.Lock()
 		workers := s.GCWorkers

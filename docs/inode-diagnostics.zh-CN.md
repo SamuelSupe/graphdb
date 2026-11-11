@@ -50,13 +50,16 @@ increase(graphdb_local_temp_files_total{outcome="cleanup_failed"}[5m])
 
 ## 历史空目录的在线续跑清理
 
-单机 writer/all 开启后台维护时，独立的单 worker 会扫描 `<prefix>/tenants`，不依赖租户清单、对象 GC 的进度或本进程的删除记录。`GRAPHDB_EMPTY_DIRECTORY_GC_INTERVAL` 默认 `250ms`，表示每批完成后让行的时间；调大可降低扫描负载，设置为 `0` 关闭，重启生效。`GRAPHDB_MAINTENANCE_INTERVAL=0` 同样关闭此后台工作；reader、Raft 和非本地存储不执行。它不占共享维护任务池，不随 `GRAPHDB_GC_WORKERS` 增加并发；租户对象保留策略不影响空目录回收。
+单机 writer/all 开启后台维护时，独立的 worker 扫描 `<prefix>/tenants`，不依赖租户清单、对象 GC 的进度或本进程的删除记录。`GRAPHDB_EMPTY_DIRECTORY_GC_WORKERS` 默认 `8`，支持 `1`～`32`，重启生效。按租户名称的稳定哈希分片，每个租户只由一个 worker 扫描；各 worker 有独立的遍历状态，不会因另一分片正在扫描而返回 `scanner_running`。根目录枚举由各 worker 分别完成，进入租户子树前分流，不复制整棵树的扫描工作。单个大租户仍由一个 worker 处理，提高并发主要加速不同租户之间的清理。
 
-- 每批最多 256 个扫描步骤、16 次成功 rmdir，目标工作预算 20ms；目录流分块读取，不为历史目录全量排序或建立全树清单。最多保留 64 层遍历状态/目录句柄。检查点最大 1MiB。
+`GRAPHDB_EMPTY_DIRECTORY_GC_INTERVAL` 默认 `250ms`，表示**每个 worker**每批完成后让行的时间；调大可降低扫描负载，设置为 `0` 关闭，重启生效。`GRAPHDB_MAINTENANCE_INTERVAL=0` 同样关闭此后台工作；reader、Raft 和非本地存储不执行。它不占共享维护任务池，也不使用 `GRAPHDB_GC_WORKERS` 的并发额度；租户对象保留策略不影响空目录回收。
+
+- 每个 worker 每批最多 256 个扫描步骤、16 次成功 rmdir，目标工作预算 20ms；目录流分块读取，不为历史目录全量排序或建立全树清单。每个 worker 最多保留 64 层遍历状态/目录句柄，进度状态最大 1MiB。增加 worker 会相应增加目录句柄、扫描内存和元数据 I/O；吞吐受租户分布和磁盘能力影响，不保证线性提升。
 - 只递归租户的 `indexes`、`snapshots`、`commits` 子树；保留租户根及这三个入口目录，不扫描 WAL、ingest、task、backup、Raft、恢复控制目录或隐藏路径，不跟随符号链接、不跨文件系统。普通文件（包括孤儿文件和临时文件）完全不删除，有效对象的引用和保留规则不变。
 - 删除前重新验证路径、设备和 inode 身份，使用 **rmdir** 确认目录确实为空。清理只尝试取得共享 I/O 许可，避免与目录切换并发；不再要求所有在线读写结束，也不等待全局发布锁或 mkdir 锁。写入/删除从检查父目录前到发布及落盘结束（或登记批量落盘屏障）保护父目录及其祖先；清理仅与目标目录下的这些操作互斥。只有写入被清理目录的操作可能短暂等待该目录的 rmdir，其他目录的读写继续进行。
 - 全局 I/O 许可不可用时保留游标并让行，不加入独占等待队列。某个目录有活跃写入、未完成的目录持久化屏障或正在替换时，本轮保留该目录并继续扫描其他目录，下一轮重新检查，避免热点目录长期阻断后面的租户。冻结子树的祖先仍可枚举其他子树；批次间不持有目录扫描 pin。
-- 检查点为数据目录根下的 `.graphdb-empty-directory-gc.json`，不进入对象列表和复制快照。进度约每 5 秒、整轮结束及正常关闭时原子保存；重启恢复到最近保存位置。Linux 保存目录 cookie 和预读名称；其他平台分批重放当前目录，目录顺序变化造成的遗漏留给下一轮。检查点损坏/不兼容时只停止并报告清理错误，不影响普通读写，也不会据此执行删除。
+- 检查点仍为数据目录根下的 `.graphdb-empty-directory-gc.json`，不进入对象列表和复制快照。多 worker 使用 v2 格式，保存全部分片的不可变进度快照；约每 5 秒、某分片整轮结束及正常关闭时原子保存。保存不获取其他 worker 的扫描锁，保存期间产生的新进度保留到下次落盘。相同 worker 数重启恢复各分片进度；单 worker 的 v1 检查点升级时保留已扫描的根目录位置，将进行中的租户交给所属 worker。改变已有多 worker 布局时，重新开始完整扫描，避免沿用旧分片游标漏扫；已删除目录无需回滚。
+- Linux 保存目录 cookie 和预读名称；其他平台分批重放当前目录，目录顺序变化造成的遗漏留给下一轮。检查点损坏、路径非法、分片归属错误或格式不兼容时只停止并报告清理错误，不影响普通读写，也不会据此执行删除。旧二进制不识别多 worker 的 v2 清理进度；回退时需在停止进程后备份并移走这个**扫描进度文件**，让旧版重新扫描，业务对象格式不变。新版本使用一个 worker 时仍写出 v1 格式。
 - 一轮结束后等待 5 分钟再扫描，补查并发变更或上轮遗漏。崩溃可能重放最近数秒的工作；每次仍重新确认空目录。清理不等待对象写入背压，也不降低写入背压阈值。rmdir 不增加额外目录 fsync；掉电最多使空目录重新出现，由后续扫描回收。
 
 20ms 是协作式预算，**不能打断正在执行的文件系统调用**，检查点落盘也可能超过该时间。清理仍消耗少量磁盘 I/O；持续繁忙时会延期。inode 完全耗尽时检查点临时文件可能创建失败，但已执行的空目录删除不会回滚，进程内进度保留以便重试。该机制不能回收仍被引用的非空索引文件，不能保证某个时刻的 inode 余量。
@@ -71,15 +74,18 @@ increase(graphdb_local_temp_files_total{outcome="cleanup_failed"}[5m])
 | `graphdb_empty_directory_gc_deleted_directories_total` | 实际成功 rmdir 数，也计入 `local_entries_total`，两者不能相加 |
 | `graphdb_empty_directory_gc_protected_entries_total` | 命名空间、符号链接、设备或深度等保护导致的跳过次数 |
 | `graphdb_empty_directory_gc_resumes_total` | 从未完成检查点恢复的次数 |
-| `graphdb_empty_directory_gc_depth` / `graphdb_empty_directory_gc_passes` | 当前遍历深度 / 已完成轮数；轮数随检查点恢复 |
+| `graphdb_empty_directory_gc_workers` / `graphdb_empty_directory_gc_active_workers` | 扫描初始化后的配置 worker 数 / 正在执行批次的 worker 数 |
+| `graphdb_empty_directory_gc_depth` / `graphdb_empty_directory_gc_passes` | 各分片最大遍历深度 / 最少已完成轮数；轮数随检查点恢复，布局变化后重新开始 |
+| `graphdb_empty_directory_gc_worker_depth{worker}` / `graphdb_empty_directory_gc_worker_passes{worker}` | 各 worker 的遍历深度 / 已完成轮数 |
+| `graphdb_empty_directory_gc_worker_deleted_directories_total{worker}` | 各 worker 本进程成功 rmdir 数；是总删除量的拆分，不能与总量再次相加 |
 
-搜索日志 `maintenance_empty_directory_gc_progress`（最多每 30 秒汇总一次）、`maintenance_empty_directory_gc_completed`、`maintenance_empty_directory_gc_failed`。`scanned_entries`、`visited_directories`、`deleted_directories`、`busy_batches`、`busy_reasons`、`deferred_directories` 是上次日志以来的累计；`busy_batches` 包含遇到冲突但仍继续推进的批次。`depth`、`passes`、`cursor` 是当前进度，`busy_reason` 和 `busy_cursor` 是最近一批最后遇到的冲突及其位置，没有冲突时为空。`completed` 表示本轮遍历结束，可能仍有局部暂缓目录，不表示所有历史空目录已清完。
+搜索日志 `maintenance_empty_directory_gc_progress`（每个 worker 最多每 30 秒汇总一次）、`maintenance_empty_directory_gc_completed`、`maintenance_empty_directory_gc_failed`。`worker` 是从 0 开始的分片号，`workers` 是配置并发数。`scanned_entries`、`visited_directories`、`deleted_directories`、`busy_batches`、`busy_reasons`、`deferred_directories` 是该 worker 上次日志以来的累计；`busy_batches` 包含遇到冲突但仍继续推进的批次。`depth`、`passes`、`cursor` 是该分片当前进度，`busy_reason` 和 `busy_cursor` 是最近一批最后遇到的冲突及其位置，没有冲突时为空。`completed` 表示该 worker 的本轮遍历结束，可能仍有局部暂缓目录，不表示所有分片或所有历史空目录已清完。
 
 `reason` 是固定枚举，不带租户或路径标签：
 
 | 原因 | 含义及处理 |
 | --- | --- |
-| `scanner_running` | 另一个清理批次仍在运行，本次立即让行 |
+| `scanner_running` | 同一个 worker 的另一个清理批次仍在运行，本次立即让行；其他分片继续执行 |
 | `io_gate` | 全局目录切换/旧父目录清理持有许可，或独占操作已排队；保留游标让行 |
 | `directory_change` | 目标子树正在恢复或替换，本轮保留后继续扫描其他目录 |
 | `active_mutation` | 目标目录下有未完成的写入/删除，保护 mkdir 到发布/落盘的间隙 |
@@ -88,7 +94,7 @@ increase(graphdb_local_temp_files_total{outcome="cleanup_failed"}[5m])
 | `directory_prune` | 与另一次目录删除范围重叠 |
 | `filesystem_busy` | 文件系统对 rmdir 返回 EBUSY，本轮保留 |
 
-用 `gc_trace_id` 关联 `graphdb.storage.gc.empty_directories` span，查看 `graphdb.empty_directory_gc.busy_reason`、`busy_cursor`、`deferred_directories` 及 `busy.<reason>` 计数。没有逐目录日志或高基数指标标签。所有指标读取内存，不触发目录遍历。持续排查时同时比较扫描/删除速率、实际 inode 余量和各 busy 原因；局部暂缓计数不能当作唯一目录数。
+用 `gc_trace_id` 关联 `graphdb.storage.gc.empty_directories` span，查看 `graphdb.empty_directory_gc.worker`、`workers`、`busy_reason`、`busy_cursor`、`deferred_directories` 及 `busy.<reason>` 计数。指标的 worker 标签最多 32 个值，没有租户、路径等高基数标签。所有指标读取内存，不触发目录遍历。持续排查时同时比较各分片扫描/删除速率、实际 inode 余量和各 busy 原因；局部暂缓计数不能当作唯一目录数。
 
 ## GC 扫过什么，为什么保留
 

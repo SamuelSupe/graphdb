@@ -47,6 +47,7 @@ type Server struct {
 	UsageCacheTTL            time.Duration
 	GCWorkers                int
 	EmptyDirectoryGCInterval time.Duration
+	EmptyDirectoryGCWorkers  int
 	CommitNoop               bool
 	maintenance              *maintenance.Runner
 	maintenanceOnce          sync.Once
