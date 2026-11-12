@@ -162,10 +162,21 @@ type ingestWALBatchRecord struct {
 }
 
 type ingestWALPruneRequest struct {
+	ctx        context.Context
 	beforeLSN  uint64
 	checkpoint bool
 	generation uint64
 	done       chan error
+	completed  func(error)
+}
+
+func (r ingestWALPruneRequest) complete(err error) {
+	if r.completed != nil {
+		r.completed(err)
+	}
+	if r.done != nil {
+		r.done <- err
+	}
 }
 
 type ingestWALSegment struct {
@@ -237,7 +248,7 @@ func OpenIngestWAL(config IngestWALConfig, replay func(IngestWALRecord) error) (
 		config:       config,
 		lockFile:     lockFile,
 		appendCh:     make(chan ingestWALAppendRequest, config.AppendQueue),
-		pruneCh:      make(chan ingestWALPruneRequest),
+		pruneCh:      make(chan ingestWALPruneRequest, 1),
 		closeCh:      make(chan struct{}),
 		done:         make(chan struct{}),
 		ready:        make(chan error, 1),
@@ -401,6 +412,21 @@ func (w *IngestWAL) Prune(ctx context.Context, beforeLSN uint64) error {
 	return w.prune(ctx, beforeLSN, false)
 }
 
+// Terminal completion only schedules optional reclamation. Keep at most one
+// queued maintenance request; active checkpoint work also covers completions
+// that preceded its snapshot. Pressure-driven prune still waits explicitly.
+func (w *IngestWAL) requestCheckpoint(completed func(error)) {
+	request := ingestWALPruneRequest{
+		ctx: context.Background(), checkpoint: true,
+		generation: w.checkpointGeneration.Load(), completed: completed,
+	}
+	select {
+	case <-w.done:
+	case w.pruneCh <- request:
+	default:
+	}
+}
+
 func (w *IngestWAL) prune(ctx context.Context, beforeLSN uint64, checkpoint bool, since ...uint64) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -409,7 +435,7 @@ func (w *IngestWAL) prune(ctx context.Context, beforeLSN uint64, checkpoint bool
 	if len(since) > 0 {
 		generation = since[0]
 	}
-	request := ingestWALPruneRequest{beforeLSN: beforeLSN, checkpoint: checkpoint, generation: generation, done: make(chan error, 1)}
+	request := ingestWALPruneRequest{ctx: ctx, beforeLSN: beforeLSN, checkpoint: checkpoint, generation: generation, done: make(chan error, 1)}
 	select {
 	case w.pruneCh <- request:
 	case <-ctx.Done():
@@ -510,7 +536,7 @@ func (w *IngestWAL) run(segments []ingestWALSegment, nextLSN uint64, totalBytes 
 			var err error
 			if request.checkpoint {
 				if request.generation >= w.checkpointGeneration.Load() {
-					err = state.checkpoint()
+					err = state.checkpoint(request.ctx)
 					if err == nil {
 						w.checkpointGeneration.Add(1)
 					}
@@ -520,11 +546,11 @@ func (w *IngestWAL) run(segments []ingestWALSegment, nextLSN uint64, totalBytes 
 			}
 			if errors.Is(err, ErrIngestWALFailed) {
 				w.recordError(err)
-				request.done <- err
+				request.complete(err)
 				state.failPending(err)
 				return
 			}
-			request.done <- err
+			request.complete(err)
 		case <-w.closeCh:
 			return
 		}
@@ -860,7 +886,7 @@ func (s *ingestWALWriterState) failPending(err error) {
 		case request := <-s.wal.appendCh:
 			request.done <- ingestWALAppendResponse{err: err}
 		case request := <-s.wal.pruneCh:
-			request.done <- err
+			request.complete(err)
 		default:
 			return
 		}
@@ -978,7 +1004,17 @@ func scanIngestWAL(dir string, replay func(IngestWALRecord) error) ([]ingestWALS
 }
 
 func scanIngestWALSegment(path string, isLast bool, previousLSN uint64, replay func(IngestWALRecord) error, durable *ingestWALDurableTail) (uint64, int64, error) {
-	file, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	return scanIngestWALSegmentPrefix(path, isLast, previousLSN, replay, durable, -1)
+}
+
+// A non-negative prefixSize reads an immutable, already-durable prefix while
+// the writer may append to the same file. Snapshot scans never truncate files.
+func scanIngestWALSegmentPrefix(path string, isLast bool, previousLSN uint64, replay func(IngestWALRecord) error, durable *ingestWALDurableTail, prefixSize int64) (uint64, int64, error) {
+	mode := os.O_RDWR
+	if prefixSize >= 0 {
+		mode = os.O_RDONLY
+	}
+	file, err := os.OpenFile(path, mode, 0o600)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -988,6 +1024,13 @@ func scanIngestWALSegment(path string, isLast bool, previousLSN uint64, replay f
 		return 0, 0, err
 	}
 	size := info.Size()
+	if prefixSize >= 0 {
+		if size < prefixSize {
+			return 0, 0, fmt.Errorf("%w: WAL snapshot prefix is missing", ErrIngestWALCorrupt)
+		}
+		size = prefixSize
+	}
+	reader := io.LimitReader(file, size)
 	start, _ := parseIngestWALSegmentName(filepath.Base(path))
 	boundaryVerified := durable != nil && (start > durable.startLSN || (start == durable.startLSN && durable.offset == 0 && previousLSN == durable.lastLSN))
 	if durable != nil && start == durable.startLSN && size < durable.offset {
@@ -997,7 +1040,7 @@ func scanIngestWALSegment(path string, isLast bool, previousLSN uint64, replay f
 	var lastLSN = previousLSN
 	badTail := func(at int64, reason string, incomplete bool) (uint64, int64, error) {
 		provenUnacknowledged := durable != nil && !durable.uncertain && boundaryVerified && (start > durable.startLSN || (start == durable.startLSN && at >= durable.offset))
-		if isLast && (provenUnacknowledged || (durable == nil && incomplete)) {
+		if prefixSize < 0 && isLast && (provenUnacknowledged || (durable == nil && incomplete)) {
 			length, err := truncateIngestWALTail(file, path, at)
 			return lastLSN, length, err
 		}
@@ -1007,7 +1050,7 @@ func scanIngestWALSegment(path string, isLast bool, previousLSN uint64, replay f
 	for offset < size {
 		recordOffset := offset
 		header := make([]byte, ingestWALHeaderBytes)
-		read, readErr := io.ReadFull(file, header)
+		read, readErr := io.ReadFull(reader, header)
 		if readErr != nil {
 			if !errors.Is(readErr, io.ErrUnexpectedEOF) {
 				return 0, 0, fmt.Errorf("read WAL header: %w", readErr)
@@ -1025,7 +1068,7 @@ func scanIngestWALSegment(path string, isLast bool, previousLSN uint64, replay f
 			return badTail(recordOffset, "invalid record metadata", false)
 		}
 		body := make([]byte, int(payloadBytes)+ingestWALChecksumBytes)
-		read, readErr = io.ReadFull(file, body)
+		read, readErr = io.ReadFull(reader, body)
 		if readErr != nil {
 			if !errors.Is(readErr, io.ErrUnexpectedEOF) && !errors.Is(readErr, io.EOF) {
 				return 0, 0, fmt.Errorf("read WAL payload: %w", readErr)

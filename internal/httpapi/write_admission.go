@@ -19,8 +19,17 @@ type WriteAdmission struct {
 }
 
 type writeTenantAdmission struct {
-	slot chan struct{}
-	refs int
+	slot      chan struct{}
+	finishing chan struct{}
+	refs      int
+}
+
+// Publication can release tenant serialization while the request retains its
+// global slot through index completion and the response. Both releases are
+// idempotent, including error/cancellation paths.
+type writeAdmissionLease struct {
+	release       func()
+	releaseTenant func()
 }
 
 func NewWriteAdmission(maxGlobal int, maxPerTenant int, queueTimeout time.Duration) *WriteAdmission {
@@ -36,9 +45,14 @@ func (a *WriteAdmission) Acquire(ctx context.Context, tenantID string) (func(), 
 }
 
 func (a *WriteAdmission) AcquireWithQueueTimeout(ctx context.Context, tenantID string, queueTimeout time.Duration) (func(), time.Duration, error) {
+	lease, waited, err := a.acquireLease(ctx, tenantID, queueTimeout)
+	return lease.release, waited, err
+}
+
+func (a *WriteAdmission) acquireLease(ctx context.Context, tenantID string, queueTimeout time.Duration) (writeAdmissionLease, time.Duration, error) {
 	start := time.Now()
 	if a == nil {
-		return func() {}, 0, nil
+		return writeAdmissionLease{release: func() {}, releaseTenant: func() {}}, 0, nil
 	}
 	a.waiting.Add(1)
 	defer a.waiting.Add(-1)
@@ -47,22 +61,49 @@ func (a *WriteAdmission) AcquireWithQueueTimeout(ctx context.Context, tenantID s
 	if err := acquireWriteSlot(ctx, writeTenantSlot(tenant)); err != nil {
 		a.releaseTenant(tenantID, tenant)
 		cancel()
-		return nil, time.Since(start), err
+		return writeAdmissionLease{}, time.Since(start), err
 	}
 	if err := acquireWriteSlot(ctx, a.global); err != nil {
 		releaseSlot(writeTenantSlot(tenant))
 		a.releaseTenant(tenantID, tenant)
 		cancel()
-		return nil, time.Since(start), err
+		return writeAdmissionLease{}, time.Since(start), err
 	}
 	a.active.Add(1)
-	return func() {
+	var mu sync.Mutex
+	var released, tenantReleased, finishing bool
+	releaseTenant := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if released || tenantReleased || tenant == nil {
+			return
+		}
+		// Allow only one additional finishing cohort per tenant. A hot tenant
+		// cannot turn a long index wait into an unbounded queue of graph views
+		// or consume every global slot after repeatedly releasing publication.
+		select {
+		case tenant.finishing <- struct{}{}:
+			finishing, tenantReleased = true, true
+			releaseSlot(tenant.slot)
+		default:
+		}
+	}
+	release := sync.OnceFunc(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		released = true
 		a.active.Add(-1)
 		releaseSlot(a.global)
-		releaseSlot(writeTenantSlot(tenant))
+		if !tenantReleased {
+			releaseSlot(writeTenantSlot(tenant))
+		}
+		if finishing {
+			releaseSlot(tenant.finishing)
+		}
 		a.releaseTenant(tenantID, tenant)
 		cancel()
-	}, time.Since(start), nil
+	})
+	return writeAdmissionLease{release: release, releaseTenant: releaseTenant}, time.Since(start), nil
 }
 
 func (a *WriteAdmission) QueueTimeout() time.Duration {
@@ -87,7 +128,7 @@ func (a *WriteAdmission) retainTenant(tenantID string) *writeTenantAdmission {
 	defer a.mu.Unlock()
 	tenant := a.tenants[tenantID]
 	if tenant == nil {
-		tenant = &writeTenantAdmission{slot: make(chan struct{}, a.perTenantMax)}
+		tenant = &writeTenantAdmission{slot: make(chan struct{}, a.perTenantMax), finishing: make(chan struct{}, a.perTenantMax)}
 		a.tenants[tenantID] = tenant
 	}
 	tenant.refs++

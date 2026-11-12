@@ -15,15 +15,20 @@ import (
 )
 
 func (s *Server) enterWrite(w http.ResponseWriter, r *http.Request, tenantID string, override ...*time.Duration) (func(), bool) {
+	lease, ok := s.enterWriteLease(w, r, tenantID, override...)
+	return lease.release, ok
+}
+
+func (s *Server) enterWriteLease(w http.ResponseWriter, r *http.Request, tenantID string, override ...*time.Duration) (writeAdmissionLease, bool) {
 	enterCtx, enterSpan := startAPIPhase(r.Context(), "enter_write", attribute.String("graphdb.tenant", tenantID))
 	r = r.WithContext(enterCtx)
 	var enterErr error
 	defer func() { endHTTPSpan(enterSpan, enterErr) }()
 
-	release, waited, err := s.acquireWriteSlot(w, r, tenantID, override...)
+	lease, waited, err := s.acquireWriteLease(w, r, tenantID, override...)
 	if err != nil {
 		enterErr = err
-		return nil, false
+		return writeAdmissionLease{}, false
 	}
 	tracer := otel.Tracer("graphdb/http")
 	prefix := apiTracePrefix(r.Context(), "graphdb.commit")
@@ -35,20 +40,25 @@ func (s *Server) enterWrite(w http.ResponseWriter, r *http.Request, tenantID str
 	if err := s.Store.CheckWriteBackpressure(checkCtx, tenantID); err != nil {
 		enterErr = err
 		endHTTPSpan(checkSpan, err)
-		release()
+		lease.release()
 		if s.writeBackpressureIfNeeded(checkCtx, w, tenantID, err) {
-			return nil, false
+			return writeAdmissionLease{}, false
 		}
 		writeError(w, http.StatusBadRequest, err.Error())
-		return nil, false
+		return writeAdmissionLease{}, false
 	}
 	endHTTPSpan(checkSpan, nil)
-	return release, true
+	return lease, true
 }
 
 // acquireWriteSlot bounds request decoding and execution without imposing graph
 // publication pressure on durable WAL acceptance.
 func (s *Server) acquireWriteSlot(w http.ResponseWriter, r *http.Request, tenantID string, override ...*time.Duration) (func(), time.Duration, error) {
+	lease, waited, err := s.acquireWriteLease(w, r, tenantID, override...)
+	return lease.release, waited, err
+}
+
+func (s *Server) acquireWriteLease(w http.ResponseWriter, r *http.Request, tenantID string, override ...*time.Duration) (writeAdmissionLease, time.Duration, error) {
 	tracer := otel.Tracer("graphdb/http")
 	prefix := apiTracePrefix(r.Context(), "graphdb.commit")
 	acquireCtx, acquireSpan := tracer.Start(r.Context(), prefix+".write_admission.acquire", trace.WithAttributes(attribute.String("graphdb.tenant", tenantID)))
@@ -57,7 +67,7 @@ func (s *Server) acquireWriteSlot(w http.ResponseWriter, r *http.Request, tenant
 		queueTimeout = *override[0]
 	}
 	acquireSpan.SetAttributes(attribute.Int64("graphdb.write_admission.queue_timeout_ms", queueTimeout.Milliseconds()), attribute.Bool("graphdb.write_admission.queue_timeout_overridden", len(override) > 0 && override[0] != nil))
-	release, waited, err := s.WriteAdmission.AcquireWithQueueTimeout(acquireCtx, tenantID, queueTimeout)
+	lease, waited, err := s.WriteAdmission.acquireLease(acquireCtx, tenantID, queueTimeout)
 	acquireSpan.SetAttributes(attribute.Int64("graphdb.write_admission.wait_ms", waited.Milliseconds()))
 	if err != nil {
 		acquireSpan.SetAttributes(attribute.String("graphdb.write_admission.result", "rejected"))
@@ -71,13 +81,13 @@ func (s *Server) acquireWriteSlot(w http.ResponseWriter, r *http.Request, tenant
 			}},
 			RetryAfter: retryAfterFromStore(s.Store),
 		})
-		return nil, waited, err
+		return writeAdmissionLease{}, waited, err
 	}
 	acquireSpan.SetAttributes(attribute.String("graphdb.write_admission.result", "accepted"))
 	endHTTPSpan(acquireSpan, nil)
 	s.obs().Metrics.RecordWriteAdmissionQueue(tenantID, "accepted", waited)
 
-	return release, waited, nil
+	return lease, waited, nil
 }
 
 func (s *Server) enterMaintenance(w http.ResponseWriter, tenantID string) (func(), bool) {

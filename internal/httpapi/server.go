@@ -243,14 +243,14 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 	)
 
 	enterCtx, enterSpan := tracer.Start(r.Context(), "graphdb.commit.enter_write", trace.WithAttributes(attribute.String("graphdb.tenant", tenantID)))
-	release, ok := s.enterWrite(w, r.WithContext(enterCtx), tenantID, queueTimeout)
+	lease, ok := s.enterWriteLease(w, r.WithContext(enterCtx), tenantID, queueTimeout)
 	if !ok {
 		span.SetAttributes(attribute.String("graphdb.commit.result", "write_admission_rejected"))
 		endHTTPSpan(enterSpan, traceError("write admission rejected"))
 		return
 	}
 	endHTTPSpan(enterSpan, nil)
-	defer release()
+	defer lease.release()
 
 	var request CommitRequest
 	_, decodeSpan := tracer.Start(r.Context(), "graphdb.commit.decode_request", trace.WithAttributes(attribute.String("graphdb.tenant", tenantID)))
@@ -276,6 +276,7 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		ExpectedVersion:          request.ExpectedVersion,
 		IdempotencyKey:           request.IdempotencyKey,
 		WriteBackpressureChecked: true,
+		AfterPublication:         lease.releaseTenant,
 	})
 	storeSpan.SetAttributes(
 		attribute.Int64("graphdb.commit.version", result.Version),

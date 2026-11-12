@@ -112,6 +112,11 @@ Clients that need to wait on the final result may send:
 Prefer: wait=committed
 ```
 
+Waiting asks the scheduler to flush promptly through the request's accepted LSN,
+without waiting for the full `GRAPHDB_INGEST_FLUSH_INTERVAL`. Already accepted
+requests are still coalesced and published in WAL order per tenant, and retry
+backoff remains in force. Ordinary 202 requests retain the configured interval.
+
 The wait ends on caller cancellation, deadline, WAL service failure, or forced
 shutdown. Service failures use the normal storage error response, rather than a
 request timeout. This does not revoke durable acceptance: retain `Location` and

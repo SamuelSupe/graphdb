@@ -131,11 +131,14 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 	}()
 	if work.waitFor != nil {
 		started := time.Now()
+		_, waitSpan := startStorageSpan(ctx, "graphdb.storage.commit.index_wait_previous", tenantTraceAttr(tenantID))
 		select {
 		case <-work.waitFor:
 		case <-ctx.Done():
+			endStorageSpan(waitSpan, ctx.Err())
 			return ctx.Err()
 		}
+		endStorageSpan(waitSpan, nil)
 		s.recordMaintenance("index_wait_previous", started)
 	}
 	s.indexUpdateMu.Lock()
@@ -160,12 +163,14 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 		}
 	}
 	if coalesceAdmission {
-		buildCtx, release, err := s.admitCoalescingIndexUpdate(ctx, tenantID, work)
+		admitCtx, admitSpan := startStorageSpan(ctx, "graphdb.storage.commit.index_resource_wait", tenantTraceAttr(tenantID))
+		buildCtx, release, err := s.admitCoalescingIndexUpdate(admitCtx, tenantID, work)
+		endStorageSpan(admitSpan, err)
 		if err != nil {
 			return err
 		}
 		defer release()
-		ctx = buildCtx
+		ctx = trace.ContextWithSpan(buildCtx, trace.SpanFromContext(ctx))
 	}
 	if deferred {
 		for {
@@ -441,6 +446,9 @@ func (s *TenantStore) commitWithinTenantLock(ctx context.Context, tenantID strin
 	result.indexUpdate = nil
 	s.enqueueCommitIndexUpdate(criticalCtx, tenantID, indexWork)
 	releaseCritical()
+	if opts.AfterPublication != nil && s.localFileStore() != nil && !IsReplicatedContext(ctx) {
+		opts.AfterPublication()
+	}
 	s.finishCommitIndexUpdate(criticalCtx, tenantID, indexWork, &result)
 	return result, reservation, nil
 }

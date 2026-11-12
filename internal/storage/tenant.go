@@ -64,11 +64,16 @@ type CommitOptions struct {
 	// WriteBackpressureChecked avoids repeating the full admission scan when
 	// the HTTP layer already completed it for this request.
 	WriteBackpressureChecked bool
-	directCommit             *directCommitReservation
-	collectorState           *CollectorStateUpdate
-	ingestPreconditions      []IngestPrecondition
-	ingestAcceptedAt         time.Time
-	rejectSuppressed         bool
+	// AfterPublication releases external tenant admission after a local commit
+	// is published and its index work is ordered. The caller must keep its
+	// global resource bound until CommitWithReport returns. It is not an ACK:
+	// indexes and idempotency completion still finish before returning.
+	AfterPublication    func() `json:"-"`
+	directCommit        *directCommitReservation
+	collectorState      *CollectorStateUpdate
+	ingestPreconditions []IngestPrecondition
+	ingestAcceptedAt    time.Time
+	rejectSuppressed    bool
 }
 
 type TenantStore struct {

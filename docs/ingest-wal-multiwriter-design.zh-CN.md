@@ -98,6 +98,10 @@ status 请求。旧路径 `/v1/ingest/batches/{source}/{collector_id}/{batch_id}
 Prefer: wait=committed
 ```
 
+等待会主动要求调度器尽快 flush 到该请求的 accepted LSN，不再等待完整的
+`GRAPHDB_INGEST_FLUSH_INTERVAL`。同租户已受理请求仍按 WAL 顺序合并、串行发布，
+失败重试仍遵守已有退避；普通 202 请求继续使用配置的批处理周期。
+
 请求取消、超时、WAL 服务故障或强制关闭都会结束等待。服务故障按存储错误返回，
 不会误报为请求超时。这不撤销持久化接管：保留 `Location`，恢复后查询状态，或复用
 相同批次身份重试。正常关闭前已完成的结果仍可取得。

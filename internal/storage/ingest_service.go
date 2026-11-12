@@ -651,8 +651,33 @@ func (s *IngestService) Wait(ctx context.Context, acceptance IngestAcceptance) (
 		)
 		endStorageSpan(span, err)
 	}()
-	if acceptance.completion == nil {
+	if acceptance.completion == nil || pending == nil || pending.envelope.RecordID != acceptance.recordID {
 		return IngestResult{}, fmt.Errorf("invalid ingest acceptance")
+	}
+	// A synchronous caller needs this durable request published now, rather
+	// than after the ordinary batching interval. The scheduler coalesces this
+	// watermark with other requests and still serializes each tenant's flushes.
+	// Completed outcomes must remain readable even after the service stops.
+	select {
+	case <-acceptance.completion:
+	default:
+		phase = "force_flush"
+		_, forceSpan := startStorageSpan(ctx, "graphdb.storage.ingest.wait_committed.force_flush",
+			tenantTraceAttr(pending.envelope.TenantID),
+			attribute.Int64("graphdb.ingest.wait.accepted_lsn", int64(acceptance.acceptedLSN)),
+		)
+		select {
+		case <-acceptance.completion:
+		case s.forceCh <- ingestForceRequest{tenantID: pending.envelope.TenantID, throughLSN: pending.acceptedLSN, flushOnly: true}:
+		case <-ctx.Done():
+			err = ctx.Err()
+		case <-s.runCtx.Done():
+			// Preserve the existing completion/fatal-error handling below.
+		}
+		endStorageSpan(forceSpan, err)
+		if err != nil {
+			return IngestResult{}, err
+		}
 	}
 	phase = "wait_completion"
 	_, waitSpan := startStorageSpan(ctx, "graphdb.storage.ingest.wait_committed.wait_completion")
@@ -971,6 +996,7 @@ type ingestForceRequest struct {
 	tenantID   string
 	throughLSN uint64
 	recovered  bool
+	flushOnly  bool // Expedite initial batching without bypassing retry backoff.
 }
 
 type ingestTenantQueue struct {
@@ -1042,7 +1068,7 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 		if len(queue.items) >= s.config.FlushMaxRequests ||
 			queue.bytes >= s.config.FlushMaxBytes ||
 			pending.envelope.Request.FullSync ||
-			pending.acceptedLSN <= forceThrough[tenantID] {
+			(pending.acceptedLSN <= forceThrough[tenantID] && queue.items[0].retryAttempts == 0) {
 			queue.deadline = maxDeadline(time.Now(), queue.retryNotBefore)
 			heap.Fix(&deadlines, queue.index)
 		}
@@ -1142,10 +1168,13 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 			admit(pending)
 		case force := <-s.forceCh:
 			forceThrough[force.tenantID] = max(forceThrough[force.tenantID], force.throughLSN)
-			if busy[force.tenantID] && (force.recovered || !s.commitTailBlocked(force.tenantID)) {
+			if !force.flushOnly && busy[force.tenantID] && (force.recovered || !s.commitTailBlocked(force.tenantID)) {
 				forceRetry[force.tenantID] = true
 			}
 			if queue := queues[force.tenantID]; queue != nil {
+				if force.flushOnly && len(queue.items) > 0 && queue.items[0].retryAttempts > 0 {
+					continue
+				}
 				if force.recovered {
 					queue.retryNotBefore = time.Time{}
 				}
@@ -1749,7 +1778,7 @@ func (s *IngestService) completePendingBatch(items []*ingestPending, results []I
 	shouldPrune := s.finishPendingCompletionsLocked()
 	s.mu.Unlock()
 	if shouldPrune {
-		_ = s.prune(context.Background())
+		s.scheduleCheckpoint()
 	}
 }
 
@@ -1759,7 +1788,7 @@ func (s *IngestService) completePendingState(pending *ingestPending, result Inge
 	shouldPrune := s.finishPendingCompletionsLocked()
 	s.mu.Unlock()
 	if shouldPrune {
-		_ = s.prune(context.Background())
+		s.scheduleCheckpoint()
 	}
 }
 
@@ -1853,6 +1882,24 @@ func failedIngestResult(request IngestRequest, failure error) IngestResult {
 
 func (s *IngestService) prune(ctx context.Context, generation ...uint64) error {
 	err := s.wal.prune(ctx, 0, true, generation...)
+	s.checkpointCompleted(err)
+	return err
+}
+
+func (s *IngestService) scheduleCheckpoint() {
+	s.mu.Lock()
+	walFull := s.walFull
+	s.mu.Unlock()
+	if walFull {
+		// Capacity pressure needs prompt reclamation and a consistent writable
+		// state on return. Only routine history folding leaves the flush worker.
+		_ = s.prune(context.Background())
+		return
+	}
+	s.wal.requestCheckpoint(s.checkpointCompleted)
+}
+
+func (s *IngestService) checkpointCompleted(err error) {
 	if err != nil {
 		s.recordError(err)
 	}
@@ -1861,7 +1908,6 @@ func (s *IngestService) prune(ctx context.Context, generation ...uint64) error {
 		s.walFull = false
 		s.mu.Unlock()
 	}
-	return err
 }
 
 func (s *IngestService) recordError(err error) {

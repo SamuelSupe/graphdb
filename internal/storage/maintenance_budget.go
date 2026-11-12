@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"go.opentelemetry.io/otel/attribute"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -50,7 +51,13 @@ func (s *TenantStore) admitMaintenance(ctx context.Context, bytes int64) (contex
 	resources.mu.Unlock()
 	weight := min(bytes, limit)
 	waitStarted := time.Now()
-	err := budget.Acquire(ctx, weight)
+	waitCtx, waitSpan := startStorageSpan(ctx, "graphdb.storage.maintenance.memory_budget_wait",
+		attribute.Int64("graphdb.maintenance.estimated_bytes", bytes),
+		attribute.Int64("graphdb.maintenance.reserved_bytes", weight),
+		attribute.Int64("graphdb.maintenance.budget_bytes", limit),
+	)
+	err := budget.Acquire(waitCtx, weight)
+	endStorageSpan(waitSpan, err)
 	s.recordMaintenance("memory_budget_wait", waitStarted)
 	if err != nil {
 		return ctx, nil, err
@@ -76,7 +83,16 @@ func (s *TenantStore) admitMaintenance(ctx context.Context, bytes int64) (contex
 func (s *TenantStore) acquireMaintenanceBuild(ctx context.Context) bool {
 	started := time.Now()
 	defer s.recordMaintenance("build_slot_wait", started)
-	return acquireTaskSlot(ctx, s.maintenance.builds)
+	waitCtx, waitSpan := startStorageSpan(ctx, "graphdb.storage.maintenance.build_slot_wait",
+		attribute.Int("graphdb.maintenance.build_limit", cap(s.maintenance.builds)),
+	)
+	ok := acquireTaskSlot(waitCtx, s.maintenance.builds)
+	var err error
+	if !ok {
+		err = ctx.Err()
+	}
+	endStorageSpan(waitSpan, err)
+	return ok
 }
 
 type MaintenanceObserver interface {
