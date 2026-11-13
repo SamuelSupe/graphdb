@@ -234,6 +234,17 @@ func (s *FileStore) sweepEmptyDirectoriesWorker(ctx context.Context, scope strin
 		}
 		stepErr := s.emptyDirectoryStep(g, frame, &report)
 		unlock()
+		if errors.Is(stepErr, os.ErrNotExist) {
+			// A directory can disappear after validation/open, including while
+			// its descriptor is retained between batches (Linux getdents returns
+			// ENOENT). Drop the stale frame rather than retrying it forever or
+			// pruning a replacement at the same path. Preserve the parent cursor.
+			g.finishFrame(&report)
+			if report.Result == "completed" {
+				break
+			}
+			continue
+		}
 		if stepErr != nil {
 			return report, stepErr
 		}
