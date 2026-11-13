@@ -14,6 +14,7 @@ type GCOptions struct {
 	KeepSnapshots       int
 	DeadLetterMaxAge    time.Duration
 	TaskMaxAge          time.Duration
+	IngestReceiptMaxAge time.Duration
 	CleanupIndexOrphans bool
 	ReaderMaxAge        time.Duration
 	ReaderScanLimit     int
@@ -42,6 +43,7 @@ type GCReport struct {
 	ManifestVersion              int64         `json:"manifest_version"`
 	DeletedSnapshots             int           `json:"deleted_snapshots"`
 	DeletedDeadLetters           int           `json:"deleted_deadletters"`
+	DeletedIngestReceipts        int           `json:"deleted_ingest_receipts"`
 	DeletedTasks                 int           `json:"deleted_tasks"`
 	DeletedTaskResults           int           `json:"deleted_task_results"`
 	DeletedImportSources         int           `json:"deleted_import_sources"`
@@ -201,10 +203,11 @@ func (s *TenantStore) runGCBatch(ctx context.Context, tenantID string, options G
 		report.DeletedIndexTasks = taskReport.DeletedIndexTasks
 		report.DeletedKeys = append(report.DeletedKeys, taskReport.DeletedKeys...)
 	}
-	if options.DeadLetterMaxAge > 0 {
-		deleted, keys, err = s.cleanupDeadLettersLocked(ctx, tenantID, options.DeadLetterMaxAge, checkpoint)
-		report.DeletedDeadLetters = deleted
-		report.DeletedKeys = append(report.DeletedKeys, keys...)
+	if options.DeadLetterMaxAge > 0 || options.IngestReceiptMaxAge > 0 {
+		ingestReport, err := s.cleanupIngestRecordsLocked(ctx, tenantID, options, checkpoint)
+		report.DeletedDeadLetters = ingestReport.deadLetters
+		report.DeletedIngestReceipts = ingestReport.receipts
+		report.DeletedKeys = append(report.DeletedKeys, ingestReport.keys...)
 		if err != nil {
 			return finish(errors.Join(indexErr, err))
 		}
@@ -485,62 +488,6 @@ func shardedSnapshotVersionFromCursor(snapshotPrefix string, cursor string) (int
 	}
 	version, err := strconv.ParseInt(rest, 10, 64)
 	return version, err == nil && version >= 0
-}
-
-func (s *TenantStore) cleanupDeadLettersLocked(ctx context.Context, tenantID string, maxAge time.Duration, checkpoint *gcCheckpointRunner) (int, []string, error) {
-	prefix := s.tenantObjectPrefix(tenantID) + "ingest/"
-	objects, next, skip, err := checkpoint.listPage(ctx, s.Objects, prefix)
-	if err != nil {
-		return 0, nil, err
-	}
-	if skip {
-		return 0, nil, nil
-	}
-	cutoff := mutationTime(ctx).Add(-maxAge)
-	deleted := 0
-	keys := make([]string, 0)
-	for _, object := range objects {
-		if err := checkpoint.visit(object); err != nil {
-			return deleted, keys, err
-		}
-		if !strings.Contains(object.Key, "/deadletters/") || !strings.HasSuffix(object.Key, ".parquet") {
-			continue
-		}
-		var letter DeadLetter
-		data, err := s.Objects.Get(ctx, object.Key)
-		if errors.Is(err, ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return deleted, keys, err
-		}
-		if !isParquetBytes(data) {
-			continue
-		}
-		letter, err = decodeParquetDeadLetter(ctx, data)
-		if err != nil {
-			continue
-		}
-		updated := letter.UpdatedAt
-		if updated.IsZero() {
-			updated = letter.CreatedAt
-		}
-		if updated.IsZero() || updated.After(cutoff) {
-			continue
-		}
-		removed, err := checkpoint.deleteKey(ctx, s.Objects, object.Key)
-		if err != nil {
-			return deleted, keys, err
-		}
-		if removed {
-			deleted++
-			keys = append(keys, object.Key)
-		}
-	}
-	if err := checkpoint.pauseAfterPage(next); err != nil {
-		return deleted, keys, err
-	}
-	return deleted, keys, nil
 }
 
 func (s *TenantStore) cleanupEntityRecordsLocked(ctx context.Context, tenantID string, checkpoint *gcCheckpointRunner) (int, []string, error) {

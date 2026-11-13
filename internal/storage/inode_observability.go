@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -66,6 +67,7 @@ var tempOutcomes = [...]string{"created", "published", "removed", "cleanup_faile
 
 type inodeMetrics struct {
 	emptyDirectories emptyDirectoryMetrics
+	objectBytes      objectByteMetrics
 	files            [len(inodeKinds)][len(inodeOperations)]atomic.Uint64
 	directories      [len(inodeKinds)][len(inodeOperations)]atomic.Uint64
 	temp             [len(tempOutcomes)]atomic.Uint64
@@ -116,9 +118,10 @@ func (s *FileStore) recordDirectoryChange(ctx context.Context, path string, oper
 
 type filePublicationKey struct{}
 type filePublication struct {
-	files  *FileStore
-	key    string
-	exists bool
+	files    *FileStore
+	key      string
+	exists   bool
+	previous os.FileInfo
 }
 
 type localReadView struct {
@@ -175,6 +178,7 @@ func (s *TenantStore) WriteInodeMetrics(w io.Writer) {
 	}
 	m := &files.inodes
 	m.emptyDirectories.write(w)
+	m.objectBytes.write(w)
 	fmt.Fprint(w, "# HELP graphdb_local_entries_total Observed object-file publications, links, replacements, unlinks and directory mkdir/rmdir calls; not an on-disk inventory.\n# TYPE graphdb_local_entries_total counter\n")
 	for k, kind := range inodeKinds {
 		for o, op := range inodeOperations {

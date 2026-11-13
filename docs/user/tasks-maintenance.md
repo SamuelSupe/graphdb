@@ -181,6 +181,7 @@ curl -sS -X POST "$WRITER/v1/control/gc" \
     "keep_snapshots": 2,
     "deadletter_max_age_seconds": 604800,
     "task_max_age_seconds": 604800,
+    "ingest_receipt_max_age_seconds": 86400,
     "cleanup_index_orphans": true,
     "dry_run": true,
     "max_deletes": 1000
@@ -199,6 +200,34 @@ curl -sS -X POST "$WRITER/v1/tasks" \
   -H 'Content-Type: application/json' \
   -d '{"type":"gc","params":{"keep_snapshots":2,"dry_run":false}}'
 ```
+
+`ingest_receipt_max_age_seconds` only removes successful ingest receipts
+(`failed=0`, no terminal error), including batch and separate idempotency objects.
+Expiration is strictly after `finished_at` plus the retention period. Omitted or
+`0` in an explicit GC request skips receipt cleanup. Failed, incomplete, corrupt or mismatched records
+are retained, as are receipts still needed by the local WAL. Graph data, collector
+status, direct commit idempotency records and dead letters are not part of this
+policy; dead letters have their own retention setting.
+
+The synchronous endpoint and `gc` task `params` accept the same option. The CLI
+accepts receipt retention as the fourth positional argument, for example
+`graphdb gc demo 0 0 86400`. These calls use explicit options; omission does not
+inherit the tenant's receipt policy. Background GC uses tenant configuration
+`maintenance.ingest_receipt_max_age_seconds`: omission inherits the global `36h`
+default, explicit `0` opts that tenant out, and a positive value overrides retention.
+`GRAPHDB_INGEST_RECEIPT_GC_ENABLED` defaults to `true`; `false` disables automatic
+receipt cleanup for all tenants. `GRAPHDB_INGEST_RECEIPT_MAX_AGE` defaults to `36h`
+and controls the inherited window. Global environment changes require a restart;
+explicit manual GC remains independent of the automatic-cleanup switch.
+Background execution is scheduled by `gc_interval_seconds`,
+with the existing deletion budget, read-view protection and resumable cursor.
+Disabling background GC also disables automatic receipt cleanup.
+
+Cleanup is eventual. Once removed, expired batch status returns `404` and replay
+of an old identity is no longer guaranteed to return its historical result.
+`deleted_ingest_receipts` counts deleted objects, so two separate copies count
+twice. Dry runs only populate `checkpoint.planned_keys`. Background audit event
+`maintenance_gc_completed` includes this count and the effective retention seconds.
 
 ## Repair And Integrity Audit
 
@@ -365,7 +394,7 @@ go run ./cmd/graphdb task demo <task-id>
 go run ./cmd/graphdb cancel-task demo <task-id>
 go run ./cmd/graphdb retry-task demo <task-id>
 go run ./cmd/graphdb compact demo
-go run ./cmd/graphdb gc demo 604800 604800
+go run ./cmd/graphdb gc demo 604800 604800 86400
 go run ./cmd/graphdb repair demo --apply
 go run ./cmd/graphdb integrity-audit demo
 go run ./cmd/graphdb repair-commit-references

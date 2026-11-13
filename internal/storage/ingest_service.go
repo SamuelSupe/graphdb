@@ -340,6 +340,11 @@ func OpenIngestService(store IngestStore, config IngestServiceConfig) (*IngestSe
 	)
 	endStorageSpan(recoverySpan, nil)
 	store.SetIngestBarrier(service.FlushTenant)
+	if receipts, ok := store.(interface {
+		setIngestReceiptGCGuard(func(string, IngestRequest) bool)
+	}); ok {
+		receipts.setIngestReceiptGCGuard(service.ingestReceiptInUse)
+	}
 	return service, nil
 }
 

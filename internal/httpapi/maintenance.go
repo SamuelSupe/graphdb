@@ -15,6 +15,8 @@ type StorageLayoutFinding = maintenance.StorageLayoutFinding
 func (s *Server) maintenanceRuntime() *maintenance.Runner {
 	s.maintenanceOnce.Do(func() {
 		s.maintenance = &maintenance.Runner{Store: s.Store, GCWorkers: s.GCWorkers,
+			IngestReceiptGCEnabled:   s.IngestReceiptGCEnabled,
+			IngestReceiptMaxAge:      s.IngestReceiptMaxAge,
 			EmptyDirectoryGCInterval: s.EmptyDirectoryGCInterval,
 			EmptyDirectoryGCWorkers:  s.EmptyDirectoryGCWorkers,
 			Usage: func(ctx context.Context, tenant string) (storage.TenantUsageReport, error) {

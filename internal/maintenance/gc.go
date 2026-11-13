@@ -39,6 +39,7 @@ type gcWorkState struct {
 type gcRetentionPolicy struct {
 	keepSnapshots                int
 	deadLetterMaxAge, taskMaxAge int64
+	ingestReceiptMaxAge          int64
 	cleanupIndexOrphans          bool
 }
 
@@ -47,11 +48,28 @@ func gcPolicy(config storage.TenantMaintenanceConfig) gcRetentionPolicy {
 		keepSnapshots:       max(1, intValue(config.KeepSnapshots, 1)),
 		deadLetterMaxAge:    int64Value(config.DeadLetterMaxAgeSeconds, 0),
 		taskMaxAge:          int64Value(config.TaskMaxAgeSeconds, 0),
+		ingestReceiptMaxAge: int64Value(config.IngestReceiptMaxAgeSeconds, int64(storage.DefaultIngestReceiptMaxAge/time.Second)),
 		cleanupIndexOrphans: boolPtrValue(config.CleanupIndexOrphans, true),
 	}
 }
 
+// Resolve the process policy before selecting/resuming a retention cursor.
+// Never persist an inherited value into tenant configuration.
+func (s *Runner) effectiveGCConfig(config storage.TenantMaintenanceConfig) storage.TenantMaintenanceConfig {
+	maxAge := s.IngestReceiptMaxAge
+	if maxAge <= 0 {
+		maxAge = storage.DefaultIngestReceiptMaxAge
+	}
+	seconds := int64Value(config.IngestReceiptMaxAgeSeconds, int64(maxAge/time.Second))
+	if s.IngestReceiptGCEnabled != nil && !*s.IngestReceiptGCEnabled {
+		seconds = 0
+	}
+	config.IngestReceiptMaxAgeSeconds = &seconds
+	return config
+}
+
 func (s *Runner) scheduleGC(ctx context.Context, tenant string, now time.Time, config storage.TenantMaintenanceConfig, report *MaintenanceReport, tenantReport *TenantMaintenanceReport) {
+	config = s.effectiveGCConfig(config)
 	if config.GCIntervalSeconds == nil || *config.GCIntervalSeconds <= 0 {
 		s.forgetGC(tenant)
 		return
@@ -79,6 +97,7 @@ func (s *Runner) scheduleGC(ctx context.Context, tenant string, now time.Time, c
 }
 
 func (s *Runner) maybeRunGC(ctx context.Context, tenantID string, now time.Time, config storage.TenantMaintenanceConfig, report *MaintenanceReport, tenantReport *TenantMaintenanceReport) {
+	config = s.effectiveGCConfig(config)
 	if config.GCIntervalSeconds == nil || *config.GCIntervalSeconds <= 0 {
 		s.forgetGC(tenantID)
 		return
@@ -100,6 +119,7 @@ func (s *Runner) maybeRunGC(ctx context.Context, tenantID string, now time.Time,
 		KeepSnapshots:       keepSnapshots,
 		DeadLetterMaxAge:    time.Duration(int64Value(config.DeadLetterMaxAgeSeconds, 0)) * time.Second,
 		TaskMaxAge:          time.Duration(int64Value(config.TaskMaxAgeSeconds, 0)) * time.Second,
+		IngestReceiptMaxAge: time.Duration(int64Value(config.IngestReceiptMaxAgeSeconds, 0)) * time.Second,
 		CleanupIndexOrphans: boolPtrValue(config.CleanupIndexOrphans, true),
 		CheckpointCursor:    cursor,
 		MaxDeletes:          defaultMaintenanceGCMaxDeletes,
@@ -119,7 +139,9 @@ func (s *Runner) maybeRunGC(ctx context.Context, tenantID string, now time.Time,
 		"keep_snapshots":                  keepSnapshots, "manifest_version": gcReport.ManifestVersion,
 		"deleted_snapshots": gcReport.DeletedSnapshots, "deleted_commits": gcReport.CommitCleanup.Deleted,
 		"deleted_deadletters": gcReport.DeletedDeadLetters, "deleted_tasks": gcReport.DeletedTasks,
-		"deleted_index_objects": gcReport.DeletedIndexObjects, "deleted_objects": gcReport.Checkpoint.Deleted,
+		"deleted_ingest_receipts":        gcReport.DeletedIngestReceipts,
+		"ingest_receipt_max_age_seconds": int64Value(config.IngestReceiptMaxAgeSeconds, 0),
+		"deleted_index_objects":          gcReport.DeletedIndexObjects, "deleted_objects": gcReport.Checkpoint.Deleted,
 		"visited_objects": gcReport.Checkpoint.VisitedObjects, "deferred_files": gcReport.Checkpoint.DeferredFiles,
 		"deferred_read_views": gcReport.Checkpoint.DeferredReadViews, "deferred_root_changes": gcReport.Checkpoint.DeferredRootChanges,
 		"cursor": cursor, "next_cursor": gcReport.Checkpoint.NextCursor,

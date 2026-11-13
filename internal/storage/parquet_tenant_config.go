@@ -230,6 +230,7 @@ func tenantConfigEntries(config TenantConfig) []tenantConfigEntry {
 	appendInt("maintenance.keep_snapshots", config.Maintenance.KeepSnapshots)
 	appendInt64("maintenance.deadletter_max_age_seconds", config.Maintenance.DeadLetterMaxAgeSeconds)
 	appendInt64("maintenance.task_max_age_seconds", config.Maintenance.TaskMaxAgeSeconds)
+	appendInt64("maintenance.ingest_receipt_max_age_seconds", config.Maintenance.IngestReceiptMaxAgeSeconds)
 	appendBool("maintenance.cleanup_index_orphans", config.Maintenance.CleanupIndexOrphans)
 	appendBool("indexes.auto_rebuild", config.Indexes.AutoRebuild)
 	appendBool("indexes.rebuild_on_stale", config.Indexes.RebuildOnStale)
@@ -293,6 +294,8 @@ func applyTenantConfigEntry(config *TenantConfig, entry tenantConfigEntry) error
 		config.Maintenance.DeadLetterMaxAgeSeconds = &int64Value
 	case "maintenance.task_max_age_seconds":
 		config.Maintenance.TaskMaxAgeSeconds = &int64Value
+	case "maintenance.ingest_receipt_max_age_seconds":
+		config.Maintenance.IngestReceiptMaxAgeSeconds = &int64Value
 	case "maintenance.cleanup_index_orphans":
 		config.Maintenance.CleanupIndexOrphans = &boolValue
 	case "indexes.auto_rebuild":

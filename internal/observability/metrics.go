@@ -53,36 +53,42 @@ type Metrics struct {
 	coordinatorHeads       map[string]float64
 	coordinatorStatus      map[string]float64
 
-	suppressed         map[string]float64
-	ingestSuppressed   map[string]float64
-	ingestSkipped      map[string]float64
-	ingestWALAppend    map[string]float64
-	ingestWALBytes     float64
-	ingestWALSync      map[string]float64
-	ingestWALSyncTime  map[string]*histogram
-	ingestWALGroups    map[string]*histogram
-	ingestWALBuffer    float64
-	ingestWALDisk      float64
-	ingestWALWritten   float64
-	ingestWALDurable   float64
-	ingestQueue        float64
-	ingestQueueBytes   float64
-	ingestQueueMemory  float64
-	ingestQueueOldest  float64
-	ingestQueueCache   map[string]float64
-	ingestFlush        map[string]float64
-	ingestFlushTime    map[string]*histogram
-	ingestFlushReqs    map[string]*histogram
-	ingestFlushCommit  map[string]*histogram
-	ingestFlushSegs    map[string]*histogram
-	ingestFlushPub     map[string]*histogram
-	ingestFlushDedup   float64
-	ingestFlushFall    float64
-	ingestRecovery     map[string]float64
-	ingestRecoveryTime map[string]*histogram
-	indexHealthChecks  map[string]float64
-	indexHealthStatus  map[string]string
-	indexHealthIssues  map[string]float64
+	suppressed               map[string]float64
+	ingestSuppressed         map[string]float64
+	ingestSkipped            map[string]float64
+	ingestWALAppend          map[string]float64
+	ingestWALBytes           float64
+	ingestWALSync            map[string]float64
+	ingestWALSyncTime        map[string]*histogram
+	ingestWALGroups          map[string]*histogram
+	ingestWALBuffer          float64
+	ingestWALDisk            float64
+	ingestWALSegments        float64
+	ingestWALSegmentBytes    float64
+	ingestWALCheckpointBytes float64
+	ingestWALPrune           map[string]float64
+	ingestWALPrunedBytes     float64
+	ingestWALPrunedSegments  float64
+	ingestWALWritten         float64
+	ingestWALDurable         float64
+	ingestQueue              float64
+	ingestQueueBytes         float64
+	ingestQueueMemory        float64
+	ingestQueueOldest        float64
+	ingestQueueCache         map[string]float64
+	ingestFlush              map[string]float64
+	ingestFlushTime          map[string]*histogram
+	ingestFlushReqs          map[string]*histogram
+	ingestFlushCommit        map[string]*histogram
+	ingestFlushSegs          map[string]*histogram
+	ingestFlushPub           map[string]*histogram
+	ingestFlushDedup         float64
+	ingestFlushFall          float64
+	ingestRecovery           map[string]float64
+	ingestRecoveryTime       map[string]*histogram
+	indexHealthChecks        map[string]float64
+	indexHealthStatus        map[string]string
+	indexHealthIssues        map[string]float64
 }
 
 type histogram struct {
@@ -128,6 +134,7 @@ func NewMetrics() *Metrics {
 		ingestSkipped:          map[string]float64{},
 		ingestWALAppend:        map[string]float64{},
 		ingestWALSync:          map[string]float64{},
+		ingestWALPrune:         map[string]float64{},
 		ingestWALSyncTime:      map[string]*histogram{},
 		ingestWALGroups:        map[string]*histogram{},
 		ingestQueueCache:       map[string]float64{},
@@ -459,6 +466,28 @@ func (m *Metrics) RecordIngestWALState(bufferBytes int, diskBytes int64, written
 	m.ingestWALDurable = float64(durableLSN)
 }
 
+func (m *Metrics) RecordIngestWALStorageState(segments int, segmentBytes, checkpointBytes int64) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ingestWALSegments = float64(segments)
+	m.ingestWALSegmentBytes = float64(segmentBytes)
+	m.ingestWALCheckpointBytes = float64(checkpointBytes)
+}
+
+func (m *Metrics) RecordIngestWALPrune(status string, segments int, bytes int64) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ingestWALPrune[labelKey(status)]++
+	m.ingestWALPrunedBytes += float64(bytes)
+	m.ingestWALPrunedSegments += float64(segments)
+}
+
 func (m *Metrics) RecordIngestQueue(pending int, bytes int64, oldest time.Duration) {
 	if m == nil {
 		return
@@ -576,7 +605,13 @@ func (m *Metrics) SnapshotPrometheus() []byte {
 	writeHistogram(&b, "graphdb_ingest_wal_fsync_duration_seconds", "Ingest WAL write and sync group latency.", []string{"status"}, m.ingestWALSyncTime)
 	writeHistogram(&b, "graphdb_ingest_wal_group_records", "Records written in each ingest WAL group.", []string{"status"}, m.ingestWALGroups)
 	writeScalar(&b, "graphdb_ingest_wal_buffer_bytes", "Bytes currently buffered for an ingest WAL write group.", "gauge", m.ingestWALBuffer)
-	writeScalar(&b, "graphdb_ingest_wal_disk_bytes", "Bytes occupied by ingest WAL segments.", "gauge", m.ingestWALDisk)
+	writeScalar(&b, "graphdb_ingest_wal_disk_bytes", "Bytes occupied by retained ingest WAL segments and checkpoint, excluding temporary files and filesystem overhead.", "gauge", m.ingestWALDisk)
+	writeScalar(&b, "graphdb_ingest_wal_segments", "Number of retained ingest WAL segments, including the current segment.", "gauge", m.ingestWALSegments)
+	writeScalar(&b, "graphdb_ingest_wal_segment_bytes", "Bytes in retained ingest WAL segments, excluding the checkpoint.", "gauge", m.ingestWALSegmentBytes)
+	writeScalar(&b, "graphdb_ingest_wal_checkpoint_bytes", "Bytes in the currently published ingest WAL checkpoint.", "gauge", m.ingestWALCheckpointBytes)
+	writeCounter(&b, "graphdb_ingest_wal_prune_total", "Ingest WAL segment pruning attempts by status, including no-op attempts.", []string{"status"}, m.ingestWALPrune)
+	writeScalar(&b, "graphdb_ingest_wal_pruned_bytes_total", "Bytes in ingest WAL segments successfully unlinked by pruning; already absent files are excluded.", "counter", m.ingestWALPrunedBytes)
+	writeScalar(&b, "graphdb_ingest_wal_pruned_segments_total", "Ingest WAL segments successfully unlinked by pruning; partial progress before an error is counted once.", "counter", m.ingestWALPrunedSegments)
 	writeScalar(&b, "graphdb_ingest_wal_written_lsn", "Highest ingest WAL LSN written to the operating system.", "gauge", m.ingestWALWritten)
 	writeScalar(&b, "graphdb_ingest_wal_durable_lsn", "Highest ingest WAL LSN confirmed durable.", "gauge", m.ingestWALDurable)
 	writeScalar(&b, "graphdb_ingest_queue_pending_requests", "Durable ingest requests awaiting finalization.", "gauge", m.ingestQueue)

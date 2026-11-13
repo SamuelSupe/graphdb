@@ -186,7 +186,9 @@ type TenantStore struct {
 	backpressureObserver       BackpressureObserver
 	cacheObserver              ReaderCacheObserver
 
-	ingestBarrier func(context.Context, string) error
+	ingestBarrier      func(context.Context, string) error
+	ingestReceiptMu    sync.RWMutex
+	ingestReceiptGuard func(string, IngestRequest) bool
 }
 
 type loadedGraph struct {

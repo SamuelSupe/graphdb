@@ -12,6 +12,9 @@ import (
 const gcBatchDeletes = 4096
 
 func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOptions) (report GCReport, err error) {
+	if options.IngestReceiptMaxAge < 0 {
+		return GCReport{}, fmt.Errorf("%w: ingest receipt max age must be non-negative", ErrInvalidArgument)
+	}
 	started := time.Now()
 	initialCursor := options.CheckpointCursor
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.gc", tenantTraceAttr(tenantID))
@@ -173,6 +176,7 @@ func mergeGCReport(total *GCReport, batch GCReport) {
 	total.ManifestVersion = batch.ManifestVersion
 	total.DeletedSnapshots += batch.DeletedSnapshots
 	total.DeletedDeadLetters += batch.DeletedDeadLetters
+	total.DeletedIngestReceipts += batch.DeletedIngestReceipts
 	total.DeletedTasks += batch.DeletedTasks
 	total.DeletedTaskResults += batch.DeletedTaskResults
 	total.DeletedImportSources += batch.DeletedImportSources

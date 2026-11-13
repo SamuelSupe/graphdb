@@ -511,3 +511,62 @@ Checkpoint work is amortized by completed bytes (at least the larger of pending 
 Local path spelling checks retain a bounded cache (256directories,8MiB), revalidated by parent identity, timestamp and size; component symlink checks remain. GC reuses adjacency reachability only within one run and invalidates it on root publication. A bad catalog leaves index cleanup failed while allowing independent snapshot, task and dead-letter retention to run. Local manual-backup task metadata/results are retained because the backup manifest requires them; queued HA tasks are not expired by task retention. Dead-letter replay keeps precommit failures pending and reuses a durable attempt identity after claim expiry. Manifest repair rejects conflicting commit IDs at the same version; the commit format has no parent-ID chain, so this does not prove publication of an otherwise ambiguous orphan.
 
 Pruned remote edge pages retain only compact footer statistics (up to256KiB per footer) in the existing bounded object cache, preserving repeated-scan reuse without retaining or writing the rejected payload.
+
+## Global successful ingest receipt cleanup
+
+Standalone writer/all background maintenance enables successful receipt cleanup
+by default. No per-tenant opt-in is required:
+
+```sh
+GRAPHDB_INGEST_RECEIPT_GC_ENABLED=true
+GRAPHDB_INGEST_RECEIPT_MAX_AGE=36h
+```
+
+The switch disables automatic receipt cleanup for every tenant when `false`;
+explicit manual GC requests keep their supplied retention. The duration must be
+a positive whole number of seconds. Both settings require a restart. Omitted
+tenant `maintenance.ingest_receipt_max_age_seconds` inherits the global window;
+explicit `0` opts the tenant out, and a positive value overrides retention.
+Background maintenance and tenant `gc_interval_seconds` must remain enabled.
+Readers do not run automatic cleanup; Raft retains its replicated task scheduler.
+
+Only completed successful receipts strictly older than the cutoff are eligible.
+Local WAL recovery, conditional deletion and prepared-publication validation
+protect receipts still in use or replaced concurrently. Replay does not renew
+completion time. After eventual deletion, historical status returns 404 and an
+old identity may be handled as a new request. GC budgets and cursor continuation
+still apply. `maintenance_gc_completed` reports the effective seconds and
+`deleted_ingest_receipts`, counting separate batch/idempotency objects individually.
+`/v1/metrics` exposes the process settings as `graphdb_ingest_receipt_gc_enabled`
+and `graphdb_ingest_receipt_gc_retention_seconds` (defaults 1 and 129600).
+
+## Storage growth metrics
+
+`/v1/metrics` exports `graphdb_local_object_bytes_added_total{kind,method}` and
+`graphdb_local_object_bytes_removed_total{kind,reason}` from publication lengths
+and existing metadata, without directory scans. `method` is `written` or `linked`;
+removal `reason` is `replaced` or `deleted`. Replacement accounts for both the new
+payload and the old size. The fixed `kind` labels distinguish field/entity/edge/
+catalog indexes, snapshots, commits, ingest metadata and other object classes.
+The shared-hard-link subset is reported by
+`graphdb_local_object_shared_unlink_bytes_total`.
+
+```promql
+sum by (instance, kind) (rate(graphdb_local_object_bytes_added_total[5m]))
+- sum by (instance, kind) (rate(graphdb_local_object_bytes_removed_total[5m]))
+```
+
+These are observed logical byte deltas since startup, not a physical disk
+inventory. Links, open descriptors, temporary files, whole-directory restores,
+filesystem overhead and other writers can differ from `df`; historical deletion
+can give a negative delta. Use `increase`/`rate` across process counter resets.
+WAL has a recovered footprint: `graphdb_ingest_wal_disk_bytes` equals retained
+segment plus published checkpoint bytes. The components are
+`graphdb_ingest_wal_segment_bytes` and `graphdb_ingest_wal_checkpoint_bytes`;
+`graphdb_ingest_wal_segments` counts retained segments. Actual prune progress is
+available as `graphdb_ingest_wal_pruned_bytes_total`,
+`graphdb_ingest_wal_pruned_segments_total` and `graphdb_ingest_wal_prune_total{status}`.
+Partial progress before a prune error is counted once; already missing files are
+excluded. WAL gauges exclude temporary checkpoint builds and filesystem overhead.
+Compare WAL growth with pending queue age and prune errors to diagnose a stalled
+retention watermark. See [diagnostic queries](inode-diagnostics.zh-CN.md).

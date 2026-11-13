@@ -46,6 +46,8 @@ type Server struct {
 	Observability            *observability.Observability
 	UsageCacheTTL            time.Duration
 	GCWorkers                int
+	IngestReceiptGCEnabled   *bool
+	IngestReceiptMaxAge      time.Duration
 	EmptyDirectoryGCInterval time.Duration
 	EmptyDirectoryGCWorkers  int
 	CommitNoop               bool
@@ -181,6 +183,7 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(s.obs().Metrics.SnapshotPrometheus())
 	storage.WriteDiskMetrics(w)
 	s.Store.WriteInodeMetrics(w)
+	s.writeReceiptGCPolicyMetrics(w)
 }
 
 func (s *Server) commit(w http.ResponseWriter, r *http.Request) {

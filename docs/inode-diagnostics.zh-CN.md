@@ -140,3 +140,63 @@ GC 的上述本地诊断字段仅用于日志、指标、链路，不写入复�
 `graphdb.storage.gc` span 增加 `graphdb.gc.*` 结果、扫描/删除/暂缓计数、各类别结果和最老读视图关联字段。`graphdb.storage.gc.prune_empty_directories` span 显示 `graphdb.prune.result`、候选键数及实际删除目录数。已有对象存储写入/删除 span 增加 `graphdb.file.kind`、`graphdb.file.change`，可从具体 trace 查看哪些操作产生新文件、覆盖已有文件或执行删除。没有增加逐文件独立 span；预期的读视图暂缓与清理忙碌仍为非错误结果。
 
 建议按顺序排查：先看 inode 实际余量和写入拒绝，再看文件/目录净增长速率，随后查看 GC 保留类别、视图年龄和空目录重试，最后用 GC 日志里的 trace ID 定位具体调用链。历史存量属于哪些目录仍需独立的、有边界的目录统计；本次观测不以全盘扫描代替实时服务。
+
+## 磁盘字节增长：index、snapshot、commit 与 WAL
+
+以下指标直接使用对象发布长度、已有的文件元数据和 WAL 内存账本，不做目录遍历；
+采集端继续抓取 `/v1/metrics` 即可。标签不含租户、字段名、版本或文件路径。
+
+| 指标 | 含义 |
+| --- | --- |
+| `graphdb_local_object_bytes_added_total{kind,method}` | 已发布对象的字节数；`written` 为新写或覆盖的新内容，`linked` 为硬链接别名的逻辑大小 |
+| `graphdb_local_object_bytes_removed_total{kind,reason}` | 已移除旧内容的逻辑字节数；`replaced` 为覆盖前大小，`deleted` 为实际 unlink 的文件大小 |
+| `graphdb_local_object_shared_unlink_bytes_total{kind,reason}` | 上一项的子集，删除前观察到多个硬链接；这部分移除不能证明数据块已释放 |
+| `graphdb_ingest_wal_disk_bytes` | 当前 WAL 分段与已发布 checkpoint 的合计逻辑大小，启动恢复时恢复基线 |
+| `graphdb_ingest_wal_segments` | 当前保留分段数量，包含正在写入的分段 |
+| `graphdb_ingest_wal_segment_bytes` | 当前保留分段字节数，不含 checkpoint |
+| `graphdb_ingest_wal_checkpoint_bytes` | 当前已发布 checkpoint 字节数 |
+| `graphdb_ingest_wal_prune_total{status}` | WAL 分段清理次数，含无删除的成功尝试和错误尝试 |
+| `graphdb_ingest_wal_pruned_bytes_total` | WAL 清理实际 unlink 的分段字节数；已不存在的文件不重复计数 |
+| `graphdb_ingest_wal_pruned_segments_total` | WAL 清理实际 unlink 的分段数；部分失败后的已完成删除只计一次 |
+
+对象类别沿用 `kind`：`index_field`、`index_entity_page`、`index_edge`、
+`index_catalog`、`index_other`、`snapshot`、`commit`、`ingest` 等。snapshot 包括
+分片快照，commit 包括单 commit 和 segment，ingest 包括回执及其他摄取元数据。
+对象覆盖同时增加新内容和移除旧内容，因此相同大小覆盖的净增长为零；写失败且未
+发布的临时文件不计入已发布对象字节数，临时文件异常继续看
+`graphdb_local_temp_files_total{outcome="cleanup_failed"}`。
+
+按类别统计最近一小时逻辑空间净增长（GiB），可添加实例/站点过滤：
+
+```promql
+(
+  sum by (instance, kind) (increase(graphdb_local_object_bytes_added_total[1h]))
+  - sum by (instance, kind) (increase(graphdb_local_object_bytes_removed_total[1h]))
+) / 1024^3
+```
+
+观察每类字节增长速率（bytes/s）；将 `increase(...[1h])` 换成 `rate(...[5m])`
+即可。写入高、删除低且净增长持续为正，说明该类别在积累；文件删除数量高但删除
+字节少，说明 GC 主要回收了小文件。结合 `graphdb_gc_objects_total` 的保留和暂缓
+原因判断为何未回收较大对象。
+
+WAL 当前大小、近一小时每小时净增长（GiB/h）和回收速率：
+
+```promql
+graphdb_ingest_wal_disk_bytes / 1024^3
+deriv(graphdb_ingest_wal_disk_bytes[1h]) * 3600 / 1024^3
+rate(graphdb_ingest_wal_pruned_bytes_total[5m])
+```
+
+若 WAL 分段字节持续增加、回收为零，结合
+`graphdb_ingest_queue_pending_requests`、`graphdb_ingest_queue_oldest_seconds`、
+`graphdb_ingest_wal_prune_total{status="error"}` 及 checkpoint/flush 日志排查保留
+水位和清理失败。checkpoint 改写也影响 WAL 总大小，不能仅用 append 减 prune
+推算 WAL 净增长。
+
+对象字节计数是**进程启动以来观察到的逻辑增量，不是目录存量或实际磁盘分配量**；
+历史文件被删除时可以产生负净增长。重启清零应使用 `rate`/`increase` 处理。
+硬链接、文件仍被打开、目录开销、临时文件、整目录恢复切换、其他进程和同一 NAS
+上的其他路径均可能使这些计数与 `df` 不一致。WAL gauge 恢复已知分段/checkpoint
+基线，也不包含正在构建的临时 checkpoint 或文件系统开销。先用这些增量指标定位
+增长类别，再对必要范围做存量核对。

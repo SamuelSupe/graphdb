@@ -79,7 +79,7 @@ var commandSpecs = []commandSpec{
 	{name: "recover", usage: []string{"graphdb recover <tenant-id>"}, mutation: true, handler: recoverTenant},
 	{name: "repair", usage: []string{"graphdb repair <tenant-id> [--apply]"}, mutation: true, handler: repairTenant},
 	{name: "cleanup-commits", usage: []string{"graphdb cleanup-commits <tenant-id>"}, mutation: true, handler: cleanupCommits},
-	{name: "gc", usage: []string{"graphdb gc <tenant-id> [deadletter-max-age-seconds] [task-max-age-seconds]"}, mutation: true, handler: runGC},
+	{name: "gc", usage: []string{"graphdb gc <tenant-id> [deadletter-max-age-seconds] [task-max-age-seconds] [ingest-receipt-max-age-seconds]"}, mutation: true, handler: runGC},
 	{name: "compact", usage: []string{"graphdb compact <tenant-id>"}, mutation: true, handler: compact},
 }
 

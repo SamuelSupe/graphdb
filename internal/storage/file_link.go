@@ -82,6 +82,7 @@ func (s *FileStore) tryLinkImmutableFile(ctx context.Context, key, target string
 		return false, err
 	}
 	s.recordFileChange(ctx, key, inodeLinked)
+	s.inodes.objectBytes.linked[inodeObjectKind(key)].Add(uint64(len(data)))
 	dir := filepath.Dir(target)
 	if batched {
 		s.deferBatchDirectorySync(dir)

@@ -385,3 +385,30 @@ checkpoint 按完成字节摊销触发，门槛为待处理字节与一段大小
 大小写目录检查缓存最多256目录、8MiB，并核验父目录身份、修改时间和大小；逐层 symlink 检查保留。GC 只在一次运行内复用邻接保留集合，根发布时失效；坏 catalog 的索引清理仍报错，但继续独立的快照、任务和死信保留清理。本地手动备份引用的任务元数据与结果不因任务 TTL 删除；HA 排队任务不按任务年龄删除。死信重放的提交前错误保持 pending，租约过期后继续使用同一持久化尝试身份。manifest 修复遇到同版本不同提交 ID 会拒绝猜测；当前提交没有 parent-ID 链，这也不构成孤儿提交已发布的证明。
 
 被裁剪的远程边页只把有上限的 footer统计（每页最多256KiB）放入现有有界对象缓存，复用重复扫描，不驻留或落盘被丢弃的载荷。
+
+## 成功回执的全局自动清理
+
+单机 writer/all 的后台维护默认开启成功 ingest 回执的过期清理，无需逐个租户启用：
+
+```sh
+GRAPHDB_INGEST_RECEIPT_GC_ENABLED=true
+GRAPHDB_INGEST_RECEIPT_MAX_AGE=36h
+```
+
+全局开关为 `false` 时关闭所有租户的回执**自动**清理，显式手动 GC 仍可使用请求
+指定的保留时间。保留窗口必须是大于等于 1 秒的整秒时长，修改全局配置后重启
+生效。租户 `maintenance.ingest_receipt_max_age_seconds` 省略时继承全局窗口，
+显式 `0` 关闭该租户的回执自动清理，正数覆盖全局默认时长。
+`GRAPHDB_MAINTENANCE_INTERVAL=0` 或租户 `gc_interval_seconds=0` 仍会关闭对应
+调度；reader 不执行自动清理，Raft 沿用显式复制维护任务。
+
+仅完成时间严格早于保留截止时间的成功回执会进入 GC，失败、未完成、损坏记录和
+仍被本地 WAL 使用的回执继续保留。幂等重放不续期；保留期内的重放和状态查询不变。
+实际删除后，历史批次查询返回 404，旧身份可能作为新请求处理。后台按预算续扫，
+不承诺到期立即删除。`maintenance_gc_completed` 中
+`ingest_receipt_max_age_seconds` 是租户实际生效窗口，`deleted_ingest_receipts`
+是本次删除的回执对象数，两份回执分别计数。
+
+进程配置通过 `/v1/metrics` 的 `graphdb_ingest_receipt_gc_enabled`（默认 1）和
+`graphdb_ingest_receipt_gc_retention_seconds`（默认 129600）展示；租户覆盖值仍以
+租户配置与 GC 日志为准。

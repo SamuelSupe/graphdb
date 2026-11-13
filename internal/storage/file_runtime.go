@@ -185,17 +185,23 @@ func (s *FileStore) changed(key, etag string, removed bool) {
 
 // The cache is valid only while this process owns the directory. Every local
 // mutation invalidates it while holding the same per-key lock as metadata reads.
-func (s *FileStore) objectState(key, path string, hash bool) (string, bool, error) {
+func (s *FileStore) objectState(key, path string, hash bool, observed ...*os.FileInfo) (string, bool, error) {
 	if !hash || s.runtime == nil {
-		return readFileStoreObjectState(path, hash)
+		return readFileStoreObjectState(path, hash, observed...)
 	}
 	s.runtime.mu.Lock()
 	etag, ok := s.runtime.etags[key]
 	s.runtime.mu.Unlock()
 	if ok {
+		if len(observed) > 0 && observed[0] != nil {
+			// A cached digest alone cannot supply the old byte size. Preserve
+			// the digest cache while checking metadata for this mutation.
+			_, exists, err := readFileStoreObjectState(path, false, observed...)
+			return etag, exists, err
+		}
 		return etag, true, nil
 	}
-	etag, exists, err := readFileStoreObjectState(path, true)
+	etag, exists, err := readFileStoreObjectState(path, true, observed...)
 	if err == nil && exists {
 		s.runtime.mu.Lock()
 		if len(s.runtime.etags) >= 4096 {

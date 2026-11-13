@@ -303,6 +303,21 @@ direct 模式成功返回 `200`；普通 item 级失败返回 `207`；过期的
 - `failures`：item 级错误；
 - `conflicts`：被抑制冲突和提交失败原因。
 
+### 成功批次回执的保留期
+
+单机 writer 的成功 ingest 回执默认由后台 GC 保留 36 小时，全局开关
+`GRAPHDB_INGEST_RECEIPT_GC_ENABLED` 默认开启，默认窗口由
+`GRAPHDB_INGEST_RECEIPT_MAX_AGE=36h` 配置。租户
+`maintenance.ingest_receipt_max_age_seconds` 省略时继承全局策略，正数覆盖保留
+秒数，显式 `0` 关闭该租户回执自动清理；全局开关关闭时不执行自动清理。
+后台维护/租户 GC 必须启用，回收异步执行。保留期按持久化 `finished_at` 计算，
+重放不会续期。保留期内，相同批次或幂等键
+仍按原规则返回历史结果或报告身份冲突，批次状态查询不受影响。失败和未完成
+回执不由此策略删除。过期回执被 GC 实际删除后，状态查询返回 `404`，旧身份
+可能作为新请求处理；上游应在保留窗口内完成重试和结果确认。已接受的本地
+WAL 请求所需回执会保留到其完成。此策略不改变 `/v1/commits` 的幂等记录。
+配置方式见 [GC](tasks-maintenance.zh-CN.md#gc)。
+
 ### 每个 writer 的 WAL CAS cohort
 
 在 `GRAPHDB_COORDINATION=local` 下，同一

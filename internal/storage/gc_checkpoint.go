@@ -113,7 +113,25 @@ func (r *gcCheckpointRunner) planExistingKeyIgnoringLimit(
 	return objectContextErr(ctx)
 }
 
+// Receipt GC must not unlink a newer result published after validation.
+func (r *gcCheckpointRunner) deleteKeyIfMatch(ctx context.Context, objects ObjectStore, key, etag string) (bool, error) {
+	if etag == "" {
+		r.deferRecheck(key)
+		return false, nil
+	}
+	return r.deleteKeyWithCondition(ctx, objects, key, true, etag)
+}
+
+func (r *gcCheckpointRunner) deferRecheck(key string) {
+	r.checkpoint.DeferredFiles++
+	r.recordObject(key, "deferred_recheck")
+}
+
 func (r *gcCheckpointRunner) deleteKeyWithCursor(ctx context.Context, objects ObjectStore, key string, honorCursor bool) (bool, error) {
+	return r.deleteKeyWithCondition(ctx, objects, key, honorCursor, "")
+}
+
+func (r *gcCheckpointRunner) deleteKeyWithCondition(ctx context.Context, objects ObjectStore, key string, honorCursor bool, etag string) (bool, error) {
 	if key == "" {
 		return false, nil
 	}
@@ -147,7 +165,22 @@ func (r *gcCheckpointRunner) deleteKeyWithCursor(ctx context.Context, objects Ob
 	if r.options.view != nil {
 		ctx = context.WithValue(ctx, gcViewKey{}, r.options.view)
 	}
-	if err := objects.Delete(ctx, key); err != nil {
+	var deleteErr error
+	if etag != "" {
+		deleteErr = objects.DeleteConditional(ctx, key, PutCondition{IfMatch: etag})
+		if errors.Is(deleteErr, ErrConflict) || errors.Is(deleteErr, ErrConditionalDeleteUnsupported) {
+			// A changed object must be revalidated. Never fall back to an
+			// unconditional delete when the store cannot provide this fence.
+			r.deferRecheck(key)
+			return false, nil
+		}
+		if errors.Is(deleteErr, ErrNotFound) {
+			return false, nil
+		}
+	} else {
+		deleteErr = objects.Delete(ctx, key)
+	}
+	if err := deleteErr; err != nil {
 		if errors.Is(err, errGCViewPinned) {
 			// Delete rechecks under the directory barrier. A reader/root may
 			// change between preflight and that check, or finish just after it.

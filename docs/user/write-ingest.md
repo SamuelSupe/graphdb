@@ -325,6 +325,25 @@ Response fields:
 - `failures`: item-level errors.
 - `conflicts`: suppressed conflicts and failed commit reasons.
 
+### Successful batch receipt retention
+
+Standalone writers automatically retain successful ingest receipts for 36 hours
+by default. `GRAPHDB_INGEST_RECEIPT_GC_ENABLED` defaults to `true` and
+`GRAPHDB_INGEST_RECEIPT_MAX_AGE` to `36h`. Tenant setting
+`maintenance.ingest_receipt_max_age_seconds` inherits this policy when omitted;
+a positive value overrides the window, and explicit `0` opts the tenant out.
+Disabling the global switch stops automatic receipt cleanup. Background
+maintenance and tenant GC must be enabled; cleanup is eventual. The window
+starts at persisted `finished_at`, and replay
+does not renew it. Within retention, the same batch or idempotency key still
+returns the stored result or identity conflict, and status lookup is unchanged.
+This policy does not remove failed or incomplete receipts. After GC physically
+removes an expired receipt, status returns `404` and its old identity may be
+treated as a new request. Complete upstream retries and status confirmation
+within the configured window. Receipts needed by accepted local WAL requests
+remain protected until completion. `/v1/commits` idempotency records are outside
+this policy. See [GC](tasks-maintenance.md#gc) for configuration.
+
 ### Per-writer WAL CAS cohorts
 
 With `GRAPHDB_COORDINATION=local`, a

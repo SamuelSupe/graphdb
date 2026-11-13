@@ -309,6 +309,14 @@ func (s *TenantStore) PublishReplicatedMaintenance(ctx context.Context, tenant, 
 			return task, fmt.Errorf("invalid prepared maintenance deletion")
 		}
 		seen[key] = true
+		if isIngestReceiptKey(s.tenantObjectPrefix(tenant)+"ingest/", key) {
+			// Preparation runs on a captured view. A logical-noop ingest can
+			// publish a fresh receipt without changing the manifest/base token.
+			// Revalidate before any publication under the application barrier.
+			if err := s.validatePreparedIngestReceiptDeletion(ctx, tenant, key, task); err != nil {
+				return task, err
+			}
+		}
 	}
 	for {
 		header, err := archive.Next()

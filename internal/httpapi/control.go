@@ -10,13 +10,14 @@ import (
 )
 
 type GCRequest struct {
-	KeepSnapshots           int    `json:"keep_snapshots,omitempty"`
-	DeadLetterMaxAgeSeconds int64  `json:"deadletter_max_age_seconds,omitempty"`
-	TaskMaxAgeSeconds       int64  `json:"task_max_age_seconds,omitempty"`
-	CleanupIndexOrphans     bool   `json:"cleanup_index_orphans,omitempty"`
-	Cursor                  string `json:"cursor,omitempty"`
-	MaxDeletes              int    `json:"max_deletes,omitempty"`
-	DryRun                  bool   `json:"dry_run,omitempty"`
+	KeepSnapshots              int    `json:"keep_snapshots,omitempty"`
+	DeadLetterMaxAgeSeconds    int64  `json:"deadletter_max_age_seconds,omitempty"`
+	TaskMaxAgeSeconds          int64  `json:"task_max_age_seconds,omitempty"`
+	IngestReceiptMaxAgeSeconds int64  `json:"ingest_receipt_max_age_seconds,omitempty"`
+	CleanupIndexOrphans        bool   `json:"cleanup_index_orphans,omitempty"`
+	Cursor                     string `json:"cursor,omitempty"`
+	MaxDeletes                 int    `json:"max_deletes,omitempty"`
+	DryRun                     bool   `json:"dry_run,omitempty"`
 }
 
 type RepairRequest struct {
@@ -607,6 +608,10 @@ func (s *Server) runGC(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "keep_snapshots, deadletter_max_age_seconds, task_max_age_seconds, and max_deletes must be non-negative")
 		return
 	}
+	if request.IngestReceiptMaxAgeSeconds < 0 || request.IngestReceiptMaxAgeSeconds > storage.MaxIngestReceiptMaxAgeSeconds {
+		writeError(w, http.StatusBadRequest, "ingest_receipt_max_age_seconds is outside the supported duration range")
+		return
+	}
 	ctx, release, ok := s.enterMaintenanceContext(w, r.Context(), tenantID)
 	if !ok {
 		return
@@ -617,6 +622,7 @@ func (s *Server) runGC(w http.ResponseWriter, r *http.Request) {
 		KeepSnapshots:       request.KeepSnapshots,
 		DeadLetterMaxAge:    time.Duration(request.DeadLetterMaxAgeSeconds) * time.Second,
 		TaskMaxAge:          time.Duration(request.TaskMaxAgeSeconds) * time.Second,
+		IngestReceiptMaxAge: time.Duration(request.IngestReceiptMaxAgeSeconds) * time.Second,
 		CleanupIndexOrphans: request.CleanupIndexOrphans,
 		CheckpointCursor:    request.Cursor,
 		MaxDeletes:          request.MaxDeletes,
@@ -628,11 +634,12 @@ func (s *Server) runGC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.auditInfo(r.Context(), "gc_completed", tenantID, map[string]any{
-		"manifest_version":      report.ManifestVersion,
-		"deleted_snapshots":     report.DeletedSnapshots,
-		"deleted_deadletters":   report.DeletedDeadLetters,
-		"deleted_commits":       report.CommitCleanup.Deleted,
-		"index_cleanup_attempt": report.IndexCleanupAttempt,
+		"manifest_version":        report.ManifestVersion,
+		"deleted_snapshots":       report.DeletedSnapshots,
+		"deleted_deadletters":     report.DeletedDeadLetters,
+		"deleted_ingest_receipts": report.DeletedIngestReceipts,
+		"deleted_commits":         report.CommitCleanup.Deleted,
+		"index_cleanup_attempt":   report.IndexCleanupAttempt,
 	})
 	writeJSON(w, http.StatusOK, report)
 }

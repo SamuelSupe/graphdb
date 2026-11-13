@@ -34,10 +34,11 @@ type TenantUsageCategory struct {
 }
 
 type TenantRetentionStatus struct {
-	KeepSnapshots           int   `json:"keep_snapshots"`
-	DeadLetterMaxAgeSeconds int64 `json:"deadletter_max_age_seconds,omitempty"`
-	TaskMaxAgeSeconds       int64 `json:"task_max_age_seconds,omitempty"`
-	CleanupIndexOrphans     bool  `json:"cleanup_index_orphans"`
+	KeepSnapshots              int   `json:"keep_snapshots"`
+	DeadLetterMaxAgeSeconds    int64 `json:"deadletter_max_age_seconds,omitempty"`
+	TaskMaxAgeSeconds          int64 `json:"task_max_age_seconds,omitempty"`
+	IngestReceiptMaxAgeSeconds int64 `json:"ingest_receipt_max_age_seconds,omitempty"`
+	CleanupIndexOrphans        bool  `json:"cleanup_index_orphans"`
 }
 
 func (s *TenantStore) TenantUsage(ctx context.Context, tenantID string) (report TenantUsageReport, err error) {
@@ -164,10 +165,11 @@ func sortedUsageCategories(categories map[string]*TenantUsageCategory) []TenantU
 
 func retentionStatusFromConfig(config TenantMaintenanceConfig) TenantRetentionStatus {
 	return TenantRetentionStatus{
-		KeepSnapshots:           intValue(config.KeepSnapshots, 1),
-		DeadLetterMaxAgeSeconds: int64Value(config.DeadLetterMaxAgeSeconds, 0),
-		TaskMaxAgeSeconds:       int64Value(config.TaskMaxAgeSeconds, 0),
-		CleanupIndexOrphans:     boolPtrValue(config.CleanupIndexOrphans, true),
+		KeepSnapshots:              intValue(config.KeepSnapshots, 1),
+		DeadLetterMaxAgeSeconds:    int64Value(config.DeadLetterMaxAgeSeconds, 0),
+		TaskMaxAgeSeconds:          int64Value(config.TaskMaxAgeSeconds, 0),
+		IngestReceiptMaxAgeSeconds: int64Value(config.IngestReceiptMaxAgeSeconds, 0),
+		CleanupIndexOrphans:        boolPtrValue(config.CleanupIndexOrphans, true),
 	}
 }
 

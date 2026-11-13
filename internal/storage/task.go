@@ -625,6 +625,9 @@ func validateTaskParams(taskType string, params map[string]any) error {
 	if intTaskParam(params, "limit") < 0 || intTaskParam(params, "keep_snapshots") < 0 || intTaskParam(params, "max_deletes") < 0 || int64TaskParam(params, "deadletter_max_age_seconds") < 0 || int64TaskParam(params, "task_max_age_seconds") < 0 || int64TaskParam(params, "query_timeout_ms") < 0 {
 		return fmt.Errorf("task numeric params must be non-negative")
 	}
+	if err := validateIngestReceiptMaxAgeSeconds(int64TaskParam(params, "ingest_receipt_max_age_seconds")); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -633,6 +636,7 @@ func gcOptionsFromTask(params map[string]any) GCOptions {
 		KeepSnapshots:       intTaskParam(params, "keep_snapshots"),
 		DeadLetterMaxAge:    time.Duration(int64TaskParam(params, "deadletter_max_age_seconds")) * time.Second,
 		TaskMaxAge:          time.Duration(int64TaskParam(params, "task_max_age_seconds")) * time.Second,
+		IngestReceiptMaxAge: time.Duration(int64TaskParam(params, "ingest_receipt_max_age_seconds")) * time.Second,
 		CleanupIndexOrphans: boolTaskParam(params, "cleanup_index_orphans"),
 		CheckpointCursor:    stringTaskParam(params, "cursor"),
 		MaxDeletes:          intTaskParam(params, "max_deletes"),

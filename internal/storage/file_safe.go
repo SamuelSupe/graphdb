@@ -182,7 +182,7 @@ func (s *FileStore) ensureSafeDirComponent(path string, create bool, journal *re
 	return nil
 }
 
-func readFileStoreObjectState(path string, includeETag bool) (string, bool, error) {
+func readFileStoreObjectState(path string, includeETag bool, observed ...*os.FileInfo) (string, bool, error) {
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
 		return "", false, nil
@@ -192,6 +192,9 @@ func readFileStoreObjectState(path string, includeETag bool) (string, bool, erro
 	}
 	if !info.Mode().IsRegular() {
 		return "", false, fmt.Errorf("object path %q is not a regular file", path)
+	}
+	if len(observed) > 0 && observed[0] != nil {
+		*observed[0] = info
 	}
 	if !includeETag {
 		return "", true, nil

@@ -162,6 +162,7 @@ curl -sS -X POST "$WRITER/v1/control/gc" \
     "keep_snapshots": 2,
     "deadletter_max_age_seconds": 604800,
     "task_max_age_seconds": 604800,
+    "ingest_receipt_max_age_seconds": 86400,
     "cleanup_index_orphans": true,
     "dry_run": true,
     "max_deletes": 1000
@@ -179,6 +180,28 @@ curl -sS -X POST "$WRITER/v1/tasks" \
   -H 'Content-Type: application/json' \
   -d '{"type":"gc","params":{"keep_snapshots":2,"dry_run":false}}'
 ```
+
+`ingest_receipt_max_age_seconds` 只清理成功的 ingest 批次回执（`failed=0` 且无
+终态错误），包括批次和独立幂等键两份对象，按 `finished_at` 计算，严格超过
+保留期后才可删除。显式 GC 请求中省略或设为 `0` 时不清理回执；失败、未完成、
+损坏或身份不一致的记录继续保留，本地 WAL 仍在使用的回执会延后清理。此参数不清理图数据、死信、
+采集器状态或直接 commit 的幂等记录；死信仍由自己的保留策略控制。
+
+同步接口和 `gc` task 的 `params` 使用相同参数；CLI 第四个位置参数可指定回执
+保留秒数，例如 `graphdb gc demo 0 0 86400`。这些调用使用显式参数，省略不会
+自动套用租户的回执策略。后台 GC 使用租户配置
+`maintenance.ingest_receipt_max_age_seconds`：省略时继承全局默认 `36h`，显式 `0`
+关闭该租户回执自动清理，正数覆盖保留秒数。服务配置
+`GRAPHDB_INGEST_RECEIPT_GC_ENABLED` 默认 `true`，设为 `false` 时关闭所有租户的
+回执自动清理；`GRAPHDB_INGEST_RECEIPT_MAX_AGE` 默认 `36h`，可调整继承的窗口。
+两项全局配置修改后重启生效，显式手动 GC 不受自动清理开关控制。后台继续沿用
+`gc_interval_seconds` 的调度、
+删除预算、读视图保护和断点续扫；后台 GC 被关闭时不会自动清理。
+
+回收异步执行，因此超过保留期不代表立即删除。真正删除后，批次查询会返回
+`404`，旧身份不再保证返回历史结果。`deleted_ingest_receipts` 是删除的对象数，
+同批次的两份回执分别计数；预演仅在 `checkpoint.planned_keys` 中列出计划。
+后台日志 `maintenance_gc_completed` 同时记录该计数和生效的保留秒数。
 
 ## Repair 与完整性审计
 
@@ -309,7 +332,7 @@ go run ./cmd/graphdb task demo <task-id>
 go run ./cmd/graphdb cancel-task demo <task-id>
 go run ./cmd/graphdb retry-task demo <task-id>
 go run ./cmd/graphdb compact demo
-go run ./cmd/graphdb gc demo 604800 604800
+go run ./cmd/graphdb gc demo 604800 604800 86400
 go run ./cmd/graphdb repair demo --apply
 go run ./cmd/graphdb integrity-audit demo
 go run ./cmd/graphdb create-index demo host hostname host_hostname

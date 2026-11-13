@@ -169,6 +169,8 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		Observability:            obs,
 		UsageCacheTTL:            cfg.TenantUsageCacheTTL,
 		GCWorkers:                cfg.GCWorkers,
+		IngestReceiptGCEnabled:   &cfg.IngestReceiptGCEnabled,
+		IngestReceiptMaxAge:      cfg.IngestReceiptMaxAge,
 		EmptyDirectoryGCInterval: cfg.EmptyDirectoryGCInterval,
 		EmptyDirectoryGCWorkers:  cfg.EmptyDirectoryGCWorkers,
 		CommitNoop:               cfg.CommitNoop,
@@ -347,6 +349,8 @@ Environment:
   GRAPHDB_WRITE_MAX_ENTITIES_PER_TENANT=0
   GRAPHDB_WRITE_MAX_EDGES_PER_TENANT=0
   GRAPHDB_INGEST_MODE=direct|wal
+  GRAPHDB_INGEST_RECEIPT_GC_ENABLED=true
+  GRAPHDB_INGEST_RECEIPT_MAX_AGE=36h
   GRAPHDB_INGEST_WAL_DIR=${GRAPHDB_DATA_DIR}/wal/ingest
   GRAPHDB_INGEST_WAL_DURABILITY=sync|os
   GRAPHDB_INGEST_WAL_BUFFER_BYTES=4MiB

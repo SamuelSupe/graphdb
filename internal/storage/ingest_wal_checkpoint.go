@@ -96,6 +96,8 @@ func (s *ingestWALWriterState) checkpoint(parent context.Context) (err error) {
 			return built.err
 		}
 		s.totalBytes += built.delta
+		s.checkpointBytes += built.delta
+		s.observeState(0)
 		s.checkpointRequired = true
 		// Concurrent appends may have rotated away from the snapshot's last
 		// segment. Persist the checkpoint-required flag before pruning even

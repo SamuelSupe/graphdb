@@ -86,6 +86,8 @@ type Config struct {
 	MaintenanceMaxConcurrent          int
 	MaintenanceBuildMaxConcurrent     int
 	GCWorkers                         int
+	IngestReceiptGCEnabled            bool
+	IngestReceiptMaxAge               time.Duration
 	EmptyDirectoryGCInterval          time.Duration
 	EmptyDirectoryGCWorkers           int
 	TenantUsageCacheTTL               time.Duration
@@ -192,6 +194,8 @@ func Load() (Config, error) {
 		MaintenanceMaxConcurrent:          8,
 		MaintenanceBuildMaxConcurrent:     4,
 		GCWorkers:                         4,
+		IngestReceiptGCEnabled:            true,
+		IngestReceiptMaxAge:               storage.DefaultIngestReceiptMaxAge,
 		EmptyDirectoryGCInterval:          250 * time.Millisecond,
 		EmptyDirectoryGCWorkers:           8,
 		TenantUsageCacheTTL:               60 * time.Second,
@@ -403,6 +407,15 @@ func Load() (Config, error) {
 	}
 	if cfg.MaintenanceBuildMaxConcurrent < 1 {
 		return Config{}, fmt.Errorf("GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT must be >= 1")
+	}
+	if err := loadBoolEnv("GRAPHDB_INGEST_RECEIPT_GC_ENABLED", &cfg.IngestReceiptGCEnabled); err != nil {
+		return Config{}, err
+	}
+	if err := loadDurationEnv("GRAPHDB_INGEST_RECEIPT_MAX_AGE", &cfg.IngestReceiptMaxAge); err != nil {
+		return Config{}, err
+	}
+	if cfg.IngestReceiptMaxAge < time.Second || cfg.IngestReceiptMaxAge%time.Second != 0 {
+		return Config{}, fmt.Errorf("GRAPHDB_INGEST_RECEIPT_MAX_AGE must be a positive whole number of seconds")
 	}
 	if err := loadIntEnv("GRAPHDB_GC_WORKERS", &cfg.GCWorkers); err != nil {
 		return Config{}, err

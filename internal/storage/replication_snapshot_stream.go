@@ -168,6 +168,12 @@ func (s *FileStore) putReader(ctx context.Context, key string, reader io.Reader)
 	if err := s.journalObject(ctx, key); err != nil {
 		return err
 	}
+	var previous os.FileInfo
+	_, exists, err := s.objectState(key, filename, false, &previous)
+	if err != nil {
+		return err
+	}
+	ctx = context.WithValue(ctx, filePublicationKey{}, filePublication{files: s, key: key, exists: exists, previous: previous})
 	digest := sha256.New()
 	if err := writeReaderAtomicContext(ctx, filename, io.TeeReader(reader, digest), journal); err != nil {
 		return err

@@ -43,6 +43,7 @@ type TenantMaintenanceConfig struct {
 	KeepSnapshots               *int   `json:"keep_snapshots,omitempty"`
 	DeadLetterMaxAgeSeconds     *int64 `json:"deadletter_max_age_seconds,omitempty"`
 	TaskMaxAgeSeconds           *int64 `json:"task_max_age_seconds,omitempty"`
+	IngestReceiptMaxAgeSeconds  *int64 `json:"ingest_receipt_max_age_seconds,omitempty"`
 	CleanupIndexOrphans         *bool  `json:"cleanup_index_orphans,omitempty"`
 }
 
@@ -333,6 +334,11 @@ func validateTenantConfig(config TenantConfig) error {
 	}
 	if err := nonNegativeInt64("maintenance.deadletter_max_age_seconds", config.Maintenance.DeadLetterMaxAgeSeconds); err != nil {
 		return err
+	}
+	if config.Maintenance.IngestReceiptMaxAgeSeconds != nil {
+		if err := validateIngestReceiptMaxAgeSeconds(*config.Maintenance.IngestReceiptMaxAgeSeconds); err != nil {
+			return err
+		}
 	}
 	return nonNegativeInt64("maintenance.task_max_age_seconds", config.Maintenance.TaskMaxAgeSeconds)
 }

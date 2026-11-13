@@ -18,6 +18,10 @@ type Runner struct {
 	// GCWorkers bounds background GC dispatch across tenants. Zero uses four
 	// workers for callers constructing Runner directly. Set before Start.
 	GCWorkers int
+	// Global controls for automatic receipt cleanup; nil/zero inherit enabled/36h.
+	// Explicit manual GC requests continue to use their supplied retention.
+	IngestReceiptGCEnabled *bool
+	IngestReceiptMaxAge    time.Duration
 	// Zero disables historical empty-directory scanning for embedded callers.
 	EmptyDirectoryGCInterval time.Duration
 	// Independent of object GC workers. Zero uses eight; set before Start.

@@ -177,7 +177,8 @@ func (s *FileStore) PutConditional(ctx context.Context, key string, data []byte,
 	if err := s.ensureSafeParent(path, s.replicationJournal(ctx)); err != nil {
 		return ObjectMeta{}, err
 	}
-	currentETag, exists, err := s.objectState(key, path, fileStorePutNeedsCurrentETag(condition))
+	var previous os.FileInfo
+	currentETag, exists, err := s.objectState(key, path, fileStorePutNeedsCurrentETag(condition), &previous)
 	if err != nil {
 		return ObjectMeta{}, err
 	}
@@ -210,7 +211,7 @@ func (s *FileStore) PutConditional(ctx context.Context, key string, data []byte,
 		}
 	}
 	journal := s.replicationJournal(ctx)
-	ctx = context.WithValue(ctx, filePublicationKey{}, filePublication{files: s, key: key, exists: exists})
+	ctx = context.WithValue(ctx, filePublicationKey{}, filePublication{files: s, key: key, exists: exists, previous: previous})
 	if err := writeFileAtomicContext(ctx, path, data, journal); err != nil {
 		return ObjectMeta{}, err
 	}
@@ -312,6 +313,7 @@ func (s *FileStore) DeleteConditional(ctx context.Context, key string, condition
 	}
 	if err == nil {
 		s.recordFileChange(ctx, key, inodeDeleted)
+		s.recordObjectBytesRemoved(key, info, byteRemovalDeleted)
 		if journal != nil {
 			journal.forgetFileSync(path)
 			journal.deferDirectorySync(filepath.Dir(path))
@@ -444,7 +446,8 @@ func writeReaderAtomicContext(ctx context.Context, path string, reader io.Reader
 			}
 		}
 	}()
-	if _, err := io.Copy(file, reader); err != nil {
+	written, err := io.Copy(file, reader)
+	if err != nil {
 		_ = file.Close()
 		return err
 	}
@@ -478,6 +481,7 @@ func writeReaderAtomicContext(ctx context.Context, path string, reader io.Reader
 		}
 		publication.files.inodes.temp[1].Add(1)
 		publication.files.recordFileChange(ctx, publication.key, operation)
+		publication.files.recordObjectBytesPublished(publication.key, publication.previous, written)
 	}
 	if journal != nil {
 		journal.deferFileSync(path)
