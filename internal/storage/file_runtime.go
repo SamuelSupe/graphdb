@@ -121,6 +121,7 @@ type fileRuntime struct {
 
 func (s *FileStore) Close() error {
 	if s.runtime == nil {
+		s.gcEnumeration.invalidate("")
 		return nil
 	}
 	s.runtime.closeOnce.Do(func() {
@@ -131,6 +132,7 @@ func (s *FileStore) Close() error {
 		}
 		s.runtime.mu.Unlock()
 		s.runtime.active.Wait()
+		s.gcEnumeration.invalidate("")
 		s.runtime.closeErr = errors.Join(s.closeEmptyDirectorySweep(), syscall.Flock(int(s.runtime.lock.Fd()), syscall.LOCK_UN), s.runtime.lock.Close())
 	})
 	return s.runtime.closeErr

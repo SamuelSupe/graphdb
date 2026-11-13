@@ -273,6 +273,9 @@ func TestGCListingCancellationReleasesLocks(t *testing.T) {
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled listing: %v", err)
 	}
+	if len(files.gcEnumeration.sessions) != 0 || files.gcEnumeration.bytes != 0 {
+		t.Fatal("canceled GC retained continuation state")
+	}
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:1", Kind: "host"}}}, CommitOptions{}); err != nil {
 		t.Fatalf("canceled GC leaked a lock: %v", err)
 	}
@@ -296,6 +299,9 @@ func TestGCListingHandoffDoesNotHideSyncFailure(t *testing.T) {
 	var pathErr *os.PathError
 	if !errors.As(err, &pathErr) || pathErr.Path != missing || report.Checkpoint.Completed {
 		t.Fatalf("directory sync failure was hidden by listing handoff: %+v %v", report.Checkpoint, err)
+	}
+	if len(files.gcEnumeration.sessions) != 0 || files.gcEnumeration.bytes != 0 {
+		t.Fatal("failed GC retained continuation state")
 	}
 }
 

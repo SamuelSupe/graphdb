@@ -32,6 +32,7 @@ type FileStore struct {
 	inodes                 inodeMetrics
 	emptyDirectoryGC       emptyDirectorySweep
 	emptyDirectoryGCPool   emptyDirectoryPool
+	gcEnumeration          gcEnumerationCache
 }
 
 func (s *FileStore) Probe(ctx context.Context) error {

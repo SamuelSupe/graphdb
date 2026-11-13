@@ -386,6 +386,9 @@ func (s *TenantStore) purgeTenantLocked(
 	if alreadyComplete {
 		return TenantPurgeReport{TenantID: tenantID}, nil
 	}
+	if files := s.localFileStore(); files != nil {
+		files.gcEnumeration.invalidate(s.tenantObjectPrefix(tenantID))
+	}
 	if err := s.advanceLocalIngestGeneration(ctx, tenantID); err != nil {
 		return TenantPurgeReport{}, err
 	}

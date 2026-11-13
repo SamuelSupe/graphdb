@@ -97,7 +97,11 @@ func (s *FileStore) beginDirectoryChange(ctx context.Context, key string) (func(
 			}
 			r.mu.Unlock()
 			unlock()
+			s.gcEnumeration.invalidate(prefix)
 			resume := sync.OnceFunc(func() {
+				// Also discard sessions created while this replacement drained
+				// old scans. No idle session holds a directory/lifecycle pin.
+				s.gcEnumeration.invalidate(prefix)
 				r.mu.Lock()
 				delete(r.directoryChanges, prefix)
 				close(done)

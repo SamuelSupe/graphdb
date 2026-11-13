@@ -54,8 +54,16 @@ func (s *FileStore) ListPage(ctx context.Context, prefix, after string, limit in
 	// A GC sweep reuses sorted entries along the current path. This avoids
 	// rescanning a large flat directory for every page without caching a tree.
 	directories, _ := ctx.Value(fileListDirectoriesKey{}).(fileListDirectories)
+	enumeration, _ := ctx.Value(gcEnumerationKey{}).(*gcEnumerationLease)
 	if limit <= 0 {
 		directories = nil
+		enumeration = nil
+	}
+	if enumeration != nil {
+		// The shared LRU bounds retained names across all local GC sessions.
+		// Do not also retain an unbounded per-call directory map.
+		directories = nil
+		enumeration.restrict(walkRoot)
 	}
 	for dir := range directories {
 		if dir != walkRoot && !strings.HasPrefix(dir, walkRoot+string(filepath.Separator)) && !strings.HasPrefix(walkRoot, dir+string(filepath.Separator)) {
@@ -77,6 +85,9 @@ func (s *FileStore) ListPage(ctx context.Context, prefix, after string, limit in
 			return e.Name()
 		}
 		entries, cached := directories[dir]
+		if enumeration != nil {
+			entries, cached = enumeration.get(dir)
+		}
 		if !cached {
 			entries, err = s.readListDirectory(ctx, dir)
 			if os.IsNotExist(err) {
@@ -88,6 +99,9 @@ func (s *FileStore) ListPage(ctx context.Context, prefix, after string, limit in
 			sort.Slice(entries, func(i, j int) bool { return name(entries[i]) < name(entries[j]) })
 			if directories != nil {
 				directories[dir] = entries
+			}
+			if enumeration != nil {
+				enumeration.put(dir, entries)
 			}
 		}
 		relDir, err := filepath.Rel(root, dir)
@@ -125,6 +139,25 @@ func (s *FileStore) ListPage(ctx context.Context, prefix, after string, limit in
 					(subtree < after && !strings.HasPrefix(after, subtree)) {
 					continue
 				}
+				if enumeration != nil {
+					unlock, err := s.lockDirectoryIO(ctx)
+					if err != nil {
+						return err
+					}
+					info, err := os.Lstat(path)
+					unlock()
+					if os.IsNotExist(err) {
+						continue
+					}
+					if err != nil {
+						return err
+					}
+					// A cached directory name must not cause a later replacement
+					// file or symlink to be traversed as the old subtree.
+					if !info.IsDir() {
+						continue
+					}
+				}
 				if err := walk(path); err != nil {
 					return err
 				}
@@ -137,7 +170,15 @@ func (s *FileStore) ListPage(ctx context.Context, prefix, after string, limit in
 			if err != nil {
 				return err
 			}
-			info, err := entry.Info()
+			var info os.FileInfo
+			if enumeration != nil {
+				// A name can outlive its original inode between GC turns. Never
+				// reuse DirEntry.Info's potentially cached size/type/modification
+				// time, including when this path was replaced by a new write.
+				info, err = os.Lstat(path)
+			} else {
+				info, err = entry.Info()
+			}
 			unlock()
 			if os.IsNotExist(err) {
 				continue
@@ -154,6 +195,9 @@ func (s *FileStore) ListPage(ctx context.Context, prefix, after string, limit in
 			}
 		}
 		delete(directories, dir)
+		if enumeration != nil {
+			enumeration.forget(dir)
+		}
 		return nil
 	}
 	if err := walk(walkRoot); err != nil && !errors.Is(err, filepath.SkipAll) {

@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const gcBatchDeletes = 4096
@@ -25,6 +27,7 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 		return s.runGCBatch(ctx, tenantID, options)
 	}
 	var indexCleanupErr error
+	var enumeration *gcEnumerationLease
 	defer func() {
 		// A listing handoff can advance beyond the index prefix. Preserve an
 		// earlier catalog failure while independent retention continues.
@@ -37,6 +40,16 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 		}
 		report.listing, report.indexCleanupErr = nil, nil
 		sort.Strings(report.DeletedKeys)
+		if enumeration != nil {
+			checkpoint := report.Checkpoint
+			enumeration.finish(checkpoint.NextCursor, err == nil && ctx.Err() == nil &&
+				checkpoint.Paused && !checkpoint.Completed && checkpoint.NextCursor != "", time.Now())
+			span.SetAttributes(
+				attribute.Bool("graphdb.gc.enumeration.resumed", enumeration.resumed),
+				attribute.Int("graphdb.gc.enumeration.directory_hits", enumeration.hits),
+				attribute.Int("graphdb.gc.enumeration.directory_reads", enumeration.reads),
+			)
+		}
 	}()
 	cache := &gcAdjacencyCache{}
 	options.retainedAdjacency = cache
@@ -72,6 +85,11 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 	if !options.replicated {
 		options.listBefore = time.Now()
 		options.deferListings = true
+		enumeration = s.localFileStore().gcEnumeration.acquire(prefix, options, options.listBefore)
+		if enumeration != nil {
+			options.listBefore = enumeration.session.before
+			ctx = context.WithValue(ctx, gcEnumerationKey{}, enumeration)
+		}
 	}
 	ctx = context.WithValue(ctx, fileListDirectoriesKey{}, make(fileListDirectories))
 	var admission *taskExecutionAdmission

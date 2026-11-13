@@ -137,6 +137,20 @@ sum by (instance, outcome) (rate(graphdb_gc_runs_total[5m]))
 
 GC 的上述本地诊断字段仅用于日志、指标、链路，不写入复制/持久化的任务结果，避免运行时年龄、trace ID 或本地物理文件状态影响复制语义。
 
+本地对象 GC 因时间或删除预算暂停时，下一次使用相同租户、保留策略和续跑游标调用 `RunGC`，
+会复用尚未扫完目录的排序名称快照，减少大目录反复读取、排序。`graphdb.storage.gc` 新增
+`graphdb.gc.enumeration.resumed`、`graphdb.gc.enumeration.directory_hits` 和
+`graphdb.gc.enumeration.directory_reads`，分别表示本次是否接续枚举会话、命中目录次数和冷枚举目录次数。
+
+每个本地 `FileStore` 共享 128MiB 名称缓存预算，单目录最多 32MiB，最多 256 个会话；闲置 5 分钟后
+不再复用。容量不足、超大目录或并发 GC 无法独占会话时走冷枚举；完成、错误、取消、恢复、清空及
+目录替换会丢弃对应状态。缓存仅在进程内存中，重启后按已有对象游标冷续跑，Raft 路径不使用它。
+这些限制约束保留的枚举状态，不是目录扫描临时内存或进程 RSS 的上限。
+
+名称不是删除授权：每批仍重新读取当前 manifest/catalog 和读视图，候选路径重新 `Lstat`；不保存旧
+文件元数据、打开的目录句柄或租户锁。续跑沿用本轮开始时间，期间新增或重写的文件保守留至下一轮
+完整扫描；普通在线列表读取立即可见这些文件。保留策略、引用校验、读视图保护和删除屏障保持原有规则。
+
 `graphdb.storage.gc` span 增加 `graphdb.gc.*` 结果、扫描/删除/暂缓计数、各类别结果和最老读视图关联字段。`graphdb.storage.gc.prune_empty_directories` span 显示 `graphdb.prune.result`、候选键数及实际删除目录数。已有对象存储写入/删除 span 增加 `graphdb.file.kind`、`graphdb.file.change`，可从具体 trace 查看哪些操作产生新文件、覆盖已有文件或执行删除。没有增加逐文件独立 span；预期的读视图暂缓与清理忙碌仍为非错误结果。
 
 建议按顺序排查：先看 inode 实际余量和写入拒绝，再看文件/目录净增长速率，随后查看 GC 保留类别、视图年龄和空目录重试，最后用 GC 日志里的 trace ID 定位具体调用链。历史存量属于哪些目录仍需独立的、有边界的目录统计；本次观测不以全盘扫描代替实时服务。
