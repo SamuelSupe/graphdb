@@ -5,10 +5,8 @@ import (
 	"context"
 	"time"
 
-	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
 	pqfile "github.com/apache/arrow-go/v18/parquet/file"
-	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 )
 
 // decodeParquetIngestRecordForGC skips full decoding only for retained receipts.
@@ -37,11 +35,7 @@ func decodeParquetIngestRecordForGC(ctx context.Context, data []byte, cutoff tim
 	}
 	// Unavailable hints (including older layouts) must reach the unchanged
 	// complete decoder. No hint can authorize deleting an unvalidated record.
-	arrowReader, err := pqarrow.NewFileReader(reader, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
-	if err != nil {
-		return record, false, err
-	}
-	table, err := arrowReader.ReadTable(ctx)
+	table, err := readPreparedParquetTable(ctx, reader)
 	if err != nil {
 		return record, false, err
 	}

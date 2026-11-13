@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
-	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
+	pqfile "github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 )
 
@@ -136,7 +136,19 @@ func readParquetTableReader(ctx context.Context, source parquet.ReaderAtSeeker) 
 	if err != nil {
 		return nil, nil, err
 	}
-	table, err := pqarrow.ReadTable(ctx, source, nil, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
+	if err := ctx.Err(); err != nil {
+		release()
+		return nil, nil, err
+	}
+	// The caller owns source, just as with pqarrow.ReadTable. Hide Close while
+	// still releasing the Parquet reader's own resources on every exit path.
+	reader, err := pqfile.NewParquetReader(struct{ parquet.ReaderAtSeeker }{source})
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	defer reader.Close()
+	table, err := readPreparedParquetTable(ctx, reader)
 	if err != nil {
 		release()
 		return nil, nil, err
@@ -149,6 +161,10 @@ func readParquetTableReader(ctx context.Context, source parquet.ReaderAtSeeker) 
 func readParquetRecordReader(ctx context.Context, reader *pqarrow.FileReader, columns []int, rowGroups []int) (pqarrow.RecordReader, func(), error) {
 	release, err := acquireParquetDecode(ctx)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := prepareParquetPageIndexes(ctx, reader.ParquetReader(), rowGroups); err != nil {
+		release()
 		return nil, nil, err
 	}
 	recordReader, err := reader.GetRecordReader(ctx, columns, rowGroups)
