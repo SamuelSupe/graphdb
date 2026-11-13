@@ -77,6 +77,10 @@ func decodeParquetIngestRecord(ctx context.Context, data []byte) (IngestBatchRec
 	}
 	defer release()
 	defer table.Release()
+	return decodeParquetIngestRecordTable(table)
+}
+
+func decodeParquetIngestRecordTable(table arrow.Table) (IngestBatchRecord, error) {
 	if table.NumRows() < 1 {
 		return IngestBatchRecord{}, fmt.Errorf("parquet ingest record is empty")
 	}

@@ -44,6 +44,7 @@ func readFirstParquetString(rowGroup *file.RowGroupReader, column int) (string, 
 	if err != nil {
 		return "", err
 	}
+	defer reader.Close()
 	typed, ok := reader.(*file.ByteArrayColumnChunkReader)
 	if !ok {
 		return "", fmt.Errorf("parquet entity record column %d is not a string", column)
@@ -64,6 +65,7 @@ func readFirstParquetInt64(rowGroup *file.RowGroupReader, column int) (int64, er
 	if err != nil {
 		return 0, err
 	}
+	defer reader.Close()
 	typed, ok := reader.(*file.Int64ColumnChunkReader)
 	if !ok {
 		return 0, fmt.Errorf("parquet entity record column %d is not int64", column)

@@ -38,6 +38,9 @@ func TestIngestReceiptGCExpiresOnlyCompletedSuccess(t *testing.T) {
 		{name: "boundary", edit: func(r *IngestBatchRecord) { r.FinishedAt = now.Add(-time.Hour) }},
 		{name: "future", edit: func(r *IngestBatchRecord) { r.FinishedAt = now.Add(time.Minute) }},
 		{name: "partial-failure", edit: func(r *IngestBatchRecord) { r.Result.Failed = 1 }},
+		{name: "failure-details", edit: func(r *IngestBatchRecord) {
+			r.Result.Failures = []IngestFailure{{Index: 0, Error: "failed without aggregate counter"}}
+		}},
 		{name: "failure", edit: func(r *IngestBatchRecord) { r.Result.Applied, r.Result.Failed = 0, 1 }},
 		{name: "error", edit: func(r *IngestBatchRecord) { r.Result.ErrorCode = "failed" }},
 		{name: "unfinished", edit: func(r *IngestBatchRecord) { r.FinishedAt = time.Time{} }},

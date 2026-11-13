@@ -57,13 +57,16 @@ func (s *TenantStore) cleanupIngestRecordsLocked(ctx context.Context, tenantID s
 				checkpoint.recordObject(object.Key, "kept_validation")
 				continue
 			}
-			record, err := decodeParquetIngestRecord(ctx, data)
+			record, retained, err := decodeParquetIngestRecordForGC(ctx, data, receiptCutoff)
 			if err != nil {
 				if ctx.Err() != nil {
 					return report, ctx.Err()
 				}
 				// Unknown/corrupt payloads have not been proven safe to delete.
 				checkpoint.recordObject(object.Key, "kept_validation")
+				continue
+			}
+			if retained {
 				continue
 			}
 			if !s.expiredSuccessfulIngestReceipt(tenantID, object.Key, record, receiptCutoff) {
