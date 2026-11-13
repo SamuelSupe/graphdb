@@ -71,6 +71,7 @@ func (s *TenantStore) restoreLocalTenantBackupTask(ctx context.Context, task Tas
 	// Preserve the live index layout and pack budget during the staged rebuild.
 	stage.WriteIndexRangePages = s.WriteIndexRangePages
 	stage.WriteIndexFlatLayout = s.WriteIndexFlatLayout
+	stage.WriteIndexIncrementalPacking = s.WriteIndexIncrementalPacking
 	stage.WriteIndexAdjacencyPages = s.WriteIndexAdjacencyPages
 	stage.WriteEntityRecords = s.WriteEntityRecords
 	stage.UseEntityRecordsForRead = s.UseEntityRecordsForRead

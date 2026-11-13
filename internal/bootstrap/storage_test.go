@@ -73,20 +73,22 @@ func TestStorageRuntimeLeavesHistoricalCleanupOffline(t *testing.T) {
 	}
 }
 
-func TestStorageRuntimeFlatIndexLayout(t *testing.T) {
-	for _, enabled := range []bool{false, true} {
-		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
-			runtime, err := NewStorageRuntime(context.Background(), config.Config{
-				DataDir: t.TempDir(), Prefix: "graphdb", IndexFlatLayout: enabled,
+func TestStorageRuntimeIndexWritePolicies(t *testing.T) {
+	for _, flat := range []bool{false, true} {
+		for _, packing := range []bool{false, true} {
+			t.Run(fmt.Sprintf("flat=%v/packing=%v", flat, packing), func(t *testing.T) {
+				runtime, err := NewStorageRuntime(context.Background(), config.Config{
+					DataDir: t.TempDir(), Prefix: "graphdb", IndexFlatLayout: flat, IndexIncrementalPacking: packing,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer runtime.Close()
+				if runtime.Store.WriteIndexFlatLayout != flat || runtime.Store.WriteIndexIncrementalPacking != packing {
+					t.Fatalf("flat=%v packing=%v", runtime.Store.WriteIndexFlatLayout, runtime.Store.WriteIndexIncrementalPacking)
+				}
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer runtime.Close()
-			if runtime.Store.WriteIndexFlatLayout != enabled {
-				t.Fatalf("flat index layout = %v, want %v", runtime.Store.WriteIndexFlatLayout, enabled)
-			}
-		})
+		}
 	}
 }
 

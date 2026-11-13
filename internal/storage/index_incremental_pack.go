@@ -10,13 +10,20 @@ const incrementalSecondaryPackMaxEstimatedBytes int64 = 8 << 20
 // Called once per field/spec. Only new logical shards from this update are
 // combined. Existing physical groups retain their roles and rewrite boundary,
 // and untouched objects remain referenced without being read or copied.
-func packNewIncrementalSecondaryGroups(groups map[string]*incrementalSecondaryGroup) []*incrementalSecondaryGroup {
+// Disabling packing preserves the groups, including packs written previously.
+func packNewIncrementalSecondaryGroups(groups map[string]*incrementalSecondaryGroup, enabled bool) []*incrementalSecondaryGroup {
 	keys := make([]string, 0, len(groups))
 	for key := range groups {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 	result := make([]*incrementalSecondaryGroup, 0, len(groups))
+	if !enabled {
+		for _, key := range keys {
+			result = append(result, groups[key])
+		}
+		return result
+	}
 	var pending []secondaryIndexShard
 	rows := 0
 	var estimatedBytes int64

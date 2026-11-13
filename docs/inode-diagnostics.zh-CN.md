@@ -32,7 +32,7 @@ sum by (instance, operation) (
 
 ## 空目录清理是否跟得上
 
-新版默认启用 `GRAPHDB_INDEX_FLAT_LAYOUT=true`；同批新增字段小分片合包也随升级自动生效。两者分别减少新目录与新文件，历史存量仍依赖 GC。多节点混合版本升级期间应显式关闭扁平写入，待全部相关节点升级后再统一开启。对比指标时按实例区分重启后的 counter，详见[文件布局与启用边界](index-flat-layout.zh-CN.md)。
+新版默认启用 `GRAPHDB_INDEX_FLAT_LAYOUT=true`，独立的 `GRAPHDB_INDEX_INCREMENTAL_PACKING` 默认 `false`，同批新增字段小分片合包需要显式开启。两者分别减少新目录与新文件，只影响后续写入，不搬迁、重新合包或拆分历史文件；历史存量仍依赖 GC。多节点混合版本升级期间应显式关闭扁平写入，待全部相关节点升级后再统一开启。对比指标时按实例区分重启后的 counter，详见[文件布局与启用边界](index-flat-layout.zh-CN.md)。
 
 | 指标 | 含义 |
 | --- | --- |

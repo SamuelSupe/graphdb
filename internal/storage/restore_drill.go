@@ -330,6 +330,7 @@ func (s *TenantStore) restoreDrillTargetStore(targetPrefix string, objects Objec
 	target.WriteIndexRangePages = s.WriteIndexRangePages
 	target.WriteIndexAdjacencyPages = s.WriteIndexAdjacencyPages
 	target.WriteIndexFlatLayout = s.WriteIndexFlatLayout
+	target.WriteIndexIncrementalPacking = s.WriteIndexIncrementalPacking
 	target.MaxRetries = s.MaxRetries
 	target.MaxMaintenanceBytes = s.MaxMaintenanceBytes
 	target.maintenance = s.maintenance

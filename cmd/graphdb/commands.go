@@ -380,6 +380,7 @@ Environment:
   GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES=1GiB
   GRAPHDB_INDEX_RANGE_PAGES=false (enable only after all readers upgrade)
   GRAPHDB_INDEX_FLAT_LAYOUT=true (set false during mixed-version upgrades)
+  GRAPHDB_INDEX_INCREMENTAL_PACKING=false (pack new incremental secondary-index shards only)
   GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES=32MiB (legacy layout only)
   GRAPHDB_FAULT_OBJECT_READ_DELAY=25ms
   GRAPHDB_OTLP_ENDPOINT=http://otel-collector:4318/v1/traces

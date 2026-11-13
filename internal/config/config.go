@@ -98,6 +98,7 @@ type Config struct {
 	ReaderEntityPageCacheMaxBytes     int64
 	IndexRangePages                   bool
 	IndexFlatLayout                   bool
+	IndexIncrementalPacking           bool
 	IndexAdjacencyPages               bool
 	IndexEntityRecords                bool
 	SnapshotLoadConcurrency           int
@@ -441,6 +442,9 @@ func Load() (Config, error) {
 	}
 	cfg.ReaderIndexCacheDir = strings.TrimSpace(os.Getenv("GRAPHDB_READER_INDEX_CACHE_DIR"))
 	if err := loadBoolEnv("GRAPHDB_INDEX_FLAT_LAYOUT", &cfg.IndexFlatLayout); err != nil {
+		return Config{}, err
+	}
+	if err := loadBoolEnv("GRAPHDB_INDEX_INCREMENTAL_PACKING", &cfg.IndexIncrementalPacking); err != nil {
 		return Config{}, err
 	}
 	if err := loadBoolEnv("GRAPHDB_INDEX_RANGE_PAGES", &cfg.IndexRangePages); err != nil {

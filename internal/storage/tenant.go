@@ -173,6 +173,9 @@ type TenantStore struct {
 	IndexPrefetchTimeout   time.Duration
 	// WriteIndexFlatLayout changes new object paths; all readers/GC nodes must be upgraded first.
 	WriteIndexFlatLayout bool
+	// WriteIndexIncrementalPacking combines only new secondary-index shards from
+	// one incremental update. Existing packs remain readable and keep their boundary.
+	WriteIndexIncrementalPacking bool
 	// WriteIndexRangePages requires all readers upgraded; false writes the downgrade-compatible layout.
 	WriteIndexRangePages       bool
 	WriteIndexAdjacencyPages   bool

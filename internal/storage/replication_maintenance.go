@@ -158,6 +158,7 @@ func (s *ReplicatedMaintenanceSource) Build(ctx context.Context, maxBytes int64)
 	stage := NewTenantStoreWithOptions(files, s.store.Prefix, TenantStoreOptions{InstanceID: s.store.InstanceID, MaxWriteCacheBytes: s.store.MaxWriteCacheBytes})
 	stage.WriteIndexRangePages = s.store.WriteIndexRangePages
 	stage.WriteIndexFlatLayout = s.store.WriteIndexFlatLayout
+	stage.WriteIndexIncrementalPacking = s.store.WriteIndexIncrementalPacking
 	stage.WriteIndexAdjacencyPages = s.store.WriteIndexAdjacencyPages
 	stage.WriteEntityRecords = s.store.WriteEntityRecords
 	stage.UseEntityRecordsForRead = s.store.UseEntityRecordsForRead

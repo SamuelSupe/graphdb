@@ -663,6 +663,31 @@ func TestLoadFlatIndexLayoutDefaultsEnabledAndAllowsOptOut(t *testing.T) {
 	}
 }
 
+func TestLoadIndexIncrementalPackingIndependentDefaults(t *testing.T) {
+	setLocalConfigEnv(t)
+	for _, flat := range []string{"", "false", "true"} {
+		for _, packing := range []string{"", "false", "true", "invalid"} {
+			t.Run("flat="+flat+"/packing="+packing, func(t *testing.T) {
+				t.Setenv("GRAPHDB_INDEX_FLAT_LAYOUT", flat)
+				t.Setenv("GRAPHDB_INDEX_INCREMENTAL_PACKING", packing)
+				cfg, err := Load()
+				if packing == "invalid" {
+					if err == nil {
+						t.Fatal("invalid incremental-packing toggle accepted")
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if cfg.IndexFlatLayout != (flat != "false") || cfg.IndexIncrementalPacking != (packing == "true") {
+					t.Fatalf("flat=%v packing=%v", cfg.IndexFlatLayout, cfg.IndexIncrementalPacking)
+				}
+			})
+		}
+	}
+}
+
 func TestLoadAdjacencyPagesRequireIndependentExplicitEnable(t *testing.T) {
 	setLocalConfigEnv(t)
 	t.Setenv("GRAPHDB_INDEX_RANGE_PAGES", "true")
@@ -883,6 +908,7 @@ func setLocalConfigEnv(t *testing.T) {
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_DIR", "")
 	t.Setenv("GRAPHDB_INDEX_ENTITY_RECORDS", "")
 	t.Setenv("GRAPHDB_INDEX_FLAT_LAYOUT", "")
+	t.Setenv("GRAPHDB_INDEX_INCREMENTAL_PACKING", "")
 	t.Setenv("GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES", "")
 	t.Setenv("GRAPHDB_FAULT_OBJECT_READ_DELAY", "")
 	t.Setenv("GRAPHDB_OTLP_ENDPOINT", "")

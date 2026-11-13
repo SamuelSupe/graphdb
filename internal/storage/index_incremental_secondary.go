@@ -131,7 +131,7 @@ func (s *TenantStore) buildIncrementalSecondaryIndexes(ctx context.Context, tena
 			}
 		}
 
-		for _, group := range packNewIncrementalSecondaryGroups(groups) {
+		for _, group := range packNewIncrementalSecondaryGroups(groups, s.WriteIndexIncrementalPacking) {
 			if !group.changed {
 				continue
 			}

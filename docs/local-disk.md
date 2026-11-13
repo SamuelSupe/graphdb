@@ -225,11 +225,17 @@ write flag. Existing objects are reused, not moved; disabling the flag does not
 make retained flat objects compatible with older binaries. Snapshot, WAL,
 adjacency-tree and dedicated reverse-index namespaces are unchanged.
 
-Incremental secondary-index updates also pack new small shards from the same
+`GRAPHDB_INDEX_INCREMENTAL_PACKING=false` independently controls packing of new
+small secondary-index shards during incremental updates. It defaults to `false`;
+set it to `true` to pack shards from the same
 field and update into at most 2048 postings, 64 logical shards and 8 MiB of
 estimated logical payload per new merged object. This applies independently of
-the flat-layout flag. Existing physical groups retain their rewrite boundary;
-an oversized single shard remains legal. No batching delay is added. See
+the flat-layout flag. Disabling it leaves new shards separate but does not unpack
+existing files. Existing physical groups retain their rewrite boundary;
+an oversized single shard remains legal. Neither flag migrates historical data,
+and readers and GC support both layouts regardless of the flags. Existing full
+index rebuild, entity/edge page and range-page packing policies are unchanged.
+No batching delay is added. See
 [layout, compatibility and inode validation](index-flat-layout.zh-CN.md).
 
 `GRAPHDB_INDEX_RANGE_PAGES=true` enables bounded ID range pages for entities,

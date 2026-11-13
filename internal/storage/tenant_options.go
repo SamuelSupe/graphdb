@@ -19,6 +19,7 @@ type TenantStoreOptions struct {
 	MaxMaintenanceBuildConcurrent int
 	MaxWriteCacheBytes            int64
 	WriteIndexFlatLayout          bool
+	WriteIndexIncrementalPacking  bool
 	WriteIndexRangePages          bool
 	WriteIndexAdjacencyPages      bool
 	WriteEntityRecords            bool
@@ -51,6 +52,7 @@ func NewTenantStoreWithOptions(objects ObjectStore, prefix string, options Tenan
 	store.SegmentLoadConcurrency = options.SegmentLoadConcurrency
 	store.WriteIndexRangePages = options.WriteIndexRangePages
 	store.WriteIndexFlatLayout = options.WriteIndexFlatLayout
+	store.WriteIndexIncrementalPacking = options.WriteIndexIncrementalPacking
 	store.WriteIndexAdjacencyPages = options.WriteIndexAdjacencyPages
 	store.WriteEntityRecords = options.WriteEntityRecords
 	store.UseEntityRecordsForRead = options.UseEntityRecordsForRead

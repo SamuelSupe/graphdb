@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -40,7 +41,7 @@ func TestIncrementalSecondaryPacksBoundedAndDeterministic(t *testing.T) {
 					}},
 				}
 			}
-			got := packNewIncrementalSecondaryGroups(groups)
+			got := packNewIncrementalSecondaryGroups(groups, true)
 			if len(got) != tt.wantPacks {
 				t.Fatalf("packs=%d want=%d", len(got), tt.wantPacks)
 			}
@@ -56,7 +57,7 @@ func TestIncrementalSecondaryPacksBoundedAndDeterministic(t *testing.T) {
 				t.Fatalf("pack lost postings: roles=%d rows=%d", roles, rows)
 			}
 			// Repeated map traversal must not change pack IDs, roles or payloads.
-			if next := packNewIncrementalSecondaryGroups(groups); !reflect.DeepEqual(got, next) {
+			if next := packNewIncrementalSecondaryGroups(groups, true); !reflect.DeepEqual(got, next) {
 				t.Fatal("pack layout depends on map iteration order")
 			}
 		})
@@ -68,9 +69,96 @@ func TestIncrementalSecondaryPacksPreserveExistingGroups(t *testing.T) {
 		roles: []string{"postings_shard:s_a", "postings_shard:s_b"}, index: SecondaryIndex{Values: map[string][]string{"s:a": {"host:a"}}}}
 	unchanged := &incrementalSecondaryGroup{roles: []string{"postings_shard:s_c"}, shardID: "s_c"}
 	empty := &incrementalSecondaryGroup{roles: []string{"postings_shard:s_d"}, shardID: "s_d", changed: true}
-	got := packNewIncrementalSecondaryGroups(map[string]*incrementalSecondaryGroup{"a": existing, "b": unchanged, "c": empty})
+	got := packNewIncrementalSecondaryGroups(map[string]*incrementalSecondaryGroup{"a": existing, "b": unchanged, "c": empty}, true)
 	if len(got) != 3 || got[0] != existing || got[1] != unchanged || got[2] != empty {
 		t.Fatal("packing changed an existing, unchanged or empty group")
+	}
+}
+
+func TestIncrementalSecondaryPackingIndependentOfFlatLayout(t *testing.T) {
+	for _, flat := range []bool{false, true} {
+		for _, packing := range []bool{false, true} {
+			t.Run(fmt.Sprintf("flat=%v/packing=%v", flat, packing), func(t *testing.T) {
+				ctx := context.Background()
+				files, err := OpenFileStore(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer files.Close()
+				store := NewTenantStoreWithOptions(files, "test", TenantStoreOptions{})
+				defer func() { store.ShutdownTasks(ctx) }()
+				if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
+					UpsertCITypes: []graph.CIType{{Name: "host", Fields: map[string]graph.FieldSpec{
+						"hostname": {Type: "string", Indexed: true},
+					}}},
+					UpsertEntities: []graph.Entity{{ID: "host:seed", Kind: "host", Fields: graph.Fields{"hostname": "seed-host"}}},
+				}, CommitOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				initial, err := store.RebuildIndexes(ctx, "tenant-a")
+				if err != nil {
+					t.Fatal(err)
+				}
+				seed := requireFieldIndexSpec(t, initial, "host", "hostname").Objects[0]
+				seedData, err := files.Get(ctx, seed.Key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				store.ShutdownTasks(ctx)
+				store = NewTenantStoreWithOptions(files, "test", TenantStoreOptions{
+					WriteIndexFlatLayout: flat, WriteIndexIncrementalPacking: packing,
+				})
+				unchanged, err := store.GetIndexCatalog(ctx, "tenant-a")
+				if err != nil || !reflect.DeepEqual(initial, unchanged) {
+					t.Fatalf("opening with new write policies changed the catalog: %v", err)
+				}
+				var entities []graph.Entity
+				for i := 0; i < 10; i++ {
+					entities = append(entities, graph.Entity{ID: fmt.Sprintf("host:%02d", i), Kind: "host", Fields: graph.Fields{
+						"hostname": fmt.Sprintf("%02d-host", i),
+					}})
+				}
+				current := commitIndexLayoutTest(t, store, graph.Mutations{UpsertEntities: entities})
+				spec := requireFieldIndexSpec(t, current, "host", "hostname")
+				wantFiles := 11 // One original object and ten new unmerged shards.
+				if packing {
+					wantFiles = 2
+				}
+				if len(spec.Objects) != 11 || len(uniqueObjectKeys(spec.Objects)) != wantFiles {
+					t.Fatalf("logical shards=%d physical files=%d, want 11/%d", len(spec.Objects), len(uniqueObjectKeys(spec.Objects)), wantFiles)
+				}
+				foundSeed := false
+				for _, object := range spec.Objects {
+					if object.Key == seed.Key {
+						foundSeed = true
+						if !reflect.DeepEqual(object, seed) {
+							t.Fatal("unchanged historical object reference was modified")
+						}
+						continue
+					}
+					if isFlat := logicalParquetObjectKey(object.Key) != object.Key; isFlat != flat {
+						t.Fatalf("unexpected new object path: %s", object.Key)
+					}
+					if _, err := files.Get(ctx, object.Key); err != nil {
+						t.Fatalf("new physical object missing: %v", err)
+					}
+				}
+				if data, err := files.Get(ctx, seed.Key); !foundSeed || err != nil || !bytes.Equal(data, seedData) {
+					t.Fatalf("historical file was moved, rewritten or lost its reference: %v", err)
+				}
+				// Read through a fresh store with both write options disabled.
+				reader := NewTenantStoreWithOptions(files, "test", TenantStoreOptions{})
+				defer reader.ShutdownTasks(ctx)
+				lookup := &PersistedIndexLookup{Store: reader, TenantID: "tenant-a", Version: current.Version, Catalog: current}
+				entities = append(entities, graph.Entity{ID: "host:seed", Fields: graph.Fields{"hostname": "seed-host"}})
+				for _, entity := range entities {
+					ids, ok, err := lookup.MatchFieldIndex(ctx, "host", "hostname", []any{entity.Fields["hostname"]})
+					if err != nil || !ok || len(ids) != 1 || ids[0] != entity.ID {
+						t.Fatalf("cold read %s: ids=%v ok=%v err=%v", entity.ID, ids, ok, err)
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -98,6 +186,7 @@ func TestIncrementalSecondaryPacksMixedLayoutAndPinnedGC(t *testing.T) {
 	}
 	seedKey := requireFieldIndexSpec(t, initial, "host", "hostname").Objects[0].Key
 	store.WriteIndexFlatLayout = true
+	store.WriteIndexIncrementalPacking = true
 	var entities []graph.Entity
 	for i := 0; i < 10; i++ {
 		entities = append(entities, graph.Entity{ID: fmt.Sprintf("host:%02d", i), Kind: "host", Fields: graph.Fields{
@@ -151,8 +240,10 @@ func TestIncrementalSecondaryPacksMixedLayoutAndPinnedGC(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	// Disabling the flag changes future paths; rebasing must understand flat input.
+	// Both flags affect only future writes. An existing flat pack must remain
+	// readable and keep its grouping when updated with both flags disabled.
 	store.WriteIndexFlatLayout = false
+	store.WriteIndexIncrementalPacking = false
 	current := commitIndexLayoutTest(t, store, graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "host:00", Kind: "host", Fields: graph.Fields{"hostname": "00-host-updated"}}},
 		DeleteEntities: []string{"host:01"},
@@ -161,6 +252,22 @@ func TestIncrementalSecondaryPacksMixedLayoutAndPinnedGC(t *testing.T) {
 		if object.Key == packKey {
 			t.Fatal("changed pack was overwritten/reused")
 		}
+	}
+	currentSpec := requireFieldIndexSpec(t, current, "host", "hostname")
+	shards, _ := secondaryIndexShardObjectMap(currentSpec.Objects)
+	value, _ := graph.ScalarIndexKey(entities[2].Fields["hostname"])
+	updatedPack, ok := secondaryIndexShardObjectForValue(shards, value)
+	if !ok || updatedPack.Key == packKey || logicalParquetObjectKey(updatedPack.Key) != updatedPack.Key {
+		t.Fatalf("existing pack was not rewritten with the nested path policy: %+v", updatedPack)
+	}
+	roles := 0
+	for _, object := range currentSpec.Objects {
+		if object.Key == updatedPack.Key {
+			roles++
+		}
+	}
+	if roles < 2 {
+		t.Fatal("disabling packing split the existing physical group")
 	}
 	// GC and old-view queries overlap. A pin protects the original physical pack.
 	gcDone := make(chan error, 1)
