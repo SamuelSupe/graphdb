@@ -24,6 +24,7 @@ type gcListing struct {
 	after, next string
 	items       []ObjectInfo
 	limit       int
+	err         error
 }
 
 const (
@@ -138,7 +139,7 @@ func (r *gcCheckpointRunner) deleteKeyWithCondition(ctx context.Context, objects
 	if r.checkpoint.Paused {
 		return false, errGCPaused
 	}
-	if honorCursor && r.checkpoint.Cursor != "" && key <= r.checkpoint.Cursor {
+	if honorCursor && r.checkpoint.Cursor != "" && r.comparePositions(key, r.checkpoint.Cursor) <= 0 {
 		r.checkpoint.SkippedByCursor++
 		return false, nil
 	}
@@ -273,7 +274,14 @@ func (r *gcCheckpointRunner) pageCursor(prefix string) (string, bool) {
 	if strings.HasPrefix(cursor, prefix) {
 		return cursor, false
 	}
-	return "", cursor > prefix
+	return "", r.comparePositions(cursor, prefix) > 0
+}
+
+func (r *gcCheckpointRunner) comparePositions(a, b string) int {
+	if r.options.orderedIndex {
+		return compareGCIndexPositions(a, b)
+	}
+	return strings.Compare(a, b)
 }
 
 func (r *gcCheckpointRunner) listPage(ctx context.Context, objects ObjectStore, prefix string) ([]ObjectInfo, string, bool, error) {
@@ -290,7 +298,7 @@ func (r *gcCheckpointRunner) listPage(ctx context.Context, objects ObjectStore, 
 func (r *gcCheckpointRunner) loadListing(ctx context.Context, objects ObjectStore, prefix, cursor string, limit int) ([]ObjectInfo, string, error) {
 	if r.options.listings != nil {
 		page, exists := r.options.listings[prefix]
-		if !exists || page.limit != limit || cursor < page.after || (page.next != "" && cursor >= page.next) {
+		if !exists || page.limit != limit || r.comparePositions(cursor, page.after) < 0 || (page.next != "" && r.comparePositions(cursor, page.next) >= 0) {
 			if r.options.deferListings {
 				// Return to RunGC before enumerating directories. It releases the
 				// tenant lock and reloads the roots in the next batch; candidates
@@ -312,7 +320,10 @@ func (r *gcCheckpointRunner) loadListing(ctx context.Context, objects ObjectStor
 			}
 			r.options.listings[prefix] = page
 		}
-		start := sort.Search(len(page.items), func(i int) bool { return page.items[i].Key > cursor })
+		if page.err != nil {
+			return nil, "", page.err
+		}
+		start := sort.Search(len(page.items), func(i int) bool { return r.comparePositions(page.items[i].Key, cursor) > 0 })
 		return page.items[start:], page.next, objectContextErr(ctx)
 	}
 	return listObjectPage(ctx, objects, prefix, cursor, limit)
@@ -332,6 +343,10 @@ func (r *gcCheckpointRunner) pauseAfterPage(next string) error {
 func (r *gcCheckpointRunner) result() GCCheckpoint {
 	out := r.checkpoint
 	out.Completed = !out.Paused
+	if r.options.orderedIndex {
+		out.LastKey = encodeGCIndexFilePosition(out.LastKey)
+		out.NextCursor = encodeGCIndexFilePosition(out.NextCursor)
+	}
 	return out
 }
 

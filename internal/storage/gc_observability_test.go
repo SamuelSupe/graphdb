@@ -131,7 +131,9 @@ func TestGCObservationRetentionDryRunAndErrors(t *testing.T) {
 	store, files, orphans := gcObservationFixture(t, 3)
 	ctx := context.Background()
 	keys := map[string]string{
-		"test/tenants/tenant-a/indexes/parquet/versions/v999/fields/host/future.parquet": "kept_current_or_future",
+		// Ordered candidate enumeration skips current/future directories without
+		// visiting their objects; skipped_versions is a listing span attribute.
+		"test/tenants/tenant-a/indexes/parquet/versions/v999/fields/host/future.parquet": "",
 		"test/tenants/tenant-a/indexes/parquet/versions/v0/fields/host/invalid.parquet":  "kept_validation",
 		"test/tenants/tenant-a/indexes/parquet/versions/v0/fields/host/unknown.txt":      "kept_unrecognized",
 	}
@@ -149,7 +151,7 @@ func TestGCObservationRetentionDryRunAndErrors(t *testing.T) {
 		t.Fatalf("dry-run counted real deletion: %+v", report)
 	}
 	for key, outcome := range keys {
-		if report.Checkpoint.ObjectsByKind["index_field"][outcome] == 0 {
+		if outcome != "" && report.Checkpoint.ObjectsByKind["index_field"][outcome] == 0 {
 			t.Errorf("missing retention cause %s: %+v", outcome, report.Checkpoint.ObjectsByKind)
 		}
 		if _, err := files.Get(ctx, key); err != nil {

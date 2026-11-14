@@ -19,6 +19,12 @@ type fileListDirectories map[string][]os.DirEntry
 // ListPage retains only one page and the entries of directories on its path.
 // Completed subtrees are skipped using the exclusive object-key cursor.
 func (s *FileStore) ListPage(ctx context.Context, prefix, after string, limit int) (result []ObjectInfo, next string, err error) {
+	// Only the candidate prefetch path opts in. Root marking and ordinary
+	// listings must retain their read-only, lexicographic paging contract.
+	if scan, ok := ctx.Value(gcIndexListingKey{}).(*gcIndexListing); ok && scan.prefix == prefix && limit > 0 &&
+		!s.replicatedWrites.Load() && !IsReplicatedContext(ctx) {
+		return s.listGCIndexPage(ctx, scan, after, limit)
+	}
 	defer func() { recordReplicationFailure(ctx, err) }()
 	release, err := s.beginLifecycleOperation(ctx)
 	if err != nil {

@@ -31,6 +31,7 @@ type GCOptions struct {
 	view                    *gcView
 	retainedAdjacency       *gcAdjacencyCache
 	replicated              bool
+	orderedIndex            bool
 }
 
 type GCReport struct {

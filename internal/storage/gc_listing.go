@@ -2,6 +2,9 @@ package storage
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"path"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -33,15 +36,51 @@ func (s *TenantStore) prefetchGCListing(ctx context.Context, tenantID string, op
 	}
 	defer release()
 	ctx = context.WithValue(ctx, fileListBeforeKey{}, options.listBefore)
+	var indexListing *gcIndexListing
+	if options.orderedIndex && request.prefix == s.parquetVersionRootPrefix(tenantID) {
+		catalog, catalogErr := s.GetIndexCatalog(ctx, tenantID)
+		if catalogErr != nil && !errors.Is(catalogErr, ErrNotFound) {
+			// Deliver catalog failure through the index cleanup phase, which
+			// records it while still allowing independent retention to continue.
+			options.listings[request.prefix] = gcListing{after: request.after, limit: request.limit, err: catalogErr}
+			span.SetAttributes(attribute.Bool("graphdb.gc.list.catalog_unavailable", true))
+			return nil
+		}
+		if errors.Is(catalogErr, ErrNotFound) {
+			// No catalog can authorize index reclamation. In particular, never
+			// feed an ordered cursor into the generic lexical listing fallback.
+			options.listings[request.prefix] = gcListing{after: request.after, limit: request.limit}
+			span.SetAttributes(attribute.Bool("graphdb.gc.list.catalog_missing", true))
+			return nil
+		}
+		indexListing = &gcIndexListing{prefix: request.prefix, scope: path.Join(s.Prefix, "tenants"), beforeVersion: catalog.Version, dryRun: options.DryRun}
+		// Only this candidate listing receives the private ordering/budget
+		// marker. Reachability scans must keep their complete, lexical API.
+		ctx = context.WithValue(ctx, gcIndexListingKey{}, indexListing)
+	}
 	page := gcListing{after: request.after, limit: request.limit}
 	page.items, page.next, err = listObjectPage(ctx, s.Objects, request.prefix, request.after, request.limit)
 	if err != nil {
 		return err
+	}
+	if indexListing != nil && !indexListing.invoked {
+		return fmt.Errorf("%w: object store did not forward ordered index GC listing", ErrInvalidArgument)
 	}
 	options.listings[request.prefix] = page
 	span.SetAttributes(
 		attribute.Int("graphdb.gc.list.candidates", len(page.items)),
 		attribute.Bool("graphdb.gc.list.has_more", page.next != ""),
 	)
+	if indexListing != nil {
+		span.SetAttributes(
+			attribute.Bool("graphdb.gc.list.ordered_versions", true),
+			attribute.Int64("graphdb.gc.list.before_version", indexListing.beforeVersion),
+			attribute.Int("graphdb.gc.list.directory_steps", indexListing.steps),
+			attribute.Int("graphdb.gc.list.directories", indexListing.directories),
+			attribute.Int("graphdb.gc.list.deleted_directories", indexListing.removed),
+			attribute.Int("graphdb.gc.list.skipped_versions", indexListing.skippedVersions),
+			attribute.Int("graphdb.gc.list.busy_directories", indexListing.busyDirectories),
+		)
+	}
 	return nil
 }

@@ -18,14 +18,27 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 		return GCReport{}, fmt.Errorf("%w: ingest receipt max age must be non-negative", ErrInvalidArgument)
 	}
 	started := time.Now()
-	initialCursor := options.CheckpointCursor
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.gc", tenantTraceAttr(tenantID))
 	changes := &gcFileChanges{}
 	ctx = context.WithValue(ctx, gcFileChangesKey{}, changes)
 	defer func() { s.finishGCObservation(ctx, span, tenantID, options, &report, changes, started, err) }()
-	if s.localFileStore() == nil {
+	files := s.localFileStore()
+	options.orderedIndex = files != nil && !files.replicatedWrites.Load() && !s.ReplicationMode && !IsReplicatedContext(ctx) && supportsGCIndexListing(s.Objects)
+	indexPrefix := s.parquetVersionRootPrefix(tenantID)
+	if strings.Contains(options.CheckpointCursor, gcIndexVersionsPath+gcIndexCursorMarker) {
+		key, _, valid := decodeGCIndexCursor(options.CheckpointCursor)
+		if !valid || !options.orderedIndex || gcIndexPrefix(key) != indexPrefix {
+			return GCReport{}, fmt.Errorf("%w: invalid or unsupported index GC cursor", ErrInvalidArgument)
+		}
+	} else if options.orderedIndex && (strings.HasPrefix(options.CheckpointCursor, indexPrefix) || options.CheckpointCursor == strings.TrimSuffix(indexPrefix, "/")) {
+		// A legacy lexical cursor cannot prove that numerically earlier versions
+		// have been visited. Restart only this phase rather than skipping them.
+		options.CheckpointCursor = encodeGCIndexCursor(indexPrefix, indexPrefix, false)
+	}
+	if files == nil {
 		return s.runGCBatch(ctx, tenantID, options)
 	}
+	initialCursor := options.CheckpointCursor
 	var indexCleanupErr error
 	var enumeration *gcEnumerationLease
 	defer func() {
@@ -170,6 +183,11 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 // v10). Compare traversal positions, while still rejecting a genuinely stalled
 // scan. Orphan-snapshot and other prefix cursors keep their existing order.
 func (s *TenantStore) gcCursorAdvanced(tenant, previous, next string) bool {
+	_, _, previousIndex := decodeGCIndexCursor(previous)
+	_, _, nextIndex := decodeGCIndexCursor(next)
+	if previousIndex || nextIndex {
+		return compareGCIndexPositions(previous, next) < 0
+	}
 	position := func(cursor string) string {
 		prefix := s.snapshotPrefix(tenant)
 		if version, ok := shardedSnapshotVersionFromCursor(prefix, cursor); ok {

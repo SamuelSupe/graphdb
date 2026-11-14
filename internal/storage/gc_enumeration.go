@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -235,7 +236,34 @@ func (l *gcEnumerationLease) restrict(walkRoot string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for dir, item := range l.session.directories {
-		if dir != walkRoot && !strings.HasPrefix(dir, walkRoot+string(os.PathSeparator)) && !strings.HasPrefix(walkRoot, dir+string(os.PathSeparator)) {
+		physical := strings.TrimSuffix(dir, gcIndexOrderCacheSuffix)
+		if physical != walkRoot && !strings.HasPrefix(physical, walkRoot+string(os.PathSeparator)) && !strings.HasPrefix(walkRoot, physical+string(os.PathSeparator)) {
+			c.removeDirectory(item)
+		}
+	}
+}
+
+// Retire a completed subtree only after the GC caller has acknowledged that
+// boundary. Reaching listing EOF is too early when its candidates are only
+// partly consumed before a deletion/time-budget yield.
+func (l *gcEnumerationLease) retireIndexDirectories(root, prefix, after string) {
+	if after == "" {
+		return
+	}
+	c := l.cache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for dir, item := range l.session.directories {
+		physical := strings.TrimSuffix(dir, gcIndexOrderCacheSuffix)
+		rel, err := filepath.Rel(root, physical)
+		if err != nil {
+			continue
+		}
+		key := filepath.ToSlash(rel)
+		if !strings.HasPrefix(key+"/", prefix) {
+			continue
+		}
+		if compareGCIndexPositions(encodeGCIndexCursor(prefix, key, true), after) <= 0 {
 			c.removeDirectory(item)
 		}
 	}

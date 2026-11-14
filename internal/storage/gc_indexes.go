@@ -32,6 +32,11 @@ func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID st
 	if err != nil {
 		return err
 	}
+	// A directory-only page has no deletion candidates. Do not traverse every
+	// retained adjacency root just to persist its directory continuation.
+	if len(objects) == 0 {
+		return checkpoint.pauseAfterPage(next)
+	}
 	keep := indexObjectKeys(s, tenantID, catalog)
 	markAdjacency := false
 	for _, spec := range catalog.EdgeShards {
