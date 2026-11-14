@@ -190,10 +190,10 @@ curl -sS -X POST "$WRITER/v1/tasks" \
 同步接口和 `gc` task 的 `params` 使用相同参数；CLI 第四个位置参数可指定回执
 保留秒数，例如 `graphdb gc demo 0 0 86400`。这些调用使用显式参数，省略不会
 自动套用租户的回执策略。后台 GC 使用租户配置
-`maintenance.ingest_receipt_max_age_seconds`：省略时继承全局默认 `36h`，显式 `0`
+`maintenance.ingest_receipt_max_age_seconds`：省略时继承全局默认 `12h`，显式 `0`
 关闭该租户回执自动清理，正数覆盖保留秒数。服务配置
 `GRAPHDB_INGEST_RECEIPT_GC_ENABLED` 默认 `true`，设为 `false` 时关闭所有租户的
-回执自动清理；`GRAPHDB_INGEST_RECEIPT_MAX_AGE` 默认 `36h`，可调整继承的窗口。
+回执自动清理；`GRAPHDB_INGEST_RECEIPT_MAX_AGE` 默认 `12h`，可调整继承的窗口。
 两项全局配置修改后重启生效，显式手动 GC 不受自动清理开关控制。后台继续沿用
 `gc_interval_seconds` 的调度、
 删除预算、读视图保护和断点续扫；后台 GC 被关闭时不会自动清理。

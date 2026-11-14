@@ -519,7 +519,7 @@ by default. No per-tenant opt-in is required:
 
 ```sh
 GRAPHDB_INGEST_RECEIPT_GC_ENABLED=true
-GRAPHDB_INGEST_RECEIPT_MAX_AGE=36h
+GRAPHDB_INGEST_RECEIPT_MAX_AGE=12h
 ```
 
 The switch disables automatic receipt cleanup for every tenant when `false`;
@@ -538,7 +538,7 @@ old identity may be handled as a new request. GC budgets and cursor continuation
 still apply. `maintenance_gc_completed` reports the effective seconds and
 `deleted_ingest_receipts`, counting separate batch/idempotency objects individually.
 `/v1/metrics` exposes the process settings as `graphdb_ingest_receipt_gc_enabled`
-and `graphdb_ingest_receipt_gc_retention_seconds` (defaults 1 and 129600).
+and `graphdb_ingest_receipt_gc_retention_seconds` (defaults 1 and 43200).
 
 ## Storage growth metrics
 

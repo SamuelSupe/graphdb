@@ -213,10 +213,10 @@ The synchronous endpoint and `gc` task `params` accept the same option. The CLI
 accepts receipt retention as the fourth positional argument, for example
 `graphdb gc demo 0 0 86400`. These calls use explicit options; omission does not
 inherit the tenant's receipt policy. Background GC uses tenant configuration
-`maintenance.ingest_receipt_max_age_seconds`: omission inherits the global `36h`
+`maintenance.ingest_receipt_max_age_seconds`: omission inherits the global `12h`
 default, explicit `0` opts that tenant out, and a positive value overrides retention.
 `GRAPHDB_INGEST_RECEIPT_GC_ENABLED` defaults to `true`; `false` disables automatic
-receipt cleanup for all tenants. `GRAPHDB_INGEST_RECEIPT_MAX_AGE` defaults to `36h`
+receipt cleanup for all tenants. `GRAPHDB_INGEST_RECEIPT_MAX_AGE` defaults to `12h`
 and controls the inherited window. Global environment changes require a restart;
 explicit manual GC remains independent of the automatic-cleanup switch.
 Background execution is scheduled by `gc_interval_seconds`,

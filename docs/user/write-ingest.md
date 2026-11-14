@@ -327,9 +327,9 @@ Response fields:
 
 ### Successful batch receipt retention
 
-Standalone writers automatically retain successful ingest receipts for 36 hours
+Standalone writers automatically retain successful ingest receipts for 12 hours
 by default. `GRAPHDB_INGEST_RECEIPT_GC_ENABLED` defaults to `true` and
-`GRAPHDB_INGEST_RECEIPT_MAX_AGE` to `36h`. Tenant setting
+`GRAPHDB_INGEST_RECEIPT_MAX_AGE` to `12h`. Tenant setting
 `maintenance.ingest_receipt_max_age_seconds` inherits this policy when omitted;
 a positive value overrides the window, and explicit `0` opts the tenant out.
 Disabling the global switch stops automatic receipt cleanup. Background

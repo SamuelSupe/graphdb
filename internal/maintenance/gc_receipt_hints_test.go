@@ -25,7 +25,7 @@ func TestAutomaticGCReusesReceiptHintsAndReportsObservations(t *testing.T) {
 	}
 	var counts storage.GCObjectCounts
 	enabled := true
-	runner := &Runner{Store: store, IngestReceiptGCEnabled: &enabled, IngestReceiptMaxAge: 36 * time.Hour,
+	runner := &Runner{Store: store, IngestReceiptGCEnabled: &enabled, IngestReceiptMaxAge: storage.DefaultIngestReceiptMaxAge,
 		Audit: func(event, tenant string, err error, fields map[string]any) {
 			if event == "maintenance_gc_completed" {
 				counts, _ = fields["objects_by_kind"].(storage.GCObjectCounts)

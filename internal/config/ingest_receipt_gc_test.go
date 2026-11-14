@@ -9,7 +9,7 @@ import (
 func TestLoadGlobalIngestReceiptGC(t *testing.T) {
 	setLocalConfigEnv(t)
 	cfg, err := Load()
-	if err != nil || !cfg.IngestReceiptGCEnabled || cfg.IngestReceiptMaxAge != 36*time.Hour {
+	if err != nil || !cfg.IngestReceiptGCEnabled || cfg.IngestReceiptMaxAge != 12*time.Hour {
 		t.Fatalf("receipt GC defaults: enabled=%t age=%v %v", cfg.IngestReceiptGCEnabled, cfg.IngestReceiptMaxAge, err)
 	}
 	t.Setenv("GRAPHDB_INGEST_RECEIPT_GC_ENABLED", "false")

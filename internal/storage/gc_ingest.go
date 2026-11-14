@@ -9,7 +9,7 @@ import (
 )
 
 // DefaultIngestReceiptMaxAge is the global automatic-cleanup retention window.
-const DefaultIngestReceiptMaxAge = 36 * time.Hour
+const DefaultIngestReceiptMaxAge = 12 * time.Hour
 
 // MaxIngestReceiptMaxAgeSeconds prevents seconds-to-duration overflow.
 const MaxIngestReceiptMaxAgeSeconds = int64(1<<63-1) / int64(time.Second)

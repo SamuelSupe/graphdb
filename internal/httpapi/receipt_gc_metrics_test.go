@@ -16,7 +16,7 @@ func TestHTTPReceiptGCGlobalPolicyMetrics(t *testing.T) {
 		age                  time.Duration
 		enabledLine, ageLine string
 	}{
-		{nil, 0, "graphdb_ingest_receipt_gc_enabled 1", "graphdb_ingest_receipt_gc_retention_seconds 129600"},
+		{nil, 0, "graphdb_ingest_receipt_gc_enabled 1", "graphdb_ingest_receipt_gc_retention_seconds 43200"},
 		{&disabled, 72 * time.Hour, "graphdb_ingest_receipt_gc_enabled 0", "graphdb_ingest_receipt_gc_retention_seconds 259200"},
 	} {
 		s := &Server{Store: storage.NewTenantStore(storage.NewMemoryStore(), "test"), Mode: "all", IngestReceiptGCEnabled: tc.enabled, IngestReceiptMaxAge: tc.age}

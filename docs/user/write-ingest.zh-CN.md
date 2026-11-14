@@ -305,9 +305,9 @@ direct 模式成功返回 `200`；普通 item 级失败返回 `207`；过期的
 
 ### 成功批次回执的保留期
 
-单机 writer 的成功 ingest 回执默认由后台 GC 保留 36 小时，全局开关
+单机 writer 的成功 ingest 回执默认由后台 GC 保留 12 小时，全局开关
 `GRAPHDB_INGEST_RECEIPT_GC_ENABLED` 默认开启，默认窗口由
-`GRAPHDB_INGEST_RECEIPT_MAX_AGE=36h` 配置。租户
+`GRAPHDB_INGEST_RECEIPT_MAX_AGE=12h` 配置。租户
 `maintenance.ingest_receipt_max_age_seconds` 省略时继承全局策略，正数覆盖保留
 秒数，显式 `0` 关闭该租户回执自动清理；全局开关关闭时不执行自动清理。
 后台维护/租户 GC 必须启用，回收异步执行。保留期按持久化 `finished_at` 计算，

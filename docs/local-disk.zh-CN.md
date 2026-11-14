@@ -392,7 +392,7 @@ checkpoint 按完成字节摊销触发，门槛为待处理字节与一段大小
 
 ```sh
 GRAPHDB_INGEST_RECEIPT_GC_ENABLED=true
-GRAPHDB_INGEST_RECEIPT_MAX_AGE=36h
+GRAPHDB_INGEST_RECEIPT_MAX_AGE=12h
 ```
 
 全局开关为 `false` 时关闭所有租户的回执**自动**清理，显式手动 GC 仍可使用请求
@@ -410,5 +410,5 @@ GRAPHDB_INGEST_RECEIPT_MAX_AGE=36h
 是本次删除的回执对象数，两份回执分别计数。
 
 进程配置通过 `/v1/metrics` 的 `graphdb_ingest_receipt_gc_enabled`（默认 1）和
-`graphdb_ingest_receipt_gc_retention_seconds`（默认 129600）展示；租户覆盖值仍以
+`graphdb_ingest_receipt_gc_retention_seconds`（默认 43200）展示；租户覆盖值仍以
 租户配置与 GC 日志为准。

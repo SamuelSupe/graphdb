@@ -37,7 +37,7 @@ func TestGCReceiptRetentionPolicyChangeRestartsScan(t *testing.T) {
 	if _, ok := runner.claimGC("tenant-a", now, time.Hour, gcPolicy(config)); !ok {
 		t.Fatal("initial GC was not admitted")
 	}
-	// The inherited 36h policy had already scanned past ingest/. Shortening
+	// The inherited 12h policy had already scanned past ingest/. Shortening
 	// retention must discard that cursor and revalidate from the beginning.
 	runner.markGC("tenant-a", now, storage.GCCheckpoint{Paused: true, NextCursor: "test/tenants/tenant-a/tasks/z"})
 	seconds := int64(3600)

@@ -281,11 +281,11 @@ Config sections:
 `0` usually means no quota or disabled threshold, depending on the field.
 
 Set `maintenance.ingest_receipt_max_age_seconds` to retain successful batch
-receipts for a configurable number of seconds, for example `129600` for 36 hours.
-Omission inherits the global automatic policy, enabled with a `36h` window by
+receipts for a configurable number of seconds, for example `43200` for 12 hours.
+Omission inherits the global automatic policy, enabled with a `12h` window by
 default. Explicit `0` opts that tenant out; a positive value overrides the window.
 `GRAPHDB_INGEST_RECEIPT_GC_ENABLED=false` disables automatic receipt cleanup for
-all tenants; `GRAPHDB_INGEST_RECEIPT_MAX_AGE=36h` controls the inherited window.
+all tenants; `GRAPHDB_INGEST_RECEIPT_MAX_AGE=12h` controls the inherited window.
 Both environment settings require a restart. Background maintenance and
 `gc_interval_seconds > 0` must be enabled. Retention starts at batch
 completion and replay does not renew it. Idempotent replay and batch status keep

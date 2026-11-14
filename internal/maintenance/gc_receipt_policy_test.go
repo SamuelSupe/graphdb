@@ -12,7 +12,7 @@ import (
 
 func TestGlobalReceiptGCDefaultAndTenantOverrides(t *testing.T) {
 	no, yes := false, true
-	zero, day, twoDays := int64(0), int64(86400), int64(172800)
+	zero, sixHours, twoDays := int64(0), int64(21600), int64(172800)
 	for _, tc := range []struct {
 		name    string
 		enabled *bool
@@ -21,11 +21,11 @@ func TestGlobalReceiptGCDefaultAndTenantOverrides(t *testing.T) {
 		deleted int
 		seconds int64
 	}{
-		{"default-36h", nil, 0, nil, 2, 129600},
-		{"global-disabled", &no, 0, &day, 0, 0},
+		{"default-12h", nil, 0, nil, 2, 43200},
+		{"global-disabled", &no, 0, &sixHours, 0, 0},
 		{"custom-global", &yes, 72 * time.Hour, nil, 0, 259200},
 		{"tenant-disabled", nil, 0, &zero, 0, 0},
-		{"tenant-shorter", nil, 0, &day, 4, 86400},
+		{"tenant-shorter", nil, 0, &sixHours, 4, 21600},
 		{"tenant-longer", nil, 12 * time.Hour, &twoDays, 0, 172800},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -36,7 +36,7 @@ func TestGlobalReceiptGCDefaultAndTenantOverrides(t *testing.T) {
 			for _, batch := range []struct {
 				name string
 				age  time.Duration
-			}{{"old", 37 * time.Hour}, {"retained", 35 * time.Hour}} {
+			}{{"old", 13 * time.Hour}, {"retained", 11 * time.Hour}} {
 				_, err := store.Ingest(storage.ReplicatedContext(ctx, batch.name, now.Add(-batch.age)), "tenant-a", storage.IngestRequest{
 					Source: "agent", CollectorID: "collector", BatchID: batch.name, IdempotencyKey: batch.name + "-idem",
 					Items: []storage.IngestItem{{ExternalID: batch.name, Entity: &graph.Entity{ID: "host:" + batch.name, Kind: "host"}}},
