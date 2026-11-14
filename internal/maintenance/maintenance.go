@@ -15,7 +15,7 @@ type Runner struct {
 		WakeTenantAfterRecovery(context.Context, string) error
 	}
 	Store *storage.TenantStore
-	// GCWorkers bounds background GC dispatch across tenants. Zero uses four
+	// GCWorkers bounds background GC dispatch across tenants. Zero uses three
 	// workers for callers constructing Runner directly. Set before Start.
 	GCWorkers int
 	// Global controls for automatic receipt cleanup; nil/zero inherit enabled/36h.
@@ -24,7 +24,7 @@ type Runner struct {
 	IngestReceiptMaxAge    time.Duration
 	// Zero disables historical empty-directory scanning for embedded callers.
 	EmptyDirectoryGCInterval time.Duration
-	// Independent of object GC workers. Zero uses eight; set before Start.
+	// Independent of object GC workers. Zero uses six; set before Start.
 	EmptyDirectoryGCWorkers int
 	Usage                   func(context.Context, string) (storage.TenantUsageReport, error)
 	Audit                   func(event, tenant string, err error, fields map[string]any)
@@ -113,7 +113,7 @@ func (s *Runner) Start(ctx context.Context, interval time.Duration) {
 		if s.EmptyDirectoryGCInterval > 0 {
 			workers := s.EmptyDirectoryGCWorkers
 			if workers <= 0 {
-				workers = 8
+				workers = 6
 			}
 			workers = min(workers, storage.MaxEmptyDirectoryGCWorkers)
 			for worker := range workers {
@@ -127,7 +127,7 @@ func (s *Runner) Start(ctx context.Context, interval time.Duration) {
 		s.maintenance.mu.Lock()
 		workers := s.GCWorkers
 		if workers <= 0 {
-			workers = 4
+			workers = 3
 		}
 		for range workers {
 			if !s.Store.StartBackground(ctx, s.runGCWorker) {
@@ -139,6 +139,9 @@ func (s *Runner) Start(ctx context.Context, interval time.Duration) {
 		s.Store.StartBackground(ctx, func(ctx context.Context) {
 			s.runGCDiscovery(ctx, min(interval, maintenanceGCDiscoveryInterval))
 		})
+		// Newly replaced index files have their own bounded worker pool. They must
+		// neither reset the historical GC cursor nor wait for a directory scan.
+		s.Store.StartBackground(ctx, s.runIndexCandidateGC)
 	})
 	s.Store.StartBackground(ctx, func(ctx context.Context) {
 		ticker := time.NewTicker(interval)

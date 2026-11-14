@@ -79,6 +79,7 @@ func (s *TenantStore) refreshParquetIndexesAfterCommit(ctx context.Context, tena
 		s.deleteCachedIndexCatalog(tenantID)
 		return err
 	}
+	s.enqueueObsoleteIndexObjects(ctx, tenantID, previous, catalog)
 	if err := traceIndexUpdatePhase(ctx, tenantID, "ensure_current_after_publish", func(phaseCtx context.Context) error {
 		return s.ensureIncrementalIndexCurrent(phaseCtx, tenantID, version)
 	}); err != nil {

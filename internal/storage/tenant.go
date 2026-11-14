@@ -81,6 +81,7 @@ type TenantStore struct {
 	writeCacheEvictions     uint64
 	writeCacheOversized     uint64
 	maintenanceHints        maintenanceHintQueue
+	indexGCCandidates       indexGCCandidateQueue
 	tenantCreates           map[string]chan struct{}
 	entityPageDecodes       entityPageDecodeGroup
 	TaskLogger              TaskLogger

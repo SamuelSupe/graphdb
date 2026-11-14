@@ -128,7 +128,7 @@ Live workers are tracked in process; task liveness does not depend on heartbeats
 `GRAPHDB_MAINTENANCE_MAX_CONCURRENT` sets the shared execution capacity for GC,
 compaction, index rebuilds and other tasks. It defaults to `8`, accepts positive
 integers, and requires a restart to change. `GRAPHDB_GC_WORKERS` independently
-controls automatic standalone GC workers (default `4`); their execution also
+controls automatic standalone GC workers (default `3`); their execution also
 shares this capacity. Imports/restores retaining data while waiting keep a
 separate limit of four. Maintenance memory budgets, build/encode concurrency
 and backup upload limits do not grow with the execution pool.
@@ -161,7 +161,7 @@ the file inode is reclaimed after the last hard link is removed.
 
 Historical empty directories have a separate background worker pool, enabled
 for standalone writers with maintenance enabled. `GRAPHDB_EMPTY_DIRECTORY_GC_WORKERS`
-defaults to `8`, accepts `1` through `32`, and requires a restart. Stable tenant
+defaults to `6`, accepts `1` through `32`, and requires a restart. Stable tenant
 partitions have independent cursors; one tenant is never scanned by two workers.
 This setting is independent of `GRAPHDB_GC_WORKERS`. `GRAPHDB_EMPTY_DIRECTORY_GC_INTERVAL`
 defaults to `250ms` of yielding after each worker's batch; `0` disables it. Each batch has

@@ -309,6 +309,7 @@ func (s *TenantStore) rebuildIndexesFromGraph(ctx context.Context, tenantID stri
 		s.deleteCachedIndexCatalog(tenantID)
 		return IndexCatalog{}, err
 	}
+	s.enqueueObsoleteIndexObjects(ctx, tenantID, current, catalog)
 	if err := s.ensureIndexRebuildCurrent(ctx, tenantID, manifest); err != nil {
 		return IndexCatalog{}, err
 	}

@@ -177,7 +177,7 @@ func TestEmptyDirectoryGCDisabledDoesNotScan(t *testing.T) {
 }
 
 func TestEmptyDirectoryGCBackgroundWorkers(t *testing.T) {
-	for _, tt := range []struct{ configured, want int }{{0, 8}, {1, 1}, {3, 3}} {
+	for _, tt := range []struct{ configured, want int }{{0, 6}, {1, 1}, {3, 3}} {
 		t.Run(fmt.Sprint(tt.configured), func(t *testing.T) {
 			root := t.TempDir()
 			files, err := storage.OpenFileStore(root)

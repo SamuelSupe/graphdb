@@ -61,7 +61,7 @@ func TestGCWorkerPoolBoundsConcurrencyAndStops(t *testing.T) {
 		pool          int
 		cancel, local bool
 	}{
-		{"default", 0, 4, 0, false, false}, {"one", 1, 1, 0, false, false}, {"two", 2, 2, 0, false, false}, {"four", 4, 4, 0, false, false},
+		{"default", 0, 3, 0, false, false}, {"one", 1, 1, 0, false, false}, {"two", 2, 2, 0, false, false}, {"four", 4, 4, 0, false, false},
 		{"eight", 8, 8, 0, false, false}, {"pool_limited", 4, 2, 2, false, false},
 		{"shutdown", 2, 2, 0, true, false}, {"local_two", 2, 2, 0, false, true}, {"local_shutdown", 2, 2, 0, true, true},
 	} {

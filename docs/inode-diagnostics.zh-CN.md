@@ -52,7 +52,7 @@ increase(graphdb_local_temp_files_total{outcome="cleanup_failed"}[5m])
 
 ## 历史空目录的在线续跑清理
 
-单机 writer/all 开启后台维护时，独立的 worker 扫描 `<prefix>/tenants`，不依赖租户清单、对象 GC 的进度或本进程的删除记录。`GRAPHDB_EMPTY_DIRECTORY_GC_WORKERS` 默认 `8`，支持 `1`～`32`，重启生效。按租户名称的稳定哈希分片，每个租户只由一个 worker 扫描；各 worker 有独立的遍历状态，不会因另一分片正在扫描而返回 `scanner_running`。根目录枚举由各 worker 分别完成，进入租户子树前分流，不复制整棵树的扫描工作。单个大租户仍由一个 worker 处理，提高并发主要加速不同租户之间的清理。
+单机 writer/all 开启后台维护时，独立的 worker 扫描 `<prefix>/tenants`，不依赖租户清单、对象 GC 的进度或本进程的删除记录。`GRAPHDB_EMPTY_DIRECTORY_GC_WORKERS` 默认 `6`，支持 `1`～`32`，重启生效。按租户名称的稳定哈希分片，每个租户只由一个 worker 扫描；各 worker 有独立的遍历状态，不会因另一分片正在扫描而返回 `scanner_running`。根目录枚举由各 worker 分别完成，进入租户子树前分流，不复制整棵树的扫描工作。单个大租户仍由一个 worker 处理，提高并发主要加速不同租户之间的清理。
 
 `GRAPHDB_EMPTY_DIRECTORY_GC_INTERVAL` 默认 `250ms`，表示**每个 worker**每批完成后让行的时间；调大可降低扫描负载，设置为 `0` 关闭，重启生效。`GRAPHDB_MAINTENANCE_INTERVAL=0` 同样关闭此后台工作；reader、Raft 和非本地存储不执行。它不占共享维护任务池，也不使用 `GRAPHDB_GC_WORKERS` 的并发额度；租户对象保留策略不影响空目录回收。
 

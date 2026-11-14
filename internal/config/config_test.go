@@ -288,7 +288,7 @@ func TestLoadMaintenanceMaxConcurrent(t *testing.T) {
 			if err != nil || cfg.MaintenanceMaxConcurrent != tt.want {
 				t.Fatalf("capacity=%d err=%v want=%d", cfg.MaintenanceMaxConcurrent, err, tt.want)
 			}
-			if cfg.GCWorkers != 4 {
+			if cfg.GCWorkers != 3 {
 				t.Fatalf("maintenance capacity changed GC worker default: %d", cfg.GCWorkers)
 			}
 		})
@@ -300,7 +300,7 @@ func TestLoadGCWorkers(t *testing.T) {
 		value string
 		want  int
 	}{
-		{"", 4}, {"1", 1}, {"2", 2}, {"4", 4}, {"16", 16},
+		{"", 3}, {"1", 1}, {"2", 2}, {"3", 3}, {"4", 4}, {"16", 16},
 		{"0", 0}, {"-1", 0}, {"1.5", 0}, {"invalid", 0},
 	} {
 		t.Run(tt.value, func(t *testing.T) {
@@ -325,7 +325,7 @@ func TestLoadEmptyDirectoryGCWorkers(t *testing.T) {
 		value string
 		want  int
 	}{
-		{"", 8}, {"1", 1}, {"4", 4}, {"8", 8}, {"16", 16}, {"32", 32},
+		{"", 6}, {"1", 1}, {"4", 4}, {"6", 6}, {"8", 8}, {"16", 16}, {"32", 32},
 		{"0", 0}, {"-1", 0}, {"33", 0}, {"1.5", 0}, {"invalid", 0},
 	} {
 		t.Run(tt.value, func(t *testing.T) {
@@ -338,7 +338,7 @@ func TestLoadEmptyDirectoryGCWorkers(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || cfg.EmptyDirectoryGCWorkers != tt.want || cfg.GCWorkers != 4 {
+			if err != nil || cfg.EmptyDirectoryGCWorkers != tt.want || cfg.GCWorkers != 3 {
 				t.Fatalf("empty workers=%d object workers=%d err=%v", cfg.EmptyDirectoryGCWorkers, cfg.GCWorkers, err)
 			}
 		})
@@ -392,7 +392,7 @@ func TestLoadMaintenanceBuildMaxConcurrent(t *testing.T) {
 			if err != nil || cfg.MaintenanceBuildMaxConcurrent != tt.want {
 				t.Fatalf("capacity=%d err=%v want=%d", cfg.MaintenanceBuildMaxConcurrent, err, tt.want)
 			}
-			if cfg.GCWorkers != 4 || cfg.MaintenanceMaxConcurrent != 8 {
+			if cfg.GCWorkers != 3 || cfg.MaintenanceMaxConcurrent != 8 {
 				t.Fatal("build capacity changed GC/execution capacity defaults")
 			}
 			if cfg.MaintenanceMaxBytes != 1<<30 {
