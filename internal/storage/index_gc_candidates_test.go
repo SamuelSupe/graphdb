@@ -272,11 +272,29 @@ func TestIndexCandidateGCDeleteFailureRetainsRetry(t *testing.T) {
 	current := indexCandidateHeartbeat(t, ctx, store, 2)
 	keys := indexCandidateReplacedKeys(t, store, previous, current)
 	objects.failDeleteOnce.Store(true)
-	failed, err := store.RunIndexCandidateGC(ctx, "tenant-a", GCOptions{MaxDeletes: 128})
-	if err == nil || failed.Pending == 0 {
+	now := time.Now()
+	clock := func() time.Time { return now }
+	failed, err := store.runIndexCandidateGC(ctx, "tenant-a", GCOptions{MaxDeletes: 128}, clock)
+	if err == nil || failed.Pending == 0 || failed.CandidateErrors != 1 || !failed.CandidateErrorsOnly {
 		t.Fatalf("delete failure lost candidate: report=%+v err=%v", failed, err)
 	}
-	retry, err := store.RunIndexCandidateGC(ctx, "tenant-a", GCOptions{MaxDeletes: 128})
+	// Even if the execution budget yielded, all unaffected hints can drain
+	// immediately without retrying the failed key before its own deadline.
+	for attempts := 0; attempts < 128 && failed.Ready; attempts++ {
+		failed, err = store.runIndexCandidateGC(ctx, "tenant-a", GCOptions{MaxDeletes: 128}, clock)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if failed.Pending != 1 || failed.NextRetryAt.IsZero() {
+		t.Fatalf("failed head blocked healthy candidates: %+v", failed)
+	}
+	cooling, err := store.runIndexCandidateGC(ctx, "tenant-a", GCOptions{}, clock)
+	if err != nil || cooling.Checkpoint.VisitedObjects != 0 || cooling.Pending != 1 {
+		t.Fatalf("candidate ignored error backoff: %+v %v", cooling, err)
+	}
+	now = failed.NextRetryAt
+	retry, err := store.runIndexCandidateGC(ctx, "tenant-a", GCOptions{MaxDeletes: 128}, clock)
 	if err != nil || retry.Pending != 0 {
 		t.Fatalf("delete retry failed: report=%+v err=%v", retry, err)
 	}

@@ -47,6 +47,10 @@ func (s *TenantStore) PinReadView(ctx context.Context, tenantID string) (func(),
 		delete(g.active, epoch)
 		r.mu.Unlock()
 		release()
+		// Check deferred candidates only after releasing both the runtime
+		// mutex and the view gate. The queue uses retirement barriers so a
+		// newer reader's release cannot repeatedly wake older pinned work.
+		s.indexGCCandidates.readViewsReleased(tenantID)
 	}), nil
 }
 

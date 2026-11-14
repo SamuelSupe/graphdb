@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	maintenanceIndexCandidateGCWorkers    = 3
+	maintenanceIndexCandidateGCWorkers    = 6
 	maintenanceIndexCandidateGCMaxDeletes = 128
 )
 
@@ -29,25 +29,42 @@ type indexCandidateGCSchedule struct {
 	running map[string]bool
 }
 
-func (s *indexCandidateGCSchedule) next(pending []string, now time.Time) (string, time.Duration) {
+func (s *indexCandidateGCSchedule) next(pending []storage.IndexCandidateGCTenantState, now time.Time) (string, time.Duration) {
 	if s.retry == nil {
 		s.retry = make(map[string]indexCandidateGCRetry)
 	}
-	sort.Strings(pending)
+	sort.Slice(pending, func(i, j int) bool { return pending[i].TenantID < pending[j].TenantID })
 	for tenant := range s.retry {
-		i := sort.SearchStrings(pending, tenant)
-		if i == len(pending) || pending[i] != tenant {
+		i := sort.Search(len(pending), func(i int) bool { return pending[i].TenantID >= tenant })
+		if i == len(pending) || pending[i].TenantID != tenant {
 			delete(s.retry, tenant)
 		}
 	}
 	wait := time.Minute
-	start := sort.Search(len(pending), func(i int) bool { return pending[i] > s.after })
+	start := sort.Search(len(pending), func(i int) bool { return pending[i].TenantID > s.after })
 	for i := range len(pending) {
-		tenant := pending[(start+i)%len(pending)]
+		state := pending[(start+i)%len(pending)]
+		tenant := state.TenantID
 		if s.running[tenant] {
 			continue
 		}
-		if delay := s.retry[tenant].at.Sub(now); delay > 0 {
+		nextAt := s.retry[tenant].at
+		if !state.Ready {
+			// Queue deferrals belong to individual candidates. A publication or
+			// released read view can make other work ready without erasing a
+			// tenant's admission, configuration, or root-read error backoff.
+			if state.NextRetryAt.IsZero() {
+				continue
+			}
+			if state.NextRetryAt.After(nextAt) {
+				nextAt = state.NextRetryAt
+			}
+			if delay := nextAt.Sub(now); delay > 0 {
+				wait = min(wait, delay)
+			}
+			continue
+		}
+		if delay := nextAt.Sub(now); delay > 0 {
 			wait = min(wait, delay)
 			continue
 		}
@@ -65,9 +82,12 @@ func (s *indexCandidateGCSchedule) finish(tenant string, now time.Time, report s
 	work := s.retry[tenant]
 	delay := maintenanceGCYield
 	switch {
+	case skipped == "tenant_gone":
+		delete(s.retry, tenant)
+		return
 	case errors.Is(err, storage.ErrMaintenanceBusy):
 		delay = maintenanceGCBusyRetry
-	case err != nil:
+	case err != nil && !report.CandidateErrorsOnly:
 		work.delay = min(maintenanceGCMaxErrorRetry, max(maintenanceGCErrorRetry, work.delay*2))
 		delay = work.delay
 	case skipped != "":
@@ -76,9 +96,6 @@ func (s *indexCandidateGCSchedule) finish(tenant string, now time.Time, report s
 	case report.Pending == 0:
 		delete(s.retry, tenant)
 		return
-	case report.Checkpoint.DeferredFiles > 0 && report.Checkpoint.Deleted == 0:
-		work.delay = 0
-		delay = maintenanceGCDeferredRetry
 	default:
 		work.delay = 0
 	}
@@ -96,7 +113,7 @@ type indexCandidateGCResult struct {
 
 // This fast path never discovers candidates by listing the object store. The
 // ordinary GC workers retain independent cursors and continue historical scans.
-// A single dispatcher consumes publication wakeups and fans out to three workers,
+// A single dispatcher consumes publication wakeups and fans out to six workers,
 // so a buffered wakeup cannot leave additional workers asleep during a backlog.
 // StartBackground joins the dispatcher and all workers to service shutdown.
 func (s *Runner) runIndexCandidateGC(ctx context.Context) {
@@ -123,7 +140,10 @@ func (s *Runner) runIndexCandidateGC(ctx context.Context) {
 		tenant, wait := "", time.Minute
 		var dispatch chan<- string
 		if len(schedule.running) < maintenanceIndexCandidateGCWorkers {
-			tenant, wait = schedule.next(s.Store.PendingIndexGCTenants(), time.Now())
+			now := time.Now()
+			// Always read current queue state after a completion or wakeup. A
+			// worker's report may precede a publication or read-view release.
+			tenant, wait = schedule.next(s.Store.PendingIndexGCWork(now), now)
 			if tenant != "" {
 				dispatch = jobs
 			}
@@ -204,13 +224,20 @@ func (s *Runner) runIndexCandidateGCTenant(ctx context.Context, tenant string) (
 		MaxDeletes:          maintenanceIndexCandidateGCMaxDeletes,
 		MaxDuration:         maintenanceGCRunBudget,
 	})
+	if errors.Is(err, storage.ErrTenantDeleted) {
+		// A tenant selected before purge can reach us after its lifecycle
+		// barrier. Storage has retired its hints; there is nothing to retry.
+		return report, nil, "tenant_gone"
+	}
 	if ctx.Err() == nil && (err != nil || report.Checkpoint.VisitedObjects > 0 || report.Checkpoint.Deleted > 0) {
 		fields := map[string]any{
 			"gc_trace_id": report.TraceID, "visited_objects": report.Checkpoint.VisitedObjects,
 			"deleted_objects": report.Checkpoint.Deleted, "deferred_files": report.Checkpoint.DeferredFiles,
 			"deferred_read_views": report.Checkpoint.DeferredReadViews, "deferred_root_changes": report.Checkpoint.DeferredRootChanges,
 			"pending": report.Pending, "dropped": report.Dropped, "objects_by_kind": report.Checkpoint.ObjectsByKind,
-			"deleted_files": report.FileChanges.DeletedFiles, "deleted_directories": report.FileChanges.DeletedDirectories,
+			"ready": report.Ready, "deferred": report.Deferred, "next_retry_at": report.NextRetryAt,
+			"candidate_errors": report.CandidateErrors,
+			"deleted_files":    report.FileChanges.DeletedFiles, "deleted_directories": report.FileChanges.DeletedDirectories,
 			"active_read_views": report.ReadViews.Active, "oldest_read_view_age_seconds": report.ReadViews.OldestAgeSeconds,
 			"skip_reason": report.IndexCleanupSkippedReason, "duration_ms": float64(time.Since(started)) / float64(time.Millisecond),
 		}

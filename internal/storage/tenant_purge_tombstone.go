@@ -193,6 +193,11 @@ func (s *TenantStore) putTenantPurgeState(ctx context.Context, tenantID string, 
 	next, err := s.Objects.PutConditional(ctx, s.tenantPurgeTombstoneKey(tenantID), data, condition)
 	if err == nil {
 		s.deleteCachedTenantPurgeTombstone(tenantID)
+		if phase == tenantPurgePhaseRunning || phase == tenantPurgePhaseComplete {
+			// The durable purge marker fences publication. Discard only after
+			// it succeeds; a failed purge admission must retain valid GC hints.
+			s.indexGCCandidates.discardTenant(tenantID)
+		}
 	}
 	return next, err
 }

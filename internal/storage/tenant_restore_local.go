@@ -249,6 +249,11 @@ func (files *FileStore) publishTenantDirectory(ctx context.Context, dir, targetK
 }
 
 func (s *TenantStore) invalidateLocalRestoredTenant(tenantID string) {
+	// Directory replacement may restore an older catalog version. Retire its
+	// former hints and publication high-water mark while the lifecycle gate
+	// still excludes writes; otherwise future-version hints can hot-retry
+	// against that older root. The historical sweep remains the fallback.
+	s.indexGCCandidates.discardTenant(tenantID)
 	s.invalidateTenantState(tenantID)
 	files := s.localFileStore()
 	files.changed(s.manifestKey(tenantID), "", false)

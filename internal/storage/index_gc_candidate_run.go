@@ -12,6 +12,12 @@ import (
 // enumerating any object prefix. It has no connection to the historical sweep
 // cursor, and never alters commit/snapshot retention or replicated GC output.
 func (s *TenantStore) RunIndexCandidateGC(ctx context.Context, tenant string, options GCOptions) (report IndexCandidateGCReport, err error) {
+	return s.runIndexCandidateGC(ctx, tenant, options, time.Now)
+}
+
+// The scheduling clock is separate from the real execution budget so retry
+// boundaries can be tested without sleeping or changing a process-wide clock.
+func (s *TenantStore) runIndexCandidateGC(ctx context.Context, tenant string, options GCOptions, now func() time.Time) (report IndexCandidateGCReport, err error) {
 	report.TenantID = tenant
 	if err := ValidateTenantID(tenant); err != nil {
 		return report, err
@@ -37,7 +43,10 @@ func (s *TenantStore) RunIndexCandidateGC(ctx context.Context, tenant string, op
 	ctx = context.WithValue(ctx, gcFileChangesKey{}, changes)
 	checkpoint := newGCCheckpointRunner(options)
 	defer func() {
-		report.Pending, report.Dropped = s.indexGCCandidates.stats(tenant)
+		_, report.Dropped = s.indexGCCandidates.stats(tenant)
+		state := s.indexGCCandidates.workState(tenant, now())
+		report.Pending = state.Pending
+		report.Ready, report.Deferred, report.NextRetryAt = state.Ready, state.Deferred, state.NextRetryAt
 		report.Checkpoint = checkpoint.result()
 		report.DeletedIndexObjects = report.Checkpoint.Deleted
 		// These hints do not represent a traversal position for ordinary GC.
@@ -45,10 +54,16 @@ func (s *TenantStore) RunIndexCandidateGC(ctx context.Context, tenant string, op
 		report.Checkpoint.Completed = err == nil && report.Pending == 0
 		report.Checkpoint.Paused = report.Pending > 0
 		span.SetAttributes(attribute.Int("graphdb.gc.candidates.pending", report.Pending),
-			attribute.Int64("graphdb.gc.candidates.dropped", int64(report.Dropped)))
+			attribute.Int64("graphdb.gc.candidates.dropped", int64(report.Dropped)),
+			attribute.Bool("graphdb.gc.candidates.ready", report.Ready),
+			attribute.Int("graphdb.gc.candidates.deferred", report.Deferred),
+			attribute.Int("graphdb.gc.candidates.errors", report.CandidateErrors))
+		if !report.NextRetryAt.IsZero() {
+			span.SetAttributes(attribute.Int64("graphdb.gc.candidates.next_retry_unix_ms", report.NextRetryAt.UnixMilli()))
+		}
 		s.finishGCObservation(ctx, span, tenant, options, &report.GCReport, changes, started, err)
 	}()
-	items := s.indexGCCandidates.batch(tenant, limit)
+	items := s.indexGCCandidates.batchAt(tenant, limit, now())
 	if len(items) == 0 {
 		return report, nil
 	}
@@ -64,11 +79,18 @@ func (s *TenantStore) RunIndexCandidateGC(ctx context.Context, tenant string, op
 		return report, err
 	}
 	defer unlock()
-	ctx, err = s.acquireAndBindWriterFence(ctx, tenant)
+	boundCtx, err := s.acquireAndBindWriterFence(ctx, tenant)
 	if err != nil {
+		if !options.DryRun && errors.Is(err, ErrTenantDeleted) {
+			s.indexGCCandidates.discardTenant(tenant)
+		}
 		return report, err
 	}
+	ctx = boundCtx
 	if err := s.EnsureTenantWritable(ctx, tenant); err != nil {
+		if !options.DryRun && errors.Is(err, ErrTenantDeleted) {
+			s.indexGCCandidates.discardTenant(tenant)
+		}
 		return report, err
 	}
 	checkpoint.options.view = s.gcView(tenant)
@@ -87,8 +109,12 @@ func (s *TenantStore) RunIndexCandidateGC(ctx context.Context, tenant string, op
 	type disposition struct {
 		candidate indexGCCandidate
 		remove    bool
+		reason    indexGCRetryReason
+		barrier   *GCReadViewBarrier
+		version   int64
 	}
 	finished := make([]disposition, 0, len(items))
+	var candidateErrors error
 	defer func() {
 		// Do not acknowledge a deletion whose directory durability failed.
 		// Every item remains a harmless hint if the process stops here.
@@ -96,10 +122,15 @@ func (s *TenantStore) RunIndexCandidateGC(ctx context.Context, tenant string, op
 		if syncErr == nil {
 			syncErr = files.pruneEmptyObjectParents(ctx, checkpoint.checkpoint.DeletedKeys)
 		}
-		err = errors.Join(err, syncErr)
+		report.CandidateErrorsOnly = candidateErrors != nil && err == nil && syncErr == nil && !options.DryRun
+		err = errors.Join(err, candidateErrors, syncErr)
 		if syncErr == nil && !options.DryRun {
 			for _, item := range finished {
-				s.indexGCCandidates.finish(tenant, item.candidate, item.remove)
+				if item.remove {
+					s.indexGCCandidates.finish(tenant, item.candidate, true)
+				} else {
+					s.indexGCCandidates.finishRetry(tenant, item.candidate, item.reason, item.barrier, item.version, now())
+				}
 			}
 		}
 	}()
@@ -113,11 +144,33 @@ func (s *TenantStore) RunIndexCandidateGC(ctx context.Context, tenant string, op
 		if err := checkpoint.visit(ObjectInfo{Key: candidate.key}); err != nil {
 			return report, err
 		}
+		readDeferred, rootDeferred := checkpoint.checkpoint.DeferredReadViews, checkpoint.checkpoint.DeferredRootChanges
 		remove, deleteErr := s.reclaimIndexCandidate(ctx, tenant, candidate.key, catalog, keep, checkpoint)
+		item := disposition{candidate: candidate, remove: remove, reason: indexGCRetryRecheck}
 		if deleteErr != nil {
-			return report, deleteErr
+			if ctx.Err() != nil {
+				return report, errors.Join(deleteErr, ctx.Err())
+			}
+			// One unreadable object must not block unrelated candidates behind
+			// it. Keep the hint and its own error backoff, then continue within
+			// the same bounded batch. Root/admission/durability failures still
+			// stop or back off the tenant as a whole.
+			item.remove, item.reason = false, indexGCRetryError
+			report.CandidateErrors++
+			candidateErrors = errors.Join(candidateErrors, deleteErr)
+		} else if !remove {
+			switch {
+			case checkpoint.checkpoint.DeferredRootChanges > rootDeferred:
+				item.reason = indexGCRetryRootChanged
+			case checkpoint.checkpoint.DeferredReadViews > readDeferred:
+				item.reason, item.barrier = indexGCRetryReadView, checkpoint.checkpoint.ReadViewBarrier
+			default:
+				if version, valid := s.parquetVersionFromKey(tenant, candidate.key); valid && version >= catalog.Version {
+					item.reason, item.version = indexGCRetryVersion, version
+				}
+			}
 		}
-		finished = append(finished, disposition{candidate, remove})
+		finished = append(finished, item)
 	}
 	return report, nil
 }

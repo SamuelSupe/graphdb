@@ -319,6 +319,7 @@ func (s *TenantStore) purgeTenantWithViewsLocked(ctx context.Context, tenantID s
 	if metadata, exists, _, err := s.getTenantPurgeTombstone(ctx, tenantID); err != nil {
 		return TenantPurgeReport{}, err
 	} else if phase, _ := tenantPurgeState(metadata, exists); phase == tenantPurgePhaseComplete {
+		s.indexGCCandidates.discardTenant(tenantID)
 		residual, err := s.tenantResidualObjectsExist(ctx, tenantID)
 		if err != nil {
 			return TenantPurgeReport{}, err

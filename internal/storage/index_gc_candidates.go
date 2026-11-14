@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"container/list"
 	"context"
 	"sort"
 	"strings"
@@ -27,17 +26,6 @@ type indexGCCandidateQueue struct {
 	bytes   int
 	serial  uint64
 	dropped uint64
-}
-
-type indexGCTenantQueue struct {
-	order list.List
-	keys  map[string]*list.Element
-}
-
-type indexGCCandidate struct {
-	key    string
-	serial uint64
-	bytes  int
 }
 
 func (q *indexGCCandidateQueue) initLocked() {
@@ -134,47 +122,14 @@ func (s *TenantStore) enqueueObsoleteIndexObjects(ctx context.Context, tenant st
 	for key := range candidates {
 		s.indexGCCandidates.add(tenant, key)
 	}
+	// Publication may unblock an existing version/root waiter even when no
+	// new obsolete object was produced. Notification does not scan the queue.
+	s.indexGCCandidates.published(tenant, current.Version)
 	if omitted > 0 {
 		q := &s.indexGCCandidates
 		q.mu.Lock()
 		q.dropped += omitted
 		q.mu.Unlock()
-	}
-}
-
-func (q *indexGCCandidateQueue) add(tenant, key string) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.initLocked()
-	t := q.tenants[tenant]
-	q.serial++
-	if t != nil {
-		if e := t.keys[key]; e != nil {
-			// A concurrent publication may have retired this key again. An
-			// older drain must not acknowledge the new publication's hint.
-			candidate := e.Value.(indexGCCandidate)
-			candidate.serial = q.serial
-			e.Value = candidate
-			return
-		}
-	}
-	cost := len(tenant) + len(key) + 192
-	if q.count >= maxIndexGCCandidates || q.bytes+cost > maxIndexGCCandidateBytes ||
-		(t != nil && len(t.keys) >= maxIndexGCCandidatesPerTenant) {
-		q.dropped++
-		return
-	}
-	if t == nil {
-		t = &indexGCTenantQueue{keys: make(map[string]*list.Element)}
-		q.tenants[strings.Clone(tenant)] = t
-	}
-	candidate := indexGCCandidate{key: strings.Clone(key), serial: q.serial, bytes: cost}
-	t.keys[candidate.key] = t.order.PushBack(candidate)
-	q.count++
-	q.bytes += cost
-	select {
-	case q.wake <- struct{}{}:
-	default:
 	}
 }
 
@@ -201,44 +156,6 @@ func (s *TenantStore) PendingIndexGCTenants() []string {
 	return tenants
 }
 
-func (q *indexGCCandidateQueue) batch(tenant string, limit int) []indexGCCandidate {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	t := q.tenants[tenant]
-	if t == nil {
-		return nil
-	}
-	items := make([]indexGCCandidate, 0, min(limit, len(t.keys)))
-	for e := t.order.Front(); e != nil && len(items) < limit; e = e.Next() {
-		items = append(items, e.Value.(indexGCCandidate))
-	}
-	return items
-}
-
-func (q *indexGCCandidateQueue) finish(tenant string, candidate indexGCCandidate, remove bool) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	t := q.tenants[tenant]
-	if t == nil {
-		return
-	}
-	e := t.keys[candidate.key]
-	if e == nil || e.Value.(indexGCCandidate).serial != candidate.serial {
-		return
-	}
-	if !remove {
-		t.order.MoveToBack(e)
-		return
-	}
-	t.order.Remove(e)
-	delete(t.keys, candidate.key)
-	q.count--
-	q.bytes -= candidate.bytes
-	if len(t.keys) == 0 {
-		delete(q.tenants, tenant)
-	}
-}
-
 func (q *indexGCCandidateQueue) stats(tenant string) (pending int, dropped uint64) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -253,8 +170,13 @@ func (q *indexGCCandidateQueue) stats(tenant string) (pending int, dropped uint6
 // cumulative number of hints rejected by the queue's capacity limits.
 type IndexCandidateGCReport struct {
 	GCReport
-	Pending int
-	Dropped uint64
+	Pending             int
+	Dropped             uint64
+	Ready               bool
+	Deferred            int
+	NextRetryAt         time.Time
+	CandidateErrors     int
+	CandidateErrorsOnly bool
 }
 
 const indexCandidateGCBudget = 250 * time.Millisecond

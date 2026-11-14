@@ -14,10 +14,18 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
 
+func readyIndexCandidateTenants(tenants ...string) []storage.IndexCandidateGCTenantState {
+	states := make([]storage.IndexCandidateGCTenantState, len(tenants))
+	for i, tenant := range tenants {
+		states[i] = storage.IndexCandidateGCTenantState{TenantID: tenant, Pending: 1, Ready: true}
+	}
+	return states
+}
+
 func TestIndexCandidateGCScheduleFairnessAndBackoff(t *testing.T) {
 	var schedule indexCandidateGCSchedule
 	now := time.Now()
-	pending := []string{"c", "a", "b"}
+	pending := readyIndexCandidateTenants("c", "a", "b")
 	for _, want := range []string{"a", "b", "c", "a"} {
 		got, _ := schedule.next(pending, now)
 		if got != want {
@@ -26,9 +34,13 @@ func TestIndexCandidateGCScheduleFairnessAndBackoff(t *testing.T) {
 	}
 	pinned := storage.IndexCandidateGCReport{Pending: 10, GCReport: storage.GCReport{Checkpoint: storage.GCCheckpoint{DeferredFiles: 10}}}
 	schedule.finish("a", now, pinned, nil, "")
-	if delay := schedule.retry["a"].at.Sub(now); delay != maintenanceGCDeferredRetry {
+	if delay := schedule.retry["a"].at.Sub(now); delay != maintenanceGCYield {
 		t.Fatalf("pinned retry delay = %s", delay)
 	}
+	// The queue owns per-candidate deferral. Keep tenant a represented even
+	// while none of its candidates can run, so hard retry history is retained.
+	pending[0].Ready = false
+	pending[0].NextRetryAt = now.Add(maintenanceGCDeferredRetry)
 	for _, want := range []string{"b", "c", "b"} {
 		got, _ := schedule.next(pending, now)
 		if got != want {
@@ -48,12 +60,12 @@ func TestIndexCandidateGCScheduleFairnessAndBackoff(t *testing.T) {
 	if tenant, wait := schedule.next(pending, now); tenant != "" || wait != maintenanceGCBusyRetry {
 		t.Fatalf("backoff ignored: tenant=%q wait=%s", tenant, wait)
 	}
-	schedule.next([]string{"a"}, now)
+	schedule.next(readyIndexCandidateTenants("a"), now)
 	if len(schedule.retry) != 1 {
 		t.Fatalf("finished tenants retained retry state: %+v", schedule.retry)
 	}
 	schedule.finish("a", now, storage.IndexCandidateGCReport{}, nil, "disabled")
-	if tenant, _ := schedule.next([]string{"a"}, now); tenant != "" {
+	if tenant, _ := schedule.next(readyIndexCandidateTenants("a"), now); tenant != "" {
 		t.Fatal("disabled tenant immediately redispatched")
 	}
 	schedule.finish("a", now, storage.IndexCandidateGCReport{}, nil, "")
@@ -73,7 +85,7 @@ func TestIndexCandidateGCSchedulePreservesRunningErrorBackoff(t *testing.T) {
 	// dispatcher considers the complete pending snapshot for another worker.
 	now = now.Add(5 * time.Second)
 	schedule.running["a"] = true
-	if tenant, _ := schedule.next([]string{"a", "b"}, now); tenant != "b" {
+	if tenant, _ := schedule.next(readyIndexCandidateTenants("a", "b"), now); tenant != "b" {
 		t.Fatalf("running tenant was dispatched again: %q", tenant)
 	}
 	if schedule.retry["a"].delay != 5*time.Second {
@@ -83,8 +95,101 @@ func TestIndexCandidateGCSchedulePreservesRunningErrorBackoff(t *testing.T) {
 	if schedule.running["a"] || schedule.retry["a"].delay != 10*time.Second {
 		t.Fatalf("completion lost claim or backoff: running=%t retry=%+v", schedule.running["a"], schedule.retry["a"])
 	}
-	if tenant, wait := schedule.next([]string{"a"}, now); tenant != "" || wait != 10*time.Second {
+	if tenant, wait := schedule.next(readyIndexCandidateTenants("a"), now); tenant != "" || wait != 10*time.Second {
 		t.Fatalf("second error did not delay retry: tenant=%q wait=%s", tenant, wait)
+	}
+}
+
+func TestIndexCandidateGCScheduleDeferredWakeAndReadyTail(t *testing.T) {
+	now := time.Now()
+	var schedule indexCandidateGCSchedule
+	report := storage.IndexCandidateGCReport{
+		Pending: 10, Deferred: 10, NextRetryAt: now.Add(30 * time.Second),
+		GCReport: storage.GCReport{Checkpoint: storage.GCCheckpoint{DeferredFiles: 10}},
+	}
+	schedule.finish("a", now, report, nil, "")
+	deferred := []storage.IndexCandidateGCTenantState{{TenantID: "a", Pending: 10, NextRetryAt: report.NextRetryAt}}
+	if tenant, wait := schedule.next(deferred, now); tenant != "" || wait != 30*time.Second {
+		t.Fatalf("deferred queue should sleep to its deadline: tenant=%q wait=%s", tenant, wait)
+	}
+	// Fresh ready work and an unvisited ready tail both bypass another key's
+	// deferral, while retaining the small yield between this tenant's batches.
+	for _, wakeAfter := range []time.Duration{0, maintenanceGCYield, time.Second} {
+		tenant, wait := schedule.next(readyIndexCandidateTenants("a"), now.Add(wakeAfter))
+		if wakeAfter < maintenanceGCYield {
+			if tenant != "" || wait != maintenanceGCYield-wakeAfter {
+				t.Fatalf("wake bypassed yield: tenant=%q wait=%s", tenant, wait)
+			}
+		} else if tenant != "a" || wait != 0 {
+			t.Fatalf("wake delayed ready work: tenant=%q wait=%s", tenant, wait)
+		}
+	}
+	// A completion report is only a snapshot: an event received while the
+	// worker was running must remain actionable after finish clears its claim.
+	schedule.running = map[string]bool{"a": true}
+	if tenant, _ := schedule.next(readyIndexCandidateTenants("a"), now.Add(time.Second)); tenant != "" {
+		t.Fatalf("wake dispatched an already-running tenant: %q", tenant)
+	}
+	schedule.finish("a", now, report, nil, "")
+	if tenant, _ := schedule.next(readyIndexCandidateTenants("a"), now.Add(time.Second)); tenant != "a" {
+		t.Fatalf("stale completion hid newly-ready work: %q", tenant)
+	}
+}
+
+func TestIndexCandidateGCScheduleWakePreservesHardBackoff(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		err     error
+		skipped string
+		delay   time.Duration
+	}{
+		{name: "busy", err: storage.ErrMaintenanceBusy, delay: maintenanceGCBusyRetry},
+		{name: "root_error", err: errors.New("read root failed"), delay: maintenanceGCErrorRetry},
+		{name: "disabled", skipped: "disabled", delay: maintenanceGCDeferredRetry},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			now := time.Now()
+			var schedule indexCandidateGCSchedule
+			schedule.finish("a", now, storage.IndexCandidateGCReport{}, test.err, test.skipped)
+			for i := range 10 {
+				at := now.Add(time.Duration(i) * time.Millisecond)
+				if tenant, wait := schedule.next(readyIndexCandidateTenants("a"), at); tenant != "" || wait != test.delay-at.Sub(now) {
+					t.Fatalf("publication bypassed hard backoff: tenant=%q wait=%s", tenant, wait)
+				}
+			}
+			if tenant, _ := schedule.next(readyIndexCandidateTenants("a"), now.Add(test.delay)); tenant != "a" {
+				t.Fatalf("hard deadline did not release tenant: %q", tenant)
+			}
+		})
+	}
+}
+
+func TestIndexCandidateGCScheduleCandidateErrorsUseQueueDeadline(t *testing.T) {
+	now := time.Now()
+	var schedule indexCandidateGCSchedule
+	report := storage.IndexCandidateGCReport{Pending: 5, CandidateErrors: 1, CandidateErrorsOnly: true}
+	for range 3 {
+		schedule.finish("a", now, report, errors.New("candidate delete failed"), "")
+		if retry := schedule.retry["a"]; retry.delay != 0 || !retry.at.Equal(now.Add(maintenanceGCYield)) {
+			t.Fatalf("candidate error applied tenant backoff: %+v", retry)
+		}
+		if tenant, _ := schedule.next(readyIndexCandidateTenants("a"), now.Add(maintenanceGCYield)); tenant != "a" {
+			t.Fatalf("candidate error blocked other ready keys: %q", tenant)
+		}
+	}
+	deferred := []storage.IndexCandidateGCTenantState{{TenantID: "a", Pending: 5, NextRetryAt: now.Add(5 * time.Second)}}
+	if tenant, wait := schedule.next(deferred, now); tenant != "" || wait != 5*time.Second {
+		t.Fatalf("candidate retry deadline ignored: tenant=%q wait=%s", tenant, wait)
+	}
+	// Non-ready tenants still retain retry state, including error history.
+	schedule.finish("a", now, storage.IndexCandidateGCReport{}, errors.New("root read failed"), "")
+	schedule.next(deferred, now)
+	schedule.finish("a", now, storage.IndexCandidateGCReport{}, errors.New("root read failed again"), "")
+	if schedule.retry["a"].delay != 10*time.Second {
+		t.Fatalf("non-ready snapshot erased error history: %+v", schedule.retry["a"])
+	}
+	if tenant, wait := schedule.next(deferred, now); tenant != "" || wait != 10*time.Second {
+		t.Fatalf("queue deadline bypassed longer hard backoff: tenant=%q wait=%s", tenant, wait)
 	}
 }
 
@@ -290,7 +395,7 @@ func TestIndexCandidateGCWorkerStartsDrainsAndStops(t *testing.T) {
 	done := make(chan string, 4)
 	runner := &Runner{Store: store, GCWorkers: 1, Audit: func(event, tenant string, err error, fields map[string]any) {
 		if event == "maintenance_index_candidate_gc_completed" {
-			for _, field := range []string{"visited_objects", "deleted_objects", "deferred_files", "pending", "dropped", "duration_ms"} {
+			for _, field := range []string{"visited_objects", "deleted_objects", "deferred_files", "pending", "dropped", "duration_ms", "ready", "deferred", "next_retry_at", "candidate_errors"} {
 				if _, ok := fields[field]; !ok {
 					t.Errorf("missing candidate GC audit field %s", field)
 				}
@@ -325,10 +430,61 @@ func TestIndexCandidateGCWorkerStartsDrainsAndStops(t *testing.T) {
 	}
 }
 
+func TestIndexCandidateGCReadViewReleaseWakesDispatcher(t *testing.T) {
+	store, objects := indexCandidateFixture(t, "tenant-a")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	release, err := store.PinReadView(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	runner := &Runner{Store: store}
+	report, err, skipped := runner.runIndexCandidateGCTenant(ctx, "tenant-a")
+	if err != nil || skipped != "" || report.Pending == 0 || report.Ready || report.Checkpoint.DeferredReadViews == 0 {
+		t.Fatalf("read view did not defer candidate queue: report=%+v err=%v skipped=%q", report, err, skipped)
+	}
+	completed := make(chan map[string]any, 4)
+	runner.Audit = func(event, tenant string, err error, fields map[string]any) {
+		if event == "maintenance_index_candidate_gc_completed" {
+			completed <- fields
+		}
+	}
+	if !store.StartBackground(ctx, runner.runIndexCandidateGC) {
+		t.Fatal("candidate dispatcher did not start")
+	}
+	// The dispatcher must wait for the queue's deadline/event, without
+	// repeatedly loading roots and checking the same still-pinned keys.
+	select {
+	case fields := <-completed:
+		t.Fatalf("deferred candidates were immediately rescanned: %+v", fields)
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	select {
+	case fields := <-completed:
+		if fields["pending"] != 0 || fields["deleted_objects"] == 0 {
+			t.Fatalf("released view did not drain candidates: %+v", fields)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("read-view release did not wake the dispatcher before its fallback retry deadline")
+	}
+	if objects.indexLists.Load() != 0 {
+		t.Fatal("woken candidate GC enumerated historical directories")
+	}
+	cancel()
+	shutdown, stop := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stop()
+	if err := store.ShutdownTasks(shutdown); err != nil {
+		t.Fatal("candidate dispatcher did not stop", err)
+	}
+}
+
 func TestIndexCandidateGCWorkersBoundConcurrentDeletionAndStop(t *testing.T) {
 	for _, mode := range []string{"drain", "cancel", "shutdown"} {
 		t.Run(mode, func(t *testing.T) {
-			store, objects := indexCandidateFixture(t, "tenant-a", "tenant-b", "tenant-c", "tenant-d", "tenant-e")
+			tenants := []string{"tenant-a", "tenant-b", "tenant-c", "tenant-d", "tenant-e", "tenant-f", "tenant-g", "tenant-h"}
+			store, objects := indexCandidateFixture(t, tenants...)
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			probe := newIndexCandidateConcurrencyProbe()
@@ -349,7 +505,7 @@ func TestIndexCandidateGCWorkersBoundConcurrentDeletionAndStop(t *testing.T) {
 				t.Fatal("candidate dispatcher did not start")
 			}
 			seen := make(map[string]bool)
-			for range 3 {
+			for range maintenanceIndexCandidateGCWorkers {
 				select {
 				case tenant := <-probe.entered:
 					if seen[tenant] {
@@ -357,18 +513,18 @@ func TestIndexCandidateGCWorkersBoundConcurrentDeletionAndStop(t *testing.T) {
 					}
 					seen[tenant] = true
 				case <-ctx.Done():
-					t.Fatal("three tenants did not reach deletion concurrently", ctx.Err())
+					t.Fatalf("%d tenants did not reach deletion concurrently: %v", maintenanceIndexCandidateGCWorkers, ctx.Err())
 				}
 			}
 			select {
 			case tenant := <-probe.entered:
-				t.Fatalf("more than three candidate workers reached deletion: %q", tenant)
+				t.Fatalf("more than %d candidate workers reached deletion: %q", maintenanceIndexCandidateGCWorkers, tenant)
 			case <-time.After(50 * time.Millisecond):
 			}
 			if mode == "drain" {
 				unblock()
 				seen = make(map[string]bool)
-				for len(seen) < 5 {
+				for len(seen) < len(tenants) {
 					select {
 					case tenant := <-completed:
 						seen[tenant] = true
@@ -395,7 +551,7 @@ func TestIndexCandidateGCWorkersBoundConcurrentDeletionAndStop(t *testing.T) {
 			}
 			probe.mu.Lock()
 			defer probe.mu.Unlock()
-			if probe.active != 0 || probe.maximum != 3 || probe.duplicate {
+			if probe.active != 0 || probe.maximum != maintenanceIndexCandidateGCWorkers || probe.duplicate {
 				t.Fatalf("active=%d maximum=%d duplicate=%t", probe.active, probe.maximum, probe.duplicate)
 			}
 		})
