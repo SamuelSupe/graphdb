@@ -164,10 +164,10 @@ func (s *FileStore) listGCIndexPage(ctx context.Context, scan *gcIndexListing, a
 			childKey := key + "/" + entry.Name()
 			child := filepath.Join(dir, entry.Name())
 			scan.steps++
-			// Business kinds, fields and shards may begin with a dot. Only the
-			// runtime namespace and unfinished writes are excluded from listing;
-			// emptyDirectoryRemovable independently protects hidden directories.
-			if fileStoreInternalPath(childKey) || isFileStoreTemp(child) {
+			// Business directories may start with .tmp- too. Like ListPage,
+			// apply the unfinished-write filter only to non-directory entries.
+			// Runtime paths and hidden-directory removal stay protected.
+			if fileStoreInternalPath(childKey) || (!entry.IsDir() && isFileStoreTemp(child)) {
 				advance(childKey, entry.IsDir())
 			} else if entry.IsDir() {
 				// A catalog is the published boundary, never the maximum directory

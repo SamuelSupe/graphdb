@@ -128,7 +128,7 @@ Live workers are tracked in process; task liveness does not depend on heartbeats
 `GRAPHDB_MAINTENANCE_MAX_CONCURRENT` sets the shared execution capacity for GC,
 compaction, index rebuilds and other tasks. It defaults to `8`, accepts positive
 integers, and requires a restart to change. `GRAPHDB_GC_WORKERS` independently
-controls automatic standalone GC workers (default `3`); their execution also
+controls automatic standalone GC workers (default `6`); their execution also
 shares this capacity. Imports/restores retaining data while waiting keep a
 separate limit of four. Maintenance memory budgets, build/encode concurrency
 and backup upload limits do not grow with the execution pool.

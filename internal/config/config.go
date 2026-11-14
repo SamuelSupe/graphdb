@@ -193,7 +193,7 @@ func Load() (Config, error) {
 		MaintenanceInterval:               30 * time.Second,
 		MaintenanceMaxConcurrent:          8,
 		MaintenanceBuildMaxConcurrent:     4,
-		GCWorkers:                         3,
+		GCWorkers:                         6,
 		IngestReceiptGCEnabled:            true,
 		IngestReceiptMaxAge:               storage.DefaultIngestReceiptMaxAge,
 		EmptyDirectoryGCInterval:          250 * time.Millisecond,

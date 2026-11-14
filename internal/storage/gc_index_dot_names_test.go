@@ -36,6 +36,10 @@ func TestGCIndexDotNamesReclaimsBusinessObjectsAcrossBudgetPauses(t *testing.T) 
 		{"host", ".sharded", true},
 		{".host", ".sharded", true},
 		{"host", ".tmp-business", false},
+		{".tmp-host", "visible", false},
+		{".tmp-host", "sharded", true},
+		{"host", ".tmp-heartbeat", true},
+		{".tmp-host", ".tmp-heartbeat", true},
 	} {
 		keys = append(keys, gcDotSecondaryFile(t, store, test.kind, test.field, test.sharded))
 	}
@@ -88,15 +92,25 @@ func TestGCIndexDotNamesReclaimsBusinessObjectsAcrossBudgetPauses(t *testing.T) 
 }
 
 func TestGCIndexDotNamesPreservesReferencesAndPinnedReaders(t *testing.T) {
+	for _, prefix := range []string{".", ".tmp-"} {
+		t.Run(prefix, func(t *testing.T) {
+			testGCIndexDotNamesPreservesReferencesAndPinnedReaders(t, prefix)
+		})
+	}
+}
+
+func testGCIndexDotNamesPreservesReferencesAndPinnedReaders(t *testing.T, prefix string) {
+	t.Helper()
 	files, store, _ := gcIndexScanFixture(t, 10)
 	ctx := context.Background()
-	orphan := gcDotSecondaryFile(t, store, ".host", ".retired", true)
-	live := gcDotSecondaryFile(t, store, ".host", ".referenced", true)
+	kind, retired, referenced := prefix+"host", prefix+"retired", prefix+"referenced"
+	orphan := gcDotSecondaryFile(t, store, kind, retired, true)
+	live := gcDotSecondaryFile(t, store, kind, referenced, true)
 	catalog, meta, err := store.getIndexCatalogWithMeta(ctx, "tenant-a")
 	if err != nil {
 		t.Fatal(err)
 	}
-	catalog.Indexes = append(catalog.Indexes, IndexSpec{Kind: ".host", Field: ".referenced", Format: IndexFormatParquet,
+	catalog.Indexes = append(catalog.Indexes, IndexSpec{Kind: kind, Field: referenced, Format: IndexFormatParquet,
 		Objects: []IndexObject{{Key: live}}})
 	if _, err := store.putIndexCatalogWithMeta(ctx, "tenant-a", catalog, meta); err != nil {
 		t.Fatal(err)
@@ -127,7 +141,7 @@ func TestGCIndexDotNamesPreservesReferencesAndPinnedReaders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("current catalog reference was removed: %v", err)
 	}
-	if _, err := decodeParquetSecondaryIndex(ctx, data, "tenant-a", ".host", ".referenced", 1, false); err != nil {
+	if _, err := decodeParquetSecondaryIndex(ctx, data, "tenant-a", kind, referenced, 1, false); err != nil {
 		t.Fatalf("referenced business index is no longer readable: %v", err)
 	}
 }
@@ -135,12 +149,16 @@ func TestGCIndexDotNamesPreservesReferencesAndPinnedReaders(t *testing.T) {
 func TestGCIndexDotNamesKeepsRuntimeAndTemporaryObjects(t *testing.T) {
 	files, store, _ := gcIndexScanFixture(t, 10)
 	ctx := context.Background()
-	orphan := gcDotSecondaryFile(t, store, ".host", ".retired", true)
+	orphan := gcDotSecondaryFile(t, store, ".tmp-host", ".tmp-retired", true)
 	version := store.parquetVersionPrefix("tenant-a", 1)
-	temporary := version + "/fields/host/.tmp-publishing"
-	lock := version + "/fields/host/.graphdb.lock"
-	runtime := ".graphdb-raft/runtime"
-	for _, key := range []string{temporary, lock, runtime} {
+	protected := []string{
+		version + "/fields/host/.tmp-publishing",
+		version + "/fields/host/.graphdb.lock",
+		version + "/fields/.tmp-host/.tmp-retired/shards/.tmp-publishing",
+		version + "/fields/.tmp-host/.tmp-retired/shards/.graphdb.lock",
+		".graphdb-raft/runtime",
+	}
+	for _, key := range protected {
 		filename := filepath.Join(files.root, filepath.FromSlash(key))
 		if err := os.MkdirAll(filepath.Dir(filename), 0755); err != nil {
 			t.Fatal(err)
@@ -149,15 +167,22 @@ func TestGCIndexDotNamesKeepsRuntimeAndTemporaryObjects(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	empty := historicalDirectory(t, files, version+"/fields/.protected-empty")
+	empty := historicalDirectory(t, files, version+"/fields/.tmp-protected-empty")
 	listing := &gcIndexListing{prefix: store.parquetVersionRootPrefix("tenant-a"), scope: "test/tenants", beforeVersion: 10, duration: time.Hour}
 	items, next, err := files.ListPage(context.WithValue(ctx, gcIndexListingKey{}, listing), listing.prefix, "", 512)
 	if err != nil || next != "" {
 		t.Fatalf("candidate page: %q %v", next, err)
 	}
+	seen := make(map[string]bool)
 	for _, item := range items {
-		if item.Key == temporary || item.Key == lock || item.Key == runtime {
-			t.Fatalf("GC enumerated protected object: %q", item.Key)
+		seen[item.Key] = true
+	}
+	if !seen[orphan] {
+		t.Fatalf("GC skipped business object in a temporary-prefixed directory: %q", orphan)
+	}
+	for _, key := range protected {
+		if seen[key] {
+			t.Fatalf("GC enumerated protected object: %q", key)
 		}
 	}
 	if _, err := store.RunGC(ctx, "tenant-a", GCOptions{CleanupIndexOrphans: true}); err != nil {
@@ -166,7 +191,7 @@ func TestGCIndexDotNamesKeepsRuntimeAndTemporaryObjects(t *testing.T) {
 	if _, err := files.Get(ctx, orphan); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("dot business orphan was not reclaimed: %v", err)
 	}
-	for _, key := range []string{temporary, lock, runtime} {
+	for _, key := range protected {
 		data, err := os.ReadFile(filepath.Join(files.root, filepath.FromSlash(key)))
 		if err != nil || string(data) != "protected" {
 			t.Fatalf("runtime/temp content changed: %q %q %v", key, data, err)

@@ -15,7 +15,7 @@ type Runner struct {
 		WakeTenantAfterRecovery(context.Context, string) error
 	}
 	Store *storage.TenantStore
-	// GCWorkers bounds background GC dispatch across tenants. Zero uses three
+	// GCWorkers bounds background GC dispatch across tenants. Zero uses six
 	// workers for callers constructing Runner directly. Set before Start.
 	GCWorkers int
 	// Global controls for automatic receipt cleanup; nil/zero inherit enabled/36h.
@@ -127,7 +127,7 @@ func (s *Runner) Start(ctx context.Context, interval time.Duration) {
 		s.maintenance.mu.Lock()
 		workers := s.GCWorkers
 		if workers <= 0 {
-			workers = 3
+			workers = 6
 		}
 		for range workers {
 			if !s.Store.StartBackground(ctx, s.runGCWorker) {
