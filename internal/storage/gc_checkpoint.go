@@ -18,6 +18,15 @@ type gcCheckpointRunner struct {
 	visited    int
 	bytes      int64
 	listing    *gcListingRequest
+	// Only a few repeated boundaries need parsing; object keys are transient.
+	// This fixed cache cannot grow with tenant size or candidate count.
+	positions    [4]gcCheckpointPosition
+	positionNext int
+}
+
+type gcCheckpointPosition struct {
+	cursor string
+	value  gcIndexPosition
 }
 
 type gcListing struct {
@@ -279,9 +288,26 @@ func (r *gcCheckpointRunner) pageCursor(prefix string) (string, bool) {
 
 func (r *gcCheckpointRunner) comparePositions(a, b string) int {
 	if r.options.orderedIndex {
-		return compareGCIndexPositions(a, b)
+		return r.parsedPosition(a).compare(r.parsedPosition(b))
 	}
 	return strings.Compare(a, b)
+}
+
+// Ordinary keys require no envelope decode and are never retained. Keep only
+// encoded cursor boundaries, which recur throughout page search and deletion.
+func (r *gcCheckpointRunner) parsedPosition(cursor string) gcIndexPosition {
+	if !strings.Contains(cursor, gcIndexVersionsPath+gcIndexCursorMarker) {
+		return gcIndexObjectPosition(cursor, false)
+	}
+	for _, entry := range r.positions {
+		if entry.cursor == cursor {
+			return entry.value
+		}
+	}
+	position := parseGCIndexPosition(cursor)
+	r.positions[r.positionNext] = gcCheckpointPosition{cursor: cursor, value: position}
+	r.positionNext = (r.positionNext + 1) % len(r.positions)
+	return position
 }
 
 func (r *gcCheckpointRunner) listPage(ctx context.Context, objects ObjectStore, prefix string) ([]ObjectInfo, string, bool, error) {

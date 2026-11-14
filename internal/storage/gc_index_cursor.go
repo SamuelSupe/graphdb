@@ -31,6 +31,11 @@ func encodeGCIndexCursor(prefix, key string, directoryDone bool) string {
 	if !validGCIndexCursorKey(prefix, key) {
 		return ""
 	}
+	return marshalGCIndexCursor(prefix, key, directoryDone)
+}
+
+// Called only after validating a new position or decoding an existing cursor.
+func marshalGCIndexCursor(prefix, key string, directoryDone bool) string {
 	data, _ := json.Marshal(gcIndexCursorValue{Key: key, DirectoryDone: directoryDone})
 	return prefix + gcIndexCursorMarker + base64.RawURLEncoding.EncodeToString(data)
 }
@@ -109,28 +114,62 @@ func gcIndexVersionPosition(prefix, key string) (version int64, name, child stri
 	return version, name, child, err == nil
 }
 
+// gcIndexPosition is transient comparison state, not a deletion authorization.
+// Parse external cursors once per batch and compare object/directory positions
+// without serializing them through JSON/base64 on each traversal step.
+type gcIndexPosition struct {
+	original, key, prefix, versionName string
+	version                            int64
+	directoryDone, versioned           bool
+}
+
+func parseGCIndexPosition(cursor string) gcIndexPosition {
+	key, done, ok := decodeGCIndexCursor(cursor)
+	if !ok {
+		key, done = cursor, false
+	}
+	return gcIndexObjectPosition(key, done)
+}
+
+func gcIndexObjectPosition(key string, done bool) gcIndexPosition {
+	p := gcIndexPosition{original: key, key: key, directoryDone: done, prefix: gcIndexPrefix(key)}
+	if p.prefix != "" {
+		if p.key == p.prefix {
+			p.key = strings.TrimSuffix(p.prefix, "/")
+		}
+		p.version, p.versionName, _, p.versioned = gcIndexVersionPosition(p.prefix, p.key)
+	}
+	return p
+}
+
+// Retain the same validation/canonicalization as encodeGCIndexCursor while
+// leaving the position decoded until a continuation is returned to the caller.
+func newGCIndexPosition(prefix, key string, done bool) (gcIndexPosition, bool) {
+	if original, directoryDone, ok := decodeGCIndexCursor(key); ok {
+		key, done = original, directoryDone
+	}
+	if done {
+		key = strings.TrimSuffix(key, "/")
+	}
+	if !validGCIndexCursorKey(prefix, key) {
+		return gcIndexPosition{}, false
+	}
+	return gcIndexObjectPosition(key, done), true
+}
+
 // compareGCIndexPositions accepts both real object keys and encoded GC
 // positions. Non-index phases retain their ordinary object-key ordering.
 func compareGCIndexPositions(a, b string) int {
-	aKey, aDone := a, false
-	if key, done, ok := decodeGCIndexCursor(a); ok {
-		aKey, aDone = key, done
+	return parseGCIndexPosition(a).compare(parseGCIndexPosition(b))
+}
+
+func (a gcIndexPosition) compare(b gcIndexPosition) int {
+	if a.prefix == "" || a.prefix != b.prefix {
+		return strings.Compare(a.original, b.original)
 	}
-	bKey, bDone := b, false
-	if key, done, ok := decodeGCIndexCursor(b); ok {
-		bKey, bDone = key, done
-	}
-	prefix := gcIndexPrefix(aKey)
-	if prefix == "" || prefix != gcIndexPrefix(bKey) {
-		return strings.Compare(aKey, bKey)
-	}
-	root := strings.TrimSuffix(prefix, "/")
-	if aKey == prefix {
-		aKey = root
-	}
-	if bKey == prefix {
-		bKey = root
-	}
+	aKey, bKey := a.key, b.key
+	aDone, bDone := a.directoryDone, b.directoryDone
+	root := strings.TrimSuffix(a.prefix, "/")
 	if aKey == bKey {
 		if aDone == bDone {
 			return 0
@@ -140,10 +179,10 @@ func compareGCIndexPositions(a, b string) int {
 		}
 		return -1
 	}
-	if aDone && strings.HasPrefix(bKey, aKey+"/") {
+	if aDone && gcIndexDescendant(bKey, aKey) {
 		return 1
 	}
-	if bDone && strings.HasPrefix(aKey, bKey+"/") {
+	if bDone && gcIndexDescendant(aKey, bKey) {
 		return -1
 	}
 	if aKey == root {
@@ -152,32 +191,55 @@ func compareGCIndexPositions(a, b string) int {
 	if bKey == root {
 		return 1
 	}
-	aVersion, aName, _, aVersioned := gcIndexVersionPosition(prefix, aKey)
-	bVersion, bName, _, bVersioned := gcIndexVersionPosition(prefix, bKey)
-	if aVersioned && bVersioned {
-		if aVersion < bVersion {
+	if a.versioned && b.versioned {
+		if a.version < b.version {
 			return -1
 		}
-		if aVersion > bVersion {
+		if a.version > b.version {
 			return 1
 		}
-		if aName != bName {
-			return strings.Compare(aName, bName)
+		if a.versionName != b.versionName {
+			return strings.Compare(a.versionName, b.versionName)
 		}
-	} else if aVersioned != bVersioned {
-		if aVersioned {
+	} else if a.versioned != b.versioned {
+		if a.versioned {
 			return -1
 		}
 		return 1
 	}
-	// The slash is part of directory ordering: a.parquet precedes a/part.
-	if aDone {
-		aKey += "/"
+	// The virtual slash is part of directory ordering: a.parquet precedes
+	// a/part. Avoid allocating key + "/" for every comparison.
+	return compareGCIndexNames(aKey, aDone, bKey, bDone)
+}
+
+func gcIndexDescendant(key, directory string) bool {
+	return len(key) > len(directory) && strings.HasPrefix(key, directory) && key[len(directory)] == '/'
+}
+
+func compareGCIndexNames(a string, aDirectory bool, b string, bDirectory bool) int {
+	result := strings.Compare(a, b)
+	if result == 0 {
+		if aDirectory == bDirectory {
+			return 0
+		}
+		if aDirectory {
+			return 1
+		}
+		return -1
 	}
-	if bDone {
-		bKey += "/"
+	if aDirectory && strings.HasPrefix(b, a) {
+		if next := b[len(a)]; next != '/' {
+			return int('/') - int(next)
+		}
+		if len(b) == len(a)+1 && !bDirectory {
+			return 0
+		}
+		return -1
 	}
-	return strings.Compare(aKey, bKey)
+	if bDirectory && strings.HasPrefix(a, b) {
+		return -compareGCIndexNames(b, bDirectory, a, aDirectory)
+	}
+	return result
 }
 
 func encodeGCIndexFilePosition(cursor string) string {

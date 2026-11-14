@@ -71,17 +71,17 @@ func (s *FileStore) listGCIndexPage(ctx context.Context, scan *gcIndexListing, a
 		duration = gcIndexListDuration
 	}
 	started := time.Now()
-	position := after
+	afterPosition := parseGCIndexPosition(after)
+	position := afterPosition
 	advance := func(key string, done bool) {
-		cursor := encodeGCIndexCursor(scan.prefix, key, done)
-		if compareGCIndexPositions(cursor, position) > 0 {
-			position = cursor
+		if next, valid := newGCIndexPosition(scan.prefix, key, done); valid && next.compare(position) > 0 {
+			position = next
 		}
 	}
 	yield := func() bool {
 		// Even a page with no files must make durable logical progress. A
 		// directory-entry or completed-subtree cursor survives cache eviction.
-		return compareGCIndexPositions(position, after) > 0 &&
+		return position.compare(afterPosition) > 0 &&
 			(len(items) >= limit || scan.steps >= budget || time.Since(started) >= duration)
 	}
 	var walk func(string, string) error
@@ -93,7 +93,7 @@ func (s *FileStore) listGCIndexPage(ctx context.Context, scan *gcIndexListing, a
 			advance(key, true)
 			return nil
 		}
-		if compareGCIndexPositions(encodeGCIndexCursor(scan.prefix, key, true), after) <= 0 {
+		if end, valid := newGCIndexPosition(scan.prefix, key, true); !valid || end.compare(afterPosition) <= 0 {
 			return nil
 		}
 		// A cache entry is only names, never an authorization to traverse a
@@ -133,9 +133,7 @@ func (s *FileStore) listGCIndexPage(ctx context.Context, scan *gcIndexListing, a
 			if err != nil {
 				return err
 			}
-			sort.Slice(entries, func(i, j int) bool {
-				return gcIndexEntryLess(entries[i], entries[j], dir == walkRoot)
-			})
+			sortGCIndexEntries(entries, dir == walkRoot)
 			if lease != nil {
 				lease.put(cacheKey, entries)
 			}
@@ -149,10 +147,15 @@ func (s *FileStore) listGCIndexPage(ctx context.Context, scan *gcIndexListing, a
 		start := sort.Search(len(entries), func(i int) bool {
 			entry := entries[i]
 			entryKey := key + "/" + entry.Name()
+			var position gcIndexPosition
 			if entry.IsDir() {
-				entryKey = encodeGCIndexCursor(scan.prefix, entryKey, true)
+				// Invalid paths have the same empty position as a rejected
+				// envelope; they cannot move the seek past a valid candidate.
+				position, _ = newGCIndexPosition(scan.prefix, entryKey, true)
+			} else {
+				position = parseGCIndexPosition(entryKey)
 			}
-			return compareGCIndexPositions(entryKey, after) > 0
+			return position.compare(afterPosition) > 0
 		})
 		for _, entry := range entries[start:] {
 			if err := ctx.Err(); err != nil {
@@ -161,7 +164,10 @@ func (s *FileStore) listGCIndexPage(ctx context.Context, scan *gcIndexListing, a
 			childKey := key + "/" + entry.Name()
 			child := filepath.Join(dir, entry.Name())
 			scan.steps++
-			if fileStoreInternalPath(childKey) || strings.HasPrefix(entry.Name(), ".") || isFileStoreTemp(child) {
+			// Business kinds, fields and shards may begin with a dot. Only the
+			// runtime namespace and unfinished writes are excluded from listing;
+			// emptyDirectoryRemovable independently protects hidden directories.
+			if fileStoreInternalPath(childKey) || isFileStoreTemp(child) {
 				advance(childKey, entry.IsDir())
 			} else if entry.IsDir() {
 				// A catalog is the published boundary, never the maximum directory
@@ -220,7 +226,7 @@ func (s *FileStore) listGCIndexPage(ctx context.Context, scan *gcIndexListing, a
 	}
 	err = walk(walkRoot, strings.TrimSuffix(scan.prefix, "/"))
 	if errors.Is(err, filepath.SkipAll) {
-		return items, position, nil
+		return items, marshalGCIndexCursor(scan.prefix, position.original, position.directoryDone), nil
 	}
 	if err != nil {
 		return nil, "", fmt.Errorf("list GC indexes %q: %w", scan.prefix, err)
@@ -250,31 +256,41 @@ func supportsGCIndexListing(objects ObjectStore) bool {
 	}
 }
 
-func gcIndexEntryName(entry os.DirEntry) string {
-	key := entry.Name()
-	if entry.IsDir() {
-		key += "/"
+// Only the versions root needs numeric keys. The temporary sort records are
+// discarded before caching names and share no metadata/deletion state.
+func sortGCIndexEntries(entries []os.DirEntry, versions bool) {
+	if !versions {
+		sort.Slice(entries, func(i, j int) bool {
+			return compareGCIndexNames(entries[i].Name(), entries[i].IsDir(), entries[j].Name(), entries[j].IsDir()) < 0
+		})
+		return
 	}
-	return key
-}
-
-func gcIndexEntryLess(a, b os.DirEntry, versions bool) bool {
-	if versions {
-		av, an, _, aok := gcIndexVersionPosition("", a.Name())
-		bv, bn, _, bok := gcIndexVersionPosition("", b.Name())
-		if aok != bok {
-			return aok
-		}
-		if aok {
-			if av != bv {
-				return av < bv
-			}
-			if an != bn {
-				return an < bn
-			}
-		}
+	type versionEntry struct {
+		entry     os.DirEntry
+		version   int64
+		versioned bool
 	}
-	// Do not allocate full object keys or decode checkpoint envelopes in the
-	// O(n log n) sort of a potentially large version directory.
-	return gcIndexEntryName(a) < gcIndexEntryName(b)
+	ordered := make([]versionEntry, len(entries))
+	for i, entry := range entries {
+		version, _, _, valid := gcIndexVersionPosition("", entry.Name())
+		ordered[i] = versionEntry{entry: entry, version: version, versioned: valid}
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		a, b := ordered[i], ordered[j]
+		if a.versioned != b.versioned {
+			return a.versioned
+		}
+		if a.versioned {
+			if a.version != b.version {
+				return a.version < b.version
+			}
+			if a.entry.Name() != b.entry.Name() {
+				return a.entry.Name() < b.entry.Name()
+			}
+		}
+		return compareGCIndexNames(a.entry.Name(), a.entry.IsDir(), b.entry.Name(), b.entry.IsDir()) < 0
+	})
+	for i, entry := range ordered {
+		entries[i] = entry.entry
+	}
 }

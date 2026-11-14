@@ -250,6 +250,7 @@ func (l *gcEnumerationLease) retireIndexDirectories(root, prefix, after string) 
 	if after == "" {
 		return
 	}
+	afterPosition := parseGCIndexPosition(after)
 	c := l.cache
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -263,7 +264,7 @@ func (l *gcEnumerationLease) retireIndexDirectories(root, prefix, after string) 
 		if !strings.HasPrefix(key+"/", prefix) {
 			continue
 		}
-		if compareGCIndexPositions(encodeGCIndexCursor(prefix, key, true), after) <= 0 {
+		if end, valid := newGCIndexPosition(prefix, key, true); !valid || end.compare(afterPosition) <= 0 {
 			c.removeDirectory(item)
 		}
 	}
