@@ -116,6 +116,7 @@ func (s *Runner) maybeRunGC(ctx context.Context, tenantID string, now time.Time,
 	started := time.Now()
 	keepSnapshots := intValue(config.KeepSnapshots, 1)
 	gcReport, err := s.Store.RunGC(ctx, tenantID, storage.GCOptions{
+		UseReceiptHints:     true,
 		KeepSnapshots:       keepSnapshots,
 		DeadLetterMaxAge:    time.Duration(int64Value(config.DeadLetterMaxAgeSeconds, 0)) * time.Second,
 		TaskMaxAge:          time.Duration(int64Value(config.TaskMaxAgeSeconds, 0)) * time.Second,

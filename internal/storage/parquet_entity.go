@@ -221,6 +221,12 @@ func (s *TenantStore) existingParquetEntityPagePackMeta(ctx context.Context, key
 }
 
 func marshalParquetEntityPage(ctx context.Context, page EntityPageData) ([]byte, error) {
+	return marshalParquetEntityPageWithWorkspacePool(ctx, page, &entityEncodingWorkspaces)
+}
+
+func marshalParquetEntityPageWithWorkspacePool(ctx context.Context, page EntityPageData, pool *entityEncodingWorkspacePool) ([]byte, error) {
+	work := pool.get()
+	defer pool.put(work)
 	schema := parquetEntityPageArrowSchema()
 	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
 	defer builder.Release()
@@ -228,15 +234,16 @@ func marshalParquetEntityPage(ctx context.Context, page EntityPageData) ([]byte,
 
 	// Physical shard locality lets min/max statistics skip unrelated row groups.
 	// Keep page.Entities in its canonical order for logical content hashes.
-	type rowPosition struct {
-		index int
-		shard string
-	}
-	var order []rowPosition
+	var order []entityRowPosition
 	if isIndexPackID(page.Shard) {
-		order = make([]rowPosition, len(page.Entities))
+		if cap(work.order) < len(page.Entities) {
+			work.order = make([]entityRowPosition, len(page.Entities))
+		} else {
+			work.order = work.order[:len(page.Entities)]
+		}
+		order = work.order
 		for i, entity := range page.Entities {
-			order[i] = rowPosition{index: i, shard: entityShardID(entity.ID)}
+			order[i] = entityRowPosition{index: i, shard: entityShardID(entity.ID)}
 		}
 		sort.Slice(order, func(i, j int) bool {
 			if order[i].shard != order[j].shard {
@@ -245,7 +252,8 @@ func marshalParquetEntityPage(ctx context.Context, page EntityPageData) ([]byte,
 			return page.Entities[order[i].index].ID < page.Entities[order[j].index].ID
 		})
 	}
-	var shardRowEnds []int64
+	shardRowEnds := work.shardRowEnds[:0]
+	defer func() { work.shardRowEnds = shardRowEnds }()
 	lastShard := ""
 	for i := range page.Entities {
 		if i&255 == 0 {
@@ -263,7 +271,7 @@ func marshalParquetEntityPage(ctx context.Context, page EntityPageData) ([]byte,
 			shardRowEnds = append(shardRowEnds, int64(builder.Field(0).Len()))
 		}
 		lastShard = rowShard
-		rows, err := entityPageRows(entity)
+		rows, err := work.entityRows(entity)
 		if err != nil {
 			return nil, err
 		}
@@ -323,7 +331,7 @@ func marshalParquetEntityPage(ctx context.Context, page EntityPageData) ([]byte,
 	previousEnd := int64(0)
 	for _, end := range shardRowEnds {
 		if end-previousEnd < 512 {
-			shardRowEnds = []int64{record.NumRows()}
+			shardRowEnds = append(shardRowEnds[:0], record.NumRows())
 			rowGroupSize = 512
 			break
 		}
@@ -541,49 +549,11 @@ type parquetEntityPageColumnSet struct {
 	entitySourceStaleAt    *array.String
 }
 
+// The returned rows belong to the caller; only encoder-owned workspaces are
+// returned to the shared pool.
 func entityPageRows(entity graph.Entity) ([]entityPageRow, error) {
-	rowCount := len(entity.Fields) + len(entity.FieldSources) + len(entity.Identity) + len(entity.Sources) + len(entity.MergedFrom)
-	if entity.ExistenceSource != nil {
-		rowCount++
-	}
-	rows := make([]entityPageRow, 0, max(1, rowCount))
-	fieldNames := sortedAnyMapKeys(entity.Fields)
-	for i, field := range fieldNames {
-		value, err := parquetValueFromAny(entity.Fields[field])
-		if err != nil {
-			return nil, err
-		}
-		rows = append(rows, entityPageRow{Kind: entityPageRowField, Ordinal: i, Key: field, Value: value})
-	}
-	sourceFields := sortedFieldSourceKeys(entity.FieldSources)
-	for i, field := range sourceFields {
-		rows = append(rows, entityPageRow{Kind: entityPageRowFieldSource, Ordinal: i, Key: field, FieldSource: entity.FieldSources[field]})
-	}
-	identityKeys := sortedAnyMapKeys(entity.Identity)
-	for i, key := range identityKeys {
-		value, err := parquetValueFromAny(entity.Identity[key])
-		if err != nil {
-			return nil, err
-		}
-		rows = append(rows, entityPageRow{Kind: entityPageRowIdentity, Ordinal: i, Key: key, Value: value})
-	}
-	for i, source := range entity.Sources {
-		rows = append(rows, entityPageRow{Kind: entityPageRowSource, Ordinal: i, EntitySource: source})
-	}
-	for i, mergedFrom := range entity.MergedFrom {
-		rows = append(rows, entityPageRow{
-			Kind:    entityPageRowMergedFrom,
-			Ordinal: i,
-			Value:   parquetValue{Kind: parquetValueKindString, StringValue: mergedFrom},
-		})
-	}
-	if entity.ExistenceSource != nil {
-		rows = append(rows, entityPageRow{Kind: entityPageRowExistenceSource, FieldSource: *entity.ExistenceSource})
-	}
-	if len(rows) == 0 {
-		rows = append(rows, entityPageRow{Kind: entityPageRowMetadata})
-	}
-	return rows, nil
+	var work entityEncodingWorkspace
+	return work.entityRows(entity)
 }
 
 func applyEntityPageRow(entity *graph.Entity, row entityPageRow) error {

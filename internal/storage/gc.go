@@ -11,6 +11,9 @@ import (
 )
 
 type GCOptions struct {
+	// UseReceiptHints is an automatic-GC optimization for exclusive local stores.
+	// It is never persisted in tasks or used during replicated execution.
+	UseReceiptHints     bool
 	KeepSnapshots       int
 	DeadLetterMaxAge    time.Duration
 	TaskMaxAge          time.Duration

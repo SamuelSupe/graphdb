@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -122,6 +123,7 @@ type fileRuntime struct {
 func (s *FileStore) Close() error {
 	if s.runtime == nil {
 		s.gcEnumeration.invalidate("")
+		s.ingestReceiptHints.invalidatePrefix("")
 		return nil
 	}
 	s.runtime.closeOnce.Do(func() {
@@ -133,6 +135,7 @@ func (s *FileStore) Close() error {
 		s.runtime.mu.Unlock()
 		s.runtime.active.Wait()
 		s.gcEnumeration.invalidate("")
+		s.ingestReceiptHints.invalidatePrefix("")
 		s.runtime.closeErr = errors.Join(s.closeEmptyDirectorySweep(), syscall.Flock(int(s.runtime.lock.Fd()), syscall.LOCK_UN), s.runtime.lock.Close())
 	})
 	return s.runtime.closeErr
@@ -157,6 +160,9 @@ func (s *FileStore) OnChange(listener func(string)) func() {
 }
 
 func (s *FileStore) changed(key, etag string, removed bool) {
+	if strings.Contains(key, "/ingest/") {
+		s.ingestReceiptHints.invalidate(key)
+	}
 	if s.runtime == nil {
 		return
 	}

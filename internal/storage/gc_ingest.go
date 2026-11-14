@@ -46,29 +46,21 @@ func (s *TenantStore) cleanupIngestRecordsLocked(ctx context.Context, tenantID s
 			continue
 		}
 		if options.IngestReceiptMaxAge > 0 && isIngestReceiptKey(prefix, object.Key) {
-			data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), object.Key)
+			read, err := s.readIngestReceiptForGC(ctx, tenantID, object.Key, receiptCutoff, options, checkpoint)
 			if errors.Is(err, ErrNotFound) {
 				continue
 			}
 			if err != nil {
 				return report, err
 			}
-			if !isParquetBytes(data) {
+			if read.invalid {
 				checkpoint.recordObject(object.Key, "kept_validation")
 				continue
 			}
-			record, retained, err := decodeParquetIngestRecordForGC(ctx, data, receiptCutoff)
-			if err != nil {
-				if ctx.Err() != nil {
-					return report, ctx.Err()
-				}
-				// Unknown/corrupt payloads have not been proven safe to delete.
-				checkpoint.recordObject(object.Key, "kept_validation")
+			if read.retained {
 				continue
 			}
-			if retained {
-				continue
-			}
+			record, meta := read.record, read.meta
 			if !s.expiredSuccessfulIngestReceipt(tenantID, object.Key, record, receiptCutoff) {
 				continue
 			}

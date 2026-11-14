@@ -73,11 +73,17 @@ const (
 )
 
 func marshalParquetEntityRecord(ctx context.Context, record EntityRecord) ([]byte, error) {
+	return marshalParquetEntityRecordWithWorkspacePool(ctx, record, &entityEncodingWorkspaces)
+}
+
+func marshalParquetEntityRecordWithWorkspacePool(ctx context.Context, record EntityRecord, pool *entityEncodingWorkspacePool) ([]byte, error) {
+	work := pool.get()
+	defer pool.put(work)
 	schema := parquetEntityRecordArrowSchema()
 	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
 	defer builder.Release()
 
-	rows, err := entityPageRows(record.Entity)
+	rows, err := work.entityRows(record.Entity)
 	if err != nil {
 		return nil, err
 	}

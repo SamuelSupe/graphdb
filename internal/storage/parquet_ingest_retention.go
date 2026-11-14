@@ -107,34 +107,39 @@ func keepParquetIngestReceipt(ctx context.Context, reader *pqfile.Reader, cutoff
 // column decode. Old receipts proceed straight to full validation; incomplete
 // statistics or different timestamps fall back to the first metadata row.
 func ingestReceiptFooterRetention(reader *pqfile.Reader, cutoff time.Time) (bool, bool) {
+	finished, known := ingestReceiptFooterFinishedAt(reader)
+	return known && !finished.Before(cutoff), known
+}
+
+func ingestReceiptFooterFinishedAt(reader *pqfile.Reader) (time.Time, bool) {
 	schema := reader.MetaData().Schema
 	if schema.NumColumns() <= parquetCommitColumnCreatedAt {
-		return false, false
+		return time.Time{}, false
 	}
 	column := schema.Column(parquetCommitColumnCreatedAt)
 	if column.Name() != "created_at" || column.PhysicalType() != parquet.Types.ByteArray || column.MaxRepetitionLevel() != 0 {
-		return false, false
+		return time.Time{}, false
 	}
 	finished := ""
 	for i := 0; i < reader.NumRowGroups(); i++ {
 		group := reader.MetaData().RowGroup(i)
 		chunk, err := group.ColumnChunk(parquetCommitColumnCreatedAt)
 		if err != nil || group.NumRows() < 1 || chunk.NumValues() != group.NumRows() {
-			return false, false
+			return time.Time{}, false
 		}
 		stats, err := chunk.Statistics()
 		if err != nil || stats == nil || !stats.HasMinMax() || !stats.HasNullCount() || stats.NullCount() != 0 {
-			return false, false
+			return time.Time{}, false
 		}
 		value := string(stats.EncodeMin())
 		if value == "" || value != string(stats.EncodeMax()) || (i > 0 && value != finished) {
-			return false, false
+			return time.Time{}, false
 		}
 		finished = value
 	}
 	finishedAt, err := time.Parse(time.RFC3339Nano, finished)
 	if err != nil || finishedAt.IsZero() {
-		return false, false
+		return time.Time{}, false
 	}
-	return !finishedAt.Before(cutoff), true
+	return finishedAt, true
 }
