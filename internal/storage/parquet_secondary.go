@@ -59,12 +59,12 @@ func (s *TenantStore) writeParquetSecondaryIndexesWithOptions(ctx context.Contex
 }
 
 func (s *TenantStore) putParquetSecondaryIndex(ctx context.Context, tenantID string, index SecondaryIndex, checkExisting bool) error {
-	key := s.parquetSecondaryIndexVersionKey(tenantID, index.Version, index.Kind, index.Field)
+	key := s.indexLayoutFor(ctx).parquetSecondaryIndexVersionKey(tenantID, index.Version, index.Kind, index.Field)
 	return s.putParquetSecondaryIndexObject(ctx, key, tenantID, index, checkExisting)
 }
 
 func (s *TenantStore) putParquetSecondaryIndexShard(ctx context.Context, tenantID string, shardID string, index SecondaryIndex, checkExisting bool) error {
-	key := s.parquetSecondaryIndexShardVersionKey(tenantID, index.Version, index.Kind, index.Field, shardID)
+	key := s.indexLayoutFor(ctx).parquetSecondaryIndexShardVersionKey(tenantID, index.Version, index.Kind, index.Field, shardID)
 	return s.putParquetSecondaryIndexObject(ctx, key, tenantID, index, checkExisting)
 }
 
@@ -272,84 +272,6 @@ func decodeParquetSecondaryIndexReader(ctx context.Context, source parquet.Reade
 		sort.Strings(index.Values[value])
 	}
 	return index, nil
-}
-
-func (l *PersistedIndexLookup) matchParquetFieldIndex(ctx context.Context, spec IndexSpec, values []any) ([]string, bool, error) {
-	if spec.ContentHash == "" {
-		return nil, false, nil
-	}
-	if shards, hasShards := secondaryIndexShardObjectMap(spec.Objects); hasShards {
-		seen := map[string]struct{}{}
-		for _, value := range values {
-			keys, ok := secondaryIndexLookupKeys(value)
-			if !ok {
-				return nil, false, nil
-			}
-			for _, key := range keys {
-				objects := make([]IndexObject, 0, 1)
-				for shardID, object := range shards {
-					if secondaryIndexShardMayContainValue(shardID, key) {
-						objects = append(objects, object)
-					}
-				}
-				for _, object := range uniqueIndexObjects(objects) {
-					index, ok, err := l.Store.loadParquetSecondaryIndexShardObject(ctx, l.TenantID, l.Version, spec, object)
-					if err != nil {
-						if ctx.Err() != nil {
-							return nil, false, err
-						}
-						return nil, false, nil
-					}
-					if !ok {
-						return nil, false, nil
-					}
-					for _, id := range index.Values[key] {
-						seen[id] = struct{}{}
-					}
-				}
-			}
-		}
-		ids := make([]string, 0, len(seen))
-		for id := range seen {
-			ids = append(ids, id)
-		}
-		sort.Strings(ids)
-		return ids, true, nil
-	}
-	index, ok, err := l.Store.loadParquetSecondaryIndexObject(ctx, l.TenantID, l.Version, spec)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, false, err
-		}
-		return nil, false, nil
-	}
-	if !ok {
-		return nil, false, nil
-	}
-	if !indexTenantMatches(index.TenantID, l.TenantID) {
-		return nil, false, nil
-	}
-	if !fieldIndexMatchesCatalog(index, spec, l.Version) {
-		return nil, false, nil
-	}
-	seen := map[string]struct{}{}
-	for _, value := range values {
-		keys, ok := secondaryIndexLookupKeys(value)
-		if !ok {
-			return nil, false, nil
-		}
-		for _, key := range keys {
-			for _, id := range index.Values[key] {
-				seen[id] = struct{}{}
-			}
-		}
-	}
-	ids := make([]string, 0, len(seen))
-	for id := range seen {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	return ids, true, nil
 }
 
 func (l *PersistedIndexLookup) ScanFieldIndex(ctx context.Context, kind string, field string) (map[string][]string, bool, error) {

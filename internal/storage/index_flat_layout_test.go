@@ -28,7 +28,7 @@ func TestFlatIndexObjectIdentityAndFallback(t *testing.T) {
 		if path.Dir(flat) != store.parquetVersionPrefix("tenant-a", 7) || logicalParquetObjectKey(flat) != legacy || path.Base(flat) != strings.ToLower(path.Base(flat)) {
 			t.Fatalf("identity lost: %q -> %q", relative, flat)
 		}
-		if store.parquetObjectSuffix("tenant-a", flat) != relative || inodeObjectKind(flat) != inodeObjectKind(legacy) || objectKeyKind(flat) != objectKeyKind(legacy) {
+		if suffix, ok := store.parquetObjectSuffix("tenant-a", flat); !ok || suffix != relative || inodeObjectKind(flat) != inodeObjectKind(legacy) || objectKeyKind(flat) != objectKeyKind(legacy) {
 			t.Fatalf("classification differs for %s", relative)
 		}
 		if strings.HasPrefix(relative, "fields/") {

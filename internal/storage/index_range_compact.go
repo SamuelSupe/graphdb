@@ -115,8 +115,7 @@ func (s *TenantStore) compactRangeSlice(ctx context.Context, tenant string, skip
 	worker.InstanceID = s.InstanceID
 	worker.maintenance = s.maintenance
 	worker.WriteIndexRangePages = true
-	worker.WriteIndexFlatLayout = s.WriteIndexFlatLayout
-	worker.WriteIndexIncrementalPacking = s.WriteIndexIncrementalPacking
+	worker.IndexWriteLayout = s.indexLayoutFor(ctx).IndexWriteLayout
 	worker.WriteEntityRecords = false
 	defer worker.ShutdownTasks(context.Background())
 	defer func() { bytes = io.bytes.Load() }()
@@ -239,7 +238,7 @@ func (s *TenantStore) compactRangeSlice(ctx context.Context, tenant string, skip
 	// Upload immutable pages before acquiring publication admission. Compare
 	// the captured catalog ETag AND manifest/fence before exposing new roots.
 	if len(entities) > 0 {
-		s.decorateIndexCatalog(&catalog, tenant)
+		s.indexLayoutFor(ctx).decorateIndexCatalog(&catalog, tenant)
 		err = worker.writeParquetEntityPages(ctx, tenant, entities, catalog.Version)
 	} else if reverseChanged {
 		mini := IndexCatalog{Version: reverse.Version, EdgeShards: reverse.EdgeShards}
@@ -247,7 +246,7 @@ func (s *TenantStore) compactRangeSlice(ctx context.Context, tenant string, skip
 		reverse.EdgeShards = mini.EdgeShards
 		err = worker.writeChangedReverseEdgeShards(ctx, tenant, edges, reverse.EdgeShards, reverse.Version)
 	} else {
-		s.decorateIndexCatalog(&catalog, tenant)
+		s.indexLayoutFor(ctx).decorateIndexCatalog(&catalog, tenant)
 		err = worker.writeParquetEdgeShards(ctx, tenant, edges)
 	}
 	if err != nil {

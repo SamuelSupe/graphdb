@@ -120,11 +120,17 @@ func (s *FileStore) listGCIndexPage(ctx context.Context, scan *gcIndexListing, a
 			cacheKey += gcIndexOrderCacheSuffix
 		}
 		var entries []os.DirEntry
-		var cached bool
+		var cached *gcEnumerationDirectory
 		if lease != nil {
-			entries, cached = lease.get(cacheKey)
+			var release func()
+			cached, release = lease.borrowIndexDirectory(cacheKey)
+			if release != nil {
+				defer release()
+			}
 		}
-		if !cached {
+		if cached != nil {
+			entries = cached.entries
+		} else {
 			entries, err = s.readListDirectory(ctx, dir)
 			if os.IsNotExist(err) {
 				advance(key, true)
@@ -135,7 +141,9 @@ func (s *FileStore) listGCIndexPage(ctx context.Context, scan *gcIndexListing, a
 			}
 			sortGCIndexEntries(entries, dir == walkRoot)
 			if lease != nil {
-				lease.put(cacheKey, entries)
+				if err := lease.keepIndexDirectory(ctx, cacheKey, entries); err != nil {
+					return err
+				}
 			}
 		}
 		advance(key+"/", false)
@@ -144,8 +152,7 @@ func (s *FileStore) listGCIndexPage(ctx context.Context, scan *gcIndexListing, a
 		}
 		// Seek directly to the continuation branch. Completed siblings need
 		// neither Lstat nor recursive descent, even without cached names.
-		start := sort.Search(len(entries), func(i int) bool {
-			entry := entries[i]
+		afterCursor := func(entry os.DirEntry) bool {
 			entryKey := key + "/" + entry.Name()
 			var position gcIndexPosition
 			if entry.IsDir() {
@@ -156,8 +163,8 @@ func (s *FileStore) listGCIndexPage(ctx context.Context, scan *gcIndexListing, a
 				position = parseGCIndexPosition(entryKey)
 			}
 			return position.compare(afterPosition) > 0
-		})
-		for _, entry := range entries[start:] {
+		}
+		visit := func(entry os.DirEntry) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -202,6 +209,19 @@ func (s *FileStore) listGCIndexPage(ctx context.Context, scan *gcIndexListing, a
 			}
 			if yield() {
 				return filepath.SkipAll
+			}
+			return nil
+		}
+		if cached != nil && cached.spill != nil {
+			if err := cached.spill.visit(ctx, afterCursor, visit); err != nil {
+				return err
+			}
+		} else {
+			start := sort.Search(len(entries), func(i int) bool { return afterCursor(entries[i]) })
+			for _, entry := range entries[start:] {
+				if err := visit(entry); err != nil {
+					return err
+				}
 			}
 		}
 		// No file deletion happens here. Even a directory whose candidates

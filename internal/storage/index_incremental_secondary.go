@@ -12,6 +12,7 @@ import (
 
 type incrementalSecondaryGroup struct {
 	original *IndexObject
+	writeKey string // versioned destination of an existing physical group
 	roles    []string
 	shardID  string
 	index    SecondaryIndex
@@ -22,6 +23,7 @@ func (s *TenantStore) buildIncrementalSecondaryIndexes(ctx context.Context, tena
 	// WAL groups may report the same entity from several logical commits.
 	entityIDs = uniqueStrings(entityIDs)
 	next := append([]IndexSpec(nil), previous...)
+	layout := s.indexLayoutFor(ctx)
 	writes := make([]incrementalSecondaryIndexWrite, 0)
 	for specIndex, spec := range previous {
 		if !secondaryIndexAffected(spec, before, after, entityIDs) {
@@ -72,6 +74,10 @@ func (s *TenantStore) buildIncrementalSecondaryIndexes(ctx context.Context, tena
 			if group := groups[key]; group != nil {
 				return group, nil
 			}
+			writeKey, valid := layout.rebaseParquetIndexObject(tenantID, object.Key, version)
+			if !valid {
+				return nil, fmt.Errorf("incremental index object %q is outside the versioned parquet layout", object.Key)
+			}
 			index, valid, err := s.loadParquetSecondaryIndexShardObject(ctx, tenantID, previousVersion, spec, object)
 			if err != nil {
 				return nil, err
@@ -85,8 +91,7 @@ func (s *TenantStore) buildIncrementalSecondaryIndexes(ctx context.Context, tena
 					roles = append(roles, candidate.Role)
 				}
 			}
-			copyObject := object
-			group := &incrementalSecondaryGroup{original: &copyObject, roles: roles, shardID: shardID, index: index}
+			group := &incrementalSecondaryGroup{original: &object, writeKey: writeKey, roles: roles, shardID: shardID, index: index}
 			groups[key] = group
 			return group, nil
 		}
@@ -131,7 +136,7 @@ func (s *TenantStore) buildIncrementalSecondaryIndexes(ctx context.Context, tena
 			}
 		}
 
-		for _, group := range packNewIncrementalSecondaryGroups(groups, s.WriteIndexIncrementalPacking) {
+		for _, group := range packNewIncrementalSecondaryGroups(groups, layout.WriteIndexIncrementalPacking) {
 			if !group.changed {
 				continue
 			}
@@ -149,13 +154,9 @@ func (s *TenantStore) buildIncrementalSecondaryIndexes(ctx context.Context, tena
 			group.index.logicalContentHash = ""
 			group.index.cachedObjectGroups = nil
 			contentHash := secondaryIndexContentHash(group.index)
-			objectKey := s.parquetSecondaryIndexShardVersionKey(tenantID, version, spec.Kind, spec.Field, group.shardID)
-			if group.original != nil {
-				var ok bool
-				objectKey, ok = s.rebaseParquetIndexObject(tenantID, group.original.Key, version)
-				if !ok {
-					return nil, nil, fmt.Errorf("incremental index object %q is outside the versioned parquet layout", group.original.Key)
-				}
+			objectKey := group.writeKey
+			if objectKey == "" {
+				objectKey = layout.parquetSecondaryIndexShardVersionKey(tenantID, version, spec.Kind, spec.Field, group.shardID)
 			}
 			rowCount := secondaryIndexEntryCount(group.index)
 			for _, role := range group.roles {
@@ -177,7 +178,7 @@ func (s *TenantStore) buildIncrementalSecondaryIndexes(ctx context.Context, tena
 				Version:       version,
 				UpdatedAt:     now,
 			}
-			key := s.parquetSecondaryIndexVersionKey(tenantID, version, spec.Kind, spec.Field)
+			key := layout.parquetSecondaryIndexVersionKey(tenantID, version, spec.Kind, spec.Field)
 			contentHash := secondaryIndexContentHash(empty)
 			objects = append(objects, IndexObject{
 				Role: "postings", Key: key, Format: IndexFormatParquet, Codec: parquetSecondaryIndexCodec,
@@ -294,9 +295,9 @@ func removeSecondaryIndexObjectGroup(objects []IndexObject, target IndexObject) 
 	return next
 }
 
-func (s *TenantStore) rebaseParquetIndexObject(tenantID string, key string, version int64) (string, bool) {
-	suffix := s.parquetObjectSuffix(tenantID, key)
-	if suffix == key {
+func (s parquetIndexLayout) rebaseParquetIndexObject(tenantID string, key string, version int64) (string, bool) {
+	suffix, ok := s.parquetObjectSuffix(tenantID, key)
+	if !ok {
 		return "", false
 	}
 	return s.parquetVersionObjectKey(tenantID, version, suffix), true

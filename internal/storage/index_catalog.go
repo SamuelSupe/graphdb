@@ -264,7 +264,7 @@ func (s *TenantStore) rebuildIndexesFromGraph(ctx context.Context, tenantID stri
 	}
 	catalog := artifacts.Catalog
 	catalog.TenantID = tenantID
-	s.decorateIndexCatalog(&catalog, tenantID)
+	s.indexLayoutFor(ctx).decorateIndexCatalog(&catalog, tenantID)
 	// Versioned index artifacts are immutable. Build and upload them without the
 	// tenant lock, then validate and publish the mutable catalog under the lock.
 	if err := s.ensureIndexRebuildCurrent(ctx, tenantID, manifest); err != nil {
@@ -513,7 +513,7 @@ func (s *TenantStore) putIndexCatalogVersion(ctx context.Context, tenantID strin
 	if err != nil {
 		return "", err
 	}
-	hashKey := s.indexCatalogVersionHashKey(tenantID, catalog.Version, hash)
+	hashKey := s.indexLayoutFor(ctx).indexCatalogVersionHashKey(tenantID, catalog.Version, hash)
 	if err := s.putImmutableIndexCatalogVersion(ctx, hashKey, catalog.Version, data, fast); err != nil {
 		return "", err
 	}

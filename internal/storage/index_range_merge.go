@@ -122,7 +122,7 @@ func (s *TenantStore) mergeEntityRanges(ctx context.Context, tenant string, vers
 		if r.Bytes > indexPageMergeBytes {
 			return IndexObject{}, false, nil
 		}
-		o := IndexObject{Role: p.pageRole, Key: s.parquetEntityPageVersionKey(tenant, version, boundedPageObjectID(spec.Shard, p.logicalContentHash)), RowCount: len(p.Entities), ContentHash: p.logicalContentHash, SchemaHash: parquetEntityPageSchemaHash()}
+		o := IndexObject{Role: p.pageRole, Key: s.indexLayoutFor(ctx).parquetEntityPageVersionKey(tenant, version, boundedPageObjectID(spec.Shard, p.logicalContentHash)), RowCount: len(p.Entities), ContentHash: p.logicalContentHash, SchemaHash: parquetEntityPageSchemaHash()}
 		removed[a.ContentHash], removed[b.ContentHash] = true, true
 		mergedPages = append(mergedPages, p)
 		return o, true, nil
@@ -187,7 +187,7 @@ func (s *TenantStore) mergeEdgeRanges(ctx context.Context, tenant string, versio
 		if r.Bytes > indexPageMergeBytes {
 			return IndexObject{}, false, nil
 		}
-		key := s.parquetEdgeShardVersionKey(tenant, version, spec.RelationType, boundedPageObjectID(spec.Shard, p.logicalContentHash))
+		key := s.indexLayoutFor(ctx).parquetEdgeShardVersionKey(tenant, version, spec.RelationType, boundedPageObjectID(spec.Shard, p.logicalContentHash))
 		if reverse {
 			key = s.reverseEdgeShardVersionKey(tenant, version, spec.RelationType, boundedPageObjectID(spec.Shard, p.logicalContentHash))
 		}

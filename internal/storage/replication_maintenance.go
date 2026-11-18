@@ -19,6 +19,7 @@ type ReplicatedMaintenanceSource struct {
 	store     *TenantStore
 	task      Task
 	token     string
+	layout    IndexWriteLayout
 	release   func()
 	originals map[string]os.FileInfo
 	loaded    loadedGraph
@@ -90,7 +91,7 @@ func (s *TenantStore) CaptureReplicatedMaintenance(ctx context.Context, task Tas
 		release()
 		return nil, err
 	}
-	source := &ReplicatedMaintenanceSource{root: root, store: s, task: task, token: token, release: release, originals: map[string]os.FileInfo{}}
+	source := &ReplicatedMaintenanceSource{root: root, store: s, task: task, token: token, layout: s.indexLayoutFor(ctx).IndexWriteLayout, release: release, originals: map[string]os.FileInfo{}}
 	if task.Type != TaskTypeGC {
 		if cached, ok := s.getWriteCache(task.TenantID); ok {
 			manifest, meta, err := s.getManifest(ctx, task.TenantID)
@@ -157,8 +158,7 @@ func (s *ReplicatedMaintenanceSource) Build(ctx context.Context, maxBytes int64)
 	defer files.Close()
 	stage := NewTenantStoreWithOptions(files, s.store.Prefix, TenantStoreOptions{InstanceID: s.store.InstanceID, MaxWriteCacheBytes: s.store.MaxWriteCacheBytes})
 	stage.WriteIndexRangePages = s.store.WriteIndexRangePages
-	stage.WriteIndexFlatLayout = s.store.WriteIndexFlatLayout
-	stage.WriteIndexIncrementalPacking = s.store.WriteIndexIncrementalPacking
+	stage.IndexWriteLayout = s.layout
 	stage.WriteIndexAdjacencyPages = s.store.WriteIndexAdjacencyPages
 	stage.WriteEntityRecords = s.store.WriteEntityRecords
 	stage.UseEntityRecordsForRead = s.store.UseEntityRecordsForRead
@@ -170,7 +170,7 @@ func (s *ReplicatedMaintenanceSource) Build(ctx context.Context, maxBytes int64)
 		stage.setWriteCache(s.task.TenantID, s.loaded)
 	}
 	defer stage.ShutdownTasks(context.Background())
-	fixed := ReplicatedContext(ctx, s.task.ID, s.task.StartedAt)
+	fixed := ReplicatedIndexLayoutContext(ReplicatedContext(ctx, s.task.ID, s.task.StartedAt), s.layout)
 	fixed = context.WithValue(fixed, preparedMaintenanceBuildKey{}, true)
 	task, err := stage.RunReplicatedTask(fixed, s.task.TenantID, s.task.ID, nil)
 	if err != nil {
@@ -223,16 +223,22 @@ func (s *ReplicatedMaintenanceSource) Build(ctx context.Context, maxBytes int64)
 	if _, err := archive.Write(metadata); err != nil {
 		return nil, err
 	}
+	// Even an unchanged rebuilt catalog defines which dependencies the recipient
+	// must have. Older replicas may hold another layout at this graph version.
+	requiredCatalog := ""
+	if task.Type == TaskTypeIndexRebuild && task.Status == TaskStatusSucceeded {
+		requiredCatalog = stage.indexCatalogKey(task.TenantID)
+	}
 	for _, object := range objects {
 		// Unchanged files still share the captured inode. Export only objects
-		// rewritten by the staged task, keeping publication and transfer bounded.
+		// rewritten by the staged task plus its authoritative catalog.
 		current := filepath.Join(buildRoot, filepath.FromSlash(object.Key))
 		before := s.originals[object.Key]
 		after, err := os.Stat(current)
 		if err != nil {
 			return nil, err
 		}
-		if before != nil && os.SameFile(before, after) {
+		if object.Key != requiredCatalog && before != nil && os.SameFile(before, after) {
 			continue
 		}
 		file, err := os.Open(current)
@@ -303,9 +309,10 @@ func (s *TenantStore) PublishReplicatedMaintenance(ctx context.Context, tenant, 
 	}
 	defer os.RemoveAll(staging)
 	keys := []string{}
+	staged := make(map[string]string)
 	seen := map[string]bool{}
 	for _, key := range prepared.Deleted {
-		if !strings.HasPrefix(key, s.tenantObjectPrefix(tenant)) || validateObjectKey(key) != nil || seen[key] || key == s.taskKey(tenant, id) {
+		if !strings.HasPrefix(key, s.tenantObjectPrefix(tenant)) || validateFileStoreKey(key) != nil || seen[key] || key == s.taskKey(tenant, id) {
 			return task, fmt.Errorf("invalid prepared maintenance deletion")
 		}
 		seen[key] = true
@@ -327,12 +334,13 @@ func (s *TenantStore) PublishReplicatedMaintenance(ctx context.Context, tenant, 
 			return task, err
 		}
 		key := strings.TrimPrefix(header.Name, "objects/")
-		if header.Typeflag != tar.TypeReg || header.Size < 0 || header.Size > maxBytes || key == header.Name || !strings.HasPrefix(key, s.tenantObjectPrefix(tenant)) || validateObjectKey(key) != nil || seen[key] {
+		if header.Typeflag != tar.TypeReg || header.Size < 0 || header.Size > maxBytes || key == header.Name || !strings.HasPrefix(key, s.tenantObjectPrefix(tenant)) || validateFileStoreKey(key) != nil || seen[key] {
 			return task, fmt.Errorf("invalid prepared maintenance object")
 		}
 		seen[key] = true
 		keys = append(keys, key)
-		file, err := os.Create(filepath.Join(staging, fmt.Sprint(len(keys)-1)))
+		staged[key] = filepath.Join(staging, fmt.Sprint(len(keys)-1))
+		file, err := os.Create(staged[key])
 		if err != nil {
 			return task, err
 		}
@@ -351,9 +359,14 @@ func (s *TenantStore) PublishReplicatedMaintenance(ctx context.Context, tenant, 
 	if limited.N == 0 {
 		return task, ErrReplicationSnapshotTooLarge
 	}
-	if !seen[s.taskKey(tenant, id)] {
+	if _, ok := staged[s.taskKey(tenant, id)]; !ok {
 		return task, fmt.Errorf("prepared maintenance is missing its terminal task")
 	}
+	repaired, err := s.checkPreparedIndexFiles(ctx, tenant, prepared.Task, staging, staged, prepared.Deleted, maxBytes)
+	if err != nil {
+		return task, err
+	}
+	keys = append(repaired, keys...)
 	mutationKeys := append(append([]string(nil), keys...), prepared.Deleted...)
 	// This publication replaces or deletes files under an application barrier;
 	// directory ancestry cannot change. Reuse checks only within this scope.
@@ -361,8 +374,8 @@ func (s *TenantStore) PublishReplicatedMaintenance(ctx context.Context, tenant, 
 	if err := s.localFileStore().journalObjects(ctx, mutationKeys); err != nil {
 		return task, err
 	}
-	for i, key := range keys {
-		file, err := os.Open(filepath.Join(staging, fmt.Sprint(i)))
+	for _, key := range keys {
+		file, err := os.Open(staged[key])
 		if err != nil {
 			return task, err
 		}

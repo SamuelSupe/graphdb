@@ -22,6 +22,7 @@ import (
 )
 
 type command struct {
+	IndexLayout           *storage.IndexWriteLayout   `json:"index_layout,omitempty"`
 	TupleIdentity         bool                        `json:"tuple_identity,omitempty"`
 	TenantScopeValidation bool                        `json:"tenant_scope_validation,omitempty"`
 	ExpectedGeneration    int64                       `json:"expected_generation,omitempty"`
@@ -295,6 +296,9 @@ func (a *Application) applyBatch(ctx context.Context, entries []replication.Appl
 			}
 			cmd := commands[i]
 			commandCtx := storage.ReplicatedContext(applyCtx, cmd.ID, cmd.At)
+			if cmd.IndexLayout != nil {
+				commandCtx = storage.ReplicatedIndexLayoutContext(commandCtx, *cmd.IndexLayout)
+			}
 			if !cmd.TupleIdentity {
 				commandCtx = storage.LegacyIdentityContext(commandCtx)
 			}

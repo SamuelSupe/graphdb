@@ -1,11 +1,42 @@
 package storage
 
 import (
+	"context"
 	"encoding/base32"
 	"path"
 	"strconv"
 	"strings"
 )
+
+// IndexWriteLayout is part of a replicated command. A false setting is
+// explicit too: replay must not substitute this process's startup defaults.
+type IndexWriteLayout struct {
+	WriteIndexFlatLayout         bool `json:"flat"`
+	WriteIndexIncrementalPacking bool `json:"incremental_packing"`
+}
+
+type parquetIndexLayout struct {
+	Prefix string
+	IndexWriteLayout
+	WriteEntityRecords     bool
+	EntityPagePackMaxBytes int64
+}
+
+type replicatedIndexLayoutKey struct{}
+
+// ReplicatedIndexLayoutContext pins the writer's policy for this command and
+// its workers, without changing the defaults used by concurrent operations.
+func ReplicatedIndexLayoutContext(ctx context.Context, layout IndexWriteLayout) context.Context {
+	return context.WithValue(ctx, replicatedIndexLayoutKey{}, layout)
+}
+
+func (s *TenantStore) indexLayoutFor(ctx context.Context) parquetIndexLayout {
+	layout := s.parquetIndexLayout
+	if recorded, ok := ctx.Value(replicatedIndexLayoutKey{}).(IndexWriteLayout); ok {
+		layout.IndexWriteLayout = recorded
+	}
+	return layout
+}
 
 const flatIndexObjectPrefix = "flat1_"
 
@@ -16,20 +47,21 @@ var flatIndexObjectEncoding = base32.HexEncoding.WithPadding(base32.NoPadding)
 // Lowercase base32 avoids case-folding aliases on supported local filesystems.
 // Long names retain the old path instead of exceeding filesystem NAME_MAX.
 func flatIndexObjectName(relative string) (string, bool) {
-	if len(flatIndexObjectPrefix)+flatIndexObjectEncoding.EncodedLen(len(relative))+len(".parquet") > 255 || !flattenableIndexObject(relative) {
+	if len(flatIndexObjectPrefix)+flatIndexObjectEncoding.EncodedLen(len(relative))+len(".parquet") > 255 || !validParquetObjectSuffix(relative, false) {
 		return "", false
 	}
 	name := flatIndexObjectPrefix + strings.ToLower(flatIndexObjectEncoding.EncodeToString([]byte(relative))) + ".parquet"
 	return name, true
 }
 
-func flattenableIndexObject(relative string) bool {
-	if relative == "" || strings.ContainsAny(relative, "\\\x00") || path.Clean(relative) != relative || strings.HasPrefix(relative, "/") {
+// Nested layouts also allow dot-prefixed business names that cannot be flattened.
+func validParquetObjectSuffix(relative string, allowDotNames bool) bool {
+	if relative == "" || strings.ContainsAny(relative, "\\\x00") {
 		return false
 	}
 	p := strings.Split(relative, "/")
 	for _, part := range p {
-		if part == "" || strings.HasPrefix(part, ".") {
+		if part == "" || part == "." || part == ".." || (!allowDotNames && strings.HasPrefix(part, ".")) {
 			return false
 		}
 	}
@@ -86,7 +118,7 @@ func logicalParquetObjectKey(key string) string {
 	return key
 }
 
-func (s *TenantStore) parquetVersionObjectKey(tenantID string, version int64, relative string) string {
+func (s parquetIndexLayout) parquetVersionObjectKey(tenantID string, version int64, relative string) string {
 	if s.WriteIndexFlatLayout {
 		if name, ok := flatIndexObjectName(relative); ok {
 			return path.Join(s.parquetVersionPrefix(tenantID, version), name)
@@ -97,7 +129,7 @@ func (s *TenantStore) parquetVersionObjectKey(tenantID string, version int64, re
 
 // Historical cursors can outlive a change in write policy. Mark and read both
 // catalog aliases; the fixed catalog.parquet first-publication path is retained.
-func (s *TenantStore) indexCatalogVersionHashKeys(tenantID string, version int64, hash string) []string {
+func (s parquetIndexLayout) indexCatalogVersionHashKeys(tenantID string, version int64, hash string) []string {
 	if hash == "" {
 		return []string{s.indexCatalogVersionKey(tenantID, version)}
 	}

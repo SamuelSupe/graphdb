@@ -308,7 +308,7 @@ func (s *TenantStore) listedParquetReaderSafeToDelete(ctx context.Context, tenan
 	}
 }
 
-func (s *TenantStore) parquetVersionFromKey(tenantID string, key string) (int64, bool) {
+func (s parquetIndexLayout) parquetVersionFromKey(tenantID string, key string) (int64, bool) {
 	prefix := s.parquetVersionRootPrefix(tenantID) + "v"
 	if !strings.HasPrefix(key, prefix) {
 		return 0, false

@@ -21,13 +21,15 @@ type gcEnumerationKey struct{}
 
 // Only enumeration survives a RunGC yield. Roots, eligibility, object metadata,
 // read views, IO permits and directory handles must never enter this cache.
-// The byte budget covers all retained snapshots, including checked-out sessions;
-// a ListPage can still transiently read a larger directory using the cold path.
+// Resident name lists and anonymous scratch files have separate bounds. A cold
+// ListPage may transiently read a larger directory before sorting its names.
 type gcEnumerationCache struct {
-	mu       sync.Mutex
-	sessions map[string]*gcEnumerationSession
-	lru      list.List
-	bytes    int
+	mu         sync.Mutex
+	sessions   map[string]*gcEnumerationSession
+	lru        list.List
+	bytes      int
+	spillFiles int
+	spillBytes int64
 	// Zero uses the production defaults. Tests can exercise eviction cheaply.
 	maxBytes, directoryMax, maxSessions int
 	ttl                                 time.Duration
@@ -72,6 +74,7 @@ type gcEnumerationDirectory struct {
 	session *gcEnumerationSession
 	path    string
 	entries []os.DirEntry
+	spill   *gcIndexDirectoryFile
 	bytes   int
 }
 
@@ -169,7 +172,7 @@ func (l *gcEnumerationLease) get(dir string) ([]os.DirEntry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if l.session.valid {
-		if item := l.session.directories[dir]; item != nil {
+		if item := l.session.directories[dir]; item != nil && item.Value.(*gcEnumerationDirectory).spill == nil {
 			c.lru.MoveToFront(item)
 			l.hits++
 			return item.Value.(*gcEnumerationDirectory).entries, true
@@ -180,13 +183,22 @@ func (l *gcEnumerationLease) get(dir string) ([]os.DirEntry, bool) {
 }
 
 func (l *gcEnumerationLease) put(dir string, entries []os.DirEntry) {
-	c := l.cache
-	// Count conservatively, including interface, name, LRU and map overhead.
-	// Reject oversized snapshots before copying. Cold enumeration still works.
-	bytes := 256 + len(dir)
+	bytes, _ := gcDirectoryNameSize(dir, entries)
+	l.putNames(dir, entries, bytes)
+}
+
+func gcDirectoryNameSize(dir string, entries []os.DirEntry) (resident, width int) {
+	resident, width = 256+len(dir), 1
 	for _, entry := range entries {
-		bytes += 96 + len(entry.Name())
+		size := len(entry.Name())
+		resident += 96 + size // interface, name copy, LRU and map overhead
+		width = max(width, 1+size)
 	}
+	return resident, width
+}
+
+func (l *gcEnumerationLease) putNames(dir string, entries []os.DirEntry, bytes int) {
+	c := l.cache
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	total, directory, _, _ := c.limits()
@@ -274,6 +286,9 @@ func (c *gcEnumerationCache) removeDirectory(item *list.Element) {
 	entry := item.Value.(*gcEnumerationDirectory)
 	delete(entry.session.directories, entry.path)
 	c.bytes -= entry.bytes
+	if entry.spill != nil {
+		c.releaseIndexFile(entry.spill)
+	}
 	c.lru.Remove(item)
 }
 

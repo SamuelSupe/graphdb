@@ -104,7 +104,7 @@ type TenantStore struct {
 	unsubscribe             func()
 	Backups                 *backupstore.Repository
 
-	Prefix string
+	parquetIndexLayout
 
 	objectProbeMu            sync.Mutex
 	objectProbeActive        *objectStoreProbeCall
@@ -167,20 +167,13 @@ type TenantStore struct {
 	TaskPersistenceTimeout   time.Duration
 	MaxRetries               int
 
-	MaxWriteCacheTenants   int
-	MaxMaintenanceBytes    int64
-	MaxWriteCacheBytes     int64
-	EntityPagePackMaxBytes int64
-	IndexPrefetchTimeout   time.Duration
-	// WriteIndexFlatLayout changes new object paths; all readers/GC nodes must be upgraded first.
-	WriteIndexFlatLayout bool
-	// WriteIndexIncrementalPacking combines only new secondary-index shards from
-	// one incremental update. Existing packs remain readable and keep their boundary.
-	WriteIndexIncrementalPacking bool
+	MaxWriteCacheTenants int
+	MaxMaintenanceBytes  int64
+	MaxWriteCacheBytes   int64
+	IndexPrefetchTimeout time.Duration
 	// WriteIndexRangePages requires all readers upgraded; false writes the downgrade-compatible layout.
 	WriteIndexRangePages       bool
 	WriteIndexAdjacencyPages   bool
-	WriteEntityRecords         bool
 	UseEntityRecordsForRead    bool
 	MaterializeCollectorStatus bool
 	Backpressure               *WritePressure
@@ -217,9 +210,13 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		SnapshotLoadConcurrency: 8,
 		SegmentLoadConcurrency:  8,
 		backgroundCtx:           backgroundCtx, stopBackground: stopBackground,
-		Objects:                  objects,
-		files:                    exclusiveFileStore(objects),
-		Prefix:                   cleanPrefix(prefix),
+		Objects: objects,
+		files:   exclusiveFileStore(objects),
+		parquetIndexLayout: parquetIndexLayout{
+			Prefix:                 cleanPrefix(prefix),
+			WriteEntityRecords:     true,
+			EntityPagePackMaxBytes: defaultEntityPagePackMaxBytes,
+		},
 		tenantLocks:              map[string]*tenantLock{},
 		writeCache:               map[string]loadedGraph{},
 		writerLeaseCache:         map[string]cachedWriterLease{},
@@ -260,9 +257,7 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		MaxWriteCacheBytes:         512 * 1024 * 1024,
 		MaxMaintenanceBytes:        defaultMaintenanceBytes,
 		maintenance:                &maintenanceResources{builds: make(chan struct{}, defaultMaintenanceBuildConcurrent), encodes: make(chan struct{}, indexWriteConcurrency)},
-		EntityPagePackMaxBytes:     defaultEntityPagePackMaxBytes,
 		IndexPrefetchTimeout:       defaultIndexObjectPrefetchTimeout,
-		WriteEntityRecords:         true,
 		MaterializeCollectorStatus: true,
 	}
 	if source, ok := unwrapTenantMigrationStore(objects).(interface{ OnChange(func(string)) func() }); ok {

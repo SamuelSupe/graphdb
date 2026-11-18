@@ -122,7 +122,7 @@ func (s *TenantStore) buildIncrementalEntityPages(ctx context.Context, tenantID 
 					}
 					pages = append(pages, part)
 				} else {
-					next := IndexObject{Role: part.pageRole, Key: s.parquetEntityPageVersionKey(tenantID, version, boundedPageObjectID(shard, part.logicalContentHash)), RowCount: len(part.Entities), ContentHash: part.logicalContentHash, SchemaHash: parquetEntityPageSchemaHash()}
+					next := IndexObject{Role: part.pageRole, Key: s.indexLayoutFor(ctx).parquetEntityPageVersionKey(tenantID, version, boundedPageObjectID(shard, part.logicalContentHash)), RowCount: len(part.Entities), ContentHash: part.logicalContentHash, SchemaHash: parquetEntityPageSchemaHash()}
 					if ranged && object.ContentHash == next.ContentHash && object.SchemaHash == next.SchemaHash {
 						next = object
 					} else {
@@ -161,7 +161,7 @@ func (s *TenantStore) buildIncrementalEntityPages(ctx context.Context, tenantID 
 	for _, shard := range sortedEntityPageSpecKeys(replacements) {
 		mini.EntityPages = append(mini.EntityPages, replacements[shard])
 	}
-	s.decorateIndexCatalog(&mini, tenantID)
+	s.indexLayoutFor(ctx).decorateIndexCatalog(&mini, tenantID)
 	replacements = entityPageSpecMap(mini)
 	next := make([]EntityPageSpec, 0, len(previous)+len(replacements))
 	for _, spec := range previous {

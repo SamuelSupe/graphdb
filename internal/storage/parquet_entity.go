@@ -101,6 +101,7 @@ func (s *TenantStore) writeParquetEntityPagesWithOptions(ctx context.Context, te
 }
 
 func (s *TenantStore) writeParquetEntityPageGroups(ctx context.Context, tenantID string, groups []entityPageDataPackGroup, checkExisting bool) ([]ObjectMeta, error) {
+	layout := s.indexLayoutFor(ctx)
 	metas := make([]ObjectMeta, len(groups))
 	err := s.runFileWriteJobs(ctx, len(groups), func(workCtx context.Context, index int) error {
 		group := groups[index]
@@ -109,12 +110,12 @@ func (s *TenantStore) writeParquetEntityPageGroups(ctx context.Context, tenantID
 		}
 		pack := mergeEntityPagePack(group)
 		pack.TenantID = tenantID
-		key := s.parquetEntityPageVersionKey(tenantID, pack.Version, pack.Shard)
+		key := layout.parquetEntityPageVersionKey(tenantID, pack.Version, pack.Shard)
 		if pack.pageRole != "" {
-			key = s.parquetEntityPageVersionKey(tenantID, pack.Version, group.ID)
+			key = layout.parquetEntityPageVersionKey(tenantID, pack.Version, group.ID)
 		}
 		if len(group.Pages) > 1 {
-			key = s.parquetEntityPagePackVersionKey(tenantID, pack.Version, group.ID)
+			key = layout.parquetEntityPagePackVersionKey(tenantID, pack.Version, group.ID)
 			if checkExisting {
 				if pageMeta, ok, err := s.existingParquetEntityPagePackMeta(workCtx, key, tenantID, group.Pages); err != nil || ok {
 					metas[index] = pageMeta
@@ -130,7 +131,7 @@ func (s *TenantStore) writeParquetEntityPageGroups(ctx context.Context, tenantID
 }
 
 func (s *TenantStore) putParquetEntityPage(ctx context.Context, tenantID string, page EntityPageData) (ObjectMeta, error) {
-	key := s.parquetEntityPageVersionKey(tenantID, page.Version, page.Shard)
+	key := s.indexLayoutFor(ctx).parquetEntityPageVersionKey(tenantID, page.Version, page.Shard)
 	return s.putParquetEntityPageObject(ctx, key, tenantID, page, true)
 }
 

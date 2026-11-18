@@ -71,6 +71,7 @@ func (s *TenantStore) writeParquetEdgeShardsWithOptions(ctx context.Context, ten
 }
 
 func (s *TenantStore) writeParquetEdgeShardGroups(ctx context.Context, tenantID string, groups []edgeShardDataPackGroup, checkExisting bool) error {
+	layout := s.indexLayoutFor(ctx)
 	return s.runFileWriteJobs(ctx, len(groups), func(workCtx context.Context, index int) error {
 		group := groups[index]
 		for i := range group.Shards {
@@ -78,12 +79,12 @@ func (s *TenantStore) writeParquetEdgeShardGroups(ctx context.Context, tenantID 
 		}
 		pack := mergeEdgeShardPack(group)
 		pack.TenantID = tenantID
-		key := s.parquetEdgeShardVersionKey(tenantID, pack.Version, pack.RelationType, pack.Shard)
+		key := layout.parquetEdgeShardVersionKey(tenantID, pack.Version, pack.RelationType, pack.Shard)
 		if pack.pageRole != "" {
-			key = s.parquetEdgeShardVersionKey(tenantID, pack.Version, pack.RelationType, group.ID)
+			key = layout.parquetEdgeShardVersionKey(tenantID, pack.Version, pack.RelationType, group.ID)
 		}
 		if len(group.Shards) > 1 {
-			key = s.parquetEdgeShardPackVersionKey(tenantID, pack.Version, pack.RelationType, group.ID)
+			key = layout.parquetEdgeShardPackVersionKey(tenantID, pack.Version, pack.RelationType, group.ID)
 			if checkExisting {
 				if _, ok, err := s.existingParquetEdgeShardPackMeta(workCtx, key, tenantID, group.Shards); err != nil || ok {
 					return err
