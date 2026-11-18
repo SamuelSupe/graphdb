@@ -16,6 +16,62 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
 
+func TestLocalWALAdmissionChecksDataDiskBeforeAppend(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	if err := files.ConfigureDiskSpace(DiskSpacePolicy{MinFreeBytes: 1 << 20, MinFreeInodes: 64}); err != nil {
+		t.Fatal(err)
+	}
+	var freeBytes, freeInodes atomic.Int64
+	freeBytes.Store(1 << 30)
+	freeInodes.Store(1000)
+	files.diskProbe = func(string) (DiskSpaceStatus, error) {
+		return DiskSpaceStatus{AvailableBytes: freeBytes.Load(), TotalInodes: 1000, AvailableInodes: freeInodes.Load(), InodesKnown: true}, nil
+	}
+	config := testIngestServiceConfig(t) // The WAL directory has its own healthy disk policy.
+	config.FlushInterval = time.Hour
+	config.FlushMaxRequests = 128
+	service, err := OpenIngestService(NewTenantStore(files, "graphdb"), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeIngestService(t, service)
+	defer freeBytes.Store(1 << 30)
+	defer freeInodes.Store(1000)
+
+	first := ingestEntityRequest("pending", "host:a")
+	second := ingestEntityRequest("new", "host:b")
+	pending, err := service.Accept(ctx, "tenant", first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	freeInodes.Store(32)
+	_, err = service.Accept(ctx, "tenant", second)
+	assertBackpressureReason(t, err, "disk_inodes_low")
+	retry, err := service.Accept(ctx, "tenant", first)
+	if err != nil || retry.acceptedLSN != pending.acceptedLSN || !retry.AcceptedAt.Equal(pending.AcceptedAt) {
+		t.Fatalf("pending batch lost its original acceptance: retry=%+v, err=%v", retry, err)
+	}
+	freeInodes.Store(1000)
+	freeBytes.Store(512)
+	_, err = service.Accept(ctx, "tenant", second)
+	assertBackpressureReason(t, err, "disk_space_low")
+
+	freeBytes.Store(1 << 30)
+	accepted, err := service.Accept(ctx, "tenant", second)
+	if err != nil || accepted.acceptedLSN != pending.acceptedLSN+1 {
+		t.Fatalf("after disk recovery: LSN=%d, want %d, err=%v", accepted.acceptedLSN, pending.acceptedLSN+1, err)
+	}
+	if err := service.FlushTenant(ctx, "tenant"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLocalWALRejectsUnpersistableIdentifiersBeforeAcceptance(t *testing.T) {
 	files, err := OpenFileStore(t.TempDir())
 	if err != nil {

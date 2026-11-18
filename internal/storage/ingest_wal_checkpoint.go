@@ -213,6 +213,7 @@ func scanIngestWALCheckpointPrefix(ctx context.Context, dir string, segments []i
 	if err := recovery.validate(); err != nil {
 		return checkpoint, 0, err
 	}
+	checkpoint.Pending = make([]walIngestEnvelope, 0, len(recovery.pending))
 	for _, pending := range recovery.pending {
 		checkpoint.Pending = append(checkpoint.Pending, pending.envelope)
 	}
