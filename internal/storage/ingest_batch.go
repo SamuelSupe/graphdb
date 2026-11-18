@@ -1159,8 +1159,9 @@ func (s *TenantStore) publishIngestBatch(
 		mutations:   aggregateMutations,
 		report:      aggregateReport,
 		version:     manifest.Version,
+		manifest:    manifest,
 	}
-	if s.localFileStore() != nil && s.enqueueLocalIngestIndexUpdate(ctx, tenantID, indexWork) {
+	if s.localFileStore() != nil && s.enqueueLocalIngestIndexUpdate(ctx, tenantID, indexWork, true) {
 		// The WAL and manifest are already durable. Index failures cannot undo
 		// acceptance or publication; reads retain their version-checked fallback.
 		return nil, nil

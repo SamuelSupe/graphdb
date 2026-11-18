@@ -14,10 +14,9 @@ const (
 	maxBackgroundIndexAttempts = 3
 )
 
-// Retain bounded incremental batches in publication order. Coalesce only the
-// last queued batch; a full delta starts another batch rather than a rebuild.
-// Read views keep every queued version's inputs alive through publication.
-func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantID string, work *commitIndexUpdate) bool {
+// Coalesce the last queued batch in publication order. Each worker retains a
+// read view through index publication.
+func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantID string, work *commitIndexUpdate, deferOversized bool) bool {
 	if IsReplicatedContext(ctx) {
 		return false
 	}
@@ -49,39 +48,25 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 	work.retainIndexInputs()
 	work.fence = bound.fence
 	work.background = true
+	bytes := pendingIndexBytes(work.before, work.after)
+	oversized := deferOversized && bytes > s.backgroundIndexByteLimit()
 	s.indexUpdateMu.Lock()
-	if s.localIndexMaintenance[tenantID] > 0 {
-		// Foreground durability does not wait for an online rebuild. Coalesce
-		// one deferred catch-up without retaining graphs or reserving memory
-		// that the predecessor still needs in order to finish.
-		if pending := s.pendingIngestIndexes[tenantID]; pending != nil && pending.onlineRebuild && pending.after == nil && pending.fence == work.fence && s.indexUpdateTails[tenantID] == pending.done {
-			s.mergeDeferredIndexUpdate(pending, work)
-			s.indexUpdateMu.Unlock()
-			release()
-			return true
+	maintenance := s.localIndexMaintenance[tenantID] > 0
+	deferred := maintenance || oversized
+	if pending := s.pendingIngestIndexes[tenantID]; pending != nil && pending.fence == work.fence && s.indexUpdateTails[tenantID] == pending.done {
+		if pending.deferred && (deferred || pending.maintenanceDone != nil) {
+			started := time.Now()
+			if !s.mergeDeferredIndexUpdate(pending, work) {
+				s.indexUpdateMu.Unlock()
+				release()
+				return true
+			}
+			// Seal the prefix even if the next job needs a foreground slot.
+			delete(s.pendingIngestIndexes, tenantID)
+			deferred = true
+			defer s.recordMaintenance("index_deferred_overflow", started)
 		}
-		if s.activeIngestIndexUpdates >= maxBackgroundIndexUpdates {
-			s.indexUpdateMu.Unlock()
-			release()
-			return false
-		}
-		input := *work
-		*work = commitIndexUpdate{baseVersion: input.baseVersion, version: input.baseVersion, onlineRebuild: true, background: true, fence: input.fence}
-		s.mergeDeferredIndexUpdate(work, &input)
-		s.localIndexMaintenance[tenantID]++
-		if maintenance := s.localMaintenanceWait[tenantID]; maintenance != nil {
-			work.maintenanceDone = maintenance.done
-		}
-	} else {
-		// Do not reserve memory behind a synchronous predecessor: that predecessor
-		// may need the same memory before it can complete and release this work.
-		if s.indexUnreservedTails[tenantID] != nil {
-			s.indexUpdateMu.Unlock()
-			release()
-			return false
-		}
-		if pending := s.pendingIngestIndexes[tenantID]; pending != nil &&
-			s.indexUpdateTails[tenantID] == pending.done && pending.version == work.baseVersion && pending.fence == work.fence &&
+		if !deferred && s.indexUnreservedTails[tenantID] == nil && pending.reservation != nil && pending.version == work.baseVersion &&
 			len(pending.report.AffectedEntityIDs)+len(work.report.AffectedEntityIDs)+
 				len(pending.report.AffectedEdgeIDs)+len(work.report.AffectedEdgeIDs) <= maxPendingIndexChanges &&
 			pending.reservation.resize(pendingIndexBytes(pending.before, work.after)) {
@@ -90,25 +75,48 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 			release()
 			return true
 		}
-		// Do not wait for capacity while holding the tenant lock: a queued rebuild
-		// can need that lock. The caller falls back to finishing after unlocking.
-		if s.activeIngestIndexUpdates >= maxBackgroundIndexUpdates {
-			s.indexUpdateMu.Unlock()
-			release()
-			return false
-		}
-		work.reservation = s.reserveIndexMemory(pendingIndexBytes(work.before, work.after))
+	}
+	// An unreserved predecessor may need the full budget before it can finish.
+	if (!deferred && s.indexUnreservedTails[tenantID] != nil) || s.activeIngestIndexUpdates >= maxBackgroundIndexUpdates {
+		s.indexUpdateMu.Unlock()
+		release()
+		return false
+	}
+	if !deferred {
+		// Capacity can become available after the caller releases the tenant lock.
+		work.reservation = s.reserveIndexMemory(bytes)
 		if work.reservation == nil {
 			s.indexUpdateMu.Unlock()
 			release()
 			return false
 		}
 	}
+	if deferred {
+		// Retain only the delta until the predecessor and build budget are ready.
+		next := commitIndexUpdate{baseVersion: work.baseVersion, version: work.baseVersion, deferred: true, background: true, fence: work.fence}
+		overflow := s.mergeDeferredIndexUpdate(&next, work)
+		if overflow && !maintenance {
+			// The original update can still apply a single large batch incrementally.
+			s.indexUpdateMu.Unlock()
+			release()
+			return false
+		}
+		if overflow {
+			// Preserve online maintenance progress when even one publication
+			// cannot fit the delta budget.
+			next.baseVersion = -1
+			s.mergeDeferredIndexUpdate(&next, work)
+		}
+		*work = next
+		if completion := s.localMaintenanceWait[tenantID]; completion != nil {
+			work.maintenanceDone = completion.done
+		}
+	}
 	s.activeIngestIndexUpdates++
 	work.done = make(chan struct{})
 	work.waitFor = s.indexUpdateTails[tenantID]
 	s.indexUpdateTails[tenantID] = work.done
-	if work.onlineRebuild {
+	if work.deferred {
 		s.indexUnreservedTails[tenantID] = work.done
 	}
 	if s.pendingIngestIndexes == nil {

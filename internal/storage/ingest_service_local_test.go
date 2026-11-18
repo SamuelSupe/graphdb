@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -1119,6 +1120,234 @@ func TestWALBacklogLargerThanCommitTailMakesProgress(t *testing.T) {
 	manifest, err := store.CurrentManifest(ctx, "tenant-a")
 	if err != nil || manifest.Version == 0 || manifest.Version > 4 {
 		t.Fatalf("oversized backlog made no bounded progress: version=%d error=%v", manifest.Version, err)
+	}
+}
+
+func TestLocalWALCommitsWhileOversizedIndexesCatchUp(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	blocked := &versionedCatalogPause{
+		ObjectStore: files, version: 2, paused: make(chan struct{}), resume: make(chan struct{}),
+	}
+	counted := newIngestBatchCountingStore(blocked)
+	store := NewTenantStore(blocked, "test")
+	store.Objects = counted
+	store.MaxMaintenanceBytes = 256 << 10
+	defer store.ShutdownTasks(context.Background())
+	seed := indexMutations()
+	seed.UpsertEntities[0].Fields["padding"] = strings.Repeat("x", 256<<10)
+	if _, err := store.Commit(ctx, "tenant-a", seed, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RebuildIndexes(ctx, "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+	initialCatalogPuts := counted.count(store.indexCatalogKey("tenant-a"))
+
+	config := testIngestServiceConfig(t)
+	config.FlushMaxRequests = 1
+	service, err := OpenIngestService(store, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeIngestService(t, service)
+	resume := sync.OnceFunc(func() { close(blocked.resume) })
+	defer resume()
+
+	predecessor := make(chan error, 1)
+	go func() {
+		_, err := store.Commit(ctx, "tenant-a", graph.Mutations{
+			UpsertEntities: []graph.Entity{{ID: "host:direct", Kind: "host"}},
+		}, CommitOptions{})
+		predecessor <- err
+	}()
+	select {
+	case <-blocked.paused:
+	case err := <-predecessor:
+		t.Fatalf("synchronous predecessor finished before pausing: %v", err)
+	case <-ctx.Done():
+		t.Fatal("synchronous predecessor did not reach index publication")
+	}
+	for version := int64(3); version <= 4; version++ {
+		request := ingestEntityRequest(fmt.Sprint("batch-", version), "host:updated")
+		request.Items[0].Entity.Fields["hostname"] = fmt.Sprint("name-", version)
+		accepted, err := service.Accept(ctx, "tenant-a", request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := service.Wait(ctx, accepted)
+		if err != nil || result.Version != version || result.Applied != 1 {
+			t.Fatalf("WAL did not commit while the catalog was paused: %+v, %v", result, err)
+		}
+		if version == 3 {
+			// Occupy the remaining slots without allowing these tenants to
+			// compete for build memory. The next batch must join version 3.
+			for i := 1; i < maxBackgroundIndexUpdates; i++ {
+				tenant := fmt.Sprint("held-", i)
+				end := store.beginLocalIndexMaintenance(ctx, tenant)
+				defer end()
+				if _, err := store.Ingest(ctx, tenant, ingestEntityRequest("held", "host:held")); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	g, manifest, err := store.Load(ctx, "tenant-a")
+	if err != nil || manifest.Version != 4 {
+		t.Fatalf("published graph version=%d, err=%v", manifest.Version, err)
+	}
+	if entity, ok := g.Entities.Get("host:updated"); !ok || entity.Fields["hostname"] != "name-4" {
+		t.Fatalf("latest committed value is missing: %+v", entity)
+	}
+	health, err := store.IndexHealth(ctx, "tenant-a")
+	if err != nil || health.CatalogVersion != 1 || !health.Updating {
+		t.Fatalf("paused catalog health: %+v, %v", health, err)
+	}
+	resume()
+	select {
+	case err := <-predecessor:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("synchronous predecessor did not complete")
+	}
+	for {
+		catalog, err := store.GetIndexCatalog(ctx, "tenant-a")
+		if err == nil && catalog.Version == 4 {
+			lookup := &PersistedIndexLookup{Store: store, TenantID: "tenant-a", Version: 4, Catalog: catalog}
+			entity, ok, err := lookup.GetEntity(ctx, "host:updated", nil)
+			if err != nil || !ok || entity.Fields["hostname"] != "name-4" {
+				t.Fatalf("latest indexed value is missing: %+v, %v", entity, err)
+			}
+			if got := counted.count(store.indexCatalogKey("tenant-a")) - initialCatalogPuts; got != 2 {
+				t.Fatalf("catalog publications=%d, want one active update and one merged update", got)
+			}
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("catalog did not catch up: version=%d, err=%v", catalog.Version, err)
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+func TestLocalWALSplitsDeferredIndexDeltaInVersionOrder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	blocked := &versionedCatalogPause{
+		ObjectStore: files, version: 3, paused: make(chan struct{}), resume: make(chan struct{}),
+	}
+	store := NewTenantStore(blocked, "test")
+	store.MaxMaintenanceBytes = 256 << 10
+	defer store.ShutdownTasks(context.Background())
+	rebuild := &indexRetryPause{phase: "index_deferred_rebuild", paused: make(chan struct{}), resume: make(chan struct{})}
+	close(rebuild.resume)
+	store.backpressureObserver = rebuild
+	seed := indexMutations()
+	seed.UpsertEntities[0].Fields["padding"] = strings.Repeat("x", 256<<10)
+	if _, err := store.Commit(ctx, "tenant-a", seed, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RebuildIndexes(ctx, "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+	config := testIngestServiceConfig(t)
+	config.FlushMaxRequests = 1
+	service, err := OpenIngestService(store, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeIngestService(t, service)
+	resume := sync.OnceFunc(func() { close(blocked.resume) })
+	defer resume()
+	_, release, err := store.admitMaintenance(ctx, store.MaxMaintenanceBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release = sync.OnceFunc(release)
+	defer release()
+	commit := func(version int) {
+		t.Helper()
+		request := ingestEntityRequest(fmt.Sprint("overflow-", version), fmt.Sprint("host:overflow-", version))
+		request.Items[0].Entity.Fields["hostname"] = fmt.Sprint("name-", version)
+		if version == 4 {
+			// One of these changes fits in the prefix, but both must go
+			// into the next segment to keep a whole version atomic.
+			request.Items = append(request.Items, ingestEntityRequest("extra", "host:extra").Items[0])
+		}
+		if version == 5 {
+			request.Items[0].ExternalID = "host:overflow-2"
+			request.Items[0].Entity.ID = "host:overflow-2"
+		}
+		accepted, err := service.Accept(ctx, "tenant-a", request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result, err := service.Wait(ctx, accepted); err != nil || result.Version != int64(version) || result.Applied != len(request.Items) {
+			t.Fatalf("batch did not commit while catch-up was paused: %+v, %v", result, err)
+		}
+	}
+	for version := 2; version <= 5; version++ {
+		commit(version)
+	}
+	release()
+	select {
+	case <-blocked.paused:
+	case <-ctx.Done():
+		t.Fatal("the sealed prefix did not publish at its own version")
+	}
+	const lastVersion = 10
+	for version := 6; version <= lastVersion; version++ {
+		commit(version)
+	}
+	manifest, _, err := store.getManifest(ctx, "tenant-a")
+	if err != nil || manifest.Version != lastVersion {
+		t.Fatalf("WAL failed to advance past the blocked prefix: version=%d, err=%v", manifest.Version, err)
+	}
+	resume()
+	for {
+		health, err := store.IndexHealth(ctx, "tenant-a")
+		if err == nil && health.CatalogVersion == lastVersion && !health.Updating {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("backlog indexes did not catch up: health=%+v, err=%v", health, err)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if got := rebuild.calls.Load(); got != 0 {
+		t.Fatalf("deferred rebuilds=%d, want 0", got)
+	}
+	catalog, err := store.GetIndexCatalog(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookup := &PersistedIndexLookup{Store: store, TenantID: "tenant-a", Version: catalog.Version, Catalog: catalog}
+	for _, id := range []string{"host:extra", "host:overflow-4", "host:overflow-10"} {
+		if _, ok, err := lookup.GetEntity(ctx, id, nil); err != nil || !ok {
+			t.Fatalf("missing entity %s after catch-up: %v", id, err)
+		}
+	}
+	for _, name := range []string{"name-2", "name-5"} {
+		ids, available, err := lookup.MatchFieldIndex(ctx, "host", "hostname", []any{name})
+		if err != nil || !available ||
+			(name == "name-2" && len(ids) != 0) ||
+			(name == "name-5" && (len(ids) != 1 || ids[0] != "host:overflow-2")) {
+			t.Fatalf("incorrect posting after updating a prior segment: name=%s, ids=%v, available=%v, err=%v", name, ids, available, err)
+		}
 	}
 }
 

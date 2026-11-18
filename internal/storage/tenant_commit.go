@@ -24,10 +24,12 @@ type commitIndexUpdate struct {
 	background         bool
 	rebuild            bool
 	onlineRebuild      bool
+	deferred           bool
 	deferredEntities   map[string]graph.Entity
 	deferredEdges      map[string]graph.Edge
 	deferredBytes      int64
 	deferredGraphBytes int64
+	manifest           Manifest
 	fence              writerFenceRef
 	waitFor            <-chan struct{}
 	done               chan struct{}
@@ -56,7 +58,7 @@ func (s *TenantStore) enqueueCommitIndexUpdate(ctx context.Context, tenantID str
 		work.fence = bound.fence
 	}
 	s.indexUpdateMu.Lock()
-	if pending := s.pendingIngestIndexes[tenantID]; local && !work.rebuild && pending != nil && !pending.onlineRebuild && pending.reservation == nil &&
+	if pending := s.pendingIngestIndexes[tenantID]; local && !work.rebuild && pending != nil && !pending.deferred && !pending.onlineRebuild && pending.reservation == nil &&
 		s.indexUpdateTails[tenantID] == pending.done && pending.version == work.baseVersion && pending.fence == work.fence &&
 		len(pending.report.AffectedEntityIDs)+len(work.report.AffectedEntityIDs)+
 			len(pending.report.AffectedEdgeIDs)+len(work.report.AffectedEdgeIDs) <= maxPendingIndexChanges {
@@ -142,9 +144,8 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 		s.recordMaintenance("index_wait_previous", started)
 	}
 	s.indexUpdateMu.Lock()
-	deferred := work.onlineRebuild && work.after == nil
-	coalesceAdmission := !deferred && work.reservation == nil && s.pendingIngestIndexes[tenantID] == work && ctx.Value(maintenanceBudgetKey{}) != s
-	if !deferred && !coalesceAdmission && s.pendingIngestIndexes[tenantID] == work {
+	coalesceAdmission := !work.deferred && work.reservation == nil && s.pendingIngestIndexes[tenantID] == work && ctx.Value(maintenanceBudgetKey{}) != s
+	if !work.deferred && !coalesceAdmission && s.pendingIngestIndexes[tenantID] == work {
 		delete(s.pendingIngestIndexes, tenantID)
 	}
 	s.indexUpdateMu.Unlock()
@@ -172,7 +173,7 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 		defer release()
 		ctx = trace.ContextWithSpan(buildCtx, trace.SpanFromContext(ctx))
 	}
-	if deferred {
+	if work.deferred {
 		for {
 			buildCtx := context.WithValue(ctx, maintenanceBudgetKey{}, (*TenantStore)(nil))
 			s.indexUpdateMu.Lock()
@@ -187,14 +188,7 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 				releaseMemory()
 				return err
 			}
-			loaded, err := s.loadForWriteLocked(buildCtx, tenantID)
-			if err != nil {
-				unlock()
-				releaseMemory()
-				return err
-			}
 			s.indexUpdateMu.Lock()
-			work.deferredGraphBytes = maintenanceGraphBytes(loaded.Graph)
 			actualBytes := addWriteCacheBytes(work.deferredGraphBytes, work.deferredBytes)
 			limit := s.backgroundIndexByteLimit()
 			// Demand can grow during admission. Release an undersized reservation
@@ -206,19 +200,26 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 				releaseMemory()
 				continue
 			}
-			// A direct commit or rebuild can have joined behind this demand. Its
-			// changes are not in our delta, so only a full build can cover that head.
-			if s.pendingIngestIndexes[tenantID] != work || s.indexUpdateTails[tenantID] != work.done || loaded.Manifest.Version != work.version {
-				work.baseVersion = -1
-			}
 			if s.pendingIngestIndexes[tenantID] == work {
 				delete(s.pendingIngestIndexes, tenantID)
 			}
-			work.after = loaded.Graph
-			work.version = loaded.Manifest.Version
 			s.indexUpdateMu.Unlock()
+			cached, ok := s.getWriteCache(tenantID)
 			unlock()
 			defer releaseMemory()
+			if ok && sameManifestReadSet(cached.Manifest, work.manifest) {
+				work.after = cached.Graph
+			} else {
+				// The read view keeps this publication's snapshot and commits
+				// available even after a newer version becomes the tenant head.
+				started := time.Now()
+				loaded, err := s.loadManifestGraph(buildCtx, tenantID, work.manifest, ObjectMeta{})
+				s.recordMaintenance("index_deferred_load", started)
+				if err != nil {
+					return err
+				}
+				work.after = loaded.Graph
+			}
 			ctx = buildCtx
 			break
 		}
@@ -783,6 +784,7 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 		mutations:   mutations,
 		report:      report,
 		version:     version,
+		manifest:    manifest,
 	}
 
 	return result, nil
