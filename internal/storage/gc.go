@@ -31,10 +31,13 @@ type GCOptions struct {
 	listings                map[string]gcListing
 	deferListings           bool
 	listBefore              time.Time
+	candidateEnumeration    *gcEnumerationLease
+	candidateDirectories    fileListDirectories
 	view                    *gcView
 	retainedAdjacency       *gcAdjacencyCache
 	replicated              bool
 	orderedIndex            bool
+	offlineReceipts         *offlineIngestReceipts
 }
 
 type GCReport struct {
@@ -96,9 +99,6 @@ type GCCheckpoint struct {
 }
 
 func (s *TenantStore) runGCBatch(ctx context.Context, tenantID string, options GCOptions) (report GCReport, err error) {
-	if !options.listBefore.IsZero() {
-		ctx = context.WithValue(ctx, fileListBeforeKey{}, options.listBefore)
-	}
 	viewStarted := time.Now()
 	releaseViews, viewErr := s.lockGCReadViews(ctx, tenantID)
 	s.recordMaintenance("gc_wait_views", viewStarted)

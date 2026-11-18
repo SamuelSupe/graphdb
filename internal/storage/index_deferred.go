@@ -1,10 +1,6 @@
 package storage
 
-import (
-	"context"
-
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
-)
+import "gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 
 // Keep old scalar values and edge endpoints, not graphs or source histories.
 // A small byte cap also bounds an unusually large indexed scalar value.
@@ -72,19 +68,15 @@ func (s *TenantStore) mergeDeferredIndexUpdate(pending, next *commitIndexUpdate)
 	return false
 }
 
-func (s *TenantStore) prepareDeferredIndexBase(ctx context.Context, tenantID string, work *commitIndexUpdate) error {
+func (work *commitIndexUpdate) prepareDeferredIndexBase(catalogVersion int64) {
 	defer func() { work.deferredEntities, work.deferredEdges = nil, nil; work.deferredBytes = 0 }()
-	if work.baseVersion < 0 {
-		return nil
-	}
-	catalog, err := s.GetIndexCatalog(ctx, tenantID)
-	if err != nil || catalog.Version != work.baseVersion {
+	if work.baseVersion < 0 || catalogVersion != work.baseVersion {
 		work.baseVersion = -1
-		return ctx.Err()
+		return
 	}
 	// Incremental builders only read old entity values and edge endpoints from
 	// before; they scan complete partitions from the newly captured graph.
-	before := &graph.Graph{Version: catalog.Version, Entities: graph.NewShardedMap[graph.Entity](), Edges: graph.NewShardedMap[graph.Edge]()}
+	before := &graph.Graph{Version: catalogVersion, Entities: graph.NewShardedMap[graph.Entity](), Edges: graph.NewShardedMap[graph.Edge]()}
 	for id, entity := range work.deferredEntities {
 		if entity.ID != "" {
 			before.Entities.Set(id, entity)
@@ -97,5 +89,4 @@ func (s *TenantStore) prepareDeferredIndexBase(ctx context.Context, tenantID str
 	}
 	work.before = before
 	work.report = graph.ApplyReport{AffectedEntityIDs: sortedStringKeys(work.deferredEntities), AffectedEdgeIDs: sortedStringKeys(work.deferredEdges)}
-	return nil
 }

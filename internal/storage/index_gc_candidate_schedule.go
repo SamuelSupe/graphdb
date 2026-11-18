@@ -45,6 +45,7 @@ type indexGCCandidateEntry struct {
 }
 
 type indexGCTenantQueue struct {
+	bytes                 int
 	keys                  map[string]*indexGCCandidateEntry
 	keyCapacity           int
 	ready                 list.List
@@ -80,6 +81,10 @@ func (q *indexGCCandidateQueue) signalLocked() {
 func (q *indexGCCandidateQueue) add(tenant, key string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.addLocked(tenant, key)
+}
+
+func (q *indexGCCandidateQueue) addLocked(tenant, key string) {
 	q.initLocked()
 	t := q.tenants[tenant]
 	q.serial++
@@ -119,6 +124,7 @@ func (q *indexGCCandidateQueue) add(tenant, key string) {
 	t.keyCapacity = max(t.keyCapacity, len(t.keys))
 	e.ready = t.ready.PushBack(e)
 	q.count++
+	t.bytes += cost
 	q.bytes += cost
 	q.signalLocked()
 }
@@ -245,6 +251,7 @@ func (q *indexGCCandidateQueue) finish(tenant string, candidate indexGCCandidate
 	delete(t.keys, candidate.key)
 	t.trimKeys()
 	q.count--
+	t.bytes -= entry.candidate.bytes
 	q.bytes -= entry.candidate.bytes
 	if len(t.keys) == 0 {
 		delete(q.tenants, tenant)
@@ -325,6 +332,10 @@ func (q *indexGCCandidateQueue) finishRetry(tenant string, candidate indexGCCand
 func (q *indexGCCandidateQueue) published(tenant string, version int64) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.publishedLocked(tenant, version)
+}
+
+func (q *indexGCCandidateQueue) publishedLocked(tenant string, version int64) {
 	if t := q.tenants[tenant]; t != nil {
 		t.publicationGeneration++
 		t.publishedVersion = max(t.publishedVersion, version)
@@ -348,9 +359,7 @@ func (q *indexGCCandidateQueue) discardTenant(tenant string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if t := q.tenants[tenant]; t != nil {
-		for _, entry := range t.keys {
-			q.bytes -= entry.candidate.bytes
-		}
+		q.bytes -= t.bytes
 		q.count -= len(t.keys)
 		delete(q.tenants, tenant)
 	}

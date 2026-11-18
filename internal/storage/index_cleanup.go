@@ -272,6 +272,18 @@ func (s *TenantStore) listedParquetObjectSafeToDelete(ctx context.Context, tenan
 	return s.listedParquetReaderSafeToDelete(ctx, tenantID, key, bytes.NewReader(data), version, currentVersion)
 }
 
+func (s *TenantStore) listedParquetFileSafeToDelete(ctx context.Context, tenant, key string, version, currentVersion int64) (bool, error) {
+	if isVersionedIndexCatalogKey(key) {
+		ctx = context.WithValue(ctx, parquetControlDecodeKey{}, true)
+	}
+	ctx, file, err := openParquetDecodeReader(ctx, s.Objects, key)
+	if err != nil {
+		return false, err
+	}
+	safe := s.listedParquetReaderSafeToDelete(ctx, tenant, key, file.source, version, currentVersion)
+	return safe, file.Close()
+}
+
 func (s *TenantStore) listedParquetReaderSafeToDelete(ctx context.Context, tenantID, key string, source parquet.ReaderAtSeeker, version, currentVersion int64) bool {
 	key = logicalParquetObjectKey(key)
 	prefix := s.parquetVersionPrefix(tenantID, version) + "/"

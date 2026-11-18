@@ -6,14 +6,36 @@ import (
 	"time"
 )
 
-func (s *TenantStore) cacheCollectorStatusFromBatches(ctx context.Context, tenantID string, request IngestRequest, result IngestResult, started time.Time, finished time.Time) error {
-	key := s.collectorStatusKey(tenantID, request.Source, request.CollectorID)
+// Once a collector has a checkpoint, GC can have removed its earlier batches.
+// Continue using that checkpoint across configuration changes and restarts.
+func (s *TenantStore) usesCollectorCheckpoint(ctx context.Context, tenant, source, collector string) (bool, error) {
+	if s.MaterializeCollectorStatus {
+		return true, nil
+	}
+	key := s.collectorStatusKey(tenant, source, collector)
+	if _, meta, ok := s.getCachedCollectorStatus(key); ok {
+		return meta.Exists, nil
+	}
+	meta, err := objectMeta(ctx, s.Objects, key)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	return meta.Exists, err
+}
+
+func (s *TenantStore) cacheCollectorStatusFromBatches(ctx context.Context, tenantID string, updates []ingestCollectorStatusUpdate) error {
+	first := updates[0].request
+	key := s.collectorStatusKey(tenantID, first.Source, first.CollectorID)
 	if status, meta, ok := s.getCachedCollectorStatus(key); ok {
-		applyCollectorStatusResult(&status, tenantID, request, result, started, finished)
+		for _, update := range updates {
+			applyCollectorStatusResult(&status, tenantID, update.request, update.result, update.started, update.finished)
+		}
 		s.setCachedCollectorStatus(key, status, meta)
 		return nil
 	}
-	status, err := s.deriveCollectorStatusFromBatches(ctx, tenantID, request.Source, request.CollectorID)
+	// All receipts in this group are already durable. Derive once, including
+	// the entire group, without adding any of the following updates twice.
+	status, err := s.deriveCollectorStatusFromBatches(ctx, tenantID, first.Source, first.CollectorID)
 	if err != nil {
 		return err
 	}

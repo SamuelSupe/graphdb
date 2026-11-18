@@ -63,8 +63,7 @@ func (s *TenantStore) runIndexCandidateGC(ctx context.Context, tenant string, op
 		}
 		s.finishGCObservation(ctx, span, tenant, options, &report.GCReport, changes, started, err)
 	}()
-	items := s.indexGCCandidates.batchAt(tenant, limit, now())
-	if len(items) == 0 {
+	if !s.indexGCCandidates.workState(tenant, now()).Ready {
 		return report, nil
 	}
 	// Match the ordinary GC lock order. In particular, a queued hint cannot
@@ -92,6 +91,24 @@ func (s *TenantStore) runIndexCandidateGC(ctx context.Context, tenant string, op
 			s.indexGCCandidates.discardTenant(tenant)
 		}
 		return report, err
+	}
+	// A disable or tenant replacement may have completed after dispatch.
+	// Recheck durable policy and select the actual batch under the same
+	// tenant lock used by config writes.
+	config, configured, meta, err := s.getTenantConfigWithMeta(ctx, tenant)
+	if err != nil {
+		return report, err
+	}
+	if !config.Maintenance.indexCandidateGCEnabled() {
+		if !options.DryRun {
+			s.setCachedTenantConfig(tenant, config, configured, meta)
+		}
+		report.IndexCleanupSkippedReason = "disabled"
+		return report, nil
+	}
+	items := s.indexGCCandidates.batchAt(tenant, limit, now())
+	if len(items) == 0 {
+		return report, nil
 	}
 	checkpoint.options.view = s.gcView(tenant)
 	manifest, _, err := s.getManifest(ctx, tenant)
@@ -195,17 +212,12 @@ func (s *TenantStore) reclaimIndexCandidate(ctx context.Context, tenant, key str
 	if checkpoint.deferPinnedKey(key) {
 		return false, nil
 	}
-	source, err := openFileReader(withExpectedObjectNotFound(ctx), s.Objects, key)
+	safe, err := s.listedParquetFileSafeToDelete(withExpectedObjectNotFound(ctx), tenant, key, version, catalog.Version)
 	if errors.Is(err, ErrNotFound) {
 		return true, nil
 	}
 	if err != nil {
 		return false, err
-	}
-	safe := s.listedParquetReaderSafeToDelete(ctx, tenant, key, source, version, catalog.Version)
-	closeErr := source.Close()
-	if closeErr != nil {
-		return false, closeErr
 	}
 	if !safe {
 		if err := ctx.Err(); err != nil {

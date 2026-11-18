@@ -150,7 +150,7 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 				return
 			}
 			s.recordMaintenance("index_retry", started)
-			_, indexErr = s.rebuildIndexes(runCtx, tenantID)
+			_, indexErr = s.rebuildIndexes(runCtx, tenantID, false)
 		}
 	}()
 	return true
@@ -182,9 +182,9 @@ func (s *TenantStore) admitCoalescingIndexUpdate(ctx context.Context, tenant str
 	}
 	// Preserve the cheap path for tenants without indexes and let the normal
 	// update path report catalog read failures. No graph build is needed here.
-	catalog, _, catalogErr := s.getIndexCatalogForWriteWithMeta(ctx, tenant)
+	catalogVersion, catalogErr := s.getIndexCatalogVersionForWrite(ctx, tenant)
 	s.indexUpdateMu.Lock()
-	if catalogErr != nil || catalog.Version >= work.version || (!work.rebuild && !canIncrementIndexes(work.mutations)) {
+	if catalogErr != nil || catalogVersion >= work.version || (!work.rebuild && !canIncrementIndexes(work.mutations)) {
 		freeze()
 		s.indexUpdateMu.Unlock()
 		return ctx, func() {}, nil

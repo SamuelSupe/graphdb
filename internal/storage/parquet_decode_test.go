@@ -194,3 +194,104 @@ func (r *snapshotFailureReader) Close() error {
 	r.closed = true
 	return nil
 }
+
+// Signal when receipt GC requests its decode slot, so it competes with the
+// snapshot while the snapshot still owns the sole object-read permit.
+type decodeAdmissionProbeContext struct {
+	context.Context
+	once      sync.Once
+	attempted chan struct{}
+}
+
+func (c *decodeAdmissionProbeContext) Value(key any) any {
+	if _, ok := key.(parquetDecodeAdmissionKey); ok {
+		c.once.Do(func() { close(c.attempted) })
+	}
+	return c.Context.Value(key)
+}
+
+func TestSnapshotAndReceiptGCShareSingleDecodeAndReadSlot(t *testing.T) {
+	ConfigureParquetDecodeMaxConcurrent(1)
+	t.Cleanup(func() { ConfigureParquetDecodeMaxConcurrent(0) })
+	for _, kind := range []string{"entity", "edge"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			files, err := OpenFileStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer files.Close()
+			const tenant, key, shard = "tenant-a", "snapshot-part", "00"
+			guarded := NewReadProtectedObjectStore(files, ReadProtectionConfig{MaxConcurrent: 1})
+			probe := &gcReceiptReadProbe{ObjectStore: guarded, key: key}
+			store := NewTenantStore(probe, "test")
+			var data []byte
+			var loadSnapshot func() error
+			if kind == "entity" {
+				data, err = marshalParquetEntityPage(ctx, EntityPageData{TenantID: tenant, Version: 1, Shard: shard, Entities: []graph.Entity{{ID: "host:a", Kind: "host"}}})
+				loadSnapshot = func() error {
+					_, err := store.loadSnapshotEntityPage(ctx, tenant, 1, SnapshotEntityPageSpec{Shard: shard, Key: key, Format: IndexFormatParquet})
+					return err
+				}
+			} else {
+				data, err = marshalParquetEdgeShard(ctx, EdgeShardData{TenantID: tenant, Version: 1, RelationType: "runs_on", Shard: shard})
+				loadSnapshot = func() error {
+					_, err := store.loadSnapshotEdgeShard(ctx, tenant, 1, SnapshotEdgeShardSpec{Shard: shard, RelationType: "runs_on", Key: key, Format: IndexFormatParquet})
+					return err
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := files.Put(ctx, key, data); err != nil {
+				t.Fatal(err)
+			}
+			old := time.Now().Add(-24 * time.Hour)
+			receipt := receiptGCFixture("old", old)
+			receiptKey := store.ingestBatchKey(tenant, receipt.Request.Source, receipt.Request.CollectorID, receipt.Request.BatchID)
+			if err := putIngestRecordFixture(ctx, store, receiptKey, receipt); err != nil {
+				t.Fatal(err)
+			}
+			opened, proceed := make(chan struct{}), make(chan struct{})
+			probe.wrap = func(r fileReader) fileReader {
+				close(opened)
+				select {
+				case <-proceed:
+				case <-ctx.Done():
+				}
+				return r
+			}
+			snapshotDone := make(chan error, 1)
+			go func() { snapshotDone <- loadSnapshot() }()
+			select {
+			case <-opened:
+			case err := <-snapshotDone:
+				t.Fatalf("snapshot did not open its object: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			// The snapshot must already own decoding before holding the reader.
+			hasDecode := len(processParquetDecodeAdmission.limit) == 1
+			receiptCtx := &decodeAdmissionProbeContext{Context: ctx, attempted: make(chan struct{})}
+			gcDone := make(chan error, 1)
+			go func() {
+				read, err := readGCReceiptForTest(store, receiptCtx, receiptKey, time.Now().Add(-time.Hour), true)
+				if err == nil && read.record.Request.BatchID != receipt.Request.BatchID {
+					err = fmt.Errorf("wrong receipt %q", read.record.Request.BatchID)
+				}
+				gcDone <- err
+			}()
+			select {
+			case <-receiptCtx.attempted:
+			case <-ctx.Done():
+				t.Error("receipt did not request admission")
+			}
+			close(proceed)
+			snapshotErr, receiptErr := <-snapshotDone, <-gcDone
+			if !hasDecode || snapshotErr != nil || receiptErr != nil {
+				t.Fatalf("decode held at open = %t, snapshot = %v, receipt GC = %v", hasDecode, snapshotErr, receiptErr)
+			}
+		})
+	}
+}

@@ -100,6 +100,7 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 		}
 	}
 	defer s.recordMaintenance("index_work", time.Now())
+	catalogMissing := false
 	defer func() {
 		work.err = indexErr
 		s.indexUpdateMu.Lock()
@@ -127,7 +128,7 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 			}
 		}
 		s.completeIndexUpdate(tenantID, work.done)
-		if indexErr == nil {
+		if indexErr == nil && !catalogMissing {
 			s.scheduleRangeCompaction(tenantID)
 		}
 	}()
@@ -174,9 +175,28 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 		ctx = trace.ContextWithSpan(buildCtx, trace.SpanFromContext(ctx))
 	}
 	if work.deferred {
+		// The predecessor or online maintenance may have created the tenant's
+		// first catalog. Check after both waits, before reserving build memory
+		// or replaying the manifest of a cold or oversized graph.
+		catalogVersion, err := s.getIndexCatalogVersionForWrite(ctx, tenantID)
+		if errors.Is(err, ErrNotFound) {
+			catalogMissing = true
+			return ctx.Err()
+		}
+		if err != nil {
+			return err
+		}
 		for {
 			buildCtx := context.WithValue(ctx, maintenanceBudgetKey{}, (*TenantStore)(nil))
 			s.indexUpdateMu.Lock()
+			if catalogVersion >= work.version {
+				// Freeze the covered target before letting a newer WAL update join.
+				if s.pendingIngestIndexes[tenantID] == work {
+					delete(s.pendingIngestIndexes, tenantID)
+				}
+				s.indexUpdateMu.Unlock()
+				return ctx.Err()
+			}
 			estimatedBytes := addWriteCacheBytes(work.deferredGraphBytes, work.deferredBytes)
 			s.indexUpdateMu.Unlock()
 			buildCtx, releaseMemory, err := s.admitMaintenance(buildCtx, estimatedBytes)
@@ -223,9 +243,7 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 			ctx = buildCtx
 			break
 		}
-		if err := s.prepareDeferredIndexBase(ctx, tenantID, work); err != nil {
-			return err
-		}
+		work.prepareDeferredIndexBase(catalogVersion)
 	}
 	indexCtx, indexSpan := startStorageSpan(ctx, "graphdb.storage.commit.update_indexes",
 		tenantTraceAttr(tenantID),

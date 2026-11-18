@@ -82,7 +82,7 @@ func (s *indexCandidateGCSchedule) finish(tenant string, now time.Time, report s
 	work := s.retry[tenant]
 	delay := maintenanceGCYield
 	switch {
-	case skipped == "tenant_gone":
+	case skipped != "":
 		delete(s.retry, tenant)
 		return
 	case errors.Is(err, storage.ErrMaintenanceBusy):
@@ -90,9 +90,6 @@ func (s *indexCandidateGCSchedule) finish(tenant string, now time.Time, report s
 	case err != nil && !report.CandidateErrorsOnly:
 		work.delay = min(maintenanceGCMaxErrorRetry, max(maintenanceGCErrorRetry, work.delay*2))
 		delay = work.delay
-	case skipped != "":
-		work.delay = 0
-		delay = maintenanceGCDeferredRetry
 	case report.Pending == 0:
 		delete(s.retry, tenant)
 		return
@@ -200,17 +197,6 @@ func (s *Runner) runIndexCandidateGCWorker(ctx context.Context, jobs <-chan stri
 
 func (s *Runner) runIndexCandidateGCTenant(ctx context.Context, tenant string) (storage.IndexCandidateGCReport, error, string) {
 	started := time.Now()
-	config, _, err := s.Store.GetTenantConfig(ctx, tenant)
-	if err != nil {
-		if ctx.Err() == nil {
-			s.auditError("maintenance_index_candidate_gc_failed", tenant, err, map[string]any{"phase": "tenant_config"})
-		}
-		return storage.IndexCandidateGCReport{}, err, ""
-	}
-	policy := storage.TenantConfigWithDefaults(config).Maintenance
-	if policy.GCIntervalSeconds == nil || *policy.GCIntervalSeconds <= 0 || !boolPtrValue(policy.CleanupIndexOrphans, true) {
-		return storage.IndexCandidateGCReport{}, nil, "disabled"
-	}
 	ctx, release, err := s.Store.TryAcquireMaintenanceContext(ctx, tenant)
 	if err != nil {
 		if ctx.Err() == nil && !errors.Is(err, storage.ErrMaintenanceBusy) {
@@ -224,6 +210,9 @@ func (s *Runner) runIndexCandidateGCTenant(ctx context.Context, tenant string) (
 		MaxDeletes:          maintenanceIndexCandidateGCMaxDeletes,
 		MaxDuration:         maintenanceGCRunBudget,
 	})
+	if err == nil && report.IndexCleanupSkippedReason == "disabled" {
+		return report, nil, "disabled"
+	}
 	if errors.Is(err, storage.ErrTenantDeleted) {
 		// A tenant selected before purge can reach us after its lifecycle
 		// barrier. Storage has retired its hints; there is nothing to retry.

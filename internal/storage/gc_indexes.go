@@ -85,17 +85,12 @@ func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID st
 			}
 			continue
 		}
-		source, err := openFileReader(ctx, s.Objects, object.Key)
+		safe, err := s.listedParquetFileSafeToDelete(ctx, tenantID, object.Key, version, catalog.Version)
 		if errors.Is(err, ErrNotFound) {
 			continue
 		}
 		if err != nil {
 			return err
-		}
-		safe := s.listedParquetReaderSafeToDelete(ctx, tenantID, object.Key, source, version, catalog.Version)
-		closeErr := source.Close()
-		if closeErr != nil {
-			return closeErr
 		}
 		if !safe {
 			if err := ctx.Err(); err != nil {
@@ -128,6 +123,9 @@ func (s *TenantStore) cachedRetainedAdjacencyKeys(ctx context.Context, tenant st
 	if cache.keys != nil && cache.version == catalog.Version && cache.markedGeneration == generation {
 		return cache.keys, nil
 	}
+	// Reuse directory names only between pages of this mark. A new mark
+	// starts from live directory contents, including new immutable aliases.
+	ctx = context.WithValue(ctx, fileListDirectoriesKey{}, make(fileListDirectories))
 	keys, err := s.retainedAdjacencyKeys(ctx, tenant, catalog)
 	if err == nil && cache.generation.Load() == generation {
 		cache.keys = keys

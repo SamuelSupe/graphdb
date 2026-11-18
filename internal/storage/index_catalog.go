@@ -150,12 +150,12 @@ type IndexCatalog struct {
 
 func (s *TenantStore) RebuildIndexes(ctx context.Context, tenantID string) (IndexCatalog, error) {
 	ctx = context.WithValue(ctx, adjacencyBuildKey{}, true)
-	return s.rebuildIndexes(ctx, tenantID)
+	return s.rebuildIndexes(ctx, tenantID, true)
 }
 
-// Business catch-up can rebuild missing derived indexes, but only an explicit
-// maintenance call opts existing buckets into the adjacency format.
-func (s *TenantStore) rebuildIndexes(ctx context.Context, tenantID string) (IndexCatalog, error) {
+// Only explicit maintenance may create the first catalog or opt existing
+// buckets into the adjacency format.
+func (s *TenantStore) rebuildIndexes(ctx context.Context, tenantID string, createCatalog bool) (IndexCatalog, error) {
 	if err := ValidateTenantID(tenantID); err != nil {
 		return IndexCatalog{}, err
 	}
@@ -167,6 +167,13 @@ func (s *TenantStore) rebuildIndexes(ctx context.Context, tenantID string) (Inde
 		return IndexCatalog{}, err
 	}
 	defer releaseView()
+	if !createCatalog {
+		// A retry captures a fresh view after releasing the failed update.
+		// Its tenant may never have had a catalog, or restore may have removed it.
+		if _, err := s.getIndexCatalogVersionForWrite(ctx, tenantID); err != nil {
+			return IndexCatalog{}, err
+		}
+	}
 	if s.localFileStore() != nil && !s.ReplicationMode && !IsReplicatedContext(ctx) {
 		return s.rebuildLocalIndexes(ctx, tenantID)
 	}
@@ -471,6 +478,21 @@ func (s *TenantStore) getIndexCatalogForWriteWithMeta(ctx context.Context, tenan
 	}
 	s.setCachedIndexCatalog(tenantID, catalog, meta)
 	return catalog, meta, nil
+}
+
+// Admission only needs the published version. Copying every index object on a
+// cache hit would hold the shared metadata lock for the size of the catalog.
+// Treat cached misses like a cold cache so the first index build is visible.
+func (s *TenantStore) getIndexCatalogVersionForWrite(ctx context.Context, tenantID string) (int64, error) {
+	s.lockMu.Lock()
+	entry := s.indexCatalogCache[tenantID]
+	version, exists := entry.catalog.Version, entry.meta.Exists
+	s.lockMu.Unlock()
+	if exists {
+		return version, nil
+	}
+	catalog, err := s.GetIndexCatalog(withExpectedObjectNotFound(ctx), tenantID)
+	return catalog.Version, err
 }
 
 func (s *TenantStore) putIndexCatalogWithMeta(ctx context.Context, tenantID string, catalog IndexCatalog, meta ObjectMeta) (ObjectMeta, error) {

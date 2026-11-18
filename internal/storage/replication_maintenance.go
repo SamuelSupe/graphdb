@@ -311,6 +311,7 @@ func (s *TenantStore) PublishReplicatedMaintenance(ctx context.Context, tenant, 
 	keys := []string{}
 	staged := make(map[string]string)
 	seen := map[string]bool{}
+	var collectorHistory gcCollectorHistory
 	for _, key := range prepared.Deleted {
 		if !strings.HasPrefix(key, s.tenantObjectPrefix(tenant)) || validateFileStoreKey(key) != nil || seen[key] || key == s.taskKey(tenant, id) {
 			return task, fmt.Errorf("invalid prepared maintenance deletion")
@@ -320,7 +321,7 @@ func (s *TenantStore) PublishReplicatedMaintenance(ctx context.Context, tenant, 
 			// Preparation runs on a captured view. A logical-noop ingest can
 			// publish a fresh receipt without changing the manifest/base token.
 			// Revalidate before any publication under the application barrier.
-			if err := s.validatePreparedIngestReceiptDeletion(ctx, tenant, key, task); err != nil {
+			if err := s.validatePreparedIngestReceiptDeletion(ctx, tenant, key, task, &collectorHistory); err != nil {
 				return task, err
 			}
 		}

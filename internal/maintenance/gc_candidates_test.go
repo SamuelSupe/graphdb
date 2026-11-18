@@ -65,8 +65,8 @@ func TestIndexCandidateGCScheduleFairnessAndBackoff(t *testing.T) {
 		t.Fatalf("finished tenants retained retry state: %+v", schedule.retry)
 	}
 	schedule.finish("a", now, storage.IndexCandidateGCReport{}, nil, "disabled")
-	if tenant, _ := schedule.next(readyIndexCandidateTenants("a"), now); tenant != "" {
-		t.Fatal("disabled tenant immediately redispatched")
+	if tenant, _ := schedule.next(readyIndexCandidateTenants("a"), now); tenant != "a" {
+		t.Fatal("re-enabled tenant inherited a disabled-policy backoff")
 	}
 	schedule.finish("a", now, storage.IndexCandidateGCReport{}, nil, "")
 	if len(schedule.retry) != 0 {
@@ -138,19 +138,17 @@ func TestIndexCandidateGCScheduleDeferredWakeAndReadyTail(t *testing.T) {
 
 func TestIndexCandidateGCScheduleWakePreservesHardBackoff(t *testing.T) {
 	for _, test := range []struct {
-		name    string
-		err     error
-		skipped string
-		delay   time.Duration
+		name  string
+		err   error
+		delay time.Duration
 	}{
 		{name: "busy", err: storage.ErrMaintenanceBusy, delay: maintenanceGCBusyRetry},
 		{name: "root_error", err: errors.New("read root failed"), delay: maintenanceGCErrorRetry},
-		{name: "disabled", skipped: "disabled", delay: maintenanceGCDeferredRetry},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			now := time.Now()
 			var schedule indexCandidateGCSchedule
-			schedule.finish("a", now, storage.IndexCandidateGCReport{}, test.err, test.skipped)
+			schedule.finish("a", now, storage.IndexCandidateGCReport{}, test.err, "")
 			for i := range 10 {
 				at := now.Add(time.Duration(i) * time.Millisecond)
 				if tenant, wait := schedule.next(readyIndexCandidateTenants("a"), at); tenant != "" || wait != test.delay-at.Sub(now) {
@@ -360,11 +358,15 @@ func TestIndexCandidateGCHonorsPolicyAndMaintenanceAdmission(t *testing.T) {
 			t.Fatal(err)
 		}
 		report, err, skipped := runner.runIndexCandidateGCTenant(ctx, "tenant-a")
-		if err != nil || skipped != "disabled" || report.Checkpoint.Deleted != 0 || len(store.PendingIndexGCTenants()) != 1 {
+		if err != nil || report.Checkpoint.Deleted != 0 || len(store.PendingIndexGCTenants()) != 0 {
 			t.Fatalf("%s policy ignored: report=%+v err=%v skipped=%q", disabled, report, err, skipped)
 		}
 	}
 	if _, err := store.PutTenantConfig(ctx, "tenant-a", storage.DefaultTenantConfig()); err != nil {
+		t.Fatal(err)
+	}
+	// Disabled hints were retired. Only the next publication supplies fresh work.
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host", Fields: graph.Fields{"last_report_at": int64(3)}}}}, storage.CommitOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	_, release, err := store.TryAcquireMaintenanceContext(ctx, "tenant-a")

@@ -390,13 +390,7 @@ func (s *TenantStore) loadParquetSecondaryIndexObjectByObject(ctx context.Contex
 		s.dropCachedIndexObject("secondary_index", tenantID, version, object.Key, object.ContentHash, object.SchemaHash)
 	}
 	if s.localFileStore() != nil {
-		releaseDecode, err := acquireParquetDecode(ctx)
-		if err != nil {
-			return SecondaryIndex{}, false, err
-		}
-		defer releaseDecode()
-		ctx = context.WithValue(ctx, parquetDecodeAdmissionKey{}, true)
-		reader, err := openFileReader(ctx, s.Objects, object.Key)
+		ctx, reader, err := openParquetDecodeReader(ctx, s.Objects, object.Key)
 		if errors.Is(err, ErrNotFound) {
 			return SecondaryIndex{}, false, nil
 		}
@@ -404,7 +398,7 @@ func (s *TenantStore) loadParquetSecondaryIndexObjectByObject(ctx context.Contex
 			return SecondaryIndex{}, false, err
 		}
 		defer reader.Close()
-		index, err := decodeParquetSecondaryIndexReader(ctx, borrowedParquetSource{reader}, tenantID, spec.Kind, spec.Field, 0, secondaryIndexSpecUnique(spec))
+		index, err := decodeParquetSecondaryIndexReader(ctx, reader.source, tenantID, spec.Kind, spec.Field, 0, secondaryIndexSpecUnique(spec))
 		if err == nil {
 			index.cacheVerified = secondaryIndexObjectMatches(index, tenantID, version, spec, object.ContentHash)
 		}

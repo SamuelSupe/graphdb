@@ -19,6 +19,17 @@ func receiptGCFixture(batch string, finished time.Time) IngestBatchRecord {
 	}
 }
 
+// Low-level receipt fixtures bypass ingest, which normally persists this status.
+func putReceiptGCCollectorStatus(t *testing.T, store *TenantStore, record IngestBatchRecord) {
+	t.Helper()
+	var status CollectorStatus
+	applyCollectorStatusResult(&status, record.TenantID, record.Request, record.Result, record.StartedAt, record.FinishedAt)
+	key := store.collectorStatusKey(record.TenantID, record.Request.Source, record.Request.CollectorID)
+	if _, err := store.putCollectorStatusWithMeta(context.Background(), key, status, ObjectMeta{Key: key}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestIngestReceiptGCExpiresOnlyCompletedSuccess(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)
@@ -49,6 +60,7 @@ func TestIngestReceiptGCExpiresOnlyCompletedSuccess(t *testing.T) {
 		{name: "legacy-no-tenant", edit: func(r *IngestBatchRecord) { r.TenantID = "" }},
 		{name: "wrong-result", edit: func(r *IngestBatchRecord) { r.Result.BatchID = "different" }},
 	}
+	putReceiptGCCollectorStatus(t, store, receiptGCFixture("latest", now))
 	wantDeleted := map[string]bool{}
 	for _, tc := range cases {
 		record := receiptGCFixture(tc.name, old)
@@ -77,7 +89,7 @@ func TestIngestReceiptGCExpiresOnlyCompletedSuccess(t *testing.T) {
 		store.ingestBatchKey("tenant-a", "agent", "collector-a", "corrupt"),
 		store.ingestBatchKey("tenant-a", "agent", "collector-a", "invalid-parquet"),
 		store.ingestBatchKey("tenant-a", "agent", "collector-a", "wrong-path"),
-		store.tenantObjectPrefix("tenant-a") + "ingest/agent/collectors/collector-a.parquet",
+		store.tenantObjectPrefix("tenant-a") + "ingest/agent/collectors/another-collector.parquet",
 		store.tenantObjectPrefix("tenant-a") + "ingest/agent/deadletters/old.parquet",
 		store.tenantObjectPrefix("tenant-a") + "ingest/agent/attempt-failures/writer/old.parquet",
 	} {
@@ -213,6 +225,7 @@ func TestIngestReceiptGCBudgetAndDryRun(t *testing.T) {
 			}
 			store := NewTenantStore(objects, "test")
 			old := time.Now().UTC().Add(-2 * time.Hour)
+			putReceiptGCCollectorStatus(t, store, receiptGCFixture("batch-039", old.Add(time.Second)))
 			for i := range 40 {
 				record := receiptGCFixture(fmt.Sprintf("batch-%03d", i), old)
 				record.Request.IdempotencyKey = fmt.Sprintf("idem-%03d", i)
@@ -267,7 +280,7 @@ func TestIngestReceiptGCBudgetAndDryRun(t *testing.T) {
 					t.Fatalf("dry=%t deleted receipts=%d deadletters=%d", dry, receipts, letters)
 				}
 				remaining, err := objects.List(ctx, store.tenantObjectPrefix("tenant-a")+"ingest/")
-				if err != nil || dry && len(remaining) != 81 || !dry && len(remaining) != 0 {
+				if err != nil || dry && len(remaining) != 82 || !dry && len(remaining) != 1 {
 					t.Fatalf("dry=%t remaining=%d %v", dry, len(remaining), err)
 				}
 			}
@@ -325,6 +338,7 @@ func TestIngestReceiptGCConditionalDeletionSafety(t *testing.T) {
 			objects := &receiptGCRaceStore{ObjectStore: NewMemoryStore()}
 			store := NewTenantStore(objects, "test")
 			record := receiptGCFixture("race", time.Now().UTC().Add(-2*time.Hour))
+			putReceiptGCCollectorStatus(t, store, record)
 			objects.key = store.ingestBatchKey("tenant-a", "agent", "collector-a", "race")
 			if err := putIngestRecordFixture(ctx, store, objects.key, record); err != nil {
 				t.Fatal(err)

@@ -19,6 +19,21 @@ type gcListingRequest struct {
 	limit  int
 }
 
+// A candidate scan can reuse old directory names and exclude later writes.
+// Reachability checks must see catalogs published after that scan began.
+func (o GCOptions) candidateListingContext(ctx context.Context) context.Context {
+	if !o.listBefore.IsZero() {
+		ctx = context.WithValue(ctx, fileListBeforeKey{}, o.listBefore)
+	}
+	if o.candidateEnumeration != nil {
+		return context.WithValue(ctx, gcEnumerationKey{}, o.candidateEnumeration)
+	}
+	if o.candidateDirectories != nil {
+		return context.WithValue(ctx, fileListDirectoriesKey{}, o.candidateDirectories)
+	}
+	return ctx
+}
+
 func (s *TenantStore) prefetchGCListing(ctx context.Context, tenantID string, options GCOptions, request *gcListingRequest) (err error) {
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.gc.list_candidates",
 		tenantTraceAttr(tenantID),
@@ -35,7 +50,6 @@ func (s *TenantStore) prefetchGCListing(ctx context.Context, tenantID string, op
 		return err
 	}
 	defer release()
-	ctx = context.WithValue(ctx, fileListBeforeKey{}, options.listBefore)
 	var indexListing *gcIndexListing
 	if options.orderedIndex && request.prefix == s.parquetVersionRootPrefix(tenantID) {
 		catalog, catalogErr := s.GetIndexCatalog(ctx, tenantID)
@@ -59,7 +73,7 @@ func (s *TenantStore) prefetchGCListing(ctx context.Context, tenantID string, op
 		ctx = context.WithValue(ctx, gcIndexListingKey{}, indexListing)
 	}
 	page := gcListing{after: request.after, limit: request.limit}
-	page.items, page.next, err = listObjectPage(ctx, s.Objects, request.prefix, request.after, request.limit)
+	page.items, page.next, err = listObjectPage(options.candidateListingContext(ctx), s.Objects, request.prefix, request.after, request.limit)
 	if err != nil {
 		return err
 	}

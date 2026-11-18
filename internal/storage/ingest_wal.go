@@ -225,12 +225,9 @@ func OpenIngestWAL(config IngestWALConfig, replay func(IngestWALRecord) error) (
 	if err := os.Chmod(config.Dir, 0o700); err != nil {
 		return nil, fmt.Errorf("secure ingest WAL directory: %w", err)
 	}
-	lockFile, err := dirlock.Acquire(filepath.Join(config.Dir, ingestWALLockFile))
+	lockFile, err := acquireIngestWALLock(config.Dir)
 	if err != nil {
-		if errors.Is(err, dirlock.ErrLocked) {
-			return nil, fmt.Errorf("%w: %v", ErrIngestWALLocked, err)
-		}
-		return nil, fmt.Errorf("open ingest WAL process lock: %w", err)
+		return nil, err
 	}
 	if err := cleanupIngestWALTemps(config.Dir); err != nil {
 		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
@@ -940,7 +937,22 @@ func (s *ingestWALWriterState) observeState(bufferBytes int) {
 	}
 }
 
+func acquireIngestWALLock(dir string) (*os.File, error) {
+	lock, err := dirlock.Acquire(filepath.Join(dir, ingestWALLockFile))
+	if errors.Is(err, dirlock.ErrLocked) {
+		return nil, fmt.Errorf("%w: %v", ErrIngestWALLocked, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open ingest WAL process lock: %w", err)
+	}
+	return lock, nil
+}
+
 func scanIngestWAL(dir string, replay func(IngestWALRecord) error) ([]ingestWALSegment, uint64, int64, error) {
+	return scanIngestWALFiles(dir, replay, true)
+}
+
+func scanIngestWALFiles(dir string, replay func(IngestWALRecord) error, repairTail bool) ([]ingestWALSegment, uint64, int64, error) {
 	durable, err := loadIngestWALDurableTail(dir)
 	if err != nil {
 		return nil, 0, 0, err
@@ -1009,8 +1021,8 @@ func scanIngestWAL(dir string, replay func(IngestWALRecord) error) ([]ingestWALS
 				ErrIngestWALCorrupt, path, startLSN, lastLSN,
 			)
 		}
-		isLast := index == len(paths)-1
-		segmentLastLSN, size, err := scanIngestWALSegment(path, isLast, lastLSN, visitor, durable)
+		repairSegment := repairTail && index == len(paths)-1
+		segmentLastLSN, size, err := scanIngestWALSegmentPrefix(path, repairSegment, lastLSN, visitor, durable, -1)
 		if err != nil {
 			return nil, 0, 0, err
 		}
@@ -1025,16 +1037,12 @@ func scanIngestWAL(dir string, replay func(IngestWALRecord) error) ([]ingestWALS
 	return segments, lastLSN + 1, totalBytes, nil
 }
 
-func scanIngestWALSegment(path string, isLast bool, previousLSN uint64, replay func(IngestWALRecord) error, durable *ingestWALDurableTail) (uint64, int64, error) {
-	return scanIngestWALSegmentPrefix(path, isLast, previousLSN, replay, durable, -1)
-}
-
 // A non-negative prefixSize reads an immutable, already-durable prefix while
 // the writer may append to the same file. Snapshot scans never truncate files.
-func scanIngestWALSegmentPrefix(path string, isLast bool, previousLSN uint64, replay func(IngestWALRecord) error, durable *ingestWALDurableTail, prefixSize int64) (uint64, int64, error) {
-	mode := os.O_RDWR
-	if prefixSize >= 0 {
-		mode = os.O_RDONLY
+func scanIngestWALSegmentPrefix(path string, repairTail bool, previousLSN uint64, replay func(IngestWALRecord) error, durable *ingestWALDurableTail, prefixSize int64) (uint64, int64, error) {
+	mode := os.O_RDONLY
+	if repairTail && prefixSize < 0 {
+		mode = os.O_RDWR
 	}
 	file, err := os.OpenFile(path, mode, 0o600)
 	if err != nil {
@@ -1062,7 +1070,7 @@ func scanIngestWALSegmentPrefix(path string, isLast bool, previousLSN uint64, re
 	var lastLSN = previousLSN
 	badTail := func(at int64, reason string, incomplete bool) (uint64, int64, error) {
 		provenUnacknowledged := durable != nil && !durable.uncertain && boundaryVerified && (start > durable.startLSN || (start == durable.startLSN && at >= durable.offset))
-		if prefixSize < 0 && isLast && (provenUnacknowledged || (durable == nil && incomplete)) {
+		if prefixSize < 0 && repairTail && (provenUnacknowledged || (durable == nil && incomplete)) {
 			length, err := truncateIngestWALTail(file, path, at)
 			return lastLSN, length, err
 		}

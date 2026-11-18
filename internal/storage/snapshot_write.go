@@ -36,12 +36,12 @@ func (s *TenantStore) putSnapshotRecordIfAbsentOrEquivalent(ctx context.Context,
 
 func (s *TenantStore) loadSnapshotRecord(ctx context.Context, key string) (snapshotRecord, error) {
 	if s.localFileStore() != nil {
-		reader, err := openFileReader(ctx, s.Objects, key)
+		ctx, reader, err := openParquetDecodeReader(ctx, s.Objects, key)
 		if err != nil {
 			return snapshotRecord{}, err
 		}
 		defer reader.Close()
-		return decodeParquetSnapshotRecordReader(ctx, reader)
+		return decodeParquetSnapshotRecordReader(ctx, reader.source)
 	}
 	data, err := s.Objects.Get(ctx, key)
 	if err != nil {

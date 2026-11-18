@@ -252,8 +252,8 @@ func (s *TenantStore) invalidateLocalRestoredTenant(tenantID string) {
 	// former hints and publication high-water mark while the lifecycle gate
 	// still excludes writes; otherwise future-version hints can hot-retry
 	// against that older root. The historical sweep remains the fallback.
-	s.indexGCCandidates.discardTenant(tenantID)
 	s.invalidateTenantState(tenantID)
+	s.indexGCCandidates.discardTenant(tenantID)
 	files := s.localFileStore()
 	files.changed(s.manifestKey(tenantID), "", false)
 	files.changed(s.tenantMetadataKey(tenantID), "", false)

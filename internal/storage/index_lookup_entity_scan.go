@@ -115,11 +115,11 @@ func (s *entityPageVisitSession) skipPage(ctx context.Context, spec EntityPageSp
 		var scan parquetEntityCandidateScan
 		var err error
 		if exclusiveFileStore(s.store.Objects) != nil {
-			reader, openErr := openFileReader(ctx, s.store.Objects, key)
+			decodeCtx, reader, openErr := openParquetDecodeReader(ctx, s.store.Objects, key)
 			if openErr != nil {
 				return false, false, openErr
 			}
-			scan, err = scanParquetEntityObjectCandidatesReader(ctx, reader, EntityScanOptions{})
+			scan, err = scanParquetEntityObjectCandidatesReader(decodeCtx, reader.source, EntityScanOptions{})
 			reader.Close()
 		} else {
 			scan, err = scanParquetEntityObjectCandidates(ctx, loaded.data, EntityScanOptions{})

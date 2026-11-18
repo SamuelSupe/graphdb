@@ -27,9 +27,8 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/query"
 )
 
-func TestLocalObjectBackupDoesNotHoldMaintenanceDuringTransfer(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
+func pausableObjectBackupServer(t *testing.T) (string, <-chan struct{}, func()) {
+	t.Helper()
 	entered, resume := make(chan struct{}, 8), make(chan struct{})
 	resumeTransfer := sync.OnceFunc(func() { close(resume) })
 	var mu sync.Mutex
@@ -65,8 +64,15 @@ func TestLocalObjectBackupDoesNotHoldMaintenanceDuringTransfer(t *testing.T) {
 		w.Header().Set("ETag", `"test"`)
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer remote.Close()
-	defer resumeTransfer()
+	t.Cleanup(remote.Close)
+	t.Cleanup(resumeTransfer)
+	return remote.URL, entered, resumeTransfer
+}
+
+func TestLocalObjectBackupDoesNotHoldMaintenanceDuringTransfer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	remoteURL, entered, resumeTransfer := pausableObjectBackupServer(t)
 	files, err := OpenFileStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -80,7 +86,7 @@ func TestLocalObjectBackupDoesNotHoldMaintenanceDuringTransfer(t *testing.T) {
 		}
 	}()
 	store.taskExecutionSlots = make(chan struct{}, 1)
-	store.Backups, err = backupstore.New(ctx, backupstore.Config{Bucket: "test-backups", Endpoint: remote.URL, Region: "us-east-1", AccessKeyID: "test", SecretAccessKey: "test", PathStyle: true})
+	store.Backups, err = backupstore.New(ctx, backupstore.Config{Bucket: "test-backups", Endpoint: remoteURL, Region: "us-east-1", AccessKeyID: "test", SecretAccessKey: "test", PathStyle: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,6 +140,51 @@ func TestLocalObjectBackupDoesNotHoldMaintenanceDuringTransfer(t *testing.T) {
 	}
 	if _, err := files.Get(ctx, store.taskKey("a", tasks[0].ID)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("late completion resurrected purged task: %v", err)
+	}
+}
+
+func TestObjectBackupCompletesWithSingleReadSlot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	remoteURL, entered, resume := pausableObjectBackupServer(t)
+	files := openEmptyDirectoryTestStore(t, t.TempDir())
+	store := NewTenantStore(NewReadProtectedObjectStore(files, ReadProtectionConfig{MaxConcurrent: 1}), "test")
+	defer func() {
+		resume()
+		if err := store.ShutdownTasks(context.Background()); err != nil {
+			t.Error(err)
+		}
+	}()
+	var err error
+	store.Backups, err = backupstore.New(ctx, backupstore.Config{Bucket: "test-backups", Endpoint: remoteURL, Region: "us-east-1", AccessKeyID: "test", SecretAccessKey: "test", PathStyle: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Commit(ctx, "source", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:one", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	task, err := store.StartTask(ctx, "source", TaskTypeTenantBackup, map[string]any{"destination": "object"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("backup could not reach the upload while taking its running checkpoint")
+	}
+	// Once the transfer starts, a tenant replacement can acquire the gate.
+	release, err := store.lockReadViews(ctx, "source", true)
+	if err != nil {
+		t.Fatalf("upload kept the tenant read view pinned: %v", err)
+	}
+	release()
+	resume()
+	got := waitForTask(t, ctx, store, "source", task.ID)
+	if got.Status != TaskStatusSucceeded {
+		t.Fatalf("backup could not persist its completion: %+v", got)
+	}
+	if _, err := store.Backups.Verify(ctx, stringTaskParam(got.Result, "backup_key")); err != nil {
+		t.Fatalf("uploaded backup failed verification: %v", err)
 	}
 }
 

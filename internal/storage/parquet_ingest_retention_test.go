@@ -129,6 +129,7 @@ func TestIngestReceiptGCHintFallsBackAndPreservesValidation(t *testing.T) {
 			ctx := ReplicatedContext(context.Background(), "retention-test", now)
 			store := NewTenantStore(NewMemoryStore(), "test")
 			record := receiptGCFixture(mode, now.Add(-2*time.Hour))
+			putReceiptGCCollectorStatus(t, store, record)
 			data := retentionReceiptFixture(t, record, mode)
 			_, decodeErr := decodeParquetIngestRecord(ctx, data)
 			if (mode == "bad-hash") != (decodeErr != nil) {

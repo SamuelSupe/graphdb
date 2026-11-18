@@ -127,7 +127,7 @@ type TenantStore struct {
 	MetadataRecoveryLogger   IngestLogger
 	purgeTombstoneCache      map[string]cachedTenantPurgeTombstone
 	sourcePolicyCache        map[string]cachedSourcePolicy
-	tenantConfigCache        map[string]cachedTenantConfig
+	tenantConfigCache        map[string]*cachedTenantConfig
 	indexCatalogCache        map[string]cachedIndexCatalog
 	indexCatalogLoads        map[string]*indexCatalogLoad
 	indexUpdateMu            sync.Mutex
@@ -183,6 +183,7 @@ type TenantStore struct {
 	ingestBarrier      func(context.Context, string) error
 	ingestReceiptMu    sync.RWMutex
 	ingestReceiptGuard func(string, IngestRequest) bool
+	offlineIngestWAL   offlineIngestWAL
 }
 
 type loadedGraph struct {
@@ -227,7 +228,7 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		tenantMetadataCache:      map[string]*cachedTenantMetadata{},
 		purgeTombstoneCache:      map[string]cachedTenantPurgeTombstone{},
 		sourcePolicyCache:        map[string]cachedSourcePolicy{},
-		tenantConfigCache:        map[string]cachedTenantConfig{},
+		tenantConfigCache:        map[string]*cachedTenantConfig{},
 		indexCatalogCache:        map[string]cachedIndexCatalog{},
 		indexCatalogLoads:        map[string]*indexCatalogLoad{},
 		indexUpdateTails:         map[string]chan struct{}{},

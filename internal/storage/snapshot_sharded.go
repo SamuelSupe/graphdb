@@ -534,17 +534,18 @@ func (s *TenantStore) readSnapshotEntityPage(ctx context.Context, tenantID strin
 		}
 	}
 	started := time.Now()
-	reader, err := openFileReader(ctx, s.Objects, spec.Key)
-	stats.objectLoadDuration = time.Since(started)
+	decodeStats := &parquetDecodeTraceStats{}
+	decodeCtx, reader, err := openParquetDecodeReader(withParquetDecodeTraceStats(ctx, decodeStats), s.Objects, spec.Key)
+	_, stats.decodeWait = decodeStats.snapshot()
+	stats.decodeDuration = stats.decodeWait
+	stats.objectLoadDuration = time.Since(started) - stats.decodeWait
 	if err != nil {
 		return EntityPageData{}, stats, err
 	}
 	defer reader.Close()
 	started = time.Now()
-	decodeStats := &parquetDecodeTraceStats{}
-	page, err := decodeParquetEntityPageReader(withParquetDecodeTraceStats(ctx, decodeStats), reader, tenantID, spec.Shard, version)
-	stats.decodeDuration = time.Since(started)
-	_, stats.decodeWait = decodeStats.snapshot()
+	page, err := decodeParquetEntityPageReader(decodeCtx, reader.source, tenantID, spec.Shard, version)
+	stats.decodeDuration += time.Since(started)
 	if err == nil && shardedEntityPageReadable(page, tenantID, version, spec) {
 		s.putCachedEntityPage(tenantID, version, spec.Key, spec.ContentHash, schemaHash, page, "")
 	}
@@ -587,17 +588,18 @@ func (s *TenantStore) readSnapshotEdgeShard(ctx context.Context, tenantID string
 		}
 	}
 	started := time.Now()
-	reader, err := openFileReader(ctx, s.Objects, spec.Key)
-	stats.objectLoadDuration = time.Since(started)
+	decodeStats := &parquetDecodeTraceStats{}
+	decodeCtx, reader, err := openParquetDecodeReader(withParquetDecodeTraceStats(ctx, decodeStats), s.Objects, spec.Key)
+	_, stats.decodeWait = decodeStats.snapshot()
+	stats.decodeDuration = stats.decodeWait
+	stats.objectLoadDuration = time.Since(started) - stats.decodeWait
 	if err != nil {
 		return EdgeShardData{}, stats, err
 	}
 	defer reader.Close()
 	started = time.Now()
-	decodeStats := &parquetDecodeTraceStats{}
-	shard, err := decodeParquetEdgeShardReader(withParquetDecodeTraceStats(ctx, decodeStats), reader, tenantID, spec.RelationType, spec.Shard, version)
-	stats.decodeDuration = time.Since(started)
-	_, stats.decodeWait = decodeStats.snapshot()
+	shard, err := decodeParquetEdgeShardReader(decodeCtx, reader.source, tenantID, spec.RelationType, spec.Shard, version)
+	stats.decodeDuration += time.Since(started)
 	if err == nil && spec.ContentHash != "" && shardedEdgeShardReadable(shard, tenantID, version, spec) {
 		s.putSnapshotEdgeShard(key, shard)
 	}

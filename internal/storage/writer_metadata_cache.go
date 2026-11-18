@@ -19,9 +19,11 @@ type cachedSourcePolicy struct {
 }
 
 type cachedTenantConfig struct {
-	config     TenantConfig
-	configured bool
-	meta       ObjectMeta
+	ready          bool
+	indexGCEnabled bool
+	config         TenantConfig
+	configured     bool
+	meta           ObjectMeta
 }
 
 type cachedTenantMetadata struct {
@@ -61,21 +63,33 @@ func (s *TenantStore) deleteCachedSourcePolicy(tenantID string) {
 	delete(s.sourcePolicyCache, tenantID)
 }
 
-func (s *TenantStore) getCachedTenantConfig(tenantID string) (TenantConfig, bool, ObjectMeta, bool) {
+// Missing config reads also get an identity. A concurrent config write, restore
+// or eviction replaces it so a slow read cannot refill the cache with old policy.
+func (s *TenantStore) tenantConfigReadToken(tenant string) *cachedTenantConfig {
 	s.lockMu.Lock()
 	defer s.lockMu.Unlock()
-	cached, ok := s.tenantConfigCache[tenantID]
-	if !ok {
-		return TenantConfig{}, false, ObjectMeta{}, false
+	if token := s.tenantConfigCache[tenant]; token != nil {
+		return token
 	}
-	return cached.config, cached.configured, cached.meta, true
+	evictOneCacheEntry(s.tenantConfigCache, tenant, maxWriterMetadataCacheEntries)
+	token := &cachedTenantConfig{}
+	s.tenantConfigCache[tenant] = token
+	return token
 }
 
-func (s *TenantStore) setCachedTenantConfig(tenantID string, config TenantConfig, configured bool, meta ObjectMeta) {
+func newCachedTenantConfig(config TenantConfig, configured bool, meta ObjectMeta) *cachedTenantConfig {
+	return &cachedTenantConfig{config: config, configured: configured, meta: meta, ready: true, indexGCEnabled: config.Maintenance.indexCandidateGCEnabled()}
+}
+
+func (s *TenantStore) setCachedTenantConfig(tenant string, config TenantConfig, configured bool, meta ObjectMeta) {
+	cached := newCachedTenantConfig(config, configured, meta)
 	s.lockMu.Lock()
-	defer s.lockMu.Unlock()
-	evictOneCacheEntry(s.tenantConfigCache, tenantID, maxWriterMetadataCacheEntries)
-	s.tenantConfigCache[tenantID] = cachedTenantConfig{config: config, configured: configured, meta: meta}
+	evictOneCacheEntry(s.tenantConfigCache, tenant, maxWriterMetadataCacheEntries)
+	s.tenantConfigCache[tenant] = cached
+	s.lockMu.Unlock()
+	if !cached.indexGCEnabled {
+		s.indexGCCandidates.discardTenant(tenant)
+	}
 }
 
 func (s *TenantStore) deleteCachedTenantConfig(tenantID string) {

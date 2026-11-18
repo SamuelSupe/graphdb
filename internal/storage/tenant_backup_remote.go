@@ -76,17 +76,20 @@ func (s *TenantStore) tenantObjectBackupTask(ctx context.Context, task Task) (ma
 	// The durable file is the upload source; do not retain its decoded graph
 	// for the duration of a potentially slow network transfer.
 	record = TenantBackupRecord{}
+	// Task checkpoints read from the same bounded object store. Write the
+	// running checkpoint before taking a read slot for the upload.
+	if err := s.updateTaskActionProgress(ctx, task, "backup_upload", 3, 5, taskActionUpdate{ID: "publish_object_backup", Status: "running", Input: map[string]any{"backup_key": uri}}, nil); err != nil {
+		return nil, "", err
+	}
 	source, err := openFileReader(ctx, s.Objects, resultKey)
 	if err != nil {
 		return nil, "", err
 	}
-	defer source.Close()
+	closeSource := sync.OnceValue(source.Close)
+	defer closeSource()
 	size, err := source.Seek(0, io.SeekEnd)
 	if err != nil {
-		return nil, "", err
-	}
-	if err := s.updateTaskActionProgress(ctx, task, "backup_upload", 3, 5, taskActionUpdate{ID: "publish_object_backup", Status: "running", Input: map[string]any{"backup_key": uri}}, nil); err != nil {
-		return nil, "", err
+		return nil, "", errors.Join(err, closeSource())
 	}
 	release()
 	if admission, ok := ctx.Value(taskIngestAdmissionKey{}).(*taskExecutionAdmission); ok {
@@ -96,11 +99,12 @@ func (s *TenantStore) tenantObjectBackupTask(ctx context.Context, task Task) (ma
 	if hasReplicated {
 		entry = replicated
 		if entry.TenantID != manifest.TenantID || entry.BackupID != manifest.BackupID || entry.Version != manifest.Version {
-			return nil, "", fmt.Errorf("replicated object backup identity mismatch")
+			err = fmt.Errorf("replicated object backup identity mismatch")
 		}
 	} else {
 		entry, err = s.Backups.Publish(ctx, manifest, io.NewSectionReader(source, 0, size))
 	}
+	err = errors.Join(err, closeSource())
 	if err != nil {
 		_ = s.updateTaskActionProgress(context.WithoutCancel(ctx), task, "backup_upload", 3, 5, taskActionUpdate{ID: "publish_object_backup", Err: err}, nil)
 		return nil, "", err

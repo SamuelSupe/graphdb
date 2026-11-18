@@ -47,6 +47,10 @@ func (s *TenantStore) enqueueObsoleteIndexObjects(ctx context.Context, tenant st
 	if !s.indexCandidateGCEnabled(ctx) || ValidateTenantID(tenant) != nil {
 		return
 	}
+	policy, err := s.tenantConfigForWrite(ctx, tenant)
+	if err != nil || !policy.indexGCEnabled {
+		return // Hints are optional; the catalog CAS has already succeeded.
+	}
 	// Heartbeats usually replace only one page and a few field shards. First
 	// collect changes within corresponding logical specs, then remove every
 	// still-referenced physical key. This avoids a full-catalog keep map on
@@ -119,18 +123,48 @@ func (s *TenantStore) enqueueObsoleteIndexObjects(ctx context.Context, tenant st
 			delete(candidates, object.Key)
 		}
 	}
-	for key := range candidates {
-		s.indexGCCandidates.add(tenant, key)
-	}
-	// Publication may unblock an existing version/root waiter even when no
-	// new obsolete object was produced. Notification does not scan the queue.
-	s.indexGCCandidates.published(tenant, current.Version)
-	if omitted > 0 {
-		q := &s.indexGCCandidates
+	s.publishIndexGCCandidates(tenant, policy, candidates, omitted, current.Version)
+}
+
+// Config publication clears disabled queues after installing the new cache
+// entry. Check that entry while owning the queue: an older catalog diff cannot
+// refill freed capacity after disable, even if the tenant has since re-enabled.
+func (s *TenantStore) publishIndexGCCandidates(tenant string, policy *cachedTenantConfig, candidates map[string]struct{}, omitted uint64, version int64) {
+	q := &s.indexGCCandidates
+	addBatch := func(keys []string, last bool) bool {
 		q.mu.Lock()
-		q.dropped += omitted
-		q.mu.Unlock()
+		defer q.mu.Unlock()
+		s.lockMu.Lock()
+		current := s.tenantConfigCache[tenant] == policy
+		s.lockMu.Unlock()
+		if !current {
+			return false
+		}
+		for _, key := range keys {
+			q.addLocked(tenant, key)
+		}
+		if last {
+			// A publication may also unblock a version or root waiter.
+			q.publishedLocked(tenant, version)
+			q.dropped += omitted
+		}
+		return true
 	}
+	// Large rebuilds share the process queue fairly with workers and other
+	// writers. Revalidate after every handoff; do not retain a list of all keys.
+	var batch [indexGCCandidateBatchSize]string
+	n := 0
+	for key := range candidates {
+		if n == len(batch) {
+			if !addBatch(batch[:], false) {
+				return
+			}
+			n = 0
+		}
+		batch[n] = key
+		n++
+	}
+	addBatch(batch[:n], true)
 }
 
 func (s *TenantStore) IndexCandidateGCWake() <-chan struct{} {

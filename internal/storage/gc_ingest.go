@@ -38,6 +38,7 @@ func (s *TenantStore) cleanupIngestRecordsLocked(ctx context.Context, tenantID s
 	now := mutationTime(ctx)
 	receiptCutoff := now.Add(-options.IngestReceiptMaxAge)
 	deadLetterCutoff := now.Add(-options.DeadLetterMaxAge)
+	var collectorHistory gcCollectorHistory
 	for _, object := range objects {
 		if err := checkpoint.visit(object); err != nil {
 			return report, err
@@ -64,7 +65,15 @@ func (s *TenantStore) cleanupIngestRecordsLocked(ctx context.Context, tenantID s
 			if !s.expiredSuccessfulIngestReceipt(tenantID, object.Key, record, receiptCutoff) {
 				continue
 			}
-			if s.ingestReceiptInUse(tenantID, record.Request) {
+			keep, err := collectorHistory.required(ctx, s, tenantID, object.Key, record)
+			if err != nil {
+				return report, err
+			}
+			if keep {
+				checkpoint.recordObject(object.Key, "kept_collector_history")
+				continue
+			}
+			if s.ingestReceiptInUse(tenantID, record.Request) || options.offlineReceipts.inUse(tenantID, record.Request) {
 				checkpoint.deferRecheck(object.Key)
 				continue
 			}
@@ -143,7 +152,36 @@ func (s *TenantStore) expiredSuccessfulIngestReceipt(tenantID, key string, recor
 			key == s.legacyIngestIdempotencyKey(tenantID, record.Request.Source, record.Request.IdempotencyKey))
 }
 
-func (s *TenantStore) validatePreparedIngestReceiptDeletion(ctx context.Context, tenantID, key string, task Task) error {
+// Canonical batches supply the cursor and cumulative totals until the collector
+// has a durable status. Adjacent batches of one collector share a single read.
+type gcCollectorHistory struct {
+	key    string
+	status CollectorStatus
+}
+
+func (h *gcCollectorHistory) required(ctx context.Context, store *TenantStore, tenant, key string, record IngestBatchRecord) (bool, error) {
+	req := record.Request
+	if key != store.ingestBatchKey(tenant, req.Source, req.CollectorID, req.BatchID) {
+		return false, nil
+	}
+	statusKey := store.collectorStatusKey(tenant, req.Source, req.CollectorID)
+	if h.key != statusKey {
+		status, _, err := store.loadCollectorStatusWithMeta(ctx, tenant, req.Source, req.CollectorID)
+		if err != nil {
+			return true, err
+		}
+		h.key, h.status = statusKey, status
+	}
+	if h.status.LastBatchID == "" || h.status.LastVersion < record.Result.Version || h.status.LastFinishedAt.Before(record.FinishedAt) {
+		return true, nil
+	}
+	// Logical no-ops can share both a commit version and a replicated timestamp.
+	// In that tie only the batch explicitly named by the checkpoint is proven.
+	return h.status.LastVersion == record.Result.Version && h.status.LastFinishedAt.Equal(record.FinishedAt) &&
+		h.status.LastBatchID != record.Result.BatchID, nil
+}
+
+func (s *TenantStore) validatePreparedIngestReceiptDeletion(ctx context.Context, tenantID, key string, task Task, history *gcCollectorHistory) error {
 	maxAge := gcOptionsFromTask(task.Params).IngestReceiptMaxAge
 	if maxAge <= 0 {
 		return fmt.Errorf("%w: receipt deletion requires a positive retention", ErrConflict)
@@ -157,6 +195,13 @@ func (s *TenantStore) validatePreparedIngestReceiptDeletion(ctx context.Context,
 	}
 	if !s.expiredSuccessfulIngestReceipt(tenantID, key, record, task.StartedAt.Add(-maxAge)) || s.ingestReceiptInUse(tenantID, record.Request) {
 		return fmt.Errorf("%w: ingest receipt changed during maintenance preparation", ErrConflict)
+	}
+	keep, err := history.required(ctx, s, tenantID, key, record)
+	if err != nil {
+		return err
+	}
+	if keep {
+		return fmt.Errorf("prepared GC would delete collector history %q", key)
 	}
 	return nil
 }

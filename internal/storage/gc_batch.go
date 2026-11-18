@@ -17,6 +17,16 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 	if options.IngestReceiptMaxAge < 0 {
 		return GCReport{}, fmt.Errorf("%w: ingest receipt max age must be non-negative", ErrInvalidArgument)
 	}
+	if options.IngestReceiptMaxAge > 0 && s.offlineIngestWAL.dir != "" {
+		pending, lock, err := s.offlineIngestWAL.inspect(ctx, tenantID)
+		if err != nil {
+			return GCReport{}, fmt.Errorf("inspect ingest WAL for offline receipt GC: %w", err)
+		}
+		if lock != nil {
+			defer lock.Close()
+		}
+		options.offlineReceipts = pending
+	}
 	started := time.Now()
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.gc", tenantTraceAttr(tenantID))
 	changes := &gcFileChanges{}
@@ -67,16 +77,16 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 	cache := &gcAdjacencyCache{}
 	options.retainedAdjacency = cache
 	prefix := s.tenantObjectPrefix(tenantID)
-	stop := s.localFileStore().OnChange(func(key string) {
+	stop := files.OnChange(func(key string) {
 		if !strings.HasPrefix(key, prefix) {
 			return
 		}
 		name := strings.TrimPrefix(key, prefix)
-		if name == "manifest.parquet" || name == "metadata.parquet" || strings.HasSuffix(name, "/catalog.parquet") || strings.HasSuffix(name, "/catalog.json") {
+		if root, historical := gcRootFile(key, name); root {
 			// Historical removal cannot introduce a reference. GC itself removes
 			// catalogs; treating those deletions as publication defeats the mark cache.
-			if strings.HasPrefix(name, "indexes/parquet/versions/") || strings.HasPrefix(name, "snapshots/sharded/") {
-				if filename, err := s.localFileStore().path(key); err == nil {
+			if historical {
+				if filename, err := files.path(key); err == nil {
 					if _, err = os.Lstat(filename); os.IsNotExist(err) {
 						return
 					}
@@ -98,13 +108,15 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 	if !options.replicated {
 		options.listBefore = time.Now()
 		options.deferListings = true
-		enumeration = s.localFileStore().gcEnumeration.acquire(prefix, options, options.listBefore)
+		enumeration = files.gcEnumeration.acquire(prefix, options, options.listBefore)
 		if enumeration != nil {
 			options.listBefore = enumeration.session.before
-			ctx = context.WithValue(ctx, gcEnumerationKey{}, enumeration)
+			options.candidateEnumeration = enumeration
 		}
 	}
-	ctx = context.WithValue(ctx, fileListDirectoriesKey{}, make(fileListDirectories))
+	if enumeration == nil {
+		options.candidateDirectories = make(fileListDirectories)
+	}
 	var admission *taskExecutionAdmission
 	if parent, ok := ctx.Value(taskIngestAdmissionKey{}).(*taskExecutionAdmission); ok {
 		parent.release()

@@ -604,44 +604,9 @@ func ingestRecordRequestEqualIgnoringBatch(stored IngestRequest, incoming Ingest
 }
 
 func (s *TenantStore) saveCollectorStatus(ctx context.Context, tenantID string, request IngestRequest, result IngestResult, started time.Time, finished time.Time) error {
-	unlock, err := s.lockCollectorStatus(ctx, tenantID, request.Source, request.CollectorID)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	if !s.MaterializeCollectorStatus {
-		return s.cacheCollectorStatusFromBatches(ctx, tenantID, request, result, started, finished)
-	}
-	key := s.collectorStatusKey(tenantID, request.Source, request.CollectorID)
-	for attempt := 0; attempt < s.retryCount(); attempt++ {
-		status, meta, ok := s.getCachedCollectorStatus(key)
-		migrated := false
-		if !ok {
-			var err error
-			status, meta, migrated, err = s.ensureMaterializedCollectorStatus(ctx, tenantID, request.Source, request.CollectorID)
-			if err != nil {
-				return err
-			}
-		}
-		if migrated || collectorStatusCoversResult(status, result) {
-			return nil
-		}
-		applyCollectorStatusResult(&status, tenantID, request, result, started, finished)
-		if nextMeta, err := s.putCollectorStatusWithMeta(ctx, key, status, meta); err == nil {
-			s.setCachedCollectorStatus(key, status, nextMeta)
-			return nil
-		} else if !errors.Is(err, ErrConflict) {
-			return err
-		}
-		s.deleteCachedCollectorStatus(key)
-		if attempt+1 >= s.retryCount() {
-			break
-		}
-		if err := retryDelay(ctx, attempt); err != nil {
-			return err
-		}
-	}
-	return fmt.Errorf("%w: collector status for source %q collector %q changed while publishing", ErrConflict, request.Source, request.CollectorID)
+	return s.saveCollectorStatusBatch(ctx, tenantID, []ingestCollectorStatusUpdate{{
+		request: request, result: result, started: started, finished: finished,
+	}})
 }
 
 type ingestCollectorStatusUpdate struct {
@@ -660,14 +625,6 @@ func (s *TenantStore) saveCollectorStatusBatch(
 		return nil
 	}
 	first := updates[0]
-	if !s.MaterializeCollectorStatus {
-		for _, update := range updates {
-			if err := s.saveCollectorStatus(ctx, tenantID, update.request, update.result, update.started, update.finished); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
 	for _, update := range updates[1:] {
 		if update.request.Source != first.request.Source || update.request.CollectorID != first.request.CollectorID {
 			return fmt.Errorf("collector status batch contains multiple collectors")
@@ -678,6 +635,13 @@ func (s *TenantStore) saveCollectorStatusBatch(
 		return err
 	}
 	defer unlock()
+	checkpointed, err := s.usesCollectorCheckpoint(ctx, tenantID, first.request.Source, first.request.CollectorID)
+	if err != nil {
+		return err
+	}
+	if !checkpointed {
+		return s.cacheCollectorStatusFromBatches(ctx, tenantID, updates)
+	}
 	key := s.collectorStatusKey(tenantID, first.request.Source, first.request.CollectorID)
 	for attempt := 0; attempt < s.retryCount(); attempt++ {
 		status, meta, ok := s.getCachedCollectorStatus(key)
@@ -729,7 +693,11 @@ func (s *TenantStore) repairCollectorStatusAfterSkip(ctx context.Context, tenant
 		return err
 	}
 	defer unlock()
-	if !s.MaterializeCollectorStatus {
+	checkpointed, err := s.usesCollectorCheckpoint(ctx, tenantID, record.Request.Source, record.Request.CollectorID)
+	if err != nil {
+		return err
+	}
+	if !checkpointed {
 		return s.repairCachedCollectorStatusFromBatches(ctx, tenantID, record)
 	}
 	request := record.Request
@@ -788,7 +756,11 @@ func (s *TenantStore) GetCollectorStatus(ctx context.Context, tenantID string, s
 	if status, _, ok := s.getCachedCollectorStatus(key); ok {
 		return status, nil
 	}
-	if !s.MaterializeCollectorStatus {
+	checkpointed, err := s.usesCollectorCheckpoint(ctx, tenantID, source, collectorID)
+	if err != nil {
+		return CollectorStatus{}, err
+	}
+	if !checkpointed {
 		status, err := s.deriveCollectorStatusFromBatches(ctx, tenantID, source, collectorID)
 		if err == nil {
 			s.setCachedCollectorStatus(key, status, ObjectMeta{Key: key})

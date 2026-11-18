@@ -168,6 +168,17 @@ func (s *TenantStore) protectCatalogObjects(tenant string, catalog IndexCatalog)
 	}
 }
 
+func gcRootFile(key, tenantRelative string) (root, historical bool) {
+	if tenantRelative == "manifest.parquet" || tenantRelative == "metadata.parquet" {
+		return true, false
+	}
+	if strings.HasPrefix(tenantRelative, "indexes/parquet/versions/") {
+		return isVersionedIndexCatalogKey(key) || strings.HasSuffix(tenantRelative, "/catalog.json"), true
+	}
+	root = strings.HasSuffix(tenantRelative, "/catalog.parquet") || strings.HasSuffix(tenantRelative, "/catalog.json")
+	return root, root && strings.HasPrefix(tenantRelative, "snapshots/sharded/")
+}
+
 func (r *fileRuntime) invalidateViewFile(key string, removed bool) {
 	for end := strings.LastIndexByte(key, '/'); end >= 0; end = strings.LastIndexByte(key[:end], '/') {
 		view := r.views[key[:end+1]]
@@ -175,12 +186,9 @@ func (r *fileRuntime) invalidateViewFile(key string, removed bool) {
 			continue
 		}
 		delete(view.retired, key)
-		name := key[end+1:]
-		catalog := strings.HasSuffix(name, "/catalog.parquet") || strings.HasSuffix(name, "/catalog.json")
 		// Removing historical catalogs cannot introduce a reference. Keep
 		// publication invalidation, including version aliases and failed writes.
-		historicalRemoval := removed && (strings.HasPrefix(name, "indexes/parquet/versions/") || strings.HasPrefix(name, "snapshots/sharded/"))
-		if name == "manifest.parquet" || (catalog && !historicalRemoval) || name == "metadata.parquet" {
+		if root, historical := gcRootFile(key, key[end+1:]); root && !(historical && removed) {
 			view.rootGeneration++
 		}
 	}

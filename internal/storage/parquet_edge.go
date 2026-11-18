@@ -700,13 +700,7 @@ func (s *TenantStore) loadParquetEdgeShardObject(ctx context.Context, tenantID s
 	}
 	key := firstIndexObjectKey(spec.Objects, "shard", s.parquetEdgeShardVersionKey(tenantID, version, spec.RelationType, spec.Shard))
 	if exclusiveFileStore(s.Objects) != nil {
-		releaseDecode, err := acquireParquetDecode(ctx)
-		if err != nil {
-			return EdgeShardData{}, false, err
-		}
-		defer releaseDecode()
-		ctx = context.WithValue(ctx, parquetDecodeAdmissionKey{}, true)
-		reader, err := openFileReader(ctx, s.Objects, key)
+		ctx, reader, err := openParquetDecodeReader(ctx, s.Objects, key)
 		if errors.Is(err, ErrNotFound) {
 			return EdgeShardData{}, false, nil
 		}
@@ -714,7 +708,7 @@ func (s *TenantStore) loadParquetEdgeShardObject(ctx context.Context, tenantID s
 			return EdgeShardData{}, false, err
 		}
 		defer reader.Close()
-		shard, err := decodeParquetEdgeShardReader(ctx, reader, tenantID, spec.RelationType, spec.Shard, 0)
+		shard, err := decodeParquetEdgeShardReader(ctx, reader.source, tenantID, spec.RelationType, spec.Shard, 0)
 		if err == nil {
 			shard.cacheVerified = edgeShardObjectMatchesCatalog(shard, spec, version)
 		}

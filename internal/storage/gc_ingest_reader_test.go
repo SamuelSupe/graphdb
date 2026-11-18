@@ -212,6 +212,7 @@ func TestLocalReceiptGCReaderPreservesValidationAndWAL(t *testing.T) {
 			store, files, probe, _ := newGCReceiptReadFixture(t)
 			ctx := context.Background()
 			record := receiptGCFixture(mode, time.Now().UTC().Add(-2*time.Hour))
+			putReceiptGCCollectorStatus(t, store, record)
 			switch mode {
 			case "foreign-tenant":
 				record.TenantID = "tenant-b"
@@ -288,6 +289,7 @@ func TestLocalReceiptGCReaderProtectsConcurrentReplacement(t *testing.T) {
 	store := NewTenantStore(objects, "test")
 	key := store.ingestBatchKey("tenant-a", "agent", "collector-a", "replace")
 	probe.key = key
+	putReceiptGCCollectorStatus(t, store, old)
 	oldData := retentionReceiptFixture(t, old, "current")
 	if err := files.Put(ctx, key, oldData); err != nil {
 		t.Fatal(err)

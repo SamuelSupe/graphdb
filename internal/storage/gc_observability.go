@@ -10,7 +10,7 @@ import (
 
 var gcObjectOutcomes = [...]string{
 	"visited", "deleted", "planned", "deferred_read_view", "deferred_root_changed", "deferred_recheck",
-	"kept_referenced", "kept_current_or_future", "kept_unrecognized", "kept_validation",
+	"kept_referenced", "kept_current_or_future", "kept_unrecognized", "kept_validation", "kept_collector_history",
 	"receipt_hint_hit", "receipt_hint_miss", "receipt_hint_retained", "receipt_full_decode",
 }
 

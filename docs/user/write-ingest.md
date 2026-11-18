@@ -342,7 +342,12 @@ removes an expired receipt, status returns `404` and its old identity may be
 treated as a new request. Complete upstream retries and status confirmation
 within the configured window. Receipts needed by accepted local WAL requests
 remain protected until completion. `/v1/commits` idempotency records are outside
-this policy. See [GC](tasks-maintenance.md#gc) for configuration.
+this policy. With `GRAPHDB_INGEST_COLLECTOR_STATUS_MATERIALIZED=false`, GraphDB
+keeps batch receipts for collectors without a persisted status to rebuild cursors
+and cumulative counts after restart. Separate idempotency-key copies can still
+expire. Collectors already using a persisted status continue updating it because
+older batches may have been reclaimed. GC removes expired per-collector batch
+receipts only after their persisted status covers them. See [GC](tasks-maintenance.md#gc) for configuration.
 
 ### Per-writer WAL CAS cohorts
 

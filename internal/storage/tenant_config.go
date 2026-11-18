@@ -236,15 +236,39 @@ func (s *TenantStore) effectiveBackpressureConfig(ctx context.Context, tenantID 
 }
 
 func (s *TenantStore) getTenantConfigForWrite(ctx context.Context, tenantID string) (TenantConfig, bool, ObjectMeta, error) {
-	if config, configured, meta, ok := s.getCachedTenantConfig(tenantID); ok {
-		return config, configured, meta, nil
-	}
-	config, configured, meta, err := s.getTenantConfigWithMeta(ctx, tenantID)
+	cached, err := s.tenantConfigForWrite(ctx, tenantID)
 	if err != nil {
 		return TenantConfig{}, false, ObjectMeta{}, err
 	}
-	s.setCachedTenantConfig(tenantID, config, configured, meta)
-	return config, configured, meta, nil
+	return cached.config, cached.configured, cached.meta, nil
+}
+
+func (s *TenantStore) tenantConfigForWrite(ctx context.Context, tenant string) (*cachedTenantConfig, error) {
+	for {
+		token := s.tenantConfigReadToken(tenant)
+		if token.ready {
+			return token, nil
+		}
+		config, configured, meta, err := s.getTenantConfigWithMeta(ctx, tenant)
+		if err != nil {
+			return nil, err
+		}
+		cached := newCachedTenantConfig(config, configured, meta)
+		s.lockMu.Lock()
+		if s.tenantConfigCache[tenant] == token {
+			s.tenantConfigCache[tenant] = cached
+			s.lockMu.Unlock()
+			return cached, nil
+		}
+		s.lockMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func (c TenantMaintenanceConfig) indexCandidateGCEnabled() bool {
+	return (c.GCIntervalSeconds == nil || *c.GCIntervalSeconds > 0) && boolPtrValue(c.CleanupIndexOrphans, true)
 }
 
 func applyTenantBackpressureConfig(base *BackpressureConfig, config TenantBackpressureConfig) {

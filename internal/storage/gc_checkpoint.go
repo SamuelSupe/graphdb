@@ -338,9 +338,8 @@ func (r *gcCheckpointRunner) loadListing(ctx context.Context, objects ObjectStor
 				return nil, "", errGCPaused
 			}
 			var err error
-			ctx = context.WithValue(ctx, fileListBeforeKey{}, r.options.listBefore)
 			page = gcListing{after: cursor, limit: limit}
-			page.items, page.next, err = listObjectPage(ctx, objects, prefix, cursor, limit)
+			page.items, page.next, err = listObjectPage(r.options.candidateListingContext(ctx), objects, prefix, cursor, limit)
 			if err != nil {
 				return nil, "", err
 			}

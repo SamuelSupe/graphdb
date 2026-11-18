@@ -23,9 +23,15 @@ func (s *TenantStore) checkPreparedIndexFiles(ctx context.Context, tenant string
 	}
 	removed := make(map[string]bool)
 	versionRoot := s.parquetVersionRootPrefix(tenant)
+	reverseCatalogKey := s.reverseIndexCatalogKey(tenant)
+	checkAdjacency := false
 	for _, key := range deleted {
+		if key == reverseCatalogKey {
+			return nil, fmt.Errorf("prepared maintenance removes the current reverse index catalog")
+		}
 		if key == catalogKey || strings.HasPrefix(key, versionRoot) {
 			removed[key] = true
+			checkAdjacency = checkAdjacency || isAdjacencyObjectKey(key)
 		}
 	}
 	if !published && len(removed) == 0 {
@@ -33,6 +39,11 @@ func (s *TenantStore) checkPreparedIndexFiles(ctx context.Context, tenant string
 	}
 	if removed[catalogKey] {
 		return nil, fmt.Errorf("prepared maintenance removes the current index catalog")
+	}
+	if checkAdjacency {
+		if err := s.checkPreparedAdjacencyDeletes(ctx, tenant, staged, removed); err != nil {
+			return nil, err
+		}
 	}
 	var data []byte
 	var err error

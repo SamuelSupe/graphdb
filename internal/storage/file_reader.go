@@ -68,6 +68,32 @@ func openFileReader(ctx context.Context, objects ObjectStore, key string) (fileR
 	return &managedFileReader{ReaderAtSeeker: bytes.NewReader(data), ctx: ctx, close: func() error { return nil }}, nil
 }
 
+type parquetDecodeFile struct {
+	source  borrowedParquetSource // Arrow may close the source; the caller owns the actual handle.
+	release func()
+}
+
+func (f *parquetDecodeFile) Close() error {
+	defer f.release()
+	return f.source.fileReader.Close()
+}
+
+// openParquetDecodeReader always takes decode admission before an object-read slot.
+// The caller owns both until Close; the nested decoder reuses the admission.
+func openParquetDecodeReader(ctx context.Context, objects ObjectStore, key string) (context.Context, *parquetDecodeFile, error) {
+	release, err := acquireParquetDecode(ctx)
+	if err != nil {
+		return ctx, nil, err
+	}
+	ctx = context.WithValue(ctx, parquetDecodeAdmissionKey{}, true)
+	reader, err := openFileReader(ctx, objects, key)
+	if err != nil {
+		release()
+		return ctx, nil, err
+	}
+	return ctx, &parquetDecodeFile{source: borrowedParquetSource{reader}, release: release}, nil
+}
+
 func (s *FileStore) OpenReader(ctx context.Context, key string) (result fileReader, err error) {
 	defer func() { recordReplicationFailure(ctx, err) }()
 	releaseOperation, operationErr := s.beginLifecycleOperation(ctx)
