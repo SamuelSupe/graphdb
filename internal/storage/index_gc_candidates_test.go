@@ -68,6 +68,11 @@ func (s *indexCandidateTestStore) DeleteConditional(ctx context.Context, key str
 
 func indexCandidateFixture(t *testing.T) (context.Context, *TenantStore, *indexCandidateTestStore, IndexCatalog) {
 	t.Helper()
+	return indexCandidateFixtureWithLayout(t, false)
+}
+
+func indexCandidateFixtureWithLayout(t *testing.T, flat bool) (context.Context, *TenantStore, *indexCandidateTestStore, IndexCatalog) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 	files, err := OpenFileStore(t.TempDir())
@@ -78,6 +83,7 @@ func indexCandidateFixture(t *testing.T) (context.Context, *TenantStore, *indexC
 	objects := &indexCandidateTestStore{FileStore: files, catalogKey: "test/tenants/tenant-a/indexes/catalog.parquet"}
 	store := NewTenantStore(objects, "test")
 	t.Cleanup(func() { _ = store.ShutdownTasks(context.Background()) })
+	store.WriteIndexFlatLayout = flat
 	store.WriteEntityRecords = false
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
 		UpsertCITypes: []graph.CIType{{Name: "host", Fields: map[string]graph.FieldSpec{
@@ -145,9 +151,41 @@ func indexCandidateReplacedKeys(t *testing.T, store *TenantStore, previous, curr
 	return keys
 }
 
+// Snapshot the published keys before running GC. GC marks both hash aliases,
+// but publication only creates the alias selected by the current layout.
+func indexCandidatePublishedKeys(t *testing.T, ctx context.Context, store *TenantStore, catalog IndexCatalog) map[string]struct{} {
+	t.Helper()
+	hash, err := indexCatalogContentHash(catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := indexObjectKeys(store, catalog.TenantID, catalog)
+	written := store.indexCatalogVersionHashKey(catalog.TenantID, catalog.Version, hash)
+	for _, key := range store.indexCatalogVersionHashKeys(catalog.TenantID, catalog.Version, hash) {
+		if _, err := store.Objects.Get(ctx, key); err != nil {
+			if key == written || !errors.Is(err, ErrNotFound) {
+				t.Fatalf("reading published catalog alias %q: %v", key, err)
+			}
+			delete(keys, key)
+		}
+	}
+	return keys
+}
+
 func TestIndexCandidateGCHeartbeatPublicationReclaimsWithoutListing(t *testing.T) {
-	ctx, store, objects, previous := indexCandidateFixture(t)
+	for _, previousFlat := range []bool{false, true} {
+		t.Run(fmt.Sprintf("previous_flat=%v", previousFlat), func(t *testing.T) {
+			testIndexCandidateGCHeartbeatPublication(t, previousFlat)
+		})
+	}
+}
+
+func testIndexCandidateGCHeartbeatPublication(t *testing.T, previousFlat bool) {
+	t.Helper()
+	ctx, store, objects, previous := indexCandidateFixtureWithLayout(t, previousFlat)
+	store.WriteIndexFlatLayout = !previousFlat
 	current := indexCandidateHeartbeat(t, ctx, store, 2)
+	liveKeys := indexCandidatePublishedKeys(t, ctx, store, current)
 	keys := indexCandidateReplacedKeys(t, store, previous, current)
 	for _, key := range keys {
 		if _, err := objects.Get(ctx, key); err != nil {
@@ -170,7 +208,7 @@ func TestIndexCandidateGCHeartbeatPublicationReclaimsWithoutListing(t *testing.T
 			t.Fatalf("replaced object %q survived cleanup: %v", key, err)
 		}
 	}
-	for key := range indexObjectKeys(store, "tenant-a", current) {
+	for key := range liveKeys {
 		if _, err := objects.Get(ctx, key); err != nil {
 			t.Fatalf("cleanup removed live object %q: %v", key, err)
 		}
@@ -246,6 +284,7 @@ func TestIndexCandidateGCRechecksReintroducedReference(t *testing.T) {
 
 func TestIndexCandidateGCFailedPublicationDoesNotEnqueue(t *testing.T) {
 	ctx, store, objects, previous := indexCandidateFixture(t)
+	liveKeys := indexCandidatePublishedKeys(t, ctx, store, previous)
 	if tenants := store.PendingIndexGCTenants(); len(tenants) != 0 {
 		t.Fatalf("fixture has stale candidates: %v", tenants)
 	}
@@ -260,7 +299,7 @@ func TestIndexCandidateGCFailedPublicationDoesNotEnqueue(t *testing.T) {
 	if tenants := store.PendingIndexGCTenants(); len(tenants) != 0 {
 		t.Fatalf("failed index publication queued live files: %v", tenants)
 	}
-	for key := range indexObjectKeys(store, "tenant-a", previous) {
+	for key := range liveKeys {
 		if _, err := objects.Get(ctx, key); err != nil {
 			t.Fatalf("failed publication lost prior object %q: %v", key, err)
 		}

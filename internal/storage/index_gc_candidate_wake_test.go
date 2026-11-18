@@ -24,6 +24,7 @@ func TestIndexCandidateGCReadViewReleaseWakesOnlySatisfiedBarrier(t *testing.T) 
 	}
 	defer release()
 	current := indexCandidateHeartbeat(t, ctx, store, 2)
+	liveKeys := indexCandidatePublishedKeys(t, ctx, store, current)
 	keys := indexCandidateReplacedKeys(t, store, previous, current)
 	objects.denyList.Store(true)
 	now := time.Now()
@@ -95,7 +96,7 @@ func TestIndexCandidateGCReadViewReleaseWakesOnlySatisfiedBarrier(t *testing.T) 
 	if err != nil || report.Pending != 0 || report.Checkpoint.Deleted < len(keys) {
 		t.Fatalf("satisfied barrier did not resume cleanup: report=%+v err=%v", report, err)
 	}
-	for key := range indexObjectKeys(store, "tenant-a", current) {
+	for key := range liveKeys {
 		if _, err := objects.Get(ctx, key); err != nil {
 			t.Fatalf("reader wake caused live object %q to be removed: %v", key, err)
 		}
@@ -135,6 +136,7 @@ func TestIndexCandidateGCCatalogAdvanceWithoutNewCandidatesWakesVersionRetry(t *
 	if _, err := store.putIndexCatalogWithMeta(ctx, "tenant-a", current, meta); err != nil {
 		t.Fatal(err)
 	}
+	liveKeys := indexCandidatePublishedKeys(t, ctx, store, current)
 	// Model the post-CAS notification shared by catalog publication paths.
 	// Every physical reference is retained, so this call adds no new hints.
 	store.enqueueObsoleteIndexObjects(ctx, "tenant-a", catalog, current)
@@ -155,7 +157,7 @@ func TestIndexCandidateGCCatalogAdvanceWithoutNewCandidatesWakesVersionRetry(t *
 	if _, err := objects.Get(ctx, key); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("fixture unexpectedly contains retired key: %v", err)
 	}
-	for key := range indexObjectKeys(store, "tenant-a", current) {
+	for key := range liveKeys {
 		if _, err := objects.Get(ctx, key); err != nil {
 			t.Fatalf("publication wake removed live object %q: %v", key, err)
 		}
