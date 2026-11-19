@@ -141,7 +141,7 @@ func (s *TenantStore) GetScanCursorBinding(ctx context.Context, tenantID string,
 		return binding, nil
 	}
 	s.lockMu.Unlock()
-	catalog, _, err := s.loadIndexCatalog(ctx, tenantID)
+	catalog, _, err := s.loadIndexCatalog(ctx, tenantID, false)
 	if err != nil {
 		return ScanCursorBinding{}, err
 	}

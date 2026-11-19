@@ -25,7 +25,12 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 		if lock != nil {
 			defer lock.Close()
 		}
-		options.offlineReceipts = pending
+		options.pendingReceipts = pending
+	} else if options.IngestReceiptMaxAge > 0 {
+		options.pendingReceipts, err = replicatedPendingReceipts(ctx, tenantID)
+		if err != nil {
+			return GCReport{}, err
+		}
 	}
 	started := time.Now()
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.gc", tenantTraceAttr(tenantID))

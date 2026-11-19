@@ -165,7 +165,7 @@ func TestCursorSnapshotReusesTrustedCatalogWithoutMetadataRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("catalog hash: %v", err)
 	}
-	store.setCachedIndexCatalog("tenant-a", catalog, ObjectMeta{Key: store.indexCatalogKey("tenant-a"), ETag: "trusted"})
+	store.setCachedIndexCatalogWithHash("tenant-a", catalog, ObjectMeta{Key: store.indexCatalogKey("tenant-a"), ETag: "trusted"}, hash)
 	reads.Reset()
 	got, err := store.GetIndexCatalogSnapshot(context.Background(), "tenant-a", catalog.Version, hash)
 	if err != nil {

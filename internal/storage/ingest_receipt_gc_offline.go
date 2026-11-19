@@ -7,11 +7,6 @@ import (
 	"os"
 )
 
-type offlineIngestReceipts struct {
-	identities map[string]bool
-	statusKeys map[string]bool
-}
-
 type offlineIngestWAL struct {
 	dir      string
 	required bool
@@ -23,17 +18,9 @@ func (s *TenantStore) ConfigureOfflineReceiptGC(walDir string, walRequired bool)
 	s.offlineIngestWAL = offlineIngestWAL{dir: walDir, required: walRequired}
 }
 
-func (p *offlineIngestReceipts) inUse(tenantID string, request IngestRequest) bool {
-	if p == nil {
-		return false
-	}
-	identity, aliasIdentity, statusKey := ingestReceiptLookupKeys(tenantID, request)
-	return p.identities[identity] || p.identities[aliasIdentity] || p.statusKeys[statusKey]
-}
-
 // The caller owns the data-directory lock. Hold the WAL's independent lock
 // through deletion as well, since an auxiliary WAL may live outside that directory.
-func (w offlineIngestWAL) inspect(ctx context.Context, tenantID string) (*offlineIngestReceipts, *os.File, error) {
+func (w offlineIngestWAL) inspect(ctx context.Context, tenantID string) (*PendingIngestReceipts, *os.File, error) {
 	info, err := os.Lstat(w.dir)
 	if !w.required && errors.Is(err, os.ErrNotExist) {
 		return nil, nil, nil // A direct-ingest store need not have a WAL.
@@ -62,14 +49,12 @@ func (w offlineIngestWAL) inspect(ctx context.Context, tenantID string) (*offlin
 		lock.Close()
 		return nil, nil, err
 	}
-	protected := &offlineIngestReceipts{identities: make(map[string]bool), statusKeys: make(map[string]bool)}
+	protected := &PendingIngestReceipts{}
 	for _, p := range recovery.pending {
 		if p.envelope.TenantID != tenantID {
 			continue
 		}
-		request := p.envelope.Request
-		protected.identities[ingestRequestIdentity(tenantID, request)] = true
-		protected.statusKeys[ingestStatusKey(tenantID, request.Source, request.CollectorID, request.BatchID)] = true
+		protected.Protect(tenantID, p.envelope.Request)
 	}
 	return protected, lock, nil
 }

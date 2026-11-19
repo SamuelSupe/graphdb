@@ -122,6 +122,8 @@ func (c *Cluster) propose(ctx context.Context, cmd command) ([]byte, error) {
 	defer release()
 	cmd.Role = c.App.replicationRole()
 	cmd.TupleIdentity = c.config.Protocol >= 4
+	// Keep replay of pre-fix GC commands on its original semantics.
+	cmd.GuardPendingReceipts = cmd.Kind == "task" || (cmd.Kind == "http" && !publicationCommand(cmd))
 	cmd.Prefix = c.App.Store.Prefix
 	c.App.mu.RLock()
 	layout := c.App.Store.IndexWriteLayout

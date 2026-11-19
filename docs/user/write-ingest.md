@@ -340,8 +340,12 @@ returns the stored result or identity conflict, and status lookup is unchanged.
 This policy does not remove failed or incomplete receipts. After GC physically
 removes an expired receipt, status returns `404` and its old identity may be
 treated as a new request. Complete upstream retries and status confirmation
-within the configured window. Receipts needed by accepted local WAL requests
-remain protected until completion. `/v1/commits` idempotency records are outside
+within the configured window. Receipt GC keeps the batch and idempotency records
+needed by pending local WAL or Raft-accepted requests until those requests finish.
+Raft also rechecks pending requests before publishing a prepared GC task. During
+a rolling upgrade, resume receipt GC once all replicas have upgraded and caught up.
+Replaying older GC commands preserves their original behavior.
+`/v1/commits` idempotency records are outside
 this policy. With `GRAPHDB_INGEST_COLLECTOR_STATUS_MATERIALIZED=false`, GraphDB
 keeps batch receipts for collectors without a persisted status to rebuild cursors
 and cumulative counts after restart. Separate idempotency-key copies can still

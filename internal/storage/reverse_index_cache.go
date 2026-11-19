@@ -13,11 +13,11 @@ type cachedReverseIndexCatalog struct {
 }
 
 type reverseIndexCatalogLoad struct {
-	done     chan struct{}
-	catalog  ReverseIndexCatalog
-	meta     ObjectMeta
-	err      error
-	canceled bool
+	done    chan struct{}
+	catalog ReverseIndexCatalog
+	meta    ObjectMeta
+	err     error
+	retry   bool
 }
 
 func (s *TenantStore) getCachedReverseIndexCatalogLocked(
@@ -36,6 +36,9 @@ func (s *TenantStore) loadReverseIndexCatalog(
 	tenantID string,
 ) (ReverseIndexCatalog, ObjectMeta, error) {
 	for {
+		if err := ctx.Err(); err != nil {
+			return ReverseIndexCatalog{}, ObjectMeta{}, err
+		}
 		s.lockMu.Lock()
 		if catalog, meta, ok := s.getCachedReverseIndexCatalogLocked(
 			tenantID, time.Now(),
@@ -47,7 +50,7 @@ func (s *TenantStore) loadReverseIndexCatalog(
 			s.lockMu.Unlock()
 			select {
 			case <-load.done:
-				if load.canceled && ctx.Err() == nil {
+				if load.retry {
 					continue
 				}
 				return copyReverseIndexCatalog(
@@ -68,6 +71,9 @@ func (s *TenantStore) loadReverseIndexCatalog(
 			tenantID, load, catalog, meta, err,
 			loadCanceledByContext(ctx, err),
 		)
+		if load.retry {
+			continue
+		}
 		return copyReverseIndexCatalog(load.catalog), load.meta, load.err
 	}
 }
@@ -81,6 +87,14 @@ func (s *TenantStore) finishReverseIndexCatalogLoad(
 	canceled bool,
 ) {
 	s.lockMu.Lock()
+	if s.reverseIndexCatalogLoads[tenantID] != load {
+		// A restore or publication detached this load. Its waiters should
+		// join the current load, and its result must not repopulate the cache.
+		load.retry = true
+		close(load.done)
+		s.lockMu.Unlock()
+		return
+	}
 	if cached, cachedMeta, ok := s.getCachedReverseIndexCatalogLocked(
 		tenantID, time.Now(),
 	); ok {
@@ -107,7 +121,7 @@ func (s *TenantStore) finishReverseIndexCatalogLoad(
 	load.catalog = copyReverseIndexCatalog(catalog)
 	load.meta = meta
 	load.err = err
-	load.canceled = canceled
+	load.retry = canceled
 	delete(s.reverseIndexCatalogLoads, tenantID)
 	close(load.done)
 	s.lockMu.Unlock()
@@ -128,20 +142,20 @@ func (s *TenantStore) setCachedReverseIndexCatalog(
 	catalog ReverseIndexCatalog,
 	meta ObjectMeta,
 ) {
-	s.setReverseIndexCatalogCacheEntry(tenantID, cachedReverseIndexCatalog{
+	entry := cachedReverseIndexCatalog{
 		catalog: copyReverseIndexCatalog(catalog),
 		meta:    meta,
 		checked: time.Now(),
-	})
-}
-
-func (s *TenantStore) setReverseIndexCatalogCacheEntry(
-	tenantID string,
-	entry cachedReverseIndexCatalog,
-) {
+	}
 	s.lockMu.Lock()
 	defer s.lockMu.Unlock()
+	delete(s.reverseIndexCatalogLoads, tenantID)
 	s.setReverseIndexCatalogCacheEntryLocked(tenantID, entry)
+}
+
+func (s *TenantStore) invalidateReverseIndexCatalogLocked(tenantID string) {
+	delete(s.reverseIndexCatalogCache, tenantID)
+	delete(s.reverseIndexCatalogLoads, tenantID)
 }
 
 func (s *TenantStore) setReverseIndexCatalogCacheEntryLocked(

@@ -10,13 +10,13 @@ import (
 
 // Read the replica as it would look after publication. A tombstone reached
 // through a retained root invalidates the whole delta before any file changes.
-type preparedAdjacencyObjects struct {
+type preparedIndexObjects struct {
 	ObjectStore
 	staged  map[string]string
 	removed map[string]bool
 }
 
-func (o preparedAdjacencyObjects) GetWithMeta(ctx context.Context, key string) ([]byte, ObjectMeta, error) {
+func (o preparedIndexObjects) GetWithMeta(ctx context.Context, key string) ([]byte, ObjectMeta, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, ObjectMeta{}, err
 	}
@@ -30,19 +30,41 @@ func (o preparedAdjacencyObjects) GetWithMeta(ctx context.Context, key string) (
 	return o.ObjectStore.GetWithMeta(ctx, key)
 }
 
-func (s *TenantStore) checkPreparedAdjacencyDeletes(ctx context.Context, tenant string, staged map[string]string, removed map[string]bool) error {
+func (s *TenantStore) checkPreparedEdgeDeletes(ctx context.Context, tenant string, staged map[string]string, removed map[string]bool, checkAdjacency bool) error {
 	// Bypass live caches so neither previously loaded nodes nor old catalog
 	// contents can hide a staged change. Share tree visits across all roots.
 	view := &TenantStore{
-		Objects:            preparedAdjacencyObjects{ObjectStore: s.Objects, staged: staged, removed: removed},
+		Objects:            preparedIndexObjects{ObjectStore: s.Objects, staged: staged, removed: removed},
 		parquetIndexLayout: s.parquetIndexLayout,
+	}
+	reverse, _, err := view.getReverseIndexCatalogWithMeta(ctx, tenant)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	for _, shard := range reverse.EdgeShards {
+		for _, object := range shard.Objects {
+			key := object.Key
+			if key == "" {
+				// Readers of a legacy single shard resolve an implicit nested key.
+				key = firstIndexObjectKey(shard.Objects, "shard", s.parquetEdgeShardVersionKey(tenant, reverse.Version, shard.RelationType, shard.Shard))
+			}
+			if removed[key] {
+				return fmt.Errorf("prepared maintenance removes referenced reverse index file %q", key)
+			}
+		}
+	}
+	if !checkAdjacency {
+		return nil
 	}
 	current, _, err := view.getIndexCatalogWithMeta(ctx, tenant)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return err
 	}
 	keep := make(map[string]struct{})
-	if err := view.markCurrentAdjacencyCatalogs(ctx, tenant, current, keep); err != nil {
+	if err := view.markAdjacencyCatalog(ctx, tenant, current.EdgeShards, keep); err != nil {
+		return err
+	}
+	if err := view.markAdjacencyCatalog(ctx, tenant, reverse.EdgeShards, keep); err != nil {
 		return err
 	}
 	prefix := s.parquetVersionRootPrefix(tenant)

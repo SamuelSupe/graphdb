@@ -18,63 +18,9 @@ import (
 
 func TestPreparedGCRechecksReplicaAdjacencyBeforePublish(t *testing.T) {
 	const tenant = "tenant-a"
-	const limit = 8 << 20
 	ctx := context.Background()
-	apply := func(s *TenantStore, index uint64, op func(context.Context) error) error {
-		_, err := s.localFileStore().ApplyReplicated(ctx, index, fmt.Sprint(index), time.Unix(int64(index), 0), func(ac context.Context) ([]byte, error) {
-			return nil, op(ac)
-		})
-		return err
-	}
-	replica := func(adjacency bool) (*TenantStore, Task) {
-		t.Helper()
-		files, err := OpenFileStore(t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { files.Close() })
-		if err := files.RequireReplicatedWrites(); err != nil {
-			t.Fatal(err)
-		}
-		s := NewTenantStoreWithOptions(files, "test", TenantStoreOptions{InstanceID: "replicated"})
-		t.Cleanup(func() { s.ShutdownTasks(ctx) })
-		s.ReplicationMode = true
-		s.WriteIndexRangePages = true
-		s.WriteIndexAdjacencyPages = adjacency
-		if err := apply(s, 1, func(ac context.Context) error {
-			_, err := s.Commit(ac, tenant, graph.Mutations{
-				UpsertEntities:      []graph.Entity{{ID: "host:a", Kind: "host"}, {ID: "host:b", Kind: "host"}},
-				UpsertEdges:         []graph.Edge{{Type: "links", From: "host:a", To: "host:b"}},
-				UpsertRelationTypes: []graph.RelationType{{Name: "links", FromKind: "host", ToKind: "host", Cardinality: graph.ManyToMany}},
-			}, CommitOptions{})
-			return err
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if err := apply(s, 2, func(ac context.Context) error { _, err := s.RebuildIndexes(ac, tenant); return err }); err != nil {
-			t.Fatal(err)
-		}
-		if err := apply(s, 3, func(ac context.Context) error {
-			_, err := s.Commit(ac, tenant, graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:c", Kind: "host"}}}, CommitOptions{})
-			return err
-		}); err != nil {
-			t.Fatal(err)
-		}
-		var task Task
-		if err := apply(s, 4, func(ac context.Context) error {
-			var err error
-			task, err = s.StartTask(ac, tenant, TaskTypeGC, map[string]any{"cleanup_index_orphans": true})
-			return err
-		}); err != nil {
-			t.Fatal(err)
-		}
-		return s, task
-	}
-	leader, task := replica(false)
-	follower, followerTask := replica(true)
-	if task.ID != followerTask.ID {
-		t.Fatal("expected matching replicated tasks")
-	}
+	leader := newPreparedGCReplica(t, tenant, true, false)
+	follower := newPreparedGCReplica(t, tenant, true, true)
 	catalog, err := follower.GetIndexCatalog(ctx, tenant)
 	if err != nil || len(catalog.EdgeShards) != 1 || catalog.EdgeShards[0].AdjacencyRoot == nil {
 		t.Fatalf("missing follower's current adjacency root: %v", err)
@@ -84,12 +30,131 @@ func TestPreparedGCRechecksReplicaAdjacencyBeforePublish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Logical graph and base token match, but old replicas could choose a
-	// different physical layout. This file is an orphan only on the leader.
-	for _, s := range []*TenantStore{leader, follower} {
-		if err := apply(s, 5, func(ac context.Context) error { return s.Objects.Put(ac, key, payload) }); err != nil {
+	// The old layouts can have different current roots for the same graph.
+	for _, replica := range []*TenantStore{leader, follower} {
+		if err := applyPreparedGCEntry(replica, 3, func(ac context.Context) error {
+			return replica.Objects.Put(ac, key, payload)
+		}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	verifyPreparedGCProtectsReplicaFile(t, tenant, leader, follower, key, 0)
+}
+
+func TestBoundedPreparedGCProtectsReplicaReverseEdgePage(t *testing.T) {
+	const tenant = "tenant-a"
+	ctx := context.Background()
+	leader := newPreparedGCReplica(t, tenant, false, false)
+	follower := newPreparedGCReplica(t, tenant, false, false)
+	// Rebuild the same graph version on both replicas. Only the leader switches
+	// from single reverse shards to range pages. Its old page is now an orphan.
+	leader.WriteIndexRangePages = true
+	for _, replica := range []*TenantStore{leader, follower} {
+		if err := applyPreparedGCEntry(replica, 3, func(ac context.Context) error {
+			_, err := replica.RebuildIndexes(ac, tenant)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page := func(replica *TenantStore) string {
+		t.Helper()
+		catalog, err := replica.GetReverseIndexCatalog(ctx, tenant, 1)
+		if err != nil || len(catalog.EdgeShards) != 1 || len(catalog.EdgeShards[0].Objects) != 1 {
+			t.Fatalf("expected one reverse page: catalog=%+v, err=%v", catalog, err)
+		}
+		return catalog.EdgeShards[0].Objects[0].Key
+	}
+	key := page(follower)
+	if page(leader) == key {
+		t.Fatal("expected different physical reverse pages")
+	}
+	verifyPreparedGCProtectsReplicaFile(t, tenant, leader, follower, key, 1)
+	catalog, err := follower.GetIndexCatalog(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reverse, err := follower.GetReverseIndexCatalog(ctx, tenant, catalog.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookup := PersistedIndexLookup{Store: follower, TenantID: tenant, Version: catalog.Version, Catalog: catalog, ReverseCatalog: &reverse}
+	edges, ok, err := lookup.InEdges(ctx, "host:b", map[string]struct{}{"links": {}})
+	if err != nil || !ok || len(edges) != 1 || edges[0].From != "host:a" {
+		t.Fatalf("reverse lookup after rejected GC: %+v, ok=%t, err=%v", edges, ok, err)
+	}
+}
+
+func applyPreparedGCEntry(store *TenantStore, index uint64, op func(context.Context) error) error {
+	_, err := store.localFileStore().ApplyReplicated(context.Background(), index, fmt.Sprint(index), time.Unix(int64(index), 0), func(ctx context.Context) ([]byte, error) {
+		return nil, op(ctx)
+	})
+	return err
+}
+
+func newPreparedGCReplica(t *testing.T, tenant string, rangePages, adjacency bool) *TenantStore {
+	t.Helper()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { files.Close() })
+	if err := files.RequireReplicatedWrites(); err != nil {
+		t.Fatal(err)
+	}
+	store := NewTenantStoreWithOptions(files, "test", TenantStoreOptions{InstanceID: "replicated"})
+	t.Cleanup(func() { store.ShutdownTasks(context.Background()) })
+	store.ReplicationMode = true
+	store.WriteIndexRangePages = rangePages
+	store.WriteIndexAdjacencyPages = adjacency
+	if err := applyPreparedGCEntry(store, 1, func(ac context.Context) error {
+		_, err := store.Commit(ac, tenant, graph.Mutations{
+			UpsertEntities:      []graph.Entity{{ID: "host:a", Kind: "host"}, {ID: "host:b", Kind: "host"}},
+			UpsertEdges:         []graph.Edge{{Type: "links", From: "host:a", To: "host:b"}},
+			UpsertRelationTypes: []graph.RelationType{{Name: "links", FromKind: "host", ToKind: "host", Cardinality: graph.ManyToMany}},
+		}, CommitOptions{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyPreparedGCEntry(store, 2, func(ac context.Context) error { _, err := store.RebuildIndexes(ac, tenant); return err }); err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
+func verifyPreparedGCProtectsReplicaFile(t *testing.T, tenant string, leader, follower *TenantStore, key string, maxDeletes int) {
+	t.Helper()
+	const limit = 8 << 20
+	ctx := context.Background()
+	start := func(s *TenantStore) Task {
+		t.Helper()
+		if err := applyPreparedGCEntry(s, 4, func(ac context.Context) error {
+			_, err := s.Commit(ac, tenant, graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:c", Kind: "host"}}}, CommitOptions{})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var task Task
+		if err := applyPreparedGCEntry(s, 5, func(ac context.Context) error {
+			var err error
+			task, err = s.StartTask(ac, tenant, TaskTypeGC, map[string]any{"cleanup_index_orphans": true, "max_deletes": maxDeletes})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return task
+	}
+	task := start(leader)
+	if followerTask := start(follower); task.ID != followerTask.ID {
+		t.Fatal("expected matching replicated tasks")
+	}
+	payload, err := follower.Objects.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := leader.Objects.Get(ctx, key); err != nil {
+		t.Fatalf("missing leader orphan before publication: %v", err)
 	}
 	capture, err := leader.CaptureReplicatedMaintenance(ctx, task)
 	if err != nil {
@@ -105,7 +170,7 @@ func TestPreparedGCRechecksReplicaAdjacencyBeforePublish(t *testing.T) {
 		if _, err := archive.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
-		return apply(s, 6, func(ac context.Context) error {
+		return applyPreparedGCEntry(s, 6, func(ac context.Context) error {
 			result, err := s.PublishReplicatedMaintenance(ac, tenant, task.ID, archive, limit)
 			if err == nil && result.Status != TaskStatusSucceeded {
 				return fmt.Errorf("GC status %q", result.Status)
@@ -121,11 +186,11 @@ func TestPreparedGCRechecksReplicaAdjacencyBeforePublish(t *testing.T) {
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := publish(follower); err == nil || errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), key) {
-			t.Fatalf("expected hard failure naming the retained node on attempt %d, got %v", attempt, err)
+			t.Fatalf("expected hard failure naming the retained file on attempt %d, got %v", attempt, err)
 		}
 		got, err := follower.Objects.Get(ctx, key)
 		if err != nil || !bytes.Equal(got, payload) {
-			t.Fatalf("follower's adjacency node changed: %v", err)
+			t.Fatalf("follower's referenced file changed: %v", err)
 		}
 		checkpoint, err := follower.localFileStore().ReplicationCheckpoint()
 		if err != nil || checkpoint.Index != 5 {
@@ -135,6 +200,77 @@ func TestPreparedGCRechecksReplicaAdjacencyBeforePublish(t *testing.T) {
 		if err != nil || pending.Status != TaskStatusQueued {
 			t.Fatalf("task after unsafe publication: %s, %v", pending.Status, err)
 		}
+	}
+}
+
+func TestPreparedGCUsesPublishedReverseCatalogForPageDeletes(t *testing.T) {
+	const tenant = "tenant-a"
+	ctx := context.Background()
+	s := newPreparedGCReplica(t, tenant, false, false)
+	catalogKey := s.reverseIndexCatalogKey(tenant)
+	oldData, err := s.Objects.Get(ctx, catalogKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := func() string {
+		t.Helper()
+		catalog, _, err := s.getReverseIndexCatalogWithMeta(ctx, tenant)
+		if err != nil || len(catalog.EdgeShards) != 1 || len(catalog.EdgeShards[0].Objects) != 1 {
+			t.Fatalf("expected one reverse page: catalog=%+v, err=%v", catalog, err)
+		}
+		return catalog.EdgeShards[0].Objects[0].Key
+	}
+	oldKey := page()
+	s.WriteIndexRangePages = true
+	if err := applyPreparedGCEntry(s, 3, func(ac context.Context) error {
+		_, err := s.RebuildIndexes(ac, tenant)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	newKey := page()
+	if oldKey == newKey {
+		t.Fatal("expected rebuild to replace the reverse page")
+	}
+	// The publication switches back to the original single-shard catalog.
+	// Local caches and the current on-disk catalog still reference the range page.
+	stagedPath := filepath.Join(t.TempDir(), "reverse-catalog")
+	if err := os.WriteFile(stagedPath, oldData, 0600); err != nil {
+		t.Fatal(err)
+	}
+	staged := map[string]string{catalogKey: stagedPath}
+	check := func(deleted string) error {
+		_, err := s.checkPreparedIndexFiles(ctx, tenant, Task{Type: TaskTypeGC}, "", staged, []string{deleted}, 8<<20)
+		return err
+	}
+	if err := check(oldKey); err == nil || !strings.Contains(err.Error(), oldKey) {
+		t.Fatalf("staged catalog must protect its page: %v", err)
+	}
+	if err := check(newKey); err != nil {
+		t.Fatalf("replacement makes the former range page collectible: %v", err)
+	}
+	var legacy ReverseIndexCatalog
+	if err := json.Unmarshal(oldData, &legacy); err != nil {
+		t.Fatal(err)
+	}
+	shard := &legacy.EdgeShards[0]
+	shard.Objects[0].Key = ""
+	data, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stagedPath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	implicit := firstIndexObjectKey(shard.Objects, "shard", s.parquetEdgeShardVersionKey(tenant, legacy.Version, shard.RelationType, shard.Shard))
+	if err := check(implicit); err == nil || !strings.Contains(err.Error(), implicit) {
+		t.Fatalf("legacy catalog must protect its implicit page: %v", err)
+	}
+	if err := os.WriteFile(stagedPath, []byte("invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(newKey); err == nil {
+		t.Fatal("cannot authorize deletion from an unreadable replacement catalog")
 	}
 }
 

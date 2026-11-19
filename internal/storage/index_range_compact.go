@@ -273,7 +273,7 @@ func (s *TenantStore) compactRangeSlice(ctx context.Context, tenant string, skip
 		}
 		err = worker.putReverseIndexCatalogWithMeta(ctx, tenant, reverse, reverseMeta)
 		s.lockMu.Lock()
-		delete(s.reverseIndexCatalogCache, tenant)
+		s.invalidateReverseIndexCatalogLocked(tenant)
 		s.lockMu.Unlock()
 	} else {
 		_, err = worker.putIndexCatalogWithMetaFast(ctx, tenant, catalog, meta)

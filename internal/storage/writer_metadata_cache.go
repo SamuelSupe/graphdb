@@ -191,18 +191,11 @@ func (s *TenantStore) getCachedIndexCatalog(tenantID string) (IndexCatalog, Obje
 	return copyIndexCatalog(cached.catalog), cached.meta, true
 }
 
-func (s *TenantStore) setCachedIndexCatalog(tenantID string, catalog IndexCatalog, meta ObjectMeta) {
-	contentHash := catalog.contentHash
-	if contentHash == "" {
-		contentHash, _ = indexCatalogContentHash(catalog)
-	}
-	s.setCachedIndexCatalogWithHash(tenantID, catalog, meta, contentHash)
-}
-
 func (s *TenantStore) setCachedIndexCatalogWithHash(tenantID string, catalog IndexCatalog, meta ObjectMeta, contentHash string) {
 	catalog.contentHash = contentHash
 	s.lockMu.Lock()
 	defer s.lockMu.Unlock()
+	delete(s.indexCatalogLoads, tenantID)
 	s.setCachedIndexCatalogEntryLocked(tenantID, cachedIndexCatalog{
 		catalog:     copyIndexCatalog(catalog),
 		meta:        meta,
@@ -243,7 +236,8 @@ func (s *TenantStore) deleteCachedIndexCatalog(tenantID string) {
 	s.lockMu.Lock()
 	defer s.lockMu.Unlock()
 	delete(s.indexCatalogCache, tenantID)
-	delete(s.reverseIndexCatalogCache, tenantID)
+	delete(s.indexCatalogLoads, tenantID)
+	s.invalidateReverseIndexCatalogLocked(tenantID)
 	for key := range s.compiledScanCatalogCache {
 		if strings.HasPrefix(key, tenantID+"\x00") {
 			delete(s.compiledScanCatalogCache, key)

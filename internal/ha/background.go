@@ -3,11 +3,16 @@ package ha
 import (
 	"context"
 	"errors"
+	"os"
 	"sort"
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
+
+func (a *Application) buildReplicatedMaintenance(ctx context.Context, source *storage.ReplicatedMaintenanceSource) (*os.File, error) {
+	return source.Build(storage.ReplicatedReceiptGCContext(ctx, a.snapshotPendingReceipts), a.MaxSnapshotBytes)
+}
 
 func (c *Cluster) RunBackground(ctx context.Context) {
 	interval := c.FlushInterval
@@ -139,7 +144,7 @@ func (c *Cluster) runQueuedTask(ctx context.Context) (err error) {
 		}
 		defer source.Close()
 		finish := c.metrics.Start("maintenance_prepare")
-		input, err := source.Build(ctx, c.App.MaxSnapshotBytes)
+		input, err := c.App.buildReplicatedMaintenance(ctx, source)
 		finish(err)
 		if err != nil {
 			return err

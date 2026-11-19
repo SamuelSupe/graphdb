@@ -37,7 +37,7 @@ type GCOptions struct {
 	retainedAdjacency       *gcAdjacencyCache
 	replicated              bool
 	orderedIndex            bool
-	offlineReceipts         *offlineIngestReceipts
+	pendingReceipts         *PendingIngestReceipts
 }
 
 type GCReport struct {

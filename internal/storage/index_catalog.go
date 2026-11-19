@@ -363,10 +363,7 @@ func (s *TenantStore) GetIndexCatalog(ctx context.Context, tenantID string) (Ind
 	if err := ValidateTenantID(tenantID); err != nil {
 		return IndexCatalog{}, err
 	}
-	catalog, meta, err := s.getIndexCatalogWithMeta(ctx, tenantID)
-	if err == nil {
-		s.setCachedIndexCatalog(tenantID, catalog, meta)
-	}
+	catalog, _, err := s.loadIndexCatalog(ctx, tenantID, true)
 	return catalog, err
 }
 
@@ -377,7 +374,7 @@ func (s *TenantStore) GetIndexCatalogAtVersion(ctx context.Context, tenantID str
 	if err := ValidateTenantID(tenantID); err != nil {
 		return IndexCatalog{}, err
 	}
-	catalog, _, err := s.loadIndexCatalog(ctx, tenantID)
+	catalog, _, err := s.loadIndexCatalog(ctx, tenantID, false)
 	return catalog, err
 }
 
@@ -472,12 +469,7 @@ func (s *TenantStore) getIndexCatalogForWriteWithMeta(ctx context.Context, tenan
 	if catalog, meta, ok := s.getCachedIndexCatalog(tenantID); ok {
 		return catalog, meta, nil
 	}
-	catalog, meta, err := s.getIndexCatalogWithMeta(ctx, tenantID)
-	if err != nil {
-		return IndexCatalog{}, meta, err
-	}
-	s.setCachedIndexCatalog(tenantID, catalog, meta)
-	return catalog, meta, nil
+	return s.loadIndexCatalog(ctx, tenantID, true)
 }
 
 // Admission only needs the published version. Copying every index object on a

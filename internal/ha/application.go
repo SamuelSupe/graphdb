@@ -25,6 +25,7 @@ type command struct {
 	IndexLayout           *storage.IndexWriteLayout   `json:"index_layout,omitempty"`
 	TupleIdentity         bool                        `json:"tuple_identity,omitempty"`
 	TenantScopeValidation bool                        `json:"tenant_scope_validation,omitempty"`
+	GuardPendingReceipts  bool                        `json:"protect_pending_receipts,omitempty"`
 	ExpectedGeneration    int64                       `json:"expected_generation,omitempty"`
 	RouteEpoch            uint64                      `json:"route_epoch,omitempty"`
 	ID                    string                      `json:"id"`
@@ -296,6 +297,9 @@ func (a *Application) applyBatch(ctx context.Context, entries []replication.Appl
 			}
 			cmd := commands[i]
 			commandCtx := storage.ReplicatedContext(applyCtx, cmd.ID, cmd.At)
+			if cmd.GuardPendingReceipts {
+				commandCtx = storage.ReplicatedReceiptGCContext(commandCtx, a.pendingReceiptsLocked)
+			}
 			if cmd.IndexLayout != nil {
 				commandCtx = storage.ReplicatedIndexLayoutContext(commandCtx, *cmd.IndexLayout)
 			}
