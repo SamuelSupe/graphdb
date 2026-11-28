@@ -2,13 +2,13 @@
 
 [English](backup-automation.md)
 
-单机可以继续使用[内置租户备份策略](object-backup.zh-CN.md#自动备份)。新增的外部 worker 适用于单机写入/管理入口、单组 Raft 的集群入口及分片 router：通过现有任务 API 创建 S3 逻辑备份，下载验证，每七天执行一次隔离恢复演练。默认每天备份，首次运行立即开始。未配置的租户不会自动加入计划。
+单机可以继续使用[内置租户备份策略](object-backup.zh-CN.md#自动备份)。外部 worker 适用于单机写入/管理入口、单组 Raft 的集群入口及分片 router：通过现有任务 API 创建 S3 逻辑备份，下载验证，每七天执行一次隔离恢复演练。默认每天备份，首次运行立即开始。未配置的租户不会自动加入计划。
 
-该能力自 2.2.4 引入，并包含在 2.3.0 中，不改变 Raft 协议或此前的混部资格。Raft 的 `backup.enabled` 仍拒绝开启；外部 worker 的计划和诊断保存到自己的持久目录，不由 `GET /v1/backup-automation` 返回。后者仍查询单机内置调度状态。
+GGraphDB 2.7.2 的 Raft 部署拒绝开启 `backup.enabled`。外部 worker 的计划和诊断保存到自己的持久目录，不由 `GET /v1/backup-automation` 返回。后者仍查询单机内置调度状态。
 
-单机和单组三副本的实际 S3、换主、重试、常驻重启及互斥结果见[本轮验证报告](backup-automation-validation-2026-10-04.zh-CN.md)。
+单机和单组三副本的实际 S3、换主、重试、常驻重启及互斥结果见[本轮验证报告](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/backup-automation-validation-2026-10-04.zh-CN.md)。
 
-后续[深度故障测试与修复](backup-deep-validation-2026-10-04.zh-CN.md)补充多租户、损坏/不可写状态、只读指标、三阶段强制退出、S3 损坏/缺失和多数派恢复。
+后续[深度故障测试与修复](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/backup-deep-validation-2026-10-04.zh-CN.md)补充多租户、损坏/不可写状态、只读指标、三阶段强制退出、S3 损坏/缺失和多数派恢复。
 
 ## 运行一次或持续运行
 
@@ -89,4 +89,4 @@ timer 每分钟检查；实际备份间隔由 worker 的持久 `next_run` 控制
 
 备份仍是已提交版本的完整租户逻辑快照；不包含未提交 WAL、全部运行状态、目录组拓扑和接入幂等历史。完整集群灾备仍按[停机归档步骤](product-operations.zh-CN.md#完整运行状态灾备)执行；本功能不把跨租户快照变成同一全局时间点，也不自动恢复生产。
 
-未发布的内置调度修正：同一捕获在一个有界周期内重试（存储重试次数，默认3）。周期耗尽后，下次调度重新捕获，避免永久损坏的旧捕获阻止所有后续备份。独立外部 worker 的策略及手动任务重试身份不变。
+内置调度在一个有界周期内重试同一捕获（存储重试次数，默认3）。周期耗尽后，下次调度重新捕获，避免永久损坏的旧捕获阻止所有后续备份。独立外部 worker 的策略及手动任务重试身份不变。

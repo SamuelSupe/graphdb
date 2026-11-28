@@ -61,39 +61,15 @@
 | 主题 | 文档 |
 | --- | --- |
 | 定位与架构 | [数据库简介](database-introduction.zh-CN.md) · [English](database-introduction.md) · [整体架构](architecture.md) |
-| 大图分片 | [设计](large-graph-sharding-design.zh-CN.md) · [实施范围、接口与限制](large-graph-sharding-implementation.zh-CN.md) · [显式启用与升级](partition-wal-ingestion.zh-CN.md#显式启用与升级) · [预览验证](performance-wal-gc-2026-11-18.zh-CN.md) |
+| 大图分片 | [设计](large-graph-sharding-design.zh-CN.md) · [实施范围、接口与限制](large-graph-sharding-implementation.zh-CN.md) · [显式启用与升级](partition-wal-ingestion.zh-CN.md#显式启用与升级) |
 | API 契约 | [API 地图](user/api-map.zh-CN.md) · [English](user/api-map.md) · [OpenAPI](openapi.yaml) · [错误码](error_codes.md) |
 | 查询语言 | [查询能力](query_capabilities.md) · [GraphQL](graphql.zh-CN.md) · [English](graphql.md) · [旧文本 DSL](gql.md) |
 | 版本与缺口 | [命名与兼容](naming-and-compatibility.zh-CN.md) · [English](naming-and-compatibility.md) · [功能缺口](product_function_gaps.md) |
-| 2.5.1 发行证据 | [发行说明](https://github.com/SamuelSupe/graphdb/releases/tag/v2.5.1) · [发布验证](validation-v2.5.1.md) |
-| 2.3.6 优化候选性能对照 | [维护窗口与 30 分钟 Raft 增长负载对照](performance-tail-validation-2026-10-20.zh-CN.md) · [此前六分钟对照](performance-tail-validation-2026-10-19.zh-CN.md) |
+| 2.7.2 发行证据 | [发布验收](release-checklist.md#272-qualification) · [发行资产](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.2) |
 
 当前源码的 SDK 与 OpenAPI 版本为 2.7.2。Go 模块 `/v2`、HTTP `/v1` 和独立 Raft 协议编号
 各自遵循兼容契约，不能用产品版本号替换。
 
-## 历史设计与验证记录
+## 历史版本
 
-<details>
-<summary>展开历史设计、审核与验证档案</summary>
-
-以下记录固定于各自日期和构建，保留原有 PASS、FAIL、跳过和未发布状态。
-当前发行的验收范围见 [2.7.2 发布验收](release-checklist.md#272-qualification)。
-
-- [2.2.2 发布后的产品 P0/P1 审核](product-p0-p1-review-2026-10-03.zh-CN.md)
-- [后续审核：manifest、图摘要与来源身份](product-p0-p1-review2-2026-10-03.zh-CN.md)
-- [后续审核：迁移完整性与本地覆盖复制](product-p0-p1-review3-2026-10-03.zh-CN.md)
-- [后续审核：迁移分块、Raft 快照与数据前缀完整性](product-p0-p1-review4-2026-10-03.zh-CN.md)
-- [后续审核：完整恢复路径与 WAL/Raft 目录占用](product-p0-p1-review5-2026-10-03.zh-CN.md)
-- [未发布候选完整测试与修复](full-validation-2026-10-03.zh-CN.md)
-- [未发布候选可用性与滚动升级修复验证](availability-rolling-validation-2026-10-04.zh-CN.md)
-- [Raft 三副本三十分钟长测复验：FAIL](raft-long-validation-2026-10-04.zh-CN.md)
-- [Raft 可用性缺陷修复与三十分钟复验：PASS](raft-availability-fixes-2026-10-04.zh-CN.md)
-- [Raft 快照与维护传输优化及性能验收](performance-raft-batching-2026-10-04.zh-CN.md)
-- [2.2.4 发布验证](validation-v2.2.4.md) · [JSON](validation-v2.2.4.json)
-- [历史 2.1.2 写入长尾实测](performance-write-tail.md)
-- [备份深度故障测试与修复](backup-deep-validation-2026-10-04.zh-CN.md)
-- [历史记录：本地磁盘 v2 验证与性能抽查](performance-local-disk-v2.md)
-- [历史记录：本地磁盘第二轮优化：分页、JSON 编码与 Parquet 布局](performance-local-disk-optimization-2.md)
-- [历史 HA 设计](high-availability-design.zh-CN.md) · [HA 验证](raft-ha-validation.zh-CN.md) · [分片验证](sharding-validation.zh-CN.md)
-
-</details>
+旧版验收记录和阶段性设计可在[清理前的文档树](https://github.com/SamuelSupe/graphdb/tree/v2.7.2/docs)查阅。各发行的产物和说明见[发行历史](https://github.com/SamuelSupe/graphdb/releases)。

@@ -1,8 +1,6 @@
 # Read And Query
 
-Control operations first let ordinary in-flight reads drain for up to one second; only remaining blocked readers are revoked. POST query forwarding errors are read errors, not unknown write outcomes. The original query and control deadlines remain in force.
-
-Applies to **GGraphDB 2.5.1**; see [release validation](../validation-v2.5.1.md) and [version boundaries](../naming-and-compatibility.md).
+Applies to **GGraphDB 2.7.2**; see [release validation](../release-checklist.md#272-qualification) and [version boundaries](../naming-and-compatibility.md).
 
 [中文](read-query.zh-CN.md)
 
@@ -285,6 +283,10 @@ Use `next_cursor` in the final row to continue. That row also carries the final
 statistics and any requested aggregates, groups or profile.
 
 For a JSON query, read the entire HTTP body and decode it as one JSON document.
+
+Raft maintenance that needs exclusive access to read state gives in-flight reads
+up to one second to finish before canceling those that remain. Failures when
+forwarding a POST query follow the read error contract.
 
 ## Explain And Profile
 

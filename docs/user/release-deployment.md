@@ -105,7 +105,7 @@ Stop the service before using offline CLI tools on its directory. Use HTTP for l
 | Existing installation | Upgrade rule |
 | --- | --- |
 | Standalone 2.0–2.7 | Stop the old process; reuse the compatible directory with 2.7.2 |
-| Raft | Follow the [qualified rolling window](../raft-rolling-upgrade.zh-CN.md); untested versions require maintenance or migration |
+| Raft | The 2.7.2 gate qualifies v2.3.0 → v2.7.2 under protocol 1 in same-host containers. Check the [rolling window](../raft-rolling-upgrade.zh-CN.md#兼容窗口) before using it for a deployment. Other combinations use maintenance or migration |
 | 1.x | Start with a fresh directory; no 1.x data migration is provided |
 
 ### Standalone upgrade checklist
@@ -121,8 +121,8 @@ into a separate directory. See [version boundaries](../naming-and-compatibility.
 
 ### Tenant-sharded upgrade
 
-Roll the Router instances and Raft groups to 2.7.2. Drain each Router from the
-load balancer before restarting it. After all Routers are ready, verify through
+Upgrade each Raft group using the applicable procedure in the table above.
+Drain and replace each Router in turn. After all Routers are ready, verify through
 the load balancer that JSON query bodies decode completely and NDJSON streams
 end with a `done: true` record. See [sharding operations](../sharding.zh-CN.md).
 

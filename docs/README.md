@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · [Project home](../README.md) · [Download](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.2)
 
-The stable release is **2.7.2**. See the [release notes](../release/local-disk.md) for the query and response integrity fixes, and upgrade steps.
+The stable release is **2.7.2**. See the [release notes](../release/local-disk.md) for the query fixes and upgrade steps.
 User guides and console documentation have English and Simplified Chinese versions;
 some cluster operations guides are currently Chinese-only.
 
@@ -62,38 +62,17 @@ some cluster operations guides are currently Chinese-only.
 | Topic | Documentation |
 | --- | --- |
 | Positioning and architecture | [Database introduction](database-introduction.md) · [中文](database-introduction.zh-CN.md) · [Architecture](architecture.en.md) |
-| Large-graph sharding | [Design](large-graph-sharding-design.zh-CN.md) · [Implementation and limits](large-graph-sharding-implementation.zh-CN.md) · [Activation and upgrades](partition-wal-ingestion.zh-CN.md#显式启用与升级) · [Validation](performance-wal-gc-2026-11-18.zh-CN.md) |
+| Large-graph sharding | [Design](large-graph-sharding-design.zh-CN.md) · [Implementation and limits](large-graph-sharding-implementation.zh-CN.md) · [Activation and upgrades](partition-wal-ingestion.zh-CN.md#显式启用与升级) · [Validation](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-wal-gc-2026-11-18.zh-CN.md) |
 | API contracts | [API map](user/api-map.md) · [中文](user/api-map.zh-CN.md) · [OpenAPI](openapi.yaml) · [Error codes](error_codes.md) |
 | Query languages | [Query capabilities](query_capabilities.md) · [GraphQL](graphql.md) · [中文](graphql.zh-CN.md) · [Legacy text DSL](gql.md) |
 | Versions and gaps | [Naming and compatibility](naming-and-compatibility.md) · [中文](naming-and-compatibility.zh-CN.md) · [Product gaps](product_function_gaps.md) |
-| 2.5.1 release evidence | [Release notes](https://github.com/SamuelSupe/graphdb/releases/tag/v2.5.1) · [Validation](validation-v2.5.1.md) |
-| 2.3.6 matched performance replay | [Maintenance windows and 30-minute Raft growth replay](performance-tail-validation-2026-10-20.zh-CN.md) · [Earlier 6-minute comparison](performance-tail-validation-2026-10-19.zh-CN.md) |
+| 2.7.2 release evidence | [Release checks](release-checklist.md#272-qualification) · [Release assets](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.2) |
 
 SDK and OpenAPI versions in this checkout are 2.7.2. Module `/v2`, HTTP `/v1` and separate Raft protocol
 identifiers follow their own contracts; do not substitute the product version.
 
-## Historical designs and validation
+## Historical releases
 
-<details>
-<summary>Browse historical designs, reviews and validation</summary>
-
-These records retain their original dates and conclusions. See the [2.7.2 release checks](release-checklist.md#272-qualification) for the current release.
-
-- [Product P0/P1 review after 2.2.2](product-p0-p1-review-2026-10-03.zh-CN.md)
-- [Follow-up review: missing heads, graph digests and source identities](product-p0-p1-review2-2026-10-03.zh-CN.md)
-- [Follow-up review: migration validation and atomic local replacement](product-p0-p1-review3-2026-10-03.zh-CN.md)
-- [Follow-up review: migration chunks, Raft snapshots and data prefixes](product-p0-p1-review4-2026-10-03.zh-CN.md)
-- [Follow-up review: runtime restore destinations and auxiliary directory ownership](product-p0-p1-review5-2026-10-03.zh-CN.md)
-- [Full test and fixes for the unpublished candidate](full-validation-2026-10-03.zh-CN.md)
-- [Availability and rolling-upgrade fixes for the unpublished candidate](availability-rolling-validation-2026-10-04.zh-CN.md)
-- [Three-replica Raft 30-minute soak rerun: FAIL](raft-long-validation-2026-10-04.zh-CN.md)
-- [Raft availability fixes and 30-minute soak: PASS](raft-availability-fixes-2026-10-04.zh-CN.md)
-- [Raft snapshot and maintenance transfer optimization and qualification](performance-raft-batching-2026-10-04.zh-CN.md)
-- [2.2.4 release verification](validation-v2.2.4.md) · [JSON](validation-v2.2.4.json)
-- [Historical 2.1.2 write-tail measurements](performance-write-tail.md)
-- [Deep backup fault tests and fixes](backup-deep-validation-2026-10-04.zh-CN.md)
-- [Historical local disk v2 validation and focused benchmark (Chinese)](performance-local-disk-v2.md)
-- [Historical local disk performance: pagination, JSON encoding and Parquet layout (Chinese)](performance-local-disk-optimization-2.md)
-- [Historical HA design](high-availability-design.zh-CN.md) · [HA validation](raft-ha-validation.zh-CN.md) · [Sharding validation](sharding-validation.zh-CN.md)
-
-</details>
+Earlier validation reports and design records are available in the
+[documentation tree from before cleanup](https://github.com/SamuelSupe/graphdb/tree/v2.7.2/docs). See the
+[release history](https://github.com/SamuelSupe/graphdb/releases) for published notes and downloads.

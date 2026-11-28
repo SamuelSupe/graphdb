@@ -2,7 +2,7 @@
 
 [English](local-disk.md)
 
-适用于 **GGraphDB 2.5.1**；发行资格见[版本验证](validation-v2.5.1.md)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.7.2**；发行资格见[版本验证](release-checklist.md#272-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
 
 默认单机部署采用单进程、多租户并发读写。`GRAPHDB_DATA_DIR` 保存图数据、控制元数据、后台任务
 及本地备份，运行时无需 PostgreSQL 或远端在线存储。可选的
@@ -42,7 +42,7 @@ Raft 快照捕获和安装使用带归属标记的本地临时目录。中断后
 也不能在运行中从外部修改数据文件。目录锁覆盖服务和离线 CLI；在线管理使用 HTTP API。
 第二个进程立即失败，进程异常退出后操作系统自动释放锁。
 
-[2.3.0 已包含的完整恢复保护](product-p0-p1-review5-2026-10-03.zh-CN.md)还锁定独立 WAL/Raft 目录，避免在 data 目录空闲时备份活动日志或在恢复续跑时替换它。完整运行状态命令及嵌套目录限制见[产品运维](product-operations.zh-CN.md#完整运行状态灾备)。锁文件保留原 inode，不能手工删除来解除占用。
+[2.3.0 已包含的完整恢复保护](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/product-p0-p1-review5-2026-10-03.zh-CN.md)还锁定独立 WAL/Raft 目录，避免在 data 目录空闲时备份活动日志或在恢复续跑时替换它。完整运行状态命令及嵌套目录限制见[产品运维](product-operations.zh-CN.md#完整运行状态灾备)。锁文件保留原 inode，不能手工删除来解除占用。
 
 ## 持久化和读取
 
@@ -163,14 +163,14 @@ WAL 绑定的租户代次保存在租户目录之外，并在清空或恢复时�
 
 ## 验证与性能
 
-当前发行的工作流和二进制验证范围见[发布验收](release-checklist.md#265-qualification)，完整归档包含该版本的验证记录。[2.1.2 验证记录](validation-v2.1.2.md) 和[写入长尾报告](performance-write-tail.md) 属于旧版；该历史版本的 30 分钟负载提前停止，不计为通过，也不豁免当前发行门禁。
-[2.0 验证报告](performance-v2.0.md)及以下旧版报告仅作历史参考。
+当前发行的工作流和二进制验证范围见[发布验收](release-checklist.md#272-qualification)，完整归档包含该版本的验证记录。[2.1.2 验证记录](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.1.2.md) 和[写入长尾报告](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-write-tail.md) 属于旧版；该历史版本的 30 分钟负载提前停止，不计为通过，也不豁免当前发行门禁。
+[2.0 验证报告](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-v2.0.md)及以下旧版报告仅作历史参考。
 
 日常优化先运行代表性单轮对比，出现明确退化后才定向复测。已有工具
 `scripts/local_disk_optimization.py` 比较优化前后的本地二进制，复用相同停服数据副本，
 覆盖 direct/WAL、混合读写、导出、压缩、备份恢复和进程冷读。
-方法、结果及局限见[本地性能优化记录](performance-local-disk-optimization.md)。
-[第二轮优化记录](performance-local-disk-optimization-2.md)覆盖目录哈希、实体分页、HTTP 编码、
+方法、结果及局限见[本地性能优化记录](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-local-disk-optimization.md)。
+[第二轮优化记录](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-local-disk-optimization-2.md)覆盖目录哈希、实体分页、HTTP 编码、
 Parquet 行组布局和增量索引。
 
 `scripts/release_gate.sh` 包含单元、vet、race、2.x 契约、SDK、direct/WAL HTTP、负载及重启一致性验证。
@@ -282,7 +282,7 @@ GC 每批至多访问 512 个候选，在对象之间检查 50 ms / 16 MiB 预�
 观察延迟工作尝试全量重建的次数，`phase="index_deferred_load"` 记录写缓存未命中时加载目标 manifest 的耗时。
 `graphdb_maintenance_estimated_bytes` 显示执行和排队预留，不表示实测 RSS。
 
-详见[版本边界](naming-and-compatibility.zh-CN.md)、[摘要规范](content-hash-v2.md)和[当前发行验证](release-checklist.md#265-qualification)。
+详见[版本边界](naming-and-compatibility.zh-CN.md)、[摘要规范](content-hash-v2.md)和[当前发行验证](release-checklist.md#272-qualification)。
 
 ## 索引失败与 WAL 准入
 
@@ -313,7 +313,7 @@ compact。已持久化 PREPARED 的组保留原子发布，不能拆开。
 
 范围页必须分两阶段启用：先升级所有读取节点和 Raft 副本，再配置 `GRAPHDB_INDEX_RANGE_PAGES=true` 并重建索引。旧二进制不能安全分页新范围目录。降级前用新二进制关闭该开关，逐租户重建索引并验证，再切换旧程序。详见[实现与启用说明](entity-range-paging-implementation.zh-CN.md)。
 
-### 未发布的审查修正
+### 读视图与维护隔离
 
 sync WAL 每组确认前同步段文件，再原地同步预分配的双槽校验 `.durable` 文件。启动可读取并迁移旧36字节边界。单槽损坏时不会用较旧边界截断不明尾部；已确认帧损坏或两槽均损坏仍拒绝恢复。旧程序不能读取新边界格式，降级前先排空 WAL；备份保留完整目录。只有持有 WAL 目录锁的进程才能清理遗留 marker/checkpoint 临时文件。
 

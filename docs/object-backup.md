@@ -2,7 +2,7 @@
 
 [中文](object-backup.zh-CN.md)
 
-Applies to **GGraphDB 2.5.1**; see [release validation](validation-v2.5.1.md) and [version boundaries](naming-and-compatibility.md).
+Applies to **GGraphDB 2.7.2**; see [release validation](release-checklist.md#272-qualification) and [version boundaries](naming-and-compatibility.md).
 
 This guide covers the current 2.x backup features. Version 2.1 adds optional
 automation while retaining the 2.0 snapshot format. There is no 1.x backup
@@ -10,7 +10,7 @@ migration; keep older backups separate.
 
 Internal scheduled backups, retries, retention and drills below apply to standalone deployments. Raft rejects the internal policy; the new [external backup worker](backup-automation.md) provides durable scheduling, retries, readback verification, isolated drills, Compose/systemd deployment and diagnostics. Standalone can also use the worker; choose one scheduling owner per tenant.
 
-The 2.2.4 correction uses the admitted task time for the Raft input integrity report, so preparing the same S3 snapshot after a leader change preserves its transfer digest. Standalone reports retain the actual check time. Versions through 2.2.2 may fail a partially transferred S3 restore with `restore input changed during transfer`; after switching to a binary containing the correction, retry a failed task through `POST /v1/tasks/{id}/retry`, or cancel and retry a queued transfer created by an older program. Complete or cancel these transfers before a mixed-version upgrade, and pause new S3 restore admissions until all voters run the correction. An older leader can still reproduce the defect during the upgrade. The correction and regression evidence are tracked in the [product review](product-p0-p1-review-2026-10-03.zh-CN.md).
+The 2.2.4 correction uses the admitted task time for the Raft input integrity report, so preparing the same S3 snapshot after a leader change preserves its transfer digest. Standalone reports retain the actual check time. Versions through 2.2.2 may fail a partially transferred S3 restore with `restore input changed during transfer`; after switching to a binary containing the correction, retry a failed task through `POST /v1/tasks/{id}/retry`, or cancel and retry a queued transfer created by an older program. Complete or cancel these transfers before a mixed-version upgrade, and pause new S3 restore admissions until all voters run the correction. An older leader can still reproduce the defect during the upgrade. The correction and regression evidence are tracked in the [product review](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/product-p0-p1-review-2026-10-03.zh-CN.md).
 
 
 Online graph data stays on local disk. An optional S3-compatible repository stores

@@ -1,10 +1,9 @@
 # Management console
 
-**GGraphDB 2.3.1** · [简体中文](management-ui.zh-CN.md) · [Documentation](README.md) · [API guide](user/README.md)
+**GGraphDB 2.7.2** · [简体中文](management-ui.zh-CN.md) · [Documentation](README.md) · [API guide](user/README.md)
 
 The console is embedded in the Go binary and supports English and Simplified
 Chinese. Runtime needs no Node, npm, frontend build or separate UI service.
-Previously released 2.2.4 binaries do not include it.
 
 [Open the console](#open-the-console) · [Page map](#pages) · [Tenant paging](#large-tenant-registries) · [Connections](#connections-and-authorization)
 

@@ -162,9 +162,9 @@ both. Configure authentication, tenant authorization and TLS at your
 
 ## Validation and limits
 
-Development testing exercised power loss during shared graph-file publication, first receipt database creation and WAL replay. The [2.5.0 power-cut record](docs/validation-v2.5.0.md), exact-tag gates and packaged evidence define release qualification.
+Development testing exercised power loss during shared graph-file publication, first receipt database creation and WAL replay. The [2.5.0 power-cut record](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.5.0.md), exact-tag gates and packaged evidence define release qualification.
 
-Across three same-host HTTP repetitions of a 16,000-string array, median `append_unique` latency fell from approximately **4.25 seconds in v2.4.3 to 7 milliseconds** in the candidate. This focused comparison does not establish production throughput, overall write P99 or capacity. [Historical tail measurements](docs/performance-tail-validation-2026-10-20.zh-CN.md) remain relevant.
+Across three same-host HTTP repetitions of a 16,000-string array, median `append_unique` latency fell from approximately **4.25 seconds in v2.4.3 to 7 milliseconds** in the candidate. This focused comparison does not establish production throughput, overall write P99 or capacity. [Historical tail measurements](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-tail-validation-2026-10-20.zh-CN.md) remain relevant.
 
 **Upgrade boundary.** Standalone startup persists local directory format v2 before enabling packed receipts. Keep a complete pre-upgrade runtime backup and restore it into a separate directory for rollback. Raft defaults to protocol 1. See [version boundaries](docs/naming-and-compatibility.md). Cross-host reliability, day-scale stability and production capacity remain unqualified.
 

@@ -1,9 +1,0 @@
-{
-  "version": "v2.3.2",
-  "status": "NOT_RELEASED",
-  "commit": "f8592dd8254bffd72c846fd83ba71f599a020849",
-  "workflow": "https://github.com/SamuelSupe/graphdb/actions/runs/39251439319",
-  "failedTest": "TestHAMembershipReplacementAndTenantRestore",
-  "cause": "configuration snapshot trigger lost during an active build",
-  "waivers": []
-}

@@ -26,7 +26,7 @@ Security support is described in [SECURITY.md](../SECURITY.md).
 - New installations and replacements of 1.x require a fresh data directory.
   No automatic 1.x migration or legacy `data_md5` response is provided. Keep 1.x
   installations and backups separate; never open 2.x data with a 1.x binary.
-- Standalone 2.5.1 opens existing 2.x Parquet and logical snapshots and migrates the old WAL durable marker to two-slot v2. Stop the old process before reusing its directory.
+- Standalone 2.7.2 opens compatible 2.x Parquet and logical snapshots and migrates the old WAL durable marker to two-slot v2. Stop the old process before reusing its directory.
 - Standalone `serve` persists local format v2 in `coordination/mode.json` before enabling packed receipts. For rollback, restore the complete pre-upgrade runtime backup into a separate directory. See [receipt and inode operations](product-operations.zh-CN.md#单机回执与-inode).
 - Upgrade compatibility does not promise direct binary downgrade or cross-major
   rollback. Keep a verified pre-upgrade backup and follow the

@@ -23,7 +23,7 @@ Go SDK 导入路径为 `github.com/SamuelSupe/graphdb/v2/sdk/go/graphdb`。
 
 - 新安装及替换 1.x 时使用新目录。不提供 1.x 自动迁移或旧 `data_md5` 响应。
   1.x 安装与备份独立保留，不得用 1.x 二进制打开 2.x 数据。
-- 单机 2.5.1 可打开 2.x 的本地 Parquet 与逻辑快照，旧 WAL durable marker 会迁移为双槽 v2。复用目录前需停止旧进程。
+- 单机 2.7.2 可打开兼容的 2.x 本地 Parquet 与逻辑快照，旧 WAL durable marker 会迁移为双槽 v2。复用目录前需停止旧进程。
 - 单机 `serve` 在启用打包回执前持久化 `coordination/mode.json` 的本地格式 v2。回退时将升级前的完整运行状态备份恢复到独立目录。见[回执和 inode 运维](product-operations.zh-CN.md#单机回执与-inode)。
 - 升级兼容不承诺直接降级二进制或跨主版本回滚。保留经过验证的升级前备份，并遵循
   [升级步骤](user/release-deployment.zh-CN.md#从-20-升级)。

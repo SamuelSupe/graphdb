@@ -127,10 +127,10 @@ GraphQL 的完整示例见 [GraphQL 指南](docs/graphql.zh-CN.md)。控制台�
 | 存储与接入 | direct 提交、持久化 WAL、Parquet 提交、快照和持久化索引 |
 | 运维 | 导入导出、保存查询、租户生命周期、备份恢复、修复、压实、GC 和持久化任务 |
 | 集成与观测 | Go/Python SDK、Prometheus 指标、JSON 日志和可选 OTLP 链路 |
+| 正确性 | 恢复来源默认隔离、浏览器写入保护、版本游标与可取消 WAL 等待 |
 
 ## 部署方式
 
-| 正确性 | 恢复来源默认隔离、浏览器写入保护、版本游标与可取消 WAL 等待 |
 | 部署 | 适用需求 | 从这里开始 |
 | --- | --- | --- |
 | 单机 | 一个进程，同步持久化本地 direct/WAL 写入 | [本地磁盘指南](docs/local-disk.zh-CN.md) · [Compose](docker-compose.yml) |
@@ -155,9 +155,9 @@ GraphQL 的完整示例见 [GraphQL 指南](docs/graphql.zh-CN.md)。控制台�
 
 ## 验证与限制
 
-开发阶段覆盖了复用图文件、首次建回执库和 WAL 重放时的虚拟机断电恢复。断电场景见 [2.5.0 验证记录](docs/validation-v2.5.0.md)，本版资格见标签门禁和包内证据。
+开发阶段覆盖了复用图文件、首次建回执库和 WAL 重放时的虚拟机断电恢复。断电场景见 [2.5.0 验证记录](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.5.0.md)，本版资格见标签门禁和包内证据。
 
-在同机直接 HTTP 重复写入 16,000 项字符串数组的三次采样中，`append_unique` 中位耗时从 v2.4.3 的约 **4.25 秒降至 7 毫秒**。这是局部回归对照，不代表生产吞吐、整体写入 P99 或容量保证；[历史长尾记录](docs/performance-tail-validation-2026-10-20.zh-CN.md)仍需参考。
+在同机直接 HTTP 重复写入 16,000 项字符串数组的三次采样中，`append_unique` 中位耗时从 v2.4.3 的约 **4.25 秒降至 7 毫秒**。这是局部回归对照，不代表生产吞吐、整体写入 P99 或容量保证；[历史长尾记录](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-tail-validation-2026-10-20.zh-CN.md)仍需参考。
 
 **升级边界。** 单机在启用打包回执前持久化本地目录格式 v2。请保留升级前的完整运行状态备份，回退时恢复到独立目录。Raft 默认使用协议 1。详见[版本边界](docs/naming-and-compatibility.zh-CN.md)。跨宿主机可靠性、日级稳定性和生产容量仍未验收。
 

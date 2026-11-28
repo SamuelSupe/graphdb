@@ -2,14 +2,14 @@
 
 [English](object-backup.md)
 
-适用于 **GGraphDB 2.5.1**；发行资格见[版本验证](validation-v2.5.1.md)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.7.2**；发行资格见[版本验证](release-checklist.md#272-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
 
 本指南覆盖当前 2.x 备份能力。2.1 新增可选自动化并沿用 2.0 快照格式；
 不提供 1.x 备份迁移，旧版备份独立保留。
 
 以下内置定时备份、重试、保留清理和恢复演练适用于单机。Raft 拒绝开启内置策略；新增[外部备份 worker](backup-automation.zh-CN.md)提供持久调度、重试、读回校验、隔离演练、Compose/systemd 部署与诊断。单机也可选择外部 worker，同一租户只使用一种调度方式。
 
-2.2.4 的修复将 Raft 恢复传输的校验报告固定为任务受理时间，切主后重新准备同一份 S3 快照可保持相同摘要；单机仍记录实际检查时间。2.2.2 及此前程序的部分 S3 恢复可能报 `restore input changed during transfer`。切换到包含修复的程序后，通过 `POST /v1/tasks/{id}/retry` 重试已失败任务；旧程序留下的 queued 传输先取消再重试。混部升级前先完成或取消这些传输，并暂停发起新的 S3 恢复，直到所有投票节点使用包含修复的程序；窗口内旧 Leader 接管仍可能复现缺陷。本轮修复与回归证据见 [产品审核](product-p0-p1-review-2026-10-03.zh-CN.md)。
+2.2.4 的修复将 Raft 恢复传输的校验报告固定为任务受理时间，切主后重新准备同一份 S3 快照可保持相同摘要；单机仍记录实际检查时间。2.2.2 及此前程序的部分 S3 恢复可能报 `restore input changed during transfer`。切换到包含修复的程序后，通过 `POST /v1/tasks/{id}/retry` 重试已失败任务；旧程序留下的 queued 传输先取消再重试。混部升级前先完成或取消这些传输，并暂停发起新的 S3 恢复，直到所有投票节点使用包含修复的程序；窗口内旧 Leader 接管仍可能复现缺陷。本轮修复与回归证据见 [产品审核](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/product-p0-p1-review-2026-10-03.zh-CN.md)。
 
 
 在线图数据继续使用本地磁盘。可选的 S3 兼容备份库保存独立、完整的租户逻辑快照；
@@ -194,4 +194,4 @@ CI 有独立 MinIO 验证任务；原 release gate 可用 `GRAPHDB_GATE_OBJECT_B
 恢复演练可使用自动隔离目标；自定义目标、跨租户迁移通过不带租户头的私有平台生命周期接口执行。
 具体鉴权约束见[安全部署](security-deployment.zh-CN.md)。
 
-未发布的保留修正：任务 TTL 不删除本地手动备份依赖的任务元数据或结果。死信重放在发布前失败时保持 pending。快照下载允许没有 Content-Length 的分块响应，但必须通过 manifest 的实际字节数和 SHA256；已提供却不一致的长度仍拒绝。
+任务 TTL 不删除本地手动备份依赖的任务元数据或结果。死信重放在发布前失败时保持 pending。快照下载允许没有 Content-Length 的分块响应，但必须通过 manifest 的实际字节数和 SHA256；已提供却不一致的长度仍拒绝。

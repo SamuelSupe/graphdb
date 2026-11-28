@@ -1,6 +1,6 @@
 # 诊断指标与采集
 
-适用于 **GGraphDB 2.5.1**；发行资格见[版本验证](validation-v2.5.1.md)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.7.2**；发行资格见[版本验证](release-checklist.md#272-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
 
 单机 direct/WAL、单组 Raft、catalog、数据分片和 router 均提供本地诊断。数据库节点使用管理监听器 `GET /metrics`、`GET /v1/diagnostics`；兼容单监听器部署也保留入口。router 使用自身监听器上的同名路径，必须携带 `Authorization: Bearer <router token>`，只接受 GET。
 
@@ -85,9 +85,9 @@ histogram_quantile(0.99, sum by (instance, le) (
 
 ## 观察边界与部署
 
-[2.2.4 的离线恢复保护](product-p0-p1-review5-2026-10-03.zh-CN.md)在 CLI 错误中区分角色目录锁、Raft 数据库锁和归档目标子目录冲突；失败命令以非零状态退出。这些命令在 HTTP 服务之外运行，没有新增服务指标。Raft 启动的目录锁冲突也记录在启动日志；先检查所有角色目录的真实占用进程，不要删除锁文件绕过检查。
+[2.2.4 的离线恢复保护](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/product-p0-p1-review5-2026-10-03.zh-CN.md)在 CLI 错误中区分角色目录锁、Raft 数据库锁和归档目标子目录冲突；失败命令以非零状态退出。这些命令在 HTTP 服务之外运行，没有新增服务指标。Raft 启动的目录锁冲突也记录在启动日志；先检查所有角色目录的真实占用进程，不要删除锁文件绕过检查。
 
-[2.2.4 的完整性保护](product-p0-p1-review4-2026-10-03.zh-CN.md)将已确认迁移分块的本地丢失/摘要变化作为副本应用故障；结合节点诊断的 `error`、应用位置和 `apply` 错误计数判断，不能只看提案是否多数派成功。Raft 快照图校验错误计入既有 `snapshot_build`（源端构建）或 `snapshot_restore`（接收端）操作失败，错误包含租户；源文件恢复或成员重建后再核对应用位置。合法的输入拒绝仍可能成功消费日志，需结合 409 和 catalog 的 `move.error`；缺少分块绑定的旧 importing 状态也返回 409，不是物理坏盘诊断。
+[2.2.4 的完整性保护](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/product-p0-p1-review4-2026-10-03.zh-CN.md)将已确认迁移分块的本地丢失/摘要变化作为副本应用故障；结合节点诊断的 `error`、应用位置和 `apply` 错误计数判断，不能只看提案是否多数派成功。Raft 快照图校验错误计入既有 `snapshot_build`（源端构建）或 `snapshot_restore`（接收端）操作失败，错误包含租户；源文件恢复或成员重建后再核对应用位置。合法的输入拒绝仍可能成功消费日志，需结合 409 和 catalog 的 `move.error`；缺少分块绑定的旧 importing 状态也返回 409，不是物理坏盘诊断。
 
 数据前缀绑定不一致会在启动日志中报告原值和配置值；启动拒绝时没有新的 HTTP 指标。已运行节点收到前缀不符的命令，按 `apply` 故障观察；快照命名空间不符按上述构建/恢复故障观察。错误包含对象键或前缀，先核对全组 `GRAPHDB_PREFIX`，恢复原配置后检查应用位置和已确认数据。
 
@@ -101,4 +101,4 @@ JSON 诊断保留构建、部署、协调、磁盘、WAL、Raft 和问题列表�
 
 [22 条告警示例](../deploy/prometheus/graphdb.rules.yml) 覆盖容量、Raft 状态采样失效/过期、应用/复制积压、持久化/传输、频繁选主、准入压力、迁移错误、router 上游故障、目录失联及单机 WAL 积压。目录失联指标表示最近一次读取结果，readiness 不主动探测时可能保留历史值；结合最后成功时间和实际请求判断。阈值与持续时间需依据实际容量和 SLO 调整；`up`/抓取丢失告警由监控平台提供。OS CPU、RSS、文件描述符、磁盘 IOPS/延迟和网络吞吐需配合 node_exporter/容器监控，不能把 Go runtime 保留内存当 RSS。在线接口不执行全图完整性审计，索引健康仍需周期运行既有检查。
 
-未发布的基数保护：未匹配 HTTP 路径统一使用 unmatched；未知方法使用 OTHER。租户标签共用1024个已准入值的上限，其余及非法值汇总到 __other__，总计数不丢失。已有旧指标标签可能在升级后合并。
+指标基数保护：未匹配 HTTP 路径统一使用 unmatched；未知方法使用 OTHER。租户标签共用1024个已准入值的上限，其余及非法值汇总到 __other__，总计数不丢失。已有旧指标标签可能在升级后合并。

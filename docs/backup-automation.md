@@ -2,13 +2,13 @@
 
 [中文](backup-automation.zh-CN.md)
 
-Standalone deployments retain the [built-in tenant policy](object-backup.md). The new external worker uses the existing task API through a standalone writer/admin endpoint, a Raft entry point, or a shard router. It creates an object backup every day by default, verifies each downloaded snapshot, and runs a full isolated restore drill initially and every seven days. Tenants are explicitly selected.
+Standalone deployments retain the [built-in tenant policy](object-backup.md). The external worker uses the existing task API through a standalone writer/admin endpoint, a Raft entry point, or a shard router. It creates an object backup every day by default, verifies each downloaded snapshot, and runs a full isolated restore drill initially and every seven days. Tenants are explicitly selected.
 
-This worker was introduced in 2.2.4 and is included in 2.3.0. It changes no Raft protocol or mixed-version qualification. Raft still rejects `backup.enabled`; external state is stored in the worker's persistent directory, while `GET /v1/backup-automation` continues to expose the standalone built-in scheduler only. See the [detailed Chinese guide](backup-automation.zh-CN.md).
+In GGraphDB 2.7.2, Raft rejects `backup.enabled`; external state is stored in the worker's persistent directory, while `GET /v1/backup-automation` continues to expose the standalone built-in scheduler only. See the [detailed Chinese guide](backup-automation.zh-CN.md).
 
-Actual standalone/three-voter S3, failover, retry, daemon restart and exclusion results are recorded in the [validation report](backup-automation-validation-2026-10-04.zh-CN.md).
+Actual standalone/three-voter S3, failover, retry, daemon restart and exclusion results are recorded in the [validation report](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/backup-automation-validation-2026-10-04.zh-CN.md).
 
-The subsequent [deep fault test and fixes](backup-deep-validation-2026-10-04.zh-CN.md) cover tenant isolation, invalid/unwritable state, read-only metrics, process kills at all three admissions, S3 corruption/missing objects and quorum recovery.
+The subsequent [deep fault test and fixes](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/backup-deep-validation-2026-10-04.zh-CN.md) cover tenant isolation, invalid/unwritable state, read-only metrics, process kills at all three admissions, S3 corruption/missing objects and quorum recovery.
 
 ## Run
 

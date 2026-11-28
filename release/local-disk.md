@@ -10,7 +10,7 @@ This patch keeps tenant-sharded JSON and NDJSON responses intact when an HTTP/1.
 
 ## 升级
 
-从 2.7.1 升级可沿用现有数据目录、WAL 和配置。单机先备份完整运行状态，停止旧进程后替换二进制。Raft 集群沿用当前协议，按组逐个替换副本，待副本追平后继续。租户分片部署还需滚动更新 Router，在停止每个实例前先从入口摘流。升级后检查就绪状态，并通过入口验证代表性的 JSON 和 NDJSON 查询。[部署和升级](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/user/release-deployment.zh-CN.md) · [Raft 滚动升级](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/raft-rolling-upgrade.zh-CN.md) · [查询指南](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/user/read-query.zh-CN.md)
+单机从 2.7.1 升级可沿用现有数据目录、WAL 和配置。先备份完整运行状态，停止旧进程后替换二进制。Raft 集群保留当前协议，按已验收的版本和协议组合选择滚动升级，其他组合采用整组维护或迁移。2.7.2 门禁覆盖同宿主机容器内 v2.3.0 → v2.7.2 的协议 1 滚动。租户分片部署还需逐个摘流并替换 Router。升级后检查就绪状态，并通过入口验证代表性的 JSON 和 NDJSON 查询。[部署和升级](https://github.com/SamuelSupe/graphdb/blob/main/docs/user/release-deployment.zh-CN.md) · [Raft 滚动升级](https://github.com/SamuelSupe/graphdb/blob/main/docs/raft-rolling-upgrade.zh-CN.md) · [查询指南](https://github.com/SamuelSupe/graphdb/blob/main/docs/user/read-query.zh-CN.md)
 
 ## 下载和校验
 

@@ -1,6 +1,6 @@
 # 本地磁盘容量与测量
 
-适用于 **GGraphDB 2.5.1**；发行资格见[版本验证](validation-v2.5.1.md)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.7.2**；发行资格见[版本验证](release-checklist.md#272-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
 
 [English](capacity.md)
 
@@ -9,11 +9,9 @@
 上限；图超过预算时会绕过缓存加载。需要稳定查询延迟时，应按工作负载配置
 两种图缓存。
 
-## 当前验证状态
+## 2.7.2 验证范围
 
-2.1.2 的范围与例外见[验证记录](validation-v2.1.2.md)，重点负载见[写入长尾报告](performance-write-tail.md)。
-容量状态为 `performance_unqualified`；30 分钟持续负载按本次发布要求提前停止，不计为通过。
-以下工具说明及历史对比参数不代表本版已完成对应测量，也不是生产容量保证。
+2.7.2 发行门禁通过单机和 Raft 各三十分钟混合负载。结果与固定负载见[发布验收](release-checklist.md#272-qualification)和完整发行包的 `release/evidence/`。生产容量应按实际字段、关系、索引、读写比例和故障域单独测量。
 
 ## 验证流程
 

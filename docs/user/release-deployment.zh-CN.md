@@ -100,7 +100,7 @@ docker compose up -d --build
 | 已有安装 | 升级规则 |
 | --- | --- |
 | 单机 2.0–2.7 | 停止旧进程，使用 2.7.2 沿用兼容目录 |
-| Raft | 遵循[已验收的滚动窗口](../raft-rolling-upgrade.zh-CN.md)；未验证版本使用维护或迁移流程 |
+| Raft | 2.7.2 门禁在同宿主机容器中验收了协议 1 的 v2.3.0 → v2.7.2。部署前核对[兼容窗口](../raft-rolling-upgrade.zh-CN.md#兼容窗口)，其他组合使用维护或迁移流程 |
 | 1.x | 使用新目录，不提供 1.x 数据迁移 |
 
 ### 单机升级步骤
@@ -114,7 +114,7 @@ docker compose up -d --build
 
 ### 租户分片升级
 
-将 Router 和 Raft 组滚动升级到 2.7.2。重启每个 Router 前先从负载均衡器摘流。全部 Router 就绪后，通过负载均衡器确认 JSON 查询响应能完整解析，并确认 NDJSON 流以 `done: true` 记录结束。详见[分片运维](../sharding.zh-CN.md)。
+按上表适用的流程升级各 Raft 组。逐个从负载均衡器摘流并替换 Router。全部 Router 就绪后，通过负载均衡器确认 JSON 查询响应能完整解析，并确认 NDJSON 流以 `done: true` 记录结束。详见[分片运维](../sharding.zh-CN.md)。
 
 ## 对外开放前
 

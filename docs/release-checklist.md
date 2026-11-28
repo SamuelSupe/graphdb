@@ -17,178 +17,14 @@ each JSON body to completion and check every NDJSON stream for a final
 `done: true` record. Validate result order, aggregate values, and pagination
 cursors.
 
-The [tag workflow](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml?query=branch%3Av2.7.2)
-records the exact-tag gates, native Linux archive checks, and publication.
+The [2.7.2 tag run](https://github.com/SamuelSupe/graphdb/actions/runs/46151431480/attempts/2)
+passed all 10 jobs after the static verification retry. The release archives
+passed SHA-256 checks and native Linux AMD64 and ARM64 runtime verification.
+See [Raft deployment qualification](raft-release-readiness.zh-CN.md) for the
+validated upgrade window and deployment limits.
 
-## 2.7.1 qualification
-
-The [release notes](https://github.com/SamuelSupe/graphdb/blob/v2.7.1/release/local-disk.md)
-describe the index health fix.
-Regression tests inject a reverse catalog write failure during a full rebuild
-and an incremental update. Both paths must leave the current graph version
-unindexed until the reverse catalog is durable.
-
-The [tag workflow](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml?query=branch%3Av2.7.1)
-records the exact-tag gates, the native Linux archive checks and publication.
-
-## 2.7.0 qualification
-
-The [release notes](https://github.com/SamuelSupe/graphdb/blob/v2.7.0/release/local-disk.md) cover upgrades from 2.6.5, including
-storage/WAL/backup/query-IR convergence, Raft ReadIndex, inline snapshot
-transfer, retained Raft log-tail indexing, Raft protocol 1–14 support, sharded
-copy-on-write adjacency/partition maps, and multi-round stability and
-performance hardening across all packages.
-
-Pre-tag local verification passed workspace hygiene, release-freeze contract
-checks, `go vet -mod=readonly ./...`, full `-race -count=1` unit and regression
-suites across all 18 Go packages, management console boundary tests, Python SDK
-tests, and automation script unit tests. The
-[tag workflow](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml?query=branch%3Av2.7.0)
-runs the static and integration gates, object backup gate, gateway gate,
-30-minute local-disk soak, Raft gate, native Linux AMD64/ARM64 archive
-verification, and automated GitHub Release publication.
-
-## 2.6.5 qualification
-
-The [release notes](https://github.com/SamuelSupe/graphdb/blob/v2.6.5/release/local-disk.md) cover upgrades from 2.6.2, including
-partition GC recovery and local GC cursor progress during concurrent writes.
-The [tag workflow](https://github.com/SamuelSupe/graphdb/actions/runs/45300753426)
-passed standalone disk and WAL recovery, object backup and restore, and gateway
-checks. This release was packaged directly from tag commit `17f86dd`. The
-long-running load and Raft checks were waived. The full static job was still
-running when the workflow was stopped. The full archive includes the completed
-gateway and backup evidence and a record of the release scope.
-
-Both Linux archives passed SHA-256 verification. The extracted binaries reported
-`v2.6.5`, commit `17f86dd` and Go 1.27.3 on native AMD64 and ARM64 Linux.
-The packaged AMD64 binary also matched the digest recorded by the GitHub gateway job.
-
-## 2.6.4 qualification
-
-The [2.6.4 candidate run](https://github.com/SamuelSupe/graphdb/actions/runs/45294821351)
-reported a stalled GC cursor during the local-disk soak. The
-[main CI run](https://github.com/SamuelSupe/graphdb/actions/runs/45294822075)
-also found missing HELP metadata for the interrupted-stream counter.
-
-## 2.6.2 qualification
-
-The [2.6.2 release notes](https://github.com/SamuelSupe/graphdb/blob/v2.6.2/release/local-disk.md) record the interrupted NDJSON
-regression and the three-node HAProxy checks. The
-[tag workflow](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml?query=branch%3Av2.6.2)
-runs the release gates, verifies the Linux AMD64 and ARM64 archives on native
-runners, and packages the gate evidence.
-
-## 2.6.1 qualification
-
-The [2.6.1 release notes](https://github.com/SamuelSupe/graphdb/blob/v2.6.1/release/local-disk.md) describe the Raft read interruption
-fix and three-node HAProxy regression. The
-[tag workflow](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml?query=branch%3Av2.6.1)
-runs the release gates and verifies the Linux AMD64 and ARM64 archives on native
-runners. The full archive includes the gate evidence.
-
-## 2.6.0 qualification
-
-The [2.6.0 release notes](https://github.com/SamuelSupe/graphdb/blob/v2.6.0/release/local-disk.md) record the stability fixes and
-sustained partitioned WAL comparison. The
-[tag workflow](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml?query=branch%3Av2.6.0)
-runs the full release gates and verifies the Linux AMD64 and ARM64 archives
-on native runners. The full archive includes the collected gate evidence.
-
-## Previous 2.5.1 qualification
-
-See the [2.5.1 verification record](validation-v2.5.1.md) for the exact-tag gates, Linux archives and download checks.
-
-## 2.6.0-preview.3 qualification
-
-See the [WAL and GC comparison](performance-wal-gc-2026-11-18.zh-CN.md) for
-queue rebuild costs and the measured protocol 6 commit P99 regression. The
-tag workflow verifies the packaged candidate and protocol 12 recovery.
-
-## 2.6.0-preview.2 qualification
-
-The [preview validation](validation-v2.6.0-preview.2.md) records protocol 12
-activation and cold-write measurements. The tag workflow requires the
-protocol 11 to 12 upgrade and recovery report for the packaged AMD64 binary.
-Both Linux archives must pass checksum, version and read/write checks on
-their corresponding native runners before publication.
-
-## Previous 2.6.0-preview.1 qualification
-
-The [preview validation](validation-v2.6.0-preview.1.md) records the opt-in
-protocols and measured cold-write limits. The tag workflow verifies protocol 11
-partitioned WAL recovery against the packaged Linux AMD64 binary.
-
-## Previous 2.5.0 qualification
-
-See the [2.5.0 verification record](validation-v2.5.0.md) for the exact-tag gates, Linux archives and download checks.
-
-## Previous 2.4.4 qualification
-
-[2.4.4](validation-v2.4.4.md) passed every exact-tag gate, both thirty-minute soaks and independent downloaded-asset/runtime verification. No gate waiver; its tag and assets remain immutable.
-
-## Previous 2.4.3 qualification
-
-[2.4.3](validation-v2.4.3.md) passed all exact-tag gates and independent downloaded-asset/runtime checks. No gate waiver; its tag and assets remain immutable.
-
-## Previous 2.4.2 qualification
-
-[2.4.2](validation-v2.4.2.md) passed all exact-tag gates and independent downloaded-asset checks. Its tag and assets remain unchanged.
-
-## Previous 2.4.0 qualification
-
-[2.4.0](validation-v2.4.0.md) passed all exact-tag gates and independent downloaded-asset checks. Its tag and assets remain unchanged.
-
-## Previous 2.3.10 qualification
-
-[2.3.10](validation-v2.3.10.md) passed all exact-tag gates, both thirty-minute soaks and independent downloaded-asset/runtime checks. Its immutable tag and assets remain unchanged.
-
-## Unpublished 2.3.9 qualification
-
-The [2.3.9 tag](validation-v2.3.9.md) did not pass all required gates and produced no release assets. Its tag remains unchanged.
-
-## Previous 2.3.8 qualification
-
-[2.3.8](validation-v2.3.8.md) passed all required exact-tag jobs, both thirty-minute
-soaks and independent downloaded-asset/runtime/fault probes. No gate waiver.
-
-## Previous 2.3.6 qualification
-
-[2.3.6](validation-v2.3.6.md) passed every exact-tag gate, both thirty-minute
-soaks and independent downloaded-asset/runtime checks, without a waiver. Matched
-C3/C7 performance replay is separate from official release qualification; stale
-frequency and seconds-long tails remain explicit limitations.
-The [v2.3.5 failed tag](validation-v2.3.5.md) remains unreleased.
-
-## Previous 2.3.4 qualification
-
-[2.3.4](validation-v2.3.4.md) passed every exact-tag gate, both thirty-minute
-soaks and independent downloaded-asset/runtime checks, without a waiver. The failed
-2.3.2/2.3.3 tags and their limits remain recorded; production latency is unqualified.
-
-## Previous 2.3.1 qualification
-
-[2.3.1](validation-v2.3.1.md) passed all exact-tag gates, both thirty-minute
-soaks, released-v2.3.0 rolling and independent downloaded-asset checks without
-a waiver. Seconds-long standalone/Raft tails remain explicitly recorded; this
-qualification does not establish production latency or capacity.
-
-## Previous release qualification
-
-[2.3.0](validation-v2.3.0.md) passed every exact-tag gate and downloaded-asset
-verification with no waiver. The immutable tag and packaged evidence identify the
-qualified binary; later documentation commits do not rebuild or replace it.
-
-## Historical 2.1.2 exception
-
-For [2.1.2](validation-v2.1.2.md), the release owner explicitly requested stopping
-the 30-minute workload and publishing after the other checks. That run is
-**not completed**, not passed. The tag workflow was cancelled after its static,
-HTTP and S3 jobs succeeded; the archive was built and verified separately.
-The default workflow still requires the soak. Record any release-specific waiver,
-actual job conclusions and missing validation in its notes and packaged report;
-never convert a skipped/cancelled check to PASS.
-
-The 2.1.2 capacity envelope remains `performance_unqualified`.
+Earlier results, including any failures or waivers, remain in the
+[historical qualification records](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/release-checklist.md#271-qualification).
 
 ## Runtime and compatibility
 
@@ -208,7 +44,7 @@ The 2.1.2 capacity envelope remains `performance_unqualified`.
 - [ ] S3 snapshot gate passes multipart publication/cancellation, corrupt backup rejection, retry after reopen, and restore on an empty local directory.
 - [ ] Thirty-minute mixed workload with compact/GC/index rebuild passes, or its release-specific waiver and NOT COMPLETED status are explicitly recorded.
 - [ ] Focused performance reports state fixed inputs, warmup/measurement durations, repetitions, latency, published throughput, resources, and page-cache conditions; omitted large comparisons are explicit.
-- [ ] Targets in `release/capacity-envelope.yaml` pass, or inconclusive results and regressions are explicitly reported without a performance claim.
+- [ ] Record workload-specific capacity targets and measured results. Keep inconclusive results and regressions explicit. The [historical 2.1.2 envelope](../release/capacity-envelope.yaml) records its original scope.
 
 ## Deployment and artifact
 

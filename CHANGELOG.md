@@ -115,7 +115,7 @@ versioning; release tags and binaries expose the exact build commit and date.
   count. Skip duplicate JSON validation after decoding a partition leaf.
 - Protocol 6 comparisons recorded faster queue rebuilds and lower standalone
   checkpoint allocations, with roughly 9% higher commit P99 across GC cycles.
-  See [workload details and limitations](docs/performance-wal-gc-2026-11-18.zh-CN.md).
+  See [workload details and limitations](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-wal-gc-2026-11-18.zh-CN.md).
 
 ## [2.6.0-preview.2] - 2026-11-13
 
@@ -148,7 +148,7 @@ versioning; release tags and binaries expose the exact build commit and date.
   2.14 s for the original cold workload, from 1.01 s to 0.66 s for overwrites,
   and from 1.01 s to 1.22 s for 28,800 distinct-entity cold writes. All 5,400
   batches committed. Workload, queue, GC and recovery scope are in
-  [preview validation](docs/validation-v2.6.0-preview.2.md).
+  [preview validation](https://github.com/SamuelSupe/graphdb/blob/v2.6.0-preview.2/docs/validation-v2.6.0-preview.2.md).
 
 ## [2.6.0-preview.1] - 2026-11-12
 
@@ -166,7 +166,7 @@ versioning; release tags and binaries expose the exact build commit and date.
 - Record the nine-node cold-write and overwrite tests. With two offered batches
   per second, the pure cold run committed 1.71 batches per second in the final
   five minutes and reported an 84.16 s commit P99. Coverage and limitations are
-  in the [preview validation](docs/validation-v2.6.0-preview.1.md).
+  in the [preview validation](https://github.com/SamuelSupe/graphdb/blob/v2.6.0-preview.1/docs/validation-v2.6.0-preview.1.md).
 - Add opt-in Raft protocol 7 on the home group. Partitioned WAL executes from
   the durable acceptance and retains one terminal receipt, reducing duplicate
   disk objects and snapshots. Raft deletions also reclaim empty object
@@ -610,7 +610,7 @@ binary is independently checked by the complete tag workflow.
 
 The exact-tag release workflow failed with one HTTP 504 in its 30-minute Raft
 maintenance workload. No Release or assets were created. Keep the original tag
-and [failure record](docs/validation-v2.2.3.md); the changes above are carried
+and [failure record](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.2.3.md); the changes above are carried
 forward into the next candidate without treating this failure as a pass.
 
 ## [2.2.2] - 2026-10-03
@@ -667,7 +667,7 @@ is limited to the tested source/target/protocol window; protocol 3 persists a
 minimum supported version and prevents reopening with a protocol-2-only binary.
 Cross-host, production capacity and day-scale stability remain pending. Tenant
 maintenance can return 429 and exhibit long waits; no general throughput or
-latency guarantee is claimed. See [2.2.0 qualification](docs/validation-v2.2.0.md).
+latency guarantee is claimed. See [2.2.0 qualification](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.2.0.md).
 
 ## [2.1.2] - 2026-09-29
 
@@ -685,8 +685,8 @@ Compatible with existing 2.0/2.1 local data directories and HTTP contracts.
 The focused 4-writer/16-reader workload observed write P95 fall from
 11.77–12.34 s to 8.08 s. Compaction showed an unresolved regression signal;
 this does not establish an overall performance-qualified capacity envelope.
-See [measurements and limits](docs/performance-write-tail.md) and
-[release validation](docs/validation-v2.1.2.md).
+See [measurements and limits](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-write-tail.md) and
+[release validation](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.1.2.md).
 
 ## [2.1.1] - 2026-09-28
 
@@ -708,7 +708,7 @@ Compatible with existing 2.0 local data directories and HTTP contracts.
   cancelled after CI exposed this recovery timeout; 2.1.1 supersedes it.
 - Update SDKs, OpenAPI, deployment and bilingual operating instructions.
 
-See [2.1 validation and limitations](docs/validation-v2.1.1.md).
+See [2.1 validation and limitations](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.1.1.md).
 No overall throughput or tail-latency improvement is claimed by this release.
 
 ## [2.0.0] - 2026-09-28
@@ -737,7 +737,7 @@ snapshot backups and on-demand restore. This is a breaking release: use a fresh
 - Align deployment, documentation, website and stable release gates with 2.0.
   Build containers, CI and release binaries with Go 1.26.7, matching local validation.
 
-See [2.0 performance and validation](docs/performance-v2.0.md) for measurements
+See [2.0 performance and validation](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-v2.0.md) for measurements
 and limits. Historical 1.x performance results do not qualify this release.
 
 ## [1.3.4-local.9] - 2026-09-20
@@ -782,7 +782,7 @@ Latest release remain unchanged.
 A focused 10K-entity deep-index benchmark measured 1.65 s/op before and 1.49 s/op
 after, with 5.08% fewer allocations. This small warm sample is not an overall
 throughput or cold-read guarantee. See
-`docs/performance-local-disk-code-simplification.md` for evidence and limits.
+[the archived report](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-local-disk-code-simplification.md) for evidence and limits.
 
 ## [1.3.4-local.1] - 2026-09-18
 
@@ -861,7 +861,7 @@ branch and stable Latest release are unchanged.
 
 ### Performance evidence
 
-- The self-contained [1.3.3 performance report](docs/performance-v1.3.3.md)
+- The self-contained [1.3.3 performance report](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-v1.3.3.md)
   separates round1 history from the final comparison. In the same bounded
   OrbStack Go 1.25.14 linux/arm64 envelope, writes were `21→28`, ingest p95
   `16.8→13.0 s`, export p95 `621→340 ms`, and stream median `13.136→6.480 µs`.

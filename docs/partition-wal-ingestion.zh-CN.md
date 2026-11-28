@@ -1,6 +1,6 @@
 # 分片 WAL 接入与复制受理队列
 
-适用于 **GGraphDB 2.6** 中已启用大图分片且 home group 运行协议 6 或更高版本的租户。使用范围见[分片实施说明](large-graph-sharding-implementation.zh-CN.md)，启用前请核对[协议与升级步骤](#显式启用与升级)。
+适用于 **GGraphDB 2.7.2** 中已启用大图分片且 home group 运行协议 6 或更高版本的租户。使用范围见[分片实施说明](large-graph-sharding-implementation.zh-CN.md)，启用前请核对[协议与升级步骤](#显式启用与升级)。
 
 ## 接入契约
 
@@ -211,9 +211,9 @@ home group 的分片 WAL 受理落盘后，唤醒该租户的分片后台驱动�
 
 ## 显式启用与升级
 
-Raft 默认协议仍为 1。先按[管理接口](large-graph-sharding-implementation.zh-CN.md#管理接口)显式启用大图分片。需要异步受理时，另在 home group 的每个副本设置 `GRAPHDB_INGEST_MODE=wal`。
+2.7.2 支持 Raft 协议 1–14，默认仍为 1。先按[管理接口](large-graph-sharding-implementation.zh-CN.md#管理接口)显式启用大图分片。需要异步受理时，home group 至少使用协议 6，并为每个副本设置 `GRAPHDB_INGEST_MODE=wal`。
 
-按组为全部投票副本设置 `GRAPHDB_RAFT_PROTOCOL_VERSION`。在 Compose 部署中，通过附加的 Compose 配置为每个副本的 `environment` 显式设置。目录组可继续使用协议 5。
+按组为全部投票副本设置 `GRAPHDB_RAFT_PROTOCOL_VERSION`。在 Compose 部署中，通过附加的 Compose 配置为每个副本的 `environment` 显式设置。基本分片部署的目录组可使用协议 5。使用[转换取消](large-graph-sharding-implementation.zh-CN.md#管理接口)时，目录组和相关数据组均需协议 13 或更高。
 
 | 协议 | home group | 承载图分区的数据组 |
 | --- | --- | --- |
@@ -222,6 +222,8 @@ Raft 默认协议仍为 1。先按[管理接口](large-graph-sharding-implementa
 | 10 | 在有界 GC 步骤期间并行规划下一批 WAL | Leader 在应用锁外准备扫页清单 |
 | 11 | 同时承载图分区时启用该组的均衡分裂 | 仅新准备命令启用均衡分裂。历史日志和已准备事务保留原页根 |
 | 12 | 队列积压时合并上一批终态回执和下一批事务建立，按数据组扩大每次 GC 调度范围 | 沿用协议 11 的分区准备、收尾和回收语义 |
+| 13 | 转换值大小预检、转换取消、预算拒绝后的原请求重试和快照恢复 GC | 新准备命令扩大分区变更行数预算，并参与转换取消后的回收与快照恢复 GC |
+| 14 | 同时承载图分区时启用该组的分支页均衡分裂 | 新准备命令启用均衡分支页分裂，既有准备和旧日志保留自己的修订语义 |
 
 1. 在测试环境恢复一份完整的离线集群归档，并核对图版本、内容摘要和 WAL 状态。为已有组安排维护窗口，暂停写入和迁移，确认副本健康及追赶位置。
 2. 保持原协议更新 Router 和相关组的全部副本。通过私有 `/raft/status` 核对每个投票副本的 `protocol_max` 覆盖目标版本。
@@ -230,7 +232,7 @@ Raft 默认协议仍为 1。先按[管理接口](large-graph-sharding-implementa
 
 从 `2.6.0-preview.1` 升级时，先在协议 11 下将全部相关副本和 Router 升到 `2.6.0-preview.2`。在独立维护窗口为 home group 的全部投票副本设置 `GRAPHDB_RAFT_PROTOCOL_VERSION=12`。目录组可保持 5，另一数据组可保持 11。协议 12 持久化后，`2.6.0-preview.1` 会拒绝启动原 home 目录。
 
-自动滚动脚本只接受协议 1–4 的 inventory。协议 5 及以上使用上述维护窗口。协议 12 的门禁覆盖同宿主机版本替换、旧日志追平、home group 激活及故障恢复。多宿主机带载升级仍待验收。详见[预览验证](validation-v2.6.0-preview.2.md)。
+自动滚动脚本只接受协议 1–4 的 inventory。协议 5 及以上使用上述维护窗口。2.7.2 的分片 WAL 发行门禁覆盖同宿主机版本替换、协议 11 旧日志追平、home group 激活协议 12 及故障恢复。其他协议组合和多宿主机带载升级须独立验证。详见[发布与部署验收](raft-release-readiness.zh-CN.md)。
 
 以下为九副本 Compose 示例，使用 `shard-a` 作为预览租户的 home group。保存为 `compose.preview.yml`，与 `docker-compose.sharded.yml` 叠加。已有数据卷按上面的升级顺序操作。
 
@@ -258,7 +260,7 @@ services:
 
 ## 验证入口
 
-队列重建开销、持续写入提交 P99 和停写后的排空时间见[跨 GC 实测](performance-wal-gc-2026-11-18.zh-CN.md)。
+队列重建开销、持续写入提交 P99 和停写后的排空时间见[跨 GC 实测](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-wal-gc-2026-11-18.zh-CN.md)。
 
 - `TestPendingRecoveryAcrossLegacyCheckpointSpillAndRollback` 覆盖旧检查点重建、大队列分桶、失败回滚及新卷快照恢复。
 - `TestPartitionIngestDecisionSurvivesLostResponses`：丢失 begin、prepare、commit、finalize、complete 响应，重试保持原结果和图版本。

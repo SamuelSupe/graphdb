@@ -1,6 +1,6 @@
 # Local disk capacity and measurement
 
-Applies to **GGraphDB 2.5.1**; see [release validation](validation-v2.5.1.md) and [version boundaries](naming-and-compatibility.md).
+Applies to **GGraphDB 2.7.2**; see [release validation](release-checklist.md#272-qualification) and [version boundaries](naming-and-compatibility.md).
 
 [中文](capacity.zh-CN.md)
 
@@ -10,13 +10,13 @@ capacity. Entity count alone is insufficient. Writer and reader graph caches
 remain bounded; a graph exceeding the cache budget is loaded without caching.
 Size both caches for the workload when predictable query latency is required.
 
-## Current validation status
+## 2.7.2 qualification scope
 
-See [2.1.2 validation](validation-v2.1.2.md) and the [write-tail report](performance-write-tail.md).
-The capacity envelope is `performance_unqualified`. Its 30-minute workload was
-stopped by explicit release decision and is not a pass. Tool descriptions and
-historical comparison parameters below are not completed measurements or
-production capacity guarantees for this version.
+The 2.7.2 release passed separate 30-minute standalone and Raft mixed workloads.
+See the [release checks](release-checklist.md#272-qualification) and
+`release/evidence/` in the full archive for workload details. Measure production
+capacity using representative fields, relationships, indexes, read/write ratios,
+and fault domains.
 
 ## Validation profiles
 

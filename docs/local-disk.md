@@ -2,7 +2,7 @@
 
 [中文](local-disk.zh-CN.md)
 
-Applies to **GGraphDB 2.5.1**; see [release validation](validation-v2.5.1.md) and [version boundaries](naming-and-compatibility.md).
+Applies to **GGraphDB 2.7.2**; see [release validation](release-checklist.md#272-qualification) and [version boundaries](naming-and-compatibility.md).
 
 The default standalone deployment runs one process with concurrent tenant workloads. The process owns
 `GRAPHDB_DATA_DIR`; graph data, control metadata, background tasks and backups are
@@ -52,8 +52,8 @@ Do not change files underneath a running service. The directory lock also covers
 offline CLI tools, including local-to-local tenant copy. A second opener fails
 immediately; the operating system releases the lock after process death.
 
-The [unreleased runtime recovery fix](product-p0-p1-review5-2026-10-03.zh-CN.md)
-also locks independent WAL/Raft roots, preventing backup of active logs or replacement
+Runtime backup and restore also lock independent WAL/Raft roots, preventing
+backup of active logs or replacement
 during interrupted restore when the data root is idle. Keep ownership lock files
 in place. Runtime recovery and nested-root constraints are described in the
 [operations guide](product-operations.zh-CN.md#完整运行状态灾备).
@@ -257,15 +257,15 @@ a different restore or backup.
 
 ## Validation and performance
 
-See the [current release checks](release-checklist.md#265-qualification) for the workflow and evidence for the packaged binary. Historical [2.1.2 validation](validation-v2.1.2.md) and [write-tail measurements](performance-write-tail.md) describe that older build. Its 30-minute run was stopped by explicit release decision and is not a pass; that historical waiver does not apply to the current release gates.
-The [2.0 report](performance-v2.0.md) and earlier reports below are historical.
+See the [current release checks](release-checklist.md#272-qualification) for the workflow and evidence for the packaged binary. Historical [2.1.2 validation](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.1.2.md) and [write-tail measurements](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-write-tail.md) describe that older build. Its 30-minute run was stopped by explicit release decision and is not a pass; that historical waiver does not apply to the current release gates.
+The [2.0 report](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-v2.0.md) and earlier reports below are historical.
 
 Start performance work with one representative comparison and repeat only to
 investigate a measured regression. `scripts/local_disk_optimization.py` compares
 before/after local binaries using the same deterministic seed in fresh per-version directories, covering
 direct/WAL mixed load, export, compaction, backup/restore, and process-cold reads.
-See the [optimization measurements](performance-local-disk-optimization.md).
-The [second optimization round](performance-local-disk-optimization-2.md) covers
+See the [optimization measurements](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-local-disk-optimization.md).
+The [second optimization round](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-local-disk-optimization-2.md) covers
 catalog hashes, entity pagination, HTTP encoding, Parquet row locality and incremental indexes.
 
 `scripts/release_gate.sh` runs unit/vet/race/2.x-contract/SDK checks, then direct
@@ -387,7 +387,7 @@ Joined and predecessor waits honor cancellation; a canceled queue entry still
 preserves its predecessor's ordering barrier for successors. Cancellation after
 graph publication does not roll back the committed data.
 
-## 2.3.10 candidate review changes
+## Read views and maintenance isolation
 
 Existing directory checks can proceed concurrently. Directory creation and retries of a failed parent-directory fsync remain exclusive, so a writer cannot acknowledge an object beneath an unpublished directory.
 
