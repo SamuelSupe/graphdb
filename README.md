@@ -212,4 +212,6 @@ The runtime gate exercises direct/WAL ingestion, graph APIs, maintenance and
 restart consistency. Scripts manage their own processes and retain evidence in
 the printed output directory.
 
-[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License — rights reserved](LICENSE)
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+
+GGraphDB is licensed under the [Apache License 2.0](LICENSE).

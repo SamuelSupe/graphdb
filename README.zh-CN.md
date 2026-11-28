@@ -200,4 +200,6 @@ Raft 在协议允许时把维护准备移出应用屏障，仅暂停维护租户
 运行门禁覆盖 direct/WAL、图 API、维护和重启一致性。脚本只管理自己创建的进程，
 在输出目录保留验证证据。
 
-[贡献指南](CONTRIBUTING.md) · [安全说明](SECURITY.md) · [许可证：保留所有权利](LICENSE)
+[贡献指南](CONTRIBUTING.md) · [安全说明](SECURITY.md)
+
+GGraphDB 采用 [Apache License 2.0](LICENSE) 开源许可证。
