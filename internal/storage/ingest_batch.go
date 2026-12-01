@@ -250,6 +250,9 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 			}
 			return nil, err
 		} else if ok {
+			if entry.Prepared != nil && !storedIngestResultsEqual(previous.Result, entry.Prepared.Result) {
+				return nil, fmt.Errorf("%w: prepared ingest result conflicts with saved receipt for batch %q", ErrIngestRepairRequired, request.BatchID)
+			}
 			result := previous.Result
 			result.Skipped = true
 			result.SkipReason = IngestSkipReasonIdempotentReplay

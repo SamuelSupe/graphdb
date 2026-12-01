@@ -527,18 +527,20 @@ func (s *TenantStore) loadIngestRecordWithMeta(ctx context.Context, key string) 
 }
 
 func ingestRecordSameResult(stored IngestBatchRecord, incoming IngestBatchRecord) bool {
-	if !ingestRecordRequestEqual(stored.Request, incoming.Request) {
-		return false
-	}
-	stored.Result = canonicalStoredIngestResult(stored.Result)
-	incoming.Result = canonicalStoredIngestResult(incoming.Result)
-	stored.Result.SkipReason = ""
-	incoming.Result.SkipReason = ""
-	storedResult, err := json.Marshal(stored.Result)
+	return ingestRecordRequestEqual(stored.Request, incoming.Request) &&
+		storedIngestResultsEqual(stored.Result, incoming.Result)
+}
+
+func storedIngestResultsEqual(stored, incoming IngestResult) bool {
+	stored = canonicalStoredIngestResult(stored)
+	incoming = canonicalStoredIngestResult(incoming)
+	stored.SkipReason = ""
+	incoming.SkipReason = ""
+	storedResult, err := json.Marshal(stored)
 	if err != nil {
 		return false
 	}
-	incomingResult, err := json.Marshal(incoming.Result)
+	incomingResult, err := json.Marshal(incoming)
 	if err != nil {
 		return false
 	}
@@ -586,11 +588,13 @@ func ingestRecordRequestEqual(stored IngestRequest, incoming IngestRequest) bool
 	if incoming.FailureMode == "" {
 		incoming.FailureMode = IngestFailureModeBestEffort
 	}
-	storedJSON, err := json.Marshal(stored)
+	// Parquet stores typed entity and edge timestamps in UTC. Compare the
+	// same representation when replaying the original accepted request.
+	storedJSON, err := json.Marshal(ingestRequestTimesUTC(stored))
 	if err != nil {
 		return false
 	}
-	incomingJSON, err := json.Marshal(incoming)
+	incomingJSON, err := json.Marshal(ingestRequestTimesUTC(incoming))
 	if err != nil {
 		return false
 	}
