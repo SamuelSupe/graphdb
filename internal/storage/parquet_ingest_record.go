@@ -34,6 +34,10 @@ const (
 	ingestConflictValueNew     = "incoming"
 )
 
+var (
+	cachedParquetIngestSparseArrowProps = pqarrow.NewArrowWriterProperties(pqarrow.WithAllocator(memory.DefaultAllocator))
+)
+
 func marshalParquetIngestRecord(ctx context.Context, record IngestBatchRecord) ([]byte, error) {
 	normalized, hash, err := normalizeIngestRecordForParquet(record)
 	if err != nil {
@@ -53,14 +57,15 @@ func marshalParquetIngestRecord(ctx context.Context, record IngestBatchRecord) (
 		Version:       normalized.Result.Version,
 		CreatedAt:     normalized.FinishedAt,
 	}
+	rowWriter := codec.NewParquetCommitRowWriter(builder)
 	for _, row := range rows {
-		codec.AppendParquetCommitRow(builder, normalized.TenantID, "", header, hash, row)
+		rowWriter.Append(normalized.TenantID, "", header, hash, row)
 	}
 
 	batch := builder.NewRecordBatch()
 	defer batch.Release()
-	var storageOptions []parquet.WriterProperty
-	writerOptions := []pqarrow.WriterOption{pqarrow.WithAllocator(memory.DefaultAllocator)}
+	var writerProps *parquet.WriterProperties
+	var arrowProps pqarrow.ArrowWriterProperties
 	// An epoch-free binding is only published by ordinary HA protocol 13.
 	// Tenant-sharded receipts can still move to a protocol-12 destination.
 	if normalized.ReplicatedReceipt != nil && normalized.ReplicatedReceipt.Epoch == 0 {
@@ -69,9 +74,11 @@ func marshalParquetIngestRecord(ctx context.Context, record IngestBatchRecord) (
 		schema = batch.Schema()
 		// A point lookup decodes the whole receipt. Its primitive types are
 		// recoverable directly from the Parquet schema without an Arrow footer.
-		storageOptions = append(storageOptions, parquet.WithStats(false))
+		writerProps = parquetio.DataWriterProperties(schema, parquet.WithStats(false))
+		arrowProps = cachedParquetIngestSparseArrowProps
 	} else {
-		writerOptions = append(writerOptions, pqarrow.WithStoreSchema())
+		writerProps = codec.ParquetCommitDataWriterProperties()
+		arrowProps = parquetio.DefaultArrowWriterProperties()
 	}
 	table := array.NewTableFromRecords(schema, []arrow.RecordBatch{batch})
 	defer table.Release()
@@ -81,8 +88,6 @@ func marshalParquetIngestRecord(ctx context.Context, record IngestBatchRecord) (
 	if rowGroupSize < 1 {
 		rowGroupSize = 1
 	}
-	writerProps := parquetio.DataWriterProperties(schema, storageOptions...)
-	arrowProps := pqarrow.NewArrowWriterProperties(writerOptions...)
 	if err := pqarrow.WriteTable(table, &buf, rowGroupSize, writerProps, arrowProps); err != nil {
 		return nil, err
 	}
@@ -154,12 +159,22 @@ func decodeParquetIngestRecord(ctx context.Context, data []byte) (IngestBatchRec
 	if compact && (record.ReplicatedReceipt == nil || record.ReplicatedReceipt.Epoch != 0) {
 		return IngestBatchRecord{}, fmt.Errorf("sparse parquet ingest record has no ordinary HA receipt binding")
 	}
-	hash, err := ingestRecordContentHash(record)
+	hash, err := ingestRecordPayloadHash(record)
 	if err != nil {
 		return IngestBatchRecord{}, err
 	}
 	if expectedHash == "" || expectedHash != hash {
-		return IngestBatchRecord{}, fmt.Errorf("ingest record content hash mismatch")
+		// Fall back to full normalization hash if needed for historical compatibility.
+		if expectedHash == "" {
+			return IngestBatchRecord{}, fmt.Errorf("ingest record content hash mismatch")
+		}
+		normHash, normErr := ingestRecordContentHash(record)
+		if normErr != nil {
+			return IngestBatchRecord{}, normErr
+		}
+		if expectedHash != normHash {
+			return IngestBatchRecord{}, fmt.Errorf("ingest record content hash mismatch")
+		}
 	}
 	return record, nil
 }
@@ -302,12 +317,14 @@ func applyIngestBuildRows(record *IngestBatchRecord, build *commitBuild, deletes
 		record.Request.Items = ensureIngestItemsLen(record.Request.Items, ordinal)
 		record.Request.Items[ordinal].Relation = &item
 	}
-	for ordinal, item := range build.Entities() {
-		record.Request.Items = ensureIngestItemsLen(record.Request.Items, ordinal)
+	for ordinal, item := range build.TakeEntities() {
+		item := item
+		record.Request.Items = ensureSliceLen(record.Request.Items, ordinal)
 		record.Request.Items[ordinal].Entity = &item
 	}
-	for ordinal, item := range build.Edges() {
-		record.Request.Items = ensureIngestItemsLen(record.Request.Items, ordinal)
+	for ordinal, item := range build.TakeEdges() {
+		item := item
+		record.Request.Items = ensureSliceLen(record.Request.Items, ordinal)
 		record.Request.Items[ordinal].Edge = &item
 	}
 	for _, ordinal := range codec.SortedIntKeys(deletes.entities) {
@@ -385,7 +402,11 @@ func ingestRecordRows(record IngestBatchRecord) ([]parquetCommitRow, error) {
 	for i, item := range record.Request.Items {
 		rows = append(rows, parquetCommitRow{Kind: ingestRowItem, ParentOrdinal: i, ExternalID: item.ExternalID})
 		if item.CIType != nil {
-			rows = append(rows, codec.CITypeRows(i, *item.CIType)...)
+			ciRows, err := codec.CITypeRows(i, *item.CIType)
+			if err != nil {
+				return nil, err
+			}
+			rows = append(rows, ciRows...)
 		}
 		if item.Relation != nil {
 			rows = append(rows, codec.RelationTypeRows(i, *item.Relation)...)
@@ -490,11 +511,22 @@ func normalizeIngestRecordForParquet(record IngestBatchRecord) (IngestBatchRecor
 	if err := json.Unmarshal(payload, &normalized); err != nil {
 		return IngestBatchRecord{}, "", err
 	}
-	canonical, err := ingestRecordPayloadJSON(normalized)
+	hash, err := ingestRecordPayloadHash(normalized)
 	if err != nil {
 		return IngestBatchRecord{}, "", err
 	}
-	return normalized, codec.ContentHash(canonical), nil
+	return normalized, hash, nil
+}
+
+func ingestRecordPayloadHash(record IngestBatchRecord) (string, error) {
+	record.StartedAt = record.StartedAt.UTC()
+	record.FinishedAt = record.FinishedAt.UTC()
+	record.Request = codec.IngestRequestTimesUTC(record.Request)
+	if record.Request.Items == nil {
+		record.Request.Items = []IngestItem{}
+	}
+	record.Result.SkipReason = ""
+	return codec.HashJSON(record)
 }
 
 func ingestRecordPayloadJSON(record IngestBatchRecord) ([]byte, error) {
@@ -516,37 +548,40 @@ func ingestRecordContentHash(record IngestBatchRecord) (string, error) {
 	return hash, err
 }
 
-func ensureIngestItemsLen(values []IngestItem, index int) []IngestItem {
-	for len(values) <= index {
-		values = append(values, IngestItem{})
+func ensureSliceLen[T any](values []T, index int) []T {
+	if len(values) > index {
+		return values
 	}
+	if cap(values) > index {
+		return values[:index+1]
+	}
+	grown := make([]T, index+1)
+	copy(grown, values)
+	return grown
+}
+
+func setSliceAt[T any](values []T, index int, value T) []T {
+	values = ensureSliceLen(values, index)
+	values[index] = value
 	return values
+}
+
+func ensureIngestItemsLen(values []IngestItem, index int) []IngestItem {
+	return ensureSliceLen(values, index)
 }
 
 func ensureIngestPreconditionsLen(values []IngestPrecondition, index int) []IngestPrecondition {
-	for len(values) <= index {
-		values = append(values, IngestPrecondition{})
-	}
-	return values
+	return ensureSliceLen(values, index)
 }
 
 func setIngestFailureAt(values []IngestFailure, index int, value IngestFailure) []IngestFailure {
-	for len(values) <= index {
-		values = append(values, IngestFailure{})
-	}
-	values[index] = value
-	return values
+	return setSliceAt(values, index, value)
 }
 
 func ensureIngestConflictsLen(values []IngestConflict, index int) []IngestConflict {
-	for len(values) <= index {
-		values = append(values, IngestConflict{})
-	}
-	return values
+	return ensureSliceLen(values, index)
 }
 
 func setIngestConflictAt(values []IngestConflict, index int, value IngestConflict) []IngestConflict {
-	values = ensureIngestConflictsLen(values, index)
-	values[index] = value
-	return values
+	return setSliceAt(values, index, value)
 }

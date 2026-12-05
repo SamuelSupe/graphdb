@@ -26,10 +26,13 @@ type apiResponse struct {
 }
 
 func newClient(baseURL string, tenant string) *apiClient {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 64
+	transport.MaxIdleConnsPerHost = 32
 	return &apiClient{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		tenant:  tenant,
-		http:    &http.Client{Timeout: 20 * time.Second},
+		http:    &http.Client{Timeout: 20 * time.Second, Transport: transport},
 	}
 }
 
@@ -67,7 +70,10 @@ func (c *apiClient) doWithHeaders(ctx context.Context, method string, path strin
 		return apiResponse{}, err
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return apiResponse{status: resp.StatusCode}, fmt.Errorf("%s %s read response: %w", method, path, err)
+	}
 	if !statusAllowed(resp.StatusCode, want) {
 		return apiResponse{status: resp.StatusCode, body: data}, fmt.Errorf("%s %s returned %d: %s", method, path, resp.StatusCode, string(data))
 	}

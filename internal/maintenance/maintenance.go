@@ -71,10 +71,13 @@ func (s *Runner) auditInfo(event, tenant string, fields map[string]any) {
 }
 
 type state struct {
-	mu       sync.Mutex
-	lastGC   map[string]time.Time
-	gcCursor map[string]string
+	mu        sync.Mutex
+	lastGC    map[string]time.Time
+	gcCursor  map[string]string
+	gcRetryAt map[string]time.Time
 }
+
+const gcContinuationRetryBackoff = 30 * time.Second
 
 const autoCompactObjectMinTail = 16
 
@@ -241,11 +244,18 @@ func (s *Runner) packLocalReceipts(ctx context.Context, discovery *receiptPackDi
 // Continue one tenant per tick, rotating across the active cursors. A
 // continuation uses the existing GC cursor and maintenance admission.
 func (s *Runner) continueGC(ctx context.Context, offset *int) {
+	now := time.Now()
 	state := &s.maintenance
 	state.mu.Lock()
-	pending := len(state.gcCursor) != 0
+	ready := false
+	for tenant := range state.gcCursor {
+		if !now.Before(state.gcRetryAt[tenant]) {
+			ready = true
+			break
+		}
+	}
 	state.mu.Unlock()
-	if !pending {
+	if !ready {
 		return
 	}
 	opCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -259,28 +269,44 @@ func (s *Runner) continueGC(ctx context.Context, offset *int) {
 	for tenant := range state.gcCursor {
 		if _, managed := slices.BinarySearch(tenants, tenant); !managed {
 			delete(state.gcCursor, tenant)
+			delete(state.gcRetryAt, tenant)
+		}
+	}
+	for tenant := range state.gcRetryAt {
+		if _, managed := slices.BinarySearch(tenants, tenant); !managed {
+			delete(state.gcRetryAt, tenant)
 		}
 	}
 	state.mu.Unlock()
+	now = time.Now()
 	for range tenants {
 		tenant := tenants[*offset%len(tenants)]
 		*offset = (*offset + 1) % len(tenants)
-		if s.gcCursor(tenant) == "" {
+		if s.gcCursor(tenant) == "" || now.Before(s.gcRetryAfter(tenant)) {
 			continue
 		}
 		config, _, err := s.Store.GetTenantConfig(opCtx, tenant)
 		if err != nil {
 			s.auditError("maintenance_gc_config_failed", tenant, err, nil)
+			if opCtx.Err() == nil {
+				s.deferGCContinuation(tenant, now.Add(gcContinuationRetryBackoff))
+			}
 			continue
 		}
 		config = storage.TenantConfigWithDefaults(config)
 		if int64Value(config.Maintenance.GCIntervalSeconds, 0) <= 0 {
 			state.mu.Lock()
 			delete(state.gcCursor, tenant)
+			delete(state.gcRetryAt, tenant)
 			state.mu.Unlock()
 			continue
 		}
-		s.maybeRunGC(opCtx, tenant, time.Now(), config.Maintenance, false, &MaintenanceReport{}, &TenantMaintenanceReport{})
+		var runReport MaintenanceReport
+		var tenantReport TenantMaintenanceReport
+		s.maybeRunGC(opCtx, tenant, now, config.Maintenance, false, &runReport, &tenantReport)
+		if len(runReport.Errors) > 0 && opCtx.Err() == nil {
+			s.deferGCContinuation(tenant, now.Add(gcContinuationRetryBackoff))
+		}
 		return
 	}
 }
@@ -316,6 +342,11 @@ func (s *Runner) run(ctx context.Context, now time.Time, pressureOnly bool) (rep
 	for tenant := range state.lastGC {
 		if _, managed := slices.BinarySearch(tenants, tenant); !managed {
 			delete(state.lastGC, tenant)
+		}
+	}
+	for tenant := range state.gcRetryAt {
+		if _, managed := slices.BinarySearch(tenants, tenant); !managed {
+			delete(state.gcRetryAt, tenant)
 		}
 	}
 	state.mu.Unlock()
@@ -631,11 +662,29 @@ func (s *Runner) gcCursor(tenantID string) string {
 	return state.gcCursor[tenantID]
 }
 
+func (s *Runner) gcRetryAfter(tenantID string) time.Time {
+	state := &s.maintenance
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	return state.gcRetryAt[tenantID]
+}
+
+func (s *Runner) deferGCContinuation(tenantID string, until time.Time) {
+	state := &s.maintenance
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.gcRetryAt == nil {
+		state.gcRetryAt = map[string]time.Time{}
+	}
+	state.gcRetryAt[tenantID] = until
+}
+
 func (s *Runner) clearGCCursor(tenantID string) {
 	state := &s.maintenance
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	delete(state.gcCursor, tenantID)
+	delete(state.gcRetryAt, tenantID)
 }
 
 func (s *Runner) markGC(tenantID string, now time.Time, checkpoint storage.GCCheckpoint) {
@@ -648,6 +697,7 @@ func (s *Runner) markGC(tenantID string, now time.Time, checkpoint storage.GCChe
 	if state.gcCursor == nil {
 		state.gcCursor = map[string]string{}
 	}
+	delete(state.gcRetryAt, tenantID)
 	if checkpoint.Paused && checkpoint.NextCursor != "" {
 		state.gcCursor[tenantID] = checkpoint.NextCursor
 		return

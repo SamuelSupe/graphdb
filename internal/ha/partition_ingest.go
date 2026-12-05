@@ -1,13 +1,11 @@
 package ha
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"path"
 	"strconv"
@@ -18,6 +16,7 @@ import (
 	"github.com/SamuelSupe/graphdb/v2/internal/replication"
 	"github.com/SamuelSupe/graphdb/v2/internal/sharding"
 	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
 )
 
 type ingestAlias struct {
@@ -60,8 +59,8 @@ func (a *Application) readPartitionIngestInput(ctx context.Context, objects stor
 // acceptance, keeping aliases outside the pending-record scan.
 func ingestAliasDigest(request storage.IngestRequest) string {
 	request.BatchID = ""
-	data, _ := json.Marshal(request)
-	return fmt.Sprintf("%x", sha256.Sum256(data))
+	digest, _ := codec.HashJSON(request)
+	return digest
 }
 
 func (a *Application) ingestAliasKey(tenant string, generation int64, request storage.IngestRequest) string {
@@ -120,19 +119,7 @@ func (c *Cluster) servePartitionIngest(w http.ResponseWriter, r *http.Request, b
 		writeResult(w, data)
 		return true
 	}
-	var request storage.IngestRequest
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.DisallowUnknownFields()
-	err := decoder.Decode(&request)
-	if err == nil {
-		var extra any
-		if decoder.Decode(&extra) != io.EOF {
-			err = fmt.Errorf("a single JSON value is required")
-		}
-	}
-	if err == nil {
-		request, err = storage.PrepareIngestRequest(g.Tenant, request)
-	}
+	request, err := decodePrepareIngestRequest(g.Tenant, body)
 	if err != nil {
 		data, _ := resultJSON(http.StatusBadRequest, map[string]any{"error": err.Error()})
 		writeResult(w, data)
@@ -185,6 +172,16 @@ func (a *Application) partitionIngestAfter(ctx context.Context, tenant string, g
 	}
 	key := ""
 	var first uint64
+	if a.pendingPartitionedByTenant != nil {
+		for candidate := range a.pendingPartitionedByTenant[tenant] {
+			pending := a.pending[candidate]
+			if pending.partitioned && pending.tenant == tenant && pending.generation == generation &&
+				(after == 0 || pending.index > after) && (key == "" || pending.index < first) {
+				key, first = candidate, pending.index
+			}
+		}
+		return key, nil
+	}
 	for candidate, pending := range a.pending {
 		if pending.partitioned && pending.tenant == tenant && pending.generation == generation &&
 			(after == 0 || pending.index > after) && (key == "" || pending.index < first) {

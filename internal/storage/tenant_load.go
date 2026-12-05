@@ -263,24 +263,27 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 		return loadedGraph{}, fmt.Errorf("manifest version mismatch: manifest version %d loaded graph version %d", manifest.Version, g.Version)
 	}
 	// Legacy heads may have an empty digest or a different hash algorithm.
+	var logicalBytes int64
 	if strings.HasPrefix(manifest.DataHash, graph.ContentHashAlgorithm+":") {
-		digest, err := g.ContentHash()
+		digest, size, err := g.ContentHashWithLogicalSize()
 		if err != nil {
 			return loadedGraph{}, err
 		}
 		if digest != manifest.DataHash {
 			return loadedGraph{}, fmt.Errorf("graph content hash mismatch for tenant %q at version %d", tenantID, manifest.Version)
 		}
+		logicalBytes = size
 	}
-	if _, err := g.ContentFingerprint(); err != nil {
-		return loadedGraph{}, err
-	}
+	commitTail := buildCommitTailCache(
+		looseCommits, manifest.CommitKeys,
+	)
 	return loadedGraph{
 		Graph: g, Manifest: manifest, Meta: meta,
 		DataHash: manifest.DataHash,
-		CommitTail: buildCommitTailCache(
-			looseCommits, manifest.CommitKeys,
+		CacheBytes: writeCacheBytesForGraphWithCommitTail(
+			g, logicalBytes, commitTail,
 		),
+		CommitTail: commitTail,
 	}, nil
 }
 

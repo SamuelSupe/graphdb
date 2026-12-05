@@ -43,9 +43,9 @@ func (c *Cluster) planGCSteps(ctx context.Context, actions []partition.Action) e
 
 func (c *Cluster) planGCStep(ctx context.Context, a *partition.Action, state partition.DataState) error {
 	finish := c.metrics.Start("partition_gc_scan")
-	c.App.mu.RLock()
-	err := c.App.partitionStore().PlanGCSweep(ctx, a, state)
-	c.App.mu.RUnlock()
+	readCtx, release := c.App.readContext(ctx, func() {})
+	err := c.App.partitionStore().PlanGCSweep(readCtx, a, state)
+	release()
 	finish(err)
 	return err
 }
@@ -126,7 +126,7 @@ func (c *Cluster) advancePartitionGC(ctx context.Context, g partition.Graph) (er
 	base := partition.Action{Tenant: g.Tenant, Generation: g.Generation, Txn: g.GC.ID}
 	if g.GC.Phase == "starting" && !g.GC.FenceAt.IsZero() {
 		defer func() {
-			if err == nil || time.Since(g.GC.FenceAt) < 30*time.Second {
+			if err == nil || errors.Is(ctx.Err(), context.Canceled) || time.Since(g.GC.FenceAt) < 30*time.Second {
 				return
 			}
 			report, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
@@ -143,9 +143,9 @@ func (c *Cluster) advancePartitionGC(ctx context.Context, g partition.Graph) (er
 		}()
 	}
 	if g.GC.Phase == "inputs" {
-		c.App.mu.RLock()
-		plan, err := c.App.partitionStore().InputGCPlan(ctx, g)
-		c.App.mu.RUnlock()
+		readCtx, release := c.App.readContext(ctx, func() {})
+		plan, err := c.App.partitionStore().InputGCPlan(readCtx, g)
+		release()
 		if err != nil {
 			return err
 		}
@@ -161,9 +161,9 @@ func (c *Cluster) advancePartitionGC(ctx context.Context, g partition.Graph) (er
 	var roots map[uint8][]partition.Root
 	if g.GC.Phase == "starting" {
 		var err error
-		c.App.mu.RLock()
-		roots, err = c.App.partitionStore().GCRootPlan(ctx, g, ids)
-		c.App.mu.RUnlock()
+		readCtx, release := c.App.readContext(ctx, func() {})
+		roots, err = c.App.partitionStore().GCRootPlan(readCtx, g, ids)
+		release()
 		if err != nil {
 			return err
 		}
@@ -264,9 +264,9 @@ func (c *Cluster) registerPartitionGC(mux *http.ServeMux) {
 			http.Error(w, "invalid partition", http.StatusBadRequest)
 			return
 		}
-		c.App.mu.RLock()
-		roots, err := c.App.partitionStore().GCRoots(r.Context(), r.PathValue("tenant"), r.URL.Query().Get("gc"), uint8(id))
-		c.App.mu.RUnlock()
+		readCtx, release := c.App.readContext(r.Context(), func() {})
+		roots, err := c.App.partitionStore().GCRoots(readCtx, r.PathValue("tenant"), r.URL.Query().Get("gc"), uint8(id))
+		release()
 		if err != nil {
 			c.partitionError(w, err)
 			return

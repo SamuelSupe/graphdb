@@ -33,6 +33,9 @@ type FileStore struct {
 	pendingDirectorySync   string
 	runtime                *fileRuntime
 	root                   string
+	rootAbsOnce            sync.Once
+	rootAbs                string
+	rootAbsErr             error
 	lockMu                 sync.Mutex
 	objectLocks            map[string]*fileObjectLock
 }
@@ -107,18 +110,12 @@ func (s *FileStore) get(ctx context.Context, key string, previous os.FileInfo, v
 	if err != nil {
 		return nil, nil, err
 	}
-	var parentErr error
-	if versioned {
-		parentErr = s.verifySafeMutationParent(ctx, path)
-	} else {
-		parentErr = s.verifySafeParent(path)
-	}
-	if parentErr != nil {
-		if errors.Is(parentErr, ErrNotFound) {
+	if err := s.verifySafeMutationParent(ctx, path); err != nil {
+		if errors.Is(err, ErrNotFound) {
 			data, err := s.packedReceipt(ctx, key)
 			return data, nil, err
 		}
-		return nil, nil, parentErr
+		return nil, nil, err
 	}
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
@@ -161,9 +158,19 @@ func (s *FileStore) get(ctx context.Context, key string, previous os.FileInfo, v
 	if !opened.Mode().IsRegular() {
 		return nil, nil, ErrNotFound
 	}
-	data, err := io.ReadAll(file)
-	if err != nil {
-		return nil, nil, err
+	var data []byte
+	if size := opened.Size(); size > 0 {
+		var buf bytes.Buffer
+		buf.Grow(int(size))
+		if _, err := io.Copy(&buf, file); err != nil {
+			return nil, nil, err
+		}
+		data = buf.Bytes()
+	} else {
+		data, err = io.ReadAll(file)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	after, err := file.Stat()
 	if err != nil {
@@ -205,6 +212,47 @@ func (s *FileStore) readReceiptDBSnapshotMode(ctx context.Context, key string, o
 		return nil, err
 	}
 	return snapshot.Bytes(), nil
+}
+
+func (s *FileStore) Exists(ctx context.Context, key string) (exists bool, err error) {
+	defer func() { recordReplicationFailure(ctx, err) }()
+	releaseOperation, operationErr := s.beginOperation(ctx, key)
+	if operationErr != nil {
+		return false, operationErr
+	}
+	defer releaseOperation()
+	if err := objectContextErr(ctx); err != nil {
+		return false, err
+	}
+	if err := validateObjectKey(key); err != nil {
+		return false, err
+	}
+	path, err := s.path(key)
+	if err != nil {
+		return false, err
+	}
+	if err := s.verifySafeMutationParent(ctx, path); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			_, packedErr := s.packedReceipt(ctx, key)
+			if errors.Is(packedErr, ErrNotFound) {
+				return false, nil
+			}
+			return packedErr == nil, packedErr
+		}
+		return false, err
+	}
+	_, ok, err := readFileStoreObjectState(path, false)
+	if err != nil {
+		return false, err
+	}
+	if ok {
+		return true, nil
+	}
+	_, packedErr := s.packedReceipt(ctx, key)
+	if errors.Is(packedErr, ErrNotFound) {
+		return false, nil
+	}
+	return packedErr == nil, packedErr
 }
 
 func (s *FileStore) Head(ctx context.Context, key string) (result ObjectMeta, err error) {
@@ -335,7 +383,7 @@ func (s *FileStore) putConditional(ctx context.Context, key string, data []byte,
 	if err := s.journalObject(ctx, key); err != nil {
 		return ObjectMeta{}, err
 	}
-	if err := writeFileAtomicContext(ctx, path, data, journal, syncOnWrite); err != nil {
+	if err := writeFileAtomicContext(ctx, s, path, data, journal, syncOnWrite); err != nil {
 		return ObjectMeta{}, err
 	}
 	if receipt, ok := s.receipt(key); ok {
@@ -586,17 +634,17 @@ func validateFileStoreKey(key string) error {
 }
 
 func writeFileAtomic(path string, data []byte) error {
-	return writeFileAtomicContext(context.Background(), path, data, nil, false)
+	return writeFileAtomicContext(context.Background(), nil, path, data, nil, false)
 }
 
-func writeFileAtomicContext(ctx context.Context, path string, data []byte, journal *replicationJournal, syncOnWrite bool) error {
+func writeFileAtomicContext(ctx context.Context, store *FileStore, path string, data []byte, journal *replicationJournal, syncOnWrite bool) error {
 	if bytes, ok := ctx.Value(fileBatchBytesKey{}).(*atomic.Int64); ok {
 		bytes.Add(int64(len(data)))
 	}
-	return writeReaderAtomicContext(ctx, path, bytes.NewReader(data), journal, syncOnWrite)
+	return writeReaderAtomicContext(ctx, store, path, bytes.NewReader(data), journal, syncOnWrite)
 }
 
-func writeReaderAtomicContext(ctx context.Context, path string, reader io.Reader, journal *replicationJournal, syncOnWrite bool) error {
+func writeReaderAtomicContext(ctx context.Context, store *FileStore, path string, reader io.Reader, journal *replicationJournal, syncOnWrite bool) error {
 	dir := filepath.Dir(path)
 	// The destination may already use the filesystem's full component limit.
 	file, err := os.CreateTemp(dir, ".tmp-")
@@ -628,7 +676,7 @@ func writeReaderAtomicContext(ctx context.Context, path string, reader io.Reader
 		return err
 	}
 	files, batched := ctx.Value(fileBatchKey{}).(*FileStore)
-	batched = batched && journal == nil
+	batched = batched && store != nil && files == store && files.runtime != nil && journal == nil
 	if batched {
 		files.runtime.publicationMu.Lock()
 		defer files.runtime.publicationMu.Unlock()

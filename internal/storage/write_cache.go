@@ -115,8 +115,8 @@ func cachedManifestMatches(cached loadedGraph, manifest Manifest, meta ObjectMet
 }
 
 func (s *TenantStore) getWriteCache(tenantID string) (loadedGraph, bool) {
-	s.lockMu.Lock()
-	defer s.lockMu.Unlock()
+	s.writeCacheMu.Lock()
+	defer s.writeCacheMu.Unlock()
 	cached, ok := s.writeCache[tenantID]
 	if ok {
 		s.touchWriteCacheLocked(tenantID)
@@ -141,8 +141,8 @@ func (s *TenantStore) setWriteCacheContext(ctx context.Context, tenantID string,
 			}
 		}
 	}()
-	s.lockMu.Lock()
-	defer s.lockMu.Unlock()
+	s.writeCacheMu.Lock()
+	defer s.writeCacheMu.Unlock()
 	previous, exists := s.writeCache[tenantID]
 	if exists && previous.Manifest.Version > loaded.Manifest.Version {
 		publish = false
@@ -165,8 +165,8 @@ func (s *TenantStore) setWriteCacheContext(ctx context.Context, tenantID string,
 }
 
 func (s *TenantStore) deleteWriteCache(tenantID string) {
-	s.lockMu.Lock()
-	defer s.lockMu.Unlock()
+	s.writeCacheMu.Lock()
+	defer s.writeCacheMu.Unlock()
 	s.removeWriteCacheLocked(tenantID)
 }
 

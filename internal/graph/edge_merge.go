@@ -11,6 +11,9 @@ func mergeEdgeForUpsert(existing Edge, incoming Edge, canonicalID string, incomi
 	backfillEdgeSources(&merged, merged.Version, merged.UpdatedAt)
 	incomingOwner := writeOwnerFromEdge(incoming, version, updatedAt)
 	report := ApplyReport{}
+	if len(incoming.Fields) > 0 && merged.Fields == nil {
+		merged.Fields = make(Fields, len(incoming.Fields))
+	}
 	for _, field := range sortedFieldKeys(incoming.Fields) {
 		value := incoming.Fields[field]
 		current, exists := merged.Fields[field]
@@ -136,6 +139,9 @@ func mergeStoredEdge(existing Edge, incoming Edge, canonicalID string, incomingI
 	incomingUpdatedAt := firstNonZeroTime(incomingCopy.UpdatedAt, updatedAt)
 	backfillEdgeSources(&incomingCopy, incomingVersion, incomingUpdatedAt)
 	report := ApplyReport{}
+	if len(incomingCopy.Fields) > 0 && merged.Fields == nil {
+		merged.Fields = make(Fields, len(incomingCopy.Fields))
+	}
 	for _, field := range sortedFieldKeys(incomingCopy.Fields) {
 		value := incomingCopy.Fields[field]
 		incomingOwner := edgeFieldSourceOrOwner(incomingCopy, field)

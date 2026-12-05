@@ -221,8 +221,8 @@ func entityPageRowFromColumns(columns parquetEntityPageColumnSet, row int) entit
 	}
 }
 
-func parquetEntityPageArrowSchema() *arrow.Schema {
-	return arrow.NewSchema([]arrow.Field{
+var (
+	cachedParquetEntityPageSchema = arrow.NewSchema([]arrow.Field{
 		{Name: "tenant_id", Type: arrow.BinaryTypes.String, Nullable: false},
 		{Name: "shard", Type: arrow.BinaryTypes.String, Nullable: false},
 		{Name: "page_version", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
@@ -257,10 +257,8 @@ func parquetEntityPageArrowSchema() *arrow.Schema {
 		{Name: "entity_source_stale", Type: arrow.FixedWidthTypes.Boolean, Nullable: false},
 		{Name: "entity_source_stale_at", Type: arrow.BinaryTypes.String, Nullable: false},
 	}, nil)
-}
-
-func parquetEntityPageSchemaHash() string {
-	return objectSchemaHash([]string{
+	cachedParquetEntityPageWriterProps = parquetio.DataWriterProperties(cachedParquetEntityPageSchema)
+	cachedParquetEntityPageSchemaHash  = objectSchemaHash([]string{
 		"tenant_id",
 		"shard",
 		"page_version",
@@ -296,4 +294,12 @@ func parquetEntityPageSchemaHash() string {
 		"entity_source_stale_at",
 		parquetEntityPageCodec,
 	})
+)
+
+func parquetEntityPageArrowSchema() *arrow.Schema {
+	return cachedParquetEntityPageSchema
+}
+
+func parquetEntityPageSchemaHash() string {
+	return cachedParquetEntityPageSchemaHash
 }

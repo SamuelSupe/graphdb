@@ -7,11 +7,11 @@ import (
 )
 
 type edgeIterator struct {
-	lookup              *Lookup
-	id, direction, next string
-	allowed             map[string]struct{}
-	page                []graph.Edge
-	done                bool
+	lookup                 *Lookup
+	id, direction, nextKey string
+	allowed                map[string]struct{}
+	page                   []graph.Edge
+	done                   bool
 }
 
 func (it *edgeIterator) advance(ctx context.Context) (bool, error) {
@@ -26,26 +26,28 @@ func (it *edgeIterator) advance(ctx context.Context) (bool, error) {
 	}
 	batchSize := 16
 	// Sparse type filters may scan many references before producing a page.
-	// Retain their original scan batch to avoid multiplying cross-group RPCs.
+	// Retain all fetched edges in the batch so none are discarded and re-fetched.
 	if len(it.allowed) > 0 {
 		batchSize = 64
 	}
-	_, err := it.lookup.edges(ctx, it.id, it.direction, it.allowed, it.next, batchSize, func(edge graph.Edge) (bool, error) { it.page = append(it.page, edge); return len(it.page) < 16, nil })
+	page, nextKey, done, err := it.lookup.edgePage(ctx, it.id, it.direction, it.allowed, it.nextKey, batchSize, 16)
 	if err != nil {
 		return false, err
 	}
-	it.done = len(it.page) < 16
-	if len(it.page) == 0 {
-		return false, nil
-	}
-	// The underlying seek is inclusive; NUL is the immediate string successor.
-	it.next = it.page[len(it.page)-1].ID + "\x00"
-	return true, nil
+	it.page = page
+	it.nextKey = nextKey
+	it.done = done
+	return len(it.page) > 0, nil
 }
 
 func (l *Lookup) VisitBothEdges(ctx context.Context, id string, allowed map[string]struct{}, start string, visit func(graph.Edge, string) (bool, error)) (bool, error) {
-	out := edgeIterator{lookup: l, id: id, direction: "out", allowed: allowed, next: start}
-	in := edgeIterator{lookup: l, id: id, direction: "in", allowed: allowed, next: start}
+	outStart, inStart := "", ""
+	if start != "" {
+		outStart = AdjacencyKey(id, "out", start)
+		inStart = AdjacencyKey(id, "in", start)
+	}
+	out := edgeIterator{lookup: l, id: id, direction: "out", allowed: allowed, nextKey: outStart}
+	in := edgeIterator{lookup: l, id: id, direction: "in", allowed: allowed, nextKey: inStart}
 	hasOut, err := out.advance(ctx)
 	if err != nil {
 		return false, err

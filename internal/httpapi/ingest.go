@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 )
@@ -33,8 +32,14 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	release = sync.OnceFunc(release)
-	defer release()
+	released := false
+	releaseOnce := func() {
+		if !released {
+			released = true
+			release()
+		}
+	}
+	defer releaseOnce()
 	var request storage.IngestRequest
 	if !decodeJSONBody(w, r, &request, maxWriteRequestBytes) {
 		return
@@ -42,7 +47,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 	if s.IngestService != nil {
 		// The WAL owns publication admission. Release the HTTP slot before
 		// an optional wait=committed response holds the connection open.
-		s.acceptWALIngest(w, r, tenantID, request, release)
+		s.acceptWALIngest(w, r, tenantID, request, releaseOnce)
 		return
 	}
 	writeCtx, cancel := s.writeExecutionContext(r.Context())
@@ -63,6 +68,14 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 			s.auditError("ingest_timeout", tenantID, err, map[string]any{
 				"source": request.Source, "collector_id": request.CollectorID, "batch_id": result.BatchID,
 			})
+			if ingestMayHaveChangedData(result) &&
+				strings.TrimSpace(request.IdempotencyKey) == "" &&
+				strings.TrimSpace(request.BatchID) == "" {
+				writeErrorDetail(w, http.StatusServiceUnavailable, ErrorCodeWriteOutcomeUnknown, "ingest timed out after data may have changed; check batch or tenant state before retrying", false, map[string]any{
+					"batch_id": result.BatchID,
+				})
+				return
+			}
 			writeRequestError(w, requestErr)
 			return
 		}
@@ -80,20 +93,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 		writeStorageError(w, err)
 		return
 	}
-	if result.Applied > 0 && !result.Skipped {
-	}
-	if result.Skipped {
-		s.obs().Metrics.RecordIngestSkipped(tenantID, request.Source, result.SkipReason)
-	}
-	if result.Suppressed > 0 {
-		s.obs().Metrics.RecordIngestSuppressed(tenantID, request.Source, result.Suppressed)
-		s.recordIngestConflictResources(tenantID, result.Conflicts)
-	}
-	s.auditInfo("ingest_completed", tenantID, map[string]any{
-		"source": request.Source, "collector_id": request.CollectorID, "batch_id": result.BatchID,
-		"applied": result.Applied, "failed": result.Failed, "suppressed": result.Suppressed, "skipped": result.Skipped, "skip_reason": result.SkipReason,
-	})
-	WriteIngestResult(w, result)
+	s.writeCompletedIngest(w, tenantID, request, result)
 }
 
 func (s *Server) acceptWALIngest(w http.ResponseWriter, r *http.Request, tenantID string, request storage.IngestRequest, release func()) {
@@ -112,19 +112,23 @@ func (s *Server) acceptWALIngest(w http.ResponseWriter, r *http.Request, tenantI
 				}},
 				RetryAfter: retryAfterFromStore(s.Store),
 			})
-		case errors.Is(err, storage.ErrIngestIdentityConflict):
-			writeStorageError(w, err)
 		default:
 			writeStorageError(w, err)
 		}
 		return
 	}
-	statusPath := ingestBatchStatusPath(accepted.WriterID, accepted.Source, accepted.CollectorID, accepted.BatchID)
+	statusPath := ingestBatchStatusPath(accepted.Source, accepted.CollectorID, accepted.BatchID)
 	w.Header().Set("Location", statusPath)
 	if preferCommitted(r.Header.Get("Prefer")) {
 		w.Header().Set("Preference-Applied", "wait=committed")
-		result, waitErr := s.IngestService.WaitCommitted(r.Context(), accepted)
+		waitCtx, cancel := s.writeExecutionContext(r.Context())
+		defer cancel()
+		result, waitErr := s.IngestService.WaitCommitted(waitCtx, accepted)
 		if waitErr != nil {
+			if waitCtx.Err() != nil {
+				writeRequestError(w, waitCtx.Err())
+				return
+			}
 			writeStorageError(w, waitErr)
 			return
 		}
@@ -145,7 +149,8 @@ func (s *Server) acceptWALIngest(w http.ResponseWriter, r *http.Request, tenantI
 }
 
 func (s *Server) writeCompletedIngest(w http.ResponseWriter, tenantID string, request storage.IngestRequest, result storage.IngestResult) {
-	if result.Applied > 0 && !result.Skipped {
+	if result.Version > 0 {
+		s.obs().RegisterTenant(tenantID)
 	}
 	if result.Skipped {
 		s.obs().Metrics.RecordIngestSkipped(tenantID, request.Source, result.SkipReason)
@@ -154,6 +159,10 @@ func (s *Server) writeCompletedIngest(w http.ResponseWriter, tenantID string, re
 		s.obs().Metrics.RecordIngestSuppressed(tenantID, request.Source, result.Suppressed)
 		s.recordIngestConflictResources(tenantID, result.Conflicts)
 	}
+	s.auditInfo("ingest_completed", tenantID, map[string]any{
+		"source": request.Source, "collector_id": request.CollectorID, "batch_id": result.BatchID,
+		"applied": result.Applied, "failed": result.Failed, "suppressed": result.Suppressed, "skipped": result.Skipped, "skip_reason": result.SkipReason,
+	})
 	WriteIngestResult(w, result)
 }
 
@@ -241,10 +250,8 @@ func (s *Server) ingestBatchStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, record)
 }
 
-func ingestBatchStatusPath(writerID string, source string, collectorID string, batchID string) string {
-	prefix := "/v1/ingest/batches/"
-
-	return prefix + url.PathEscape(source) + "/" + url.PathEscape(collectorID) + "/" + url.PathEscape(batchID)
+func ingestBatchStatusPath(source string, collectorID string, batchID string) string {
+	return "/v1/ingest/batches/" + url.PathEscape(source) + "/" + url.PathEscape(collectorID) + "/" + url.PathEscape(batchID)
 }
 
 func preferCommitted(value string) bool {

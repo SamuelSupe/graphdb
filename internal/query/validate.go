@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
 
 const (
@@ -179,18 +182,67 @@ func (v *requestShapeValidator) validateFilter(filter Filter) error {
 	if err := validateJSONValueShape(filter.Value); err != nil {
 		return fmt.Errorf("%w: filter value %v", ErrInvalid, err)
 	}
-	encoded, err := json.Marshal(filter.Value)
+	encodedLen, err := encodedFilterValueLen(filter.Value)
 	if err != nil {
 		return fmt.Errorf("%w: filter value must be valid JSON: %v", ErrInvalid, err)
 	}
-	if len(encoded) > maxQueryFilterValueBytes-v.filterValueBytes {
+	if encodedLen > maxQueryFilterValueBytes-v.filterValueBytes {
 		return fmt.Errorf("%w: filter values exceed %d encoded bytes", ErrInvalid, maxQueryFilterValueBytes)
 	}
-	v.filterValueBytes += len(encoded)
+	v.filterValueBytes += encodedLen
 	return nil
 }
 
+func encodedFilterValueLen(value any) (int, error) {
+	switch typed := value.(type) {
+	case nil:
+		return 4, nil
+	case bool:
+		if typed {
+			return 4, nil
+		}
+		return 5, nil
+	case string:
+		// Fast path for clean ASCII strings; exact JSON length is len+2.
+		clean := true
+		for i := 0; i < len(typed); i++ {
+			c := typed[i]
+			if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+				clean = false
+				break
+			}
+		}
+		if clean {
+			return len(typed) + 2, nil
+		}
+	case float64:
+		if math.IsNaN(typed) || math.IsInf(typed, 0) {
+			return 0, fmt.Errorf("unsupported value: %v", typed)
+		}
+		abs := math.Abs(typed)
+		if typed == 0 || (abs >= 1e-6 && abs < 1e21) {
+			var buf [32]byte
+			return len(strconv.AppendFloat(buf[:0], typed, 'f', -1, 64)), nil
+		}
+	case int:
+		var buf [24]byte
+		return len(strconv.AppendInt(buf[:0], int64(typed), 10)), nil
+	case int64:
+		var buf [24]byte
+		return len(strconv.AppendInt(buf[:0], typed, 10)), nil
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return 0, err
+	}
+	return len(encoded), nil
+}
+
 func validateJSONValueShape(value any) error {
+	switch value.(type) {
+	case nil, bool, string, float64, float32, int, int64, int32, int16, int8, uint, uint64, uint32, uint16, uint8:
+		return nil
+	}
 	type pendingValue struct {
 		value any
 		depth int
@@ -210,6 +262,10 @@ func validateJSONValueShape(value any) error {
 		}
 		switch typed := item.value.(type) {
 		case map[string]any:
+			for _, child := range typed {
+				stack = append(stack, pendingValue{value: child, depth: item.depth + 1})
+			}
+		case graph.Fields:
 			for _, child := range typed {
 				stack = append(stack, pendingValue{value: child, depth: item.depth + 1})
 			}

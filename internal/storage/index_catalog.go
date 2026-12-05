@@ -540,20 +540,8 @@ func (s *TenantStore) putImmutableIndexCatalogVersion(ctx context.Context, key s
 	return fmt.Errorf("%w: index catalog version %d already exists with different content", ErrConflict, version)
 }
 
-func (s *TenantStore) putLegacyIndexCatalogVersion(ctx context.Context, tenantID string, version int64, data []byte, fast bool) error {
+func (s *TenantStore) putLegacyIndexCatalogVersion(ctx context.Context, tenantID string, version int64, data []byte, _ bool) error {
 	key := s.indexCatalogVersionKey(tenantID, version)
-	if !fast {
-		existing, err := s.Objects.Get(ctx, key)
-		if err == nil {
-			if sameIndexCatalogObjectContent(ctx, existing, data) {
-				return nil
-			}
-			return nil
-		}
-		if !errors.Is(err, ErrNotFound) {
-			return err
-		}
-	}
 	_, err := s.Objects.PutConditional(ctx, key, data, PutCondition{IfNoneMatch: true})
 	if errors.Is(err, ErrConflict) {
 		return nil

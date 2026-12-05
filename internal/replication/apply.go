@@ -114,37 +114,64 @@ func (n *Node) applyEntries(entries []raftpb.Entry) (err error) {
 	defer func() { finish(err) }()
 	typedBatcher, isTyped := n.machine.(TypedBatchStateMachine)
 	batcher, canBatch := n.machine.(BatchStateMachine)
+	type decodedEntry struct {
+		done bool
+		cmd  proposal
+		err  error
+	}
+	decoded := make([]decodedEntry, len(entries))
+	decodeAt := func(idx int) (proposal, error) {
+		if decoded[idx].done {
+			return decoded[idx].cmd, decoded[idx].err
+		}
+		decoded[idx].done = true
+		entry := entries[idx]
+		if entry.Type != raftpb.EntryNormal || len(entry.Data) == 0 {
+			return proposal{}, nil
+		}
+		var command proposal
+		if err := json.Unmarshal(entry.Data, &command); err != nil {
+			decoded[idx].err = err
+			return proposal{}, err
+		}
+		if command.Protocol < 0 || command.Protocol > MaxProtocolVersion {
+			decoded[idx].err = fmt.Errorf("unsupported Raft command protocol %d", command.Protocol)
+			return proposal{}, decoded[idx].err
+		}
+		if len(command.JSON) != 0 {
+			if command.Protocol < JSONPayloadProtocol || len(command.Data) != 0 {
+				decoded[idx].err = fmt.Errorf("invalid Raft JSON proposal envelope")
+				return proposal{}, decoded[idx].err
+			}
+			command.Data = command.JSON
+		}
+		decoded[idx].cmd = command
+		return command, nil
+	}
+	commands := make([]proposal, 0, 8)
+	work := make([]ApplyEntry, 0, 8)
+	waiters := make([]chan result, 0, 8)
 	for offset := 0; offset < len(entries); {
-		var commands []proposal
-		var work []ApplyEntry
+		commands = commands[:0]
+		work = work[:0]
 		limit := offset + 1
 		if (isTyped || canBatch) && entries[offset].Type == raftpb.EntryNormal && len(entries[offset].Data) > 0 {
 			limit = min(offset+8, len(entries))
 		}
-		for _, entry := range entries[offset:limit] {
+		for idx := offset; idx < limit; idx++ {
+			entry := entries[idx]
 			if len(work) > 0 && (entry.Type != raftpb.EntryNormal || len(entry.Data) == 0) {
 				break
 			}
-			var command proposal
-			if entry.Type == raftpb.EntryNormal && len(entry.Data) > 0 {
-				if err := json.Unmarshal(entry.Data, &command); err != nil {
-					if len(work) > 0 {
-						break
-					}
-					return err
-				}
-				if command.Protocol < 0 || command.Protocol > MaxProtocolVersion {
-					return fmt.Errorf("unsupported Raft command protocol %d", command.Protocol)
-				}
-				if len(command.JSON) != 0 {
-					if command.Protocol < JSONPayloadProtocol || len(command.Data) != 0 {
-						return fmt.Errorf("invalid Raft JSON proposal envelope")
-					}
-					command.Data = command.JSON
-				}
-				if len(work) > 0 && command.Protocol != commands[0].Protocol {
+			command, err := decodeAt(idx)
+			if err != nil {
+				if len(work) > 0 {
 					break
 				}
+				return err
+			}
+			if len(work) > 0 && command.Protocol != commands[0].Protocol {
+				break
 			}
 			commands = append(commands, command)
 			work = append(work, ApplyEntry{Index: entry.Index, Data: command.Data})
@@ -176,18 +203,30 @@ func (n *Node) applyEntries(entries []raftpb.Entry) (err error) {
 		if len(responses) == 0 || len(responses) > len(work) {
 			return fmt.Errorf("application consumed invalid Raft entry count %d", len(responses))
 		}
+		var appliedBytes int64
+		for i := range responses {
+			appliedBytes += int64(len(entries[offset+i].Data))
+		}
+		n.inMemoryApplyBytes.Add(-appliedBytes)
+		n.appliedEntryBytes.Add(appliedBytes)
 		n.applicationCommits.Add(1)
 		n.applicationEntries.Add(uint64(len(responses)))
-		for i, data := range responses {
-			n.applicationBytes.Add(-int64(len(entries[offset+i].Data)))
-			n.mu.Lock()
-			ch := n.proposals[commands[i].ID]
-			n.mu.Unlock()
-			if ch != nil {
-				ch <- result{data: data}
+		// A caller can sample the leader's applied index as soon as it receives
+		// a result and use that position to wait for a follower to catch up.
+		n.progress(work[len(responses)-1].Index)
+		waiters = waiters[:0]
+		n.mu.Lock()
+		if len(n.proposals) > 0 {
+			for i := range responses {
+				waiters = append(waiters, n.proposals[commands[i].ID])
 			}
 		}
-		n.progress(work[len(responses)-1].Index)
+		n.mu.Unlock()
+		for i, ch := range waiters {
+			if ch != nil {
+				ch <- result{data: responses[i]}
+			}
+		}
 		offset += len(responses)
 	}
 	return nil

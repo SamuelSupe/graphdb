@@ -58,19 +58,58 @@ type Tree struct {
 	cache           *treeReadCache
 	logicalDigests  *LogicalDigestCache
 	saved           func(context.Context, string) error
+	onReplace       func(key string, oldVal, newVal json.RawMessage)
 	Objects         storage.ObjectStore
-	Prefix         string
+	Prefix          string
+}
+
+func isLowerHex(s string, n int) bool {
+	if len(s) != n {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	var out [sha256.Size * 2]byte
+	hex.Encode(out[:], sum[:])
+	return string(out[:])
 }
 
 func validDigest(s string) bool {
-	b, err := hex.DecodeString(s)
-	return err == nil && len(b) == sha256.Size && hex.EncodeToString(b) == s
+	return isLowerHex(s, sha256.Size*2)
 }
 
 func (t Tree) pageKey(hash string) string { return t.Prefix + "/" + hash[:2] + "/" + hash }
 
 func (root Root) validPageRef() bool {
 	return validDigest(root.Hash) && root.Count > 0 && root.First != "" && root.First <= root.Last
+}
+
+func (c *treeReadCache) put(root Root, p treePage, encodedBytes int) {
+	if c == nil {
+		return
+	}
+	if _, exists := c.pages[root]; exists {
+		return
+	}
+	// Encoded bytes bound retained strings/raw values; the extra terms cover
+	// decoded slices, root keys and map entries. Stop caching when either cap fills.
+	size := encodedBytes + 64*len(p.Rows) + 96*len(p.Children) + len(root.Hash) + len(root.First) + len(root.Last) + 128
+	if len(c.pages) < 128 && c.bytes+size <= 4<<20 {
+		if c.pages == nil {
+			c.pages = make(map[Root]treePage)
+		}
+		c.pages[root] = p
+		c.bytes += size
+	}
 }
 
 func (t Tree) load(ctx context.Context, root Root) (treePage, error) {
@@ -89,18 +128,7 @@ func (t Tree) load(ctx context.Context, root Root) (treePage, error) {
 	if err != nil {
 		return p, err
 	}
-	if t.cache != nil {
-		// Encoded bytes bound retained strings/raw values; the extra terms cover
-		// decoded slices, root keys and map entries. Stop caching when either cap fills.
-		size := len(data) + 64*len(p.Rows) + 96*len(p.Children) + len(root.Hash) + len(root.First) + len(root.Last) + 128
-		if len(t.cache.pages) < 128 && t.cache.bytes+size <= 4<<20 {
-			if t.cache.pages == nil {
-				t.cache.pages = make(map[Root]treePage)
-			}
-			t.cache.pages[root] = p
-			t.cache.bytes += size
-		}
-	}
+	t.cache.put(root, p, len(data))
 	return p, nil
 }
 
@@ -122,12 +150,14 @@ func decodeTreePage(root Root, data []byte, err error) (treePage, []byte, error)
 	if err != nil {
 		return treePage{}, nil, err
 	}
-	if fmt.Sprintf("%x", sha256.Sum256(data)) != root.Hash {
+	if sha256Hex(data) != root.Hash {
 		return treePage{}, nil, fmt.Errorf("%w: fragment page checksum mismatch", ErrPartitionCorrupt)
 	}
 	var p treePage
-	if err := json.Unmarshal(data, &p); err != nil {
-		return p, nil, fmt.Errorf("%w: malformed fragment page: %v", ErrPartitionCorrupt, err)
+	if !parseFastTreePage(data, root, &p) {
+		if err := json.Unmarshal(data, &p); err != nil {
+			return p, nil, fmt.Errorf("%w: malformed fragment page: %v", ErrPartitionCorrupt, err)
+		}
 	}
 	var count int64
 	first, last := "", ""
@@ -169,7 +199,7 @@ func (t Tree) save(ctx context.Context, p treePage) (Root, error) {
 	if err != nil {
 		return Root{}, err
 	}
-	root := Root{Hash: fmt.Sprintf("%x", sha256.Sum256(data))}
+	root := Root{Hash: sha256Hex(data)}
 	if len(p.Rows) > 0 {
 		root.First, root.Last, root.Count = p.Rows[0].Key, p.Rows[len(p.Rows)-1].Key, int64(len(p.Rows))
 	} else {
@@ -191,6 +221,9 @@ func (t Tree) save(ctx context.Context, p treePage) (Root, error) {
 	}
 	if err == nil && t.saved != nil {
 		err = t.saved(ctx, root.Hash)
+	}
+	if err == nil {
+		t.cache.put(root, p, len(data))
 	}
 	return root, err
 }
@@ -372,8 +405,13 @@ func (t Tree) update(ctx context.Context, ref Root, edits []Row, depth int) ([]R
 			i++
 			continue
 		}
+		var oldVal json.RawMessage
 		if i < len(p.Rows) && p.Rows[i].Key == edits[j].Key {
+			oldVal = p.Rows[i].Value
 			i++
+		}
+		if t.onReplace != nil {
+			t.onReplace(edits[j].Key, oldVal, edits[j].Value)
 		}
 		if len(edits[j].Value) > 0 {
 			rows = append(rows, edits[j])
@@ -475,13 +513,38 @@ func (t Tree) coalesceUnderfullChildren(ctx context.Context, children []Root, to
 			mergedTouched = append(mergedTouched, isTouched)
 			continue
 		}
-		leftPage, err := t.load(ctx, prev)
-		if err != nil {
-			return nil, err
-		}
-		rightPage, err := t.load(ctx, child)
-		if err != nil {
-			return nil, err
+		var leftPage, rightPage treePage
+		var err error
+		if mergedTouched[prevIdx] {
+			leftPage, err = t.load(ctx, prev)
+			if err != nil {
+				return nil, err
+			}
+			if (len(leftPage.Children) == 0 && ((prev.Count > pageEntries/4 && child.Count > pageEntries/4) || prev.Count+child.Count > pageEntries)) ||
+				len(leftPage.Children) >= pageEntries {
+				merged = append(merged, child)
+				mergedTouched = append(mergedTouched, isTouched)
+				continue
+			}
+			rightPage, err = t.load(ctx, child)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			rightPage, err = t.load(ctx, child)
+			if err != nil {
+				return nil, err
+			}
+			if (len(rightPage.Children) == 0 && ((prev.Count > pageEntries/4 && child.Count > pageEntries/4) || prev.Count+child.Count > pageEntries)) ||
+				len(rightPage.Children) >= pageEntries {
+				merged = append(merged, child)
+				mergedTouched = append(mergedTouched, isTouched)
+				continue
+			}
+			leftPage, err = t.load(ctx, prev)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if len(leftPage.Children) > 0 && len(rightPage.Children) > 0 &&
 			(len(leftPage.Children) <= pageEntries/4 || len(rightPage.Children) <= pageEntries/4) &&

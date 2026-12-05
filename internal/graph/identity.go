@@ -64,37 +64,65 @@ type identitySignature struct {
 }
 
 func (g *Graph) identitySignatures(entity Entity) []identitySignature {
-	signatures := make([]identitySignature, 0)
-	signatures = append(signatures, g.ciIdentitySignatures(entity, entityConfidence(entity))...)
-	signatures = append(signatures, g.sourceIdentitySignatures(entity.Sources)...)
-	sortIdentitySignatures(signatures)
+	ciSigs := g.ciIdentitySignatures(entity, entityConfidence(entity))
+	srcSigs := g.sourceIdentitySignatures(entity.Sources)
+	if len(ciSigs) == 0 && len(srcSigs) == 0 {
+		return nil
+	}
+	var signatures []identitySignature
+	if len(srcSigs) == 0 {
+		signatures = ciSigs
+	} else if len(ciSigs) == 0 {
+		signatures = srcSigs
+	} else {
+		signatures = make([]identitySignature, 0, len(ciSigs)+len(srcSigs))
+		signatures = append(signatures, ciSigs...)
+		signatures = append(signatures, srcSigs...)
+	}
+	if len(signatures) > 1 {
+		sortIdentitySignatures(signatures)
+	}
 	return signatures
 }
 
 func (g *Graph) lookupIdentitySignatures(entity Entity) []identitySignature {
-	signatures := make([]identitySignature, 0)
-	signatures = append(signatures, g.ciIdentitySignatures(entity, entity.Confidence)...)
-	if entity.Source != "" && entity.ExternalID != "" {
+	ciSigs := g.ciIdentitySignatures(entity, entity.Confidence)
+	srcSigs := g.sourceIdentitySignatures(entity.Sources)
+	hasDirect := entity.Source != "" && entity.ExternalID != ""
+	total := len(ciSigs) + len(srcSigs)
+	if hasDirect {
+		total++
+	}
+	if total == 0 {
+		return nil
+	}
+	signatures := make([]identitySignature, 0, total)
+	signatures = append(signatures, ciSigs...)
+	if hasDirect {
 		signatures = append(signatures, g.sourceIdentitySignature(EntitySource{
 			Source:     entity.Source,
 			ExternalID: entity.ExternalID,
 		}))
 	}
-	signatures = append(signatures, g.sourceIdentitySignatures(entity.Sources)...)
-	sortIdentitySignatures(signatures)
+	signatures = append(signatures, srcSigs...)
+	if len(signatures) > 1 {
+		sortIdentitySignatures(signatures)
+	}
 	return signatures
 }
 
 func (g *Graph) ciIdentitySignatures(entity Entity, confidence float64) []identitySignature {
-	signatures := make([]identitySignature, 0)
-	if ciType, ok := g.CITypes[entity.Kind]; ok {
-		for _, key := range ciType.IdentityKeys {
-			if key.ConfidenceThreshold > 0 && confidence < key.ConfidenceThreshold {
-				continue
-			}
-			if value, ok := ciIdentitySignature(entity, key, g.legacyIdentity); ok {
-				signatures = append(signatures, identitySignature{Value: value, Strategy: key.Strategy})
-			}
+	ciType, ok := g.CITypes[entity.Kind]
+	if !ok || len(ciType.IdentityKeys) == 0 {
+		return nil
+	}
+	var signatures []identitySignature
+	for _, key := range ciType.IdentityKeys {
+		if key.ConfidenceThreshold > 0 && confidence < key.ConfidenceThreshold {
+			continue
+		}
+		if value, ok := ciIdentitySignature(entity, key, g.legacyIdentity); ok {
+			signatures = append(signatures, identitySignature{Value: value, Strategy: key.Strategy})
 		}
 	}
 	return signatures
@@ -243,6 +271,9 @@ func mergeEntityWithSpecs(existing, incoming Entity, fieldSpecs map[string]Field
 			merged.Fields[key] = copyAny(value)
 			setFieldSource(&merged, key, fieldSourceOrEntityOwner(incoming, key))
 		}
+	}
+	if len(incoming.Identity) > 0 && merged.Identity == nil {
+		merged.Identity = make(map[string]any, len(incoming.Identity))
 	}
 	for key, value := range incoming.Identity {
 		if fieldVal, hasField := merged.Fields[key]; hasField {

@@ -2,7 +2,6 @@ package storage
 
 import (
 	"context"
-	"errors"
 	"strings"
 )
 
@@ -16,17 +15,14 @@ func (s *TenantStore) objectKeyMayExist(ctx context.Context, key string) (bool, 
 		return true, nil
 	}
 
-	meta, err := objectMeta(ctx, s.Objects, key)
-	if errors.Is(err, ErrNotFound) {
-		return false, nil
-	}
+	exists, err := objectExists(ctx, s.Objects, key)
 	if err != nil {
 		// The caller will perform the authoritative Get and return its richer
 		// error. Failing open here avoids turning a transient HEAD limitation
 		// into a false cache miss.
 		return true, nil
 	}
-	if !meta.Exists {
+	if !exists {
 		return false, nil
 	}
 	s.markObjectKeyCached(key)

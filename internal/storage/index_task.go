@@ -82,7 +82,7 @@ func (s *TenantStore) finishIndexTaskCleanup(ctx context.Context, task Task, cat
 	if admission, ok := s.taskAdmissionFromContext(ctx); ok {
 		admission.release()
 	}
-	report, err := s.RunGC(ctx, task.TenantID, GCOptions{KeepSnapshots: 2, CleanupIndexOrphans: true, SkipEntityRecordCleanup: true})
+	report, err := s.RunGC(ctx, task.TenantID, GCOptions{CleanupIndexOrphans: true, SkipEntityRecordCleanup: true, SkipSnapshotCleanup: true})
 	result := taskResult(catalog)
 	if ctx.Err() != nil {
 		return nil, "", ctx.Err()

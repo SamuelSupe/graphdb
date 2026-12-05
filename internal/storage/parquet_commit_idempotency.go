@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,12 +9,7 @@ import (
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
 	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
-	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/memory"
-	"github.com/apache/arrow-go/v18/parquet"
-	"github.com/apache/arrow-go/v18/parquet/compress"
-	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 )
 
 const directCommitRecordCodecParquet = "direct-commit-record-arrow-parquet-v1"
@@ -46,9 +40,6 @@ func marshalParquetDirectCommitRecord(ctx context.Context, record DirectCommitRe
 	if err != nil {
 		return nil, err
 	}
-	schema := codec.ParquetCommitArrowSchema()
-	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
-	defer builder.Release()
 	header := graph.Commit{
 		LayoutVersion: CurrentObjectLayoutVersion,
 		TenantID:      normalized.TenantID,
@@ -56,26 +47,13 @@ func marshalParquetDirectCommitRecord(ctx context.Context, record DirectCommitRe
 		Version:       normalized.Result.Version,
 		CreatedAt:     normalized.FinishedAt,
 	}
-	for _, row := range rows {
-		codec.AppendParquetCommitRow(builder, normalized.TenantID, "", header, hash, row)
-	}
-
-	batch := builder.NewRecordBatch()
-	defer batch.Release()
-	table := array.NewTableFromRecords(schema, []arrow.RecordBatch{batch})
-	defer table.Release()
-
-	var buf bytes.Buffer
-	rowGroupSize := table.NumRows()
-	if rowGroupSize < 1 {
-		rowGroupSize = 1
-	}
-	writerProps := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy))
-	arrowProps := pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema(), pqarrow.WithAllocator(memory.DefaultAllocator))
-	if err := pqarrow.WriteTable(table, &buf, rowGroupSize, writerProps, arrowProps); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), objectContextErr(ctx)
+	return parquetio.WriteRecordTable(ctx, codec.ParquetCommitArrowSchema(), nil, false, func(builder *array.RecordBuilder) error {
+		rowWriter := codec.NewParquetCommitRowWriter(builder)
+		for _, row := range rows {
+			rowWriter.Append(normalized.TenantID, "", header, hash, row)
+		}
+		return nil
+	})
 }
 
 func decodeParquetDirectCommitRecord(ctx context.Context, data []byte) (DirectCommitRecord, error) {
@@ -390,11 +368,20 @@ func normalizeDirectCommitRecordForParquet(record DirectCommitRecord) (DirectCom
 	if err := json.Unmarshal(payload, &normalized); err != nil {
 		return DirectCommitRecord{}, "", err
 	}
-	canonical, err := directCommitRecordPayloadJSON(normalized)
+	hash, err := directCommitRecordPayloadHash(normalized)
 	if err != nil {
 		return DirectCommitRecord{}, "", err
 	}
-	return normalized, codec.ContentHash(canonical), nil
+	return normalized, hash, nil
+}
+
+func directCommitRecordPayloadHash(record DirectCommitRecord) (string, error) {
+	record.StartedAt = record.StartedAt.UTC()
+	record.FinishedAt = record.FinishedAt.UTC()
+	record.Result.UpdatedAt = record.Result.UpdatedAt.UTC()
+	record.Request.Mutations = codec.MutationTimesUTC(record.Request.Mutations)
+	record.Request.IdempotencyKey = strings.TrimSpace(record.Request.IdempotencyKey)
+	return codec.HashJSON(record)
 }
 
 func directCommitRecordPayloadJSON(record DirectCommitRecord) ([]byte, error) {
@@ -412,38 +399,21 @@ func directCommitRecordContentHash(record DirectCommitRecord) (string, error) {
 }
 
 func setCommitSegmentRefAt(values []CommitSegmentRef, index int, value CommitSegmentRef) []CommitSegmentRef {
-	for len(values) <= index {
-		values = append(values, CommitSegmentRef{})
-	}
-	values[index] = value
-	return values
+	return setSliceAt(values, index, value)
 }
 
 func ensureFieldConflictLen(values []graph.FieldConflict, index int) []graph.FieldConflict {
-	for len(values) <= index {
-		values = append(values, graph.FieldConflict{})
-	}
-	return values
+	return ensureSliceLen(values, index)
 }
 
 func setFieldConflictAt(values []graph.FieldConflict, index int, value graph.FieldConflict) []graph.FieldConflict {
-	values = ensureFieldConflictLen(values, index)
-	values[index] = value
-	return values
+	return setSliceAt(values, index, value)
 }
 
 func setEntityCanonicalizationAt(values []graph.EntityCanonicalization, index int, value graph.EntityCanonicalization) []graph.EntityCanonicalization {
-	for len(values) <= index {
-		values = append(values, graph.EntityCanonicalization{})
-	}
-	values[index] = value
-	return values
+	return setSliceAt(values, index, value)
 }
 
 func setEdgeCanonicalizationAt(values []graph.EdgeCanonicalization, index int, value graph.EdgeCanonicalization) []graph.EdgeCanonicalization {
-	for len(values) <= index {
-		values = append(values, graph.EdgeCanonicalization{})
-	}
-	values[index] = value
-	return values
+	return setSliceAt(values, index, value)
 }

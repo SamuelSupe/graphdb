@@ -1,7 +1,6 @@
 package partition
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -47,19 +46,42 @@ func (c ChangeSet) Participants() []uint8 {
 	return ids
 }
 
+var (
+	logicalPrefixes [4][256]string
+	logicalBuckets  [4][256]uint8
+)
+
+func init() {
+	for category := 0; category < len(logicalPrefixes); category++ {
+		for bucket := 0; bucket < len(logicalPrefixes[category]); bucket++ {
+			prefix := fmt.Sprintf("logical/%d/%02x/", category, bucket)
+			logicalPrefixes[category][bucket] = prefix
+			logicalBuckets[category][bucket] = Bucket(prefix)
+		}
+	}
+}
+
 func EntityKey(id string) string { return Key("entity", id) }
 func EdgeKey(id string) string   { return Key("edge", id) }
 func ConstraintKey(signature string) string {
-	return Key("constraint", fmt.Sprintf("%x", sha256.Sum256([]byte(signature))))
+	return Key("constraint", sha256Hex([]byte(signature)))
 }
 func EntityAliasKey(id string) string                { return Key("entity_alias", id) }
 func EdgeAliasKey(id string) string                  { return Key("edge_alias", id) }
 func EdgeLocatorKey(id string) string                { return Key("edge_locator", id) }
 func AdjacencyKey(id, direction, edge string) string { return Key(direction, id, edge) }
 func LogicalPrefix(category, bucket int) string {
+	if category >= 0 && category < len(logicalPrefixes) && bucket >= 0 && bucket < len(logicalPrefixes[category]) {
+		return logicalPrefixes[category][bucket]
+	}
 	return fmt.Sprintf("logical/%d/%02x/", category, bucket)
 }
-func LogicalBucket(category, bucket int) uint8 { return Bucket(LogicalPrefix(category, bucket)) }
+func LogicalBucket(category, bucket int) uint8 {
+	if category >= 0 && category < len(logicalBuckets) && bucket >= 0 && bucket < len(logicalBuckets[category]) {
+		return logicalBuckets[category][bucket]
+	}
+	return Bucket(LogicalPrefix(category, bucket))
+}
 
 func (c ChangeSet) Logical(category int, id string, value any) error {
 	var bucket uint8

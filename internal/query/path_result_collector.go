@@ -25,7 +25,7 @@ func newPathResultCollector(request Request) *pathResultCollector {
 }
 
 func (collector *pathResultCollector) add(path graph.Path) error {
-	result := pathResult(path, collector.request.Project)
+	result := Result{Path: &path}
 	collector.count++
 	if err := collector.acc.add(result); err != nil {
 		return err
@@ -38,7 +38,13 @@ func (collector *pathResultCollector) add(path graph.Path) error {
 }
 
 func (collector *pathResultCollector) results() []Result {
-	return collector.sorted.Sorted()
+	results := collector.sorted.Sorted()
+	if len(collector.request.Project) > 0 {
+		for i := range results {
+			projectPathResult(&results[i], collector.request.Project)
+		}
+	}
+	return results
 }
 
 func (collector *pathResultCollector) aggregates() map[string]any {

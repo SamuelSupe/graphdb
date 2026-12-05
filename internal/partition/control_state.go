@@ -41,6 +41,10 @@ func (s Store) applyControl(ctx context.Context, a Action) (any, error) {
 			}
 		}
 		g.State = "initializing"
+		registryKey := path.Join(s.Prefix, "control/graphs/registry.json")
+		if err := s.journalObjects(ctx, s.graphKey(a.Tenant), registryKey); err != nil {
+			return nil, err
+		}
 		if err := s.save(ctx, s.graphKey(a.Tenant), g); err != nil {
 			return nil, err
 		}
@@ -55,7 +59,7 @@ func (s Store) applyControl(ctx context.Context, a Action) (any, error) {
 		if !found {
 			tenants = append(tenants, a.Tenant)
 		}
-		return g, s.save(ctx, path.Join(s.Prefix, "control/graphs/registry.json"), tenants)
+		return g, s.save(ctx, registryKey, tenants)
 	}
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
@@ -130,8 +134,15 @@ func (s Store) applyControl(ctx context.Context, a Action) (any, error) {
 				return nil, conflict("imported commit identity changed")
 			}
 		}
+		keys := make([]string, 0, len(a.Transactions))
 		for _, txn := range a.Transactions {
-			if err := s.save(ctx, s.txnKey(g.Tenant, g.Generation, txn.Identity), txn); err != nil {
+			keys = append(keys, s.txnKey(g.Tenant, g.Generation, txn.Identity))
+		}
+		if err := s.journalObjects(ctx, keys...); err != nil {
+			return nil, err
+		}
+		for i, txn := range a.Transactions {
+			if err := s.save(ctx, keys[i], txn); err != nil {
 				return nil, err
 			}
 		}
@@ -243,12 +254,8 @@ func (s Store) applyControl(ctx context.Context, a Action) (any, error) {
 		if txn.State != "preparing" || len(a.Participants) == 0 {
 			return nil, conflict("transaction cannot change participants")
 		}
-		if len(txn.Participants) > 0 {
-			old, _ := json.Marshal(txn.Participants)
-			next, _ := json.Marshal(a.Participants)
-			if string(old) != string(next) {
-				return nil, conflict("participant set is immutable")
-			}
+		if len(txn.Participants) > 0 && !slices.Equal(txn.Participants, a.Participants) {
+			return nil, conflict("participant set is immutable")
 		}
 		if err := validateParticipants(a.Participants); err != nil {
 			return nil, err
@@ -368,13 +375,15 @@ func (s Store) applyControl(ctx context.Context, a Action) (any, error) {
 				return nil, err
 			}
 		}
+		var deleteKeys []string
 		for _, input := range inputs {
 			if input.Acceptance != "" {
 				continue // The WAL receipt owns this input until queue completion.
 			}
-			if err := s.Objects.Delete(ctx, s.inputKey(g.Tenant, g.Generation, input.Stage, input.Digest)); err != nil {
-				return nil, err
-			}
+			deleteKeys = append(deleteKeys, s.inputKey(g.Tenant, g.Generation, input.Stage, input.Digest))
+		}
+		if err := s.deleteObjects(ctx, deleteKeys); err != nil {
+			return nil, err
 		}
 		g.Active = nil
 		if a.Revision == 0 && txn.State == "committed" {

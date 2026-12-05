@@ -149,13 +149,15 @@ func serveGraphData(w http.ResponseWriter, r *http.Request, g partition.Graph, h
 		}
 		return true
 	}
+	var getFreshness httpapi.ReadFreshness
 	if r.Method == http.MethodGet {
-		freshness, err := httpapi.ParseReadFreshness(r, httpapi.ReadFreshness{})
+		var err error
+		getFreshness, err = httpapi.ParseReadFreshness(r, httpapi.ReadFreshness{})
 		if err != nil {
 			graphError(w, fmt.Errorf("%w: %v", storage.ErrInvalidArgument, err))
 			return true
 		}
-		if freshness.MinVersion > g.Version {
+		if getFreshness.MinVersion > g.Version {
 			graphError(w, partition.ErrVersionNotReady)
 			return true
 		}
@@ -195,8 +197,9 @@ func serveGraphData(w http.ResponseWriter, r *http.Request, g partition.Graph, h
 		return true
 	}
 	if path == "/v1/entities" {
+		q := r.URL.Query()
 		limit := 100
-		if raw := r.URL.Query().Get("limit"); raw != "" {
+		if raw := q.Get("limit"); raw != "" {
 			parsed, err := strconv.Atoi(raw)
 			if err != nil || parsed < 1 || parsed > 1000 {
 				graphError(w, fmt.Errorf("%w: invalid scan limit", storage.ErrInvalidArgument))
@@ -204,7 +207,7 @@ func serveGraphData(w http.ResponseWriter, r *http.Request, g partition.Graph, h
 			}
 			limit = parsed
 		}
-		shard := strings.TrimSpace(r.URL.Query().Get("shard"))
+		shard := strings.TrimSpace(q.Get("shard"))
 		if shard != "" && shard != "default" {
 			if len(shard) != 2 {
 				graphError(w, fmt.Errorf("%w: invalid entity shard %q", storage.ErrInvalidArgument, shard))
@@ -215,11 +218,8 @@ func serveGraphData(w http.ResponseWriter, r *http.Request, g partition.Graph, h
 				return true
 			}
 		}
-		source := strings.TrimSpace(r.URL.Query().Get("source"))
-		request := query.Request{Op: "match", Kind: r.URL.Query().Get("kind"), Limit: limit, Cursor: r.URL.Query().Get("cursor")}
-		freshness, _ := httpapi.ParseReadFreshness(r, httpapi.ReadFreshness{})
-		request.MinVersion = freshness.MinVersion
-		request.AllowStale = freshness.AllowStale
+		source := strings.TrimSpace(q.Get("source"))
+		request := query.Request{Op: "match", Kind: q.Get("kind"), Limit: limit, Cursor: q.Get("cursor"), MinVersion: getFreshness.MinVersion, AllowStale: getFreshness.AllowStale}
 		var predicate func(graph.Entity) bool
 		filterTag := ""
 		if shard != "" || source != "" {

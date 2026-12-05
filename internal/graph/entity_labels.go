@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -64,7 +65,7 @@ func (entity *Entity) UnmarshalJSON(data []byte) error {
 	}
 
 	stored, storedOK := labelsFromValue(entity.Fields[ReservedLabelsField])
-	if len(wire.Labels) == 0 {
+	if len(wire.Labels) == 0 || bytes.Equal(bytes.TrimSpace(wire.Labels), []byte("null")) {
 		if storedOK {
 			entity.Fields[ReservedLabelsField] = labelsValue(stored)
 		}

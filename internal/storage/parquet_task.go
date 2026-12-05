@@ -11,10 +11,7 @@ import (
 	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
-	"github.com/apache/arrow-go/v18/parquet/compress"
-	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 )
 
 const (
@@ -312,28 +309,54 @@ func marshalParquetTaskRows(ctx context.Context, identity parquetTaskIdentity, r
 	if len(rows) == 0 {
 		rows = []parquetTaskRow{{Kind: taskRowMetadata}}
 	}
-	schema := parquetTaskArrowSchema()
-	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
-	defer builder.Release()
-	for _, row := range rows {
-		appendParquetTaskRow(builder, identity, row)
-	}
-	batch := builder.NewRecordBatch()
-	defer batch.Release()
-	table := array.NewTableFromRecords(schema, []arrow.RecordBatch{batch})
-	defer table.Release()
+	return parquetio.WriteRecordTable(ctx, parquetTaskArrowSchema(), nil, false, func(builder *array.RecordBuilder) error {
+		bTenantID := builder.Field(parquetTaskColumnTenantID).(*array.StringBuilder)
+		bID := builder.Field(parquetTaskColumnID).(*array.StringBuilder)
+		bType := builder.Field(parquetTaskColumnType).(*array.StringBuilder)
+		bStatus := builder.Field(parquetTaskColumnStatus).(*array.StringBuilder)
+		bPhase := builder.Field(parquetTaskColumnPhase).(*array.StringBuilder)
+		bProgressCompleted := builder.Field(parquetTaskColumnProgressCompleted).(*array.Int64Builder)
+		bProgressTotal := builder.Field(parquetTaskColumnProgressTotal).(*array.Int64Builder)
+		bOwnerID := builder.Field(parquetTaskColumnOwnerID).(*array.StringBuilder)
+		bCatalogVersion := builder.Field(parquetTaskColumnCatalogVersion).(*array.Int64Builder)
+		bResultKey := builder.Field(parquetTaskColumnResultKey).(*array.StringBuilder)
+		bError := builder.Field(parquetTaskColumnError).(*array.StringBuilder)
+		bStartedAt := builder.Field(parquetTaskColumnStartedAt).(*array.StringBuilder)
+		bUpdatedAt := builder.Field(parquetTaskColumnUpdatedAt).(*array.StringBuilder)
+		bFinishedAt := builder.Field(parquetTaskColumnFinishedAt).(*array.StringBuilder)
+		bContentHash := builder.Field(parquetTaskColumnContentHash).(*array.StringBuilder)
+		bRowKind := builder.Field(parquetTaskColumnRowKind).(*array.StringBuilder)
+		bEntryKey := builder.Field(parquetTaskColumnEntryKey).(*array.StringBuilder)
+		bValueKind := builder.Field(parquetTaskColumnValueKind).(*array.StringBuilder)
+		bStringValue := builder.Field(parquetTaskColumnStringValue).(*array.StringBuilder)
+		bBoolValue := builder.Field(parquetTaskColumnBoolValue).(*array.BooleanBuilder)
+		bFloatValue := builder.Field(parquetTaskColumnFloatValue).(*array.Float64Builder)
 
-	var buf bytes.Buffer
-	rowGroupSize := table.NumRows()
-	if rowGroupSize < 1 {
-		rowGroupSize = 1
-	}
-	writerProps := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy))
-	arrowProps := pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema(), pqarrow.WithAllocator(memory.DefaultAllocator))
-	if err := pqarrow.WriteTable(table, &buf, rowGroupSize, writerProps, arrowProps); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), objectContextErr(ctx)
+		for _, row := range rows {
+			bTenantID.Append(identity.TenantID)
+			bID.Append(identity.ID)
+			bType.Append(identity.Type)
+			bStatus.Append(identity.Status)
+			bPhase.Append(identity.Phase)
+			bProgressCompleted.Append(int64(identity.ProgressCompleted))
+			bProgressTotal.Append(int64(identity.ProgressTotal))
+			bOwnerID.Append(identity.OwnerID)
+			bCatalogVersion.Append(identity.CatalogVersion)
+			bResultKey.Append(identity.ResultKey)
+			bError.Append(identity.Error)
+			bStartedAt.Append(identity.StartedAt)
+			bUpdatedAt.Append(identity.UpdatedAt)
+			bFinishedAt.Append(identity.FinishedAt)
+			bContentHash.Append(identity.ContentHash)
+			bRowKind.Append(row.Kind)
+			bEntryKey.Append(row.Key)
+			bValueKind.Append(row.Value.Kind)
+			bStringValue.Append(row.Value.StringValue)
+			bBoolValue.Append(row.Value.BoolValue)
+			bFloatValue.Append(row.Value.FloatValue)
+		}
+		return nil
+	})
 }
 
 func decodeParquetTaskRows(ctx context.Context, data []byte) (parquetTaskIdentity, []parquetTaskRow, error) {
@@ -367,11 +390,10 @@ func decodeParquetTaskRowsReader(ctx context.Context, source parquet.ReaderAtSee
 			return parquetTaskIdentity{}, nil, err
 		}
 		for i := 0; i < int(batch.NumRows()); i++ {
-			rowIdentity := parquetTaskIdentityFromColumns(columns, i)
 			if !seen {
-				identity = rowIdentity
+				identity = parquetTaskIdentityFromColumns(columns, i)
 				seen = true
-			} else if identity != rowIdentity {
+			} else if !parquetTaskIdentityMatches(identity, columns, i) {
 				return parquetTaskIdentity{}, nil, fmt.Errorf("task identity mismatch")
 			}
 			rows = append(rows, parquetTaskRowFromColumns(columns, i))
@@ -380,28 +402,22 @@ func decodeParquetTaskRowsReader(ctx context.Context, source parquet.ReaderAtSee
 	return identity, rows, nil
 }
 
-func appendParquetTaskRow(builder *array.RecordBuilder, identity parquetTaskIdentity, row parquetTaskRow) {
-	builder.Field(parquetTaskColumnTenantID).(*array.StringBuilder).Append(identity.TenantID)
-	builder.Field(parquetTaskColumnID).(*array.StringBuilder).Append(identity.ID)
-	builder.Field(parquetTaskColumnType).(*array.StringBuilder).Append(identity.Type)
-	builder.Field(parquetTaskColumnStatus).(*array.StringBuilder).Append(identity.Status)
-	builder.Field(parquetTaskColumnPhase).(*array.StringBuilder).Append(identity.Phase)
-	builder.Field(parquetTaskColumnProgressCompleted).(*array.Int64Builder).Append(int64(identity.ProgressCompleted))
-	builder.Field(parquetTaskColumnProgressTotal).(*array.Int64Builder).Append(int64(identity.ProgressTotal))
-	builder.Field(parquetTaskColumnOwnerID).(*array.StringBuilder).Append(identity.OwnerID)
-	builder.Field(parquetTaskColumnCatalogVersion).(*array.Int64Builder).Append(identity.CatalogVersion)
-	builder.Field(parquetTaskColumnResultKey).(*array.StringBuilder).Append(identity.ResultKey)
-	builder.Field(parquetTaskColumnError).(*array.StringBuilder).Append(identity.Error)
-	builder.Field(parquetTaskColumnStartedAt).(*array.StringBuilder).Append(identity.StartedAt)
-	builder.Field(parquetTaskColumnUpdatedAt).(*array.StringBuilder).Append(identity.UpdatedAt)
-	builder.Field(parquetTaskColumnFinishedAt).(*array.StringBuilder).Append(identity.FinishedAt)
-	builder.Field(parquetTaskColumnContentHash).(*array.StringBuilder).Append(identity.ContentHash)
-	builder.Field(parquetTaskColumnRowKind).(*array.StringBuilder).Append(row.Kind)
-	builder.Field(parquetTaskColumnEntryKey).(*array.StringBuilder).Append(row.Key)
-	builder.Field(parquetTaskColumnValueKind).(*array.StringBuilder).Append(row.Value.Kind)
-	builder.Field(parquetTaskColumnStringValue).(*array.StringBuilder).Append(row.Value.StringValue)
-	builder.Field(parquetTaskColumnBoolValue).(*array.BooleanBuilder).Append(row.Value.BoolValue)
-	builder.Field(parquetTaskColumnFloatValue).(*array.Float64Builder).Append(row.Value.FloatValue)
+func parquetTaskIdentityMatches(identity parquetTaskIdentity, columns parquetTaskColumnSet, row int) bool {
+	return identity.TenantID == columns.tenantID.Value(row) &&
+		identity.ID == columns.id.Value(row) &&
+		identity.Type == columns.taskType.Value(row) &&
+		identity.Status == columns.status.Value(row) &&
+		identity.Phase == columns.phase.Value(row) &&
+		identity.ProgressCompleted == int(columns.progressCompleted.Value(row)) &&
+		identity.ProgressTotal == int(columns.progressTotal.Value(row)) &&
+		identity.OwnerID == columns.ownerID.Value(row) &&
+		identity.CatalogVersion == columns.catalogVersion.Value(row) &&
+		identity.ResultKey == columns.resultKey.Value(row) &&
+		identity.Error == columns.taskError.Value(row) &&
+		identity.StartedAt == columns.startedAt.Value(row) &&
+		identity.UpdatedAt == columns.updatedAt.Value(row) &&
+		identity.FinishedAt == columns.finishedAt.Value(row) &&
+		identity.ContentHash == columns.contentHash.Value(row)
 }
 
 func parquetTaskColumns(record arrow.RecordBatch) (parquetTaskColumnSet, error) {
@@ -485,30 +501,32 @@ func parquetTaskRowFromColumns(columns parquetTaskColumnSet, row int) parquetTas
 	}
 }
 
+var cachedParquetTaskSchema = arrow.NewSchema([]arrow.Field{
+	{Name: "tenant_id", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "id", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "type", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "status", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "phase", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "progress_completed", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+	{Name: "progress_total", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+	{Name: "owner_id", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "catalog_version", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+	{Name: "result_key", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "error", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "started_at", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "updated_at", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "finished_at", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "content_hash", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "row_kind", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "entry_key", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "value_kind", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "string_value", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "bool_value", Type: arrow.FixedWidthTypes.Boolean, Nullable: false},
+	{Name: "float_value", Type: arrow.PrimitiveTypes.Float64, Nullable: false},
+}, nil)
+
 func parquetTaskArrowSchema() *arrow.Schema {
-	return arrow.NewSchema([]arrow.Field{
-		{Name: "tenant_id", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "id", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "type", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "status", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "phase", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "progress_completed", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
-		{Name: "progress_total", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
-		{Name: "owner_id", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "catalog_version", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
-		{Name: "result_key", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "error", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "started_at", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "updated_at", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "finished_at", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "content_hash", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "row_kind", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "entry_key", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "value_kind", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "string_value", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "bool_value", Type: arrow.FixedWidthTypes.Boolean, Nullable: false},
-		{Name: "float_value", Type: arrow.PrimitiveTypes.Float64, Nullable: false},
-	}, nil)
+	return cachedParquetTaskSchema
 }
 
 func normalizeTaskForParquet(task Task) (Task, string, error) {
@@ -594,19 +612,12 @@ func taskValueRows(kind string, values map[string]any) ([]parquetTaskRow, error)
 }
 
 func taskContentHash(task Task) (string, error) {
+	// Decoded Parquet task values are already JSON-normalized.
 	payload, err := taskPayloadJSON(task)
 	if err != nil {
 		return "", err
 	}
-	var normalized Task
-	if err := json.Unmarshal(payload, &normalized); err != nil {
-		return "", err
-	}
-	canonical, err := taskPayloadJSON(normalized)
-	if err != nil {
-		return "", err
-	}
-	return codec.ContentHash(canonical), nil
+	return codec.ContentHash(payload), nil
 }
 
 func indexTaskContentHash(task IndexTask) (string, error) {
@@ -614,15 +625,7 @@ func indexTaskContentHash(task IndexTask) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var normalized IndexTask
-	if err := json.Unmarshal(payload, &normalized); err != nil {
-		return "", err
-	}
-	canonical, err := indexTaskPayloadJSON(normalized)
-	if err != nil {
-		return "", err
-	}
-	return codec.ContentHash(canonical), nil
+	return codec.ContentHash(payload), nil
 }
 
 func taskResultContentHash(result map[string]any) (string, error) {

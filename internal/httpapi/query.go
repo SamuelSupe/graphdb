@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
@@ -38,7 +40,9 @@ func (s *Server) query(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &request, maxQueryRequestBytes) {
 		return
 	}
-	setAPITraceAttributes(r.Context(), queryRequestTraceAttributes(request)...)
+	if isAPITracing(r.Context()) {
+		setAPITraceAttributes(r.Context(), queryRequestTraceAttributes(request)...)
+	}
 	start := time.Now()
 	if err := query.ValidateRequest(request); err != nil {
 		s.observeQuery(tenantID, request, query.Response{}, err, time.Since(start))
@@ -49,7 +53,7 @@ func (s *Server) query(w http.ResponseWriter, r *http.Request) {
 	defer finish()
 	w.Header().Set("X-GraphDB-Query-ID", queryID)
 	r = r.WithContext(ctx)
-	response, err := s.executeQuery(r, tenantID, request)
+	response, err := s.executeValidatedQuery(r, tenantID, request)
 	s.observeQuery(tenantID, request, response, err, time.Since(start))
 	if err != nil {
 		writeQueryError(w, err)
@@ -67,7 +71,9 @@ func (s *Server) queryGQL(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	setAPITraceAttributes(r.Context(), queryRequestTraceAttributes(request)...)
+	if isAPITracing(r.Context()) {
+		setAPITraceAttributes(r.Context(), queryRequestTraceAttributes(request)...)
+	}
 	start := time.Now()
 	if err := query.ValidateRequest(request); err != nil {
 		s.observeQuery(tenantID, request, query.Response{}, err, time.Since(start))
@@ -78,7 +84,7 @@ func (s *Server) queryGQL(w http.ResponseWriter, r *http.Request) {
 	defer finish()
 	w.Header().Set("X-GraphDB-Query-ID", queryID)
 	r = r.WithContext(ctx)
-	response, err := s.executeQuery(r, tenantID, request)
+	response, err := s.executeValidatedQuery(r, tenantID, request)
 	s.observeQuery(tenantID, request, response, err, time.Since(start))
 	if err != nil {
 		writeQueryError(w, err)
@@ -96,14 +102,22 @@ func (s *Server) queryGQLStream(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	setAPITraceAttributes(r.Context(), queryRequestTraceAttributes(request)...)
+	if isAPITracing(r.Context()) {
+		setAPITraceAttributes(r.Context(), queryRequestTraceAttributes(request)...)
+	}
 	s.executeQueryStream(w, r, tenantID, request, "POST /v1/query/gql/stream")
 }
 
 func decodeGQLQueryRequest(w http.ResponseWriter, r *http.Request) (query.Request, bool) {
 	contentType := strings.ToLower(r.Header.Get("Content-Type"))
 	if strings.HasPrefix(contentType, "text/plain") || strings.HasPrefix(contentType, "application/gql") {
-		_, span := startAPIPhase(r.Context(), "decode_request", traceRequestAttributes(r, maxQueryRequestBytes)...)
+		_, span := startAPIPhase(r.Context(), "decode_request")
+		if span != nil {
+			span.SetAttributes(traceRequestAttributes(r, maxQueryRequestBytes)...)
+		}
+		if r.Body == nil {
+			r.Body = http.NoBody
+		}
 		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxQueryRequestBytes))
 		if err != nil {
 			endHTTPSpan(span, err)
@@ -147,8 +161,11 @@ func decodeGQLQueryRequest(w http.ResponseWriter, r *http.Request) (query.Reques
 }
 
 func parseGQLRequest(ctx context.Context, gql string) (request query.Request, err error) {
-	_, span := startAPIPhase(ctx, "parse_gql", attribute.Int("graphdb.query.gql_bytes", len(gql)))
-	defer func() { endHTTPSpan(span, err) }()
+	_, span := startAPIPhase(ctx, "parse_gql")
+	if span != nil {
+		span.SetAttributes(attribute.Int("graphdb.query.gql_bytes", len(gql)))
+		defer func() { endHTTPSpan(span, err) }()
+	}
 	return query.ParseGQL(gql)
 }
 
@@ -161,7 +178,9 @@ func (s *Server) queryStream(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &request, maxQueryRequestBytes) {
 		return
 	}
-	setAPITraceAttributes(r.Context(), queryRequestTraceAttributes(request)...)
+	if isAPITracing(r.Context()) {
+		setAPITraceAttributes(r.Context(), queryRequestTraceAttributes(request)...)
+	}
 	s.executeQueryStream(w, r, tenantID, request, "POST /v1/query/stream")
 }
 
@@ -186,13 +205,22 @@ func (s *Server) executeQueryStream(w http.ResponseWriter, r *http.Request, tena
 		return
 	}
 	defer release()
-	stream := queryStreamWriter{w: w, encoder: json.NewEncoder(w)}
-	response, handled, err := s.tryLazyQueryStreamAdmitted(&stream, r, tenantID, request)
-	if !handled {
-		response, err = s.executeQueryAdmitted(r, tenantID, request)
-		if err == nil {
-			err = encodeMaterializedQueryStream(&stream, r, response)
+	stream := queryStreamWriter{w: w}
+	defer stream.release()
+	target, err := s.readTarget(r, tenantID, queryReadFreshness(request))
+	var response query.Response
+	if err == nil {
+		var handled bool
+		response, handled, err = s.tryLazyQueryStreamAdmitted(&stream, r, tenantID, request, target)
+		if !handled {
+			response, err = s.executeQueryAdmittedWithTarget(r, tenantID, request, target, true)
+			if err == nil {
+				err = encodeMaterializedQueryStream(&stream, r, response)
+			}
 		}
+	}
+	if err == nil {
+		err = stream.finish()
 	}
 	if err != nil {
 		err = normalizeQueryExecutionError(r.Context(), err)
@@ -200,12 +228,16 @@ func (s *Server) executeQueryStream(w http.ResponseWriter, r *http.Request, tena
 	s.observeQuery(tenantID, request, response, err, time.Since(start))
 	if err != nil {
 		stream.finishError(err)
+		return
 	}
 }
 
 func encodeMaterializedQueryStream(stream *queryStreamWriter, r *http.Request, response query.Response) (err error) {
-	ctx, span := startAPIPhase(r.Context(), "encode_stream", queryResponseTraceAttributes(response)...)
-	defer func() { endHTTPSpan(span, err) }()
+	ctx, span := startAPIPhase(r.Context(), "encode_stream")
+	if span != nil {
+		span.SetAttributes(queryResponseTraceAttributes(response)...)
+		defer func() { endHTTPSpan(span, err) }()
+	}
 	if err = stream.write(ctx, response.StreamMeta(false)); err != nil {
 		return err
 	}
@@ -218,25 +250,22 @@ func encodeMaterializedQueryStream(stream *queryStreamWriter, r *http.Request, r
 	return err
 }
 
-func (s *Server) tryLazyQueryStreamAdmitted(stream *queryStreamWriter, r *http.Request, tenantID string, request query.Request) (response query.Response, handled bool, resultErr error) {
-	ctx, span := startAPIPhase(r.Context(), "execute_lazy_stream", append([]attribute.KeyValue{
-		attribute.String("graphdb.tenant", tenantID),
-	}, queryRequestTraceAttributes(request)...)...)
-	r = r.WithContext(ctx)
-	defer func() {
-		if span != nil {
+func (s *Server) tryLazyQueryStreamAdmitted(stream *queryStreamWriter, r *http.Request, tenantID string, request query.Request, target readTarget) (response query.Response, handled bool, resultErr error) {
+	ctx, span := startAPIPhase(r.Context(), "execute_lazy_stream")
+	if span != nil {
+		span.SetAttributes(append([]attribute.KeyValue{
+			attribute.String("graphdb.tenant", tenantID),
+		}, queryRequestTraceAttributes(request)...)...)
+		r = r.WithContext(ctx)
+		defer func() {
 			span.SetAttributes(
 				attribute.Bool("graphdb.query.lazy_stream.handled", handled),
 				attribute.Bool("graphdb.query.lazy_stream.started", stream.started),
 			)
-		}
-		endHTTPSpan(span, resultErr)
-	}()
-
-	target, err := s.readTarget(r, tenantID, queryReadFreshness(request))
-	if err != nil {
-		return response, true, err
+			endHTTPSpan(span, resultErr)
+		}()
 	}
+
 	options, version, ok := s.Store.SelectQueryRead(r.Context(), tenantID, request, target.TargetVersion, target.ManifestVersion, s.cachedMaterializedQueryAvailable(tenantID, target))
 	if !ok {
 		return response, false, nil
@@ -244,6 +273,7 @@ func (s *Server) tryLazyQueryStreamAdmitted(stream *queryStreamWriter, r *http.R
 	g := graph.New()
 	g.Version = version
 	response.Version = version
+	var err error
 	ok, err = query.StreamContextWithOptions(r.Context(), g, request, options, func(item any) error {
 		switch v := item.(type) {
 		case query.Result:
@@ -282,7 +312,7 @@ func (s *Server) tryLazyQueryStreamAdmitted(stream *queryStreamWriter, r *http.R
 type queryStreamWriter struct {
 	w           http.ResponseWriter
 	encoder     *json.Encoder
-	flush       func() error
+	flusher     *streamFlusher
 	started     bool
 	writeFailed bool
 }
@@ -293,18 +323,47 @@ func (s *queryStreamWriter) write(ctx context.Context, item any) error {
 	}
 	if !s.started {
 		s.w.Header().Set("Content-Type", "application/x-ndjson")
-		s.flush = streamFlush(s.w)
+		s.flusher = newBufferedStreamFlusher(s.w)
+		s.encoder = json.NewEncoder(s.flusher.writer())
 		s.started = true
+	}
+	if err := s.flusher.beforeWrite(); err != nil {
+		s.writeFailed = true
+		return err
 	}
 	err := s.encoder.Encode(item)
 	if err == nil {
-		err = s.flush()
+		err = s.flusher.afterWrite()
 	}
 	s.writeFailed = err != nil
 	return err
 }
 
+func (s *queryStreamWriter) release() {
+	if s.flusher != nil {
+		s.flusher.clearDeadline()
+		s.flusher.release()
+		s.flusher = nil
+	}
+}
+
+func (s *queryStreamWriter) finish() error {
+	if s.started && !s.writeFailed && s.flusher != nil {
+		err := s.flusher.finish()
+		s.flusher.release()
+		s.flusher = nil
+		if err != nil {
+			s.writeFailed = true
+			return err
+		}
+		return nil
+	}
+	s.release()
+	return nil
+}
+
 func (s *queryStreamWriter) finishError(err error) {
+	defer s.release()
 	if !s.started {
 		writeQueryError(s.w, err)
 		return
@@ -313,20 +372,25 @@ func (s *queryStreamWriter) finishError(err error) {
 	if s.writeFailed {
 		panic(http.ErrAbortHandler)
 	}
-	if err := encodeStreamError(s.w, s.encoder, queryStreamError(err)); err != nil {
+	if err := encodeStreamError(s.w, s.encoder, s.flusher, queryStreamError(err)); err != nil {
 		panic(http.ErrAbortHandler)
 	}
 }
 
-func encodeStreamItem(ctx context.Context, encoder *json.Encoder, item any, flush func() error) error {
+func encodeStreamItem(ctx context.Context, encoder *json.Encoder, item any, flusher *streamFlusher) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if flusher != nil {
+		if err := flusher.beforeWrite(); err != nil {
+			return err
+		}
 	}
 	if err := encoder.Encode(item); err != nil {
 		return err
 	}
-	if flush != nil {
-		if err := flush(); err != nil {
+	if flusher != nil {
+		if err := flusher.afterWrite(); err != nil {
 			return err
 		}
 	}
@@ -338,32 +402,114 @@ const (
 	streamMaxLifetime        = 30 * time.Minute
 )
 
-func streamFlush(w http.ResponseWriter) func() error {
-	controller := http.NewResponseController(w)
-	streamEnd := time.Now().Add(streamMaxLifetime)
-	pending := streamFlushEvery - 1
-	return func() error {
-		pending++
-		if pending < streamFlushEvery {
-			return nil
-		}
-		pending = 0
-		now := time.Now()
-		if !now.Before(streamEnd) {
-			return context.DeadlineExceeded
-		}
+var streamBufWriterPool = sync.Pool{
+	New: func() any {
+		return bufio.NewWriterSize(io.Discard, 16<<10)
+	},
+}
+
+type streamFlusher struct {
+	w          http.ResponseWriter
+	buf        *bufio.Writer
+	controller *http.ResponseController
+	streamEnd  time.Time
+	deadline   time.Time
+	pending    int
+}
+
+func newStreamFlusher(w http.ResponseWriter) *streamFlusher {
+	return &streamFlusher{
+		w:          w,
+		controller: http.NewResponseController(w),
+		streamEnd:  time.Now().Add(streamMaxLifetime),
+		pending:    streamFlushEvery - 1,
+	}
+}
+
+func newBufferedStreamFlusher(w http.ResponseWriter) *streamFlusher {
+	bw := streamBufWriterPool.Get().(*bufio.Writer)
+	bw.Reset(w)
+	f := newStreamFlusher(w)
+	f.buf = bw
+	return f
+}
+
+func (f *streamFlusher) writer() io.Writer {
+	if f != nil && f.buf != nil {
+		return f.buf
+	}
+	return f.w
+}
+
+func (f *streamFlusher) release() {
+	if f == nil || f.buf == nil {
+		return
+	}
+	f.buf.Reset(io.Discard)
+	streamBufWriterPool.Put(f.buf)
+	f.buf = nil
+}
+
+func (f *streamFlusher) beforeWrite() error {
+	now := time.Now()
+	if !now.Before(f.streamEnd) {
+		return context.DeadlineExceeded
+	}
+	if f.deadline.IsZero() || now.Add(streamChunkWriteDeadline/2).After(f.deadline) {
 		deadline := now.Add(streamChunkWriteDeadline)
-		if deadline.After(streamEnd) {
-			deadline = streamEnd
+		if deadline.After(f.streamEnd) {
+			deadline = f.streamEnd
 		}
-		if err := controller.SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		if err := f.controller.SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
 			return err
 		}
-		if err := controller.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
-			return err
-		}
+		f.deadline = deadline
+	}
+	return nil
+}
+
+func (f *streamFlusher) afterWrite() error {
+	f.pending++
+	if f.pending < streamFlushEvery {
 		return nil
 	}
+	f.pending = 0
+	if err := f.beforeWrite(); err != nil {
+		return err
+	}
+	if f.buf != nil {
+		if err := f.buf.Flush(); err != nil {
+			return err
+		}
+	}
+	if err := f.controller.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return nil
+}
+
+func (f *streamFlusher) clearDeadline() {
+	if f == nil || f.deadline.IsZero() {
+		return
+	}
+	_ = f.controller.SetWriteDeadline(time.Time{})
+	f.deadline = time.Time{}
+}
+
+func (f *streamFlusher) finish() error {
+	if f == nil {
+		return nil
+	}
+	var flushErr error
+	if f.buf != nil && f.buf.Buffered() > 0 {
+		if err := f.beforeWrite(); err != nil {
+			flushErr = err
+		} else {
+			flushErr = f.buf.Flush()
+		}
+	}
+	f.clearDeadline()
+	return flushErr
 }
 
 func (s *Server) listQueryTemplates(w http.ResponseWriter, r *http.Request) {
@@ -378,7 +524,7 @@ func (s *Server) listQueryTemplates(w http.ResponseWriter, r *http.Request) {
 	defer release()
 	items, err := s.Store.ListSavedQueries(r.Context(), tenantID)
 	if err != nil {
-		writeStorageErrorDefault(w, http.StatusBadRequest, err)
+		writeStorageError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"queries": items})
@@ -404,7 +550,7 @@ func (s *Server) saveQueryTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 	saved, err := s.Store.SaveQuery(r.Context(), tenantID, saved)
 	if err != nil {
-		writeStorageErrorDefault(w, http.StatusBadRequest, err)
+		writeStorageError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, saved)
@@ -422,10 +568,12 @@ func (s *Server) runQueryTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 	saved, err := s.Store.GetSavedQuery(r.Context(), tenantID, name)
 	if err != nil {
-		writeStorageErrorDefault(w, http.StatusNotFound, err)
+		writeStorageError(w, err)
 		return
 	}
-	setAPITraceAttributes(r.Context(), queryRequestTraceAttributes(saved.Request)...)
+	if isAPITracing(r.Context()) {
+		setAPITraceAttributes(r.Context(), queryRequestTraceAttributes(saved.Request)...)
+	}
 	start := time.Now()
 	if err := query.ValidateRequest(saved.Request); err != nil {
 		s.observeQuery(tenantID, saved.Request, query.Response{}, err, time.Since(start))
@@ -436,7 +584,7 @@ func (s *Server) runQueryTemplate(w http.ResponseWriter, r *http.Request) {
 	defer finish()
 	w.Header().Set("X-GraphDB-Query-ID", queryID)
 	r = r.WithContext(ctx)
-	response, err := s.executeQuery(r, tenantID, saved.Request)
+	response, err := s.executeValidatedQuery(r, tenantID, saved.Request)
 	s.observeQuery(tenantID, saved.Request, response, err, time.Since(start))
 	if err != nil {
 		writeQueryError(w, err)
@@ -459,10 +607,7 @@ func queryTemplateNameFromPath(r *http.Request) (string, error) {
 	return url.PathUnescape(rawName)
 }
 
-func (s *Server) executeQuery(r *http.Request, tenantID string, request query.Request) (query.Response, error) {
-	if err := query.ValidateRequest(request); err != nil {
-		return query.Response{}, err
-	}
+func (s *Server) executeValidatedQuery(r *http.Request, tenantID string, request query.Request) (query.Response, error) {
 	ctx, cancel := queryRequestContext(r.Context(), request)
 	defer cancel()
 	r = r.WithContext(storage.WithQueryReadMemo(ctx))
@@ -475,38 +620,45 @@ func (s *Server) executeQuery(r *http.Request, tenantID string, request query.Re
 	return response, normalizeQueryExecutionError(ctx, err)
 }
 
-func (s *Server) executeQueryAdmitted(r *http.Request, tenantID string, request query.Request) (response query.Response, err error) {
-	ctx, span := startAPIPhase(r.Context(), "execute_query", append([]attribute.KeyValue{
-		attribute.String("graphdb.tenant", tenantID),
-	}, queryRequestTraceAttributes(request)...)...)
-	r = r.WithContext(ctx)
-	defer func() {
-		if span != nil {
-			span.SetAttributes(queryResponseTraceAttributes(response)...)
-		}
-		endHTTPSpan(span, err)
-	}()
+func (s *Server) executeQueryAdmitted(r *http.Request, tenantID string, request query.Request) (query.Response, error) {
 	target, err := s.readTarget(r, tenantID, queryReadFreshness(request))
 	if err != nil {
 		return query.Response{}, err
 	}
+	return s.executeQueryAdmittedWithTarget(r, tenantID, request, target, false)
+}
+
+func (s *Server) executeQueryAdmittedWithTarget(r *http.Request, tenantID string, request query.Request, target readTarget, skipLazy bool) (response query.Response, err error) {
+	ctx, span := startAPIPhase(r.Context(), "execute_query")
+	if span != nil {
+		span.SetAttributes(append([]attribute.KeyValue{
+			attribute.String("graphdb.tenant", tenantID),
+		}, queryRequestTraceAttributes(request)...)...)
+		r = r.WithContext(ctx)
+		defer func() {
+			span.SetAttributes(queryResponseTraceAttributes(response)...)
+			endHTTPSpan(span, err)
+		}()
+	}
 	useCachedGraph := s.cachedMaterializedQueryAvailable(tenantID, target)
-	options, version, ok := s.Store.SelectQueryRead(r.Context(), tenantID, request, target.TargetVersion, target.ManifestVersion, useCachedGraph)
-	if ok {
-		if span != nil {
-			span.SetAttributes(attribute.String("graphdb.query.execution_path", "lazy_index"))
-		}
-		g := graph.New()
-		g.Version = version
-		response, err = query.ExecuteContextWithOptions(r.Context(), g, request, options)
-		if err == nil || !errors.Is(err, query.ErrIndexUnavailable) {
-			return response, err
-		}
-		if !errors.Is(err, query.ErrMaterializedFallback) {
-			s.Store.MarkQueryIndexUnavailable(tenantID, version)
-		}
-		if span != nil {
-			span.SetAttributes(attribute.Bool("graphdb.query.lazy_fallback", true))
+	if !skipLazy {
+		options, version, ok := s.Store.SelectQueryRead(r.Context(), tenantID, request, target.TargetVersion, target.ManifestVersion, useCachedGraph)
+		if ok {
+			if span != nil {
+				span.SetAttributes(attribute.String("graphdb.query.execution_path", "lazy_index"))
+			}
+			g := graph.New()
+			g.Version = version
+			response, err = query.ExecuteContextWithOptions(r.Context(), g, request, options)
+			if err == nil || !errors.Is(err, query.ErrIndexUnavailable) {
+				return response, err
+			}
+			if !errors.Is(err, query.ErrMaterializedFallback) {
+				s.Store.MarkQueryIndexUnavailable(tenantID, version)
+			}
+			if span != nil {
+				span.SetAttributes(attribute.Bool("graphdb.query.lazy_fallback", true))
+			}
 		}
 	}
 	if span != nil {
@@ -539,6 +691,9 @@ func queryRequestContext(parent context.Context, request query.Request) (context
 }
 
 func normalizeQueryExecutionError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
@@ -546,7 +701,10 @@ func normalizeQueryExecutionError(ctx context.Context, err error) error {
 }
 
 func (s *Server) acquireQuery(ctx context.Context, tenantID string) (func(), error) {
-	acquireCtx, span := startAPIPhase(ctx, "query_admission.acquire", attribute.String("graphdb.tenant", tenantID))
+	acquireCtx, span := startAPIPhase(ctx, "query_admission.acquire")
+	if span != nil {
+		span.SetAttributes(attribute.String("graphdb.tenant", tenantID))
+	}
 	start := time.Now()
 	release, err := s.Admission.Acquire(acquireCtx, tenantID)
 	waited := time.Since(start)
@@ -617,9 +775,16 @@ func (s *Server) observeQuery(tenantID string, request query.Request, response q
 	if op == "" {
 		op = "unknown"
 	}
-	threshold := s.obs().SlowQueryThreshold
+	obs := s.obs()
+	threshold := obs.SlowQueryThreshold
 	slow := threshold > 0 && duration >= threshold
-	s.obs().Metrics.RecordQuery(tenantID, op, status, duration, slow)
+	obs.Metrics.RecordQuery(tenantID, op, status, duration, slow)
+	if response.Version > 0 {
+		s.recordReaderVisible(tenantID, response.Version)
+	}
+	if !obs.Logger.Enabled() {
+		return
+	}
 	fields := map[string]any{
 		"tenant":      tenantID,
 		"op":          op,
@@ -635,23 +800,29 @@ func (s *Server) observeQuery(tenantID string, request query.Request, response q
 	if err != nil {
 		fields["error"] = err.Error()
 	}
-	if response.Version > 0 {
-		s.recordReaderVisible(tenantID, response.Version)
-	}
 	if slow {
-		s.obs().Logger.Info("slow_query", fields)
+		obs.Logger.Info("slow_query", fields)
 		return
 	}
-	s.obs().Logger.Info("query_completed", fields)
+	obs.Logger.Info("query_completed", fields)
 }
 
-func encodeStreamError(w http.ResponseWriter, encoder *json.Encoder, item any) error {
+func encodeStreamError(w http.ResponseWriter, encoder *json.Encoder, flusher *streamFlusher, item any) error {
+	controller := http.NewResponseController(w)
+	if err := controller.SetWriteDeadline(time.Now().Add(streamChunkWriteDeadline)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
 	if err := encoder.Encode(item); err != nil {
 		return err
 	}
-	controller := http.NewResponseController(w)
+	if flusher != nil && flusher.buf != nil {
+		if err := flusher.buf.Flush(); err != nil {
+			return err
+		}
+	}
 	if err := controller.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return err
 	}
+	_ = controller.SetWriteDeadline(time.Time{})
 	return nil
 }

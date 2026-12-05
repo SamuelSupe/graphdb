@@ -39,15 +39,7 @@ func (s Store) pinKey(tenant string, generation int64, id string) string {
 }
 
 func validTokenID(id string) bool {
-	if len(id) != 32 {
-		return false
-	}
-	for _, c := range id {
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return false
-		}
-	}
-	return true
+	return isLowerHex(id, 32)
 }
 
 func (s Store) saveView(ctx context.Context, g Graph) error {
@@ -95,6 +87,7 @@ func (s Store) createPin(ctx context.Context, g Graph, a Action) (PinnedView, er
 	}
 	key := s.pinKey(g.Tenant, g.Generation, a.Txn)
 	var pin Pin
+	needSaveView := false
 	err := s.load(ctx, key, &pin)
 	switch {
 	case err == nil:
@@ -125,9 +118,7 @@ func (s Store) createPin(ctx context.Context, g Graph, a Action) (PinnedView, er
 				return PinnedView{}, ErrReadPinLimit
 			}
 		}
-		if err := s.saveView(ctx, g); err != nil {
-			return PinnedView{}, err
-		}
+		needSaveView = true
 		pin = Pin{ID: a.Txn, Generation: g.Generation, Version: a.BaseVersion, Query: a.Digest}
 	default:
 		return PinnedView{}, err
@@ -137,9 +128,6 @@ func (s Store) createPin(ctx context.Context, g Graph, a Action) (PinnedView, er
 	}
 	pin.ExpiresAt = a.At.Add(CursorLifetime)
 	pin.KeepUntil = pin.ExpiresAt.Add(MaxQueryLifetime)
-	if err := s.save(ctx, key, pin); err != nil {
-		return PinnedView{}, err
-	}
 	updateGraph := shared && g.Version == pin.Version
 	if updateGraph {
 		g.ReadLease = &pin
@@ -147,6 +135,29 @@ func (s Store) createPin(ctx context.Context, g Graph, a Action) (PinnedView, er
 	if g.GC != nil && g.GC.Phase == "collect" && !g.GC.Keeps(pin.Version) {
 		g.GC.keep(pin.Version)
 		updateGraph = true
+	}
+	var journalKeys [3]string
+	nJournal := 0
+	if needSaveView {
+		journalKeys[nJournal] = s.viewKey(g.Tenant, g.Generation, g.Version)
+		nJournal++
+	}
+	journalKeys[nJournal] = key
+	nJournal++
+	if updateGraph {
+		journalKeys[nJournal] = s.graphKey(g.Tenant)
+		nJournal++
+	}
+	if err := s.journalObjects(ctx, journalKeys[:nJournal]...); err != nil {
+		return PinnedView{}, err
+	}
+	if needSaveView {
+		if err := s.saveView(ctx, g); err != nil {
+			return PinnedView{}, err
+		}
+	}
+	if err := s.save(ctx, key, pin); err != nil {
+		return PinnedView{}, err
 	}
 	if updateGraph {
 		if err := s.save(ctx, s.graphKey(g.Tenant), g); err != nil {

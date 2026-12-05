@@ -144,6 +144,9 @@ func (r *Repository) Publish(ctx context.Context, m Manifest, source *io.Section
 		return Entry{}, err
 	}
 	defer release()
+	if _, err := source.Seek(0, io.SeekStart); err != nil {
+		return Entry{}, err
+	}
 	hash := sha256.New()
 	n, err := io.Copy(hash, source)
 	if err != nil {
@@ -203,7 +206,7 @@ func (r *Repository) Publish(ctx context.Context, m Manifest, source *io.Section
 		previous, readErr := r.ReadManifest(checkCtx, uri)
 		checkCancel()
 		if readErr != nil || !manifestsEqual(previous, m) {
-			if errors.Is(readErr, ErrNotFound) {
+			if errors.Is(readErr, ErrNotFound) || (readErr == nil && previous.SnapshotKey != m.SnapshotKey) {
 				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 				_, _ = r.client.DeleteObject(cleanup, &s3.DeleteObjectInput{
 					Bucket: aws.String(r.bucket), Key: aws.String(m.SnapshotKey),
@@ -276,8 +279,12 @@ func (r *Repository) List(ctx context.Context, tenant, cursor string, limit int)
 	var token *string
 	var lastConsumed string
 	for {
+		var startAfter *string
+		if start != "" && token == nil {
+			startAfter = aws.String(start)
+		}
 		out, err := r.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-			Bucket: aws.String(r.bucket), Prefix: aws.String(prefix), StartAfter: aws.String(start), ContinuationToken: token, MaxKeys: aws.Int32(1000),
+			Bucket: aws.String(r.bucket), Prefix: aws.String(prefix), StartAfter: startAfter, ContinuationToken: token, MaxKeys: aws.Int32(1000),
 		})
 		if err != nil {
 			return Page{}, err

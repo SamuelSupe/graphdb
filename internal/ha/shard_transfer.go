@@ -89,6 +89,7 @@ func (a *Application) trackTenantReceipt(tenant, key string) {
 	if a.ShardID == "" {
 		return
 	}
+	a.pendingDirty = true
 	a.tenantReceiptsMu.Lock()
 	defer a.tenantReceiptsMu.Unlock()
 	if a.tenantReceipts == nil {
@@ -101,6 +102,7 @@ func (a *Application) trackTenantReceipt(tenant, key string) {
 }
 
 func (a *Application) untrackTenantReceipt(key string) {
+	a.pendingDirty = true
 	a.tenantReceiptsMu.Lock()
 	defer a.tenantReceiptsMu.Unlock()
 	if a.tenantReceipts == nil {
@@ -113,6 +115,7 @@ func (a *Application) untrackTenantReceipt(key string) {
 }
 
 func (a *Application) untrackTenantReceiptsForTenant(tenant string) {
+	a.pendingDirty = true
 	a.tenantReceiptsMu.Lock()
 	defer a.tenantReceiptsMu.Unlock()
 	if a.tenantReceipts == nil {
@@ -522,7 +525,15 @@ func (a *Application) installTenantTransfer(ctx context.Context, action sharding
 	// Restore the source incarnation before acquiring the destination writer
 	// fence: a previously retired shard still has a local purge tombstone.
 	// These controls and the graph replacement share the replication journal.
-	installedReceipt := false
+	type stagedControlObject struct {
+		key       string
+		data      []byte
+		record    acceptedRequest
+		canonical string
+		hasAlias  bool
+	}
+	staged := make([]stagedControlObject, 0, len(keys))
+	journalKeys := make([]string, 0, len(keys))
 	for _, key := range keys {
 		if strings.HasPrefix(key, tenantPrefix) {
 			continue
@@ -531,6 +542,28 @@ func (a *Application) installTenantTransfer(ctx context.Context, action sharding
 		if err != nil {
 			return err
 		}
+		item := stagedControlObject{key: key, data: data}
+		journalKeys = append(journalKeys, key)
+		if _, managed := managedGenerations[key]; managed {
+			if err := json.Unmarshal(data, &item.record); err != nil {
+				return err
+			}
+			if item.record.AliasDigest != "" {
+				item.canonical = a.ingestKey(item.record.Tenant, item.record.Request.Source, item.record.Request.CollectorID, item.record.Request.BatchID, item.record.Generation)
+				item.hasAlias = true
+				journalKeys = append(journalKeys, a.ingestAliasKey(item.record.Tenant, item.record.Generation, item.record.Request))
+			}
+		}
+		staged = append(staged, item)
+	}
+	if len(journalKeys) > 1 {
+		if err := a.Files.JournalReplicatedObjects(ctx, journalKeys); err != nil {
+			return err
+		}
+	}
+	installedReceipt := false
+	for _, item := range staged {
+		key, data := item.key, item.data
 		if key == a.purgeKey(action.Tenant) && len(data) == 0 {
 			if err := a.Files.Delete(ctx, key); err != nil {
 				return err
@@ -543,13 +576,8 @@ func (a *Application) installTenantTransfer(ctx context.Context, action sharding
 		}
 		if _, managed := managedGenerations[key]; managed {
 			a.trackTenantReceipt(action.Tenant, key)
-			var record acceptedRequest
-			if err := json.Unmarshal(data, &record); err != nil {
-				return err
-			}
-			if record.AliasDigest != "" {
-				canonical := a.ingestKey(record.Tenant, record.Request.Source, record.Request.CollectorID, record.Request.BatchID, record.Generation)
-				if err := a.saveIngestAlias(ctx, record, canonical); err != nil {
+			if item.hasAlias {
+				if err := a.saveIngestAlias(ctx, item.record, item.canonical); err != nil {
 					return err
 				}
 			}
@@ -564,6 +592,15 @@ func (a *Application) installTenantTransfer(ctx context.Context, action sharding
 		existing, err := a.Files.List(ctx, tenantPrefix)
 		if err != nil {
 			return err
+		}
+		if len(existing) > 1 {
+			delKeys := make([]string, len(existing))
+			for i, object := range existing {
+				delKeys[i] = object.Key
+			}
+			if err := a.Files.JournalReplicatedObjects(ctx, delKeys); err != nil {
+				return err
+			}
 		}
 		for _, object := range existing {
 			if err := a.Files.Delete(ctx, object.Key); err != nil {

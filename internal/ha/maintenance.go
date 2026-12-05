@@ -59,7 +59,7 @@ func (c *Cluster) replicateMaintenance(ctx context.Context, task storage.Task, i
 	group.SetLimit(4)
 	var inputErr error
 	for offset := int64(0); offset < size; offset += restoreChunkBytes {
-		if inputErr = transfer.Err(); inputErr != nil {
+		if transfer.Err() != nil {
 			break
 		}
 		if _, err := input.Seek(offset, io.SeekStart); err != nil {
@@ -79,7 +79,9 @@ func (c *Cluster) replicateMaintenance(ctx context.Context, task storage.Task, i
 			continue
 		}
 		if err != nil && !errors.Is(err, storage.ErrNotFound) {
-			inputErr = err
+			if !(transfer.Err() != nil && errors.Is(err, context.Canceled)) {
+				inputErr = err
+			}
 			break
 		}
 		command, err := newCommand("restore_part")

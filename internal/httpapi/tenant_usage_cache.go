@@ -14,10 +14,12 @@ const (
 )
 
 type tenantUsageCache struct {
-	mu      sync.Mutex
-	ttl     time.Duration
-	entries map[string]tenantUsageCacheEntry
-	loading map[string]*tenantUsageLoad
+	mu           sync.Mutex
+	ttl          time.Duration
+	entries      map[string]tenantUsageCacheEntry
+	loading      map[string]*tenantUsageLoad
+	invalidation map[string]uint64
+	globalEpoch  uint64
 }
 
 type tenantUsageCacheEntry struct {
@@ -36,9 +38,10 @@ type tenantUsageLoad struct {
 
 func newTenantUsageCache(ttl time.Duration) *tenantUsageCache {
 	return &tenantUsageCache{
-		ttl:     ttl,
-		entries: map[string]tenantUsageCacheEntry{},
-		loading: map[string]*tenantUsageLoad{},
+		ttl:          ttl,
+		entries:      map[string]tenantUsageCacheEntry{},
+		loading:      map[string]*tenantUsageLoad{},
+		invalidation: map[string]uint64{},
 	}
 }
 
@@ -48,6 +51,15 @@ func (c *tenantUsageCache) invalidate(tenantID string) {
 	}
 	c.mu.Lock()
 	delete(c.entries, tenantID)
+	if c.invalidation == nil {
+		c.invalidation = map[string]uint64{}
+	}
+	if _, exists := c.invalidation[tenantID]; !exists && len(c.invalidation) >= maxTenantUsageCacheEntries {
+		clear(c.invalidation)
+		c.globalEpoch++
+	} else {
+		c.invalidation[tenantID]++
+	}
 	c.mu.Unlock()
 }
 
@@ -102,6 +114,8 @@ func (c *tenantUsageCache) getOrLoad(
 				return storage.TenantUsageReport{}, ctx.Err()
 			}
 		}
+		startGlobal := c.globalEpoch
+		startTenant := c.invalidation[tenantID]
 		active := &tenantUsageLoad{done: make(chan struct{})}
 		c.loading[tenantID] = active
 		c.mu.Unlock()
@@ -128,9 +142,10 @@ func (c *tenantUsageCache) getOrLoad(
 			active.err = err
 			active.canceled = err != nil && ctx.Err() != nil
 			active.cachedAt = finished
-			active.cached = err == nil && c.ttl >= 0
 
 			c.mu.Lock()
+			invalidated := c.globalEpoch != startGlobal || c.invalidation[tenantID] != startTenant
+			active.cached = err == nil && c.ttl >= 0 && !invalidated
 			if active.cached {
 				c.putLocked(tenantID, report, finished)
 			}

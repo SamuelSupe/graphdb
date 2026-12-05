@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 )
 
 type snapshotProbe struct {
@@ -57,6 +56,7 @@ func (n *Node) snapshotProbeHandler(w http.ResponseWriter, r *http.Request) {
 	case <-r.Context().Done():
 		return
 	case <-n.ctx.Done():
+		http.Error(w, "node stopping", http.StatusServiceUnavailable)
 		return
 	}
 	select {
@@ -68,6 +68,7 @@ func (n *Node) snapshotProbeHandler(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	case <-r.Context().Done():
 	case <-n.ctx.Done():
+		http.Error(w, "node stopping", http.StatusServiceUnavailable)
 	}
 }
 
@@ -76,19 +77,17 @@ func (n *Node) probePeerSnapshot(ctx context.Context, id, index, term uint64) er
 	address := n.peers[id]
 	n.peerMu.RUnlock()
 	data, _ := json.Marshal(snapshotProbe{Index: index, Leader: n.cfg.ID, Term: term})
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(address, "/")+"/raft/snapshot/probe", bytes.NewReader(data))
+	request, err := n.newPeerRequest(ctx, http.MethodPost, address, "/raft/snapshot/probe", bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
-	request.Header.Set("Authorization", "Bearer "+n.cfg.Token)
-	request.Header.Set("X-Raft-Cluster", n.cfg.ClusterID)
 	request.Header.Set(protocolHeader, fmt.Sprint(n.protocolVersion()))
 	request.Header.Set("Content-Type", "application/json")
 	response, err := n.client.Do(request)
 	if err != nil {
 		return err
 	}
-	defer response.Body.Close()
+	defer drainAndClose(response.Body)
 	if response.StatusCode != http.StatusNoContent || !n.protocolCompatible(response.Header.Get(protocolHeader)) {
 		return fmt.Errorf("peer %d snapshot probe returned %d", id, response.StatusCode)
 	}

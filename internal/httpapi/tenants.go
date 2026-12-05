@@ -48,25 +48,26 @@ type tenantRestoreDrillRequest struct {
 }
 
 func (s *Server) listTenants(w http.ResponseWriter, r *http.Request) {
-	options, err := storage.ParseTenantListOptions(r.URL.Query())
+	q := r.URL.Query()
+	options, err := storage.ParseTenantListOptions(q)
 	if err != nil {
 		writeErrorErr(w, http.StatusBadRequest, err)
 		return
 	}
 	scope := r.Header.Get("X-Tenant-ID")
 	if scope == "" && s.RequireTenantScope && storage.EnforceTenantScope(r.Context()) && !isAdminAuthRequest(r.Context()) {
-		writeError(w, http.StatusForbidden, "tenant scope header X-Tenant-ID is required")
+		writeErrorDetail(w, http.StatusForbidden, ErrorCodeOperationDisabled, "tenant scope header X-Tenant-ID is required", false, nil)
 		return
 	}
 	if scope != "" && storage.EnforceTenantScope(r.Context()) {
 		if err := storage.ValidateTenantID(scope); err != nil {
-			writeErrorErr(w, http.StatusBadRequest, err)
+			writeErrorDetail(w, http.StatusBadRequest, ErrorCodeInvalidTenant, err.Error(), false, nil)
 			return
 		}
 		var tenants []storage.TenantInfo
 		info, err := s.Store.GetTenantInfo(r.Context(), scope)
 		if err != nil && !errors.Is(err, storage.ErrNotFound) {
-			writeTenantLifecycleError(w, err)
+			writeStorageError(w, err)
 			return
 		}
 		if err == nil {
@@ -94,22 +95,20 @@ func (s *Server) listTenants(w http.ResponseWriter, r *http.Request) {
 	if options.Limit > 0 {
 		page, err := s.Store.ListTenantInfoPage(r.Context(), options)
 		if err != nil {
-			writeErrorErr(w, http.StatusBadRequest, err)
+			writeStorageError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, page)
 		return
 	}
-	var (
-		tenants []storage.TenantInfo
-	)
-	if r.URL.Query().Get("include_legacy") == "true" {
+	var tenants []storage.TenantInfo
+	if q.Get("include_legacy") == "true" {
 		tenants, err = s.Store.ListTenantInfosIncludingLegacy(r.Context())
 	} else {
 		tenants, err = s.Store.ListManagedTenantInfos(r.Context())
 	}
 	if err != nil {
-		writeErrorErr(w, http.StatusBadRequest, err)
+		writeStorageError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"tenants": tenants})
@@ -136,7 +135,7 @@ func (s *Server) createTenant(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		s.auditError("tenant_create_failed", request.TenantID, err, map[string]any{})
-		writeTenantLifecycleError(w, err)
+		writeStorageError(w, err)
 		return
 	}
 	s.auditInfo("tenant_created", request.TenantID, map[string]any{"status": info.Status})
@@ -150,7 +149,7 @@ func (s *Server) tenantInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	info, err := s.Store.GetTenantInfo(r.Context(), tenantID)
 	if err != nil {
-		writeTenantLifecycleError(w, err)
+		writeStorageError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, info)
@@ -174,7 +173,7 @@ func (s *Server) updateTenantMetadata(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		s.auditError("tenant_metadata_update_failed", tenantID, err, map[string]any{})
-		writeTenantLifecycleError(w, err)
+		writeStorageError(w, err)
 		return
 	}
 	s.auditInfo("tenant_metadata_updated", tenantID, map[string]any{"status": info.Status})
@@ -193,7 +192,7 @@ func (s *Server) setTenantLifecycleStatus(w http.ResponseWriter, r *http.Request
 	info, err := s.Store.SetTenantStatus(r.Context(), tenantID, status)
 	if err != nil {
 		s.auditError("tenant_status_update_failed", tenantID, err, map[string]any{"status": status})
-		writeTenantLifecycleError(w, err)
+		writeStorageError(w, err)
 		return
 	}
 	s.invalidate(tenantID)
@@ -213,7 +212,7 @@ func (s *Server) softDeleteTenant(w http.ResponseWriter, r *http.Request) {
 	info, err := s.Store.SetTenantStatus(r.Context(), tenantID, storage.TenantStatusDeleted)
 	if err != nil {
 		s.auditError("tenant_status_update_failed", tenantID, err, map[string]any{"status": storage.TenantStatusDeleted})
-		writeTenantLifecycleError(w, err)
+		writeStorageError(w, err)
 		return
 	}
 	s.invalidate(tenantID)
@@ -234,7 +233,7 @@ func (s *Server) purgeTenant(w http.ResponseWriter, r *http.Request) {
 	report, err := s.Store.PurgeTenant(r.Context(), tenantID, force)
 	if err != nil {
 		s.auditError("tenant_purge_failed", tenantID, err, map[string]any{"force": force})
-		writeTenantLifecycleError(w, err)
+		writeStorageError(w, err)
 		return
 	}
 	s.invalidate(tenantID)
@@ -268,7 +267,7 @@ func (s *Server) cloneTenant(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		s.auditError("tenant_clone_failed", sourceTenantID, err, map[string]any{"target_tenant": request.TargetTenantID})
-		writeTenantLifecycleError(w, err)
+		writeStorageError(w, err)
 		return
 	}
 	s.auditInfo("tenant_cloned", sourceTenantID, map[string]any{"target_tenant": info.TenantID, "version": info.ManifestVersion})
@@ -293,7 +292,7 @@ func (s *Server) backupTenant(w http.ResponseWriter, r *http.Request) {
 	task, err := s.Store.StartTask(r.Context(), tenantID, storage.TaskTypeTenantBackup, map[string]any{"destination": request.Destination})
 	if err != nil {
 		s.auditError("tenant_backup_start_failed", tenantID, err, map[string]any{})
-		writeTenantLifecycleError(w, err)
+		writeStorageError(w, err)
 		return
 	}
 	s.auditInfo("tenant_backup_started", tenantID, map[string]any{"task_id": task.ID})
@@ -329,7 +328,7 @@ func (s *Server) restoreTenant(w http.ResponseWriter, r *http.Request) {
 	task, err := s.Store.StartTask(r.Context(), tenantID, storage.TaskTypeTenantRestore, params)
 	if err != nil {
 		s.auditError("tenant_restore_start_failed", tenantID, err, map[string]any{"backup_key": request.BackupKey})
-		writeTenantLifecycleError(w, err)
+		writeStorageError(w, err)
 		return
 	}
 	s.auditInfo("tenant_restore_started", tenantID, map[string]any{"task_id": task.ID, "backup_key": request.BackupKey})
@@ -352,7 +351,7 @@ func (s *Server) listTenantObjectBackups(w http.ResponseWriter, r *http.Request)
 	}
 	page, err := s.Store.ListObjectBackups(r.Context(), tenantID, r.URL.Query().Get("cursor"), limit)
 	if err != nil {
-		writeTenantLifecycleError(w, err)
+		writeStorageError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, page)
@@ -397,7 +396,7 @@ func (s *Server) restoreDrillTenant(w http.ResponseWriter, r *http.Request) {
 	task, err := s.Store.StartTask(r.Context(), tenantID, storage.TaskTypeTenantRestoreDrill, params)
 	if err != nil {
 		s.auditError("tenant_restore_drill_start_failed", tenantID, err, map[string]any{"backup_key": request.BackupKey, "target_tenant": request.TargetTenantID})
-		writeTenantLifecycleError(w, err)
+		writeStorageError(w, err)
 		return
 	}
 	s.auditInfo("tenant_restore_drill_started", tenantID, map[string]any{"task_id": task.ID, "backup_key": request.BackupKey, "target_tenant": request.TargetTenantID})
@@ -407,7 +406,7 @@ func (s *Server) restoreDrillTenant(w http.ResponseWriter, r *http.Request) {
 func (s *Server) tenantLifecycle(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/v1/tenants" {
 		switch r.Method {
-		case http.MethodGet:
+		case http.MethodGet, http.MethodHead:
 			s.listTenants(w, r)
 		case http.MethodPost:
 			s.createTenant(w, r)
@@ -419,35 +418,67 @@ func (s *Server) tenantLifecycle(w http.ResponseWriter, r *http.Request) {
 	escaped := strings.TrimPrefix(r.URL.EscapedPath(), "/v1/tenants/")
 	parts := strings.Split(escaped, "/")
 	if len(parts) == 2 && parts[0] != "" {
-		switch {
-		case parts[1] == "disable" && r.Method == http.MethodPost:
+		switch parts[1] {
+		case "disable":
+			if r.Method != http.MethodPost {
+				writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
 			s.setTenantLifecycleStatus(w, r, storage.TenantStatusDisabled)
 			return
-		case parts[1] == "enable" && r.Method == http.MethodPost:
+		case "enable":
+			if r.Method != http.MethodPost {
+				writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
 			s.setTenantLifecycleStatus(w, r, storage.TenantStatusActive)
 			return
-		case parts[1] == "purge" && r.Method == http.MethodPost:
+		case "purge":
+			if r.Method != http.MethodPost {
+				writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
 			s.purgeTenant(w, r)
 			return
-		case parts[1] == "clone" && r.Method == http.MethodPost:
+		case "clone":
+			if r.Method != http.MethodPost {
+				writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
 			s.cloneTenant(w, r)
 			return
-		case parts[1] == "backup" && r.Method == http.MethodPost:
+		case "backup":
+			if r.Method != http.MethodPost {
+				writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
 			s.backupTenant(w, r)
 			return
-		case parts[1] == "backups" && r.Method == http.MethodGet:
+		case "backups":
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
 			s.listTenantObjectBackups(w, r)
 			return
-		case parts[1] == "restore" && r.Method == http.MethodPost:
+		case "restore":
+			if r.Method != http.MethodPost {
+				writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
 			s.restoreTenant(w, r)
 			return
-		case parts[1] == "restore-drill" && r.Method == http.MethodPost:
+		case "restore-drill":
+			if r.Method != http.MethodPost {
+				writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
 			s.restoreDrillTenant(w, r)
 			return
 		}
 	}
 	switch r.Method {
-	case http.MethodGet:
+	case http.MethodGet, http.MethodHead:
 		s.tenantInfo(w, r)
 	case http.MethodPut:
 		s.updateTenantMetadata(w, r)
@@ -478,11 +509,19 @@ func (s *Server) tenantLifecycleGate(mutation bool, next http.Handler) http.Hand
 			next.ServeHTTP(w, r)
 			return
 		}
+		if err := storage.ValidateTenantID(tenantID); err != nil {
+			if span != nil {
+				span.SetAttributes(attribute.String("graphdb.tenant_gate.result", "invalid_tenant"))
+			}
+			endHTTPSpan(span, err)
+			writeErrorDetail(w, http.StatusBadRequest, ErrorCodeInvalidTenant, err.Error(), false, nil)
+			return
+		}
 		setAPITraceTenant(ctx, tenantID)
 		status, err := s.Store.TenantStatus(ctx, tenantID)
 		if err != nil {
 			endHTTPSpan(span, err)
-			writeTenantLifecycleError(w, err)
+			writeStorageError(w, err)
 			return
 		}
 		if span != nil {
@@ -538,24 +577,6 @@ func (s *Server) tenantIDFromLifecyclePath(w http.ResponseWriter, r *http.Reques
 	}
 	endHTTPSpan(span, nil)
 	return parts[0], true
-}
-
-func writeTenantLifecycleError(w http.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, storage.ErrWriteConflict),
-		errors.Is(err, storage.ErrConflict),
-		errors.Is(err, storage.ErrVersionConflict),
-		errors.Is(err, storage.ErrIdempotencyInProgress):
-		writeStorageError(w, err)
-	case errors.Is(err, storage.ErrNotFound):
-		writeErrorErr(w, http.StatusNotFound, err)
-	case errors.Is(err, storage.ErrTenantDisabled):
-		writeErrorErr(w, http.StatusForbidden, err)
-	case errors.Is(err, storage.ErrTenantDeleted):
-		writeErrorErr(w, http.StatusGone, err)
-	default:
-		writeStorageError(w, err)
-	}
 }
 
 // An authenticated tenant header scopes every tenant named by a lifecycle

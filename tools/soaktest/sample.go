@@ -8,7 +8,7 @@ type sampleResult struct {
 	readerReady bool
 }
 
-func sampleState(ctx context.Context, admin *apiClient, reader *apiClient, metrics *registry, events *eventWriter, includeReader bool) sampleResult {
+func sampleState(ctx context.Context, admin *apiClient, metrics *registry, events *eventWriter, includeReader bool) sampleResult {
 	result := sampleResult{}
 	if resp, err := admin.tenantUsage(ctx, metrics); err != nil {
 		events.emit("usage_sample_error", map[string]any{"error": err.Error()})

@@ -8,6 +8,15 @@ import (
 
 const entityPartitionCount = 64
 
+var entityPartitionShardNames = func() [entityPartitionCount]string {
+	const hex = "0123456789abcdef"
+	var names [entityPartitionCount]string
+	for n := range names {
+		names[n] = string([]byte{hex[n>>4], hex[n&15]})
+	}
+	return names
+}()
+
 type entityPartitions [entityPartitionCount]*ShardedMap[struct{}]
 
 // EntityStorageShard preserves the persisted 64-bucket entity page layout.
@@ -15,14 +24,64 @@ func EntityStorageShard(id string) string {
 	if id == "" {
 		return "default"
 	}
-	const hex = "0123456789abcdef"
-	n := entityPartition(id)
-	return string([]byte{hex[n>>4], hex[n&15]})
+	return entityPartitionShardNames[entityPartition(id)]
+}
+
+// EntityStorageShardIndex returns the 0..63 storage shard bucket index for id.
+func EntityStorageShardIndex(id string) byte {
+	return entityPartition(id)
 }
 
 func entityPartition(id string) byte {
-	sum := sha256.Sum256([]byte(strings.ToLower(id)))
+	var sum [sha256.Size]byte
+	if len(id) <= 128 {
+		var buf [128]byte
+		allASCII := true
+		for i := 0; i < len(id); i++ {
+			c := id[i]
+			if c >= 0x80 {
+				allASCII = false
+				break
+			}
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[i] = c
+		}
+		if allASCII {
+			sum = sha256.Sum256(buf[:len(id)])
+			return sum[0] % entityPartitionCount
+		}
+	}
+	sum = sha256.Sum256([]byte(strings.ToLower(id)))
 	return sum[0] % entityPartitionCount
+}
+
+func parseEntityStorageShard(shard string) (int, bool) {
+	if len(shard) != 2 {
+		return 0, false
+	}
+	hi, ok1 := parseLowerHexNibble(shard[0])
+	lo, ok2 := parseLowerHexNibble(shard[1])
+	if !ok1 || !ok2 {
+		return 0, false
+	}
+	n := (hi << 4) | lo
+	if n >= entityPartitionCount {
+		return 0, false
+	}
+	return n, true
+}
+
+func parseLowerHexNibble(c byte) (int, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0'), true
+	case c >= 'a' && c <= 'f':
+		return int(c-'a') + 10, true
+	default:
+		return 0, false
+	}
 }
 
 func (g *Graph) inheritedEntityPartitions() *entityPartitions {
@@ -52,18 +111,19 @@ func (g *Graph) shareEntityPartitions() *entityPartitions {
 // VisitEntityStorageShard visits one page's entities without scanning other
 // pages. Values are borrowed from the immutable graph and must not be modified.
 func (g *Graph) VisitEntityStorageShard(shard string, visit func(Entity) error) error {
+	n, ok := parseEntityStorageShard(shard)
+	if !ok {
+		return nil
+	}
 	parts := g.shareEntityPartitions()
-	for n, ids := range parts {
-		const hex = "0123456789abcdef"
-		if shard != string([]byte{hex[n>>4], hex[n&15]}) {
-			continue
+	ids := parts[n]
+	if ids == nil {
+		return nil
+	}
+	for id := range ids.Keys() {
+		if err := visit(g.Entities.At(id)); err != nil {
+			return err
 		}
-		for id := range ids.Keys() {
-			if err := visit(g.Entities.At(id)); err != nil {
-				return err
-			}
-		}
-		break
 	}
 	return nil
 }

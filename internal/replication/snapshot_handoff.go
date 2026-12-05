@@ -12,6 +12,7 @@ func (n *Node) recordSnapshotFailure(err error, index uint64) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.snapshotFailure = err
+	n.snapshotFailed.Store(err != nil)
 	if err == nil {
 		n.snapshotFailureIndex = 0
 		n.snapshotFailedSince = time.Time{}

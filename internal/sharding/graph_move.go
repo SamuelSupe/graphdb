@@ -1,9 +1,6 @@
 package sharding
 
 import (
-	"crypto/rand"
-	"encoding/hex"
-	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -28,8 +25,13 @@ func (r *Router) graphMove(w http.ResponseWriter, request *http.Request, state C
 		r.writeJSON(w, http.StatusConflict, map[string]any{"error": "partition migration requires an active partitioned graph"})
 		return true
 	}
+	homeShard, ok := state.Shards[p.Shard]
+	if !ok {
+		r.writeJSON(w, http.StatusConflict, map[string]any{"error": "graph home shard is unavailable"})
+		return true
+	}
 	remote := GraphRemote{Client: r.Client}
-	home := groupDescriptor(state.Shards[p.Shard])
+	home := groupDescriptor(homeShard)
 	g, err := remote.Describe(request.Context(), home, tenant)
 	if err != nil {
 		r.writeError(w, err)
@@ -47,9 +49,7 @@ func (r *Router) graphMove(w http.ResponseWriter, request *http.Request, state C
 		Target string `json:"target_group"`
 		MoveID string `json:"move_id"`
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, request.Body, 4096))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&input) != nil {
+	if strictDecodeJSON(w, request.Body, 4096, &input) != nil {
 		r.writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid partition move request"})
 		return true
 	}
@@ -64,8 +64,12 @@ func (r *Router) graphMove(w http.ResponseWriter, request *http.Request, state C
 		action.Phase = g.Move.Phase
 		action.ExpectedCursor = g.Move.Cursor
 	} else {
-		if g.Move != nil && g.Move.Partition == uint8(id) && g.Move.Target.ID == input.Target {
+		if g.Move != nil && g.Move.Partition == uint8(id) && g.Move.Target.ID == input.Target && g.Move.Phase != "cancel" && g.Move.Phase != "cancel_cleanup" {
 			r.writeJSON(w, http.StatusAccepted, g.Move)
+			return true
+		}
+		if g.GC != nil || g.Move != nil || g.Active != nil {
+			r.writeJSON(w, http.StatusConflict, map[string]any{"error": "graph is busy with another transaction, move, or GC"})
 			return true
 		}
 		target, ok := state.Shards[input.Target]
@@ -98,14 +102,14 @@ func (r *Router) graphMove(w http.ResponseWriter, request *http.Request, state C
 			r.writeJSON(w, http.StatusConflict, map[string]any{"error": "choose a different registered active target group"})
 			return true
 		}
-		var random [16]byte
-		if _, err := rand.Read(random[:]); err != nil {
+		txn, err := newHexToken()
+		if err != nil {
 			r.writeError(w, err)
 			return true
 		}
 		targetGroup := groupDescriptor(freshTarget)
 		action.Operation = "graph_move_begin"
-		action.Txn = hex.EncodeToString(random[:])
+		action.Txn = txn
 		action.Target = &targetGroup
 		action.CatalogVersion = freshState.Version
 	}

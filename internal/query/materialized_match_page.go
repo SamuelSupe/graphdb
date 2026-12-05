@@ -1,11 +1,6 @@
 package query
 
-import (
-	"container/heap"
-	"sort"
-
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-)
+import "github.com/SamuelSupe/graphdb/v2/internal/graph"
 
 func materializedKindPageAvailable(
 	g *graph.Graph,
@@ -35,9 +30,10 @@ func executeMaterializedKindPage(
 		)
 	}
 	keep, start := materializedMatchWindow(request, cursor)
-	ids := maxEntityIDHeap{
-		values: make([]string, 0, boundedInitialCap(keep)),
-		order:  order,
+	ids := newBoundedShardItems[struct{}](keep, order)
+	var afterShard byte
+	if afterID != "" && order == EntityPageOrderShard {
+		afterShard = entityPageShard(afterID)
 	}
 	err = budget.measure(
 		matchOperatorName(plan),
@@ -54,10 +50,20 @@ func executeMaterializedKindPage(
 							return false, err
 						}
 						budget.scanned++
-						if !requestEntityMatches(&request, &entity) || !budget.allowsEntity(entity) || (afterID != "" && compareEntityPageOrder(entity.ID, afterID, order) <= 0) {
+						if !requestEntityMatches(&request, &entity) || !budget.allowsEntity(entity) {
 							return true, nil
 						}
-						addBoundedEntityID(&ids, entity.ID, keep)
+						item := makeOrderedShardItem(entity.ID, struct{}{}, order)
+						if afterID != "" {
+							if order == EntityPageOrderShard {
+								if item.shard < afterShard || (item.shard == afterShard && item.id <= afterID) {
+									return true, nil
+								}
+							} else if item.id <= afterID {
+								return true, nil
+							}
+						}
+						ids.Add(item)
 						return true, nil
 					})
 					if err != nil {
@@ -76,16 +82,12 @@ func executeMaterializedKindPage(
 	if err != nil {
 		return Response{}, err
 	}
-	sort.Slice(ids.values, func(i, j int) bool {
-		return compareEntityPageOrder(
-			ids.values[i], ids.values[j], order,
-		) < 0
-	})
-	start = min(start, ids.Len())
-	end := min(start+normalizedLimit(request.Limit), ids.Len())
+	sortedIDs := ids.Sorted()
+	start = min(start, len(sortedIDs))
+	end := min(start+normalizedLimit(request.Limit), len(sortedIDs))
 	results := make([]Result, 0, end-start)
-	for _, id := range ids.values[start:end] {
-		entity, ok := g.GetEntity(id)
+	for _, entry := range sortedIDs[start:end] {
+		entity, ok := g.GetEntity(entry.id)
 		if !ok {
 			continue
 		}
@@ -93,8 +95,8 @@ func executeMaterializedKindPage(
 		applyProjection(&result, request.Project)
 		results = append(results, result)
 	}
-	return matchPageResponse(
-		g.Version, results, end < ids.Len(), request, budget, order,
+	return pageResponseWithOrder(
+		g.Version, results, end < len(sortedIDs), request, budget, order,
 	), nil
 }
 
@@ -149,7 +151,7 @@ func executeMaterializedIdentityPage(
 		applyProjection(&result, request.Project)
 		results = append(results, result)
 	}
-	return matchPageResponse(
+	return pageResponseWithOrder(
 		g.Version, results, hasNext, request, budget, order,
 	), nil
 }
@@ -188,49 +190,4 @@ func materializedMatchWindow(request Request, cursor cursorState) (keep int, sta
 		required = costResultLimit(request)
 	}
 	return required, start
-}
-
-type maxEntityIDHeap struct {
-	values []string
-	order  string
-}
-
-func addBoundedEntityID(ids *maxEntityIDHeap, id string, keep int) {
-	if keep <= 0 {
-		return
-	}
-	if ids.Len() < keep {
-		heap.Push(ids, id)
-		return
-	}
-	if compareEntityPageOrder(id, ids.values[0], ids.order) >= 0 {
-		return
-	}
-	ids.values[0] = id
-	heap.Fix(ids, 0)
-}
-
-func (ids maxEntityIDHeap) Len() int { return len(ids.values) }
-
-func (ids maxEntityIDHeap) Less(i, j int) bool {
-	return compareEntityPageOrder(
-		ids.values[i], ids.values[j], ids.order,
-	) > 0
-}
-
-func (ids maxEntityIDHeap) Swap(i, j int) {
-	ids.values[i], ids.values[j] = ids.values[j], ids.values[i]
-}
-
-func (ids *maxEntityIDHeap) Push(value any) {
-	ids.values = append(ids.values, value.(string))
-}
-
-func (ids *maxEntityIDHeap) Pop() any {
-	values := ids.values
-	last := len(values) - 1
-	value := values[last]
-	values[last] = ""
-	ids.values = values[:last]
-	return value
 }

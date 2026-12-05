@@ -268,32 +268,13 @@ func (s *TenantStore) tenantGenerationStillCurrent(ctx context.Context, tenantID
 }
 
 func (s *TenantStore) putTenantObject(ctx context.Context, tenantID string, key string, data []byte) error {
-	condition, err := s.tenantObjectPutCondition(ctx, key)
-	if err != nil {
-		return err
-	}
-	_, err = s.putTenantConditional(ctx, tenantID, key, data, condition)
+	_, err := s.putTenantConditional(ctx, tenantID, key, data, PutCondition{})
 	return err
 }
 
 func (s *TenantStore) putTenantGenerationObject(ctx context.Context, tenantID string, key string, data []byte) error {
-	condition, err := s.tenantObjectPutCondition(ctx, key)
-	if err != nil {
-		return err
-	}
-	_, err = s.putTenantGenerationConditional(ctx, tenantID, key, data, condition)
+	_, err := s.putTenantGenerationConditional(ctx, tenantID, key, data, PutCondition{})
 	return err
-}
-
-func (s *TenantStore) tenantObjectPutCondition(ctx context.Context, key string) (PutCondition, error) {
-	meta, err := objectMeta(ctx, s.Objects, key)
-	if errors.Is(err, ErrNotFound) {
-		return PutCondition{IfNoneMatch: true}, nil
-	}
-	if err != nil {
-		return PutCondition{}, err
-	}
-	return PutCondition{IfMatch: meta.ETag}, nil
 }
 
 func (s *TenantStore) putTenantBytesWithMeta(ctx context.Context, tenantID string, key string, data []byte, meta ObjectMeta) error {

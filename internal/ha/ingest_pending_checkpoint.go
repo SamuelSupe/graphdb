@@ -137,6 +137,15 @@ func (a *Application) checkpointPending(ctx context.Context) error {
 				index.dirty[strings.TrimPrefix(object.Key, prefix)] = true
 			}
 		}
+		if len(index.dirty) > 1 && a.Files != nil {
+			keys := make([]string, 0, len(index.dirty))
+			for bucket := range index.dirty {
+				keys = append(keys, prefix+bucket)
+			}
+			if err := a.Files.JournalReplicatedObjects(ctx, keys); err != nil {
+				return err
+			}
+		}
 		for bucket := range index.dirty {
 			key := prefix + bucket
 			members := index.buckets[bucket]

@@ -25,7 +25,7 @@ func (s *Server) tenantUsage(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, report)
 			return
 		}
-		writeStorageErrorDefault(w, http.StatusBadRequest, err)
+		writeStorageError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, report)

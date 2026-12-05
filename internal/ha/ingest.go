@@ -19,6 +19,7 @@ import (
 	"github.com/SamuelSupe/graphdb/v2/internal/httpapi"
 	"github.com/SamuelSupe/graphdb/v2/internal/partition"
 	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
 )
 
 type acceptedRequest struct {
@@ -131,6 +132,7 @@ func (a *Application) saveAccepted(ctx context.Context, key string, record accep
 }
 
 func (a *Application) updatePendingAcceptance(key string, isPending bool, pending pendingAcceptance) {
+	a.pendingDirty = true
 	if a.pending != nil {
 		previous, wasPending := a.pending[key]
 		if wasPending != isPending {
@@ -138,6 +140,15 @@ func (a *Application) updatePendingAcceptance(key string, isPending bool, pendin
 		}
 		if wasPending {
 			a.pendingBytes -= previous.objectBytes
+			a.adjustPendingStats(previous, -1)
+			if previous.partitioned && a.pendingPartitionedByTenant != nil {
+				if set := a.pendingPartitionedByTenant[previous.tenant]; set != nil {
+					delete(set, key)
+					if len(set) == 0 {
+						delete(a.pendingPartitionedByTenant, previous.tenant)
+					}
+				}
+			}
 			if previous.alias != "" {
 				keys := slices.DeleteFunc(a.pendingIngestAliases[previous.alias], func(candidate string) bool { return candidate == key })
 				if len(keys) == 0 {
@@ -151,6 +162,18 @@ func (a *Application) updatePendingAcceptance(key string, isPending bool, pendin
 		if isPending {
 			a.pending[key] = pending
 			a.pendingBytes += pending.objectBytes
+			a.adjustPendingStats(pending, 1)
+			if pending.partitioned {
+				if a.pendingPartitionedByTenant == nil {
+					a.pendingPartitionedByTenant = make(map[string]map[string]struct{})
+				}
+				set := a.pendingPartitionedByTenant[pending.tenant]
+				if set == nil {
+					set = make(map[string]struct{})
+					a.pendingPartitionedByTenant[pending.tenant] = set
+				}
+				set[key] = struct{}{}
+			}
 			if pending.alias != "" {
 				a.pendingIngestAliases[pending.alias] = append(a.pendingIngestAliases[pending.alias], key)
 			}
@@ -162,12 +185,16 @@ func (a *Application) updatePendingAcceptance(key string, isPending bool, pendin
 }
 
 func resultJSON(status int, value any) ([]byte, error) {
+	header := http.Header{"Content-Type": []string{"application/json"}}
 	if detail, ok := value.(map[string]any); ok && status >= 400 {
 		if message, ok := detail["error"].(string); ok {
 			detail["message"] = message
 		}
 		if _, ok := detail["code"]; !ok {
 			detail["code"] = "bad_request"
+		}
+		if code, ok := detail["code"].(string); ok && code != "" {
+			header.Set("X-GraphDB-Error-Code", code)
 		}
 		if _, ok := detail["retryable"]; !ok {
 			detail["retryable"] = false
@@ -177,7 +204,7 @@ func resultJSON(status int, value any) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(httpResult{Status: status, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: body})
+	return json.Marshal(httpResult{Status: status, Header: header, Body: body})
 }
 
 func (a *Application) accept(ctx context.Context, index uint64, cmd command) ([]byte, error) {
@@ -193,7 +220,7 @@ func (a *Application) accept(ctx context.Context, index uint64, cmd command) ([]
 	replaysSource := false
 	partitioned := cmd.Kind == "partition_accept"
 	if partitioned {
-		g, err := a.partitionStore().GetGraph(ctx, cmd.Tenant)
+		g, err := a.graphDescriptorLocked(ctx, cmd.Tenant)
 		if errors.Is(err, storage.ErrNotFound) {
 			return resultJSON(http.StatusConflict, map[string]any{"code": "tenant_generation_changed", "error": "partitioned graph generation is not active"})
 		}
@@ -207,11 +234,10 @@ func (a *Application) accept(ctx context.Context, index uint64, cmd command) ([]
 		replaysSource = g.ConvertsSource(sourceGeneration)
 	}
 	key := a.ingestKey(cmd.Tenant, request.Source, request.CollectorID, request.BatchID, generation)
-	after, err := json.Marshal(request)
+	digest, err := codec.HashJSON(request)
 	if err != nil {
 		return nil, err
 	}
-	digest := fmt.Sprintf("%x", sha256.Sum256(after))
 	candidate := acceptedRequest{Partitioned: partitioned, Tenant: cmd.Tenant, Request: request, Digest: digest, Generation: generation, Index: index, AcceptedAt: cmd.At, State: "accepted"}
 	if partitioned {
 		candidate.ReceiptRetention = cmd.PartitionReceiptRetention
@@ -253,11 +279,10 @@ func (a *Application) accept(ctx context.Context, index uint64, cmd command) ([]
 	if err == nil {
 		previous := record.Digest
 		if previous == "" {
-			before, err := json.Marshal(record.Request)
+			previous, err = codec.HashJSON(record.Request)
 			if err != nil {
 				return nil, err
 			}
-			previous = fmt.Sprintf("%x", sha256.Sum256(before))
 		}
 		if previous != digest {
 			return resultJSON(http.StatusConflict, map[string]any{"code": "idempotency_conflict", "error": "ingest identity was used for a different request"})
@@ -293,7 +318,7 @@ func (a *Application) accept(ctx context.Context, index uint64, cmd command) ([]
 			if request.FullSync {
 				return resultJSON(http.StatusNotImplemented, map[string]any{"code": "operation_disabled", "error": "partitioned full_sync requires a reconciliation task"})
 			}
-			if _, err := (partition.IngestInput{Request: request, AcceptedAt: cmd.At}).Encode(); err != nil {
+			if err := (partition.IngestInput{Request: request, AcceptedAt: cmd.At}).ValidateBudget(len(cmd.Body)); err != nil {
 				return resultJSON(http.StatusBadRequest, map[string]any{"error": err.Error()})
 			}
 		}
@@ -455,6 +480,22 @@ func (a *Application) flush(ctx context.Context, cmd command) ([]byte, error) {
 			results[entryIndexes[i]] = result
 		}
 	}
+	if a.Files != nil && len(records) > 0 {
+		journalKeys := make([]string, 0, len(records)*2)
+		for i, record := range records {
+			journalKeys = append(journalKeys, keys[i])
+			if !(retire != nil && retire[i] && record.ReceiptRetention <= 0) && record.ReceiptRetention > 0 {
+				if managed := a.managedReceiptKey(keys[i]); managed != "" {
+					journalKeys = append(journalKeys, managed)
+				}
+			}
+		}
+		if len(journalKeys) > 1 {
+			if err := a.Files.JournalReplicatedObjects(ctx, journalKeys); err != nil {
+				return nil, err
+			}
+		}
+	}
 	for i, record := range records {
 		if retire != nil && retire[i] && record.ReceiptRetention <= 0 {
 			if err := a.Store.Objects.Delete(ctx, keys[i]); err != nil {
@@ -471,11 +512,11 @@ func (a *Application) flush(ctx context.Context, cmd command) ([]byte, error) {
 		record.Result = &results[i]
 		record.FinishedAt = cmd.At
 		if record.Digest == "" {
-			request, err := json.Marshal(record.Request)
+			digest, err := codec.HashJSON(record.Request)
 			if err != nil {
 				return nil, err
 			}
-			record.Digest = fmt.Sprintf("%x", sha256.Sum256(request))
+			record.Digest = digest
 		}
 		request := storage.IngestRequest{Source: record.Request.Source, CollectorID: record.Request.CollectorID, BatchID: record.Request.BatchID}
 		if record.ReceiptRetention > 0 {
@@ -512,11 +553,13 @@ func (c *Cluster) batchStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		segments[i] = decoded
 	}
-	generation, err := c.App.Store.ReplicationTenantGeneration(r.Context(), r.Header.Get("X-Tenant-ID"))
+	tenant := r.Header.Get("X-Tenant-ID")
+	c.App.mu.RLock()
+	generation, err := c.App.Store.ReplicationTenantGeneration(r.Context(), tenant)
 	sourceGeneration := generation
 	replaysSource := false
 	if err == nil && c.App.ShardID != "" {
-		g, graphErr := c.App.graphDescriptor(r.Context(), r.Header.Get("X-Tenant-ID"))
+		g, graphErr := c.App.graphDescriptorLocked(r.Context(), tenant)
 		if graphErr == nil {
 			generation = g.Generation
 			replaysSource = g.ConvertsSource(sourceGeneration)
@@ -524,19 +567,17 @@ func (c *Cluster) batchStatus(w http.ResponseWriter, r *http.Request) {
 			err = graphErr
 		}
 	}
-	if err != nil {
-		c.writeError(w, err)
-		return
-	}
-	key := c.App.ingestKey(r.Header.Get("X-Tenant-ID"), segments[0], segments[1], segments[2], generation)
-	c.App.mu.RLock()
-	record, err := c.App.accepted(r.Context(), key)
-	if errors.Is(err, storage.ErrNotFound) {
-		switch {
-		case replaysSource:
-			record, err = c.App.partitionSourceIngestStatus(r.Context(), r.Header.Get("X-Tenant-ID"), sourceGeneration, segments[0], segments[1], segments[2])
-		case c.App.ShardID == "" && c.config.Protocol >= ingestQueueCheckpointProtocol:
-			record, err = c.App.ordinaryIngestReceipt(r.Context(), r.Header.Get("X-Tenant-ID"), generation, segments[0], segments[1], segments[2])
+	var record acceptedRequest
+	if err == nil {
+		key := c.App.ingestKey(tenant, segments[0], segments[1], segments[2], generation)
+		record, err = c.App.accepted(r.Context(), key)
+		if errors.Is(err, storage.ErrNotFound) {
+			switch {
+			case replaysSource:
+				record, err = c.App.partitionSourceIngestStatus(r.Context(), tenant, sourceGeneration, segments[0], segments[1], segments[2])
+			case c.App.ShardID == "" && c.config.Protocol >= ingestQueueCheckpointProtocol:
+				record, err = c.App.ordinaryIngestReceipt(r.Context(), tenant, generation, segments[0], segments[1], segments[2])
+			}
 		}
 	}
 	c.App.mu.RUnlock()
@@ -651,8 +692,15 @@ func (c *Cluster) waitCommitted(ctx context.Context, w http.ResponseWriter, data
 		record, err := load()
 		if managed && (errors.Is(err, storage.ErrNotFound) || err == nil &&
 			(acceptance.Index != record.Index || acceptedEpoch != "" && acceptedEpoch != strconv.FormatUint(record.AcceptedEpoch, 10))) {
-			http.Error(w, "ingest receipt expired", http.StatusNotFound)
-			return nil
+			if barrierErr := c.Node.ReadBarrier(ctx); barrierErr != nil {
+				return barrierErr
+			}
+			record, err = load()
+			if errors.Is(err, storage.ErrNotFound) || (err == nil &&
+				(acceptance.Index != record.Index || acceptedEpoch != "" && acceptedEpoch != strconv.FormatUint(record.AcceptedEpoch, 10))) {
+				http.Error(w, "ingest receipt expired", http.StatusNotFound)
+				return nil
+			}
 		}
 		if err != nil {
 			if errors.Is(err, storage.ErrNotFound) {
@@ -755,7 +803,7 @@ func (c *Cluster) flushQueues(ctx context.Context, tenant string, all, oneBatch 
 				next := requests[count].record
 				// Legacy acceptances can share an alias. Publish its first
 				// result before resolving another acceptance against it.
-				if next.generation != requests[0].record.generation || size+next.requestBytes > c.FlushMaxBytes ||
+				if next.generation != requests[0].record.generation || (c.FlushMaxBytes > 0 && size+next.requestBytes > c.FlushMaxBytes) ||
 					next.alias != "" && aliases[next.alias] {
 					break
 				}

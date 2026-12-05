@@ -100,6 +100,7 @@ func (s Store) applyGraphGC(ctx context.Context, g Graph, a Action) (any, error)
 				if err != nil {
 					return nil, err
 				}
+				var expired []string
 				for _, object := range pins {
 					var pin Pin
 					if err := s.load(ctx, object.Key, &pin); err != nil {
@@ -109,12 +110,13 @@ func (s Store) applyGraphGC(ctx context.Context, g Graph, a Action) (any, error)
 						return nil, fmt.Errorf("read pin generation mismatch")
 					}
 					if !a.At.Before(pin.KeepUntil) || !pin.KeepUntil.After(g.HistoryCutoff) {
-						if err := s.Objects.Delete(ctx, object.Key); err != nil {
-							return nil, err
-						}
+						expired = append(expired, object.Key)
 					} else {
 						gc.keep(pin.Version)
 					}
+				}
+				if err := s.deleteObjects(ctx, expired); err != nil {
+					return nil, err
 				}
 				gc.Cursor, gc.Collected = next, next == ""
 			}
@@ -139,16 +141,18 @@ func (s Store) applyGraphGC(ctx context.Context, g Graph, a Action) (any, error)
 			if err != nil {
 				return nil, err
 			}
+			var deletes []string
 			for _, object := range objects {
 				version, err := strconv.ParseInt(strings.TrimSuffix(path.Base(object.Key), ".json"), 10, 64)
 				if err != nil {
 					return nil, fmt.Errorf("invalid graph read view key")
 				}
 				if version <= gc.BaseVersion && !gc.Keeps(version) {
-					if err := s.Objects.Delete(ctx, object.Key); err != nil {
-						return nil, err
-					}
+					deletes = append(deletes, object.Key)
 				}
+			}
+			if err := s.deleteObjects(ctx, deletes); err != nil {
+				return nil, err
 			}
 			gc.Cursor = next
 			if next == "" {

@@ -230,11 +230,26 @@ type Store struct {
 func Bucket(key string) uint8 { return sha256.Sum256([]byte(key))[0] }
 
 func Key(family string, parts ...string) string {
+	size := len(family) + 1
+	for _, part := range parts {
+		size += len(part) + 2
+	}
 	var b strings.Builder
+	b.Grow(size)
 	b.WriteString(family)
 	b.WriteByte(0)
 	for _, part := range parts {
-		b.WriteString(strings.ReplaceAll(part, "\x00", "\x00\xff"))
+		if strings.IndexByte(part, 0) < 0 {
+			b.WriteString(part)
+		} else {
+			for i := 0; i < len(part); i++ {
+				if part[i] == 0 {
+					b.WriteString("\x00\xff")
+				} else {
+					b.WriteByte(part[i])
+				}
+			}
+		}
 		b.WriteString("\x00\x00")
 	}
 	return b.String()

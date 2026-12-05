@@ -98,6 +98,18 @@ func (c *entityPageCache) get(key string) (cachedEntityPage, bool) {
 	return entry, true
 }
 
+func (c *entityPageCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.data)
+	clear(c.nodes)
+	c.order.Init()
+	c.bytes = 0
+}
+
 func (c *entityPageCache) put(key string, entry cachedEntityPage) {
 	if c == nil || c.max <= 0 || c.maxBytes <= 0 {
 		return

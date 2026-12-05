@@ -56,16 +56,36 @@ func (c *Cluster) observedCatalog(ctx context.Context) (sharding.Catalog, []stri
 	return state, ids, nil
 }
 
+func roundRobinStart(ids []string, cursor string) int {
+	if len(ids) == 0 || cursor == "" {
+		return 0
+	}
+	idx := sort.SearchStrings(ids, cursor)
+	if idx < len(ids) && ids[idx] == cursor {
+		idx++
+	}
+	if idx >= len(ids) {
+		return 0
+	}
+	return idx
+}
+
 func (c *Cluster) advanceShardAssignments(ctx context.Context) error {
 	state, ids, err := c.observedCatalog(ctx)
 	if err != nil {
 		return err
 	}
-	for _, id := range ids {
+	start := roundRobinStart(ids, c.assignmentCursor)
+	for offset := range len(ids) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		id := ids[(start+offset)%len(ids)]
 		placement := state.Tenants[id]
 		if placement.State != "assigning" {
 			continue
 		}
+		c.assignmentCursor = id
 		finish := c.metrics.Start("tenant_assignment")
 		err := c.shards.JSON(ctx, state.Shards[placement.Shard], http.MethodPost, "/cluster/action", sharding.Action{Operation: "own", Tenant: id, Epoch: placement.Epoch}, nil)
 		finish(err)
@@ -83,11 +103,17 @@ func (c *Cluster) advanceShardMigration(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for _, id := range ids {
+	startPart := roundRobinStart(ids, c.partitioningCursor)
+	for offset := range len(ids) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		id := ids[(startPart+offset)%len(ids)]
 		p := state.Tenants[id]
 		if p.State != "partitioning" {
 			continue
 		}
+		c.partitioningCursor = id
 		groups := map[string]partition.Group{}
 		for _, id := range p.GraphGroups {
 			g := state.Shards[id]
@@ -142,11 +168,17 @@ func (c *Cluster) advanceShardMigration(ctx context.Context) error {
 			return c.partitionCatalogAction(ctx, action)
 		}
 	}
-	for _, id := range ids {
+	startMove := roundRobinStart(ids, c.moveCursor)
+	for offset := range len(ids) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		id := ids[(startMove+offset)%len(ids)]
 		placement := state.Tenants[id]
 		if placement.Move == nil {
 			continue
 		}
+		c.moveCursor = id
 		err := c.advanceTenantMove(ctx, state, placement)
 		if err != nil {
 			if placement.Move.Error != err.Error() {
@@ -207,13 +239,19 @@ func (c *Cluster) syncPartitionGroupTopology(ctx context.Context) error {
 							Target:         &partition.Group{ID: groupID},
 						}, nil)
 						if fenceErr == nil {
-							_, _ = c.shardAction(ctx, sharding.Action{
+							if _, pruneErr := c.shardAction(ctx, sharding.Action{
 								Operation:      "prune_graph_group",
 								Tenant:         tenant,
 								Epoch:          placement.Epoch,
 								Target:         groupID,
 								CatalogVersion: state.Version,
-							})
+							}); pruneErr == nil {
+								if latest := c.App.catalogState.Load(); latest != nil && latest.Version > state.Version {
+									state.Version = latest.Version
+								} else {
+									state.Version++
+								}
+							}
 						}
 					}
 				}

@@ -16,6 +16,7 @@ import (
 
 type indexDiskCache struct {
 	mu         sync.Mutex
+	ioLocks    [64]sync.Mutex
 	dir        string
 	maxEntries int
 	maxBytes   int64
@@ -23,6 +24,14 @@ type indexDiskCache struct {
 	bytes      int64
 	entries    map[string]*indexDiskEntry
 	lru        *list.List
+}
+
+func (c *indexDiskCache) idLock(id string) *sync.Mutex {
+	var h byte
+	for i := 0; i < len(id); i++ {
+		h = h*31 + id[i]
+	}
+	return &c.ioLocks[h%byte(len(c.ioLocks))]
 }
 
 type indexDiskEntry struct {
@@ -61,15 +70,40 @@ func (c *indexDiskCache) loadExisting() {
 		modified time.Time
 	}
 	now := time.Now()
-	candidates := make([]candidate, 0, len(items)/2)
+	parquetPresent := make(map[string]struct{}, len(items)/2)
 	for _, item := range items {
-		if item.IsDir() || !strings.HasSuffix(item.Name(), ".parquet") {
+		if item.IsDir() {
+			continue
+		}
+		name := item.Name()
+		if strings.Contains(name, ".tmp-") {
+			_ = os.Remove(filepath.Join(c.dir, name))
+			continue
+		}
+		if strings.HasSuffix(name, ".parquet") {
+			parquetPresent[name] = struct{}{}
+		}
+	}
+	candidates := make([]candidate, 0, len(parquetPresent))
+	for _, item := range items {
+		if item.IsDir() {
+			continue
+		}
+		name := item.Name()
+		if strings.HasSuffix(name, ".parquet.meta") {
+			base := strings.TrimSuffix(name, ".meta")
+			if _, ok := parquetPresent[base]; !ok {
+				_ = os.Remove(filepath.Join(c.dir, name))
+			}
+			continue
+		}
+		if !strings.HasSuffix(name, ".parquet") {
 			continue
 		}
 		dataInfo, dataErr := item.Info()
-		metaInfo, metaErr := os.Stat(filepath.Join(c.dir, item.Name()+".meta"))
+		metaInfo, metaErr := os.Stat(filepath.Join(c.dir, name+".meta"))
 		if dataErr != nil || metaErr != nil {
-			c.removeFiles(item.Name())
+			c.removeFiles(name)
 			continue
 		}
 		modified := dataInfo.ModTime()
@@ -77,10 +111,10 @@ func (c *indexDiskCache) loadExisting() {
 			modified = metaInfo.ModTime()
 		}
 		if c.ttl > 0 && now.Sub(modified) > c.ttl {
-			c.removeFiles(item.Name())
+			c.removeFiles(name)
 			continue
 		}
-		candidates = append(candidates, candidate{id: item.Name(), size: dataInfo.Size() + metaInfo.Size(), modified: modified})
+		candidates = append(candidates, candidate{id: name, size: dataInfo.Size() + metaInfo.Size(), modified: modified})
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].modified.Before(candidates[j].modified) })
 	c.mu.Lock()
@@ -92,56 +126,92 @@ func (c *indexDiskCache) loadExisting() {
 	}
 	evicted := c.evictLocked()
 	c.mu.Unlock()
-	c.removeFileList(evicted)
+	c.removeEvictedFiles(evicted)
 }
 
 func (c *indexDiskCache) get(cacheKey string, objectKey string) (cachedIndexObject, bool, error) {
 	id := indexDiskCacheID(cacheKey)
+	lock := c.idLock(id)
+	lock.Lock()
 	c.mu.Lock()
 	if tracked := c.entries[id]; tracked != nil && c.ttl > 0 && time.Since(tracked.modified) >= c.ttl {
 		c.removeLocked(id)
 		c.mu.Unlock()
 		c.removeFiles(id)
+		lock.Unlock()
 		return cachedIndexObject{}, false, nil
 	}
 	c.mu.Unlock()
 	entry, ok, err := readIndexObjectCacheFile(c.dir, id, objectKey)
 	if err != nil || !ok {
-		c.dropID(id)
+		c.mu.Lock()
+		c.removeLocked(id)
+		c.mu.Unlock()
+		c.removeFiles(id)
+		lock.Unlock()
 		return cachedIndexObject{}, ok, err
 	}
-	dataInfo, dataErr := os.Stat(filepath.Join(c.dir, id))
-	metaInfo, metaErr := os.Stat(filepath.Join(c.dir, id+".meta"))
 	c.mu.Lock()
 	var evicted []string
 	if tracked := c.entries[id]; tracked != nil {
 		c.lru.MoveToFront(tracked.elem)
-	} else if dataErr == nil && metaErr == nil {
-		tracked := &indexDiskEntry{id: id, size: dataInfo.Size() + metaInfo.Size(), modified: time.Now()}
-		tracked.elem = c.lru.PushFront(id)
-		c.entries[id] = tracked
-		c.bytes += tracked.size
-		evicted = c.evictLocked()
+		c.mu.Unlock()
+		lock.Unlock()
+		return entry, true, nil
 	}
 	c.mu.Unlock()
-	c.removeFileList(evicted)
+	dataInfo, dataErr := os.Stat(filepath.Join(c.dir, id))
+	metaInfo, metaErr := os.Stat(filepath.Join(c.dir, id+".meta"))
+	c.mu.Lock()
+	if tracked := c.entries[id]; tracked != nil {
+		c.lru.MoveToFront(tracked.elem)
+	} else if dataErr == nil && metaErr == nil {
+		size := dataInfo.Size() + metaInfo.Size()
+		if c.maxBytes <= 0 || size <= c.maxBytes {
+			tracked := &indexDiskEntry{id: id, size: size, modified: time.Now()}
+			tracked.elem = c.lru.PushFront(id)
+			c.entries[id] = tracked
+			c.bytes += tracked.size
+			evicted = c.evictLocked()
+		}
+	}
+	c.mu.Unlock()
+	lock.Unlock()
+	c.removeEvictedFiles(evicted)
 	return entry, true, nil
 }
 
 func (c *indexDiskCache) put(cacheKey string, entry cachedIndexObject) error {
 	id := indexDiskCacheID(cacheKey)
+	if c.maxBytes > 0 && int64(len(entry.data)) > c.maxBytes {
+		c.dropID(id)
+		return nil
+	}
+	lock := c.idLock(id)
+	lock.Lock()
 	if err := writeIndexObjectCacheFile(c.dir, id, entry); err != nil {
+		lock.Unlock()
 		return err
 	}
 	dataInfo, err := os.Stat(filepath.Join(c.dir, id))
 	if err != nil {
+		lock.Unlock()
 		return err
 	}
 	metaInfo, err := os.Stat(filepath.Join(c.dir, id+".meta"))
 	if err != nil {
+		lock.Unlock()
 		return err
 	}
 	size := dataInfo.Size() + metaInfo.Size()
+	if c.maxBytes > 0 && size > c.maxBytes {
+		c.mu.Lock()
+		c.removeLocked(id)
+		c.mu.Unlock()
+		c.removeFiles(id)
+		lock.Unlock()
+		return nil
+	}
 	c.mu.Lock()
 	if previous := c.entries[id]; previous != nil {
 		c.bytes -= previous.size
@@ -157,12 +227,15 @@ func (c *indexDiskCache) put(cacheKey string, entry cachedIndexObject) error {
 	}
 	evicted := c.evictLocked()
 	c.mu.Unlock()
-	c.removeFileList(evicted)
+	lock.Unlock()
+	c.removeEvictedFiles(evicted)
 	return nil
 }
 
 func (c *indexDiskCache) has(cacheKey string) bool {
 	id := indexDiskCacheID(cacheKey)
+	lock := c.idLock(id)
+	lock.Lock()
 	c.mu.Lock()
 	entry := c.entries[id]
 	if entry != nil {
@@ -170,11 +243,13 @@ func (c *indexDiskCache) has(cacheKey string) bool {
 			c.removeLocked(id)
 			c.mu.Unlock()
 			c.removeFiles(id)
+			lock.Unlock()
 			return false
 		}
 		c.lru.MoveToFront(entry.elem)
 	}
 	c.mu.Unlock()
+	lock.Unlock()
 	return entry != nil
 }
 
@@ -183,10 +258,43 @@ func (c *indexDiskCache) drop(cacheKey string) {
 }
 
 func (c *indexDiskCache) dropID(id string) {
+	lock := c.idLock(id)
+	lock.Lock()
 	c.mu.Lock()
 	c.removeLocked(id)
 	c.mu.Unlock()
 	c.removeFiles(id)
+	lock.Unlock()
+}
+
+func (c *indexDiskCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	ids := make([]string, 0, len(c.entries))
+	for id := range c.entries {
+		ids = append(ids, id)
+	}
+	clear(c.entries)
+	c.lru.Init()
+	c.bytes = 0
+	c.mu.Unlock()
+	c.removeEvictedFiles(ids)
+}
+
+func (c *indexDiskCache) removeEvictedFiles(ids []string) {
+	for _, id := range ids {
+		lock := c.idLock(id)
+		lock.Lock()
+		c.mu.Lock()
+		stillAbsent := c.entries[id] == nil
+		c.mu.Unlock()
+		if stillAbsent {
+			c.removeFiles(id)
+		}
+		lock.Unlock()
+	}
 }
 
 func (c *indexDiskCache) evictLocked() []string {
@@ -209,12 +317,6 @@ func (c *indexDiskCache) removeLocked(id string) {
 		c.bytes -= entry.size
 		c.lru.Remove(entry.elem)
 		delete(c.entries, id)
-	}
-}
-
-func (c *indexDiskCache) removeFileList(ids []string) {
-	for _, id := range ids {
-		c.removeFiles(id)
 	}
 }
 

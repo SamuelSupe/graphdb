@@ -2,7 +2,6 @@ package partition
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,6 +40,28 @@ func (input IngestInput) Encode() ([]byte, error) {
 	return data, err
 }
 
+// ValidateBudget validates ingest item, cursor, and size budgets while avoiding
+// an extra full JSON marshal when requestJSONBytes is well below MaxChangeBytes.
+func (input IngestInput) ValidateBudget(requestJSONBytes int) error {
+	if len(input.Request.Items) > MaxChanges {
+		return invalid("ingest item count exceeds the graph transaction budget")
+	}
+	if input.Request.Cursor != "" {
+		cursor, err := json.Marshal(input.Request.Cursor)
+		if err != nil {
+			return err
+		}
+		if len(cursor) > MaxValueBytes {
+			return invalid("ingest cursor exceeds the receipt byte budget")
+		}
+	}
+	if requestJSONBytes > 0 && requestJSONBytes+128 <= MaxChangeBytes {
+		return nil
+	}
+	_, err := input.Encode()
+	return err
+}
+
 // SubmitIngest uses the acceptance identity as the transaction fence. The
 // ingest result is published with the graph decision, before queue completion.
 func (e Engine) SubmitIngest(ctx context.Context, identity string, input IngestInput) (storage.IngestResult, error) {
@@ -62,11 +83,17 @@ func (e Engine) SubmitAcceptedIngest(ctx context.Context, identity string, input
 	if completed.IngestResult != nil {
 		return *completed.IngestResult, nil
 	}
+	if ctx.Err() != nil || errors.Is(submitErr, ErrGraphBusy) {
+		return storage.IngestResult{}, submitErr
+	}
 	txn, err := e.Remote.Transaction(ctx, e.Home, e.Tenant, e.Generation, identity)
 	if err != nil {
+		if submitErr != nil && errors.Is(err, storage.ErrNotFound) {
+			return storage.IngestResult{}, submitErr
+		}
 		return storage.IngestResult{}, errors.Join(submitErr, err)
 	}
-	if txn.Digest != fmt.Sprintf("%x", sha256.Sum256(data)) {
+	if txn.Digest != sha256Hex(data) {
 		return storage.IngestResult{}, conflict("idempotency key was used with different content")
 	}
 	if (txn.State == "committed" || txn.State == "aborted") && txn.IngestResult != nil && len(txn.Inputs) == 0 && len(txn.Participants) == 0 {
@@ -123,7 +150,7 @@ func (e Engine) PlanIngestBegin(ctx context.Context, g Graph, identity, acceptan
 	return &IngestPreparation{
 		Begin: IngestBegin{
 			Txn: id, Identity: identity, BaseVersion: g.Version, LayoutRevision: g.LayoutRevision,
-			Input:        Input{Stage: id, Acceptance: acceptance, Digest: fmt.Sprintf("%x", sha256.Sum256(data)), Bytes: len(data)},
+			Input:        Input{Stage: id, Acceptance: acceptance, Digest: sha256Hex(data), Bytes: len(data)},
 			Participants: planParticipants(plan),
 		},
 		generation: g.Generation, roots: g.Roots, plan: plan,

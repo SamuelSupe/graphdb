@@ -145,14 +145,6 @@ func (s *TenantStore) localFileChangedContext(ctx context.Context, key string) {
 		s.deleteCachedSourcePolicy(tenant)
 	case "indexes/catalog.parquet":
 		s.deleteCachedIndexCatalog(tenant)
-		prefix := tenant + "\x00"
-		s.lockMu.Lock()
-		for key := range s.compiledScanCatalogCache {
-			if strings.HasPrefix(key, prefix) {
-				delete(s.compiledScanCatalogCache, key)
-			}
-		}
-		s.lockMu.Unlock()
 	case "extensions/v1.1/reverse-index/catalog.json":
 		s.deleteCachedReverseIndexCatalog(tenant)
 	case "manifest.parquet":
@@ -174,10 +166,13 @@ func (s *TenantStore) localFileChangedContext(ctx context.Context, key string) {
 // ResetCaches drops all in-memory tenant metadata, write, catalog, object-key,
 // and attached reader caches (for example after full-store snapshot restore).
 func (s *TenantStore) ResetCaches() {
-	s.lockMu.Lock()
+	s.writeCacheMu.Lock()
 	clear(s.writeCache)
 	s.writeCacheOrder = s.writeCacheOrder[:0]
 	s.writeCacheBytes = 0
+	s.writeCacheMu.Unlock()
+
+	s.lockMu.Lock()
 	clear(s.writerLeaseCache)
 	clear(s.registeredTenantCache)
 	clear(s.collectorStatusCache)
@@ -204,6 +199,11 @@ func (s *TenantStore) ResetCaches() {
 	s.lockMu.Unlock()
 
 	s.resetObjectKeyCache()
+	s.indexCache.clear()
+	s.entityPageCache.clear()
+	s.edgeLookupCache.clear()
+	s.fieldLookupCache.clear()
+	s.adjacencyCache.clear()
 
 	s.taskMu.Lock()
 	clear(s.queuedTaskCatalogs)

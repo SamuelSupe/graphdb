@@ -14,6 +14,8 @@ func (g *Graph) validateAllEdges() error {
 func (g *Graph) validateRelationTypeEdges(
 	relationTypes map[string]struct{},
 ) error {
+	outgoing := make(map[cardinalityEndpoint]struct{})
+	incoming := make(map[cardinalityEndpoint]struct{})
 	for relationType := range relationTypes {
 		for edgeID := range g.edgeTypeIndex.At(relationType).Keys() {
 			edge, ok := g.Edges.Get(edgeID)
@@ -23,7 +25,7 @@ func (g *Graph) validateRelationTypeEdges(
 			if err := g.validateEdge(edge); err != nil {
 				return err
 			}
-			if err := g.validateCardinality(edge); err != nil {
+			if err := g.checkEdgeCardinality(edge, outgoing, incoming); err != nil {
 				return err
 			}
 		}
@@ -40,32 +42,41 @@ func (g *Graph) validateAllCardinalities() error {
 	outgoing := make(map[cardinalityEndpoint]struct{})
 	incoming := make(map[cardinalityEndpoint]struct{})
 	for _, edge := range g.Edges.All() {
-		relationType := g.RelationTypes[edge.Type]
-		outKey := cardinalityEndpoint{entityID: edge.From, relationType: edge.Type}
-		inKey := cardinalityEndpoint{entityID: edge.To, relationType: edge.Type}
-		switch relationType.Cardinality {
-		case "", ManyToMany:
-			continue
-		case OneToOne:
-			if _, exists := outgoing[outKey]; exists {
-				return fmt.Errorf("edge %q violates one_to_one cardinality for relation %q", edge.ID, edge.Type)
-			}
-			if _, exists := incoming[inKey]; exists {
-				return fmt.Errorf("edge %q violates one_to_one cardinality for relation %q", edge.ID, edge.Type)
-			}
-			outgoing[outKey] = struct{}{}
-			incoming[inKey] = struct{}{}
-		case OneToMany:
-			if _, exists := incoming[inKey]; exists {
-				return fmt.Errorf("edge %q violates one_to_many cardinality for relation %q", edge.ID, edge.Type)
-			}
-			incoming[inKey] = struct{}{}
-		case ManyToOne:
-			if _, exists := outgoing[outKey]; exists {
-				return fmt.Errorf("edge %q violates many_to_one cardinality for relation %q", edge.ID, edge.Type)
-			}
-			outgoing[outKey] = struct{}{}
+		if err := g.checkEdgeCardinality(edge, outgoing, incoming); err != nil {
+			return err
 		}
+	}
+	return nil
+}
+
+func (g *Graph) checkEdgeCardinality(edge Edge, outgoing, incoming map[cardinalityEndpoint]struct{}) error {
+	relationType := g.RelationTypes[edge.Type]
+	switch relationType.Cardinality {
+	case "", ManyToMany:
+		return nil
+	case OneToOne:
+		outKey := cardinalityEndpoint{entityID: edge.From, relationType: edge.Type}
+		if _, exists := outgoing[outKey]; exists {
+			return fmt.Errorf("edge %q violates one_to_one cardinality for relation %q", edge.ID, edge.Type)
+		}
+		inKey := cardinalityEndpoint{entityID: edge.To, relationType: edge.Type}
+		if _, exists := incoming[inKey]; exists {
+			return fmt.Errorf("edge %q violates one_to_one cardinality for relation %q", edge.ID, edge.Type)
+		}
+		outgoing[outKey] = struct{}{}
+		incoming[inKey] = struct{}{}
+	case OneToMany:
+		inKey := cardinalityEndpoint{entityID: edge.To, relationType: edge.Type}
+		if _, exists := incoming[inKey]; exists {
+			return fmt.Errorf("edge %q violates one_to_many cardinality for relation %q", edge.ID, edge.Type)
+		}
+		incoming[inKey] = struct{}{}
+	case ManyToOne:
+		outKey := cardinalityEndpoint{entityID: edge.From, relationType: edge.Type}
+		if _, exists := outgoing[outKey]; exists {
+			return fmt.Errorf("edge %q violates many_to_one cardinality for relation %q", edge.ID, edge.Type)
+		}
+		outgoing[outKey] = struct{}{}
 	}
 	return nil
 }

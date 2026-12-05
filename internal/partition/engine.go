@@ -3,13 +3,14 @@ package partition
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
@@ -66,10 +67,19 @@ func waitWriter(ctx context.Context) error {
 	}
 }
 
+var txnIDPrefix = func() string {
+	var id [8]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(id[:])
+}()
+var txnIDSeq atomic.Uint64
+
 func transactionID() (string, error) {
-	var id [16]byte
-	_, err := rand.Read(id[:])
-	return hex.EncodeToString(id[:]), err
+	var seq [8]byte
+	binary.BigEndian.PutUint64(seq[:], txnIDSeq.Add(1))
+	return txnIDPrefix + hex.EncodeToString(seq[:]), nil
 }
 
 func (e Engine) control(ctx context.Context, g Graph, a Action, result any) error {
@@ -127,7 +137,7 @@ func (e Engine) submitInput(ctx context.Context, data []byte, identity string, e
 	if len(identity) > 512 {
 		return storage.CommitResult{}, invalid("idempotency key exceeds its byte budget")
 	}
-	digest := fmt.Sprintf("%x", sha256.Sum256(data))
+	digest := sha256Hex(data)
 	var inputs []Input
 	var g Graph
 	var txn Transaction
@@ -199,7 +209,7 @@ func (e Engine) submitInput(ctx context.Context, data []byte, identity string, e
 				for offset := 0; offset < len(data); offset += MaxValueBytes {
 					chunk := data[offset:min(offset+MaxValueBytes, len(data))]
 					var input Input
-					if err := e.control(ctx, g, Action{Operation: "stage_input", Txn: id, Data: chunk, Digest: fmt.Sprintf("%x", sha256.Sum256(chunk))}, &input); err != nil {
+					if err := e.control(ctx, g, Action{Operation: "stage_input", Txn: id, Data: chunk, Digest: sha256Hex(chunk)}, &input); err != nil {
 						return storage.CommitResult{}, err
 					}
 					inputs = append(inputs, input)
@@ -254,7 +264,7 @@ func (e Engine) submitInput(ctx context.Context, data []byte, identity string, e
 			resolved, resumeErr = e.resume(ctx, g, txn, data, planned)
 			planned = nil
 		} else {
-			resolved, resumeErr = e.Resume(ctx)
+			resolved, resumeErr = e.resumeWithData(ctx, data, digest)
 		}
 		if resumeErr == nil && resolved.ID == txn.ID {
 			txn = resolved
@@ -316,6 +326,10 @@ func (e Engine) submitInput(ctx context.Context, data []byte, identity string, e
 // Resume reconstructs all work from replicated input references and prepare
 // receipts. It is safe for a newly elected leader and repeated RPC outcomes.
 func (e Engine) Resume(ctx context.Context) (Transaction, error) {
+	return e.resumeWithData(ctx, nil, "")
+}
+
+func (e Engine) resumeWithData(ctx context.Context, encoded []byte, digest string) (Transaction, error) {
 	g, err := e.Remote.Describe(ctx, e.Home, e.Tenant)
 	if err != nil {
 		return Transaction{}, err
@@ -326,7 +340,10 @@ func (e Engine) Resume(ctx context.Context) (Transaction, error) {
 	if g.Active == nil {
 		return Transaction{}, conflict("graph has no active transaction")
 	}
-	return e.resume(ctx, g, *g.Active, nil, nil)
+	if encoded != nil && g.Active.Digest != digest {
+		encoded = nil
+	}
+	return e.resume(ctx, g, *g.Active, encoded, nil)
 }
 
 func (e Engine) resume(ctx context.Context, g Graph, txn Transaction, encoded []byte, planned *Plan) (Transaction, error) {
@@ -340,7 +357,7 @@ func (e Engine) resume(ctx context.Context, g Graph, txn Transaction, encoded []
 				if err != nil {
 					return txn, err
 				}
-				if len(chunk) != input.Bytes || fmt.Sprintf("%x", sha256.Sum256(chunk)) != input.Digest {
+				if len(chunk) != input.Bytes || sha256Hex(chunk) != input.Digest {
 					return txn, fmt.Errorf("graph transaction input checksum mismatch")
 				}
 				encoded = append(encoded, chunk...)
@@ -349,25 +366,38 @@ func (e Engine) resume(ctx context.Context, g Graph, txn Transaction, encoded []
 				}
 			}
 		}
-		if fmt.Sprintf("%x", sha256.Sum256(encoded)) != txn.Digest {
+		if sha256Hex(encoded) != txn.Digest {
 			return txn, fmt.Errorf("graph transaction input digest mismatch")
 		}
 		var input transactionInput
-		if err := json.Unmarshal(encoded, &input); err != nil {
-			return txn, err
+		inputDecoded := false
+		decodeInput := func() error {
+			if inputDecoded {
+				return nil
+			}
+			if err := json.Unmarshal(encoded, &input); err != nil {
+				return err
+			}
+			inputDecoded = true
+			return nil
 		}
 		var plan Plan
 		var err error
 		if planned != nil {
 			plan = *planned
-		} else if input.Ingest != nil && input.Commit == nil && input.Import == nil && txn.Purpose == "ingest" {
-			plan, err = buildIngestPlan(ctx, View{Graph: g, Remote: e.Remote}, *input.Ingest)
-		} else if input.Commit != nil && input.Import == nil && input.Ingest == nil {
-			plan, err = BuildPlan(ctx, View{Graph: g, Remote: e.Remote}, *input.Commit, txn.At)
-		} else if input.Import != nil && input.Commit == nil && input.Ingest == nil && txn.Purpose == "build" {
-			plan, err = BuildImportPlan(ctx, View{Graph: g, Remote: e.Remote}, *input.Import)
 		} else {
-			err = invalid("invalid durable graph transaction input")
+			if err := decodeInput(); err != nil {
+				return txn, err
+			}
+			if input.Ingest != nil && input.Commit == nil && input.Import == nil && txn.Purpose == "ingest" {
+				plan, err = buildIngestPlan(ctx, View{Graph: g, Remote: e.Remote}, *input.Ingest)
+			} else if input.Commit != nil && input.Import == nil && input.Ingest == nil {
+				plan, err = BuildPlan(ctx, View{Graph: g, Remote: e.Remote}, *input.Commit, txn.At)
+			} else if input.Import != nil && input.Commit == nil && input.Ingest == nil && txn.Purpose == "build" {
+				plan, err = BuildImportPlan(ctx, View{Graph: g, Remote: e.Remote}, *input.Import)
+			} else {
+				err = invalid("invalid durable graph transaction input")
+			}
 		}
 
 		if err != nil {
@@ -402,7 +432,7 @@ func (e Engine) resume(ctx context.Context, g Graph, txn Transaction, encoded []
 			}
 			changes := plan.Changes.Rows(id)
 			payload, _ := json.Marshal(changes)
-			actions = append(actions, Action{Operation: "prepare", Tenant: e.Tenant, Generation: g.Generation, Partition: id, Epoch: g.Partitions[id].Epoch, Txn: txn.ID, Sequence: txn.Sequence, Base: g.Roots[id], Changes: changes, Digest: fmt.Sprintf("%x", sha256.Sum256(payload))})
+			actions = append(actions, Action{Operation: "prepare", Tenant: e.Tenant, Generation: g.Generation, Partition: id, Epoch: g.Partitions[id].Epoch, Txn: txn.ID, Sequence: txn.Sequence, Base: g.Roots[id], Changes: changes, Digest: sha256Hex(payload)})
 		}
 		var preparedBatch map[uint8]Prepared
 		if e.BatchFragments {
@@ -422,8 +452,11 @@ func (e Engine) resume(ctx context.Context, g Graph, txn Transaction, encoded []
 		if err != nil {
 			if errors.Is(err, storage.ErrInvalidArgument) || mutationBudgetExceeded(err) {
 				code := ""
-				if mutationBudgetExceeded(err) || strings.Contains(err.Error(), "budget") {
+				if mutationBudgetExceeded(err) || strings.Contains(err.Error(), "budget") || strings.Contains(err.Error(), "fragment change count exceeded") {
 					code = storage.IngestErrorMutationBudget
+				}
+				if txn.Purpose == "ingest" {
+					_ = decodeInput()
 				}
 				if abortErr := e.updateTransaction(ctx, g, Action{Operation: "abort", Txn: txn.ID, Sequence: txn.Sequence, Error: err.Error(), ErrorCode: code, IngestResult: failedIngestResult(input.Ingest, err)}, &txn); abortErr != nil {
 					return txn, abortErr
@@ -470,11 +503,39 @@ func (e Engine) resume(ctx context.Context, g Graph, txn Transaction, encoded []
 				plan.IngestResult.Version = version
 			}
 		}
-		if err := e.updateTransaction(ctx, g, Action{Operation: "commit", Txn: txn.ID, Sequence: txn.Sequence, PreparedBatch: preparedBatch, Result: &result, IngestResult: plan.IngestResult, CITypes: plan.CITypes, RelationTypes: plan.RelationTypes}, &txn); err != nil {
-			return txn, err
+		commitAction := Action{Operation: "commit", Txn: txn.ID, Sequence: txn.Sequence, PreparedBatch: preparedBatch, Result: &result, IngestResult: plan.IngestResult, CITypes: plan.CITypes, RelationTypes: plan.RelationTypes}
+		if err := e.updateTransaction(ctx, g, commitAction, &txn); err != nil {
+			if len(preparedBatch) > 0 && errors.Is(err, storage.ErrConflict) && strings.Contains(err.Error(), "batched prepare receipts require protocol") {
+				// Home group runs protocol 5-7: register the already-prepared
+				// receipts via legacy "prepared" actions and commit without PreparedBatch.
+				if regErr := e.registerPreparedLegacy(ctx, g, txn, participants, preparedBatch); regErr != nil {
+					return txn, regErr
+				}
+				commitAction.PreparedBatch = nil
+				if retryErr := e.updateTransaction(ctx, g, commitAction, &txn); retryErr != nil {
+					return txn, retryErr
+				}
+			} else {
+				return txn, err
+			}
 		}
 	}
 	return e.finish(ctx, g, txn)
+}
+
+func (e Engine) registerPreparedLegacy(ctx context.Context, g Graph, txn Transaction, participants []uint8, preparedBatch map[uint8]Prepared) error {
+	workers, workCtx := errgroup.WithContext(ctx)
+	workers.SetLimit(4)
+	for _, id := range participants {
+		prepared, ok := preparedBatch[id]
+		if !ok {
+			continue
+		}
+		workers.Go(func() error {
+			return e.control(workCtx, g, Action{Operation: "prepared", Txn: txn.ID, Sequence: txn.Sequence, Partition: id, Prepared: &prepared}, nil)
+		})
+	}
+	return workers.Wait()
 }
 
 func planParticipants(plan Plan) []uint8 {

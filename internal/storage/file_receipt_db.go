@@ -282,17 +282,34 @@ func openBoltReceipt(filename string, readOnly, preloadFreelist bool) (h *receip
 }
 
 func (s *FileStore) releaseReceiptDB(h *receiptDBHandle) {
+	var toClose *receiptDBHandle
+	var closing chan struct{}
 	s.receiptMu.Lock()
 	h.users--
 	if h.users == 0 {
 		if h.err != nil && h.db != nil {
-			_ = h.close()
+			copied := *h
+			toClose = &copied
 			h.db, h.file, h.writer = nil, nil, nil
+			if h.closing == nil {
+				h.closing = make(chan struct{})
+			}
+			closing = h.closing
+		} else {
+			close(h.idle)
+			h.lastUsed = time.Now()
 		}
-		close(h.idle)
-		h.lastUsed = time.Now()
 	}
 	s.receiptMu.Unlock()
+	if toClose != nil {
+		_ = toClose.close()
+		s.receiptMu.Lock()
+		h.closing = nil
+		h.lastUsed = time.Now()
+		close(h.idle)
+		close(closing)
+		s.receiptMu.Unlock()
+	}
 	s.trimReceiptDBs()
 }
 
@@ -389,6 +406,9 @@ func (h *receiptDBHandle) close() error {
 }
 
 func closePoisonedReceiptFile(file *os.File) error {
+	if file == nil {
+		return nil
+	}
 	// A retained mapping can keep the kernel file reference alive after
 	// Close. Release flock explicitly so offline verification can reopen it.
 	return errors.Join(syscall.Flock(int(file.Fd()), syscall.LOCK_UN), file.Close())

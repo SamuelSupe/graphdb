@@ -201,7 +201,20 @@ func (r *runner) waitReaderEntity(ctx context.Context, id string) error {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("reader did not observe %s", id)
 		}
-		time.Sleep(200 * time.Millisecond)
+		if err := sleepContext(ctx, 200*time.Millisecond); err != nil {
+			return err
+		}
+	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 
@@ -245,7 +258,8 @@ func (r *runner) checkEntityGovernance(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if stringValue(mapValue(arrayValue(resp.json["canonical_entities"])[0])["canonical_id"]) != canonicalID {
+	canonicals := arrayValue(resp.json["canonical_entities"])
+	if len(canonicals) == 0 || stringValue(mapValue(canonicals[0])["canonical_id"]) != canonicalID {
 		return fmt.Errorf("entity canonical response = %s", string(resp.body))
 	}
 	deleteResp, err := r.writer.do(ctx, http.MethodPost, "/v1/commits", httpapi.CommitRequest{Mutations: graph.Mutations{DeleteEntityRequests: []graph.EntityDeleteRequest{{
@@ -498,7 +512,9 @@ func (r *runner) waitIndexTask(ctx context.Context, taskID string) error {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("index task %s did not finish: %s", taskID, string(resp.body))
 		}
-		time.Sleep(200 * time.Millisecond)
+		if err := sleepContext(ctx, 200*time.Millisecond); err != nil {
+			return err
+		}
 	}
 }
 

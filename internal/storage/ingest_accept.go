@@ -96,7 +96,7 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 				ErrIngestIdentityConflict, request.Source, request.CollectorID, request.BatchID,
 			)
 		}
-		flight := &ingestAcceptFlight{digest: digest, done: make(chan struct{}), retainLSN: s.highestLSN + 1}
+		flight := &ingestAcceptFlight{tenantID: tenantID, digest: digest, done: make(chan struct{}), retainLSN: s.highestLSN + 1}
 		s.accepting[identity] = flight
 		s.acceptingStatus[statusKey] = flight
 		s.acceptors.Add(1)

@@ -35,9 +35,6 @@ func ListEntitiesFromGraph(ctx context.Context, tenantID string, g *graph.Graph,
 	if err != nil {
 		return EntityScanResult{}, err
 	}
-	for i := range entities {
-		entities[i] = graph.CopyEntity(entities[i])
-	}
 	return EntityScanResult{TenantID: tenantID, Version: manifest.Version, Entities: entities, NextCursor: next}, nil
 }
 
@@ -53,9 +50,6 @@ func ListEdgesFromGraph(ctx context.Context, tenantID string, g *graph.Graph, ma
 	edges, next, err := pageEdgeMap(ctx, g.Edges, manifest.Version, options, cursor)
 	if err != nil {
 		return EdgeScanResult{}, err
-	}
-	for i := range edges {
-		edges[i] = graph.CopyEdge(edges[i])
 	}
 	return EdgeScanResult{TenantID: tenantID, Version: manifest.Version, Edges: edges, NextCursor: next}, nil
 }

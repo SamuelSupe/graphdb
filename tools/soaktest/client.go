@@ -30,6 +30,9 @@ type apiResponse struct {
 
 func newClient(baseURL string, tenant string, cfg config) *apiClient {
 	timeout := cfg.httpTimeout
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = max(128, cfg.writers+cfg.readers+16)
+	transport.MaxIdleConnsPerHost = max(64, cfg.writers+cfg.readers+8)
 	return &apiClient{
 		baseURL:             strings.TrimRight(baseURL, "/"),
 		tenant:              tenant,
@@ -37,7 +40,7 @@ func newClient(baseURL string, tenant string, cfg config) *apiClient {
 		readerMaxStaleness:  cfg.readerMaxStaleness,
 		allowBackpressure:   cfg.allowBackpressure,
 		failOnUnreadyReader: cfg.failOnUnreadyReader,
-		http:                &http.Client{},
+		http:                &http.Client{Transport: transport},
 	}
 }
 
@@ -66,23 +69,24 @@ func (c *apiClient) doDiscardWithTimeout(ctx context.Context, metrics *registry,
 	return err
 }
 
-func (c *apiClient) request(ctx context.Context, method string, path string, body any, timeout time.Duration) (apiResponse, error) {
+func (c *apiClient) doRequest(ctx context.Context, method string, path string, body any, timeout time.Duration) (*http.Response, context.CancelFunc, error) {
 	if timeout <= 0 {
 		timeout = c.timeout
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
 		if err != nil {
-			return apiResponse{}, err
+			cancel()
+			return nil, nil, err
 		}
 		reader = bytes.NewReader(data)
 	}
 	req, err := http.NewRequestWithContext(reqCtx, method, c.baseURL+path, reader)
 	if err != nil {
-		return apiResponse{}, err
+		cancel()
+		return nil, nil, err
 	}
 	req.Header.Set("X-Tenant-ID", c.tenant)
 	if body != nil {
@@ -93,8 +97,18 @@ func (c *apiClient) request(ctx context.Context, method string, path string, bod
 	}
 	httpResp, err := c.http.Do(req)
 	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	return httpResp, cancel, nil
+}
+
+func (c *apiClient) request(ctx context.Context, method string, path string, body any, timeout time.Duration) (apiResponse, error) {
+	httpResp, cancel, err := c.doRequest(ctx, method, path, body, timeout)
+	if err != nil {
 		return apiResponse{}, err
 	}
+	defer cancel()
 	defer httpResp.Body.Close()
 	data, err := io.ReadAll(httpResp.Body)
 	if err != nil {
@@ -106,34 +120,11 @@ func (c *apiClient) request(ctx context.Context, method string, path string, bod
 }
 
 func (c *apiClient) requestDiscard(ctx context.Context, method string, path string, body any, timeout time.Duration, want ...int) (int, error) {
-	if timeout <= 0 {
-		timeout = c.timeout
+	httpResp, cancel, err := c.doRequest(ctx, method, path, body, timeout)
+	if err != nil {
+		return 0, err
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	var reader io.Reader
-	if body != nil {
-		data, err := json.Marshal(body)
-		if err != nil {
-			return 0, err
-		}
-		reader = bytes.NewReader(data)
-	}
-	req, err := http.NewRequestWithContext(reqCtx, method, c.baseURL+path, reader)
-	if err != nil {
-		return 0, err
-	}
-	req.Header.Set("X-Tenant-ID", c.tenant)
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if method == http.MethodPost && path == "/v1/ingest/batches" {
-		req.Header.Set("Prefer", "wait=committed")
-	}
-	httpResp, err := c.http.Do(req)
-	if err != nil {
-		return 0, err
-	}
 	defer httpResp.Body.Close()
 	if !statusAllowed(httpResp.StatusCode, want) {
 		data, _ := io.ReadAll(io.LimitReader(httpResp.Body, 4096))

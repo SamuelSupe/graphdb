@@ -112,29 +112,23 @@ func (g *Graph) ApplyCommitBatchStorageCopyWithOptions(commits []Commit, options
 		if len(options) != 0 {
 			option = options[index]
 		}
+		var policyReport ApplyReport
+		fieldsPrepared := false
 		if option.SourcePolicy != nil {
-			var policyReport ApplyReport
 			var err error
 			commit.Mutations, policyReport, err = ApplySourcePolicy(commit.Mutations, *option.SourcePolicy)
 			if err != nil {
 				return nil, reports, fmt.Errorf("%w: commit %d: %v", ErrBatchApplyRequiresIsolation, index, err)
 			}
-			next.Version = commit.Version
-			report, err := next.applyMutations(commit, ApplyOptions{})
-			if err != nil {
-				return nil, reports, fmt.Errorf("%w: commit %d: %v", ErrBatchApplyRequiresIsolation, index, err)
-			}
-			report.Suppressed = append(policyReport.Suppressed, report.Suppressed...)
-			if !report.Changed {
-				return nil, reports, fmt.Errorf("%w: commit %d is a logical no-op", ErrBatchApplyRequiresIsolation, index)
-			}
-			reports = append(reports, report)
-			continue
+			fieldsPrepared = true
 		}
 		next.Version = commit.Version
-		report, err := next.applyMutations(commit, ApplyOptions{})
+		report, err := next.applyMutations(commit, fieldsPrepared)
 		if err != nil {
 			return nil, reports, fmt.Errorf("%w: commit %d: %v", ErrBatchApplyRequiresIsolation, index, err)
+		}
+		if len(policyReport.Suppressed) > 0 {
+			report.Suppressed = append(policyReport.Suppressed, report.Suppressed...)
 		}
 		if !report.Changed {
 			return nil, reports, fmt.Errorf("%w: commit %d is a logical no-op", ErrBatchApplyRequiresIsolation, index)
@@ -155,7 +149,7 @@ func (g *Graph) ApplyCommitInPlaceForStorage(commit Commit) error {
 		return err
 	}
 	g.Version = commit.Version
-	_, err := g.applyMutations(commit, ApplyOptions{})
+	_, err := g.applyMutations(commit, false)
 	return err
 }
 
@@ -164,15 +158,17 @@ func (g *Graph) applyCommitToCopy(clone *Graph, commit Commit, options ApplyOpti
 		return nil, ApplyReport{}, fmt.Errorf("commit version %d must be greater than graph version %d", commit.Version, g.Version)
 	}
 	policyReport := ApplyReport{}
+	fieldsPrepared := false
 	if options.SourcePolicy != nil {
 		var err error
 		commit.Mutations, policyReport, err = ApplySourcePolicy(commit.Mutations, *options.SourcePolicy)
 		if err != nil {
 			return nil, ApplyReport{}, err
 		}
+		fieldsPrepared = true
 	}
 	clone.Version = commit.Version
-	report, err := clone.applyMutations(commit, options)
+	report, err := clone.applyMutations(commit, fieldsPrepared)
 	if err != nil {
 		return nil, ApplyReport{}, err
 	}
@@ -181,7 +177,7 @@ func (g *Graph) applyCommitToCopy(clone *Graph, commit Commit, options ApplyOpti
 	return clone, report, nil
 }
 
-func (g *Graph) applyMutations(commit Commit, _ ApplyOptions) (ApplyReport, error) {
+func (g *Graph) applyMutations(commit Commit, fieldsPrepared bool) (ApplyReport, error) {
 	if err := g.useCommitIdentity(commit); err != nil {
 		return ApplyReport{}, err
 	}
@@ -207,9 +203,6 @@ func (g *Graph) applyMutations(commit Commit, _ ApplyOptions) (ApplyReport, erro
 			edge := g.Edges.At(resolved)
 			g.removeEdgeFromIndexes(resolved, edge)
 			g.Edges.Delete(resolved)
-		} else {
-			tracker.touchEdge(edgeID)
-			g.Edges.Delete(edgeID)
 		}
 	}
 	for _, request := range commit.Mutations.DeleteEdgeRequests {
@@ -224,12 +217,13 @@ func (g *Graph) applyMutations(commit Commit, _ ApplyOptions) (ApplyReport, erro
 		if !ok {
 			continue
 		}
-		tracker.touchEdge(edgeID)
-		edge = copyEdge(edge)
-		backfillEdgeSources(&edge, edge.Version, edge.UpdatedAt)
-		existingOwner := *edge.ExistenceSource
+		existingOwner := ownerFromEdge(edge, edge.Version, edge.UpdatedAt)
+		if edge.ExistenceSource != nil {
+			existingOwner = *edge.ExistenceSource
+		}
 		incomingOwner := sourceForDelete(request, commit.Version, now)
 		if sourceCanDeleteEdge(existingOwner, incomingOwner) {
+			tracker.touchEdge(edgeID)
 			affectedEdges.add(edgeID)
 			g.removeEdgeFromIndexes(edgeID, edge)
 			g.Edges.Delete(edgeID)
@@ -249,14 +243,19 @@ func (g *Graph) applyMutations(commit Commit, _ ApplyOptions) (ApplyReport, erro
 		if !ok {
 			continue
 		}
-		entity = copyEntity(entity)
-		backfillFieldSources(&entity)
-		existingOwner := *entity.ExistenceSource
+		existingOwner := ownerFromEntity(entity, entity.Version, entity.UpdatedAt)
+		if entity.ExistenceSource != nil {
+			existingOwner = *entity.ExistenceSource
+		}
 		incomingOwner := sourceForEntityDelete(request, commit.Version, now)
 		if sourceCanDeleteEntity(existingOwner, incomingOwner) {
-			tracker.touchEntityWithEdges(entityID)
-			affectedEdges.add(g.incidentEdgeIDs(entityID)...)
-			g.deleteEntityForce(entityID)
+			incident := g.incidentEdgeIDs(entityID)
+			tracker.touchEntity(entityID)
+			for _, edgeID := range incident {
+				tracker.touchEdge(edgeID)
+			}
+			affectedEdges.add(incident...)
+			g.deleteEntityForceWithEdges(entityID, incident)
 			affected.add(entityID)
 			continue
 		}
@@ -270,9 +269,13 @@ func (g *Graph) applyMutations(commit Commit, _ ApplyOptions) (ApplyReport, erro
 		if resolved == "" {
 			continue
 		}
-		tracker.touchEntityWithEdges(resolved)
-		affectedEdges.add(g.incidentEdgeIDs(resolved)...)
-		g.deleteEntityForce(resolved)
+		incident := g.incidentEdgeIDs(resolved)
+		tracker.touchEntity(resolved)
+		for _, edgeID := range incident {
+			tracker.touchEdge(edgeID)
+		}
+		affectedEdges.add(incident...)
+		g.deleteEntityForceWithEdges(resolved, incident)
 		affected.add(resolved)
 	}
 	if err := g.applyRelationTypeDeletes(
@@ -309,6 +312,7 @@ func (g *Graph) applyMutations(commit Commit, _ ApplyOptions) (ApplyReport, erro
 			fieldSpecsByKind,
 			commit.Version,
 			now,
+			fieldsPrepared,
 		)
 		if err != nil {
 			return ApplyReport{}, err
@@ -325,13 +329,14 @@ func (g *Graph) applyMutations(commit Commit, _ ApplyOptions) (ApplyReport, erro
 		if err := uniqueValidator.validate(normalized); err != nil {
 			return ApplyReport{}, err
 		}
-		if err := g.validateIdentityIndexAvailable(normalized); err != nil {
+		newIdentities := g.identitySignatures(normalized)
+		if err := g.validateIdentityIndexAvailableWithSignatures(normalized, newIdentities); err != nil {
 			return ApplyReport{}, err
 		}
 		if prepared.existed {
-			g.updateEntityIndexes(normalized.ID, prepared.previous, normalized)
+			g.updateEntityIndexesWithSignatures(normalized.ID, prepared.previous, normalized, newIdentities)
 		} else {
-			g.addEntityToIndexes(normalized.ID, normalized)
+			g.addEntityToIndexesWithSignatures(normalized.ID, normalized, newIdentities)
 		}
 		clearEntityWriteMetadata(&normalized)
 		g.Entities.Set(normalized.ID, normalized)
@@ -372,6 +377,8 @@ func (g *Graph) applyMutations(commit Commit, _ ApplyOptions) (ApplyReport, erro
 			tracker,
 			affected,
 			affectedEdges,
+			&report.Suppressed,
+			fieldsPrepared,
 		); err != nil {
 			return ApplyReport{}, err
 		}
@@ -412,14 +419,25 @@ func (g *Graph) applyMutations(commit Commit, _ ApplyOptions) (ApplyReport, erro
 		}
 		normalized.UpdatedAt = now
 		normalized.Version = commit.Version
-		indexChanged := !exists || previous.Type != normalized.Type || previous.From != normalized.From || previous.To != normalized.To ||
-			!slices.Equal(edgeAliasValues(previous), edgeAliasValues(normalized))
+		var prevAliases, nextAliases []string
+		indexChanged := !exists || previous.Type != normalized.Type || previous.From != normalized.From || previous.To != normalized.To
+		if exists {
+			prevAliases = edgeAliasValues(previous)
+			nextAliases = edgeAliasValues(normalized)
+			if !indexChanged {
+				indexChanged = !slices.Equal(prevAliases, nextAliases)
+			}
+		}
 		if exists && indexChanged {
-			g.removeEdgeFromIndexes(normalized.ID, previous)
+			g.removeEdgeFromIndexesWithAliases(normalized.ID, previous, prevAliases)
 		}
 		g.Edges.Set(normalized.ID, normalized)
 		if indexChanged {
-			g.addEdgeToIndexes(normalized.ID, normalized)
+			if exists {
+				g.addEdgeToIndexesWithAliases(normalized.ID, normalized, nextAliases)
+			} else {
+				g.addEdgeToIndexes(normalized.ID, normalized)
+			}
 		}
 		if err := g.validateCardinality(normalized); err != nil {
 			return ApplyReport{}, err

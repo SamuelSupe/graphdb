@@ -178,6 +178,7 @@ func (s *TenantStore) bumpIndexCatalogGenerationLocked(tenantID string) {
 		s.indexCatalogGeneration = map[string]uint64{}
 	}
 	s.indexCatalogGeneration[tenantID]++
+	delete(s.indexCatalogLoads, tenantID)
 }
 
 func (s *TenantStore) bumpReverseIndexCatalogGenerationLocked(tenantID string) {
@@ -185,6 +186,7 @@ func (s *TenantStore) bumpReverseIndexCatalogGenerationLocked(tenantID string) {
 		s.reverseIndexCatalogGeneration = map[string]uint64{}
 	}
 	s.reverseIndexCatalogGeneration[tenantID]++
+	delete(s.reverseIndexCatalogLoads, tenantID)
 }
 
 func (s *TenantStore) setCachedIndexCatalogEntryLocked(

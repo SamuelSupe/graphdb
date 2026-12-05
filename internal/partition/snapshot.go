@@ -2,7 +2,6 @@ package partition
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +21,25 @@ func (s Store) ValidateSnapshot(ctx context.Context, group string) error {
 		ref    Root
 	}
 	validatedPages := map[validatedPageKey]struct{}{}
+	verifiedPageKeys := map[string]struct{}{}
+	verifyPageObject := func(pages Tree, hash, label string) error {
+		if !validDigest(hash) {
+			return fmt.Errorf("invalid %s page digest", label)
+		}
+		pageKey := pages.pageKey(hash)
+		if _, ok := verifiedPageKeys[pageKey]; ok {
+			return nil
+		}
+		data, err := s.Objects.Get(ctx, pageKey)
+		if err != nil {
+			return err
+		}
+		if err := verifyObject(hash, data); err != nil {
+			return err
+		}
+		verifiedPageKeys[pageKey] = struct{}{}
+		return nil
+	}
 	var validateTree func(tree Tree, ref Root, depth int) error
 	validateTree = func(tree Tree, ref Root, depth int) error {
 		if ref.Hash == "" {
@@ -44,21 +62,27 @@ func (s Store) ValidateSnapshot(ctx context.Context, group string) error {
 			}
 		}
 		validatedPages[key] = struct{}{}
+		verifiedPageKeys[tree.pageKey(ref.Hash)] = struct{}{}
 		return nil
 	}
 	validateRoot := func(tenant string, generation int64, id uint8, root Root) error {
 		return validateTree(s.Tree(tenant, generation, id), root, 0)
 	}
+	verifiedData := map[string]struct{}{}
 	validateRoots := func(view Graph, current Graph) error {
 		for i, root := range view.Roots {
 			if current.Partitions[i].Group != group {
 				continue
 			}
-			if _, err := s.Data(ctx, view.Tenant, view.Generation, uint8(i)); err != nil {
-				if current.State == "initializing" && current.ConversionAttempt != 0 && root == (Root{}) && errors.Is(err, storage.ErrNotFound) {
-					continue
+			dataKey := s.dataKey(view.Tenant, view.Generation, uint8(i))
+			if _, ok := verifiedData[dataKey]; !ok {
+				if _, err := s.Data(ctx, view.Tenant, view.Generation, uint8(i)); err != nil {
+					if current.State == "initializing" && current.ConversionAttempt != 0 && root == (Root{}) && errors.Is(err, storage.ErrNotFound) {
+						continue
+					}
+					return fmt.Errorf("required graph partition missing: %w", err)
 				}
-				return fmt.Errorf("required graph partition missing: %w", err)
+				verifiedData[dataKey] = struct{}{}
 			}
 			if err := validateRoot(view.Tenant, view.Generation, uint8(i), root); err != nil {
 				return err
@@ -67,6 +91,7 @@ func (s Store) ValidateSnapshot(ctx context.Context, group string) error {
 		return nil
 	}
 	verifiedViews := map[string]bool{}
+	graphByTenant := map[string]Graph{}
 	verifyView := func(g Graph, version int64) error {
 		key := s.viewKey(g.Tenant, g.Generation, version)
 		if verifiedViews[key] {
@@ -88,11 +113,6 @@ func (s Store) ValidateSnapshot(ctx context.Context, group string) error {
 		if !strings.HasSuffix(key, ".json") {
 			return nil
 		}
-		var raw json.RawMessage
-		if err := s.load(ctx, key, &raw); err != nil {
-			return err
-		}
-
 		// Only the component after tenant and generation identifies the record family.
 		parts := strings.SplitN(strings.TrimPrefix(key, prefix), "/", 4)
 		var family string
@@ -113,17 +133,19 @@ func (s Store) ValidateSnapshot(ctx context.Context, group string) error {
 				}
 			}
 		}
+		var raw json.RawMessage
+		if err := s.load(ctx, key, &raw); err != nil {
+			return err
+		}
 		if strings.HasSuffix(key, "/state.json") {
 			var state DataState
 			if err := json.Unmarshal(raw, &state); err != nil {
 				return err
 			}
-			if key != s.dataKey(state.Tenant, state.Generation, state.Partition) {
+			if key != s.dataKey(state.Tenant, state.Generation, state.Partition) || state.Epoch == 0 {
 				return fmt.Errorf("partition snapshot scope mismatch")
 			}
-			if _, err := s.Data(ctx, state.Tenant, state.Generation, state.Partition); err != nil {
-				return err
-			}
+			verifiedData[key] = struct{}{}
 			if err := validateRoot(state.Tenant, state.Generation, state.Partition, state.Root); err != nil {
 				return err
 			}
@@ -141,14 +163,7 @@ func (s Store) ValidateSnapshot(ctx context.Context, group string) error {
 				}
 				pages := s.Tree(state.Tenant, state.Generation, state.Partition)
 				verifyMarked := func(hash string) error {
-					if !validDigest(hash) {
-						return fmt.Errorf("invalid marked page digest")
-					}
-					data, err := s.Objects.Get(ctx, pages.pageKey(hash))
-					if err != nil {
-						return err
-					}
-					return verifyObject(hash, data)
+					return verifyPageObject(pages, hash, "marked")
 				}
 				if len(state.GC.Pending) > gcPendingLimit || !state.GC.Buffered && len(state.GC.Pending) > 0 {
 					return fmt.Errorf("invalid pending GC marks")
@@ -181,15 +196,9 @@ func (s Store) ValidateSnapshot(ctx context.Context, group string) error {
 						return err
 					}
 				}
+				pages := s.Tree(state.Tenant, state.Generation, state.Partition)
 				if err := s.deltaTree(state.Tenant, state.Generation, state.Partition, state.Capture).Scan(ctx, state.CaptureRoot, "", "", func(row Row) (bool, error) {
-					if !validDigest(row.Key) {
-						return false, fmt.Errorf("invalid captured page digest")
-					}
-					data, err := s.Objects.Get(ctx, s.Tree(state.Tenant, state.Generation, state.Partition).pageKey(row.Key))
-					if err != nil {
-						return false, err
-					}
-					return true, verifyObject(row.Key, data)
+					return true, verifyPageObject(pages, row.Key, "captured")
 				}); err != nil {
 					return err
 				}
@@ -221,6 +230,7 @@ func (s Store) ValidateSnapshot(ctx context.Context, group string) error {
 			if key != s.graphKey(g.Tenant) {
 				return fmt.Errorf("graph control snapshot scope mismatch")
 			}
+			graphByTenant[g.Tenant] = g
 			if err := validateRoots(g, g); err != nil {
 				return err
 			}
@@ -262,9 +272,14 @@ func (s Store) ValidateSnapshot(ctx context.Context, group string) error {
 			if !validTokenID(pin.ID) || key != s.pinKey(tenant, pin.Generation, pin.ID) {
 				return fmt.Errorf("read pin snapshot scope mismatch")
 			}
-			g, err := s.GetGraph(ctx, tenant)
-			if err != nil {
-				return err
+			g, ok := graphByTenant[tenant]
+			if !ok {
+				var err error
+				g, err = s.GetGraph(ctx, tenant)
+				if err != nil {
+					return err
+				}
+				graphByTenant[tenant] = g
 			}
 			if pin.Generation != g.Generation {
 				return fmt.Errorf("read pin generation mismatch")
@@ -317,7 +332,8 @@ func (s Store) walkObjects(ctx context.Context, prefix string, visit func(storag
 
 // verifyObject is shared by replica transfer and snapshot checks.
 func verifyObject(key string, data []byte) error {
-	if !validDigest(path.Base(key)) || fmt.Sprintf("%x", sha256.Sum256(data)) != path.Base(key) {
+	base := path.Base(key)
+	if !validDigest(base) || sha256Hex(data) != base {
 		return fmt.Errorf("partition object checksum mismatch")
 	}
 	if len(data) == 0 {

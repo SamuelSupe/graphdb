@@ -1,10 +1,6 @@
 package query
 
-import (
-	"container/heap"
-
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-)
+import "github.com/SamuelSupe/graphdb/v2/internal/graph"
 
 func executeLazyKindScan(g *graph.Graph, request Request, plan Plan, cursor cursorState, budget *budget) (Response, error) {
 	if canPageMatchEarly(request) {
@@ -27,7 +23,7 @@ func executeLazyKindPage(g *graph.Graph, request Request, plan Plan, cursor curs
 			if hasAfter && !state.pastCursor && entity.ID != afterID {
 				return false, invalidCursorAfter(cursor)
 			}
-			stop, err := appendPageMatch(&results, entity, request, cursor, state, budget)
+			stop, err := appendPageMatch(&results, entity, false, request, cursor, state, budget)
 			return !stop, err
 		})
 		if err == nil && !ok {
@@ -41,7 +37,7 @@ func executeLazyKindPage(g *graph.Graph, request Request, plan Plan, cursor curs
 	if err := validatePageCursor(cursor, state); err != nil {
 		return Response{}, err
 	}
-	return matchPageResponse(
+	return pageResponseWithOrder(
 		g.Version, results, state.hasNext, request, budget, order,
 	), nil
 }
@@ -56,13 +52,9 @@ func executeLazyKindMaterialized(g *graph.Graph, request Request, plan Plan, cur
 	keep := boundedMatchPageLimit(request, cursor)
 	var results []Result
 	var sorted *boundedResults
-	var shardBounded *boundedShardResults
+	var shardBounded *topKHeap[orderedShardItem[Result]]
 	if bounded && shardOrder {
-		shardBounded = &boundedShardResults{
-			values: make([]Result, 0, boundedInitialCap(keep)),
-			order:  cursor.Order,
-			limit:  keep,
-		}
+		shardBounded = newBoundedShardItems[Result](keep, cursor.Order)
 	} else if bounded {
 		sorted = newBoundedResults(request.Sort, keep)
 	} else {
@@ -89,10 +81,10 @@ func executeLazyKindMaterialized(g *graph.Graph, request Request, plan Plan, cur
 				return false, err
 			}
 			if shardBounded != nil {
-				shardBounded.Add(result)
+				shardBounded.Add(makeOrderedShardItem(result.Entity.ID, result, cursor.Order))
 			} else if sorted != nil {
 				sorted.Add(result)
-			} else if !bounded || len(results) < keep {
+			} else if !bounded {
 				results = append(results, result)
 			}
 			return true, nil
@@ -107,7 +99,11 @@ func executeLazyKindMaterialized(g *graph.Graph, request Request, plan Plan, cur
 	}
 	if bounded {
 		if shardBounded != nil {
-			results = orderResults(shardBounded.values, cursor.Order)
+			ordered := shardBounded.Sorted()
+			results = make([]Result, len(ordered))
+			for i, item := range ordered {
+				results[i] = item.value
+			}
 		} else if sorted != nil {
 			results = sorted.Sorted()
 		}
@@ -124,47 +120,4 @@ func executeLazyKindMaterialized(g *graph.Graph, request Request, plan Plan, cur
 		return Response{}, err
 	}
 	return buildResponseWithAggregatesAndGroups(g.Version, results, request, cursor, budget, acc.results(), groupAcc.results(request.Having, request.HavingExpr))
-}
-
-type boundedShardResults struct {
-	values []Result
-	order  string
-	limit  int
-}
-
-func (b *boundedShardResults) Add(result Result) {
-	if b.limit <= 0 {
-		return
-	}
-	if len(b.values) < b.limit {
-		heap.Push(b, result)
-		return
-	}
-	if compareEntityPageOrder(result.Entity.ID, b.values[0].Entity.ID, b.order) >= 0 {
-		return
-	}
-	b.values[0] = result
-	heap.Fix(b, 0)
-}
-
-func (b boundedShardResults) Len() int { return len(b.values) }
-
-func (b boundedShardResults) Less(i, j int) bool {
-	return compareEntityPageOrder(b.values[i].Entity.ID, b.values[j].Entity.ID, b.order) > 0
-}
-
-func (b boundedShardResults) Swap(i, j int) {
-	b.values[i], b.values[j] = b.values[j], b.values[i]
-}
-
-func (b *boundedShardResults) Push(value any) {
-	b.values = append(b.values, value.(Result))
-}
-
-func (b *boundedShardResults) Pop() any {
-	last := len(b.values) - 1
-	value := b.values[last]
-	b.values[last] = Result{}
-	b.values = b.values[:last]
-	return value
 }

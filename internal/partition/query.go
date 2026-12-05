@@ -20,6 +20,7 @@ func (l *Lookup) GetEntity(ctx context.Context, id string, _ []string) (graph.En
 	if cached, ok := l.entities[id]; ok {
 		return cached, true, nil
 	}
+	expectedID := id
 	var entity graph.Entity
 	found, err := l.View.Get(ctx, Bucket(id), EntityKey(id), &entity)
 	if err != nil {
@@ -35,9 +36,13 @@ func (l *Lookup) GetEntity(ctx context.Context, id string, _ []string) (graph.En
 		if len(owners) != 1 || owners[0] == id {
 			return entity, false, nil
 		}
-		found, err = l.View.Get(ctx, Bucket(owners[0]), EntityKey(owners[0]), &entity)
+		expectedID = owners[0]
+		found, err = l.View.Get(ctx, Bucket(expectedID), EntityKey(expectedID), &entity)
 	}
 	if found && err == nil {
+		if entity.ID != expectedID {
+			return graph.Entity{}, false, fmt.Errorf("%w: entity fragment identity mismatch", ErrPartitionCorrupt)
+		}
 		if l.entities == nil {
 			l.entities = map[string]graph.Entity{}
 		}
@@ -50,14 +55,19 @@ func (l *Lookup) GetEntity(ctx context.Context, id string, _ []string) (graph.En
 }
 
 func (l *Lookup) GetEntities(ctx context.Context, ids []string, _ []string) (map[string]graph.Entity, bool, error) {
-	out := map[string]graph.Entity{}
+	out := make(map[string]graph.Entity, len(ids))
 	byPartition := map[uint8][]string{}
+	requested := make(map[string]struct{}, len(ids))
 	for _, id := range ids {
 		if entity, ok := l.entities[id]; ok {
 			out[id] = entity
-		} else {
-			byPartition[Bucket(id)] = append(byPartition[Bucket(id)], EntityKey(id))
+			continue
 		}
+		if _, dup := requested[id]; dup {
+			continue
+		}
+		requested[id] = struct{}{}
+		byPartition[Bucket(id)] = append(byPartition[Bucket(id)], EntityKey(id))
 	}
 	err := l.View.visitKeys(ctx, byPartition, func(bucket uint8, row Row) error {
 		var entity graph.Entity
@@ -190,6 +200,28 @@ func (l *Lookup) VisitEntities(ctx context.Context, kind string, _ []string, sta
 		}
 		iterators = needBatch
 	}
+	advanceWithBatchRefill := func(target *entityIterator) (bool, error) {
+		for len(target.rows) == 0 && !target.done {
+			needBatch := []*entityIterator{target}
+			batchReqs := []ReadRequest{target.request}
+			for _, it := range pending {
+				if it != target && len(it.rows) == 0 && !it.done {
+					needBatch = append(needBatch, it)
+					batchReqs = append(batchReqs, it.request)
+				}
+			}
+			results, err := l.View.readBatch(ctx, batchReqs)
+			if err != nil {
+				return false, err
+			}
+			for i, result := range results {
+				if err := needBatch[i].accept(result); err != nil {
+					return false, err
+				}
+			}
+		}
+		return target.advance(ctx)
+	}
 	ids := make([]string, 0, 128)
 	for len(pending) > 0 {
 		ids = ids[:0]
@@ -200,7 +232,7 @@ func (l *Lookup) VisitEntities(ctx context.Context, kind string, _ []string, sta
 			if len(ids) == window {
 				break
 			}
-			found, err := last.advance(ctx)
+			found, err := advanceWithBatchRefill(last)
 			if err != nil {
 				return false, err
 			}
@@ -224,7 +256,7 @@ func (l *Lookup) VisitEntities(ctx context.Context, kind string, _ []string, sta
 			}
 		}
 		if last != nil {
-			found, err := last.advance(ctx)
+			found, err := advanceWithBatchRefill(last)
 			if err != nil {
 				return false, err
 			}
@@ -237,6 +269,28 @@ func (l *Lookup) VisitEntities(ctx context.Context, kind string, _ []string, sta
 	return true, nil
 }
 
+func (l *Lookup) readEdgeBatch(ctx context.Context, id, prefix, next string, batchSize int) ([]edgeLocation, map[string]graph.Edge, string, error) {
+	batch, err := l.View.Read(ctx, Bucket(id), ReadRequest{Prefix: prefix, Start: next, Limit: batchSize})
+	if err != nil {
+		return nil, nil, "", err
+	}
+	locations := make([]edgeLocation, 0, len(batch.Rows))
+	byPartition := map[uint8][]string{}
+	for _, row := range batch.Rows {
+		var loc edgeLocation
+		if err := decodeRecord(row, &loc); err != nil {
+			return nil, nil, "", err
+		}
+		locations = append(locations, loc)
+		byPartition[loc.Partition] = append(byPartition[loc.Partition], EdgeKey(loc.ID))
+	}
+	edges, err := l.View.fetchEdges(ctx, byPartition)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	return locations, edges, batch.Next, nil
+}
+
 func (l *Lookup) edges(ctx context.Context, id, direction string, allowed map[string]struct{}, start string, batchSize int, visit func(graph.Edge) (bool, error)) (bool, error) {
 	prefix := Key(direction, id)
 	next := ""
@@ -244,21 +298,7 @@ func (l *Lookup) edges(ctx context.Context, id, direction string, allowed map[st
 		next = AdjacencyKey(id, direction, start)
 	}
 	for {
-		batch, err := l.View.Read(ctx, Bucket(id), ReadRequest{Prefix: prefix, Start: next, Limit: batchSize})
-		if err != nil {
-			return false, err
-		}
-		locations := make([]edgeLocation, 0, len(batch.Rows))
-		byPartition := map[uint8][]string{}
-		for _, row := range batch.Rows {
-			var loc edgeLocation
-			if err := decodeRecord(row, &loc); err != nil {
-				return false, err
-			}
-			locations = append(locations, loc)
-			byPartition[loc.Partition] = append(byPartition[loc.Partition], EdgeKey(loc.ID))
-		}
-		edges, err := l.View.fetchEdges(ctx, byPartition)
+		locations, edges, nextCursor, err := l.readEdgeBatch(ctx, id, prefix, next, batchSize)
 		if err != nil {
 			return false, err
 		}
@@ -277,13 +317,47 @@ func (l *Lookup) edges(ctx context.Context, id, direction string, allowed map[st
 				return true, err
 			}
 		}
-		if batch.Next == "" {
+		if nextCursor == "" {
 			return true, nil
 		}
-		if batch.Next <= next {
+		if nextCursor <= next {
 			return false, fmt.Errorf("%w: adjacency scan made no progress", ErrPartitionCorrupt)
 		}
-		next = batch.Next
+		next = nextCursor
+	}
+}
+
+func (l *Lookup) edgePage(ctx context.Context, id, direction string, allowed map[string]struct{}, startKey string, batchSize, target int) ([]graph.Edge, string, bool, error) {
+	prefix := Key(direction, id)
+	next := startKey
+	var page []graph.Edge
+	for {
+		locations, edges, nextCursor, err := l.readEdgeBatch(ctx, id, prefix, next, batchSize)
+		if err != nil {
+			return nil, "", false, err
+		}
+		for _, loc := range locations {
+			edge, ok := edges[loc.ID]
+			if !ok {
+				return nil, "", false, fmt.Errorf("%w: adjacency references a missing edge", ErrPartitionCorrupt)
+			}
+			if len(allowed) > 0 {
+				if _, ok := allowed[edge.Type]; !ok {
+					continue
+				}
+			}
+			page = append(page, edge)
+		}
+		if nextCursor == "" {
+			return page, "", true, nil
+		}
+		if nextCursor <= next {
+			return nil, "", false, fmt.Errorf("%w: adjacency scan made no progress", ErrPartitionCorrupt)
+		}
+		next = nextCursor
+		if len(page) >= target {
+			return page, next, false, nil
+		}
 	}
 }
 

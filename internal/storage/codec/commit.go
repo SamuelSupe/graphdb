@@ -10,11 +10,8 @@ import (
 )
 
 func CommitPayloadHash(commit graph.Commit) (string, error) {
-	data, err := CommitPayloadJSON(commit)
-	if err != nil {
-		return "", err
-	}
-	return ContentHash(data), nil
+	commit.LayoutVersion = CurrentObjectLayoutVersion
+	return HashJSON(legacyCommitWire(commit))
 }
 
 func CommitPayloadJSON(commit graph.Commit) ([]byte, error) {

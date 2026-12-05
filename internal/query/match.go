@@ -1,10 +1,6 @@
 package query
 
-import (
-	"sort"
-
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-)
+import "github.com/SamuelSupe/graphdb/v2/internal/graph"
 
 func (b *budget) allowsEntity(entity graph.Entity) bool {
 	return b == nil || b.entityPredicate == nil || b.entityPredicate(entity)
@@ -27,14 +23,7 @@ func executeMatch(g *graph.Graph, request Request, plan Plan, cursor cursorState
 	}
 	bounded := canBuildBoundedMatchPage(request, cursor)
 	if bounded && plan.Strategy == "kind-scan" && !lazyExecution(g, budget) {
-		var ids []string
-		if err := budget.measure("entity-scan", "", plan.EstimatedCost, func() (int, error) {
-			ids = g.MatchEntityIDs(request.Kind)
-			return len(ids), nil
-		}); err != nil {
-			return Response{}, err
-		}
-		return executeBoundedMatchPageByID(g, request, ids, cursor, budget)
+		return executeBoundedMatchPageByKindScan(g, request, plan, cursor, budget)
 	}
 	if bounded && budget.lookup == nil && plan.Strategy == "field-index" {
 		return executeBoundedMatchPageByFieldIndex(g, request, plan, cursor, budget)
@@ -213,6 +202,77 @@ func executeBoundedMatchPageByID(g *graph.Graph, request Request, ids []string, 
 	return buildBorrowedEntityResponse(g.Version, matched, request, cursor, budget, acc.results(), groupAcc.results(request.Having, request.HavingExpr))
 }
 
+func executeBoundedMatchPageByKindScan(g *graph.Graph, request Request, plan Plan, cursor cursorState, budget *budget) (Response, error) {
+	if len(request.Sort) == 0 {
+		cursor.Order = matchPageOrder(cursor, EntityPageOrderIdentity)
+	}
+	shardOrder := len(request.Sort) == 0 && cursor.Order == EntityPageOrderShard
+	acc, groupAcc := newQueryAggregators(request)
+	keep := boundedMatchPageLimit(request, cursor)
+	var matched []graph.Entity
+	var sorted *boundedEntities
+	var shardIDs *topKHeap[orderedShardItem[struct{}]]
+	if len(request.Sort) > 0 {
+		sorted = newBoundedEntities(request.Sort, keep)
+	} else if shardOrder {
+		shardIDs = newBoundedShardItems[struct{}](keep, cursor.Order)
+	} else {
+		matched = make([]graph.Entity, 0, boundedInitialCap(keep))
+	}
+	if err := budget.measure("entity-scan", "", plan.EstimatedCost, func() (int, error) {
+		candidateCount := 0
+		err := budget.measure("filter-project", "", plan.EstimatedCost, func() (int, error) {
+			err := g.VisitEntitiesByID(request.Kind, "", func(entity graph.Entity) (bool, error) {
+				candidateCount++
+				if err := budget.add(1); err != nil {
+					return false, err
+				}
+				budget.scanned++
+				if !requestEntityMatches(&request, &entity) || !budget.allowsEntity(entity) {
+					return true, nil
+				}
+				if err := acc.addEntity(&entity); err != nil {
+					return false, err
+				}
+				if err := groupAcc.addEntity(&entity); err != nil {
+					return false, err
+				}
+				if sorted != nil {
+					sorted.Add(&entity)
+					return true, nil
+				}
+				if shardIDs != nil {
+					shardIDs.Add(makeOrderedShardItem(entity.ID, struct{}{}, cursor.Order))
+					return true, nil
+				}
+				if len(matched) < keep {
+					matched = append(matched, entity)
+				}
+				return true, nil
+			})
+			return len(matched) + sorted.Len() + shardIDs.Len(), err
+		})
+		return candidateCount, err
+	}); err != nil {
+		return Response{}, err
+	}
+	if err := budget.check(); err != nil {
+		return Response{}, err
+	}
+	if sorted != nil {
+		matched = sorted.Sorted()
+	} else if shardIDs != nil {
+		ordered := shardIDs.Sorted()
+		matched = make([]graph.Entity, 0, len(ordered))
+		for _, entry := range ordered {
+			if entity, ok := g.Entities.Get(entry.id); ok {
+				matched = append(matched, entity)
+			}
+		}
+	}
+	return buildBorrowedEntityResponse(g.Version, matched, request, cursor, budget, acc.results(), groupAcc.results(request.Having, request.HavingExpr))
+}
+
 func executeBoundedMatchPageByFieldIndex(g *graph.Graph, request Request, plan Plan, cursor cursorState, budget *budget) (Response, error) {
 	if len(request.Sort) == 0 {
 		cursor.Order = matchPageOrder(cursor, EntityPageOrderIdentity)
@@ -222,14 +282,11 @@ func executeBoundedMatchPageByFieldIndex(g *graph.Graph, request Request, plan P
 	keep := boundedMatchPageLimit(request, cursor)
 	var matched []graph.Entity
 	var sorted *boundedEntities
-	var shardIDs *maxEntityIDHeap
+	var shardIDs *topKHeap[orderedShardItem[struct{}]]
 	if len(request.Sort) > 0 {
 		sorted = newBoundedEntities(request.Sort, keep)
 	} else if shardOrder {
-		shardIDs = &maxEntityIDHeap{
-			values: make([]string, 0, boundedInitialCap(keep)),
-			order:  cursor.Order,
-		}
+		shardIDs = newBoundedShardItems[struct{}](keep, cursor.Order)
 	} else {
 		matched = make([]graph.Entity, 0, boundedInitialCap(keep))
 	}
@@ -260,7 +317,7 @@ func executeBoundedMatchPageByFieldIndex(g *graph.Graph, request Request, plan P
 					return nil
 				}
 				if shardIDs != nil {
-					addBoundedEntityID(shardIDs, entity.ID, keep)
+					shardIDs.Add(makeOrderedShardItem(entity.ID, struct{}{}, cursor.Order))
 					return nil
 				}
 				if len(matched) < keep {
@@ -268,10 +325,7 @@ func executeBoundedMatchPageByFieldIndex(g *graph.Graph, request Request, plan P
 				}
 				return nil
 			})
-			count := len(matched) + sorted.Len()
-			if shardIDs != nil {
-				count += shardIDs.Len()
-			}
+			count := len(matched) + sorted.Len() + shardIDs.Len()
 			return count, err
 		})
 		return candidateCount, err
@@ -284,12 +338,10 @@ func executeBoundedMatchPageByFieldIndex(g *graph.Graph, request Request, plan P
 	if sorted != nil {
 		matched = sorted.Sorted()
 	} else if shardIDs != nil {
-		sort.Slice(shardIDs.values, func(i, j int) bool {
-			return compareEntityPageOrder(shardIDs.values[i], shardIDs.values[j], cursor.Order) < 0
-		})
-		matched = make([]graph.Entity, 0, len(shardIDs.values))
-		for _, id := range shardIDs.values {
-			if entity, ok := g.Entities.Get(id); ok {
+		ordered := shardIDs.Sorted()
+		matched = make([]graph.Entity, 0, len(ordered))
+		for _, entry := range ordered {
+			if entity, ok := g.Entities.Get(entry.id); ok {
 				matched = append(matched, entity)
 			}
 		}
@@ -302,7 +354,7 @@ func buildBorrowedEntityResponse(version int64, entities []graph.Entity, request
 	for i := range entities {
 		results[i] = Result{Entity: &entities[i]}
 	}
-	page, next, err := paginate(version, results, request, cursor)
+	page, next, err := paginateWithBudget(version, results, request, cursor, budget)
 	if err != nil {
 		return Response{}, err
 	}

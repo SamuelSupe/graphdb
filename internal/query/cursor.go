@@ -3,6 +3,7 @@ package query
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -51,13 +52,17 @@ func parseCursor(raw string) (cursorState, error) {
 }
 
 func validateCursor(cursor cursorState, version int64, request Request) error {
+	return validateCursorWithBudget(cursor, version, request, nil)
+}
+
+func validateCursorWithBudget(cursor cursorState, version int64, request Request, budget *budget) error {
 	if cursor.Legacy && (request.MinVersion <= 0 || request.MinVersion != version) {
 		return fmt.Errorf("%w: numeric cursor requires min_version equal to the graph version", ErrInvalid)
 	}
 	if cursor.Version != 0 && cursor.Version != version {
 		return fmt.Errorf("%w: cursor version %d does not match graph version %d", ErrInvalid, cursor.Version, version)
 	}
-	if cursor.Version != 0 && cursor.Query != cursorQueryHash(request) {
+	if cursor.Version != 0 && cursor.Query != budget.queryHash(request) {
 		return fmt.Errorf("%w: cursor query does not match request", ErrInvalid)
 	}
 	if cursor.Order != "" && request.Op != "match" {
@@ -87,6 +92,10 @@ func validCursorOrder(order string) bool {
 }
 
 func paginate(version int64, results []Result, request Request, cursor cursorState) ([]Result, string, error) {
+	return paginateWithBudget(version, results, request, cursor, nil)
+}
+
+func paginateWithBudget(version int64, results []Result, request Request, cursor cursorState, budget *budget) ([]Result, string, error) {
 	limit := normalizedLimit(request.Limit)
 	start := cursor.Offset
 	if !cursor.Legacy && cursor.After != "" {
@@ -117,17 +126,22 @@ func paginate(version int64, results []Result, request Request, cursor cursorSta
 	if end > len(results) {
 		end = len(results)
 	}
-	page := append([]Result(nil), results[start:end]...)
-	if end >= len(results) || len(page) == 0 {
-		return page, "", nil
+	page := make([]Result, end-start)
+	copy(page, results[start:end])
+	next := ""
+	if end < len(results) && len(page) > 0 {
+		next = encodeCursor(cursorState{
+			Version: version,
+			After:   resultIdentity(page[len(page)-1]),
+			Offset:  end,
+			Query:   budget.queryHash(request),
+			Order:   cursor.Order,
+		})
 	}
-	return page, encodeCursor(cursorState{
-		Version: version,
-		After:   resultIdentity(page[len(page)-1]),
-		Offset:  end,
-		Query:   cursorQueryHash(request),
-		Order:   cursor.Order,
-	}), nil
+	for i := range page {
+		page[i].identity = ""
+	}
+	return page, next, nil
 }
 
 func encodeCursor(cursor cursorState) string {
@@ -146,7 +160,7 @@ func cursorQueryHash(request Request) string {
 	canonical.AllowStale = false
 	data, _ := json.Marshal(canonical)
 	sum := sha256.Sum256(data)
-	return fmt.Sprintf("%x", sum[:])
+	return hex.EncodeToString(sum[:])
 }
 
 func invalidCursorAfter(cursor cursorState) error {

@@ -283,7 +283,7 @@ func seedHubGraph(t *testing.T, degree int) (Engine, *localRemote, Graph) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	seed := &changeBuilder{changes: ChangeSet{}, ownerEdits: map[string]map[string]bool{}}
+	seed := &changeBuilder{changes: ChangeSet{}, ownerEdits: map[string]map[string]int{}}
 	addEntity := func(id string) {
 		t.Helper()
 		if err := seed.entity(schema, graph.Entity{ID: id, Kind: "host", Version: g.Version}, true); err != nil {

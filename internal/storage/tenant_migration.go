@@ -627,7 +627,7 @@ func rewriteCommitSegmentObject(ctx context.Context, data []byte, tenantID strin
 	for i := range items {
 		items[i].Key = rewriteTenantObjectKey(items[i].Key, sourcePrefix, targetPrefix)
 	}
-	payload, err := marshalCommitSegmentPayload(items)
+	hash, err := commitSegmentPayloadHash(items)
 	if err != nil {
 		return nil, "", err
 	}
@@ -635,7 +635,7 @@ func rewriteCommitSegmentObject(ctx context.Context, data []byte, tenantID strin
 	if err != nil {
 		return nil, "", err
 	}
-	return rewritten, codec.ContentHash(payload), nil
+	return rewritten, hash, nil
 }
 
 func rewriteTenantObjectKey(key string, sourcePrefix string, targetPrefix string) string {

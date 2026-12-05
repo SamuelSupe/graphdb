@@ -1,14 +1,12 @@
 package query
 
 import (
-	"crypto/sha256"
-	"sort"
+	"cmp"
+	"slices"
 	"strings"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
-
-const entityPageShardBuckets = 64
 
 func lazyEntityPageOrder(budget *budget) string {
 	pager, ok := entityPageLookup(budget)
@@ -44,58 +42,42 @@ func compareEntityPageOrder(left, right, order string) int {
 }
 
 func entityPageShard(id string) byte {
-	sum := sha256.Sum256([]byte(strings.ToLower(id)))
-	return sum[0] % entityPageShardBuckets
+	return graph.EntityStorageShardIndex(id)
+}
+
+func orderByShard[T any](items []T, order string, idOf func(T) string) []T {
+	if order != EntityPageOrderShard || len(items) < 2 {
+		return items
+	}
+	type keyed struct {
+		shard byte
+		id    string
+		value T
+	}
+	wrapped := make([]keyed, len(items))
+	for i, item := range items {
+		id := idOf(item)
+		wrapped[i] = keyed{shard: entityPageShard(id), id: id, value: item}
+	}
+	slices.SortFunc(wrapped, func(a, b keyed) int {
+		if c := cmp.Compare(a.shard, b.shard); c != 0 {
+			return c
+		}
+		return strings.Compare(a.id, b.id)
+	})
+	ordered := make([]T, len(wrapped))
+	for i, item := range wrapped {
+		ordered[i] = item.value
+	}
+	return ordered
 }
 
 func orderEntityIDs(ids []string, order string) []string {
-	if order != EntityPageOrderShard || len(ids) < 2 {
-		return ids
-	}
-	type keyedID struct {
-		shard byte
-		id    string
-	}
-	items := make([]keyedID, len(ids))
-	for i, id := range ids {
-		items[i] = keyedID{shard: entityPageShard(id), id: id}
-	}
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].shard != items[j].shard {
-			return items[i].shard < items[j].shard
-		}
-		return items[i].id < items[j].id
-	})
-	ordered := make([]string, len(items))
-	for i, item := range items {
-		ordered[i] = item.id
-	}
-	return ordered
+	return orderByShard(ids, order, func(id string) string { return id })
 }
 
 func orderEntities(entities []graph.Entity, order string) []graph.Entity {
-	if order != EntityPageOrderShard || len(entities) < 2 {
-		return entities
-	}
-	type keyedEntity struct {
-		shard  byte
-		entity graph.Entity
-	}
-	items := make([]keyedEntity, len(entities))
-	for i, entity := range entities {
-		items[i] = keyedEntity{shard: entityPageShard(entity.ID), entity: entity}
-	}
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].shard != items[j].shard {
-			return items[i].shard < items[j].shard
-		}
-		return items[i].entity.ID < items[j].entity.ID
-	})
-	ordered := make([]graph.Entity, len(items))
-	for i, item := range items {
-		ordered[i] = item.entity
-	}
-	return ordered
+	return orderByShard(entities, order, func(entity graph.Entity) string { return entity.ID })
 }
 
 func orderResults(results []Result, order string) []Result {
@@ -106,6 +88,7 @@ func orderResults(results []Result, order string) []Result {
 		hasEntity bool
 		shard     byte
 		key       string
+		identity  string
 		result    Result
 	}
 	items := make([]keyedResult, len(results))
@@ -119,19 +102,27 @@ func orderResults(results []Result, order string) []Result {
 			}
 		} else {
 			items[i] = keyedResult{
-				key:    resultIdentity(res),
-				result: res,
+				identity: resultIdentity(res),
+				result:   res,
 			}
 		}
 	}
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].hasEntity && items[j].hasEntity {
-			if items[i].shard != items[j].shard {
-				return items[i].shard < items[j].shard
+	slices.SortFunc(items, func(a, b keyedResult) int {
+		if a.hasEntity && b.hasEntity {
+			if c := cmp.Compare(a.shard, b.shard); c != 0 {
+				return c
 			}
-			return items[i].key < items[j].key
+			return strings.Compare(a.key, b.key)
 		}
-		return resultIdentity(items[i].result) < resultIdentity(items[j].result)
+		la := a.identity
+		if la == "" {
+			la = resultIdentity(a.result)
+		}
+		lb := b.identity
+		if lb == "" {
+			lb = resultIdentity(b.result)
+		}
+		return strings.Compare(la, lb)
 	})
 	ordered := make([]Result, len(items))
 	for i, item := range items {

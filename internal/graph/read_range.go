@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"maps"
 	"math"
 	"sort"
 	"strconv"
@@ -136,6 +137,10 @@ func (g *Graph) sortedFieldValues(kind, field string) fieldValueOrder {
 	if g.fieldValueOrder == nil || len(g.fieldValueOrder) >= 256 || g.fieldValueOrderBytes+entryBytes > maxReadOrderCacheBytes {
 		g.fieldValueOrder = make(map[fieldValueOrderKey]fieldValueOrder)
 		g.fieldValueOrderBytes = 0
+		g.fieldValueOrderShared = false
+	} else if g.fieldValueOrderShared {
+		g.fieldValueOrder = maps.Clone(g.fieldValueOrder)
+		g.fieldValueOrderShared = false
 	}
 	g.fieldValueOrder[key] = order
 	g.fieldValueOrderBytes += entryBytes

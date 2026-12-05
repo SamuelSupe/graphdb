@@ -14,6 +14,8 @@ func (g *Graph) applySplit(
 	tracker *mutationFingerprintTracker,
 	affected *uniqueStringCollector,
 	affectedEdges *uniqueStringCollector,
+	suppressed *[]FieldConflict,
+	fieldsPrepared bool,
 ) error {
 	if request.SourceID == "" {
 		return fmt.Errorf("split source_id is required")
@@ -38,7 +40,7 @@ func (g *Graph) applySplit(
 		affectedEdges.add(edgeID)
 	}
 	for _, entity := range request.Entities {
-		normalized, err := normalizeEntity(entity)
+		normalized, err := normalizeEntityWithOptions(entity, fieldsPrepared)
 		if err != nil {
 			return err
 		}
@@ -89,6 +91,9 @@ func (g *Graph) applySplit(
 		}
 		if err := g.validateIdentityIndexAvailable(normalized); err != nil {
 			return err
+		}
+		if suppressed != nil {
+			*suppressed = append(*suppressed, entityFieldConflictsForTarget(normalized, normalized.ID)...)
 		}
 		clearEntityWriteMetadata(&normalized)
 		g.Entities.Set(normalized.ID, normalized)

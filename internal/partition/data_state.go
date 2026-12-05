@@ -2,13 +2,12 @@ package partition
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 )
 
@@ -49,14 +48,25 @@ func (state DataState) validateTransaction(a Action) error {
 	return nil
 }
 
-func (state DataState) prepareReceipt(a Action) (*Prepared, error) {
+func VerifyPrepareDigest(a Action) error {
 	encoded, err := json.Marshal(a.Changes)
 	if err != nil {
+		return err
+	}
+	if a.Digest != sha256Hex(encoded) {
+		return invalid("prepare digest does not match changes")
+	}
+	return nil
+}
+
+func (state DataState) prepareReceipt(a Action) (*Prepared, error) {
+	if err := VerifyPrepareDigest(a); err != nil {
 		return nil, err
 	}
-	if a.Digest != fmt.Sprintf("%x", sha256.Sum256(encoded)) {
-		return nil, invalid("prepare digest does not match changes")
-	}
+	return state.prepareReceiptVerified(a)
+}
+
+func (state DataState) prepareReceiptVerified(a Action) (*Prepared, error) {
 	p := state.Prepared
 	if p != nil && (p.Txn != a.Txn || p.Sequence != a.Sequence || p.Base != a.Base || p.Digest != a.Digest) {
 		return nil, conflict("partition has an unresolved transaction")
@@ -67,6 +77,15 @@ func (state DataState) prepareReceipt(a Action) (*Prepared, error) {
 // ReplayPrepare returns an existing durable prepare receipt without creating pages.
 // A nil receipt means the request would still need preparation.
 func (s Store) ReplayPrepare(ctx context.Context, a Action) (*Prepared, error) {
+	if err := VerifyPrepareDigest(a); err != nil {
+		return nil, err
+	}
+	return s.ReplayPrepareVerified(ctx, a)
+}
+
+// ReplayPrepareVerified matches ReplayPrepare after the caller has already
+// verified a.Changes against a.Digest via VerifyPrepareDigest.
+func (s Store) ReplayPrepareVerified(ctx context.Context, a Action) (*Prepared, error) {
 	state, err := s.Data(ctx, a.Tenant, a.Generation, a.Partition)
 	if err != nil {
 		return nil, err
@@ -74,7 +93,7 @@ func (s Store) ReplayPrepare(ctx context.Context, a Action) (*Prepared, error) {
 	if err := state.validateTransaction(a); err != nil {
 		return nil, err
 	}
-	return state.prepareReceipt(a)
+	return state.prepareReceiptVerified(a)
 }
 
 func (s Store) applyDataState(ctx context.Context, a Action, state DataState) (any, error) {
@@ -96,6 +115,7 @@ func (s Store) applyDataState(ctx context.Context, a Action, state DataState) (a
 		if a.Sequence <= state.Sequence || state.Root != a.Base {
 			return nil, conflict("partition base or transaction sequence changed")
 		}
+		ctx = storage.WithPreparedFileParents(ctx, s.Objects)
 		cache := &treeReadCache{}
 		tree := s.Tree(a.Tenant, a.Generation, a.Partition)
 		tree.cache = cache
@@ -108,6 +128,50 @@ func (s Store) applyDataState(ctx context.Context, a Action, state DataState) (a
 				return nil
 			}
 		}
+		prepared := Prepared{EdgeTypeDelta: map[string]int64{}, Txn: a.Txn, Sequence: a.Sequence, Base: a.Base, Digest: a.Digest}
+		entityPrefix := Key("entity")
+		edgePrefix := Key("edge")
+		var deltaErr error
+		tree.onReplace = func(key string, oldVal, newVal json.RawMessage) {
+			if deltaErr != nil {
+				return
+			}
+			entity := strings.HasPrefix(key, entityPrefix)
+			edge := !entity && strings.HasPrefix(key, edgePrefix)
+			if !entity && !edge {
+				return
+			}
+			delta := int64(0)
+			if len(oldVal) > 0 {
+				delta--
+			}
+			if len(newVal) > 0 {
+				delta++
+			}
+			if entity {
+				prepared.EntityDelta += delta
+				return
+			}
+			prepared.EdgeDelta += delta
+			var edgeTypeOnly struct {
+				Type string `json:"type"`
+			}
+			if len(oldVal) > 0 {
+				if err := json.Unmarshal(oldVal, &edgeTypeOnly); err != nil {
+					deltaErr = err
+					return
+				}
+				prepared.EdgeTypeDelta[edgeTypeOnly.Type]--
+			}
+			if len(newVal) > 0 {
+				edgeTypeOnly.Type = ""
+				if err := json.Unmarshal(newVal, &edgeTypeOnly); err != nil {
+					deltaErr = err
+					return
+				}
+				prepared.EdgeTypeDelta[edgeTypeOnly.Type]++
+			}
+		}
 		maxChanges := MaxChanges
 		if a.Revision >= LargeFragmentRevision {
 			maxChanges = maxFragmentChanges
@@ -116,49 +180,15 @@ func (s Store) applyDataState(ctx context.Context, a Action, state DataState) (a
 		if err != nil {
 			return nil, err
 		}
+		if deltaErr != nil {
+			return nil, deltaErr
+		}
 		if err := s.recordNewPages(ctx, &state, uniqueHashRows(captured), a.Revision); err != nil {
 			return nil, err
 		}
 		readTree := s.Tree(a.Tenant, a.Generation, a.Partition)
 		readTree.cache = cache
-		prepared := Prepared{EdgeTypeDelta: map[string]int64{}, Txn: a.Txn, Sequence: a.Sequence, Base: a.Base, Root: root, Digest: a.Digest}
-		for _, row := range a.Changes {
-			entity := strings.HasPrefix(row.Key, Key("entity"))
-			edge := strings.HasPrefix(row.Key, Key("edge"))
-			if !entity && !edge {
-				continue
-			}
-			previous, found, err := readTree.Get(ctx, a.Base, row.Key)
-			if err != nil {
-				return nil, err
-			}
-			delta := int64(0)
-			if found {
-				delta--
-			}
-			if len(row.Value) > 0 {
-				delta++
-			}
-			if entity {
-				prepared.EntityDelta += delta
-			} else {
-				prepared.EdgeDelta += delta
-				if found {
-					var record graph.Edge
-					if err := json.Unmarshal(previous, &record); err != nil {
-						return nil, err
-					}
-					prepared.EdgeTypeDelta[record.Type]--
-				}
-				if len(row.Value) > 0 {
-					var record graph.Edge
-					if err := json.Unmarshal(row.Value, &record); err != nil {
-						return nil, err
-					}
-					prepared.EdgeTypeDelta[record.Type]++
-				}
-			}
-		}
+		prepared.Root = root
 		prepared.HashBuckets, err = readTree.LogicalBuckets(ctx, root, a.Changes)
 		if err != nil {
 			return nil, err
@@ -195,7 +225,13 @@ func (s Store) applyDataState(ctx context.Context, a Action, state DataState) (a
 }
 
 func samePrepared(a, b Prepared) bool {
-	left, _ := json.Marshal(a)
-	right, _ := json.Marshal(b)
-	return string(left) == string(right)
+	return a.Txn == b.Txn &&
+		a.Sequence == b.Sequence &&
+		a.Base == b.Base &&
+		a.Root == b.Root &&
+		a.Digest == b.Digest &&
+		a.EntityDelta == b.EntityDelta &&
+		a.EdgeDelta == b.EdgeDelta &&
+		maps.Equal(a.EdgeTypeDelta, b.EdgeTypeDelta) &&
+		maps.Equal(a.HashBuckets, b.HashBuckets)
 }

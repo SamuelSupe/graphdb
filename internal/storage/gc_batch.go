@@ -78,7 +78,8 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 			return report, err
 		}
 		next := batch.Checkpoint.NextCursor
-		if !gcCursorAdvanced(options.CheckpointCursor, next) {
+		progressedMidTask := !options.DryRun && next != "" && next == options.CheckpointCursor && batch.Checkpoint.Deleted > 0
+		if !progressedMidTask && !gcCursorAdvanced(options.CheckpointCursor, next) {
 			return report, fmt.Errorf("gc checkpoint did not advance from %q", options.CheckpointCursor)
 		}
 		if options.RunBudget > 0 && time.Since(started) >= options.RunBudget {
@@ -171,6 +172,8 @@ func mergeGCReport(total *GCReport, batch GCReport) {
 	total.DeletedImportSources += batch.DeletedImportSources
 	total.DeletedIndexTasks += batch.DeletedIndexTasks
 	total.DeletedEntityRecords += batch.DeletedEntityRecords
+	total.DeletedCoordinatorManifests += batch.DeletedCoordinatorManifests
+	total.DeletedWriteContexts += batch.DeletedWriteContexts
 	total.ReaderWatermarkVersion = batch.ReaderWatermarkVersion
 	total.ReaderWatermarkReaders = batch.ReaderWatermarkReaders
 	total.ReaderWatermarkIgnored = batch.ReaderWatermarkIgnored

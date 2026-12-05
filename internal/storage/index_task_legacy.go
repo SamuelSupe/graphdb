@@ -38,7 +38,7 @@ func (s *TenantStore) GetIndexTask(ctx context.Context, tenantID string, taskID 
 	}
 	if task, err := s.getTaskObject(ctx, tenantID, taskID); err == nil {
 		if task.Type != TaskTypeIndexRebuild {
-			return IndexTask{}, fmt.Errorf("task %q is not an index rebuild", taskID)
+			return IndexTask{}, fmt.Errorf("%w: task %q is not an index rebuild", ErrNotFound, taskID)
 		}
 		task = s.reconcileInactiveTask(ctx, task)
 		s.rememberTaskState(task)

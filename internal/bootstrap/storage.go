@@ -69,7 +69,7 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 	})
 	storage.ConfigureParquetDecodeMaxConcurrent(cfg.ParquetDecodeMaxConcurrent)
 	objects = storage.NewMeteredObjectStore(objects, pressure, nil)
-	if cfg.WriterObjectCache && (cfg.Mode == "all" || cfg.Mode == "writer") {
+	if cfg.WriterObjectCache && (cfg.Mode == "" || cfg.Mode == "all" || cfg.Mode == "writer") {
 		objects = storage.NewWriterObjectCache(objects, cfg.WriterObjectCacheConfig())
 	}
 

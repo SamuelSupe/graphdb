@@ -3,6 +3,7 @@ package parquetio
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 )
 
@@ -30,9 +31,16 @@ func ValueFromAny(value any) (Value, error) {
 	case bool:
 		return Value{Kind: parquetValueKindBool, BoolValue: typed}, nil
 	case float64:
+		if math.IsNaN(typed) || math.IsInf(typed, 0) {
+			return Value{}, fmt.Errorf("non-finite float value")
+		}
 		return Value{Kind: parquetValueKindNumber, FloatValue: typed}, nil
 	case float32:
-		return Value{Kind: parquetValueKindNumber, FloatValue: float64(typed)}, nil
+		v := float64(typed)
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return Value{}, fmt.Errorf("non-finite float value")
+		}
+		return Value{Kind: parquetValueKindNumber, FloatValue: v}, nil
 	case int:
 		return Value{Kind: parquetValueKindNumber, FloatValue: float64(typed)}, nil
 	case int64:
@@ -41,6 +49,9 @@ func ValueFromAny(value any) (Value, error) {
 		parsed, err := strconv.ParseFloat(string(typed), 64)
 		if err != nil {
 			return Value{}, err
+		}
+		if math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+			return Value{}, fmt.Errorf("non-finite float value")
 		}
 		return Value{Kind: parquetValueKindNumber, FloatValue: parsed}, nil
 	default:

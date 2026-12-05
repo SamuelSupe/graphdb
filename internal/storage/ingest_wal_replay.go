@@ -1,6 +1,8 @@
 package storage
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -140,11 +142,11 @@ func scanIngestWALSegment(path string, isLast bool, previousLSN uint64, replay f
 		}
 		return 0, 0, fmt.Errorf("%w: %s at %s:%d", ErrIngestWALCorrupt, reason, path, at)
 	}
-	checksumTable := crc32.MakeTable(crc32.Castagnoli)
+	reader := bufio.NewReaderSize(file, 256<<10)
+	var header [ingestWALHeaderBytes]byte
 	for offset < size {
 		recordOffset := offset
-		header := make([]byte, ingestWALHeaderBytes)
-		read, readErr := io.ReadFull(file, header)
+		read, readErr := io.ReadFull(reader, header[:])
 		if readErr != nil {
 			if !errors.Is(readErr, io.ErrUnexpectedEOF) {
 				return 0, 0, fmt.Errorf("read WAL header: %w", readErr)
@@ -162,7 +164,7 @@ func scanIngestWALSegment(path string, isLast bool, previousLSN uint64, replay f
 			return badTail(recordOffset, "invalid record metadata", false)
 		}
 		body := make([]byte, int(payloadBytes)+ingestWALChecksumBytes)
-		read, readErr = io.ReadFull(file, body)
+		read, readErr = io.ReadFull(reader, body)
 		if readErr != nil {
 			if !errors.Is(readErr, io.ErrUnexpectedEOF) && !errors.Is(readErr, io.EOF) {
 				return 0, 0, fmt.Errorf("read WAL payload: %w", readErr)
@@ -172,7 +174,7 @@ func scanIngestWALSegment(path string, isLast bool, previousLSN uint64, replay f
 		offset += int64(read)
 		payload := body[:payloadBytes]
 		wantCRC := binary.BigEndian.Uint32(body[payloadBytes:])
-		checksum := crc32.Update(crc32.Checksum(header, checksumTable), checksumTable, payload)
+		checksum := crc32.Update(crc32.Checksum(header[:], ingestWALCRCTable), ingestWALCRCTable, payload)
 		if checksum != wantCRC {
 			return badTail(recordOffset, "checksum mismatch", false)
 		}
@@ -220,9 +222,25 @@ func encodeIngestWALFrame(kind IngestWALRecordType, lsn uint64, payload []byte) 
 	checksumOffset := ingestWALHeaderBytes + len(payload)
 	binary.BigEndian.PutUint32(
 		frame[checksumOffset:],
-		crc32.Checksum(frame[:checksumOffset], crc32.MakeTable(crc32.Castagnoli)),
+		crc32.Checksum(frame[:checksumOffset], ingestWALCRCTable),
 	)
 	return frame
+}
+
+func appendIngestWALFrame(buf *bytes.Buffer, kind IngestWALRecordType, lsn uint64, payload []byte) {
+	var header [ingestWALHeaderBytes]byte
+	copy(header[:4], ingestWALMagic)
+	binary.BigEndian.PutUint16(header[4:6], ingestWALFormatVersion)
+	header[6] = byte(kind)
+	binary.BigEndian.PutUint64(header[8:16], lsn)
+	binary.BigEndian.PutUint32(header[16:20], uint32(len(payload)))
+	crc := crc32.Update(crc32.Checksum(header[:], ingestWALCRCTable), ingestWALCRCTable, payload)
+	var trailer [ingestWALChecksumBytes]byte
+	binary.BigEndian.PutUint32(trailer[:], crc)
+	buf.Grow(ingestWALHeaderBytes + len(payload) + ingestWALChecksumBytes)
+	_, _ = buf.Write(header[:])
+	_, _ = buf.Write(payload)
+	_, _ = buf.Write(trailer[:])
 }
 
 func validIngestWALRecordType(kind IngestWALRecordType) bool {
@@ -257,13 +275,4 @@ func parseIngestWALSegmentName(name string) (uint64, bool) {
 	}
 	value, err := strconv.ParseUint(base, 10, 64)
 	return value, err == nil && value > 0
-}
-
-func syncDirectory(path string) error {
-	dir, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return syncStorageFile(dir)
 }

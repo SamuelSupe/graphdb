@@ -1,9 +1,6 @@
 package storage
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"sort"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
@@ -40,20 +37,19 @@ func secondaryIndexSpecContentHashMatches(index SecondaryIndex, spec IndexSpec) 
 }
 
 func indexContentHash(value any) string {
-	data, err := json.Marshal(value)
+	hash, err := codec.HashJSON(value)
 	if err != nil {
 		return ""
 	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
+	return hash
 }
 
 func objectSchemaHash(value any) string {
-	data, err := json.Marshal(value)
+	hash, err := codec.HashJSON(value)
 	if err != nil {
 		return ""
 	}
-	return codec.ContentHash(data)
+	return hash
 }
 
 func secondaryIndexContentHash(index SecondaryIndex) string {

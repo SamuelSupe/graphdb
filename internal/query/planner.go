@@ -1,10 +1,8 @@
 package query
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"math"
-	"strings"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
@@ -152,14 +150,14 @@ func planMatch(plan *Plan, g *graph.Graph, request Request, stats PlannerStats) 
 				continue
 			}
 			count, source := estimateIndexCount(g, request.Kind, field, values, stats)
-			if count < best.count {
+			if count < best.count || (count == best.count && (best.field == "" || field < best.field)) {
 				best = indexChoice{field: field, op: op, values: values, count: count, source: source}
 			}
 			continue
 		}
 		if indexScanFilterSupported(filter) && scalarIndexCoversField(g, request.Kind, field) {
 			count, source := estimateIndexScanCount(g, request.Kind, field, stats)
-			if count < bestScan.count {
+			if count < bestScan.count || (count == bestScan.count && (bestScan.field == "" || field < bestScan.field)) {
 				bestScan = indexChoice{field: field, op: "scan", count: count, source: source}
 			}
 		}
@@ -326,6 +324,22 @@ func estimateTraversalCost(g *graph.Graph, request Request, stats PlannerStats) 
 	}
 	cost := 0
 	level := 1
+	if len(request.Path.Steps) == 0 {
+		fanout := estimateFanout(g, request, stats)
+		if fanout >= 1 {
+			for i := 0; i < depth; i++ {
+				if level > edgeCap/fanout {
+					return edgeCap
+				}
+				level *= fanout
+				if cost > edgeCap-level {
+					return edgeCap
+				}
+				cost += level
+			}
+		}
+		return max(cost, 1)
+	}
 	fanouts := map[string]int{}
 	for i := 0; i < depth; i++ {
 		levelRequest := requestForPathLevel(request, i)
@@ -543,11 +557,7 @@ func estimateEdgeShardTotal(stats PlannerStats, allowed map[string]struct{}) int
 }
 
 func plannerEdgeShardID(from string) string {
-	if from == "" {
-		return "default"
-	}
-	sum := sha256.Sum256([]byte(strings.ToLower(from)))
-	return fmt.Sprintf("%02x", int(sum[0])%64)
+	return graph.EntityStorageShard(from)
 }
 
 func directionDetail(request Request) string {
@@ -561,10 +571,11 @@ func directionDetail(request Request) string {
 // Scalar postings omit arrays and objects, while range predicates can compare
 // their textual form. Without the graph's schema or values, use entity pages.
 func scalarIndexCoversField(g *graph.Graph, kind, field string) bool {
-	fields, _ := g.EffectiveFields(kind)
-	switch fields[field].Type {
-	case "string", "number", "bool":
-		return true
+	if fieldType, ok := g.FieldType(kind, field); ok {
+		switch fieldType {
+		case "string", "number", "bool":
+			return true
+		}
 	}
 	return g.ScalarIndexCoversField(kind, field)
 }

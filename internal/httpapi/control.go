@@ -1,8 +1,11 @@
 package httpapi
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -103,7 +106,7 @@ func (s *Server) writerLease(w http.ResponseWriter, r *http.Request) {
 	}
 	lease, err := s.Store.GetWriterLease(r.Context(), tenantID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, err.Error())
+		writeStorageError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, lease)
@@ -116,7 +119,7 @@ func (s *Server) readerLag(w http.ResponseWriter, r *http.Request) {
 	}
 	report, err := s.readerFreshnessReport(r, tenantID)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeStorageError(w, err)
 		return
 	}
 	s.recordReaderHeartbeat(r, report)
@@ -130,16 +133,17 @@ func (s *Server) readerFleetReadiness(w http.ResponseWriter, r *http.Request) {
 	}
 	report, err := s.readerFreshnessReport(r, tenantID)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeStorageError(w, err)
 		return
 	}
 	if err := s.recordReaderHeartbeat(r, report); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeStorageError(w, err)
 		return
 	}
+	query := r.URL.Query()
 	targetVersion := report.ManifestVersion
 	strictVersion := false
-	if raw := r.URL.Query().Get("min_version"); raw != "" {
+	if raw := query.Get("min_version"); raw != "" {
 		parsed, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || parsed < 0 {
 			writeError(w, http.StatusBadRequest, "min_version must be a non-negative integer")
@@ -148,19 +152,19 @@ func (s *Server) readerFleetReadiness(w http.ResponseWriter, r *http.Request) {
 		targetVersion = parsed
 		strictVersion = true
 	}
-	minReady := queryInt(r, "min_ready", 1)
+	minReady := queryIntValue(query, "min_ready", 1)
 	if minReady < 1 {
 		writeError(w, http.StatusBadRequest, "min_ready must be >= 1")
 		return
 	}
-	maxStalenessMS := int64(queryInt(r, "max_staleness_ms", 30000))
+	maxStalenessMS := int64(queryIntValue(query, "max_staleness_ms", 30000))
 	if maxStalenessMS < 0 {
 		writeError(w, http.StatusBadRequest, "max_staleness_ms must be non-negative")
 		return
 	}
 	readiness, err := s.readerFleetReadinessReport(r, tenantID, targetVersion, minReady, maxStalenessMS, strictVersion)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeStorageError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, readiness)
@@ -173,10 +177,14 @@ func (s *Server) readerTrafficGate(w http.ResponseWriter, r *http.Request) {
 	}
 	report, err := s.readerTrafficGateReport(r, tenantID)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeStorageError(w, err)
 		return
 	}
 	if err := s.recordReaderHeartbeat(r, report.Freshness); err != nil {
+		if r.Context().Err() != nil {
+			writeRequestError(w, r.Context().Err())
+			return
+		}
 		report.ServeTraffic = false
 		report.Status = "draining"
 		report.Reason = "heartbeat_write_failed"
@@ -195,22 +203,23 @@ func (s *Server) readerTrafficGateReport(r *http.Request, tenantID string) (Read
 	if err != nil {
 		return ReaderTrafficGateReport{}, err
 	}
+	query := r.URL.Query()
 	targetVersion := freshness.ManifestVersion
 	hasMinVersion := false
-	if raw := r.URL.Query().Get("min_version"); raw != "" {
+	if raw := query.Get("min_version"); raw != "" {
 		hasMinVersion = true
 		parsed, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || parsed < 0 {
-			return ReaderTrafficGateReport{}, fmt.Errorf("min_version must be a non-negative integer")
+			return ReaderTrafficGateReport{}, fmt.Errorf("%w: min_version must be a non-negative integer", storage.ErrInvalidArgument)
 		}
 		targetVersion = parsed
 	}
-	maxStalenessMS := int64(queryInt(r, "max_staleness_ms", 30000))
+	maxStalenessMS := int64(queryIntValue(query, "max_staleness_ms", 30000))
 	if maxStalenessMS < 0 {
-		return ReaderTrafficGateReport{}, fmt.Errorf("max_staleness_ms must be non-negative")
+		return ReaderTrafficGateReport{}, fmt.Errorf("%w: max_staleness_ms must be non-negative", storage.ErrInvalidArgument)
 	}
-	allowStale := r.URL.Query().Get("allow_stale") == "true"
-	refresh := r.URL.Query().Get("refresh") != "false"
+	allowStale := query.Get("allow_stale") == "true"
+	refresh := query.Get("refresh") != "false"
 	refreshAttempt := false
 	refreshSuccess := false
 	if refresh && !allowStale && s.Cache != nil && freshness.VisibleVersion < targetVersion {
@@ -219,13 +228,16 @@ func (s *Server) readerTrafficGateReport(r *http.Request, tenantID string) (Read
 		refreshErr := s.Cache.WithReadOnlyGraphAtLeast(refreshCtx, tenantID, targetVersion, func(*graph.Graph, storage.Manifest) error { return nil })
 		refreshCancel()
 		if refreshErr != nil {
+			if r.Context().Err() != nil {
+				return ReaderTrafficGateReport{}, r.Context().Err()
+			}
 			return ReaderTrafficGateReport{
 				TenantID:       tenantID,
 				CheckedAt:      freshness.CheckedAt,
 				ServeTraffic:   false,
 				Status:         "draining",
 				Reason:         "refresh_failed",
-				Message:        refreshErr.Error(),
+				Message:        sanitizeRefreshError(refreshErr),
 				TargetVersion:  targetVersion,
 				MaxStalenessMS: maxStalenessMS,
 				AllowStale:     allowStale,
@@ -635,8 +647,8 @@ func (s *Server) runGC(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, report)
 }
 
-func queryInt(r *http.Request, name string, fallback int) int {
-	raw := r.URL.Query().Get(name)
+func queryIntValue(query url.Values, name string, fallback int) int {
+	raw := query.Get(name)
 	if raw == "" {
 		return fallback
 	}
@@ -645,4 +657,19 @@ func queryInt(r *http.Request, name string, fallback int) int {
 		return -1
 	}
 	return value
+}
+
+func sanitizeRefreshError(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "reader catchup timed out"
+	case errors.Is(err, storage.ErrReaderLoadBusy):
+		return "reader load capacity reached"
+	case errors.Is(err, storage.ErrObjectStoreUnavailable):
+		return "object store unavailable"
+	case errors.Is(err, storage.ErrNotFound):
+		return "tenant data not found"
+	default:
+		return "reader refresh failed"
+	}
 }

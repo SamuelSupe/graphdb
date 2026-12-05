@@ -2,7 +2,6 @@ package ha
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +28,7 @@ func (a *Application) partitionStoreFor(objects storage.ObjectStore) partition.S
 
 type graphDescriptor struct {
 	graph partition.Graph
+	data  []byte
 	etag  string
 	err   error
 }
@@ -38,24 +38,36 @@ func (a *Application) graphDescriptor(ctx context.Context, tenant string) (parti
 	return entry.graph, entry.err
 }
 
+func (a *Application) graphDescriptorLocked(ctx context.Context, tenant string) (partition.Graph, error) {
+	entry := a.cachedGraphDescriptorLocked(ctx, tenant)
+	return entry.graph, entry.err
+}
+
 func (a *Application) cachedGraphDescriptor(ctx context.Context, tenant string) graphDescriptor {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	a.graphCacheMu.Lock()
-	defer a.graphCacheMu.Unlock()
+	return a.cachedGraphDescriptorLocked(ctx, tenant)
+}
+
+func (a *Application) cachedGraphDescriptorLocked(ctx context.Context, tenant string) graphDescriptor {
+	a.graphCacheMu.RLock()
 	if entry, ok := a.graphCache[tenant]; ok {
+		a.graphCacheMu.RUnlock()
 		return entry
 	}
-	g, err := a.partitionStore().GetGraph(ctx, tenant)
+	a.graphCacheMu.RUnlock()
+	g, raw, digest, err := a.partitionStore().GetGraphRaw(ctx, tenant)
 	entry := graphDescriptor{graph: g, err: err}
 	if err == nil {
-		data, marshalErr := json.Marshal(g)
-		if marshalErr != nil {
-			return graphDescriptor{err: marshalErr}
-		}
-		entry.etag = fmt.Sprintf(`"%x"`, sha256.Sum256(data))
+		entry.data = raw
+		entry.etag = `"` + digest + `"`
 	} else if !errors.Is(err, storage.ErrNotFound) {
 		return entry
+	}
+	a.graphCacheMu.Lock()
+	if existing, ok := a.graphCache[tenant]; ok {
+		a.graphCacheMu.Unlock()
+		return existing
 	}
 	if a.graphCache == nil {
 		a.graphCache = make(map[string]graphDescriptor)
@@ -67,6 +79,7 @@ func (a *Application) cachedGraphDescriptor(ctx context.Context, tenant string) 
 		}
 	}
 	a.graphCache[tenant] = entry
+	a.graphCacheMu.Unlock()
 	return entry
 }
 
@@ -163,9 +176,9 @@ func (c *Cluster) partitionAction(ctx context.Context, action partition.Action) 
 		}
 	}
 	if action.Operation == "data_move_install" {
-		c.App.mu.RLock()
-		verified, err := c.App.partitionStore().VerifyMoveStep(ctx, action)
-		c.App.mu.RUnlock()
+		readCtx, release := c.App.readContext(ctx, func() {})
+		verified, err := c.App.partitionStore().VerifyMoveStep(readCtx, action)
+		release()
 		if err != nil {
 			return nil, err
 		}
@@ -182,33 +195,8 @@ func (c *Cluster) partitionAction(ctx context.Context, action partition.Action) 
 	if action.Operation == "pin" || strings.HasPrefix(action.Operation, "graph_move_") || strings.HasPrefix(action.Operation, "graph_gc_") {
 		action.At = cmd.At
 	}
-	action.Revision = partition.ActionRevision
-	if c.config.Protocol >= partition.CompactIngestProtocol && (action.Operation == "begin" || action.Operation == "graph_gc_begin") {
-		action.Revision = partition.InputGCRevision
-	}
-	if c.config.Protocol >= partition.BatchProtocol && action.Operation == "begin" {
-		action.Revision = partition.BatchGCRevision
-	}
-	if c.config.Protocol >= partition.BufferedGCProtocol && action.Operation == "data_gc_begin" {
-		action.Revision = partition.BufferedGCRevision
-	}
-	if c.config.Protocol >= partition.BalancedLeafProtocol && action.Operation == "prepare" {
-		action.Revision = partition.BalancedLeafRevision
-	}
-	if c.config.Protocol >= partition.LargeFragmentProtocol && action.Operation == "prepare" {
-		action.Revision = partition.LargeFragmentRevision
-	}
-	if c.config.Protocol >= partition.BalancedBranchProtocol && action.Operation == "prepare" {
-		action.Revision = partition.BalancedBranchRevision
-	}
-	if c.config.Protocol >= partition.MutationBudgetRestartProtocol && action.Operation == "complete" {
-		action.Revision = partition.MutationBudgetRestartRevision
-	}
-	if recoveryGCStart(action) {
-		if c.config.Protocol < partition.RecoveryGCProtocol {
-			return nil, fmt.Errorf("%w: snapshot recovery GC requires Raft protocol %d", storage.ErrConflict, partition.RecoveryGCProtocol)
-		}
-		action.Revision = partition.RecoveryGCRevision
+	if err := c.assignPartitionActionRevision(&action, partition.ActionRevision); err != nil {
+		return nil, err
 	}
 	if c.config.Protocol >= partition.PlannedGCProtocol && action.Operation == "data_gc_step" && action.Purpose != "cancel" && state.GC != nil && state.GC.Phase == "sweep" {
 		if err := c.planGCStep(ctx, &action, state); err != nil {
@@ -251,6 +239,46 @@ func (c *Cluster) partitionAction(ctx context.Context, action partition.Action) 
 	return c.propose(ctx, cmd)
 }
 
+func (c *Cluster) assignPartitionActionRevision(action *partition.Action, baseRevision int) error {
+	action.Revision = baseRevision
+	proto := c.config.Protocol
+	switch action.Operation {
+	case "begin":
+		if proto >= partition.BatchProtocol {
+			action.Revision = partition.BatchGCRevision
+		} else if proto >= partition.CompactIngestProtocol {
+			action.Revision = partition.InputGCRevision
+		}
+	case "graph_gc_begin":
+		if proto >= partition.CompactIngestProtocol {
+			action.Revision = partition.InputGCRevision
+		}
+	case "data_gc_begin":
+		if proto >= partition.BufferedGCProtocol {
+			action.Revision = partition.BufferedGCRevision
+		}
+	case "prepare":
+		if proto >= partition.BalancedBranchProtocol {
+			action.Revision = partition.BalancedBranchRevision
+		} else if proto >= partition.LargeFragmentProtocol {
+			action.Revision = partition.LargeFragmentRevision
+		} else if proto >= partition.BalancedLeafProtocol {
+			action.Revision = partition.BalancedLeafRevision
+		}
+	case "complete":
+		if proto >= partition.MutationBudgetRestartProtocol {
+			action.Revision = partition.MutationBudgetRestartRevision
+		}
+	}
+	if recoveryGCStart(*action) {
+		if proto < partition.RecoveryGCProtocol {
+			return fmt.Errorf("%w: snapshot recovery GC requires Raft protocol %d", storage.ErrConflict, partition.RecoveryGCProtocol)
+		}
+		action.Revision = partition.RecoveryGCRevision
+	}
+	return nil
+}
+
 func snapshotBudgetRejected(err error) bool {
 	return errors.Is(err, replication.ErrSnapshotTooLarge) && !errors.Is(err, replication.ErrOutcomeUnknown)
 }
@@ -263,12 +291,17 @@ func (c *Cluster) replayPartitionPrepares(ctx context.Context, actions []partiti
 	if err := c.Node.ReadBarrier(ctx); err != nil {
 		return nil, err
 	}
-	c.App.mu.RLock()
-	defer c.App.mu.RUnlock()
+	for _, action := range actions {
+		if err := partition.VerifyPrepareDigest(action); err != nil {
+			return nil, err
+		}
+	}
+	readCtx, release := c.App.readContext(ctx, func() {})
+	defer release()
 	store := c.App.partitionStore()
 	receipts := make([]partition.Prepared, len(actions))
 	for i, action := range actions {
-		receipt, err := store.ReplayPrepare(ctx, action)
+		receipt, err := store.ReplayPrepareVerified(readCtx, action)
 		if err != nil || receipt == nil {
 			return nil, err
 		}
@@ -325,7 +358,8 @@ func (c *Cluster) registerPartitionRoutes(mux *http.ServeMux) {
 		}
 		out := entry.graph
 		etag := entry.etag
-		if out.ReadLease != nil && !time.Now().UTC().Add(partition.MaxQueryLifetime).Before(out.ReadLease.ExpiresAt) {
+		stripLease := out.ReadLease != nil && !time.Now().UTC().Add(partition.MaxQueryLifetime).Before(out.ReadLease.ExpiresAt)
+		if stripLease {
 			out.ReadLease = nil
 			etag = strings.TrimSuffix(etag, `"`) + `-nolease"`
 		}
@@ -335,6 +369,10 @@ func (c *Cluster) registerPartitionRoutes(mux *http.ServeMux) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if !stripLease && len(entry.data) > 0 {
+			_, _ = w.Write(entry.data)
+			return
+		}
 		json.NewEncoder(w).Encode(out)
 	})
 	mux.HandleFunc("GET /cluster/graph/transactions/{tenant}/{identity}", func(w http.ResponseWriter, r *http.Request) {
@@ -417,9 +455,9 @@ func (c *Cluster) registerPartitionRoutes(mux *http.ServeMux) {
 			http.Error(w, "invalid graph input reference", http.StatusBadRequest)
 			return
 		}
-		c.App.mu.RLock()
-		data, err := c.App.partitionStore().Input(r.Context(), input.Tenant, input.Generation, input.Inputs[0])
-		c.App.mu.RUnlock()
+		readCtx, release := c.App.readContext(r.Context(), func() {})
+		data, err := c.App.partitionStore().Input(readCtx, input.Tenant, input.Generation, input.Inputs[0])
+		release()
 		if err != nil {
 			c.partitionError(w, err)
 			return
@@ -450,12 +488,12 @@ func (c *Cluster) registerPartitionRoutes(mux *http.ServeMux) {
 			return
 		}
 		read := func() (any, error) {
-			c.App.mu.RLock()
-			defer c.App.mu.RUnlock()
+			readCtx, release := c.App.readContext(r.Context(), func() {})
+			defer release()
 			if isBatch {
-				return c.App.partitionStore().ReadBatch(r.Context(), batch)
+				return c.App.partitionStore().ReadBatch(readCtx, batch)
 			}
-			return c.App.partitionStore().Read(r.Context(), input)
+			return c.App.partitionStore().Read(readCtx, input)
 		}
 		result, err := read()
 		// The home group already selected an immutable root. A successful
@@ -506,6 +544,17 @@ func partitionErrorStatus(err error) (int, string) {
 
 func (c *Cluster) partitionError(w http.ResponseWriter, err error) {
 	status, code := partitionErrorStatus(err)
+	if code == "shard_unavailable" {
+		var pressure *storage.BackpressureError
+		if errors.Is(err, replication.ErrNotLeader) ||
+			errors.Is(err, replication.ErrUnavailable) ||
+			errors.Is(err, replication.ErrOutcomeUnknown) ||
+			errors.Is(err, context.DeadlineExceeded) ||
+			errors.As(err, &pressure) {
+			c.writeError(w, err)
+			return
+		}
+	}
 	w.Header().Set("X-GraphDB-Error-Code", code)
 	data, _ := resultJSON(status, map[string]any{"code": code, "error": err.Error(), "retryable": status == 503 || status == 429 || code == "graph_layout_changed" || code == "graph_input_expired"})
 	writeResult(w, data)

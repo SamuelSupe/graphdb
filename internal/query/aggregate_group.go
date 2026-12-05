@@ -55,43 +55,48 @@ func (a *groupAccumulator) add(result Result) error {
 	if a == nil {
 		return nil
 	}
-	group, err := a.groupForValues(func(field string) any { return resultValue(result, field) })
+	group, err := a.groupForRow(nil, &result)
 	if err != nil {
 		return err
 	}
-	return group.acc.add(result)
+	return group.acc.addRow(nil, &result)
 }
 
 func (a *groupAccumulator) addEntity(entity *graph.Entity) error {
 	if a == nil {
 		return nil
 	}
-	group, err := a.groupForValues(func(field string) any { return entityValue(entity, field) })
+	group, err := a.groupForRow(entity, nil)
 	if err != nil {
 		return err
 	}
-	return group.acc.addEntity(entity)
+	return group.acc.addRow(entity, nil)
 }
 
-func (a *groupAccumulator) groupForValues(valueFor func(string) any) (*aggregateGroupState, error) {
+func (a *groupAccumulator) groupForRow(entity *graph.Entity, result *Result) (*aggregateGroupState, error) {
 	for i, field := range a.groupBy {
-		val := valueFor(field)
+		var val any
+		if entity != nil {
+			val = entityValue(entity, field)
+		} else {
+			val = resultValue(*result, field)
+		}
 		if text, ok := val.(string); ok && len(text) > maxAggregateKeyBytes {
 			return nil, fmt.Errorf("%w: group_by key exceeds %d bytes", ErrLimitExceeded, maxAggregateKeyBytes)
 		}
 		a.row[2*i+1] = val
 	}
-	identity, err := a.groupIdentity()
+	identityBytes, err := a.groupIdentityBytes()
 	if err != nil {
 		return nil, err
 	}
-	if group := a.groups[identity]; group != nil {
+	if group := a.groups[string(identityBytes)]; group != nil {
 		return group, nil
 	}
 	if len(a.groups) >= maxAggregateBuckets || *a.remaining == 0 {
 		return nil, fmt.Errorf("%w: group_by supports at most %d buckets", ErrLimitExceeded, maxAggregateBuckets)
 	}
-	cost := len(identity) * 2
+	cost := len(identityBytes) * 2
 	if a.remainingBytes != nil {
 		if *a.remainingBytes < cost {
 			return nil, fmt.Errorf("%w: group_by key memory exceeds %d bytes", ErrLimitExceeded, maxAggregateTotalKeyBytes)
@@ -103,14 +108,15 @@ func (a *groupAccumulator) groupForValues(valueFor func(string) any) (*aggregate
 	for i, field := range a.groupBy {
 		key[field] = cloneGroupKeyValue(a.row[i*2+1])
 	}
-	group := &aggregateGroupState{key: key, acc: newAggregateAccumulator(a.specs)}
-	group.acc.remaining = a.remaining
-	group.acc.remainingBytes = a.remainingBytes
-	a.groups[identity] = group
+	group := &aggregateGroupState{
+		key: key,
+		acc: newAggregateAccumulatorWithLimits(a.specs, a.remaining, a.remainingBytes),
+	}
+	a.groups[string(identityBytes)] = group
 	return group, nil
 }
 
-func (a *groupAccumulator) groupIdentity() (string, error) {
+func (a *groupAccumulator) groupIdentityBytes() ([]byte, error) {
 	encoded := append(a.encoded[:0], '[')
 	for i, value := range a.row {
 		if i != 0 {
@@ -123,28 +129,28 @@ func (a *groupAccumulator) groupIdentity() (string, error) {
 			if err != nil {
 				formatted := fmt.Sprintf("%#v", a.row)
 				if len(formatted) > maxAggregateKeyBytes {
-					return "", fmt.Errorf("%w: group_by key exceeds %d bytes", ErrLimitExceeded, maxAggregateKeyBytes)
+					return nil, fmt.Errorf("%w: group_by key exceeds %d bytes", ErrLimitExceeded, maxAggregateKeyBytes)
 				}
-				return formatted, nil
+				return []byte(formatted), nil
 			}
 			if len(data) > maxAggregateKeyBytes {
-				return "", fmt.Errorf("%w: group_by key exceeds %d bytes", ErrLimitExceeded, maxAggregateKeyBytes)
+				return nil, fmt.Errorf("%w: group_by key exceeds %d bytes", ErrLimitExceeded, maxAggregateKeyBytes)
 			}
-			return string(data), nil
+			return data, nil
 		}
 		if len(next) > maxAggregateKeyBytes {
 			a.encoded = encoded[:0]
-			return "", fmt.Errorf("%w: group_by key exceeds %d bytes", ErrLimitExceeded, maxAggregateKeyBytes)
+			return nil, fmt.Errorf("%w: group_by key exceeds %d bytes", ErrLimitExceeded, maxAggregateKeyBytes)
 		}
 		encoded = next
 	}
 	encoded = append(encoded, ']')
 	if len(encoded) > maxAggregateKeyBytes {
 		a.encoded = encoded[:0]
-		return "", fmt.Errorf("%w: group_by key exceeds %d bytes", ErrLimitExceeded, maxAggregateKeyBytes)
+		return nil, fmt.Errorf("%w: group_by key exceeds %d bytes", ErrLimitExceeded, maxAggregateKeyBytes)
 	}
 	a.encoded = encoded
-	return string(a.encoded), nil
+	return a.encoded, nil
 }
 
 // Keep the same JSON bytes used to order groups. Encoding cases that need

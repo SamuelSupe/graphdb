@@ -80,22 +80,6 @@ func (l *PersistedIndexLookup) InEdges(ctx context.Context, to string, allowed m
 	return edges, true, nil
 }
 
-func uniqueEdgesByID(edges []graph.Edge) []graph.Edge {
-	if len(edges) < 2 {
-		return edges
-	}
-	seen := map[string]struct{}{}
-	out := edges[:0]
-	for _, edge := range edges {
-		if _, ok := seen[edge.ID]; ok {
-			continue
-		}
-		seen[edge.ID] = struct{}{}
-		out = append(out, edge)
-	}
-	return out
-}
-
 func (l *PersistedIndexLookup) GetEntity(ctx context.Context, id string, fields []string) (graph.Entity, bool, error) {
 	if l == nil || l.Catalog.Version != l.Version {
 		return graph.Entity{}, false, nil

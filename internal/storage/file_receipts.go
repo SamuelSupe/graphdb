@@ -190,10 +190,12 @@ func (s *FileStore) deletePackedReceipt(ctx context.Context, key string, conditi
 		}
 		return err
 	}
-	if _, statErr := os.Stat(dbPath); os.IsNotExist(statErr) {
+	if info, statErr := os.Lstat(dbPath); os.IsNotExist(statErr) {
 		return checkCondition(condition, "", false)
 	} else if statErr != nil {
 		return statErr
+	} else if !info.Mode().IsRegular() {
+		return ErrReceiptStoreUnavailable
 	}
 	deleted := false
 	err = s.withReceiptDB(ctx, location.database, true, func(db *bolt.DB) error {

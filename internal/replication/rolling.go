@@ -94,21 +94,97 @@ func (n *Node) endProposal() {
 	n.mu.Unlock()
 }
 
+func drainAndClose(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 4096))
+	_ = body.Close()
+}
+
+func (n *Node) newPeerRequest(ctx context.Context, method, address, endpoint string, body io.Reader) (*http.Request, error) {
+	request, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(address, "/")+endpoint, body)
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Authorization", "Bearer "+n.cfg.Token)
+	request.Header.Set("X-Raft-Cluster", n.cfg.ClusterID)
+	return request, nil
+}
+
+func (n *Node) localPeerStatus() PeerStatus {
+	n.mu.Lock()
+	failure := n.failure
+	snapshotFailure := n.snapshotFailure
+	n.mu.Unlock()
+	raftStatus := n.raft.Status()
+	leader := n.leader.Load()
+	draining := n.draining.Load()
+	status := PeerStatus{
+		ID:             n.cfg.ID,
+		ClusterID:      n.cfg.ClusterID,
+		LeaderID:       leader,
+		Commit:         raftStatus.Commit,
+		Applied:        n.applied.Load(),
+		Protocol:       n.protocolVersion(),
+		Draining:       draining,
+		Ready:          failure == nil && n.ctx.Err() == nil && leader == n.cfg.ID && !draining,
+		SnapshotIndex:  n.snapshotIndex.Load(),
+		MaxProtocol:    MaxProtocolVersion,
+		SnapshotFormat: 2,
+		Build:          buildinfo.Current(),
+	}
+	if failure != nil {
+		status.Error = failure.Error()
+	}
+	if snapshotFailure != nil {
+		status.SnapshotError = snapshotFailure.Error()
+	}
+	return status
+}
+
+func (n *Node) beginHandoff(ctx context.Context) (func(), error) {
+	n.mu.Lock()
+	n.handoff = true
+	n.mu.Unlock()
+	release := func() {
+		n.mu.Lock()
+		n.handoff = false
+		n.signalStateChangedLocked()
+		n.mu.Unlock()
+	}
+	for {
+		n.mu.Lock()
+		active, changed := n.activeProposals, n.stateChanged
+		n.mu.Unlock()
+		if active == 0 {
+			return release, nil
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			release()
+			return nil, ctx.Err()
+		case <-n.ctx.Done():
+			release()
+			return nil, ErrUnavailable
+		}
+	}
+}
+
 func (n *Node) peerStatus(ctx context.Context, id uint64) (PeerStatus, error) {
 	n.peerMu.RLock()
 	address := n.peers[id]
 	n.peerMu.RUnlock()
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(address, "/")+"/raft/status", nil)
+	request, err := n.newPeerRequest(ctx, http.MethodGet, address, "/raft/status", nil)
 	if err != nil {
 		return PeerStatus{}, err
 	}
-	request.Header.Set("Authorization", "Bearer "+n.cfg.Token)
-	request.Header.Set("X-Raft-Cluster", n.cfg.ClusterID)
 	response, err := n.client.Do(request)
 	if err != nil {
 		return PeerStatus{}, err
 	}
-	defer response.Body.Close()
+	defer drainAndClose(response.Body)
 	var status PeerStatus
 	if response.StatusCode != http.StatusOK || !n.protocolCompatible(response.Header.Get(protocolHeader)) {
 		return status, fmt.Errorf("peer %d is unavailable or has an incompatible protocol", id)
@@ -158,8 +234,7 @@ func (n *Node) UpgradeStatus(ctx context.Context) UpgradeStatus {
 		var peer PeerStatus
 		var err error
 		if id == n.cfg.ID {
-			data, _ := json.Marshal(n.Status())
-			err = json.Unmarshal(data, &peer)
+			peer = n.localPeerStatus()
 		} else {
 			probe, cancel := context.WithTimeout(ctx, 2*time.Second)
 			peer, err = n.peerStatus(probe, id)
@@ -211,18 +286,15 @@ func (n *Node) replicationProbe(ctx context.Context) error {
 	if leader == 0 || address == "" {
 		return ErrNotLeader
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(address, "/")+"/raft/upgrade/barrier", nil)
+	request, err := n.newPeerRequest(ctx, http.MethodPost, address, "/raft/upgrade/barrier", nil)
 	if err != nil {
 		return err
 	}
-	request.Header.Set("Authorization", "Bearer "+n.cfg.Token)
-	request.Header.Set("X-Raft-Cluster", n.cfg.ClusterID)
 	response, err := n.client.Do(request)
 	if err != nil {
 		return err
 	}
-	defer response.Body.Close()
-	io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+	defer drainAndClose(response.Body)
 	if response.StatusCode != http.StatusNoContent || !n.protocolCompatible(response.Header.Get(protocolHeader)) {
 		return fmt.Errorf("leader cannot confirm fresh upgrade replication (HTTP %d); transfer from an unversioned leader first", response.StatusCode)
 	}
@@ -237,33 +309,16 @@ func (n *Node) Drain(ctx context.Context) (err error) {
 	}
 	defer n.maintenanceMu.Unlock()
 	wasDraining := n.draining.Load()
-	n.mu.Lock()
-	n.handoff = true
-	n.mu.Unlock()
+	releaseHandoff, err := n.beginHandoff(ctx)
+	if err != nil {
+		return err
+	}
 	defer func() {
-		n.mu.Lock()
-		n.handoff = false
-		n.signalStateChangedLocked()
-		n.mu.Unlock()
 		if err != nil {
 			n.draining.Store(wasDraining)
 		}
+		releaseHandoff()
 	}()
-	for {
-		n.mu.Lock()
-		active, changed := n.activeProposals, n.stateChanged
-		n.mu.Unlock()
-		if active == 0 {
-			break
-		}
-		select {
-		case <-changed:
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-n.ctx.Done():
-			return ErrUnavailable
-		}
-	}
 	if err := n.replicationProbe(ctx); err != nil {
 		return err
 	}
@@ -281,13 +336,14 @@ func (n *Node) Drain(ctx context.Context) (err error) {
 	if !report.Safe {
 		return fmt.Errorf("unsafe to drain: %s", report.Reason)
 	}
-	if report.LeaderID == n.cfg.ID {
+	if report.LeaderID == n.cfg.ID || n.LeaderID() == n.cfg.ID {
 		if err = n.ReadBarrier(ctx); err != nil {
 			return err
 		}
 	}
 	n.draining.Store(true)
-	if report.LeaderID != n.cfg.ID {
+	n.signalChanged()
+	if report.LeaderID != n.cfg.ID && n.LeaderID() != n.cfg.ID {
 		return nil
 	}
 	var target uint64
@@ -301,28 +357,36 @@ func (n *Node) Drain(ctx context.Context) (err error) {
 }
 
 func (n *Node) transferLeadership(ctx context.Context, target uint64, allowAnyVoter bool) error {
-	leader := n.LeaderID()
-	if target == 0 || target == leader {
-		return fmt.Errorf("target must be a different voting replica")
-	}
 	status := n.raft.Status()
 	voters := status.Config.Voters.IDs()
-	if _, voter := voters[target]; !voter {
+	if _, voter := voters[target]; !voter || target == 0 {
 		return fmt.Errorf("target is not a voter")
 	}
-	n.raft.TransferLeadership(ctx, leader, target)
+	if allowAnyVoter && target == n.cfg.ID {
+		return fmt.Errorf("target must be a different voting replica")
+	}
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
-	lastTransfer := time.Now()
+	var lastTransfer time.Time
 	retryInterval := max(200*time.Millisecond, n.cfg.Tick*time.Duration(max(n.cfg.ElectionTicks/2, 1)))
 	for {
 		current := n.LeaderID()
-		if current != 0 && current != n.cfg.ID && (current == target || (allowAnyVoter && func() bool { _, ok := voters[current]; return ok }())) {
-			peer, err := n.peerStatus(ctx, current)
+		_, currentVoter := voters[current]
+		if current == target || (allowAnyVoter && currentVoter && current != n.cfg.ID) {
+			var peer PeerStatus
+			var err error
+			if current == n.cfg.ID {
+				peer = n.localPeerStatus()
+			} else {
+				probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				peer, err = n.peerStatus(probeCtx, current)
+				cancel()
+			}
 			if err == nil && peer.Ready && peer.LeaderID == current && peer.Applied >= peer.Commit {
 				return nil
 			}
-		} else if current == n.cfg.ID && time.Since(lastTransfer) >= retryInterval {
+		} else if current != 0 && (current == n.cfg.ID || !allowAnyVoter) && time.Since(lastTransfer) >= retryInterval {
+			// An upgraded follower can forward the transfer through Raft while an old binary still leads.
 			n.raft.TransferLeadership(ctx, current, target)
 			lastTransfer = time.Now()
 		}
@@ -413,34 +477,14 @@ func (n *Node) rollingHandlers(mux *http.ServeMux) {
 			return
 		}
 		defer n.maintenanceMu.Unlock()
-		n.mu.Lock()
-		n.handoff = true
-		n.mu.Unlock()
-		defer func() {
-			n.mu.Lock()
-			n.handoff = false
-			n.signalStateChangedLocked()
-			n.mu.Unlock()
-		}()
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
-		for {
-			n.mu.Lock()
-			active, changed := n.activeProposals, n.stateChanged
-			n.mu.Unlock()
-			if active == 0 {
-				break
-			}
-			select {
-			case <-changed:
-			case <-ctx.Done():
-				http.Error(w, ctx.Err().Error(), http.StatusConflict)
-				return
-			case <-n.ctx.Done():
-				http.Error(w, ErrUnavailable.Error(), http.StatusConflict)
-				return
-			}
+		releaseHandoff, err := n.beginHandoff(ctx)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
 		}
+		defer releaseHandoff()
 		report := n.UpgradeStatus(ctx)
 		if !report.Safe {
 			http.Error(w, report.Reason, http.StatusConflict)
@@ -464,14 +508,25 @@ func (n *Node) handoffDrainedLeadership() {
 	go func() {
 		defer n.workers.Done()
 		defer n.maintenanceMu.Unlock()
-		ctx, cancel := context.WithTimeout(n.ctx, n.cfg.Tick*time.Duration(n.cfg.ElectionTicks))
+		budget := n.cfg.Tick * time.Duration(n.cfg.ElectionTicks)
+		ctx, cancel := context.WithTimeout(n.ctx, budget)
 		defer cancel()
 		status := n.raft.Status()
+		voters := make([]uint64, 0, len(status.Config.Voters.IDs()))
 		for id := range status.Config.Voters.IDs() {
-			if id == n.cfg.ID || !status.Progress[id].RecentActive {
-				continue
+			if id != n.cfg.ID && status.Progress[id].RecentActive {
+				voters = append(voters, id)
 			}
-			peer, err := n.peerStatus(ctx, id)
+		}
+		slices.Sort(voters)
+		if len(voters) == 0 {
+			return
+		}
+		perPeer := max(250*time.Millisecond, budget/time.Duration(len(voters)+1))
+		for _, id := range voters {
+			probeCtx, probeCancel := context.WithTimeout(ctx, perPeer)
+			peer, err := n.peerStatus(probeCtx, id)
+			probeCancel()
 			// Ready is a leader-only flag; a healthy transfer target is still
 			// a follower. Require it to have applied this leader's commit.
 			if err == nil && peer.LeaderID == n.cfg.ID && peer.Applied >= status.Commit && !peer.Draining && peer.Error == "" && peer.SnapshotError == "" {

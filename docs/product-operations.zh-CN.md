@@ -1,6 +1,6 @@
 # 产品可靠性与运维
 
-本文描述 GGraphDB 2.7.2 的可靠性与运维契约，覆盖单机 direct/WAL、单组 Raft 和租户分片。发行二进制资格见[发布验收](release-checklist.md#272-qualification)。
+本文描述 GGraphDB 2.7.3 的可靠性与运维契约，覆盖单机 direct/WAL、单组 Raft 和租户分片。发行二进制资格见[发布验收](release-checklist.md#273-qualification)。
 
 ## 2.4.4 身份、接入与查询修复
 

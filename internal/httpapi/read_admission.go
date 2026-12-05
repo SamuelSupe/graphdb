@@ -8,7 +8,10 @@ import (
 )
 
 func (s *Server) enterRead(w http.ResponseWriter, r *http.Request, tenantID string) (func(), bool) {
-	ctx, span := startAPIPhase(r.Context(), "read_admission.acquire", attribute.String("graphdb.tenant", tenantID))
+	ctx, span := startAPIPhase(r.Context(), "read_admission.acquire")
+	if span != nil {
+		span.SetAttributes(attribute.String("graphdb.tenant", tenantID))
+	}
 	r = r.WithContext(ctx)
 	if s.ReadAdmission == nil {
 		if span != nil {

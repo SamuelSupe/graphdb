@@ -2,11 +2,22 @@
 
 Complete this checklist against the exact candidate binary and retained evidence.
 A passing short test does not establish a performance claim. This is the default
-checklist, not a record that every published version passed every item.
+checklist. Check the release-specific evidence for completed items.
+
+## 2.7.3 qualification
+
+Use the [tag workflow](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml?query=branch%3Av2.7.3)
+and `release/evidence/` in the [full archive](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.3)
+to verify the packaged build. The tag gate covers standalone direct and WAL
+ingest, restart and mixed workloads, S3 backup and restore, the TLS gateway,
+Raft and tenant sharding, partitioned WAL recovery and upgrades, and Linux
+AMD64 and ARM64 execution. The same-host Raft tests qualify the covered
+scenarios on independent containers. See the [release notes](../release/local-disk.md)
+for changes and upgrade instructions.
 
 ## 2.7.2 qualification
 
-The [release notes](../release/local-disk.md) describe query correctness and
+The [2.7.2 release notes](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.2) describe query correctness and
 response integrity fixes. Check sorted path pagination with a path limit,
 neighbor grouping and aggregation over edge fields, and final NDJSON metadata
 for partitioned graph queries.

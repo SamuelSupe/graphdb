@@ -2,13 +2,14 @@ package sharding
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/partition"
 	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"golang.org/x/sync/errgroup"
 )
 
 func groupDescriptor(s Shard) partition.Group {
@@ -30,6 +31,11 @@ func (r *Router) serveGraph(w http.ResponseWriter, request *http.Request, resolu
 	defer cancel()
 	g, err := remote.Describe(ctx, home, tenant)
 	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) || errors.Is(err, partition.ErrPlacementChanged) {
+			r.forgetPlacement(tenant)
+		} else if errors.Is(err, partition.ErrShardUnavailable) {
+			r.expirePlacement(tenant)
+		}
 		graphError(w, err)
 		return true
 	}
@@ -66,10 +72,15 @@ func (r *Router) graphAdmin(w http.ResponseWriter, request *http.Request) bool {
 			r.writeJSON(w, http.StatusConflict, map[string]any{"error": "tenant is not awaiting graph conversion"})
 			return true
 		}
+		homeShard, ok := state.Shards[p.Shard]
+		if !ok {
+			r.writeJSON(w, http.StatusConflict, map[string]any{"error": "graph home shard is unavailable"})
+			return true
+		}
 		var identity struct {
 			Protocol int `json:"protocol_version"`
 		}
-		if err := r.Client.JSON(request.Context(), state.Shards[p.Shard], http.MethodGet, "/cluster/identity", nil, &identity); err != nil {
+		if err := r.Client.JSON(request.Context(), homeShard, http.MethodGet, "/cluster/identity", nil, &identity); err != nil {
 			r.writeError(w, err)
 			return true
 		}
@@ -99,7 +110,12 @@ func (r *Router) graphAdmin(w http.ResponseWriter, request *http.Request) bool {
 			r.writeJSON(w, http.StatusOK, p)
 			return true
 		}
-		g, err := (GraphRemote{Client: r.Client}).Describe(request.Context(), groupDescriptor(state.Shards[p.Shard]), tenant)
+		homeShard, ok := state.Shards[p.Shard]
+		if !ok {
+			r.writeJSON(w, http.StatusConflict, map[string]any{"error": "graph home shard is unavailable"})
+			return true
+		}
+		g, err := (GraphRemote{Client: r.Client}).Describe(request.Context(), groupDescriptor(homeShard), tenant)
 		if err != nil {
 			r.writeError(w, err)
 		} else {
@@ -115,9 +131,7 @@ func (r *Router) graphAdmin(w http.ResponseWriter, request *http.Request) bool {
 		Tenant string   `json:"tenant_id"`
 		Groups []string `json:"data_groups"`
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, request.Body, 1<<20))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&input) != nil || storage.ValidateTenantID(input.Tenant) != nil || (len(input.Groups) < 2 || len(input.Groups) > 256) {
+	if strictDecodeJSON(w, request.Body, 1<<20, &input) != nil || storage.ValidateTenantID(input.Tenant) != nil || (len(input.Groups) < 2 || len(input.Groups) > 256) {
 		r.writeJSON(w, http.StatusBadRequest, map[string]any{"error": "a valid tenant and 2 to 256 data_groups are required"})
 		return true
 	}
@@ -126,20 +140,51 @@ func (r *Router) graphAdmin(w http.ResponseWriter, request *http.Request) bool {
 		r.writeJSON(w, http.StatusNotFound, map[string]any{"error": "create the tenant before enabling graph partitions"})
 		return true
 	}
-	for _, id := range append(append([]string(nil), input.Groups...), p.Shard) {
+	seenGroups := make(map[string]struct{}, len(input.Groups)+1)
+	groups := make([]Shard, 0, len(input.Groups)+1)
+	addGroup := func(id string) bool {
+		if _, dup := seenGroups[id]; dup {
+			return true
+		}
 		group, ok := state.Shards[id]
 		if !ok || group.Draining {
+			return false
+		}
+		seenGroups[id] = struct{}{}
+		groups = append(groups, group)
+		return true
+	}
+	for _, id := range input.Groups {
+		if !addGroup(id) {
 			r.writeJSON(w, http.StatusConflict, map[string]any{"error": "data group is unavailable or draining"})
 			return true
 		}
-		var identity struct {
-			Format int `json:"graph_partition_format"`
-		}
-		if err := r.Client.JSON(request.Context(), group, http.MethodGet, "/cluster/identity", nil, &identity); err != nil {
-			r.writeError(w, err)
-			return true
-		}
-		if identity.Format != partition.FormatVersion {
+	}
+	if !addGroup(p.Shard) {
+		r.writeJSON(w, http.StatusConflict, map[string]any{"error": "data group is unavailable or draining"})
+		return true
+	}
+	formats := make([]int, len(groups))
+	probeGroup, probeCtx := errgroup.WithContext(request.Context())
+	probeGroup.SetLimit(8)
+	for i, group := range groups {
+		probeGroup.Go(func() error {
+			var identity struct {
+				Format int `json:"graph_partition_format"`
+			}
+			if err := r.Client.JSON(probeCtx, group, http.MethodGet, "/cluster/identity", nil, &identity); err != nil {
+				return err
+			}
+			formats[i] = identity.Format
+			return nil
+		})
+	}
+	if err := probeGroup.Wait(); err != nil {
+		r.writeError(w, err)
+		return true
+	}
+	for _, format := range formats {
+		if format != partition.FormatVersion {
 			r.writeJSON(w, http.StatusConflict, map[string]any{"error": "upgrade all selected groups to Raft protocol 5 before enabling graph partitions"})
 			return true
 		}

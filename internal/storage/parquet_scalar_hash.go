@@ -1,14 +1,24 @@
 package storage
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"strconv"
-	"strings"
-
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
 )
 
 func parquetScalarContentHash(parts ...string) string {
-	return codec.ContentHash([]byte(strings.Join(parts, "\x00")))
+	h := sha256.New()
+	var sep [1]byte
+	for i, part := range parts {
+		if i > 0 {
+			_, _ = h.Write(sep[:])
+		}
+		if len(part) > 0 {
+			_, _ = h.Write([]byte(part))
+		}
+	}
+	var sum [sha256.Size]byte
+	return hex.EncodeToString(h.Sum(sum[:0]))
 }
 
 func formatInt64ForHash(value int64) string {

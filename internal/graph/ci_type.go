@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
@@ -11,6 +12,8 @@ func validateFiniteSchemaValue(value any, depth int) error {
 		return fmt.Errorf("schema value nesting depth exceeded")
 	}
 	switch typed := value.(type) {
+	case nil, string, bool, int, int64, int32, int16, int8, uint, uint64, uint32, uint16, uint8:
+		return nil
 	case float64:
 		if math.IsNaN(typed) || math.IsInf(typed, 0) {
 			return fmt.Errorf("non-finite floating point value")
@@ -19,10 +22,29 @@ func validateFiniteSchemaValue(value any, depth int) error {
 		if math.IsNaN(float64(typed)) || math.IsInf(float64(typed), 0) {
 			return fmt.Errorf("non-finite floating point value")
 		}
+	case json.Number:
+		v, err := typed.Float64()
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Errorf("invalid numeric value %q", typed)
+		}
 	case []any:
 		for _, item := range typed {
 			if err := validateFiniteSchemaValue(item, depth+1); err != nil {
 				return err
+			}
+		}
+	case []string, []bool, []int, []int64, []int32, []int16, []int8, []uint, []uint64, []uint32, []uint16, []uint8:
+		return nil
+	case []float64:
+		for _, item := range typed {
+			if math.IsNaN(item) || math.IsInf(item, 0) {
+				return fmt.Errorf("non-finite floating point value")
+			}
+		}
+	case []float32:
+		for _, item := range typed {
+			if math.IsNaN(float64(item)) || math.IsInf(float64(item), 0) {
+				return fmt.Errorf("non-finite floating point value")
 			}
 		}
 	case map[string]any:
@@ -30,6 +52,16 @@ func validateFiniteSchemaValue(value any, depth int) error {
 			if err := validateFiniteSchemaValue(item, depth+1); err != nil {
 				return err
 			}
+		}
+	case Fields:
+		for _, item := range typed {
+			if err := validateFiniteSchemaValue(item, depth+1); err != nil {
+				return err
+			}
+		}
+	default:
+		if _, err := json.Marshal(value); err != nil {
+			return fmt.Errorf("unsupported schema value: %w", err)
 		}
 	}
 	return nil

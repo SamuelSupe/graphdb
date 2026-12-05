@@ -46,20 +46,33 @@ func executeFieldIndexPage(g *graph.Graph, request Request, plan Plan, cursor cu
 	state := newMatchPageState(cursor)
 	startID, _ := cursorEntityID(cursor)
 	used := true
+	lazy := lazyExecution(g, budget)
 	err := budget.measure(matchOperatorName(plan), plan.Index, plan.EstimatedCost, func() (int, error) {
 		err := budget.measure("filter-project", "", plan.EstimatedRows, func() (int, error) {
 			visit := func(id string) (bool, error) {
 				if cursor.After != "" && !state.pastCursor && id != startID {
 					return false, invalidCursorAfter(cursor)
 				}
-				entity, ok, err := materializeEntity(g, id, request, budget)
-				if err != nil {
-					return false, err
+				var (
+					entity graph.Entity
+					ok     bool
+					err    error
+				)
+				if lazy {
+					entity, ok, err = materializeEntity(g, id, request, budget)
+					if err != nil {
+						return false, err
+					}
+				} else {
+					entity, ok = g.Entities.Get(id)
 				}
 				if !ok {
-					return false, ErrIndexUnavailable
+					if lazy && !budget.authoritativeEntities {
+						return false, ErrIndexUnavailable
+					}
+					return true, nil
 				}
-				stop, err := appendPageMatch(&results, entity, request, cursor, state, budget)
+				stop, err := appendPageMatch(&results, entity, !lazy, request, cursor, state, budget)
 				return !stop, err
 			}
 			var err error
@@ -71,6 +84,7 @@ func executeFieldIndexPage(g *graph.Graph, request Request, plan Plan, cursor cu
 						if err := budget.add(1); err != nil {
 							return false, err
 						}
+						budget.scanned++
 						return match(key), nil
 					}, visit)
 				} else {
@@ -91,7 +105,7 @@ func executeFieldIndexPage(g *graph.Graph, request Request, plan Plan, cursor cu
 	if err := validatePageCursor(cursor, state); err != nil {
 		return Response{}, true, err
 	}
-	return matchPageResponse(g.Version, results, state.hasNext, request, budget, EntityPageOrderIdentity), true, nil
+	return pageResponseWithOrder(g.Version, results, state.hasNext, request, budget, EntityPageOrderIdentity), true, nil
 }
 
 func measuredCandidateIDs(g *graph.Graph, request Request, plan Plan, budget *budget) ([]string, bool, error) {
@@ -156,6 +170,7 @@ func pageMatchedIDs(g *graph.Graph, request Request, cursor cursorState, budget 
 	if !cursor.Legacy && cursor.After != "" && !skipByID {
 		return Response{}, invalidCursorAfter(cursor)
 	}
+	lazy := lazyExecution(g, budget)
 	err := budget.measure("filter-project", "", len(ids), func() (int, error) {
 		startScanned := budget.scanned
 		for _, id := range ids {
@@ -169,17 +184,26 @@ func pageMatchedIDs(g *graph.Graph, request Request, cursor cursorState, budget 
 				state.pastCursor = true
 				continue
 			}
-			entity, ok, err := materializeEntity(g, id, request, budget)
-			if err != nil {
-				return budget.scanned - startScanned, err
+			var (
+				entity graph.Entity
+				ok     bool
+				err    error
+			)
+			if lazy {
+				entity, ok, err = materializeEntity(g, id, request, budget)
+				if err != nil {
+					return budget.scanned - startScanned, err
+				}
+			} else {
+				entity, ok = g.Entities.Get(id)
 			}
 			if !ok {
-				if lazyExecution(g, budget) && !budget.authoritativeEntities {
+				if lazy && !budget.authoritativeEntities {
 					return budget.scanned - startScanned, ErrMaterializedFallback
 				}
 				continue
 			}
-			stop, err := appendPageMatch(&results, entity, request, cursor, state, budget)
+			stop, err := appendPageMatch(&results, entity, !lazy, request, cursor, state, budget)
 			if err != nil || stop {
 				return budget.scanned - startScanned, err
 			}
@@ -192,18 +216,28 @@ func pageMatchedIDs(g *graph.Graph, request Request, cursor cursorState, budget 
 	if err := validatePageCursor(cursor, state); err != nil {
 		return Response{}, err
 	}
-	return matchPageResponse(
+	return pageResponseWithOrder(
 		g.Version, results, state.hasNext, request, budget, order,
 	), nil
 }
 
 func confirmCursorEntity(g *graph.Graph, id string, request Request, cursor cursorState, budget *budget) error {
-	entity, ok, err := materializeEntity(g, id, request, budget)
-	if err != nil {
-		return err
+	var (
+		entity graph.Entity
+		ok     bool
+		err    error
+	)
+	lazy := lazyExecution(g, budget)
+	if lazy {
+		entity, ok, err = materializeEntity(g, id, request, budget)
+		if err != nil {
+			return err
+		}
+	} else {
+		entity, ok = g.Entities.Get(id)
 	}
 	if !ok {
-		if lazyExecution(g, budget) && !budget.authoritativeEntities {
+		if lazy && !budget.authoritativeEntities {
 			return ErrMaterializedFallback
 		}
 		return invalidCursorAfter(cursor)
@@ -226,7 +260,7 @@ func pageMatchedEntities(g *graph.Graph, request Request, cursor cursorState, bu
 	err := budget.measure("filter-project", "", len(entities), func() (int, error) {
 		startScanned := budget.scanned
 		for _, entity := range entities {
-			stop, err := appendPageMatch(&results, entity, request, cursor, state, budget)
+			stop, err := appendPageMatch(&results, entity, false, request, cursor, state, budget)
 			if err != nil || stop {
 				return budget.scanned - startScanned, err
 			}
@@ -239,7 +273,7 @@ func pageMatchedEntities(g *graph.Graph, request Request, cursor cursorState, bu
 	if err := validatePageCursor(cursor, state); err != nil {
 		return Response{}, err
 	}
-	return matchPageResponse(
+	return pageResponseWithOrder(
 		g.Version, results, state.hasNext, request, budget, order,
 	), nil
 }
@@ -248,7 +282,7 @@ func newMatchPageState(cursor cursorState) *matchPageState {
 	return &matchPageState{pastCursor: cursor.After == ""}
 }
 
-func appendPageMatch(results *[]Result, entity graph.Entity, request Request, cursor cursorState, state *matchPageState, budget *budget) (bool, error) {
+func appendPageMatch(results *[]Result, entity graph.Entity, borrowed bool, request Request, cursor cursorState, state *matchPageState, budget *budget) (bool, error) {
 	if err := budget.add(1); err != nil {
 		return true, err
 	}
@@ -259,15 +293,17 @@ func appendPageMatch(results *[]Result, entity graph.Entity, request Request, cu
 	if budget.entityPredicate != nil && !budget.entityPredicate(entity) {
 		return false, nil
 	}
-	result := Result{Entity: &entity}
-	identity := resultIdentity(result)
-	if skipCursorResult(identity, cursor, state) {
+	if skipCursorEntityID(entity.ID, cursor, state) {
 		return false, nil
 	}
 	if len(*results) >= normalizedLimit(request.Limit) {
 		state.hasNext = true
 		return true, nil
 	}
+	if borrowed {
+		entity = graph.CopyEntity(entity)
+	}
+	result := Result{Entity: &entity}
 	applyProjection(&result, request.Project)
 	*results = append(*results, result)
 	return false, nil
@@ -280,6 +316,22 @@ func skipCursorResult(identity string, cursor cursorState, state *matchPageState
 	}
 	if !cursor.Legacy && !state.pastCursor {
 		if identity == cursor.After {
+			state.pastCursor = true
+		}
+		return true
+	}
+	return false
+}
+
+func skipCursorEntityID(entityID string, cursor cursorState, state *matchPageState) bool {
+	if cursor.Legacy && state.legacySkipped < cursor.Offset {
+		state.legacySkipped++
+		return true
+	}
+	if !cursor.Legacy && !state.pastCursor {
+		if len(cursor.After) == len("entity:")+len(entityID) &&
+			cursor.After[:len("entity:")] == "entity:" &&
+			cursor.After[len("entity:"):] == entityID {
 			state.pastCursor = true
 		}
 		return true
@@ -300,19 +352,6 @@ func pageResponse(version int64, results []Result, hasNext bool, request Request
 	)
 }
 
-func matchPageResponse(
-	version int64,
-	results []Result,
-	hasNext bool,
-	request Request,
-	budget *budget,
-	order string,
-) Response {
-	return pageResponseWithOrder(
-		version, results, hasNext, request, budget, order,
-	)
-}
-
 func pageResponseWithOrder(
 	version int64,
 	results []Result,
@@ -326,7 +365,7 @@ func pageResponseWithOrder(
 		next = encodeCursor(cursorState{
 			Version: version,
 			After:   resultIdentity(results[len(results)-1]),
-			Query:   cursorQueryHash(request),
+			Query:   budget.queryHash(request),
 			Order:   order,
 		})
 	}

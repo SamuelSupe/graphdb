@@ -83,24 +83,12 @@ func (r partitionCoordinator) planNextIngest(ctx context.Context, complete parti
 	}
 
 	var key string
-	app.mu.RLock()
-	needsPending := app.pending == nil
-	if !needsPending {
+	if err = app.lockPending(ctx); err == nil {
 		current := app.pending[app.ingestPrefix()+complete.ReceiptRef+".json"]
 		if current.index != 0 && current.partitioned && current.tenant == g.Tenant && current.generation == g.Generation {
 			key, err = app.partitionIngestAfter(ctx, g.Tenant, g.Generation, current.index)
 		}
-	}
-	app.mu.RUnlock()
-	if needsPending {
-		app.mu.Lock()
-		if err = app.ensurePending(ctx); err == nil {
-			current := app.pending[app.ingestPrefix()+complete.ReceiptRef+".json"]
-			if current.index != 0 && current.partitioned && current.tenant == g.Tenant && current.generation == g.Generation {
-				key, err = app.partitionIngestAfter(ctx, g.Tenant, g.Generation, current.index)
-			}
-		}
-		app.mu.Unlock()
+		app.mu.RUnlock()
 	}
 	var record acceptedRequest
 	if err == nil && key != "" {

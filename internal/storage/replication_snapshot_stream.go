@@ -172,7 +172,7 @@ func (s *FileStore) publishSnapshotObject(ctx context.Context, key string, objec
 			if err != nil {
 				return "", err
 			}
-			return etag, errors.Join(writeReaderAtomicContext(ctx, filename, file, journal, false), file.Close())
+			return etag, errors.Join(writeReaderAtomicContext(ctx, s, filename, file, journal, false), file.Close())
 		}
 		journal.deferFileSync(filename)
 		journal.deferDirectorySync(filepath.Dir(filename))
@@ -183,7 +183,7 @@ func (s *FileStore) publishSnapshotObject(ctx context.Context, key string, objec
 func (s *FileStore) putReader(ctx context.Context, key string, reader io.Reader) error {
 	return s.putReplicatedFile(ctx, key, func(filename string, journal *replicationJournal) (string, error) {
 		digest := sha256.New()
-		if err := writeReaderAtomicContext(ctx, filename, io.TeeReader(reader, digest), journal, false); err != nil {
+		if err := writeReaderAtomicContext(ctx, s, filename, io.TeeReader(reader, digest), journal, false); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("%x", digest.Sum(nil)), nil
@@ -213,6 +213,13 @@ func (s *FileStore) putReplicatedFile(ctx context.Context, key string, publish f
 	if err := s.ensureSafeParent(filename, journal); err != nil {
 		return err
 	}
+	if s.isReceiptDB(key) {
+		if err := s.closeReceiptDB(ctx, key); err != nil {
+			return err
+		}
+	}
+	publishedETag := ""
+	defer func() { s.changed(key, publishedETag, false) }()
 	if err := s.journalObject(ctx, key); err != nil {
 		return err
 	}
@@ -220,6 +227,6 @@ func (s *FileStore) putReplicatedFile(ctx context.Context, key string, publish f
 	if err != nil {
 		return err
 	}
-	s.changed(key, etag, false)
+	publishedETag = etag
 	return ctx.Err()
 }

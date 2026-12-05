@@ -55,21 +55,9 @@ func (c *Cluster) registerFragmentBatch(mux *http.ServeMux) {
 			}
 		}
 		for i := range actions {
-			actions[i].Revision = partition.BatchGCRevision
-			if actions[i].Operation == "data_gc_begin" && c.config.Protocol >= partition.BufferedGCProtocol {
-				actions[i].Revision = partition.BufferedGCRevision
-			}
-			if actions[i].Operation == "prepare" && c.config.Protocol >= partition.BalancedLeafProtocol {
-				actions[i].Revision = partition.BalancedLeafRevision
-			}
-			if actions[i].Operation == "prepare" && c.config.Protocol >= partition.LargeFragmentProtocol {
-				actions[i].Revision = partition.LargeFragmentRevision
-			}
-			if actions[i].Operation == "prepare" && c.config.Protocol >= partition.BalancedBranchProtocol {
-				actions[i].Revision = partition.BalancedBranchRevision
-			}
-			if recovery {
-				actions[i].Revision = partition.RecoveryGCRevision
+			if err := c.assignPartitionActionRevision(&actions[i], partition.BatchGCRevision); err != nil {
+				c.partitionError(w, err)
+				return
 			}
 		}
 		if c.config.Protocol >= partition.PlannedGCProtocol && actions[0].Operation == "data_gc_step" && actions[0].Purpose != "cancel" {
@@ -112,10 +100,12 @@ func (c *Cluster) registerFragmentBatch(mux *http.ServeMux) {
 
 // Distinct partitions have independent keys. All workers join before the
 // application can commit or roll back its shared journal.
-func (a *Application) applyFragmentBatch(ctx context.Context, cmd command) (_ []byte, err error) {
-	var actions []partition.Action
-	if err := json.Unmarshal(cmd.Body, &actions); err != nil {
-		return nil, err
+func (a *Application) applyFragmentBatch(ctx context.Context, cmd command, decoded []partition.Action) (_ []byte, err error) {
+	actions := decoded
+	if actions == nil {
+		if err := json.Unmarshal(cmd.Body, &actions); err != nil {
+			return nil, err
+		}
 	}
 	if err := partition.ValidateFragmentBatch(actions); err != nil {
 		return resultJSON(http.StatusBadRequest, map[string]string{"error": err.Error()})

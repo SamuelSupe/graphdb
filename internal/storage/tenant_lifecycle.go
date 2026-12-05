@@ -378,18 +378,11 @@ func (s *TenantStore) purgeTenantLocked(
 	if err := s.releaseWriterLeaseForPurge(ctx, tenantID); err != nil {
 		return report, err
 	}
-	s.deleteWriteCache(tenantID)
-	s.deleteCachedTenantMetadata(tenantID)
-	s.deleteCachedTenantConfig(tenantID)
-	s.deleteCachedSourcePolicy(tenantID)
-	s.deleteCachedIndexCatalog(tenantID)
-	s.deleteCachedTenantCollectorStatuses(tenantID)
+	s.invalidateTenantState(tenantID)
 	s.deleteCachedWriterLease(tenantID)
-	s.deleteCachedTenantPurgeTombstone(tenantID)
-	s.clearObjectKeyPrefix(s.tenantObjectPrefix(tenantID))
-	if cache := FindWriterObjectCache(s.Objects); cache != nil {
-		cache.ClearPrefix(s.tenantObjectPrefix(tenantID))
-	}
+	s.queryMu.Lock()
+	delete(s.queryUnavailable, tenantID)
+	s.queryMu.Unlock()
 	return report, nil
 }
 

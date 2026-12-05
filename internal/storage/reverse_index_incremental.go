@@ -16,7 +16,7 @@ func (s *TenantStore) refreshReverseIndexAfterCommit(
 	affectedEdgeIDs []string,
 	baseVersion, version int64,
 ) error {
-	previous, meta, err := s.getReverseIndexCatalogWithMeta(
+	previous, meta, err := s.getReverseIndexCatalogForWriteWithMeta(
 		ctx,
 		tenantID,
 	)

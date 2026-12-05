@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/config"
@@ -48,10 +50,14 @@ type Cluster struct {
 	maintenanceMu            sync.Mutex
 	maintenanceCursor        string
 	maintenanceRetries       map[string]maintenanceRetry
+	assignmentCursor         string
+	partitioningCursor       string
+	moveCursor               string
 	admissionMu              sync.Mutex
 	admissions               map[string]*tenantAdmission
 	exportMu                 sync.Mutex
 	exports                  map[string]*tenantExport
+	exportFlights            map[string]*exportBuildFlight
 	exportBuildSlots         chan struct{}
 	exportChunkSlots         chan struct{}
 	exportClosed             bool
@@ -176,12 +182,33 @@ func (c *Cluster) Start(ctx context.Context, cfg config.RaftConfig) error {
 	return nil
 }
 
-func newCommand(kind string) (command, error) {
-	var id [16]byte
+var commandIDPrefix = func() string {
+	var id [8]byte
 	if _, err := rand.Read(id[:]); err != nil {
-		return command{}, err
+		panic(err)
 	}
-	return command{ID: hex.EncodeToString(id[:]), At: time.Now().UTC(), Kind: kind, TenantScopeValidation: true}, nil
+	return hex.EncodeToString(id[:])
+}()
+var commandIDSeq atomic.Uint64
+
+func newCommand(kind string) (command, error) {
+	var seq [8]byte
+	binary.BigEndian.PutUint64(seq[:], commandIDSeq.Add(1))
+	return command{ID: commandIDPrefix + hex.EncodeToString(seq[:]), At: time.Now().UTC(), Kind: kind, TenantScopeValidation: true}, nil
+}
+
+func decodePrepareIngestRequest(tenant string, body []byte) (storage.IngestRequest, error) {
+	var request storage.IngestRequest
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&request); err != nil {
+		return storage.IngestRequest{}, err
+	}
+	var extra any
+	if decoder.Decode(&extra) != io.EOF {
+		return storage.IngestRequest{}, fmt.Errorf("a single JSON value is required")
+	}
+	return storage.PrepareIngestRequest(tenant, request)
 }
 func (c *Cluster) propose(ctx context.Context, cmd command) ([]byte, error) {
 	if cmd.ID == "" || cmd.At.IsZero() {
@@ -412,14 +439,7 @@ func (c *Cluster) ServeRoute(w http.ResponseWriter, r *http.Request, mutation, r
 		}
 	}
 	if r.URL.Path == "/v1/ingest/batches" {
-		var request storage.IngestRequest
-		decoder := json.NewDecoder(bytes.NewReader(body))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&request); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		request, err = storage.PrepareIngestRequest(cmd.Tenant, request)
+		request, err := decodePrepareIngestRequest(cmd.Tenant, body)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -536,6 +556,7 @@ func (c *Cluster) writeError(w http.ResponseWriter, err error) {
 		if errors.Is(err, context.DeadlineExceeded) {
 			status = http.StatusGatewayTimeout
 		}
+		w.Header().Set("X-GraphDB-Error-Code", "write_outcome_unknown")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		message := "the write may have committed; check its status or reuse the same idempotency key"
@@ -545,6 +566,7 @@ func (c *Cluster) writeError(w http.ResponseWriter, err error) {
 
 	var pressure *storage.BackpressureError
 	if errors.As(err, &pressure) {
+		w.Header().Set("X-GraphDB-Error-Code", "write_backpressure")
 		w.Header().Set("Retry-After", fmt.Sprint(max(1, int(pressure.RetryAfter.Seconds()))))
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -555,6 +577,7 @@ func (c *Cluster) writeError(w http.ResponseWriter, err error) {
 	if errors.Is(err, context.DeadlineExceeded) {
 		code = http.StatusGatewayTimeout
 	}
+	w.Header().Set("X-GraphDB-Error-Code", "raft_unavailable")
 	w.Header().Set("X-GraphDB-Leader-ID", fmt.Sprint(c.Node.LeaderID()))
 	w.Header().Set("Retry-After", "1")
 	w.Header().Set("Content-Type", "application/json")

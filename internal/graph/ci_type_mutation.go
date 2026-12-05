@@ -76,7 +76,7 @@ func entityKindSet(entities *ShardedMap[Entity],
 func (g *Graph) affectedCITypeKinds(
 	changed map[string]struct{},
 ) map[string]struct{} {
-	affected := copyStringSet(changed)
+	affected := shallowCopyMap(changed)
 	children := make(map[string][]string)
 	for name, ciType := range g.CITypes {
 		for _, parent := range ciType.Extends {

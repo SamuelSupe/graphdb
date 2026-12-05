@@ -1,23 +1,11 @@
 package query
 
 import (
-	"container/heap"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
-
-type boundedEntities struct {
-	keep int
-	heap boundedEntityHeap
-}
-
-type boundedEntityHeap struct {
-	items []graph.Entity
-	specs []SortSpec
-	keys  []any
-}
 
 const (
 	maxCachedEntitySortKeys = 4096
@@ -34,111 +22,115 @@ func boundedInitialCap(keep int) int {
 	return keep
 }
 
+type entityHeapSlot struct {
+	idx int
+	key any
+}
+
+// boundedEntities retains the top `keep` entities using a slab pool and a
+// max-heap of lightweight slots so heap sifts swap 24-byte slots instead of
+// full graph.Entity structs and avoid interface boxing.
+type boundedEntities struct {
+	keep      int
+	specs     []SortSpec
+	cacheKeys bool
+	pool      []graph.Entity
+	slots     []entityHeapSlot
+}
+
 func newBoundedEntities(specs []SortSpec, keep int) *boundedEntities {
 	if keep < 0 {
 		keep = 0
 	}
 	initCap := boundedInitialCap(keep)
-	var keys []any
-	if len(specs) > 0 && keep <= maxCachedEntitySortKeys {
-		keys = make([]any, 0, initCap)
-	}
 	return &boundedEntities{
-		keep: keep,
-		heap: boundedEntityHeap{
-			items: make([]graph.Entity, 0, initCap),
-			specs: specs,
-			keys:  keys,
-		},
+		keep:      keep,
+		specs:     specs,
+		cacheKeys: len(specs) > 0 && keep <= maxCachedEntitySortKeys,
+		pool:      make([]graph.Entity, 0, initCap),
+		slots:     make([]entityHeapSlot, 0, initCap),
 	}
 }
 
-func (entities *boundedEntities) Add(entity *graph.Entity) {
-	if entities == nil || entities.keep == 0 {
+func (e *boundedEntities) Add(entity *graph.Entity) {
+	if e == nil || e.keep == 0 {
 		return
 	}
-	if entities.heap.Len() < entities.keep {
-		heap.Push(&entities.heap, *entity)
+	if len(e.slots) < e.keep {
+		idx := len(e.pool)
+		e.pool = append(e.pool, *entity)
+		var key any
+		if e.cacheKeys {
+			key = entityValue(&e.pool[idx], e.specs[0].Field)
+		}
+		e.slots = append(e.slots, entityHeapSlot{idx: idx, key: key})
+		e.siftUp(len(e.slots) - 1)
 		return
 	}
-	if entities.heap.compareWithRoot(entity) >= 0 {
+	var firstKey any
+	if e.cacheKeys {
+		firstKey = entityValue(entity, e.specs[0].Field)
+	}
+	if e.compareIncomingWithRoot(entity, firstKey) >= 0 {
 		return
 	}
-	entities.heap.items[0] = *entity
-	if entities.heap.keys != nil {
-		entities.heap.keys[0] = entityValue(entity, entities.heap.specs[0].Field)
-	}
-	heap.Fix(&entities.heap, 0)
+	root := e.slots[0]
+	e.pool[root.idx] = *entity
+	e.slots[0].key = firstKey
+	e.siftDown(0)
 }
 
-func (entities *boundedEntities) Len() int {
-	if entities == nil {
+func (e *boundedEntities) Len() int {
+	if e == nil {
 		return 0
 	}
-	return entities.heap.Len()
+	return len(e.slots)
 }
 
-func (entities *boundedEntities) Sorted() []graph.Entity {
-	if entities == nil {
+func (e *boundedEntities) Sorted() []graph.Entity {
+	if e == nil {
 		return nil
 	}
-	sort.Stable(sort.Reverse(&entities.heap))
-	return entities.heap.items
+	slices.SortStableFunc(e.slots, func(a, b entityHeapSlot) int {
+		return e.compareSlots(a, b)
+	})
+	out := make([]graph.Entity, len(e.slots))
+	for i, slot := range e.slots {
+		out[i] = e.pool[slot.idx]
+	}
+	return out
 }
 
-func (h boundedEntityHeap) Len() int { return len(h.items) }
+func (e *boundedEntities) sortValue(slot entityHeapSlot, specIndex int) any {
+	if specIndex == 0 && e.cacheKeys {
+		return slot.key
+	}
+	return entityValue(&e.pool[slot.idx], e.specs[specIndex].Field)
+}
 
-func (h boundedEntityHeap) Less(i, j int) bool {
-	for k, spec := range h.specs {
-		cmp := compareAny(h.sortValue(i, k), h.sortValue(j, k))
+func (e *boundedEntities) compareSlots(a, b entityHeapSlot) int {
+	for k, spec := range e.specs {
+		cmp := compareAny(e.sortValue(a, k), e.sortValue(b, k))
 		if cmp != 0 {
 			if spec.Desc {
-				return cmp < 0
+				return -cmp
 			}
-			return cmp > 0
+			return cmp
 		}
 	}
-	return h.items[i].ID > h.items[j].ID
+	return strings.Compare(e.pool[a.idx].ID, e.pool[b.idx].ID)
 }
 
-func (h boundedEntityHeap) Swap(i, j int) {
-	h.items[i], h.items[j] = h.items[j], h.items[i]
-	if h.keys != nil {
-		h.keys[i], h.keys[j] = h.keys[j], h.keys[i]
-	}
-}
-
-func (h *boundedEntityHeap) Push(value any) {
-	h.items = append(h.items, value.(graph.Entity))
-	if h.keys != nil {
-		h.keys = append(h.keys, entityValue(&h.items[len(h.items)-1], h.specs[0].Field))
-	}
-}
-
-func (h *boundedEntityHeap) Pop() any {
-	last := len(h.items) - 1
-	value := h.items[last]
-	h.items[last] = graph.Entity{}
-	h.items = h.items[:last]
-	if h.keys != nil {
-		h.keys[last] = nil
-		h.keys = h.keys[:last]
-	}
-	return value
-}
-
-// The first sort key is used by every comparison. Bound its request-local
-// cache independently of deep pagination; other keys still resolve on demand.
-func (h boundedEntityHeap) sortValue(index, specIndex int) any {
-	if specIndex == 0 && h.keys != nil {
-		return h.keys[index]
-	}
-	return entityValue(&h.items[index], h.specs[specIndex].Field)
-}
-
-func (h boundedEntityHeap) compareWithRoot(entity *graph.Entity) int {
-	for i, spec := range h.specs {
-		cmp := compareAny(entityValue(entity, spec.Field), h.sortValue(0, i))
+func (e *boundedEntities) compareIncomingWithRoot(entity *graph.Entity, firstKey any) int {
+	root := e.slots[0]
+	for k, spec := range e.specs {
+		var lv any
+		if k == 0 && e.cacheKeys {
+			lv = firstKey
+		} else {
+			lv = entityValue(entity, spec.Field)
+		}
+		cmp := compareAny(lv, e.sortValue(root, k))
 		if cmp == 0 {
 			continue
 		}
@@ -147,5 +139,35 @@ func (h boundedEntityHeap) compareWithRoot(entity *graph.Entity) int {
 		}
 		return cmp
 	}
-	return strings.Compare(entity.ID, h.items[0].ID)
+	return strings.Compare(entity.ID, e.pool[root.idx].ID)
+}
+
+func (e *boundedEntities) siftUp(i int) {
+	for i > 0 {
+		parent := (i - 1) / 2
+		if e.compareSlots(e.slots[parent], e.slots[i]) >= 0 {
+			break
+		}
+		e.slots[parent], e.slots[i] = e.slots[i], e.slots[parent]
+		i = parent
+	}
+}
+
+func (e *boundedEntities) siftDown(i int) {
+	n := len(e.slots)
+	for {
+		left := 2*i + 1
+		if left >= n {
+			break
+		}
+		worst := left
+		if right := left + 1; right < n && e.compareSlots(e.slots[left], e.slots[right]) < 0 {
+			worst = right
+		}
+		if e.compareSlots(e.slots[i], e.slots[worst]) >= 0 {
+			break
+		}
+		e.slots[i], e.slots[worst] = e.slots[worst], e.slots[i]
+		i = worst
+	}
 }

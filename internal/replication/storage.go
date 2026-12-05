@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/dirlock"
@@ -92,6 +93,7 @@ type diskStorage struct {
 	closeErr       error
 	conf           raftpb.ConfState
 	confIndex      uint64
+	minProtocol    atomic.Uint64
 }
 
 func openStorage(dir string, id uint64, cluster string) (*diskStorage, bool, error) {
@@ -195,7 +197,16 @@ func openStorage(dir string, id uint64, cluster string) (*diskStorage, bool, err
 			}
 			disk.confIndex = binary.BigEndian.Uint64(data)
 		}
-		return repairSnapshotProtocolFloor(meta, entries, snapshot.Metadata.Index)
+		if err := repairSnapshotProtocolFloor(meta, entries, snapshot.Metadata.Index); err != nil {
+			return err
+		}
+		if data := meta.Get([]byte("minimum-protocol")); len(data) > 0 {
+			if len(data) != 8 {
+				return fmt.Errorf("invalid minimum protocol")
+			}
+			disk.minProtocol.Store(binary.BigEndian.Uint64(data))
+		}
+		return nil
 	})
 	if err != nil {
 		disk.Close()
@@ -249,7 +260,7 @@ func repairSnapshotProtocolFloor(meta, entries *bolt.Bucket, snapshotIndex uint6
 		if err := entry.Unmarshal(value); err != nil {
 			return err
 		}
-		minimum = max(minimum, entryMinimumProtocol(entry))
+		minimum = max(minimum, entryMinimumProtocolForFloor(entry, minimum))
 		return nil
 	})
 	if err != nil {
@@ -261,11 +272,39 @@ func repairSnapshotProtocolFloor(meta, entries *bolt.Bucket, snapshotIndex uint6
 	return meta.Put([]byte(verifiedProtocolFloorSnapshot), indexKey(snapshotIndex))
 }
 
+var proposalProtocolSuffixPrefix = []byte(`,"protocol":`)
+
 func entryMinimumProtocol(entry raftpb.Entry) uint64 {
+	return entryMinimumProtocolForFloor(entry, 0)
+}
+
+func entryMinimumProtocolForFloor(entry raftpb.Entry, currentFloor uint64) uint64 {
 	if entry.Type != raftpb.EntryNormal || len(entry.Data) == 0 {
 		return 0
 	}
-	// Decode the protocol field without allocating the command body.
+	// Fast path for canonical proposal envelopes (`{"id":"...","protocol":N}`):
+	// avoids parsing multi-megabyte JSON mutation payloads on Raft's run loop.
+	// Never trust the fast path to raise the durable protocol floor above
+	// currentFloor (or MaxProtocolVersion); validate via json.Unmarshal instead.
+	data := entry.Data
+	if currentFloor > 0 && len(data) >= 20 && bytes.HasPrefix(data, []byte(`{"id":"`)) && data[len(data)-1] == '}' {
+		end := len(data) - 1
+		pos := end
+		for pos > 0 && data[pos-1] >= '0' && data[pos-1] <= '9' {
+			pos--
+		}
+		if digits := end - pos; digits > 0 && digits <= 6 && pos >= len(proposalProtocolSuffixPrefix) &&
+			bytes.Equal(data[pos-len(proposalProtocolSuffixPrefix):pos], proposalProtocolSuffixPrefix) {
+			var v uint64
+			for i := pos; i < end; i++ {
+				v = v*10 + uint64(data[i]-'0')
+			}
+			if v <= currentFloor && v <= MaxProtocolVersion {
+				return v
+			}
+		}
+	}
+	// Fallback for legacy, non-canonical, or floor-raising proposal envelopes.
 	var header struct {
 		Protocol int `json:"protocol"`
 	}
@@ -298,18 +337,17 @@ func raiseMinimumProtocol(meta *bolt.Bucket, minimum uint64) error {
 	return meta.Put(key, indexKey(minimum))
 }
 
-func (s *diskStorage) minimumProtocol() (minimum int, err error) {
-	err = s.db.View(func(tx *bolt.Tx) error {
-		data := tx.Bucket([]byte("meta")).Get([]byte("minimum-protocol"))
-		if len(data) > 0 {
-			if len(data) != 8 {
-				return fmt.Errorf("invalid minimum protocol")
-			}
-			minimum = int(binary.BigEndian.Uint64(data))
+func (s *diskStorage) minimumProtocol() (int, error) {
+	return int(s.minProtocol.Load()), nil
+}
+
+func (s *diskStorage) recordMinimumProtocol(minimum uint64) {
+	for {
+		current := s.minProtocol.Load()
+		if current >= minimum || s.minProtocol.CompareAndSwap(current, minimum) {
+			return
 		}
-		return nil
-	})
-	return
+	}
 }
 
 func (s *diskStorage) FirstIndex() (uint64, error) {
@@ -356,6 +394,9 @@ func (s *diskStorage) Entries(lo, hi, maxSize uint64) (entries []raftpb.Entry, e
 		var size uint64
 		expected := lo
 		for key, value := cursor.Seek(indexKey(lo)); key != nil && binary.BigEndian.Uint64(key) < hi; key, value = cursor.Next() {
+			if len(entries) > 0 && (size > maxSize || uint64(len(value)) > maxSize-size) {
+				break
+			}
 			var entry raftpb.Entry
 			if err := entry.Unmarshal(value); err != nil {
 				return err
@@ -434,12 +475,13 @@ func (s *diskStorage) save(ready raft.Ready, envelope *snapshotEnvelope) error {
 	}
 	// JSON must still validate the entire log entry, including legacy bodies.
 	// Do that before blocking storage readers or starting the Bolt write.
+	currentFloor := s.minProtocol.Load()
 	minimum := uint64(ProtocolVersion)
 	if envelope != nil {
 		minimum = max(minimum, uint64(envelope.Protocol))
 	}
 	for _, entry := range ready.Entries {
-		minimum = max(minimum, entryMinimumProtocol(entry))
+		minimum = max(minimum, entryMinimumProtocolForFloor(entry, currentFloor))
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -518,6 +560,7 @@ func (s *diskStorage) save(ready raft.Ready, envelope *snapshotEnvelope) error {
 	if err != nil {
 		return err
 	}
+	s.recordMinimumProtocol(minimum)
 	if !raft.IsEmptySnap(ready.Snapshot) || len(ready.Entries) > 0 {
 		s.mu.Lock()
 		if !raft.IsEmptySnap(ready.Snapshot) {
@@ -679,6 +722,9 @@ func (s *diskStorage) saveSnapshot(snapshot raftpb.Snapshot, retain uint64) erro
 	})
 	if err != nil {
 		return err
+	}
+	if snapshotProtocol > 0 {
+		s.recordMinimumProtocol(snapshotProtocol)
 	}
 	s.mu.Lock()
 	if newCompactedIdx > s.compactedIndex {

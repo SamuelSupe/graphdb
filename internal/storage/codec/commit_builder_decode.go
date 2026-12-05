@@ -2,6 +2,7 @@ package codec
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
@@ -173,13 +174,19 @@ func (b *CommitBuilder) FinishMutations() (graph.Mutations, error) {
 		}
 		b.commit.Mutations.UpsertRelationTypes = append(b.commit.Mutations.UpsertRelationTypes, item)
 	}
-	for ordinal, item := range b.Entities() {
+	if len(b.entities) > 0 {
+		b.commit.Mutations.UpsertEntities = make([]graph.Entity, 0, len(b.entities))
+	}
+	for ordinal, item := range b.TakeEntities() {
 		if ordinal != len(b.commit.Mutations.UpsertEntities) {
 			return graph.Mutations{}, fmt.Errorf("non-contiguous ordinal for UpsertEntities")
 		}
 		b.commit.Mutations.UpsertEntities = append(b.commit.Mutations.UpsertEntities, item)
 	}
-	for ordinal, item := range b.Edges() {
+	if len(b.edges) > 0 {
+		b.commit.Mutations.UpsertEdges = make([]graph.Edge, 0, len(b.edges))
+	}
+	for ordinal, item := range b.TakeEdges() {
 		if ordinal != len(b.commit.Mutations.UpsertEdges) {
 			return graph.Mutations{}, fmt.Errorf("non-contiguous ordinal for UpsertEdges")
 		}
@@ -194,7 +201,9 @@ func (b *CommitBuilder) FinishMutations() (graph.Mutations, error) {
 			if child != len(request.Entities) {
 				return graph.Mutations{}, fmt.Errorf("non-contiguous split entity ordinal")
 			}
-			request.Entities = append(request.Entities, DecodedEntityCopy(b.splitEntities[parent][child].item))
+			item := b.splitEntities[parent][child].item
+			NormalizeDecodedEntityInPlace(&item)
+			request.Entities = append(request.Entities, item)
 		}
 	}
 	return b.commit.Mutations, nil
@@ -384,6 +393,165 @@ func (b *CommitBuilder) applyRelationRow(row ParquetCommitRow) error {
 		item.item.ToKinds = SetStringAt(item.item.ToKinds, row.ChildOrdinal, value)
 	}
 	return nil
+}
+
+func (b *CommitBuilder) ApplyFromColumns(columns parquetCommitColumnSet, row int) error {
+	rowKind := columns.rowKind.Value(row)
+	switch rowKind {
+	case CommitRowMetadata:
+		return nil
+	case CommitRowUpsertEntity:
+		entity, err := b.entity(int(columns.parentOrdinal.Value(row)))
+		if err != nil {
+			return err
+		}
+		return entity.applyFromColumns(columns, row, b.entityOrdinals)
+	case CommitRowUpsertEdge:
+		edge, err := b.edge(int(columns.parentOrdinal.Value(row)))
+		if err != nil {
+			return err
+		}
+		return edge.applyFromColumns(columns, row)
+	default:
+		return b.Apply(ParquetCommitRowFromColumns(columns, row))
+	}
+}
+
+func (b *entityBuild) applyFromColumns(columns parquetCommitColumnSet, row int, remaining *int64) error {
+	if !b.initialized {
+		b.item = graph.Entity{
+			ID:         cloneNonEmpty(columns.id.Value(row)),
+			Kind:       cloneNonEmpty(columns.kindName.Value(row)),
+			Source:     cloneNonEmpty(columns.source.Value(row)),
+			ExternalID: cloneNonEmpty(columns.externalID.Value(row)),
+			Confidence: columns.confidence.Value(row),
+			SourceRank: int(columns.sourcePriority.Value(row)),
+			Version:    columns.versionValue.Value(row),
+			CreatedAt:  parquetio.ParseTime(columns.createdAtValue.Value(row)),
+			UpdatedAt:  parquetio.ParseTime(columns.updatedAtValue.Value(row)),
+			SplitFrom:  cloneNonEmpty(columns.splitFrom.Value(row)),
+		}
+		b.initialized = true
+	}
+	compKind := columns.componentKind.Value(row)
+	er := EntityRow{
+		Kind:    compKind,
+		Ordinal: int(columns.nestedOrdinal.Value(row)),
+	}
+	switch compKind {
+	case EntityPageRowMetadata:
+	case EntityPageRowField:
+		er.Key = cloneNonEmpty(columns.entryKey.Value(row))
+		er.Strategy = cloneNonEmpty(columns.strategy.Value(row))
+		er.Value = parquetio.Value{
+			Kind:        columns.valueKind.Value(row),
+			StringValue: cloneNonEmpty(columns.stringValue.Value(row)),
+			BoolValue:   columns.boolValue.Value(row),
+			FloatValue:  columns.floatValue.Value(row),
+		}
+	case entityPageRowFieldSource, EntityPageRowExistenceSource:
+		if compKind == entityPageRowFieldSource {
+			er.Key = cloneNonEmpty(columns.entryKey.Value(row))
+		}
+		er.FieldSource = graph.FieldSource{
+			Source:     cloneNonEmpty(columns.fieldSourceSource.Value(row)),
+			Priority:   int(columns.fieldSourcePriority.Value(row)),
+			Confidence: columns.fieldSourceConfidence.Value(row),
+			Version:    columns.fieldSourceVersion.Value(row),
+			UpdatedAt:  parquetio.ParseTime(columns.fieldSourceUpdatedAt.Value(row)),
+		}
+	case entityPageRowIdentity:
+		er.Key = cloneNonEmpty(columns.entryKey.Value(row))
+		er.Value = parquetio.Value{
+			Kind:        columns.valueKind.Value(row),
+			StringValue: cloneNonEmpty(columns.stringValue.Value(row)),
+			BoolValue:   columns.boolValue.Value(row),
+			FloatValue:  columns.floatValue.Value(row),
+		}
+	case EntityPageRowSource:
+		er.EntitySource = graph.EntitySource{
+			Source:     cloneNonEmpty(columns.entitySourceSource.Value(row)),
+			ExternalID: cloneNonEmpty(columns.entitySourceExternalID.Value(row)),
+			Confidence: columns.entitySourceConfidence.Value(row),
+			Priority:   int(columns.entitySourcePriority.Value(row)),
+			ObservedAt: parquetio.ParseTime(columns.entitySourceObservedAt.Value(row)),
+			Stale:      columns.entitySourceStale.Value(row),
+			StaleAt:    parquetio.ParseTime(columns.entitySourceStaleAt.Value(row)),
+		}
+	case entityPageRowMergedFrom:
+		er.Value = parquetio.Value{
+			Kind:        columns.valueKind.Value(row),
+			StringValue: cloneNonEmpty(columns.stringValue.Value(row)),
+		}
+	default:
+		er.Kind = cloneNonEmpty(compKind)
+	}
+	return ApplyEntityRow(&b.item, er, remaining)
+}
+
+func (b *edgeBuild) applyFromColumns(columns parquetCommitColumnSet, row int) error {
+	if !b.initialized {
+		b.item = graph.Edge{
+			ID:         cloneNonEmpty(columns.id.Value(row)),
+			Type:       cloneNonEmpty(columns.typeName.Value(row)),
+			From:       cloneNonEmpty(columns.from.Value(row)),
+			To:         cloneNonEmpty(columns.to.Value(row)),
+			Source:     cloneNonEmpty(columns.source.Value(row)),
+			ExternalID: cloneNonEmpty(columns.externalID.Value(row)),
+			Confidence: columns.confidence.Value(row),
+			SourceRank: int(columns.sourcePriority.Value(row)),
+			Version:    columns.versionValue.Value(row),
+			CreatedAt:  parquetio.ParseTime(columns.createdAtValue.Value(row)),
+			UpdatedAt:  parquetio.ParseTime(columns.updatedAtValue.Value(row)),
+		}
+		b.initialized = true
+	}
+	compKind := columns.componentKind.Value(row)
+	er := EdgeRow{
+		Kind:    compKind,
+		Ordinal: int(columns.childOrdinal.Value(row)),
+	}
+	switch compKind {
+	case edgeShardRowMetadata:
+	case edgeShardRowField:
+		er.Key = cloneNonEmpty(columns.entryKey.Value(row))
+		er.Value = parquetio.Value{
+			Kind:        columns.valueKind.Value(row),
+			StringValue: cloneNonEmpty(columns.stringValue.Value(row)),
+			BoolValue:   columns.boolValue.Value(row),
+			FloatValue:  columns.floatValue.Value(row),
+		}
+	case edgeShardRowFieldSource, edgeShardRowExistenceSource:
+		if compKind == edgeShardRowFieldSource {
+			er.Key = cloneNonEmpty(columns.entryKey.Value(row))
+		}
+		er.FieldSource = graph.FieldSource{
+			Source:     cloneNonEmpty(columns.fieldSourceSource.Value(row)),
+			Priority:   int(columns.fieldSourcePriority.Value(row)),
+			Confidence: columns.fieldSourceConfidence.Value(row),
+			Version:    columns.fieldSourceVersion.Value(row),
+			UpdatedAt:  parquetio.ParseTime(columns.fieldSourceUpdatedAt.Value(row)),
+		}
+	case edgeShardRowSource:
+		er.EdgeSource = graph.EdgeSource{
+			Source:     cloneNonEmpty(columns.edgeSourceSource.Value(row)),
+			ExternalID: cloneNonEmpty(columns.edgeSourceExternalID.Value(row)),
+			EdgeID:     cloneNonEmpty(columns.edgeSourceEdgeID.Value(row)),
+			Confidence: columns.edgeSourceConfidence.Value(row),
+			Priority:   int(columns.edgeSourcePriority.Value(row)),
+			ObservedAt: parquetio.ParseTime(columns.edgeSourceObservedAt.Value(row)),
+		}
+	default:
+		er.Kind = cloneNonEmpty(compKind)
+	}
+	return ApplyEdgeRow(&b.item, er)
+}
+
+func cloneNonEmpty(s string) string {
+	if s == "" {
+		return ""
+	}
+	return strings.Clone(s)
 }
 
 func (b *entityBuild) apply(row ParquetCommitRow, remaining *int64) error {

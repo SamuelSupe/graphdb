@@ -62,6 +62,49 @@ func (g *Graph) applyEntitySchemaWithSpecs(
 	return nil
 }
 
+// FieldType returns the effective schema field type for kind.field without
+// copying the full effective field specification map.
+func (g *Graph) FieldType(kind, field string) (string, bool) {
+	if g == nil || kind == "" || field == "" {
+		return "", false
+	}
+	ciType, ok := g.CITypes[kind]
+	if !ok {
+		return "", false
+	}
+	if spec, ok := ciType.Fields[field]; ok {
+		return spec.Type, true
+	}
+	if len(ciType.Extends) == 0 {
+		return "", false
+	}
+	return g.inheritedFieldType(kind, field, map[string]struct{}{})
+}
+
+func (g *Graph) inheritedFieldType(kind, field string, seen map[string]struct{}) (string, bool) {
+	ciType, ok := g.CITypes[kind]
+	if !ok {
+		return "", false
+	}
+	if spec, ok := ciType.Fields[field]; ok {
+		return spec.Type, true
+	}
+	if _, loop := seen[kind]; loop {
+		return "", false
+	}
+	seen[kind] = struct{}{}
+	defer delete(seen, kind)
+	var found string
+	matched := false
+	for _, parent := range ciType.Extends {
+		if t, ok := g.inheritedFieldType(parent, field, seen); ok {
+			found = t
+			matched = true
+		}
+	}
+	return found, matched
+}
+
 func (g *Graph) effectiveFieldsCached(
 	kind string,
 	cache map[string]map[string]FieldSpec,
@@ -278,23 +321,31 @@ func validateEntityFieldsWithSpecs(
 }
 
 func (g *Graph) populateIdentity(entity *Entity) {
-	if entity.Identity == nil {
-		entity.Identity = map[string]any{}
-	}
 	ciType, ok := g.CITypes[entity.Kind]
-	if ok {
+	hasKeys := ok && len(ciType.IdentityKeys) > 0
+	if !hasKeys && len(entity.Sources) == 0 {
+		return
+	}
+	ensureIdentity := func() {
+		if entity.Identity == nil {
+			entity.Identity = map[string]any{}
+		}
+	}
+	if hasKeys {
 		for _, key := range ciType.IdentityKeys {
 			for _, field := range key.Fields {
 				if _, exists := entity.Identity[field]; exists {
 					continue
 				}
 				if value, ok := entity.Fields[field]; ok {
+					ensureIdentity()
 					entity.Identity[field] = copyAny(value)
 				}
 			}
 		}
 	}
 	for _, source := range entity.Sources {
+		ensureIdentity()
 		entity.Identity["source:"+source.Source] = source.ExternalID
 	}
 }

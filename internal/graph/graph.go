@@ -30,17 +30,21 @@ type Graph struct {
 	entityPartitions   *entityPartitions
 	entityPartitionsMu sync.Mutex
 	cow                *copyOnWriteState
-	entityOrder          map[string][]string
-	entityOrderMu        sync.Mutex
-	entityOrderBytes     int64
-	fieldIndexOrder      map[fieldIndexOrderKey][]string
-	fieldIndexOrderBytes int64
-	fieldValueOrder      map[fieldValueOrderKey]fieldValueOrder
-	fieldValueOrderBytes int64
-	fieldIndexOrderMu    sync.Mutex
-	neighborOrder      map[string][]neighborRef
-	neighborOrderMu    sync.Mutex
-	neighborOrderBytes int64
+	entityOrder           map[string][]string
+	entityOrderMu         sync.Mutex
+	entityOrderBytes      int64
+	entityOrderShared     bool
+	fieldIndexOrder       map[fieldIndexOrderKey][]string
+	fieldIndexOrderBytes  int64
+	fieldIndexOrderShared bool
+	fieldValueOrder       map[fieldValueOrderKey]fieldValueOrder
+	fieldValueOrderBytes  int64
+	fieldValueOrderShared bool
+	fieldIndexOrderMu     sync.Mutex
+	neighborOrder         map[string][]neighborRef
+	neighborOrderMu       sync.Mutex
+	neighborOrderBytes    int64
+	neighborOrderShared   bool
 
 	contentFingerprint      [32]byte
 	contentFingerprintReady bool

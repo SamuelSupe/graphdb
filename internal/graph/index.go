@@ -2,13 +2,13 @@ package graph
 
 import (
 	"slices"
-	"sort"
 )
 
 func (g *Graph) rebuildIndexes() {
 	g.neighborOrderMu.Lock()
 	g.neighborOrder = nil
 	g.neighborOrderBytes = 0
+	g.neighborOrderShared = false
 	g.neighborOrderMu.Unlock()
 	g.entityPartitions = nil
 	g.invalidateEntityOrder()
@@ -107,11 +107,15 @@ func (g *Graph) removeEntityAliasesFromIndex(id string, entity Entity) {
 }
 
 func (g *Graph) addEntityToIndexes(id string, entity Entity) {
+	g.addEntityToIndexesWithSignatures(id, entity, g.identitySignatures(entity))
+}
+
+func (g *Graph) addEntityToIndexesWithSignatures(id string, entity Entity, signatures []identitySignature) {
 	g.invalidateEntityKindOrder(entity.Kind)
 	g.kindCounts[entity.Kind]++
 	g.writableKindEntityIDs(entity.Kind).Set(id, struct{}{})
 	g.addEntityAliasesToIndex(id, entity)
-	for _, signature := range g.identitySignatures(entity) {
+	for _, signature := range signatures {
 		g.writableIdentityKind(entity.Kind).Set(signature.Value, id)
 	}
 	for field, value := range entity.Fields {
@@ -125,16 +129,20 @@ func (g *Graph) addEntityToIndexes(id string, entity Entity) {
 }
 
 func (g *Graph) updateEntityIndexes(id string, before, after Entity) {
+	g.updateEntityIndexesWithSignatures(id, before, after, g.identitySignatures(after))
+}
+
+func (g *Graph) updateEntityIndexesWithSignatures(id string, before, after Entity, newIdentities []identitySignature) {
 	if before.Kind != after.Kind {
 		g.removeEntityFromIndexes(id, before)
-		g.addEntityToIndexes(id, after)
+		g.addEntityToIndexesWithSignatures(id, after, newIdentities)
 		return
 	}
 	if !slices.Equal(before.MergedFrom, after.MergedFrom) {
 		g.removeEntityAliasesFromIndex(id, before)
 		g.addEntityAliasesToIndex(id, after)
 	}
-	oldIdentities, newIdentities := g.identitySignatures(before), g.identitySignatures(after)
+	oldIdentities := g.identitySignatures(before)
 	if !slices.Equal(oldIdentities, newIdentities) {
 		identities := g.writableIdentityKind(after.Kind)
 		for _, signature := range oldIdentities {
@@ -147,9 +155,16 @@ func (g *Graph) updateEntityIndexes(id string, before, after Entity) {
 		}
 	}
 	for field, value := range before.Fields {
-		key, indexed := ScalarIndexKey(value)
 		nextValue, exists := after.Fields[field]
-		nextKey, nextIndexed := ScalarIndexKey(nextValue)
+		if exists && sameScalarFast(value, nextValue) {
+			continue
+		}
+		key, indexed := ScalarIndexKey(value)
+		var nextKey string
+		var nextIndexed bool
+		if exists {
+			nextKey, nextIndexed = ScalarIndexKey(nextValue)
+		}
 		if !indexed && (!exists || nextIndexed) {
 			g.adjustNonScalarField(before.Kind, field, -1)
 		}
@@ -158,9 +173,16 @@ func (g *Graph) updateEntityIndexes(id string, before, after Entity) {
 		}
 	}
 	for field, value := range after.Fields {
-		key, indexed := ScalarIndexKey(value)
 		previousValue, exists := before.Fields[field]
-		previousKey, previousIndexed := ScalarIndexKey(previousValue)
+		if exists && sameScalarFast(value, previousValue) {
+			continue
+		}
+		key, indexed := ScalarIndexKey(value)
+		var previousKey string
+		var previousIndexed bool
+		if exists {
+			previousKey, previousIndexed = ScalarIndexKey(previousValue)
+		}
 		if !indexed && (!exists || previousIndexed) {
 			g.adjustNonScalarField(after.Kind, field, 1)
 		}
@@ -168,6 +190,30 @@ func (g *Graph) updateEntityIndexes(id string, before, after Entity) {
 			g.addEntityFieldIndex(id, after.Kind, field, key)
 		}
 	}
+}
+
+func sameScalarFast(a, b any) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	switch x := a.(type) {
+	case string:
+		y, ok := b.(string)
+		return ok && x == y
+	case bool:
+		y, ok := b.(bool)
+		return ok && x == y
+	case float64:
+		y, ok := b.(float64)
+		return ok && x == y
+	case int:
+		y, ok := b.(int)
+		return ok && x == y
+	case int64:
+		y, ok := b.(int64)
+		return ok && x == y
+	}
+	return false
 }
 
 func (g *Graph) removeEntityFieldIndex(id, kind, field, key string) {
@@ -216,6 +262,10 @@ func entityAliasValues(entity Entity) []string {
 }
 
 func (g *Graph) removeEdgeFromIndexes(id string, edge Edge) {
+	g.removeEdgeFromIndexesWithAliases(id, edge, edgeAliasValues(edge))
+}
+
+func (g *Graph) removeEdgeFromIndexesWithAliases(id string, edge Edge, aliases []string) {
 	g.invalidateNeighborOrder(edge.From, edge.To)
 	if edges := g.out.At(edge.From); edges != nil {
 		edges = g.writableOut(edge.From)
@@ -231,7 +281,7 @@ func (g *Graph) removeEdgeFromIndexes(id string, edge Edge) {
 			g.in.Delete(edge.To)
 		}
 	}
-	for _, alias := range edgeAliasValues(edge) {
+	for _, alias := range aliases {
 		edgeIDs := g.edgeAliasIndex.At(alias)
 		if edgeIDs == nil {
 			continue
@@ -252,20 +302,23 @@ func (g *Graph) removeEdgeFromIndexes(id string, edge Edge) {
 }
 
 func (g *Graph) addEdgeToIndexes(id string, edge Edge) {
+	g.addEdgeToIndexesWithAliases(id, edge, edgeAliasValues(edge))
+}
+
+func (g *Graph) addEdgeToIndexesWithAliases(id string, edge Edge, aliases []string) {
 	g.invalidateNeighborOrder(edge.From, edge.To)
 	g.writableOut(edge.From).Set(id, struct{}{})
 	g.writableIn(edge.To).Set(id, struct{}{})
-	g.addEdgeAliasesToIndex(id, edge)
+	for _, alias := range aliases {
+		g.writableEdgeAlias(alias).Set(id, struct{}{})
+	}
 	g.writableEdgeType(edge.Type).Set(id, struct{}{})
 }
 
-func (g *Graph) addEdgeAliasesToIndex(id string, edge Edge) {
-	for _, alias := range edgeAliasValues(edge) {
-		g.writableEdgeAlias(alias).Set(id, struct{}{})
-	}
-}
-
 func edgeAliasValues(edge Edge) []string {
+	if edge.ExternalID == "" && len(edge.Sources) == 0 {
+		return nil
+	}
 	aliases := make([]string, 0, 1+len(edge.Sources)*2)
 	if edge.ExternalID != "" {
 		aliases = append(aliases, edge.ExternalID)
@@ -279,13 +332,4 @@ func edgeAliasValues(edge Edge) []string {
 		}
 	}
 	return aliases
-}
-
-func sortedKeys(values map[string]struct{}) []string {
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	return keys
 }

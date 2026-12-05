@@ -155,8 +155,9 @@ func (s *TenantStore) existingParquetEntityPageMeta(ctx context.Context, key str
 	if err != nil {
 		return meta, false, nil
 	}
-	if entityPageContentHash(existing) == entityPageContentHash(page) {
-		s.putCachedEntityPage(tenantID, page.Version, key, entityPageContentHash(page), parquetEntityPageSchemaHash(), existing, meta.ETag)
+	pageHash := entityPageContentHash(page)
+	if entityPageContentHash(existing) == pageHash {
+		s.putCachedEntityPage(tenantID, page.Version, key, pageHash, parquetEntityPageSchemaHash(), existing, meta.ETag)
 		return meta, true, nil
 	}
 	return meta, false, nil
@@ -204,9 +205,43 @@ func (s *TenantStore) existingParquetEntityPagePackMeta(ctx context.Context, key
 
 func marshalParquetEntityPage(ctx context.Context, page EntityPageData) ([]byte, error) {
 	schema := parquetEntityPageArrowSchema()
-	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+	builder := array.NewRecordBuilder(parquetio.PooledAllocator(), schema)
 	defer builder.Release()
 	pageUpdatedAt := parquetio.FormatTime(page.UpdatedAt)
+
+	bTenantID := builder.Field(parquetEntityColumnTenantID).(*array.StringBuilder)
+	bShard := builder.Field(parquetEntityColumnShard).(*array.StringBuilder)
+	bPageVersion := builder.Field(parquetEntityColumnPageVersion).(*array.Int64Builder)
+	bPageUpdatedAt := builder.Field(parquetEntityColumnPageUpdatedAt).(*array.StringBuilder)
+	bID := builder.Field(parquetEntityColumnID).(*array.StringBuilder)
+	bKind := builder.Field(parquetEntityColumnKind).(*array.StringBuilder)
+	bSource := builder.Field(parquetEntityColumnSource).(*array.StringBuilder)
+	bExternalID := builder.Field(parquetEntityColumnExternalID).(*array.StringBuilder)
+	bEntityVersion := builder.Field(parquetEntityColumnEntityVersion).(*array.Int64Builder)
+	bEntityCreatedAt := builder.Field(parquetEntityColumnEntityCreatedAt).(*array.StringBuilder)
+	bEntityUpdatedAt := builder.Field(parquetEntityColumnEntityUpdatedAt).(*array.StringBuilder)
+	bConfidence := builder.Field(parquetEntityColumnConfidence).(*array.Float64Builder)
+	bSourceRank := builder.Field(parquetEntityColumnSourceRank).(*array.Int64Builder)
+	bSplitFrom := builder.Field(parquetEntityColumnSplitFrom).(*array.StringBuilder)
+	bRowKind := builder.Field(parquetEntityColumnRowKind).(*array.StringBuilder)
+	bOrdinal := builder.Field(parquetEntityColumnOrdinal).(*array.Int64Builder)
+	bEntryKey := builder.Field(parquetEntityColumnEntryKey).(*array.StringBuilder)
+	bValueKind := builder.Field(parquetEntityColumnValueKind).(*array.StringBuilder)
+	bStringValue := builder.Field(parquetEntityColumnStringValue).(*array.StringBuilder)
+	bBoolValue := builder.Field(parquetEntityColumnBoolValue).(*array.BooleanBuilder)
+	bFloatValue := builder.Field(parquetEntityColumnFloatValue).(*array.Float64Builder)
+	bFieldSourceSource := builder.Field(parquetEntityColumnFieldSourceSource).(*array.StringBuilder)
+	bFieldSourcePriority := builder.Field(parquetEntityColumnFieldSourcePriority).(*array.Int64Builder)
+	bFieldSourceConfidence := builder.Field(parquetEntityColumnFieldSourceConfidence).(*array.Float64Builder)
+	bFieldSourceVersion := builder.Field(parquetEntityColumnFieldSourceVersion).(*array.Int64Builder)
+	bFieldSourceUpdatedAt := builder.Field(parquetEntityColumnFieldSourceUpdatedAt).(*array.StringBuilder)
+	bEntitySourceSource := builder.Field(parquetEntityColumnEntitySourceSource).(*array.StringBuilder)
+	bEntitySourceExternalID := builder.Field(parquetEntityColumnEntitySourceExternalID).(*array.StringBuilder)
+	bEntitySourceConfidence := builder.Field(parquetEntityColumnEntitySourceConfidence).(*array.Float64Builder)
+	bEntitySourcePriority := builder.Field(parquetEntityColumnEntitySourcePriority).(*array.Int64Builder)
+	bEntitySourceObservedAt := builder.Field(parquetEntityColumnEntitySourceObservedAt).(*array.StringBuilder)
+	bEntitySourceStale := builder.Field(parquetEntityColumnEntitySourceStale).(*array.BooleanBuilder)
+	bEntitySourceStaleAt := builder.Field(parquetEntityColumnEntitySourceStaleAt).(*array.StringBuilder)
 
 	// Physical shard locality lets min/max statistics skip unrelated row groups.
 	// Keep page.Entities in its canonical order for logical content hashes.
@@ -242,58 +277,55 @@ func marshalParquetEntityPage(ctx context.Context, page EntityPageData) ([]byte,
 			rowShard = order[i].shard
 		}
 		if i > 0 && rowShard != lastShard {
-			shardRowEnds = append(shardRowEnds, int64(builder.Field(0).Len()))
+			shardRowEnds = append(shardRowEnds, int64(bTenantID.Len()))
 		}
 		lastShard = rowShard
-		rows, err := codec.EntityRows(entity)
-		if err != nil {
-			return nil, err
-		}
 		createdAt := parquetio.FormatTime(entity.CreatedAt)
 		updatedAt := parquetio.FormatTime(entity.UpdatedAt)
-		for _, row := range rows {
-			builder.Field(parquetEntityColumnTenantID).(*array.StringBuilder).Append(page.TenantID)
-			builder.Field(parquetEntityColumnShard).(*array.StringBuilder).Append(rowShard)
-			builder.Field(parquetEntityColumnPageVersion).(*array.Int64Builder).Append(page.Version)
-			builder.Field(parquetEntityColumnPageUpdatedAt).(*array.StringBuilder).Append(pageUpdatedAt)
-			builder.Field(parquetEntityColumnID).(*array.StringBuilder).Append(entity.ID)
-			builder.Field(parquetEntityColumnKind).(*array.StringBuilder).Append(entity.Kind)
-			builder.Field(parquetEntityColumnSource).(*array.StringBuilder).Append(entity.Source)
-			builder.Field(parquetEntityColumnExternalID).(*array.StringBuilder).Append(entity.ExternalID)
-			builder.Field(parquetEntityColumnEntityVersion).(*array.Int64Builder).Append(entity.Version)
-			builder.Field(parquetEntityColumnEntityCreatedAt).(*array.StringBuilder).Append(createdAt)
-			builder.Field(parquetEntityColumnEntityUpdatedAt).(*array.StringBuilder).Append(updatedAt)
-			builder.Field(parquetEntityColumnConfidence).(*array.Float64Builder).Append(entity.Confidence)
-			builder.Field(parquetEntityColumnSourceRank).(*array.Int64Builder).Append(int64(entity.SourceRank))
-			builder.Field(parquetEntityColumnSplitFrom).(*array.StringBuilder).Append(entity.SplitFrom)
-			builder.Field(parquetEntityColumnRowKind).(*array.StringBuilder).Append(row.Kind)
-			builder.Field(parquetEntityColumnOrdinal).(*array.Int64Builder).Append(int64(row.Ordinal))
-			builder.Field(parquetEntityColumnEntryKey).(*array.StringBuilder).Append(row.Key)
-			builder.Field(parquetEntityColumnValueKind).(*array.StringBuilder).Append(row.Value.Kind)
-			builder.Field(parquetEntityColumnStringValue).(*array.StringBuilder).Append(row.Value.StringValue)
-			builder.Field(parquetEntityColumnBoolValue).(*array.BooleanBuilder).Append(row.Value.BoolValue)
-			builder.Field(parquetEntityColumnFloatValue).(*array.Float64Builder).Append(row.Value.FloatValue)
-			builder.Field(parquetEntityColumnFieldSourceSource).(*array.StringBuilder).Append(row.FieldSource.Source)
-			builder.Field(parquetEntityColumnFieldSourcePriority).(*array.Int64Builder).Append(int64(row.FieldSource.Priority))
-			builder.Field(parquetEntityColumnFieldSourceConfidence).(*array.Float64Builder).Append(row.FieldSource.Confidence)
-			builder.Field(parquetEntityColumnFieldSourceVersion).(*array.Int64Builder).Append(row.FieldSource.Version)
-			builder.Field(parquetEntityColumnFieldSourceUpdatedAt).(*array.StringBuilder).Append(parquetio.FormatTime(row.FieldSource.UpdatedAt))
-			builder.Field(parquetEntityColumnEntitySourceSource).(*array.StringBuilder).Append(row.EntitySource.Source)
-			builder.Field(parquetEntityColumnEntitySourceExternalID).(*array.StringBuilder).Append(row.EntitySource.ExternalID)
-			builder.Field(parquetEntityColumnEntitySourceConfidence).(*array.Float64Builder).Append(row.EntitySource.Confidence)
-			builder.Field(parquetEntityColumnEntitySourcePriority).(*array.Int64Builder).Append(int64(row.EntitySource.Priority))
-			builder.Field(parquetEntityColumnEntitySourceObservedAt).(*array.StringBuilder).Append(parquetio.FormatTime(row.EntitySource.ObservedAt))
-			builder.Field(parquetEntityColumnEntitySourceStale).(*array.BooleanBuilder).Append(row.EntitySource.Stale)
-			builder.Field(parquetEntityColumnEntitySourceStaleAt).(*array.StringBuilder).Append(parquetio.FormatTime(row.EntitySource.StaleAt))
+		if err := codec.VisitEntityRows(entity, func(row codec.EntityRow) error {
+			bTenantID.Append(page.TenantID)
+			bShard.Append(rowShard)
+			bPageVersion.Append(page.Version)
+			bPageUpdatedAt.Append(pageUpdatedAt)
+			bID.Append(entity.ID)
+			bKind.Append(entity.Kind)
+			bSource.Append(entity.Source)
+			bExternalID.Append(entity.ExternalID)
+			bEntityVersion.Append(entity.Version)
+			bEntityCreatedAt.Append(createdAt)
+			bEntityUpdatedAt.Append(updatedAt)
+			bConfidence.Append(entity.Confidence)
+			bSourceRank.Append(int64(entity.SourceRank))
+			bSplitFrom.Append(entity.SplitFrom)
+			bRowKind.Append(row.Kind)
+			bOrdinal.Append(int64(row.Ordinal))
+			bEntryKey.Append(row.Key)
+			bValueKind.Append(row.Value.Kind)
+			bStringValue.Append(row.Value.StringValue)
+			bBoolValue.Append(row.Value.BoolValue)
+			bFloatValue.Append(row.Value.FloatValue)
+			bFieldSourceSource.Append(row.FieldSource.Source)
+			bFieldSourcePriority.Append(int64(row.FieldSource.Priority))
+			bFieldSourceConfidence.Append(row.FieldSource.Confidence)
+			bFieldSourceVersion.Append(row.FieldSource.Version)
+			bFieldSourceUpdatedAt.Append(parquetio.FormatTime(row.FieldSource.UpdatedAt))
+			bEntitySourceSource.Append(row.EntitySource.Source)
+			bEntitySourceExternalID.Append(row.EntitySource.ExternalID)
+			bEntitySourceConfidence.Append(row.EntitySource.Confidence)
+			bEntitySourcePriority.Append(int64(row.EntitySource.Priority))
+			bEntitySourceObservedAt.Append(parquetio.FormatTime(row.EntitySource.ObservedAt))
+			bEntitySourceStale.Append(row.EntitySource.Stale)
+			bEntitySourceStaleAt.Append(parquetio.FormatTime(row.EntitySource.StaleAt))
+			return nil
+		}); err != nil {
+			return nil, err
 		}
 	}
 
 	record := builder.NewRecordBatch()
 	defer record.Release()
 	var buf bytes.Buffer
-	writerProps := parquetio.DataWriterProperties(schema)
-	arrowProps := pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema(), pqarrow.WithAllocator(memory.DefaultAllocator))
-	writer, err := pqarrow.NewFileWriter(schema, &buf, writerProps, arrowProps)
+	writer, err := pqarrow.NewFileWriter(schema, &buf, cachedParquetEntityPageWriterProps, parquetio.DefaultArrowWriterProperties())
 	if err != nil {
 		return nil, err
 	}
@@ -348,39 +380,83 @@ func decodeParquetEntityPageReader(ctx context.Context, source parquet.ReaderAtS
 	if reader.MetaData().Schema.NumColumns() < parquetEntityColumnEntitySourceStaleAt+1 {
 		return EntityPageData{}, fmt.Errorf("parquet entity page has %d columns, want at least %d", reader.MetaData().Schema.NumColumns(), parquetEntityColumnEntitySourceStaleAt+1)
 	}
-	columns := make([]int, reader.MetaData().Schema.NumColumns())
-	for i := range columns {
-		columns[i] = i
+	page := EntityPageData{
+		LayoutVersion: CurrentObjectLayoutVersion,
+		TenantID:      tenantID,
+		Shard:         shard,
+		Version:       version,
+		Entities:      []graph.Entity{},
+		hashCanonical: true,
 	}
-	fileReader, err := pqarrow.NewFileReader(reader, pqarrow.ArrowReadProperties{BatchSize: parquetEntityPageReadBatchSize}, memory.DefaultAllocator)
-	if err != nil {
-		return EntityPageData{}, err
-	}
-
-	page := EntityPageData{LayoutVersion: CurrentObjectLayoutVersion, TenantID: tenantID, Shard: shard, Version: version}
 	byID := map[string]*graph.Entity{}
 	rowGroups := parquetEntityShardRowGroups(reader, shard)
 	if len(rowGroups) == 0 {
 		return page, objectContextErr(ctx)
 	}
-	recordReader, release, err := parquetio.ReadRecordReader(ctx, fileReader, columns, rowGroups)
-	if err != nil {
-		return EntityPageData{}, err
+	var selectedRows int64
+	for _, rgIdx := range rowGroups {
+		selectedRows += reader.MetaData().RowGroup(rgIdx).NumRows()
 	}
-	defer release()
-	defer recordReader.Release()
 	entityOrdinals := reader.NumRows()
-	for recordReader.Next() {
-		err = appendParquetEntityPageRecord(recordReader.RecordBatch(), tenantID, shard, version, &page, byID, &entityOrdinals)
+	usedFast := false
+	if selectedRows > 0 && selectedRows <= 65536 {
+		releaseFast, err := parquetio.AcquireDecode(ctx)
 		if err != nil {
 			return EntityPageData{}, err
 		}
+		table, ok, fastErr := parquetio.ReadRowGroupsFast(ctx, reader, rowGroups)
+		if fastErr != nil {
+			releaseFast()
+			return EntityPageData{}, fastErr
+		}
+		if ok {
+			usedFast = true
+			tr := array.NewTableReader(table, parquetEntityPageReadBatchSize)
+			var batchErr error
+			for tr.Next() {
+				if batchErr = appendParquetEntityPageRecord(tr.RecordBatch(), tenantID, shard, version, &page, byID, &entityOrdinals); batchErr != nil {
+					break
+				}
+			}
+			tr.Release()
+			table.Release()
+			releaseFast()
+			if batchErr != nil {
+				return EntityPageData{}, batchErr
+			}
+		} else {
+			releaseFast()
+		}
 	}
-	if err := recordReader.Err(); err != nil {
-		return EntityPageData{}, err
+	if !usedFast {
+		columns := make([]int, reader.MetaData().Schema.NumColumns())
+		for i := range columns {
+			columns[i] = i
+		}
+		fileReader, err := pqarrow.NewFileReader(reader, pqarrow.ArrowReadProperties{BatchSize: parquetEntityPageReadBatchSize}, memory.DefaultAllocator)
+		if err != nil {
+			return EntityPageData{}, err
+		}
+		recordReader, release, err := parquetio.ReadRecordReader(ctx, fileReader, columns, rowGroups)
+		if err != nil {
+			return EntityPageData{}, err
+		}
+		defer release()
+		defer recordReader.Release()
+		for recordReader.Next() {
+			err = appendParquetEntityPageRecord(recordReader.RecordBatch(), tenantID, shard, version, &page, byID, &entityOrdinals)
+			if err != nil {
+				return EntityPageData{}, err
+			}
+		}
+		if err := recordReader.Err(); err != nil {
+			return EntityPageData{}, err
+		}
 	}
+	page.Entities = make([]graph.Entity, 0, len(byID))
 	for _, entity := range byID {
-		page.Entities = append(page.Entities, codec.DecodedEntityCopy(*entity))
+		codec.NormalizeDecodedEntityInPlace(entity)
+		page.Entities = append(page.Entities, *entity)
 	}
 	sort.Slice(page.Entities, func(i, j int) bool { return page.Entities[i].ID < page.Entities[j].ID })
 	return page, nil

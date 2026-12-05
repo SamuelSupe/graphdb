@@ -2,6 +2,7 @@ package replication
 
 import (
 	"context"
+	"sync"
 	"time"
 )
 
@@ -74,8 +75,35 @@ func (n *Node) releaseReadIndex(round *readIndexRound) {
 	}
 }
 
+type readIndexJob struct {
+	round *readIndexRound
+	ctx   context.Context
+	id    string
+}
+
 func (n *Node) readIndexLoop() {
 	defer n.workers.Done()
+	jobs := make(chan readIndexJob, maxInFlightReadRounds)
+	var workers sync.WaitGroup
+	workers.Add(maxInFlightReadRounds)
+	for range maxInFlightReadRounds {
+		go func() {
+			defer workers.Done()
+			timer := time.NewTimer(time.Hour)
+			timer.Stop()
+			defer timer.Stop()
+			for job := range jobs {
+				n.runReadIndexRound(job.round, job.ctx, job.id, timer)
+			}
+		}()
+	}
+	defer func() {
+		close(jobs)
+		workers.Wait()
+	}()
+	gatherTimer := time.NewTimer(readIndexGather)
+	gatherTimer.Stop()
+	defer gatherTimer.Stop()
 	var lastSubmit time.Time
 	for {
 		select {
@@ -84,20 +112,20 @@ func (n *Node) readIndexLoop() {
 		case <-n.readWake:
 		}
 		if elapsed := time.Since(lastSubmit); elapsed < readIndexGather {
-			timer := time.NewTimer(readIndexGather - elapsed)
+			gatherTimer.Reset(readIndexGather - elapsed)
 			select {
 			case <-n.ctx.Done():
-				timer.Stop()
 				return
-			case <-timer.C:
+			case <-gatherTimer.C:
 			}
 		}
-		n.submitReadIndexRound()
-		lastSubmit = time.Now()
+		if n.submitReadIndexRound(jobs) {
+			lastSubmit = time.Now()
+		}
 	}
 }
 
-func (n *Node) submitReadIndexRound() {
+func (n *Node) submitReadIndexRound(jobs chan<- readIndexJob) bool {
 	id, err := randomID()
 	if err == nil {
 		err = n.available(true)
@@ -105,13 +133,13 @@ func (n *Node) submitReadIndexRound() {
 	n.mu.Lock()
 	if len(n.activeReads) >= maxInFlightReadRounds {
 		n.mu.Unlock()
-		return
+		return false
 	}
 	round := n.queuedReads
 	n.queuedReads = nil
 	if round == nil {
 		n.mu.Unlock()
-		return
+		return false
 	}
 	if err == nil && n.leader.Load() != n.cfg.ID {
 		err = ErrNotLeader
@@ -120,7 +148,7 @@ func (n *Node) submitReadIndexRound() {
 		round.err = err
 		close(round.done)
 		n.mu.Unlock()
-		return
+		return false
 	}
 	// Seal the membership before ReadIndex is submitted. A later caller
 	// requires a new quorum observation even if this round has not replied.
@@ -132,14 +160,16 @@ func (n *Node) submitReadIndexRound() {
 	n.activeReads[id] = round
 	n.mu.Unlock()
 	n.metrics.Event("read_index_round")
-	n.workers.Add(1)
-	go func() {
-		defer n.workers.Done()
-		n.runReadIndexRound(round, ctx, id)
-	}()
+	select {
+	case jobs <- readIndexJob{round: round, ctx: ctx, id: id}:
+		return true
+	case <-n.ctx.Done():
+		n.completeReadIndex(id, 0, ErrUnavailable)
+		return false
+	}
 }
 
-func (n *Node) runReadIndexRound(round *readIndexRound, ctx context.Context, id string) {
+func (n *Node) runReadIndexRound(round *readIndexRound, ctx context.Context, id string, timer *time.Timer) {
 	roundTimeout := 2 * time.Second
 	if n.cfg.Tick > 0 {
 		roundTimeout = max(time.Second, 2*n.cfg.Tick*time.Duration(max(n.cfg.ElectionTicks, 1)))
@@ -149,7 +179,8 @@ func (n *Node) runReadIndexRound(round *readIndexRound, ctx context.Context, id 
 			n.completeReadIndex(id, 0, err)
 			return
 		}
-		timer := time.NewTimer(roundTimeout)
+		timer.Stop()
+		timer.Reset(roundTimeout)
 		select {
 		case <-round.done:
 			timer.Stop()

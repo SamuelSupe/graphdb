@@ -36,23 +36,7 @@ func (s *TenantStore) buildIncrementalIndexArtifacts(ctx context.Context, tenant
 }
 
 func cloneIndexCatalog(catalog IndexCatalog) IndexCatalog {
-	clone := catalog
+	clone := copyIndexCatalog(catalog)
 	clone.contentHash = ""
-	clone.Indexes = make([]IndexSpec, len(catalog.Indexes))
-	for i, spec := range catalog.Indexes {
-		clone.Indexes[i] = spec
-		clone.Indexes[i].Objects = append([]IndexObject(nil), spec.Objects...)
-		clone.Indexes[i].TopValues = append([]IndexValueStat(nil), spec.TopValues...)
-	}
-	clone.EdgeShards = make([]EdgeShard, len(catalog.EdgeShards))
-	for i, spec := range catalog.EdgeShards {
-		clone.EdgeShards[i] = spec
-		clone.EdgeShards[i].Objects = append([]IndexObject(nil), spec.Objects...)
-	}
-	clone.EntityPages = make([]EntityPageSpec, len(catalog.EntityPages))
-	for i, spec := range catalog.EntityPages {
-		clone.EntityPages[i] = spec
-		clone.EntityPages[i].Objects = append([]IndexObject(nil), spec.Objects...)
-	}
 	return clone
 }

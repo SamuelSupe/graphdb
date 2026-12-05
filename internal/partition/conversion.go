@@ -71,6 +71,18 @@ func (s Store) cancelConversion(ctx context.Context, a Action) (ConversionCancel
 	if err != nil {
 		return decision, err
 	}
+	journalKeys := make([]string, 0, len(states)+4)
+	if hasGraph {
+		journalKeys = append(journalKeys, path.Join(s.Prefix, "control/graphs/registry.json"), s.graphKey(a.Tenant))
+	}
+	if !marked {
+		journalKeys = append(journalKeys, states...)
+		journalKeys = append(journalKeys, s.abandonedKey(a.Tenant, a.Generation))
+	}
+	journalKeys = append(journalKeys, s.conversionCancellationKey(a.Tenant))
+	if err := s.journalObjects(ctx, journalKeys...); err != nil {
+		return decision, err
+	}
 	if hasGraph {
 		tenants, err := s.GraphTenants(ctx)
 		if err != nil {
@@ -84,7 +96,7 @@ func (s Store) cancelConversion(ctx context.Context, a Action) (ConversionCancel
 		}
 	}
 	if !marked {
-		if err := s.deleteConversionObjects(ctx, states); err != nil {
+		if err := s.deleteObjects(ctx, states); err != nil {
 			return decision, err
 		}
 		if err := s.Objects.Put(ctx, s.abandonedKey(a.Tenant, a.Generation), []byte("abandoned")); err != nil {
@@ -125,10 +137,17 @@ func (s Store) markAbandoned(ctx context.Context, tenant string, generation int6
 	if err != nil || marked {
 		return err
 	}
-	if err := s.deleteConversionObjects(ctx, states); err != nil {
+	abandoned := s.abandonedKey(tenant, generation)
+	journalKeys := make([]string, 0, len(states)+1)
+	journalKeys = append(journalKeys, states...)
+	journalKeys = append(journalKeys, abandoned)
+	if err := s.journalObjects(ctx, journalKeys...); err != nil {
 		return err
 	}
-	return s.Objects.Put(ctx, s.abandonedKey(tenant, generation), []byte("abandoned"))
+	if err := s.deleteObjects(ctx, states); err != nil {
+		return err
+	}
+	return s.Objects.Put(ctx, abandoned, []byte("abandoned"))
 }
 
 func (s Store) reclaimConversion(ctx context.Context, a Action) (map[string]bool, error) {
@@ -144,22 +163,11 @@ func (s Store) reclaimConversion(ctx context.Context, a Action) (map[string]bool
 	}
 	prefix := s.namespace(a.Tenant, a.Generation) + "/"
 	const pageSize = 64
-	var objects []storage.ObjectInfo
-	var more bool
-	if paged, ok := s.Objects.(interface {
-		ListPage(context.Context, string, string, int) ([]storage.ObjectInfo, string, error)
-	}); ok {
-		var next string
-		objects, next, err = paged.ListPage(ctx, prefix, "", pageSize)
-		more = next != ""
-	} else {
-		objects, err = s.Objects.List(ctx, prefix)
-		more = len(objects) > pageSize
-		objects = objects[:min(pageSize, len(objects))]
-	}
+	objects, next, err := s.objectPage(ctx, prefix, "", pageSize)
 	if err != nil {
 		return nil, err
 	}
+	more := next != ""
 	var bytes int64
 	keys := make([]string, 0, len(objects))
 	for i, object := range objects {
@@ -170,24 +178,8 @@ func (s Store) reclaimConversion(ctx context.Context, a Action) (map[string]bool
 		keys = append(keys, object.Key)
 		bytes += object.Size
 	}
-	if err := s.deleteConversionObjects(ctx, keys); err != nil {
+	if err := s.deleteObjects(ctx, keys); err != nil {
 		return nil, err
 	}
 	return map[string]bool{"done": !more}, nil
-}
-
-func (s Store) deleteConversionObjects(ctx context.Context, keys []string) error {
-	if journal, ok := s.Objects.(interface {
-		JournalReplicatedObjects(context.Context, []string) error
-	}); ok && len(keys) > 0 {
-		if err := journal.JournalReplicatedObjects(ctx, keys); err != nil {
-			return err
-		}
-	}
-	for _, key := range keys {
-		if err := s.Objects.Delete(ctx, key); err != nil {
-			return err
-		}
-	}
-	return nil
 }

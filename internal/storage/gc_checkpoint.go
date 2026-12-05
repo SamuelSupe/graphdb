@@ -11,12 +11,13 @@ import (
 var errGCPaused = errors.New("gc checkpoint paused")
 
 type gcCheckpointRunner struct {
-	options    GCOptions
-	checkpoint GCCheckpoint
-	prefixSeen map[string]struct{}
-	started    time.Time
-	visited    int
-	bytes      int64
+	options        GCOptions
+	checkpoint     GCCheckpoint
+	prefixSeen     map[string]struct{}
+	started        time.Time
+	visited        int
+	bytes          int64
+	lastVisitedKey string
 }
 
 type gcListing struct {
@@ -49,11 +50,18 @@ func (r *gcCheckpointRunner) visit(object ObjectInfo) error {
 		return nil
 	}
 	if r.visited > 0 && (r.visited >= 512 || r.bytes >= gcBatchBytes || (!r.options.replicated && time.Since(r.started) >= gcBatchDuration)) {
-		r.pauseBeforeObject(object.Key)
+		if r.lastVisitedKey != "" && r.lastVisitedKey < object.Key && r.lastVisitedKey > r.checkpoint.Cursor {
+			r.pauseAt(r.lastVisitedKey)
+		} else {
+			r.pauseBeforeObject(object.Key)
+		}
 		return errGCPaused
 	}
 	r.visited++
 	r.bytes += object.Size
+	if object.Key != "" {
+		r.lastVisitedKey = object.Key
+	}
 	return nil
 }
 
@@ -81,10 +89,12 @@ func (r *gcCheckpointRunner) deleteExistingKeyIgnoringCursor(
 	objects ObjectStore,
 	key string,
 ) (bool, error) {
-	if _, err := objectMeta(ctx, objects, key); errors.Is(err, ErrNotFound) {
-		return false, nil
-	} else if err != nil {
+	exists, err := objectExists(ctx, objects, key)
+	if err != nil {
 		return false, err
+	}
+	if !exists {
+		return false, nil
 	}
 	return r.deleteKeyIgnoringCursor(ctx, objects, key)
 }
@@ -94,10 +104,12 @@ func (r *gcCheckpointRunner) planExistingKeyIgnoringLimit(
 	objects ObjectStore,
 	key string,
 ) error {
-	if _, err := objectMeta(ctx, objects, key); errors.Is(err, ErrNotFound) {
-		return nil
-	} else if err != nil {
+	exists, err := objectExists(ctx, objects, key)
+	if err != nil {
 		return err
+	}
+	if !exists {
+		return nil
 	}
 	r.checkpoint.ScannedKeys++
 	r.checkpoint.LastKey = key

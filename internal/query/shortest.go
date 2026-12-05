@@ -2,6 +2,7 @@ package query
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
@@ -92,22 +93,25 @@ func shortestPathBFS(g *graph.Graph, start graph.Entity, target graph.Entity, re
 	queue := []shortestState{startState}
 	seen := map[string]struct{}{start.ID: {}}
 	frontiers := map[shortestLevel][]shortestState{}
-	active := map[int]bool{startState.serial: true}
 	nextSerial := 1
 	previous := map[shortestState]shortestPredecessor{}
 	entities := map[string]graph.Entity{start.ID: start}
+	levelRequests := make([]Request, depth)
+	levelAllowed := make([]map[string]struct{}, depth)
+	for i := 0; i < depth; i++ {
+		levelRequests[i] = requestForPathLevel(request, i)
+		levelAllowed[i] = relationTypeSet(levelRequests[i])
+	}
 	for head := 0; head < len(queue); head++ {
 		if err := budget.check(); err != nil {
 			return graph.Path{}, false, err
 		}
 		current := queue[head]
-		if stepped && !active[current.serial] {
-			continue
-		}
 		if current.depth >= depth {
 			continue
 		}
-		levelRequest := requestForPathLevel(request, current.depth)
+		levelRequest := levelRequests[current.depth]
+		allowed := levelAllowed[current.depth]
 		var result graph.Path
 		targetFound := false
 		processNeighbor := func(
@@ -119,7 +123,7 @@ func shortestPathBFS(g *graph.Graph, start graph.Entity, target graph.Entity, re
 			}
 			_, visited := seen[neighbor.Entity.ID]
 			if (!stepped && visited) || (stepped && shortestPathContains(current, neighbor.Entity.ID, previous)) ||
-				!shortestStepAllows(current.depth, neighbor, request.Path) {
+				!bfsStepMatches(neighbor.Edge, neighbor.Entity, request.Path, current.depth) {
 				return true, nil
 			}
 			next := shortestState{id: neighbor.Entity.ID, depth: current.depth + 1, serial: nextSerial}
@@ -144,7 +148,7 @@ func shortestPathBFS(g *graph.Graph, start graph.Entity, target graph.Entity, re
 				return true, nil
 			}
 			if stepped {
-				retained, err := retainSteppedShortestState(next, current, previous, frontiers, active, budget)
+				retained, err := retainSteppedShortestState(next, current, previous, frontiers, budget)
 				if err != nil {
 					delete(previous, next)
 					return false, err
@@ -170,20 +174,8 @@ func shortestPathBFS(g *graph.Graph, start graph.Entity, target graph.Entity, re
 			return graph.Path{}, false, err
 		}
 		if !used {
-			neighbors, err := neighborsForBudget(
-				g, current.id, levelRequest, budget,
-			)
-			if err != nil {
+			if err := visitNeighborsForBudget(g, current.id, levelRequest, allowed, budget, processNeighbor); err != nil {
 				return graph.Path{}, false, err
-			}
-			for _, neighbor := range neighbors {
-				keepGoing, err := processNeighbor(neighbor)
-				if err != nil {
-					return graph.Path{}, false, err
-				}
-				if !keepGoing {
-					break
-				}
 			}
 		}
 		if targetFound {
@@ -222,13 +214,12 @@ func shortestPathContains(state shortestState, id string, previous map[shortestS
 	}
 }
 
-func retainSteppedShortestState(candidate shortestState, parent shortestState, previous map[shortestState]shortestPredecessor, frontiers map[shortestLevel][]shortestState, active map[int]bool, budget *budget) (bool, error) {
+func retainSteppedShortestState(candidate shortestState, parent shortestState, previous map[shortestState]shortestPredecessor, frontiers map[shortestLevel][]shortestState, budget *budget) (bool, error) {
 	level := shortestLevel{id: candidate.id, depth: candidate.depth}
 	existing := frontiers[level]
+	// All states at the same (id, depth) are simple paths with identical vertex-set
+	// cardinality (depth+1), so subset equality is symmetric: a single pass suffices.
 	for _, state := range existing {
-		if !active[state.serial] {
-			continue
-		}
 		if err := budget.add(1); err != nil {
 			return false, err
 		}
@@ -236,22 +227,7 @@ func retainSteppedShortestState(candidate shortestState, parent shortestState, p
 			return false, nil
 		}
 	}
-	kept := existing[:0]
-	for _, state := range existing {
-		if !active[state.serial] {
-			continue
-		}
-		if err := budget.add(1); err != nil {
-			return false, err
-		}
-		if shortestCandidateSubsetOfState(parent, candidate.id, state, previous) {
-			active[state.serial] = false
-			continue
-		}
-		kept = append(kept, state)
-	}
-	frontiers[level] = append(kept, candidate)
-	active[candidate.serial] = true
+	frontiers[level] = append(existing, candidate)
 	return true, nil
 }
 
@@ -268,43 +244,8 @@ func shortestStateSubsetOfCandidate(state shortestState, parent shortestState, c
 	}
 }
 
-func shortestCandidateSubsetOfState(parent shortestState, candidateID string, state shortestState, previous map[shortestState]shortestPredecessor) bool {
-	if !shortestPathContains(state, candidateID, previous) {
-		return false
-	}
-	for {
-		if !shortestPathContains(state, parent.id, previous) {
-			return false
-		}
-		item, ok := previous[parent]
-		if !ok {
-			return true
-		}
-		parent = item.state
-	}
-}
-
 func shortestCandidateContains(parent shortestState, candidateID string, id string, previous map[shortestState]shortestPredecessor) bool {
 	return candidateID == id || shortestPathContains(parent, id, previous)
-}
-
-func shortestStepAllows(stepIndex int, neighbor graph.Neighbor, filter PathFilter) bool {
-	if !pathAllowsKind(neighbor.Entity.Kind, filter) {
-		return false
-	}
-	if len(filter.Steps) == 0 {
-		return true
-	}
-	if stepIndex >= len(filter.Steps) {
-		return false
-	}
-	step := filter.Steps[stepIndex]
-	return stringSliceAllows(neighbor.Edge.Type, step.RelationTypes) &&
-		edgeMatches(neighbor.Edge, step.EdgeWhere) &&
-		edgeExprMatches(neighbor.Edge, step.EdgeWhereExpr) &&
-		stringSliceAllows(neighbor.Entity.Kind, step.NodeKinds) &&
-		entityMatches(&neighbor.Entity, step.Where) &&
-		entityExprMatches(&neighbor.Entity, step.WhereExpr)
 }
 
 func shortestTargetAllows(target graph.Entity, depth int, filter PathFilter) bool {
@@ -320,27 +261,15 @@ func shortestTargetAllows(target graph.Entity, depth int, filter PathFilter) boo
 func rebuildShortestPath(start shortestState, target shortestState, previous map[shortestState]shortestPredecessor, entities map[string]graph.Entity) graph.Path {
 	path := graph.Path{}
 	for current := target; ; {
-		path.Entities = append(path.Entities, entities[current.id])
+		path.Entities = append(path.Entities, graph.CopyEntity(entities[current.id]))
 		if current == start {
 			break
 		}
 		item := previous[current]
-		path.Edges = append(path.Edges, item.edge)
+		path.Edges = append(path.Edges, graph.CopyEdge(item.edge))
 		current = item.state
 	}
-	reverseEntities(path.Entities)
-	reverseEdges(path.Edges)
+	slices.Reverse(path.Entities)
+	slices.Reverse(path.Edges)
 	return path
-}
-
-func reverseEntities(items []graph.Entity) {
-	for left, right := 0, len(items)-1; left < right; left, right = left+1, right-1 {
-		items[left], items[right] = items[right], items[left]
-	}
-}
-
-func reverseEdges(items []graph.Edge) {
-	for left, right := 0, len(items)-1; left < right; left, right = left+1, right-1 {
-		items[left], items[right] = items[right], items[left]
-	}
 }

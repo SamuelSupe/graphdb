@@ -180,18 +180,23 @@ func (n *Node) sendLoop(id uint64, sender peerSender) {
 				var contentLength int64
 				endpoint := "/raft/message"
 				if packet.file != nil {
-					peer, err := n.peerStatus(sender.ctx, id)
-					if err != nil {
-						return err
+					useStream := false
+					if n.cfg.StreamSnapshots {
+						peer, err := n.peerStatus(sender.ctx, id)
+						if err != nil {
+							return err
+						}
+						useStream = peer.SnapshotFormat >= 2
 					}
-					if !n.cfg.StreamSnapshots || peer.SnapshotFormat < 2 {
+					if !useStream {
 						var message raftpb.Message
 						if err := message.Unmarshal(packet.data); err != nil {
 							return err
 						}
-						body, contentLength, err = inlineSnapshotBody(message, packet.file, n.cfg.MaxSnapshotBytes)
-						if err != nil {
-							return err
+						var inlineErr error
+						body, contentLength, inlineErr = inlineSnapshotBody(message, packet.file, n.cfg.MaxSnapshotBytes)
+						if inlineErr != nil {
+							return inlineErr
 						}
 					} else {
 						var prefix [4]byte

@@ -24,6 +24,7 @@ type GCOptions struct {
 	MaxDeletes              int
 	DryRun                  bool
 	SkipEntityRecordCleanup bool
+	SkipSnapshotCleanup     bool
 	listings                map[string]gcListing
 	listBefore              time.Time
 	view                    *gcView
@@ -146,10 +147,15 @@ func (s *TenantStore) runGCBatch(ctx context.Context, tenantID string, options G
 	}
 	report = GCReport{TenantID: tenantID, ManifestVersion: manifest.Version}
 	checkpoint := newGCCheckpointRunner(options)
+	var indexErr error
 	finish := func(err error) (GCReport, error) {
 		sort.Strings(report.DeletedKeys)
 		report.Checkpoint = checkpoint.result()
 		if gcPaused(err) {
+			if indexErr != nil {
+				report.Checkpoint.Completed = false
+				return report, indexErr
+			}
 			return report, nil
 		}
 		if err != nil {
@@ -163,7 +169,6 @@ func (s *TenantStore) runGCBatch(ctx context.Context, tenantID string, options G
 	if err != nil {
 		return finish(err)
 	}
-	var indexErr error
 	if options.CleanupIndexOrphans {
 		report.IndexCleanupAttempt = true
 		before := len(checkpoint.checkpoint.DeletedKeys)
@@ -197,11 +202,13 @@ func (s *TenantStore) runGCBatch(ctx context.Context, tenantID string, options G
 		}
 	}
 
-	deleted, keys, err = s.cleanupSnapshotsLocked(ctx, tenantID, manifest, options.KeepSnapshots, checkpoint)
-	report.DeletedSnapshots = deleted
-	report.DeletedKeys = append(report.DeletedKeys, keys...)
-	if err != nil {
-		return finish(errors.Join(indexErr, err))
+	if !options.SkipSnapshotCleanup {
+		deleted, keys, err = s.cleanupSnapshotsLocked(ctx, tenantID, manifest, options.KeepSnapshots, checkpoint)
+		report.DeletedSnapshots = deleted
+		report.DeletedKeys = append(report.DeletedKeys, keys...)
+		if err != nil {
+			return finish(errors.Join(indexErr, err))
+		}
 	}
 
 	if options.TaskMaxAge > 0 {
@@ -650,30 +657,7 @@ func (s *TenantStore) cleanupUnifiedTasksLocked(ctx context.Context, tenantID st
 				}
 			}
 		}
-		resultKeys := make([]string, 0, 4)
-		seenResult := map[string]struct{}{}
-		addResultKey := func(k string) {
-			if k == "" {
-				return
-			}
-			if _, ok := seenResult[k]; ok {
-				return
-			}
-			seenResult[k] = struct{}{}
-			resultKeys = append(resultKeys, k)
-		}
-		addResultKey(task.ResultKey)
-		if sourceResultKey := taskCheckpointString(task, "source_result_key"); sourceResultKey != "" && strings.HasPrefix(sourceResultKey, s.tenantObjectPrefix(tenantID)+"tasks/results/") {
-			addResultKey(sourceResultKey)
-		}
-		if task.Type == TaskTypeTenantBackup {
-			addResultKey(s.taskResultKey(tenantID, objectBackupID(task)))
-			addResultKey(s.taskResultKey(tenantID, "scheduled-"+task.ID))
-		}
-		if task.Type == TaskTypeTenantRestoreDrill {
-			addResultKey(s.taskResultKey(tenantID, task.ID+"-backup"))
-			addResultKey(s.backupManifestKey(tenantID, task.ID+"-backup"))
-		}
+		resultKeys := s.expiredTaskResultKeys(tenantID, task)
 		for _, resultKey := range resultKeys {
 			if err := s.validateTenantObjectKey(tenantID, resultKey); err != nil {
 				return err
@@ -825,11 +809,11 @@ func (s *TenantStore) cleanupShardedSnapshotOrphansLocked(ctx context.Context, t
 		}
 		anchored, checked := anchors[version]
 		if !checked {
-			_, err := objectMeta(ctx, s.Objects, s.snapshotKey(tenant, version))
-			if err != nil && !errors.Is(err, ErrNotFound) {
+			exists, err := objectExists(ctx, s.Objects, s.snapshotKey(tenant, version))
+			if err != nil {
 				return keys, err
 			}
-			anchored = err == nil
+			anchored = exists
 			anchors[version] = anchored
 		}
 		if anchored {

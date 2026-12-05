@@ -322,10 +322,16 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 		duration := time.Since(started)
 		stats.parquetDecodes++
 		stats.parquetDecodeDuration += duration
-		decodeSpan.SetAttributes(
-			attribute.Int("graphdb.scan.decoded_entities", len(loaded.page.Entities)),
-			attribute.Bool("graphdb.scan.page_readable", loadErr == nil && entityPageReadable(loaded.page, tenantID, version, spec)),
-		)
+		readable := loadErr == nil && entityPageReadable(loaded.page, tenantID, version, spec)
+		if readable && spec.ContentHash != "" {
+			loaded.page.logicalContentHash = spec.ContentHash
+		}
+		if decodeSpan.IsRecording() {
+			decodeSpan.SetAttributes(
+				attribute.Int("graphdb.scan.decoded_entities", len(loaded.page.Entities)),
+				attribute.Bool("graphdb.scan.page_readable", readable),
+			)
+		}
 		endStorageSpan(decodeSpan, loadErr)
 		return loaded, loadErr
 	}
@@ -389,7 +395,7 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 		if err != nil {
 			return false, false, err
 		}
-		s.putCachedIndexObject("entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash, loaded.data, loaded.meta)
+		s.putVerifiedCachedIndexObject("entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash, loaded.data, loaded.meta)
 		s.putCachedEntityPage(tenantID, version, key, spec.ContentHash, spec.SchemaHash, loaded.page, loaded.meta.ETag)
 		return done, available, nil
 	}

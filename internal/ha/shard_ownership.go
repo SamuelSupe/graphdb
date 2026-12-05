@@ -197,10 +197,8 @@ func (a *Application) tenantMigrationReady(ctx context.Context, tenant string) (
 	if err := a.ensurePending(ctx); err != nil {
 		return false, err
 	}
-	for _, pending := range a.pending {
-		if pending.tenant == tenant {
-			return false, nil
-		}
+	if a.pendingByTenant[tenant].count > 0 {
+		return false, nil
 	}
 	tasks, err := a.Store.ListTasks(ctx, tenant, storage.TaskListOptions{})
 	if err != nil {
@@ -218,28 +216,47 @@ func (a *Application) removeMigratedTenant(ctx context.Context, tenant string) e
 	if _, err := a.Store.PurgeTenant(ctx, tenant, true); err != nil && !errors.Is(err, storage.ErrNotFound) {
 		return err
 	}
-	removedReceipt := false
+	type receiptDelete struct {
+		key   string
+		alias string
+	}
+	var toDelete []receiptDelete
+	var journalKeys []string
 	if err := a.visitTenantIngestReceipts(ctx, tenant, func(object storage.ObjectInfo, record acceptedRequest) error {
+		var alias string
 		if record.AcceptedEpoch != 0 {
 			canonical := a.ingestKey(record.Tenant, record.Request.Source, record.Request.CollectorID, record.Request.BatchID, record.Generation)
-			alias, err := a.receiptAliasKey(ctx, record, canonical)
+			var err error
+			alias, err = a.receiptAliasKey(ctx, record, canonical)
 			if err != nil {
 				return err
 			}
 			if alias != "" {
-				if err := a.Files.Delete(ctx, alias); err != nil {
-					return err
-				}
+				journalKeys = append(journalKeys, alias)
 			}
 		}
-		if err := a.Files.Delete(ctx, object.Key); err != nil {
-			return err
-		}
-		a.untrackTenantReceipt(object.Key)
-		removedReceipt = true
+		journalKeys = append(journalKeys, object.Key)
+		toDelete = append(toDelete, receiptDelete{key: object.Key, alias: alias})
 		return nil
 	}); err != nil {
 		return err
+	}
+	if len(journalKeys) > 1 {
+		if err := a.Files.JournalReplicatedObjects(ctx, journalKeys); err != nil {
+			return err
+		}
+	}
+	removedReceipt := len(toDelete) > 0
+	for _, item := range toDelete {
+		if item.alias != "" {
+			if err := a.Files.Delete(ctx, item.alias); err != nil {
+				return err
+			}
+		}
+		if err := a.Files.Delete(ctx, item.key); err != nil {
+			return err
+		}
+		a.untrackTenantReceipt(item.key)
 	}
 	a.untrackTenantReceiptsForTenant(tenant)
 	if removedReceipt {
@@ -258,6 +275,15 @@ func (a *Application) deleteTransferChunks(ctx context.Context, tenant string) e
 	objects, err := a.Files.List(ctx, path.Join(a.Store.Prefix, "control/sharding/transfers", tenant)+"/")
 	if err != nil {
 		return err
+	}
+	if len(objects) > 1 {
+		keys := make([]string, len(objects))
+		for i, object := range objects {
+			keys[i] = object.Key
+		}
+		if err := a.Files.JournalReplicatedObjects(ctx, keys); err != nil {
+			return err
+		}
 	}
 	for _, object := range objects {
 		if err := a.Files.Delete(ctx, object.Key); err != nil {

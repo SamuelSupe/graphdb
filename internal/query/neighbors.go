@@ -84,11 +84,13 @@ func executeNeighbors(g *graph.Graph, request Request, cursor cursorState, budge
 	if bounded {
 		return buildResponseWithAggregatesAndGroups(g.Version, results, request, cursor, budget, acc.results(), groupAcc.results(request.Having, request.HavingExpr))
 	}
-	if err := budget.measure("sort", "", len(results), func() (int, error) {
-		sortResults(results, request.Sort)
-		return len(results), nil
-	}); err != nil {
-		return Response{}, err
+	if len(request.Sort) > 0 {
+		if err := budget.measure("sort", "", len(results), func() (int, error) {
+			sortResults(results, request.Sort)
+			return len(results), nil
+		}); err != nil {
+			return Response{}, err
+		}
 	}
 	return buildResponseWithAggregatesAndGroups(g.Version, results, request, cursor, budget, acc.results(), groupAcc.results(request.Having, request.HavingExpr))
 }

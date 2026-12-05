@@ -62,7 +62,7 @@ func loadRaftConfig(dataDir string) (RaftConfig, error) {
 		return cfg, fmt.Errorf("a Raft group must be either catalog or data shard")
 	}
 	cfg.ClusterID = strings.TrimSpace(os.Getenv("GRAPHDB_RAFT_CLUSTER_ID"))
-	if cfg.ClusterID == "" || strings.ContainsAny(cfg.ClusterID, "/\\ \t\r\n") {
+	if cfg.ClusterID == "" || strings.ContainsAny(cfg.ClusterID, "/\\ \t\r\n") || cfg.ClusterID == "." || cfg.ClusterID == ".." || len(cfg.ClusterID) > 128 {
 		return cfg, fmt.Errorf("GRAPHDB_RAFT_CLUSTER_ID must be a nonempty identifier")
 	}
 	cfg.Addr = strings.TrimSpace(os.Getenv("GRAPHDB_RAFT_ADDR"))
@@ -86,10 +86,11 @@ func loadRaftConfig(dataDir string) (RaftConfig, error) {
 		if id == 0 || err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
 			return cfg, fmt.Errorf("invalid Raft peer origin for node %d", id)
 		}
-		if addresses[address] {
+		canonical := strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host)
+		if addresses[canonical] {
 			return cfg, fmt.Errorf("Raft peer origins must be unique")
 		}
-		addresses[address] = true
+		addresses[canonical] = true
 	}
 	if cfg.Peers[cfg.ID] == "" {
 		return cfg, fmt.Errorf("Raft peers must contain this node's ID")

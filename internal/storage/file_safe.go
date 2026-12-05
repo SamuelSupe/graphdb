@@ -108,23 +108,43 @@ func (s *FileStore) ensureSafeDirectory(dir string, journal *replicationJournal)
 	return s.walkSafeDir(dir, true, journal)
 }
 
+func (s *FileStore) absRoot() (string, error) {
+	s.rootAbsOnce.Do(func() {
+		s.rootAbs, s.rootAbsErr = filepath.Abs(s.root)
+	})
+	return s.rootAbs, s.rootAbsErr
+}
+
 func (s *FileStore) walkSafeDir(dir string, create bool, journal *replicationJournal) error {
-	rootAbs, err := filepath.Abs(s.root)
+	rootAbs, err := s.absRoot()
 	if err != nil {
 		return err
 	}
-	dirAbs, err := filepath.Abs(dir)
+	dirAbs := dir
+	if !filepath.IsAbs(dirAbs) {
+		dirAbs, err = filepath.Abs(dir)
+		if err != nil {
+			return err
+		}
+	} else {
+		dirAbs = filepath.Clean(dirAbs)
+	}
+	var rel string
+	if dirAbs == rootAbs {
+		rel = "."
+	} else if strings.HasPrefix(dirAbs, rootAbs) && len(dirAbs) > len(rootAbs) && dirAbs[len(rootAbs)] == filepath.Separator {
+		rel = dirAbs[len(rootAbs)+1:]
+	} else {
+		rel, err = filepath.Rel(rootAbs, dirAbs)
+		if err != nil {
+			return err
+		}
+		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return fmt.Errorf("object directory %q is outside root %q", dirAbs, rootAbs)
+		}
+	}
+	parentInfo, err := s.ensureSafeDirComponent(rootAbs, create, journal)
 	if err != nil {
-		return err
-	}
-	rel, err := filepath.Rel(rootAbs, dirAbs)
-	if err != nil {
-		return err
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return fmt.Errorf("object directory %q is outside root %q", dirAbs, rootAbs)
-	}
-	if err := s.ensureSafeDirComponent(rootAbs, create, journal); err != nil {
 		return err
 	}
 	if rel == "." {
@@ -133,19 +153,23 @@ func (s *FileStore) walkSafeDir(dir string, create bool, journal *replicationJou
 	if err := s.detectDirectoryCase(rootAbs); err != nil {
 		return err
 	}
+	checkCase := s.caseMode.Load() == 2
 	current := rootAbs
-	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+	const sep = string(filepath.Separator)
+	for rest := rel; rest != ""; {
+		var part string
+		part, rest, _ = strings.Cut(rest, sep)
 		if part == "" || part == "." {
 			continue
 		}
-		if s.caseMode.Load() == 2 {
-			if err := s.checkDirectorySpelling(current, part); err != nil {
+		if checkCase {
+			if err := s.checkDirectorySpellingWithInfo(current, parentInfo, part); err != nil {
 				return err
 			}
 		}
-
-		current = filepath.Join(current, part)
-		if err := s.ensureSafeDirComponent(current, create, journal); err != nil {
+		current += sep + part
+		parentInfo, err = s.ensureSafeDirComponent(current, create, journal)
+		if err != nil {
 			return err
 		}
 	}
@@ -184,36 +208,36 @@ func (s *FileStore) detectDirectoryCase(root string) error {
 	return nil
 }
 
-func (s *FileStore) ensureSafeDirComponent(path string, create bool, journal *replicationJournal) error {
+func (s *FileStore) ensureSafeDirComponent(path string, create bool, journal *replicationJournal) (os.FileInfo, error) {
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
 		if !create {
-			return ErrNotFound
+			return nil, ErrNotFound
 		}
 		if err := os.Mkdir(path, 0o755); err != nil && !os.IsExist(err) {
-			return err
+			return nil, err
 		}
 		if journal != nil {
 			journal.deferDirectorySync(filepath.Dir(path))
 		} else {
 			s.pendingDirectorySync = filepath.Dir(path)
 			if err := syncDir(s.pendingDirectorySync); err != nil {
-				return err
+				return nil, err
 			}
 			s.pendingDirectorySync = ""
 		}
 		info, err = os.Lstat(path)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("object directory %q is a symlink", path)
+		return nil, fmt.Errorf("object directory %q is a symlink", path)
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("object path component %q is not a directory", path)
+		return nil, fmt.Errorf("object path component %q is not a directory", path)
 	}
-	return nil
+	return info, nil
 }
 
 func readFileStoreObjectState(path string, includeETag bool) (string, bool, error) {

@@ -2,7 +2,6 @@ package main
 
 import (
 	"archive/tar"
-	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -316,15 +315,8 @@ func restoreRuntime(ctx context.Context, filename string, roots map[string]strin
 	if _, err := io.ReadFull(input, checksum[:]); err != nil {
 		return err
 	}
-	digest := sha256.New()
-	if _, err := io.Copy(digest, runtimeArchiveReader{ctx: ctx, reader: input}); err != nil {
-		return err
-	}
-	if !bytes.Equal(checksum[:], digest.Sum(nil)) {
-		return fmt.Errorf("runtime archive checksum mismatch")
-	}
 	plan := runtimeRestorePlan{SHA256: hex.EncodeToString(checksum[:])}
-	contents, err := inspectRuntimeArchive(ctx, input, roots, expected, limit)
+	contents, err := inspectRuntimeArchiveWithChecksum(ctx, input, checksum[:], roots, expected, limit)
 	if err != nil {
 		return err
 	}
@@ -426,61 +418,7 @@ func restoreRuntime(ctx context.Context, filename string, roots map[string]strin
 		}
 		createdStages[stage] = true
 	}
-	if _, err := input.Seek(sha256.Size, io.SeekStart); err != nil {
-		return err
-	}
-	stagedDigest := sha256.New()
-	compressed, err := gzip.NewReader(io.TeeReader(input, stagedDigest))
-	if err != nil {
-		return err
-	}
-	defer compressed.Close()
-	limited := &io.LimitedReader{R: runtimeArchiveReader{ctx: ctx, reader: compressed}, N: limit + 1}
-	archive := tar.NewReader(limited)
-	header, err := archive.Next()
-	if err != nil || header.Name != "manifest.json" || header.Typeflag != tar.TypeReg || header.Size > 1<<20 {
-		return fmt.Errorf("invalid runtime archive manifest")
-	}
-	metadata, err := io.ReadAll(archive)
-	if err != nil {
-		return err
-	}
-	var manifest runtimeArchiveManifest
-	if json.Unmarshal(metadata, &manifest) != nil {
-		return fmt.Errorf("invalid runtime archive manifest")
-	}
-	actual, _ := json.Marshal(manifest)
-	wanted, _ := json.Marshal(expected)
-	if !bytes.Equal(actual, wanted) {
-		return fmt.Errorf("runtime archive deployment mode or Raft identity differs from the target")
-	}
-	seen := make(map[string]bool)
-	usage := make(map[string]int64)
-	var stagedFiles []string
-	for {
-		header, err := archive.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		role, relative, err := runtimeArchiveName(header.Name, roots)
-		if err != nil {
-			return err
-		}
-		if header.Typeflag != tar.TypeReg || header.Size < 0 || header.Size > limit || seen[header.Name] {
-			return fmt.Errorf("invalid or duplicate runtime archive object")
-		}
-		seen[header.Name] = true
-		usage[role] += header.Size
-		if runtimeLockObject(role, relative) {
-			if _, err := io.Copy(io.Discard, archive); err != nil {
-				return err
-			}
-			continue
-		}
-		stagedFiles = append(stagedFiles, header.Name)
+	staged, err := walkRuntimeArchive(ctx, input, checksum[:], "runtime archive changed while staging restore", roots, expected, limit, func(role, relative, _ string, size int64, r io.Reader) error {
 		destination := filepath.Join(stages[role], filepath.FromSlash(relative))
 		if err := os.MkdirAll(filepath.Dir(destination), 0700); err != nil {
 			return err
@@ -489,24 +427,22 @@ func restoreRuntime(ctx context.Context, filename string, roots map[string]strin
 		if err != nil {
 			return err
 		}
-		copied, copyErr := io.Copy(target, archive)
-		err = errors.Join(copyErr, target.Sync(), target.Close())
-		if err != nil {
+		copied, copyErr := io.Copy(target, r)
+		if err := errors.Join(copyErr, target.Sync(), target.Close()); err != nil {
 			return err
 		}
-		if copied != header.Size {
+		if copied != size {
 			return fmt.Errorf("truncated runtime archive object")
 		}
-	}
-	if _, err := io.Copy(io.Discard, limited); err != nil {
+		return nil
+	})
+	if err != nil {
 		return err
 	}
-	if limited.N == 0 {
-		return fmt.Errorf("runtime archive exceeds uncompressed byte budget")
-	}
-	if !bytes.Equal(checksum[:], stagedDigest.Sum(nil)) || !slices.Equal(stagedFiles, contents.Files) {
+	if !slices.Equal(staged.Files, contents.Files) {
 		return fmt.Errorf("runtime archive changed while staging restore")
 	}
+	usage := staged.Usage
 	// Each staging directory is on its destination filesystem; check the
 	// remaining admission reserve before making any staged file visible.
 	for role := range usage {

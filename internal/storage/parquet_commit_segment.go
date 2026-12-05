@@ -56,14 +56,14 @@ func decodeParquetCommitSegmentObject(ctx context.Context, data []byte, tenantID
 	if len(items) == 0 {
 		return storedCommitSegment{}, nil, fmt.Errorf("empty commit segment")
 	}
-	payload, err := marshalCommitSegmentPayload(items)
+	hash, err := commitSegmentPayloadHash(items)
 	if err != nil {
 		return storedCommitSegment{}, nil, err
 	}
 	object.FirstVersion = items[0].Commit.Version
 	object.LastVersion = items[len(items)-1].Commit.Version
 	object.Count = len(items)
-	object.ContentHash = codec.ContentHash(payload)
+	object.ContentHash = hash
 	object.CreatedAt = items[len(items)-1].Commit.CreatedAt
 	if ref.ContentHash != "" && ref.ContentHash != object.ContentHash {
 		return storedCommitSegment{}, nil, fmt.Errorf("commit segment content hash mismatch")

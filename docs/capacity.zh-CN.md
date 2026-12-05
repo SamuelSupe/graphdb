@@ -1,6 +1,6 @@
 # 本地磁盘容量与测量
 
-适用于 **GGraphDB 2.7.2**；发行资格见[版本验证](release-checklist.md#272-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.7.3**；发行资格见[版本验证](release-checklist.md#273-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
 
 [English](capacity.md)
 
@@ -9,9 +9,11 @@
 上限；图超过预算时会绕过缓存加载。需要稳定查询延迟时，应按工作负载配置
 两种图缓存。
 
-## 2.7.2 验证范围
+## 发行验证
 
-2.7.2 发行门禁通过单机和 Raft 各三十分钟混合负载。结果与固定负载见[发布验收](release-checklist.md#272-qualification)和完整发行包的 `release/evidence/`。生产容量应按实际字段、关系、索引、读写比例和故障域单独测量。
+[2.7.3 发布验收](release-checklist.md#273-qualification)包含单机和 Raft 各三十分钟混合负载。测试配置和结果记录在完整发行包的 `release/evidence/`。生产容量应按实际字段、关系、索引、读写比例和故障域单独测量。
+
+分离监听器时，`soaktest` 的 `-admin` 指向管理端口，用于新鲜度采样和维护。`-reader` 指向数据端口，用于查询。
 
 ## 验证流程
 

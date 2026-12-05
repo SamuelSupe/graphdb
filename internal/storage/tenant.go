@@ -82,6 +82,7 @@ type TenantStore struct {
 	lockMu                        sync.Mutex
 	tenantLocks                   map[string]*tenantLock
 	tenantRegistryMu              sync.Mutex
+	writeCacheMu                  sync.Mutex
 	writeCache                    map[string]loadedGraph
 	writeCacheOrder               []string
 	writeCacheBytes               int64

@@ -119,6 +119,12 @@ func copyTenantMigrationStaged(ctx context.Context, source *TenantStore, sourceT
 	}
 	defer unlockIO()
 	defer target.invalidateLocalRestoredTenant(targetTenantID)
+	if !target.ReplicationMode && !IsReplicatedContext(ctx) {
+		if err := target.advanceLocalIngestGeneration(ctx, targetTenantID); err != nil {
+			stagedReport.FinishedAt = mutationTime(ctx)
+			return stagedReport, err
+		}
+	}
 	err = files.publishTenantDirectory(ctx, dir, targetKey)
 	stagedReport.FinishedAt = mutationTime(ctx)
 	return stagedReport, err

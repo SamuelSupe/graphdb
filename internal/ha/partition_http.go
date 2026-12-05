@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/sharding"
 	"github.com/SamuelSupe/graphdb/v2/internal/storage"
@@ -62,7 +64,18 @@ func (c *Cluster) servePartitionedGraph(w http.ResponseWriter, r *http.Request, 
 		return true
 	}
 	if r.Method == http.MethodGet && r.URL.Path == "/v1/tenants/"+tenant {
+		if raw := r.Header.Get("X-GraphDB-Read-Generation"); raw != "" {
+			generation, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || generation != g.Generation {
+				data, _ := resultJSON(http.StatusConflict, map[string]any{"code": "tenant_generation_changed", "error": "partitioned graph generation changed"})
+				writeResult(w, data)
+				return true
+			}
+		}
+		w.Header().Set("X-GraphDB-Tenant-Generation", fmt.Sprint(g.Generation))
+		c.App.mu.RLock()
 		info, err := c.App.Store.GetTenantInfo(r.Context(), tenant)
+		c.App.mu.RUnlock()
 		if err != nil {
 			c.partitionError(w, err)
 			return true

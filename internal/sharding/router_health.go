@@ -61,8 +61,8 @@ func (r *Router) catalogRead(ctx context.Context, path string, result any) error
 }
 
 func (r *Router) retainedRoutes() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	count := 0
 	now := time.Now()
 	for _, cached := range r.placements {

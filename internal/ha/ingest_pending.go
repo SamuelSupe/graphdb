@@ -25,17 +25,52 @@ type pendingAcceptance struct {
 }
 
 func (a *Application) pendingInfo(record acceptedRequest, objectBytes int64) (pendingAcceptance, error) {
-	request, err := json.Marshal(record.Request)
+	var requestBytes int64
+	if !record.Partitioned {
+		request, err := json.Marshal(record.Request)
+		if err != nil {
+			return pendingAcceptance{}, err
+		}
+		requestBytes = int64(len(request))
+	}
 	var alias string
 	if !record.Partitioned && record.Request.IdempotencyKey != "" {
 		alias = a.ingestAliasKey(record.Tenant, record.Generation, record.Request)
 	}
 	return pendingAcceptance{alias: alias, partitioned: record.Partitioned, indexedTxn: record.ReceiptRetention > 0, tenant: record.Tenant, generation: record.Generation,
-		index: record.Index, requestBytes: int64(len(request)), objectBytes: objectBytes}, err
+		index: record.Index, requestBytes: requestBytes, objectBytes: objectBytes}, nil
+}
+
+type tenantPendingStats struct {
+	count                int
+	ordinaryCount        int
+	ordinaryRequestBytes int64
+}
+
+func (a *Application) adjustPendingStats(p pendingAcceptance, delta int) {
+	if a.pendingByTenant == nil {
+		if delta < 0 {
+			return
+		}
+		a.pendingByTenant = make(map[string]tenantPendingStats)
+	}
+	stats := a.pendingByTenant[p.tenant]
+	stats.count += delta
+	if !p.partitioned {
+		stats.ordinaryCount += delta
+		stats.ordinaryRequestBytes += int64(delta) * p.requestBytes
+	}
+	if stats.count <= 0 {
+		delete(a.pendingByTenant, p.tenant)
+		return
+	}
+	a.pendingByTenant[p.tenant] = stats
 }
 
 func (a *Application) resetPending() {
 	a.pending = nil
+	a.pendingByTenant = nil
+	a.pendingPartitionedByTenant = nil
 	a.pendingIngestAliases = nil
 	a.pendingBytes = 0
 	a.pendingIndex = pendingReceiptIndex{}
@@ -76,6 +111,8 @@ func (a *Application) ensurePending(ctx context.Context) error {
 		}
 	}
 	pending := make(map[string]pendingAcceptance)
+	byTenant := make(map[string]tenantPendingStats)
+	partitionedByTenant := make(map[string]map[string]struct{})
 	aliases := make(map[string][]string)
 	var size int64
 	for _, key := range keys {
@@ -100,6 +137,20 @@ func (a *Application) ensurePending(ctx context.Context) error {
 			return err
 		}
 		pending[key] = info
+		stats := byTenant[info.tenant]
+		stats.count++
+		if !info.partitioned {
+			stats.ordinaryCount++
+			stats.ordinaryRequestBytes += info.requestBytes
+		} else {
+			set := partitionedByTenant[info.tenant]
+			if set == nil {
+				set = make(map[string]struct{})
+				partitionedByTenant[info.tenant] = set
+			}
+			set[key] = struct{}{}
+		}
+		byTenant[info.tenant] = stats
 		if info.alias != "" {
 			aliases[info.alias] = append(aliases[info.alias], key)
 		}
@@ -114,7 +165,7 @@ func (a *Application) ensurePending(ctx context.Context) error {
 		clear(a.pendingIndex.dirty)
 	}
 	a.pendingIndex.current = indexed
-	a.pending, a.pendingBytes, a.pendingIngestAliases = pending, size, aliases
+	a.pending, a.pendingByTenant, a.pendingPartitionedByTenant, a.pendingBytes, a.pendingIngestAliases = pending, byTenant, partitionedByTenant, size, aliases
 	a.observePending()
 	return nil
 }
@@ -157,6 +208,41 @@ func (a *Application) pendingSnapshot(ctx context.Context) (map[string]pendingAc
 	}
 	defer a.mu.RUnlock()
 	return maps.Clone(a.pending), nil
+}
+
+func (a *Application) hasOrdinaryPending(ctx context.Context, tenant string) (bool, error) {
+	if err := a.lockPending(ctx); err != nil {
+		return false, err
+	}
+	defer a.mu.RUnlock()
+	if a.pendingByTenant != nil {
+		return a.pendingByTenant[tenant].ordinaryCount > 0, nil
+	}
+	for _, record := range a.pending {
+		if !record.partitioned && record.tenant == tenant {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (a *Application) hasReadyFlushBatch(maxRequests int, maxBytes int64) bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.pending == nil {
+		return true
+	}
+	reqLimit := max(maxRequests, 1)
+	byteLimit := max(maxBytes, 1)
+	if a.pendingByTenant != nil {
+		for _, stats := range a.pendingByTenant {
+			if stats.ordinaryCount >= reqLimit || stats.ordinaryRequestBytes >= byteLimit {
+				return true
+			}
+		}
+		return false
+	}
+	return len(a.pending) > 0
 }
 
 func (a *Application) pendingFlushGroups(ctx context.Context, tenant string) (map[string][]pendingFlushRequest, error) {

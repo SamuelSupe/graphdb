@@ -14,8 +14,6 @@ func (c *ReaderCache) startStoreLoad(
 	minVersion int64,
 	startGen uint64,
 	load *cacheLoad,
-	cached cacheEntry,
-	cachedOK bool,
 	manifest Manifest,
 	manifestMeta ObjectMeta,
 ) error {
@@ -57,7 +55,7 @@ func (c *ReaderCache) startStoreLoad(
 		}()
 		loaded, err := c.loadStoreAtLeastFromEntry(
 			loadCtx, tenantID, minVersion,
-			cached, cachedOK, manifest, manifestMeta,
+			manifest, manifestMeta,
 		)
 		// Publish completion only after the global load slot is reusable. This
 		// keeps a waiter from observing a finished load and immediately being
@@ -72,6 +70,12 @@ func (c *ReaderCache) startStoreLoad(
 		}
 
 		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			finished = true
+			c.finishLoad(tenantID, load, context.Canceled)
+			return
+		}
 		now := time.Now()
 		entry, ok := c.entries[tenantID]
 		if ok && cacheEntryFresh(entry, now, minVersion) && cacheEntryNewerThanLoaded(entry, loaded) {
@@ -162,8 +166,6 @@ func (c *ReaderCache) loadStoreAtLeastFromEntry(
 	ctx context.Context,
 	tenantID string,
 	minVersion int64,
-	cached cacheEntry,
-	cachedOK bool,
 	manifest Manifest,
 	manifestMeta ObjectMeta,
 ) (loadedGraph, error) {
@@ -214,6 +216,10 @@ func (c *ReaderCache) recordVisible(tenantID string, version int64) {
 
 func (c *ReaderCache) beginLoad(ctx context.Context, tenantID string, minVersion int64) (*cacheLoad, bool, error) {
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, false, context.Canceled
+	}
 	if current := c.loading[tenantID]; current != nil {
 		c.mu.Unlock()
 		if err := waitCacheLoad(ctx, current); err != nil {

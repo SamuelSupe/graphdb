@@ -14,10 +14,7 @@ import (
 	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
-	"github.com/apache/arrow-go/v18/parquet/compress"
-	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 )
 
 const indexCatalogCodecParquet = "index-catalog-arrow-parquet-v1"
@@ -70,69 +67,93 @@ const (
 
 func marshalParquetIndexCatalog(ctx context.Context, catalog IndexCatalog) ([]byte, error) {
 	catalog = normalizeIndexCatalogForParquet(catalog)
-	hash, err := indexCatalogContentHash(catalog)
+	rows, err := indexCatalogRows(catalog)
 	if err != nil {
 		return nil, err
 	}
-	schema := parquetIndexCatalogArrowSchema()
-	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
-	defer builder.Release()
-
-	appendRow := func(row indexCatalogRow) {
-		builder.Field(parquetIndexCatalogColumnLayoutVersion).(*array.Int64Builder).Append(int64(catalog.LayoutVersion))
-		builder.Field(parquetIndexCatalogColumnTenantID).(*array.StringBuilder).Append(catalog.TenantID)
-		builder.Field(parquetIndexCatalogColumnVersion).(*array.Int64Builder).Append(catalog.Version)
-		builder.Field(parquetIndexCatalogColumnUpdatedAt).(*array.StringBuilder).Append(parquetio.FormatTime(catalog.UpdatedAt))
-		builder.Field(parquetIndexCatalogColumnCatalogHash).(*array.StringBuilder).Append(hash)
-		builder.Field(parquetIndexCatalogColumnIndexCount).(*array.Int64Builder).Append(int64(len(catalog.Indexes)))
-		builder.Field(parquetIndexCatalogColumnEdgeShardCount).(*array.Int64Builder).Append(int64(len(catalog.EdgeShards)))
-		builder.Field(parquetIndexCatalogColumnEntityPageCount).(*array.Int64Builder).Append(int64(len(catalog.EntityPages)))
-		builder.Field(parquetIndexCatalogColumnRowKind).(*array.StringBuilder).Append(row.Kind)
-		builder.Field(parquetIndexCatalogColumnParentOrdinal).(*array.Int64Builder).Append(int64(row.ParentOrdinal))
-		builder.Field(parquetIndexCatalogColumnChildOrdinal).(*array.Int64Builder).Append(int64(row.ChildOrdinal))
-		builder.Field(parquetIndexCatalogColumnName).(*array.StringBuilder).Append(row.Name)
-		builder.Field(parquetIndexCatalogColumnKind).(*array.StringBuilder).Append(row.EntityKind)
-		builder.Field(parquetIndexCatalogColumnField).(*array.StringBuilder).Append(row.Field)
-		builder.Field(parquetIndexCatalogColumnRelationType).(*array.StringBuilder).Append(row.RelationType)
-		builder.Field(parquetIndexCatalogColumnShard).(*array.StringBuilder).Append(row.Shard)
-		builder.Field(parquetIndexCatalogColumnIndexType).(*array.StringBuilder).Append(row.IndexType)
-		builder.Field(parquetIndexCatalogColumnStatus).(*array.StringBuilder).Append(row.Status)
-		builder.Field(parquetIndexCatalogColumnFormat).(*array.StringBuilder).Append(row.Format)
-		builder.Field(parquetIndexCatalogColumnCodec).(*array.StringBuilder).Append(row.Codec)
-		builder.Field(parquetIndexCatalogColumnRole).(*array.StringBuilder).Append(row.Role)
-		builder.Field(parquetIndexCatalogColumnObjectKey).(*array.StringBuilder).Append(row.ObjectKey)
-		builder.Field(parquetIndexCatalogColumnRowCount).(*array.Int64Builder).Append(int64(row.RowCount))
-		builder.Field(parquetIndexCatalogColumnEntryCount).(*array.Int64Builder).Append(int64(row.EntryCount))
-		builder.Field(parquetIndexCatalogColumnDistinctValues).(*array.Int64Builder).Append(int64(row.DistinctValues))
-		builder.Field(parquetIndexCatalogColumnEdgeCount).(*array.Int64Builder).Append(int64(row.EdgeCount))
-		builder.Field(parquetIndexCatalogColumnEntityCount).(*array.Int64Builder).Append(int64(row.EntityCount))
-		builder.Field(parquetIndexCatalogColumnStatValue).(*array.StringBuilder).Append(row.StatValue)
-		builder.Field(parquetIndexCatalogColumnStatCount).(*array.Int64Builder).Append(int64(row.StatCount))
-		builder.Field(parquetIndexCatalogColumnObjectContentHash).(*array.StringBuilder).Append(row.ContentHash)
-		builder.Field(parquetIndexCatalogColumnSchemaHash).(*array.StringBuilder).Append(row.SchemaHash)
-		builder.Field(parquetIndexCatalogColumnSpecUpdatedAt).(*array.StringBuilder).Append(parquetio.FormatTime(row.UpdatedAt))
+	hash, err := indexCatalogContentHashForRows(catalog, rows)
+	if err != nil {
+		return nil, err
 	}
-
-	rows := indexCatalogRows(catalog)
 	if len(rows) == 0 {
 		rows = []indexCatalogRow{{Kind: indexCatalogRowMetadata}}
 	}
-	for _, row := range rows {
-		appendRow(row)
-	}
+	updatedAt := parquetio.FormatTime(catalog.UpdatedAt)
+	layoutVersion := int64(catalog.LayoutVersion)
+	indexCount := int64(len(catalog.Indexes))
+	edgeShardCount := int64(len(catalog.EdgeShards))
+	entityPageCount := int64(len(catalog.EntityPages))
 
-	batch := builder.NewRecordBatch()
-	defer batch.Release()
-	table := array.NewTableFromRecords(schema, []arrow.RecordBatch{batch})
-	defer table.Release()
+	return parquetio.WriteRecordTable(ctx, parquetIndexCatalogArrowSchema(), nil, true, func(builder *array.RecordBuilder) error {
+		bLayoutVersion := builder.Field(parquetIndexCatalogColumnLayoutVersion).(*array.Int64Builder)
+		bTenantID := builder.Field(parquetIndexCatalogColumnTenantID).(*array.StringBuilder)
+		bVersion := builder.Field(parquetIndexCatalogColumnVersion).(*array.Int64Builder)
+		bUpdatedAt := builder.Field(parquetIndexCatalogColumnUpdatedAt).(*array.StringBuilder)
+		bCatalogHash := builder.Field(parquetIndexCatalogColumnCatalogHash).(*array.StringBuilder)
+		bIndexCount := builder.Field(parquetIndexCatalogColumnIndexCount).(*array.Int64Builder)
+		bEdgeShardCount := builder.Field(parquetIndexCatalogColumnEdgeShardCount).(*array.Int64Builder)
+		bEntityPageCount := builder.Field(parquetIndexCatalogColumnEntityPageCount).(*array.Int64Builder)
+		bRowKind := builder.Field(parquetIndexCatalogColumnRowKind).(*array.StringBuilder)
+		bParentOrdinal := builder.Field(parquetIndexCatalogColumnParentOrdinal).(*array.Int64Builder)
+		bChildOrdinal := builder.Field(parquetIndexCatalogColumnChildOrdinal).(*array.Int64Builder)
+		bName := builder.Field(parquetIndexCatalogColumnName).(*array.StringBuilder)
+		bKind := builder.Field(parquetIndexCatalogColumnKind).(*array.StringBuilder)
+		bField := builder.Field(parquetIndexCatalogColumnField).(*array.StringBuilder)
+		bRelationType := builder.Field(parquetIndexCatalogColumnRelationType).(*array.StringBuilder)
+		bShard := builder.Field(parquetIndexCatalogColumnShard).(*array.StringBuilder)
+		bIndexType := builder.Field(parquetIndexCatalogColumnIndexType).(*array.StringBuilder)
+		bStatus := builder.Field(parquetIndexCatalogColumnStatus).(*array.StringBuilder)
+		bFormat := builder.Field(parquetIndexCatalogColumnFormat).(*array.StringBuilder)
+		bCodec := builder.Field(parquetIndexCatalogColumnCodec).(*array.StringBuilder)
+		bRole := builder.Field(parquetIndexCatalogColumnRole).(*array.StringBuilder)
+		bObjectKey := builder.Field(parquetIndexCatalogColumnObjectKey).(*array.StringBuilder)
+		bRowCount := builder.Field(parquetIndexCatalogColumnRowCount).(*array.Int64Builder)
+		bEntryCount := builder.Field(parquetIndexCatalogColumnEntryCount).(*array.Int64Builder)
+		bDistinctValues := builder.Field(parquetIndexCatalogColumnDistinctValues).(*array.Int64Builder)
+		bEdgeCount := builder.Field(parquetIndexCatalogColumnEdgeCount).(*array.Int64Builder)
+		bEntityCount := builder.Field(parquetIndexCatalogColumnEntityCount).(*array.Int64Builder)
+		bStatValue := builder.Field(parquetIndexCatalogColumnStatValue).(*array.StringBuilder)
+		bStatCount := builder.Field(parquetIndexCatalogColumnStatCount).(*array.Int64Builder)
+		bObjectContentHash := builder.Field(parquetIndexCatalogColumnObjectContentHash).(*array.StringBuilder)
+		bSchemaHash := builder.Field(parquetIndexCatalogColumnSchemaHash).(*array.StringBuilder)
+		bSpecUpdatedAt := builder.Field(parquetIndexCatalogColumnSpecUpdatedAt).(*array.StringBuilder)
 
-	var buf bytes.Buffer
-	writerProps := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy))
-	arrowProps := pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema(), pqarrow.WithAllocator(memory.DefaultAllocator))
-	if err := pqarrow.WriteTable(table, &buf, parquetio.MetadataRowGroupRows(table.NumRows()), writerProps, arrowProps); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), objectContextErr(ctx)
+		for _, row := range rows {
+			bLayoutVersion.Append(layoutVersion)
+			bTenantID.Append(catalog.TenantID)
+			bVersion.Append(catalog.Version)
+			bUpdatedAt.Append(updatedAt)
+			bCatalogHash.Append(hash)
+			bIndexCount.Append(indexCount)
+			bEdgeShardCount.Append(edgeShardCount)
+			bEntityPageCount.Append(entityPageCount)
+			bRowKind.Append(row.Kind)
+			bParentOrdinal.Append(int64(row.ParentOrdinal))
+			bChildOrdinal.Append(int64(row.ChildOrdinal))
+			bName.Append(row.Name)
+			bKind.Append(row.EntityKind)
+			bField.Append(row.Field)
+			bRelationType.Append(row.RelationType)
+			bShard.Append(row.Shard)
+			bIndexType.Append(row.IndexType)
+			bStatus.Append(row.Status)
+			bFormat.Append(row.Format)
+			bCodec.Append(row.Codec)
+			bRole.Append(row.Role)
+			bObjectKey.Append(row.ObjectKey)
+			bRowCount.Append(int64(row.RowCount))
+			bEntryCount.Append(int64(row.EntryCount))
+			bDistinctValues.Append(int64(row.DistinctValues))
+			bEdgeCount.Append(int64(row.EdgeCount))
+			bEntityCount.Append(int64(row.EntityCount))
+			bStatValue.Append(row.StatValue)
+			bStatCount.Append(int64(row.StatCount))
+			bObjectContentHash.Append(row.ContentHash)
+			bSchemaHash.Append(row.SchemaHash)
+			bSpecUpdatedAt.Append(parquetio.FormatTime(row.UpdatedAt))
+		}
+		return nil
+	})
 }
 
 func decodeParquetIndexCatalog(ctx context.Context, data []byte) (IndexCatalog, error) {
@@ -157,6 +178,7 @@ func decodeParquetIndexCatalogReader(ctx context.Context, source parquet.ReaderA
 	defer reader.Release()
 
 	var catalog IndexCatalog
+	var expectedUpdatedAt string
 	var expectedHash string
 	var indexCount int64
 	var edgeShardCount int64
@@ -169,19 +191,22 @@ func decodeParquetIndexCatalogReader(ctx context.Context, source parquet.ReaderA
 			return IndexCatalog{}, err
 		}
 		for i := 0; i < int(batch.NumRows()); i++ {
-			rowCatalog := IndexCatalog{
-				LayoutVersion: int(columns.layoutVersion.Value(i)),
-				TenantID:      strings.Clone(columns.tenantID.Value(i)),
-				Version:       columns.version.Value(i),
-				UpdatedAt:     parquetio.ParseTime(columns.updatedAt.Value(i)),
-			}
 			if rows == 0 {
-				catalog = rowCatalog
+				expectedUpdatedAt = strings.Clone(columns.updatedAt.Value(i))
+				catalog = IndexCatalog{
+					LayoutVersion: int(columns.layoutVersion.Value(i)),
+					TenantID:      strings.Clone(columns.tenantID.Value(i)),
+					Version:       columns.version.Value(i),
+					UpdatedAt:     parquetio.ParseTime(expectedUpdatedAt),
+				}
 				expectedHash = strings.Clone(columns.catalogHash.Value(i))
 				indexCount = columns.indexCount.Value(i)
 				edgeShardCount = columns.edgeShardCount.Value(i)
 				entityPageCount = columns.entityPageCount.Value(i)
-			} else if !sameIndexCatalogMetadata(catalog, rowCatalog) ||
+			} else if catalog.LayoutVersion != int(columns.layoutVersion.Value(i)) ||
+				catalog.TenantID != columns.tenantID.Value(i) ||
+				catalog.Version != columns.version.Value(i) ||
+				(expectedUpdatedAt != columns.updatedAt.Value(i) && parquetio.FormatTime(catalog.UpdatedAt) != parquetio.FormatTime(parquetio.ParseTime(columns.updatedAt.Value(i)))) ||
 				expectedHash != columns.catalogHash.Value(i) ||
 				indexCount != columns.indexCount.Value(i) ||
 				edgeShardCount != columns.edgeShardCount.Value(i) ||
@@ -273,13 +298,16 @@ type parquetIndexCatalogColumnSet struct {
 	specUpdatedAt     *array.String
 }
 
-func indexCatalogRows(catalog IndexCatalog) []indexCatalogRow {
+func indexCatalogRows(catalog IndexCatalog) ([]indexCatalogRow, error) {
 	count := len(catalog.Indexes) + len(catalog.EdgeShards) + len(catalog.EntityPages)
 	for _, index := range catalog.Indexes {
 		count += len(index.Objects) + len(index.TopValues)
 	}
 	for _, shard := range catalog.EdgeShards {
 		count += len(shard.Objects)
+		if shard.AdjacencyRoot != nil {
+			count++
+		}
 	}
 	for _, page := range catalog.EntityPages {
 		count += len(page.Objects)
@@ -335,7 +363,10 @@ func indexCatalogRows(catalog IndexCatalog) []indexCatalogRow {
 			rows = append(rows, indexCatalogRowFromObject(indexCatalogRowEdgeShardObject, i, j, object))
 		}
 		if shard.AdjacencyRoot != nil {
-			data, _ := json.Marshal(shard.AdjacencyRoot)
+			data, err := json.Marshal(shard.AdjacencyRoot)
+			if err != nil {
+				return nil, fmt.Errorf("marshal edge adjacency root: %w", err)
+			}
 			rows = append(rows, indexCatalogRow{Kind: "edge_adjacency_v1", ParentOrdinal: i, Role: string(data)})
 		}
 	}
@@ -356,7 +387,7 @@ func indexCatalogRows(catalog IndexCatalog) []indexCatalogRow {
 			rows = append(rows, indexCatalogRowFromObject(indexCatalogRowEntityPageObject, i, j, object))
 		}
 	}
-	return rows
+	return rows, nil
 }
 
 func indexCatalogRowFromObject(kind string, parent int, child int, object IndexObject) indexCatalogRow {
@@ -611,8 +642,8 @@ func indexCatalogRowFromColumns(columns parquetIndexCatalogColumnSet, row int) i
 	}
 }
 
-func parquetIndexCatalogArrowSchema() *arrow.Schema {
-	return arrow.NewSchema([]arrow.Field{
+var (
+	cachedParquetIndexCatalogSchema = arrow.NewSchema([]arrow.Field{
 		{Name: "layout_version", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
 		{Name: "tenant_id", Type: arrow.BinaryTypes.String, Nullable: false},
 		{Name: "version", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
@@ -646,10 +677,7 @@ func parquetIndexCatalogArrowSchema() *arrow.Schema {
 		{Name: "schema_hash", Type: arrow.BinaryTypes.String, Nullable: false},
 		{Name: "spec_updated_at", Type: arrow.BinaryTypes.String, Nullable: false},
 	}, nil)
-}
-
-func parquetIndexCatalogSchemaHash() string {
-	return objectSchemaHash([]string{
+	cachedParquetIndexCatalogSchemaHash = objectSchemaHash([]string{
 		"layout_version",
 		"tenant_id",
 		"version",
@@ -684,6 +712,14 @@ func parquetIndexCatalogSchemaHash() string {
 		"spec_updated_at",
 		indexCatalogCodecParquet,
 	})
+)
+
+func parquetIndexCatalogArrowSchema() *arrow.Schema {
+	return cachedParquetIndexCatalogSchema
+}
+
+func parquetIndexCatalogSchemaHash() string {
+	return cachedParquetIndexCatalogSchemaHash
 }
 
 func normalizeIndexCatalogForParquet(catalog IndexCatalog) IndexCatalog {
@@ -694,16 +730,17 @@ func normalizeIndexCatalogForParquet(catalog IndexCatalog) IndexCatalog {
 	return catalog
 }
 
-func sameIndexCatalogMetadata(left IndexCatalog, right IndexCatalog) bool {
-	return left.LayoutVersion == right.LayoutVersion &&
-		left.TenantID == right.TenantID &&
-		left.Version == right.Version &&
-		parquetio.FormatTime(left.UpdatedAt) == parquetio.FormatTime(right.UpdatedAt)
-}
-
 func indexCatalogContentHash(catalog IndexCatalog) (string, error) {
 	catalog = normalizeIndexCatalogForParquet(catalog)
-	parts := []string{
+	rows, err := indexCatalogRows(catalog)
+	if err != nil {
+		return "", err
+	}
+	return indexCatalogContentHashForRows(catalog, rows)
+}
+
+func indexCatalogContentHashForRows(catalog IndexCatalog, rows []indexCatalogRow) (string, error) {
+	parts := [...]string{
 		formatInt64ForHash(int64(catalog.LayoutVersion)),
 		catalog.TenantID,
 		formatInt64ForHash(catalog.Version),
@@ -721,7 +758,7 @@ func indexCatalogContentHash(catalog IndexCatalog) (string, error) {
 		}
 		_, _ = buffer.WriteString(part)
 	}
-	for _, row := range indexCatalogRows(catalog) {
+	for _, row := range rows {
 		for _, part := range indexCatalogRowHashParts(row) {
 			_ = buffer.WriteByte(0)
 			_, _ = buffer.WriteString(part)
@@ -733,8 +770,8 @@ func indexCatalogContentHash(catalog IndexCatalog) (string, error) {
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-func indexCatalogRowHashParts(row indexCatalogRow) []string {
-	return []string{
+func indexCatalogRowHashParts(row indexCatalogRow) [23]string {
+	return [23]string{
 		row.Kind,
 		formatInt64ForHash(int64(row.ParentOrdinal)),
 		formatInt64ForHash(int64(row.ChildOrdinal)),

@@ -1,6 +1,6 @@
 # 诊断指标与采集
 
-适用于 **GGraphDB 2.7.2**；发行资格见[版本验证](release-checklist.md#272-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.7.3**；发行资格见[版本验证](release-checklist.md#273-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
 
 单机 direct/WAL、单组 Raft、catalog、数据分片和 router 均提供本地诊断。数据库节点使用管理监听器 `GET /metrics`、`GET /v1/diagnostics`；兼容单监听器部署也保留入口。router 使用自身监听器上的同名路径，必须携带 `Authorization: Bearer <router token>`，只接受 GET。
 
@@ -93,7 +93,7 @@ histogram_quantile(0.99, sum by (instance, le) (
 
 `/metrics` 和 `/v1/diagnostics` 使用最近一次本地 Raft 状态采样，JSON 提供 `status_known`、`status_age_seconds`、`status_observed_at`。term、配置、复制进度等值可能在存储或 Raft 阻塞期间变旧；本地错误、Leader ID、摘流状态及 `durable_commit_index/durable_application_lag` 直接读取当前进程状态。后两项只表示本地已经持久化的提交，不包含尚未持久化的 Raft 内存进度。`/v1/health`、私有控制接口和升级预检继续读取实时状态，阻塞时可能等待。文件系统检查等 OS 调用仍可能受到宿主机停顿影响。
 
-Raft state/leader_known/recent_active 均不是实时 quorum 证明；副本 match 是日志复制位置，不是远端图应用位置。逐节点 applied_index/application_lag 判断应用积压时需同时检查采样年龄。Follower 没有 Leader 的 progress 时 `progress_known=0`，其余进度零值表示未知。catalog/接入数量是本地缓存，结合 known 与观测时间判断，不能当作线性一致集群总量。
+Raft state/leader_known/recent_active 描述本地观测。副本 match 记录日志复制位置。用逐节点 applied_index/application_lag 判断应用积压时，同时检查采样年龄。从 2.7.3 起，写入确认前会先推进处理该写入的副本的实时应用位置。诊断采样仍可能滞后。`application_bytes` 统计已载入内存的应用数据，写入反压还会检查已持久化但尚未应用的日志量。Follower 无 Leader 的进度信息时 `progress_known=0`。catalog 和接入数量为本地缓存，应结合 known 字段和观测时间解读。
 
 JSON 诊断保留构建、部署、协调、磁盘、WAL、Raft 和问题列表，并增加准入、查询数量、逐副本状态和已有接入/catalog 观察。HTTP 200 表示诊断接口可读，不能据此放流；router JSON 返回本地 drain/cache 状态，不主动探测集群，也不声称集群健康。数据库诊断的可选 `X-Tenant-ID` 任务查询会读取该租户最多 100 条任务，通用周期采集不带此头。
 

@@ -23,7 +23,7 @@ func (g *Graph) resolveEntityDeleteRequest(request EntityDeleteRequest) (string,
 	return "", fmt.Errorf("delete entity request requires id or kind/source/external_id")
 }
 
-func (g *Graph) deleteEntityForce(entityID string) {
+func (g *Graph) deleteEntityForceWithEdges(entityID string, incident []string) {
 	if entityID == "" {
 		return
 	}
@@ -31,7 +31,7 @@ func (g *Graph) deleteEntityForce(entityID string) {
 		g.removeEntityFromIndexes(entityID, existing)
 	}
 	g.Entities.Delete(entityID)
-	for _, edgeID := range g.incidentEdgeIDs(entityID) {
+	for _, edgeID := range incident {
 		edge, ok := g.Edges.Get(edgeID)
 		if !ok {
 			continue

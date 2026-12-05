@@ -139,8 +139,8 @@ func (c *ReaderCache) ConfigureLoadAdmission(maxConcurrent int, queueTimeout tim
 }
 
 func (c *ReaderCache) Start(ctx context.Context) {
-	ticker := time.NewTicker(time.Minute)
 	c.Store.StartBackground(ctx, func(ctx context.Context) {
+		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
 		defer c.Close()
 		for {
@@ -162,6 +162,8 @@ func (c *ReaderCache) Close() {
 	}
 	c.mu.Lock()
 	c.closed = true
+	clear(c.entries)
+	c.bytes = 0
 	cancels := make([]context.CancelFunc, 0, len(c.loading)*2)
 	for _, load := range c.loading {
 		if load == nil {
@@ -175,6 +177,16 @@ func (c *ReaderCache) Close() {
 		}
 	}
 	c.mu.Unlock()
+	if c.Store != nil {
+		c.Store.viewsMu.Lock()
+		for i, view := range c.Store.readViews {
+			if view == c {
+				c.Store.readViews = append(c.Store.readViews[:i], c.Store.readViews[i+1:]...)
+				break
+			}
+		}
+		c.Store.viewsMu.Unlock()
+	}
 	for _, cancel := range cancels {
 		cancel()
 	}
@@ -366,7 +378,7 @@ func (c *ReaderCache) runAcquiredLoad(
 	loadDone = true
 	if err := c.startStoreLoad(
 		load.phaseCtx, tenantID, minVersion, startGen, load,
-		entry, ok, manifest, manifestMeta,
+		manifest, manifestMeta,
 	); err != nil {
 		return nil, Manifest{}, true, err
 	}

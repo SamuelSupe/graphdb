@@ -55,9 +55,10 @@ func (c *Cluster) admitTenantMutation(cmd command) (func(), error) {
 		c.admissionMu.Lock()
 		defer c.admissionMu.Unlock()
 		entry.active--
-		close(entry.changed)
-		entry.changed = make(chan struct{})
-		if entry.active == 0 && entry.pauseCount == 0 {
+		if entry.pauseCount > 0 {
+			close(entry.changed)
+			entry.changed = make(chan struct{})
+		} else if entry.active == 0 {
 			delete(c.admissions, cmd.Tenant)
 		}
 	}, nil
@@ -102,17 +103,10 @@ func (c *Cluster) pauseTenantWrites(ctx context.Context, tenant string) (func(),
 			return nil, err
 		}
 		waitCh := c.App.ingestWaitCh()
-		queue, err := c.App.pendingSnapshot(ctx)
+		pending, err := c.App.hasOrdinaryPending(ctx, tenant)
 		if err != nil {
 			resume()
 			return nil, err
-		}
-		pending := false
-		for _, request := range queue {
-			if !request.partitioned && request.tenant == tenant {
-				pending = true
-				break
-			}
 		}
 		if !pending {
 			return resume, nil
@@ -121,17 +115,10 @@ func (c *Cluster) pauseTenantWrites(ctx context.Context, tenant string) (func(),
 			resume()
 			return nil, err
 		}
-		queueAfter, err := c.App.pendingSnapshot(ctx)
+		stillPending, err := c.App.hasOrdinaryPending(ctx, tenant)
 		if err != nil {
 			resume()
 			return nil, err
-		}
-		stillPending := false
-		for _, request := range queueAfter {
-			if !request.partitioned && request.tenant == tenant {
-				stillPending = true
-				break
-			}
 		}
 		if !stillPending {
 			return resume, nil
@@ -181,7 +168,9 @@ func (c *Cluster) pauseMaintenance(ctx context.Context, task storage.Task) (cont
 					cancel()
 					return
 				}
+				c.App.mu.RLock()
 				current, err := c.App.Store.GetTask(operation, task.TenantID, task.ID)
+				c.App.mu.RUnlock()
 				if err == nil && current.Status == storage.TaskStatusCanceled {
 					cancel()
 					return
@@ -189,5 +178,5 @@ func (c *Cluster) pauseMaintenance(ctx context.Context, task storage.Task) (cont
 			}
 		}
 	}()
-	return operation, sync.OnceFunc(func() { cancel(); <-done; resume() }), nil
+	return operation, sync.OnceFunc(func() { cancel(); resume(); <-done }), nil
 }

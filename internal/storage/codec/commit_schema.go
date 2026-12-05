@@ -8,6 +8,7 @@ import (
 	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/parquet"
 )
 
 const (
@@ -229,78 +230,240 @@ type parquetCommitColumnSet struct {
 	edgeSourceObservedAt   *array.String
 }
 
-func AppendParquetCommitRow(builder *array.RecordBuilder, tenantID string, key string, commit graph.Commit, hash string, row ParquetCommitRow) {
-	builder.Field(parquetCommitColumnTenantID).(*array.StringBuilder).Append(tenantID)
-	builder.Field(parquetCommitColumnSegmentKey).(*array.StringBuilder).Append(key)
-	builder.Field(parquetCommitColumnCommitTenantID).(*array.StringBuilder).Append(commit.TenantID)
-	builder.Field(parquetCommitColumnCommitID).(*array.StringBuilder).Append(commit.ID)
-	builder.Field(parquetCommitColumnVersion).(*array.Int64Builder).Append(commit.Version)
-	builder.Field(parquetCommitColumnCreatedAt).(*array.StringBuilder).Append(parquetio.FormatTime(commit.CreatedAt))
-	builder.Field(parquetCommitColumnContentHash).(*array.StringBuilder).Append(hash)
-	builder.Field(parquetCommitColumnRowKind).(*array.StringBuilder).Append(row.Kind)
-	builder.Field(parquetCommitColumnComponentKind).(*array.StringBuilder).Append(row.ComponentKind)
-	builder.Field(parquetCommitColumnParentOrdinal).(*array.Int64Builder).Append(int64(row.ParentOrdinal))
-	builder.Field(parquetCommitColumnChildOrdinal).(*array.Int64Builder).Append(int64(row.ChildOrdinal))
-	builder.Field(parquetCommitColumnNestedOrdinal).(*array.Int64Builder).Append(int64(row.NestedOrdinal))
-	builder.Field(parquetCommitColumnEntryKey).(*array.StringBuilder).Append(row.EntryKey)
-	builder.Field(parquetCommitColumnValueKind).(*array.StringBuilder).Append(row.Value.Kind)
-	builder.Field(parquetCommitColumnStringValue).(*array.StringBuilder).Append(row.Value.StringValue)
-	builder.Field(parquetCommitColumnBoolValue).(*array.BooleanBuilder).Append(row.Value.BoolValue)
-	builder.Field(parquetCommitColumnFloatValue).(*array.Float64Builder).Append(row.Value.FloatValue)
-	builder.Field(parquetCommitColumnID).(*array.StringBuilder).Append(row.ID)
-	builder.Field(parquetCommitColumnName).(*array.StringBuilder).Append(row.Name)
-	builder.Field(parquetCommitColumnDisplayName).(*array.StringBuilder).Append(row.DisplayName)
-	builder.Field(parquetCommitColumnKindName).(*array.StringBuilder).Append(row.KindName)
-	builder.Field(parquetCommitColumnTypeName).(*array.StringBuilder).Append(row.TypeName)
-	builder.Field(parquetCommitColumnFieldType).(*array.StringBuilder).Append(row.FieldType)
-	builder.Field(parquetCommitColumnSource).(*array.StringBuilder).Append(row.Source)
-	builder.Field(parquetCommitColumnExternalID).(*array.StringBuilder).Append(row.ExternalID)
-	builder.Field(parquetCommitColumnFrom).(*array.StringBuilder).Append(row.From)
-	builder.Field(parquetCommitColumnTo).(*array.StringBuilder).Append(row.To)
-	builder.Field(parquetCommitColumnTargetID).(*array.StringBuilder).Append(row.TargetID)
-	builder.Field(parquetCommitColumnSourceID).(*array.StringBuilder).Append(row.SourceID)
-	builder.Field(parquetCommitColumnReason).(*array.StringBuilder).Append(row.Reason)
-	builder.Field(parquetCommitColumnAction).(*array.StringBuilder).Append(row.Action)
-	builder.Field(parquetCommitColumnStrategy).(*array.StringBuilder).Append(row.Strategy)
-	builder.Field(parquetCommitColumnReverseName).(*array.StringBuilder).Append(row.ReverseName)
-	builder.Field(parquetCommitColumnFromKind).(*array.StringBuilder).Append(row.FromKind)
-	builder.Field(parquetCommitColumnToKind).(*array.StringBuilder).Append(row.ToKind)
-	builder.Field(parquetCommitColumnCardinality).(*array.StringBuilder).Append(row.Cardinality)
-	builder.Field(parquetCommitColumnImpactDirection).(*array.StringBuilder).Append(row.ImpactDirection)
-	builder.Field(parquetCommitColumnSplitFrom).(*array.StringBuilder).Append(row.SplitFrom)
-	builder.Field(parquetCommitColumnRequired).(*array.BooleanBuilder).Append(row.Required)
-	builder.Field(parquetCommitColumnIndexed).(*array.BooleanBuilder).Append(row.Indexed)
-	builder.Field(parquetCommitColumnUnique).(*array.BooleanBuilder).Append(row.Unique)
-	builder.Field(parquetCommitColumnDirected).(*array.BooleanBuilder).Append(row.Directed)
-	builder.Field(parquetCommitColumnAllowCrossKind).(*array.BooleanBuilder).Append(row.AllowCrossKind)
-	builder.Field(parquetCommitColumnStandard).(*array.BooleanBuilder).Append(row.Standard)
-	builder.Field(parquetCommitColumnConfidence).(*array.Float64Builder).Append(row.Confidence)
-	builder.Field(parquetCommitColumnSourcePriority).(*array.Int64Builder).Append(int64(row.SourcePriority))
-	builder.Field(parquetCommitColumnVersionValue).(*array.Int64Builder).Append(row.VersionValue)
-	builder.Field(parquetCommitColumnCreatedAtValue).(*array.StringBuilder).Append(parquetio.FormatTime(row.CreatedAtValue))
-	builder.Field(parquetCommitColumnUpdatedAtValue).(*array.StringBuilder).Append(parquetio.FormatTime(row.UpdatedAtValue))
-	builder.Field(parquetCommitColumnFieldSourceSource).(*array.StringBuilder).Append(row.FieldSource.Source)
-	builder.Field(parquetCommitColumnFieldSourcePriority).(*array.Int64Builder).Append(int64(row.FieldSource.Priority))
-	builder.Field(parquetCommitColumnFieldSourceConfidence).(*array.Float64Builder).Append(row.FieldSource.Confidence)
-	builder.Field(parquetCommitColumnFieldSourceVersion).(*array.Int64Builder).Append(row.FieldSource.Version)
-	builder.Field(parquetCommitColumnFieldSourceUpdatedAt).(*array.StringBuilder).Append(parquetio.FormatTime(row.FieldSource.UpdatedAt))
-	builder.Field(parquetCommitColumnEntitySourceSource).(*array.StringBuilder).Append(row.EntitySource.Source)
-	builder.Field(parquetCommitColumnEntitySourceExternalID).(*array.StringBuilder).Append(row.EntitySource.ExternalID)
-	builder.Field(parquetCommitColumnEntitySourceConfidence).(*array.Float64Builder).Append(row.EntitySource.Confidence)
-	builder.Field(parquetCommitColumnEntitySourcePriority).(*array.Int64Builder).Append(int64(row.EntitySource.Priority))
-	builder.Field(parquetCommitColumnEntitySourceObservedAt).(*array.StringBuilder).Append(parquetio.FormatTime(row.EntitySource.ObservedAt))
-	builder.Field(parquetCommitColumnEntitySourceStale).(*array.BooleanBuilder).Append(row.EntitySource.Stale)
-	builder.Field(parquetCommitColumnEntitySourceStaleAt).(*array.StringBuilder).Append(parquetio.FormatTime(row.EntitySource.StaleAt))
-	builder.Field(parquetCommitColumnEdgeSourceSource).(*array.StringBuilder).Append(row.EdgeSource.Source)
-	builder.Field(parquetCommitColumnEdgeSourceExternalID).(*array.StringBuilder).Append(row.EdgeSource.ExternalID)
-	builder.Field(parquetCommitColumnEdgeSourceEdgeID).(*array.StringBuilder).Append(row.EdgeSource.EdgeID)
-	builder.Field(parquetCommitColumnEdgeSourceConfidence).(*array.Float64Builder).Append(row.EdgeSource.Confidence)
-	builder.Field(parquetCommitColumnEdgeSourcePriority).(*array.Int64Builder).Append(int64(row.EdgeSource.Priority))
-	builder.Field(ParquetCommitColumnEdgeSourceObservedAt).(*array.StringBuilder).Append(parquetio.FormatTime(row.EdgeSource.ObservedAt))
+type ParquetCommitRowWriter struct {
+	tenantID               *array.StringBuilder
+	segmentKey             *array.StringBuilder
+	commitTenantID         *array.StringBuilder
+	commitID               *array.StringBuilder
+	version                *array.Int64Builder
+	createdAt              *array.StringBuilder
+	contentHash            *array.StringBuilder
+	rowKind                *array.StringBuilder
+	componentKind          *array.StringBuilder
+	parentOrdinal          *array.Int64Builder
+	childOrdinal           *array.Int64Builder
+	nestedOrdinal          *array.Int64Builder
+	entryKey               *array.StringBuilder
+	valueKind              *array.StringBuilder
+	stringValue            *array.StringBuilder
+	boolValue              *array.BooleanBuilder
+	floatValue             *array.Float64Builder
+	id                     *array.StringBuilder
+	name                   *array.StringBuilder
+	displayName            *array.StringBuilder
+	kindName               *array.StringBuilder
+	typeName               *array.StringBuilder
+	fieldType              *array.StringBuilder
+	source                 *array.StringBuilder
+	externalID             *array.StringBuilder
+	from                   *array.StringBuilder
+	to                     *array.StringBuilder
+	targetID               *array.StringBuilder
+	sourceID               *array.StringBuilder
+	reason                 *array.StringBuilder
+	action                 *array.StringBuilder
+	strategy               *array.StringBuilder
+	reverseName            *array.StringBuilder
+	fromKind               *array.StringBuilder
+	toKind                 *array.StringBuilder
+	cardinality            *array.StringBuilder
+	impactDirection        *array.StringBuilder
+	splitFrom              *array.StringBuilder
+	required               *array.BooleanBuilder
+	indexed                *array.BooleanBuilder
+	unique                 *array.BooleanBuilder
+	directed               *array.BooleanBuilder
+	allowCrossKind         *array.BooleanBuilder
+	standard               *array.BooleanBuilder
+	confidence             *array.Float64Builder
+	sourcePriority         *array.Int64Builder
+	versionValue           *array.Int64Builder
+	createdAtValue         *array.StringBuilder
+	updatedAtValue         *array.StringBuilder
+	fieldSourceSource      *array.StringBuilder
+	fieldSourcePriority    *array.Int64Builder
+	fieldSourceConfidence  *array.Float64Builder
+	fieldSourceVersion     *array.Int64Builder
+	fieldSourceUpdatedAt   *array.StringBuilder
+	entitySourceSource     *array.StringBuilder
+	entitySourceExternalID *array.StringBuilder
+	entitySourceConfidence *array.Float64Builder
+	entitySourcePriority   *array.Int64Builder
+	entitySourceObservedAt *array.StringBuilder
+	entitySourceStale      *array.BooleanBuilder
+	entitySourceStaleAt    *array.StringBuilder
+	edgeSourceSource       *array.StringBuilder
+	edgeSourceExternalID   *array.StringBuilder
+	edgeSourceEdgeID       *array.StringBuilder
+	edgeSourceConfidence   *array.Float64Builder
+	edgeSourcePriority     *array.Int64Builder
+	edgeSourceObservedAt   *array.StringBuilder
+
+	lastTime    time.Time
+	lastTimeStr string
 }
 
-func ParquetCommitArrowSchema() *arrow.Schema {
-	return arrow.NewSchema([]arrow.Field{
+func NewParquetCommitRowWriter(builder *array.RecordBuilder) *ParquetCommitRowWriter {
+	return &ParquetCommitRowWriter{
+		tenantID:               builder.Field(parquetCommitColumnTenantID).(*array.StringBuilder),
+		segmentKey:             builder.Field(parquetCommitColumnSegmentKey).(*array.StringBuilder),
+		commitTenantID:         builder.Field(parquetCommitColumnCommitTenantID).(*array.StringBuilder),
+		commitID:               builder.Field(parquetCommitColumnCommitID).(*array.StringBuilder),
+		version:                builder.Field(parquetCommitColumnVersion).(*array.Int64Builder),
+		createdAt:              builder.Field(parquetCommitColumnCreatedAt).(*array.StringBuilder),
+		contentHash:            builder.Field(parquetCommitColumnContentHash).(*array.StringBuilder),
+		rowKind:                builder.Field(parquetCommitColumnRowKind).(*array.StringBuilder),
+		componentKind:          builder.Field(parquetCommitColumnComponentKind).(*array.StringBuilder),
+		parentOrdinal:          builder.Field(parquetCommitColumnParentOrdinal).(*array.Int64Builder),
+		childOrdinal:           builder.Field(parquetCommitColumnChildOrdinal).(*array.Int64Builder),
+		nestedOrdinal:          builder.Field(parquetCommitColumnNestedOrdinal).(*array.Int64Builder),
+		entryKey:               builder.Field(parquetCommitColumnEntryKey).(*array.StringBuilder),
+		valueKind:              builder.Field(parquetCommitColumnValueKind).(*array.StringBuilder),
+		stringValue:            builder.Field(parquetCommitColumnStringValue).(*array.StringBuilder),
+		boolValue:              builder.Field(parquetCommitColumnBoolValue).(*array.BooleanBuilder),
+		floatValue:             builder.Field(parquetCommitColumnFloatValue).(*array.Float64Builder),
+		id:                     builder.Field(parquetCommitColumnID).(*array.StringBuilder),
+		name:                   builder.Field(parquetCommitColumnName).(*array.StringBuilder),
+		displayName:            builder.Field(parquetCommitColumnDisplayName).(*array.StringBuilder),
+		kindName:               builder.Field(parquetCommitColumnKindName).(*array.StringBuilder),
+		typeName:               builder.Field(parquetCommitColumnTypeName).(*array.StringBuilder),
+		fieldType:              builder.Field(parquetCommitColumnFieldType).(*array.StringBuilder),
+		source:                 builder.Field(parquetCommitColumnSource).(*array.StringBuilder),
+		externalID:             builder.Field(parquetCommitColumnExternalID).(*array.StringBuilder),
+		from:                   builder.Field(parquetCommitColumnFrom).(*array.StringBuilder),
+		to:                     builder.Field(parquetCommitColumnTo).(*array.StringBuilder),
+		targetID:               builder.Field(parquetCommitColumnTargetID).(*array.StringBuilder),
+		sourceID:               builder.Field(parquetCommitColumnSourceID).(*array.StringBuilder),
+		reason:                 builder.Field(parquetCommitColumnReason).(*array.StringBuilder),
+		action:                 builder.Field(parquetCommitColumnAction).(*array.StringBuilder),
+		strategy:               builder.Field(parquetCommitColumnStrategy).(*array.StringBuilder),
+		reverseName:            builder.Field(parquetCommitColumnReverseName).(*array.StringBuilder),
+		fromKind:               builder.Field(parquetCommitColumnFromKind).(*array.StringBuilder),
+		toKind:                 builder.Field(parquetCommitColumnToKind).(*array.StringBuilder),
+		cardinality:            builder.Field(parquetCommitColumnCardinality).(*array.StringBuilder),
+		impactDirection:        builder.Field(parquetCommitColumnImpactDirection).(*array.StringBuilder),
+		splitFrom:              builder.Field(parquetCommitColumnSplitFrom).(*array.StringBuilder),
+		required:               builder.Field(parquetCommitColumnRequired).(*array.BooleanBuilder),
+		indexed:                builder.Field(parquetCommitColumnIndexed).(*array.BooleanBuilder),
+		unique:                 builder.Field(parquetCommitColumnUnique).(*array.BooleanBuilder),
+		directed:               builder.Field(parquetCommitColumnDirected).(*array.BooleanBuilder),
+		allowCrossKind:         builder.Field(parquetCommitColumnAllowCrossKind).(*array.BooleanBuilder),
+		standard:               builder.Field(parquetCommitColumnStandard).(*array.BooleanBuilder),
+		confidence:             builder.Field(parquetCommitColumnConfidence).(*array.Float64Builder),
+		sourcePriority:         builder.Field(parquetCommitColumnSourcePriority).(*array.Int64Builder),
+		versionValue:           builder.Field(parquetCommitColumnVersionValue).(*array.Int64Builder),
+		createdAtValue:         builder.Field(parquetCommitColumnCreatedAtValue).(*array.StringBuilder),
+		updatedAtValue:         builder.Field(parquetCommitColumnUpdatedAtValue).(*array.StringBuilder),
+		fieldSourceSource:      builder.Field(parquetCommitColumnFieldSourceSource).(*array.StringBuilder),
+		fieldSourcePriority:    builder.Field(parquetCommitColumnFieldSourcePriority).(*array.Int64Builder),
+		fieldSourceConfidence:  builder.Field(parquetCommitColumnFieldSourceConfidence).(*array.Float64Builder),
+		fieldSourceVersion:     builder.Field(parquetCommitColumnFieldSourceVersion).(*array.Int64Builder),
+		fieldSourceUpdatedAt:   builder.Field(parquetCommitColumnFieldSourceUpdatedAt).(*array.StringBuilder),
+		entitySourceSource:     builder.Field(parquetCommitColumnEntitySourceSource).(*array.StringBuilder),
+		entitySourceExternalID: builder.Field(parquetCommitColumnEntitySourceExternalID).(*array.StringBuilder),
+		entitySourceConfidence: builder.Field(parquetCommitColumnEntitySourceConfidence).(*array.Float64Builder),
+		entitySourcePriority:   builder.Field(parquetCommitColumnEntitySourcePriority).(*array.Int64Builder),
+		entitySourceObservedAt: builder.Field(parquetCommitColumnEntitySourceObservedAt).(*array.StringBuilder),
+		entitySourceStale:      builder.Field(parquetCommitColumnEntitySourceStale).(*array.BooleanBuilder),
+		entitySourceStaleAt:    builder.Field(parquetCommitColumnEntitySourceStaleAt).(*array.StringBuilder),
+		edgeSourceSource:       builder.Field(parquetCommitColumnEdgeSourceSource).(*array.StringBuilder),
+		edgeSourceExternalID:   builder.Field(parquetCommitColumnEdgeSourceExternalID).(*array.StringBuilder),
+		edgeSourceEdgeID:       builder.Field(parquetCommitColumnEdgeSourceEdgeID).(*array.StringBuilder),
+		edgeSourceConfidence:   builder.Field(parquetCommitColumnEdgeSourceConfidence).(*array.Float64Builder),
+		edgeSourcePriority:     builder.Field(parquetCommitColumnEdgeSourcePriority).(*array.Int64Builder),
+		edgeSourceObservedAt:   builder.Field(ParquetCommitColumnEdgeSourceObservedAt).(*array.StringBuilder),
+	}
+}
+
+func (w *ParquetCommitRowWriter) formatTime(value time.Time) string {
+	if value.IsZero() {
+		return ""
+	}
+	if value.Equal(w.lastTime) && !w.lastTime.IsZero() {
+		return w.lastTimeStr
+	}
+	formatted := parquetio.FormatTime(value)
+	w.lastTime = value
+	w.lastTimeStr = formatted
+	return formatted
+}
+
+func (w *ParquetCommitRowWriter) Append(tenantID string, key string, commit graph.Commit, hash string, row ParquetCommitRow) {
+	w.tenantID.Append(tenantID)
+	w.segmentKey.Append(key)
+	w.commitTenantID.Append(commit.TenantID)
+	w.commitID.Append(commit.ID)
+	w.version.Append(commit.Version)
+	w.createdAt.Append(w.formatTime(commit.CreatedAt))
+	w.contentHash.Append(hash)
+	w.rowKind.Append(row.Kind)
+	w.componentKind.Append(row.ComponentKind)
+	w.parentOrdinal.Append(int64(row.ParentOrdinal))
+	w.childOrdinal.Append(int64(row.ChildOrdinal))
+	w.nestedOrdinal.Append(int64(row.NestedOrdinal))
+	w.entryKey.Append(row.EntryKey)
+	w.valueKind.Append(row.Value.Kind)
+	w.stringValue.Append(row.Value.StringValue)
+	w.boolValue.Append(row.Value.BoolValue)
+	w.floatValue.Append(row.Value.FloatValue)
+	w.id.Append(row.ID)
+	w.name.Append(row.Name)
+	w.displayName.Append(row.DisplayName)
+	w.kindName.Append(row.KindName)
+	w.typeName.Append(row.TypeName)
+	w.fieldType.Append(row.FieldType)
+	w.source.Append(row.Source)
+	w.externalID.Append(row.ExternalID)
+	w.from.Append(row.From)
+	w.to.Append(row.To)
+	w.targetID.Append(row.TargetID)
+	w.sourceID.Append(row.SourceID)
+	w.reason.Append(row.Reason)
+	w.action.Append(row.Action)
+	w.strategy.Append(row.Strategy)
+	w.reverseName.Append(row.ReverseName)
+	w.fromKind.Append(row.FromKind)
+	w.toKind.Append(row.ToKind)
+	w.cardinality.Append(row.Cardinality)
+	w.impactDirection.Append(row.ImpactDirection)
+	w.splitFrom.Append(row.SplitFrom)
+	w.required.Append(row.Required)
+	w.indexed.Append(row.Indexed)
+	w.unique.Append(row.Unique)
+	w.directed.Append(row.Directed)
+	w.allowCrossKind.Append(row.AllowCrossKind)
+	w.standard.Append(row.Standard)
+	w.confidence.Append(row.Confidence)
+	w.sourcePriority.Append(int64(row.SourcePriority))
+	w.versionValue.Append(row.VersionValue)
+	w.createdAtValue.Append(w.formatTime(row.CreatedAtValue))
+	w.updatedAtValue.Append(w.formatTime(row.UpdatedAtValue))
+	w.fieldSourceSource.Append(row.FieldSource.Source)
+	w.fieldSourcePriority.Append(int64(row.FieldSource.Priority))
+	w.fieldSourceConfidence.Append(row.FieldSource.Confidence)
+	w.fieldSourceVersion.Append(row.FieldSource.Version)
+	w.fieldSourceUpdatedAt.Append(w.formatTime(row.FieldSource.UpdatedAt))
+	w.entitySourceSource.Append(row.EntitySource.Source)
+	w.entitySourceExternalID.Append(row.EntitySource.ExternalID)
+	w.entitySourceConfidence.Append(row.EntitySource.Confidence)
+	w.entitySourcePriority.Append(int64(row.EntitySource.Priority))
+	w.entitySourceObservedAt.Append(w.formatTime(row.EntitySource.ObservedAt))
+	w.entitySourceStale.Append(row.EntitySource.Stale)
+	w.entitySourceStaleAt.Append(w.formatTime(row.EntitySource.StaleAt))
+	w.edgeSourceSource.Append(row.EdgeSource.Source)
+	w.edgeSourceExternalID.Append(row.EdgeSource.ExternalID)
+	w.edgeSourceEdgeID.Append(row.EdgeSource.EdgeID)
+	w.edgeSourceConfidence.Append(row.EdgeSource.Confidence)
+	w.edgeSourcePriority.Append(int64(row.EdgeSource.Priority))
+	w.edgeSourceObservedAt.Append(w.formatTime(row.EdgeSource.ObservedAt))
+}
+
+func AppendParquetCommitRow(builder *array.RecordBuilder, tenantID string, key string, commit graph.Commit, hash string, row ParquetCommitRow) {
+	NewParquetCommitRowWriter(builder).Append(tenantID, key, commit, hash, row)
+}
+
+var (
+	cachedParquetCommitSchema = arrow.NewSchema([]arrow.Field{
 		{Name: "tenant_id", Type: arrow.BinaryTypes.String, Nullable: false},
 		{Name: "segment_key", Type: arrow.BinaryTypes.String, Nullable: false},
 		{Name: "commit_tenant_id", Type: arrow.BinaryTypes.String, Nullable: false},
@@ -369,121 +532,220 @@ func ParquetCommitArrowSchema() *arrow.Schema {
 		{Name: "edge_source_priority", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
 		{Name: "edge_source_observed_at", Type: arrow.BinaryTypes.String, Nullable: false},
 	}, nil)
+	cachedParquetCommitDataProps = parquetio.DataWriterProperties(cachedParquetCommitSchema)
+)
+
+func ParquetCommitArrowSchema() *arrow.Schema {
+	return cachedParquetCommitSchema
+}
+
+func ParquetCommitDataWriterProperties() *parquet.WriterProperties {
+	return cachedParquetCommitDataProps
 }
 
 func ParquetCommitColumns(batch arrow.RecordBatch) (parquetCommitColumnSet, error) {
 	var columns parquetCommitColumnSet
 	var err error
-	stringColumns := []struct {
-		target **array.String
-		index  int
-		name   string
-	}{
-		{&columns.tenantID, parquetCommitColumnTenantID, "tenant_id"},
-		{&columns.segmentKey, parquetCommitColumnSegmentKey, "segment_key"},
-		{&columns.commitTenantID, parquetCommitColumnCommitTenantID, "commit_tenant_id"},
-		{&columns.commitID, parquetCommitColumnCommitID, "commit_id"},
-		{&columns.createdAt, parquetCommitColumnCreatedAt, "created_at"},
-		{&columns.contentHash, parquetCommitColumnContentHash, "content_hash"},
-		{&columns.rowKind, parquetCommitColumnRowKind, "row_kind"},
-		{&columns.componentKind, parquetCommitColumnComponentKind, "component_kind"},
-		{&columns.entryKey, parquetCommitColumnEntryKey, "entry_key"},
-		{&columns.valueKind, parquetCommitColumnValueKind, "value_kind"},
-		{&columns.stringValue, parquetCommitColumnStringValue, "string_value"},
-		{&columns.id, parquetCommitColumnID, "id"},
-		{&columns.name, parquetCommitColumnName, "name"},
-		{&columns.displayName, parquetCommitColumnDisplayName, "display_name"},
-		{&columns.kindName, parquetCommitColumnKindName, "kind"},
-		{&columns.typeName, parquetCommitColumnTypeName, "type"},
-		{&columns.fieldType, parquetCommitColumnFieldType, "field_type"},
-		{&columns.source, parquetCommitColumnSource, "source"},
-		{&columns.externalID, parquetCommitColumnExternalID, "external_id"},
-		{&columns.from, parquetCommitColumnFrom, "from"},
-		{&columns.to, parquetCommitColumnTo, "to"},
-		{&columns.targetID, parquetCommitColumnTargetID, "target_id"},
-		{&columns.sourceID, parquetCommitColumnSourceID, "source_id"},
-		{&columns.reason, parquetCommitColumnReason, "reason"},
-		{&columns.action, parquetCommitColumnAction, "action"},
-		{&columns.strategy, parquetCommitColumnStrategy, "strategy"},
-		{&columns.reverseName, parquetCommitColumnReverseName, "reverse_name"},
-		{&columns.fromKind, parquetCommitColumnFromKind, "from_kind"},
-		{&columns.toKind, parquetCommitColumnToKind, "to_kind"},
-		{&columns.cardinality, parquetCommitColumnCardinality, "cardinality"},
-		{&columns.impactDirection, parquetCommitColumnImpactDirection, "impact_direction"},
-		{&columns.splitFrom, parquetCommitColumnSplitFrom, "split_from"},
-		{&columns.createdAtValue, parquetCommitColumnCreatedAtValue, "created_at_value"},
-		{&columns.updatedAtValue, parquetCommitColumnUpdatedAtValue, "updated_at_value"},
-		{&columns.fieldSourceSource, parquetCommitColumnFieldSourceSource, "field_source_source"},
-		{&columns.fieldSourceUpdatedAt, parquetCommitColumnFieldSourceUpdatedAt, "field_source_updated_at"},
-		{&columns.entitySourceSource, parquetCommitColumnEntitySourceSource, "entity_source_source"},
-		{&columns.entitySourceExternalID, parquetCommitColumnEntitySourceExternalID, "entity_source_external_id"},
-		{&columns.entitySourceObservedAt, parquetCommitColumnEntitySourceObservedAt, "entity_source_observed_at"},
-		{&columns.entitySourceStaleAt, parquetCommitColumnEntitySourceStaleAt, "entity_source_stale_at"},
-		{&columns.edgeSourceSource, parquetCommitColumnEdgeSourceSource, "edge_source_source"},
-		{&columns.edgeSourceExternalID, parquetCommitColumnEdgeSourceExternalID, "edge_source_external_id"},
-		{&columns.edgeSourceEdgeID, parquetCommitColumnEdgeSourceEdgeID, "edge_source_edge_id"},
-		{&columns.edgeSourceObservedAt, ParquetCommitColumnEdgeSourceObservedAt, "edge_source_observed_at"},
+	if columns.tenantID, err = parquetio.StringColumn(batch, parquetCommitColumnTenantID, "tenant_id"); err != nil {
+		return columns, err
 	}
-	for _, item := range stringColumns {
-		if *item.target, err = parquetio.StringColumn(batch, item.index, item.name); err != nil {
-			return columns, err
-		}
+	if columns.segmentKey, err = parquetio.StringColumn(batch, parquetCommitColumnSegmentKey, "segment_key"); err != nil {
+		return columns, err
 	}
-	intColumns := []struct {
-		target **array.Int64
-		index  int
-		name   string
-	}{
-		{&columns.version, parquetCommitColumnVersion, "version"},
-		{&columns.parentOrdinal, parquetCommitColumnParentOrdinal, "parent_ordinal"},
-		{&columns.childOrdinal, parquetCommitColumnChildOrdinal, "child_ordinal"},
-		{&columns.nestedOrdinal, parquetCommitColumnNestedOrdinal, "nested_ordinal"},
-		{&columns.sourcePriority, parquetCommitColumnSourcePriority, "source_priority"},
-		{&columns.versionValue, parquetCommitColumnVersionValue, "version_value"},
-		{&columns.fieldSourcePriority, parquetCommitColumnFieldSourcePriority, "field_source_priority"},
-		{&columns.fieldSourceVersion, parquetCommitColumnFieldSourceVersion, "field_source_version"},
-		{&columns.entitySourcePriority, parquetCommitColumnEntitySourcePriority, "entity_source_priority"},
-		{&columns.edgeSourcePriority, parquetCommitColumnEdgeSourcePriority, "edge_source_priority"},
+	if columns.commitTenantID, err = parquetio.StringColumn(batch, parquetCommitColumnCommitTenantID, "commit_tenant_id"); err != nil {
+		return columns, err
 	}
-	for _, item := range intColumns {
-		if *item.target, err = parquetio.Int64Column(batch, item.index, item.name); err != nil {
-			return columns, err
-		}
+	if columns.commitID, err = parquetio.StringColumn(batch, parquetCommitColumnCommitID, "commit_id"); err != nil {
+		return columns, err
 	}
-	boolColumns := []struct {
-		target **array.Boolean
-		index  int
-		name   string
-	}{
-		{&columns.boolValue, parquetCommitColumnBoolValue, "bool_value"},
-		{&columns.required, parquetCommitColumnRequired, "required"},
-		{&columns.indexed, parquetCommitColumnIndexed, "indexed"},
-		{&columns.unique, parquetCommitColumnUnique, "unique"},
-		{&columns.directed, parquetCommitColumnDirected, "directed"},
-		{&columns.allowCrossKind, parquetCommitColumnAllowCrossKind, "allow_cross_kind"},
-		{&columns.standard, parquetCommitColumnStandard, "standard"},
-		{&columns.entitySourceStale, parquetCommitColumnEntitySourceStale, "entity_source_stale"},
+	if columns.createdAt, err = parquetio.StringColumn(batch, parquetCommitColumnCreatedAt, "created_at"); err != nil {
+		return columns, err
 	}
-	for _, item := range boolColumns {
-		if *item.target, err = parquetio.BoolColumn(batch, item.index, item.name); err != nil {
-			return columns, err
-		}
+	if columns.contentHash, err = parquetio.StringColumn(batch, parquetCommitColumnContentHash, "content_hash"); err != nil {
+		return columns, err
 	}
-	floatColumns := []struct {
-		target **array.Float64
-		index  int
-		name   string
-	}{
-		{&columns.floatValue, parquetCommitColumnFloatValue, "float_value"},
-		{&columns.confidence, parquetCommitColumnConfidence, "confidence"},
-		{&columns.fieldSourceConfidence, parquetCommitColumnFieldSourceConfidence, "field_source_confidence"},
-		{&columns.entitySourceConfidence, parquetCommitColumnEntitySourceConfidence, "entity_source_confidence"},
-		{&columns.edgeSourceConfidence, parquetCommitColumnEdgeSourceConfidence, "edge_source_confidence"},
+	if columns.rowKind, err = parquetio.StringColumn(batch, parquetCommitColumnRowKind, "row_kind"); err != nil {
+		return columns, err
 	}
-	for _, item := range floatColumns {
-		if *item.target, err = parquetio.Float64Column(batch, item.index, item.name); err != nil {
-			return columns, err
-		}
+	if columns.componentKind, err = parquetio.StringColumn(batch, parquetCommitColumnComponentKind, "component_kind"); err != nil {
+		return columns, err
+	}
+	if columns.entryKey, err = parquetio.StringColumn(batch, parquetCommitColumnEntryKey, "entry_key"); err != nil {
+		return columns, err
+	}
+	if columns.valueKind, err = parquetio.StringColumn(batch, parquetCommitColumnValueKind, "value_kind"); err != nil {
+		return columns, err
+	}
+	if columns.stringValue, err = parquetio.StringColumn(batch, parquetCommitColumnStringValue, "string_value"); err != nil {
+		return columns, err
+	}
+	if columns.id, err = parquetio.StringColumn(batch, parquetCommitColumnID, "id"); err != nil {
+		return columns, err
+	}
+	if columns.name, err = parquetio.StringColumn(batch, parquetCommitColumnName, "name"); err != nil {
+		return columns, err
+	}
+	if columns.displayName, err = parquetio.StringColumn(batch, parquetCommitColumnDisplayName, "display_name"); err != nil {
+		return columns, err
+	}
+	if columns.kindName, err = parquetio.StringColumn(batch, parquetCommitColumnKindName, "kind"); err != nil {
+		return columns, err
+	}
+	if columns.typeName, err = parquetio.StringColumn(batch, parquetCommitColumnTypeName, "type"); err != nil {
+		return columns, err
+	}
+	if columns.fieldType, err = parquetio.StringColumn(batch, parquetCommitColumnFieldType, "field_type"); err != nil {
+		return columns, err
+	}
+	if columns.source, err = parquetio.StringColumn(batch, parquetCommitColumnSource, "source"); err != nil {
+		return columns, err
+	}
+	if columns.externalID, err = parquetio.StringColumn(batch, parquetCommitColumnExternalID, "external_id"); err != nil {
+		return columns, err
+	}
+	if columns.from, err = parquetio.StringColumn(batch, parquetCommitColumnFrom, "from"); err != nil {
+		return columns, err
+	}
+	if columns.to, err = parquetio.StringColumn(batch, parquetCommitColumnTo, "to"); err != nil {
+		return columns, err
+	}
+	if columns.targetID, err = parquetio.StringColumn(batch, parquetCommitColumnTargetID, "target_id"); err != nil {
+		return columns, err
+	}
+	if columns.sourceID, err = parquetio.StringColumn(batch, parquetCommitColumnSourceID, "source_id"); err != nil {
+		return columns, err
+	}
+	if columns.reason, err = parquetio.StringColumn(batch, parquetCommitColumnReason, "reason"); err != nil {
+		return columns, err
+	}
+	if columns.action, err = parquetio.StringColumn(batch, parquetCommitColumnAction, "action"); err != nil {
+		return columns, err
+	}
+	if columns.strategy, err = parquetio.StringColumn(batch, parquetCommitColumnStrategy, "strategy"); err != nil {
+		return columns, err
+	}
+	if columns.reverseName, err = parquetio.StringColumn(batch, parquetCommitColumnReverseName, "reverse_name"); err != nil {
+		return columns, err
+	}
+	if columns.fromKind, err = parquetio.StringColumn(batch, parquetCommitColumnFromKind, "from_kind"); err != nil {
+		return columns, err
+	}
+	if columns.toKind, err = parquetio.StringColumn(batch, parquetCommitColumnToKind, "to_kind"); err != nil {
+		return columns, err
+	}
+	if columns.cardinality, err = parquetio.StringColumn(batch, parquetCommitColumnCardinality, "cardinality"); err != nil {
+		return columns, err
+	}
+	if columns.impactDirection, err = parquetio.StringColumn(batch, parquetCommitColumnImpactDirection, "impact_direction"); err != nil {
+		return columns, err
+	}
+	if columns.splitFrom, err = parquetio.StringColumn(batch, parquetCommitColumnSplitFrom, "split_from"); err != nil {
+		return columns, err
+	}
+	if columns.createdAtValue, err = parquetio.StringColumn(batch, parquetCommitColumnCreatedAtValue, "created_at_value"); err != nil {
+		return columns, err
+	}
+	if columns.updatedAtValue, err = parquetio.StringColumn(batch, parquetCommitColumnUpdatedAtValue, "updated_at_value"); err != nil {
+		return columns, err
+	}
+	if columns.fieldSourceSource, err = parquetio.StringColumn(batch, parquetCommitColumnFieldSourceSource, "field_source_source"); err != nil {
+		return columns, err
+	}
+	if columns.fieldSourceUpdatedAt, err = parquetio.StringColumn(batch, parquetCommitColumnFieldSourceUpdatedAt, "field_source_updated_at"); err != nil {
+		return columns, err
+	}
+	if columns.entitySourceSource, err = parquetio.StringColumn(batch, parquetCommitColumnEntitySourceSource, "entity_source_source"); err != nil {
+		return columns, err
+	}
+	if columns.entitySourceExternalID, err = parquetio.StringColumn(batch, parquetCommitColumnEntitySourceExternalID, "entity_source_external_id"); err != nil {
+		return columns, err
+	}
+	if columns.entitySourceObservedAt, err = parquetio.StringColumn(batch, parquetCommitColumnEntitySourceObservedAt, "entity_source_observed_at"); err != nil {
+		return columns, err
+	}
+	if columns.entitySourceStaleAt, err = parquetio.StringColumn(batch, parquetCommitColumnEntitySourceStaleAt, "entity_source_stale_at"); err != nil {
+		return columns, err
+	}
+	if columns.edgeSourceSource, err = parquetio.StringColumn(batch, parquetCommitColumnEdgeSourceSource, "edge_source_source"); err != nil {
+		return columns, err
+	}
+	if columns.edgeSourceExternalID, err = parquetio.StringColumn(batch, parquetCommitColumnEdgeSourceExternalID, "edge_source_external_id"); err != nil {
+		return columns, err
+	}
+	if columns.edgeSourceEdgeID, err = parquetio.StringColumn(batch, parquetCommitColumnEdgeSourceEdgeID, "edge_source_edge_id"); err != nil {
+		return columns, err
+	}
+	if columns.edgeSourceObservedAt, err = parquetio.StringColumn(batch, ParquetCommitColumnEdgeSourceObservedAt, "edge_source_observed_at"); err != nil {
+		return columns, err
+	}
+	if columns.version, err = parquetio.Int64Column(batch, parquetCommitColumnVersion, "version"); err != nil {
+		return columns, err
+	}
+	if columns.parentOrdinal, err = parquetio.Int64Column(batch, parquetCommitColumnParentOrdinal, "parent_ordinal"); err != nil {
+		return columns, err
+	}
+	if columns.childOrdinal, err = parquetio.Int64Column(batch, parquetCommitColumnChildOrdinal, "child_ordinal"); err != nil {
+		return columns, err
+	}
+	if columns.nestedOrdinal, err = parquetio.Int64Column(batch, parquetCommitColumnNestedOrdinal, "nested_ordinal"); err != nil {
+		return columns, err
+	}
+	if columns.sourcePriority, err = parquetio.Int64Column(batch, parquetCommitColumnSourcePriority, "source_priority"); err != nil {
+		return columns, err
+	}
+	if columns.versionValue, err = parquetio.Int64Column(batch, parquetCommitColumnVersionValue, "version_value"); err != nil {
+		return columns, err
+	}
+	if columns.fieldSourcePriority, err = parquetio.Int64Column(batch, parquetCommitColumnFieldSourcePriority, "field_source_priority"); err != nil {
+		return columns, err
+	}
+	if columns.fieldSourceVersion, err = parquetio.Int64Column(batch, parquetCommitColumnFieldSourceVersion, "field_source_version"); err != nil {
+		return columns, err
+	}
+	if columns.entitySourcePriority, err = parquetio.Int64Column(batch, parquetCommitColumnEntitySourcePriority, "entity_source_priority"); err != nil {
+		return columns, err
+	}
+	if columns.edgeSourcePriority, err = parquetio.Int64Column(batch, parquetCommitColumnEdgeSourcePriority, "edge_source_priority"); err != nil {
+		return columns, err
+	}
+	if columns.boolValue, err = parquetio.BoolColumn(batch, parquetCommitColumnBoolValue, "bool_value"); err != nil {
+		return columns, err
+	}
+	if columns.required, err = parquetio.BoolColumn(batch, parquetCommitColumnRequired, "required"); err != nil {
+		return columns, err
+	}
+	if columns.indexed, err = parquetio.BoolColumn(batch, parquetCommitColumnIndexed, "indexed"); err != nil {
+		return columns, err
+	}
+	if columns.unique, err = parquetio.BoolColumn(batch, parquetCommitColumnUnique, "unique"); err != nil {
+		return columns, err
+	}
+	if columns.directed, err = parquetio.BoolColumn(batch, parquetCommitColumnDirected, "directed"); err != nil {
+		return columns, err
+	}
+	if columns.allowCrossKind, err = parquetio.BoolColumn(batch, parquetCommitColumnAllowCrossKind, "allow_cross_kind"); err != nil {
+		return columns, err
+	}
+	if columns.standard, err = parquetio.BoolColumn(batch, parquetCommitColumnStandard, "standard"); err != nil {
+		return columns, err
+	}
+	if columns.entitySourceStale, err = parquetio.BoolColumn(batch, parquetCommitColumnEntitySourceStale, "entity_source_stale"); err != nil {
+		return columns, err
+	}
+	if columns.floatValue, err = parquetio.Float64Column(batch, parquetCommitColumnFloatValue, "float_value"); err != nil {
+		return columns, err
+	}
+	if columns.confidence, err = parquetio.Float64Column(batch, parquetCommitColumnConfidence, "confidence"); err != nil {
+		return columns, err
+	}
+	if columns.fieldSourceConfidence, err = parquetio.Float64Column(batch, parquetCommitColumnFieldSourceConfidence, "field_source_confidence"); err != nil {
+		return columns, err
+	}
+	if columns.entitySourceConfidence, err = parquetio.Float64Column(batch, parquetCommitColumnEntitySourceConfidence, "entity_source_confidence"); err != nil {
+		return columns, err
+	}
+	if columns.edgeSourceConfidence, err = parquetio.Float64Column(batch, parquetCommitColumnEdgeSourceConfidence, "edge_source_confidence"); err != nil {
+		return columns, err
 	}
 	return columns, nil
 }

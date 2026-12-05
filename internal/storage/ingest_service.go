@@ -213,6 +213,7 @@ type ingestPending struct {
 }
 
 type ingestAcceptFlight struct {
+	tenantID  string
 	digest    string
 	done      chan struct{}
 	err       error
@@ -344,21 +345,45 @@ func OpenIngestService(store IngestStore, config IngestServiceConfig) (*IngestSe
 }
 
 func (s *IngestService) FlushTenant(ctx context.Context, tenantID string) error {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return ErrIngestWALClosed
-	}
-	pending := make([]*ingestPending, 0)
+	var pending []*ingestPending
 	var throughLSN uint64
-	for _, item := range s.active {
-		if item.envelope.TenantID != tenantID {
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return ErrIngestWALClosed
+		}
+		var accepting []<-chan struct{}
+		for _, flight := range s.accepting {
+			if flight != nil && flight.tenantID == tenantID {
+				accepting = append(accepting, flight.done)
+			}
+		}
+		if len(accepting) > 0 {
+			s.mu.Unlock()
+			for _, done := range accepting {
+				select {
+				case <-done:
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-s.runCtx.Done():
+					return ErrIngestWALClosed
+				}
+			}
 			continue
 		}
-		pending = append(pending, item)
-		throughLSN = max(throughLSN, item.acceptedLSN)
+		pending = pending[:0]
+		throughLSN = 0
+		for _, item := range s.active {
+			if item.envelope.TenantID != tenantID {
+				continue
+			}
+			pending = append(pending, item)
+			throughLSN = max(throughLSN, item.acceptedLSN)
+		}
+		s.mu.Unlock()
+		break
 	}
-	s.mu.Unlock()
 	if len(pending) == 0 {
 		return nil
 	}

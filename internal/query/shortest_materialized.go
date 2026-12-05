@@ -1,6 +1,11 @@
 package query
 
-import "github.com/SamuelSupe/graphdb/v2/internal/graph"
+import (
+	"fmt"
+	"slices"
+
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+)
 
 type shortestLink struct {
 	id     string
@@ -110,6 +115,9 @@ func (f *shortestFrontier) expand(g *graph.Graph, request Request, budget *budge
 				budget.visited++
 				link, seen := f.links[neighborID]
 				if !seen {
+					if len(next) >= maxTraverseFrontier {
+						return false, fmt.Errorf("%w: traversal frontier limit %d exceeded", ErrLimitExceeded, maxTraverseFrontier)
+					}
 					next = append(next, neighborID)
 				} else if !backwards || link.depth != f.depth ||
 					link.linkEdgeID() < edgeID || link.linkEdgeID() == edgeID && link.id <= id {
@@ -141,6 +149,9 @@ func (f *shortestFrontier) expand(g *graph.Graph, request Request, budget *budge
 			}
 			link, seen := f.links[neighbor.Entity.ID]
 			if !seen {
+				if len(next) >= maxTraverseFrontier {
+					return "", fmt.Errorf("%w: traversal frontier limit %d exceeded", ErrLimitExceeded, maxTraverseFrontier)
+				}
 				next = append(next, neighbor.Entity.ID)
 			} else if !backwards || link.depth != f.depth ||
 				link.linkEdgeID() < neighbor.Edge.ID || link.linkEdgeID() == neighbor.Edge.ID && link.id <= id {
@@ -171,8 +182,8 @@ func joinedShortestPath(g *graph.Graph, meet string, forward, backward map[strin
 		}
 		id = link.id
 	}
-	reverseEntities(path.Entities)
-	reverseEdges(path.Edges)
+	slices.Reverse(path.Entities)
+	slices.Reverse(path.Edges)
 	for link := backward[meet]; link.id != ""; link = backward[link.id] {
 		entity, _ := g.GetEntity(link.id)
 		path.Entities = append(path.Entities, entity)

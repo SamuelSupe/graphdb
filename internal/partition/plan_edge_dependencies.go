@@ -168,7 +168,7 @@ func (l *fragmentLoader) prefetchEdgeLocatorsAndRecords(ids []string, extraDirec
 	for id, loc := range seenEdges {
 		edge, ok := fetched[id]
 		if !ok || edge.ID != loc.ID {
-			return fmt.Errorf("edge locator has no matching primary record")
+			return fmt.Errorf("%w: edge locator has no matching primary record", ErrPartitionCorrupt)
 		}
 		l.edges[edge.ID] = edge
 		if err := l.charge(edge); err != nil {

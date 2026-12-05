@@ -30,7 +30,7 @@ type Router struct {
 	AuthToken            string
 	AdminToken           string
 	RequireTenantScope   bool
-	mu                   sync.Mutex
+	mu                   sync.RWMutex
 	placements           map[string]cachedPlacement
 	placementEpochs      map[string]uint64
 	placementGlobalEpoch uint64
@@ -93,6 +93,11 @@ func hasPathTraversal(u *url.URL) bool {
 	return false
 }
 
+func (r *Router) hasRouterToken(request *http.Request) bool {
+	return r.Client != nil && r.Client.Token != "" &&
+		subtle.ConstantTimeCompare([]byte(request.Header.Get("Authorization")), []byte("Bearer "+r.Client.Token)) == 1
+}
+
 func (r *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	if hasPathTraversal(request.URL) {
 		http.Error(w, "invalid request path", http.StatusBadRequest)
@@ -110,7 +115,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	if request.URL.Path == "/v1/router/drain" || request.URL.Path == "/v1/router/resume" {
-		if request.Method != http.MethodPost || subtle.ConstantTimeCompare([]byte(request.Header.Get("Authorization")), []byte("Bearer "+r.Client.Token)) != 1 {
+		if request.Method != http.MethodPost || !r.hasRouterToken(request) {
 			http.Error(w, "router maintenance requires POST and the router token", http.StatusUnauthorized)
 			return
 		}
@@ -135,7 +140,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	if strings.HasPrefix(authHeader, "Bearer ") {
 		bearerToken = strings.TrimPrefix(authHeader, "Bearer ")
 	}
-	operatorMatch := r.Client.Token != "" && subtle.ConstantTimeCompare([]byte(bearerToken), []byte(r.Client.Token)) == 1
+	operatorMatch := r.Client != nil && r.Client.Token != "" && subtle.ConstantTimeCompare([]byte(bearerToken), []byte(r.Client.Token)) == 1
 	adminMatch := r.AdminToken != "" && subtle.ConstantTimeCompare([]byte(bearerToken), []byte(r.AdminToken)) == 1
 	authMatch := r.AuthToken != "" && subtle.ConstantTimeCompare([]byte(bearerToken), []byte(r.AuthToken)) == 1
 	isAdminCaller := operatorMatch || adminMatch
@@ -153,11 +158,16 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	}
 	if isAdminCaller {
 		request = request.WithContext(storage.WithAdminAuthorized(request.Context()))
+	} else if r.RequireTenantScope && request.Header.Get("X-Tenant-ID") == "" {
+		http.Error(w, "tenant scope header X-Tenant-ID is required", http.StatusForbidden)
+		return
 	}
 	if request.URL.Path == "/v1/tenants" && request.Method == http.MethodGet {
-		if r.RequireTenantScope && request.Header.Get("X-Tenant-ID") == "" && !isAdminCaller {
-			http.Error(w, "tenant scope header X-Tenant-ID is required", http.StatusForbidden)
-			return
+		if scope := request.Header.Get("X-Tenant-ID"); scope != "" {
+			if err := storage.ValidateTenantID(scope); err != nil {
+				http.Error(w, "a valid X-Tenant-ID is required", http.StatusBadRequest)
+				return
+			}
 		}
 		r.listTenants(w, request)
 		return
@@ -181,7 +191,12 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	if create || clone {
 		body, err := io.ReadAll(http.MaxBytesReader(w, request.Body, 1<<20))
 		if err != nil {
-			http.Error(w, "tenant request exceeds its body budget", http.StatusRequestEntityTooLarge)
+			var maxBytes *http.MaxBytesError
+			if errors.As(err, &maxBytes) {
+				http.Error(w, "tenant request exceeds its body budget", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, "failed to read tenant request body", http.StatusBadRequest)
 			return
 		}
 		request.Body = io.NopCloser(bytes.NewReader(body))
@@ -252,19 +267,18 @@ func (r *Router) resolve(ctx context.Context, tenant string) (resolution Resolut
 	if err := ctx.Err(); err != nil {
 		return Resolution{}, err
 	}
-	r.mu.Lock()
+	r.mu.RLock()
 	cached := r.placements[tenant]
-	r.mu.Unlock()
+	startGlobalEpoch := r.placementGlobalEpoch
+	startTenantEpoch := r.placementEpochs[tenant]
+	r.mu.RUnlock()
 	if time.Now().Before(cached.expires) {
 		r.metrics.Event("placement_cache_hit")
 		return cached.resolution, nil
 	}
 	r.metrics.Event("placement_cache_miss")
-	flight := r.placementFlight.DoChan(tenant, func() (any, error) {
-		r.mu.Lock()
-		startGlobalEpoch := r.placementGlobalEpoch
-		startTenantEpoch := r.placementEpochs[tenant]
-		r.mu.Unlock()
+	flightKey := fmt.Sprintf("%s/%d/%d", tenant, startGlobalEpoch, startTenantEpoch)
+	flight := r.placementFlight.DoChan(flightKey, func() (any, error) {
 		lookupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		var res Resolution
@@ -304,7 +318,7 @@ func (r *Router) resolve(ctx context.Context, tenant string) (resolution Resolut
 			if r.placements == nil {
 				r.placements = make(map[string]cachedPlacement)
 			}
-			if len(r.placements) >= 4096 {
+			if _, exists := r.placements[tenant]; !exists && len(r.placements) >= 4096 {
 				oldest := ""
 				var expiry time.Time
 				for id, entry := range r.placements {
@@ -331,9 +345,7 @@ func (r *Router) resolve(ctx context.Context, tenant string) (resolution Resolut
 	}
 }
 
-func (r *Router) forgetPlacement(tenant string) {
-	r.metrics.Event("placement_cache_invalidation")
-	r.mu.Lock()
+func (r *Router) bumpPlacementEpochLocked(tenant string) {
 	if r.placementEpochs == nil {
 		r.placementEpochs = make(map[string]uint64)
 	}
@@ -345,7 +357,31 @@ func (r *Router) forgetPlacement(tenant string) {
 		r.placementGlobalEpoch++
 	} else {
 		r.placementEpochs[tenant]++
-		delete(r.placements, tenant)
+	}
+}
+
+func (r *Router) forgetPlacement(tenant string) {
+	if tenant == "" {
+		return
+	}
+	r.metrics.Event("placement_cache_invalidation")
+	r.mu.Lock()
+	r.bumpPlacementEpochLocked(tenant)
+	delete(r.placements, tenant)
+	r.mu.Unlock()
+	r.placementFlight.Forget(tenant)
+}
+
+func (r *Router) expirePlacement(tenant string) {
+	if tenant == "" {
+		return
+	}
+	r.metrics.Event("placement_cache_invalidation")
+	r.mu.Lock()
+	r.bumpPlacementEpochLocked(tenant)
+	if cached, exists := r.placements[tenant]; exists {
+		cached.expires = time.Time{}
+		r.placements[tenant] = cached
 	}
 	r.mu.Unlock()
 	r.placementFlight.Forget(tenant)
@@ -355,10 +391,12 @@ func (r *Router) assign(ctx context.Context, tenant, shard string) (Resolution, 
 	if err := r.Client.JSON(ctx, r.Catalog, http.MethodPost, "/cluster/action", Action{Operation: "assign", Tenant: tenant, Target: shard}, nil); err != nil {
 		return Resolution{}, err
 	}
+	r.forgetPlacement(tenant)
 	waitCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
+	var lastErr error
 	for {
 		resolution, err := r.resolve(waitCtx, tenant)
 		if err == nil {
@@ -367,8 +405,19 @@ func (r *Router) assign(ctx context.Context, tenant, shard string) (Resolution, 
 			}
 			return resolution, nil
 		}
+		lastErr = err
+		var response *HTTPError
+		if errors.As(err, &response) && response.Status >= 400 && response.Status < 500 && response.Status != http.StatusNotFound && response.Status != http.StatusTooManyRequests {
+			return Resolution{}, err
+		}
 		select {
 		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return Resolution{}, ctx.Err()
+			}
+			if lastErr != nil {
+				return Resolution{}, lastErr
+			}
 			return Resolution{}, waitCtx.Err()
 		case <-ticker.C:
 		}
@@ -386,6 +435,12 @@ type proxyCallState struct {
 }
 
 func (r *Router) reverseProxyFor(origin string, target *url.URL) *httputil.ReverseProxy {
+	r.mu.RLock()
+	if p, ok := r.proxies[origin]; ok {
+		r.mu.RUnlock()
+		return p
+	}
+	r.mu.RUnlock()
 	r.mu.Lock()
 	if p, ok := r.proxies[origin]; ok {
 		r.mu.Unlock()
@@ -422,8 +477,8 @@ func (r *Router) reverseProxyFor(origin string, target *url.URL) *httputil.Rever
 		ModifyResponse: func(response *http.Response) error {
 			state, _ := response.Request.Context().Value(proxyCallKey{}).(*proxyCallState)
 			if state != nil {
-				if response.StatusCode >= 500 && response.StatusCode != http.StatusGatewayTimeout && !isApplication503(response) {
-					r.forgetPlacement(state.tenant)
+				if state.tenant != "" && response.StatusCode >= 500 && response.StatusCode != http.StatusGatewayTimeout && !isApplication503(response) {
+					r.expirePlacement(state.tenant)
 				}
 				if response.StatusCode == http.StatusServiceUnavailable && !isApplication503(response) {
 					r.Client.ForgetLeader(state.shard)
@@ -458,7 +513,9 @@ func (r *Router) reverseProxyFor(origin string, target *url.URL) *httputil.Rever
 				state.err = failure
 				if !errors.Is(failure, context.Canceled) {
 					r.Client.ForgetLeader(state.shard)
-					r.forgetPlacement(state.tenant)
+					if state.tenant != "" {
+						r.expirePlacement(state.tenant)
+					}
 				}
 			}
 			r.metrics.Event("proxy_transport_failure")
@@ -549,7 +606,6 @@ func (r *Router) migrationResponse(ctx context.Context, response *http.Response,
 	if !parsed || rejection.Code != "shard_epoch_changed" || !rejection.Retryable {
 		return nil
 	}
-	r.forgetPlacement(tenant)
 	var resolution Resolution
 	if r.catalogRead(ctx, "/cluster/placement/"+url.PathEscape(tenant), &resolution) != nil || resolution.Placement.State == "active" {
 		return nil
@@ -559,6 +615,9 @@ func (r *Router) migrationResponse(ctx context.Context, response *http.Response,
 	response.StatusCode = http.StatusServiceUnavailable
 	response.Status = "503 Service Unavailable"
 	response.Header.Set("Content-Type", "application/json")
+	response.Header.Set("X-GraphDB-Error-Code", "shard_unavailable")
+	response.Header.Del("Content-Encoding")
+	response.Header.Del("Transfer-Encoding")
 	response.Header.Set("Content-Length", fmt.Sprint(len(body)))
 	response.Header.Set("Retry-After", "1")
 	response.ContentLength = int64(len(body))
@@ -567,7 +626,7 @@ func (r *Router) migrationResponse(ctx context.Context, response *http.Response,
 }
 
 func (r *Router) admin(w http.ResponseWriter, request *http.Request) {
-	if subtle.ConstantTimeCompare([]byte(request.Header.Get("Authorization")), []byte("Bearer "+r.Client.Token)) != 1 {
+	if !r.hasRouterToken(request) {
 		http.Error(w, "cluster administration requires the router token", http.StatusUnauthorized)
 		return
 	}
@@ -614,7 +673,7 @@ func (r *Router) admin(w http.ResponseWriter, request *http.Request) {
 	switch request.URL.Path {
 	case "/v1/cluster/shards":
 		var shard Shard
-		if json.NewDecoder(http.MaxBytesReader(w, request.Body, 1<<20)).Decode(&shard) != nil || shard.Validate() != nil {
+		if strictDecodeJSON(w, request.Body, 1<<20, &shard) != nil || shard.Validate() != nil {
 			http.Error(w, "invalid shard definition", http.StatusBadRequest)
 			return
 		}
@@ -624,7 +683,7 @@ func (r *Router) admin(w http.ResponseWriter, request *http.Request) {
 			Tenant string `json:"tenant_id"`
 			Target string `json:"target"`
 		}
-		if json.NewDecoder(http.MaxBytesReader(w, request.Body, 4096)).Decode(&input) != nil {
+		if strictDecodeJSON(w, request.Body, 4096, &input) != nil {
 			http.Error(w, "invalid placement or move request", http.StatusBadRequest)
 			return
 		}
@@ -647,7 +706,12 @@ func (r *Router) admin(w http.ResponseWriter, request *http.Request) {
 			http.NotFound(w, request)
 			return
 		}
-		tenant := strings.TrimSuffix(strings.TrimPrefix(request.URL.Path, "/v1/cluster/moves/"), "/cancel")
+		rawTenant := strings.TrimSuffix(strings.TrimPrefix(request.URL.EscapedPath(), "/v1/cluster/moves/"), "/cancel")
+		tenant, err := url.PathUnescape(rawTenant)
+		if err != nil || storage.ValidateTenantID(tenant) != nil {
+			http.Error(w, "invalid tenant identifier", http.StatusBadRequest)
+			return
+		}
 		action = Action{Operation: "cancel", Tenant: tenant}
 	}
 	var result json.RawMessage
@@ -676,6 +740,10 @@ func (r *Router) listTenants(w http.ResponseWriter, request *http.Request) {
 	var state Catalog
 	if err := r.Client.JSON(request.Context(), r.Catalog, http.MethodGet, "/cluster/catalog", nil, &state); err != nil {
 		r.writeError(w, err)
+		return
+	}
+	if scope := request.Header.Get("X-Tenant-ID"); scope != "" {
+		r.listScopedTenant(w, request, state, options, scope)
 		return
 	}
 	if options.Limit > 0 {
@@ -709,7 +777,7 @@ func (r *Router) listTenants(w http.ResponseWriter, request *http.Request) {
 			}
 			filtered := make([]storage.TenantInfo, 0, len(result.Tenants))
 			for _, tenant := range result.Tenants {
-				if placement, ok := state.Tenants[tenant.TenantID]; ok && placement.Shard == id {
+				if placement, ok := state.Tenants[tenant.TenantID]; ok && placement.Shard == id && (placement.State == "" || placement.State == "active") {
 					filtered = append(filtered, tenant)
 				}
 			}
@@ -827,10 +895,66 @@ func (r *Router) listTenantPage(w http.ResponseWriter, request *http.Request, st
 	r.writeJSON(w, http.StatusOK, storage.TenantInfoPage{Tenants: items, Total: total, NextCursor: next})
 }
 
+func (r *Router) listScopedTenant(w http.ResponseWriter, request *http.Request, state Catalog, options storage.TenantListOptions, scope string) {
+	writeEmpty := func() {
+		if options.Limit > 0 {
+			r.writeJSON(w, http.StatusOK, storage.TenantInfoPage{Tenants: []storage.TenantInfo{}, Total: 0})
+			return
+		}
+		r.writeJSON(w, http.StatusOK, map[string]any{"tenants": []storage.TenantInfo{}})
+	}
+	p, ok := state.Tenants[scope]
+	if !ok || (p.State != "" && p.State != "active") {
+		writeEmpty()
+		return
+	}
+	shard, ok := state.Shards[p.Shard]
+	if !ok {
+		writeEmpty()
+		return
+	}
+	reqHeader := http.Header{"X-Tenant-ID": {scope}, EpochHeader: {fmt.Sprint(p.Epoch)}}
+	if storage.IsAdminAuthorized(request.Context()) {
+		reqHeader.Set("X-GraphDB-Raft-Admin", "1")
+	}
+	var info storage.TenantInfo
+	err := r.Client.JSON(request.Context(), shard, http.MethodGet, "/cluster/data/v1/tenants/"+url.PathEscape(scope), nil, &info, reqHeader)
+	var response *HTTPError
+	if errors.As(err, &response) && (response.Status == http.StatusNotFound || response.Status == http.StatusConflict) {
+		writeEmpty()
+		return
+	}
+	if err != nil {
+		r.writeError(w, err)
+		return
+	}
+	if options.Limit > 0 {
+		pageIDs, total, next := storage.PageTenantIDs([]string{scope}, options)
+		items := make([]storage.TenantInfo, 0, len(pageIDs))
+		if len(pageIDs) == 1 {
+			items = append(items, info)
+		}
+		r.writeJSON(w, http.StatusOK, storage.TenantInfoPage{Tenants: items, Total: total, NextCursor: next})
+		return
+	}
+	r.writeJSON(w, http.StatusOK, map[string]any{"tenants": []storage.TenantInfo{info}})
+}
+
+func strictDecodeJSON(w http.ResponseWriter, body io.ReadCloser, limit int64, dst any) error {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, body, limit))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		return errors.New("a single JSON value is required")
+	}
+	return nil
+}
+
 func (r *Router) writeJSON(w http.ResponseWriter, status int, value any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(value)
+	graphJSON(w, status, value)
 }
 
 func (r *Router) writeError(w http.ResponseWriter, err error) {
@@ -845,8 +969,24 @@ func (r *Router) writeError(w http.ResponseWriter, err error) {
 			return
 		}
 	}
-	w.Header().Set("Retry-After", "1")
-	r.writeJSON(w, status, map[string]any{"code": "shard_unavailable", "error": err.Error(), "message": err.Error(), "retryable": status >= 500})
+	code := "shard_unavailable"
+	retryable := status >= 500 || status == http.StatusTooManyRequests
+	switch status {
+	case http.StatusBadRequest:
+		code = "bad_request"
+	case http.StatusUnauthorized:
+		code = "unauthorized"
+	case http.StatusForbidden:
+		code = "forbidden"
+	case http.StatusNotFound:
+		code = "not_found"
+	case http.StatusConflict:
+		code = "conflict"
+	}
+	if retryable {
+		w.Header().Set("Retry-After", "1")
+	}
+	r.writeJSON(w, status, map[string]any{"code": code, "error": err.Error(), "message": err.Error(), "retryable": retryable})
 }
 
 // Preserve the router's data and discovery API while requiring the original

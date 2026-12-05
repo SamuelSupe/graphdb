@@ -31,7 +31,7 @@ func (r *Response) StreamMeta(done bool) StreamMeta {
 }
 
 func StreamContextWithOptions(ctx context.Context, g *graph.Graph, request Request, options ExecuteOptions, emit func(any) error) (bool, error) {
-	if !canStreamLazyMatch(request, options) {
+	if !canStreamLazyMatch(g, request, options) {
 		return false, nil
 	}
 	compiled, err := CompileRequest(request)
@@ -64,39 +64,14 @@ func StreamContextWithOptions(ctx context.Context, g *graph.Graph, request Reque
 	}); err != nil {
 		return true, err
 	}
-	var results []Result
-	var nextCursor string
-	page, paged, err := executeFieldIndexPage(g, request, plan, cursor, budget)
-	if err != nil {
-		return true, err
-	}
-	var ids []string
-	var ok bool
-	if !paged {
-		ids, ok, err = candidateIDsForPlan(request, plan, budget)
-		if err != nil {
-			return true, err
-		}
-	}
-	if paged {
-		results, nextCursor = page.Results, page.NextCursor
-	} else if ok {
-		results, nextCursor, err = streamLazyMatch(g, request, cursor, budget, ids)
-	} else if lazyKindScanAvailable(g, request, plan, budget) {
-		if cursor.Order != "" && cursor.Order != lazyEntityPageOrder(budget) {
-			return true, ErrMaterializedFallback
-		}
-		results, nextCursor, err = streamLazyKindMatch(g, request, cursor, budget)
-	} else {
-		return true, ErrIndexUnavailable
-	}
+	response, err := executeStreamLazyPage(g, request, plan, cursor, budget)
 	if err != nil {
 		return true, err
 	}
 	if err := emit(StreamMeta{Version: g.Version, Plan: streamPlan(plan, request), Stream: true}); err != nil {
 		return true, err
 	}
-	for _, result := range results {
+	for _, result := range response.Results {
 		if err := emit(result); err != nil {
 			return true, err
 		}
@@ -104,15 +79,43 @@ func StreamContextWithOptions(ctx context.Context, g *graph.Graph, request Reque
 	stats := budget.stats()
 	return true, emit(StreamMeta{
 		Version:    g.Version,
-		NextCursor: nextCursor,
+		NextCursor: response.NextCursor,
 		Stats:      &stats,
 		Profile:    budget.profile(),
 		Done:       true,
 	})
 }
 
-func canStreamLazyMatch(request Request, options ExecuteOptions) bool {
+func executeStreamLazyPage(g *graph.Graph, request Request, plan Plan, cursor cursorState, budget *budget) (Response, error) {
+	if page, paged, err := executeFieldIndexPage(g, request, plan, cursor, budget); paged || err != nil {
+		return page, err
+	}
+	var ids []string
+	var ok bool
+	var err error
+	if err := budget.measure(matchOperatorName(plan), plan.Index, plan.EstimatedCost, func() (int, error) {
+		ids, ok, err = candidateIDsForPlan(request, plan, budget)
+		return len(ids), err
+	}); err != nil {
+		return Response{}, err
+	}
+	if ok {
+		return pageMatchedIDs(g, request, cursor, budget, ids)
+	}
+	if lazyKindScanAvailable(g, request, plan, budget) {
+		if cursor.Order != "" && cursor.Order != lazyEntityPageOrder(budget) {
+			return Response{}, ErrMaterializedFallback
+		}
+		return executeLazyKindPage(g, request, plan, cursor, budget)
+	}
+	return Response{}, ErrIndexUnavailable
+}
+
+func canStreamLazyMatch(g *graph.Graph, request Request, options ExecuteOptions) bool {
 	if request.Op == "explain" {
+		return false
+	}
+	if g != nil && g.Entities.Len() > 0 {
 		return false
 	}
 	target := lazyTarget(request)
@@ -123,116 +126,6 @@ func canStreamLazyMatch(request Request, options ExecuteOptions) bool {
 		options.IndexLookup != nil &&
 		options.EntityLookup != nil &&
 		SupportsLazyRead(request, options.PlannerStats)
-}
-
-func streamLazyMatch(g *graph.Graph, request Request, cursor cursorState, budget *budget, ids []string) ([]Result, string, error) {
-	order := matchPageOrder(cursor, EntityPageOrderIdentity)
-	ids = orderEntityIDs(ids, order)
-	limit := normalizedLimit(request.Limit)
-	results := make([]Result, 0, limit)
-	seen := 0
-	pastCursor := cursor.After == ""
-	cursorID, skipByID := cursorEntityID(cursor)
-	last := ""
-	for _, id := range ids {
-		if skipByID && !pastCursor {
-			if id != cursorID {
-				continue
-			}
-			if err := confirmCursorEntity(g, id, request, cursor, budget); err != nil {
-				return nil, "", err
-			}
-			pastCursor = true
-			continue
-		}
-		entity, ok, err := materializeEntity(g, id, request, budget)
-		if err != nil {
-			return nil, "", err
-		}
-		if !ok {
-			if lazyExecution(g, budget) && !budget.authoritativeEntities {
-				return nil, "", ErrMaterializedFallback
-			}
-			continue
-		}
-		if err := budget.add(1); err != nil {
-			return nil, "", err
-		}
-		budget.scanned++
-		if !requestEntityMatches(&request, &entity) || !budget.allowsEntity(entity) {
-			continue
-		}
-		result := Result{Entity: &entity}
-		identity := resultIdentity(result)
-		if cursor.Legacy && seen < cursor.Offset {
-			seen++
-			continue
-		}
-		if !pastCursor {
-			pastCursor = identity == cursor.After
-			continue
-		}
-		if len(results) >= limit {
-			budget.returned = len(results)
-			budget.truncated = last != ""
-			return results, encodeCursor(cursorState{
-				Version: g.Version,
-				After:   last,
-				Query:   cursorQueryHash(request),
-				Order:   order,
-			}), nil
-		}
-		applyProjection(&result, request.Project)
-		results = append(results, result)
-		last = identity
-		seen++
-	}
-	if !cursor.Legacy && cursor.After != "" && !pastCursor {
-		return nil, "", invalidCursorAfter(cursor)
-	}
-	budget.returned = len(results)
-	return results, "", nil
-}
-
-func streamLazyKindMatch(g *graph.Graph, request Request, cursor cursorState, budget *budget) ([]Result, string, error) {
-	order := lazyEntityPageOrder(budget)
-	results := make([]Result, 0, normalizedLimit(request.Limit))
-	state := newMatchPageState(cursor)
-	afterID, hasAfter := cursorEntityID(cursor)
-	if !cursor.Legacy && cursor.After != "" && !hasAfter {
-		return nil, "", invalidCursorAfter(cursor)
-	}
-	ok, err := visitLazyKindScanEntities(request, budget, afterID, func(entity graph.Entity) (bool, error) {
-		if hasAfter && !state.pastCursor && entity.ID != afterID {
-			return false, invalidCursorAfter(cursor)
-		}
-		stop, err := appendPageMatch(&results, entity, request, cursor, state, budget)
-		if err != nil {
-			return false, err
-		}
-		return !stop, nil
-	})
-	if err != nil {
-		return nil, "", err
-	}
-	if !ok {
-		return nil, "", ErrIndexUnavailable
-	}
-	if err := validatePageCursor(cursor, state); err != nil {
-		return nil, "", err
-	}
-	next := ""
-	if state.hasNext && len(results) > 0 {
-		next = encodeCursor(cursorState{
-			Version: g.Version,
-			After:   resultIdentity(results[len(results)-1]),
-			Query:   cursorQueryHash(request),
-			Order:   order,
-		})
-	}
-	budget.returned = len(results)
-	budget.truncated = next != ""
-	return results, next, nil
 }
 
 func candidateIDsForPlan(request Request, plan Plan, budget *budget) ([]string, bool, error) {

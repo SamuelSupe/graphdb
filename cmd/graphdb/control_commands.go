@@ -81,26 +81,12 @@ func waitForIndexTask(
 	store *storage.TenantStore,
 	task storage.IndexTask,
 ) (storage.IndexTask, error) {
-	ticker := time.NewTicker(cliTaskPollInterval)
-	defer ticker.Stop()
-	for {
-		switch task.Status {
-		case storage.TaskStatusSucceeded,
-			storage.TaskStatusFailed,
-			storage.TaskStatusCanceled:
-			return task, nil
-		}
-		select {
-		case <-ctx.Done():
-			return storage.IndexTask{}, ctx.Err()
-		case <-ticker.C:
-			var err error
-			task, err = store.GetIndexTask(ctx, task.TenantID, task.ID)
-			if err != nil {
-				return storage.IndexTask{}, err
-			}
-		}
-	}
+	return waitForTerminalTask(ctx, task,
+		func(t storage.IndexTask) string { return t.Status },
+		func(ctx context.Context) (storage.IndexTask, error) {
+			return store.GetIndexTask(ctx, task.TenantID, task.ID)
+		},
+	)
 }
 
 func printFinishedIndexDefinitionResult(result storage.IndexDefinitionResult) error {

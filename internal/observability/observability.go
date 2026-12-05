@@ -12,7 +12,7 @@ type Observability struct {
 	Logger             *Logger
 	SlowQueryThreshold time.Duration
 
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	tenants map[string]struct{}
 }
 
@@ -27,6 +27,12 @@ func New(out io.Writer, slowQueryThreshold time.Duration) *Observability {
 
 func (o *Observability) RegisterTenant(tenantID string) {
 	if o == nil || tenantID == "" {
+		return
+	}
+	o.mu.RLock()
+	_, exists := o.tenants[tenantID]
+	o.mu.RUnlock()
+	if exists {
 		return
 	}
 	o.mu.Lock()
@@ -54,8 +60,8 @@ func (o *Observability) HasTenant(tenantID string) bool {
 	if o == nil {
 		return false
 	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
+	o.mu.RLock()
+	defer o.mu.RUnlock()
 	_, ok := o.tenants[tenantID]
 	return ok
 }
@@ -64,8 +70,8 @@ func (o *Observability) Tenants() []string {
 	if o == nil {
 		return nil
 	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
+	o.mu.RLock()
+	defer o.mu.RUnlock()
 	values := make([]string, 0, len(o.tenants))
 	for tenantID := range o.tenants {
 		values = append(values, tenantID)
@@ -103,6 +109,9 @@ func (o *Observability) checkKnownTenantIndexes(ctx context.Context, check func(
 		}
 		status, issues, err := check(ctx, tenantID)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			if o.Logger != nil {
 				o.Logger.Error("index_health_check_failed", map[string]any{"tenant": tenantID, "error": err.Error()})
 			}

@@ -172,7 +172,9 @@ func (s *FileStore) listLoosePageMatching(ctx context.Context, prefix, after str
 			if err != nil {
 				return err
 			}
-			sort.Slice(entries, func(i, j int) bool { return name(entries[i]) < name(entries[j]) })
+			sort.Slice(entries, func(i, j int) bool {
+				return compareDirEntry(entries[i], entries[j]) < 0
+			})
 			directories.set(dir, entries)
 		}
 		relDir, err := filepath.Rel(root, dir)
@@ -243,4 +245,45 @@ func (s *FileStore) listLoosePageMatching(ctx context.Context, prefix, after str
 		return items[:limit], items[limit-1].Key, nil
 	}
 	return items, "", nil
+}
+
+func compareDirEntry(a, b os.DirEntry) int {
+	na, nb := a.Name(), b.Name()
+	da, db := a.IsDir(), b.IsDir()
+	la, lb := len(na), len(nb)
+	minLen := min(la, lb)
+	if na[:minLen] != nb[:minLen] {
+		return strings.Compare(na[:minLen], nb[:minLen])
+	}
+	if la == lb {
+		if da == db {
+			return 0
+		}
+		if da {
+			return 1
+		}
+		return -1
+	}
+	if la < lb {
+		if da {
+			if '/' < nb[la] {
+				return -1
+			}
+			if '/' > nb[la] {
+				return 1
+			}
+			return -1
+		}
+		return -1
+	}
+	if db {
+		if na[lb] < '/' {
+			return -1
+		}
+		if na[lb] > '/' {
+			return 1
+		}
+		return 1
+	}
+	return 1
 }

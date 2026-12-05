@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"sort"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/storage"
@@ -56,9 +57,57 @@ func (s Store) exportReachablePages(ctx context.Context, state DataState, raw st
 		}
 	}
 	tree := s.Tree(state.Tenant, state.Generation, state.Partition)
+	tree.cache = &treeReadCache{}
 	out := PageExport{}
 	bytes := 0
 	seen := map[string]bool{}
+	treeContainsRef := func(root, target Root) (bool, error) {
+		cur := root
+		for depth := 0; cur.Hash != ""; depth++ {
+			if cur == target {
+				return true, nil
+			}
+			if depth > 32 {
+				return false, ErrPartitionCorrupt
+			}
+			if target.First < cur.First || target.Last > cur.Last {
+				return false, nil
+			}
+			p, err := tree.load(ctx, cur)
+			if err != nil {
+				return false, err
+			}
+			if len(p.Children) == 0 {
+				return false, nil
+			}
+			i := sort.Search(len(p.Children), func(i int) bool { return p.Children[i].Last >= target.First })
+			if i == len(p.Children) || target.First < p.Children[i].First || target.Last > p.Children[i].Last {
+				return false, nil
+			}
+			cur = p.Children[i]
+		}
+		return false, nil
+	}
+	seenInPriorViews := func(viewIdx int, target Root) (bool, error) {
+		if viewIdx == 0 || target.Hash == "" {
+			return false, nil
+		}
+		// Always check view 0 (the newest root) plus up to 16 immediately preceding views.
+		start := max(0, viewIdx-16)
+		if start > 0 {
+			found, err := treeContainsRef(state.CaptureViews[0], target)
+			if err != nil || found {
+				return found, err
+			}
+		}
+		for prev := viewIdx - 1; prev >= start; prev-- {
+			found, err := treeContainsRef(state.CaptureViews[prev], target)
+			if err != nil || found {
+				return found, err
+			}
+		}
+		return false, nil
+	}
 	for index := cursor.Root; index < len(state.CaptureViews); index++ {
 		var visit func(Root, []int, []int) error
 		visit = func(root Root, path, seek []int) error {
@@ -71,14 +120,31 @@ func (s Store) exportReachablePages(ctx context.Context, state DataState, raw st
 			if len(path) > 32 {
 				return ErrPartitionCorrupt
 			}
-			if len(seek) == 0 && seen[root.Hash] {
-				return nil
-			}
-			page, data, err := tree.loadWithData(ctx, root)
-			if err != nil {
-				return err
-			}
 			if len(seek) == 0 {
+				if seen[root.Hash] {
+					return nil
+				}
+				if prior, err := seenInPriorViews(index, root); err != nil {
+					return err
+				} else if prior {
+					seen[root.Hash] = true
+					return nil
+				}
+			}
+			var page treePage
+			if len(seek) != 0 {
+				var err error
+				page, err = tree.load(ctx, root)
+				if err != nil {
+					return err
+				}
+			} else {
+				var data []byte
+				var err error
+				page, data, err = tree.loadWithData(ctx, root)
+				if err != nil {
+					return err
+				}
 				if len(out.Objects) >= moveBatchPages || (bytes+len(data) > moveBatchBytes && len(out.Objects) > 0) {
 					next, _ := json.Marshal(movePageCursor{Root: index, Path: path})
 					out.Next = base64.RawURLEncoding.EncodeToString(next)

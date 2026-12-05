@@ -2,11 +2,8 @@ package partition
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 )
 
 type metadataEnvelope struct {
@@ -15,28 +12,35 @@ type metadataEnvelope struct {
 }
 
 func (s Store) journalObjects(ctx context.Context, keys ...string) error {
-	if files, ok := s.Objects.(*storage.FileStore); ok && len(keys) > 1 {
+	if files, ok := s.Objects.(interface {
+		JournalReplicatedObjects(context.Context, []string) error
+	}); ok && len(keys) > 1 {
 		return files.JournalReplicatedObjects(ctx, keys)
 	}
 	return nil
 }
 
 func (s Store) load(ctx context.Context, key string, value any) error {
+	_, _, err := s.loadRaw(ctx, key, value)
+	return err
+}
+
+func (s Store) loadRaw(ctx context.Context, key string, value any) ([]byte, string, error) {
 	data, err := s.Objects.Get(ctx, key)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	var envelope metadataEnvelope
 	if err := json.Unmarshal(data, &envelope); err != nil {
-		return fmt.Errorf("%w: malformed graph metadata in %q: %v", ErrPartitionCorrupt, key, err)
+		return nil, "", fmt.Errorf("%w: malformed graph metadata in %q: %v", ErrPartitionCorrupt, key, err)
 	}
-	if !validDigest(envelope.Digest) || fmt.Sprintf("%x", sha256.Sum256(envelope.Data)) != envelope.Digest {
-		return fmt.Errorf("%w: graph metadata checksum mismatch in %q", ErrPartitionCorrupt, key)
+	if !validDigest(envelope.Digest) || sha256Hex(envelope.Data) != envelope.Digest {
+		return nil, "", fmt.Errorf("%w: graph metadata checksum mismatch in %q", ErrPartitionCorrupt, key)
 	}
 	if err := json.Unmarshal(envelope.Data, value); err != nil {
-		return fmt.Errorf("%w: malformed graph record in %q: %v", ErrPartitionCorrupt, key, err)
+		return nil, "", fmt.Errorf("%w: malformed graph record in %q: %v", ErrPartitionCorrupt, key, err)
 	}
-	return nil
+	return envelope.Data, envelope.Digest, nil
 }
 
 func (s Store) save(ctx context.Context, key string, value any) error {
@@ -44,7 +48,7 @@ func (s Store) save(ctx context.Context, key string, value any) error {
 	if err != nil {
 		return err
 	}
-	encoded, err := json.Marshal(metadataEnvelope{Digest: fmt.Sprintf("%x", sha256.Sum256(data)), Data: data})
+	encoded, err := json.Marshal(metadataEnvelope{Digest: sha256Hex(data), Data: data})
 	if err != nil {
 		return err
 	}

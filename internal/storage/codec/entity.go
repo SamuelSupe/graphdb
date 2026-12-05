@@ -2,6 +2,7 @@ package codec
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
@@ -18,23 +19,27 @@ const (
 	EntityPageRowExistenceSource = "existence_source"
 )
 
+func NormalizeDecodedEntityInPlace(entity *graph.Entity) {
+	if len(entity.Fields) == 0 {
+		entity.Fields = nil
+	}
+	if len(entity.FieldSources) == 0 {
+		entity.FieldSources = nil
+	}
+	if len(entity.Identity) == 0 {
+		entity.Identity = nil
+	}
+	if len(entity.Sources) == 0 {
+		entity.Sources = nil
+	}
+	if len(entity.MergedFrom) == 0 {
+		entity.MergedFrom = nil
+	}
+}
+
 func DecodedEntityCopy(entity graph.Entity) graph.Entity {
 	out := graph.CopyEntity(entity)
-	if len(out.Fields) == 0 {
-		out.Fields = nil
-	}
-	if len(out.FieldSources) == 0 {
-		out.FieldSources = nil
-	}
-	if len(out.Identity) == 0 {
-		out.Identity = nil
-	}
-	if len(out.Sources) == 0 {
-		out.Sources = nil
-	}
-	if len(out.MergedFrom) == 0 {
-		out.MergedFrom = nil
-	}
+	NormalizeDecodedEntityInPlace(&out)
 	return out
 }
 
@@ -48,47 +53,114 @@ type EntityRow struct {
 	EntitySource graph.EntitySource
 }
 
+func VisitEntityRows(entity graph.Entity, visit func(EntityRow) error) error {
+	emitted := false
+	if n := len(entity.Fields); n == 1 {
+		for field, raw := range entity.Fields {
+			value, err := parquetio.ValueFromAny(raw)
+			if err != nil {
+				return err
+			}
+			emitted = true
+			if err := visit(EntityRow{Kind: EntityPageRowField, Ordinal: 0, Key: field, Value: value}); err != nil {
+				return err
+			}
+		}
+	} else if n > 1 {
+		var scratch [8]string
+		fieldNames := sortedMapKeysScratch(entity.Fields, scratch[:0])
+		for i, field := range fieldNames {
+			value, err := parquetio.ValueFromAny(entity.Fields[field])
+			if err != nil {
+				return err
+			}
+			emitted = true
+			if err := visit(EntityRow{Kind: EntityPageRowField, Ordinal: i, Key: field, Value: value}); err != nil {
+				return err
+			}
+		}
+	}
+	if n := len(entity.FieldSources); n == 1 {
+		for field, fs := range entity.FieldSources {
+			emitted = true
+			if err := visit(EntityRow{Kind: entityPageRowFieldSource, Ordinal: 0, Key: field, FieldSource: fs}); err != nil {
+				return err
+			}
+		}
+	} else if n > 1 {
+		var scratch [8]string
+		sourceFields := sortedMapKeysScratch(entity.FieldSources, scratch[:0])
+		for i, field := range sourceFields {
+			emitted = true
+			if err := visit(EntityRow{Kind: entityPageRowFieldSource, Ordinal: i, Key: field, FieldSource: entity.FieldSources[field]}); err != nil {
+				return err
+			}
+		}
+	}
+	if n := len(entity.Identity); n == 1 {
+		for key, raw := range entity.Identity {
+			value, err := parquetio.ValueFromAny(raw)
+			if err != nil {
+				return err
+			}
+			emitted = true
+			if err := visit(EntityRow{Kind: entityPageRowIdentity, Ordinal: 0, Key: key, Value: value}); err != nil {
+				return err
+			}
+		}
+	} else if n > 1 {
+		var scratch [8]string
+		identityKeys := sortedMapKeysScratch(entity.Identity, scratch[:0])
+		for i, key := range identityKeys {
+			value, err := parquetio.ValueFromAny(entity.Identity[key])
+			if err != nil {
+				return err
+			}
+			emitted = true
+			if err := visit(EntityRow{Kind: entityPageRowIdentity, Ordinal: i, Key: key, Value: value}); err != nil {
+				return err
+			}
+		}
+	}
+	for i, source := range entity.Sources {
+		emitted = true
+		if err := visit(EntityRow{Kind: EntityPageRowSource, Ordinal: i, EntitySource: source}); err != nil {
+			return err
+		}
+	}
+	for i, mergedFrom := range entity.MergedFrom {
+		emitted = true
+		if err := visit(EntityRow{
+			Kind:    entityPageRowMergedFrom,
+			Ordinal: i,
+			Value:   parquetio.Value{Kind: parquetio.ParquetValueKindString, StringValue: mergedFrom},
+		}); err != nil {
+			return err
+		}
+	}
+	if entity.ExistenceSource != nil {
+		emitted = true
+		if err := visit(EntityRow{Kind: EntityPageRowExistenceSource, FieldSource: *entity.ExistenceSource}); err != nil {
+			return err
+		}
+	}
+	if !emitted {
+		return visit(EntityRow{Kind: EntityPageRowMetadata})
+	}
+	return nil
+}
+
 func EntityRows(entity graph.Entity) ([]EntityRow, error) {
 	rowCount := len(entity.Fields) + len(entity.FieldSources) + len(entity.Identity) + len(entity.Sources) + len(entity.MergedFrom)
 	if entity.ExistenceSource != nil {
 		rowCount++
 	}
 	rows := make([]EntityRow, 0, max(1, rowCount))
-	fieldNames := SortedAnyMapKeys(entity.Fields)
-	for i, field := range fieldNames {
-		value, err := parquetio.ValueFromAny(entity.Fields[field])
-		if err != nil {
-			return nil, err
-		}
-		rows = append(rows, EntityRow{Kind: EntityPageRowField, Ordinal: i, Key: field, Value: value})
-	}
-	sourceFields := sortedFieldSourceKeys(entity.FieldSources)
-	for i, field := range sourceFields {
-		rows = append(rows, EntityRow{Kind: entityPageRowFieldSource, Ordinal: i, Key: field, FieldSource: entity.FieldSources[field]})
-	}
-	identityKeys := SortedAnyMapKeys(entity.Identity)
-	for i, key := range identityKeys {
-		value, err := parquetio.ValueFromAny(entity.Identity[key])
-		if err != nil {
-			return nil, err
-		}
-		rows = append(rows, EntityRow{Kind: entityPageRowIdentity, Ordinal: i, Key: key, Value: value})
-	}
-	for i, source := range entity.Sources {
-		rows = append(rows, EntityRow{Kind: EntityPageRowSource, Ordinal: i, EntitySource: source})
-	}
-	for i, mergedFrom := range entity.MergedFrom {
-		rows = append(rows, EntityRow{
-			Kind:    entityPageRowMergedFrom,
-			Ordinal: i,
-			Value:   parquetio.Value{Kind: parquetio.ParquetValueKindString, StringValue: mergedFrom},
-		})
-	}
-	if entity.ExistenceSource != nil {
-		rows = append(rows, EntityRow{Kind: EntityPageRowExistenceSource, FieldSource: *entity.ExistenceSource})
-	}
-	if len(rows) == 0 {
-		rows = append(rows, EntityRow{Kind: EntityPageRowMetadata})
+	if err := VisitEntityRows(entity, func(row EntityRow) error {
+		rows = append(rows, row)
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	return rows, nil
 }
@@ -171,16 +243,19 @@ func consumeEntityOrdinal(remaining *int64, index, length int) bool {
 	return true
 }
 
-func SortedAnyMapKeys(values map[string]any) []string {
-	keys := make([]string, 0, len(values))
+func sortedMapKeysScratch[V any](values map[string]V, scratch []string) []string {
+	keys := scratch[:0]
+	if cap(keys) < len(values) {
+		keys = make([]string, 0, len(values))
+	}
 	for key := range values {
 		keys = append(keys, key)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	return keys
 }
 
-func sortedFieldSourceKeys(values map[string]graph.FieldSource) []string {
+func SortedAnyMapKeys(values map[string]any) []string {
 	keys := make([]string, 0, len(values))
 	for key := range values {
 		keys = append(keys, key)

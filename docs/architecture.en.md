@@ -1,6 +1,6 @@
 # GGraphDB 2.x Local Disk Architecture
 
-Applies to **GGraphDB 2.7.2**; see [release validation](release-checklist.md#272-qualification) and [version boundaries](naming-and-compatibility.md).
+Applies to **GGraphDB 2.7.3**; see [release validation](release-checklist.md#273-qualification) and [version boundaries](naming-and-compatibility.md).
 
 [中文](architecture.md)
 

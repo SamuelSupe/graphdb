@@ -219,13 +219,21 @@ func (c *Cluster) indexedPartitionReceiptExpiryStep(ctx context.Context, i *part
 	defer func() { finish(err) }()
 	changes, overflow, more := i.takeChanges()
 	i.rebuild = i.rebuild || overflow
-	if (i.ready && i.rebuild) || (!i.ready && cursor == "") {
+	if i.rebuild || (!i.ready && cursor == "") {
+		if c.Node != nil {
+			if err := c.Node.ReadBarrier(ctx); err != nil {
+				i.rebuild = true
+				return "", err
+			}
+		}
 		if err := i.reset(); err != nil {
+			i.rebuild = true
 			return "", err
 		}
 		storage.ResetFileListPageCache(ctx)
 		i.rebuild = false
 		cursor = ""
+		changes = nil
 	}
 	if err := i.refresh(ctx, c.App.Files, changes); err != nil {
 		// The worker dropped this batch of notifications already. Rebuild

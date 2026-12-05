@@ -14,16 +14,44 @@ type directorySpellings struct {
 
 // EqualFold includes equivalences (such as sigma) that lowercase alone misses.
 func directoryFold(name string) string {
-	return strings.Map(func(r rune) rune {
-		smallest := r
-		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
-			if next < smallest {
-				smallest = next
-			}
+	hasLower := false
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c >= 0x80 {
+			return strings.Map(func(r rune) rune {
+				smallest := r
+				for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+					if next < smallest {
+						smallest = next
+					}
+				}
+				return smallest
+			}, name)
 		}
-		return smallest
-	}, name)
+		if c >= 'a' && c <= 'z' {
+			hasLower = true
+		}
+	}
+	if !hasLower {
+		return name
+	}
+	var stack [64]byte
+	var buf []byte
+	if len(name) <= len(stack) {
+		buf = stack[:len(name)]
+	} else {
+		buf = make([]byte, len(name))
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		buf[i] = c
+	}
+	return string(buf)
 }
+
 func (s *FileStore) checkDirectorySpelling(parent, part string) error {
 	info, err := os.Lstat(parent)
 	if err != nil {
@@ -32,6 +60,10 @@ func (s *FileStore) checkDirectorySpelling(parent, part string) error {
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return errFileStoreKey
 	}
+	return s.checkDirectorySpellingWithInfo(parent, info, part)
+}
+
+func (s *FileStore) checkDirectorySpellingWithInfo(parent string, info os.FileInfo, part string) error {
 	s.caseMu.Lock()
 	cached, ok := s.directorySpellings[parent]
 	s.caseMu.Unlock()

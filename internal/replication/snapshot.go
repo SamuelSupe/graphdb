@@ -63,18 +63,21 @@ func (snapshot snapshotEnvelope) validate() error {
 }
 
 func (n *Node) snapshotMetadata(index uint64) (snapshotEnvelope, error) {
-	data, err := n.snapshotData(nil, index)
-	var envelope snapshotEnvelope
-	if err == nil {
-		err = json.Unmarshal(data, &envelope)
-	}
-	return envelope, err
+	return n.buildSnapshotEnvelope(nil, index)
 }
 
 func (n *Node) snapshotData(state []byte, index uint64) ([]byte, error) {
-	members, err := n.retiredMembers()
+	envelope, err := n.buildSnapshotEnvelope(state, index)
 	if err != nil {
 		return nil, err
+	}
+	return json.Marshal(envelope)
+}
+
+func (n *Node) buildSnapshotEnvelope(state []byte, index uint64) (snapshotEnvelope, error) {
+	members, err := n.retiredMembers()
+	if err != nil {
+		return snapshotEnvelope{}, err
 	}
 	var retired []uint64
 	for id, removedAt := range members {
@@ -85,7 +88,7 @@ func (n *Node) snapshotData(state []byte, index uint64) ([]byte, error) {
 	slices.Sort(retired)
 	minimum, err := n.disk.minimumProtocol()
 	if err != nil {
-		return nil, err
+		return snapshotEnvelope{}, err
 	}
 	n.peerMu.RLock()
 	peers := make(map[uint64]string, len(n.peers))
@@ -93,7 +96,7 @@ func (n *Node) snapshotData(state []byte, index uint64) ([]byte, error) {
 		peers[id] = addr
 	}
 	n.peerMu.RUnlock()
-	return json.Marshal(snapshotEnvelope{Version: 1, Protocol: max(ProtocolVersion, minimum), State: state, Peers: peers, Retired: retired})
+	return snapshotEnvelope{Version: 1, Protocol: max(ProtocolVersion, minimum), State: state, Peers: peers, Retired: retired}, nil
 }
 
 func (n *Node) installRetired(ids []uint64, index uint64) error {

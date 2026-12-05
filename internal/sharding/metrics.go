@@ -1,7 +1,6 @@
 package sharding
 
 import (
-	"crypto/subtle"
 	"io"
 	"net/http"
 	"time"
@@ -11,7 +10,7 @@ import (
 )
 
 func (c *Client) localStatus() map[string]any {
-	c.mu.Lock()
+	c.mu.RLock()
 	entries, valid := len(c.leaders), 0
 	now := time.Now()
 	for _, cached := range c.leaders {
@@ -19,7 +18,7 @@ func (c *Client) localStatus() map[string]any {
 			valid++
 		}
 	}
-	c.mu.Unlock()
+	c.mu.RUnlock()
 	return map[string]any{"leader_cache_entries": entries, "leader_cache_valid_entries": valid, "last_discovery_timestamp_seconds": float64(c.lastDiscovery.Load()) / 1e9}
 }
 
@@ -32,20 +31,23 @@ func (c *Client) WriteMetrics(w io.Writer) {
 }
 
 func (r *Router) localStatus() map[string]any {
-	r.mu.Lock()
-	entries, valid := len(r.placements), 0
+	r.mu.RLock()
+	entries, valid, retained := len(r.placements), 0, 0
 	now := time.Now()
 	for _, cached := range r.placements {
 		if now.Before(cached.expires) {
 			valid++
 		}
+		if now.Before(cached.retainUntil) {
+			retained++
+		}
 	}
-	r.mu.Unlock()
-	return map[string]any{"deployment": "sharded_raft", "component": "router", "checked_at": now.UTC(), "build": buildinfo.Current(), "draining": r.draining.Load(), "placement_cache_entries": entries, "placement_cache_valid_entries": valid, "placement_cache_retained_entries": r.retainedRoutes(), "catalog_unavailable": r.catalogUnavailable.Load(), "catalog_last_success_timestamp_seconds": float64(r.catalogLastSuccess.Load()) / 1e9, "client": r.Client.localStatus()}
+	r.mu.RUnlock()
+	return map[string]any{"deployment": "sharded_raft", "component": "router", "checked_at": now.UTC(), "build": buildinfo.Current(), "draining": r.draining.Load(), "placement_cache_entries": entries, "placement_cache_valid_entries": valid, "placement_cache_retained_entries": retained, "catalog_unavailable": r.catalogUnavailable.Load(), "catalog_last_success_timestamp_seconds": float64(r.catalogLastSuccess.Load()) / 1e9, "client": r.Client.localStatus()}
 }
 
 func (r *Router) diagnostics(w http.ResponseWriter, request *http.Request) {
-	if subtle.ConstantTimeCompare([]byte(request.Header.Get("Authorization")), []byte("Bearer "+r.Client.Token)) != 1 {
+	if !r.hasRouterToken(request) {
 		http.Error(w, "router diagnostics requires the router token", http.StatusUnauthorized)
 		return
 	}

@@ -5,6 +5,27 @@ versioning; release tags and binaries expose the exact build commit and date.
 
 ## [Unreleased]
 
+## [2.7.3] - 2026-12-05
+
+- Publish the durably applied Raft index before acknowledging writes. A client
+  reading live progress on the same replica can use that position to wait for
+  a follower to catch up.
+- Apply backpressure using the durable Raft apply backlog. Cancel in-flight
+  proposal submission when leadership or write availability changes.
+- Allow an upgraded follower to request leadership for itself during a rolling
+  upgrade while an older replica still leads.
+- Preserve field override conflicts, graph digests, and commit encoding across
+  optimized graph writes and Parquet reads. Fence stale cache fills across
+  invalidation, tenant changes, and reader shutdown.
+- Make query plans deterministic for tied indexes, preserve fetched adjacency
+  across fragment pages, and account once for each shortest-path step. Return
+  empty result sets as JSON arrays.
+- Validate request and configuration boundaries consistently. Keep backup
+  manifests and multipart snapshot retries consistent during concurrent work.
+- Close Go SDK NDJSON streams without reading the remaining response body.
+- Sample reader freshness through the admin listener during split-listener soak tests.
+- License the project under Apache License 2.0.
+
 ## [2.7.2] - 2026-11-28
 
 - Keep HTTP/1.1 request bodies available to sharded Router and Raft forwarding

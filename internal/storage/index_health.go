@@ -491,7 +491,7 @@ func (s *TenantStore) checkEntityPageObjects(ctx context.Context, tenantID strin
 					meta, err := objectMeta(ctx, s.Objects, object.Key)
 					if err != nil {
 						health.Issues = append(health.Issues, err.Error())
-						return
+						break
 					}
 					etag = meta.ETag
 					rangeETags[object.Key] = etag

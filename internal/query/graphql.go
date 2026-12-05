@@ -254,6 +254,9 @@ func graphQLResultValue(response Response, field string) any {
 	case "version":
 		return response.Version
 	case "results":
+		if response.Results == nil {
+			return []Result{}
+		}
 		return response.Results
 	case "nextCursor":
 		if response.NextCursor == "" {
@@ -300,13 +303,14 @@ func decodeGraphQLQueryRequest(value any) (Request, error) {
 	return request, nil
 }
 
-func normalizeGraphQLQueryRequest(request map[string]any) error {
-	for camel, snake := range map[string]string{
+var (
+	graphQLQueryFieldRenames = map[string]string{
 		"targetOp":          "target_op",
 		"whereExpr":         "where_expr",
 		"edgeWhere":         "edge_where",
 		"edgeWhereExpr":     "edge_where_expr",
 		"targetID":          "target_id",
+		"targetId":          "target_id",
 		"directionStrategy": "direction_strategy",
 		"relationType":      "relation_type",
 		"relationTypes":     "relation_types",
@@ -316,7 +320,26 @@ func normalizeGraphQLQueryRequest(request map[string]any) error {
 		"costLimit":         "cost_limit",
 		"minVersion":        "min_version",
 		"allowStale":        "allow_stale",
-	} {
+	}
+	graphQLPathFieldRenames = map[string]string{
+		"nodeKinds":     "node_kinds",
+		"endKind":       "end_kind",
+		"endWhere":      "end_where",
+		"endWhereExpr":  "end_where_expr",
+		"relationTypes": "relation_types",
+		"maxPaths":      "max_paths",
+	}
+	graphQLStepFieldRenames = map[string]string{
+		"relationTypes": "relation_types",
+		"nodeKinds":     "node_kinds",
+		"whereExpr":     "where_expr",
+		"edgeWhere":     "edge_where",
+		"edgeWhereExpr": "edge_where_expr",
+	}
+)
+
+func normalizeGraphQLQueryRequest(request map[string]any) error {
+	for camel, snake := range graphQLQueryFieldRenames {
 		if err := renameGraphQLKey(request, camel, snake); err != nil {
 			return err
 		}
@@ -332,14 +355,7 @@ func normalizeGraphQLQueryRequest(request map[string]any) error {
 }
 
 func normalizeGraphQLPath(path map[string]any) error {
-	for camel, snake := range map[string]string{
-		"nodeKinds":     "node_kinds",
-		"endKind":       "end_kind",
-		"endWhere":      "end_where",
-		"endWhereExpr":  "end_where_expr",
-		"relationTypes": "relation_types",
-		"maxPaths":      "max_paths",
-	} {
+	for camel, snake := range graphQLPathFieldRenames {
 		if err := renameGraphQLKey(path, camel, snake); err != nil {
 			return err
 		}
@@ -356,13 +372,7 @@ func normalizeGraphQLPath(path map[string]any) error {
 		}
 		step = cloneGraphQLMap(step)
 		steps[i] = step
-		for camel, snake := range map[string]string{
-			"relationTypes": "relation_types",
-			"nodeKinds":     "node_kinds",
-			"whereExpr":     "where_expr",
-			"edgeWhere":     "edge_where",
-			"edgeWhereExpr": "edge_where_expr",
-		} {
+		for camel, snake := range graphQLStepFieldRenames {
 			if err := renameGraphQLKey(step, camel, snake); err != nil {
 				return err
 			}

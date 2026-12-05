@@ -2036,7 +2036,7 @@ func (w *failingResponseWriter) WriteHeader(status int) {
 	w.status = status
 }
 
-func (w *failingResponseWriter) Write(_ []byte) (int, error) {
+func (w *failingResponseWriter) Write(p []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
@@ -2044,7 +2044,7 @@ func (w *failingResponseWriter) Write(_ []byte) (int, error) {
 	if w.failOnWrite > 0 && w.writes >= w.failOnWrite {
 		return 0, errors.New("injected stream write failure")
 	}
-	return 1, nil
+	return len(p), nil
 }
 
 type httpFailPutStore struct {

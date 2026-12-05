@@ -53,6 +53,7 @@ type fragmentLoader struct {
 	entityLookups  map[string][]string
 	primaryMissing map[string]bool
 	edgeLookups    map[string]bool
+	incidentLoaded map[string]bool
 	edgeLocations  map[string]edgeLocation
 	directories    *directoryReads
 	bytes          int
@@ -165,7 +166,7 @@ func (l *fragmentLoader) entity(id string) ([]string, error) {
 		}
 		if found {
 			if entity.ID != id {
-				return nil, fmt.Errorf("entity fragment identity mismatch")
+				return nil, fmt.Errorf("%w: entity fragment identity mismatch", ErrPartitionCorrupt)
 			}
 			l.entities[id] = entity
 			l.entityLookups[id] = []string{id}
@@ -188,14 +189,6 @@ func (l *fragmentLoader) entity(id string) ([]string, error) {
 	return owners, nil
 }
 
-func (l *fragmentLoader) prefetchEntities(entities []graph.Entity) error {
-	ids := make([]string, 0, len(entities))
-	for _, entity := range entities {
-		ids = append(ids, strings.TrimSpace(entity.ID))
-	}
-	return l.prefetchEntityIDs(ids)
-}
-
 func (l *fragmentLoader) prefetchEntityIDs(ids []string) error {
 	if len(ids) < 2 {
 		return nil
@@ -211,10 +204,14 @@ func (l *fragmentLoader) prefetchEntityIDs(ids []string) error {
 		var missing []string
 		seen := make(map[string]bool)
 		for _, id := range ids[start:min(len(ids), start+128)] {
-			if id != "" && !seen[id] && !l.primaryMissing[id] && len(l.entityLookups[id]) == 0 {
+			_, lookedUp := l.entityLookups[id]
+			if id != "" && !seen[id] && !l.primaryMissing[id] && !lookedUp {
 				missing = append(missing, id)
 				seen[id] = true
 			}
+		}
+		if len(missing) == 0 {
+			continue
 		}
 		found, _, err := lookup.GetEntities(l.ctx, missing, nil)
 		if err != nil {
@@ -272,7 +269,7 @@ func (l *fragmentLoader) edge(id string) error {
 			return err
 		}
 		if !found || edge.ID != loc.ID {
-			return fmt.Errorf("edge locator has no matching primary record")
+			return fmt.Errorf("%w: edge locator has no matching primary record", ErrPartitionCorrupt)
 		}
 		l.edges[edge.ID] = edge
 		if err := l.charge(edge); err != nil {
@@ -287,6 +284,16 @@ func (l *fragmentLoader) edge(id string) error {
 }
 
 func (l *fragmentLoader) incident(id string) error {
+	if id == "" {
+		return nil
+	}
+	if l.incidentLoaded == nil {
+		l.incidentLoaded = make(map[string]bool)
+	}
+	if l.incidentLoaded[id] {
+		return nil
+	}
+	l.incidentLoaded[id] = true
 	for _, direction := range []string{"out", "in"} {
 		prefix := Key(direction, id)
 		start := ""
@@ -352,11 +359,16 @@ func (l *fragmentLoader) constraints(g *graph.Graph, entities []graph.Entity, in
 			return invalid(err.Error())
 		}
 		ids = append(ids, normalized.ID)
-		if l.primaryMissing[normalized.ID] {
-			aliases = append(aliases, EntityAliasKey(normalized.ID))
-		}
 		for _, ref := range refs {
 			constraints = append(constraints, ConstraintKey(ref))
+		}
+	}
+	if err := l.prefetchEntityIDs(ids); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if l.primaryMissing[id] {
+			aliases = append(aliases, EntityAliasKey(id))
 		}
 	}
 	if err := l.directories.prefetch(append(aliases, constraints...)); err != nil {
@@ -560,13 +572,18 @@ func buildPlan(ctx context.Context, view View, request CommitRequest, at time.Ti
 		if err := directories.prefetch(deleteConstraintKeys); err != nil {
 			return Plan{}, err
 		}
+		var deleteOwners []string
 		for _, key := range deleteConstraintKeys {
 			owners, err := directories.get(key)
 			if err != nil {
 				return Plan{}, err
 			}
-			incident = append(incident, owners...)
+			deleteOwners = append(deleteOwners, owners...)
 		}
+		if err := l.prefetchEntitiesAndAliases(deleteOwners); err != nil {
+			return Plan{}, err
+		}
+		incident = append(incident, deleteOwners...)
 	}
 	for _, r := range m.MergeEntities {
 		if trimmed := strings.TrimSpace(r.TargetID); trimmed != "" {

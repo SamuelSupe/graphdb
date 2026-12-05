@@ -66,7 +66,7 @@ func BuildImportPlan(ctx context.Context, view View, chunk ImportChunk) (Plan, e
 	if err != nil {
 		return Plan{}, err
 	}
-	b := &changeBuilder{changes: ChangeSet{}, ownerEdits: map[string]map[string]bool{}}
+	b := &changeBuilder{changes: ChangeSet{}, ownerEdits: map[string]map[string]int{}}
 	if chunk.Schema {
 		for _, ci := range view.Graph.CITypes {
 			if err := b.changes.Logical(0, ci.Name, ci); err != nil {
@@ -100,7 +100,7 @@ func BuildImportPlan(ctx context.Context, view View, chunk ImportChunk) (Plan, e
 			return Plan{}, err
 		}
 		for _, entity := range entities {
-			if prior, found := existing[entity.ID]; found && !equalJSON(entity, prior) {
+			if prior, found := existing[entity.ID]; found && !equalEntity(entity, prior) {
 				return Plan{}, conflict("import entity already exists with different content")
 			}
 			if err := b.entity(schema, entity, true); err != nil {
@@ -147,19 +147,29 @@ func addImportEdges(ctx context.Context, lookup *Lookup, b *changeBuilder, schem
 	if err != nil {
 		return err
 	}
+	endpointEntities := make([]graph.Entity, 0, len(ids))
 	for _, edge := range edges {
-		from, found := endpoints[edge.From]
-		if !found {
+		if _, found := endpoints[edge.From]; !found {
 			return invalid("import edge has no source entity")
 		}
-		to, found := endpoints[edge.To]
-		if !found {
+		if _, found := endpoints[edge.To]; !found {
 			return invalid("import edge has no target entity")
 		}
-		if _, err := graph.FromSnapshot(graph.Snapshot{Version: view.Graph.Version, CITypes: view.Graph.CITypes, RelationTypes: view.Graph.RelationTypes, Entities: []graph.Entity{from, to}, Edges: []graph.Edge{edge}}); err != nil {
-			return invalid(err.Error())
-		}
-		if prior, found := existing[edge.ID]; found && !equalJSON(prior, edge) {
+	}
+	for _, id := range ids {
+		endpointEntities = append(endpointEntities, endpoints[id])
+	}
+	if _, err := graph.FromSnapshot(graph.Snapshot{
+		Version:       view.Graph.Version,
+		CITypes:       view.Graph.CITypes,
+		RelationTypes: view.Graph.RelationTypes,
+		Entities:      endpointEntities,
+		Edges:         edges,
+	}); err != nil {
+		return invalid(err.Error())
+	}
+	for _, edge := range edges {
+		if prior, found := existing[edge.ID]; found && !equalEdge(prior, edge) {
 			return conflict("import edge already exists with different content")
 		}
 		if err := storage.ValidateRelationSchemaEdge(edge, view.Graph.RelationSchemas); err != nil {

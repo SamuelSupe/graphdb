@@ -11,6 +11,10 @@ func invalidConfidence(v float64) bool {
 }
 
 func normalizeEntity(entity Entity) (Entity, error) {
+	return normalizeEntityWithOptions(entity, false)
+}
+
+func normalizeEntityWithOptions(entity Entity, fieldsPrepared bool) (Entity, error) {
 	entity.ID = strings.TrimSpace(entity.ID)
 	entity.Kind = strings.TrimSpace(entity.Kind)
 	entity.Source = strings.TrimSpace(entity.Source)
@@ -25,14 +29,20 @@ func normalizeEntity(entity Entity) (Entity, error) {
 	if entity.Fields == nil {
 		entity.Fields = Fields{}
 	}
-	if err := prepareEntityFieldWrites(&entity); err != nil {
-		return Entity{}, fmt.Errorf("entity %q fields: %w", entity.ID, err)
+	if !fieldsPrepared {
+		if err := prepareEntityFieldWrites(&entity); err != nil {
+			return Entity{}, fmt.Errorf("entity %q fields: %w", entity.ID, err)
+		}
 	}
-	identity, err := normalizeFields(entity.Identity)
-	if err != nil {
-		return Entity{}, fmt.Errorf("entity %q identity_keys: %w", entity.ID, err)
+	if len(entity.Identity) > 0 {
+		identity, err := normalizeFields(entity.Identity)
+		if err != nil {
+			return Entity{}, fmt.Errorf("entity %q identity_keys: %w", entity.ID, err)
+		}
+		entity.Identity = identity
+	} else {
+		entity.Identity = map[string]any{}
 	}
-	entity.Identity = identity
 	if invalidConfidence(entity.Confidence) {
 		return Entity{}, fmt.Errorf("entity %q confidence must be between 0 and 1", entity.ID)
 	}

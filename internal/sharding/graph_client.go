@@ -2,10 +2,9 @@ package sharding
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -30,11 +29,11 @@ func (p GraphRemote) Pin(ctx context.Context, g partition.Group, tenant string, 
 		err := p.Client.JSON(ctx, graphShard(g), http.MethodGet, "/cluster/graph/pins/"+url.PathEscape(tenant)+"/"+url.PathEscape(id)+"?query="+url.QueryEscape(digest), nil, &result)
 		return result, graphRemoteError(err)
 	}
-	var random [16]byte
-	if _, err := rand.Read(random[:]); err != nil {
+	txn, err := newHexToken()
+	if err != nil {
 		return result, err
 	}
-	err := p.Action(ctx, g, partition.Action{Operation: "pin", Tenant: tenant, Generation: generation, BaseVersion: version, Digest: digest, Txn: hex.EncodeToString(random[:])}, &result)
+	err = p.Action(ctx, g, partition.Action{Operation: "pin", Tenant: tenant, Generation: generation, BaseVersion: version, Digest: digest, Txn: txn}, &result)
 	return result, err
 }
 
@@ -88,9 +87,9 @@ type cachedGraph struct {
 
 func (p GraphRemote) Describe(ctx context.Context, g partition.Group, tenant string) (partition.Graph, error) {
 	key := g.ClusterID + "/" + g.ID + "/" + tenant
-	p.Client.mu.Lock()
+	p.Client.mu.RLock()
 	cached := p.Client.graphDescriptors[key]
-	p.Client.mu.Unlock()
+	p.Client.mu.RUnlock()
 	headers := http.Header{}
 	if cached.etag != "" {
 		headers.Set("If-None-Match", cached.etag)
@@ -99,23 +98,28 @@ func (p GraphRemote) Describe(ctx context.Context, g partition.Group, tenant str
 	if err != nil {
 		return partition.Graph{}, graphRemoteError(err)
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
-		response.Body.Close()
-	}()
+	defer drainAndClose(response.Body)
 	if response.StatusCode == http.StatusNotModified {
 		return cached.graph, nil
 	}
 	if response.StatusCode >= 400 {
+		if response.StatusCode == http.StatusNotFound {
+			p.Client.mu.Lock()
+			delete(p.Client.graphDescriptors, key)
+			p.Client.mu.Unlock()
+		}
 		body, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 		if err != nil {
 			return partition.Graph{}, graphRemoteError(err)
 		}
 		return partition.Graph{}, graphRemoteError(&HTTPError{Status: response.StatusCode, Body: string(body)})
 	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, 32<<20))
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxShardJSONResponseBytes+1))
 	if err != nil {
-		return partition.Graph{}, err
+		return partition.Graph{}, graphRemoteError(err)
+	}
+	if len(body) > maxShardJSONResponseBytes {
+		return partition.Graph{}, graphRemoteError(fmt.Errorf("graph descriptor response exceeds %d byte limit", maxShardJSONResponseBytes))
 	}
 	var result partition.Graph
 	if err := json.Unmarshal(body, &result); err != nil {
@@ -126,16 +130,35 @@ func (p GraphRemote) Describe(ctx context.Context, g partition.Group, tenant str
 		if p.Client.graphDescriptors == nil {
 			p.Client.graphDescriptors = make(map[string]cachedGraph)
 		}
-		if _, exists := p.Client.graphDescriptors[key]; !exists && len(p.Client.graphDescriptors) >= 128 {
+		existing, exists := p.Client.graphDescriptors[key]
+		if !exists && len(p.Client.graphDescriptors) >= 128 {
 			for id := range p.Client.graphDescriptors {
 				delete(p.Client.graphDescriptors, id)
 				break
 			}
 		}
-		p.Client.graphDescriptors[key] = cachedGraph{graph: result, etag: etag}
+		if !exists || graphNewerOrEqual(result, existing.graph) {
+			p.Client.graphDescriptors[key] = cachedGraph{graph: result, etag: etag}
+		}
 		p.Client.mu.Unlock()
 	}
 	return result, nil
+}
+
+func graphNewerOrEqual(next, cur partition.Graph) bool {
+	if next.Generation != cur.Generation {
+		return next.Generation > cur.Generation
+	}
+	if next.Version != cur.Version {
+		return next.Version > cur.Version
+	}
+	if next.LayoutRevision != cur.LayoutRevision {
+		return next.LayoutRevision > cur.LayoutRevision
+	}
+	if next.Sequence != cur.Sequence {
+		return next.Sequence > cur.Sequence
+	}
+	return next.CatalogVersion >= cur.CatalogVersion
 }
 
 func (p GraphRemote) Input(ctx context.Context, g partition.Group, tenant string, generation int64, input partition.Input) ([]byte, error) {

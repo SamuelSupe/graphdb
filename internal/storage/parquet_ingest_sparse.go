@@ -39,27 +39,34 @@ func sparseIngestBatch(batch arrow.RecordBatch) arrow.RecordBatch {
 }
 
 func nonzeroIngestColumn(column arrow.Array) bool {
-	for row := 0; row < column.Len(); row++ {
-		switch values := column.(type) {
-		case *array.String:
+	n := column.Len()
+	switch values := column.(type) {
+	case *array.String:
+		for row := 0; row < n; row++ {
 			if values.Value(row) != "" {
 				return true
 			}
-		case *array.Int64:
+		}
+	case *array.Int64:
+		for row := 0; row < n; row++ {
 			if values.Value(row) != 0 {
 				return true
 			}
-		case *array.Float64:
+		}
+	case *array.Float64:
+		for row := 0; row < n; row++ {
 			if math.Float64bits(values.Value(row)) != 0 {
 				return true
 			}
-		case *array.Boolean:
+		}
+	case *array.Boolean:
+		for row := 0; row < n; row++ {
 			if values.Value(row) {
 				return true
 			}
-		default:
-			return true
 		}
+	default:
+		return n > 0
 	}
 	return false
 }

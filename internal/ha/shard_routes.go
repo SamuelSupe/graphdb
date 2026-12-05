@@ -134,7 +134,7 @@ func (c *Cluster) PrivateHandler() http.Handler {
 			return
 		}
 		var action sharding.Action
-		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&action) != nil || storage.ValidateTenantID(action.Tenant) != nil || sharding.ValidateIdentifier(action.MoveID) != nil {
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&action) != nil || storage.ValidateTenantID(action.Tenant) != nil || sharding.ValidateIdentifier(action.MoveID) != nil || action.Epoch == 0 {
 			http.Error(w, "invalid migration export", http.StatusBadRequest)
 			return
 		}
@@ -142,18 +142,14 @@ func (c *Cluster) PrivateHandler() http.Handler {
 			c.writeError(w, err)
 			return
 		}
-		entry, err := c.buildTenantExport(r.Context(), action)
+		entry, err := c.tenantExport(r.Context(), action)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
 		defer entry.close()
-		if _, err := entry.file.Seek(0, io.SeekStart); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.Copy(w, entry.file)
+		_, _ = io.Copy(w, io.NewSectionReader(entry.file, 0, entry.info.Bytes))
 	})
 	mux.HandleFunc("POST /cluster/export/manifest", c.exportChunk)
 	mux.HandleFunc("POST /cluster/export/chunk", c.exportChunk)
@@ -168,11 +164,13 @@ func (c *Cluster) PrivateHandler() http.Handler {
 		}
 		var ids []string
 		var err error
+		c.App.mu.RLock()
 		if r.URL.Query().Get("include_legacy") == "true" {
 			ids, err = c.App.Store.ListTenantsIncludingLegacy(r.Context())
 		} else {
 			ids, err = c.App.Store.ListManagedTenants(r.Context())
 		}
+		c.App.mu.RUnlock()
 		if err != nil {
 			c.writeError(w, err)
 			return

@@ -133,7 +133,7 @@ func (v *uniqueEntityValidator) validate(entity Entity) error {
 				continue
 			}
 			existing, exists := v.graph.Entities.Get(id)
-			if !exists {
+			if !exists || existing.Kind != entity.Kind {
 				continue
 			}
 			existingValue, exists := existing.Fields[field]

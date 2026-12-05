@@ -16,6 +16,9 @@ func normalizeRelationType(relationType RelationType) (RelationType, error) {
 		trimmed := make([]string, len(relationType.FromKinds))
 		for i, k := range relationType.FromKinds {
 			trimmed[i] = strings.TrimSpace(k)
+			if trimmed[i] == "" {
+				return RelationType{}, fmt.Errorf("relation type %q from_kinds cannot contain empty kind", relationType.Name)
+			}
 		}
 		relationType.FromKinds = trimmed
 	}
@@ -23,10 +26,15 @@ func normalizeRelationType(relationType RelationType) (RelationType, error) {
 		trimmed := make([]string, len(relationType.ToKinds))
 		for i, k := range relationType.ToKinds {
 			trimmed[i] = strings.TrimSpace(k)
+			if trimmed[i] == "" {
+				return RelationType{}, fmt.Errorf("relation type %q to_kinds cannot contain empty kind", relationType.Name)
+			}
 		}
 		relationType.ToKinds = trimmed
 	}
-	if !relationType.AllowCrossKind && relationType.FromKind == "" && relationType.ToKind == "" && len(relationType.FromKinds) == 0 && len(relationType.ToKinds) == 0 {
+	hasFrom := relationType.FromKind != "" || len(relationType.FromKinds) > 0
+	hasTo := relationType.ToKind != "" || len(relationType.ToKinds) > 0
+	if !relationType.AllowCrossKind && (!hasFrom || !hasTo) {
 		return RelationType{}, fmt.Errorf("relation type %q requires from_kind and to_kind", relationType.Name)
 	}
 	if relationType.Cardinality == "" {

@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
-	"strings"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -147,11 +146,12 @@ func (n *Node) changeMember(w http.ResponseWriter, r *http.Request) {
 	n.proposals[id] = ch
 	n.mu.Unlock()
 	defer func() { n.mu.Lock(); delete(n.proposals, id); n.mu.Unlock() }()
-	if err := n.raft.ProposeConfChange(r.Context(), raftpb.ConfChangeV2{Changes: []raftpb.ConfChangeSingle{{Type: kind, NodeID: change.ID}}, Context: data}); err != nil {
-		http.Error(w, err.Error(), http.StatusServiceUnavailable)
-		return
-	}
-	for {
+	submitCtx, cancelSubmit := context.WithCancel(r.Context())
+	stopLeaderWatch := context.AfterFunc(n.currentLeaderContext(), cancelSubmit)
+	err = n.raft.ProposeConfChange(submitCtx, raftpb.ConfChangeV2{Changes: []raftpb.ConfChangeSingle{{Type: kind, NodeID: change.ID}}, Context: data})
+	stopLeaderWatch()
+	cancelSubmit()
+	if err != nil {
 		select {
 		case outcome := <-ch:
 			if outcome.err != nil {
@@ -162,40 +162,23 @@ func (n *Node) changeMember(w http.ResponseWriter, r *http.Request) {
 			return
 		default:
 		}
-		n.mu.Lock()
-		changed := n.stateChanged
-		n.mu.Unlock()
-		select {
-		case outcome := <-ch:
-			if outcome.err != nil {
-				http.Error(w, outcome.err.Error(), http.StatusConflict)
-			} else {
-				w.WriteHeader(http.StatusNoContent)
-			}
-			return
-		case <-changed:
-			select {
-			case outcome := <-ch:
-				if outcome.err != nil {
-					http.Error(w, outcome.err.Error(), http.StatusConflict)
-				} else {
-					w.WriteHeader(http.StatusNoContent)
-				}
-				return
-			default:
-			}
-			if err := n.availableState(true, false); err != nil {
-				http.Error(w, err.Error(), http.StatusServiceUnavailable)
-				return
-			}
-		case <-r.Context().Done():
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	_, err = n.waitProposalResult(r.Context(), ch)
+	if err == nil {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if errors.Is(err, ErrOutcomeUnknown) {
+		if r.Context().Err() != nil {
 			http.Error(w, r.Context().Err().Error(), http.StatusGatewayTimeout)
 			return
-		case <-n.ctx.Done():
-			http.Error(w, "node stopped", http.StatusServiceUnavailable)
-			return
 		}
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
 	}
+	http.Error(w, err.Error(), http.StatusConflict)
 }
 
 func (n *Node) memberRetired(id uint64) (bool, error) {
@@ -209,17 +192,15 @@ func (n *Node) memberRetired(id uint64) (bool, error) {
 func (n *Node) probeLearnerCompatibility(ctx context.Context, id uint64, address string) error {
 	probeCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, strings.TrimRight(address, "/")+"/raft/status", nil)
+	req, err := n.newPeerRequest(probeCtx, http.MethodGet, address, "/raft/status", nil)
 	if err != nil {
 		return nil
 	}
-	req.Header.Set("Authorization", "Bearer "+n.cfg.Token)
-	req.Header.Set("X-Raft-Cluster", n.cfg.ClusterID)
 	resp, err := n.client.Do(req)
 	if err != nil {
 		return nil
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return nil
 	}

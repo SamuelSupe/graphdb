@@ -54,11 +54,14 @@ func (e *readerNotFreshError) Unwrap() error {
 }
 
 func (s *Server) readTarget(r *http.Request, tenantID string, body readFreshness) (target readTarget, err error) {
-	ctx, span := startAPIPhase(r.Context(), "read_target",
-		attribute.String("graphdb.tenant", tenantID),
-		attribute.Int64("graphdb.read.body_min_version", body.MinVersion),
-		attribute.Bool("graphdb.read.body_allow_stale", body.AllowStale),
-	)
+	ctx, span := startAPIPhase(r.Context(), "read_target")
+	if span != nil {
+		span.SetAttributes(
+			attribute.String("graphdb.tenant", tenantID),
+			attribute.Int64("graphdb.read.body_min_version", body.MinVersion),
+			attribute.Bool("graphdb.read.body_allow_stale", body.AllowStale),
+		)
+	}
 	r = r.WithContext(ctx)
 	defer func() {
 		if span != nil {
@@ -108,6 +111,9 @@ func parseReadFreshness(r *http.Request, body readFreshness) (readFreshness, err
 		}
 		freshness.AllowStale = value
 	}
+	if freshness.MinVersion < 0 {
+		return readFreshness{}, fmt.Errorf("%w: min_version must be a non-negative integer", storage.ErrInvalidArgument)
+	}
 	return freshness, nil
 }
 
@@ -131,18 +137,19 @@ func (target readTarget) requiresVersion(version int64) bool {
 }
 
 func (s *Server) loadGraphForRead(ctx context.Context, tenantID string, target readTarget) (g *graph.Graph, manifest storage.Manifest, err error) {
-	ctx, span := startAPIPhase(ctx, "load_graph",
-		attribute.String("graphdb.tenant", tenantID),
-		attribute.Int64("graphdb.read.target_version", target.TargetVersion),
-		attribute.Bool("graphdb.read.allow_stale", target.AllowStale),
-		attribute.Bool("graphdb.reader_cache.configured", s.Cache != nil),
-	)
-	defer func() {
-		if span != nil {
+	ctx, span := startAPIPhase(ctx, "load_graph")
+	if span != nil {
+		span.SetAttributes(
+			attribute.String("graphdb.tenant", tenantID),
+			attribute.Int64("graphdb.read.target_version", target.TargetVersion),
+			attribute.Bool("graphdb.read.allow_stale", target.AllowStale),
+			attribute.Bool("graphdb.reader_cache.configured", s.Cache != nil),
+		)
+		defer func() {
 			span.SetAttributes(attribute.Int64("graphdb.read.visible_version", manifest.Version))
-		}
-		endHTTPSpan(span, err)
-	}()
+			endHTTPSpan(span, err)
+		}()
+	}
 
 	loadCtx := ctx
 	cancel := func() {}
@@ -192,16 +199,19 @@ func (s *Server) recordReaderCatchup(tenantID string, status string, start time.
 
 func (s *Server) recordReaderVisible(tenantID string, version int64) {
 	if version > 0 {
-		s.obs().Metrics.RecordReaderVisibleVersion(tenantID, version)
+		obs := s.obs()
+		obs.RegisterTenant(tenantID)
+		obs.Metrics.RecordReaderVisibleVersion(tenantID, version)
 	}
 }
 
 func readCatchupFailed(ctx context.Context, err error) bool {
-	return errors.Is(ctx.Err(), context.DeadlineExceeded) || strings.Contains(err.Error(), "below required version")
+	return (errors.Is(ctx.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded)) ||
+		strings.Contains(err.Error(), "below required version")
 }
 
 func readCatchupReason(ctx context.Context, err error) string {
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded) {
 		return "catchup_timeout"
 	}
 	if strings.Contains(err.Error(), "below required version") {
@@ -296,11 +306,7 @@ func writeReaderNotFresh(w http.ResponseWriter, err error) bool {
 	if !ok {
 		return false
 	}
-	retryAfter := int((freshness.RetryAfter + time.Second - 1) / time.Second)
-	if retryAfter < 1 {
-		retryAfter = 1
-	}
-	w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+	w.Header().Set("Retry-After", strconv.FormatInt(retryAfterSeconds(freshness.RetryAfter), 10))
 	writeErrorDetail(w, http.StatusServiceUnavailable, ErrorCodeReaderNotFresh, err.Error(), true, freshness.detail())
 	return true
 }

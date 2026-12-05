@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 	"golang.org/x/sync/errgroup"
@@ -23,20 +24,44 @@ type batchActor interface {
 	FragmentBatch(context.Context, Group, []Action) ([]json.RawMessage, error)
 }
 
+func estimateJSONStringBytes(s string) int {
+	return len(s) + 5*strings.Count(s, "\x00")
+}
+
+func estimateBase64Bytes(n int) int {
+	return (n + 2) / 3 * 4
+}
+
+func estimateFragmentActionBytes(a Action) int {
+	n := 512 + len(a.Tenant) + len(a.Operation) + len(a.Txn) + len(a.Digest) +
+		len(a.Identity) + len(a.Purpose) + len(a.Phase) + len(a.Cursor) + estimateBase64Bytes(len(a.Data))
+	for _, row := range a.Changes {
+		n += estimateJSONStringBytes(row.Key) + len(row.Value) + 32
+	}
+	for _, page := range a.Pages {
+		n += len(page.Hash) + estimateBase64Bytes(len(page.Data)) + 32
+	}
+	return n
+}
+
 // ExecuteFragmentActions runs independent fragment actions in bounded waves.
 // Results retain input order so the coordinator can identify each partition.
 func ExecuteFragmentActions[T any](ctx context.Context, remote Remote, g Graph, actions []Action, batch bool) ([]T, error) {
 	results := make([]T, len(actions))
+	targets := make([]Group, len(actions))
+	for i, action := range actions {
+		group, err := g.GroupFor(action.Partition)
+		if err != nil {
+			return nil, err
+		}
+		targets[i] = group
+	}
 	groups := make(map[string][]int)
 	batcher, supportsBatch := remote.(batchActor)
 	workers, workCtx := errgroup.WithContext(ctx)
 	workers.SetLimit(4)
 	for i, action := range actions {
-		group, err := g.GroupFor(action.Partition)
-		if err != nil {
-			_ = workers.Wait()
-			return nil, err
-		}
+		group := targets[i]
 		if batch && supportsBatch {
 			groups[group.ID] = append(groups[group.ID], i)
 			continue
@@ -45,12 +70,24 @@ func ExecuteFragmentActions[T any](ctx context.Context, remote Remote, g Graph, 
 			return remote.Action(workCtx, group, action, &results[i])
 		})
 	}
+	const softBatchBytes = MaxFragmentBatchBytes - (MaxFragmentBatchBytes / 8)
 	for id, indices := range groups {
 		group := g.Groups[id]
 		workers.Go(func() error {
 			limit := fragmentBatchLimit(actions[indices[0]].Operation)
-			for start := 0; start < len(indices); start += limit {
-				chunk := indices[start:min(len(indices), start+limit)]
+			for start := 0; start < len(indices); {
+				end := start
+				estimated := 0
+				for end < len(indices) && end-start < limit {
+					actionBytes := estimateFragmentActionBytes(actions[indices[end]])
+					if end > start && estimated+actionBytes > softBatchBytes {
+						break
+					}
+					estimated += actionBytes
+					end++
+				}
+				chunk := indices[start:end]
+				start = end
 				payload := make([]Action, 0, len(chunk))
 				for _, index := range chunk {
 					payload = append(payload, actions[index])

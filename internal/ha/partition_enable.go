@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 	"github.com/SamuelSupe/graphdb/v2/internal/partition"
 	"github.com/SamuelSupe/graphdb/v2/internal/sharding"
 	"github.com/SamuelSupe/graphdb/v2/internal/storage"
@@ -89,29 +90,37 @@ func (c *Cluster) enablePartitionedGraph(ctx context.Context, input partition.En
 		if existing.State == "active" && existing.SourceRetired {
 			return existing, nil
 		}
+		// Release shard-global maintenanceMu and local write pause before network
+		// reservations and copy; the persisted initializing descriptor already
+		// fences writes and tasks on this tenant.
+		resume()
+		unlockMaint()
 		if existing.State == "initializing" && existing.ConversionAttempt != 0 && existing.Copy != nil && existing.Copy.Phase == "schema" {
 			if err := c.reserveConversionPartitions(ctx, input, ids, existing); err != nil {
 				return existing, err
 			}
 		}
-		// Release shard-global maintenanceMu and local write pause before network copy;
-		// the persisted initializing descriptor already fences writes and tasks on this tenant.
-		resume()
-		unlockMaint()
 		return c.copyPartitionedGraph(ctx, existing)
 	}
 	if !errors.Is(existingErr, storage.ErrNotFound) {
 		return partition.Graph{}, existingErr
 	}
-	if err := c.checkPartitionSource(ctx, input.Tenant); err != nil {
-		return partition.Graph{}, err
+	c.App.mu.RLock()
+	err = c.checkPartitionSource(ctx, input.Tenant)
+	var schema *graph.Graph
+	var manifest storage.Manifest
+	if err == nil {
+		schema, manifest, err = c.App.Store.ReadCurrentSchema(ctx, input.Tenant)
 	}
-	schema, manifest, err := c.App.Store.ReadCurrentSchema(ctx, input.Tenant)
+	c.App.mu.RUnlock()
 	if err != nil {
 		return partition.Graph{}, err
 	}
 	if c.config.Protocol >= partition.ConversionPreflightProtocol {
-		if err := c.checkPartitionSourceValues(ctx, input.Tenant, manifest.Version); err != nil {
+		readCtx, release := c.App.readContext(ctx, func() {})
+		err = c.checkPartitionSourceValues(readCtx, input.Tenant, manifest.Version)
+		release()
+		if err != nil {
 			return partition.Graph{}, err
 		}
 	}
@@ -125,39 +134,45 @@ func (c *Cluster) enablePartitionedGraph(ctx context.Context, input partition.En
 	if sourceHash == "" {
 		return partition.Graph{}, fmt.Errorf("%w: the source requires a verified published logical digest before conversion", storage.ErrConflict)
 	}
+	c.App.mu.RLock()
 	tasks, err := c.App.Store.ListTasks(ctx, input.Tenant, storage.TaskListOptions{})
-	if err != nil {
-		return partition.Graph{}, err
-	}
-	for _, task := range tasks {
-		if task.Status == storage.TaskStatusQueued || task.Status == storage.TaskStatusRunning {
-			return partition.Graph{}, fmt.Errorf("%w: finish tenant tasks before enabling partitions", storage.ErrConflict)
+	var generation int64
+	var policy graph.SourcePolicy
+	var policyConfigured bool
+	var config storage.TenantConfig
+	var relationSchemas storage.RelationSchemaCatalog
+	if err == nil {
+		for _, task := range tasks {
+			if task.Status == storage.TaskStatusQueued || task.Status == storage.TaskStatusRunning {
+				err = fmt.Errorf("%w: finish tenant tasks before enabling partitions", storage.ErrConflict)
+				break
+			}
 		}
 	}
-	generation, err := c.App.Store.ReplicationTenantGeneration(ctx, input.Tenant)
-	if err != nil {
-		return partition.Graph{}, err
+	if err == nil {
+		generation, err = c.App.Store.ReplicationTenantGeneration(ctx, input.Tenant)
 	}
-	policy, policyConfigured, err := c.App.Store.GetSourcePolicy(ctx, input.Tenant)
-	if err != nil {
-		return partition.Graph{}, err
+	if err == nil {
+		policy, policyConfigured, err = c.App.Store.GetSourcePolicy(ctx, input.Tenant)
 	}
-	config, _, err := c.App.Store.GetTenantConfig(ctx, input.Tenant)
-	if err != nil {
-		return partition.Graph{}, err
+	if err == nil {
+		config, _, err = c.App.Store.GetTenantConfig(ctx, input.Tenant)
 	}
-	if c.App.Store.Backpressure != nil {
-		limits := c.App.Store.Backpressure.Config()
-		if config.Quota.MaxEntitiesPerTenant == nil {
-			maximum := limits.MaxEntitiesPerTenant
-			config.Quota.MaxEntitiesPerTenant = &maximum
+	if err == nil {
+		if c.App.Store.Backpressure != nil {
+			limits := c.App.Store.Backpressure.Config()
+			if config.Quota.MaxEntitiesPerTenant == nil {
+				maximum := limits.MaxEntitiesPerTenant
+				config.Quota.MaxEntitiesPerTenant = &maximum
+			}
+			if config.Quota.MaxEdgesPerTenant == nil {
+				maximum := limits.MaxEdgesPerTenant
+				config.Quota.MaxEdgesPerTenant = &maximum
+			}
 		}
-		if config.Quota.MaxEdgesPerTenant == nil {
-			maximum := limits.MaxEdgesPerTenant
-			config.Quota.MaxEdgesPerTenant = &maximum
-		}
+		relationSchemas, err = c.App.Store.GetRelationSchemas(ctx, input.Tenant)
 	}
-	relationSchemas, err := c.App.Store.GetRelationSchemas(ctx, input.Tenant)
+	c.App.mu.RUnlock()
 	if err != nil {
 		return partition.Graph{}, err
 	}
@@ -182,6 +197,10 @@ func (c *Cluster) enablePartitionedGraph(ctx context.Context, input partition.En
 		if err := initialize(); err != nil {
 			return partition.Graph{}, err
 		}
+		// Once initializing is durable, ordinary writes and tasks on this
+		// tenant are already fenced; release shard-wide locks before RPCs.
+		resume()
+		unlockMaint()
 	}
 	if err := c.reserveConversionPartitions(ctx, input, ids, g); err != nil {
 		return g, err
@@ -190,9 +209,9 @@ func (c *Cluster) enablePartitionedGraph(ctx context.Context, input partition.En
 		if err := initialize(); err != nil {
 			return partition.Graph{}, err
 		}
+		resume()
+		unlockMaint()
 	}
-	resume()
-	unlockMaint()
 	return c.copyPartitionedGraph(ctx, g)
 }
 
@@ -297,6 +316,23 @@ func (c *Cluster) runPartitionBackground(ctx context.Context) {
 		if err != nil {
 			slog.Warn("list graph background work", "group", c.App.ShardID, "error", err)
 			continue
+		}
+		if len(failed) > 0 || len(failures) > 0 {
+			present := make(map[string]struct{}, len(tenants))
+			for _, tenant := range tenants {
+				present[tenant] = struct{}{}
+			}
+			for tenant := range failed {
+				if _, ok := present[tenant]; !ok {
+					delete(failed, tenant)
+					delete(failures, tenant)
+				}
+			}
+			for tenant := range failures {
+				if _, ok := present[tenant]; !ok {
+					delete(failures, tenant)
+				}
+			}
 		}
 		for count := 0; count < len(tenants) && len(active) < concurrency; count++ {
 			offset %= len(tenants)

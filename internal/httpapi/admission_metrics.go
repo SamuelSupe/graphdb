@@ -20,14 +20,14 @@ func (a *QueryAdmission) observation() admissionObservation {
 	if a == nil {
 		return admissionObservation{}
 	}
-	return admissionObservation{Enabled: true, Active: a.active.Load(), Waiting: a.waiting.Load(), GlobalLimit: cap(a.global), PerTenantLimit: a.perTenantMax, QueueSeconds: a.queueTimeout.Seconds()}
+	return a.slotAdmission.observation()
 }
 
 func (a *WriteAdmission) observation() admissionObservation {
 	if a == nil {
 		return admissionObservation{}
 	}
-	return admissionObservation{Enabled: true, Active: a.active.Load(), Waiting: a.waiting.Load(), GlobalLimit: cap(a.global), PerTenantLimit: a.perTenantMax, QueueSeconds: a.queueTimeout.Seconds()}
+	return a.slotAdmission.observation()
 }
 
 func (s *Server) admissionObservations() map[string]admissionObservation {

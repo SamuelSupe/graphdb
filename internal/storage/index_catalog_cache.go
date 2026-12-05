@@ -6,13 +6,137 @@ import (
 	"time"
 )
 
-type indexCatalogLoad struct {
+type catalogSingleflightLoad[T any] struct {
 	done       chan struct{}
 	generation uint64
-	catalog    IndexCatalog
+	catalog    T
 	meta       ObjectMeta
 	err        error
 	canceled   bool
+}
+
+type indexCatalogLoad = catalogSingleflightLoad[IndexCatalog]
+
+type catalogSingleflightOps[T any] struct {
+	abortMessage string
+	getFresh     func(tenantID string, now time.Time) (T, ObjectMeta, bool)
+	getLoads     func() map[string]*catalogSingleflightLoad[T]
+	setLoads     func(map[string]*catalogSingleflightLoad[T])
+	getGen       func(tenantID string) uint64
+	fetch        func(ctx context.Context, tenantID string) (T, ObjectMeta, error)
+	prepare      func(catalog *T, err error)
+	store        func(tenantID string, catalog T, meta ObjectMeta, err error, now time.Time)
+	copyValue    func(T) T
+}
+
+func catalogCacheResult[T any](catalog T, meta ObjectMeta) (T, ObjectMeta, error) {
+	if !meta.Exists {
+		var zero T
+		return zero, meta, ErrNotFound
+	}
+	return catalog, meta, nil
+}
+
+func loadSingleflightCatalog[T any](
+	s *TenantStore,
+	ctx context.Context,
+	tenantID string,
+	ops catalogSingleflightOps[T],
+) (T, ObjectMeta, error) {
+	for {
+		s.lockMu.Lock()
+		if catalog, meta, ok := ops.getFresh(tenantID, time.Now()); ok {
+			s.lockMu.Unlock()
+			return catalogCacheResult(catalog, meta)
+		}
+		loads := ops.getLoads()
+		if load := loads[tenantID]; load != nil {
+			s.lockMu.Unlock()
+			select {
+			case <-load.done:
+				if load.canceled && ctx.Err() == nil {
+					continue
+				}
+				return ops.copyValue(load.catalog), load.meta, load.err
+			case <-ctx.Done():
+				var zero T
+				return zero, ObjectMeta{}, ctx.Err()
+			}
+		}
+		load := &catalogSingleflightLoad[T]{
+			done:       make(chan struct{}),
+			generation: ops.getGen(tenantID),
+		}
+		if loads == nil {
+			loads = map[string]*catalogSingleflightLoad[T]{}
+			ops.setLoads(loads)
+		}
+		loads[tenantID] = load
+		s.lockMu.Unlock()
+
+		return runSingleflightCatalogLoad(s, ctx, tenantID, load, ops)
+	}
+}
+
+func runSingleflightCatalogLoad[T any](
+	s *TenantStore,
+	ctx context.Context,
+	tenantID string,
+	load *catalogSingleflightLoad[T],
+	ops catalogSingleflightOps[T],
+) (T, ObjectMeta, error) {
+	finished := false
+	defer func() {
+		if !finished {
+			var zero T
+			finishSingleflightCatalogLoad(
+				s, tenantID, load, zero, ObjectMeta{},
+				errors.New(ops.abortMessage), true, ops,
+			)
+		}
+	}()
+	catalog, meta, err := ops.fetch(ctx, tenantID)
+	finishSingleflightCatalogLoad(
+		s, tenantID, load, catalog, meta, err,
+		loadCanceledByContext(ctx, err), ops,
+	)
+	finished = true
+	return ops.copyValue(load.catalog), load.meta, load.err
+}
+
+func finishSingleflightCatalogLoad[T any](
+	s *TenantStore,
+	tenantID string,
+	load *catalogSingleflightLoad[T],
+	catalog T,
+	meta ObjectMeta,
+	err error,
+	canceled bool,
+	ops catalogSingleflightOps[T],
+) {
+	if ops.prepare != nil {
+		ops.prepare(&catalog, err)
+	}
+	s.lockMu.Lock()
+	now := time.Now()
+	stale := ops.getGen(tenantID) != load.generation
+	if cached, cachedMeta, ok := ops.getFresh(tenantID, now); ok {
+		catalog, meta = cached, cachedMeta
+		_, _, err = catalogCacheResult(cached, cachedMeta)
+		canceled = false
+	} else if !stale {
+		ops.store(tenantID, catalog, meta, err, now)
+	}
+	load.catalog = ops.copyValue(catalog)
+	load.meta = meta
+	load.err = err
+	load.canceled = canceled
+	loads := ops.getLoads()
+	if loads[tenantID] == load {
+		delete(loads, tenantID)
+	}
+	close(load.done)
+	s.lockMu.Unlock()
 }
 
 func (s *TenantStore) getCachedIndexCatalogFreshLocked(
@@ -30,116 +154,33 @@ func (s *TenantStore) loadIndexCatalog(
 	ctx context.Context,
 	tenantID string,
 ) (IndexCatalog, ObjectMeta, error) {
-	for {
-		s.lockMu.Lock()
-		if catalog, meta, ok := s.getCachedIndexCatalogFreshLocked(
-			tenantID, time.Now(),
-		); ok {
-			s.lockMu.Unlock()
-			return indexCatalogCacheResult(catalog, meta)
-		}
-		if load := s.indexCatalogLoads[tenantID]; load != nil {
-			s.lockMu.Unlock()
-			select {
-			case <-load.done:
-				if load.canceled && ctx.Err() == nil {
-					continue
-				}
-				return copyIndexCatalog(load.catalog), load.meta, load.err
-			case <-ctx.Done():
-				return IndexCatalog{}, ObjectMeta{}, ctx.Err()
+	return loadSingleflightCatalog(s, ctx, tenantID, catalogSingleflightOps[IndexCatalog]{
+		abortMessage: "index catalog load aborted",
+		getFresh:     s.getCachedIndexCatalogFreshLocked,
+		getLoads:     func() map[string]*indexCatalogLoad { return s.indexCatalogLoads },
+		setLoads:     func(m map[string]*indexCatalogLoad) { s.indexCatalogLoads = m },
+		getGen:       func(tenantID string) uint64 { return s.indexCatalogGeneration[tenantID] },
+		fetch:        s.getIndexCatalogWithMeta,
+		prepare: func(catalog *IndexCatalog, err error) {
+			if err == nil && catalog.contentHash == "" {
+				catalog.contentHash, _ = indexCatalogContentHash(*catalog)
 			}
-		}
-		load := &indexCatalogLoad{
-			done:       make(chan struct{}),
-			generation: s.indexCatalogGeneration[tenantID],
-		}
-		if s.indexCatalogLoads == nil {
-			s.indexCatalogLoads = map[string]*indexCatalogLoad{}
-		}
-		s.indexCatalogLoads[tenantID] = load
-		s.lockMu.Unlock()
-
-		return s.runIndexCatalogLoad(ctx, tenantID, load)
-	}
-}
-
-func (s *TenantStore) runIndexCatalogLoad(
-	ctx context.Context,
-	tenantID string,
-	load *indexCatalogLoad,
-) (IndexCatalog, ObjectMeta, error) {
-	finished := false
-	defer func() {
-		if !finished {
-			s.finishIndexCatalogLoad(
-				tenantID, load, IndexCatalog{}, ObjectMeta{},
-				errors.New("index catalog load aborted"), false,
-			)
-		}
-	}()
-	catalog, meta, err := s.getIndexCatalogWithMeta(ctx, tenantID)
-	s.finishIndexCatalogLoad(
-		tenantID, load, catalog, meta, err,
-		loadCanceledByContext(ctx, err),
-	)
-	finished = true
-	return copyIndexCatalog(load.catalog), load.meta, load.err
-}
-
-func (s *TenantStore) finishIndexCatalogLoad(
-	tenantID string,
-	load *indexCatalogLoad,
-	catalog IndexCatalog,
-	meta ObjectMeta,
-	err error,
-	canceled bool,
-) {
-	contentHash := catalog.contentHash
-	if err == nil && contentHash == "" {
-		contentHash, _ = indexCatalogContentHash(catalog)
-	}
-
-	s.lockMu.Lock()
-	stale := s.indexCatalogGeneration[tenantID] != load.generation
-	if cached, cachedMeta, ok := s.getCachedIndexCatalogFreshLocked(
-		tenantID, time.Now(),
-	); ok {
-		catalog, meta = cached, cachedMeta
-		_, _, err = indexCatalogCacheResult(cached, cachedMeta)
-	} else if !stale {
-		if err == nil {
-			catalog.contentHash = contentHash
-			s.setCachedIndexCatalogEntryLocked(tenantID, cachedIndexCatalog{
-				catalog:     copyIndexCatalog(catalog),
-				meta:        meta,
-				contentHash: contentHash,
-				checkedAt:   time.Now(),
-			})
-		} else if errors.Is(err, ErrNotFound) {
-			s.setCachedIndexCatalogEntryLocked(tenantID, cachedIndexCatalog{
-				meta:      meta,
-				checkedAt: time.Now(),
-			})
-		}
-	}
-	load.catalog = copyIndexCatalog(catalog)
-	load.meta = meta
-	load.err = err
-	load.canceled = canceled
-	if s.indexCatalogLoads[tenantID] == load {
-		delete(s.indexCatalogLoads, tenantID)
-	}
-	close(load.done)
-	s.lockMu.Unlock()
-}
-
-func indexCatalogCacheResult(
-	catalog IndexCatalog,
-	meta ObjectMeta,
-) (IndexCatalog, ObjectMeta, error) {
-	if !meta.Exists {
-		return IndexCatalog{}, meta, ErrNotFound
-	}
-	return catalog, meta, nil
+		},
+		store: func(tenantID string, catalog IndexCatalog, meta ObjectMeta, err error, now time.Time) {
+			if err == nil {
+				s.setCachedIndexCatalogEntryLocked(tenantID, cachedIndexCatalog{
+					catalog:     copyIndexCatalog(catalog),
+					meta:        meta,
+					contentHash: catalog.contentHash,
+					checkedAt:   now,
+				})
+			} else if errors.Is(err, ErrNotFound) {
+				s.setCachedIndexCatalogEntryLocked(tenantID, cachedIndexCatalog{
+					meta:      meta,
+					checkedAt: now,
+				})
+			}
+		},
+		copyValue: copyIndexCatalog,
+	})
 }

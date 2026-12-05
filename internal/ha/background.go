@@ -35,9 +35,13 @@ func (c *Cluster) RunBackground(ctx context.Context) {
 			tick = true
 		case <-c.flushWake:
 		}
+		all := time.Now().After(nextFlush)
+		if !all && !tick && !c.App.hasReadyFlushBatch(c.FlushMaxRequests, c.FlushMaxBytes) {
+			continue
+		}
 		operationCtx, cancel := context.WithTimeout(ctx, time.Minute)
 		if c.Node.ReadBarrier(operationCtx) == nil {
-			all := time.Now().After(nextFlush)
+			all = time.Now().After(nextFlush)
 			_ = c.flushReady(operationCtx, all)
 			if all {
 				nextFlush = time.Now().Add(interval)
@@ -98,6 +102,17 @@ func (c *Cluster) scheduleHAMaintenanceOnce(ctx context.Context, now time.Time, 
 	c.App.mu.RUnlock()
 	if err != nil {
 		return
+	}
+	if len(lastGC) > len(tenants) {
+		present := make(map[string]struct{}, len(tenants))
+		for _, tenant := range tenants {
+			present[tenant] = struct{}{}
+		}
+		for tenant := range lastGC {
+			if _, ok := present[tenant]; !ok {
+				delete(lastGC, tenant)
+			}
+		}
 	}
 	inodePressure := diskErr == nil && disk.InodesKnown && disk.MinimumFreeInodes > 0 && disk.AvailableInodes/2 < disk.MinimumFreeInodes
 	for _, tenant := range tenants {
@@ -232,17 +247,22 @@ func (c *Cluster) runQueuedTask(ctx context.Context) (err error) {
 	defer c.maintenanceMu.Unlock()
 	finish := c.metrics.Start("maintenance_poll")
 	defer func() { finish(err) }()
+	c.App.mu.RLock()
 	tenants, err := c.App.Store.ListManagedTenants(ctx)
+	var candidates []storage.Task
+	if err == nil {
+		for _, tenant := range tenants {
+			tasks, taskErr := c.App.Store.QueuedMaintenanceTasks(ctx, tenant)
+			if taskErr != nil {
+				err = taskErr
+				break
+			}
+			candidates = append(candidates, tasks...)
+		}
+	}
+	c.App.mu.RUnlock()
 	if err != nil {
 		return err
-	}
-	var candidates []storage.Task
-	for _, tenant := range tenants {
-		tasks, err := c.App.Store.QueuedMaintenanceTasks(ctx, tenant)
-		if err != nil {
-			return err
-		}
-		candidates = append(candidates, tasks...)
 	}
 	key := func(task storage.Task) string { return task.TenantID + "/" + task.ID }
 	pending := make(map[string]bool, len(candidates))
@@ -264,11 +284,14 @@ func (c *Cluster) runQueuedTask(ctx context.Context) (err error) {
 		if now.Before(c.maintenanceRetries[key(*candidate)].next) {
 			continue
 		}
-		if err := c.App.Store.CheckTaskDiskSpace(ctx, *candidate); err != nil {
+		c.App.mu.RLock()
+		diskErr := c.App.Store.CheckTaskDiskSpace(ctx, *candidate)
+		c.App.mu.RUnlock()
+		if diskErr != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			admissionErr = err
+			admissionErr = diskErr
 			c.metrics.Event("maintenance_deferred")
 			continue
 		}
@@ -290,35 +313,41 @@ func (c *Cluster) runQueuedTask(ctx context.Context) (err error) {
 	if prepared {
 		id := key(*queued)
 		retry := c.maintenanceRetries[id]
+		workCtx := ctx
+		var resume func()
 		if retry.conflicts >= 3 {
-			operation, resume, err := c.pauseMaintenance(ctx, *queued)
+			operation, releasePause, err := c.pauseMaintenance(ctx, *queued)
 			if err != nil {
 				return err
 			}
+			resume = releasePause
 			defer resume()
-			ctx = operation
+			workCtx = operation
 		}
 		c.App.mu.RLock()
 		snapshotBudget := c.App.MaxSnapshotBytes
-		generation, err := c.App.Store.ReplicationTenantGeneration(ctx, queued.TenantID)
+		generation, err := c.App.Store.ReplicationTenantGeneration(workCtx, queued.TenantID)
 		generationKnown := err == nil
 		var source *storage.ReplicatedMaintenanceSource
 		if err == nil {
 			finish := c.metrics.Start("maintenance_capture")
-			source, err = c.App.Store.CaptureReplicatedMaintenance(ctx, *queued)
+			source, err = c.App.Store.CaptureReplicatedMaintenance(workCtx, *queued)
 			finish(err)
 		}
 		c.App.mu.RUnlock()
 		if err == nil {
 			defer source.Close()
 			finish := c.metrics.Start("maintenance_prepare")
-			input, buildErr := source.Build(ctx, snapshotBudget)
+			input, buildErr := source.Build(workCtx, snapshotBudget)
 			finish(buildErr)
 			err = buildErr
 			if err == nil {
 				defer input.Close()
-				err = c.replicateMaintenance(ctx, *queued, input, generation)
+				err = c.replicateMaintenance(workCtx, *queued, input, generation)
 			}
+		}
+		if resume != nil {
+			resume()
 		}
 		if generationKnown && permanentTaskPreparationError(err) {
 			cmd, commandErr := newCommand("task")
@@ -333,7 +362,7 @@ func (c *Cluster) runQueuedTask(ctx context.Context) (err error) {
 			delete(c.maintenanceRetries, id)
 			return nil
 		}
-		if errors.Is(err, context.Canceled) {
+		if ctx.Err() != nil {
 			return err
 		}
 		if c.maintenanceRetries == nil {
@@ -382,9 +411,14 @@ func (c *Cluster) runQueuedTask(ctx context.Context) (err error) {
 	}
 	if err == nil && restoreTask(*queued) {
 		if ready {
-			return c.publishRestore(ctx, *queued, staged)
+			err = c.publishRestore(ctx, *queued, staged)
+		} else {
+			err = c.replicateRestore(ctx, *queued, restore, generation)
 		}
-		return c.replicateRestore(ctx, *queued, restore, generation)
+		if err == nil {
+			delete(c.maintenanceRetries, key(*queued))
+		}
+		return err
 	}
 	prepareErr := err
 	var pressure *storage.BackpressureError
@@ -412,6 +446,9 @@ func (c *Cluster) runQueuedTask(ctx context.Context) (err error) {
 		cmd.Error = prepareErr.Error()
 	}
 	_, err = c.propose(ctx, cmd)
+	if err == nil {
+		delete(c.maintenanceRetries, key(*queued))
+	}
 	return err
 }
 

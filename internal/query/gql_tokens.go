@@ -150,10 +150,7 @@ func isGQLBareChar(r rune) bool {
 }
 
 func classifyGQLNumber(value string) (bool, error) {
-	if value == "" {
-		return false, nil
-	}
-	if !(value[0] == '-' || value[0] == '+' || (value[0] >= '0' && value[0] <= '9')) {
+	if !isStrictGQLDecimal(value) {
 		return false, nil
 	}
 	_, err := strconv.ParseFloat(value, 64)
@@ -164,4 +161,45 @@ func classifyGQLNumber(value string) (bool, error) {
 		return false, fmt.Errorf("%w: numeric literal %q out of range", ErrInvalid, value)
 	}
 	return false, nil
+}
+
+// isStrictGQLDecimal matches [+-]?\d+(\.\d+)?([eE][+-]?\d+)? so Go-specific
+// ParseFloat extensions (1_000, 0x1p4, +Inf, -NaN) are not misclassified.
+func isStrictGQLDecimal(s string) bool {
+	i := 0
+	n := len(s)
+	if i < n && (s[i] == '+' || s[i] == '-') {
+		i++
+	}
+	intStart := i
+	for i < n && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == intStart {
+		return false
+	}
+	if i < n && s[i] == '.' {
+		i++
+		fracStart := i
+		for i < n && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == fracStart {
+			return false
+		}
+	}
+	if i < n && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < n && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		expStart := i
+		for i < n && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == expStart {
+			return false
+		}
+	}
+	return i == n
 }

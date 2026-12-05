@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,9 +16,24 @@ import (
 )
 
 func requestFilters(request Request) []Filter {
-	filters := append([]Filter(nil), request.Where...)
-	for field, value := range request.Filters {
-		filters = append(filters, Filter{Field: field, Op: "eq", Value: value})
+	filters := make([]Filter, len(request.Where), len(request.Where)+len(request.Filters))
+	copy(filters, request.Where)
+	if len(request.Filters) == 0 {
+		return filters
+	}
+	if len(request.Filters) == 1 {
+		for field, value := range request.Filters {
+			filters = append(filters, Filter{Field: field, Op: "eq", Value: value})
+		}
+		return filters
+	}
+	keys := make([]string, 0, len(request.Filters))
+	for field := range request.Filters {
+		keys = append(keys, field)
+	}
+	slices.Sort(keys)
+	for _, field := range keys {
+		filters = append(filters, Filter{Field: field, Op: "eq", Value: request.Filters[field]})
 	}
 	return filters
 }
@@ -226,9 +242,9 @@ func filterMatches(actual any, exists bool, filter Filter) bool {
 	case "contains":
 		if actualStr, ok := actual.(string); ok {
 			if wantStr, ok := filter.Value.(string); ok {
-				return strings.Contains(strings.ToLower(actualStr), strings.ToLower(wantStr))
+				return containsFold(actualStr, wantStr)
 			}
-			return strings.Contains(strings.ToLower(actualStr), strings.ToLower(fmt.Sprint(filter.Value)))
+			return containsFold(actualStr, canonicalScalarText(filter.Value))
 		}
 		if values, ok := actual.([]any); ok {
 			for _, value := range values {
@@ -262,9 +278,9 @@ func filterMatches(actual any, exists bool, filter Filter) bool {
 			}
 			return false
 		}
-		return strings.Contains(strings.ToLower(fmt.Sprint(actual)), strings.ToLower(fmt.Sprint(filter.Value)))
+		return containsFold(canonicalScalarText(actual), canonicalScalarText(filter.Value))
 	case "fuzzy":
-		return fuzzyMatch(filterText(actual), filterText(filter.Value))
+		return fuzzyMatch(canonicalScalarText(actual), canonicalScalarText(filter.Value))
 	default:
 		return false
 	}
@@ -494,8 +510,8 @@ func valuesEqual(left any, right any) bool {
 		}
 		return true
 	}
-	if leftMap, ok := left.(map[string]any); ok {
-		rightMap, ok := right.(map[string]any)
+	if leftMap, ok := asStringMap(left); ok {
+		rightMap, ok := asStringMap(right)
 		if !ok || len(leftMap) != len(rightMap) {
 			return false
 		}
@@ -508,6 +524,17 @@ func valuesEqual(left any, right any) bool {
 		return true
 	}
 	return reflect.DeepEqual(left, right)
+}
+
+func asStringMap(v any) (map[string]any, bool) {
+	switch m := v.(type) {
+	case map[string]any:
+		return m, true
+	case graph.Fields:
+		return map[string]any(m), true
+	default:
+		return nil, false
+	}
 }
 
 func isSliceValue(v any) bool {
@@ -639,6 +666,20 @@ func asFloat(value any) (float64, bool) {
 		return float64(typed), true
 	case int32:
 		return float64(typed), true
+	case int16:
+		return float64(typed), true
+	case int8:
+		return float64(typed), true
+	case uint:
+		return float64(typed), true
+	case uint64:
+		return float64(typed), true
+	case uint32:
+		return float64(typed), true
+	case uint16:
+		return float64(typed), true
+	case uint8:
+		return float64(typed), true
 	case json.Number:
 		value, err := typed.Float64()
 		return value, err == nil
@@ -666,6 +707,53 @@ func fuzzyMatch(text, pattern string) bool {
 		want = unicode.ToLower(want)
 	}
 	return false
+}
+
+func containsFold(s, substr string) bool {
+	if substr == "" {
+		return true
+	}
+	// Fast path for ASCII haystack and needle (zero allocations).
+	if isASCIIString(s) && isASCIIString(substr) {
+		if len(substr) > len(s) {
+			return false
+		}
+		first := asciiLower(substr[0])
+		limit := len(s) - len(substr)
+		for i := 0; i <= limit; i++ {
+			if asciiLower(s[i]) != first {
+				continue
+			}
+			matched := true
+			for j := 1; j < len(substr); j++ {
+				if asciiLower(s[i+j]) != asciiLower(substr[j]) {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				return true
+			}
+		}
+		return false
+	}
+	return strings.Contains(strings.ToLower(s), strings.ToLower(substr))
+}
+
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiLower(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
 }
 
 func filterText(value any) string {

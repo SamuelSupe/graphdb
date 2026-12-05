@@ -202,6 +202,9 @@ func (c *Client) Ingest(ctx context.Context, request IngestRequest) (out IngestR
 		return out, err
 	}
 	if status.Result == nil {
+		if status.LastError != "" {
+			return out, fmt.Errorf("graphdb: terminal ingest status %q has no result: %s", status.State, status.LastError)
+		}
 		return out, fmt.Errorf("graphdb: terminal ingest status %q has no result", status.State)
 	}
 	// Partial-failure batches (Applied > 0, ErrorCode == "") return HTTP 207
@@ -322,9 +325,7 @@ func (c *Client) WaitIngest(ctx context.Context, statusURL string, options *Inge
 				timer := time.NewTimer(delay)
 				select {
 				case <-ctx.Done():
-					if !timer.Stop() {
-						<-timer.C
-					}
+					timer.Stop()
 					return IngestBatchStatus{}, ctx.Err()
 				case <-timer.C:
 					continue
@@ -342,9 +343,7 @@ func (c *Client) WaitIngest(ctx context.Context, statusURL string, options *Inge
 		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
-			}
+			timer.Stop()
 			return IngestBatchStatus{}, ctx.Err()
 		case <-timer.C:
 		}

@@ -96,11 +96,13 @@ func newReport(cfg config) *report {
 
 func (r *report) add(e event) {
 	r.events++
-	if r.firstAt.IsZero() || e.At.Before(r.firstAt) {
-		r.firstAt = e.At
-	}
-	if e.At.After(r.lastAt) {
-		r.lastAt = e.At
+	if !e.At.IsZero() {
+		if r.firstAt.IsZero() || e.At.Before(r.firstAt) {
+			r.firstAt = e.At
+		}
+		if e.At.After(r.lastAt) {
+			r.lastAt = e.At
+		}
 	}
 	switch e.Kind {
 	case "usage_sample":

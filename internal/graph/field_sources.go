@@ -10,7 +10,7 @@ func stampFieldSources(entity *Entity, version int64, updatedAt time.Time) {
 	owner := writeOwnerFromEntity(*entity, version, updatedAt)
 	entity.ExistenceSource = &owner
 	if entity.FieldSources == nil {
-		entity.FieldSources = map[string]FieldSource{}
+		entity.FieldSources = make(map[string]FieldSource, len(entity.Fields))
 	}
 	for field := range entity.Fields {
 		if source, ok := entity.FieldSources[field]; ok {
@@ -83,7 +83,7 @@ func mergeEntityForUpsert(existing Entity, incoming Entity, targetID string, fie
 			setFieldSource(&merged, field, fieldOwner)
 			continue
 		}
-		if reflect.DeepEqual(current, value) {
+		if fieldValuesEqual(current, value) {
 			continue
 		}
 		report.Suppressed = append(report.Suppressed, FieldConflict{
@@ -99,6 +99,9 @@ func mergeEntityForUpsert(existing Entity, incoming Entity, targetID string, fie
 			IncomingValue:    copyAny(value),
 			Message:          "incoming field value was ignored because source priority is lower",
 		})
+	}
+	if len(incoming.Identity) > 0 && merged.Identity == nil {
+		merged.Identity = make(map[string]any, len(incoming.Identity))
 	}
 	for key, value := range incoming.Identity {
 		if fieldVal, hasField := merged.Fields[key]; hasField {
@@ -203,7 +206,7 @@ func backfillFieldSources(entity *Entity) {
 		entity.ExistenceSource = &owner
 	}
 	if entity.FieldSources == nil {
-		entity.FieldSources = map[string]FieldSource{}
+		entity.FieldSources = make(map[string]FieldSource, len(entity.Fields))
 	}
 	for field := range entity.Fields {
 		if _, ok := entity.FieldSources[field]; !ok {
@@ -251,7 +254,7 @@ func fallbackWithVersion(source FieldSource, version int64, updatedAt time.Time)
 
 func setFieldSource(entity *Entity, field string, source FieldSource) {
 	if entity.FieldSources == nil {
-		entity.FieldSources = map[string]FieldSource{}
+		entity.FieldSources = make(map[string]FieldSource, len(entity.Fields))
 	}
 	entity.FieldSources[field] = source
 }

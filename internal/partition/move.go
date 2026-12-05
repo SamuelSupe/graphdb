@@ -208,9 +208,13 @@ func (s Store) applyDataMove(ctx context.Context, a Action) (any, error) {
 				}
 			}
 			tree := s.Tree(a.Tenant, a.Generation, a.Partition)
+			keys := make([]string, len(pages))
+			for i, page := range pages {
+				keys[i] = tree.pageKey(page.Hash)
+			}
 			// Check existing content before writing any page in the batch.
-			for _, page := range pages {
-				previous, err := s.Objects.Get(ctx, tree.pageKey(page.Hash))
+			for i, page := range pages {
+				previous, err := s.Objects.Get(ctx, keys[i])
 				if err == nil && !bytes.Equal(previous, page.Data) {
 					return nil, fmt.Errorf("%w: immutable imported partition page changed", ErrPartitionCorrupt)
 				}
@@ -218,8 +222,11 @@ func (s Store) applyDataMove(ctx context.Context, a Action) (any, error) {
 					return nil, err
 				}
 			}
-			for _, page := range pages {
-				_, err := s.Objects.PutConditional(ctx, tree.pageKey(page.Hash), page.Data, storage.PutCondition{IfNoneMatch: true})
+			if err := s.journalObjects(ctx, keys...); err != nil {
+				return nil, err
+			}
+			for i, page := range pages {
+				_, err := s.Objects.PutConditional(ctx, keys[i], page.Data, storage.PutCondition{IfNoneMatch: true})
 				if err != nil && !errors.Is(err, storage.ErrConflict) {
 					return nil, err
 				}
@@ -269,11 +276,13 @@ func (s Store) applyDataMove(ctx context.Context, a Action) (any, error) {
 		case "data_move_thaw":
 			// Cancellation always installs a fresh epoch, including cancellation before
 			// the source fence. Neither an old writer nor a staged target can reappear.
-			if state.State == "active" && state.LastTxn == a.Txn && state.Epoch == a.Epoch+2 {
-				return state, nil
-			}
-			if state.Prepared != nil || state.State != "active" && !(state.State == "frozen" && state.LastTxn == a.Txn) || a.Epoch > math.MaxUint64-2 {
+			if state.Prepared != nil || state.State != "active" && !(state.State == "frozen" && state.LastTxn == a.Txn) || a.Epoch > math.MaxUint64-2 || a.Sequence <= state.Sequence {
 				return nil, conflict("source cannot cancel this move")
+			}
+			if state.Capture != "" {
+				if err := s.deletePrefixObjects(ctx, s.deltaTree(a.Tenant, a.Generation, a.Partition, state.Capture).Prefix+"/"); err != nil {
+					return nil, err
+				}
 			}
 			state.Capture = ""
 			state.CaptureRoot = Root{}
@@ -296,26 +305,18 @@ func (s Store) applyDataMove(ctx context.Context, a Action) (any, error) {
 			state.CaptureRoot = Root{}
 			state.CaptureViews = nil
 			for _, prefix := range []string{s.Tree(a.Tenant, a.Generation, a.Partition).Prefix + "/", path.Join(s.namespace(a.Tenant, a.Generation), fmt.Sprintf("partitions/%02x/moves", a.Partition)) + "/"} {
-				var objects []storage.ObjectInfo
-				if paged, ok := s.Objects.(interface {
-					ListPage(context.Context, string, string, int) ([]storage.ObjectInfo, string, error)
-				}); ok {
-					objects, _, err = paged.ListPage(ctx, prefix, "", 64)
-				} else {
-					objects, err = s.Objects.List(ctx, prefix)
-					if len(objects) > 64 {
-						objects = objects[:64]
-					}
-				}
+				objects, _, err := s.objectPage(ctx, prefix, "", 64)
 				if err != nil {
 					return nil, err
 				}
-				for _, object := range objects {
-					if err := s.Objects.Delete(ctx, object.Key); err != nil {
+				if len(objects) > 0 {
+					keys := make([]string, len(objects))
+					for i, object := range objects {
+						keys[i] = object.Key
+					}
+					if err := s.deleteObjects(ctx, keys); err != nil {
 						return nil, err
 					}
-				}
-				if len(objects) > 0 {
 					return state, s.save(ctx, s.dataKey(a.Tenant, a.Generation, a.Partition), state)
 				}
 			}

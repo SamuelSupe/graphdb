@@ -174,6 +174,7 @@ func (s Store) applyDataGCState(ctx context.Context, a Action, state DataState) 
 			if gc.Buffered || a.Revision >= BatchGCRevision {
 				limit = 32
 			}
+			batchSeen := make(map[string]struct{}, limit)
 			for count := 0; len(gc.Stack) > 0 && count < limit; count++ {
 				last := len(gc.Stack) - 1
 				root := gc.Stack[last]
@@ -181,11 +182,16 @@ func (s Store) applyDataGCState(ctx context.Context, a Action, state DataState) 
 				if root.Hash == "" {
 					continue
 				}
+				if _, dup := batchSeen[root.Hash]; dup {
+					continue
+				}
 				if _, found, err := seenTree.Get(ctx, gc.Seen, root.Hash); err != nil {
 					return nil, err
 				} else if found {
+					batchSeen[root.Hash] = struct{}{}
 					continue
 				}
+				batchSeen[root.Hash] = struct{}{}
 				page, err := dataTree.load(ctx, root)
 				if err != nil {
 					return nil, err
@@ -290,13 +296,9 @@ func (s Store) applyDataGCState(ctx context.Context, a Action, state DataState) 
 	return state, s.save(ctx, s.dataKey(a.Tenant, a.Generation, a.Partition), state)
 }
 
-func (s Store) deleteGCObjects(ctx context.Context, keys []string, plannedSweep bool) error {
-	if plannedSweep {
-		if reclaimer, ok := s.Objects.(interface {
-			DeferPageReclaim(context.Context, []string) error
-		}); ok {
-			return reclaimer.DeferPageReclaim(ctx, keys)
-		}
+func (s Store) deleteObjects(ctx context.Context, keys []string) error {
+	if len(keys) == 0 {
+		return nil
 	}
 	if err := s.journalObjects(ctx, keys...); err != nil {
 		return err
@@ -307,6 +309,33 @@ func (s Store) deleteGCObjects(ctx context.Context, keys []string, plannedSweep 
 		}
 	}
 	return nil
+}
+
+func (s Store) deletePrefixObjects(ctx context.Context, prefix string) error {
+	var keys []string
+	if err := s.walkObjects(ctx, prefix, func(object storage.ObjectInfo) error {
+		keys = append(keys, object.Key)
+		if len(keys) < 64 {
+			return nil
+		}
+		err := s.deleteObjects(ctx, keys)
+		keys = keys[:0]
+		return err
+	}); err != nil {
+		return err
+	}
+	return s.deleteObjects(ctx, keys)
+}
+
+func (s Store) deleteGCObjects(ctx context.Context, keys []string, plannedSweep bool) error {
+	if plannedSweep {
+		if reclaimer, ok := s.Objects.(interface {
+			DeferPageReclaim(context.Context, []string) error
+		}); ok {
+			return reclaimer.DeferPageReclaim(ctx, keys)
+		}
+	}
+	return s.deleteObjects(ctx, keys)
 }
 
 func uniqueHashRows(rows []Row) []Row {

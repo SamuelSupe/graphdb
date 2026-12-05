@@ -44,14 +44,14 @@ func pageMaterializedNeighbors(g *graph.Graph, startID string, request Request, 
 		direction = "both"
 	}
 	err := budget.measure("expand-neighbors", directionDetail(request), 0, func() (int, error) {
-		err := g.VisitNeighborsByEdgeID(startID, direction, relationTypeSet(request), request.Path.NodeKinds, impact, startEdgeID, func() error { return budget.add(1) }, func(neighbor graph.Neighbor) (bool, error) {
+		err := g.VisitNeighborsByEdgeIDBorrowed(startID, direction, relationTypeSet(request), request.Path.NodeKinds, impact, startEdgeID, func() error { return budget.add(1) }, func(neighbor graph.Neighbor) (bool, error) {
 			if cursor.After != "" && !state.pastCursor && neighbor.Edge.ID > startEdgeID {
 				return false, invalidCursorAfter(cursor)
 			}
 			if !budget.allowsEntity(neighbor.Entity) {
 				return true, nil
 			}
-			stop, err := appendPageNeighbor(&results, neighbor, request, cursor, state, budget)
+			stop, err := appendPageNeighborBorrowed(&results, neighbor, request, cursor, state, budget, true)
 			return !stop, err
 		})
 		return len(results), err
@@ -204,6 +204,10 @@ func pageNeighborSlice(g *graph.Graph, request Request, cursor cursorState, budg
 }
 
 func appendPageNeighbor(results *[]Result, neighbor graph.Neighbor, request Request, cursor cursorState, state *matchPageState, budget *budget) (bool, error) {
+	return appendPageNeighborBorrowed(results, neighbor, request, cursor, state, budget, false)
+}
+
+func appendPageNeighborBorrowed(results *[]Result, neighbor graph.Neighbor, request Request, cursor cursorState, state *matchPageState, budget *budget, borrowed bool) (bool, error) {
 	budget.visited++
 	entity := neighbor.Entity
 	if !budget.allowsEntity(entity) || !requestEntityMatches(&request, &entity) || !requestEdgeMatches(request, neighbor.Edge) {
@@ -218,6 +222,12 @@ func appendPageNeighbor(results *[]Result, neighbor graph.Neighbor, request Requ
 	if len(*results) >= normalizedLimit(request.Limit) {
 		state.hasNext = true
 		return true, nil
+	}
+	if borrowed {
+		entity = graph.CopyEntity(entity)
+		edge = graph.CopyEdge(edge)
+		result.Entity = &entity
+		result.Edge = &edge
 	}
 	applyProjection(&result, request.Project)
 	*results = append(*results, result)

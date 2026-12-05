@@ -52,6 +52,15 @@ func (a *Application) clearRestore(ctx context.Context, tenant, id string) error
 	if err != nil {
 		return err
 	}
+	if len(objects) > 1 {
+		keys := make([]string, len(objects))
+		for i, object := range objects {
+			keys[i] = object.Key
+		}
+		if err := a.Files.JournalReplicatedObjects(ctx, keys); err != nil {
+			return err
+		}
+	}
 	for _, object := range objects {
 		if err := a.Files.Delete(ctx, object.Key); err != nil {
 			return err

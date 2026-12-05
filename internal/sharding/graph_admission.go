@@ -118,7 +118,7 @@ func (a *graphAdmission) acquire(ctx context.Context, scope graphScope, write bo
 		return nil
 	}
 	a.mu.Unlock()
-	if waitCtx.Err() != nil {
+	if ctx.Err() != nil {
 		release()
 		return nil
 	}

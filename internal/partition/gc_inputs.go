@@ -62,15 +62,13 @@ func (s Store) reclaimInputs(ctx context.Context, g Graph, action Action) error 
 	if action.Cursor != "" && (len(action.Inputs) == 0 || action.Cursor != cursor) {
 		return invalid("graph input GC cursor made no progress")
 	}
+	var deletes []string
 	for _, input := range action.Inputs {
 		// Begin and this sweep share the Raft application order. A live
 		// coordinator whose stage loses that race restages before retrying.
 		if g.Active == nil || input.Stage != g.Active.ID {
-			key := s.inputKey(g.Tenant, g.Generation, input.Stage, input.Digest)
-			if err := s.Objects.Delete(ctx, key); err != nil {
-				return err
-			}
+			deletes = append(deletes, s.inputKey(g.Tenant, g.Generation, input.Stage, input.Digest))
 		}
 	}
-	return nil
+	return s.deleteObjects(ctx, deletes)
 }

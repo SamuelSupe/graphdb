@@ -58,30 +58,19 @@ func marshalParquetSnapshotSchema(ctx context.Context, schemaData snapshotSchema
 	if err != nil {
 		return nil, err
 	}
-	rows := snapshotSchemaRows(normalized)
-	schema := codec.ParquetCommitArrowSchema()
-	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
-	defer builder.Release()
-	header := graphCommitHeaderForSnapshotSchema(normalized)
-	for _, row := range rows {
-		codec.AppendParquetCommitRow(builder, normalized.TenantID, "", header, hash, row)
-	}
-	batch := builder.NewRecordBatch()
-	defer batch.Release()
-	table := array.NewTableFromRecords(schema, []arrow.RecordBatch{batch})
-	defer table.Release()
-
-	var buf bytes.Buffer
-	rowGroupSize := table.NumRows()
-	if rowGroupSize < 1 {
-		rowGroupSize = 1
-	}
-	writerProps := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy))
-	arrowProps := pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema(), pqarrow.WithAllocator(memory.DefaultAllocator))
-	if err := pqarrow.WriteTable(table, &buf, rowGroupSize, writerProps, arrowProps); err != nil {
+	rows, err := snapshotSchemaRows(normalized)
+	if err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), objectContextErr(ctx)
+	schema := codec.ParquetCommitArrowSchema()
+	header := graphCommitHeaderForSnapshotSchema(normalized)
+	return parquetio.WriteRecordTable(ctx, schema, nil, false, func(builder *array.RecordBuilder) error {
+		rowWriter := codec.NewParquetCommitRowWriter(builder)
+		for _, row := range rows {
+			rowWriter.Append(normalized.TenantID, "", header, hash, row)
+		}
+		return nil
+	})
 }
 
 func decodeParquetSnapshotSchema(ctx context.Context, data []byte) (snapshotSchemaData, error) {
@@ -183,15 +172,19 @@ func graphCommitHeaderForSnapshotSchema(schemaData snapshotSchemaData) graph.Com
 	}
 }
 
-func snapshotSchemaRows(schemaData snapshotSchemaData) []parquetCommitRow {
+func snapshotSchemaRows(schemaData snapshotSchemaData) ([]parquetCommitRow, error) {
 	rows := []parquetCommitRow{{Kind: commitRowMetadata}}
 	for i, ciType := range schemaData.CITypes {
-		rows = append(rows, codec.CITypeRows(i, ciType)...)
+		ciRows, err := codec.CITypeRows(i, ciType)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, ciRows...)
 	}
 	for i, relationType := range schemaData.RelationTypes {
 		rows = append(rows, codec.RelationTypeRows(i, relationType)...)
 	}
-	return rows
+	return rows, nil
 }
 
 func marshalParquetShardedSnapshotCatalog(ctx context.Context, catalog ShardedSnapshotCatalog) ([]byte, error) {

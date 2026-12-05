@@ -80,7 +80,7 @@ type WritePressure struct {
 	latencyHead    int
 	latencyCount   int
 	latencyEWMA    time.Duration
-	errorBuf       [pressureMaxSamples]time.Time
+	errorBuf       []time.Time
 	errorHead      int
 	errorCount     int
 	conflicts      map[string]conflictHistory
@@ -96,8 +96,10 @@ type tenantPressureUsage struct {
 
 func NewWritePressure(config BackpressureConfig) *WritePressure {
 	config = NormalizeConfig(config)
+	errorCap := max(pressureMaxSamples, min(config.ObjectErrorThreshold, 1<<16))
 	return &WritePressure{
 		config:       config,
+		errorBuf:     make([]time.Time, errorCap),
 		conflicts:    map[string]conflictHistory{},
 		lastTailSize: map[string]int{},
 		lastUsage:    map[string]tenantPressureUsage{},
@@ -177,14 +179,34 @@ func (p *WritePressure) RecordObjectOperation(duration time.Duration, err error)
 	if !isErr {
 		return
 	}
-	if p.errorCount < pressureMaxSamples {
-		idx := (p.errorHead + p.errorCount) % pressureMaxSamples
+	if len(p.errorBuf) == 0 {
+		p.errorBuf = make([]time.Time, max(pressureMaxSamples, min(p.config.ObjectErrorThreshold, 1<<16)))
+	}
+	capErr := len(p.errorBuf)
+	if p.errorCount < capErr {
+		idx := (p.errorHead + p.errorCount) % capErr
 		p.errorBuf[idx] = now
 		p.errorCount++
 	} else {
 		p.errorBuf[p.errorHead] = now
-		p.errorHead = (p.errorHead + 1) % pressureMaxSamples
+		p.errorHead = (p.errorHead + 1) % capErr
 	}
+}
+
+func (p *WritePressure) ensureErrorBufCapLocked(threshold int) {
+	want := max(pressureMaxSamples, min(threshold, 1<<16))
+	if len(p.errorBuf) >= want {
+		return
+	}
+	next := make([]time.Time, want)
+	if p.errorCount > 0 && len(p.errorBuf) > 0 {
+		oldCap := len(p.errorBuf)
+		for i := 0; i < p.errorCount; i++ {
+			next[i] = p.errorBuf[(p.errorHead+i)%oldCap]
+		}
+	}
+	p.errorBuf = next
+	p.errorHead = 0
 }
 
 func (p *WritePressure) RecordManifestCASConflict(tenantID string) {
@@ -324,9 +346,11 @@ func (p *WritePressure) reasonsWithConfig(tenantID string, config BackpressureCo
 		}
 	}
 	if config.ObjectErrorThreshold > 0 {
+		p.ensureErrorBufCapLocked(config.ObjectErrorThreshold)
 		p.trimObjectErrorsLocked(now, trimConfig)
 		errorCount = p.errorCount
-		for i := 0; i < p.errorCount && p.errorBuf[(p.errorHead+i)%pressureMaxSamples].Before(cutoff); i++ {
+		capErr := len(p.errorBuf)
+		for i := 0; i < p.errorCount && capErr > 0 && p.errorBuf[(p.errorHead+i)%capErr].Before(cutoff); i++ {
 			errorCount--
 		}
 	}
@@ -440,8 +464,9 @@ func (p *WritePressure) trimObjectErrorsLocked(now time.Time, config Backpressur
 		return p.errorCount
 	}
 	cutoff := now.Add(-config.ObjectErrorWindow)
-	for p.errorCount > 0 && p.errorBuf[p.errorHead].Before(cutoff) {
-		p.errorHead = (p.errorHead + 1) % pressureMaxSamples
+	capErr := len(p.errorBuf)
+	for p.errorCount > 0 && capErr > 0 && p.errorBuf[p.errorHead].Before(cutoff) {
+		p.errorHead = (p.errorHead + 1) % capErr
 		p.errorCount--
 	}
 	return p.errorCount

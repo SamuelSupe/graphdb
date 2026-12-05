@@ -55,7 +55,9 @@ func (c *Cluster) copyPartitionedGraph(ctx context.Context, initial partition.Gr
 				nextPhase = "identities"
 			}
 		case "entities":
-			batch, err := c.App.Store.ListEntities(ctx, g.Tenant, storage.EntityScanOptions{Limit: 1024, Cursor: cursor, MinVersion: g.Version, SkipGraphFallback: true})
+			readCtx, release := c.App.readContext(ctx, func() {})
+			batch, err := c.App.Store.ListEntities(readCtx, g.Tenant, storage.EntityScanOptions{Limit: 1024, Cursor: cursor, MinVersion: g.Version, SkipGraphFallback: true})
+			release()
 			if err != nil {
 				return g, err
 			}
@@ -93,7 +95,9 @@ func (c *Cluster) copyPartitionedGraph(ctx context.Context, initial partition.Gr
 				nextPhase = "edges"
 			}
 		case "edges":
-			batch, err := c.App.Store.ListEdges(ctx, g.Tenant, storage.EdgeScanOptions{Limit: 1024, Cursor: cursor, MinVersion: g.Version, SkipGraphFallback: true})
+			readCtx, release := c.App.readContext(ctx, func() {})
+			batch, err := c.App.Store.ListEdges(readCtx, g.Tenant, storage.EdgeScanOptions{Limit: 1024, Cursor: cursor, MinVersion: g.Version, SkipGraphFallback: true})
+			release()
 			if err != nil {
 				return g, err
 			}
@@ -131,18 +135,42 @@ func (c *Cluster) copyPartitionedGraph(ctx context.Context, initial partition.Gr
 				nextPhase = "identities"
 			}
 		case "identities":
-			records, next, err := c.App.Store.ListDirectCommitRecords(ctx, g.Tenant, cursor, 32)
+			readCtx, release := c.App.readContext(ctx, func() {})
+			records, next, err := c.App.Store.ListDirectCommitRecords(readCtx, g.Tenant, cursor, 32)
+			release()
 			if err != nil {
 				return g, err
+			}
+			var txns []partition.Transaction
+			batchBytes := 2
+			flushIdentities := func() error {
+				if len(txns) == 0 {
+					return nil
+				}
+				err := remote.Action(ctx, c.graphHome(), partition.Action{Operation: "import_identities", Tenant: g.Tenant, Generation: g.Generation, Transactions: txns}, nil)
+				txns = txns[:0]
+				batchBytes = 2
+				return err
 			}
 			for _, record := range records {
 				txn, err := partition.LegacyTransaction(record, g.Generation)
 				if err != nil {
 					return g, err
 				}
-				if err := remote.Action(ctx, c.graphHome(), partition.Action{Operation: "import_identities", Tenant: g.Tenant, Generation: g.Generation, Transactions: []partition.Transaction{txn}}, nil); err != nil {
+				encoded, err := json.Marshal(txn)
+				if err != nil {
 					return g, err
 				}
+				if len(txns) > 0 && batchBytes+len(encoded)+1 > partition.MaxChangeBytes {
+					if err := flushIdentities(); err != nil {
+						return g, err
+					}
+				}
+				txns = append(txns, txn)
+				batchBytes += len(encoded) + 1
+			}
+			if err := flushIdentities(); err != nil {
+				return g, err
 			}
 			nextCursor = next
 			if nextCursor == "" {

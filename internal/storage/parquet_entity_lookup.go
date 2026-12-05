@@ -113,7 +113,7 @@ func (s *TenantStore) withParquetEntityPageObject(ctx context.Context, tenantID 
 			if err != nil {
 				return false, err
 			}
-			if etag != "" && meta.ETag != etag {
+			if meta.ETag != etag {
 				if traceStats != nil {
 					traceStats.cacheInvalidations++
 				}

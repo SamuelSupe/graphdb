@@ -31,7 +31,7 @@ func (c *Cluster) advancePartitionMove(ctx context.Context, g partition.Graph) (
 		return remote.Action(ctx, c.graphHome(), a, nil)
 	}
 	defer func() {
-		if err == nil {
+		if err == nil || errors.Is(ctx.Err(), context.Canceled) {
 			return
 		}
 		message := err.Error()
@@ -64,9 +64,9 @@ func (c *Cluster) advancePartitionMove(ctx context.Context, g partition.Graph) (
 		if err := data(m.Target, "data_move_reserve", m.Epoch, nil); err != nil {
 			return err
 		}
-		c.App.mu.RLock()
-		roots, err := c.App.partitionStore().MoveRoots(ctx, g, m.Partition, m.CaptureAt)
-		c.App.mu.RUnlock()
+		readCtx, release := c.App.readContext(ctx, func() {})
+		roots, err := c.App.partitionStore().MoveRoots(readCtx, g, m.Partition, m.CaptureAt)
+		release()
 		if err != nil {
 			return err
 		}
@@ -165,9 +165,9 @@ func (c *Cluster) registerPartitionMove(mux *http.ServeMux) {
 			http.Error(w, "invalid partition export", http.StatusBadRequest)
 			return
 		}
-		c.App.mu.RLock()
-		result, err := c.App.partitionStore().ExportPages(r.Context(), input)
-		c.App.mu.RUnlock()
+		readCtx, release := c.App.readContext(r.Context(), func() {})
+		result, err := c.App.partitionStore().ExportPages(readCtx, input)
+		release()
 		if err != nil {
 			c.partitionError(w, err)
 			return

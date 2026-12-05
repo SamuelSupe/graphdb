@@ -190,31 +190,9 @@ func lazyTarget(request Request) Request {
 }
 
 func lazyMatchSupported(request Request, stats PlannerStats) bool {
-	if stats.EntityScanAvailable {
+	if stats.EntityScanAvailable || request.Kind != "" {
 		return true
 	}
-	if request.Kind != "" {
-		return true
-	}
-	filters := requestIndexFilters(request)
-	if _, ok := idEquality(filters); ok {
-		return true
-	}
-	for _, filter := range filters {
-		op := filter.Op
-		if op == "" {
-			op = "eq"
-		}
-		if op != "eq" && op != "in" {
-			continue
-		}
-		if !indexableFilterValues(filterValues(filter)) {
-			continue
-		}
-		field, ok := indexedField(filter.Field)
-		if ok && request.Kind != "" && statsHasField(stats, request.Kind, field) {
-			return true
-		}
-	}
-	return false
+	_, ok := idEquality(requestIndexFilters(request))
+	return ok
 }

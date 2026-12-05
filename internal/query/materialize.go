@@ -71,6 +71,14 @@ func materializeFieldsForBudget(request Request, budget *budget) []string {
 		// projection pushdown so visibility checks cannot be bypassed.
 		return nil
 	}
+	if budget != nil {
+		if budget.materializeReady {
+			return budget.materializeFields
+		}
+		budget.materializeFields = materializeFields(request)
+		budget.materializeReady = true
+		return budget.materializeFields
+	}
 	return materializeFields(request)
 }
 

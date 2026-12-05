@@ -25,6 +25,7 @@ func (g *Graph) PartitionEntitySourceReference(kind, source, externalID string) 
 // thresholds and inherited unique fields as commit validation. The returned
 // signatures identify authoritative distributed constraint records.
 func (g *Graph) PartitionEntityReferences(entity Entity, incoming bool) (Entity, []string, error) {
+	var fields map[string]FieldSpec
 	var err error
 	if incoming {
 		entity, err = normalizeEntity(entity)
@@ -32,13 +33,28 @@ func (g *Graph) PartitionEntityReferences(entity Entity, incoming bool) (Entity,
 			return Entity{}, nil, err
 		}
 		sanitizeIncomingEntitySources(&entity)
-		fields, err := g.EffectiveFields(entity.Kind)
+		fields, err = g.EffectiveFields(entity.Kind)
 		if err != nil {
 			return Entity{}, nil, err
 		}
-		if err := g.applyEntitySchemaWithSpecs(&entity, fields); err != nil {
+		if err := g.validateExplicitEntityFieldsWithSpecs(&entity, fields); err != nil {
 			return Entity{}, nil, err
 		}
+		// Apply schema defaults without enforcing Required so partial upserts on
+		// CITypes with required fields can still discover default unique/identity
+		// references during planning before merging with the existing entity.
+		for name, spec := range fields {
+			if spec.Default == nil {
+				continue
+			}
+			if _, exists := entity.Fields[name]; !exists {
+				if entity.Fields == nil {
+					entity.Fields = Fields{}
+				}
+				entity.Fields[name] = copyAny(spec.Default)
+			}
+		}
+		g.populateIdentity(&entity)
 		if entity.ID == "" {
 			entity.ID = canonicalEntityID(entity)
 		}
@@ -51,9 +67,11 @@ func (g *Graph) PartitionEntityReferences(entity Entity, incoming bool) (Entity,
 	for _, signature := range signatures {
 		refs = append(refs, identityTuple("identity", entity.Kind, signature.Value))
 	}
-	fields, err := g.EffectiveFields(entity.Kind)
-	if err != nil {
-		return Entity{}, nil, err
+	if fields == nil {
+		fields, err = g.EffectiveFields(entity.Kind)
+		if err != nil {
+			return Entity{}, nil, err
+		}
 	}
 	for field, spec := range fields {
 		if !spec.Unique {
@@ -85,27 +103,32 @@ func PartitionEdgeAliases(edge Edge) []string { return edgeAliasValues(edge) }
 // LogicalItemDigest exposes the persisted logical leaf contract without
 // constructing an in-memory graph for a distributed fragment.
 func LogicalItemDigest(category int, key string, value any) (uint8, string, error) {
-	if category < 0 || category >= len(logicalHashKinds) {
+	if category < 0 || category >= len(logicalHashKindPrefixes) {
 		return 0, "", fmt.Errorf("invalid logical category")
 	}
+	var data []byte
+	var err error
+	var enc logicalJSONEncoder
 	switch category {
 	case 1:
 		entity, ok := value.(Entity)
 		if !ok {
 			return 0, "", fmt.Errorf("entity logical value required")
 		}
-		value = logicalEntityForHash(entity)
+		data, err = enc.encodeEntity(entity)
 	case 3:
 		edge, ok := value.(Edge)
 		if !ok {
 			return 0, "", fmt.Errorf("edge logical value required")
 		}
-		value = logicalEdgeForHash(edge)
+		data, err = enc.encodeEdge(edge)
+	default:
+		data, err = json.Marshal(value)
 	}
-	entry, err := hashLogicalEntry(category, key, value)
 	if err != nil {
 		return 0, "", err
 	}
+	entry := hashLogicalEntryBytes(enc.ensureHasher(), category, key, data)
 	return logicalHashShard(key), hex.EncodeToString(entry.digest[:]), nil
 }
 

@@ -95,7 +95,7 @@ func backfillEdgeSources(edge *Edge, version int64, updatedAt time.Time) {
 		edge.ExistenceSource = &owner
 	}
 	if edge.FieldSources == nil {
-		edge.FieldSources = map[string]FieldSource{}
+		edge.FieldSources = make(map[string]FieldSource, len(edge.Fields))
 	}
 	for field := range edge.Fields {
 		if _, ok := edge.FieldSources[field]; !ok {
@@ -111,7 +111,7 @@ func stampEdgeSources(edge *Edge, version int64, updatedAt time.Time) {
 		edge.FieldSources = nil
 		return
 	}
-	edge.FieldSources = map[string]FieldSource{}
+	edge.FieldSources = make(map[string]FieldSource, len(edge.Fields))
 	for field := range edge.Fields {
 		edge.FieldSources[field] = owner
 	}

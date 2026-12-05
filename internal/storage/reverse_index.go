@@ -178,23 +178,13 @@ func validImpactDirection(direction string) bool {
 }
 
 func buildReverseEdgeShards(g *graph.Graph, version int64, at ...time.Time) []EdgeShardData {
-	counts := map[string]int{}
-	for _, edge := range g.Edges.All() {
-		counts[edge.Type+"\x00"+edgeShardID(edge.To)]++
-	}
 	now := time.Now().UTC()
 	if len(at) > 0 {
 		now = at[0]
 	}
-	shards := newEdgeShardBuckets(counts, version, now)
+	shards := make(map[string]*EdgeShardData, min(256, max(1, g.Edges.Len())))
 	for _, edge := range g.Edges.All() {
-		shardID := edgeShardID(edge.To)
-		key := edge.Type + "\x00" + shardID
-		shard := shards[key]
-		shard.reverse = true
-		shard.Edges = append(shard.Edges, edge)
-		shard.hashCanonical = shard.hashCanonical && graphEdgeHashCanonical(edge)
-		shards[key] = shard
+		appendEdgeShard(shards, edge, edgeShardID(edge.To), version, now, true)
 	}
 	return finishEdgeShards(shards)
 }

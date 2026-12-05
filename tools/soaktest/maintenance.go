@@ -75,6 +75,11 @@ func (r *soakRunner) readerRestartLoop(ctx context.Context, wg *sync.WaitGroup) 
 			start := time.Now()
 			cmd := exec.CommandContext(ctx, "sh", "-c", r.cfg.readerRestartCommand)
 			err := cmd.Run()
+			if err != nil && ctx.Err() != nil {
+				r.pauseReaderChecks()
+				r.readerQueryMu.Unlock()
+				return
+			}
 			r.metrics.add("reader-restart", time.Since(start), 0, err)
 			if err != nil {
 				r.events.emit("reader_restart_error", map[string]any{"error": err.Error()})

@@ -19,8 +19,9 @@ func (g *Graph) prepareEntityUpsert(
 	fieldSpecsByKind map[string]map[string]FieldSpec,
 	version int64,
 	updatedAt time.Time,
+	fieldsPrepared bool,
 ) (preparedEntityUpsert, error) {
-	normalized, err := normalizeEntity(entity)
+	normalized, err := normalizeEntityWithOptions(entity, fieldsPrepared)
 	if err != nil {
 		return preparedEntityUpsert{}, err
 	}

@@ -1,8 +1,6 @@
 package sharding
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"net/http"
 	"strings"
 
@@ -21,8 +19,13 @@ func (r *Router) graphGC(w http.ResponseWriter, request *http.Request, state Cat
 		r.writeJSON(w, http.StatusConflict, map[string]any{"error": "GC requires an active partitioned graph"})
 		return true
 	}
+	homeShard, ok := state.Shards[p.Shard]
+	if !ok {
+		r.writeJSON(w, http.StatusConflict, map[string]any{"error": "graph home shard is unavailable"})
+		return true
+	}
 	remote := GraphRemote{Client: r.Client}
-	home := groupDescriptor(state.Shards[p.Shard])
+	home := groupDescriptor(homeShard)
 	g, err := remote.Describe(request.Context(), home, tenant)
 	if err != nil {
 		r.writeError(w, err)
@@ -40,13 +43,13 @@ func (r *Router) graphGC(w http.ResponseWriter, request *http.Request, state Cat
 		r.writeJSON(w, http.StatusAccepted, g.GC)
 		return true
 	}
-	var random [16]byte
-	if _, err := rand.Read(random[:]); err != nil {
+	txn, err := newHexToken()
+	if err != nil {
 		r.writeError(w, err)
 		return true
 	}
 	var updated partition.Graph
-	if err := remote.Action(request.Context(), home, partition.Action{Operation: "graph_gc_begin", Tenant: tenant, Generation: g.Generation, Txn: hex.EncodeToString(random[:])}, &updated); err != nil {
+	if err := remote.Action(request.Context(), home, partition.Action{Operation: "graph_gc_begin", Tenant: tenant, Generation: g.Generation, Txn: txn}, &updated); err != nil {
 		r.writeError(w, err)
 		return true
 	}

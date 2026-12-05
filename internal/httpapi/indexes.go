@@ -20,7 +20,7 @@ func (s *Server) indexCatalog(w http.ResponseWriter, r *http.Request) {
 	defer release()
 	catalog, err := s.Store.GetIndexCatalog(r.Context(), tenantID)
 	if err != nil {
-		writeStorageErrorDefault(w, http.StatusNotFound, err)
+		writeStorageError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, catalog)
@@ -100,7 +100,8 @@ func (s *Server) rebuildIndexes(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if r.URL.Query().Get("async") == "true" {
+	q := r.URL.Query()
+	if q.Get("async") == "true" {
 		task, err := s.Store.StartIndexRebuild(r.Context(), tenantID)
 		if err != nil {
 			s.auditError("index_rebuild_start_failed", tenantID, err, map[string]any{"async": true})
@@ -111,7 +112,7 @@ func (s *Server) rebuildIndexes(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusAccepted, task)
 		return
 	}
-	if r.URL.Query().Get("format") != "" {
+	if q.Get("format") != "" {
 		writeError(w, http.StatusBadRequest, "index rebuild format is fixed to parquet")
 		return
 	}
@@ -133,7 +134,12 @@ func (s *Server) rebuildIndexes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) cleanupIndexOrphansAfterRebuild(r *http.Request, tenantID string, version int64, async bool) {
-	report, err := s.Store.RunGC(r.Context(), tenantID, storage.GCOptions{KeepSnapshots: 2, CleanupIndexOrphans: true, SkipEntityRecordCleanup: true})
+	report, err := s.Store.RunGC(r.Context(), tenantID, storage.GCOptions{
+		KeepSnapshots:           2,
+		CleanupIndexOrphans:     true,
+		SkipEntityRecordCleanup: true,
+		SkipSnapshotCleanup:     true,
+	})
 	if err != nil {
 		s.auditError("index_rebuild_cleanup_failed", tenantID, err, map[string]any{"version": version, "async": async})
 		return
@@ -199,7 +205,7 @@ func (s *Server) indexTask(w http.ResponseWriter, r *http.Request) {
 	}
 	task, err := s.Store.GetIndexTask(r.Context(), tenantID, taskID)
 	if err != nil {
-		writeStorageErrorDefault(w, http.StatusNotFound, err)
+		writeStorageError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, task)

@@ -30,7 +30,7 @@ func ExecuteContextWithOptions(ctx context.Context, g *graph.Graph, request Requ
 	}
 	if compiled.WrapperOp == "explain" {
 		plan := measureQueryPlan(ctx, g, compiled.Normalized, options.PlannerStats, newProfiler(false))
-		return Response{Version: g.Version, Plan: &plan}, nil
+		return Response{Version: g.Version, Results: []Result{}, Plan: &plan}, nil
 	}
 	request = compiled.Normalized
 	profiler := newProfiler(request.Profile)
@@ -54,7 +54,7 @@ func ExecuteContextWithOptions(ctx context.Context, g *graph.Graph, request Requ
 		if err != nil {
 			return 0, err
 		}
-		return 0, validateCursor(cursor, g.Version, request)
+		return 0, validateCursorWithBudget(cursor, g.Version, request, budget)
 	}); err != nil {
 		return Response{}, err
 	}
@@ -136,7 +136,7 @@ func buildResponse(version int64, results []Result, request Request, cursor curs
 }
 
 func buildResponseWithAggregatesAndGroups(version int64, results []Result, request Request, cursor cursorState, budget *budget, aggregates map[string]any, groups []AggregateGroup) (Response, error) {
-	page, next, err := paginate(version, results, request, cursor)
+	page, next, err := paginateWithBudget(version, results, request, cursor, budget)
 	if err != nil {
 		return Response{}, err
 	}
@@ -189,15 +189,23 @@ func normalizedLimit(limit int) int {
 }
 
 func relationTypeSet(request Request) map[string]struct{} {
-	values := append([]string(nil), request.RelationTypes...)
+	total := len(request.RelationTypes) + len(request.Path.RelationTypes)
 	if request.RelationType != "" {
-		values = append(values, request.RelationType)
+		total++
 	}
-	if len(request.Path.RelationTypes) > 0 {
-		values = append(values, request.Path.RelationTypes...)
+	if total == 0 {
+		return nil
 	}
-	out := map[string]struct{}{}
-	for _, value := range values {
+	out := make(map[string]struct{}, total)
+	if request.RelationType != "" {
+		out[request.RelationType] = struct{}{}
+	}
+	for _, value := range request.RelationTypes {
+		if value != "" {
+			out[value] = struct{}{}
+		}
+	}
+	for _, value := range request.Path.RelationTypes {
 		if value != "" {
 			out[value] = struct{}{}
 		}
@@ -206,6 +214,13 @@ func relationTypeSet(request Request) map[string]struct{} {
 }
 
 func sortResults(results []Result, specs []SortSpec) {
+	if len(specs) > 0 && len(results) > 1 {
+		for i := range results {
+			if results[i].Path != nil && results[i].identity == "" {
+				results[i].identity = resultIdentity(results[i])
+			}
+		}
+	}
 	sort.SliceStable(results, func(i, j int) bool {
 		return compareResults(results[i], results[j], specs) < 0
 	})

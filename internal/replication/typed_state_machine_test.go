@@ -53,7 +53,7 @@ func TestTypedBatchStateMachineSeparatesRejectedConflictsFromFatalErrors(t *test
 	p1, _ := json.Marshal(proposal{ID: "p1", Data: []byte("cmd1"), Protocol: ProtocolVersion})
 	p2, _ := json.Marshal(proposal{ID: "p2", Data: []byte("cmd2"), Protocol: ProtocolVersion})
 	ch1 := make(chan result, 1)
-	ch2 := make(chan result, 1)
+	ch2 := make(chan result)
 	n.proposals["p1"] = ch1
 	n.proposals["p2"] = ch2
 
@@ -61,16 +61,28 @@ func TestTypedBatchStateMachineSeparatesRejectedConflictsFromFatalErrors(t *test
 		{Index: 1, Type: raftpb.EntryNormal, Data: p1},
 		{Index: 2, Type: raftpb.EntryNormal, Data: p2},
 	}
-	if err := n.applyEntries(entries); err != nil {
+	// Hold delivery of the second response so the first caller can observe
+	// the replica's progress immediately after receiving its acknowledgement.
+	done := make(chan error, 1)
+	go func() { done <- n.applyEntries(entries) }()
+	var r1 result
+	select {
+	case r1 = <-ch1:
+	case err := <-done:
+		t.Fatalf("batch finished without acknowledging the first proposal: %v", err)
+	}
+	appliedAtReply := n.applied.Load()
+	r2 := <-ch2
+	if err := <-done; err != nil {
 		t.Fatalf("deterministic conflict must not fail applyEntries: %v", err)
 	}
-	if got := n.applied.Load(); got != 2 {
-		t.Fatalf("applied = %d, want 2", got)
+	if appliedAtReply != 2 {
+		t.Fatalf("applied index at first reply = %d, want durable batch index 2", appliedAtReply)
 	}
-	if r1 := <-ch1; r1.err != nil || string(r1.data) != `{"ok":true}` {
+	if r1.err != nil || string(r1.data) != `{"ok":true}` {
 		t.Fatalf("p1 result = %+v", r1)
 	}
-	if r2 := <-ch2; r2.err != nil || string(r2.data) != string(conflictPayload) {
+	if r2.err != nil || string(r2.data) != string(conflictPayload) {
 		t.Fatalf("p2 result = %+v, want conflict payload", r2)
 	}
 

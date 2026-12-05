@@ -139,8 +139,7 @@ func (c *Client) ListRelationTypes(ctx context.Context, options *ReadOptions) (o
 }
 
 func (c *Client) streamGet(ctx context.Context, path string, values url.Values) (*Stream, error) {
-	headers := http.Header{"Accept": []string{"application/x-ndjson"}}
-	resp, err := c.doWithHeaders(ctx, http.MethodGet, path, "", values, nil, "", headers)
+	resp, err := c.doWithHeaders(ctx, http.MethodGet, path, "", values, nil, "", ndjsonHeaders)
 	if err != nil {
 		return nil, err
 	}

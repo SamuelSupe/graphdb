@@ -79,51 +79,64 @@ func marshalParquetTenantMetadata(ctx context.Context, metadata TenantMetadata) 
 	if err != nil {
 		return nil, err
 	}
-	schema := parquetTenantMetadataArrowSchema()
-	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
-	defer builder.Release()
+	createdAt := parquetio.FormatTime(normalized.CreatedAt)
+	updatedAt := parquetio.FormatTime(normalized.UpdatedAt)
+	disabledAt := parquetio.FormatTime(normalized.DisabledAt)
+	deletedAt := parquetio.FormatTime(normalized.DeletedAt)
+	labelCount := int64(len(normalized.Labels))
+	metadataCount := int64(len(normalized.Metadata))
 
-	appendRow := func(entry tenantMetadataEntry) {
-		builder.Field(parquetTenantMetadataColumnTenantID).(*array.StringBuilder).Append(normalized.TenantID)
-		builder.Field(parquetTenantMetadataColumnStatus).(*array.StringBuilder).Append(normalized.Status)
-		builder.Field(parquetTenantMetadataColumnName).(*array.StringBuilder).Append(normalized.Name)
-		builder.Field(parquetTenantMetadataColumnDescription).(*array.StringBuilder).Append(normalized.Description)
-		builder.Field(parquetTenantMetadataColumnClonedFrom).(*array.StringBuilder).Append(normalized.ClonedFrom)
-		builder.Field(parquetTenantMetadataColumnCreatedAt).(*array.StringBuilder).Append(parquetio.FormatTime(normalized.CreatedAt))
-		builder.Field(parquetTenantMetadataColumnUpdatedAt).(*array.StringBuilder).Append(parquetio.FormatTime(normalized.UpdatedAt))
-		builder.Field(parquetTenantMetadataColumnDisabledAt).(*array.StringBuilder).Append(parquetio.FormatTime(normalized.DisabledAt))
-		builder.Field(parquetTenantMetadataColumnDeletedAt).(*array.StringBuilder).Append(parquetio.FormatTime(normalized.DeletedAt))
-		builder.Field(parquetTenantMetadataColumnContentHash).(*array.StringBuilder).Append(hash)
-		builder.Field(parquetTenantMetadataColumnLabelCount).(*array.Int64Builder).Append(int64(len(normalized.Labels)))
-		builder.Field(parquetTenantMetadataColumnMetadataCount).(*array.Int64Builder).Append(int64(len(normalized.Metadata)))
-		builder.Field(parquetTenantMetadataColumnRowKind).(*array.StringBuilder).Append(entry.RowKind)
-		builder.Field(parquetTenantMetadataColumnOrdinal).(*array.Int64Builder).Append(int64(entry.Ordinal))
-		builder.Field(parquetTenantMetadataColumnEntryKey).(*array.StringBuilder).Append(entry.Key)
-		builder.Field(parquetTenantMetadataColumnValueKind).(*array.StringBuilder).Append(entry.ValueKind)
-		builder.Field(parquetTenantMetadataColumnStringValue).(*array.StringBuilder).Append(entry.StringValue)
-		builder.Field(parquetTenantMetadataColumnBoolValue).(*array.BooleanBuilder).Append(entry.BoolValue)
-		builder.Field(parquetTenantMetadataColumnFloatValue).(*array.Float64Builder).Append(entry.FloatValue)
-	}
-	if len(entries) == 0 {
-		appendRow(tenantMetadataEntry{RowKind: tenantMetadataRowMetadata})
-	} else {
-		for _, entry := range entries {
-			appendRow(entry)
+	return parquetio.WriteRecordTable(ctx, parquetTenantMetadataArrowSchema(), nil, true, func(builder *array.RecordBuilder) error {
+		bTenantID := builder.Field(parquetTenantMetadataColumnTenantID).(*array.StringBuilder)
+		bStatus := builder.Field(parquetTenantMetadataColumnStatus).(*array.StringBuilder)
+		bName := builder.Field(parquetTenantMetadataColumnName).(*array.StringBuilder)
+		bDescription := builder.Field(parquetTenantMetadataColumnDescription).(*array.StringBuilder)
+		bClonedFrom := builder.Field(parquetTenantMetadataColumnClonedFrom).(*array.StringBuilder)
+		bCreatedAt := builder.Field(parquetTenantMetadataColumnCreatedAt).(*array.StringBuilder)
+		bUpdatedAt := builder.Field(parquetTenantMetadataColumnUpdatedAt).(*array.StringBuilder)
+		bDisabledAt := builder.Field(parquetTenantMetadataColumnDisabledAt).(*array.StringBuilder)
+		bDeletedAt := builder.Field(parquetTenantMetadataColumnDeletedAt).(*array.StringBuilder)
+		bContentHash := builder.Field(parquetTenantMetadataColumnContentHash).(*array.StringBuilder)
+		bLabelCount := builder.Field(parquetTenantMetadataColumnLabelCount).(*array.Int64Builder)
+		bMetadataCount := builder.Field(parquetTenantMetadataColumnMetadataCount).(*array.Int64Builder)
+		bRowKind := builder.Field(parquetTenantMetadataColumnRowKind).(*array.StringBuilder)
+		bOrdinal := builder.Field(parquetTenantMetadataColumnOrdinal).(*array.Int64Builder)
+		bEntryKey := builder.Field(parquetTenantMetadataColumnEntryKey).(*array.StringBuilder)
+		bValueKind := builder.Field(parquetTenantMetadataColumnValueKind).(*array.StringBuilder)
+		bStringValue := builder.Field(parquetTenantMetadataColumnStringValue).(*array.StringBuilder)
+		bBoolValue := builder.Field(parquetTenantMetadataColumnBoolValue).(*array.BooleanBuilder)
+		bFloatValue := builder.Field(parquetTenantMetadataColumnFloatValue).(*array.Float64Builder)
+
+		appendRow := func(entry tenantMetadataEntry) {
+			bTenantID.Append(normalized.TenantID)
+			bStatus.Append(normalized.Status)
+			bName.Append(normalized.Name)
+			bDescription.Append(normalized.Description)
+			bClonedFrom.Append(normalized.ClonedFrom)
+			bCreatedAt.Append(createdAt)
+			bUpdatedAt.Append(updatedAt)
+			bDisabledAt.Append(disabledAt)
+			bDeletedAt.Append(deletedAt)
+			bContentHash.Append(hash)
+			bLabelCount.Append(labelCount)
+			bMetadataCount.Append(metadataCount)
+			bRowKind.Append(entry.RowKind)
+			bOrdinal.Append(int64(entry.Ordinal))
+			bEntryKey.Append(entry.Key)
+			bValueKind.Append(entry.ValueKind)
+			bStringValue.Append(entry.StringValue)
+			bBoolValue.Append(entry.BoolValue)
+			bFloatValue.Append(entry.FloatValue)
 		}
-	}
-
-	batch := builder.NewRecordBatch()
-	defer batch.Release()
-	table := array.NewTableFromRecords(schema, []arrow.RecordBatch{batch})
-	defer table.Release()
-
-	var buf bytes.Buffer
-	writerProps := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy))
-	arrowProps := pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema(), pqarrow.WithAllocator(memory.DefaultAllocator))
-	if err := pqarrow.WriteTable(table, &buf, parquetio.MetadataRowGroupRows(table.NumRows()), writerProps, arrowProps); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), objectContextErr(ctx)
+		if len(entries) == 0 {
+			appendRow(tenantMetadataEntry{RowKind: tenantMetadataRowMetadata})
+		} else {
+			for _, entry := range entries {
+				appendRow(entry)
+			}
+		}
+		return nil
+	})
 }
 
 func decodeParquetTenantMetadata(ctx context.Context, data []byte) (TenantMetadata, error) {

@@ -2,7 +2,6 @@ package partition
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"path"
@@ -28,16 +27,24 @@ func (s Store) inputKey(tenant string, generation int64, stage, digest string) s
 	return path.Join(s.namespace(tenant, generation), "inputs", stage, digest)
 }
 func (s Store) txnKey(tenant string, generation int64, id string) string {
-	return path.Join(s.namespace(tenant, generation), "transactions", fmt.Sprintf("%x", sha256.Sum256([]byte(id)))) + ".json"
+	return path.Join(s.namespace(tenant, generation), "transactions", sha256Hex([]byte(id))) + ".json"
 }
 
 func (s Store) GetGraph(ctx context.Context, tenant string) (Graph, error) {
+	g, _, _, err := s.GetGraphRaw(ctx, tenant)
+	return g, err
+}
+
+func (s Store) GetGraphRaw(ctx context.Context, tenant string) (Graph, []byte, string, error) {
 	var g Graph
-	err := s.load(ctx, s.graphKey(tenant), &g)
+	raw, digest, err := s.loadRaw(ctx, s.graphKey(tenant), &g)
 	if err == nil && (g.Format != FormatVersion || g.Tenant != tenant || g.Generation <= 0) {
 		err = fmt.Errorf("unsupported or invalid partitioned graph")
 	}
-	return g, err
+	if err != nil {
+		return Graph{}, nil, "", err
+	}
+	return g, raw, digest, nil
 }
 func (s Store) Data(ctx context.Context, tenant string, generation int64, bucket uint8) (DataState, error) {
 	var state DataState
@@ -82,7 +89,7 @@ func (s Store) Input(ctx context.Context, tenant string, generation int64, input
 	if errors.Is(err, storage.ErrNotFound) {
 		return nil, fmt.Errorf("%w: durable graph input %s is missing", errInputMissing, input.Digest)
 	}
-	if err == nil && (len(data) != input.Bytes || fmt.Sprintf("%x", sha256.Sum256(data)) != input.Digest) {
+	if err == nil && (len(data) != input.Bytes || sha256Hex(data) != input.Digest) {
 		if input.Acceptance != "" {
 			return nil, invalid("graph input differs from its acceptance")
 		}
@@ -95,6 +102,25 @@ func (s Store) Input(ctx context.Context, tenant string, generation int64, input
 // terminal acceptance, once every participant has finished the transaction.
 func (s Store) RetireIngestDecision(ctx context.Context, txn Transaction) error {
 	return s.Objects.Delete(ctx, s.txnKey(txn.Tenant, txn.Generation, txn.Identity))
+}
+
+func (s Store) RetireIngestDecisions(ctx context.Context, txns []Transaction) error {
+	if len(txns) == 0 {
+		return nil
+	}
+	keys := make([]string, len(txns))
+	for i, txn := range txns {
+		keys[i] = s.txnKey(txn.Tenant, txn.Generation, txn.Identity)
+	}
+	if err := s.journalObjects(ctx, keys...); err != nil {
+		return err
+	}
+	for _, key := range keys {
+		if err := s.Objects.Delete(ctx, key); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func invalid(message string) error  { return fmt.Errorf("%w: %s", storage.ErrInvalidArgument, message) }
@@ -128,6 +154,13 @@ func (s Store) Apply(ctx context.Context, a Action) (any, error) {
 				return nil, conflict("partition reservation conflicts with ownership")
 			}
 		}
+		keys := make([]string, 0, len(a.Participants))
+		for _, id := range a.Participants {
+			keys = append(keys, s.dataKey(a.Tenant, a.Generation, id))
+		}
+		if err := s.journalObjects(ctx, keys...); err != nil {
+			return nil, err
+		}
 		for _, id := range a.Participants {
 			next := a
 			next.Operation = "reserve"
@@ -143,7 +176,7 @@ func (s Store) Apply(ctx context.Context, a Action) (any, error) {
 		} else if abandoned {
 			return nil, conflict("graph conversion was cancelled")
 		}
-		if !validTokenID(a.Txn) || len(a.Data) == 0 || len(a.Data) > MaxValueBytes || !validDigest(a.Digest) || fmt.Sprintf("%x", sha256.Sum256(a.Data)) != a.Digest {
+		if !validTokenID(a.Txn) || len(a.Data) == 0 || len(a.Data) > MaxValueBytes || !validDigest(a.Digest) || sha256Hex(a.Data) != a.Digest {
 			return nil, invalid("invalid graph input chunk")
 		}
 		key := s.inputKey(a.Tenant, a.Generation, a.Txn, a.Digest)

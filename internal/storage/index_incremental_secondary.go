@@ -68,6 +68,7 @@ func (s *TenantStore) buildIncrementalSecondaryIndexes(ctx context.Context, tena
 						Field:         spec.Field,
 						Unique:        secondaryIndexSpecUnique(spec),
 						Values:        map[string][]string{},
+						hashCanonical: true,
 					},
 				}
 				groups[key] = group
@@ -167,6 +168,9 @@ func (s *TenantStore) buildIncrementalSecondaryIndexes(ctx context.Context, tena
 			group.index.cacheVerified = false
 			group.index.logicalContentHash = ""
 			group.index.cachedObjectGroups = nil
+			// Every modified or newly created group has sorted, non-empty postings
+			// maintained by applySecondaryIndexValueDelta.
+			group.index.hashCanonical = true
 			contentHash := secondaryIndexContentHash(group.index)
 			objectKey := s.parquetSecondaryIndexShardVersionKey(tenantID, version, spec.Kind, spec.Field, group.shardID)
 			if group.original != nil {

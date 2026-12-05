@@ -10,6 +10,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
+	pqfile "github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 )
 
@@ -74,6 +75,9 @@ func ConfigureParquetDecodeMaxConcurrent(maxConcurrent int) {
 }
 
 func AcquireDecode(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if admitted, _ := ctx.Value(parquetDecodeAdmissionKey{}).(bool); admitted {
 		return func() {}, nil
 	}
@@ -137,7 +141,27 @@ func ReadTableReader(ctx context.Context, source parquet.ReaderAtSeeker) (arrow.
 	if err != nil {
 		return nil, nil, err
 	}
-	table, err := pqarrow.ReadTable(ctx, source, nil, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
+	pqReader, err := pqfile.NewParquetReader(source)
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	if table, ok, fastErr := readFlatTableFast(ctx, pqReader); fastErr != nil {
+		_ = pqReader.Close()
+		release()
+		return nil, nil, fastErr
+	} else if ok {
+		_ = pqReader.Close()
+		return table, release, nil
+	}
+	fileReader, err := pqarrow.NewFileReader(pqReader, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
+	if err != nil {
+		_ = pqReader.Close()
+		release()
+		return nil, nil, err
+	}
+	table, err := fileReader.ReadTable(ctx)
+	_ = pqReader.Close()
 	if err != nil {
 		release()
 		return nil, nil, err

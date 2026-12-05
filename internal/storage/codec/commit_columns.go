@@ -5,6 +5,22 @@ import (
 	"strings"
 )
 
+func (c parquetCommitColumnSet) RawTenantIDAt(row int) string {
+	return c.tenantID.Value(row)
+}
+
+func (c parquetCommitColumnSet) RawCommitTenantIDAt(row int) string {
+	return c.commitTenantID.Value(row)
+}
+
+func (c parquetCommitColumnSet) RawContentHashAt(row int) string {
+	return c.contentHash.Value(row)
+}
+
+func (c parquetCommitColumnSet) RawRowKindAt(row int) string {
+	return c.rowKind.Value(row)
+}
+
 func (c parquetCommitColumnSet) TenantIDAt(row int) string {
 	return strings.Clone(c.tenantID.Value(row))
 }

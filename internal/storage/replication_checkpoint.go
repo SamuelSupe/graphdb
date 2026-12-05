@@ -69,7 +69,41 @@ type replicationJournal struct {
 	deleted     map[string]string
 	fileMu      sync.Mutex
 	fileSyncs   map[string]struct{}
+	recordedMu  sync.RWMutex
+	recorded    map[string]struct{}
 	reclaim     []string
+}
+
+func (j *replicationJournal) isRecorded(key string) bool {
+	j.recordedMu.RLock()
+	_, ok := j.recorded[key]
+	j.recordedMu.RUnlock()
+	return ok
+}
+
+func (j *replicationJournal) markRecorded(key string) {
+	j.recordedMu.Lock()
+	if j.recorded == nil {
+		j.recorded = make(map[string]struct{})
+	}
+	j.recorded[key] = struct{}{}
+	j.recordedMu.Unlock()
+}
+
+func (j *replicationJournal) markRecordedSlice(entries []journalBeforeEntry) {
+	j.recordedMu.Lock()
+	if j.recorded == nil {
+		j.recorded = make(map[string]struct{}, len(entries))
+	}
+	for _, entry := range entries {
+		j.recorded[entry.key] = struct{}{}
+	}
+	j.recordedMu.Unlock()
+}
+
+type journalBeforeEntry struct {
+	key   string
+	value []byte
 }
 
 type replicationJournalKey struct{}
@@ -449,16 +483,9 @@ func (s *FileStore) journalObject(ctx context.Context, key string) error {
 	if journal == nil {
 		return nil
 	}
-	var recorded bool
-	if err := journal.db.View(func(tx *bolt.Tx) error {
-		recorded = hasBeforeImage(tx, key)
-		return nil
-	}); err != nil {
-		return err
-	}
 	// The first before-image is already durable. A repeated mutation needs no
 	// new transaction; committing an empty bbolt update would still sync disk.
-	if recorded {
+	if journal.isRecorded(key) {
 		return nil
 	}
 	filename, err := s.path(key)
@@ -484,9 +511,14 @@ func (s *FileStore) journalObject(ctx context.Context, key string) error {
 	active := journal.writers.Add(1)
 	defer journal.writers.Add(-1)
 	if active == 1 {
-		return journal.db.Update(persist)
+		err = journal.db.Update(persist)
+	} else {
+		err = journal.db.Batch(persist)
 	}
-	return journal.db.Batch(persist)
+	if err == nil {
+		journal.markRecorded(key)
+	}
+	return err
 }
 
 func beforeImages(tx *bolt.Tx, retainBase bool) (*bolt.Bucket, error) {
@@ -520,14 +552,6 @@ func beforeImages(tx *bolt.Tx, retainBase bool) (*bolt.Bucket, error) {
 	return bucket, nil
 }
 
-func hasBeforeImage(tx *bolt.Tx, key string) bool {
-	if meta := tx.Bucket([]byte("meta")); meta != nil && meta.Get([]byte("committed")) != nil {
-		return false
-	}
-	bucket := tx.Bucket([]byte("objects"))
-	return bucket != nil && bucket.Get([]byte(key)) != nil
-}
-
 // Prepared publication owns the application barrier, so none of these objects
 // can change while their before-images are captured. Persist bounded groups
 // before any mutation instead of syncing one rollback transaction per object.
@@ -539,7 +563,8 @@ func (s *FileStore) journalObjects(ctx context.Context, keys []string) error {
 		return nil
 	}
 	for start := 0; start < len(keys); {
-		before := make(map[string][]byte)
+		before := make([]journalBeforeEntry, 0, min(len(keys)-start, 4096))
+		seen := make(map[string]struct{}, min(len(keys)-start, 4096))
 		bytes := 0
 		for start < len(keys) && len(before) < 4096 && bytes < 16<<20 {
 			if err := ctx.Err(); err != nil {
@@ -547,16 +572,10 @@ func (s *FileStore) journalObjects(ctx context.Context, keys []string) error {
 			}
 			key := keys[start]
 			start++
-			var recorded bool
-			if err := journal.db.View(func(tx *bolt.Tx) error {
-				recorded = hasBeforeImage(tx, key)
-				return nil
-			}); err != nil {
-				return err
-			}
-			if recorded {
+			if _, dup := seen[key]; dup || journal.isRecorded(key) {
 				continue
 			}
+			seen[key] = struct{}{}
 			filename, err := s.path(key)
 			if err != nil {
 				return err
@@ -573,20 +592,21 @@ func (s *FileStore) journalObjects(ctx context.Context, keys []string) error {
 			if err != nil {
 				return err
 			}
-			before[key] = value
+			before = append(before, journalBeforeEntry{key: key, value: value})
 			bytes += len(value)
 		}
 		if len(before) == 0 {
 			continue
 		}
+		sort.Slice(before, func(i, j int) bool { return before[i].key < before[j].key })
 		if err := journal.db.Update(func(tx *bolt.Tx) error {
 			bucket, err := beforeImages(tx, journal.retainsBase)
 			if err != nil {
 				return err
 			}
-			for key, value := range before {
-				if bucket.Get([]byte(key)) == nil {
-					if err := bucket.Put([]byte(key), value); err != nil {
+			for _, entry := range before {
+				if bucket.Get([]byte(entry.key)) == nil {
+					if err := bucket.Put([]byte(entry.key), entry.value); err != nil {
 						return err
 					}
 				}
@@ -595,6 +615,7 @@ func (s *FileStore) journalObjects(ctx context.Context, keys []string) error {
 		}); err != nil {
 			return err
 		}
+		journal.markRecordedSlice(before)
 	}
 	return nil
 }

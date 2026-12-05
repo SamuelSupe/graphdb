@@ -98,20 +98,16 @@ func run(args []string) (err error) {
 	return command.handler(ctx, args[1:], store)
 }
 
-func serve(cfg config.Config, runtime *bootstrap.StorageRuntime) error {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	return serveContext(ctx, cfg, runtime)
-}
-
 func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.StorageRuntime) (returnErr error) {
 	store := runtime.Store
-	ctx, stop := context.WithCancel(ctx)
-	defer stop()
+	// Keep background services (cache, Raft cluster, maintenance, index health)
+	// alive until public HTTP listeners finish draining in-flight requests.
+	bgCtx, stopBg := context.WithCancel(context.Background())
+	defer stopBg()
 	shutdownDone := false
 	defer func() {
 		if !shutdownDone {
-			stop()
+			stopBg()
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), max(backgroundTaskShutdownTimeout, cfg.IngestShutdownTimeout))
 			defer cancel()
 			returnErr = errors.Join(returnErr, runtime.Shutdown(shutdownCtx))
@@ -158,8 +154,8 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 	store.SetObservers(obs.Metrics, obs.Metrics)
 
 	if cfg.IndexHealthInterval > 0 {
-		store.StartBackground(ctx, func(bgCtx context.Context) {
-			obs.RunIndexHealthMonitor(bgCtx, cfg.IndexHealthInterval, func(checkCtx context.Context, tenantID string) (string, int, error) {
+		store.StartBackground(bgCtx, func(loopCtx context.Context) {
+			obs.RunIndexHealthMonitor(loopCtx, cfg.IndexHealthInterval, func(checkCtx context.Context, tenantID string) (string, int, error) {
 				health, err := store.IndexHealthWithOptions(checkCtx, tenantID, storage.IndexHealthOptions{})
 				if err != nil {
 					return "error", 1, err
@@ -169,7 +165,7 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		})
 	}
 	cache.Observer = obs.Metrics
-	cache.Start(ctx)
+	cache.Start(bgCtx)
 	admission := httpapi.NewQueryAdmission(cfg.QueryMaxConcurrent, cfg.QueryMaxPerTenant, cfg.QueryQueueTimeout)
 	readAdmission := httpapi.NewQueryAdmission(cfg.ReadMaxConcurrent, cfg.ReadMaxPerTenant, cfg.ReadQueueTimeout)
 	writeAdmission := httpapi.NewWriteAdmission(cfg.WriteMaxConcurrent, cfg.WriteMaxPerTenant, cfg.WriteQueueTimeout)
@@ -212,12 +208,12 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		cluster = ha.New(cfg, store, runtime.Files)
 		api.Cluster = cluster
 		cluster.App.Handler = api.InternalHandler()
-		if err := cluster.Start(ctx, cfg.Raft); err != nil {
+		if err := cluster.Start(bgCtx, cfg.Raft); err != nil {
 			return err
 		}
 		defer func() { _ = closeCluster() }()
 	} else {
-		api.StartMaintenanceLoop(ctx, cfg.MaintenanceInterval)
+		api.StartMaintenanceLoop(bgCtx, cfg.MaintenanceInterval)
 	}
 	var publicServers []*http.Server
 	if cfg.AdminAddr != "" {
@@ -234,12 +230,21 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		private.ReadTimeout = 10 * time.Minute
 		privateServers = append(privateServers, private)
 	}
-	if cfg.AuthToken == "" && cfg.AdminToken == "" && !isLoopbackListenAddr(cfg.Addr) {
-		obs.Logger.Info("unauthenticated_non_loopback_listener", map[string]any{
-			"warning": true,
-			"addr":    cfg.Addr,
-			"message": "HTTP API is bound to a non-loopback address without GRAPHDB_AUTH_TOKEN or GRAPHDB_ADMIN_TOKEN; deploy behind an authenticating proxy or configure bearer tokens",
-		})
+	if cfg.AuthToken == "" && cfg.AdminToken == "" {
+		if !isLoopbackListenAddr(cfg.Addr) {
+			obs.Logger.Info("unauthenticated_non_loopback_listener", map[string]any{
+				"warning": true,
+				"addr":    cfg.Addr,
+				"message": "HTTP API is bound to a non-loopback address without GRAPHDB_AUTH_TOKEN or GRAPHDB_ADMIN_TOKEN; deploy behind an authenticating proxy or configure bearer tokens",
+			})
+		}
+		if cfg.AdminAddr != "" && !isLoopbackListenAddr(cfg.AdminAddr) {
+			obs.Logger.Info("unauthenticated_non_loopback_admin_listener", map[string]any{
+				"warning": true,
+				"addr":    cfg.AdminAddr,
+				"message": "Admin HTTP API is bound to a non-loopback address without GRAPHDB_AUTH_TOKEN or GRAPHDB_ADMIN_TOKEN; restrict to loopback or configure bearer tokens",
+			})
+		}
 	}
 	obs.Logger.Info("server_start", map[string]any{
 		"addr": cfg.Addr, "admin_addr": cfg.AdminAddr, "pprof_enabled": cfg.PprofEnabled,
@@ -248,13 +253,16 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		"ingest_mode":  cfg.IngestMode,
 		"otlp_enabled": cfg.OTLPEndpoint != "",
 	})
-	serverErr := runStagedHTTPServers(ctx, publicServers, privateServers, httpShutdownTimeout, nil)
-	stop()
-	clusterErr := closeCluster()
+	serverErr := runStagedHTTPServers(ctx, publicServers, privateServers, httpShutdownTimeout, func() error {
+		stopBg()
+		return closeCluster()
+	})
+	stopBg()
+	_ = closeCluster()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), max(backgroundTaskShutdownTimeout, cfg.IngestShutdownTimeout))
 	defer cancel()
 	shutdownDone = true
-	return errors.Join(serverErr, clusterErr, runtime.Shutdown(shutdownCtx))
+	return errors.Join(serverErr, runtime.Shutdown(shutdownCtx))
 }
 
 func isLoopbackListenAddr(addr string) bool {

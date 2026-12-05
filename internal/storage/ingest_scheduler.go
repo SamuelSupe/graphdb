@@ -12,6 +12,7 @@ type ingestTenantFlush struct {
 
 type ingestWorkerCompletion struct {
 	tenantID string
+	maxLSN   uint64
 	retry    []*ingestPending
 }
 
@@ -74,6 +75,16 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 	}
 	draining := false
 	shutdownCh := s.shutdownCh
+	pushOrFix := func(queue *ingestTenantQueue) {
+		if busy[queue.tenantID] {
+			return
+		}
+		if queue.index < 0 {
+			heap.Push(&deadlines, queue)
+		} else {
+			heap.Fix(&deadlines, queue.index)
+		}
+	}
 	enqueue := func(pending *ingestPending) {
 		tenantID := pending.envelope.TenantID
 		queue := queues[tenantID]
@@ -87,7 +98,7 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 				queue.deadline = time.Now()
 			}
 			queues[tenantID] = queue
-			heap.Push(&deadlines, queue)
+			pushOrFix(queue)
 		}
 		queue.items = append(queue.items, pending)
 		queue.bytes += pending.bytes
@@ -100,7 +111,7 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 			if queue.deadline.Before(queue.retryAt) {
 				queue.deadline = queue.retryAt
 			}
-			heap.Fix(&deadlines, queue.index)
+			pushOrFix(queue)
 		}
 	}
 	admit := func(pending *ingestPending) {
@@ -140,19 +151,10 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 		}
 	}
 	nextQueue := func(now time.Time) *ingestTenantQueue {
-		for deadlines.Len() > 0 {
-			queue := deadlines[0]
-			if queue.deadline.After(now) {
-				return nil
-			}
-			if !busy[queue.tenantID] {
-				return queue
-			}
-			heap.Pop(&deadlines)
-			queue.deadline = now.Add(10 * time.Millisecond)
-			heap.Push(&deadlines, queue)
+		if deadlines.Len() == 0 || deadlines[0].deadline.After(now) {
+			return nil
 		}
-		return nil
+		return deadlines[0]
 	}
 
 	for _, pending := range recovered {
@@ -200,7 +202,7 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 					now := time.Now()
 					if queue.deadline.After(now) && !queue.retryAt.After(now) {
 						queue.deadline = now
-						heap.Fix(&deadlines, queue.index)
+						pushOrFix(queue)
 					}
 				}
 				continue
@@ -212,7 +214,7 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 			if queue := queues[force.tenantID]; queue != nil {
 				queue.deadline = time.Now()
 				queue.retryAt = time.Time{}
-				heap.Fix(&deadlines, queue.index)
+				pushOrFix(queue)
 			}
 		case completion := <-s.completeCh:
 			delete(busy, completion.tenantID)
@@ -228,10 +230,8 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 						index:    -1,
 					}
 					queues[completion.tenantID] = queue
-					heap.Push(&deadlines, queue)
 				} else {
 					queue.deadline = retryDeadline
-					heap.Fix(&deadlines, queue.index)
 				}
 				queue.items = append(append([]*ingestPending(nil), completion.retry...), queue.items...)
 				for _, pending := range completion.retry {
@@ -241,17 +241,30 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 				// but only bypass backoff once so persistent faults cannot spin.
 				if forced {
 					queue.deadline = time.Now()
-					heap.Fix(&deadlines, queue.index)
 				} else {
 					queue.retryAt = retryDeadline
+				}
+				pushOrFix(queue)
+			} else if queue := queues[completion.tenantID]; queue != nil {
+				if forced {
+					queue.deadline = time.Now()
+					queue.retryAt = time.Time{}
+				} else if draining {
+					queue.deadline = time.Now()
+				}
+				pushOrFix(queue)
+			} else {
+				if through, ok := forceThrough[completion.tenantID]; ok && completion.maxLSN >= through {
+					delete(forceThrough, completion.tenantID)
 				}
 			}
 		case <-timerCh:
 		case <-shutdownCh:
 			draining = true
 			shutdownCh = nil
+			now := time.Now()
 			for _, queue := range queues {
-				queue.deadline = time.Now()
+				queue.deadline = now
 			}
 			heap.Init(&deadlines)
 		case <-s.runCtx.Done():
@@ -263,9 +276,15 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 func (s *IngestService) runWorker() {
 	defer s.workers.Done()
 	for flush := range s.readyCh {
+		var maxLSN uint64
+		for _, item := range flush.items {
+			if item.acceptedLSN > maxLSN {
+				maxLSN = item.acceptedLSN
+			}
+		}
 		retry := s.flushTenant(flush.items)
 		select {
-		case s.completeCh <- ingestWorkerCompletion{tenantID: flush.tenantID, retry: retry}:
+		case s.completeCh <- ingestWorkerCompletion{tenantID: flush.tenantID, maxLSN: maxLSN, retry: retry}:
 		case <-s.runCtx.Done():
 			return
 		}

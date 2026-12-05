@@ -60,6 +60,12 @@ func (c *ReaderCache) refresh(ctx context.Context, tenantID string, markAccess b
 		}
 		entry.expiresAt = c.expiry(now)
 		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			loadDone = true
+			c.finishLoad(tenantID, load, context.Canceled)
+			return nil, Manifest{}, context.Canceled
+		}
 		if c.Store.readGeneration(tenantID) != startGen {
 			c.mu.Unlock()
 			loadDone = true
@@ -89,6 +95,12 @@ func (c *ReaderCache) refresh(ctx context.Context, tenantID string, markAccess b
 		entry.meta = manifestMeta
 		entry.expiresAt = c.expiry(now)
 		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			loadDone = true
+			c.finishLoad(tenantID, load, context.Canceled)
+			return nil, Manifest{}, context.Canceled
+		}
 		if c.Store.readGeneration(tenantID) != startGen {
 			c.mu.Unlock()
 			loadDone = true
@@ -139,7 +151,7 @@ func (c *ReaderCache) refresh(ctx context.Context, tenantID string, markAccess b
 	defer releaseLoad()
 	loaded, err := c.loadStoreAtLeastFromEntry(
 		loadCtx, tenantID, 0,
-		entry, ok, manifest, manifestMeta,
+		manifest, manifestMeta,
 	)
 	releaseLoad()
 	if err != nil {
@@ -150,6 +162,12 @@ func (c *ReaderCache) refresh(ctx context.Context, tenantID string, markAccess b
 		return c.reloadAfterGenerationChange(ctx, tenantID, markAccess)
 	}
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		loadDone = true
+		c.finishLoad(tenantID, load, context.Canceled)
+		return nil, Manifest{}, context.Canceled
+	}
 	if c.Store.readGeneration(tenantID) != startGen {
 		c.mu.Unlock()
 		loadDone = true
@@ -289,6 +307,10 @@ func (c *ReaderCache) PublishFromWriteCache(tenantID string) bool {
 func (c *ReaderCache) publishGraph(tenantID string, loaded loadedGraph) bool {
 	now := time.Now()
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return false
+	}
 	if current, exists := c.entries[tenantID]; exists &&
 		cacheEntryNewerThanLoaded(current, loaded) {
 		c.mu.Unlock()

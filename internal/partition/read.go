@@ -34,6 +34,7 @@ const ReadBatchParts = 32
 const fragmentReadBytes = 4 << 20
 
 func (s Store) Read(ctx context.Context, r ReadRequest) (ReadResult, error) {
+	ctx = storage.WithPreparedFileParents(ctx, s.Objects)
 	return s.read(ctx, r, fragmentReadBytes)
 }
 
@@ -41,6 +42,7 @@ func (s Store) ReadBatch(ctx context.Context, requests []ReadRequest) ([]ReadRes
 	if len(requests) == 0 || len(requests) > ReadBatchParts {
 		return nil, invalid("invalid fragment read batch size")
 	}
+	ctx = storage.WithPreparedFileParents(ctx, s.Objects)
 	results := make([]ReadResult, 0, len(requests))
 	remaining := fragmentReadBytes
 	for _, request := range requests {

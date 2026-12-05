@@ -61,6 +61,10 @@ func (s *TenantStore) invalidateTenantState(tenantID string) {
 	delete(s.queuedTaskCatalogs, tenantID)
 	s.taskMu.Unlock()
 
+	s.queryMu.Lock()
+	delete(s.queryUnavailable, tenantID)
+	s.queryMu.Unlock()
+
 	s.invalidateReadViews(tenantID, false)
 	s.invalidateTenantObjectCaches(tenantID)
 }

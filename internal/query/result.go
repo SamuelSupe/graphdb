@@ -32,6 +32,12 @@ func compareResults(left, right Result, specs []SortSpec) int {
 		}
 		return cmp
 	}
+	if left.Edge == nil && right.Edge == nil && left.Entity != nil && right.Entity != nil {
+		return strings.Compare(left.Entity.ID, right.Entity.ID)
+	}
+	if left.Edge != nil && right.Edge != nil && left.Direction == right.Direction {
+		return strings.Compare(left.Edge.ID, right.Edge.ID)
+	}
 	return strings.Compare(resultIdentity(left), resultIdentity(right))
 }
 

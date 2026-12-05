@@ -3,12 +3,15 @@ package sharding
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
-	"net/url"
+	"net/textproto"
 	"sort"
 	"strings"
 	"sync"
@@ -24,18 +27,19 @@ type Client struct {
 	HTTP             *http.Client
 	graphAdmission   graphAdmission
 	graphDescriptors map[string]cachedGraph
-	mu               sync.Mutex
-	leaders          map[string]cachedLeader
-	discoveryEpochs  map[string]uint64
-	metrics          *observability.OperationMetrics
+	mu                   sync.RWMutex
+	leaders              map[string]cachedLeader
+	discoveryEpochs      map[string]uint64
+	discoveryGlobalEpoch uint64
+	metrics              *observability.OperationMetrics
 	lastDiscovery    atomic.Int64
 	discovery        singleflight.Group
 }
 
 type cachedLeader struct {
-	origin     string
-	definition string
-	expires    time.Time
+	origin  string
+	peers   map[uint64]string
+	expires time.Time
 }
 
 type HTTPError struct {
@@ -46,27 +50,33 @@ type HTTPError struct {
 func (e *HTTPError) Error() string { return fmt.Sprintf("shard HTTP %d: %s", e.Status, e.Body) }
 
 func NewClient(token string) *Client {
-	return &Client{Token: token, metrics: observability.NewOperationMetrics(), HTTP: &http.Client{
-		Transport:     &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: time.Second}).DialContext, MaxIdleConnsPerHost: 64, IdleConnTimeout: time.Minute, ResponseHeaderTimeout: 10 * time.Minute},
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
+	return &Client{
+		Token:          token,
+		metrics:        observability.NewOperationMetrics(),
+		graphAdmission: graphAdmission{limits: DefaultGraphAdmissionLimits()},
+		HTTP: &http.Client{
+			Transport:     &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: time.Second}).DialContext, MaxIdleConnsPerHost: 64, IdleConnTimeout: time.Minute, ResponseHeaderTimeout: 10 * time.Minute},
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
 }
 
 func (c *Client) Leader(ctx context.Context, shard Shard) (origin string, err error) {
 	finish := c.metrics.Start("leader_lookup")
 	defer func() { finish(err) }()
-	definition := peerDefinitionKey(shard.Peers)
 	key := shard.ClusterID + "/" + shard.ID
-	c.mu.Lock()
+	c.mu.RLock()
 	cached := c.leaders[key]
 	epoch := c.discoveryEpochs[key]
-	c.mu.Unlock()
-	if cached.definition == definition && time.Now().Before(cached.expires) {
+	globalEpoch := c.discoveryGlobalEpoch
+	c.mu.RUnlock()
+	if time.Now().Before(cached.expires) && maps.Equal(cached.peers, shard.Peers) {
 		c.metrics.Event("leader_cache_hit")
 		return cached.origin, nil
 	}
 	c.metrics.Event("leader_cache_miss")
-	flight := c.discovery.DoChan(fmt.Sprintf("%s/%s/%d", key, definition, epoch), func() (any, error) {
+	definition := peerDefinitionKey(shard.Peers)
+	flight := c.discovery.DoChan(fmt.Sprintf("%s/%s/%d/%d", key, definition, globalEpoch, epoch), func() (any, error) {
 		// One bounded discovery serves independent callers; one caller's cancellation
 		// must not abort every waiter. A forgotten result cannot repopulate the cache.
 		discoveryCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -77,8 +87,9 @@ func (c *Client) Leader(ctx context.Context, shard Shard) (origin string, err er
 		if err != nil {
 			return "", err
 		}
+		peersCopy := maps.Clone(shard.Peers)
 		c.mu.Lock()
-		if c.discoveryEpochs[key] == epoch {
+		if c.discoveryGlobalEpoch == globalEpoch && c.discoveryEpochs[key] == epoch {
 			if c.leaders == nil {
 				c.leaders = make(map[string]cachedLeader)
 			}
@@ -92,7 +103,7 @@ func (c *Client) Leader(ctx context.Context, shard Shard) (origin string, err er
 				}
 				delete(c.leaders, oldest)
 			}
-			c.leaders[key] = cachedLeader{origin: origin, definition: definition, expires: time.Now().Add(2 * time.Second)}
+			c.leaders[key] = cachedLeader{origin: origin, peers: peersCopy, expires: time.Now().Add(2 * time.Second)}
 		}
 		c.mu.Unlock()
 		c.lastDiscovery.Store(time.Now().UnixNano())
@@ -157,10 +168,7 @@ func (c *Client) discoverLeader(ctx context.Context, shard Shard, preferred stri
 		if err != nil {
 			return status, false
 		}
-		defer func() {
-			_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
-			response.Body.Close()
-		}()
+		defer drainAndClose(response.Body)
 		err = json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&status)
 		return status, err == nil && response.StatusCode == http.StatusOK && status.Error == ""
 	}
@@ -176,8 +184,7 @@ func (c *Client) discoverLeader(ctx context.Context, shard Shard, preferred stri
 		if origin == "" {
 			origin = status.Peers[status.LeaderID]
 		}
-		u, err := url.Parse(origin)
-		if err != nil || status.LeaderID == 0 || u.Scheme != "http" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		if status.LeaderID == 0 || !validPeerOrigin(origin) {
 			results <- ""
 			return
 		}
@@ -239,8 +246,14 @@ func (c *Client) ForgetLeader(shard Shard) {
 	if c.discoveryEpochs == nil {
 		c.discoveryEpochs = make(map[string]uint64)
 	}
-	c.discoveryEpochs[key]++
-	delete(c.leaders, key)
+	if _, exists := c.discoveryEpochs[key]; !exists && len(c.discoveryEpochs) >= 1024 {
+		clear(c.discoveryEpochs)
+		clear(c.leaders)
+		c.discoveryGlobalEpoch++
+	} else {
+		c.discoveryEpochs[key]++
+		delete(c.leaders, key)
+	}
 	c.mu.Unlock()
 }
 
@@ -251,13 +264,13 @@ func (c *Client) request(ctx context.Context, shard Shard, origin, method, path 
 	}
 	for _, values := range headers {
 		for key, value := range values {
-			r.Header[key] = append([]string(nil), value...)
+			r.Header[textproto.CanonicalMIMEHeaderKey(key)] = append([]string(nil), value...)
 		}
 	}
 	r.Header.Set("Authorization", "Bearer "+c.Token)
 	r.Header.Set("X-Raft-Cluster", shard.ClusterID)
 	r.Header.Set("Content-Type", "application/json")
-	if method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions {
+	if method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions && !shardRead(method, path) {
 		PreventMutationReplay(r)
 	}
 	return c.HTTP.Do(r)
@@ -276,8 +289,19 @@ func PreventMutationReplay(r *http.Request) {
 }
 
 func shardRead(method, path string) bool {
-	return method == http.MethodGet || method == http.MethodPost &&
-		(path == "/cluster/graph/read" || path == "/cluster/graph/read-batch" || path == "/cluster/graph/pages" || path == "/cluster/graph/input")
+	if method == http.MethodGet {
+		return true
+	}
+	if method != http.MethodPost {
+		return false
+	}
+	switch path {
+	case "/cluster/graph/read", "/cluster/graph/read-batch", "/cluster/graph/pages", "/cluster/graph/input",
+		"/cluster/export", "/cluster/export/manifest", "/cluster/export/chunk":
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *Client) Do(ctx context.Context, shard Shard, method, path string, body any, headers ...http.Header) (response *http.Response, err error) {
@@ -294,7 +318,11 @@ func (c *Client) Do(ctx context.Context, shard Shard, method, path string, body 
 		finish(observed)
 	}()
 	var data []byte
-	if body != nil {
+	switch raw := body.(type) {
+	case nil:
+	case json.RawMessage:
+		data = raw
+	default:
 		data, err = json.Marshal(body)
 		if err != nil {
 			return nil, err
@@ -312,14 +340,17 @@ func (c *Client) Do(ctx context.Context, shard Shard, method, path string, body 
 		if shardRead(method, path) && ctx.Err() == nil {
 			c.metrics.Event("read_retry")
 			if response != nil {
-				_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
-				response.Body.Close()
+				drainAndClose(response.Body)
 			}
 			origin, discoverErr := c.Leader(ctx, shard)
 			if discoverErr != nil {
 				return nil, discoverErr
 			}
-			return c.request(ctx, shard, origin, method, path, data, headers...)
+			response, err = c.request(ctx, shard, origin, method, path, data, headers...)
+			if (err != nil && ctx.Err() == nil) || (err == nil && response.StatusCode == http.StatusServiceUnavailable && !isApplication503(response)) {
+				c.ForgetLeader(shard)
+			}
+			return response, err
 		}
 	}
 	return response, err
@@ -337,15 +368,36 @@ func isApplication503(response *http.Response) bool {
 	}
 }
 
+const maxShardJSONResponseBytes = 32 << 20
+
+func drainAndClose(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 4096))
+	_ = body.Close()
+}
+
+func newHexToken() (string, error) {
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(random[:]), nil
+}
+
 func (c *Client) JSON(ctx context.Context, shard Shard, method, path string, body, result any, headers ...http.Header) error {
 	response, err := c.Do(ctx, shard, method, path, body, headers...)
 	if err != nil {
 		return err
 	}
-	defer response.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(response.Body, 32<<20))
+	defer drainAndClose(response.Body)
+	data, err := io.ReadAll(io.LimitReader(response.Body, maxShardJSONResponseBytes+1))
 	if err != nil {
 		return err
+	}
+	if len(data) > maxShardJSONResponseBytes {
+		return fmt.Errorf("shard response exceeds %d byte limit", maxShardJSONResponseBytes)
 	}
 	if response.StatusCode >= 400 {
 		return &HTTPError{Status: response.StatusCode, Body: string(data)}

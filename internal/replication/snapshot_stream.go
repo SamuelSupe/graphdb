@@ -82,25 +82,11 @@ func copySnapshotFile(output io.Writer, source io.Reader, payloadDigest bool) (s
 }
 
 func persistSnapshotFile(dir string, index uint64, source io.Reader, expected *snapshotFile, maxBytes int64) (result snapshotFile, err error) {
-	targetDir := filepath.Join(dir, "snapshots")
-	if err := prepareSnapshotDirectory(dir); err != nil {
-		return result, err
-	}
-	file, err := os.CreateTemp(targetDir, ".snapshot-")
+	file, result, err := stageSnapshotFile(dir, source, expected, maxBytes)
 	if err != nil {
 		return result, err
 	}
-	defer func() { file.Close(); os.Remove(file.Name()) }()
-	result, err = copySnapshotFile(file, io.LimitReader(source, maxBytes+1), expected != nil && expected.PayloadDigest)
-	if result.Bytes > maxBytes {
-		return result, ErrSnapshotTooLarge
-	}
-	if err != nil {
-		return result, err
-	}
-	if !result.valid() || (expected != nil && result != *expected) {
-		return result, fmt.Errorf("snapshot file integrity failed")
-	}
+	defer func() { _ = file.Close(); _ = os.Remove(file.Name()) }()
 	return result, publishSnapshotFile(dir, index, file, result)
 }
 
@@ -432,6 +418,12 @@ func (n *Node) receiveSnapshot(w http.ResponseWriter, r *http.Request) {
 }
 
 func pruneSnapshotFiles(dir string, snapshot raftpb.Snapshot, allOrphans bool) ([]os.FileInfo, error) {
+	if snapshot.Metadata.Index == 0 || len(snapshot.Data) == 0 {
+		if allOrphans {
+			return pruneSnapshotFilesBefore(dir, 0, "", true)
+		}
+		return nil, nil
+	}
 	envelope, err := decodeSnapshot(snapshot.Data)
 	if err != nil {
 		return nil, nil

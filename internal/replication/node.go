@@ -3,6 +3,7 @@ package replication
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -72,6 +73,7 @@ type result struct {
 type applicationBatch struct {
 	configurationChanged bool
 	snapshot             raftpb.Snapshot
+	snapshotBaseBytes    int64
 	first, last          uint64
 	conf                 raftpb.ConfState
 	confIndex            uint64
@@ -87,7 +89,9 @@ type Node struct {
 	workers                 sync.WaitGroup
 	applied                 atomic.Uint64
 	committed               atomic.Uint64
-	applicationBytes        atomic.Int64
+	inMemoryApplyBytes      atomic.Int64
+	committedEntryBytes     atomic.Int64
+	appliedEntryBytes       atomic.Int64
 	applicationCommits      atomic.Uint64
 	applicationEntries      atomic.Uint64
 	proposalBytes           atomic.Int64
@@ -95,6 +99,10 @@ type Node struct {
 	mu                      sync.Mutex
 	stateChanged            chan struct{}
 	appliedChanged          chan struct{}
+	leaderCtx               context.Context
+	leaderCancel            context.CancelFunc
+	failed                  atomic.Bool
+	snapshotFailed          atomic.Bool
 	failure                 error
 	snapshotFailure         error
 	snapshotFailedSince     time.Time
@@ -350,7 +358,9 @@ func (n *Node) validateClusterProtocol(ctx context.Context) error {
 			if id == n.cfg.ID {
 				continue
 			}
-			peer, err := n.peerStatus(ctx, id)
+			probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			peer, err := n.peerStatus(probeCtx, id)
+			cancel()
 			if err != nil || max(peer.Protocol, peer.MaxProtocol) < n.protocolVersion() {
 				return fmt.Errorf("%w: upgrade every voter before activating protocol %d (peer %d: %v)", ErrUnavailable, n.protocolVersion(), id, err)
 			}
@@ -377,11 +387,21 @@ func (n *Node) classifyProposalError(err error) error {
 	return fmt.Errorf("%w: %v", ErrUnavailable, err)
 }
 
+var (
+	randomIDPrefix [8]byte
+	randomIDSeq    atomic.Uint64
+)
+
+func init() {
+	if _, err := rand.Read(randomIDPrefix[:]); err != nil {
+		panic(fmt.Sprintf("replication: failed to seed proposal ID prefix: %v", err))
+	}
+}
+
 func randomID() (string, error) {
 	var id [16]byte
-	if _, err := rand.Read(id[:]); err != nil {
-		return "", err
-	}
+	copy(id[:8], randomIDPrefix[:])
+	binary.BigEndian.PutUint64(id[8:], randomIDSeq.Add(1))
 	return hex.EncodeToString(id[:]), nil
 }
 
@@ -414,15 +434,17 @@ func (n *Node) propose(ctx context.Context, data []byte, jsonPayload, cleanup bo
 		return nil, err
 	}
 
-	n.mu.Lock()
-	snapshotFailure := n.snapshotFailure
-	n.mu.Unlock()
-	if snapshotFailure != nil {
-		if !errors.Is(snapshotFailure, ErrSnapshotTooLarge) {
-			return nil, fmt.Errorf("%w: %v; resolve the snapshot error before resuming mutations", ErrUnavailable, snapshotFailure)
-		}
-		if !cleanup {
-			return nil, fmt.Errorf("%w: %w; resolve the snapshot error before resuming mutations", ErrUnavailable, snapshotFailure)
+	if n.snapshotFailed.Load() {
+		n.mu.Lock()
+		snapshotFailure := n.snapshotFailure
+		n.mu.Unlock()
+		if snapshotFailure != nil {
+			if !errors.Is(snapshotFailure, ErrSnapshotTooLarge) {
+				return nil, fmt.Errorf("%w: %v; resolve the snapshot error before resuming mutations", ErrUnavailable, snapshotFailure)
+			}
+			if !cleanup {
+				return nil, fmt.Errorf("%w: %w; resolve the snapshot error before resuming mutations", ErrUnavailable, snapshotFailure)
+			}
 		}
 	}
 	if n.protocolVersion() > ProtocolVersion && !n.protocolValidated.Load() {
@@ -454,15 +476,62 @@ func (n *Node) propose(ctx context.Context, data []byte, jsonPayload, cleanup bo
 	ch := make(chan result, 1)
 	n.mu.Lock()
 	n.proposals[id] = ch
+	leaderCtx := n.currentLeaderContextLocked()
 	n.mu.Unlock()
 	defer func() { n.mu.Lock(); delete(n.proposals, id); n.mu.Unlock() }()
-	if err := n.raft.Propose(ctx, payload); err != nil {
-		return nil, n.classifyProposalError(err)
-	}
-	for {
+	submitCtx, cancelSubmit := context.WithCancel(ctx)
+	stopLeaderWatch := context.AfterFunc(leaderCtx, cancelSubmit)
+	err = n.raft.Propose(submitCtx, payload)
+	stopLeaderWatch()
+	cancelSubmit()
+	if err != nil {
 		select {
 		case result := <-ch:
 			return result.data, result.err
+		default:
+		}
+		if errors.Is(err, raft.ErrProposalDropped) {
+			return nil, n.classifyProposalError(err)
+		}
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("%w: %w", ErrOutcomeUnknown, ctx.Err())
+		}
+		if availErr := n.availableState(true, false); availErr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrOutcomeUnknown, availErr)
+		}
+		return nil, fmt.Errorf("%w: %w", ErrOutcomeUnknown, err)
+	}
+	return n.waitProposalResult(ctx, ch)
+}
+
+func (n *Node) currentLeaderContext() context.Context {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.currentLeaderContextLocked()
+}
+
+func (n *Node) currentLeaderContextLocked() context.Context {
+	if n.leader.Load() != n.cfg.ID || n.draining.Load() || n.failure != nil || n.ctx.Err() != nil {
+		if n.leaderCancel != nil {
+			n.leaderCancel()
+			n.leaderCancel = nil
+			n.leaderCtx = nil
+		}
+		cancelled, cancel := context.WithCancel(n.ctx)
+		cancel()
+		return cancelled
+	}
+	if n.leaderCtx == nil {
+		n.leaderCtx, n.leaderCancel = context.WithCancel(n.ctx)
+	}
+	return n.leaderCtx
+}
+
+func (n *Node) waitProposalResult(ctx context.Context, ch <-chan result) ([]byte, error) {
+	for {
+		select {
+		case res := <-ch:
+			return res.data, res.err
 		default:
 		}
 		n.mu.Lock()
@@ -470,27 +539,27 @@ func (n *Node) propose(ctx context.Context, data []byte, jsonPayload, cleanup bo
 		n.mu.Unlock()
 		if err := n.availableState(true, false); err != nil {
 			select {
-			case result := <-ch:
-				return result.data, result.err
+			case res := <-ch:
+				return res.data, res.err
 			default:
 			}
 			return nil, fmt.Errorf("%w: %v", ErrOutcomeUnknown, err)
 		}
 		select {
-		case result := <-ch:
-			return result.data, result.err
+		case res := <-ch:
+			return res.data, res.err
 		case <-changed:
 		case <-ctx.Done():
 			select {
-			case result := <-ch:
-				return result.data, result.err
+			case res := <-ch:
+				return res.data, res.err
 			default:
 			}
 			return nil, fmt.Errorf("%w: %w", ErrOutcomeUnknown, ctx.Err())
 		case <-n.ctx.Done():
 			select {
-			case result := <-ch:
-				return result.data, result.err
+			case res := <-ch:
+				return res.data, res.err
 			default:
 			}
 			return nil, fmt.Errorf("%w: %w", ErrOutcomeUnknown, n.available(false))
@@ -504,6 +573,9 @@ func (n *Node) ReadBarrier(ctx context.Context) (err error) {
 	index, err := n.readIndex(ctx)
 	if err != nil {
 		return err
+	}
+	if n.applied.Load() >= index {
+		return n.availableState(true, false)
 	}
 	for {
 		n.mu.Lock()
@@ -553,12 +625,22 @@ func (n *Node) available(leader bool) error {
 	return n.availableState(leader, true)
 }
 
+func (n *Node) applicationBacklogBytes() int64 {
+	backlog := n.committedEntryBytes.Load() - n.appliedEntryBytes.Load()
+	if backlog < 0 {
+		return 0
+	}
+	return backlog
+}
+
 func (n *Node) availableState(leader, checkBacklog bool) error {
-	n.mu.Lock()
-	failure := n.failure
-	n.mu.Unlock()
-	if failure != nil {
-		return fmt.Errorf("%w: %v", ErrUnavailable, failure)
+	if n.failed.Load() {
+		n.mu.Lock()
+		failure := n.failure
+		n.mu.Unlock()
+		if failure != nil {
+			return fmt.Errorf("%w: %v", ErrUnavailable, failure)
+		}
 	}
 	if n.ctx.Err() != nil {
 		return ErrUnavailable
@@ -566,7 +648,7 @@ func (n *Node) availableState(leader, checkBacklog bool) error {
 	// Request deadlines must not wait on Raft's synchronous status channel.
 	// Application can advance between the two atomic progress observations.
 	committed := n.committed.Load()
-	if leader && checkBacklog && (committed-min(committed, n.applied.Load()) > 1024 || n.applicationBytes.Load() > 64<<20) {
+	if leader && checkBacklog && (committed-min(committed, n.applied.Load()) > 1024 || n.applicationBacklogBytes() > 64<<20) {
 		return fmt.Errorf("%w: application backlog exceeds 1024 entries or 64 MiB", ErrUnavailable)
 	}
 	if leader && (n.leader.Load() != n.cfg.ID || n.draining.Load()) {
@@ -579,6 +661,7 @@ func (n *Node) fail(err error) {
 	n.mu.Lock()
 	if n.failure == nil {
 		n.failure = err
+		n.failed.Store(true)
 	}
 	n.signalStateChangedLocked()
 	n.mu.Unlock()
@@ -589,6 +672,7 @@ func (n *Node) run() {
 	defer n.workers.Done()
 	defer n.raft.Stop()
 	var pending applicationBatch
+	accountedIndex := n.applied.Load()
 	var lastTerm uint64
 	if hs, _, err := n.disk.InitialState(); err == nil {
 		lastTerm = hs.Term
@@ -775,9 +859,23 @@ func (n *Node) run() {
 				// Only retain positions in the durable log. A slow application
 				// cannot grow an in-memory queue or stop persisted Raft heartbeats.
 				if !raft.IsEmptySnap(ready.Snapshot) {
-					pending = applicationBatch{snapshot: ready.Snapshot}
+					accountedIndex = max(accountedIndex, ready.Snapshot.Metadata.Index)
+					pending = applicationBatch{
+						snapshot:          ready.Snapshot,
+						snapshotBaseBytes: n.committedEntryBytes.Load(),
+					}
 				}
 				if len(ready.CommittedEntries) > 0 {
+					var addedBytes int64
+					for _, entry := range ready.CommittedEntries {
+						if entry.Index > accountedIndex {
+							addedBytes += int64(len(entry.Data))
+							accountedIndex = entry.Index
+						}
+					}
+					if addedBytes > 0 {
+						n.committedEntryBytes.Add(addedBytes)
+					}
 					if pending.first == 0 {
 						pending.first = ready.CommittedEntries[0].Index
 					}
@@ -920,21 +1018,26 @@ func (n *Node) applyLoop() {
 			if batch.confIndex > minSnapshotIndex {
 				minSnapshotIndex = batch.confIndex
 			}
-			if !raft.IsEmptySnap(batch.snapshot) && batch.snapshot.Metadata.Index > n.applied.Load() {
-				finish := n.metrics.Start("snapshot_restore")
-				err := restoreSnapshot(n.ctx, n.machine, n.cfg.Dir, batch.snapshot)
-				finish(err)
-				if err != nil {
-					n.fail(err)
-					return
+			if !raft.IsEmptySnap(batch.snapshot) {
+				if batch.snapshot.Metadata.Index > n.applied.Load() {
+					finish := n.metrics.Start("snapshot_restore")
+					err := restoreSnapshot(n.ctx, n.machine, n.cfg.Dir, batch.snapshot)
+					finish(err)
+					if err != nil {
+						n.fail(err)
+						return
+					}
+					n.appliedEntryBytes.Store(batch.snapshotBaseBytes)
+					n.progress(batch.snapshot.Metadata.Index)
+					snapshotIndex = batch.snapshot.Metadata.Index
+					if snapshotIndex > minSnapshotIndex {
+						minSnapshotIndex = snapshotIndex
+					}
+					n.recordSnapshotFailure(nil, 0)
+					finishProbe(nil)
+				} else if batch.snapshotBaseBytes > n.appliedEntryBytes.Load() {
+					n.appliedEntryBytes.Store(batch.snapshotBaseBytes)
 				}
-				n.progress(batch.snapshot.Metadata.Index)
-				snapshotIndex = batch.snapshot.Metadata.Index
-				if snapshotIndex > minSnapshotIndex {
-					minSnapshotIndex = snapshotIndex
-				}
-				n.recordSnapshotFailure(nil, 0)
-				finishProbe(nil)
 			}
 			for first := max(batch.first, n.applied.Load()+1); first <= batch.last; {
 				entries, err := n.disk.Entries(first, batch.last+1, 4<<20)
@@ -947,9 +1050,11 @@ func (n *Node) applyLoop() {
 					n.fail(err)
 					return
 				}
+				var loadedBytes int64
 				for _, entry := range entries {
-					n.applicationBytes.Add(int64(len(entry.Data)))
+					loadedBytes += int64(len(entry.Data))
 				}
+				n.inMemoryApplyBytes.Add(loadedBytes)
 				if err := n.applyEntries(entries); err != nil {
 					n.fail(err)
 					return
@@ -996,6 +1101,11 @@ func (n *Node) signalAppliedChanged() {
 }
 
 func (n *Node) signalStateChangedLocked() {
+	if n.leaderCancel != nil && (n.leader.Load() != n.cfg.ID || n.draining.Load() || n.failure != nil) {
+		n.leaderCancel()
+		n.leaderCancel = nil
+		n.leaderCtx = nil
+	}
 	if n.stateChanged != nil {
 		close(n.stateChanged)
 		n.stateChanged = make(chan struct{})

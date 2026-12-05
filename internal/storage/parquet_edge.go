@@ -84,7 +84,7 @@ func (s *TenantStore) writeParquetEdgeShardGroups(ctx context.Context, tenantID 
 				}
 			}
 		}
-		return s.putParquetEdgeShardObject(workCtx, key, tenantID, pack, checkExisting)
+		return s.putParquetEdgeShardObject(workCtx, key, tenantID, pack, checkExisting && len(group.Shards) <= 1)
 	})
 }
 
@@ -198,15 +198,50 @@ func (s *TenantStore) existingParquetEdgeShardPackMeta(ctx context.Context, key 
 
 func marshalParquetEdgeShard(ctx context.Context, shard EdgeShardData) ([]byte, error) {
 	schema := parquetEdgeShardArrowSchema()
-	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+	builder := array.NewRecordBuilder(parquetio.PooledAllocator(), schema)
 	defer builder.Release()
 	shardUpdatedAt := parquetio.FormatTime(shard.UpdatedAt)
+
+	bTenantID := builder.Field(parquetEdgeColumnTenantID).(*array.StringBuilder)
+	bRelationType := builder.Field(parquetEdgeColumnRelationType).(*array.StringBuilder)
+	bShard := builder.Field(parquetEdgeColumnShard).(*array.StringBuilder)
+	bVersion := builder.Field(parquetEdgeColumnVersion).(*array.Int64Builder)
+	bUpdatedAt := builder.Field(parquetEdgeColumnUpdatedAt).(*array.StringBuilder)
+	bEdgeID := builder.Field(parquetEdgeColumnEdgeID).(*array.StringBuilder)
+	bEdgeType := builder.Field(parquetEdgeColumnEdgeType).(*array.StringBuilder)
+	bFrom := builder.Field(parquetEdgeColumnFrom).(*array.StringBuilder)
+	bTo := builder.Field(parquetEdgeColumnTo).(*array.StringBuilder)
+	bSource := builder.Field(parquetEdgeColumnSource).(*array.StringBuilder)
+	bExternalID := builder.Field(parquetEdgeColumnExternalID).(*array.StringBuilder)
+	bEdgeVersion := builder.Field(parquetEdgeColumnEdgeVersion).(*array.Int64Builder)
+	bEdgeCreatedAt := builder.Field(parquetEdgeColumnEdgeCreatedAt).(*array.StringBuilder)
+	bEdgeUpdatedAt := builder.Field(parquetEdgeColumnEdgeUpdatedAt).(*array.StringBuilder)
+	bConfidence := builder.Field(parquetEdgeColumnConfidence).(*array.Float64Builder)
+	bSourceRank := builder.Field(parquetEdgeColumnSourceRank).(*array.Int64Builder)
+	bRowKind := builder.Field(parquetEdgeColumnRowKind).(*array.StringBuilder)
+	bOrdinal := builder.Field(parquetEdgeColumnOrdinal).(*array.Int64Builder)
+	bEntryKey := builder.Field(parquetEdgeColumnEntryKey).(*array.StringBuilder)
+	bValueKind := builder.Field(parquetEdgeColumnValueKind).(*array.StringBuilder)
+	bStringValue := builder.Field(parquetEdgeColumnStringValue).(*array.StringBuilder)
+	bBoolValue := builder.Field(parquetEdgeColumnBoolValue).(*array.BooleanBuilder)
+	bFloatValue := builder.Field(parquetEdgeColumnFloatValue).(*array.Float64Builder)
+	bFieldSourceSource := builder.Field(parquetEdgeColumnFieldSourceSource).(*array.StringBuilder)
+	bFieldSourcePriority := builder.Field(parquetEdgeColumnFieldSourcePriority).(*array.Int64Builder)
+	bFieldSourceConfidence := builder.Field(parquetEdgeColumnFieldSourceConfidence).(*array.Float64Builder)
+	bFieldSourceVersion := builder.Field(parquetEdgeColumnFieldSourceVersion).(*array.Int64Builder)
+	bFieldSourceUpdatedAt := builder.Field(parquetEdgeColumnFieldSourceUpdatedAt).(*array.StringBuilder)
+	bEdgeSourceSource := builder.Field(parquetEdgeColumnEdgeSourceSource).(*array.StringBuilder)
+	bEdgeSourceExternalID := builder.Field(parquetEdgeColumnEdgeSourceExternalID).(*array.StringBuilder)
+	bEdgeSourceEdgeID := builder.Field(parquetEdgeColumnEdgeSourceEdgeID).(*array.StringBuilder)
+	bEdgeSourceConfidence := builder.Field(parquetEdgeColumnEdgeSourceConfidence).(*array.Float64Builder)
+	bEdgeSourcePriority := builder.Field(parquetEdgeColumnEdgeSourcePriority).(*array.Int64Builder)
+	bEdgeSourceObservedAt := builder.Field(parquetEdgeColumnEdgeSourceObservedAt).(*array.StringBuilder)
 
 	type rowPosition struct {
 		index int
 		shard string
 	}
-	edges := append([]graph.Edge(nil), shard.Edges...)
+	edges := shard.Edges
 	var order []rowPosition
 	if isIndexPackID(shard.Shard) {
 		order = make([]rowPosition, len(edges))
@@ -223,7 +258,8 @@ func marshalParquetEdgeShard(ctx context.Context, shard EdgeShardData) ([]byte, 
 			}
 			return edges[order[i].index].ID < edges[order[j].index].ID
 		})
-	} else {
+	} else if !sort.SliceIsSorted(edges, func(i, j int) bool { return edges[i].ID < edges[j].ID }) {
+		edges = append([]graph.Edge(nil), shard.Edges...)
 		sort.Slice(edges, func(i, j int) bool { return edges[i].ID < edges[j].ID })
 	}
 	var shardRowEnds []int64
@@ -241,59 +277,56 @@ func marshalParquetEdgeShard(ctx context.Context, shard EdgeShardData) ([]byte, 
 			rowShard = order[i].shard
 		}
 		if i > 0 && rowShard != lastShard {
-			shardRowEnds = append(shardRowEnds, int64(builder.Field(0).Len()))
+			shardRowEnds = append(shardRowEnds, int64(bTenantID.Len()))
 		}
 		lastShard = rowShard
-		rows, err := codec.EdgeRows(edge)
-		if err != nil {
-			return nil, err
-		}
 		createdAt := parquetio.FormatTime(edge.CreatedAt)
 		updatedAt := parquetio.FormatTime(edge.UpdatedAt)
-		for _, row := range rows {
-			builder.Field(parquetEdgeColumnTenantID).(*array.StringBuilder).Append(shard.TenantID)
-			builder.Field(parquetEdgeColumnRelationType).(*array.StringBuilder).Append(shard.RelationType)
-			builder.Field(parquetEdgeColumnShard).(*array.StringBuilder).Append(rowShard)
-			builder.Field(parquetEdgeColumnVersion).(*array.Int64Builder).Append(shard.Version)
-			builder.Field(parquetEdgeColumnUpdatedAt).(*array.StringBuilder).Append(shardUpdatedAt)
-			builder.Field(parquetEdgeColumnEdgeID).(*array.StringBuilder).Append(edge.ID)
-			builder.Field(parquetEdgeColumnEdgeType).(*array.StringBuilder).Append(edge.Type)
-			builder.Field(parquetEdgeColumnFrom).(*array.StringBuilder).Append(edge.From)
-			builder.Field(parquetEdgeColumnTo).(*array.StringBuilder).Append(edge.To)
-			builder.Field(parquetEdgeColumnSource).(*array.StringBuilder).Append(edge.Source)
-			builder.Field(parquetEdgeColumnExternalID).(*array.StringBuilder).Append(edge.ExternalID)
-			builder.Field(parquetEdgeColumnEdgeVersion).(*array.Int64Builder).Append(edge.Version)
-			builder.Field(parquetEdgeColumnEdgeCreatedAt).(*array.StringBuilder).Append(createdAt)
-			builder.Field(parquetEdgeColumnEdgeUpdatedAt).(*array.StringBuilder).Append(updatedAt)
-			builder.Field(parquetEdgeColumnConfidence).(*array.Float64Builder).Append(edge.Confidence)
-			builder.Field(parquetEdgeColumnSourceRank).(*array.Int64Builder).Append(int64(edge.SourceRank))
-			builder.Field(parquetEdgeColumnRowKind).(*array.StringBuilder).Append(row.Kind)
-			builder.Field(parquetEdgeColumnOrdinal).(*array.Int64Builder).Append(int64(row.Ordinal))
-			builder.Field(parquetEdgeColumnEntryKey).(*array.StringBuilder).Append(row.Key)
-			builder.Field(parquetEdgeColumnValueKind).(*array.StringBuilder).Append(row.Value.Kind)
-			builder.Field(parquetEdgeColumnStringValue).(*array.StringBuilder).Append(row.Value.StringValue)
-			builder.Field(parquetEdgeColumnBoolValue).(*array.BooleanBuilder).Append(row.Value.BoolValue)
-			builder.Field(parquetEdgeColumnFloatValue).(*array.Float64Builder).Append(row.Value.FloatValue)
-			builder.Field(parquetEdgeColumnFieldSourceSource).(*array.StringBuilder).Append(row.FieldSource.Source)
-			builder.Field(parquetEdgeColumnFieldSourcePriority).(*array.Int64Builder).Append(int64(row.FieldSource.Priority))
-			builder.Field(parquetEdgeColumnFieldSourceConfidence).(*array.Float64Builder).Append(row.FieldSource.Confidence)
-			builder.Field(parquetEdgeColumnFieldSourceVersion).(*array.Int64Builder).Append(row.FieldSource.Version)
-			builder.Field(parquetEdgeColumnFieldSourceUpdatedAt).(*array.StringBuilder).Append(parquetio.FormatTime(row.FieldSource.UpdatedAt))
-			builder.Field(parquetEdgeColumnEdgeSourceSource).(*array.StringBuilder).Append(row.EdgeSource.Source)
-			builder.Field(parquetEdgeColumnEdgeSourceExternalID).(*array.StringBuilder).Append(row.EdgeSource.ExternalID)
-			builder.Field(parquetEdgeColumnEdgeSourceEdgeID).(*array.StringBuilder).Append(row.EdgeSource.EdgeID)
-			builder.Field(parquetEdgeColumnEdgeSourceConfidence).(*array.Float64Builder).Append(row.EdgeSource.Confidence)
-			builder.Field(parquetEdgeColumnEdgeSourcePriority).(*array.Int64Builder).Append(int64(row.EdgeSource.Priority))
-			builder.Field(parquetEdgeColumnEdgeSourceObservedAt).(*array.StringBuilder).Append(parquetio.FormatTime(row.EdgeSource.ObservedAt))
+		if err := codec.VisitEdgeRows(edge, func(row codec.EdgeRow) error {
+			bTenantID.Append(shard.TenantID)
+			bRelationType.Append(shard.RelationType)
+			bShard.Append(rowShard)
+			bVersion.Append(shard.Version)
+			bUpdatedAt.Append(shardUpdatedAt)
+			bEdgeID.Append(edge.ID)
+			bEdgeType.Append(edge.Type)
+			bFrom.Append(edge.From)
+			bTo.Append(edge.To)
+			bSource.Append(edge.Source)
+			bExternalID.Append(edge.ExternalID)
+			bEdgeVersion.Append(edge.Version)
+			bEdgeCreatedAt.Append(createdAt)
+			bEdgeUpdatedAt.Append(updatedAt)
+			bConfidence.Append(edge.Confidence)
+			bSourceRank.Append(int64(edge.SourceRank))
+			bRowKind.Append(row.Kind)
+			bOrdinal.Append(int64(row.Ordinal))
+			bEntryKey.Append(row.Key)
+			bValueKind.Append(row.Value.Kind)
+			bStringValue.Append(row.Value.StringValue)
+			bBoolValue.Append(row.Value.BoolValue)
+			bFloatValue.Append(row.Value.FloatValue)
+			bFieldSourceSource.Append(row.FieldSource.Source)
+			bFieldSourcePriority.Append(int64(row.FieldSource.Priority))
+			bFieldSourceConfidence.Append(row.FieldSource.Confidence)
+			bFieldSourceVersion.Append(row.FieldSource.Version)
+			bFieldSourceUpdatedAt.Append(parquetio.FormatTime(row.FieldSource.UpdatedAt))
+			bEdgeSourceSource.Append(row.EdgeSource.Source)
+			bEdgeSourceExternalID.Append(row.EdgeSource.ExternalID)
+			bEdgeSourceEdgeID.Append(row.EdgeSource.EdgeID)
+			bEdgeSourceConfidence.Append(row.EdgeSource.Confidence)
+			bEdgeSourcePriority.Append(int64(row.EdgeSource.Priority))
+			bEdgeSourceObservedAt.Append(parquetio.FormatTime(row.EdgeSource.ObservedAt))
+			return nil
+		}); err != nil {
+			return nil, err
 		}
 	}
 	record := builder.NewRecordBatch()
 	defer record.Release()
 
 	var buf bytes.Buffer
-	writerProps := parquetio.DataWriterProperties(schema)
-	arrowProps := pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema(), pqarrow.WithAllocator(memory.DefaultAllocator))
-	writer, err := pqarrow.NewFileWriter(schema, &buf, writerProps, arrowProps)
+	writer, err := pqarrow.NewFileWriter(schema, &buf, cachedParquetEdgeShardWriterProps, parquetio.DefaultArrowWriterProperties())
 	if err != nil {
 		return nil, err
 	}
@@ -347,48 +380,49 @@ func decodeParquetEdgeShardReader(ctx context.Context, source parquet.ReaderAtSe
 	if file.MetaData().Schema.NumColumns() < parquetEdgeColumnEdgeSourceObservedAt+1 {
 		return EdgeShardData{}, fmt.Errorf("parquet edge shard has %d columns, want at least %d", file.MetaData().Schema.NumColumns(), parquetEdgeColumnEdgeSourceObservedAt+1)
 	}
-	shard := EdgeShardData{LayoutVersion: CurrentObjectLayoutVersion, TenantID: tenantID, RelationType: relationType, Shard: shardID, Version: version}
+	shard := EdgeShardData{
+		LayoutVersion: CurrentObjectLayoutVersion,
+		TenantID:      tenantID,
+		RelationType:  relationType,
+		Shard:         shardID,
+		Version:       version,
+		Edges:         []graph.Edge{},
+		hashCanonical: true,
+	}
 	filterShard := shardID != "" && !isIndexPackID(shardID)
 	rowGroups := make([]int, 0, file.NumRowGroups())
+	var selectedRows int64
 	for i := 0; i < file.NumRowGroups(); i++ {
 		if !filterShard || parquetRowGroupStringMayContain(file, i, parquetEdgeColumnShard, shardID) ||
 			parquetRowGroupStringMayContain(file, i, parquetEdgeColumnShard, "") {
 			rowGroups = append(rowGroups, i)
+			selectedRows += file.MetaData().RowGroup(i).NumRows()
 		}
 	}
 	if len(rowGroups) == 0 {
 		return shard, objectContextErr(ctx)
 	}
-	fileReader, err := pqarrow.NewFileReader(file, pqarrow.ArrowReadProperties{BatchSize: 128}, memory.DefaultAllocator)
-	if err != nil {
-		return EdgeShardData{}, err
-	}
-	reader, release, err := parquetio.ReadRecordReader(ctx, fileReader, nil, rowGroups)
-	if err != nil {
-		return EdgeShardData{}, err
-	}
-	defer release()
-	defer reader.Release()
 	byID := map[string]*graph.Edge{}
-	for reader.Next() {
+	consumeRecord := func(record arrow.RecordBatch) error {
 		if err := objectContextErr(ctx); err != nil {
-			return EdgeShardData{}, err
+			return err
 		}
-		record := reader.RecordBatch()
 		if record.NumCols() < int64(parquetEdgeColumnEdgeSourceObservedAt+1) {
-			return EdgeShardData{}, fmt.Errorf("parquet edge record has %d columns, want at least %d", record.NumCols(), parquetEdgeColumnEdgeSourceObservedAt+1)
+			return fmt.Errorf("parquet edge record has %d columns, want at least %d", record.NumCols(), parquetEdgeColumnEdgeSourceObservedAt+1)
 		}
 		columns, err := parquetEdgeShardColumns(record)
 		if err != nil {
-			return EdgeShardData{}, err
+			return err
 		}
 		for i := 0; i < int(record.NumRows()); i++ {
 			rowTenant := columns.tenantID.Value(i)
 			if rowTenant != "" {
 				if shard.TenantID == "" || shard.TenantID == tenantID {
-					shard.TenantID = strings.Clone(rowTenant)
+					if shard.TenantID != rowTenant {
+						shard.TenantID = strings.Clone(rowTenant)
+					}
 				} else if shard.TenantID != rowTenant {
-					return EdgeShardData{}, fmt.Errorf("parquet edge shard tenant mismatch")
+					return fmt.Errorf("parquet edge shard tenant mismatch")
 				}
 			}
 			rowRelationType := columns.relationType.Value(i)
@@ -397,9 +431,11 @@ func decodeParquetEdgeShardReader(ctx context.Context, source parquet.ReaderAtSe
 			}
 			if rowRelationType != "" {
 				if shard.RelationType == "" || shard.RelationType == relationType {
-					shard.RelationType = strings.Clone(rowRelationType)
+					if shard.RelationType != rowRelationType {
+						shard.RelationType = strings.Clone(rowRelationType)
+					}
 				} else if shard.RelationType != rowRelationType {
-					return EdgeShardData{}, fmt.Errorf("parquet edge shard relation type mismatch")
+					return fmt.Errorf("parquet edge shard relation type mismatch")
 				}
 			}
 			rowShard := columns.shard.Value(i)
@@ -412,9 +448,11 @@ func decodeParquetEdgeShardReader(ctx context.Context, source parquet.ReaderAtSe
 						shard.Shard = strings.Clone(rowShard)
 					}
 				} else if shard.Shard == "" || shard.Shard == shardID {
-					shard.Shard = strings.Clone(rowShard)
+					if shard.Shard != rowShard {
+						shard.Shard = strings.Clone(rowShard)
+					}
 				} else if shard.Shard != rowShard {
-					return EdgeShardData{}, fmt.Errorf("parquet edge shard id mismatch")
+					return fmt.Errorf("parquet edge shard id mismatch")
 				}
 			}
 			rowVersion := columns.version.Value(i)
@@ -422,7 +460,7 @@ func decodeParquetEdgeShardReader(ctx context.Context, source parquet.ReaderAtSe
 				if shard.Version == 0 || version == 0 || shard.Version == version {
 					shard.Version = rowVersion
 				} else if shard.Version != rowVersion {
-					return EdgeShardData{}, fmt.Errorf("parquet edge shard version mismatch")
+					return fmt.Errorf("parquet edge shard version mismatch")
 				}
 			}
 			if shard.UpdatedAt.IsZero() {
@@ -451,15 +489,66 @@ func decodeParquetEdgeShardReader(ctx context.Context, source parquet.ReaderAtSe
 				edge = &created
 			}
 			if err := codec.ApplyEdgeRow(edge, edgeShardRowFromColumns(columns, i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	usedFast := false
+	if selectedRows > 0 && selectedRows <= 65536 {
+		releaseFast, err := parquetio.AcquireDecode(ctx)
+		if err != nil {
+			return EdgeShardData{}, err
+		}
+		table, ok, fastErr := parquetio.ReadRowGroupsFast(ctx, file, rowGroups)
+		if fastErr != nil {
+			releaseFast()
+			return EdgeShardData{}, fastErr
+		}
+		if ok {
+			usedFast = true
+			tr := array.NewTableReader(table, 4096)
+			var batchErr error
+			for tr.Next() {
+				if batchErr = consumeRecord(tr.RecordBatch()); batchErr != nil {
+					break
+				}
+			}
+			tr.Release()
+			table.Release()
+			releaseFast()
+			if batchErr != nil {
+				return EdgeShardData{}, batchErr
+			}
+		} else {
+			releaseFast()
+		}
+	}
+	if !usedFast {
+		fileReader, err := pqarrow.NewFileReader(file, pqarrow.ArrowReadProperties{BatchSize: 128}, memory.DefaultAllocator)
+		if err != nil {
+			return EdgeShardData{}, err
+		}
+		reader, release, err := parquetio.ReadRecordReader(ctx, fileReader, nil, rowGroups)
+		if err != nil {
+			return EdgeShardData{}, err
+		}
+		defer release()
+		defer reader.Release()
+		for reader.Next() {
+			if err := consumeRecord(reader.RecordBatch()); err != nil {
 				return EdgeShardData{}, err
 			}
 		}
+		if err := reader.Err(); err != nil {
+			return EdgeShardData{}, err
+		}
 	}
-	if err := reader.Err(); err != nil {
-		return EdgeShardData{}, err
-	}
+	shard.Edges = make([]graph.Edge, 0, len(byID))
 	for _, edge := range byID {
-		shard.Edges = append(shard.Edges, codec.DecodedEdgeCopy(*edge))
+		codec.NormalizeDecodedEdgeInPlace(edge)
+		shard.Edges = append(shard.Edges, *edge)
 	}
 	sort.Slice(shard.Edges, func(i, j int) bool { return shard.Edges[i].ID < shard.Edges[j].ID })
 	return shard, nil
@@ -639,52 +728,6 @@ func edgeShardRowFromColumns(columns parquetEdgeShardColumnSet, row int) edgeSha
 	}
 }
 
-func (l *PersistedIndexLookup) outEdgesFromParquetShard(ctx context.Context, spec EdgeShard, from string, allowed map[string]struct{}) ([]graph.Edge, bool, error) {
-	edges, ok, err := l.cachedParquetOutEdges(ctx, spec, from)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, false, err
-		}
-		return nil, false, nil
-	}
-	if !ok {
-		return nil, false, nil
-	}
-	if len(allowed) > 0 {
-		filtered := edges[:0]
-		for _, edge := range edges {
-			if relationAllowedForLookup(edge.Type, allowed) {
-				filtered = append(filtered, edge)
-			}
-		}
-		edges = filtered
-	}
-	return edges, true, nil
-}
-
-func (l *PersistedIndexLookup) inEdgesFromParquetShard(ctx context.Context, spec EdgeShard, to string, allowed map[string]struct{}) ([]graph.Edge, bool, error) {
-	edges, ok, err := l.cachedParquetInEdges(ctx, spec, to)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, false, err
-		}
-		return nil, false, nil
-	}
-	if !ok {
-		return nil, false, nil
-	}
-	if len(allowed) > 0 {
-		filtered := edges[:0]
-		for _, edge := range edges {
-			if relationAllowedForLookup(edge.Type, allowed) {
-				filtered = append(filtered, edge)
-			}
-		}
-		edges = filtered
-	}
-	return edges, true, nil
-}
-
 func (s *TenantStore) loadParquetEdgeShardObject(ctx context.Context, tenantID string, version int64, spec EdgeShard) (EdgeShardData, bool, error) {
 	if hasIndexRanges(spec.Objects) {
 		return s.loadEdgeRangePage(ctx, tenantID, version, spec)
@@ -753,8 +796,8 @@ func edgeShardObjectMatchesCatalog(shard EdgeShardData, spec EdgeShard, version 
 	return shard.cacheVerified || (spec.ContentHash != "" && edgeShardContentHash(shard) == spec.ContentHash)
 }
 
-func parquetEdgeShardArrowSchema() *arrow.Schema {
-	return arrow.NewSchema([]arrow.Field{
+var (
+	cachedParquetEdgeShardSchema = arrow.NewSchema([]arrow.Field{
 		{Name: "tenant_id", Type: arrow.BinaryTypes.String, Nullable: false},
 		{Name: "relation_type", Type: arrow.BinaryTypes.String, Nullable: false},
 		{Name: "shard", Type: arrow.BinaryTypes.String, Nullable: false},
@@ -790,10 +833,8 @@ func parquetEdgeShardArrowSchema() *arrow.Schema {
 		{Name: "edge_source_priority", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
 		{Name: "edge_source_observed_at", Type: arrow.BinaryTypes.String, Nullable: false},
 	}, nil)
-}
-
-func parquetEdgeShardSchemaHash() string {
-	return objectSchemaHash([]string{
+	cachedParquetEdgeShardWriterProps = parquetio.DataWriterProperties(cachedParquetEdgeShardSchema)
+	cachedParquetEdgeShardSchemaHash  = objectSchemaHash([]string{
 		"tenant_id",
 		"relation_type",
 		"shard",
@@ -830,4 +871,12 @@ func parquetEdgeShardSchemaHash() string {
 		"edge_source_observed_at",
 		parquetEdgeShardCodec,
 	})
+)
+
+func parquetEdgeShardArrowSchema() *arrow.Schema {
+	return cachedParquetEdgeShardSchema
+}
+
+func parquetEdgeShardSchemaHash() string {
+	return cachedParquetEdgeShardSchemaHash
 }

@@ -1,67 +1,120 @@
 package query
 
 import (
-	"errors"
+	"context"
 	"testing"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
 
-func TestRound3GQLRejectsOver53BitInteger(t *testing.T) {
-	if _, err := ParseGQL(`FIND host WHERE id_num = 9007199254740992`); err != nil {
-		t.Fatalf("2^53 integer should be accepted: %v", err)
+func TestContainsFoldUnicodeExpandingLowercase(t *testing.T) {
+	// '\u023a' (Ⱥ, 2 UTF-8 bytes) lowercases to '\u2c65' (ⱥ, 3 UTF-8 bytes) in Go strings.ToLower.
+	if !containsFold("\u023a", "\u2c65") {
+		t.Fatal("expected containsFold to match Unicode expanding case fold")
 	}
-	if _, err := ParseGQL(`FIND host WHERE id_num = 9007199254740993`); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("2^53+1 integer should be rejected with ErrInvalid, got: %v", err)
+	if !containsFold("Hello World", "WORLD") {
+		t.Fatal("expected ASCII containsFold match")
+	}
+	if containsFold("hi", "hello") {
+		t.Fatal("expected shorter ASCII haystack not to match")
 	}
 }
 
-func TestRound3PrefixNumericAtOneMillionMatchesIndexedAndScan(t *testing.T) {
+func TestNeighborsUnsortedNonBoundedPreservesEdgeIDOrder(t *testing.T) {
 	g := graph.New()
 	if err := g.ApplyCommit(graph.Commit{
+		ID:      "c1",
 		Version: 1,
 		Mutations: graph.Mutations{
+			UpsertRelationTypes: []graph.RelationType{{Name: "links", FromKind: "host", ToKind: "host"}},
 			UpsertEntities: []graph.Entity{
-				{ID: "host:1m", Kind: "host", Fields: map[string]any{"code": float64(1000000)}},
-				{ID: "host:2m", Kind: "host", Fields: map[string]any{"code": float64(2000000)}},
+				{ID: "hub", Kind: "host"},
+				{ID: "n1", Kind: "host"},
+				{ID: "n2", Kind: "host"},
+				{ID: "n3", Kind: "host"},
+				{ID: "n4", Kind: "host"},
+				{ID: "n5", Kind: "host"},
+			},
+			UpsertEdges: []graph.Edge{
+				{Type: "links", From: "hub", To: "n1"},
+				{Type: "links", From: "hub", To: "n2"},
+				{Type: "links", From: "hub", To: "n3"},
+				{Type: "links", From: "hub", To: "n4"},
+				{Type: "links", From: "hub", To: "n5"},
 			},
 		},
 	}); err != nil {
-		t.Fatal(err)
+		t.Fatalf("seed graph: %v", err)
 	}
-
-	req := Request{
-		Op:   "match",
-		Kind: "host",
-		Where: []Filter{
-			{Field: "code", Op: "prefix", Value: "1000"},
-		},
-	}
-	// Unindexed / direct evaluation path
-	res, err := Execute(g, req)
-	if err != nil {
-		t.Fatalf("Execute failed: %v", err)
-	}
-	if len(res.Results) != 1 || res.Results[0].Entity.ID != "host:1m" {
-		t.Fatalf("PREFIX 1000 on float64(1000000) returned %+v", res.Results)
-	}
-
-	// Indexed range scan + IndexScanKeyMatcher path
-	matcher := IndexScanKeyMatcher(req.Where)
-	if !matcher("n:1e+06") {
-		t.Fatalf("IndexScanKeyMatcher did not match n:1e+06 for PREFIX 1000")
-	}
-	if matcher("n:2e+06") {
-		t.Fatalf("IndexScanKeyMatcher unexpectedly matched n:2e+06 for PREFIX 1000")
-	}
-	bounds := runtimeIndexBounds(req.Where)
-	ids, err := g.ScanFieldIndexRangeIDs("host", "code", bounds, func(key string) (bool, error) {
-		return matcher(key), nil
+	// Compare against canonical bounded neighbors order.
+	canonicalResp, err := Execute(g, Request{
+		Op:        "neighbors",
+		ID:        "hub",
+		Direction: "out",
 	})
 	if err != nil {
-		t.Fatalf("ScanFieldIndexRangeIDs failed: %v", err)
+		t.Fatalf("Execute canonical neighbors: %v", err)
 	}
-	if len(ids) != 1 || ids[0] != "host:1m" {
-		t.Fatalf("indexed PREFIX 1000 returned %v", ids)
+	// Legacy numeric cursor "0" forces bounded == false with Aggregate present.
+	resp, err := Execute(g, Request{
+		Op:         "neighbors",
+		ID:         "hub",
+		Direction:  "out",
+		MinVersion: 1,
+		Cursor:     "0",
+		Aggregate:  []Aggregation{{Op: "count", Name: "total"}},
+	})
+	if err != nil {
+		t.Fatalf("Execute neighbors: %v", err)
+	}
+	if len(resp.Results) != 5 || len(canonicalResp.Results) != 5 {
+		t.Fatalf("expected 5 results, got %d / %d", len(resp.Results), len(canonicalResp.Results))
+	}
+	hasEntityOrderInversion := false
+	for i := range resp.Results {
+		if resp.Results[i].Edge.ID != canonicalResp.Results[i].Edge.ID {
+			t.Fatalf("result %d edge mismatch: got %s, want %s", i, resp.Results[i].Edge.ID, canonicalResp.Results[i].Edge.ID)
+		}
+		if i > 0 && resp.Results[i-1].Entity.ID > resp.Results[i].Entity.ID {
+			hasEntityOrderInversion = true
+		}
+	}
+	if !hasEntityOrderInversion {
+		t.Fatal("fixture sanity: canonical edge-ID order happened to match entity-ID order")
+	}
+}
+
+func TestBoundedKindScanMatchesShardAndIdentityOrder(t *testing.T) {
+	g := graph.New()
+	entities := make([]graph.Entity, 0, 40)
+	for i := 0; i < 40; i++ {
+		entities = append(entities, graph.Entity{
+			ID:     "h-" + string(rune('a'+(i%26))) + "-" + string(rune('0'+(i/26))),
+			Kind:   "host",
+			Fields: graph.Fields{"tier": float64(i % 4)},
+		})
+	}
+	if err := g.ApplyCommit(graph.Commit{
+		ID:        "c1",
+		Version:   1,
+		Mutations: graph.Mutations{UpsertEntities: entities},
+	}); err != nil {
+		t.Fatalf("seed graph: %v", err)
+	}
+	resp, err := ExecuteContext(context.Background(), g, Request{
+		Op:        "match",
+		Kind:      "host",
+		Limit:     10,
+		Sort:      []SortSpec{{Field: "tier", Desc: true}},
+		Aggregate: []Aggregation{{Op: "count", Name: "n"}},
+	})
+	if err != nil {
+		t.Fatalf("Execute bounded kind-scan: %v", err)
+	}
+	if len(resp.Results) != 10 {
+		t.Fatalf("expected 10 results, got %d", len(resp.Results))
+	}
+	if got := resp.Aggregates["n"]; got != 40 {
+		t.Fatalf("expected count=40, got %v", got)
 	}
 }

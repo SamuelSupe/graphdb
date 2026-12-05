@@ -70,7 +70,13 @@ func (r *soakRunner) writeLoop(ctx context.Context, wg *sync.WaitGroup, worker i
 				r.events.emit("write_error", map[string]any{"worker": worker, "batch": batch, "error": err.Error()})
 			}
 		} else if status == 200 {
-			r.lastWrittenN.Store(maxInt64(batch*int64(r.cfg.batchSize)+int64(r.cfg.batchSize)-1, r.lastWrittenN.Load()))
+			candidate := batch*int64(r.cfg.batchSize) + int64(r.cfg.batchSize) - 1
+			for {
+				current := r.lastWrittenN.Load()
+				if candidate <= current || r.lastWrittenN.CompareAndSwap(current, candidate) {
+					break
+				}
+			}
 			r.observeVersion(version)
 		}
 		sleepOrDone(ctx, r.cfg.writeInterval)
@@ -195,7 +201,7 @@ func (r *soakRunner) tryStartSnapshotExport(now time.Time) bool {
 
 func (r *soakRunner) sampleLoop(ctx context.Context, wg *sync.WaitGroup) {
 	defer wg.Done()
-	r.readerReady.Store(sampleState(ctx, r.admin, r.reader, r.metrics, r.events, !r.readerPaused()).readerReady)
+	r.readerReady.Store(sampleState(ctx, r.admin, r.metrics, r.events, !r.readerPaused()).readerReady)
 	ticker := time.NewTicker(r.cfg.sampleInterval)
 	defer ticker.Stop()
 	for {
@@ -203,7 +209,7 @@ func (r *soakRunner) sampleLoop(ctx context.Context, wg *sync.WaitGroup) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			r.readerReady.Store(sampleState(ctx, r.admin, r.reader, r.metrics, r.events, !r.readerPaused()).readerReady)
+			r.readerReady.Store(sampleState(ctx, r.admin, r.metrics, r.events, !r.readerPaused()).readerReady)
 		}
 	}
 }

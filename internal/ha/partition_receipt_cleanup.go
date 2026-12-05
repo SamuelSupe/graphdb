@@ -167,7 +167,7 @@ func (a *Application) compactPartitionIngest(ctx context.Context, cmd command) (
 	if a.ShardID == "" || a.Catalog || len(cmd.IDs) == 0 || len(cmd.IDs) > partitionReceiptPage {
 		return resultJSON(http.StatusBadRequest, map[string]any{"error": "invalid partition receipt cleanup batch"})
 	}
-	count := 0
+	var redundantTxns []partition.Transaction
 	for _, key := range cmd.IDs {
 		ref := partitionIngestReference(key)
 		if len(ref) != 64 || key != a.ingestPrefix()+ref+".json" {
@@ -178,11 +178,11 @@ func (a *Application) compactPartitionIngest(ctx context.Context, cmd command) (
 			return nil, err
 		}
 		if redundant {
-			if err := a.partitionStore().RetireIngestDecision(ctx, txn); err != nil {
-				return nil, err
-			}
-			count++
+			redundantTxns = append(redundantTxns, txn)
 		}
 	}
-	return resultJSON(http.StatusOK, map[string]any{"compacted": count})
+	if err := a.partitionStore().RetireIngestDecisions(ctx, redundantTxns); err != nil {
+		return nil, err
+	}
+	return resultJSON(http.StatusOK, map[string]any{"compacted": len(redundantTxns)})
 }

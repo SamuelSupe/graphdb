@@ -11,6 +11,26 @@ import (
 	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 )
 
+type streamResourceHeader struct {
+	Stream   bool   `json:"stream"`
+	Resource string `json:"resource"`
+	TenantID string `json:"tenant_id"`
+	Version  int64  `json:"version"`
+}
+
+type streamEntityItem struct {
+	Entity any `json:"entity"`
+}
+
+type streamEdgeItem struct {
+	Edge graph.Edge `json:"edge"`
+}
+
+type streamDoneItem struct {
+	Done    bool  `json:"done"`
+	Version int64 `json:"version"`
+}
+
 func (s *Server) listEntities(w http.ResponseWriter, r *http.Request) {
 	tenantID, ok := tenantFromRequest(w, r)
 	if !ok {
@@ -85,28 +105,49 @@ func (s *Server) streamEntities(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.recordReaderVisible(tenantID, result.Version)
+	streamScanPages(w, r, "entity", tenantID, result.Version, result.Entities, result.NextCursor,
+		func(entity graph.Entity) any { return streamEntityItem{Entity: entity.JSONValue()} },
+		func(cursor string) ([]graph.Entity, string, error) {
+			options.Cursor = cursor
+			page, err := s.listEntitiesPage(r.Context(), tenantID, options, target)
+			return page.Entities, page.NextCursor, err
+		},
+	)
+}
+
+func streamScanPages[T any](
+	w http.ResponseWriter,
+	r *http.Request,
+	resource string,
+	tenantID string,
+	version int64,
+	firstItems []T,
+	firstNext string,
+	encodeItem func(T) any,
+	nextPage func(cursor string) ([]T, string, error),
+) {
 	w.Header().Set("Content-Type", "application/x-ndjson")
-	encoder := json.NewEncoder(w)
-	flush := streamFlush(w)
-	headerSent := false
+	flusher := newBufferedStreamFlusher(w)
+	defer flusher.release()
+	defer flusher.clearDeadline()
+	encoder := json.NewEncoder(flusher.writer())
+	abortScanWrite(encodeStreamItem(r.Context(), encoder, streamResourceHeader{
+		Stream: true, Resource: resource, TenantID: tenantID, Version: version,
+	}, flusher))
+	items, nextCursor := firstItems, firstNext
 	for {
-		if !headerSent {
-			headerSent = true
-			abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{
-				"stream": true, "resource": "entity", "tenant_id": tenantID, "version": result.Version,
-			}, flush))
+		for _, item := range items {
+			abortScanWrite(encodeStreamItem(r.Context(), encoder, encodeItem(item), flusher))
 		}
-		for _, entity := range result.Entities {
-			abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{"entity": entity.JSONValue()}, flush))
-		}
-		if result.NextCursor == "" {
-			abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{"done": true, "version": result.Version}, flush))
+		if nextCursor == "" {
+			abortScanWrite(encodeStreamItem(r.Context(), encoder, streamDoneItem{Done: true, Version: version}, flusher))
+			abortScanWrite(flusher.finish())
 			return
 		}
-		options.Cursor = result.NextCursor
-		result, err = s.listEntitiesPage(r.Context(), tenantID, options, target)
+		var err error
+		items, nextCursor, err = nextPage(nextCursor)
 		if err != nil {
-			abortScanWrite(encodeStreamError(w, encoder, readStreamError(err)))
+			abortScanWrite(encodeStreamError(w, encoder, flusher, readStreamError(err)))
 			return
 		}
 	}
@@ -145,29 +186,14 @@ func (s *Server) streamEntitiesFromCatalog(w http.ResponseWriter, r *http.Reques
 		writeReadError(w, err)
 		return
 	}
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	encoder := json.NewEncoder(w)
-	flush := streamFlush(w)
-	for {
-		if options.Cursor == "" {
-			abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{
-				"stream": true, "resource": "entity", "tenant_id": tenantID, "version": catalog.Version,
-			}, flush))
-		}
-		for _, entity := range result.Entities {
-			abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{"entity": entity.JSONValue()}, flush))
-		}
-		if result.NextCursor == "" {
-			abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{"done": true, "version": catalog.Version}, flush))
-			return
-		}
-		options.Cursor = result.NextCursor
-		result, err = s.Store.ListEntitiesFromCatalog(r.Context(), tenantID, catalog, options)
-		if err != nil {
-			abortScanWrite(encodeStreamError(w, encoder, readStreamError(err)))
-			return
-		}
-	}
+	streamScanPages(w, r, "entity", tenantID, catalog.Version, result.Entities, result.NextCursor,
+		func(entity graph.Entity) any { return streamEntityItem{Entity: entity.JSONValue()} },
+		func(cursor string) ([]graph.Entity, string, error) {
+			options.Cursor = cursor
+			page, err := s.Store.ListEntitiesFromCatalog(r.Context(), tenantID, catalog, options)
+			return page.Entities, page.NextCursor, err
+		},
+	)
 }
 
 func (s *Server) listEdges(w http.ResponseWriter, r *http.Request) {
@@ -244,31 +270,14 @@ func (s *Server) streamEdges(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.recordReaderVisible(tenantID, result.Version)
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	encoder := json.NewEncoder(w)
-	flush := streamFlush(w)
-	headerSent := false
-	for {
-		if !headerSent {
-			headerSent = true
-			abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{
-				"stream": true, "resource": "edge", "tenant_id": tenantID, "version": result.Version,
-			}, flush))
-		}
-		for _, edge := range result.Edges {
-			abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{"edge": edge}, flush))
-		}
-		if result.NextCursor == "" {
-			abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{"done": true, "version": result.Version}, flush))
-			return
-		}
-		options.Cursor = result.NextCursor
-		result, err = s.listEdgesPage(r.Context(), tenantID, options, target)
-		if err != nil {
-			abortScanWrite(encodeStreamError(w, encoder, readStreamError(err)))
-			return
-		}
-	}
+	streamScanPages(w, r, "edge", tenantID, result.Version, result.Edges, result.NextCursor,
+		func(edge graph.Edge) any { return streamEdgeItem{Edge: edge} },
+		func(cursor string) ([]graph.Edge, string, error) {
+			options.Cursor = cursor
+			page, err := s.listEdgesPage(r.Context(), tenantID, options, target)
+			return page.Edges, page.NextCursor, err
+		},
+	)
 }
 
 func (s *Server) streamEdgesFromCatalog(w http.ResponseWriter, r *http.Request, tenantID string, catalog storage.IndexCatalog, options storage.EdgeScanOptions) {
@@ -278,29 +287,14 @@ func (s *Server) streamEdgesFromCatalog(w http.ResponseWriter, r *http.Request, 
 		writeReadError(w, err)
 		return
 	}
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	encoder := json.NewEncoder(w)
-	flush := streamFlush(w)
-	for {
-		if options.Cursor == "" {
-			abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{
-				"stream": true, "resource": "edge", "tenant_id": tenantID, "version": catalog.Version,
-			}, flush))
-		}
-		for _, edge := range result.Edges {
-			abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{"edge": edge}, flush))
-		}
-		if result.NextCursor == "" {
-			abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{"done": true, "version": catalog.Version}, flush))
-			return
-		}
-		options.Cursor = result.NextCursor
-		result, err = s.Store.ListEdgesFromCatalog(r.Context(), tenantID, catalog, options)
-		if err != nil {
-			abortScanWrite(encodeStreamError(w, encoder, readStreamError(err)))
-			return
-		}
-	}
+	streamScanPages(w, r, "edge", tenantID, catalog.Version, result.Edges, result.NextCursor,
+		func(edge graph.Edge) any { return streamEdgeItem{Edge: edge} },
+		func(cursor string) ([]graph.Edge, string, error) {
+			options.Cursor = cursor
+			page, err := s.Store.ListEdgesFromCatalog(r.Context(), tenantID, catalog, options)
+			return page.Edges, page.NextCursor, err
+		},
+	)
 }
 
 func (s *Server) listEntitiesPage(ctx context.Context, tenantID string, options storage.EntityScanOptions, target readTarget) (result storage.EntityScanResult, err error) {
@@ -308,8 +302,9 @@ func (s *Server) listEntitiesPage(ctx context.Context, tenantID string, options 
 	if err != nil {
 		return result, err
 	}
+	pinned := false
 	defer func() {
-		if err == nil {
+		if err == nil && !pinned {
 			result.NextCursor, err = binding.PinGeneration(result.NextCursor)
 		}
 	}()
@@ -324,6 +319,7 @@ func (s *Server) listEntitiesPage(ctx context.Context, tenantID string, options 
 			return err
 		})
 		if used || err != nil {
+			pinned = used
 			return result, err
 		}
 	}
@@ -346,8 +342,9 @@ func (s *Server) listEdgesPage(ctx context.Context, tenantID string, options sto
 	if err != nil {
 		return result, err
 	}
+	pinned := false
 	defer func() {
-		if err == nil {
+		if err == nil && !pinned {
 			result.NextCursor, err = binding.PinGeneration(result.NextCursor)
 		}
 	}()
@@ -362,6 +359,7 @@ func (s *Server) listEdgesPage(ctx context.Context, tenantID string, options sto
 			return err
 		})
 		if used || err != nil {
+			pinned = used
 			return result, err
 		}
 	}
@@ -458,50 +456,97 @@ func (s *Server) streamSnapshot(w http.ResponseWriter, r *http.Request) {
 	s.streamLoadedSnapshot(w, r, tenantID, target)
 }
 
+type streamSnapshotRefsHeader struct {
+	Stream   string `json:"stream"`
+	TenantID string `json:"tenant_id"`
+	Version  int64  `json:"version"`
+	Mode     string `json:"mode"`
+	Sharded  bool   `json:"sharded"`
+}
+
+type streamSnapshotSchemaItem struct {
+	Schema storage.SnapshotSchemaSpec `json:"schema"`
+}
+
+type streamEntityPageItem struct {
+	EntityPage storage.SnapshotEntityPageSpec `json:"entity_page"`
+}
+
+type streamEdgeShardItem struct {
+	EdgeShard storage.SnapshotEdgeShardSpec `json:"edge_shard"`
+}
+
+type streamSnapshotRefsDone struct {
+	Done    bool   `json:"done"`
+	Version int64  `json:"version"`
+	Mode    string `json:"mode"`
+	Sharded bool   `json:"sharded"`
+}
+
+type streamIndexedSnapshotHeader struct {
+	Stream      string `json:"stream"`
+	TenantID    string `json:"tenant_id"`
+	Version     int64  `json:"version"`
+	IndexedRead bool   `json:"indexed_read"`
+}
+
+type streamIndexedSnapshotDone struct {
+	Done        bool  `json:"done"`
+	Version     int64 `json:"version"`
+	IndexedRead bool  `json:"indexed_read"`
+}
+
 func (s *Server) streamSnapshotRefs(w http.ResponseWriter, r *http.Request, tenantID string, catalog storage.ShardedSnapshotCatalog) {
 	w.Header().Set("Content-Type", "application/x-ndjson")
-	encoder := json.NewEncoder(w)
-	flush := streamFlush(w)
-	abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{
-		"stream": "snapshot", "tenant_id": tenantID, "version": catalog.Version, "mode": "refs", "sharded": true,
-	}, flush))
-	abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{"schema": catalog.Schema}, flush))
+	flusher := newBufferedStreamFlusher(w)
+	defer flusher.release()
+	defer flusher.clearDeadline()
+	encoder := json.NewEncoder(flusher.writer())
+	abortScanWrite(encodeStreamItem(r.Context(), encoder, streamSnapshotRefsHeader{
+		Stream: "snapshot", TenantID: tenantID, Version: catalog.Version, Mode: "refs", Sharded: true,
+	}, flusher))
+	abortScanWrite(encodeStreamItem(r.Context(), encoder, streamSnapshotSchemaItem{Schema: catalog.Schema}, flusher))
 	for _, page := range catalog.EntityPages {
-		abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{"entity_page": page}, flush))
+		abortScanWrite(encodeStreamItem(r.Context(), encoder, streamEntityPageItem{EntityPage: page}, flusher))
 	}
 	for _, shard := range catalog.EdgeShards {
-		abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{"edge_shard": shard}, flush))
+		abortScanWrite(encodeStreamItem(r.Context(), encoder, streamEdgeShardItem{EdgeShard: shard}, flusher))
 	}
-	abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{"done": true, "version": catalog.Version, "mode": "refs", "sharded": true}, flush))
+	abortScanWrite(encodeStreamItem(r.Context(), encoder, streamSnapshotRefsDone{
+		Done: true, Version: catalog.Version, Mode: "refs", Sharded: true,
+	}, flusher))
+	abortScanWrite(flusher.finish())
 }
 
 func (s *Server) streamIndexedSnapshot(w http.ResponseWriter, r *http.Request, tenantID string, catalog storage.IndexCatalog) {
 	w.Header().Set("Content-Type", "application/x-ndjson")
-	encoder := json.NewEncoder(w)
-	flush := streamFlush(w)
-	abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{
-		"stream": "snapshot", "tenant_id": tenantID, "version": catalog.Version, "indexed_read": true,
-	}, flush))
+	flusher := newBufferedStreamFlusher(w)
+	defer flusher.release()
+	defer flusher.clearDeadline()
+	encoder := json.NewEncoder(flusher.writer())
+	abortScanWrite(encodeStreamItem(r.Context(), encoder, streamIndexedSnapshotHeader{
+		Stream: "snapshot", TenantID: tenantID, Version: catalog.Version, IndexedRead: true,
+	}, flusher))
 	if schemaGraph, _, err := s.Store.ReadCurrentSchema(r.Context(), tenantID); err == nil && schemaGraph != nil {
 		for _, ciType := range schemaGraph.ListCITypes() {
-			abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{"ci_type": ciType}, flush))
+			abortScanWrite(encodeStreamItem(r.Context(), encoder, streamCITypeItem{CIType: ciType}, flusher))
 		}
 		for _, relType := range schemaGraph.ListRelationTypes() {
-			abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{"relation_type": relType}, flush))
+			abortScanWrite(encodeStreamItem(r.Context(), encoder, streamRelationTypeItem{RelationType: relType}, flusher))
 		}
 	} else if err != nil && !errors.Is(err, storage.ErrNotFound) {
-		abortScanWrite(encodeStreamError(w, encoder, readStreamError(err)))
+		abortScanWrite(encodeStreamError(w, encoder, flusher, readStreamError(err)))
 		return
 	}
 	entityOptions := storage.EntityScanOptions{Limit: scanStreamPageSize}
 	for {
 		result, err := s.Store.ListEntitiesFromCatalog(r.Context(), tenantID, catalog, entityOptions)
 		if err != nil {
-			abortScanWrite(encodeStreamError(w, encoder, readStreamError(err)))
+			abortScanWrite(encodeStreamError(w, encoder, flusher, readStreamError(err)))
 			return
 		}
 		for _, entity := range result.Entities {
-			abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{"entity": entity.JSONValue()}, flush))
+			abortScanWrite(encodeStreamItem(r.Context(), encoder, streamEntityItem{Entity: entity.JSONValue()}, flusher))
 		}
 		if result.NextCursor == "" {
 			break
@@ -512,18 +557,21 @@ func (s *Server) streamIndexedSnapshot(w http.ResponseWriter, r *http.Request, t
 	for {
 		result, err := s.Store.ListEdgesFromCatalog(r.Context(), tenantID, catalog, edgeOptions)
 		if err != nil {
-			abortScanWrite(encodeStreamError(w, encoder, readStreamError(err)))
+			abortScanWrite(encodeStreamError(w, encoder, flusher, readStreamError(err)))
 			return
 		}
 		for _, edge := range result.Edges {
-			abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{"edge": edge}, flush))
+			abortScanWrite(encodeStreamItem(r.Context(), encoder, streamEdgeItem{Edge: edge}, flusher))
 		}
 		if result.NextCursor == "" {
 			break
 		}
 		edgeOptions.Cursor = result.NextCursor
 	}
-	abortScanWrite(encodeStreamItem(r.Context(), encoder, map[string]any{"done": true, "version": catalog.Version, "indexed_read": true}, flush))
+	abortScanWrite(encodeStreamItem(r.Context(), encoder, streamIndexedSnapshotDone{
+		Done: true, Version: catalog.Version, IndexedRead: true,
+	}, flusher))
+	abortScanWrite(flusher.finish())
 }
 
 func (s *Server) streamLoadedSnapshot(w http.ResponseWriter, r *http.Request, tenantID string, target readTarget) {

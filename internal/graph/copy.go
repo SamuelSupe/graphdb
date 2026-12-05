@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"maps"
 	"reflect"
 	"slices"
 	"time"
@@ -65,14 +66,10 @@ func copyEntity(entity Entity) Entity {
 }
 
 func copyFieldWriteModes(values map[string]string) map[string]string {
-	if values == nil {
+	if len(values) == 0 {
 		return nil
 	}
-	out := make(map[string]string, len(values))
-	for key, value := range values {
-		out[key] = value
-	}
-	return out
+	return maps.Clone(values)
 }
 
 func CopyEntity(entity Entity) Entity {
@@ -80,7 +77,11 @@ func CopyEntity(entity Entity) Entity {
 }
 
 func copyEdge(edge Edge) Edge {
-	edge.Fields = copyFields(edge.Fields)
+	if len(edge.Fields) == 0 {
+		edge.Fields = nil
+	} else {
+		edge.Fields = copyFields(edge.Fields)
+	}
 	edge.FieldSources = copyFieldSources(edge.FieldSources)
 	edge.Sources = append([]EdgeSource(nil), edge.Sources...)
 	if edge.ExistenceSource != nil {
@@ -95,8 +96,8 @@ func CopyEdge(edge Edge) Edge {
 }
 
 func copyIdentity(identity map[string]any) map[string]any {
-	if identity == nil {
-		return map[string]any{}
+	if len(identity) == 0 {
+		return nil
 	}
 	out := make(map[string]any, len(identity))
 	for key, value := range identity {
@@ -176,14 +177,10 @@ func copyAnySlice(values []any) []any {
 }
 
 func copyFieldSources(sources map[string]FieldSource) map[string]FieldSource {
-	if sources == nil {
+	if len(sources) == 0 {
 		return nil
 	}
-	out := make(map[string]FieldSource, len(sources))
-	for field, source := range sources {
-		out[field] = source
-	}
-	return out
+	return maps.Clone(sources)
 }
 
 func copyFieldIndex(index map[string]map[string]*fieldValueIndex) map[string]map[string]*fieldValueIndex {
@@ -205,14 +202,6 @@ func copyStringMap(values map[string]*ShardedMap[string]) map[string]*ShardedMap
 	out := make(map[string]*ShardedMap[string], len(values))
 	for key, inner := range values {
 		out[key] = inner.Clone()
-	}
-	return out
-}
-
-func copySet(values map[string]struct{}) map[string]struct{} {
-	out := make(map[string]struct{}, len(values))
-	for value := range values {
-		out[value] = struct{}{}
 	}
 	return out
 }

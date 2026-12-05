@@ -77,7 +77,7 @@ type httpResult struct {
 //	        -> FileStore.receiptMu
 type Application struct {
 	metrics              *observability.OperationMetrics
-	graphCacheMu         sync.Mutex
+	graphCacheMu         sync.RWMutex
 	graphCache           map[string]graphDescriptor
 	logicalDigests       partition.LogicalDigestCache
 	Store                *storage.TenantStore
@@ -92,10 +92,13 @@ type Application struct {
 	readers              sync.RWMutex
 	readMu               sync.Mutex
 	activeReads          map[*applicationRead]struct{}
-	pending              map[string]pendingAcceptance
-	pendingIngestAliases map[string][]string
-	pendingBytes         int64
-	pendingIndex         pendingReceiptIndex
+	pending                    map[string]pendingAcceptance
+	pendingByTenant            map[string]tenantPendingStats
+	pendingPartitionedByTenant map[string]map[string]struct{}
+	pendingIngestAliases       map[string][]string
+	pendingBytes               int64
+	pendingIndex               pendingReceiptIndex
+	pendingDirty               bool
 	tenantReceiptsMu      sync.Mutex
 	tenantReceipts        map[string]map[string]struct{}
 	tenantReceiptOwners   map[string]string
@@ -135,21 +138,7 @@ func (a *Application) Snapshot(ctx context.Context) ([]byte, error) {
 	return data, replicationSnapshotError(err)
 }
 func (a *Application) Restore(ctx context.Context, index uint64, data []byte) error {
-	a.lockReaders()
-	defer a.readers.Unlock()
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.resetPending()
-	a.queueObservation.Store(nil)
-	a.catalogObservation.Store(nil)
-	a.catalogState.Store(nil)
-	a.graphCache = nil
-	err := a.Files.InstallReplicationSnapshotValidated(ctx, index, bytes.NewReader(data), a.MaxSnapshotBytes, a.snapshotTenantPrefix(), a.validatePartitionSnapshot)
-	if a.Store != nil {
-		a.Store.ResetCaches()
-	}
-	a.notifyIngestChanged()
-	return err
+	return a.RestoreSnapshot(ctx, index, bytes.NewReader(data))
 }
 
 func (a *Application) CaptureSnapshot(ctx context.Context) (replication.SnapshotSource, error) {
@@ -204,7 +193,9 @@ func (a *Application) RestoreSnapshot(ctx context.Context, index uint64, source 
 	a.queueObservation.Store(nil)
 	a.catalogObservation.Store(nil)
 	a.catalogState.Store(nil)
+	a.graphCacheMu.Lock()
 	a.graphCache = nil
+	a.graphCacheMu.Unlock()
 	err := a.Files.InstallReplicationSnapshotValidated(ctx, index, source, a.MaxSnapshotBytes, a.snapshotTenantPrefix(), a.validatePartitionSnapshot)
 	if a.Store != nil {
 		a.Store.ResetCaches()
@@ -220,64 +211,74 @@ func (a *Application) snapshotTenantPrefix() string {
 	return ""
 }
 
-func publicationCommand(cmd command) bool {
+type commandClassification struct {
+	graphOp       string
+	graphAction   *partition.Action
+	fragmentBatch []partition.Action
+	publication   bool
+	batchable     bool
+}
+
+func classifyCommand(cmd command) commandClassification {
 	switch cmd.Kind {
 	case "accept", "partition_accept", "partition_ingest_complete", "partition_ingest_compact", "partition_ingest_expire", "ordinary_ingest_compact", "ordinary_ingest_reclaim", "ordinary_ingest_expire", "shard_ingest_expire", "flush", "restore_part":
-		return true
+		return commandClassification{publication: true, batchable: true}
 	case "http":
 		uri, _, _ := strings.Cut(cmd.URI, "?")
-		return cmd.Method == http.MethodPost && (uri == "/v1/ingest/batches" || uri == "/v1/commits" || uri == "/v1/query/templates" || uri == "/v1/tasks")
-	case "graph_partition":
-		// Transaction state and input chunks live outside pinned graph views.
-		// Publication keeps the immutable roots already selected by readers.
-		switch graphCommandOperation(cmd) {
+		pub := cmd.Method == http.MethodPost && (uri == "/v1/ingest/batches" || uri == "/v1/commits" || uri == "/v1/query/templates" || uri == "/v1/tasks")
+		return commandClassification{publication: pub, batchable: pub && uri != "/v1/tasks"}
+	case "graph_partition", "graph_conversion_reclaim":
+		var action partition.Action
+		if json.Unmarshal(cmd.Body, &action) != nil {
+			return commandClassification{}
+		}
+		if cmd.Kind == "graph_conversion_reclaim" {
+			return commandClassification{graphOp: action.Operation, graphAction: &action}
+		}
+		op := action.Operation
+		pub := false
+		switch op {
 		case "stage_input", "begin", "participants", "prepared", "commit", "abort", "complete",
 			"prepare", "finalize", "discard", "pin", "graph_gc_inputs", "sync_groups":
-			return true
+			pub = true
 		}
+		batch := false
+		if len(cmd.Body) <= 128<<10 {
+			switch op {
+			case "prepare", "prepared", "finalize", "discard", "data_gc_begin", "data_gc_step":
+				batch = true
+			}
+		}
+		return commandClassification{graphOp: op, graphAction: &action, publication: pub, batchable: batch}
 	case "graph_fragment_batch":
-		var actions []struct {
-			Operation string `json:"operation"`
-		}
+		var actions []partition.Action
 		if json.Unmarshal(cmd.Body, &actions) == nil && len(actions) != 0 {
-			return actions[0].Operation == "prepare" || actions[0].Operation == "finalize" || actions[0].Operation == "discard"
+			op := actions[0].Operation
+			pub := op == "prepare" || op == "finalize" || op == "discard"
+			return commandClassification{graphOp: op, fragmentBatch: actions, publication: pub, batchable: pub && len(cmd.Body) <= 128<<10}
 		}
 	}
-	return false
+	return commandClassification{}
 }
 
-func graphCommandOperation(cmd command) string {
-	var action struct {
-		Operation string `json:"operation"`
-	}
-	if json.Unmarshal(cmd.Body, &action) != nil {
-		return ""
-	}
-	return action.Operation
-}
-
-func batchableCommand(cmd command) bool {
-	if cmd.Kind == "http" {
-		if uri, _, _ := strings.Cut(cmd.URI, "?"); uri == "/v1/tasks" {
-			return false
-		}
-	}
-	if cmd.Kind == "graph_fragment_batch" {
-		return len(cmd.Body) <= 128<<10 && publicationCommand(cmd)
-	}
-	if cmd.Kind != "graph_partition" {
-		return publicationCommand(cmd)
-	}
-	// Keep large prepares and graph-wide barriers in separate journals.
-	if len(cmd.Body) > 128<<10 {
-		return false
-	}
-	switch graphCommandOperation(cmd) {
-	case "prepare", "prepared", "finalize", "discard", "data_gc_begin", "data_gc_step":
+func graphOpPreservesDescriptor(op string) bool {
+	switch op {
+	case "prepare", "finalize", "discard", "fence",
+		"data_gc_begin", "data_gc_step",
+		"data_move_reserve", "data_move_capture", "data_move_page", "data_move_pages",
+		"data_move_fence", "data_move_install", "data_move_thaw", "data_move_retire":
 		return true
 	default:
 		return false
 	}
+}
+
+func publicationCommand(cmd command) bool {
+	return classifyCommand(cmd).publication
+}
+
+func batchableCommand(cmd command) bool {
+	return classifyCommand(cmd).batchable
 }
 
 var _ replication.TypedBatchStateMachine = (*Application)(nil)
@@ -352,6 +353,7 @@ func (a *Application) applyBatch(ctx context.Context, entries []replication.Appl
 		return nil, 0, nil
 	}
 	commands := make([]command, 0, min(len(entries), 8))
+	classes := make([]commandClassification, 0, min(len(entries), 8))
 	for _, entry := range entries[:min(len(entries), 8)] {
 		var cmd command
 		if len(entry.Data) > 0 {
@@ -362,23 +364,24 @@ func (a *Application) applyBatch(ctx context.Context, entries []replication.Appl
 				return nil, 0, err
 			}
 		}
-		batchable := batchableCommand(cmd)
-		if len(commands) > 0 && (!batchable || cmd.ID == "" || cmd.At.IsZero() ||
+		class := classifyCommand(cmd)
+		if len(commands) > 0 && (!class.batchable || cmd.ID == "" || cmd.At.IsZero() ||
 			(cmd.Role != "" && cmd.Role != a.replicationRole()) ||
 			(cmd.Prefix != "" && cmd.Prefix != a.snapshotTenantPrefix()) || entry.Index != entries[len(commands)-1].Index+1 ||
 			cmd.Kind != commands[0].Kind || cmd.URI != commands[0].URI) {
 			break
 		}
 		commands = append(commands, cmd)
-		if !batchable {
+		classes = append(classes, class)
+		if !class.batchable {
 			break
 		}
 	}
 	entries = entries[:len(commands)]
 	attempted = len(entries)
-	publication := publicationCommand(commands[0])
-	for _, cmd := range commands[1:] {
-		publication = publication && publicationCommand(cmd)
+	publication := classes[0].publication
+	for _, class := range classes[1:] {
+		publication = publication && class.publication
 	}
 	allHTTP := true
 	for _, cmd := range commands {
@@ -396,11 +399,12 @@ func (a *Application) applyBatch(ctx context.Context, entries []replication.Appl
 		defer a.readers.Unlock()
 	}
 	a.mu.Lock()
+	a.pendingDirty = false
 	a.catalogPending = nil
 	a.catalogStatePending = nil
 	defer func() {
 		if err != nil {
-			if _, rejected := err.(*storage.ReplicationRejectedError); !rejected || !allHTTP {
+			if _, rejected := err.(*storage.ReplicationRejectedError); !rejected || a.pendingDirty {
 				a.resetPending()
 			}
 			a.catalogObservation.Store(nil)
@@ -409,12 +413,21 @@ func (a *Application) applyBatch(ctx context.Context, entries []replication.Appl
 			a.catalogObservation.Store(a.catalogPending)
 			a.catalogState.Store(a.catalogStatePending)
 		}
+		a.pendingDirty = false
 		a.catalogPending = nil
 		a.catalogStatePending = nil
-		for _, cmd := range commands {
-			if cmd.Kind == "graph_partition" {
-				delete(a.graphCache, cmd.Tenant)
+		var invalidTenants []string
+		for i, cmd := range commands {
+			if cmd.Kind == "graph_partition" && !graphOpPreservesDescriptor(classes[i].graphOp) {
+				invalidTenants = append(invalidTenants, cmd.Tenant)
 			}
+		}
+		if len(invalidTenants) > 0 {
+			a.graphCacheMu.Lock()
+			for _, tenant := range invalidTenants {
+				delete(a.graphCache, tenant)
+			}
+			a.graphCacheMu.Unlock()
 		}
 		a.observePending()
 		a.mu.Unlock()
@@ -473,7 +486,7 @@ func (a *Application) applyBatch(ctx context.Context, entries []replication.Appl
 			if cmd.BackupNamespace != nil {
 				commandCtx = storage.ReplicatedBackupContext(commandCtx, *cmd.BackupNamespace)
 			}
-			response, err := a.applyCommand(commandCtx, entry.Index, cmd)
+			response, err := a.applyCommand(commandCtx, entry.Index, cmd, classes[i])
 			if err != nil {
 				return nil, err
 			}
@@ -490,7 +503,9 @@ func (a *Application) applyBatch(ctx context.Context, entries []replication.Appl
 		if a.Store != nil {
 			a.Store.ResetCaches()
 		}
+		a.graphCacheMu.Lock()
 		clear(a.graphCache)
+		a.graphCacheMu.Unlock()
 		return nil, attempted, err
 	}
 	responses[last] = data
@@ -537,9 +552,9 @@ func (a *Application) notifyIngestChanged() {
 	a.ingestNotifyMu.Unlock()
 }
 
-func (a *Application) applyCommand(applyCtx context.Context, index uint64, cmd command) ([]byte, error) {
+func (a *Application) applyCommand(applyCtx context.Context, index uint64, cmd command, class commandClassification) ([]byte, error) {
 	if a.ShardID != "" && storage.ValidateTenantID(cmd.Tenant) == nil && (cmd.Kind == "http" || cmd.Kind == "accept" || cmd.Kind == "task" || cmd.Kind == "restore_part" || cmd.Kind == "capture_backup") {
-		_, err := a.partitionStore().GetGraph(applyCtx, cmd.Tenant)
+		_, err := a.graphDescriptorLocked(applyCtx, cmd.Tenant)
 		if err == nil {
 			return resultJSON(http.StatusConflict, map[string]any{"code": "graph_mode_changed", "error": "tenant uses partitioned graph commands", "retryable": true})
 		}
@@ -597,10 +612,12 @@ func (a *Application) applyCommand(applyCtx context.Context, index uint64, cmd c
 	}
 	switch cmd.Kind {
 	case "graph_fragment_batch":
-		return a.applyFragmentBatch(applyCtx, cmd)
+		return a.applyFragmentBatch(applyCtx, cmd, class.fragmentBatch)
 	case "graph_partition", "graph_conversion_reclaim":
 		var action partition.Action
-		if err := json.Unmarshal(cmd.Body, &action); err != nil {
+		if class.graphAction != nil {
+			action = *class.graphAction
+		} else if err := json.Unmarshal(cmd.Body, &action); err != nil {
 			return nil, err
 		}
 		if a.Catalog || a.ShardID == "" || action.Tenant != cmd.Tenant || (cmd.Kind == "graph_conversion_reclaim") != (action.Operation == "reclaim_conversion") {
@@ -640,10 +657,8 @@ func (a *Application) applyCommand(applyCtx context.Context, index uint64, cmd c
 			if err := a.ensurePending(applyCtx); err != nil {
 				return nil, err
 			}
-			for _, pending := range a.pending {
-				if pending.tenant == cmd.Tenant {
-					return resultJSON(http.StatusConflict, map[string]any{"error": "drain accepted writes before partition initialization"})
-				}
+			if a.pendingByTenant[cmd.Tenant].count > 0 {
+				return resultJSON(http.StatusConflict, map[string]any{"error": "drain accepted writes before partition initialization"})
 			}
 		}
 		if action.Operation == "cancel_conversion" {
@@ -752,7 +767,9 @@ func (a *Application) applyCommand(applyCtx context.Context, index uint64, cmd c
 				BatchID string `json:"batch_id"`
 			} `json:"detail"`
 		}
-		_ = json.Unmarshal(writer.Body.Bytes(), &applicationError)
+		if writer.Code >= 400 && writer.Code < 500 {
+			_ = json.Unmarshal(writer.Body.Bytes(), &applicationError)
+		}
 		transient429 := writer.Code == 429 && applicationError.Code != string(httpapi.ErrorCodeQuotaExceeded)
 		if (writer.Code >= 500 && writer.Code != http.StatusNotImplemented) || writer.Code == 408 || transient429 || writer.Code == 499 {
 			return nil, fmt.Errorf("replicated HTTP application failed with status %d", writer.Code)

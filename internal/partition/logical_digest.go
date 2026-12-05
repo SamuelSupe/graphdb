@@ -116,6 +116,12 @@ func (t Tree) writeLogicalRange(ctx context.Context, reader immutablePageReader,
 	var key logicalDigestKey
 	var file os.FileInfo
 	var err error
+	if t.cache != nil {
+		if cachedPage, ok := t.cache.pages[ref]; ok {
+			page = cachedPage
+			goto havePage
+		}
+	}
 	if reader != nil && ref.Count <= pageEntries && strings.HasPrefix(ref.First, prefix) && strings.HasPrefix(ref.Last, prefix) {
 		key = logicalDigestKey{path: t.pageKey(ref.Hash), root: ref}
 		cached := t.logicalDigests.get(key)
@@ -125,10 +131,14 @@ func (t Tree) writeLogicalRange(ctx context.Context, reader immutablePageReader,
 			return ref.Count, nil
 		}
 		page, _, err = decodeTreePage(ref, data, readErr)
+		if err == nil && len(page.Children) != 0 {
+			t.cache.put(ref, page, len(data))
+		}
 		file = info
 	} else {
 		page, err = t.load(ctx, ref)
 	}
+havePage:
 	if err != nil {
 		return 0, err
 	}

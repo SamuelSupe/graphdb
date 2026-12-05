@@ -36,6 +36,54 @@ func neighborsForBudget(g *graph.Graph, entityID string, request Request, budget
 	return filtered, err
 }
 
+// visitNeighborsForBudget visits neighbors in deterministic order without
+// deep-copying entities/edges on materialized graphs. Callers must copy any
+// entity or edge they retain in emitted results.
+func visitNeighborsForBudget(
+	g *graph.Graph,
+	entityID string,
+	request Request,
+	allowed map[string]struct{},
+	budget *budget,
+	visit func(graph.Neighbor) (bool, error),
+) error {
+	if budget != nil && budget.lookup != nil {
+		neighbors, ok, err := shardNeighbors(g, entityID, request, budget)
+		if err != nil {
+			return err
+		}
+		if ok {
+			for _, neighbor := range neighbors {
+				more, err := visit(neighbor)
+				if err != nil || !more {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	var charge func() error
+	if budget != nil {
+		charge = func() error { return budget.add(1) }
+	}
+	dir := request.Direction
+	impact := request.DirectionStrategy == "impact"
+	if impact {
+		dir = "both"
+	}
+	checkEdges := len(request.EdgeWhere) > 0 || request.EdgeWhereExpr != nil
+	checkPred := budget != nil && budget.entityPredicate != nil
+	return g.VisitFilteredNeighborsBorrowed(entityID, dir, allowed, request.Path.NodeKinds, impact, charge, func(entity graph.Entity, edge graph.Edge, direction string) (bool, error) {
+		if checkEdges && !requestEdgeMatches(request, edge) {
+			return true, nil
+		}
+		if checkPred && !budget.allowsEntity(entity) {
+			return true, nil
+		}
+		return visit(graph.Neighbor{Entity: entity, Edge: edge, Direction: direction})
+	})
+}
+
 func shardNeighbors(g *graph.Graph, entityID string, request Request, budget *budget) ([]graph.Neighbor, bool, error) {
 	if budget == nil || budget.lookup == nil {
 		return nil, false, nil

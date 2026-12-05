@@ -15,7 +15,10 @@ import (
 )
 
 func (s *Server) enterWrite(w http.ResponseWriter, r *http.Request, tenantID string) (func(), bool) {
-	enterCtx, enterSpan := startAPIPhase(r.Context(), "enter_write", attribute.String("graphdb.tenant", tenantID))
+	enterCtx, enterSpan := startAPIPhase(r.Context(), "enter_write")
+	if enterSpan != nil {
+		enterSpan.SetAttributes(attribute.String("graphdb.tenant", tenantID))
+	}
 	r = r.WithContext(enterCtx)
 	var enterErr error
 	defer func() { endHTTPSpan(enterSpan, enterErr) }()
@@ -25,13 +28,16 @@ func (s *Server) enterWrite(w http.ResponseWriter, r *http.Request, tenantID str
 		enterErr = err
 		return nil, false
 	}
-	tracer := otel.Tracer("graphdb/http")
-	prefix := apiTracePrefix(r.Context(), "graphdb.commit")
-
-	checkCtx, checkSpan := tracer.Start(r.Context(), prefix+".check_backpressure", trace.WithAttributes(
-		attribute.String("graphdb.tenant", tenantID),
-		attribute.Int64("graphdb.write_admission.wait_ms", waited.Milliseconds()),
-	))
+	checkCtx := r.Context()
+	var checkSpan trace.Span
+	if isAPITracing(checkCtx) {
+		tracer := otel.Tracer("graphdb/http")
+		prefix := apiTracePrefix(checkCtx, "graphdb.commit")
+		checkCtx, checkSpan = tracer.Start(checkCtx, prefix+".check_backpressure", trace.WithAttributes(
+			attribute.String("graphdb.tenant", tenantID),
+			attribute.Int64("graphdb.write_admission.wait_ms", waited.Milliseconds()),
+		))
+	}
 	if err := s.Store.CheckWriteBackpressure(checkCtx, tenantID); err != nil {
 		enterErr = err
 		endHTTPSpan(checkSpan, err)
@@ -39,7 +45,7 @@ func (s *Server) enterWrite(w http.ResponseWriter, r *http.Request, tenantID str
 		if s.writeBackpressureIfNeeded(w, tenantID, err) {
 			return nil, false
 		}
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeStorageError(w, err)
 		return nil, false
 	}
 	endHTTPSpan(checkSpan, nil)
@@ -52,13 +58,21 @@ func (s *Server) acquireWriteSlot(w http.ResponseWriter, r *http.Request, tenant
 	if s.WriteAdmission == nil {
 		return func() {}, 0, nil
 	}
-	tracer := otel.Tracer("graphdb/http")
-	prefix := apiTracePrefix(r.Context(), "graphdb.commit")
-	acquireCtx, acquireSpan := tracer.Start(r.Context(), prefix+".write_admission.acquire", trace.WithAttributes(attribute.String("graphdb.tenant", tenantID)))
+	acquireCtx := r.Context()
+	var acquireSpan trace.Span
+	if isAPITracing(acquireCtx) {
+		tracer := otel.Tracer("graphdb/http")
+		prefix := apiTracePrefix(acquireCtx, "graphdb.commit")
+		acquireCtx, acquireSpan = tracer.Start(acquireCtx, prefix+".write_admission.acquire", trace.WithAttributes(attribute.String("graphdb.tenant", tenantID)))
+	}
 	release, waited, err := s.WriteAdmission.Acquire(acquireCtx, tenantID)
-	acquireSpan.SetAttributes(attribute.Int64("graphdb.write_admission.wait_ms", waited.Milliseconds()))
+	if acquireSpan != nil {
+		acquireSpan.SetAttributes(attribute.Int64("graphdb.write_admission.wait_ms", waited.Milliseconds()))
+	}
 	if err != nil {
-		acquireSpan.SetAttributes(attribute.String("graphdb.write_admission.result", "rejected"))
+		if acquireSpan != nil {
+			acquireSpan.SetAttributes(attribute.String("graphdb.write_admission.result", "rejected"))
+		}
 		endHTTPSpan(acquireSpan, err)
 		if r.Context().Err() != nil {
 			s.obs().Metrics.RecordWriteAdmissionQueue(tenantID, "canceled", waited)
@@ -75,16 +89,13 @@ func (s *Server) acquireWriteSlot(w http.ResponseWriter, r *http.Request, tenant
 		})
 		return nil, waited, err
 	}
-	acquireSpan.SetAttributes(attribute.String("graphdb.write_admission.result", "accepted"))
+	if acquireSpan != nil {
+		acquireSpan.SetAttributes(attribute.String("graphdb.write_admission.result", "accepted"))
+	}
 	endHTTPSpan(acquireSpan, nil)
 	s.obs().Metrics.RecordWriteAdmissionQueue(tenantID, "accepted", waited)
 
 	return release, waited, nil
-}
-
-func (s *Server) enterMaintenance(w http.ResponseWriter, tenantID string) (func(), bool) {
-	_, release, ok := s.enterMaintenanceContext(w, context.Background(), tenantID)
-	return release, ok
 }
 
 func (s *Server) enterMaintenanceContext(w http.ResponseWriter, ctx context.Context, tenantID string) (context.Context, func(), bool) {

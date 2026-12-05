@@ -122,8 +122,9 @@ const maxTraverseFrontier = 65536
 type bfsPathNode struct {
 	parent *bfsPathNode
 	entity graph.Entity
-	edge   *graph.Edge
+	edge   graph.Edge
 	depth  int
+	copied bool
 }
 
 func (n *bfsPathNode) contains(id string) bool {
@@ -142,9 +143,16 @@ func (n *bfsPathNode) toPath() graph.Path {
 		edges = make([]graph.Edge, n.depth)
 	}
 	for cur := n; cur != nil; cur = cur.parent {
+		if !cur.copied {
+			cur.entity = graph.CopyEntity(cur.entity)
+			if cur.depth > 0 {
+				cur.edge = graph.CopyEdge(cur.edge)
+			}
+			cur.copied = true
+		}
 		entities[cur.depth] = cur.entity
-		if cur.edge != nil {
-			edges[cur.depth-1] = *cur.edge
+		if cur.depth > 0 {
+			edges[cur.depth-1] = cur.edge
 		}
 	}
 	return graph.Path{Entities: entities, Edges: edges}
@@ -190,7 +198,7 @@ func visitPaths(
 	if len(request.Path.NodeKinds) > 0 && !pathAllowsKind(start.Kind, request.Path) {
 		return 0, nil
 	}
-	queue := []*bfsPathNode{{entity: start, depth: 0}}
+	queue := []*bfsPathNode{{entity: start, depth: 0, copied: true}}
 	matched := 0
 	depth := normalizedDepth(request.Depth)
 	if len(request.Path.Steps) > 0 {
@@ -199,14 +207,21 @@ func visitPaths(
 		}
 		depth = len(request.Path.Steps)
 	}
+	levelRequests := make([]Request, depth)
+	levelAllowed := make([]map[string]struct{}, depth)
+	for i := 0; i < depth; i++ {
+		levelRequests[i] = requestForPathLevel(request, i)
+		levelAllowed[i] = relationTypeSet(levelRequests[i])
+	}
 	for level := 0; level < depth && len(queue) > 0; level++ {
 		if err := budget.check(); err != nil {
 			return matched, err
 		}
 		next := make([]*bfsPathNode, 0)
 		finalLevel := level+1 == depth
+		levelRequest := levelRequests[level]
+		allowed := levelAllowed[level]
 		for _, current := range queue {
-			levelRequest := requestForPathLevel(request, level)
 			limitReached := false
 			processNeighbor := func(
 				neighbor graph.Neighbor,
@@ -221,27 +236,28 @@ func visitPaths(
 				if !bfsStepMatches(neighbor.Edge, neighbor.Entity, request.Path, level) {
 					return true, nil
 				}
-				edgeCopy := neighbor.Edge
+				depthNext := current.depth + 1
+				endMatches := (len(request.Path.Steps) == 0 || depthNext == len(request.Path.Steps)) &&
+					(request.Path.EndKind == "" || neighbor.Entity.Kind == request.Path.EndKind) &&
+					(len(request.Path.EndWhere) == 0 || entityMatches(&neighbor.Entity, request.Path.EndWhere)) &&
+					entityExprMatches(&neighbor.Entity, request.Path.EndWhereExpr)
+				if finalLevel && !endMatches {
+					return true, nil
+				}
 				node := &bfsPathNode{
 					parent: current,
 					entity: neighbor.Entity,
-					edge:   &edgeCopy,
-					depth:  current.depth + 1,
+					edge:   neighbor.Edge,
+					depth:  depthNext,
 				}
-				if len(request.Path.Steps) == 0 || node.depth == len(request.Path.Steps) {
-					end := node.entity
-					endOK := (request.Path.EndKind == "" || end.Kind == request.Path.EndKind) &&
-						(len(request.Path.EndWhere) == 0 || entityMatches(&end, request.Path.EndWhere)) &&
-						entityExprMatches(&end, request.Path.EndWhereExpr)
-					if endOK {
-						if err := visit(node.toPath()); err != nil {
-							return false, err
-						}
-						matched++
-						if maxResults > 0 && matched >= maxResults {
-							limitReached = true
-							return false, nil
-						}
+				if endMatches {
+					if err := visit(node.toPath()); err != nil {
+						return false, err
+					}
+					matched++
+					if maxResults > 0 && matched >= maxResults {
+						limitReached = true
+						return false, nil
 					}
 				}
 				if finalLevel {
@@ -264,20 +280,10 @@ func visitPaths(
 				return matched, err
 			}
 			if !used {
-				neighbors, err := neighborsForBudget(
-					g, current.entity.ID, levelRequest, budget,
-				)
-				if err != nil {
+				if err := visitNeighborsForBudget(
+					g, current.entity.ID, levelRequest, allowed, budget, processNeighbor,
+				); err != nil {
 					return matched, err
-				}
-				for _, neighbor := range neighbors {
-					keepGoing, err := processNeighbor(neighbor)
-					if err != nil {
-						return matched, err
-					}
-					if !keepGoing {
-						break
-					}
 				}
 			}
 			if limitReached {

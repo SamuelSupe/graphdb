@@ -130,7 +130,7 @@ func (s *ingestWALWriterState) createSegment(startLSN uint64) error {
 	if err := file.Close(); err != nil {
 		return err
 	}
-	if err := syncDirectory(s.wal.config.Dir); err != nil {
+	if err := syncDir(s.wal.config.Dir); err != nil {
 		return fmt.Errorf("sync ingest WAL directory: %w", err)
 	}
 	s.segments = append(s.segments, ingestWALSegment{path: path, startLSN: startLSN})
@@ -280,14 +280,22 @@ func (s *ingestWALWriterState) writeRequests(requests []ingestWALAppendRequest) 
 				allowHeadPrepare = true
 			}
 		case IngestWALFinalized, IngestWALFailed:
-			var marker walPendingStateEnvelope
-			if json.Unmarshal(request.payload, &marker) == nil && marker.RecordID != "" {
-				if marker.RecordID == s.headProgressID {
+			var recordID string
+			if len(request.ids) == 1 && request.ids[0] != "" {
+				recordID = request.ids[0]
+			} else {
+				var marker walPendingStateEnvelope
+				if json.Unmarshal(request.payload, &marker) == nil {
+					recordID = marker.RecordID
+				}
+			}
+			if recordID != "" {
+				if recordID == s.headProgressID {
 					s.headProgressID = ""
 				}
 				if len(s.wal.legacyTerminalIDs) > 0 && frameBytes <= ingestTerminalFrameBytes {
-					if _, ok := s.wal.legacyTerminalIDs[marker.RecordID]; ok {
-						retirementID = marker.RecordID
+					if _, ok := s.wal.legacyTerminalIDs[recordID]; ok {
+						retirementID = recordID
 					}
 				}
 			}
@@ -324,8 +332,7 @@ func (s *ingestWALWriterState) writeRequests(requests []ingestWALAppendRequest) 
 		}
 		lsn := s.nextLSN
 		offset := s.segments[s.current].size + int64(buffer.Len())
-		frame := encodeIngestWALFrame(request.kind, lsn, request.payload)
-		_, _ = buffer.Write(frame)
+		appendIngestWALFrame(&buffer, request.kind, lsn, request.payload)
 		if retirementID != "" {
 			delete(s.wal.legacyTerminalIDs, retirementID)
 		}
@@ -422,7 +429,7 @@ func (s *ingestWALWriterState) prune(beforeLSN uint64) error {
 			break
 		}
 	}
-	syncErr := syncDirectory(s.wal.config.Dir)
+	syncErr := syncDir(s.wal.config.Dir)
 	s.observeState(0)
 	if removed > 0 && s.wal.config.Logger != nil {
 		s.wal.config.Logger.Info("ingest_wal_segments_pruned", map[string]any{

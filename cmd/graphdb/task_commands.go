@@ -98,15 +98,16 @@ func startAndWaitTask(
 	return waitForTask(ctx, store, task)
 }
 
-func waitForTask(
+func waitForTerminalTask[T any](
 	ctx context.Context,
-	store *storage.TenantStore,
-	task storage.Task,
-) (storage.Task, error) {
+	task T,
+	statusOf func(T) string,
+	poll func(context.Context) (T, error),
+) (T, error) {
 	ticker := time.NewTicker(cliTaskPollInterval)
 	defer ticker.Stop()
 	for {
-		switch task.Status {
+		switch statusOf(task) {
 		case storage.TaskStatusSucceeded,
 			storage.TaskStatusFailed,
 			storage.TaskStatusCanceled:
@@ -114,15 +115,30 @@ func waitForTask(
 		}
 		select {
 		case <-ctx.Done():
-			return storage.Task{}, ctx.Err()
+			var zero T
+			return zero, ctx.Err()
 		case <-ticker.C:
 			var err error
-			task, err = store.GetTask(ctx, task.TenantID, task.ID)
+			task, err = poll(ctx)
 			if err != nil {
-				return storage.Task{}, err
+				var zero T
+				return zero, err
 			}
 		}
 	}
+}
+
+func waitForTask(
+	ctx context.Context,
+	store *storage.TenantStore,
+	task storage.Task,
+) (storage.Task, error) {
+	return waitForTerminalTask(ctx, task,
+		func(t storage.Task) string { return t.Status },
+		func(ctx context.Context) (storage.Task, error) {
+			return store.GetTask(ctx, task.TenantID, task.ID)
+		},
+	)
 }
 
 func printFinishedTask(task storage.Task) error {

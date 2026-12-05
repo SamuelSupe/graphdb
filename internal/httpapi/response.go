@@ -1,13 +1,14 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
+	"sync"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/query"
 	"github.com/SamuelSupe/graphdb/v2/internal/storage"
@@ -159,15 +160,28 @@ func tenantFromRequest(w http.ResponseWriter, r *http.Request) (string, bool) {
 	return tenantID, true
 }
 
+var jsonResponseBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 1024))
+	},
+}
+
 func writeJSON(w http.ResponseWriter, status int, value any) {
-	data, err := json.Marshal(responseJSONValue(value))
-	if err != nil {
+	buf := jsonResponseBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= 64<<10 {
+			jsonResponseBufPool.Put(buf)
+		}
+	}()
+	if err := json.NewEncoder(buf).Encode(responseJSONValue(value)); err != nil {
+		buf.Reset()
 		status = http.StatusInternalServerError
-		data, _ = json.Marshal(buildErrorResponse(ErrorCodeInternal, "response encoding failed", false, nil))
+		_ = json.NewEncoder(buf).Encode(buildErrorResponse(ErrorCodeInternal, "response encoding failed", false, nil))
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_, _ = w.Write(append(data, '\n'))
+	_, _ = w.Write(buf.Bytes())
 }
 
 func writeError(w http.ResponseWriter, status int, message string) {
@@ -181,19 +195,11 @@ func writeErrorErr(w http.ResponseWriter, status int, err error) {
 }
 
 func writeStorageError(w http.ResponseWriter, err error) {
-	writeStorageErrorDefault(w, http.StatusInternalServerError, err)
-}
-
-func writeStorageErrorDefault(w http.ResponseWriter, defaultStatus int, err error) {
 	var pressure *storage.BackpressureError
 	if errors.As(err, &pressure) && pressure.RetryAfter > 0 {
-		seconds := int((pressure.RetryAfter + time.Second - 1) / time.Second)
-		if seconds < 1 {
-			seconds = 1
-		}
-		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		w.Header().Set("Retry-After", strconv.FormatInt(retryAfterSeconds(pressure.RetryAfter), 10))
 	}
-	response := errorResponseFor(defaultStatus, err, "", nil)
+	response := errorResponseFor(http.StatusInternalServerError, err, "", nil)
 	if response.Code == ErrorCodeInternal {
 		response = buildErrorResponse(ErrorCodeInternal, "internal storage error", false, nil)
 	}
@@ -201,9 +207,8 @@ func writeStorageErrorDefault(w http.ResponseWriter, defaultStatus int, err erro
 }
 
 type errorCodeContract struct {
-	Status             int
-	Retryable          bool
-	BackpressureHeader bool
+	Status    int
+	Retryable bool
 }
 
 // errorCodeContracts is the single authoritative HTTP status and retryability
@@ -219,15 +224,15 @@ var errorCodeContracts = map[ErrorCode]errorCodeContract{
 	ErrorCodeNotFound:                {Status: http.StatusNotFound, Retryable: false},
 	ErrorCodeMethodNotAllowed:        {Status: http.StatusMethodNotAllowed, Retryable: false},
 	ErrorCodeRequestTooLarge:         {Status: http.StatusRequestEntityTooLarge, Retryable: false},
-	ErrorCodeTooManyRequests:         {Status: http.StatusTooManyRequests, Retryable: true, BackpressureHeader: true},
+	ErrorCodeTooManyRequests:         {Status: http.StatusTooManyRequests, Retryable: true},
 	ErrorCodeInternal:                {Status: http.StatusInternalServerError, Retryable: false},
 	ErrorCodeInvalidJSON:             {Status: http.StatusBadRequest, Retryable: false},
 	ErrorCodeInvalidQuery:            {Status: http.StatusBadRequest, Retryable: false},
-	ErrorCodeQueryLimitExceeded:      {Status: http.StatusTooManyRequests, Retryable: true, BackpressureHeader: true},
+	ErrorCodeQueryLimitExceeded:      {Status: http.StatusTooManyRequests, Retryable: true},
 	ErrorCodeMutationBudget:          {Status: http.StatusUnprocessableEntity, Retryable: false},
 	ErrorCodeIndexStale:              {Status: http.StatusBadRequest, Retryable: false},
 	ErrorCodeReaderNotFresh:          {Status: http.StatusServiceUnavailable, Retryable: true},
-	ErrorCodeQuotaExceeded:           {Status: http.StatusTooManyRequests, Retryable: false, BackpressureHeader: true},
+	ErrorCodeQuotaExceeded:           {Status: http.StatusTooManyRequests, Retryable: false},
 	ErrorCodeLeaseHeld:               {Status: http.StatusConflict, Retryable: true},
 	ErrorCodeManifestCASConflict:     {Status: http.StatusConflict, Retryable: true},
 	ErrorCodeObjectWriteConflict:     {Status: http.StatusConflict, Retryable: true},
@@ -242,16 +247,16 @@ var errorCodeContracts = map[ErrorCode]errorCodeContract{
 	ErrorCodeIdempotencyInProgress:   {Status: http.StatusConflict, Retryable: true},
 	ErrorCodeWriteConflict:           {Status: http.StatusConflict, Retryable: true},
 	ErrorCodeCoordinatorUnavailable:  {Status: http.StatusServiceUnavailable, Retryable: true},
-	ErrorCodeCommitTailTooLong:       {Status: http.StatusTooManyRequests, Retryable: true, BackpressureHeader: true},
-	ErrorCodeIndexRebuildRunning:     {Status: http.StatusTooManyRequests, Retryable: true, BackpressureHeader: true},
-	ErrorCodeMaintenanceTaskRunning:  {Status: http.StatusTooManyRequests, Retryable: true, BackpressureHeader: true},
-	ErrorCodeWriteAdmissionTimeout:   {Status: http.StatusTooManyRequests, Retryable: true, BackpressureHeader: true},
-	ErrorCodeWriteBackpressure:       {Status: http.StatusTooManyRequests, Retryable: true, BackpressureHeader: true},
+	ErrorCodeCommitTailTooLong:       {Status: http.StatusTooManyRequests, Retryable: true},
+	ErrorCodeIndexRebuildRunning:     {Status: http.StatusTooManyRequests, Retryable: true},
+	ErrorCodeMaintenanceTaskRunning:  {Status: http.StatusTooManyRequests, Retryable: true},
+	ErrorCodeWriteAdmissionTimeout:   {Status: http.StatusTooManyRequests, Retryable: true},
+	ErrorCodeWriteBackpressure:       {Status: http.StatusTooManyRequests, Retryable: true},
 	ErrorCodeRequestTimeout:          {Status: http.StatusGatewayTimeout, Retryable: true},
 	ErrorCodeRaftUnavailable:         {Status: http.StatusServiceUnavailable, Retryable: true},
 	ErrorCodeWriteOutcomeUnknown:     {Status: http.StatusServiceUnavailable, Retryable: false},
 	ErrorCodeTenantGenerationChanged: {Status: http.StatusConflict, Retryable: false},
-	ErrorCodeIngestQueueFull:         {Status: http.StatusServiceUnavailable, Retryable: true, BackpressureHeader: true},
+	ErrorCodeIngestQueueFull:         {Status: http.StatusServiceUnavailable, Retryable: true},
 	ErrorCodeRequestCanceled:         {Status: 499, Retryable: false},
 }
 

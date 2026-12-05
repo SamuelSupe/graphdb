@@ -71,13 +71,6 @@ func selectedDirectionalCount(
 	if !plannerStatsHaveRelations(stats, required) {
 		return 0, false, false
 	}
-	count, matched, usedGlobal := estimateDirectionalFanout(stats, shardID, required)
-	if !matched && shardID != "" {
-		for _, stat := range stats {
-			if _, ok := required[stat.RelationType]; ok && stat.Shard == "" {
-				return 0, false, false
-			}
-		}
-	}
+	count, _, usedGlobal := estimateDirectionalFanout(stats, shardID, required)
 	return count, true, usedGlobal
 }

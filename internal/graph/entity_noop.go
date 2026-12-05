@@ -37,6 +37,7 @@ func (g *Graph) PreviewStorageEntityNoop(commit Commit) (ApplyReport, bool, erro
 		return ApplyReport{}, false, err
 	}
 	fieldSpecsByKind := make(map[string]map[string]FieldSpec)
+	enc := newLogicalJSONEncoder()
 	report := ApplyReport{}
 	affected := newUniqueStringCollector(&report.AffectedEntityIDs)
 	for _, entity := range commit.Mutations.UpsertEntities {
@@ -45,6 +46,7 @@ func (g *Graph) PreviewStorageEntityNoop(commit Commit) (ApplyReport, bool, erro
 			fieldSpecsByKind,
 			commit.Version,
 			now,
+			false,
 		)
 		if err != nil {
 			return ApplyReport{}, false, err
@@ -62,22 +64,19 @@ func (g *Graph) PreviewStorageEntityNoop(commit Commit) (ApplyReport, bool, erro
 			return ApplyReport{}, false, err
 		}
 		clearEntityWriteMetadata(&normalized)
-		before, err := contentFingerprintEntry(
-			"entity",
-			prepared.targetID,
-			logicalEntityForHash(prepared.previous),
-		)
+		if !logicalEntitiesPossiblyEqual(prepared.previous, normalized) {
+			return ApplyReport{}, false, nil
+		}
+		beforeData, err := enc.encodeEntity(prepared.previous)
 		if err != nil {
 			return ApplyReport{}, false, err
 		}
-		after, err := contentFingerprintEntry(
-			"entity",
-			prepared.targetID,
-			logicalEntityForHash(normalized),
-		)
+		before := enc.fingerprintBytes("entity", prepared.targetID, beforeData)
+		afterData, err := enc.encodeEntity(normalized)
 		if err != nil {
 			return ApplyReport{}, false, err
 		}
+		after := enc.fingerprintBytes("entity", prepared.targetID, afterData)
 		if before != after {
 			return ApplyReport{}, false, nil
 		}
@@ -94,6 +93,33 @@ func (g *Graph) PreviewStorageEntityNoop(commit Commit) (ApplyReport, bool, erro
 		return ApplyReport{}, false, err
 	}
 	return report, true, nil
+}
+
+func logicalEntitiesPossiblyEqual(left, right Entity) bool {
+	if left.ID != right.ID ||
+		left.Kind != right.Kind ||
+		left.Source != right.Source ||
+		left.ExternalID != right.ExternalID ||
+		left.Confidence != right.Confidence ||
+		left.SourceRank != right.SourceRank ||
+		left.SplitFrom != right.SplitFrom ||
+		len(left.Fields) != len(right.Fields) ||
+		len(left.FieldSources) != len(right.FieldSources) ||
+		len(left.Identity) != len(right.Identity) ||
+		len(left.Sources) != len(right.Sources) ||
+		len(left.MergedFrom) != len(right.MergedFrom) {
+		return false
+	}
+	if (left.ExistenceSource == nil) != (right.ExistenceSource == nil) {
+		return false
+	}
+	if left.ExistenceSource != nil {
+		a, b := *left.ExistenceSource, *right.ExistenceSource
+		if a.Source != b.Source || a.Priority != b.Priority || a.Confidence != b.Confidence {
+			return false
+		}
+	}
+	return true
 }
 
 func onlyEntityUpserts(mutations Mutations) bool {

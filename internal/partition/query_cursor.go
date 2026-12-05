@@ -2,7 +2,6 @@ package partition
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -37,7 +36,7 @@ func ExecutePinnedQueryWithFilter(ctx context.Context, remote Remote, home Group
 		signature = append(signature, '\x00')
 		signature = append(signature, filterTag...)
 	}
-	digest := fmt.Sprintf("%x", sha256.Sum256(signature))
+	digest := sha256Hex(signature)
 	envelope := queryCursor{}
 	var pinned PinnedView
 	var err error
@@ -70,7 +69,10 @@ func ExecutePinnedQueryWithFilter(ctx context.Context, remote Remote, home Group
 			if prefix == "pg2" {
 				action.Purpose = "shared"
 			}
-			err = remote.Action(ctx, home, action, &pinned)
+			var renewed PinnedView
+			if err = remote.Action(ctx, home, action, &renewed); err == nil {
+				pinned = renewed
+			}
 		}
 	}
 	if err != nil {

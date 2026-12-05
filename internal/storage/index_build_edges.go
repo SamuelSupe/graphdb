@@ -8,65 +8,53 @@ import (
 )
 
 func buildEdgeShards(g *graph.Graph, version int64, at ...time.Time) []EdgeShardData {
-	counts := edgeShardCounts(g)
 	now := time.Now().UTC()
 	if len(at) > 0 {
 		now = at[0]
 	}
-	shards := newEdgeShardBuckets(counts, version, now)
+	shards := make(map[string]*EdgeShardData, min(256, max(1, g.Edges.Len())))
 	for _, edge := range g.Edges.All() {
-		appendEdgeShard(shards, edge)
+		appendEdgeShard(shards, edge, edgeShardID(edge.From), version, now, false)
 	}
 	return finishEdgeShards(shards)
 }
 
 func buildEdgeShardsFromEdges(edges []graph.Edge, version int64, at ...time.Time) []EdgeShardData {
-	counts := make(map[string]int, len(edges))
-	for _, edge := range edges {
-		counts[edge.Type+"\x00"+edgeShardID(edge.From)]++
-	}
 	now := time.Now().UTC()
 	if len(at) > 0 {
 		now = at[0]
 	}
-	shards := newEdgeShardBuckets(counts, version, now)
+	shards := make(map[string]*EdgeShardData, min(256, max(1, len(edges))))
 	for _, edge := range edges {
-		appendEdgeShard(shards, edge)
+		appendEdgeShard(shards, edge, edgeShardID(edge.From), version, now, false)
 	}
 	return finishEdgeShards(shards)
 }
 
-func newEdgeShardBuckets(counts map[string]int, version int64, now time.Time) map[string]EdgeShardData {
-	shards := make(map[string]EdgeShardData, len(counts))
-	for key, count := range counts {
-		relationType, shardID := splitShard(key)
-		shards[key] = EdgeShardData{
-			LayoutVersion: CurrentObjectLayoutVersion,
-			RelationType:  relationType,
-			Shard:         shardID,
-			Edges:         make([]graph.Edge, 0, count),
-			Version:       version,
-			UpdatedAt:     now,
-			hashCanonical: true,
-		}
-	}
-	return shards
-}
-
-func appendEdgeShard(shards map[string]EdgeShardData, edge graph.Edge) {
-	shardID := edgeShardID(edge.From)
+func appendEdgeShard(shards map[string]*EdgeShardData, edge graph.Edge, shardID string, version int64, now time.Time, reverse bool) {
 	key := edge.Type + "\x00" + shardID
 	shard := shards[key]
+	if shard == nil {
+		shard = &EdgeShardData{
+			LayoutVersion: CurrentObjectLayoutVersion,
+			RelationType:  edge.Type,
+			Shard:         shardID,
+			Version:       version,
+			UpdatedAt:     now,
+			reverse:       reverse,
+			hashCanonical: true,
+		}
+		shards[key] = shard
+	}
 	shard.Edges = append(shard.Edges, edge)
 	shard.hashCanonical = shard.hashCanonical && graphEdgeHashCanonical(edge)
-	shards[key] = shard
 }
 
-func finishEdgeShards(shards map[string]EdgeShardData) []EdgeShardData {
+func finishEdgeShards(shards map[string]*EdgeShardData) []EdgeShardData {
 	items := make([]EdgeShardData, 0, len(shards))
 	for _, shard := range shards {
 		sort.Slice(shard.Edges, func(i, j int) bool { return shard.Edges[i].ID < shard.Edges[j].ID })
-		items = append(items, shard)
+		items = append(items, *shard)
 	}
 	return items
 }
@@ -142,14 +130,6 @@ func mergeEdgeShardPack(group edgeShardDataPackGroup) EdgeShardData {
 	}
 	sort.Slice(merged.Edges, func(i, j int) bool { return merged.Edges[i].ID < merged.Edges[j].ID })
 	return merged
-}
-
-func edgeShardCounts(g *graph.Graph) map[string]int {
-	shards := map[string]int{}
-	for _, edge := range g.Edges.All() {
-		shards[edge.Type+"\x00"+edgeShardID(edge.From)]++
-	}
-	return shards
 }
 
 func edgeShardID(from string) string {

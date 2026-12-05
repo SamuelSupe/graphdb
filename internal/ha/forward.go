@@ -74,7 +74,7 @@ func (c *Cluster) forward(w http.ResponseWriter, r *http.Request, body []byte, p
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
 			if mutation {
-				err = fmt.Errorf("%w: %v", replication.ErrOutcomeUnknown, err)
+				err = fmt.Errorf("%w: %w", replication.ErrOutcomeUnknown, err)
 			}
 			c.writeError(w, err)
 		},

@@ -154,6 +154,11 @@ func (a *Application) compactOrdinaryIngest(ctx context.Context, cmd command) ([
 	if a.Catalog || a.ShardID != "" || !validOrdinaryReceiptKeys(a.ingestPrefix(), "", cmd.IDs) {
 		return resultJSON(http.StatusBadRequest, map[string]any{"error": "invalid ordinary receipt cleanup batch"})
 	}
+	if len(cmd.IDs) > 1 && a.Files != nil {
+		if err := a.Files.JournalReplicatedObjects(ctx, cmd.IDs); err != nil {
+			return nil, err
+		}
+	}
 	count := 0
 	for _, key := range cmd.IDs {
 		record, size, current, err := a.readOrdinaryReceipt(ctx, key)
@@ -179,7 +184,14 @@ func (a *Application) reclaimOrdinaryIngest(ctx context.Context, cmd command) ([
 	if a.Catalog || !validOrdinaryReceiptKeys(a.ingestPrefix(), a.managedReceiptPrefix(), cmd.IDs) {
 		return resultJSON(http.StatusBadRequest, map[string]any{"error": "invalid obsolete receipt cleanup batch"})
 	}
-	count := 0
+	type reclaimTarget struct {
+		key       string
+		canonical string
+		alias     string
+		accepted  bool
+	}
+	targets := make([]reclaimTarget, 0, len(cmd.IDs))
+	journalKeys := make([]string, 0, len(cmd.IDs)*2)
 	for _, key := range cmd.IDs {
 		record, _, current, err := a.readOrdinaryReceipt(ctx, key)
 		if err != nil {
@@ -196,7 +208,31 @@ func (a *Application) reclaimOrdinaryIngest(ctx context.Context, cmd command) ([
 			continue
 		}
 		canonical := a.ingestKey(record.Tenant, record.Request.Source, record.Request.CollectorID, record.Request.BatchID, record.Generation)
-		if record.State == "accepted" && a.pending == nil {
+		var alias string
+		if record.ReceiptRetention > 0 {
+			alias, err = a.receiptAliasKey(ctx, record, canonical)
+			if err != nil {
+				return nil, err
+			}
+		}
+		journalKeys = append(journalKeys, key)
+		if alias != "" {
+			journalKeys = append(journalKeys, alias)
+		}
+		targets = append(targets, reclaimTarget{
+			key:       key,
+			canonical: canonical,
+			alias:     alias,
+			accepted:  record.State == "accepted",
+		})
+	}
+	if len(journalKeys) > 1 && a.Files != nil {
+		if err := a.Files.JournalReplicatedObjects(ctx, journalKeys); err != nil {
+			return nil, err
+		}
+	}
+	for _, target := range targets {
+		if target.accepted && a.pending == nil {
 			checkpoint, err := a.Files.ReplicationCheckpoint()
 			if err != nil {
 				return nil, err
@@ -207,23 +243,16 @@ func (a *Application) reclaimOrdinaryIngest(ctx context.Context, cmd command) ([
 				}
 			}
 		}
-		if err := a.Store.Objects.Delete(ctx, key); err != nil {
+		if err := a.Store.Objects.Delete(ctx, target.key); err != nil {
 			return nil, err
 		}
-		a.untrackTenantReceipt(key)
-		if record.ReceiptRetention > 0 {
-			alias, err := a.receiptAliasKey(ctx, record, canonical)
-			if err != nil {
+		a.untrackTenantReceipt(target.key)
+		if target.alias != "" {
+			if err := a.Store.Objects.Delete(ctx, target.alias); err != nil {
 				return nil, err
 			}
-			if alias != "" {
-				if err := a.Store.Objects.Delete(ctx, alias); err != nil {
-					return nil, err
-				}
-			}
 		}
-		a.updatePendingAcceptance(canonical, false, pendingAcceptance{})
-		count++
+		a.updatePendingAcceptance(target.canonical, false, pendingAcceptance{})
 	}
-	return resultJSON(http.StatusOK, map[string]any{"reclaimed": count})
+	return resultJSON(http.StatusOK, map[string]any{"reclaimed": len(targets)})
 }

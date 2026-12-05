@@ -16,6 +16,9 @@ func (g *Graph) applySourceStale(request SourceStaleRequest, version int64, now 
 	if request.Action == "" {
 		request.Action = "mark_stale"
 	}
+	if request.Action != "mark_stale" && request.Action != "delete" {
+		return ApplyReport{}, fmt.Errorf("unsupported source stale action %q", request.Action)
+	}
 	observed := observedExternalIDSet(request.ObservedExternalIDs)
 	report := ApplyReport{}
 	affected := newUniqueStringCollector(&report.AffectedEntityIDs)
@@ -39,9 +42,9 @@ func (g *Graph) applySourceStale(request SourceStaleRequest, version int64, now 
 		if !entitySourceMissing(current, request.Source, observed) {
 			continue
 		}
-		entity := copyEntity(current)
 		switch request.Action {
 		case "mark_stale":
+			entity := copyEntity(current)
 			tracker.touchEntity(entityID)
 			markEntitySourceStale(&entity, request.Source, version, now)
 			entity.Version = version
@@ -49,13 +52,21 @@ func (g *Graph) applySourceStale(request SourceStaleRequest, version int64, now 
 			g.Entities.Set(entityID, entity)
 			affected.add(entityID)
 		case "delete":
-			backfillFieldSources(&entity)
-			existingOwner := *entity.ExistenceSource
+			var existingOwner FieldSource
+			if current.ExistenceSource != nil {
+				existingOwner = *current.ExistenceSource
+			} else {
+				existingOwner = ownerFromEntity(current, current.Version, current.UpdatedAt)
+			}
 			incomingOwner := sourceForStaleDelete(request, version, now)
 			if sourceCanDeleteEntity(existingOwner, incomingOwner) {
-				tracker.touchEntityWithEdges(entityID)
-				affectedEdges.add(g.incidentEdgeIDs(entityID)...)
-				g.deleteEntityForce(entityID)
+				incident := g.incidentEdgeIDs(entityID)
+				tracker.touchEntity(entityID)
+				for _, edgeID := range incident {
+					tracker.touchEdge(edgeID)
+				}
+				affectedEdges.add(incident...)
+				g.deleteEntityForceWithEdges(entityID, incident)
 				affected.add(entityID)
 				continue
 			}

@@ -111,6 +111,11 @@ func ValidateIdentifier(id string) error {
 	return nil
 }
 
+func validPeerOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	return err == nil && u.Scheme == "http" && u.Host != "" && u.User == nil && u.RawQuery == "" && u.Fragment == "" && (u.Path == "" || u.Path == "/")
+}
+
 func (s Shard) Validate() error {
 	if err := ValidateIdentifier(s.ID); err != nil {
 		return err
@@ -123,8 +128,7 @@ func (s Shard) Validate() error {
 	}
 	seen := make(map[string]bool)
 	for id, origin := range s.Peers {
-		u, err := url.Parse(origin)
-		if id == 0 || err != nil || u.Scheme != "http" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		if id == 0 || !validPeerOrigin(origin) {
 			return fmt.Errorf("shard peer must be a private HTTP origin")
 		}
 		canonical := strings.TrimRight(origin, "/")

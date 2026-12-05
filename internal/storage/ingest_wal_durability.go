@@ -129,7 +129,7 @@ func (s *ingestWALWriterState) initializeDurableTail() error {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		return syncDirectory(s.wal.config.Dir)
+		return syncDir(s.wal.config.Dir)
 	}
 	segment := s.segments[s.current]
 	if segment.size > 0 {
@@ -152,7 +152,7 @@ func cleanupIngestWALTemps(dir string) error {
 	}
 	changed := false
 	for _, entry := range entries {
-		if entry.Type().IsRegular() && (strings.HasPrefix(entry.Name(), ".tmp-.durable-") || strings.HasPrefix(entry.Name(), ".tmp-.checkpoint-")) {
+		if entry.Type().IsRegular() && (strings.HasPrefix(entry.Name(), ".tmp-") || strings.HasPrefix(entry.Name(), ".tmp-.durable-") || strings.HasPrefix(entry.Name(), ".tmp-.checkpoint-")) {
 			if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
 				return err
 			}
