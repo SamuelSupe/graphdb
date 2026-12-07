@@ -9,9 +9,9 @@ import (
 	"strconv"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/partition"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/replication"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/sharding"
+	"github.com/SamuelSupe/graphdb/v2/internal/partition"
+	"github.com/SamuelSupe/graphdb/v2/internal/replication"
+	"github.com/SamuelSupe/graphdb/v2/internal/sharding"
 	"golang.org/x/sync/errgroup"
 )
 

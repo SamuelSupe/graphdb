@@ -4,11 +4,11 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/arrow/scalar"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
 )
 
 const sparseIngestTenantColumn = "ingest_sparse_v1_tenant_id"

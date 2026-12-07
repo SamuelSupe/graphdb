@@ -18,10 +18,10 @@ import (
 	"testing"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/query"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
-	sdk "gitlab.jiagouyun.com/guance/graphdb/sdk/go/graphdb"
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/query"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	sdk "github.com/SamuelSupe/graphdb/v2/sdk/go/graphdb"
 )
 
 func TestEntityHTTPResponsesPreserveJSON(t *testing.T) {

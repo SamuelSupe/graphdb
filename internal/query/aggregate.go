@@ -5,7 +5,7 @@ import (
 	"math"
 	"strconv"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
 
 const maxAggregateBuckets = 10000

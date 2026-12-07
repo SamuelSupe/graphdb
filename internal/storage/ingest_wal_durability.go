@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/wal"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/wal"
 )
 
 const ingestWALDurableFile = wal.DurableFileName

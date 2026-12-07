@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 )
 
 func MarshalCommitItems(ctx context.Context, tenantID string, items []CommitTableItem) ([]byte, error) {

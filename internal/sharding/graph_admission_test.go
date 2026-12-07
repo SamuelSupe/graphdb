@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/partition"
+	"github.com/SamuelSupe/graphdb/v2/internal/partition"
 )
 
 func TestGraphAdmissionQueuesWithinOneHomeGroup(t *testing.T) {

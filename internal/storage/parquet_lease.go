@@ -6,13 +6,13 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/compress"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 )
 
 const writerLeaseCodecParquet = "writer-lease-arrow-parquet-v1"

@@ -7,7 +7,7 @@ import (
 	"math"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/admission"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/admission"
 )
 
 const MaxDurationSeconds = math.MaxInt64 / int64(time.Second)

@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/dirlock"
+	"github.com/SamuelSupe/graphdb/v2/internal/dirlock"
 	bolt "go.etcd.io/bbolt"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"

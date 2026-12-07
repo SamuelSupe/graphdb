@@ -3,7 +3,7 @@ package replication
 import (
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/buildinfo"
+	"github.com/SamuelSupe/graphdb/v2/internal/buildinfo"
 	"go.etcd.io/raft/v3/tracker"
 )
 

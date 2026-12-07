@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/identity"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/identity"
 )
 
 var errMissingGraphManifest = errors.New("manifest missing while graph objects exist; explicit repair is required")

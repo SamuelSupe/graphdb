@@ -9,8 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 )
 
 func TestDataMoveThawRejectsStaleSequenceAndReclaimsDeltaTree(t *testing.T) {

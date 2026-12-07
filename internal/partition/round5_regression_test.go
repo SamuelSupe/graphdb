@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/query"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+	"github.com/SamuelSupe/graphdb/v2/internal/query"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 )
 
 func TestRound5DataMoveRetireAdvancesOlderRetiredEpoch(t *testing.T) {

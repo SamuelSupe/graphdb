@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
 
 type gcIndexScanObservingStore struct {
@@ -359,12 +359,25 @@ func TestGCIndexListingDoesNotPruneFilteredOrExternalFiles(t *testing.T) {
 	if err := os.Symlink(outside, link); err != nil {
 		t.Fatal(err)
 	}
-	listing := &gcIndexListing{prefix: prefix, scope: "test/tenants", beforeVersion: 2}
 	ctx := context.WithValue(context.Background(), fileListBeforeKey{}, before)
-	ctx = context.WithValue(ctx, gcIndexListingKey{}, listing)
-	items, next, err := files.ListPage(ctx, prefix, "", 64)
-	if err != nil || len(items) != 0 || next != "" {
-		t.Fatalf("filtered enumeration: %+v %q %v", items, next, err)
+	cursor := ""
+	for turns := 0; ; turns++ {
+		if turns >= 32 {
+			t.Fatal("filtered enumeration did not finish")
+		}
+		listing := &gcIndexListing{prefix: prefix, scope: "test/tenants", beforeVersion: 2, maxSteps: 2}
+		pageCtx := context.WithValue(ctx, gcIndexListingKey{}, listing)
+		items, next, err := files.ListPage(pageCtx, prefix, cursor, 64)
+		if err != nil || len(items) != 0 {
+			t.Fatalf("filtered enumeration: %+v %q %v", items, next, err)
+		}
+		if next == "" {
+			break
+		}
+		if compareGCIndexPositions(cursor, next) >= 0 {
+			t.Fatalf("filtered enumeration did not advance: %q -> %q", cursor, next)
+		}
+		cursor = next
 	}
 	for _, filename := range []string{filepath.Join(files.root, filepath.FromSlash(key)), filepath.Join(outside, "secret")} {
 		if _, err := os.Stat(filename); err != nil {
@@ -373,9 +386,6 @@ func TestGCIndexListingDoesNotPruneFilteredOrExternalFiles(t *testing.T) {
 	}
 	if _, err := os.Lstat(link); err != nil {
 		t.Fatal("GC removed external symlink", err)
-	}
-	if strings.Contains(fmt.Sprint(items), "secret") {
-		t.Fatal("GC followed symlink outside its data root")
 	}
 }
 

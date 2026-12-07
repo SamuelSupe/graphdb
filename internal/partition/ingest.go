@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/ingest"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/ingest"
 )
 
 const IngestProtocol = 6

@@ -54,7 +54,7 @@ Search matches IDs, not names; legacy discovery is opt-in and scans objects.
 Package:
 
 ```go
-import graphdb "gitlab.jiagouyun.com/guance/graphdb/sdk/go/graphdb"
+import graphdb "github.com/SamuelSupe/graphdb/v2/sdk/go/graphdb"
 ```
 
 Create a client:

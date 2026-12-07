@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/identity"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/identity"
 )
 
 const (

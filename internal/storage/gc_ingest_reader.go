@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
 	pqfile "github.com/apache/arrow-go/v18/parquet/file"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 )
 
 // Metadata parsing errors are conservative retention, but underlying disk IO

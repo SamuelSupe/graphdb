@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
 	pqfile "github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 )
 
 var parquetEntityCandidateColumns = []int{

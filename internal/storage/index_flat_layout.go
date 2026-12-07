@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/identity"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/identity"
 )
 
 // IndexWriteLayout is part of a replicated command. A false setting is

@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/ingest"
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/ingest"
 )
 
 type CommitRequest struct {

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/replication"
+	"github.com/SamuelSupe/graphdb/v2/internal/replication"
 )
 
 type RaftConfig struct {

@@ -4,8 +4,8 @@ import (
 	"context"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/partition"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/sharding"
+	"github.com/SamuelSupe/graphdb/v2/internal/partition"
+	"github.com/SamuelSupe/graphdb/v2/internal/sharding"
 )
 
 // The WAL driver runs on the home leader after a read barrier. Its local

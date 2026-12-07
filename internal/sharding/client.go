@@ -18,7 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/observability"
+	"github.com/SamuelSupe/graphdb/v2/internal/observability"
 	"golang.org/x/sync/singleflight"
 )
 

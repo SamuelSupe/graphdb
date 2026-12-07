@@ -15,7 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/observability"
+	"github.com/SamuelSupe/graphdb/v2/internal/observability"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 )

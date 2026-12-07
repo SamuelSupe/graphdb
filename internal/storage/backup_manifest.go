@@ -8,8 +8,8 @@ import (
 	"path"
 	"strings"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/backup"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/backup"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
 )
 
 const backupManifestFormat = backup.ManifestFormat

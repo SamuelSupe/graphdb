@@ -5,7 +5,7 @@ import (
 	"strings"
 	"sync"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
 )
 
 type tenantMigrationObjectWriter func(context.Context, string, []byte) error

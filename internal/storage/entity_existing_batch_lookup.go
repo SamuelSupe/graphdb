@@ -4,7 +4,7 @@ import (
 	"context"
 	"sync"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
 
 // GetExistingEntities proves absence against the selected version's complete

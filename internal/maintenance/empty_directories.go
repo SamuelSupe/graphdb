@@ -5,7 +5,7 @@ import (
 	"errors"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 )
 
 // Each worker owns disjoint tenants, independent of slow object listing and the GC task pool.

@@ -7,7 +7,7 @@ import (
 	"runtime/metrics"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/buildinfo"
+	"github.com/SamuelSupe/graphdb/v2/internal/buildinfo"
 )
 
 var processStarted = time.Now()

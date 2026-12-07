@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"strings"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/identity"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/identity"
 )
 
 func PrepareIngestRequest(tenantID string, request IngestRequest) (IngestRequest, error) {

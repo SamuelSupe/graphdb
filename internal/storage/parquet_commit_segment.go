@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
 )
 
 func marshalParquetCommitSegment(ctx context.Context, tenantID string, items []commitSegmentItem) ([]byte, error) {

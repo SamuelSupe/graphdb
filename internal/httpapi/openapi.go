@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/docs"
+	"github.com/SamuelSupe/graphdb/v2/docs"
 )
 
 var openAPICache struct {

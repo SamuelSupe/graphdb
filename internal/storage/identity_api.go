@@ -1,5 +1,5 @@
 package storage
 
-import "gitlab.jiagouyun.com/guance/graphdb/internal/storage/identity"
+import "github.com/SamuelSupe/graphdb/v2/internal/storage/identity"
 
 func ValidateTenantID(tenantID string) error { return identity.ValidateTenantID(tenantID) }

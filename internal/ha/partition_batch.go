@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"net/http"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/partition"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+	"github.com/SamuelSupe/graphdb/v2/internal/partition"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 	"golang.org/x/sync/errgroup"
 )
 

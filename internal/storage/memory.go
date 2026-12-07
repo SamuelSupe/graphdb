@@ -1,6 +1,6 @@
 package storage
 
-import "gitlab.jiagouyun.com/guance/graphdb/internal/storage/backend"
+import "github.com/SamuelSupe/graphdb/v2/internal/storage/backend"
 
 type MemoryStore = backend.MemoryStore
 

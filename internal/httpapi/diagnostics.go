@@ -7,9 +7,9 @@ import (
 	"net/http"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/buildinfo"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/observability"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+	"github.com/SamuelSupe/graphdb/v2/internal/buildinfo"
+	"github.com/SamuelSupe/graphdb/v2/internal/observability"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 )
 
 func (s *Server) clusterDiagnosticStatus() map[string]any {

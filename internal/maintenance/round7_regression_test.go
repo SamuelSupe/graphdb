@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 )
 
 func TestRound7MaintenancePrunesLastGCAndStaleReceiptPacks(t *testing.T) {

@@ -20,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/observability"
+	"github.com/SamuelSupe/graphdb/v2/internal/observability"
 	bolt "go.etcd.io/bbolt"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/quorum"

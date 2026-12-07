@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 )
 
 func (a *Application) ordinaryIngestReceipt(ctx context.Context, tenant string, generation int64, source, collector, batch string) (acceptedRequest, error) {

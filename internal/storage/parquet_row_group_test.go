@@ -3,7 +3,7 @@ package storage
 import (
 	"testing"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
 )
 
 func TestParquetMetadataRowGroupRows(t *testing.T) {

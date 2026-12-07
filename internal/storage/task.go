@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/backupstore"
-	storagetask "gitlab.jiagouyun.com/guance/graphdb/internal/storage/task"
+	"github.com/SamuelSupe/graphdb/v2/internal/backupstore"
+	storagetask "github.com/SamuelSupe/graphdb/v2/internal/storage/task"
 )
 
 const (

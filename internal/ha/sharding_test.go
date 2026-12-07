@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/sharding"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/sharding"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 )
 
 func TestHAShardPersistedChunkFailureStopsReplicaUntilReplay(t *testing.T) {

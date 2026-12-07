@@ -1,6 +1,6 @@
 package storage
 
-import "gitlab.jiagouyun.com/guance/graphdb/internal/storage/backup"
+import "github.com/SamuelSupe/graphdb/v2/internal/storage/backup"
 
 type TenantBackupConfig = backup.TenantBackupConfig
 

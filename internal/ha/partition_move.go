@@ -8,8 +8,8 @@ import (
 	"net/http"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/partition"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/sharding"
+	"github.com/SamuelSupe/graphdb/v2/internal/partition"
+	"github.com/SamuelSupe/graphdb/v2/internal/sharding"
 )
 
 func partitionShard(g partition.Group) sharding.Shard {

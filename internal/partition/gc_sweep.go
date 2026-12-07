@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"path"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 )
 
 const gcSweepLimit = 128

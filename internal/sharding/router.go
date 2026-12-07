@@ -17,9 +17,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/adminui"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/observability"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+	"github.com/SamuelSupe/graphdb/v2/internal/adminui"
+	"github.com/SamuelSupe/graphdb/v2/internal/observability"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
 )

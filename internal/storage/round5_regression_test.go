@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/backupstore"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/backupstore"
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
 
 func TestRound5RangeCompactionPreservesSecondaryIndexCatalogKeys(t *testing.T) {

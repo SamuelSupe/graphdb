@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
 )
 
 func (s *TenantStore) loadTaskResultByKey(ctx context.Context, key string) (map[string]any, bool, error) {

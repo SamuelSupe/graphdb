@@ -9,8 +9,8 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/parquet"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 )
 
 type fileReader interface {

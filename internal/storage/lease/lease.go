@@ -5,7 +5,7 @@ package lease
 import (
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/backend"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/backend"
 )
 
 type WriterLease struct {

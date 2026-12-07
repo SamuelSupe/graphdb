@@ -9,7 +9,7 @@ import (
 
 	"go.opentelemetry.io/otel/trace"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/ingest"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/ingest"
 	"go.opentelemetry.io/otel/attribute"
 )
 

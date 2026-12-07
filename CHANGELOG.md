@@ -784,7 +784,7 @@ snapshot backups and on-demand restore. This is a breaking release: use a fresh
   data-before-manifest durability and directory barriers.
 - Reduce restore/backup lock scope; preserve tenant generations, recovery
   journals, accepted WAL semantics and in-flight read protection.
-- Publish the Go module as `gitlab.jiagouyun.com/guance/graphdb`; Go and Python SDKs
+- Publish the Go module as `github.com/SamuelSupe/graphdb/v2`; Go and Python SDKs
   are version 2.0.0. HTTP `/v1` routes remain the current transport API.
 - Align deployment, documentation, website and stable release gates with 2.0.
   Build containers, CI and release binaries with Go 1.26.7, matching local validation.

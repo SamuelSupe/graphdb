@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
 
 func appendRecoveryRecord(t *testing.T, wal *IngestWAL, kind IngestWALRecordType, value any) IngestWALAppendResult {

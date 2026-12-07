@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/lease"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/lease"
 )
 
 type WriterLease = lease.WriterLease

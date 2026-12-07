@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
 
 func TestRunGCCleansOldSnapshotsAndOrphanCommits(t *testing.T) {
@@ -513,6 +513,7 @@ func TestGCMarksRetainedAdjacencyWithBoundedHistoryReads(t *testing.T) {
 	}
 	defer files.Close()
 	store := NewTenantStore(files, "test")
+	defer store.ShutdownTasks(ctx)
 	store.WriteIndexRangePages = true
 	store.WriteIndexAdjacencyPages = true
 	if _, err = store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}, {ID: "host:b", Kind: "host"}}, UpsertEdges: []graph.Edge{{Type: "links", From: "host:a", To: "host:b"}}, UpsertRelationTypes: []graph.RelationType{{Name: "links", FromKind: "host", ToKind: "host", Cardinality: graph.ManyToMany}}}, CommitOptions{}); err != nil {
@@ -531,6 +532,10 @@ func TestGCMarksRetainedAdjacencyWithBoundedHistoryReads(t *testing.T) {
 		}
 	}
 	historyPrefix := store.parquetVersionRootPrefix("tenant-a")
+	// Count only GC reads after the fixture's range compactor has stopped.
+	if err := store.ShutdownTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
 	catalogs, err := files.List(ctx, historyPrefix)
 	if err != nil {
 		t.Fatal(err)

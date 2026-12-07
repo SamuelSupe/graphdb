@@ -6,7 +6,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
 
 // entityPageHashJSONStable recognizes pages whose persisted JSON is unchanged by

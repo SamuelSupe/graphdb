@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 )
 
 // Discovery only reads the tenant registry, manifests and configuration. It must not run

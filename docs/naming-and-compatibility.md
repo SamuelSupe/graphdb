@@ -14,11 +14,11 @@ modes and shared network filesystems are unsupported.
 | --- | --- |
 | Product and release tag | `VERSION` is `2.7.3` and the tag is `v2.7.3` |
 | Go/Python SDKs and OpenAPI document version | `2.7.3` |
-| Go module | `gitlab.jiagouyun.com/guance/graphdb` |
+| Go module | `github.com/SamuelSupe/graphdb/v2` |
 | HTTP route namespace | `/v1/...`; not the product major version |
 | Persisted Parquet/WAL and snapshot format | Parquet/logical snapshots retain2.x;2.4.2 migrates the WAL durable marker to two-slot v2; Raft has separate protocol/directory-role markers |
 
-Import the Go SDK from `gitlab.jiagouyun.com/guance/graphdb/sdk/go/graphdb`.
+Import the Go SDK from `github.com/SamuelSupe/graphdb/v2/sdk/go/graphdb`.
 Security support is described in [SECURITY.md](../SECURITY.md).
 
 ## Installation and upgrades

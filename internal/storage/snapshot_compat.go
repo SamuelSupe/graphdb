@@ -1,8 +1,8 @@
 package storage
 
 import (
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
 )
 
 // legacySnapshotRecord preserves the 1.0 JSON field order and entity wire

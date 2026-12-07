@@ -1,6 +1,6 @@
 package storage
 
-import "gitlab.jiagouyun.com/guance/graphdb/internal/storage/ingest"
+import "github.com/SamuelSupe/graphdb/v2/internal/storage/ingest"
 
 // ErrInvalidArgument distinguishes rejected client input from storage failures.
 var ErrInvalidArgument = ingest.ErrInvalidArgument

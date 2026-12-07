@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/replication"
+	"github.com/SamuelSupe/graphdb/v2/internal/replication"
 )
 
 func TestHAProtocol4ReplicatesTupleIdentityAcrossRestart(t *testing.T) {

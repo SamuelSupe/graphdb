@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/sharding"
+	"github.com/SamuelSupe/graphdb/v2/internal/sharding"
 )
 
 func (c *Cluster) copyTenantMove(ctx context.Context, source, target sharding.Shard, placement sharding.Placement, owner sharding.Ownership) error {

@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/dirlock"
+	"github.com/SamuelSupe/graphdb/v2/internal/dirlock"
 )
 
 func runtimeLockObject(role, relative string) bool { return role != "data" && relative == ".lock" }

@@ -7,10 +7,10 @@ import (
 	"sync"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/backupstore"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/catalog"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/identity"
+	"github.com/SamuelSupe/graphdb/v2/internal/backupstore"
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/catalog"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/identity"
 	"golang.org/x/sync/errgroup"
 )
 

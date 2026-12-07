@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 )
 
 const CursorLifetime = 5 * time.Minute

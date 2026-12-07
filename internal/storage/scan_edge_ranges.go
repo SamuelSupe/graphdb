@@ -7,9 +7,9 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 	"github.com/apache/arrow-go/v18/parquet"
 	pqfile "github.com/apache/arrow-go/v18/parquet/file"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
 
 func edgeRangeMayMatch(source parquet.ReaderAtSeeker, options EdgeScanOptions) (bool, error) {

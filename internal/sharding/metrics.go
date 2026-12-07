@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/buildinfo"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/observability"
+	"github.com/SamuelSupe/graphdb/v2/internal/buildinfo"
+	"github.com/SamuelSupe/graphdb/v2/internal/observability"
 )
 
 func (c *Client) localStatus() map[string]any {

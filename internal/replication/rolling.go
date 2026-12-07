@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/buildinfo"
+	"github.com/SamuelSupe/graphdb/v2/internal/buildinfo"
 )
 
 // ProtocolVersion identifies command semantics and the base wire protocol.

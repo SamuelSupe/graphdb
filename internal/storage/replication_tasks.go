@@ -9,7 +9,7 @@ import (
 	"io"
 	"strings"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/backupstore"
+	"github.com/SamuelSupe/graphdb/v2/internal/backupstore"
 )
 
 type replicatedRestoreKey struct{}

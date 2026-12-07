@@ -6,7 +6,7 @@ import (
 	"os"
 	"strings"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/sharding"
+	"github.com/SamuelSupe/graphdb/v2/internal/sharding"
 )
 
 type RouterConfig struct {

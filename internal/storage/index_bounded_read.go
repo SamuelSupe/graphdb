@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"sort"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/query"
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/query"
 )
 
 func (s *TenantStore) loadEntityRangePage(ctx context.Context, tenantID string, version int64, spec EntityPageSpec) (EntityPageData, bool, error) {

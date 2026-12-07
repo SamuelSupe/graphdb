@@ -156,7 +156,7 @@ jobs:
           commit="${GITHUB_SHA}"
           build_date="$(git show -s --format=%cI "$GITHUB_SHA")"
           root="dist/${tag}"
-          buildinfo_package="gitlab.jiagouyun.com/guance/graphdb/internal/buildinfo"
+          buildinfo_package="github.com/SamuelSupe/graphdb/v2/internal/buildinfo"
           ldflags="-s -w -X ${buildinfo_package}.Version=${tag} -X ${buildinfo_package}.Commit=${commit} -X ${buildinfo_package}.Date=${build_date}"
           mkdir -p "$root/bin" "$root/docs" "$root/examples" "$root/scripts" \
             "$root/deploy/nginx" "$root/deploy/raft" "$root/deploy/sharded" "$root/release/evidence"

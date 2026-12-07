@@ -10,8 +10,8 @@ import (
 	"strings"
 	"syscall"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/config"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+	"github.com/SamuelSupe/graphdb/v2/internal/config"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 )
 
 func runReceiptCheck(cfg config.Config, args []string) error {

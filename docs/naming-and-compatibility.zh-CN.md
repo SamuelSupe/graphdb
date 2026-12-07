@@ -12,11 +12,11 @@
 | --- | --- |
 | 产品与发行标签 | `VERSION` 为 `2.7.3`，标签为 `v2.7.3` |
 | Go/Python SDK 与 OpenAPI 文档版本 | `2.7.3` |
-| Go 模块 | `gitlab.jiagouyun.com/guance/graphdb` |
+| Go 模块 | `github.com/SamuelSupe/graphdb/v2` |
 | HTTP 路由命名空间 | `/v1/...`，不代表产品主版本 |
 | Parquet/WAL 与快照格式 | Parquet/逻辑快照沿用2.x；2.4.2把WAL durable marker迁移为双槽v2；Raft另有协议和目录角色标记 |
 
-Go SDK 导入路径为 `gitlab.jiagouyun.com/guance/graphdb/sdk/go/graphdb`。
+Go SDK 导入路径为 `github.com/SamuelSupe/graphdb/v2/sdk/go/graphdb`。
 安全支持范围见 [SECURITY.md](../SECURITY.md)。
 
 ## 安装与升级

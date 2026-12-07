@@ -10,9 +10,9 @@ import (
 	"net/url"
 	"strconv"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/replication"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/sharding"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+	"github.com/SamuelSupe/graphdb/v2/internal/replication"
+	"github.com/SamuelSupe/graphdb/v2/internal/sharding"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 )
 
 type forwardHopKey struct{}

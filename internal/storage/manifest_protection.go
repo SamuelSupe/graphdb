@@ -1,6 +1,6 @@
 package storage
 
-import "gitlab.jiagouyun.com/guance/graphdb/internal/storage/catalog"
+import "github.com/SamuelSupe/graphdb/v2/internal/storage/catalog"
 
 type (
 	ProtectedSnapshotSelector = catalog.ProtectedSnapshotSelector

@@ -17,8 +17,8 @@ import (
 	"syscall"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/dirlock"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/wal"
+	"github.com/SamuelSupe/graphdb/v2/internal/dirlock"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/wal"
 	"go.opentelemetry.io/otel/attribute"
 )
 

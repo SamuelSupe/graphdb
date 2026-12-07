@@ -5,7 +5,7 @@ Version **2.7.3**, matching the [server release](../../../release/local-disk.md)
 Import path inside this repository:
 
 ```go
-import graphdb "gitlab.jiagouyun.com/guance/graphdb/sdk/go/graphdb"
+import graphdb "github.com/SamuelSupe/graphdb/v2/sdk/go/graphdb"
 ```
 
 Example:

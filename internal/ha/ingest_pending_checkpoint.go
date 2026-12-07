@@ -10,7 +10,7 @@ import (
 	"slices"
 	"strings"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 )
 
 // Small queues fit in the existing checkpoint write. Large queues share at

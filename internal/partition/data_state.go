@@ -8,7 +8,7 @@ import (
 	"maps"
 	"strings"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 )
 
 func (s Store) applyData(ctx context.Context, a Action) (any, error) {

@@ -45,7 +45,7 @@ ID，不匹配名称；历史发现需显式启用，会扫描存储对象。分
 包：
 
 ```go
-import graphdb "gitlab.jiagouyun.com/guance/graphdb/sdk/go/graphdb"
+import graphdb "github.com/SamuelSupe/graphdb/v2/sdk/go/graphdb"
 ```
 
 创建客户端：

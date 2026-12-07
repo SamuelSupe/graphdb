@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
 
 func CommitPayloadHash(commit graph.Commit) (string, error) {

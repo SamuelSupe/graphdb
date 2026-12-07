@@ -5,10 +5,10 @@ import (
 	"context"
 	"time"
 
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/parquet"
 	pqfile "github.com/apache/arrow-go/v18/parquet/file"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 )
 
 // decodeParquetIngestRecordForGC skips full decoding only for retained receipts.

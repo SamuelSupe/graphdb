@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
 
 func persistedIndexObjectKeys(t *testing.T, store *TenantStore, tenant string, catalog IndexCatalog) map[string]struct{} {

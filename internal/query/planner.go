@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
 
 func PlanQuery(g *graph.Graph, request Request) Plan {

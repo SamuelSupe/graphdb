@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
 
 type gcOpaqueIndexStore struct{ ObjectStore }
@@ -75,6 +75,7 @@ func TestGCIndexListingWrapperCompatibility(t *testing.T) {
 
 func TestGCIndexListingEmptyPageDoesNotMarkAdjacencyHistory(t *testing.T) {
 	files, store, _ := gcIndexScanFixture(t, 1)
+	defer store.ShutdownTasks(context.Background())
 	store.WriteIndexRangePages = true
 	store.WriteIndexAdjacencyPages = true
 	ctx := context.Background()
@@ -94,6 +95,10 @@ func TestGCIndexListingEmptyPageDoesNotMarkAdjacencyHistory(t *testing.T) {
 	}
 	prefix := store.parquetVersionRootPrefix("tenant-a")
 	counted := &gcHistoryReadCounter{ObjectStore: files, historyPrefix: prefix}
+	// Wait for the fixture's range compactor before replacing the object store.
+	if err := store.ShutdownTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
 	store.Objects = counted
 	after := encodeGCIndexCursor(prefix, prefix, false)
 	next := encodeGCIndexCursor(prefix, prefix+"v0/empty", true)

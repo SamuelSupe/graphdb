@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	storagetask "gitlab.jiagouyun.com/guance/graphdb/internal/storage/task"
+	storagetask "github.com/SamuelSupe/graphdb/v2/internal/storage/task"
 )
 
 const (

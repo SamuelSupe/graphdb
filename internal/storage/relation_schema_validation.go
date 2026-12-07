@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
 
 func (s *TenantStore) prepareRelationSchemaMutations(ctx context.Context, tenantID string, mutations graph.Mutations) (graph.Mutations, RelationSchemaCatalog, ObjectMeta, error) {

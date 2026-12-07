@@ -3,7 +3,7 @@ package ingest
 import (
 	"strings"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
 
 func BuildIngestMutations(request IngestRequest) (IngestResult, graph.Mutations, []int) {
