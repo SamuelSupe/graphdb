@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
@@ -49,43 +48,11 @@ func (s *TenantStore) markAdjacencyCatalog(ctx context.Context, tenant string, s
 // abort collection: absence/corruption is never evidence of unreachability.
 func (s *TenantStore) retainedAdjacencyKeys(ctx context.Context, tenant string, current IndexCatalog) (map[string]struct{}, error) {
 	keep := map[string]struct{}{}
-	if err := s.markAdjacencyCatalog(ctx, tenant, current.EdgeShards, keep); err != nil {
+	if err := s.markCurrentAdjacencyCatalogs(ctx, tenant, current, keep); err != nil {
 		return nil, err
 	}
-	reverse, _, err := s.getReverseIndexCatalogWithMeta(ctx, tenant)
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		return nil, err
-	}
-	if err == nil {
-		if err := s.markAdjacencyCatalog(ctx, tenant, reverse.EdgeShards, keep); err != nil {
-			return nil, err
-		}
-	}
-	markCtx := WithFileListPageCache(context.WithValue(ctx, fileListBeforeKey{}, time.Time{}))
-	err = scanObjectPrefix(markCtx, s.Objects, s.parquetVersionRootPrefix(tenant), func(objects []ObjectInfo) error {
-		for _, o := range objects {
-			if !isVersionedIndexCatalogKey(o.Key) {
-				continue
-			}
-			data, _, err := s.Objects.GetWithMeta(ctx, o.Key)
-			if errors.Is(err, ErrNotFound) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			catalog, err := decodeParquetIndexCatalog(ctx, data)
-			if err != nil {
-				return err
-			}
-			if !indexTenantMatches(catalog.TenantID, tenant) {
-				return fmt.Errorf("adjacency catalog tenant mismatch")
-			}
-			if err := s.markAdjacencyCatalog(ctx, tenant, catalog.EdgeShards, keep); err != nil {
-				return err
-			}
-		}
-		return nil
+	err := s.visitHistoricalIndexCatalogs(ctx, tenant, func(key string) error {
+		return s.markHistoricalAdjacencyCatalog(ctx, tenant, key, keep)
 	})
 	return keep, err
 }
@@ -118,4 +85,50 @@ func (s *TenantStore) checkAdjacencyShards(ctx context.Context, tenant string, s
 }
 func isAdjacencyObjectKey(key string) bool {
 	return strings.Contains(key, "/adjacency/") && strings.HasSuffix(key, ".adj.json")
+}
+
+func (s *TenantStore) markCurrentAdjacencyCatalogs(ctx context.Context, tenant string, current IndexCatalog, keep map[string]struct{}) error {
+	if err := s.markAdjacencyCatalog(ctx, tenant, current.EdgeShards, keep); err != nil {
+		return err
+	}
+	reverse, _, err := s.getReverseIndexCatalogWithMeta(ctx, tenant)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return s.markAdjacencyCatalog(ctx, tenant, reverse.EdgeShards, keep)
+}
+
+func (s *TenantStore) visitHistoricalIndexCatalogs(ctx context.Context, tenant string, visit func(string) error) error {
+	return scanObjectPrefix(ctx, s.Objects, s.parquetVersionRootPrefix(tenant), func(objects []ObjectInfo) error {
+		for _, o := range objects {
+			if !isVersionedIndexCatalogKey(o.Key) {
+				continue
+			}
+			if err := visit(o.Key); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *TenantStore) markHistoricalAdjacencyCatalog(ctx context.Context, tenant, key string, keep map[string]struct{}) error {
+	data, _, err := s.Objects.GetWithMeta(ctx, key)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	catalog, err := decodeParquetIndexCatalog(ctx, data)
+	if err != nil {
+		return err
+	}
+	if !indexTenantMatches(catalog.TenantID, tenant) {
+		return fmt.Errorf("adjacency catalog tenant mismatch")
+	}
+	return s.markAdjacencyCatalog(ctx, tenant, catalog.EdgeShards, keep)
 }

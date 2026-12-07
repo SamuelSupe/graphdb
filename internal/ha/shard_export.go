@@ -312,7 +312,10 @@ func (c *Cluster) buildTenantExport(ctx context.Context, action sharding.Action)
 		tombstonedTenant = complete
 	}
 	if !tombstonedTenant {
-		if err := storage.ValidateTenantMigrationSource(ctx, storage.NewTenantStore(view.Store, c.App.Store.Prefix), action.Tenant, nil); err != nil {
+		source := storage.NewTenantStore(view.Store, c.App.Store.Prefix)
+		source.TaskLogger = c.App.Store.TaskLogger
+		source.InstanceID = c.App.Store.InstanceID
+		if err := storage.ValidateTenantMigrationSource(ctx, source, action.Tenant, nil); err != nil {
 			return nil, err
 		}
 	}

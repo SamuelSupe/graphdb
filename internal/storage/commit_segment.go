@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	commitSegmentCodecParquet = "commit-segment-arrow-parquet-v1"
-	commitSegmentTargetCount  = 64
+	commitSegmentCodecParquet           = "commit-segment-arrow-parquet-v1"
+	commitSegmentTargetCount            = 64
+	defaultCommitSegmentLoadConcurrency = 8
 )
 
 type storedCommitSegment struct {
@@ -382,4 +383,11 @@ func sortCommitSegmentObjects(items []commitSegmentObject) {
 		}
 		return items[i].Ref.FirstVersion < items[j].Ref.FirstVersion
 	})
+}
+
+func (s *TenantStore) commitSegmentLoadConcurrency() int {
+	if s.SegmentLoadConcurrency <= 0 {
+		return defaultCommitSegmentLoadConcurrency
+	}
+	return s.SegmentLoadConcurrency
 }

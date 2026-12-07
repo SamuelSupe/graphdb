@@ -1,7 +1,7 @@
 ARG BASE_IMAGE=registry.jiagouyun.com/basis/uos-kodo-basis:uos-kodo-basis-2025-01-07
 FROM ${BASE_IMAGE}
 
-ARG TARGETARCH=amd64
+ARG TARGETARCH
 MAINTAINER "lhm@guance.com"
 
 RUN yum -qq install -y jq

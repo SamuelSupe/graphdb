@@ -154,12 +154,12 @@ func (s *TenantStore) RebuildIndexes(ctx context.Context, tenantID string) (Inde
 	ctx = s.withBuildOpts(ctx, func(opts *IndexBuildOpts) {
 		opts.AdjacencyEnabled = true
 	})
-	return s.rebuildIndexes(ctx, tenantID)
+	return s.rebuildIndexes(ctx, tenantID, true)
 }
 
-// Business catch-up can rebuild missing derived indexes, but only an explicit
-// maintenance call opts existing buckets into the adjacency format.
-func (s *TenantStore) rebuildIndexes(ctx context.Context, tenantID string) (IndexCatalog, error) {
+// Only explicit maintenance may create the first catalog or opt existing
+// buckets into the adjacency format.
+func (s *TenantStore) rebuildIndexes(ctx context.Context, tenantID string, createCatalog bool) (IndexCatalog, error) {
 	if err := ValidateTenantID(tenantID); err != nil {
 		return IndexCatalog{}, err
 	}
@@ -171,6 +171,13 @@ func (s *TenantStore) rebuildIndexes(ctx context.Context, tenantID string) (Inde
 		return IndexCatalog{}, err
 	}
 	defer releaseView()
+	if !createCatalog {
+		// A retry captures a fresh view after releasing the failed update.
+		// Its tenant may never have had a catalog, or restore may have removed it.
+		if _, err := s.getIndexCatalogVersionForWrite(ctx, tenantID); err != nil {
+			return IndexCatalog{}, err
+		}
+	}
 	if s.localFileStore() != nil && !s.ReplicationMode && !IsReplicatedContext(ctx) {
 		return s.rebuildLocalIndexes(ctx, tenantID)
 	}
@@ -232,6 +239,9 @@ func (s *TenantStore) rebuildIndexesWithView(ctx context.Context, tenantID strin
 func (s *TenantStore) rebuildIndexesFromGraph(ctx context.Context, tenantID string, g *graph.Graph, manifest Manifest) (IndexCatalog, error) {
 	previous, previousMeta, found := s.previousIndexCatalog(ctx, tenantID)
 	if found && previous.Version > manifest.Version {
+		if err := s.acquireWriterLease(ctx, tenantID); err != nil {
+			return IndexCatalog{}, err
+		}
 		return previous, nil
 	}
 	mutator := s.catalogMutator()
@@ -245,13 +255,29 @@ func (s *TenantStore) rebuildIndexesFromGraph(ctx context.Context, tenantID stri
 		return IndexCatalog{}, err
 	}
 	defer releaseMemory()
+	// Admission can wait behind another publication. Revalidate its CAS token
+	// before encoding any files, and do not rebuild an already superseded graph.
+	current, currentMeta, err := s.getIndexCatalogWithMeta(ctx, tenantID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return IndexCatalog{}, err
+	}
+	if err == nil && current.Version > manifest.Version {
+		if err := s.acquireWriterLease(ctx, tenantID); err != nil {
+			return IndexCatalog{}, err
+		}
+		return current, nil
+	}
+	previousMeta = currentMeta
+	if errors.Is(err, ErrNotFound) {
+		previousMeta = ObjectMeta{Key: s.indexCatalogKey(tenantID)}
+	}
 	artifacts, err := s.buildAndWriteIndexArtifacts(ctx, tenantID, g, manifest.Version, definitions)
 	if err != nil {
 		return IndexCatalog{}, err
 	}
 	catalog := artifacts.Catalog
 	catalog.TenantID = tenantID
-	s.decorateIndexCatalog(&catalog, tenantID)
+	s.indexLayoutFor(ctx).decorateIndexCatalog(&catalog, tenantID)
 	// Versioned index artifacts are immutable. Build and upload them without the
 	// tenant lock, then validate and publish the mutable catalog under the lock.
 	if err := s.ensureIndexRebuildCurrent(ctx, tenantID, manifest); err != nil {
@@ -307,6 +333,7 @@ func (s *TenantStore) rebuildIndexesFromGraph(ctx context.Context, tenantID stri
 			return IndexCatalog{}, err
 		}
 	}
+	s.enqueueObsoleteIndexObjects(ctx, tenantID, current, catalog)
 	if err := s.ensureIndexRebuildCurrent(ctx, tenantID, manifest); err != nil {
 		return IndexCatalog{}, err
 	}
@@ -356,10 +383,7 @@ func (s *TenantStore) GetIndexCatalog(ctx context.Context, tenantID string) (Ind
 	if err := ValidateTenantID(tenantID); err != nil {
 		return IndexCatalog{}, err
 	}
-	catalog, meta, err := s.getIndexCatalogWithMeta(ctx, tenantID)
-	if err == nil {
-		s.setCachedIndexCatalog(tenantID, catalog, meta)
-	}
+	catalog, _, err := s.loadIndexCatalog(ctx, tenantID, true)
 	return catalog, err
 }
 
@@ -370,7 +394,7 @@ func (s *TenantStore) GetIndexCatalogAtVersion(ctx context.Context, tenantID str
 	if err := ValidateTenantID(tenantID); err != nil {
 		return IndexCatalog{}, err
 	}
-	catalog, _, err := s.loadIndexCatalog(ctx, tenantID)
+	catalog, _, err := s.loadIndexCatalog(ctx, tenantID, false)
 	return catalog, err
 }
 
@@ -398,8 +422,18 @@ func (s *TenantStore) GetIndexCatalogSnapshot(ctx context.Context, tenantID stri
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return IndexCatalog{}, err
 	}
-	key := s.indexCatalogVersionHashKey(tenantID, version, contentHash)
-	data, _, err := s.Objects.GetWithMeta(ctx, key)
+	var data []byte
+	keys := s.indexCatalogVersionHashKeys(tenantID, version, contentHash)
+	for i, key := range keys {
+		readCtx := ctx
+		if i < len(keys)-1 {
+			readCtx = withExpectedObjectNotFound(ctx)
+		}
+		data, _, err = s.Objects.GetWithMeta(readCtx, key)
+		if !errors.Is(err, ErrNotFound) {
+			break
+		}
+	}
 	if err != nil {
 		return IndexCatalog{}, err
 	}
@@ -455,12 +489,7 @@ func (s *TenantStore) getIndexCatalogForWriteWithMeta(ctx context.Context, tenan
 	if catalog, meta, ok := s.getCachedIndexCatalog(tenantID); ok {
 		return catalog, meta, nil
 	}
-	catalog, meta, err := s.getIndexCatalogWithMeta(ctx, tenantID)
-	if err != nil {
-		return IndexCatalog{}, meta, err
-	}
-	s.setCachedIndexCatalog(tenantID, catalog, meta)
-	return catalog, meta, nil
+	return s.loadIndexCatalog(ctx, tenantID, true)
 }
 
 func (s *TenantStore) putIndexCatalogWithMeta(ctx context.Context, tenantID string, catalog IndexCatalog, meta ObjectMeta) (ObjectMeta, error) {
@@ -503,8 +532,17 @@ func (s *TenantStore) putIndexCatalogVersion(ctx context.Context, tenantID strin
 	if err != nil {
 		return "", err
 	}
-	if err := s.putImmutableIndexCatalogVersion(ctx, s.indexCatalogVersionHashKey(tenantID, catalog.Version, hash), catalog.Version, data, fast); err != nil {
+	hashKey := s.indexLayoutFor(ctx).indexCatalogVersionHashKey(tenantID, catalog.Version, hash)
+	if err := s.putImmutableIndexCatalogVersion(ctx, hashKey, catalog.Version, data, fast); err != nil {
 		return "", err
+	}
+	if files := s.localFileStore(); files != nil && !s.ReplicationMode && !IsReplicatedContext(ctx) {
+		// Keep both historical lookup paths (including old readers/cursors),
+		// but allocate only one inode for identical immutable catalog contents.
+		// The ordinary object-store call still performs CAS and wrapper hooks.
+		ctx = context.WithValue(ctx, immutableFileLinkKey{}, immutableFileLink{
+			files: files, source: hashKey, target: s.indexCatalogVersionKey(tenantID, catalog.Version),
+		})
 	}
 	if err := s.putLegacyIndexCatalogVersion(ctx, tenantID, catalog.Version, data, fast); err != nil {
 		return "", err
@@ -568,4 +606,19 @@ func decodeIndexCatalogObject(ctx context.Context, data []byte) (IndexCatalog, e
 		return IndexCatalog{}, fmt.Errorf("unsupported index catalog: only parquet catalogs are readable")
 	}
 	return decodeParquetIndexCatalog(ctx, data)
+}
+
+// Admission only needs the published version. Copying every index object on a
+// cache hit would hold the shared metadata lock for the size of the catalog.
+// Treat cached misses like a cold cache so the first index build is visible.
+func (s *TenantStore) getIndexCatalogVersionForWrite(ctx context.Context, tenantID string) (int64, error) {
+	s.lockMu.Lock()
+	entry := s.indexCatalogCache[tenantID]
+	version, exists := entry.catalog.Version, entry.meta.Exists
+	s.lockMu.Unlock()
+	if exists {
+		return version, nil
+	}
+	catalog, err := s.GetIndexCatalog(withExpectedObjectNotFound(ctx), tenantID)
+	return catalog.Version, err
 }

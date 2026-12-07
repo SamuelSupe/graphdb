@@ -16,7 +16,7 @@ import (
 
 // Handler preserves the 1.0 single-listener API surface, with pprof disabled.
 func (s *Server) Handler() http.Handler {
-	return s.handler(true, true, false, true)
+	return s.CombinedHandler(false)
 }
 
 // InternalHandler serves the full API surface without external bearer-token
@@ -188,11 +188,11 @@ func (s *Server) registerDataRoutes(mux *http.ServeMux, enforceAuth, defaultAdmi
 func (s *Server) registerAdminRoutes(mux *http.ServeMux, enforceAuth bool) {
 	s.registerRoutes(mux, enforceAuth, true,
 		routeSpec{pattern: "POST /v1/backup-automation/reset", handler: s.resetBackupAutomation, mutation: true},
-		routeSpec{pattern: "GET /metrics", handler: s.metrics, runtimeOnly: true, bypassTenantLifecycle: true},
+		routeSpec{pattern: "GET /v1/metrics", handler: s.metrics, runtimeOnly: true, bypassTenantLifecycle: true},
 		routeSpec{pattern: "GET /v1/diagnostics", handler: s.diagnostics, runtimeOnly: true, bypassTenantLifecycle: true},
 		routeSpec{pattern: "GET /v1/tenants", handler: s.tenantLifecycle, bypassTenantLifecycle: true},
-		routeSpec{pattern: "GET /v1/tenants/", handler: s.tenantLifecycle, bypassTenantLifecycle: true},
 		routeSpec{pattern: "/v1/tenants", handler: s.tenantLifecycle, mutation: true, bypassTenantLifecycle: true},
+		routeSpec{pattern: "GET /v1/tenants/", handler: s.tenantLifecycle, bypassTenantLifecycle: true},
 		routeSpec{pattern: "/v1/tenants/", handler: s.tenantLifecycle, mutation: true, bypassTenantLifecycle: true},
 		routeSpec{pattern: "GET /v1/tenant-usage", handler: s.tenantUsage},
 		routeSpec{pattern: "GET /v1/ingest/collectors/", handler: s.collectorStatus},
@@ -268,4 +268,10 @@ func (s *Server) pinLocalReadView(cancelable bool, next http.Handler) http.Handl
 		defer release()
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// CombinedHandler exposes data and admin routes on one listener. Enabling
+// pprof also exposes profiling routes there; callers must restrict access.
+func (s *Server) CombinedHandler(enablePprof bool) http.Handler {
+	return s.handler(true, true, enablePprof, true)
 }

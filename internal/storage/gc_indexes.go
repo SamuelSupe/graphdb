@@ -26,10 +26,16 @@ func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID st
 	}
 	catalog, err := s.GetIndexCatalog(ctx, tenantID)
 	if errors.Is(err, ErrNotFound) {
+		report.IndexCleanupSkippedReason = "catalog_missing"
 		return checkpoint.pauseAfterPage(next)
 	}
 	if err != nil {
 		return err
+	}
+	// A directory-only page has no deletion candidates. Do not traverse every
+	// retained adjacency root just to persist its directory continuation.
+	if len(objects) == 0 {
+		return checkpoint.pauseAfterPage(next)
 	}
 	keep := indexObjectKeys(s, tenantID, catalog)
 	markAdjacency := false
@@ -53,19 +59,24 @@ func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID st
 			return err
 		}
 		if _, referenced := keep[object.Key]; referenced {
+			checkpoint.recordObject(object.Key, "kept_referenced")
 			continue
 		}
 		version, ok := s.parquetVersionFromKey(tenantID, object.Key)
-		if !ok || version >= catalog.Version || (!strings.HasSuffix(object.Key, ".parquet") && !isAdjacencyObjectKey(object.Key)) {
+		if !ok || (!strings.HasSuffix(object.Key, ".parquet") && !isAdjacencyObjectKey(object.Key)) {
+			checkpoint.recordObject(object.Key, "kept_unrecognized")
+			continue
+		}
+		if version >= catalog.Version {
+			checkpoint.recordObject(object.Key, "kept_current_or_future")
 			continue
 		}
 		// A pinned orphan cannot be removed in this pass. Retire it before
 		// decoding so active queries do not pay for repeated, unusable GC work.
 		// Delete rechecks the view in case roots change during validation.
-		if !checkpoint.options.view.canDelete(object.Key) {
+		if checkpoint.deferPinnedKey(object.Key) {
 			checkpoint.checkpoint.ScannedKeys++
 			checkpoint.checkpoint.LastKey = object.Key
-			checkpoint.checkpoint.DeferredFiles++
 			if checkpoint.options.view.stale() {
 				// Reacquire the roots for the next key. A later GC pass can
 				// reconsider this file even under repeated root publication.
@@ -80,22 +91,18 @@ func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID st
 			}
 			continue
 		}
-		source, err := openFileReader(ctx, s.Objects, object.Key)
+		safe, err := s.listedParquetFileSafeToDelete(ctx, tenantID, object.Key, version, catalog.Version)
 		if errors.Is(err, ErrNotFound) {
 			continue
 		}
 		if err != nil {
 			return err
 		}
-		safe := s.listedParquetReaderSafeToDelete(ctx, tenantID, object.Key, source, version, catalog.Version)
-		closeErr := source.Close()
-		if closeErr != nil {
-			return closeErr
-		}
 		if !safe {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			checkpoint.recordObject(object.Key, "kept_validation")
 			continue
 		}
 		if _, err := checkpoint.deleteKey(ctx, s.Objects, object.Key); err != nil {
@@ -122,6 +129,9 @@ func (s *TenantStore) cachedRetainedAdjacencyKeys(ctx context.Context, tenant st
 	if cache.keys != nil && cache.version == catalog.Version && cache.markedGeneration == generation {
 		return cache.keys, nil
 	}
+	// Reuse directory names only between pages of this mark. A new mark
+	// starts from live directory contents, including new immutable aliases.
+	ctx = context.WithValue(ctx, fileListDirectoriesKey{}, newFileListDirectories())
 	keys, err := s.retainedAdjacencyKeys(ctx, tenant, catalog)
 	if err == nil && cache.generation.Load() == generation {
 		cache.keys = keys

@@ -19,7 +19,7 @@ func (s *TenantStore) reuseUnchangedIndexCatalogObjects(tenantID string, catalog
 		if !ok {
 			continue
 		}
-		reuseIndexObjects(spec.Objects, previousSpec.Objects)
+		s.reuseIndexObjects(tenantID, spec.Objects, previousSpec.Objects)
 	}
 
 	previousEdges := map[string]EdgeShard{}
@@ -93,7 +93,7 @@ func entityCatalogGroup(packIDs map[string]string, spec EntityPageSpec) string {
 	return key
 }
 
-func reuseIndexObjects(objects []IndexObject, previous []IndexObject) {
+func (s *TenantStore) reuseIndexObjects(tenantID string, objects []IndexObject, previous []IndexObject) {
 	previousByRole := map[string]IndexObject{}
 	for _, object := range previous {
 		previousByRole[object.Role] = object
@@ -101,13 +101,15 @@ func reuseIndexObjects(objects []IndexObject, previous []IndexObject) {
 	for i := range objects {
 		previousObject, ok := previousByRole[objects[i].Role]
 		if ok && previousObject.ContentHash == objects[i].ContentHash && previousObject.SchemaHash == objects[i].SchemaHash {
-			objects[i] = previousObject
+			if _, valid := s.parquetObjectSuffix(tenantID, previousObject.Key); valid {
+				objects[i] = previousObject
+			}
 		}
 	}
 }
 
 func indexObjectsReusable(s *TenantStore, tenantID string, objects []IndexObject, previous []IndexObject) bool {
-	if len(objects) == 0 || len(previous) == 0 {
+	if len(objects) == 0 || len(objects) != len(previous) {
 		return false
 	}
 	previousByRole := map[string]IndexObject{}
@@ -116,27 +118,33 @@ func indexObjectsReusable(s *TenantStore, tenantID string, objects []IndexObject
 	}
 	for _, object := range objects {
 		previousObject, ok := previousByRole[object.Role]
-		if !ok ||
-			object.ContentHash != previousObject.ContentHash ||
-			object.SchemaHash != previousObject.SchemaHash ||
-			s.parquetObjectSuffix(tenantID, object.Key) != s.parquetObjectSuffix(tenantID, previousObject.Key) {
+		suffix, valid := s.parquetObjectSuffix(tenantID, object.Key)
+		previousSuffix, previousValid := s.parquetObjectSuffix(tenantID, previousObject.Key)
+		if !ok || !valid || !previousValid || suffix != previousSuffix ||
+			object.ContentHash != previousObject.ContentHash || object.SchemaHash != previousObject.SchemaHash {
 			return false
 		}
+		delete(previousByRole, object.Role)
 	}
 	return true
 }
 
-func (s *TenantStore) parquetObjectSuffix(tenantID string, key string) string {
-	prefix := s.parquetVersionRootPrefix(tenantID) + "v"
-	if !strings.HasPrefix(key, prefix) {
-		return key
+func (s parquetIndexLayout) parquetObjectSuffix(tenantID string, key string) (string, bool) {
+	version, ok := s.parquetVersionFromKey(tenantID, key)
+	if !ok || version < 0 {
+		return "", false
 	}
-	rest := strings.TrimPrefix(key, prefix)
-	slash := strings.IndexByte(rest, '/')
-	if slash < 0 {
-		return key
+	relative, ok := strings.CutPrefix(key, s.parquetVersionPrefix(tenantID, version)+"/")
+	if !ok {
+		return "", false
 	}
-	return rest[slash+1:]
+	if strings.HasPrefix(relative, flatIndexObjectPrefix) {
+		return decodeFlatIndexObjectName(relative)
+	}
+	if !validParquetObjectSuffix(relative, true) {
+		return "", false
+	}
+	return relative, true
 }
 
 func (s *TenantStore) writeChangedParquetSecondaryIndexesFast(ctx context.Context, tenantID string, indexes []SecondaryIndex, catalog IndexCatalog, version int64) error {

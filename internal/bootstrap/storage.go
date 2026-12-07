@@ -9,6 +9,7 @@ import (
 
 	"github.com/SamuelSupe/graphdb/v2/internal/backupstore"
 	"github.com/SamuelSupe/graphdb/v2/internal/config"
+	"github.com/SamuelSupe/graphdb/v2/internal/observability"
 	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 )
 
@@ -48,7 +49,9 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 	if err := storage.SetDiskSyncMode(syncMode); err != nil {
 		return nil, err
 	}
-	files, err := storage.OpenFileStore(cfg.DataDir)
+	// Required recovery runs before serve initializes its logger/tracer. Report
+	// deferred full-tree cleanup on stderr, keeping CLI JSON stdout usable.
+	files, err := storage.OpenFileStoreWithStartupLogger(cfg.DataDir, observability.NewLogger(os.Stderr))
 	var objects storage.ObjectStore = files
 	if err != nil {
 		return nil, err
@@ -85,23 +88,31 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 	}
 
 	store := storage.NewTenantStoreWithOptions(objects, cfg.Prefix, storage.TenantStoreOptions{
-		InstanceID: cfg.InstanceID,
-		ReaderID:   readerID(cfg),
-
-		MaxMaintenanceBytes:        cfg.MaintenanceMaxBytes,
-		MaxWriteCacheBytes:         cfg.WriteCacheMaxBytes,
-		WriteIndexRangePages:       cfg.IndexRangePages,
-		WriteIndexAdjacencyPages:   cfg.IndexAdjacencyPages,
-		WriteEntityRecords:         cfg.IndexEntityRecords,
-		UseEntityRecordsForRead:    cfg.IndexEntityRecords,
-		EntityPagePackMaxBytes:     cfg.EntityPagePackMaxBytes,
-		MaterializeCollectorStatus: cfg.IngestCollectorStatusMaterialized,
-		Backpressure:               pressure,
+		InstanceID:                    cfg.InstanceID,
+		ReaderID:                      readerID(cfg),
+		MaxWriteCacheTenants:          cfg.WriteCacheMaxTenants,
+		SnapshotLoadConcurrency:       cfg.SnapshotLoadConcurrency,
+		SegmentLoadConcurrency:        cfg.CommitSegmentLoadConcurrency,
+		MaxMaintenanceBytes:           cfg.MaintenanceMaxBytes,
+		MaxMaintenanceConcurrent:      cfg.MaintenanceMaxConcurrent,
+		MaxMaintenanceBuildConcurrent: cfg.MaintenanceBuildMaxConcurrent,
+		MaxWriteCacheBytes:            cfg.WriteCacheMaxBytes,
+		WriteIndexRangePages:          cfg.IndexRangePages,
+		WriteIndexFlatLayout:          cfg.IndexFlatLayout,
+		WriteIndexIncrementalPacking:  cfg.IndexIncrementalPacking,
+		WriteIndexAdjacencyPages:      cfg.IndexAdjacencyPages,
+		WriteEntityRecords:            cfg.IndexEntityRecords,
+		UseEntityRecordsForRead:       cfg.IndexEntityRecords,
+		EntityPagePackMaxBytes:        cfg.EntityPagePackMaxBytes,
+		MaterializeCollectorStatus:    cfg.IngestCollectorStatusMaterialized,
+		Backpressure:                  pressure,
 
 		IndexObjectCache: storage.IndexObjectCacheConfig{
-			MaxEntries: cfg.ReaderIndexCacheEntries,
-			MaxBytes:   cfg.ReaderIndexCacheMaxBytes,
-			DiskDir:    cfg.ReaderIndexCacheDir,
+			MaxEntries:              cfg.ReaderIndexCacheEntries,
+			MaxBytes:                cfg.ReaderIndexCacheMaxBytes,
+			DiskDir:                 cfg.ReaderIndexCacheDir,
+			EntityPageCacheEntries:  cfg.ReaderEntityPageCacheEntries,
+			EntityPageCacheMaxBytes: cfg.ReaderEntityPageCacheMaxBytes,
 		},
 	})
 	if err := store.EnsureLocalWriterAllowed(ctx); err != nil {

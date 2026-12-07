@@ -9,6 +9,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/buildinfo"
@@ -30,31 +31,40 @@ type ClusterGate interface {
 }
 
 type Server struct {
-	Cluster               ClusterGate
-	Store                 *storage.TenantStore
-	Cache                 *storage.ReaderCache
-	Mode                  string
-	AuthToken             string
-	AdminToken            string
-	RequireTenantScope    bool
-	Admission             *QueryAdmission
-	ReadAdmission         *QueryAdmission
-	WriteAdmission        *WriteAdmission
-	WriteExecutionTimeout time.Duration
-	ReaderCatchupTimeout  time.Duration
-	ReadinessTimeout      time.Duration
-	QueryRegistry         *RunningQueryRegistry
-	IngestService         IngestService
-	Observability         *observability.Observability
-	UsageCacheTTL         time.Duration
-	DisableUsageCache     bool
-	MaintenanceGC         maintenance.GCConfig
-	maintenance           *maintenance.Runner
-	maintenanceOnce       sync.Once
-	prepareOnce           sync.Once
-	usageCache            *tenantUsageCache
-	emptyProbeMu          sync.Mutex
-	emptyProbes           map[string]time.Time
+	Cluster                  ClusterGate
+	Store                    *storage.TenantStore
+	Cache                    *storage.ReaderCache
+	Mode                     string
+	AuthToken                string
+	AdminToken               string
+	RequireTenantScope       bool
+	Admission                *QueryAdmission
+	ReadAdmission            *QueryAdmission
+	WriteAdmission           *WriteAdmission
+	WriteExecutionTimeout    time.Duration
+	ReaderCatchupTimeout     time.Duration
+	ReadinessTimeout         time.Duration
+	QueryRegistry            *RunningQueryRegistry
+	IngestService            IngestService
+	Observability            *observability.Observability
+	UsageCacheTTL            time.Duration
+	DisableUsageCache        bool
+	MaintenanceGC            maintenance.GCConfig
+	maintenance              *maintenance.Runner
+	maintenanceOnce          sync.Once
+	prepareOnce              sync.Once
+	usageCache               *tenantUsageCache
+	emptyProbeMu             sync.Mutex
+	emptyProbes              map[string]time.Time
+	GCWorkers                int
+	IngestReceiptGCEnabled   *bool
+	IngestReceiptMaxAge      time.Duration
+	EmptyDirectoryGCInterval time.Duration
+	EmptyDirectoryGCWorkers  int
+	CommitNoop               bool
+	maintenanceWG            sync.WaitGroup
+	acceptedHTTPLogCount     atomic.Uint64
+	lazyUnavailable          sync.Map
 }
 
 type IngestService interface {
@@ -180,6 +190,8 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	_, _ = bw.Write(s.obs().Metrics.SnapshotPrometheus())
 	storage.WriteDiskMetrics(bw)
 	_ = bw.Flush()
+	s.Store.WriteInodeMetrics(w)
+	s.writeReceiptGCPolicyMetrics(w)
 }
 
 func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
@@ -191,6 +203,15 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		defer func() { endHTTPSpan(span, spanErr) }()
 	}
 	r = r.WithContext(ctx)
+	if s.commitNoopRequest(r) {
+		span.SetAttributes(
+			attribute.Bool("graphdb.commit.noop", true),
+			attribute.Bool("graphdb.commit.skipped", true),
+			attribute.String("graphdb.commit.result", "noop"),
+		)
+		writeJSON(w, http.StatusOK, commitNoopResult{Skipped: true, Noop: true})
+		return
+	}
 
 	if !s.writeAllowed() {
 		if recording {
@@ -206,9 +227,40 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	writeMetrics := s.startWriteRequestMetrics(tenantID, "commit")
+	defer writeMetrics.finish()
 	if recording {
 		span.SetAttributes(attribute.String("graphdb.tenant", tenantID))
 	}
+	queueTimeout, err := writeQueueTimeoutFromRequest(r)
+	if err != nil {
+		span.SetAttributes(attribute.String("graphdb.commit.result", "invalid_write_queue_timeout"))
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if queueTimeout != nil {
+		span.SetAttributes(
+			attribute.Int64("graphdb.write_admission.queue_timeout_ms", queueTimeout.Milliseconds()),
+			attribute.Bool("graphdb.write_admission.queue_timeout_overridden", true),
+		)
+	}
+	effectiveQueueTimeout := s.WriteAdmission.QueueTimeout()
+	if queueTimeout != nil {
+		effectiveQueueTimeout = *queueTimeout
+	}
+	executionTimeout, err := writeExecutionTimeoutFromRequest(r)
+	if err != nil {
+		span.SetAttributes(attribute.String("graphdb.commit.result", "invalid_write_execution_timeout"))
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	effectiveExecutionTimeout := s.writeExecutionTimeout(executionTimeout)
+	span.SetAttributes(
+		attribute.Int64("graphdb.commit.write_queue_timeout_ms", effectiveQueueTimeout.Milliseconds()),
+		attribute.Int64("graphdb.commit.write_execution_timeout_ms", effectiveExecutionTimeout.Milliseconds()),
+		attribute.Int64("graphdb.write_execution.timeout_ms", effectiveExecutionTimeout.Milliseconds()),
+		attribute.Bool("graphdb.write_execution.timeout_overridden", executionTimeout != nil),
+	)
 
 	enterReq := r
 	var enterSpan trace.Span
@@ -217,7 +269,7 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		enterCtx, enterSpan = tracer.Start(r.Context(), "graphdb.commit.enter_write", trace.WithAttributes(attribute.String("graphdb.tenant", tenantID)))
 		enterReq = r.WithContext(enterCtx)
 	}
-	release, ok := s.enterWrite(w, enterReq, tenantID)
+	lease, ok := s.enterWriteLease(w, enterReq, tenantID, queueTimeout)
 	if !ok {
 		if recording {
 			span.SetAttributes(attribute.String("graphdb.commit.result", "write_admission_rejected"))
@@ -226,7 +278,7 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	endHTTPSpan(enterSpan, nil)
-	defer release()
+	defer lease.release()
 
 	var request CommitRequest
 	var decodeSpan trace.Span
@@ -240,6 +292,8 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	mutationTotal := mutationCount(request.Mutations)
+	writeMetrics.setPayload(mutationTotal, mutationTotal)
 	var commitAttrs []attribute.KeyValue
 	if recording {
 		commitAttrs = commitRequestAttributes(request)
@@ -247,7 +301,7 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		endHTTPSpan(decodeSpan, nil)
 	}
 
-	writeCtx, cancel := s.writeExecutionContext(r.Context())
+	writeCtx, cancel := s.writeExecutionContext(r.Context(), executionTimeout)
 	defer cancel()
 
 	storeCtx := writeCtx
@@ -255,6 +309,7 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 	if recording {
 		attrs := make([]attribute.KeyValue, 0, len(commitAttrs)+1)
 		attrs = append(attrs, attribute.String("graphdb.tenant", tenantID))
+		attrs = append(attrs, attribute.Int64("graphdb.write_execution.timeout_ms", effectiveExecutionTimeout.Milliseconds()), attribute.Bool("graphdb.write_execution.timeout_overridden", executionTimeout != nil))
 		attrs = append(attrs, commitAttrs...)
 		storeCtx, storeSpan = tracer.Start(writeCtx, "graphdb.commit.store_commit", trace.WithAttributes(attrs...))
 	}
@@ -262,6 +317,7 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		ExpectedVersion:          request.ExpectedVersion,
 		IdempotencyKey:           request.IdempotencyKey,
 		WriteBackpressureChecked: true,
+		AfterPublication:         lease.releaseTenant,
 	})
 	if recording {
 		storeSpan.SetAttributes(
@@ -275,14 +331,14 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		spanErr = err
-		if s.writeBackpressureIfNeeded(w, tenantID, err) {
+		if s.writeBackpressureIfNeeded(r.Context(), w, tenantID, err) {
 			if recording {
 				span.SetAttributes(attribute.String("graphdb.commit.result", "write_backpressure"))
 			}
 			return
 		}
 		if writeCtx.Err() != nil {
-			s.auditError("commit_timeout", tenantID, err, map[string]any{"idempotency_key": request.IdempotencyKey})
+			s.auditError(r.Context(), "commit_timeout", tenantID, err, map[string]any{"idempotency_key": request.IdempotencyKey})
 			if commitMayHaveChangedData(result) {
 				s.invalidate(tenantID)
 				if strings.TrimSpace(request.IdempotencyKey) == "" {
@@ -301,14 +357,14 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		}
 		if commitMayHaveChangedData(result) {
 			s.invalidate(tenantID)
-			s.auditError("commit_metadata_failed", tenantID, err, map[string]any{"idempotency_key": request.IdempotencyKey})
+			s.auditError(r.Context(), "commit_metadata_failed", tenantID, err, map[string]any{"idempotency_key": request.IdempotencyKey})
 			if recording {
 				span.SetAttributes(attribute.String("graphdb.commit.result", "metadata_failed"))
 			}
 			writeError(w, http.StatusInternalServerError, "internal storage error")
 			return
 		}
-		s.auditError("commit_failed", tenantID, err, map[string]any{})
+		s.auditError(r.Context(), "commit_failed", tenantID, err, map[string]any{})
 		if recording {
 			span.SetAttributes(attribute.String("graphdb.commit.result", "failed"))
 		}
@@ -330,9 +386,13 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		s.obs().RegisterTenant(tenantID)
 	}
 	s.recordSuppressed(tenantID, result.Suppressed)
-	s.auditInfo("commit_applied", tenantID, map[string]any{
+	fields := map[string]any{
 		"version": result.Version, "suppressed": len(result.Suppressed), "canonical_entities": len(result.CanonicalEntities), "canonical_edges": len(result.CanonicalEdges),
-	})
+	}
+	if len(result.IndexWarnings) > 0 {
+		fields["index_warnings"] = result.IndexWarnings
+	}
+	s.auditInfo(r.Context(), "commit_applied", tenantID, fields)
 	endHTTPSpan(afterSpan, nil)
 	if recording {
 		span.SetAttributes(
@@ -341,6 +401,7 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 			attribute.Int("graphdb.commit.index_warnings", len(result.IndexWarnings)),
 		)
 	}
+	writeMetrics.succeed()
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -499,13 +560,26 @@ func (s *Server) compact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
+
+	reason, recovery := storage.BackpressureReason{}, false
+	if service, ok := s.IngestService.(interface {
+		CommitTailRecoveryReason(string) (storage.BackpressureReason, bool)
+	}); ok {
+		reason, recovery = service.CommitTailRecoveryReason(tenantID)
+	}
 	manifest, err := s.Store.Compact(ctx, tenantID)
 	if err != nil {
-		s.auditError("compact_failed", tenantID, err, map[string]any{})
+		s.auditError(r.Context(), "compact_failed", tenantID, err, map[string]any{
+			"recovery_compact": recovery, "current": reason.Current, "threshold": reason.Threshold,
+		})
 		writeStorageError(w, err)
 		return
 	}
-	s.auditInfo("compact_applied", tenantID, map[string]any{"version": manifest.Version})
+	s.invalidate(tenantID)
+	s.auditInfo(r.Context(), "compact_applied", tenantID, map[string]any{
+		"version": manifest.Version, "recovery_compact": recovery,
+		"current": reason.Current, "threshold": reason.Threshold,
+	})
 	writeJSON(w, http.StatusOK, manifest)
 }
 
@@ -606,8 +680,13 @@ func (s *Server) observeHTTP(next http.Handler) http.Handler {
 					span.SetStatus(codes.Error, traceHTTPStatusText(recorder.status))
 				}
 			}
-			if obs.Logger.Enabled() {
-				obs.Logger.LogHTTPRequest(tenantID, r.Method, r.URL.Path, route, interrupted, recorder.status, float64(duration.Microseconds())/1000)
+			logRequest := true
+			if route == "POST /v1/ingest/batches" && recorder.status == http.StatusAccepted {
+				n := s.acceptedHTTPLogCount.Add(1)
+				logRequest = n == 1 || n%acceptedHTTPLogEvery == 0
+			}
+			if logRequest && obs.Logger.Enabled() {
+				obs.Logger.LogHTTPRequest(r.Context(), tenantID, r.Method, r.URL.Path, route, interrupted, recorder.status, float64(duration.Microseconds())/1000)
 			}
 			if interrupted {
 				panic(http.ErrAbortHandler)
@@ -765,7 +844,7 @@ func (s *Server) recordSuppressed(tenantID string, conflicts []graph.FieldConfli
 	}
 }
 
-func (s *Server) auditInfo(event string, tenantID string, fields map[string]any) {
+func (s *Server) auditInfo(ctx context.Context, event string, tenantID string, fields map[string]any) {
 	logger := s.obs().Logger
 	if !logger.Enabled() {
 		return
@@ -774,10 +853,10 @@ func (s *Server) auditInfo(event string, tenantID string, fields map[string]any)
 		fields = make(map[string]any, 1)
 	}
 	fields["tenant"] = tenantID
-	logger.Info(event, fields)
+	logger.InfoContext(ctx, event, fields)
 }
 
-func (s *Server) auditError(event string, tenantID string, err error, fields map[string]any) {
+func (s *Server) auditError(ctx context.Context, event string, tenantID string, err error, fields map[string]any) {
 	logger := s.obs().Logger
 	if !logger.Enabled() {
 		return
@@ -787,5 +866,22 @@ func (s *Server) auditError(event string, tenantID string, err error, fields map
 	}
 	fields["tenant"] = tenantID
 	fields["error"] = err.Error()
-	logger.Error(event, fields)
+	logger.ErrorContext(ctx, event, fields)
+}
+
+const acceptedHTTPLogEvery = 1024
+
+type commitNoopResult struct {
+	Skipped bool `json:"skipped"`
+	Noop    bool `json:"noop"`
+}
+
+func (s *Server) noopWriteRequest(r *http.Request) bool {
+	return s.commitNoopRequest(r) || s.ingestNoopRequest(r)
+}
+
+func (s *Server) commitNoopRequest(r *http.Request) bool {
+	return s.CommitNoop &&
+		r.Method == http.MethodPost &&
+		r.URL.Path == "/v1/commits"
 }

@@ -12,10 +12,10 @@ import (
 const (
 	EntityPageRowMetadata        = "metadata"
 	EntityPageRowField           = "field"
-	entityPageRowFieldSource     = "field_source"
-	entityPageRowIdentity        = "identity"
+	EntityPageRowFieldSource     = "field_source"
+	EntityPageRowIdentity        = "identity"
 	EntityPageRowSource          = "source"
-	entityPageRowMergedFrom      = "merged_from"
+	EntityPageRowMergedFrom      = "merged_from"
 	EntityPageRowExistenceSource = "existence_source"
 )
 
@@ -83,7 +83,7 @@ func VisitEntityRows(entity graph.Entity, visit func(EntityRow) error) error {
 	if n := len(entity.FieldSources); n == 1 {
 		for field, fs := range entity.FieldSources {
 			emitted = true
-			if err := visit(EntityRow{Kind: entityPageRowFieldSource, Ordinal: 0, Key: field, FieldSource: fs}); err != nil {
+			if err := visit(EntityRow{Kind: EntityPageRowFieldSource, Ordinal: 0, Key: field, FieldSource: fs}); err != nil {
 				return err
 			}
 		}
@@ -92,7 +92,7 @@ func VisitEntityRows(entity graph.Entity, visit func(EntityRow) error) error {
 		sourceFields := sortedMapKeysScratch(entity.FieldSources, scratch[:0])
 		for i, field := range sourceFields {
 			emitted = true
-			if err := visit(EntityRow{Kind: entityPageRowFieldSource, Ordinal: i, Key: field, FieldSource: entity.FieldSources[field]}); err != nil {
+			if err := visit(EntityRow{Kind: EntityPageRowFieldSource, Ordinal: i, Key: field, FieldSource: entity.FieldSources[field]}); err != nil {
 				return err
 			}
 		}
@@ -104,7 +104,7 @@ func VisitEntityRows(entity graph.Entity, visit func(EntityRow) error) error {
 				return err
 			}
 			emitted = true
-			if err := visit(EntityRow{Kind: entityPageRowIdentity, Ordinal: 0, Key: key, Value: value}); err != nil {
+			if err := visit(EntityRow{Kind: EntityPageRowIdentity, Ordinal: 0, Key: key, Value: value}); err != nil {
 				return err
 			}
 		}
@@ -117,7 +117,7 @@ func VisitEntityRows(entity graph.Entity, visit func(EntityRow) error) error {
 				return err
 			}
 			emitted = true
-			if err := visit(EntityRow{Kind: entityPageRowIdentity, Ordinal: i, Key: key, Value: value}); err != nil {
+			if err := visit(EntityRow{Kind: EntityPageRowIdentity, Ordinal: i, Key: key, Value: value}); err != nil {
 				return err
 			}
 		}
@@ -131,7 +131,7 @@ func VisitEntityRows(entity graph.Entity, visit func(EntityRow) error) error {
 	for i, mergedFrom := range entity.MergedFrom {
 		emitted = true
 		if err := visit(EntityRow{
-			Kind:    entityPageRowMergedFrom,
+			Kind:    EntityPageRowMergedFrom,
 			Ordinal: i,
 			Value:   parquetio.Value{Kind: parquetio.ParquetValueKindString, StringValue: mergedFrom},
 		}); err != nil {
@@ -184,12 +184,12 @@ func ApplyEntityRow(entity *graph.Entity, row EntityRow, remaining *int64) error
 			}
 			entity.FieldWriteModes[row.Key] = row.Strategy
 		}
-	case entityPageRowFieldSource:
+	case EntityPageRowFieldSource:
 		if entity.FieldSources == nil {
 			entity.FieldSources = map[string]graph.FieldSource{}
 		}
 		entity.FieldSources[row.Key] = row.FieldSource
-	case entityPageRowIdentity:
+	case EntityPageRowIdentity:
 		value, err := parquetio.AnyFromValue(row.Value)
 		if err != nil {
 			return err
@@ -206,7 +206,7 @@ func ApplyEntityRow(entity *graph.Entity, row EntityRow, remaining *int64) error
 			entity.Sources = append(entity.Sources, graph.EntitySource{})
 		}
 		entity.Sources[row.Ordinal] = row.EntitySource
-	case entityPageRowMergedFrom:
+	case EntityPageRowMergedFrom:
 		if !consumeEntityOrdinal(remaining, row.Ordinal, len(entity.MergedFrom)) {
 			return fmt.Errorf("entity page merged_from ordinal mismatch")
 		}

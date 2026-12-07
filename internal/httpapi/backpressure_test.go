@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"io"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -61,11 +62,90 @@ func TestHTTPWriteAdmissionQueueTimeoutReturns429(t *testing.T) {
 	if rr.Code != 429 || !strings.Contains(body, `"code":"write_admission_queue_timeout"`) {
 		t.Fatalf("status=%d body=%s, want admission backpressure", rr.Code, body)
 	}
-	metrics := serveJSON(handler, "GET", "/metrics", "", nil)
+	metrics := serveJSON(handler, "GET", "/v1/metrics", "", nil)
 	for _, want := range []string{`graphdb_admission_active{pool="write"} 1`, `graphdb_admission_waiting{pool="write"} 0`, `graphdb_admission_global_limit{pool="write"} 1`} {
 		if metrics.Code != 200 || !strings.Contains(metrics.Body.String(), want) {
 			t.Fatalf("write admission saturation diagnostics missing %s: %s", want, metrics.Body)
 		}
+	}
+}
+
+func TestHTTPCommitWriteQueueTimeoutOverrideAllowsLongerWait(t *testing.T) {
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	store.Backpressure = storage.NewWritePressure(storage.BackpressureConfig{})
+	admission := NewWriteAdmission(1, 1, time.Millisecond)
+	release, _, err := admission.Acquire(context.Background(), "tenant-a")
+	if err != nil {
+		t.Fatalf("pre-acquire: %v", err)
+	}
+	released := make(chan struct{})
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		release()
+		close(released)
+	}()
+	handler := (&Server{Store: store, Mode: "all", WriteAdmission: admission}).Handler()
+
+	rr := serveJSON(handler, httpMethodPost, "/v1/commits?write_queue_timeout_ms=250", "tenant-a", CommitRequest{Mutations: graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
+	}})
+	<-released
+	if rr.Code != 200 {
+		t.Fatalf("status=%d body=%s, want commit after overridden queue wait", rr.Code, rr.Body.String())
+	}
+}
+
+func TestHTTPCommitWriteQueueTimeoutOverrideShortensWait(t *testing.T) {
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	store.Backpressure = storage.NewWritePressure(storage.BackpressureConfig{})
+	admission := NewWriteAdmission(1, 1, time.Second)
+	release, _, err := admission.Acquire(context.Background(), "tenant-a")
+	if err != nil {
+		t.Fatalf("pre-acquire: %v", err)
+	}
+	defer release()
+	handler := (&Server{Store: store, Mode: "all", WriteAdmission: admission}).Handler()
+
+	rr := serveJSON(handler, httpMethodPost, "/v1/commits?write_queue_timeout_ms=1", "tenant-a", CommitRequest{Mutations: graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
+	}})
+	body := rr.Body.String()
+	if rr.Code != 429 || !strings.Contains(body, `"code":"write_admission_queue_timeout"`) || !strings.Contains(body, `"threshold":1`) {
+		t.Fatalf("status=%d body=%s, want one millisecond admission timeout", rr.Code, body)
+	}
+}
+
+func TestHTTPCommitRejectsInvalidWriteQueueTimeout(t *testing.T) {
+	tests := []string{
+		"/v1/commits?write_queue_timeout_ms=",
+		"/v1/commits?write_queue_timeout_ms=-1",
+		"/v1/commits?write_queue_timeout_ms=abc",
+		"/v1/commits?write_queue_timeout_ms=1&write_queue_timeout_ms=2",
+		"/v1/commits?write_queue_timeout_ms=9223372036854775807",
+	}
+	for _, path := range tests {
+		t.Run(path, func(t *testing.T) {
+			handler := (&Server{
+				Store: storage.NewTenantStore(storage.NewMemoryStore(), "test"), Mode: "all",
+				WriteAdmission: NewWriteAdmission(1, 1, time.Second),
+			}).Handler()
+			rr := serveJSON(handler, httpMethodPost, path, "tenant-a", CommitRequest{})
+			body := rr.Body.String()
+			if rr.Code != 400 || !strings.Contains(body, `"code":"bad_request"`) || !strings.Contains(body, writeQueueTimeoutParameter) {
+				t.Fatalf("status=%d body=%s, want invalid parameter response", rr.Code, body)
+			}
+		})
+	}
+}
+
+func TestWriteQueueTimeoutFromRequestPreservesExplicitZero(t *testing.T) {
+	r := httptest.NewRequest(httpMethodPost, "/v1/commits?write_queue_timeout_ms=0", nil)
+	timeout, err := writeQueueTimeoutFromRequest(r)
+	if err != nil {
+		t.Fatalf("parse timeout: %v", err)
+	}
+	if timeout == nil || *timeout != 0 {
+		t.Fatalf("timeout = %v, want explicit zero override", timeout)
 	}
 }
 
@@ -114,6 +194,83 @@ func TestHTTPCommitWriteExecutionTimeoutReturnsGatewayTimeout(t *testing.T) {
 	body := rr.Body.String()
 	if rr.Code != 504 || !strings.Contains(body, `"code":"request_timeout"`) || !strings.Contains(body, `"retryable":true`) {
 		t.Fatalf("status=%d body=%s, want request timeout", rr.Code, body)
+	}
+}
+
+func TestHTTPCommitWriteExecutionTimeoutOverrideAllowsLongerExecution(t *testing.T) {
+	store := storage.NewTenantStore(&slowConditionalPutStore{ObjectStore: storage.NewMemoryStore(), delay: 20 * time.Millisecond}, "test")
+	handler := (&Server{
+		Store: store, Mode: "all", WriteAdmission: NewWriteAdmission(1, 1, time.Second), WriteExecutionTimeout: time.Millisecond,
+	}).Handler()
+
+	rr := serveJSON(handler, httpMethodPost, "/v1/commits?write_execution_timeout_ms=250", "tenant-a", CommitRequest{Mutations: graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
+	}})
+	if rr.Code != 200 {
+		t.Fatalf("status=%d body=%s, want commit with overridden execution timeout", rr.Code, rr.Body.String())
+	}
+}
+
+func TestHTTPCommitWriteExecutionTimeoutZeroDisablesDefault(t *testing.T) {
+	store := storage.NewTenantStore(&slowConditionalPutStore{ObjectStore: storage.NewMemoryStore(), delay: 20 * time.Millisecond}, "test")
+	handler := (&Server{
+		Store: store, Mode: "all", WriteAdmission: NewWriteAdmission(1, 1, time.Second), WriteExecutionTimeout: time.Millisecond,
+	}).Handler()
+
+	rr := serveJSON(handler, httpMethodPost, "/v1/commits?write_execution_timeout_ms=0", "tenant-a", CommitRequest{Mutations: graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
+	}})
+	if rr.Code != 200 {
+		t.Fatalf("status=%d body=%s, want execution deadline disabled for request", rr.Code, rr.Body.String())
+	}
+}
+
+func TestHTTPCommitWriteExecutionTimeoutOverrideShortensExecution(t *testing.T) {
+	store := storage.NewTenantStore(&slowConditionalPutStore{ObjectStore: storage.NewMemoryStore(), delay: 50 * time.Millisecond}, "test")
+	handler := (&Server{
+		Store: store, Mode: "all", WriteAdmission: NewWriteAdmission(1, 1, time.Second), WriteExecutionTimeout: time.Second,
+	}).Handler()
+
+	rr := serveJSON(handler, httpMethodPost, "/v1/commits?write_execution_timeout_ms=1", "tenant-a", CommitRequest{Mutations: graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
+	}})
+	body := rr.Body.String()
+	if rr.Code != 504 || !strings.Contains(body, `"code":"request_timeout"`) {
+		t.Fatalf("status=%d body=%s, want request-level execution timeout", rr.Code, body)
+	}
+}
+
+func TestHTTPCommitRejectsInvalidWriteExecutionTimeout(t *testing.T) {
+	tests := []string{
+		"/v1/commits?write_execution_timeout_ms=",
+		"/v1/commits?write_execution_timeout_ms=-1",
+		"/v1/commits?write_execution_timeout_ms=abc",
+		"/v1/commits?write_execution_timeout_ms=1&write_execution_timeout_ms=2",
+		"/v1/commits?write_execution_timeout_ms=9223372036854775807",
+	}
+	for _, path := range tests {
+		t.Run(path, func(t *testing.T) {
+			handler := (&Server{
+				Store: storage.NewTenantStore(storage.NewMemoryStore(), "test"), Mode: "all",
+				WriteAdmission: NewWriteAdmission(1, 1, time.Second), WriteExecutionTimeout: time.Second,
+			}).Handler()
+			rr := serveJSON(handler, httpMethodPost, path, "tenant-a", CommitRequest{})
+			body := rr.Body.String()
+			if rr.Code != 400 || !strings.Contains(body, `"code":"bad_request"`) || !strings.Contains(body, writeExecutionTimeoutParameter) {
+				t.Fatalf("status=%d body=%s, want invalid parameter response", rr.Code, body)
+			}
+		})
+	}
+}
+
+func TestWriteExecutionTimeoutFromRequestPreservesExplicitZero(t *testing.T) {
+	r := httptest.NewRequest(httpMethodPost, "/v1/commits?write_execution_timeout_ms=0", nil)
+	timeout, err := writeExecutionTimeoutFromRequest(r)
+	if err != nil {
+		t.Fatalf("parse timeout: %v", err)
+	}
+	if timeout == nil || *timeout != 0 {
+		t.Fatalf("timeout = %v, want explicit zero override", timeout)
 	}
 }
 

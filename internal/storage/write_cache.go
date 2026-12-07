@@ -18,7 +18,25 @@ func (s *TenantStore) loadForWriteLocked(ctx context.Context, tenantID string) (
 	// occupy bulk decode capacity. It still shares the process-wide total.
 	ctx = parquetio.WithControlDecode(ctx)
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.load_for_write", tenantTraceAttr(tenantID))
+	cacheStatus := "miss"
 	defer func() {
+		if err != nil {
+			s.recordIndexCache(tenantID, "write", "error")
+		} else {
+			s.recordIndexCache(tenantID, "write", cacheStatus)
+		}
+		if span.IsRecording() {
+			s.lockMu.Lock()
+			span.SetAttributes(
+				attribute.Int("graphdb.write_cache.tenants", len(s.writeCache)),
+				attribute.Int64("graphdb.write_cache.bytes", s.writeCacheBytes),
+				attribute.Int64("graphdb.write_cache.max_bytes", s.MaxWriteCacheBytes),
+				attribute.Int("graphdb.write_cache.max_tenants", s.MaxWriteCacheTenants),
+				attribute.Int64("graphdb.write_cache.capacity_evictions", int64(s.writeCacheEvictions)),
+				attribute.Int64("graphdb.write_cache.oversized_rejections", int64(s.writeCacheOversized)),
+			)
+			s.lockMu.Unlock()
+		}
 		if err == nil {
 			span.SetAttributes(manifestTraceAttrs("graphdb.manifest", loaded.Manifest)...)
 		}
@@ -26,6 +44,7 @@ func (s *TenantStore) loadForWriteLocked(ctx context.Context, tenantID string) (
 	}()
 
 	if cached, ok := s.getWriteCache(tenantID); ok {
+		cacheStatus = "hit"
 		span.SetAttributes(
 			attribute.Bool("graphdb.write_cache.found", true),
 			attribute.Bool("graphdb.write_cache.hit", true),
@@ -67,15 +86,13 @@ func (s *TenantStore) loadForExpectedVersionLocked(ctx context.Context, tenantID
 		if err == nil || !errors.Is(err, ErrNotFound) || attempt >= manifestObjectMissingReloads {
 			return loaded, err
 		}
+		s.clearWriterTenantObjectCache(tenantID)
 		nextManifest, nextMeta, manifestErr := s.getManifest(ctx, tenantID)
 		if manifestErr != nil {
 			return loadedGraph{}, manifestErr
 		}
 		if nextManifest.Version != expectedVersion {
 			return loadedGraph{}, fmt.Errorf("expected version %d, current version %d", expectedVersion, nextManifest.Version)
-		}
-		if sameManifestReadSet(manifest, nextManifest) {
-			return loadedGraph{}, err
 		}
 		manifest, meta = nextManifest, nextMeta
 	}
@@ -287,4 +304,10 @@ func writeCacheBytesWithoutCommitTail(loaded loadedGraph) int64 {
 		return 0
 	}
 	return loaded.CacheBytes - loaded.CommitTail.bytes
+}
+
+func (s *TenantStore) clearWriterTenantObjectCache(tenantID string) {
+	if cache := FindWriterObjectCache(s.Objects); cache != nil {
+		cache.ClearPrefix(s.tenantObjectPrefix(tenantID))
+	}
 }

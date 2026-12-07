@@ -14,17 +14,27 @@ type StorageLayoutFinding = maintenance.StorageLayoutFinding
 
 func (s *Server) maintenanceRuntime() *maintenance.Runner {
 	s.maintenanceOnce.Do(func() {
-		s.maintenance = &maintenance.Runner{Store: s.Store, GC: s.MaintenanceGC,
+		s.maintenance = &maintenance.Runner{Store: s.Store, GC: s.MaintenanceGC, GCWorkers: s.GCWorkers,
+			IngestReceiptGCEnabled:   s.IngestReceiptGCEnabled,
+			IngestReceiptMaxAge:      s.IngestReceiptMaxAge,
+			EmptyDirectoryGCInterval: s.EmptyDirectoryGCInterval,
+			EmptyDirectoryGCWorkers:  s.EmptyDirectoryGCWorkers,
 			Usage: func(ctx context.Context, tenant string) (storage.TenantUsageReport, error) {
 				return s.cachedTenantUsage(ctx, tenant, time.Now().UTC())
 			},
 			Audit: func(event, tenant string, err error, fields map[string]any) {
 				if err != nil {
-					s.auditError(event, tenant, err, fields)
+					s.auditError(context.Background(), event, tenant, err, fields)
 				} else {
-					s.auditInfo(event, tenant, fields)
+					s.auditInfo(context.Background(), event, tenant, fields)
 				}
 			},
+		}
+		if ingest, ok := s.IngestService.(interface {
+			CommitTailRecoveryReason(string) (storage.BackpressureReason, bool)
+			WakeTenantAfterRecovery(context.Context, string) error
+		}); ok {
+			s.maintenance.Ingest = ingest
 		}
 	})
 	return s.maintenance

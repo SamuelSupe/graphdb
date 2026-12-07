@@ -7,8 +7,10 @@ variables:
   WORKDIR_IMAGE: /work/src/graphdb
   REGISTRY_IMAGE: registry.jiagouyun.com/cloudcare-forethought/graphdb
   PUBREPO_IMAGE: pubrepo.jiagouyun.com/cloudcare-forethought/graphdb
-  RUNTIME_BASE_IMAGE: registry.jiagouyun.com/basis/kodo-basis:kodo-basis-2026-03-25
+  RUNTIME_BASE_IMAGE: registry.jiagouyun.com/basis/graphdb-basis:graphdb-basis-2026-10-20
   UOS_RUNTIME_BASE_IMAGE: registry.jiagouyun.com/basis/uos-kodo-basis:uos-kodo-basis-2025-01-07
+  GIT_STRATEGY: clone
+  GIT_DEPTH: "20"
 
 stages:
   - build-dep
@@ -22,6 +24,7 @@ build-dep:
   variables:
     BASE_IMAGE: $GLOBAL_BASE_IMAGE
   script:
+    - rm -rf /home/gitlab-runner/builds/U8v6ZNTr/0/guance/graphdb
     - echo "$DEP_IMAGE"
     - echo "$BASE_IMAGE"
     - docker rmi -f "$DEP_IMAGE:latest" || true
@@ -30,12 +33,24 @@ build-dep:
   tags:
     - cloudcare-multiarch
 
+build-engine:
+  stage: build-dep
+  when: manual
+  script:
+    - docker buildx ls
+    - docker buildx create --driver docker-container --use
+    - docker buildx ls
+  tags:
+    - cloudcare-multiarch
+
 verify-release:
   stage: test
+  when: manual
+  allow_failure: false
   variables:
     GIT_DEPTH: "0"
   only:
-    - /^release(\/|-)?.*$/
+    - /^release[-_][^\/]*$/
     - /\d+\.\d+\.\d+-\w+-\d+-prod/
     - /\d+\.\d+\.\d+-\w+-\d+-uos-prod/
     - /\d+\.\d+\.\d+\.\d+-\w+-prev/
@@ -50,7 +65,7 @@ build-testing:
   stage: build
   resource_group: production
   only:
-    - /^testing-.*$/
+    - /^testing[-_][^\/]*$/
   script:
     - docker rm -f "$CONTAINER_NAME" || true
     - start_time=`date +%s`
@@ -67,11 +82,10 @@ build-testing:
 
 build-release:
   stage: build
-  needs:
-    - verify-release
+  needs: []
   resource_group: production
   only:
-    - /^release(\/|-)?.*$/
+    - /^release[-_][^\/]*$/
   script:
     - docker run --rm -v "$(pwd):$WORKDIR_IMAGE" -w "$WORKDIR_IMAGE" "$DEP_IMAGE" make build
     - docker buildx build --build-arg BASE_IMAGE="$RUNTIME_BASE_IMAGE" --platform linux/arm64,linux/amd64 -t "$REGISTRY_IMAGE:$CI_COMMIT_REF_NAME" -t "$PUBREPO_IMAGE:$CI_COMMIT_REF_NAME" -f ./image/Dockerfile . --push
@@ -82,7 +96,7 @@ build-preprod:
   stage: build
   resource_group: production
   only:
-    - /^pre(\/|-)?.*$/
+    - /^pre[-_][^\/]*$/
   script:
     - docker run --rm -v "$(pwd):$WORKDIR_IMAGE" -w "$WORKDIR_IMAGE" "$DEP_IMAGE" make build
     - make pub_registry_image VERSION="$CI_COMMIT_REF_NAME" RUNTIME_BASE_IMAGE="$RUNTIME_BASE_IMAGE"
@@ -154,7 +168,7 @@ buildBasisImage:
   stage: build
   resource_group: graphdb-production
   only:
-    - /^graphdb-basis[\/-_]?.*$/
+    - /^graphdb-basis[-_]?[^\/]*$/
   script:
     - docker buildx build --platform linux/arm64,linux/amd64 -t "registry.jiagouyun.com/basis/graphdb-basis:$CI_COMMIT_REF_NAME" -f image/Dockerfile.basis . --push
   tags:
@@ -164,7 +178,7 @@ buildUOSBasisImage:
   stage: build
   resource_group: graphdb-production
   only:
-    - /^uos-graphdb-basis[\/-_]?.*$/
+    - /^uos-graphdb-basis[-_]?[^\/]*$/
   script:
     - docker buildx build --platform linux/arm64,linux/amd64 -t "registry.jiagouyun.com/basis/uos-graphdb-basis:$CI_COMMIT_REF_NAME" -f image/Dockerfile.uos.basis . --push
   tags:

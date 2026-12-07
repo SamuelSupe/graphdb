@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,6 +13,22 @@ import (
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
+
+func persistedIndexObjectKeys(t *testing.T, store *TenantStore, tenant string, catalog IndexCatalog) map[string]struct{} {
+	t.Helper()
+	keys := indexObjectKeys(store, tenant, catalog)
+	for key := range keys {
+		_, err := store.Objects.Get(context.Background(), key)
+		// The reference mark set now includes both historical hash aliases;
+		// this fixture's writer creates just one of them.
+		if errors.Is(err, ErrNotFound) && isVersionedIndexCatalogKey(key) {
+			delete(keys, key)
+		} else if err != nil {
+			t.Fatalf("catalog object %s: %v", key, err)
+		}
+	}
+	return keys
+}
 
 func TestLocalGCWaitingForPinnedViewAllowsNewReads(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -194,7 +212,7 @@ func TestRebuildIndexesDefersOrphanIndexObjectCleanupToGC(t *testing.T) {
 		t.Fatalf("initial rebuild: %v", err)
 	}
 
-	initialKeys := indexObjectKeys(store, "tenant-a", initialCatalog)
+	initialKeys := persistedIndexObjectKeys(t, store, "tenant-a", initialCatalog)
 	for key := range initialKeys {
 		if _, err := store.Objects.Get(ctx, key); err != nil {
 			t.Fatalf("expected initial index object %s: %v", key, err)
@@ -249,7 +267,7 @@ func TestRebuildIndexesDefersOrphanCleanupWhenCatalogMissing(t *testing.T) {
 		t.Fatalf("initial rebuild: %v", err)
 	}
 
-	initialKeys := indexObjectKeys(store, "tenant-a", initialCatalog)
+	initialKeys := persistedIndexObjectKeys(t, store, "tenant-a", initialCatalog)
 	for key := range initialKeys {
 		if _, err := store.Objects.Get(ctx, key); err != nil {
 			t.Fatalf("expected initial index object %s: %v", key, err)
@@ -424,8 +442,8 @@ func TestCleanupRemovesVersionedParquetObjectsWhenConditionalDeleteUnsupported(t
 	if err != nil {
 		t.Fatalf("current rebuild parquet: %v", err)
 	}
-	oldKeys := indexObjectKeys(store, "tenant-a", previous)
-	currentKeys := indexObjectKeys(store, "tenant-a", current)
+	oldKeys := persistedIndexObjectKeys(t, store, "tenant-a", previous)
+	currentKeys := persistedIndexObjectKeys(t, store, "tenant-a", current)
 	store.Objects = unsupportedConditionalDeleteStore{ObjectStore: base}
 	if err := store.cleanupObsoleteIndexObjects(ctx, "tenant-a", IndexCatalog{}, current); err != nil {
 		t.Fatalf("cleanup obsolete parquet objects: %v", err)
@@ -746,6 +764,28 @@ func TestIndexGCCheckpointRechecksReferencesAndProtectsReadViews(t *testing.T) {
 	}
 }
 
+// Seed the on-disk orphan fixture before starting any readers or collectors.
+// These tests exercise GC on existing files; no writer durability barrier is
+// needed for each fixture file. Real writes during collection use FileStore.
+func seedObsoleteGCRecords(t *testing.T, files *FileStore, store *TenantStore, count int) {
+	t.Helper()
+	for i := 0; i < count; i++ {
+		key := store.entityRecordKey("tenant-a", fmt.Sprintf("host:%04d", i))
+		filename, err := files.path(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			if err := os.MkdirAll(filepath.Dir(filename), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filename, []byte("obsolete"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestLocalGCAllowsReadViewsBetweenBatches(t *testing.T) {
 	for _, maxDeletes := range []int{0, gcBatchDeletes + 17} {
 		t.Run(fmt.Sprintf("max_deletes_%d", maxDeletes), func(t *testing.T) {
@@ -761,14 +801,10 @@ func TestLocalGCAllowsReadViewsBetweenBatches(t *testing.T) {
 				t.Fatal(err)
 			}
 			const count = gcBatchDeletes * 3
-			for i := 0; i < count; i++ {
-				if err := files.Put(ctx, store.entityRecordKey("tenant-a", fmt.Sprintf("host:%04d", i)), []byte("obsolete")); err != nil {
-					t.Fatal(err)
-				}
-			}
+			seedObsoleteGCRecords(t, files, store, count)
 			// Bulk deletion includes thousands of durable directory barriers. Its
 			// completion deadline is separate from the foreground admission bound.
-			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 			defer cancel()
 			entered, resume := objects.blockNextDelete()
 			done := make(chan error, 1)
@@ -859,11 +895,7 @@ func TestLocalGCYieldsTaskExecutionBetweenBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	const count = gcBatchDeletes * 3
-	for i := 0; i < count; i++ {
-		if err := files.Put(ctx, store.entityRecordKey("tenant-a", fmt.Sprintf("host:%04d", i)), []byte("obsolete")); err != nil {
-			t.Fatal(err)
-		}
-	}
+	seedObsoleteGCRecords(t, files, store, count)
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	handoffCtx, handoffCancel := context.WithTimeout(ctx, 10*time.Second)

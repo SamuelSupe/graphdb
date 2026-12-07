@@ -107,7 +107,7 @@ export async function overviewPage(ctx) {
       const name = action.slice(8), report = reports[name];
       dialog(name, structuredView(report?.status === 'fulfilled' ? report.value : report?.reason?.message || t('tenantRequired')), async () => {}, 'close');
     } else if (['metrics', 'traffic', 'writer'].includes(action)) {
-      const [path, label] = { metrics: ['/metrics', 'metrics'], traffic: ['/v1/control/reader-traffic-gate', 'trafficGate'], writer: ['/v1/control/writer-lease', 'writerLease'] }[action];
+      const [path, label] = { metrics: ['/v1/metrics', 'metrics'], traffic: ['/v1/control/reader-traffic-gate', 'trafficGate'], writer: ['/v1/control/writer-lease', 'writerLease'] }[action];
       const result = await ctx.get('admin', path, { raw: action === 'metrics' });
       if (ctx.valid()) dialog(label, structuredView(result), async () => {}, 'close');
     } else if (action === 'download') download(Object.fromEntries(checks.map(([name]) => [name, reports[name].status === 'fulfilled' ? reports[name].value : { error: reports[name].reason.message }])), 'graphdb-diagnostics.json');

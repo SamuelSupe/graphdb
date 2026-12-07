@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/parquet"
 )
 
@@ -104,7 +105,7 @@ func (s *TenantStore) deleteObsoleteIndexObjectIfSafe(ctx context.Context, targe
 	if target.Key == "" {
 		return nil
 	}
-	data, meta, err := s.Objects.GetWithMeta(ctx, target.Key)
+	data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), target.Key)
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
@@ -139,7 +140,7 @@ func (s *TenantStore) deleteListedObsoleteIndexObjectIfSafe(ctx context.Context,
 	if !ok || version >= currentVersion || !strings.HasSuffix(key, ".parquet") {
 		return nil
 	}
-	data, err := s.Objects.Get(ctx, key)
+	data, err := s.Objects.Get(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
@@ -156,7 +157,7 @@ func (s *TenantStore) deleteObsoleteIndexObjectWithLease(ctx context.Context, ta
 	if err := s.ensureIncrementalIndexCurrent(ctx, target.TenantID, currentVersion); err != nil {
 		return err
 	}
-	latest, err := s.Objects.Get(ctx, target.Key)
+	latest, err := s.Objects.Get(withExpectedObjectNotFound(ctx), target.Key)
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
@@ -273,6 +274,7 @@ func (s *TenantStore) listedParquetObjectSafeToDelete(ctx context.Context, tenan
 }
 
 func (s *TenantStore) listedParquetReaderSafeToDelete(ctx context.Context, tenantID, key string, source parquet.ReaderAtSeeker, version, currentVersion int64) bool {
+	key = logicalParquetObjectKey(key)
 	prefix := s.parquetVersionPrefix(tenantID, version) + "/"
 	if !strings.HasPrefix(key, prefix) {
 		return false
@@ -307,10 +309,6 @@ func (s *TenantStore) listedParquetReaderSafeToDelete(ctx context.Context, tenan
 	}
 }
 
-func (s *TenantStore) parquetVersionFromKey(tenantID string, key string) (int64, bool) {
-	return versionFromObjectKey(s.parquetVersionRootPrefix(tenantID), key)
-}
-
 func versionFromObjectKey(prefix, key string) (int64, bool) {
 	rest, ok := strings.CutPrefix(key, prefix+"v")
 	if !ok {
@@ -324,12 +322,16 @@ func versionFromObjectKey(prefix, key string) (int64, bool) {
 	return version, err == nil
 }
 
+// Includes both possible hash aliases for mixed-layout publication. An alias
+// may not exist on disk; marking it must not depend on the current write policy.
 func indexObjectKeys(s *TenantStore, tenantID string, catalog IndexCatalog) map[string]struct{} {
 	keys := map[string]struct{}{}
 	if catalog.Version > 0 {
 		keys[s.indexCatalogVersionKey(tenantID, catalog.Version)] = struct{}{}
 		if hash, err := indexCatalogContentHash(catalog); err == nil && hash != "" {
-			keys[s.indexCatalogVersionHashKey(tenantID, catalog.Version, hash)] = struct{}{}
+			for _, key := range s.indexCatalogVersionHashKeys(tenantID, catalog.Version, hash) {
+				keys[key] = struct{}{}
+			}
 		}
 	}
 	for _, index := range catalog.Indexes {
@@ -354,4 +356,20 @@ func indexObjectKeys(s *TenantStore, tenantID string, catalog IndexCatalog) map[
 		}
 	}
 	return keys
+}
+
+func (s *TenantStore) listedParquetFileSafeToDelete(ctx context.Context, tenant, key string, version, currentVersion int64) (bool, error) {
+	if isVersionedIndexCatalogKey(key) {
+		ctx = parquetio.WithControlDecode(ctx)
+	}
+	ctx, file, err := openParquetDecodeReader(ctx, s.Objects, key)
+	if err != nil {
+		return false, err
+	}
+	safe := s.listedParquetReaderSafeToDelete(ctx, tenant, key, file.source, version, currentVersion)
+	return safe, file.Close()
+}
+
+func (s parquetIndexLayout) parquetVersionFromKey(tenantID string, key string) (int64, bool) {
+	return versionFromObjectKey(s.parquetVersionRootPrefix(tenantID), key)
 }

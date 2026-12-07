@@ -242,3 +242,16 @@ func (b *directorySyncBarrier) drain(publicationMu *sync.Mutex, allowMissing boo
 	b.mu.Unlock()
 	return result
 }
+
+// The caller holds publicationMu and a mutation pin until this barrier is
+// registered. Cleanup can inspect the pending paths without waiting for an
+// unrelated batch's fsync; publicationMu still orders all batch publications.
+func (s *FileStore) deferBatchDirectorySync(dir string) {
+	s.runtime.pendingDirectories.mark(dir)
+}
+
+func (b *directorySyncBarrier) pending(dir string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.dirs[dir] != nil
+}

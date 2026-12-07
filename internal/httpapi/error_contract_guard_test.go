@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -91,7 +92,7 @@ func TestBackpressureResponsesAlwaysEmitRetryAfterHeader(t *testing.T) {
 			}
 			// Path 1: writeBackpressure
 			rr := httptest.NewRecorder()
-			server.writeBackpressure(rr, "tenant-a", pressure)
+			server.writeBackpressure(context.Background(), rr, "tenant-a", pressure)
 			if got := rr.Header().Get("Retry-After"); got != "2" {
 				t.Fatalf("writeBackpressure(%s) Retry-After=%q, want 2", reasonCode, got)
 			}

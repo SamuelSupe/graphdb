@@ -65,9 +65,12 @@ func (s *TenantStore) restoreLocalTenantBackupTask(ctx context.Context, task Tas
 	stageFiles := NewFileStore(filepath.Join(dir, "build"))
 	stage := NewTenantStore(stageFiles, s.Prefix)
 	stage.InstanceID = s.InstanceID
+	stage.TaskLogger = s.TaskLogger
+	stage.tenantMetadataStaging = true
 	// Constructor defaults enable per-entity files, unlike the service defaults.
 	// Preserve the live index layout and pack budget during the staged rebuild.
 	stage.WriteIndexRangePages = s.WriteIndexRangePages
+	stage.IndexWriteLayout = s.indexLayoutFor(ctx).IndexWriteLayout
 	stage.WriteIndexAdjacencyPages = s.WriteIndexAdjacencyPages
 	stage.WriteEntityRecords = s.WriteEntityRecords
 	stage.UseEntityRecordsForRead = s.UseEntityRecordsForRead
@@ -119,7 +122,9 @@ func (s *TenantStore) restoreLocalTenantBackupTask(ctx context.Context, task Tas
 	if err := s.addTenantToRegistry(ctx, task.TenantID); err != nil {
 		return report, err
 	}
-	err = s.publishLocalTenantRestore(ctx, files, stage, dir, stagedTask)
+	publishCtx, publishDone := s.startTenantLifecyclePhase(withTenantMetadataOperation(ctx, "restore"), task.TenantID, "restore.publish", map[string]any{"task_id": task.ID})
+	err = s.publishLocalTenantRestore(publishCtx, files, stage, dir, stagedTask)
+	publishDone(err)
 	s.invalidateLocalRestoredTenant(task.TenantID)
 	return report, err
 }
@@ -199,6 +204,27 @@ func (s *TenantStore) publishLocalTenantRestore(ctx context.Context, files *File
 // Retained files are prepared under the subtree barrier. Only the recoverable
 // directory switch and cache generation change need the global IO gate.
 func (files *FileStore) publishTenantDirectory(ctx context.Context, dir, targetKey string) error {
+	// Every directory replacement must carry a completed management record,
+	// independent of the caller's graph or archive validation.
+	tenant := filepath.Base(targetKey)
+	incoming := filepath.Join(dir, "build", filepath.FromSlash(targetKey), "metadata.parquet")
+	data, err := os.ReadFile(incoming)
+	if os.IsNotExist(err) {
+		return fmt.Errorf("%w: staged tenant %q", ErrTenantMetadataMissing, tenant)
+	}
+	if err != nil {
+		return err
+	}
+	metadata, err := decodeParquetTenantMetadata(ctx, data)
+	if err != nil {
+		return err
+	}
+	if metadata.TenantID != tenant {
+		return fmt.Errorf("%w: staged tenant metadata identity mismatch", ErrInvalidArgument)
+	}
+	if metadata.Status == TenantStatusInitializing {
+		return ErrTenantInitializing
+	}
 	unlock, err := files.lockDirectoryIOWeight(ctx, directoryIOCapacity)
 	if err != nil {
 		return err
@@ -228,7 +254,12 @@ func (files *FileStore) publishTenantDirectory(ctx context.Context, dir, targetK
 }
 
 func (s *TenantStore) invalidateLocalRestoredTenant(tenantID string) {
+	// Directory replacement may restore an older catalog version. Retire its
+	// former hints and publication high-water mark while the lifecycle gate
+	// still excludes writes; otherwise future-version hints can hot-retry
+	// against that older root. The historical sweep remains the fallback.
 	s.invalidateTenantState(tenantID)
+	s.indexGCCandidates.discardTenant(tenantID)
 	files := s.localFileStore()
 	files.changed(s.manifestKey(tenantID), "", false)
 	files.changed(s.tenantMetadataKey(tenantID), "", false)

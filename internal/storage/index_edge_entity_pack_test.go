@@ -96,6 +96,18 @@ func TestEntityScanReadsAndFiltersPackedPageOncePerRequest(t *testing.T) {
 	assertStorageSpanAttribute(t, span, "graphdb.scan.parquet_decodes", int64(2))
 	requireStorageSpan(t, recorder.Ended(), "graphdb.storage.scan.entities.candidate_filter")
 	requireStorageSpan(t, recorder.Ended(), "graphdb.storage.scan.entities.decode_page")
+	loadObject := requireStorageSpan(t, recorder.Ended(), "graphdb.storage.scan.entities.load_object_bytes")
+	assertStorageSpanAttribute(t, loadObject, "graphdb.scan.raw_cache_hit", false)
+	assertStorageSpanAttribute(t, loadObject, "graphdb.scan.object_loaded", true)
+	requireStorageSpan(t, recorder.Ended(), "graphdb.storage.scan.entities.cache_raw_page")
+	requireStorageSpan(t, recorder.Ended(), "graphdb.storage.scan.entities.cache_decoded_page")
+	requireStorageSpan(t, recorder.Ended(), "graphdb.storage.scan.entities.consume_page")
+	if got := storageSpanInt64(t, span, "graphdb.scan.raw_cache_stores"); got == 0 {
+		t.Fatal("raw_cache_stores = 0, want at least one cache store")
+	}
+	if got := storageSpanInt64(t, span, "graphdb.scan.pages_consumed"); got == 0 {
+		t.Fatal("pages_consumed = 0, want at least one consumed page")
+	}
 	for _, entity := range entities[:2] {
 		spec := requireEntityPageSpec(t, catalog, entityShardID(entity.ID))
 		if _, _, ok := store.cachedEntityPage("tenant-a", catalog.Version, keys[0], spec.ContentHash, spec.SchemaHash); !ok {

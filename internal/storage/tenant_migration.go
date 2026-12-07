@@ -49,6 +49,8 @@ type TenantMigrationObject struct {
 // An exclusively opened local target uses recoverable directory publication;
 // other object stores publish individual objects and cannot guarantee atomic
 // replacement on target IO failure. DryRun inventories objects without validation.
+// Actual migration requires source management metadata, including for an empty
+// destination. Overwrite does not bypass source validation.
 func CopyTenantObjects(ctx context.Context, source *TenantStore, sourceTenantID string, target *TenantStore, targetTenantID string, options TenantMigrationOptions) (TenantMigrationReport, error) {
 	if source == nil || target == nil {
 		return TenantMigrationReport{}, fmt.Errorf("source and target stores are required")
@@ -130,13 +132,29 @@ func CopyTenantObjects(ctx context.Context, source *TenantStore, sourceTenantID 
 	if !meta.Exists {
 		return report, ErrNotFound
 	}
+	// Reject missing or unreadable lifecycle controls before acquiring a target
+	// writer fence or changing any target objects. The staged copy is validated
+	// again before publication, so source loss during copying cannot slip through.
+	if err := source.validateTenantMigrationMetadata(ctx, sourceTenantID); err != nil {
+		return report, err
+	}
 	return copyTenantMigrationStaged(ctx, source, sourceTenantID, target, targetTenantID, options, report, sourceManifest)
 }
 
 func copyTenantObjects(ctx context.Context, source *TenantStore, sourceTenantID string, target *TenantStore, targetTenantID string, options TenantMigrationOptions, report TenantMigrationReport, sourceManifest Manifest) (TenantMigrationReport, error) {
+	sourceMetadata, sourceConfigured, _, err := source.getTenantMetadataWithMetaFresh(ctx, sourceTenantID)
+	if err != nil {
+		return report, err
+	}
+	if !sourceConfigured || sourceMetadata.Status == TenantStatusInitializing {
+		return report, fmt.Errorf("%w: source tenant management metadata is missing or incomplete", ErrInvalidArgument)
+	}
+	metadataBytes, err := source.Objects.Get(ctx, source.tenantMetadataKey(sourceTenantID))
+	if err != nil {
+		return report, err
+	}
 	sourcePrefix := source.tenantObjectPrefix(sourceTenantID)
 	targetPrefix := target.tenantObjectPrefix(targetTenantID)
-	var err error
 	report.TargetExists, err = target.tenantDataExists(ctx, targetTenantID)
 	if err != nil {
 		return report, err
@@ -167,12 +185,18 @@ func copyTenantObjects(ctx context.Context, source *TenantStore, sourceTenantID 
 		return report, fmt.Errorf("%w: target tenant %q has no active writer fence", ErrLeaseHeld, targetTenantID)
 	}
 	targetFence := writerFenceRef{ownerID: lease.OwnerID, token: lease.FenceToken, epoch: lease.FenceEpoch}
+	// Preserve a management record throughout non-atomic replacement. A failed
+	// copy stays blocked as initializing and can only be resumed explicitly.
+	pendingMetadata := initializingMetadata(sourceMetadata, "migration")
+	if err := target.putTenantMetadata(withTenantMetadataOperation(targetCtx, "migration"), targetTenantID, pendingMetadata); err != nil {
+		return report, err
+	}
 	if report.TargetExists && options.Overwrite {
 		err := scanObjectPrefix(
 			targetCtx, target.Objects, targetPrefix,
 			func(objects []ObjectInfo) error {
 				for _, object := range objects {
-					if object.Key == target.writerLeaseKey(targetTenantID) {
+					if object.Key == target.writerLeaseKey(targetTenantID) || object.Key == target.tenantMetadataKey(targetTenantID) {
 						continue
 					}
 					if err := target.deleteTenantObject(
@@ -226,7 +250,9 @@ func copyTenantObjects(ctx context.Context, source *TenantStore, sourceTenantID 
 
 	found := false
 	manifestFound := false
+	metadataFound := false
 	manifestSample := -1
+	metadataSample := -1
 	indexCatalogSample := -1
 	revIndexCatalogSample := -1
 	err = scanObjectPrefix(ctx, source.Objects, sourcePrefix, func(
@@ -257,6 +283,11 @@ func copyTenantObjects(ctx context.Context, source *TenantStore, sourceTenantID 
 					ETag:      object.ETag,
 				})
 				sampleIndex = len(report.Samples) - 1
+			}
+			if relative == "metadata.parquet" {
+				metadataFound = true
+				metadataSample = sampleIndex
+				continue
 			}
 			if relative == "manifest.parquet" {
 				manifestFound = true
@@ -320,6 +351,9 @@ func copyTenantObjects(ctx context.Context, source *TenantStore, sourceTenantID 
 	if !found || !manifestFound {
 		return report, fmt.Errorf("source tenant %q has no manifest object", sourceTenantID)
 	}
+	if !metadataFound {
+		return report, fmt.Errorf("%w: migration source listing is missing management metadata", ErrInvalidArgument)
+	}
 	if len(pinnedIndexCatalogData) > 0 {
 		rewritten, _, _, err := source.rewriteTenantMigrationObject(
 			targetCtx, pinnedIndexCatalogData, sourcePrefix+"indexes/catalog.parquet",
@@ -374,6 +408,14 @@ func copyTenantObjects(ctx context.Context, source *TenantStore, sourceTenantID 
 	if manifestSample >= 0 {
 		report.Samples[manifestSample].SHA256 = codec.ContentHash(manifestData)
 	}
+	if err := writeObject(targetCtx, target.tenantMetadataKey(targetTenantID), metadataBytes); err != nil {
+		return report, err
+	}
+	target.deleteCachedTenantMetadata(targetTenantID)
+	if metadataSample >= 0 {
+		report.Samples[metadataSample].SHA256 = codec.ContentHash(metadataBytes)
+	}
+	report.Copied++
 	if err := target.addTenantToRegistry(targetCtx, targetTenantID); err != nil {
 		return report, err
 	}

@@ -38,7 +38,11 @@ func reportNeedsCompact(report RepairReport) bool {
 }
 
 func reportNeedsManifestRebuild(report RepairReport) bool {
-	return hasAnyRepairIssueCode(report.Issues, "manifest_unreadable", "manifest_missing")
+	return hasAnyRepairIssueCode(report.Issues, "manifest_unreadable", "manifest_missing", "manifest_commit_missing", "manifest_commit_segment_missing")
+}
+
+func reportNeedsMissingCommitRepair(report RepairReport) bool {
+	return hasAnyRepairIssueCode(report.Issues, "manifest_commit_missing", "manifest_commit_segment_missing")
 }
 
 func reportNeedsTenantMetadataRepair(report RepairReport) bool {
@@ -47,6 +51,10 @@ func reportNeedsTenantMetadataRepair(report RepairReport) bool {
 
 func reportNeedsTenantRegistryRepair(report RepairReport) bool {
 	return hasAnyRepairIssueCode(report.Issues, "tenant_registry_missing", "tenant_registry_unreadable")
+}
+
+func reportNeedsMissingRelationTypeRepair(report RepairReport) bool {
+	return hasRepairIssueCode(report.Issues, "missing_relation_type")
 }
 
 func reportNeedsIndexRebuild(report RepairReport) bool {

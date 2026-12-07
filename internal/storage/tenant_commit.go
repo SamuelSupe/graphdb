@@ -35,6 +35,7 @@ type commitIndexUpdate struct {
 	waitFor            <-chan struct{}
 	done               chan struct{}
 	joined             *commitIndexUpdate
+	coalesced          int
 	err                error
 }
 
@@ -101,6 +102,7 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 		}
 	}
 	defer s.recordMaintenance("index_work", time.Now())
+	catalogMissing := false
 	defer func() {
 		work.err = indexErr
 		s.indexUpdateMu.Lock()
@@ -128,21 +130,25 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 			}
 		}
 		s.completeIndexUpdate(tenantID, work.done)
-		if indexErr == nil {
+		if indexErr == nil && !catalogMissing {
 			s.scheduleRangeCompaction(tenantID)
 		}
 	}()
 	if work.waitFor != nil {
 		started := time.Now()
+		_, waitSpan := startStorageSpan(ctx, "graphdb.storage.commit.index_wait_previous", tenantTraceAttr(tenantID))
 		select {
 		case <-work.waitFor:
 		case <-ctx.Done():
+			endStorageSpan(waitSpan, ctx.Err())
 			return ctx.Err()
 		}
+		endStorageSpan(waitSpan, nil)
 		s.recordMaintenance("index_wait_previous", started)
 	}
 	s.indexUpdateMu.Lock()
-	if !work.deferred && s.pendingIngestIndexes[tenantID] == work {
+	coalesceAdmission := !work.deferred && work.reservation == nil && s.pendingIngestIndexes[tenantID] == work && ctx.Value(maintenanceBudgetKey{}) != s
+	if !work.deferred && !coalesceAdmission && s.pendingIngestIndexes[tenantID] == work {
 		delete(s.pendingIngestIndexes, tenantID)
 	}
 	s.indexUpdateMu.Unlock()
@@ -160,10 +166,39 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 			return err
 		}
 	}
+	if coalesceAdmission {
+		admitCtx, admitSpan := startStorageSpan(ctx, "graphdb.storage.commit.index_resource_wait", tenantTraceAttr(tenantID))
+		buildCtx, release, err := s.admitCoalescingIndexUpdate(admitCtx, tenantID, work)
+		endStorageSpan(admitSpan, err)
+		if err != nil {
+			return err
+		}
+		defer release()
+		ctx = trace.ContextWithSpan(buildCtx, trace.SpanFromContext(ctx))
+	}
 	if work.deferred {
+		// The predecessor or online maintenance may have created the tenant's
+		// first catalog. Check after both waits, before reserving build memory
+		// or replaying the manifest of a cold or oversized graph.
+		catalogVersion, err := s.getIndexCatalogVersionForWrite(ctx, tenantID)
+		if errors.Is(err, ErrNotFound) {
+			catalogMissing = true
+			return ctx.Err()
+		}
+		if err != nil {
+			return err
+		}
 		for {
 			buildCtx := context.WithValue(ctx, maintenanceBudgetKey{}, (*TenantStore)(nil))
 			s.indexUpdateMu.Lock()
+			if catalogVersion >= work.version {
+				// Freeze the covered target before letting a newer WAL update join.
+				if s.pendingIngestIndexes[tenantID] == work {
+					delete(s.pendingIngestIndexes, tenantID)
+				}
+				s.indexUpdateMu.Unlock()
+				return ctx.Err()
+			}
 			estimatedBytes := addWriteCacheBytes(work.deferredGraphBytes, work.deferredBytes)
 			s.indexUpdateMu.Unlock()
 			buildCtx, releaseMemory, err := s.admitMaintenance(buildCtx, estimatedBytes)
@@ -210,14 +245,13 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 			ctx = buildCtx
 			break
 		}
-		if err := s.prepareDeferredIndexBase(ctx, tenantID, work); err != nil {
-			return err
-		}
+		work.prepareDeferredIndexBase(catalogVersion)
 	}
 	indexCtx, indexSpan := startStorageSpan(ctx, "graphdb.storage.commit.update_indexes",
 		tenantTraceAttr(tenantID),
 		attribute.Int64("graphdb.commit.version", work.version),
 		attribute.Int("graphdb.commit.affected_entities", len(work.report.AffectedEntityIDs)),
+		attribute.Int("graphdb.index_update.coalesced_updates", work.coalesced),
 		attribute.Bool("graphdb.commit.outside_tenant_lock", true),
 	)
 	if s.localFileStore() != nil && s.writerFenceBound(ctx, tenantID) {
@@ -282,8 +316,12 @@ func (s *TenantStore) CommitWithReport(ctx context.Context, tenantID string, mut
 	if err := ValidateTenantID(tenantID); err != nil {
 		return CommitResult{}, err
 	}
+	span.SetAttributes(attribute.Bool("graphdb.commit.ingest_barrier_enabled", s.ingestBarrier != nil))
 	if s.localFileStore() == nil && s.ingestBarrier != nil {
-		if err := s.ingestBarrier(ctx, tenantID); err != nil {
+		barrierCtx, barrierSpan := startStorageSpan(ctx, "graphdb.storage.commit.ingest_barrier", tenantTraceAttr(tenantID))
+		barrierErr := s.ingestBarrier(barrierCtx, tenantID)
+		endStorageSpan(barrierSpan, barrierErr)
+		if err := barrierErr; err != nil {
 			return CommitResult{}, err
 		}
 	}
@@ -334,7 +372,9 @@ func (s *TenantStore) CommitWithReport(ctx context.Context, tenantID string, mut
 func (s *TenantStore) commitWithinTenantLock(ctx context.Context, tenantID string, mutations graph.Mutations, opts CommitOptions, request DirectCommitRequest) (result CommitResult, reservation *directCommitReservation, err error) {
 	resumeIngest := func() {}
 	if s.localFileStore() != nil && s.ingestBarrier != nil {
-		resume, err := s.pauseLocalIngest(ctx, tenantID)
+		barrierCtx, barrierSpan := startStorageSpan(ctx, "graphdb.storage.commit.ingest_barrier", tenantTraceAttr(tenantID))
+		resume, err := s.pauseLocalIngest(barrierCtx, tenantID)
+		endStorageSpan(barrierSpan, err)
 		if err != nil {
 			return CommitResult{}, nil, err
 		}
@@ -434,6 +474,9 @@ func (s *TenantStore) commitWithinTenantLock(ctx context.Context, tenantID strin
 	result.indexUpdate = nil
 	s.enqueueCommitIndexUpdate(criticalCtx, tenantID, indexWork)
 	releaseCritical()
+	if opts.AfterPublication != nil && s.localFileStore() != nil && !IsReplicatedContext(ctx) {
+		opts.AfterPublication()
+	}
 	s.finishCommitIndexUpdate(criticalCtx, tenantID, indexWork, &result)
 	return result, reservation, nil
 }

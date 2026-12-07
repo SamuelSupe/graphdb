@@ -65,6 +65,7 @@ func (s *TenantStore) writeParquetEdgeShardsWithOptions(ctx context.Context, ten
 }
 
 func (s *TenantStore) writeParquetEdgeShardGroups(ctx context.Context, tenantID string, groups []edgeShardDataPackGroup, checkExisting bool) error {
+	layout := s.indexLayoutFor(ctx)
 	return s.runFileWriteJobs(ctx, len(groups), func(workCtx context.Context, index int) error {
 		group := groups[index]
 		for i := range group.Shards {
@@ -72,12 +73,12 @@ func (s *TenantStore) writeParquetEdgeShardGroups(ctx context.Context, tenantID 
 		}
 		pack := mergeEdgeShardPack(group)
 		pack.TenantID = tenantID
-		key := s.parquetEdgeShardVersionKey(tenantID, pack.Version, pack.RelationType, pack.Shard)
+		key := layout.parquetEdgeShardVersionKey(tenantID, pack.Version, pack.RelationType, pack.Shard)
 		if pack.pageRole != "" {
-			key = s.parquetEdgeShardVersionKey(tenantID, pack.Version, pack.RelationType, group.ID)
+			key = layout.parquetEdgeShardVersionKey(tenantID, pack.Version, pack.RelationType, group.ID)
 		}
 		if len(group.Shards) > 1 {
-			key = s.parquetEdgeShardPackVersionKey(tenantID, pack.Version, pack.RelationType, group.ID)
+			key = layout.parquetEdgeShardPackVersionKey(tenantID, pack.Version, pack.RelationType, group.ID)
 			if checkExisting {
 				if _, ok, err := s.existingParquetEdgeShardPackMeta(workCtx, key, tenantID, group.Shards); err != nil || ok {
 					return err
@@ -138,7 +139,7 @@ func (s *TenantStore) parquetEdgeShardUnchanged(ctx context.Context, key string,
 	if err != nil || !mayExist {
 		return false, err
 	}
-	data, _, err := s.Objects.GetWithMeta(ctx, key)
+	data, _, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return false, nil
 	}
@@ -160,7 +161,7 @@ func (s *TenantStore) existingParquetEdgeShardPackMeta(ctx context.Context, key 
 	if err != nil || !mayExist {
 		return ObjectMeta{}, false, err
 	}
-	data, meta, err := s.Objects.GetWithMeta(ctx, key)
+	data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return ObjectMeta{}, false, nil
 	}
@@ -734,13 +735,7 @@ func (s *TenantStore) loadParquetEdgeShardObject(ctx context.Context, tenantID s
 	}
 	key := firstIndexObjectKey(spec.Objects, "shard", s.parquetEdgeShardVersionKey(tenantID, version, spec.RelationType, spec.Shard))
 	if exclusiveFileStore(s.Objects) != nil {
-		releaseDecode, err := parquetio.AcquireDecode(ctx)
-		if err != nil {
-			return EdgeShardData{}, false, err
-		}
-		defer releaseDecode()
-		ctx = parquetio.WithDecodeAdmission(ctx)
-		reader, err := openFileReader(ctx, s.Objects, key)
+		ctx, reader, err := openParquetDecodeReader(ctx, s.Objects, key)
 		if errors.Is(err, ErrNotFound) {
 			return EdgeShardData{}, false, nil
 		}
@@ -748,7 +743,7 @@ func (s *TenantStore) loadParquetEdgeShardObject(ctx context.Context, tenantID s
 			return EdgeShardData{}, false, err
 		}
 		defer reader.Close()
-		shard, err := decodeParquetEdgeShardReader(ctx, reader, tenantID, spec.RelationType, spec.Shard, 0)
+		shard, err := decodeParquetEdgeShardReader(ctx, reader.source, tenantID, spec.RelationType, spec.Shard, 0)
 		if err == nil {
 			shard.cacheVerified = edgeShardObjectMatchesCatalog(shard, spec, version)
 		}

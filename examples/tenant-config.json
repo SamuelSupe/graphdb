@@ -17,6 +17,7 @@
     "keep_snapshots": 2,
     "deadletter_max_age_seconds": 604800,
     "task_max_age_seconds": 604800,
+    "ingest_receipt_max_age_seconds": 43200,
     "cleanup_index_orphans": true
   },
   "indexes": {

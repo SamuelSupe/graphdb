@@ -133,6 +133,7 @@ func TestInodePressureAdvancesScheduledGC(t *testing.T) {
 	if first := runner.Run(ctx, now); first.GCRuns != 1 || len(first.Errors) != 0 {
 		t.Fatalf("initial cleanup: %+v", first)
 	}
+	now = runner.maintenance.lastGC["hot"] // The interval starts when the previous sweep finishes.
 	if early := runner.Run(ctx, now.Add(10*time.Second)); early.GCRuns != 0 {
 		t.Fatalf("inode pressure spun up another GC too early: %+v", early)
 	}

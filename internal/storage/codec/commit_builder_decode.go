@@ -1,6 +1,7 @@
 package codec
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -82,6 +83,19 @@ func (b *CommitBuilder) Apply(row ParquetCommitRow) error {
 			return err
 		}
 		return entity.apply(row, b.entityOrdinals)
+	case commitRowConditionalEntity:
+		if row.ParentOrdinal != len(b.commit.Mutations.ConditionalEntities) {
+			return fmt.Errorf("non-contiguous commit ordinal for %q", row.Kind)
+		}
+		payload, err := StringFromCommitValue(row.Value)
+		if err != nil {
+			return err
+		}
+		var mutation graph.ConditionalEntityMutation
+		if err := json.Unmarshal([]byte(payload), &mutation); err != nil {
+			return fmt.Errorf("decode conditional entity mutation %d: %w", row.ParentOrdinal, err)
+		}
+		b.commit.Mutations.ConditionalEntities = append(b.commit.Mutations.ConditionalEntities, mutation)
 	case CommitRowDeleteEntity:
 		if row.ParentOrdinal > len(b.commit.Mutations.DeleteEntities) {
 			return fmt.Errorf("non-contiguous commit ordinal for %q", row.Kind)
@@ -449,8 +463,8 @@ func (b *entityBuild) applyFromColumns(columns parquetCommitColumnSet, row int, 
 			BoolValue:   columns.boolValue.Value(row),
 			FloatValue:  columns.floatValue.Value(row),
 		}
-	case entityPageRowFieldSource, EntityPageRowExistenceSource:
-		if compKind == entityPageRowFieldSource {
+	case EntityPageRowFieldSource, EntityPageRowExistenceSource:
+		if compKind == EntityPageRowFieldSource {
 			er.Key = cloneNonEmpty(columns.entryKey.Value(row))
 		}
 		er.FieldSource = graph.FieldSource{
@@ -460,7 +474,7 @@ func (b *entityBuild) applyFromColumns(columns parquetCommitColumnSet, row int, 
 			Version:    columns.fieldSourceVersion.Value(row),
 			UpdatedAt:  parquetio.ParseTime(columns.fieldSourceUpdatedAt.Value(row)),
 		}
-	case entityPageRowIdentity:
+	case EntityPageRowIdentity:
 		er.Key = cloneNonEmpty(columns.entryKey.Value(row))
 		er.Value = parquetio.Value{
 			Kind:        columns.valueKind.Value(row),
@@ -478,7 +492,7 @@ func (b *entityBuild) applyFromColumns(columns parquetCommitColumnSet, row int, 
 			Stale:      columns.entitySourceStale.Value(row),
 			StaleAt:    parquetio.ParseTime(columns.entitySourceStaleAt.Value(row)),
 		}
-	case entityPageRowMergedFrom:
+	case EntityPageRowMergedFrom:
 		er.Value = parquetio.Value{
 			Kind:        columns.valueKind.Value(row),
 			StringValue: cloneNonEmpty(columns.stringValue.Value(row)),

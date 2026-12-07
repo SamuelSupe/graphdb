@@ -102,6 +102,8 @@ func TestWriteStorageErrorUsesContractStatus(t *testing.T) {
 		{name: "write conflict", err: storage.ErrWriteConflict, wantStatus: http.StatusConflict, wantCode: ErrorCodeWriteConflict},
 
 		{name: "ingest repair", err: storage.ErrIngestRepairRequired, wantStatus: http.StatusConflict, wantCode: ErrorCodeRepairRequired},
+		{name: "missing tenant metadata", err: storage.ErrTenantMetadataMissing, wantStatus: http.StatusConflict, wantCode: ErrorCodeRepairRequired},
+		{name: "incomplete tenant", err: storage.ErrTenantInitializing, wantStatus: http.StatusConflict, wantCode: ErrorCodeRepairRequired},
 		{name: "maintenance busy", err: storage.ErrMaintenanceBusy, wantStatus: http.StatusTooManyRequests, wantCode: ErrorCodeMaintenanceTaskRunning},
 		{name: "timeout", err: context.DeadlineExceeded, wantStatus: http.StatusGatewayTimeout, wantCode: ErrorCodeRequestTimeout},
 		{name: "unclassified IO", err: fmt.Errorf("read /private/database/data.parquet: device error"), wantStatus: http.StatusInternalServerError, wantCode: ErrorCodeInternal},

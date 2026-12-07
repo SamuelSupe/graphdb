@@ -42,17 +42,29 @@ func (s *concurrentSegmentReadStore) Get(ctx context.Context, key string) ([]byt
 			break
 		}
 	}
-	select {
-	case s.entered <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	select {
-	case <-s.release:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	if s.entered == nil {
+		select {
+		case <-time.After(20 * time.Millisecond):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	} else {
+		select {
+		case s.entered <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	return s.ObjectStore.Get(ctx, key)
+}
+
+func (s *concurrentSegmentReadStore) MaxActive() int {
+	return int(s.max.Load())
 }
 
 func (s *concurrentCommitTailReadStore) Get(ctx context.Context, key string) ([]byte, error) {
@@ -138,6 +150,49 @@ func TestTenantStoreSegmentsCommitTailAndLoadsAfterLooseCleanup(t *testing.T) {
 	for i := 0; i < commitSegmentTargetCount; i++ {
 		if _, ok := loaded.GetEntity(fmt.Sprintf("host:%03d", i)); !ok {
 			t.Fatalf("missing host:%03d", i)
+		}
+	}
+}
+
+func TestTenantStoreCommitSegmentLoadHonorsConfiguredConcurrency(t *testing.T) {
+	ctx := context.Background()
+	objects := NewMemoryStore()
+	store := NewTenantStore(objects, "test")
+	commitCount := 4 * commitSegmentTargetCount
+	for i := 0; i < commitCount; i++ {
+		if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
+			UpsertEntities: []graph.Entity{{
+				ID: fmt.Sprintf("host:%03d", i), Kind: "host",
+			}},
+		}, CommitOptions{}); err != nil {
+			t.Fatalf("commit %d: %v", i, err)
+		}
+	}
+	manifest, err := store.CurrentManifest(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.CommitSegments) != 4 || len(manifest.CommitKeys) != 0 {
+		t.Fatalf("manifest tail = %#v", manifest)
+	}
+
+	tracked := &concurrentSegmentReadStore{ObjectStore: objects}
+	store.Objects = tracked
+	store.SegmentLoadConcurrency = 4
+	store.deleteWriteCache("tenant-a")
+	loaded, loadedManifest, err := store.Load(ctx, "tenant-a")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if tracked.MaxActive() < 2 {
+		t.Fatalf("max concurrent segment reads = %d, want at least 2", tracked.MaxActive())
+	}
+	if loadedManifest.Version != int64(commitCount) || loaded.Version != int64(commitCount) {
+		t.Fatalf("loaded versions = graph %d manifest %d, want %d", loaded.Version, loadedManifest.Version, commitCount)
+	}
+	for i := 0; i < commitCount; i++ {
+		if _, ok := loaded.GetEntity(fmt.Sprintf("host:%03d", i)); !ok {
+			t.Fatalf("missing host:%03d after ordered replay", i)
 		}
 	}
 }

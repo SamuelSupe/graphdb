@@ -37,6 +37,9 @@ func ValidateTenantMigrationSource(ctx context.Context, source *TenantStore, ten
 	// replica's live graph. Object reads restore the journal for actual IO errors.
 	ctx = context.WithValue(ctx, replicationJournalKey{}, struct{}{})
 	cold := NewTenantStore(objects, source.Prefix)
+	cold.TaskLogger = source.TaskLogger
+	cold.InstanceID = source.InstanceID
+	cold.tenantMetadataStaging = source.tenantMetadataStaging || declared != nil
 	manifest, meta, err := cold.readManifest(ctx, tenantID, true)
 	if err != nil {
 		return err
@@ -46,12 +49,8 @@ func ValidateTenantMigrationSource(ctx context.Context, source *TenantStore, ten
 	}
 	// Reject incomplete management state before decoding the graph, which can
 	// be large even though its manifest and tenant metadata are small.
-	if metadata, configured, _, err := cold.getTenantMetadataWithMeta(ctx, tenantID); err != nil {
+	if err := cold.validateTenantMigrationMetadata(ctx, tenantID); err != nil {
 		return err
-	} else if !configured {
-		return fmt.Errorf("%w: migration source tenant %q has no management metadata", ErrTenantMetadataMissing, tenantID)
-	} else if metadata.TenantID != tenantID {
-		return fmt.Errorf("migration metadata tenant mismatch: want %q, got %q", tenantID, metadata.TenantID)
 	}
 	if _, _, err := cold.GetTenantConfig(ctx, tenantID); err != nil {
 		return err
@@ -249,6 +248,28 @@ func (s *tenantMigrationValidationStore) validateEncodings(ctx context.Context, 
 		if _, _, _, err := cold.rewriteTenantMigrationObject(ctx, data, key, tenantID, tenantID, prefix, prefix, nil, writerFenceRef{}); err != nil {
 			return fmt.Errorf("migration object %q: %w", key, err)
 		}
+	}
+	return nil
+}
+
+// A missing management object is valid for legacy graph reads, but cannot be a
+// migration completion state: replacement would erase the destination's status
+// and lose the source's intended lifecycle state.
+func (s *TenantStore) validateTenantMigrationMetadata(ctx context.Context, tenantID string) error {
+	ctx = withTenantMetadataOperation(ctx, "migration")
+	metadata, configured, _, err := s.getTenantMetadataWithMetaFresh(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	if metadata.Status == TenantStatusInitializing {
+		err := fmt.Errorf("%w: migration source initialization is incomplete", ErrInvalidArgument)
+		s.logTenantMetadata(ctx, "tenant_migration_rejected", tenantID, map[string]any{"reason": "metadata_initializing"}, err)
+		return err
+	}
+	if !configured {
+		err := fmt.Errorf("%w: %w: migration source tenant %q is missing management metadata; restore or initialize the source metadata before migrating", ErrInvalidArgument, ErrTenantMetadataMissing, tenantID)
+		s.logTenantMetadata(ctx, "tenant_migration_rejected", tenantID, map[string]any{"reason": "metadata_missing"}, err)
+		return err
 	}
 	return nil
 }

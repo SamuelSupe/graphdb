@@ -53,7 +53,8 @@ func TestRunGCProtectsSnapshotAndCommitsForActiveReadView(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer files.Close()
-	store := NewTenantStore(files, "test")
+	objects := &gcDeleteCountingStore{ObjectStore: files}
+	store := NewTenantStore(objects, "test")
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:1", Kind: "host"}}}, CommitOptions{}); err != nil {
 		t.Fatalf("commit 1: %v", err)
 	}
@@ -80,10 +81,32 @@ func TestRunGCProtectsSnapshotAndCommitsForActiveReadView(t *testing.T) {
 	if report.DeletedSnapshots != 0 || report.Checkpoint.DeferredFiles == 0 {
 		t.Fatalf("pinned view was not protected: %+v", report)
 	}
+	if objects.deletes.Load() != 0 {
+		t.Fatal("known pinned files reached object deletion instead of preflight deferral")
+	}
+	if report.Checkpoint.DeferredReadViews != report.Checkpoint.DeferredFiles || report.Checkpoint.DeferredRootChanges != 0 || !report.Checkpoint.ReadViewBarrier.Pending() {
+		t.Fatalf("missing read-view deferral diagnostics/barrier: %+v", report.Checkpoint)
+	}
 	for _, key := range []string{first.SnapshotKey, first.SnapshotCatalogKey, second.SnapshotKey, second.SnapshotCatalogKey} {
 		if _, err := store.Objects.Get(ctx, key); err != nil {
 			t.Fatalf("protected snapshot object %q missing: %v", key, err)
 		}
+	}
+	newerRelease, err := store.PinReadView(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer newerRelease()
+	release()
+	if report.Checkpoint.ReadViewBarrier.Pending() {
+		t.Fatal("new readers extended the old retirement barrier")
+	}
+	reclaimed, err := store.RunGC(ctx, "tenant-a", GCOptions{KeepSnapshots: 1, CleanupIndexOrphans: true})
+	if err != nil || reclaimed.DeletedSnapshots != 1 {
+		t.Fatalf("GC did not reclaim retired snapshot after the old reader finished: %+v %v", reclaimed, err)
+	}
+	if _, err := objects.Get(ctx, second.SnapshotKey); err != nil {
+		t.Fatalf("current snapshot was deleted: %v", err)
 	}
 }
 
@@ -490,6 +513,7 @@ func TestGCMarksRetainedAdjacencyWithBoundedHistoryReads(t *testing.T) {
 	}
 	defer files.Close()
 	store := NewTenantStore(files, "test")
+	defer store.ShutdownTasks(ctx)
 	store.WriteIndexRangePages = true
 	store.WriteIndexAdjacencyPages = true
 	if _, err = store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}, {ID: "host:b", Kind: "host"}}, UpsertEdges: []graph.Edge{{Type: "links", From: "host:a", To: "host:b"}}, UpsertRelationTypes: []graph.RelationType{{Name: "links", FromKind: "host", ToKind: "host", Cardinality: graph.ManyToMany}}}, CommitOptions{}); err != nil {
@@ -508,6 +532,10 @@ func TestGCMarksRetainedAdjacencyWithBoundedHistoryReads(t *testing.T) {
 		}
 	}
 	historyPrefix := store.parquetVersionRootPrefix("tenant-a")
+	// Count only GC reads after the fixture's range compactor has stopped.
+	if err := store.ShutdownTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
 	catalogs, err := files.List(ctx, historyPrefix)
 	if err != nil {
 		t.Fatal(err)

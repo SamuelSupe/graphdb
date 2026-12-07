@@ -164,7 +164,7 @@ func TestParquetCodecReflectiveFullFieldRoundTrip(t *testing.T) {
 		var meta TenantMetadata
 		pop := newReflectPopulator(nil)
 		pop.fillValue(reflect.ValueOf(&meta).Elem(), "TenantMetadata", 0)
-		meta.Status = TenantStatusDisabled
+		meta.Status = TenantStatusInitializing
 		assertAllExportedNonZero(t, reflect.ValueOf(meta), "TenantMetadata", nil)
 
 		data, err := marshalParquetTenantMetadata(ctx, meta)
@@ -501,9 +501,10 @@ func (p *reflectPopulator) next() int {
 }
 
 var (
-	timeType       = reflect.TypeOf(time.Time{})
-	filterExprType = reflect.TypeOf(query.FilterExpr{})
-	graphFieldsTyp = reflect.TypeOf(graph.Fields{})
+	timeType            = reflect.TypeOf(time.Time{})
+	filterExprType      = reflect.TypeOf(query.FilterExpr{})
+	entityConditionType = reflect.TypeOf(graph.EntityCondition{})
+	graphFieldsTyp      = reflect.TypeOf(graph.Fields{})
 )
 
 func (p *reflectPopulator) fillValue(v reflect.Value, path string, depth int) {
@@ -513,6 +514,11 @@ func (p *reflectPopulator) fillValue(v reflect.Value, path string, depth int) {
 	t := v.Type()
 	if t == timeType {
 		v.Set(reflect.ValueOf(p.base.Add(time.Duration(p.next()) * time.Second).UTC()))
+		return
+	}
+	if t == entityConditionType {
+		leaf := graph.EntityCondition{Op: "eq", Field: "status", Value: "active"}
+		v.Set(reflect.ValueOf(graph.EntityCondition{Op: "and", Field: "owner", Value: "test", Children: []graph.EntityCondition{leaf}}))
 		return
 	}
 	if t == filterExprType {
@@ -673,7 +679,7 @@ func assertAllExportedNonZeroOpts(t *testing.T, v reflect.Value, path string, sk
 				continue
 			}
 			// Leaf FilterExpr has no Children; checked at root level.
-			if rt == filterExprType && sf.Name == "Children" && strings.Count(path, "Children") >= 1 {
+			if (rt == filterExprType || rt == entityConditionType) && sf.Name == "Children" && strings.Count(path, "Children") >= 1 {
 				continue
 			}
 			assertAllExportedNonZeroOpts(t, v.Field(i), fieldPath, skip, includeNonJSON)

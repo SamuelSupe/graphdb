@@ -153,6 +153,10 @@ func (c *ReaderCache) refresh(ctx context.Context, tenantID string, markAccess b
 		loadCtx, tenantID, 0,
 		manifest, manifestMeta,
 	)
+	var entryBytes int64
+	if err == nil {
+		entryBytes = prepareReaderCacheEntryBytes(loadCtx, tenantID, loaded)
+	}
 	releaseLoad()
 	if err != nil {
 		loadDone = true
@@ -182,22 +186,14 @@ func (c *ReaderCache) refresh(ctx context.Context, tenantID string, markAccess b
 	next := cacheEntry{
 		graph: loaded.Graph, manifest: loaded.Manifest, meta: loaded.Meta,
 		cachedAt: now, expiresAt: c.expiry(now), lastAccess: lastAccess,
-		bytes: readerCacheEntryBytes(loaded),
+		bytes: entryBytes,
 	}
 	if err := c.storeEntryLocked(tenantID, next); err != nil {
 		c.mu.Unlock()
 		loadDone = true
 		if errors.Is(err, ErrReaderCacheEntryTooLarge) {
 			c.completeLoad(tenantID, load, nil, &next, startGen)
-			if !load.bypass {
-				return c.reloadAfterGenerationChange(ctx, tenantID, markAccess, load)
-			}
-			c.recordCache(tenantID, "miss_uncached")
-			c.recordVisible(tenantID, load.uncached.manifest.Version)
-			if !markAccess {
-				return nil, Manifest{}, nil
-			}
-			return cacheEntryGraph(load.uncached, false)
+			return c.reloadAfterGenerationChange(ctx, tenantID, markAccess, load)
 		}
 		c.finishLoad(tenantID, load, err)
 		return nil, Manifest{}, err
@@ -237,7 +233,13 @@ func (c *ReaderCache) reloadAfterGenerationChange(ctx context.Context, tenantID 
 		return nil, Manifest{}, err
 	}
 	if load.bypass {
-		return cacheEntryGraph(load.uncached, false)
+		entry, usable, err := c.completedLoadEntry(ctx, tenantID, 0, load)
+		if err != nil {
+			return nil, Manifest{}, err
+		}
+		if usable {
+			return cacheEntryGraph(entry, false)
+		}
 	}
 	return c.Load(ctx, tenantID)
 }
@@ -314,9 +316,11 @@ func (c *ReaderCache) PublishFromWriteCache(tenantID string) bool {
 }
 
 func (c *ReaderCache) publishGraph(tenantID string, loaded loadedGraph) bool {
+	generation := c.Store.readGeneration(tenantID)
+	entryBytes := prepareReaderCacheEntryBytes(context.Background(), tenantID, loaded)
 	now := time.Now()
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || c.Store.readGeneration(tenantID) != generation {
 		c.mu.Unlock()
 		return false
 	}
@@ -332,7 +336,7 @@ func (c *ReaderCache) publishGraph(tenantID string, loaded loadedGraph) bool {
 		cachedAt:   now,
 		expiresAt:  c.expiry(now),
 		lastAccess: now,
-		bytes:      readerCacheEntryBytes(loaded),
+		bytes:      entryBytes,
 	}
 	if err := c.storeEntryLocked(tenantID, next); err != nil {
 		// Give an existing load the already committed graph without retaining

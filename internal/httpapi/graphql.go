@@ -28,7 +28,7 @@ func (s *Server) queryGraphQL(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	release, admitErr := s.acquireQuery(r.Context(), tenantID)
 	if admitErr != nil {
-		s.observeQuery(tenantID, query.Request{Op: "graphql"}, query.Response{}, admitErr, time.Since(start))
+		s.observeQuery(r.Context(), tenantID, query.Request{Op: "graphql"}, query.Response{}, admitErr, time.Since(start))
 		status, apiError := queryErrorResponse(admitErr)
 		if status == http.StatusTooManyRequests {
 			w.Header().Set("Retry-After", "1")
@@ -48,7 +48,7 @@ func (s *Server) queryGraphQL(w http.ResponseWriter, r *http.Request) {
 	defer release()
 	plan, requestErrors := query.ParseGraphQL(body)
 	if len(requestErrors) > 0 {
-		s.observeQuery(tenantID, query.Request{Op: "graphql"}, query.Response{}, requestErrors[0], time.Since(start))
+		s.observeQuery(r.Context(), tenantID, query.Request{Op: "graphql"}, query.Response{}, requestErrors[0], time.Since(start))
 		writeJSON(w, http.StatusBadRequest, graphQLResponse{Errors: requestErrors})
 		return
 	}
@@ -70,7 +70,7 @@ func (s *Server) queryGraphQL(w http.ResponseWriter, r *http.Request) {
 		response, err = s.executeQueryAdmitted(r, tenantID, request)
 		err = normalizeQueryExecutionError(execCtx, err)
 	}
-	s.observeQuery(tenantID, request, response, err, time.Since(start))
+	s.observeQuery(r.Context(), tenantID, request, response, err, time.Since(start))
 	if err != nil {
 		status, apiError := queryErrorResponse(err)
 		writeJSON(w, http.StatusOK, graphQLResponse{

@@ -230,7 +230,7 @@ func (idx *sourcePolicyIndex) fieldPriorityFor(source, kind, field string) (int,
 }
 
 func ApplySourcePolicy(mutations Mutations, policy SourcePolicy) (Mutations, ApplyReport, error) {
-	if len(mutations.UpsertEntities) == 0 && len(mutations.SplitEntities) == 0 && len(mutations.UpsertEdges) == 0 && len(mutations.DeleteEdgeRequests) == 0 &&
+	if len(mutations.UpsertEntities) == 0 && len(mutations.ConditionalEntities) == 0 && len(mutations.SplitEntities) == 0 && len(mutations.UpsertEdges) == 0 && len(mutations.DeleteEdgeRequests) == 0 &&
 		len(mutations.DeleteEntityRequests) == 0 && len(mutations.MarkSourceStale) == 0 {
 		return mutations, ApplyReport{}, nil
 	}
@@ -250,6 +250,10 @@ func ApplySourcePolicy(mutations Mutations, policy SourcePolicy) (Mutations, App
 		applyPolicyToEntityIndexed(&mutations.UpsertEntities[i], idx)
 		report.Suppressed = append(report.Suppressed, applyFieldAliasesToEntityIndexed(&mutations.UpsertEntities[i], idx)...)
 		applyFieldPrioritiesToEntity(&mutations.UpsertEntities[i], idx)
+	}
+	mutations.ConditionalEntities = append([]ConditionalEntityMutation(nil), mutations.ConditionalEntities...)
+	for i := range mutations.ConditionalEntities {
+		applyPolicyToConditionalEntity(&mutations.ConditionalEntities[i], policy)
 	}
 	for i := range mutations.SplitEntities {
 		for j := range mutations.SplitEntities[i].Entities {
@@ -342,4 +346,9 @@ func applyPolicyToEntityDelete(request *EntityDeleteRequest, idx *sourcePolicyIn
 func applyPolicyToSourceStale(request *SourceStaleRequest, idx *sourcePolicyIndex) {
 	request.Source = strings.TrimSpace(request.Source)
 	request.SourceRank = idx.priorityFor(request.Source)
+}
+
+func applyPolicyToConditionalEntity(mutation *ConditionalEntityMutation, policy SourcePolicy) {
+	mutation.Source = strings.TrimSpace(mutation.Source)
+	mutation.SourceRank = policy.PriorityFor(mutation.Source, mutation.SourceRank)
 }

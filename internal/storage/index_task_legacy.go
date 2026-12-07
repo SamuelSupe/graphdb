@@ -114,19 +114,22 @@ func (s *TenantStore) getIndexRebuildRunningMarker(ctx context.Context, tenantID
 	return task, nil
 }
 
-func (s *TenantStore) clearIndexRebuildRunningMarker(ctx context.Context, tenantID string, taskID string) error {
-	task, err := s.getIndexRebuildRunningMarker(ctx, tenantID)
-	if errors.Is(err, ErrNotFound) {
-		return nil
+func decodeIndexRebuildRunningMarker(ctx context.Context, tenantID string, data []byte) (IndexTask, error) {
+	if !isParquetBytes(data) {
+		return IndexTask{}, fmt.Errorf("%w: only parquet index rebuild running markers are readable", errInvalidIndexTask)
 	}
-	if errors.Is(err, errInvalidIndexTask) {
-		return s.deleteTenantGenerationObject(ctx, tenantID, s.indexRebuildRunningTaskKey(tenantID))
-	}
+	task, err := decodeParquetIndexTask(ctx, data)
 	if err != nil {
-		return err
+		return IndexTask{}, fmt.Errorf("%w: %v", errInvalidIndexTask, err)
 	}
-	if task.ID != taskID {
-		return nil
+	if task.TenantID == "" || task.ID == "" {
+		return IndexTask{}, fmt.Errorf("%w: running marker task metadata is required", errInvalidIndexTask)
 	}
-	return s.deleteTenantGenerationObject(ctx, tenantID, s.indexRebuildRunningTaskKey(tenantID))
+	if task.TenantID != tenantID {
+		return IndexTask{}, fmt.Errorf("%w: running marker tenant mismatch: path tenant %q contains tenant %q", errInvalidIndexTask, tenantID, task.TenantID)
+	}
+	if task.Type != "rebuild" {
+		return IndexTask{}, fmt.Errorf("%w: running marker type %q is not rebuild", errInvalidIndexTask, task.Type)
+	}
+	return task, nil
 }

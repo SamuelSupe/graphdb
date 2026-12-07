@@ -24,8 +24,11 @@ func (w *IngestWAL) run(segments []ingestWALSegment, nextLSN uint64, totalBytes 
 		durableLSN: nextLSN - 1,
 		live:       live,
 	}
-	_, checkpointErr := os.Stat(filepath.Join(w.config.Dir, ingestWALCheckpointFile))
+	checkpointInfo, checkpointErr := os.Stat(filepath.Join(w.config.Dir, ingestWALCheckpointFile))
 	state.checkpointRequired = checkpointErr == nil
+	if checkpointErr == nil {
+		state.checkpointBytes = checkpointInfo.Size()
+	}
 	w.hasCheckpoint.Store(state.checkpointRequired)
 	err := state.openCurrent()
 	if err == nil {
@@ -60,7 +63,7 @@ func (w *IngestWAL) run(segments []ingestWALSegment, nextLSN uint64, totalBytes 
 			var err error
 			if request.checkpoint {
 				if request.generation >= w.checkpointGeneration.Load() {
-					err = state.checkpoint()
+					err = state.checkpoint(request.ctx)
 					if err == nil {
 						w.checkpointGeneration.Add(1)
 					}
@@ -70,11 +73,11 @@ func (w *IngestWAL) run(segments []ingestWALSegment, nextLSN uint64, totalBytes 
 			}
 			if errors.Is(err, ErrIngestWALFailed) {
 				w.recordError(err)
-				request.done <- err
+				request.complete(err)
 				state.failPending(err)
 				return
 			}
-			request.done <- err
+			request.complete(err)
 		case <-w.closeCh:
 			return
 		}
@@ -93,6 +96,7 @@ type ingestWALWriterState struct {
 	current            int
 	nextLSN            uint64
 	totalBytes         int64
+	checkpointBytes    int64
 	writtenLSN         uint64
 	durableLSN         uint64
 	acceptedSequence   uint64
@@ -411,10 +415,20 @@ func (s *ingestWALWriterState) rotate() error {
 	return s.persistDurableTail(s.writtenLSN)
 }
 
-func (s *ingestWALWriterState) prune(beforeLSN uint64) error {
+func (s *ingestWALWriterState) prune(beforeLSN uint64) (err error) {
 	if beforeLSN == 0 {
 		return nil
 	}
+	unlinked, unlinkedBytes := 0, int64(0)
+	defer func() {
+		if observer, ok := s.wal.config.Observer.(ingestWALStorageObserver); ok {
+			status := "ok"
+			if err != nil {
+				status = "error"
+			}
+			observer.RecordIngestWALPrune(status, unlinked, unlinkedBytes)
+		}
+	}()
 	current := s.segments[s.current]
 	if current.size > 0 && current.maxLSN < beforeLSN {
 		if err := s.rotate(); err != nil {
@@ -430,10 +444,15 @@ func (s *ingestWALWriterState) prune(beforeLSN uint64) error {
 			kept = append(kept, segment)
 			continue
 		}
-		if err := os.Remove(segment.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		deleteErr := os.Remove(segment.path)
+		if deleteErr != nil && !errors.Is(deleteErr, os.ErrNotExist) {
 			kept = append(kept, s.segments[index:]...)
-			removeErr = err
+			removeErr = deleteErr
 			break
+		}
+		if deleteErr == nil {
+			unlinked++
+			unlinkedBytes += segment.size
 		}
 		s.totalBytes -= segment.size
 		reclaimed += segment.size
@@ -500,7 +519,7 @@ func (s *ingestWALWriterState) failPending(err error) {
 		case request := <-s.wal.appendCh:
 			request.done <- ingestWALAppendResponse{err: err}
 		case request := <-s.wal.pruneCh:
-			request.done <- err
+			request.complete(err)
 		default:
 			return
 		}
@@ -529,5 +548,8 @@ func (s *ingestWALWriterState) observeState(bufferBytes int) {
 			s.writtenLSN,
 			s.durableLSN,
 		)
+		if observer, ok := s.wal.config.Observer.(ingestWALStorageObserver); ok {
+			observer.RecordIngestWALStorageState(len(s.segments), max(0, s.totalBytes-s.checkpointBytes), s.checkpointBytes)
+		}
 	}
 }

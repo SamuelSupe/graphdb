@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
-	"github.com/apache/arrow-go/v18/arrow/memory"
+
 	"github.com/apache/arrow-go/v18/parquet"
 	pqfile "github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
@@ -141,27 +141,15 @@ func ReadTableReader(ctx context.Context, source parquet.ReaderAtSeeker) (arrow.
 	if err != nil {
 		return nil, nil, err
 	}
-	pqReader, err := pqfile.NewParquetReader(source)
+	// ReadTableReader borrows its source. Closing the Parquet reader must
+	// not close a caller-owned file or object handle.
+	pqReader, err := pqfile.NewParquetReader(struct{ parquet.ReaderAtSeeker }{source})
 	if err != nil {
 		release()
 		return nil, nil, err
 	}
-	if table, ok, fastErr := readFlatTableFast(ctx, pqReader); fastErr != nil {
-		_ = pqReader.Close()
-		release()
-		return nil, nil, fastErr
-	} else if ok {
-		_ = pqReader.Close()
-		return table, release, nil
-	}
-	fileReader, err := pqarrow.NewFileReader(pqReader, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
-	if err != nil {
-		_ = pqReader.Close()
-		release()
-		return nil, nil, err
-	}
-	table, err := fileReader.ReadTable(ctx)
-	_ = pqReader.Close()
+	defer pqReader.Close()
+	table, err := ReadPreparedTable(ctx, pqReader)
 	if err != nil {
 		release()
 		return nil, nil, err
@@ -174,6 +162,10 @@ func ReadTableReader(ctx context.Context, source parquet.ReaderAtSeeker) (arrow.
 func ReadRecordReader(ctx context.Context, reader *pqarrow.FileReader, columns []int, rowGroups []int) (pqarrow.RecordReader, func(), error) {
 	release, err := AcquireDecode(ctx)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := prepareParquetPageIndexes(ctx, reader.ParquetReader(), rowGroups); err != nil {
+		release()
 		return nil, nil, err
 	}
 	recordReader, err := reader.GetRecordReader(ctx, columns, rowGroups)

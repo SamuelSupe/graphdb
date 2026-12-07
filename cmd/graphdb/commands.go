@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/SamuelSupe/graphdb/v2/internal/profiling"
+
 	"github.com/SamuelSupe/graphdb/v2/internal/bootstrap"
 	"github.com/SamuelSupe/graphdb/v2/internal/buildinfo"
 	"github.com/SamuelSupe/graphdb/v2/internal/config"
@@ -73,6 +75,9 @@ func run(args []string) (err error) {
 	if cfg.Raft.Enabled && command.kind != commandServe {
 		return fmt.Errorf("offline commands are disabled in HA mode; use the cluster HTTP API")
 	}
+	if command.kind == commandStorageCleanup {
+		return cleanupStorage(args[1:], cfg)
+	}
 	if command.kind == commandReceiptCheck {
 		return runReceiptCheck(cfg, args[1:])
 	}
@@ -95,6 +100,9 @@ func run(args []string) (err error) {
 	if command.handler == nil {
 		return fmt.Errorf("command %q is not executable", command.name)
 	}
+	// Offline commands hold the data-directory lock but do not start the
+	// ingest service. Receipt GC must inspect its WAL even in direct mode.
+	store.ConfigureOfflineReceiptGC(cfg.IngestWALDir, cfg.IngestMode == "wal")
 	return command.handler(ctx, args[1:], store)
 }
 
@@ -129,6 +137,9 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 	logOut := observability.NewBufferedLogWriter(os.Stdout, 50*time.Millisecond)
 	defer func() { _ = logOut.Close() }()
 	obs := observability.New(logOut, cfg.SlowQueryThreshold)
+	stopProfiling := profiling.Start(ctx, cfg.ServiceName, obs.Logger)
+	defer stopProfiling()
+	store.TaskLogger = obs.Logger
 	store.MetadataRecoveryLogger = obs.Logger
 	cache := storage.NewReaderCache(store, cfg.PollInterval)
 	cache.IdleTTL = cfg.ReaderCacheIdleTTL
@@ -176,23 +187,29 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		apiIngestService = ingestService
 	}
 	api := &httpapi.Server{
-		Store:                 store,
-		Cache:                 cache,
-		Mode:                  cfg.Mode,
-		AuthToken:             cfg.AuthToken,
-		AdminToken:            cfg.AdminToken,
-		RequireTenantScope:    cfg.RequireTenantScope,
-		Admission:             admission,
-		ReadAdmission:         readAdmission,
-		WriteAdmission:        writeAdmission,
-		WriteExecutionTimeout: cfg.WriteExecutionTimeout,
-		ReaderCatchupTimeout:  cfg.ReaderCatchupTimeout,
-		ReadinessTimeout:      cfg.ReadinessTimeout,
-		IngestService:         apiIngestService,
-		Observability:         obs,
-		UsageCacheTTL:         cfg.TenantUsageCacheTTL,
-		DisableUsageCache:     cfg.TenantUsageCacheTTL <= 0,
-		MaintenanceGC:         cfg.MaintenanceGC,
+		Store:                    store,
+		Cache:                    cache,
+		Mode:                     cfg.Mode,
+		AuthToken:                cfg.AuthToken,
+		AdminToken:               cfg.AdminToken,
+		RequireTenantScope:       cfg.RequireTenantScope,
+		Admission:                admission,
+		ReadAdmission:            readAdmission,
+		WriteAdmission:           writeAdmission,
+		WriteExecutionTimeout:    cfg.WriteExecutionTimeout,
+		ReaderCatchupTimeout:     cfg.ReaderCatchupTimeout,
+		ReadinessTimeout:         cfg.ReadinessTimeout,
+		IngestService:            apiIngestService,
+		Observability:            obs,
+		UsageCacheTTL:            cfg.TenantUsageCacheTTL,
+		DisableUsageCache:        cfg.TenantUsageCacheTTL <= 0,
+		MaintenanceGC:            cfg.MaintenanceGC,
+		GCWorkers:                cfg.GCWorkers,
+		IngestReceiptGCEnabled:   &cfg.IngestReceiptGCEnabled,
+		IngestReceiptMaxAge:      cfg.IngestReceiptMaxAge,
+		EmptyDirectoryGCInterval: cfg.EmptyDirectoryGCInterval,
+		EmptyDirectoryGCWorkers:  cfg.EmptyDirectoryGCWorkers,
+		CommitNoop:               cfg.CommitNoop,
 	}
 	var cluster *ha.Cluster
 	var clusterCloseOnce sync.Once
@@ -251,9 +268,12 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 	obs.Logger.Info("server_start", map[string]any{
 		"addr": cfg.Addr, "admin_addr": cfg.AdminAddr, "pprof_enabled": cfg.PprofEnabled,
 		"mode": cfg.Mode, "storage": cfg.StoreKind, "prefix": cfg.Prefix,
-		"coordination": store.CoordinationBackend(),
-		"ingest_mode":  cfg.IngestMode,
-		"otlp_enabled": cfg.OTLPEndpoint != "",
+		"coordination":            store.CoordinationBackend(),
+		"ingest_mode":             cfg.IngestMode,
+		"otlp_enabled":            cfg.OTLPEndpoint != "",
+		"commit_noop":             cfg.CommitNoop,
+		"write_cache_max_tenants": cfg.WriteCacheMaxTenants,
+		"write_cache_max_bytes":   cfg.WriteCacheMaxBytes,
 	})
 	serverErr := runStagedHTTPServers(ctx, publicServers, privateServers, httpShutdownTimeout, func() error {
 		stopBg()
@@ -280,7 +300,7 @@ func isLoopbackListenAddr(addr string) bool {
 }
 
 func newHTTPServer(cfg config.Config, api *httpapi.Server) *http.Server {
-	return newHTTPServerWithHandler(cfg.Addr, api.Handler())
+	return newHTTPServerWithHandler(cfg.Addr, api.CombinedHandler(cfg.PprofEnabled))
 }
 
 func newDataHTTPServer(cfg config.Config, api *httpapi.Server) *http.Server {
@@ -394,7 +414,11 @@ Environment:
   GRAPHDB_AUTH_TOKEN= (optional bearer token for data/API endpoints)
   GRAPHDB_ADMIN_TOKEN= (optional bearer token for admin/lifecycle endpoints)
   GRAPHDB_REQUIRE_TENANT_SCOPE=false (fail closed when X-Tenant-ID is missing)
-  GRAPHDB_PPROF_ENABLED=false (requires GRAPHDB_ADMIN_ADDR)
+  GRAPHDB_PPROF_ENABLED=false (admin listener if configured, otherwise combined listener)
+  DD_PROFILING_ENABLED=true (CPU/heap/goroutine: two one-minute batches every 15m)
+  DD_SERVICE (defaults to GRAPHDB_SERVICE_NAME, then graphdb)
+  DD_AGENT_HOST=datakit-service.datakit
+  DD_TRACE_AGENT_PORT=9529
   GRAPHDB_MODE=all
   GRAPHDB_COORDINATION=local
   GRAPHDB_READINESS_TIMEOUT=2s
@@ -434,6 +458,8 @@ Environment:
   GRAPHDB_WRITE_MAX_ENTITIES_PER_TENANT=0
   GRAPHDB_WRITE_MAX_EDGES_PER_TENANT=0
   GRAPHDB_INGEST_MODE=direct|wal
+  GRAPHDB_INGEST_RECEIPT_GC_ENABLED=true
+  GRAPHDB_INGEST_RECEIPT_MAX_AGE=12h
   GRAPHDB_INGEST_WAL_DIR=${GRAPHDB_DATA_DIR}/wal/ingest
   GRAPHDB_INGEST_WAL_DURABILITY=sync|os
   GRAPHDB_INGEST_WAL_BUFFER_BYTES=4MiB
@@ -448,6 +474,10 @@ Environment:
   GRAPHDB_SLOW_QUERY_THRESHOLD=500ms
   GRAPHDB_INDEX_HEALTH_INTERVAL=30s
   GRAPHDB_MAINTENANCE_INTERVAL=30s
+  GRAPHDB_MAINTENANCE_MAX_BYTES=1GiB
+  GRAPHDB_MAINTENANCE_MAX_CONCURRENT=8
+  GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT=4
+  GRAPHDB_GC_WORKERS=6
   GRAPHDB_MAINTENANCE_GC_MAX_DELETES=4096
   GRAPHDB_MAINTENANCE_GC_RUN_BUDGET=2s
   GRAPHDB_MAINTENANCE_GC_CONTINUATION_INTERVAL=1s
@@ -464,7 +494,11 @@ Environment:
   GRAPHDB_READER_INDEX_CACHE_ENTRIES=4096
   GRAPHDB_READER_INDEX_CACHE_MAX_BYTES=256MiB
   GRAPHDB_READER_INDEX_CACHE_DIR= (optional; disabled by default)
+  GRAPHDB_READER_ENTITY_PAGE_CACHE_ENTRIES=8192
+  GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES=1GiB
   GRAPHDB_INDEX_RANGE_PAGES=false (enable only after all readers upgrade)
+  GRAPHDB_INDEX_FLAT_LAYOUT=true (set false during mixed-version upgrades)
+  GRAPHDB_INDEX_INCREMENTAL_PACKING=false (pack new incremental secondary-index shards only)
   GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES=32MiB (legacy layout only)
   GRAPHDB_FAULT_OBJECT_READ_DELAY=0
   GRAPHDB_OTLP_ENDPOINT=http://otel-collector:4318/v1/traces

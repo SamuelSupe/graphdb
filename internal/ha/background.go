@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"sort"
 	"time"
 
@@ -338,7 +339,7 @@ func (c *Cluster) runQueuedTask(ctx context.Context) (err error) {
 		if err == nil {
 			defer source.Close()
 			finish := c.metrics.Start("maintenance_prepare")
-			input, buildErr := source.Build(workCtx, snapshotBudget)
+			input, buildErr := source.Build(storage.ReplicatedReceiptGCContext(workCtx, c.App.snapshotPendingReceipts), snapshotBudget)
 			finish(buildErr)
 			err = buildErr
 			if err == nil {
@@ -463,4 +464,8 @@ func permanentTaskPreparationError(err error) bool {
 		return status >= 400 && status < 500 && status != 408 && status != 409 && status != 429
 	}
 	return false
+}
+
+func (a *Application) buildReplicatedMaintenance(ctx context.Context, source *storage.ReplicatedMaintenanceSource) (*os.File, error) {
+	return source.Build(storage.ReplicatedReceiptGCContext(ctx, a.snapshotPendingReceipts), a.MaxSnapshotBytes)
 }

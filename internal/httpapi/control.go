@@ -14,17 +14,19 @@ import (
 )
 
 type GCRequest struct {
-	KeepSnapshots           int    `json:"keep_snapshots,omitempty"`
-	DeadLetterMaxAgeSeconds int64  `json:"deadletter_max_age_seconds,omitempty"`
-	TaskMaxAgeSeconds       int64  `json:"task_max_age_seconds,omitempty"`
-	CleanupIndexOrphans     bool   `json:"cleanup_index_orphans,omitempty"`
-	Cursor                  string `json:"cursor,omitempty"`
-	MaxDeletes              int    `json:"max_deletes,omitempty"`
-	DryRun                  bool   `json:"dry_run,omitempty"`
+	KeepSnapshots              int    `json:"keep_snapshots,omitempty"`
+	DeadLetterMaxAgeSeconds    int64  `json:"deadletter_max_age_seconds,omitempty"`
+	TaskMaxAgeSeconds          int64  `json:"task_max_age_seconds,omitempty"`
+	IngestReceiptMaxAgeSeconds int64  `json:"ingest_receipt_max_age_seconds,omitempty"`
+	CleanupIndexOrphans        bool   `json:"cleanup_index_orphans,omitempty"`
+	Cursor                     string `json:"cursor,omitempty"`
+	MaxDeletes                 int    `json:"max_deletes,omitempty"`
+	DryRun                     bool   `json:"dry_run,omitempty"`
 }
 
 type RepairRequest struct {
-	Apply bool `json:"apply,omitempty"`
+	Apply         bool `json:"apply,omitempty"`
+	AllowDataLoss bool `json:"allow_data_loss,omitempty"`
 }
 
 type ReaderFreshnessReport struct {
@@ -89,6 +91,7 @@ type ReaderFreshnessCache struct {
 	ExpiresAt  time.Time `json:"expires_at,omitempty"`
 	LastAccess time.Time `json:"last_access,omitempty"`
 	TTLMS      int64     `json:"ttl_ms,omitempty"`
+	IdleTTLMS  int64     `json:"idle_ttl_ms,omitempty"`
 }
 
 type CommitTailFreshness struct {
@@ -414,6 +417,7 @@ func (s *Server) readerFreshnessReport(r *http.Request, tenantID string) (Reader
 			ExpiresAt:  status.ExpiresAt,
 			LastAccess: status.LastAccess,
 			TTLMS:      status.TTL.Milliseconds(),
+			IdleTTLMS:  status.IdleTTL.Milliseconds(),
 		}
 		report.VisibleVersion = 0
 		report.ReaderManifestVersion = 0
@@ -503,12 +507,12 @@ func (s *Server) recoverTenant(w http.ResponseWriter, r *http.Request) {
 	defer release()
 	report, err := s.Store.RecoverTenant(ctx, tenantID)
 	if err != nil {
-		s.auditError("tenant_recovery_failed", tenantID, err, map[string]any{})
+		s.auditError(r.Context(), "tenant_recovery_failed", tenantID, err, map[string]any{})
 		writeStorageError(w, err)
 		return
 	}
 	s.invalidate(tenantID)
-	s.auditInfo("tenant_recovery_completed", tenantID, map[string]any{
+	s.auditInfo(r.Context(), "tenant_recovery_completed", tenantID, map[string]any{
 		"recovered": report.Recovered, "blocked": report.Blocked, "end_version": report.EndVersion,
 	})
 	writeJSON(w, http.StatusOK, report)
@@ -527,11 +531,11 @@ func (s *Server) integrityAudit(w http.ResponseWriter, r *http.Request) {
 	defer release()
 	report, err := s.Store.AuditIntegrity(ctx, tenantID, storage.IntegrityAuditOptions{Deep: deep})
 	if err != nil {
-		s.auditError("integrity_audit_failed", tenantID, err, map[string]any{"deep": deep})
+		s.auditError(r.Context(), "integrity_audit_failed", tenantID, err, map[string]any{"deep": deep})
 		writeStorageError(w, err)
 		return
 	}
-	s.auditInfo("integrity_audit_completed", tenantID, map[string]any{
+	s.auditInfo(r.Context(), "integrity_audit_completed", tenantID, map[string]any{
 		"status": report.Status, "issues": len(report.Issues), "objects": report.Objects, "bytes": report.Bytes, "deep": deep,
 	})
 	writeJSON(w, http.StatusOK, report)
@@ -550,22 +554,29 @@ func (s *Server) repairTenant(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "repair apply is disabled in reader mode")
 		return
 	}
+	if request.AllowDataLoss && !request.Apply {
+		writeError(w, http.StatusBadRequest, "allow_data_loss requires apply=true")
+		return
+	}
 	ctx, release, ok := s.enterMaintenanceContext(w, r.Context(), tenantID)
 	if !ok {
 		return
 	}
 	defer release()
-	report, err := s.Store.RepairTenant(ctx, tenantID, storage.RepairOptions{Apply: request.Apply})
+	report, err := s.Store.RepairTenant(ctx, tenantID, storage.RepairOptions{
+		Apply:         request.Apply,
+		AllowDataLoss: request.AllowDataLoss,
+	})
 	if err != nil {
-		s.auditError("tenant_repair_failed", tenantID, err, map[string]any{"apply": request.Apply})
+		s.auditError(r.Context(), "tenant_repair_failed", tenantID, err, map[string]any{"apply": request.Apply, "allow_data_loss": request.AllowDataLoss})
 		writeStorageError(w, err)
 		return
 	}
 	if request.Apply {
 		s.invalidate(tenantID)
 	}
-	s.auditInfo("tenant_repair_completed", tenantID, map[string]any{
-		"apply": request.Apply, "status": report.Status, "issues": len(report.Issues), "remaining_issues": len(report.RemainingIssues), "actions": len(report.Actions),
+	s.auditInfo(r.Context(), "tenant_repair_completed", tenantID, map[string]any{
+		"apply": request.Apply, "allow_data_loss": request.AllowDataLoss, "status": report.Status, "issues": len(report.Issues), "remaining_issues": len(report.RemainingIssues), "actions": len(report.Actions),
 	})
 	writeJSON(w, http.StatusOK, report)
 }
@@ -586,11 +597,11 @@ func (s *Server) cleanupCommits(w http.ResponseWriter, r *http.Request) {
 	defer release()
 	report, err := s.Store.CleanupCommits(ctx, tenantID)
 	if err != nil {
-		s.auditError("commit_cleanup_failed", tenantID, err, map[string]any{})
+		s.auditError(r.Context(), "commit_cleanup_failed", tenantID, err, map[string]any{})
 		writeStorageError(w, err)
 		return
 	}
-	s.auditInfo("commit_cleanup_completed", tenantID, map[string]any{
+	s.auditInfo(r.Context(), "commit_cleanup_completed", tenantID, map[string]any{
 		"deleted": report.Deleted, "kept_future": report.KeptFuture, "invalid_keys": len(report.InvalidKeys),
 	})
 	writeJSON(w, http.StatusOK, report)
@@ -613,6 +624,10 @@ func (s *Server) runGC(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "keep_snapshots, deadletter_max_age_seconds, task_max_age_seconds, and max_deletes must be non-negative")
 		return
 	}
+	if request.IngestReceiptMaxAgeSeconds < 0 || request.IngestReceiptMaxAgeSeconds > storage.MaxIngestReceiptMaxAgeSeconds {
+		writeError(w, http.StatusBadRequest, "ingest_receipt_max_age_seconds is outside the supported duration range")
+		return
+	}
 	if request.DeadLetterMaxAgeSeconds > storage.MaxDurationSeconds || request.TaskMaxAgeSeconds > storage.MaxDurationSeconds {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("deadletter_max_age_seconds and task_max_age_seconds must be at most %d", storage.MaxDurationSeconds))
 		return
@@ -627,22 +642,24 @@ func (s *Server) runGC(w http.ResponseWriter, r *http.Request) {
 		KeepSnapshots:       request.KeepSnapshots,
 		DeadLetterMaxAge:    time.Duration(request.DeadLetterMaxAgeSeconds) * time.Second,
 		TaskMaxAge:          time.Duration(request.TaskMaxAgeSeconds) * time.Second,
+		IngestReceiptMaxAge: time.Duration(request.IngestReceiptMaxAgeSeconds) * time.Second,
 		CleanupIndexOrphans: request.CleanupIndexOrphans,
 		CheckpointCursor:    request.Cursor,
 		MaxDeletes:          request.MaxDeletes,
 		DryRun:              request.DryRun,
 	})
 	if err != nil {
-		s.auditError("gc_failed", tenantID, err, map[string]any{})
+		s.auditError(r.Context(), "gc_failed", tenantID, err, map[string]any{})
 		writeStorageError(w, err)
 		return
 	}
-	s.auditInfo("gc_completed", tenantID, map[string]any{
-		"manifest_version":      report.ManifestVersion,
-		"deleted_snapshots":     report.DeletedSnapshots,
-		"deleted_deadletters":   report.DeletedDeadLetters,
-		"deleted_commits":       report.CommitCleanup.Deleted,
-		"index_cleanup_attempt": report.IndexCleanupAttempt,
+	s.auditInfo(r.Context(), "gc_completed", tenantID, map[string]any{
+		"manifest_version":        report.ManifestVersion,
+		"deleted_snapshots":       report.DeletedSnapshots,
+		"deleted_deadletters":     report.DeletedDeadLetters,
+		"deleted_ingest_receipts": report.DeletedIngestReceipts,
+		"deleted_commits":         report.CommitCleanup.Deleted,
+		"index_cleanup_attempt":   report.IndexCleanupAttempt,
 	})
 	writeJSON(w, http.StatusOK, report)
 }

@@ -15,7 +15,9 @@ import (
 func (s *IngestService) Accept(ctx context.Context, tenantID string, request IngestRequest) (acceptance IngestAcceptance, err error) {
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.ingest.accept", tenantTraceAttr(tenantID))
 	defer func() { endStorageSpan(span, err) }()
+	_, prepareSpan := startStorageSpan(ctx, "graphdb.storage.ingest.accept.prepare", tenantTraceAttr(tenantID))
 	request, err = PrepareIngestRequest(tenantID, request)
+	endStorageSpan(prepareSpan, err)
 	if err != nil {
 		return IngestAcceptance{}, err
 	}
@@ -25,6 +27,17 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 			return IngestAcceptance{}, err
 		}
 		defer release()
+	}
+	if store, ok := s.store.(interface {
+		EnsureTenantWritable(context.Context, string) error
+	}); ok {
+		// Disabled/deleted tenants retain the existing persisted-replay path;
+		// flush rejects any new mutation. Missing/incomplete controls must not
+		// admit new WAL work that cannot be safely interpreted.
+		if err := store.EnsureTenantWritable(ctx, tenantID); err != nil &&
+			!errors.Is(err, ErrTenantDisabled) && !errors.Is(err, ErrTenantDeleted) {
+			return IngestAcceptance{}, err
+		}
 	}
 	span.SetAttributes(
 		attribute.String("graphdb.ingest.source", request.Source),
@@ -262,10 +275,13 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 			s.config.Logger.Info("ingest_wal_accepted", fields)
 		}
 
+		_, enqueueSpan := startStorageSpan(ctx, "graphdb.storage.ingest.accept.enqueue", tenantTraceAttr(tenantID))
 		select {
 		case s.enqueueCh <- pending:
+			endStorageSpan(enqueueSpan, nil)
 			return accepted, nil
 		case <-s.runCtx.Done():
+			endStorageSpan(enqueueSpan, nil)
 			return accepted, nil
 		}
 	}

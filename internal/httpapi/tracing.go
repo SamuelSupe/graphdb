@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
@@ -38,19 +39,7 @@ func commitRequestAttributes(request CommitRequest) []attribute.KeyValue {
 }
 
 func mutationAttributes(mutations graph.Mutations) []attribute.KeyValue {
-	total := len(mutations.UpsertCITypes) +
-		len(mutations.DeleteCITypes) +
-		len(mutations.UpsertRelationTypes) +
-		len(mutations.DeleteRelationTypes) +
-		len(mutations.UpsertEntities) +
-		len(mutations.DeleteEntities) +
-		len(mutations.DeleteEntityRequests) +
-		len(mutations.MarkSourceStale) +
-		len(mutations.UpsertEdges) +
-		len(mutations.DeleteEdges) +
-		len(mutations.DeleteEdgeRequests) +
-		len(mutations.MergeEntities) +
-		len(mutations.SplitEntities)
+	total := mutationCount(mutations)
 	return []attribute.KeyValue{
 		attribute.Int("graphdb.mutations.total", total),
 		attribute.Int("graphdb.mutations.upsert_ci_types", len(mutations.UpsertCITypes)),
@@ -58,6 +47,7 @@ func mutationAttributes(mutations graph.Mutations) []attribute.KeyValue {
 		attribute.Int("graphdb.mutations.upsert_relation_types", len(mutations.UpsertRelationTypes)),
 		attribute.Int("graphdb.mutations.delete_relation_types", len(mutations.DeleteRelationTypes)),
 		attribute.Int("graphdb.mutations.upsert_entities", len(mutations.UpsertEntities)),
+		attribute.Int("graphdb.mutations.conditional_entities", len(mutations.ConditionalEntities)),
 		attribute.Int("graphdb.mutations.delete_entities", len(mutations.DeleteEntities)),
 		attribute.Int("graphdb.mutations.delete_entity_requests", len(mutations.DeleteEntityRequests)),
 		attribute.Int("graphdb.mutations.mark_source_stale", len(mutations.MarkSourceStale)),
@@ -92,6 +82,16 @@ func queryRequestTraceAttributes(request query.Request) []attribute.KeyValue {
 		attribute.Bool("graphdb.query.where_expr_present", request.WhereExpr != nil),
 		attribute.Bool("graphdb.query.edge_where_expr_present", request.EdgeWhereExpr != nil),
 		attribute.Bool("graphdb.query.profile", request.Profile),
+	}
+}
+
+func setEffectiveQueryFreshnessTraceAttributes(ctx context.Context, span trace.Span, target readTarget) {
+	attrs := []attribute.KeyValue{
+		attribute.Bool("graphdb.query.allow_stale", target.AllowStale),
+	}
+	setAPITraceAttributes(ctx, attrs...)
+	if span != nil {
+		span.SetAttributes(attrs...)
 	}
 }
 

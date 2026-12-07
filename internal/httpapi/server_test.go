@@ -179,25 +179,11 @@ func TestHTTPCompactRejectsWhenMaintenanceCapacityIsBusy(t *testing.T) {
 	}
 }
 
-func TestHTTPPprofEnabledOnlyOnAdminHandler(t *testing.T) {
-	handler := (&Server{Mode: "all"}).AdminHandler(true)
-	heap := httptest.NewRecorder()
-	handler.ServeHTTP(heap, httptest.NewRequest(http.MethodGet, "/debug/pprof/heap?debug=1", nil))
-	if heap.Code != http.StatusOK || !strings.Contains(heap.Body.String(), "heap profile:") {
-		t.Fatalf("pprof heap status=%d body=%s", heap.Code, heap.Body.String())
-	}
-	symbol := httptest.NewRecorder()
-	handler.ServeHTTP(symbol, httptest.NewRequest(http.MethodPost, "/debug/pprof/symbol", strings.NewReader("")))
-	if symbol.Code != http.StatusOK {
-		t.Fatalf("pprof symbol status=%d, want 200", symbol.Code)
-	}
-}
-
 func TestHTTPDataAndAdminRouteSeparation(t *testing.T) {
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
 	api := &Server{Store: store, Mode: "all"}
 
-	for _, path := range []string{"/metrics", "/v1/diagnostics"} {
+	for _, path := range []string{"/v1/metrics", "/v1/diagnostics"} {
 		response := httptest.NewRecorder()
 		api.DataHandler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
 		if response.Code != http.StatusNotFound {
@@ -2259,5 +2245,72 @@ func TestQueryBudgetExpiresAfterFirstStreamFrame(t *testing.T) {
 	var apiErr *sdk.APIError
 	if !errors.As(stream.Err(), &apiErr) || apiErr.Code != string(ErrorCodeRequestTimeout) {
 		t.Fatalf("incomplete query: %v", stream.Err())
+	}
+}
+
+func TestHTTPPprofEnabledOnAdminHandler(t *testing.T) {
+	handler := (&Server{Mode: "all"}).AdminHandler(true)
+	heap := httptest.NewRecorder()
+	handler.ServeHTTP(heap, httptest.NewRequest(http.MethodGet, "/debug/pprof/heap?debug=1", nil))
+	if heap.Code != http.StatusOK || !strings.Contains(heap.Body.String(), "heap profile:") {
+		t.Fatalf("pprof heap status=%d body=%s", heap.Code, heap.Body.String())
+	}
+	symbol := httptest.NewRecorder()
+	handler.ServeHTTP(symbol, httptest.NewRequest(http.MethodPost, "/debug/pprof/symbol", strings.NewReader("")))
+	if symbol.Code != http.StatusOK {
+		t.Fatalf("pprof symbol status=%d, want 200", symbol.Code)
+	}
+}
+
+func TestHTTPQueryEmptyGraphWithIndexDefinitionsReturnsZeroAggregates(t *testing.T) {
+	ctx := context.Background()
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	ciTypes := make([]graph.CIType, 15)
+	for index := range ciTypes {
+		ciTypes[index] = graph.CIType{
+			Name: fmt.Sprintf("kind-%d", index),
+			Fields: map[string]graph.FieldSpec{
+				"name": {Type: "string", Indexed: true},
+			},
+		}
+	}
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
+		UpsertCITypes: ciTypes,
+	}, storage.CommitOptions{}); err != nil {
+		t.Fatalf("commit types: %v", err)
+	}
+	catalog, err := store.RebuildIndexes(ctx, "tenant-a")
+	if err != nil {
+		t.Fatalf("rebuild indexes: %v", err)
+	}
+	manifest, err := store.CurrentManifest(ctx, "tenant-a")
+	if err != nil {
+		t.Fatalf("current manifest: %v", err)
+	}
+	if catalog.Version != manifest.Version || len(catalog.Indexes) != 15 || len(catalog.EntityPages) != 0 {
+		t.Fatalf("catalog = %#v, manifest version = %d", catalog, manifest.Version)
+	}
+
+	handler := (&Server{Store: store, Mode: "all"}).Handler()
+	rr := serveJSON(handler, http.MethodPost, "/v1/query", "tenant-a", query.Request{
+		Op: "match",
+		Aggregate: []query.Aggregation{
+			{Name: "catalog_total", Op: "count"},
+			{Name: "catalog_by_kind", Op: "count_by", Field: "kind"},
+		},
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("query status = %d body=%s", rr.Code, rr.Body.String())
+	}
+	var response query.Response
+	if err := json.Unmarshal(rr.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(response.Results) != 0 || response.Aggregates["catalog_total"] != float64(0) {
+		t.Fatalf("response = %#v, want empty results and zero count", response)
+	}
+	byKind, ok := response.Aggregates["catalog_by_kind"].(map[string]any)
+	if !ok || len(byKind) != 0 {
+		t.Fatalf("catalog_by_kind = %#v, want empty counts", response.Aggregates["catalog_by_kind"])
 	}
 }

@@ -137,6 +137,8 @@ func TestReaderCacheCachedReadOnlyGraphMissDoesNotLoad(t *testing.T) {
 func TestReaderCacheReusesExactWriteCacheForCatchupAndKeepsPublicResultsIsolated(t *testing.T) {
 	ctx := context.Background()
 	objects, store, cache, _ := newReaderCacheWriteReuseFixture(t)
+	observer := &testCacheObserver{}
+	cache.Observer = observer
 	objects.Reset()
 
 	loaded, manifest, err := cache.LoadAtLeast(ctx, "tenant-a", 2)
@@ -281,6 +283,8 @@ func TestReaderCacheWriteCacheReuseRequiresExactManifest(t *testing.T) {
 			if err := tc.prep(ctx, store, old); err != nil {
 				t.Fatalf("prepare %s: %v", tc.name, err)
 			}
+			observer := &testCacheObserver{}
+			cache.Observer = observer
 			objects.Reset()
 			loaded, manifest, err := cache.LoadAtLeast(ctx, "tenant-a", 2)
 			if err != nil {
@@ -297,6 +301,12 @@ func TestReaderCacheWriteCacheReuseRequiresExactManifest(t *testing.T) {
 			}
 			if got := objects.CountContains("manifest.parquet"); got == 0 {
 				t.Fatalf("%s skipped the authoritative manifest read", tc.name)
+			}
+			if observer.cache["tenant-a\x00incremental"] != 1 || observer.cache["tenant-a\x00committed_graph_reuse"] != 0 {
+				t.Fatalf("cache events after %s = %#v, want incremental replay when write cache cannot be reused", tc.name, observer.cache)
+			}
+			if reads := objects.CountContains("/snapshots/"); reads != 0 {
+				t.Fatalf("fallback after %s read %d snapshot objects, want incremental replay only", tc.name, reads)
 			}
 		})
 	}

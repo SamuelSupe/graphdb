@@ -163,7 +163,7 @@ class Cluster:
                   'graphdb_disk_sync_failures_total': 0,
                   'graphdb_disk_sync_seconds_total': 0}
         for i in range(1, self.replicas+1):
-            req = urllib.request.Request(f'http://127.0.0.1:{port+i}/metrics',
+            req = urllib.request.Request(f'http://127.0.0.1:{port+i}/v1/metrics',
                 headers={'Authorization': 'Bearer ' + TOKEN})
             with urllib.request.urlopen(req, timeout=30) as response:
                 sample = {}
@@ -195,7 +195,7 @@ class Cluster:
         rounds_known = True
         unbatched_known = True
         for i in range(1, self.replicas+1):
-            req = urllib.request.Request(f'http://127.0.0.1:{port+i}/metrics',
+            req = urllib.request.Request(f'http://127.0.0.1:{port+i}/v1/metrics',
                 headers={'Authorization': 'Bearer ' + TOKEN})
             with urllib.request.urlopen(req, timeout=30) as response:
                 lines = response.read().decode().splitlines()

@@ -78,7 +78,7 @@ func (s *TenantStore) PersistIngestAttemptFailure(
 		tenantID, ownerID, request.Source, request.CollectorID, request.BatchID,
 	)
 	for attempt := 0; attempt < s.retryCount(); attempt++ {
-		existing, meta, loadErr := s.loadIngestRecordWithMeta(ctx, key)
+		existing, meta, loadErr := s.loadIngestRecordWithMeta(withExpectedObjectNotFound(ctx), key)
 		if errors.Is(loadErr, ErrNotFound) {
 			meta = ObjectMeta{Key: key}
 		} else if loadErr != nil {
@@ -112,7 +112,7 @@ func (s *TenantStore) ResolveIngestAttemptFailure(
 		tenantID, ownerID, request.Source, request.CollectorID, request.BatchID,
 	)
 	for attempt := 0; attempt < s.retryCount(); attempt++ {
-		existing, meta, loadErr := s.loadIngestRecordWithMeta(ctx, key)
+		existing, meta, loadErr := s.loadIngestRecordWithMeta(withExpectedObjectNotFound(ctx), key)
 		if errors.Is(loadErr, ErrNotFound) {
 			return nil
 		}
@@ -131,11 +131,11 @@ func (s *TenantStore) ResolveIngestAttemptFailure(
 		if existing.FinishedAt.After(finished) {
 			return nil
 		}
-		deleteErr := s.Objects.DeleteConditional(ctx, key, PutCondition{IfMatch: meta.ETag})
+		deleteErr := s.Objects.DeleteConditional(withExpectedObjectNotFound(ctx), key, PutCondition{IfMatch: meta.ETag})
 		if errors.Is(deleteErr, ErrConditionalDeleteUnsupported) {
 			// A stable owner ID has one WAL writer and serializes attempts for an
 			// identity, so stores without conditional DELETE can safely fall back.
-			deleteErr = s.Objects.Delete(ctx, key)
+			deleteErr = s.Objects.Delete(withExpectedObjectNotFound(ctx), key)
 		}
 		if deleteErr == nil || errors.Is(deleteErr, ErrNotFound) {
 			return nil

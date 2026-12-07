@@ -67,6 +67,12 @@ curl -fsS http://127.0.0.1:8080/v1/cluster/shards \
 
 ## 迁移已有租户
 
+迁移要求源租户具有有效的管理元数据 `metadata.parquet`，并保留其中的生命周期状态。
+缺失元数据会在源端导出或目标端安装校验时被拒绝，不能以默认 `active` 补齐。
+目标端拒绝这类输入时返回迁移冲突，不替换图数据、租户代次和清理标记。
+检查 `move.error`；先核实并恢复源端元数据再重试，或在目录切换前取消迁移。
+历史租户的处理方式见[租户管理](user/tenant-config.zh-CN.md)。
+
 扩容后通过显式迁移释放旧组容量；不会自动搬动已有租户。
 
 ```sh
@@ -125,7 +131,7 @@ curl -fsS -X POST http://127.0.0.1:8080/v1/cluster/moves/demo/cancel \
 | `POST /v1/cluster/shards/{id}/resume` | 无 | `202`，恢复新分配和迁入 |
 | `POST /v1/cluster/shards/{id}/unregister` | 无 | `202`，注销已排空的 draining 组；仍有归属或迁移关联时返回 `409` |
 
-无管理令牌返回 `401`；冲突返回 `409`，`shard_conflict` 表示位置或操作冲突，`shard_epoch_changed` 表示数据组隔离了过期请求；`shard_unavailable` 通常为 `503`。图 API 的业务错误继续由所属组返回。节点 `/metrics` 单独采集，入口没有聚合指标；入口 readiness 在成功验证目录身份且仍有回退期限内的已知位置时保持可用；否则需要探测目录。`/health` 可报告 `status=degraded` 和 `catalog_unavailable`。readiness 不证明所有数据组可用，也不保证未知租户可定位。
+无管理令牌返回 `401`；冲突返回 `409`，`shard_conflict` 表示位置或操作冲突，`shard_epoch_changed` 表示数据组隔离了过期请求；`shard_unavailable` 通常为 `503`。图 API 的业务错误继续由所属组返回。节点 `/v1/metrics` 单独采集，入口没有聚合指标；入口 readiness 在成功验证目录身份且仍有回退期限内的已知位置时保持可用；否则需要探测目录。`/health` 可报告 `status=degraded` 和 `catalog_unavailable`。readiness 不证明所有数据组可用，也不保证未知租户可定位。
 
 租户 clone 将目标分配到源组，之后可单独迁移；已在其他组的 clone 目标返回冲突。restore-drill 仅允许清理临时目标，禁止 `cleanup=false` 留下未分配数据。备份、恢复和维护仍按租户路由，沿用 [单组 Raft 的限制](raft-ha.zh-CN.md)。
 

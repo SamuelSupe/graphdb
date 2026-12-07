@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
 )
 
 const ingestRecordProbeConcurrency = 4
@@ -333,7 +335,7 @@ func (s *TenantStore) loadMatchingIngestRecord(ctx context.Context, tenantID str
 			return IngestBatchRecord{}, false, nil
 		}
 	}
-	record, _, err := s.loadIngestRecordWithMeta(ctx, key)
+	record, _, err := s.loadIngestRecordWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return IngestBatchRecord{}, false, nil
 	}
@@ -366,7 +368,7 @@ func (s *TenantStore) loadMatchingIngestIdempotencyRecord(ctx context.Context, t
 			return IngestBatchRecord{}, false, nil
 		}
 	}
-	record, _, err := s.loadIngestRecordWithMeta(ctx, key)
+	record, _, err := s.loadIngestRecordWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return IngestBatchRecord{}, false, nil
 	}
@@ -567,22 +569,8 @@ func (s *TenantStore) loadIngestRecordWithMeta(ctx context.Context, key string) 
 }
 
 func ingestRecordSameResult(stored IngestBatchRecord, incoming IngestBatchRecord) bool {
-	if !ingestRecordRequestEqual(stored.Request, incoming.Request) {
-		return false
-	}
-	stored.Result = canonicalStoredIngestResult(stored.Result)
-	incoming.Result = canonicalStoredIngestResult(incoming.Result)
-	stored.Result.SkipReason = ""
-	incoming.Result.SkipReason = ""
-	storedResult, err := json.Marshal(stored.Result)
-	if err != nil {
-		return false
-	}
-	incomingResult, err := json.Marshal(incoming.Result)
-	if err != nil {
-		return false
-	}
-	return bytes.Equal(storedResult, incomingResult)
+	return ingestRecordRequestEqual(stored.Request, incoming.Request) &&
+		storedIngestResultsEqual(stored.Result, incoming.Result)
 }
 
 func canonicalStoredIngestResult(result IngestResult) IngestResult {
@@ -626,11 +614,13 @@ func ingestRecordRequestEqual(stored IngestRequest, incoming IngestRequest) bool
 	if incoming.FailureMode == "" {
 		incoming.FailureMode = IngestFailureModeBestEffort
 	}
-	storedJSON, err := json.Marshal(stored)
+	// Parquet stores typed entity and edge timestamps in UTC. Compare the
+	// same representation when replaying the original accepted request.
+	storedJSON, err := json.Marshal(codec.IngestRequestTimesUTC(stored))
 	if err != nil {
 		return false
 	}
-	incomingJSON, err := json.Marshal(incoming)
+	incomingJSON, err := json.Marshal(codec.IngestRequestTimesUTC(incoming))
 	if err != nil {
 		return false
 	}
@@ -641,4 +631,20 @@ func ingestRecordRequestEqualIgnoringBatch(stored IngestRequest, incoming Ingest
 	stored.BatchID = ""
 	incoming.BatchID = ""
 	return ingestRecordRequestEqual(stored, incoming)
+}
+
+func storedIngestResultsEqual(stored, incoming IngestResult) bool {
+	stored = canonicalStoredIngestResult(stored)
+	incoming = canonicalStoredIngestResult(incoming)
+	stored.SkipReason = ""
+	incoming.SkipReason = ""
+	storedResult, err := json.Marshal(stored)
+	if err != nil {
+		return false
+	}
+	incomingResult, err := json.Marshal(incoming)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(storedResult, incomingResult)
 }

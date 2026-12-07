@@ -51,18 +51,12 @@ func parseCursor(raw string) (cursorState, error) {
 	return cursor, nil
 }
 
-func validateCursor(cursor cursorState, version int64, request Request) error {
-	return validateCursorWithBudget(cursor, version, request, nil)
+func validateCursor(cursor cursorState, request Request) error {
+	return validateCursorWithBudget(cursor, request, nil)
 }
 
-func validateCursorWithBudget(cursor cursorState, version int64, request Request, budget *budget) error {
-	if cursor.Legacy && (request.MinVersion <= 0 || request.MinVersion != version) {
-		return fmt.Errorf("%w: numeric cursor requires min_version equal to the graph version", ErrInvalid)
-	}
-	if cursor.Version != 0 && cursor.Version != version {
-		return fmt.Errorf("%w: cursor version %d does not match graph version %d", ErrInvalid, cursor.Version, version)
-	}
-	if cursor.Version != 0 && cursor.Query != budget.queryHash(request) {
+func validateCursorWithBudget(cursor cursorState, request Request, budget *budget) error {
+	if cursor.Query != "" && cursor.Query != budget.queryHash(request) {
 		return fmt.Errorf("%w: cursor query does not match request", ErrInvalid)
 	}
 	if cursor.Order != "" && request.Op != "match" {

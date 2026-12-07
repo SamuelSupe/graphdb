@@ -87,11 +87,15 @@ func (s *TenantStore) setCachedReverseIndexCatalog(
 	catalog ReverseIndexCatalog,
 	meta ObjectMeta,
 ) {
-	s.setReverseIndexCatalogCacheEntry(tenantID, cachedReverseIndexCatalog{
+	entry := cachedReverseIndexCatalog{
 		catalog: copyReverseIndexCatalog(catalog),
 		meta:    meta,
 		checked: time.Now(),
-	})
+	}
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	delete(s.reverseIndexCatalogLoads, tenantID)
+	s.setReverseIndexCatalogCacheEntryLocked(tenantID, entry)
 }
 
 func (s *TenantStore) setReverseIndexCatalogCacheEntry(
@@ -128,4 +132,9 @@ func copyReverseIndexCatalog(
 			append([]IndexObject(nil), catalog.EdgeShards[i].Objects...)
 	}
 	return catalog
+}
+
+func (s *TenantStore) invalidateReverseIndexCatalogLocked(tenantID string) {
+	delete(s.reverseIndexCatalogCache, tenantID)
+	delete(s.reverseIndexCatalogLoads, tenantID)
 }

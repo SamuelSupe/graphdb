@@ -83,6 +83,7 @@ func (s *IngestService) flushTenantGroup(items []*ingestPending) []*ingestPendin
 	firstLSN, lastLSN := ingestPendingLSNRange(items)
 	started := time.Now()
 	flushCtx, span := startIngestFlushSpan(s.runCtx, tenantID, items)
+	s.recordIngestFlushSpan(items, span, "data")
 	var (
 		stats    IngestBatchStats
 		flushErr error

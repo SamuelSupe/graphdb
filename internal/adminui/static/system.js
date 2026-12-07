@@ -85,7 +85,7 @@ export async function clusterPage(ctx) {
     else if (action === 'transfer') await confirmRequest(ctx, 'transfer', 'raft', '/raft/transfer', { target: 0 }, { destructive: true, resource: settings.clusterID, after: load });
     else if (action === 'barrier') await confirmRequest(ctx, 'barrier', 'raft', '/raft/upgrade/barrier', undefined, { after: load });
     else if (action.startsWith('raft-')) await confirmRequest(ctx, action.slice(5), 'raft', '/raft/' + action.slice(5), undefined, { destructive: action === 'raft-drain', resource: settings.clusterID, after: load });
-    else if (action === 'router-metrics') ctx.result(await ctx.get('router', '/metrics', { raw: true }));
+    else if (action === 'router-metrics') ctx.result(await ctx.get('router', '/v1/metrics', { raw: true }));
     else if (action === 'router-drain' || action === 'router-resume') await confirmRequest(ctx, action.slice(7), 'router', '/v1/router/' + action.slice(7), undefined, { destructive: action === 'router-drain', resource: 'router', after: load });
   };
   await load();

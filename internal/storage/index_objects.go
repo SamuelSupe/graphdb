@@ -1,9 +1,11 @@
 package storage
 
 func firstIndexObjectKey(objects []IndexObject, role string, fallback string) string {
-	object, ok := firstIndexObject(objects, role, IndexObject{Key: fallback})
+	// Catalogs without explicit object keys predate flat writes. Their implicit
+	// paths remain nested regardless of this process's current write policy.
+	object, ok := firstIndexObject(objects, role, IndexObject{})
 	if !ok {
-		return fallback
+		return logicalParquetObjectKey(fallback)
 	}
 	return object.Key
 }

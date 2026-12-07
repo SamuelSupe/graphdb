@@ -66,6 +66,70 @@ curl -sS -X POST "$WRITER/v1/tasks/<task-id>/retry" -H 'X-Tenant-ID: demo'
 源文件并安全构造 task 参数。task checkpoint 记录源位置、批次号、计数和
 问题样本，使 retry 可以在保持稳定 batch identity 的前提下恢复。
 
+### 索引重建任务恢复
+
+使用对象存储协调时，属于当前 writer 的旧式索引重建任务，只有本机 worker
+仍在登记表中（包括排队和清理阶段）才算存活。有效的 writer 租约不能让已退出
+的任务继续保持运行状态。在该 writer 上查询任务或检查写入背压时，只要存储
+可用，就会自动将孤儿任务标记为 `failed` 并清理运行标记；StatefulSet 重启后
+复用实例 ID 的情况也适用。远端 owner 仍按 writer 租约判断，PostgreSQL 协调
+仍按任务级租约判断。
+
+`finished_at` 在任务收尾时设置，不再在 backfill 进入 cleanup 时提前填写。
+终态持久化失败会记录 `index_rebuild_task_finalize_failed`，孤儿任务恢复记录
+`index_rebuild_task_recovered` 或 `index_rebuild_task_recovery_failed`，日志包含
+租户和任务 ID。运行标记删除失败记录 `index_rebuild_marker_cleanup_failed`。
+
+旧式索引任务（`result.legacy_index_task=true`）不支持统一的 cancel 接口，
+retry 也要求任务已经失败或取消。不要通过删除 WAL 文件解除阻塞。更新 writer
+后，应核对任务状态及 WAL 待处理记录是否减少；其他背压原因仍可能阻止写入推进。这项恢复逻辑不需要升级
+SDK，也不改变 WAL 格式。
+
+### 自动恢复的优先级与边界
+
+启用 writer 后台维护（`GRAPHDB_MAINTENANCE_INTERVAL > 0`）时，WAL 遇到
+`commit_tail_too_long` 会通知独立的串行恢复 worker；最多合并保留 256 个
+租户/原因通知，commit tail 优先，周期扫描负责溢出和重启后的兜底。
+恢复遵守租户 `maintenance.auto_compact` 和现有维护并发限制，只压实已发布
+数据；成功后立即唤醒 WAL flush。持续失败的 tail 重试采用递增退避，通常上限
+30 秒（若原始重试间隔更长则保留该间隔），新到批次不会绕过此退避。
+
+活跃租户仍会检查索引缺口，不再因持续 ingest 永久跳过。自动重建继续遵守
+`indexes.auto_rebuild` / `rebuild_on_stale`，每个 server 最多一个未结束的自动
+重建任务，失败冷却 5 分钟，成功后同租户至少冷却 1 分钟。仍使用现有任务、
+租约和发布校验；排队/运行中的重建仍可能对该租户写入施加背压。
+每次租户维护预算为 2 分钟，新建自动重建任务预算为 5 分钟（含排队），
+手动任务时限不变；超大租户可通过手动重建处理。
+
+索引重建的反向索引构建和不可变对象上传在租户发布锁外执行；取得锁后仍须
+重新校验 manifest、索引定义和写入所有权，再条件发布目录。重建后的同步 GC
+清理单独限制为 5 秒，避免扫描历史对象占用整个重建预算。清理超时不撤销已发布
+的索引，任务可以是 `succeeded` 且 `error` 包含 `index cleanup failed`；尚未清理
+的对象继续保留，由后续常规 GC 回收。该预算不改变独立 GC 接口的执行时限。
+
+已接收的 WAL 批次在等待租户锁之前检查索引/GC 任务，遇到维护背压保留记录并
+沿用原有重试调度；取得锁后仍做完整校验。多提交批次按批次开始时的图版本更新
+正向和反向索引，不再假定每批只推进一个版本。已有索引缺口仍需后台重建恢复。
+终态运行标记使用同一次读取的 task ID 和 ETag 条件删除，避免误删新任务。
+
+查询缓存跨目录版本复用未变化的不可变索引对象，仍隔离租户、内容哈希和 schema，
+保留 ETag 重新验证、版本边界和原有容量限制；不复用可变旧式路径。
+新增 `graphdb.storage.index_rebuild.task`、`index_rebuild.lock_wait`、
+`index_rebuild.publish`、`index_rebuild.cleanup`、`gc.lock_wait` 和
+`gc.critical_section` span（省略项同样带 `graphdb.storage.` 前缀），用于区分
+构建、等待锁、发布和清理时间。无需调整 SDK、WAL 格式或新增环境变量。
+
+排查恢复进度可查看 `maintenance_priority_finished` 的 `queue_wait_ms`、
+`duration_ms`、`compacted`、`skipped` 和 `errors`，结合 compact、index task
+日志及 WAL pending/oldest age 判断，不能只看 Pod Ready。
+
+写入无变化批次会尝试保留已校验的图缓存，仍受原有租户数/字节限制。
+实体页与快照边分片共用原有解码缓存预算；同一不可变分片的并发读取合并，
+完整性检查仍回源。快照 span 新增 `parquet_admission_wait_total_ms`、
+`parquet_active_total_ms`、`shared_load_wait_total_ms` 和 `shared_loads`
+（均带 `graphdb.snapshot.` 前缀）。前两者区分解码排队与实际解码/转换经过
+时间，并非 CPU 时间；多个分片的时间是累加值，不等于请求墙钟耗时。
+
 ## Compact
 
 同步接口：
@@ -98,6 +162,7 @@ curl -sS -X POST "$WRITER/v1/control/gc" \
     "keep_snapshots": 2,
     "deadletter_max_age_seconds": 604800,
     "task_max_age_seconds": 604800,
+    "ingest_receipt_max_age_seconds": 86400,
     "cleanup_index_orphans": true,
     "dry_run": true,
     "max_deletes": 1000
@@ -115,6 +180,28 @@ curl -sS -X POST "$WRITER/v1/tasks" \
   -H 'Content-Type: application/json' \
   -d '{"type":"gc","params":{"keep_snapshots":2,"dry_run":false}}'
 ```
+
+`ingest_receipt_max_age_seconds` 只清理成功的 ingest 批次回执（`failed=0` 且无
+终态错误），包括批次和独立幂等键两份对象，按 `finished_at` 计算，严格超过
+保留期后才可删除。显式 GC 请求中省略或设为 `0` 时不清理回执；失败、未完成、
+损坏或身份不一致的记录继续保留，本地 WAL 仍在使用的回执会延后清理。此参数不清理图数据、死信、
+采集器状态或直接 commit 的幂等记录；死信仍由自己的保留策略控制。
+
+同步接口和 `gc` task 的 `params` 使用相同参数；CLI 第四个位置参数可指定回执
+保留秒数，例如 `graphdb gc demo 0 0 86400`。这些调用使用显式参数，省略不会
+自动套用租户的回执策略。后台 GC 使用租户配置
+`maintenance.ingest_receipt_max_age_seconds`：省略时继承全局默认 `12h`，显式 `0`
+关闭该租户回执自动清理，正数覆盖保留秒数。服务配置
+`GRAPHDB_INGEST_RECEIPT_GC_ENABLED` 默认 `true`，设为 `false` 时关闭所有租户的
+回执自动清理；`GRAPHDB_INGEST_RECEIPT_MAX_AGE` 默认 `12h`，可调整继承的窗口。
+两项全局配置修改后重启生效，显式手动 GC 不受自动清理开关控制。后台继续沿用
+`gc_interval_seconds` 的调度、
+删除预算、读视图保护和断点续扫；后台 GC 被关闭时不会自动清理。
+
+回收异步执行，因此超过保留期不代表立即删除。真正删除后，批次查询会返回
+`404`，旧身份不再保证返回历史结果。`deleted_ingest_receipts` 是删除的对象数，
+同批次的两份回执分别计数；预演仅在 `checkpoint.planned_keys` 中列出计划。
+后台日志 `maintenance_gc_completed` 同时记录该计数和生效的保留秒数。
 
 ## Repair 与完整性审计
 
@@ -248,7 +335,7 @@ go run ./cmd/graphdb task demo <task-id>
 go run ./cmd/graphdb cancel-task demo <task-id>
 go run ./cmd/graphdb retry-task demo <task-id>
 go run ./cmd/graphdb compact demo
-go run ./cmd/graphdb gc demo 604800 604800
+go run ./cmd/graphdb gc demo 604800 604800 86400
 go run ./cmd/graphdb repair demo --apply
 go run ./cmd/graphdb integrity-audit demo
 go run ./cmd/graphdb create-index demo host hostname host_hostname

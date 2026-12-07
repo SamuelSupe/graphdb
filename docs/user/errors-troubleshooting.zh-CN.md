@@ -158,7 +158,7 @@ curl -sS -X POST "$WRITER/v1/control/repair" \
 指标：
 
 ```sh
-curl -sS "$BASE/metrics"
+curl -sS "$BASE/v1/metrics"
 ```
 
 关注：按原因统计的写入背压、写入准入队列延迟、本地文件存储操作延迟和错误（部分指标保留 `object_store` 名称）、

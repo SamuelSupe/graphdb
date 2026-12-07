@@ -259,11 +259,11 @@ curl -sS -X POST "$READER/v1/query" \
 {"op":"match","kind":"host","limit":100,"cursor":"..."}
 ```
 
-cursor 绑定查询结构和 snapshot 版本。使用不同查询或不兼容版本复用 cursor
-会被拒绝。无显式排序的 match cursor 还会绑定内部扫描顺序，客户端必须将
-cursor 视为不透明值。
-旧版纯数字 offset 游标必须同时指定等于当前图版本的 `min_version`，图版本前进后
-会被拒绝。编码游标即使只含 offset，也必须包含正数版本。优先使用服务端返回的游标。
+cursor 绑定查询结构，使用不同查询复用 cursor 会被拒绝，但图版本变化本身
+不会使 cursor 失效。每页读取该次请求选定的图版本；跨提交分页不保证快照
+一致性，数据变化可能导致漏项或重复。如果 cursor 指向的记录已不存在或
+不再匹配查询，仍会拒绝继续分页。无显式排序的 match cursor 还会绑定内部
+扫描顺序，客户端必须将 cursor 视为不透明值。
 
 ## 流式查询
 

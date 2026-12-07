@@ -6,37 +6,87 @@ import (
 	"fmt"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
 
-func (s *TenantStore) updateIndexesAfterCommit(ctx context.Context, tenantID string, before *graph.Graph, after *graph.Graph, mutations graph.Mutations, report graph.ApplyReport, baseVersion, version int64, rebuild, rebuildOnGap bool) error {
+func (s *TenantStore) updateIndexesAfterCommit(ctx context.Context, tenantID string, before *graph.Graph, after *graph.Graph, mutations graph.Mutations, report graph.ApplyReport, baseVersion, version int64, rebuild, rebuildOnGap bool) (updateErr error) {
+	span := trace.SpanFromContext(ctx)
+	mode := "incremental"
+	defer func() {
+		result := "ok"
+		if updateErr != nil {
+			result = "error"
+		}
+		span.SetAttributes(attribute.String("graphdb.index_update.result", result), attribute.String("graphdb.index_update.build_mode", mode))
+	}()
+	span.SetAttributes(attribute.Bool("graphdb.index_update.incremental_eligible", canIncrementIndexes(mutations)), attribute.Int("graphdb.index_update.affected_entities", len(report.AffectedEntityIDs)))
 	buildOpts := s.executionEnv(ctx).BuildOpts
 	ordered := buildOpts.OrderedCatchup
 	explicitRebuild := buildOpts.ExplicitOnlineRebuild
 	if rebuild && ordered && explicitRebuild {
+		mode = "full"
 		_, err := s.rebuildIndexesFromGraph(ctx, tenantID, after, Manifest{Version: version})
 		return err
 	}
 	if !rebuild && !canIncrementIndexes(mutations) {
+		mode = "skipped"
 		return nil
 	}
-	catalog, catalogMeta, err := s.getIndexCatalogForWriteWithMeta(ctx, tenantID)
+	loadCatalog := func(phase string) (IndexCatalog, ObjectMeta, error) {
+		loadCtx, loadSpan := startStorageSpan(ctx, "graphdb.storage.index_update."+phase, tenantTraceAttr(tenantID))
+		catalog, meta, err := s.getIndexCatalogForWriteWithMeta(loadCtx, tenantID)
+		loadSpan.SetAttributes(attribute.Int64("graphdb.index_update.catalog.version", catalog.Version))
+		traceErr := err
+		if errors.Is(err, ErrNotFound) {
+			traceErr = nil
+		}
+		endStorageSpan(loadSpan, traceErr)
+		return catalog, meta, err
+	}
+	catalog, catalogMeta, err := loadCatalog("load_catalog")
 	if errors.Is(err, ErrNotFound) {
+		mode = "skipped"
 		return nil
 	}
 	if err != nil {
 		return err
 	}
 	if catalog.Version >= version {
+		mode = "skipped"
 		return nil
+	}
+	// Ordered local work owns an immutable graph and the writer fence through
+	// publication. Heal a failed predecessor instead of making every subsequent
+	// direct commit repeat the same stale-catalog warning. Replicated/unordered
+	// callers retain their explicit rebuild policy.
+	repairGap := rebuildOnGap || (ordered && !IsReplicatedContext(ctx))
+	if catalog.Version != baseVersion && !rebuild && !repairGap {
+		return fmt.Errorf("index catalog version %d does not match previous graph version %d", catalog.Version, baseVersion)
 	}
 	ctx, releaseMemory, err := s.admitMaintenance(ctx, pendingIndexBytes(before, after))
 	if err != nil {
 		return err
 	}
 	defer releaseMemory()
+	// A rebuild may have published while this update waited for memory or a
+	// build slot. Neither the old version nor its CAS token is valid evidence
+	// after that wait; skip superseded work and base any repair on fresh roots.
+	// Local file-change notifications invalidate cached roots on publication,
+	// so uncontended hot commits still avoid another metadata read/decode.
+	catalog, catalogMeta, err = loadCatalog("reload_catalog")
+	if errors.Is(err, ErrNotFound) || (err == nil && catalog.Version >= version) {
+		mode = "skipped"
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	if rebuild || catalog.Version != baseVersion {
-		if !rebuild && !rebuildOnGap {
+		mode = "full"
+		if !rebuild && !repairGap {
 			return fmt.Errorf("index catalog version %d does not match previous graph version %d", catalog.Version, baseVersion)
 		}
 		if ordered {
@@ -46,7 +96,7 @@ func (s *TenantStore) updateIndexesAfterCommit(ctx context.Context, tenantID str
 			_, err := s.rebuildIndexesFromGraph(ctx, tenantID, after, Manifest{Version: version})
 			return err
 		}
-		_, err := s.rebuildIndexes(ctx, tenantID)
+		_, err := s.rebuildIndexes(ctx, tenantID, false)
 		return err
 	}
 	return s.refreshParquetIndexesAfterCommit(ctx, tenantID, catalog, catalogMeta, before, after, report, version)

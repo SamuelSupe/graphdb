@@ -56,6 +56,14 @@ func finishEdgeShards(shards map[string]*EdgeShardData) []EdgeShardData {
 		sort.Slice(shard.Edges, func(i, j int) bool { return shard.Edges[i].ID < shard.Edges[j].ID })
 		items = append(items, *shard)
 	}
+	// Snapshot catalogs include shard ordinals in their on-disk content hash.
+	// Keep retries of the same snapshot independent of map iteration order.
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].RelationType != items[j].RelationType {
+			return items[i].RelationType < items[j].RelationType
+		}
+		return items[i].Shard < items[j].Shard
+	})
 	return items
 }
 
@@ -134,4 +142,12 @@ func mergeEdgeShardPack(group edgeShardDataPackGroup) EdgeShardData {
 
 func edgeShardID(from string) string {
 	return hashedIndexShardID(from)
+}
+
+func edgeShardCounts(g *graph.Graph) map[string]int {
+	shards := map[string]int{}
+	for _, edge := range g.Edges.All() {
+		shards[edge.Type+"\x00"+edgeShardID(edge.From)]++
+	}
+	return shards
 }

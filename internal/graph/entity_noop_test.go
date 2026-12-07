@@ -102,3 +102,35 @@ func TestPreviewStorageEntityNoopRejectsMixedMutation(t *testing.T) {
 		t.Fatal("mixed mutation was accepted by entity noop preview")
 	}
 }
+
+func TestPreviewStorageEntityNoopRejectsConditionalMutation(t *testing.T) {
+	g := New()
+	entity := Entity{ID: "host:a", Kind: "host", Fields: Fields{"state": "ready"}}
+	if err := g.ApplyCommit(Commit{
+		ID: "seed", Version: 1, Mutations: Mutations{UpsertEntities: []Entity{entity}},
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	for _, deleteEntity := range []bool{false, true} {
+		conditional := ConditionalEntityMutation{
+			ID: "host:a", Condition: &EntityCondition{Field: "state", Op: "eq", Value: "ready"},
+			Delete: deleteEntity,
+		}
+		if !deleteEntity {
+			conditional.SetFields = Fields{"state": "offline"}
+		}
+		_, noop, err := g.PreviewStorageEntityNoop(Commit{
+			ID: "mixed", Version: 2,
+			Mutations: Mutations{
+				UpsertEntities:      []Entity{entity},
+				ConditionalEntities: []ConditionalEntityMutation{conditional},
+			},
+		})
+		if err != nil {
+			t.Fatalf("preview: %v", err)
+		}
+		if noop {
+			t.Fatalf("conditional mutation (delete=%v) was accepted by entity noop preview", deleteEntity)
+		}
+	}
+}

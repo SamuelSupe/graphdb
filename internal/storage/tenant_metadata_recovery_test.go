@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -457,4 +458,56 @@ func waitForRecoveredTenantMetadata(t *testing.T, files *FileStore, store *Tenan
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("online recovery did not durably repair metadata copies")
+}
+
+func TestTenantMetadataRecoveryDoesNotActivateBlockedInitialization(t *testing.T) {
+	for _, published := range []bool{false, true} {
+		for _, source := range []string{"backup", "pending"} {
+			for _, status := range []string{TenantStatusInitializing, TenantStatusDisabled, TenantStatusDeleted} {
+				t.Run(fmt.Sprintf("published=%t/%s/%s", published, source, status), func(t *testing.T) {
+					ctx := context.Background()
+					files, err := OpenFileStore(t.TempDir())
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer files.Close()
+					store := NewTenantStore(files, "test")
+					defer store.ShutdownTasks(ctx)
+					if published {
+						if _, err := store.CreateTenant(ctx, "tenant-a", TenantCreateOptions{}); err != nil {
+							t.Fatal(err)
+						}
+						removeTenantMetadataFixture(t, store, "tenant-a")
+					}
+					metadata := TenantMetadata{TenantID: "tenant-a", Status: status}
+					if status == TenantStatusInitializing {
+						metadata.InitializationOperation = "create"
+						metadata.InitializationHash = "original-request"
+					}
+					key := store.tenantMetadataBackupKey("tenant-a")
+					if source == "pending" {
+						key = store.tenantMetadataPendingKey("tenant-a")
+					}
+					putTenantMetadataFixture(t, ctx, files, key, metadata)
+					_, err = store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:forbidden", Kind: "host"}}}, CommitOptions{})
+					if !errors.Is(err, tenantWritableStatus(status)) {
+						t.Fatalf("recovery activated blocked tenant: %v", err)
+					}
+					if !published {
+						for _, key := range []string{store.manifestKey("tenant-a"), store.tenantMetadataKey("tenant-a")} {
+							if _, err := files.Get(ctx, key); !errors.Is(err, ErrNotFound) {
+								t.Fatalf("blocked first write published %s: %v", key, err)
+							}
+						}
+						return
+					}
+					waitForRecoveredTenantMetadata(t, files, store, "tenant-a", status)
+					info, err := store.GetTenantInfo(ctx, "tenant-a")
+					if err != nil || info.InitializationOperation != metadata.InitializationOperation || info.InitializationHash != metadata.InitializationHash {
+						t.Fatalf("recovery lost initialization identity: %+v %v", info, err)
+					}
+				})
+			}
+		}
+	}
 }

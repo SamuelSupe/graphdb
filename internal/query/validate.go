@@ -37,9 +37,14 @@ type requestShapeValidator struct {
 
 func validateRequest(request Request) error {
 	switch request.Op {
-	case "match", "pattern", "neighbors", "traverse", "impact", "shortest_path":
+	case "match", "pattern", "neighbors", "traverse", "impact", "shortest_path", "neighbors_page", "neighbors_count":
 	default:
 		return fmt.Errorf("%w: unsupported op %q", ErrInvalid, request.Op)
+	}
+	if request.Op == "neighbors_page" || request.Op == "neighbors_count" {
+		if _, err := distinctNeighborParents(request); err != nil {
+			return err
+		}
 	}
 	if err := validateRequestControls(request); err != nil {
 		return err

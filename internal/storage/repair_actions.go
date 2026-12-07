@@ -42,13 +42,16 @@ func repairPlan(report RepairReport) []RepairPlanStep {
 		steps = append(steps, step)
 	}
 	if reportNeedsManifestRebuild(report) {
-		add("rebuild_manifest", "manifest_unreadable", "manifest_missing")
+		add("rebuild_manifest", "manifest_unreadable", "manifest_missing", "manifest_commit_missing", "manifest_commit_segment_missing")
 	}
 	if reportNeedsTenantMetadataRepair(report) {
 		add("rebuild_tenant_metadata", "tenant_metadata_missing", "tenant_metadata_unreadable")
 	}
 	if reportNeedsTenantRegistryRepair(report) {
 		add("rebuild_tenant_registry", "tenant_registry_missing", "tenant_registry_unreadable")
+	}
+	if reportNeedsMissingRelationTypeRepair(report) {
+		add("drop_missing_relation_type_edges", "missing_relation_type")
 	}
 	if reportNeedsCompact(report) {
 		add("compact_snapshot", "index_health_issue")

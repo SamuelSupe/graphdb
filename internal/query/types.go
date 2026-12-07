@@ -223,6 +223,12 @@ type EntityBatchLookup interface {
 	GetEntities(ctx context.Context, ids []string, fields []string) (map[string]graph.Entity, bool, error)
 }
 
+// EntityExistingBatchLookup distinguishes absent IDs from unreadable indexes.
+// A successful available result may omit IDs only when their absence is proven.
+type EntityExistingBatchLookup interface {
+	GetExistingEntities(ctx context.Context, ids []string, fields []string) (map[string]graph.Entity, bool, error)
+}
+
 type EntityPageLookup interface {
 	VisitEntities(ctx context.Context, kind string, fields []string, afterID string, visit func(graph.Entity) (bool, error)) (bool, error)
 }

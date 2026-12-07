@@ -9,6 +9,8 @@ import (
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 type streamResourceHeader struct {
@@ -47,6 +49,9 @@ func (s *Server) listEntities(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	options := entityScanOptions(r)
+	setAPITraceAttributes(r.Context(), attribute.String("graphdb.scan.kind", options.Kind),
+		attribute.Int("graphdb.scan.requested_limit", options.Limit),
+		attribute.Bool("graphdb.read.allow_stale", false))
 	options.BorrowReadOnly = true
 	enforceTarget := options.Cursor == "" || hasExplicitReadMinVersion(r)
 	if enforceTarget {
@@ -62,7 +67,20 @@ func (s *Server) listEntities(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.recordReaderVisible(tenantID, result.Version)
+	setAPITraceAttributes(r.Context(),
+		attribute.Int64("graphdb.scan.version", result.Version),
+		attribute.Int("graphdb.scan.returned", len(result.Entities)),
+		attribute.Bool("graphdb.scan.next_cursor_present", result.NextCursor != ""),
+		attribute.Bool("graphdb.scan.indexed_read", result.IndexedRead),
+	)
+	_, encodeSpan := startAPIPhase(r.Context(), "encode_response",
+		attribute.Int64("graphdb.scan.version", result.Version),
+		attribute.Int("graphdb.scan.returned", len(result.Entities)),
+		attribute.Bool("graphdb.scan.next_cursor_present", result.NextCursor != ""),
+		attribute.Bool("graphdb.scan.indexed_read", result.IndexedRead),
+	)
 	writeJSON(w, http.StatusOK, result)
+	endHTTPSpan(encodeSpan, nil)
 }
 
 func (s *Server) streamEntities(w http.ResponseWriter, r *http.Request) {

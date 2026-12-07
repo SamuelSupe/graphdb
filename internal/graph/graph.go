@@ -71,26 +71,35 @@ func New() *Graph {
 }
 
 func FromSnapshot(snapshot Snapshot) (*Graph, error) {
+	g, _, err := fromSnapshot(snapshot, false)
+	return g, err
+}
+
+func FromSnapshotDroppingMissingRelationTypeEdges(snapshot Snapshot) (*Graph, []Edge, error) {
+	return fromSnapshot(snapshot, true)
+}
+
+func fromSnapshot(snapshot Snapshot, dropMissing bool) (*Graph, []Edge, error) {
 	g := New()
 	g.Version = snapshot.Version
 	for _, ciType := range snapshot.CITypes {
 		normalized, err := normalizeCIType(ciType)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		g.CITypes[normalized.Name] = normalized
 	}
 	for _, relationType := range snapshot.RelationTypes {
 		normalized, err := normalizeRelationType(relationType)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		g.RelationTypes[normalized.Name] = normalized
 	}
 	for _, entity := range snapshot.Entities {
 		normalized, err := normalizeEntity(entity)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		g.Entities.Set(normalized.ID, normalized)
 	}
@@ -99,7 +108,7 @@ func FromSnapshot(snapshot Snapshot) (*Graph, error) {
 	for _, edge := range snapshot.Edges {
 		normalized, err := normalizeEdge(edge)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if id := entityAliases[normalized.From]; id != "" {
 			normalized.From = id
@@ -110,13 +119,23 @@ func FromSnapshot(snapshot Snapshot) (*Graph, error) {
 		edges = append(edges, normalized)
 	}
 	g.Edges, _ = mergeEdgeList(edges, snapshot.Version, snapshotVersionTime(snapshot))
+	dropped := []Edge{}
+	if dropMissing {
+		for id, edge := range g.Edges.All() {
+			if _, ok := g.RelationTypes[edge.Type]; !ok {
+				dropped = append(dropped, copyEdge(edge))
+				g.Edges.Delete(id)
+			}
+		}
+		sort.Slice(dropped, func(i, j int) bool { return dropped[i].ID < dropped[j].ID })
+	}
 	for id, edge := range g.Edges.All() {
 		g.addEdgeToIndexes(id, edge)
 	}
 	if err := g.validateAllEdges(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return g, nil
+	return g, dropped, nil
 }
 
 func (g *Graph) Clone() *Graph {

@@ -175,6 +175,45 @@ func TestListEdgesUsesShardsWithFilters(t *testing.T) {
 	}
 }
 
+func TestListEdgesCursorKeepsGraphFallbackWhenCatalogIsStale(t *testing.T) {
+	ctx := context.Background()
+	store := NewTenantStore(NewMemoryStore(), "test")
+	seedScanTenant(t, ctx, store)
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
+		UpsertEdges: []graph.Edge{{
+			ID: "collector-edge-2", Type: "runs_on", From: "service:api", To: "host:b",
+			Source: "agent", ExternalID: "edge-2",
+		}},
+	}, CommitOptions{}); err != nil {
+		t.Fatalf("seed second edge: %v", err)
+	}
+	if _, err := store.RebuildIndexes(ctx, "tenant-a"); err != nil {
+		t.Fatalf("rebuild indexes: %v", err)
+	}
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
+		UpsertRelationTypes: []graph.RelationType{{
+			Name: "depends_on", FromKind: "service", ToKind: "service", Directed: true,
+		}},
+	}, CommitOptions{}); err != nil {
+		t.Fatalf("advance manifest: %v", err)
+	}
+
+	first, err := store.ListEdges(ctx, "tenant-a", EdgeScanOptions{Type: "runs_on", Limit: 1, MinVersion: 3})
+	if err != nil {
+		t.Fatalf("list first page: %v", err)
+	}
+	if first.Version != 3 || first.IndexedRead || len(first.Edges) != 1 || first.NextCursor == "" {
+		t.Fatalf("first page = %#v, want graph fallback cursor at version 3", first)
+	}
+	second, err := store.ListEdges(ctx, "tenant-a", EdgeScanOptions{Type: "runs_on", Limit: 1, Cursor: first.NextCursor})
+	if err != nil {
+		t.Fatalf("list second page: %v", err)
+	}
+	if second.Version != 3 || second.IndexedRead || len(second.Edges) != 1 || second.NextCursor != "" {
+		t.Fatalf("second page = %#v, want final graph fallback page at version 3", second)
+	}
+}
+
 func TestListEdgesCursorUsesPinnedCatalogAfterManifestAdvance(t *testing.T) {
 	ctx := context.Background()
 	store := NewTenantStore(NewMemoryStore(), "test")

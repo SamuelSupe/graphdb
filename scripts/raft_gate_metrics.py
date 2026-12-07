@@ -6,7 +6,7 @@ import urllib.request
 
 def collect(base, output, name, expected, headers=None):
     headers = headers or {}
-    with urllib.request.urlopen(urllib.request.Request(base+'/metrics', headers=headers), timeout=3) as response:
+    with urllib.request.urlopen(urllib.request.Request(base+'/v1/metrics', headers=headers), timeout=3) as response:
         raw = response.read()
         assert response.status == 200
     samples = {}

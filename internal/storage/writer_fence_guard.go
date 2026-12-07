@@ -148,7 +148,7 @@ func (s *TenantStore) putTenantConditional(ctx context.Context, tenantID string,
 		if before := condition.BeforeImage(); before != nil && before.Meta.Exists && condition.IfMatch == before.Meta.ETag {
 			previous, previousMeta = before.Data, before.Meta
 		} else {
-			previous, previousMeta, err = s.Objects.GetWithMeta(ctx, key)
+			previous, previousMeta, err = s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 		}
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return ObjectMeta{}, err
@@ -198,7 +198,7 @@ func (s *TenantStore) putTenantGenerationConditional(ctx context.Context, tenant
 		if before := condition.BeforeImage(); before != nil && before.Meta.Exists && condition.IfMatch == before.Meta.ETag {
 			previous, previousMeta = before.Data, before.Meta
 		} else {
-			previous, previousMeta, err = s.Objects.GetWithMeta(ctx, key)
+			previous, previousMeta, err = s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 		}
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return ObjectMeta{}, err
@@ -295,7 +295,7 @@ func (s *TenantStore) deleteTenantObject(ctx context.Context, tenantID string, k
 	if err != nil {
 		return err
 	}
-	_, meta, err := s.Objects.GetWithMeta(ctx, key)
+	_, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
@@ -305,7 +305,7 @@ func (s *TenantStore) deleteTenantObject(ctx context.Context, tenantID string, k
 	if err := s.writerFenceStillCurrent(ctx, tenantID, fence); err != nil {
 		return err
 	}
-	err = s.Objects.DeleteConditional(ctx, key, PutCondition{IfMatch: meta.ETag})
+	err = s.Objects.DeleteConditional(withExpectedObjectNotFound(ctx), key, PutCondition{IfMatch: meta.ETag})
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
@@ -320,7 +320,7 @@ func (s *TenantStore) deleteTenantGenerationObject(ctx context.Context, tenantID
 	if err != nil {
 		return err
 	}
-	_, meta, err := s.Objects.GetWithMeta(ctx, key)
+	_, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
@@ -330,7 +330,7 @@ func (s *TenantStore) deleteTenantGenerationObject(ctx context.Context, tenantID
 	if err := s.tenantGenerationStillCurrent(ctx, tenantID, generation); err != nil {
 		return err
 	}
-	err = s.Objects.DeleteConditional(ctx, key, PutCondition{IfMatch: meta.ETag})
+	err = s.Objects.DeleteConditional(withExpectedObjectNotFound(ctx), key, PutCondition{IfMatch: meta.ETag})
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}

@@ -6,13 +6,22 @@ import (
 	"testing"
 )
 
+func TestOpenAPIDoesNotExposeRemovedAsyncCommit(t *testing.T) {
+	spec := readOpenAPISpec(t)
+	for _, removed := range []string{"/v1/async_commits", "AsyncCommitRequest", "AsyncCommitResult", "GRAPHDB_ASYNC_COMMIT_"} {
+		if strings.Contains(spec, removed) {
+			t.Errorf("removed API contract still contains %q", removed)
+		}
+	}
+}
+
 func TestOpenAPIContractIncludesProductAPIs(t *testing.T) {
 	spec := readOpenAPISpec(t)
 	required := []string{
 		"/openapi.yaml:",
 		"/v1/health:",
 		"/v1/readiness:",
-		"/metrics:",
+		"/v1/metrics:",
 		"/v1/commits:",
 		"/v1/ingest/batches:",
 		"/v1/imports:",
@@ -64,6 +73,7 @@ func TestOpenAPIContractIncludesProductAPIs(t *testing.T) {
 		"RelationSchemaCatalog:",
 		"ErrorResponse:",
 		"WriteBackpressureError:",
+		"RequestTimeout:",
 		"index_stale",
 		"reader_not_fresh",
 		"object_store_unavailable",
@@ -73,11 +83,26 @@ func TestOpenAPIContractIncludesProductAPIs(t *testing.T) {
 		"tenant_deleted",
 		"tenant_restore_drill",
 		"idempotency_key:",
+		"name: write_queue_timeout_ms",
+		"name: write_execution_timeout_ms",
 	}
 	for _, item := range required {
 		if !strings.Contains(spec, item) {
 			t.Fatalf("openapi.yaml missing %q", item)
 		}
+	}
+}
+
+func TestOpenAPIMetricsUsesVersionedPath(t *testing.T) {
+	spec := readOpenAPISpec(t)
+	metricsPath := openAPIBlock(t, spec, "  /v1/metrics:")
+	for _, item := range []string{"security: []", "text/plain:"} {
+		if !strings.Contains(metricsPath, item) {
+			t.Fatalf("metrics contract missing %q: %s", item, metricsPath)
+		}
+	}
+	if strings.Contains(spec, "\n  /metrics:") {
+		t.Fatal("OpenAPI must not expose the legacy /metrics path")
 	}
 }
 

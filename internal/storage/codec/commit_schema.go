@@ -97,6 +97,7 @@ const (
 	commitRowDeleteRelationType    = "delete_relation_type"
 	CommitRowUpsertEntity          = "upsert_entity"
 	CommitRowDeleteEntity          = "delete_entity"
+	commitRowConditionalEntity     = "conditional_entity"
 	commitRowDeleteEntityRequest   = "delete_entity_request"
 	commitRowMarkSourceStale       = "mark_source_stale"
 	commitRowStaleObservedExternal = "stale_observed_external_id"
@@ -827,3 +828,11 @@ func ParquetCommitRowFromColumns(columns parquetCommitColumnSet, row int) Parque
 		},
 	}
 }
+
+const (
+	ParquetCommitColumnComponentKind       = parquetCommitColumnComponentKind
+	ParquetCommitColumnCreatedAt           = parquetCommitColumnCreatedAt
+	ParquetCommitColumnFieldSourcePriority = parquetCommitColumnFieldSourcePriority
+	ParquetCommitColumnRowKind             = parquetCommitColumnRowKind
+	ParquetCommitColumnUpdatedAtValue      = parquetCommitColumnUpdatedAtValue
+)

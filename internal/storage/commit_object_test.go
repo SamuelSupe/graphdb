@@ -74,6 +74,21 @@ func TestCommitObjectParquetRoundTripAllMutationKinds(t *testing.T) {
 				ExistenceSource: &graph.FieldSource{Source: "agent", Priority: 100, Version: 8, UpdatedAt: now},
 				MergedFrom:      []string{"host:old-a"}, SplitFrom: "host:split",
 			}},
+			ConditionalEntities: []graph.ConditionalEntityMutation{{
+				ID: "host:a", Kind: "host",
+				Condition: &graph.EntityCondition{Op: "and", Children: []graph.EntityCondition{
+					{Field: "entity_status", Op: "eq", Value: "online"},
+					{Field: "last_report_at", Op: "lte", Value: float64(100)},
+				}},
+				SetFields:   graph.Fields{"entity_status": "offline", "delete_at": float64(200)},
+				UnsetFields: []string{"offline_at"},
+				Source:      "lifecycle",
+				SourceRank:  200,
+				Confidence:  1,
+			}, {
+				ID: "host:deleted", Delete: true,
+				Condition: &graph.EntityCondition{Field: "delete_at", Op: "lte", Value: float64(200)},
+			}},
 			DeleteEntities: []string{"host:deleted"},
 			DeleteEntityRequests: []graph.EntityDeleteRequest{{
 				ID: "host:low", Kind: "host", Source: "agent", ExternalID: "i-low", SourceRank: 100, Confidence: 0.4, Reason: "missing",

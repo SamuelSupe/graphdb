@@ -48,6 +48,11 @@ func (s *TenantStore) compactTask(ctx context.Context, task Task) (map[string]an
 		return nil, "", err
 	}
 	defer releaseMemory()
+	releaseDisk, err := s.reserveCompactionDiskSpace(ctx, task.TenantID, g)
+	if err != nil {
+		return nil, "", err
+	}
+	defer releaseDisk()
 	snapshot := g.SnapshotForStorage()
 	dataHash := loaded.DataHash
 	if dataHash == "" {

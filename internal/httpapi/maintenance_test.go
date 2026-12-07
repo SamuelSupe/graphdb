@@ -60,6 +60,221 @@ func TestMaintenanceAutoCompactsLongCommitTail(t *testing.T) {
 	}
 }
 
+func TestMaintenanceCompactsPublishedTailWhileTenantIngestIsActive(t *testing.T) {
+	ctx := context.Background()
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:seed", Kind: "host"}},
+	}, storage.CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	autoCompact := true
+	threshold := 1
+	if _, err := store.PutTenantConfig(ctx, "tenant-a", storage.TenantConfig{
+		Maintenance: storage.TenantMaintenanceConfig{
+			AutoCompact:                &autoCompact,
+			CompactCommitTailThreshold: &threshold,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	config := storage.DefaultIngestServiceConfig(t.TempDir())
+	config.FlushInterval = time.Hour
+	service, err := storage.OpenIngestService(store, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := service.Close(closeCtx); err != nil {
+			t.Errorf("close ingest service: %v", err)
+		}
+	}()
+	if _, err := service.Accept(ctx, "tenant-a", storage.IngestRequest{
+		Source:      "agent",
+		CollectorID: "collector-a",
+		BatchID:     "batch-1",
+		Items: []storage.IngestItem{{
+			Entity: &graph.Entity{ID: "host:pending", Kind: "host"},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if readiness := service.Readiness(); readiness.Pending != 1 {
+		t.Fatalf("ingest readiness = %#v, want one pending request", readiness)
+	}
+
+	report := (&Server{Store: store, Mode: "all", IngestService: service}).runMaintenanceOnce(ctx, time.Now().UTC())
+	if report.Compacted != 1 || len(report.Errors) != 0 || len(report.Tenants) != 1 {
+		t.Fatalf("maintenance report = %#v", report)
+	}
+	tenantReport := report.Tenants[0]
+	if !tenantReport.Compacted || tenantReport.CompactReason != "commit_tail" || tenantReport.Skipped != "" {
+		t.Fatalf("tenant maintenance = %#v, want active published compact", tenantReport)
+	}
+	manifest, err := store.CurrentManifest(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if storage.ManifestCommitTailLength(manifest) != 0 || manifest.SnapshotVersion != manifest.Version {
+		t.Fatalf("manifest after active compact = %#v", manifest)
+	}
+	if readiness := service.Readiness(); readiness.Pending != 1 {
+		t.Fatalf("pending WAL changed during published compact: %#v", readiness)
+	}
+	if err := service.FlushTenant(ctx, "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+	loaded, manifest, err := store.Load(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifest.Version != 2 || manifest.SnapshotVersion != 1 || storage.ManifestCommitTailLength(manifest) != 1 {
+		t.Fatalf("manifest after pending WAL flush = %#v", manifest)
+	}
+	if _, ok := loaded.GetEntity("host:pending"); !ok {
+		t.Fatal("pending WAL entity was lost during active compact")
+	}
+}
+
+func TestMaintenanceDoesNotCompactActiveIngestBelowThreshold(t *testing.T) {
+	ctx := context.Background()
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:seed", Kind: "host"}},
+	}, storage.CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	autoCompact := true
+	threshold := 2
+	if _, err := store.PutTenantConfig(ctx, "tenant-a", storage.TenantConfig{
+		Maintenance: storage.TenantMaintenanceConfig{
+			AutoCompact:                &autoCompact,
+			CompactCommitTailThreshold: &threshold,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	config := storage.DefaultIngestServiceConfig(t.TempDir())
+	config.FlushInterval = time.Hour
+	service, err := storage.OpenIngestService(store, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := service.Close(closeCtx); err != nil {
+			t.Errorf("close ingest service: %v", err)
+		}
+	}()
+	if _, err := service.Accept(ctx, "tenant-a", storage.IngestRequest{
+		Source: "agent", CollectorID: "collector-a", BatchID: "batch-1",
+		Items: []storage.IngestItem{{Entity: &graph.Entity{ID: "host:pending", Kind: "host"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	report := (&Server{Store: store, Mode: "all", IngestService: service}).runMaintenanceOnce(ctx, time.Now().UTC())
+	if report.Compacted != 0 || len(report.Errors) != 0 || len(report.Tenants) != 1 {
+		t.Fatalf("maintenance report = %#v, want ingest_active skip", report)
+	}
+}
+
+func TestMaintenanceRecoversCommitTailBlockedIngest(t *testing.T) {
+	ctx := context.Background()
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	for _, id := range []string{"host:seed-a", "host:seed-b"} {
+		if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
+			UpsertEntities: []graph.Entity{{ID: id, Kind: "host"}},
+		}, storage.CommitOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	autoCompact := true
+	tailThreshold := 1000
+	if _, err := store.PutTenantConfig(ctx, "tenant-a", storage.TenantConfig{
+		Maintenance: storage.TenantMaintenanceConfig{
+			AutoCompact:                &autoCompact,
+			CompactCommitTailThreshold: &tailThreshold,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	store.Backpressure = storage.NewWritePressure(storage.BackpressureConfig{MaxCommitTail: 2})
+
+	config := storage.DefaultIngestServiceConfig(t.TempDir())
+	config.WAL.FsyncInterval = time.Millisecond
+	config.FlushInterval = time.Hour
+	config.FlushMaxRequests = 1
+	config.FlushTimeout = time.Second
+	config.RetryInterval = 5 * time.Millisecond
+	service, err := storage.OpenIngestService(store, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := service.Close(closeCtx); err != nil {
+			t.Errorf("close ingest service: %v", err)
+		}
+	}()
+	request := storage.IngestRequest{
+		Source:      "agent",
+		CollectorID: "collector-a",
+		BatchID:     "blocked-batch",
+		Items: []storage.IngestItem{{
+			Entity: &graph.Entity{ID: "host:pending", Kind: "host"},
+		}},
+	}
+	if _, err := service.Accept(ctx, "tenant-a", request); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if reason, blocked := service.CommitTailRecoveryReason("tenant-a"); blocked {
+			if reason.Code != "commit_tail_too_long" || reason.Threshold != 2 {
+				t.Fatalf("recovery reason = %#v", reason)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ingest did not enter commit-tail retry: readiness=%#v", service.Readiness())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	report := (&Server{Store: store, Mode: "all", IngestService: service}).runMaintenanceOnce(ctx, time.Now().UTC())
+	if report.Compacted != 1 || len(report.Errors) != 0 || len(report.Tenants) != 1 {
+		t.Fatalf("maintenance report = %#v", report)
+	}
+	tenantReport := report.Tenants[0]
+	if !tenantReport.Compacted || tenantReport.CompactReason != "commit_tail_recovery" || tenantReport.Skipped != "" {
+		t.Fatalf("tenant maintenance report = %#v", tenantReport)
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	for service.Readiness().Pending != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("ingest did not drain after recovery compact: readiness=%#v", service.Readiness())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	loaded, manifest, err := store.Load(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifest.Version != 3 || manifest.SnapshotVersion != 2 || storage.ManifestCommitTailLength(manifest) != 1 {
+		t.Fatalf("manifest after recovery = %#v", manifest)
+	}
+	if _, ok := loaded.GetEntity("host:pending"); !ok {
+		t.Fatal("pending WAL entity was not published after recovery compact")
+	}
+}
+
 func TestMaintenanceAutoCompactsWhenObjectCountThresholdExceeded(t *testing.T) {
 	ctx := context.Background()
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
@@ -245,6 +460,23 @@ func TestMaintenanceHistoricalObjectsDoNotRetriggerCompactForOneNewCommit(t *tes
 	}
 	if storage.ManifestCommitTailLength(manifest) != 1 {
 		t.Fatalf("commit tail = %d, want 1", storage.ManifestCommitTailLength(manifest))
+	}
+}
+
+func TestMaintenancePassesGCWorkersToRunner(t *testing.T) {
+	server := &Server{Store: storage.NewTenantStore(storage.NewMemoryStore(), "test"), Mode: "all", GCWorkers: 3, EmptyDirectoryGCInterval: time.Second, EmptyDirectoryGCWorkers: 6}
+	runner := server.maintenanceRuntime()
+	if runner.GCWorkers != 3 {
+		t.Fatalf("GC worker setting was lost: %d", runner.GCWorkers)
+	}
+	if runner.EmptyDirectoryGCInterval != time.Second {
+		t.Fatalf("empty-directory GC interval was lost: %s", runner.EmptyDirectoryGCInterval)
+	}
+	if runner.EmptyDirectoryGCWorkers != 6 {
+		t.Fatalf("empty-directory worker count was lost: %d", runner.EmptyDirectoryGCWorkers)
+	}
+	if server.maintenanceRuntime() != runner {
+		t.Fatal("maintenance runtime recreated")
 	}
 }
 

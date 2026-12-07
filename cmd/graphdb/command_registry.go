@@ -16,6 +16,7 @@ const (
 	commandHelp
 	commandRouter
 	commandRecovery
+	commandStorageCleanup
 	commandReceiptCheck
 )
 
@@ -30,6 +31,7 @@ type commandSpec struct {
 }
 
 var commandSpecs = []commandSpec{
+	{name: "cleanup-storage", usage: []string{"graphdb cleanup-storage (offline standalone: remove abandoned temporary files and empty directories)"}, kind: commandStorageCleanup, mutation: true},
 	{name: "receipt-check", usage: []string{"graphdb receipt-check <tenant-id> (offline)"}, kind: commandReceiptCheck},
 	{name: "runtime-backup", usage: []string{"graphdb runtime-backup <archive> [--max-bytes <bytes>] (offline)"}, kind: commandRecovery},
 	{name: "runtime-restore", usage: []string{"graphdb runtime-restore <archive> [--max-bytes <bytes>] [--isolated-cluster-recovery] (offline, empty target; isolation acknowledgement required for Raft)"}, kind: commandRecovery, mutation: true},
@@ -83,7 +85,7 @@ var commandSpecs = []commandSpec{
 	{name: "recover", usage: []string{"graphdb recover <tenant-id>"}, mutation: true, handler: recoverTenant},
 	{name: "repair", usage: []string{"graphdb repair <tenant-id> [--apply]"}, mutation: true, handler: repairTenant},
 	{name: "cleanup-commits", usage: []string{"graphdb cleanup-commits <tenant-id>"}, mutation: true, handler: cleanupCommits},
-	{name: "gc", usage: []string{"graphdb gc <tenant-id> [deadletter-max-age-seconds] [task-max-age-seconds]"}, mutation: true, handler: runGC},
+	{name: "gc", usage: []string{"graphdb gc <tenant-id> [deadletter-max-age-seconds] [task-max-age-seconds] [ingest-receipt-max-age-seconds]"}, mutation: true, handler: runGC},
 	{name: "compact", usage: []string{"graphdb compact <tenant-id>"}, mutation: true, handler: compact},
 }
 

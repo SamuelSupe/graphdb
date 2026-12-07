@@ -131,7 +131,7 @@ paths:
       security:
         - GatewayBearer: []
       summary: Move a complete tenant to another Raft group (serve-router only).
-      description: Pauses this tenant's reads and writes until the source is drained and frozen, the target is installed and activated, and placement advances to a new routing epoch. Other tenants continue serving. Repeating an in-progress request for the same target returns its current state. Poll the catalog for completion and errors.
+      description: Pauses this tenant's reads and writes until the source is drained and frozen, the target is installed and activated, and placement advances to a new routing epoch. Other tenants continue serving. Repeating an in-progress request for the same target returns its current state. Poll the catalog for completion and errors. Source management metadata must exist and be valid; migration preserves its lifecycle status and never synthesizes an active record. Missing metadata prevents export or installation after acceptance and is reported in move.error; restore or explicitly initialize source metadata with its intended lifecycle state before retrying.
       requestBody:
         required: true
         content:
@@ -359,7 +359,7 @@ paths:
               schema:
                 type: object
                 additionalProperties: true
-  /metrics:
+  /v1/metrics:
     get:
       security: []
       summary: Export Prometheus metrics from the admin listener.
@@ -376,6 +376,26 @@ paths:
       summary: Apply an atomic direct mutation commit.
       description: |
         Partitioned commits that exceed the planning budget return 422 with `mutation_budget_exceeded` and publish no graph version. With home Raft protocol 13, the same idempotency key and body can be planned again after the graph version advances. A repeated request at the same version returns the saved budget result. If the request supplied `expected_version`, that check still applies.
+        Set GRAPHDB_COMMIT_NOOP=true to discard the request before tenant checks,
+        body decoding, admission, or persistence and return 200 with skipped=true
+        and noop=true.
+      parameters:
+        - name: write_queue_timeout_ms
+          in: query
+          required: false
+          description: Override the write-admission queue timeout for this request. Omit it to use GRAPHDB_WRITE_QUEUE_TIMEOUT; 0 disables the queue deadline while request cancellation still applies.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: write_execution_timeout_ms
+          in: query
+          required: false
+          description: Override the write execution timeout for this request. Omit it to use GRAPHDB_WRITE_EXECUTION_TIMEOUT; 0 disables the internal execution deadline while request cancellation still applies.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
       requestBody:
         required: true
         content:
@@ -401,6 +421,8 @@ paths:
           $ref: '#/components/responses/WriteBackpressure'
         '503':
           $ref: '#/components/responses/CoordinatorUnavailable'
+        '504':
+          $ref: '#/components/responses/RequestTimeout'
   /v1/ingest/batches:
     post:
       summary: Apply a collector batch with idempotency and partial failure reporting. Synchronous WAL returns durable 202 acceptance.
@@ -669,6 +691,16 @@ paths:
   /v1/ci-types:
     get:
       summary: List legacy CI type metadata.
+      description: >-
+        Reads the current tenant manifest and replays the schema commit tail by
+        default, including when min_version is zero. Only allow_stale=true with
+        no positive min_version permits an unvalidated cached result or a
+        snapshot-only result that omits newer commits.
+      parameters:
+        - $ref: '#/components/parameters/ReadMinVersion'
+        - $ref: '#/components/parameters/ReadAllowStale'
+        - $ref: '#/components/parameters/ReadMinVersionHeader'
+        - $ref: '#/components/parameters/ReadAllowStaleHeader'
       responses:
         '200':
           description: Legacy alias of the entity type list.
@@ -679,6 +711,16 @@ paths:
   /v1/entity-types:
     get:
       summary: List domain-neutral entity type metadata.
+      description: >-
+        Uses the same freshness semantics as /v1/ci-types: allow_stale defaults
+        to false and validates the current tenant manifest, even without a
+        positive min_version. Explicit stale reads retain the lightweight cache
+        and snapshot fast path when min_version is zero.
+      parameters:
+        - $ref: '#/components/parameters/ReadMinVersion'
+        - $ref: '#/components/parameters/ReadAllowStale'
+        - $ref: '#/components/parameters/ReadMinVersionHeader'
+        - $ref: '#/components/parameters/ReadAllowStaleHeader'
       responses:
         '200':
           description: Entity types at the visible graph version.
@@ -1015,6 +1057,12 @@ paths:
           schema:
             type: boolean
           description: Scan legacy tenant prefixes when true; default lists only lifecycle-managed tenants.
+        - name: details
+          in: query
+          required: false
+          schema:
+            type: boolean
+          description: Load manifest-derived version details when true. The default response contains only tenant metadata.
       responses:
         '200':
           description: Tenant list.
@@ -2241,8 +2289,20 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/WriteBackpressureError'
+    RequestTimeout:
+      description: The write execution exceeded its configured or request-level timeout.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
     Conflict:
       description: The expected version changed or another request is processing the idempotency key. Resolve version preconditions; retain the same key when retrying the same request.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    ServiceUnavailable:
+      description: The in-process service is not accepting new work.
       content:
         application/json:
           schema:
@@ -2561,6 +2621,9 @@ components:
           type: string
         skipped:
           type: boolean
+        noop:
+          type: boolean
+          description: True when no-op mode discarded the request without processing it.
         idempotent_replay:
           type: boolean
         data_hash:
@@ -2616,6 +2679,11 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Entity'
+        conditional_entities:
+          type: array
+          description: Atomically evaluate each condition against the current entity and apply an exact field patch or force delete. Missing entities and false conditions are successful no-ops. Field patches execute before conditional deletes so a newer report can invalidate an expiry delete in the same commit.
+          items:
+            $ref: '#/components/schemas/ConditionalEntityMutation'
         delete_entities:
           type: array
           items:
@@ -2733,6 +2801,52 @@ components:
         field_sources:
           type: object
           additionalProperties: true
+    ConditionalEntityMutation:
+      type: object
+      required: [id, condition]
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          description: Optional precondition on the current entity kind.
+        condition:
+          $ref: '#/components/schemas/EntityCondition'
+        set_fields:
+          type: object
+          additionalProperties: true
+          description: Exact field values to set; unlike an upsert, empty values are not suppressed.
+        unset_fields:
+          type: array
+          items:
+            type: string
+          description: Fields to remove from the entity.
+        delete:
+          type: boolean
+          description: Force-delete the entity and all incident edges when the condition matches.
+        source:
+          type: string
+        source_priority:
+          type: integer
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+      description: Exactly one action is required—delete=true, or a non-empty set_fields/unset_fields patch.
+    EntityCondition:
+      type: object
+      properties:
+        op:
+          type: string
+          enum: [and, or, not, eq, neq, in, gt, gte, lt, lte, exists]
+        field:
+          type: string
+          description: Entity field name, fields.<name>, or supported metadata such as id, kind, version, created_at, and updated_at.
+        value: {}
+        children:
+          type: array
+          items:
+            $ref: '#/components/schemas/EntityCondition'
     Edge:
       type: object
       required: [type, from, to]
@@ -3069,7 +3183,7 @@ components:
           type: boolean
         skip_reason:
           type: string
-          enum: [logical_noop, idempotent_replay]
+          enum: [logical_noop, idempotent_replay, noop]
         cursor:
           type: string
         failures:
@@ -3273,10 +3387,10 @@ components:
       properties:
         op:
           type: string
-          enum: [match, pattern, neighbors, traverse, shortest_path, impact, explain, profile]
+          enum: [match, pattern, neighbors, neighbors_page, neighbors_count, traverse, shortest_path, impact, explain, profile]
         target_op:
           type: string
-          enum: [match, pattern, neighbors, traverse, shortest_path, impact]
+          enum: [match, pattern, neighbors, neighbors_page, neighbors_count, traverse, shortest_path, impact]
         kind:
           type: string
         filters:
@@ -4083,6 +4197,13 @@ components:
         task_max_age_seconds:
           type: integer
           minimum: 0
+        ingest_receipt_max_age_seconds:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9223372036
+          default: 0
+          description: Clean successful ingest batch/idempotency receipt objects strictly older than this many seconds since finished_at. Zero disables receipt cleanup. Pending WAL, failed, incomplete and invalid receipts are retained.
         cleanup_index_orphans:
           type: boolean
         cursor:
@@ -4103,6 +4224,9 @@ components:
           type: integer
         deleted_deadletters:
           type: integer
+        deleted_ingest_receipts:
+          type: integer
+          description: Number of physically removed successful receipt objects, counting batch and separate idempotency copies individually; excludes dry-run plans.
         deleted_tasks:
           type: integer
         deleted_task_results:
@@ -4166,6 +4290,12 @@ components:
               type: integer
             task_max_age_seconds:
               type: integer
+            ingest_receipt_max_age_seconds:
+              type: integer
+              format: int64
+              minimum: 0
+              maximum: 9223372036
+              description: Tenant successful-ingest receipt retention override since finished_at, in seconds. Omission inherits global automatic cleanup (enabled with 12h by default); explicit zero opts the tenant out. The global automatic switch overrides tenant opt-ins. After eventual GC, expired status returns 404 and old identity replay is no longer guaranteed.
             cleanup_index_orphans:
               type: boolean
         categories:
@@ -4384,7 +4514,16 @@ components:
           properties:
             status:
               type: string
-              enum: [active, disabled, deleted]
+              enum: [active, disabled, deleted, initializing]
+              description: Initializing means a lifecycle operation is incomplete and ordinary data access is blocked. Retry that operation; enable cannot complete it.
+            initialization_operation:
+              type: string
+              readOnly: true
+              description: Present only for incomplete lifecycle operations.
+            initialization_hash:
+              type: string
+              readOnly: true
+              description: Digest used to match retries of an incomplete create request.
             cloned_from:
               type: string
             created_at:
@@ -4544,6 +4683,12 @@ components:
               type: integer
             task_max_age_seconds:
               type: integer
+            ingest_receipt_max_age_seconds:
+              type: integer
+              format: int64
+              minimum: 0
+              maximum: 9223372036
+              description: Tenant successful-ingest receipt retention override since finished_at, in seconds. Omission inherits global automatic cleanup (enabled with 12h by default); explicit zero opts the tenant out. The global automatic switch overrides tenant opt-ins. After eventual GC, expired status returns 404 and old identity replay is no longer guaranteed.
             cleanup_index_orphans:
               type: boolean
         indexes:

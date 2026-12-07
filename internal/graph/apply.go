@@ -153,6 +153,44 @@ func (g *Graph) ApplyCommitInPlaceForStorage(commit Commit) error {
 	return err
 }
 
+// ApplyCommitInPlaceForStorageDroppingMissingRelationTypeEdges is reserved for
+// explicit data-loss repair. Invalid edge upserts are omitted while every other
+// mutation in the commit is replayed normally.
+func (g *Graph) ApplyCommitInPlaceForStorageDroppingMissingRelationTypeEdges(commit Commit) ([]Edge, error) {
+	available := make(map[string]struct{}, len(g.RelationTypes)+len(commit.Mutations.UpsertRelationTypes))
+	for name := range g.RelationTypes {
+		available[name] = struct{}{}
+	}
+	for _, name := range commit.Mutations.DeleteRelationTypes {
+		delete(available, name)
+	}
+	for _, relationType := range commit.Mutations.UpsertRelationTypes {
+		normalized, err := normalizeRelationType(relationType)
+		if err != nil {
+			return nil, err
+		}
+		available[normalized.Name] = struct{}{}
+	}
+	kept := make([]Edge, 0, len(commit.Mutations.UpsertEdges))
+	dropped := make([]Edge, 0)
+	for _, edge := range commit.Mutations.UpsertEdges {
+		normalized, err := normalizeEdge(edge)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := available[normalized.Type]; !ok {
+			dropped = append(dropped, canonicalizeEdge(normalized, commit.Version, commit.CreatedAt))
+			continue
+		}
+		kept = append(kept, edge)
+	}
+	commit.Mutations.UpsertEdges = kept
+	if err := g.ApplyCommitInPlaceForStorage(commit); err != nil {
+		return nil, err
+	}
+	return dropped, nil
+}
+
 func (g *Graph) applyCommitToCopy(clone *Graph, commit Commit, options ApplyOptions) (*Graph, ApplyReport, error) {
 	if commit.Version <= g.Version {
 		return nil, ApplyReport{}, fmt.Errorf("commit version %d must be greater than graph version %d", commit.Version, g.Version)
@@ -342,6 +380,28 @@ func (g *Graph) applyMutations(commit Commit, fieldsPrepared bool) (ApplyReport,
 		g.Entities.Set(normalized.ID, normalized)
 		uniqueValidator.add(normalized)
 		affected.add(normalized.ID)
+	}
+	for _, mutation := range commit.Mutations.ConditionalEntities {
+		if mutation.Delete {
+			continue
+		}
+		if err := g.applyConditionalEntityMutation(
+			mutation, commit.Version, now, uniqueValidator, fieldSpecsByKind,
+			tracker, affected, affectedEdges,
+		); err != nil {
+			return ApplyReport{}, err
+		}
+	}
+	for _, mutation := range commit.Mutations.ConditionalEntities {
+		if !mutation.Delete {
+			continue
+		}
+		if err := g.applyConditionalEntityMutation(
+			mutation, commit.Version, now, uniqueValidator, fieldSpecsByKind,
+			tracker, affected, affectedEdges,
+		); err != nil {
+			return ApplyReport{}, err
+		}
 	}
 	for _, request := range commit.Mutations.MarkSourceStale {
 		staleReport, err := g.applySourceStale(request, commit.Version, now, tracker)

@@ -13,11 +13,26 @@ import (
 )
 
 type Runner struct {
-	Store       *storage.TenantStore
-	Usage       func(context.Context, string) (storage.TenantUsageReport, error)
-	Audit       func(event, tenant string, err error, fields map[string]any)
-	GC          GCConfig
-	maintenance state
+	Ingest interface {
+		CommitTailRecoveryReason(string) (storage.BackpressureReason, bool)
+		WakeTenantAfterRecovery(context.Context, string) error
+	}
+	Store *storage.TenantStore
+	// GCWorkers bounds background GC dispatch across tenants. Zero uses six
+	// workers for callers constructing Runner directly. Set before Start.
+	GCWorkers int
+	// Global controls for automatic receipt cleanup; nil/zero inherit enabled/12h.
+	// Explicit manual GC requests continue to use their supplied retention.
+	IngestReceiptGCEnabled *bool
+	IngestReceiptMaxAge    time.Duration
+	// Zero disables historical empty-directory scanning for embedded callers.
+	EmptyDirectoryGCInterval time.Duration
+	// Independent of object GC workers. Zero uses six; set before Start.
+	EmptyDirectoryGCWorkers int
+	Usage                   func(context.Context, string) (storage.TenantUsageReport, error)
+	Audit                   func(event, tenant string, err error, fields map[string]any)
+	GC                      GCConfig
+	maintenance             state
 }
 
 type GCConfig struct {
@@ -71,10 +86,17 @@ func (s *Runner) auditInfo(event, tenant string, fields map[string]any) {
 }
 
 type state struct {
-	mu        sync.Mutex
-	lastGC    map[string]time.Time
-	gcCursor  map[string]string
-	gcRetryAt map[string]time.Time
+	mu              sync.Mutex
+	lastGC          map[string]time.Time
+	gcCursor        map[string]string
+	gcRetryAt       map[string]time.Time
+	compactRetries  map[string]compactRetryState
+	gcWork          map[string]*gcWorkState
+	gcQueue         []string
+	gcWake          chan struct{}
+	gcOnce          sync.Once
+	gcStarted       bool
+	gcInodePressure bool
 }
 
 const gcContinuationRetryBackoff = 30 * time.Second
@@ -125,6 +147,40 @@ func (s *Runner) Start(ctx context.Context, interval time.Duration) {
 	if interval <= 0 || s.Store == nil {
 		return
 	}
+	s.maintenance.gcOnce.Do(func() {
+		if s.EmptyDirectoryGCInterval > 0 {
+			workers := s.EmptyDirectoryGCWorkers
+			if workers <= 0 {
+				workers = 6
+			}
+			workers = min(workers, storage.MaxEmptyDirectoryGCWorkers)
+			for worker := range workers {
+				if !s.Store.StartBackground(ctx, func(ctx context.Context) {
+					s.runEmptyDirectoryGC(ctx, worker, workers)
+				}) {
+					break
+				}
+			}
+		}
+		s.maintenance.mu.Lock()
+		workers := s.GCWorkers
+		if workers <= 0 {
+			workers = 6
+		}
+		for range workers {
+			if !s.Store.StartBackground(ctx, s.runGCWorker) {
+				break
+			}
+			s.maintenance.gcStarted = true
+		}
+		s.maintenance.mu.Unlock()
+		s.Store.StartBackground(ctx, func(ctx context.Context) {
+			s.runGCDiscovery(ctx, min(interval, maintenanceGCDiscoveryInterval))
+		})
+		// Newly replaced index files have their own bounded worker pool. They must
+		// neither reset the historical GC cursor nor wait for a directory scan.
+		s.Store.StartBackground(ctx, s.runIndexCandidateGC)
+	})
 	// Run full multi-tenant sweeps independently from fast receipt packing and
 	// inode-pressure/GC continuation so a slow compaction cannot starve them.
 	s.Store.StartBackground(ctx, func(ctx context.Context) {
@@ -134,6 +190,16 @@ func (s *Runner) Start(ctx context.Context, interval time.Duration) {
 			select {
 			case <-ctx.Done():
 				return
+			case <-s.Store.MaintenanceWake():
+				for {
+					hint, ok := s.Store.TakeMaintenanceHint()
+					if !ok {
+						break
+					}
+					report := MaintenanceReport{}
+					s.maintainTenant(ctx, hint.TenantID, time.Now().UTC(), false, false, &report)
+					s.Store.CompleteMaintenanceHint(hint)
+				}
 			case <-ticker.C:
 				_ = s.Run(ctx, time.Now().UTC())
 			}
@@ -413,7 +479,7 @@ func (s *Runner) maintainTenant(ctx context.Context, tenantID string, now time.T
 		}
 	}
 	manifest = s.maybeAutoCompact(ctx, tenantID, manifest, config.Maintenance, report, &tenantReport)
-	s.maybeRunGC(ctx, tenantID, now, config.Maintenance, inodePressure, report, &tenantReport)
+	s.scheduleGC(ctx, tenantID, now, config.Maintenance, report, &tenantReport)
 	tenantReport.StorageFindings = s.storageLayoutFindings(ctx, tenantID, config.Maintenance, report)
 	s.RebuildIndexesIfNeeded(ctx, tenantID, config.Indexes, report, &tenantReport)
 	tenantReport.Manifest = manifest.Version
@@ -429,6 +495,10 @@ func (s *Runner) maybeAutoCompact(ctx context.Context, tenantID string, manifest
 	if !decision.Compact {
 		return manifest
 	}
+	if !s.compactRetryDue(tenantID, manifest.Version, time.Now()) {
+		tenantReport.Skipped = "compact_backoff"
+		return manifest
+	}
 	ctx, release, ok := s.enterScheduledMaintenance(ctx, tenantID, "compact", report, tenantReport)
 	if !ok {
 		return manifest
@@ -436,9 +506,26 @@ func (s *Runner) maybeAutoCompact(ctx context.Context, tenantID string, manifest
 	defer release()
 	next, err := s.Store.Compact(ctx, tenantID)
 	if err != nil {
+		s.markCompactFailure(tenantID, manifest.Version, time.Now())
 		report.addError(tenantID, "compact", err)
 		s.auditError("maintenance_compact_failed", tenantID, err, map[string]any{"reason": decision.Reason, "current": decision.Current, "threshold": decision.Threshold})
 		return manifest
+	}
+	s.clearCompactRetry(tenantID)
+	if s.Ingest != nil {
+		// A normal compaction can take long enough for WAL publication to hit
+		// the tail limit after the initial decision. Recheck after publication
+		// so that successful recovery does not wait for another retry deadline.
+		_, blocked := s.Ingest.CommitTailRecoveryReason(tenantID)
+		if decision.Reason == "commit_tail_recovery" || blocked {
+			fields := map[string]any{"version": next.Version, "compact_reason": decision.Reason, "commit_tail_blocked": blocked}
+			if err := s.Ingest.WakeTenantAfterRecovery(ctx, tenantID); err != nil {
+				report.addError(tenantID, "ingest_recovery_wake", err)
+				s.auditError("maintenance_ingest_recovery_wake_failed", tenantID, err, fields)
+			} else {
+				s.auditInfo("maintenance_ingest_recovery_woken", tenantID, fields)
+			}
+		}
 	}
 	report.Compacted++
 	tenantReport.Compacted = true
@@ -455,6 +542,11 @@ type CompactDecision struct {
 }
 
 func (s *Runner) CompactDecision(ctx context.Context, tenantID string, manifest storage.Manifest, config storage.TenantMaintenanceConfig, report *MaintenanceReport) CompactDecision {
+	if s.Ingest != nil {
+		if reason, blocked := s.Ingest.CommitTailRecoveryReason(tenantID); blocked {
+			return CompactDecision{Compact: true, Reason: "commit_tail_recovery", Current: int64(reason.Current), Threshold: int64(reason.Threshold)}
+		}
+	}
 	tailThreshold := intValue(config.CompactCommitTailThreshold, 1000)
 	tailLength := storage.ManifestCommitTailLength(manifest)
 	if tailThreshold > 0 && tailLength >= tailThreshold {
@@ -504,7 +596,9 @@ func (s *Runner) CompactDecision(ctx context.Context, tenantID string, manifest 
 }
 
 func (s *Runner) maybeRunGC(ctx context.Context, tenantID string, now time.Time, config storage.TenantMaintenanceConfig, inodePressure bool, report *MaintenanceReport, tenantReport *TenantMaintenanceReport) {
+	config = s.effectiveGCConfig(config)
 	if config.GCIntervalSeconds == nil || *config.GCIntervalSeconds <= 0 {
+		s.forgetGC(tenantID)
 		return
 	}
 	gc := s.gcConfig()
@@ -512,46 +606,79 @@ func (s *Runner) maybeRunGC(ctx context.Context, tenantID string, now time.Time,
 	if inodePressure {
 		interval = min(interval, gc.InodePressureInterval)
 	}
-	if !tenantReport.Compacted && !s.gcDue(tenantID, now, interval) {
+	cursor, ok := s.claimGC(tenantID, now, interval, gcPolicy(config))
+	if !ok {
 		return
 	}
 	ctx, release, ok := s.enterScheduledMaintenance(ctx, tenantID, "gc", report, tenantReport)
 	if !ok {
+		s.retryGC(tenantID, false)
 		return
 	}
 	defer release()
+	started := time.Now()
 	keepSnapshots := intValue(config.KeepSnapshots, 1)
 	gcReport, err := s.Store.RunGC(ctx, tenantID, storage.GCOptions{
+		UseReceiptHints:     true,
 		KeepSnapshots:       keepSnapshots,
 		DeadLetterMaxAge:    time.Duration(int64Value(config.DeadLetterMaxAgeSeconds, 0)) * time.Second,
 		TaskMaxAge:          time.Duration(int64Value(config.TaskMaxAgeSeconds, 0)) * time.Second,
+		IngestReceiptMaxAge: time.Duration(int64Value(config.IngestReceiptMaxAgeSeconds, 0)) * time.Second,
 		CleanupIndexOrphans: boolPtrValue(config.CleanupIndexOrphans, true),
-		CheckpointCursor:    s.gcCursor(tenantID),
+		CheckpointCursor:    cursor,
 		MaxDeletes:          gc.MaxDeletes,
 		RunBudget:           gc.RunBudget,
+		MaxDuration:         maintenanceGCRunBudget,
 	})
+	fields := map[string]any{
+		"gc_trace_id":     gcReport.TraceID,
+		"objects_by_kind": gcReport.Checkpoint.ObjectsByKind,
+		"deleted_files":   gcReport.FileChanges.DeletedFiles, "deleted_directories": gcReport.FileChanges.DeletedDirectories,
+		"active_read_views": gcReport.ReadViews.Active, "retired_keys": gcReport.ReadViews.RetiredKeys,
+		"oldest_read_view_age_seconds": gcReport.ReadViews.OldestAgeSeconds,
+		"oldest_read_view_trace_id":    gcReport.ReadViews.OldestTraceID, "oldest_read_view_span_id": gcReport.ReadViews.OldestSpanID,
+		"commit_cleanup_skipped_reason":   gcReport.CommitCleanupSkippedReason,
+		"index_cleanup_skipped_reason":    gcReport.IndexCleanupSkippedReason,
+		"snapshot_cleanup_skipped_reason": gcReport.SnapshotCleanupSkippedReason,
+		"index_cleanup_error":             gcReport.IndexCleanupError,
+		"keep_snapshots":                  keepSnapshots, "manifest_version": gcReport.ManifestVersion,
+		"deleted_snapshots": gcReport.DeletedSnapshots, "deleted_commits": gcReport.CommitCleanup.Deleted,
+		"deleted_deadletters": gcReport.DeletedDeadLetters, "deleted_tasks": gcReport.DeletedTasks,
+		"deleted_ingest_receipts":        gcReport.DeletedIngestReceipts,
+		"ingest_receipt_max_age_seconds": int64Value(config.IngestReceiptMaxAgeSeconds, 0),
+		"deleted_index_objects":          gcReport.DeletedIndexObjects, "deleted_objects": gcReport.Checkpoint.Deleted,
+		"visited_objects": gcReport.Checkpoint.VisitedObjects, "deferred_files": gcReport.Checkpoint.DeferredFiles,
+		"deferred_read_views": gcReport.Checkpoint.DeferredReadViews, "deferred_root_changes": gcReport.Checkpoint.DeferredRootChanges,
+		"cursor": cursor, "next_cursor": gcReport.Checkpoint.NextCursor,
+		"paused": gcReport.Checkpoint.Paused, "completed": gcReport.Checkpoint.Completed,
+		"duration_ms": float64(time.Since(started)) / float64(time.Millisecond),
+	}
 	if err != nil {
+		// Do not acknowledge a partial cursor on errors: a failed directory
+		// barrier must be retried from the last successful checkpoint.
+		s.retryGC(tenantID, true)
+		if gcTenantGone(err) {
+			s.forgetGC(tenantID)
+		}
 		if strings.Contains(err.Error(), "gc checkpoint") {
 			s.clearGCCursor(tenantID)
 		}
 		report.addError(tenantID, "gc", err)
-		s.auditError("maintenance_gc_failed", tenantID, err, map[string]any{"keep_snapshots": keepSnapshots})
+		s.auditError("maintenance_gc_failed", tenantID, err, fields)
 		return
 	}
-	s.markGC(tenantID, now, gcReport.Checkpoint)
+	s.markGC(tenantID, now.Add(time.Since(started)), gcReport.Checkpoint)
+	s.maintenance.mu.Lock()
+	if work := s.maintenance.gcWork[tenantID]; work != nil {
+		fields["next_run_at"] = work.retryAt
+		fields["gc_interval_seconds"] = s.maintenance.gcInterval(work.interval).Seconds()
+	}
+	fields["inode_pressure"] = s.maintenance.gcInodePressure
+	s.maintenance.mu.Unlock()
 	report.GCRuns++
 	tenantReport.GCRun = true
-	s.auditInfo("maintenance_gc_completed", tenantID, map[string]any{
-		"manifest_version":    gcReport.ManifestVersion,
-		"deleted_snapshots":   gcReport.DeletedSnapshots,
-		"deleted_deadletters": gcReport.DeletedDeadLetters,
-		"deleted_tasks":       gcReport.DeletedTasks,
-		"deleted_commits":     gcReport.CommitCleanup.Deleted,
-		"deleted_objects":     gcReport.Checkpoint.Deleted,
-		"deferred_files":      gcReport.Checkpoint.DeferredFiles,
-		"paused":              gcReport.Checkpoint.Paused,
-		"inode_pressure":      inodePressure,
-	})
+	fields["inode_pressure"] = inodePressure
+	s.auditInfo("maintenance_gc_completed", tenantID, fields)
 }
 
 func (s *Runner) RebuildIndexesIfNeeded(ctx context.Context, tenantID string, config storage.TenantIndexConfig, report *MaintenanceReport, tenantReport *TenantMaintenanceReport) {
@@ -644,24 +771,6 @@ func (s *Runner) storageLayoutFindings(ctx context.Context, tenantID string, con
 	return findings
 }
 
-func (s *Runner) gcDue(tenantID string, now time.Time, interval time.Duration) bool {
-	state := &s.maintenance
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if state.gcCursor[tenantID] != "" {
-		return true
-	}
-	last, ok := state.lastGC[tenantID]
-	return !ok || !now.Before(last.Add(interval))
-}
-
-func (s *Runner) gcCursor(tenantID string) string {
-	state := &s.maintenance
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	return state.gcCursor[tenantID]
-}
-
 func (s *Runner) gcRetryAfter(tenantID string) time.Time {
 	state := &s.maintenance
 	state.mu.Lock()
@@ -685,29 +794,6 @@ func (s *Runner) clearGCCursor(tenantID string) {
 	defer state.mu.Unlock()
 	delete(state.gcCursor, tenantID)
 	delete(state.gcRetryAt, tenantID)
-}
-
-func (s *Runner) markGC(tenantID string, now time.Time, checkpoint storage.GCCheckpoint) {
-	state := &s.maintenance
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if state.lastGC == nil {
-		state.lastGC = map[string]time.Time{}
-	}
-	if state.gcCursor == nil {
-		state.gcCursor = map[string]string{}
-	}
-	delete(state.gcRetryAt, tenantID)
-	if checkpoint.Paused && checkpoint.NextCursor != "" {
-		state.gcCursor[tenantID] = checkpoint.NextCursor
-		return
-	}
-	delete(state.gcCursor, tenantID)
-	if checkpoint.DeferredFiles > 0 && checkpoint.Deleted > 0 {
-		delete(state.lastGC, tenantID)
-		return
-	}
-	state.lastGC[tenantID] = now
 }
 
 func (r *MaintenanceReport) addError(tenantID string, action string, err error) {
@@ -752,4 +838,63 @@ func boolPtrValue(value *bool, fallback bool) bool {
 		return fallback
 	}
 	return *value
+}
+
+const (
+	autoCompactRetryInitialDelay = 30 * time.Second
+	autoCompactRetryMaxDelay     = 5 * time.Minute
+)
+
+type compactRetryState struct {
+	version int64
+	delay   time.Duration
+	retryAt time.Time
+}
+
+func (s *Runner) compactRetryDue(tenantID string, version int64, now time.Time) bool {
+	state := &s.maintenance
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	retry, ok := state.compactRetries[tenantID]
+	if !ok {
+		return true
+	}
+	// A new graph version writes different immutable snapshot keys and can
+	// escape a conflict on the old version without waiting for its backoff.
+	if retry.version != version {
+		delete(state.compactRetries, tenantID)
+		return true
+	}
+	return !now.Before(retry.retryAt)
+}
+
+func (s *Runner) markCompactFailure(tenantID string, version int64, now time.Time) compactRetryState {
+	state := &s.maintenance
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.compactRetries == nil {
+		state.compactRetries = make(map[string]compactRetryState)
+	}
+	previous := state.compactRetries[tenantID]
+	delay := autoCompactRetryInitialDelay
+	if previous.version == version && previous.delay > 0 {
+		delay = min(previous.delay*2, autoCompactRetryMaxDelay)
+	}
+	retry := compactRetryState{version: version, delay: delay, retryAt: now.Add(delay)}
+	state.compactRetries[tenantID] = retry
+	return retry
+}
+
+func (s *Runner) clearCompactRetry(tenantID string) {
+	state := &s.maintenance
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	delete(state.compactRetries, tenantID)
+}
+
+func (s *Runner) gcCursor(tenantID string) string {
+	state := &s.maintenance
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	return state.gcCursor[tenantID]
 }

@@ -11,20 +11,22 @@ import (
 )
 
 type slotAdmission struct {
-	global       chan struct{}
-	perTenantMax int
-	queueTimeout time.Duration
-	timeoutErr   func() error
-	mu           sync.Mutex
-	tenants      map[string]*tenantAdmission
-	idle         []*tenantAdmission
-	active       atomic.Int64
-	waiting      atomic.Int64
+	finishingEnabled bool
+	global           chan struct{}
+	perTenantMax     int
+	queueTimeout     time.Duration
+	timeoutErr       func() error
+	mu               sync.Mutex
+	tenants          map[string]*tenantAdmission
+	idle             []*tenantAdmission
+	active           atomic.Int64
+	waiting          atomic.Int64
 }
 
 type tenantAdmission struct {
-	slot chan struct{}
-	refs int
+	finishing chan struct{}
+	slot      chan struct{}
+	refs      int
 }
 
 type QueryAdmission struct {
@@ -135,6 +137,9 @@ func (a *slotAdmission) retainTenant(tenantID string) *tenantAdmission {
 			a.idle = a.idle[:n-1]
 		} else {
 			tenant = &tenantAdmission{slot: make(chan struct{}, a.perTenantMax)}
+			if a.finishingEnabled {
+				tenant.finishing = make(chan struct{}, a.perTenantMax)
+			}
 		}
 		a.tenants[tenantID] = tenant
 	}

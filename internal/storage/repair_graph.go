@@ -125,7 +125,7 @@ func edgeIssue(code string, edge graph.Edge, message string) RepairIssue {
 		ResourceType: "edge",
 		ResourceID:   edge.ID,
 		Message:      message,
-		Repairable:   false,
+		Repairable:   code == "missing_relation_type",
 		Details:      map[string]any{"type": edge.Type, "from": edge.From, "to": edge.To},
 	}
 }

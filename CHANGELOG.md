@@ -5,6 +5,37 @@ versioning; release tags and binaries expose the exact build commit and date.
 
 ## [Unreleased]
 
+- Release local listing IO permits between directory-read batches and file
+  stats. Pin overlapping directory replacements separately to preserve restore
+  safety. Empty-parent pruning now tries exclusive IO without queuing ahead of
+  foreground reads/writes, bounds each pass, and retains up to 1024 parents for
+  retry by later deletes/GC. Overflow and restart leftovers remain eligible for
+  explicit offline cleanup; write-backpressure thresholds are unchanged.
+
+- Move historical full-tree cleanup out of ordinary service startup. Keep data
+  directory ownership, incomplete-restore checks, restore/replication recovery
+  and WAL validation. Add explicit standalone `graphdb cleanup-storage` offline
+  maintenance, with exclusive ownership and cooperative cancellation. Startup
+  reports `startup_cleanup_skipped`; explicit cleanup retains the existing
+  `startup_cleanup_*` start, five-second progress and outcome logs, including
+  directory/operation, scanned and deleted counts, and elapsed time.
+
+- Create complete management metadata before the first automatic tenant write;
+  reject writes to published graphs until valid management metadata is available.
+  Preserve blocked initialization state when recovering pending/backup records,
+  including first writes whose manifest has not yet been published. Retain blocked,
+  operation-bound initialization records across failed create/clone/restore or
+  object-store replacement, and require completed metadata for local directory
+  publication. Report missing metadata accurately in tenant lists. Upgrade all
+  instances sharing storage before using the new pending-record format.
+
+- Reject tenant migration when source or staged management metadata is missing,
+  including overwrite and empty-target copies. Preserve lifecycle status and
+  reject invalid shard transfers before publishing target incarnation controls;
+  emit metadata rejection diagnostics. Legacy sources must complete metadata
+  recovery or explicit initialization before migration. Dry-run remains an
+  inventory only.
+
 ## [2.7.6] - 2026-12-07
 
 - Refresh a tenant's cached placement when read routing cannot find the old

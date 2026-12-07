@@ -159,7 +159,7 @@ func NormalizeCommitForParquet(commit graph.Commit) (graph.Commit, string, error
 
 func normalizeCommitDirect(commit graph.Commit) (graph.Commit, bool) {
 	m := commit.Mutations
-	if len(m.UpsertCITypes) > 0 || len(m.UpsertRelationTypes) > 0 ||
+	if len(m.ConditionalEntities) > 0 || len(m.UpsertCITypes) > 0 || len(m.UpsertRelationTypes) > 0 ||
 		len(m.DeleteEntityRequests) > 0 || len(m.MarkSourceStale) > 0 ||
 		len(m.DeleteEdgeRequests) > 0 || len(m.MergeEntities) > 0 ||
 		len(m.SplitEntities) > 0 {

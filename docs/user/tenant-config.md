@@ -21,11 +21,112 @@ curl -sS -X POST "$WRITER/v1/tenants" \
   }'
 ```
 
+Repeating creation of a fully initialized, non-deleted tenant returns its current info
+without overwriting its name, configuration or Source Policy, or re-enabling a
+disabled tenant. In local coordination mode, tenants already registered and
+associated with a known writer fence in this instance use a read-only fast path.
+It re-reads and validates metadata, the manifest and purge state without waiting
+for the tenant lock held by commits, index rebuilds or GC. It neither renews a
+lease nor writes the registry; an expired cached lease can still identify the
+fence for this read-only check. New tenants, cold caches, soft-deleted tenants and
+lifecycle changes retain the original locked path. PostgreSQL coordination is
+unchanged. This does not guarantee bounded latency for every create request.
+
+To diagnose creation latency, inspect `admission_wait` (concurrent creates),
+`existing` (read-only validation) and the local phases listed below under
+`graphdb.storage.tenant.create`. The individual-object publication path uses
+`lock_wait` for the tenant lock. `graphdb.tenant.create.fast_path` indicates
+a fast-path hit; the `existing` span's `graphdb.tenant.create.fast_path_result`
+records its validation outcome. Lifecycle APIs record request cancellation as
+HTTP 499 and deadline expiration as 504, not 400. Creation logs distinguish
+info-level `tenant_create_canceled`, error-level `tenant_create_timeout`, and
+ordinary `tenant_create_failed` errors.
+
+Creation publishes active management metadata only after configuration and Source
+Policy templates succeed, so a failed template write remains retryable. Status
+cache fills validate their read token against concurrent mutations/invalidation.
+Local creation still protects directory traversal and publication, but releases
+tenant read/ingest/maintenance gates before temporary-directory cleanup. The
+request still waits for cleanup; store closure also waits to prevent concurrent
+startup recovery of the same directory.
+
+The first write to a new tenant still initializes it automatically, but now saves
+active management metadata, including creation/update times, before graph data.
+`InitTenant` uses the same metadata guard. A published manifest with missing
+metadata is not a new tenant: writes and new WAL acceptance return HTTP 409 /
+`repair_required`. Tenant detail and list responses report `exists:false` for
+missing management metadata. Establish the intended lifecycle state before
+explicitly repairing it; automatic writes do not recreate a missing record.
+
+Individual-object create, clone, restore and migration save an `initializing`
+record before publishing graph objects. Failed operations retain that record and
+block ordinary data reads/writes. Retry the original lifecycle operation;
+`enable` and generic repair cannot activate a partially initialized tenant.
+Creation retries must match the original options; `initialization_operation`
+and `initialization_hash` identify an unfinished request without storing its
+body. Local directory publication requires valid, completed metadata in staging.
+Migration also rejects an `initializing` source. Object-store replacement is
+still not atomic: this guard blocks access to a failed partial replacement but
+does not roll it back to the old graph.
+
+Upgrade all instances sharing tenant storage, including all Raft replicas,
+before resuming writes and lifecycle operations. Mixed-version writes are not
+supported: old writers do not create the new management records, and older
+readers cannot read the pending metadata representation.
+Explicit purge, including HA replica retirement/discard, still intentionally
+removes a tenant's management metadata together with its graph.
+
+Correlate these events by `tenant` and `trace_id` when investigating missing metadata:
+
+| Event | Evidence |
+|---|---|
+| `tenant_create_started` | Caller `remote_addr`, `user_agent`, available request deadline, and template presence |
+| `tenant_create_fallback` | Fast-path miss reason, including `metadata_missing`, `metadata_deleted`, `metadata_read_error`, or cold caches |
+| `tenant_create_state` | Metadata existence/status and manifest existence/version; `unmanaged_existing` means a manifest exists without management metadata |
+| `tenant_metadata_read_failed` | Read, format, decode or tenant-identity error, distinguished from a missing object |
+| `tenant_metadata_missing_after_present` | A cached positive observation became missing on refresh; this history is not retained across restart, invalidation or eviction |
+| `tenant_lifecycle_phase_started` / `tenant_lifecycle_phase` | Phase start/end, duration, success, error and cancellation; `metadata.write` identifies metadata writes |
+| `tenant_metadata_deleted` | Confirmed metadata deletion by purge, with its operation ID |
+| `tenant_write_rejected` | `reason=metadata_missing`: a published graph has no management metadata |
+| `tenant_migration_rejected` | `reason=metadata_missing`: source or staged migration input lacks management metadata; `operation=migration` |
+| `tenant_create_cleanup_deferred` | Staging retained because a journal remains or cannot be checked |
+
+Storage events include `instance_id`, logical `metadata_key` and `staging`, without
+metadata contents. A successful write with `staging=true` is only a staging write;
+local publication requires a successful `create.publish` phase. Local backup
+restoration uses `restore.publish` for its directory publication.
+
+The `graphdb.storage.tenant.metadata.read` span reports
+`graphdb.tenant.metadata.result` as `present`, `missing`, `read_error`,
+`invalid_format`, `decode_error`, or `tenant_mismatch`. Creation phase spans use
+the prefix `graphdb.storage.tenant.` with `create.pause_ingest`,
+`create.lock_read_views`, `create.lock_maintenance`, `create.build`,
+`create.templates`, `create.lock_directory`, `create.link_tree`, `create.publish`,
+and `create.cleanup`. Tree linking also reports directories, files, linked files
+and retained staging files.
+
+Older partially initialized tenants and missing objects caused by external
+deletion, volume replacement or migration still require change-history evidence.
+A missing observation alone does not identify who removed an object. Existing
+tenant configuration is not automatically rewritten.
+
+Actual tenant migration requires valid source management metadata
+(`tenants/<tenant>/metadata.parquet` under the storage prefix), even when the
+destination is empty or overwrite is requested. The offline copier checks it
+before touching the target and revalidates the staged copy before publication;
+shard export and install enforce the same requirement. Migration preserves the
+source's active, disabled or soft-deleted status without synthesizing an active
+record. For a legacy or damaged source without metadata, first establish the
+intended lifecycle state and restore or explicitly initialize its management
+metadata, then retry. Do not assume missing metadata means active. `-dry-run`
+still only inventories objects; success does not establish migration readiness.
+
 List:
 
 ```sh
 curl -sS "$WRITER/v1/tenants"
 curl -sS "$WRITER/v1/tenants?include_legacy=true"
+curl -sS "$WRITER/v1/tenants?details=true"
 ```
 
 For large registries, request a bounded page and search tenant IDs:
@@ -178,6 +279,20 @@ Config sections:
 - `indexes`: auto rebuild behavior.
 
 `0` usually means no quota or disabled threshold, depending on the field.
+
+Set `maintenance.ingest_receipt_max_age_seconds` to retain successful batch
+receipts for a configurable number of seconds, for example `43200` for 12 hours.
+Omission inherits the global automatic policy, enabled with a `12h` window by
+default. Explicit `0` opts that tenant out; a positive value overrides the window.
+`GRAPHDB_INGEST_RECEIPT_GC_ENABLED=false` disables automatic receipt cleanup for
+all tenants; `GRAPHDB_INGEST_RECEIPT_MAX_AGE=12h` controls the inherited window.
+Both environment settings require a restart. Background maintenance and
+`gc_interval_seconds > 0` must be enabled. Retention starts at batch
+completion and replay does not renew it. Idempotent replay and batch status keep
+their existing behavior within that window. Cover the upstream retry, replay and
+status lookup window when choosing a value. A shorter policy also applies to
+existing receipts; increasing it cannot restore deleted receipts. Preserve other
+existing settings when updating tenant configuration. See [GC receipt cleanup](tasks-maintenance.md#gc).
 
 ## Tenant Usage
 

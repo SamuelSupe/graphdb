@@ -26,10 +26,10 @@ func (c *ReaderCache) ConfigureCapacity(maxTenants int, maxBytes int64) {
 	c.bytes = 0
 	for tenantID, entry := range c.entries {
 		if entry.bytes <= 0 {
-			entry.bytes = normalizedWriteCacheBytes(loadedGraph{
-				Graph: entry.graph, Manifest: entry.manifest, Meta: entry.meta,
-			})
-			c.entries[tenantID] = entry
+			// All published entries must have a prepared weight. Drop invalid
+			// internal entries instead of hashing a graph under the global lock.
+			delete(c.entries, tenantID)
+			continue
 		}
 		c.bytes = addWriteCacheBytes(c.bytes, entry.bytes)
 	}
@@ -39,9 +39,7 @@ func (c *ReaderCache) ConfigureCapacity(maxTenants int, maxBytes int64) {
 
 func (c *ReaderCache) storeEntryLocked(tenantID string, entry cacheEntry) error {
 	if entry.bytes <= 0 {
-		entry.bytes = normalizedWriteCacheBytes(loadedGraph{
-			Graph: entry.graph, Manifest: entry.manifest, Meta: entry.meta,
-		})
+		return errors.New("reader cache entry size must be prepared before publication")
 	}
 	if entry.bytes > c.MaxBytes {
 		c.deleteEntryLocked(tenantID)

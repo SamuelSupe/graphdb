@@ -112,6 +112,12 @@ func (s *TenantStore) ListEntities(ctx context.Context, tenantID string, options
 	} else if stats.fallbackReason == "" {
 		stats.fallbackReason = "catalog_unavailable_or_newer"
 	}
+	// A graph-fallback cursor cannot switch to an older index catalog on its next page.
+	if hasCursorVersion && scanVersion != cursorVersion {
+		indexedRead = false
+		scanVersion = manifestVersion
+		stats.fallbackReason = "cursor_graph_version"
+	}
 	if options.MinVersion > 0 && scanVersion < options.MinVersion {
 		indexedRead = false
 		scanVersion = manifestVersion
@@ -230,6 +236,9 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 	candidateScans := make(map[string]parquetEntityCandidateScan)
 	objectBytes := make(map[string]entityScanObjectBytes)
 	consumePage := func(page EntityPageData, shard string, candidates map[string]struct{}, candidateFiltered bool) bool {
+		_, consumeSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.consume_page", attribute.String("graphdb.scan.shard", shard))
+		defer endStorageSpan(consumeSpan, nil)
+		stats.pagesConsumed++
 		for _, entity := range page.Entities {
 			stats.entitiesExamined++
 			if candidateFiltered {
@@ -263,7 +272,10 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 			loaded.available = true
 			stats.physicalObjectReuses++
 		} else {
-			loaded.data, loaded.meta, loaded.available, loaded.cached, loadErr = s.loadParquetEntityPageObjectBytes(ctx, tenantID, version, spec)
+			loadCtx, loadSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.load_object_bytes")
+			loaded.data, loaded.meta, loaded.available, loaded.cached, loadErr = s.loadParquetEntityPageObjectBytes(loadCtx, tenantID, version, spec)
+			loadSpan.SetAttributes(attribute.Bool("graphdb.scan.raw_cache_hit", loaded.cached), attribute.Bool("graphdb.scan.object_loaded", loaded.available && !loaded.cached))
+			endStorageSpan(loadSpan, loadErr)
 			if loadErr != nil || !loaded.available {
 				return loaded, loadErr
 			}
@@ -395,8 +407,15 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 		if err != nil {
 			return false, false, err
 		}
+		_, rawSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.cache_raw_page")
 		s.putVerifiedCachedIndexObject("entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash, loaded.data, loaded.meta)
+		if len(loaded.data) > 0 {
+			stats.rawCacheStores++
+		}
+		endStorageSpan(rawSpan, nil)
+		_, cacheSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.cache_decoded_page")
 		s.putCachedEntityPage(tenantID, version, key, spec.ContentHash, spec.SchemaHash, loaded.page, loaded.meta.ETag)
+		endStorageSpan(cacheSpan, nil)
 		return done, available, nil
 	}
 	prefetch := rangeScanPrefetch{store: s, ctx: ctx}

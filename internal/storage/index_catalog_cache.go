@@ -18,6 +18,7 @@ type catalogSingleflightLoad[T any] struct {
 type indexCatalogLoad = catalogSingleflightLoad[IndexCatalog]
 
 type catalogSingleflightOps[T any] struct {
+	forceRefresh bool
 	abortMessage string
 	getFresh     func(tenantID string, now time.Time) (T, ObjectMeta, bool)
 	getLoads     func() map[string]*catalogSingleflightLoad[T]
@@ -44,13 +45,17 @@ func loadSingleflightCatalog[T any](
 	ops catalogSingleflightOps[T],
 ) (T, ObjectMeta, error) {
 	for {
+		if err := ctx.Err(); err != nil {
+			var zero T
+			return zero, ObjectMeta{}, err
+		}
 		s.lockMu.Lock()
-		if catalog, meta, ok := ops.getFresh(tenantID, time.Now()); ok {
+		if catalog, meta, ok := ops.getFresh(tenantID, time.Now()); ok && !ops.forceRefresh {
 			s.lockMu.Unlock()
 			return catalogCacheResult(catalog, meta)
 		}
 		loads := ops.getLoads()
-		if load := loads[tenantID]; load != nil {
+		if load := loads[tenantID]; !ops.forceRefresh && load != nil {
 			s.lockMu.Unlock()
 			select {
 			case <-load.done:
@@ -74,7 +79,11 @@ func loadSingleflightCatalog[T any](
 		loads[tenantID] = load
 		s.lockMu.Unlock()
 
-		return runSingleflightCatalogLoad(s, ctx, tenantID, load, ops)
+		catalog, meta, err := runSingleflightCatalogLoad(s, ctx, tenantID, load, ops)
+		if load.canceled && ctx.Err() == nil {
+			continue
+		}
+		return catalog, meta, err
 	}
 }
 
@@ -119,12 +128,14 @@ func finishSingleflightCatalogLoad[T any](
 	}
 	s.lockMu.Lock()
 	now := time.Now()
-	stale := ops.getGen(tenantID) != load.generation
-	if cached, cachedMeta, ok := ops.getFresh(tenantID, now); ok {
+	stale := ops.getGen(tenantID) != load.generation || ops.getLoads()[tenantID] != load
+	if cached, cachedMeta, ok := ops.getFresh(tenantID, now); ok && (!ops.forceRefresh || stale) {
 		catalog, meta = cached, cachedMeta
 		_, _, err = catalogCacheResult(cached, cachedMeta)
 		canceled = false
-	} else if !stale {
+	} else if stale {
+		canceled = true
+	} else if !canceled {
 		ops.store(tenantID, catalog, meta, err, now)
 	}
 	load.catalog = ops.copyValue(catalog)
@@ -153,8 +164,10 @@ func (s *TenantStore) getCachedIndexCatalogFreshLocked(
 func (s *TenantStore) loadIndexCatalog(
 	ctx context.Context,
 	tenantID string,
+	forceRefresh bool,
 ) (IndexCatalog, ObjectMeta, error) {
 	return loadSingleflightCatalog(s, ctx, tenantID, catalogSingleflightOps[IndexCatalog]{
+		forceRefresh: forceRefresh,
 		abortMessage: "index catalog load aborted",
 		getFresh:     s.getCachedIndexCatalogFreshLocked,
 		getLoads:     func() map[string]*indexCatalogLoad { return s.indexCatalogLoads },

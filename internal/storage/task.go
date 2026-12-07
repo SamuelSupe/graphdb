@@ -91,12 +91,25 @@ func (s *TenantStore) startTaskLocked(ctx context.Context, tenantID, taskType st
 }
 
 func (s *TenantStore) startTaskIDLocked(ctx context.Context, tenantID, taskType string, params map[string]any, replace bool, id string) (Task, error) {
+	if taskType == TaskTypeTenantRestore {
+		var err error
+		ctx, err = s.resumeTenantRestoreAdmission(ctx, tenantID)
+		if err != nil {
+			return Task{}, err
+		}
+	}
 	boundCtx, err := s.acquireAndBindWriterFence(ctx, tenantID)
 	if err != nil {
 		return Task{}, err
 	}
 	ctx = boundCtx
-	if err := s.EnsureTenantWritable(ctx, tenantID); err != nil {
+	checkCtx := context.WithValue(ctx, tenantMetadataAdmissionKey{}, true)
+	if taskType == TaskTypeTenantRestore {
+		checkCtx = s.initializingTenant(checkCtx, tenantID)
+	} else if taskType == TaskTypeRepair {
+		checkCtx = s.repairingTenant(checkCtx, tenantID)
+	}
+	if err := s.EnsureTenantWritable(checkCtx, tenantID); err != nil {
 		return Task{}, err
 	}
 	if s.ReplicationMode && !replace {
@@ -357,7 +370,11 @@ func (s *TenantStore) runTaskOperation(ctx context.Context, task Task) (map[stri
 			}
 			return s.updateTaskProgress(ctx, task, "repair_"+action.Type, min(1+completed, taskTotal-1), taskTotal, checkpoint)
 		}
-		report, err := s.RepairTenant(ctx, task.TenantID, RepairOptions{Apply: boolTaskParam(task.Params, "apply"), Progress: progress})
+		report, err := s.RepairTenant(ctx, task.TenantID, RepairOptions{
+			Apply:         boolTaskParam(task.Params, "apply"),
+			AllowDataLoss: boolTaskParam(task.Params, "allow_data_loss"),
+			Progress:      progress,
+		})
 		if err == nil {
 			taskTotal := max(total, len(report.Plan)+2)
 			_ = s.updateTaskProgress(ctx, task, "repair_done", taskTotal, taskTotal, map[string]any{"phase": "repair_done", "status": report.Status, "actions": len(report.Actions), "remaining_issues": len(report.RemainingIssues), "verification_status": verificationStatus(report.Verification)})
@@ -611,6 +628,9 @@ func validateTaskParams(taskType string, params map[string]any) error {
 	if intTaskParam(params, "limit") < 0 || intTaskParam(params, "keep_snapshots") < 0 || intTaskParam(params, "max_deletes") < 0 || int64TaskParam(params, "deadletter_max_age_seconds") < 0 || int64TaskParam(params, "task_max_age_seconds") < 0 || int64TaskParam(params, "query_timeout_ms") < 0 {
 		return fmt.Errorf("task numeric params must be non-negative")
 	}
+	if err := validateIngestReceiptMaxAgeSeconds(int64TaskParam(params, "ingest_receipt_max_age_seconds")); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -619,6 +639,7 @@ func gcOptionsFromTask(params map[string]any) GCOptions {
 		KeepSnapshots:       intTaskParam(params, "keep_snapshots"),
 		DeadLetterMaxAge:    time.Duration(int64TaskParam(params, "deadletter_max_age_seconds")) * time.Second,
 		TaskMaxAge:          time.Duration(int64TaskParam(params, "task_max_age_seconds")) * time.Second,
+		IngestReceiptMaxAge: time.Duration(int64TaskParam(params, "ingest_receipt_max_age_seconds")) * time.Second,
 		CleanupIndexOrphans: boolTaskParam(params, "cleanup_index_orphans"),
 		CheckpointCursor:    stringTaskParam(params, "cursor"),
 		MaxDeletes:          intTaskParam(params, "max_deletes"),

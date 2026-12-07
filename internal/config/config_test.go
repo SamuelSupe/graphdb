@@ -248,23 +248,6 @@ func TestLoadKeepsPprofDisabledByDefault(t *testing.T) {
 	}
 }
 
-func TestLoadRequiresSeparateAdminListenerForPprof(t *testing.T) {
-	setLocalConfigEnv(t)
-	t.Setenv("GRAPHDB_PPROF_ENABLED", "true")
-	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "GRAPHDB_ADMIN_ADDR is required") {
-		t.Fatalf("Load err = %v, want admin addr validation", err)
-	}
-
-	t.Setenv("GRAPHDB_ADMIN_ADDR", "127.0.0.1:8081")
-	cfg, err := Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !cfg.PprofEnabled || cfg.AdminAddr != "127.0.0.1:8081" {
-		t.Fatalf("admin config = addr %q pprof %t", cfg.AdminAddr, cfg.PprofEnabled)
-	}
-}
-
 func TestLoadRejectsSharedDataAndAdminListener(t *testing.T) {
 	setLocalConfigEnv(t)
 	t.Setenv("GRAPHDB_ADDR", "127.0.0.1:8080")
@@ -787,6 +770,14 @@ func setLocalConfigEnv(t *testing.T) {
 	t.Setenv("GRAPHDB_SLOW_QUERY_THRESHOLD", "")
 	t.Setenv("GRAPHDB_INDEX_HEALTH_INTERVAL", "")
 	t.Setenv("GRAPHDB_MAINTENANCE_INTERVAL", "")
+	t.Setenv("GRAPHDB_MAINTENANCE_MAX_BYTES", "")
+	t.Setenv("GRAPHDB_MAINTENANCE_MAX_CONCURRENT", "")
+	t.Setenv("GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT", "")
+	t.Setenv("GRAPHDB_GC_WORKERS", "")
+	t.Setenv("GRAPHDB_INGEST_RECEIPT_GC_ENABLED", "")
+	t.Setenv("GRAPHDB_INGEST_RECEIPT_MAX_AGE", "")
+	t.Setenv("GRAPHDB_EMPTY_DIRECTORY_GC_WORKERS", "")
+	t.Setenv("GRAPHDB_EMPTY_DIRECTORY_GC_INTERVAL", "")
 	t.Setenv("GRAPHDB_MAINTENANCE_GC_MAX_DELETES", "")
 	t.Setenv("GRAPHDB_MAINTENANCE_GC_RUN_BUDGET", "")
 	t.Setenv("GRAPHDB_MAINTENANCE_GC_CONTINUATION_INTERVAL", "")
@@ -799,6 +790,8 @@ func setLocalConfigEnv(t *testing.T) {
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_MAX_BYTES", "")
 	t.Setenv("GRAPHDB_READER_INDEX_CACHE_DIR", "")
 	t.Setenv("GRAPHDB_INDEX_ENTITY_RECORDS", "")
+	t.Setenv("GRAPHDB_INDEX_FLAT_LAYOUT", "")
+	t.Setenv("GRAPHDB_INDEX_INCREMENTAL_PACKING", "")
 	t.Setenv("GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES", "")
 	t.Setenv("GRAPHDB_FAULT_OBJECT_READ_DELAY", "")
 	t.Setenv("GRAPHDB_OTLP_ENDPOINT", "")
@@ -853,5 +846,199 @@ func TestDefaultStreamSnapshotsRetainsExplicitCompatibilityOptOut(t *testing.T) 
 	cfg, err = Load()
 	if err != nil || cfg.Raft.StreamSnapshots {
 		t.Fatalf("explicit compatibility setting lost: %+v %v", cfg.Raft, err)
+	}
+}
+
+func TestLoadAllowsCombinedListenerForPprof(t *testing.T) {
+	setLocalConfigEnv(t)
+	t.Setenv("GRAPHDB_PPROF_ENABLED", "true")
+	if cfg, err := Load(); err != nil || !cfg.PprofEnabled || cfg.AdminAddr != "" {
+		t.Fatalf("combined pprof config = %+v, err = %v", cfg, err)
+	}
+
+	t.Setenv("GRAPHDB_ADMIN_ADDR", "127.0.0.1:8081")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.PprofEnabled || cfg.AdminAddr != "127.0.0.1:8081" {
+		t.Fatalf("admin config = addr %q pprof %t", cfg.AdminAddr, cfg.PprofEnabled)
+	}
+}
+
+func TestLoadMaintenanceMaxConcurrent(t *testing.T) {
+	for _, tt := range []struct {
+		value string
+		want  int
+	}{
+		{"", 8}, {"1", 1}, {"2", 2}, {"8", 8}, {"16", 16},
+		{"0", 0}, {"-1", 0}, {"1.5", 0}, {"invalid", 0}, {"999999999999999999999999", 0},
+	} {
+		t.Run(tt.value, func(t *testing.T) {
+			setLocalConfigEnv(t)
+			t.Setenv("GRAPHDB_MAINTENANCE_MAX_CONCURRENT", tt.value)
+			cfg, err := Load()
+			if tt.want == 0 {
+				if err == nil || !strings.Contains(err.Error(), "GRAPHDB_MAINTENANCE_MAX_CONCURRENT") {
+					t.Fatalf("invalid maintenance capacity accepted: %v", err)
+				}
+				return
+			}
+			if err != nil || cfg.MaintenanceMaxConcurrent != tt.want {
+				t.Fatalf("capacity=%d err=%v want=%d", cfg.MaintenanceMaxConcurrent, err, tt.want)
+			}
+			if cfg.GCWorkers != 6 {
+				t.Fatalf("maintenance capacity changed GC worker default: %d", cfg.GCWorkers)
+			}
+		})
+	}
+}
+
+func TestLoadGCWorkers(t *testing.T) {
+	for _, tt := range []struct {
+		value string
+		want  int
+	}{
+		{"", 6}, {"1", 1}, {"2", 2}, {"3", 3}, {"4", 4}, {"6", 6}, {"16", 16},
+		{"0", 0}, {"-1", 0}, {"1.5", 0}, {"invalid", 0},
+	} {
+		t.Run(tt.value, func(t *testing.T) {
+			setLocalConfigEnv(t)
+			t.Setenv("GRAPHDB_GC_WORKERS", tt.value)
+			cfg, err := Load()
+			if tt.want == 0 {
+				if err == nil || !strings.Contains(err.Error(), "GRAPHDB_GC_WORKERS") {
+					t.Fatalf("invalid workers accepted: %v", err)
+				}
+				return
+			}
+			if err != nil || cfg.GCWorkers != tt.want {
+				t.Fatalf("workers=%d err=%v want=%d", cfg.GCWorkers, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoadEmptyDirectoryGCWorkers(t *testing.T) {
+	for _, tt := range []struct {
+		value string
+		want  int
+	}{
+		{"", 6}, {"1", 1}, {"4", 4}, {"6", 6}, {"8", 8}, {"16", 16}, {"32", 32},
+		{"0", 0}, {"-1", 0}, {"33", 0}, {"1.5", 0}, {"invalid", 0},
+	} {
+		t.Run(tt.value, func(t *testing.T) {
+			setLocalConfigEnv(t)
+			t.Setenv("GRAPHDB_EMPTY_DIRECTORY_GC_WORKERS", tt.value)
+			cfg, err := Load()
+			if tt.want == 0 {
+				if err == nil || !strings.Contains(err.Error(), "GRAPHDB_EMPTY_DIRECTORY_GC_WORKERS") {
+					t.Fatalf("invalid workers accepted: %v", err)
+				}
+				return
+			}
+			if err != nil || cfg.EmptyDirectoryGCWorkers != tt.want || cfg.GCWorkers != 6 {
+				t.Fatalf("empty workers=%d object workers=%d err=%v", cfg.EmptyDirectoryGCWorkers, cfg.GCWorkers, err)
+			}
+		})
+	}
+}
+
+func TestLoadEmptyDirectoryGCInterval(t *testing.T) {
+	for _, tt := range []struct {
+		value   string
+		want    time.Duration
+		invalid bool
+	}{
+		{"", 250 * time.Millisecond, false}, {"0", 0, false},
+		{"1s", time.Second, false}, {"-1s", 0, true}, {"invalid", 0, true},
+	} {
+		t.Run(tt.value, func(t *testing.T) {
+			setLocalConfigEnv(t)
+			t.Setenv("GRAPHDB_EMPTY_DIRECTORY_GC_INTERVAL", tt.value)
+			cfg, err := Load()
+			if tt.invalid {
+				if err == nil || !strings.Contains(err.Error(), "GRAPHDB_EMPTY_DIRECTORY_GC_INTERVAL") {
+					t.Fatalf("invalid interval accepted: %v", err)
+				}
+				return
+			}
+			if err != nil || cfg.EmptyDirectoryGCInterval != tt.want {
+				t.Fatalf("interval=%s want=%s err=%v", cfg.EmptyDirectoryGCInterval, tt.want, err)
+			}
+		})
+	}
+}
+
+func TestLoadMaintenanceBuildMaxConcurrent(t *testing.T) {
+	for _, tt := range []struct {
+		value string
+		want  int
+	}{
+		{"", 4}, {"1", 1}, {"2", 2}, {"4", 4}, {"8", 8},
+		{"0", 0}, {"-1", 0}, {"1.5", 0}, {"invalid", 0}, {"999999999999999999999999", 0},
+	} {
+		t.Run(tt.value, func(t *testing.T) {
+			setLocalConfigEnv(t)
+			t.Setenv("GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT", tt.value)
+			cfg, err := Load()
+			if tt.want == 0 {
+				if err == nil || !strings.Contains(err.Error(), "GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT") {
+					t.Fatalf("invalid build capacity accepted: %v", err)
+				}
+				return
+			}
+			if err != nil || cfg.MaintenanceBuildMaxConcurrent != tt.want {
+				t.Fatalf("capacity=%d err=%v want=%d", cfg.MaintenanceBuildMaxConcurrent, err, tt.want)
+			}
+			if cfg.GCWorkers != 6 || cfg.MaintenanceMaxConcurrent != 8 {
+				t.Fatal("build capacity changed GC/execution capacity defaults")
+			}
+			if cfg.MaintenanceMaxBytes != 1<<30 {
+				t.Fatalf("maintenance memory budget = %d, want 1 GiB", cfg.MaintenanceMaxBytes)
+			}
+		})
+	}
+}
+
+func TestLoadFlatIndexLayoutDefaultsEnabledAndAllowsOptOut(t *testing.T) {
+	setLocalConfigEnv(t)
+	for _, value := range []string{"", "true", "false", "invalid"} {
+		t.Setenv("GRAPHDB_INDEX_FLAT_LAYOUT", value)
+		cfg, err := Load()
+		if value == "invalid" {
+			if err == nil {
+				t.Fatal("invalid flat-layout toggle accepted")
+			}
+			continue
+		}
+		if err != nil || cfg.IndexFlatLayout != (value != "false") {
+			t.Fatalf("flat-layout toggle %q: enabled=%v err=%v", value, cfg.IndexFlatLayout, err)
+		}
+	}
+}
+
+func TestLoadIndexIncrementalPackingIndependentDefaults(t *testing.T) {
+	setLocalConfigEnv(t)
+	for _, flat := range []string{"", "false", "true"} {
+		for _, packing := range []string{"", "false", "true", "invalid"} {
+			t.Run("flat="+flat+"/packing="+packing, func(t *testing.T) {
+				t.Setenv("GRAPHDB_INDEX_FLAT_LAYOUT", flat)
+				t.Setenv("GRAPHDB_INDEX_INCREMENTAL_PACKING", packing)
+				cfg, err := Load()
+				if packing == "invalid" {
+					if err == nil {
+						t.Fatal("invalid incremental-packing toggle accepted")
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if cfg.IndexFlatLayout != (flat != "false") || cfg.IndexIncrementalPacking != (packing == "true") {
+					t.Fatalf("flat=%v packing=%v", cfg.IndexFlatLayout, cfg.IndexIncrementalPacking)
+				}
+			})
+		}
 	}
 }

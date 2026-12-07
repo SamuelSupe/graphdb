@@ -22,6 +22,10 @@ type pendingAcceptance struct {
 	index        uint64
 	requestBytes int64
 	objectBytes  int64
+	source       string
+	collector    string
+	batch        string
+	idempotency  string
 }
 
 func (a *Application) pendingInfo(record acceptedRequest, objectBytes int64) (pendingAcceptance, error) {
@@ -38,7 +42,8 @@ func (a *Application) pendingInfo(record acceptedRequest, objectBytes int64) (pe
 		alias = a.ingestAliasKey(record.Tenant, record.Generation, record.Request)
 	}
 	return pendingAcceptance{alias: alias, partitioned: record.Partitioned, indexedTxn: record.ReceiptRetention > 0, tenant: record.Tenant, generation: record.Generation,
-		index: record.Index, requestBytes: requestBytes, objectBytes: objectBytes}, nil
+		index: record.Index, requestBytes: requestBytes, objectBytes: objectBytes,
+		source: record.Request.Source, collector: record.Request.CollectorID, batch: record.Request.BatchID, idempotency: record.Request.IdempotencyKey}, nil
 }
 
 type tenantPendingStats struct {
@@ -261,4 +266,32 @@ func (a *Application) pendingFlushGroups(ctx context.Context, tenant string) (ma
 		groups[record.tenant] = append(groups[record.tenant], pendingFlushRequest{key, record})
 	}
 	return groups, nil
+}
+
+// During apply the application lock already excludes queue mutations. A cold
+// replica rebuilds the same set from its durable accepted records before GC.
+func (a *Application) pendingReceiptsLocked(ctx context.Context, tenant string) (*storage.PendingIngestReceipts, error) {
+	if err := a.ensurePending(ctx); err != nil || len(a.pending) == 0 {
+		return nil, err
+	}
+	generation, err := a.Store.ReplicationTenantGeneration(ctx, tenant)
+	if err != nil {
+		return nil, err
+	}
+	var receipts storage.PendingIngestReceipts
+	for _, p := range a.pending {
+		// Older acceptances with no generation are unfenced on Raft replay.
+		if p.tenant == tenant && (p.generation == generation || p.generation == 0) {
+			receipts.Protect(tenant, storage.IngestRequest{Source: p.source, CollectorID: p.collector, BatchID: p.batch, IdempotencyKey: p.idempotency})
+		}
+	}
+	return &receipts, nil
+}
+
+// Preparation runs outside the apply lock. Snapshot once at the start of its
+// receipt sweep; publication independently checks any later acceptances.
+func (a *Application) snapshotPendingReceipts(ctx context.Context, tenant string) (*storage.PendingIngestReceipts, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.pendingReceiptsLocked(ctx, tenant)
 }

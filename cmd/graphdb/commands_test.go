@@ -29,6 +29,32 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
+func TestOfflineGCUsesConfiguredAuxiliaryWAL(t *testing.T) {
+	t.Setenv("GRAPHDB_DATA_DIR", t.TempDir())
+	t.Setenv("GRAPHDB_INGEST_MODE", "direct")
+	dir := t.TempDir()
+	t.Setenv("GRAPHDB_INGEST_WAL_DIR", dir)
+	wal, err := storage.OpenIngestWAL(storage.DefaultIngestWALConfig(dir), func(storage.IngestWALRecord) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wal.Close()
+	if err := run([]string{"gc", "tenant-a", "0", "0", "3600"}); !errors.Is(err, storage.ErrIngestWALLocked) {
+		t.Fatalf("offline receipt GC must honor the configured WAL even in direct mode: %v", err)
+	}
+	if err := run([]string{"gc", "tenant-a", "0", "0", "0"}); err != nil {
+		t.Fatalf("GC without receipt expiration should not need the WAL: %v", err)
+	}
+	t.Setenv("GRAPHDB_INGEST_WAL_DIR", filepath.Join(dir, "missing"))
+	if err := run([]string{"gc", "tenant-a", "0", "0", "3600"}); err != nil {
+		t.Fatalf("a direct store may have no WAL: %v", err)
+	}
+	t.Setenv("GRAPHDB_INGEST_MODE", "wal")
+	if err := run([]string{"gc", "tenant-a", "0", "0", "3600"}); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing configured WAL should block receipt GC in WAL mode: %v", err)
+	}
+}
+
 func TestRuntimeRecoveryRejectsCrossRoleDestinations(t *testing.T) {
 	for _, role := range []string{"wal", "raft"} {
 		t.Run(role, func(t *testing.T) {
@@ -536,7 +562,7 @@ func TestNewSeparateHTTPServersUseExpectedHandlers(t *testing.T) {
 	api := &httpapi.Server{Store: store, Mode: cfg.Mode}
 
 	data := newDataHTTPServer(cfg, api)
-	metrics := httptestResponse(data.Handler, http.MethodGet, "/metrics")
+	metrics := httptestResponse(data.Handler, http.MethodGet, "/v1/metrics")
 	if metrics.Code != http.StatusNotFound {
 		t.Fatalf("data metrics status=%d, want 404", metrics.Code)
 	}
@@ -545,6 +571,22 @@ func TestNewSeparateHTTPServersUseExpectedHandlers(t *testing.T) {
 	pprof := httptestResponse(admin.Handler, http.MethodGet, "/debug/pprof/")
 	if pprof.Code != http.StatusOK {
 		t.Fatalf("admin pprof status=%d, want 200", pprof.Code)
+	}
+}
+
+func TestNewCombinedHTTPServerSupportsOptInPprof(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		cfg := config.Config{Addr: ":8080", Mode: "all", PprofEnabled: enabled}
+		api := &httpapi.Server{Mode: "all"}
+		server := newHTTPServer(cfg, api)
+		response := httptestResponse(server.Handler, http.MethodGet, "/debug/pprof/")
+		want := http.StatusNotFound
+		if enabled {
+			want = http.StatusOK
+		}
+		if response.Code != want {
+			t.Fatalf("pprof enabled=%v status=%d want=%d", enabled, response.Code, want)
+		}
 	}
 }
 

@@ -104,8 +104,6 @@ func (s *entityPageVisitSession) visitPage(ctx context.Context, spec EntityPageS
 	if !entityPageReadable(loaded.page, s.tenantID, s.version, spec) {
 		return false, false, nil
 	}
-	s.store.putCachedIndexObject("entity_page", s.tenantID, s.version, key, spec.ContentHash, spec.SchemaHash, loaded.data, loaded.meta)
-	s.store.putCachedEntityPage(s.tenantID, s.version, key, spec.ContentHash, spec.SchemaHash, loaded.page, loaded.meta.ETag)
 	return true, false, visit(loaded.page)
 }
 
@@ -117,11 +115,11 @@ func (s *entityPageVisitSession) skipPage(ctx context.Context, spec EntityPageSp
 		var scan parquetEntityCandidateScan
 		var err error
 		if exclusiveFileStore(s.store.Objects) != nil {
-			reader, openErr := openFileReader(ctx, s.store.Objects, key)
+			decodeCtx, reader, openErr := openParquetDecodeReader(ctx, s.store.Objects, key)
 			if openErr != nil {
 				return false, false, openErr
 			}
-			scan, err = scanParquetEntityObjectCandidatesReader(ctx, reader, EntityScanOptions{})
+			scan, err = scanParquetEntityObjectCandidatesReader(decodeCtx, reader.source, EntityScanOptions{})
 			reader.Close()
 		} else {
 			scan, err = scanParquetEntityObjectCandidates(ctx, loaded.data, EntityScanOptions{})
@@ -208,24 +206,6 @@ func (s *entityPageVisitSession) loadAndDecodePage(ctx context.Context, spec Ent
 		}
 	}
 
-	decodeCtx, decodeSpan := startStorageSpan(ctx, "graphdb.storage.index_lookup.visit_entities.decode_page",
-		attribute.String("graphdb.index_lookup.shard", spec.Shard),
-		attribute.Int("graphdb.index_lookup.object_bytes", len(loaded.data)),
-	)
-	started := time.Now()
-	loaded.page, err = decodeParquetEntityPage(decodeCtx, loaded.data, s.tenantID, spec.Shard, 0)
-	duration := time.Since(started)
-	s.stats.parquetDecodes++
-	s.stats.parquetDecodeDuration += duration
-	readable := false
-	if err == nil {
-		loaded.page.logicalContentHash = entityPageContentHash(loaded.page)
-		readable = entityPageReadable(loaded.page, s.tenantID, s.version, spec)
-	}
-	decodeSpan.SetAttributes(
-		attribute.Int("graphdb.index_lookup.decoded_entities", len(loaded.page.Entities)),
-		attribute.Bool("graphdb.index_lookup.page_readable", readable),
-	)
-	endStorageSpan(decodeSpan, err)
+	loaded.page, err = s.store.decodeAndCacheEntityPage(ctx, s.tenantID, s.version, spec, loaded.data, loaded.meta)
 	return loaded, err
 }

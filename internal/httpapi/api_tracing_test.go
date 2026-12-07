@@ -138,6 +138,7 @@ func TestEntityListEmitsDetailedAPITrace(t *testing.T) {
 		"graphdb.entity.list.read_admission.acquire",
 		"graphdb.entity.list.read_target",
 		"graphdb.storage.scan.entities",
+		"graphdb.entity.list.encode_response",
 	} {
 		span := requireRecordedSpan(t, spans, name)
 		if span.Parent().SpanID() != top.SpanContext().SpanID() {
@@ -146,6 +147,11 @@ func TestEntityListEmitsDetailedAPITrace(t *testing.T) {
 	}
 	assertSpanAttribute(t, top, "graphdb.api.route", "GET /v1/entities")
 	assertSpanAttribute(t, top, "graphdb.api.result", "ok")
+	assertSpanAttribute(t, top, "graphdb.scan.kind", "host")
+	assertSpanAttribute(t, top, "graphdb.scan.requested_limit", int64(0))
+	assertSpanAttribute(t, top, "graphdb.scan.returned", int64(1))
+	assertSpanAttribute(t, top, "graphdb.scan.indexed_read", false)
+	assertSpanAttribute(t, top, "graphdb.read.allow_stale", false)
 	scan := requireRecordedSpan(t, spans, "graphdb.storage.scan.entities")
 	assertSpanAttribute(t, scan, "graphdb.scan.returned", int64(1))
 }
@@ -195,6 +201,38 @@ func TestMalformedRequestRecordsDecodeFailure(t *testing.T) {
 	}
 }
 
+func TestDirectIngestEmitsDetailedAPITrace(t *testing.T) {
+	recorder := installSpanRecorder(t)
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	handler := (&Server{Store: store, Mode: "all"}).Handler()
+	rr := serveJSON(handler, http.MethodPost, "/v1/ingest/batches", "tenant-a", storage.IngestRequest{
+		Source:      "agent",
+		CollectorID: "collector-a",
+		BatchID:     "batch-a",
+		Items: []storage.IngestItem{{
+			Entity: &graph.Entity{ID: "host:a", Kind: "host"},
+		}},
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("direct ingest = %d body=%s", rr.Code, rr.Body.String())
+	}
+
+	spans := recorder.Ended()
+	top := requireRecordedSpan(t, spans, "graphdb.ingest.http")
+	direct := requireRecordedSpan(t, spans, "graphdb.ingest.direct_commit")
+	encode := requireRecordedSpan(t, spans, "graphdb.ingest.encode_response")
+	if direct.Parent().SpanID() != top.SpanContext().SpanID() || encode.Parent().SpanID() != top.SpanContext().SpanID() {
+		t.Fatal("direct ingest phases do not retain the API span parent")
+	}
+	assertSpanAttribute(t, top, "graphdb.ingest.mode", "direct")
+	assertSpanAttribute(t, top, "graphdb.ingest.wait_committed_requested", false)
+	assertSpanAttribute(t, top, "graphdb.ingest.items", int64(1))
+	assertSpanAttribute(t, top, "graphdb.ingest.entities", int64(1))
+	assertSpanAttribute(t, top, "graphdb.ingest.response_mode", "committed")
+	assertSpanAttribute(t, direct, "graphdb.ingest.result.applied", int64(1))
+	assertSpanAttribute(t, encode, "http.response.status_code", int64(http.StatusOK))
+}
+
 func TestQueryEmitsExecutionTrace(t *testing.T) {
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
 	if _, err := store.Commit(context.Background(), "tenant-a", graph.Mutations{
@@ -242,6 +280,29 @@ func TestQueryEmitsExecutionTrace(t *testing.T) {
 	assertSpanAttribute(t, filterProject, "graphdb.query.operator.scanned", int64(1))
 }
 
+func TestQueryTraceUsesEffectiveAllowStale(t *testing.T) {
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	if _, err := store.Commit(context.Background(), "tenant-a", graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
+	}, storage.CommitOptions{}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	recorder := installSpanRecorder(t)
+	handler := (&Server{Store: store, Mode: "all", Admission: NewQueryAdmission(1, 1, 0)}).Handler()
+	rr := serveJSON(handler, http.MethodPost, "/v1/query?allow_stale=true", "tenant-a", query.Request{Op: "match", Kind: "host"})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("query = %d body=%s", rr.Code, rr.Body.String())
+	}
+
+	spans := recorder.Ended()
+	assertSpanAttribute(t, requireRecordedSpan(t, spans, "graphdb.query.execute.http"), "graphdb.query.allow_stale", true)
+	assertSpanAttribute(t, requireRecordedSpan(t, spans, "graphdb.query.execute.execute_query"), "graphdb.query.allow_stale", true)
+	assertSpanAttribute(t, requireRecordedSpan(t, spans, "graphdb.query.execute.read_target"), "graphdb.read.allow_stale", true)
+	assertSpanAttribute(t, requireRecordedSpan(t, spans, "graphdb.query.execute.read_graph_view"), "graphdb.read.allow_stale", true)
+	assertSpanAttribute(t, requireRecordedSpan(t, spans, "graphdb.query.execute.load_graph"), "graphdb.read.allow_stale", true)
+}
+
 func TestLazyQueryNestsPersistedScanUnderQueryOperator(t *testing.T) {
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
 	if _, err := store.Commit(context.Background(), "tenant-a", graph.Mutations{
@@ -269,6 +330,37 @@ func TestLazyQueryNestsPersistedScanUnderQueryOperator(t *testing.T) {
 		t.Fatalf("persisted scan parent = %s, want entity scan %s", persistedScan.Parent().SpanID(), entityScan.SpanContext().SpanID())
 	}
 	assertSpanAttribute(t, persistedScan, "graphdb.index_lookup.physical_entities_examined", int64(1))
+}
+
+func TestLazyQueryUsesExactCompactedSnapshotWhenIndexCatalogIsMissing(t *testing.T) {
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	if _, err := store.Commit(context.Background(), "tenant-a", graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "service:a", Kind: "service"}},
+	}, storage.CommitOptions{}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if _, err := store.Compact(context.Background(), "tenant-a"); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+
+	recorder := installSpanRecorder(t)
+	handler := (&Server{Store: store, Mode: "all", Admission: NewQueryAdmission(1, 1, 0)}).Handler()
+	rr := serveJSON(handler, http.MethodPost, "/v1/query", "tenant-a", query.Request{Op: "match", Kind: "service", Limit: 5})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("query = %d body=%s", rr.Code, rr.Body.String())
+	}
+
+	spans := recorder.Ended()
+	execute := requireRecordedSpan(t, spans, "graphdb.query.execute.execute_query")
+	assertSpanAttribute(t, execute, "graphdb.query.execution_path", "lazy_index")
+	assertSpanAttribute(t, execute, "graphdb.query.lazy_catalog_source", "snapshot_catalog")
+	assertSpanAttribute(t, execute, "graphdb.query.lazy_catalog_version", int64(1))
+	assertSpanAttribute(t, execute, "graphdb.query.lazy_eligible", true)
+	for _, span := range spans {
+		if span.Name() == "graphdb.query.execute.read_graph_view" {
+			t.Fatal("snapshot-backed lazy query unexpectedly materialized the graph")
+		}
+	}
 }
 
 func TestQueryExecutionPathHonorsModeAndReaderCache(t *testing.T) {
@@ -397,6 +489,52 @@ func TestCommitKeepsExistingTraceNames(t *testing.T) {
 			t.Fatalf("commit unexpectedly emitted generic API span")
 		}
 	}
+}
+
+func TestCommitTraceIncludesRequestTimeoutOverrides(t *testing.T) {
+	recorder := installSpanRecorder(t)
+	handler := (&Server{
+		Store:          storage.NewTenantStore(storage.NewMemoryStore(), "test"),
+		Mode:           "all",
+		WriteAdmission: NewWriteAdmission(1, 1, time.Second),
+	}).Handler()
+	rr := serveJSON(handler, http.MethodPost, "/v1/commits?write_queue_timeout_ms=250&write_execution_timeout_ms=500", "tenant-a", CommitRequest{Mutations: graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
+	}})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("commit = %d body=%s", rr.Code, rr.Body.String())
+	}
+
+	spans := recorder.Ended()
+	top := requireRecordedSpan(t, spans, "graphdb.commit.http")
+	assertSpanAttribute(t, top, "graphdb.commit.write_queue_timeout_ms", int64(250))
+	assertSpanAttribute(t, top, "graphdb.commit.write_execution_timeout_ms", int64(500))
+	acquire := requireRecordedSpan(t, spans, "graphdb.commit.write_admission.acquire")
+	assertSpanAttribute(t, acquire, "graphdb.write_admission.queue_timeout_ms", int64(250))
+	assertSpanAttribute(t, acquire, "graphdb.write_admission.queue_timeout_overridden", true)
+	storeCommit := requireRecordedSpan(t, spans, "graphdb.commit.store_commit")
+	assertSpanAttribute(t, storeCommit, "graphdb.write_execution.timeout_ms", int64(500))
+	assertSpanAttribute(t, storeCommit, "graphdb.write_execution.timeout_overridden", true)
+}
+
+func TestCommitTraceIncludesEffectiveDefaultTimeouts(t *testing.T) {
+	recorder := installSpanRecorder(t)
+	handler := (&Server{
+		Store:                 storage.NewTenantStore(storage.NewMemoryStore(), "test"),
+		Mode:                  "all",
+		WriteAdmission:        NewWriteAdmission(1, 1, 2*time.Second),
+		WriteExecutionTimeout: 5 * time.Second,
+	}).Handler()
+	rr := serveJSON(handler, http.MethodPost, "/v1/commits", "tenant-a", CommitRequest{Mutations: graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
+	}})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("commit = %d body=%s", rr.Code, rr.Body.String())
+	}
+
+	top := requireRecordedSpan(t, recorder.Ended(), "graphdb.commit.http")
+	assertSpanAttribute(t, top, "graphdb.commit.write_queue_timeout_ms", int64(2000))
+	assertSpanAttribute(t, top, "graphdb.commit.write_execution_timeout_ms", int64(5000))
 }
 
 func installSpanRecorder(t *testing.T) *tracetest.SpanRecorder {

@@ -51,6 +51,11 @@ func (s *TenantStore) ensureInitialTenantMetadata(ctx context.Context, tenant st
 			return ErrTenantDisabled
 		case TenantStatusDeleted:
 			return ErrTenantDeleted
+		case TenantStatusInitializing:
+			resume, _ := ctx.Value(tenantInitializationKey{s, tenant}).(bool)
+			if !resume {
+				return ErrTenantInitializing
+			}
 		}
 		if !repair {
 			return nil

@@ -1,6 +1,7 @@
 package codec
 
 import (
+	"encoding/json"
 	"fmt"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
@@ -46,6 +47,15 @@ func VisitCommitRows(commit graph.Commit, visit func(ParquetCommitRow) error) er
 	}
 	for i, entity := range commit.Mutations.UpsertEntities {
 		if err := VisitEntityMutationRows(CommitRowUpsertEntity, i, 0, entity, visit); err != nil {
+			return err
+		}
+	}
+	for i, mutation := range commit.Mutations.ConditionalEntities {
+		payload, err := json.Marshal(mutation)
+		if err != nil {
+			return fmt.Errorf("marshal conditional entity mutation %d: %w", i, err)
+		}
+		if err := visit(ParquetCommitRow{Kind: commitRowConditionalEntity, ParentOrdinal: i, Value: StringCommitValue(string(payload))}); err != nil {
 			return err
 		}
 	}

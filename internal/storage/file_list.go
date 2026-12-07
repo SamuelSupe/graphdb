@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -109,6 +110,12 @@ func ResetFileListPageCache(ctx context.Context) {
 // ListPage retains only one page and the entries of directories on its path.
 // Completed subtrees are skipped using the exclusive object-key cursor.
 func (s *FileStore) ListPage(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, string, error) {
+	// Only the candidate prefetch path opts in. Root marking and ordinary
+	// listings must retain their read-only, lexicographic paging contract.
+	if scan, ok := ctx.Value(gcIndexListingKey{}).(*gcIndexListing); ok && scan.prefix == prefix && limit > 0 &&
+		!s.replicatedWrites.Load() && !IsReplicatedContext(ctx) {
+		return s.listGCIndexPage(ctx, scan, after, limit)
+	}
 	loose, next, err := s.listLoosePage(ctx, prefix, after, limit)
 	if err != nil {
 		return nil, "", err
@@ -122,11 +129,16 @@ func (s *FileStore) listLoosePage(ctx context.Context, prefix, after string, lim
 
 func (s *FileStore) listLoosePageMatching(ctx context.Context, prefix, after string, limit int, descend func(string) bool) (result []ObjectInfo, next string, err error) {
 	defer func() { recordReplicationFailure(ctx, err) }()
-	release, err := s.beginOperation(ctx, prefix)
+	release, err := s.beginLifecycleOperation(ctx)
 	if err != nil {
 		return nil, "", err
 	}
 	defer release()
+	finishScan, err := s.beginDirectoryScan(ctx, prefix)
+	if err != nil {
+		return nil, "", err
+	}
+	defer finishScan()
 	root, err := s.path("")
 	if err != nil {
 		return nil, "", err
@@ -135,7 +147,13 @@ func (s *FileStore) listLoosePageMatching(ctx context.Context, prefix, after str
 	if err != nil {
 		return nil, "", err
 	}
-	if err := s.walkSafeDir(walkRoot, false, nil); err != nil {
+	unlock, err := s.lockDirectoryIO(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	err = s.walkSafeDir(walkRoot, false, nil)
+	unlock()
+	if err != nil {
 		if errors.Is(err, ErrNotFound) || os.IsNotExist(err) {
 			return []ObjectInfo{}, "", nil
 		}
@@ -145,8 +163,19 @@ func (s *FileStore) listLoosePageMatching(ctx context.Context, prefix, after str
 	// A GC sweep reuses sorted entries along the current path. This avoids
 	// rescanning a large flat directory for every page without caching a tree.
 	directories, _ := ctx.Value(fileListDirectoriesKey{}).(*fileListDirectories)
-	if limit <= 0 || !directories.bind(s) {
+	enumeration, _ := ctx.Value(gcEnumerationKey{}).(*gcEnumerationLease)
+	if limit <= 0 {
 		directories = nil
+		enumeration = nil
+	}
+	if !directories.bind(s) {
+		directories = nil
+	}
+	if enumeration != nil {
+		// The shared LRU bounds retained names across all local GC sessions.
+		// Do not also retain an unbounded per-call directory map.
+		directories = nil
+		enumeration.restrict(walkRoot)
 	}
 	directories.pruneOutside(walkRoot)
 	items := make([]ObjectInfo, 0)
@@ -164,18 +193,24 @@ func (s *FileStore) listLoosePageMatching(ctx context.Context, prefix, after str
 			return e.Name()
 		}
 		entries, cached := directories.get(dir)
+		if enumeration != nil {
+			entries, cached = enumeration.get(dir)
+		}
 		if !cached {
-			entries, err = os.ReadDir(dir)
+			entries, err = s.readListDirectory(ctx, dir)
 			if os.IsNotExist(err) {
 				return nil
 			}
 			if err != nil {
 				return err
 			}
-			sort.Slice(entries, func(i, j int) bool {
-				return compareDirEntry(entries[i], entries[j]) < 0
-			})
-			directories.set(dir, entries)
+			sort.Slice(entries, func(i, j int) bool { return compareDirEntry(entries[i], entries[j]) < 0 })
+			if directories != nil {
+				directories.set(dir, entries)
+			}
+			if enumeration != nil {
+				enumeration.put(dir, entries)
+			}
 		}
 		relDir, err := filepath.Rel(root, dir)
 		if err != nil {
@@ -212,6 +247,25 @@ func (s *FileStore) listLoosePageMatching(ctx context.Context, prefix, after str
 					(subtree < after && !strings.HasPrefix(after, subtree)) || (descend != nil && !descend(subtree)) {
 					continue
 				}
+				if enumeration != nil {
+					unlock, err := s.lockDirectoryIO(ctx)
+					if err != nil {
+						return err
+					}
+					info, err := os.Lstat(path)
+					unlock()
+					if os.IsNotExist(err) {
+						continue
+					}
+					if err != nil {
+						return err
+					}
+					// A cached directory name must not cause a later replacement
+					// file or symlink to be traversed as the old subtree.
+					if !info.IsDir() {
+						continue
+					}
+				}
 				if err := walk(path); err != nil {
 					return err
 				}
@@ -220,7 +274,20 @@ func (s *FileStore) listLoosePageMatching(ctx context.Context, prefix, after str
 			if key <= after || !strings.HasPrefix(key, prefix) {
 				continue
 			}
-			info, err := entry.Info()
+			unlock, err := s.lockDirectoryIO(ctx)
+			if err != nil {
+				return err
+			}
+			var info os.FileInfo
+			if enumeration != nil {
+				// A name can outlive its original inode between GC turns. Never
+				// reuse DirEntry.Info's potentially cached size/type/modification
+				// time, including when this path was replaced by a new write.
+				info, err = os.Lstat(path)
+			} else {
+				info, err = entry.Info()
+			}
+			unlock()
 			if os.IsNotExist(err) {
 				continue
 			}
@@ -236,10 +303,16 @@ func (s *FileStore) listLoosePageMatching(ctx context.Context, prefix, after str
 			}
 		}
 		directories.delete(dir)
+		if enumeration != nil {
+			enumeration.forget(dir)
+		}
 		return nil
 	}
 	if err := walk(walkRoot); err != nil && !errors.Is(err, filepath.SkipAll) {
 		return nil, "", fmt.Errorf("list %q: %w", prefix, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
 	}
 	if limit > 0 && len(items) > limit {
 		return items[:limit], items[limit-1].Key, nil
@@ -286,4 +359,36 @@ func compareDirEntry(a, b os.DirEntry) int {
 		return 1
 	}
 	return 1
+}
+
+// Read in bounded batches, releasing the IO permit between filesystem calls.
+// The scan's subtree pin prevents restore from replacing these directories;
+// concurrent GC may remove empty directories, which the caller tolerates.
+func (s *FileStore) readListDirectory(ctx context.Context, dir string) ([]os.DirEntry, error) {
+	unlock, err := s.lockDirectoryIO(ctx)
+	if err != nil {
+		return nil, err
+	}
+	file, err := os.Open(dir)
+	unlock()
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	var entries []os.DirEntry
+	for {
+		unlock, err := s.lockDirectoryIO(ctx)
+		if err != nil {
+			return nil, err
+		}
+		batch, readErr := file.ReadDir(256)
+		unlock()
+		entries = append(entries, batch...)
+		if errors.Is(readErr, io.EOF) {
+			return entries, nil
+		}
+		if readErr != nil {
+			return nil, readErr
+		}
+	}
 }

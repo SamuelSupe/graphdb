@@ -158,9 +158,13 @@ type stagedSnapshotObject struct {
 }
 
 func (s *FileStore) publishSnapshotObject(ctx context.Context, key string, object stagedSnapshotObject) error {
-	return s.putReplicatedFile(ctx, key, func(filename string, journal *replicationJournal) (string, error) {
+	return s.putReplicatedFile(ctx, key, func(ctx context.Context, filename string, journal *replicationJournal) (string, error) {
 		etag := hex.EncodeToString(object.digest[:])
 		if err := os.Chmod(object.path, 0o644); err != nil {
+			return "", err
+		}
+		info, err := os.Stat(object.path)
+		if err != nil {
 			return "", err
 		}
 		if err := os.Rename(object.path, filename); err != nil {
@@ -174,6 +178,13 @@ func (s *FileStore) publishSnapshotObject(ctx context.Context, key string, objec
 			}
 			return etag, errors.Join(writeReaderAtomicContext(ctx, s, filename, file, journal, false), file.Close())
 		}
+		publication := ctx.Value(filePublicationKey{}).(filePublication)
+		operation := inodeCreated
+		if publication.exists {
+			operation = inodeReplaced
+		}
+		s.recordFileChange(ctx, key, operation)
+		s.recordObjectBytesPublished(key, publication.previous, info.Size())
 		journal.deferFileSync(filename)
 		journal.deferDirectorySync(filepath.Dir(filename))
 		return etag, nil
@@ -181,7 +192,7 @@ func (s *FileStore) publishSnapshotObject(ctx context.Context, key string, objec
 }
 
 func (s *FileStore) putReader(ctx context.Context, key string, reader io.Reader) error {
-	return s.putReplicatedFile(ctx, key, func(filename string, journal *replicationJournal) (string, error) {
+	return s.putReplicatedFile(ctx, key, func(ctx context.Context, filename string, journal *replicationJournal) (string, error) {
 		digest := sha256.New()
 		if err := writeReaderAtomicContext(ctx, s, filename, io.TeeReader(reader, digest), journal, false); err != nil {
 			return "", err
@@ -190,12 +201,12 @@ func (s *FileStore) putReader(ctx context.Context, key string, reader io.Reader)
 	})
 }
 
-func (s *FileStore) putReplicatedFile(ctx context.Context, key string, publish func(string, *replicationJournal) (string, error)) (err error) {
+func (s *FileStore) putReplicatedFile(ctx context.Context, key string, publish func(context.Context, string, *replicationJournal) (string, error)) (err error) {
 	defer func() { recordReplicationFailure(ctx, err) }()
 	if err := s.checkReplicatedWrite(ctx); err != nil {
 		return err
 	}
-	release, err := s.beginOperation(ctx, key)
+	release, err := s.beginFileMutation(ctx, key)
 	if err != nil {
 		return err
 	}
@@ -223,7 +234,13 @@ func (s *FileStore) putReplicatedFile(ctx context.Context, key string, publish f
 	if err := s.journalObject(ctx, key); err != nil {
 		return err
 	}
-	etag, err := publish(filename, journal)
+	var previous os.FileInfo
+	_, exists, err := s.objectState(key, filename, false, &previous)
+	if err != nil {
+		return err
+	}
+	ctx = context.WithValue(ctx, filePublicationKey{}, filePublication{files: s, key: key, exists: exists, previous: previous})
+	etag, err := publish(ctx, filename, journal)
 	if err != nil {
 		return err
 	}

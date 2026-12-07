@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/SamuelSupe/graphdb/v2/internal/storage/ingest"
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -208,6 +210,8 @@ type ingestPending struct {
 	done             chan struct{}
 	completedOnce    sync.Once
 
+	lastFlushSpan  trace.SpanContext
+	lastFlushPhase string
 	retryAttempts  int
 	flushRequested bool // scheduler-owned
 }
@@ -225,7 +229,7 @@ type IngestService struct {
 	wal    *IngestWAL
 	config IngestServiceConfig
 
-	mu                sync.Mutex
+	mu                sync.RWMutex
 	active            map[string]*ingestPending
 	activeByStatus    map[string]*ingestPending
 	accepting         map[string]*ingestAcceptFlight
@@ -341,14 +345,59 @@ func OpenIngestService(store IngestStore, config IngestServiceConfig) (*IngestSe
 	)
 	endStorageSpan(recoverySpan, nil)
 	store.SetIngestBarrier(service.FlushTenant)
+	if receipts, ok := store.(interface {
+		setIngestReceiptGCGuard(func(string, IngestRequest) bool)
+	}); ok {
+		receipts.setIngestReceiptGCGuard(service.ingestReceiptInUse)
+	}
 	return service, nil
 }
 
-func (s *IngestService) FlushTenant(ctx context.Context, tenantID string) error {
+func (s *IngestService) FlushTenant(ctx context.Context, tenantID string) (err error) {
+	ctx, span := startStorageSpan(ctx, "graphdb.storage.ingest.flush_tenant",
+		tenantTraceAttr(tenantID),
+		attribute.Int("graphdb.ingest.barrier.flush_workers", s.config.FlushWorkers),
+		attribute.Int64("graphdb.ingest.barrier.flush_timeout_ms", s.config.FlushTimeout.Milliseconds()),
+		attribute.Int64("graphdb.ingest.barrier.retry_interval_ms", s.config.RetryInterval.Milliseconds()),
+	)
+	if deadline, ok := ctx.Deadline(); ok {
+		span.SetAttributes(attribute.Int64("graphdb.ingest.barrier.deadline_remaining_ms", max(0, time.Until(deadline).Milliseconds())))
+	}
 	var pending []*ingestPending
+	var waiting *ingestPending
+	var waitSpan trace.Span
+	phase := "lock_queue"
+	defer func() {
+		if span.IsRecording() || (waitSpan != nil && waitSpan.IsRecording()) {
+			attrs, links := s.ingestBarrierProgress(pending, waiting)
+			span.SetAttributes(attrs...)
+			for _, link := range links {
+				span.AddLink(link)
+			}
+			if waitSpan != nil {
+				waitSpan.SetAttributes(attrs...)
+				for _, link := range links {
+					waitSpan.AddLink(link)
+				}
+			}
+		}
+		span.SetAttributes(
+			attribute.String("graphdb.ingest.barrier.phase", phase),
+			attribute.Bool("graphdb.ingest.barrier.timed_out", errors.Is(err, context.DeadlineExceeded)),
+			attribute.Bool("graphdb.ingest.barrier.canceled", errors.Is(err, context.Canceled)),
+		)
+		endStorageSpan(waitSpan, err)
+		endStorageSpan(span, err)
+	}()
+
+	var activeRequests int
+	var snapshotSpan trace.Span
 	var throughLSN uint64
+	var pendingBytes int64
 	for {
+		_, lockSpan := startStorageSpan(ctx, "graphdb.storage.ingest.flush_tenant.lock_queue", tenantTraceAttr(tenantID))
 		s.mu.Lock()
+		endStorageSpan(lockSpan, nil)
 		if s.closed {
 			s.mu.Unlock()
 			return ErrIngestWALClosed
@@ -372,6 +421,9 @@ func (s *IngestService) FlushTenant(ctx context.Context, tenantID string) error 
 			}
 			continue
 		}
+		phase = "snapshot_pending"
+		_, snapshotSpan = startStorageSpan(ctx, "graphdb.storage.ingest.flush_tenant.snapshot_pending", tenantTraceAttr(tenantID))
+		activeRequests = len(s.active)
 		pending = pending[:0]
 		throughLSN = 0
 		for _, item := range s.active {
@@ -379,22 +431,48 @@ func (s *IngestService) FlushTenant(ctx context.Context, tenantID string) error 
 				continue
 			}
 			pending = append(pending, item)
+			pendingBytes += item.bytes
 			throughLSN = max(throughLSN, item.acceptedLSN)
 		}
 		s.mu.Unlock()
 		break
 	}
+	attrs := []attribute.KeyValue{
+		attribute.Int("graphdb.ingest.barrier.active_requests_total", activeRequests),
+		attribute.Int("graphdb.ingest.barrier.pending_at_start", len(pending)),
+		attribute.Int64("graphdb.ingest.barrier.pending_bytes_at_start", pendingBytes),
+		attribute.Int64("graphdb.ingest.barrier.through_lsn", int64(throughLSN)),
+	}
+	span.SetAttributes(attrs...)
+	snapshotSpan.SetAttributes(attrs...)
+	endStorageSpan(snapshotSpan, nil)
 	if len(pending) == 0 {
+		phase = "empty"
 		return nil
 	}
+	phase = "force_flush"
+	_, forceSpan := startStorageSpan(ctx, "graphdb.storage.ingest.flush_tenant.force_flush",
+		tenantTraceAttr(tenantID),
+		attribute.Int64("graphdb.ingest.barrier.through_lsn", int64(throughLSN)),
+		attribute.Int("graphdb.ingest.barrier.force_queue_length", len(s.forceCh)),
+		attribute.Int("graphdb.ingest.barrier.force_queue_capacity", cap(s.forceCh)),
+	)
 	select {
 	case s.forceCh <- ingestForceRequest{tenantID: tenantID, throughLSN: throughLSN}:
 	case <-ctx.Done():
-		return ctx.Err()
+		err = ctx.Err()
 	case <-s.runCtx.Done():
-		return ErrIngestWALClosed
+		err = ErrIngestWALClosed
 	}
+	endStorageSpan(forceSpan, err)
+	if err != nil {
+		return err
+	}
+	phase = "wait_pending"
+	_, waitSpan = startStorageSpan(ctx, "graphdb.storage.ingest.flush_tenant.wait_pending", tenantTraceAttr(tenantID))
+	waitSpan.SetAttributes(attrs...)
 	for _, item := range pending {
+		waiting = item
 		select {
 		case <-item.done:
 		case <-ctx.Done():
@@ -403,6 +481,8 @@ func (s *IngestService) FlushTenant(ctx context.Context, tenantID string) error 
 			return ErrIngestWALClosed
 		}
 	}
+	waiting = nil
+	phase = "completed"
 	return nil
 }
 
@@ -522,4 +602,69 @@ func recordIngestRecovery(
 		return
 	}
 	config.Logger.Info("ingest_wal_recovery", fields)
+}
+
+func (s *IngestService) scheduleCheckpoint() {
+	s.mu.Lock()
+	walFull := s.walFull
+	s.mu.Unlock()
+	if walFull {
+		// Capacity pressure needs prompt reclamation and a consistent writable
+		// state on return. Only routine history folding leaves the flush worker.
+		_ = s.prune(context.Background())
+		return
+	}
+	s.wal.requestCheckpoint(s.checkpointCompleted)
+}
+
+func (s *IngestService) checkpointCompleted(err error) {
+	if err != nil {
+		s.recordError(err)
+	}
+	if err == nil {
+		s.mu.Lock()
+		s.walFull = false
+		s.mu.Unlock()
+	}
+}
+
+// CommitTailRecoveryReason reports whether a tenant has active WAL work that
+// cannot publish until the currently published commit tail is compacted.
+func (s *IngestService) CommitTailRecoveryReason(tenantID string) (BackpressureReason, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, pending := range s.active {
+		if pending.envelope.TenantID != tenantID || pending.state != IngestStateRetrying {
+			continue
+		}
+		if reason, ok := findBackpressureReason(pending.err, backpressureReasonCommitTailTooLong); ok {
+			return reason, true
+		}
+	}
+	return BackpressureReason{}, false
+}
+
+// WakeTenantAfterRecovery bypasses retry backoff, without waiting for WAL
+// completion. The scheduler remembers wakeups received during an active flush.
+func (s *IngestService) WakeTenantAfterRecovery(ctx context.Context, tenantID string) error {
+	select {
+	case s.forceCh <- ingestForceRequest{tenantID: tenantID, recovered: true}:
+		return nil
+	case <-s.schedulerOK:
+		return ErrIngestWALClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *IngestService) commitTailBlocked(tenant string) bool {
+	_, blocked := s.CommitTailRecoveryReason(tenant)
+	return blocked
+}
+
+func maxDeadline(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return b
+	}
+	return a
 }

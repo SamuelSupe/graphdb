@@ -39,11 +39,11 @@ func (s *Server) putTenantConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	config, err := s.Store.PutTenantConfig(r.Context(), tenantID, config)
 	if err != nil {
-		s.auditError("tenant_config_update_failed", tenantID, err, map[string]any{})
+		s.auditError(r.Context(), "tenant_config_update_failed", tenantID, err, map[string]any{})
 		writeStorageError(w, err)
 		return
 	}
-	s.auditInfo("tenant_config_updated", tenantID, map[string]any{})
+	s.auditInfo(r.Context(), "tenant_config_updated", tenantID, map[string]any{})
 	writeJSON(w, http.StatusOK, TenantConfigResponse{Configured: true, Config: config})
 }
 
@@ -74,6 +74,6 @@ func (s *Server) resetBackupAutomation(w http.ResponseWriter, r *http.Request) {
 		writeStorageError(w, err)
 		return
 	}
-	s.auditInfo("backup_automation_reset", tenant, nil)
+	s.auditInfo(r.Context(), "backup_automation_reset", tenant, nil)
 	writeJSON(w, http.StatusOK, state)
 }

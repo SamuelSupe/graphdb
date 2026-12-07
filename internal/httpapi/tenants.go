@@ -1,10 +1,12 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 	"github.com/SamuelSupe/graphdb/v2/internal/storage"
@@ -115,6 +117,7 @@ func (s *Server) listTenants(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) createTenant(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	if !s.writeAllowed() {
 		writeError(w, http.StatusMethodNotAllowed, "tenant create is disabled in reader mode")
 		return
@@ -130,15 +133,35 @@ func (s *Server) createTenant(w http.ResponseWriter, r *http.Request) {
 	if !s.tenantScopeAllows(w, r, request.TenantID) {
 		return
 	}
-	info, err := s.Store.CreateTenant(r.Context(), request.TenantID, storage.TenantCreateOptions{
+	setAPITraceAttributes(r.Context(), attribute.String("graphdb.tenant", request.TenantID))
+	requestFields := map[string]any{
+		"remote_addr": r.RemoteAddr, "user_agent": r.UserAgent(),
+		"has_config": request.Config != nil, "has_source_policy": request.SourcePolicy != nil,
+	}
+	if deadline, ok := r.Context().Deadline(); ok {
+		requestFields["deadline_remaining_ms"] = time.Until(deadline).Milliseconds()
+	}
+	s.auditInfo(r.Context(), "tenant_create_started", request.TenantID, requestFields)
+	storeCtx, storeSpan := startAPIPhase(r.Context(), "store", attribute.String("graphdb.tenant", request.TenantID))
+	info, err := s.Store.CreateTenant(storeCtx, request.TenantID, storage.TenantCreateOptions{
 		Name: request.Name, Description: request.Description, Labels: request.Labels, Metadata: request.Metadata, Config: request.Config, SourcePolicy: request.SourcePolicy,
 	})
+	endHTTPSpan(storeSpan, err)
 	if err != nil {
-		s.auditError("tenant_create_failed", request.TenantID, err, map[string]any{})
+		fields := map[string]any{"duration_ms": float64(time.Since(started).Microseconds()) / 1000}
+		switch {
+		case errors.Is(err, context.Canceled):
+			fields["error"] = err.Error()
+			s.auditInfo(r.Context(), "tenant_create_canceled", request.TenantID, fields)
+		case errors.Is(err, context.DeadlineExceeded):
+			s.auditError(r.Context(), "tenant_create_timeout", request.TenantID, err, fields)
+		default:
+			s.auditError(r.Context(), "tenant_create_failed", request.TenantID, err, fields)
+		}
 		writeStorageError(w, err)
 		return
 	}
-	s.auditInfo("tenant_created", request.TenantID, map[string]any{"status": info.Status})
+	s.auditInfo(r.Context(), "tenant_created", request.TenantID, map[string]any{"status": info.Status})
 	writeJSON(w, http.StatusOK, info)
 }
 
@@ -172,11 +195,11 @@ func (s *Server) updateTenantMetadata(w http.ResponseWriter, r *http.Request) {
 		Name: request.Name, Description: request.Description, Labels: request.Labels, Metadata: request.Metadata,
 	})
 	if err != nil {
-		s.auditError("tenant_metadata_update_failed", tenantID, err, map[string]any{})
+		s.auditError(r.Context(), "tenant_metadata_update_failed", tenantID, err, map[string]any{})
 		writeStorageError(w, err)
 		return
 	}
-	s.auditInfo("tenant_metadata_updated", tenantID, map[string]any{"status": info.Status})
+	s.auditInfo(r.Context(), "tenant_metadata_updated", tenantID, map[string]any{"status": info.Status})
 	writeJSON(w, http.StatusOK, info)
 }
 
@@ -191,12 +214,12 @@ func (s *Server) setTenantLifecycleStatus(w http.ResponseWriter, r *http.Request
 	}
 	info, err := s.Store.SetTenantStatus(r.Context(), tenantID, status)
 	if err != nil {
-		s.auditError("tenant_status_update_failed", tenantID, err, map[string]any{"status": status})
+		s.auditError(r.Context(), "tenant_status_update_failed", tenantID, err, map[string]any{"status": status})
 		writeStorageError(w, err)
 		return
 	}
 	s.invalidate(tenantID)
-	s.auditInfo("tenant_status_updated", tenantID, map[string]any{"status": info.Status})
+	s.auditInfo(r.Context(), "tenant_status_updated", tenantID, map[string]any{"status": info.Status})
 	writeJSON(w, http.StatusOK, info)
 }
 
@@ -211,12 +234,12 @@ func (s *Server) softDeleteTenant(w http.ResponseWriter, r *http.Request) {
 	}
 	info, err := s.Store.SetTenantStatus(r.Context(), tenantID, storage.TenantStatusDeleted)
 	if err != nil {
-		s.auditError("tenant_status_update_failed", tenantID, err, map[string]any{"status": storage.TenantStatusDeleted})
+		s.auditError(r.Context(), "tenant_status_update_failed", tenantID, err, map[string]any{"status": storage.TenantStatusDeleted})
 		writeStorageError(w, err)
 		return
 	}
 	s.invalidate(tenantID)
-	s.auditInfo("tenant_status_updated", tenantID, map[string]any{"status": info.Status})
+	s.auditInfo(r.Context(), "tenant_status_updated", tenantID, map[string]any{"status": info.Status})
 	writeJSON(w, http.StatusOK, info)
 }
 
@@ -232,13 +255,13 @@ func (s *Server) purgeTenant(w http.ResponseWriter, r *http.Request) {
 	force := r.URL.Query().Get("force") == "true"
 	report, err := s.Store.PurgeTenant(r.Context(), tenantID, force)
 	if err != nil {
-		s.auditError("tenant_purge_failed", tenantID, err, map[string]any{"force": force})
+		s.auditError(r.Context(), "tenant_purge_failed", tenantID, err, map[string]any{"force": force})
 		writeStorageError(w, err)
 		return
 	}
 	s.invalidate(tenantID)
 	s.obs().UnregisterTenant(tenantID)
-	s.auditInfo("tenant_purged", tenantID, map[string]any{"deleted": report.Deleted, "force": force})
+	s.auditInfo(r.Context(), "tenant_purged", tenantID, map[string]any{"deleted": report.Deleted, "force": force})
 	writeJSON(w, http.StatusOK, report)
 }
 
@@ -266,11 +289,11 @@ func (s *Server) cloneTenant(w http.ResponseWriter, r *http.Request) {
 		Metadata:       request.Metadata,
 	})
 	if err != nil {
-		s.auditError("tenant_clone_failed", sourceTenantID, err, map[string]any{"target_tenant": request.TargetTenantID})
+		s.auditError(r.Context(), "tenant_clone_failed", sourceTenantID, err, map[string]any{"target_tenant": request.TargetTenantID})
 		writeStorageError(w, err)
 		return
 	}
-	s.auditInfo("tenant_cloned", sourceTenantID, map[string]any{"target_tenant": info.TenantID, "version": info.ManifestVersion})
+	s.auditInfo(r.Context(), "tenant_cloned", sourceTenantID, map[string]any{"target_tenant": info.TenantID, "version": info.ManifestVersion})
 	writeJSON(w, http.StatusAccepted, info)
 }
 
@@ -291,11 +314,11 @@ func (s *Server) backupTenant(w http.ResponseWriter, r *http.Request) {
 	}
 	task, err := s.Store.StartTask(r.Context(), tenantID, storage.TaskTypeTenantBackup, map[string]any{"destination": request.Destination})
 	if err != nil {
-		s.auditError("tenant_backup_start_failed", tenantID, err, map[string]any{})
+		s.auditError(r.Context(), "tenant_backup_start_failed", tenantID, err, map[string]any{})
 		writeStorageError(w, err)
 		return
 	}
-	s.auditInfo("tenant_backup_started", tenantID, map[string]any{"task_id": task.ID})
+	s.auditInfo(r.Context(), "tenant_backup_started", tenantID, map[string]any{"task_id": task.ID})
 	writeJSON(w, http.StatusAccepted, task)
 }
 
@@ -327,11 +350,11 @@ func (s *Server) restoreTenant(w http.ResponseWriter, r *http.Request) {
 	}
 	task, err := s.Store.StartTask(r.Context(), tenantID, storage.TaskTypeTenantRestore, params)
 	if err != nil {
-		s.auditError("tenant_restore_start_failed", tenantID, err, map[string]any{"backup_key": request.BackupKey})
+		s.auditError(r.Context(), "tenant_restore_start_failed", tenantID, err, map[string]any{"backup_key": request.BackupKey})
 		writeStorageError(w, err)
 		return
 	}
-	s.auditInfo("tenant_restore_started", tenantID, map[string]any{"task_id": task.ID, "backup_key": request.BackupKey})
+	s.auditInfo(r.Context(), "tenant_restore_started", tenantID, map[string]any{"task_id": task.ID, "backup_key": request.BackupKey})
 	writeJSON(w, http.StatusAccepted, task)
 }
 
@@ -395,11 +418,11 @@ func (s *Server) restoreDrillTenant(w http.ResponseWriter, r *http.Request) {
 	}
 	task, err := s.Store.StartTask(r.Context(), tenantID, storage.TaskTypeTenantRestoreDrill, params)
 	if err != nil {
-		s.auditError("tenant_restore_drill_start_failed", tenantID, err, map[string]any{"backup_key": request.BackupKey, "target_tenant": request.TargetTenantID})
+		s.auditError(r.Context(), "tenant_restore_drill_start_failed", tenantID, err, map[string]any{"backup_key": request.BackupKey, "target_tenant": request.TargetTenantID})
 		writeStorageError(w, err)
 		return
 	}
-	s.auditInfo("tenant_restore_drill_started", tenantID, map[string]any{"task_id": task.ID, "backup_key": request.BackupKey, "target_tenant": request.TargetTenantID})
+	s.auditInfo(r.Context(), "tenant_restore_drill_started", tenantID, map[string]any{"task_id": task.ID, "backup_key": request.BackupKey, "target_tenant": request.TargetTenantID})
 	writeJSON(w, http.StatusAccepted, task)
 }
 
@@ -491,7 +514,14 @@ func (s *Server) tenantLifecycle(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) tenantLifecycleGate(mutation bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.noopWriteRequest(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		ctx, span := startAPIPhase(r.Context(), "tenant_lifecycle_gate")
+		if span != nil {
+			span.SetAttributes(attribute.String("graphdb.tenant_gate.mode", "intake"))
+		}
 		if s.Store == nil {
 			if span != nil {
 				span.SetAttributes(attribute.String("graphdb.tenant_gate.result", "bypassed"))
@@ -529,6 +559,18 @@ func (s *Server) tenantLifecycleGate(mutation bool, next http.Handler) http.Hand
 				attribute.String("graphdb.tenant", tenantID),
 				attribute.String("graphdb.tenant.status", status),
 			)
+		}
+		if status == storage.TenantStatusInitializing {
+			endHTTPSpan(span, storage.ErrTenantInitializing)
+			writeStorageError(w, storage.ErrTenantInitializing)
+			return
+		}
+		if mutation {
+			if err := s.Store.EnsureTenantWritable(ctx, tenantID); err != nil {
+				endHTTPSpan(span, err)
+				writeStorageError(w, err)
+				return
+			}
 		}
 		if status == storage.TenantStatusDeleted {
 			endHTTPSpan(span, storage.ErrTenantDeleted)

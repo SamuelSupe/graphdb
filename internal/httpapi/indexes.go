@@ -59,11 +59,11 @@ func (s *Server) createIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	result, err := s.Store.CreateIndex(r.Context(), tenantID, definition)
 	if err != nil {
-		s.auditError("index_create_failed", tenantID, err, map[string]any{"name": definition.Name, "kind": definition.Kind, "field": definition.Field})
+		s.auditError(r.Context(), "index_create_failed", tenantID, err, map[string]any{"name": definition.Name, "kind": definition.Kind, "field": definition.Field})
 		writeStorageError(w, err)
 		return
 	}
-	s.auditInfo("index_created", tenantID, map[string]any{"name": result.Definition.Name, "kind": result.Definition.Kind, "field": result.Definition.Field, "task_id": result.Task.ID})
+	s.auditInfo(r.Context(), "index_created", tenantID, map[string]any{"name": result.Definition.Name, "kind": result.Definition.Kind, "field": result.Definition.Field, "task_id": result.Task.ID})
 	writeJSON(w, http.StatusAccepted, result)
 }
 
@@ -83,11 +83,11 @@ func (s *Server) dropIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	result, err := s.Store.DropIndex(r.Context(), tenantID, name)
 	if err != nil {
-		s.auditError("index_drop_failed", tenantID, err, map[string]any{"name": name})
+		s.auditError(r.Context(), "index_drop_failed", tenantID, err, map[string]any{"name": name})
 		writeStorageError(w, err)
 		return
 	}
-	s.auditInfo("index_dropped", tenantID, map[string]any{"name": result.Definition.Name, "task_id": result.Task.ID})
+	s.auditInfo(r.Context(), "index_dropped", tenantID, map[string]any{"name": result.Definition.Name, "task_id": result.Task.ID})
 	writeJSON(w, http.StatusAccepted, result)
 }
 
@@ -104,11 +104,11 @@ func (s *Server) rebuildIndexes(w http.ResponseWriter, r *http.Request) {
 	if q.Get("async") == "true" {
 		task, err := s.Store.StartIndexRebuild(r.Context(), tenantID)
 		if err != nil {
-			s.auditError("index_rebuild_start_failed", tenantID, err, map[string]any{"async": true})
+			s.auditError(r.Context(), "index_rebuild_start_failed", tenantID, err, map[string]any{"async": true})
 			writeStorageError(w, err)
 			return
 		}
-		s.auditInfo("index_rebuild_started", tenantID, map[string]any{"task_id": task.ID, "async": true})
+		s.auditInfo(r.Context(), "index_rebuild_started", tenantID, map[string]any{"task_id": task.ID, "async": true})
 		writeJSON(w, http.StatusAccepted, task)
 		return
 	}
@@ -124,12 +124,12 @@ func (s *Server) rebuildIndexes(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(ctx)
 	catalog, err := s.Store.RebuildIndexes(r.Context(), tenantID)
 	if err != nil {
-		s.auditError("index_rebuild_failed", tenantID, err, map[string]any{"async": false})
+		s.auditError(r.Context(), "index_rebuild_failed", tenantID, err, map[string]any{"async": false})
 		writeStorageError(w, err)
 		return
 	}
 	s.cleanupIndexOrphansAfterRebuild(r, tenantID, catalog.Version, false)
-	s.auditInfo("index_rebuild_completed", tenantID, map[string]any{"version": catalog.Version, "async": false})
+	s.auditInfo(r.Context(), "index_rebuild_completed", tenantID, map[string]any{"version": catalog.Version, "async": false})
 	writeJSON(w, http.StatusOK, catalog)
 }
 
@@ -141,7 +141,7 @@ func (s *Server) cleanupIndexOrphansAfterRebuild(r *http.Request, tenantID strin
 		SkipSnapshotCleanup:     true,
 	})
 	if err != nil {
-		s.auditError("index_rebuild_cleanup_failed", tenantID, err, map[string]any{"version": version, "async": async})
+		s.auditError(r.Context(), "index_rebuild_cleanup_failed", tenantID, err, map[string]any{"version": version, "async": async})
 		return
 	}
 	fields := map[string]any{
@@ -154,10 +154,10 @@ func (s *Server) cleanupIndexOrphansAfterRebuild(r *http.Request, tenantID strin
 		"reader_watermark_num": report.ReaderWatermarkReaders,
 	}
 	if report.IndexCleanupError != "" {
-		s.auditError("index_rebuild_cleanup_error", tenantID, errors.New(report.IndexCleanupError), fields)
+		s.auditError(r.Context(), "index_rebuild_cleanup_error", tenantID, errors.New(report.IndexCleanupError), fields)
 		return
 	}
-	s.auditInfo("index_rebuild_cleanup_completed", tenantID, fields)
+	s.auditInfo(r.Context(), "index_rebuild_cleanup_completed", tenantID, fields)
 }
 
 func (s *Server) indexHealth(w http.ResponseWriter, r *http.Request) {
@@ -182,7 +182,7 @@ func (s *Server) indexHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.obs().Metrics.RecordIndexHealth(tenantID, health.Status, len(health.Issues))
-	s.auditInfo("index_health_checked", tenantID, map[string]any{
+	s.auditInfo(r.Context(), "index_health_checked", tenantID, map[string]any{
 		"status": health.Status, "manifest_version": health.ManifestVersion, "catalog_version": health.CatalogVersion, "issues": len(health.Issues), "deep": deep,
 	})
 	writeJSON(w, http.StatusOK, health)

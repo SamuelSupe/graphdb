@@ -52,6 +52,7 @@ type Metrics struct {
 	httpInterruptedStreams uint64
 	httpDuration           map[httpMetricKey]*histogram
 	objectDuration         map[label2Key]*histogram
+	objectWrites           map[label3Key]float64
 	maintenanceDuration    map[string]*histogram
 	maintenanceMemory      map[string]float64
 
@@ -68,6 +69,10 @@ type Metrics struct {
 	writeBackpressure      map[label2Key]float64
 	taskFailures           map[label2Key]float64
 	writeAdmission         map[label2Key]*histogram
+	writeRequests          map[label3Key]float64
+	writeDuration          map[label3Key]*histogram
+	writeMutations         map[label2Key]float64
+	writeBatchSize         map[label2Key]*histogram
 	manifestConflicts      map[string]float64
 	commitTailLength       map[string]float64
 	coordinatorCAS         map[label2Key]float64
@@ -76,37 +81,43 @@ type Metrics struct {
 	coordinatorHeads       map[string]float64
 	coordinatorStatus      map[label2Key]float64
 
-	suppressed         map[label2Key]float64
-	ingestSuppressed   map[label2Key]float64
-	ingestSkipped      map[label3Key]float64
-	ingestWALAppend    map[label2Key]float64
-	ingestWALBytes     float64
-	ingestWALSync      map[string]float64
-	ingestWALSyncTime  map[string]*histogram
-	ingestWALGroups    map[string]*histogram
-	ingestWALBuffer    float64
-	ingestWALDisk      float64
-	ingestWALWritten   float64
-	ingestWALDurable   float64
-	ingestQueue        float64
-	ingestQueueBytes   float64
-	ingestQueueMemory  float64
-	ingestQueueOldest  float64
-	ingestQueueCache   map[string]float64
-	ingestFlush        map[string]float64
-	ingestFlushTime    map[string]*histogram
-	ingestTerminalTime map[string]*histogram
-	ingestFlushReqs    map[string]*histogram
-	ingestFlushCommit  map[string]*histogram
-	ingestFlushSegs    map[string]*histogram
-	ingestFlushPub     map[string]*histogram
-	ingestFlushDedup   float64
-	ingestFlushFall    float64
-	ingestRecovery     map[string]float64
-	ingestRecoveryTime map[string]*histogram
-	indexHealthChecks  map[label2Key]float64
-	indexHealthStatus  map[string]string
-	indexHealthIssues  map[string]float64
+	suppressed               map[label2Key]float64
+	ingestSuppressed         map[label2Key]float64
+	ingestSkipped            map[label3Key]float64
+	ingestWALAppend          map[label2Key]float64
+	ingestWALBytes           float64
+	ingestWALSync            map[string]float64
+	ingestWALSyncTime        map[string]*histogram
+	ingestWALGroups          map[string]*histogram
+	ingestWALBuffer          float64
+	ingestWALDisk            float64
+	ingestWALSegments        float64
+	ingestWALSegmentBytes    float64
+	ingestWALCheckpointBytes float64
+	ingestWALPrune           map[string]float64
+	ingestWALPrunedBytes     float64
+	ingestWALPrunedSegments  float64
+	ingestWALWritten         float64
+	ingestWALDurable         float64
+	ingestQueue              float64
+	ingestQueueBytes         float64
+	ingestQueueMemory        float64
+	ingestQueueOldest        float64
+	ingestQueueCache         map[string]float64
+	ingestFlush              map[string]float64
+	ingestFlushTime          map[string]*histogram
+	ingestTerminalTime       map[string]*histogram
+	ingestFlushReqs          map[string]*histogram
+	ingestFlushCommit        map[string]*histogram
+	ingestFlushSegs          map[string]*histogram
+	ingestFlushPub           map[string]*histogram
+	ingestFlushDedup         float64
+	ingestFlushFall          float64
+	ingestRecovery           map[string]float64
+	ingestRecoveryTime       map[string]*histogram
+	indexHealthChecks        map[label2Key]float64
+	indexHealthStatus        map[string]string
+	indexHealthIssues        map[string]float64
 }
 
 type histogram struct {
@@ -121,6 +132,7 @@ func NewMetrics() *Metrics {
 		httpRequests:           map[httpMetricKey]float64{},
 		httpDuration:           map[httpMetricKey]*histogram{},
 		objectDuration:         map[label2Key]*histogram{},
+		objectWrites:           map[label3Key]float64{},
 		maintenanceDuration:    map[string]*histogram{},
 		maintenanceMemory:      map[string]float64{},
 		queries:                map[label3Key]float64{},
@@ -135,6 +147,10 @@ func NewMetrics() *Metrics {
 		writeBackpressure:      map[label2Key]float64{},
 		taskFailures:           map[label2Key]float64{},
 		writeAdmission:         map[label2Key]*histogram{},
+		writeRequests:          map[label3Key]float64{},
+		writeDuration:          map[label3Key]*histogram{},
+		writeMutations:         map[label2Key]float64{},
+		writeBatchSize:         map[label2Key]*histogram{},
 		manifestConflicts:      map[string]float64{},
 		commitTailLength:       map[string]float64{},
 		coordinatorCAS:         map[label2Key]float64{},
@@ -147,6 +163,7 @@ func NewMetrics() *Metrics {
 		ingestSkipped:          map[label3Key]float64{},
 		ingestWALAppend:        map[label2Key]float64{},
 		ingestWALSync:          map[string]float64{},
+		ingestWALPrune:         map[string]float64{},
 		ingestWALSyncTime:      map[string]*histogram{},
 		ingestWALGroups:        map[string]*histogram{},
 		ingestQueueCache:       map[string]float64{},
@@ -637,6 +654,11 @@ func (m *Metrics) forgetTenant(tenant string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	deleteTenant2(m.writeBackpressure, tenant)
+	deleteTenant3(m.objectWrites, tenant)
+	deleteTenant3(m.writeRequests, tenant)
+	deleteTenant3(m.writeDuration, tenant)
+	deleteTenant2(m.writeMutations, tenant)
+	deleteTenant2(m.writeBatchSize, tenant)
 	deleteTenant2(m.taskFailures, tenant)
 	deleteTenant2(m.writeAdmission, tenant)
 	deleteTenant2(m.coordinatorCAS, tenant)
@@ -721,6 +743,18 @@ func (m *Metrics) snapshot() *Metrics {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return &Metrics{
+		objectWrites:             maps.Clone(m.objectWrites),
+		writeRequests:            maps.Clone(m.writeRequests),
+		writeDuration:            cloneHistograms(m.writeDuration),
+		writeBatchSize:           cloneHistograms(m.writeBatchSize),
+		writeMutations:           maps.Clone(m.writeMutations),
+		ingestWALPrune:           maps.Clone(m.ingestWALPrune),
+		ingestWALSegments:        m.ingestWALSegments,
+		ingestWALSegmentBytes:    m.ingestWALSegmentBytes,
+		ingestWALCheckpointBytes: m.ingestWALCheckpointBytes,
+		ingestWALPrunedBytes:     m.ingestWALPrunedBytes,
+		ingestWALPrunedSegments:  m.ingestWALPrunedSegments,
+
 		httpRequests:           httpRequests,
 		httpInterruptedStreams: httpInterruptedStreams,
 		httpDuration:           httpDuration,
@@ -819,12 +853,23 @@ func (m *Metrics) SnapshotPrometheus() []byte {
 	writeCounter2(&b, "graphdb_ingest_suppressed_conflicts_total", "Suppressed ingest conflicts by tenant and source.", "tenant", "source", m.ingestSuppressed)
 	writeCounter3(&b, "graphdb_ingest_skipped_total", "Ingestion batches skipped by tenant, source and reason.", "tenant", "source", "reason", m.ingestSkipped)
 	writeCounter2(&b, "graphdb_ingest_wal_append_total", "Ingest WAL append attempts by record type and status.", "record_type", "status", m.ingestWALAppend)
+	writeCounter3(&b, "graphdb_object_writes_total", "Object store write attempts by tenant, object kind and status.", "tenant", "object_kind", "status", m.objectWrites)
+	writeCounter3(&b, "graphdb_write_requests_total", "Write requests by tenant, operation and status.", "tenant", "operation", "status", m.writeRequests)
+	writeHistogram3(&b, "graphdb_write_duration_seconds", "End-to-end write request latency.", "tenant", "operation", "status", m.writeDuration)
+	writeCounter2(&b, "graphdb_write_mutations_total", "Requested mutations by tenant and write operation.", "tenant", "operation", m.writeMutations)
+	writeHistogram2(&b, "graphdb_write_batch_size", "Requested write batch size.", "tenant", "operation", m.writeBatchSize)
 	writeScalar(&b, "graphdb_ingest_wal_append_bytes_total", "Bytes successfully appended to the ingest WAL.", "counter", m.ingestWALBytes)
 	writeCounter1(&b, "graphdb_ingest_wal_fsync_total", "Ingest WAL write and sync groups by status.", "status", m.ingestWALSync)
 	writeHistogram1(&b, "graphdb_ingest_wal_fsync_duration_seconds", "Ingest WAL write and sync group latency.", "status", m.ingestWALSyncTime)
 	writeHistogram1(&b, "graphdb_ingest_wal_group_records", "Records written in each ingest WAL group.", "status", m.ingestWALGroups)
 	writeScalar(&b, "graphdb_ingest_wal_buffer_bytes", "Bytes currently buffered for an ingest WAL write group.", "gauge", m.ingestWALBuffer)
-	writeScalar(&b, "graphdb_ingest_wal_disk_bytes", "Bytes occupied by ingest WAL segments.", "gauge", m.ingestWALDisk)
+	writeScalar(&b, "graphdb_ingest_wal_disk_bytes", "Bytes occupied by retained ingest WAL segments and checkpoint, excluding temporary files and filesystem overhead.", "gauge", m.ingestWALDisk)
+	writeScalar(&b, "graphdb_ingest_wal_segments", "Number of retained ingest WAL segments, including the current segment.", "gauge", m.ingestWALSegments)
+	writeScalar(&b, "graphdb_ingest_wal_segment_bytes", "Bytes in retained ingest WAL segments, excluding the checkpoint.", "gauge", m.ingestWALSegmentBytes)
+	writeScalar(&b, "graphdb_ingest_wal_checkpoint_bytes", "Bytes in the currently published ingest WAL checkpoint.", "gauge", m.ingestWALCheckpointBytes)
+	writeCounter1(&b, "graphdb_ingest_wal_prune_total", "Ingest WAL segment pruning attempts by status, including no-op attempts.", "status", m.ingestWALPrune)
+	writeScalar(&b, "graphdb_ingest_wal_pruned_bytes_total", "Bytes in ingest WAL segments successfully unlinked by pruning; already absent files are excluded.", "counter", m.ingestWALPrunedBytes)
+	writeScalar(&b, "graphdb_ingest_wal_pruned_segments_total", "Ingest WAL segments successfully unlinked by pruning; partial progress before an error is counted once.", "counter", m.ingestWALPrunedSegments)
 	writeScalar(&b, "graphdb_ingest_wal_written_lsn", "Highest ingest WAL LSN written to the operating system.", "gauge", m.ingestWALWritten)
 	writeScalar(&b, "graphdb_ingest_wal_durable_lsn", "Highest ingest WAL LSN confirmed durable.", "gauge", m.ingestWALDurable)
 	writeScalar(&b, "graphdb_ingest_queue_pending_requests", "Durable ingest requests awaiting finalization.", "gauge", m.ingestQueue)
@@ -1251,4 +1296,82 @@ func (m *Metrics) metricSource(source string) string {
 	}
 	m.sourceLabels[source] = struct{}{}
 	return source
+}
+
+var writeBatchBuckets = []float64{0, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000}
+
+func (m *Metrics) RecordObjectStoreWrite(tenantID, objectKind, status string) {
+	if m == nil {
+		return
+	}
+	tenantID, epoch := m.metricTenant(tenantID)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.tenantAllowed(tenantID, epoch) {
+		return
+	}
+	m.objectWrites[label3Key{tenantID, objectKind, status}]++
+}
+
+func (m *Metrics) RecordWriteRequest(tenantID string, operation string, status string, duration time.Duration) {
+	if m == nil {
+		return
+	}
+	tenantID, epoch := m.metricTenant(tenantID)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.tenantAllowed(tenantID, epoch) {
+		return
+	}
+	key := label3Key{tenantID, operation, status}
+	m.writeRequests[key]++
+	observeHistogram(m.writeDuration, key, writeBuckets, duration.Seconds())
+}
+
+func (m *Metrics) RecordWriteMutations(tenantID string, operation string, count int) {
+	if m == nil || count <= 0 {
+		return
+	}
+	tenantID, epoch := m.metricTenant(tenantID)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.tenantAllowed(tenantID, epoch) {
+		return
+	}
+	m.writeMutations[label2Key{tenantID, operation}] += float64(count)
+}
+
+func (m *Metrics) RecordWriteBatchSize(tenantID string, operation string, size int) {
+	if m == nil || size < 0 {
+		return
+	}
+	tenantID, epoch := m.metricTenant(tenantID)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.tenantAllowed(tenantID, epoch) {
+		return
+	}
+	observeHistogram(m.writeBatchSize, label2Key{tenantID, operation}, writeBatchBuckets, float64(size))
+}
+
+func (m *Metrics) RecordIngestWALStorageState(segments int, segmentBytes, checkpointBytes int64) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ingestWALSegments = float64(segments)
+	m.ingestWALSegmentBytes = float64(segmentBytes)
+	m.ingestWALCheckpointBytes = float64(checkpointBytes)
+}
+
+func (m *Metrics) RecordIngestWALPrune(status string, segments int, bytes int64) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ingestWALPrune[status]++
+	m.ingestWALPrunedBytes += float64(bytes)
+	m.ingestWALPrunedSegments += float64(segments)
 }

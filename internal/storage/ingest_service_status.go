@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // WaitCommitted skips the normal batching delay through this acceptance.
@@ -29,14 +31,65 @@ func (s *IngestService) WaitCommitted(ctx context.Context, acceptance IngestAcce
 // Wait returns a completed outcome or stops when the caller or service stops.
 // A service error does not revoke durable acceptance; recovery can still finish
 // the batch. Already completed outcomes remain available after shutdown.
-func (s *IngestService) Wait(ctx context.Context, acceptance IngestAcceptance) (IngestResult, error) {
-	if acceptance.completion == nil {
+func (s *IngestService) Wait(ctx context.Context, acceptance IngestAcceptance) (result IngestResult, err error) {
+	ctx, span := startStorageSpan(ctx, "graphdb.storage.ingest.wait_committed",
+		attribute.Int64("graphdb.ingest.wait.accepted_lsn", int64(acceptance.acceptedLSN)),
+		attribute.String("graphdb.ingest.wait.record_id", acceptance.recordID),
+	)
+	pending := acceptance.pending
+	phase := "validate"
+	defer func() {
+		if span.IsRecording() {
+			attrs, links := s.ingestWaitCommittedProgress(pending)
+			span.SetAttributes(attrs...)
+			for _, link := range links {
+				span.AddLink(link)
+			}
+		}
+		span.SetAttributes(
+			attribute.String("graphdb.ingest.wait.phase", phase),
+			attribute.Bool("graphdb.ingest.wait.timed_out", errors.Is(err, context.DeadlineExceeded)),
+			attribute.Bool("graphdb.ingest.wait.canceled", errors.Is(err, context.Canceled)),
+			attribute.Int64("graphdb.ingest.wait.result_version", result.Version),
+		)
+		endStorageSpan(span, err)
+	}()
+	if acceptance.completion == nil || pending == nil || pending.envelope.RecordID != acceptance.recordID {
 		return IngestResult{}, fmt.Errorf("invalid ingest acceptance")
 	}
+	// A synchronous caller needs this durable request published now, rather
+	// than after the ordinary batching interval. The scheduler coalesces this
+	// watermark with other requests and still serializes each tenant's flushes.
+	// Completed outcomes must remain readable even after the service stops.
+	select {
+	case <-acceptance.completion:
+	default:
+		phase = "force_flush"
+		_, forceSpan := startStorageSpan(ctx, "graphdb.storage.ingest.wait_committed.force_flush",
+			tenantTraceAttr(pending.envelope.TenantID),
+			attribute.Int64("graphdb.ingest.wait.accepted_lsn", int64(acceptance.acceptedLSN)),
+		)
+		select {
+		case <-acceptance.completion:
+		case s.forceCh <- ingestForceRequest{tenantID: pending.envelope.TenantID, throughLSN: pending.acceptedLSN, flushOnly: true}:
+		case <-ctx.Done():
+			err = ctx.Err()
+		case <-s.runCtx.Done():
+			// Preserve the existing completion/fatal-error handling below.
+		}
+		endStorageSpan(forceSpan, err)
+		if err != nil {
+			return IngestResult{}, err
+		}
+	}
+	phase = "wait_completion"
+	_, waitSpan := startStorageSpan(ctx, "graphdb.storage.ingest.wait_committed.wait_completion")
 	select {
 	case <-acceptance.completion:
 	case <-ctx.Done():
-		return IngestResult{}, ctx.Err()
+		err = ctx.Err()
+		endStorageSpan(waitSpan, err)
+		return IngestResult{}, err
 	case <-s.runCtx.Done():
 		select {
 		case <-acceptance.completion:
@@ -47,16 +100,20 @@ func (s *IngestService) Wait(ctx context.Context, acceptance IngestAcceptance) (
 			if err == nil {
 				err = ErrIngestWALClosed
 			}
+			endStorageSpan(waitSpan, err)
 			return IngestResult{}, err
 		}
 	}
-	pending := acceptance.pending
+	endStorageSpan(waitSpan, nil)
+	phase = "validate_completion"
 	if pending == nil || pending.envelope.RecordID != acceptance.recordID {
 		return IngestResult{}, fmt.Errorf("invalid ingest acceptance")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return pending.result, pending.err
+	s.mu.RLock()
+	result, err = pending.result, pending.err
+	s.mu.RUnlock()
+	phase = "completed"
+	return result, err
 }
 
 func (s *IngestService) Status(ctx context.Context, tenantID string, source string, collectorID string, batchID string) (IngestBatchStatus, error) {

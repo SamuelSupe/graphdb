@@ -26,6 +26,7 @@ type storageMutationImpact struct {
 
 func storageMutationImpactFor(mutations Mutations) storageMutationImpact {
 	entityChanges := len(mutations.UpsertEntities) > 0 ||
+		len(mutations.ConditionalEntities) > 0 ||
 		len(mutations.DeleteEntities) > 0 ||
 		len(mutations.DeleteEntityRequests) > 0 ||
 		len(mutations.MarkSourceStale) > 0 ||
@@ -40,6 +41,13 @@ func storageMutationImpactFor(mutations Mutations) storageMutationImpact {
 		len(mutations.MarkSourceStale) > 0 ||
 		len(mutations.MergeEntities) > 0 ||
 		len(mutations.SplitEntities) > 0
+	for _, mutation := range mutations.ConditionalEntities {
+		if mutation.Delete {
+			// Conditional deletes also remove incident edges and adjacency entries.
+			edgeChanges = true
+			break
+		}
+	}
 	return storageMutationImpact{
 		ciTypes: len(mutations.UpsertCITypes) > 0 ||
 			len(mutations.DeleteCITypes) > 0,

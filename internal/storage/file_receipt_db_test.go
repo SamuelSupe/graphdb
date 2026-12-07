@@ -116,12 +116,12 @@ func TestReceiptCreationRecoversStagingFilesButProtectsCanonicalData(t *testing.
 	if err := files.EnableLocalReceiptPacking(ctx, "graphdb"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Lstat(temp); !os.IsNotExist(err) {
-		t.Fatalf("abandoned staging file remains: %v", err)
-	}
 	key := "graphdb/tenants/hot/ingest/agent/batches/collector/one.parquet"
 	if err := files.Put(ctx, key, []byte("outcome")); err != nil {
 		t.Fatalf("interrupted creation prevented a new receipt: %v", err)
+	}
+	if _, err := os.Lstat(temp); !os.IsNotExist(err) {
+		t.Fatalf("abandoned staging file remains: %v", err)
 	}
 	if info, err := os.Stat(filepath.Join(base, receiptDatabase)); err != nil || info.Size() == 0 {
 		t.Fatalf("canonical database was not initialized: %v", err)

@@ -7,8 +7,6 @@ import (
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
 
-const commitSegmentLoadConcurrency = 4
-
 type commitSegmentLoadResult struct {
 	index int
 	items []commitSegmentItem
@@ -27,7 +25,7 @@ func (s *TenantStore) applyCommitSegments(
 
 	loadCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	workers := min(commitSegmentLoadConcurrency, len(refs))
+	workers := min(s.commitSegmentLoadConcurrency(), len(refs))
 	jobs := make(chan int, workers)
 	results := make(chan commitSegmentLoadResult, workers)
 	var group sync.WaitGroup
