@@ -33,6 +33,7 @@ type Config struct {
 	ReaderCacheLoadMaxConcurrent      int
 	ReaderCacheLoadQueueTimeout       time.Duration
 	DataDir                           string
+	DiskSyncMode                      string
 	DiskMinFreeBytes                  int64
 	DiskMinFreePercent                int
 	DiskMinFreeInodes                 int64
@@ -49,6 +50,7 @@ type Config struct {
 	ParquetDecodeMaxConcurrent        int
 	WriteMaxConcurrent                int
 	WriteMaxPerTenant                 int
+	WriteMaxPerTenantExplicit         bool
 	WriteQueueTimeout                 time.Duration
 	WriteExecutionTimeout             time.Duration
 	WriteObjectLatencyThreshold       time.Duration
@@ -136,6 +138,7 @@ func Load() (Config, error) {
 		ReaderCacheLoadMaxConcurrent:      4,
 		ReaderCacheLoadQueueTimeout:       2 * time.Second,
 		DataDir:                           getenv("GRAPHDB_DATA_DIR", ".graphdb"),
+		DiskSyncMode:                      strings.ToLower(strings.TrimSpace(os.Getenv("GRAPHDB_DISK_SYNC_MODE"))),
 		DiskMinFreeBytes:                  256 << 20,
 		DiskMinFreePercent:                5,
 		DiskMinFreeInodes:                 1024,
@@ -237,6 +240,7 @@ func Load() (Config, error) {
 	if cfg.IndexAdjacencyPages && !cfg.IndexRangePages {
 		return Config{}, fmt.Errorf("GRAPHDB_INDEX_ADJACENCY_PAGES requires GRAPHDB_INDEX_RANGE_PAGES")
 	}
+	_, cfg.WriteMaxPerTenantExplicit = os.LookupEnv("GRAPHDB_WRITE_MAX_PER_TENANT")
 	for _, e := range []intEnv{
 		{"GRAPHDB_READER_CACHE_MAX_TENANTS", &cfg.ReaderCacheMaxTenants},
 		{"GRAPHDB_READER_CACHE_LOAD_MAX_CONCURRENT", &cfg.ReaderCacheLoadMaxConcurrent},
@@ -346,6 +350,11 @@ func Load() (Config, error) {
 	case "all":
 	default:
 		return Config{}, fmt.Errorf("unsupported GRAPHDB_MODE %q", cfg.Mode)
+	}
+	if cfg.DiskSyncMode != "" {
+		if _, err := storage.ParseDiskSyncMode(cfg.DiskSyncMode); err != nil {
+			return Config{}, fmt.Errorf("GRAPHDB_DISK_SYNC_MODE: %w", err)
+		}
 	}
 	if err := cfg.validateObjectStore(); err != nil {
 		return Config{}, err

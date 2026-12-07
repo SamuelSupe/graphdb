@@ -3,6 +3,7 @@ package storage
 import (
 	"fmt"
 	"io"
+	"os"
 	"sync/atomic"
 	"time"
 )
@@ -12,8 +13,30 @@ var diskSyncFailures atomic.Int64
 var diskSyncNanos atomic.Int64
 
 func syncStorageFile(file interface{ Sync() error }) error {
+	return syncStorageFileMode(file, false, false)
+}
+
+func syncStorageFileData(file interface{ Sync() error }) error {
+	return syncStorageFileMode(file, false, true)
+}
+
+func syncStorageDir(file *os.File) error {
+	return syncStorageFileMode(file, true, false)
+}
+
+func syncStorageFileMode(file interface{ Sync() error }, isDir bool, batchedData bool) error {
+	osFile, isOS := file.(*os.File)
+	mode := GetDiskSyncMode()
+	if isOS && mode == DiskSyncAsync {
+		return nil
+	}
 	start := time.Now()
-	err := file.Sync()
+	var err error
+	if isOS {
+		err = syncOSFile(osFile, mode, isDir, batchedData)
+	} else {
+		err = file.Sync()
+	}
 	diskSyncCalls.Add(1)
 	diskSyncNanos.Add(int64(time.Since(start)))
 	if err != nil {

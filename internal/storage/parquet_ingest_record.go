@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
@@ -13,7 +14,6 @@ import (
 	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 )
@@ -35,21 +35,26 @@ const (
 )
 
 var (
-	cachedParquetIngestSparseArrowProps = pqarrow.NewArrowWriterProperties(pqarrow.WithAllocator(memory.DefaultAllocator))
+	cachedParquetIngestSparseArrowProps = pqarrow.NewArrowWriterProperties(pqarrow.WithAllocator(parquetio.PooledAllocator()))
 )
 
 func marshalParquetIngestRecord(ctx context.Context, record IngestBatchRecord) ([]byte, error) {
+	// An epoch-free binding is only published by ordinary HA protocol 13.
+	// Tenant-sharded receipts can still move to a protocol-12 destination.
+	compact := record.ReplicatedReceipt != nil && record.ReplicatedReceipt.Epoch == 0
+	return marshalParquetIngestRecordWithMode(ctx, record, compact)
+}
+
+func marshalParquetIngestRecordWithMode(ctx context.Context, record IngestBatchRecord, compact bool) ([]byte, error) {
 	normalized, hash, err := normalizeIngestRecordForParquet(record)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := ingestRecordRows(normalized)
-	if err != nil {
-		return nil, err
-	}
 	schema := codec.ParquetCommitArrowSchema()
-	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+	builder := array.NewRecordBuilder(parquetio.PooledAllocator(), schema)
 	defer builder.Release()
+	estimatedRows := 2 + len(normalized.Request.Items)*6 + len(normalized.Request.Preconditions) + len(normalized.Result.Failures) + len(normalized.Result.Conflicts)*3
+	builder.Reserve(estimatedRows)
 	header := graph.Commit{
 		LayoutVersion: CurrentObjectLayoutVersion,
 		TenantID:      normalized.TenantID,
@@ -58,32 +63,34 @@ func marshalParquetIngestRecord(ctx context.Context, record IngestBatchRecord) (
 		CreatedAt:     normalized.FinishedAt,
 	}
 	rowWriter := codec.NewParquetCommitRowWriter(builder)
-	for _, row := range rows {
+	if err := visitIngestRecordRows(normalized, func(row parquetCommitRow) error {
 		rowWriter.Append(normalized.TenantID, "", header, hash, row)
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	batch := builder.NewRecordBatch()
 	defer batch.Release()
 	var writerProps *parquet.WriterProperties
 	var arrowProps pqarrow.ArrowWriterProperties
-	// An epoch-free binding is only published by ordinary HA protocol 13.
-	// Tenant-sharded receipts can still move to a protocol-12 destination.
-	if normalized.ReplicatedReceipt != nil && normalized.ReplicatedReceipt.Epoch == 0 {
+	if compact {
 		batch = sparseIngestBatch(batch)
 		defer batch.Release()
 		schema = batch.Schema()
 		// A point lookup decodes the whole receipt. Its primitive types are
 		// recoverable directly from the Parquet schema without an Arrow footer.
-		writerProps = parquetio.DataWriterProperties(schema, parquet.WithStats(false))
+		writerProps = parquetio.NoStatsDataWriterProperties()
 		arrowProps = cachedParquetIngestSparseArrowProps
 	} else {
-		writerProps = codec.ParquetCommitDataWriterProperties()
+		writerProps = codec.ParquetCommitNoStatsWriterProperties()
 		arrowProps = parquetio.DefaultArrowWriterProperties()
 	}
 	table := array.NewTableFromRecords(schema, []arrow.RecordBatch{batch})
 	defer table.Release()
 
 	var buf bytes.Buffer
+	buf.Grow(4096)
 	rowGroupSize := table.NumRows()
 	if rowGroupSize < 1 {
 		rowGroupSize = 1
@@ -339,8 +346,8 @@ func applyIngestBuildRows(record *IngestBatchRecord, build *commitBuild, deletes
 	}
 }
 
-func ingestRecordRows(record IngestBatchRecord) ([]parquetCommitRow, error) {
-	rows := []parquetCommitRow{{
+func visitIngestRecordRows(record IngestBatchRecord, visit func(parquetCommitRow) error) error {
+	metaRow := parquetCommitRow{
 		Kind:           ingestRowMetadata,
 		Source:         record.Request.Source,
 		ExternalID:     record.Request.CollectorID,
@@ -365,9 +372,12 @@ func ingestRecordRows(record IngestBatchRecord) ([]parquetCommitRow, error) {
 		NestedOrdinal:  len(record.Request.Items),
 		FieldSource:    graph.FieldSource{Priority: record.Result.Failed},
 		EdgeSource:     graph.EdgeSource{Priority: record.Result.Suppressed},
-	}}
+	}
 	if record.Request.ExpectedVersion != nil {
-		rows[0].FieldSource.Version = *record.Request.ExpectedVersion
+		metaRow.FieldSource.Version = *record.Request.ExpectedVersion
+	}
+	if err := visit(metaRow); err != nil {
+		return err
 	}
 	if receipt := record.ReplicatedReceipt; receipt != nil {
 		row := parquetCommitRow{
@@ -377,7 +387,9 @@ func ingestRecordRows(record IngestBatchRecord) ([]parquetCommitRow, error) {
 		if receipt.Epoch != 0 {
 			row.ExternalID = strconv.FormatUint(receipt.Epoch, 10)
 		}
-		rows = append(rows, row)
+		if err := visit(row); err != nil {
+			return err
+		}
 	}
 	for i, condition := range record.Request.Preconditions {
 		row := parquetCommitRow{
@@ -393,41 +405,49 @@ func ingestRecordRows(record IngestBatchRecord) ([]parquetCommitRow, error) {
 		if condition.Value != nil {
 			value, err := parquetio.ValueFromAny(condition.Value)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			row.Value = value
 		}
-		rows = append(rows, row)
+		if err := visit(row); err != nil {
+			return err
+		}
 	}
 	for i, item := range record.Request.Items {
-		rows = append(rows, parquetCommitRow{Kind: ingestRowItem, ParentOrdinal: i, ExternalID: item.ExternalID})
+		if err := visit(parquetCommitRow{Kind: ingestRowItem, ParentOrdinal: i, ExternalID: item.ExternalID}); err != nil {
+			return err
+		}
 		if item.CIType != nil {
 			ciRows, err := codec.CITypeRows(i, *item.CIType)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			rows = append(rows, ciRows...)
+			for _, row := range ciRows {
+				if err := visit(row); err != nil {
+					return err
+				}
+			}
 		}
 		if item.Relation != nil {
-			rows = append(rows, codec.RelationTypeRows(i, *item.Relation)...)
+			for _, row := range codec.RelationTypeRows(i, *item.Relation) {
+				if err := visit(row); err != nil {
+					return err
+				}
+			}
 		}
 		if item.Entity != nil {
-			entityRows, err := codec.EntityMutationRows(commitRowUpsertEntity, i, 0, *item.Entity)
-			if err != nil {
-				return nil, err
+			if err := codec.VisitEntityMutationRows(commitRowUpsertEntity, i, 0, *item.Entity, visit); err != nil {
+				return err
 			}
-			rows = append(rows, entityRows...)
 		}
 		if item.Edge != nil {
-			edgeRows, err := codec.EdgeMutationRows(commitRowUpsertEdge, i, *item.Edge)
-			if err != nil {
-				return nil, err
+			if err := codec.VisitEdgeMutationRows(commitRowUpsertEdge, i, *item.Edge, visit); err != nil {
+				return err
 			}
-			rows = append(rows, edgeRows...)
 		}
 		if item.DeleteEntity != nil {
 			request := item.DeleteEntity
-			rows = append(rows, parquetCommitRow{
+			if err := visit(parquetCommitRow{
 				Kind:           ingestRowDeleteEntity,
 				ParentOrdinal:  i,
 				ID:             request.ID,
@@ -437,11 +457,13 @@ func ingestRecordRows(record IngestBatchRecord) ([]parquetCommitRow, error) {
 				SourcePriority: request.SourceRank,
 				Confidence:     request.Confidence,
 				Reason:         request.Reason,
-			})
+			}); err != nil {
+				return err
+			}
 		}
 		if item.DeleteEdge != nil {
 			request := item.DeleteEdge
-			rows = append(rows, parquetCommitRow{
+			if err := visit(parquetCommitRow{
 				Kind:           ingestRowDeleteEdge,
 				ParentOrdinal:  i,
 				ID:             request.ID,
@@ -452,20 +474,24 @@ func ingestRecordRows(record IngestBatchRecord) ([]parquetCommitRow, error) {
 				SourcePriority: request.SourceRank,
 				Confidence:     request.Confidence,
 				Reason:         request.Reason,
-			})
+			}); err != nil {
+				return err
+			}
 		}
 	}
 	for i, failure := range record.Result.Failures {
-		rows = append(rows, parquetCommitRow{
+		if err := visit(parquetCommitRow{
 			Kind:          ingestRowFailure,
 			ParentOrdinal: i,
 			ChildOrdinal:  failure.Index,
 			ExternalID:    failure.ExternalID,
 			Reason:        failure.Error,
-		})
+		}); err != nil {
+			return err
+		}
 	}
 	for i, conflict := range record.Result.Conflicts {
-		rows = append(rows, parquetCommitRow{
+		if err := visit(parquetCommitRow{
 			Kind:           ingestRowConflict,
 			ComponentKind:  conflict.ResourceType,
 			ParentOrdinal:  i,
@@ -483,26 +509,105 @@ func ingestRecordRows(record IngestBatchRecord) ([]parquetCommitRow, error) {
 			From:           conflict.IncomingSource,
 			FieldSource:    graph.FieldSource{Priority: conflict.IncomingPriority},
 			Reason:         conflict.Message,
-		})
+		}); err != nil {
+			return err
+		}
 		if conflict.ExistingValue != nil {
 			value, err := parquetio.ValueFromAny(conflict.ExistingValue)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			rows = append(rows, parquetCommitRow{Kind: ingestRowConflictValue, ComponentKind: ingestConflictValueOld, ParentOrdinal: i, Value: value})
+			if err := visit(parquetCommitRow{Kind: ingestRowConflictValue, ComponentKind: ingestConflictValueOld, ParentOrdinal: i, Value: value}); err != nil {
+				return err
+			}
 		}
 		if conflict.IncomingValue != nil {
 			value, err := parquetio.ValueFromAny(conflict.IncomingValue)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			rows = append(rows, parquetCommitRow{Kind: ingestRowConflictValue, ComponentKind: ingestConflictValueNew, ParentOrdinal: i, Value: value})
+			if err := visit(parquetCommitRow{Kind: ingestRowConflictValue, ComponentKind: ingestConflictValueNew, ParentOrdinal: i, Value: value}); err != nil {
+				return err
+			}
 		}
 	}
-	return rows, nil
+	return nil
+}
+
+func isFastNormalizedFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && !(v == 0 && math.Signbit(v))
+}
+
+func isFastNormalizedFieldMap(fields map[string]any, forbidLabels bool) bool {
+	for k, v := range fields {
+		if forbidLabels && k == graph.ReservedLabelsField {
+			return false
+		}
+		switch val := v.(type) {
+		case nil, string, bool:
+		case float64:
+			if !isFastNormalizedFloat(val) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func canFastNormalizeIngestRecord(record IngestBatchRecord) bool {
+	if len(record.Request.Preconditions) != 0 || len(record.Result.Conflicts) != 0 {
+		return false
+	}
+	for i := range record.Request.Items {
+		item := &record.Request.Items[i]
+		if item.CIType != nil || item.Relation != nil {
+			return false
+		}
+		if e := item.Entity; e != nil {
+			if len(e.FieldConflicts) != 0 || len(e.FieldWriteModes) != 0 || len(e.FieldSources) != 0 ||
+				len(e.Sources) != 0 || len(e.Identity) != 0 || e.ExistenceSource != nil ||
+				!e.CreatedAt.IsZero() || !e.UpdatedAt.IsZero() || !isFastNormalizedFloat(e.Confidence) {
+				return false
+			}
+			if !isFastNormalizedFieldMap(e.Fields, true) {
+				return false
+			}
+		}
+		if ed := item.Edge; ed != nil {
+			if len(ed.FieldSources) != 0 || len(ed.Sources) != 0 || ed.ExistenceSource != nil ||
+				!ed.CreatedAt.IsZero() || !ed.UpdatedAt.IsZero() || !isFastNormalizedFloat(ed.Confidence) {
+				return false
+			}
+			if !isFastNormalizedFieldMap(ed.Fields, false) {
+				return false
+			}
+		}
+		if item.DeleteEntity != nil && !isFastNormalizedFloat(item.DeleteEntity.Confidence) {
+			return false
+		}
+		if item.DeleteEdge != nil && !isFastNormalizedFloat(item.DeleteEdge.Confidence) {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeIngestRecordForParquet(record IngestBatchRecord) (IngestBatchRecord, string, error) {
+	if canFastNormalizeIngestRecord(record) {
+		record.StartedAt = record.StartedAt.UTC().Round(0)
+		record.FinishedAt = record.FinishedAt.UTC().Round(0)
+		if record.Request.Items == nil {
+			record.Request.Items = []IngestItem{}
+		}
+		record.Result.SkipReason = ""
+		hash, err := codec.HashJSON(record)
+		if err != nil {
+			return IngestBatchRecord{}, "", err
+		}
+		return record, hash, nil
+	}
 	payload, err := ingestRecordPayloadJSON(record)
 	if err != nil {
 		return IngestBatchRecord{}, "", err

@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 )
 
 type localViewGate struct {
@@ -21,39 +22,15 @@ type localViewGate struct {
 // PinReadView protects even files that a read has not opened yet. GC defers
 // reclamation until older views finish; purge and restore still wait exclusively.
 func (s *TenantStore) PinReadView(ctx context.Context, tenantID string) (func(), error) {
-	release, err := s.lockReadViews(ctx, tenantID, false)
-	files := s.localFileStore()
-	if err != nil || files == nil {
-		return release, err
-	}
-	r := files.runtime
-	r.mu.Lock()
-	g := r.views[s.tenantObjectPrefix(tenantID)]
-	if g == nil {
-		r.mu.Unlock()
-		return release, nil
-	}
-	g.clock++
-	epoch := g.clock
-	if g.active == nil {
-		g.active = make(map[uint64]struct{})
-	}
-	g.active[epoch] = struct{}{}
-	r.mu.Unlock()
-	return sync.OnceFunc(func() {
-		r.mu.Lock()
-		delete(g.active, epoch)
-		r.mu.Unlock()
-		release()
-	}), nil
+	return s.lockLocalGateWithEpoch(ctx, tenantID, false, false, true)
 }
 
 func (s *TenantStore) lockReadViews(ctx context.Context, tenantID string, write bool) (func(), error) {
-	return s.lockLocalGate(ctx, tenantID, write, false)
+	return s.lockLocalGateWithEpoch(ctx, tenantID, write, false, false)
 }
 
 func (s *TenantStore) beginIngestAcceptance(ctx context.Context, tenantID string) (func(), error) {
-	return s.lockLocalGate(ctx, tenantID, false, true)
+	return s.lockLocalGateWithEpoch(ctx, tenantID, false, true, false)
 }
 
 func (s *TenantStore) pauseLocalIngest(ctx context.Context, tenantID string) (release func(), err error) {
@@ -84,7 +61,11 @@ func (s *TenantStore) pauseLocalIngest(ctx context.Context, tenantID string) (re
 }
 
 func (s *TenantStore) lockLocalGate(ctx context.Context, tenantID string, write, admission bool) (func(), error) {
-	files := exclusiveFileStore(s.Objects)
+	return s.lockLocalGateWithEpoch(ctx, tenantID, write, admission, false)
+}
+
+func (s *TenantStore) lockLocalGateWithEpoch(ctx context.Context, tenantID string, write, admission, trackEpoch bool) (func(), error) {
+	files := s.localFileStore()
 	if files == nil || tenantID == "" {
 		return func() {}, nil
 	}
@@ -96,6 +77,7 @@ func (s *TenantStore) lockLocalGate(ctx context.Context, tenantID string, write,
 		return nil, err
 	}
 	r := files.runtime
+	key := s.tenantObjectPrefix(tenantID)
 	r.mu.Lock()
 	gates := r.views
 	if admission {
@@ -104,13 +86,46 @@ func (s *TenantStore) lockLocalGate(ctx context.Context, tenantID string, write,
 		}
 		gates = r.ingestAdmissions
 	}
-	key := s.tenantObjectPrefix(tenantID)
 	g := gates[key]
 	if g == nil {
 		g = &localViewGate{changed: make(chan struct{})}
 		gates[key] = g
 	}
 	g.refs++
+	// Fast path: uncontended reader when no exclusive writer is active or waiting.
+	if !write && !g.writer && g.waiting == 0 && ctx.Err() == nil {
+		g.readers++
+		var epoch uint64
+		if trackEpoch {
+			g.clock++
+			epoch = g.clock
+			if g.active == nil {
+				g.active = make(map[uint64]struct{}, 16)
+			}
+			g.active[epoch] = struct{}{}
+		}
+		r.mu.Unlock()
+		var released atomic.Bool
+		return func() {
+			if !released.CompareAndSwap(false, true) {
+				return
+			}
+			r.mu.Lock()
+			if trackEpoch {
+				delete(g.active, epoch)
+			}
+			g.readers--
+			g.refs--
+			if g.waiting > 0 || g.waitingReaders > 0 {
+				close(g.changed)
+				g.changed = make(chan struct{})
+			} else if g.refs == 0 && len(g.retired) == 0 {
+				delete(gates, key)
+			}
+			r.mu.Unlock()
+			releaseOperation()
+		}, nil
+	}
 	var cancelStreams []context.CancelFunc
 	if write {
 		g.waiting++
@@ -143,11 +158,12 @@ func (s *TenantStore) lockLocalGate(ctx context.Context, tenantID string, write,
 	}
 	finishRef := func() {
 		g.refs--
-		if g.refs == 0 {
+		if g.waiting > 0 || g.waitingReaders > 0 {
+			close(g.changed)
+			g.changed = make(chan struct{})
+		} else if g.refs == 0 && len(g.retired) == 0 {
 			delete(gates, key)
 		}
-		close(g.changed)
-		g.changed = make(chan struct{})
 	}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -163,19 +179,35 @@ func (s *TenantStore) lockLocalGate(ctx context.Context, tenantID string, write,
 		}
 		if !g.writer && ((write && g.readers == 0 && !g.readerTurn) || (!write && (g.waiting == 0 || g.readerTurn))) {
 			leaveQueue()
+			var epoch uint64
 			if write {
 				g.writer = true
 			} else {
 				g.readers++
+				if trackEpoch {
+					g.clock++
+					epoch = g.clock
+					if g.active == nil {
+						g.active = make(map[uint64]struct{}, 16)
+					}
+					g.active[epoch] = struct{}{}
+				}
 			}
 			r.mu.Unlock()
+			var released atomic.Bool
 			return func() {
+				if !released.CompareAndSwap(false, true) {
+					return
+				}
 				r.mu.Lock()
 				if write {
 					g.writer = false
 					// Queued reads get a turn between exclusive operations.
 					g.readerTurn = !admission && g.waitingReaders > 0
 				} else {
+					if trackEpoch {
+						delete(g.active, epoch)
+					}
 					g.readers--
 				}
 				finishRef()

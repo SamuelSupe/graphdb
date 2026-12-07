@@ -110,7 +110,9 @@ type TenantStore struct {
 	localIndexMaintenance         map[string]int
 	localMaintenanceWait          map[string]*localMaintenanceCompletion
 	indexUnreservedTails          map[string]chan struct{}
+	indexDeferredTails            map[string]chan struct{}
 	pendingIngestIndexes          map[string]*commitIndexUpdate
+	lastBackgroundIndexAt         map[string]time.Time
 	maintenance                   *maintenanceResources
 	activeIngestIndexUpdates      int
 	reverseIndexCatalogCache      map[string]cachedReverseIndexCatalog
@@ -161,6 +163,11 @@ type TenantStore struct {
 	cacheObserver              ReaderCacheObserver
 
 	ingestBarrier func(context.Context, string) error
+
+	directIngestMu         sync.Mutex
+	directIngestGroups     map[string]*directIngestGroup
+	proactiveCompactMu     sync.Mutex
+	proactiveCompactActive map[string]bool
 }
 
 type loadedGraph struct {
@@ -200,6 +207,7 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		indexCatalogGeneration:        map[string]uint64{},
 		indexUpdateTails:              map[string]chan struct{}{},
 		indexUnreservedTails:          map[string]chan struct{}{},
+		indexDeferredTails:            map[string]chan struct{}{},
 		reverseIndexCatalogCache:      map[string]cachedReverseIndexCatalog{},
 		reverseIndexCatalogLoads:      map[string]*reverseIndexCatalogLoad{},
 		reverseIndexCatalogGeneration: map[string]uint64{},

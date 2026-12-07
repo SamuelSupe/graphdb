@@ -2,24 +2,50 @@ package storage
 
 import (
 	"context"
-	"errors"
 	"sort"
+	"sync"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
 
 type cachedEntityScanOrder struct {
-	done  chan struct{}
-	items []scanCandidate
-	err   error
+	mu     sync.RWMutex
+	shards [graph.EntityStorageShardCount][]string
+	ready  [graph.EntityStorageShardCount]bool
+}
+
+func (o *cachedEntityScanOrder) shardIDs(g *graph.Graph, shard int) []string {
+	o.mu.RLock()
+	if o.ready[shard] {
+		ids := o.shards[shard]
+		o.mu.RUnlock()
+		return ids
+	}
+	o.mu.RUnlock()
+
+	ids := g.AppendEntityStorageShardIDs(shard, nil)
+	sort.Strings(ids)
+
+	o.mu.Lock()
+	if !o.ready[shard] {
+		o.shards[shard] = ids
+		o.ready[shard] = true
+	} else {
+		ids = o.shards[shard]
+	}
+	o.mu.Unlock()
+	return ids
 }
 
 // ListEntitiesFromReadView accepts only a graph borrowed from this cache's
 // read-only callbacks. Ordering belongs to that graph instance, so replacement
 // at the same version (restore) cannot reuse an earlier ordering. Results are
-// owned copies, just like ListEntitiesFromGraph.
+// owned copies unless options.BorrowReadOnly is set.
 func (c *ReaderCache) ListEntitiesFromReadView(ctx context.Context, tenantID string, g *graph.Graph, manifest Manifest, options EntityScanOptions) (EntityScanResult, error) {
 	if err := validateGraphScanInput(tenantID, g, manifest, options.MinVersion); err != nil {
+		return EntityScanResult{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return EntityScanResult{}, err
 	}
 	options.normalize()
@@ -27,124 +53,124 @@ func (c *ReaderCache) ListEntitiesFromReadView(ctx context.Context, tenantID str
 	if err != nil {
 		return EntityScanResult{}, err
 	}
-	var order []scanCandidate
-	for {
-		order, err = c.readViewEntityScanOrder(ctx, tenantID, g)
-		if ctx.Err() != nil || (!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)) {
-			break
-		}
+	if g.Entities.Has("") {
+		return ListEntitiesFromGraph(ctx, tenantID, g, manifest, options)
 	}
-	if err != nil {
-		return EntityScanResult{}, err
-	}
+	order := c.readViewEntityScanOrder(tenantID, g)
 	if order == nil {
 		return ListEntitiesFromGraph(ctx, tenantID, g, manifest, options)
 	}
-	start := 0
-	if cursor.After != "" {
-		after, valid := parseScanPosition(cursor.After)
-		start = sort.Search(len(order), func(i int) bool {
-			if valid {
-				return order[i].position.compare(after) > 0
-			}
-			return scanKey(order[i].position.group, order[i].position.id) > cursor.After
-		})
+
+	startShard := 0
+	endShard := graph.EntityStorageShardCount
+	if options.Shard != "" {
+		idx, ok := graph.ParseEntityStorageShardIndex(options.Shard)
+		if !ok {
+			return ListEntitiesFromGraph(ctx, tenantID, g, manifest, options)
+		}
+		startShard = idx
+		endShard = idx + 1
 	}
-	limit := normalizedScanLimit(options.Limit)
-	items := make([]graph.Entity, 0, min(len(order)-start, limit+1))
-	for i := start; i < len(order); i++ {
-		if (i-start)&255 == 0 {
-			if err := ctx.Err(); err != nil {
-				return EntityScanResult{}, err
+
+	afterGroup := ""
+	afterID := ""
+	if cursor.After != "" {
+		afterPos, valid := parseScanPosition(cursor.After)
+		if !valid {
+			return ListEntitiesFromGraph(ctx, tenantID, g, manifest, options)
+		}
+		afterGroup = afterPos.group
+		afterID = afterPos.id
+		if afterIdx, ok := graph.ParseEntityStorageShardIndex(afterPos.group); ok {
+			if afterIdx > startShard {
+				startShard = afterIdx
+			}
+		} else {
+			for startShard < endShard && graph.EntityStorageShardName(startShard) < afterPos.group {
+				startShard++
 			}
 		}
-		entity := g.Entities.At(order[i].key)
-		if !entityMatchesScan(entity, options) {
+	}
+
+	limit := normalizedScanLimit(options.Limit)
+	items := make([]graph.Entity, 0, min(g.Entities.Len(), limit+1))
+	checked := 0
+	filterShard := options.Shard != ""
+	for shard := startShard; shard < endShard; shard++ {
+		if err := ctx.Err(); err != nil {
+			return EntityScanResult{}, err
+		}
+		ids := order.shardIDs(g, shard)
+		if len(ids) == 0 {
 			continue
 		}
-		items = append(items, entity)
-		if len(items) > limit {
-			break
+		startIdx := 0
+		if afterGroup != "" && graph.EntityStorageShardName(shard) == afterGroup {
+			startIdx = sort.SearchStrings(ids, afterID)
+			for startIdx < len(ids) && ids[startIdx] <= afterID {
+				startIdx++
+			}
+		}
+		for i := startIdx; i < len(ids); i++ {
+			checked++
+			if checked&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return EntityScanResult{}, err
+				}
+			}
+			entity := g.Entities.At(ids[i])
+			if options.Kind != "" && entity.Kind != options.Kind {
+				continue
+			}
+			if !filterShard && options.Shard != "" && !indexShardIDMatches(entity.ID, options.Shard) {
+				continue
+			}
+			if options.Source != "" && !entityMatchesSource(entity, options.Source) {
+				continue
+			}
+			items = append(items, entity)
+			if len(items) > limit {
+				goto done
+			}
 		}
 	}
+done:
 	page := entityScanPage("", manifest.Version, items, options, len(items) > limit, "")
 	return EntityScanResult{TenantID: tenantID, Version: manifest.Version, Entities: page.Entities, NextCursor: page.NextCursor}, ctx.Err()
 }
 
-func (c *ReaderCache) readViewEntityScanOrder(ctx context.Context, tenantID string, g *graph.Graph) ([]scanCandidate, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	c.mu.Lock()
+func (c *ReaderCache) readViewEntityScanOrder(tenantID string, g *graph.Graph) *cachedEntityScanOrder {
+	c.mu.RLock()
 	entry, ok := c.entries[tenantID]
 	if !ok || entry.graph != g {
-		c.mu.Unlock()
-		return nil, nil
+		c.mu.RUnlock()
+		return nil
 	}
 	if order := entry.entityScanOrder; order != nil {
-		c.mu.Unlock()
-		select {
-		case <-order.done:
-			return order.items, order.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+		c.mu.RUnlock()
+		return order
 	}
-	// Reserve before allocating; ID strings are borrowed from the immutable map.
-	// If the reader cache is full, the bounded heap remains the fallback.
-	bytes := int64(g.Entities.Len())*64 + 128
+	c.mu.RUnlock()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok = c.entries[tenantID]
+	if !ok || entry.graph != g {
+		return nil
+	}
+	if order := entry.entityScanOrder; order != nil {
+		return order
+	}
+	// Reserve for up to all 64 shard ID slices; ID strings are borrowed from the
+	// immutable graph. If the reader cache is full, the bounded heap fallback runs.
+	bytes := int64(g.Entities.Len())*16 + 2048
 	if bytes > c.MaxBytes-c.bytes {
-		c.mu.Unlock()
-		return nil, nil
+		return nil
 	}
-	order := &cachedEntityScanOrder{done: make(chan struct{})}
+	order := &cachedEntityScanOrder{}
 	entry.entityScanOrder = order
 	entry.bytes += bytes
 	c.bytes += bytes
 	c.entries[tenantID] = entry
-	c.mu.Unlock()
-
-	completed := false
-	defer func() {
-		if !completed {
-			order.err = errors.New("entity scan order build aborted")
-			c.mu.Lock()
-			if current, ok := c.entries[tenantID]; ok && current.entityScanOrder == order {
-				current.entityScanOrder = nil
-				current.bytes -= bytes
-				c.bytes -= bytes
-				c.entries[tenantID] = current
-			}
-			c.mu.Unlock()
-			close(order.done)
-		}
-	}()
-	items := make([]scanCandidate, 0, g.Entities.Len())
-	for key, entity := range g.Entities.All() {
-		if len(items)&255 == 0 {
-			if order.err = ctx.Err(); order.err != nil {
-				break
-			}
-		}
-		items = append(items, scanCandidate{key: key, position: scanPosition{group: entityShardID(entity.ID), id: entity.ID}})
-	}
-	if order.err == nil {
-		sort.Slice(items, func(i, j int) bool { return items[i].position.compare(items[j].position) < 0 })
-		order.err = ctx.Err()
-	}
-	if order.err == nil {
-		order.items = items
-	} else {
-		c.mu.Lock()
-		if current, ok := c.entries[tenantID]; ok && current.entityScanOrder == order {
-			current.entityScanOrder = nil
-			current.bytes -= bytes
-			c.bytes -= bytes
-			c.entries[tenantID] = current
-		}
-		c.mu.Unlock()
-	}
-	completed = true
-	close(order.done)
-	return order.items, order.err
+	return order
 }

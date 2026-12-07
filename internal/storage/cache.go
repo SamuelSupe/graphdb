@@ -24,6 +24,7 @@ type ReaderCache struct {
 	closed    bool
 	entries   map[string]cacheEntry
 	loading   map[string]*cacheLoad
+	warming   map[string]bool
 	loadSlots chan struct{}
 	bytes     int64
 }
@@ -198,6 +199,55 @@ func (c *ReaderCache) Load(ctx context.Context, tenantID string) (*graph.Graph, 
 
 func (c *ReaderCache) LoadAtLeast(ctx context.Context, tenantID string, minVersion int64) (*graph.Graph, Manifest, error) {
 	return c.load(ctx, tenantID, minVersion, false)
+}
+
+// WarmTenantAsync triggers a single background read-only cache warm for a
+// tenant that is not yet resident, without blocking the caller.
+func (c *ReaderCache) WarmTenantAsync(tenantID string) {
+	if c == nil || c.Store == nil || tenantID == "" {
+		return
+	}
+	c.mu.RLock()
+	if c.closed {
+		c.mu.RUnlock()
+		return
+	}
+	_, exists := c.entries[tenantID]
+	alreadyWarming := c.warming[tenantID]
+	c.mu.RUnlock()
+	if exists || alreadyWarming {
+		return
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	if _, exists := c.entries[tenantID]; exists || c.warming[tenantID] {
+		c.mu.Unlock()
+		return
+	}
+	if c.warming == nil {
+		c.warming = make(map[string]bool)
+	}
+	c.warming[tenantID] = true
+	c.mu.Unlock()
+
+	started := c.Store.StartBackground(c.Store.backgroundCtx, func(ctx context.Context) {
+		defer func() {
+			c.mu.Lock()
+			delete(c.warming, tenantID)
+			c.mu.Unlock()
+		}()
+		_ = c.WithReadOnlyGraphAtLeast(ctx, tenantID, 0, func(*graph.Graph, Manifest) error {
+			return nil
+		})
+	})
+	if !started {
+		c.mu.Lock()
+		delete(c.warming, tenantID)
+		c.mu.Unlock()
+	}
 }
 
 // WithReadOnlyGraphAtLeast lends the immutable cache snapshot to fn without

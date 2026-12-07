@@ -37,6 +37,17 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 	if err := cfg.ValidateCoordination(); err != nil {
 		return nil, err
 	}
+	syncMode := cfg.DiskSyncMode
+	if syncMode == "" {
+		if cfg.Raft.Enabled {
+			syncMode = storage.DiskSyncFull.String()
+		} else {
+			syncMode = storage.DiskSyncBarrier.String()
+		}
+	}
+	if err := storage.SetDiskSyncMode(syncMode); err != nil {
+		return nil, err
+	}
 	files, err := storage.OpenFileStore(cfg.DataDir)
 	var objects storage.ObjectStore = files
 	if err != nil {

@@ -290,11 +290,52 @@ func executeBoundedMatchPageByFieldIndex(g *graph.Graph, request Request, plan P
 	} else {
 		matched = make([]graph.Entity, 0, boundedInitialCap(keep))
 	}
+	skipEntityMatch := fieldIndexFullySatisfiesRequest(request, plan)
+	if skipEntityMatch && len(request.Sort) == 1 && !request.Sort[0].Desc &&
+		len(request.Aggregate) == 0 && len(request.GroupBy) == 0 && len(plan.IndexValues) == 1 {
+		if sfKind, sfName := classifySortField(request.Sort[0].Field); sfKind == sortFieldPlain {
+			if sortedIDs, ok := g.SortedFieldIndexIDsByStringField(request.Kind, plan.IndexField, plan.IndexValues[0], sfName); ok {
+				matched = make([]graph.Entity, 0, boundedInitialCap(keep))
+				if err := budget.measure(matchOperatorName(plan), plan.Index, plan.EstimatedCost, func() (int, error) {
+					candidateCount := 0
+					err := budget.measure("filter-project", "", min(len(sortedIDs), keep), func() (int, error) {
+						for _, id := range sortedIDs {
+							candidateCount++
+							entity, exists := g.Entities.Get(id)
+							if !exists {
+								continue
+							}
+							if err := budget.add(1); err != nil {
+								return len(matched), err
+							}
+							budget.scanned++
+							if !budget.allowsEntity(entity) {
+								continue
+							}
+							matched = append(matched, entity)
+							if len(matched) >= keep {
+								break
+							}
+						}
+						return len(matched), nil
+					})
+					return candidateCount, err
+				}); err != nil {
+					return Response{}, err
+				}
+				if err := budget.check(); err != nil {
+					return Response{}, err
+				}
+				return buildBorrowedEntityResponse(g.Version, matched, request, cursor, budget, nil, nil)
+			}
+		}
+	}
+	useUnordered := (len(request.Sort) > 0 || shardOrder) &&
+		len(request.Aggregate) == 0 && len(request.GroupBy) == 0 && len(plan.IndexValues) == 1
 	if err := budget.measure(matchOperatorName(plan), plan.Index, plan.EstimatedCost, func() (int, error) {
 		candidateCount := 0
 		err := budget.measure("filter-project", "", plan.EstimatedRows, func() (int, error) {
-			var err error
-			candidateCount, err = g.VisitFieldIndexIDs(request.Kind, plan.IndexField, plan.IndexValues, func(id string) error {
+			visitID := func(id string) error {
 				entity, ok := g.Entities.Get(id)
 				if !ok {
 					return nil
@@ -303,7 +344,7 @@ func executeBoundedMatchPageByFieldIndex(g *graph.Graph, request Request, plan P
 					return err
 				}
 				budget.scanned++
-				if !requestEntityMatches(&request, &entity) || !budget.allowsEntity(entity) {
+				if (!skipEntityMatch && !requestEntityMatches(&request, &entity)) || !budget.allowsEntity(entity) {
 					return nil
 				}
 				if err := acc.addEntity(&entity); err != nil {
@@ -324,7 +365,13 @@ func executeBoundedMatchPageByFieldIndex(g *graph.Graph, request Request, plan P
 					matched = append(matched, entity)
 				}
 				return nil
-			})
+			}
+			var err error
+			if useUnordered {
+				candidateCount, err = g.VisitFieldIndexIDsUnordered(request.Kind, plan.IndexField, plan.IndexValues, visitID)
+			} else {
+				candidateCount, err = g.VisitFieldIndexIDs(request.Kind, plan.IndexField, plan.IndexValues, visitID)
+			}
 			count := len(matched) + sorted.Len() + shardIDs.Len()
 			return count, err
 		})
@@ -349,6 +396,45 @@ func executeBoundedMatchPageByFieldIndex(g *graph.Graph, request Request, plan P
 	return buildBorrowedEntityResponse(g.Version, matched, request, cursor, budget, acc.results(), groupAcc.results(request.Having, request.HavingExpr))
 }
 
+func fieldIndexFullySatisfiesRequest(request Request, plan Plan) bool {
+	if plan.Strategy != "field-index" || request.Kind == "" || plan.IndexField == "" ||
+		plan.IndexField == graph.ReservedLabelsField || request.WhereExpr != nil || len(plan.IndexValues) != 1 {
+		return false
+	}
+	if len(request.Where) == 0 && len(request.Filters) == 1 {
+		for field, expected := range request.Filters {
+			idxField, ok := indexedField(field)
+			if !ok || idxField != plan.IndexField || expected == nil {
+				return false
+			}
+			if _, scalarOK := graph.ScalarIndexKey(expected); !scalarOK {
+				return false
+			}
+			return valuesEqual(plan.IndexValues[0], expected)
+		}
+		return false
+	}
+	if len(request.Filters) == 0 && len(request.Where) == 1 {
+		f := request.Where[0]
+		op := f.Op
+		if op == "" {
+			op = "eq"
+		}
+		if op != "eq" || f.Value == nil {
+			return false
+		}
+		idxField, ok := indexedField(f.Field)
+		if !ok || idxField != plan.IndexField {
+			return false
+		}
+		if _, scalarOK := graph.ScalarIndexKey(f.Value); !scalarOK {
+			return false
+		}
+		return valuesEqual(plan.IndexValues[0], f.Value)
+	}
+	return false
+}
+
 func buildBorrowedEntityResponse(version int64, entities []graph.Entity, request Request, cursor cursorState, budget *budget, aggregates map[string]any, groups []AggregateGroup) (Response, error) {
 	results := make([]Result, len(entities))
 	for i := range entities {
@@ -358,12 +444,18 @@ func buildBorrowedEntityResponse(version int64, entities []graph.Entity, request
 	if err != nil {
 		return Response{}, err
 	}
+	if budget != nil && budget.borrowReadOnlyResults && len(request.Project) == 0 {
+		return responseFromPage(version, page, next, budget, aggregates, groups), nil
+	}
 	for i := range page {
 		// Selection is complete, so only the returned page and fields need owned
 		// copies. Projection must replace maps without changing the borrowed graph.
 		entity := *page[i].Entity
 		page[i].Entity = &entity
 		applyProjection(&page[i], request.Project)
+		if budget != nil && budget.borrowReadOnlyResults {
+			continue
+		}
 		entity = graph.CopyEntity(entity)
 		// Scalars are immutable. Rebind containers to avoid exposing borrowed maps
 		// and slices through the projected values.

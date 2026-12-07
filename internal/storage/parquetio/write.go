@@ -14,6 +14,18 @@ import (
 var (
 	defaultMetadataWriterProps = parquet.NewWriterProperties(
 		parquet.WithCompression(compress.Codecs.Snappy),
+		parquet.WithDictionaryDefault(false),
+		parquet.WithAllocator(PooledAllocator()),
+	)
+	defaultDataWriterProps = parquet.NewWriterProperties(
+		parquet.WithCompression(compress.Codecs.Snappy),
+		parquet.WithDictionaryDefault(false),
+		parquet.WithAllocator(PooledAllocator()),
+	)
+	defaultNoStatsDataWriterProps = parquet.NewWriterProperties(
+		parquet.WithCompression(compress.Codecs.Snappy),
+		parquet.WithDictionaryDefault(false),
+		parquet.WithStats(false),
 		parquet.WithAllocator(PooledAllocator()),
 	)
 	defaultArrowWriterProps = pqarrow.NewArrowWriterProperties(
@@ -28,6 +40,12 @@ func DefaultMetadataWriterProperties() *parquet.WriterProperties {
 	return defaultMetadataWriterProps
 }
 
+// NoStatsDataWriterProperties returns cached Snappy writer properties with
+// column statistics and dictionaries disabled.
+func NoStatsDataWriterProperties() *parquet.WriterProperties {
+	return defaultNoStatsDataWriterProps
+}
+
 // DefaultArrowWriterProperties returns cached Arrow writer properties with
 // schema metadata enabled.
 func DefaultArrowWriterProperties() pqarrow.ArrowWriterProperties {
@@ -35,22 +53,15 @@ func DefaultArrowWriterProperties() pqarrow.ArrowWriterProperties {
 }
 
 func DataWriterProperties(schema *arrow.Schema, extra ...parquet.WriterProperty) *parquet.WriterProperties {
-	options := make([]parquet.WriterProperty, 0, 3+schema.NumFields()+len(extra))
+	if len(extra) == 0 {
+		return defaultDataWriterProps
+	}
+	options := make([]parquet.WriterProperty, 0, 3+len(extra))
 	options = append(options,
 		parquet.WithCompression(compress.Codecs.Snappy),
 		parquet.WithDictionaryDefault(false),
 		parquet.WithAllocator(PooledAllocator()),
 	)
-	// Prefix encoding avoids per-row string dictionary allocations in the wide
-	// data schemas. Numeric dictionaries retain compact repeated metadata.
-	for _, field := range schema.Fields() {
-		switch field.Type.ID() {
-		case arrow.STRING:
-			options = append(options, parquet.WithEncodingFor(field.Name, parquet.Encodings.DeltaByteArray))
-		case arrow.INT64, arrow.FLOAT64:
-			options = append(options, parquet.WithDictionaryFor(field.Name, true))
-		}
-	}
 	return parquet.NewWriterProperties(append(options, extra...)...)
 }
 
@@ -95,6 +106,7 @@ func WriteRecordTable(
 		writerProps = defaultMetadataWriterProps
 	}
 	var buf bytes.Buffer
+	buf.Grow(4096)
 	if err := pqarrow.WriteTable(table, &buf, rowGroupSize, writerProps, defaultArrowWriterProps); err != nil {
 		return nil, err
 	}

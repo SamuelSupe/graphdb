@@ -55,7 +55,7 @@ func (s *TenantStore) runFileWriteJobs(ctx context.Context, count int, fn func(c
 			}
 		})
 		syncStarted := time.Now()
-		err = errors.Join(err, files.syncPendingDirectories())
+		err = errors.Join(err, files.syncPendingDirectories(), files.syncPendingIndexDirectories())
 		s.recordMaintenance("file_batch_sync", syncStarted)
 		if err != nil {
 			return err
@@ -70,6 +70,13 @@ func (s *FileStore) syncPendingDirectories() error {
 		return nil
 	}
 	return s.runtime.pendingDirectories.drain(&s.runtime.publicationMu, false)
+}
+
+func (s *FileStore) syncPendingIndexDirectories() error {
+	if s.runtime == nil {
+		return nil
+	}
+	return s.runtime.pendingIndexDirectories.drain(&s.runtime.publicationMu, false)
 }
 
 func (s *FileStore) syncPendingDeleteDirectories() error {

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,7 +23,7 @@ type FileStore struct {
 	receiptDBs             map[string]*receiptDBHandle
 	receiptWork            map[string]uint64
 	receiptRevision        uint64
-	caseMu                 sync.Mutex
+	caseMu                 sync.RWMutex
 	caseMode               atomic.Int32
 	directorySpellings     map[string]directorySpellings
 	directorySpellingBytes int
@@ -371,11 +372,17 @@ func (s *FileStore) putConditional(ctx context.Context, key string, data []byte,
 		return ObjectMeta{Key: key, ETag: currentETag, Exists: exists}, err
 	}
 	if files, batched := ctx.Value(fileBatchKey{}).(*FileStore); journal == nil && (!batched || files != s) {
-		// A reused immutable file may belong to another in-flight batch. Every
-		// standalone publication drains pending renames. Replicated writes
-		// drain them once at the journal's publication barrier.
-		if err := s.syncPendingDirectories(); err != nil {
-			return ObjectMeta{}, err
+		// A reused immutable file may belong to another in-flight batch.
+		// Index/reverse-index catalogs drain index directories; foreground
+		// commits, manifests and receipts only drain non-index directories.
+		if isIndexObjectKey(key) {
+			if err := s.syncPendingIndexDirectories(); err != nil {
+				return ObjectMeta{}, err
+			}
+		} else {
+			if err := s.syncPendingDirectories(); err != nil {
+				return ObjectMeta{}, err
+			}
 		}
 	}
 	etag := ""
@@ -637,17 +644,102 @@ func writeFileAtomic(path string, data []byte) error {
 	return writeFileAtomicContext(context.Background(), nil, path, data, nil, false)
 }
 
+var atomicTempSeq atomic.Uint64
+
+func createAtomicTempFile(dir string) (*os.File, error) {
+	pid := os.Getpid()
+	for attempt := 0; attempt < 32; attempt++ {
+		seq := atomicTempSeq.Add(1)
+		name := filepath.Join(dir, ".tmp-"+strconv.Itoa(pid)+"-"+strconv.FormatUint(seq, 36))
+		file, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
+		if err == nil {
+			return file, nil
+		}
+		if !os.IsExist(err) {
+			return nil, err
+		}
+	}
+	file, err := os.CreateTemp(dir, ".tmp-")
+	if err != nil {
+		return nil, err
+	}
+	if err := file.Chmod(0o644); err != nil {
+		name := file.Name()
+		_ = file.Close()
+		_ = os.Remove(name)
+		return nil, err
+	}
+	return file, nil
+}
+
+func writeAllBytes(file *os.File, data []byte) error {
+	for len(data) > 0 {
+		n, err := file.Write(data)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		data = data[n:]
+	}
+	return nil
+}
+
+func isIndexObjectKey(key string) bool {
+	return strings.Contains(key, "/indexes/") || strings.Contains(key, "/extensions/")
+}
+
+func isIndexDirectoryPath(dir string) bool {
+	slash := filepath.ToSlash(dir)
+	return strings.Contains(slash, "/indexes/") || strings.HasSuffix(slash, "/indexes") ||
+		strings.Contains(slash, "/extensions/") || strings.HasSuffix(slash, "/extensions")
+}
+
 func writeFileAtomicContext(ctx context.Context, store *FileStore, path string, data []byte, journal *replicationJournal, syncOnWrite bool) error {
 	if bytes, ok := ctx.Value(fileBatchBytesKey{}).(*atomic.Int64); ok {
 		bytes.Add(int64(len(data)))
 	}
-	return writeReaderAtomicContext(ctx, store, path, bytes.NewReader(data), journal, syncOnWrite)
+	dir := filepath.Dir(path)
+	file, err := createAtomicTempFile(dir)
+	if err != nil {
+		return err
+	}
+	temp := file.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(temp)
+		}
+	}()
+	if err := writeAllBytes(file, data); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if journal == nil || syncOnWrite {
+		files, batched := ctx.Value(fileBatchKey{}).(*FileStore)
+		isBatched := batched && store != nil && files == store && files.runtime != nil && journal == nil
+		var syncErr error
+		if isBatched {
+			syncErr = syncStorageFileData(file)
+		} else {
+			syncErr = syncStorageFile(file)
+		}
+		if syncErr != nil {
+			_ = file.Close()
+			return syncErr
+		}
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return publishAtomicTempFile(ctx, store, dir, temp, path, journal, syncOnWrite, &cleanup)
 }
 
 func writeReaderAtomicContext(ctx context.Context, store *FileStore, path string, reader io.Reader, journal *replicationJournal, syncOnWrite bool) error {
 	dir := filepath.Dir(path)
 	// The destination may already use the filesystem's full component limit.
-	file, err := os.CreateTemp(dir, ".tmp-")
+	file, err := createAtomicTempFile(dir)
 	if err != nil {
 		return err
 	}
@@ -662,19 +754,27 @@ func writeReaderAtomicContext(ctx context.Context, store *FileStore, path string
 		_ = file.Close()
 		return err
 	}
-	if err := file.Chmod(0o644); err != nil {
-		_ = file.Close()
-		return err
-	}
 	if journal == nil || syncOnWrite {
-		if err := syncStorageFile(file); err != nil {
+		files, batched := ctx.Value(fileBatchKey{}).(*FileStore)
+		isBatched := batched && store != nil && files == store && files.runtime != nil && journal == nil
+		var syncErr error
+		if isBatched {
+			syncErr = syncStorageFileData(file)
+		} else {
+			syncErr = syncStorageFile(file)
+		}
+		if syncErr != nil {
 			_ = file.Close()
-			return err
+			return syncErr
 		}
 	}
 	if err := file.Close(); err != nil {
 		return err
 	}
+	return publishAtomicTempFile(ctx, store, dir, temp, path, journal, syncOnWrite, &cleanup)
+}
+
+func publishAtomicTempFile(ctx context.Context, store *FileStore, dir, temp, path string, journal *replicationJournal, syncOnWrite bool, cleanup *bool) error {
 	files, batched := ctx.Value(fileBatchKey{}).(*FileStore)
 	batched = batched && store != nil && files == store && files.runtime != nil && journal == nil
 	if batched {
@@ -684,7 +784,7 @@ func writeReaderAtomicContext(ctx context.Context, store *FileStore, path string
 	if err := os.Rename(temp, path); err != nil {
 		return err
 	}
-	cleanup = false
+	*cleanup = false
 	if journal != nil {
 		if syncOnWrite {
 			journal.forgetFileSync(path)
@@ -695,19 +795,26 @@ func writeReaderAtomicContext(ctx context.Context, store *FileStore, path string
 		return nil
 	}
 	if batched {
-		files.runtime.pendingDirectories.mark(dir)
+		if isIndexDirectoryPath(dir) {
+			files.runtime.pendingIndexDirectories.mark(dir)
+		} else {
+			files.runtime.pendingDirectories.mark(dir)
+		}
 		return nil
 	}
 	return syncDir(dir)
 }
 
 func syncDir(dir string) error {
+	if GetDiskSyncMode() == DiskSyncAsync {
+		return nil
+	}
 	file, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
-	return syncStorageFile(file)
+	return syncStorageDir(file)
 }
 
 // Dot-prefixed business names are valid. Only runtime-owned root paths and

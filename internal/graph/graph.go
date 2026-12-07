@@ -40,6 +40,9 @@ type Graph struct {
 	fieldValueOrder       map[fieldValueOrderKey]fieldValueOrder
 	fieldValueOrderBytes  int64
 	fieldValueOrderShared bool
+	fieldSortOrder        map[fieldSortOrderKey][]string
+	fieldSortOrderBytes   int64
+	fieldSortOrderShared  bool
 	fieldIndexOrderMu     sync.Mutex
 	neighborOrder         map[string][]neighborRef
 	neighborOrderMu       sync.Mutex

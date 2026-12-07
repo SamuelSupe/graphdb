@@ -81,6 +81,38 @@ func (s *TenantStore) buildIncrementalEdgeShardsFor(ctx context.Context, tenantI
 			}
 			byRange[n] = append(byRange[n], id)
 		}
+		if !ranged && !s.WriteIndexRangePages && len(shardID) == 2 {
+			shard := EdgeShardData{
+				LayoutVersion: CurrentObjectLayoutVersion,
+				TenantID:      tenantID,
+				RelationType:  relationType,
+				Shard:         shardID,
+				Version:       version,
+				UpdatedAt:     now,
+				hashCanonical: true,
+				reverse:       reverse,
+			}
+			if err := after.VisitEdgeStorageShard(ctx, relationType, shardID, reverse, func(edge graph.Edge) error {
+				shard.Edges = append(shard.Edges, edge)
+				shard.hashCanonical = shard.hashCanonical && graphEdgeHashCanonical(edge)
+				return nil
+			}); err != nil {
+				return nil, nil, err
+			}
+			if len(shard.Edges) == 0 {
+				removed[key] = true
+				continue
+			}
+			sort.Slice(shard.Edges, func(i, j int) bool { return shard.Edges[i].ID < shard.Edges[j].ID })
+			shard.logicalContentHash = edgeShardContentHash(shard)
+			nextSpec := edgePageSpecs([]EdgeShardData{shard}, after)[0]
+			if old.ContentHash == nextSpec.ContentHash {
+				nextSpec.Objects = append([]IndexObject(nil), old.Objects...)
+			}
+			shards = append(shards, shard)
+			replacements[key] = nextSpec
+			continue
+		}
 		var nextObjects []IndexObject
 		shrank := map[string]bool{}
 		var nextLegacy EdgeShard

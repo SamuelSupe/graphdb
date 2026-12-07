@@ -60,6 +60,94 @@ func (s *FileStore) packedReceipt(ctx context.Context, key string) ([]byte, erro
 	return data, err
 }
 
+// existsLocalIngestReceiptKeys checks multiple candidate ingest receipt keys
+// against loose files and the tenant's packed receipt DB in a single bbolt
+// read transaction without spawning goroutines.
+func (s *FileStore) existsLocalIngestReceiptKeys(ctx context.Context, keys []string) ([]bool, error) {
+	found := make([]bool, len(keys))
+	if len(keys) == 0 {
+		return found, nil
+	}
+	type packedProbe struct {
+		index int
+		key   string
+	}
+	var database string
+	var packed []packedProbe
+	checkedParents := make(map[string]error, 4)
+	for i, key := range keys {
+		if err := objectContextErr(ctx); err != nil {
+			return nil, err
+		}
+		if err := validateObjectKey(key); err != nil {
+			return nil, err
+		}
+		filename, err := s.path(key)
+		if err != nil {
+			return nil, err
+		}
+		parent := path.Dir(filename)
+		parentErr, seen := checkedParents[parent]
+		if !seen {
+			parentErr = s.verifySafeMutationParent(ctx, filename)
+			checkedParents[parent] = parentErr
+		}
+		if parentErr == nil {
+			_, ok, statErr := readFileStoreObjectState(filename, false)
+			if statErr != nil {
+				return nil, statErr
+			}
+			if ok {
+				found[i] = true
+				continue
+			}
+		} else if !errors.Is(parentErr, ErrNotFound) {
+			return nil, parentErr
+		}
+		if loc, ok := s.receipt(key); ok {
+			if database == "" {
+				database = loc.database
+			}
+			if loc.database == database {
+				packed = append(packed, packedProbe{index: i, key: loc.key})
+			} else {
+				_, pErr := s.packedReceipt(ctx, key)
+				if pErr == nil {
+					found[i] = true
+				} else if !errors.Is(pErr, ErrNotFound) {
+					return nil, pErr
+				}
+			}
+		}
+	}
+	if len(packed) == 0 || database == "" {
+		return found, nil
+	}
+	release, err := s.beginOperation(ctx, database)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	err = s.withReceiptDB(ctx, database, false, func(db *bolt.DB) error {
+		return db.View(func(tx *bolt.Tx) error {
+			bucket := tx.Bucket(receiptBucket)
+			if bucket == nil {
+				return nil
+			}
+			for _, probe := range packed {
+				if bucket.Get([]byte(probe.key)) != nil {
+					found[probe.index] = true
+				}
+			}
+			return nil
+		})
+	})
+	if errors.Is(err, ErrNotFound) {
+		return found, nil
+	}
+	return found, err
+}
+
 // New ingest receipts go straight into the pack. Existing loose keys keep
 // their original CAS path until the maintenance copy is durable.
 func (s *FileStore) putReceiptIfPacked(ctx context.Context, key, filename string, data []byte, condition PutCondition) (ObjectMeta, bool, error) {
@@ -173,6 +261,152 @@ func (s *FileStore) putNewIngestReceiptPair(ctx context.Context, batchKey, alias
 	s.changed(batchKey, meta.ETag, false)
 	s.changed(aliasKey, meta.ETag, false)
 	return meta, true, nil
+}
+
+type packedIngestReceiptItem struct {
+	batchKey string
+	aliasKey string
+	data     []byte
+}
+
+// putNewIngestReceiptBatch commits multiple new ingest receipt pairs for the
+// same tenant in a single bbolt transaction and single durability barrier.
+func (s *FileStore) putNewIngestReceiptBatch(ctx context.Context, items []packedIngestReceiptItem) ([]ObjectMeta, bool, error) {
+	if len(items) == 0 {
+		return nil, true, nil
+	}
+	if len(items) == 1 && items[0].aliasKey != "" {
+		meta, ok, err := s.putNewIngestReceiptPair(ctx, items[0].batchKey, items[0].aliasKey, items[0].data)
+		if !ok || err != nil {
+			return nil, ok, err
+		}
+		return []ObjectMeta{meta}, true, nil
+	}
+	type resolved struct {
+		batchKey string
+		aliasKey string
+		batch    receiptLocation
+		alias    receiptLocation
+		hasAlias bool
+		data     []byte
+	}
+	resolvedItems := make([]resolved, len(items))
+	var database string
+	lockKeys := make([]string, 0, len(items)*2)
+	seenKeys := make(map[string]struct{}, len(items)*2)
+	for i, item := range items {
+		batch, batchOK := s.receipt(item.batchKey)
+		if !batchOK || !batch.ingest {
+			return nil, false, nil
+		}
+		if database == "" {
+			database = batch.database
+		} else if batch.database != database {
+			return nil, false, nil
+		}
+		res := resolved{batchKey: item.batchKey, aliasKey: item.aliasKey, batch: batch, data: item.data}
+		if _, dup := seenKeys[item.batchKey]; dup {
+			return nil, false, nil
+		}
+		seenKeys[item.batchKey] = struct{}{}
+		lockKeys = append(lockKeys, item.batchKey)
+		if item.aliasKey != "" && item.aliasKey != item.batchKey {
+			alias, aliasOK := s.receipt(item.aliasKey)
+			if !aliasOK || !alias.ingest || alias.database != database {
+				return nil, false, nil
+			}
+			if _, dup := seenKeys[item.aliasKey]; dup {
+				return nil, false, nil
+			}
+			seenKeys[item.aliasKey] = struct{}{}
+			res.alias = alias
+			res.hasAlias = true
+			lockKeys = append(lockKeys, item.aliasKey)
+		}
+		resolvedItems[i] = res
+	}
+	release, err := s.beginOperation(ctx, database)
+	if err != nil {
+		return nil, false, err
+	}
+	defer release()
+	sort.Strings(lockKeys)
+	unlocks := make([]func(), 0, len(lockKeys))
+	defer func() {
+		for i := len(unlocks) - 1; i >= 0; i-- {
+			unlocks[i]()
+		}
+	}()
+	checkedParents := make(map[string]struct{}, 4)
+	for _, key := range lockKeys {
+		unlock, err := s.lockObjectContext(ctx, key)
+		if err != nil {
+			return nil, false, err
+		}
+		unlocks = append(unlocks, unlock)
+		filename, err := s.path(key)
+		if err != nil {
+			return nil, false, err
+		}
+		parent := path.Dir(filename)
+		if _, ok := checkedParents[parent]; !ok {
+			if err := s.verifySafeParent(filename); err != nil && !errors.Is(err, ErrNotFound) {
+				return nil, false, err
+			}
+			checkedParents[parent] = struct{}{}
+		}
+		if _, err := os.Lstat(filename); !os.IsNotExist(err) {
+			return nil, false, nil
+		}
+	}
+	err = s.withReceiptDB(ctx, database, true, func(db *bolt.DB) error {
+		return db.Update(func(tx *bolt.Tx) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			bucket, err := tx.CreateBucketIfNotExists(receiptBucket)
+			if err != nil {
+				return err
+			}
+			for _, res := range resolvedItems {
+				batchName := []byte(res.batch.key)
+				if bucket.Get(batchName) != nil {
+					return ErrConflict
+				}
+				if res.hasAlias && bucket.Get([]byte(res.alias.key)) != nil {
+					return ErrConflict
+				}
+			}
+			for _, res := range resolvedItems {
+				if err := bucket.Put([]byte(res.batch.key), res.data); err != nil {
+					return err
+				}
+				if res.hasAlias {
+					if err := bucket.Put([]byte(res.alias.key), res.data); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		})
+	})
+	if errors.Is(err, ErrConflict) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	metas := make([]ObjectMeta, len(resolvedItems))
+	s.changed(database, "", false)
+	for i, res := range resolvedItems {
+		etag := sha256Hex(res.data)
+		metas[i] = ObjectMeta{Key: res.batchKey, ETag: etag, Exists: true}
+		s.changed(res.batchKey, etag, false)
+		if res.hasAlias {
+			s.changed(res.aliasKey, etag, false)
+		}
+	}
+	return metas, true, nil
 }
 
 func (s *FileStore) deletePackedReceipt(ctx context.Context, key string, condition PutCondition) error {

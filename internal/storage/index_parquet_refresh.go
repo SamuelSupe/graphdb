@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"golang.org/x/sync/errgroup"
 )
 
 func (s *TenantStore) refreshParquetIndexesAfterCommit(ctx context.Context, tenantID string, previous IndexCatalog, previousMeta ObjectMeta, before *graph.Graph, g *graph.Graph, report graph.ApplyReport, version int64) error {
@@ -36,17 +37,20 @@ func (s *TenantStore) refreshParquetIndexesAfterCommit(ctx context.Context, tena
 	}
 	catalog := artifacts.Catalog
 
-	if len(artifacts.IncrementalIndexWrites) > 0 {
-		if err := s.writeIncrementalSecondaryIndexObjects(ctx, tenantID, artifacts.IncrementalIndexWrites); err != nil {
-			return err
+	writeGroup, writeCtx := errgroup.WithContext(ctx)
+	writeGroup.Go(func() error {
+		if len(artifacts.IncrementalIndexWrites) > 0 {
+			return s.writeIncrementalSecondaryIndexObjects(writeCtx, tenantID, artifacts.IncrementalIndexWrites)
 		}
-	} else if err := s.writeChangedParquetSecondaryIndexesFast(ctx, tenantID, artifacts.Indexes, catalog, version); err != nil {
-		return err
-	}
-	if err := s.writeChangedParquetEdgeShardsFast(ctx, tenantID, artifacts.EdgeShards, catalog, version); err != nil {
-		return err
-	}
-	if err := s.writeChangedParquetEntityPagesFast(ctx, tenantID, artifacts.EntityPages, catalog, before, g, report.AffectedEntityIDs, version); err != nil {
+		return s.writeChangedParquetSecondaryIndexesFast(writeCtx, tenantID, artifacts.Indexes, catalog, version)
+	})
+	writeGroup.Go(func() error {
+		return s.writeChangedParquetEdgeShardsFast(writeCtx, tenantID, artifacts.EdgeShards, catalog, version)
+	})
+	writeGroup.Go(func() error {
+		return s.writeChangedParquetEntityPagesFast(writeCtx, tenantID, artifacts.EntityPages, catalog, before, g, report.AffectedEntityIDs, version)
+	})
+	if err := writeGroup.Wait(); err != nil {
 		return err
 	}
 	if err := s.ensureIncrementalIndexCurrent(ctx, tenantID, version); err != nil {

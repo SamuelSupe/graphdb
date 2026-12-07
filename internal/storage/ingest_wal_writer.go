@@ -96,6 +96,7 @@ type ingestWALWriterState struct {
 	writtenLSN         uint64
 	durableLSN         uint64
 	acceptedSequence   uint64
+	lastGroupSize      int
 }
 
 func (s *ingestWALWriterState) openCurrent() error {
@@ -140,25 +141,42 @@ func (s *ingestWALWriterState) createSegment(startLSN uint64) error {
 func (s *ingestWALWriterState) writeGroup(first ingestWALAppendRequest) error {
 	requests := []ingestWALAppendRequest{first}
 	payloadBytes := len(first.payload)
-	timer := time.NewTimer(s.wal.config.FsyncInterval)
-collect:
+	// Drain any requests already queued in appendCh immediately without waiting.
+drainReady:
 	for payloadBytes < s.wal.config.BufferBytes {
 		select {
 		case request := <-s.wal.appendCh:
 			requests = append(requests, request)
 			payloadBytes += len(request.payload)
-		case <-timer.C:
-			break collect
-		case <-s.wal.closeCh:
-			break collect
-		}
-	}
-	if !timer.Stop() {
-		select {
-		case <-timer.C:
 		default:
+			break drainReady
 		}
 	}
+	// Only wait a tiny adaptive coalesce window when concurrent appends were
+	// observed in the previous group and only 1 request has arrived so far.
+	if len(requests) == 1 && s.lastGroupSize >= 2 && s.wal.config.FsyncInterval > 0 {
+		waitWindow := min(s.wal.config.FsyncInterval, 200*time.Microsecond)
+		timer := time.NewTimer(waitWindow)
+	collect:
+		for payloadBytes < s.wal.config.BufferBytes {
+			select {
+			case request := <-s.wal.appendCh:
+				requests = append(requests, request)
+				payloadBytes += len(request.payload)
+			case <-timer.C:
+				break collect
+			case <-s.wal.closeCh:
+				break collect
+			}
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}
+	s.lastGroupSize = len(requests)
 	return s.writeRequests(requests)
 }
 

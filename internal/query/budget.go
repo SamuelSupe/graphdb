@@ -30,6 +30,7 @@ type budget struct {
 	entities              EntityLookup
 	planner               PlannerStats
 	authoritativeEntities bool
+	borrowReadOnlyResults bool
 	entityPredicate       func(graph.Entity) bool
 	materializeReady      bool
 	materializeFields     []string
@@ -92,12 +93,17 @@ func normalizedCostLimit(limit int) int {
 }
 
 func (b *budget) add(cost int) error {
-	if err := b.check(); err != nil {
-		return err
-	}
 	b.cost += cost
 	if b.cost > b.limit {
 		return fmt.Errorf("%w: cost %d exceeds limit %d", ErrLimitExceeded, b.cost, b.limit)
+	}
+	if b.done != nil && (b.cost == cost || (b.cost&63) == 0 || cost > 1) {
+		select {
+		case <-b.done:
+			b.timedOut = true
+			return b.ctx.Err()
+		default:
+		}
 	}
 	return nil
 }

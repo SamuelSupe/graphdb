@@ -156,17 +156,18 @@ func deadLetterRows(letter DeadLetter) ([]parquetCommitRow, error) {
 		UpdatedAtValue: letter.UpdatedAt,
 		FieldSource:    graph.FieldSource{UpdatedAt: letter.ReplayedAt},
 	}}
-	ingestRows, err := ingestRecordRows(IngestBatchRecord{
+	if err := visitIngestRecordRows(IngestBatchRecord{
 		TenantID:   letter.TenantID,
 		Request:    letter.Request,
 		Result:     letter.LastResult,
 		StartedAt:  letter.CreatedAt,
 		FinishedAt: letter.UpdatedAt,
-	})
-	if err != nil {
+	}, func(row parquetCommitRow) error {
+		rows = append(rows, row)
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	rows = append(rows, ingestRows...)
 	return rows, nil
 }
 

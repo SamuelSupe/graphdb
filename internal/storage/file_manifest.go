@@ -28,6 +28,29 @@ func (s *FileStore) cachedManifest(ctx context.Context, key string) (Manifest, O
 	return cloneManifest(entry.manifest), entry.meta, r.generation, ok, nil
 }
 
+// cachedManifestVersion returns the cached head version without cloning
+// CommitKeys or CommitSegments, avoiding per-read slice allocations.
+func (s *FileStore) cachedManifestVersion(ctx context.Context, key string) (int64, bool, error) {
+	if err := objectContextErr(ctx); err != nil {
+		return 0, false, err
+	}
+	r := s.runtime
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return 0, false, ErrFileStoreClosed
+	}
+	if r.restoreErr != nil {
+		err := r.restoreErr
+		r.mu.Unlock()
+		return 0, false, err
+	}
+	entry, ok := r.manifests[key]
+	version := entry.manifest.Version
+	r.mu.Unlock()
+	return version, ok, nil
+}
+
 func (s *FileStore) cacheManifest(key string, manifest Manifest, meta ObjectMeta, generation uint64, published bool) {
 	r := s.runtime
 	r.mu.Lock()

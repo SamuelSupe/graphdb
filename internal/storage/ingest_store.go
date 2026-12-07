@@ -233,6 +233,27 @@ func (s *TenantStore) loadIngestRecord(ctx context.Context, tenantID string, req
 		return IngestBatchRecord{}, false, nil
 	}
 
+	if files := s.localFileStore(); files != nil && s.LocalReceiptPackingEnabled() && s.hasStandardLocalObjectChain() {
+		keys := make([]string, len(candidates))
+		for i, c := range candidates {
+			keys[i] = c.key
+		}
+		exists, err := files.existsLocalIngestReceiptKeys(ctx, keys)
+		if err != nil {
+			return IngestBatchRecord{}, false, err
+		}
+		for i, candidate := range candidates {
+			if !exists[i] {
+				continue
+			}
+			record, ok, err := s.loadIngestRecordCandidate(ctx, tenantID, candidate, request, true)
+			if err != nil || ok {
+				return record, ok, err
+			}
+		}
+		return IngestBatchRecord{}, false, nil
+	}
+
 	record, ok, err := s.loadIngestRecordCandidate(
 		ctx, tenantID, candidates[0], request, false,
 	)

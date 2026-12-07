@@ -6,6 +6,9 @@ func (g *Graph) ScalarIndexCoversField(kind, field string) bool {
 	return g.Entities.Len() > 0 && g.nonScalarFields != nil && g.nonScalarFields.At(kind+"\x00"+field) == 0
 }
 func (g *Graph) adjustNonScalarField(kind, field string, delta int) {
+	if kind != "" {
+		g.invalidateFieldSortByField(kind, field)
+	}
 	for _, scope := range []string{kind, ""} {
 		key := scope + "\x00" + field
 		n := g.nonScalarFields.At(key) + delta

@@ -40,6 +40,7 @@ func ExecuteContextWithOptions(ctx context.Context, g *graph.Graph, request Requ
 		options.PlannerStats,
 	)
 	budget.authoritativeEntities = options.AuthoritativeEntityLookup
+	budget.borrowReadOnlyResults = options.BorrowReadOnlyResults
 	budget.entityPredicate = options.EntityPredicate
 	defer cancel()
 	if err := budget.measure("admission", "", plan.EstimatedCost, func() (int, error) {

@@ -24,6 +24,9 @@ func (s *TenantStore) IngestDurable(ctx context.Context, tenantID string, reques
 }
 
 func (s *TenantStore) ingest(ctx context.Context, tenantID string, request IngestRequest, saveFailures bool, durableCommit bool) (IngestResult, error) {
+	if s.canUseDirectIngestGroupCommit(ctx, saveFailures, durableCommit) {
+		return s.ingestDirectGroupCommit(ctx, tenantID, request)
+	}
 	request, err := ingest.PrepareRequestWithPathValidation(tenantID, request, commitIdentityEncoding(ctx) != 0)
 	if err != nil {
 		return IngestResult{}, err

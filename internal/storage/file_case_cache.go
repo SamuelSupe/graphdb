@@ -64,9 +64,9 @@ func (s *FileStore) checkDirectorySpelling(parent, part string) error {
 }
 
 func (s *FileStore) checkDirectorySpellingWithInfo(parent string, info os.FileInfo, part string) error {
-	s.caseMu.Lock()
+	s.caseMu.RLock()
 	cached, ok := s.directorySpellings[parent]
-	s.caseMu.Unlock()
+	s.caseMu.RUnlock()
 	fold := directoryFold(part)
 	_, cachedSpelling := cached.names[fold]
 	// A creation can share the directory timestamp on coarse filesystems.

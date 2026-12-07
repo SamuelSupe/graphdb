@@ -1,11 +1,13 @@
 package httpapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -15,7 +17,14 @@ const (
 	maxWriteRequestBytes  = MaxWriteRequestBytes
 	maxQueryRequestBytes  = 4 << 20
 	maxConfigRequestBytes = 1 << 20
+	fastDecodeMaxBytes    = 64 << 10
 )
+
+var decodeBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 2048))
+	},
+}
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, value any, maxBytes int64) (ok bool) {
 	_, span := startAPIPhase(r.Context(), "decode_request")
@@ -44,7 +53,45 @@ func decodeSingleJSON(w http.ResponseWriter, r *http.Request, value any, maxByte
 		r.Body = http.NoBody
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
-	decoder := json.NewDecoder(r.Body)
+	if r.ContentLength >= 0 && r.ContentLength <= fastDecodeMaxBytes && r.ContentLength <= maxBytes {
+		buf := decodeBufPool.Get().(*bytes.Buffer)
+		buf.Reset()
+		defer func() {
+			if buf.Cap() <= fastDecodeMaxBytes {
+				decodeBufPool.Put(buf)
+			}
+		}()
+		if _, err := buf.ReadFrom(r.Body); err != nil {
+			return false, writeDecodeError(w, r, err)
+		}
+		raw := buf.Bytes()
+		if isJSONWhitespaceOnly(raw) {
+			if optional {
+				return true, nil
+			}
+			return false, writeDecodeError(w, r, io.EOF)
+		}
+		if err := json.Unmarshal(raw, value); err == nil {
+			return true, nil
+		}
+		// Fall back to streaming decoder on error to preserve exact error messages
+		// (including multi-document rejection).
+		return decodeSingleJSONFromReader(w, r, bytes.NewReader(raw), value, optional)
+	}
+	return decodeSingleJSONFromReader(w, r, r.Body, value, optional)
+}
+
+func isJSONWhitespaceOnly(data []byte) bool {
+	for _, b := range data {
+		if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+			return false
+		}
+	}
+	return true
+}
+
+func decodeSingleJSONFromReader(w http.ResponseWriter, r *http.Request, body io.Reader, value any, optional bool) (bool, error) {
+	decoder := json.NewDecoder(body)
 	if err := decoder.Decode(value); err != nil {
 		if optional && errors.Is(err, io.EOF) {
 			return true, nil

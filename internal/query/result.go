@@ -140,6 +140,11 @@ func resultMatchesCursor(result Result, after string) bool {
 }
 
 func compareAny(left, right any) int {
+	if ls, lok := left.(string); lok {
+		if rs, rok := right.(string); rok {
+			return strings.Compare(ls, rs)
+		}
+	}
 	lf, lok := asFloat(left)
 	rf, rok := asFloat(right)
 	if lok && rok {

@@ -126,7 +126,9 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		defer cancel()
 		_ = shutdownTrace(shutdownCtx)
 	}()
-	obs := observability.New(os.Stdout, cfg.SlowQueryThreshold)
+	logOut := observability.NewBufferedLogWriter(os.Stdout, 50*time.Millisecond)
+	defer func() { _ = logOut.Close() }()
+	obs := observability.New(logOut, cfg.SlowQueryThreshold)
 	store.MetadataRecoveryLogger = obs.Logger
 	cache := storage.NewReaderCache(store, cfg.PollInterval)
 	cache.IdleTTL = cfg.ReaderCacheIdleTTL
@@ -168,7 +170,11 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 	cache.Start(bgCtx)
 	admission := httpapi.NewQueryAdmission(cfg.QueryMaxConcurrent, cfg.QueryMaxPerTenant, cfg.QueryQueueTimeout)
 	readAdmission := httpapi.NewQueryAdmission(cfg.ReadMaxConcurrent, cfg.ReadMaxPerTenant, cfg.ReadQueueTimeout)
-	writeAdmission := httpapi.NewWriteAdmission(cfg.WriteMaxConcurrent, cfg.WriteMaxPerTenant, cfg.WriteQueueTimeout)
+	writeMaxPerTenant := cfg.WriteMaxPerTenant
+	if !cfg.Raft.Enabled && cfg.IngestMode == "direct" && !cfg.WriteMaxPerTenantExplicit && writeMaxPerTenant > 0 && writeMaxPerTenant < cfg.WriteMaxConcurrent {
+		writeMaxPerTenant = cfg.WriteMaxConcurrent
+	}
+	writeAdmission := httpapi.NewWriteAdmission(cfg.WriteMaxConcurrent, writeMaxPerTenant, cfg.WriteQueueTimeout)
 	var apiIngestService httpapi.IngestService
 	if ingestService != nil {
 		apiIngestService = ingestService

@@ -3,10 +3,11 @@ package storage
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"sync"
 )
 
-const indexWriteConcurrency = 4
+var indexWriteConcurrency = min(max(4, runtime.GOMAXPROCS(0)/2), 12)
 
 func runIndexWriteJobs(ctx context.Context, count int, fn func(context.Context, int) error) error {
 	return runWriteJobs(ctx, count, indexWriteConcurrency, fn)

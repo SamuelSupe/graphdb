@@ -154,6 +154,7 @@ type ExecuteOptions struct {
 	IndexLookup               IndexLookup
 	EntityLookup              EntityLookup
 	AuthoritativeEntityLookup bool
+	BorrowReadOnlyResults     bool
 	EntityPredicate           func(graph.Entity) bool
 }
 

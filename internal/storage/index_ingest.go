@@ -10,9 +10,12 @@ import (
 )
 
 const (
-	maxPendingIndexChanges     = 8192
-	maxBackgroundIndexUpdates  = 8
-	maxBackgroundIndexAttempts = 3
+	maxPendingIndexChanges           = 8192
+	localMaxPendingIndexChanges      = 65536
+	maxBackgroundIndexUpdates        = 8
+	maxBackgroundIndexAttempts       = 3
+	backgroundIndexBurstWindow       = 2 * time.Second
+	backgroundIndexBurstCoalesceWait = 1000 * time.Millisecond
 )
 
 // Coalesce the last queued batch in publication order. Each worker retains a
@@ -54,6 +57,12 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 	s.indexUpdateMu.Lock()
 	maintenance := s.localIndexMaintenance[tenantID] > 0
 	deferred := maintenance || oversized
+	if !deferred && s.hasStandardLocalObjectChain() && s.indexDeferredTails[tenantID] != nil {
+		// Keep foreground standalone writes asynchronous while a deferred
+		// background maintenance index job finishes instead of falling back
+		// to a synchronous foreground index wait.
+		deferred = true
+	}
 	if pending := s.pendingIngestIndexes[tenantID]; pending != nil && pending.fence == work.fence && s.indexUpdateTails[tenantID] == pending.done {
 		if pending.deferred && (deferred || pending.maintenanceDone != nil) {
 			started := time.Now()
@@ -62,20 +71,46 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 				release()
 				return true
 			}
+			if s.hasStandardLocalObjectChain() {
+				// On standalone local storage, promote the overflowing deferred
+				// job to a single full catch-up rebuild instead of sealing and
+				// chaining repeated deferred jobs until maxBackgroundIndexUpdates
+				// forces a multi-second synchronous foreground stall.
+				pending.baseVersion = -1
+				s.mergeDeferredIndexUpdate(pending, work)
+				s.indexUpdateMu.Unlock()
+				release()
+				s.recordMaintenance("index_deferred_overflow", started)
+				return true
+			}
 			// Seal the prefix even if the next job needs a foreground slot.
 			delete(s.pendingIngestIndexes, tenantID)
 			deferred = true
 			defer s.recordMaintenance("index_deferred_overflow", started)
 		}
-		if !deferred && s.indexUnreservedTails[tenantID] == nil && pending.reservation != nil && pending.version == work.baseVersion &&
-			len(pending.report.AffectedEntityIDs)+len(work.report.AffectedEntityIDs)+
-				len(pending.report.AffectedEdgeIDs)+len(work.report.AffectedEdgeIDs) <= maxPendingIndexChanges &&
-			pending.reservation.resize(pendingIndexBytes(pending.before, work.after)) {
-			mergePendingIndexUpdate(pending, work)
-			s.indexUpdateMu.Unlock()
-			release()
-			return true
+		if !deferred && s.indexUnreservedTails[tenantID] == nil && pending.reservation != nil && pending.version == work.baseVersion {
+			totalChanges := len(pending.report.AffectedEntityIDs) + len(work.report.AffectedEntityIDs) +
+				len(pending.report.AffectedEdgeIDs) + len(work.report.AffectedEdgeIDs)
+			changeLimit := maxPendingIndexChanges
+			if s.hasStandardLocalObjectChain() {
+				changeLimit = localMaxPendingIndexChanges
+			}
+			withinLimit := !pending.rebuild && totalChanges <= changeLimit
+			if withinLimit && pending.reservation.resize(pendingIndexBytes(pending.before, work.after)) {
+				mergePendingIndexUpdate(pending, work)
+				if totalChanges >= changeLimit*3/4 {
+					pending.signalFlushNow()
+				}
+				s.indexUpdateMu.Unlock()
+				release()
+				return true
+			}
 		}
+	}
+	// If we are about to chain a new background update behind a waiting burst
+	// job, wake the predecessor immediately so it publishes promptly.
+	if pending := s.pendingIngestIndexes[tenantID]; pending != nil {
+		pending.signalFlushNow()
 	}
 	// An unreserved predecessor may need the full budget before it can finish.
 	if (!deferred && s.indexUnreservedTails[tenantID] != nil) || s.activeIngestIndexUpdates >= maxBackgroundIndexUpdates {
@@ -119,9 +154,24 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 	s.indexUpdateTails[tenantID] = work.done
 	if work.deferred {
 		s.indexUnreservedTails[tenantID] = work.done
+		if s.indexDeferredTails == nil {
+			s.indexDeferredTails = make(map[string]chan struct{})
+		}
+		s.indexDeferredTails[tenantID] = work.done
 	}
 	if s.pendingIngestIndexes == nil {
 		s.pendingIngestIndexes = make(map[string]*commitIndexUpdate)
+	}
+	if !deferred && s.hasStandardLocalObjectChain() {
+		if last := s.lastBackgroundIndexAt[tenantID]; !last.IsZero() && time.Since(last) < backgroundIndexBurstWindow {
+			work.coalesceDelay = backgroundIndexBurstCoalesceWait
+			work.flushNow = make(chan struct{})
+		} else if work.waitFor != nil {
+			// Another index update is already running for this tenant: after it
+			// finishes, coalesce any burst arriving before publishing again.
+			work.coalesceDelay = backgroundIndexBurstCoalesceWait
+			work.flushNow = make(chan struct{})
+		}
 	}
 	s.pendingIngestIndexes[tenantID] = work
 	s.indexUpdateMu.Unlock()
@@ -131,6 +181,10 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 		defer func() {
 			s.indexUpdateMu.Lock()
 			s.activeIngestIndexUpdates--
+			if s.lastBackgroundIndexAt == nil {
+				s.lastBackgroundIndexAt = make(map[string]time.Time)
+			}
+			s.lastBackgroundIndexAt[tenantID] = time.Now()
 			s.indexUpdateMu.Unlock()
 		}()
 		indexErr := func() error {

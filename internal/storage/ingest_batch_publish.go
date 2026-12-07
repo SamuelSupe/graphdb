@@ -105,6 +105,7 @@ func (s *TenantStore) publishIngestBatch(
 	if err != nil {
 		return nil, err
 	}
+	s.maybeScheduleProactiveLocalCompaction(ctx, tenantID, manifest)
 	s.advanceIngestBatchRelationSchemaValidation(ctx, tenantID, candidates, manifest.Version)
 	span.SetAttributes(
 		attribute.Int("graphdb.ingest.publish.segment_commits", ref.Count),

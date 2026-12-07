@@ -2,8 +2,8 @@ package httpapi
 
 import (
 	"context"
-	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,10 +12,16 @@ import (
 	"github.com/SamuelSupe/graphdb/v2/internal/query"
 )
 
-type RunningQueryRegistry struct {
+const runningQueryShardCount = 16
+
+type runningQueryShard struct {
 	mu      sync.RWMutex
-	nextID  uint64
 	queries map[string]*runningQuery
+}
+
+type RunningQueryRegistry struct {
+	nextID atomic.Uint64
+	shards [runningQueryShardCount]runningQueryShard
 }
 
 type runningQuery struct {
@@ -37,16 +43,36 @@ type RunningQueryInfo struct {
 }
 
 func NewRunningQueryRegistry() *RunningQueryRegistry {
-	return &RunningQueryRegistry{queries: map[string]*runningQuery{}}
+	reg := &RunningQueryRegistry{}
+	for i := range reg.shards {
+		reg.shards[i].queries = map[string]*runningQuery{}
+	}
+	return reg
+}
+
+func runningQueryShardIndex(id string) uint64 {
+	var h uint64 = 14695981039346656037
+	for i := 0; i < len(id); i++ {
+		h ^= uint64(id[i])
+		h *= 1099511628211
+	}
+	return h & (runningQueryShardCount - 1)
 }
 
 func (r *RunningQueryRegistry) Start(parent context.Context, tenantID string, request query.Request, route string, remoteAddr string) (context.Context, string, func()) {
 	if r == nil {
 		return parent, "", func() {}
 	}
-	id := fmt.Sprintf("query-%d-%d", time.Now().UnixNano(), atomic.AddUint64(&r.nextID, 1))
-	ctx, cancel := context.WithCancel(parent)
 	now := time.Now().UTC()
+	seq := r.nextID.Add(1)
+	var idBuf [48]byte
+	b := append(idBuf[:0], "query-"...)
+	b = strconv.AppendInt(b, now.UnixNano(), 10)
+	b = append(b, '-')
+	b = strconv.AppendUint(b, seq, 10)
+	id := string(b)
+
+	ctx, cancel := context.WithCancel(parent)
 	item := &runningQuery{
 		info: RunningQueryInfo{
 			ID:         id,
@@ -60,13 +86,17 @@ func (r *RunningQueryRegistry) Start(parent context.Context, tenantID string, re
 		},
 		cancel: cancel,
 	}
-	r.mu.Lock()
-	r.queries[id] = item
-	r.mu.Unlock()
+	shard := &r.shards[runningQueryShardIndex(id)]
+	shard.mu.Lock()
+	if shard.queries == nil {
+		shard.queries = map[string]*runningQuery{}
+	}
+	shard.queries[id] = item
+	shard.mu.Unlock()
 	return ctx, id, func() {
-		r.mu.Lock()
-		delete(r.queries, id)
-		r.mu.Unlock()
+		shard.mu.Lock()
+		delete(shard.queries, id)
+		shard.mu.Unlock()
 		cancel()
 	}
 }
@@ -76,19 +106,22 @@ func (r *RunningQueryRegistry) List(tenantID string) []RunningQueryInfo {
 		return nil
 	}
 	now := time.Now().UTC()
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	result := make([]RunningQueryInfo, 0, len(r.queries))
-	for _, item := range r.queries {
-		if tenantID != "" && item.info.TenantID != tenantID {
-			continue
+	result := make([]RunningQueryInfo, 0, 16)
+	for i := range r.shards {
+		shard := &r.shards[i]
+		shard.mu.RLock()
+		for _, item := range shard.queries {
+			if tenantID != "" && item.info.TenantID != tenantID {
+				continue
+			}
+			info := item.info
+			info.DurationMS = now.Sub(info.StartedAt).Milliseconds()
+			if info.DurationMS < 0 {
+				info.DurationMS = 0
+			}
+			result = append(result, info)
 		}
-		info := item.info
-		info.DurationMS = now.Sub(info.StartedAt).Milliseconds()
-		if info.DurationMS < 0 {
-			info.DurationMS = 0
-		}
-		result = append(result, info)
+		shard.mu.RUnlock()
 	}
 	return result
 }
@@ -97,18 +130,24 @@ func (r *RunningQueryRegistry) Count() int {
 	if r == nil {
 		return 0
 	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return len(r.queries)
+	total := 0
+	for i := range r.shards {
+		shard := &r.shards[i]
+		shard.mu.RLock()
+		total += len(shard.queries)
+		shard.mu.RUnlock()
+	}
+	return total
 }
 
 func (r *RunningQueryRegistry) Kill(tenantID string, queryID string) (RunningQueryInfo, bool) {
 	if r == nil {
 		return RunningQueryInfo{}, false
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	item := r.queries[queryID]
+	shard := &r.shards[runningQueryShardIndex(queryID)]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	item := shard.queries[queryID]
 	if item == nil || item.info.TenantID != tenantID {
 		return RunningQueryInfo{}, false
 	}

@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
@@ -73,8 +74,19 @@ func buildTenantIndexArtifactsMode(ctx context.Context, tenantID string, g *grap
 	if emit != nil {
 		indexes = nil
 	}
-	edgeShards := buildEdgeShards(g, version, at...)
-	entityPages := buildEntityPages(g, version, at...)
+	var edgeShards []EdgeShardData
+	var entityPages []EntityPageData
+	var buildWG sync.WaitGroup
+	buildWG.Add(2)
+	go func() {
+		defer buildWG.Done()
+		edgeShards = buildEdgeShards(g, version, at...)
+	}()
+	go func() {
+		defer buildWG.Done()
+		entityPages = buildEntityPages(g, version, at...)
+	}()
+	buildWG.Wait()
 	if ranges {
 		edgeShards, err = prepareBoundedEdgeShards(ctx, tenantID, edgeShards)
 		if err != nil {
@@ -85,11 +97,16 @@ func buildTenantIndexArtifactsMode(ctx context.Context, tenantID string, g *grap
 			return indexBuildArtifacts{}, err
 		}
 	}
-	for i := range edgeShards {
-		edgeShards[i].logicalContentHash = edgeShardContentHash(edgeShards[i])
-	}
-	for i := range entityPages {
-		entityPages[i].logicalContentHash = entityPageContentHash(entityPages[i])
+	if err := runIndexWriteJobs(ctx, len(edgeShards)+len(entityPages), func(_ context.Context, idx int) error {
+		if idx < len(edgeShards) {
+			edgeShards[idx].logicalContentHash = edgeShardContentHash(edgeShards[idx])
+			return nil
+		}
+		pIdx := idx - len(edgeShards)
+		entityPages[pIdx].logicalContentHash = entityPageContentHash(entityPages[pIdx])
+		return nil
+	}); err != nil {
+		return indexBuildArtifacts{}, err
 	}
 	catalog.EdgeShards = edgePageSpecs(edgeShards, g)
 	catalog.EntityPages = entityPageSpecs(entityPages)
