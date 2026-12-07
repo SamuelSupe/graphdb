@@ -49,6 +49,52 @@ func TestIngestDurableBatchPublishesOneSegmentAndManifest(t *testing.T) {
 	}
 }
 
+func TestDirectIngestGroupPreservesConflictAndReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		prepare  func(*IngestRequest, *IngestRequest)
+		wantCode string
+	}{
+		{"batch conflict", func(a, b *IngestRequest) { b.BatchID = a.BatchID }, IngestErrorIdempotencyConflict},
+		{"idempotency conflict", func(a, b *IngestRequest) { a.IdempotencyKey, b.IdempotencyKey = "same", "same" }, IngestErrorIdempotencyConflict},
+		{"replay", func(a, b *IngestRequest) { *b = *a }, ""},
+		{"version conflict", func(a, b *IngestRequest) {
+			version := int64(0)
+			a.ExpectedVersion, b.ExpectedVersion = &version, &version
+		}, IngestErrorVersionConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			files, err := OpenFileStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = files.Close() })
+			store := NewTenantStore(files, "test")
+			const tenant = "tenant-a"
+			if err := files.EnableLocalReceiptPacking(ctx, store.Prefix); err != nil {
+				t.Fatal(err)
+			}
+			a, b := ingestEntityRequest("batch-1", "host:1"), ingestEntityRequest("batch-2", "host:2")
+			tc.prepare(&a, &b)
+			first := &directIngestWaiter{ctx: ctx, request: a, done: make(chan directIngestOutcome, 1)}
+			second := &directIngestWaiter{ctx: ctx, request: b, done: make(chan directIngestOutcome, 1)}
+			// Queue both requests before starting the real drain to force coalescing.
+			store.drainDirectIngestGroup(tenant, &directIngestGroup{running: true, waiters: []*directIngestWaiter{first, second}})
+			winner, next := <-first.done, <-second.done
+			if winner.err != nil || winner.result.Version != 1 || winner.result.Skipped {
+				t.Fatalf("first ingest = %+v", winner)
+			}
+			if next.err != nil || next.result.ErrorCode != tc.wantCode || (tc.wantCode == "" && next.result.SkipReason != IngestSkipReasonIdempotentReplay) {
+				t.Fatalf("second ingest = %+v, want error code %q", next, tc.wantCode)
+			}
+			if version, err := store.CurrentVersion(ctx, tenant); err != nil || version != 1 {
+				t.Fatalf("graph version = %d, err = %v, want 1", version, err)
+			}
+		})
+	}
+}
+
 func TestIngestDurableBatchDerivedCollectorTotalsMatchHistoryAfterRestart(t *testing.T) {
 	ctx := t.Context()
 	objects := NewMemoryStore()

@@ -174,9 +174,8 @@ func (s *TenantStore) drainDirectIngestGroup(tenantID string, g *directIngestGro
 				g.wakeup = nil
 			}
 		}
-		take := min(len(g.waiters), directIngestGroupMaxBatch)
-		batch := make([]*directIngestWaiter, take)
-		copy(batch, g.waiters[:take])
+		take, batchKeys := directIngestBatchPrefix(g.waiters)
+		batch := append([]*directIngestWaiter(nil), g.waiters[:take]...)
 		remaining := copy(g.waiters, g.waiters[take:])
 		for i := remaining; i < len(g.waiters); i++ {
 			g.waiters[i] = nil
@@ -188,10 +187,14 @@ func (s *TenantStore) drainDirectIngestGroup(tenantID string, g *directIngestGro
 		// If any request in this batch could collide with an in-flight batch's
 		// idempotency or batch key, wait for the previous batch's receipts to
 		// become visible before starting loadIngestRecord.
-		if prevMetaDone != nil && directIngestBatchCollides(batch, prevMetaKeys) {
-			<-prevMetaDone
-			prevMetaDone = nil
-			prevMetaKeys = nil
+		if prevMetaDone != nil {
+			for key := range batchKeys {
+				if _, exists := prevMetaKeys[key]; exists {
+					<-prevMetaDone
+					prevMetaDone = nil
+					break
+				}
+			}
 		}
 
 		unlocked, metaDone := s.startDirectIngestGroupBatch(tenantID, batch, prevMetaDone)
@@ -200,42 +203,37 @@ func (s *TenantStore) drainDirectIngestGroup(tenantID string, g *directIngestGro
 			<-prevMetaDone
 		}
 		prevMetaDone = metaDone
-		prevMetaKeys = directIngestWaiterKeys(batch)
+		prevMetaKeys = batchKeys
 	}
 }
 
-func directIngestWaiterKeys(batch []*directIngestWaiter) map[string]struct{} {
-	keys := make(map[string]struct{}, len(batch)*2)
-	for _, w := range batch {
+func directIngestBatchPrefix(waiters []*directIngestWaiter) (int, map[string]struct{}) {
+	limit := min(len(waiters), directIngestGroupMaxBatch)
+	keys := make(map[string]struct{}, limit*2)
+	for i, w := range waiters[:limit] {
+		// Direct compare-and-set requests each observe the preceding commit.
+		if i > 0 && w.request.ExpectedVersion != nil {
+			return i, keys
+		}
 		prefix := w.request.Source + "\x00" + w.request.CollectorID + "\x00"
-		if w.request.BatchID != "" {
-			keys[prefix+"b\x00"+w.request.BatchID] = struct{}{}
+		batchKey := prefix + "b\x00" + w.request.BatchID
+		idempotencyKey := prefix + "i\x00" + w.request.IdempotencyKey
+		// A later request with the same identity must see the earlier receipt.
+		if _, exists := keys[batchKey]; exists {
+			return i, keys
 		}
 		if w.request.IdempotencyKey != "" {
-			keys[prefix+"i\x00"+w.request.IdempotencyKey] = struct{}{}
-		}
-	}
-	return keys
-}
-
-func directIngestBatchCollides(batch []*directIngestWaiter, prevKeys map[string]struct{}) bool {
-	if len(prevKeys) == 0 {
-		return false
-	}
-	for _, w := range batch {
-		prefix := w.request.Source + "\x00" + w.request.CollectorID + "\x00"
-		if w.request.BatchID != "" {
-			if _, ok := prevKeys[prefix+"b\x00"+w.request.BatchID]; ok {
-				return true
+			if _, exists := keys[idempotencyKey]; exists {
+				return i, keys
 			}
+			keys[idempotencyKey] = struct{}{}
 		}
-		if w.request.IdempotencyKey != "" {
-			if _, ok := prevKeys[prefix+"i\x00"+w.request.IdempotencyKey]; ok {
-				return true
-			}
+		keys[batchKey] = struct{}{}
+		if w.request.ExpectedVersion != nil {
+			return 1, keys
 		}
 	}
-	return false
+	return limit, keys
 }
 
 func (s *TenantStore) startDirectIngestGroupBatch(tenantID string, batch []*directIngestWaiter, prevMetaDone <-chan struct{}) (<-chan struct{}, chan struct{}) {

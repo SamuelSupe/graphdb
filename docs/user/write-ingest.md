@@ -1,6 +1,6 @@
 # Write And Ingest
 
-Applies to **GGraphDB 2.7.3**; see [release validation](../release-checklist.md#273-qualification) and [version boundaries](../naming-and-compatibility.md).
+Applies to **GGraphDB 2.7.4**; see [release validation](../release-checklist.md#274-qualification) and [version boundaries](../naming-and-compatibility.md).
 
 [中文](write-ingest.zh-CN.md)
 

@@ -416,6 +416,7 @@ Environment:
   GRAPHDB_RAFT_MAX_SNAPSHOT_BYTES=512MiB
   GRAPHDB_RAFT_STREAM_SNAPSHOTS=true (negotiated format2; false forces inline compatibility)
   GRAPHDB_RAFT_PROTOCOL_VERSION=1 (2 enables prepared compact/index maintenance)
+  GRAPHDB_DISK_SYNC_MODE=barrier|fsync|full|async (defaults to barrier for standalone and full for Raft)
   GRAPHDB_DISK_MIN_FREE_BYTES=256MiB
   GRAPHDB_DISK_MIN_FREE_PERCENT=5
   GRAPHDB_QUERY_MAX_CONCURRENT=64
@@ -428,7 +429,7 @@ Environment:
   GRAPHDB_READ_OBJECT_SINGLEFLIGHT=true
   GRAPHDB_PARQUET_DECODE_MAX_CONCURRENT=2
   GRAPHDB_WRITE_MAX_CONCURRENT=32
-  GRAPHDB_WRITE_MAX_PER_TENANT=1 (1 is strict request serialization; 2-4 enables bounded request pipelining; 0 disables this admission dimension)
+  GRAPHDB_WRITE_MAX_PER_TENANT= (defaults to the global limit for standalone direct ingest and 1 otherwise; 0 disables the per-tenant limit)
   GRAPHDB_WRITE_QUEUE_TIMEOUT=2s
   GRAPHDB_WRITE_OBJECT_LATENCY_THRESHOLD=2s
   GRAPHDB_WRITE_CAS_CONFLICT_WINDOW=30s
@@ -440,7 +441,7 @@ Environment:
   GRAPHDB_INGEST_WAL_DIR=${GRAPHDB_DATA_DIR}/wal/ingest
   GRAPHDB_INGEST_WAL_DURABILITY=sync|os
   GRAPHDB_INGEST_WAL_BUFFER_BYTES=4MiB
-  GRAPHDB_INGEST_WAL_FSYNC_INTERVAL=5ms
+  GRAPHDB_INGEST_WAL_FSYNC_INTERVAL=5ms (upper bound for the adaptive coalescing window)
   GRAPHDB_INGEST_WAL_MAX_BYTES=10GiB
   GRAPHDB_INGEST_QUEUE_MEMORY_MAX_BYTES=256MiB
   GRAPHDB_INGEST_FLUSH_INTERVAL=10s

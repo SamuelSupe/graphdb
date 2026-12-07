@@ -1,6 +1,6 @@
 # Local disk capacity and measurement
 
-Applies to **GGraphDB 2.7.3**; see [release validation](release-checklist.md#273-qualification) and [version boundaries](naming-and-compatibility.md).
+Applies to **GGraphDB 2.7.4**; see [release validation](release-checklist.md#274-qualification) and [version boundaries](naming-and-compatibility.md).
 
 [中文](capacity.zh-CN.md)
 
@@ -12,7 +12,7 @@ Size both caches for the workload when predictable query latency is required.
 
 ## Release qualification
 
-The [2.7.3 release checks](release-checklist.md#273-qualification) include
+The [2.7.4 release checks](release-checklist.md#274-qualification) include
 separate 30-minute standalone and Raft mixed workloads. Workload details are
 recorded in `release/evidence/` in the full archive. Measure production
 capacity using representative fields, relationships, indexes, read/write ratios,

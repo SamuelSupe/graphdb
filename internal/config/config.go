@@ -240,7 +240,7 @@ func Load() (Config, error) {
 	if cfg.IndexAdjacencyPages && !cfg.IndexRangePages {
 		return Config{}, fmt.Errorf("GRAPHDB_INDEX_ADJACENCY_PAGES requires GRAPHDB_INDEX_RANGE_PAGES")
 	}
-	_, cfg.WriteMaxPerTenantExplicit = os.LookupEnv("GRAPHDB_WRITE_MAX_PER_TENANT")
+	cfg.WriteMaxPerTenantExplicit = os.Getenv("GRAPHDB_WRITE_MAX_PER_TENANT") != ""
 	for _, e := range []intEnv{
 		{"GRAPHDB_READER_CACHE_MAX_TENANTS", &cfg.ReaderCacheMaxTenants},
 		{"GRAPHDB_READER_CACHE_LOAD_MAX_CONCURRENT", &cfg.ReaderCacheLoadMaxConcurrent},
@@ -351,10 +351,9 @@ func Load() (Config, error) {
 	default:
 		return Config{}, fmt.Errorf("unsupported GRAPHDB_MODE %q", cfg.Mode)
 	}
-	if cfg.DiskSyncMode != "" {
-		if _, err := storage.ParseDiskSyncMode(cfg.DiskSyncMode); err != nil {
-			return Config{}, fmt.Errorf("GRAPHDB_DISK_SYNC_MODE: %w", err)
-		}
+	diskSyncMode, err := storage.ParseDiskSyncMode(cfg.DiskSyncMode)
+	if err != nil {
+		return Config{}, fmt.Errorf("GRAPHDB_DISK_SYNC_MODE: %w", err)
 	}
 	if err := cfg.validateObjectStore(); err != nil {
 		return Config{}, err
@@ -374,6 +373,9 @@ func Load() (Config, error) {
 	cfg.Raft, err = loadRaftConfig(cfg.DataDir)
 	if err != nil {
 		return Config{}, err
+	}
+	if diskSyncMode == storage.DiskSyncAsync && (cfg.Raft.Enabled || (cfg.IngestMode == "wal" && cfg.IngestWALDurability == storage.IngestWALDurabilitySync)) {
+		return Config{}, fmt.Errorf("GRAPHDB_DISK_SYNC_MODE=async requires standalone direct ingest or WAL with GRAPHDB_INGEST_WAL_DURABILITY=os")
 	}
 	if cfg.Raft.Enabled {
 		if cfg.Raft.Addr == cfg.Addr || cfg.Raft.Addr == cfg.AdminAddr {

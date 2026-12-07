@@ -5,6 +5,17 @@ versioning; release tags and binaries expose the exact build commit and date.
 
 ## [Unreleased]
 
+## [2.7.4] - 2026-12-07
+
+- Batch standalone direct ingestion and packed receipts. Serialize requests
+  that reuse a batch or idempotency key and preserve per-request version checks.
+- Reduce standalone WAL group wait time, and retain the published graph and
+  receipt formats for existing 2.7.3 directories.
+- Reduce work in materialized queries, graph scans, JSON responses,
+  incremental indexing, and local maintenance.
+- Keep bbolt's data-before-metadata sync ordering for durable receipts and
+  reject disabled disk sync with Raft or sync-acknowledged standalone WAL.
+
 ## [2.7.3] - 2026-12-05
 
 - Publish the durably applied Raft index before acknowledging writes. A client

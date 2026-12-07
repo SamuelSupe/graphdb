@@ -91,11 +91,7 @@ func (s *FileStore) withReceiptDBMode(ctx context.Context, key string, write boo
 		}
 	}()
 	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
-	err = operation(h.db)
-	if err == nil && write && h.db.NoSync && h.file != nil {
-		err = syncStorageFile(h.file)
-	}
-	return err
+	return operation(h.db)
 }
 
 // bbolt reports page assertions as ordinary panics. Check the panic origin
@@ -251,12 +247,6 @@ func installEmptyReceiptDB(filename string) error {
 	if err != nil {
 		return err
 	}
-	if h.db.NoSync && h.file != nil {
-		if err := syncStorageFile(h.file); err != nil {
-			_ = h.close()
-			return err
-		}
-	}
 	if err := h.close(); err != nil {
 		return err
 	}
@@ -282,7 +272,8 @@ func openBoltReceipt(filename string, readOnly, preloadFreelist bool) (h *receip
 	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
 	h.db, err = bolt.Open(filename, 0600, &bolt.Options{
 		ReadOnly: readOnly, PreLoadFreelist: preloadFreelist, Timeout: time.Second,
-		NoSync: !readOnly && GetDiskSyncMode() != DiskSyncFull,
+		// bbolt must sync data pages before it publishes the new metadata page.
+		NoSync: !readOnly && GetDiskSyncMode() == DiskSyncAsync,
 		OpenFile: func(name string, flags int, mode os.FileMode) (*os.File, error) {
 			file, err := os.OpenFile(name, flags&^os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, mode)
 			h.file = file
@@ -413,11 +404,7 @@ func (h *receiptDBHandle) close() error {
 		// that handle; close its descriptor and leave the mapping to exit.
 		return closePoisonedReceiptFile(h.file)
 	}
-	var syncErr error
-	if h.db.NoSync && !h.db.IsReadOnly() && h.file != nil {
-		syncErr = syncStorageFile(h.file)
-	}
-	return errors.Join(syncErr, h.db.Close())
+	return h.db.Close()
 }
 
 func closePoisonedReceiptFile(file *os.File) error {
