@@ -1,6 +1,6 @@
 # Raft 运维与升级
 
-适用于 **GGraphDB 2.7.7**；发行资格见[版本验证](release-checklist.md#277-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.7.8**；发行资格见[版本验证](release-checklist.md#278-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
 
 适用于单组 Raft，以及租户分片的目录组和数据组。默认单机仍使用原有 [本地磁盘部署](local-disk.md)。当前验收范围和发布缺口见 [发布准备状态](raft-release-readiness.zh-CN.md)。
 

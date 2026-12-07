@@ -1,6 +1,6 @@
 # GGraphDB 2.x: deploy-ops
 
-Applies to **GGraphDB 2.7.7**; see [release validation](../release-checklist.md#277-qualification) and [version boundaries](../naming-and-compatibility.md).
+Applies to **GGraphDB 2.7.8**; see [release validation](../release-checklist.md#278-qualification) and [version boundaries](../naming-and-compatibility.md).
 
 [中文](deploy-ops.zh-CN.md)
 

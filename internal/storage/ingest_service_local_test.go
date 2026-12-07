@@ -581,23 +581,19 @@ type localImportManifestPause struct {
 	ObjectStore
 	key     string
 	armed   atomic.Bool
-	writes  atomic.Int32
-	entered [2]chan struct{}
-	release [2]chan struct{}
+	entered chan struct{}
+	release chan struct{}
 }
 
 func (s *localImportManifestPause) UnwrapObjectStore() ObjectStore { return s.ObjectStore }
 
 func (s *localImportManifestPause) PutConditional(ctx context.Context, key string, data []byte, c PutCondition) (ObjectMeta, error) {
-	if key == s.key && s.armed.Load() {
-		n := s.writes.Add(1)
-		if n <= 2 {
-			close(s.entered[n-1])
-			select {
-			case <-s.release[n-1]:
-			case <-ctx.Done():
-				return ObjectMeta{}, ctx.Err()
-			}
+	if key == s.key && s.armed.CompareAndSwap(true, false) {
+		close(s.entered)
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+			return ObjectMeta{}, ctx.Err()
 		}
 	}
 	return s.ObjectStore.PutConditional(ctx, key, data, c)
@@ -612,7 +608,7 @@ func TestLocalRestoreFencesImportAndPersistedRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer files.Close()
-	objects := &localImportManifestPause{ObjectStore: files, entered: [2]chan struct{}{make(chan struct{}), make(chan struct{})}, release: [2]chan struct{}{make(chan struct{}), make(chan struct{})}}
+	objects := &localImportManifestPause{ObjectStore: files, entered: make(chan struct{}), release: make(chan struct{})}
 	store := NewTenantStore(objects, "test")
 	objects.key = store.manifestKey("tenant-a")
 	if _, err = store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "seed", Kind: "host"}}}, CommitOptions{}); err != nil {
@@ -632,6 +628,21 @@ func TestLocalRestoreFencesImportAndPersistedRetry(t *testing.T) {
 	}
 	defer closeIngestService(t, service)
 	defer store.ShutdownTasks(context.Background())
+	// Import yields its task slot while draining WAL. Hold this window until
+	// restore has queued for exclusive ingest admission.
+	drainStarted, releaseDrain := make(chan struct{}), make(chan struct{})
+	var drainPaused atomic.Bool
+	store.SetIngestBarrier(func(ctx context.Context, tenantID string) error {
+		if _, importing := ctx.Value(taskIngestGenerationKey{}).(taskIngestGeneration); importing && drainPaused.CompareAndSwap(false, true) {
+			close(drainStarted)
+			select {
+			case <-releaseDrain:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return service.FlushTenant(ctx, tenantID)
+	})
 	objects.armed.Store(true)
 	data := []byte("{\"entity\":{\"id\":\"row1\",\"kind\":\"host\"}}\n{\"entity\":{\"id\":\"row2\",\"kind\":\"host\"}}\n{\"entity\":{\"id\":\"row3\",\"kind\":\"host\"}}")
 	imp, err := store.StartImport(ctx, "tenant-a", data, ImportOptions{Format: "jsonl", BatchSize: 1})
@@ -639,46 +650,36 @@ func TestLocalRestoreFencesImportAndPersistedRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	select {
-	case <-objects.entered[0]:
+	case <-drainStarted:
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	type startedTask struct {
-		task Task
-		err  error
+	restore, err := store.StartTask(ctx, "tenant-a", TaskTypeTenantRestore, map[string]any{"backup_key": stringTaskParam(backup.Result, "backup_manifest_key"), "overwrite": true})
+	if err != nil {
+		t.Fatal(err)
 	}
-	restoreCh := make(chan startedTask, 1)
-	go func() {
-		task, err := store.StartTask(ctx, "tenant-a", TaskTypeTenantRestore, map[string]any{"backup_key": stringTaskParam(backup.Result, "backup_manifest_key"), "overwrite": true})
-		restoreCh <- startedTask{task, err}
-	}()
-	waitForTenantLockRefs(t, store, "tenant-a", 2)
-	close(objects.release[0])
-	started := <-restoreCh
-	if started.err != nil {
-		t.Fatal(started.err)
-	}
-	restore := started.task
-	select {
-	case <-objects.entered[1]:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	waiting := false
+	prefix := store.tenantObjectPrefix("tenant-a")
 	for ctx.Err() == nil {
 		files.runtime.mu.Lock()
-		gate := files.runtime.ingestAdmissions[store.tenantObjectPrefix("tenant-a")]
-		waiting = gate != nil && gate.writer
+		gate := files.runtime.ingestAdmissions[prefix]
+		waiting := gate != nil && gate.waiting > 0
 		files.runtime.mu.Unlock()
 		if waiting {
 			break
 		}
 		time.Sleep(time.Millisecond)
 	}
-	close(objects.release[1])
-	if !waiting {
-		t.Fatal("restore did not acquire admission while second import batch was publishing")
+	if err := ctx.Err(); err != nil {
+		t.Fatal("restore did not queue during the import WAL drain: ", err)
 	}
+	close(releaseDrain)
+	select {
+	case <-objects.entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	waitForLocalIngestPause(t, ctx, files, prefix)
+	close(objects.release)
 	restore = waitForTask(t, ctx, store, "tenant-a", restore.ID)
 	waitForTaskStatus(t, store, "tenant-a", imp.ID, TaskStatusFailed)
 	imp, err = store.GetTask(ctx, "tenant-a", imp.ID)

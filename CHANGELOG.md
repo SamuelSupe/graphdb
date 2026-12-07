@@ -5,7 +5,7 @@ versioning; release tags and binaries expose the exact build commit and date.
 
 ## [Unreleased]
 
-## [2.7.7] - 2026-12-08
+## [2.7.8] - 2026-12-08
 
 - Share concurrent loads of the same cold entity page and limit per-query
   decode fan-out. Prefetch cold edge ranges across relation types.
@@ -18,6 +18,8 @@ versioning; release tags and binaries expose the exact build commit and date.
   pages to use that budget within their cache limits.
 - Reduce the logical-size multiplier for graph cache accounting from 8 to 4.
   Defer oversized standalone direct-ingest index work in publication order.
+- Synchronize the concurrent restore and import regression test at the WAL
+  drain boundary so it can verify generation fencing without scheduler timing.
 
 ## [2.7.6] - 2026-12-07
 

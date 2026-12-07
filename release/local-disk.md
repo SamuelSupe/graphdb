@@ -1,4 +1,4 @@
-# GGraphDB v2.7.7
+# GGraphDB v2.7.8
 
 - 并发读取共用同一冷实体页的解码结果。限制单个宽查询的解码并发，并行预取多个关系类型的冷边页。
 - 符合索引执行条件的排序匹配可先从索引生成结果，再以 NDJSON 返回。Writer 租约交接会重新验证图和清单，验证通过后复用预热图。
@@ -24,24 +24,24 @@ published graph version. Use `GET /v1/indexes/health` to check catch-up progress
 
 ## 升级
 
-单机升级前先备份完整运行状态，停止旧进程，再用新二进制打开兼容的数据目录。Raft 集群保留当前协议，按已验收的版本和协议组合滚动升级。租户分片部署还需逐个摘流并替换 Router。升级后检查就绪状态，并验证常用的写入和查询。[部署和升级](https://github.com/SamuelSupe/graphdb/blob/v2.7.7/docs/user/release-deployment.zh-CN.md) · [Raft 滚动升级](https://github.com/SamuelSupe/graphdb/blob/v2.7.7/docs/raft-rolling-upgrade.zh-CN.md)
+单机升级前先备份完整运行状态，停止旧进程，再用新二进制打开兼容的数据目录。Raft 集群保留当前协议，按已验收的版本和协议组合滚动升级。租户分片部署还需逐个摘流并替换 Router。升级后检查就绪状态，并验证常用的写入和查询。[部署和升级](https://github.com/SamuelSupe/graphdb/blob/v2.7.8/docs/user/release-deployment.zh-CN.md) · [Raft 滚动升级](https://github.com/SamuelSupe/graphdb/blob/v2.7.8/docs/raft-rolling-upgrade.zh-CN.md)
 
 ## 下载和校验
 
 | 平台 | 归档 |
 | --- | --- |
-| Linux x86_64 | `graphdb-v2.7.7-linux-amd64.tar.gz` |
-| Linux aarch64 | `graphdb-v2.7.7-linux-arm64.tar.gz` |
-| 完整版（含 macOS ARM64 二进制） | `graphdb-v2.7.7.tar.gz` |
+| Linux x86_64 | `graphdb-v2.7.8-linux-amd64.tar.gz` |
+| Linux aarch64 | `graphdb-v2.7.8-linux-arm64.tar.gz` |
+| 完整版（含 macOS ARM64 二进制） | `graphdb-v2.7.8.tar.gz` |
 
 将归档和对应的 `.sha256` 放在同一目录。
 
 ```sh
-archive=graphdb-v2.7.7-linux-amd64.tar.gz
+archive=graphdb-v2.7.8-linux-amd64.tar.gz
 sha256sum -c "$archive.sha256"
 tar -xzf "$archive"
-./graphdb-v2.7.7-linux-amd64/graphdb version
+./graphdb-v2.7.8-linux-amd64/graphdb version
 ```
 
 完整版包含源码、Go/Python SDK、OpenAPI、部署示例和发布门禁证据。
-`BUILD-METADATA.json` 记录版本、构建提交和 Go 版本。[发布验收](https://github.com/SamuelSupe/graphdb/blob/v2.7.7/docs/release-checklist.md#277-qualification) · [标签流水线](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml?query=branch%3Av2.7.7)
+`BUILD-METADATA.json` 记录版本、构建提交和 Go 版本。[发布验收](https://github.com/SamuelSupe/graphdb/blob/v2.7.8/docs/release-checklist.md#278-qualification) · [标签流水线](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml?query=branch%3Av2.7.8)
