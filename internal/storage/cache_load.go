@@ -103,7 +103,7 @@ func (c *ReaderCache) startStoreLoad(
 			if errors.Is(err, ErrReaderCacheEntryTooLarge) {
 				c.recordCache(tenantID, "miss_uncached")
 				c.recordVisible(tenantID, loaded.Manifest.Version)
-				c.finishUncachedLoad(tenantID, load, next)
+				c.completeLoad(tenantID, load, nil, &next, startGen)
 				return
 			}
 			c.recordCache(tenantID, "miss_error")
@@ -267,16 +267,27 @@ func (c *ReaderCache) setLoadCancel(load *cacheLoad, cancel context.CancelFunc, 
 }
 
 func (c *ReaderCache) finishLoad(tenantID string, load *cacheLoad, err error) error {
-	if err != nil {
-		// Cover metadata, admission and refresh failures as well as background
-		// reads. Publication across all caches must finish before this decision.
-		publication := c.Store.readPublication(tenantID)
-		publication.mu.RLock()
-		defer publication.mu.RUnlock()
-	}
+	return c.completeLoad(tenantID, load, err, nil, 0)
+}
+
+func (c *ReaderCache) completeLoad(tenantID string, load *cacheLoad, err error, uncached *cacheEntry, startGen uint64) error {
+	// Publication across all caches must finish before handing the result to
+	// waiters. A restore or a later commit can invalidate the candidate.
+	publication := c.Store.readPublication(tenantID)
+	publication.mu.RLock()
+	defer publication.mu.RUnlock()
 	c.mu.Lock()
+	generation := publication.generation.Load()
+	if !c.closed && load.published != nil && generation == load.supersededGeneration {
+		load.uncached = *load.published
+		load.bypass = true
+		err = nil
+	} else if !c.closed && uncached != nil && generation == startGen {
+		load.uncached = *uncached
+		load.bypass = true
+	}
 	entry, exists := c.entries[tenantID]
-	usable := exists && cacheEntryFresh(entry, time.Now(), load.minVersion) && c.Store.readGeneration(tenantID) == load.supersededGeneration
+	usable := exists && cacheEntryFresh(entry, time.Now(), load.minVersion) && generation == load.supersededGeneration
 	if load.superseded && (errors.Is(err, context.Canceled) || usable) {
 		err = nil
 	}
@@ -297,23 +308,6 @@ func (c *ReaderCache) finishLoad(tenantID string, load *cacheLoad, err error) er
 	close(load.done)
 	c.mu.Unlock()
 	return err
-}
-
-func (c *ReaderCache) finishUncachedLoad(tenantID string, load *cacheLoad, entry cacheEntry) {
-	c.mu.Lock()
-	if load.cancel != nil {
-		load.cancel()
-	}
-	if load.cancelPhase != nil {
-		load.cancelPhase()
-	}
-	load.uncached = entry
-	load.bypass = true
-	if c.loading[tenantID] == load {
-		delete(c.loading, tenantID)
-	}
-	close(load.done)
-	c.mu.Unlock()
 }
 
 func cacheEntryFresh(entry cacheEntry, now time.Time, minVersion int64) bool {

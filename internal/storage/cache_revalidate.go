@@ -43,7 +43,7 @@ func (c *ReaderCache) refresh(ctx context.Context, tenantID string, markAccess b
 		if err = c.finishLoad(tenantID, load, err); err != nil {
 			return nil, Manifest{}, err
 		}
-		return c.reloadAfterGenerationChange(ctx, tenantID, markAccess)
+		return c.reloadAfterGenerationChange(ctx, tenantID, markAccess, load)
 	}
 	c.mu.RLock()
 	entry, ok := c.entries[tenantID]
@@ -70,7 +70,7 @@ func (c *ReaderCache) refresh(ctx context.Context, tenantID string, markAccess b
 			c.mu.Unlock()
 			loadDone = true
 			c.finishLoad(tenantID, load, nil)
-			return c.reloadAfterGenerationChange(ctx, tenantID, markAccess)
+			return c.reloadAfterGenerationChange(ctx, tenantID, markAccess, load)
 		}
 		if current, exists := c.entries[tenantID]; exists && current.graph == entry.graph {
 			current.cachedAt, current.expiresAt = entry.cachedAt, entry.expiresAt
@@ -105,7 +105,7 @@ func (c *ReaderCache) refresh(ctx context.Context, tenantID string, markAccess b
 			c.mu.Unlock()
 			loadDone = true
 			c.finishLoad(tenantID, load, nil)
-			return c.reloadAfterGenerationChange(ctx, tenantID, markAccess)
+			return c.reloadAfterGenerationChange(ctx, tenantID, markAccess, load)
 		}
 		if current, exists := c.entries[tenantID]; exists && current.graph == entry.graph {
 			current.cachedAt, current.expiresAt = entry.cachedAt, entry.expiresAt
@@ -128,7 +128,7 @@ func (c *ReaderCache) refresh(ctx context.Context, tenantID string, markAccess b
 		if err = c.finishLoad(tenantID, load, err); err != nil {
 			return nil, Manifest{}, err
 		}
-		return c.reloadAfterGenerationChange(ctx, tenantID, markAccess)
+		return c.reloadAfterGenerationChange(ctx, tenantID, markAccess, load)
 	}
 	release, err := c.acquireStoreLoad(viewCtx)
 	if err != nil {
@@ -137,7 +137,7 @@ func (c *ReaderCache) refresh(ctx context.Context, tenantID string, markAccess b
 		if err = c.finishLoad(tenantID, load, err); err != nil {
 			return nil, Manifest{}, err
 		}
-		return c.reloadAfterGenerationChange(ctx, tenantID, markAccess)
+		return c.reloadAfterGenerationChange(ctx, tenantID, markAccess, load)
 	}
 	var loadCtx context.Context
 	var cancel context.CancelFunc
@@ -159,7 +159,7 @@ func (c *ReaderCache) refresh(ctx context.Context, tenantID string, markAccess b
 		if err = c.finishLoad(tenantID, load, err); err != nil {
 			return nil, Manifest{}, err
 		}
-		return c.reloadAfterGenerationChange(ctx, tenantID, markAccess)
+		return c.reloadAfterGenerationChange(ctx, tenantID, markAccess, load)
 	}
 	c.mu.Lock()
 	if c.closed {
@@ -172,7 +172,7 @@ func (c *ReaderCache) refresh(ctx context.Context, tenantID string, markAccess b
 		c.mu.Unlock()
 		loadDone = true
 		c.finishLoad(tenantID, load, nil)
-		return c.reloadAfterGenerationChange(ctx, tenantID, markAccess)
+		return c.reloadAfterGenerationChange(ctx, tenantID, markAccess, load)
 	}
 	now := time.Now()
 	lastAccess := now
@@ -188,13 +188,16 @@ func (c *ReaderCache) refresh(ctx context.Context, tenantID string, markAccess b
 		c.mu.Unlock()
 		loadDone = true
 		if errors.Is(err, ErrReaderCacheEntryTooLarge) {
-			c.finishUncachedLoad(tenantID, load, next)
+			c.completeLoad(tenantID, load, nil, &next, startGen)
+			if !load.bypass {
+				return c.reloadAfterGenerationChange(ctx, tenantID, markAccess, load)
+			}
 			c.recordCache(tenantID, "miss_uncached")
-			c.recordVisible(tenantID, loaded.Manifest.Version)
+			c.recordVisible(tenantID, load.uncached.manifest.Version)
 			if !markAccess {
 				return nil, Manifest{}, nil
 			}
-			return cacheEntryGraph(next, false)
+			return cacheEntryGraph(load.uncached, false)
 		}
 		c.finishLoad(tenantID, load, err)
 		return nil, Manifest{}, err
@@ -226,9 +229,15 @@ func (c *ReaderCache) touch(tenantID string) {
 	c.entries[tenantID] = entry
 }
 
-func (c *ReaderCache) reloadAfterGenerationChange(ctx context.Context, tenantID string, markAccess bool) (*graph.Graph, Manifest, error) {
+func (c *ReaderCache) reloadAfterGenerationChange(ctx context.Context, tenantID string, markAccess bool, load *cacheLoad) (*graph.Graph, Manifest, error) {
 	if !markAccess {
 		return nil, Manifest{}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, Manifest{}, err
+	}
+	if load.bypass {
+		return cacheEntryGraph(load.uncached, false)
 	}
 	return c.Load(ctx, tenantID)
 }
@@ -326,12 +335,13 @@ func (c *ReaderCache) publishGraph(tenantID string, loaded loadedGraph) bool {
 		bytes:      readerCacheEntryBytes(loaded),
 	}
 	if err := c.storeEntryLocked(tenantID, next); err != nil {
-		// Fail closed: evict any stale pre-commit entry and supersede obsolete
-		// in-flight loads so live readers transparently reload from disk instead
-		// of failing with spurious context.Canceled.
+		// Give an existing load the already committed graph without retaining
+		// an oversized entry. Starting from disk again can cause each new
+		// commit to cancel the same requests before they get a readable view.
 		c.deleteEntryLocked(tenantID)
 		var cancel context.CancelFunc
-		if load := c.loading[tenantID]; load != nil && load.cancel != nil {
+		if load := c.loading[tenantID]; load != nil && load.cancel != nil && loaded.Manifest.Version >= load.minVersion {
+			load.published = &next
 			load.superseded = true
 			load.supersededGeneration = c.Store.readGeneration(tenantID)
 			cancel = load.cancel

@@ -52,6 +52,9 @@ without that marker is incomplete. The write deadline is fixed at 10 minutes fro
 Standalone direct writes publish the ingest receipt before the next write to
 the same tenant can check for a replay. Reads backed by the persisted index
 materialize the full graph only if the execution path requires it.
+An in-flight reader load can receive the newly committed graph even if it
+exceeds the reader cache limit. The cache does not retain that graph for later
+requests.
 
 Use a local filesystem supporting file locks, atomic rename, and file/directory
 fsync. Network shares and multiple processes sharing a directory are unsupported.

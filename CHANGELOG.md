@@ -11,6 +11,8 @@ versioning; release tags and binaries expose the exact build commit and date.
   next write. Concurrent requests preserve replay and expected-version checks.
 - Bound standalone foreground work during index maintenance. Materialize graphs
   on demand when the persisted index cannot serve a read.
+- Hand off oversized committed graphs to in-flight reader loads without
+  retaining them in the reader cache.
 - Reduce standalone WAL group wait time, and retain the published graph and
   receipt formats for existing 2.7.3 directories.
 - Reduce work in materialized queries, graph scans, JSON responses and local

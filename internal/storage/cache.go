@@ -76,10 +76,11 @@ func (e cacheEntry) lastAccessTime() time.Time {
 }
 
 type cacheLoad struct {
-	done     chan struct{}
-	err      error
-	uncached cacheEntry
-	bypass   bool
+	done      chan struct{}
+	err       error
+	uncached  cacheEntry
+	bypass    bool
+	published *cacheEntry
 
 	minVersion           int64
 	phaseCtx             context.Context
@@ -275,6 +276,14 @@ func (c *ReaderCache) load(ctx context.Context, tenantID string, minVersion int6
 		}
 		if done {
 			return g, manifest, nil
+		}
+		if load.bypass && load.uncached.manifest.Version >= minVersion {
+			if err := ctx.Err(); err != nil {
+				return nil, Manifest{}, err
+			}
+			c.recordCache(tenantID, "miss_uncached")
+			c.recordVisible(tenantID, load.uncached.manifest.Version)
+			return cacheEntryGraph(load.uncached, shared)
 		}
 	}
 }
