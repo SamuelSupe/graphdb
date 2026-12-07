@@ -36,7 +36,10 @@ const (
 	parquetManifestColumnWriterFence
 	parquetManifestColumnWriterFenceEpoch
 	parquetManifestColumnDataHash
+	parquetManifestColumnLegacyEntityMergeThrough
 )
+
+const manifestLegacyEntityMergeColumn = "legacy_entity_merge_through"
 
 const (
 	manifestRowKindMetadata      = "metadata"
@@ -55,7 +58,11 @@ func marshalParquetManifest(ctx context.Context, manifest Manifest) ([]byte, err
 	segmentCount := int64(len(normalized.CommitSegments))
 	commitKeyCount := int64(len(normalized.CommitKeys))
 
-	return parquetio.WriteRecordTable(ctx, parquetManifestArrowSchema(), nil, true, func(builder *array.RecordBuilder) error {
+	schema := parquetManifestArrowSchema()
+	if normalized.LegacyEntityMergeThrough != 0 {
+		schema = parquetManifestSchemaWithLegacyMerge
+	}
+	return parquetio.WriteRecordTable(ctx, schema, nil, true, func(builder *array.RecordBuilder) error {
 		rowCount := len(normalized.CommitSegments) + len(normalized.CommitKeys)
 		if rowCount == 0 {
 			rowCount = 1
@@ -84,6 +91,10 @@ func marshalParquetManifest(ctx context.Context, manifest Manifest) ([]byte, err
 		bWriterFence := builder.Field(parquetManifestColumnWriterFence).(*array.StringBuilder)
 		bWriterFenceEpoch := builder.Field(parquetManifestColumnWriterFenceEpoch).(*array.Int64Builder)
 		bDataHash := builder.Field(parquetManifestColumnDataHash).(*array.StringBuilder)
+		var bLegacyMergeThrough *array.Int64Builder
+		if normalized.LegacyEntityMergeThrough != 0 {
+			bLegacyMergeThrough = builder.Field(parquetManifestColumnLegacyEntityMergeThrough).(*array.Int64Builder)
+		}
 
 		appendRow := func(kind string, ordinal int, commitKey string, segment CommitSegmentRef) {
 			bLayoutVersion.Append(layoutVersion)
@@ -109,6 +120,9 @@ func marshalParquetManifest(ctx context.Context, manifest Manifest) ([]byte, err
 			bWriterFence.Append(normalized.WriterFence)
 			bWriterFenceEpoch.Append(normalized.WriterFenceEpoch)
 			bDataHash.Append(normalized.DataHash)
+			if bLegacyMergeThrough != nil {
+				bLegacyMergeThrough.Append(normalized.LegacyEntityMergeThrough)
+			}
 		}
 
 		if len(normalized.CommitSegments) == 0 && len(normalized.CommitKeys) == 0 {
@@ -178,6 +192,9 @@ func decodeParquetManifest(ctx context.Context, data []byte) (Manifest, error) {
 				}
 				if columns.dataHash != nil {
 					manifest.DataHash = strings.Clone(columns.dataHash.Value(i))
+				}
+				if columns.legacyMergeThrough != nil {
+					manifest.LegacyEntityMergeThrough = columns.legacyMergeThrough.Value(i)
 				}
 				expectedHash = strings.Clone(columns.contentHash.Value(i))
 				segmentCount = columns.commitSegmentCount.Value(i)
@@ -253,6 +270,7 @@ type parquetManifestColumnSet struct {
 	writerFence         *array.String
 	writerFenceEpoch    *array.Int64
 	dataHash            *array.String
+	legacyMergeThrough  *array.Int64
 }
 
 func parquetManifestColumns(batch arrow.RecordBatch) (parquetManifestColumnSet, error) {
@@ -333,6 +351,11 @@ func parquetManifestColumns(batch arrow.RecordBatch) (parquetManifestColumnSet, 
 			return columns, err
 		}
 	}
+	if batch.NumCols() > int64(parquetManifestColumnLegacyEntityMergeThrough) {
+		if columns.legacyMergeThrough, err = parquetio.Int64Column(batch, parquetManifestColumnLegacyEntityMergeThrough, manifestLegacyEntityMergeColumn); err != nil {
+			return columns, err
+		}
+	}
 	return columns, nil
 }
 
@@ -361,6 +384,10 @@ var cachedParquetManifestSchema = arrow.NewSchema([]arrow.Field{
 	{Name: "writer_fence_epoch", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
 	{Name: "data_hash", Type: arrow.BinaryTypes.String, Nullable: false},
 }, nil)
+
+var parquetManifestSchemaWithLegacyMerge = arrow.NewSchema(append(cachedParquetManifestSchema.Fields(),
+	arrow.Field{Name: manifestLegacyEntityMergeColumn, Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+), nil)
 
 func parquetManifestArrowSchema() *arrow.Schema {
 	return cachedParquetManifestSchema
@@ -392,6 +419,9 @@ func manifestRowMatchesMetadata(manifest Manifest, expectedUpdatedAt string, col
 	if columns.dataHash != nil && manifest.DataHash != columns.dataHash.Value(row) {
 		return false
 	}
+	if columns.legacyMergeThrough != nil && manifest.LegacyEntityMergeThrough != columns.legacyMergeThrough.Value(row) {
+		return false
+	}
 	rowUpdatedAt := columns.updatedAt.Value(row)
 	return expectedUpdatedAt == rowUpdatedAt ||
 		parquetio.FormatTime(manifest.UpdatedAt) == parquetio.FormatTime(parquetio.ParseTime(rowUpdatedAt))
@@ -399,6 +429,9 @@ func manifestRowMatchesMetadata(manifest Manifest, expectedUpdatedAt string, col
 
 func manifestContentHash(manifest Manifest) (string, error) {
 	normalized := normalizeManifestForParquet(manifest)
+	if boundary := normalized.LegacyEntityMergeThrough; boundary != 0 && (boundary < 0 || boundary > normalized.Version) {
+		return "", fmt.Errorf("invalid legacy entity merge boundary %d at manifest version %d", normalized.LegacyEntityMergeThrough, normalized.Version)
+	}
 	parts := []string{
 		formatInt64ForHash(int64(normalized.LayoutVersion)),
 		normalized.TenantID,
@@ -419,6 +452,9 @@ func manifestContentHash(manifest Manifest) (string, error) {
 	}
 	if normalized.DataHash != "" {
 		parts = append(parts, normalized.DataHash)
+	}
+	if normalized.LegacyEntityMergeThrough > 0 {
+		parts = append(parts, manifestLegacyEntityMergeColumn, formatInt64ForHash(normalized.LegacyEntityMergeThrough))
 	}
 	for _, segment := range normalized.CommitSegments {
 		parts = append(parts,

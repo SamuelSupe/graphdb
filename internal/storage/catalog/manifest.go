@@ -19,6 +19,9 @@ type Manifest struct {
 	WriterFence        string             `json:"-"`
 	WriterFenceEpoch   int64              `json:"-"`
 	DataHash           string             `json:"-"`
+	// LegacyEntityMergeThrough records the last version using the old entity
+	// source ownership rules. Zero means there is no recorded boundary.
+	LegacyEntityMergeThrough int64 `json:"-"`
 }
 
 type CommitSegmentRef struct {

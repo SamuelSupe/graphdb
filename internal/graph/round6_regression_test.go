@@ -84,7 +84,7 @@ func TestRound6EntityAndEdgeMergeSuppressedOrderDeterministic(t *testing.T) {
 
 	wantEntityFields := []string{"a_field", "b_field", "m_field", "z_field"}
 	for i := 0; i < 20; i++ {
-		_, report := mergeEntityForUpsert(existingEntity, incomingEntity, "e1", nil, 2, now.Add(time.Second))
+		_, report := mergeEntityForUpsert(existingEntity, incomingEntity, "e1", nil, 2, now.Add(time.Second), false)
 		got := make([]string, 0, len(report.Suppressed))
 		for _, c := range report.Suppressed {
 			got = append(got, c.Field)

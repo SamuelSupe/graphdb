@@ -14,14 +14,19 @@ type preparedEntityUpsert struct {
 	suppressed []FieldConflict
 }
 
+type entityUpsertOptions struct {
+	fieldsPrepared    bool
+	legacyEntityMerge bool
+}
+
 func (g *Graph) prepareEntityUpsert(
 	entity Entity,
 	fieldSpecsByKind map[string]map[string]FieldSpec,
 	version int64,
 	updatedAt time.Time,
-	fieldsPrepared bool,
+	options entityUpsertOptions,
 ) (preparedEntityUpsert, error) {
-	normalized, err := normalizeEntityWithOptions(entity, fieldsPrepared)
+	normalized, err := normalizeEntityWithOptions(entity, options.fieldsPrepared)
 	if err != nil {
 		return preparedEntityUpsert{}, err
 	}
@@ -69,6 +74,7 @@ func (g *Graph) prepareEntityUpsert(
 			fields,
 			version,
 			updatedAt,
+			options.legacyEntityMerge,
 		)
 		if err := g.applyEntitySchemaWithSpecs(&normalized, fields); err != nil {
 			return preparedEntityUpsert{}, err

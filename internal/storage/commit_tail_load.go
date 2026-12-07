@@ -21,6 +21,7 @@ func (s *TenantStore) applyCommitTail(
 	tenantID string,
 	keys []string,
 	g *graph.Graph,
+	legacyEntityMergeThrough int64,
 ) ([]commitSegmentItem, int, error) {
 	if len(keys) == 0 {
 		return nil, 0, nil
@@ -98,7 +99,7 @@ func (s *TenantStore) applyCommitTail(
 				group.Wait()
 				return items, applied, errTenantCommitMismatch(tenantID, key, result.commit.TenantID)
 			}
-			if err := applyManifestCommit(g, key, result.commit); err != nil {
+			if err := applyManifestCommit(g, key, result.commit, legacyEntityMergeThrough); err != nil {
 				cancel()
 				close(jobs)
 				group.Wait()

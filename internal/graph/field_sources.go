@@ -21,7 +21,7 @@ func stampFieldSources(entity *Entity, version int64, updatedAt time.Time) {
 	}
 }
 
-func mergeEntityForUpsert(existing Entity, incoming Entity, targetID string, fieldSpecs map[string]FieldSpec, version int64, updatedAt time.Time) (Entity, ApplyReport) {
+func mergeEntityForUpsert(existing Entity, incoming Entity, targetID string, fieldSpecs map[string]FieldSpec, version int64, updatedAt time.Time, legacyEntityMerge bool) (Entity, ApplyReport) {
 	merged := copyEntity(existing)
 	backfillFieldSources(&merged)
 	incomingOwner := writeOwnerFromEntity(incoming, version, updatedAt)
@@ -52,10 +52,8 @@ func mergeEntityForUpsert(existing Entity, incoming Entity, targetID string, fie
 			continue
 		}
 		if isEmptyFieldValue(current) {
-			if !isEmptyFieldValue(value) {
-				merged.Fields[field] = copyAny(value)
-				setFieldSource(&merged, field, fieldOwner)
-			} else if incomingCanOverwrite(fieldSourceOrEntityOwner(merged, field), fieldOwner) {
+			if legacyEntityMerge || !isEmptyFieldValue(value) ||
+				incomingCanOverwrite(fieldSourceOrEntityOwner(merged, field), fieldOwner) {
 				merged.Fields[field] = copyAny(value)
 				setFieldSource(&merged, field, fieldOwner)
 			}
@@ -120,7 +118,7 @@ func mergeEntityForUpsert(existing Entity, incoming Entity, targetID string, fie
 	merged.SourceRank = maxInt(existing.SourceRank, incoming.SourceRank)
 	merged.Source = firstNonEmpty(existing.Source, incoming.Source)
 	merged.ExternalID = firstNonEmpty(existing.ExternalID, incoming.ExternalID)
-	if merged.ExistenceSource == nil || incomingCanOverwrite(*merged.ExistenceSource, incomingOwner) {
+	if !legacyEntityMerge && (merged.ExistenceSource == nil || incomingCanOverwrite(*merged.ExistenceSource, incomingOwner)) {
 		ownerCopy := incomingOwner
 		merged.ExistenceSource = &ownerCopy
 	}

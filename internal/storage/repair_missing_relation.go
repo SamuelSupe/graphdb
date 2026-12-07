@@ -95,7 +95,7 @@ func (s *TenantStore) loadManifestGraphDroppingMissingRelationTypeEdges(
 			return loadedGraph{}, dropped, err
 		}
 		for _, item := range items {
-			removed, err := applyManifestCommitDroppingMissingRelationTypeEdges(g, item.Key, item.Commit)
+			removed, err := applyManifestCommitDroppingMissingRelationTypeEdges(g, item.Key, item.Commit, manifest.LegacyEntityMergeThrough)
 			dropped = append(dropped, removed...)
 			if err != nil {
 				return loadedGraph{}, dropped, err
@@ -113,7 +113,7 @@ func (s *TenantStore) loadManifestGraphDroppingMissingRelationTypeEdges(
 		if commit.TenantID != tenantID {
 			return loadedGraph{}, dropped, errTenantCommitMismatch(tenantID, commitKey, commit.TenantID)
 		}
-		removed, err := applyManifestCommitDroppingMissingRelationTypeEdges(g, commitKey, commit)
+		removed, err := applyManifestCommitDroppingMissingRelationTypeEdges(g, commitKey, commit, manifest.LegacyEntityMergeThrough)
 		dropped = append(dropped, removed...)
 		if err != nil {
 			return loadedGraph{}, dropped, err
@@ -137,7 +137,7 @@ func (s *TenantStore) loadManifestGraphDroppingMissingRelationTypeEdges(
 	}, uniqueDroppedEdges(dropped), nil
 }
 
-func applyManifestCommitDroppingMissingRelationTypeEdges(g *graph.Graph, commitKey string, commit graph.Commit) ([]graph.Edge, error) {
+func applyManifestCommitDroppingMissingRelationTypeEdges(g *graph.Graph, commitKey string, commit graph.Commit, legacyEntityMergeThrough int64) ([]graph.Edge, error) {
 	if err := validateCommitObjectIdentity(commitKey, commit); err != nil {
 		return nil, err
 	}
@@ -152,7 +152,7 @@ func applyManifestCommitDroppingMissingRelationTypeEdges(g *graph.Graph, commitK
 			commitKey,
 		)
 	}
-	return g.ApplyCommitInPlaceForStorageDroppingMissingRelationTypeEdges(commit)
+	return g.ApplyCommitInPlaceForStorageDroppingMissingRelationTypeEdges(commit, commit.Version <= legacyEntityMergeThrough)
 }
 
 func uniqueDroppedEdges(edges []graph.Edge) []graph.Edge {
@@ -248,6 +248,7 @@ func (s *TenantStore) repairMissingRelationTypeEdges(ctx context.Context, tenant
 	manifest.SnapshotKey = snapshotKey
 	manifest.SnapshotCatalogKey = catalog.Key
 	manifest.SnapshotVersion = repairVersion
+	manifest.LegacyEntityMergeThrough = 0
 	manifest.CommitSegments = nil
 	manifest.CommitKeys = nil
 	manifest.UpdatedAt = time.Now().UTC()

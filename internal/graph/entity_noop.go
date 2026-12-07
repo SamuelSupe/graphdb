@@ -46,7 +46,7 @@ func (g *Graph) PreviewStorageEntityNoop(commit Commit) (ApplyReport, bool, erro
 			fieldSpecsByKind,
 			commit.Version,
 			now,
-			false,
+			entityUpsertOptions{},
 		)
 		if err != nil {
 			return ApplyReport{}, false, err

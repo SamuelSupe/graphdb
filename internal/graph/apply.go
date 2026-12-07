@@ -123,7 +123,7 @@ func (g *Graph) ApplyCommitBatchStorageCopyWithOptions(commits []Commit, options
 			fieldsPrepared = true
 		}
 		next.Version = commit.Version
-		report, err := next.applyMutations(commit, fieldsPrepared)
+		report, err := next.applyMutations(commit, entityUpsertOptions{fieldsPrepared: fieldsPrepared})
 		if err != nil {
 			return nil, reports, fmt.Errorf("%w: commit %d: %v", ErrBatchApplyRequiresIsolation, index, err)
 		}
@@ -142,6 +142,12 @@ func (g *Graph) ApplyCommitBatchStorageCopyWithOptions(commits []Commit, options
 // ApplyCommitInPlaceForStorage replays a commit into a private graph being
 // loaded from storage. The caller must discard the graph when an error occurs.
 func (g *Graph) ApplyCommitInPlaceForStorage(commit Commit) error {
+	return g.ReplayCommitInPlaceForStorage(commit, false)
+}
+
+// ReplayCommitInPlaceForStorage optionally replays entity upserts with the
+// source ownership rules in use before v2.7.0.
+func (g *Graph) ReplayCommitInPlaceForStorage(commit Commit, legacyEntityMerge bool) error {
 	if commit.Version <= g.Version {
 		return fmt.Errorf("commit version %d must be greater than graph version %d", commit.Version, g.Version)
 	}
@@ -149,14 +155,14 @@ func (g *Graph) ApplyCommitInPlaceForStorage(commit Commit) error {
 		return err
 	}
 	g.Version = commit.Version
-	_, err := g.applyMutations(commit, false)
+	_, err := g.applyMutations(commit, entityUpsertOptions{legacyEntityMerge: legacyEntityMerge})
 	return err
 }
 
 // ApplyCommitInPlaceForStorageDroppingMissingRelationTypeEdges is reserved for
 // explicit data-loss repair. Invalid edge upserts are omitted while every other
 // mutation in the commit is replayed normally.
-func (g *Graph) ApplyCommitInPlaceForStorageDroppingMissingRelationTypeEdges(commit Commit) ([]Edge, error) {
+func (g *Graph) ApplyCommitInPlaceForStorageDroppingMissingRelationTypeEdges(commit Commit, legacyEntityMerge bool) ([]Edge, error) {
 	available := make(map[string]struct{}, len(g.RelationTypes)+len(commit.Mutations.UpsertRelationTypes))
 	for name := range g.RelationTypes {
 		available[name] = struct{}{}
@@ -185,7 +191,7 @@ func (g *Graph) ApplyCommitInPlaceForStorageDroppingMissingRelationTypeEdges(com
 		kept = append(kept, edge)
 	}
 	commit.Mutations.UpsertEdges = kept
-	if err := g.ApplyCommitInPlaceForStorage(commit); err != nil {
+	if err := g.ReplayCommitInPlaceForStorage(commit, legacyEntityMerge); err != nil {
 		return nil, err
 	}
 	return dropped, nil
@@ -206,7 +212,7 @@ func (g *Graph) applyCommitToCopy(clone *Graph, commit Commit, options ApplyOpti
 		fieldsPrepared = true
 	}
 	clone.Version = commit.Version
-	report, err := clone.applyMutations(commit, fieldsPrepared)
+	report, err := clone.applyMutations(commit, entityUpsertOptions{fieldsPrepared: fieldsPrepared})
 	if err != nil {
 		return nil, ApplyReport{}, err
 	}
@@ -215,7 +221,7 @@ func (g *Graph) applyCommitToCopy(clone *Graph, commit Commit, options ApplyOpti
 	return clone, report, nil
 }
 
-func (g *Graph) applyMutations(commit Commit, fieldsPrepared bool) (ApplyReport, error) {
+func (g *Graph) applyMutations(commit Commit, entityOptions entityUpsertOptions) (ApplyReport, error) {
 	if err := g.useCommitIdentity(commit); err != nil {
 		return ApplyReport{}, err
 	}
@@ -350,7 +356,7 @@ func (g *Graph) applyMutations(commit Commit, fieldsPrepared bool) (ApplyReport,
 			fieldSpecsByKind,
 			commit.Version,
 			now,
-			fieldsPrepared,
+			entityOptions,
 		)
 		if err != nil {
 			return ApplyReport{}, err
@@ -438,7 +444,7 @@ func (g *Graph) applyMutations(commit Commit, fieldsPrepared bool) (ApplyReport,
 			affected,
 			affectedEdges,
 			&report.Suppressed,
-			fieldsPrepared,
+			entityOptions.fieldsPrepared,
 		); err != nil {
 			return ApplyReport{}, err
 		}

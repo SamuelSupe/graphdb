@@ -18,6 +18,7 @@ func (s *TenantStore) applyCommitSegments(
 	tenantID string,
 	refs []CommitSegmentRef,
 	g *graph.Graph,
+	legacyEntityMergeThrough int64,
 ) (int, error) {
 	if len(refs) == 0 {
 		return 0, nil
@@ -83,7 +84,7 @@ func (s *TenantStore) applyCommitSegments(
 				break
 			}
 			for _, item := range items {
-				if err := applyManifestCommit(g, item.Key, item.Commit); err != nil {
+				if err := applyManifestCommit(g, item.Key, item.Commit, legacyEntityMergeThrough); err != nil {
 					cancel()
 					close(jobs)
 					group.Wait()

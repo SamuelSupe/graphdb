@@ -13,6 +13,8 @@ import (
 
 const manifestObjectMissingReloads = 2
 
+var errGraphContentHashMismatch = errors.New("graph content hash mismatch")
+
 func (s *TenantStore) Load(ctx context.Context, tenantID string) (*graph.Graph, Manifest, error) {
 	if err := ValidateTenantID(tenantID); err != nil {
 		return nil, Manifest{}, err
@@ -96,6 +98,12 @@ func (s *TenantStore) advanceGraphToManifest(ctx context.Context, tenantID strin
 		reason = "snapshot_advanced"
 		return nil, false, nil
 	}
+	if target.LegacyEntityMergeThrough == 0 && baseManifest.LegacyEntityMergeThrough > target.SnapshotVersion {
+		// The base needed legacy replay. Resolve an unmarked newer head from
+		// its own snapshot and hash before letting a writer reuse the graph.
+		reason = "legacy_replay_boundary_missing"
+		return nil, false, nil
+	}
 	cloneStarted := time.Now()
 	advanced = base.Clone()
 	cloneDuration = time.Since(cloneStarted)
@@ -114,7 +122,7 @@ func (s *TenantStore) advanceGraphToManifest(ctx context.Context, tenantID strin
 				return nil, false, nil
 			}
 			before := advanced.Version
-			if applyErr := applyManifestCommit(advanced, item.Key, item.Commit); applyErr != nil {
+			if applyErr := applyManifestCommit(advanced, item.Key, item.Commit, target.LegacyEntityMergeThrough); applyErr != nil {
 				return nil, false, applyErr
 			}
 			if advanced.Version > before {
@@ -141,7 +149,7 @@ func (s *TenantStore) advanceGraphToManifest(ctx context.Context, tenantID strin
 			return nil, false, nil
 		}
 		before := advanced.Version
-		if applyErr := applyManifestCommit(advanced, commitKey, commit); applyErr != nil {
+		if applyErr := applyManifestCommit(advanced, commitKey, commit, target.LegacyEntityMergeThrough); applyErr != nil {
 			return nil, false, applyErr
 		}
 		if advanced.Version > before {
@@ -152,7 +160,16 @@ func (s *TenantStore) advanceGraphToManifest(ctx context.Context, tenantID strin
 		reason = "commit_gap"
 		return nil, false, nil
 	}
-	if _, err := advanced.ContentFingerprint(); err != nil {
+	if hasGraphContentHash(target) {
+		digest, err := advanced.ContentHash()
+		if err != nil {
+			return nil, false, err
+		}
+		if digest != target.DataHash {
+			reason = "content_hash_mismatch"
+			return nil, false, nil
+		}
+	} else if _, err := advanced.ContentFingerprint(); err != nil {
 		return nil, false, err
 	}
 	available = true
@@ -256,7 +273,35 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 		}
 		endStorageSpan(span, err)
 	}()
+
+	loaded, err = s.replayManifestGraph(ctx, tenantID, manifest, meta)
+	if !errors.Is(err, errGraphContentHashMismatch) || manifest.LegacyEntityMergeThrough != 0 ||
+		manifestCommitTailLength(manifest) == 0 {
+		return loaded, err
+	}
+
+	// Old writers did not mark their source ownership rules. Try those rules
+	// only after verifying that replay with the current rules diverges. The
+	// retry must pass the original hash before the boundary can be carried
+	// forward by a writer. Both attempts start from the same snapshot.
+	manifest.LegacyEntityMergeThrough = manifest.Version
+	legacy, legacyErr := s.replayManifestGraph(ctx, tenantID, manifest, meta)
+	if legacyErr != nil {
+		if ctx.Err() != nil {
+			return loadedGraph{}, ctx.Err()
+		}
+		if errors.Is(legacyErr, ErrNotFound) {
+			return loadedGraph{}, legacyErr
+		}
+		return loadedGraph{}, err
+	}
+	span.SetAttributes(attribute.Int64("graphdb.manifest.legacy_entity_merge_through", manifest.LegacyEntityMergeThrough))
+	return legacy, nil
+}
+
+func (s *TenantStore) replayManifestGraph(ctx context.Context, tenantID string, manifest Manifest, meta ObjectMeta) (loadedGraph, error) {
 	g := graph.New()
+	var err error
 	if manifest.SnapshotCatalogKey != "" {
 		snapshotCtx, snapshotSpan := startStorageSpan(ctx, "graphdb.storage.load_snapshot_catalog",
 			tenantTraceAttr(tenantID),
@@ -368,7 +413,7 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 		attribute.Int("graphdb.commit_segments.load_concurrency", s.commitSegmentLoadConcurrency()),
 	)
 	segmentItems, err := s.applyCommitSegments(
-		segmentsCtx, tenantID, manifest.CommitSegments, g,
+		segmentsCtx, tenantID, manifest.CommitSegments, g, manifest.LegacyEntityMergeThrough,
 	)
 	segmentsSpan.SetAttributes(attribute.Int("graphdb.commit_segments.items", segmentItems))
 	endStorageSpan(segmentsSpan, err)
@@ -382,7 +427,7 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 		attribute.Int("graphdb.commit_keys.load_concurrency", min(commitTailLoadConcurrency, len(manifest.CommitKeys))),
 	)
 	looseCommits, appliedCommits, err := s.applyCommitTail(
-		commitsCtx, tenantID, manifest.CommitKeys, g,
+		commitsCtx, tenantID, manifest.CommitKeys, g, manifest.LegacyEntityMergeThrough,
 	)
 	commitsSpan.SetAttributes(attribute.Int("graphdb.commit_keys.applied", appliedCommits))
 	endStorageSpan(commitsSpan, err)
@@ -395,13 +440,13 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 	}
 	// Legacy heads may have an empty digest or a different hash algorithm.
 	var logicalBytes int64
-	if strings.HasPrefix(manifest.DataHash, graph.ContentHashAlgorithm+":") {
+	if hasGraphContentHash(manifest) {
 		digest, size, err := g.ContentHashWithLogicalSize()
 		if err != nil {
 			return loadedGraph{}, err
 		}
 		if digest != manifest.DataHash {
-			return loadedGraph{}, fmt.Errorf("graph content hash mismatch for tenant %q at version %d", tenantID, manifest.Version)
+			return loadedGraph{}, fmt.Errorf("%w for tenant %q at version %d", errGraphContentHashMismatch, tenantID, manifest.Version)
 		}
 		logicalBytes = size
 	}
@@ -416,6 +461,10 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 		),
 		CommitTail: commitTail,
 	}, nil
+}
+
+func hasGraphContentHash(manifest Manifest) bool {
+	return strings.HasPrefix(manifest.DataHash, graph.ContentHashAlgorithm+":")
 }
 
 func sameManifestReadSet(a, b Manifest) bool {
@@ -436,7 +485,7 @@ func sameManifestReadSet(a, b Manifest) bool {
 	return true
 }
 
-func applyManifestCommit(g *graph.Graph, commitKey string, commit graph.Commit) error {
+func applyManifestCommit(g *graph.Graph, commitKey string, commit graph.Commit, legacyEntityMergeThrough int64) error {
 	if err := validateCommitObjectIdentity(commitKey, commit); err != nil {
 		return err
 	}
@@ -446,5 +495,5 @@ func applyManifestCommit(g *graph.Graph, commitKey string, commit graph.Commit) 
 	if commit.Version != g.Version+1 {
 		return fmt.Errorf("non-contiguous commit version %d after graph version %d in %q", commit.Version, g.Version, commitKey)
 	}
-	return g.ApplyCommitInPlaceForStorage(commit)
+	return g.ReplayCommitInPlaceForStorage(commit, commit.Version <= legacyEntityMergeThrough)
 }
