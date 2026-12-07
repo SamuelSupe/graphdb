@@ -105,7 +105,7 @@ func (s *entityPageVisitSession) visitPage(ctx context.Context, spec EntityPageS
 		return false, false, nil
 	}
 	s.store.putCachedIndexObject("entity_page", s.tenantID, s.version, key, spec.ContentHash, spec.SchemaHash, loaded.data, loaded.meta)
-	s.store.putCachedEntityPage(s.tenantID, s.version, key, spec.ContentHash, spec.SchemaHash, loaded.page, loaded.meta.ETag)
+	s.store.putOwnedCachedEntityPage(s.tenantID, s.version, key, spec.ContentHash, spec.SchemaHash, loaded.page, loaded.meta.ETag)
 	return true, false, visit(loaded.page)
 }
 

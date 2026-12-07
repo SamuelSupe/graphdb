@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -110,6 +111,10 @@ type Config struct {
 	CoordinatorNamespace              string
 }
 
+func defaultParquetDecodeMaxConcurrent() int {
+	return min(8, max(4, runtime.GOMAXPROCS(0)))
+}
+
 func Load() (Config, error) {
 	backup, err := loadBackupConfig()
 	if err != nil {
@@ -151,7 +156,7 @@ func Load() (Config, error) {
 		ReadQueueTimeout:                  500 * time.Millisecond,
 		ReadObjectMaxConcurrent:           128,
 		ReadObjectSingleflight:            true,
-		ParquetDecodeMaxConcurrent:        2,
+		ParquetDecodeMaxConcurrent:        defaultParquetDecodeMaxConcurrent(),
 		WriteMaxConcurrent:                32,
 		WriteMaxPerTenant:                 1,
 		WriteQueueTimeout:                 2 * time.Second,
@@ -190,7 +195,7 @@ func Load() (Config, error) {
 		ReaderCatchupTimeout:              2 * time.Second,
 		ReadinessTimeout:                  2 * time.Second,
 		ReaderIndexCacheEntries:           4096,
-		ReaderIndexCacheMaxBytes:          256 * 1024 * 1024,
+		ReaderIndexCacheMaxBytes:          384 * 1024 * 1024,
 		IndexEntityRecords:                false,
 		EntityPagePackMaxBytes:            32 * 1024 * 1024,
 		OTLPEndpoint:                      os.Getenv("GRAPHDB_OTLP_ENDPOINT"),

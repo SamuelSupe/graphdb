@@ -101,7 +101,7 @@ func TestWriteCacheAccountsVariableLengthPayload(t *testing.T) {
 	g.Entities.Set("host:large", graph.Entity{
 		ID:     "host:large",
 		Kind:   "host",
-		Fields: graph.Fields{"payload": strings.Repeat("x", 200*1024)},
+		Fields: graph.Fields{"payload": strings.Repeat("x", 300*1024)},
 	})
 	loaded := loadedGraph{Graph: g, Manifest: Manifest{Version: 1}}
 	if weight := normalizedWriteCacheBytes(loaded); weight <= store.MaxWriteCacheBytes {
@@ -110,6 +110,99 @@ func TestWriteCacheAccountsVariableLengthPayload(t *testing.T) {
 	store.setWriteCache("tenant-a", loaded)
 	if _, ok := store.getWriteCache("tenant-a"); ok {
 		t.Fatal("oversized variable-length graph should not be retained")
+	}
+}
+
+func TestWriterTakeoverPreservesPrewarmedReaderCacheAndRevalidatesExternalChanges(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	files, err := OpenFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedStore := NewTenantStore(files, "test")
+	if _, err := seedStore.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{
+		ID: "host:a", Kind: "host", Fields: graph.Fields{"state": "warm"},
+	}}}, CommitOptions{}); err != nil {
+		t.Fatalf("seed commit: %v", err)
+	}
+	_ = files.Close()
+
+	// Reopen the directory as a restarted process with a fresh InstanceID.
+	reopened, err := OpenFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	objects := newPathCountingStore(reopened)
+	store := NewTenantStore(reopened, "test")
+	store.Objects = objects
+	cache := NewReaderCache(store, time.Minute)
+	defer cache.Close()
+
+	// Prewarm ReaderCache with a read (equivalent to GET /v1/export/snapshot).
+	if err := cache.WithReadOnlyGraphAtLeast(ctx, "tenant-a", 0, func(g *graph.Graph, manifest Manifest) error {
+		if manifest.Version != 1 || g.Entities.At("host:a").Fields["state"] != "warm" {
+			return fmt.Errorf("unexpected prewarmed graph: version=%d", manifest.Version)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("prewarm read: %v", err)
+	}
+	objects.reset()
+
+	// First write takes over the writer lease from the old InstanceID.
+	result, err := store.Ingest(ctx, "tenant-a", IngestRequest{
+		Source:      "agent",
+		CollectorID: "collector-a",
+		BatchID:     "batch-takeover",
+		Items: []IngestItem{{
+			ExternalID: "host:b",
+			Entity:     &graph.Entity{ID: "host:b", Kind: "host", Fields: graph.Fields{"state": "after-takeover"}},
+		}},
+	})
+	if err != nil || result.Version != 2 {
+		t.Fatalf("takeover ingest = %+v, err=%v", result, err)
+	}
+	if got := objects.countContains("/commits/"); got != 0 {
+		t.Fatalf("takeover write reread %d commit objects instead of reusing prewarmed ReaderCache", got)
+	}
+	if version, ok := cache.CachedVersion("tenant-a"); !ok || version != 2 {
+		t.Fatalf("reader cache after takeover write = (%d, %v), want (2, true)", version, ok)
+	}
+
+	// Verify takeover still forces manifest revalidation when an external writer
+	// advances the manifest before this process takes over the lease.
+	shared := NewMemoryStore()
+	writerA := NewTenantStore(shared, "test")
+	if _, err := writerA.Commit(ctx, "tenant-b", graph.Mutations{UpsertEntities: []graph.Entity{{
+		ID: "host:1", Kind: "host",
+	}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	writerB := NewTenantStore(shared, "test")
+	cacheB := NewReaderCache(writerB, time.Minute)
+	defer cacheB.Close()
+	if _, manifest, err := cacheB.Load(ctx, "tenant-b"); err != nil || manifest.Version != 1 {
+		t.Fatalf("prewarm shared reader cache: version=%d err=%v", manifest.Version, err)
+	}
+	if _, err := writerA.Commit(ctx, "tenant-b", graph.Mutations{UpsertEntities: []graph.Entity{{
+		ID: "host:2", Kind: "host",
+	}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := expireWriterLeaseForTakeover(ctx, shared, "tenant-b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writerB.acquireWriterLease(ctx, "tenant-b"); err != nil {
+		t.Fatal(err)
+	}
+	g, manifest, err := cacheB.Load(ctx, "tenant-b")
+	if err != nil || manifest.Version != 2 {
+		t.Fatalf("reader cache after external update + takeover = version %d, err=%v, want 2", manifest.Version, err)
+	}
+	if _, ok := g.GetEntity("host:2"); !ok {
+		t.Fatal("revalidated graph after takeover missed externally committed entity")
 	}
 }
 

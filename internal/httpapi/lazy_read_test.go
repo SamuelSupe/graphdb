@@ -82,6 +82,26 @@ func TestHTTPQueryStreamUsesLazyPaginationWithoutLoadingGraph(t *testing.T) {
 	}
 }
 
+func TestHTTPQueryStreamSortedMatchUsesLazyReadWithoutLoadingGraph(t *testing.T) {
+	handler := lazyReadHandler(t)
+	body := query.Request{
+		Op:      "match",
+		Kind:    "host",
+		Where:   []query.Filter{{Field: "hostname", Op: "eq", Value: "app-01"}},
+		Sort:    []query.SortSpec{{Field: "hostname"}},
+		Project: []string{"hostname"},
+		Limit:   10,
+	}
+	rr := serveJSON(handler, "POST", "/v1/query/stream", "tenant-a", body)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("sorted stream = %d body=%s", rr.Code, rr.Body.String())
+	}
+	text := rr.Body.String()
+	if !strings.Contains(text, `"host:app-01"`) || !strings.Contains(text, `"done":true`) || strings.Contains(text, `us-east-1`) {
+		t.Fatalf("sorted lazy stream body=%s", text)
+	}
+}
+
 func TestHTTPQueryStreamLazyFlushesNDJSON(t *testing.T) {
 	handler := lazyReadHandler(t)
 	body := query.Request{

@@ -11,7 +11,7 @@ import (
 )
 
 const minimumWriteCacheBytes = int64(4 * 1024)
-const writeCacheLogicalBytesMultiplier = int64(8)
+const writeCacheLogicalBytesMultiplier = int64(4)
 
 func (s *TenantStore) loadForWriteLocked(ctx context.Context, tenantID string) (loaded loadedGraph, err error) {
 	// Publication must be able to load its base graph while cold query scans
@@ -92,13 +92,27 @@ func (s *TenantStore) readerGraphForWrite(tenantID string, manifest Manifest, me
 			continue
 		}
 		loaded := loadedGraph{Graph: entry.graph, Manifest: entry.manifest, Meta: entry.meta}
-		if cachedManifestMatches(loaded, manifest, meta) {
+		matched := cachedManifestMatches(loaded, manifest, meta)
+		if !matched {
+			// Writer lease takeover updates only the manifest's WriterFence and
+			// ETag via publishWriterFence while keeping the exact same read set
+			// and logical graph digest. Adopt the freshly fetched manifest/meta
+			// so subsequent CAS publication preserves the new fence.
+			matched = sameManifestReadSet(entry.manifest, manifest) &&
+				entry.manifest.TenantID == manifest.TenantID &&
+				entry.manifest.HeadCommitID == manifest.HeadCommitID &&
+				entry.manifest.DataHash != "" &&
+				entry.manifest.DataHash == manifest.DataHash
+		}
+		if matched {
 			// A legacy manifest can carry an older hash format; the writer's
 			// loaded graph uses the current logical hash, just like a disk load.
 			dataHash, err := entry.graph.ContentHash()
 			if err != nil {
 				continue
 			}
+			loaded.Manifest = manifest
+			loaded.Meta = meta
 			loaded.DataHash = dataHash
 			loaded.CacheBytes = normalizedWriteCacheBytes(loaded)
 			return loaded, true

@@ -53,7 +53,8 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 	oversized := deferOversized && bytes > s.backgroundIndexByteLimit()
 	s.indexUpdateMu.Lock()
 	maintenance := s.localIndexMaintenance[tenantID] > 0
-	deferred := maintenance || oversized
+	deferredTail := deferOversized && s.indexDeferredTails[tenantID] != nil
+	deferred := maintenance || oversized || deferredTail
 	if pending := s.pendingIngestIndexes[tenantID]; pending != nil && pending.fence == work.fence && s.indexUpdateTails[tenantID] == pending.done {
 		if pending.deferred && (deferred || pending.maintenanceDone != nil) {
 			started := time.Now()
@@ -119,6 +120,10 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 	s.indexUpdateTails[tenantID] = work.done
 	if work.deferred {
 		s.indexUnreservedTails[tenantID] = work.done
+		if s.indexDeferredTails == nil {
+			s.indexDeferredTails = make(map[string]chan struct{})
+		}
+		s.indexDeferredTails[tenantID] = work.done
 	}
 	if s.pendingIngestIndexes == nil {
 		s.pendingIngestIndexes = make(map[string]*commitIndexUpdate)

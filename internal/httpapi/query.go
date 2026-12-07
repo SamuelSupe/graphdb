@@ -211,9 +211,10 @@ func (s *Server) executeQueryStream(w http.ResponseWriter, r *http.Request, tena
 	var response query.Response
 	if err == nil {
 		var handled bool
-		response, handled, err = s.tryLazyQueryStreamAdmitted(&stream, r, tenantID, request, target)
+		var skipLazy bool
+		response, handled, skipLazy, err = s.tryLazyQueryStreamAdmitted(&stream, r, tenantID, request, target)
 		if !handled {
-			response, err = s.executeQueryAdmittedWithTarget(r, tenantID, request, target, true)
+			response, err = s.executeQueryAdmittedWithTarget(r, tenantID, request, target, skipLazy)
 			if err == nil {
 				err = encodeMaterializedQueryStream(&stream, r, response)
 			}
@@ -250,7 +251,7 @@ func encodeMaterializedQueryStream(stream *queryStreamWriter, r *http.Request, r
 	return err
 }
 
-func (s *Server) tryLazyQueryStreamAdmitted(stream *queryStreamWriter, r *http.Request, tenantID string, request query.Request, target readTarget) (response query.Response, handled bool, resultErr error) {
+func (s *Server) tryLazyQueryStreamAdmitted(stream *queryStreamWriter, r *http.Request, tenantID string, request query.Request, target readTarget) (response query.Response, handled bool, skipLazy bool, resultErr error) {
 	ctx, span := startAPIPhase(r.Context(), "execute_lazy_stream")
 	if span != nil {
 		span.SetAttributes(append([]attribute.KeyValue{
@@ -268,7 +269,7 @@ func (s *Server) tryLazyQueryStreamAdmitted(stream *queryStreamWriter, r *http.R
 
 	options, version, ok := s.Store.SelectQueryRead(r.Context(), tenantID, request, target.TargetVersion, target.ManifestVersion, s.cachedMaterializedQueryAvailable(tenantID, target))
 	if !ok {
-		return response, false, nil
+		return response, false, true, nil
 	}
 	g := graph.New()
 	g.Version = version
@@ -298,15 +299,19 @@ func (s *Server) tryLazyQueryStreamAdmitted(stream *queryStreamWriter, r *http.R
 		return stream.write(r.Context(), item)
 	})
 	if !ok {
-		return query.Response{}, false, nil
+		// Streaming lazy execution declined (for example, sorted or aggregated
+		// match, or a non-match op), but SelectQueryRead already confirmed lazy
+		// index execution is eligible. Let the buffered path use lazy indexes
+		// instead of forcing a full materialized graph load.
+		return query.Response{}, false, false, nil
 	}
 	if !stream.started && errors.Is(err, query.ErrIndexUnavailable) {
 		if !errors.Is(err, query.ErrMaterializedFallback) {
 			s.Store.MarkQueryIndexUnavailable(tenantID, version)
 		}
-		return query.Response{}, false, nil
+		return query.Response{}, false, true, nil
 	}
-	return response, true, err
+	return response, true, true, err
 }
 
 type queryStreamWriter struct {

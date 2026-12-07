@@ -855,3 +855,17 @@ func TestDefaultStreamSnapshotsRetainsExplicitCompatibilityOptOut(t *testing.T) 
 		t.Fatalf("explicit compatibility setting lost: %+v %v", cfg.Raft, err)
 	}
 }
+
+func TestDefaultParquetDecodeMaxConcurrentLeavesBulkCapacity(t *testing.T) {
+	setLocalConfigEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ParquetDecodeMaxConcurrent < 4 || cfg.ParquetDecodeMaxConcurrent > 8 {
+		t.Fatalf("default ParquetDecodeMaxConcurrent = %d, want in [4, 8]", cfg.ParquetDecodeMaxConcurrent)
+	}
+	if cfg.ParquetDecodeMaxConcurrent != defaultParquetDecodeMaxConcurrent() {
+		t.Fatalf("default ParquetDecodeMaxConcurrent = %d, want %d", cfg.ParquetDecodeMaxConcurrent, defaultParquetDecodeMaxConcurrent())
+	}
+}

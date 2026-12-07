@@ -105,7 +105,14 @@ func (s *TenantStore) ConfigureIndexObjectCache(config IndexObjectCacheConfig) {
 	s.indexCache = cache
 	s.entityPageCache = newConfiguredEntityPageCache(config.MaxEntries)
 	if config.MaxBytes > 0 {
-		s.entityPageCache.maxBytes = min(s.entityPageCache.maxBytes, config.MaxBytes/2)
+		entityMax := config.MaxBytes / 2
+		if exclusiveFileStore(s.Objects) != nil {
+			// Local disk entity pages read directly from the OS page cache
+			// without populating raw indexCache bytes, so decoded pages can use
+			// the configured cache budget without thrashing on cold reads.
+			entityMax = config.MaxBytes
+		}
+		s.entityPageCache.maxBytes = min(s.entityPageCache.maxBytes, entityMax)
 	}
 	s.edgeLookupCache = configuredEdgeLookupCache(
 		config.MaxEntries, config.MaxBytes,

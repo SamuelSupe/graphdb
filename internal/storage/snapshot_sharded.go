@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
 
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -24,7 +25,7 @@ func runSnapshotParts(ctx context.Context, count int, fn func(context.Context, i
 	}
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	workers := min(indexWriteConcurrency, count)
+	workers := min(parquetio.ControlLoadConcurrency(ctx, indexWriteConcurrency), count)
 	jobs := make(chan int)
 	errCh := make(chan error, 1)
 	var group sync.WaitGroup

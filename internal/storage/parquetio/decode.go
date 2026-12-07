@@ -189,6 +189,45 @@ func WithControlDecode(ctx context.Context) context.Context {
 	return context.WithValue(ctx, parquetControlDecodeKey{}, true)
 }
 
+// ControlLoadConcurrency caps multi-part control loads (such as cold writer
+// snapshot/commit recovery) to at most half of the configured process-wide
+// decode limit so publication loads progress without starving concurrent readers.
+func ControlLoadConcurrency(ctx context.Context, maxWorkers int) int {
+	if maxWorkers <= 1 {
+		return maxWorkers
+	}
+	if control, _ := ctx.Value(parquetControlDecodeKey{}).(bool); !control {
+		return maxWorkers
+	}
+	processParquetDecodeAdmission.mu.RLock()
+	limit := processParquetDecodeAdmission.limit
+	processParquetDecodeAdmission.mu.RUnlock()
+	if limit == nil || cap(limit) <= 1 {
+		return maxWorkers
+	}
+	return max(1, min(maxWorkers, cap(limit)/2))
+}
+
+// BatchLookupConcurrency bounds per-query parallel page lookup fan-out when
+// process-wide Parquet decode concurrency is bounded, preventing wide match
+// queries from flooding the FIFO decode queue ahead of short traversals.
+func BatchLookupConcurrency(ctx context.Context, maxWorkers int) int {
+	if maxWorkers <= 1 {
+		return maxWorkers
+	}
+	processParquetDecodeAdmission.mu.RLock()
+	limit := processParquetDecodeAdmission.limit
+	data := processParquetDecodeAdmission.data
+	processParquetDecodeAdmission.mu.RUnlock()
+	if limit == nil {
+		return maxWorkers
+	}
+	if data == nil {
+		return 1
+	}
+	return max(1, min(maxWorkers, min(cap(data), max(1, (cap(data)+1)/2))))
+}
+
 // WithDecodeAdmission reuses a slot already held by an enclosing decode.
 // The enclosing caller must retain that slot until all nested decoding finishes.
 func WithDecodeAdmission(ctx context.Context) context.Context {

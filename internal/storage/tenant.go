@@ -110,6 +110,7 @@ type TenantStore struct {
 	localIndexMaintenance         map[string]int
 	localMaintenanceWait          map[string]*localMaintenanceCompletion
 	indexUnreservedTails          map[string]chan struct{}
+	indexDeferredTails            map[string]chan struct{}
 	pendingIngestIndexes          map[string]*commitIndexUpdate
 	maintenance                   *maintenanceResources
 	activeIngestIndexUpdates      int
@@ -200,6 +201,7 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		indexCatalogGeneration:        map[string]uint64{},
 		indexUpdateTails:              map[string]chan struct{}{},
 		indexUnreservedTails:          map[string]chan struct{}{},
+		indexDeferredTails:            map[string]chan struct{}{},
 		reverseIndexCatalogCache:      map[string]cachedReverseIndexCatalog{},
 		reverseIndexCatalogLoads:      map[string]*reverseIndexCatalogLoad{},
 		reverseIndexCatalogGeneration: map[string]uint64{},

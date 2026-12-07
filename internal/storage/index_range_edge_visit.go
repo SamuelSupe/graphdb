@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 	"github.com/SamuelSupe/graphdb/v2/internal/query"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
 )
 
 // A cursor retains only the current immutable physical page. Moving a query
@@ -216,6 +218,7 @@ func (l *PersistedIndexLookup) visitRangeEdges(ctx context.Context, endpoint str
 		}
 	}
 	var queue rangeEdgeHeap
+	var cursors []*rangeEdgeCursor
 	directions := []string{direction}
 	if direction == "both" {
 		directions = []string{"out", "in"}
@@ -238,20 +241,26 @@ func (l *PersistedIndexLookup) visitRangeEdges(ctx context.Context, endpoint str
 				if hasIndexRanges(spec.Objects) {
 					cursor.object = rangeObjectIndex(spec.Objects, start)
 				}
-				found, err := cursor.advance(ctx)
-				if errors.Is(err, ErrNotFound) {
-					if cursor.spec.AdjacencyRoot != nil {
-						return false, fmt.Errorf("adjacency payload unavailable: %v", err)
-					}
-					return false, nil
-				}
-				if err != nil {
-					return false, err
-				}
-				if found {
-					queue = append(queue, cursor)
-				}
+				cursors = append(cursors, cursor)
 			}
+		}
+	}
+	if len(cursors) > 1 {
+		l.warmColdRangeEdgeCursors(ctx, cursors)
+	}
+	for _, cursor := range cursors {
+		found, err := cursor.advance(ctx)
+		if errors.Is(err, ErrNotFound) {
+			if cursor.spec.AdjacencyRoot != nil {
+				return false, fmt.Errorf("adjacency payload unavailable: %v", err)
+			}
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if found {
+			queue = append(queue, cursor)
 		}
 	}
 	heap.Init(&queue)
@@ -281,4 +290,53 @@ func (l *PersistedIndexLookup) visitRangeEdges(ctx context.Context, endpoint str
 		}
 	}
 	return true, nil
+}
+
+// warmColdRangeEdgeCursors decodes the initial cold range objects of a node's
+// edge cursors concurrently into edgeLookupCache without touching query budget
+// state, reducing serial decode queue round-trips for multi-relation traversals.
+func (l *PersistedIndexLookup) warmColdRangeEdgeCursors(ctx context.Context, cursors []*rangeEdgeCursor) {
+	if l.Store.edgeLookupCache == nil {
+		return
+	}
+	type warmTarget struct {
+		spec   EdgeShard
+		object int
+	}
+	seen := make(map[string]struct{}, len(cursors))
+	var targets []warmTarget
+	for _, cursor := range cursors {
+		if cursor.spec.AdjacencyRoot != nil || !hasIndexRanges(cursor.spec.Objects) || cursor.object >= len(cursor.spec.Objects) {
+			continue
+		}
+		key := edgeRangeRowsCacheKey(l.TenantID, l.Version, cursor.spec, cursor.spec.Objects[cursor.object])
+		if _, dup := seen[key]; dup || l.Store.edgeLookupCache.has(key) {
+			continue
+		}
+		seen[key] = struct{}{}
+		targets = append(targets, warmTarget{spec: cursor.spec, object: cursor.object})
+	}
+	if len(targets) <= 1 {
+		return
+	}
+	workers := min(len(targets), max(2, parquetio.BatchLookupConcurrency(ctx, 4)))
+	jobs := make(chan warmTarget, len(targets))
+	for _, target := range targets {
+		jobs <- target
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for target := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				_, _, _ = l.Store.borrowEdgeRange(ctx, l.TenantID, l.Version, target.spec, target.object)
+			}
+		}()
+	}
+	wg.Wait()
 }

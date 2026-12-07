@@ -195,3 +195,60 @@ func (r *snapshotFailureReader) Close() error {
 	r.closed = true
 	return nil
 }
+
+func TestControlLoadConcurrencyLeavesBulkReaderCapacity(t *testing.T) {
+	controlCtx := parquetio.WithControlDecode(context.Background())
+	bulkCtx := context.Background()
+
+	ConfigureParquetDecodeMaxConcurrent(0)
+	t.Cleanup(func() { ConfigureParquetDecodeMaxConcurrent(0) })
+	if got := parquetio.ControlLoadConcurrency(controlCtx, 4); got != 4 {
+		t.Fatalf("unbounded control concurrency = %d, want 4", got)
+	}
+
+	ConfigureParquetDecodeMaxConcurrent(2)
+	if got := parquetio.ControlLoadConcurrency(controlCtx, 4); got != 1 {
+		t.Fatalf("limit=2 control concurrency = %d, want 1", got)
+	}
+	if got := parquetio.ControlLoadConcurrency(bulkCtx, 4); got != 4 {
+		t.Fatalf("limit=2 bulk concurrency = %d, want 4", got)
+	}
+
+	ConfigureParquetDecodeMaxConcurrent(4)
+	if got := parquetio.ControlLoadConcurrency(controlCtx, 4); got != 2 {
+		t.Fatalf("limit=4 control concurrency = %d, want 2", got)
+	}
+
+	ConfigureParquetDecodeMaxConcurrent(8)
+	if got := parquetio.ControlLoadConcurrency(controlCtx, 4); got != 4 {
+		t.Fatalf("limit=8 control concurrency = %d, want 4", got)
+	}
+}
+
+func TestBatchLookupConcurrencyAndLocalEntityPageBudget(t *testing.T) {
+	ctx := context.Background()
+	ConfigureParquetDecodeMaxConcurrent(0)
+	t.Cleanup(func() { ConfigureParquetDecodeMaxConcurrent(0) })
+	if got := parquetio.BatchLookupConcurrency(ctx, 16); got != 16 {
+		t.Fatalf("unbounded batch lookup concurrency = %d, want 16", got)
+	}
+	ConfigureParquetDecodeMaxConcurrent(4)
+	if got := parquetio.BatchLookupConcurrency(ctx, 16); got != 2 {
+		t.Fatalf("limit=4 batch lookup concurrency = %d, want 2", got)
+	}
+	ConfigureParquetDecodeMaxConcurrent(2)
+	if got := parquetio.BatchLookupConcurrency(ctx, 16); got != 1 {
+		t.Fatalf("limit=2 batch lookup concurrency = %d, want 1", got)
+	}
+
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	localStore := NewTenantStore(files, "test")
+	localStore.ConfigureIndexObjectCache(IndexObjectCacheConfig{MaxEntries: 4096, MaxBytes: 384 << 20})
+	if localStore.entityPageCache.maxBytes != 384<<20 {
+		t.Fatalf("local entityPageCache maxBytes = %d, want %d", localStore.entityPageCache.maxBytes, int64(384<<20))
+	}
+}

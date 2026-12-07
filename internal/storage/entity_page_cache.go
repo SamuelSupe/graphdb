@@ -2,6 +2,7 @@ package storage
 
 import (
 	"container/list"
+	"context"
 	"strconv"
 	"sync"
 	"time"
@@ -12,10 +13,21 @@ type entityPageCache struct {
 	max             int
 	maxBytes        int64
 	bytes           int64
+	generation      uint64
 	revalidateAfter time.Duration
 	data            map[string]cachedEntityPage
 	order           *list.List
 	nodes           map[string]*list.Element
+	loading         map[string]*entityPageLoad
+}
+
+type entityPageLoad struct {
+	done      chan struct{}
+	entry     cachedEntityPage
+	available bool
+	readable  bool
+	err       error
+	canceled  bool
 }
 
 type cachedEntityPage struct {
@@ -41,6 +53,7 @@ func newEntityPageCacheWithRevalidation(max int, revalidateAfter time.Duration) 
 		data:            map[string]cachedEntityPage{},
 		order:           list.New(),
 		nodes:           map[string]*list.Element{},
+		loading:         map[string]*entityPageLoad{},
 	}
 }
 
@@ -87,6 +100,31 @@ func (s *TenantStore) putCachedEntityPage(tenantID string, version int64, object
 	s.entityPageCache.put(key, cachedEntityPage{page: copyEntityPage(page), etag: etag, validatedAt: time.Now()})
 }
 
+// putOwnedCachedEntityPage caches a freshly decoded immutable entity page
+// without repeating a defensive deep copy of every entity in the page.
+func (s *TenantStore) putOwnedCachedEntityPage(tenantID string, version int64, objectKey string, contentHash string, schemaHash string, page EntityPageData, etag string) {
+	if s.entityPageCache == nil || contentHash == "" || schemaHash == "" || objectKey == "" {
+		return
+	}
+	key := entityPageCacheKey(tenantID, version, objectKey, contentHash, schemaHash)
+	s.entityPageCache.put(key, cachedEntityPage{page: page, etag: etag, validatedAt: time.Now()})
+}
+
+func (s *TenantStore) hasFastCachedEntityPage(tenantID string, version int64, objectKey string, contentHash string, schemaHash string) bool {
+	if s.entityPageCache == nil || contentHash == "" || schemaHash == "" || objectKey == "" {
+		return false
+	}
+	key := entityPageCacheKey(tenantID, version, objectKey, contentHash, schemaHash)
+	c := s.entityPageCache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.data[key]
+	if !ok {
+		return false
+	}
+	return exclusiveFileStore(s.Objects) != nil || !c.needsRevalidation(entry)
+}
+
 func (c *entityPageCache) get(key string) (cachedEntityPage, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -98,19 +136,92 @@ func (c *entityPageCache) get(key string) (cachedEntityPage, bool) {
 	return entry, true
 }
 
+func (c *entityPageCache) load(
+	ctx context.Context,
+	key string,
+	allowCacheHit bool,
+	loader func() (cachedEntityPage, bool, bool, error),
+) (cachedEntityPage, bool, bool, error) {
+	if c == nil || c.max <= 0 || c.maxBytes <= 0 || key == "" {
+		return loader()
+	}
+	for {
+		c.mu.Lock()
+		if allowCacheHit {
+			if entry, ok := c.data[key]; ok {
+				c.order.MoveToBack(c.nodes[key])
+				c.mu.Unlock()
+				return entry, true, true, nil
+			}
+		}
+		if active := c.loading[key]; active != nil {
+			c.mu.Unlock()
+			select {
+			case <-active.done:
+				if active.canceled && ctx.Err() == nil {
+					allowCacheHit = true
+					continue
+				}
+				return active.entry, active.available, active.readable, active.err
+			case <-ctx.Done():
+				return cachedEntityPage{}, false, false, ctx.Err()
+			}
+		}
+		if c.loading == nil {
+			c.loading = map[string]*entityPageLoad{}
+		}
+		active := &entityPageLoad{done: make(chan struct{})}
+		gen := c.generation
+		c.loading[key] = active
+		c.mu.Unlock()
+
+		return func() (entry cachedEntityPage, available bool, readable bool, err error) {
+			completed := false
+			defer func() {
+				c.mu.Lock()
+				active.entry, active.available, active.readable, active.err = entry, available, readable, err
+				active.canceled = !completed || loadCanceledByContext(ctx, err)
+				if c.loading[key] == active {
+					delete(c.loading, key)
+				}
+				close(active.done)
+				c.mu.Unlock()
+			}()
+			entry, available, readable, err = loader()
+			if err == nil && available && readable {
+				c.putForGeneration(key, entry, gen)
+			}
+			completed = true
+			return
+		}()
+	}
+}
+
 func (c *entityPageCache) clear() {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.generation++
 	clear(c.data)
 	clear(c.nodes)
+	clear(c.loading)
 	c.order.Init()
 	c.bytes = 0
 }
 
 func (c *entityPageCache) put(key string, entry cachedEntityPage) {
+	if c == nil || c.max <= 0 || c.maxBytes <= 0 {
+		return
+	}
+	c.mu.Lock()
+	gen := c.generation
+	c.mu.Unlock()
+	c.putForGeneration(key, entry, gen)
+}
+
+func (c *entityPageCache) putForGeneration(key string, entry cachedEntityPage, gen uint64) {
 	if c == nil || c.max <= 0 || c.maxBytes <= 0 {
 		return
 	}
@@ -122,6 +233,9 @@ func (c *entityPageCache) put(key string, entry cachedEntityPage) {
 	entry.size = size
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.generation != gen {
+		return
+	}
 	if previous, ok := c.data[key]; ok {
 		c.bytes -= previous.size
 	}

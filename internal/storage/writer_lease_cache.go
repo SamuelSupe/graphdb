@@ -53,10 +53,17 @@ func (s *TenantStore) cachedWriterLeaseUsable(l WriterLease) bool {
 }
 
 func (s *TenantStore) invalidateWriterTakeoverState(tenantID string) {
-	s.invalidateTenantState(tenantID)
+	// Taking over the writer lease does not change the graph. Expire the
+	// reader cache so readers revalidate the current manifest instead of
+	// discarding an already-warmed immutable graph.
+	s.invalidateTenantStateWithReadView(tenantID, true)
 }
 
 func (s *TenantStore) invalidateTenantState(tenantID string) {
+	s.invalidateTenantStateWithReadView(tenantID, false)
+}
+
+func (s *TenantStore) invalidateTenantStateWithReadView(tenantID string, keepGraph bool) {
 	s.taskMu.Lock()
 	delete(s.queuedTaskCatalogs, tenantID)
 	s.taskMu.Unlock()
@@ -65,7 +72,7 @@ func (s *TenantStore) invalidateTenantState(tenantID string) {
 	delete(s.queryUnavailable, tenantID)
 	s.queryMu.Unlock()
 
-	s.invalidateReadViews(tenantID, false)
+	s.invalidateReadViews(tenantID, keepGraph)
 	s.invalidateTenantObjectCaches(tenantID)
 }
 

@@ -1861,3 +1861,96 @@ func TestLocalShutdownCancelsPendingIncrementalIndex(t *testing.T) {
 		t.Fatalf("shutdown lost a published write: %v", err)
 	}
 }
+
+func TestLocalDirectIngestDefersOversizedIndexUpdateWithoutBlockingWriters(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	store := NewTenantStore(files, "test")
+	store.WriteEntityRecords = false
+	store.MaxMaintenanceBytes = 256 << 10
+	defer store.ShutdownTasks(context.Background())
+
+	seed := indexMutations()
+	seed.UpsertEntities[0].Fields["padding"] = strings.Repeat("x", 256<<10)
+	if _, err := store.Commit(ctx, "tenant-a", seed, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RebuildIndexes(ctx, "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate active maintenance (compact/index_rebuild) occupying the full
+	// maintenance budget while oversized direct ingests arrive.
+	_, releaseMaintenance, err := store.admitMaintenance(ctx, store.MaxMaintenanceBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseMaintenance = sync.OnceFunc(releaseMaintenance)
+	defer releaseMaintenance()
+
+	done := make(chan error, 1)
+	go func() {
+		for i := 0; i < 2; i++ {
+			req := ingestEntityRequest(fmt.Sprintf("direct-oversized-%d", i), fmt.Sprintf("host:direct-%d", i))
+			req.Items[0].Entity.Fields["hostname"] = fmt.Sprintf("direct-name-%d", i)
+			res, err := store.Ingest(ctx, "tenant-a", req)
+			if err != nil {
+				done <- err
+				return
+			}
+			if res.Version != int64(2+i) {
+				done <- fmt.Errorf("version = %d, want %d", res.Version, 2+i)
+				return
+			}
+		}
+		done <- nil
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("oversized direct ingest failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		releaseMaintenance()
+		<-done
+		t.Fatal("oversized direct ingest blocked synchronously on maintenance budget")
+	}
+
+	store.indexUpdateMu.Lock()
+	pending := store.pendingIngestIndexes["tenant-a"]
+	hasDeferredTail := store.indexDeferredTails["tenant-a"] != nil
+	tailDone := store.indexUpdateTails["tenant-a"]
+	store.indexUpdateMu.Unlock()
+	if !hasDeferredTail || pending == nil || !pending.deferred || pending.before != nil || pending.after != nil {
+		t.Fatalf("oversized direct ingest did not coalesce into compact deferred catch-up: tail=%v pending=%+v", hasDeferredTail, pending)
+	}
+
+	releaseMaintenance()
+	select {
+	case <-tailDone:
+	case <-ctx.Done():
+		t.Fatal("deferred index catch-up did not finish after maintenance released")
+	}
+	catalog, err := store.GetIndexCatalog(ctx, "tenant-a")
+	if err != nil || catalog.Version != 3 {
+		t.Fatalf("catalog version = %d, err=%v, want 3", catalog.Version, err)
+	}
+	lookup := &PersistedIndexLookup{Store: store, TenantID: "tenant-a", Version: 3, Catalog: catalog}
+	for i := 0; i < 2; i++ {
+		id := fmt.Sprintf("host:direct-%d", i)
+		if _, ok, err := lookup.GetEntity(ctx, id, nil); err != nil || !ok {
+			t.Fatalf("deferred catch-up missing %s: ok=%v err=%v", id, ok, err)
+		}
+	}
+	store.indexUpdateMu.Lock()
+	leaked := len(store.indexDeferredTails) + len(store.indexUnreservedTails) + len(store.indexUpdateTails)
+	store.indexUpdateMu.Unlock()
+	if leaked != 0 {
+		t.Fatalf("index queue leaked %d tail entries", leaked)
+	}
+}

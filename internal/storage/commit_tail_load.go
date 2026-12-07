@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
 )
 
 const commitTailLoadConcurrency = 4
@@ -33,7 +34,7 @@ func (s *TenantStore) applyCommitTail(
 
 	loadCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	workers := min(commitTailLoadConcurrency, len(keys))
+	workers := min(parquetio.ControlLoadConcurrency(ctx, commitTailLoadConcurrency), len(keys))
 	jobs := make(chan int, workers)
 	results := make(chan commitTailLoadResult, workers)
 	var group sync.WaitGroup

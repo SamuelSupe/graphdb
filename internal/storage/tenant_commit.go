@@ -252,6 +252,9 @@ func (s *TenantStore) completeIndexUpdate(tenantID string, done chan struct{}) {
 	if s.indexUnreservedTails[tenantID] == done {
 		delete(s.indexUnreservedTails, tenantID)
 	}
+	if s.indexDeferredTails[tenantID] == done {
+		delete(s.indexDeferredTails, tenantID)
+	}
 	if s.indexUpdateTails[tenantID] == done {
 		delete(s.indexUpdateTails, tenantID)
 	}
