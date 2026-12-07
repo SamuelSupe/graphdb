@@ -533,7 +533,8 @@ var (
 		{Name: "edge_source_priority", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
 		{Name: "edge_source_observed_at", Type: arrow.BinaryTypes.String, Nullable: false},
 	}, nil)
-	cachedParquetCommitDataProps = parquetio.DataWriterProperties(cachedParquetCommitSchema)
+	cachedParquetCommitDataProps        = parquetio.DataWriterProperties(cachedParquetCommitSchema)
+	cachedParquetCommitNoStatsDataProps = parquetio.DataWriterProperties(cachedParquetCommitSchema, parquet.WithStats(false))
 )
 
 func ParquetCommitArrowSchema() *arrow.Schema {
@@ -542,6 +543,10 @@ func ParquetCommitArrowSchema() *arrow.Schema {
 
 func ParquetCommitDataWriterProperties() *parquet.WriterProperties {
 	return cachedParquetCommitDataProps
+}
+
+func ParquetCommitNoStatsWriterProperties() *parquet.WriterProperties {
+	return cachedParquetCommitNoStatsDataProps
 }
 
 func ParquetCommitColumns(batch arrow.RecordBatch) (parquetCommitColumnSet, error) {

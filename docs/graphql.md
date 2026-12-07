@@ -1,6 +1,6 @@
 # GraphQL API
 
-Applies to **GGraphDB 2.7.3**; see [release validation](release-checklist.md#273-qualification) and [version boundaries](naming-and-compatibility.md).
+Applies to **GGraphDB 2.7.6**; see [release validation](release-checklist.md#276-qualification) and [version boundaries](naming-and-compatibility.md).
 
 [中文](graphql.zh-CN.md)
 

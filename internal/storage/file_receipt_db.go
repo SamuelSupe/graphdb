@@ -286,6 +286,8 @@ func openBoltReceipt(filename string, readOnly, preloadFreelist bool) (h *receip
 	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
 	h.db, err = bolt.Open(filename, 0600, &bolt.Options{
 		ReadOnly: readOnly, PreLoadFreelist: preloadFreelist, Timeout: time.Second,
+		// bbolt must sync data pages before it publishes the new metadata page.
+		NoSync: !readOnly && GetDiskSyncMode() == DiskSyncAsync,
 		OpenFile: func(name string, flags int, mode os.FileMode) (*os.File, error) {
 			file, err := os.OpenFile(name, flags&^os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, mode)
 			h.file = file

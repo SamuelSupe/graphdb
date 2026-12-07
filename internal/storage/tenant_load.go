@@ -179,6 +179,11 @@ func (s *TenantStore) CurrentVersion(ctx context.Context, tenantID string) (int6
 	if err := ValidateTenantID(tenantID); err != nil {
 		return 0, err
 	}
+	if files := s.localFileStore(); files != nil {
+		if version, ok, err := files.cachedManifestVersion(ctx, s.manifestKey(tenantID)); err != nil || ok {
+			return version, err
+		}
+	}
 
 	manifest, _, err := s.getManifest(ctx, tenantID)
 	return manifest.Version, err

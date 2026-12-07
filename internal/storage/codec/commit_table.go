@@ -35,7 +35,7 @@ func MarshalNormalizedCommitItems(
 	items []CommitTableItem,
 ) ([]byte, error) {
 	schema := ParquetCommitArrowSchema()
-	return parquetio.WriteRecordTable(ctx, schema, ParquetCommitDataWriterProperties(), false, func(builder *array.RecordBuilder) error {
+	return parquetio.WriteRecordTable(ctx, schema, ParquetCommitNoStatsWriterProperties(), false, func(builder *array.RecordBuilder) error {
 		rowWriter := NewParquetCommitRowWriter(builder)
 		for _, item := range items {
 			rowTenant := tenantID

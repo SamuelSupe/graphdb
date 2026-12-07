@@ -12,8 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"go.opentelemetry.io/otel/trace"
-
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 	"github.com/SamuelSupe/graphdb/v2/internal/query"
 	"github.com/SamuelSupe/graphdb/v2/internal/storage"
@@ -672,7 +670,9 @@ func (s *Server) executeQueryAdmittedWithTarget(r *http.Request, tenantID string
 	}
 	err = s.withReadOnlyGraphForRead(r.Context(), tenantID, target, func(g *graph.Graph, _ storage.Manifest) error {
 		var executeErr error
-		response, executeErr = query.ExecuteContextWithOptions(r.Context(), g, request, query.ExecuteOptions{})
+		response, executeErr = query.ExecuteContextWithOptions(r.Context(), g, request, query.ExecuteOptions{
+			BorrowReadOnlyResults: true,
+		})
 		return executeErr
 	})
 	return response, err
@@ -788,27 +788,25 @@ func (s *Server) observeQuery(ctx context.Context, tenantID string, request quer
 	if !obs.Logger.Enabled() {
 		return
 	}
-	fields := map[string]any{
-		"trace_id":    trace.SpanContextFromContext(ctx).TraceID().String(),
-		"tenant":      tenantID,
-		"op":          op,
-		"status":      status,
-		"duration_ms": float64(duration.Microseconds()) / 1000,
-		"version":     response.Version,
-		"scanned":     response.Stats.Scanned,
-		"visited":     response.Stats.Visited,
-		"returned":    response.Stats.Returned,
-		"cost":        response.Stats.Cost,
-		"truncated":   response.Stats.Truncated,
-	}
+	errMsg := ""
 	if err != nil {
-		fields["error"] = err.Error()
+		errMsg = err.Error()
 	}
-	if slow {
-		obs.Logger.Info("slow_query", fields)
-		return
-	}
-	obs.Logger.Info("query_completed", fields)
+	obs.Logger.LogQueryCompleted(
+		ctx,
+		slow,
+		tenantID,
+		op,
+		status,
+		float64(duration.Microseconds())/1000,
+		response.Version,
+		response.Stats.Scanned,
+		response.Stats.Visited,
+		response.Stats.Returned,
+		response.Stats.Cost,
+		response.Stats.Truncated,
+		errMsg,
+	)
 }
 
 func encodeStreamError(w http.ResponseWriter, encoder *json.Encoder, flusher *streamFlusher, item any) error {

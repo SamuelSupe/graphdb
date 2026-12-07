@@ -49,6 +49,76 @@ func TestIngestDurableBatchPublishesOneSegmentAndManifest(t *testing.T) {
 	}
 }
 
+func TestConcurrentDirectIngestPreservesConflictAndReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		prepare  func(*IngestRequest, *IngestRequest)
+		wantCode string
+	}{
+		{"batch conflict", func(a, b *IngestRequest) { b.BatchID = a.BatchID }, IngestErrorIdempotencyConflict},
+		{"idempotency conflict", func(a, b *IngestRequest) { a.IdempotencyKey, b.IdempotencyKey = "same", "same" }, IngestErrorIdempotencyConflict},
+		{"replay", func(a, b *IngestRequest) { *b = *a }, ""},
+		{"version conflict", func(a, b *IngestRequest) {
+			version := int64(0)
+			a.ExpectedVersion, b.ExpectedVersion = &version, &version
+		}, IngestErrorVersionConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			files, err := OpenFileStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = files.Close() })
+			store := NewTenantStore(files, "test")
+			const tenant = "tenant-a"
+			if err := files.EnableLocalReceiptPacking(ctx, store.Prefix); err != nil {
+				t.Fatal(err)
+			}
+			a, b := ingestEntityRequest("batch-1", "host:1"), ingestEntityRequest("batch-2", "host:2")
+			tc.prepare(&a, &b)
+			type outcome struct {
+				result IngestResult
+				err    error
+			}
+			start := make(chan struct{})
+			done := make(chan outcome, 2)
+			for _, request := range []IngestRequest{a, b} {
+				go func() {
+					<-start
+					result, err := store.Ingest(ctx, tenant, request)
+					done <- outcome{result, err}
+				}()
+			}
+			close(start)
+			winner, next := <-done, <-done
+			if winner.err != nil || winner.result.Version != 1 || winner.result.Skipped {
+				winner, next = next, winner
+			}
+			if winner.err != nil || winner.result.Version != 1 || winner.result.Skipped {
+				t.Fatalf("no applied ingest: %+v, %+v", winner, next)
+			}
+			switch tc.wantCode {
+			case IngestErrorIdempotencyConflict:
+				if !errors.Is(next.err, ErrIngestIdentityConflict) && !errors.Is(next.err, ErrIdempotencyConflict) {
+					t.Fatalf("conflicting ingest = %+v", next)
+				}
+			case IngestErrorVersionConflict:
+				if next.err != nil || next.result.ErrorCode != tc.wantCode {
+					t.Fatalf("version-conflicting ingest = %+v", next)
+				}
+			default:
+				if next.err != nil || next.result.SkipReason != IngestSkipReasonIdempotentReplay || next.result.Version != 1 {
+					t.Fatalf("replayed ingest = %+v", next)
+				}
+			}
+			if version, err := store.CurrentVersion(ctx, tenant); err != nil || version != 1 {
+				t.Fatalf("graph version = %d, err = %v, want 1", version, err)
+			}
+		})
+	}
+}
+
 func TestIngestDurableBatchDerivedCollectorTotalsMatchHistoryAfterRestart(t *testing.T) {
 	ctx := t.Context()
 	objects := NewMemoryStore()

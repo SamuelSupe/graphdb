@@ -95,6 +95,7 @@ type fileRuntime struct {
 	walGenerations           map[string]int64
 	publicationMu            sync.Mutex
 	pendingDirectories       directorySyncBarrier
+	pendingIndexDirectories  directorySyncBarrier
 	pendingDeleteDirectories directorySyncBarrier
 	generation               uint64
 	manifests                map[string]localManifestEntry
@@ -206,7 +207,9 @@ func (s *FileStore) changedContext(ctx context.Context, key, etag string, remove
 		receiptPrefix := strings.TrimSuffix(key, receiptDatabase)
 		for cachedKey := range s.runtime.etags {
 			if strings.HasPrefix(cachedKey, receiptPrefix) {
-				delete(s.runtime.etags, cachedKey)
+				if _, isReceipt := s.receipt(cachedKey); isReceipt {
+					delete(s.runtime.etags, cachedKey)
+				}
 			}
 		}
 	}
@@ -459,4 +462,23 @@ func (s *FileStore) tryLockDirectoryIO(ctx context.Context, weight int64) (func(
 		return nil, false, err
 	}
 	return func() { s.runtime.ioGate.Release(weight) }, true, nil
+}
+
+func (s *TenantStore) hasStandardLocalObjectChain() bool {
+	obj := s.Objects
+	for obj != nil {
+		switch wrapped := obj.(type) {
+		case *FileStore:
+			return wrapped.Exclusive()
+		case *WriterObjectCache:
+			obj = wrapped.UnwrapObjectStore()
+		case *MeteredObjectStore:
+			obj = wrapped.UnwrapObjectStore()
+		case *ReadProtectedObjectStore:
+			obj = wrapped.UnwrapObjectStore()
+		default:
+			return false
+		}
+	}
+	return false
 }

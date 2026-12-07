@@ -11,7 +11,6 @@ import (
 	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
 	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
 	pqfile "github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
@@ -30,10 +29,11 @@ func marshalParquetSnapshotRecord(ctx context.Context, record snapshotRecord) ([
 		return nil, err
 	}
 	schema := codec.ParquetCommitArrowSchema()
-	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+	builder := array.NewRecordBuilder(parquetio.PooledAllocator(), schema)
 	defer builder.Release()
 	rowWriter := codec.NewParquetCommitRowWriter(builder)
 	var buf bytes.Buffer
+	buf.Grow(256 << 10)
 	writer, err := pqarrow.NewFileWriter(schema, &buf, codec.ParquetCommitDataWriterProperties(), parquetio.DefaultArrowWriterProperties())
 	if err != nil {
 		return nil, err
@@ -93,7 +93,7 @@ func decodeParquetSnapshotRecordReader(ctx context.Context, source parquet.Reade
 		return snapshotRecord{}, err
 	}
 	defer file.Close()
-	fileReader, err := pqarrow.NewFileReader(file, pqarrow.ArrowReadProperties{BatchSize: 4096}, memory.DefaultAllocator)
+	fileReader, err := pqarrow.NewFileReader(file, pqarrow.ArrowReadProperties{BatchSize: 16384}, parquetio.PooledAllocator())
 	if err != nil {
 		return snapshotRecord{}, err
 	}

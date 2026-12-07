@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"strings"
@@ -9,10 +8,6 @@ import (
 	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/memory"
-	"github.com/apache/arrow-go/v18/parquet"
-	"github.com/apache/arrow-go/v18/parquet/compress"
-	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 )
 
 const collectorStatusCodecParquet = "collector-status-arrow-parquet-v1"
@@ -33,35 +28,21 @@ const (
 )
 
 func marshalParquetCollectorStatus(ctx context.Context, status CollectorStatus) ([]byte, error) {
-	schema := parquetCollectorStatusArrowSchema()
-	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
-	defer builder.Release()
-
-	builder.Field(parquetCollectorStatusColumnTenantID).(*array.StringBuilder).Append(status.TenantID)
-	builder.Field(parquetCollectorStatusColumnSource).(*array.StringBuilder).Append(status.Source)
-	builder.Field(parquetCollectorStatusColumnCollectorID).(*array.StringBuilder).Append(status.CollectorID)
-	builder.Field(parquetCollectorStatusColumnLastBatchID).(*array.StringBuilder).Append(status.LastBatchID)
-	builder.Field(parquetCollectorStatusColumnLastVersion).(*array.Int64Builder).Append(status.LastVersion)
-	builder.Field(parquetCollectorStatusColumnContentHash).(*array.StringBuilder).Append(collectorStatusContentHash(status))
-	builder.Field(parquetCollectorStatusColumnLastCursor).(*array.StringBuilder).Append(status.LastCursor)
-	builder.Field(parquetCollectorStatusColumnLastStartedAt).(*array.StringBuilder).Append(parquetio.FormatTime(status.LastStartedAt))
-	builder.Field(parquetCollectorStatusColumnLastFinishedAt).(*array.StringBuilder).Append(parquetio.FormatTime(status.LastFinishedAt))
-	builder.Field(parquetCollectorStatusColumnLastError).(*array.StringBuilder).Append(status.LastError)
-	builder.Field(parquetCollectorStatusColumnAppliedTotal).(*array.Int64Builder).Append(int64(status.AppliedTotal))
-	builder.Field(parquetCollectorStatusColumnFailedTotal).(*array.Int64Builder).Append(int64(status.FailedTotal))
-
-	batch := builder.NewRecordBatch()
-	defer batch.Release()
-	table := array.NewTableFromRecords(schema, []arrow.RecordBatch{batch})
-	defer table.Release()
-
-	var buf bytes.Buffer
-	writerProps := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy))
-	arrowProps := pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema(), pqarrow.WithAllocator(memory.DefaultAllocator))
-	if err := pqarrow.WriteTable(table, &buf, parquetio.MetadataRowGroupRows(table.NumRows()), writerProps, arrowProps); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), objectContextErr(ctx)
+	return parquetio.WriteRecordTable(ctx, parquetCollectorStatusArrowSchema(), nil, true, func(builder *array.RecordBuilder) error {
+		builder.Field(parquetCollectorStatusColumnTenantID).(*array.StringBuilder).Append(status.TenantID)
+		builder.Field(parquetCollectorStatusColumnSource).(*array.StringBuilder).Append(status.Source)
+		builder.Field(parquetCollectorStatusColumnCollectorID).(*array.StringBuilder).Append(status.CollectorID)
+		builder.Field(parquetCollectorStatusColumnLastBatchID).(*array.StringBuilder).Append(status.LastBatchID)
+		builder.Field(parquetCollectorStatusColumnLastVersion).(*array.Int64Builder).Append(status.LastVersion)
+		builder.Field(parquetCollectorStatusColumnContentHash).(*array.StringBuilder).Append(collectorStatusContentHash(status))
+		builder.Field(parquetCollectorStatusColumnLastCursor).(*array.StringBuilder).Append(status.LastCursor)
+		builder.Field(parquetCollectorStatusColumnLastStartedAt).(*array.StringBuilder).Append(parquetio.FormatTime(status.LastStartedAt))
+		builder.Field(parquetCollectorStatusColumnLastFinishedAt).(*array.StringBuilder).Append(parquetio.FormatTime(status.LastFinishedAt))
+		builder.Field(parquetCollectorStatusColumnLastError).(*array.StringBuilder).Append(status.LastError)
+		builder.Field(parquetCollectorStatusColumnAppliedTotal).(*array.Int64Builder).Append(int64(status.AppliedTotal))
+		builder.Field(parquetCollectorStatusColumnFailedTotal).(*array.Int64Builder).Append(int64(status.FailedTotal))
+		return nil
+	})
 }
 
 func decodeParquetCollectorStatus(ctx context.Context, data []byte) (CollectorStatus, error) {
@@ -159,21 +140,23 @@ func decodeParquetCollectorStatus(ctx context.Context, data []byte) (CollectorSt
 	return status, nil
 }
 
+var cachedParquetCollectorStatusSchema = arrow.NewSchema([]arrow.Field{
+	{Name: "tenant_id", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "source", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "collector_id", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "last_batch_id", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "last_version", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+	{Name: "content_hash", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "last_cursor", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "last_started_at", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "last_finished_at", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "last_error", Type: arrow.BinaryTypes.String, Nullable: false},
+	{Name: "applied_total", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+	{Name: "failed_total", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+}, nil)
+
 func parquetCollectorStatusArrowSchema() *arrow.Schema {
-	return arrow.NewSchema([]arrow.Field{
-		{Name: "tenant_id", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "source", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "collector_id", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "last_batch_id", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "last_version", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
-		{Name: "content_hash", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "last_cursor", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "last_started_at", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "last_finished_at", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "last_error", Type: arrow.BinaryTypes.String, Nullable: false},
-		{Name: "applied_total", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
-		{Name: "failed_total", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
-	}, nil)
+	return cachedParquetCollectorStatusSchema
 }
 
 func collectorStatusContentHash(status CollectorStatus) string {

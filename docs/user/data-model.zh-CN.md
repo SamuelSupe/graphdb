@@ -1,6 +1,6 @@
 # 数据模型
 
-适用于 **GGraphDB 2.7.3**；[发行验证](../release-checklist.md#273-qualification)与[版本边界](../naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.7.6**；[发行验证](../release-checklist.md#276-qualification)与[版本边界](../naming-and-compatibility.zh-CN.md)。
 
 [English](data-model.md)
 

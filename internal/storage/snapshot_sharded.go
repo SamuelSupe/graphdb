@@ -193,8 +193,20 @@ func (s *TenantStore) putShardedSnapshot(ctx context.Context, tenantID string, s
 		Schema:        SnapshotSchemaSpec{Key: schemaKey, Format: snapshotSchemaFormatParquet, ContentHash: snapshotSchemaContentHash(schema)},
 		UpdatedAt:     updatedAt,
 	}
-	entityPages := buildEntityPagesFromEntities(snapshot.Entities, snapshot.Version, mutationTime(ctx))
-	edgeShards := buildEdgeShardsFromEdges(snapshot.Edges, snapshot.Version, mutationTime(ctx))
+	now := mutationTime(ctx)
+	var entityPages []EntityPageData
+	var edgeShards []EdgeShardData
+	var buildWG sync.WaitGroup
+	buildWG.Add(2)
+	go func() {
+		defer buildWG.Done()
+		entityPages = buildEntityPagesFromEntities(snapshot.Entities, snapshot.Version, now)
+	}()
+	go func() {
+		defer buildWG.Done()
+		edgeShards = buildEdgeShardsFromEdges(snapshot.Edges, snapshot.Version, now)
+	}()
+	buildWG.Wait()
 	if len(entityPages) > 0 {
 		catalog.EntityPages = make([]SnapshotEntityPageSpec, len(entityPages))
 	}
@@ -206,6 +218,7 @@ func (s *TenantStore) putShardedSnapshot(ctx context.Context, tenantID string, s
 			page := entityPages[index]
 			page.TenantID = tenantID
 			page.UpdatedAt = updatedAt
+			page.logicalContentHash = entityPageContentHash(page)
 			key := s.snapshotEntityPageKey(tenantID, snapshot.Version, page.Shard)
 			if err := s.putSnapshotParquetEntityPageIfAbsentOrSame(workCtx, key, tenantID, page); err != nil {
 				return err
@@ -215,7 +228,7 @@ func (s *TenantStore) putShardedSnapshot(ctx context.Context, tenantID string, s
 				Key:         key,
 				Format:      IndexFormatParquet,
 				EntityCount: len(page.Entities),
-				ContentHash: entityPageContentHash(page),
+				ContentHash: page.logicalContentHash,
 			}
 			return nil
 		}
@@ -223,6 +236,7 @@ func (s *TenantStore) putShardedSnapshot(ctx context.Context, tenantID string, s
 		shard := edgeShards[index]
 		shard.TenantID = tenantID
 		shard.UpdatedAt = updatedAt
+		shard.logicalContentHash = edgeShardContentHash(shard)
 		key := s.snapshotEdgeShardKey(tenantID, snapshot.Version, shard.RelationType, shard.Shard)
 		if err := s.putSnapshotParquetEdgeShardIfAbsentOrSame(workCtx, key, tenantID, shard); err != nil {
 			return err
@@ -233,7 +247,7 @@ func (s *TenantStore) putShardedSnapshot(ctx context.Context, tenantID string, s
 			Key:          key,
 			Format:       IndexFormatParquet,
 			EdgeCount:    len(shard.Edges),
-			ContentHash:  edgeShardContentHash(shard),
+			ContentHash:  shard.logicalContentHash,
 		}
 		return nil
 	}); err != nil {
@@ -373,6 +387,12 @@ func (s *TenantStore) loadSnapshotFromCatalog(ctx context.Context, tenantID stri
 	if err != nil {
 		return graph.Snapshot{}, stats, err
 	}
+	if partStats.entities > 0 {
+		snapshot.Entities = make([]graph.Entity, 0, partStats.entities)
+	}
+	if partStats.edges > 0 {
+		snapshot.Edges = make([]graph.Edge, 0, partStats.edges)
+	}
 	for _, page := range pages {
 		snapshot.Entities = append(snapshot.Entities, page.Entities...)
 	}
@@ -385,8 +405,12 @@ func (s *TenantStore) loadSnapshotFromCatalog(ctx context.Context, tenantID stri
 		attribute.Int("graphdb.snapshot.edges", len(snapshot.Edges)),
 	)
 	sortStarted := time.Now()
-	sort.Slice(snapshot.Entities, func(i, j int) bool { return snapshot.Entities[i].ID < snapshot.Entities[j].ID })
+	var sortGroup sync.WaitGroup
+	sortGroup.Go(func() {
+		sort.Slice(snapshot.Entities, func(i, j int) bool { return snapshot.Entities[i].ID < snapshot.Entities[j].ID })
+	})
 	sort.Slice(snapshot.Edges, func(i, j int) bool { return snapshot.Edges[i].ID < snapshot.Edges[j].ID })
+	sortGroup.Wait()
 	stats.sortDuration = time.Since(sortStarted)
 	stats.entities = len(snapshot.Entities)
 	stats.edges = len(snapshot.Edges)

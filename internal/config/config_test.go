@@ -89,6 +89,11 @@ func TestLoadSupportsStandaloneAndRaftIngestion(t *testing.T) {
 			if cfg.Raft.Tick != 100*time.Millisecond || cfg.Raft.ElectionTicks != 30 {
 				t.Fatalf("Raft timing defaults = %+v", cfg.Raft)
 			}
+			t.Setenv("GRAPHDB_DISK_SYNC_MODE", "async")
+			if _, err := Load(); err == nil {
+				t.Fatal("Raft accepted disabled disk sync")
+			}
+			t.Setenv("GRAPHDB_DISK_SYNC_MODE", "")
 			for _, value := range []string{"0", "1", "1001", "invalid"} {
 				t.Setenv("GRAPHDB_RAFT_ELECTION_TICKS", value)
 				if _, err := Load(); err == nil {
@@ -115,6 +120,20 @@ func TestLoadSupportsStandaloneAndRaftIngestion(t *testing.T) {
 				t.Fatalf("catalog configuration = %+v, %v", cfg.Raft, err)
 			}
 		})
+	}
+}
+
+func TestLoadRejectsAsyncDiskModeWithSyncWAL(t *testing.T) {
+	setLocalConfigEnv(t)
+	t.Setenv("GRAPHDB_DISK_SYNC_MODE", "async")
+	t.Setenv("GRAPHDB_INGEST_MODE", "wal")
+	t.Setenv("GRAPHDB_INGEST_WAL_DURABILITY", "sync")
+	if _, err := Load(); err == nil {
+		t.Fatal("sync WAL accepted disabled disk sync")
+	}
+	t.Setenv("GRAPHDB_INGEST_WAL_DURABILITY", "os")
+	if _, err := Load(); err != nil {
+		t.Fatalf("standalone OS-acknowledged WAL rejected async disk sync: %v", err)
 	}
 }
 

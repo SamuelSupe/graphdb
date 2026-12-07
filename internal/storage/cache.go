@@ -81,8 +81,8 @@ type cacheLoad struct {
 	generation uint64
 	done       chan struct{}
 	err        error
-	uncached   cacheEntry
 	bypass     bool
+	published  *cacheEntry
 
 	minVersion           int64
 	phaseCtx             context.Context

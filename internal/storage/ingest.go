@@ -142,7 +142,9 @@ func (s *TenantStore) ingest(ctx context.Context, tenantID string, request Inges
 	} else {
 		s.enqueueCommitIndexUpdate(ctx, tenantID, indexWork)
 	}
-	if foregroundLockHeld {
+	// Standalone direct ingest keeps duplicate requests behind the receipt
+	// write. The next request uses that receipt to decide whether to replay.
+	if s.localFileStore() == nil || s.ReplicationMode || IsReplicatedContext(ctx) {
 		unlock()
 		foregroundLockHeld = false
 	}

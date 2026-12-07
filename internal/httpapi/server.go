@@ -686,10 +686,7 @@ func (s *Server) observeHTTP(next http.Handler) http.Handler {
 				logRequest = n == 1 || n%acceptedHTTPLogEvery == 0
 			}
 			if logRequest && obs.Logger.Enabled() {
-				obs.Logger.InfoContext(r.Context(), "http_request", map[string]any{
-					"tenant": tenantID, "method": r.Method, "path": r.URL.Path, "route": route,
-					"interrupted": interrupted, "status": recorder.status, "duration_ms": float64(duration.Microseconds()) / 1000,
-				})
+				obs.Logger.LogHTTPRequest(r.Context(), tenantID, r.Method, r.URL.Path, route, interrupted, recorder.status, float64(duration.Microseconds())/1000)
 			}
 			if interrupted {
 				panic(http.ErrAbortHandler)

@@ -38,6 +38,17 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 	if err := cfg.ValidateCoordination(); err != nil {
 		return nil, err
 	}
+	syncMode := cfg.DiskSyncMode
+	if syncMode == "" {
+		if cfg.Raft.Enabled {
+			syncMode = storage.DiskSyncFull.String()
+		} else {
+			syncMode = storage.DiskSyncBarrier.String()
+		}
+	}
+	if err := storage.SetDiskSyncMode(syncMode); err != nil {
+		return nil, err
+	}
 	// Required recovery runs before serve initializes its logger/tracer. Report
 	// deferred full-tree cleanup on stderr, keeping CLI JSON stdout usable.
 	files, err := storage.OpenFileStoreWithStartupLogger(cfg.DataDir, observability.NewLogger(os.Stderr))

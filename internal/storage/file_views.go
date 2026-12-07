@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
@@ -24,35 +25,7 @@ type localViewGate struct {
 // PinReadView protects even files that a read has not opened yet. GC defers
 // reclamation until older views finish; purge and restore still wait exclusively.
 func (s *TenantStore) PinReadView(ctx context.Context, tenantID string) (func(), error) {
-	release, err := s.lockReadViews(ctx, tenantID, false)
-	files := s.localFileStore()
-	if err != nil || files == nil {
-		return release, err
-	}
-	r := files.runtime
-	r.mu.Lock()
-	g := r.views[s.tenantObjectPrefix(tenantID)]
-	if g == nil {
-		r.mu.Unlock()
-		return release, nil
-	}
-	g.clock++
-	epoch := g.clock
-	if g.active == nil {
-		g.active = make(map[uint64]localReadView)
-	}
-	g.active[epoch] = localReadView{started: time.Now(), span: trace.SpanContextFromContext(ctx)}
-	r.mu.Unlock()
-	return sync.OnceFunc(func() {
-		r.mu.Lock()
-		delete(g.active, epoch)
-		r.mu.Unlock()
-		release()
-		// Check deferred candidates only after releasing both the runtime
-		// mutex and the view gate. The queue uses retirement barriers so a
-		// newer reader's release cannot repeatedly wake older pinned work.
-		s.indexGCCandidates.readViewsReleased(tenantID)
-	}), nil
+	return s.lockLocalGateWithEpoch(ctx, tenantID, false, false, true)
 }
 
 func (s *TenantStore) lockReadViews(ctx context.Context, tenantID string, write bool) (func(), error) {
@@ -93,7 +66,11 @@ func (s *TenantStore) pauseLocalIngest(ctx context.Context, tenantID string) (re
 }
 
 func (s *TenantStore) lockLocalGate(ctx context.Context, tenantID string, write, admission bool) (func(), error) {
-	files := exclusiveFileStore(s.Objects)
+	return s.lockLocalGateWithEpoch(ctx, tenantID, write, admission, false)
+}
+
+func (s *TenantStore) lockLocalGateWithEpoch(ctx context.Context, tenantID string, write, admission, trackEpoch bool) (func(), error) {
+	files := s.localFileStore()
 	if files == nil || tenantID == "" {
 		return func() {}, nil
 	}
@@ -105,6 +82,7 @@ func (s *TenantStore) lockLocalGate(ctx context.Context, tenantID string, write,
 		return nil, err
 	}
 	r := files.runtime
+	key := s.tenantObjectPrefix(tenantID)
 	r.mu.Lock()
 	gates := r.views
 	if admission {
@@ -113,13 +91,58 @@ func (s *TenantStore) lockLocalGate(ctx context.Context, tenantID string, write,
 		}
 		gates = r.ingestAdmissions
 	}
-	key := s.tenantObjectPrefix(tenantID)
 	g := gates[key]
 	if g == nil {
 		g = &localViewGate{changed: make(chan struct{})}
 		gates[key] = g
 	}
 	g.refs++
+	finishRef := func() {
+		g.refs--
+		if g.waiting > 0 || g.waitingReaders > 0 {
+			close(g.changed)
+			g.changed = make(chan struct{})
+		} else if g.refs == 0 {
+			delete(gates, key)
+			// A GC retry may still reference this gate. With no readers left,
+			// its retirement proofs are no longer needed.
+			g.retired = nil
+		}
+	}
+	pin := func() uint64 {
+		g.clock++
+		if g.active == nil {
+			g.active = make(map[uint64]localReadView)
+		}
+		g.active[g.clock] = localReadView{started: time.Now(), span: trace.SpanContextFromContext(ctx)}
+		return g.clock
+	}
+	// Fast path: uncontended reader when no exclusive writer is active or waiting.
+	if !write && !g.writer && g.waiting == 0 && ctx.Err() == nil {
+		g.readers++
+		var epoch uint64
+		if trackEpoch {
+			epoch = pin()
+		}
+		r.mu.Unlock()
+		var released atomic.Bool
+		return func() {
+			if !released.CompareAndSwap(false, true) {
+				return
+			}
+			r.mu.Lock()
+			if trackEpoch {
+				delete(g.active, epoch)
+			}
+			g.readers--
+			finishRef()
+			r.mu.Unlock()
+			releaseOperation()
+			if trackEpoch {
+				s.indexGCCandidates.readViewsReleased(tenantID)
+			}
+		}, nil
+	}
 	var cancelStreams []context.CancelFunc
 	if write {
 		g.waiting++
@@ -150,18 +173,6 @@ func (s *TenantStore) lockLocalGate(ctx context.Context, tenantID string, write,
 			}
 		}
 	}
-	finishRef := func() {
-		g.refs--
-		if g.refs == 0 {
-			delete(gates, key)
-			// A completed GC pass may still hold this gate as a retry hint.
-			// No operation can use its retirement proofs after removal, so do
-			// not retain thousands of file keys until the next scheduler poll.
-			g.retired = nil
-		}
-		close(g.changed)
-		g.changed = make(chan struct{})
-	}
 	for {
 		if err := ctx.Err(); err != nil {
 			leaveQueue()
@@ -176,24 +187,38 @@ func (s *TenantStore) lockLocalGate(ctx context.Context, tenantID string, write,
 		}
 		if !g.writer && ((write && g.readers == 0 && !g.readerTurn) || (!write && (g.waiting == 0 || g.readerTurn))) {
 			leaveQueue()
+			var epoch uint64
 			if write {
 				g.writer = true
 			} else {
 				g.readers++
+				if trackEpoch {
+					epoch = pin()
+				}
 			}
 			r.mu.Unlock()
+			var released atomic.Bool
 			return func() {
+				if !released.CompareAndSwap(false, true) {
+					return
+				}
 				r.mu.Lock()
 				if write {
 					g.writer = false
 					// Queued reads get a turn between exclusive operations.
 					g.readerTurn = !admission && g.waitingReaders > 0
 				} else {
+					if trackEpoch {
+						delete(g.active, epoch)
+					}
 					g.readers--
 				}
 				finishRef()
 				r.mu.Unlock()
 				releaseOperation()
+				if trackEpoch {
+					s.indexGCCandidates.readViewsReleased(tenantID)
+				}
 			}, nil
 		}
 		changed := g.changed

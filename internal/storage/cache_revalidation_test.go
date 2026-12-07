@@ -116,8 +116,16 @@ func TestReaderCachePublicationSupersedesManifestFailure(t *testing.T) {
 }
 
 func TestReaderCachePublicationSupersedesQueuedLoad(t *testing.T) {
-	for _, queueTimeout := range []time.Duration{time.Second, 0} {
-		t.Run(queueTimeout.String(), func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		bytes   int64
+	}{
+		{"bounded wait", time.Second, defaultReaderCacheMaxBytes},
+		{"unbounded wait", 0, defaultReaderCacheMaxBytes},
+		{"oversized", time.Second, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			files, err := OpenFileStore(t.TempDir())
@@ -132,14 +140,23 @@ func TestReaderCachePublicationSupersedesQueuedLoad(t *testing.T) {
 			published, _ := writer.getWriteCache("tenant-a")
 			reader := NewTenantStore(files, "test")
 			cache := NewReaderCache(reader, time.Minute)
-			cache.ConfigureLoadAdmission(1, queueTimeout)
+			cache.ConfigureCapacity(1, tc.bytes)
+			cache.ConfigureLoadAdmission(1, tc.timeout)
 			releaseSlot, err := cache.acquireStoreLoad(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer releaseSlot()
 			done := make(chan error, 1)
-			go func() { _, _, err := cache.Load(ctx, "tenant-a"); done <- err }()
+			go func() {
+				g, manifest, err := cache.Load(ctx, "tenant-a")
+				if err == nil {
+					if _, ok := g.GetEntity("one"); !ok || manifest.Version != published.Manifest.Version {
+						err = fmt.Errorf("published graph missing from version %d", manifest.Version)
+					}
+				}
+				done <- err
+			}()
 			for {
 				files.runtime.mu.Lock()
 				views := len(files.runtime.views)
@@ -156,6 +173,9 @@ func TestReaderCachePublicationSupersedesQueuedLoad(t *testing.T) {
 			reader.setWriteCache("tenant-a", published)
 			if err := <-done; err != nil {
 				t.Fatalf("publication did not bypass obsolete admission: %v", err)
+			}
+			if cache.Status("tenant-a").Cached != (tc.bytes > 1) {
+				t.Fatal("reader cache did not enforce its configured size")
 			}
 			if cache.Status("tenant-a").Loading || len(cache.loadSlots) != 1 {
 				t.Fatal("publication retained load registration or changed another load's admission")

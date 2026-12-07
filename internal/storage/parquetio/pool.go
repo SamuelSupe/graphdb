@@ -10,7 +10,7 @@ import (
 
 const (
 	poolMinShift = 6  // 64 bytes
-	poolMaxShift = 18 // 256 KiB
+	poolMaxShift = 20 // 1 MiB
 	poolNumSizes = poolMaxShift - poolMinShift + 1
 	poolMinCap   = 1 << poolMinShift
 	poolMaxCap   = 1 << poolMaxShift

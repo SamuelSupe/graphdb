@@ -177,6 +177,7 @@ func entityScanQueryHash(options EntityScanOptions) string {
 	options.Limit = 0
 	options.MinVersion = 0
 	options.SkipGraphFallback = false
+	options.BorrowReadOnly = false
 	return scanQueryHash(options)
 }
 
@@ -185,6 +186,7 @@ func edgeScanQueryHash(options EdgeScanOptions) string {
 	options.Limit = 0
 	options.MinVersion = 0
 	options.SkipGraphFallback = false
+	options.BorrowReadOnly = false
 	return scanQueryHash(options)
 }
 

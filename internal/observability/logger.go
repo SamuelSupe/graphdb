@@ -1,6 +1,7 @@
 package observability
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -13,9 +14,191 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+// BufferedLogWriter wraps an io.Writer (such as os.Stdout) with a 64 KiB
+// buffer and periodic background flush so high-QPS request logging does not
+// issue one write syscall per HTTP request.
+type BufferedLogWriter struct {
+	mu     sync.Mutex
+	bw     *bufio.Writer
+	closed bool
+	stopCh chan struct{}
+	doneCh chan struct{}
+}
+
+func NewBufferedLogWriter(out io.Writer, flushInterval time.Duration) *BufferedLogWriter {
+	if flushInterval <= 0 {
+		flushInterval = 50 * time.Millisecond
+	}
+	w := &BufferedLogWriter{
+		bw:     bufio.NewWriterSize(out, 64<<10),
+		stopCh: make(chan struct{}),
+		doneCh: make(chan struct{}),
+	}
+	go func() {
+		defer close(w.doneCh)
+		ticker := time.NewTicker(flushInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				w.Flush()
+			case <-w.stopCh:
+				w.Flush()
+				return
+			}
+		}
+	}()
+	return w
+}
+
+func (w *BufferedLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	n, err := w.bw.Write(p)
+	w.mu.Unlock()
+	return n, err
+}
+
+func (w *BufferedLogWriter) Flush() {
+	w.mu.Lock()
+	if w.bw.Buffered() > 0 {
+		_ = w.bw.Flush()
+	}
+	w.mu.Unlock()
+}
+
+func (w *BufferedLogWriter) Close() error {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil
+	}
+	w.closed = true
+	close(w.stopCh)
+	w.mu.Unlock()
+	<-w.doneCh
+	return nil
+}
+
 type Logger struct {
 	mu  sync.Mutex
 	out io.Writer
+}
+
+// LogHTTPRequest writes a structured http_request log entry directly without
+// allocating an intermediate map[string]any per request.
+func (l *Logger) LogHTTPRequest(ctx context.Context, tenant, method, path, route string, interrupted bool, status int, durationMS float64) {
+	if l == nil || l.out == nil || l.out == io.Discard {
+		return
+	}
+	buf := logBufferPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= 16<<10 {
+			logBufferPool.Put(buf)
+		}
+	}()
+	buf.WriteString(`{"ts":"`)
+	var tsBuf [40]byte
+	buf.Write(time.Now().UTC().AppendFormat(tsBuf[:0], time.RFC3339Nano))
+	buf.WriteString(`","level":"info","event":"http_request","tenant":`)
+	appendJSONString(buf, tenant)
+	buf.WriteString(`,"method":`)
+	appendJSONString(buf, method)
+	buf.WriteString(`,"path":`)
+	appendJSONString(buf, path)
+	buf.WriteString(`,"route":`)
+	appendJSONString(buf, route)
+	buf.WriteString(`,"interrupted":`)
+	if interrupted {
+		buf.WriteString("true")
+	} else {
+		buf.WriteString("false")
+	}
+	buf.WriteString(`,"status":`)
+	buf.Write(strconv.AppendInt(buf.AvailableBuffer(), int64(status), 10))
+	buf.WriteString(`,"duration_ms":`)
+	buf.Write(strconv.AppendFloat(buf.AvailableBuffer(), durationMS, 'g', -1, 64))
+	if span := trace.SpanContextFromContext(ctx); span.HasTraceID() {
+		buf.WriteString(`,"trace_id":`)
+		appendJSONString(buf, span.TraceID().String())
+	}
+	buf.WriteString("}\n")
+
+	l.writeRaw(buf.Bytes())
+}
+
+// LogQueryCompleted writes a structured query_completed or slow_query log line
+// without allocating a map[string]any on every query.
+func (l *Logger) LogQueryCompleted(
+	ctx context.Context,
+	slow bool,
+	tenant, op, status string,
+	durationMS float64,
+	version int64,
+	scanned, visited, returned, cost int,
+	truncated bool,
+	errMsg string,
+) {
+	if l == nil || l.out == nil || l.out == io.Discard {
+		return
+	}
+	buf := logBufferPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= 16<<10 {
+			logBufferPool.Put(buf)
+		}
+	}()
+	buf.WriteString(`{"ts":"`)
+	var tsBuf [40]byte
+	buf.Write(time.Now().UTC().AppendFormat(tsBuf[:0], time.RFC3339Nano))
+	if slow {
+		buf.WriteString(`","level":"info","event":"slow_query","tenant":`)
+	} else {
+		buf.WriteString(`","level":"info","event":"query_completed","tenant":`)
+	}
+	appendJSONString(buf, tenant)
+	buf.WriteString(`,"op":`)
+	appendJSONString(buf, op)
+	buf.WriteString(`,"status":`)
+	appendJSONString(buf, status)
+	buf.WriteString(`,"duration_ms":`)
+	buf.Write(strconv.AppendFloat(buf.AvailableBuffer(), durationMS, 'g', -1, 64))
+	buf.WriteString(`,"version":`)
+	buf.Write(strconv.AppendInt(buf.AvailableBuffer(), version, 10))
+	buf.WriteString(`,"scanned":`)
+	buf.Write(strconv.AppendInt(buf.AvailableBuffer(), int64(scanned), 10))
+	buf.WriteString(`,"visited":`)
+	buf.Write(strconv.AppendInt(buf.AvailableBuffer(), int64(visited), 10))
+	buf.WriteString(`,"returned":`)
+	buf.Write(strconv.AppendInt(buf.AvailableBuffer(), int64(returned), 10))
+	buf.WriteString(`,"cost":`)
+	buf.Write(strconv.AppendInt(buf.AvailableBuffer(), int64(cost), 10))
+	buf.WriteString(`,"truncated":`)
+	if truncated {
+		buf.WriteString("true")
+	} else {
+		buf.WriteString("false")
+	}
+	if errMsg != "" {
+		buf.WriteString(`,"error":`)
+		appendJSONString(buf, errMsg)
+	}
+	buf.WriteString(`,"trace_id":`)
+	appendJSONString(buf, trace.SpanContextFromContext(ctx).TraceID().String())
+	buf.WriteString("}\n")
+
+	l.writeRaw(buf.Bytes())
+}
+
+func (l *Logger) writeRaw(line []byte) {
+	if bw, ok := l.out.(*BufferedLogWriter); ok {
+		_, _ = bw.Write(line)
+		return
+	}
+	l.mu.Lock()
+	_, _ = l.out.Write(line)
+	l.mu.Unlock()
 }
 
 var logBufferPool = sync.Pool{
@@ -136,9 +319,7 @@ func (l *Logger) write(ctx context.Context, level string, event string, fields m
 	}
 	buf.WriteString("}\n")
 
-	l.mu.Lock()
-	_, _ = l.out.Write(buf.Bytes())
-	l.mu.Unlock()
+	l.writeRaw(buf.Bytes())
 }
 
 func appendJSONKey(buf *bytes.Buffer, key string) {

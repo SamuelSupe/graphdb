@@ -4,6 +4,16 @@ Complete this checklist against the exact candidate binary and retained evidence
 A passing short test does not establish a performance claim. This is the default
 checklist. Check the release-specific evidence for completed items.
 
+## 2.7.6 qualification
+
+The [tag workflow](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml?query=branch%3Av2.7.6)
+qualifies direct and WAL ingestion, restart and mixed workloads, S3 backup and
+restore, TLS gateway roles, Raft and tenant sharding, partitioned WAL recovery
+and upgrades, and packaged Linux AMD64 and ARM64 execution. Check the workflow
+and `release/evidence/` in the [full archive](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.6)
+for the exact build. See the [release notes](../release/local-disk.md) for
+the standalone changes and upgrade instructions.
+
 ## 2.7.3 qualification
 
 Use the [tag workflow](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml?query=branch%3Av2.7.3)
@@ -12,7 +22,7 @@ to verify the packaged build. The tag gate covers standalone direct and WAL
 ingest, restart and mixed workloads, S3 backup and restore, the TLS gateway,
 Raft and tenant sharding, partitioned WAL recovery and upgrades, and Linux
 AMD64 and ARM64 execution. The same-host Raft tests qualify the covered
-scenarios on independent containers. See the [release notes](../release/local-disk.md)
+scenarios on independent containers. See the [2.7.3 release notes](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.3)
 for changes and upgrade instructions.
 
 ## 2.7.2 qualification

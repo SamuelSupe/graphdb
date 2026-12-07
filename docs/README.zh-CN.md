@@ -1,8 +1,8 @@
 # GGraphDB 文档中心
 
-[English](README.md) · [项目首页](../README.zh-CN.md) · [下载发行版](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.3)
+[English](README.md) · [项目首页](../README.zh-CN.md) · [下载发行版](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.6)
 
-当前稳定版为 **2.7.3**。本版变更和升级步骤见[发行说明](../release/local-disk.md)。
+当前稳定版为 **2.7.6**。本版变更和升级步骤见[发行说明](../release/local-disk.md)。
 用户指南与控制台文档均提供中英文版本；部分集群运维专题目前仅有中文。
 
 ## 推荐阅读路径
@@ -11,7 +11,7 @@
 | --- | --- |
 | 首次体验 | [快速开始](user/quickstart.zh-CN.md) → [控制台](management-ui.zh-CN.md) → [使用手册](user/usage-manual.zh-CN.md) |
 | 接入业务数据 | [数据模型](user/data-model.zh-CN.md) → [写入与采集](user/write-ingest.zh-CN.md) → [查询](user/read-query.zh-CN.md) → [SDK](user/sdk.zh-CN.md) |
-| 准备部署 | [发行版部署](user/release-deployment.zh-CN.md) → [生产安全](security-deployment.zh-CN.md) → [备份恢复](object-backup.zh-CN.md) → [发布验收](release-checklist.md#273-qualification) |
+| 准备部署 | [发行版部署](user/release-deployment.zh-CN.md) → [生产安全](security-deployment.zh-CN.md) → [备份恢复](object-backup.zh-CN.md) → [发布验收](release-checklist.md#276-qualification) |
 
 ## 用户指南
 
@@ -65,9 +65,9 @@
 | API 契约 | [API 地图](user/api-map.zh-CN.md) · [English](user/api-map.md) · [OpenAPI](openapi.yaml) · [错误码](error_codes.md) |
 | 查询语言 | [查询能力](query_capabilities.md) · [GraphQL](graphql.zh-CN.md) · [English](graphql.md) · [旧文本 DSL](gql.md) |
 | 版本与缺口 | [命名与兼容](naming-and-compatibility.zh-CN.md) · [English](naming-and-compatibility.md) · [功能缺口](product_function_gaps.md) |
-| 2.7.3 发行证据 | [发布验收](release-checklist.md#273-qualification) · [发行资产](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.3) |
+| 2.7.6 发行证据 | [发布验收](release-checklist.md#276-qualification) · [发行资产](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.6) |
 
-当前源码的 SDK 与 OpenAPI 版本为 2.7.3。Go 模块 `/v2`、HTTP `/v1` 和独立 Raft 协议编号
+当前源码的 SDK 与 OpenAPI 版本为 2.7.6。Go 模块 `/v2`、HTTP `/v1` 和独立 Raft 协议编号
 各自遵循兼容契约，不能用产品版本号替换。
 
 ## 历史版本

@@ -137,7 +137,7 @@ func (s *ingestWALWriterState) initializeDurableTail() error {
 		if err != nil {
 			return err
 		}
-		if err = errors.Join(file.Sync(), file.Close()); err != nil {
+		if err = errors.Join(syncStorageFile(file), file.Close()); err != nil {
 			return err
 		}
 	}

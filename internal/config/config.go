@@ -33,6 +33,7 @@ type Config struct {
 	ReaderCacheLoadMaxConcurrent      int
 	ReaderCacheLoadQueueTimeout       time.Duration
 	DataDir                           string
+	DiskSyncMode                      string
 	DiskMinFreeBytes                  int64
 	DiskMinFreePercent                int
 	DiskMinFreeInodes                 int64
@@ -151,6 +152,7 @@ func Load() (Config, error) {
 		ReaderCacheLoadMaxConcurrent:      4,
 		ReaderCacheLoadQueueTimeout:       2 * time.Second,
 		DataDir:                           getenv("GRAPHDB_DATA_DIR", ".graphdb"),
+		DiskSyncMode:                      strings.ToLower(strings.TrimSpace(os.Getenv("GRAPHDB_DISK_SYNC_MODE"))),
 		DiskMinFreeBytes:                  256 << 20,
 		DiskMinFreePercent:                5,
 		DiskMinFreeInodes:                 1024,
@@ -436,6 +438,10 @@ func Load() (Config, error) {
 	default:
 		return Config{}, fmt.Errorf("unsupported GRAPHDB_MODE %q", cfg.Mode)
 	}
+	diskSyncMode, err := storage.ParseDiskSyncMode(cfg.DiskSyncMode)
+	if err != nil {
+		return Config{}, fmt.Errorf("GRAPHDB_DISK_SYNC_MODE: %w", err)
+	}
 	if err := cfg.validateObjectStore(); err != nil {
 		return Config{}, err
 	}
@@ -451,6 +457,9 @@ func Load() (Config, error) {
 	cfg.Raft, err = loadRaftConfig(cfg.DataDir)
 	if err != nil {
 		return Config{}, err
+	}
+	if diskSyncMode == storage.DiskSyncAsync && (cfg.Raft.Enabled || (cfg.IngestMode == "wal" && cfg.IngestWALDurability == storage.IngestWALDurabilitySync)) {
+		return Config{}, fmt.Errorf("GRAPHDB_DISK_SYNC_MODE=async requires standalone direct ingest or WAL with GRAPHDB_INGEST_WAL_DURABILITY=os")
 	}
 	if cfg.Raft.Enabled {
 		if cfg.Raft.Addr == cfg.Addr || cfg.Raft.Addr == cfg.AdminAddr {

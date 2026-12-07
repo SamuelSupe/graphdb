@@ -56,6 +56,29 @@ func (s *TenantStore) buildIncrementalEntityPages(ctx context.Context, tenantID 
 			}
 			byRange[n] = append(byRange[n], id)
 		}
+		if !ranged && !s.WriteIndexRangePages && len(shard) == 2 {
+			page := EntityPageData{LayoutVersion: CurrentObjectLayoutVersion, TenantID: tenantID, Shard: shard, Version: version, UpdatedAt: now, hashCanonical: true}
+			if err := after.VisitEntityStorageShard(shard, func(entity graph.Entity) error {
+				page.Entities = append(page.Entities, entity)
+				page.hashCanonical = page.hashCanonical && graphEntityHashCanonical(entity)
+				return nil
+			}); err != nil {
+				return nil, nil, err
+			}
+			if len(page.Entities) == 0 {
+				removed[shard] = true
+				continue
+			}
+			sort.Slice(page.Entities, func(i, j int) bool { return page.Entities[i].ID < page.Entities[j].ID })
+			page.logicalContentHash = entityPageContentHash(page)
+			nextSpec := entityPageSpecs([]EntityPageData{page})[0]
+			if old.ContentHash == nextSpec.ContentHash {
+				nextSpec.Objects = append([]IndexObject(nil), old.Objects...)
+			}
+			pages = append(pages, page)
+			replacements[shard] = nextSpec
+			continue
+		}
 		var nextObjects []IndexObject
 		shrank := map[string]bool{}
 		var nextLegacy EntityPageSpec

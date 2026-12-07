@@ -167,6 +167,26 @@ var jsonResponseBufPool = sync.Pool{
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
+	enc := getFastJSONEncoder()
+	if handled, err := enc.tryEncode(value); handled {
+		if err != nil {
+			putFastJSONEncoder(enc)
+			writeJSONFallback(w, http.StatusInternalServerError, buildErrorResponse(ErrorCodeInternal, "response encoding failed", false, nil))
+			return
+		}
+		h := w.Header()
+		h.Set("Content-Type", "application/json")
+		h.Set("Content-Length", strconv.Itoa(len(enc.buf)))
+		w.WriteHeader(status)
+		_, _ = w.Write(enc.buf)
+		putFastJSONEncoder(enc)
+		return
+	}
+	putFastJSONEncoder(enc)
+	writeJSONFallback(w, status, value)
+}
+
+func writeJSONFallback(w http.ResponseWriter, status int, value any) {
 	buf := jsonResponseBufPool.Get().(*bytes.Buffer)
 	buf.Reset()
 	defer func() {
@@ -179,7 +199,9 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 		status = http.StatusInternalServerError
 		_ = json.NewEncoder(buf).Encode(buildErrorResponse(ErrorCodeInternal, "response encoding failed", false, nil))
 	}
-	w.Header().Set("Content-Type", "application/json")
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("Content-Length", strconv.Itoa(buf.Len()))
 	w.WriteHeader(status)
 	_, _ = w.Write(buf.Bytes())
 }

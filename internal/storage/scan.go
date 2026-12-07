@@ -24,6 +24,7 @@ type EntityScanOptions struct {
 	Cursor            string
 	MinVersion        int64
 	SkipGraphFallback bool `json:"-"`
+	BorrowReadOnly    bool `json:"-"`
 }
 
 type EntityScanResult struct {
@@ -43,6 +44,7 @@ type EdgeScanOptions struct {
 	Cursor            string
 	MinVersion        int64
 	SkipGraphFallback bool `json:"-"`
+	BorrowReadOnly    bool `json:"-"`
 }
 
 type EdgeScanResult struct {

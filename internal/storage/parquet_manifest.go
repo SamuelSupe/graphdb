@@ -56,6 +56,11 @@ func marshalParquetManifest(ctx context.Context, manifest Manifest) ([]byte, err
 	commitKeyCount := int64(len(normalized.CommitKeys))
 
 	return parquetio.WriteRecordTable(ctx, parquetManifestArrowSchema(), nil, true, func(builder *array.RecordBuilder) error {
+		rowCount := len(normalized.CommitSegments) + len(normalized.CommitKeys)
+		if rowCount == 0 {
+			rowCount = 1
+		}
+		builder.Reserve(rowCount)
 		bLayoutVersion := builder.Field(parquetManifestColumnLayoutVersion).(*array.Int64Builder)
 		bTenantID := builder.Field(parquetManifestColumnTenantID).(*array.StringBuilder)
 		bVersion := builder.Field(parquetManifestColumnVersion).(*array.Int64Builder)

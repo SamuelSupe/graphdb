@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"iter"
 	"maps"
+	"math/bits"
 	"sync/atomic"
 )
 
@@ -18,9 +19,10 @@ type graphMapBucket[V any] struct {
 // callers must copy nested maps or slices before modifying a shared value.
 // Published maps support concurrent reads and clones; writes require isolation.
 type ShardedMap[V any] struct {
-	small   *graphMapBucket[V]
-	buckets *[graphMapShards]*graphMapBucket[V]
-	size    int
+	small    *graphMapBucket[V]
+	buckets  *[graphMapShards]*graphMapBucket[V]
+	nonEmpty [4]uint64
+	size     int
 }
 
 func NewShardedMap[V any]() *ShardedMap[V] { return &ShardedMap[V]{} }
@@ -86,6 +88,7 @@ func (m *ShardedMap[V]) writable(key string) map[string]V {
 	if bucket == nil {
 		bucket = &graphMapBucket[V]{values: make(map[string]V)}
 		m.buckets[index] = bucket
+		m.nonEmpty[index>>6] |= 1 << (index & 63)
 	} else if bucket.shared.Load() {
 		bucket = &graphMapBucket[V]{values: maps.Clone(bucket.values)}
 		m.buckets[index] = bucket
@@ -147,6 +150,7 @@ func (m *ShardedMap[V]) Delete(key string) {
 	m.size--
 	if len(bucket.values) == 0 {
 		m.buckets[index] = nil
+		m.nonEmpty[index>>6] &^= 1 << (index & 63)
 	}
 }
 
@@ -159,51 +163,97 @@ func (m *ShardedMap[V]) Clone() *ShardedMap[V] {
 		clone.small, clone.size = m.small, m.size
 	} else if m != nil && m.buckets != nil {
 		clone.buckets = new([graphMapShards]*graphMapBucket[V])
+		clone.nonEmpty = m.nonEmpty
 		clone.size = m.size
-		for index, bucket := range m.buckets {
-			if bucket != nil {
-				if !bucket.shared.Load() {
-					bucket.shared.Store(true)
+		for wordIdx, word := range m.nonEmpty {
+			for word != 0 {
+				bit := bits.TrailingZeros64(word)
+				index := (wordIdx << 6) | bit
+				bucket := m.buckets[index]
+				if bucket != nil {
+					if !bucket.shared.Load() {
+						bucket.shared.Store(true)
+					}
+					clone.buckets[index] = bucket
 				}
-				clone.buckets[index] = bucket
+				word &= word - 1
 			}
 		}
 	}
 	return clone
 }
 
-func (m *ShardedMap[V]) All() iter.Seq2[string, V] {
-	return func(yield func(string, V) bool) {
-		if m != nil && m.small != nil {
-			for key, value := range m.small.values {
-				if !yield(key, value) {
-					return
-				}
+func (m *ShardedMap[V]) ForEach(visit func(string, V) bool) {
+	if m == nil {
+		return
+	}
+	if m.small != nil {
+		for key, value := range m.small.values {
+			if !visit(key, value) {
+				return
 			}
-			return
 		}
-		if m == nil || m.buckets == nil {
-			return
-		}
-		for _, bucket := range m.buckets {
+		return
+	}
+	if m.buckets == nil {
+		return
+	}
+	for wordIdx, word := range m.nonEmpty {
+		for word != 0 {
+			bit := bits.TrailingZeros64(word)
+			bucket := m.buckets[(wordIdx<<6)|bit]
 			if bucket != nil {
 				for key, value := range bucket.values {
-					if !yield(key, value) {
+					if !visit(key, value) {
 						return
 					}
 				}
 			}
+			word &= word - 1
 		}
+	}
+}
+
+func (m *ShardedMap[V]) ForEachKey(visit func(string) bool) {
+	if m == nil {
+		return
+	}
+	if m.small != nil {
+		for key := range m.small.values {
+			if !visit(key) {
+				return
+			}
+		}
+		return
+	}
+	if m.buckets == nil {
+		return
+	}
+	for wordIdx, word := range m.nonEmpty {
+		for word != 0 {
+			bit := bits.TrailingZeros64(word)
+			bucket := m.buckets[(wordIdx<<6)|bit]
+			if bucket != nil {
+				for key := range bucket.values {
+					if !visit(key) {
+						return
+					}
+				}
+			}
+			word &= word - 1
+		}
+	}
+}
+
+func (m *ShardedMap[V]) All() iter.Seq2[string, V] {
+	return func(yield func(string, V) bool) {
+		m.ForEach(yield)
 	}
 }
 
 func (m *ShardedMap[V]) Keys() iter.Seq[string] {
 	return func(yield func(string) bool) {
-		for key := range m.All() {
-			if !yield(key) {
-				return
-			}
-		}
+		m.ForEachKey(yield)
 	}
 }
 

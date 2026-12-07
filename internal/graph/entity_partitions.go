@@ -108,6 +108,41 @@ func (g *Graph) shareEntityPartitions() *entityPartitions {
 	return g.entityPartitions
 }
 
+// EntityStorageShardCount is the fixed number of hex entity storage shards (00..3f).
+const EntityStorageShardCount = entityPartitionCount
+
+// EntityStorageShardName returns the two-character lowercase hex name for shard index 0..63.
+func EntityStorageShardName(index int) string {
+	return entityPartitionShardNames[index]
+}
+
+// ParseEntityStorageShardIndex parses a two-character lowercase hex shard name into 0..63.
+func ParseEntityStorageShardIndex(shard string) (int, bool) {
+	return parseEntityStorageShard(shard)
+}
+
+// AppendEntityStorageShardIDs appends all entity IDs in storage shard index (0..63) to dst.
+func (g *Graph) AppendEntityStorageShardIDs(index int, dst []string) []string {
+	if index < 0 || index >= entityPartitionCount {
+		return dst
+	}
+	parts := g.shareEntityPartitions()
+	ids := parts[index]
+	if ids == nil || ids.Len() == 0 {
+		return dst
+	}
+	if cap(dst)-len(dst) < ids.Len() {
+		grown := make([]string, len(dst), len(dst)+ids.Len())
+		copy(grown, dst)
+		dst = grown
+	}
+	ids.ForEachKey(func(id string) bool {
+		dst = append(dst, id)
+		return true
+	})
+	return dst
+}
+
 // VisitEntityStorageShard visits one page's entities without scanning other
 // pages. Values are borrowed from the immutable graph and must not be modified.
 func (g *Graph) VisitEntityStorageShard(shard string, visit func(Entity) error) error {
@@ -120,12 +155,15 @@ func (g *Graph) VisitEntityStorageShard(shard string, visit func(Entity) error) 
 	if ids == nil {
 		return nil
 	}
-	for id := range ids.Keys() {
+	var visitErr error
+	ids.ForEachKey(func(id string) bool {
 		if err := visit(g.Entities.At(id)); err != nil {
-			return err
+			visitErr = err
+			return false
 		}
-	}
-	return nil
+		return true
+	})
+	return visitErr
 }
 
 // VisitEdgeStorageShard uses endpoint membership and adjacency to visit only

@@ -12,6 +12,13 @@ type fieldIndexOrderKey struct {
 	value string
 }
 
+type fieldSortOrderKey struct {
+	kind        string
+	filterField string
+	filterValue string
+	sortField   string
+}
+
 // Avoid retaining a cache entry for point-lookup buckets that are cheaper to
 // sort than to keep for the lifetime of the graph snapshot.
 const minCachedFieldIndexOrder = 32
@@ -129,6 +136,9 @@ func (g *Graph) invalidateFieldIndexOrder() {
 	g.fieldValueOrder = nil
 	g.fieldValueOrderBytes = 0
 	g.fieldValueOrderShared = false
+	g.fieldSortOrder = nil
+	g.fieldSortOrderBytes = 0
+	g.fieldSortOrderShared = false
 	g.fieldIndexOrderMu.Unlock()
 }
 
@@ -176,6 +186,15 @@ func (g *Graph) inheritReadOrder(source *Graph) {
 		valueOrderBytes = source.fieldValueOrderBytes
 		valueShared = true
 	}
+	var sortOrder map[fieldSortOrderKey][]string
+	var sortOrderBytes int64
+	sortShared := false
+	if len(source.fieldSortOrder) > 0 {
+		source.fieldSortOrderShared = true
+		sortOrder = source.fieldSortOrder
+		sortOrderBytes = source.fieldSortOrderBytes
+		sortShared = true
+	}
 	source.fieldIndexOrderMu.Unlock()
 
 	// Cached maps and slices are shared copy-on-write and cloned lazily on first write.
@@ -191,6 +210,9 @@ func (g *Graph) inheritReadOrder(source *Graph) {
 	g.fieldValueOrder = valueOrder
 	g.fieldValueOrderBytes = valueOrderBytes
 	g.fieldValueOrderShared = valueShared
+	g.fieldSortOrder = sortOrder
+	g.fieldSortOrderBytes = sortOrderBytes
+	g.fieldSortOrderShared = sortShared
 	g.fieldIndexOrderMu.Unlock()
 	g.neighborOrderMu.Lock()
 	g.neighborOrder = neighborOrder
@@ -253,7 +275,121 @@ func (g *Graph) invalidateFieldValueOrder(kind, field, value string) {
 			delete(g.fieldIndexOrder, key)
 		}
 	}
+	if len(g.fieldSortOrder) > 0 {
+		cloned := false
+		for k, existing := range g.fieldSortOrder {
+			if k.kind == kind && ((k.filterField == field && k.filterValue == value) || k.sortField == field) {
+				if g.fieldSortOrderShared && !cloned {
+					g.fieldSortOrder = maps.Clone(g.fieldSortOrder)
+					g.fieldSortOrderShared = false
+					cloned = true
+				}
+				g.fieldSortOrderBytes = max(0, g.fieldSortOrderBytes-stringSliceBytes(existing))
+				delete(g.fieldSortOrder, k)
+			}
+		}
+	}
 	g.fieldIndexOrderMu.Unlock()
+}
+
+func (g *Graph) invalidateFieldSortByField(kind, field string) {
+	g.fieldIndexOrderMu.Lock()
+	if len(g.fieldSortOrder) > 0 {
+		cloned := false
+		for k, existing := range g.fieldSortOrder {
+			if k.kind == kind && (k.filterField == field || k.sortField == field) {
+				if g.fieldSortOrderShared && !cloned {
+					g.fieldSortOrder = maps.Clone(g.fieldSortOrder)
+					g.fieldSortOrderShared = false
+					cloned = true
+				}
+				g.fieldSortOrderBytes = max(0, g.fieldSortOrderBytes-stringSliceBytes(existing))
+				delete(g.fieldSortOrder, k)
+			}
+		}
+	}
+	g.fieldIndexOrderMu.Unlock()
+}
+
+// SortedFieldIndexIDsByStringField returns cached entity IDs for (kind,
+// filterField == filterValue) ordered by (entity.Fields[sortField] ASC, id ASC)
+// when every entity in that posting list holds a string value for sortField.
+func (g *Graph) SortedFieldIndexIDsByStringField(kind, filterField string, filterValue any, sortField string) ([]string, bool) {
+	key, ok := ScalarIndexKey(filterValue)
+	if !ok {
+		return nil, false
+	}
+	valueIDs := g.fieldIndex[kind][filterField].At(key)
+	n := valueIDs.Len()
+	if n < minCachedFieldIndexOrder {
+		return nil, false
+	}
+	cacheKey := fieldSortOrderKey{
+		kind:        kind,
+		filterField: filterField,
+		filterValue: key,
+		sortField:   sortField,
+	}
+	g.fieldIndexOrderMu.Lock()
+	if ids, hit := g.fieldSortOrder[cacheKey]; hit {
+		g.fieldIndexOrderMu.Unlock()
+		return ids, true
+	}
+	g.fieldIndexOrderMu.Unlock()
+
+	type sortEntry struct {
+		val string
+		id  string
+	}
+	entries := make([]sortEntry, 0, n)
+	allStrings := true
+	valueIDs.ForEachKey(func(id string) bool {
+		entity, exists := g.Entities.Get(id)
+		if !exists {
+			return true
+		}
+		v, ok := entity.Fields[sortField].(string)
+		if !ok {
+			allStrings = false
+			return false
+		}
+		entries = append(entries, sortEntry{val: v, id: id})
+		return true
+	})
+	if !allStrings {
+		return nil, false
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].val != entries[j].val {
+			return entries[i].val < entries[j].val
+		}
+		return entries[i].id < entries[j].id
+	})
+	ids := make([]string, len(entries))
+	for i := range entries {
+		ids[i] = entries[i].id
+	}
+
+	g.fieldIndexOrderMu.Lock()
+	defer g.fieldIndexOrderMu.Unlock()
+	if existing, hit := g.fieldSortOrder[cacheKey]; hit {
+		return existing, true
+	}
+	entryBytes := stringSliceBytes(ids)
+	if entryBytes > maxReadOrderCacheBytes {
+		return ids, true
+	}
+	if g.fieldSortOrder == nil || len(g.fieldSortOrder) >= 256 || g.fieldSortOrderBytes+entryBytes > maxReadOrderCacheBytes {
+		g.fieldSortOrder = map[fieldSortOrderKey][]string{}
+		g.fieldSortOrderBytes = 0
+		g.fieldSortOrderShared = false
+	} else if g.fieldSortOrderShared {
+		g.fieldSortOrder = maps.Clone(g.fieldSortOrder)
+		g.fieldSortOrderShared = false
+	}
+	g.fieldSortOrder[cacheKey] = ids
+	g.fieldSortOrderBytes += entryBytes
+	return ids, true
 }
 
 func (g *Graph) sortedFieldIndexIDs(kind, field, value string) []string {
@@ -294,9 +430,10 @@ func (g *Graph) sortedFieldIndexIDs(kind, field, value string) []string {
 
 func sortedFieldIDs(values *ShardedMap[struct{}]) []string {
 	ids := make([]string, 0, values.Len())
-	for id := range values.Keys() {
+	values.ForEachKey(func(id string) bool {
 		ids = append(ids, id)
-	}
+		return true
+	})
 	sort.Strings(ids)
 	return ids
 }
@@ -327,6 +464,21 @@ func (g *Graph) VisitFieldIndexIDs(kind string, field string, values []any, visi
 	if visit == nil {
 		return 0, nil
 	}
+	if len(values) == 1 {
+		key, ok := ScalarIndexKey(values[0])
+		if !ok {
+			return 0, nil
+		}
+		ids := g.sortedFieldIndexIDs(kind, field, key)
+		visited := 0
+		for _, id := range ids {
+			visited++
+			if err := visit(id); err != nil {
+				return visited, err
+			}
+		}
+		return visited, nil
+	}
 	keys := distinctScalarKeys(values)
 	buckets := make([][]string, 0, len(keys))
 	for _, key := range keys {
@@ -343,6 +495,38 @@ func (g *Graph) VisitFieldIndexIDs(kind string, field string, values []any, visi
 		return true, nil
 	})
 	return visited, err
+}
+
+// VisitFieldIndexIDsUnordered visits matching entity IDs for a single scalar
+// value directly from the underlying field index without acquiring order locks
+// or sorting the posting list. Multi-value queries fall back to VisitFieldIndexIDs
+// to preserve deduplication.
+func (g *Graph) VisitFieldIndexIDsUnordered(kind string, field string, values []any, visit func(string) error) (int, error) {
+	if visit == nil {
+		return 0, nil
+	}
+	if len(values) != 1 {
+		return g.VisitFieldIndexIDs(kind, field, values, visit)
+	}
+	key, ok := ScalarIndexKey(values[0])
+	if !ok {
+		return 0, nil
+	}
+	valueIDs := g.fieldIndex[kind][field].At(key)
+	if valueIDs.Len() == 0 {
+		return 0, nil
+	}
+	visited := 0
+	var visitErr error
+	valueIDs.ForEachKey(func(id string) bool {
+		visited++
+		if err := visit(id); err != nil {
+			visitErr = err
+			return false
+		}
+		return true
+	})
+	return visited, visitErr
 }
 
 type fieldIndexIDCursor struct {

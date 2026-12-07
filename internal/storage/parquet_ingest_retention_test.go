@@ -83,8 +83,11 @@ func retentionReceiptFixture(t testing.TB, record IngestBatchRecord, mode string
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows, err := ingestRecordRows(normalized)
-	if err != nil {
+	var rows []parquetCommitRow
+	if err := visitIngestRecordRows(normalized, func(row parquetCommitRow) error {
+		rows = append(rows, row)
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if mode == "metadata-later" {

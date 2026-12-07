@@ -60,6 +60,46 @@ func writeGraphSnapshotJSON(w http.ResponseWriter, ctx context.Context, tenant s
 	write(`,"relation_types":`)
 	encode(g.ListRelationTypes())
 	write(`,"entities":[`)
+	enc := getFastJSONEncoder()
+	defer putFastJSONEncoder(enc)
+	writeFastEntity := func(entity *graph.Entity) {
+		if err != nil {
+			return
+		}
+		if err = ctx.Err(); err != nil {
+			return
+		}
+		if err = flusher.beforeWrite(); err != nil {
+			return
+		}
+		enc.buf = enc.buf[:0]
+		if err = enc.appendEntity(entity); err != nil {
+			return
+		}
+		if _, err = out.Write(enc.buf); err != nil {
+			return
+		}
+		err = flusher.afterWrite()
+	}
+	writeFastEdge := func(edge *graph.Edge) {
+		if err != nil {
+			return
+		}
+		if err = ctx.Err(); err != nil {
+			return
+		}
+		if err = flusher.beforeWrite(); err != nil {
+			return
+		}
+		enc.buf = enc.buf[:0]
+		if err = enc.appendEdge(edge); err != nil {
+			return
+		}
+		if _, err = out.Write(enc.buf); err != nil {
+			return
+		}
+		err = flusher.afterWrite()
+	}
 	first := true
 	if err == nil {
 		err = g.VisitEntitiesByID("", "", func(entity graph.Entity) (bool, error) {
@@ -67,7 +107,7 @@ func writeGraphSnapshotJSON(w http.ResponseWriter, ctx context.Context, tenant s
 				write(",")
 			}
 			first = false
-			encode(entity.JSONValue())
+			writeFastEntity(&entity)
 			return err == nil, err
 		})
 	}
@@ -82,7 +122,8 @@ func writeGraphSnapshotJSON(w http.ResponseWriter, ctx context.Context, tenant s
 		if i > 0 {
 			write(",")
 		}
-		encode(g.Edges.At(id))
+		edge := g.Edges.At(id)
+		writeFastEdge(&edge)
 	}
 	write("]}}\n")
 	if err == nil {
@@ -91,7 +132,7 @@ func writeGraphSnapshotJSON(w http.ResponseWriter, ctx context.Context, tenant s
 	return err
 }
 
-func (s *Server) withCachedScanGraph(ctx context.Context, tenantID string, minVersion int64, visit func(*graph.Graph, storage.Manifest, storage.ScanCursorBinding) error) (bool, error) {
+func (s *Server) withCachedScanGraph(ctx context.Context, tenantID string, minVersion int64, visit func(*graph.Graph, storage.Manifest, storage.ScanCursorBinding, bool) error) (bool, error) {
 	if s.Mode != "all" || s.Cache == nil {
 		return false, nil
 	}
@@ -99,6 +140,13 @@ func (s *Server) withCachedScanGraph(ctx context.Context, tenantID string, minVe
 	_, err := s.Cache.WithCachedReadOnlyGraph(ctx, tenantID, minVersion, func(g *graph.Graph, manifest storage.Manifest) error {
 		binding, err := s.Store.GetScanCursorBinding(ctx, tenantID, manifest.Version)
 		if errors.Is(err, storage.ErrNotFound) {
+			// If the cached graph already matches the current manifest head,
+			// the persisted index catalog is absent or behind and Store.List*
+			// would fall back to this exact cached graph anyway.
+			if currentVersion, verErr := s.Store.CurrentVersion(ctx, tenantID); verErr == nil && currentVersion == manifest.Version {
+				used = true
+				return visit(g, manifest, storage.ScanCursorBinding{}, false)
+			}
 			return nil
 		}
 		if err != nil {
@@ -107,7 +155,7 @@ func (s *Server) withCachedScanGraph(ctx context.Context, tenantID string, minVe
 		// A returned cursor must remain readable through the persisted catalog
 		// after this in-memory version has been replaced or evicted.
 		used = true
-		return visit(g, manifest, binding)
+		return visit(g, manifest, binding, true)
 	})
 	return used, err
 }
