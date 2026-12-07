@@ -13,9 +13,14 @@ func (s *Server) indexCatalog(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	release, ok := s.enterRead(w, r, tenantID)
+	if !ok {
+		return
+	}
+	defer release()
 	catalog, err := s.Store.GetIndexCatalog(r.Context(), tenantID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, err.Error())
+		writeStorageError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, catalog)
@@ -26,6 +31,11 @@ func (s *Server) indexDefinitions(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	release, ok := s.enterRead(w, r, tenantID)
+	if !ok {
+		return
+	}
+	defer release()
 	definitions, err := s.Store.ListIndexDefinitions(r.Context(), tenantID)
 	if err != nil {
 		writeStorageError(w, err)
@@ -90,7 +100,8 @@ func (s *Server) rebuildIndexes(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if r.URL.Query().Get("async") == "true" {
+	q := r.URL.Query()
+	if q.Get("async") == "true" {
 		task, err := s.Store.StartIndexRebuild(r.Context(), tenantID)
 		if err != nil {
 			s.auditError(r.Context(), "index_rebuild_start_failed", tenantID, err, map[string]any{"async": true})
@@ -101,7 +112,7 @@ func (s *Server) rebuildIndexes(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusAccepted, task)
 		return
 	}
-	if r.URL.Query().Get("format") != "" {
+	if q.Get("format") != "" {
 		writeError(w, http.StatusBadRequest, "index rebuild format is fixed to parquet")
 		return
 	}
@@ -123,7 +134,12 @@ func (s *Server) rebuildIndexes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) cleanupIndexOrphansAfterRebuild(r *http.Request, tenantID string, version int64, async bool) {
-	report, err := s.Store.RunGC(r.Context(), tenantID, storage.GCOptions{KeepSnapshots: 2, CleanupIndexOrphans: true, SkipEntityRecordCleanup: true})
+	report, err := s.Store.RunGC(r.Context(), tenantID, storage.GCOptions{
+		KeepSnapshots:           2,
+		CleanupIndexOrphans:     true,
+		SkipEntityRecordCleanup: true,
+		SkipSnapshotCleanup:     true,
+	})
 	if err != nil {
 		s.auditError(r.Context(), "index_rebuild_cleanup_failed", tenantID, err, map[string]any{"version": version, "async": async})
 		return
@@ -150,14 +166,17 @@ func (s *Server) indexHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	deep := strings.EqualFold(r.URL.Query().Get("deep"), "true")
+	ctx := r.Context()
 	if deep {
-		release, acquired := s.enterMaintenance(w, tenantID)
+		var release func()
+		var acquired bool
+		ctx, release, acquired = s.enterMaintenanceContext(w, ctx, tenantID)
 		if !acquired {
 			return
 		}
 		defer release()
 	}
-	health, err := s.Store.IndexHealthWithOptions(r.Context(), tenantID, storage.IndexHealthOptions{Deep: deep})
+	health, err := s.Store.IndexHealthWithOptions(ctx, tenantID, storage.IndexHealthOptions{Deep: deep})
 	if err != nil {
 		writeStorageError(w, err)
 		return
@@ -174,6 +193,11 @@ func (s *Server) indexTask(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	release, ok := s.enterRead(w, r, tenantID)
+	if !ok {
+		return
+	}
+	defer release()
 	taskID := strings.TrimPrefix(r.URL.Path, "/v1/indexes/tasks/")
 	if taskID == "" || strings.Contains(taskID, "/") {
 		writeError(w, http.StatusBadRequest, "task path must be /v1/indexes/tasks/{id}")
@@ -181,7 +205,7 @@ func (s *Server) indexTask(w http.ResponseWriter, r *http.Request) {
 	}
 	task, err := s.Store.GetIndexTask(r.Context(), tenantID, taskID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, err.Error())
+		writeStorageError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, task)

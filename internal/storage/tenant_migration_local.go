@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -81,6 +82,19 @@ func copyTenantMigrationStaged(ctx context.Context, source *TenantStore, sourceT
 	if err := ValidateTenantMigrationSource(ctx, stage, targetTenantID, nil); err != nil {
 		return stagedReport, err
 	}
+	if _, err := stageFiles.Head(ctx, target.tenantObjectPrefix(targetTenantID)+receiptDatabase); err == nil {
+		if files == nil {
+			return stagedReport, fmt.Errorf("packed receipts require a standalone local migration target")
+		}
+		if err := files.CheckStandaloneDirectory(); err != nil {
+			return stagedReport, err
+		}
+		if err := files.ensurePackedReceiptMarker(ctx, target.Prefix); err != nil {
+			return stagedReport, err
+		}
+	} else if !errors.Is(err, ErrNotFound) {
+		return stagedReport, err
+	}
 	if files == nil {
 		// Non-local object stores have no atomic directory publication. Staging
 		// still keeps source and validation failures ahead of target replacement.
@@ -107,6 +121,12 @@ func copyTenantMigrationStaged(ctx context.Context, source *TenantStore, sourceT
 	}
 	defer unlockIO()
 	defer target.invalidateLocalRestoredTenant(targetTenantID)
+	if !target.ReplicationMode && !IsReplicatedContext(ctx) {
+		if err := target.advanceLocalIngestGeneration(ctx, targetTenantID); err != nil {
+			stagedReport.FinishedAt = mutationTime(ctx)
+			return stagedReport, err
+		}
+	}
 	err = files.publishTenantDirectory(ctx, dir, targetKey)
 	stagedReport.FinishedAt = mutationTime(ctx)
 	return stagedReport, err

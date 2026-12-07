@@ -23,8 +23,10 @@ func (s *TenantStore) updateIndexesAfterCommit(ctx context.Context, tenantID str
 		span.SetAttributes(attribute.String("graphdb.index_update.result", result), attribute.String("graphdb.index_update.build_mode", mode))
 	}()
 	span.SetAttributes(attribute.Bool("graphdb.index_update.incremental_eligible", canIncrementIndexes(mutations)), attribute.Int("graphdb.index_update.affected_entities", len(report.AffectedEntityIDs)))
-	ordered, _ := ctx.Value(orderedIndexUpdateKey{}).(bool)
-	if rebuild && ordered {
+	buildOpts := s.executionEnv(ctx).BuildOpts
+	ordered := buildOpts.OrderedCatchup
+	explicitRebuild := buildOpts.ExplicitOnlineRebuild
+	if rebuild && ordered && explicitRebuild {
 		mode = "full"
 		_, err := s.rebuildIndexesFromGraph(ctx, tenantID, after, Manifest{Version: version})
 		return err
@@ -111,7 +113,7 @@ func (s *TenantStore) ensureIncrementalIndexCurrent(ctx context.Context, tenantI
 	// Ordered local updates may trail the graph head. The caller retains its
 	// original writer fence and read view through publication, excluding tenant
 	// replacement and GC; the catalog CAS still requires the preceding catalog.
-	catchup, _ := ctx.Value(orderedIndexUpdateKey{}).(bool)
+	catchup := s.executionEnv(ctx).BuildOpts.OrderedCatchup
 	if current.Version != version && !(catchup && current.Version > version) {
 		return fmt.Errorf("%w: manifest for tenant %q changed while updating indexes", ErrConflict, tenantID)
 	}

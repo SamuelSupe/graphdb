@@ -7,7 +7,10 @@ import (
 	"github.com/vektah/gqlparser/v2/gqlerror"
 )
 
-const maxGraphQLSelections = 256
+const (
+	maxGraphQLSelections    = 256
+	maxGraphQLResultAliases = 16
+)
 
 type graphQLSelectionWalk struct {
 	visited int
@@ -41,10 +44,18 @@ func collectGraphQLResultFields(
 ) ([]graphQLResultField, error) {
 	fields := make([]graphQLResultField, 0, len(selections))
 	seen := map[string]struct{}{}
+	resultAliases := 0
 	err := walkGraphQLSelections(document, selections, variables, func(field *ast.Field) error {
 		name := responseName(field)
 		if _, ok := seen[name]; ok {
 			return nil
+		}
+		switch field.Name {
+		case "results", "groups", "aggregates", "plan", "profile":
+			resultAliases++
+			if resultAliases > maxGraphQLResultAliases {
+				return fmt.Errorf("%w: graphql query selects results, groups, aggregates, plan and profile at most %d times in total", ErrInvalid, maxGraphQLResultAliases)
+			}
 		}
 		seen[name] = struct{}{}
 		fields = append(fields, graphQLResultField{Name: field.Name, ResponseName: name})

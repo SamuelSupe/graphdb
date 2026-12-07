@@ -11,6 +11,9 @@ import (
 )
 
 type GCOptions struct {
+	// RunBudget yields at an already completed checkpoint. A single batch
+	// still follows the normal GC safety checks and may take longer.
+	RunBudget time.Duration
 	// UseReceiptHints is an automatic-GC optimization for exclusive local stores.
 	// It is never persisted in tasks or used during replicated execution.
 	UseReceiptHints     bool
@@ -28,11 +31,12 @@ type GCOptions struct {
 	MaxDuration             time.Duration
 	DryRun                  bool
 	SkipEntityRecordCleanup bool
+	SkipSnapshotCleanup     bool
 	listings                map[string]gcListing
 	deferListings           bool
 	listBefore              time.Time
 	candidateEnumeration    *gcEnumerationLease
-	candidateDirectories    fileListDirectories
+	candidateDirectories    *fileListDirectories
 	view                    *gcView
 	retainedAdjacency       *gcAdjacencyCache
 	replicated              bool
@@ -99,6 +103,27 @@ type GCCheckpoint struct {
 }
 
 func (s *TenantStore) runGCBatch(ctx context.Context, tenantID string, options GCOptions) (report GCReport, err error) {
+	localFiles := s.localFileStore()
+	batchedDeletes := false
+	// Flush delete-directory barriers and prune empty parents AFTER releasing
+	// tenant maintenance and read-view locks (LIFO defer order) so foreground
+	// writes are not stalled behind directory fsyncs and exclusive IO barriers.
+	if localFiles != nil {
+		defer func() {
+			if !batchedDeletes {
+				return
+			}
+			started := time.Now()
+			err = errors.Join(err, localFiles.syncPendingDeleteDirectories())
+			if err == nil {
+				err = localFiles.pruneEmptyObjectParents(ctx, report.Checkpoint.DeletedKeys)
+			}
+			s.recordMaintenance("gc_sync", started)
+			if err != nil {
+				report.Checkpoint.Completed = false
+			}
+		}()
+	}
 	viewStarted := time.Now()
 	releaseViews, viewErr := s.lockGCReadViews(ctx, tenantID)
 	s.recordMaintenance("gc_wait_views", viewStarted)
@@ -139,29 +164,22 @@ func (s *TenantStore) runGCBatch(ctx context.Context, tenantID string, options G
 	if err := s.validateGCSnapshotCursor(tenantID, manifest, options.CheckpointCursor); err != nil {
 		return GCReport{}, err
 	}
-	if files := s.localFileStore(); files != nil {
-		ctx = context.WithValue(ctx, fileBatchKey{}, files)
-		// Deletions share a directory barrier within this bounded batch. Flush
-		// even on cancellation, before releasing tenant and read-view locks.
-		defer func() {
-			started := time.Now()
-			err = errors.Join(err, files.syncPendingDirectories())
-			if err == nil {
-				err = files.pruneEmptyObjectParents(ctx, report.Checkpoint.DeletedKeys)
-			}
-			s.recordMaintenance("gc_sync", started)
-			if err != nil {
-				report.Checkpoint.Completed = false
-			}
-		}()
+	if localFiles != nil {
+		ctx = context.WithValue(ctx, gcDeleteBatchKey{}, localFiles)
+		batchedDeletes = true
 	}
 	report = GCReport{TenantID: tenantID, ManifestVersion: manifest.Version}
 	checkpoint := newGCCheckpointRunner(options)
+	var indexErr error
 	finish := func(err error) (GCReport, error) {
 		sort.Strings(report.DeletedKeys)
 		report.Checkpoint = checkpoint.result()
 		report.listing = checkpoint.listing
 		if gcPaused(err) {
+			if indexErr != nil && report.listing == nil {
+				report.Checkpoint.Completed = false
+				return report, indexErr
+			}
 			return report, nil
 		}
 		if err != nil {
@@ -175,7 +193,6 @@ func (s *TenantStore) runGCBatch(ctx context.Context, tenantID string, options G
 	if err != nil {
 		return finish(err)
 	}
-	var indexErr error
 	if options.CleanupIndexOrphans {
 		report.IndexCleanupAttempt = true
 		before := len(checkpoint.checkpoint.DeletedKeys)
@@ -217,11 +234,13 @@ func (s *TenantStore) runGCBatch(ctx context.Context, tenantID string, options G
 		}
 	}
 
-	deleted, keys, err = s.cleanupSnapshotsLocked(ctx, tenantID, manifest, options.KeepSnapshots, checkpoint)
-	report.DeletedSnapshots = deleted
-	report.DeletedKeys = append(report.DeletedKeys, keys...)
-	if err != nil {
-		return finish(errors.Join(indexErr, err))
+	if !options.SkipSnapshotCleanup {
+		deleted, keys, err = s.cleanupSnapshotsLocked(ctx, tenantID, manifest, options.KeepSnapshots, checkpoint)
+		report.DeletedSnapshots = deleted
+		report.DeletedKeys = append(report.DeletedKeys, keys...)
+		if err != nil {
+			return finish(errors.Join(indexErr, err))
+		}
 	}
 
 	if options.TaskMaxAge > 0 {
@@ -242,7 +261,7 @@ func (s *TenantStore) runGCBatch(ctx context.Context, tenantID string, options G
 
 func (s *TenantStore) validateGCSnapshotCursor(tenantID string, manifest Manifest, cursor string) error {
 	version, ok := shardedSnapshotVersionFromCursor(s.snapshotPrefix(tenantID), cursor)
-	if !ok || manifest.SnapshotKey == "" || version < manifest.SnapshotVersion {
+	if !ok || !manifest.ProtectedSnapshotSelector().ProtectsVersion(version) {
 		return nil
 	}
 	return fmt.Errorf("gc checkpoint cursor references current or future snapshot version %d", version)
@@ -391,36 +410,50 @@ func (s *TenantStore) cleanupSnapshotsLocked(ctx context.Context, tenantID strin
 	if pageLimit > 0 {
 		pageLimit += keepSnapshots
 	}
-	objects, next, err := checkpoint.loadListing(ctx, s.Objects, prefix, pageCursor, pageLimit)
-	if err != nil {
-		return deleted, keys, err
-	}
-	// A cached page may have only its retention lookahead left. Reusing that
-	// suffix cannot prove another snapshot obsolete and pauses at the same
-	// anchor forever. Refill from the anchor outside the tenant lock.
-	if page, ok := checkpoint.options.listings[prefix]; ok && pageCursor > page.after && next != "" && len(objects) <= keepSnapshots {
-		delete(checkpoint.options.listings, prefix)
-		objects, next, err = checkpoint.loadListing(ctx, s.Objects, prefix, pageCursor, pageLimit)
+	items := make([]snapshotObject, 0)
+	reachedSharded := false
+	next := ""
+	listCursor := pageCursor
+	for {
+		if err := ctx.Err(); err != nil {
+			return deleted, keys, err
+		}
+		var objects []ObjectInfo
+		var pageNext string
+		var err error
+		if checkpoint.options.deferListings {
+			objects, pageNext, err = checkpoint.loadListing(ctx, s.Objects, prefix, listCursor, pageLimit)
+			if page, ok := checkpoint.options.listings[prefix]; ok && err == nil && listCursor > page.after && pageNext != "" && len(objects) <= keepSnapshots {
+				delete(checkpoint.options.listings, prefix)
+				objects, pageNext, err = checkpoint.loadListing(ctx, s.Objects, prefix, listCursor, pageLimit)
+			}
+		} else {
+			objects, pageNext, err = listObjectPage(ctx, s.Objects, prefix, listCursor, pageLimit)
+		}
 		if err != nil {
 			return deleted, keys, err
 		}
-	}
-	items := make([]snapshotObject, 0, min(len(objects), pageLimit))
-	reachedSharded := false
-	for _, object := range objects {
-		if strings.HasPrefix(object.Key, prefix+"sharded/") {
-			reachedSharded = true
+		next = pageNext
+		for _, object := range objects {
+			if strings.HasPrefix(object.Key, prefix+"sharded/") {
+				reachedSharded = true
+				break
+			}
+			version, ok := snapshotIdentityFromKey(object.Key)
+			if !ok {
+				continue
+			}
+			items = append(items, snapshotObject{Key: object.Key, Version: version})
+		}
+		if next == "" || reachedSharded || len(items) > keepSnapshots {
 			break
 		}
-		version, ok := snapshotIdentityFromKey(object.Key)
-		if !ok {
-			continue
-		}
-		items = append(items, snapshotObject{Key: object.Key, Version: version})
+		listCursor = next
 	}
 	safeCount := max(0, len(items)-keepSnapshots)
+	protected := manifest.ProtectedSnapshotSelector()
 	for _, item := range items[:safeCount] {
-		if item.Key == manifest.SnapshotKey {
+		if protected.ProtectsSnapshotKey(item.Key, item.Version) {
 			continue
 		}
 		shardedKeys, err := s.deleteShardedSnapshotVersionObjectsLocked(ctx, tenantID, item.Version, checkpoint)
@@ -441,7 +474,7 @@ func (s *TenantStore) cleanupSnapshotsLocked(ctx context.Context, tenantID strin
 		return deleted, keys, errGCPaused
 	}
 	if next != "" && !reachedSharded {
-		resume := pageCursor
+		resume := next
 		if safeCount > 0 {
 			resume = items[safeCount-1].Key
 		}
@@ -617,12 +650,13 @@ func (s *TenantStore) cleanupUnifiedTasksLocked(ctx context.Context, tenantID st
 				}
 			}
 		}
-		if task.ResultKey != "" {
-			if err := s.validateTenantObjectKey(tenantID, task.ResultKey); err != nil {
+		resultKeys := s.expiredTaskResultKeys(tenantID, task)
+		for _, resultKey := range resultKeys {
+			if err := s.validateTenantObjectKey(tenantID, resultKey); err != nil {
 				return err
 			}
 			deleted, err := checkpoint.deleteExistingKeyIgnoringCursor(
-				ctx, s.Objects, task.ResultKey,
+				ctx, s.Objects, resultKey,
 			)
 			if gcPaused(err) || checkpoint.checkpoint.Paused {
 				checkpoint.pauseBeforeObject(object.Key)
@@ -633,7 +667,7 @@ func (s *TenantStore) cleanupUnifiedTasksLocked(ctx context.Context, tenantID st
 			}
 			if deleted {
 				report.DeletedTaskResults++
-				report.DeletedKeys = append(report.DeletedKeys, task.ResultKey)
+				report.DeletedKeys = append(report.DeletedKeys, resultKey)
 			}
 		}
 		deleted, err := checkpoint.deleteKeyIgnoringCursor(
@@ -763,16 +797,16 @@ func (s *TenantStore) cleanupShardedSnapshotOrphansLocked(ctx context.Context, t
 			return keys, err
 		}
 		version, ok := shardedSnapshotVersionFromCursor(s.snapshotPrefix(tenant), object.Key)
-		if !ok || version >= manifest.SnapshotVersion {
+		if !ok || manifest.ProtectedSnapshotSelector().ProtectsShardedOrphanVersion(version) {
 			continue
 		}
 		anchored, checked := anchors[version]
 		if !checked {
-			_, err := objectMeta(ctx, s.Objects, s.snapshotKey(tenant, version))
-			if err != nil && !errors.Is(err, ErrNotFound) {
+			exists, err := objectExists(ctx, s.Objects, s.snapshotKey(tenant, version))
+			if err != nil {
 				return keys, err
 			}
-			anchored = err == nil
+			anchored = exists
 			anchors[version] = anchored
 		}
 		if anchored {

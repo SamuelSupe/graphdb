@@ -77,7 +77,7 @@ func (s *TenantStore) checkPreparedEdgeDeletes(ctx context.Context, tenant strin
 	}
 	// Only snapshots that survive the delta protect their trees. Enumerate
 	// local files once for this publication, including replica-only snapshots.
-	ctx = context.WithValue(ctx, fileListDirectoriesKey{}, make(fileListDirectories))
+	ctx = context.WithValue(ctx, fileListDirectoriesKey{}, newFileListDirectories())
 	return s.visitHistoricalIndexCatalogs(ctx, tenant, func(key string) error {
 		if removed[key] || staged[key] != "" {
 			return nil

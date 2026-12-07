@@ -3,7 +3,6 @@ package graph
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"sort"
 )
 
 const ContentHashAlgorithm = "sha256-shards-v2"
@@ -45,41 +44,4 @@ func (g *Graph) ContentHashWithLogicalSize() (string, int64, error) {
 		cache.finalReady = true
 	}
 	return cache.digest, cache.logicalBytes, nil
-}
-
-func logicalEntityForHash(entity Entity) logicalEntity {
-	mergedFrom := append([]string(nil), entity.MergedFrom...)
-	sort.Strings(mergedFrom)
-	return logicalEntity{
-		ID:              entity.ID,
-		Kind:            entity.Kind,
-		Fields:          entity.Fields,
-		FieldSources:    logicalFieldSources(entity.FieldSources),
-		ExistenceSource: logicalOwnerPtr(entity.ExistenceSource),
-		Source:          entity.Source,
-		ExternalID:      entity.ExternalID,
-		Identity:        entity.Identity,
-		Confidence:      entity.Confidence,
-		SourceRank:      entity.SourceRank,
-		Sources:         logicalEntitySources(entity.Sources),
-		MergedFrom:      mergedFrom,
-		SplitFrom:       entity.SplitFrom,
-	}
-}
-
-func logicalEdgeForHash(edge Edge) logicalEdge {
-	return logicalEdge{
-		ID:              edge.ID,
-		Type:            edge.Type,
-		From:            edge.From,
-		To:              edge.To,
-		Fields:          edge.Fields,
-		FieldSources:    logicalFieldSources(edge.FieldSources),
-		Source:          edge.Source,
-		ExternalID:      edge.ExternalID,
-		Confidence:      edge.Confidence,
-		SourceRank:      edge.SourceRank,
-		Sources:         logicalEdgeSources(edge.Sources),
-		ExistenceSource: logicalOwnerPtr(edge.ExistenceSource),
-	}
 }

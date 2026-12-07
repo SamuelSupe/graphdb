@@ -48,6 +48,7 @@ func (g *Graph) canonicalizeEntitySet(version int64, updatedAt time.Time) map[st
 	ids := sortedEntityIDs(g.Entities)
 	aliases := map[string]string{}
 	owners := map[string]string{}
+	fieldSpecsByKind := map[string]map[string]FieldSpec{}
 	for _, id := range ids {
 		entity := g.Entities.At(id)
 		targetID := findCanonicalOwner(owners, entity)
@@ -58,7 +59,7 @@ func (g *Graph) canonicalizeEntitySet(version int64, updatedAt time.Time) map[st
 			continue
 		}
 		target := g.Entities.At(targetID)
-		fields, _ := g.EffectiveFields(target.Kind)
+		fields, _ := g.effectiveFieldsCached(target.Kind, fieldSpecsByKind)
 		merged := mergeEntityWithSpecs(target, entity, fields)
 		if !target.CreatedAt.IsZero() {
 			merged.CreatedAt = target.CreatedAt

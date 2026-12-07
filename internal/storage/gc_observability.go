@@ -60,8 +60,8 @@ func (s *TenantStore) finishGCObservation(ctx context.Context, span trace.Span, 
 	if !IsReplicatedContext(ctx) {
 		report.ReadViews = s.gcReadViewDiagnostics(tenant)
 	}
-	if span.SpanContext().IsValid() {
-		report.TraceID = span.SpanContext().TraceID().String()
+	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
+		report.TraceID = sc.TraceID().String()
 	}
 	if files := s.localFileStore(); files != nil {
 		files.inodes.gcRuns[index].Add(1)

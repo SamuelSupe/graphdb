@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"gitlab.jiagouyun.com/guance/graphdb/internal/replication"
 )
 
 type RaftConfig struct {
@@ -60,7 +62,7 @@ func loadRaftConfig(dataDir string) (RaftConfig, error) {
 		return cfg, fmt.Errorf("a Raft group must be either catalog or data shard")
 	}
 	cfg.ClusterID = strings.TrimSpace(os.Getenv("GRAPHDB_RAFT_CLUSTER_ID"))
-	if cfg.ClusterID == "" || strings.ContainsAny(cfg.ClusterID, "/\\ \t\r\n") {
+	if cfg.ClusterID == "" || strings.ContainsAny(cfg.ClusterID, "/\\ \t\r\n") || cfg.ClusterID == "." || cfg.ClusterID == ".." || len(cfg.ClusterID) > 128 {
 		return cfg, fmt.Errorf("GRAPHDB_RAFT_CLUSTER_ID must be a nonempty identifier")
 	}
 	cfg.Addr = strings.TrimSpace(os.Getenv("GRAPHDB_RAFT_ADDR"))
@@ -81,13 +83,14 @@ func loadRaftConfig(dataDir string) (RaftConfig, error) {
 	addresses := make(map[string]bool)
 	for id, address := range cfg.Peers {
 		parsed, err := url.Parse(address)
-		if id == 0 || err != nil || parsed.Scheme != "http" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
+		if id == 0 || err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
 			return cfg, fmt.Errorf("invalid Raft peer origin for node %d", id)
 		}
-		if addresses[address] {
+		canonical := strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host)
+		if addresses[canonical] {
 			return cfg, fmt.Errorf("Raft peer origins must be unique")
 		}
-		addresses[address] = true
+		addresses[canonical] = true
 	}
 	if cfg.Peers[cfg.ID] == "" {
 		return cfg, fmt.Errorf("Raft peers must contain this node's ID")
@@ -101,12 +104,12 @@ func loadRaftConfig(dataDir string) (RaftConfig, error) {
 	if err := loadBoolEnv("GRAPHDB_RAFT_STREAM_SNAPSHOTS", &cfg.StreamSnapshots); err != nil {
 		return cfg, err
 	}
-	cfg.Protocol = 1
+	cfg.Protocol = replication.ProtocolVersion
 	if err := loadIntEnv("GRAPHDB_RAFT_PROTOCOL_VERSION", &cfg.Protocol); err != nil {
 		return cfg, err
 	}
-	if cfg.Protocol < 1 || cfg.Protocol > 4 {
-		return cfg, fmt.Errorf("Raft protocol version must be between 1 and 4")
+	if cfg.Protocol < replication.ProtocolVersion || cfg.Protocol > replication.MaxProtocolVersion {
+		return cfg, fmt.Errorf("Raft protocol version must be between %d and %d", replication.ProtocolVersion, replication.MaxProtocolVersion)
 	}
 	if err := loadDurationEnv("GRAPHDB_RAFT_TICK", &cfg.Tick); err != nil {
 		return cfg, err

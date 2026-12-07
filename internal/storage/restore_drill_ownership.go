@@ -239,16 +239,7 @@ func (s *TenantStore) cleanupClaimedRestoreDrillTargetLocked(
 	if err := s.releaseWriterLeaseForPurge(ctx, tenantID); err != nil {
 		return report, err
 	}
-	s.deleteWriteCache(tenantID)
-	s.deleteCachedTenantMetadata(tenantID)
-	s.deleteCachedTenantConfig(tenantID)
-	s.deleteCachedSourcePolicy(tenantID)
-	s.deleteCachedIndexCatalog(tenantID)
-	s.deleteCachedTenantPurgeTombstone(tenantID)
-	s.clearObjectKeyPrefix(s.tenantObjectPrefix(tenantID))
-	if cache := FindWriterObjectCache(s.Objects); cache != nil {
-		cache.ClearPrefix(s.tenantObjectPrefix(tenantID))
-	}
+	s.invalidateTenantState(tenantID)
 	return report, nil
 }
 

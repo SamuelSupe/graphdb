@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"go.opentelemetry.io/otel/trace"
 	"sort"
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -341,9 +343,9 @@ func (s *TenantStore) loadSnapshotFromCatalog(ctx context.Context, tenantID stri
 	}
 	decodeStarted := time.Now()
 	schemaDecode := &parquetDecodeTraceStats{}
-	schema, err := decodeSnapshotSchemaObject(withParquetDecodeTraceStats(schemaCtx, schemaDecode), data)
+	schema, err := decodeSnapshotSchemaObject(parquetio.WithDecodeTraceStats(schemaCtx, schemaDecode), data)
 	stats.decodeDuration += time.Since(decodeStarted)
-	_, stats.decodeWait = schemaDecode.snapshot()
+	_, stats.decodeWait = schemaDecode.Snapshot()
 	schemaSpan.SetAttributes(
 		attribute.Int64("graphdb.snapshot.object_load_ms", stats.objectLoadDuration.Milliseconds()),
 		attribute.Int64("graphdb.snapshot.parquet_decode_ms", stats.decodeDuration.Milliseconds()),
@@ -535,8 +537,8 @@ func (s *TenantStore) readSnapshotEntityPage(ctx context.Context, tenantID strin
 	}
 	started := time.Now()
 	decodeStats := &parquetDecodeTraceStats{}
-	decodeCtx, reader, err := openParquetDecodeReader(withParquetDecodeTraceStats(ctx, decodeStats), s.Objects, spec.Key)
-	_, stats.decodeWait = decodeStats.snapshot()
+	decodeCtx, reader, err := openParquetDecodeReader(parquetio.WithDecodeTraceStats(ctx, decodeStats), s.Objects, spec.Key)
+	_, stats.decodeWait = decodeStats.Snapshot()
 	stats.decodeDuration = stats.decodeWait
 	stats.objectLoadDuration = time.Since(started) - stats.decodeWait
 	if err != nil {
@@ -589,8 +591,8 @@ func (s *TenantStore) readSnapshotEdgeShard(ctx context.Context, tenantID string
 	}
 	started := time.Now()
 	decodeStats := &parquetDecodeTraceStats{}
-	decodeCtx, reader, err := openParquetDecodeReader(withParquetDecodeTraceStats(ctx, decodeStats), s.Objects, spec.Key)
-	_, stats.decodeWait = decodeStats.snapshot()
+	decodeCtx, reader, err := openParquetDecodeReader(parquetio.WithDecodeTraceStats(ctx, decodeStats), s.Objects, spec.Key)
+	_, stats.decodeWait = decodeStats.Snapshot()
 	stats.decodeDuration = stats.decodeWait
 	stats.objectLoadDuration = time.Since(started) - stats.decodeWait
 	if err != nil {

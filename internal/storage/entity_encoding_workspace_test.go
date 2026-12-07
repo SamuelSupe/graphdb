@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
 )
 
 func newTestEntityWorkspacePool() *entityEncodingWorkspacePool {
@@ -89,12 +90,12 @@ func TestEntityEncodingWorkspaceRowsMatchLegacy(t *testing.T) {
 			t.Fatal("workspace mutated caller entity")
 		}
 	}
-	first, err := entityPageRows(base)
+	first, err := codec.EntityRows(base)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := append([]entityPageRow(nil), first...)
-	if _, err := entityPageRows(graph.Entity{Fields: graph.Fields{"overwrite": true}}); err != nil {
+	if _, err := codec.EntityRows(graph.Entity{Fields: graph.Fields{"overwrite": true}}); err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(first, want) {

@@ -2,7 +2,6 @@ package storage
 
 import (
 	"context"
-	"errors"
 	"strings"
 )
 
@@ -32,14 +31,14 @@ func (s *TenantStore) checkOrphanIndexObjects(ctx context.Context, tenantID stri
 					); ok && version < catalog.Version {
 						continue
 					}
-					if _, err := objectMeta(
+					if exists, err := objectExists(
 						ctx, s.Objects, object.Key,
-					); errors.Is(err, ErrNotFound) {
-						continue
-					} else if err != nil {
+					); err != nil {
 						health.Issues = append(
 							health.Issues, err.Error(),
 						)
+						continue
+					} else if !exists {
 						continue
 					}
 					health.Issues = append(

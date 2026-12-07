@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -13,7 +15,7 @@ import (
 // Callers must not use tenant IDs, URLs, request IDs or error messages as names.
 type OperationMetrics struct {
 	mu       sync.Mutex
-	duration map[string]*histogram
+	duration map[label2Key]*histogram
 	inflight map[string]float64
 	events   map[string]float64
 }
@@ -21,7 +23,11 @@ type OperationMetrics struct {
 var operationBuckets = []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1800}
 
 func NewOperationMetrics() *OperationMetrics {
-	return &OperationMetrics{duration: map[string]*histogram{}, inflight: map[string]float64{}, events: map[string]float64{}}
+	return &OperationMetrics{
+		duration: map[label2Key]*histogram{},
+		inflight: map[string]float64{},
+		events:   map[string]float64{},
+	}
 }
 
 func (m *OperationMetrics) Start(operation string) func(error) {
@@ -32,7 +38,11 @@ func (m *OperationMetrics) Start(operation string) func(error) {
 	m.mu.Lock()
 	m.inflight[operation]++
 	m.mu.Unlock()
+	var finished atomic.Bool
 	return func(err error) {
+		if !finished.CompareAndSwap(false, true) {
+			return
+		}
 		status := "ok"
 		if errors.Is(err, context.DeadlineExceeded) {
 			status = "timeout"
@@ -44,7 +54,7 @@ func (m *OperationMetrics) Start(operation string) func(error) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		m.inflight[operation]--
-		observeHistogram(m.duration, labelKey(operation, status), operationBuckets, time.Since(started).Seconds())
+		observeHistogram(m.duration, label2Key{operation, status}, operationBuckets, time.Since(started).Seconds())
 	}
 }
 
@@ -62,23 +72,29 @@ func (m *OperationMetrics) WritePrometheus(w io.Writer, prefix string) {
 		return
 	}
 	m.mu.Lock()
-	var b bytes.Buffer
-	writeHistogram(&b, prefix+"_operation_seconds", "Local operation latency and completed attempts, including failures.", []string{"operation", "status"}, m.duration)
-	writeGaugeValues(&b, prefix+"_operations_inflight", "Operations currently executing in this process.", []string{"operation"}, m.inflight)
-	writeCounter(&b, prefix+"_events_total", "Local cache, retry and transport events.", []string{"event"}, m.events)
+	duration := cloneHistograms(m.duration)
+	inflight := maps.Clone(m.inflight)
+	events := maps.Clone(m.events)
 	m.mu.Unlock()
-	w.Write(b.Bytes())
+
+	var b bytes.Buffer
+	writeHistogram2(&b, prefix+"_operation_seconds", "Local operation latency and completed attempts, including failures.", "operation", "status", duration)
+	writeGaugeValues1(&b, prefix+"_operations_inflight", "Operations currently executing in this process.", "operation", inflight)
+	writeCounter1(&b, prefix+"_events_total", "Local cache, retry and transport events.", "event", events)
+	_, _ = w.Write(b.Bytes())
 }
 
 func WriteScalar(w io.Writer, name, help, metricType string, value float64) {
 	var b bytes.Buffer
 	writeScalar(&b, name, help, metricType, value)
-	w.Write(b.Bytes())
+	_, _ = w.Write(b.Bytes())
 }
 
 func WriteInfo(w io.Writer, name, help string, labels, values []string) {
 	var b bytes.Buffer
 	writeMetricHeader(&b, name, help, "gauge")
-	b.WriteString(name + formatLabels(labels, values) + " 1\n")
-	w.Write(b.Bytes())
+	b.WriteString(name)
+	writePromLabels(&b, labels, values)
+	b.WriteString(" 1\n")
+	_, _ = w.Write(b.Bytes())
 }

@@ -46,6 +46,20 @@ func (m *ShardedMap[V]) Get(key string) (value V, ok bool) {
 	return
 }
 
+func (m *ShardedMap[V]) Has(key string) bool {
+	if m != nil {
+		bucket := m.small
+		if m.buckets != nil {
+			bucket = m.buckets[logicalHashShard(key)]
+		}
+		if bucket != nil {
+			_, ok := bucket.values[key]
+			return ok
+		}
+	}
+	return false
+}
+
 func (m *ShardedMap[V]) At(key string) V {
 	value, _ := m.Get(key)
 	return value
@@ -97,23 +111,60 @@ func (m *ShardedMap[V]) Set(key string, value V) {
 }
 
 func (m *ShardedMap[V]) Delete(key string) {
-	if _, exists := m.Get(key); exists {
-		delete(m.writable(key), key)
+	if m == nil {
+		return
+	}
+	if m.buckets == nil {
+		if m.small == nil {
+			return
+		}
+		if _, exists := m.small.values[key]; !exists {
+			return
+		}
+		if m.small.shared.Load() {
+			m.small = &graphMapBucket[V]{values: maps.Clone(m.small.values)}
+		}
+		delete(m.small.values, key)
 		m.size--
+		if len(m.small.values) == 0 {
+			m.small = nil
+		}
+		return
+	}
+	index := logicalHashShard(key)
+	bucket := m.buckets[index]
+	if bucket == nil {
+		return
+	}
+	if _, exists := bucket.values[key]; !exists {
+		return
+	}
+	if bucket.shared.Load() {
+		bucket = &graphMapBucket[V]{values: maps.Clone(bucket.values)}
+		m.buckets[index] = bucket
+	}
+	delete(bucket.values, key)
+	m.size--
+	if len(bucket.values) == 0 {
+		m.buckets[index] = nil
 	}
 }
 
 func (m *ShardedMap[V]) Clone() *ShardedMap[V] {
 	clone := NewShardedMap[V]()
 	if m != nil && m.small != nil {
-		m.small.shared.Store(true)
+		if !m.small.shared.Load() {
+			m.small.shared.Store(true)
+		}
 		clone.small, clone.size = m.small, m.size
 	} else if m != nil && m.buckets != nil {
 		clone.buckets = new([graphMapShards]*graphMapBucket[V])
 		clone.size = m.size
 		for index, bucket := range m.buckets {
 			if bucket != nil {
-				bucket.shared.Store(true)
+				if !bucket.shared.Load() {
+					bucket.shared.Store(true)
+				}
 				clone.buckets[index] = bucket
 			}
 		}

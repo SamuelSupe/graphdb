@@ -9,7 +9,7 @@ import (
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/query"
-
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -99,9 +99,9 @@ func (l *PersistedIndexLookup) VisitEntities(ctx context.Context, kind string, f
 	stats := &entityPageVisitTraceStats{uniqueObjects: map[string]struct{}{}}
 	ctx = withEntityPageVisitTraceStats(ctx, stats)
 	decodeStats := &parquetDecodeTraceStats{}
-	ctx = withParquetDecodeTraceStats(ctx, decodeStats)
+	ctx = parquetio.WithDecodeTraceStats(ctx, decodeStats)
 	defer func() {
-		stats.parquetAdmissions, stats.parquetAdmissionWait = decodeStats.snapshot()
+		stats.parquetAdmissions, stats.parquetAdmissionWait = decodeStats.Snapshot()
 		var cacheState entityPageCacheState
 		if l != nil && l.Store != nil {
 			cacheState = l.Store.entityPageCache.state()

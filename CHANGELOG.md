@@ -36,6 +36,242 @@ versioning; release tags and binaries expose the exact build commit and date.
   recovery or explicit initialization before migration. Dry-run remains an
   inventory only.
 
+## [2.7.3] - 2026-12-05
+
+- Publish the durably applied Raft index before acknowledging writes. A client
+  reading live progress on the same replica can use that position to wait for
+  a follower to catch up.
+- Apply backpressure using the durable Raft apply backlog. Cancel in-flight
+  proposal submission when leadership or write availability changes.
+- Allow an upgraded follower to request leadership for itself during a rolling
+  upgrade while an older replica still leads.
+- Preserve field override conflicts, graph digests, and commit encoding across
+  optimized graph writes and Parquet reads. Fence stale cache fills across
+  invalidation, tenant changes, and reader shutdown.
+- Make query plans deterministic for tied indexes, preserve fetched adjacency
+  across fragment pages, and account once for each shortest-path step. Return
+  empty result sets as JSON arrays.
+- Validate request and configuration boundaries consistently. Keep backup
+  manifests and multipart snapshot retries consistent during concurrent work.
+- Close Go SDK NDJSON streams without reading the remaining response body.
+- Sample reader freshness through the admin listener during split-listener soak tests.
+- License the project under Apache License 2.0.
+
+## [2.7.2] - 2026-11-28
+
+- Keep HTTP/1.1 request bodies available to sharded Router and Raft forwarding
+  until the upstream transport finishes reading them. This fixes a race that
+  could truncate successful JSON and NDJSON query responses.
+- Honor the path limit consistently across pages when sorting or aggregating
+  traversal and impact results. Pattern aggregates cover all matches with
+  either an ID lookup or a start-entity scan.
+- Resolve sorting, grouping, and aggregation fields from neighbor edges when
+  the associated entities do not define those fields.
+- Include the pagination cursor, aggregations, groups, and profile in the final
+  NDJSON record for partitioned graph queries.
+
+## [2.7.1] - 2026-11-28
+
+- Publish a new index catalog version only after its reverse catalog is
+  durable. A failed reverse catalog write during a full rebuild or incremental
+  update now leaves index health stale or missing until a later update succeeds.
+
+## [2.7.0] - 2026-11-28
+
+### Architecture & Replication
+- Converged storage backend, WAL, catalog, lease, task, backup, and query IR
+  subsystems with stricter execution boundaries and contract guards.
+- Added Raft ReadIndex linearizable read support, inline snapshot transfer,
+  retained Raft log tail indexing across compactions, and Raft protocol support
+  up to protocol 14 (with protocol 13 enabling retained checkpoints, ingest
+  queue checkpoints, snapshot payload digests, JSON payload framing, partition
+  conversion cancellation/rollback, and managed WAL receipt migration; Raft
+  still defaults to protocol 1).
+- Hardened Raft/HA snapshot recovery, durable metadata persistence, leader
+  fencing, partition 2PC commit/rollback, sharded transfer staging, and lock
+  ordering under concurrent maintenance, failover, and restart scenarios.
+
+### Storage, WAL, Parquet & Backup
+- Introduced sharded copy-on-write adjacency and entity-partition maps to reduce
+  write-path memory amplification and lock contention.
+- Hardened local-disk durability, manifest protection, crash-safe file
+  immutability handling, sparse Parquet ingestion, Parquet column/row-group
+  scans, and bounded object/task caches.
+- Improved WAL checkpoint reuse, ordinary/partition receipt expiry indexing,
+  background maintenance cancellation, and S3 object backup/restore fault
+  tolerance and concurrency safety.
+
+### Query, HTTP API, Console & SDKs
+- Added query IR capability validation, materialized shortest-path execution,
+  optimized source scans, differential fuzz coverage, and stricter resource and
+  cancellation budgets across JSON DSL, GraphQL, and streaming queries.
+- Hardened HTTP admission control, error contract consistency, streaming
+  backpressure/cancellation, AdminUI boundary checks, and CLI recovery safety.
+- Expanded Go and Python SDK connection pooling, retry/timeout handling, stream
+  completeness checks, error-code parity, and operational helper coverage.
+
+## [2.6.5] - 2026-11-24
+
+- When index roots change during local GC, defer the affected orphan and resume
+  after it with a fresh view. Concurrent writes could previously leave a batch
+  at the same cursor and fail the maintenance task.
+- Include Prometheus HELP metadata for `graphdb_http_interrupted_streams_total`.
+
+## [2.6.4] - 2026-11-24 (unpublished candidate)
+
+- Count compact replies when acknowledging partition GC batches. The 2.6.3
+  tag was an unpublished candidate whose partition GC recovery gate failed.
+- Report truncated NDJSON and terminal error frames in both SDKs. Record
+  interrupted HTTP streams in metrics and logs, and recover handler panics.
+- Preserve the durable Raft protocol floor during snapshot publication and
+  repair older on-disk floors from retained log entries during startup.
+- Isolate router Catalog failures from request cancellation and keep cached
+  placement across ordinary write conflicts. Respect tenant CAS windows.
+- Fence stale object-cache fills, preserve hot objects on oversized reads,
+  and recheck directory spelling on cache misses.
+- Group ordinary WAL receipts in one pass, cache queued HA maintenance tasks,
+  and reuse compacted standalone WAL checkpoints while staging recovered work safely.
+- Incorporate the repository audit fixes for graph validation, query budgets,
+  reader caching, replication rollback and backup scheduling.
+
+## [2.6.2] - 2026-11-24
+
+- Abort NDJSON responses interrupted by Raft maintenance after streaming begins
+  so clients can detect incomplete results. Keep the retryable HTTP 503 for
+  reads interrupted before the response starts and the deadline for blocked writes.
+
+## [2.6.1] - 2026-11-18
+
+- Return a complete retryable HTTP 503 when Raft maintenance interrupts a read
+  before the response begins, and bound writes on streams already in progress.
+
+## [2.6.0] - 2026-11-18
+
+- Validate partition snapshot records by their position inside the tenant namespace.
+  Recover interrupted Raft snapshot capture and installation directories on reopen.
+- Persist each replica's pending GC page deletions in its local commit marker
+  and finish them before publishing the applied position or admitting later writes.
+- Preserve the shard WAL pending index across ownership changes and transfer
+  staging. Receipt import and removal still invalidate it in the same transaction.
+- Release the 2.6 series. Large-graph sharding and partitioned WAL require explicit
+  activation. See the [release notes](release/local-disk.md) for upgrade and
+  verification details.
+
+## [2.6.0-preview.3] - 2026-11-18
+
+- Rebuild shard WAL queues from pending receipt keys persisted with the
+  replicated checkpoint. Existing volumes without a queue index rebuild it
+  from canonical receipts. Historical identity, acceptance LSN and terminal
+  results continue to come from the receipts.
+- Reserve the standalone WAL checkpoint list based on the recovered pending
+  count. Skip duplicate JSON validation after decoding a partition leaf.
+- Protocol 6 comparisons recorded faster queue rebuilds and lower standalone
+  checkpoint allocations, with roughly 9% higher commit P99 across GC cycles.
+  See [workload details and limitations](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-wal-gc-2026-11-18.zh-CN.md).
+
+## [2.6.0-preview.2] - 2026-11-13
+
+- Add opt-in home-group Raft protocol 12 for partitioned ingest. A backlogged
+  queue can finish one batch and establish its next transaction in one Raft
+  entry after participant finalization. The new leader can resume the successor
+  from its durable acceptance. Earlier protocol entries retain their original
+  behavior.
+- Reuse a successor's local plan when it matches the active transaction and
+  graph roots. Increase bounded prepare file publication concurrency and
+  publish the existing replication checkpoint directly from its durable
+  journal marker.
+- On protocol 12, advance up to 64 partitions per running GC turn, capped at
+  32 per data group. Preserve the existing 16-partition Raft entry limit and
+  per-partition scan and deletion budgets.
+- Wake the protocol-12 partitioned WAL driver after durable acceptance. Use
+  full data-group batches to install the GC fence for a single protected view.
+- Use up to 16 directory sync workers for pre-journaled Raft file publication.
+  Keep deletion batches on the existing smaller pool.
+- Reclaim unreachable immutable pages after the durable checkpoint for a
+  planned GC sweep. A later sweep collects pages left by interrupted cleanup.
+- Reuse small committed Raft application journals. The next mutation records
+  its first before-images and clears the previous commit marker in one durable
+  transaction, avoiding database creation and directory sync on each apply.
+- Verify the upgrade from preview.1 at protocol 11, replay of its committed
+  logs, and protocol 12 recovery after process crashes and offline restore.
+  Activating protocol 12 raises the durable protocol floor. Preview.1 cannot
+  open those directories. Raft defaults to protocol 1.
+- In the nine-node, two-batch/s disk tests, commit P99 moved from 7.69 s to
+  2.14 s for the original cold workload, from 1.01 s to 0.66 s for overwrites,
+  and from 1.01 s to 1.22 s for 28,800 distinct-entity cold writes. All 5,400
+  batches committed. Workload, queue, GC and recovery scope are in
+  [preview validation](https://github.com/SamuelSupe/graphdb/blob/v2.6.0-preview.2/docs/validation-v2.6.0-preview.2.md).
+
+## [2.6.0-preview.1] - 2026-11-12
+
+- Ship large-graph sharding as an explicit preview. Raft defaults to protocol 1.
+  Graph conversion and asynchronous WAL acceptance require separate opt-in.
+  Upgrade all voters and Routers with the existing protocol before activating
+  a new protocol per group. The durable protocol floor fences older binaries.
+- Add protocol 8 for bounded partition prepare, finalize and GC batches,
+  plus atomic terminal receipt completion on the home group.
+- Add protocol 9 for batched page protection during new GC cycles and
+  protocol 10 for leader-side sweep planning and overlap with WAL planning.
+- Add protocol 11 for balanced splits of existing leaves on new prepares.
+  Old prepare revisions replay with their original split rule. Bound file
+  publication concurrency and expose transaction and sync phase metrics.
+- Record the nine-node cold-write and overwrite tests. With two offered batches
+  per second, the pure cold run committed 1.71 batches per second in the final
+  five minutes and reported an 84.16 s commit P99. Coverage and limitations are
+  in the [preview validation](https://github.com/SamuelSupe/graphdb/blob/v2.6.0-preview.1/docs/validation-v2.6.0-preview.1.md).
+- Add opt-in Raft protocol 7 on the home group. Partitioned WAL executes from
+  the durable acceptance and retains one terminal receipt, reducing duplicate
+  disk objects and snapshots. Raft deletions also reclaim empty object
+  directories after the application checkpoint is durable.
+- Reclaim historical duplicate partitioned ingest decisions in bounded startup
+  batches. Protocol-7 graph GC also collects unclaimed staging chunks while
+  preserving active transaction inputs and transparently restaging begin races.
+- Add opt-in retention for new partitioned ingest receipts. Terminal receipts
+  stay outside the pending WAL scan and expire with their aliases. Status URLs
+  retain their acceptance LSN when a batch ID is reused.
+- Require Raft protocol 6 on the home group for partitioned ingest. Check replica
+  configuration before activation and preserve the durable downgrade fence.
+- Preserve ingest status and idempotency across single-group conversion by
+  resolving source receipts on the home group. Extend the Linux recovery gate
+  to restore the catalog and data groups from offline archives to new volumes.
+- Add majority-durable WAL acceptance for partitioned graphs. Queue
+  batches independently of the active graph transaction, recover them in tenant
+  acceptance order after leader changes, and persist ingest results with graph
+  decisions so retries cannot republish committed batches. Preserve conditional
+  and atomic ingest results. Full-source reconciliation remains unsupported.
+- Preserve empty prepare changes through JSON transport, fixing digest mismatches
+  for distributed no-op and rejected ingest transactions.
+- Add a nine-replica partitioned WAL crash gate covering SIGKILL of the home
+  leader, all home replicas and routers, followed by ordered recovery and retry.
+
+## [2.5.1] - 2026-11-10
+
+- **Breaking for standalone Compose ingest clients.** The default changes from
+  `direct` to a sync-durable local WAL. `POST /v1/ingest/batches` returns HTTP
+  202 after durable acceptance. Poll `status_url` for the terminal result before
+  relying on the write being visible. Use `GRAPHDB_INGEST_MODE=direct` to retain
+  the previous synchronous behavior. With WAL enabled, `Prefer: wait=committed`
+  requests an immediate flush in tenant order and returns the terminal result.
+- Allow oversized WAL index updates to queue behind a synchronous predecessor
+  and merge with pending work at the background limit. Split a coalescing
+  overflow into bounded incremental updates at their original manifest
+  versions. Expose splits, historical loads, and rebuilds in maintenance metrics.
+
+## [2.5.0] - 2026-11-09
+
+- Add opt-in large-graph partitioning across Raft groups with protocol 5.
+  Harden scan pagination, pinned reads, partition moves, GC and transaction
+  recovery. The default remains protocol 1.
+- Reduce standalone inode usage by packing ingest and direct-commit idempotency
+  receipts into per-tenant databases. Add tunable GC budgets and
+  pressure-triggered continuation.
+- Persist the standalone directory format guard before enabling packed receipts.
+  Sync graph objects before receipt commits and atomically publish new receipt
+  databases, preserving WAL recovery and idempotent retry after interruption.
+- Add offline `receipt-check` with subprocess isolation, page checks and
+  actionable diagnostics. Bound open receipt handles and background discovery.
+- Publish standalone Linux AMD64 and ARM64 archives with SHA-256 checksums.
+
 ## [2.4.4] - 2026-10-30
 
 - Encode composite CI and source identities without delimiter ambiguity. Persist
@@ -426,7 +662,7 @@ binary is independently checked by the complete tag workflow.
 
 The exact-tag release workflow failed with one HTTP 504 in its 30-minute Raft
 maintenance workload. No Release or assets were created. Keep the original tag
-and [failure record](docs/validation-v2.2.3.md); the changes above are carried
+and [failure record](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.2.3.md); the changes above are carried
 forward into the next candidate without treating this failure as a pass.
 
 ## [2.2.2] - 2026-10-03
@@ -483,7 +719,7 @@ is limited to the tested source/target/protocol window; protocol 3 persists a
 minimum supported version and prevents reopening with a protocol-2-only binary.
 Cross-host, production capacity and day-scale stability remain pending. Tenant
 maintenance can return 429 and exhibit long waits; no general throughput or
-latency guarantee is claimed. See [2.2.0 qualification](docs/validation-v2.2.0.md).
+latency guarantee is claimed. See [2.2.0 qualification](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.2.0.md).
 
 ## [2.1.2] - 2026-09-29
 
@@ -501,8 +737,8 @@ Compatible with existing 2.0/2.1 local data directories and HTTP contracts.
 The focused 4-writer/16-reader workload observed write P95 fall from
 11.77–12.34 s to 8.08 s. Compaction showed an unresolved regression signal;
 this does not establish an overall performance-qualified capacity envelope.
-See [measurements and limits](docs/performance-write-tail.md) and
-[release validation](docs/validation-v2.1.2.md).
+See [measurements and limits](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-write-tail.md) and
+[release validation](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.1.2.md).
 
 ## [2.1.1] - 2026-09-28
 
@@ -524,7 +760,7 @@ Compatible with existing 2.0 local data directories and HTTP contracts.
   cancelled after CI exposed this recovery timeout; 2.1.1 supersedes it.
 - Update SDKs, OpenAPI, deployment and bilingual operating instructions.
 
-See [2.1 validation and limitations](docs/validation-v2.1.1.md).
+See [2.1 validation and limitations](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.1.1.md).
 No overall throughput or tail-latency improvement is claimed by this release.
 
 ## [2.0.0] - 2026-09-28
@@ -553,7 +789,7 @@ snapshot backups and on-demand restore. This is a breaking release: use a fresh
 - Align deployment, documentation, website and stable release gates with 2.0.
   Build containers, CI and release binaries with Go 1.26.7, matching local validation.
 
-See [2.0 performance and validation](docs/performance-v2.0.md) for measurements
+See [2.0 performance and validation](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-v2.0.md) for measurements
 and limits. Historical 1.x performance results do not qualify this release.
 
 ## [1.3.4-local.9] - 2026-09-20
@@ -598,7 +834,7 @@ Latest release remain unchanged.
 A focused 10K-entity deep-index benchmark measured 1.65 s/op before and 1.49 s/op
 after, with 5.08% fewer allocations. This small warm sample is not an overall
 throughput or cold-read guarantee. See
-`docs/performance-local-disk-code-simplification.md` for evidence and limits.
+[the archived report](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-local-disk-code-simplification.md) for evidence and limits.
 
 ## [1.3.4-local.1] - 2026-09-18
 
@@ -677,7 +913,7 @@ branch and stable Latest release are unchanged.
 
 ### Performance evidence
 
-- The self-contained [1.3.3 performance report](docs/performance-v1.3.3.md)
+- The self-contained [1.3.3 performance report](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-v1.3.3.md)
   separates round1 history from the final comparison. In the same bounded
   OrbStack Go 1.25.14 linux/arm64 envelope, writes were `21→28`, ingest p95
   `16.8→13.0 s`, export p95 `621→340 ms`, and stream median `13.136→6.480 µs`.

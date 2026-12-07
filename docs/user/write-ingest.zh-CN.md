@@ -1,6 +1,6 @@
 # 写入与采集
 
-适用于 **GGraphDB 2.4.4**；[发行验证](../validation-v2.4.4.md)与[版本边界](../naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.7.3**；[发行验证](../release-checklist.md#273-qualification)与[版本边界](../naming-and-compatibility.zh-CN.md)。
 
 [English](write-ingest.md)
 
@@ -50,6 +50,9 @@ mutation 不要同时发送两种名称。
 `expected_version` 可选；设置后只有租户 manifest 仍处于该版本时才接受
 提交。`idempotency_key` 可选但建议使用。相同 key 和相同 payload 会返回
 已保存结果；相同 key 配合不同 payload 会返回 `idempotency_conflict`。
+
+分片图返回 `422 mutation_budget_exceeded` 时，提交未发布图变更。home Raft 协议 13
+允许在图版本推进后用原幂等键和正文重新提交。若指定了 `expected_version`，它仍须匹配。
 
 提交请求的 32 MiB 上限按完整接收体计算，包括 JSON 空白。Raft 在写入复制日志前
 移除 JSON 外围的 ASCII 空白；字段值与 JSON 校验语义保持不变。
@@ -341,9 +344,9 @@ atomic，或没有 expected version 但带前置条件的请求作为隔离 barr
 
 ### 本地 WAL 模式
 
-默认 `GRAPHDB_INGEST_MODE=direct` 保持原来的同步 `200/207` 行为。单 writer、
-`GRAPHDB_COORDINATION=local` 部署可以显式设置
-`GRAPHDB_INGEST_MODE=wal`。该模式会先把请求追加到进程级分段 WAL；不同租户
+`graphdb serve` 默认同步接入并返回 `200/207`。单机 Compose 默认启用同步落盘的 WAL，
+直接运行单机二进制时可设置 `GRAPHDB_INGEST_MODE=wal` 启用同一路径。
+该模式会先把请求追加到进程级分段 WAL；不同租户
 可共享一次 group-fsync，而后台默认只使用一个 graph write worker，并保持
 同租户 FIFO 顺序。同一租户的一次 flush 保留每个请求的逻辑 commit 顺序，
 但把这些 commit 写入一个 Parquet commit segment，并只发布一次 manifest。
@@ -361,7 +364,10 @@ atomic，或没有 expected version 但带前置条件的请求作为隔离 barr
 }
 ```
 
-需要等待最终结果的兼容调用方可以发送 `Prefer: wait=committed`。请求取消、超时、
+采集端收到 202 后保存批次身份与 `status_url`，可以继续提交下一批，另行查询
+`committed` 或 `failed`。提交结果不确定时使用原幂等键重试。
+需要等待最终结果的调用方可以发送 `Prefer: wait=committed`。单机 WAL 会立即调度
+该批及同租户的前序批次，跳过常规合批等待，保留失败重试的退避。请求取消、超时、
 服务故障或强制关闭会结束等待，但不会撤销已持久化接管的批次。服务故障按存储错误
 返回，不会误报为请求超时。保留 `Location`，恢复后查询状态，或使用相同批次身份重试：
 
@@ -418,12 +424,22 @@ Content-Type: application/json
 - `GRAPHDB_INGEST_FLUSH_WORKERS=1`
 - `GRAPHDB_INGEST_SHUTDOWN_TIMEOUT=30s`
 
+单机 Compose 支持从环境变量或 `.env` 传入 `GRAPHDB_INGEST_FLUSH_INTERVAL`。低流量场景可用
+`GRAPHDB_INGEST_FLUSH_INTERVAL=500ms docker compose up -d` 缩短调度等待，
+较短的窗口也会减少同一次 flush 合并批次的机会。
+
 WAL 在 HTTP 监听前完成恢复并持有目录进程锁。损坏的中间记录会阻止启动；
 只有最后一个 segment 的不完整尾记录会被截断。已经 durable accepted 的
 请求即使客户端断开也会继续写入；manifest 已发布但 ingest metadata 尚未
 完成的请求会用 WAL 中已 fsync 的 PREPARED 提交计划恢复，不会重复增加
 graph version。首次遇到历史 loose commit 尾部时会将其并入 segment；该租户
 随后不再承担这次迁移成本。
+
+WAL 为终态记录保留独立额度。旧卷已耗尽额度时，恢复过程可为每条已恢复的待决请求追加一条有界的终态记录，再回收旧段。单条受理记录和准备计划即使单独存放也超过 WAL 预算时，该批次进入 `failed`，可按原状态地址查询。其他待决批次造成的暂时空间不足仍走重试。
+
+在普通 Raft HA 和按租户分片的 HA 中，硬清除后旧代次的 WAL 回执不再可查。重建租户后可以复用批次 ID。若状态查询必须对应原来的那次接收，请把接收响应中的 `accepted_lsn` 作为同名查询参数传入。
+
+非分片和按租户分片的 Raft HA 在数据组所有副本启用协议 13 后，可用 `GRAPHDB_HA_INGEST_RECEIPT_RETENTION` 为新受理的 WAL 批次设置终态保留期，默认 `0s`。从批次进入 `committed` 或 `failed` 起算。客户端应保存完整的 `status_url`，包括返回的 `accepted_lsn` 和 `accepted_epoch`。租户迁移后原地址和到期时间继续有效。回收前，同内容使用已受管理的幂等键重试会取回原受理，不同内容返回 409。回收后原状态地址返回 404，批次 ID 和幂等键可复用。待决批次和此前未设置期限的回执沿用原有规则。从批次历史推导的采集器状态按仍保留的记录计算。
 
 #### 稀疏多租户运行保障
 

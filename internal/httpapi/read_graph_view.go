@@ -11,13 +11,16 @@ import (
 )
 
 func (s *Server) withReadOnlyGraphForRead(ctx context.Context, tenantID string, target readTarget, fn func(*graph.Graph, storage.Manifest) error) (err error) {
-	ctx, span := startAPIPhase(ctx, "read_graph_view",
-		attribute.String("graphdb.tenant", tenantID),
-		attribute.Int64("graphdb.read.target_version", target.TargetVersion),
-		attribute.Bool("graphdb.read.allow_stale", target.AllowStale),
-		attribute.Bool("graphdb.reader_cache.configured", s.Cache != nil),
-	)
-	defer func() { endHTTPSpan(span, err) }()
+	ctx, span := startAPIPhase(ctx, "read_graph_view")
+	if span != nil {
+		span.SetAttributes(
+			attribute.String("graphdb.tenant", tenantID),
+			attribute.Int64("graphdb.read.target_version", target.TargetVersion),
+			attribute.Bool("graphdb.read.allow_stale", target.AllowStale),
+			attribute.Bool("graphdb.reader_cache.configured", s.Cache != nil),
+		)
+		defer func() { endHTTPSpan(span, err) }()
+	}
 
 	if s.Cache == nil {
 		var g *graph.Graph
@@ -38,7 +41,9 @@ func (s *Server) withReadOnlyGraphForRead(ctx context.Context, tenantID string, 
 	defer cancel()
 	var callbackErr error
 	err = s.Cache.WithReadOnlyGraphAtLeast(loadCtx, tenantID, target.TargetVersion, func(g *graph.Graph, manifest storage.Manifest) error {
+		cancel()
 		if target.TargetVersion > 0 && manifest.Version < target.TargetVersion {
+			s.recordReaderCatchup(tenantID, "version_lag", catchupStart)
 			callbackErr = s.readerNotFresh(tenantID, manifest.Version, target.TargetVersion, "version_lag", nil)
 			return nil
 		}
@@ -58,12 +63,12 @@ func (s *Server) withReadOnlyGraphForRead(ctx context.Context, tenantID string, 
 		}
 		return err
 	}
-	if cached, manifest, ok, cacheErr := s.cachedGraphAtLeast(tenantID, target.TargetVersion); cacheErr != nil {
-		return cacheErr
-	} else if ok {
+	if ok, cacheErr := s.Cache.WithCachedReadOnlyGraphAtLeast(tenantID, target.TargetVersion, func(cached *graph.Graph, manifest storage.Manifest) error {
 		s.recordReaderCatchup(tenantID, "ok", catchupStart)
 		s.recordReaderVisible(tenantID, manifest.Version)
 		return fn(cached, manifest)
+	}); ok {
+		return cacheErr
 	}
 	reason := readCatchupReason(loadCtx, err)
 	s.recordReaderCatchup(tenantID, reason, catchupStart)

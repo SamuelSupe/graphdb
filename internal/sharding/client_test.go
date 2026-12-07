@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -106,8 +107,11 @@ func TestRouterDrainRemovesReadinessButKeepsInFlightRouting(t *testing.T) {
 	if call("POST", "/v1/router/drain", "secret") != http.StatusNoContent || call("GET", "/v1/readiness", "") != http.StatusServiceUnavailable {
 		t.Fatal("drain did not remove router readiness")
 	}
-	if call("GET", "/v1/tenants", "") != http.StatusOK {
-		t.Fatal("drain interrupted an existing data route")
+	if call("GET", "/v1/tenants", "") != http.StatusForbidden {
+		t.Fatal("unauthenticated tenant listing bypassed operator authorization")
+	}
+	if call("GET", "/v1/tenants", "secret") != http.StatusOK {
+		t.Fatal("drain interrupted an authorized tenant listing route")
 	}
 	if call("POST", "/v1/router/resume", "secret") != http.StatusNoContent || call("GET", "/v1/readiness", "") != http.StatusOK {
 		t.Fatal("router did not resume")
@@ -351,6 +355,7 @@ func TestRouterTenantPagesUseCatalogOrderAndOwnershipHeaders(t *testing.T) {
 	router := NewRouter(Shard{ID: "catalog", ClusterID: "catalog", Peers: map[uint64]string{1: server.URL}}, "secret")
 	defer router.Client.HTTP.CloseIdleConnections()
 	request := httptest.NewRequest(http.MethodGet, "/v1/tenants?limit=25&cursor=tenant-09974", nil)
+	request.Header.Set("Authorization", "Bearer secret")
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, request)
 	var page storage.TenantInfoPage
@@ -376,7 +381,7 @@ func TestRouterRequiresOperatorTokenForAdministrativeForwarding(t *testing.T) {
 	defer server.Close()
 	router := NewRouter(Shard{ID: "catalog", ClusterID: "catalog", Peers: map[uint64]string{1: server.URL}}, "secret")
 	defer router.Client.HTTP.CloseIdleConnections()
-	for _, route := range []struct{ method, path string }{{"POST", "/v1/tenants/tenant-a/purge"}, {"POST", "/v1/control/gc"}, {"POST", "/v1/control/recover"}, {"PUT", "/v1/tenant-config"}} {
+	for _, route := range []struct{ method, path string }{{"GET", "/v1/tenants"}, {"POST", "/v1/tenants/tenant-a/purge"}, {"POST", "/v1/control/gc"}, {"POST", "/v1/control/recover"}, {"PUT", "/v1/tenant-config"}} {
 		request := httptest.NewRequest(route.method, route.path, strings.NewReader(`{}`))
 		request.Header.Set("X-Tenant-ID", "tenant-a")
 		response := httptest.NewRecorder()
@@ -537,5 +542,90 @@ func TestClientLostMutationResponseDoesNotReplay(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestClientRetriesFragmentReadAfterLeaderFailure(t *testing.T) {
+	var attempts atomic.Int64
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/raft/status" {
+			json.NewEncoder(w).Encode(map[string]any{"leader_id": 1})
+			return
+		}
+		var input []map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || len(input) != 1 || input[0]["tenant_id"] != "t" {
+			t.Errorf("fragment request body changed: %+v %v", input, err)
+		}
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		json.NewEncoder(w).Encode([]map[string]any{{"rows": []any{}}})
+	}))
+	defer backend.Close()
+	client := NewClient("token")
+	defer client.HTTP.CloseIdleConnections()
+	shard := Shard{ID: "a", ClusterID: "c", Peers: map[uint64]string{1: backend.URL}}
+	var result []map[string]any
+	err := client.JSON(context.Background(), shard, http.MethodPost, "/cluster/graph/read-batch", []map[string]string{{"tenant_id": "t"}}, &result)
+	if err != nil || attempts.Load() != 2 || len(result) != 1 {
+		t.Fatalf("immutable read did not recover: attempts=%d response=%v error=%v", attempts.Load(), result, err)
+	}
+}
+
+func TestGraphAdmissionKeepsOtherTenantsAndReadsAvailable(t *testing.T) {
+	client := NewClient("token")
+	releases := make([]func(), 0, 8)
+	for range 8 {
+		release := client.graphAdmission.acquire(t.Context(), graphScope{"cluster", "slow"}, false)
+		if release == nil {
+			t.Fatal("slow tenant exhausted its budget early")
+		}
+		releases = append(releases, release)
+	}
+	defer func() {
+		for _, release := range releases {
+			release()
+		}
+	}()
+	if release := client.graphAdmission.acquire(t.Context(), graphScope{"cluster", "slow"}, false); release != nil {
+		release()
+		t.Fatal("slow tenant exceeded its read budget")
+	}
+	write := client.graphAdmission.acquire(t.Context(), graphScope{"cluster", "healthy"}, true)
+	read := client.graphAdmission.acquire(t.Context(), graphScope{"cluster", "healthy"}, false)
+	if write == nil || read == nil {
+		t.Fatal("healthy tenant lost access when another tenant filled its read slots")
+	}
+	write()
+	read()
+}
+
+func TestCallerTimeoutLeavesOtherTenantCatalogReadsAvailable(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/raft/status":
+			json.NewEncoder(w).Encode(map[string]int{"leader_id": 1})
+		case "/cluster/placement/a":
+			<-r.Context().Done()
+		case "/cluster/placement/b":
+			json.NewEncoder(w).Encode(map[string]string{"tenant": "b"})
+		}
+	}))
+	defer server.Close()
+	catalog := Shard{ID: "catalog", ClusterID: "catalog", Peers: map[uint64]string{1: server.URL}}
+	router := NewRouter(catalog, "secret")
+	defer router.Client.HTTP.CloseIdleConnections()
+	if _, err := router.Client.Leader(t.Context(), catalog); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	var placement map[string]string
+	if err := router.catalogRead(ctx, "/cluster/placement/a", &placement); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("first tenant: %v", err)
+	}
+	if err := router.catalogRead(t.Context(), "/cluster/placement/b", &placement); err != nil || placement["tenant"] != "b" {
+		t.Fatalf("second tenant: %v, %v", placement, err)
 	}
 }

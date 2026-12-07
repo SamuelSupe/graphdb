@@ -166,11 +166,18 @@ func verifyPreparedGCProtectsReplicaFile(t *testing.T, tenant string, leader, fo
 		t.Fatal(err)
 	}
 	defer archive.Close()
+	// Transferring the prepared archive advances the applied position without
+	// altering tenant state on either replica.
+	for _, replica := range []*TenantStore{leader, follower} {
+		if err := applyPreparedGCEntry(replica, 6, func(context.Context) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
 	publish := func(s *TenantStore) error {
 		if _, err := archive.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
-		return applyPreparedGCEntry(s, 6, func(ac context.Context) error {
+		return applyPreparedGCEntry(s, 7, func(ac context.Context) error {
 			result, err := s.PublishReplicatedMaintenance(ac, tenant, task.ID, archive, limit)
 			if err == nil && result.Status != TaskStatusSucceeded {
 				return fmt.Errorf("GC status %q", result.Status)
@@ -193,7 +200,7 @@ func verifyPreparedGCProtectsReplicaFile(t *testing.T, tenant string, leader, fo
 			t.Fatalf("follower's referenced file changed: %v", err)
 		}
 		checkpoint, err := follower.localFileStore().ReplicationCheckpoint()
-		if err != nil || checkpoint.Index != 5 {
+		if err != nil || checkpoint.Index != 6 {
 			t.Fatalf("checkpoint after unsafe publication: %d, %v", checkpoint.Index, err)
 		}
 		pending, err := follower.GetTask(ctx, tenant, task.ID)

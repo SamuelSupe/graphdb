@@ -3,6 +3,8 @@ package storage
 import (
 	"context"
 	"fmt"
+
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
 )
 
 func (s *TenantStore) auditManifestCommitTail(ctx context.Context, tenantID string, manifest Manifest, report *IntegrityAuditReport) {
@@ -50,7 +52,7 @@ func (s *TenantStore) auditManifestCommitTail(ctx context.Context, tenantID stri
 			report.addIssue("commit_identity_mismatch", "error", "commit", key, key, err.Error())
 			continue
 		}
-		report.updateLastCheck(1, objectContentHash(data), "")
+		report.updateLastCheck(1, codec.ContentHash(data), "")
 		loadedVersion = auditCommitVersion(loadedVersion, key, commit.Version, report)
 	}
 	if loadedVersion != manifest.Version {

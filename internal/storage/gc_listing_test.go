@@ -292,9 +292,13 @@ func TestGCListingHandoffDoesNotHideSyncFailure(t *testing.T) {
 	if _, err := store.InitTenant(ctx, "tenant-a"); err != nil {
 		t.Fatal(err)
 	}
-	missing := filepath.Join(t.TempDir(), "missing")
-	files.runtime.pendingDirectories = map[string]struct{}{missing: {}}
-	defer delete(files.runtime.pendingDirectories, missing)
+	parent := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(parent, []byte("not a directory"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(parent, "child")
+	files.runtime.pendingDeleteDirectories.mark(missing)
+	defer clearTestPendingDir(&files.runtime.pendingDeleteDirectories, missing)
 	report, err := store.RunGC(ctx, "tenant-a", GCOptions{})
 	var pathErr *os.PathError
 	if !errors.As(err, &pathErr) || pathErr.Path != missing || report.Checkpoint.Completed {

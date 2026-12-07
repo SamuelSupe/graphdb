@@ -2,17 +2,22 @@ package graph
 
 import "strings"
 
-func applyFieldPrioritiesToEntity(entity *Entity, policy SourcePolicy) {
-	if entity.Source == "" || len(entity.Fields) == 0 || len(policy.FieldPriorities) == 0 {
+func applyFieldPrioritiesToEntity(entity *Entity, idx *sourcePolicyIndex) {
+	if entity.Source == "" || len(entity.Fields) == 0 || len(idx.fieldPriorities) == 0 {
+		return
+	}
+	source := strings.TrimSpace(entity.Source)
+	kind := strings.TrimSpace(entity.Kind)
+	if source == "" {
 		return
 	}
 	for field := range entity.Fields {
-		priority, ok := fieldPriorityForEntity(policy, entity.Source, entity.Kind, field)
+		priority, ok := idx.fieldPriorityFor(source, kind, strings.TrimSpace(field))
 		if !ok {
 			continue
 		}
 		if entity.FieldSources == nil {
-			entity.FieldSources = map[string]FieldSource{}
+			entity.FieldSources = make(map[string]FieldSource, len(entity.Fields))
 		}
 		entity.FieldSources[field] = FieldSource{
 			Source:     entity.Source,
@@ -20,30 +25,4 @@ func applyFieldPrioritiesToEntity(entity *Entity, policy SourcePolicy) {
 			Confidence: entity.Confidence,
 		}
 	}
-}
-
-func fieldPriorityForEntity(policy SourcePolicy, source string, kind string, field string) (int, bool) {
-	source = strings.TrimSpace(source)
-	kind = strings.TrimSpace(kind)
-	field = strings.TrimSpace(field)
-	if source == "" || field == "" {
-		return 0, false
-	}
-	if kind != "" {
-		for _, rule := range policy.FieldPriorities {
-			if rule.Source == source && rule.Kind == kind {
-				if priority, ok := rule.Fields[field]; ok {
-					return priority, true
-				}
-			}
-		}
-	}
-	for _, rule := range policy.FieldPriorities {
-		if rule.Source == source && rule.Kind == "" {
-			if priority, ok := rule.Fields[field]; ok {
-				return priority, true
-			}
-		}
-	}
-	return 0, false
 }

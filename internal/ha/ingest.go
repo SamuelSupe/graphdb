@@ -6,27 +6,37 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"gitlab.jiagouyun.com/guance/graphdb/internal/httpapi"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/partition"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
 )
 
 type acceptedRequest struct {
-	Tenant     string                `json:"tenant_id"`
-	Request    storage.IngestRequest `json:"request"`
-	Digest     string                `json:"request_digest,omitempty"`
-	Generation int64                 `json:"generation"`
-	Index      uint64                `json:"accepted_lsn"`
-	AcceptedAt time.Time             `json:"accepted_at"`
-	FinishedAt time.Time             `json:"finished_at,omitempty"`
-	State      string                `json:"state"`
-	Result     *storage.IngestResult `json:"result,omitempty"`
-	Error      string                `json:"last_error,omitempty"`
+	ReceiptRetention time.Duration         `json:"receipt_retention_ns,omitempty"`
+	AcceptedEpoch    uint64                `json:"accepted_epoch,omitempty"`
+	AliasDigest      string                `json:"alias_digest,omitempty"`
+	Partitioned      bool                  `json:"partitioned,omitempty"`
+	Tenant           string                `json:"tenant_id"`
+	Request          storage.IngestRequest `json:"request"`
+	Digest           string                `json:"request_digest,omitempty"`
+	Generation       int64                 `json:"generation"`
+	Index            uint64                `json:"accepted_lsn"`
+	AcceptedAt       time.Time             `json:"accepted_at"`
+	FinishedAt       time.Time             `json:"finished_at,omitempty"`
+	State            string                `json:"state"`
+	Result           *storage.IngestResult `json:"result,omitempty"`
+	Error            string                `json:"last_error,omitempty"`
 }
 
 func (a *Application) ingestPrefix() string {
@@ -37,49 +47,154 @@ func (a *Application) ingestKey(tenant, source, collector, batch string, generat
 	return a.ingestPrefix() + fmt.Sprintf("%x.json", sum)
 }
 func (a *Application) accepted(ctx context.Context, key string) (acceptedRequest, error) {
-	var record acceptedRequest
+	record, err := loadAcceptance(ctx, a.Store.Objects, key)
+	if errors.Is(err, storage.ErrNotFound) {
+		if managedKey := a.managedReceiptKey(key); managedKey != "" {
+			return loadAcceptance(ctx, a.Store.Objects, managedKey)
+		}
+	}
+	return record, err
+}
+
+func (a *Application) loadAcceptedUnderRLock(ctx context.Context, key string) (acceptedRequest, error) {
+	a.mu.RLock()
 	data, err := a.Store.Objects.Get(ctx, key)
+	if errors.Is(err, storage.ErrNotFound) {
+		if managedKey := a.managedReceiptKey(key); managedKey != "" {
+			data, err = a.Store.Objects.Get(ctx, managedKey)
+		}
+	}
+	a.mu.RUnlock()
 	if err != nil {
-		return record, err
+		return acceptedRequest{}, err
+	}
+	var record acceptedRequest
+	if err := json.Unmarshal(data, &record); err != nil {
+		return acceptedRequest{}, err
+	}
+	return record, nil
+}
+
+func loadAcceptance(ctx context.Context, objects storage.ObjectStore, key string) (acceptedRequest, error) {
+	record, _, err := loadAcceptanceWithSize(ctx, objects, key)
+	return record, err
+}
+
+func loadAcceptanceWithSize(ctx context.Context, objects storage.ObjectStore, key string) (acceptedRequest, int64, error) {
+	var record acceptedRequest
+	data, err := objects.Get(ctx, key)
+	if err != nil {
+		return record, 0, err
 	}
 	err = json.Unmarshal(data, &record)
-	return record, err
+	return record, int64(len(data)), err
 }
 func (a *Application) saveAccepted(ctx context.Context, key string, record acceptedRequest) error {
 	data, err := json.Marshal(record)
 	if err != nil {
 		return err
 	}
+	if a.ShardID != "" && a.Files != nil && a.pending == nil {
+		if err := a.ensurePending(ctx); err != nil {
+			return err
+		}
+	}
 	var pending pendingAcceptance
 	if a.pending != nil && record.State == "accepted" {
-		pending, err = pendingInfo(record, int64(len(data)))
+		pending, err = a.pendingInfo(record, int64(len(data)))
 		if err != nil {
 			return err
 		}
 	}
-	if err := a.Store.Objects.Put(ctx, key, data); err != nil {
+	objectKey := key
+	if !record.receiptExpiresAt().IsZero() {
+		objectKey = a.managedReceiptKey(key)
+		if objectKey == "" {
+			return fmt.Errorf("invalid managed partition receipt key")
+		}
+	}
+	if err := a.Store.Objects.Put(ctx, objectKey, data); err != nil {
 		return err
 	}
-	if a.pending != nil {
-		if previous, ok := a.pending[key]; ok {
-			a.pendingBytes -= previous.objectBytes
+	if objectKey != key {
+		if err := a.Store.Objects.Delete(ctx, key); err != nil {
+			return err
 		}
-		delete(a.pending, key)
-		if record.State == "accepted" {
-			a.pending[key] = pending
-			a.pendingBytes += pending.objectBytes
-		}
+		a.untrackTenantReceipt(key)
 	}
+	if objectKey == key || (record.AcceptedEpoch != 0 && !record.Partitioned) {
+		a.trackTenantReceipt(record.Tenant, objectKey)
+	} else {
+		a.untrackTenantReceipt(objectKey)
+	}
+	a.updatePendingAcceptance(key, record.State == "accepted", pending)
 	return nil
 }
 
+func (a *Application) updatePendingAcceptance(key string, isPending bool, pending pendingAcceptance) {
+	a.pendingDirty = true
+	if a.pending != nil {
+		previous, wasPending := a.pending[key]
+		if wasPending != isPending {
+			a.pendingIndex.update(key, isPending)
+		}
+		if wasPending {
+			a.pendingBytes -= previous.objectBytes
+			a.adjustPendingStats(previous, -1)
+			if previous.partitioned && a.pendingPartitionedByTenant != nil {
+				if set := a.pendingPartitionedByTenant[previous.tenant]; set != nil {
+					delete(set, key)
+					if len(set) == 0 {
+						delete(a.pendingPartitionedByTenant, previous.tenant)
+					}
+				}
+			}
+			if previous.alias != "" {
+				keys := slices.DeleteFunc(a.pendingIngestAliases[previous.alias], func(candidate string) bool { return candidate == key })
+				if len(keys) == 0 {
+					delete(a.pendingIngestAliases, previous.alias)
+				} else {
+					a.pendingIngestAliases[previous.alias] = keys
+				}
+			}
+		}
+		delete(a.pending, key)
+		if isPending {
+			a.pending[key] = pending
+			a.pendingBytes += pending.objectBytes
+			a.adjustPendingStats(pending, 1)
+			if pending.partitioned {
+				if a.pendingPartitionedByTenant == nil {
+					a.pendingPartitionedByTenant = make(map[string]map[string]struct{})
+				}
+				set := a.pendingPartitionedByTenant[pending.tenant]
+				if set == nil {
+					set = make(map[string]struct{})
+					a.pendingPartitionedByTenant[pending.tenant] = set
+				}
+				set[key] = struct{}{}
+			}
+			if pending.alias != "" {
+				a.pendingIngestAliases[pending.alias] = append(a.pendingIngestAliases[pending.alias], key)
+			}
+		}
+	}
+	if !isPending {
+		a.notifyIngestChanged()
+	}
+}
+
 func resultJSON(status int, value any) ([]byte, error) {
+	header := http.Header{"Content-Type": []string{"application/json"}}
 	if detail, ok := value.(map[string]any); ok && status >= 400 {
 		if message, ok := detail["error"].(string); ok {
 			detail["message"] = message
 		}
 		if _, ok := detail["code"]; !ok {
 			detail["code"] = "bad_request"
+		}
+		if code, ok := detail["code"].(string); ok && code != "" {
+			header.Set("X-GraphDB-Error-Code", code)
 		}
 		if _, ok := detail["retryable"]; !ok {
 			detail["retryable"] = false
@@ -89,7 +204,7 @@ func resultJSON(status int, value any) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(httpResult{Status: status, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: body})
+	return json.Marshal(httpResult{Status: status, Header: header, Body: body})
 }
 
 func (a *Application) accept(ctx context.Context, index uint64, cmd command) ([]byte, error) {
@@ -101,21 +216,73 @@ func (a *Application) accept(ctx context.Context, index uint64, cmd command) ([]
 	if err != nil {
 		return nil, err
 	}
+	sourceGeneration := generation
+	replaysSource := false
+	partitioned := cmd.Kind == "partition_accept"
+	if partitioned {
+		g, err := a.graphDescriptorLocked(ctx, cmd.Tenant)
+		if errors.Is(err, storage.ErrNotFound) {
+			return resultJSON(http.StatusConflict, map[string]any{"code": "tenant_generation_changed", "error": "partitioned graph generation is not active"})
+		}
+		if err != nil {
+			return nil, err
+		}
+		if g.State != "active" || cmd.ExpectedGeneration != g.Generation {
+			return resultJSON(http.StatusConflict, map[string]any{"code": "tenant_generation_changed", "error": "partitioned graph generation is not active"})
+		}
+		generation = g.Generation
+		replaysSource = g.ConvertsSource(sourceGeneration)
+	}
 	key := a.ingestKey(cmd.Tenant, request.Source, request.CollectorID, request.BatchID, generation)
-	after, err := json.Marshal(request)
+	digest, err := codec.HashJSON(request)
 	if err != nil {
 		return nil, err
 	}
-	digest := fmt.Sprintf("%x", sha256.Sum256(after))
+	candidate := acceptedRequest{Partitioned: partitioned, Tenant: cmd.Tenant, Request: request, Digest: digest, Generation: generation, Index: index, AcceptedAt: cmd.At, State: "accepted"}
+	if partitioned {
+		candidate.ReceiptRetention = cmd.PartitionReceiptRetention
+	} else {
+		candidate.ReceiptRetention = cmd.OrdinaryReceiptRetention
+		if candidate.ReceiptRetention > 0 && a.ShardID != "" {
+			candidate.AcceptedEpoch = cmd.RouteEpoch
+		}
+	}
 	record, err := a.accepted(ctx, key)
-	if err == nil {
-		previous := record.Digest
-		if previous == "" {
-			before, err := json.Marshal(record.Request)
+	if !partitioned && cmd.CompactOrdinaryReceipts && errors.Is(err, storage.ErrNotFound) {
+		record, err = a.ordinaryIngestReceipt(ctx, cmd.Tenant, generation, request.Source, request.CollectorID, request.BatchID)
+	}
+	if (partitioned || cmd.IndexIngestQueue || cmd.CompactOrdinaryReceipts) && errors.Is(err, storage.ErrNotFound) && request.IdempotencyKey != "" {
+		previous, found, aliasErr := a.ingestAlias(ctx, cmd.Tenant, generation, request)
+		if aliasErr == nil && !found && !partitioned {
+			previous, found, aliasErr = a.pendingIngestAlias(ctx, cmd.Tenant, generation, request)
+		}
+		if aliasErr != nil {
+			return nil, aliasErr
+		}
+		if found {
+			if previous.Digest != ingestAliasDigest(request) {
+				return resultJSON(http.StatusConflict, map[string]any{"code": "idempotency_conflict", "error": "ingest idempotency key was used for a different request"})
+			}
+			record, err := a.accepted(ctx, previous.Key)
+			if errors.Is(err, storage.ErrNotFound) {
+				return resultJSON(http.StatusConflict, map[string]any{"code": "idempotency_conflict", "error": "ingest alias target acceptance was reclaimed"})
+			}
 			if err != nil {
 				return nil, err
 			}
-			previous = fmt.Sprintf("%x", sha256.Sum256(before))
+			if previous.Index != 0 && previous.Index != record.Index || previous.Epoch != record.AcceptedEpoch {
+				return resultJSON(http.StatusConflict, map[string]any{"code": "idempotency_conflict", "error": "ingest alias no longer matches its acceptance"})
+			}
+			return a.acceptanceResponse(record)
+		}
+	}
+	if err == nil {
+		previous := record.Digest
+		if previous == "" {
+			previous, err = codec.HashJSON(record.Request)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if previous != digest {
 			return resultJSON(http.StatusConflict, map[string]any{"code": "idempotency_conflict", "error": "ingest identity was used for a different request"})
@@ -123,6 +290,38 @@ func (a *Application) accept(ctx context.Context, index uint64, cmd command) ([]
 	} else if !errors.Is(err, storage.ErrNotFound) {
 		return nil, err
 	} else {
+		if partitioned && cmd.ReplaySourceIngest {
+			if replaysSource {
+				previous, found, replayErr := a.replayPartitionSourceIngest(ctx, candidate, sourceGeneration)
+				if errors.Is(replayErr, storage.ErrIngestIdentityConflict) {
+					return resultJSON(http.StatusConflict, map[string]any{"code": "idempotency_conflict", "error": replayErr.Error()})
+				}
+				if replayErr != nil {
+					return nil, replayErr
+				}
+				if found {
+					resp, err := a.acceptanceResponse(previous)
+					if err != nil || previous.Generation == candidate.Generation {
+						return resp, err
+					}
+					var result httpResult
+					if json.Unmarshal(resp, &result) == nil {
+						if result.Header == nil {
+							result.Header = make(http.Header)
+						}
+						result.Header.Set("X-GraphDB-Tenant-Generation", fmt.Sprint(candidate.Generation))
+						return json.Marshal(result)
+					}
+					return resp, nil
+				}
+			}
+			if request.FullSync {
+				return resultJSON(http.StatusNotImplemented, map[string]any{"code": "operation_disabled", "error": "partitioned full_sync requires a reconciliation task"})
+			}
+			if err := (partition.IngestInput{Request: request, AcceptedAt: cmd.At}).ValidateBudget(len(cmd.Body)); err != nil {
+				return resultJSON(http.StatusBadRequest, map[string]any{"error": err.Error()})
+			}
+		}
 		budget := a.MaxPendingBytes
 		if cmd.QueueBudget != nil {
 			budget = *cmd.QueueBudget
@@ -136,19 +335,71 @@ func (a *Application) accept(ctx context.Context, index uint64, cmd command) ([]
 			}
 		}
 		if err := a.Store.EnsureTenantWritable(ctx, cmd.Tenant); err != nil {
-			return resultJSON(http.StatusConflict, map[string]any{"error": err.Error()})
+			if errors.Is(err, storage.ErrTenantDisabled) || errors.Is(err, storage.ErrTenantDeleted) || errors.Is(err, storage.ErrNotFound) || errors.Is(err, storage.ErrConflict) {
+				return resultJSON(http.StatusConflict, map[string]any{"error": err.Error()})
+			}
+			return nil, err
 		}
-		record = acceptedRequest{Tenant: cmd.Tenant, Request: request, Digest: digest, Generation: generation, Index: index, AcceptedAt: cmd.At, State: "accepted"}
+		record = candidate
+		claimAlias := (partitioned || candidate.ReceiptRetention > 0) && request.IdempotencyKey != ""
+		if claimAlias && !partitioned {
+			// An older tenant receipt may already own this alias.
+			_, found, err := a.Store.LookupIngestReplay(ctx, cmd.Tenant, request)
+			if errors.Is(err, storage.ErrIngestIdentityConflict) {
+				return resultJSON(http.StatusConflict, map[string]any{"code": "idempotency_conflict", "error": err.Error()})
+			}
+			if err != nil {
+				return nil, err
+			}
+			claimAlias = !found
+		}
+		if claimAlias {
+			if record.AcceptedEpoch != 0 {
+				record.AliasDigest = ingestAliasDigest(request)
+			}
+			aliasKey := a.ingestAliasKey(record.Tenant, record.Generation, record.Request)
+			if err := a.Files.JournalReplicatedObjects(ctx, []string{key, aliasKey}); err != nil {
+				return nil, err
+			}
+		}
 		if err := a.saveAccepted(ctx, key, record); err != nil {
 			return nil, err
 		}
+		if claimAlias {
+			if err := a.saveIngestAlias(ctx, record, key); err != nil {
+				return nil, err
+			}
+		}
 	}
+	return a.acceptanceResponse(record)
+}
+
+func (a *Application) acceptanceResponse(record acceptedRequest) ([]byte, error) {
 	statusURL := "/v1/ingest/batches/" + url.PathEscape(record.Request.Source) + "/" + url.PathEscape(record.Request.CollectorID) + "/" + url.PathEscape(record.Request.BatchID)
-	body, _ := json.Marshal(map[string]any{"tenant_id": record.Tenant, "writer_id": a.Store.InstanceID, "batch_id": record.Request.BatchID, "source": record.Request.Source, "collector_id": record.Request.CollectorID, "generation": record.Generation, "state": record.State, "durability": "raft_majority", "accepted_lsn": record.Index, "accepted_at": record.AcceptedAt, "estimated_flush_at": record.AcceptedAt.Add(a.FlushInterval), "status_url": statusURL})
-	return json.Marshal(httpResult{Status: http.StatusAccepted, Header: http.Header{"Content-Type": []string{"application/json"}, "Location": []string{statusURL}, "X-GraphDB-Tenant-Generation": []string{fmt.Sprint(generation)}}, Body: body})
+	if record.ReceiptRetention > 0 {
+		query := url.Values{"accepted_lsn": {strconv.FormatUint(record.Index, 10)}}
+		if record.AcceptedEpoch != 0 {
+			query.Set("accepted_epoch", strconv.FormatUint(record.AcceptedEpoch, 10))
+		}
+		statusURL += "?" + query.Encode()
+	}
+	body, _ := json.Marshal(map[string]any{"tenant_id": record.Tenant, "writer_id": a.Store.InstanceID, "batch_id": record.Request.BatchID, "source": record.Request.Source, "collector_id": record.Request.CollectorID, "generation": record.Generation, "state": record.State, "durability": "raft_majority", "accepted_lsn": record.Index, "accepted_at": record.AcceptedAt, "estimated_flush_at": a.estimatedFlushAt(record), "status_url": statusURL})
+	return json.Marshal(httpResult{Status: http.StatusAccepted, Header: http.Header{"Content-Type": []string{"application/json"}, "Location": []string{statusURL}, "X-GraphDB-Tenant-Generation": []string{fmt.Sprint(record.Generation)}}, Body: body})
+}
+
+func (a *Application) estimatedFlushAt(record acceptedRequest) time.Time {
+	if record.Partitioned {
+		return record.AcceptedAt
+	}
+	return record.AcceptedAt.Add(a.FlushInterval)
 }
 
 func (a *Application) flush(ctx context.Context, cmd command) ([]byte, error) {
+	if cmd.CompactOrdinaryReceipts {
+		if err := a.ensurePending(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if a.ShardID != "" {
 		owner, err := a.ownership(ctx, cmd.Tenant)
 		if err != nil {
@@ -168,8 +419,15 @@ func (a *Application) flush(ctx context.Context, cmd command) ([]byte, error) {
 			return nil, fmt.Errorf("invalid replicated acceptance key")
 		}
 		record, err := a.accepted(ctx, key)
+		if _, pending := a.pending[key]; (cmd.CompactOrdinaryReceipts || cmd.IndexIngestQueue) && !pending && errors.Is(err, storage.ErrNotFound) {
+			// The queue can drain or reclaim an old generation before this flush applies.
+			continue
+		}
 		if err != nil {
 			return nil, err
+		}
+		if record.Partitioned {
+			return resultJSON(http.StatusConflict, map[string]any{"code": "graph_mode_changed", "error": "partitioned ingest requires a distributed transaction"})
 		}
 		if record.Tenant != cmd.Tenant {
 			return nil, fmt.Errorf("replicated flush contains another tenant")
@@ -187,13 +445,25 @@ func (a *Application) flush(ctx context.Context, cmd command) ([]byte, error) {
 			}
 		}
 		entryIndexes = append(entryIndexes, len(records)-1)
-		entries = append(entries, storage.IngestBatchEntry{Request: record.Request, AcceptedAt: record.AcceptedAt, AcceptedGeneration: record.Generation})
+		entry := storage.IngestBatchEntry{Request: record.Request, AcceptedAt: record.AcceptedAt, AcceptedGeneration: record.Generation}
+		if (cmd.CompactOrdinaryReceipts || record.AcceptedEpoch != 0) && record.Digest != "" {
+			entry.ReplicatedReceipt = &storage.ReplicatedIngestReceipt{
+				Generation: record.Generation, Index: record.Index, Epoch: record.AcceptedEpoch, Digest: record.Digest,
+			}
+		}
+		entries = append(entries, entry)
 	}
 	if len(records) == 0 {
 		return json.Marshal([]storage.IngestResult{})
 	}
+	var retire []bool
 	if len(entries) > 0 {
-		applied, err := a.Store.IngestDurableBatch(ctx, cmd.Tenant, entries)
+		var hooks storage.IngestBatchHooks
+		if cmd.CompactOrdinaryReceipts {
+			retire = make([]bool, len(records))
+			hooks.ReceiptStored = func(index int) { retire[entryIndexes[index]] = true }
+		}
+		applied, err := a.Store.IngestDurableBatchWithHooks(ctx, cmd.Tenant, entries, hooks)
 		if err != nil {
 			if !errors.Is(err, storage.ErrTenantDeleted) && !errors.Is(err, storage.ErrTenantDisabled) {
 				return nil, err
@@ -210,7 +480,31 @@ func (a *Application) flush(ctx context.Context, cmd command) ([]byte, error) {
 			results[entryIndexes[i]] = result
 		}
 	}
+	if a.Files != nil && len(records) > 0 {
+		journalKeys := make([]string, 0, len(records)*2)
+		for i, record := range records {
+			journalKeys = append(journalKeys, keys[i])
+			if !(retire != nil && retire[i] && record.ReceiptRetention <= 0) && record.ReceiptRetention > 0 {
+				if managed := a.managedReceiptKey(keys[i]); managed != "" {
+					journalKeys = append(journalKeys, managed)
+				}
+			}
+		}
+		if len(journalKeys) > 1 {
+			if err := a.Files.JournalReplicatedObjects(ctx, journalKeys); err != nil {
+				return nil, err
+			}
+		}
+	}
 	for i, record := range records {
+		if retire != nil && retire[i] && record.ReceiptRetention <= 0 {
+			if err := a.Store.Objects.Delete(ctx, keys[i]); err != nil {
+				return nil, err
+			}
+			a.untrackTenantReceipt(keys[i])
+			a.updatePendingAcceptance(keys[i], false, pendingAcceptance{})
+			continue
+		}
 		record.State = "committed"
 		if results[i].Failed > 0 {
 			record.State = "failed"
@@ -218,13 +512,17 @@ func (a *Application) flush(ctx context.Context, cmd command) ([]byte, error) {
 		record.Result = &results[i]
 		record.FinishedAt = cmd.At
 		if record.Digest == "" {
-			request, err := json.Marshal(record.Request)
+			digest, err := codec.HashJSON(record.Request)
 			if err != nil {
 				return nil, err
 			}
-			record.Digest = fmt.Sprintf("%x", sha256.Sum256(request))
+			record.Digest = digest
 		}
-		record.Request = storage.IngestRequest{Source: record.Request.Source, CollectorID: record.Request.CollectorID, BatchID: record.Request.BatchID}
+		request := storage.IngestRequest{Source: record.Request.Source, CollectorID: record.Request.CollectorID, BatchID: record.Request.BatchID}
+		if record.ReceiptRetention > 0 {
+			request.IdempotencyKey = record.Request.IdempotencyKey
+		}
+		record.Request = request
 		if err := a.saveAccepted(ctx, keys[i], record); err != nil {
 			return nil, err
 		}
@@ -255,19 +553,57 @@ func (c *Cluster) batchStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		segments[i] = decoded
 	}
-	generation, err := c.App.Store.ReplicationTenantGeneration(r.Context(), r.Header.Get("X-Tenant-ID"))
-	if err != nil {
-		c.writeError(w, err)
-		return
+	tenant := r.Header.Get("X-Tenant-ID")
+	c.App.mu.RLock()
+	generation, err := c.App.Store.ReplicationTenantGeneration(r.Context(), tenant)
+	sourceGeneration := generation
+	replaysSource := false
+	if err == nil && c.App.ShardID != "" {
+		g, graphErr := c.App.graphDescriptorLocked(r.Context(), tenant)
+		if graphErr == nil {
+			generation = g.Generation
+			replaysSource = g.ConvertsSource(sourceGeneration)
+		} else if !errors.Is(graphErr, storage.ErrNotFound) {
+			err = graphErr
+		}
 	}
-	key := c.App.ingestKey(r.Header.Get("X-Tenant-ID"), segments[0], segments[1], segments[2], generation)
-	record, err := c.App.accepted(r.Context(), key)
+	var record acceptedRequest
+	if err == nil {
+		key := c.App.ingestKey(tenant, segments[0], segments[1], segments[2], generation)
+		record, err = c.App.accepted(r.Context(), key)
+		if errors.Is(err, storage.ErrNotFound) {
+			switch {
+			case replaysSource:
+				record, err = c.App.partitionSourceIngestStatus(r.Context(), tenant, sourceGeneration, segments[0], segments[1], segments[2])
+			case c.App.ShardID == "" && c.config.Protocol >= ingestQueueCheckpointProtocol:
+				record, err = c.App.ordinaryIngestReceipt(r.Context(), tenant, generation, segments[0], segments[1], segments[2])
+			}
+		}
+	}
+	c.App.mu.RUnlock()
+	if err == nil {
+		query := r.URL.Query()
+		lsn, epoch := query.Get("accepted_lsn"), query.Get("accepted_epoch")
+		if (lsn != "" && lsn != strconv.FormatUint(record.Index, 10)) ||
+			(epoch != "" && (lsn == "" || epoch != strconv.FormatUint(record.AcceptedEpoch, 10))) ||
+			(lsn != "" && record.AcceptedEpoch != 0 && epoch == "") {
+			err = storage.ErrNotFound
+		}
+	}
 	if err != nil {
+		if !errors.Is(err, storage.ErrNotFound) {
+			c.writeError(w, err)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(storage.IngestBatchStatus{TenantID: record.Tenant, WriterID: c.App.Store.InstanceID, Source: record.Request.Source, CollectorID: record.Request.CollectorID, BatchID: record.Request.BatchID, State: record.State, Durability: "raft_majority", AcceptedLSN: record.Index, AcceptedAt: record.AcceptedAt, EstimatedFlush: record.AcceptedAt.Add(c.App.FlushInterval), FinishedAt: record.FinishedAt, Result: record.Result, LastError: record.Error})
+	status := storage.IngestBatchStatus{TenantID: record.Tenant, WriterID: c.App.Store.InstanceID, Source: record.Request.Source, CollectorID: record.Request.CollectorID, BatchID: record.Request.BatchID, State: record.State, Durability: "raft_majority", AcceptedLSN: record.Index, AcceptedAt: record.AcceptedAt, EstimatedFlush: c.App.estimatedFlushAt(record), FinishedAt: record.FinishedAt, Result: record.Result, LastError: record.Error}
+	if expiresAt := record.receiptExpiresAt(); !expiresAt.IsZero() {
+		status.ReceiptExpiresAt = &expiresAt
+	}
+	json.NewEncoder(w).Encode(status)
 }
 
 func (c *Cluster) waitCommitted(ctx context.Context, w http.ResponseWriter, data []byte) error {
@@ -285,37 +621,111 @@ func (c *Cluster) waitCommitted(ctx context.Context, w http.ResponseWriter, data
 		Collector  string `json:"collector_id"`
 		Batch      string `json:"batch_id"`
 		Generation int64  `json:"generation"`
+		Index      uint64 `json:"accepted_lsn"`
+		StatusURL  string `json:"status_url"`
 	}
 	if err := json.Unmarshal(response.Body, &acceptance); err != nil {
 		return err
 	}
 	key := c.App.ingestKey(acceptance.Tenant, acceptance.Source, acceptance.Collector, acceptance.Batch, acceptance.Generation)
-	ticker := time.NewTicker(20 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		if err := c.Node.ReadBarrier(ctx); err != nil {
-			return err
-		}
+	statusURL, err := url.Parse(acceptance.StatusURL)
+	if err != nil {
+		return err
+	}
+	query := statusURL.Query()
+	managed := query.Has("accepted_lsn")
+	acceptedEpoch := query.Get("accepted_epoch")
+	stillPendingInMemory := func() bool {
 		c.App.mu.RLock()
-		record, err := c.App.accepted(ctx, key)
-		c.App.mu.RUnlock()
-		if err != nil {
-			return err
+		defer c.App.mu.RUnlock()
+		if c.App.pending == nil {
+			return false
 		}
+		p, ok := c.App.pending[key]
+		return ok && (!managed || p.index == acceptance.Index)
+	}
+	load := func() (acceptedRequest, error) {
+		record, err := c.App.loadAcceptedUnderRLock(ctx, key)
+		if err != nil {
+			if c.App.ShardID == "" && c.config.Protocol >= ingestQueueCheckpointProtocol && errors.Is(err, storage.ErrNotFound) {
+				c.App.mu.RLock()
+				fallbackRecord, fallbackErr := c.App.ordinaryIngestReceipt(ctx, acceptance.Tenant, acceptance.Generation, acceptance.Source, acceptance.Collector, acceptance.Batch)
+				c.App.mu.RUnlock()
+				if fallbackErr != nil {
+					return acceptedRequest{}, fallbackErr
+				}
+				if fallbackRecord.Index != acceptance.Index {
+					return acceptedRequest{}, storage.ErrNotFound
+				}
+				return fallbackRecord, nil
+			}
+			return acceptedRequest{}, err
+		}
+		return record, nil
+	}
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	checkBarrier := false
+	validatedInitial := false
+	for {
+		if checkBarrier {
+			if err := c.Node.ReadBarrier(ctx); err != nil {
+				return err
+			}
+			checkBarrier = false
+		}
+		waitCh := c.App.ingestWaitCh()
+		// Avoid O(N^2) full-payload disk reads and JSON unmarshals across all
+		// concurrent waiters when an unrelated batch completes: if our key is
+		// still in the in-memory pending index, wait for the next signal.
+		if validatedInitial && stillPendingInMemory() {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-waitCh:
+				continue
+			case <-ticker.C:
+				checkBarrier = true
+				continue
+			}
+		}
+		record, err := load()
+		if managed && (errors.Is(err, storage.ErrNotFound) || err == nil &&
+			(acceptance.Index != record.Index || acceptedEpoch != "" && acceptedEpoch != strconv.FormatUint(record.AcceptedEpoch, 10))) {
+			if barrierErr := c.Node.ReadBarrier(ctx); barrierErr != nil {
+				return barrierErr
+			}
+			record, err = load()
+			if errors.Is(err, storage.ErrNotFound) || (err == nil &&
+				(acceptance.Index != record.Index || acceptedEpoch != "" && acceptedEpoch != strconv.FormatUint(record.AcceptedEpoch, 10))) {
+				http.Error(w, "ingest receipt expired", http.StatusNotFound)
+				return nil
+			}
+		}
+		if err != nil {
+			if errors.Is(err, storage.ErrNotFound) {
+				if barrierErr := c.Node.ReadBarrier(ctx); barrierErr != nil {
+					return barrierErr
+				}
+				record, err = load()
+			}
+			if err != nil {
+				return err
+			}
+		}
+		validatedInitial = true
 		if record.Result != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Preference-Applied", "wait=committed")
-			status := http.StatusOK
-			if record.Result.Failed > 0 {
-				status = http.StatusMultiStatus
-			}
-			w.WriteHeader(status)
-			return json.NewEncoder(w).Encode(record.Result)
+			httpapi.WriteIngestResult(w, *record.Result)
+			return nil
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-waitCh:
 		case <-ticker.C:
+			checkBarrier = true
 		}
 	}
 }
@@ -324,43 +734,9 @@ func (c *Cluster) flushPending(ctx context.Context) (err error) {
 	return c.flushPendingTenant(ctx, "")
 }
 
-func (c *Cluster) flushPendingTenant(ctx context.Context, tenant string) (err error) {
-	finish := c.metrics.Start("ingest_flush_poll")
-	defer func() { finish(err) }()
-	queue, err := c.App.pendingSnapshot(ctx)
-	if err != nil {
-		return err
-	}
-	var requests []pendingFlushRequest
-	for key, record := range queue {
-		if tenant != "" && record.tenant != tenant {
-			continue
-		}
-		requests = append(requests, pendingFlushRequest{key, record})
-	}
-	sort.Slice(requests, func(i, j int) bool { return requests[i].record.index < requests[j].record.index })
-	if len(requests) == 0 {
-		return nil
-	}
-
-	var failures error
-	for len(requests) > 0 {
-		selected := requests[0].record.tenant
-		var group, remaining []pendingFlushRequest
-		for _, request := range requests {
-			if request.record.tenant == selected {
-				group = append(group, request)
-			} else {
-				remaining = append(remaining, request)
-			}
-		}
-		failures = errors.Join(failures, c.flushPendingBatch(ctx, group))
-		if ctx.Err() != nil {
-			return errors.Join(failures, ctx.Err())
-		}
-		requests = remaining
-	}
-	return failures
+// An explicit drain publishes one bounded batch per selected tenant.
+func (c *Cluster) flushPendingTenant(ctx context.Context, tenant string) error {
+	return c.flushQueues(ctx, tenant, true, true)
 }
 
 type pendingFlushRequest struct {
@@ -391,17 +767,8 @@ func (c *Cluster) flushPendingBatch(ctx context.Context, requests []pendingFlush
 	if err != nil {
 		return err
 	}
-	var size int64
-	generation := requests[0].record.generation
-	for _, pending := range requests {
-		if pending.record.tenant != cmd.Tenant || pending.record.generation != generation {
-			continue
-		}
-		if len(cmd.IDs) > 0 && (len(cmd.IDs) >= max(c.FlushMaxRequests, 1) || size+pending.record.requestBytes > c.FlushMaxBytes) {
-			break
-		}
-		cmd.IDs = append(cmd.IDs, pending.key)
-		size += pending.record.requestBytes
+	for _, request := range requests {
+		cmd.IDs = append(cmd.IDs, request.key)
 	}
 	_, err = c.propose(ctx, cmd)
 	return err
@@ -410,44 +777,61 @@ func (c *Cluster) flushPendingBatch(ctx context.Context, requests []pendingFlush
 // A bounded queue snapshot drives each pass. Failed tenants retain their WAL
 // and cannot prevent other tenants from publishing; new arrivals wake another pass.
 func (c *Cluster) flushReady(ctx context.Context, all bool) error {
-	queue, err := c.App.pendingSnapshot(ctx)
-	if err != nil {
+	return c.flushQueues(ctx, "", all, false)
+}
+
+func (c *Cluster) flushQueues(ctx context.Context, tenant string, all, oneBatch bool) (err error) {
+	finish := c.metrics.Start("ingest_flush_poll")
+	defer func() { finish(err) }()
+	groups, err := c.App.pendingFlushGroups(ctx, tenant)
+	if err != nil || len(groups) == 0 {
 		return err
 	}
-	counts := make(map[string]int)
-	bytes := make(map[string]int64)
-	for _, r := range queue {
-		counts[r.tenant]++
-		bytes[r.tenant] += r.requestBytes
-	}
-	tenants := make([]string, 0, len(counts))
-	for tenant := range counts {
-		tenants = append(tenants, tenant)
-	}
-	sort.Strings(tenants)
 	var failures error
-	for _, tenant := range tenants {
-		for counts[tenant] > 0 && (all || counts[tenant] >= max(c.FlushMaxRequests, 1) || bytes[tenant] >= max(c.FlushMaxBytes, 1)) {
-			if err := c.flushPendingTenant(ctx, tenant); err != nil {
+	for _, tenant := range slices.Sorted(maps.Keys(groups)) {
+		requests := groups[tenant]
+		sort.Slice(requests, func(i, j int) bool { return requests[i].record.index < requests[j].record.index })
+		var bytes int64
+		for _, r := range requests {
+			bytes += r.record.requestBytes
+		}
+		limit := max(c.FlushMaxRequests, 1)
+		for len(requests) > 0 && (all || len(requests) >= limit || bytes >= max(c.FlushMaxBytes, 1)) {
+			count, size := 1, requests[0].record.requestBytes
+			aliases := map[string]bool{requests[0].record.alias: true}
+			for count < len(requests) && count < limit {
+				next := requests[count].record
+				// Legacy acceptances can share an alias. Publish its first
+				// result before resolving another acceptance against it.
+				if next.generation != requests[0].record.generation || (c.FlushMaxBytes > 0 && size+next.requestBytes > c.FlushMaxBytes) ||
+					next.alias != "" && aliases[next.alias] {
+					break
+				}
+				aliases[next.alias] = true
+				count++
+				size += next.requestBytes
+			}
+			if err := c.flushPendingBatch(ctx, requests[:count]); err != nil {
 				failures = errors.Join(failures, err)
 				break
 			}
-			next, err := c.App.pendingSnapshot(ctx)
-			if err != nil {
-				return errors.Join(failures, err)
-			}
-			count := 0
-			var size int64
-			for _, r := range next {
-				if r.tenant == tenant {
-					count++
-					size += r.requestBytes
-				}
-			}
-			if count >= counts[tenant] {
+			if oneBatch || len(requests) == count {
 				break
 			}
-			counts[tenant], bytes[tenant] = count, size
+			// A fenced proposal can return a business response without removing a receipt.
+			// Do not bypass its batch until the application has published it.
+			c.App.mu.RLock()
+			_, stillPending := c.App.pending[requests[0].key]
+			ready := c.App.pending != nil && !stillPending
+			c.App.mu.RUnlock()
+			if !ready {
+				break
+			}
+			requests = requests[count:]
+			bytes -= size
+		}
+		if ctx.Err() != nil {
+			return errors.Join(failures, ctx.Err())
 		}
 	}
 	return failures

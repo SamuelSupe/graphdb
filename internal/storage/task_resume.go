@@ -3,6 +3,8 @@ package storage
 import (
 	"context"
 	"errors"
+
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 )
 
 func (s *TenantStore) loadTaskResultByKey(ctx context.Context, key string) (map[string]any, bool, error) {
@@ -10,7 +12,7 @@ func (s *TenantStore) loadTaskResultByKey(ctx context.Context, key string) (map[
 	if !ok {
 		return nil, false, nil
 	}
-	ctx, reader, err := openParquetDecodeReader(context.WithValue(ctx, parquetControlDecodeKey{}, true), s.Objects, key)
+	ctx, reader, err := openParquetDecodeReader(parquetio.WithControlDecode(ctx), s.Objects, key)
 	if errors.Is(err, ErrNotFound) {
 		return nil, false, nil
 	}

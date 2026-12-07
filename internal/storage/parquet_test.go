@@ -8,14 +8,15 @@ import (
 	"testing"
 	"time"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/query"
-
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	pqfile "github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/query"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 )
 
 func TestParquetRebuildLookupScanInspectAndHealth(t *testing.T) {
@@ -113,8 +114,9 @@ func TestEntityPageRowsDecodeOutOfOrdinalOrder(t *testing.T) {
 		{Kind: entityPageRowSource, Ordinal: 1, EntitySource: graph.EntitySource{Source: "agent"}},
 		{Kind: entityPageRowSource, Ordinal: 0, EntitySource: graph.EntitySource{Source: "manual"}},
 	}
+	budget := int64(len(rows))
 	for _, row := range rows {
-		if err := applyEntityPageRow(&entity, row); err != nil {
+		if err := codec.ApplyEntityRow(&entity, row, &budget); err != nil {
 			t.Fatalf("apply row %#v: %v", row, err)
 		}
 	}
@@ -266,6 +268,65 @@ func TestParquetIngestRecordRoundTripsTransactionalOptionsAndErrorCode(t *testin
 	}
 	if decoded.Result.Conflicts[0].ExistingValue != "stale" || decoded.Result.Conflicts[0].IncomingValue != "ready" {
 		t.Fatalf("decoded conflict values = %#v", decoded.Result.Conflicts[0])
+	}
+	// A tenant-sharded binding still uses the old column layout for transfers.
+	record.ReplicatedReceipt = &ReplicatedIngestReceipt{
+		Generation: 1, Index: 41, Epoch: 3, Digest: strings.Repeat("a", 64), SkipReason: "test-skip-reason",
+	}
+	full, err := marshalParquetIngestRecord(ctx, record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullRecord, err := decodeParquetIngestRecord(ctx, full)
+	if err != nil || fullRecord.ReplicatedReceipt == nil || *fullRecord.ReplicatedReceipt != *record.ReplicatedReceipt {
+		t.Fatalf("wide receipt binding = %+v, error = %v", fullRecord.ReplicatedReceipt, err)
+	}
+	record.ReplicatedReceipt.Epoch = 0
+	compact, err := marshalParquetIngestRecord(ctx, record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compactRecord, err := decodeParquetIngestRecord(ctx, compact)
+	if err != nil || compactRecord.ReplicatedReceipt == nil || *compactRecord.ReplicatedReceipt != *record.ReplicatedReceipt {
+		t.Fatalf("sparse receipt binding = %+v, error = %v", compactRecord.ReplicatedReceipt, err)
+	}
+	fullRecord.ReplicatedReceipt.Epoch = 0
+	fullHash, err := ingestRecordContentHash(fullRecord)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compactHash, err := ingestRecordContentHash(compactRecord)
+	if err != nil || compactHash != fullHash {
+		t.Fatalf("sparse record changed the logical hash: %s, want %s (%v)", compactHash, fullHash, err)
+	}
+	if len(compact)*2 >= len(full) {
+		t.Fatalf("sparse typed record is %d bytes, want less than half of %d", len(compact), len(full))
+	}
+	assertNoJSONPayloadColumns(t, ctx, "sparse ingest record", compact)
+	var missingSource bytes.Buffer
+	func() {
+		table, release, err := parquetio.ReadTable(ctx, compact)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		defer table.Release()
+		var fields []arrow.Field
+		var columns []arrow.Column
+		for index, field := range table.Schema().Fields() {
+			if field.Name != "source" {
+				fields = append(fields, field)
+				columns = append(columns, *table.Column(index))
+			}
+		}
+		damaged := array.NewTable(arrow.NewSchema(fields, nil), columns, table.NumRows())
+		defer damaged.Release()
+		if err := pqarrow.WriteTable(damaged, &missingSource, damaged.NumRows(), nil, pqarrow.DefaultWriterProps()); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	if _, err := decodeParquetIngestRecord(ctx, missingSource.Bytes()); err == nil || !strings.Contains(err.Error(), "content hash mismatch") {
+		t.Fatalf("missing non-default column: got %v, want a content hash mismatch", err)
 	}
 }
 
@@ -1040,7 +1101,7 @@ func TestManifestRejectsPreV2DigestColumn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	table, release, err := readParquetTable(ctx, data)
+	table, release, err := parquetio.ReadTable(ctx, data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1070,19 +1131,19 @@ func TestManifestRejectsPreV2DigestColumn(t *testing.T) {
 func TestCorruptCommitOrdinalIsRejectedBeforeMutationAllocation(t *testing.T) {
 	for _, ordinal := range []int{-1, 1000000} {
 		t.Run(fmt.Sprint(ordinal), func(t *testing.T) {
-			schema := parquetCommitArrowSchema()
+			schema := codec.ParquetCommitArrowSchema()
 			builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
 			defer builder.Release()
-			appendParquetCommitRow(builder, "tenant-a", "key", graph.Commit{ID: "bad", TenantID: "tenant-a", Version: 1}, "hash", parquetCommitRow{Kind: commitRowDeleteEntity, ParentOrdinal: ordinal, ID: "host:a"})
+			codec.AppendParquetCommitRow(builder, "tenant-a", "key", graph.Commit{ID: "bad", TenantID: "tenant-a", Version: 1}, "hash", parquetCommitRow{Kind: commitRowDeleteEntity, ParentOrdinal: ordinal, ID: "host:a"})
 			batch := builder.NewRecordBatch()
 			defer batch.Release()
 			table := array.NewTableFromRecords(schema, []arrow.RecordBatch{batch})
 			defer table.Release()
 			var data bytes.Buffer
-			if err := pqarrow.WriteTable(table, &data, 1, parquetDataWriterProperties(schema), pqarrow.DefaultWriterProps()); err != nil {
+			if err := pqarrow.WriteTable(table, &data, 1, parquetio.DataWriterProperties(schema), pqarrow.DefaultWriterProps()); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := decodeParquetCommitItems(context.Background(), data.Bytes()); err == nil || !strings.Contains(err.Error(), "ordinal") {
+			if _, err := codec.DecodeCommitItems(context.Background(), data.Bytes()); err == nil || !strings.Contains(err.Error(), "ordinal") {
 				t.Fatalf("invalid ordinal did not fail at decode boundary: %v", err)
 			}
 		})

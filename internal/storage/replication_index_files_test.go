@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -98,17 +99,34 @@ func TestPreparedIndexRebuildRepairsVerifiedHistoricalLayout(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer archive.Close()
+	for _, replica := range []*TenantStore{leader, follower} {
+		if err := apply(replica, 5, func(context.Context) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
 	publish := func(s *TenantStore) error {
 		if _, err := archive.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
-		return apply(s, 5, func(ac context.Context) error {
+		return apply(s, 6, func(ac context.Context) error {
 			result, err := s.PublishReplicatedMaintenance(ac, tenant, task.ID, archive, budget)
 			if err == nil && result.Status != TaskStatusSucceeded {
 				return fmt.Errorf("task status %q", result.Status)
 			}
 			return err
 		})
+	}
+	// A same-version rebuild after capture changes the catalog generation.
+	// Its physical layout may also differ, but that cannot waive the fence.
+	rebuilt, _ := replica(false)
+	if err := apply(rebuilt, 5, func(ac context.Context) error {
+		_, err := rebuilt.RebuildIndexes(ac, tenant)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := publish(rebuilt); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale same-version catalog accepted: %v", err)
 	}
 	if err := publish(leader); err != nil {
 		t.Fatalf("publish on origin: %v", err)
@@ -145,7 +163,7 @@ func TestPreparedIndexRebuildRepairsVerifiedHistoricalLayout(t *testing.T) {
 			t.Fatalf("publication accepted %s dependency", failure.name)
 		}
 		checkpoint, err := follower.localFileStore().ReplicationCheckpoint()
-		if err != nil || checkpoint.Index != 4 {
+		if err != nil || checkpoint.Index != 5 {
 			t.Fatalf("checkpoint %d err=%v", checkpoint.Index, err)
 		}
 		pending, err := follower.GetTask(ctx, tenant, task.ID)

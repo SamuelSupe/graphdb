@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -143,8 +145,17 @@ func TestLocalGCRetirementSurvivesReadersAndSameVersionCatalogChanges(t *testing
 	}
 	defer reintroduced()
 	old()
+	view := store.gcView("tenant-a")
 	if _, err := store.putIndexCatalogWithMeta(ctx, "tenant-a", original, meta); err != nil {
 		t.Fatal(err)
+	}
+	// Resume immediately before the orphan, with the catalog republished
+	// after the batch acquired its view.
+	cursor := key[:len(key)-1]
+	checkpoint := newGCCheckpointRunner(GCOptions{CheckpointCursor: cursor, view: view})
+	err = store.cleanupIndexOrphansLocked(ctx, "tenant-a", checkpoint, &GCReport{})
+	if !gcPaused(err) || checkpoint.result().NextCursor <= cursor || checkpoint.result().DeferredFiles != 1 {
+		t.Fatalf("GC failed to advance past a deferred orphan: %+v, %v", checkpoint.result(), err)
 	}
 	gc()
 	if _, err := files.Get(ctx, key); err != nil {
@@ -753,6 +764,28 @@ func TestIndexGCCheckpointRechecksReferencesAndProtectsReadViews(t *testing.T) {
 	}
 }
 
+// Seed the on-disk orphan fixture before starting any readers or collectors.
+// These tests exercise GC on existing files; no writer durability barrier is
+// needed for each fixture file. Real writes during collection use FileStore.
+func seedObsoleteGCRecords(t *testing.T, files *FileStore, store *TenantStore, count int) {
+	t.Helper()
+	for i := 0; i < count; i++ {
+		key := store.entityRecordKey("tenant-a", fmt.Sprintf("host:%04d", i))
+		filename, err := files.path(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			if err := os.MkdirAll(filepath.Dir(filename), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filename, []byte("obsolete"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestLocalGCAllowsReadViewsBetweenBatches(t *testing.T) {
 	for _, maxDeletes := range []int{0, gcBatchDeletes + 17} {
 		t.Run(fmt.Sprintf("max_deletes_%d", maxDeletes), func(t *testing.T) {
@@ -768,14 +801,10 @@ func TestLocalGCAllowsReadViewsBetweenBatches(t *testing.T) {
 				t.Fatal(err)
 			}
 			const count = gcBatchDeletes * 3
-			for i := 0; i < count; i++ {
-				if err := files.Put(ctx, store.entityRecordKey("tenant-a", fmt.Sprintf("host:%04d", i)), []byte("obsolete")); err != nil {
-					t.Fatal(err)
-				}
-			}
+			seedObsoleteGCRecords(t, files, store, count)
 			// Bulk deletion includes thousands of durable directory barriers. Its
 			// completion deadline is separate from the foreground admission bound.
-			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 			defer cancel()
 			entered, resume := objects.blockNextDelete()
 			done := make(chan error, 1)
@@ -866,11 +895,7 @@ func TestLocalGCYieldsTaskExecutionBetweenBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	const count = gcBatchDeletes * 3
-	for i := 0; i < count; i++ {
-		if err := files.Put(ctx, store.entityRecordKey("tenant-a", fmt.Sprintf("host:%04d", i)), []byte("obsolete")); err != nil {
-			t.Fatal(err)
-		}
-	}
+	seedObsoleteGCRecords(t, files, store, count)
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	handoffCtx, handoffCancel := context.WithTimeout(ctx, 10*time.Second)

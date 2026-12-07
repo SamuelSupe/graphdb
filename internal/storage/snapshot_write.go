@@ -9,6 +9,7 @@ import (
 	"reflect"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
 )
 
 func (s *TenantStore) putSnapshotRecordIfAbsentOrEquivalent(ctx context.Context, key string, record snapshotRecord) error {
@@ -92,9 +93,16 @@ func snapshotRecordPayloadJSON(record snapshotRecord) ([]byte, error) {
 }
 
 func snapshotRecordContentHash(record snapshotRecord) (string, error) {
-	data, err := snapshotRecordPayloadJSON(record)
-	if err != nil {
-		return "", err
+	record.LayoutVersion = CurrentObjectLayoutVersion
+	record.Snapshot.Index = nil
+	if record.Snapshot.Entities == nil {
+		record.Snapshot.Entities = []graph.Entity{}
 	}
-	return objectContentHash(data), nil
+	if record.Snapshot.RelationTypes == nil {
+		record.Snapshot.RelationTypes = []graph.RelationType{}
+	}
+	if record.Snapshot.Edges == nil {
+		record.Snapshot.Edges = []graph.Edge{}
+	}
+	return codec.HashJSON(legacySnapshotRecordWire(record))
 }

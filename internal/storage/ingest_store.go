@@ -3,12 +3,14 @@ package storage
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"sync"
-	"time"
+
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
 )
 
 const ingestRecordProbeConcurrency = 4
@@ -61,159 +63,136 @@ func (s *TenantStore) GetIngestBatch(ctx context.Context, tenantID string, sourc
 	return IngestBatchRecord{}, ErrNotFound
 }
 
-func (s *TenantStore) GetIngestAttemptFailure(
-	ctx context.Context,
-	ownerID string,
-	tenantID string,
-	source string,
-	collectorID string,
-	batchID string,
-) (IngestBatchRecord, error) {
-	if err := ValidateTenantID(tenantID); err != nil {
-		return IngestBatchRecord{}, err
+func (s *TenantStore) GetReplicatedIngestReceipt(ctx context.Context, tenant string, generation int64, source, collector, batch string) (IngestBatchRecord, error) {
+	request := IngestRequest{Source: source, CollectorID: collector, BatchID: batch}
+	if ValidateTenantID(tenant) != nil || ValidateIngestStorageIdentifiers(request) != nil {
+		return IngestBatchRecord{}, ErrNotFound
 	}
-	source = strings.TrimSpace(source)
-	collectorID = strings.TrimSpace(collectorID)
-	batchID = strings.TrimSpace(batchID)
-	if source == "" || collectorID == "" || batchID == "" {
-		return IngestBatchRecord{}, fmt.Errorf("source, collector_id, and batch_id are required")
-	}
-	record, _, err := s.loadIngestRecordWithMeta(
-		ctx,
-		s.ingestAttemptFailureKey(tenantID, ownerID, source, collectorID, batchID),
-	)
+	record, _, err := s.loadIngestRecordWithMeta(ctx, s.ingestBatchKey(tenant, source, collector, batch))
 	if err != nil {
 		return IngestBatchRecord{}, err
 	}
-	if record.TenantID != tenantID ||
-		record.Request.Source != source ||
-		record.Request.CollectorID != collectorID ||
-		record.Result.BatchID != batchID ||
-		record.Result.Failed == 0 ||
-		record.Result.Applied != 0 {
-		return IngestBatchRecord{}, fmt.Errorf(
-			"ingest attempt failure identity mismatch for tenant %q source %q collector %q batch %q",
-			tenantID, source, collectorID, batchID,
-		)
+	if record.ReplicatedReceipt == nil || record.ReplicatedReceipt.Generation != generation ||
+		!ingestRecordMatchesBatchIdentity(record, tenant, request) {
+		return IngestBatchRecord{}, ErrNotFound
 	}
 	return record, nil
 }
 
-func (s *TenantStore) PersistIngestAttemptFailure(
-	ctx context.Context,
-	ownerID string,
-	tenantID string,
-	request IngestRequest,
-	result IngestResult,
-	started time.Time,
-	finished time.Time,
-) error {
-	if result.Failed == 0 || result.Applied != 0 {
-		return fmt.Errorf("ingest attempt failure must be terminally failed")
+// ReclaimReplicatedIngestReceipts removes only tenant copies bound to the
+// supplied HA acceptances, as part of the caller's Raft apply.
+func (s *TenantStore) ReclaimReplicatedIngestReceipts(ctx context.Context, receipts []IngestBatchRecord) error {
+	if len(receipts) == 0 {
+		return nil
 	}
-	record := IngestBatchRecord{
-		TenantID: tenantID,
-		Request: IngestRequest{
-			Source:         request.Source,
-			CollectorID:    request.CollectorID,
-			BatchID:        request.BatchID,
-			IdempotencyKey: request.IdempotencyKey,
-		},
-		Result:     compactIngestAttemptFailure(result),
-		StartedAt:  started,
-		FinishedAt: finished,
+	if !IsReplicatedContext(ctx) {
+		return ErrInvalidArgument
 	}
-	data, err := marshalParquetIngestRecord(ctx, record)
-	if err != nil {
-		return fmt.Errorf("encode ingest attempt failure: %w", err)
-	}
-	key := s.ingestAttemptFailureKey(
-		tenantID, ownerID, request.Source, request.CollectorID, request.BatchID,
-	)
-	for attempt := 0; attempt < s.retryCount(); attempt++ {
-		existing, meta, loadErr := s.loadIngestRecordWithMeta(withExpectedObjectNotFound(ctx), key)
-		if errors.Is(loadErr, ErrNotFound) {
-			meta = ObjectMeta{Key: key}
-		} else if loadErr != nil {
-			return loadErr
-		} else if !existing.FinishedAt.Before(finished) {
-			return nil
+	var keys []string
+	collectors := make(map[string]struct{})
+	for _, record := range receipts {
+		tenant, request, receipt := record.TenantID, record.Request, record.ReplicatedReceipt
+		if receipt == nil || ValidateTenantID(tenant) != nil || ValidateIngestStorageIdentifiers(request) != nil {
+			return ErrInvalidArgument
 		}
-		if _, err := s.putBytesWithMetaResult(ctx, key, data, meta); err == nil {
-			s.markObjectKeyCached(key)
-			return nil
-		} else if !errors.Is(err, ErrConflict) {
+		candidates := []string{s.ingestBatchKey(tenant, request.Source, request.CollectorID, request.BatchID)}
+		if request.IdempotencyKey != "" && request.IdempotencyKey != request.BatchID {
+			candidates = append(candidates, s.ingestIdempotencyKey(tenant, request.Source, request.CollectorID, request.IdempotencyKey))
+		}
+		for _, key := range candidates {
+			stored, _, err := s.loadIngestRecordWithMeta(ctx, key)
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			binding := stored.ReplicatedReceipt
+			if binding != nil && binding.Generation == receipt.Generation && binding.Index == receipt.Index && binding.Epoch == receipt.Epoch && binding.Digest == receipt.Digest &&
+				ingestRecordMatchesBatchIdentity(stored, tenant, request) && stored.Request.IdempotencyKey == request.IdempotencyKey {
+				keys = append(keys, key)
+				if !s.MaterializeCollectorStatus {
+					collectors[s.collectorStatusKey(tenant, request.Source, request.CollectorID)] = struct{}{}
+				}
+			}
+		}
+	}
+	if files := s.localFileStore(); files != nil {
+		if err := files.JournalReplicatedObjects(ctx, keys); err != nil {
 			return err
 		}
 	}
-	return fmt.Errorf("%w: ingest attempt failure changed while publishing", ErrConflict)
+	for _, key := range keys {
+		if err := s.Objects.Delete(ctx, key); err != nil {
+			return err
+		}
+	}
+	for key := range collectors {
+		s.deleteCachedCollectorStatus(key)
+	}
+	return nil
 }
 
-func (s *TenantStore) ResolveIngestAttemptFailure(
-	ctx context.Context,
-	ownerID string,
-	tenantID string,
-	request IngestRequest,
-	result IngestResult,
-	started time.Time,
-	finished time.Time,
-) error {
-	if result.Failed > 0 && result.Applied == 0 {
-		return fmt.Errorf("resolved ingest attempt must not be terminally failed")
+// BindReplicatedIngestReceipt checks that a legacy Parquet record can replace
+// the original terminal control record without changing the receipt.
+func (s *TenantStore) BindReplicatedIngestReceipt(ctx context.Context, desired IngestBatchRecord, reclaimedBytes int64, publish bool) (bool, error) {
+	if desired.ReplicatedReceipt == nil || desired.Result.SkipReason == IngestSkipReasonIdempotentReplay {
+		return false, nil
 	}
-	key := s.ingestAttemptFailureKey(
-		tenantID, ownerID, request.Source, request.CollectorID, request.BatchID,
-	)
-	for attempt := 0; attempt < s.retryCount(); attempt++ {
-		existing, meta, loadErr := s.loadIngestRecordWithMeta(withExpectedObjectNotFound(ctx), key)
-		if errors.Is(loadErr, ErrNotFound) {
-			return nil
-		}
-		if loadErr != nil {
-			return loadErr
-		}
-		if existing.TenantID != tenantID ||
-			existing.Request.Source != request.Source ||
-			existing.Request.CollectorID != request.CollectorID ||
-			existing.Result.BatchID != request.BatchID {
-			return fmt.Errorf(
-				"ingest attempt failure identity mismatch for tenant %q source %q collector %q batch %q",
-				tenantID, request.Source, request.CollectorID, request.BatchID,
-			)
-		}
-		if existing.FinishedAt.After(finished) {
-			return nil
-		}
-		deleteErr := s.Objects.DeleteConditional(withExpectedObjectNotFound(ctx), key, PutCondition{IfMatch: meta.ETag})
-		if errors.Is(deleteErr, ErrConditionalDeleteUnsupported) {
-			// A stable owner ID has one WAL writer and serializes attempts for an
-			// identity, so stores without conditional DELETE can safely fall back.
-			deleteErr = s.Objects.Delete(withExpectedObjectNotFound(ctx), key)
-		}
-		if deleteErr == nil || errors.Is(deleteErr, ErrNotFound) {
-			return nil
-		}
-		if !errors.Is(deleteErr, ErrConflict) {
-			return deleteErr
-		}
+	key := s.ingestBatchKey(desired.TenantID, desired.Request.Source, desired.Request.CollectorID, desired.Request.BatchID)
+	raw, meta, err := s.Objects.GetWithMeta(ctx, key)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
 	}
-	return fmt.Errorf("%w: ingest attempt failure changed while resolving", ErrConflict)
+	if err != nil {
+		return false, err
+	}
+	stored, err := decodeParquetIngestRecord(ctx, raw)
+	if err != nil {
+		return false, err
+	}
+	if !ingestRecordMatchesBatchIdentity(stored, desired.TenantID, desired.Request) ||
+		!stored.StartedAt.Equal(desired.StartedAt) || !stored.FinishedAt.Equal(desired.FinishedAt) {
+		return false, nil
+	}
+	request, err := json.Marshal(stored.Request)
+	if err != nil {
+		return false, err
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(request)) != desired.ReplicatedReceipt.Digest {
+		return false, nil
+	}
+	desired.Request = stored.Request
+	if !ingestRecordSameResult(stored, desired) {
+		return false, nil
+	}
+	if stored.ReplicatedReceipt != nil {
+		return *stored.ReplicatedReceipt == *desired.ReplicatedReceipt, nil
+	}
+	stored.ReplicatedReceipt = desired.ReplicatedReceipt
+	data, err := marshalParquetIngestRecord(ctx, stored)
+	if err != nil {
+		return false, err
+	}
+	if int64(len(data)-len(raw)) > reclaimedBytes {
+		return false, nil
+	}
+	if publish {
+		if _, err := s.Objects.PutConditional(ctx, key, data, PutCondition{IfMatch: meta.ETag}); err != nil {
+			return false, err
+		}
+		s.markObjectKeyCached(key)
+	}
+	return true, nil
 }
 
-func compactIngestAttemptFailure(result IngestResult) IngestResult {
-	compact := result
-	compact.Failures = nil
-	if len(result.Failures) > 0 {
-		compact.Failures = []IngestFailure{{
-			Index: result.Failures[0].Index,
-			Error: result.Failures[0].Error,
-		}}
+// LookupIngestReplay finds a terminal receipt for a prepared request and checks
+// that any matching batch or idempotency identity still refers to its content.
+func (s *TenantStore) LookupIngestReplay(ctx context.Context, tenantID string, request IngestRequest) (IngestBatchRecord, bool, error) {
+	if err := ValidateTenantID(tenantID); err != nil {
+		return IngestBatchRecord{}, false, err
 	}
-	compact.Conflicts = nil
-	if len(result.Conflicts) > 0 {
-		compact.Conflicts = []IngestConflict{{Message: result.Conflicts[0].Message}}
-	}
-	return compact
+	return s.loadIngestRecord(ctx, tenantID, request)
 }
 
 func (s *TenantStore) loadIngestRecord(ctx context.Context, tenantID string, request IngestRequest) (IngestBatchRecord, bool, error) {
@@ -407,39 +386,76 @@ func (s *TenantStore) repairIngestMetadataAfterSkip(ctx context.Context, tenantI
 }
 
 func (s *TenantStore) saveIngestBatch(ctx context.Context, tenantID string, record IngestBatchRecord) error {
+	_, err := s.saveIngestBatchRecord(ctx, tenantID, record)
+	return err
+}
+
+func (s *TenantStore) saveIngestBatchRecord(ctx context.Context, tenantID string, record IngestBatchRecord) (bool, error) {
 	record.TenantID = tenantID
 	record.Result = canonicalStoredIngestResult(record.Result)
 	data, err := marshalParquetIngestRecord(ctx, record)
 	if err != nil {
 		if record.Request.IdempotencyKey != "" &&
 			record.Request.IdempotencyKey != record.Result.BatchID {
-			return fmt.Errorf("save idempotency record: %w", err)
+			return false, fmt.Errorf("save idempotency record: %w", err)
 		}
-		return fmt.Errorf("save batch record: %w", err)
+		return false, fmt.Errorf("save batch record: %w", err)
 	}
 
 	batchKey := s.ingestBatchKey(tenantID, record.Request.Source, record.Request.CollectorID, record.Result.BatchID)
 	if record.Request.IdempotencyKey == "" || record.Request.IdempotencyKey == record.Result.BatchID {
-		if err := s.saveEncodedIngestRecord(ctx, tenantID, batchKey, data, record); err != nil {
-			return fmt.Errorf("save batch record: %w", err)
+		stored, err := s.saveEncodedIngestRecord(ctx, tenantID, batchKey, data, record)
+		if err != nil {
+			return false, fmt.Errorf("save batch record: %w", err)
 		}
-		return nil
+		return stored, nil
 	}
 
 	idempotencyKey := s.ingestIdempotencyKey(tenantID, record.Request.Source, record.Request.CollectorID, record.Request.IdempotencyKey)
+	if s.LocalReceiptPackingEnabled() {
+		packCtx := ctx
+		done := func(error) {}
+		if metered := FindMeteredObjectStore(s.Objects); metered != nil {
+			packCtx, done = metered.start(ctx, "put_ingest_receipt_pair", batchKey, len(data)*2)
+		}
+		cache := FindWriterObjectCache(s.Objects)
+		keys := [...]string{batchKey, idempotencyKey}
+		var generations [len(keys)]uint64
+		if cache != nil {
+			for i, key := range keys {
+				generations[i] = cache.generation(key)
+			}
+		}
+		meta, stored, err := s.localFileStore().putNewIngestReceiptPair(packCtx, batchKey, idempotencyKey, data)
+		done(err)
+		if err != nil {
+			return false, fmt.Errorf("save packed ingest receipts: %w", err)
+		}
+		if stored {
+			for i, key := range keys {
+				s.markObjectKeyCached(key)
+				if cache != nil {
+					meta.Key = key
+					cache.finishMutation(key, generations[i], data, meta, true, false)
+				}
+			}
+			return true, nil
+		}
+	}
 	var (
 		idempotencyErr error
 		batchErr       error
+		batchStored    bool
 		wait           sync.WaitGroup
 	)
 	wait.Add(2)
 	go func() {
 		defer wait.Done()
-		idempotencyErr = s.saveEncodedIngestRecord(ctx, tenantID, idempotencyKey, data, record)
+		_, idempotencyErr = s.saveEncodedIngestRecord(ctx, tenantID, idempotencyKey, data, record)
 	}()
 	go func() {
 		defer wait.Done()
-		batchErr = s.saveEncodedIngestRecord(ctx, tenantID, batchKey, data, record)
+		batchStored, batchErr = s.saveEncodedIngestRecord(ctx, tenantID, batchKey, data, record)
 	}()
 	wait.Wait()
 
@@ -450,17 +466,19 @@ func (s *TenantStore) saveIngestBatch(ctx context.Context, tenantID string, reco
 	if batchErr != nil {
 		result = errors.Join(result, fmt.Errorf("save batch record: %w", batchErr))
 	}
-	return result
+	return batchStored, result
 }
 
-func (s *TenantStore) saveEncodedIngestRecord(ctx context.Context, tenantID string, key string, data []byte, record IngestBatchRecord) error {
+// The bool proves that this write, or an equivalent prior write, stores the
+// receipt of the same HA acceptance. A storage-only replay can still succeed.
+func (s *TenantStore) saveEncodedIngestRecord(ctx context.Context, tenantID string, key string, data []byte, record IngestBatchRecord) (bool, error) {
 	_, err := s.Objects.PutConditional(ctx, key, data, PutCondition{IfNoneMatch: true})
 	if err == nil {
 		s.markObjectKeyCached(key)
-		return nil
+		return true, nil
 	}
 	if !errors.Is(err, ErrConflict) {
-		return err
+		return false, err
 	}
 	existing, meta, err := s.loadIngestRecordWithMeta(ctx, key)
 	if errors.Is(err, ErrNotFound) {
@@ -468,18 +486,21 @@ func (s *TenantStore) saveEncodedIngestRecord(ctx context.Context, tenantID stri
 		if retryErr == nil {
 			s.markObjectKeyCached(key)
 		}
-		return retryErr
+		return retryErr == nil, retryErr
 	}
 	if err != nil {
-		return fmt.Errorf("%w: existing ingest record is unreadable; repair blocked", err)
+		return false, fmt.Errorf("%w: existing ingest record is unreadable; repair blocked", err)
 	}
 	if ingestRecordSameResult(existing, record) {
-		return nil
+		exact := record.ReplicatedReceipt != nil && existing.ReplicatedReceipt != nil &&
+			*existing.ReplicatedReceipt == *record.ReplicatedReceipt &&
+			existing.StartedAt.Equal(record.StartedAt) && existing.FinishedAt.Equal(record.FinishedAt)
+		return exact, nil
 	}
 
 	if ingestRecordMatchesBatchIdentity(existing, tenantID, record.Request) {
 		if !ingestRecordRequestEqual(existing.Request, record.Request) {
-			return fmt.Errorf(
+			return false, fmt.Errorf(
 				"%w: ingest record for source %q collector %q batch %q changed payload",
 				ErrIngestIdentityConflict,
 				record.Request.Source,
@@ -487,11 +508,11 @@ func (s *TenantStore) saveEncodedIngestRecord(ctx context.Context, tenantID stri
 				record.Request.BatchID,
 			)
 		}
-		return fmt.Errorf("%w: ingest record for source %q collector %q batch %q idempotency %q changed while publishing", ErrConflict, record.Request.Source, record.Request.CollectorID, record.Request.BatchID, record.Request.IdempotencyKey)
+		return false, fmt.Errorf("%w: ingest record for source %q collector %q batch %q idempotency %q changed while publishing", ErrConflict, record.Request.Source, record.Request.CollectorID, record.Request.BatchID, record.Request.IdempotencyKey)
 	}
 	if ingestRecordMatchesIdempotencyIdentity(existing, tenantID, record.Request) {
 		if !ingestRecordRequestEqualIgnoringBatch(existing.Request, record.Request) {
-			return fmt.Errorf(
+			return false, fmt.Errorf(
 				"%w: ingest record for source %q collector %q idempotency %q changed payload",
 				ErrIngestIdentityConflict,
 				record.Request.Source,
@@ -499,16 +520,16 @@ func (s *TenantStore) saveEncodedIngestRecord(ctx context.Context, tenantID stri
 				record.Request.IdempotencyKey,
 			)
 		}
-		return fmt.Errorf("%w: ingest record for source %q collector %q batch %q idempotency %q changed while publishing", ErrConflict, record.Request.Source, record.Request.CollectorID, record.Request.BatchID, record.Request.IdempotencyKey)
+		return false, fmt.Errorf("%w: ingest record for source %q collector %q batch %q idempotency %q changed while publishing", ErrConflict, record.Request.Source, record.Request.CollectorID, record.Request.BatchID, record.Request.IdempotencyKey)
 	}
 	_, err = s.Objects.PutConditional(ctx, key, data, PutCondition{IfMatch: meta.ETag})
 	if err == nil {
 		s.markObjectKeyCached(key)
 	}
 	if errors.Is(err, ErrConflict) {
-		return fmt.Errorf("%w: ingest record changed while repairing mismatched metadata", ErrConflict)
+		return false, fmt.Errorf("%w: ingest record changed while repairing mismatched metadata", ErrConflict)
 	}
-	return err
+	return err == nil, err
 }
 
 func (s *TenantStore) loadIngestRecordWithMeta(ctx context.Context, key string) (IngestBatchRecord, ObjectMeta, error) {
@@ -529,22 +550,6 @@ func (s *TenantStore) loadIngestRecordWithMeta(ctx context.Context, key string) 
 func ingestRecordSameResult(stored IngestBatchRecord, incoming IngestBatchRecord) bool {
 	return ingestRecordRequestEqual(stored.Request, incoming.Request) &&
 		storedIngestResultsEqual(stored.Result, incoming.Result)
-}
-
-func storedIngestResultsEqual(stored, incoming IngestResult) bool {
-	stored = canonicalStoredIngestResult(stored)
-	incoming = canonicalStoredIngestResult(incoming)
-	stored.SkipReason = ""
-	incoming.SkipReason = ""
-	storedResult, err := json.Marshal(stored)
-	if err != nil {
-		return false
-	}
-	incomingResult, err := json.Marshal(incoming)
-	if err != nil {
-		return false
-	}
-	return bytes.Equal(storedResult, incomingResult)
 }
 
 func canonicalStoredIngestResult(result IngestResult) IngestResult {
@@ -590,11 +595,11 @@ func ingestRecordRequestEqual(stored IngestRequest, incoming IngestRequest) bool
 	}
 	// Parquet stores typed entity and edge timestamps in UTC. Compare the
 	// same representation when replaying the original accepted request.
-	storedJSON, err := json.Marshal(ingestRequestTimesUTC(stored))
+	storedJSON, err := json.Marshal(codec.IngestRequestTimesUTC(stored))
 	if err != nil {
 		return false
 	}
-	incomingJSON, err := json.Marshal(ingestRequestTimesUTC(incoming))
+	incomingJSON, err := json.Marshal(codec.IngestRequestTimesUTC(incoming))
 	if err != nil {
 		return false
 	}
@@ -607,227 +612,18 @@ func ingestRecordRequestEqualIgnoringBatch(stored IngestRequest, incoming Ingest
 	return ingestRecordRequestEqual(stored, incoming)
 }
 
-func (s *TenantStore) saveCollectorStatus(ctx context.Context, tenantID string, request IngestRequest, result IngestResult, started time.Time, finished time.Time) error {
-	return s.saveCollectorStatusBatch(ctx, tenantID, []ingestCollectorStatusUpdate{{
-		request: request, result: result, started: started, finished: finished,
-	}})
-}
-
-type ingestCollectorStatusUpdate struct {
-	request  IngestRequest
-	result   IngestResult
-	started  time.Time
-	finished time.Time
-}
-
-func (s *TenantStore) saveCollectorStatusBatch(
-	ctx context.Context,
-	tenantID string,
-	updates []ingestCollectorStatusUpdate,
-) error {
-	if len(updates) == 0 {
-		return nil
-	}
-	first := updates[0]
-	for _, update := range updates[1:] {
-		if update.request.Source != first.request.Source || update.request.CollectorID != first.request.CollectorID {
-			return fmt.Errorf("collector status batch contains multiple collectors")
-		}
-	}
-	unlock, err := s.lockCollectorStatus(ctx, tenantID, first.request.Source, first.request.CollectorID)
+func storedIngestResultsEqual(stored, incoming IngestResult) bool {
+	stored = canonicalStoredIngestResult(stored)
+	incoming = canonicalStoredIngestResult(incoming)
+	stored.SkipReason = ""
+	incoming.SkipReason = ""
+	storedResult, err := json.Marshal(stored)
 	if err != nil {
-		return err
-	}
-	defer unlock()
-	checkpointed, err := s.usesCollectorCheckpoint(ctx, tenantID, first.request.Source, first.request.CollectorID)
-	if err != nil {
-		return err
-	}
-	if !checkpointed {
-		return s.cacheCollectorStatusFromBatches(ctx, tenantID, updates)
-	}
-	key := s.collectorStatusKey(tenantID, first.request.Source, first.request.CollectorID)
-	for attempt := 0; attempt < s.retryCount(); attempt++ {
-		status, meta, ok := s.getCachedCollectorStatus(key)
-		migrated := false
-		if !ok {
-			var err error
-			status, meta, migrated, err = s.ensureMaterializedCollectorStatus(ctx, tenantID, first.request.Source, first.request.CollectorID)
-			if err != nil {
-				return err
-			}
-		}
-		if migrated {
-			return nil
-		}
-		changed := false
-		for _, update := range updates {
-			if collectorStatusCoversResult(status, update.result) {
-				continue
-			}
-			applyCollectorStatusResult(&status, tenantID, update.request, update.result, update.started, update.finished)
-			changed = true
-		}
-		if !changed {
-			return nil
-		}
-		if nextMeta, err := s.putCollectorStatusWithMeta(ctx, key, status, meta); err == nil {
-			s.setCachedCollectorStatus(key, status, nextMeta)
-			return nil
-		} else if !errors.Is(err, ErrConflict) {
-			return err
-		}
-		s.deleteCachedCollectorStatus(key)
-		if attempt+1 >= s.retryCount() {
-			break
-		}
-		if err := retryDelay(ctx, attempt); err != nil {
-			return err
-		}
-	}
-	return fmt.Errorf(
-		"%w: collector status for source %q collector %q changed while publishing batch",
-		ErrConflict, first.request.Source, first.request.CollectorID,
-	)
-}
-
-func (s *TenantStore) repairCollectorStatusAfterSkip(ctx context.Context, tenantID string, record IngestBatchRecord) error {
-	unlock, err := s.lockCollectorStatus(ctx, tenantID, record.Request.Source, record.Request.CollectorID)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	checkpointed, err := s.usesCollectorCheckpoint(ctx, tenantID, record.Request.Source, record.Request.CollectorID)
-	if err != nil {
-		return err
-	}
-	if !checkpointed {
-		return s.repairCachedCollectorStatusFromBatches(ctx, tenantID, record)
-	}
-	request := record.Request
-	result := record.Result
-	key := s.collectorStatusKey(tenantID, request.Source, request.CollectorID)
-	for attempt := 0; attempt < s.retryCount(); attempt++ {
-		status, meta, migrated, err := s.ensureMaterializedCollectorStatus(ctx, tenantID, request.Source, request.CollectorID)
-		if err != nil {
-			return err
-		}
-		if migrated || collectorStatusCoversResult(status, result) || !collectorStatusCanRepairSkippedResult(status, meta, result) {
-			return nil
-		}
-		applyCollectorStatusResult(&status, tenantID, request, result, record.StartedAt, record.FinishedAt)
-		if nextMeta, err := s.putCollectorStatusWithMeta(ctx, key, status, meta); err == nil {
-			s.setCachedCollectorStatus(key, status, nextMeta)
-			return nil
-		} else if !errors.Is(err, ErrConflict) {
-			return err
-		}
-		if attempt+1 >= s.retryCount() {
-			break
-		}
-		if err := retryDelay(ctx, attempt); err != nil {
-			return err
-		}
-	}
-	return fmt.Errorf("%w: collector status for source %q collector %q changed while repairing skipped ingest", ErrConflict, request.Source, request.CollectorID)
-}
-
-func collectorStatusCoversResult(status CollectorStatus, result IngestResult) bool {
-	return status.LastBatchID == result.BatchID && status.LastVersion == result.Version
-}
-
-func collectorStatusCanRepairSkippedResult(status CollectorStatus, meta ObjectMeta, result IngestResult) bool {
-	if !meta.Exists {
-		return true
-	}
-	if result.Version <= 0 {
 		return false
 	}
-	return status.LastVersion < result.Version
-}
-
-func (s *TenantStore) GetCollectorStatus(ctx context.Context, tenantID string, source string, collectorID string) (CollectorStatus, error) {
-	if err := ValidateTenantID(tenantID); err != nil {
-		return CollectorStatus{}, err
-	}
-	source = strings.TrimSpace(source)
-	collectorID = strings.TrimSpace(collectorID)
-	if source == "" || collectorID == "" {
-		return CollectorStatus{}, fmt.Errorf("source and collector_id are required")
-	}
-
-	key := s.collectorStatusKey(tenantID, source, collectorID)
-	if status, _, ok := s.getCachedCollectorStatus(key); ok {
-		return status, nil
-	}
-	checkpointed, err := s.usesCollectorCheckpoint(ctx, tenantID, source, collectorID)
+	incomingResult, err := json.Marshal(incoming)
 	if err != nil {
-		return CollectorStatus{}, err
+		return false
 	}
-	if !checkpointed {
-		status, err := s.deriveCollectorStatusFromBatches(ctx, tenantID, source, collectorID)
-		if err == nil {
-			s.setCachedCollectorStatus(key, status, ObjectMeta{Key: key})
-		}
-		return status, err
-	}
-	status, _, _, err := s.ensureMaterializedCollectorStatus(ctx, tenantID, source, collectorID)
-	return status, err
-}
-
-func (s *TenantStore) loadCollectorStatusWithMeta(ctx context.Context, tenantID string, source string, collectorID string) (CollectorStatus, ObjectMeta, error) {
-	key := s.collectorStatusKey(tenantID, source, collectorID)
-	data, meta, err := s.Objects.GetWithMeta(ctx, key)
-	if errors.Is(err, ErrNotFound) {
-		return CollectorStatus{TenantID: tenantID, Source: source, CollectorID: collectorID}, ObjectMeta{Key: key}, nil
-	}
-	if err != nil {
-		return CollectorStatus{}, ObjectMeta{}, err
-	}
-	if !isParquetBytes(data) {
-		return CollectorStatus{}, ObjectMeta{}, fmt.Errorf("unsupported collector status %q: only parquet collector status records are readable", key)
-	}
-	status, err := decodeParquetCollectorStatus(ctx, data)
-	if err != nil {
-		return CollectorStatus{}, ObjectMeta{}, err
-	}
-	if status.TenantID != tenantID || status.Source != source || status.CollectorID != collectorID {
-		return CollectorStatus{}, ObjectMeta{}, fmt.Errorf("collector status identity mismatch for tenant %q source %q collector %q", tenantID, source, collectorID)
-	}
-	return status, meta, nil
-}
-
-func (s *TenantStore) putCollectorStatusWithMeta(ctx context.Context, key string, status CollectorStatus, meta ObjectMeta) (ObjectMeta, error) {
-	data, err := marshalParquetCollectorStatus(ctx, status)
-	if err != nil {
-		return ObjectMeta{}, err
-	}
-	return s.putBytesWithMetaResult(ctx, key, data, meta)
-}
-
-func applyCollectorStatusResult(status *CollectorStatus, tenantID string, request IngestRequest, result IngestResult, started time.Time, finished time.Time) {
-	status.TenantID = tenantID
-	status.Source = request.Source
-	status.CollectorID = request.CollectorID
-	status.LastBatchID = result.BatchID
-	status.LastCursor = request.Cursor
-	status.LastVersion = result.Version
-	status.LastStartedAt = started
-	status.LastFinishedAt = finished
-	status.AppliedTotal += result.Applied
-	status.FailedTotal += result.Failed
-	status.LastError = firstFailure(result)
-}
-
-func firstFailure(result IngestResult) string {
-	if result.Failed > 0 && len(result.Failures) > 0 {
-		return result.Failures[0].Error
-	}
-	return ""
-}
-
-func (s *TenantStore) lockCollectorStatus(ctx context.Context, tenantID, source, collectorID string) (func(), error) {
-	// Metadata finalization runs after the graph lock is released. Use the
-	// existing bounded lock queue with a namespace no valid tenant can occupy.
-	return s.lockTenantContext(ctx, "\x00collector:"+s.collectorStatusKey(tenantID, source, collectorID), true)
+	return bytes.Equal(storedResult, incomingResult)
 }

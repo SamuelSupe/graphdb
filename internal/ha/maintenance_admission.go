@@ -12,9 +12,9 @@ import (
 )
 
 type tenantAdmission struct {
-	active  int
-	paused  bool
-	changed chan struct{}
+	active     int
+	pauseCount int
+	changed    chan struct{}
 }
 
 func (c *Cluster) tenantAdmission(tenant string) *tenantAdmission {
@@ -30,13 +30,13 @@ func (c *Cluster) tenantAdmission(tenant string) *tenantAdmission {
 }
 
 func (c *Cluster) admitTenantMutation(cmd command) (func(), error) {
-	if cmd.Tenant == "" || (cmd.Kind != "http" && cmd.Kind != "accept" && cmd.Kind != "sharding") {
+	if cmd.Tenant == "" || (cmd.Kind != "http" && cmd.Kind != "accept" && cmd.Kind != "partition_accept" && cmd.Kind != "sharding") {
 		return func() {}, nil
 	}
 	c.admissionMu.Lock()
 	defer c.admissionMu.Unlock()
 	entry := c.tenantAdmission(cmd.Tenant)
-	if entry.paused {
+	if entry.pauseCount > 0 {
 		taskControl := false
 		if cmd.Kind == "http" && cmd.Method == http.MethodPost {
 			uri, err := url.ParseRequestURI(cmd.URI)
@@ -55,9 +55,10 @@ func (c *Cluster) admitTenantMutation(cmd command) (func(), error) {
 		c.admissionMu.Lock()
 		defer c.admissionMu.Unlock()
 		entry.active--
-		close(entry.changed)
-		entry.changed = make(chan struct{})
-		if entry.active == 0 && !entry.paused {
+		if entry.pauseCount > 0 {
+			close(entry.changed)
+			entry.changed = make(chan struct{})
+		} else if entry.active == 0 {
 			delete(c.admissions, cmd.Tenant)
 		}
 	}, nil
@@ -66,18 +67,19 @@ func (c *Cluster) admitTenantMutation(cmd command) (func(), error) {
 // Only the current leader admits mutations. A local pause need not enter the
 // log: late proposals or a leader change still invalidate the prepared token.
 // Draining accepted WAL prevents a pause from stranding acknowledged writes.
-// The maintenance worker serializes pauses with maintenanceMu.
 func (c *Cluster) pauseTenantWrites(ctx context.Context, tenant string) (func(), error) {
 	c.admissionMu.Lock()
 	entry := c.tenantAdmission(tenant)
-	entry.paused = true
+	entry.pauseCount++
 	c.admissionMu.Unlock()
 	c.metrics.Event("maintenance_write_pause")
 	resume := sync.OnceFunc(func() {
 		c.admissionMu.Lock()
 		defer c.admissionMu.Unlock()
-		entry.paused = false
-		if entry.active == 0 {
+		if entry.pauseCount > 0 {
+			entry.pauseCount--
+		}
+		if entry.active == 0 && entry.pauseCount == 0 {
 			delete(c.admissions, tenant)
 		}
 	})
@@ -100,14 +102,11 @@ func (c *Cluster) pauseTenantWrites(ctx context.Context, tenant string) (func(),
 			resume()
 			return nil, err
 		}
-		queue, err := c.App.pendingSnapshot(ctx)
+		waitCh := c.App.ingestWaitCh()
+		pending, err := c.App.hasOrdinaryPending(ctx, tenant)
 		if err != nil {
 			resume()
 			return nil, err
-		}
-		pending := false
-		for _, request := range queue {
-			pending = pending || request.tenant == tenant
 		}
 		if !pending {
 			return resume, nil
@@ -116,6 +115,24 @@ func (c *Cluster) pauseTenantWrites(ctx context.Context, tenant string) (func(),
 			resume()
 			return nil, err
 		}
+		stillPending, err := c.App.hasOrdinaryPending(ctx, tenant)
+		if err != nil {
+			resume()
+			return nil, err
+		}
+		if !stillPending {
+			return resume, nil
+		}
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-waitCh:
+			timer.Stop()
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			resume()
+			return nil, ctx.Err()
+		}
 	}
 }
 
@@ -123,7 +140,7 @@ func (c *Cluster) maintenanceWritesPaused() bool {
 	c.admissionMu.Lock()
 	defer c.admissionMu.Unlock()
 	for _, entry := range c.admissions {
-		if entry.paused {
+		if entry.pauseCount > 0 {
 			return true
 		}
 	}
@@ -151,7 +168,9 @@ func (c *Cluster) pauseMaintenance(ctx context.Context, task storage.Task) (cont
 					cancel()
 					return
 				}
+				c.App.mu.RLock()
 				current, err := c.App.Store.GetTask(operation, task.TenantID, task.ID)
+				c.App.mu.RUnlock()
 				if err == nil && current.Status == storage.TaskStatusCanceled {
 					cancel()
 					return
@@ -159,5 +178,5 @@ func (c *Cluster) pauseMaintenance(ctx context.Context, task storage.Task) (cont
 			}
 		}
 	}()
-	return operation, sync.OnceFunc(func() { cancel(); <-done; resume() }), nil
+	return operation, sync.OnceFunc(func() { cancel(); resume(); <-done }), nil
 }

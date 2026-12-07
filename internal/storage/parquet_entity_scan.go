@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/apache/arrow-go/v18/parquet"
+	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/parquet"
 	pqfile "github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 )
 
 var parquetEntityCandidateColumns = []int{
@@ -35,8 +37,8 @@ type parquetEntityCandidateState struct {
 	shard    string
 }
 
-func shouldScanParquetEntityCandidates(options EntityScanOptions, cursor scanCursor) bool {
-	return options.Kind != "" || options.Source != "" || cursor.After != ""
+func shouldScanParquetEntityCandidates(options EntityScanOptions) bool {
+	return options.Kind != "" || options.Source != ""
 }
 
 func scanParquetEntityPageCandidates(ctx context.Context, data []byte, shard string, options EntityScanOptions, cursor scanCursor) (parquetEntityCandidateScan, error) {
@@ -59,6 +61,9 @@ func scanParquetEntityObjectCandidatesReader(ctx context.Context, source parquet
 		return out, err
 	}
 	defer reader.Close()
+	if reader.MetaData().Schema.NumColumns() <= parquetEntityColumnEntitySourceSource {
+		return out, fmt.Errorf("parquet entity page has %d columns, want at least %d", reader.MetaData().Schema.NumColumns(), parquetEntityColumnEntitySourceSource+1)
+	}
 
 	rowGroups := parquetEntityCandidateRowGroups(reader, options)
 	out.RowGroupsRead = len(rowGroups)
@@ -70,7 +75,7 @@ func scanParquetEntityObjectCandidatesReader(ctx context.Context, source parquet
 	if err != nil {
 		return out, err
 	}
-	recordReader, release, err := readParquetRecordReader(ctx, fileReader, parquetEntityCandidateColumns, rowGroups)
+	recordReader, release, err := parquetio.ReadRecordReader(ctx, fileReader, parquetEntityCandidateColumns, rowGroups)
 	if err != nil {
 		return out, err
 	}
@@ -83,31 +88,31 @@ func scanParquetEntityObjectCandidatesReader(ctx context.Context, source parquet
 		if record.NumCols() < int64(len(parquetEntityCandidateColumns)) {
 			return out, fmt.Errorf("parquet entity candidate record has %d columns, want %d", record.NumCols(), len(parquetEntityCandidateColumns))
 		}
-		ids, err := parquetStringColumn(record, 0, "entity_id")
+		ids, err := parquetio.StringColumn(record, 0, "entity_id")
 		if err != nil {
 			return out, err
 		}
-		shards, err := parquetStringColumn(record, 1, "shard")
+		shards, err := parquetio.StringColumn(record, 1, "shard")
 		if err != nil {
 			return out, err
 		}
-		kinds, err := parquetStringColumn(record, 2, "kind")
+		kinds, err := parquetio.StringColumn(record, 2, "kind")
 		if err != nil {
 			return out, err
 		}
-		sources, err := parquetStringColumn(record, 3, "source")
+		sources, err := parquetio.StringColumn(record, 3, "source")
 		if err != nil {
 			return out, err
 		}
-		rowKinds, err := parquetStringColumn(record, 4, "row_kind")
+		rowKinds, err := parquetio.StringColumn(record, 4, "row_kind")
 		if err != nil {
 			return out, err
 		}
-		fieldSources, err := parquetStringColumn(record, 5, "field_source_source")
+		fieldSources, err := parquetio.StringColumn(record, 5, "field_source_source")
 		if err != nil {
 			return out, err
 		}
-		entitySources, err := parquetStringColumn(record, 6, "entity_source_source")
+		entitySources, err := parquetio.StringColumn(record, 6, "entity_source_source")
 		if err != nil {
 			return out, err
 		}
@@ -118,13 +123,14 @@ func scanParquetEntityObjectCandidatesReader(ctx context.Context, source parquet
 			}
 			state := states[id]
 			if state == nil {
+				id = strings.Clone(id)
 				state = &parquetEntityCandidateState{}
 				states[id] = state
 			}
 			if !state.baseSet {
 				state.baseSet = true
 				state.baseOK = options.Kind == "" || kinds.Value(row) == options.Kind
-				state.shard = shards.Value(row)
+				state.shard = strings.Clone(shards.Value(row))
 			}
 			if options.Source == "" {
 				state.sourceOK = true

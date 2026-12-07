@@ -92,85 +92,8 @@ func (s *Runner) scheduleGC(ctx context.Context, tenant string, now time.Time, c
 	if !started {
 		// Keep the explicit one-shot Run API synchronous. The background loop
 		// uses bounded GC workers, independent of slow usage scans/compaction.
-		s.maybeRunGC(ctx, tenant, now, config, report, tenantReport)
+		s.maybeRunGC(ctx, tenant, now, config, s.inodePressure(ctx), report, tenantReport)
 	}
-}
-
-func (s *Runner) maybeRunGC(ctx context.Context, tenantID string, now time.Time, config storage.TenantMaintenanceConfig, report *MaintenanceReport, tenantReport *TenantMaintenanceReport) {
-	config = s.effectiveGCConfig(config)
-	if config.GCIntervalSeconds == nil || *config.GCIntervalSeconds <= 0 {
-		s.forgetGC(tenantID)
-		return
-	}
-	interval := time.Duration(*config.GCIntervalSeconds) * time.Second
-	cursor, ok := s.claimGC(tenantID, now, interval, gcPolicy(config))
-	if !ok {
-		return
-	}
-	ctx, release, ok := s.enterScheduledMaintenance(ctx, tenantID, "gc", report, tenantReport)
-	if !ok {
-		s.retryGC(tenantID, false)
-		return
-	}
-	defer release()
-	started := time.Now()
-	keepSnapshots := intValue(config.KeepSnapshots, 1)
-	gcReport, err := s.Store.RunGC(ctx, tenantID, storage.GCOptions{
-		UseReceiptHints:     true,
-		KeepSnapshots:       keepSnapshots,
-		DeadLetterMaxAge:    time.Duration(int64Value(config.DeadLetterMaxAgeSeconds, 0)) * time.Second,
-		TaskMaxAge:          time.Duration(int64Value(config.TaskMaxAgeSeconds, 0)) * time.Second,
-		IngestReceiptMaxAge: time.Duration(int64Value(config.IngestReceiptMaxAgeSeconds, 0)) * time.Second,
-		CleanupIndexOrphans: boolPtrValue(config.CleanupIndexOrphans, true),
-		CheckpointCursor:    cursor,
-		MaxDeletes:          defaultMaintenanceGCMaxDeletes,
-		MaxDuration:         maintenanceGCRunBudget,
-	})
-	fields := map[string]any{
-		"gc_trace_id":     gcReport.TraceID,
-		"objects_by_kind": gcReport.Checkpoint.ObjectsByKind,
-		"deleted_files":   gcReport.FileChanges.DeletedFiles, "deleted_directories": gcReport.FileChanges.DeletedDirectories,
-		"active_read_views": gcReport.ReadViews.Active, "retired_keys": gcReport.ReadViews.RetiredKeys,
-		"oldest_read_view_age_seconds": gcReport.ReadViews.OldestAgeSeconds,
-		"oldest_read_view_trace_id":    gcReport.ReadViews.OldestTraceID, "oldest_read_view_span_id": gcReport.ReadViews.OldestSpanID,
-		"commit_cleanup_skipped_reason":   gcReport.CommitCleanupSkippedReason,
-		"index_cleanup_skipped_reason":    gcReport.IndexCleanupSkippedReason,
-		"snapshot_cleanup_skipped_reason": gcReport.SnapshotCleanupSkippedReason,
-		"index_cleanup_error":             gcReport.IndexCleanupError,
-		"keep_snapshots":                  keepSnapshots, "manifest_version": gcReport.ManifestVersion,
-		"deleted_snapshots": gcReport.DeletedSnapshots, "deleted_commits": gcReport.CommitCleanup.Deleted,
-		"deleted_deadletters": gcReport.DeletedDeadLetters, "deleted_tasks": gcReport.DeletedTasks,
-		"deleted_ingest_receipts":        gcReport.DeletedIngestReceipts,
-		"ingest_receipt_max_age_seconds": int64Value(config.IngestReceiptMaxAgeSeconds, 0),
-		"deleted_index_objects":          gcReport.DeletedIndexObjects, "deleted_objects": gcReport.Checkpoint.Deleted,
-		"visited_objects": gcReport.Checkpoint.VisitedObjects, "deferred_files": gcReport.Checkpoint.DeferredFiles,
-		"deferred_read_views": gcReport.Checkpoint.DeferredReadViews, "deferred_root_changes": gcReport.Checkpoint.DeferredRootChanges,
-		"cursor": cursor, "next_cursor": gcReport.Checkpoint.NextCursor,
-		"paused": gcReport.Checkpoint.Paused, "completed": gcReport.Checkpoint.Completed,
-		"duration_ms": float64(time.Since(started)) / float64(time.Millisecond),
-	}
-	if err != nil {
-		// Do not acknowledge a partial cursor on errors: a failed directory
-		// barrier must be retried from the last successful checkpoint.
-		s.retryGC(tenantID, true)
-		if gcTenantGone(err) {
-			s.forgetGC(tenantID)
-		}
-		report.addError(tenantID, "gc", err)
-		s.auditError("maintenance_gc_failed", tenantID, err, fields)
-		return
-	}
-	s.markGC(tenantID, now.Add(time.Since(started)), gcReport.Checkpoint)
-	s.maintenance.mu.Lock()
-	if work := s.maintenance.gcWork[tenantID]; work != nil {
-		fields["next_run_at"] = work.retryAt
-		fields["gc_interval_seconds"] = s.maintenance.gcInterval(work.interval).Seconds()
-	}
-	fields["inode_pressure"] = s.maintenance.gcInodePressure
-	s.maintenance.mu.Unlock()
-	report.GCRuns++
-	tenantReport.GCRun = true
-	s.auditInfo("maintenance_gc_completed", tenantID, fields)
 }
 
 func (s *Runner) claimGC(tenant string, now time.Time, interval time.Duration, policy gcRetentionPolicy) (string, bool) {
@@ -421,5 +344,5 @@ func (s *Runner) resumeGC(ctx context.Context, tenant string) {
 	}
 	config = storage.TenantConfigWithDefaults(config)
 	report, tenantReport := MaintenanceReport{}, TenantMaintenanceReport{TenantID: tenant}
-	s.maybeRunGC(ctx, tenant, time.Now().UTC(), config.Maintenance, &report, &tenantReport)
+	s.maybeRunGC(ctx, tenant, time.Now().UTC(), config.Maintenance, s.inodePressure(ctx), &report, &tenantReport)
 }

@@ -1,9 +1,11 @@
 package httpapi
 
 import (
+	"bytes"
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -24,25 +26,38 @@ func (s *Server) startImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	format, err := importFormat(r)
+	query := r.URL.Query()
+	format, err := importFormat(r, query)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	batchSize, err := importBatchSize(r.URL.Query().Get("batch_size"))
+	batchSize, err := importBatchSize(query.Get("batch_size"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxWriteRequestBytes)
-	data, err := io.ReadAll(r.Body)
+	body := r.Body
+	if body == nil {
+		body = http.NoBody
+	}
+	r.Body = http.MaxBytesReader(w, body, maxWriteRequestBytes)
+	var buf bytes.Buffer
+	if r.ContentLength > 0 {
+		const maxImportPreallocBytes = 1 << 20
+		buf.Grow(int(min(r.ContentLength, maxImportPreallocBytes)))
+	}
+	_, err = io.Copy(&buf, r.Body)
 	if err != nil {
 		writeDecodeError(w, r, err)
 		return
 	}
-	task, err := s.Store.StartImport(r.Context(), tenantID, data, storage.ImportOptions{
-		Format: format, Source: r.URL.Query().Get("source"), CollectorID: r.URL.Query().Get("collector_id"),
-		BatchSize: batchSize, OnError: r.URL.Query().Get("on_error"),
+	data := buf.Bytes()
+	writeCtx, cancel := s.writeExecutionContext(r.Context())
+	defer cancel()
+	task, err := s.Store.StartImport(writeCtx, tenantID, data, storage.ImportOptions{
+		Format: format, Source: query.Get("source"), CollectorID: query.Get("collector_id"),
+		BatchSize: batchSize, OnError: query.Get("on_error"),
 	})
 	if err != nil {
 		if s.writeBackpressureIfNeeded(r.Context(), w, tenantID, err) {
@@ -57,8 +72,8 @@ func (s *Server) startImport(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, task)
 }
 
-func importFormat(r *http.Request) (string, error) {
-	if format := strings.TrimSpace(r.URL.Query().Get("format")); format != "" {
+func importFormat(r *http.Request, query url.Values) (string, error) {
+	if format := strings.TrimSpace(query.Get("format")); format != "" {
 		return format, nil
 	}
 	mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))

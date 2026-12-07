@@ -2,96 +2,6 @@ package query
 
 import "gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 
-func pathMatches(path graph.Path, filter PathFilter) bool {
-	if !pathStepsMatch(path, filter, true) {
-		return false
-	}
-	end := pathEnd(path)
-	if filter.EndKind != "" && end.Kind != filter.EndKind {
-		return false
-	}
-	if len(filter.EndWhere) > 0 && !entityMatches(&end, filter.EndWhere) {
-		return false
-	}
-	if !entityExprMatches(&end, filter.EndWhereExpr) {
-		return false
-	}
-	if len(filter.NodeKinds) > 0 {
-		allowed := map[string]struct{}{}
-		for _, kind := range filter.NodeKinds {
-			allowed[kind] = struct{}{}
-		}
-		for _, entity := range path.Entities {
-			if _, ok := allowed[entity.Kind]; !ok {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func pathPrefixMatches(path graph.Path, filter PathFilter, final bool) bool {
-	if len(filter.NodeKinds) > 0 {
-		for _, entity := range path.Entities {
-			if !pathAllowsKind(entity.Kind, filter) {
-				return false
-			}
-		}
-	}
-	if !pathStepsMatch(path, filter, final) {
-		return false
-	}
-	if !final {
-		return true
-	}
-	end := pathEnd(path)
-	if filter.EndKind != "" && end.Kind != filter.EndKind {
-		return false
-	}
-	if len(filter.EndWhere) > 0 && !entityMatches(&end, filter.EndWhere) {
-		return false
-	}
-	if !entityExprMatches(&end, filter.EndWhereExpr) {
-		return false
-	}
-	return true
-}
-
-func pathStepsMatch(path graph.Path, filter PathFilter, final bool) bool {
-	if len(filter.Steps) == 0 {
-		return true
-	}
-	for i, edge := range path.Edges {
-		if i >= len(filter.Steps) {
-			return !final
-		}
-		step := filter.Steps[i]
-		if !stringSliceAllows(edge.Type, step.RelationTypes) {
-			return false
-		}
-		if !edgeMatches(edge, step.EdgeWhere) || !edgeExprMatches(edge, step.EdgeWhereExpr) {
-			return false
-		}
-		if i+1 >= len(path.Entities) {
-			return false
-		}
-		entity := path.Entities[i+1]
-		if !stringSliceAllows(entity.Kind, step.NodeKinds) {
-			return false
-		}
-		if len(step.Where) > 0 && !entityMatches(&entity, step.Where) {
-			return false
-		}
-		if !entityExprMatches(&entity, step.WhereExpr) {
-			return false
-		}
-	}
-	if final && len(path.Edges) < len(filter.Steps) {
-		return false
-	}
-	return true
-}
-
 func stringSliceAllows(value string, allowed []string) bool {
 	if len(allowed) == 0 {
 		return true
@@ -105,15 +15,7 @@ func stringSliceAllows(value string, allowed []string) bool {
 }
 
 func pathAllowsKind(kind string, filter PathFilter) bool {
-	if len(filter.NodeKinds) == 0 {
-		return true
-	}
-	for _, allowed := range filter.NodeKinds {
-		if kind == allowed {
-			return true
-		}
-	}
-	return false
+	return stringSliceAllows(kind, filter.NodeKinds)
 }
 
 func pathResults(paths []graph.Path, projection []string) []Result {
@@ -126,20 +28,30 @@ func pathResults(paths []graph.Path, projection []string) []Result {
 
 func pathResult(path graph.Path, projection []string) Result {
 	result := Result{Path: &path}
-	result.identity = resultIdentity(result)
-	if len(path.Entities) > 0 {
-		entity := pathEnd(path)
-		result.Entity = &entity
-		applyProjection(&result, projection)
-		result.Entity = nil
-	}
+	projectPathResult(&result, projection)
 	return result
+}
+
+func projectPathResult(result *Result, projection []string) {
+	if len(projection) == 0 || result.Path == nil || len(result.Path.Entities) == 0 {
+		return
+	}
+	end := &result.Path.Entities[len(result.Path.Entities)-1]
+	projected := make(map[string]any, len(projection))
+	for _, field := range projection {
+		projected[field] = entityValue(end, field)
+	}
+	result.Fields = projected
 }
 
 func maxPathResults(request Request) int {
 	if request.Path.MaxPaths > 0 {
-		if request.Path.MaxPaths > maxQueryLimit+1 {
-			return maxQueryLimit + 1
+		capLimit := maxQueryLimit + 1
+		if request.Cursor != "" {
+			capLimit = max(capLimit, pathPageResultLimit(request))
+		}
+		if request.Path.MaxPaths > capLimit {
+			return capLimit
 		}
 		return request.Path.MaxPaths
 	}
@@ -188,11 +100,6 @@ func normalizedDepth(depth int) int {
 		return 16
 	}
 	return depth
-}
-
-type pendingPath struct {
-	entityID string
-	path     graph.Path
 }
 
 func clonePath(path graph.Path) graph.Path {

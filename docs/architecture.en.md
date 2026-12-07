@@ -1,6 +1,6 @@
 # GGraphDB 2.x Local Disk Architecture
 
-Applies to **GGraphDB 2.4.4**; see [release validation](validation-v2.4.4.md) and [version boundaries](naming-and-compatibility.md).
+Applies to **GGraphDB 2.7.3**; see [release validation](release-checklist.md#273-qualification) and [version boundaries](naming-and-compatibility.md).
 
 [中文](architecture.md)
 
@@ -36,7 +36,7 @@ Partition encoding shares four slots and cooperative file-count, 16 MiB and 50 m
 Entities, edges, adjacency and field indexes use 256 copy-on-write partitions; small collections
 of up to 32 entries use compact maps. Incremental partitioned SHA-256 produces `data_hash`.
 
-The [2.3.0 head-integrity fix](product-p0-p1-review2-2026-10-03.zh-CN.md)
+The [2.3.0 head-integrity fix](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/product-p0-p1-review2-2026-10-03.zh-CN.md)
 rejects ordinary reads and publication when the manifest is missing but graph
 objects remain. Cold full-graph loads also verify `sha256-shards-v2` digests;
 empty or legacy digests remain readable without that additional check. Partial
@@ -53,7 +53,7 @@ for datasets affected by the source-identity correction.
 WAL acceptance, grouped publication, idempotency and crash replay retain their existing protocol.
 An accepted request is not yet a published graph version.
 
-The [2.3.0 replication-integrity fix](product-p0-p1-review4-2026-10-03.zh-CN.md)
+The [2.3.0 replication-integrity fix](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/product-p0-p1-review4-2026-10-03.zh-CN.md)
 binds staged migration chunks to their actual SHA256 and total byte count in
 replicated ownership. Loss or alteration of acknowledged chunks stops the faulty
 replica without consuming the install entry. Raft snapshots cold-load graphs and
@@ -74,7 +74,7 @@ recovery and compaction use this shared path. HTTP handlers and WAL bootstrap no
 read caches separately. Publication does not depend on whether the writer cache retains the graph.
 File replacement invalidates views, including restore to a lower or equal version.
 
-The [2.3.0 migration fix](product-p0-p1-review3-2026-10-03.zh-CN.md) validates the complete graph, current digest and relation schemas from the copied files. Exclusively opened local targets publish a staged directory using the recovery journal. Source read or validation failure preserves the previous target; Raft rejects invalid install input before changing incarnation or ownership. Dry-run is an inventory, and arbitrary non-local object-store replacement has no directory-level atomicity.
+The [2.3.0 migration fix](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/product-p0-p1-review3-2026-10-03.zh-CN.md) validates the complete graph, current digest and relation schemas from the copied files. Exclusively opened local targets publish a staged directory using the recovery journal. Source read or validation failure preserves the previous target; Raft rejects invalid install input before changing incarnation or ownership. Dry-run is an inventory, and arbitrary non-local object-store replacement has no directory-level atomicity.
 
 ## Reads and reclamation
 
@@ -113,7 +113,7 @@ The runtime cancels and joins task, index and maintenance workers before releasi
 directory. WAL shutdown is included and errors propagate to service/CLI callers. A worker timeout
 retains directory ownership until a successful shutdown retry.
 
-The [2.3.0 runtime recovery fix](product-p0-p1-review5-2026-10-03.zh-CN.md)
+The [2.3.0 runtime recovery fix](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/product-p0-p1-review5-2026-10-03.zh-CN.md)
 holds ownership locks for all configured roots throughout offline backup and restore.
 Raft also retains a directory lock, while recovery locks both existing and staged
 raft.db inodes for older processes. An archive object cannot enter another role's
@@ -138,6 +138,11 @@ No separate scheduler or task execution engine is introduced. See [object backup
 | `internal/ha` / `internal/replication` | Raft majority replication, membership/protocols, snapshots and replica recovery |
 | `internal/sharding` | Catalog groups, tenant placement, routing and cross-group migration |
 | `internal/storage` | Persistence, tenant generations, read views, publication, query index selection and task lifecycle |
+| `internal/storage/ingest` | Ingestion contracts, identifier validation, preconditions, mutation conversion and conflict attribution |
+| `internal/storage/codec` | Commit Parquet codecs, shared entity/edge rows, layout versions and compatible content hashes |
+| `internal/storage/parquetio` | Arrow columns, scalar values, reader/writer settings and process-wide decode admission |
+| `internal/storage/admission` | Write-pressure samples, thresholds and backpressure errors |
+| `internal/storage/identity` | Tenant identifiers, escaped object-path segments and commit IDs |
 | `internal/maintenance` | Scheduling and decisions using storage operations/budgets, with usage and audit callbacks |
 | `internal/graph` / `internal/query` | Graph structures, planning and execution |
 | `internal/backupstore` | Optional object-storage backup transport, outside online reads/writes |
@@ -145,6 +150,12 @@ No separate scheduler or task execution engine is introduced. See [object backup
 Local file access retains narrow interfaces for testing and observation, random reads and bounded
 directory scans. The unused single-writer wrapper is removed. Maintenance scheduling can run
 without an HTTP server.
+
+Storage subpackages do not import `storage`. Tenant locking, WAL scheduling, publication and
+recovery remain coordinated by `storage`; existing public types and entry points are retained
+through aliases and thin wrappers. See the [storage module guide](../internal/storage/README.md)
+for file responsibilities and dependency direction. Object keys, Parquet/WAL encodings, error
+identity and publication order are preserved by this split.
 
 ## Deployment and compatibility
 

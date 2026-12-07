@@ -1,6 +1,6 @@
 # Local disk capacity and measurement
 
-Applies to **GGraphDB 2.4.4**; see [release validation](validation-v2.4.4.md) and [version boundaries](naming-and-compatibility.md).
+Applies to **GGraphDB 2.7.3**; see [release validation](release-checklist.md#273-qualification) and [version boundaries](naming-and-compatibility.md).
 
 [中文](capacity.zh-CN.md)
 
@@ -10,13 +10,13 @@ capacity. Entity count alone is insufficient. Writer and reader graph caches
 remain bounded; a graph exceeding the cache budget is loaded without caching.
 Size both caches for the workload when predictable query latency is required.
 
-## Current validation status
+## Release qualification
 
-See [2.1.2 validation](validation-v2.1.2.md) and the [write-tail report](performance-write-tail.md).
-The capacity envelope is `performance_unqualified`. Its 30-minute workload was
-stopped by explicit release decision and is not a pass. Tool descriptions and
-historical comparison parameters below are not completed measurements or
-production capacity guarantees for this version.
+The [2.7.3 release checks](release-checklist.md#273-qualification) include
+separate 30-minute standalone and Raft mixed workloads. Workload details are
+recorded in `release/evidence/` in the full archive. Measure production
+capacity using representative fields, relationships, indexes, read/write ratios,
+and fault domains.
 
 ## Validation profiles
 
@@ -28,6 +28,8 @@ production capacity guarantees for this version.
   30 minutes, four ingestion clients, sixteen query clients, and background
   compact, GC, and index rebuild. Its richer CMDB graph uses 2 GiB read/write
   cache budgets and a five-second writer interval to bound graph growth.
+  With separate listeners, pass the management address in `-admin` for freshness
+  and maintenance, and the data address in `-reader` for queries.
 
 See [local disk operations](local-disk.md) for durability and configuration.
 Start routine optimization with a representative focused comparison; repeat to

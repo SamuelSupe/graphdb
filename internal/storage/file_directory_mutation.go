@@ -94,7 +94,7 @@ func (s *FileStore) tryBeginDirectoryPrune(key string) (func(), string) {
 	if r.directoryMutations[canonical] != 0 {
 		return nil, "active_mutation"
 	}
-	if _, pending := r.pendingDirectories[filename]; pending {
+	if r.pendingDirectories.pending(filename) {
 		return nil, "pending_batch_sync"
 	}
 	if pending := s.pendingDirectorySync.Load(); pending != nil && directoryMutationKey(*pending) == canonical {

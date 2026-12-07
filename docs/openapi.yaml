@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: GGraphDB API
-  version: 2.4.4
+  version: 2.7.3
   description: GGraphDB 2.x local-disk, multi-tenant graph API. The default is single-process; optional Raft HA uses three independent replicas and majority durability. Optional tenant sharding uses an independent catalog group and multiple data groups, with stable placements and complete-tenant migration through serve-router. HA clients pair min_version with X-GraphDB-Read-Generation from the prior X-GraphDB-Tenant-Generation response header. Standalone 2.2 retains the 2.0/2.1 data format and optional S3 backup automation; Raft has separate replica-directory and protocol upgrade requirements. Stop the old process before reusing a 2.0/2.1 directory. Replacing 1.x requires a fresh directory; no 1.x migration is provided.
 servers:
   - url: http://localhost:8080
@@ -182,6 +182,130 @@ paths:
           description: Move absent or already cut over.
         '503':
           description: Catalog unavailable.
+  /v1/cluster/graphs:
+    post:
+      security:
+        - GatewayBearer: []
+      summary: Enable a partitioned graph (development, protocol 5, serve-router only).
+      description: Requires the router token and protocol 5 or later on the catalog, home and selected data groups. The tenant must exist. Nonempty sources need current paged indexes and a published digest. Rebuild indexes before conversion. The maintenance-window conversion is resumable and preserves graph version and direct-commit identities. Protocol 6 on the home group enables incremental WAL ingest and replay of preserved source ingest receipts. New full_sync requests, online graph backup and restore, full lifecycle, and supernode splitting remain unsupported. Poll the tenant graph endpoint for progress.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant_id, data_groups]
+              properties:
+                tenant_id:
+                  type: string
+                data_groups:
+                  type: array
+                  minItems: 2
+                  maxItems: 256
+                  uniqueItems: true
+                  items:
+                    type: string
+      responses:
+        '202':
+          description: Conversion persisted; this does not mean activation has completed.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          description: Catalog, home or target majority unavailable.
+  /v1/cluster/graphs/{tenant_id}:
+    parameters:
+      - $ref: '#/components/parameters/GraphTenantID'
+    get:
+      security:
+        - GatewayBearer: []
+      summary: Read conversion progress or the active graph descriptor.
+      description: Requires the router token. During conversion the response is the catalog placement including partition_error. After activation it is a graph descriptor including version, data_hash, generation, layout_revision, partition owners and any running move or GC. Internal root references are diagnostic data and are not accepted by public data APIs.
+      responses:
+        '200':
+          description: Strongly consistent status or descriptor.
+        '404':
+          description: Tenant placement absent.
+        '503':
+          description: Required control majority unavailable.
+  /v1/cluster/graphs/{tenant_id}/partitions/{partition_id}/move:
+    parameters:
+      - $ref: '#/components/parameters/GraphTenantID'
+      - $ref: '#/components/parameters/GraphPartitionID'
+    get:
+      security:
+        - GatewayBearer: []
+      summary: Read the graph's current partition move or null.
+      responses:
+        '200':
+          description: Current persistent move state or null.
+    post:
+      security:
+        - GatewayBearer: []
+      summary: Move a graph partition to a different registered data group.
+      description: Requires the router token. Copies pages reachable from the current and leased views while capturing new pages. Fences writes for final catch-up, validates the target incrementally and switches placement with a newer epoch. Active move status includes errors. Sustained failure before cutover triggers cancellation and source restoration. Graph version and data_hash remain unchanged. Cleanup protects in-flight reads for two minutes. Same-target repeats return the current move; one move runs per graph and GC must finish first. Historical catalog associations conservatively prevent group unregistration.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target_group]
+              properties:
+                target_group:
+                  type: string
+      responses:
+        '202':
+          description: Current or newly started move.
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          description: Required majority unavailable; query state before retrying.
+  /v1/cluster/graphs/{tenant_id}/partitions/{partition_id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/GraphTenantID'
+      - $ref: '#/components/parameters/GraphPartitionID'
+    post:
+      security:
+        - GatewayBearer: []
+      summary: Cancel a partition move before cutover.
+      description: Requires the current move_id. Restores the source with a newer epoch and cleans the unexposed target. Cancellation after cutover is rejected.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [move_id]
+              properties:
+                move_id:
+                  type: string
+      responses:
+        '202':
+          description: Cancellation state persisted.
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /v1/cluster/graphs/{tenant_id}/gc:
+    parameters:
+      - $ref: '#/components/parameters/GraphTenantID'
+    get:
+      security:
+        - GatewayBearer: []
+      summary: Read persistent graph GC state or null.
+      responses:
+        '200':
+          description: Phase and per-partition completion state, or null.
+    post:
+      security:
+        - GatewayBearer: []
+      summary: Start bounded graph garbage collection.
+      description: Requires the router token. Protects persistent read pins and prepared transactions. Collects leases and prunes historical views in bounded batches while writes continue. Writes pause during retention-boundary installation. A stalled installation is cancelled before sweeping to restore writes. Concurrent GC requests return the current operation. Migration and GC cannot overlap. The configured GC interval also triggers this operation in the background.
+      responses:
+        '202':
+          description: Current or newly started GC.
+        '409':
+          $ref: '#/components/responses/Conflict'
   /openapi.yaml:
     get:
       security: []
@@ -251,6 +375,7 @@ paths:
     post:
       summary: Apply an atomic direct mutation commit.
       description: |
+        Partitioned commits that exceed the planning budget return 422 with `mutation_budget_exceeded` and publish no graph version. With home Raft protocol 13, the same idempotency key and body can be planned again after the graph version advances. A repeated request at the same version returns the saved budget result. If the request supplied `expected_version`, that check still applies.
         Set GRAPHDB_COMMIT_NOOP=true to discard the request before tenant checks,
         body decoding, admission, or persistence and return 200 with skipped=true
         and noop=true.
@@ -290,6 +415,8 @@ paths:
           $ref: '#/components/responses/MethodNotAllowed'
         '409':
           $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/Unprocessable'
         '429':
           $ref: '#/components/responses/WriteBackpressure'
         '503':
@@ -300,6 +427,12 @@ paths:
     post:
       summary: Apply a collector batch with idempotency and partial failure reporting. Synchronous WAL returns durable 202 acceptance.
       description: |
+        Partitioned ingest requires Raft protocol 6 or later on the home group. The home group majority-persists the full normalized batch in an acceptance queue independently of the active graph transaction. WAL mode returns 202 with durability=raft_majority and a router-independent status_url. Batches execute individually in tenant acceptance order. Version checks and preconditions are evaluated during execution, and accepted_at conditions retain the original timestamp. The graph decision stores the terminal ingest result until queue completion. Direct mode waits on the same durable queue. Retrying a preserved source receipt returns its original outcome and status URL after conversion. New full_sync requests return 501 before entering the queue. Other partition transaction budgets apply.
+
+        Protocol 7 can apply a configured retention period to new partitioned batches after they reach a terminal state. Protocol 13 also supports configured retention for new ordinary Raft HA WAL batches, including tenant-sharded deployments. Use the full status_url, including its accepted_lsn and accepted_epoch query parameters when present. Once an expired receipt has been removed, a retry can be accepted as a new batch.
+
+        When an accepted partitioned batch exceeds its planning budget, its terminal result has `error_code=mutation_budget_exceeded`. The batch remains queryable under its original acceptance identity, subsequent batches can proceed, and a synchronous wait returns 422 with the result in the error detail.
+
         A local WAL flush containing at least two non-atomic mutation candidates with present and identical `expected_version` values forms a CAS cohort. The writer compares the expected version and all request preconditions once against the common flush baseline. Each request retains an independent result; changed requests receive consecutive logical versions in that writer's WAL order, while the changed cohort uses one copy-on-write apply, one commit segment, and one candidate manifest.
 
         A stale cohort gives every member a `409` `version_conflict` result and publishes no graph version. A request-local precondition failure only fails that request; other accepted cohort members may still publish. Requests without `expected_version` and without preconditions remain on the ordinary fast batch path. Contiguous requests with different expected versions form separate WAL-order groups; a single CAS request, an atomic request, or a no-`expected_version` request with preconditions is an isolation barrier.
@@ -348,13 +481,15 @@ paths:
             Location:
               schema:
                 type: string
-              description: 'Local batch status resource: /v1/ingest/batches/{source}/{collector_id}/{batch_id}.'
+              description: Batch status URL, including its acceptance LSN when a retention period applies.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/IngestAccepted'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '404':
+          description: The original partitioned receipt was reclaimed before the synchronous waiter could read it.
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
         '409':
@@ -386,6 +521,16 @@ paths:
           required: true
           schema:
             type: string
+        - name: accepted_lsn
+          in: query
+          description: Binds the status lookup to the original Raft WAL acceptance when a batch ID is reused.
+          schema:
+            type: integer
+        - name: accepted_epoch
+          in: query
+          description: Original tenant routing epoch for a managed WAL acceptance. Use it with accepted_lsn when both are present in the returned status_url.
+          schema:
+            type: integer
       responses:
         '200':
           description: Active or finalized batch status.
@@ -704,7 +849,7 @@ paths:
               $ref: '#/components/schemas/QueryRequest'
       responses:
         '200':
-          description: NDJSON stream.
+          description: NDJSON stream ending with a done record. An interrupted response can fail while reading the body.
           content:
             application/x-ndjson:
               schema:
@@ -736,6 +881,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/GraphQLResponse'
+        '503':
+          $ref: '#/components/responses/RaftReadUnavailable'
   /v1/query/gql:
     post:
       deprecated: true
@@ -789,7 +936,7 @@ paths:
               type: string
       responses:
         '200':
-          description: NDJSON stream.
+          description: NDJSON stream ending with a done record. An interrupted response can fail while reading the body.
           content:
             application/x-ndjson:
               schema:
@@ -971,6 +1118,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/TenantUsage'
+        '503':
+          $ref: '#/components/responses/RaftReadUnavailable'
   /v1/tenants/{tenant_id}:
     get:
       summary: Get tenant status and metadata.
@@ -1157,6 +1306,10 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/ObjectBackup'
+                  invalid_manifests:
+                    type: integer
+                    minimum: 1
+                    description: Number of invalid manifests skipped while reading this page.
                   next_cursor:
                     type: string
         '400':
@@ -1252,7 +1405,7 @@ paths:
         - $ref: '#/components/parameters/ReadAllowStaleHeader'
       responses:
         '200':
-          description: NDJSON stream.
+          description: NDJSON stream ending with a done record. An interrupted response can fail while reading the body.
           content:
             application/x-ndjson:
               schema:
@@ -1331,7 +1484,7 @@ paths:
         - $ref: '#/components/parameters/ReadAllowStaleHeader'
       responses:
         '200':
-          description: NDJSON stream.
+          description: NDJSON stream ending with a done record. An interrupted response can fail while reading the body.
           content:
             application/x-ndjson:
               schema:
@@ -1377,7 +1530,7 @@ paths:
         - $ref: '#/components/parameters/ReadAllowStaleHeader'
       responses:
         '200':
-          description: NDJSON stream.
+          description: NDJSON stream ending with a done record. An interrupted response can fail while reading the body.
           content:
             application/x-ndjson:
               schema:
@@ -1970,6 +2123,20 @@ components:
       name: X-Tenant-ID
       description: Tenant routing metadata injected by a trusted gateway; this header is not proof of identity. When present, lifecycle paths and create/clone targets must match it, and restore backup sources must belong to that tenant. A private platform restore without this header must explicitly declare source_tenant_id for cross-tenant migration; otherwise the source must match the target. The gateway must authenticate and isolate access independently.
   parameters:
+    GraphTenantID:
+      name: tenant_id
+      in: path
+      required: true
+      schema:
+        type: string
+    GraphPartitionID:
+      name: partition_id
+      in: path
+      required: true
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 255
     TenantListLimit:
       name: limit
       in: query
@@ -2090,7 +2257,18 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
     ReaderNotFresh:
-      description: Reader cannot satisfy the requested minimum version before catch-up timeout.
+      description: The reader cannot satisfy the requested minimum version, or Raft is temporarily unable to serve the read.
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: Retry delay in seconds.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    RaftReadUnavailable:
+      description: Raft cannot serve the read, or maintenance interrupted the read before its response began. The response carries the raft_unavailable code.
       headers:
         Retry-After:
           schema:
@@ -2160,6 +2338,17 @@ components:
       type: object
       required: [tenant_id, shard_id, epoch, state]
       properties:
+        mode:
+          type: string
+          enum: [partitioned]
+          description: Absent for ordinary single-group tenants.
+        graph_groups:
+          type: array
+          items:
+            type: string
+        partition_error:
+          type: string
+          description: Last conversion error; the coordinator retries the durable conversion.
         tenant_id:
           type: string
         shard_id:
@@ -2170,7 +2359,7 @@ components:
           minimum: 1
         state:
           type: string
-          enum: [assigning, active, moving, activating, cancelling]
+          enum: [assigning, active, moving, activating, cancelling, partitioning]
         move:
           type: object
           required: [id, source, target, epoch, phase]
@@ -2330,6 +2519,7 @@ components:
             - invalid_json
             - invalid_query
             - query_limit_exceeded
+            - mutation_budget_exceeded
             - index_stale
             - reader_not_fresh
             - quota_exceeded
@@ -2385,13 +2575,18 @@ components:
           type: string
           enum:
             - object_store_latency_high
+            - object_store_errors_high
+            - object_store_unavailable
             - manifest_cas_conflicts_high
             - index_rebuild_running
             - gc_running
             - commit_tail_too_long
+            - tenant_object_count_high
+            - tenant_bytes_high
             - tenant_entity_quota_exceeded
             - tenant_edge_quota_exceeded
             - write_admission_queue_timeout
+            - ingest_wal_queue_full
         current:
           type: number
         threshold:
@@ -2981,7 +3176,7 @@ components:
           type: integer
         error_code:
           type: string
-          enum: [version_conflict, precondition_failed, atomic_validation_failed, atomic_suppressed, idempotency_conflict]
+          enum: [version_conflict, precondition_failed, atomic_validation_failed, atomic_suppressed, idempotency_conflict, mutation_budget_exceeded]
         suppressed:
           type: integer
         skipped:
@@ -3006,6 +3201,9 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Conflict'
+        details_truncated:
+          type: boolean
+          description: The partitioned ingest receipt omitted some oversized failure or conflict details. Counts and error codes still describe the complete batch.
     IngestAccepted:
       type: object
       required: [writer_id, source, collector_id, batch_id, state, durability, accepted_at, estimated_flush_at, status_url]
@@ -3037,6 +3235,7 @@ components:
         estimated_flush_at:
           type: string
           format: date-time
+          description: Earliest estimated flush eligibility, not a visibility deadline. For partitioned graphs this equals accepted_at because the worker does not wait for the local WAL batching interval.
         status_url:
           type: string
           description: 'Local batch status resource: /v1/ingest/batches/{source}/{collector_id}/{batch_id}.'
@@ -3069,6 +3268,10 @@ components:
         finished_at:
           type: string
           format: date-time
+        receipt_expires_at:
+          type: string
+          format: date-time
+          description: Earliest reclamation time for a terminal Raft WAL receipt with retention enabled.
         status_url:
           type: string
           description: Optional local batch status resource. Clients must retain the status_url from the 202 response or Location header because a finalized status response may omit this convenience field.
@@ -3179,6 +3382,7 @@ components:
           format: date-time
     QueryRequest:
       type: object
+      description: For neighbors, sorting, grouping and aggregation use the entity field when present and otherwise use the edge field. The fields.* and identity.* forms refer to the entity.
       required: [op]
       properties:
         op:
@@ -3313,6 +3517,8 @@ components:
             $ref: '#/components/schemas/PathStep'
         max_paths:
           type: integer
+          minimum: 0
+          description: For pattern, cap the paths returned across pages. Aggregations include all matching paths. For traverse and impact, a positive cap bounds the matches in default path order before sorting and aggregation.
     PathStep:
       type: object
       properties:

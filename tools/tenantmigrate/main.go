@@ -6,8 +6,10 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
@@ -45,10 +47,12 @@ func run() error {
 		return fmt.Errorf("source store: %w", err)
 	}
 	defer sourceStore.Close()
-	sourceRoot, _ := filepath.Abs(source.dataDir)
-	targetRoot, _ := filepath.Abs(target.dataDir)
+	sourceKind := strings.ToLower(strings.TrimSpace(source.kind))
+	targetKind := strings.ToLower(strings.TrimSpace(target.kind))
+	sourceRoot := canonicalLocalDir(source.dataDir)
+	targetRoot := canonicalLocalDir(target.dataDir)
 	targetStore := sourceStore
-	if sourceRoot != targetRoot || target.kind != "local" {
+	if sourceRoot != targetRoot || sourceKind != "local" || targetKind != "local" {
 		targetStore, err = openStore(target)
 		if err != nil {
 			return fmt.Errorf("target store: %w", err)
@@ -57,8 +61,10 @@ func run() error {
 	}
 	sourceTenant := storage.NewTenantStore(sourceStore, source.prefix)
 	targetTenant := storage.NewTenantStore(targetStore, target.prefix)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	for _, store := range []*storage.TenantStore{sourceTenant, targetTenant} {
-		if err := store.EnsureLocalWriterAllowed(context.Background()); err != nil {
+		if err := store.EnsureLocalMigrationAllowed(ctx); err != nil {
 			return err
 		}
 	}
@@ -67,7 +73,7 @@ func run() error {
 		targetID = strings.TrimSpace(*tenantID)
 	}
 	report, err := storage.CopyTenantObjects(
-		context.Background(),
+		ctx,
 		sourceTenant,
 		strings.TrimSpace(*tenantID),
 		targetTenant,
@@ -89,10 +95,24 @@ func addStoreFlags(prefix string, target *storeFlags) {
 }
 
 func openStore(cfg storeFlags) (*storage.FileStore, error) {
-	switch strings.TrimSpace(cfg.kind) {
+	switch strings.ToLower(strings.TrimSpace(cfg.kind)) {
 	case "local":
 		return storage.OpenFileStore(cfg.dataDir)
 	default:
 		return nil, fmt.Errorf("unsupported storage kind %q", cfg.kind)
 	}
+}
+
+func canonicalLocalDir(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return filepath.Clean(dir)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	if parent, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		return filepath.Join(parent, filepath.Base(abs))
+	}
+	return abs
 }

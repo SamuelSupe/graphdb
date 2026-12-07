@@ -12,7 +12,7 @@ type Observability struct {
 	Logger             *Logger
 	SlowQueryThreshold time.Duration
 
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	tenants map[string]struct{}
 }
 
@@ -29,17 +29,39 @@ func (o *Observability) RegisterTenant(tenantID string) {
 	if o == nil || tenantID == "" {
 		return
 	}
+	o.mu.RLock()
+	_, exists := o.tenants[tenantID]
+	o.mu.RUnlock()
+	if exists {
+		return
+	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if _, exists := o.tenants[tenantID]; exists {
+		return
+	}
+	if len(o.tenants) >= 4096 {
+		return
+	}
 	o.tenants[tenantID] = struct{}{}
+}
+
+func (o *Observability) UnregisterTenant(tenantID string) {
+	if o == nil || tenantID == "" {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	delete(o.tenants, tenantID)
+	o.Metrics.forgetTenant(tenantID)
 }
 
 func (o *Observability) HasTenant(tenantID string) bool {
 	if o == nil {
 		return false
 	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
+	o.mu.RLock()
+	defer o.mu.RUnlock()
 	_, ok := o.tenants[tenantID]
 	return ok
 }
@@ -48,8 +70,8 @@ func (o *Observability) Tenants() []string {
 	if o == nil {
 		return nil
 	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
+	o.mu.RLock()
+	defer o.mu.RUnlock()
 	values := make([]string, 0, len(o.tenants))
 	for tenantID := range o.tenants {
 		values = append(values, tenantID)
@@ -61,18 +83,23 @@ func (o *Observability) StartIndexHealthMonitor(ctx context.Context, interval ti
 	if o == nil || interval <= 0 || check == nil {
 		return
 	}
-	go func() {
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				o.checkKnownTenantIndexes(ctx, check)
-			case <-ctx.Done():
-				return
-			}
+	go o.RunIndexHealthMonitor(ctx, interval, check)
+}
+
+func (o *Observability) RunIndexHealthMonitor(ctx context.Context, interval time.Duration, check func(context.Context, string) (string, int, error)) {
+	if o == nil || interval <= 0 || check == nil {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			o.checkKnownTenantIndexes(ctx, check)
+		case <-ctx.Done():
+			return
 		}
-	}()
+	}
 }
 
 func (o *Observability) checkKnownTenantIndexes(ctx context.Context, check func(context.Context, string) (string, int, error)) {
@@ -85,16 +112,18 @@ func (o *Observability) checkKnownTenantIndexes(ctx context.Context, check func(
 			return
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			if o.Logger != nil {
 				o.Logger.ErrorContext(ctx, "index_health_check_failed", map[string]any{"tenant": tenantID, "error": err.Error()})
 			}
-			if o.Metrics != nil {
-				o.Metrics.RecordIndexHealth(tenantID, "error", 1)
-			}
-			continue
+			status, issues = "error", 1
 		}
-		if o.Metrics != nil {
+		o.mu.Lock()
+		if _, present := o.tenants[tenantID]; present && o.Metrics != nil {
 			o.Metrics.RecordIndexHealth(tenantID, status, issues)
 		}
+		o.mu.Unlock()
 	}
 }

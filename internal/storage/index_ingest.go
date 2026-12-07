@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/admission"
 )
 
 const (
@@ -144,7 +145,7 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 		// reservation and queue position. Capture a fresh head in publication
 		// order; reusing old inputs after GC or restore would be unsafe.
 		for attempt := 1; attempt < maxBackgroundIndexAttempts && ctx.Err() == nil &&
-			(isObjectStorePressureError(indexErr) || errors.Is(indexErr, ErrConflict)); attempt++ {
+			(admission.IsObjectStorePressureError(indexErr) || errors.Is(indexErr, ErrConflict)); attempt++ {
 			started := time.Now()
 			if err := retryDelay(ctx, attempt-1); err != nil {
 				return
@@ -168,50 +169,6 @@ func mergePendingIndexUpdate(pending, next *commitIndexUpdate) {
 	}
 	pending.report.AffectedEntityIDs = uniqueStrings(append(pending.report.AffectedEntityIDs, next.report.AffectedEntityIDs...))
 	pending.report.AffectedEdgeIDs = uniqueStrings(append(pending.report.AffectedEdgeIDs, next.report.AffectedEdgeIDs...))
-}
-
-// Keep the local tenant's pending tail mergeable until build resources are
-// actually available. Previously it was frozen before admission, so waiting
-// alone forced an extra intermediate catalog and its changed object files.
-// There is no batching timer or delay on an uncontended commit.
-func (s *TenantStore) admitCoalescingIndexUpdate(ctx context.Context, tenant string, work *commitIndexUpdate) (context.Context, func(), error) {
-	freeze := func() {
-		if s.pendingIngestIndexes[tenant] == work {
-			delete(s.pendingIngestIndexes, tenant)
-		}
-	}
-	// Preserve the cheap path for tenants without indexes and let the normal
-	// update path report catalog read failures. No graph build is needed here.
-	catalogVersion, catalogErr := s.getIndexCatalogVersionForWrite(ctx, tenant)
-	s.indexUpdateMu.Lock()
-	if catalogErr != nil || catalogVersion >= work.version || (!work.rebuild && !canIncrementIndexes(work.mutations)) {
-		freeze()
-		s.indexUpdateMu.Unlock()
-		return ctx, func() {}, nil
-	}
-	s.indexUpdateMu.Unlock()
-	for {
-		s.indexUpdateMu.Lock()
-		estimated := pendingIndexBytes(work.before, work.after)
-		s.indexUpdateMu.Unlock()
-		buildCtx, release, err := s.admitMaintenance(ctx, estimated)
-		if err != nil {
-			return ctx, nil, err
-		}
-		s.indexUpdateMu.Lock()
-		actual := pendingIndexBytes(work.before, work.after)
-		limit := s.backgroundIndexByteLimit()
-		if min(actual, limit) > min(estimated, limit) {
-			s.indexUpdateMu.Unlock()
-			// Release before growing the reservation; otherwise multiple growing
-			// tenants could each hold the memory another needs to make progress.
-			release()
-			continue
-		}
-		freeze()
-		s.indexUpdateMu.Unlock()
-		return buildCtx, release, nil
-	}
 }
 
 func rebuildPendingIndexUpdate(work *commitIndexUpdate) {
@@ -270,5 +227,49 @@ func (s *TenantStore) beginLocalIndexMaintenance(ctx context.Context, tenantID s
 			delete(s.localIndexMaintenance, tenantID)
 		}
 		s.indexUpdateMu.Unlock()
+	}
+}
+
+// Keep the local tenant's pending tail mergeable until build resources are
+// actually available. Previously it was frozen before admission, so waiting
+// alone forced an extra intermediate catalog and its changed object files.
+// There is no batching timer or delay on an uncontended commit.
+func (s *TenantStore) admitCoalescingIndexUpdate(ctx context.Context, tenant string, work *commitIndexUpdate) (context.Context, func(), error) {
+	freeze := func() {
+		if s.pendingIngestIndexes[tenant] == work {
+			delete(s.pendingIngestIndexes, tenant)
+		}
+	}
+	// Preserve the cheap path for tenants without indexes and let the normal
+	// update path report catalog read failures. No graph build is needed here.
+	catalogVersion, catalogErr := s.getIndexCatalogVersionForWrite(ctx, tenant)
+	s.indexUpdateMu.Lock()
+	if catalogErr != nil || catalogVersion >= work.version || (!work.rebuild && !canIncrementIndexes(work.mutations)) {
+		freeze()
+		s.indexUpdateMu.Unlock()
+		return ctx, func() {}, nil
+	}
+	s.indexUpdateMu.Unlock()
+	for {
+		s.indexUpdateMu.Lock()
+		estimated := pendingIndexBytes(work.before, work.after)
+		s.indexUpdateMu.Unlock()
+		buildCtx, release, err := s.admitMaintenance(ctx, estimated)
+		if err != nil {
+			return ctx, nil, err
+		}
+		s.indexUpdateMu.Lock()
+		actual := pendingIndexBytes(work.before, work.after)
+		limit := s.backgroundIndexByteLimit()
+		if min(actual, limit) > min(estimated, limit) {
+			s.indexUpdateMu.Unlock()
+			// Release before growing the reservation; otherwise multiple growing
+			// tenants could each hold the memory another needs to make progress.
+			release()
+			continue
+		}
+		freeze()
+		s.indexUpdateMu.Unlock()
+		return buildCtx, release, nil
 	}
 }

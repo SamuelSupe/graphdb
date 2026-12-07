@@ -59,7 +59,7 @@ func TestGlobalReceiptGCDefaultAndTenantOverrides(t *testing.T) {
 				}
 			}}
 			report, tenantReport := MaintenanceReport{}, TenantMaintenanceReport{TenantID: "tenant-a"}
-			runner.maybeRunGC(ctx, "tenant-a", now, config, &report, &tenantReport)
+			runner.maybeRunGC(ctx, "tenant-a", now, config, false, &report, &tenantReport)
 			if len(report.Errors) != 0 || fields["deleted_ingest_receipts"] != tc.deleted || fields["ingest_receipt_max_age_seconds"] != tc.seconds {
 				t.Fatalf("global receipt cleanup: %+v fields=%+v", report, fields)
 			}

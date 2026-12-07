@@ -338,8 +338,9 @@ func (g *Graph) applyConditionalEntityMutation(
 	}
 	if normalized.Delete {
 		tracker.touchEntityWithEdges(entityID)
-		affectedEdges.add(g.incidentEdgeIDs(entityID)...)
-		g.deleteEntityForce(entityID)
+		incident := g.incidentEdgeIDs(entityID)
+		affectedEdges.add(incident...)
+		g.deleteEntityForceWithEdges(entityID, incident)
 		affected.add(entityID)
 		return nil
 	}

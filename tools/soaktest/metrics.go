@@ -3,10 +3,14 @@ package main
 import (
 	"fmt"
 	"io"
+	"math/rand/v2"
+	"slices"
 	"sort"
 	"sync"
 	"time"
 )
+
+const maxLatencySamples = 65536
 
 type registry struct {
 	mu   sync.Mutex
@@ -14,18 +18,20 @@ type registry struct {
 }
 
 type metric struct {
-	count    int
-	errors   int
-	statuses map[int]int
-	latency  []time.Duration
+	count      int
+	errors     int
+	statuses   map[int]int
+	latency    []time.Duration
+	maxLatency time.Duration
 }
 
 type metricSnapshot struct {
-	name     string
-	count    int
-	errors   int
-	statuses map[int]int
-	latency  []time.Duration
+	name       string
+	count      int
+	errors     int
+	statuses   map[int]int
+	latency    []time.Duration
+	maxLatency time.Duration
 }
 
 func newRegistry() *registry {
@@ -47,7 +53,14 @@ func (r *registry) add(name string, latency time.Duration, status int, err error
 	if status != 0 {
 		m.statuses[status]++
 	}
-	m.latency = append(m.latency, latency)
+	if latency > m.maxLatency {
+		m.maxLatency = latency
+	}
+	if len(m.latency) < maxLatencySamples {
+		m.latency = append(m.latency, latency)
+	} else if idx := rand.IntN(m.count); idx < maxLatencySamples {
+		m.latency[idx] = latency
+	}
 }
 
 func (r *registry) hasErrors() bool {
@@ -63,7 +76,6 @@ func (r *registry) hasErrors() bool {
 
 func (r *registry) snapshots() []metricSnapshot {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	names := make([]string, 0, len(r.data))
 	for name := range r.data {
 		names = append(names, name)
@@ -77,8 +89,11 @@ func (r *registry) snapshots() []metricSnapshot {
 			statuses[status] = count
 		}
 		latency := append([]time.Duration(nil), m.latency...)
-		sort.Slice(latency, func(i, j int) bool { return latency[i] < latency[j] })
-		result = append(result, metricSnapshot{name: name, count: m.count, errors: m.errors, statuses: statuses, latency: latency})
+		result = append(result, metricSnapshot{name: name, count: m.count, errors: m.errors, statuses: statuses, latency: latency, maxLatency: m.maxLatency})
+	}
+	r.mu.Unlock()
+	for i := range result {
+		slices.Sort(result[i].latency)
 	}
 	return result
 }
@@ -95,7 +110,7 @@ func (r *registry) emit(events *eventWriter) {
 			"p50_ms":   durationMillis(pct(snapshot.latency, 50)),
 			"p95_ms":   durationMillis(pct(snapshot.latency, 95)),
 			"p99_ms":   durationMillis(pct(snapshot.latency, 99)),
-			"max_ms":   durationMillis(pct(snapshot.latency, 100)),
+			"max_ms":   durationMillis(snapshot.maxLatency.Round(time.Millisecond)),
 			"statuses": snapshot.statuses,
 		})
 	}
@@ -104,7 +119,7 @@ func (r *registry) emit(events *eventWriter) {
 func (r *registry) print(w io.Writer) {
 	for _, m := range r.snapshots() {
 		fmt.Fprintf(w, "%-22s count=%-6d errors=%-5d p50=%-8s p95=%-8s p99=%-8s max=%-8s statuses=%v\n",
-			m.name, m.count, m.errors, pct(m.latency, 50), pct(m.latency, 95), pct(m.latency, 99), pct(m.latency, 100), m.statuses)
+			m.name, m.count, m.errors, pct(m.latency, 50), pct(m.latency, 95), pct(m.latency, 99), m.maxLatency.Round(time.Millisecond), m.statuses)
 	}
 }
 

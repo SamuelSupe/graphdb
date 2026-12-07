@@ -11,17 +11,6 @@ type TenantConfigResponse struct {
 	Config     storage.TenantConfig `json:"config"`
 }
 
-func (s *Server) tenantConfig(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		s.getTenantConfig(w, r)
-	case http.MethodPut:
-		s.putTenantConfig(w, r)
-	default:
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-	}
-}
-
 func (s *Server) getTenantConfig(w http.ResponseWriter, r *http.Request) {
 	tenantID, ok := tenantFromRequest(w, r)
 	if !ok {
@@ -72,6 +61,10 @@ func (s *Server) getBackupAutomation(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) resetBackupAutomation(w http.ResponseWriter, r *http.Request) {
+	if !s.writeAllowed() {
+		writeError(w, http.StatusMethodNotAllowed, "backup automation reset is disabled in reader mode")
+		return
+	}
 	tenant, ok := tenantFromRequest(w, r)
 	if !ok {
 		return

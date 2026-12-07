@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"slices"
 	"sort"
 )
 
@@ -84,11 +85,22 @@ func (g *Graph) KindCount(kind string) int {
 	return g.kindCounts[kind]
 }
 
+func (g *Graph) HasKindIndex() bool {
+	return g.kindEntityIDs.Len() > 0
+}
+
 func (g *Graph) matchCandidates(kind string, filters Fields) []Entity {
-	if kind == "" || len(filters) == 0 {
+	if kind == "" {
 		return g.allEntities()
 	}
 	var best *ShardedMap[struct{}]
+	if g.kindEntityIDs.Len() > 0 {
+		kindIDs := g.kindEntityIDs.At(kind)
+		if kindIDs == nil {
+			return nil
+		}
+		best = kindIDs
+	}
 	for field, value := range filters {
 		key, ok := ScalarIndexKey(value)
 		if !ok {
@@ -132,12 +144,63 @@ func (g *Graph) Neighbors(entityID, direction, relationType string) []Neighbor {
 }
 
 func (g *Graph) FilteredNeighbors(entityID, direction string, relationTypes map[string]struct{}, nodeKinds []string, impact bool, charge func() error) ([]Neighbor, error) {
+	refs, err := g.filteredNeighborRefs(entityID, direction, relationTypes, nodeKinds, impact, charge)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]Neighbor, 0, len(refs))
+	for _, ref := range refs {
+		edge := g.Edges.At(ref.edgeID)
+		entity := g.Entities.At(ref.entityID)
+		results = append(results, Neighbor{Entity: copyEntity(entity), Edge: copyEdge(edge), Direction: ref.direction})
+	}
+	return results, nil
+}
+
+// VisitFilteredNeighborIDs visits matching neighbors in deterministic
+// (edgeID, entityID, direction) order without deep-copying entities or edges.
+func (g *Graph) VisitFilteredNeighborIDs(entityID, direction string, relationTypes map[string]struct{}, nodeKinds []string, impact bool, charge func() error, visit func(entityID, edgeID string) (bool, error)) error {
+	refs, err := g.filteredNeighborRefs(entityID, direction, relationTypes, nodeKinds, impact, charge)
+	if err != nil {
+		return err
+	}
+	for _, ref := range refs {
+		more, err := visit(ref.entityID, ref.edgeID)
+		if err != nil || !more {
+			return err
+		}
+	}
+	return nil
+}
+
+// VisitFilteredNeighborsBorrowed visits matching neighbors in deterministic
+// (edgeID, entityID, direction) order without deep-copying entities or edges.
+// Callers must treat the provided Entity and Edge as read-only and copy them
+// before retaining or mutating them.
+func (g *Graph) VisitFilteredNeighborsBorrowed(entityID, direction string, relationTypes map[string]struct{}, nodeKinds []string, impact bool, charge func() error, visit func(entity Entity, edge Edge, direction string) (bool, error)) error {
+	refs, err := g.filteredNeighborRefs(entityID, direction, relationTypes, nodeKinds, impact, charge)
+	if err != nil {
+		return err
+	}
+	for _, ref := range refs {
+		edge := g.Edges.At(ref.edgeID)
+		entity := g.Entities.At(ref.entityID)
+		more, err := visit(entity, edge, ref.direction)
+		if err != nil || !more {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *Graph) filteredNeighborRefs(entityID, direction string, relationTypes map[string]struct{}, nodeKinds []string, impact bool, charge func() error) ([]neighborRef, error) {
 	if direction == "" {
 		direction = "both"
 	}
-	refs := make([]neighborRef, 0)
+	refs := make([]neighborRef, 0, min(g.NeighborScanSize(entityID, direction), 256))
+	checkKind := len(nodeKinds) > 0
 	if direction == "out" || direction == "both" {
-		for edgeID := range g.out.At(entityID) {
+		for edgeID := range g.out.At(entityID).Keys() {
 			if charge != nil {
 				if err := charge(); err != nil {
 					return nil, err
@@ -147,18 +210,19 @@ func (g *Graph) FilteredNeighbors(entityID, direction string, relationTypes map[
 			if !neighborRelationAllowed(edge.Type, relationTypes) || !neighborImpactAllowed(g, edge.Type, "out", impact) {
 				continue
 			}
-			neighbor, ok := g.Entities.Get(edge.To)
-			if !ok {
+			if checkKind {
+				neighbor, ok := g.Entities.Get(edge.To)
+				if !ok || !neighborKindAllowed(neighbor.Kind, nodeKinds) {
+					continue
+				}
+			} else if !g.Entities.Has(edge.To) {
 				continue
 			}
-			if !neighborKindAllowed(neighbor.Kind, nodeKinds) {
-				continue
-			}
-			refs = append(refs, neighborRef{edgeID: edge.ID, entityID: neighbor.ID, direction: "out"})
+			refs = append(refs, neighborRef{edgeID: edge.ID, entityID: edge.To, direction: "out"})
 		}
 	}
 	if direction == "in" || direction == "both" {
-		for edgeID := range g.in.At(entityID) {
+		for edgeID := range g.in.At(entityID).Keys() {
 			if charge != nil {
 				if err := charge(); err != nil {
 					return nil, err
@@ -168,32 +232,19 @@ func (g *Graph) FilteredNeighbors(entityID, direction string, relationTypes map[
 			if !neighborRelationAllowed(edge.Type, relationTypes) || !neighborImpactAllowed(g, edge.Type, "in", impact) {
 				continue
 			}
-			neighbor, ok := g.Entities.Get(edge.From)
-			if !ok {
+			if checkKind {
+				neighbor, ok := g.Entities.Get(edge.From)
+				if !ok || !neighborKindAllowed(neighbor.Kind, nodeKinds) {
+					continue
+				}
+			} else if !g.Entities.Has(edge.From) {
 				continue
 			}
-			if !neighborKindAllowed(neighbor.Kind, nodeKinds) {
-				continue
-			}
-			refs = append(refs, neighborRef{edgeID: edge.ID, entityID: neighbor.ID, direction: "in"})
+			refs = append(refs, neighborRef{edgeID: edge.ID, entityID: edge.From, direction: "in"})
 		}
 	}
-	sort.Slice(refs, func(i, j int) bool {
-		if refs[i].edgeID == refs[j].edgeID {
-			if refs[i].entityID == refs[j].entityID {
-				return refs[i].direction < refs[j].direction
-			}
-			return refs[i].entityID < refs[j].entityID
-		}
-		return refs[i].edgeID < refs[j].edgeID
-	})
-	results := make([]Neighbor, 0, len(refs))
-	for _, ref := range refs {
-		edge := g.Edges.At(ref.edgeID)
-		entity := g.Entities.At(ref.entityID)
-		results = append(results, Neighbor{Entity: copyEntity(entity), Edge: copyEdge(edge), Direction: ref.direction})
-	}
-	return results, nil
+	slices.SortFunc(refs, compareNeighborRef)
+	return refs, nil
 }
 
 type neighborRef struct {
@@ -215,7 +266,7 @@ func fieldsMatch(fields Fields, filters Fields) bool {
 // VisitOutEdges visits the adjacency index without materializing neighboring entities.
 // The caller must use an immutable query snapshot, like other graph read methods.
 func (g *Graph) VisitOutEdges(id string, visit func(Edge) (bool, error)) error {
-	for edgeID := range g.out.At(id) {
+	for edgeID := range g.out.At(id).Keys() {
 		edge, ok := g.Edges.Get(edgeID)
 		if !ok {
 			continue

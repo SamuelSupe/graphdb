@@ -8,14 +8,12 @@ import (
 	"sort"
 	"strings"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/query"
-
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
-	"github.com/apache/arrow-go/v18/parquet/pqarrow"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/query"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 )
 
 const (
@@ -124,45 +122,45 @@ func (s *TenantStore) parquetSecondaryIndexUnchanged(ctx context.Context, key st
 }
 
 func marshalParquetSecondaryIndex(ctx context.Context, index SecondaryIndex) ([]byte, error) {
-	schema := parquetSecondaryIndexArrowSchema()
-	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
-	defer builder.Release()
-
+	updatedAt := parquetio.FormatTime(index.UpdatedAt)
 	values := make([]string, 0, len(index.Values))
 	for value := range index.Values {
 		values = append(values, value)
 	}
 	sort.Strings(values)
-	for _, value := range values {
-		ids := append([]string(nil), index.Values[value]...)
-		sort.Strings(ids)
-		for _, id := range ids {
-			builder.Field(parquetSecondaryColumnTenantID).(*array.StringBuilder).Append(index.TenantID)
-			builder.Field(parquetSecondaryColumnKind).(*array.StringBuilder).Append(index.Kind)
-			builder.Field(parquetSecondaryColumnField).(*array.StringBuilder).Append(index.Field)
-			builder.Field(parquetSecondaryColumnUnique).(*array.BooleanBuilder).Append(index.Unique)
-			builder.Field(parquetSecondaryColumnVersion).(*array.Int64Builder).Append(index.Version)
-			builder.Field(parquetSecondaryColumnUpdatedAt).(*array.StringBuilder).Append(formatParquetTime(index.UpdatedAt))
-			builder.Field(parquetSecondaryColumnValue).(*array.StringBuilder).Append(value)
-			builder.Field(parquetSecondaryColumnEntityID).(*array.StringBuilder).Append(id)
-		}
-	}
-	record := builder.NewRecordBatch()
-	defer record.Release()
-	table := array.NewTableFromRecords(schema, []arrow.RecordBatch{record})
-	defer table.Release()
 
-	var buf bytes.Buffer
-	rowGroupSize := table.NumRows()
-	if rowGroupSize < 1 {
-		rowGroupSize = 1
-	}
-	writerProps := parquetDataWriterProperties(schema)
-	arrowProps := pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema(), pqarrow.WithAllocator(memory.DefaultAllocator))
-	if err := pqarrow.WriteTable(table, &buf, rowGroupSize, writerProps, arrowProps); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), objectContextErr(ctx)
+	return parquetio.WriteRecordTable(ctx, parquetSecondaryIndexArrowSchema(), cachedParquetSecondaryIndexWriterProps, false, func(builder *array.RecordBuilder) error {
+		bTenantID := builder.Field(parquetSecondaryColumnTenantID).(*array.StringBuilder)
+		bKind := builder.Field(parquetSecondaryColumnKind).(*array.StringBuilder)
+		bField := builder.Field(parquetSecondaryColumnField).(*array.StringBuilder)
+		bUnique := builder.Field(parquetSecondaryColumnUnique).(*array.BooleanBuilder)
+		bVersion := builder.Field(parquetSecondaryColumnVersion).(*array.Int64Builder)
+		bUpdatedAt := builder.Field(parquetSecondaryColumnUpdatedAt).(*array.StringBuilder)
+		bValue := builder.Field(parquetSecondaryColumnValue).(*array.StringBuilder)
+		bEntityID := builder.Field(parquetSecondaryColumnEntityID).(*array.StringBuilder)
+
+		var ids []string
+		for _, value := range values {
+			rawIDs := index.Values[value]
+			if index.hashCanonical {
+				ids = rawIDs
+			} else {
+				ids = append(ids[:0], rawIDs...)
+				sort.Strings(ids)
+			}
+			for _, id := range ids {
+				bTenantID.Append(index.TenantID)
+				bKind.Append(index.Kind)
+				bField.Append(index.Field)
+				bUnique.Append(index.Unique)
+				bVersion.Append(index.Version)
+				bUpdatedAt.Append(updatedAt)
+				bValue.Append(value)
+				bEntityID.Append(id)
+			}
+		}
+		return nil
+	})
 }
 
 func decodeParquetSecondaryIndex(ctx context.Context, data []byte, tenantID string, kind string, field string, version int64, unique bool) (SecondaryIndex, error) {
@@ -170,7 +168,7 @@ func decodeParquetSecondaryIndex(ctx context.Context, data []byte, tenantID stri
 }
 
 func decodeParquetSecondaryIndexReader(ctx context.Context, source parquet.ReaderAtSeeker, tenantID string, kind string, field string, version int64, unique bool) (SecondaryIndex, error) {
-	table, release, err := readParquetTableReader(ctx, source)
+	table, release, err := parquetio.ReadTableReader(ctx, source)
 	if err != nil {
 		return SecondaryIndex{}, err
 	}
@@ -195,35 +193,35 @@ func decodeParquetSecondaryIndexReader(ctx context.Context, source parquet.Reade
 		if record.NumCols() < int64(parquetSecondaryColumnEntityID+1) {
 			return SecondaryIndex{}, fmt.Errorf("parquet secondary record has %d columns, want at least %d", record.NumCols(), parquetSecondaryColumnEntityID+1)
 		}
-		tenantColumn, err := parquetStringColumn(record, parquetSecondaryColumnTenantID, "tenant_id")
+		tenantColumn, err := parquetio.StringColumn(record, parquetSecondaryColumnTenantID, "tenant_id")
 		if err != nil {
 			return SecondaryIndex{}, err
 		}
-		kindColumn, err := parquetStringColumn(record, parquetSecondaryColumnKind, "kind")
+		kindColumn, err := parquetio.StringColumn(record, parquetSecondaryColumnKind, "kind")
 		if err != nil {
 			return SecondaryIndex{}, err
 		}
-		fieldColumn, err := parquetStringColumn(record, parquetSecondaryColumnField, "field")
+		fieldColumn, err := parquetio.StringColumn(record, parquetSecondaryColumnField, "field")
 		if err != nil {
 			return SecondaryIndex{}, err
 		}
-		uniqueColumn, err := parquetBoolColumn(record, parquetSecondaryColumnUnique, "unique")
+		uniqueColumn, err := parquetio.BoolColumn(record, parquetSecondaryColumnUnique, "unique")
 		if err != nil {
 			return SecondaryIndex{}, err
 		}
-		versionColumn, err := parquetInt64Column(record, parquetSecondaryColumnVersion, "version")
+		versionColumn, err := parquetio.Int64Column(record, parquetSecondaryColumnVersion, "version")
 		if err != nil {
 			return SecondaryIndex{}, err
 		}
-		updatedAtColumn, err := parquetStringColumn(record, parquetSecondaryColumnUpdatedAt, "updated_at")
+		updatedAtColumn, err := parquetio.StringColumn(record, parquetSecondaryColumnUpdatedAt, "updated_at")
 		if err != nil {
 			return SecondaryIndex{}, err
 		}
-		valueColumn, err := parquetStringColumn(record, parquetSecondaryColumnValue, "value")
+		valueColumn, err := parquetio.StringColumn(record, parquetSecondaryColumnValue, "value")
 		if err != nil {
 			return SecondaryIndex{}, err
 		}
-		entityIDColumn, err := parquetStringColumn(record, parquetSecondaryColumnEntityID, "entity_id")
+		entityIDColumn, err := parquetio.StringColumn(record, parquetSecondaryColumnEntityID, "entity_id")
 		if err != nil {
 			return SecondaryIndex{}, err
 		}
@@ -231,7 +229,9 @@ func decodeParquetSecondaryIndexReader(ctx context.Context, source parquet.Reade
 			rowTenant := tenantColumn.Value(i)
 			if rowTenant != "" {
 				if index.TenantID == "" || index.TenantID == tenantID {
-					index.TenantID = rowTenant
+					if index.TenantID != rowTenant {
+						index.TenantID = strings.Clone(rowTenant)
+					}
 				} else if index.TenantID != rowTenant {
 					return SecondaryIndex{}, fmt.Errorf("parquet secondary index tenant mismatch")
 				}
@@ -239,7 +239,9 @@ func decodeParquetSecondaryIndexReader(ctx context.Context, source parquet.Reade
 			rowKind := kindColumn.Value(i)
 			if rowKind != "" {
 				if index.Kind == "" || index.Kind == kind {
-					index.Kind = rowKind
+					if index.Kind != rowKind {
+						index.Kind = strings.Clone(rowKind)
+					}
 				} else if index.Kind != rowKind {
 					return SecondaryIndex{}, fmt.Errorf("parquet secondary index kind mismatch")
 				}
@@ -247,7 +249,9 @@ func decodeParquetSecondaryIndexReader(ctx context.Context, source parquet.Reade
 			rowField := fieldColumn.Value(i)
 			if rowField != "" {
 				if index.Field == "" || index.Field == field {
-					index.Field = rowField
+					if index.Field != rowField {
+						index.Field = strings.Clone(rowField)
+					}
 				} else if index.Field != rowField {
 					return SecondaryIndex{}, fmt.Errorf("parquet secondary index field mismatch")
 				}
@@ -262,15 +266,16 @@ func decodeParquetSecondaryIndexReader(ctx context.Context, source parquet.Reade
 				}
 			}
 			if index.UpdatedAt.IsZero() {
-				index.UpdatedAt = parseParquetTime(updatedAtColumn.Value(i))
+				index.UpdatedAt = parquetio.ParseTime(updatedAtColumn.Value(i))
 			}
-			value := valueColumn.Value(i)
-			index.Values[value] = append(index.Values[value], entityIDColumn.Value(i))
+			value := strings.Clone(valueColumn.Value(i))
+			index.Values[value] = append(index.Values[value], strings.Clone(entityIDColumn.Value(i)))
 		}
 	}
 	for value := range index.Values {
 		sort.Strings(index.Values[value])
 	}
+	index.hashCanonical = true
 	return index, nil
 }
 
@@ -282,18 +287,18 @@ func (l *PersistedIndexLookup) ScanFieldIndex(ctx context.Context, kind string, 
 	if !ok || specFormat(spec.Format) != IndexFormatParquet {
 		return nil, false, nil
 	}
-	index, ok, err := l.Store.loadParquetSecondaryIndexObject(ctx, l.TenantID, l.Version, spec)
+	postings, ok, err := l.fieldPostings(ctx, spec, IndexObject{}, false)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, false, err
 		}
 		return nil, false, nil
 	}
-	if !ok || !indexTenantMatches(index.TenantID, l.TenantID) || !fieldIndexMatchesCatalog(index, spec, l.Version) {
+	if !ok {
 		return nil, false, nil
 	}
-	out := make(map[string][]string, len(index.Values))
-	for value, ids := range index.Values {
+	out := make(map[string][]string, len(postings))
+	for value, ids := range postings {
 		out[value] = append([]string(nil), ids...)
 	}
 	return out, true, nil
@@ -319,7 +324,7 @@ func (l *PersistedIndexLookup) ScanFieldIndexWithFilters(ctx context.Context, ki
 	}
 	out := map[string][]string{}
 	for _, object := range uniqueIndexObjects(objects) {
-		index, ok, err := l.Store.loadParquetSecondaryIndexShardObject(ctx, l.TenantID, l.Version, spec, object)
+		postings, ok, err := l.fieldPostings(ctx, spec, object, true)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, false, err
@@ -329,7 +334,7 @@ func (l *PersistedIndexLookup) ScanFieldIndexWithFilters(ctx context.Context, ki
 		if !ok {
 			return l.ScanFieldIndex(ctx, kind, field)
 		}
-		for value, ids := range index.Values {
+		for value, ids := range postings {
 			out[value] = append(out[value], ids...)
 		}
 	}
@@ -402,7 +407,7 @@ func (s *TenantStore) loadParquetSecondaryIndexObjectByObject(ctx context.Contex
 		if err == nil {
 			index.cacheVerified = secondaryIndexObjectMatches(index, tenantID, version, spec, object.ContentHash)
 		}
-		return index, true, err
+		return index, err == nil, err
 	}
 	data, meta, err := s.Objects.GetWithMeta(ctx, object.Key)
 	if errors.Is(err, ErrNotFound) {
@@ -634,8 +639,8 @@ func sortedIndexObjects(objects map[string]IndexObject) []IndexObject {
 	return out
 }
 
-func parquetSecondaryIndexArrowSchema() *arrow.Schema {
-	return arrow.NewSchema([]arrow.Field{
+var (
+	cachedParquetSecondaryIndexSchema = arrow.NewSchema([]arrow.Field{
 		{Name: "tenant_id", Type: arrow.BinaryTypes.String, Nullable: false},
 		{Name: "kind", Type: arrow.BinaryTypes.String, Nullable: false},
 		{Name: "field", Type: arrow.BinaryTypes.String, Nullable: false},
@@ -645,10 +650,8 @@ func parquetSecondaryIndexArrowSchema() *arrow.Schema {
 		{Name: "value", Type: arrow.BinaryTypes.String, Nullable: false},
 		{Name: "entity_id", Type: arrow.BinaryTypes.String, Nullable: false},
 	}, nil)
-}
-
-func parquetSecondaryIndexSchemaHash() string {
-	return objectSchemaHash([]string{
+	cachedParquetSecondaryIndexWriterProps = parquetio.DataWriterProperties(cachedParquetSecondaryIndexSchema)
+	cachedParquetSecondaryIndexSchemaHash  = objectSchemaHash([]string{
 		"tenant_id",
 		"kind",
 		"field",
@@ -659,22 +662,14 @@ func parquetSecondaryIndexSchemaHash() string {
 		"entity_id",
 		parquetSecondaryIndexCodec,
 	})
+)
+
+func parquetSecondaryIndexArrowSchema() *arrow.Schema {
+	return cachedParquetSecondaryIndexSchema
 }
 
-func parquetBoolColumn(record arrow.RecordBatch, index int, name string) (*array.Boolean, error) {
-	column, ok := record.Column(index).(*array.Boolean)
-	if !ok {
-		return nil, fmt.Errorf("parquet column %q has unexpected type", name)
-	}
-	return column, nil
-}
-
-func parquetFloat64Column(record arrow.RecordBatch, index int, name string) (*array.Float64, error) {
-	column, ok := record.Column(index).(*array.Float64)
-	if !ok {
-		return nil, fmt.Errorf("parquet column %q has unexpected type", name)
-	}
-	return column, nil
+func parquetSecondaryIndexSchemaHash() string {
+	return cachedParquetSecondaryIndexSchemaHash
 }
 
 func secondaryIndexLookupKeys(value any) ([]string, bool) {

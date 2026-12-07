@@ -1,6 +1,6 @@
 # GGraphDB Python SDK
 
-Version **2.4.4**, matching the [server release](../../docs/validation-v2.4.4.md).
+Version **2.7.3**, matching the [server release](../../release/local-disk.md).
 
 Install locally:
 
@@ -25,5 +25,7 @@ result = client.commit({
 `client.ingest()` waits for `committed`; use `client.submit_ingest()` plus
 `client.get_ingest_status()` or `client.wait_ingest()` for the default
 asynchronous WAL path.
+
+Consume query, GQL, entity, edge and snapshot streams to the end. A missing final completion marker raises `EOFError`. Iteration yields a terminal error frame and then raises `GraphDBAPIError`. Closing early cancels consumption.
 
 See [../../docs/user/sdk.md](../../docs/user/sdk.md) for the full user guide.

@@ -4,8 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"go.opentelemetry.io/otel/attribute"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
@@ -16,6 +17,8 @@ const (
 	TenantStatusDeleted      = "deleted"
 	TenantStatusInitializing = "initializing"
 )
+
+var ErrTenantMetadataMissing = errors.New("tenant management metadata missing")
 
 type TenantMetadata struct {
 	TenantID    string            `json:"tenant_id"`
@@ -265,9 +268,16 @@ func (s *TenantStore) SetTenantStatus(ctx context.Context, tenantID string, stat
 		return TenantInfo{}, fmt.Errorf("%w: unsupported tenant status %q", ErrInvalidArgument, status)
 	}
 
-	if status != TenantStatusActive && s.ingestBarrier != nil {
-		if err := s.ingestBarrier(ctx, tenantID); err != nil {
+	if status != TenantStatusActive {
+		resume, err := s.pauseLocalIngest(ctx, tenantID)
+		if err != nil {
 			return TenantInfo{}, err
+		}
+		defer resume()
+		if s.localFileStore() == nil && s.ingestBarrier != nil {
+			if err := s.ingestBarrier(ctx, tenantID); err != nil {
+				return TenantInfo{}, err
+			}
 		}
 	}
 	info, err := s.mutateTenantMetadata(ctx, tenantID, true, func(metadata *TenantMetadata) {
@@ -444,17 +454,11 @@ func (s *TenantStore) purgeTenantLocked(
 	if err := s.releaseWriterLeaseForPurge(ctx, tenantID); err != nil {
 		return report, err
 	}
-	s.deleteWriteCache(tenantID)
-	s.deleteCachedTenantMetadata(tenantID)
-	s.deleteCachedTenantConfig(tenantID)
-	s.deleteCachedSourcePolicy(tenantID)
-	s.deleteCachedIndexCatalog(tenantID)
+	s.invalidateTenantState(tenantID)
 	s.deleteCachedWriterLease(tenantID)
-	s.deleteCachedTenantPurgeTombstone(tenantID)
-	s.clearObjectKeyPrefix(s.tenantObjectPrefix(tenantID))
-	if cache := FindWriterObjectCache(s.Objects); cache != nil {
-		cache.ClearPrefix(s.tenantObjectPrefix(tenantID))
-	}
+	s.queryMu.Lock()
+	delete(s.queryUnavailable, tenantID)
+	s.queryMu.Unlock()
 	return report, nil
 }
 
@@ -752,6 +756,9 @@ func (s *TenantStore) tenantMetadataStatus(ctx context.Context, tenantID string)
 }
 
 func (s *TenantStore) getTenantMetadataForStatus(ctx context.Context, tenantID string) (TenantMetadata, bool, ObjectMeta, error) {
+	if IsReplicatedContext(ctx) {
+		return s.getTenantMetadataWithMeta(ctx, tenantID)
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return TenantMetadata{}, false, ObjectMeta{}, err
@@ -779,7 +786,9 @@ func (s *TenantStore) getTenantMetadataForStatus(ctx context.Context, tenantID s
 }
 
 func (s *TenantStore) getTenantMetadataWithMetaFresh(ctx context.Context, tenantID string) (TenantMetadata, bool, ObjectMeta, error) {
-	s.clearWriterObjectKey(s.tenantMetadataKey(tenantID))
+	if s.localFileStore() == nil {
+		s.clearWriterObjectKey(s.tenantMetadataKey(tenantID))
+	}
 	return s.getTenantMetadataWithMeta(ctx, tenantID)
 }
 
@@ -797,17 +806,6 @@ func (s *TenantStore) tenantInfoFromMetadata(ctx context.Context, metadata Tenan
 		return TenantInfo{}, err
 	}
 	return tenantInfoWithManifest(metadata, manifest, exists), nil
-}
-
-func tenantInfoWithManifest(metadata TenantMetadata, manifest Manifest, exists bool) TenantInfo {
-	return TenantInfo{
-		TenantMetadata:   metadata,
-		ManifestVersion:  manifest.Version,
-		SnapshotVersion:  manifest.SnapshotVersion,
-		CommitTailLength: manifestCommitTailLength(manifest),
-		Exists:           exists,
-		LastUpdatedAt:    manifest.UpdatedAt,
-	}
 }
 
 func (s *TenantStore) tenantPrefixExists(ctx context.Context, tenantID string) (bool, error) {
@@ -932,4 +930,15 @@ func cloneAnyMap(in map[string]any) map[string]any {
 		out[key] = value
 	}
 	return out
+}
+
+func tenantInfoWithManifest(metadata TenantMetadata, manifest Manifest, exists bool) TenantInfo {
+	return TenantInfo{
+		TenantMetadata:   metadata,
+		ManifestVersion:  manifest.Version,
+		SnapshotVersion:  manifest.SnapshotVersion,
+		CommitTailLength: manifestCommitTailLength(manifest),
+		Exists:           exists,
+		LastUpdatedAt:    manifest.UpdatedAt,
+	}
 }

@@ -18,31 +18,48 @@ const (
 )
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, value any, maxBytes int64) (ok bool) {
-	_, span := startAPIPhase(r.Context(), "decode_request", traceRequestAttributes(r, maxBytes)...)
+	_, span := startAPIPhase(r.Context(), "decode_request")
 	var spanErr error
-	defer func() {
-		if span != nil {
+	if span != nil {
+		span.SetAttributes(traceRequestAttributes(r, maxBytes)...)
+		defer func() {
 			span.SetAttributes(attribute.Bool("graphdb.request.decoded", ok))
-		}
-		endHTTPSpan(span, spanErr)
-	}()
+			endHTTPSpan(span, spanErr)
+		}()
+	}
+	ok, spanErr = decodeSingleJSON(w, r, value, maxBytes, false)
+	return ok
+}
+
+func decodeOptionalJSONBody(w http.ResponseWriter, r *http.Request, value any, maxBytes int64) (ok bool) {
+	if r.Body == nil || r.ContentLength == 0 {
+		return true
+	}
+	ok, _ = decodeSingleJSON(w, r, value, maxBytes, true)
+	return ok
+}
+
+func decodeSingleJSON(w http.ResponseWriter, r *http.Request, value any, maxBytes int64, optional bool) (bool, error) {
+	if r.Body == nil {
+		r.Body = http.NoBody
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	decoder := json.NewDecoder(r.Body)
 	if err := decoder.Decode(value); err != nil {
-		spanErr = writeDecodeError(w, r, err)
-		return false
+		if optional && errors.Is(err, io.EOF) {
+			return true, nil
+		}
+		return false, writeDecodeError(w, r, err)
 	}
 	var extra any
 	if err := decoder.Decode(&extra); err != io.EOF {
 		if err == nil {
-			spanErr = traceError("request body contains multiple JSON documents")
 			writeError(w, http.StatusBadRequest, "request body must contain a single JSON document")
-			return false
+			return false, traceError("request body contains multiple JSON documents")
 		}
-		spanErr = writeDecodeError(w, r, err)
-		return false
+		return false, writeDecodeError(w, r, err)
 	}
-	return true
+	return true, nil
 }
 
 func traceRequestAttributes(r *http.Request, maxBytes int64) []attribute.KeyValue {

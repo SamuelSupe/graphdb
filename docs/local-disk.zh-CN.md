@@ -2,7 +2,7 @@
 
 [English](local-disk.md)
 
-适用于 **GGraphDB 2.4.4**；发行资格见[版本验证](validation-v2.4.4.md)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.7.3**；发行资格见[版本验证](release-checklist.md#273-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
 
 默认单机部署采用单进程、多租户并发读写。`GRAPHDB_DATA_DIR` 保存图数据、控制元数据、后台任务
 及本地备份，运行时无需 PostgreSQL 或远端在线存储。可选的
@@ -10,11 +10,13 @@
 
 本文描述本地存储与单机路径。同一发行程序还支持独立的 [Raft 副本](raft-ha.zh-CN.md) 和[租户分片](sharding.zh-CN.md)；复制持久化、管理、恢复及滚动升级须遵循对应契约。
 
+Raft 快照捕获和安装使用带归属标记的本地临时目录。中断后，下次独占打开数据目录时会自动清理这些目录并释放硬链接。旧版遗留的无标记目录需离线核实归属后再手动清理。
+
 2.3.4 起：数据根以上的父目录允许为符号链接，例如 macOS `/tmp` 和 Linux 挂载别名；数据根本身及内部受管理路径仍要求为真实目录。创建目录后仍同步其父目录，保留持久化屏障。
 
 租户 ID 保留大小写。在不区分大小写的文件系统上，仅大小写不同的两个 ID 无法共存，2.3.10 起文件层按目录实际拼写拒绝别名，包括没有租户身份字段的 legacy 记录。文件系统大小写能力只检测一次；区分大小写的卷沿用原有查找路径。需要两者共存时使用区分大小写的卷。
 
-2.3.4 起：普通 JSON 快照导出在不可变读取视图内逐条编码，不再复制整份 snapshot 或构建完整响应的 JSON 缓冲区，但仍需物化整图。大租户优先使用 NDJSON 快照接口，并确认最后的 `done:true`；缺少标记表示导出未完成。持续输出的流在每次批量 flush 时续期 10 分钟写入预算，不再按连接总时长限制为 10 分钟。
+2.3.4 起：普通 JSON 快照导出在不可变读取视图内逐条编码，不再复制整份 snapshot 或构建完整响应的 JSON 缓冲区，但仍需物化整图。大租户优先使用 NDJSON 快照接口，并确认最后的 `done:true`；缺少标记表示导出未完成。每个流的写入截止时间固定为流开始后的 10 分钟。
 
 ## 配置
 
@@ -25,8 +27,9 @@
 | `GRAPHDB_MODE` | 仅支持 `all` |
 | `GRAPHDB_STORAGE` | 仅支持 `local` |
 | `GRAPHDB_COORDINATION` | 仅支持 `local`，拒绝 PostgreSQL 配置 |
-| `GRAPHDB_INGEST_MODE` | 默认 `direct`，可选 `wal` |
+| `GRAPHDB_INGEST_MODE` | `graphdb serve` 默认 `direct`，单机 Compose 默认 `wal` |
 | `GRAPHDB_INGEST_WAL_DURABILITY` | 默认 `sync`，持久化确认前执行 fsync |
+| `GRAPHDB_INGEST_FLUSH_INTERVAL` | 默认 `10s`，单机 Compose 可传入 `500ms` 等覆盖值 |
 | `GRAPHDB_INGEST_WAL_DIR` | 默认 `<data-dir>/wal/ingest` |
 | `GRAPHDB_READER_CACHE_MAX_BYTES` | 默认 512 MiB |
 | `GRAPHDB_READER_CACHE_MAX_TENANTS` | 默认 64 |
@@ -43,7 +46,7 @@
 
 普通启动不再全盘扫描历史临时文件和空目录，但仍执行目录锁、未完成恢复检查、租户恢复、复制日志恢复和已配置的 WAL 校验。服务通过 `startup_cleanup_skipped`（`reason=offline_maintenance`）记录这一行为。历史残留改为在停止单机服务后，使用相同的 `GRAPHDB_DATA_DIR` 执行 `graphdb cleanup-storage`；命令持有正常独占锁，拒绝 Raft 目录，保留正式 Parquet 对象，继续通过 stderr 输出 `startup_cleanup_*` 进度日志，并在扫描操作之间响应取消。正常删除/GC 后的空父目录回收继续生效。
 
-[2.3.0 已包含的完整恢复保护](product-p0-p1-review5-2026-10-03.zh-CN.md)还锁定独立 WAL/Raft 目录，避免在 data 目录空闲时备份活动日志或在恢复续跑时替换它。完整运行状态命令及嵌套目录限制见[产品运维](product-operations.zh-CN.md#完整运行状态灾备)。锁文件保留原 inode，不能手工删除来解除占用。
+[2.3.0 已包含的完整恢复保护](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/product-p0-p1-review5-2026-10-03.zh-CN.md)还锁定独立 WAL/Raft 目录，避免在 data 目录空闲时备份活动日志或在恢复续跑时替换它。完整运行状态命令及嵌套目录限制见[产品运维](product-operations.zh-CN.md#完整运行状态灾备)。锁文件保留原 inode，不能手工删除来解除占用。
 
 ## 持久化和读取
 
@@ -159,6 +162,7 @@ GRAPHDB_MEMORY_LIMIT=7g GOMEMLIMIT=5GiB docker compose up -d
 
 Direct 写入返回已发布结果。WAL 模式下 202 表示持久化接管，尚不等于图版本已提交。
 可轮询响应中的 `status_url`，或使用 `Prefer: wait=committed` 等待终态。
+显式等待跳过常规合批间隔，保留同租户批次顺序与失败重试退避。
 状态地址为 `/v1/ingest/batches/{source}/{collector_id}/{batch_id}`；旧 writer 路由返回 501。
 重启通过原有 WAL 格式恢复已接受请求。
 等待期间若 WAL 服务故障或被强制关闭，等待立即结束并返回服务错误；请求自身取消或超时也会结束等待。
@@ -172,19 +176,23 @@ Direct 写入返回已发布结果。WAL 模式下 202 表示持久化接管，�
 每个 sync 组增加一次边界元数据同步，本补丁不宣称吞吐提升。
 
 Direct/WAL ingest 的 manifest 发布后，索引在进程内按版本顺序追赶；相邻的待执行批次合并为有界增量，
-超过 8192 个变更引用时分批追赶。全进程最多保留 8 项后台索引工作；达到上限后，当前 ingest 在释放租户锁后同步完成索引。
+普通增量超过 8192 个变更引用时分批追赶。全进程最多保留 8 项后台索引工作；达到上限且无法合并时，当前 ingest 在释放租户锁后同步完成索引。
 `committed` 仍表示图数据已经持久化并可读，索引滞后时查询
 使用符合 `min_version` 的图视图。`/v1/commits` 仍等待自身的索引更新，并与 ingest 共用排序链。GC、恢复及目录关闭
 等待相关文件引用释放。进程中断可能留下滞后的索引，但不会丢失已发布的图提交。
 
 本地索引重建进入同一条有序索引发布队列；ingest 可继续发布，后续索引在重建之后追赶。
 任务完成表示已处理其捕获的版本；持续写入时，更新的图头仍可能等待后续索引工作。
-本地 compact 或重建期间，追平工作有界合并需求，不保留中间图，也不预留维护仍需使用的内存；
+本地 compact 或重建期间，以及单机 WAL 批次的图索引估算超过维护预算时，追平工作有界合并需求，
+只保留增量，等前序工作（包括同步索引更新）和构建预算就绪后再加载图；
 队列只保留旧标量值和旧边端点，最多 8192 个变更引用，字节估计上限为 `min(维护预算 / 64, 8MiB)`。
 前序工作和正在进行的本地维护结束后，延迟更新先检查租户的索引 catalog。若 catalog 不存在或已覆盖排队版本，就跳过图加载和构建预算申请。需要追平时，先申请预算，再加载本次发布对应的图。若等待期间新写入增大了图，先释放不足的预算，再按最新估算申请。
 预算等待不持有租户锁或保留中间图，期间继续合并追平需求；超预算的构建独占维护预算。
 取得足够预算后固定输入，对匹配的基准 catalog 增量追平；
-超过上限、schema 变化或基准不匹配时回退全量重建。显式 `/v1/commits` 仍等待自身索引更新。
+单个 WAL 刷新发布的增量超限时通常同步执行增量索引更新。合并增量超限时，
+封存原段和目标 manifest，新发布进入下一段。索引按版本依次原子发布。
+如果写缓存没有对应版本，后台在维护预算内加载该段 manifest，加载期间释放租户锁。
+Schema 变化或基准不匹配也可能需要全量重建。显式 `/v1/commits` 仍等待自身索引更新。
 进程中断后，已配置的自动维护可修复 stale catalog；关闭自动修复时可显式重建。
 副本和远程回填仍保留写入准入屏障。
 
@@ -218,14 +226,14 @@ WAL 绑定的租户代次保存在租户目录之外，并在清空或恢复时�
 
 ## 验证与性能
 
-当前发行范围见 [2.3.0 验证记录](validation-v2.3.0.md)，具体二进制资格以完整发行流程与包内证据为准。[2.1.2 验证记录](validation-v2.1.2.md) 和[写入长尾报告](performance-write-tail.md) 属于旧版；该历史版本的 30 分钟负载提前停止，不计为通过，也不豁免当前发行门禁。
-[2.0 验证报告](performance-v2.0.md)及以下旧版报告仅作历史参考。
+当前发行的工作流和二进制验证范围见[发布验收](release-checklist.md#273-qualification)，完整归档包含该版本的验证记录。[2.1.2 验证记录](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.1.2.md) 和[写入长尾报告](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-write-tail.md) 属于旧版；该历史版本的 30 分钟负载提前停止，不计为通过，也不豁免当前发行门禁。
+[2.0 验证报告](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-v2.0.md)及以下旧版报告仅作历史参考。
 
 日常优化先运行代表性单轮对比，出现明确退化后才定向复测。已有工具
 `scripts/local_disk_optimization.py` 比较优化前后的本地二进制，复用相同停服数据副本，
 覆盖 direct/WAL、混合读写、导出、压缩、备份恢复和进程冷读。
-方法、结果及局限见[本地性能优化记录](performance-local-disk-optimization.md)。
-[第二轮优化记录](performance-local-disk-optimization-2.md)覆盖目录哈希、实体分页、HTTP 编码、
+方法、结果及局限见[本地性能优化记录](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-local-disk-optimization.md)。
+[第二轮优化记录](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-local-disk-optimization-2.md)覆盖目录哈希、实体分页、HTTP 编码、
 Parquet 行组布局和增量索引。
 
 `scripts/release_gate.sh` 包含单元、vet、race、2.x 契约、SDK、direct/WAL HTTP、负载及重启一致性验证。
@@ -306,6 +314,8 @@ compact 的分片快照与兼容全量记录共用原有文件写入限额并行
 仍可由既有读者解码，编码后的文件大小可能不同。装载快照在实体规范化后构建一次实体索引，
 随后只追加边索引，避免再次构建实体索引。
 
+协议 13 的非分片 HA 把新绑定的 WAL 回执保存为稀疏 Parquet。写入时省略全为默认值的列，读取时恢复这些列的类型和默认值，再核验原内容摘要。新版本支持两种布局。恢复含稀疏回执的备份需要支持该布局的版本。租户分片继续使用原有 Parquet 列布局。
+
 `GRAPHDB_MAINTENANCE_MAX_BYTES` 默认为 1 GiB；排队索引图和正在执行的索引/快照共用
 同一预算，队列预留额度直接转入执行。`GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT` 设置
 索引/快照构建并发，默认 `4`，必须为正整数，重启生效；分片编码/写入并发仍为 `4`。
@@ -342,10 +352,12 @@ Raft 应用仍保留每条日志的事务边界。合并减少等待队列中的
 
 GC 每批至多访问 512 个候选，在对象之间检查 50 ms / 16 MiB 预算。旧读视图仍需使用的文件
 延迟到后续批次回收，期间新查询继续进入。大对象可能超时，持续长读可能推迟旧文件回收。指标
-`graphdb_maintenance_phase_seconds` 区分等待、构建、持锁和同步；
+`graphdb_maintenance_phase_seconds` 区分等待、构建、持锁和同步。用直方图的
+`_count{phase="index_deferred_overflow"}` 观察合并分段次数，`_count{phase="index_deferred_rebuild"}`
+观察延迟工作尝试全量重建的次数，`phase="index_deferred_load"` 记录写缓存未命中时加载目标 manifest 的耗时。
 `graphdb_maintenance_estimated_bytes` 显示执行和排队预留，不表示实测 RSS。
 
-详见[版本边界](naming-and-compatibility.zh-CN.md)、[摘要规范](content-hash-v2.md)和[当前发行验证](validation-v2.3.0.md)。
+详见[版本边界](naming-and-compatibility.zh-CN.md)、[摘要规范](content-hash-v2.md)和[当前发行验证](release-checklist.md#273-qualification)。
 
 ## 索引失败与 WAL 准入
 
@@ -376,13 +388,15 @@ compact。已持久化 PREPARED 的组保留原子发布，不能拆开。
 
 范围页必须分两阶段启用：先升级所有读取节点和 Raft 副本，再配置 `GRAPHDB_INDEX_RANGE_PAGES=true` 并重建索引。旧二进制不能安全分页新范围目录。降级前用新二进制关闭该开关，逐租户重建索引并验证，再切换旧程序。详见[实现与启用说明](entity-range-paging-implementation.zh-CN.md)。
 
-### 未发布的审查修正
+### 读视图与维护隔离
 
 sync WAL 每组确认前同步段文件，再原地同步预分配的双槽校验 `.durable` 文件。启动可读取并迁移旧36字节边界。单槽损坏时不会用较旧边界截断不明尾部；已确认帧损坏或两槽均损坏仍拒绝恢复。旧程序不能读取新边界格式，降级前先排空 WAL；备份保留完整目录。只有持有 WAL 目录锁的进程才能清理遗留 marker/checkpoint 临时文件。
 
-checkpoint 按完成字节摊销触发，门槛为待处理字节与一段大小的较大者，不再每128次完成重写整个积压。并发满盘触发按代次合并；逐请求流式写入原 v1 CRC+JSON 格式。恢复仍扫描 WAL，构造 checkpoint 仍占用 WAL 写协程。队列容量必须小于 WAL 总容量减去控制预留。驻留的持久化 PREPARED 计划计入队列压力；已准入的在途 flush 可能超过准入预算，该配置不是进程 RSS 硬上限。关停重试保留退避，延迟背压的样本会按观测窗口过期。
+checkpoint 按完成字节摊销触发，门槛为待处理字节与一段大小的较大者。并发满盘触发按代次合并。启动时逐帧校验 WAL 并建立待决帧的位置索引。运行期间，写协程按 WAL 顺序更新该索引，构造 checkpoint 时只读取已有 checkpoint 和待决请求引用的新帧，再逐请求写入原 v1 CRC+JSON 格式。构造 checkpoint 仍占用写协程。队列容量必须小于 WAL 总容量减去控制预留。驻留的持久化 PREPARED 计划计入队列压力。已准入的在途 flush 可能超过准入预算。关停重试保留退避，延迟背压的样本会按观测窗口过期。
 
-大小写目录检查缓存最多256目录、8MiB，并核验父目录身份、修改时间和大小；逐层 symlink 检查保留。GC 只在一次运行内复用邻接保留集合，根发布时失效；坏 catalog 的索引清理仍报错，但继续独立的快照、任务和死信保留清理。本地手动备份引用的任务元数据与结果不因任务 TTL 删除；HA 排队任务不按任务年龄删除。死信重放的提交前错误保持 pending，租约过期后继续使用同一持久化尝试身份。manifest 修复遇到同版本不同提交 ID 会拒绝猜测；当前提交没有 parent-ID 链，这也不构成孤儿提交已发布的证明。
+独占本地盘上，带数量限制的任务列表缓存终态任务的排序和过滤字段。预热后，列表只解码选中的终态任务详情及仍需核对执行者的活跃任务。冷读仍会扫描任务对象。任务变更、租户恢复和快照安装会使相关缓存失效。
+
+大小写目录检查缓存最多256目录、8MiB，并核验父目录身份、修改时间和大小。缓存中找不到对应拼写时重新列目录；逐层 symlink 检查保留。GC 只在一次运行内复用邻接保留集合，根发布时失效；坏 catalog 的索引清理仍报错，但继续独立的快照、任务和死信保留清理。本地手动备份引用的任务元数据与结果不因任务 TTL 删除；HA 排队任务不按任务年龄删除。死信重放的提交前错误保持 pending，租约过期后继续使用同一持久化尝试身份。manifest 修复遇到同版本不同提交 ID 会拒绝猜测；当前提交没有 parent-ID 链，这也不构成孤儿提交已发布的证明。
 
 被裁剪的远程边页只把有上限的 footer统计（每页最多256KiB）放入现有有界对象缓存，复用重复扫描，不驻留或落盘被丢弃的载荷。
 

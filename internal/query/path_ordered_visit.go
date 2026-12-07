@@ -13,53 +13,87 @@ func visitPathsInIdentityOrder(
 	budget *budget,
 	visit func(graph.Path) error,
 ) (int, error) {
-	root := pendingPath{
-		entityID: start.ID,
-		path:     graph.Path{Entities: []graph.Entity{start}},
-	}
-	if !pathPrefixMatches(root.path, request.Path, false) {
+	if len(request.Path.NodeKinds) > 0 && !pathAllowsKind(start.Kind, request.Path) {
 		return 0, nil
 	}
-	matched := 0
 	depth := normalizedDepth(request.Depth)
-	var walk func(pendingPath, int) (bool, error)
-	walk = func(current pendingPath, level int) (bool, error) {
+	if len(request.Path.Steps) > 0 {
+		if depth < len(request.Path.Steps) {
+			return 0, nil
+		}
+		depth = len(request.Path.Steps)
+	}
+	levelRequests := make([]Request, depth)
+	levelAllowed := make([]map[string]struct{}, depth)
+	for i := 0; i < depth; i++ {
+		levelRequests[i] = requestForPathLevel(request, i)
+		levelAllowed[i] = relationTypeSet(levelRequests[i])
+	}
+	stack := graph.Path{
+		Entities: make([]graph.Entity, 1, depth+1),
+		Edges:    make([]graph.Edge, 0, depth),
+	}
+	copied := make([]bool, 1, depth+1)
+	stack.Entities[0] = start
+	copied[0] = true
+	matched := 0
+	var walk func(string, int) (bool, error)
+	walk = func(entityID string, level int) (bool, error) {
 		if err := budget.check(); err != nil {
 			return false, err
 		}
 		finalLevel := level+1 == depth
-		levelRequest := requestForPathLevel(request, level)
+		levelRequest := levelRequests[level]
+		allowed := levelAllowed[level]
 		processNeighbor := func(neighbor graph.Neighbor) (bool, error) {
 			budget.visited++
-			if pathContainsEntity(current.path, neighbor.Entity.ID) {
+			if pathContainsEntity(stack, neighbor.Entity.ID) {
 				return true, nil
 			}
-			nextPath := clonePath(current.path)
-			nextPath.Entities = append(nextPath.Entities, neighbor.Entity)
-			nextPath.Edges = append(nextPath.Edges, neighbor.Edge)
-			if !pathPrefixMatches(nextPath, request.Path, finalLevel) {
+			if !bfsStepMatches(neighbor.Edge, neighbor.Entity, request.Path, level) {
 				return true, nil
 			}
-			if pathMatches(nextPath, request.Path) {
-				if err := visit(nextPath); err != nil {
-					return false, err
+			endMatches := (len(request.Path.Steps) == 0 || level+1 == len(request.Path.Steps)) &&
+				(request.Path.EndKind == "" || neighbor.Entity.Kind == request.Path.EndKind) &&
+				(len(request.Path.EndWhere) == 0 || entityMatches(&neighbor.Entity, request.Path.EndWhere)) &&
+				entityExprMatches(&neighbor.Entity, request.Path.EndWhereExpr)
+			if finalLevel && !endMatches {
+				return true, nil
+			}
+			stack.Entities = append(stack.Entities, neighbor.Entity)
+			stack.Edges = append(stack.Edges, neighbor.Edge)
+			copied = append(copied, false)
+			keepGoing := true
+			var stepErr error
+			if endMatches {
+				for idx := 1; idx < len(stack.Entities); idx++ {
+					if !copied[idx] {
+						stack.Entities[idx] = graph.CopyEntity(stack.Entities[idx])
+						stack.Edges[idx-1] = graph.CopyEdge(stack.Edges[idx-1])
+						copied[idx] = true
+					}
 				}
-				matched++
-				if maxResults > 0 && matched >= maxResults {
-					return false, nil
+				if err := visit(clonePath(stack)); err != nil {
+					keepGoing = false
+					stepErr = err
+				} else {
+					matched++
+					if maxResults > 0 && matched >= maxResults {
+						keepGoing = false
+					}
 				}
 			}
-			if finalLevel {
-				return true, nil
+			if keepGoing && stepErr == nil && !finalLevel {
+				keepGoing, stepErr = walk(neighbor.Entity.ID, level+1)
 			}
-			return walk(pendingPath{
-				entityID: neighbor.Entity.ID,
-				path:     nextPath,
-			}, level+1)
+			stack.Entities = stack.Entities[:len(stack.Entities)-1]
+			stack.Edges = stack.Edges[:len(stack.Edges)-1]
+			copied = copied[:len(copied)-1]
+			return keepGoing, stepErr
 		}
 		used, err := visitIndexedPathNeighbors(
 			g,
-			current.entityID,
+			entityID,
 			levelRequest,
 			budget,
 			processNeighbor,
@@ -70,20 +104,13 @@ func visitPathsInIdentityOrder(
 		if used {
 			return maxResults <= 0 || matched < maxResults, nil
 		}
-		neighbors, err := neighborsForBudget(
-			g, current.entityID, levelRequest, budget,
-		)
-		if err != nil {
+		if err := visitNeighborsForBudget(
+			g, entityID, levelRequest, allowed, budget, processNeighbor,
+		); err != nil {
 			return false, err
 		}
-		for _, neighbor := range neighbors {
-			keepGoing, err := processNeighbor(neighbor)
-			if err != nil || !keepGoing {
-				return false, err
-			}
-		}
-		return true, nil
+		return maxResults <= 0 || matched < maxResults, nil
 	}
-	_, err := walk(root, 0)
+	_, err := walk(start.ID, 0)
 	return matched, err
 }

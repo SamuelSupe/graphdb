@@ -1,6 +1,7 @@
 package ha
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/sharding"
@@ -24,9 +26,17 @@ type tenantExport struct {
 	view   *storage.ObjectView
 	file   *os.File
 	used   time.Time
+	refs   atomic.Int32
 }
 
-func (e *tenantExport) close() { e.file.Close(); e.view.Close() }
+func (e *tenantExport) retain() { e.refs.Add(1) }
+
+func (e *tenantExport) close() {
+	if e.refs.Add(-1) == 0 {
+		_ = e.file.Close()
+		_ = e.view.Close()
+	}
+}
 
 func (c *Cluster) runExportCleanup(ctx context.Context) {
 	ticker := time.NewTicker(5 * time.Second)
@@ -36,19 +46,51 @@ func (c *Cluster) runExportCleanup(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			type candidate struct {
+				key   string
+				entry *tenantExport
+				used  time.Time
+			}
 			c.exportMu.Lock()
-			c.App.mu.RLock()
+			snapshot := make([]candidate, 0, len(c.exports))
 			for key, entry := range c.exports {
-				owner, err := c.App.ownership(ctx, entry.action.Tenant)
-				if err == nil && (owner.State != "frozen" || owner.MoveID != entry.action.MoveID || owner.Epoch != entry.action.Epoch || time.Since(entry.used) > 5*time.Minute) {
-					entry.close()
-					delete(c.exports, key)
+				snapshot = append(snapshot, candidate{key: key, entry: entry, used: entry.used})
+			}
+			c.exportMu.Unlock()
+			if len(snapshot) == 0 {
+				continue
+			}
+			var stale []candidate
+			c.App.mu.RLock()
+			for _, item := range snapshot {
+				owner, err := c.App.ownership(ctx, item.entry.action.Tenant)
+				if err == nil && (owner.State != "frozen" || owner.MoveID != item.entry.action.MoveID || owner.Epoch != item.entry.action.Epoch || time.Since(item.used) > 5*time.Minute) {
+					stale = append(stale, item)
 				}
 			}
 			c.App.mu.RUnlock()
+			if len(stale) == 0 {
+				continue
+			}
+			var expired []*tenantExport
+			c.exportMu.Lock()
+			for _, item := range stale {
+				if current := c.exports[item.key]; current == item.entry {
+					expired = append(expired, current)
+					delete(c.exports, item.key)
+				}
+			}
 			c.exportMu.Unlock()
+			for _, entry := range expired {
+				entry.close()
+			}
 		}
 	}
+}
+
+type exportBuildFlight struct {
+	done chan struct{}
+	err  error
 }
 
 func (c *Cluster) tenantExport(ctx context.Context, action sharding.Action) (*tenantExport, error) {
@@ -62,104 +104,154 @@ func (c *Cluster) tenantExport(ctx context.Context, action sharding.Action) (*te
 		return nil, fmt.Errorf("source is not frozen for this migration")
 	}
 	key := action.Tenant + "/" + action.MoveID
-	c.exportMu.Lock()
-	if c.exportClosed {
-		c.exportMu.Unlock()
-		return nil, context.Canceled
-	}
-	if cached := c.exports[key]; cached != nil {
-		cached.used = time.Now()
-		c.exportMu.Unlock()
-		return cached, nil
-	}
-	if c.exportBuildSlots == nil {
-		c.exportBuildSlots = make(chan struct{}, 4)
-	}
-	slots := c.exportBuildSlots
-	c.exportMu.Unlock()
-	select {
-	case slots <- struct{}{}:
-		defer func() { <-slots }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	c.exportMu.Lock()
-	cached := c.exports[key]
-	if cached != nil {
-		cached.used = time.Now()
-	}
-	c.exportMu.Unlock()
-	if cached != nil {
-		return cached, nil
-	}
-	finish := c.metrics.Start("migration_export_build")
-	entry, err := c.buildTenantExport(ctx, action)
-	finish(err)
-	if err != nil {
-		return nil, err
-	}
-	c.exportMu.Lock()
-	defer c.exportMu.Unlock()
-	if ctx.Err() != nil || c.exportClosed {
-		entry.close()
-		return nil, errors.Join(ctx.Err(), context.Canceled)
-	}
-	if cached := c.exports[key]; cached != nil {
-		entry.close()
-		cached.used = time.Now()
-		return cached, nil
-	}
-	if len(c.exports) >= 4 {
-		oldest := ""
-		for id, entry := range c.exports {
-			if oldest == "" || entry.used.Before(c.exports[oldest].used) {
-				oldest = id
-			}
-		}
-		c.exports[oldest].close()
-		delete(c.exports, oldest)
-	}
-	if c.exports == nil {
-		c.exports = make(map[string]*tenantExport)
-	}
-	c.exports[key] = entry
-	return entry, nil
-}
-
-// Copy one bounded chunk while pinning its cached file. Builds and network
-// writes run outside exportMu; cleanup can never close a file during ReadAt.
-func (c *Cluster) exportPayload(ctx context.Context, action sharding.Action, manifest bool) (sharding.TransferInfo, []byte, error) {
 	for {
-		if err := ctx.Err(); err != nil {
-			return sharding.TransferInfo{}, nil, err
-		}
-		entry, err := c.tenantExport(ctx, action)
-		if err != nil {
-			return sharding.TransferInfo{}, nil, err
-		}
 		c.exportMu.Lock()
-		if c.exports[action.Tenant+"/"+action.MoveID] != entry {
+		if c.exportClosed {
 			c.exportMu.Unlock()
+			return nil, context.Canceled
+		}
+		if cached := c.exports[key]; cached != nil {
+			cached.used = time.Now()
+			cached.retain()
+			c.exportMu.Unlock()
+			return cached, nil
+		}
+		if flight := c.exportFlights[key]; flight != nil {
+			c.exportMu.Unlock()
+			select {
+			case <-flight.done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			if flight.err != nil {
+				if (errors.Is(flight.err, context.Canceled) || errors.Is(flight.err, context.DeadlineExceeded)) && ctx.Err() == nil {
+					continue
+				}
+				return nil, flight.err
+			}
 			continue
 		}
-		info := entry.info
-		if manifest {
-			c.exportMu.Unlock()
-			return info, nil, nil
+		if c.exportBuildSlots == nil {
+			c.exportBuildSlots = make(chan struct{}, 4)
 		}
-		if action.Part < 0 || action.Part >= info.Parts || action.Digest != info.Digest {
-			c.exportMu.Unlock()
-			return info, nil, storage.ErrConflict
+		if c.exportFlights == nil {
+			c.exportFlights = make(map[string]*exportBuildFlight)
 		}
-		size := min(int64(sharding.ChunkBytes), info.Bytes-int64(action.Part)*sharding.ChunkBytes)
-		data := make([]byte, size)
-		_, err = entry.file.ReadAt(data, int64(action.Part)*sharding.ChunkBytes)
+		slots := c.exportBuildSlots
+		flight := &exportBuildFlight{done: make(chan struct{})}
+		c.exportFlights[key] = flight
 		c.exportMu.Unlock()
-		return info, data, err
+
+		var built *tenantExport
+		var buildErr error
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					flight.err = fmt.Errorf("migration export panic: %v", r)
+					c.exportMu.Lock()
+					if c.exportFlights[key] == flight {
+						delete(c.exportFlights, key)
+					}
+					c.exportMu.Unlock()
+					close(flight.done)
+					panic(r)
+				}
+				flight.err = buildErr
+				c.exportMu.Lock()
+				if c.exportFlights[key] == flight {
+					delete(c.exportFlights, key)
+				}
+				c.exportMu.Unlock()
+				close(flight.done)
+			}()
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			case <-ctx.Done():
+				buildErr = ctx.Err()
+				return
+			}
+			finish := c.metrics.Start("migration_export_build")
+			entry, err := c.buildTenantExport(ctx, action)
+			finish(err)
+			if err != nil {
+				buildErr = err
+				return
+			}
+			var toClose *tenantExport
+			c.exportMu.Lock()
+			if ctx.Err() != nil || c.exportClosed {
+				c.exportMu.Unlock()
+				entry.close()
+				buildErr = errors.Join(ctx.Err(), context.Canceled)
+				return
+			}
+			if cached := c.exports[key]; cached != nil {
+				cached.used = time.Now()
+				cached.retain()
+				c.exportMu.Unlock()
+				entry.close()
+				built = cached
+				return
+			}
+			if len(c.exports) >= 4 {
+				oldest := ""
+				for id, existing := range c.exports {
+					if oldest == "" || existing.used.Before(c.exports[oldest].used) {
+						oldest = id
+					}
+				}
+				toClose = c.exports[oldest]
+				delete(c.exports, oldest)
+			}
+			if c.exports == nil {
+				c.exports = make(map[string]*tenantExport)
+			}
+			entry.retain() // caller pin in addition to cache ownership
+			c.exports[key] = entry
+			c.exportMu.Unlock()
+			if toClose != nil {
+				toClose.close()
+			}
+			built = entry
+		}()
+		if buildErr != nil {
+			return nil, buildErr
+		}
+		return built, nil
 	}
+}
+
+// Copy one bounded chunk while holding a refcount pin on the cached export.
+// Builds, disk ReadAt, and network writes all run outside exportMu.
+func (c *Cluster) exportPayload(ctx context.Context, action sharding.Action, manifest bool) (sharding.TransferInfo, []byte, error) {
+	if err := ctx.Err(); err != nil {
+		return sharding.TransferInfo{}, nil, err
+	}
+	entry, err := c.tenantExport(ctx, action)
+	if err != nil {
+		return sharding.TransferInfo{}, nil, err
+	}
+	defer entry.close()
+	info := entry.info
+	if manifest {
+		return info, nil, nil
+	}
+	if action.Part < 0 || action.Part >= info.Parts || action.Digest != info.Digest {
+		return info, nil, storage.ErrConflict
+	}
+	size := min(int64(sharding.ChunkBytes), info.Bytes-int64(action.Part)*sharding.ChunkBytes)
+	data := make([]byte, size)
+	_, err = entry.file.ReadAt(data, int64(action.Part)*sharding.ChunkBytes)
+	return info, data, err
 }
 
 func (c *Cluster) buildTenantExport(ctx context.Context, action sharding.Action) (_ *tenantExport, err error) {
+	// Populate the shard-wide receipt index outside App.mu.RLock so a cold
+	// post-restart scan does not stall Raft applyLoop across unrelated tenants.
+	if err := c.App.ensureTenantReceipts(ctx); err != nil {
+		return nil, err
+	}
 	// Ownership is frozen. Pin only this tenant and its terminal acceptance
 	// records while excluding application, then encode outside the barrier.
 	c.App.mu.RLock()
@@ -177,26 +269,18 @@ func (c *Cluster) buildTenantExport(ctx context.Context, action sharding.Action)
 		keys = append(keys, object.Key)
 		estimate += object.Size*4/3 + 1024
 	}
-	var accepted []storage.ObjectInfo
-	if err == nil {
-		accepted, err = c.App.Files.List(ctx, c.App.ingestPrefix())
-	}
-	for _, object := range accepted {
-		var record acceptedRequest
-		if err == nil {
-			record, err = c.App.accepted(ctx, object.Key)
-		}
-		if err != nil {
-			break
-		}
-		if record.Tenant == action.Tenant {
-			keys = append(keys, object.Key)
-			estimate += object.Size*4/3 + 1024
-		}
-	}
 	var generation int64
 	if err == nil {
 		generation, err = c.App.Store.ReplicationTenantGeneration(ctx, action.Tenant)
+	}
+	if err == nil {
+		err = c.App.visitTenantIngestReceipts(ctx, action.Tenant, func(object storage.ObjectInfo, record acceptedRequest) error {
+			if record.AcceptedEpoch == 0 || generation == record.Generation {
+				keys = append(keys, object.Key)
+				estimate += object.Size*4/3 + 1024
+			}
+			return nil
+		})
 	}
 	var tombstone []byte
 	if err == nil {
@@ -219,11 +303,21 @@ func (c *Cluster) buildTenantExport(ctx context.Context, action sharding.Action)
 			view.Close()
 		}
 	}()
-	source := storage.NewTenantStore(view.Store, c.App.Store.Prefix)
-	source.TaskLogger = c.App.Store.TaskLogger
-	source.InstanceID = c.App.Store.InstanceID
-	if err := storage.ValidateTenantMigrationSource(ctx, source, action.Tenant, nil); err != nil {
-		return nil, err
+	tombstonedTenant := false
+	if len(objects) == 0 && len(tombstone) > 0 {
+		complete, err := storage.IsCompleteTenantPurgeTombstone(ctx, action.Tenant, tombstone)
+		if err != nil {
+			return nil, err
+		}
+		tombstonedTenant = complete
+	}
+	if !tombstonedTenant {
+		source := storage.NewTenantStore(view.Store, c.App.Store.Prefix)
+		source.TaskLogger = c.App.Store.TaskLogger
+		source.InstanceID = c.App.Store.InstanceID
+		if err := storage.ValidateTenantMigrationSource(ctx, source, action.Tenant, nil); err != nil {
+			return nil, err
+		}
 	}
 	data, _ := json.Marshal(generation)
 	virtual := map[string][]byte{c.App.generationKey(action.Tenant): data, c.App.purgeKey(action.Tenant): tombstone}
@@ -244,7 +338,8 @@ func (c *Cluster) buildTenantExport(ctx context.Context, action sharding.Action)
 		}
 	}()
 	digest := sha256.New()
-	output := &transferWriter{Writer: io.MultiWriter(file, digest), remaining: c.App.MaxSnapshotBytes}
+	bufferedFile := bufio.NewWriterSize(file, 64<<10)
+	output := &transferWriter{Writer: io.MultiWriter(bufferedFile, digest), remaining: c.App.MaxSnapshotBytes}
 	tenant, _ := json.Marshal(action.Tenant)
 	move, _ := json.Marshal(action.MoveID)
 	if _, err := fmt.Fprintf(output, `{"tenant_id":%s,"move_id":%s,"objects":[`, tenant, move); err != nil {
@@ -296,11 +391,12 @@ func (c *Cluster) buildTenantExport(ctx context.Context, action sharding.Action)
 	if _, err := io.WriteString(output, "]}"); err != nil {
 		return nil, err
 	}
-	if err := file.Sync(); err != nil {
+	if err := bufferedFile.Flush(); err != nil {
 		return nil, err
 	}
 	bytes := c.App.MaxSnapshotBytes - output.remaining
 	entry := &tenantExport{action: action, view: view, file: file, used: time.Now(), info: sharding.TransferInfo{Bytes: bytes, Digest: fmt.Sprintf("%x", digest.Sum(nil)), Parts: int((bytes + sharding.ChunkBytes - 1) / sharding.ChunkBytes)}}
+	entry.refs.Store(1)
 	success = true
 	return entry, nil
 }

@@ -1,6 +1,6 @@
 # GGraphDB Go SDK
 
-Version **2.4.4**, matching the [server release](../../../docs/validation-v2.4.4.md).
+Version **2.7.3**, matching the [server release](../../../release/local-disk.md).
 
 Import path inside this repository:
 
@@ -30,6 +30,4 @@ WAL path.
 See [../../docs/user/sdk.md](../../../docs/user/sdk.md) for the full user
 guide.
 
-Since 2.3.4: consume snapshot streams through EOF and check `Stream.Err()`; a
-missing final `done:true` is reported as `io.ErrUnexpectedEOF`. Early `Close()`
-remains a caller cancellation, not a successful export.
+Consume query, GQL, entity, edge and snapshot streams through EOF and check `Stream.Err()`. A missing final completion marker returns `io.ErrUnexpectedEOF`. A terminal error frame is available to the caller and sets an `APIError`. Closing early cancels consumption.

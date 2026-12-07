@@ -3,6 +3,7 @@ package query
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -39,6 +40,9 @@ func parseCursor(raw string) (cursorState, error) {
 	if cursor.Version <= 0 {
 		return cursorState{}, fmt.Errorf("%w: cursor version is required", ErrInvalid)
 	}
+	if cursor.Offset > 0 && cursor.After == "" {
+		return cursorState{}, fmt.Errorf("%w: cursor after is required for offset pagination", ErrInvalid)
+	}
 	if cursor.Order != "" {
 		if cursor.After == "" || !validCursorOrder(cursor.Order) {
 			return cursorState{}, fmt.Errorf("%w: invalid cursor order", ErrInvalid)
@@ -47,14 +51,32 @@ func parseCursor(raw string) (cursorState, error) {
 	return cursor, nil
 }
 
-// validateCursor permits continuation against the current graph version.
-// Pagination across commits does not provide snapshot consistency.
 func validateCursor(cursor cursorState, request Request) error {
-	if cursor.Query != "" && cursor.Query != cursorQueryHash(request) {
+	return validateCursorWithBudget(cursor, request, nil)
+}
+
+func validateCursorWithBudget(cursor cursorState, request Request, budget *budget) error {
+	if cursor.Query != "" && cursor.Query != budget.queryHash(request) {
 		return fmt.Errorf("%w: cursor query does not match request", ErrInvalid)
 	}
 	if cursor.Order != "" && request.Op != "match" {
 		return fmt.Errorf("%w: cursor order does not match request", ErrInvalid)
+	}
+	if !cursor.Legacy && cursor.After != "" && len(request.GroupBy) == 0 && len(request.Aggregate) == 0 {
+		switch request.Op {
+		case "match":
+			if strings.HasPrefix(cursor.After, "edge:") || strings.HasPrefix(cursor.After, "path:") {
+				return invalidCursorAfter(cursor)
+			}
+		case "neighbors":
+			if strings.HasPrefix(cursor.After, "entity:") || strings.HasPrefix(cursor.After, "path:") {
+				return invalidCursorAfter(cursor)
+			}
+		case "traverse", "shortest_path", "pattern", "impact":
+			if strings.HasPrefix(cursor.After, "entity:") || strings.HasPrefix(cursor.After, "edge:") {
+				return invalidCursorAfter(cursor)
+			}
+		}
 	}
 	return nil
 }
@@ -64,6 +86,10 @@ func validCursorOrder(order string) bool {
 }
 
 func paginate(version int64, results []Result, request Request, cursor cursorState) ([]Result, string, error) {
+	return paginateWithBudget(version, results, request, cursor, nil)
+}
+
+func paginateWithBudget(version int64, results []Result, request Request, cursor cursorState, budget *budget) ([]Result, string, error) {
 	limit := normalizedLimit(request.Limit)
 	start := cursor.Offset
 	if !cursor.Legacy && cursor.After != "" {
@@ -94,17 +120,22 @@ func paginate(version int64, results []Result, request Request, cursor cursorSta
 	if end > len(results) {
 		end = len(results)
 	}
-	page := append([]Result(nil), results[start:end]...)
-	if end >= len(results) || len(page) == 0 {
-		return page, "", nil
+	page := make([]Result, end-start)
+	copy(page, results[start:end])
+	next := ""
+	if end < len(results) && len(page) > 0 {
+		next = encodeCursor(cursorState{
+			Version: version,
+			After:   resultIdentity(page[len(page)-1]),
+			Offset:  end,
+			Query:   budget.queryHash(request),
+			Order:   cursor.Order,
+		})
 	}
-	return page, encodeCursor(cursorState{
-		Version: version,
-		After:   resultIdentity(page[len(page)-1]),
-		Offset:  end,
-		Query:   cursorQueryHash(request),
-		Order:   cursor.Order,
-	}), nil
+	for i := range page {
+		page[i].identity = ""
+	}
+	return page, next, nil
 }
 
 func encodeCursor(cursor cursorState) string {
@@ -113,15 +144,17 @@ func encodeCursor(cursor cursorState) string {
 }
 
 func cursorQueryHash(request Request) string {
-	canonical := request
+	canonical := normalizeCompiledRequest(request)
 	canonical.Cursor = ""
 	canonical.Limit = 0
 	canonical.TimeoutMS = 0
 	canonical.CostLimit = 0
 	canonical.Profile = false
+	canonical.MinVersion = 0
+	canonical.AllowStale = false
 	data, _ := json.Marshal(canonical)
 	sum := sha256.Sum256(data)
-	return fmt.Sprintf("%x", sum[:])
+	return hex.EncodeToString(sum[:])
 }
 
 func invalidCursorAfter(cursor cursorState) error {

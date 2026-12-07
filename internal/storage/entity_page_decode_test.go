@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 )
 
 func entityDecodeFixture(t *testing.T) (*TenantStore, EntityPageSpec, graph.Entity) {
@@ -50,7 +51,7 @@ func TestEntityPageDecodeSharedByScansAndPointLookups(t *testing.T) {
 			}
 			ConfigureParquetDecodeMaxConcurrent(1)
 			t.Cleanup(func() { ConfigureParquetDecodeMaxConcurrent(0) })
-			release, err := acquireParquetDecode(context.Background())
+			release, err := parquetio.AcquireDecode(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}

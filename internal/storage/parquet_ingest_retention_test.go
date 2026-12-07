@@ -16,6 +16,8 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 )
 
 func TestIngestReceiptRetentionHint(t *testing.T) {
@@ -96,7 +98,7 @@ func retentionReceiptFixture(t testing.TB, record IngestBatchRecord, mode string
 	if mode == "bad-hash" {
 		hash = "invalid-content-hash"
 	}
-	schema := parquetCommitArrowSchema()
+	schema := codec.ParquetCommitArrowSchema()
 	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
 	defer builder.Release()
 	header := graph.Commit{LayoutVersion: CurrentObjectLayoutVersion, TenantID: normalized.TenantID,
@@ -105,13 +107,13 @@ func retentionReceiptFixture(t testing.TB, record IngestBatchRecord, mode string
 		if mode == "mixed-footer" {
 			header.CreatedAt = normalized.FinishedAt.Add(time.Duration(i) * time.Second)
 		}
-		appendParquetCommitRow(builder, normalized.TenantID, "", header, hash, row)
+		codec.AppendParquetCommitRow(builder, normalized.TenantID, "", header, hash, row)
 	}
 	batch := builder.NewRecordBatch()
 	defer batch.Release()
 	table := array.NewTableFromRecords(schema, []arrow.RecordBatch{batch})
 	defer table.Release()
-	properties := parquetDataWriterProperties(schema)
+	properties := parquetio.DataWriterProperties(schema)
 	if mode == "no-statistics" || mode == "metadata-later" {
 		properties = parquet.NewWriterProperties(parquet.WithStats(false))
 	}
@@ -166,7 +168,7 @@ func TestIngestReceiptRetentionAdmissionAndCancellation(t *testing.T) {
 	expired := retentionReceiptFixture(t, receiptGCFixture("expired", time.Now().Add(-2*time.Hour)), "current")
 	ConfigureParquetDecodeMaxConcurrent(1)
 	t.Cleanup(func() { ConfigureParquetDecodeMaxConcurrent(0) })
-	release, err := acquireParquetDecode(context.Background())
+	release, err := parquetio.AcquireDecode(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +187,7 @@ func TestIngestReceiptRetentionAdmissionAndCancellation(t *testing.T) {
 			t.Fatal("retention filtering and full validation acquired the decode slot twice")
 		}
 		probe, stop := context.WithTimeout(context.Background(), time.Second)
-		release, err := acquireParquetDecode(probe)
+		release, err := parquetio.AcquireDecode(probe)
 		stop()
 		if err != nil {
 			t.Fatalf("prefilter leaked decode admission: %v", err)

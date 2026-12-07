@@ -18,27 +18,35 @@ type StreamMeta struct {
 	Done       bool             `json:"done,omitempty"`
 }
 
+// StreamMeta keeps pagination and aggregation metadata available at stream completion.
+func (r *Response) StreamMeta(done bool) StreamMeta {
+	meta := StreamMeta{
+		Version: r.Version, NextCursor: r.NextCursor, Stats: &r.Stats,
+		Aggregates: r.Aggregates, Groups: r.Groups, Profile: r.Profile, Done: done,
+	}
+	if !done {
+		meta.Plan = r.Plan
+	}
+	return meta
+}
+
 func StreamContextWithOptions(ctx context.Context, g *graph.Graph, request Request, options ExecuteOptions, emit func(any) error) (bool, error) {
-	if !canStreamLazyMatch(request, options) {
+	if !canStreamLazyMatch(g, request, options) {
 		return false, nil
 	}
-	if request.Op == "profile" {
-		target, err := targetRequest(request)
-		if err != nil {
-			return true, err
-		}
-		target.Profile = true
-		request = target
-	}
-	if err := validateRequest(request); err != nil {
+	compiled, err := CompileRequest(request)
+	if err != nil {
 		return true, err
 	}
+	request = compiled.Normalized
 	profiler := newProfiler(request.Profile)
 	plan := measureQueryPlan(ctx, g, request, options.PlannerStats, profiler)
 	budget, cancel := newBudget(
 		ctx, request, profiler, options.IndexLookup, options.EntityLookup,
 		options.PlannerStats,
 	)
+	budget.authoritativeEntities = options.AuthoritativeEntityLookup
+	budget.entityPredicate = options.EntityPredicate
 	defer cancel()
 	if err := budget.measure("admission", "", plan.EstimatedCost, func() (int, error) {
 		return 0, admitQuery(plan, budget)
@@ -56,39 +64,14 @@ func StreamContextWithOptions(ctx context.Context, g *graph.Graph, request Reque
 	}); err != nil {
 		return true, err
 	}
-	var results []Result
-	var nextCursor string
-	page, paged, err := executeFieldIndexPage(g, request, plan, cursor, budget)
-	if err != nil {
-		return true, err
-	}
-	var ids []string
-	var ok bool
-	if !paged {
-		ids, ok, err = candidateIDsForPlan(request.Kind, plan, budget)
-		if err != nil {
-			return true, err
-		}
-	}
-	if paged {
-		results, nextCursor = page.Results, page.NextCursor
-	} else if ok {
-		results, nextCursor, err = streamLazyMatch(g, request, cursor, budget, ids)
-	} else if lazyKindScanAvailable(g, request, plan, budget) {
-		if cursor.Order != "" && cursor.Order != lazyEntityPageOrder(budget) {
-			return true, ErrIndexUnavailable
-		}
-		results, nextCursor, err = streamLazyKindMatch(g, request, cursor, budget)
-	} else {
-		return true, ErrIndexUnavailable
-	}
+	response, err := executeStreamLazyPage(g, request, plan, cursor, budget)
 	if err != nil {
 		return true, err
 	}
 	if err := emit(StreamMeta{Version: g.Version, Plan: streamPlan(plan, request), Stream: true}); err != nil {
 		return true, err
 	}
-	for _, result := range results {
+	for _, result := range response.Results {
 		if err := emit(result); err != nil {
 			return true, err
 		}
@@ -96,14 +79,45 @@ func StreamContextWithOptions(ctx context.Context, g *graph.Graph, request Reque
 	stats := budget.stats()
 	return true, emit(StreamMeta{
 		Version:    g.Version,
-		NextCursor: nextCursor,
+		NextCursor: response.NextCursor,
 		Stats:      &stats,
 		Profile:    budget.profile(),
 		Done:       true,
 	})
 }
 
-func canStreamLazyMatch(request Request, options ExecuteOptions) bool {
+func executeStreamLazyPage(g *graph.Graph, request Request, plan Plan, cursor cursorState, budget *budget) (Response, error) {
+	if page, paged, err := executeFieldIndexPage(g, request, plan, cursor, budget); paged || err != nil {
+		return page, err
+	}
+	var ids []string
+	var ok bool
+	var err error
+	if err := budget.measure(matchOperatorName(plan), plan.Index, plan.EstimatedCost, func() (int, error) {
+		ids, ok, err = candidateIDsForPlan(request, plan, budget)
+		return len(ids), err
+	}); err != nil {
+		return Response{}, err
+	}
+	if ok {
+		return pageMatchedIDs(g, request, cursor, budget, ids)
+	}
+	if lazyKindScanAvailable(g, request, plan, budget) {
+		if cursor.Order != "" && cursor.Order != lazyEntityPageOrder(budget) {
+			return Response{}, ErrMaterializedFallback
+		}
+		return executeLazyKindPage(g, request, plan, cursor, budget)
+	}
+	return Response{}, ErrIndexUnavailable
+}
+
+func canStreamLazyMatch(g *graph.Graph, request Request, options ExecuteOptions) bool {
+	if request.Op == "explain" {
+		return false
+	}
+	if g != nil && g.Entities.Len() > 0 {
+		return false
+	}
 	target := lazyTarget(request)
 	return target.Op == "match" &&
 		len(target.Sort) == 0 &&
@@ -114,108 +128,7 @@ func canStreamLazyMatch(request Request, options ExecuteOptions) bool {
 		SupportsLazyRead(request, options.PlannerStats)
 }
 
-func streamLazyMatch(g *graph.Graph, request Request, cursor cursorState, budget *budget, ids []string) ([]Result, string, error) {
-	order := matchPageOrder(cursor, EntityPageOrderIdentity)
-	ids = orderEntityIDs(ids, order)
-	limit := normalizedLimit(request.Limit)
-	results := make([]Result, 0, limit)
-	seen := 0
-	pastCursor := cursor.After == ""
-	cursorID, skipByID := cursorEntityID(cursor)
-	last := ""
-	for _, id := range ids {
-		if skipByID && !pastCursor {
-			if id != cursorID {
-				continue
-			}
-			if err := confirmCursorEntity(g, id, request, cursor, budget); err != nil {
-				return nil, "", err
-			}
-			pastCursor = true
-			continue
-		}
-		entity, ok, err := materializeEntity(g, id, request, budget)
-		if err != nil {
-			return nil, "", err
-		}
-		if !ok {
-			return nil, "", ErrIndexUnavailable
-		}
-		if err := budget.add(1); err != nil {
-			return nil, "", err
-		}
-		budget.scanned++
-		if !requestEntityMatches(&request, &entity) {
-			continue
-		}
-		result := Result{Entity: &entity}
-		identity := resultIdentity(result)
-		if cursor.Legacy && seen < cursor.Offset {
-			seen++
-			continue
-		}
-		if !pastCursor {
-			pastCursor = identity == cursor.After
-			continue
-		}
-		if len(results) >= limit {
-			budget.returned = len(results)
-			budget.truncated = last != ""
-			return results, encodeCursor(cursorState{
-				Version: g.Version,
-				After:   last,
-				Query:   cursorQueryHash(request),
-				Order:   order,
-			}), nil
-		}
-		applyProjection(&result, request.Project)
-		results = append(results, result)
-		last = identity
-		seen++
-	}
-	if !cursor.Legacy && cursor.After != "" && !pastCursor {
-		return nil, "", invalidCursorAfter(cursor)
-	}
-	budget.returned = len(results)
-	return results, "", nil
-}
-
-func streamLazyKindMatch(g *graph.Graph, request Request, cursor cursorState, budget *budget) ([]Result, string, error) {
-	order := lazyEntityPageOrder(budget)
-	results := make([]Result, 0, normalizedLimit(request.Limit))
-	state := newMatchPageState(cursor)
-	afterID, _ := cursorEntityID(cursor)
-	ok, err := visitLazyKindScanEntities(request, budget, afterID, func(entity graph.Entity) (bool, error) {
-		stop, err := appendPageMatch(&results, entity, request, cursor, state, budget)
-		if err != nil {
-			return false, err
-		}
-		return !stop, nil
-	})
-	if err != nil {
-		return nil, "", err
-	}
-	if !ok {
-		return nil, "", ErrIndexUnavailable
-	}
-	if err := validatePageCursor(cursor, state); err != nil {
-		return nil, "", err
-	}
-	next := ""
-	if state.hasNext && len(results) > 0 {
-		next = encodeCursor(cursorState{
-			Version: g.Version,
-			After:   resultIdentity(results[len(results)-1]),
-			Query:   cursorQueryHash(request),
-			Order:   order,
-		})
-	}
-	budget.returned = len(results)
-	budget.truncated = next != ""
-	return results, next, nil
-}
-
-func candidateIDsForPlan(kind string, plan Plan, budget *budget) ([]string, bool, error) {
+func candidateIDsForPlan(request Request, plan Plan, budget *budget) ([]string, bool, error) {
 	switch plan.Strategy {
 	case "entity-id":
 		if len(plan.IndexValues) != 1 {
@@ -230,7 +143,12 @@ func candidateIDsForPlan(kind string, plan Plan, budget *budget) ([]string, bool
 		if budget.lookup == nil {
 			return nil, false, nil
 		}
-		return budget.lookup.MatchFieldIndex(budget.ctx, kind, plan.IndexField, plan.IndexValues)
+		return budget.lookup.MatchFieldIndex(budget.ctx, request.Kind, plan.IndexField, plan.IndexValues)
+	case "field-index-scan":
+		if scanner, ok := budget.lookup.(FieldIndexScanLookup); ok {
+			return scanFieldIndexIDs(budget.ctx, scanner, request.Kind, plan.IndexField, requestIndexFilters(request))
+		}
+		return nil, false, nil
 	default:
 		return nil, false, nil
 	}

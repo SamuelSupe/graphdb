@@ -21,6 +21,14 @@ type StorageRuntime struct {
 }
 
 func NewStorageRuntime(ctx context.Context, cfg config.Config) (*StorageRuntime, error) {
+	return newStorageRuntime(ctx, cfg, true, false)
+}
+
+func NewOfflineStorageRuntime(ctx context.Context, cfg config.Config, mutate bool) (*StorageRuntime, error) {
+	return newStorageRuntime(ctx, cfg, false, mutate)
+}
+
+func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate bool) (*StorageRuntime, error) {
 	if cfg.Mode != "" && cfg.Mode != "all" {
 		return nil, fmt.Errorf("only GRAPHDB_MODE=all is supported in the local disk edition")
 	}
@@ -46,6 +54,15 @@ func NewStorageRuntime(ctx context.Context, cfg config.Config) (*StorageRuntime,
 			files.Close()
 			return nil, err
 		}
+		if serve {
+			err = files.EnableLocalReceiptPacking(ctx, cfg.Prefix)
+		} else {
+			err = files.UseLocalReceiptsOffline(ctx, cfg.Prefix, mutate)
+		}
+		if err != nil {
+			files.Close()
+			return nil, err
+		}
 	}
 	pressure := storage.NewWritePressure(cfg.BackpressureConfig())
 	objects = storage.NewDelayedReadObjectStore(objects, cfg.FaultObjectReadDelay)
@@ -55,7 +72,7 @@ func NewStorageRuntime(ctx context.Context, cfg config.Config) (*StorageRuntime,
 	})
 	storage.ConfigureParquetDecodeMaxConcurrent(cfg.ParquetDecodeMaxConcurrent)
 	objects = storage.NewMeteredObjectStore(objects, pressure, nil)
-	if cfg.WriterObjectCache && (cfg.Mode == "all" || cfg.Mode == "writer") {
+	if cfg.WriterObjectCache && (cfg.Mode == "" || cfg.Mode == "all" || cfg.Mode == "writer") {
 		objects = storage.NewWriterObjectCache(objects, cfg.WriterObjectCacheConfig())
 	}
 

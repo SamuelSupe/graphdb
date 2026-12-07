@@ -11,17 +11,6 @@ type SourcePolicyResponse struct {
 	Policy     graph.SourcePolicy `json:"policy"`
 }
 
-func (s *Server) sourcePolicy(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		s.getSourcePolicy(w, r)
-	case http.MethodPut:
-		s.putSourcePolicy(w, r)
-	default:
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-	}
-}
-
 func (s *Server) getSourcePolicy(w http.ResponseWriter, r *http.Request) {
 	tenantID, ok := tenantFromRequest(w, r)
 	if !ok {

@@ -1,11 +1,15 @@
 package httpapi
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
+	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
 
@@ -105,7 +109,7 @@ func (s *Server) writerLease(w http.ResponseWriter, r *http.Request) {
 	}
 	lease, err := s.Store.GetWriterLease(r.Context(), tenantID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, err.Error())
+		writeStorageError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, lease)
@@ -118,7 +122,7 @@ func (s *Server) readerLag(w http.ResponseWriter, r *http.Request) {
 	}
 	report, err := s.readerFreshnessReport(r, tenantID)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeStorageError(w, err)
 		return
 	}
 	s.recordReaderHeartbeat(r, report)
@@ -132,16 +136,17 @@ func (s *Server) readerFleetReadiness(w http.ResponseWriter, r *http.Request) {
 	}
 	report, err := s.readerFreshnessReport(r, tenantID)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeStorageError(w, err)
 		return
 	}
 	if err := s.recordReaderHeartbeat(r, report); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeStorageError(w, err)
 		return
 	}
+	query := r.URL.Query()
 	targetVersion := report.ManifestVersion
 	strictVersion := false
-	if raw := r.URL.Query().Get("min_version"); raw != "" {
+	if raw := query.Get("min_version"); raw != "" {
 		parsed, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || parsed < 0 {
 			writeError(w, http.StatusBadRequest, "min_version must be a non-negative integer")
@@ -150,19 +155,19 @@ func (s *Server) readerFleetReadiness(w http.ResponseWriter, r *http.Request) {
 		targetVersion = parsed
 		strictVersion = true
 	}
-	minReady := queryInt(r, "min_ready", 1)
+	minReady := queryIntValue(query, "min_ready", 1)
 	if minReady < 1 {
 		writeError(w, http.StatusBadRequest, "min_ready must be >= 1")
 		return
 	}
-	maxStalenessMS := int64(queryInt(r, "max_staleness_ms", 30000))
+	maxStalenessMS := int64(queryIntValue(query, "max_staleness_ms", 30000))
 	if maxStalenessMS < 0 {
 		writeError(w, http.StatusBadRequest, "max_staleness_ms must be non-negative")
 		return
 	}
 	readiness, err := s.readerFleetReadinessReport(r, tenantID, targetVersion, minReady, maxStalenessMS, strictVersion)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeStorageError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, readiness)
@@ -175,10 +180,14 @@ func (s *Server) readerTrafficGate(w http.ResponseWriter, r *http.Request) {
 	}
 	report, err := s.readerTrafficGateReport(r, tenantID)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeStorageError(w, err)
 		return
 	}
 	if err := s.recordReaderHeartbeat(r, report.Freshness); err != nil {
+		if r.Context().Err() != nil {
+			writeRequestError(w, r.Context().Err())
+			return
+		}
 		report.ServeTraffic = false
 		report.Status = "draining"
 		report.Reason = "heartbeat_write_failed"
@@ -197,34 +206,41 @@ func (s *Server) readerTrafficGateReport(r *http.Request, tenantID string) (Read
 	if err != nil {
 		return ReaderTrafficGateReport{}, err
 	}
+	query := r.URL.Query()
 	targetVersion := freshness.ManifestVersion
 	hasMinVersion := false
-	if raw := r.URL.Query().Get("min_version"); raw != "" {
+	if raw := query.Get("min_version"); raw != "" {
 		hasMinVersion = true
 		parsed, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || parsed < 0 {
-			return ReaderTrafficGateReport{}, fmt.Errorf("min_version must be a non-negative integer")
+			return ReaderTrafficGateReport{}, fmt.Errorf("%w: min_version must be a non-negative integer", storage.ErrInvalidArgument)
 		}
 		targetVersion = parsed
 	}
-	maxStalenessMS := int64(queryInt(r, "max_staleness_ms", 30000))
+	maxStalenessMS := int64(queryIntValue(query, "max_staleness_ms", 30000))
 	if maxStalenessMS < 0 {
-		return ReaderTrafficGateReport{}, fmt.Errorf("max_staleness_ms must be non-negative")
+		return ReaderTrafficGateReport{}, fmt.Errorf("%w: max_staleness_ms must be non-negative", storage.ErrInvalidArgument)
 	}
-	allowStale := r.URL.Query().Get("allow_stale") == "true"
-	refresh := r.URL.Query().Get("refresh") != "false"
+	allowStale := query.Get("allow_stale") == "true"
+	refresh := query.Get("refresh") != "false"
 	refreshAttempt := false
 	refreshSuccess := false
 	if refresh && !allowStale && s.Cache != nil && freshness.VisibleVersion < targetVersion {
 		refreshAttempt = true
-		if _, _, err := s.Cache.LoadAtLeast(r.Context(), tenantID, targetVersion); err != nil {
+		refreshCtx, refreshCancel := s.readGraphLoadContext(r.Context(), tenantID, readTarget{TargetVersion: targetVersion})
+		refreshErr := s.Cache.WithReadOnlyGraphAtLeast(refreshCtx, tenantID, targetVersion, func(*graph.Graph, storage.Manifest) error { return nil })
+		refreshCancel()
+		if refreshErr != nil {
+			if r.Context().Err() != nil {
+				return ReaderTrafficGateReport{}, r.Context().Err()
+			}
 			return ReaderTrafficGateReport{
 				TenantID:       tenantID,
 				CheckedAt:      freshness.CheckedAt,
 				ServeTraffic:   false,
 				Status:         "draining",
 				Reason:         "refresh_failed",
-				Message:        err.Error(),
+				Message:        sanitizeRefreshError(refreshErr),
 				TargetVersion:  targetVersion,
 				MaxStalenessMS: maxStalenessMS,
 				AllowStale:     allowStale,
@@ -508,12 +524,12 @@ func (s *Server) integrityAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	deep := r.URL.Query().Get("deep") != "false"
-	release, ok := s.enterMaintenance(w, tenantID)
+	ctx, release, ok := s.enterMaintenanceContext(w, r.Context(), tenantID)
 	if !ok {
 		return
 	}
 	defer release()
-	report, err := s.Store.AuditIntegrity(r.Context(), tenantID, storage.IntegrityAuditOptions{Deep: deep})
+	report, err := s.Store.AuditIntegrity(ctx, tenantID, storage.IntegrityAuditOptions{Deep: deep})
 	if err != nil {
 		s.auditError(r.Context(), "integrity_audit_failed", tenantID, err, map[string]any{"deep": deep})
 		writeStorageError(w, err)
@@ -531,7 +547,7 @@ func (s *Server) repairTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request RepairRequest
-	if r.ContentLength != 0 && !decodeJSONBody(w, r, &request, maxConfigRequestBytes) {
+	if !decodeOptionalJSONBody(w, r, &request, maxConfigRequestBytes) {
 		return
 	}
 	if request.Apply && !s.writeAllowed() {
@@ -542,12 +558,12 @@ func (s *Server) repairTenant(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "allow_data_loss requires apply=true")
 		return
 	}
-	release, ok := s.enterMaintenance(w, tenantID)
+	ctx, release, ok := s.enterMaintenanceContext(w, r.Context(), tenantID)
 	if !ok {
 		return
 	}
 	defer release()
-	report, err := s.Store.RepairTenant(r.Context(), tenantID, storage.RepairOptions{
+	report, err := s.Store.RepairTenant(ctx, tenantID, storage.RepairOptions{
 		Apply:         request.Apply,
 		AllowDataLoss: request.AllowDataLoss,
 	})
@@ -574,12 +590,12 @@ func (s *Server) cleanupCommits(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	release, ok := s.enterMaintenance(w, tenantID)
+	ctx, release, ok := s.enterMaintenanceContext(w, r.Context(), tenantID)
 	if !ok {
 		return
 	}
 	defer release()
-	report, err := s.Store.CleanupCommits(r.Context(), tenantID)
+	report, err := s.Store.CleanupCommits(ctx, tenantID)
 	if err != nil {
 		s.auditError(r.Context(), "commit_cleanup_failed", tenantID, err, map[string]any{})
 		writeStorageError(w, err)
@@ -601,7 +617,7 @@ func (s *Server) runGC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request GCRequest
-	if r.ContentLength != 0 && !decodeJSONBody(w, r, &request, maxConfigRequestBytes) {
+	if !decodeOptionalJSONBody(w, r, &request, maxConfigRequestBytes) {
 		return
 	}
 	if request.KeepSnapshots < 0 || request.DeadLetterMaxAgeSeconds < 0 || request.TaskMaxAgeSeconds < 0 || request.MaxDeletes < 0 {
@@ -610,6 +626,10 @@ func (s *Server) runGC(w http.ResponseWriter, r *http.Request) {
 	}
 	if request.IngestReceiptMaxAgeSeconds < 0 || request.IngestReceiptMaxAgeSeconds > storage.MaxIngestReceiptMaxAgeSeconds {
 		writeError(w, http.StatusBadRequest, "ingest_receipt_max_age_seconds is outside the supported duration range")
+		return
+	}
+	if request.DeadLetterMaxAgeSeconds > storage.MaxDurationSeconds || request.TaskMaxAgeSeconds > storage.MaxDurationSeconds {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("deadletter_max_age_seconds and task_max_age_seconds must be at most %d", storage.MaxDurationSeconds))
 		return
 	}
 	ctx, release, ok := s.enterMaintenanceContext(w, r.Context(), tenantID)
@@ -644,8 +664,8 @@ func (s *Server) runGC(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, report)
 }
 
-func queryInt(r *http.Request, name string, fallback int) int {
-	raw := r.URL.Query().Get(name)
+func queryIntValue(query url.Values, name string, fallback int) int {
+	raw := query.Get(name)
 	if raw == "" {
 		return fallback
 	}
@@ -654,4 +674,19 @@ func queryInt(r *http.Request, name string, fallback int) int {
 		return -1
 	}
 	return value
+}
+
+func sanitizeRefreshError(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "reader catchup timed out"
+	case errors.Is(err, storage.ErrReaderLoadBusy):
+		return "reader load capacity reached"
+	case errors.Is(err, storage.ErrObjectStoreUnavailable):
+		return "object store unavailable"
+	case errors.Is(err, storage.ErrNotFound):
+		return "tenant data not found"
+	default:
+		return "reader refresh failed"
+	}
 }

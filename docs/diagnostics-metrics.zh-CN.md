@@ -1,6 +1,6 @@
 # 诊断指标与采集
 
-适用于 **GGraphDB 2.4.4**；发行资格见[版本验证](validation-v2.4.4.md)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.7.3**；发行资格见[版本验证](release-checklist.md#273-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
 
 单机 direct/WAL、单组 Raft、catalog、数据分片和 router 均提供本地诊断。数据库节点使用管理监听器 `GET /v1/metrics`、`GET /v1/diagnostics`；兼容单监听器部署也保留入口。router 使用自身监听器上的同名路径，必须携带 `Authorization: Bearer <router token>`，只接受 GET。
 
@@ -12,7 +12,7 @@
 
 | 排查方向 | 主要指标 |
 | --- | --- |
-| 请求与查询 | 既有 `graphdb_http_requests_total`、`graphdb_http_request_duration_seconds`、`graphdb_queries_total`、查询耗时、慢查询、读版本及 catch-up；`graphdb_queries_running` 为本进程运行或等待准入的查询数 |
+| 请求与查询 | 中断流计入 HTTP 请求数和耗时，已发送的 HTTP 状态码保留。`graphdb_http_interrupted_streams_total` 单独统计服务端中断连接的次数。指标包括 `graphdb_http_requests_total`、`graphdb_http_request_duration_seconds`、`graphdb_queries_total`、查询耗时、慢查询、读版本及 catch-up；`graphdb_queries_running` 为本进程运行或等待准入的查询数 |
 | 并发与排队 | `graphdb_admission_{enabled,active,waiting,global_limit,per_tenant_limit,queue_timeout_seconds}{pool}（query/read/write）`；已有读、写准入等待直方图和背压原因计数 |
 | 存储容量 | `graphdb_filesystem_{inspection_success,total_bytes,available_bytes,minimum_free_bytes,write_ready}{role}（data/wal/raft）`；分别检查配置的真实目录。相同文件系统的各角色容量不能相加；JSON 中 `filesystem_id` 可识别共享磁盘。旧 `graphdb_disk_*` 数据磁盘指标继续保留 |
 | inode（2.4.3） | `graphdb_filesystem_{inodes_known,total_inodes,available_inodes,minimum_free_inodes}{role}`；`inodes_known=0` 表示文件系统未提供有限 inode 总量或检查失败。`write_ready` 同时考虑字节与已知 inode 余量；不足时 diagnostics 标记 `disk_inodes_low`（独立 WAL/Raft 带角色前缀）。共享文件系统的 inode 数不能按角色相加 |
@@ -64,6 +64,27 @@ sum by (job, instance) (increase(graphdb_raft_operation_seconds_count{
   operation=~"message_send|control_send|snapshot_send",status=~"error|timeout"}[5m]))
 ```
 
+## 单机 WAL 受理与终态延迟
+
+HTTP 202 的耗时衡量采集请求到 WAL 受理响应的时间。终态直方图
+`graphdb_ingest_wal_terminal_duration_seconds` 从批次的 `accepted_at` 起算，
+到后台完成 WAL 终态处理时记录，包含等待调度、发布和重试的时间。
+重启后完成的批次也从原始受理时间起算，包含停机时间，可能拉高恢复窗口的 P99。
+`state="committed"` 和 `state="failed"` 分开统计。每条已受理的 WAL 记录完成时记一次，
+包括重新进入 WAL 后以幂等结果完成的重试。用
+`graphdb_ingest_queue_oldest_seconds` 同时观察仍在等待的批次。
+
+```promql
+# 按实例查看 HTTP 202 受理 P99
+histogram_quantile(0.99, sum by (instance, le) (
+  rate(graphdb_http_request_duration_seconds_bucket{
+    method="POST",route="POST /v1/ingest/batches",status="202"}[5m])))
+
+# 按实例查看受理到提交 P99
+histogram_quantile(0.99, sum by (instance, le) (
+  rate(graphdb_ingest_wal_terminal_duration_seconds_bucket{state="committed"}[5m])))
+```
+
 ## 观察边界与部署
 
 ### 本地写入等待与 WAL checkpoint
@@ -93,15 +114,15 @@ WAL checkpoint 先固定已持久化的前缀，再在后台扫描和编码；�
 扫描、编码写入、安装边界同步和旧段回收。`wait_committed.force_flush` 表示同步请求触发
 批量发布；它不改变持久化受理后的取消和重试语义。
 
-[2.2.4 的离线恢复保护](product-p0-p1-review5-2026-10-03.zh-CN.md)在 CLI 错误中区分角色目录锁、Raft 数据库锁和归档目标子目录冲突；失败命令以非零状态退出。这些命令在 HTTP 服务之外运行，没有新增服务指标。Raft 启动的目录锁冲突也记录在启动日志；先检查所有角色目录的真实占用进程，不要删除锁文件绕过检查。
+[2.2.4 的离线恢复保护](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/product-p0-p1-review5-2026-10-03.zh-CN.md)在 CLI 错误中区分角色目录锁、Raft 数据库锁和归档目标子目录冲突；失败命令以非零状态退出。这些命令在 HTTP 服务之外运行，没有新增服务指标。Raft 启动的目录锁冲突也记录在启动日志；先检查所有角色目录的真实占用进程，不要删除锁文件绕过检查。
 
-[2.2.4 的完整性保护](product-p0-p1-review4-2026-10-03.zh-CN.md)将已确认迁移分块的本地丢失/摘要变化作为副本应用故障；结合节点诊断的 `error`、应用位置和 `apply` 错误计数判断，不能只看提案是否多数派成功。Raft 快照图校验错误计入既有 `snapshot_build`（源端构建）或 `snapshot_restore`（接收端）操作失败，错误包含租户；源文件恢复或成员重建后再核对应用位置。合法的输入拒绝仍可能成功消费日志，需结合 409 和 catalog 的 `move.error`；缺少分块绑定的旧 importing 状态也返回 409，不是物理坏盘诊断。
+[2.2.4 的完整性保护](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/product-p0-p1-review4-2026-10-03.zh-CN.md)将已确认迁移分块的本地丢失/摘要变化作为副本应用故障；结合节点诊断的 `error`、应用位置和 `apply` 错误计数判断，不能只看提案是否多数派成功。Raft 快照图校验错误计入既有 `snapshot_build`（源端构建）或 `snapshot_restore`（接收端）操作失败，错误包含租户；源文件恢复或成员重建后再核对应用位置。合法的输入拒绝仍可能成功消费日志，需结合 409 和 catalog 的 `move.error`；缺少分块绑定的旧 importing 状态也返回 409，不是物理坏盘诊断。
 
 数据前缀绑定不一致会在启动日志中报告原值和配置值；启动拒绝时没有新的 HTTP 指标。已运行节点收到前缀不符的命令，按 `apply` 故障观察；快照命名空间不符按上述构建/恢复故障观察。错误包含对象键或前缀，先核对全组 `GRAPHDB_PREFIX`，恢复原配置后检查应用位置和已确认数据。
 
 `/v1/metrics` 和 `/v1/diagnostics` 使用最近一次本地 Raft 状态采样，JSON 提供 `status_known`、`status_age_seconds`、`status_observed_at`。term、配置、复制进度等值可能在存储或 Raft 阻塞期间变旧；本地错误、Leader ID、摘流状态及 `durable_commit_index/durable_application_lag` 直接读取当前进程状态。后两项只表示本地已经持久化的提交，不包含尚未持久化的 Raft 内存进度。`/v1/health`、私有控制接口和升级预检继续读取实时状态，阻塞时可能等待。文件系统检查等 OS 调用仍可能受到宿主机停顿影响。
 
-Raft state/leader_known/recent_active 均不是实时 quorum 证明；副本 match 是日志复制位置，不是远端图应用位置。逐节点 applied_index/application_lag 判断应用积压时需同时检查采样年龄。Follower 没有 Leader 的 progress 时 `progress_known=0`，其余进度零值表示未知。catalog/接入数量是本地缓存，结合 known 与观测时间判断，不能当作线性一致集群总量。
+Raft state/leader_known/recent_active 描述本地观测。副本 match 记录日志复制位置。用逐节点 applied_index/application_lag 判断应用积压时，同时检查采样年龄。从 2.7.3 起，写入确认前会先推进处理该写入的副本的实时应用位置。诊断采样仍可能滞后。`application_bytes` 统计已载入内存的应用数据，写入反压还会检查已持久化但尚未应用的日志量。Follower 无 Leader 的进度信息时 `progress_known=0`。catalog 和接入数量为本地缓存，应结合 known 字段和观测时间解读。
 
 JSON 诊断保留构建、部署、协调、磁盘、WAL、Raft 和问题列表，并增加准入、查询数量、逐副本状态和已有接入/catalog 观察。HTTP 200 表示诊断接口可读，不能据此放流；router JSON 返回本地 drain/cache 状态，不主动探测集群，也不声称集群健康。数据库诊断的可选 `X-Tenant-ID` 任务查询会读取该租户最多 100 条任务，通用周期采集不带此头。
 
@@ -109,4 +130,4 @@ JSON 诊断保留构建、部署、协调、磁盘、WAL、Raft 和问题列表�
 
 [22 条告警示例](../deploy/prometheus/graphdb.rules.yml) 覆盖容量、Raft 状态采样失效/过期、应用/复制积压、持久化/传输、频繁选主、准入压力、迁移错误、router 上游故障、目录失联及单机 WAL 积压。目录失联指标表示最近一次读取结果，readiness 不主动探测时可能保留历史值；结合最后成功时间和实际请求判断。阈值与持续时间需依据实际容量和 SLO 调整；`up`/抓取丢失告警由监控平台提供。OS CPU、RSS、文件描述符、磁盘 IOPS/延迟和网络吞吐需配合 node_exporter/容器监控，不能把 Go runtime 保留内存当 RSS。在线接口不执行全图完整性审计，索引健康仍需周期运行既有检查。
 
-未发布的基数保护：未匹配 HTTP 路径统一使用 unmatched；未知方法使用 OTHER。租户标签共用1024个已准入值的上限，其余及非法值汇总到 __other__，总计数不丢失。已有旧指标标签可能在升级后合并。
+指标基数保护：未匹配 HTTP 路径统一使用 unmatched；未知方法使用 OTHER。租户标签共用1024个已准入值的上限，其余及非法值汇总到 __other__，总计数不丢失。已有旧指标标签可能在升级后合并。

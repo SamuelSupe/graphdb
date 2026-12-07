@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -14,9 +16,49 @@ import (
 )
 
 func requestFilters(request Request) []Filter {
-	filters := append([]Filter(nil), request.Where...)
-	for field, value := range request.Filters {
-		filters = append(filters, Filter{Field: field, Op: "eq", Value: value})
+	filters := make([]Filter, len(request.Where), len(request.Where)+len(request.Filters))
+	copy(filters, request.Where)
+	if len(request.Filters) == 0 {
+		return filters
+	}
+	if len(request.Filters) == 1 {
+		for field, value := range request.Filters {
+			filters = append(filters, Filter{Field: field, Op: "eq", Value: value})
+		}
+		return filters
+	}
+	keys := make([]string, 0, len(request.Filters))
+	for field := range request.Filters {
+		keys = append(keys, field)
+	}
+	slices.Sort(keys)
+	for _, field := range keys {
+		filters = append(filters, Filter{Field: field, Op: "eq", Value: request.Filters[field]})
+	}
+	return filters
+}
+
+func requestIndexFilters(request Request) []Filter {
+	filters := requestFilters(request)
+	if request.WhereExpr != nil {
+		filters = appendTopLevelAndFilters(filters, request.WhereExpr)
+	}
+	return filters
+}
+
+func appendTopLevelAndFilters(filters []Filter, expr *FilterExpr) []Filter {
+	if expr == nil {
+		return filters
+	}
+	op := strings.ToLower(strings.TrimSpace(expr.Op))
+	if expr.Field != "" {
+		filters = append(filters, Filter{Field: expr.Field, Op: op, Value: expr.Value})
+		return filters
+	}
+	if op == "and" {
+		for i := range expr.Children {
+			filters = appendTopLevelAndFilters(filters, &expr.Children[i])
+		}
 	}
 	return filters
 }
@@ -163,6 +205,30 @@ func filterMatches(actual any, exists bool, filter Filter) bool {
 	case "neq":
 		return !valuesEqual(actual, filter.Value)
 	case "in":
+		if actualStr, ok := actual.(string); ok {
+			switch values := filter.Value.(type) {
+			case []string:
+				for _, value := range values {
+					if actualStr == value {
+						return true
+					}
+				}
+				return false
+			case []any:
+				for _, value := range values {
+					if s, ok := value.(string); ok {
+						if actualStr == s {
+							return true
+						}
+						continue
+					}
+					if valuesEqual(actual, value) {
+						return true
+					}
+				}
+				return false
+			}
+		}
 		for _, value := range anySlice(filter.Value) {
 			if valuesEqual(actual, value) {
 				return true
@@ -172,8 +238,38 @@ func filterMatches(actual any, exists bool, filter Filter) bool {
 	case "gt", "gte", "lt", "lte":
 		return compareFilter(actual, filter.Value, op)
 	case "prefix":
-		return strings.HasPrefix(fmt.Sprint(actual), fmt.Sprint(filter.Value))
+		return strings.HasPrefix(canonicalScalarText(actual), canonicalScalarText(filter.Value))
 	case "contains":
+		if actualStr, ok := actual.(string); ok {
+			if wantStr, ok := filter.Value.(string); ok {
+				return containsFold(actualStr, wantStr)
+			}
+			return containsFold(actualStr, canonicalScalarText(filter.Value))
+		}
+		if values, ok := actual.([]any); ok {
+			for _, value := range values {
+				if valuesEqual(value, filter.Value) {
+					return true
+				}
+			}
+			return false
+		}
+		if values, ok := actual.([]string); ok {
+			if wantStr, ok := filter.Value.(string); ok {
+				for _, value := range values {
+					if value == wantStr {
+						return true
+					}
+				}
+				return false
+			}
+			for _, value := range values {
+				if valuesEqual(value, filter.Value) {
+					return true
+				}
+			}
+			return false
+		}
 		if values, ok := reflectSlice(actual); ok {
 			for _, value := range values {
 				if valuesEqual(value, filter.Value) {
@@ -182,9 +278,9 @@ func filterMatches(actual any, exists bool, filter Filter) bool {
 			}
 			return false
 		}
-		return strings.Contains(strings.ToLower(fmt.Sprint(actual)), strings.ToLower(fmt.Sprint(filter.Value)))
+		return containsFold(canonicalScalarText(actual), canonicalScalarText(filter.Value))
 	case "fuzzy":
-		return fuzzyMatch(filterText(actual), filterText(filter.Value))
+		return fuzzyMatch(canonicalScalarText(actual), canonicalScalarText(filter.Value))
 	default:
 		return false
 	}
@@ -369,8 +465,8 @@ func compareFilter(actual any, expected any, op string) bool {
 	if leftOK && rightOK {
 		return compareFloat(left, right, op)
 	}
-	leftText := fmt.Sprint(actual)
-	rightText := fmt.Sprint(expected)
+	leftText := canonicalScalarText(actual)
+	rightText := canonicalScalarText(expected)
 	switch op {
 	case "gt":
 		return leftText > rightText
@@ -386,6 +482,9 @@ func compareFilter(actual any, expected any, op string) bool {
 }
 
 func valuesEqual(left any, right any) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
 	if timestamp, ok := left.(time.Time); ok {
 		return timestampFilterMatches(timestamp, right, "eq")
 	}
@@ -398,7 +497,56 @@ func valuesEqual(left any, right any) bool {
 	if leftOK && rightOK {
 		return leftNumber == rightNumber
 	}
+	if isSliceValue(left) && isSliceValue(right) {
+		leftSlice := anySlice(left)
+		rightSlice := anySlice(right)
+		if len(leftSlice) != len(rightSlice) {
+			return false
+		}
+		for i := range leftSlice {
+			if !valuesEqual(leftSlice[i], rightSlice[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	if leftMap, ok := asStringMap(left); ok {
+		rightMap, ok := asStringMap(right)
+		if !ok || len(leftMap) != len(rightMap) {
+			return false
+		}
+		for k, lv := range leftMap {
+			rv, exists := rightMap[k]
+			if !exists || !valuesEqual(lv, rv) {
+				return false
+			}
+		}
+		return true
+	}
 	return reflect.DeepEqual(left, right)
+}
+
+func asStringMap(v any) (map[string]any, bool) {
+	switch m := v.(type) {
+	case map[string]any:
+		return m, true
+	case graph.Fields:
+		return map[string]any(m), true
+	default:
+		return nil, false
+	}
+}
+
+func isSliceValue(v any) bool {
+	if v == nil {
+		return false
+	}
+	switch v.(type) {
+	case []any, []string, []int, []int64, []float64, []bool:
+		return true
+	default:
+		return reflect.TypeOf(v).Kind() == reflect.Slice
+	}
 }
 
 func compareFloat(left, right float64, op string) bool {
@@ -469,6 +617,43 @@ func indexableFilterValue(value any) bool {
 	}
 }
 
+func canonicalScalarText(value any) string {
+	switch typed := value.(type) {
+	case string:
+		return typed
+	case float64:
+		if !math.IsNaN(typed) && !math.IsInf(typed, 0) && math.Trunc(typed) == typed && math.Abs(typed) <= 1e20 {
+			if typed == 0 {
+				return "0"
+			}
+			return strconv.FormatFloat(typed, 'f', -1, 64)
+		}
+		return strconv.FormatFloat(typed, 'g', -1, 64)
+	case float32:
+		f := float64(typed)
+		if !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f && math.Abs(f) <= 1e20 {
+			if f == 0 {
+				return "0"
+			}
+			return strconv.FormatFloat(f, 'f', -1, 32)
+		}
+		return strconv.FormatFloat(f, 'g', -1, 32)
+	case int:
+		return strconv.Itoa(typed)
+	case int64:
+		return strconv.FormatInt(typed, 10)
+	case int32:
+		return strconv.FormatInt(int64(typed), 10)
+	case json.Number:
+		if f, err := typed.Float64(); err == nil {
+			return canonicalScalarText(f)
+		}
+		return typed.String()
+	default:
+		return fmt.Sprint(value)
+	}
+}
+
 func asFloat(value any) (float64, bool) {
 	switch typed := value.(type) {
 	case float64:
@@ -480,6 +665,20 @@ func asFloat(value any) (float64, bool) {
 	case int64:
 		return float64(typed), true
 	case int32:
+		return float64(typed), true
+	case int16:
+		return float64(typed), true
+	case int8:
+		return float64(typed), true
+	case uint:
+		return float64(typed), true
+	case uint64:
+		return float64(typed), true
+	case uint32:
+		return float64(typed), true
+	case uint16:
+		return float64(typed), true
+	case uint8:
 		return float64(typed), true
 	case json.Number:
 		value, err := typed.Float64()
@@ -508,6 +707,53 @@ func fuzzyMatch(text, pattern string) bool {
 		want = unicode.ToLower(want)
 	}
 	return false
+}
+
+func containsFold(s, substr string) bool {
+	if substr == "" {
+		return true
+	}
+	// Fast path for ASCII haystack and needle (zero allocations).
+	if isASCIIString(s) && isASCIIString(substr) {
+		if len(substr) > len(s) {
+			return false
+		}
+		first := asciiLower(substr[0])
+		limit := len(s) - len(substr)
+		for i := 0; i <= limit; i++ {
+			if asciiLower(s[i]) != first {
+				continue
+			}
+			matched := true
+			for j := 1; j < len(substr); j++ {
+				if asciiLower(s[i+j]) != asciiLower(substr[j]) {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				return true
+			}
+		}
+		return false
+	}
+	return strings.Contains(strings.ToLower(s), strings.ToLower(substr))
+}
+
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiLower(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
 }
 
 func filterText(value any) string {

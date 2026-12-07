@@ -3,10 +3,14 @@ package main
 import (
 	"fmt"
 	"io"
+	"math/rand/v2"
+	"slices"
 	"sort"
 	"sync"
 	"time"
 )
+
+const maxLatencySamples = 65536
 
 type registry struct {
 	mu   sync.Mutex
@@ -14,10 +18,11 @@ type registry struct {
 }
 
 type metric struct {
-	count    int
-	errors   int
-	statuses map[int]int
-	latency  []time.Duration
+	count      int
+	errors     int
+	statuses   map[int]int
+	latency    []time.Duration
+	maxLatency time.Duration
 }
 
 type metricReport struct {
@@ -53,7 +58,14 @@ func (r *registry) add(name string, latency time.Duration, status int, err error
 	if status != 0 {
 		m.statuses[status]++
 	}
-	m.latency = append(m.latency, latency)
+	if latency > m.maxLatency {
+		m.maxLatency = latency
+	}
+	if len(m.latency) < maxLatencySamples {
+		m.latency = append(m.latency, latency)
+	} else if idx := rand.IntN(m.count); idx < maxLatencySamples {
+		m.latency[idx] = latency
+	}
 }
 
 func (r *registry) hasErrors() bool {
@@ -80,34 +92,55 @@ func (r *registry) print(w io.Writer) {
 }
 
 func (r *registry) snapshot() []metricReport {
+	type rawSnapshot struct {
+		name       string
+		count      int
+		errors     int
+		statuses   map[int]int
+		latency    []time.Duration
+		maxLatency time.Duration
+	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	names := make([]string, 0, len(r.data))
 	for name := range r.data {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	reports := make([]metricReport, 0, len(names))
+	raw := make([]rawSnapshot, 0, len(names))
 	for _, name := range names {
 		m := r.data[name]
-		latency := append([]time.Duration(nil), m.latency...)
-		sort.Slice(latency, func(i, j int) bool { return latency[i] < latency[j] })
 		statuses := make(map[int]int, len(m.statuses))
 		for status, count := range m.statuses {
 			statuses[status] = count
 		}
+		raw = append(raw, rawSnapshot{
+			name:       name,
+			count:      m.count,
+			errors:     m.errors,
+			statuses:   statuses,
+			latency:    append([]time.Duration(nil), m.latency...),
+			maxLatency: m.maxLatency,
+		})
+	}
+	r.mu.Unlock()
+	reports := make([]metricReport, 0, len(raw))
+	for _, item := range raw {
+		slices.Sort(item.latency)
+		p50 := pct(item.latency, 50)
+		p95 := pct(item.latency, 95)
+		p99 := pct(item.latency, 99)
 		reports = append(reports, metricReport{
-			Name:     name,
-			P50US:    pct(latency, 50).Microseconds(),
-			P95US:    pct(latency, 95).Microseconds(),
-			P99US:    pct(latency, 99).Microseconds(),
-			Count:    m.count,
-			Errors:   m.errors,
-			Statuses: statuses,
-			P50MS:    pct(latency, 50).Milliseconds(),
-			P95MS:    pct(latency, 95).Milliseconds(),
-			P99MS:    pct(latency, 99).Milliseconds(),
-			MaxMS:    pct(latency, 100).Milliseconds(),
+			Name:     item.name,
+			P50US:    p50.Microseconds(),
+			P95US:    p95.Microseconds(),
+			P99US:    p99.Microseconds(),
+			Count:    item.count,
+			Errors:   item.errors,
+			Statuses: item.statuses,
+			P50MS:    p50.Milliseconds(),
+			P95MS:    p95.Milliseconds(),
+			P99MS:    p99.Milliseconds(),
+			MaxMS:    item.maxLatency.Milliseconds(),
 		})
 	}
 	return reports

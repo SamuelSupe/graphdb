@@ -4,6 +4,31 @@ import (
 	"fmt"
 )
 
+func (g *Graph) validateExplicitEntityFieldsWithSpecs(
+	entity *Entity,
+	specs map[string]FieldSpec,
+) error {
+	for name, spec := range specs {
+		value, exists := entity.Fields[name]
+		if !exists {
+			continue
+		}
+		if !valueMatchesType(value, spec.Type) {
+			return fmt.Errorf("entity %q field %q does not match type %q", entity.ID, name, spec.Type)
+		}
+		if len(spec.Enum) > 0 && !valueInEnum(value, spec.Enum) {
+			return fmt.Errorf("entity %q field %q value is not in enum", entity.ID, name)
+		}
+	}
+	for name, value := range entity.Identity {
+		if value == nil {
+			delete(entity.Identity, name)
+		}
+	}
+	g.populateIdentity(entity)
+	return nil
+}
+
 func (g *Graph) applyEntitySchemaWithSpecs(
 	entity *Entity,
 	specs map[string]FieldSpec,
@@ -35,6 +60,49 @@ func (g *Graph) applyEntitySchemaWithSpecs(
 	}
 	g.populateIdentity(entity)
 	return nil
+}
+
+// FieldType returns the effective schema field type for kind.field without
+// copying the full effective field specification map.
+func (g *Graph) FieldType(kind, field string) (string, bool) {
+	if g == nil || kind == "" || field == "" {
+		return "", false
+	}
+	ciType, ok := g.CITypes[kind]
+	if !ok {
+		return "", false
+	}
+	if spec, ok := ciType.Fields[field]; ok {
+		return spec.Type, true
+	}
+	if len(ciType.Extends) == 0 {
+		return "", false
+	}
+	return g.inheritedFieldType(kind, field, map[string]struct{}{})
+}
+
+func (g *Graph) inheritedFieldType(kind, field string, seen map[string]struct{}) (string, bool) {
+	ciType, ok := g.CITypes[kind]
+	if !ok {
+		return "", false
+	}
+	if spec, ok := ciType.Fields[field]; ok {
+		return spec.Type, true
+	}
+	if _, loop := seen[kind]; loop {
+		return "", false
+	}
+	seen[kind] = struct{}{}
+	defer delete(seen, kind)
+	var found string
+	matched := false
+	for _, parent := range ciType.Extends {
+		if t, ok := g.inheritedFieldType(parent, field, seen); ok {
+			found = t
+			matched = true
+		}
+	}
+	return found, matched
 }
 
 func (g *Graph) effectiveFieldsCached(
@@ -90,12 +158,26 @@ func (g *Graph) effectiveFields(
 	return fields, nil
 }
 
+func copyFieldSpec(spec FieldSpec) FieldSpec {
+	spec.Default = copyAny(spec.Default)
+	spec.Enum = copyAnySlice(spec.Enum)
+	return spec
+}
+
 func (g *Graph) EffectiveFields(kind string) (map[string]FieldSpec, error) {
-	return g.effectiveFields(
+	resolved, err := g.effectiveFields(
 		kind,
 		map[string]struct{}{},
 		map[string]map[string]FieldSpec{},
 	)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]FieldSpec, len(resolved))
+	for name, spec := range resolved {
+		out[name] = copyFieldSpec(spec)
+	}
+	return out, nil
 }
 
 func (g *Graph) validateCITypes() error {
@@ -146,7 +228,7 @@ func (g *Graph) validateEntitiesAgainstCITypesForKinds(
 	kinds map[string]struct{},
 ) error {
 	if kinds == nil {
-		kinds = entityKindSet(g.Entities)
+		kinds = g.usedEntityKindSet()
 	}
 	fieldsByKind := make(map[string]map[string]FieldSpec, len(kinds))
 	for kind := range kinds {
@@ -161,21 +243,28 @@ func (g *Graph) validateEntitiesAgainstCITypesForKinds(
 		return err
 	}
 	identityOwners := map[string]map[string]string{}
-	for _, entity := range g.Entities.All() {
-		if _, affected := kinds[entity.Kind]; !affected {
+	for kind := range kinds {
+		kindIDs := g.kindEntityIDs.At(kind)
+		if kindIDs == nil {
 			continue
 		}
-		if err := validateEntityFieldsWithSpecs(
-			entity,
-			fieldsByKind[entity.Kind],
-		); err != nil {
-			return err
-		}
-		if err := uniqueValidator.validate(entity); err != nil {
-			return err
-		}
-		if err := g.validateCIIdentityOwners(entity, identityOwners); err != nil {
-			return err
+		for id := range kindIDs.Keys() {
+			entity, ok := g.Entities.Get(id)
+			if !ok {
+				continue
+			}
+			if err := validateEntityFieldsWithSpecs(
+				entity,
+				fieldsByKind[entity.Kind],
+			); err != nil {
+				return err
+			}
+			if err := uniqueValidator.validate(entity); err != nil {
+				return err
+			}
+			if err := g.validateCIIdentityOwners(entity, identityOwners); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -232,23 +321,31 @@ func validateEntityFieldsWithSpecs(
 }
 
 func (g *Graph) populateIdentity(entity *Entity) {
-	if entity.Identity == nil {
-		entity.Identity = map[string]any{}
-	}
 	ciType, ok := g.CITypes[entity.Kind]
-	if ok {
+	hasKeys := ok && len(ciType.IdentityKeys) > 0
+	if !hasKeys && len(entity.Sources) == 0 {
+		return
+	}
+	ensureIdentity := func() {
+		if entity.Identity == nil {
+			entity.Identity = map[string]any{}
+		}
+	}
+	if hasKeys {
 		for _, key := range ciType.IdentityKeys {
 			for _, field := range key.Fields {
 				if _, exists := entity.Identity[field]; exists {
 					continue
 				}
 				if value, ok := entity.Fields[field]; ok {
+					ensureIdentity()
 					entity.Identity[field] = copyAny(value)
 				}
 			}
 		}
 	}
 	for _, source := range entity.Sources {
+		ensureIdentity()
 		entity.Identity["source:"+source.Source] = source.ExternalID
 	}
 }

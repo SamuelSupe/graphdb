@@ -11,22 +11,18 @@ import (
 var errGCPaused = errors.New("gc checkpoint paused")
 
 type gcCheckpointRunner struct {
-	options    GCOptions
-	checkpoint GCCheckpoint
-	prefixSeen map[string]struct{}
-	started    time.Time
-	visited    int
-	bytes      int64
-	listing    *gcListingRequest
+	options        GCOptions
+	checkpoint     GCCheckpoint
+	prefixSeen     map[string]struct{}
+	started        time.Time
+	visited        int
+	bytes          int64
+	lastVisitedKey string
+	listing        *gcListingRequest
 	// Only a few repeated boundaries need parsing; object keys are transient.
 	// This fixed cache cannot grow with tenant size or candidate count.
 	positions    [4]gcCheckpointPosition
 	positionNext int
-}
-
-type gcCheckpointPosition struct {
-	cursor string
-	value  gcIndexPosition
 }
 
 type gcListing struct {
@@ -63,13 +59,20 @@ func (r *gcCheckpointRunner) visit(object ObjectInfo) error {
 		return nil
 	}
 	if r.visited > 0 && (r.visited >= 512 || r.bytes >= gcBatchBytes || (!r.options.replicated && time.Since(r.started) >= gcBatchDuration)) {
-		r.pauseBeforeObject(object.Key)
+		if r.lastVisitedKey != "" && r.lastVisitedKey < object.Key && r.lastVisitedKey > r.checkpoint.Cursor {
+			r.pauseAt(r.lastVisitedKey)
+		} else {
+			r.pauseBeforeObject(object.Key)
+		}
 		return errGCPaused
 	}
 	r.visited++
 	r.checkpoint.VisitedObjects++
 	r.recordObject(object.Key, "visited")
 	r.bytes += object.Size
+	if object.Key != "" {
+		r.lastVisitedKey = object.Key
+	}
 	return nil
 }
 
@@ -97,10 +100,12 @@ func (r *gcCheckpointRunner) deleteExistingKeyIgnoringCursor(
 	objects ObjectStore,
 	key string,
 ) (bool, error) {
-	if _, err := objectMeta(withExpectedObjectNotFound(ctx), objects, key); errors.Is(err, ErrNotFound) {
-		return false, nil
-	} else if err != nil {
+	exists, err := objectExists(withExpectedObjectNotFound(ctx), objects, key)
+	if err != nil {
 		return false, err
+	}
+	if !exists {
+		return false, nil
 	}
 	return r.deleteKeyIgnoringCursor(ctx, objects, key)
 }
@@ -110,10 +115,12 @@ func (r *gcCheckpointRunner) planExistingKeyIgnoringLimit(
 	objects ObjectStore,
 	key string,
 ) error {
-	if _, err := objectMeta(withExpectedObjectNotFound(ctx), objects, key); errors.Is(err, ErrNotFound) {
-		return nil
-	} else if err != nil {
+	exists, err := objectExists(withExpectedObjectNotFound(ctx), objects, key)
+	if err != nil {
 		return err
+	}
+	if !exists {
+		return nil
 	}
 	r.checkpoint.ScannedKeys++
 	r.checkpoint.LastKey = key
@@ -121,6 +128,102 @@ func (r *gcCheckpointRunner) planExistingKeyIgnoringLimit(
 	r.recordObject(key, "planned")
 	r.checkpoint.PlannedKeys = append(r.checkpoint.PlannedKeys, key)
 	return objectContextErr(ctx)
+}
+
+func (r *gcCheckpointRunner) deleteKeyWithCursor(ctx context.Context, objects ObjectStore, key string, honorCursor bool) (bool, error) {
+	return r.deleteKeyWithCondition(ctx, objects, key, honorCursor, "")
+}
+
+func (r *gcCheckpointRunner) limitReached() bool {
+	if r.options.MaxDeletes <= 0 {
+		return false
+	}
+	return r.checkpoint.Deleted+r.checkpoint.Planned >= r.options.MaxDeletes
+}
+
+func (r *gcCheckpointRunner) pause() {
+	r.checkpoint.Paused = true
+	r.checkpoint.NextCursor = r.checkpoint.LastKey
+}
+
+func (r *gcCheckpointRunner) pauseAt(key string) {
+	if key == "" {
+		return
+	}
+	r.checkpoint.LastKey = key
+	r.checkpoint.NextCursor = key
+	r.checkpoint.Paused = true
+}
+
+func (r *gcCheckpointRunner) pauseBeforeObject(key string) {
+	if key == "" {
+		return
+	}
+	// Listing cursors are exclusive. A strict prefix of the current key makes
+	// that task visible again without rescanning previously completed tasks.
+	cursor := key[:len(key)-1]
+	r.checkpoint.NextCursor = cursor
+	r.checkpoint.Paused = true
+}
+
+func (r *gcCheckpointRunner) scanPageLimit() int {
+	if r.options.MaxDeletes <= 0 {
+		return 0
+	}
+	limit := 512
+	return max(64, min(limit, r.options.MaxDeletes*2))
+}
+
+func (r *gcCheckpointRunner) pageCursor(prefix string) (string, bool) {
+	cursor := r.options.CheckpointCursor
+	if cursor == "" {
+		return "", false
+	}
+	if strings.HasPrefix(cursor, prefix) {
+		return cursor, false
+	}
+	return "", r.comparePositions(cursor, prefix) > 0
+}
+
+func (r *gcCheckpointRunner) listPage(ctx context.Context, objects ObjectStore, prefix string) ([]ObjectInfo, string, bool, error) {
+	r.addPrefix(prefix)
+	cursor, skip := r.pageCursor(prefix)
+	if skip {
+		delete(r.options.listings, prefix)
+		return nil, "", true, nil
+	}
+	items, next, err := r.loadListing(ctx, objects, prefix, cursor, r.scanPageLimit())
+	return items, next, false, err
+}
+
+func (r *gcCheckpointRunner) pauseAfterPage(next string) error {
+	if r.checkpoint.Paused {
+		return errGCPaused
+	}
+	if next == "" {
+		return nil
+	}
+	r.pauseAt(next)
+	return errGCPaused
+}
+
+func (r *gcCheckpointRunner) result() GCCheckpoint {
+	out := r.checkpoint
+	out.Completed = !out.Paused
+	if r.options.orderedIndex {
+		out.LastKey = encodeGCIndexFilePosition(out.LastKey)
+		out.NextCursor = encodeGCIndexFilePosition(out.NextCursor)
+	}
+	return out
+}
+
+func gcPaused(err error) bool {
+	return errors.Is(err, errGCPaused)
+}
+
+type gcCheckpointPosition struct {
+	cursor string
+	value  gcIndexPosition
 }
 
 // Receipt GC must not unlink a newer result published after validation.
@@ -135,10 +238,6 @@ func (r *gcCheckpointRunner) deleteKeyIfMatch(ctx context.Context, objects Objec
 func (r *gcCheckpointRunner) deferRecheck(key string) {
 	r.checkpoint.DeferredFiles++
 	r.recordObject(key, "deferred_recheck")
-}
-
-func (r *gcCheckpointRunner) deleteKeyWithCursor(ctx context.Context, objects ObjectStore, key string, honorCursor bool) (bool, error) {
-	return r.deleteKeyWithCondition(ctx, objects, key, honorCursor, "")
 }
 
 func (r *gcCheckpointRunner) deleteKeyWithCondition(ctx context.Context, objects ObjectStore, key string, honorCursor bool, etag string) (bool, error) {
@@ -235,57 +334,6 @@ func (r *gcCheckpointRunner) deferPinnedKey(key string) bool {
 	return true
 }
 
-func (r *gcCheckpointRunner) limitReached() bool {
-	if r.options.MaxDeletes <= 0 {
-		return false
-	}
-	return r.checkpoint.Deleted+r.checkpoint.Planned >= r.options.MaxDeletes
-}
-
-func (r *gcCheckpointRunner) pause() {
-	r.checkpoint.Paused = true
-	r.checkpoint.NextCursor = r.checkpoint.LastKey
-}
-
-func (r *gcCheckpointRunner) pauseAt(key string) {
-	if key == "" {
-		return
-	}
-	r.checkpoint.LastKey = key
-	r.checkpoint.NextCursor = key
-	r.checkpoint.Paused = true
-}
-
-func (r *gcCheckpointRunner) pauseBeforeObject(key string) {
-	if key == "" {
-		return
-	}
-	// Listing cursors are exclusive. A strict prefix of the current key makes
-	// that task visible again without rescanning previously completed tasks.
-	cursor := key[:len(key)-1]
-	r.checkpoint.NextCursor = cursor
-	r.checkpoint.Paused = true
-}
-
-func (r *gcCheckpointRunner) scanPageLimit() int {
-	if r.options.MaxDeletes <= 0 {
-		return 0
-	}
-	limit := 512
-	return max(64, min(limit, r.options.MaxDeletes*2))
-}
-
-func (r *gcCheckpointRunner) pageCursor(prefix string) (string, bool) {
-	cursor := r.options.CheckpointCursor
-	if cursor == "" {
-		return "", false
-	}
-	if strings.HasPrefix(cursor, prefix) {
-		return cursor, false
-	}
-	return "", r.comparePositions(cursor, prefix) > 0
-}
-
 func (r *gcCheckpointRunner) comparePositions(a, b string) int {
 	if r.options.orderedIndex {
 		return r.parsedPosition(a).compare(r.parsedPosition(b))
@@ -308,17 +356,6 @@ func (r *gcCheckpointRunner) parsedPosition(cursor string) gcIndexPosition {
 	r.positions[r.positionNext] = gcCheckpointPosition{cursor: cursor, value: position}
 	r.positionNext = (r.positionNext + 1) % len(r.positions)
 	return position
-}
-
-func (r *gcCheckpointRunner) listPage(ctx context.Context, objects ObjectStore, prefix string) ([]ObjectInfo, string, bool, error) {
-	r.addPrefix(prefix)
-	cursor, skip := r.pageCursor(prefix)
-	if skip {
-		delete(r.options.listings, prefix)
-		return nil, "", true, nil
-	}
-	items, next, err := r.loadListing(ctx, objects, prefix, cursor, r.scanPageLimit())
-	return items, next, false, err
 }
 
 func (r *gcCheckpointRunner) loadListing(ctx context.Context, objects ObjectStore, prefix, cursor string, limit int) ([]ObjectInfo, string, error) {
@@ -352,29 +389,4 @@ func (r *gcCheckpointRunner) loadListing(ctx context.Context, objects ObjectStor
 		return page.items[start:], page.next, objectContextErr(ctx)
 	}
 	return listObjectPage(ctx, objects, prefix, cursor, limit)
-}
-
-func (r *gcCheckpointRunner) pauseAfterPage(next string) error {
-	if r.checkpoint.Paused {
-		return errGCPaused
-	}
-	if next == "" {
-		return nil
-	}
-	r.pauseAt(next)
-	return errGCPaused
-}
-
-func (r *gcCheckpointRunner) result() GCCheckpoint {
-	out := r.checkpoint
-	out.Completed = !out.Paused
-	if r.options.orderedIndex {
-		out.LastKey = encodeGCIndexFilePosition(out.LastKey)
-		out.NextCursor = encodeGCIndexFilePosition(out.NextCursor)
-	}
-	return out
-}
-
-func gcPaused(err error) bool {
-	return errors.Is(err, errGCPaused)
 }

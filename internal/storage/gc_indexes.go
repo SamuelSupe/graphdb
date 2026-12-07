@@ -12,7 +12,7 @@ func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID st
 	if err := s.cleanupReverseIndexOrphans(ctx, tenantID, checkpoint); err != nil {
 		return err
 	}
-	if !checkpoint.options.SkipEntityRecordCleanup {
+	if (!s.WriteEntityRecords || !s.UseEntityRecordsForRead) && !checkpoint.options.SkipEntityRecordCleanup {
 		deleted, _, err := s.cleanupEntityRecordsLocked(ctx, tenantID, checkpoint)
 		report.DeletedEntityRecords += deleted
 		if err != nil {
@@ -77,6 +77,12 @@ func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID st
 		if checkpoint.deferPinnedKey(object.Key) {
 			checkpoint.checkpoint.ScannedKeys++
 			checkpoint.checkpoint.LastKey = object.Key
+			if checkpoint.options.view.stale() {
+				// Reacquire the roots for the next key. A later GC pass can
+				// reconsider this file even under repeated root publication.
+				checkpoint.pause()
+				return errGCPaused
+			}
 			continue
 		}
 		if isAdjacencyObjectKey(object.Key) {
@@ -125,7 +131,7 @@ func (s *TenantStore) cachedRetainedAdjacencyKeys(ctx context.Context, tenant st
 	}
 	// Reuse directory names only between pages of this mark. A new mark
 	// starts from live directory contents, including new immutable aliases.
-	ctx = context.WithValue(ctx, fileListDirectoriesKey{}, make(fileListDirectories))
+	ctx = context.WithValue(ctx, fileListDirectoriesKey{}, newFileListDirectories())
 	keys, err := s.retainedAdjacencyKeys(ctx, tenant, catalog)
 	if err == nil && cache.generation.Load() == generation {
 		cache.keys = keys

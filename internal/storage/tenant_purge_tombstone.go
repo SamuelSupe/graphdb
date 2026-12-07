@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"path"
 	"time"
+
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/identity"
 )
 
 const (
@@ -26,7 +28,7 @@ type cachedTenantPurgeTombstone struct {
 }
 
 func (s *TenantStore) tenantPurgeTombstoneKey(tenantID string) string {
-	return path.Join(s.Prefix, "control", "tenant-purges", objectSegment(tenantID)+".parquet")
+	return path.Join(s.Prefix, "control", "tenant-purges", identity.ObjectSegment(tenantID)+".parquet")
 }
 
 func (s *TenantStore) beginTenantPurge(
@@ -220,6 +222,21 @@ func tenantPurgeFenceEpoch(metadata TenantMetadata) int64 {
 	return 0
 }
 
+func IsCompleteTenantPurgeTombstone(ctx context.Context, tenantID string, data []byte) (bool, error) {
+	if len(data) == 0 {
+		return false, nil
+	}
+	metadata, err := decodeParquetTenantMetadata(ctx, data)
+	if err != nil {
+		return false, fmt.Errorf("decode tenant purge tombstone: %w", err)
+	}
+	if metadata.TenantID != tenantID || normalizeTenantStatus(metadata.Status) != TenantStatusDeleted {
+		return false, fmt.Errorf("tenant purge tombstone mismatch for %q", tenantID)
+	}
+	phase, _ := tenantPurgeState(metadata, true)
+	return phase == tenantPurgePhaseComplete, nil
+}
+
 func (s *TenantStore) getTenantPurgeTombstone(ctx context.Context, tenantID string) (TenantMetadata, bool, ObjectMeta, error) {
 	key := s.tenantPurgeTombstoneKey(tenantID)
 	s.clearWriterObjectKey(key)
@@ -256,23 +273,25 @@ func tenantPurgeState(metadata TenantMetadata, exists bool) (string, string) {
 
 func (s *TenantStore) tenantPurgeTombstoneExists(ctx context.Context, tenantID string) (bool, error) {
 	metadata, exists, _, err := s.getTenantPurgeTombstone(ctx, tenantID)
+	now := time.Now().UTC()
 	if err != nil || !exists {
 		if err == nil {
-			s.setCachedTenantPurgeTombstone(tenantID, cachedTenantPurgeTombstone{phase: tenantPurgePhaseCleared, checkedAt: mutationTime(ctx)})
+			s.setCachedTenantPurgeTombstone(tenantID, cachedTenantPurgeTombstone{phase: tenantPurgePhaseCleared, checkedAt: now})
 		}
 		return false, err
 	}
 	phase, operationID := tenantPurgeState(metadata, true)
 	s.setCachedTenantPurgeTombstone(tenantID, cachedTenantPurgeTombstone{
-		phase: phase, operationID: operationID, exists: true, checkedAt: mutationTime(ctx),
+		phase: phase, operationID: operationID, exists: true, checkedAt: now,
 	})
 	return phase != tenantPurgePhaseCleared, nil
 }
 
 func (s *TenantStore) tenantPurgeTombstoneExistsCached(ctx context.Context, tenantID string) (bool, error) {
-	now := mutationTime(ctx)
-	if cached, ok := s.getCachedTenantPurgeTombstone(tenantID, now); ok {
-		return cached.exists && cached.phase != tenantPurgePhaseCleared, nil
+	if !IsReplicatedContext(ctx) {
+		if cached, ok := s.getCachedTenantPurgeTombstone(tenantID, time.Now().UTC()); ok {
+			return cached.exists && cached.phase != tenantPurgePhaseCleared, nil
+		}
 	}
 	return s.tenantPurgeTombstoneExists(ctx, tenantID)
 }
@@ -295,6 +314,12 @@ func (s *TenantStore) deleteCachedTenantPurgeTombstone(tenantID string) {
 	s.lockMu.Lock()
 	defer s.lockMu.Unlock()
 	delete(s.purgeTombstoneCache, tenantID)
+}
+
+func (s *TenantStore) clearPurgeTombstoneCache() {
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	clear(s.purgeTombstoneCache)
 }
 
 func (s *TenantStore) lifecycleCacheTTL() time.Duration {

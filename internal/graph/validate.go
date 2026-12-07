@@ -2,10 +2,19 @@ package graph
 
 import (
 	"fmt"
+	"math"
 	"strings"
 )
 
+func invalidConfidence(v float64) bool {
+	return math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 1
+}
+
 func normalizeEntity(entity Entity) (Entity, error) {
+	return normalizeEntityWithOptions(entity, false)
+}
+
+func normalizeEntityWithOptions(entity Entity, fieldsPrepared bool) (Entity, error) {
 	entity.ID = strings.TrimSpace(entity.ID)
 	entity.Kind = strings.TrimSpace(entity.Kind)
 	entity.Source = strings.TrimSpace(entity.Source)
@@ -20,15 +29,21 @@ func normalizeEntity(entity Entity) (Entity, error) {
 	if entity.Fields == nil {
 		entity.Fields = Fields{}
 	}
-	if err := prepareEntityFieldWrites(&entity); err != nil {
-		return Entity{}, fmt.Errorf("entity %q fields: %w", entity.ID, err)
+	if !fieldsPrepared {
+		if err := prepareEntityFieldWrites(&entity); err != nil {
+			return Entity{}, fmt.Errorf("entity %q fields: %w", entity.ID, err)
+		}
 	}
-	identity, err := normalizeFields(entity.Identity)
-	if err != nil {
-		return Entity{}, fmt.Errorf("entity %q identity_keys: %w", entity.ID, err)
+	if len(entity.Identity) > 0 {
+		identity, err := normalizeFields(entity.Identity)
+		if err != nil {
+			return Entity{}, fmt.Errorf("entity %q identity_keys: %w", entity.ID, err)
+		}
+		entity.Identity = identity
+	} else {
+		entity.Identity = map[string]any{}
 	}
-	entity.Identity = identity
-	if entity.Confidence < 0 || entity.Confidence > 1 {
+	if invalidConfidence(entity.Confidence) {
 		return Entity{}, fmt.Errorf("entity %q confidence must be between 0 and 1", entity.ID)
 	}
 	entity.FieldSources = normalizeFieldSources(entity.FieldSources)
@@ -56,7 +71,7 @@ func normalizeEdge(edge Edge) (Edge, error) {
 		return Edge{}, fmt.Errorf("edge %q fields: %w", edge.ID, err)
 	}
 	edge.Fields = fields
-	if edge.Confidence < 0 || edge.Confidence > 1 {
+	if invalidConfidence(edge.Confidence) {
 		return Edge{}, fmt.Errorf("edge %q confidence must be between 0 and 1", edge.ID)
 	}
 	edge.FieldSources = normalizeFieldSources(edge.FieldSources)
@@ -84,7 +99,7 @@ func normalizeSources(entity Entity) []EntitySource {
 		if source.Source == "" || source.ExternalID == "" {
 			continue
 		}
-		if source.Confidence < 0 || source.Confidence > 1 {
+		if invalidConfidence(source.Confidence) {
 			source.Confidence = 0
 		}
 		key := source.Source + "\x00" + source.ExternalID
@@ -98,6 +113,8 @@ func normalizeSources(entity Entity) []EntitySource {
 }
 
 func sanitizeIncomingEntitySources(entity *Entity) {
+	entity.MergedFrom = nil
+	entity.SplitFrom = ""
 	if entity.Source == "" || entity.ExternalID == "" {
 		if entity.Source == "" && entity.ExternalID == "" && len(entity.Sources) == 1 {
 			entity.Source = entity.Sources[0].Source
@@ -132,7 +149,7 @@ func normalizeFieldSources(sources map[string]FieldSource) map[string]FieldSourc
 			continue
 		}
 		source.Source = strings.TrimSpace(source.Source)
-		if source.Confidence < 0 || source.Confidence > 1 {
+		if invalidConfidence(source.Confidence) {
 			source.Confidence = 0
 		}
 		out[field] = source

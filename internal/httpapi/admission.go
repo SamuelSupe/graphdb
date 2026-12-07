@@ -10,66 +10,120 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/query"
 )
 
-type QueryAdmission struct {
-	global       chan struct{}
-	perTenantMax int
-	queueTimeout time.Duration
-	mu           sync.Mutex
-	tenants      map[string]*tenantAdmission
-	active       atomic.Int64
-	waiting      atomic.Int64
+type slotAdmission struct {
+	finishingEnabled bool
+	global           chan struct{}
+	perTenantMax     int
+	queueTimeout     time.Duration
+	timeoutErr       func() error
+	mu               sync.Mutex
+	tenants          map[string]*tenantAdmission
+	idle             []*tenantAdmission
+	active           atomic.Int64
+	waiting          atomic.Int64
 }
 
 type tenantAdmission struct {
-	slot chan struct{}
-	refs int
+	finishing chan struct{}
+	slot      chan struct{}
+	refs      int
+}
+
+type QueryAdmission struct {
+	slotAdmission
+}
+
+func (a *slotAdmission) init(maxGlobal int, maxPerTenant int, queueTimeout time.Duration, timeoutErr func() error) {
+	a.perTenantMax = maxPerTenant
+	a.queueTimeout = queueTimeout
+	a.timeoutErr = timeoutErr
+	a.tenants = map[string]*tenantAdmission{}
+	if maxGlobal > 0 {
+		a.global = make(chan struct{}, maxGlobal)
+	}
 }
 
 func NewQueryAdmission(maxGlobal int, maxPerTenant int, queueTimeout time.Duration) *QueryAdmission {
-	admission := &QueryAdmission{perTenantMax: maxPerTenant, queueTimeout: queueTimeout, tenants: map[string]*tenantAdmission{}}
-	if maxGlobal > 0 {
-		admission.global = make(chan struct{}, maxGlobal)
-	}
+	admission := &QueryAdmission{}
+	admission.init(maxGlobal, maxPerTenant, queueTimeout, queryAdmissionTimeoutError)
 	return admission
+}
+
+func queryAdmissionTimeoutError() error {
+	return fmt.Errorf("%w: query admission queue timeout", query.ErrLimitExceeded)
 }
 
 func (a *QueryAdmission) Acquire(ctx context.Context, tenantID string) (func(), error) {
 	if a == nil {
 		return func() {}, nil
 	}
+	return a.slotAdmission.acquire(ctx, tenantID)
+}
+
+func (a *slotAdmission) acquire(ctx context.Context, tenantID string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	a.waiting.Add(1)
 	defer a.waiting.Add(-1)
-	ctx, cancel := a.withQueueTimeout(ctx)
+
 	tenant := a.retainTenant(tenantID)
-	if err := acquireSlot(ctx, tenantSlot(tenant)); err != nil {
+	tSlot := tenantSlot(tenant)
+	// Fast path: try acquiring both slots non-blockingly before allocating a
+	// queue-timeout context and timer.
+	if tryAcquireSlot(tSlot) {
+		if tryAcquireSlot(a.global) {
+			if err := ctx.Err(); err != nil {
+				releaseSlot(a.global)
+				releaseSlot(tSlot)
+				a.releaseTenant(tenantID, tenant)
+				return nil, err
+			}
+			return a.makeRelease(tenantID, tenant), nil
+		}
+		// Tenant slot acquired; wait only on global slot.
+		waitCtx, cancel := a.withQueueTimeout(ctx)
+		defer cancel()
+		if err := a.acquireSlotBlocking(ctx, waitCtx, a.global); err != nil {
+			releaseSlot(tSlot)
+			a.releaseTenant(tenantID, tenant)
+			return nil, err
+		}
+		return a.makeRelease(tenantID, tenant), nil
+	}
+
+	waitCtx, cancel := a.withQueueTimeout(ctx)
+	defer cancel()
+	if err := a.acquireSlotBlocking(ctx, waitCtx, tSlot); err != nil {
 		a.releaseTenant(tenantID, tenant)
-		cancel()
 		return nil, err
 	}
-	if err := acquireSlot(ctx, a.global); err != nil {
-		releaseSlot(tenantSlot(tenant))
+	if err := a.acquireSlotBlocking(ctx, waitCtx, a.global); err != nil {
+		releaseSlot(tSlot)
 		a.releaseTenant(tenantID, tenant)
-		cancel()
 		return nil, err
 	}
+	return a.makeRelease(tenantID, tenant), nil
+}
+
+func (a *slotAdmission) makeRelease(tenantID string, tenant *tenantAdmission) func() {
 	a.active.Add(1)
-	return func() {
+	return sync.OnceFunc(func() {
 		a.active.Add(-1)
 		releaseSlot(a.global)
 		releaseSlot(tenantSlot(tenant))
 		a.releaseTenant(tenantID, tenant)
-		cancel()
-	}, nil
+	})
 }
 
-func (a *QueryAdmission) withQueueTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+func (a *slotAdmission) withQueueTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
 	if a.queueTimeout <= 0 {
 		return ctx, func() {}
 	}
 	return context.WithTimeout(ctx, a.queueTimeout)
 }
 
-func (a *QueryAdmission) retainTenant(tenantID string) *tenantAdmission {
+func (a *slotAdmission) retainTenant(tenantID string) *tenantAdmission {
 	if a.perTenantMax <= 0 {
 		return nil
 	}
@@ -77,14 +131,23 @@ func (a *QueryAdmission) retainTenant(tenantID string) *tenantAdmission {
 	defer a.mu.Unlock()
 	tenant := a.tenants[tenantID]
 	if tenant == nil {
-		tenant = &tenantAdmission{slot: make(chan struct{}, a.perTenantMax)}
+		if n := len(a.idle); n > 0 {
+			tenant = a.idle[n-1]
+			a.idle[n-1] = nil
+			a.idle = a.idle[:n-1]
+		} else {
+			tenant = &tenantAdmission{slot: make(chan struct{}, a.perTenantMax)}
+			if a.finishingEnabled {
+				tenant.finishing = make(chan struct{}, a.perTenantMax)
+			}
+		}
 		a.tenants[tenantID] = tenant
 	}
 	tenant.refs++
 	return tenant
 }
 
-func (a *QueryAdmission) releaseTenant(tenantID string, tenant *tenantAdmission) {
+func (a *slotAdmission) releaseTenant(tenantID string, tenant *tenantAdmission) {
 	if tenant == nil {
 		return
 	}
@@ -97,6 +160,21 @@ func (a *QueryAdmission) releaseTenant(tenantID string, tenant *tenantAdmission)
 	tenant.refs--
 	if tenant.refs <= 0 && len(tenant.slot) == 0 {
 		delete(a.tenants, tenantID)
+		if len(a.idle) < 64 {
+			tenant.refs = 0
+			a.idle = append(a.idle, tenant)
+		}
+	}
+}
+
+func (a *slotAdmission) observation() admissionObservation {
+	return admissionObservation{
+		Enabled:        true,
+		Active:         a.active.Load(),
+		Waiting:        a.waiting.Load(),
+		GlobalLimit:    cap(a.global),
+		PerTenantLimit: a.perTenantMax,
+		QueueSeconds:   a.queueTimeout.Seconds(),
 	}
 }
 
@@ -107,28 +185,44 @@ func tenantSlot(tenant *tenantAdmission) chan struct{} {
 	return tenant.slot
 }
 
-func acquireSlot(ctx context.Context, slot chan struct{}) error {
+func tryAcquireSlot(slot chan struct{}) bool {
 	if slot == nil {
-		return nil
-	}
-	if ctx.Err() != nil {
-		return fmt.Errorf(
-			"%w: query admission queue timeout",
-			query.ErrLimitExceeded,
-		)
+		return true
 	}
 	select {
 	case slot <- struct{}{}:
-		if ctx.Err() != nil {
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *slotAdmission) acquireSlotBlocking(parentCtx, waitCtx context.Context, slot chan struct{}) error {
+	if slot == nil {
+		return nil
+	}
+	if err := parentCtx.Err(); err != nil {
+		return err
+	}
+	if waitCtx.Err() != nil {
+		return a.timeoutErr()
+	}
+	select {
+	case slot <- struct{}{}:
+		if err := parentCtx.Err(); err != nil {
 			releaseSlot(slot)
-			return fmt.Errorf(
-				"%w: query admission queue timeout",
-				query.ErrLimitExceeded,
-			)
+			return err
+		}
+		if waitCtx.Err() != nil {
+			releaseSlot(slot)
+			return a.timeoutErr()
 		}
 		return nil
-	case <-ctx.Done():
-		return fmt.Errorf("%w: query admission queue timeout", query.ErrLimitExceeded)
+	case <-waitCtx.Done():
+		if err := parentCtx.Err(); err != nil {
+			return err
+		}
+		return a.timeoutErr()
 	}
 }
 

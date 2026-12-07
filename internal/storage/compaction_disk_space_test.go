@@ -84,10 +84,8 @@ func TestCompactionDoesNotScanHistoricalObjects(t *testing.T) {
 					store.deleteWriteCache("tenant-a")
 					// An expired usage cache must not force a fresh directory scan.
 					pressure := NewWritePressure(BackpressureConfig{})
-					now := time.Now()
-					pressure.clock = func() time.Time { return now }
 					pressure.RecordTenantUsage("tenant-a", 1000000, 1<<40)
-					now = now.Add(2 * time.Second)
+					time.Sleep(1050 * time.Millisecond)
 					store.Backpressure = pressure
 				}
 				if err := files.ConfigureDiskSpace(DiskSpacePolicy{MinFreeBytes: 1 << 20}); err != nil {

@@ -8,6 +8,8 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/identity"
 )
 
 type BackupAutomationStatus struct {
@@ -130,6 +132,13 @@ func (s *TenantStore) ScheduleObjectBackup(ctx context.Context, tenant string, n
 	if err := ValidateTenantID(tenant); err != nil {
 		return BackupAutomationStatus{}, err
 	}
+	// Fast read-only preflight avoids acquiring the foreground tenant write
+	// lock on every maintenance tick when automatic backup is disabled.
+	if config, _, err := s.GetTenantConfig(ctx, tenant); err == nil && !*backupPolicy(config.Backup).Enabled {
+		if state, err := s.BackupAutomationStatus(ctx, tenant); err == nil && state.TaskID == "" {
+			return state, nil
+		}
+	}
 	unlock, err := s.lockTenantForeground(ctx, tenant)
 	if err != nil {
 		return BackupAutomationStatus{}, err
@@ -209,7 +218,7 @@ func (s *TenantStore) ScheduleObjectBackup(ctx context.Context, tenant string, n
 		return state, fmt.Errorf("automatic backup requires GRAPHDB_BACKUP_S3_BUCKET")
 	}
 	if state.PlannedParams == nil {
-		id, err := newCommitID()
+		id, err := identity.NewCommitID()
 		if err != nil {
 			return state, err
 		}
@@ -222,6 +231,10 @@ func (s *TenantStore) ScheduleObjectBackup(ctx context.Context, tenant string, n
 		if state.Failures > 0 && state.Failures < 64 && state.Failures%max(s.retryCount(), 1) != 0 {
 			params = retryTaskParams(previous)
 			params["retry_of"] = previous.ID
+		} else if previous.ID != "" && previous.Status != TaskStatusSucceeded {
+			if err := s.cleanupAutomaticBackupCapture(ctx, previous); err != nil {
+				return state, err
+			}
 		}
 		state.TaskID, state.PlannedParams = id, params
 		if err := s.saveBackupSchedule(ctx, tenant, state); err != nil {

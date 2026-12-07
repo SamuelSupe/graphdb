@@ -9,12 +9,12 @@ import (
 	"strings"
 	"testing"
 
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
-
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/compress"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 )
 
 func TestEntityPagePackingMergesSmallPages(t *testing.T) {
@@ -580,7 +580,7 @@ func packedReverseEdgeShardFixture(t *testing.T) (EdgeShardData, *graph.ShardedM
 
 func rewriteEdgeShardWithRowGroups(t *testing.T, ctx context.Context, data []byte, rowGroupSize int64) []byte {
 	t.Helper()
-	table, release, err := readParquetTable(ctx, data)
+	table, release, err := parquetio.ReadTable(ctx, data)
 	if err != nil {
 		t.Fatalf("read edge table for row groups: %v", err)
 	}

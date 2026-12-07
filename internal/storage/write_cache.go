@@ -6,14 +6,9 @@ import (
 	"fmt"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 	"go.opentelemetry.io/otel/attribute"
 )
-
-func (s *TenantStore) clearWriterTenantObjectCache(tenantID string) {
-	if cache := FindWriterObjectCache(s.Objects); cache != nil {
-		cache.ClearPrefix(s.tenantObjectPrefix(tenantID))
-	}
-}
 
 const minimumWriteCacheBytes = int64(4 * 1024)
 const writeCacheLogicalBytesMultiplier = int64(8)
@@ -21,7 +16,7 @@ const writeCacheLogicalBytesMultiplier = int64(8)
 func (s *TenantStore) loadForWriteLocked(ctx context.Context, tenantID string) (loaded loadedGraph, err error) {
 	// Publication must be able to load its base graph while cold query scans
 	// occupy bulk decode capacity. It still shares the process-wide total.
-	ctx = context.WithValue(ctx, parquetControlDecodeKey{}, true)
+	ctx = parquetio.WithControlDecode(ctx)
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.load_for_write", tenantTraceAttr(tenantID))
 	cacheStatus := "miss"
 	defer func() {
@@ -79,7 +74,7 @@ func (s *TenantStore) loadForWriteLocked(ctx context.Context, tenantID string) (
 }
 
 func (s *TenantStore) loadForExpectedVersionLocked(ctx context.Context, tenantID string, expectedVersion int64, manifest Manifest, meta ObjectMeta) (loadedGraph, error) {
-	ctx = context.WithValue(ctx, parquetControlDecodeKey{}, true)
+	ctx = parquetio.WithControlDecode(ctx)
 	for attempt := 0; ; attempt++ {
 		if cached, ok := s.getWriteCache(tenantID); ok && cachedManifestMatches(cached, manifest, meta) {
 			return cached, nil
@@ -137,8 +132,8 @@ func cachedManifestMatches(cached loadedGraph, manifest Manifest, meta ObjectMet
 }
 
 func (s *TenantStore) getWriteCache(tenantID string) (loadedGraph, bool) {
-	s.lockMu.Lock()
-	defer s.lockMu.Unlock()
+	s.writeCacheMu.Lock()
+	defer s.writeCacheMu.Unlock()
 	cached, ok := s.writeCache[tenantID]
 	if ok {
 		s.touchWriteCacheLocked(tenantID)
@@ -149,24 +144,28 @@ func (s *TenantStore) getWriteCache(tenantID string) (loadedGraph, bool) {
 // setWriteCache publishes an already-durable immutable graph to attached
 // readers, even when the writer cache has no capacity to retain it.
 func (s *TenantStore) setWriteCache(tenantID string, loaded loadedGraph) {
+	s.setWriteCacheContext(context.Background(), tenantID, loaded)
+}
+
+func (s *TenantStore) setWriteCacheContext(ctx context.Context, tenantID string, loaded loadedGraph) {
+	loaded.CacheBytes = normalizedWriteCacheBytes(loaded)
 	publish := true
 	defer func() {
 		if publish {
-			s.publishGraph(tenantID, loaded)
+			expectedGen := s.readGeneration(tenantID)
+			if !deferReplicationCommit(ctx, func() { s.publishGraphIfGeneration(tenantID, loaded, expectedGen) }) {
+				s.publishGraph(tenantID, loaded)
+			}
 		}
 	}()
-	s.lockMu.Lock()
-	defer s.lockMu.Unlock()
+	s.writeCacheMu.Lock()
+	defer s.writeCacheMu.Unlock()
 	previous, exists := s.writeCache[tenantID]
 	if exists && previous.Manifest.Version > loaded.Manifest.Version {
 		publish = false
 		return
 	}
-	loaded.CacheBytes = normalizedWriteCacheBytes(loaded)
 	if s.MaxWriteCacheTenants <= 0 || s.MaxWriteCacheBytes <= 0 || loaded.CacheBytes > s.MaxWriteCacheBytes {
-		if s.MaxWriteCacheBytes > 0 && loaded.CacheBytes > s.MaxWriteCacheBytes {
-			s.writeCacheOversized++
-		}
 		s.removeWriteCacheLocked(tenantID)
 		return
 	}
@@ -177,15 +176,14 @@ func (s *TenantStore) setWriteCache(tenantID string, loaded loadedGraph) {
 	s.writeCacheBytes += loaded.CacheBytes
 	s.touchWriteCacheLocked(tenantID)
 	for len(s.writeCache) > s.MaxWriteCacheTenants || s.writeCacheBytes > s.MaxWriteCacheBytes {
-		s.writeCacheEvictions++
 		oldest := s.writeCacheOrder[0]
 		s.removeWriteCacheLocked(oldest)
 	}
 }
 
 func (s *TenantStore) deleteWriteCache(tenantID string) {
-	s.lockMu.Lock()
-	defer s.lockMu.Unlock()
+	s.writeCacheMu.Lock()
+	defer s.writeCacheMu.Unlock()
 	s.removeWriteCacheLocked(tenantID)
 }
 
@@ -306,4 +304,10 @@ func writeCacheBytesWithoutCommitTail(loaded loadedGraph) int64 {
 		return 0
 	}
 	return loaded.CacheBytes - loaded.CommitTail.bytes
+}
+
+func (s *TenantStore) clearWriterTenantObjectCache(tenantID string) {
+	if cache := FindWriterObjectCache(s.Objects); cache != nil {
+		cache.ClearPrefix(s.tenantObjectPrefix(tenantID))
+	}
 }

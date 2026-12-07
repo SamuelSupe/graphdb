@@ -26,6 +26,9 @@ type apiTraceRoute struct {
 }
 
 func startAPIRequestTrace(r *http.Request) (*http.Request, trace.Span, bool) {
+	if !trace.SpanFromContext(r.Context()).IsRecording() {
+		return r, nil, false
+	}
 	if !strings.HasPrefix(r.URL.Path, "/v1/") || r.URL.Path == "/v1/commits" {
 		return r, nil, false
 	}
@@ -48,12 +51,15 @@ func startAPIRequestTrace(r *http.Request) (*http.Request, trace.Span, bool) {
 	return r.WithContext(ctx), span, true
 }
 
-func endAPIRequestTrace(span trace.Span, status int) {
+func endAPIRequestTrace(span trace.Span, status int, interrupted bool) {
 	if span == nil {
 		return
 	}
 	result := "ok"
-	if status == statusClientClosedRequest {
+	if interrupted {
+		result = "interrupted"
+		span.SetStatus(codes.Error, "stream interrupted")
+	} else if status == statusClientClosedRequest {
 		result = "canceled"
 	} else if status >= 500 {
 		result = "server_error"
@@ -77,9 +83,14 @@ func traceHTTPStatusText(status int) string {
 	return http.StatusText(status)
 }
 
+func isAPITracing(ctx context.Context) bool {
+	state, ok := apiTraceStateFromContext(ctx)
+	return ok && state.span != nil && state.span.IsRecording()
+}
+
 func startAPIPhase(ctx context.Context, phase string, attrs ...attribute.KeyValue) (context.Context, trace.Span) {
 	state, ok := apiTraceStateFromContext(ctx)
-	if !ok {
+	if !ok || state.span == nil || !state.span.IsRecording() {
 		return ctx, nil
 	}
 	return otel.Tracer("graphdb/http").Start(ctx, state.prefix+"."+phase, trace.WithAttributes(attrs...))
@@ -93,7 +104,7 @@ func apiTracePrefix(ctx context.Context, fallback string) string {
 }
 
 func setAPITraceAttributes(ctx context.Context, attrs ...attribute.KeyValue) {
-	if state, ok := apiTraceStateFromContext(ctx); ok && state.span != nil {
+	if state, ok := apiTraceStateFromContext(ctx); ok && state.span != nil && state.span.IsRecording() {
 		state.span.SetAttributes(attrs...)
 	}
 }
@@ -118,6 +129,8 @@ func apiTraceRouteForRequest(r *http.Request) apiTraceRoute {
 		return apiTraceRoute{"health", "GET /v1/health"}
 	case path == "/v1/readiness":
 		return apiTraceRoute{"readiness", "GET /v1/readiness"}
+	case path == "/v1/diagnostics":
+		return apiTraceRoute{"diagnostics", "GET /v1/diagnostics"}
 	case path == "/v1/tenant-usage":
 		return apiTraceRoute{"tenant_usage", "GET /v1/tenant-usage"}
 	case path == "/v1/tenants":
@@ -131,6 +144,10 @@ func apiTraceRouteForRequest(r *http.Request) apiTraceRoute {
 		return tenantAPITraceRoute(method, path)
 	case path == "/v1/ingest/batches":
 		return apiTraceRoute{"ingest", "POST /v1/ingest/batches"}
+	case strings.HasPrefix(path, "/v1/ingest/batches/"):
+		return apiTraceRoute{"ingest.batch_status", "GET /v1/ingest/batches/{source}/{collector_id}/{batch_id}"}
+	case strings.HasPrefix(path, "/v1/ingest/writers/"):
+		return apiTraceRoute{"ingest.batch_status", "GET /v1/ingest/writers/{writer_id}/batches/{source}/{collector_id}/{batch_id}"}
 	case strings.HasPrefix(path, "/v1/ingest/collectors/"):
 		return apiTraceRoute{"collector_status", "GET /v1/ingest/collectors/{source}/{collector_id}"}
 	case strings.HasPrefix(path, "/v1/ingest/deadletters/") && strings.HasSuffix(path, "/replay"):
@@ -180,6 +197,10 @@ func apiTraceRouteForRequest(r *http.Request) apiTraceRoute {
 		if method == http.MethodPut {
 			return apiTraceRoute{"tenant_config.update", "PUT /v1/tenant-config"}
 		}
+	case path == "/v1/backup-automation":
+		return apiTraceRoute{"backup_automation.get", "GET /v1/backup-automation"}
+	case path == "/v1/backup-automation/reset":
+		return apiTraceRoute{"backup_automation.reset", "POST /v1/backup-automation/reset"}
 	case path == "/v1/query":
 		return apiTraceRoute{"query.execute", "POST /v1/query"}
 	case path == "/v1/imports":
@@ -234,21 +255,27 @@ func apiTraceRouteForRequest(r *http.Request) apiTraceRoute {
 }
 
 func tenantAPITraceRoute(method string, path string) apiTraceRoute {
-	switch {
-	case strings.HasSuffix(path, "/disable"):
-		return apiTraceRoute{"tenant.disable", "POST /v1/tenants/{tenant_id}/disable"}
-	case strings.HasSuffix(path, "/enable"):
-		return apiTraceRoute{"tenant.enable", "POST /v1/tenants/{tenant_id}/enable"}
-	case strings.HasSuffix(path, "/purge"):
-		return apiTraceRoute{"tenant.purge", "POST /v1/tenants/{tenant_id}/purge"}
-	case strings.HasSuffix(path, "/clone"):
-		return apiTraceRoute{"tenant.clone", "POST /v1/tenants/{tenant_id}/clone"}
-	case strings.HasSuffix(path, "/backup"):
-		return apiTraceRoute{"tenant.backup", "POST /v1/tenants/{tenant_id}/backup"}
-	case strings.HasSuffix(path, "/restore"):
-		return apiTraceRoute{"tenant.restore", "POST /v1/tenants/{tenant_id}/restore"}
-	case strings.HasSuffix(path, "/restore-drill"):
-		return apiTraceRoute{"tenant.restore_drill", "POST /v1/tenants/{tenant_id}/restore-drill"}
+	rest := strings.TrimPrefix(path, "/v1/tenants/")
+	parts := strings.Split(rest, "/")
+	if len(parts) == 2 && parts[0] != "" {
+		switch parts[1] {
+		case "disable":
+			return apiTraceRoute{"tenant.disable", "POST /v1/tenants/{tenant_id}/disable"}
+		case "enable":
+			return apiTraceRoute{"tenant.enable", "POST /v1/tenants/{tenant_id}/enable"}
+		case "purge":
+			return apiTraceRoute{"tenant.purge", "POST /v1/tenants/{tenant_id}/purge"}
+		case "clone":
+			return apiTraceRoute{"tenant.clone", "POST /v1/tenants/{tenant_id}/clone"}
+		case "backup":
+			return apiTraceRoute{"tenant.backup", "POST /v1/tenants/{tenant_id}/backup"}
+		case "backups":
+			return apiTraceRoute{"tenant.backups", "GET /v1/tenants/{tenant_id}/backups"}
+		case "restore":
+			return apiTraceRoute{"tenant.restore", "POST /v1/tenants/{tenant_id}/restore"}
+		case "restore-drill":
+			return apiTraceRoute{"tenant.restore_drill", "POST /v1/tenants/{tenant_id}/restore-drill"}
+		}
 	}
 	switch method {
 	case http.MethodGet:

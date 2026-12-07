@@ -9,7 +9,11 @@ internal services, and operations tools.
 The current SDKs expose the current ingest contract. Both preserve direct-mode
 terminal `200/207` results and expose WAL `202` acceptance, the `Location`/
 local status resource, polling/waiting, and ingest CAS/conditional/atomic
-options. The Go and Python SDK package versions are `2.3.9`.
+options. The Go and Python SDK package versions are `2.7.3`.
+
+In the Go SDK, `Stream.Close()` releases the response immediately. To consume
+the full NDJSON response, iterate until `Next` returns false and check `Err()`
+before closing the stream.
 
 SDK scope:
 
@@ -249,6 +253,8 @@ if err := stream.Err(); err != nil {
     return err
 }
 ```
+
+For query, GQL, entity, edge and snapshot streams, consume to EOF. Go reports a missing completion marker through `Stream.Err()` as `io.ErrUnexpectedEOF`. Python raises `EOFError`. A terminal error frame remains readable and reports `APIError` in Go or `GraphDBAPIError` in Python. Closing early cancels consumption.
 
 ### Go: Error Handling
 

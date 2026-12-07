@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
 )
 
 type IntegrityAuditOptions struct {
@@ -46,6 +48,11 @@ func (s *TenantStore) AuditIntegrity(ctx context.Context, tenantID string, optio
 	if err := ValidateTenantID(tenantID); err != nil {
 		return IntegrityAuditReport{}, err
 	}
+	releaseView, err := s.PinReadView(ctx, tenantID)
+	if err != nil {
+		return IntegrityAuditReport{}, err
+	}
+	defer releaseView()
 	report := IntegrityAuditReport{
 		TenantID:  tenantID,
 		Status:    "ok",
@@ -64,6 +71,7 @@ func (s *TenantStore) AuditIntegrity(ctx context.Context, tenantID string, optio
 	s.auditManifestCommitTail(ctx, tenantID, manifest, &report)
 	s.auditSnapshotCatalog(ctx, tenantID, manifest, &report)
 	s.auditIndexCatalog(ctx, tenantID, manifest, options, &report)
+	s.auditReverseIndexCatalog(ctx, tenantID, manifest, options, &report)
 	report.finish()
 	return report, nil
 }
@@ -112,7 +120,7 @@ func (s *TenantStore) auditReadObject(ctx context.Context, key string, role stri
 		Key:         key,
 		Status:      "ok",
 		Bytes:       int64(len(data)),
-		ContentHash: objectContentHash(data),
+		ContentHash: codec.ContentHash(data),
 	})
 	return data, meta, true
 }

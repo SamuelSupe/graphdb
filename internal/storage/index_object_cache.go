@@ -34,6 +34,7 @@ type IndexObjectCacheConfig struct {
 
 type indexObjectCache struct {
 	mu            sync.Mutex
+	generation    uint64
 	max           int
 	maxBytes      int64
 	bytes         int64
@@ -146,7 +147,7 @@ func (s *TenantStore) cachedIndexObjectWithVerification(ctx context.Context, kin
 	}
 	if s.indexCache.needsRevalidation(entry.validatedAt) {
 		meta, metaErr := objectMeta(ctx, s.Objects, objectKey)
-		if errors.Is(metaErr, ErrNotFound) || (metaErr == nil && entry.meta.ETag != "" && meta.ETag != entry.meta.ETag) {
+		if errors.Is(metaErr, ErrNotFound) || (metaErr == nil && meta.ETag != entry.meta.ETag) {
 			s.indexCache.drop(cacheKey)
 			s.recordIndexCache(tenantID, kind, "stale")
 			return nil, ObjectMeta{}, false, false, nil
@@ -242,7 +243,8 @@ func (s *TenantStore) prefetchIndexObject(ctx context.Context, kind string, tena
 		return
 	}
 	cacheKey := indexObjectCacheKey(kind, tenantID, version, objectKey, contentHash, schemaHash)
-	if !s.indexCache.beginPrefetch(cacheKey) {
+	gen, started := s.indexCache.beginPrefetchGeneration(cacheKey)
+	if !started {
 		return
 	}
 	if s.indexCache.has(cacheKey) {
@@ -263,7 +265,7 @@ func (s *TenantStore) prefetchIndexObject(ctx context.Context, kind string, tena
 		defer cancel()
 		data, meta, err := s.Objects.GetWithMeta(loadCtx, objectKey)
 		if err == nil {
-			s.indexCache.put(cacheKey, cachedIndexObject{data: data, meta: meta, validatedAt: time.Now()})
+			s.indexCache.putIfGeneration(gen, cacheKey, cachedIndexObject{data: data, meta: meta, validatedAt: time.Now()})
 		}
 	}()
 }
@@ -282,7 +284,7 @@ func indexObjectCacheKey(kind string, tenantID string, version int64, objectKey 
 	if strings.Contains(objectKey, "/packs/") {
 		contentHash = ""
 	}
-	return kind + "\x00" + tenantID + "\x00" + strconv.FormatInt(version, 10) + "\x00" + objectKey + "\x00" + contentHash + "\x00" + schemaHash
+	return kind + "\x00" + tenantID + "\x00" + strconv.FormatInt(indexObjectVersion(version, objectKey), 10) + "\x00" + objectKey + "\x00" + contentHash + "\x00" + schemaHash
 }
 
 func (c *indexObjectCache) get(ctx context.Context, cacheKey string, objectKey string) (cachedIndexObject, bool, error) {
@@ -321,28 +323,51 @@ func (c *indexObjectCache) put(cacheKey string, entry cachedIndexObject) {
 	c.putForContent(cacheKey, "", entry)
 }
 
+func (c *indexObjectCache) putIfGeneration(gen uint64, cacheKey string, entry cachedIndexObject) {
+	if c == nil || len(entry.data) == 0 {
+		return
+	}
+	changed, disk := c.putMemoryForContentWithGeneration(gen, true, cacheKey, "", entry)
+	if changed && disk != nil {
+		// Re-check generation before writing to disk cache so a concurrent
+		// clear() cannot be repopulated by a stale prefetch.
+		c.mu.Lock()
+		stale := c.generation != gen
+		c.mu.Unlock()
+		if !stale {
+			_ = disk.put(cacheKey, entry)
+		}
+	}
+}
+
 func (c *indexObjectCache) putForContent(cacheKey string, contentHash string, entry cachedIndexObject) {
 	if c == nil || len(entry.data) == 0 {
 		return
 	}
-	changed := c.putMemoryForContent(cacheKey, contentHash, entry)
-	c.mu.Lock()
-	disk := c.disk
-	c.mu.Unlock()
+	changed, disk := c.putMemoryForContentWithGeneration(0, false, cacheKey, contentHash, entry)
 	if changed && disk != nil {
 		_ = disk.put(cacheKey, entry)
 	}
 }
 
 func (c *indexObjectCache) putMemoryForContent(cacheKey string, contentHash string, entry cachedIndexObject) bool {
+	changed, _ := c.putMemoryForContentWithGeneration(0, false, cacheKey, contentHash, entry)
+	return changed
+}
+
+func (c *indexObjectCache) putMemoryForContentWithGeneration(gen uint64, checkGen bool, cacheKey string, contentHash string, entry cachedIndexObject) (bool, *indexDiskCache) {
 	if c.max == 0 || len(entry.data) == 0 {
-		return false
+		return false, nil
 	}
 	c.mu.Lock()
+	if checkGen && c.generation != gen {
+		c.mu.Unlock()
+		return false, nil
+	}
 	if existing := c.data[cacheKey]; reuseCachedIndexObject(existing, contentHash, entry) {
 		c.lru.MoveToFront(existing.elem)
 		c.mu.Unlock()
-		return false
+		return false, nil
 	}
 	c.mu.Unlock()
 
@@ -351,16 +376,19 @@ func (c *indexObjectCache) putMemoryForContent(cacheKey string, contentHash stri
 	entry.data = append([]byte(nil), entry.data...)
 	size := int64(len(entry.data) + len(cacheKey) + len(entry.meta.Key) + len(entry.meta.ETag) + 96)
 	if c.maxBytes > 0 && size > c.maxBytes {
-		return false
+		return false, nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if checkGen && c.generation != gen {
+		return false, nil
+	}
 	if existing := c.data[cacheKey]; reuseCachedIndexObject(existing, contentHash, entry) {
 		if verified {
 			markCachedIndexContentVerified(existing, contentHash)
 		}
 		c.lru.MoveToFront(existing.elem)
-		return false
+		return false, nil
 	}
 	verifiedContent := map[string]struct{}{}
 	if verified {
@@ -382,7 +410,7 @@ func (c *indexObjectCache) putMemoryForContent(cacheKey string, contentHash stri
 		c.bytes += size
 	}
 	c.evictMemoryLocked()
-	return true
+	return true, c.disk
 }
 
 func (c *indexObjectCache) needsRevalidation(validatedAt time.Time) bool {
@@ -457,17 +485,38 @@ func (c *indexObjectCache) drop(cacheKey string) {
 	}
 }
 
+func (c *indexObjectCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.generation++
+	clear(c.data)
+	c.lru.Init()
+	c.bytes = 0
+	disk := c.disk
+	c.mu.Unlock()
+	if disk != nil {
+		disk.clear()
+	}
+}
+
 func (c *indexObjectCache) beginPrefetch(cacheKey string) bool {
+	_, ok := c.beginPrefetchGeneration(cacheKey)
+	return ok
+}
+
+func (c *indexObjectCache) beginPrefetchGeneration(cacheKey string) (uint64, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, ok := c.prefetching[cacheKey]; ok {
-		return false
+		return 0, false
 	}
 	if len(c.prefetching) >= maxIndexObjectPrefetches {
-		return false
+		return 0, false
 	}
 	c.prefetching[cacheKey] = struct{}{}
-	return true
+	return c.generation, true
 }
 
 func (c *indexObjectCache) finishPrefetch(cacheKey string) {

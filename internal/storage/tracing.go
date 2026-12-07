@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"strings"
+	"sync/atomic"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 
@@ -11,17 +12,46 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 )
+
+var (
+	defaultStorageTracerProvider trace.TracerProvider
+	storageTracerProviderChanged atomic.Bool
+)
+
+func init() {
+	tp := otel.GetTracerProvider()
+	_, probe := tp.Tracer("graphdb/storage").Start(context.Background(), "")
+	if !probe.IsRecording() {
+		defaultStorageTracerProvider = tp
+	}
+}
+
+func storageTracingActive() bool {
+	tp := otel.GetTracerProvider()
+	if !storageTracerProviderChanged.Load() && defaultStorageTracerProvider != nil && tp == defaultStorageTracerProvider {
+		return false
+	}
+	if tp != defaultStorageTracerProvider {
+		storageTracerProviderChanged.Store(true)
+	}
+	_, isNoop := tp.(noop.TracerProvider)
+	return !isNoop
+}
 
 func startStorageSpan(ctx context.Context, name string, attrs ...attribute.KeyValue) (context.Context, trace.Span) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if !storageTracingActive() {
+		return ctx, noop.Span{}
+	}
 	return otel.Tracer("graphdb/storage").Start(ctx, name, trace.WithAttributes(attrs...))
 }
 
 func endStorageSpan(span trace.Span, err error) {
-	if span == nil {
+	if span == nil || !span.IsRecording() {
 		return
 	}
 	if err != nil {

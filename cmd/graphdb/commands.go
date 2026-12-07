@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
+
+	"gitlab.jiagouyun.com/guance/graphdb/internal/profiling"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/bootstrap"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/buildinfo"
@@ -16,7 +20,6 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/ha"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/httpapi"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/observability"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/profiling"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/sharding"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
@@ -53,7 +56,10 @@ func run(args []string) (err error) {
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		router := sharding.NewRouter(cfg.Catalog, cfg.Token)
+		router := sharding.NewRouterWithGraphLimits(cfg.Catalog, cfg.Token, cfg.GraphLimits)
+		router.AuthToken = cfg.AuthToken
+		router.AdminToken = cfg.AdminToken
+		router.RequireTenantScope = cfg.RequireTenantScope
 		defer router.Client.HTTP.CloseIdleConnections()
 		return runHTTPServer(ctx, newHTTPServerWithHandler(cfg.Addr, router), httpShutdownTimeout)
 	}
@@ -62,7 +68,9 @@ func run(args []string) (err error) {
 		return err
 	}
 	if command.kind == commandRecovery {
-		return runRuntimeRecovery(args, cfg)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return runRuntimeRecovery(ctx, args, cfg)
 	}
 	if cfg.Raft.Enabled && command.kind != commandServe {
 		return fmt.Errorf("offline commands are disabled in HA mode; use the cluster HTTP API")
@@ -70,35 +78,49 @@ func run(args []string) (err error) {
 	if command.kind == commandStorageCleanup {
 		return cleanupStorage(args[1:], cfg)
 	}
-	runtime, err := bootstrap.NewStorageRuntime(context.Background(), cfg)
+	if command.kind == commandReceiptCheck {
+		return runReceiptCheck(cfg, args[1:])
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	var runtime *bootstrap.StorageRuntime
+	if command.kind == commandServe {
+		runtime, err = bootstrap.NewStorageRuntime(ctx, cfg)
+	} else {
+		runtime, err = bootstrap.NewOfflineStorageRuntime(ctx, cfg, command.mutation)
+	}
 	if err != nil {
 		return err
 	}
+	if command.kind == commandServe {
+		return serveContext(ctx, cfg, runtime)
+	}
 	defer func() { err = errors.Join(err, runtime.Close()) }()
 	store := runtime.Store
-
-	if command.kind == commandServe {
-		return serve(cfg, runtime)
-	}
 	if command.handler == nil {
 		return fmt.Errorf("command %q is not executable", command.name)
 	}
 	// Offline commands hold the data-directory lock but do not start the
 	// ingest service. Receipt GC must inspect its WAL even in direct mode.
 	store.ConfigureOfflineReceiptGC(cfg.IngestWALDir, cfg.IngestMode == "wal")
-	return command.handler(args[1:], store)
+	return command.handler(ctx, args[1:], store)
 }
 
-func serve(cfg config.Config, runtime *bootstrap.StorageRuntime) error {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	return serveContext(ctx, cfg, runtime)
-}
-
-func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.StorageRuntime) error {
+func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.StorageRuntime) (returnErr error) {
 	store := runtime.Store
-	ctx, stop := context.WithCancel(ctx)
-	defer stop()
+	// Keep background services (cache, Raft cluster, maintenance, index health)
+	// alive until public HTTP listeners finish draining in-flight requests.
+	bgCtx, stopBg := context.WithCancel(context.Background())
+	defer stopBg()
+	shutdownDone := false
+	defer func() {
+		if !shutdownDone {
+			stopBg()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), max(backgroundTaskShutdownTimeout, cfg.IngestShutdownTimeout))
+			defer cancel()
+			returnErr = errors.Join(returnErr, runtime.Shutdown(shutdownCtx))
+		}
+	}()
 	shutdownTrace, err := observability.SetupOTLP(ctx, observability.TraceConfig{
 		Endpoint:    cfg.OTLPEndpoint,
 		Insecure:    cfg.OTLPInsecure,
@@ -142,15 +164,19 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 	}
 	store.SetObservers(obs.Metrics, obs.Metrics)
 
-	obs.StartIndexHealthMonitor(ctx, cfg.IndexHealthInterval, func(checkCtx context.Context, tenantID string) (string, int, error) {
-		health, err := store.IndexHealthWithOptions(checkCtx, tenantID, storage.IndexHealthOptions{})
-		if err != nil {
-			return "error", 1, err
-		}
-		return health.Status, len(health.Issues), nil
-	})
+	if cfg.IndexHealthInterval > 0 {
+		store.StartBackground(bgCtx, func(loopCtx context.Context) {
+			obs.RunIndexHealthMonitor(loopCtx, cfg.IndexHealthInterval, func(checkCtx context.Context, tenantID string) (string, int, error) {
+				health, err := store.IndexHealthWithOptions(checkCtx, tenantID, storage.IndexHealthOptions{})
+				if err != nil {
+					return "error", 1, err
+				}
+				return health.Status, len(health.Issues), nil
+			})
+		})
+	}
 	cache.Observer = obs.Metrics
-	cache.Start(ctx)
+	cache.Start(bgCtx)
 	admission := httpapi.NewQueryAdmission(cfg.QueryMaxConcurrent, cfg.QueryMaxPerTenant, cfg.QueryQueueTimeout)
 	readAdmission := httpapi.NewQueryAdmission(cfg.ReadMaxConcurrent, cfg.ReadMaxPerTenant, cfg.ReadQueueTimeout)
 	writeAdmission := httpapi.NewWriteAdmission(cfg.WriteMaxConcurrent, cfg.WriteMaxPerTenant, cfg.WriteQueueTimeout)
@@ -162,6 +188,9 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		Store:                    store,
 		Cache:                    cache,
 		Mode:                     cfg.Mode,
+		AuthToken:                cfg.AuthToken,
+		AdminToken:               cfg.AdminToken,
+		RequireTenantScope:       cfg.RequireTenantScope,
 		Admission:                admission,
 		ReadAdmission:            readAdmission,
 		WriteAdmission:           writeAdmission,
@@ -171,6 +200,8 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		IngestService:            apiIngestService,
 		Observability:            obs,
 		UsageCacheTTL:            cfg.TenantUsageCacheTTL,
+		DisableUsageCache:        cfg.TenantUsageCacheTTL <= 0,
+		MaintenanceGC:            cfg.MaintenanceGC,
 		GCWorkers:                cfg.GCWorkers,
 		IngestReceiptGCEnabled:   &cfg.IngestReceiptGCEnabled,
 		IngestReceiptMaxAge:      cfg.IngestReceiptMaxAge,
@@ -179,30 +210,58 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		CommitNoop:               cfg.CommitNoop,
 	}
 	var cluster *ha.Cluster
+	var clusterCloseOnce sync.Once
+	var clusterCloseErr error
+	closeCluster := func() error {
+		if cluster == nil {
+			return nil
+		}
+		clusterCloseOnce.Do(func() {
+			clusterCloseErr = cluster.Close()
+		})
+		return clusterCloseErr
+	}
 	if cfg.Raft.Enabled {
 		cluster = ha.New(cfg, store, runtime.Files)
 		api.Cluster = cluster
-		cluster.App.Handler = api.Handler()
-		if err := cluster.Start(ctx, cfg.Raft); err != nil {
+		cluster.App.Handler = api.InternalHandler()
+		if err := cluster.Start(bgCtx, cfg.Raft); err != nil {
 			return err
 		}
-		defer cluster.Close()
+		defer func() { _ = closeCluster() }()
 	} else {
-		api.StartMaintenanceLoop(ctx, cfg.MaintenanceInterval)
+		api.StartMaintenanceLoop(bgCtx, cfg.MaintenanceInterval)
 	}
-	var servers []*http.Server
+	var publicServers []*http.Server
 	if cfg.AdminAddr != "" {
-		servers = []*http.Server{
+		publicServers = []*http.Server{
 			newDataHTTPServer(cfg, api),
 			newAdminHTTPServer(cfg, api),
 		}
 	} else {
-		servers = []*http.Server{newHTTPServer(cfg, api)}
+		publicServers = []*http.Server{newHTTPServer(cfg, api)}
 	}
+	var privateServers []*http.Server
 	if cluster != nil {
 		private := newHTTPServerWithHandler(cfg.Raft.Addr, cluster.PrivateHandler())
 		private.ReadTimeout = 10 * time.Minute
-		servers = append(servers, private)
+		privateServers = append(privateServers, private)
+	}
+	if cfg.AuthToken == "" && cfg.AdminToken == "" {
+		if !isLoopbackListenAddr(cfg.Addr) {
+			obs.Logger.Info("unauthenticated_non_loopback_listener", map[string]any{
+				"warning": true,
+				"addr":    cfg.Addr,
+				"message": "HTTP API is bound to a non-loopback address without GRAPHDB_AUTH_TOKEN or GRAPHDB_ADMIN_TOKEN; deploy behind an authenticating proxy or configure bearer tokens",
+			})
+		}
+		if cfg.AdminAddr != "" && !isLoopbackListenAddr(cfg.AdminAddr) {
+			obs.Logger.Info("unauthenticated_non_loopback_admin_listener", map[string]any{
+				"warning": true,
+				"addr":    cfg.AdminAddr,
+				"message": "Admin HTTP API is bound to a non-loopback address without GRAPHDB_AUTH_TOKEN or GRAPHDB_ADMIN_TOKEN; restrict to loopback or configure bearer tokens",
+			})
+		}
 	}
 	obs.Logger.Info("server_start", map[string]any{
 		"addr": cfg.Addr, "admin_addr": cfg.AdminAddr, "pprof_enabled": cfg.PprofEnabled,
@@ -214,15 +273,28 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		"write_cache_max_tenants": cfg.WriteCacheMaxTenants,
 		"write_cache_max_bytes":   cfg.WriteCacheMaxBytes,
 	})
-	serverErr := runHTTPServers(ctx, servers, httpShutdownTimeout)
-	stop()
-	var clusterErr error
-	if cluster != nil {
-		clusterErr = cluster.Close()
-	}
+	serverErr := runStagedHTTPServers(ctx, publicServers, privateServers, httpShutdownTimeout, func() error {
+		stopBg()
+		return closeCluster()
+	})
+	stopBg()
+	_ = closeCluster()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), max(backgroundTaskShutdownTimeout, cfg.IngestShutdownTimeout))
 	defer cancel()
-	return errors.Join(serverErr, clusterErr, runtime.Shutdown(shutdownCtx))
+	shutdownDone = true
+	return errors.Join(serverErr, runtime.Shutdown(shutdownCtx))
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func newHTTPServer(cfg config.Config, api *httpapi.Server) *http.Server {
@@ -253,11 +325,21 @@ func runHTTPServer(ctx context.Context, server *http.Server, shutdownTimeout tim
 }
 
 func runHTTPServers(ctx context.Context, servers []*http.Server, shutdownTimeout time.Duration) error {
-	if len(servers) == 0 {
+	return runStagedHTTPServers(ctx, servers, nil, shutdownTimeout, nil)
+}
+
+func runStagedHTTPServers(ctx context.Context, publicServers, privateServers []*http.Server, shutdownTimeout time.Duration, beforePrivateShutdown func() error) error {
+	total := len(publicServers) + len(privateServers)
+	if total == 0 {
 		return nil
 	}
-	errCh := make(chan error, len(servers))
-	for _, server := range servers {
+	errCh := make(chan error, total)
+	for _, server := range publicServers {
+		go func(server *http.Server) {
+			errCh <- server.ListenAndServe()
+		}(server)
+	}
+	for _, server := range privateServers {
 		go func(server *http.Server) {
 			errCh <- server.ListenAndServe()
 		}(server)
@@ -273,16 +355,12 @@ func runHTTPServers(ctx context.Context, servers []*http.Server, shutdownTimeout
 	case <-ctx.Done():
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer cancel()
-	for _, server := range servers {
-		if err := server.Shutdown(shutdownCtx); err != nil {
-			// Shutdown leaves active request contexts alive on timeout. Close
-			// their connections so canceled reads release their file views.
-			firstErr = errors.Join(firstErr, err, server.Close())
-		}
+	firstErr = errors.Join(firstErr, shutdownHTTPServerGroup(publicServers, shutdownTimeout))
+	if beforePrivateShutdown != nil {
+		firstErr = errors.Join(firstErr, beforePrivateShutdown())
 	}
-	for received < len(servers) {
+	firstErr = errors.Join(firstErr, shutdownHTTPServerGroup(privateServers, shutdownTimeout))
+	for received < total {
 		err := <-errCh
 		received++
 		if err != nil && !errors.Is(err, http.ErrServerClosed) && firstErr == nil {
@@ -290,6 +368,29 @@ func runHTTPServers(ctx context.Context, servers []*http.Server, shutdownTimeout
 		}
 	}
 	return firstErr
+}
+
+func shutdownHTTPServerGroup(servers []*http.Server, shutdownTimeout time.Duration) error {
+	if len(servers) == 0 {
+		return nil
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	errs := make([]error, len(servers))
+	var wg sync.WaitGroup
+	for i, server := range servers {
+		wg.Add(1)
+		go func(idx int, srv *http.Server) {
+			defer wg.Done()
+			if err := srv.Shutdown(shutdownCtx); err != nil {
+				// Shutdown leaves active request contexts alive on timeout. Close
+				// their connections so canceled reads release their file views.
+				errs[idx] = errors.Join(err, srv.Close())
+			}
+		}(i, server)
+	}
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 func printVersion() {
@@ -308,6 +409,9 @@ func printHelp() {
 Environment:
   GRAPHDB_ADDR=:8080
   GRAPHDB_ADMIN_ADDR=127.0.0.1:8081 (optional separate admin listener)
+  GRAPHDB_AUTH_TOKEN= (optional bearer token for data/API endpoints)
+  GRAPHDB_ADMIN_TOKEN= (optional bearer token for admin/lifecycle endpoints)
+  GRAPHDB_REQUIRE_TENANT_SCOPE=false (fail closed when X-Tenant-ID is missing)
   GRAPHDB_PPROF_ENABLED=false (admin listener if configured, otherwise combined listener)
   DD_PROFILING_ENABLED=true (CPU/heap/goroutine: two one-minute batches every 15m)
   DD_SERVICE (defaults to GRAPHDB_SERVICE_NAME, then graphdb)
@@ -315,7 +419,6 @@ Environment:
   DD_TRACE_AGENT_PORT=9529
   GRAPHDB_MODE=all
   GRAPHDB_COORDINATION=local
-  GRAPHDB_WRITE_CAS_MAX_RETRIES=8
   GRAPHDB_READINESS_TIMEOUT=2s
   GRAPHDB_STORAGE=local
   GRAPHDB_DATA_DIR=.graphdb
@@ -348,7 +451,7 @@ Environment:
   GRAPHDB_WRITE_OBJECT_LATENCY_THRESHOLD=2s
   GRAPHDB_WRITE_CAS_CONFLICT_WINDOW=30s
   GRAPHDB_WRITE_CAS_CONFLICT_THRESHOLD=5
-  GRAPHDB_WRITE_MAX_COMMIT_TAIL=300
+  GRAPHDB_WRITE_MAX_COMMIT_TAIL=1500
   GRAPHDB_WRITE_MAX_ENTITIES_PER_TENANT=0
   GRAPHDB_WRITE_MAX_EDGES_PER_TENANT=0
   GRAPHDB_INGEST_MODE=direct|wal
@@ -372,6 +475,11 @@ Environment:
   GRAPHDB_MAINTENANCE_MAX_CONCURRENT=8
   GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT=4
   GRAPHDB_GC_WORKERS=6
+  GRAPHDB_MAINTENANCE_GC_MAX_DELETES=4096
+  GRAPHDB_MAINTENANCE_GC_RUN_BUDGET=2s
+  GRAPHDB_MAINTENANCE_GC_CONTINUATION_INTERVAL=1s
+  GRAPHDB_MAINTENANCE_GC_INODE_PRESSURE_INTERVAL=30s
+  GRAPHDB_MAINTENANCE_GC_INODE_PRESSURE_MULTIPLIER=2
   GRAPHDB_TENANT_USAGE_CACHE_TTL=60s
   GRAPHDB_READER_CACHE_IDLE_TTL=15m
   GRAPHDB_READER_CACHE_MAX_TENANTS=64
@@ -389,8 +497,8 @@ Environment:
   GRAPHDB_INDEX_FLAT_LAYOUT=true (set false during mixed-version upgrades)
   GRAPHDB_INDEX_INCREMENTAL_PACKING=false (pack new incremental secondary-index shards only)
   GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES=32MiB (legacy layout only)
-  GRAPHDB_FAULT_OBJECT_READ_DELAY=25ms
+  GRAPHDB_FAULT_OBJECT_READ_DELAY=0
   GRAPHDB_OTLP_ENDPOINT=http://otel-collector:4318/v1/traces
-  GRAPHDB_OTLP_INSECURE=true
+  GRAPHDB_OTLP_INSECURE=false
   GRAPHDB_SERVICE_NAME=graphdb`)
 }

@@ -8,7 +8,10 @@ import (
 )
 
 func (s *Server) enterRead(w http.ResponseWriter, r *http.Request, tenantID string) (func(), bool) {
-	ctx, span := startAPIPhase(r.Context(), "read_admission.acquire", attribute.String("graphdb.tenant", tenantID))
+	ctx, span := startAPIPhase(r.Context(), "read_admission.acquire")
+	if span != nil {
+		span.SetAttributes(attribute.String("graphdb.tenant", tenantID))
+	}
 	r = r.WithContext(ctx)
 	if s.ReadAdmission == nil {
 		if span != nil {
@@ -28,7 +31,13 @@ func (s *Server) enterRead(w http.ResponseWriter, r *http.Request, tenantID stri
 			)
 		}
 		endHTTPSpan(span, err)
+		if r.Context().Err() != nil {
+			s.obs().Metrics.RecordReadAdmissionQueue(tenantID, "canceled", waited)
+			writeRequestError(w, r.Context().Err())
+			return nil, false
+		}
 		s.obs().Metrics.RecordReadAdmissionQueue(tenantID, "rejected", waited)
+		w.Header().Set("Retry-After", "1")
 		writeErrorDetail(w, http.StatusTooManyRequests, ErrorCodeTooManyRequests, "read admission queue timeout", true, nil)
 		return nil, false
 	}

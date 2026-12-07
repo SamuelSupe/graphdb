@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"hash"
 )
 
 type trackedFingerprint struct {
@@ -11,8 +12,15 @@ type trackedFingerprint struct {
 	value  [sha256.Size]byte
 }
 
+type logicalHashUpdate struct {
+	key    string
+	exists bool
+	entry  logicalHashEntry
+}
+
 type mutationFingerprintTracker struct {
 	graph         *Graph
+	enc           *logicalJSONEncoder
 	ciTypes       map[string]trackedFingerprint
 	entities      map[string]trackedFingerprint
 	relationTypes map[string]trackedFingerprint
@@ -34,34 +42,35 @@ func (g *Graph) ensureContentFingerprint() error {
 	if g.contentFingerprintReady {
 		return nil
 	}
+	enc := newLogicalJSONEncoder()
 	var fingerprint [sha256.Size]byte
 	for key, value := range g.CITypes {
-		entry, err := contentFingerprintEntry("ci_type", key, value)
+		data, err := json.Marshal(value)
 		if err != nil {
 			return err
 		}
-		xorFingerprint(&fingerprint, entry)
+		xorFingerprint(&fingerprint, enc.fingerprintBytes("ci_type", key, data))
 	}
 	for key, value := range g.Entities.All() {
-		entry, err := contentFingerprintEntry("entity", key, logicalEntityForHash(value))
+		data, err := enc.encodeEntity(value)
 		if err != nil {
 			return err
 		}
-		xorFingerprint(&fingerprint, entry)
+		xorFingerprint(&fingerprint, enc.fingerprintBytes("entity", key, data))
 	}
 	for key, value := range g.RelationTypes {
-		entry, err := contentFingerprintEntry("relation_type", key, value)
+		data, err := json.Marshal(value)
 		if err != nil {
 			return err
 		}
-		xorFingerprint(&fingerprint, entry)
+		xorFingerprint(&fingerprint, enc.fingerprintBytes("relation_type", key, data))
 	}
 	for key, value := range g.Edges.All() {
-		entry, err := contentFingerprintEntry("edge", key, logicalEdgeForHash(value))
+		data, err := enc.encodeEdge(value)
 		if err != nil {
 			return err
 		}
-		xorFingerprint(&fingerprint, entry)
+		xorFingerprint(&fingerprint, enc.fingerprintBytes("edge", key, data))
 	}
 	g.contentFingerprint = fingerprint
 	g.contentFingerprintReady = true
@@ -77,6 +86,7 @@ func (g *Graph) contentFingerprintState() ([sha256.Size]byte, bool) {
 func newMutationFingerprintTracker(g *Graph) *mutationFingerprintTracker {
 	return &mutationFingerprintTracker{
 		graph:         g,
+		enc:           newLogicalJSONEncoder(),
 		ciTypes:       map[string]trackedFingerprint{},
 		entities:      map[string]trackedFingerprint{},
 		relationTypes: map[string]trackedFingerprint{},
@@ -89,7 +99,7 @@ func (t *mutationFingerprintTracker) touchCIType(name string) {
 		return
 	}
 	value, exists := t.graph.CITypes[name]
-	t.ciTypes[name] = t.capture("ci_type", name, value, exists)
+	t.ciTypes[name] = t.captureJSON("ci_type", name, value, exists)
 }
 
 func (t *mutationFingerprintTracker) touchEntity(id string) {
@@ -98,7 +108,7 @@ func (t *mutationFingerprintTracker) touchEntity(id string) {
 	}
 	value, exists := t.graph.Entities.Get(id)
 	if exists {
-		t.entities[id] = t.capture("entity", id, logicalEntityForHash(value), true)
+		t.entities[id] = t.captureEntity(id, value)
 		return
 	}
 	t.entities[id] = trackedFingerprint{}
@@ -106,10 +116,10 @@ func (t *mutationFingerprintTracker) touchEntity(id string) {
 
 func (t *mutationFingerprintTracker) touchEntityWithEdges(id string) {
 	t.touchEntity(id)
-	for edgeID := range t.graph.out.At(id) {
+	for edgeID := range t.graph.out.At(id).Keys() {
 		t.touchEdge(edgeID)
 	}
-	for edgeID := range t.graph.in.At(id) {
+	for edgeID := range t.graph.in.At(id).Keys() {
 		t.touchEdge(edgeID)
 	}
 }
@@ -123,21 +133,12 @@ func (t *mutationFingerprintTracker) touchMerge(request MergeRequest) {
 	}
 }
 
-func (t *mutationFingerprintTracker) touchSplit(request SplitRequest) {
-	t.touchEntityWithEdges(request.SourceID)
-	for _, entity := range request.Entities {
-		if entity.ID != "" {
-			t.touchEntity(entity.ID)
-		}
-	}
-}
-
 func (t *mutationFingerprintTracker) touchRelationType(name string) {
 	if _, ok := t.relationTypes[name]; ok || t.err != nil {
 		return
 	}
 	value, exists := t.graph.RelationTypes[name]
-	t.relationTypes[name] = t.capture("relation_type", name, value, exists)
+	t.relationTypes[name] = t.captureJSON("relation_type", name, value, exists)
 }
 
 func (t *mutationFingerprintTracker) touchEdge(id string) {
@@ -146,31 +147,56 @@ func (t *mutationFingerprintTracker) touchEdge(id string) {
 	}
 	value, exists := t.graph.Edges.Get(id)
 	if exists {
-		t.edges[id] = t.capture("edge", id, logicalEdgeForHash(value), true)
+		t.edges[id] = t.captureEdge(id, value)
 		return
 	}
 	t.edges[id] = trackedFingerprint{}
 }
 
-func (t *mutationFingerprintTracker) capture(kind string, key string, value any, exists bool) trackedFingerprint {
+func (t *mutationFingerprintTracker) captureJSON(kind string, key string, value any, exists bool) trackedFingerprint {
 	if !exists {
 		return trackedFingerprint{}
 	}
-	fingerprint, err := contentFingerprintEntry(kind, key, value)
+	data, err := json.Marshal(value)
 	if err != nil {
 		t.err = err
 		return trackedFingerprint{}
 	}
-	return trackedFingerprint{exists: true, value: fingerprint}
+	return trackedFingerprint{exists: true, value: t.enc.fingerprintBytes(kind, key, data)}
+}
+
+func (t *mutationFingerprintTracker) captureEntity(key string, value Entity) trackedFingerprint {
+	data, err := t.enc.encodeEntity(value)
+	if err != nil {
+		t.err = err
+		return trackedFingerprint{}
+	}
+	return trackedFingerprint{exists: true, value: t.enc.fingerprintBytes("entity", key, data)}
+}
+
+func (t *mutationFingerprintTracker) captureEdge(key string, value Edge) trackedFingerprint {
+	data, err := t.enc.encodeEdge(value)
+	if err != nil {
+		t.err = err
+		return trackedFingerprint{}
+	}
+	return trackedFingerprint{exists: true, value: t.enc.fingerprintBytes("edge", key, data)}
 }
 
 func (t *mutationFingerprintTracker) finish(report *ApplyReport) error {
 	if t.err != nil {
 		return t.err
 	}
+	needHashUpdates := t.graph.hasLogicalHashCache()
+	var updates [4][]logicalHashUpdate
+	var logicalHasher hash.Hash
+	if needHashUpdates {
+		logicalHasher = t.enc.ensureHasher()
+	}
+
 	t.graph.contentFingerprintMu.Lock()
 	changed := false
-	apply := func(before trackedFingerprint, after trackedFingerprint) {
+	apply := func(category int, key string, before trackedFingerprint, after trackedFingerprint, data []byte) {
 		if before == after {
 			return
 		}
@@ -181,30 +207,78 @@ func (t *mutationFingerprintTracker) finish(report *ApplyReport) error {
 		if after.exists {
 			xorFingerprint(&t.graph.contentFingerprint, after.value)
 		}
+		if needHashUpdates {
+			if after.exists {
+				updates[category] = append(updates[category], logicalHashUpdate{
+					key:    key,
+					exists: true,
+					entry:  hashLogicalEntryBytes(logicalHasher, category, key, data),
+				})
+			} else {
+				updates[category] = append(updates[category], logicalHashUpdate{key: key})
+			}
+		}
 	}
 	for key, before := range t.ciTypes {
 		value, exists := t.graph.CITypes[key]
-		apply(before, t.capture("ci_type", key, value, exists))
+		if !exists {
+			apply(0, key, before, trackedFingerprint{}, nil)
+			continue
+		}
+		data, err := json.Marshal(value)
+		if err != nil {
+			t.err = err
+			break
+		}
+		apply(0, key, before, trackedFingerprint{exists: true, value: t.enc.fingerprintBytes("ci_type", key, data)}, data)
 	}
 	for key, before := range t.entities {
-		value, exists := t.graph.Entities.Get(key)
-		if exists {
-			apply(before, t.capture("entity", key, logicalEntityForHash(value), true))
-		} else {
-			apply(before, trackedFingerprint{})
+		if t.err != nil {
+			break
 		}
+		value, exists := t.graph.Entities.Get(key)
+		if !exists {
+			apply(1, key, before, trackedFingerprint{}, nil)
+			continue
+		}
+		data, err := t.enc.encodeEntity(value)
+		if err != nil {
+			t.err = err
+			break
+		}
+		apply(1, key, before, trackedFingerprint{exists: true, value: t.enc.fingerprintBytes("entity", key, data)}, data)
 	}
 	for key, before := range t.relationTypes {
+		if t.err != nil {
+			break
+		}
 		value, exists := t.graph.RelationTypes[key]
-		apply(before, t.capture("relation_type", key, value, exists))
+		if !exists {
+			apply(2, key, before, trackedFingerprint{}, nil)
+			continue
+		}
+		data, err := json.Marshal(value)
+		if err != nil {
+			t.err = err
+			break
+		}
+		apply(2, key, before, trackedFingerprint{exists: true, value: t.enc.fingerprintBytes("relation_type", key, data)}, data)
 	}
 	for key, before := range t.edges {
-		value, exists := t.graph.Edges.Get(key)
-		if exists {
-			apply(before, t.capture("edge", key, logicalEdgeForHash(value), true))
-		} else {
-			apply(before, trackedFingerprint{})
+		if t.err != nil {
+			break
 		}
+		value, exists := t.graph.Edges.Get(key)
+		if !exists {
+			apply(3, key, before, trackedFingerprint{}, nil)
+			continue
+		}
+		data, err := t.enc.encodeEdge(value)
+		if err != nil {
+			t.err = err
+			break
+		}
+		apply(3, key, before, trackedFingerprint{exists: true, value: t.enc.fingerprintBytes("edge", key, data)}, data)
 	}
 	if t.err != nil {
 		t.graph.contentFingerprintMu.Unlock()
@@ -213,24 +287,10 @@ func (t *mutationFingerprintTracker) finish(report *ApplyReport) error {
 	report.Changed = changed
 	report.ContentFingerprint = hex.EncodeToString(t.graph.contentFingerprint[:])
 	t.graph.contentFingerprintMu.Unlock()
-	if changed {
-		return t.graph.refreshLogicalHashCache(t)
+	if changed && needHashUpdates {
+		t.graph.applyLogicalHashUpdates(updates)
 	}
 	return nil
-}
-
-func contentFingerprintEntry(kind string, key string, value any) ([sha256.Size]byte, error) {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return [sha256.Size]byte{}, err
-	}
-	payload := make([]byte, 0, len(kind)+len(key)+len(data)+2)
-	payload = append(payload, kind...)
-	payload = append(payload, 0)
-	payload = append(payload, key...)
-	payload = append(payload, 0)
-	payload = append(payload, data...)
-	return sha256.Sum256(payload), nil
 }
 
 func xorFingerprint(target *[sha256.Size]byte, value [sha256.Size]byte) {

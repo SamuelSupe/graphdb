@@ -3,11 +3,14 @@ package query
 import (
 	"fmt"
 	"math"
+	"strconv"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
 
 const maxAggregateBuckets = 10000
+const maxAggregateKeyBytes = 4 << 10
+const maxAggregateTotalKeyBytes = 32 << 20
 
 func aggregateResults(results []Result, specs []Aggregation) (map[string]any, error) {
 	if len(specs) == 0 {
@@ -23,8 +26,10 @@ func aggregateResults(results []Result, specs []Aggregation) (map[string]any, er
 }
 
 type aggregateAccumulator struct {
-	specs  []Aggregation
-	states []aggregateState
+	specs          []Aggregation
+	states         []aggregateState
+	remaining      *int
+	remainingBytes *int
 }
 
 type aggregateState struct {
@@ -40,22 +45,32 @@ func newAggregateAccumulator(specs []Aggregation) *aggregateAccumulator {
 	if len(specs) == 0 {
 		return nil
 	}
-	return &aggregateAccumulator{specs: specs, states: make([]aggregateState, len(specs))}
+	remaining := maxAggregateBuckets
+	remainingBytes := maxAggregateTotalKeyBytes
+	return newAggregateAccumulatorWithLimits(specs, &remaining, &remainingBytes)
+}
+
+func newAggregateAccumulatorWithLimits(specs []Aggregation, remaining, remainingBytes *int) *aggregateAccumulator {
+	if len(specs) == 0 {
+		return nil
+	}
+	return &aggregateAccumulator{
+		specs:          specs,
+		states:         make([]aggregateState, len(specs)),
+		remaining:      remaining,
+		remainingBytes: remainingBytes,
+	}
 }
 
 func (a *aggregateAccumulator) add(result Result) error {
-	return a.addValues(func(field string) any {
-		return resultValue(result, field)
-	})
+	return a.addRow(nil, &result)
 }
 
 func (a *aggregateAccumulator) addEntity(entity *graph.Entity) error {
-	return a.addValues(func(field string) any {
-		return entityValue(entity, field)
-	})
+	return a.addRow(entity, nil)
 }
 
-func (a *aggregateAccumulator) addValues(valueFor func(string) any) error {
+func (a *aggregateAccumulator) addRow(entity *graph.Entity, result *Result) error {
 	if a == nil {
 		return nil
 	}
@@ -68,13 +83,37 @@ func (a *aggregateAccumulator) addValues(valueFor func(string) any) error {
 			if state.counts == nil {
 				state.counts = map[string]int{}
 			}
-			key := fmt.Sprint(valueFor(spec.Field))
-			if _, exists := state.counts[key]; !exists && len(state.counts) >= maxAggregateBuckets {
-				return fmt.Errorf("%w: aggregate supports at most %d buckets", ErrLimitExceeded, maxAggregateBuckets)
+			var raw any
+			if entity != nil {
+				raw = entityValue(entity, spec.Field)
+			} else {
+				raw = resultValue(*result, spec.Field)
+			}
+			key, err := formatAggregateKey(raw)
+			if err != nil {
+				return err
+			}
+			if _, exists := state.counts[key]; !exists {
+				if *a.remaining == 0 {
+					return fmt.Errorf("%w: aggregate supports at most %d buckets", ErrLimitExceeded, maxAggregateBuckets)
+				}
+				if a.remainingBytes != nil {
+					if *a.remainingBytes < len(key) {
+						return fmt.Errorf("%w: aggregate key memory exceeds %d bytes", ErrLimitExceeded, maxAggregateTotalKeyBytes)
+					}
+					*a.remainingBytes -= len(key)
+				}
+				*a.remaining--
 			}
 			state.counts[key]++
 		case "sum", "avg", "min", "max":
-			value, ok := asFloat(valueFor(spec.Field))
+			var raw any
+			if entity != nil {
+				raw = entityValue(entity, spec.Field)
+			} else {
+				raw = resultValue(*result, spec.Field)
+			}
+			value, ok := asFloat(raw)
 			if !ok {
 				continue
 			}
@@ -151,6 +190,34 @@ func (s aggregateState) value(spec Aggregation) any {
 	default:
 		return nil
 	}
+}
+
+func formatAggregateKey(raw any) (string, error) {
+	var key string
+	switch v := raw.(type) {
+	case string:
+		key = v
+	case nil:
+		key = "<nil>"
+	case bool:
+		if v {
+			key = "true"
+		} else {
+			key = "false"
+		}
+	case int:
+		key = strconv.Itoa(v)
+	case int64:
+		key = strconv.FormatInt(v, 10)
+	case float64:
+		key = strconv.FormatFloat(v, 'g', -1, 64)
+	default:
+		key = fmt.Sprint(raw)
+	}
+	if len(key) > maxAggregateKeyBytes {
+		return "", fmt.Errorf("%w: count_by key exceeds %d bytes", ErrLimitExceeded, maxAggregateKeyBytes)
+	}
+	return key, nil
 }
 
 func aggregateName(spec Aggregation) string {

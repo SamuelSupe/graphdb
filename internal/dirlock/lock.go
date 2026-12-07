@@ -17,9 +17,18 @@ func Acquire(filename string) (*os.File, error) {
 		return nil, err
 	}
 	file := os.NewFile(uintptr(fd), filename)
-	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	for {
+		err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return file, nil
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
 		file.Close()
-		return nil, fmt.Errorf("%w: %s: %v", ErrLocked, filename, err)
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, fmt.Errorf("%w: %s: %w", ErrLocked, filename, err)
+		}
+		return nil, fmt.Errorf("lock %s: %w", filename, err)
 	}
-	return file, nil
 }

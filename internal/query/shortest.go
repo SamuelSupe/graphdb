@@ -2,6 +2,7 @@ package query
 
 import (
 	"fmt"
+	"slices"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 )
@@ -18,9 +19,12 @@ func executeShortestPath(g *graph.Graph, request Request, cursor cursorState, bu
 		return Response{}, err
 	}
 	if !ok {
-		if lazyExecution(g, budget) {
-			return Response{}, ErrIndexUnavailable
+		if lazyExecution(g, budget) && !budget.authoritativeEntities {
+			return Response{}, ErrMaterializedFallback
 		}
+		return Response{}, fmt.Errorf("%w: entity %q not found", ErrInvalid, request.ID)
+	}
+	if !budget.allowsEntity(start) {
 		return Response{}, fmt.Errorf("%w: entity %q not found", ErrInvalid, request.ID)
 	}
 	target, ok, err := materializeEntity(g, request.TargetID, request, budget)
@@ -28,9 +32,12 @@ func executeShortestPath(g *graph.Graph, request Request, cursor cursorState, bu
 		return Response{}, err
 	}
 	if !ok {
-		if lazyExecution(g, budget) {
-			return Response{}, ErrIndexUnavailable
+		if lazyExecution(g, budget) && !budget.authoritativeEntities {
+			return Response{}, ErrMaterializedFallback
 		}
+		return Response{}, fmt.Errorf("%w: entity %q not found", ErrInvalid, request.TargetID)
+	}
+	if !budget.allowsEntity(target) {
 		return Response{}, fmt.Errorf("%w: entity %q not found", ErrInvalid, request.TargetID)
 	}
 	request.Depth = normalizedDepth(request.Depth)
@@ -62,34 +69,61 @@ func shortestPath(g *graph.Graph, start graph.Entity, target graph.Entity, reque
 		shortestTargetAllows(start, 0, request.Path) {
 		return graph.Path{Entities: []graph.Entity{start}}, true, nil
 	}
+	if depth > 1 && len(request.Path.Steps) == 0 && request.DirectionStrategy != "impact" &&
+		budget.lookup == nil && budget.entities == nil {
+		if !pathAllowsKind(target.Kind, request.Path) || !shortestTargetAllows(target, 0, request.Path) {
+			return graph.Path{}, false, nil
+		}
+		request.Depth = depth
+		return materializedShortestPath(g, start.ID, target.ID, request, budget)
+	}
+	return shortestPathBFS(g, start, target, request, budget)
+}
+
+func shortestPathBFS(g *graph.Graph, start graph.Entity, target graph.Entity, request Request, budget *budget) (graph.Path, bool, error) {
+	depth := normalizedDepth(request.Depth)
+	stepped := len(request.Path.Steps) > 0
+	if stepped {
+		if depth < len(request.Path.Steps) {
+			return graph.Path{}, false, nil
+		}
+		depth = len(request.Path.Steps)
+	}
 	startState := shortestState{id: start.ID}
 	queue := []shortestState{startState}
-	stepped := len(request.Path.Steps) > 0
 	seen := map[string]struct{}{start.ID: {}}
 	frontiers := map[shortestLevel][]shortestState{}
-	active := map[int]bool{startState.serial: true}
 	nextSerial := 1
 	previous := map[shortestState]shortestPredecessor{}
-	entities := map[shortestState]graph.Entity{startState: start}
+	entities := map[string]graph.Entity{start.ID: start}
+	levelRequests := make([]Request, depth)
+	levelAllowed := make([]map[string]struct{}, depth)
+	for i := 0; i < depth; i++ {
+		levelRequests[i] = requestForPathLevel(request, i)
+		levelAllowed[i] = relationTypeSet(levelRequests[i])
+	}
 	for head := 0; head < len(queue); head++ {
 		if err := budget.check(); err != nil {
 			return graph.Path{}, false, err
 		}
 		current := queue[head]
-		if stepped && !active[current.serial] {
-			continue
-		}
 		if current.depth >= depth {
 			continue
 		}
-		levelRequest := requestForPathLevel(request, current.depth)
+		levelRequest := levelRequests[current.depth]
+		allowed := levelAllowed[current.depth]
 		var result graph.Path
 		targetFound := false
 		processNeighbor := func(
 			neighbor graph.Neighbor,
 		) (bool, error) {
 			budget.visited++
-			if shortestPathContains(current, neighbor.Entity.ID, previous) || !shortestStepAllows(current.depth, neighbor, request.Path) {
+			if !budget.allowsEntity(neighbor.Entity) {
+				return true, nil
+			}
+			_, visited := seen[neighbor.Entity.ID]
+			if (!stepped && visited) || (stepped && shortestPathContains(current, neighbor.Entity.ID, previous)) ||
+				!bfsStepMatches(neighbor.Edge, neighbor.Entity, request.Path, current.depth) {
 				return true, nil
 			}
 			next := shortestState{id: neighbor.Entity.ID, depth: current.depth + 1, serial: nextSerial}
@@ -99,7 +133,9 @@ func shortestPath(g *graph.Graph, start graph.Entity, target graph.Entity, reque
 				return true, nil
 			}
 			previous[next] = shortestPredecessor{state: current, edge: neighbor.Edge}
-			entities[next] = neighbor.Entity
+			if _, ok := entities[next.id]; !ok {
+				entities[next.id] = neighbor.Entity
+			}
 			if isTarget {
 				result = rebuildShortestPath(
 					startState, next, previous, entities,
@@ -107,19 +143,26 @@ func shortestPath(g *graph.Graph, start graph.Entity, target graph.Entity, reque
 				targetFound = true
 				return false, nil
 			}
+			if next.depth >= depth {
+				delete(previous, next)
+				return true, nil
+			}
 			if stepped {
-				if !retainSteppedShortestState(next, current, previous, frontiers, active) {
+				retained, err := retainSteppedShortestState(next, current, previous, frontiers, budget)
+				if err != nil {
 					delete(previous, next)
-					delete(entities, next)
+					return false, err
+				}
+				if !retained {
+					delete(previous, next)
 					return true, nil
 				}
 			} else {
-				if _, ok := seen[next.id]; ok {
-					delete(previous, next)
-					delete(entities, next)
-					return true, nil
-				}
 				seen[next.id] = struct{}{}
+			}
+			if len(queue)-head >= maxTraverseFrontier {
+				delete(previous, next)
+				return false, fmt.Errorf("%w: shortest path frontier limit %d exceeded", ErrLimitExceeded, maxTraverseFrontier)
 			}
 			queue = append(queue, next)
 			return true, nil
@@ -131,20 +174,8 @@ func shortestPath(g *graph.Graph, start graph.Entity, target graph.Entity, reque
 			return graph.Path{}, false, err
 		}
 		if !used {
-			neighbors, err := neighborsForBudget(
-				g, current.id, levelRequest, budget,
-			)
-			if err != nil {
+			if err := visitNeighborsForBudget(g, current.id, levelRequest, allowed, budget, processNeighbor); err != nil {
 				return graph.Path{}, false, err
-			}
-			for _, neighbor := range neighbors {
-				keepGoing, err := processNeighbor(neighbor)
-				if err != nil {
-					return graph.Path{}, false, err
-				}
-				if !keepGoing {
-					break
-				}
 			}
 		}
 		if targetFound {
@@ -183,28 +214,21 @@ func shortestPathContains(state shortestState, id string, previous map[shortestS
 	}
 }
 
-func retainSteppedShortestState(candidate shortestState, parent shortestState, previous map[shortestState]shortestPredecessor, frontiers map[shortestLevel][]shortestState, active map[int]bool) bool {
+func retainSteppedShortestState(candidate shortestState, parent shortestState, previous map[shortestState]shortestPredecessor, frontiers map[shortestLevel][]shortestState, budget *budget) (bool, error) {
 	level := shortestLevel{id: candidate.id, depth: candidate.depth}
 	existing := frontiers[level]
+	// All states at the same (id, depth) are simple paths with identical vertex-set
+	// cardinality (depth+1), so subset equality is symmetric: a single pass suffices.
 	for _, state := range existing {
-		if active[state.serial] && shortestStateSubsetOfCandidate(state, parent, candidate.id, previous) {
-			return false
+		if err := budget.add(1); err != nil {
+			return false, err
+		}
+		if shortestStateSubsetOfCandidate(state, parent, candidate.id, previous) {
+			return false, nil
 		}
 	}
-	kept := existing[:0]
-	for _, state := range existing {
-		if !active[state.serial] {
-			continue
-		}
-		if shortestCandidateSubsetOfState(parent, candidate.id, state, previous) {
-			active[state.serial] = false
-			continue
-		}
-		kept = append(kept, state)
-	}
-	frontiers[level] = append(kept, candidate)
-	active[candidate.serial] = true
-	return true
+	frontiers[level] = append(existing, candidate)
+	return true, nil
 }
 
 func shortestStateSubsetOfCandidate(state shortestState, parent shortestState, candidateID string, previous map[shortestState]shortestPredecessor) bool {
@@ -220,43 +244,8 @@ func shortestStateSubsetOfCandidate(state shortestState, parent shortestState, c
 	}
 }
 
-func shortestCandidateSubsetOfState(parent shortestState, candidateID string, state shortestState, previous map[shortestState]shortestPredecessor) bool {
-	if !shortestPathContains(state, candidateID, previous) {
-		return false
-	}
-	for {
-		if !shortestPathContains(state, parent.id, previous) {
-			return false
-		}
-		item, ok := previous[parent]
-		if !ok {
-			return true
-		}
-		parent = item.state
-	}
-}
-
 func shortestCandidateContains(parent shortestState, candidateID string, id string, previous map[shortestState]shortestPredecessor) bool {
 	return candidateID == id || shortestPathContains(parent, id, previous)
-}
-
-func shortestStepAllows(stepIndex int, neighbor graph.Neighbor, filter PathFilter) bool {
-	if !pathAllowsKind(neighbor.Entity.Kind, filter) {
-		return false
-	}
-	if len(filter.Steps) == 0 {
-		return true
-	}
-	if stepIndex >= len(filter.Steps) {
-		return false
-	}
-	step := filter.Steps[stepIndex]
-	return stringSliceAllows(neighbor.Edge.Type, step.RelationTypes) &&
-		edgeMatches(neighbor.Edge, step.EdgeWhere) &&
-		edgeExprMatches(neighbor.Edge, step.EdgeWhereExpr) &&
-		stringSliceAllows(neighbor.Entity.Kind, step.NodeKinds) &&
-		entityMatches(&neighbor.Entity, step.Where) &&
-		entityExprMatches(&neighbor.Entity, step.WhereExpr)
 }
 
 func shortestTargetAllows(target graph.Entity, depth int, filter PathFilter) bool {
@@ -269,30 +258,18 @@ func shortestTargetAllows(target graph.Entity, depth int, filter PathFilter) boo
 	return entityMatches(&target, filter.EndWhere) && entityExprMatches(&target, filter.EndWhereExpr)
 }
 
-func rebuildShortestPath(start shortestState, target shortestState, previous map[shortestState]shortestPredecessor, entities map[shortestState]graph.Entity) graph.Path {
+func rebuildShortestPath(start shortestState, target shortestState, previous map[shortestState]shortestPredecessor, entities map[string]graph.Entity) graph.Path {
 	path := graph.Path{}
 	for current := target; ; {
-		path.Entities = append(path.Entities, entities[current])
+		path.Entities = append(path.Entities, graph.CopyEntity(entities[current.id]))
 		if current == start {
 			break
 		}
 		item := previous[current]
-		path.Edges = append(path.Edges, item.edge)
+		path.Edges = append(path.Edges, graph.CopyEdge(item.edge))
 		current = item.state
 	}
-	reverseEntities(path.Entities)
-	reverseEdges(path.Edges)
+	slices.Reverse(path.Entities)
+	slices.Reverse(path.Edges)
 	return path
-}
-
-func reverseEntities(items []graph.Entity) {
-	for left, right := 0, len(items)-1; left < right; left, right = left+1, right-1 {
-		items[left], items[right] = items[right], items[left]
-	}
-}
-
-func reverseEdges(items []graph.Edge) {
-	for left, right := 0, len(items)-1; left < right; left, right = left+1, right-1 {
-		items[left], items[right] = items[right], items[left]
-	}
 }

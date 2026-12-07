@@ -109,11 +109,11 @@ type usageDirectoryProbe struct {
 func (s *usageDirectoryProbe) UnwrapObjectStore() ObjectStore { return s.FileStore }
 
 func (s *usageDirectoryProbe) ListPage(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, string, error) {
-	cache, ok := ctx.Value(fileListDirectoriesKey{}).(fileListDirectories)
+	cache, ok := ctx.Value(fileListDirectoriesKey{}).(*fileListDirectories)
 	if !ok {
 		return nil, "", fmt.Errorf("usage scan did not provide a directory cache")
 	}
-	s.pageCacheSizes = append(s.pageCacheSizes, len(cache))
+	s.pageCacheSizes = append(s.pageCacheSizes, len(cache.entries))
 	return s.FileStore.ListPage(ctx, prefix, after, limit)
 }
 

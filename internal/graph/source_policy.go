@@ -2,6 +2,7 @@ package graph
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 )
@@ -122,6 +123,112 @@ func (p SourcePolicy) PriorityFor(source string, fallback int) int {
 	return p.DefaultPriority
 }
 
+type policyScopeKey struct {
+	source string
+	kind   string
+}
+
+type sourcePolicyIndex struct {
+	defaultPriority int
+	priorities      map[string]int
+	aliases         map[policyScopeKey]map[string]string
+	fieldPriorities map[policyScopeKey]map[string]int
+}
+
+func newSourcePolicyIndex(policy SourcePolicy) *sourcePolicyIndex {
+	idx := &sourcePolicyIndex{
+		defaultPriority: policy.DefaultPriority,
+	}
+	if len(policy.Sources) > 0 {
+		idx.priorities = make(map[string]int, len(policy.Sources))
+		for _, item := range policy.Sources {
+			idx.priorities[item.Name] = item.Priority
+		}
+	}
+	if len(policy.FieldAliases) > 0 {
+		idx.aliases = make(map[policyScopeKey]map[string]string, len(policy.FieldAliases))
+		for _, rule := range policy.FieldAliases {
+			key := policyScopeKey{source: rule.Source, kind: rule.Kind}
+			m := idx.aliases[key]
+			if m == nil {
+				m = make(map[string]string, len(rule.Aliases))
+				idx.aliases[key] = m
+			}
+			for alias, canonical := range rule.Aliases {
+				m[alias] = canonical
+			}
+		}
+	}
+	if len(policy.FieldPriorities) > 0 {
+		idx.fieldPriorities = make(map[policyScopeKey]map[string]int, len(policy.FieldPriorities))
+		for _, rule := range policy.FieldPriorities {
+			key := policyScopeKey{source: rule.Source, kind: rule.Kind}
+			m := idx.fieldPriorities[key]
+			if m == nil {
+				m = make(map[string]int, len(rule.Fields))
+				idx.fieldPriorities[key] = m
+			}
+			for field, priority := range rule.Fields {
+				m[field] = priority
+			}
+		}
+	}
+	return idx
+}
+
+func (idx *sourcePolicyIndex) priorityFor(source string) int {
+	if p, ok := idx.priorities[strings.TrimSpace(source)]; ok {
+		return p
+	}
+	return idx.defaultPriority
+}
+
+func (idx *sourcePolicyIndex) aliasesFor(source, kind string) map[string]string {
+	if len(idx.aliases) == 0 {
+		return nil
+	}
+	source = strings.TrimSpace(source)
+	kind = strings.TrimSpace(kind)
+	global := idx.aliases[policyScopeKey{source: source}]
+	var scoped map[string]string
+	if kind != "" {
+		scoped = idx.aliases[policyScopeKey{source: source, kind: kind}]
+	}
+	if len(scoped) == 0 {
+		return global
+	}
+	if len(global) == 0 {
+		return scoped
+	}
+	merged := make(map[string]string, len(global)+len(scoped))
+	for alias, canonical := range global {
+		merged[alias] = canonical
+	}
+	for alias, canonical := range scoped {
+		merged[alias] = canonical
+	}
+	return merged
+}
+
+func (idx *sourcePolicyIndex) fieldPriorityFor(source, kind, field string) (int, bool) {
+	if len(idx.fieldPriorities) == 0 {
+		return 0, false
+	}
+	if kind != "" {
+		if m := idx.fieldPriorities[policyScopeKey{source: source, kind: kind}]; m != nil {
+			if p, ok := m[field]; ok {
+				return p, true
+			}
+		}
+	}
+	if m := idx.fieldPriorities[policyScopeKey{source: source}]; m != nil {
+		if p, ok := m[field]; ok {
+			return p, true
+		}
+	}
+	return 0, false
+}
+
 func ApplySourcePolicy(mutations Mutations, policy SourcePolicy) (Mutations, ApplyReport, error) {
 	if len(mutations.UpsertEntities) == 0 && len(mutations.ConditionalEntities) == 0 && len(mutations.SplitEntities) == 0 && len(mutations.UpsertEdges) == 0 && len(mutations.DeleteEdgeRequests) == 0 &&
 		len(mutations.DeleteEntityRequests) == 0 && len(mutations.MarkSourceStale) == 0 {
@@ -136,83 +243,112 @@ func ApplySourcePolicy(mutations Mutations, policy SourcePolicy) (Mutations, App
 	if err != nil {
 		return Mutations{}, ApplyReport{}, err
 	}
+	idx := newSourcePolicyIndex(policy)
 	report := ApplyReport{}
-	mutations.UpsertEntities = append([]Entity(nil), mutations.UpsertEntities...)
 	for i := range mutations.UpsertEntities {
 		mutations.UpsertEntities[i].FieldSources = nil
-		applyPolicyToEntity(&mutations.UpsertEntities[i], policy)
-		report.Suppressed = append(report.Suppressed, applyFieldAliasesToEntity(&mutations.UpsertEntities[i], policy)...)
-		applyFieldPrioritiesToEntity(&mutations.UpsertEntities[i], policy)
+		applyPolicyToEntityIndexed(&mutations.UpsertEntities[i], idx)
+		report.Suppressed = append(report.Suppressed, applyFieldAliasesToEntityIndexed(&mutations.UpsertEntities[i], idx)...)
+		applyFieldPrioritiesToEntity(&mutations.UpsertEntities[i], idx)
 	}
 	mutations.ConditionalEntities = append([]ConditionalEntityMutation(nil), mutations.ConditionalEntities...)
 	for i := range mutations.ConditionalEntities {
 		applyPolicyToConditionalEntity(&mutations.ConditionalEntities[i], policy)
 	}
-	mutations.SplitEntities = append([]SplitRequest(nil), mutations.SplitEntities...)
 	for i := range mutations.SplitEntities {
-		mutations.SplitEntities[i].Entities = append([]Entity(nil), mutations.SplitEntities[i].Entities...)
 		for j := range mutations.SplitEntities[i].Entities {
 			mutations.SplitEntities[i].Entities[j].FieldSources = nil
-			applyPolicyToEntity(&mutations.SplitEntities[i].Entities[j], policy)
-			report.Suppressed = append(report.Suppressed, applyFieldAliasesToEntity(&mutations.SplitEntities[i].Entities[j], policy)...)
-			applyFieldPrioritiesToEntity(&mutations.SplitEntities[i].Entities[j], policy)
+			applyPolicyToEntityIndexed(&mutations.SplitEntities[i].Entities[j], idx)
+			report.Suppressed = append(report.Suppressed, applyFieldAliasesToEntityIndexed(&mutations.SplitEntities[i].Entities[j], idx)...)
+			applyFieldPrioritiesToEntity(&mutations.SplitEntities[i].Entities[j], idx)
 		}
 	}
 	mutations.DeleteEntityRequests = append([]EntityDeleteRequest(nil), mutations.DeleteEntityRequests...)
 	for i := range mutations.DeleteEntityRequests {
-		applyPolicyToEntityDelete(&mutations.DeleteEntityRequests[i], policy)
+		applyPolicyToEntityDelete(&mutations.DeleteEntityRequests[i], idx)
 	}
 	mutations.MarkSourceStale = append([]SourceStaleRequest(nil), mutations.MarkSourceStale...)
 	for i := range mutations.MarkSourceStale {
-		applyPolicyToSourceStale(&mutations.MarkSourceStale[i], policy)
+		applyPolicyToSourceStale(&mutations.MarkSourceStale[i], idx)
 	}
 	mutations.UpsertEdges = append([]Edge(nil), mutations.UpsertEdges...)
 	for i := range mutations.UpsertEdges {
-		applyPolicyToEdge(&mutations.UpsertEdges[i], policy)
+		applyPolicyToEdge(&mutations.UpsertEdges[i], idx)
 	}
 	mutations.DeleteEdgeRequests = append([]EdgeDeleteRequest(nil), mutations.DeleteEdgeRequests...)
 	for i := range mutations.DeleteEdgeRequests {
-		applyPolicyToEdgeDelete(&mutations.DeleteEdgeRequests[i], policy)
+		applyPolicyToEdgeDelete(&mutations.DeleteEdgeRequests[i], idx)
 	}
 	return mutations, report, nil
 }
 
 func applyPolicyToEntity(entity *Entity, policy SourcePolicy) {
+	applyPolicyToEntityIndexed(entity, newSourcePolicyIndex(policy))
+}
+
+func applyPolicyToEntityIndexed(entity *Entity, idx *sourcePolicyIndex) {
 	entity.Source = strings.TrimSpace(entity.Source)
-	entity.SourceRank = policy.PriorityFor(entity.Source, entity.SourceRank)
-	entity.Sources = append([]EntitySource(nil), entity.Sources...)
-	for i := range entity.Sources {
-		entity.Sources[i].Source = strings.TrimSpace(entity.Sources[i].Source)
-		entity.Sources[i].Priority = policy.PriorityFor(entity.Sources[i].Source, entity.Sources[i].Priority)
+	entity.ExternalID = strings.TrimSpace(entity.ExternalID)
+	rawSources := entity.Sources
+	entity.Sources = make([]EntitySource, 0, len(rawSources))
+	seen := make(map[string]int, len(rawSources))
+	for _, item := range rawSources {
+		item.Source = strings.TrimSpace(item.Source)
+		item.ExternalID = strings.TrimSpace(item.ExternalID)
+		if item.Source == "" || item.ExternalID == "" {
+			continue
+		}
+		if math.IsNaN(item.Confidence) || math.IsInf(item.Confidence, 0) || item.Confidence < 0 || item.Confidence > 1 {
+			item.Confidence = 0
+		}
+		item.Priority = idx.priorityFor(item.Source)
+		key := item.Source + "\x00" + item.ExternalID
+		if pos, exists := seen[key]; exists {
+			if item.Priority > entity.Sources[pos].Priority ||
+				(item.Priority == entity.Sources[pos].Priority && item.Confidence > entity.Sources[pos].Confidence) {
+				entity.Sources[pos] = item
+			}
+			continue
+		}
+		seen[key] = len(entity.Sources)
+		entity.Sources = append(entity.Sources, item)
 	}
+	if entity.Source == "" && entity.ExternalID == "" && len(entity.Sources) == 1 {
+		entity.Source = entity.Sources[0].Source
+		entity.ExternalID = entity.Sources[0].ExternalID
+		entity.Confidence = entity.Sources[0].Confidence
+		entity.SourceRank = entity.Sources[0].Priority
+		return
+	}
+	entity.SourceRank = idx.priorityFor(entity.Source)
+}
+
+func applyPolicyToEdge(edge *Edge, idx *sourcePolicyIndex) {
+	edge.Source = strings.TrimSpace(edge.Source)
+	edge.SourceRank = idx.priorityFor(edge.Source)
+	edge.Sources = append([]EdgeSource(nil), edge.Sources...)
+	for i := range edge.Sources {
+		edge.Sources[i].Source = strings.TrimSpace(edge.Sources[i].Source)
+		edge.Sources[i].Priority = idx.priorityFor(edge.Sources[i].Source)
+	}
+}
+
+func applyPolicyToEdgeDelete(request *EdgeDeleteRequest, idx *sourcePolicyIndex) {
+	request.Source = strings.TrimSpace(request.Source)
+	request.SourceRank = idx.priorityFor(request.Source)
+}
+
+func applyPolicyToEntityDelete(request *EntityDeleteRequest, idx *sourcePolicyIndex) {
+	request.Source = strings.TrimSpace(request.Source)
+	request.SourceRank = idx.priorityFor(request.Source)
+}
+
+func applyPolicyToSourceStale(request *SourceStaleRequest, idx *sourcePolicyIndex) {
+	request.Source = strings.TrimSpace(request.Source)
+	request.SourceRank = idx.priorityFor(request.Source)
 }
 
 func applyPolicyToConditionalEntity(mutation *ConditionalEntityMutation, policy SourcePolicy) {
 	mutation.Source = strings.TrimSpace(mutation.Source)
 	mutation.SourceRank = policy.PriorityFor(mutation.Source, mutation.SourceRank)
-}
-
-func applyPolicyToEdge(edge *Edge, policy SourcePolicy) {
-	edge.Source = strings.TrimSpace(edge.Source)
-	edge.SourceRank = policy.PriorityFor(edge.Source, edge.SourceRank)
-	edge.Sources = append([]EdgeSource(nil), edge.Sources...)
-	for i := range edge.Sources {
-		edge.Sources[i].Source = strings.TrimSpace(edge.Sources[i].Source)
-		edge.Sources[i].Priority = policy.PriorityFor(edge.Sources[i].Source, edge.Sources[i].Priority)
-	}
-}
-
-func applyPolicyToEdgeDelete(request *EdgeDeleteRequest, policy SourcePolicy) {
-	request.Source = strings.TrimSpace(request.Source)
-	request.SourceRank = policy.PriorityFor(request.Source, request.SourceRank)
-}
-
-func applyPolicyToEntityDelete(request *EntityDeleteRequest, policy SourcePolicy) {
-	request.Source = strings.TrimSpace(request.Source)
-	request.SourceRank = policy.PriorityFor(request.Source, request.SourceRank)
-}
-
-func applyPolicyToSourceStale(request *SourceStaleRequest, policy SourcePolicy) {
-	request.Source = strings.TrimSpace(request.Source)
-	request.SourceRank = policy.PriorityFor(request.Source, request.SourceRank)
 }

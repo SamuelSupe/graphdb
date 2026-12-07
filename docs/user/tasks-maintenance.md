@@ -1,6 +1,6 @@
 # Tasks And Maintenance
 
-Applies to **GGraphDB 2.4.4**; see [release validation](../validation-v2.4.4.md) and [version boundaries](../naming-and-compatibility.md).
+Applies to **GGraphDB 2.7.3**; see [release validation](../release-checklist.md#273-qualification) and [version boundaries](../naming-and-compatibility.md).
 
 [中文](tasks-maintenance.zh-CN.md)
 
@@ -325,6 +325,10 @@ Health:
 curl -sS "$READER/v1/indexes/health" -H 'X-Tenant-ID: demo'
 curl -sS "$READER/v1/indexes/health?deep=true" -H 'X-Tenant-ID: demo'
 ```
+
+A new catalog version becomes visible after its reverse catalog is durable.
+If the reverse catalog write fails, the health endpoint reports the index as
+stale or missing until an update or rebuild succeeds.
 
 Rebuild:
 

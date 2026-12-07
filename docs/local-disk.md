@@ -2,7 +2,7 @@
 
 [中文](local-disk.zh-CN.md)
 
-Applies to **GGraphDB 2.4.4**; see [release validation](validation-v2.4.4.md) and [version boundaries](naming-and-compatibility.md).
+Applies to **GGraphDB 2.7.3**; see [release validation](release-checklist.md#273-qualification) and [version boundaries](naming-and-compatibility.md).
 
 The default standalone deployment runs one process with concurrent tenant workloads. The process owns
 `GRAPHDB_DATA_DIR`; graph data, control metadata, background tasks and backups are
@@ -10,6 +10,8 @@ local files. PostgreSQL and remote online-storage backends are unavailable.
 Optional [S3-compatible snapshot backups](object-backup.md) support recovery after local disk loss.
 
 This guide describes the local storage and standalone path. The same release also supports independent [Raft replicas](raft-ha.zh-CN.md) and [tenant sharding](sharding.zh-CN.md); replicated durability, administration, recovery and rolling upgrades have their own contracts.
+
+Raft snapshot capture and installation use marked, node-local temporary directories. After an interruption, the next exclusive open removes these directories and releases their hard links. Older unmarked directories require an offline ownership check before manual cleanup.
 
 Since 2.3.4: parent directories above the data root may be
 symlinks (for example macOS `/tmp` or a Linux mount alias). The data root itself
@@ -26,8 +28,7 @@ Since 2.3.4: ordinary JSON snapshot export encodes one record at a
 time while retaining its immutable read view, avoiding a copied snapshot and a
 full-response JSON buffer. It still materializes the graph. Prefer the NDJSON
 snapshot endpoint for large tenants and check its final `done:true`; a stream
-without that marker is incomplete. Active streams renew a 10-minute write budget
-at each batch flush, rather than having a 10-minute total duration limit.
+without that marker is incomplete. The write deadline is fixed at 10 minutes from the start of each stream.
 
 ## Configuration
 
@@ -38,9 +39,10 @@ at each batch flush, rather than having a 10-minute total duration limit.
 | `GRAPHDB_MODE` | `all`; other modes fail startup |
 | `GRAPHDB_STORAGE` | `local`; other values fail startup |
 | `GRAPHDB_COORDINATION` | `local`; PostgreSQL settings fail startup |
-| `GRAPHDB_INGEST_MODE` | `direct` or `wal` |
+| `GRAPHDB_INGEST_MODE` | `direct` by default for `graphdb serve`; standalone Compose selects `wal` |
 | `GRAPHDB_INGEST_WAL_DURABILITY` | `sync`; fsync before durable acknowledgement |
 | `GRAPHDB_INGEST_WAL_DIR` | `<data-dir>/wal/ingest` |
+| `GRAPHDB_INGEST_FLUSH_INTERVAL` | `10s`; standalone Compose passes through overrides such as `500ms` |
 | `GRAPHDB_READER_CACHE_MAX_BYTES` | 512 MiB |
 | `GRAPHDB_READER_CACHE_MAX_TENANTS` | 64 |
 
@@ -60,8 +62,8 @@ rejects Raft data roots, and preserves regular Parquet objects. It retains the
 `startup_cleanup_*` progress logs on stderr and checks cancellation between scan
 operations. Normal delete/GC empty-parent pruning remains enabled.
 
-The [unreleased runtime recovery fix](product-p0-p1-review5-2026-10-03.zh-CN.md)
-also locks independent WAL/Raft roots, preventing backup of active logs or replacement
+Runtime backup and restore also lock independent WAL/Raft roots, preventing
+backup of active logs or replacement
 during interrupted restore when the data root is idle. Keep ownership lock files
 in place. Runtime recovery and nested-root constraints are described in the
 [operations guide](product-operations.zh-CN.md#完整运行状态灾备).
@@ -276,7 +278,9 @@ Direct writes return their published result. WAL mode returns 202 after durable
 acceptance; that is not yet a committed graph version. Poll the response's
 `status_url` or use `Prefer: wait=committed`. Status URLs use
 `/v1/ingest/batches/{source}/{collector_id}/{batch_id}`. Legacy writer-routed URLs
-return 501. A restart recovers accepted requests from the existing WAL format.
+return 501. A committed-result wait skips the normal batching interval while
+respecting tenant order and retry backoff. A restart recovers accepted requests
+from the existing WAL format.
 If the WAL service fails or is forced to close, a committed-result wait returns
 the service error promptly. Caller cancellation and deadlines also end the wait.
 These errors do not revoke durable acceptance: retain `Location` and check status
@@ -294,10 +298,22 @@ syncs data before advancing the boundary. Boundary persistence adds a metadata
 sync to each sync-mode group; no throughput improvement is claimed.
 
 After direct/WAL ingest manifest publication, an in-process worker advances indexes in version
-order. At most eight background updates are retained across all tenants; when
-full, ingest finishes its index work synchronously after releasing the tenant lock.
-Adjacent pending batches share a bounded delta; more than 8192 change
-references start another bounded incremental batch. `committed` still means durable, readable graph
+order. At most eight background updates are retained across all tenants. When
+full, work that cannot merge with a queued update finishes synchronously after
+releasing the tenant lock.
+Adjacent pending batches share a bounded delta. Regular incremental batches
+start a new batch above 8192 change references. When a standalone WAL update's
+graph estimates exceed the maintenance budget, it queues only the bounded
+changes and captures the graph after the predecessor and build budget are
+ready, including behind synchronous index work. The sparse delta holds up to
+8192 unique references and `min(maintenance budget / 64, 8 MiB)` estimated bytes.
+A single oversized WAL delta that exceeds that bound ordinarily uses the
+synchronous incremental path. When coalescing crosses the bound, the queued
+segment keeps its previous target manifest and the incoming publication starts
+another segment. Each segment publishes an entire catalog version in order.
+The worker reuses a matching cached graph or loads its immutable manifest
+under the maintenance budget after releasing the tenant lock. A catalog base
+mismatch can still require a rebuild. `committed` still means durable, readable graph
 data. Queries use a graph view meeting `min_version` when indexes lag. The
 `/v1/commits` API still waits for its index update and shares that ordering chain. GC, restore, and directory close
 wait for those file references. A crash can leave indexes behind the durable
@@ -349,15 +365,15 @@ a different restore or backup.
 
 ## Validation and performance
 
-Current release scope is in [2.3.1 validation](validation-v2.3.1.md); actual release workflow conclusions and packaged evidence qualify its binary. Historical [2.1.2 validation](validation-v2.1.2.md) and [write-tail measurements](performance-write-tail.md) describe that older build. Its 30-minute run was stopped by explicit release decision and is not a pass; that historical waiver does not apply to the current release gates.
-The [2.0 report](performance-v2.0.md) and earlier reports below are historical.
+See the [current release checks](release-checklist.md#273-qualification) for the workflow and evidence for the packaged binary. Historical [2.1.2 validation](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.1.2.md) and [write-tail measurements](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-write-tail.md) describe that older build. Its 30-minute run was stopped by explicit release decision and is not a pass; that historical waiver does not apply to the current release gates.
+The [2.0 report](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-v2.0.md) and earlier reports below are historical.
 
 Start performance work with one representative comparison and repeat only to
 investigate a measured regression. `scripts/local_disk_optimization.py` compares
 before/after local binaries using the same deterministic seed in fresh per-version directories, covering
 direct/WAL mixed load, export, compaction, backup/restore, and process-cold reads.
-See the [optimization measurements](performance-local-disk-optimization.md).
-The [second optimization round](performance-local-disk-optimization-2.md) covers
+See the [optimization measurements](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-local-disk-optimization.md).
+The [second optimization round](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-local-disk-optimization-2.md) covers
 catalog hashes, entity pagination, HTTP encoding, Parquet row locality and incremental indexes.
 
 `scripts/release_gate.sh` runs unit/vet/race/2.x-contract/SDK checks, then direct
@@ -445,6 +461,8 @@ Streaming Raft capture recreates only parents of retained files; empty version d
 
 Entity/edge pages, secondary-index data, commit/ingest rows, and full snapshot records use Parquet delta byte-array encoding for strings, dictionaries for numeric values, and Snappy compression. String prefix encoding avoids per-row dictionary allocation in their wide typed row schemas while retaining compact repeated metadata. Entity-page row groups contain at most 4096 rows and align with logical shards when every shard contains at least 512 physical rows. Packs containing smaller shards retain 512-row groups to avoid a wide footer for each tiny shard. Both layouts retain shard-statistics pruning. Column schemas and logical hashes remain compatible with existing readers; encoded file sizes can differ. Snapshot loading builds entity indexes once after canonicalization and adds edge indexes without rebuilding the entity indexes.
 
+Non-sharded HA on Raft protocol 13 stores newly bound WAL receipts as sparse Parquet. The writer omits columns containing only default values. The reader restores their types and default values before checking the original content hash. Current readers support both layouts. Restoring a backup with sparse receipts requires a version that supports that layout. Tenant-sharded receipts retain their existing Parquet layout.
+
 These are admission estimates, not RSS limits. Caches, waiting requests and all encoding temporaries are not covered. Size the shared maintenance pool, caches and runtime overhead together with `GOMEMLIMIT` and container limits. Queueing can increase response latency; already-published data remains readable through version-checked graph fallback.
 
 Local entity-page, secondary-index and edge-shard lookups acquire Parquet decode admission before opening their file reader. Queued decoders therefore do not occupy object-read permits needed by WAL publication and graph-load metadata. Candidate scans and the subsequent decode share that admission until the reader closes. With a configured decode limit of at least two, query data uses at most one fewer slot, leaving capacity for control metadata and the base graph load needed to publish a write. Both classes share the original total limit; a limit of one serializes all decoding, and an unlimited configuration remains unlimited.
@@ -490,7 +508,7 @@ Joined and predecessor waits honor cancellation; a canceled queue entry still
 preserves its predecessor's ordering barrier for successors. Cancellation after
 graph publication does not roll back the committed data.
 
-## 2.3.10 candidate review changes
+## Read views and maintenance isolation
 
 Existing directory checks can proceed concurrently. Directory creation and retries of a failed parent-directory fsync remain exclusive, so a writer cannot acknowledge an object beneath an unpublished directory.
 
@@ -506,9 +524,11 @@ The fixed 64-bucket entity/edge rewrite limit remains under review; it is not fi
 
 Sync WAL group ACKs follow a segment sync and an in-place sync of a preallocated, checksummed two-slot `.durable` file. The older36-byte marker is read and migrated on open. A damaged slot never licenses truncation using an older boundary; corrupt acknowledged frames still stop recovery. Both slots invalid also stop recovery. Older binaries cannot read the new marker: drain WAL before downgrading and preserve the complete directory in backups. Temporary marker/checkpoint files abandoned by a killed owner are reclaimed only under the WAL lock.
 
-Checkpoint work is amortized by completed bytes (at least the larger of pending bytes and one segment), rather than128 completed requests. Concurrent pressure requests coalesce by checkpoint generation. JSON is streamed per pending request, retaining the v1 checkpoint format; recovery still scans WAL and checkpoint construction still runs on the WAL writer. Queue capacity must be smaller than WAL capacity minus the control reserve. Resident durable prepared plans count toward queue pressure; already admitted flushes may exceed that admission budget, which is not a hard process RSS limit. Shutdown retries keep backoff. Latency pressure expires with its observation window, even without new successful writes.
+Checkpoint work is amortized by completed bytes, at least the larger of pending bytes and one segment. Concurrent pressure requests coalesce by checkpoint generation. Startup validates the WAL and indexes the locations of outstanding frames. During normal operation, the writer updates that index in WAL order. Checkpoint construction reads the previous checkpoint and the newer frames referenced by outstanding requests, then streams each request in the existing v1 CRC+JSON format. The WAL writer still performs checkpoint construction. Queue capacity must be smaller than WAL capacity minus the control reserve. Resident durable prepared plans count toward queue pressure. Already admitted flushes may exceed the admission budget. Shutdown retries keep backoff. Latency pressure expires with its observation window, even without new successful writes.
 
-Local path spelling checks retain a bounded cache (256directories,8MiB), revalidated by parent identity, timestamp and size; component symlink checks remain. GC reuses adjacency reachability only within one run and invalidates it on root publication. A bad catalog leaves index cleanup failed while allowing independent snapshot, task and dead-letter retention to run. Local manual-backup task metadata/results are retained because the backup manifest requires them; queued HA tasks are not expired by task retention. Dead-letter replay keeps precommit failures pending and reuses a durable attempt identity after claim expiry. Manifest repair rejects conflicting commit IDs at the same version; the commit format has no parent-ID chain, so this does not prove publication of an otherwise ambiguous orphan.
+On an exclusively owned local file store, task listings with a limit cache ordering and filter fields for terminal tasks. Warm listings decode task details only for selected terminal tasks and for active tasks whose owner state needs checking. A cold listing still scans task objects. Task updates, tenant restore, and snapshot installation invalidate the affected cache entries.
+
+Local path spelling checks retain a bounded cache (256directories,8MiB), revalidated by parent identity, timestamp and size, with a fresh listing when the spelling is absent; component symlink checks remain. GC reuses adjacency reachability only within one run and invalidates it on root publication. A bad catalog leaves index cleanup failed while allowing independent snapshot, task and dead-letter retention to run. Local manual-backup task metadata/results are retained because the backup manifest requires them; queued HA tasks are not expired by task retention. Dead-letter replay keeps precommit failures pending and reuses a durable attempt identity after claim expiry. Manifest repair rejects conflicting commit IDs at the same version; the commit format has no parent-ID chain, so this does not prove publication of an otherwise ambiguous orphan.
 
 Pruned remote edge pages retain only compact footer statistics (up to256KiB per footer) in the existing bounded object cache, preserving repeated-scan reuse without retaining or writing the rejected payload.
 

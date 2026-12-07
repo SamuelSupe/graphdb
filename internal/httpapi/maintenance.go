@@ -14,7 +14,7 @@ type StorageLayoutFinding = maintenance.StorageLayoutFinding
 
 func (s *Server) maintenanceRuntime() *maintenance.Runner {
 	s.maintenanceOnce.Do(func() {
-		s.maintenance = &maintenance.Runner{Store: s.Store, GCWorkers: s.GCWorkers,
+		s.maintenance = &maintenance.Runner{Store: s.Store, GC: s.MaintenanceGC, GCWorkers: s.GCWorkers,
 			IngestReceiptGCEnabled:   s.IngestReceiptGCEnabled,
 			IngestReceiptMaxAge:      s.IngestReceiptMaxAge,
 			EmptyDirectoryGCInterval: s.EmptyDirectoryGCInterval,
@@ -41,6 +41,7 @@ func (s *Server) maintenanceRuntime() *maintenance.Runner {
 }
 
 func (s *Server) StartMaintenanceLoop(ctx context.Context, interval time.Duration) {
+	s.prepareHandler()
 	if s.writeAllowed() {
 		s.maintenanceRuntime().Start(ctx, interval)
 	}

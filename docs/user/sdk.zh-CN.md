@@ -8,7 +8,10 @@ GGraphDB 提供基于 HTTP API 的轻量 Go 和 Python SDK。SDK 不导入服务
 当前 SDK 已对齐当前 ingest 合同。两套 SDK 都保留 direct 模式的终态
 `200/207` 结果，并提供 WAL 的 `202` acceptance、`Location`/local status
 资源、轮询/等待，以及 ingest CAS、条件和 atomic 选项。Go 和 Python SDK
-包版本均为 `2.3.9`。
+包版本均为 `2.7.3`。
+
+Go SDK 的 `Stream.Close()` 会立即释放响应。需要完整读取 NDJSON 时，
+请遍历至 `Next` 返回 `false`，检查 `Err()`，再关闭流。
 
 SDK 覆盖：
 
@@ -237,6 +240,8 @@ if err := stream.Err(); err != nil {
     return err
 }
 ```
+
+查询、GQL、实体、边和快照的流式读取都应消费到结尾。缺少完成标记时，Go 的 `Stream.Err()` 返回 `io.ErrUnexpectedEOF`，Python 迭代抛出 `EOFError`。终止错误帧仍可读取，随后 Go 通过 `Stream.Err()` 报告 `APIError`，Python 迭代抛出 `GraphDBAPIError`。
 
 ### Go：错误处理
 

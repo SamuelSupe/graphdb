@@ -9,13 +9,32 @@ import (
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/backupstore"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/identity"
 )
 
 type replicatedContextKey struct{}
+
 type replicatedBackpressureKey struct{}
+
 type replicatedBackupNamespaceKey struct{}
+
 type legacyTenantScopeKey struct{}
+
 type legacyIdentityKey struct{}
+
+type adminAuthorizedKey struct{}
+
+// WithAdminAuthorized marks a request context that passed admin authentication
+// (either on public ingress, over the authenticated private Raft listener, or
+// replayed from an admin-authorized Raft log entry).
+func WithAdminAuthorized(ctx context.Context) context.Context {
+	return context.WithValue(ctx, adminAuthorizedKey{}, true)
+}
+
+func IsAdminAuthorized(ctx context.Context) bool {
+	v, _ := ctx.Value(adminAuthorizedKey{}).(bool)
+	return v
+}
 
 // LegacyIdentityContext replays commands written before tuple identity matching.
 func LegacyIdentityContext(ctx context.Context) context.Context {
@@ -86,7 +105,7 @@ func mutationID(ctx context.Context, purpose string) (string, error) {
 		sum := sha256.Sum256([]byte(fmt.Sprintf("%s/%s/%d", execution.id, purpose, sequence)))
 		return fmt.Sprintf("%x", sum[:12]), nil
 	}
-	return newCommitID()
+	return identity.NewCommitID()
 }
 
 func artifactTime(at []time.Time) time.Time {

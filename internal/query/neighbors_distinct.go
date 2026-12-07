@@ -148,6 +148,9 @@ func executeDistinctNeighbors(g *graph.Graph, request Request, cursor cursorStat
 				if !ok {
 					return 0, ErrIndexUnavailable
 				}
+				if len(entity.Identity) == 0 {
+					entity.Identity = nil
+				}
 				response.Results = append(response.Results, Result{Entity: &entity})
 			}
 			applyProjectionToResults(response.Results, request.Project)
@@ -172,6 +175,10 @@ func distinctNeighborEntities(g *graph.Graph, ids, fields []string, budget *budg
 		return nil, err
 	}
 	budget.visited += len(ids)
+	if budget.entityPredicate != nil {
+		// Visibility may depend on fields outside the requested projection.
+		fields = nil
+	}
 	if lazyExecution(g, budget) {
 		if batch, ok := budget.entities.(EntityExistingBatchLookup); ok {
 			entities, available, err := batch.GetExistingEntities(budget.ctx, ids, fields)
@@ -181,7 +188,7 @@ func distinctNeighborEntities(g *graph.Graph, ids, fields []string, budget *budg
 			if !available {
 				return nil, ErrIndexUnavailable
 			}
-			return entities, nil
+			return visibleDistinctEntities(entities, budget), nil
 		}
 		if batch, ok := budget.entities.(EntityBatchLookup); ok {
 			entities, available, err := batch.GetEntities(budget.ctx, ids, fields)
@@ -191,7 +198,7 @@ func distinctNeighborEntities(g *graph.Graph, ids, fields []string, budget *budg
 			if !available {
 				return nil, ErrIndexUnavailable
 			}
-			return entities, nil
+			return visibleDistinctEntities(entities, budget), nil
 		}
 	}
 	result := make(map[string]graph.Entity, len(ids))
@@ -216,7 +223,20 @@ func distinctNeighborEntities(g *graph.Graph, ids, fields []string, budget *budg
 			}
 		}
 	}
-	return result, nil
+	return visibleDistinctEntities(result, budget), nil
+}
+
+func visibleDistinctEntities(entities map[string]graph.Entity, budget *budget) map[string]graph.Entity {
+	if budget.entityPredicate == nil {
+		return entities
+	}
+	visible := make(map[string]graph.Entity, len(entities))
+	for id, entity := range entities {
+		if budget.allowsEntity(entity) {
+			visible[id] = entity
+		}
+	}
+	return visible
 }
 
 func visitDistinctNeighborEdges(g *graph.Graph, parent string, request Request, budget *budget, visit func(graph.Edge) error) error {

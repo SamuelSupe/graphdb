@@ -42,9 +42,8 @@ func TestExpectedNotFoundStorageProbes(t *testing.T) {
 			}
 		}},
 		{"new_tenant_object_condition", func(t *testing.T, store *TenantStore) {
-			condition, err := store.tenantObjectPutCondition(ctx, key)
-			if err != nil || !condition.IfNoneMatch || condition.IfMatch != "" {
-				t.Fatalf("condition = %#v, err=%v", condition, err)
+			if err := store.putTenantObject(ctx, tenantID, key, []byte("new")); err != nil {
+				t.Fatal(err)
 			}
 		}},
 		{"delete_missing_tenant_object", func(t *testing.T, store *TenantStore) {
@@ -84,7 +83,7 @@ func TestExpectedNotFoundStorageProbes(t *testing.T) {
 		}},
 		{"entity_pack_write_probe", func(t *testing.T, store *TenantStore) {
 			store.markObjectKeyCached(key)
-			_, found, err := store.existingParquetEntityPagePackMeta(ctx, key, tenantID, nil)
+			_, found, err := store.existingParquetEntityPagePackMeta(ctx, key, tenantID, []EntityPageData{{Version: 1}})
 			assertProbeMiss(t, found, err)
 		}},
 		{"edge_shard_write_probe", func(t *testing.T, store *TenantStore) {
@@ -94,7 +93,7 @@ func TestExpectedNotFoundStorageProbes(t *testing.T) {
 		}},
 		{"edge_pack_write_probe", func(t *testing.T, store *TenantStore) {
 			store.markObjectKeyCached(key)
-			_, found, err := store.existingParquetEdgeShardPackMeta(ctx, key, tenantID, nil)
+			_, found, err := store.existingParquetEdgeShardPackMeta(ctx, key, tenantID, []EdgeShardData{{Version: 1}})
 			assertProbeMiss(t, found, err)
 		}},
 		{"secondary_index_write_probe", func(t *testing.T, store *TenantStore) {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
 )
 
 func TestCommitObjectParquetRoundTrip(t *testing.T) {
@@ -117,7 +118,7 @@ func TestCommitObjectParquetRoundTripAllMutationKinds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	normalized, _, err := normalizeCommitForParquet(commit)
+	normalized, _, err := codec.NormalizeCommitForParquet(commit)
 	if err != nil {
 		t.Fatalf("normalize: %v", err)
 	}

@@ -289,8 +289,8 @@ func TestEmptyDirectoryGCDefersPendingPublicationAndRestore(t *testing.T) {
 			var release func()
 			switch kind {
 			case "pending_batch_sync":
-				files.runtime.pendingDirectories = map[string]struct{}{filename: {}}
-				release = func() { delete(files.runtime.pendingDirectories, filename) }
+				files.runtime.pendingDirectories.mark(filename)
+				release = func() { clearTestPendingDir(&files.runtime.pendingDirectories, filename) }
 			case "pending_mkdir_sync":
 				files.pendingDirectorySync.Store(&filename)
 				release = func() { files.pendingDirectorySync.Store(nil) }
@@ -516,4 +516,10 @@ func TestEmptyDirectoryGCConcurrentCommitsAndLoads(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+}
+
+func clearTestPendingDir(barrier *directorySyncBarrier, dir string) {
+	barrier.mu.Lock()
+	defer barrier.mu.Unlock()
+	delete(barrier.dirs, dir)
 }

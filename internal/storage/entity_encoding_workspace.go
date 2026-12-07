@@ -7,6 +7,8 @@ import (
 	"unsafe"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 )
 
 const (
@@ -158,27 +160,27 @@ func (w *entityEncodingWorkspace) entityRows(entity graph.Entity) ([]entityPageR
 		w.rows = w.rows[:0]
 	}
 	for i, field := range workspaceSortedKeys(w, entity.Fields) {
-		value, err := parquetValueFromAny(entity.Fields[field])
+		value, err := parquetio.ValueFromAny(entity.Fields[field])
 		if err != nil {
 			return nil, err
 		}
 		w.rows = append(w.rows, entityPageRow{Kind: entityPageRowField, Ordinal: i, Key: field, Value: value})
 	}
 	for i, field := range workspaceSortedKeys(w, entity.FieldSources) {
-		w.rows = append(w.rows, entityPageRow{Kind: entityPageRowFieldSource, Ordinal: i, Key: field, FieldSource: entity.FieldSources[field]})
+		w.rows = append(w.rows, entityPageRow{Kind: codec.EntityPageRowFieldSource, Ordinal: i, Key: field, FieldSource: entity.FieldSources[field]})
 	}
 	for i, key := range workspaceSortedKeys(w, entity.Identity) {
-		value, err := parquetValueFromAny(entity.Identity[key])
+		value, err := parquetio.ValueFromAny(entity.Identity[key])
 		if err != nil {
 			return nil, err
 		}
-		w.rows = append(w.rows, entityPageRow{Kind: entityPageRowIdentity, Ordinal: i, Key: key, Value: value})
+		w.rows = append(w.rows, entityPageRow{Kind: codec.EntityPageRowIdentity, Ordinal: i, Key: key, Value: value})
 	}
 	for i, source := range entity.Sources {
 		w.rows = append(w.rows, entityPageRow{Kind: entityPageRowSource, Ordinal: i, EntitySource: source})
 	}
 	for i, mergedFrom := range entity.MergedFrom {
-		w.rows = append(w.rows, entityPageRow{Kind: entityPageRowMergedFrom, Ordinal: i, Value: parquetValue{Kind: parquetValueKindString, StringValue: mergedFrom}})
+		w.rows = append(w.rows, entityPageRow{Kind: codec.EntityPageRowMergedFrom, Ordinal: i, Value: parquetValue{Kind: parquetValueKindString, StringValue: mergedFrom}})
 	}
 	if entity.ExistenceSource != nil {
 		w.rows = append(w.rows, entityPageRow{Kind: entityPageRowExistenceSource, FieldSource: *entity.ExistenceSource})

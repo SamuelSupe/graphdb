@@ -73,7 +73,7 @@ func TestImmutableFileLinkBatchBarrierProtectsDirectory(t *testing.T) {
 	}
 	filename, _ := files.path(target)
 	files.runtime.mu.Lock()
-	_, pending := files.runtime.pendingDirectories[filepath.Dir(filename)]
+	pending := files.runtime.pendingDirectories.pending(filepath.Dir(filename))
 	files.runtime.mu.Unlock()
 	if !pending {
 		t.Fatal("linked catalog skipped its batch durability barrier")
@@ -88,7 +88,7 @@ func TestImmutableFileLinkBatchBarrierProtectsDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	files.runtime.mu.Lock()
-	pendingCount := len(files.runtime.pendingDirectories)
+	pendingCount := files.runtime.pendingDirectories.pendingCount()
 	files.runtime.mu.Unlock()
 	if pendingCount != 0 {
 		t.Fatal("head publication did not drain linked catalog barrier")

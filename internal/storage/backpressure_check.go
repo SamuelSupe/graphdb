@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/admission"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -146,7 +147,7 @@ func newCheckedBackpressureError(
 	retryAfter time.Duration,
 	options writeBackpressureCheckOptions,
 ) error {
-	return newBackpressureError(filterCheckedBackpressureReasons(reasons, options), retryAfter)
+	return admission.NewError(filterCheckedBackpressureReasons(reasons, options), retryAfter)
 }
 
 func filterCheckedBackpressureReasons(
@@ -223,7 +224,7 @@ func (s *TenantStore) objectStoreBackpressureError(err error) error {
 	if !ok {
 		return nil
 	}
-	return newBackpressureError([]BackpressureReason{reason}, s.Backpressure.Config().RetryAfter)
+	return admission.NewError([]BackpressureReason{reason}, s.Backpressure.Config().RetryAfter)
 }
 
 func (s *TenantStore) checkQuotaAfterApply(ctx context.Context, tenantID string, previous *graph.Graph, next *graph.Graph) error {
@@ -255,7 +256,7 @@ func (s *TenantStore) checkQuotaAfterApply(ctx context.Context, tenantID string,
 	if len(reasons) == 0 || quotaDecreased(previous, next, config) {
 		return nil
 	}
-	return newBackpressureError(reasons, config.RetryAfter)
+	return admission.NewError(reasons, config.RetryAfter)
 }
 
 func quotaDecreased(previous *graph.Graph, next *graph.Graph, config BackpressureConfig) bool {
@@ -267,9 +268,13 @@ func quotaDecreased(previous *graph.Graph, next *graph.Graph, config Backpressur
 	return entityOK && edgeOK
 }
 
-func (s *TenantStore) recordManifestCASConflict(tenantID string) {
+func (s *TenantStore) recordManifestCASConflict(ctx context.Context, tenantID string) {
 	if s.Backpressure != nil {
-		s.Backpressure.RecordManifestCASConflict(tenantID)
+		config, err := s.effectiveBackpressureConfig(ctx, tenantID)
+		if err != nil {
+			config = s.Backpressure.Config()
+		}
+		s.Backpressure.RecordManifestCASConflictWithConfig(tenantID, config)
 	}
 	if s.backpressureObserver != nil {
 		s.backpressureObserver.RecordManifestCASConflict(tenantID)

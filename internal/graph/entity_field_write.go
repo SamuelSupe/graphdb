@@ -40,7 +40,9 @@ func prepareEntityFieldWrites(entity *Entity) error {
 	}
 	entity.Fields = fields
 	entity.FieldWriteModes = modes
-	entity.FieldConflicts = conflicts
+	if len(conflicts) > 0 {
+		entity.FieldConflicts = append(entity.FieldConflicts, conflicts...)
+	}
 	return nil
 }
 
@@ -52,6 +54,17 @@ func normalizeEntityFieldWrites(entity Entity) (Fields, map[string]string, []Fie
 	modes, err := normalizeFieldWriteModes(entity.FieldWriteModes)
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	hasOverride := false
+	for rawField := range fields {
+		if strings.HasSuffix(rawField, "!") {
+			hasOverride = true
+			break
+		}
+	}
+	if !hasOverride {
+		modes = trimFieldWriteModesToFields(modes, fields)
+		return fields, modes, nil, nil
 	}
 	out := make(Fields, len(fields))
 	marked := map[string]bool{}
@@ -143,7 +156,7 @@ func samePayloadFieldConflict(entity Entity, field string, ignoredField string, 
 	return FieldConflict{
 		ResourceType:     "entity",
 		EntityID:         entity.ID,
-		IncomingID:       firstNonEmptyString(entity.ExternalID, entity.ID),
+		IncomingID:       firstNonEmpty(entity.ExternalID, entity.ID),
 		Field:            field,
 		AliasField:       ignoredField,
 		ExistingSource:   entity.Source,
@@ -189,7 +202,7 @@ func entityFieldConflictsForTarget(entity Entity, targetID string) []FieldConfli
 	for i, conflict := range entity.FieldConflicts {
 		conflict.EntityID = targetID
 		if conflict.IncomingID == "" {
-			conflict.IncomingID = firstNonEmptyString(entity.ExternalID, entity.ID)
+			conflict.IncomingID = firstNonEmpty(entity.ExternalID, entity.ID)
 		}
 		out[i] = conflict
 	}

@@ -107,6 +107,7 @@ type EdgeShardData struct {
 	hashCanonical      bool
 	logicalContentHash string
 	reverse            bool
+	encodedParquet     []byte
 }
 
 type EntityPageData struct {
@@ -120,6 +121,7 @@ type EntityPageData struct {
 	cacheVerified      bool
 	hashCanonical      bool
 	logicalContentHash string
+	encodedParquet     []byte
 }
 
 type EntityRecord struct {
@@ -149,7 +151,9 @@ type IndexCatalog struct {
 }
 
 func (s *TenantStore) RebuildIndexes(ctx context.Context, tenantID string) (IndexCatalog, error) {
-	ctx = context.WithValue(ctx, adjacencyBuildKey{}, true)
+	ctx = s.withBuildOpts(ctx, func(opts *IndexBuildOpts) {
+		opts.AdjacencyEnabled = true
+	})
 	return s.rebuildIndexes(ctx, tenantID, true)
 }
 
@@ -240,6 +244,8 @@ func (s *TenantStore) rebuildIndexesFromGraph(ctx context.Context, tenantID stri
 		}
 		return previous, nil
 	}
+	mutator := s.catalogMutator()
+	ctx = mutator.WithAdjacencyInheritance(ctx, previous, found)
 	definitions, err := s.getIndexDefinitions(ctx, tenantID)
 	if err != nil {
 		return IndexCatalog{}, err
@@ -283,7 +289,8 @@ func (s *TenantStore) rebuildIndexesFromGraph(ctx context.Context, tenantID stri
 	if err := s.writeParquetEdgeShards(ctx, tenantID, artifacts.EdgeShards); err != nil {
 		return IndexCatalog{}, err
 	}
-	if err := s.writeParquetEntityPages(ctx, tenantID, artifacts.EntityPages, manifest.Version); err != nil {
+	entityRecordJobs, entityRecordCurrentIDs, err := s.writeParquetEntityPagesDeferredRecords(ctx, tenantID, artifacts.EntityPages, manifest.Version, true)
+	if err != nil {
 		return IndexCatalog{}, err
 	}
 	reverseCatalog, reverseMeta, err := s.prepareReverseIndex(ctx, tenantID, g, manifest.Version)
@@ -311,17 +318,30 @@ func (s *TenantStore) rebuildIndexesFromGraph(ctx context.Context, tenantID stri
 	if !slices.Equal(definitions, currentDefinitions) {
 		return IndexCatalog{}, fmt.Errorf("%w: index definitions changed while rebuilding indexes", ErrConflict)
 	}
-	_, err = s.putIndexCatalogWithMeta(ctx, tenantID, catalog, previousMeta)
-	if err != nil {
-		s.deleteCachedIndexCatalog(tenantID)
-		return IndexCatalog{}, err
+	currentCatalog, currentMeta, currentFound := s.previousIndexCatalog(ctx, tenantID)
+	if currentFound && currentCatalog.Version > manifest.Version {
+		return currentCatalog, nil
+	}
+	if currentFound != found || (currentFound && currentMeta.ETag != previousMeta.ETag) {
+		return IndexCatalog{}, fmt.Errorf("%w: index catalog changed while rebuilding indexes", ErrConflict)
+	}
+	if s.WriteEntityRecords {
+		if err := mutator.PublishEntityRecords(ctx, entityRecordJobs); err != nil {
+			return IndexCatalog{}, err
+		}
+		if err := s.tombstoneStaleEntityRecords(ctx, tenantID, entityRecordCurrentIDs, manifest.Version); err != nil {
+			return IndexCatalog{}, err
+		}
 	}
 	s.enqueueObsoleteIndexObjects(ctx, tenantID, current, catalog)
 	if err := s.ensureIndexRebuildCurrent(ctx, tenantID, manifest); err != nil {
 		return IndexCatalog{}, err
 	}
-	if err := s.putReverseIndexCatalogWithMeta(ctx, tenantID, reverseCatalog, reverseMeta); err != nil {
+	if err := mutator.PublishReverseCatalog(ctx, tenantID, reverseCatalog, manifest.Version, reverseMeta); err != nil {
 		return IndexCatalog{}, fmt.Errorf("rebuild reverse index: %w", err)
+	}
+	if _, err := mutator.PublishForwardCatalog(ctx, tenantID, catalog, previousMeta, false); err != nil {
+		return IndexCatalog{}, err
 	}
 	s.scheduleRangeCompaction(tenantID)
 
@@ -329,7 +349,7 @@ func (s *TenantStore) rebuildIndexesFromGraph(ctx context.Context, tenantID stri
 }
 
 func (s *TenantStore) ensureIndexRebuildCurrent(ctx context.Context, tenantID string, loaded Manifest) error {
-	if ordered, _ := ctx.Value(orderedIndexUpdateKey{}).(bool); ordered {
+	if s.executionEnv(ctx).BuildOpts.OrderedCatchup {
 		return s.ensureIncrementalIndexCurrent(ctx, tenantID, loaded.Version)
 	}
 	if err := s.acquireWriterLease(ctx, tenantID); err != nil {
@@ -472,21 +492,6 @@ func (s *TenantStore) getIndexCatalogForWriteWithMeta(ctx context.Context, tenan
 	return s.loadIndexCatalog(ctx, tenantID, true)
 }
 
-// Admission only needs the published version. Copying every index object on a
-// cache hit would hold the shared metadata lock for the size of the catalog.
-// Treat cached misses like a cold cache so the first index build is visible.
-func (s *TenantStore) getIndexCatalogVersionForWrite(ctx context.Context, tenantID string) (int64, error) {
-	s.lockMu.Lock()
-	entry := s.indexCatalogCache[tenantID]
-	version, exists := entry.catalog.Version, entry.meta.Exists
-	s.lockMu.Unlock()
-	if exists {
-		return version, nil
-	}
-	catalog, err := s.GetIndexCatalog(withExpectedObjectNotFound(ctx), tenantID)
-	return catalog.Version, err
-}
-
 func (s *TenantStore) putIndexCatalogWithMeta(ctx context.Context, tenantID string, catalog IndexCatalog, meta ObjectMeta) (ObjectMeta, error) {
 	return s.putIndexCatalogWithMetaMode(ctx, tenantID, catalog, meta, false)
 }
@@ -573,20 +578,8 @@ func (s *TenantStore) putImmutableIndexCatalogVersion(ctx context.Context, key s
 	return fmt.Errorf("%w: index catalog version %d already exists with different content", ErrConflict, version)
 }
 
-func (s *TenantStore) putLegacyIndexCatalogVersion(ctx context.Context, tenantID string, version int64, data []byte, fast bool) error {
+func (s *TenantStore) putLegacyIndexCatalogVersion(ctx context.Context, tenantID string, version int64, data []byte, _ bool) error {
 	key := s.indexCatalogVersionKey(tenantID, version)
-	if !fast {
-		existing, err := s.Objects.Get(ctx, key)
-		if err == nil {
-			if sameIndexCatalogObjectContent(ctx, existing, data) {
-				return nil
-			}
-			return nil
-		}
-		if !errors.Is(err, ErrNotFound) {
-			return err
-		}
-	}
 	_, err := s.Objects.PutConditional(ctx, key, data, PutCondition{IfNoneMatch: true})
 	if errors.Is(err, ErrConflict) {
 		return nil
@@ -613,4 +606,19 @@ func decodeIndexCatalogObject(ctx context.Context, data []byte) (IndexCatalog, e
 		return IndexCatalog{}, fmt.Errorf("unsupported index catalog: only parquet catalogs are readable")
 	}
 	return decodeParquetIndexCatalog(ctx, data)
+}
+
+// Admission only needs the published version. Copying every index object on a
+// cache hit would hold the shared metadata lock for the size of the catalog.
+// Treat cached misses like a cold cache so the first index build is visible.
+func (s *TenantStore) getIndexCatalogVersionForWrite(ctx context.Context, tenantID string) (int64, error) {
+	s.lockMu.Lock()
+	entry := s.indexCatalogCache[tenantID]
+	version, exists := entry.catalog.Version, entry.meta.Exists
+	s.lockMu.Unlock()
+	if exists {
+		return version, nil
+	}
+	catalog, err := s.GetIndexCatalog(withExpectedObjectNotFound(ctx), tenantID)
+	return catalog.Version, err
 }

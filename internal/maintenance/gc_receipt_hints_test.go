@@ -35,7 +35,7 @@ func TestAutomaticGCReusesReceiptHintsAndReportsObservations(t *testing.T) {
 		runner.forgetGC("tenant-a")
 		counts = nil
 		report, tenantReport := MaintenanceReport{}, TenantMaintenanceReport{TenantID: "tenant-a"}
-		runner.maybeRunGC(ctx, "tenant-a", time.Now(), storage.DefaultTenantConfig().Maintenance, &report, &tenantReport)
+		runner.maybeRunGC(ctx, "tenant-a", time.Now(), storage.DefaultTenantConfig().Maintenance, false, &report, &tenantReport)
 		if len(report.Errors) != 0 || counts["ingest"][outcome] < 1 || counts["ingest"]["receipt_full_decode"] != 0 {
 			t.Fatalf("pass %d did not exercise automatic receipt hints: errors=%v counts=%v", pass, report.Errors, counts)
 		}

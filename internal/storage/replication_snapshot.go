@@ -127,33 +127,36 @@ func (s *FileStore) InstallReplicationSnapshot(ctx context.Context, index uint64
 // objects. An optional tenant prefix also cold-validates published graphs and
 // relation schemas in the decoded input; an empty prefix retains generic storage.
 func (s *FileStore) InstallReplicationSnapshotReader(ctx context.Context, index uint64, source io.ReadSeeker, maxBytes int64, tenantPrefix ...string) error {
+	prefix := ""
+	if len(tenantPrefix) > 0 {
+		prefix = tenantPrefix[0]
+	}
+	return s.InstallReplicationSnapshotValidated(ctx, index, source, maxBytes, prefix, nil)
+}
+
+// InstallReplicationSnapshotValidated validates application-specific references
+// against the staged view before atomically replacing any live object.
+func (s *FileStore) InstallReplicationSnapshotValidated(ctx context.Context, index uint64, source io.ReadSeeker, maxBytes int64, prefix string, validate func(context.Context, ObjectStore) error) error {
 	var checksum [sha256.Size]byte
 	if _, err := io.ReadFull(source, checksum[:]); err != nil {
 		return fmt.Errorf("truncated replication snapshot: %w", err)
 	}
 	digest := sha256.New()
-	if _, err := io.Copy(digest, io.LimitReader(source, maxBytes+(32<<20)+1)); err != nil {
-		return err
-	}
-	if !bytes.Equal(digest.Sum(nil), checksum[:]) {
-		return fmt.Errorf("replication snapshot checksum mismatch")
-	}
-	if _, err := source.Seek(sha256.Size, io.SeekStart); err != nil {
-		return err
-	}
-	compressed, err := gzip.NewReader(source)
+	input := &io.LimitedReader{R: source, N: maxBytes + (32 << 20) + 1}
+	compressed, err := gzip.NewReader(io.TeeReader(input, digest))
 	if err != nil {
 		return err
 	}
 	defer compressed.Close()
 	limited := &io.LimitedReader{R: compressed, N: maxBytes + 1}
 	archive := tar.NewReader(limited)
-	staging, err := os.MkdirTemp(s.root, ".graphdb-replication-snapshot-")
+	staged, err := s.newObjectView(ctx)
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(staging)
-	objects := make(map[string]string)
+	defer staged.Close()
+	staging := staged.workspace()
+	objects := make(map[string]stagedSnapshotObject)
 	var checkpoint ReplicationCheckpoint
 	var total int64
 	metadataFound := false
@@ -204,7 +207,8 @@ func (s *FileStore) InstallReplicationSnapshotReader(ctx context.Context, index 
 		if err != nil {
 			return err
 		}
-		written, copyErr := io.Copy(file, archive)
+		objectDigest := sha256.New()
+		written, copyErr := io.Copy(io.MultiWriter(file, objectDigest), archive)
 		closeErr := file.Close()
 		if copyErr != nil || written != header.Size {
 			return fmt.Errorf("truncated snapshot object")
@@ -212,31 +216,39 @@ func (s *FileStore) InstallReplicationSnapshotReader(ctx context.Context, index 
 		if closeErr != nil {
 			return closeErr
 		}
-		objects[key] = filename
+		objects[key] = stagedSnapshotObject{path: filename, digest: [sha256.Size]byte(objectDigest.Sum(nil))}
 	}
 	// Consume padding and verify gzip's checksum before changing live data.
 	if _, err := io.Copy(io.Discard, limited); err != nil {
 		return err
 	}
-	if limited.N == 0 {
+	if limited.N == 0 || input.N == 0 {
 		return ErrReplicationSnapshotTooLarge
+	}
+	if !bytes.Equal(digest.Sum(nil), checksum[:]) {
+		return fmt.Errorf("replication snapshot checksum mismatch")
 	}
 	if !metadataFound || checkpoint.Index != index {
 		return fmt.Errorf("snapshot applied position mismatch")
 	}
-	if len(tenantPrefix) > 0 && tenantPrefix[0] != "" {
-		view := NewFileStore(filepath.Join(staging, "view"))
-		for key, filename := range objects {
+	if prefix != "" || validate != nil {
+		view := staged.Store
+		for key, object := range objects {
 			destination := filepath.Join(view.root, key)
 			if err := os.MkdirAll(filepath.Dir(destination), 0700); err != nil {
 				return err
 			}
-			if err := os.Link(filename, destination); err != nil {
+			if err := os.Link(object.path, destination); err != nil {
 				return err
 			}
 		}
-		if err := validateReplicationSnapshotTenantGraphs(ctx, view, tenantPrefix[0]); err != nil {
+		if err := validateReplicationSnapshotTenantGraphs(ctx, view, prefix); err != nil {
 			return err
+		}
+		if validate != nil {
+			if err := validate(ctx, view); err != nil {
+				return err
+			}
 		}
 	}
 	_, err = s.ApplyReplicated(ctx, index, "snapshot", time.Time{}, func(applyCtx context.Context) ([]byte, error) {
@@ -244,14 +256,13 @@ func (s *FileStore) InstallReplicationSnapshotReader(ctx context.Context, index 
 		if err != nil {
 			return nil, err
 		}
+		toDelete := make([]string, 0)
 		for _, object := range existing {
 			if fileStoreInternalPath(object.Key) {
 				continue
 			}
 			if _, keep := objects[object.Key]; !keep {
-				if err := s.Delete(applyCtx, object.Key); err != nil {
-					return nil, err
-				}
+				toDelete = append(toDelete, object.Key)
 			}
 		}
 		keys := make([]string, 0, len(objects))
@@ -259,18 +270,25 @@ func (s *FileStore) InstallReplicationSnapshotReader(ctx context.Context, index 
 			keys = append(keys, key)
 		}
 		sort.Strings(keys)
-		for _, key := range keys {
-			file, err := os.Open(objects[key])
-			if err != nil {
-				return nil, err
-			}
-			putErr := s.putReader(applyCtx, key, file)
-			closeErr := file.Close()
-			if err := errors.Join(putErr, closeErr); err != nil {
+		journalKeys := make([]string, 0, len(toDelete)+len(keys))
+		journalKeys = append(journalKeys, toDelete...)
+		journalKeys = append(journalKeys, keys...)
+		sort.Strings(journalKeys)
+		applyCtx = context.WithValue(applyCtx, preparedFileParentsKey{}, &preparedFileParents{files: s, checked: map[string]bool{}})
+		if err := s.journalObjects(applyCtx, journalKeys); err != nil {
+			return nil, err
+		}
+		for _, key := range toDelete {
+			if err := s.Delete(applyCtx, key); err != nil {
 				return nil, err
 			}
 		}
-		return checkpoint.Response, nil
+		for _, key := range keys {
+			if err := s.publishSnapshotObject(applyCtx, key, objects[key]); err != nil {
+				return nil, err
+			}
+		}
+		return checkpoint.Response, s.SetReplicationIngestQueue(applyCtx, checkpoint.IngestQueue)
 	})
 	return err
 }

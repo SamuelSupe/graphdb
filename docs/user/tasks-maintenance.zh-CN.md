@@ -1,6 +1,6 @@
 # 任务与维护
 
-适用于 **GGraphDB 2.4.4**；[发行验证](../validation-v2.4.4.md)与[版本边界](../naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.7.3**；[发行验证](../release-checklist.md#273-qualification)与[版本边界](../naming-and-compatibility.zh-CN.md)。
 
 [English](tasks-maintenance.md)
 
@@ -271,6 +271,9 @@ curl -sS "$READER/v1/indexes" -H 'X-Tenant-ID: demo'
 curl -sS "$READER/v1/indexes/health" -H 'X-Tenant-ID: demo'
 curl -sS "$READER/v1/indexes/health?deep=true" -H 'X-Tenant-ID: demo'
 ```
+
+反向索引目录持久化后，新目录版本才对查询和健康检查可见。反向目录写入失败时，
+健康检查报告索引过期或缺失，直至后续更新或重建成功。
 
 重建和删除：
 

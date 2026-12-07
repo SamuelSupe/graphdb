@@ -121,7 +121,7 @@ func (a *Application) applyOwnership(ctx context.Context, action sharding.Action
 		}
 		owner = sharding.Ownership{Epoch: action.Epoch, State: "retired", MoveID: action.MoveID}
 	case "stage":
-		if !match || (owner.State != "importing" && owner.State != "installed") || action.Part < 0 || int64(action.Part)*sharding.ChunkBytes >= a.MaxSnapshotBytes || len(action.Data) > sharding.ChunkBytes {
+		if !match || (owner.State != "importing" && owner.State != "installed") || action.Part < 0 || len(action.Data) > sharding.ChunkBytes {
 			return conflict("invalid migration chunk or destination ownership")
 		}
 		// A lost install response can restart the copy phase. Installed data
@@ -129,7 +129,7 @@ func (a *Application) applyOwnership(ctx context.Context, action sharding.Action
 		if owner.State == "installed" {
 			return resultJSON(http.StatusOK, owner)
 		}
-		if action.Bytes <= 0 || action.Bytes > a.MaxSnapshotBytes || int64(action.Part)*sharding.ChunkBytes >= action.Bytes || int64(len(action.Data)) != min(sharding.ChunkBytes, action.Bytes-int64(action.Part)*sharding.ChunkBytes) || (owner.TransferBytes != 0 && owner.TransferBytes != action.Bytes) {
+		if action.Bytes <= 0 || int64(action.Part)*sharding.ChunkBytes >= action.Bytes || int64(len(action.Data)) != min(sharding.ChunkBytes, action.Bytes-int64(action.Part)*sharding.ChunkBytes) || (owner.TransferBytes != 0 && owner.TransferBytes != action.Bytes) {
 			return conflict("migration chunk size or transfer size changed")
 		}
 		if action.Part > owner.NextPart || (owner.Digest != "" && action.Digest != "" && owner.Digest != action.Digest) {
@@ -194,18 +194,11 @@ func (a *Application) applyOwnership(ctx context.Context, action sharding.Action
 }
 
 func (a *Application) tenantMigrationReady(ctx context.Context, tenant string) (bool, error) {
-	objects, err := a.Files.List(ctx, a.ingestPrefix())
-	if err != nil {
+	if err := a.ensurePending(ctx); err != nil {
 		return false, err
 	}
-	for _, object := range objects {
-		record, err := a.accepted(ctx, object.Key)
-		if err != nil {
-			return false, err
-		}
-		if record.Tenant == tenant && record.State == "accepted" {
-			return false, nil
-		}
+	if a.pendingByTenant[tenant].count > 0 {
+		return false, nil
 	}
 	tasks, err := a.Store.ListTasks(ctx, tenant, storage.TaskListOptions{})
 	if err != nil {
@@ -223,19 +216,52 @@ func (a *Application) removeMigratedTenant(ctx context.Context, tenant string) e
 	if _, err := a.Store.PurgeTenant(ctx, tenant, true); err != nil && !errors.Is(err, storage.ErrNotFound) {
 		return err
 	}
-	objects, err := a.Files.List(ctx, a.ingestPrefix())
-	if err != nil {
-		return err
+	type receiptDelete struct {
+		key   string
+		alias string
 	}
-	for _, object := range objects {
-		record, err := a.accepted(ctx, object.Key)
-		if err != nil {
-			return err
-		}
-		if record.Tenant == tenant {
-			if err := a.Files.Delete(ctx, object.Key); err != nil {
+	var toDelete []receiptDelete
+	var journalKeys []string
+	if err := a.visitTenantIngestReceipts(ctx, tenant, func(object storage.ObjectInfo, record acceptedRequest) error {
+		var alias string
+		if record.AcceptedEpoch != 0 {
+			canonical := a.ingestKey(record.Tenant, record.Request.Source, record.Request.CollectorID, record.Request.BatchID, record.Generation)
+			var err error
+			alias, err = a.receiptAliasKey(ctx, record, canonical)
+			if err != nil {
 				return err
 			}
+			if alias != "" {
+				journalKeys = append(journalKeys, alias)
+			}
+		}
+		journalKeys = append(journalKeys, object.Key)
+		toDelete = append(toDelete, receiptDelete{key: object.Key, alias: alias})
+		return nil
+	}); err != nil {
+		return err
+	}
+	if len(journalKeys) > 1 {
+		if err := a.Files.JournalReplicatedObjects(ctx, journalKeys); err != nil {
+			return err
+		}
+	}
+	removedReceipt := len(toDelete) > 0
+	for _, item := range toDelete {
+		if item.alias != "" {
+			if err := a.Files.Delete(ctx, item.alias); err != nil {
+				return err
+			}
+		}
+		if err := a.Files.Delete(ctx, item.key); err != nil {
+			return err
+		}
+		a.untrackTenantReceipt(item.key)
+	}
+	a.untrackTenantReceiptsForTenant(tenant)
+	if removedReceipt {
+		if err := a.invalidatePendingCheckpoint(ctx); err != nil {
+			return err
 		}
 	}
 	return a.deleteTransferChunks(ctx, tenant)
@@ -249,6 +275,15 @@ func (a *Application) deleteTransferChunks(ctx context.Context, tenant string) e
 	objects, err := a.Files.List(ctx, path.Join(a.Store.Prefix, "control/sharding/transfers", tenant)+"/")
 	if err != nil {
 		return err
+	}
+	if len(objects) > 1 {
+		keys := make([]string, len(objects))
+		for i, object := range objects {
+			keys[i] = object.Key
+		}
+		if err := a.Files.JournalReplicatedObjects(ctx, keys); err != nil {
+			return err
+		}
 	}
 	for _, object := range objects {
 		if err := a.Files.Delete(ctx, object.Key); err != nil {

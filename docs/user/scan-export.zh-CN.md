@@ -1,6 +1,6 @@
 # 扫描与导出
 
-适用于 **GGraphDB 2.4.4**；[发行验证](../validation-v2.4.4.md)与[版本边界](../naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.7.3**；[发行验证](../release-checklist.md#273-qualification)与[版本边界](../naming-and-compatibility.zh-CN.md)。
 
 [English](scan-export.md)
 
@@ -90,6 +90,9 @@ curl -sS "$READER/v1/export/snapshot/stream?inline=true" \
 ```
 
 ## 一致性
+
+流式读取实体、边和快照时，检查最后一行是否包含 `done: true`。读取响应体出错
+或缺少最终记录时，应将该流视为不完整。
 
 在特定写入后导出时使用 `min_version`：
 

@@ -67,7 +67,7 @@ func (s *usageSlowStatStore) UnwrapObjectStore() ObjectStore { return s.FileStor
 
 func (s *usageSlowStatStore) ListPage(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, string, error) {
 	if prefix == "test/tenants/usage/" {
-		ctx.Value(fileListDirectoriesKey{}).(fileListDirectories)[s.dir] = s.entries
+		ctx.Value(fileListDirectoriesKey{}).(*fileListDirectories).set(s.dir, s.entries)
 	}
 	return s.FileStore.ListPage(ctx, prefix, after, limit)
 }
@@ -167,7 +167,8 @@ func blockedFileListing(t *testing.T, files *FileStore) (context.Context, <-chan
 	}
 	entered, resume := make(chan struct{}), make(chan struct{})
 	block := sync.OnceFunc(func() { close(entered); <-resume })
-	cache := fileListDirectories{dir: {blockedListEntry{DirEntry: entries[0], onTraverse: block}}}
+	cache := newFileListDirectories()
+	cache.set(dir, []os.DirEntry{blockedListEntry{DirEntry: entries[0], onTraverse: block}})
 	return context.WithValue(context.Background(), fileListDirectoriesKey{}, cache), entered, sync.OnceFunc(func() { close(resume) })
 }
 

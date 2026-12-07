@@ -29,7 +29,7 @@ func TestHTTPIngestWALAcceptedStatusAndPreferCommitted(t *testing.T) {
 	config.QueueMemoryBytes = 4 << 20
 	config.WAL.SegmentBytes = 1024 * 1024
 	config.FlushInterval = time.Hour
-	config.FlushMaxRequests = 1
+	config.FlushMaxRequests = 256
 	config.FlushTimeout = 5 * time.Second
 	service, err := storage.OpenIngestService(store, config)
 	if err != nil {
@@ -75,26 +75,13 @@ func TestHTTPIngestWALAcceptedStatusAndPreferCommitted(t *testing.T) {
 		t.Fatalf("accepted body = %#v", acceptedBody)
 	}
 
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		status := serveJSON(handler, http.MethodGet, location, "tenant-a", nil)
-		if status.Code != http.StatusOK {
-			t.Fatalf("status = %d body=%s", status.Code, status.Body.String())
-		}
-		var body storage.IngestBatchStatus
-		if err := json.Unmarshal(status.Body.Bytes(), &body); err != nil {
-			t.Fatal(err)
-		}
-		if body.State == storage.IngestStateCommitted {
-			if body.Result == nil || body.Result.Version != 1 {
-				t.Fatalf("committed status = %#v", body)
-			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("batch did not commit: %#v", body)
-		}
-		time.Sleep(5 * time.Millisecond)
+	status := serveJSON(handler, http.MethodGet, location, "tenant-a", nil)
+	var body storage.IngestBatchStatus
+	if err := json.Unmarshal(status.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if status.Code != http.StatusOK || body.State != storage.IngestStateAccepted {
+		t.Fatalf("pending status = %d, %+v", status.Code, body)
 	}
 
 	request.BatchID = "batch-2"
@@ -103,7 +90,9 @@ func TestHTTPIngestWALAcceptedStatusAndPreferCommitted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitRequest := httptest.NewRequest(http.MethodPost, "/v1/ingest/batches", bytes.NewReader(requestJSON))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	waitRequest := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/ingest/batches", bytes.NewReader(requestJSON))
 	waitRequest.Header.Set("X-Tenant-ID", "tenant-a")
 	waitRequest.Header.Set("Content-Type", "application/json")
 	waitRequest.Header.Set("Prefer", "wait=committed")
@@ -139,6 +128,14 @@ func TestHTTPIngestWALAcceptedStatusAndPreferCommitted(t *testing.T) {
 	assertSpanAttribute(t, waitHTTPSpan, "graphdb.ingest.result.version", int64(2))
 	requireRecordedSpan(t, spans, "graphdb.ingest.accept_wal")
 	requireRecordedSpan(t, spans, "graphdb.ingest.encode_response")
+	status = serveJSON(handler, http.MethodGet, location, "tenant-a", nil)
+	body = storage.IngestBatchStatus{}
+	if err := json.Unmarshal(status.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if status.Code != http.StatusOK || body.State != storage.IngestStateCommitted || body.Result == nil || body.Result.Version != 1 {
+		t.Fatalf("earlier batch did not commit in order: %d, %+v", status.Code, body)
+	}
 }
 
 func TestHTTPIngestWALBatchIdentityConflictUsesStableErrorCode(t *testing.T) {
@@ -236,22 +233,31 @@ func TestHTTPWALCommittedWaitReturnsServiceFailure(t *testing.T) {
 	}
 }
 
-func TestWriteIngestResultMapsAsynchronousIdentityConflict(t *testing.T) {
-	response := httptest.NewRecorder()
-	writeIngestResult(response, storage.IngestResult{
-		BatchID:   "batch-conflict",
-		Failed:    1,
-		ErrorCode: storage.IngestErrorIdempotencyConflict,
-		Failures: []storage.IngestFailure{{
-			Error: "ingest identity conflict",
-		}},
-	})
-	var body ErrorResponse
-	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
-		t.Fatalf("decode conflict: %v body=%s", err, response.Body.String())
-	}
-	if response.Code != http.StatusConflict || body.Code != ErrorCodeIdempotencyConflict || body.Retryable {
-		t.Fatalf("conflict status = %d body=%#v", response.Code, body)
+func TestWriteIngestResultMapsAsynchronousFailures(t *testing.T) {
+	for _, test := range []struct {
+		code   ErrorCode
+		status int
+	}{
+		{ErrorCodeIdempotencyConflict, http.StatusConflict},
+		{ErrorCodeMutationBudget, http.StatusUnprocessableEntity},
+	} {
+		t.Run(string(test.code), func(t *testing.T) {
+			result := storage.IngestResult{BatchID: "batch", Failed: 1, ErrorCode: string(test.code)}
+			response := httptest.NewRecorder()
+			WriteIngestResult(response, result)
+			var body struct {
+				Code      ErrorCode
+				Retryable bool
+				Detail    storage.IngestResult
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+				t.Fatalf("decode receipt response: %v body=%s", err, response.Body.String())
+			}
+			if response.Code != test.status || body.Code != test.code || body.Retryable ||
+				body.Detail.BatchID != result.BatchID || body.Detail.ErrorCode != result.ErrorCode || body.Detail.Failed != result.Failed {
+				t.Fatalf("status=%d body=%+v", response.Code, body)
+			}
+		})
 	}
 }
 
@@ -558,6 +564,9 @@ func TestHTTPIngestWALMetricsLogsAndTraceLinks(t *testing.T) {
 	if statusBody.State != storage.IngestStateAccepted {
 		t.Fatalf("status state = %q", statusBody.State)
 	}
+	if bytes.Contains(obs.Metrics.SnapshotPrometheus(), []byte("graphdb_ingest_wal_terminal_duration_seconds_count")) {
+		t.Fatal("pending WAL batch was counted as terminal")
+	}
 
 	flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -580,6 +589,8 @@ func TestHTTPIngestWALMetricsLogsAndTraceLinks(t *testing.T) {
 	}
 	metrics := metricsResponse.Body.String()
 	for _, want := range []string{
+		`graphdb_http_request_duration_seconds_count{method="POST",route="POST /v1/ingest/batches",status="202"} 1`,
+		`graphdb_ingest_wal_terminal_duration_seconds_count{state="committed"} 1`,
 		`graphdb_ingest_wal_append_total{record_type="accepted",status="ok"} 1`,
 		`graphdb_ingest_wal_fsync_total{status="ok"}`,
 		`graphdb_ingest_queue_pending_requests 0`,

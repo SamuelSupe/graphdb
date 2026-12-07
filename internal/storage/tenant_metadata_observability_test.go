@@ -181,7 +181,7 @@ func TestTenantMetadataReadErrorIsNotMissing(t *testing.T) {
 func TestTenantMetadataMissingTransitionAndPurgeAudit(t *testing.T) {
 	ctx := context.Background()
 	objects := NewMemoryStore()
-	store := NewTenantStore(objects, "test")
+	store := NewTenantStore(struct{ ObjectStore }{objects}, "test")
 	if _, err := store.CreateTenant(ctx, "tenant-a", TenantCreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -192,10 +192,9 @@ func TestTenantMetadataMissingTransitionAndPurgeAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Bypass mutation notifications, as an external deletion would.
-	objects.mu.Lock()
-	delete(objects.objects, store.tenantMetadataKey("tenant-a"))
-	delete(objects.etags, store.tenantMetadataKey("tenant-a"))
-	objects.mu.Unlock()
+	if err := objects.Delete(ctx, store.tenantMetadataKey("tenant-a")); err != nil {
+		t.Fatal(err)
+	}
 	store.lockMu.Lock()
 	store.tenantMetadataCache["tenant-a"].checkedAt = time.Now().Add(-2 * store.lifecycleCacheTTL())
 	store.lockMu.Unlock()

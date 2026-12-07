@@ -11,12 +11,14 @@ import (
 
 const timeSortLayout = "2006-01-02T15:04:05.000000000Z07:00"
 
+var defaultIDSortSpec = []SortSpec{{Field: "id"}}
+
 func compareResults(left, right Result, specs []SortSpec) int {
 	if len(specs) == 0 && left.Path != nil && right.Path != nil {
-		return strings.Compare(resultIdentity(left), resultIdentity(right))
+		return comparePathIdentityOrder(*left.Path, *right.Path)
 	}
 	if len(specs) == 0 {
-		specs = []SortSpec{{Field: "id"}}
+		specs = defaultIDSortSpec
 	}
 	for _, spec := range specs {
 		lv := resultValue(left, spec.Field)
@@ -30,12 +32,44 @@ func compareResults(left, right Result, specs []SortSpec) int {
 		}
 		return cmp
 	}
+	if left.Edge == nil && right.Edge == nil && left.Entity != nil && right.Entity != nil {
+		return strings.Compare(left.Entity.ID, right.Entity.ID)
+	}
+	if left.Edge != nil && right.Edge != nil && left.Direction == right.Direction {
+		return strings.Compare(left.Edge.ID, right.Edge.ID)
+	}
 	return strings.Compare(resultIdentity(left), resultIdentity(right))
+}
+
+func comparePathIdentityOrder(left, right graph.Path) int {
+	n := min(len(left.Edges), len(right.Edges))
+	for i := 0; i < n; i++ {
+		if order := strings.Compare(left.Edges[i].ID, right.Edges[i].ID); order != 0 {
+			return order
+		}
+	}
+	if order := cmp.Compare(len(left.Edges), len(right.Edges)); order != 0 {
+		return order
+	}
+	m := min(len(left.Entities), len(right.Entities))
+	for i := 0; i < m; i++ {
+		if order := strings.Compare(left.Entities[i].ID, right.Entities[i].ID); order != 0 {
+			return order
+		}
+	}
+	return cmp.Compare(len(left.Entities), len(right.Entities))
 }
 
 func resultValue(result Result, field string) any {
 	if result.Entity != nil {
-		return entityValue(result.Entity, field)
+		value := entityValue(result.Entity, field)
+		if value != nil || result.Edge == nil || strings.HasPrefix(field, "fields.") || strings.HasPrefix(field, "identity.") {
+			return value
+		}
+		// A null entity field still owns its name when a neighbor also has an edge.
+		if _, exists := entityFilterValue(result.Entity, field); exists {
+			return nil
+		}
 	}
 	if result.Edge != nil {
 		switch field {

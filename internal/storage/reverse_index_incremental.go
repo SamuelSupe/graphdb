@@ -16,7 +16,7 @@ func (s *TenantStore) refreshReverseIndexAfterCommit(
 	affectedEdgeIDs []string,
 	baseVersion, version int64,
 ) error {
-	previous, meta, err := s.getReverseIndexCatalogWithMeta(
+	previous, meta, err := s.getReverseIndexCatalogForWriteWithMeta(
 		ctx,
 		tenantID,
 	)
@@ -76,10 +76,11 @@ func (s *TenantStore) refreshReverseIndexAfterCommit(
 		}
 		return left.Shard < right.Shard
 	})
-	return s.putReverseIndexCatalogWithMeta(
+	return s.catalogMutator().PublishReverseCatalog(
 		ctx,
 		tenantID,
 		catalog,
+		version,
 		meta,
 	)
 }

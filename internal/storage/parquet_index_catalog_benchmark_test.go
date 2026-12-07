@@ -77,8 +77,13 @@ func TestMarshalParquetIndexCatalogBatchesRows(t *testing.T) {
 	parts := []string{formatInt64ForHash(int64(normalized.LayoutVersion)), normalized.TenantID,
 		formatInt64ForHash(normalized.Version), formatInt64ForHash(int64(len(normalized.Indexes))),
 		formatInt64ForHash(int64(len(normalized.EdgeShards))), formatInt64ForHash(int64(len(normalized.EntityPages)))}
-	for _, row := range indexCatalogRows(normalized) {
-		parts = append(parts, indexCatalogRowHashParts(row)...)
+	rows, err := indexCatalogRows(normalized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		partsRow := indexCatalogRowHashParts(row)
+		parts = append(parts, partsRow[:]...)
 	}
 	got, err := indexCatalogContentHash(catalog)
 	if err != nil || got != parquetScalarContentHash(parts...) {

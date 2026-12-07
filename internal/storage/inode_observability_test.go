@@ -121,7 +121,7 @@ func TestInodeMetricsFailedPublicationCleansTemporaryFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.WithValue(context.Background(), filePublicationKey{}, filePublication{files: files, key: key})
-	if err := writeReaderAtomicContext(ctx, path, inodeFailingReader{}, nil); err == nil {
+	if err := writeReaderAtomicContext(ctx, nil, path, inodeFailingReader{}, nil, false); err == nil {
 		t.Fatal("expected injected write failure")
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
@@ -35,7 +36,9 @@ func (s *TenantStore) refreshParquetIndexesAfterCommit(ctx context.Context, tena
 		if definitionErr != nil {
 			return definitionErr
 		}
-		artifacts, err = s.buildAndWriteIndexArtifacts(ctx, tenantID, g, version, definitions)
+		mutator := s.catalogMutator()
+		rebuildCtx := mutator.WithAdjacencyInheritance(ctx, previous, true)
+		artifacts, err = s.buildAndWriteIndexArtifacts(rebuildCtx, tenantID, g, version, definitions)
 		if err != nil {
 			return err
 		}
@@ -71,22 +74,10 @@ func (s *TenantStore) refreshParquetIndexesAfterCommit(ctx context.Context, tena
 	}); err != nil {
 		return err
 	}
-	err = traceIndexUpdatePhase(ctx, tenantID, "publish_catalog", func(phaseCtx context.Context) error {
-		_, publishErr := s.putIndexCatalogWithMetaFast(phaseCtx, tenantID, catalog, previousMeta)
-		return publishErr
-	})
-	if err != nil {
-		s.deleteCachedIndexCatalog(tenantID)
-		return err
-	}
-	s.enqueueObsoleteIndexObjects(ctx, tenantID, previous, catalog)
-	if err := traceIndexUpdatePhase(ctx, tenantID, "ensure_current_after_publish", func(phaseCtx context.Context) error {
-		return s.ensureIncrementalIndexCurrent(phaseCtx, tenantID, version)
-	}); err != nil {
-		return err
-	}
+	mutator := s.catalogMutator()
+	reverseCtx := mutator.WithAdjacencyInheritance(ctx, previous, true)
 	if err := s.refreshReverseIndexAfterCommit(
-		ctx,
+		reverseCtx,
 		tenantID,
 		before,
 		g,
@@ -98,7 +89,7 @@ func (s *TenantStore) refreshParquetIndexesAfterCommit(ctx context.Context, tena
 			return err
 		}
 		if err := s.rebuildReverseIndex(
-			ctx,
+			reverseCtx,
 			tenantID,
 			g,
 			version,
@@ -106,7 +97,20 @@ func (s *TenantStore) refreshParquetIndexesAfterCommit(ctx context.Context, tena
 			return fmt.Errorf("refresh reverse index: %w", err)
 		}
 	}
-	return nil
+	if err := s.ensureIncrementalIndexCurrent(ctx, tenantID, version); err != nil {
+		return err
+	}
+	err = traceIndexUpdatePhase(ctx, tenantID, "publish_catalog", func(c context.Context) error {
+		_, err := mutator.PublishForwardCatalog(c, tenantID, catalog, previousMeta, true)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	s.enqueueObsoleteIndexObjects(ctx, tenantID, previous, catalog)
+	return traceIndexUpdatePhase(ctx, tenantID, "ensure_current_after_publish", func(c context.Context) error {
+		return s.ensureIncrementalIndexCurrent(c, tenantID, version)
+	})
 }
 
 func traceIndexUpdatePhase(ctx context.Context, tenantID, phase string, fn func(context.Context) error) error {

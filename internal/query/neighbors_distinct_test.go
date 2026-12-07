@@ -234,3 +234,25 @@ func TestDistinctNeighborsErrorsNeverReturnPartialSuccess(t *testing.T) {
 		t.Fatal("accepted oversized parent list")
 	}
 }
+
+func TestDistinctNeighborsAppliesVisibilityBeforeCountingAndPaging(t *testing.T) {
+	lookup := distinctFixture(3)
+	options := distinctOptions(lookup)
+	first := "urn:host:default:000000"
+	entity := lookup.entities[first]
+	entity.Fields["visible"] = true
+	lookup.entities[first] = entity
+	options.EntityPredicate = func(e graph.Entity) bool { return e.ID == "parent" || e.Fields["visible"] == true }
+	request := distinctRequest("neighbors_page")
+	request.ID = "parent"
+	response, err := ExecuteContextWithOptions(context.Background(), graph.New(), request, options)
+	if err != nil || response.Aggregates["total_count"] != 1 || len(response.Results) != 1 || response.Results[0].Entity.ID != first {
+		t.Fatalf("visible page: %+v, %v", response, err)
+	}
+	request = distinctRequest("neighbors_count")
+	request.Where = []Filter{{Field: "id", Op: "in", Value: []string{"parent", "other"}}}
+	response, err = ExecuteContextWithOptions(context.Background(), graph.New(), request, options)
+	if err != nil || len(response.Groups) != 2 || response.Groups[0].Aggregates["count"] != 1 || response.Groups[1].Aggregates["count"] != 0 {
+		t.Fatalf("visible counts: %+v, %v", response, err)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -109,9 +110,14 @@ func secondaryIndexPackGroup(shards []secondaryIndexShard) secondaryIndexObjectG
 
 func mergeSecondaryIndexShards(indexes []SecondaryIndex) SecondaryIndex {
 	var merged SecondaryIndex
-	merged.Values = map[string][]string{}
+	totalValues := 0
+	for _, index := range indexes {
+		totalValues += len(index.Values)
+	}
+	merged.Values = make(map[string][]string, totalValues)
 	merged.cacheVerified = len(indexes) > 0
 	merged.hashCanonical = len(indexes) > 0
+	var needsSort map[string]struct{}
 	for _, index := range indexes {
 		merged.cacheVerified = merged.cacheVerified && index.cacheVerified
 		merged.hashCanonical = merged.hashCanonical && index.hashCanonical
@@ -125,10 +131,22 @@ func mergeSecondaryIndexShards(indexes []SecondaryIndex) SecondaryIndex {
 			merged.UpdatedAt = index.UpdatedAt
 		}
 		for value, ids := range index.Values {
-			merged.Values[value] = append(merged.Values[value], ids...)
+			if existing, existed := merged.Values[value]; existed {
+				merged.Values[value] = append(append([]string(nil), existing...), ids...)
+				if needsSort == nil {
+					needsSort = map[string]struct{}{}
+				}
+				needsSort[value] = struct{}{}
+			} else if index.hashCanonical {
+				merged.Values[value] = ids
+			} else {
+				copied := append([]string(nil), ids...)
+				sort.Strings(copied)
+				merged.Values[value] = copied
+			}
 		}
 	}
-	for value := range merged.Values {
+	for value := range needsSort {
 		sort.Strings(merged.Values[value])
 	}
 	return merged
@@ -222,6 +240,9 @@ func splitStringSecondaryIndexShard(shard secondaryIndexShard, prefixBytes int) 
 		byID[shardID] = next
 	}
 	if len(byID) < 2 {
+		if prefixBytes < secondaryIndexStringShardMaxBytes {
+			return splitStringSecondaryIndexShard(shard, prefixBytes+1)
+		}
 		return []secondaryIndexShard{shard}
 	}
 	ids := make([]string, 0, len(byID))
@@ -272,7 +293,18 @@ func stringShardPrefixBytes(value string, prefixBytes int) string {
 	if prefixBytes <= 0 || len(value) <= prefixBytes {
 		return value
 	}
-	return value[:prefixBytes]
+	end := 0
+	for i := range value {
+		if i > prefixBytes {
+			break
+		}
+		end = i
+	}
+	if end == 0 {
+		_, size := utf8.DecodeRuneInString(value)
+		return value[:size]
+	}
+	return value[:end]
 }
 
 func numericShardPrefix(value string) string {

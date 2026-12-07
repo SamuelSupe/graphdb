@@ -20,6 +20,43 @@ type preparedFileParents struct {
 	checked map[string]bool
 }
 
+// WithPreparedFileParents caches verified parent directories across a bounded
+// multi-object read pass on the underlying local FileStore.
+func WithPreparedFileParents(ctx context.Context, objects ObjectStore) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	files := unwrapAnyFileStore(objects)
+	if files == nil {
+		return ctx
+	}
+	if existing, ok := ctx.Value(preparedFileParentsKey{}).(*preparedFileParents); ok && existing.files == files {
+		return ctx
+	}
+	return context.WithValue(ctx, preparedFileParentsKey{}, &preparedFileParents{
+		files:   files,
+		checked: make(map[string]bool),
+	})
+}
+
+func unwrapAnyFileStore(objects ObjectStore) *FileStore {
+	for objects != nil {
+		if files, ok := objects.(*FileStore); ok {
+			return files
+		}
+		u, ok := objects.(objectStoreUnwrapper)
+		if !ok {
+			return nil
+		}
+		next := u.UnwrapObjectStore()
+		if next == objects {
+			return nil
+		}
+		objects = next
+	}
+	return nil
+}
+
 func (s *FileStore) verifySafeMutationParent(ctx context.Context, filename string) error {
 	parents, ok := ctx.Value(preparedFileParentsKey{}).(*preparedFileParents)
 	if !ok || parents.files != s {
@@ -71,23 +108,43 @@ func (s *FileStore) ensureSafeDirectory(dir string, journal *replicationJournal)
 	return s.walkSafeDir(dir, true, journal)
 }
 
+func (s *FileStore) absRoot() (string, error) {
+	s.rootAbsOnce.Do(func() {
+		s.rootAbs, s.rootAbsErr = filepath.Abs(s.root)
+	})
+	return s.rootAbs, s.rootAbsErr
+}
+
 func (s *FileStore) walkSafeDir(dir string, create bool, journal *replicationJournal) error {
-	rootAbs, err := filepath.Abs(s.root)
+	rootAbs, err := s.absRoot()
 	if err != nil {
 		return err
 	}
-	dirAbs, err := filepath.Abs(dir)
+	dirAbs := dir
+	if !filepath.IsAbs(dirAbs) {
+		dirAbs, err = filepath.Abs(dir)
+		if err != nil {
+			return err
+		}
+	} else {
+		dirAbs = filepath.Clean(dirAbs)
+	}
+	var rel string
+	if dirAbs == rootAbs {
+		rel = "."
+	} else if strings.HasPrefix(dirAbs, rootAbs) && len(dirAbs) > len(rootAbs) && dirAbs[len(rootAbs)] == filepath.Separator {
+		rel = dirAbs[len(rootAbs)+1:]
+	} else {
+		rel, err = filepath.Rel(rootAbs, dirAbs)
+		if err != nil {
+			return err
+		}
+		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return fmt.Errorf("object directory %q is outside root %q", dirAbs, rootAbs)
+		}
+	}
+	parentInfo, err := s.ensureSafeDirComponent(rootAbs, create, journal)
 	if err != nil {
-		return err
-	}
-	rel, err := filepath.Rel(rootAbs, dirAbs)
-	if err != nil {
-		return err
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return fmt.Errorf("object directory %q is outside root %q", dirAbs, rootAbs)
-	}
-	if err := s.ensureSafeDirComponent(rootAbs, create, journal); err != nil {
 		return err
 	}
 	if rel == "." {
@@ -96,19 +153,23 @@ func (s *FileStore) walkSafeDir(dir string, create bool, journal *replicationJou
 	if err := s.detectDirectoryCase(rootAbs); err != nil {
 		return err
 	}
+	checkCase := s.caseMode.Load() == 2
 	current := rootAbs
-	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+	const sep = string(filepath.Separator)
+	for rest := rel; rest != ""; {
+		var part string
+		part, rest, _ = strings.Cut(rest, sep)
 		if part == "" || part == "." {
 			continue
 		}
-		if s.caseMode.Load() == 2 {
-			if err := s.checkDirectorySpelling(current, part); err != nil {
+		if checkCase {
+			if err := s.checkDirectorySpellingWithInfo(current, parentInfo, part); err != nil {
 				return err
 			}
 		}
-
-		current = filepath.Join(current, part)
-		if err := s.ensureSafeDirComponent(current, create, journal); err != nil {
+		current += sep + part
+		parentInfo, err = s.ensureSafeDirComponent(current, create, journal)
+		if err != nil {
 			return err
 		}
 	}
@@ -147,16 +208,16 @@ func (s *FileStore) detectDirectoryCase(root string) error {
 	return nil
 }
 
-func (s *FileStore) ensureSafeDirComponent(path string, create bool, journal *replicationJournal) error {
+func (s *FileStore) ensureSafeDirComponent(path string, create bool, journal *replicationJournal) (os.FileInfo, error) {
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
 		if !create {
-			return ErrNotFound
+			return nil, ErrNotFound
 		}
 		if err := os.Mkdir(path, 0o755); err == nil {
 			s.recordDirectoryChange(context.Background(), path, inodeCreated)
 		} else if !os.IsExist(err) {
-			return err
+			return nil, err
 		}
 		if journal != nil {
 			journal.deferDirectorySync(filepath.Dir(path))
@@ -164,22 +225,22 @@ func (s *FileStore) ensureSafeDirComponent(path string, create bool, journal *re
 			parent := filepath.Dir(path)
 			s.pendingDirectorySync.Store(&parent)
 			if err := syncDir(parent); err != nil {
-				return err
+				return nil, err
 			}
 			s.pendingDirectorySync.Store(nil)
 		}
 		info, err = os.Lstat(path)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("object directory %q is a symlink", path)
+		return nil, fmt.Errorf("object directory %q is a symlink", path)
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("object path component %q is not a directory", path)
+		return nil, fmt.Errorf("object path component %q is not a directory", path)
 	}
-	return nil
+	return info, nil
 }
 
 func readFileStoreObjectState(path string, includeETag bool, observed ...*os.FileInfo) (string, bool, error) {

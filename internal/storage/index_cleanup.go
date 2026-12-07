@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/apache/arrow-go/v18/parquet"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 )
 
 func (s *TenantStore) cleanupObsoleteIndexObjects(ctx context.Context, tenantID string, previous IndexCatalog, current IndexCatalog) error {
@@ -272,18 +273,6 @@ func (s *TenantStore) listedParquetObjectSafeToDelete(ctx context.Context, tenan
 	return s.listedParquetReaderSafeToDelete(ctx, tenantID, key, bytes.NewReader(data), version, currentVersion)
 }
 
-func (s *TenantStore) listedParquetFileSafeToDelete(ctx context.Context, tenant, key string, version, currentVersion int64) (bool, error) {
-	if isVersionedIndexCatalogKey(key) {
-		ctx = context.WithValue(ctx, parquetControlDecodeKey{}, true)
-	}
-	ctx, file, err := openParquetDecodeReader(ctx, s.Objects, key)
-	if err != nil {
-		return false, err
-	}
-	safe := s.listedParquetReaderSafeToDelete(ctx, tenant, key, file.source, version, currentVersion)
-	return safe, file.Close()
-}
-
 func (s *TenantStore) listedParquetReaderSafeToDelete(ctx context.Context, tenantID, key string, source parquet.ReaderAtSeeker, version, currentVersion int64) bool {
 	key = logicalParquetObjectKey(key)
 	prefix := s.parquetVersionPrefix(tenantID, version) + "/"
@@ -320,12 +309,11 @@ func (s *TenantStore) listedParquetReaderSafeToDelete(ctx context.Context, tenan
 	}
 }
 
-func (s parquetIndexLayout) parquetVersionFromKey(tenantID string, key string) (int64, bool) {
-	prefix := s.parquetVersionRootPrefix(tenantID) + "v"
-	if !strings.HasPrefix(key, prefix) {
+func versionFromObjectKey(prefix, key string) (int64, bool) {
+	rest, ok := strings.CutPrefix(key, prefix+"v")
+	if !ok {
 		return 0, false
 	}
-	rest := strings.TrimPrefix(key, prefix)
 	slash := strings.IndexByte(rest, '/')
 	if slash <= 0 {
 		return 0, false
@@ -368,4 +356,20 @@ func indexObjectKeys(s *TenantStore, tenantID string, catalog IndexCatalog) map[
 		}
 	}
 	return keys
+}
+
+func (s *TenantStore) listedParquetFileSafeToDelete(ctx context.Context, tenant, key string, version, currentVersion int64) (bool, error) {
+	if isVersionedIndexCatalogKey(key) {
+		ctx = parquetio.WithControlDecode(ctx)
+	}
+	ctx, file, err := openParquetDecodeReader(ctx, s.Objects, key)
+	if err != nil {
+		return false, err
+	}
+	safe := s.listedParquetReaderSafeToDelete(ctx, tenant, key, file.source, version, currentVersion)
+	return safe, file.Close()
+}
+
+func (s parquetIndexLayout) parquetVersionFromKey(tenantID string, key string) (int64, bool) {
+	return versionFromObjectKey(s.parquetVersionRootPrefix(tenantID), key)
 }

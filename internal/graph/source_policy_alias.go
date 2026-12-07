@@ -1,16 +1,19 @@
 package graph
 
 import (
-	"reflect"
+	"maps"
 	"sort"
-	"strings"
 )
 
 func applyFieldAliasesToEntity(entity *Entity, policy SourcePolicy) []FieldConflict {
-	if entity.Source == "" || len(entity.Fields) == 0 || len(policy.FieldAliases) == 0 {
+	return applyFieldAliasesToEntityIndexed(entity, newSourcePolicyIndex(policy))
+}
+
+func applyFieldAliasesToEntityIndexed(entity *Entity, idx *sourcePolicyIndex) []FieldConflict {
+	if entity.Source == "" || len(entity.Fields) == 0 || len(idx.aliases) == 0 {
 		return nil
 	}
-	aliases := aliasesForEntity(policy, entity.Source, entity.Kind)
+	aliases := idx.aliasesFor(entity.Source, entity.Kind)
 	if len(aliases) == 0 {
 		return nil
 	}
@@ -24,11 +27,8 @@ func applyFieldAliasesToEntity(entity *Entity, policy SourcePolicy) []FieldConfl
 	if len(groups) == 0 {
 		return nil
 	}
-	fields := make(Fields, len(entity.Fields))
-	for key, value := range entity.Fields {
-		fields[key] = value
-	}
-	fieldSources := copyFieldSourceMap(entity.FieldSources)
+	fields := maps.Clone(entity.Fields)
+	fieldSources := copyFieldSources(entity.FieldSources)
 	fieldModes := copyFieldWriteModes(entity.FieldWriteModes)
 	conflicts := make([]FieldConflict, 0)
 	for _, canonical := range sortedAliasGroupKeys(groups) {
@@ -37,48 +37,58 @@ func applyFieldAliasesToEntity(entity *Entity, policy SourcePolicy) []FieldConfl
 			return values[i].Alias < values[j].Alias
 		})
 		if canonicalValue, ok := fields[canonical]; ok {
-			if marked, ok := firstMarkedAlias(values); ok {
-				delete(fields, marked.Alias)
-				moveAliasFieldSource(fieldSources, marked.Alias, canonical)
-				moveAliasFieldMode(fieldModes, marked.Alias, canonical)
-				if !reflect.DeepEqual(canonicalValue, marked.Value) {
-					conflicts = append(conflicts, aliasFieldConflict(*entity, canonical, canonical, marked.Value, canonicalValue, "incoming canonical field value was ignored because override alias field is present"))
-				}
-				fields[canonical] = marked.Value
-				for _, incoming := range values {
-					if incoming.Alias == marked.Alias {
-						continue
+			if fieldModes[canonical] != FieldMergeReplace {
+				if marked, ok := firstMarkedAlias(values); ok {
+					delete(fields, marked.Alias)
+					moveAliasFieldSource(fieldSources, marked.Alias, canonical)
+					moveAliasFieldMode(fieldModes, marked.Alias, canonical)
+					if !fieldValuesEqual(canonicalValue, marked.Value) {
+						conflicts = append(conflicts, aliasFieldConflict(*entity, canonical, canonical, marked.Value, canonicalValue, "incoming canonical field value was ignored because override alias field is present"))
 					}
-					delete(fields, incoming.Alias)
-					delete(fieldSources, incoming.Alias)
-					delete(fieldModes, incoming.Alias)
-					if !reflect.DeepEqual(marked.Value, incoming.Value) {
-						conflicts = append(conflicts, aliasFieldConflict(*entity, canonical, incoming.Alias, marked.Value, incoming.Value, "incoming alias field value was ignored because another override alias mapped to the same canonical field"))
+					fields[canonical] = marked.Value
+					for _, incoming := range values {
+						if incoming.Alias == marked.Alias {
+							continue
+						}
+						delete(fields, incoming.Alias)
+						delete(fieldSources, incoming.Alias)
+						delete(fieldModes, incoming.Alias)
+						if !fieldValuesEqual(marked.Value, incoming.Value) {
+							conflicts = append(conflicts, aliasFieldConflict(*entity, canonical, incoming.Alias, marked.Value, incoming.Value, "incoming alias field value was ignored because another override alias mapped to the same canonical field"))
+						}
 					}
+					continue
 				}
-				continue
 			}
 			for _, incoming := range values {
 				delete(fields, incoming.Alias)
 				delete(fieldSources, incoming.Alias)
 				delete(fieldModes, incoming.Alias)
-				if !reflect.DeepEqual(canonicalValue, incoming.Value) {
+				if !fieldValuesEqual(canonicalValue, incoming.Value) {
 					conflicts = append(conflicts, aliasFieldConflict(*entity, canonical, incoming.Alias, canonicalValue, incoming.Value, "incoming alias field value was ignored because canonical field is present"))
 				}
 			}
 			continue
 		}
 		chosen := values[0]
+		chosenMsg := "incoming alias field value was ignored because another alias mapped to the same canonical field"
+		if marked, ok := firstMarkedAlias(values); ok {
+			chosen = marked
+			chosenMsg = "incoming alias field value was ignored because another override alias mapped to the same canonical field"
+		}
 		fields[canonical] = chosen.Value
 		moveAliasFieldSource(fieldSources, chosen.Alias, canonical)
 		moveAliasFieldMode(fieldModes, chosen.Alias, canonical)
 		delete(fields, chosen.Alias)
-		for _, incoming := range values[1:] {
+		for _, incoming := range values {
+			if incoming.Alias == chosen.Alias {
+				continue
+			}
 			delete(fields, incoming.Alias)
 			delete(fieldSources, incoming.Alias)
 			delete(fieldModes, incoming.Alias)
-			if !reflect.DeepEqual(chosen.Value, incoming.Value) {
-				conflicts = append(conflicts, aliasFieldConflict(*entity, canonical, incoming.Alias, chosen.Value, incoming.Value, "incoming alias field value was ignored because another alias mapped to the same canonical field"))
+			if !fieldValuesEqual(chosen.Value, incoming.Value) {
+				conflicts = append(conflicts, aliasFieldConflict(*entity, canonical, incoming.Alias, chosen.Value, incoming.Value, chosenMsg))
 			}
 		}
 	}
@@ -99,56 +109,21 @@ type fieldAliasValue struct {
 	Mode  string
 }
 
-func aliasesForEntity(policy SourcePolicy, source string, kind string) map[string]string {
-	source = strings.TrimSpace(source)
-	kind = strings.TrimSpace(kind)
-	out := map[string]string{}
-	for _, rule := range policy.FieldAliases {
-		if rule.Source == source && rule.Kind == "" {
-			for alias, canonical := range rule.Aliases {
-				out[alias] = canonical
-			}
-		}
-	}
-	if kind == "" {
-		return out
-	}
-	for _, rule := range policy.FieldAliases {
-		if rule.Source == source && rule.Kind == kind {
-			for alias, canonical := range rule.Aliases {
-				out[alias] = canonical
-			}
-		}
-	}
-	return out
-}
-
 func aliasFieldConflict(entity Entity, canonical string, alias string, existing any, incoming any, message string) FieldConflict {
 	return FieldConflict{
 		ResourceType:     "entity",
 		EntityID:         entity.ID,
-		IncomingID:       firstNonEmptyString(entity.ExternalID, entity.ID),
+		IncomingID:       firstNonEmpty(entity.ExternalID, entity.ID),
 		Field:            canonical,
 		AliasField:       alias,
 		ExistingSource:   entity.Source,
 		ExistingPriority: entity.SourceRank,
 		IncomingSource:   entity.Source,
 		IncomingPriority: entity.SourceRank,
-		ExistingValue:    existing,
-		IncomingValue:    incoming,
+		ExistingValue:    copyAny(existing),
+		IncomingValue:    copyAny(incoming),
 		Message:          message,
 	}
-}
-
-func copyFieldSourceMap(values map[string]FieldSource) map[string]FieldSource {
-	if len(values) == 0 {
-		return nil
-	}
-	out := make(map[string]FieldSource, len(values))
-	for key, value := range values {
-		out[key] = value
-	}
-	return out
 }
 
 func moveAliasFieldSource(values map[string]FieldSource, alias string, canonical string) {
@@ -199,13 +174,4 @@ func sortedAliasGroupKeys(groups map[string][]fieldAliasValue) []string {
 	}
 	sort.Strings(keys)
 	return keys
-}
-
-func firstNonEmptyString(values ...string) string {
-	for _, value := range values {
-		if value != "" {
-			return value
-		}
-	}
-	return ""
 }

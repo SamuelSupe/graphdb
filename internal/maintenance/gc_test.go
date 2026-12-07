@@ -37,7 +37,7 @@ func TestGCAuditIncludesInodeDiagnosticsAndTraceCorrelation(t *testing.T) {
 		}
 	}}
 	report, tenantReport := MaintenanceReport{}, TenantMaintenanceReport{TenantID: "tenant-a"}
-	runner.maybeRunGC(ctx, "tenant-a", time.Now(), storage.DefaultTenantConfig().Maintenance, &report, &tenantReport)
+	runner.maybeRunGC(ctx, "tenant-a", time.Now(), storage.DefaultTenantConfig().Maintenance, false, &report, &tenantReport)
 	if len(report.Errors) != 0 || len(records) != 1 {
 		t.Fatalf("GC audit missing: %+v records=%d", report, len(records))
 	}
@@ -122,7 +122,7 @@ func TestGCContinuationRunsWhileUsageScanIsBlocked(t *testing.T) {
 	// Discover a partial pass first. Further batches must run independently of
 	// a later full inspection; initial compaction keeps its existing priority.
 	report, tenantReport := MaintenanceReport{}, TenantMaintenanceReport{TenantID: "tenant-a"}
-	runner.maybeRunGC(ctx, "tenant-a", time.Now(), storage.DefaultTenantConfig().Maintenance, &report, &tenantReport)
+	runner.maybeRunGC(ctx, "tenant-a", time.Now(), storage.DefaultTenantConfig().Maintenance, false, &report, &tenantReport)
 	if len(report.Errors) != 0 || len(runner.maintenance.gcQueue) != 1 {
 		t.Fatalf("GC did not queue continuation: %+v", report)
 	}

@@ -20,18 +20,30 @@ func writeGraphSnapshotJSON(w http.ResponseWriter, ctx context.Context, tenant s
 		return err
 	}
 	w.Header().Set("Content-Type", "application/json")
-	encoder := json.NewEncoder(w)
+	flusher := newBufferedStreamFlusher(w)
+	defer flusher.release()
+	defer flusher.clearDeadline()
+	out := flusher.writer()
+	encoder := json.NewEncoder(out)
 	var err error
 	write := func(text string) {
 		if err == nil {
-			_, err = io.WriteString(w, text)
+			if err = flusher.beforeWrite(); err == nil {
+				_, err = io.WriteString(out, text)
+			}
 		}
 	}
 	encode := func(value any) {
 		if err == nil {
 			err = ctx.Err()
 			if err == nil {
+				err = flusher.beforeWrite()
+			}
+			if err == nil {
 				err = encoder.Encode(value)
+			}
+			if err == nil {
+				err = flusher.afterWrite()
 			}
 		}
 	}
@@ -73,6 +85,9 @@ func writeGraphSnapshotJSON(w http.ResponseWriter, ctx context.Context, tenant s
 		encode(g.Edges.At(id))
 	}
 	write("]}}\n")
+	if err == nil {
+		err = flusher.finish()
+	}
 	return err
 }
 
@@ -97,35 +112,42 @@ func (s *Server) withCachedScanGraph(ctx context.Context, tenantID string, minVe
 	return used, err
 }
 
+type streamSnapshotHeader struct {
+	Stream   string `json:"stream"`
+	TenantID string `json:"tenant_id"`
+	Version  int64  `json:"version"`
+}
+
+type streamCITypeItem struct {
+	CIType graph.CIType `json:"ci_type"`
+}
+
+type streamRelationTypeItem struct {
+	RelationType graph.RelationType `json:"relation_type"`
+}
+
 func (s *Server) streamGraphSnapshot(w http.ResponseWriter, r *http.Request, tenantID string, g *graph.Graph, version int64) {
 	w.Header().Set("Content-Type", "application/x-ndjson")
-	encoder := json.NewEncoder(w)
-	flush := streamFlush(w)
-	if err := encodeStreamItem(r.Context(), encoder, map[string]any{
-		"stream": "snapshot", "tenant_id": tenantID, "version": version,
-	}, flush); err != nil {
-		return
-	}
+	flusher := newBufferedStreamFlusher(w)
+	defer flusher.release()
+	defer flusher.clearDeadline()
+	encoder := json.NewEncoder(flusher.writer())
+	abortScanWrite(encodeStreamItem(r.Context(), encoder, streamSnapshotHeader{
+		Stream: "snapshot", TenantID: tenantID, Version: version,
+	}, flusher))
 	for _, name := range slices.Sorted(maps.Keys(g.CITypes)) {
-		if err := encodeStreamItem(r.Context(), encoder, map[string]any{"ci_type": g.CITypes[name]}, flush); err != nil {
-			return
-		}
+		abortScanWrite(encodeStreamItem(r.Context(), encoder, streamCITypeItem{CIType: g.CITypes[name]}, flusher))
 	}
 	for _, name := range slices.Sorted(maps.Keys(g.RelationTypes)) {
-		if err := encodeStreamItem(r.Context(), encoder, map[string]any{"relation_type": g.RelationTypes[name]}, flush); err != nil {
-			return
-		}
+		abortScanWrite(encodeStreamItem(r.Context(), encoder, streamRelationTypeItem{RelationType: g.RelationTypes[name]}, flusher))
 	}
-	if err := g.VisitEntitiesByID("", "", func(entity graph.Entity) (bool, error) {
-		err := encodeStreamItem(r.Context(), encoder, map[string]any{"entity": entity.JSONValue()}, flush)
+	abortScanWrite(g.VisitEntitiesByID("", "", func(entity graph.Entity) (bool, error) {
+		err := encodeStreamItem(r.Context(), encoder, streamEntityItem{Entity: entity.JSONValue()}, flusher)
 		return err == nil, err
-	}); err != nil {
-		return
-	}
+	}))
 	for _, id := range slices.Sorted(g.Edges.Keys()) {
-		if err := encodeStreamItem(r.Context(), encoder, map[string]any{"edge": g.Edges.At(id)}, flush); err != nil {
-			return
-		}
+		abortScanWrite(encodeStreamItem(r.Context(), encoder, streamEdgeItem{Edge: g.Edges.At(id)}, flusher))
 	}
-	_ = encodeStreamItem(r.Context(), encoder, map[string]any{"done": true, "version": version}, flush)
+	abortScanWrite(encodeStreamItem(r.Context(), encoder, streamDoneItem{Done: true, Version: version}, flusher))
+	abortScanWrite(flusher.finish())
 }

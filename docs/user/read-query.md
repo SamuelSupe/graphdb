@@ -1,8 +1,6 @@
 # Read And Query
 
-Control operations first let ordinary in-flight reads drain for up to one second; only remaining blocked readers are revoked. POST query forwarding errors are read errors, not unknown write outcomes. The original query and control deadlines remain in force.
-
-Applies to **GGraphDB 2.4.4**; see [release validation](../validation-v2.4.4.md) and [version boundaries](../naming-and-compatibility.md).
+Applies to **GGraphDB 2.7.3**; see [release validation](../release-checklist.md#273-qualification) and [version boundaries](../naming-and-compatibility.md).
 
 [中文](read-query.zh-CN.md)
 
@@ -148,6 +146,11 @@ step count. Each step can independently constrain direction, relation types,
 destination entity kinds/properties, and edge properties. It does not provide
 unbounded repetition, variable binding, optional patterns, or joins.
 
+For `pattern`, `path.max_paths` caps the sorted paths returned across pages.
+Aggregations include all matching paths. For `traverse` and `impact`, a positive
+`path.max_paths` bounds the matched paths in default path order before sorting
+and aggregation. The same bound applies on every page.
+
 Neighbors:
 
 ```json
@@ -159,6 +162,11 @@ Neighbors:
   "limit": 50
 }
 ```
+
+When sorting, grouping, or aggregating `neighbors`, an unqualified field uses
+the neighbor entity's value when present. Otherwise it uses the edge field, such
+as `weight` or `relation_type`. Use `fields.*` or `identity.*` to reference the
+entity explicitly.
 
 Traverse:
 
@@ -204,6 +212,10 @@ Shortest path:
 Persisted forward and reverse adjacency shards let lazy reads execute `out`,
 `in`, and `both` traversal directions without loading the whole graph when the
 index catalog matches the visible graph version.
+
+On a materialized graph, shortest paths with a regular traversal direction and
+no per-step constraints can search from both endpoints. Equal-length paths
+retain the original traversal order.
 
 ## Filters, Projection, Sort, Aggregate
 
@@ -267,6 +279,15 @@ scan order and must be treated as opaque.
 
 Use `POST /v1/query/stream` or `POST /v1/query/gql/stream` for NDJSON output.
 The response emits one meta row, result rows, then a final done row.
+Treat a body read error or a missing final done row as an incomplete result.
+Use `next_cursor` in the final row to continue. That row also carries the final
+statistics and any requested aggregates, groups or profile.
+
+For a JSON query, read the entire HTTP body and decode it as one JSON document.
+
+Raft maintenance that needs exclusive access to read state gives in-flight reads
+up to one second to finish before canceling those that remain. Failures when
+forwarding a POST query follow the read error contract.
 
 ## Explain And Profile
 

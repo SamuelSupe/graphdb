@@ -5,14 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-
-	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
 	pqfile "github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 )
 
 const snapshotRecordCodecParquet = "snapshot-record-arrow-parquet-v1"
@@ -27,13 +29,12 @@ func marshalParquetSnapshotRecord(ctx context.Context, record snapshotRecord) ([
 	if err != nil {
 		return nil, err
 	}
-	schema := parquetCommitArrowSchema()
+	schema := codec.ParquetCommitArrowSchema()
 	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
 	defer builder.Release()
+	rowWriter := codec.NewParquetCommitRowWriter(builder)
 	var buf bytes.Buffer
-	writerProps := parquetDataWriterProperties(schema)
-	arrowProps := pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema(), pqarrow.WithAllocator(memory.DefaultAllocator))
-	writer, err := pqarrow.NewFileWriter(schema, &buf, writerProps, arrowProps)
+	writer, err := pqarrow.NewFileWriter(schema, &buf, codec.ParquetCommitDataWriterProperties(), parquetio.DefaultArrowWriterProperties())
 	if err != nil {
 		return nil, err
 	}
@@ -57,24 +58,17 @@ func marshalParquetSnapshotRecord(ctx context.Context, record snapshotRecord) ([
 		pending = 0
 		return writer.Write(batch)
 	}
-	// Ordinals and the content hash span all row groups. Bound the intermediate
-	// Arrow row count independently of snapshot size, including splits within an entity.
-	err = visitSnapshotRecordRows(normalized, func(rows []parquetCommitRow) error {
-		if err := objectContextErr(ctx); err != nil {
-			return err
-		}
-		for _, row := range rows {
-			appendParquetCommitRow(builder, normalized.TenantID, "", header, hash, row)
-			pending++
-			if pending == parquetSnapshotRecordBatchRows {
-				if err := flush(); err != nil {
-					return err
-				}
-			}
+	emitRow := func(row parquetCommitRow) error {
+		rowWriter.Append(normalized.TenantID, "", header, hash, row)
+		pending++
+		if pending == parquetSnapshotRecordBatchRows {
+			return flush()
 		}
 		return nil
-	})
-	if err != nil {
+	}
+	// Ordinals and the content hash span all row groups. Bound the intermediate
+	// Arrow row count independently of snapshot size, including splits within an entity.
+	if err := visitSnapshotRecordRows(ctx, normalized, emitRow); err != nil {
 		return nil, err
 	}
 	if err := flush(); err != nil {
@@ -103,7 +97,7 @@ func decodeParquetSnapshotRecordReader(ctx context.Context, source parquet.Reade
 	if err != nil {
 		return snapshotRecord{}, err
 	}
-	reader, release, err := readParquetRecordReader(ctx, fileReader, nil, nil)
+	reader, release, err := parquetio.ReadRecordReader(ctx, fileReader, nil, nil)
 	if err != nil {
 		return snapshotRecord{}, err
 	}
@@ -115,43 +109,49 @@ func decodeParquetSnapshotRecordReader(ctx context.Context, source parquet.Reade
 
 	var record snapshotRecord
 	var expectedHash string
-	build := &commitBuild{}
+	maxRows := file.NumRows()
+	build := codec.NewCommitBuilder(maxRows)
 	rows := 0
 	for reader.Next() {
 		if err := objectContextErr(ctx); err != nil {
 			return snapshotRecord{}, err
 		}
 		batch := reader.RecordBatch()
-		columns, err := parquetCommitColumns(batch)
+		columns, err := codec.ParquetCommitColumns(batch)
 		if err != nil {
 			return snapshotRecord{}, err
 		}
 		for i := 0; i < int(batch.NumRows()); i++ {
-			rowRecord := snapshotRecord{
-				LayoutVersion: CurrentObjectLayoutVersion,
-				TenantID:      columns.commitTenantID.Value(i),
-				Snapshot:      graph.Snapshot{Version: columns.version.Value(i)},
-			}
-			if columns.tenantID.Value(i) != rowRecord.TenantID {
+			rawCommitTenant := columns.RawCommitTenantIDAt(i)
+			if columns.RawTenantIDAt(i) != rawCommitTenant {
 				return snapshotRecord{}, fmt.Errorf("snapshot record tenant mismatch")
 			}
+			version := columns.VersionAt(i)
+			rawHash := columns.RawContentHashAt(i)
 			if rows == 0 {
-				record = rowRecord
-				expectedHash = columns.contentHash.Value(i)
-			} else if record.TenantID != rowRecord.TenantID || record.Snapshot.Version != rowRecord.Snapshot.Version || expectedHash != columns.contentHash.Value(i) {
+				record = snapshotRecord{
+					LayoutVersion: CurrentObjectLayoutVersion,
+					TenantID:      strings.Clone(rawCommitTenant),
+					Snapshot:      graph.Snapshot{Version: version},
+				}
+				expectedHash = strings.Clone(rawHash)
+			} else if record.TenantID != rawCommitTenant || record.Snapshot.Version != version || expectedHash != rawHash {
 				return snapshotRecord{}, fmt.Errorf("snapshot record identity mismatch")
 			}
-			row := parquetCommitRowFromColumns(columns, i)
-			switch row.Kind {
+			if err := columns.ValidateOrdinals(i, maxRows, true); err != nil {
+				return snapshotRecord{}, fmt.Errorf("invalid parquet snapshot ordinal: %w", err)
+			}
+			rowKind := columns.RawRowKindAt(i)
+			switch rowKind {
 			case commitRowMetadata,
 				commitRowUpsertCIType, commitRowCITypeExtends, commitRowCITypeField, commitRowCITypeFieldEnum, commitRowCITypeFieldDefault, commitRowCITypeIdentity, commitRowCITypeIdentityField,
 				commitRowUpsertRelationType, commitRowRelationFromKind, commitRowRelationToKind,
 				commitRowUpsertEntity, commitRowUpsertEdge:
-				if err := build.apply(row); err != nil {
+				if err := build.ApplyFromColumns(columns, i); err != nil {
 					return snapshotRecord{}, err
 				}
 			default:
-				return snapshotRecord{}, fmt.Errorf("unknown snapshot record row kind %q", row.Kind)
+				return snapshotRecord{}, fmt.Errorf("unknown snapshot record row kind %q", rowKind)
 			}
 			rows++
 		}
@@ -165,18 +165,47 @@ func decodeParquetSnapshotRecordReader(ctx context.Context, source parquet.Reade
 	if rows == 0 {
 		return snapshotRecord{}, fmt.Errorf("parquet snapshot record is empty")
 	}
-	for _, ordinal := range sortedIntKeys(build.ciTypes) {
-		record.Snapshot.CITypes = setCITypeAt(record.Snapshot.CITypes, ordinal, build.ciTypes[ordinal].item)
+	for ordinal, item := range build.CITypes() {
+		if ordinal < 0 || ordinal >= rows {
+			return snapshotRecord{}, fmt.Errorf("invalid snapshot ci type ordinal %d", ordinal)
+		}
+		record.Snapshot.CITypes = codec.SetCITypeAt(record.Snapshot.CITypes, ordinal, item)
 	}
-	for _, ordinal := range sortedIntKeys(build.relations) {
-		record.Snapshot.RelationTypes = setRelationTypeAt(record.Snapshot.RelationTypes, ordinal, build.relations[ordinal].item)
+	for ordinal, item := range build.Relations() {
+		if ordinal < 0 || ordinal >= rows {
+			return snapshotRecord{}, fmt.Errorf("invalid snapshot relation type ordinal %d", ordinal)
+		}
+		record.Snapshot.RelationTypes = codec.SetRelationTypeAt(record.Snapshot.RelationTypes, ordinal, item)
 	}
-	for _, ordinal := range sortedIntKeys(build.entities) {
-		record.Snapshot.Entities = setEntityAt(record.Snapshot.Entities, ordinal, decodedEntityPageCopy(build.entities[ordinal].item))
+	if maxOrd := build.MaxEntityOrdinal(); maxOrd >= 0 {
+		if maxOrd >= rows {
+			return snapshotRecord{}, fmt.Errorf("invalid snapshot entity ordinal %d", maxOrd)
+		}
+		entities := make([]graph.Entity, maxOrd+1)
+		for ordinal, item := range build.TakeEntities() {
+			if ordinal < 0 || ordinal >= rows {
+				return snapshotRecord{}, fmt.Errorf("invalid snapshot entity ordinal %d", ordinal)
+			}
+			entities[ordinal] = item
+		}
+		record.Snapshot.Entities = entities
 	}
-	for _, ordinal := range sortedIntKeys(build.edges) {
-		record.Snapshot.Edges = setEdgeAt(record.Snapshot.Edges, ordinal, decodedEdgeShardCopy(build.edges[ordinal].item))
+	if maxOrd := build.MaxEdgeOrdinal(); maxOrd >= 0 {
+		if maxOrd >= rows {
+			return snapshotRecord{}, fmt.Errorf("invalid snapshot edge ordinal %d", maxOrd)
+		}
+		edges := make([]graph.Edge, maxOrd+1)
+		for ordinal, item := range build.TakeEdges() {
+			if ordinal < 0 || ordinal >= rows {
+				return snapshotRecord{}, fmt.Errorf("invalid snapshot edge ordinal %d", ordinal)
+			}
+			edges[ordinal] = item
+		}
+		record.Snapshot.Edges = edges
 	}
+	// Drop the intermediate builder before hashing so peak decode memory does
+	// not retain both the builder and normalized snapshot simultaneously.
+	build = nil
 	if err := normalizeObjectAfterRead(&record, "snapshot"); err != nil {
 		return snapshotRecord{}, err
 	}
@@ -191,17 +220,21 @@ func decodeParquetSnapshotRecordReader(ctx context.Context, source parquet.Reade
 }
 
 func normalizeSnapshotRecordForParquet(record snapshotRecord) (snapshotRecord, string, error) {
+	if record.normalized {
+		// Compaction borrows an already-normalized immutable graph. Streaming
+		// the content hash directly avoids materializing a whole-snapshot JSON
+		// payload or retaining a second copy of the graph during encoding.
+		record.LayoutVersion = CurrentObjectLayoutVersion
+		record.Snapshot.Index = nil
+		hash, err := snapshotRecordContentHash(record)
+		if err != nil {
+			return snapshotRecord{}, "", err
+		}
+		return record, hash, nil
+	}
 	payload, err := snapshotRecordPayloadJSON(record)
 	if err != nil {
 		return snapshotRecord{}, "", err
-	}
-	if record.normalized {
-		// Compaction borrows an already-normalized immutable graph. Repeating
-		// a whole-snapshot JSON decode would retain another full graph while
-		// encoding; the existing payload still defines the exact stored hash.
-		record.LayoutVersion = CurrentObjectLayoutVersion
-		record.Snapshot.Index = nil
-		return record, objectContentHash(payload), nil
 	}
 	var normalized snapshotRecord
 	if err := json.Unmarshal(payload, &normalized); err != nil {
@@ -210,38 +243,54 @@ func normalizeSnapshotRecordForParquet(record snapshotRecord) (snapshotRecord, s
 	if err := normalizeObjectAfterRead(&normalized, "snapshot"); err != nil {
 		return snapshotRecord{}, "", err
 	}
-	return normalized, objectContentHash(payload), nil
+	return normalized, codec.ContentHash(payload), nil
 }
 
-func visitSnapshotRecordRows(record snapshotRecord, visit func([]parquetCommitRow) error) error {
-	if err := visit([]parquetCommitRow{{Kind: commitRowMetadata}}); err != nil {
+func visitSnapshotRecordRows(ctx context.Context, record snapshotRecord, visit func(parquetCommitRow) error) error {
+	if err := visit(parquetCommitRow{Kind: commitRowMetadata}); err != nil {
 		return err
 	}
 	for i, ciType := range record.Snapshot.CITypes {
-		if err := visit(ciTypeRows(i, ciType)); err != nil {
+		if err := objectContextErr(ctx); err != nil {
 			return err
 		}
-	}
-	for i, relationType := range record.Snapshot.RelationTypes {
-		if err := visit(relationTypeRows(i, relationType)); err != nil {
-			return err
-		}
-	}
-	for i, entity := range record.Snapshot.Entities {
-		rows, err := entityMutationRows(commitRowUpsertEntity, i, 0, entity)
+		rows, err := codec.CITypeRows(i, ciType)
 		if err != nil {
 			return err
 		}
-		if err := visit(rows); err != nil {
+		for _, row := range rows {
+			if err := visit(row); err != nil {
+				return err
+			}
+		}
+	}
+	for i, relationType := range record.Snapshot.RelationTypes {
+		if err := objectContextErr(ctx); err != nil {
+			return err
+		}
+		for _, row := range codec.RelationTypeRows(i, relationType) {
+			if err := visit(row); err != nil {
+				return err
+			}
+		}
+	}
+	for i, entity := range record.Snapshot.Entities {
+		if i&255 == 0 {
+			if err := objectContextErr(ctx); err != nil {
+				return err
+			}
+		}
+		if err := codec.VisitEntityMutationRows(commitRowUpsertEntity, i, 0, entity, visit); err != nil {
 			return err
 		}
 	}
 	for i, edge := range record.Snapshot.Edges {
-		rows, err := edgeMutationRows(commitRowUpsertEdge, i, edge)
-		if err != nil {
-			return err
+		if i&255 == 0 {
+			if err := objectContextErr(ctx); err != nil {
+				return err
+			}
 		}
-		if err := visit(rows); err != nil {
+		if err := codec.VisitEdgeMutationRows(commitRowUpsertEdge, i, edge, visit); err != nil {
 			return err
 		}
 	}

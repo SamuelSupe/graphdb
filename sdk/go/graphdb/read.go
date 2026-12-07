@@ -2,6 +2,7 @@ package graphdb
 
 import (
 	"context"
+	"net/http"
 	"net/url"
 	"strconv"
 )
@@ -138,11 +139,9 @@ func (c *Client) ListRelationTypes(ctx context.Context, options *ReadOptions) (o
 }
 
 func (c *Client) streamGet(ctx context.Context, path string, values url.Values) (*Stream, error) {
-	resp, err := c.do(ctx, "GET", path, "", values, nil, "")
+	resp, err := c.doWithHeaders(ctx, http.MethodGet, path, "", values, nil, "", ndjsonHeaders)
 	if err != nil {
 		return nil, err
 	}
-	stream := newStream(resp.Body)
-	stream.requireDone = path == "/v1/export/snapshot/stream"
-	return stream, nil
+	return newStream(resp.Body), nil
 }

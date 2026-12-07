@@ -1,12 +1,10 @@
 package storage
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"sort"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
 )
 
 func secondaryIndexObjectSetContentHash(objects []IndexObject) string {
@@ -39,25 +37,19 @@ func secondaryIndexSpecContentHashMatches(index SecondaryIndex, spec IndexSpec) 
 }
 
 func indexContentHash(value any) string {
-	data, err := json.Marshal(value)
+	hash, err := codec.HashJSON(value)
 	if err != nil {
 		return ""
 	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
-}
-
-func objectContentHash(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
+	return hash
 }
 
 func objectSchemaHash(value any) string {
-	data, err := json.Marshal(value)
+	hash, err := codec.HashJSON(value)
 	if err != nil {
 		return ""
 	}
-	return objectContentHash(data)
+	return hash
 }
 
 func secondaryIndexContentHash(index SecondaryIndex) string {
@@ -96,7 +88,7 @@ func edgeShardContentHash(shard EdgeShardData) string {
 	}{
 		RelationType: shard.RelationType,
 		Shard:        shard.Shard,
-		Edges:        edgeSliceTimesUTC(edges),
+		Edges:        codec.EdgeSliceTimesUTC(edges),
 	})
 }
 
@@ -118,7 +110,7 @@ func entityPageContentHash(page EntityPageData) string {
 		Entities []legacyEntity `json:"entities"`
 	}{
 		Shard:    page.Shard,
-		Entities: legacyEntities(entities),
+		Entities: codec.LegacyEntities(entities),
 	})
 }
 

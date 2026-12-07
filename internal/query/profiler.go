@@ -8,7 +8,10 @@ type profiler struct {
 }
 
 func newProfiler(enabled bool) *profiler {
-	return &profiler{enabled: enabled}
+	if !enabled {
+		return nil
+	}
+	return &profiler{enabled: true}
 }
 
 func (p *profiler) measure(name string, detail string, cost int, fn func() (int, error)) error {

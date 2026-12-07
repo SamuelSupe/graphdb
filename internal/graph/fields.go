@@ -2,9 +2,18 @@ package graph
 
 import (
 	"encoding/json"
-	"fmt"
+	"math"
 	"reflect"
+	"strconv"
 )
+
+var smallNumericIndexKeys = func() [128]string {
+	var table [128]string
+	for i := range table {
+		table[i] = "n:" + strconv.Itoa(i)
+	}
+	return table
+}()
 
 // ScalarIndexKey uses the same float64 representation as persisted numeric
 // fields so integer query literals address the same index entries.
@@ -29,9 +38,23 @@ func ScalarIndexKey(value any) (string, bool) {
 		return numericIndexKey(float64(v)), true
 	case int32:
 		return numericIndexKey(float64(v)), true
+	case int16:
+		return numericIndexKey(float64(v)), true
+	case int8:
+		return numericIndexKey(float64(v)), true
+	case uint:
+		return numericIndexKey(float64(v)), true
+	case uint64:
+		return numericIndexKey(float64(v)), true
+	case uint32:
+		return numericIndexKey(float64(v)), true
+	case uint16:
+		return numericIndexKey(float64(v)), true
+	case uint8:
+		return numericIndexKey(float64(v)), true
 	case json.Number:
 		value, err := v.Float64()
-		if err != nil {
+		if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
 			return "", false
 		}
 		return numericIndexKey(value), true
@@ -44,7 +67,16 @@ func numericIndexKey(value float64) string {
 	if value == 0 {
 		return "n:0"
 	}
-	return fmt.Sprintf("n:%g", value)
+	if value >= 0 && value < float64(len(smallNumericIndexKeys)) {
+		i := int(value)
+		if float64(i) == value {
+			return smallNumericIndexKeys[i]
+		}
+	}
+	var buf [32]byte
+	buf[0] = 'n'
+	buf[1] = ':'
+	return string(strconv.AppendFloat(buf[:2], value, 'g', -1, 64))
 }
 
 func validFieldType(fieldType string) bool {
@@ -65,9 +97,17 @@ func valueMatchesType(value any, fieldType string) bool {
 		_, ok := value.(string)
 		return ok
 	case "number":
-		switch value.(type) {
-		case float64, int, int64, json.Number:
+		switch typed := value.(type) {
+		case float64:
+			return !math.IsNaN(typed) && !math.IsInf(typed, 0)
+		case float32:
+			f := float64(typed)
+			return !math.IsNaN(f) && !math.IsInf(f, 0)
+		case int, int64, int32, int16, int8, uint, uint64, uint32, uint16, uint8:
 			return true
+		case json.Number:
+			f, err := typed.Float64()
+			return err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
 		default:
 			return false
 		}
@@ -99,6 +139,22 @@ func valueInEnum(value any, enum []any) bool {
 }
 
 func fieldValuesEqual(left any, right any) bool {
+	if left == nil && right == nil {
+		return true
+	}
+	if ls, ok := left.(string); ok {
+		rs, ok := right.(string)
+		return ok && ls == rs
+	}
+	if lb, ok := left.(bool); ok {
+		rb, ok := right.(bool)
+		return ok && lb == rb
+	}
+	if lf, ok := left.(float64); ok {
+		if rf, ok := right.(float64); ok {
+			return lf == rf
+		}
+	}
 	leftKey, leftOK := ScalarIndexKey(left)
 	rightKey, rightOK := ScalarIndexKey(right)
 	if leftOK && rightOK {

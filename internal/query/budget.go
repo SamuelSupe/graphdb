@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -14,36 +15,58 @@ const (
 )
 
 type budget struct {
-	ctx       context.Context
-	cancel    context.CancelFunc
-	limit     int
-	cost      int
-	scanned   int
-	visited   int
-	returned  int
-	truncated bool
-	timedOut  bool
-	profiler  *profiler
-	lookup    IndexLookup
-	entities  EntityLookup
-	planner   PlannerStats
+	ctx                   context.Context
+	done                  <-chan struct{}
+	cancel                context.CancelFunc
+	limit                 int
+	cost                  int
+	scanned               int
+	visited               int
+	returned              int
+	truncated             bool
+	timedOut              bool
+	profiler              *profiler
+	lookup                IndexLookup
+	entities              EntityLookup
+	planner               PlannerStats
+	authoritativeEntities bool
+	entityPredicate       func(graph.Entity) bool
+	materializeReady      bool
+	materializeFields     []string
+	cachedQueryHash       string
+}
+
+func (b *budget) queryHash(request Request) string {
+	if b != nil && b.cachedQueryHash != "" {
+		return b.cachedQueryHash
+	}
+	hash := cursorQueryHash(request)
+	if b != nil {
+		b.cachedQueryHash = hash
+	}
+	return hash
 }
 
 func newBudget(parent context.Context, request Request, profiler *profiler, lookup IndexLookup, entities EntityLookup, planner PlannerStats) (*budget, context.CancelFunc) {
 	ctx := parent
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cancel := func() {}
 	if request.TimeoutMS > 0 {
-		ctx, cancel = context.WithTimeout(parent, time.Duration(request.TimeoutMS)*time.Millisecond)
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(request.TimeoutMS)*time.Millisecond)
 	}
 	limit := normalizedCostLimit(request.CostLimit)
 	b := &budget{
-		ctx: ctx, cancel: cancel, limit: limit, profiler: profiler,
+		ctx: ctx, done: ctx.Done(), cancel: cancel, limit: limit, profiler: profiler,
 		lookup: lookup, entities: entities, planner: planner,
 	}
-	b.ctx = context.WithValue(ctx, indexScanCostKey{}, func(cost int) error {
-		b.scanned += cost
-		return b.add(cost)
-	})
+	if lookup != nil {
+		b.ctx = context.WithValue(ctx, indexScanCostKey{}, func(cost int) error {
+			b.scanned += cost
+			return b.add(cost)
+		})
+	}
 	return b, cancel
 }
 
@@ -80,8 +103,11 @@ func (b *budget) add(cost int) error {
 }
 
 func (b *budget) check() error {
+	if b.done == nil {
+		return nil
+	}
 	select {
-	case <-b.ctx.Done():
+	case <-b.done:
 		b.timedOut = true
 		return b.ctx.Err()
 	default:
@@ -117,15 +143,25 @@ func admitQuery(plan Plan, budget *budget) error {
 
 func (b *budget) measure(name string, detail string, cost int, fn func() (int, error)) (err error) {
 	ctx, span := startQueryOperatorSpan(b.ctx, name, detail, cost)
+	if span == nil {
+		if b.profiler == nil {
+			_, err = fn()
+			return err
+		}
+		return b.profiler.measure(name, detail, cost, fn)
+	}
 	previousCtx := b.ctx
+	previousDone := b.done
 	b.ctx = ctx
+	b.done = ctx.Done()
 	beforeScanned := b.scanned
 	beforeVisited := b.visited
 	beforeCost := b.cost
 	rows := 0
 	defer func() {
 		b.ctx = previousCtx
-		if span != nil {
+		b.done = previousDone
+		if span.IsRecording() {
 			span.SetAttributes(
 				attribute.Int("graphdb.query.operator.rows", rows),
 				attribute.Int("graphdb.query.operator.scanned", b.scanned-beforeScanned),

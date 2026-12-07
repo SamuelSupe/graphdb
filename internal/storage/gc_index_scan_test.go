@@ -294,11 +294,11 @@ func TestGCIndexListingPrunePreservesActiveMutationAndPendingSync(t *testing.T) 
 				}
 			case "pending_batch_sync":
 				files.runtime.mu.Lock()
-				files.runtime.pendingDirectories = map[string]struct{}{filename: {}}
+				files.runtime.pendingDirectories.mark(filename)
 				files.runtime.mu.Unlock()
 				release = func() {
 					files.runtime.mu.Lock()
-					delete(files.runtime.pendingDirectories, filename)
+					clearTestPendingDir(&files.runtime.pendingDirectories, filename)
 					files.runtime.mu.Unlock()
 				}
 			case "pending_mkdir_sync":

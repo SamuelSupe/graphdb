@@ -13,18 +13,19 @@ type pathResultCollector struct {
 func newPathResultCollector(request Request) *pathResultCollector {
 	keep := pathPageResultLimit(request)
 	if request.Path.MaxPaths > 0 {
-		keep = min(keep, maxPathResults(request))
+		keep = min(keep, request.Path.MaxPaths)
 	}
+	acc, groups := newQueryAggregators(request)
 	return &pathResultCollector{
 		request: request,
 		sorted:  newBoundedResults(request.Sort, keep),
-		acc:     newAggregateAccumulator(request.Aggregate),
-		groups:  newGroupAccumulator(request.GroupBy, request.Aggregate),
+		acc:     acc,
+		groups:  groups,
 	}
 }
 
 func (collector *pathResultCollector) add(path graph.Path) error {
-	result := pathResult(path, collector.request.Project)
+	result := Result{Path: &path}
 	collector.count++
 	if err := collector.acc.add(result); err != nil {
 		return err
@@ -37,7 +38,13 @@ func (collector *pathResultCollector) add(path graph.Path) error {
 }
 
 func (collector *pathResultCollector) results() []Result {
-	return collector.sorted.Sorted()
+	results := collector.sorted.Sorted()
+	if len(collector.request.Project) > 0 {
+		for i := range results {
+			projectPathResult(&results[i], collector.request.Project)
+		}
+	}
+	return results
 }
 
 func (collector *pathResultCollector) aggregates() map[string]any {
@@ -55,11 +62,4 @@ func requiresCompletePathScan(request Request) bool {
 	return len(request.Sort) > 0 ||
 		len(request.Aggregate) > 0 ||
 		len(request.GroupBy) > 0
-}
-
-func completePathScanLimit(request Request) int {
-	if request.Path.MaxPaths > 0 {
-		return maxPathResults(request)
-	}
-	return 0
 }

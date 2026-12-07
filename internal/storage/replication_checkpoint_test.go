@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,11 +28,65 @@ func TestReplicationApplicationCrashRecovery(t *testing.T) {
 		if err := files.RequireReplicatedWrites(); err != nil {
 			t.Fatal(err)
 		}
-		_, err = files.ApplyReplicated(context.Background(), 2, "crashing-command", time.Unix(1, 0), func(ctx context.Context) ([]byte, error) {
-			if os.Getenv("GRAPHDB_TEST_REPLICA_CRASH_STAGE") == "empty" {
+		stage := os.Getenv("GRAPHDB_TEST_REPLICA_CRASH_STAGE")
+		retained := strings.HasPrefix(stage, "retained")
+		reused := stage == "reused" || retained
+		applyCtx := context.Background()
+		if retained {
+			applyCtx = WithCheckpointInReplicationJournal(applyCtx)
+		}
+		if reused {
+			_, err := files.ApplyReplicated(applyCtx, 2, "initial", time.Unix(1, 0), func(ctx context.Context) ([]byte, error) {
+				if err := files.Put(ctx, "graphdb/new-data", []byte("old data")); err != nil {
+					return nil, err
+				}
+				if err := files.Delete(ctx, "graphdb/new-data"); err != nil {
+					return nil, err
+				}
+				if retained {
+					if err := files.SetReplicationIngestQueue(ctx, &ReplicationIngestQueue{Count: 1, Keys: []string{"pending"}}); err != nil {
+						return nil, err
+					}
+				}
+				return []byte("old-response"), files.Put(ctx, "graphdb/manifest", []byte("old-version"))
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(root, replicationDirectory, "pending.db")); err != nil {
+				t.Fatalf("expected a reusable committed journal: %v", err)
+			}
+			if retained {
+				if checkpoint, err := NewFileStore(root).ReplicationCheckpoint(); err != nil || checkpoint.Index != 1 {
+					t.Fatalf("retained checkpoint should leave the JSON file at index 1: %+v, %v", checkpoint, err)
+				}
+				if stage == "retained_committed" {
+					os.Exit(0)
+				}
+			}
+		}
+		index := uint64(2)
+		if reused {
+			index = 3
+		}
+		_, err = files.ApplyReplicated(applyCtx, index, "crashing-command", time.Unix(1, 0), func(ctx context.Context) ([]byte, error) {
+			if stage == "empty" {
 				os.Exit(0)
 			}
-			if os.Getenv("GRAPHDB_TEST_REPLICA_CRASH_STAGE") == "concurrent" {
+			if reused {
+				if stage != "retained_partial" {
+					if err := files.JournalReplicatedObjects(ctx, []string{"graphdb/manifest", "graphdb/new-data"}); err != nil {
+						return nil, err
+					}
+				}
+				for key, data := range map[string]string{"graphdb/manifest": "interrupted", "graphdb/new-data": "first persisted"} {
+					if err := files.Put(ctx, key, []byte(data)); err != nil {
+						return nil, err
+					}
+				}
+				os.Exit(0)
+			}
+			if stage == "concurrent" {
 				jobs := make([]func() error, 8)
 				for worker := range jobs {
 					jobs[worker] = func() error {
@@ -51,7 +106,7 @@ func TestReplicationApplicationCrashRecovery(t *testing.T) {
 				}
 				os.Exit(0)
 			}
-			if os.Getenv("GRAPHDB_TEST_REPLICA_CRASH_STAGE") == "prepared" {
+			if stage == "prepared" {
 				var keys []string
 				for object := range preparedObjects {
 					keys = append(keys, fmt.Sprintf("graphdb/prepared/old/%d", object), fmt.Sprintf("graphdb/prepared/new/%d", object))
@@ -67,10 +122,10 @@ func TestReplicationApplicationCrashRecovery(t *testing.T) {
 					if err := files.Delete(ctx, old); err != nil {
 						return nil, err
 					}
-					if err := files.Put(ctx, old, []byte("replaced")); err != nil {
+					if err := files.PutReplicatedObject(ctx, old, []byte("replaced")); err != nil {
 						return nil, err
 					}
-					if err := files.Put(ctx, fmt.Sprintf("graphdb/prepared/new/%d", object), []byte("new")); err != nil {
+					if err := files.PutReplicatedObject(ctx, fmt.Sprintf("graphdb/prepared/new/%d", object), []byte("new")); err != nil {
 						return nil, err
 					}
 				}
@@ -102,7 +157,7 @@ func TestReplicationApplicationCrashRecovery(t *testing.T) {
 		})
 		t.Fatal(err)
 	}
-	for _, stage := range []string{"empty", "partial", "concurrent", "prepared"} {
+	for _, stage := range []string{"empty", "partial", "concurrent", "prepared", "reused", "retained_committed", "retained_partial", "retained_prepared"} {
 		t.Run(stage, func(t *testing.T) {
 			root := t.TempDir()
 			files, err := OpenFileStore(root)
@@ -187,11 +242,26 @@ func TestReplicationApplicationCrashRecovery(t *testing.T) {
 				}
 			}
 			checkpoint, err := files.ReplicationCheckpoint()
-			if err != nil || checkpoint.Index != 1 {
+			previous := uint64(1)
+			retained := strings.HasPrefix(stage, "retained")
+			if stage == "reused" || retained {
+				previous = 2
+			}
+			if err != nil || checkpoint.Index != previous {
 				t.Fatalf("applied position advanced across crash: %+v, %v", checkpoint, err)
 			}
+			if retained && (checkpoint.IngestQueue == nil || checkpoint.IngestQueue.Count != 1 ||
+				len(checkpoint.IngestQueue.Keys) != 1 || checkpoint.IngestQueue.Keys[0] != "pending" || string(checkpoint.Response) != "old-response") {
+				t.Fatalf("recovered retained checkpoint lost response or queue hint: %+v", checkpoint)
+			}
+			if _, err := files.ApplyReplicated(context.Background(), previous, "duplicate", time.Unix(2, 0), func(context.Context) ([]byte, error) {
+				t.Fatal("durable application ran again after crash")
+				return nil, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
 			for i := 0; i < 2; i++ {
-				_, err = files.ApplyReplicated(context.Background(), 2, "replay", time.Unix(2, 0), func(ctx context.Context) ([]byte, error) {
+				_, err = files.ApplyReplicated(context.Background(), previous+1, "replay", time.Unix(2, 0), func(ctx context.Context) ([]byte, error) {
 					if err := files.Delete(ctx, "graphdb/manifest"); err != nil {
 						return nil, err
 					}
@@ -207,7 +277,7 @@ func TestReplicationApplicationCrashRecovery(t *testing.T) {
 				}
 			}
 			checkpoint, err = files.ReplicationCheckpoint()
-			if err != nil || checkpoint.Index != 2 || string(checkpoint.Response) != "new-response" {
+			if err != nil || checkpoint.Index != previous+1 || string(checkpoint.Response) != "new-response" {
 				t.Fatalf("replay checkpoint mismatch: %+v, %v", checkpoint, err)
 			}
 			if err := files.Close(); err != nil {
@@ -235,18 +305,33 @@ func TestReplicationApplicationDirectorySyncFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer files.Close()
-	_, err = files.ApplyReplicated(context.Background(), 1, "directory-failure", time.Unix(1, 0), func(ctx context.Context) ([]byte, error) {
-		if err := files.Put(ctx, "graphdb/pages/a", []byte("new")); err != nil {
+	const existing = "graphdb/state/retained"
+	if _, err := files.ApplyReplicated(context.Background(), 1, "before", time.Unix(1, 0), func(ctx context.Context) ([]byte, error) {
+		return nil, files.Put(ctx, existing, []byte("before"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{existing}
+	for i := range 12 {
+		keys = append(keys, fmt.Sprintf("graphdb/pages/%02d/page", i))
+	}
+	_, err = files.ApplyReplicated(context.Background(), 2, "directory-failure", time.Unix(2, 0), func(ctx context.Context) ([]byte, error) {
+		if err := files.JournalReplicatedObjects(ctx, keys); err != nil {
 			return nil, err
 		}
+		for _, key := range keys {
+			if err := files.PutReplicatedObject(ctx, key, []byte("new")); err != nil {
+				return nil, err
+			}
+		}
 		// Simulate a directory disappearing before the publication barrier.
-		return []byte("response"), os.RemoveAll(filepath.Join(root, "graphdb", "pages"))
+		return []byte("response"), os.RemoveAll(filepath.Join(root, "graphdb", "pages", "04"))
 	})
 	if err == nil {
 		t.Fatal("failed publication directory sync was checkpointed")
 	}
 	checkpoint, err := files.ReplicationCheckpoint()
-	if err != nil || checkpoint.Index != 0 {
+	if err != nil || checkpoint.Index != 1 {
 		t.Fatalf("failed directory sync advanced checkpoint: %+v, %v", checkpoint, err)
 	}
 	if err := files.Close(); err != nil {
@@ -257,8 +342,224 @@ func TestReplicationApplicationDirectorySyncFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer files.Close()
-	if _, err := files.Get(context.Background(), "graphdb/pages/a"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("failed publication was not rolled back: %v", err)
+	data, err := files.Get(context.Background(), existing)
+	if err != nil || string(data) != "before" {
+		t.Fatalf("rollback did not restore the prior object: %q, %v", data, err)
+	}
+	for _, key := range keys[1:] {
+		if _, err := files.Get(context.Background(), key); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("failed publication left %q: %v", key, err)
+		}
+	}
+}
+
+func TestReplicationApplicationReclaimsPagesAfterCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	files, err := OpenFileStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	const page, state = "graphdb/pages/unreachable", "graphdb/partition/state"
+	at := time.Unix(1, 0)
+	if _, err := files.ApplyReplicated(ctx, 1, "initial", at, func(ctx context.Context) ([]byte, error) {
+		return nil, files.Put(ctx, page, []byte("historical page"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	apply := func(ctx context.Context, fail bool) ([]byte, error) {
+		if err := files.DeferReplicatedPageReclaim(ctx, []string{page}); err != nil {
+			return nil, err
+		}
+		if _, err := files.Get(ctx, page); err != nil {
+			return nil, fmt.Errorf("page disappeared during application: %w", err)
+		}
+		if err := files.PutReplicatedObject(ctx, state, []byte("advanced sweep")); err != nil {
+			return nil, err
+		}
+		if fail {
+			return nil, os.RemoveAll(filepath.Join(root, "graphdb", "partition"))
+		}
+		return nil, nil
+	}
+	_, err = files.ApplyReplicated(ctx, 2, "sweep", at, func(ctx context.Context) ([]byte, error) {
+		return apply(ctx, true)
+	})
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected checkpoint barrier failure: %v", err)
+	}
+	if err := files.Close(); err != nil {
+		t.Fatal(err)
+	}
+	files, err = OpenFileStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	checkpoint, err := files.ReplicationCheckpoint()
+	if err != nil || checkpoint.Index != 1 {
+		t.Fatalf("failed sweep advanced checkpoint: %+v, %v", checkpoint, err)
+	}
+	if _, err := files.ApplyReplicated(ctx, 2, "sweep", at, func(ctx context.Context) ([]byte, error) {
+		return apply(ctx, false)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := files.Get(ctx, page); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("durable sweep left the historical page: %v", err)
+	}
+	if data, err := files.Get(ctx, state); err != nil || string(data) != "advanced sweep" {
+		t.Fatalf("durable sweep state: %q, %v", data, err)
+	}
+}
+
+func TestReplicationRetriesInterruptedLocalPageReclaimBeforeReuse(t *testing.T) {
+	t.Run("materialized", func(t *testing.T) { testInterruptedLocalPageReclaimBeforeReuse(t, false) })
+	t.Run("retained", func(t *testing.T) { testInterruptedLocalPageReclaimBeforeReuse(t, true) })
+}
+
+func testInterruptedLocalPageReclaimBeforeReuse(t *testing.T, retained bool) {
+	t.Helper()
+	root := t.TempDir()
+	open := func() *FileStore {
+		t.Helper()
+		f, err := OpenFileStore(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		return f
+	}
+	ctx, at := t.Context(), time.Unix(1, 0)
+	if retained {
+		ctx = WithCheckpointInReplicationJournal(ctx)
+	}
+	files := open()
+	const page = "graphdb/pages/immutable"
+	if _, err := files.ApplyReplicated(ctx, 1, "seed", at, func(ctx context.Context) ([]byte, error) {
+		return nil, files.Put(ctx, page, []byte("same content"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Make just the local unlink fail after the journal's commit marker.
+	name := filepath.Join(root, page)
+	if err := os.Rename(name, name+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(name, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(name, "busy"), []byte("occupied"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := files.ApplyReplicated(ctx, 2, "sweep", at, func(ctx context.Context) ([]byte, error) {
+		return []byte("swept"), files.DeferReplicatedPageReclaim(ctx, []string{page})
+	})
+	if err == nil {
+		t.Fatal("sweep acknowledged an incomplete local reclaim")
+	}
+	if cp, err := files.ReplicationCheckpoint(); err != nil || cp.Index != 1 {
+		t.Fatalf("checkpoint before local reclaim: %d %v", cp.Index, err)
+	}
+	if err := files.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := OpenFileStore(root); err == nil {
+		f.Close()
+		t.Fatal("reopened with an unfinished local reclaim")
+	}
+	if err := os.Remove(filepath.Join(name, "busy")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(name); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(name+".saved", name); err != nil {
+		t.Fatal(err)
+	}
+	files = open()
+	if _, err := files.Get(ctx, page); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("recovery left an unreachable page: %v", err)
+	}
+	if cp, err := files.ReplicationCheckpoint(); err != nil || cp.Index != 2 || string(cp.Response) != "swept" {
+		t.Fatalf("recovered sweep: %+v %v", cp, err)
+	}
+	if _, err := files.ApplyReplicated(ctx, 3, "reuse-page", at, func(ctx context.Context) ([]byte, error) {
+		return nil, files.Put(ctx, page, []byte("same content"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := files.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := open().Get(ctx, page); err != nil || string(data) != "same content" {
+		t.Fatalf("later publication lost the reused page: %q %v", data, err)
+	}
+}
+
+func TestReplicationRecoversDurableMarkerAcrossCheckpointPublication(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	open := func() *FileStore {
+		t.Helper()
+		files, err := OpenFileStore(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { files.Close() })
+		return files
+	}
+	files := open()
+	dir := filepath.Join(root, replicationDirectory)
+	checkpoint := filepath.Join(dir, "checkpoint.json")
+	pending := filepath.Join(dir, "pending.db")
+	now := time.Unix(1, 0)
+	if _, err := files.ApplyReplicated(ctx, 1, "first", now, func(ctx context.Context) ([]byte, error) {
+		if err := files.PutReplicatedObject(ctx, "graphdb/pages/a", []byte("published")); err != nil {
+			return nil, err
+		}
+		// The journal can commit, but the checkpoint rename will fail.
+		return []byte("first-result"), os.Mkdir(checkpoint, 0o755)
+	}); err == nil {
+		t.Fatal("checkpoint publication failure was acknowledged")
+	}
+	if _, err := files.Get(ctx, "graphdb/pages/a"); err == nil {
+		t.Fatal("replica served reads after checkpoint publication failed")
+	}
+	if err := files.Close(); err != nil {
+		t.Fatal(err)
+	}
+	marker, err := os.ReadFile(pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	for _, resurrect := range []bool{false, true} {
+		if resurrect {
+			// Model a crash that retained an already unlinked journal name.
+			if err := os.WriteFile(pending, marker, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		files = open()
+		data, err := files.Get(ctx, "graphdb/pages/a")
+		if err != nil || string(data) != "published" {
+			t.Fatalf("committed object after reopen: %q %v", data, err)
+		}
+		replay, err := files.ApplyReplicated(ctx, 1, "first", now, func(context.Context) ([]byte, error) {
+			t.Fatal("replayed a committed application")
+			return nil, nil
+		})
+		if err != nil || string(replay) != "first-result" {
+			t.Fatalf("committed result after reopen: %q %v", replay, err)
+		}
+		if err := files.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -586,6 +887,9 @@ func TestReplicationSnapshotValidatesArchiveBeforePublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = target.ApplyReplicated(ctx, 1, "target", time.Unix(1, 0), func(ctx context.Context) ([]byte, error) {
+		if err := target.Put(ctx, "graphdb/data", []byte("previous")); err != nil {
+			return nil, err
+		}
 		return nil, target.Put(ctx, "graphdb/old", []byte("old"))
 	})
 	if err != nil {
@@ -598,11 +902,46 @@ func TestReplicationSnapshotValidatesArchiveBeforePublication(t *testing.T) {
 	if err := target.InstallReplicationSnapshot(ctx, 2, invalid, 1<<20); err == nil {
 		t.Fatal("archive with a corrupt gzip trailer was installed")
 	}
+	badDigest := bytes.Clone(snapshot)
+	badDigest[0] ^= 1
+	if err := target.InstallReplicationSnapshot(ctx, 2, badDigest, 1<<20); err == nil {
+		t.Fatal("archive with a mismatched digest was installed")
+	}
 	if data, err := target.Get(ctx, "graphdb/old"); err != nil || string(data) != "old" {
 		t.Fatalf("rejected snapshot changed live data: %q, %v", data, err)
 	}
-	if err := target.InstallReplicationSnapshot(ctx, 2, snapshot, 1<<20); err != nil {
+	installCtx, cancel := context.WithCancel(ctx)
+	removeListener := target.OnChange(func(key string) {
+		if key == "graphdb/data" {
+			cancel()
+		}
+	})
+	err = target.InstallReplicationSnapshot(installCtx, 2, snapshot, 1<<20)
+	removeListener()
+	cancel()
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted publication: %v", err)
+	}
+	for key, want := range map[string]string{"graphdb/data": "previous", "graphdb/old": "old"} {
+		if data, err := target.Get(ctx, key); err != nil || string(data) != want {
+			t.Fatalf("rollback did not recover %s: %q, %v", key, data, err)
+		}
+	}
+	if checkpoint, err := target.ReplicationCheckpoint(); err != nil || checkpoint.Index != 1 {
+		t.Fatalf("interrupted snapshot changed checkpoint: %+v, %v", checkpoint, err)
+	}
+	var stagedFile os.FileInfo
+	checkStaged := func(ctx context.Context, view ObjectStore) error {
+		var err error
+		stagedFile, err = os.Stat(filepath.Join(view.(*FileStore).root, "graphdb/data"))
+		return err
+	}
+	if err := target.InstallReplicationSnapshotValidated(ctx, 2, bytes.NewReader(snapshot), 1<<20, "", checkStaged); err != nil {
 		t.Fatal(err)
+	}
+	published, err := os.Stat(filepath.Join(root, "graphdb/data"))
+	if err != nil || !os.SameFile(stagedFile, published) {
+		t.Fatalf("snapshot copied the staged file instead of publishing it: %v", err)
 	}
 	if err := target.Close(); err != nil {
 		t.Fatal(err)
@@ -626,6 +965,190 @@ func TestReplicationSnapshotValidatesArchiveBeforePublication(t *testing.T) {
 		if data, err := target.Get(ctx, key); err != nil || string(data) != "saved" {
 			t.Fatalf("snapshot omitted %s: %q, %v", key, data, err)
 		}
+	}
+}
+
+func TestReplicationReadOnlyRejectionKeepsCommittedJournal(t *testing.T) {
+	ctx := t.Context()
+	store, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	const key = "graphdb/object.json"
+	at := time.Unix(1700000000, 0)
+	publish := func(index uint64, value string) {
+		t.Helper()
+		if _, err := store.ApplyReplicated(ctx, index, "publish", at, func(tx context.Context) ([]byte, error) {
+			return nil, store.Put(tx, key, []byte(value))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish(1, "old")
+	open := store.runtime.replicationDB
+	if open == nil {
+		t.Fatal("small committed journal was closed")
+	}
+	rejection := &ReplicationRejectedError{}
+	_, err = store.ApplyReplicated(ctx, 2, "rejected", at, func(tx context.Context) ([]byte, error) {
+		if _, err := store.Get(tx, key); err != nil {
+			return nil, err
+		}
+		return nil, rejection
+	})
+	checkpoint, readErr := store.ReplicationCheckpoint()
+	if err != rejection || readErr != nil || checkpoint.Index != 1 || store.runtime.replicationDB != open {
+		t.Fatalf("rejected read changed the committed journal: checkpoint=%+v, errors=%v, %v", checkpoint, err, readErr)
+	}
+	publish(2, "replacement")
+	if data, err := store.Get(ctx, key); err != nil || string(data) != "replacement" {
+		t.Fatalf("valid retry did not publish: %s (%v)", data, err)
+	}
+}
+
+func TestRetainedReplicationCheckpointMaterializesWhenJournalGrows(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	files, err := OpenFileStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	const small, large = "graphdb/small", "graphdb/large"
+	at := time.Unix(1, 0)
+	if _, err := files.ApplyReplicated(ctx, 1, "seed", at, func(tx context.Context) ([]byte, error) {
+		return nil, files.Put(tx, large, bytes.Repeat([]byte("a"), 2<<20))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	retained := WithCheckpointInReplicationJournal(ctx)
+	if _, err := files.ApplyReplicated(retained, 2, "retain", at, func(tx context.Context) ([]byte, error) {
+		return []byte("retained"), files.Put(tx, small, []byte("original"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rejected := &ReplicationRejectedError{Response: []byte("reject")}
+	if _, err := files.ApplyReplicated(retained, 3, "reject", at, func(context.Context) ([]byte, error) {
+		return nil, rejected
+	}); err != rejected {
+		t.Fatalf("read-only rejection changed: %v", err)
+	}
+	if cp, err := NewFileStore(root).ReplicationCheckpoint(); err != nil || cp.Index != 1 {
+		t.Fatalf("read-only rejection materialized the retained checkpoint: %+v, %v", cp, err)
+	}
+	cp, err := files.ReplicationCheckpoint()
+	if err != nil || cp.Index != 2 || string(cp.Response) != "retained" {
+		t.Fatalf("live retained checkpoint: %+v, %v", cp, err)
+	}
+	if _, err := files.ApplyReplicated(retained, 3, "grow", at, func(tx context.Context) ([]byte, error) {
+		return []byte("materialized"), files.Put(tx, large, []byte("replaced"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if cp, err := NewFileStore(root).ReplicationCheckpoint(); err != nil || cp.Index != 3 || string(cp.Response) != "materialized" {
+		t.Fatalf("oversized journal did not materialize the checkpoint: %+v, %v", cp, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, replicationDirectory, "pending.db")); !os.IsNotExist(err) {
+		t.Fatalf("oversized journal was not removed: %v", err)
+	}
+}
+
+func TestReplicatedDeletionReclaimsEmptyDirectoriesAfterCommit(t *testing.T) {
+	root := t.TempDir()
+	files, err := OpenFileStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	ctx := context.Background()
+	const key = "graphdb/inputs/stage/chunk"
+	const other = "graphdb/inputs/other/chunk"
+	if _, err := files.ApplyReplicated(ctx, 1, "stage", time.Unix(1, 0), func(ctx context.Context) ([]byte, error) {
+		if err := files.Put(ctx, key, []byte("original")); err != nil {
+			return nil, err
+		}
+		return nil, files.Put(ctx, other, []byte("other"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := files.ApplyReplicated(ctx, 2, "rollback", time.Unix(2, 0), func(ctx context.Context) ([]byte, error) {
+		if err := files.Delete(ctx, key); err != nil {
+			return nil, err
+		}
+		return nil, &ReplicationRejectedError{}
+	}); err == nil {
+		t.Fatal("expected rollback")
+	}
+	if data, err := files.Get(ctx, key); err != nil || string(data) != "original" {
+		t.Fatalf("rollback lost the staged input: %q %v", data, err)
+	}
+	if _, err := files.ApplyReplicated(ctx, 2, "complete", time.Unix(2, 0), func(ctx context.Context) ([]byte, error) {
+		return nil, files.Delete(ctx, key)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, filepath.Dir(key))); !os.IsNotExist(err) {
+		t.Fatalf("completed stage still consumes a directory inode: %v", err)
+	}
+	if data, err := files.Get(ctx, other); err != nil || string(data) != "other" {
+		t.Fatalf("directory cleanup affected another stage: %q %v", data, err)
+	}
+}
+
+func TestReplicatedDeletionRetriesDirectoryCleanup(t *testing.T) {
+	root := t.TempDir()
+	files, err := OpenFileStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	keys := make([]string, 16)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("graphdb/retired/%02d/page", i)
+	}
+	if _, err := files.ApplyReplicated(ctx, 1, "prepare", time.Unix(1, 0), func(ctx context.Context) ([]byte, error) {
+		for _, key := range keys {
+			if err := files.Put(ctx, key, []byte("old page")); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var release func()
+	_, err = files.ApplyReplicated(ctx, 2, "delete", time.Unix(2, 0), func(ctx context.Context) ([]byte, error) {
+		for _, key := range keys {
+			if err := files.Delete(ctx, key); err != nil {
+				return nil, err
+			}
+		}
+		// A reader still holds a shared permit when Raft checkpoints the delete.
+		var err error
+		release, err = files.lockDirectoryIO(ctx)
+		return nil, err
+	})
+	cancel()
+	if release != nil {
+		release()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, err := os.Stat(filepath.Join(root, "graphdb", "retired"))
+		if os.IsNotExist(err) {
+			break
+		}
+		if err != nil || time.Now().After(deadline) {
+			t.Fatalf("directory cleanup did not catch up after commit: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

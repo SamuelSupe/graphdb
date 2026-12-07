@@ -1,20 +1,34 @@
 package graph
 
-import "sort"
+import (
+	"cmp"
+	"maps"
+	"slices"
+	"sort"
+)
 
 func (g *Graph) invalidateNeighborOrder(ids ...string) {
 	g.neighborOrderMu.Lock()
 	defer g.neighborOrderMu.Unlock()
+	if len(g.neighborOrder) == 0 {
+		return
+	}
 	for _, id := range ids {
-		for _, direction := range []string{"out", "in", "both"} {
+		for _, direction := range [3]string{"out", "in", "both"} {
 			key := id + "\x00" + direction
-			g.neighborOrderBytes -= int64(len(g.neighborOrder[key])) * 48
-			delete(g.neighborOrder, key)
+			if existing, ok := g.neighborOrder[key]; ok {
+				if g.neighborOrderShared {
+					g.neighborOrder = maps.Clone(g.neighborOrder)
+					g.neighborOrderShared = false
+				}
+				g.neighborOrderBytes = max(0, g.neighborOrderBytes-int64(len(existing))*48)
+				delete(g.neighborOrder, key)
+			}
 		}
 	}
 }
 
-func (g *Graph) sortedNeighborRefs(id, selectedDirection string, charge func() error) ([]neighborRef, error) {
+func (g *Graph) sortedNeighborRefs(id, selectedDirection string, charge func() error) ([]neighborRef, bool, error) {
 	if selectedDirection == "" {
 		selectedDirection = "both"
 	}
@@ -22,11 +36,11 @@ func (g *Graph) sortedNeighborRefs(id, selectedDirection string, charge func() e
 	g.neighborOrderMu.Lock()
 	if refs, ok := g.neighborOrder[key]; ok {
 		g.neighborOrderMu.Unlock()
-		return refs, nil
+		return refs, false, nil
 	}
 	g.neighborOrderMu.Unlock()
-	var refs []neighborRef
-	for _, direction := range []string{"out", "in"} {
+	refs := make([]neighborRef, 0, min(g.NeighborScanSize(id, selectedDirection), 256))
+	for _, direction := range [2]string{"out", "in"} {
 		if selectedDirection != "both" && direction != selectedDirection {
 			continue
 		}
@@ -34,10 +48,10 @@ func (g *Graph) sortedNeighborRefs(id, selectedDirection string, charge func() e
 		if direction == "in" {
 			adjacency = g.in
 		}
-		for edgeID := range adjacency.At(id) {
+		for edgeID := range adjacency.At(id).Keys() {
 			if charge != nil {
 				if err := charge(); err != nil {
-					return nil, err
+					return nil, true, err
 				}
 			}
 			edge := g.Edges.At(edgeID)
@@ -48,56 +62,69 @@ func (g *Graph) sortedNeighborRefs(id, selectedDirection string, charge func() e
 			refs = append(refs, neighborRef{edgeID: edgeID, entityID: endpoint, direction: direction})
 		}
 	}
-	sort.Slice(refs, func(i, j int) bool {
-		if refs[i].edgeID != refs[j].edgeID {
-			return refs[i].edgeID < refs[j].edgeID
-		}
-		if refs[i].entityID != refs[j].entityID {
-			return refs[i].entityID < refs[j].entityID
-		}
-		return refs[i].direction < refs[j].direction
-	})
+	slices.SortFunc(refs, compareNeighborRef)
 	g.neighborOrderMu.Lock()
 	defer g.neighborOrderMu.Unlock()
 	if existing, ok := g.neighborOrder[key]; ok {
-		return existing, nil
+		return existing, true, nil
 	}
 	// Bound both retained adjacency memory and the map copied by a commit.
 	bytes := int64(len(refs)) * 48
 	if bytes > 32<<20 {
-		return refs, nil
+		return refs, true, nil
 	}
-	for len(g.neighborOrder) >= 256 || g.neighborOrderBytes+bytes > 32<<20 {
-		for key, old := range g.neighborOrder {
-			g.neighborOrderBytes -= int64(len(old)) * 48
-			delete(g.neighborOrder, key)
+	if g.neighborOrder == nil {
+		g.neighborOrder = map[string][]neighborRef{}
+		g.neighborOrderShared = false
+	} else if g.neighborOrderShared {
+		g.neighborOrder = maps.Clone(g.neighborOrder)
+		g.neighborOrderShared = false
+	}
+	for len(g.neighborOrder) > 0 && (len(g.neighborOrder) >= 256 || g.neighborOrderBytes+bytes > 32<<20) {
+		for oldKey, old := range g.neighborOrder {
+			g.neighborOrderBytes = max(0, g.neighborOrderBytes-int64(len(old))*48)
+			delete(g.neighborOrder, oldKey)
 			break
 		}
 	}
 	g.neighborOrderBytes += bytes
-	if g.neighborOrder == nil {
-		g.neighborOrder = map[string][]neighborRef{}
-	}
 	g.neighborOrder[key] = refs
-	return refs, nil
+	return refs, true, nil
+}
+
+func compareNeighborRef(a, b neighborRef) int {
+	if c := cmp.Compare(a.edgeID, b.edgeID); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.entityID, b.entityID); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.direction, b.direction)
 }
 
 // VisitNeighborsByEdgeID seeks the immutable adjacency order. Building a cold
 // order charges every edge once; subsequent pages charge only their candidates.
 func (g *Graph) VisitNeighborsByEdgeID(id, direction string, types map[string]struct{}, kinds []string, impact bool, startEdgeID string, charge func() error, visit func(Neighbor) (bool, error)) error {
-	refs, err := g.sortedNeighborRefs(id, direction, charge)
+	return g.visitNeighborsByEdgeID(id, direction, types, kinds, impact, startEdgeID, charge, true, visit)
+}
+
+// VisitNeighborsByEdgeIDBorrowed visits neighbors in edge-ID order without
+// deep-copying entities or edges. Callers must copy any retained values.
+func (g *Graph) VisitNeighborsByEdgeIDBorrowed(id, direction string, types map[string]struct{}, kinds []string, impact bool, startEdgeID string, charge func() error, visit func(Neighbor) (bool, error)) error {
+	return g.visitNeighborsByEdgeID(id, direction, types, kinds, impact, startEdgeID, charge, false, visit)
+}
+
+func (g *Graph) visitNeighborsByEdgeID(id, direction string, types map[string]struct{}, kinds []string, impact bool, startEdgeID string, charge func() error, copyItems bool, visit func(Neighbor) (bool, error)) error {
+	refs, built, err := g.sortedNeighborRefs(id, direction, charge)
 	if err != nil {
 		return err
 	}
 	start := sort.Search(len(refs), func(i int) bool { return refs[i].edgeID >= startEdgeID })
 	for _, ref := range refs[start:] {
-		if charge != nil {
+		if !built && charge != nil {
 			if err := charge(); err != nil {
 				return err
 			}
-		}
-		if direction != "" && direction != "both" && ref.direction != direction {
-			continue
 		}
 		edge, ok := g.Edges.Get(ref.edgeID)
 		if !ok || !neighborRelationAllowed(edge.Type, types) || !neighborImpactAllowed(g, edge.Type, ref.direction, impact) {
@@ -107,7 +134,11 @@ func (g *Graph) VisitNeighborsByEdgeID(id, direction string, types map[string]st
 		if !ok || !neighborKindAllowed(entity.Kind, kinds) {
 			continue
 		}
-		more, err := visit(Neighbor{Entity: copyEntity(entity), Edge: copyEdge(edge), Direction: ref.direction})
+		if copyItems {
+			entity = copyEntity(entity)
+			edge = copyEdge(edge)
+		}
+		more, err := visit(Neighbor{Entity: entity, Edge: edge, Direction: ref.direction})
 		if err != nil || !more {
 			return err
 		}

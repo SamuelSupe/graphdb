@@ -19,6 +19,7 @@ import (
 type apiClient struct {
 	baseURL                string
 	tenant                 string
+	timeout                time.Duration
 	allowWriteBackpressure bool
 	http                   *http.Client
 }
@@ -34,10 +35,14 @@ func newClient(baseURL string, tenant string, timeout time.Duration) *apiClient 
 	if timeout <= 0 {
 		timeout = 2 * time.Minute
 	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 128
+	transport.MaxIdleConnsPerHost = 64
 	return &apiClient{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		tenant:  tenant,
-		http:    &http.Client{Timeout: timeout},
+		timeout: timeout,
+		http:    &http.Client{Transport: transport},
 	}
 }
 
@@ -119,7 +124,7 @@ func (c *apiClient) rebuildIndexes(ctx context.Context, metrics *registry, timeo
 		_, err := c.do(ctx, metrics, "rebuild-indexes", http.MethodPost, "/v1/indexes/rebuild", nil, http.StatusOK)
 		return err
 	}
-	child, cancel := context.WithTimeout(context.Background(), timeout)
+	child, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	_, err := c.do(child, metrics, "rebuild-indexes", http.MethodPost, "/v1/indexes/rebuild", nil, http.StatusOK)
 	return err
@@ -150,6 +155,11 @@ func (c *apiClient) doWithHeaders(ctx context.Context, metrics *registry, name s
 }
 
 func (c *apiClient) request(ctx context.Context, method string, path string, body any, headers map[string]string) (apiResponse, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline && c.timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.timeout)
+		defer cancel()
+	}
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)

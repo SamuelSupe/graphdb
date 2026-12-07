@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -73,7 +74,33 @@ func (s *TenantStore) prefetchGCListing(ctx context.Context, tenantID string, op
 		ctx = context.WithValue(ctx, gcIndexListingKey{}, indexListing)
 	}
 	page := gcListing{after: request.after, limit: request.limit}
-	page.items, page.next, err = listObjectPage(options.candidateListingContext(ctx), s.Objects, request.prefix, request.after, request.limit)
+	listCtx := options.candidateListingContext(ctx)
+	if request.prefix == s.snapshotPrefix(tenantID) {
+		// Retention needs enough real snapshot anchors to make progress. Other
+		// files in a page do not count towards the retention lookahead.
+		after := request.after
+		for {
+			var items []ObjectInfo
+			items, page.next, err = listObjectPage(listCtx, s.Objects, request.prefix, after, request.limit)
+			reachedSharded := false
+			for _, item := range items {
+				if strings.HasPrefix(item.Key, request.prefix+"sharded/") {
+					page.items = append(page.items, item)
+					reachedSharded = true
+					break
+				}
+				if _, ok := snapshotIdentityFromKey(item.Key); ok {
+					page.items = append(page.items, item)
+				}
+			}
+			if err != nil || reachedSharded || page.next == "" || len(page.items) > max(1, options.KeepSnapshots) {
+				break
+			}
+			after = page.next
+		}
+	} else {
+		page.items, page.next, err = listObjectPage(listCtx, s.Objects, request.prefix, request.after, request.limit)
+	}
 	if err != nil {
 		return err
 	}

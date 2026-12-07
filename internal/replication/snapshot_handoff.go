@@ -12,6 +12,7 @@ func (n *Node) recordSnapshotFailure(err error, index uint64) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.snapshotFailure = err
+	n.snapshotFailed.Store(err != nil)
 	if err == nil {
 		n.snapshotFailureIndex = 0
 		n.snapshotFailedSince = time.Time{}
@@ -101,7 +102,7 @@ func (n *Node) handoffSnapshotLeadership(now time.Time) {
 			return
 		}
 		ctx, cancel = context.WithTimeout(n.ctx, timeout)
-		_ = n.transferLeadership(ctx, id)
+		_ = n.transferLeadership(ctx, id, false)
 		cancel()
 		return
 	}

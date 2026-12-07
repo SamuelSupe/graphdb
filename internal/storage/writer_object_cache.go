@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"context"
 	"errors"
+	"hash/maphash"
 	"sort"
 	"strings"
 	"sync"
@@ -22,7 +23,11 @@ type WriterObjectCache struct {
 	maxKeys     int
 	negativeTTL time.Duration
 
-	mu           sync.Mutex
+	mu   sync.Mutex
+	seed maphash.Seed
+	// Bounded generations fence slow fills without retaining every key ever written.
+	generations  [4096]uint64
+	listFills    map[string]*writerListFill
 	bytes        int64
 	listBytes    int64
 	objects      map[string]*writerObjectEntry
@@ -47,8 +52,13 @@ type writerObjectEntry struct {
 type writerListEntry struct {
 	prefix string
 	items  map[string]ObjectInfo
+	sorted []ObjectInfo
 	size   int64
 	elem   *list.Element
+}
+
+type writerListFill struct {
+	readers int
 }
 
 func NewWriterObjectCache(inner ObjectStore, cfg WriterObjectCacheConfig) *WriterObjectCache {
@@ -69,12 +79,14 @@ func NewWriterObjectCache(inner ObjectStore, cfg WriterObjectCacheConfig) *Write
 	}
 	return &WriterObjectCache{
 		Inner:        inner,
+		seed:         maphash.MakeSeed(),
 		maxBytes:     cfg.MaxBytes,
 		maxKeys:      cfg.MaxKeys,
 		negativeTTL:  cfg.NegativeTTL,
 		objects:      map[string]*writerObjectEntry{},
 		objectLRU:    list.New(),
 		lists:        map[string]*writerListEntry{},
+		listFills:    map[string]*writerListFill{},
 		listLRU:      list.New(),
 		maxListItems: maxListItems,
 	}
@@ -110,15 +122,16 @@ func (s *WriterObjectCache) Get(ctx context.Context, key string) (result []byte,
 	if data, hit, err := s.getData(key); hit || err != nil {
 		return data, err
 	}
+	generation := s.generation(key)
 	data, err := s.Inner.Get(ctx, key)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			s.cacheNegative(key)
+			s.fillObject(key, generation, writerObjectEntry{negative: true})
 		}
 		return nil, err
 	}
-	s.cachePositive(key, data, ObjectMeta{Key: key}, false)
-	return append([]byte(nil), data...), nil
+	s.fillObject(key, generation, writerObjectEntry{data: data, hasData: true})
+	return data, nil
 }
 
 func (s *WriterObjectCache) GetWithMeta(ctx context.Context, key string) (result []byte, resultMeta ObjectMeta, err error) {
@@ -129,15 +142,16 @@ func (s *WriterObjectCache) GetWithMeta(ctx context.Context, key string) (result
 	if data, meta, hit, err := s.getDataWithMeta(key); hit || err != nil {
 		return data, meta, err
 	}
+	generation := s.generation(key)
 	data, meta, err := s.Inner.GetWithMeta(ctx, key)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			s.cacheNegative(key)
+			s.fillObject(key, generation, writerObjectEntry{negative: true})
 		}
 		return nil, ObjectMeta{Key: key}, err
 	}
-	s.cachePositive(key, data, meta, true)
-	return append([]byte(nil), data...), meta, nil
+	s.fillObject(key, generation, writerObjectEntry{data: data, hasData: true, meta: meta, hasMeta: true})
+	return data, meta, nil
 }
 
 func (s *WriterObjectCache) Head(ctx context.Context, key string) (result ObjectMeta, err error) {
@@ -148,6 +162,7 @@ func (s *WriterObjectCache) Head(ctx context.Context, key string) (result Object
 	if meta, hit, err := s.getMeta(key); hit || err != nil {
 		return meta, err
 	}
+	generation := s.generation(key)
 	var meta ObjectMeta
 	if head, ok := s.Inner.(objectHeadStore); ok {
 		meta, err = head.Head(ctx, key)
@@ -156,55 +171,66 @@ func (s *WriterObjectCache) Head(ctx context.Context, key string) (result Object
 	}
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			s.cacheNegative(key)
+			s.fillObject(key, generation, writerObjectEntry{negative: true})
 		}
 		return ObjectMeta{Key: key}, err
 	}
-	s.cacheMeta(key, meta)
+	s.fillObject(key, generation, writerObjectEntry{meta: meta, hasMeta: true})
 	return meta, nil
 }
 
+type writerObjectCacheMutationKey struct{}
+
+func (s *WriterObjectCache) withMutationContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, writerObjectCacheMutationKey{}, s)
+}
+
 func (s *WriterObjectCache) Put(ctx context.Context, key string, data []byte) error {
-	if err := s.Inner.Put(ctx, key, data); err != nil {
+	generation := s.generation(key)
+	if err := s.Inner.Put(s.withMutationContext(ctx), key, data); err != nil {
+		s.invalidateKey(key)
 		s.invalidateMutation(key)
 		return err
 	}
 	// Put does not return the store ETag. Keep cached bytes but do not synthesize
 	// metadata that may later be used as an If-Match value.
-	s.cachePositive(key, data, ObjectMeta{Key: key}, false)
-	s.updateCachedLists(key, ObjectInfo{Key: key, Size: int64(len(data))}, false)
+	s.finishMutation(key, generation, data, ObjectMeta{Key: key}, false, false)
 	return nil
 }
 
 func (s *WriterObjectCache) PutConditional(ctx context.Context, key string, data []byte, condition PutCondition) (ObjectMeta, error) {
-	meta, err := s.Inner.PutConditional(ctx, key, data, condition)
+	generation := s.generation(key)
+	meta, err := s.Inner.PutConditional(s.withMutationContext(ctx), key, data, condition)
 	if err != nil {
 		s.invalidateMutation(key)
 		return meta, err
 	}
-	s.cachePositive(key, data, meta, true)
-	s.updateCachedLists(key, ObjectInfo{Key: key, Size: int64(len(data)), ETag: meta.ETag}, false)
+	s.finishMutation(key, generation, data, meta, true, false)
 	return meta, nil
 }
 
 func (s *WriterObjectCache) Delete(ctx context.Context, key string) error {
-	if err := s.Inner.Delete(ctx, key); err != nil {
+	generation := s.generation(key)
+	if err := s.Inner.Delete(s.withMutationContext(ctx), key); err != nil {
+		s.invalidateKey(key)
 		s.invalidateMutation(key)
 		return err
 	}
-	s.cacheNegative(key)
-	s.updateCachedLists(key, ObjectInfo{Key: key}, true)
+	s.finishMutation(key, generation, nil, ObjectMeta{}, false, true)
 	return nil
 }
 
 func (s *WriterObjectCache) DeleteConditional(ctx context.Context, key string, condition PutCondition) error {
-	err := s.Inner.DeleteConditional(ctx, key, condition)
+	generation := s.generation(key)
+	err := s.Inner.DeleteConditional(s.withMutationContext(ctx), key, condition)
 	if err != nil {
 		s.invalidateMutation(key)
 		return err
 	}
-	s.cacheNegative(key)
-	s.updateCachedLists(key, ObjectInfo{Key: key}, true)
+	s.finishMutation(key, generation, nil, ObjectMeta{}, false, true)
 	return nil
 }
 
@@ -214,24 +240,31 @@ func (s *WriterObjectCache) List(ctx context.Context, prefix string) (result []O
 		return nil, err
 	}
 	cacheable := prefix == "" || strings.HasSuffix(prefix, "/")
+	var fill *writerListFill
 	if cacheable {
-		if items, ok := s.cachedList(prefix); ok {
-			return items, nil
+		var cached []ObjectInfo
+		var ok bool
+		if cached, fill, ok = s.cachedList(prefix); ok {
+			return cached, nil
+		}
+		if fill != nil {
+			defer s.releaseListFill(prefix, fill)
 		}
 	}
 	items, err := s.Inner.List(ctx, prefix)
 	if err != nil {
 		return nil, err
 	}
-	if cacheable {
-		s.cacheList(prefix, items)
-	}
+	s.cacheList(prefix, items, fill)
 	return cloneObjectInfos(items), nil
 }
 
 func (s *WriterObjectCache) ClearPrefix(prefix string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for i := range s.generations {
+		s.generations[i]++
+	}
 	for key := range s.objects {
 		if strings.HasPrefix(key, prefix) {
 			s.removeObjectLocked(key)
@@ -240,6 +273,11 @@ func (s *WriterObjectCache) ClearPrefix(prefix string) {
 	for cachedPrefix := range s.lists {
 		if strings.HasPrefix(cachedPrefix, prefix) || strings.HasPrefix(prefix, cachedPrefix) {
 			s.removeListLocked(cachedPrefix)
+		}
+	}
+	for fillingPrefix := range s.listFills {
+		if strings.HasPrefix(fillingPrefix, prefix) || strings.HasPrefix(prefix, fillingPrefix) {
+			delete(s.listFills, fillingPrefix)
 		}
 	}
 }
@@ -268,6 +306,55 @@ func (s *WriterObjectCache) getData(key string) ([]byte, bool, error) {
 	data := entry.data
 	s.mu.Unlock()
 	return append([]byte(nil), data...), true, nil
+}
+
+// getReadOnlyData returns the immutable cached byte slice without cloning.
+// Callers must never mutate the returned slice.
+func (s *WriterObjectCache) getReadOnlyData(key string) ([]byte, bool, error) {
+	now := time.Now()
+	s.mu.Lock()
+	entry, ok := s.objects[key]
+	if !ok {
+		s.mu.Unlock()
+		return nil, false, nil
+	}
+	if entry.negative {
+		if s.negativeExpiredLocked(key, entry, now) {
+			s.mu.Unlock()
+			return nil, false, nil
+		}
+		s.mu.Unlock()
+		return nil, true, ErrNotFound
+	}
+	if !entry.hasData {
+		s.mu.Unlock()
+		return nil, false, nil
+	}
+	s.objectLRU.MoveToFront(entry.elem)
+	data := entry.data
+	s.mu.Unlock()
+	return data, true, nil
+}
+
+func (s *WriterObjectCache) getCachedExists(key string) (exists bool, hit bool) {
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.objects[key]
+	if !ok {
+		return false, false
+	}
+	if entry.negative {
+		if s.negativeExpiredLocked(key, entry, now) {
+			return false, false
+		}
+		return false, true
+	}
+	if !entry.hasData && !entry.hasMeta {
+		return false, false
+	}
+	s.objectLRU.MoveToFront(entry.elem)
+	return true, true
 }
 
 func (s *WriterObjectCache) getDataWithMeta(key string) ([]byte, ObjectMeta, bool, error) {
@@ -317,27 +404,115 @@ func (s *WriterObjectCache) getMeta(key string) (ObjectMeta, bool, error) {
 	return entry.meta, true, nil
 }
 
-func (s *WriterObjectCache) cachedList(prefix string) ([]ObjectInfo, bool) {
+func (s *WriterObjectCache) cachedList(prefix string) ([]ObjectInfo, *writerListFill, bool) {
 	s.mu.Lock()
 	entry, ok := s.lists[prefix]
 	if !ok {
+		var fill *writerListFill
+		if s.maxListItems > 0 {
+			fill = s.listFills[prefix]
+			if fill == nil {
+				fill = &writerListFill{}
+				s.listFills[prefix] = fill
+			}
+			fill.readers++
+		}
 		s.mu.Unlock()
-		return nil, false
+		return nil, fill, false
 	}
 	s.listLRU.MoveToFront(entry.elem)
-	items := make([]ObjectInfo, 0, len(entry.items))
-	for _, item := range entry.items {
-		items = append(items, item)
+	if entry.sorted == nil {
+		sorted := make([]ObjectInfo, 0, len(entry.items))
+		for _, item := range entry.items {
+			sorted = append(sorted, item)
+		}
+		sort.Slice(sorted, func(i, j int) bool { return sorted[i].Key < sorted[j].Key })
+		entry.sorted = sorted
 	}
+	items := append([]ObjectInfo(nil), entry.sorted...)
 	s.mu.Unlock()
-	sort.Slice(items, func(i, j int) bool { return items[i].Key < items[j].Key })
-	return items, true
+	return items, nil, true
 }
 
-func (s *WriterObjectCache) cachePositive(key string, data []byte, meta ObjectMeta, hasMeta bool) {
-	data = append([]byte(nil), data...)
+func (s *WriterObjectCache) releaseListFill(prefix string, fill *writerListFill) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.listFills[prefix] == fill {
+		fill.readers--
+		if fill.readers == 0 {
+			delete(s.listFills, prefix)
+		}
+	}
+}
+
+func (s *WriterObjectCache) generationSlot(key string) *uint64 {
+	return &s.generations[maphash.String(s.seed, key)&(uint64(len(s.generations))-1)]
+}
+
+func (s *WriterObjectCache) generation(key string) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return *s.generationSlot(key)
+}
+
+func (s *WriterObjectCache) cacheableData(data []byte) bool {
+	return s.maxKeys > 0 && (s.maxBytes == 0 || int64(len(data)) <= s.maxBytes)
+}
+
+func (s *WriterObjectCache) fillObject(key string, generation uint64, entry writerObjectEntry) {
+	cacheable := !entry.hasData || s.cacheableData(entry.data)
+	if entry.hasData && cacheable {
+		entry.data = append([]byte(nil), entry.data...)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if *s.generationSlot(key) != generation {
+		return
+	}
+	switch {
+	case !cacheable:
+		s.removeObjectLocked(key)
+	case entry.negative && s.negativeTTL <= 0:
+		s.removeObjectLocked(key)
+		s.removeKeyFromCachedListsLocked(key)
+	case entry.negative:
+		s.cacheNegativeLocked(key)
+		s.removeKeyFromCachedListsLocked(key)
+	case entry.hasData:
+		s.cachePositiveLocked(key, entry.data, entry.meta, entry.hasMeta)
+	default:
+		s.cacheMetaLocked(key, entry.meta)
+	}
+}
+
+func (s *WriterObjectCache) finishMutation(key string, generation uint64, data []byte, meta ObjectMeta, hasMeta, deleted bool) {
+	size := int64(len(data))
+	cacheable := s.cacheableData(data)
+	if cacheable {
+		data = append([]byte(nil), data...)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	slot := s.generationSlot(key)
+	previous := *slot
+	*slot++
+	if previous != generation {
+		// Concurrent completions can arrive in a different order than the durable writes.
+		s.invalidateKeyLocked(key)
+		return
+	}
+	switch {
+	case deleted:
+		s.cacheNegativeLocked(key)
+	case cacheable:
+		s.cachePositiveLocked(key, data, meta, hasMeta)
+	default:
+		s.removeObjectLocked(key)
+	}
+	s.updateCachedListsLocked(key, ObjectInfo{Key: key, Size: size, ETag: meta.ETag}, deleted)
+}
+
+func (s *WriterObjectCache) cachePositiveLocked(key string, data []byte, meta ObjectMeta, hasMeta bool) {
 	entry := s.ensureObjectEntryLocked(key)
 	s.bytes -= entry.size
 	entry.data = data
@@ -353,10 +528,32 @@ func (s *WriterObjectCache) cachePositive(key string, data []byte, meta ObjectMe
 	s.evictListsLocked()
 }
 
-func (s *WriterObjectCache) cacheMeta(key string, meta ObjectMeta) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *WriterObjectCache) removeKeyFromCachedListsLocked(key string) {
+	for _, prefix := range writerObjectListPrefixes(key) {
+		entry := s.lists[prefix]
+		if entry == nil {
+			continue
+		}
+		if before, existed := entry.items[key]; existed {
+			delete(entry.items, key)
+			entry.sorted = nil
+			delta := writerObjectInfoCacheSize(before)
+			entry.size -= delta
+			s.listBytes -= delta
+			delete(s.listFills, prefix)
+		}
+	}
+}
+
+func (s *WriterObjectCache) cacheMetaLocked(key string, meta ObjectMeta) {
 	entry := s.ensureObjectEntryLocked(key)
+	// Head and Get may have observed different revisions of the object.
+	if entry.hasData && (!entry.hasMeta || entry.meta.ETag != meta.ETag) {
+		s.bytes -= entry.size
+		entry.data = nil
+		entry.size = 0
+		entry.hasData = false
+	}
 	entry.meta = normalizeObjectMeta(key, meta)
 	entry.hasMeta = true
 	entry.negative = false
@@ -365,13 +562,11 @@ func (s *WriterObjectCache) cacheMeta(key string, meta ObjectMeta) {
 	s.evictObjectsLocked()
 }
 
-func (s *WriterObjectCache) cacheNegative(key string) {
+func (s *WriterObjectCache) cacheNegativeLocked(key string) {
 	if s.negativeTTL <= 0 {
-		s.invalidateKey(key)
+		s.removeObjectLocked(key)
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	entry := s.ensureObjectEntryLocked(key)
 	s.bytes -= entry.size
 	entry.data = nil
@@ -385,8 +580,8 @@ func (s *WriterObjectCache) cacheNegative(key string) {
 	s.evictObjectsLocked()
 }
 
-func (s *WriterObjectCache) cacheList(prefix string, items []ObjectInfo) {
-	if s.maxListItems == 0 {
+func (s *WriterObjectCache) cacheList(prefix string, items []ObjectInfo, fill *writerListFill) {
+	if fill == nil {
 		return
 	}
 	itemMap := make(map[string]ObjectInfo, len(items))
@@ -400,6 +595,10 @@ func (s *WriterObjectCache) cacheList(prefix string, items []ObjectInfo) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.listFills[prefix] != fill {
+		return
+	}
+	delete(s.listFills, prefix)
 	entry := s.lists[prefix]
 	if entry == nil {
 		entry = &writerListEntry{prefix: prefix, elem: s.listLRU.PushFront(prefix)}
@@ -409,15 +608,15 @@ func (s *WriterObjectCache) cacheList(prefix string, items []ObjectInfo) {
 		s.listLRU.MoveToFront(entry.elem)
 	}
 	entry.items = itemMap
+	entry.sorted = nil
 	entry.size = size
 	s.listBytes += size
 	s.evictListsLocked()
 }
 
-func (s *WriterObjectCache) updateCachedLists(key string, info ObjectInfo, deleted bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *WriterObjectCache) updateCachedListsLocked(key string, info ObjectInfo, deleted bool) {
 	for _, prefix := range writerObjectListPrefixes(key) {
+		delete(s.listFills, prefix)
 		entry := s.lists[prefix]
 		if entry == nil {
 			continue
@@ -426,12 +625,14 @@ func (s *WriterObjectCache) updateCachedLists(key string, info ObjectInfo, delet
 		if deleted {
 			delete(entry.items, key)
 			if existed {
+				entry.sorted = nil
 				delta := writerObjectInfoCacheSize(before)
 				entry.size -= delta
 				s.listBytes -= delta
 			}
 		} else {
 			entry.items[key] = info
+			entry.sorted = nil
 			delta := writerObjectInfoCacheSize(info)
 			if existed {
 				delta -= writerObjectInfoCacheSize(before)
@@ -446,24 +647,17 @@ func (s *WriterObjectCache) updateCachedLists(key string, info ObjectInfo, delet
 func (s *WriterObjectCache) invalidateKey(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	*s.generationSlot(key)++
+	s.invalidateKeyLocked(key)
+}
+
+func (s *WriterObjectCache) invalidateKeyLocked(key string) {
 	s.removeObjectLocked(key)
 	for _, prefix := range writerObjectListPrefixes(key) {
+		delete(s.listFills, prefix)
 		if s.lists[prefix] != nil {
 			s.removeListLocked(prefix)
 		}
-	}
-}
-
-// invalidateMutation discards both the object and related list entries after a
-// failed mutation. A timeout or transport error does not prove that the remote
-// store rejected the mutation, so neither the old object nor an incrementally
-// edited list is safe to retain.
-func (s *WriterObjectCache) invalidateMutation(key string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.removeObjectLocked(key)
-	for _, prefix := range writerObjectListPrefixes(key) {
-		s.removeListLocked(prefix)
 	}
 }
 
@@ -580,5 +774,18 @@ func cloneObjectInfos(items []ObjectInfo) []ObjectInfo {
 func (s *TenantStore) clearWriterObjectKey(key string) {
 	if cache := FindWriterObjectCache(s.Objects); cache != nil {
 		cache.invalidateKey(key)
+	}
+}
+
+// invalidateMutation discards both the object and related list entries after a
+// failed mutation. A timeout or transport error does not prove that the remote
+// store rejected the mutation, so neither the old object nor an incrementally
+// edited list is safe to retain.
+func (s *WriterObjectCache) invalidateMutation(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.removeObjectLocked(key)
+	for _, prefix := range writerObjectListPrefixes(key) {
+		s.removeListLocked(prefix)
 	}
 }

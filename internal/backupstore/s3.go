@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -20,6 +21,8 @@ import (
 
 var ErrNotFound = errors.New("object backup not found")
 
+var bucketNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+
 type Config struct {
 	Bucket, Prefix, Endpoint, Region           string
 	AccessKeyID, SecretAccessKey, SessionToken string
@@ -33,7 +36,7 @@ func (c Config) Validate() error {
 		}
 		return nil
 	}
-	if !regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`).MatchString(c.Bucket) || strings.Contains(c.Bucket, "..") {
+	if !bucketNamePattern.MatchString(c.Bucket) || strings.Contains(c.Bucket, "..") {
 		return fmt.Errorf("invalid GRAPHDB_BACKUP_S3_BUCKET")
 	}
 	if c.Prefix != strings.Trim(c.Prefix, "/") || strings.ContainsAny(c.Prefix, "\\\x00\r\n") {
@@ -86,13 +89,25 @@ func New(ctx context.Context, c Config) (*Repository, error) {
 	if c.Bucket == "" {
 		return nil, nil
 	}
-	region := c.Region
-	if region == "" {
-		region = "us-east-1"
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: 2 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
 	}
 	opts := []func(*awsconfig.LoadOptions) error{
-		awsconfig.WithRegion(region),
-		awsconfig.WithHTTPClient(&http.Client{Timeout: 5 * time.Minute}),
+		awsconfig.WithHTTPClient(&http.Client{Transport: transport}),
+	}
+	if c.Region != "" {
+		opts = append(opts, awsconfig.WithRegion(c.Region))
 	}
 	if c.AccessKeyID != "" {
 		opts = append(opts, awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(c.AccessKeyID, c.SecretAccessKey, c.SessionToken)))
@@ -100,6 +115,9 @@ func New(ctx context.Context, c Config) (*Repository, error) {
 	config, err := awsconfig.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
 		return nil, err
+	}
+	if config.Region == "" {
+		config.Region = "us-east-1"
 	}
 	client := s3.NewFromConfig(config, func(o *s3.Options) {
 		o.UsePathStyle = c.PathStyle

@@ -21,6 +21,7 @@ import (
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/query"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
+	sdk "gitlab.jiagouyun.com/guance/graphdb/sdk/go/graphdb"
 )
 
 func TestEntityHTTPResponsesPreserveJSON(t *testing.T) {
@@ -175,20 +176,6 @@ func TestHTTPCompactRejectsWhenMaintenanceCapacityIsBusy(t *testing.T) {
 		rr.Header().Get("Retry-After") == "" ||
 		!strings.Contains(rr.Body.String(), `"code":"maintenance_task_running"`) {
 		t.Fatalf("compact busy = %d headers=%#v body=%s", rr.Code, rr.Header(), rr.Body.String())
-	}
-}
-
-func TestHTTPPprofEnabledOnAdminHandler(t *testing.T) {
-	handler := (&Server{Mode: "all"}).AdminHandler(true)
-	heap := httptest.NewRecorder()
-	handler.ServeHTTP(heap, httptest.NewRequest(http.MethodGet, "/debug/pprof/heap?debug=1", nil))
-	if heap.Code != http.StatusOK || !strings.Contains(heap.Body.String(), "heap profile:") {
-		t.Fatalf("pprof heap status=%d body=%s", heap.Code, heap.Body.String())
-	}
-	symbol := httptest.NewRecorder()
-	handler.ServeHTTP(symbol, httptest.NewRequest(http.MethodPost, "/debug/pprof/symbol", strings.NewReader("")))
-	if symbol.Code != http.StatusOK {
-		t.Fatalf("pprof symbol status=%d, want 200", symbol.Code)
 	}
 }
 
@@ -1420,7 +1407,14 @@ func TestHTTPQueryStreamStopsOnEncoderError(t *testing.T) {
 	req.Header.Set("X-Tenant-ID", "tenant-a")
 	req.Header.Set("Content-Type", "application/json")
 	rr := &failingResponseWriter{header: http.Header{}, failOnWrite: 2}
-	handler.ServeHTTP(rr, req)
+	func() {
+		defer func() {
+			if failure := recover(); failure != http.ErrAbortHandler {
+				t.Fatalf("stream termination = %v", failure)
+			}
+		}()
+		handler.ServeHTTP(rr, req)
+	}()
 	if rr.writes != 2 {
 		t.Fatalf("writes = %d, want stop after first encoder error", rr.writes)
 	}
@@ -1504,59 +1498,6 @@ func TestHTTPQueryRejectsScalarInFilter(t *testing.T) {
 	})
 	if rr.Code != http.StatusUnprocessableEntity || !strings.Contains(rr.Body.String(), "in filter value must be an array") {
 		t.Fatalf("scalar in filter = %d body=%s", rr.Code, rr.Body.String())
-	}
-}
-
-func TestHTTPQueryEmptyGraphWithIndexDefinitionsReturnsZeroAggregates(t *testing.T) {
-	ctx := context.Background()
-	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
-	ciTypes := make([]graph.CIType, 15)
-	for index := range ciTypes {
-		ciTypes[index] = graph.CIType{
-			Name: fmt.Sprintf("kind-%d", index),
-			Fields: map[string]graph.FieldSpec{
-				"name": {Type: "string", Indexed: true},
-			},
-		}
-	}
-	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
-		UpsertCITypes: ciTypes,
-	}, storage.CommitOptions{}); err != nil {
-		t.Fatalf("commit types: %v", err)
-	}
-	catalog, err := store.RebuildIndexes(ctx, "tenant-a")
-	if err != nil {
-		t.Fatalf("rebuild indexes: %v", err)
-	}
-	manifest, err := store.CurrentManifest(ctx, "tenant-a")
-	if err != nil {
-		t.Fatalf("current manifest: %v", err)
-	}
-	if catalog.Version != manifest.Version || len(catalog.Indexes) != 15 || len(catalog.EntityPages) != 0 {
-		t.Fatalf("catalog = %#v, manifest version = %d", catalog, manifest.Version)
-	}
-
-	handler := (&Server{Store: store, Mode: "all"}).Handler()
-	rr := serveJSON(handler, http.MethodPost, "/v1/query", "tenant-a", query.Request{
-		Op: "match",
-		Aggregate: []query.Aggregation{
-			{Name: "catalog_total", Op: "count"},
-			{Name: "catalog_by_kind", Op: "count_by", Field: "kind"},
-		},
-	})
-	if rr.Code != http.StatusOK {
-		t.Fatalf("query status = %d body=%s", rr.Code, rr.Body.String())
-	}
-	var response query.Response
-	if err := json.Unmarshal(rr.Body.Bytes(), &response); err != nil {
-		t.Fatalf("decode response: %v", err)
-	}
-	if len(response.Results) != 0 || response.Aggregates["catalog_total"] != float64(0) {
-		t.Fatalf("response = %#v, want empty results and zero count", response)
-	}
-	byKind, ok := response.Aggregates["catalog_by_kind"].(map[string]any)
-	if !ok || len(byKind) != 0 {
-		t.Fatalf("catalog_by_kind = %#v, want empty counts", response.Aggregates["catalog_by_kind"])
 	}
 }
 
@@ -2081,7 +2022,7 @@ func (w *failingResponseWriter) WriteHeader(status int) {
 	w.status = status
 }
 
-func (w *failingResponseWriter) Write(_ []byte) (int, error) {
+func (w *failingResponseWriter) Write(p []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
@@ -2089,7 +2030,7 @@ func (w *failingResponseWriter) Write(_ []byte) (int, error) {
 	if w.failOnWrite > 0 && w.writes >= w.failOnWrite {
 		return 0, errors.New("injected stream write failure")
 	}
-	return 1, nil
+	return len(p), nil
 }
 
 type httpFailPutStore struct {
@@ -2266,5 +2207,110 @@ func TestHTTPAggregateOverflowAndFiniteAverage(t *testing.T) {
 		} else if rr.Code != 200 || body["aggregates"].(map[string]any)[op+"_value"] != 1e308 {
 			t.Fatalf("%s: %d %s", op, rr.Code, rr.Body.String())
 		}
+	}
+}
+
+type slowFirstFlush struct{ http.ResponseWriter }
+
+func (w slowFirstFlush) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w slowFirstFlush) Flush() {
+	w.ResponseWriter.(http.Flusher).Flush()
+	time.Sleep(1100 * time.Millisecond)
+}
+
+func TestQueryBudgetExpiresAfterFirstStreamFrame(t *testing.T) {
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	_, err := store.Commit(t.Context(), "a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "a", Kind: "host"}}}, storage.CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := (&Server{Store: store, Mode: "all"}).Handler()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handler.ServeHTTP(slowFirstFlush{w}, r) }))
+	defer server.Close()
+	client, err := sdk.NewClient(server.URL, sdk.WithTenant("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := client.QueryStream(t.Context(), sdk.QueryRequest{Op: "match", Kind: "host", TimeoutMS: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	var frame map[string]any
+	if !stream.Next(&frame) || frame["done"] == true {
+		t.Fatalf("first frame %v, %v", frame, stream.Err())
+	}
+	for stream.Next(&frame) {
+	}
+	var apiErr *sdk.APIError
+	if !errors.As(stream.Err(), &apiErr) || apiErr.Code != string(ErrorCodeRequestTimeout) {
+		t.Fatalf("incomplete query: %v", stream.Err())
+	}
+}
+
+func TestHTTPPprofEnabledOnAdminHandler(t *testing.T) {
+	handler := (&Server{Mode: "all"}).AdminHandler(true)
+	heap := httptest.NewRecorder()
+	handler.ServeHTTP(heap, httptest.NewRequest(http.MethodGet, "/debug/pprof/heap?debug=1", nil))
+	if heap.Code != http.StatusOK || !strings.Contains(heap.Body.String(), "heap profile:") {
+		t.Fatalf("pprof heap status=%d body=%s", heap.Code, heap.Body.String())
+	}
+	symbol := httptest.NewRecorder()
+	handler.ServeHTTP(symbol, httptest.NewRequest(http.MethodPost, "/debug/pprof/symbol", strings.NewReader("")))
+	if symbol.Code != http.StatusOK {
+		t.Fatalf("pprof symbol status=%d, want 200", symbol.Code)
+	}
+}
+
+func TestHTTPQueryEmptyGraphWithIndexDefinitionsReturnsZeroAggregates(t *testing.T) {
+	ctx := context.Background()
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	ciTypes := make([]graph.CIType, 15)
+	for index := range ciTypes {
+		ciTypes[index] = graph.CIType{
+			Name: fmt.Sprintf("kind-%d", index),
+			Fields: map[string]graph.FieldSpec{
+				"name": {Type: "string", Indexed: true},
+			},
+		}
+	}
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
+		UpsertCITypes: ciTypes,
+	}, storage.CommitOptions{}); err != nil {
+		t.Fatalf("commit types: %v", err)
+	}
+	catalog, err := store.RebuildIndexes(ctx, "tenant-a")
+	if err != nil {
+		t.Fatalf("rebuild indexes: %v", err)
+	}
+	manifest, err := store.CurrentManifest(ctx, "tenant-a")
+	if err != nil {
+		t.Fatalf("current manifest: %v", err)
+	}
+	if catalog.Version != manifest.Version || len(catalog.Indexes) != 15 || len(catalog.EntityPages) != 0 {
+		t.Fatalf("catalog = %#v, manifest version = %d", catalog, manifest.Version)
+	}
+
+	handler := (&Server{Store: store, Mode: "all"}).Handler()
+	rr := serveJSON(handler, http.MethodPost, "/v1/query", "tenant-a", query.Request{
+		Op: "match",
+		Aggregate: []query.Aggregation{
+			{Name: "catalog_total", Op: "count"},
+			{Name: "catalog_by_kind", Op: "count_by", Field: "kind"},
+		},
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("query status = %d body=%s", rr.Code, rr.Body.String())
+	}
+	var response query.Response
+	if err := json.Unmarshal(rr.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(response.Results) != 0 || response.Aggregates["catalog_total"] != float64(0) {
+		t.Fatalf("response = %#v, want empty results and zero count", response)
+	}
+	byKind, ok := response.Aggregates["catalog_by_kind"].(map[string]any)
+	if !ok || len(byKind) != 0 {
+		t.Fatalf("catalog_by_kind = %#v, want empty counts", response.Aggregates["catalog_by_kind"])
 	}
 }

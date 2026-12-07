@@ -82,7 +82,7 @@ func (s *Server) diagnostics(w http.ResponseWriter, r *http.Request) {
 	}
 	if tenant := r.Header.Get("X-Tenant-ID"); tenant != "" {
 		if err := storage.ValidateTenantID(tenant); err != nil {
-			writeStorageError(w, err)
+			writeErrorDetail(w, http.StatusBadRequest, ErrorCodeInvalidTenant, err.Error(), false, nil)
 			return
 		}
 		tasks, err := s.Store.ListTasks(ctx, tenant, storage.TaskListOptions{Limit: 100})
@@ -102,7 +102,7 @@ func (s *Server) diagnostics(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, report)
 }
 
-func (s *Server) writeResourceMetrics(w http.ResponseWriter, ctx context.Context) {
+func (s *Server) writeResourceMetrics(w io.Writer, ctx context.Context) {
 	disks := s.resourceDisks(ctx)
 	disk := disks["data"].Space
 	known := 0

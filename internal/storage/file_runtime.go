@@ -9,8 +9,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
+	bolt "go.etcd.io/bbolt"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -23,12 +25,6 @@ var ErrFileStoreClosed = errors.New("file store is closed")
 // for historical garbage. Use CleanupFileStore during offline maintenance.
 func OpenFileStore(root string) (*FileStore, error) {
 	return openFileStore(root, false, nil)
-}
-
-// OpenFileStoreWithStartupLogger reports that full-tree cleanup is deferred to
-// offline maintenance. Required journal recovery still completes before return.
-func OpenFileStoreWithStartupLogger(root string, logger StartupCleanupLogger) (*FileStore, error) {
-	return openFileStore(root, false, logger)
 }
 
 // OpenFileStoreForRecovery holds the normal directory lock while allowing the
@@ -47,7 +43,7 @@ func openFileStore(root string, recovery bool, logger StartupCleanupLogger) (*Fi
 	if err := s.verifySafeParent(filepath.Join(root, ".graphdb.lock")); err != nil {
 		return nil, err
 	}
-	fd, err := syscall.Open(filepath.Join(root, ".graphdb.lock"), syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	fd, err := syscall.Open(filepath.Join(root, ".graphdb.lock"), syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
 	if err != nil {
 		return nil, err
 	}
@@ -61,7 +57,7 @@ func openFileStore(root string, recovery bool, logger StartupCleanupLogger) (*Fi
 	// temporary views left by a killed process. They are not recovery state.
 	if err := removeAbandonedObjectViews(root); err != nil {
 		s.Close()
-		return nil, fmt.Errorf("clean abandoned migration views: %w", err)
+		return nil, fmt.Errorf("clean abandoned object views: %w", err)
 	}
 	if recovery {
 		return s, nil
@@ -93,31 +89,38 @@ func openFileStore(root string, recovery bool, logger StartupCleanupLogger) (*Fi
 const directoryIOCapacity = math.MaxInt64
 
 type fileRuntime struct {
-	ioGate             *semaphore.Weighted
-	directoryChanges   map[string]chan struct{}
-	directoryScans     map[*fileDirectoryScan]struct{}
-	directoryMutations map[string]int
-	directoryPrunes    map[string]chan struct{}
-	pendingPrunes      map[string]string
-	ingestAdmissions   map[string]*localViewGate
-	walGenerations     map[string]int64
-	publicationMu      sync.Mutex
-	pendingDirectories map[string]struct{} // mu protects the map; publicationMu serializes barriers
-	generation         uint64
-	manifests          map[string]localManifestEntry
-	manifestBytes      int
-	closed             bool
-	restoreErr         error
-	active             sync.WaitGroup
-	views              map[string]*localViewGate
-	lock               *os.File
-	mu                 sync.Mutex
-	etags              map[string]string
-	listeners          map[uint64]func(string)
-	listenerID         uint64
-	closeOnce          sync.Once
-	closeErr           error
-	restoreCleanup     chan restoreCleanupJob
+	ioGate                   *semaphore.Weighted
+	directoryChanges         map[string]chan struct{}
+	ingestAdmissions         map[string]*localViewGate
+	walGenerations           map[string]int64
+	publicationMu            sync.Mutex
+	pendingDirectories       directorySyncBarrier
+	pendingDeleteDirectories directorySyncBarrier
+	generation               uint64
+	manifests                map[string]localManifestEntry
+	manifestBytes            int
+	closed                   bool
+	restoreErr               error
+	active                   sync.WaitGroup
+	views                    map[string]*localViewGate
+	lock                     *os.File
+	mu                       sync.Mutex
+	etags                    map[string]string
+	listeners                map[uint64]func(string)
+	contextListeners         map[uint64]func(context.Context, string)
+	listenerID               uint64
+	closeOnce                sync.Once
+	closeErr                 error
+	restoreCleanup           chan restoreCleanupJob
+	parentCleanup            chan []string
+	parentCleanupStop        context.CancelFunc
+	replicationMu            sync.Mutex
+	replicationDB            *bolt.DB
+	retainedCheckpoint       atomic.Pointer[[]byte]
+	directoryScans           map[*fileDirectoryScan]struct{}
+	directoryMutations       map[string]int
+	directoryPrunes          map[string]chan struct{}
+	pendingPrunes            map[string]string
 }
 
 func (s *FileStore) Close() error {
@@ -132,11 +135,18 @@ func (s *FileStore) Close() error {
 		if s.runtime.restoreCleanup != nil {
 			close(s.runtime.restoreCleanup)
 		}
+		if s.runtime.parentCleanup != nil {
+			s.runtime.parentCleanupStop()
+			close(s.runtime.parentCleanup)
+		}
 		s.runtime.mu.Unlock()
 		s.runtime.active.Wait()
 		s.gcEnumeration.invalidate("")
 		s.ingestReceiptHints.invalidatePrefix("")
-		s.runtime.closeErr = errors.Join(s.closeEmptyDirectorySweep(), syscall.Flock(int(s.runtime.lock.Fd()), syscall.LOCK_UN), s.runtime.lock.Close())
+		s.runtime.replicationMu.Lock()
+		journalErr := s.closeReplicationJournalLocked()
+		s.runtime.replicationMu.Unlock()
+		s.runtime.closeErr = errors.Join(s.closeEmptyDirectorySweep(), journalErr, s.closeReceiptDBs(""), syscall.Flock(int(s.runtime.lock.Fd()), syscall.LOCK_UN), s.runtime.lock.Close())
 	})
 	return s.runtime.closeErr
 }
@@ -159,7 +169,28 @@ func (s *FileStore) OnChange(listener func(string)) func() {
 	return sync.OnceFunc(func() { r.mu.Lock(); delete(r.listeners, id); r.mu.Unlock() })
 }
 
+func (s *FileStore) onChangeContext(listener func(context.Context, string)) func() {
+	if s.runtime == nil {
+		return func() {}
+	}
+	r := s.runtime
+	r.mu.Lock()
+	r.listenerID++
+	id := r.listenerID
+	if r.contextListeners == nil {
+		r.contextListeners = make(map[uint64]func(context.Context, string))
+	}
+	r.contextListeners[id] = listener
+	r.mu.Unlock()
+	return sync.OnceFunc(func() { r.mu.Lock(); delete(r.contextListeners, id); r.mu.Unlock() })
+}
+
 func (s *FileStore) changed(key, etag string, removed bool) {
+
+	s.changedContext(context.Background(), key, etag, removed)
+}
+
+func (s *FileStore) changedContext(ctx context.Context, key, etag string, removed bool) {
 	if strings.Contains(key, "/ingest/") {
 		s.ingestReceiptHints.invalidate(key)
 	}
@@ -171,6 +202,14 @@ func (s *FileStore) changed(key, etag string, removed bool) {
 	s.runtime.invalidateViewFile(key, removed)
 	delete(s.runtime.walGenerations, key)
 	delete(s.runtime.etags, key)
+	if s.isReceiptDB(key) {
+		receiptPrefix := strings.TrimSuffix(key, receiptDatabase)
+		for cachedKey := range s.runtime.etags {
+			if strings.HasPrefix(cachedKey, receiptPrefix) {
+				delete(s.runtime.etags, cachedKey)
+			}
+		}
+	}
 	if entry, ok := s.runtime.manifests[key]; ok {
 		s.runtime.manifestBytes -= entry.bytes
 		delete(s.runtime.manifests, key)
@@ -185,16 +224,23 @@ func (s *FileStore) changed(key, etag string, removed bool) {
 	for _, listener := range s.runtime.listeners {
 		listeners = append(listeners, listener)
 	}
+	contextListeners := make([]func(context.Context, string), 0, len(s.runtime.contextListeners))
+	for _, listener := range s.runtime.contextListeners {
+		contextListeners = append(contextListeners, listener)
+	}
 	s.runtime.mu.Unlock()
 	for _, listener := range listeners {
 		listener(key)
+	}
+	for _, listener := range contextListeners {
+		listener(ctx, key)
 	}
 }
 
 // The cache is valid only while this process owns the directory. Every local
 // mutation invalidates it while holding the same per-key lock as metadata reads.
 func (s *FileStore) objectState(key, path string, hash bool, observed ...*os.FileInfo) (string, bool, error) {
-	if !hash || s.runtime == nil {
+	if !hash || s.runtime == nil || s.isReceiptDB(key) {
 		return readFileStoreObjectState(path, hash, observed...)
 	}
 	s.runtime.mu.Lock()
@@ -297,6 +343,18 @@ func ensureDurableDirectoryMode(dir string, mode os.FileMode) error {
 }
 
 func (s *FileStore) readMeta(ctx context.Context, key, path string) (ObjectMeta, error) {
+	if s.isReceiptDB(key) {
+		if _, err := os.Lstat(path); os.IsNotExist(err) {
+			return ObjectMeta{Key: key}, ErrNotFound
+		} else if err != nil {
+			return ObjectMeta{Key: key}, err
+		}
+		data, err := s.readReceiptDBSnapshot(ctx, key)
+		if err != nil {
+			return ObjectMeta{Key: key}, err
+		}
+		return ObjectMeta{Key: key, ETag: sha256Hex(data), Exists: true}, nil
+	}
 	unlock := s.lockObject(key)
 	defer unlock()
 	if err := objectContextErr(ctx); err != nil {
@@ -356,6 +414,31 @@ func (s *FileStore) lockDirectoryIOWeight(ctx context.Context, weight int64) (fu
 	return func() { s.runtime.ioGate.Release(weight) }, nil
 }
 
+func (s *FileStore) beginLifecycleOperation(ctx context.Context) (func(), error) {
+	if err := objectContextErr(ctx); err != nil {
+		return nil, err
+	}
+	if s.runtime == nil {
+		return func() {}, nil
+	}
+	s.runtime.mu.Lock()
+	defer s.runtime.mu.Unlock()
+	if s.runtime.closed {
+		return nil, ErrFileStoreClosed
+	}
+	if s.runtime.restoreErr != nil {
+		return nil, s.runtime.restoreErr
+	}
+	s.runtime.active.Add(1)
+	return s.runtime.active.Done, nil
+}
+
+// OpenFileStoreWithStartupLogger reports that full-tree cleanup is deferred to
+// offline maintenance. Required journal recovery still completes before return.
+func OpenFileStoreWithStartupLogger(root string, logger StartupCleanupLogger) (*FileStore, error) {
+	return openFileStore(root, false, logger)
+}
+
 // Optional maintenance must not queue an exclusive waiter: semaphore fairness
 // would otherwise block subsequent foreground IO behind a slow shared reader.
 func (s *FileStore) tryLockDirectoryIO(ctx context.Context, weight int64) (func(), bool, error) {
@@ -376,23 +459,4 @@ func (s *FileStore) tryLockDirectoryIO(ctx context.Context, weight int64) (func(
 		return nil, false, err
 	}
 	return func() { s.runtime.ioGate.Release(weight) }, true, nil
-}
-
-func (s *FileStore) beginLifecycleOperation(ctx context.Context) (func(), error) {
-	if err := objectContextErr(ctx); err != nil {
-		return nil, err
-	}
-	if s.runtime == nil {
-		return func() {}, nil
-	}
-	s.runtime.mu.Lock()
-	defer s.runtime.mu.Unlock()
-	if s.runtime.closed {
-		return nil, ErrFileStoreClosed
-	}
-	if s.runtime.restoreErr != nil {
-		return nil, s.runtime.restoreErr
-	}
-	s.runtime.active.Add(1)
-	return s.runtime.active.Done, nil
 }

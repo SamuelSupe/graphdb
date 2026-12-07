@@ -51,7 +51,7 @@ func (l *PersistedIndexLookup) MatchFieldIndex(ctx context.Context, kind string,
 		return true, nil
 	})
 	if !ok || err != nil {
-		return nil, false, err
+		return nil, ok, err
 	}
 	return ids, true, nil
 }
@@ -78,22 +78,6 @@ func (l *PersistedIndexLookup) InEdges(ctx context.Context, to string, allowed m
 		return nil, ok, err
 	}
 	return edges, true, nil
-}
-
-func uniqueEdgesByID(edges []graph.Edge) []graph.Edge {
-	if len(edges) < 2 {
-		return edges
-	}
-	seen := map[string]struct{}{}
-	out := edges[:0]
-	for _, edge := range edges {
-		if _, ok := seen[edge.ID]; ok {
-			continue
-		}
-		seen[edge.ID] = struct{}{}
-		out = append(out, edge)
-	}
-	return out
 }
 
 func (l *PersistedIndexLookup) GetEntity(ctx context.Context, id string, fields []string) (graph.Entity, bool, error) {

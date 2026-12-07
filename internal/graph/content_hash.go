@@ -159,6 +159,9 @@ func logicalOwnerFromFieldSource(source FieldSource) logicalOwner {
 }
 
 func logicalEntitySources(sources []EntitySource) []logicalEntitySource {
+	if len(sources) == 0 {
+		return nil
+	}
 	out := make([]logicalEntitySource, 0, len(sources))
 	for _, source := range sources {
 		out = append(out, logicalEntitySource{
@@ -169,16 +172,21 @@ func logicalEntitySources(sources []EntitySource) []logicalEntitySource {
 			Stale:      source.Stale,
 		})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Source == out[j].Source {
-			return out[i].ExternalID < out[j].ExternalID
-		}
-		return out[i].Source < out[j].Source
-	})
+	if len(out) > 1 {
+		sort.Slice(out, func(i, j int) bool {
+			if out[i].Source == out[j].Source {
+				return out[i].ExternalID < out[j].ExternalID
+			}
+			return out[i].Source < out[j].Source
+		})
+	}
 	return out
 }
 
 func logicalEdgeSources(sources []EdgeSource) []logicalEdgeSource {
+	if len(sources) == 0 {
+		return nil
+	}
 	out := make([]logicalEdgeSource, 0, len(sources))
 	for _, source := range sources {
 		out = append(out, logicalEdgeSource{
@@ -189,14 +197,16 @@ func logicalEdgeSources(sources []EdgeSource) []logicalEdgeSource {
 			Priority:   source.Priority,
 		})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Source != out[j].Source {
-			return out[i].Source < out[j].Source
-		}
-		if out[i].ExternalID != out[j].ExternalID {
-			return out[i].ExternalID < out[j].ExternalID
-		}
-		return out[i].EdgeID < out[j].EdgeID
-	})
+	if len(out) > 1 {
+		sort.Slice(out, func(i, j int) bool {
+			if out[i].Source != out[j].Source {
+				return out[i].Source < out[j].Source
+			}
+			if out[i].ExternalID != out[j].ExternalID {
+				return out[i].ExternalID < out[j].ExternalID
+			}
+			return out[i].EdgeID < out[j].EdgeID
+		})
+	}
 	return out
 }

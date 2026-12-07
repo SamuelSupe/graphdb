@@ -78,49 +78,124 @@ func (g *Graph) sortedEntityIDs(kind string) []string {
 	if existing, ok := g.entityOrder[kind]; ok {
 		return existing
 	}
-	if g.entityOrder == nil {
+	entryBytes := stringSliceBytes(ids)
+	if entryBytes > maxReadOrderCacheBytes {
+		return ids
+	}
+	if g.entityOrder == nil || g.entityOrderBytes+entryBytes > maxReadOrderCacheBytes {
 		g.entityOrder = map[string][]string{}
+		g.entityOrderBytes = 0
+		g.entityOrderShared = false
+	} else if g.entityOrderShared {
+		g.entityOrder = maps.Clone(g.entityOrder)
+		g.entityOrderShared = false
 	}
 	g.entityOrder[kind] = ids
+	g.entityOrderBytes += entryBytes
 	return ids
+}
+
+const maxReadOrderCacheBytes = 32 << 20
+
+func stringSliceBytes(items []string) int64 {
+	total := int64(len(items)) * 16
+	for _, s := range items {
+		total += int64(len(s))
+	}
+	return total
+}
+
+func fieldValueOrderSize(order fieldValueOrder) int64 {
+	total := int64(len(order.text)+len(order.numeric)+len(order.nonNumeric)) * 40
+	for _, v := range order.text {
+		total += int64(len(v.key) + len(v.text))
+	}
+	return total
 }
 
 func (g *Graph) invalidateEntityOrder() {
 	g.entityOrderMu.Lock()
 	g.entityOrder = nil
+	g.entityOrderBytes = 0
+	g.entityOrderShared = false
 	g.entityOrderMu.Unlock()
 }
 
 func (g *Graph) invalidateFieldIndexOrder() {
 	g.fieldIndexOrderMu.Lock()
 	g.fieldIndexOrder = nil
+	g.fieldIndexOrderBytes = 0
+	g.fieldIndexOrderShared = false
 	g.fieldValueOrder = nil
+	g.fieldValueOrderBytes = 0
+	g.fieldValueOrderShared = false
 	g.fieldIndexOrderMu.Unlock()
 }
 
 func (g *Graph) inheritReadOrder(source *Graph) {
 	source.neighborOrderMu.Lock()
-	neighborOrder := maps.Clone(source.neighborOrder)
-	neighborOrderBytes := source.neighborOrderBytes
+	var neighborOrder map[string][]neighborRef
+	var neighborOrderBytes int64
+	neighborShared := false
+	if len(source.neighborOrder) > 0 {
+		source.neighborOrderShared = true
+		neighborOrder = source.neighborOrder
+		neighborOrderBytes = source.neighborOrderBytes
+		neighborShared = true
+	}
 	source.neighborOrderMu.Unlock()
+
 	source.entityOrderMu.Lock()
-	entityOrder := maps.Clone(source.entityOrder)
+	var entityOrder map[string][]string
+	var entityOrderBytes int64
+	entityShared := false
+	if len(source.entityOrder) > 0 {
+		source.entityOrderShared = true
+		entityOrder = source.entityOrder
+		entityOrderBytes = source.entityOrderBytes
+		entityShared = true
+	}
 	source.entityOrderMu.Unlock()
+
 	source.fieldIndexOrderMu.Lock()
-	fieldOrder := maps.Clone(source.fieldIndexOrder)
-	valueOrder := maps.Clone(source.fieldValueOrder)
+	var fieldOrder map[fieldIndexOrderKey][]string
+	var fieldOrderBytes int64
+	fieldShared := false
+	if len(source.fieldIndexOrder) > 0 {
+		source.fieldIndexOrderShared = true
+		fieldOrder = source.fieldIndexOrder
+		fieldOrderBytes = source.fieldIndexOrderBytes
+		fieldShared = true
+	}
+	var valueOrder map[fieldValueOrderKey]fieldValueOrder
+	var valueOrderBytes int64
+	valueShared := false
+	if len(source.fieldValueOrder) > 0 {
+		source.fieldValueOrderShared = true
+		valueOrder = source.fieldValueOrder
+		valueOrderBytes = source.fieldValueOrderBytes
+		valueShared = true
+	}
 	source.fieldIndexOrderMu.Unlock()
-	// Cached slices are immutable; only the maps need their own ownership.
+
+	// Cached maps and slices are shared copy-on-write and cloned lazily on first write.
 	g.entityOrderMu.Lock()
 	g.entityOrder = entityOrder
+	g.entityOrderBytes = entityOrderBytes
+	g.entityOrderShared = entityShared
 	g.entityOrderMu.Unlock()
 	g.fieldIndexOrderMu.Lock()
 	g.fieldIndexOrder = fieldOrder
+	g.fieldIndexOrderBytes = fieldOrderBytes
+	g.fieldIndexOrderShared = fieldShared
 	g.fieldValueOrder = valueOrder
+	g.fieldValueOrderBytes = valueOrderBytes
+	g.fieldValueOrderShared = valueShared
 	g.fieldIndexOrderMu.Unlock()
 	g.neighborOrderMu.Lock()
 	g.neighborOrder = neighborOrder
 	g.neighborOrderBytes = neighborOrderBytes
+	g.neighborOrderShared = neighborShared
 	g.neighborOrderMu.Unlock()
 }
 
@@ -134,20 +209,50 @@ func (g *Graph) HasEntityOrder(kind string) bool {
 
 func (g *Graph) invalidateFieldKeyOrder(kind, field string) {
 	g.fieldIndexOrderMu.Lock()
-	delete(g.fieldValueOrder, fieldValueOrderKey{kind: kind, field: field})
+	if len(g.fieldValueOrder) > 0 {
+		key := fieldValueOrderKey{kind: kind, field: field}
+		if existing, ok := g.fieldValueOrder[key]; ok {
+			if g.fieldValueOrderShared {
+				g.fieldValueOrder = maps.Clone(g.fieldValueOrder)
+				g.fieldValueOrderShared = false
+			}
+			g.fieldValueOrderBytes = max(0, g.fieldValueOrderBytes-fieldValueOrderSize(existing))
+			delete(g.fieldValueOrder, key)
+		}
+	}
 	g.fieldIndexOrderMu.Unlock()
 }
 
 func (g *Graph) invalidateEntityKindOrder(kind string) {
 	g.entityOrderMu.Lock()
-	delete(g.entityOrder, "")
-	delete(g.entityOrder, kind)
+	if len(g.entityOrder) > 0 {
+		for _, k := range [2]string{"", kind} {
+			if existing, ok := g.entityOrder[k]; ok {
+				if g.entityOrderShared {
+					g.entityOrder = maps.Clone(g.entityOrder)
+					g.entityOrderShared = false
+				}
+				g.entityOrderBytes = max(0, g.entityOrderBytes-stringSliceBytes(existing))
+				delete(g.entityOrder, k)
+			}
+		}
+	}
 	g.entityOrderMu.Unlock()
 }
 
 func (g *Graph) invalidateFieldValueOrder(kind, field, value string) {
 	g.fieldIndexOrderMu.Lock()
-	delete(g.fieldIndexOrder, fieldIndexOrderKey{kind: kind, field: field, value: value})
+	if len(g.fieldIndexOrder) > 0 {
+		key := fieldIndexOrderKey{kind: kind, field: field, value: value}
+		if existing, ok := g.fieldIndexOrder[key]; ok {
+			if g.fieldIndexOrderShared {
+				g.fieldIndexOrder = maps.Clone(g.fieldIndexOrder)
+				g.fieldIndexOrderShared = false
+			}
+			g.fieldIndexOrderBytes = max(0, g.fieldIndexOrderBytes-stringSliceBytes(existing))
+			delete(g.fieldIndexOrder, key)
+		}
+	}
 	g.fieldIndexOrderMu.Unlock()
 }
 
@@ -170,10 +275,20 @@ func (g *Graph) sortedFieldIndexIDs(kind, field, value string) []string {
 	if existing, ok := g.fieldIndexOrder[cacheKey]; ok {
 		return existing
 	}
-	if g.fieldIndexOrder == nil {
+	entryBytes := stringSliceBytes(ids)
+	if entryBytes > maxReadOrderCacheBytes {
+		return ids
+	}
+	if g.fieldIndexOrder == nil || len(g.fieldIndexOrder) >= 1024 || g.fieldIndexOrderBytes+entryBytes > maxReadOrderCacheBytes {
 		g.fieldIndexOrder = map[fieldIndexOrderKey][]string{}
+		g.fieldIndexOrderBytes = 0
+		g.fieldIndexOrderShared = false
+	} else if g.fieldIndexOrderShared {
+		g.fieldIndexOrder = maps.Clone(g.fieldIndexOrder)
+		g.fieldIndexOrderShared = false
 	}
 	g.fieldIndexOrder[cacheKey] = ids
+	g.fieldIndexOrderBytes += entryBytes
 	return ids
 }
 
@@ -219,56 +334,15 @@ func (g *Graph) VisitFieldIndexIDs(kind string, field string, values []any, visi
 			buckets = append(buckets, ids)
 		}
 	}
-	if len(buckets) == 0 {
-		return 0, nil
-	}
-	if len(buckets) == 1 {
-		for index, id := range buckets[0] {
-			if err := visit(id); err != nil {
-				return index + 1, err
-			}
-		}
-		return len(buckets[0]), nil
-	}
-	if len(buckets) == 2 {
-		left, right, visited := 0, 0, 0
-		for left < len(buckets[0]) || right < len(buckets[1]) {
-			var id string
-			if right >= len(buckets[1]) ||
-				(left < len(buckets[0]) && buckets[0][left] < buckets[1][right]) {
-				id = buckets[0][left]
-				left++
-			} else {
-				id = buckets[1][right]
-				right++
-			}
-			visited++
-			if err := visit(id); err != nil {
-				return visited, err
-			}
-		}
-		return visited, nil
-	}
-
-	queue := make(fieldIndexIDHeap, len(buckets))
-	for index, ids := range buckets {
-		queue[index] = fieldIndexIDCursor{ids: ids}
-	}
-	heap.Init(&queue)
 	visited := 0
-	for queue.Len() > 0 {
-		cursor := heap.Pop(&queue).(fieldIndexIDCursor)
-		id := cursor.ids[cursor.offset]
+	err := VisitSortedIDs(buckets, "", func(id string) (bool, error) {
 		visited++
 		if err := visit(id); err != nil {
-			return visited, err
+			return false, err
 		}
-		cursor.offset++
-		if cursor.offset < len(cursor.ids) {
-			heap.Push(&queue, cursor)
-		}
-	}
-	return visited, nil
+		return true, nil
+	})
+	return visited, err
 }
 
 type fieldIndexIDCursor struct {
@@ -281,24 +355,92 @@ type fieldIndexIDHeap []fieldIndexIDCursor
 // VisitSortedIDs merges immutable sorted postings, seeking each list to startID
 // (inclusive) and releasing no result-sized copies. Duplicate IDs are visited once.
 func VisitSortedIDs(buckets [][]string, startID string, visit func(string) (bool, error)) error {
-	if visit == nil {
+	if visit == nil || len(buckets) == 0 {
+		return nil
+	}
+	if len(buckets) == 1 {
+		ids := buckets[0]
+		offset := 0
+		if startID != "" {
+			offset = sort.SearchStrings(ids, startID)
+		}
+		last := ""
+		for _, id := range ids[offset:] {
+			if id == last {
+				continue
+			}
+			last = id
+			more, err := visit(id)
+			if err != nil || !more {
+				return err
+			}
+		}
+		return nil
+	}
+	if len(buckets) == 2 {
+		leftIDs, rightIDs := buckets[0], buckets[1]
+		left, right := 0, 0
+		if startID != "" {
+			left = sort.SearchStrings(leftIDs, startID)
+			right = sort.SearchStrings(rightIDs, startID)
+		}
+		last := ""
+		for left < len(leftIDs) || right < len(rightIDs) {
+			var id string
+			if right >= len(rightIDs) || (left < len(leftIDs) && leftIDs[left] <= rightIDs[right]) {
+				id = leftIDs[left]
+				left++
+			} else {
+				id = rightIDs[right]
+				right++
+			}
+			if id == last {
+				continue
+			}
+			last = id
+			more, err := visit(id)
+			if err != nil || !more {
+				return err
+			}
+		}
 		return nil
 	}
 	queue := make(fieldIndexIDHeap, 0, len(buckets))
 	for _, ids := range buckets {
-		offset := sort.SearchStrings(ids, startID)
+		offset := 0
+		if startID != "" {
+			offset = sort.SearchStrings(ids, startID)
+		}
 		if offset < len(ids) {
 			queue = append(queue, fieldIndexIDCursor{ids: ids, offset: offset})
 		}
 	}
+	if len(queue) == 0 {
+		return nil
+	}
+	if len(queue) == 1 {
+		last := ""
+		for _, id := range queue[0].ids[queue[0].offset:] {
+			if id == last {
+				continue
+			}
+			last = id
+			more, err := visit(id)
+			if err != nil || !more {
+				return err
+			}
+		}
+		return nil
+	}
 	heap.Init(&queue)
 	last := ""
-	for queue.Len() > 0 {
-		cursor := heap.Pop(&queue).(fieldIndexIDCursor)
-		id := cursor.ids[cursor.offset]
-		cursor.offset++
-		if cursor.offset < len(cursor.ids) {
-			heap.Push(&queue, cursor)
+	for len(queue) > 0 {
+		id := queue[0].ids[queue[0].offset]
+		queue[0].offset++
+		if queue[0].offset < len(queue[0].ids) {
+			heap.Fix(&queue, 0)
+		} else {
+			heap.Pop(&queue)
 		}
 		if id == last {
 			continue

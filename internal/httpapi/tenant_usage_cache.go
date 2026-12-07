@@ -14,10 +14,12 @@ const (
 )
 
 type tenantUsageCache struct {
-	mu      sync.Mutex
-	ttl     time.Duration
-	entries map[string]tenantUsageCacheEntry
-	loading map[string]*tenantUsageLoad
+	mu           sync.Mutex
+	ttl          time.Duration
+	entries      map[string]tenantUsageCacheEntry
+	loading      map[string]*tenantUsageLoad
+	invalidation map[string]uint64
+	globalEpoch  uint64
 }
 
 type tenantUsageCacheEntry struct {
@@ -36,10 +38,29 @@ type tenantUsageLoad struct {
 
 func newTenantUsageCache(ttl time.Duration) *tenantUsageCache {
 	return &tenantUsageCache{
-		ttl:     ttl,
-		entries: map[string]tenantUsageCacheEntry{},
-		loading: map[string]*tenantUsageLoad{},
+		ttl:          ttl,
+		entries:      map[string]tenantUsageCacheEntry{},
+		loading:      map[string]*tenantUsageLoad{},
+		invalidation: map[string]uint64{},
 	}
+}
+
+func (c *tenantUsageCache) invalidate(tenantID string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	delete(c.entries, tenantID)
+	if c.invalidation == nil {
+		c.invalidation = map[string]uint64{}
+	}
+	if _, exists := c.invalidation[tenantID]; !exists && len(c.invalidation) >= maxTenantUsageCacheEntries {
+		clear(c.invalidation)
+		c.globalEpoch++
+	} else {
+		c.invalidation[tenantID]++
+	}
+	c.mu.Unlock()
 }
 
 func (c *tenantUsageCache) freshLocked(
@@ -93,24 +114,45 @@ func (c *tenantUsageCache) getOrLoad(
 				return storage.TenantUsageReport{}, ctx.Err()
 			}
 		}
+		startGlobal := c.globalEpoch
+		startTenant := c.invalidation[tenantID]
 		active := &tenantUsageLoad{done: make(chan struct{})}
 		c.loading[tenantID] = active
 		c.mu.Unlock()
 
-		report, err := loader(ctx, tenantID)
-		active.report = cloneTenantUsageReport(report)
-		active.err = err
-		active.canceled = err != nil && ctx.Err() != nil
-		active.cachedAt = now
-		active.cached = err == nil && c.ttl >= 0
+		var report storage.TenantUsageReport
+		var err error
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					active.canceled = true
+					c.mu.Lock()
+					delete(c.loading, tenantID)
+					close(active.done)
+					c.mu.Unlock()
+					panic(recovered)
+				}
+			}()
+			report, err = loader(ctx, tenantID)
+			finished := time.Now().UTC()
+			if finished.Before(now) {
+				finished = now
+			}
+			active.report = cloneTenantUsageReport(report)
+			active.err = err
+			active.canceled = err != nil && ctx.Err() != nil
+			active.cachedAt = finished
 
-		c.mu.Lock()
-		if active.cached {
-			c.putLocked(tenantID, report, now)
-		}
-		delete(c.loading, tenantID)
-		close(active.done)
-		c.mu.Unlock()
+			c.mu.Lock()
+			invalidated := c.globalEpoch != startGlobal || c.invalidation[tenantID] != startTenant
+			active.cached = err == nil && c.ttl >= 0 && !invalidated
+			if active.cached {
+				c.putLocked(tenantID, report, finished)
+			}
+			delete(c.loading, tenantID)
+			close(active.done)
+			c.mu.Unlock()
+		}()
 		return report, err
 	}
 }
@@ -140,9 +182,27 @@ func (c *tenantUsageCache) putLocked(
 ) {
 	if _, exists := c.entries[tenantID]; !exists &&
 		len(c.entries) >= maxTenantUsageCacheEntries {
-		for cachedTenantID := range c.entries {
-			delete(c.entries, cachedTenantID)
-			break
+		evicted := false
+		if c.ttl >= 0 {
+			for cachedTenantID, entry := range c.entries {
+				if now.Sub(entry.cachedAt) > c.ttl {
+					delete(c.entries, cachedTenantID)
+					evicted = true
+					break
+				}
+			}
+		}
+		if !evicted {
+			oldestID := ""
+			var oldestTime time.Time
+			for cachedTenantID, entry := range c.entries {
+				if oldestID == "" || entry.cachedAt.Before(oldestTime) {
+					oldestID, oldestTime = cachedTenantID, entry.cachedAt
+				}
+			}
+			if oldestID != "" {
+				delete(c.entries, oldestID)
+			}
 		}
 	}
 	report.Cached = false

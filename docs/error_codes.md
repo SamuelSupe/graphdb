@@ -1,6 +1,6 @@
 # Error Code Contract
 
-Applies to **GGraphDB 2.4.4**; see [release validation](validation-v2.4.4.md) and [version boundaries](naming-and-compatibility.md).
+Applies to **GGraphDB 2.7.3**. See [release validation](release-checklist.md#273-qualification) and [version boundaries](naming-and-compatibility.md).
 
 All non-2xx HTTP errors use this envelope:
 
@@ -27,8 +27,9 @@ The following top-level `code` values are stable:
 | `too_many_requests` | 429 | yes | Generic admission/backpressure rejection. |
 | `internal_error` | 500 | no | Unclassified server-side error. |
 | `invalid_json` | 400 | no | Request body is not a single valid JSON document. |
-| `invalid_query` | 400 | no | Query DSL is invalid. |
+| `invalid_query` | 400/422 | no | Query DSL is invalid. |
 | `query_limit_exceeded` | 429 | yes | Query admission or cost limit was exceeded. |
+| `mutation_budget_exceeded` | 422 | no | Partitioned mutation planning exceeded its budget. With home Raft protocol 13, a direct commit may reuse the same key and body after the graph version advances. An accepted ingest batch retains its failed result. |
 | `index_stale` | 400 | no | Persisted index is missing, stale, or unavailable. |
 | `reader_not_fresh` | 503 | yes | The local read view is behind the required version. |
 | `quota_exceeded` | 429 | no | Tenant entity or edge quota would be exceeded. |
@@ -52,7 +53,7 @@ The following top-level `code` values are stable:
 | `write_admission_queue_timeout` | 429 | yes | Write admission queue timed out. |
 | `write_backpressure` | 429 | yes | Generic write backpressure category. |
 | `request_timeout` | 504 | yes | Request execution timed out. |
-| `raft_unavailable` | 503/504 | yes | Raft leader, quorum, application, or snapshot capacity is unavailable. Use the HA entry point and retain write idempotency on retries. |
+| `raft_unavailable` | 503/504 | yes | Raft leader, quorum, application, or snapshot capacity is unavailable, or Raft maintenance interrupted a read before its response began. Use the HA entry point, follow `Retry-After` when present, and retain write idempotency on retries. |
 | `write_outcome_unknown` | 502/503/504 | no | A submitted or forwarded mutation may have committed but its result was not observed. Check its batch/idempotency status; repeat only the exact request with the same durable identity. |
 | `tenant_generation_changed` | 409 | no | Restore or purge replaced the tenant incarnation. Obtain a new generation before using min_version or retrying fenced mutations. |
 | `ingest_queue_full` | 503 | yes | Replicated accepted requests reached their byte budget. |
@@ -87,3 +88,10 @@ existing internal HTTP 409 conflict response; it does not replace target data or
 incarnation controls. The offline copier returns `ErrInvalidArgument` for missing
 management metadata, including when overwrite is requested. It also rejects an
 `initializing` source. These errors use the existing API error codes.
+
+The protocol-5 large-graph preview additionally returns these codes.
+
+- `graph_busy` returns 429 and allows retries when the graph reaches its concurrency budget or installs a maintenance fence.
+- `graph_layout_changed` returns a retryable 409 when a read must resolve the current partition placement.
+- `graph_conflict` returns a non-retryable 409 when a graph operation conflicts with the generation or operation state.
+- `partition_corrupt` returns a non-retryable 500 when a required page or directory fails validation.

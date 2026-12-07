@@ -60,7 +60,11 @@ func (p *rangeScanPrefetch) advance(kind, tenant string, version int64, objects 
 	}
 	key := indexObjectCacheKey(kind, tenant, version, object.Key, object.ContentHash, object.SchemaHash)
 	cache := s.indexCache
-	if cache.has(key) || !cache.beginPrefetch(key) {
+	if cache.has(key) {
+		return nil
+	}
+	gen, started := cache.beginPrefetchGeneration(key)
+	if !started {
 		return nil
 	}
 	timeout := s.IndexPrefetchTimeout
@@ -76,7 +80,7 @@ func (p *rangeScanPrefetch) advance(kind, tenant string, version int64, objects 
 		defer cancel()
 		data, meta, err := s.Objects.GetWithMeta(ctx, object.Key)
 		if err == nil && ctx.Err() == nil {
-			cache.put(key, cachedIndexObject{data: data, meta: meta, validatedAt: time.Now()})
+			cache.putIfGeneration(gen, key, cachedIndexObject{data: data, meta: meta, validatedAt: time.Now()})
 		}
 	}()
 	return nil

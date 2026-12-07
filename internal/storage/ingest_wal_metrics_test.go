@@ -97,12 +97,16 @@ func TestWALStorageMetricsRestoreCheckpointFootprint(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer w.Close()
-	envelope := recoveryTestEnvelopes(t, 1, 0)[0]
+	envelopes := recoveryTestEnvelopes(t, 2, 0)
 	for _, record := range []struct {
 		kind IngestWALRecordType
 		data any
 	}{
-		{IngestWALAccepted, envelope}, {IngestWALFinalized, walPendingStateEnvelope{RecordID: envelope.RecordID, State: IngestStateCommitted}},
+		{IngestWALAccepted, envelopes[0]},
+		{IngestWALFinalized, walPendingStateEnvelope{RecordID: envelopes[0].RecordID, State: IngestStateCommitted}},
+		// A drained checkpoint is removed. Keep one accepted request to
+		// exercise the on-disk footprint across restart.
+		{IngestWALAccepted, envelopes[1]},
 	} {
 		payload, err := json.Marshal(record.data)
 		if err != nil {

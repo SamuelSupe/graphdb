@@ -1,8 +1,9 @@
 package storage
 
 import (
-	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
 )
 
 const (
@@ -44,13 +46,6 @@ type commitSegmentObject struct {
 type preparedCommitSegment struct {
 	ref  CommitSegmentRef
 	data []byte
-}
-
-func (s *TenantStore) commitSegmentLoadConcurrency() int {
-	if s.SegmentLoadConcurrency <= 0 {
-		return defaultCommitSegmentLoadConcurrency
-	}
-	return s.SegmentLoadConcurrency
 }
 
 func manifestCommitTailLength(manifest Manifest) int {
@@ -157,11 +152,10 @@ func (s *TenantStore) prepareCommitSegment(
 	if len(items) == 0 {
 		return preparedCommitSegment{}, fmt.Errorf("empty commit segment")
 	}
-	logicalPayload, err := marshalCommitSegmentPayload(items)
+	hash, err := commitSegmentPayloadHash(items)
 	if err != nil {
 		return preparedCommitSegment{}, err
 	}
-	hash := objectContentHash(logicalPayload)
 	first, last := items[0].Commit.Version, items[len(items)-1].Commit.Version
 	key := s.commitSegmentKey(tenantID, first, last, hash)
 	var data []byte
@@ -281,11 +275,11 @@ func decodeCommitSegmentObject(ctx context.Context, data []byte, tenantID string
 	if err != nil {
 		return storedCommitSegment{}, nil, err
 	}
-	return validateCommitSegmentObject(segment, items, tenantID, ref, store)
+	return validateCommitSegmentObject(segment, items, tenantID, ref, store, true)
 }
 
-func validateCommitSegmentObject(object storedCommitSegment, items []commitSegmentItem, tenantID string, ref CommitSegmentRef, store *TenantStore) (storedCommitSegment, []commitSegmentItem, error) {
-	if _, err := readableLayoutVersion("commit segment", object.LayoutVersion); err != nil {
+func validateCommitSegmentObject(object storedCommitSegment, items []commitSegmentItem, tenantID string, ref CommitSegmentRef, store *TenantStore, hashVerified bool) (storedCommitSegment, []commitSegmentItem, error) {
+	if _, err := codec.ReadableLayoutVersion("commit segment", object.LayoutVersion); err != nil {
 		return storedCommitSegment{}, nil, err
 	}
 	if object.Kind != "commit-segment" {
@@ -300,13 +294,18 @@ func validateCommitSegmentObject(object storedCommitSegment, items []commitSegme
 	if ref.Codec != "" && ref.Codec != object.Codec {
 		return storedCommitSegment{}, nil, fmt.Errorf("commit segment codec mismatch")
 	}
-	payload, err := marshalCommitSegmentPayload(items)
-	if err != nil {
-		return storedCommitSegment{}, nil, err
-	}
-	hash := objectContentHash(payload)
-	if object.ContentHash == "" || object.ContentHash != hash || (ref.ContentHash != "" && ref.ContentHash != hash) {
-		return storedCommitSegment{}, nil, fmt.Errorf("commit segment content hash mismatch")
+	if hashVerified {
+		if object.ContentHash == "" || (ref.ContentHash != "" && ref.ContentHash != object.ContentHash) {
+			return storedCommitSegment{}, nil, fmt.Errorf("commit segment content hash mismatch")
+		}
+	} else {
+		hash, err := commitSegmentPayloadHash(items)
+		if err != nil {
+			return storedCommitSegment{}, nil, err
+		}
+		if object.ContentHash == "" || object.ContentHash != hash || (ref.ContentHash != "" && ref.ContentHash != hash) {
+			return storedCommitSegment{}, nil, fmt.Errorf("commit segment content hash mismatch")
+		}
 	}
 	if object.Count != len(items) || (ref.Count > 0 && ref.Count != len(items)) {
 		return storedCommitSegment{}, nil, fmt.Errorf("commit segment count mismatch")
@@ -339,20 +338,19 @@ func validateCommitSegmentObject(object storedCommitSegment, items []commitSegme
 	return object, items, nil
 }
 
-func marshalCommitSegmentPayload(items []commitSegmentItem) ([]byte, error) {
-	var buf bytes.Buffer
+func commitSegmentPayloadHash(items []commitSegmentItem) (string, error) {
+	h := sha256.New()
+	enc := json.NewEncoder(h)
 	for _, item := range items {
 		item.Commit.LayoutVersion = CurrentObjectLayoutVersion
 		item.Commit.CreatedAt = item.Commit.CreatedAt.UTC()
-		item.Commit.Mutations = mutationTimesUTC(item.Commit.Mutations)
-		data, err := json.Marshal(item)
-		if err != nil {
-			return nil, err
+		item.Commit.Mutations = codec.MutationTimesUTC(item.Commit.Mutations)
+		if err := enc.Encode(item); err != nil {
+			return "", err
 		}
-		buf.Write(data)
-		buf.WriteByte('\n')
 	}
-	return buf.Bytes(), nil
+	var sum [sha256.Size]byte
+	return hex.EncodeToString(h.Sum(sum[:0])), nil
 }
 
 func commitSegmentsEqual(left []CommitSegmentRef, right []CommitSegmentRef) bool {
@@ -385,4 +383,11 @@ func sortCommitSegmentObjects(items []commitSegmentObject) {
 		}
 		return items[i].Ref.FirstVersion < items[j].Ref.FirstVersion
 	})
+}
+
+func (s *TenantStore) commitSegmentLoadConcurrency() int {
+	if s.SegmentLoadConcurrency <= 0 {
+		return defaultCommitSegmentLoadConcurrency
+	}
+	return s.SegmentLoadConcurrency
 }

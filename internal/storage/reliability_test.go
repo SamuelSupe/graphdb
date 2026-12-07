@@ -771,6 +771,18 @@ func TestRecoverInitialUnpublishedCommit(t *testing.T) {
 	if err := store.putCommitObjectIfAbsent(ctx, store.commitKey("tenant-a", 1, commit.ID), commit); err != nil {
 		t.Fatal(err)
 	}
+	// A normal first commit persists the management record before writing the
+	// commit object. With both heads missing, require explicit lifecycle repair.
+	if _, err := store.RecoverTenant(ctx, "tenant-a"); !errors.Is(err, errMissingGraphManifest) {
+		t.Fatalf("recovery with missing lifecycle and graph heads: %v", err)
+	}
+	if _, exists, _, err := store.getTenantMetadataWithMetaFresh(ctx, "tenant-a"); err != nil || exists {
+		t.Fatalf("unexpected lifecycle record after rejected recovery: exists=%v err=%v", exists, err)
+	}
+	now := time.Now().UTC()
+	if err := store.putTenantMetadata(ctx, "tenant-a", TenantMetadata{TenantID: "tenant-a", Status: TenantStatusActive, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
 	report, err := store.RecoverTenant(ctx, "tenant-a")
 	if err != nil || report.Recovered != 1 || report.EndVersion != 1 {
 		t.Fatalf("recover first unpublished commit: report=%+v error=%v", report, err)

@@ -1,11 +1,14 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/query"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
@@ -27,6 +30,7 @@ const (
 	ErrorCodeInvalidJSON             ErrorCode = "invalid_json"
 	ErrorCodeInvalidQuery            ErrorCode = "invalid_query"
 	ErrorCodeQueryLimitExceeded      ErrorCode = "query_limit_exceeded"
+	ErrorCodeMutationBudget          ErrorCode = storage.IngestErrorMutationBudget
 	ErrorCodeIndexStale              ErrorCode = "index_stale"
 	ErrorCodeReaderNotFresh          ErrorCode = "reader_not_fresh"
 	ErrorCodeQuotaExceeded           ErrorCode = "quota_exceeded"
@@ -74,6 +78,7 @@ var stableErrorCodes = []ErrorCode{
 	ErrorCodeInvalidJSON,
 	ErrorCodeInvalidQuery,
 	ErrorCodeQueryLimitExceeded,
+	ErrorCodeMutationBudget,
 	ErrorCodeIndexStale,
 	ErrorCodeReaderNotFresh,
 	ErrorCodeQuotaExceeded,
@@ -155,15 +160,28 @@ func tenantFromRequest(w http.ResponseWriter, r *http.Request) (string, bool) {
 	return tenantID, true
 }
 
+var jsonResponseBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 1024))
+	},
+}
+
 func writeJSON(w http.ResponseWriter, status int, value any) {
-	data, err := json.Marshal(responseJSONValue(value))
-	if err != nil {
+	buf := jsonResponseBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= 64<<10 {
+			jsonResponseBufPool.Put(buf)
+		}
+	}()
+	if err := json.NewEncoder(buf).Encode(responseJSONValue(value)); err != nil {
+		buf.Reset()
 		status = http.StatusInternalServerError
-		data, _ = json.Marshal(buildErrorResponse(ErrorCodeInternal, "response encoding failed", false, nil))
+		_ = json.NewEncoder(buf).Encode(buildErrorResponse(ErrorCodeInternal, "response encoding failed", false, nil))
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_, _ = w.Write(append(data, '\n'))
+	_, _ = w.Write(buf.Bytes())
 }
 
 func writeError(w http.ResponseWriter, status int, message string) {
@@ -177,6 +195,10 @@ func writeErrorErr(w http.ResponseWriter, status int, err error) {
 }
 
 func writeStorageError(w http.ResponseWriter, err error) {
+	var pressure *storage.BackpressureError
+	if errors.As(err, &pressure) && pressure.RetryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.FormatInt(retryAfterSeconds(pressure.RetryAfter), 10))
+	}
 	response := errorResponseFor(http.StatusInternalServerError, err, "", nil)
 	if response.Code == ErrorCodeInternal {
 		response = buildErrorResponse(ErrorCodeInternal, "internal storage error", false, nil)
@@ -184,40 +206,71 @@ func writeStorageError(w http.ResponseWriter, err error) {
 	writeJSON(w, storageErrorStatus(response.Code), response)
 }
 
+type errorCodeContract struct {
+	Status    int
+	Retryable bool
+}
+
+// errorCodeContracts is the single authoritative HTTP status and retryability
+// table for every stable ErrorCode. Exhaustiveness is enforced by
+// TestErrorCodeContractTableIsExhaustive.
+var errorCodeContracts = map[ErrorCode]errorCodeContract{
+	ErrorCodeBadRequest:              {Status: http.StatusBadRequest, Retryable: false},
+	ErrorCodeInvalidTenant:           {Status: http.StatusBadRequest, Retryable: false},
+	ErrorCodeTenantRequired:          {Status: http.StatusBadRequest, Retryable: false},
+	ErrorCodeTenantDisabled:          {Status: http.StatusForbidden, Retryable: false},
+	ErrorCodeTenantDeleted:           {Status: http.StatusGone, Retryable: false},
+	ErrorCodeOperationDisabled:       {Status: http.StatusMethodNotAllowed, Retryable: false},
+	ErrorCodeNotFound:                {Status: http.StatusNotFound, Retryable: false},
+	ErrorCodeMethodNotAllowed:        {Status: http.StatusMethodNotAllowed, Retryable: false},
+	ErrorCodeRequestTooLarge:         {Status: http.StatusRequestEntityTooLarge, Retryable: false},
+	ErrorCodeTooManyRequests:         {Status: http.StatusTooManyRequests, Retryable: true},
+	ErrorCodeInternal:                {Status: http.StatusInternalServerError, Retryable: false},
+	ErrorCodeInvalidJSON:             {Status: http.StatusBadRequest, Retryable: false},
+	ErrorCodeInvalidQuery:            {Status: http.StatusBadRequest, Retryable: false},
+	ErrorCodeQueryLimitExceeded:      {Status: http.StatusTooManyRequests, Retryable: true},
+	ErrorCodeMutationBudget:          {Status: http.StatusUnprocessableEntity, Retryable: false},
+	ErrorCodeIndexStale:              {Status: http.StatusBadRequest, Retryable: false},
+	ErrorCodeReaderNotFresh:          {Status: http.StatusServiceUnavailable, Retryable: true},
+	ErrorCodeQuotaExceeded:           {Status: http.StatusTooManyRequests, Retryable: false},
+	ErrorCodeLeaseHeld:               {Status: http.StatusConflict, Retryable: true},
+	ErrorCodeManifestCASConflict:     {Status: http.StatusConflict, Retryable: true},
+	ErrorCodeObjectWriteConflict:     {Status: http.StatusConflict, Retryable: true},
+	ErrorCodeObjectStoreUnavailable:  {Status: http.StatusServiceUnavailable, Retryable: true},
+	ErrorCodeTaskConflict:            {Status: http.StatusConflict, Retryable: false},
+	ErrorCodeRepairRequired:          {Status: http.StatusConflict, Retryable: false},
+	ErrorCodeVersionConflict:         {Status: http.StatusConflict, Retryable: false},
+	ErrorCodePreconditionFailed:      {Status: http.StatusPreconditionFailed, Retryable: false},
+	ErrorCodeAtomicValidationFailed:  {Status: http.StatusUnprocessableEntity, Retryable: false},
+	ErrorCodeAtomicSuppressed:        {Status: http.StatusConflict, Retryable: false},
+	ErrorCodeIdempotencyConflict:     {Status: http.StatusConflict, Retryable: false},
+	ErrorCodeIdempotencyInProgress:   {Status: http.StatusConflict, Retryable: true},
+	ErrorCodeWriteConflict:           {Status: http.StatusConflict, Retryable: true},
+	ErrorCodeCoordinatorUnavailable:  {Status: http.StatusServiceUnavailable, Retryable: true},
+	ErrorCodeCommitTailTooLong:       {Status: http.StatusTooManyRequests, Retryable: true},
+	ErrorCodeIndexRebuildRunning:     {Status: http.StatusTooManyRequests, Retryable: true},
+	ErrorCodeMaintenanceTaskRunning:  {Status: http.StatusTooManyRequests, Retryable: true},
+	ErrorCodeWriteAdmissionTimeout:   {Status: http.StatusTooManyRequests, Retryable: true},
+	ErrorCodeWriteBackpressure:       {Status: http.StatusTooManyRequests, Retryable: true},
+	ErrorCodeRequestTimeout:          {Status: http.StatusGatewayTimeout, Retryable: true},
+	ErrorCodeRaftUnavailable:         {Status: http.StatusServiceUnavailable, Retryable: true},
+	ErrorCodeWriteOutcomeUnknown:     {Status: http.StatusServiceUnavailable, Retryable: false},
+	ErrorCodeTenantGenerationChanged: {Status: http.StatusConflict, Retryable: false},
+	ErrorCodeIngestQueueFull:         {Status: http.StatusServiceUnavailable, Retryable: true},
+	ErrorCodeRequestCanceled:         {Status: 499, Retryable: false},
+}
+
 func storageErrorStatus(code ErrorCode) int {
-	switch code {
-	case ErrorCodeInternal:
-		return http.StatusInternalServerError
-	case ErrorCodeNotFound:
-		return http.StatusNotFound
-	case ErrorCodeTenantDisabled:
-		return http.StatusForbidden
-	case ErrorCodeTenantDeleted:
-		return http.StatusGone
-	case ErrorCodeQuotaExceeded, ErrorCodeMaintenanceTaskRunning:
-		return http.StatusTooManyRequests
-	case ErrorCodeLeaseHeld,
-		ErrorCodeManifestCASConflict,
-		ErrorCodeObjectWriteConflict,
-		ErrorCodeTaskConflict,
-		ErrorCodeRepairRequired,
-		ErrorCodeVersionConflict,
-		ErrorCodeIdempotencyConflict,
-		ErrorCodeIdempotencyInProgress,
-		ErrorCodeWriteConflict:
-		return http.StatusConflict
-	case ErrorCodeObjectStoreUnavailable, ErrorCodeCoordinatorUnavailable:
-		return http.StatusServiceUnavailable
-	case ErrorCodeRequestTimeout:
-		return http.StatusGatewayTimeout
-	case ErrorCodeRequestCanceled:
-		return 499
-	default:
-		return http.StatusBadRequest
+	if contract, ok := errorCodeContracts[code]; ok {
+		return contract.Status
 	}
+	return http.StatusInternalServerError
 }
 
 func writeErrorDetail(w http.ResponseWriter, status int, code ErrorCode, message string, retryable bool, detail any) {
+	if isStableErrorCode(code) {
+		w.Header().Set("X-GraphDB-Error-Code", string(code))
+	}
 	writeJSON(w, status, buildErrorResponse(code, message, retryable, detail))
 }
 
@@ -273,19 +326,34 @@ func defaultRetryable(status int) bool {
 
 func errorResponseFor(status int, err error, message string, detail any) ErrorResponse {
 	if err != nil && message == "" {
-		message = err.Error()
+		if errors.Is(err, storage.ErrReceiptStoreUnavailable) {
+			message = storage.ErrReceiptStoreUnavailable.Error()
+		} else {
+			message = err.Error()
+		}
 	}
 	code := defaultErrorCode(status)
 	retryable := defaultRetryable(status)
 	if err != nil {
 		code, retryable = classifyError(err, code, retryable)
+	} else {
+		code, retryable = classifyMessage(message, code, retryable)
 	}
-	code, retryable = classifyMessage(message, code, retryable)
 	return buildErrorResponse(code, message, retryable, detail)
 }
 
 func classifyError(err error, fallback ErrorCode, retryable bool) (ErrorCode, bool) {
+	var notFresh *readerNotFreshError
+	if errors.As(err, &notFresh) {
+		return ErrorCodeReaderNotFresh, true
+	}
+	var pressure *storage.BackpressureError
+	if errors.As(err, &pressure) {
+		return backpressureErrorContract(pressure.Reasons)
+	}
 	switch {
+	case errors.Is(err, storage.ErrTaskConflict):
+		return ErrorCodeTaskConflict, false
 	case errors.Is(err, storage.ErrLeaseHeld):
 		return ErrorCodeLeaseHeld, true
 	case errors.Is(err, storage.ErrObjectStoreUnavailable):
@@ -300,7 +368,7 @@ func classifyError(err error, fallback ErrorCode, retryable bool) (ErrorCode, bo
 		return ErrorCodeIdempotencyConflict, false
 	case errors.Is(err, storage.ErrMaintenanceBusy):
 		return ErrorCodeMaintenanceTaskRunning, true
-	case errors.Is(err, storage.ErrIngestRepairRequired), errors.Is(err, storage.ErrTenantMetadataMissing), errors.Is(err, storage.ErrTenantInitializing):
+	case errors.Is(err, storage.ErrIngestRepairRequired), errors.Is(err, storage.ErrTenantMetadataMissing), errors.Is(err, storage.ErrReceiptStoreUnavailable), errors.Is(err, storage.ErrTenantInitializing):
 		return ErrorCodeRepairRequired, false
 	case errors.Is(err, storage.ErrTenantDisabled):
 		return ErrorCodeTenantDisabled, false

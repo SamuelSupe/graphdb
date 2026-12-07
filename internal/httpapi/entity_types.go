@@ -47,6 +47,9 @@ func (s *Server) loadCITypeCatalogForRead(ctx context.Context, tenantID string, 
 		attribute.Bool("graphdb.ci_type_catalog.best_effort", !requireFresh),
 	)
 	defer func() {
+		if span == nil {
+			return
+		}
 		span.SetAttributes(
 			attribute.Int64("graphdb.read.visible_version", manifest.Version),
 			attribute.Int("graphdb.ci_type_catalog.returned", len(items)),

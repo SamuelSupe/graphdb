@@ -14,6 +14,7 @@ import (
 	"github.com/apache/arrow-go/v18/parquet"
 	pqfile "github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 )
 
 // Wide, small files exercise the production workload: column initialization can
@@ -69,7 +70,7 @@ func pageIndexReadRecords(t testing.TB, reader *pqarrow.FileReader, columns, gro
 	var err error
 	if prepared {
 		var release func()
-		records, release, err = readParquetRecordReader(ctx, reader, columns, groups)
+		records, release, err = parquetio.ReadRecordReader(ctx, reader, columns, groups)
 		if err == nil {
 			defer release()
 		}
@@ -171,7 +172,7 @@ func TestParquetPageIndexTablePreservesResultsAndSourceOwnership(t *testing.T) {
 			t.Fatal(err)
 		}
 		source := &pageIndexTrackedSource{Reader: bytes.NewReader(data)}
-		got, release, err := readParquetTableReader(context.Background(), source)
+		got, release, err := parquetio.ReadTableReader(context.Background(), source)
 		if err != nil {
 			want.Release()
 			t.Fatal(err)
@@ -203,7 +204,7 @@ func TestParquetPageIndexSelectedGroupsLeaveOtherGroupsUnread(t *testing.T) {
 	got.Release()
 	// Even though the bad column is not projected, Arrow originally validates
 	// the whole selected group. Keep that validation rather than hiding damage.
-	_, release, err := readParquetRecordReader(context.Background(), reader, []int{0}, []int{2})
+	_, release, err := parquetio.ReadRecordReader(context.Background(), reader, []int{0}, []int{2})
 	if release != nil {
 		release()
 	}
@@ -223,7 +224,7 @@ func TestParquetPageIndexSeekRetainsOffsetIndexBehavior(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer want.Release()
-	got, release, err := readParquetRecordReader(context.Background(), reader, nil, nil)
+	got, release, err := parquetio.ReadRecordReader(context.Background(), reader, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +269,7 @@ func TestParquetPageIndexPreparationErrorsReleaseAdmission(t *testing.T) {
 				column := file.MetaData().RowGroups[0].Columns[0]
 				column.ColumnIndexOffset, column.ColumnIndexLength = &offset, &length
 			}
-			_, release, err := readParquetRecordReader(ctx, reader, nil, groups)
+			_, release, err := parquetio.ReadRecordReader(ctx, reader, nil, groups)
 			if release != nil {
 				release()
 			}
@@ -277,7 +278,7 @@ func TestParquetPageIndexPreparationErrorsReleaseAdmission(t *testing.T) {
 			}
 			next, stop := context.WithTimeout(context.Background(), time.Second)
 			defer stop()
-			release, err = acquireParquetDecode(next)
+			release, err = parquetio.AcquireDecode(next)
 			if err != nil {
 				t.Fatalf("admission leaked: %v", err)
 			}
@@ -297,7 +298,7 @@ func TestParquetPageIndexPreparationReducesWideFileAllocations(t *testing.T) {
 					var err error
 					if prepared {
 						var release func()
-						records, release, err = readParquetRecordReader(context.Background(), reader, nil, nil)
+						records, release, err = parquetio.ReadRecordReader(context.Background(), reader, nil, nil)
 						if err == nil {
 							defer release()
 						}
@@ -332,7 +333,7 @@ func BenchmarkParquetPageIndexReadTable(b *testing.B) {
 					var err error
 					if prepared {
 						var release func()
-						table, release, err = readParquetTable(context.Background(), data)
+						table, release, err = parquetio.ReadTable(context.Background(), data)
 						if err == nil {
 							table.Release()
 							release()

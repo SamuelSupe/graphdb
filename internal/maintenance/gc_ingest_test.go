@@ -43,7 +43,7 @@ func TestGCReceiptRetentionPolicyChangeRestartsScan(t *testing.T) {
 	seconds := int64(3600)
 	config.IngestReceiptMaxAgeSeconds = &seconds
 	report, tenantReport := MaintenanceReport{}, TenantMaintenanceReport{TenantID: "tenant-a"}
-	runner.maybeRunGC(ctx, "tenant-a", now, config, &report, &tenantReport)
+	runner.maybeRunGC(ctx, "tenant-a", now, config, false, &report, &tenantReport)
 	if len(report.Errors) != 0 || audit["deleted_ingest_receipts"] != 2 || audit["ingest_receipt_max_age_seconds"] != seconds {
 		t.Fatalf("scheduled receipt cleanup: report=%+v audit=%+v", report, audit)
 	}

@@ -8,6 +8,33 @@ import (
 	"sort"
 )
 
+// DeferReplicatedPageReclaim queues immutable pages the sweep proved
+// unreachable. The application still owns the affected partitions when it
+// deletes these pages, so a later prepare cannot reuse them before deletion.
+func (s *FileStore) DeferReplicatedPageReclaim(ctx context.Context, keys []string) error {
+	journal := s.replicationJournal(ctx)
+	if journal == nil {
+		return ErrReplicationWriteRequired
+	}
+	journal.reclaim = append(journal.reclaim, keys...)
+	return nil
+}
+
+func (s *FileStore) reclaimReplicatedPages(ctx context.Context, journal *replicationJournal) error {
+	if len(journal.reclaim) == 0 {
+		return nil
+	}
+	finish := replicationOperation(ctx, "replication_reclaim_pages")
+	err := runIndexWriteJobs(context.WithoutCancel(ctx), len(journal.reclaim), func(ctx context.Context, index int) error {
+		return s.deleteConditional(ctx, journal.reclaim[index], PutCondition{}, true)
+	})
+	if err == nil {
+		err = journal.syncDirectories()
+	}
+	finish(err)
+	return err
+}
+
 // Every mutation has a durable before-image, including an absence marker for
 // new objects. Sync each final file once before directories and the commit
 // marker; an interrupted barrier still rolls back the whole application.
@@ -35,6 +62,9 @@ func (j *replicationJournal) syncFiles() error {
 	}
 	sort.Strings(paths)
 	workers := min(2, len(paths))
+	if j.batched.Load() {
+		workers = min(indexWriteConcurrency, len(paths))
+	}
 	err := runIndexWriteJobs(context.Background(), workers, func(ctx context.Context, worker int) error {
 		for index := worker; index < len(paths); index += workers {
 			if err := ctx.Err(); err != nil {

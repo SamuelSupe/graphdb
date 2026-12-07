@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/apache/arrow-go/v18/parquet"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 )
 
 type fileReader interface {
@@ -81,11 +82,11 @@ func (f *parquetDecodeFile) Close() error {
 // openParquetDecodeReader always takes decode admission before an object-read slot.
 // The caller owns both until Close; the nested decoder reuses the admission.
 func openParquetDecodeReader(ctx context.Context, objects ObjectStore, key string) (context.Context, *parquetDecodeFile, error) {
-	release, err := acquireParquetDecode(ctx)
+	release, err := parquetio.AcquireDecode(ctx)
 	if err != nil {
 		return ctx, nil, err
 	}
-	ctx = context.WithValue(ctx, parquetDecodeAdmissionKey{}, true)
+	ctx = parquetio.WithDecodeAdmission(ctx)
 	reader, err := openFileReader(ctx, objects, key)
 	if err != nil {
 		release()
@@ -123,10 +124,10 @@ func (s *FileStore) OpenReader(ctx context.Context, key string) (result fileRead
 	if err != nil {
 		return nil, err
 	}
-	if err := s.verifySafeParent(path); err != nil {
+	if err := s.verifySafeMutationParent(ctx, path); err != nil {
 		return nil, err
 	}
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if os.IsNotExist(err) {
 		return nil, ErrNotFound
 	}
@@ -151,7 +152,52 @@ func (s *MeteredObjectStore) UnwrapObjectStore() ObjectStore       { return s.In
 func (s *ReadProtectedObjectStore) UnwrapObjectStore() ObjectStore { return s.Inner }
 func (s *DelayedReadObjectStore) UnwrapObjectStore() ObjectStore   { return s.Inner }
 
-func (s *WriterObjectCache) OpenReader(ctx context.Context, key string) (fileReader, error) {
+func (s *WriterObjectCache) Exists(ctx context.Context, key string) (exists bool, err error) {
+	defer func() { recordReplicationFailure(ctx, err) }()
+	if err := objectContextErr(ctx); err != nil {
+		return false, err
+	}
+	if cachedExists, hit := s.getCachedExists(key); hit {
+		return cachedExists, nil
+	}
+	return objectExists(ctx, s.Inner, key)
+}
+func (s *DelayedReadObjectStore) Exists(ctx context.Context, key string) (bool, error) {
+	if err := s.wait(ctx); err != nil {
+		return false, err
+	}
+	return objectExists(ctx, s.Inner, key)
+}
+func (s *ReadProtectedObjectStore) Exists(ctx context.Context, key string) (bool, error) {
+	release, err := s.acquireRead(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	return objectExists(ctx, s.Inner, key)
+}
+func (s *MeteredObjectStore) Exists(ctx context.Context, key string) (bool, error) {
+	ctx, done := s.start(withExpectedObjectNotFound(ctx), "head", key, -1)
+	ok, err := objectExists(ctx, s.Inner, key)
+	if !ok && err == nil {
+		done(ErrNotFound)
+	} else {
+		done(err)
+	}
+	return ok, err
+}
+
+func (s *WriterObjectCache) OpenReader(ctx context.Context, key string) (reader fileReader, err error) {
+	defer func() { recordReplicationFailure(ctx, err) }()
+	if err := objectContextErr(ctx); err != nil {
+		return nil, err
+	}
+	if data, hit, cacheErr := s.getReadOnlyData(key); hit || cacheErr != nil {
+		if cacheErr != nil {
+			return nil, cacheErr
+		}
+		return &managedFileReader{ReaderAtSeeker: bytes.NewReader(data), ctx: ctx, close: func() error { return nil }}, nil
+	}
 	return openFileReader(ctx, s.Inner, key)
 }
 func (s *DelayedReadObjectStore) OpenReader(ctx context.Context, key string) (fileReader, error) {

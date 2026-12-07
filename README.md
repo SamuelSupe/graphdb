@@ -1,8 +1,8 @@
-# GGraphDB 2.4.4
+# GGraphDB
 
 **A multi-tenant property graph database, with a built-in management console.**
 
-[简体中文](README.zh-CN.md) · [Download](https://github.com/SamuelSupe/graphdb/releases/tag/v2.4.4) · [Documentation](docs/README.md) · [Release notes](release/local-disk.md)
+[简体中文](README.zh-CN.md) · [Stable download](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.3) · [Documentation](docs/README.md) · [Release notes](release/local-disk.md)
 
 Manage entities, relationships and source-governed ingestion; query the graph with
 JSON DSL or GraphQL. Start with one process and one local disk. Add independent
@@ -12,20 +12,34 @@ storage is optional for snapshot backups.
 
 [Start](#start) · [Write and query](#write-and-query) · [Choose a deployment](#deployment-options) · [Validation](#validation-and-limits)
 
-## Current release
+## Releases
 
-**[2.4.4](https://github.com/SamuelSupe/graphdb/releases/tag/v2.4.4)** fixes ambiguous entity identities, invalid batches blocking WAL progress, quadratic array deduplication and numeric aggregation overflow. Standalone writes adopt the new identity rules automatically, alongside inode protection and online tenant metadata recovery. Release binaries use **Go 1.27.3**.
+**[2.7.3](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.3)** hardens Raft apply and backpressure, graph and query execution, and Go SDK stream closure.
 
-| Area | What 2.4.4 provides |
+**[2.7.2](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.2)** fixes occasional JSON and NDJSON response truncation in tenant-sharded clusters, corrects sorted path pagination and edge-based neighbor aggregations, and completes the final NDJSON record for partitioned graph queries.
+
+**[2.7.1](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.1)** fixes index health reporting after a reverse index catalog write fails during a full rebuild or an incremental update.
+
+**[2.7.0](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.0)** converges core storage, WAL, backup, and query IR subsystems, adds Raft ReadIndex, inline snapshot transfer, retained Raft log-tail indexing, and sharded copy-on-write adjacency/partition maps, expands Raft protocol support to 1–14 (defaulting to protocol 1), and delivers comprehensive stability, durability, lock-ordering, query, HTTP, and SDK hardening.
+
+**[2.6.5](https://github.com/SamuelSupe/graphdb/releases/tag/v2.6.5)** fixes a local-disk GC failure during concurrent writes and preserves completed partition GC work on recovery. It also reports interrupted HTTP streams in Prometheus and detects incomplete reads in the Go and Python SDKs.
+
+**[2.6.1](https://github.com/SamuelSupe/graphdb/releases/tag/v2.6.1)** returns a complete, retryable HTTP 503 when Raft maintenance cancels a read before its response starts. Writes on interrupted streams remain bounded.
+
+**[2.6.0](https://github.com/SamuelSupe/graphdb/releases/tag/v2.6.0)** includes opt-in large-graph sharding and partitioned WAL. Raft defaults to protocol 1. Protocol 12 requires explicit activation on the home group. See [activation and upgrade limits](docs/partition-wal-ingestion.zh-CN.md#显式启用与升级) and [2.6.0 validation](https://github.com/SamuelSupe/graphdb/blob/v2.6.0/release/local-disk.md#持续写入验证).
+
+**[2.5.1](https://github.com/SamuelSupe/graphdb/releases/tag/v2.5.1)** enables durable asynchronous WAL ingestion in standalone Compose and splits oversized index catch-up into ordered incremental updates. Release binaries use **Go 1.27.3**.
+
+| Area | Capabilities in 2.7.3 |
 | --- | --- |
 | Management UI | Embedded English / Simplified Chinese console at `/ui/`; no separate frontend service |
 | Daily workflows | Chart overview, structured forms and details, query workbench, ingestion and maintenance |
 | Large tenant registries | Server-side tenant ID search and bounded pages for tenant selection and cluster placements |
-| Bounded indexes | Opt-in adjacency trees, local page merging and pruned range scans; legacy layouts and global edge cursors retained |
-| Reliability | Deterministic replication failures, cancelable reads, durable replay and protected GC continuation |
-| Deployment | Standalone direct/WAL, independent Raft replicas and tenant-sharded Raft groups |
+| Bounded indexes | Opt-in adjacency trees, local page merging, sharded COW maps and pruned range scans; legacy layouts and global edge cursors retained |
+| Reliability | Durable receipt publication, WAL replay, offline receipt checks, manifest protection, ReadIndex linearizable reads and automatic inode reclamation |
+| Deployment | Standalone direct/WAL, independent Raft replicas and tenant-sharded Raft groups, with opt-in large-graph partitioning and partitioned WAL |
 
-See [release validation](docs/validation-v2.4.4.md) for evidence and [version boundaries](docs/naming-and-compatibility.md) for compatibility.
+See [release checks](docs/release-checklist.md#273-qualification) for evidence and [version boundaries](docs/naming-and-compatibility.md) for compatibility.
 
 ## Start
 
@@ -43,7 +57,7 @@ Prefer a packaged binary? Follow [release deployment](docs/user/release-deployme
 <details>
 <summary>Container alternative</summary>
 
-Run from the repository root. The default Compose deployment has one service and one persistent volume.
+Run from the repository root. The standalone Compose deployment has one service and one persistent volume. Ingest batches use the local WAL and return HTTP 202 after fsync. Use `GRAPHDB_INGEST_MODE=direct` for synchronous ingestion without a WAL, or send `Prefer: wait=committed` to wait for a WAL batch's terminal result.
 
 ```sh
 docker compose up -d --build
@@ -150,11 +164,11 @@ both. Configure authentication, tenant authorization and TLS at your
 
 ## Validation and limits
 
-This round verified cold replay of old commits, recovery of invalid v2.4.3 WAL batches, durable failure status after restart and protocol-4 replica consistency on OrbStack Linux. The [2.4.4 validation record](docs/validation-v2.4.4.md), exact-tag gates and packaged evidence define release qualification.
+Development testing exercised power loss during shared graph-file publication, first receipt database creation and WAL replay. The [2.5.0 power-cut record](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.5.0.md), exact-tag gates and packaged evidence define release qualification.
 
-Across three same-host HTTP repetitions of a 16,000-string array, median `append_unique` latency fell from approximately **4.25 seconds in v2.4.3 to 7 milliseconds** in the candidate. This focused comparison does not establish production throughput, overall write P99 or capacity. [Historical tail measurements](docs/performance-tail-validation-2026-10-20.zh-CN.md) remain relevant.
+Across three same-host HTTP repetitions of a 16,000-string array, median `append_unique` latency fell from approximately **4.25 seconds in v2.4.3 to 7 milliseconds** in the candidate. This focused comparison does not establish production throughput, overall write P99 or capacity. [Historical tail measurements](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-tail-validation-2026-10-20.zh-CN.md) remain relevant.
 
-**Upgrade boundary:** New commits record their identity rules; old commits retain their original replay semantics. Already merged entities are not automatically separated. Keep a pre-upgrade backup: older binaries cannot safely reuse directories after new-format writes. Raft still defaults to protocol 1; activate protocol 4 separately after upgrading every voter. See the [upgrade guide](docs/raft-rolling-upgrade.zh-CN.md). Cross-host reliability, day-scale stability and production capacity remain unqualified.
+**Upgrade boundary.** Standalone startup persists local directory format v2 before enabling packed receipts. Keep a complete pre-upgrade runtime backup and restore it into a separate directory for rollback. Raft defaults to protocol 1. See [version boundaries](docs/naming-and-compatibility.md). Cross-host reliability, day-scale stability and production capacity remain unqualified.
 
 <details>
 <summary>Storage and publication design</summary>
@@ -180,7 +194,7 @@ decoding and rollback still consume resources. See [architecture](docs/architect
 | Use the console | [Management UI](docs/management-ui.md) |
 | Build a query or client | [Query capabilities](docs/query_capabilities.md) · [GraphQL](docs/graphql.md) · [OpenAPI](docs/openapi.yaml) · [Go SDK](sdk/go/graphdb/README.md) · [Python SDK](sdk/python/README.md) |
 | Maintain the service | [Product operations](docs/product-operations.zh-CN.md) · [Raft operations](docs/raft-operations.zh-CN.md) · [Diagnostic metrics](docs/diagnostics-metrics.zh-CN.md) |
-| Check release evidence | [2.4.4 validation](docs/validation-v2.4.4.md) · [Compatibility](docs/naming-and-compatibility.md) |
+| Check release evidence | [2.7.3 release checks](docs/release-checklist.md#273-qualification) · [Compatibility](docs/naming-and-compatibility.md) |
 
 Some cluster operations guides are currently Chinese-only; the user guide and console documentation are bilingual.
 
@@ -200,4 +214,6 @@ The runtime gate exercises direct/WAL ingestion, graph APIs, maintenance and
 restart consistency. Scripts manage their own processes and retain evidence in
 the printed output directory.
 
-[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License — rights reserved](LICENSE)
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+
+GGraphDB is licensed under the [Apache License 2.0](LICENSE).

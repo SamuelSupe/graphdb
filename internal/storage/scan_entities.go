@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
-
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -199,9 +199,9 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 		attribute.Int("graphdb.scan.catalog_pages", len(catalog.EntityPages)),
 	)
 	decodeStats := &parquetDecodeTraceStats{}
-	ctx = withParquetDecodeTraceStats(ctx, decodeStats)
+	ctx = parquetio.WithDecodeTraceStats(ctx, decodeStats)
 	defer func() {
-		admissions, wait := decodeStats.snapshot()
+		admissions, wait := decodeStats.Snapshot()
 		stats.parquetAdmissions += admissions
 		stats.parquetAdmissionWait += wait
 		span.SetAttributes(append(entityScanResultTraceAttrs(result), stats.attrs()...)...)
@@ -264,8 +264,8 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 		if exclusiveFileStore(s.Objects) != nil {
 			return s.loadLocalEntityPage(ctx, tenantID, version, spec, options, cursor)
 		}
-		reusePhysicalObject := objectRefCounts[key] > 1
-		if object, ok := objectBytes[key]; reusePhysicalObject && ok {
+		keepPhysicalObject := objectRefCounts[key] > 1
+		if object, ok := objectBytes[key]; ok {
 			loaded.data = object.data
 			loaded.meta = object.meta
 			loaded.cached = object.cached
@@ -279,7 +279,7 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 			if loadErr != nil || !loaded.available {
 				return loaded, loadErr
 			}
-			if reusePhysicalObject {
+			if keepPhysicalObject {
 				objectBytes[key] = entityScanObjectBytes{data: loaded.data, meta: loaded.meta, cached: loaded.cached}
 			}
 			if loaded.cached {
@@ -288,12 +288,9 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 				stats.objectLoads++
 			}
 		}
-		if shouldScanParquetEntityCandidates(options, cursor) {
+		if shouldScanParquetEntityCandidates(options) {
 			stats.candidateFilterRequests++
 			scan, ok := candidateScans[key]
-			if !reusePhysicalObject {
-				ok = false
-			}
 			if !ok {
 				candidateCtx, candidateSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.candidate_filter",
 					attribute.Int("graphdb.scan.object_bytes", len(loaded.data)),
@@ -310,7 +307,7 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 				if loadErr != nil {
 					return loaded, loadErr
 				}
-				if reusePhysicalObject {
+				if keepPhysicalObject {
 					candidateScans[key] = scan
 				}
 				stats.candidateObjectScans++
@@ -337,10 +334,16 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 		duration := time.Since(started)
 		stats.parquetDecodes++
 		stats.parquetDecodeDuration += duration
-		decodeSpan.SetAttributes(
-			attribute.Int("graphdb.scan.decoded_entities", len(loaded.page.Entities)),
-			attribute.Bool("graphdb.scan.page_readable", loadErr == nil && entityPageReadable(loaded.page, tenantID, version, spec)),
-		)
+		readable := loadErr == nil && entityPageReadable(loaded.page, tenantID, version, spec)
+		if readable && spec.ContentHash != "" {
+			loaded.page.logicalContentHash = spec.ContentHash
+		}
+		if decodeSpan.IsRecording() {
+			decodeSpan.SetAttributes(
+				attribute.Int("graphdb.scan.decoded_entities", len(loaded.page.Entities)),
+				attribute.Bool("graphdb.scan.page_readable", readable),
+			)
+		}
 		endStorageSpan(decodeSpan, loadErr)
 		return loaded, loadErr
 	}
@@ -400,12 +403,12 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 		if !entityPageReadable(loaded.page, tenantID, version, spec) {
 			return false, false, nil
 		}
-		done, available, err = consume(loaded.page, loaded.candidates, shouldScanParquetEntityCandidates(options, cursor))
+		done, available, err = consume(loaded.page, loaded.candidates, shouldScanParquetEntityCandidates(options))
 		if err != nil {
 			return false, false, err
 		}
 		_, rawSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.cache_raw_page")
-		s.putCachedIndexObject("entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash, loaded.data, loaded.meta)
+		s.putVerifiedCachedIndexObject("entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash, loaded.data, loaded.meta)
 		if len(loaded.data) > 0 {
 			stats.rawCacheStores++
 		}
@@ -459,6 +462,13 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 				}
 			}
 			done, ok, err := consumeSpec(spec, key, nil)
+			if count := objectRefCounts[key] - 1; count <= 0 {
+				delete(objectRefCounts, key)
+				delete(objectBytes, key)
+				delete(candidateScans, key)
+			} else {
+				objectRefCounts[key] = count
+			}
 			if err != nil || !ok {
 				return EntityScanResult{}, ok, err
 			}
@@ -499,7 +509,11 @@ func entityScanPage(tenantID string, version int64, items []graph.Entity, option
 		last := page[len(page)-1]
 		next = encodeScanCursor(scanCursor{Version: version, CatalogHash: catalogHash, After: scanKey(entityShardID(last.ID), last.ID), Query: entityScanQueryHash(options)})
 	}
-	return EntityScanResult{TenantID: tenantID, Version: version, Entities: append([]graph.Entity(nil), page...), NextCursor: next, IndexedRead: true}
+	entities := make([]graph.Entity, len(page))
+	for i := range page {
+		entities[i] = graph.CopyEntity(page[i])
+	}
+	return EntityScanResult{TenantID: tenantID, Version: version, Entities: entities, NextCursor: next, IndexedRead: true}
 }
 
 func entityMatchesScan(entity graph.Entity, options EntityScanOptions) bool {
@@ -510,6 +524,10 @@ func entityMatchesScan(entity graph.Entity, options EntityScanOptions) bool {
 		return false
 	}
 	return entityMatchesSource(entity, options.Source)
+}
+
+func EntityMatchesSource(entity graph.Entity, source string) bool {
+	return entityMatchesSource(entity, source)
 }
 
 func entityMatchesSource(entity graph.Entity, source string) bool {

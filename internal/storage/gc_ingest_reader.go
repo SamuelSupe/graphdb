@@ -10,6 +10,7 @@ import (
 	"time"
 
 	pqfile "github.com/apache/arrow-go/v18/parquet/file"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 )
 
 // Metadata parsing errors are conservative retention, but underlying disk IO
@@ -90,12 +91,12 @@ func (s *TenantStore) readIngestReceiptForGCWithBuffers(ctx context.Context, ten
 	}()
 	// Acquire decode admission before opening a read-protected handle, so
 	// waiting decoders cannot exhaust the object-read permits.
-	releaseDecode, err := acquireParquetDecode(ctx)
+	releaseDecode, err := parquetio.AcquireDecode(ctx)
 	if err != nil {
 		return result, err
 	}
 	defer releaseDecode()
-	ctx = context.WithValue(ctx, parquetDecodeAdmissionKey{}, true)
+	ctx = parquetio.WithDecodeAdmission(ctx)
 	source, err := openFileReader(withExpectedObjectNotFound(ctx), s.Objects, key)
 	if err != nil {
 		return result, err
@@ -163,7 +164,7 @@ func (s *TenantStore) readIngestReceiptForGCWithBuffers(ctx context.Context, ten
 		return result, ctx.Err()
 	}
 	defer full.Close()
-	table, err := readPreparedParquetTable(ctx, full)
+	table, err := parquetio.ReadPreparedTable(ctx, full)
 	if err != nil {
 		result.invalid = true
 		return result, ctx.Err()

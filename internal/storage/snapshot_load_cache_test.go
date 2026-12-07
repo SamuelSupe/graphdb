@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 )
 
 func snapshotCacheFixture(t testing.TB) (*TenantStore, *trackedSnapshotReadStore, ShardedSnapshotCatalog) {
@@ -169,7 +170,7 @@ func TestSnapshotDecodeWaitIsMeasuredSeparately(t *testing.T) {
 	store, _, catalog := snapshotCacheFixture(t)
 	ConfigureParquetDecodeMaxConcurrent(1)
 	t.Cleanup(func() { ConfigureParquetDecodeMaxConcurrent(0) })
-	release, err := acquireParquetDecode(context.Background())
+	release, err := parquetio.AcquireDecode(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}

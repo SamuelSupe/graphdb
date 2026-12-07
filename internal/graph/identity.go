@@ -36,7 +36,7 @@ func (g *Graph) findEntityByIdentity(entity Entity) (string, identitySignature, 
 	ownerID := ""
 	var ownerSignature identitySignature
 	for _, signature := range signatures {
-		id := g.identityIndex[entity.Kind][signature.Value]
+		id := g.identityIndex[entity.Kind].At(signature.Value)
 		if id == "" {
 			continue
 		}
@@ -64,37 +64,65 @@ type identitySignature struct {
 }
 
 func (g *Graph) identitySignatures(entity Entity) []identitySignature {
-	signatures := make([]identitySignature, 0)
-	signatures = append(signatures, g.ciIdentitySignatures(entity, entityConfidence(entity))...)
-	signatures = append(signatures, g.sourceIdentitySignatures(entity.Sources)...)
-	sortIdentitySignatures(signatures)
+	ciSigs := g.ciIdentitySignatures(entity, entityConfidence(entity))
+	srcSigs := g.sourceIdentitySignatures(entity.Sources)
+	if len(ciSigs) == 0 && len(srcSigs) == 0 {
+		return nil
+	}
+	var signatures []identitySignature
+	if len(srcSigs) == 0 {
+		signatures = ciSigs
+	} else if len(ciSigs) == 0 {
+		signatures = srcSigs
+	} else {
+		signatures = make([]identitySignature, 0, len(ciSigs)+len(srcSigs))
+		signatures = append(signatures, ciSigs...)
+		signatures = append(signatures, srcSigs...)
+	}
+	if len(signatures) > 1 {
+		sortIdentitySignatures(signatures)
+	}
 	return signatures
 }
 
 func (g *Graph) lookupIdentitySignatures(entity Entity) []identitySignature {
-	signatures := make([]identitySignature, 0)
-	signatures = append(signatures, g.ciIdentitySignatures(entity, entity.Confidence)...)
-	if entity.Source != "" && entity.ExternalID != "" {
+	ciSigs := g.ciIdentitySignatures(entity, entity.Confidence)
+	srcSigs := g.sourceIdentitySignatures(entity.Sources)
+	hasDirect := entity.Source != "" && entity.ExternalID != ""
+	total := len(ciSigs) + len(srcSigs)
+	if hasDirect {
+		total++
+	}
+	if total == 0 {
+		return nil
+	}
+	signatures := make([]identitySignature, 0, total)
+	signatures = append(signatures, ciSigs...)
+	if hasDirect {
 		signatures = append(signatures, g.sourceIdentitySignature(EntitySource{
 			Source:     entity.Source,
 			ExternalID: entity.ExternalID,
 		}))
 	}
-	signatures = append(signatures, g.sourceIdentitySignatures(entity.Sources)...)
-	sortIdentitySignatures(signatures)
+	signatures = append(signatures, srcSigs...)
+	if len(signatures) > 1 {
+		sortIdentitySignatures(signatures)
+	}
 	return signatures
 }
 
 func (g *Graph) ciIdentitySignatures(entity Entity, confidence float64) []identitySignature {
-	signatures := make([]identitySignature, 0)
-	if ciType, ok := g.CITypes[entity.Kind]; ok {
-		for _, key := range ciType.IdentityKeys {
-			if key.ConfidenceThreshold > 0 && confidence < key.ConfidenceThreshold {
-				continue
-			}
-			if value, ok := ciIdentitySignature(entity, key, g.legacyIdentity); ok {
-				signatures = append(signatures, identitySignature{Value: value, Strategy: key.Strategy})
-			}
+	ciType, ok := g.CITypes[entity.Kind]
+	if !ok || len(ciType.IdentityKeys) == 0 {
+		return nil
+	}
+	var signatures []identitySignature
+	for _, key := range ciType.IdentityKeys {
+		if key.ConfidenceThreshold > 0 && confidence < key.ConfidenceThreshold {
+			continue
+		}
+		if value, ok := ciIdentitySignature(entity, key, g.legacyIdentity); ok {
+			signatures = append(signatures, identitySignature{Value: value, Strategy: key.Strategy})
 		}
 	}
 	return signatures
@@ -177,6 +205,7 @@ func (g *Graph) WithCommitIdentity(commit Commit) (*Graph, error) {
 	if err := clone.useCommitIdentity(commit); err != nil {
 		return nil, err
 	}
+	clone.cow = nil
 	return clone, nil
 }
 
@@ -191,13 +220,13 @@ func (g *Graph) useCommitIdentity(commit Commit) error {
 		return nil
 	}
 	g.legacyIdentity = legacy
-	g.identityIndex = make(map[string]map[string]string)
+	g.identityIndex = make(map[string]*ShardedMap[string])
 	for id, entity := range g.Entities.All() {
 		if g.identityIndex[entity.Kind] == nil {
-			g.identityIndex[entity.Kind] = make(map[string]string)
+			g.identityIndex[entity.Kind] = NewShardedMap[string]()
 		}
 		for _, signature := range g.identitySignatures(entity) {
-			g.identityIndex[entity.Kind][signature.Value] = id
+			g.identityIndex[entity.Kind].Set(signature.Value, id)
 		}
 	}
 	return nil
@@ -227,14 +256,35 @@ func mergeEntityWithSpecs(existing, incoming Entity, fieldSpecs map[string]Field
 				}
 			}
 		}
-		if _, ok := merged.Fields[key]; !ok || entityRankCanOverwrite(incoming, existing) {
-			merged.Fields[key] = value
+		current, exists := merged.Fields[key]
+		if !exists || isEmptyFieldValue(current) {
+			if !exists || !isEmptyFieldValue(value) {
+				merged.Fields[key] = copyAny(value)
+				setFieldSource(&merged, key, fieldSourceOrEntityOwner(incoming, key))
+			}
+			continue
+		}
+		if isEmptyFieldValue(value) {
+			continue
+		}
+		if incomingCanOverwrite(fieldSourceOrEntityOwner(merged, key), fieldSourceOrEntityOwner(incoming, key)) {
+			merged.Fields[key] = copyAny(value)
 			setFieldSource(&merged, key, fieldSourceOrEntityOwner(incoming, key))
 		}
 	}
+	if len(incoming.Identity) > 0 && merged.Identity == nil {
+		merged.Identity = make(map[string]any, len(incoming.Identity))
+	}
 	for key, value := range incoming.Identity {
-		if _, ok := merged.Identity[key]; !ok || entityRankCanOverwrite(incoming, existing) {
-			merged.Identity[key] = value
+		if fieldVal, hasField := merged.Fields[key]; hasField {
+			merged.Identity[key] = copyAny(fieldVal)
+		} else if _, ok := merged.Identity[key]; !ok || entityRankCanOverwrite(incoming, existing) {
+			merged.Identity[key] = copyAny(value)
+		}
+	}
+	for key := range merged.Identity {
+		if fieldVal, hasField := merged.Fields[key]; hasField {
+			merged.Identity[key] = copyAny(fieldVal)
 		}
 	}
 	merged.Sources = mergeSources(merged.Sources, incoming.Sources)
@@ -242,6 +292,14 @@ func mergeEntityWithSpecs(existing, incoming Entity, fieldSpecs map[string]Field
 	merged.SourceRank = maxInt(existing.SourceRank, incoming.SourceRank)
 	merged.Source = firstNonEmpty(existing.Source, incoming.Source)
 	merged.ExternalID = firstNonEmpty(existing.ExternalID, incoming.ExternalID)
+	incomingOwner := writeOwnerFromEntity(incoming, incoming.Version, incoming.UpdatedAt)
+	if incoming.ExistenceSource != nil {
+		incomingOwner = *incoming.ExistenceSource
+	}
+	if merged.ExistenceSource == nil || incomingCanOverwrite(*merged.ExistenceSource, incomingOwner) {
+		ownerCopy := incomingOwner
+		merged.ExistenceSource = &ownerCopy
+	}
 	if incoming.ID != "" && incoming.ID != existing.ID {
 		merged.MergedFrom = appendUnique(merged.MergedFrom, incoming.ID)
 	}
@@ -315,17 +373,19 @@ func sourceRankBetter(incomingPriority int, incomingConfidence float64, existing
 }
 
 func appendUnique(values []string, more ...string) []string {
-	seen := map[string]struct{}{}
+	seen := make(map[string]struct{}, len(values)+len(more))
 	out := make([]string, 0, len(values)+len(more))
-	for _, value := range append(values, more...) {
-		if value == "" {
-			continue
+	for _, slice := range [][]string{values, more} {
+		for _, value := range slice {
+			if value == "" {
+				continue
+			}
+			if _, ok := seen[value]; ok {
+				continue
+			}
+			seen[value] = struct{}{}
+			out = append(out, value)
 		}
-		if _, ok := seen[value]; ok {
-			continue
-		}
-		seen[value] = struct{}{}
-		out = append(out, value)
 	}
 	return out
 }

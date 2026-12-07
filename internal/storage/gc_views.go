@@ -109,6 +109,17 @@ func (v *gcView) deletionBlock(key string) (gcDeletionBlock, uint64) {
 	return gcDeletionAllowed, 0
 }
 
+func (v *gcView) stale() bool {
+	if v == nil {
+		return false
+	}
+	r := v.files.runtime
+	r.mu.Lock()
+	stale := v.gate.rootGeneration != v.rootGeneration
+	r.mu.Unlock()
+	return stale
+}
+
 func (s *TenantStore) gcView(tenant string) *gcView {
 	files := s.localFileStore()
 	if files == nil {

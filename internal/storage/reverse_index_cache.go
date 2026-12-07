@@ -12,12 +12,34 @@ type cachedReverseIndexCatalog struct {
 	checked time.Time
 }
 
-type reverseIndexCatalogLoad struct {
-	done    chan struct{}
-	catalog ReverseIndexCatalog
-	meta    ObjectMeta
-	err     error
-	retry   bool
+type reverseIndexCatalogLoad = catalogSingleflightLoad[ReverseIndexCatalog]
+
+func (s *TenantStore) getCachedReverseIndexCatalog(tenantID string) (ReverseIndexCatalog, ObjectMeta, bool) {
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	cached, ok := s.reverseIndexCatalogCache[tenantID]
+	if !ok || !cached.meta.Exists {
+		return ReverseIndexCatalog{}, ObjectMeta{}, false
+	}
+	return copyReverseIndexCatalog(cached.catalog), cached.meta, true
+}
+
+func (s *TenantStore) getReverseIndexCatalogForWriteWithMeta(
+	ctx context.Context,
+	tenantID string,
+) (ReverseIndexCatalog, ObjectMeta, error) {
+	if err := ValidateTenantID(tenantID); err != nil {
+		return ReverseIndexCatalog{}, ObjectMeta{}, err
+	}
+	if catalog, meta, ok := s.getCachedReverseIndexCatalog(tenantID); ok {
+		return catalog, meta, nil
+	}
+	catalog, meta, err := s.getReverseIndexCatalogWithMeta(ctx, tenantID)
+	if err != nil {
+		return ReverseIndexCatalog{}, meta, err
+	}
+	s.setCachedReverseIndexCatalog(tenantID, catalog, meta)
+	return catalog, meta, nil
 }
 
 func (s *TenantStore) getCachedReverseIndexCatalogLocked(
@@ -35,106 +57,29 @@ func (s *TenantStore) loadReverseIndexCatalog(
 	ctx context.Context,
 	tenantID string,
 ) (ReverseIndexCatalog, ObjectMeta, error) {
-	for {
-		if err := ctx.Err(); err != nil {
-			return ReverseIndexCatalog{}, ObjectMeta{}, err
-		}
-		s.lockMu.Lock()
-		if catalog, meta, ok := s.getCachedReverseIndexCatalogLocked(
-			tenantID, time.Now(),
-		); ok {
-			s.lockMu.Unlock()
-			return reverseIndexCatalogCacheResult(catalog, meta)
-		}
-		if load := s.reverseIndexCatalogLoads[tenantID]; load != nil {
-			s.lockMu.Unlock()
-			select {
-			case <-load.done:
-				if load.retry {
-					continue
-				}
-				return copyReverseIndexCatalog(
-					load.catalog,
-				), load.meta, load.err
-			case <-ctx.Done():
-				return ReverseIndexCatalog{}, ObjectMeta{}, ctx.Err()
+	return loadSingleflightCatalog(s, ctx, tenantID, catalogSingleflightOps[ReverseIndexCatalog]{
+		abortMessage: "reverse index catalog load aborted",
+		getFresh:     s.getCachedReverseIndexCatalogLocked,
+		getLoads:     func() map[string]*reverseIndexCatalogLoad { return s.reverseIndexCatalogLoads },
+		setLoads:     func(m map[string]*reverseIndexCatalogLoad) { s.reverseIndexCatalogLoads = m },
+		getGen:       func(tenantID string) uint64 { return s.reverseIndexCatalogGeneration[tenantID] },
+		fetch:        s.getReverseIndexCatalogWithMeta,
+		store: func(tenantID string, catalog ReverseIndexCatalog, meta ObjectMeta, err error, now time.Time) {
+			if err == nil {
+				s.setReverseIndexCatalogCacheEntryLocked(tenantID, cachedReverseIndexCatalog{
+					catalog: copyReverseIndexCatalog(catalog),
+					meta:    meta,
+					checked: now,
+				})
+			} else if errors.Is(err, ErrNotFound) {
+				s.setReverseIndexCatalogCacheEntryLocked(tenantID, cachedReverseIndexCatalog{
+					meta:    meta,
+					checked: now,
+				})
 			}
-		}
-		load := &reverseIndexCatalogLoad{done: make(chan struct{})}
-		s.reverseIndexCatalogLoads[tenantID] = load
-		s.lockMu.Unlock()
-
-		catalog, meta, err := s.getReverseIndexCatalogWithMeta(
-			ctx, tenantID,
-		)
-		s.finishReverseIndexCatalogLoad(
-			tenantID, load, catalog, meta, err,
-			loadCanceledByContext(ctx, err),
-		)
-		if load.retry {
-			continue
-		}
-		return copyReverseIndexCatalog(load.catalog), load.meta, load.err
-	}
-}
-
-func (s *TenantStore) finishReverseIndexCatalogLoad(
-	tenantID string,
-	load *reverseIndexCatalogLoad,
-	catalog ReverseIndexCatalog,
-	meta ObjectMeta,
-	err error,
-	canceled bool,
-) {
-	s.lockMu.Lock()
-	if s.reverseIndexCatalogLoads[tenantID] != load {
-		// A restore or publication detached this load. Its waiters should
-		// join the current load, and its result must not repopulate the cache.
-		load.retry = true
-		close(load.done)
-		s.lockMu.Unlock()
-		return
-	}
-	if cached, cachedMeta, ok := s.getCachedReverseIndexCatalogLocked(
-		tenantID, time.Now(),
-	); ok {
-		catalog, meta = cached, cachedMeta
-		_, _, err = reverseIndexCatalogCacheResult(cached, cachedMeta)
-	} else if err == nil {
-		s.setReverseIndexCatalogCacheEntryLocked(
-			tenantID,
-			cachedReverseIndexCatalog{
-				catalog: copyReverseIndexCatalog(catalog),
-				meta:    meta,
-				checked: time.Now(),
-			},
-		)
-	} else if errors.Is(err, ErrNotFound) {
-		s.setReverseIndexCatalogCacheEntryLocked(
-			tenantID,
-			cachedReverseIndexCatalog{
-				meta:    meta,
-				checked: time.Now(),
-			},
-		)
-	}
-	load.catalog = copyReverseIndexCatalog(catalog)
-	load.meta = meta
-	load.err = err
-	load.retry = canceled
-	delete(s.reverseIndexCatalogLoads, tenantID)
-	close(load.done)
-	s.lockMu.Unlock()
-}
-
-func reverseIndexCatalogCacheResult(
-	catalog ReverseIndexCatalog,
-	meta ObjectMeta,
-) (ReverseIndexCatalog, ObjectMeta, error) {
-	if !meta.Exists {
-		return ReverseIndexCatalog{}, meta, ErrNotFound
-	}
-	return catalog, meta, nil
+		},
+		copyValue: copyReverseIndexCatalog,
+	})
 }
 
 func (s *TenantStore) setCachedReverseIndexCatalog(
@@ -153,9 +98,14 @@ func (s *TenantStore) setCachedReverseIndexCatalog(
 	s.setReverseIndexCatalogCacheEntryLocked(tenantID, entry)
 }
 
-func (s *TenantStore) invalidateReverseIndexCatalogLocked(tenantID string) {
-	delete(s.reverseIndexCatalogCache, tenantID)
-	delete(s.reverseIndexCatalogLoads, tenantID)
+func (s *TenantStore) setReverseIndexCatalogCacheEntry(
+	tenantID string,
+	entry cachedReverseIndexCatalog,
+) {
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	s.bumpReverseIndexCatalogGenerationLocked(tenantID)
+	s.setReverseIndexCatalogCacheEntryLocked(tenantID, entry)
 }
 
 func (s *TenantStore) setReverseIndexCatalogCacheEntryLocked(
@@ -182,4 +132,9 @@ func copyReverseIndexCatalog(
 			append([]IndexObject(nil), catalog.EdgeShards[i].Objects...)
 	}
 	return catalog
+}
+
+func (s *TenantStore) invalidateReverseIndexCatalogLocked(tenantID string) {
+	delete(s.reverseIndexCatalogCache, tenantID)
+	delete(s.reverseIndexCatalogLoads, tenantID)
 }

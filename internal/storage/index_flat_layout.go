@@ -6,6 +6,8 @@ import (
 	"path"
 	"strconv"
 	"strings"
+
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/identity"
 )
 
 // IndexWriteLayout is part of a replicated command. A false setting is
@@ -133,7 +135,7 @@ func (s parquetIndexLayout) indexCatalogVersionHashKeys(tenantID string, version
 	if hash == "" {
 		return []string{s.indexCatalogVersionKey(tenantID, version)}
 	}
-	relative := path.Join("catalogs", objectSegment(hash)+".parquet")
+	relative := path.Join("catalogs", identity.ObjectSegment(hash)+".parquet")
 	legacy := path.Join(s.parquetVersionPrefix(tenantID, version), relative)
 	name, ok := flatIndexObjectName(relative)
 	if !ok {

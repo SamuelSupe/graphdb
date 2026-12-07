@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
 )
 
 func TestIntegrityAuditReportsMissingManifestCommit(t *testing.T) {
@@ -195,7 +196,7 @@ func TestRepairAllCommitReferencesRepairsMissingRelationTypeEdges(t *testing.T) 
 		t.Fatalf("decode commit: %v", err)
 	}
 	commit.Mutations.UpsertRelationTypes = nil
-	data, err = marshalParquetCommitObject(ctx, commit)
+	data, err = codec.MarshalCommit(ctx, commit)
 	if err != nil {
 		t.Fatalf("encode corrupt commit: %v", err)
 	}

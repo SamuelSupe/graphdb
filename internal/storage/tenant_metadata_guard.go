@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
 )
 
 // Task admission checks must not create a tenant as a side effect.
@@ -43,7 +45,7 @@ func tenantCreateRequestHash(options TenantCreateOptions) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return objectContentHash(data), nil
+	return codec.ContentHash(data), nil
 }
 
 func tenantWritableStatus(status string) error {

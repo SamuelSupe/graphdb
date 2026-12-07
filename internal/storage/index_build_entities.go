@@ -14,56 +14,45 @@ import (
 )
 
 func buildEntityPages(g *graph.Graph, version int64, at ...time.Time) []EntityPageData {
-	counts := entityPageCounts(g)
 	now := artifactTime(at)
-	pages := newEntityPageBuckets(counts, version, now)
+	pages := make(map[string]*EntityPageData, min(256, max(1, g.Entities.Len())))
 	for _, entity := range g.Entities.All() {
-		appendEntityPage(pages, entity)
+		appendEntityPage(pages, entity, version, now)
 	}
 	return finishEntityPages(pages)
 }
 
 func buildEntityPagesFromEntities(entities []graph.Entity, version int64, at ...time.Time) []EntityPageData {
-	counts := make(map[string]int, len(entities))
-	for _, entity := range entities {
-		counts[entityShardID(entity.ID)]++
-	}
 	now := artifactTime(at)
-	pages := newEntityPageBuckets(counts, version, now)
+	pages := make(map[string]*EntityPageData, min(256, max(1, len(entities))))
 	for _, entity := range entities {
-		appendEntityPage(pages, entity)
+		appendEntityPage(pages, entity, version, now)
 	}
 	return finishEntityPages(pages)
 }
 
-func newEntityPageBuckets(counts map[string]int, version int64, now time.Time) map[string]EntityPageData {
-	pages := make(map[string]EntityPageData, len(counts))
-	for shardID, count := range counts {
-		pages[shardID] = EntityPageData{
+func appendEntityPage(pages map[string]*EntityPageData, entity graph.Entity, version int64, now time.Time) {
+	shardID := entityShardID(entity.ID)
+	page := pages[shardID]
+	if page == nil {
+		page = &EntityPageData{
 			LayoutVersion: CurrentObjectLayoutVersion,
 			Shard:         shardID,
-			Entities:      make([]graph.Entity, 0, count),
 			Version:       version,
 			UpdatedAt:     now,
 			hashCanonical: true,
 		}
+		pages[shardID] = page
 	}
-	return pages
-}
-
-func appendEntityPage(pages map[string]EntityPageData, entity graph.Entity) {
-	shardID := entityShardID(entity.ID)
-	page := pages[shardID]
 	page.Entities = append(page.Entities, entity)
 	page.hashCanonical = page.hashCanonical && graphEntityHashCanonical(entity)
-	pages[shardID] = page
 }
 
-func finishEntityPages(pages map[string]EntityPageData) []EntityPageData {
+func finishEntityPages(pages map[string]*EntityPageData) []EntityPageData {
 	items := make([]EntityPageData, 0, len(pages))
 	for _, page := range pages {
 		sort.Slice(page.Entities, func(i, j int) bool { return page.Entities[i].ID < page.Entities[j].ID })
-		items = append(items, page)
+		items = append(items, *page)
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].Shard < items[j].Shard })
 	return items
@@ -143,14 +132,6 @@ func mergeEntityPagePack(group entityPageDataPackGroup) EntityPageData {
 	}
 	sort.Slice(merged.Entities, func(i, j int) bool { return merged.Entities[i].ID < merged.Entities[j].ID })
 	return merged
-}
-
-func entityPageCounts(g *graph.Graph) map[string]int {
-	pages := map[string]int{}
-	for _, entity := range g.Entities.All() {
-		pages[entityShardID(entity.ID)]++
-	}
-	return pages
 }
 
 func entityShardID(id string) string {
@@ -244,4 +225,12 @@ func (s *TenantStore) entityIDFromRecordKey(tenantID string, key string) (string
 		return "", false, nil
 	}
 	return id, true, nil
+}
+
+func entityPageCounts(g *graph.Graph) map[string]int {
+	pages := map[string]int{}
+	for _, entity := range g.Entities.All() {
+		pages[entityShardID(entity.ID)]++
+	}
+	return pages
 }

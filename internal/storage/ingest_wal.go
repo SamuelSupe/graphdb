@@ -1,25 +1,24 @@
 package storage
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"gitlab.jiagouyun.com/guance/graphdb/internal/dirlock"
 	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	"gitlab.jiagouyun.com/guance/graphdb/internal/dirlock"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/wal"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -39,8 +38,8 @@ var (
 	ErrIngestWALClosed               = errors.New("ingest WAL is closed")
 	ErrIngestWALFull                 = errors.New("ingest WAL disk limit reached")
 	ErrIngestWALLocked               = errors.New("ingest WAL is locked by another process")
-	ErrIngestWALCorrupt              = errors.New("ingest WAL is corrupt")
-	ErrIngestWALFailed               = errors.New("ingest WAL writer failed")
+	ErrIngestWALCorrupt              = wal.ErrCorrupt
+	ErrIngestWALFailed               = wal.ErrFailed
 	ErrIngestWALRecordTooLarge       = errors.New("ingest WAL payload is too large")
 	ErrIngestWALRecordExceedsSegment = errors.New("ingest WAL record exceeds segment size")
 )
@@ -54,6 +53,9 @@ const (
 	IngestWALFinalized
 	IngestWALFailed
 )
+
+// A terminal frame contains the record ID, final state, and timestamp only.
+const ingestTerminalFrameBytes = 256
 
 type IngestWALConfig struct {
 	DiskSpace     DiskSpacePolicy
@@ -114,6 +116,11 @@ func (c IngestWALConfig) controlReserveBytes() int64 {
 	return 0
 }
 
+func (c IngestWALConfig) terminalReserveBytes() int64 {
+	control := c.controlReserveBytes()
+	return min(control, max(ingestTerminalFrameBytes, min(control/2, 4<<10)))
+}
+
 func defaultIngestWALControlReserve(c IngestWALConfig) int64 {
 	reserve := c.MaxBytes / 10
 	if reserve > c.SegmentBytes {
@@ -145,10 +152,12 @@ type IngestWALAppendResult struct {
 }
 
 type ingestWALAppendRequest struct {
-	ctx     context.Context
-	kind    IngestWALRecordType
-	payload []byte
-	done    chan ingestWALAppendResponse
+	ctx        context.Context
+	kind       IngestWALRecordType
+	payload    []byte
+	ids        []string
+	headOfLine bool
+	done       chan ingestWALAppendResponse
 }
 
 type ingestWALAppendResponse struct {
@@ -159,6 +168,7 @@ type ingestWALAppendResponse struct {
 type ingestWALBatchRecord struct {
 	kind    IngestWALRecordType
 	payload []byte
+	id      string
 }
 
 type ingestWALPruneRequest struct {
@@ -168,15 +178,6 @@ type ingestWALPruneRequest struct {
 	generation uint64
 	done       chan error
 	completed  func(error)
-}
-
-func (r ingestWALPruneRequest) complete(err error) {
-	if r.completed != nil {
-		r.completed(err)
-	}
-	if r.done != nil {
-		r.done <- err
-	}
 }
 
 type ingestWALSegment struct {
@@ -193,10 +194,13 @@ type ingestWALWriteFile interface {
 }
 
 type IngestWAL struct {
-	checkpointGeneration atomic.Uint64
-	recoveredLSN         uint64
-	config               IngestWALConfig
-	lockFile             *os.File
+	checkpointGeneration         atomic.Uint64
+	hasCheckpoint                atomic.Bool
+	recoveredLSN                 uint64
+	recoveredSegmentsNeedPruning bool
+	legacyTerminalIDs            map[string]struct{}
+	config                       IngestWALConfig
+	lockFile                     *os.File
 
 	appendCh chan ingestWALAppendRequest
 	pruneCh  chan ingestWALPruneRequest
@@ -213,6 +217,10 @@ type IngestWAL struct {
 // before starting the writer. Replay must release completed history as it goes
 // to keep recovery memory proportional to outstanding requests.
 func OpenIngestWAL(config IngestWALConfig, replay func(IngestWALRecord) error) (*IngestWAL, error) {
+	return openIngestWAL(config, replay, nil)
+}
+
+func openIngestWAL(config IngestWALConfig, replay func(IngestWALRecord) error, live ingestWALLiveRecords) (*IngestWAL, error) {
 	if replay == nil {
 		return nil, fmt.Errorf("ingest WAL recovery callback is required")
 	}
@@ -225,32 +233,42 @@ func OpenIngestWAL(config IngestWALConfig, replay func(IngestWALRecord) error) (
 	if err := os.Chmod(config.Dir, 0o700); err != nil {
 		return nil, fmt.Errorf("secure ingest WAL directory: %w", err)
 	}
-	lockFile, err := acquireIngestWALLock(config.Dir)
+	lockFile, err := dirlock.Acquire(filepath.Join(config.Dir, ingestWALLockFile))
 	if err != nil {
-		return nil, err
+		if errors.Is(err, dirlock.ErrLocked) {
+			return nil, fmt.Errorf("%w: %v", ErrIngestWALLocked, err)
+		}
+		return nil, fmt.Errorf("open ingest WAL process lock: %w", err)
 	}
 	if err := cleanupIngestWALTemps(config.Dir); err != nil {
 		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
 		_ = lockFile.Close()
 		return nil, err
 	}
-	segments, nextLSN, totalBytes, err := scanIngestWAL(config.Dir, replay)
+	segments, nextLSN, totalBytes, err := scanIngestWALWithDurability(config.Dir, config.Durability, replay)
 	if err != nil {
 		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
 		_ = lockFile.Close()
 		return nil, err
 	}
 	wal := &IngestWAL{
-		recoveredLSN: nextLSN - 1,
-		config:       config,
-		lockFile:     lockFile,
-		appendCh:     make(chan ingestWALAppendRequest, config.AppendQueue),
-		pruneCh:      make(chan ingestWALPruneRequest, 1),
-		closeCh:      make(chan struct{}),
-		done:         make(chan struct{}),
-		ready:        make(chan error, 1),
+		recoveredLSN:                 nextLSN - 1,
+		recoveredSegmentsNeedPruning: len(segments) > 1 || (len(segments) == 1 && segments[0].size > 0),
+		config:                       config,
+		lockFile:                     lockFile,
+		appendCh:                     make(chan ingestWALAppendRequest, config.AppendQueue),
+		pruneCh:                      make(chan ingestWALPruneRequest),
+		closeCh:                      make(chan struct{}),
+		done:                         make(chan struct{}),
+		ready:                        make(chan error, 1),
 	}
-	go wal.run(segments, nextLSN, totalBytes)
+	if live != nil && totalBytes > config.MaxBytes-ingestTerminalFrameBytes {
+		wal.legacyTerminalIDs = make(map[string]struct{}, len(live))
+		for id := range live {
+			wal.legacyTerminalIDs[id] = struct{}{}
+		}
+	}
+	go wal.run(segments, nextLSN, totalBytes, live)
 	if err := <-wal.ready; err != nil {
 		closeErr := wal.Close()
 		if closeErr == nil {
@@ -261,7 +279,19 @@ func OpenIngestWAL(config IngestWALConfig, replay func(IngestWALRecord) error) (
 	return wal, nil
 }
 
-func (w *IngestWAL) Append(ctx context.Context, kind IngestWALRecordType, payload []byte) (result IngestWALAppendResult, err error) {
+func (w *IngestWAL) Append(ctx context.Context, kind IngestWALRecordType, payload []byte) (IngestWALAppendResult, error) {
+	return w.append(ctx, kind, payload, nil)
+}
+
+func (w *IngestWAL) append(ctx context.Context, kind IngestWALRecordType, payload []byte, ids []string) (result IngestWALAppendResult, err error) {
+	return w.appendWithOptions(ctx, kind, payload, ids, false)
+}
+
+func (w *IngestWAL) appendHeadOfLine(ctx context.Context, kind IngestWALRecordType, payload []byte, ids []string) (result IngestWALAppendResult, err error) {
+	return w.appendWithOptions(ctx, kind, payload, ids, true)
+}
+
+func (w *IngestWAL) appendWithOptions(ctx context.Context, kind IngestWALRecordType, payload []byte, ids []string, headOfLine bool) (result IngestWALAppendResult, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -305,10 +335,12 @@ func (w *IngestWAL) Append(ctx context.Context, kind IngestWALRecordType, payloa
 		}
 	}
 	request := ingestWALAppendRequest{
-		ctx:     ctx,
-		kind:    kind,
-		payload: append([]byte(nil), payload...),
-		done:    make(chan ingestWALAppendResponse, 1),
+		ctx:        ctx,
+		kind:       kind,
+		payload:    append([]byte(nil), payload...),
+		ids:        ids,
+		headOfLine: headOfLine,
+		done:       make(chan ingestWALAppendResponse, 1),
 	}
 	select {
 	case w.appendCh <- request:
@@ -354,6 +386,9 @@ func (w *IngestWAL) appendBatch(ctx context.Context, records []ingestWALBatchRec
 			kind:    record.kind,
 			payload: append([]byte(nil), record.payload...),
 			done:    make(chan ingestWALAppendResponse, 1),
+		}
+		if record.id != "" {
+			requests[index].ids = []string{record.id}
 		}
 	}
 
@@ -407,21 +442,6 @@ func (w *IngestWAL) appendBatch(ctx context.Context, records []ingestWALBatchRec
 // The caller must only advance beforeLSN past requests that no longer need WAL recovery.
 func (w *IngestWAL) Prune(ctx context.Context, beforeLSN uint64) error {
 	return w.prune(ctx, beforeLSN, false)
-}
-
-// Terminal completion only schedules optional reclamation. Keep at most one
-// queued maintenance request; active checkpoint work also covers completions
-// that preceded its snapshot. Pressure-driven prune still waits explicitly.
-func (w *IngestWAL) requestCheckpoint(completed func(error)) {
-	request := ingestWALPruneRequest{
-		ctx: context.Background(), checkpoint: true,
-		generation: w.checkpointGeneration.Load(), completed: completed,
-	}
-	select {
-	case <-w.done:
-	case w.pruneCh <- request:
-	default:
-	}
 }
 
 func (w *IngestWAL) prune(ctx context.Context, beforeLSN uint64, checkpoint bool, since ...uint64) error {
@@ -488,452 +508,27 @@ func (w *IngestWAL) unavailableError() error {
 	return ErrIngestWALClosed
 }
 
-func (w *IngestWAL) run(segments []ingestWALSegment, nextLSN uint64, totalBytes int64) {
-	defer close(w.done)
-	state := ingestWALWriterState{
-		wal:        w,
-		segments:   segments,
-		nextLSN:    nextLSN,
-		totalBytes: totalBytes,
-		writtenLSN: nextLSN - 1,
-		durableLSN: nextLSN - 1,
+func (r ingestWALPruneRequest) complete(err error) {
+	if r.completed != nil {
+		r.completed(err)
 	}
-	checkpointInfo, checkpointErr := os.Stat(filepath.Join(w.config.Dir, ingestWALCheckpointFile))
-	state.checkpointRequired = checkpointErr == nil
-	if checkpointErr == nil {
-		state.checkpointBytes = checkpointInfo.Size()
-	}
-	err := state.openCurrent()
-	if err == nil {
-		err = state.initializeDurableTail()
-	}
-	if err != nil {
-		if state.file != nil {
-			err = errors.Join(err, state.file.Close())
-		}
-		if state.tailFile != nil {
-			err = errors.Join(err, state.tailFile.Close())
-		}
-		w.recordError(err)
-		w.ready <- err
-		state.failPending(err)
-		return
-	}
-	w.ready <- nil
-	defer func() {
-		closeErr := state.syncAndClose()
-		w.recordError(closeErr)
-		state.failPending(w.unavailableError())
-	}()
-	for {
-		select {
-		case first := <-w.appendCh:
-			if err := state.writeGroup(first); err != nil {
-				state.failPending(err)
-				return
-			}
-		case request := <-w.pruneCh:
-			var err error
-			if request.checkpoint {
-				if request.generation >= w.checkpointGeneration.Load() {
-					err = state.checkpoint(request.ctx)
-					if err == nil {
-						w.checkpointGeneration.Add(1)
-					}
-				}
-			} else {
-				err = state.prune(request.beforeLSN)
-			}
-			if errors.Is(err, ErrIngestWALFailed) {
-				w.recordError(err)
-				request.complete(err)
-				state.failPending(err)
-				return
-			}
-			request.complete(err)
-		case <-w.closeCh:
-			return
-		}
+	if r.done != nil {
+		r.done <- err
 	}
 }
 
-type ingestWALWriterState struct {
-	checkpointRequired bool
-	tailFile           *os.File
-	tailSequence       uint64
-	wal                *IngestWAL
-	file               ingestWALWriteFile
-	segments           []ingestWALSegment
-	current            int
-	nextLSN            uint64
-	totalBytes         int64
-	checkpointBytes    int64
-	writtenLSN         uint64
-	durableLSN         uint64
-	acceptedSequence   uint64
-}
-
-func (s *ingestWALWriterState) openCurrent() error {
-	if len(s.segments) == 0 {
-		if err := s.createSegment(s.nextLSN); err != nil {
-			return err
-		}
+// Terminal completion only schedules optional reclamation. Keep at most one
+// queued maintenance request; active checkpoint work also covers completions
+// that preceded its snapshot. Pressure-driven prune still waits explicitly.
+func (w *IngestWAL) requestCheckpoint(completed func(error)) {
+	request := ingestWALPruneRequest{
+		ctx: context.Background(), checkpoint: true,
+		generation: w.checkpointGeneration.Load(), completed: completed,
 	}
-	s.current = len(s.segments) - 1
-	path := s.segments[s.current].path
-	openWriterFile := s.wal.config.openWriterFile
-	if openWriterFile == nil {
-		openWriterFile = func(path string) (ingestWALWriteFile, error) {
-			return os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
-		}
-	}
-	file, err := openWriterFile(path)
-	if err != nil {
-		return fmt.Errorf("open ingest WAL segment %q: %w", path, err)
-	}
-	s.file = file
-	s.observeState(0)
-	return nil
-}
-
-func (s *ingestWALWriterState) createSegment(startLSN uint64) error {
-	path := filepath.Join(s.wal.config.Dir, ingestWALSegmentName(startLSN))
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return fmt.Errorf("create ingest WAL segment %q: %w", path, err)
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	if err := syncDirectory(s.wal.config.Dir); err != nil {
-		return fmt.Errorf("sync ingest WAL directory: %w", err)
-	}
-	s.segments = append(s.segments, ingestWALSegment{path: path, startLSN: startLSN})
-	return nil
-}
-
-func (s *ingestWALWriterState) writeGroup(first ingestWALAppendRequest) error {
-	requests := []ingestWALAppendRequest{first}
-	payloadBytes := len(first.payload)
-	timer := time.NewTimer(s.wal.config.FsyncInterval)
-collect:
-	for payloadBytes < s.wal.config.BufferBytes {
-		select {
-		case request := <-s.wal.appendCh:
-			requests = append(requests, request)
-			payloadBytes += len(request.payload)
-		case <-timer.C:
-			break collect
-		case <-s.wal.closeCh:
-			break collect
-		}
-	}
-	if !timer.Stop() {
-		select {
-		case <-timer.C:
-		default:
-		}
-	}
-	return s.writeRequests(requests)
-}
-
-func (s *ingestWALWriterState) writeRequests(requests []ingestWALAppendRequest) error {
-	pending := make([]ingestWALAppendRequest, 0, len(requests))
-	results := make([]IngestWALAppendResult, 0, len(requests))
-	var buffer bytes.Buffer
-	flush := func() error {
-		if buffer.Len() == 0 {
-			return nil
-		}
-		groupStarted := time.Now()
-		groupBytes := buffer.Len()
-		groupRecords := len(pending)
-		groupSpan := startIngestWALGroupSpan(pending, groupBytes, s.wal.config.Durability)
-		if len(results) > 0 {
-			groupSpan.SetAttributes(
-				attribute.Int64("graphdb.ingest.wal.first_lsn", int64(results[0].LSN)),
-				attribute.Int64("graphdb.ingest.wal.last_lsn", int64(results[len(results)-1].LSN)),
-			)
-		}
-		s.observeState(groupBytes)
-		written, err := s.file.Write(buffer.Bytes())
-		if err == nil && written != buffer.Len() {
-			err = io.ErrShortWrite
-		}
-		if err != nil {
-			s.observeSync("error", groupRecords, groupBytes, time.Since(groupStarted), err)
-			endStorageSpan(groupSpan, err)
-			return err
-		}
-		s.segments[s.current].size += int64(written)
-		s.totalBytes += int64(written)
-		if s.wal.config.Durability == IngestWALDurabilitySync {
-			if err := syncStorageFile(s.file); err != nil {
-				s.observeSync("error", groupRecords, groupBytes, time.Since(groupStarted), err)
-				endStorageSpan(groupSpan, err)
-				return err
-			}
-			// The boundary becomes durable after the frames, before any ACK.
-			// Recovery may discard a corrupt suffix only beyond this proof.
-			if err := s.persistDurableTail(results[len(results)-1].LSN); err != nil {
-				s.observeSync("error", groupRecords, groupBytes, time.Since(groupStarted), err)
-				endStorageSpan(groupSpan, err)
-				return err
-			}
-		}
-		if len(results) > 0 {
-			s.writtenLSN = results[len(results)-1].LSN
-			if s.wal.config.Durability == IngestWALDurabilitySync {
-				s.durableLSN = s.writtenLSN
-			}
-		}
-		syncStatus := "ok"
-		if s.wal.config.Durability != IngestWALDurabilitySync {
-			syncStatus = "os"
-		}
-		s.observeSync(syncStatus, groupRecords, groupBytes, time.Since(groupStarted), nil)
-		s.observeState(0)
-		endStorageSpan(groupSpan, nil)
-		for i, request := range pending {
-			result := results[i]
-			result.Durable = s.wal.config.Durability == IngestWALDurabilitySync
-			if request.kind == IngestWALAccepted {
-				s.acceptedSequence++
-				result.acceptedSequence = s.acceptedSequence
-			}
-			request.done <- ingestWALAppendResponse{result: result}
-		}
-		buffer.Reset()
-		pending = pending[:0]
-		results = results[:0]
-		return nil
-	}
-	failPending := func(err error) {
-		for _, request := range pending {
-			request.done <- ingestWALAppendResponse{err: err}
-		}
-		pending = pending[:0]
-		results = results[:0]
-		buffer.Reset()
-	}
-
-	for index, request := range requests {
-		if err := request.ctx.Err(); err != nil {
-			request.done <- ingestWALAppendResponse{err: err}
-			continue
-		}
-		frameBytes := int64(ingestWALHeaderBytes + len(request.payload) + ingestWALChecksumBytes)
-		if frameBytes > s.wal.config.SegmentBytes {
-			request.done <- ingestWALAppendResponse{err: fmt.Errorf(
-				"%w: record=%d segment=%d",
-				ErrIngestWALRecordExceedsSegment,
-				frameBytes,
-				s.wal.config.SegmentBytes,
-			)}
-			continue
-		}
-		limit := s.wal.config.MaxBytes
-		if request.kind == IngestWALAccepted {
-			limit -= s.wal.config.controlReserveBytes()
-		}
-		if s.totalBytes+int64(buffer.Len())+frameBytes > limit {
-			request.done <- ingestWALAppendResponse{err: ErrIngestWALFull}
-			continue
-		}
-		if s.segments[s.current].size+int64(buffer.Len())+frameBytes > s.wal.config.SegmentBytes {
-			if err := flush(); err != nil {
-				fatalErr := errors.Join(ErrIngestWALFailed, err)
-				s.wal.recordError(fatalErr)
-				failPending(fatalErr)
-				s.failRequests(requests[index:], fatalErr)
-				return fatalErr
-			}
-			if err := s.rotate(); err != nil {
-				fatalErr := errors.Join(ErrIngestWALFailed, err)
-				s.wal.recordError(fatalErr)
-				s.failRequests(requests[index:], fatalErr)
-				return fatalErr
-			}
-		}
-		lsn := s.nextLSN
-		offset := s.segments[s.current].size + int64(buffer.Len())
-		frame := encodeIngestWALFrame(request.kind, lsn, request.payload)
-		_, _ = buffer.Write(frame)
-		s.nextLSN++
-		s.segments[s.current].maxLSN = lsn
-		pending = append(pending, request)
-		results = append(results, IngestWALAppendResult{
-			LSN:     lsn,
-			Segment: filepath.Base(s.segments[s.current].path),
-			Offset:  offset,
-		})
-		if buffer.Len() >= s.wal.config.BufferBytes {
-			if err := flush(); err != nil {
-				fatalErr := errors.Join(ErrIngestWALFailed, err)
-				s.wal.recordError(fatalErr)
-				failPending(fatalErr)
-				s.failRequests(requests[index+1:], fatalErr)
-				return fatalErr
-			}
-		}
-	}
-	if err := flush(); err != nil {
-		fatalErr := errors.Join(ErrIngestWALFailed, err)
-		s.wal.recordError(fatalErr)
-		failPending(fatalErr)
-		return fatalErr
-	}
-	return nil
-}
-
-func (s *ingestWALWriterState) failRequests(requests []ingestWALAppendRequest, err error) {
-	for _, request := range requests {
-		request.done <- ingestWALAppendResponse{err: err}
-	}
-}
-
-func (s *ingestWALWriterState) rotate() error {
-	if err := s.syncAndClose(); err != nil {
-		return err
-	}
-	if err := s.createSegment(s.nextLSN); err != nil {
-		return err
-	}
-	if s.wal.config.Logger != nil {
-		s.wal.config.Logger.Info("ingest_wal_segment_rotated", map[string]any{
-			"start_lsn":  s.nextLSN,
-			"disk_bytes": s.totalBytes,
-		})
-	}
-	if err := s.openCurrent(); err != nil {
-		return err
-	}
-	// Pruning may immediately remove the previous segment. Move the durable
-	// boundary to the new empty segment before its predecessor can disappear.
-	return s.persistDurableTail(s.writtenLSN)
-}
-
-func (s *ingestWALWriterState) prune(beforeLSN uint64) (err error) {
-	if beforeLSN == 0 {
-		return nil
-	}
-	unlinked, unlinkedBytes := 0, int64(0)
-	defer func() {
-		if observer, ok := s.wal.config.Observer.(ingestWALStorageObserver); ok {
-			status := "ok"
-			if err != nil {
-				status = "error"
-			}
-			observer.RecordIngestWALPrune(status, unlinked, unlinkedBytes)
-		}
-	}()
-	current := s.segments[s.current]
-	if current.size > 0 && current.maxLSN < beforeLSN {
-		if err := s.rotate(); err != nil {
-			return errors.Join(ErrIngestWALFailed, err)
-		}
-	}
-	kept := make([]ingestWALSegment, 0, len(s.segments))
-	removed := 0
-	var reclaimed int64
-	var removeErr error
-	for index, segment := range s.segments {
-		if index == s.current || segment.maxLSN == 0 || segment.maxLSN >= beforeLSN {
-			kept = append(kept, segment)
-			continue
-		}
-		deleteErr := os.Remove(segment.path)
-		if deleteErr != nil && !errors.Is(deleteErr, os.ErrNotExist) {
-			kept = append(kept, s.segments[index:]...)
-			removeErr = deleteErr
-			break
-		}
-		if deleteErr == nil {
-			unlinked++
-			unlinkedBytes += segment.size
-		}
-		s.totalBytes -= segment.size
-		reclaimed += segment.size
-		removed++
-	}
-	currentPath := s.segments[s.current].path
-	s.segments = kept
-	for index := range s.segments {
-		if s.segments[index].path == currentPath {
-			s.current = index
-			break
-		}
-	}
-	syncErr := syncDirectory(s.wal.config.Dir)
-	s.observeState(0)
-	if removed > 0 && s.wal.config.Logger != nil {
-		s.wal.config.Logger.Info("ingest_wal_segments_pruned", map[string]any{
-			"segments":        removed,
-			"reclaimed_bytes": reclaimed,
-			"disk_bytes":      s.totalBytes,
-			"before_lsn":      beforeLSN,
-		})
-	}
-	return errors.Join(removeErr, syncErr)
-}
-
-func (s *ingestWALWriterState) syncAndClose() (err error) {
-	defer func() {
-		if s.tailFile != nil {
-			err = errors.Join(err, s.tailFile.Close())
-			s.tailFile = nil
-		}
-	}()
-	if s.file == nil {
-		return nil
-	}
-	syncErr := syncStorageFile(s.file)
-	if syncErr == nil && s.writtenLSN != s.durableLSN {
-		syncErr = s.persistDurableTail(s.writtenLSN)
-	}
-	closeErr := s.file.Close()
-	s.file = nil
-	return errors.Join(syncErr, closeErr)
-}
-
-func (s *ingestWALWriterState) failPending(err error) {
-	for {
-		select {
-		case request := <-s.wal.appendCh:
-			request.done <- ingestWALAppendResponse{err: err}
-		case request := <-s.wal.pruneCh:
-			request.complete(err)
-		default:
-			return
-		}
-	}
-}
-
-func (s *ingestWALWriterState) observeSync(status string, records int, bytes int, duration time.Duration, syncErr error) {
-	if s.wal.config.Observer != nil {
-		s.wal.config.Observer.RecordIngestWALSync(status, records, bytes, duration)
-	}
-	if status == "error" && s.wal.config.Logger != nil {
-		s.wal.config.Logger.Error("ingest_wal_sync_failed", map[string]any{
-			"records":     records,
-			"bytes":       bytes,
-			"error":       syncErr.Error(),
-			"duration_ms": duration.Milliseconds(),
-		})
-	}
-}
-
-func (s *ingestWALWriterState) observeState(bufferBytes int) {
-	if s.wal.config.Observer != nil {
-		s.wal.config.Observer.RecordIngestWALState(
-			bufferBytes,
-			s.totalBytes,
-			s.writtenLSN,
-			s.durableLSN,
-		)
-		if observer, ok := s.wal.config.Observer.(ingestWALStorageObserver); ok {
-			observer.RecordIngestWALStorageState(len(s.segments), max(0, s.totalBytes-s.checkpointBytes), s.checkpointBytes)
-		}
+	select {
+	case <-w.done:
+	case w.pruneCh <- request:
+	default:
 	}
 }
 
@@ -946,10 +541,6 @@ func acquireIngestWALLock(dir string) (*os.File, error) {
 		return nil, fmt.Errorf("open ingest WAL process lock: %w", err)
 	}
 	return lock, nil
-}
-
-func scanIngestWAL(dir string, replay func(IngestWALRecord) error) ([]ingestWALSegment, uint64, int64, error) {
-	return scanIngestWALFiles(dir, replay, true)
 }
 
 func scanIngestWALFiles(dir string, replay func(IngestWALRecord) error, repairTail bool) ([]ingestWALSegment, uint64, int64, error) {
@@ -1133,73 +724,4 @@ func scanIngestWALSegmentPrefix(path string, repairTail bool, previousLSN uint64
 		return 0, 0, fmt.Errorf("%w: WAL durable boundary is not present", ErrIngestWALCorrupt)
 	}
 	return lastLSN, size, nil
-}
-
-func truncateIngestWALTail(file *os.File, path string, size int64) (int64, error) {
-	if err := file.Truncate(size); err != nil {
-		return 0, fmt.Errorf("truncate recoverable ingest WAL tail %q: %w", path, err)
-	}
-	if err := syncStorageFile(file); err != nil {
-		return 0, err
-	}
-	return size, nil
-}
-
-func encodeIngestWALFrame(kind IngestWALRecordType, lsn uint64, payload []byte) []byte {
-	frame := make([]byte, ingestWALHeaderBytes+len(payload)+ingestWALChecksumBytes)
-	copy(frame[:4], ingestWALMagic)
-	binary.BigEndian.PutUint16(frame[4:6], ingestWALFormatVersion)
-	frame[6] = byte(kind)
-	binary.BigEndian.PutUint64(frame[8:16], lsn)
-	binary.BigEndian.PutUint32(frame[16:20], uint32(len(payload)))
-	copy(frame[ingestWALHeaderBytes:], payload)
-	checksumOffset := ingestWALHeaderBytes + len(payload)
-	binary.BigEndian.PutUint32(
-		frame[checksumOffset:],
-		crc32.Checksum(frame[:checksumOffset], crc32.MakeTable(crc32.Castagnoli)),
-	)
-	return frame
-}
-
-func validIngestWALRecordType(kind IngestWALRecordType) bool {
-	return kind >= IngestWALAccepted && kind <= IngestWALFailed
-}
-
-func ingestWALRecordTypeName(kind IngestWALRecordType) string {
-	switch kind {
-	case IngestWALAccepted:
-		return "accepted"
-	case IngestWALPrepared:
-		return "prepared"
-	case IngestWALPublished:
-		return "published"
-	case IngestWALFinalized:
-		return "finalized"
-	case IngestWALFailed:
-		return "failed"
-	default:
-		return "unknown"
-	}
-}
-
-func ingestWALSegmentName(startLSN uint64) string {
-	return fmt.Sprintf("%020d%s", startLSN, ingestWALFileExtension)
-}
-
-func parseIngestWALSegmentName(name string) (uint64, bool) {
-	base := strings.TrimSuffix(name, ingestWALFileExtension)
-	if base == name || len(base) != 20 {
-		return 0, false
-	}
-	value, err := strconv.ParseUint(base, 10, 64)
-	return value, err == nil && value > 0
-}
-
-func syncDirectory(path string) error {
-	dir, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return syncStorageFile(dir)
 }

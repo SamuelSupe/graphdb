@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/ingest"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -45,6 +46,7 @@ func (work *commitIndexUpdate) retainIndexInputs() {
 }
 
 type orderedIndexUpdateKey struct{}
+type explicitOnlineRebuildKey struct{}
 
 func (s *TenantStore) enqueueCommitIndexUpdate(ctx context.Context, tenantID string, work *commitIndexUpdate) {
 	if work == nil {
@@ -230,8 +232,8 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 			if ok && sameManifestReadSet(cached.Manifest, work.manifest) {
 				work.after = cached.Graph
 			} else {
-				// The read view keeps this publication's snapshot and commits
-				// available even after a newer version becomes the tenant head.
+				// The read view pins the immutable snapshot and commits even if
+				// newer publications or compaction have replaced the tenant head.
 				started := time.Now()
 				loaded, err := s.loadManifestGraph(buildCtx, tenantID, work.manifest, ObjectMeta{})
 				s.recordMaintenance("index_deferred_load", started)
@@ -253,7 +255,14 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 		attribute.Bool("graphdb.commit.outside_tenant_lock", true),
 	)
 	if s.localFileStore() != nil && s.writerFenceBound(ctx, tenantID) {
-		indexCtx = context.WithValue(indexCtx, orderedIndexUpdateKey{}, true)
+		indexCtx = s.withBuildOpts(indexCtx, func(opts *IndexBuildOpts) {
+			opts.OrderedCatchup = true
+		})
+	}
+	if work.onlineRebuild {
+		indexCtx = s.withBuildOpts(indexCtx, func(opts *IndexBuildOpts) {
+			opts.ExplicitOnlineRebuild = true
+		})
 	}
 	indexErr = s.updateIndexesAfterCommit(
 		indexCtx,
@@ -560,7 +569,7 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 	if err != nil {
 		return CommitResult{}, err
 	}
-	if err := evaluateIngestPreconditions(loaded.Graph, opts.ingestPreconditions, opts.ingestAcceptedAt); err != nil {
+	if err := ingest.EvaluateIngestPreconditions(loaded.Graph, opts.ingestPreconditions, opts.ingestAcceptedAt); err != nil {
 		return CommitResult{}, err
 	}
 
@@ -682,7 +691,7 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 		}
 
 		loaded.Manifest = manifest
-		s.setWriteCache(tenantID, loaded)
+		s.setWriteCacheContext(ctx, tenantID, loaded)
 		return result, nil
 	}
 	_, hashSpan := startStorageSpan(ctx, "graphdb.storage.commit.compute_content_hash", tenantTraceAttr(tenantID))
@@ -715,7 +724,7 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 		if err == nil || commitPublished || !commitMeta.Exists || commitMeta.ETag == "" {
 			return
 		}
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		current, _, manifestErr := s.getManifest(cleanupCtx, tenantID)
 		if manifestErr != nil || current.Version >= commit.Version {

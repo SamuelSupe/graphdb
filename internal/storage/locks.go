@@ -129,22 +129,31 @@ func (s *TenantStore) releaseTenantLockLocked(tenantID string, lock *tenantLock)
 	close(next.ready)
 }
 
+func popTenantLockWaiter(queue *[]*tenantLockWaiter) *tenantLockWaiter {
+	q := *queue
+	next := q[0]
+	q[0] = nil
+	if len(q) == 1 {
+		*queue = nil
+	} else {
+		*queue = q[1:]
+	}
+	return next
+}
+
 func nextTenantLockWaiter(lock *tenantLock) *tenantLockWaiter {
 	if len(lock.foreground) > 0 && (len(lock.background) == 0 || lock.foregroundGrants < foregroundTenantLockBurst) {
-		next := lock.foreground[0]
-		lock.foreground = lock.foreground[1:]
+		next := popTenantLockWaiter(&lock.foreground)
 		lock.foregroundGrants++
 		return next
 	}
 	if len(lock.background) > 0 {
-		next := lock.background[0]
-		lock.background = lock.background[1:]
+		next := popTenantLockWaiter(&lock.background)
 		lock.foregroundGrants = 0
 		return next
 	}
 	if len(lock.foreground) > 0 {
-		next := lock.foreground[0]
-		lock.foreground = lock.foreground[1:]
+		next := popTenantLockWaiter(&lock.foreground)
 		lock.foregroundGrants++
 		return next
 	}
@@ -156,12 +165,18 @@ func (s *TenantStore) removeTenantLockWaiterLocked(lock *tenantLock, waiter *ten
 	if waiter.foreground {
 		queue = &lock.foreground
 	}
-	for i, current := range *queue {
+	q := *queue
+	for i, current := range q {
 		if current != waiter {
 			continue
 		}
-		copy((*queue)[i:], (*queue)[i+1:])
-		*queue = (*queue)[:len(*queue)-1]
+		copy(q[i:], q[i+1:])
+		q[len(q)-1] = nil
+		if len(q) == 1 {
+			*queue = nil
+		} else {
+			*queue = q[:len(q)-1]
+		}
 		return
 	}
 }

@@ -42,7 +42,7 @@ func main() {
 	start := time.Now()
 	runner := newSoakRunner(cfg, writer, reader, admin, metrics, events, seedVersion)
 	runner.run(ctx)
-	sampleState(context.Background(), admin, reader, metrics, events, true)
+	sampleState(context.Background(), admin, metrics, events, true)
 	events.emit("soak_done", map[string]any{"elapsed_ms": time.Since(start).Milliseconds()})
 
 	fmt.Fprintf(os.Stderr, "soak finished tenant=%s elapsed=%s\n", cfg.tenant, time.Since(start).Round(time.Millisecond))

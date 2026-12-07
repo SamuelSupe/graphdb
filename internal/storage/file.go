@@ -11,9 +11,17 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	bolt "go.etcd.io/bbolt"
 )
 
 type FileStore struct {
+	receiptPrefix          string
+	receiptReadOnly        bool
+	receiptMu              sync.Mutex
+	receiptDBs             map[string]*receiptDBHandle
+	receiptWork            map[string]uint64
+	receiptRevision        uint64
 	caseMu                 sync.Mutex
 	caseMode               atomic.Int32
 	directorySpellings     map[string]directorySpellings
@@ -27,6 +35,9 @@ type FileStore struct {
 	pendingDirectorySync   atomic.Pointer[string]
 	runtime                *fileRuntime
 	root                   string
+	rootAbsOnce            sync.Once
+	rootAbs                string
+	rootAbsErr             error
 	lockMu                 sync.Mutex
 	objectLocks            map[string]*fileObjectLock
 	inodes                 inodeMetrics
@@ -78,50 +89,177 @@ func NewFileStore(root string) *FileStore {
 	return &FileStore{root: root, objectLocks: map[string]*fileObjectLock{}}
 }
 
-func (s *FileStore) Get(ctx context.Context, key string) (result []byte, err error) {
-	defer func() { recordReplicationFailure(ctx, err) }()
-	releaseOperation, operationErr := s.beginOperation(ctx, key)
-	if operationErr != nil {
-		err := operationErr
-		return nil, err
-	}
-	defer releaseOperation()
-	if err := objectContextErr(ctx); err != nil {
-		return nil, err
-	}
-	if err := validateObjectKey(key); err != nil {
-		return nil, err
-	}
-	path, err := s.path(key)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.verifySafeParent(path); err != nil {
-		return nil, err
-	}
-	info, err := os.Lstat(path)
-	if os.IsNotExist(err) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, ErrNotFound
-	}
-	data, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return nil, ErrNotFound
-	}
+func (s *FileStore) Get(ctx context.Context, key string) ([]byte, error) {
+	data, _, err := s.get(ctx, key, nil, false)
 	return data, err
 }
 
+// GetIfFileUnchanged checks a loose object's identity before reusing decoded
+// contents. A nil body with non-nil metadata confirms the supplied file.
+func (s *FileStore) GetIfFileUnchanged(ctx context.Context, key string, previous os.FileInfo) ([]byte, os.FileInfo, error) {
+	return s.get(ctx, key, previous, true)
+}
+
+func (s *FileStore) get(ctx context.Context, key string, previous os.FileInfo, versioned bool) (_ []byte, _ os.FileInfo, err error) {
+	defer func() { recordReplicationFailure(ctx, err) }()
+	releaseOperation, operationErr := s.beginOperation(ctx, key)
+	if operationErr != nil {
+		return nil, nil, operationErr
+	}
+	defer releaseOperation()
+	if err := objectContextErr(ctx); err != nil {
+		return nil, nil, err
+	}
+	if err := validateObjectKey(key); err != nil {
+		return nil, nil, err
+	}
+	path, err := s.path(key)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := s.verifySafeMutationParent(ctx, path); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			data, err := s.packedReceipt(ctx, key)
+			return data, nil, err
+		}
+		return nil, nil, err
+	}
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		data, err := s.packedReceipt(ctx, key)
+		return data, nil, err
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, ErrNotFound
+	}
+	if s.isReceiptDB(key) {
+		data, err := s.readReceiptDBSnapshot(ctx, key)
+		return data, nil, err
+	}
+	if !versioned {
+		data, err := os.ReadFile(path)
+		if os.IsNotExist(err) {
+			data, err = s.packedReceipt(ctx, key)
+		}
+		return data, nil, err
+	}
+	if previous != nil && sameObjectFile(previous, info) && sameFileChangeTime(previous, info) {
+		return nil, info, nil
+	}
+	file, err := os.Open(path)
+	if os.IsNotExist(err) {
+		data, err := s.packedReceipt(ctx, key)
+		return data, nil, err
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !opened.Mode().IsRegular() {
+		return nil, nil, ErrNotFound
+	}
+	var data []byte
+	if size := opened.Size(); size > 0 {
+		var buf bytes.Buffer
+		buf.Grow(int(size))
+		if _, err := io.Copy(&buf, file); err != nil {
+			return nil, nil, err
+		}
+		data = buf.Bytes()
+	} else {
+		data, err = io.ReadAll(file)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	after, err := file.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !sameObjectFile(opened, after) {
+		return nil, nil, fmt.Errorf("object %q changed while reading", key)
+	}
+	return data, opened, nil
+}
+
+func sameObjectFile(a, b os.FileInfo) bool {
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.Mode() == b.Mode() && a.ModTime().Equal(b.ModTime())
+}
 func (s *FileStore) GetWithMeta(ctx context.Context, key string) ([]byte, ObjectMeta, error) {
 	data, err := s.Get(ctx, key)
 	if err != nil {
 		return nil, ObjectMeta{Key: key}, err
 	}
 	return data, ObjectMeta{Key: key, ETag: sha256Hex(data), Exists: true}, nil
+}
+
+func (s *FileStore) readReceiptDBSnapshot(ctx context.Context, key string) ([]byte, error) {
+	return s.readReceiptDBSnapshotMode(ctx, key, false)
+}
+
+func (s *FileStore) readReceiptDBSnapshotLocked(ctx context.Context, key string) ([]byte, error) {
+	return s.readReceiptDBSnapshotMode(ctx, key, true)
+}
+
+func (s *FileStore) readReceiptDBSnapshotMode(ctx context.Context, key string, objectLocked bool) ([]byte, error) {
+	var snapshot bytes.Buffer
+	if err := s.withReceiptDBMode(ctx, key, false, objectLocked, func(db *bolt.DB) error {
+		return db.View(func(tx *bolt.Tx) error {
+			_, err := tx.WriteTo(&snapshot)
+			return err
+		})
+	}); err != nil {
+		return nil, err
+	}
+	return snapshot.Bytes(), nil
+}
+
+func (s *FileStore) Exists(ctx context.Context, key string) (exists bool, err error) {
+	defer func() { recordReplicationFailure(ctx, err) }()
+	releaseOperation, operationErr := s.beginOperation(ctx, key)
+	if operationErr != nil {
+		return false, operationErr
+	}
+	defer releaseOperation()
+	if err := objectContextErr(ctx); err != nil {
+		return false, err
+	}
+	if err := validateObjectKey(key); err != nil {
+		return false, err
+	}
+	path, err := s.path(key)
+	if err != nil {
+		return false, err
+	}
+	if err := s.verifySafeMutationParent(ctx, path); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			_, packedErr := s.packedReceipt(ctx, key)
+			if errors.Is(packedErr, ErrNotFound) {
+				return false, nil
+			}
+			return packedErr == nil, packedErr
+		}
+		return false, err
+	}
+	_, ok, err := readFileStoreObjectState(path, false)
+	if err != nil {
+		return false, err
+	}
+	if ok {
+		return true, nil
+	}
+	_, packedErr := s.packedReceipt(ctx, key)
+	if errors.Is(packedErr, ErrNotFound) {
+		return false, nil
+	}
+	return packedErr == nil, packedErr
 }
 
 func (s *FileStore) Head(ctx context.Context, key string) (result ObjectMeta, err error) {
@@ -142,10 +280,18 @@ func (s *FileStore) Head(ctx context.Context, key string) (result ObjectMeta, er
 	if err != nil {
 		return ObjectMeta{}, err
 	}
-	if err := s.verifySafeParent(path); err != nil {
+	if err := s.verifySafeParent(path); err != nil && !errors.Is(err, ErrNotFound) {
 		return ObjectMeta{Key: key}, err
 	}
-	return s.readMeta(ctx, key, path)
+	meta, err := s.readMeta(ctx, key, path)
+	if !errors.Is(err, ErrNotFound) {
+		return meta, err
+	}
+	data, err := s.packedReceipt(ctx, key)
+	if err != nil {
+		return meta, err
+	}
+	return ObjectMeta{Key: key, ETag: sha256Hex(data), Exists: true}, nil
 }
 
 func (s *FileStore) Put(ctx context.Context, key string, data []byte) error {
@@ -153,7 +299,25 @@ func (s *FileStore) Put(ctx context.Context, key string, data []byte) error {
 	return err
 }
 
-func (s *FileStore) PutConditional(ctx context.Context, key string, data []byte, condition PutCondition) (result ObjectMeta, err error) {
+// PutReplicatedObject syncs the new file before renaming it. The active
+// application journal still owns rollback and the directory barrier.
+func (s *FileStore) PutReplicatedObject(ctx context.Context, key string, data []byte) error {
+	journal := s.replicationJournal(ctx)
+	if journal == nil {
+		return ErrReplicationWriteRequired
+	}
+	_, err := s.putConditional(ctx, key, data, PutCondition{}, true)
+	if err == nil {
+		journal.syncOnWrite.Store(true)
+	}
+	return err
+}
+
+func (s *FileStore) PutConditional(ctx context.Context, key string, data []byte, condition PutCondition) (ObjectMeta, error) {
+	return s.putConditional(ctx, key, data, condition, false)
+}
+
+func (s *FileStore) putConditional(ctx context.Context, key string, data []byte, condition PutCondition, syncOnWrite bool) (result ObjectMeta, err error) {
 	defer func() { recordReplicationFailure(ctx, err) }()
 	if err := s.checkReplicatedWrite(ctx); err != nil {
 		return ObjectMeta{}, err
@@ -176,33 +340,58 @@ func (s *FileStore) PutConditional(ctx context.Context, key string, data []byte,
 	}
 	unlock := s.lockObject(key)
 	defer unlock()
-	if err := s.ensureSafeParent(path, s.replicationJournal(ctx)); err != nil {
+	if meta, handled, err := s.putReceiptIfPacked(ctx, key, path, data, condition); handled {
+		return meta, err
+	}
+	journal := s.replicationJournal(ctx)
+	if err := s.ensureSafeParent(path, journal); err != nil {
 		return ObjectMeta{}, err
 	}
 	var previous os.FileInfo
-	currentETag, exists, err := s.objectState(key, path, fileStorePutNeedsCurrentETag(condition), &previous)
+	var (
+		currentETag string
+		exists      bool
+	)
+	if s.isReceiptDB(key) && fileStorePutNeedsCurrentETag(condition) {
+		snapshot, snapErr := s.readReceiptDBSnapshotLocked(ctx, key)
+		if errors.Is(snapErr, ErrNotFound) {
+			currentETag, exists, err = "", false, nil
+		} else if snapErr != nil {
+			return ObjectMeta{}, snapErr
+		} else {
+			currentETag, exists, err = sha256Hex(snapshot), true, nil
+		}
+	} else {
+		currentETag, exists, err = s.objectState(key, path, fileStorePutNeedsCurrentETag(condition), &previous)
+	}
 	if err != nil {
 		return ObjectMeta{}, err
 	}
 	if err := checkCondition(condition, currentETag, exists); err != nil {
 		return ObjectMeta{Key: key, ETag: currentETag, Exists: exists}, err
 	}
+	if s.isReceiptDB(key) {
+		if err := s.closeReceiptDB(ctx, key); err != nil {
+			return ObjectMeta{}, err
+		}
+	}
 	if err := objectContextErr(ctx); err != nil {
 		return ObjectMeta{Key: key, ETag: currentETag, Exists: exists}, err
 	}
-	if _, batched := ctx.Value(fileBatchKey{}).(*FileStore); !batched {
+	if files, batched := ctx.Value(fileBatchKey{}).(*FileStore); journal == nil && (!batched || files != s) {
 		// A reused immutable file may belong to another in-flight batch. Every
-		// standalone publication drains pending renames, including that batch.
+		// standalone publication drains pending renames. Replicated writes
+		// drain them once at the journal's publication barrier.
 		if err := s.syncPendingDirectories(); err != nil {
 			return ObjectMeta{}, err
 		}
 	}
 	etag := ""
-	defer func() { s.changed(key, etag, false) }()
+	defer func() { s.changedContext(ctx, key, etag, false) }()
 	if err := s.journalObject(ctx, key); err != nil {
 		return ObjectMeta{}, err
 	}
-	if !exists && condition.IfNoneMatch {
+	if !exists && condition.IfNoneMatch && !syncOnWrite {
 		linked, linkErr := s.tryLinkImmutableFile(ctx, key, path, data)
 		if linkErr != nil {
 			return ObjectMeta{}, linkErr
@@ -212,10 +401,12 @@ func (s *FileStore) PutConditional(ctx context.Context, key string, data []byte,
 			return ObjectMeta{Key: key, ETag: etag, Exists: true}, nil
 		}
 	}
-	journal := s.replicationJournal(ctx)
 	ctx = context.WithValue(ctx, filePublicationKey{}, filePublication{files: s, key: key, exists: exists, previous: previous})
-	if err := writeFileAtomicContext(ctx, path, data, journal); err != nil {
+	if err := writeFileAtomicContext(ctx, s, path, data, journal, syncOnWrite); err != nil {
 		return ObjectMeta{}, err
+	}
+	if receipt, ok := s.receipt(key); ok {
+		s.queueReceiptDirectory(filepath.ToSlash(filepath.Dir(receipt.database)) + "/")
 	}
 	etag = sha256Hex(data)
 	return ObjectMeta{Key: key, ETag: etag, Exists: true}, nil
@@ -225,8 +416,14 @@ func (s *FileStore) Delete(ctx context.Context, key string) error {
 	return s.DeleteConditional(ctx, key, PutCondition{})
 }
 
-func (s *FileStore) DeleteConditional(ctx context.Context, key string, condition PutCondition) (err error) {
-	defer func() { recordReplicationFailure(ctx, err) }()
+func (s *FileStore) DeleteConditional(ctx context.Context, key string, condition PutCondition) error {
+	return s.deleteConditional(ctx, key, condition, false)
+}
+
+func (s *FileStore) deleteConditional(ctx context.Context, key string, condition PutCondition, reclaim bool) (err error) {
+	if !reclaim {
+		defer func() { recordReplicationFailure(ctx, err) }()
+	}
 	if err := s.checkReplicatedWrite(ctx); err != nil {
 		return err
 	}
@@ -259,30 +456,46 @@ func (s *FileStore) DeleteConditional(ctx context.Context, key string, condition
 	defer unlock()
 	if err := s.verifySafeMutationParent(ctx, path); err != nil {
 		if errors.Is(err, ErrNotFound) {
-			if checkErr := checkCondition(condition, "", false); checkErr != nil {
-				return checkErr
-			}
-			return nil
+			return s.deletePackedReceipt(ctx, key, condition)
 		}
 		return err
 	}
+	if reclaim {
+		// A previous attempt may have unlinked the file and missed its directory barrier.
+		s.replicationJournal(ctx).deferDirectorySync(filepath.Dir(path))
+	}
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
-		if checkErr := checkCondition(condition, "", false); checkErr != nil {
-			return checkErr
-		}
-		return nil
+		return s.deletePackedReceipt(ctx, key, condition)
 	}
 	if err != nil {
 		return err
 	}
 	if !info.Mode().IsRegular() {
+		if reclaim {
+			return fmt.Errorf("replication page %q is not a regular file", key)
+		}
 		if checkErr := checkCondition(condition, "", false); checkErr != nil {
 			return checkErr
 		}
 		return nil
 	}
-	currentETag, exists, err := s.objectState(key, path, condition.IfMatch != "")
+	var (
+		currentETag string
+		exists      bool
+	)
+	if s.isReceiptDB(key) && condition.IfMatch != "" {
+		snapshot, snapErr := s.readReceiptDBSnapshotLocked(ctx, key)
+		if errors.Is(snapErr, ErrNotFound) {
+			currentETag, exists, err = "", false, nil
+		} else if snapErr != nil {
+			return snapErr
+		} else {
+			currentETag, exists, err = sha256Hex(snapshot), true, nil
+		}
+	} else {
+		currentETag, exists, err = s.objectState(key, path, condition.IfMatch != "")
+	}
 	if err != nil {
 		return err
 	}
@@ -295,22 +508,44 @@ func (s *FileStore) DeleteConditional(ctx context.Context, key string, condition
 	if err := objectContextErr(ctx); err != nil {
 		return err
 	}
-	if view, ok := ctx.Value(gcViewKey{}).(*gcView); ok && !view.canDelete(key) {
+	if view, ok := ctx.Value(gcViewKey{}).(*gcView); ok && view.files == s && !view.canDelete(key) {
 		return errGCViewPinned
 	}
-	defer s.changed(key, "", true)
+	if s.isReceiptDB(key) {
+		if err := s.closeReceiptDB(ctx, key); err != nil {
+			return err
+		}
+	}
+	defer s.changedContext(ctx, key, "", true)
 	journal := s.replicationJournal(ctx)
-	files, batched := ctx.Value(fileBatchKey{}).(*FileStore)
-	batched = batched && files == s && journal == nil
+	gcFiles, gcBatched := ctx.Value(gcDeleteBatchKey{}).(*FileStore)
+	gcBatched = gcBatched && gcFiles == s && journal == nil
+	files, writeBatched := ctx.Value(fileBatchKey{}).(*FileStore)
+	writeBatched = !gcBatched && writeBatched && files == s && journal == nil
+	batched := gcBatched || writeBatched
 	if batched {
 		s.runtime.publicationMu.Lock()
-		defer s.runtime.publicationMu.Unlock()
 	}
-	if err := s.journalObject(ctx, key); err != nil {
-		return err
+	unlockPublication := func() {
+		if batched {
+			batched = false
+			s.runtime.publicationMu.Unlock()
+		}
+	}
+	defer unlockPublication()
+	if !reclaim {
+		if err := s.journalObject(ctx, key); err != nil {
+			return err
+		}
 	}
 	err = os.Remove(path)
 	if os.IsNotExist(err) {
+		unlockPublication()
+		if _, isReceipt := s.receipt(key); isReceipt {
+			if packedErr := s.deletePackedReceipt(ctx, key, PutCondition{}); packedErr != nil && !errors.Is(packedErr, ErrNotFound) {
+				return packedErr
+			}
+		}
 		return nil
 	}
 	if err == nil {
@@ -318,17 +553,27 @@ func (s *FileStore) DeleteConditional(ctx context.Context, key string, condition
 		s.recordObjectBytesRemoved(key, info, byteRemovalDeleted)
 		if journal != nil {
 			journal.forgetFileSync(path)
-			journal.deferDirectorySync(filepath.Dir(path))
-			return nil
+			journal.deferDeletedObject(filepath.Dir(path), key, !reclaim)
+		} else if gcBatched {
+			s.runtime.pendingDeleteDirectories.mark(filepath.Dir(path))
+			unlockPublication()
+		} else if writeBatched {
+			s.runtime.pendingDirectories.mark(filepath.Dir(path))
+			unlockPublication()
+		} else {
+			if err := syncDir(filepath.Dir(path)); err != nil {
+				return err
+			}
+			prune = true
 		}
-		if batched {
-			s.deferBatchDirectorySync(filepath.Dir(path))
-			return nil
+		if _, isReceipt := s.receipt(key); isReceipt {
+			// Clear any crash-duplicated packed copy outside publicationMu so
+			// opening the receipt DB cannot self-deadlock on syncPendingDirectories
+			// or invert objectLock -> publicationMu.
+			if packedErr := s.deletePackedReceipt(ctx, key, PutCondition{}); packedErr != nil && !errors.Is(packedErr, ErrNotFound) {
+				return packedErr
+			}
 		}
-		if err := syncDir(filepath.Dir(path)); err != nil {
-			return err
-		}
-		prune = true
 		return nil
 	}
 	return err
@@ -413,17 +658,17 @@ func validateFileStoreKey(key string) error {
 }
 
 func writeFileAtomic(path string, data []byte) error {
-	return writeFileAtomicContext(context.Background(), path, data, nil)
+	return writeFileAtomicContext(context.Background(), nil, path, data, nil, false)
 }
 
-func writeFileAtomicContext(ctx context.Context, path string, data []byte, journal *replicationJournal) error {
+func writeFileAtomicContext(ctx context.Context, store *FileStore, path string, data []byte, journal *replicationJournal, syncOnWrite bool) error {
 	if bytes, ok := ctx.Value(fileBatchBytesKey{}).(*atomic.Int64); ok {
 		bytes.Add(int64(len(data)))
 	}
-	return writeReaderAtomicContext(ctx, path, bytes.NewReader(data), journal)
+	return writeReaderAtomicContext(ctx, store, path, bytes.NewReader(data), journal, syncOnWrite)
 }
 
-func writeReaderAtomicContext(ctx context.Context, path string, reader io.Reader, journal *replicationJournal) error {
+func writeReaderAtomicContext(ctx context.Context, store *FileStore, path string, reader io.Reader, journal *replicationJournal, syncOnWrite bool) error {
 	dir := filepath.Dir(path)
 	// The destination may already use the filesystem's full component limit.
 	file, err := os.CreateTemp(dir, ".tmp-")
@@ -457,7 +702,7 @@ func writeReaderAtomicContext(ctx context.Context, path string, reader io.Reader
 		_ = file.Close()
 		return err
 	}
-	if journal == nil {
+	if journal == nil || syncOnWrite {
 		if err := syncStorageFile(file); err != nil {
 			_ = file.Close()
 			return err
@@ -467,7 +712,7 @@ func writeReaderAtomicContext(ctx context.Context, path string, reader io.Reader
 		return err
 	}
 	files, batched := ctx.Value(fileBatchKey{}).(*FileStore)
-	batched = batched && journal == nil
+	batched = batched && store != nil && files == store && files.runtime != nil && journal == nil
 	if batched {
 		files.runtime.publicationMu.Lock()
 		defer files.runtime.publicationMu.Unlock()
@@ -486,12 +731,16 @@ func writeReaderAtomicContext(ctx context.Context, path string, reader io.Reader
 		publication.files.recordObjectBytesPublished(publication.key, publication.previous, written)
 	}
 	if journal != nil {
-		journal.deferFileSync(path)
+		if syncOnWrite {
+			journal.forgetFileSync(path)
+		} else {
+			journal.deferFileSync(path)
+		}
 		journal.deferDirectorySync(dir)
 		return nil
 	}
 	if batched {
-		files.deferBatchDirectorySync(dir)
+		files.runtime.pendingDirectories.mark(dir)
 		return nil
 	}
 	return syncDir(dir)
@@ -513,7 +762,7 @@ func fileStoreInternalPath(key string) bool {
 	if root == emptyDirectoryCheckpoint {
 		return true
 	}
-	if root == replicationDirectory || root == fileRestoreDirectory || root == ".graphdb-raft" || root == ".graphdb.lock" || root == ".graphdb-runtime-restore.json" {
+	if root == replicationDirectory || root == fileRestoreDirectory || root == ".graphdb-raft" || root == ".graphdb.lock" || root == ".graphdb-runtime-restore.json" || root == objectViewMarker {
 		return true
 	}
 	for _, prefix := range []string{".snapshot-view-", ".graphdb-replication-snapshot-", ".maintenance-", ".runtime-restore-"} {

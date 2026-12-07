@@ -7,6 +7,8 @@ import (
 
 	"github.com/apache/arrow-go/v18/parquet"
 	pqfile "github.com/apache/arrow-go/v18/parquet/file"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/parquetio"
 )
 
 // decodeParquetIngestRecordForGC skips full decoding only for retained receipts.
@@ -16,7 +18,7 @@ func decodeParquetIngestRecordForGC(ctx context.Context, data []byte, cutoff tim
 	if err := ctx.Err(); err != nil {
 		return record, false, err
 	}
-	release, err := acquireParquetDecode(ctx)
+	release, err := parquetio.AcquireDecode(ctx)
 	if err != nil {
 		return record, false, err
 	}
@@ -35,7 +37,7 @@ func decodeParquetIngestRecordForGC(ctx context.Context, data []byte, cutoff tim
 	}
 	// Unavailable hints (including older layouts) must reach the unchanged
 	// complete decoder. No hint can authorize deleting an unvalidated record.
-	table, err := readPreparedParquetTable(ctx, reader)
+	table, err := parquetio.ReadPreparedTable(ctx, reader)
 	if err != nil {
 		return record, false, err
 	}
@@ -62,10 +64,10 @@ func keepParquetIngestReceipt(ctx context.Context, reader *pqfile.Reader, cutoff
 		index int
 		name  string
 	}{
-		{parquetCommitColumnRowKind, "row_kind"},
-		{parquetCommitColumnUpdatedAtValue, "updated_at_value"},
-		{parquetCommitColumnFieldSourcePriority, "field_source_priority"},
-		{parquetCommitColumnComponentKind, "component_kind"},
+		{codec.ParquetCommitColumnRowKind, "row_kind"},
+		{codec.ParquetCommitColumnUpdatedAtValue, "updated_at_value"},
+		{codec.ParquetCommitColumnFieldSourcePriority, "field_source_priority"},
+		{codec.ParquetCommitColumnComponentKind, "component_kind"},
 	} {
 		if schema.NumColumns() <= column.index || schema.Column(column.index).Name() != column.name ||
 			schema.Column(column.index).MaxRepetitionLevel() != 0 {
@@ -73,11 +75,11 @@ func keepParquetIngestReceipt(ctx context.Context, reader *pqfile.Reader, cutoff
 		}
 	}
 	group := reader.RowGroup(0)
-	kind, err := readFirstParquetString(group, parquetCommitColumnRowKind)
+	kind, err := readFirstParquetString(group, codec.ParquetCommitColumnRowKind)
 	if err != nil || kind != ingestRowMetadata {
 		return false, err
 	}
-	finished, err := readFirstParquetString(group, parquetCommitColumnUpdatedAtValue)
+	finished, err := readFirstParquetString(group, codec.ParquetCommitColumnUpdatedAtValue)
 	if err != nil {
 		return false, err
 	}
@@ -91,14 +93,14 @@ func keepParquetIngestReceipt(ctx context.Context, reader *pqfile.Reader, cutoff
 	if finishedAt.IsZero() || !finishedAt.Before(cutoff) {
 		return true, ctx.Err()
 	}
-	failed, err := readFirstParquetInt64(group, parquetCommitColumnFieldSourcePriority)
+	failed, err := readFirstParquetInt64(group, codec.ParquetCommitColumnFieldSourcePriority)
 	if err != nil {
 		return false, err
 	}
 	if failed != 0 {
 		return true, ctx.Err()
 	}
-	errorCode, err := readFirstParquetString(group, parquetCommitColumnComponentKind)
+	errorCode, err := readFirstParquetString(group, codec.ParquetCommitColumnComponentKind)
 	return errorCode != "", err
 }
 
@@ -113,17 +115,17 @@ func ingestReceiptFooterRetention(reader *pqfile.Reader, cutoff time.Time) (bool
 
 func ingestReceiptFooterFinishedAt(reader *pqfile.Reader) (time.Time, bool) {
 	schema := reader.MetaData().Schema
-	if schema.NumColumns() <= parquetCommitColumnCreatedAt {
+	if schema.NumColumns() <= codec.ParquetCommitColumnCreatedAt {
 		return time.Time{}, false
 	}
-	column := schema.Column(parquetCommitColumnCreatedAt)
+	column := schema.Column(codec.ParquetCommitColumnCreatedAt)
 	if column.Name() != "created_at" || column.PhysicalType() != parquet.Types.ByteArray || column.MaxRepetitionLevel() != 0 {
 		return time.Time{}, false
 	}
 	finished := ""
 	for i := 0; i < reader.NumRowGroups(); i++ {
 		group := reader.MetaData().RowGroup(i)
-		chunk, err := group.ColumnChunk(parquetCommitColumnCreatedAt)
+		chunk, err := group.ColumnChunk(codec.ParquetCommitColumnCreatedAt)
 		if err != nil || group.NumRows() < 1 || chunk.NumValues() != group.NumRows() {
 			return time.Time{}, false
 		}

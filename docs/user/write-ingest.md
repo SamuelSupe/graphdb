@@ -1,6 +1,6 @@
 # Write And Ingest
 
-Applies to **GGraphDB 2.4.4**; see [release validation](../validation-v2.4.4.md) and [version boundaries](../naming-and-compatibility.md).
+Applies to **GGraphDB 2.7.3**; see [release validation](../release-checklist.md#273-qualification) and [version boundaries](../naming-and-compatibility.md).
 
 [中文](write-ingest.zh-CN.md)
 
@@ -56,6 +56,11 @@ tenant manifest is currently at that version.
 `idempotency_key` is optional but recommended for upstream retry. Reusing the
 same key with the same payload returns the stored result; reusing it with a
 different payload returns `idempotency_conflict`.
+
+For partitioned graphs, `422 mutation_budget_exceeded` means the commit
+published no changes. Home Raft protocol 13 lets the same key and payload run
+again after the graph version advances. An explicit `expected_version` must
+still match.
 
 The 32 MiB commit request limit counts the entire received body, including JSON
 whitespace. Raft removes outer JSON ASCII whitespace before journal replication;
@@ -373,17 +378,23 @@ rechecking them against versions created earlier in the same flush.
 
 ### Local WAL mode
 
-`GRAPHDB_INGEST_MODE=direct` remains the default synchronous `200/207`
-behavior. A single-writer deployment using `GRAPHDB_COORDINATION=local` can
-explicitly enable `GRAPHDB_INGEST_MODE=wal`. Requests are first appended to one
+`graphdb serve` defaults to synchronous `200/207` ingestion. The standalone
+Compose configuration selects `GRAPHDB_INGEST_MODE=wal` with sync durability.
+For a standalone binary deployment, set `GRAPHDB_INGEST_MODE=wal` to enable
+the same path. Requests are first appended to one
 process-wide segmented WAL, so tenants share group fsync while the default
 single graph-write worker preserves per-tenant FIFO order. One tenant flush
 keeps the logical commit order of its requests, writes those commits to one
 Parquet commit segment, and publishes the manifest once.
 
 Sync durability returns `202 Accepted`, `Location`, and a status URL after the
-WAL fsync. Send `Prefer: wait=committed` to wait for the final `200/207` result,
-or query status. Cancellation, timeout, service failure, or forced shutdown ends
+WAL fsync. A collector can save the batch identity and `status_url`, continue
+submitting batches, and check for `committed` or `failed` separately. Use the
+same idempotency key when retrying an ambiguous submission. Send
+`Prefer: wait=committed` when the caller needs the terminal result before
+proceeding. On standalone WAL this wakes the tenant's flush through the accepted
+batch, skipping the normal batching interval. Earlier batches and retry backoff
+still apply. Cancellation, timeout, service failure, or forced shutdown ends
 the wait without revoking durable acceptance. A service failure returns its
 storage error instead of a request timeout. Keep `Location` for a status query
 after recovery, or retry with the same batch identity:
@@ -441,6 +452,10 @@ Main settings are `GRAPHDB_INGEST_WAL_DIR` (default
 `GRAPHDB_INGEST_FLUSH_WORKERS=1`, and
 `GRAPHDB_INGEST_SHUTDOWN_TIMEOUT=30s`.
 
+Standalone Compose passes through `GRAPHDB_INGEST_FLUSH_INTERVAL`. For a
+lower-volume tenant, a shorter interval reduces the time a batch waits for a
+flush. It also gives the worker less time to group batches.
+
 Recovery finishes before HTTP starts and holds an exclusive process lock on the
 WAL directory. Middle corruption fails closed; only an incomplete final record
 in the last segment is truncated. A durable accepted request continues after
@@ -448,6 +463,30 @@ client disconnect. The fsynced PREPARED commit plan in the WAL prevents another
 graph version when recovering a manifest published before ingest metadata was
 finalized. The first flush that encounters a historical loose-commit tail folds
 it into the segment; later flushes do not pay that migration cost again.
+
+The WAL reserves space for terminal records. If an older volume has exhausted
+that reserve, recovery can append one bounded terminal record per recovered
+pending request and reclaim old segments. A batch reaches `failed` if its
+accepted request and prepared plan together exceed what the WAL can hold even
+in isolation. Temporary pressure from other pending batches remains retryable.
+
+In ordinary Raft HA and tenant-sharded HA, a permanent purge invalidates WAL
+receipts from the earlier tenant generation. A recreated tenant can reuse batch
+IDs. To check for a specific acceptance, pass its original `accepted_lsn` as
+the query parameter of the same name.
+
+Raft HA on protocol 13 can set
+`GRAPHDB_HA_INGEST_RECEIPT_RETENTION` on every replica. The default is `0s`.
+The setting applies to newly accepted WAL batches in non-sharded HA and
+tenant-sharded HA. Retention starts when a batch
+becomes `committed` or `failed`. Keep the full `status_url` from acceptance.
+Before reclaim, a matching managed alias returns the original acceptance and
+a different payload using that alias returns 409. After reclaim, the original
+URL returns 404 and the batch ID or alias can be reused. Pending batches and
+earlier receipts without a deadline keep their original policy. If collector
+status is derived from batch history, it reflects the retained history.
+In tenant-sharded HA, keep both `accepted_epoch` and `accepted_lsn` when
+present in the returned URL. A tenant move keeps the original URL and expiry time.
 
 #### Sparse-tenant operation
 

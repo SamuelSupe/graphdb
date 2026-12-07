@@ -300,9 +300,11 @@ func indexCandidateFixture(t *testing.T, tenants ...string) (*storage.TenantStor
 			t.Error(err)
 		}
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	// Fixture creation performs durable index publication for each tenant.
+	// Give each tenant its own deadline, separate from the worker test.
 	for _, tenant := range tenants {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		t.Cleanup(cancel)
 		if _, err := store.Commit(ctx, tenant, graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host", Fields: graph.Fields{"last_report_at": int64(1)}}}}, storage.CommitOptions{}); err != nil {
 			t.Fatal(err)
 		}
@@ -327,6 +329,7 @@ func indexCandidateFixture(t *testing.T, tenants ...string) (*storage.TenantStor
 			case <-time.After(time.Millisecond):
 			}
 		}
+		cancel()
 	}
 	pending := store.PendingIndexGCTenants()
 	sort.Strings(pending)

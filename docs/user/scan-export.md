@@ -1,6 +1,6 @@
 # Scan And Export
 
-Applies to **GGraphDB 2.4.4**; see [release validation](../validation-v2.4.4.md) and [version boundaries](../naming-and-compatibility.md).
+Applies to **GGraphDB 2.7.3**; see [release validation](../release-checklist.md#273-qualification) and [version boundaries](../naming-and-compatibility.md).
 
 [中文](scan-export.zh-CN.md)
 
@@ -93,6 +93,10 @@ curl -sS "$READER/v1/export/snapshot/stream?inline=true" \
 ```
 
 ## Consistency
+
+For entity scans, edge scans, and snapshot exports, check for a final
+`done: true` record. A body read error or a missing final record means the
+stream is incomplete.
 
 Use `min_version` when exporting after a specific write:
 

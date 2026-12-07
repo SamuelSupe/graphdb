@@ -23,6 +23,66 @@ func (l *PersistedIndexLookup) VisitFieldIndex(ctx context.Context, kind, field 
 	return l.visitFieldIndex(ctx, kind, field, values, startID, l.fieldPostings, visit)
 }
 
+func (l *PersistedIndexLookup) fieldPostings(ctx context.Context, spec IndexSpec, object IndexObject, sharded bool) (map[string][]string, bool, error) {
+	key, hash, schema := object.Key, object.ContentHash, object.SchemaHash
+	if !sharded {
+		key = firstIndexObjectKey(spec.Objects, "postings", "")
+		hash, schema = spec.ContentHash, spec.SchemaHash
+	}
+	cacheKey := l.TenantID + "\x00" + strconv.FormatInt(indexObjectVersion(l.Version, key), 10) + "\x00" + spec.Kind + "\x00" + spec.Field + "\x00" + key + "\x00" + hash + "\x00" + schema + "\x00" + strconv.FormatBool(secondaryIndexSpecUnique(spec))
+	loaded := false
+	postings, found, loadErr := l.Store.fieldLookupCache.load(ctx, cacheKey, func() (map[string][]string, bool, error) {
+		loaded = true
+		return l.loadFieldPostings(ctx, spec, object, sharded)
+	})
+	if found && !loaded {
+		l.Store.recordIndexCache(l.TenantID, "secondary_index", "hit")
+	}
+	return postings, found, loadErr
+}
+
+func (l *PersistedIndexLookup) VisitFilteredFieldIndex(ctx context.Context, kind, field string, filters []query.Filter, startID string, visit func(string) (bool, error)) (bool, error) {
+	if l == nil || l.Catalog.Version != l.Version {
+		return false, nil
+	}
+	spec, ok := l.catalogFieldSpec(kind, field)
+	if !ok || specFormat(spec.Format) != IndexFormatParquet || spec.ContentHash == "" {
+		return false, nil
+	}
+	objects, sharded := secondaryIndexShardObjectsForFilters(spec.Objects, filters)
+	if !sharded {
+		objects = []IndexObject{{}}
+	}
+	match := query.IndexScanKeyMatcher(filters)
+	var buckets [][]string
+	for _, object := range uniqueIndexObjects(objects) {
+		postings, ok, err := l.fieldPostings(ctx, spec, object, sharded)
+		if err != nil {
+			if ctx.Err() != nil {
+				return false, err
+			}
+			return false, nil
+		}
+		if !ok {
+			return false, nil
+		}
+		for key, ids := range postings {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if match(key) {
+				buckets = append(buckets, ids)
+			}
+		}
+	}
+	return true, graph.VisitSortedIDs(buckets, startID, func(id string) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		return visit(id)
+	})
+}
+
 // Materialized matches use the object cache and its revalidation/metrics.
 // Visitors may also reuse decoded postings between pages. Both group by file.
 func (l *PersistedIndexLookup) visitFieldIndex(ctx context.Context, kind, field string, values []any, startID string,
@@ -98,13 +158,6 @@ func (l *PersistedIndexLookup) visitFieldIndex(ctx context.Context, kind, field 
 	return true, err
 }
 
-func (l *PersistedIndexLookup) fieldPostings(ctx context.Context, spec IndexSpec, object IndexObject, sharded bool) (map[string][]string, bool, error) {
-	cacheKey := l.TenantID + "\x00" + strconv.FormatInt(l.Version, 10) + "\x00" + spec.Kind + "\x00" + spec.Field + "\x00" + spec.ContentHash + "\x00" + object.Key + "\x00" + object.ContentHash
-	return l.Store.fieldLookupCache.load(ctx, cacheKey, func() (map[string][]string, bool, error) {
-		return l.loadFieldPostings(ctx, spec, object, sharded)
-	})
-}
-
 func (l *PersistedIndexLookup) loadFieldPostings(ctx context.Context, spec IndexSpec, object IndexObject, sharded bool) (map[string][]string, bool, error) {
 	if sharded {
 		index, ok, err := l.Store.loadParquetSecondaryIndexShardObject(ctx, l.TenantID, l.Version, spec, object)
@@ -112,46 +165,4 @@ func (l *PersistedIndexLookup) loadFieldPostings(ctx context.Context, spec Index
 	}
 	index, ok, err := l.Store.loadParquetSecondaryIndexObject(ctx, l.TenantID, l.Version, spec)
 	return index.Values, ok && indexTenantMatches(index.TenantID, l.TenantID) && fieldIndexMatchesCatalog(index, spec, l.Version), err
-}
-
-func (l *PersistedIndexLookup) VisitFilteredFieldIndex(ctx context.Context, kind, field string, filters []query.Filter, startID string, visit func(string) (bool, error)) (bool, error) {
-	if l == nil || l.Catalog.Version != l.Version {
-		return false, nil
-	}
-	spec, ok := l.catalogFieldSpec(kind, field)
-	if !ok || specFormat(spec.Format) != IndexFormatParquet || spec.ContentHash == "" {
-		return false, nil
-	}
-	objects, sharded := secondaryIndexShardObjectsForFilters(spec.Objects, filters)
-	if !sharded {
-		objects = []IndexObject{{}}
-	}
-	match := query.IndexScanKeyMatcher(filters)
-	var buckets [][]string
-	for _, object := range uniqueIndexObjects(objects) {
-		postings, ok, err := l.fieldPostings(ctx, spec, object, sharded)
-		if err != nil {
-			if ctx.Err() != nil {
-				return false, err
-			}
-			return false, nil
-		}
-		if !ok {
-			return false, nil
-		}
-		for key, ids := range postings {
-			if err := ctx.Err(); err != nil {
-				return false, err
-			}
-			if match(key) {
-				buckets = append(buckets, ids)
-			}
-		}
-	}
-	return true, graph.VisitSortedIDs(buckets, startID, func(id string) (bool, error) {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		return visit(id)
-	})
 }

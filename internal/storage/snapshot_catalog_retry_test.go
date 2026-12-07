@@ -15,7 +15,7 @@ import (
 
 func TestFinishEdgeShardsHasStableOrder(t *testing.T) {
 	for attempt := 0; attempt < 32; attempt++ {
-		shards := finishEdgeShards(map[string]EdgeShardData{
+		shards := finishEdgeShards(map[string]*EdgeShardData{
 			"z\x0000": {RelationType: "z", Shard: "00"},
 			"a\x00ff": {RelationType: "a", Shard: "ff"},
 			"a\x0000": {RelationType: "a", Shard: "00", Edges: []graph.Edge{{ID: "b"}, {ID: "a"}}},

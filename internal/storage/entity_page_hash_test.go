@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/graph"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/storage/codec"
 )
 
 // Keep the pre-optimization algorithm independent of the production fast path.
@@ -28,7 +29,7 @@ func legacyEntityPageHashForTest(page EntityPageData) string {
 	return indexContentHash(struct {
 		Shard    string         `json:"shard"`
 		Entities []legacyEntity `json:"entities"`
-	}{page.Shard, legacyEntities(entities)})
+	}{page.Shard, codec.LegacyEntities(entities)})
 }
 
 func TestEntityPageHashNormalizationCompatibility(t *testing.T) {
@@ -124,7 +125,7 @@ func TestDecodedEntityPageFastHashStillValidatesContent(t *testing.T) {
 	if !entityPageReadable(decoded, "a", 1, spec) {
 		t.Fatal("persisted page no longer matches its historical hash")
 	}
-	before := decodedEntityPageCopy(decoded.Entities[0])
+	before := codec.DecodedEntityCopy(decoded.Entities[0])
 	_ = entityPageContentHash(decoded)
 	if !reflect.DeepEqual(before, decoded.Entities[0]) {
 		t.Fatal("fast hash changed shared decoded data")

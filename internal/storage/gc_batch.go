@@ -120,12 +120,13 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 		}
 	}
 	if enumeration == nil {
-		options.candidateDirectories = make(fileListDirectories)
+		options.candidateDirectories = newFileListDirectories()
 	}
+	ctx = WithFileListPageCache(ctx)
 	var admission *taskExecutionAdmission
-	if parent, ok := ctx.Value(taskIngestAdmissionKey{}).(*taskExecutionAdmission); ok {
+	if parent, ok := s.taskAdmissionFromContext(ctx); ok {
 		parent.release()
-		admission = &taskExecutionAdmission{execution: parent.execution}
+		admission = &taskExecutionAdmission{store: s, execution: parent.execution}
 		defer func() {
 			admission.release()
 			if !parent.acquire(ctx) && err == nil {
@@ -180,6 +181,10 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 		if next == "" || (!s.gcCursorAdvanced(tenantID, options.CheckpointCursor, next) && batch.Checkpoint.Deleted+batch.Checkpoint.Planned == 0) {
 			return report, fmt.Errorf("gc checkpoint did not advance from %q", options.CheckpointCursor)
 		}
+		if options.RunBudget > 0 && time.Since(started) >= options.RunBudget {
+			sort.Strings(report.DeletedKeys)
+			return report, nil
+		}
 		options.CheckpointCursor = next
 		if maxDeletes > 0 {
 			options.MaxDeletes = min(gcBatchDeletes, maxDeletes-used)
@@ -193,6 +198,134 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 		case <-timer.C:
 		}
 	}
+}
+
+func gcCursorAdvanced(prev, next string) bool {
+	if next == "" || next == prev {
+		return false
+	}
+	if prev == "" {
+		return true
+	}
+	if prevPrefix, prevVer, ok := splitShardedSnapshotCursor(prev); ok {
+		if nextPrefix, nextVer, nextSharded := splitShardedSnapshotCursor(next); nextSharded && nextPrefix == prevPrefix {
+			return nextVer > prevVer || (nextVer == prevVer && next > prev)
+		}
+		if strings.HasPrefix(next, prevPrefix) {
+			if nextVer, ok := snapshotIdentityFromKey(next); ok {
+				return nextVer >= prevVer
+			}
+			// Transition from sharded/v<N>/... into ~sharded-orphans/ is forward.
+			return next > prev
+		}
+		return next > prevPrefix
+	}
+	return next > prev
+}
+
+func splitShardedSnapshotCursor(cursor string) (snapshotPrefix string, version int64, ok bool) {
+	idx := strings.Index(cursor, "/snapshots/sharded/v")
+	if idx < 0 {
+		return "", 0, false
+	}
+	snapshotPrefix = cursor[:idx+len("/snapshots/")]
+	version, ok = shardedSnapshotVersionFromCursor(snapshotPrefix, cursor)
+	return snapshotPrefix, version, ok
+}
+
+const gcReportKeySampleLimit = 10000
+
+func appendBoundedKeys(dst []string, src []string) []string {
+	if len(src) == 0 || len(dst) >= gcReportKeySampleLimit {
+		return dst
+	}
+	remaining := gcReportKeySampleLimit - len(dst)
+	if len(src) > remaining {
+		src = src[:remaining]
+	}
+	return append(dst, src...)
+}
+
+func mergeGCReport(total *GCReport, batch GCReport) {
+	if total.TenantID == "" {
+		*total = batch
+		if len(total.DeletedKeys) > gcReportKeySampleLimit {
+			total.DeletedKeys = total.DeletedKeys[:gcReportKeySampleLimit]
+		}
+		if len(total.CommitCleanup.DeletedKeys) > gcReportKeySampleLimit {
+			total.CommitCleanup.DeletedKeys = total.CommitCleanup.DeletedKeys[:gcReportKeySampleLimit]
+		}
+		if len(total.Checkpoint.DeletedKeys) > gcReportKeySampleLimit {
+			total.Checkpoint.DeletedKeys = total.Checkpoint.DeletedKeys[:gcReportKeySampleLimit]
+		}
+		if len(total.Checkpoint.PlannedKeys) > gcReportKeySampleLimit {
+			total.Checkpoint.PlannedKeys = total.Checkpoint.PlannedKeys[:gcReportKeySampleLimit]
+		}
+		return
+	}
+	total.ManifestVersion = batch.ManifestVersion
+	total.DeletedSnapshots += batch.DeletedSnapshots
+	total.DeletedDeadLetters += batch.DeletedDeadLetters
+	total.DeletedIngestReceipts += batch.DeletedIngestReceipts
+	total.DeletedTasks += batch.DeletedTasks
+	total.DeletedTaskResults += batch.DeletedTaskResults
+	total.DeletedImportSources += batch.DeletedImportSources
+	total.DeletedIndexTasks += batch.DeletedIndexTasks
+	total.DeletedEntityRecords += batch.DeletedEntityRecords
+	total.DeletedIndexObjects += batch.DeletedIndexObjects
+	total.DeletedCoordinatorManifests += batch.DeletedCoordinatorManifests
+	total.DeletedWriteContexts += batch.DeletedWriteContexts
+	total.ReaderWatermarkVersion = batch.ReaderWatermarkVersion
+	total.ReaderWatermarkReaders = batch.ReaderWatermarkReaders
+	total.ReaderWatermarkIgnored = batch.ReaderWatermarkIgnored
+	total.IndexCleanupAttempt = total.IndexCleanupAttempt || batch.IndexCleanupAttempt
+	if batch.CommitCleanupSkippedReason != "" {
+		total.CommitCleanupSkippedReason = batch.CommitCleanupSkippedReason
+	}
+	if batch.IndexCleanupSkippedReason != "" {
+		total.IndexCleanupSkippedReason = batch.IndexCleanupSkippedReason
+	}
+	if batch.SnapshotCleanupSkippedReason != "" {
+		total.SnapshotCleanupSkippedReason = batch.SnapshotCleanupSkippedReason
+	}
+	total.IndexCleanupError = batch.IndexCleanupError
+	total.DeletedKeys = appendBoundedKeys(total.DeletedKeys, batch.DeletedKeys)
+	c, b := &total.CommitCleanup, batch.CommitCleanup
+	c.ManifestVersion = b.ManifestVersion
+	c.ReferencedKeys = b.ReferencedKeys
+	c.Deleted += b.Deleted
+	c.KeptFuture += b.KeptFuture
+	c.DeletedKeys = appendBoundedKeys(c.DeletedKeys, b.DeletedKeys)
+	c.FutureKeys = appendBoundedKeys(c.FutureKeys, b.FutureKeys)
+	c.InvalidKeys = appendBoundedKeys(c.InvalidKeys, b.InvalidKeys)
+	cp, bp := &total.Checkpoint, batch.Checkpoint
+	cp.NextCursor, cp.LastKey = bp.NextCursor, bp.LastKey
+	cp.ScannedKeys += bp.ScannedKeys
+	cp.VisitedObjects += bp.VisitedObjects
+	cp.DeferredFiles += bp.DeferredFiles
+	cp.DeferredReadViews += bp.DeferredReadViews
+	cp.DeferredRootChanges += bp.DeferredRootChanges
+	mergeGCObjectCounts(&cp.ObjectsByKind, bp.ObjectsByKind)
+	cp.ReadViewBarrier = cp.ReadViewBarrier.Merge(bp.ReadViewBarrier)
+	cp.SkippedByCursor += bp.SkippedByCursor
+	cp.Deleted += bp.Deleted
+	cp.Planned += bp.Planned
+	cp.DeletedKeys = appendBoundedKeys(cp.DeletedKeys, bp.DeletedKeys)
+	cp.PlannedKeys = appendBoundedKeys(cp.PlannedKeys, bp.PlannedKeys)
+	cp.FailedKeys = appendBoundedKeys(cp.FailedKeys, bp.FailedKeys)
+	for _, prefix := range bp.ScannedPrefixes {
+		found := false
+		for _, seen := range cp.ScannedPrefixes {
+			if seen == prefix {
+				found = true
+				break
+			}
+		}
+		if !found {
+			cp.ScannedPrefixes = append(cp.ScannedPrefixes, prefix)
+		}
+	}
+	cp.Paused, cp.Completed = bp.Paused, bp.Completed
 }
 
 // A snapshot group visits sharded/vN/... before its padded flat snapshot key.
@@ -219,72 +352,4 @@ func (s *TenantStore) gcCursorAdvanced(tenant, previous, next string) bool {
 		return cursor
 	}
 	return position(next) > position(previous)
-}
-
-func mergeGCReport(total *GCReport, batch GCReport) {
-	if total.TenantID == "" {
-		*total = batch
-		return
-	}
-	total.ManifestVersion = batch.ManifestVersion
-	total.DeletedSnapshots += batch.DeletedSnapshots
-	total.DeletedDeadLetters += batch.DeletedDeadLetters
-	total.DeletedIngestReceipts += batch.DeletedIngestReceipts
-	total.DeletedTasks += batch.DeletedTasks
-	total.DeletedTaskResults += batch.DeletedTaskResults
-	total.DeletedImportSources += batch.DeletedImportSources
-	total.DeletedIndexTasks += batch.DeletedIndexTasks
-	total.DeletedEntityRecords += batch.DeletedEntityRecords
-	total.DeletedIndexObjects += batch.DeletedIndexObjects
-	total.ReaderWatermarkVersion = batch.ReaderWatermarkVersion
-	total.ReaderWatermarkReaders = batch.ReaderWatermarkReaders
-	total.ReaderWatermarkIgnored = batch.ReaderWatermarkIgnored
-	total.IndexCleanupAttempt = total.IndexCleanupAttempt || batch.IndexCleanupAttempt
-	if batch.CommitCleanupSkippedReason != "" {
-		total.CommitCleanupSkippedReason = batch.CommitCleanupSkippedReason
-	}
-	if batch.IndexCleanupSkippedReason != "" {
-		total.IndexCleanupSkippedReason = batch.IndexCleanupSkippedReason
-	}
-	if batch.SnapshotCleanupSkippedReason != "" {
-		total.SnapshotCleanupSkippedReason = batch.SnapshotCleanupSkippedReason
-	}
-	total.IndexCleanupError = batch.IndexCleanupError
-	total.DeletedKeys = append(total.DeletedKeys, batch.DeletedKeys...)
-	c, b := &total.CommitCleanup, batch.CommitCleanup
-	c.ManifestVersion = b.ManifestVersion
-	c.ReferencedKeys = b.ReferencedKeys
-	c.Deleted += b.Deleted
-	c.KeptFuture += b.KeptFuture
-	c.DeletedKeys = append(c.DeletedKeys, b.DeletedKeys...)
-	c.FutureKeys = append(c.FutureKeys, b.FutureKeys...)
-	c.InvalidKeys = append(c.InvalidKeys, b.InvalidKeys...)
-	cp, bp := &total.Checkpoint, batch.Checkpoint
-	cp.NextCursor, cp.LastKey = bp.NextCursor, bp.LastKey
-	cp.ScannedKeys += bp.ScannedKeys
-	cp.VisitedObjects += bp.VisitedObjects
-	cp.DeferredFiles += bp.DeferredFiles
-	cp.DeferredReadViews += bp.DeferredReadViews
-	cp.DeferredRootChanges += bp.DeferredRootChanges
-	mergeGCObjectCounts(&cp.ObjectsByKind, bp.ObjectsByKind)
-	cp.ReadViewBarrier = cp.ReadViewBarrier.Merge(bp.ReadViewBarrier)
-	cp.SkippedByCursor += bp.SkippedByCursor
-	cp.Deleted += bp.Deleted
-	cp.Planned += bp.Planned
-	cp.DeletedKeys = append(cp.DeletedKeys, bp.DeletedKeys...)
-	cp.PlannedKeys = append(cp.PlannedKeys, bp.PlannedKeys...)
-	cp.FailedKeys = append(cp.FailedKeys, bp.FailedKeys...)
-	for _, prefix := range bp.ScannedPrefixes {
-		found := false
-		for _, seen := range cp.ScannedPrefixes {
-			if seen == prefix {
-				found = true
-				break
-			}
-		}
-		if !found {
-			cp.ScannedPrefixes = append(cp.ScannedPrefixes, prefix)
-		}
-	}
-	cp.Paused, cp.Completed = bp.Paused, bp.Completed
 }

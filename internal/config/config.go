@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"gitlab.jiagouyun.com/guance/graphdb/internal/backupstore"
+	"gitlab.jiagouyun.com/guance/graphdb/internal/maintenance"
 	"gitlab.jiagouyun.com/guance/graphdb/internal/storage"
 )
 
@@ -18,6 +19,9 @@ type Config struct {
 	Backup                            backupstore.Config
 	Addr                              string
 	AdminAddr                         string
+	AuthToken                         string
+	AdminToken                        string
+	RequireTenantScope                bool
 	PprofEnabled                      bool
 	Mode                              string
 	Prefix                            string
@@ -75,6 +79,8 @@ type Config struct {
 	IngestWALSegmentBytes             int64
 	IngestWALAppendQueue              int
 	IngestQueueMemoryBytes            int64
+	HAIngestReceiptRetention          time.Duration
+	PartitionIngestReceiptRetention   time.Duration
 	IngestFlushInterval               time.Duration
 	IngestFlushMaxRequests            int
 	IngestFlushMaxBytes               int64
@@ -90,6 +96,7 @@ type Config struct {
 	IngestReceiptMaxAge               time.Duration
 	EmptyDirectoryGCInterval          time.Duration
 	EmptyDirectoryGCWorkers           int
+	MaintenanceGC                     maintenance.GCConfig
 	TenantUsageCacheTTL               time.Duration
 	ReaderCatchupTimeout              time.Duration
 	ReadinessTimeout                  time.Duration
@@ -132,6 +139,8 @@ func Load() (Config, error) {
 		Backup:                            backup,
 		Addr:                              getenv("GRAPHDB_ADDR", ":8080"),
 		AdminAddr:                         strings.TrimSpace(os.Getenv("GRAPHDB_ADMIN_ADDR")),
+		AuthToken:                         strings.TrimSpace(os.Getenv("GRAPHDB_AUTH_TOKEN")),
+		AdminToken:                        strings.TrimSpace(os.Getenv("GRAPHDB_ADMIN_TOKEN")),
 		Mode:                              getenv("GRAPHDB_MODE", "all"),
 		Prefix:                            getenv("GRAPHDB_PREFIX", "graphdb"),
 		PollInterval:                      2 * time.Second,
@@ -198,6 +207,7 @@ func Load() (Config, error) {
 		IngestReceiptMaxAge:               storage.DefaultIngestReceiptMaxAge,
 		EmptyDirectoryGCInterval:          250 * time.Millisecond,
 		EmptyDirectoryGCWorkers:           6,
+		MaintenanceGC:                     maintenance.DefaultGCConfig(),
 		TenantUsageCacheTTL:               60 * time.Second,
 		ReaderCatchupTimeout:              20 * time.Second,
 		ReadinessTimeout:                  2 * time.Second,
@@ -218,204 +228,43 @@ func Load() (Config, error) {
 		PostgresSchema:                    strings.TrimSpace(os.Getenv("GRAPHDB_POSTGRES_SCHEMA")),
 		CoordinatorNamespace:              strings.TrimSpace(os.Getenv("GRAPHDB_COORDINATOR_NAMESPACE")),
 	}
-	if err := loadBoolEnv("GRAPHDB_PPROF_ENABLED", &cfg.PprofEnabled); err != nil {
-		return Config{}, err
+	type boolEnv struct {
+		key    string
+		target *bool
 	}
-	if err := loadDurationEnv("GRAPHDB_POLL_INTERVAL", &cfg.PollInterval); err != nil {
-		return Config{}, err
+	type intEnv struct {
+		key    string
+		target *int
 	}
-	if err := loadDurationEnv("GRAPHDB_READER_CACHE_IDLE_TTL", &cfg.ReaderCacheIdleTTL); err != nil {
-		return Config{}, err
+	type int64Env struct {
+		key    string
+		target *int64
 	}
-	if err := loadIntEnv("GRAPHDB_READER_CACHE_MAX_TENANTS", &cfg.ReaderCacheMaxTenants); err != nil {
-		return Config{}, err
+	type bytesEnv struct {
+		key    string
+		target *int64
 	}
-	if err := loadBytesEnv("GRAPHDB_READER_CACHE_MAX_BYTES", &cfg.ReaderCacheMaxBytes); err != nil {
-		return Config{}, err
-	}
-	if err := loadDurationEnv("GRAPHDB_READER_CACHE_LOAD_TIMEOUT", &cfg.ReaderCacheLoadTimeout); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_READER_CACHE_LOAD_MAX_CONCURRENT", &cfg.ReaderCacheLoadMaxConcurrent); err != nil {
-		return Config{}, err
-	}
-	if err := loadDurationEnv("GRAPHDB_READER_CACHE_LOAD_QUEUE_TIMEOUT", &cfg.ReaderCacheLoadQueueTimeout); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_QUERY_MAX_CONCURRENT", &cfg.QueryMaxConcurrent); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_QUERY_MAX_PER_TENANT", &cfg.QueryMaxPerTenant); err != nil {
-		return Config{}, err
-	}
-	if err := loadDurationEnv("GRAPHDB_QUERY_QUEUE_TIMEOUT", &cfg.QueryQueueTimeout); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_READ_MAX_CONCURRENT", &cfg.ReadMaxConcurrent); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_READ_MAX_PER_TENANT", &cfg.ReadMaxPerTenant); err != nil {
-		return Config{}, err
-	}
-	if err := loadDurationEnv("GRAPHDB_READ_QUEUE_TIMEOUT", &cfg.ReadQueueTimeout); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_READ_OBJECT_MAX_CONCURRENT", &cfg.ReadObjectMaxConcurrent); err != nil {
-		return Config{}, err
-	}
-	if err := loadBoolEnv("GRAPHDB_READ_OBJECT_SINGLEFLIGHT", &cfg.ReadObjectSingleflight); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_PARQUET_DECODE_MAX_CONCURRENT", &cfg.ParquetDecodeMaxConcurrent); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_WRITE_MAX_CONCURRENT", &cfg.WriteMaxConcurrent); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_WRITE_MAX_PER_TENANT", &cfg.WriteMaxPerTenant); err != nil {
-		return Config{}, err
-	}
-	if err := loadDurationEnv("GRAPHDB_WRITE_QUEUE_TIMEOUT", &cfg.WriteQueueTimeout); err != nil {
-		return Config{}, err
-	}
-	if err := loadDurationEnv("GRAPHDB_WRITE_EXECUTION_TIMEOUT", &cfg.WriteExecutionTimeout); err != nil {
-		return Config{}, err
+	type durationEnv struct {
+		key    string
+		target *time.Duration
 	}
 	if err := loadBoolEnv("GRAPHDB_COMMIT_NOOP", &cfg.CommitNoop); err != nil {
-		return Config{}, err
-	}
-	if err := loadDurationEnv("GRAPHDB_WRITE_OBJECT_LATENCY_THRESHOLD", &cfg.WriteObjectLatencyThreshold); err != nil {
-		return Config{}, err
-	}
-	if err := loadDurationEnv("GRAPHDB_WRITE_OBJECT_ERROR_WINDOW", &cfg.WriteObjectErrorWindow); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_WRITE_OBJECT_ERROR_THRESHOLD", &cfg.WriteObjectErrorThreshold); err != nil {
-		return Config{}, err
-	}
-	if err := loadDurationEnv("GRAPHDB_WRITE_CAS_CONFLICT_WINDOW", &cfg.WriteCASConflictWindow); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_WRITE_CAS_CONFLICT_THRESHOLD", &cfg.WriteCASConflictThreshold); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_WRITE_MAX_COMMIT_TAIL", &cfg.WriteMaxCommitTail); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_WRITE_MAX_OBJECTS_PER_TENANT", &cfg.WriteMaxObjectsPerTenant); err != nil {
-		return Config{}, err
-	}
-	if err := loadInt64Env("GRAPHDB_WRITE_MAX_BYTES_PER_TENANT", &cfg.WriteMaxBytesPerTenant); err != nil {
-		return Config{}, err
-	}
-	if err := loadBytesEnv("GRAPHDB_DISK_MIN_FREE_BYTES", &cfg.DiskMinFreeBytes); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_DISK_MIN_FREE_PERCENT", &cfg.DiskMinFreePercent); err != nil {
-		return Config{}, err
-	}
-	if err := loadInt64Env("GRAPHDB_DISK_MIN_FREE_INODES", &cfg.DiskMinFreeInodes); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_DISK_MIN_FREE_INODES_PERCENT", &cfg.DiskMinFreeInodesPercent); err != nil {
-		return Config{}, err
-	}
-	if err := cfg.DiskSpacePolicy().Validate(); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_WRITE_MAX_ENTITIES_PER_TENANT", &cfg.WriteMaxEntitiesPerTenant); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_WRITE_MAX_EDGES_PER_TENANT", &cfg.WriteMaxEdgesPerTenant); err != nil {
 		return Config{}, err
 	}
 	if err := loadIntEnv("GRAPHDB_WRITE_CACHE_MAX_TENANTS", &cfg.WriteCacheMaxTenants); err != nil {
 		return Config{}, err
 	}
-	if err := loadBytesEnv("GRAPHDB_MAINTENANCE_MAX_BYTES", &cfg.MaintenanceMaxBytes); err != nil {
-		return cfg, err
-	}
-	if err := loadBytesEnv("GRAPHDB_WRITE_CACHE_MAX_BYTES", &cfg.WriteCacheMaxBytes); err != nil {
-		return Config{}, err
-	}
-	if err := loadBoolEnv("GRAPHDB_WRITER_OBJECT_CACHE", &cfg.WriterObjectCache); err != nil {
-		return Config{}, err
-	}
-	if err := loadBytesEnv("GRAPHDB_WRITER_OBJECT_CACHE_MAX_BYTES", &cfg.WriterObjectCacheMaxBytes); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_WRITER_OBJECT_CACHE_MAX_KEYS", &cfg.WriterObjectCacheMaxKeys); err != nil {
-		return Config{}, err
-	}
-	if err := loadDurationEnv("GRAPHDB_WRITER_OBJECT_CACHE_NEGATIVE_TTL", &cfg.WriterObjectCacheNegativeTTL); err != nil {
-		return Config{}, err
-	}
-	if err := loadBoolEnv("GRAPHDB_INGEST_COLLECTOR_STATUS_MATERIALIZED", &cfg.IngestCollectorStatusMaterialized); err != nil {
-		return Config{}, err
-	}
-	cfg.IngestWALDir = strings.TrimSpace(os.Getenv("GRAPHDB_INGEST_WAL_DIR"))
-	if err := loadBytesEnv("GRAPHDB_INGEST_WAL_BUFFER_BYTES", &cfg.IngestWALBufferBytes); err != nil {
-		return Config{}, err
-	}
-	if err := loadDurationEnv("GRAPHDB_INGEST_WAL_FSYNC_INTERVAL", &cfg.IngestWALFsyncInterval); err != nil {
-		return Config{}, err
-	}
-	if err := loadBytesEnv("GRAPHDB_INGEST_WAL_MAX_BYTES", &cfg.IngestWALMaxBytes); err != nil {
-		return Config{}, err
-	}
-	if err := loadBytesEnv("GRAPHDB_INGEST_WAL_SEGMENT_BYTES", &cfg.IngestWALSegmentBytes); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_INGEST_WAL_APPEND_QUEUE", &cfg.IngestWALAppendQueue); err != nil {
-		return Config{}, err
-	}
-	if err := loadBytesEnv("GRAPHDB_INGEST_QUEUE_MEMORY_MAX_BYTES", &cfg.IngestQueueMemoryBytes); err != nil {
-		return Config{}, err
-	}
-	if err := loadDurationEnv("GRAPHDB_INGEST_FLUSH_INTERVAL", &cfg.IngestFlushInterval); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_INGEST_FLUSH_MAX_REQUESTS", &cfg.IngestFlushMaxRequests); err != nil {
-		return Config{}, err
-	}
-	if err := loadBytesEnv("GRAPHDB_INGEST_FLUSH_MAX_BYTES", &cfg.IngestFlushMaxBytes); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_INGEST_FLUSH_WORKERS", &cfg.IngestFlushWorkers); err != nil {
-		return Config{}, err
-	}
-	if err := loadDurationEnv("GRAPHDB_INGEST_SHUTDOWN_TIMEOUT", &cfg.IngestShutdownTimeout); err != nil {
-		return Config{}, err
-	}
-	if err := loadDurationEnv("GRAPHDB_SLOW_QUERY_THRESHOLD", &cfg.SlowQueryThreshold); err != nil {
-		return Config{}, err
-	}
-	if err := loadDurationEnv("GRAPHDB_INDEX_HEALTH_INTERVAL", &cfg.IndexHealthInterval); err != nil {
-		return Config{}, err
-	}
-	if err := loadDurationEnv("GRAPHDB_MAINTENANCE_INTERVAL", &cfg.MaintenanceInterval); err != nil {
-		return Config{}, err
-	}
 	if err := loadIntEnv("GRAPHDB_MAINTENANCE_MAX_CONCURRENT", &cfg.MaintenanceMaxConcurrent); err != nil {
 		return Config{}, err
 	}
-	if cfg.MaintenanceMaxConcurrent < 1 {
-		return Config{}, fmt.Errorf("GRAPHDB_MAINTENANCE_MAX_CONCURRENT must be >= 1")
-	}
 	if err := loadIntEnv("GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT", &cfg.MaintenanceBuildMaxConcurrent); err != nil {
 		return Config{}, err
-	}
-	if cfg.MaintenanceBuildMaxConcurrent < 1 {
-		return Config{}, fmt.Errorf("GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT must be >= 1")
 	}
 	if err := loadBoolEnv("GRAPHDB_INGEST_RECEIPT_GC_ENABLED", &cfg.IngestReceiptGCEnabled); err != nil {
 		return Config{}, err
 	}
 	if err := loadDurationEnv("GRAPHDB_INGEST_RECEIPT_MAX_AGE", &cfg.IngestReceiptMaxAge); err != nil {
 		return Config{}, err
-	}
-	if cfg.IngestReceiptMaxAge < time.Second || cfg.IngestReceiptMaxAge%time.Second != 0 {
-		return Config{}, fmt.Errorf("GRAPHDB_INGEST_RECEIPT_MAX_AGE must be a positive whole number of seconds")
 	}
 	if err := loadIntEnv("GRAPHDB_GC_WORKERS", &cfg.GCWorkers); err != nil {
 		return Config{}, err
@@ -426,50 +275,137 @@ func Load() (Config, error) {
 	if err := loadIntEnv("GRAPHDB_EMPTY_DIRECTORY_GC_WORKERS", &cfg.EmptyDirectoryGCWorkers); err != nil {
 		return Config{}, err
 	}
-	if cfg.EmptyDirectoryGCWorkers < 1 || cfg.EmptyDirectoryGCWorkers > storage.MaxEmptyDirectoryGCWorkers {
-		return Config{}, fmt.Errorf("GRAPHDB_EMPTY_DIRECTORY_GC_WORKERS must be between 1 and %d", storage.MaxEmptyDirectoryGCWorkers)
-	}
-	if cfg.GCWorkers < 1 {
-		return Config{}, fmt.Errorf("GRAPHDB_GC_WORKERS must be >= 1")
-	}
-	if err := loadDurationEnv("GRAPHDB_TENANT_USAGE_CACHE_TTL", &cfg.TenantUsageCacheTTL); err != nil {
-		return Config{}, err
-	}
-	if err := loadDurationEnv("GRAPHDB_READER_CATCHUP_TIMEOUT", &cfg.ReaderCatchupTimeout); err != nil {
-		return Config{}, err
-	}
-	if err := loadDurationEnv("GRAPHDB_READINESS_TIMEOUT", &cfg.ReadinessTimeout); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_READER_INDEX_CACHE_ENTRIES", &cfg.ReaderIndexCacheEntries); err != nil {
-		return Config{}, err
-	}
-	if err := loadBytesEnv("GRAPHDB_READER_INDEX_CACHE_MAX_BYTES", &cfg.ReaderIndexCacheMaxBytes); err != nil {
-		return Config{}, err
-	}
 	if err := loadIntEnv("GRAPHDB_READER_ENTITY_PAGE_CACHE_ENTRIES", &cfg.ReaderEntityPageCacheEntries); err != nil {
 		return Config{}, err
 	}
 	if err := loadBytesEnv("GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES", &cfg.ReaderEntityPageCacheMaxBytes); err != nil {
 		return Config{}, err
 	}
-	cfg.ReaderIndexCacheDir = strings.TrimSpace(os.Getenv("GRAPHDB_READER_INDEX_CACHE_DIR"))
 	if err := loadBoolEnv("GRAPHDB_INDEX_FLAT_LAYOUT", &cfg.IndexFlatLayout); err != nil {
 		return Config{}, err
 	}
 	if err := loadBoolEnv("GRAPHDB_INDEX_INCREMENTAL_PACKING", &cfg.IndexIncrementalPacking); err != nil {
 		return Config{}, err
 	}
-	if err := loadBoolEnv("GRAPHDB_INDEX_RANGE_PAGES", &cfg.IndexRangePages); err != nil {
-		return Config{}, err
+	for _, e := range []boolEnv{
+		{"GRAPHDB_PPROF_ENABLED", &cfg.PprofEnabled},
+		{"GRAPHDB_REQUIRE_TENANT_SCOPE", &cfg.RequireTenantScope},
+		{"GRAPHDB_READ_OBJECT_SINGLEFLIGHT", &cfg.ReadObjectSingleflight},
+		{"GRAPHDB_WRITER_OBJECT_CACHE", &cfg.WriterObjectCache},
+		{"GRAPHDB_INGEST_COLLECTOR_STATUS_MATERIALIZED", &cfg.IngestCollectorStatusMaterialized},
+		{"GRAPHDB_INDEX_RANGE_PAGES", &cfg.IndexRangePages},
+		{"GRAPHDB_INDEX_ADJACENCY_PAGES", &cfg.IndexAdjacencyPages},
+		{"GRAPHDB_INDEX_ENTITY_RECORDS", &cfg.IndexEntityRecords},
+		{"GRAPHDB_OTLP_INSECURE", &cfg.OTLPInsecure},
+	} {
+		if err := loadBoolEnv(e.key, e.target); err != nil {
+			return Config{}, err
+		}
 	}
-	if err := loadBoolEnv("GRAPHDB_INDEX_ADJACENCY_PAGES", &cfg.IndexAdjacencyPages); err != nil {
-		return Config{}, err
+	if cfg.MaintenanceMaxConcurrent < 1 {
+		return Config{}, fmt.Errorf("GRAPHDB_MAINTENANCE_MAX_CONCURRENT must be >= 1")
+	}
+	if cfg.MaintenanceBuildMaxConcurrent < 1 {
+		return Config{}, fmt.Errorf("GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT must be >= 1")
+	}
+	if cfg.IngestReceiptMaxAge < time.Second || cfg.IngestReceiptMaxAge%time.Second != 0 {
+		return Config{}, fmt.Errorf("GRAPHDB_INGEST_RECEIPT_MAX_AGE must be a positive whole number of seconds")
+	}
+	if cfg.EmptyDirectoryGCWorkers < 1 || cfg.EmptyDirectoryGCWorkers > storage.MaxEmptyDirectoryGCWorkers {
+		return Config{}, fmt.Errorf("GRAPHDB_EMPTY_DIRECTORY_GC_WORKERS must be between 1 and %d", storage.MaxEmptyDirectoryGCWorkers)
+	}
+	if cfg.GCWorkers < 1 {
+		return Config{}, fmt.Errorf("GRAPHDB_GC_WORKERS must be >= 1")
 	}
 	if cfg.IndexAdjacencyPages && !cfg.IndexRangePages {
 		return Config{}, fmt.Errorf("GRAPHDB_INDEX_ADJACENCY_PAGES requires GRAPHDB_INDEX_RANGE_PAGES")
 	}
-	if err := loadBoolEnv("GRAPHDB_INDEX_ENTITY_RECORDS", &cfg.IndexEntityRecords); err != nil {
+	for _, e := range []intEnv{
+		{"GRAPHDB_READER_CACHE_MAX_TENANTS", &cfg.ReaderCacheMaxTenants},
+		{"GRAPHDB_READER_CACHE_LOAD_MAX_CONCURRENT", &cfg.ReaderCacheLoadMaxConcurrent},
+		{"GRAPHDB_QUERY_MAX_CONCURRENT", &cfg.QueryMaxConcurrent},
+		{"GRAPHDB_QUERY_MAX_PER_TENANT", &cfg.QueryMaxPerTenant},
+		{"GRAPHDB_READ_MAX_CONCURRENT", &cfg.ReadMaxConcurrent},
+		{"GRAPHDB_READ_MAX_PER_TENANT", &cfg.ReadMaxPerTenant},
+		{"GRAPHDB_READ_OBJECT_MAX_CONCURRENT", &cfg.ReadObjectMaxConcurrent},
+		{"GRAPHDB_PARQUET_DECODE_MAX_CONCURRENT", &cfg.ParquetDecodeMaxConcurrent},
+		{"GRAPHDB_WRITE_MAX_CONCURRENT", &cfg.WriteMaxConcurrent},
+		{"GRAPHDB_WRITE_MAX_PER_TENANT", &cfg.WriteMaxPerTenant},
+		{"GRAPHDB_WRITE_OBJECT_ERROR_THRESHOLD", &cfg.WriteObjectErrorThreshold},
+		{"GRAPHDB_WRITE_CAS_CONFLICT_THRESHOLD", &cfg.WriteCASConflictThreshold},
+		{"GRAPHDB_WRITE_MAX_COMMIT_TAIL", &cfg.WriteMaxCommitTail},
+		{"GRAPHDB_WRITE_MAX_OBJECTS_PER_TENANT", &cfg.WriteMaxObjectsPerTenant},
+		{"GRAPHDB_DISK_MIN_FREE_PERCENT", &cfg.DiskMinFreePercent},
+		{"GRAPHDB_DISK_MIN_FREE_INODES_PERCENT", &cfg.DiskMinFreeInodesPercent},
+		{"GRAPHDB_WRITE_MAX_ENTITIES_PER_TENANT", &cfg.WriteMaxEntitiesPerTenant},
+		{"GRAPHDB_WRITE_MAX_EDGES_PER_TENANT", &cfg.WriteMaxEdgesPerTenant},
+		{"GRAPHDB_WRITER_OBJECT_CACHE_MAX_KEYS", &cfg.WriterObjectCacheMaxKeys},
+		{"GRAPHDB_INGEST_WAL_APPEND_QUEUE", &cfg.IngestWALAppendQueue},
+		{"GRAPHDB_INGEST_FLUSH_MAX_REQUESTS", &cfg.IngestFlushMaxRequests},
+		{"GRAPHDB_INGEST_FLUSH_WORKERS", &cfg.IngestFlushWorkers},
+		{"GRAPHDB_READER_INDEX_CACHE_ENTRIES", &cfg.ReaderIndexCacheEntries},
+	} {
+		if err := loadIntEnv(e.key, e.target); err != nil {
+			return Config{}, err
+		}
+	}
+	for _, e := range []int64Env{
+		{"GRAPHDB_WRITE_MAX_BYTES_PER_TENANT", &cfg.WriteMaxBytesPerTenant},
+		{"GRAPHDB_DISK_MIN_FREE_INODES", &cfg.DiskMinFreeInodes},
+	} {
+		if err := loadInt64Env(e.key, e.target); err != nil {
+			return Config{}, err
+		}
+	}
+	for _, e := range []bytesEnv{
+		{"GRAPHDB_READER_CACHE_MAX_BYTES", &cfg.ReaderCacheMaxBytes},
+		{"GRAPHDB_DISK_MIN_FREE_BYTES", &cfg.DiskMinFreeBytes},
+		{"GRAPHDB_MAINTENANCE_MAX_BYTES", &cfg.MaintenanceMaxBytes},
+		{"GRAPHDB_WRITE_CACHE_MAX_BYTES", &cfg.WriteCacheMaxBytes},
+		{"GRAPHDB_WRITER_OBJECT_CACHE_MAX_BYTES", &cfg.WriterObjectCacheMaxBytes},
+		{"GRAPHDB_INGEST_WAL_BUFFER_BYTES", &cfg.IngestWALBufferBytes},
+		{"GRAPHDB_INGEST_WAL_MAX_BYTES", &cfg.IngestWALMaxBytes},
+		{"GRAPHDB_INGEST_WAL_SEGMENT_BYTES", &cfg.IngestWALSegmentBytes},
+		{"GRAPHDB_INGEST_QUEUE_MEMORY_MAX_BYTES", &cfg.IngestQueueMemoryBytes},
+		{"GRAPHDB_INGEST_FLUSH_MAX_BYTES", &cfg.IngestFlushMaxBytes},
+		{"GRAPHDB_READER_INDEX_CACHE_MAX_BYTES", &cfg.ReaderIndexCacheMaxBytes},
+		{"GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES", &cfg.EntityPagePackMaxBytes},
+	} {
+		if err := loadBytesEnv(e.key, e.target); err != nil {
+			return Config{}, err
+		}
+	}
+	for _, e := range []durationEnv{
+		{"GRAPHDB_POLL_INTERVAL", &cfg.PollInterval},
+		{"GRAPHDB_READER_CACHE_IDLE_TTL", &cfg.ReaderCacheIdleTTL},
+		{"GRAPHDB_READER_CACHE_LOAD_TIMEOUT", &cfg.ReaderCacheLoadTimeout},
+		{"GRAPHDB_READER_CACHE_LOAD_QUEUE_TIMEOUT", &cfg.ReaderCacheLoadQueueTimeout},
+		{"GRAPHDB_QUERY_QUEUE_TIMEOUT", &cfg.QueryQueueTimeout},
+		{"GRAPHDB_READ_QUEUE_TIMEOUT", &cfg.ReadQueueTimeout},
+		{"GRAPHDB_WRITE_QUEUE_TIMEOUT", &cfg.WriteQueueTimeout},
+		{"GRAPHDB_WRITE_EXECUTION_TIMEOUT", &cfg.WriteExecutionTimeout},
+		{"GRAPHDB_WRITE_OBJECT_LATENCY_THRESHOLD", &cfg.WriteObjectLatencyThreshold},
+		{"GRAPHDB_WRITE_OBJECT_ERROR_WINDOW", &cfg.WriteObjectErrorWindow},
+		{"GRAPHDB_WRITE_CAS_CONFLICT_WINDOW", &cfg.WriteCASConflictWindow},
+		{"GRAPHDB_WRITER_OBJECT_CACHE_NEGATIVE_TTL", &cfg.WriterObjectCacheNegativeTTL},
+		{"GRAPHDB_INGEST_WAL_FSYNC_INTERVAL", &cfg.IngestWALFsyncInterval},
+		{"GRAPHDB_HA_INGEST_RECEIPT_RETENTION", &cfg.HAIngestReceiptRetention},
+		{"GRAPHDB_PARTITION_INGEST_RECEIPT_RETENTION", &cfg.PartitionIngestReceiptRetention},
+		{"GRAPHDB_INGEST_FLUSH_INTERVAL", &cfg.IngestFlushInterval},
+		{"GRAPHDB_INGEST_SHUTDOWN_TIMEOUT", &cfg.IngestShutdownTimeout},
+		{"GRAPHDB_SLOW_QUERY_THRESHOLD", &cfg.SlowQueryThreshold},
+		{"GRAPHDB_INDEX_HEALTH_INTERVAL", &cfg.IndexHealthInterval},
+		{"GRAPHDB_MAINTENANCE_INTERVAL", &cfg.MaintenanceInterval},
+		{"GRAPHDB_TENANT_USAGE_CACHE_TTL", &cfg.TenantUsageCacheTTL},
+		{"GRAPHDB_READER_CATCHUP_TIMEOUT", &cfg.ReaderCatchupTimeout},
+		{"GRAPHDB_READINESS_TIMEOUT", &cfg.ReadinessTimeout},
+		{"GRAPHDB_FAULT_OBJECT_READ_DELAY", &cfg.FaultObjectReadDelay},
+	} {
+		if err := loadDurationEnv(e.key, e.target); err != nil {
+			return Config{}, err
+		}
+	}
+	if err := cfg.DiskSpacePolicy().Validate(); err != nil {
 		return Config{}, err
 	}
 	if err := loadIntEnv("GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY", &cfg.SnapshotLoadConcurrency); err != nil {
@@ -478,13 +414,9 @@ func Load() (Config, error) {
 	if err := loadIntEnv("GRAPHDB_COMMIT_SEGMENT_LOAD_CONCURRENCY", &cfg.CommitSegmentLoadConcurrency); err != nil {
 		return Config{}, err
 	}
-	if err := loadBytesEnv("GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES", &cfg.EntityPagePackMaxBytes); err != nil {
-		return Config{}, err
-	}
-	if err := loadDurationEnv("GRAPHDB_FAULT_OBJECT_READ_DELAY", &cfg.FaultObjectReadDelay); err != nil {
-		return Config{}, err
-	}
-	if err := loadBoolEnv("GRAPHDB_OTLP_INSECURE", &cfg.OTLPInsecure); err != nil {
+	cfg.IngestWALDir = strings.TrimSpace(os.Getenv("GRAPHDB_INGEST_WAL_DIR"))
+	cfg.ReaderIndexCacheDir = strings.TrimSpace(os.Getenv("GRAPHDB_READER_INDEX_CACHE_DIR"))
+	if err := loadMaintenanceGCConfig(&cfg.MaintenanceGC); err != nil {
 		return Config{}, err
 	}
 	if cfg.StoreKind == "" {
@@ -534,14 +466,10 @@ func (cfg Config) validateIngest() error {
 	case "direct":
 		return nil
 	case "wal":
+		return cfg.IngestServiceConfig().Validate()
 	default:
 		return fmt.Errorf("unsupported GRAPHDB_INGEST_MODE %q", cfg.IngestMode)
 	}
-	if cfg.Mode == "reader" {
-		return fmt.Errorf("GRAPHDB_INGEST_MODE=wal is unavailable in reader mode")
-	}
-
-	return cfg.IngestServiceConfig().Validate()
 }
 
 func (cfg Config) DiskSpacePolicy() storage.DiskSpacePolicy {
@@ -623,6 +551,40 @@ func (cfg Config) WriterObjectCacheConfig() storage.WriterObjectCacheConfig {
 		MaxKeys:     cfg.WriterObjectCacheMaxKeys,
 		NegativeTTL: cfg.WriterObjectCacheNegativeTTL,
 	}
+}
+
+func loadMaintenanceGCConfig(gc *maintenance.GCConfig) error {
+	const prefix = "GRAPHDB_MAINTENANCE_GC_"
+	if err := loadIntEnv(prefix+"MAX_DELETES", &gc.MaxDeletes); err != nil {
+		return err
+	}
+	if gc.MaxDeletes == 0 {
+		return fmt.Errorf("%sMAX_DELETES must be > 0", prefix)
+	}
+	for _, setting := range []struct {
+		name   string
+		value  *time.Duration
+		zeroOK bool
+	}{
+		{"RUN_BUDGET", &gc.RunBudget, false},
+		{"CONTINUATION_INTERVAL", &gc.ContinuationInterval, false},
+		{"INODE_PRESSURE_INTERVAL", &gc.InodePressureInterval, true},
+	} {
+		key := prefix + setting.name
+		if err := loadDurationEnv(key, setting.value); err != nil {
+			return err
+		}
+		if !setting.zeroOK && *setting.value == 0 {
+			return fmt.Errorf("%s must be > 0", key)
+		}
+	}
+	if err := loadInt64Env(prefix+"INODE_PRESSURE_MULTIPLIER", &gc.InodePressureMultiplier); err != nil {
+		return err
+	}
+	if gc.InodePressureMultiplier == 0 {
+		return fmt.Errorf("%sINODE_PRESSURE_MULTIPLIER must be > 0", prefix)
+	}
+	return nil
 }
 
 func loadBoolEnv(key string, target *bool) error {
