@@ -50,7 +50,6 @@ type Config struct {
 	ParquetDecodeMaxConcurrent        int
 	WriteMaxConcurrent                int
 	WriteMaxPerTenant                 int
-	WriteMaxPerTenantExplicit         bool
 	WriteQueueTimeout                 time.Duration
 	WriteExecutionTimeout             time.Duration
 	WriteObjectLatencyThreshold       time.Duration
@@ -240,7 +239,6 @@ func Load() (Config, error) {
 	if cfg.IndexAdjacencyPages && !cfg.IndexRangePages {
 		return Config{}, fmt.Errorf("GRAPHDB_INDEX_ADJACENCY_PAGES requires GRAPHDB_INDEX_RANGE_PAGES")
 	}
-	cfg.WriteMaxPerTenantExplicit = os.Getenv("GRAPHDB_WRITE_MAX_PER_TENANT") != ""
 	for _, e := range []intEnv{
 		{"GRAPHDB_READER_CACHE_MAX_TENANTS", &cfg.ReaderCacheMaxTenants},
 		{"GRAPHDB_READER_CACHE_LOAD_MAX_CONCURRENT", &cfg.ReaderCacheLoadMaxConcurrent},

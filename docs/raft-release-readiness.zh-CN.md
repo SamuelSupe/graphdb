@@ -1,6 +1,6 @@
 # GGraphDB 2.7.2 Raft 发布与部署验收
 
-当前版本的资格和测试证据见 [2.7.4 发布验收](release-checklist.md#274-qualification)。
+当前版本的资格和测试证据见 [2.7.5 发布验收](release-checklist.md#275-qualification)。
 
 **2.7.2 已发布。** 标签提交为 `39a387759effc09b5c85e7a8eed1f8f2893d9699`。标签流水线通过全部 10 项任务，包含单机和 Raft 长测、网关、备份恢复，以及 Linux AMD64 和 ARM64 原生运行检查。首轮静态任务中有一个 Raft 维护用例收到 HTTP 504，重跑通过。[发布流水线](https://github.com/SamuelSupe/graphdb/actions/runs/46151431480/attempts/2) · [发行版](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.2)
 

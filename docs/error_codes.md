@@ -1,6 +1,6 @@
 # Error Code Contract
 
-Applies to **GGraphDB 2.7.4**. See [release validation](release-checklist.md#274-qualification) and [version boundaries](naming-and-compatibility.md).
+Applies to **GGraphDB 2.7.5**. See [release validation](release-checklist.md#275-qualification) and [version boundaries](naming-and-compatibility.md).
 
 All non-2xx HTTP errors use this envelope:
 

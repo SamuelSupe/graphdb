@@ -1,6 +1,6 @@
 # Scan And Export
 
-Applies to **GGraphDB 2.7.4**; see [release validation](../release-checklist.md#274-qualification) and [version boundaries](../naming-and-compatibility.md).
+Applies to **GGraphDB 2.7.5**; see [release validation](../release-checklist.md#275-qualification) and [version boundaries](../naming-and-compatibility.md).
 
 [中文](scan-export.zh-CN.md)
 

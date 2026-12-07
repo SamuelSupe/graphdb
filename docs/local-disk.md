@@ -2,7 +2,7 @@
 
 [中文](local-disk.zh-CN.md)
 
-Applies to **GGraphDB 2.7.4**; see [release validation](release-checklist.md#274-qualification) and [version boundaries](naming-and-compatibility.md).
+Applies to **GGraphDB 2.7.5**; see [release validation](release-checklist.md#275-qualification) and [version boundaries](naming-and-compatibility.md).
 
 The default standalone deployment runs one process with concurrent tenant workloads. The process owns
 `GRAPHDB_DATA_DIR`; graph data, control metadata, background tasks and backups are
@@ -41,13 +41,17 @@ without that marker is incomplete. The write deadline is fixed at 10 minutes fro
 | `GRAPHDB_COORDINATION` | `local`; PostgreSQL settings fail startup |
 | `GRAPHDB_DISK_SYNC_MODE` | `barrier` for standalone; `full` for Raft. `fsync` uses the OS fsync call. `async` skips storage sync for disposable standalone workloads and is rejected with Raft or synchronous WAL. |
 | `GRAPHDB_INGEST_MODE` | `direct` by default for `graphdb serve`; standalone Compose selects `wal` |
-| `GRAPHDB_WRITE_MAX_PER_TENANT` | Defaults to the global write limit for standalone `direct` and 1 otherwise. Set 1 for per-tenant request serialization or 0 to disable the per-tenant limit. |
+| `GRAPHDB_WRITE_MAX_PER_TENANT` | Defaults to 1. Set 0 to disable the per-tenant admission limit. |
 | `GRAPHDB_INGEST_WAL_DURABILITY` | `sync`; sync the WAL segment and durable boundary before acknowledgement |
 | `GRAPHDB_INGEST_WAL_FSYNC_INTERVAL` | `5ms`; after a concurrent append group the writer may wait up to the smaller of this value and 200 µs to coalesce more requests |
 | `GRAPHDB_INGEST_WAL_DIR` | `<data-dir>/wal/ingest` |
 | `GRAPHDB_INGEST_FLUSH_INTERVAL` | `10s`; standalone Compose passes through overrides such as `500ms` |
 | `GRAPHDB_READER_CACHE_MAX_BYTES` | 512 MiB |
 | `GRAPHDB_READER_CACHE_MAX_TENANTS` | 64 |
+
+Standalone direct writes publish the ingest receipt before the next write to
+the same tenant can check for a replay. Reads backed by the persisted index
+materialize the full graph only if the execution path requires it.
 
 Use a local filesystem supporting file locks, atomic rename, and file/directory
 fsync. Network shares and multiple processes sharing a directory are unsupported.
@@ -260,7 +264,7 @@ a different restore or backup.
 
 ## Validation and performance
 
-See the [current release checks](release-checklist.md#274-qualification) for the workflow and evidence for the packaged binary. Historical [2.1.2 validation](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.1.2.md) and [write-tail measurements](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-write-tail.md) describe that older build. Its 30-minute run was stopped by explicit release decision and is not a pass; that historical waiver does not apply to the current release gates.
+See the [current release checks](release-checklist.md#275-qualification) for the workflow and evidence for the packaged binary. Historical [2.1.2 validation](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.1.2.md) and [write-tail measurements](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-write-tail.md) describe that older build. Its 30-minute run was stopped by explicit release decision and is not a pass; that historical waiver does not apply to the current release gates.
 The [2.0 report](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-v2.0.md) and earlier reports below are historical.
 
 Start performance work with one representative comparison and repeat only to

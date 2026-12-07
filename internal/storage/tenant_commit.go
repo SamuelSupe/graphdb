@@ -34,20 +34,8 @@ type commitIndexUpdate struct {
 	fence              writerFenceRef
 	waitFor            <-chan struct{}
 	done               chan struct{}
-	flushNow           chan struct{}
-	coalesceDelay      time.Duration
 	joined             *commitIndexUpdate
 	err                error
-}
-
-func (work *commitIndexUpdate) signalFlushNow() {
-	if work != nil && work.flushNow != nil {
-		select {
-		case <-work.flushNow:
-		default:
-			close(work.flushNow)
-		}
-	}
 }
 
 func (work *commitIndexUpdate) retainIndexInputs() {
@@ -71,11 +59,6 @@ func (s *TenantStore) enqueueCommitIndexUpdate(ctx context.Context, tenantID str
 		work.fence = bound.fence
 	}
 	s.indexUpdateMu.Lock()
-	if pending := s.pendingIngestIndexes[tenantID]; pending != nil {
-		// Any synchronous commit or explicit rebuild wakes a coalescing background
-		// worker immediately so it never adds latency to synchronous operations.
-		pending.signalFlushNow()
-	}
 	if pending := s.pendingIngestIndexes[tenantID]; local && !work.rebuild && pending != nil && !pending.deferred && !pending.onlineRebuild && pending.reservation == nil &&
 		s.indexUpdateTails[tenantID] == pending.done && pending.version == work.baseVersion && pending.fence == work.fence &&
 		len(pending.report.AffectedEntityIDs)+len(work.report.AffectedEntityIDs)+
@@ -157,27 +140,6 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 			return ctx.Err()
 		}
 		s.recordMaintenance("index_wait_previous", started)
-	}
-	if work.coalesceDelay > 0 {
-		timer := time.NewTimer(work.coalesceDelay)
-		select {
-		case <-timer.C:
-		case <-work.flushNow:
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-		case <-ctx.Done():
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			return ctx.Err()
-		}
 	}
 	s.indexUpdateMu.Lock()
 	if !work.deferred && s.pendingIngestIndexes[tenantID] == work {
@@ -289,9 +251,6 @@ func (s *TenantStore) completeIndexUpdate(tenantID string, done chan struct{}) {
 	defer s.indexUpdateMu.Unlock()
 	if s.indexUnreservedTails[tenantID] == done {
 		delete(s.indexUnreservedTails, tenantID)
-	}
-	if s.indexDeferredTails[tenantID] == done {
-		delete(s.indexDeferredTails, tenantID)
 	}
 	if s.indexUpdateTails[tenantID] == done {
 		delete(s.indexUpdateTails, tenantID)

@@ -49,7 +49,7 @@ func TestIngestDurableBatchPublishesOneSegmentAndManifest(t *testing.T) {
 	}
 }
 
-func TestDirectIngestGroupPreservesConflictAndReplay(t *testing.T) {
+func TestConcurrentDirectIngestPreservesConflictAndReplay(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		prepare  func(*IngestRequest, *IngestRequest)
@@ -77,16 +77,40 @@ func TestDirectIngestGroupPreservesConflictAndReplay(t *testing.T) {
 			}
 			a, b := ingestEntityRequest("batch-1", "host:1"), ingestEntityRequest("batch-2", "host:2")
 			tc.prepare(&a, &b)
-			first := &directIngestWaiter{ctx: ctx, request: a, done: make(chan directIngestOutcome, 1)}
-			second := &directIngestWaiter{ctx: ctx, request: b, done: make(chan directIngestOutcome, 1)}
-			// Queue both requests before starting the real drain to force coalescing.
-			store.drainDirectIngestGroup(tenant, &directIngestGroup{running: true, waiters: []*directIngestWaiter{first, second}})
-			winner, next := <-first.done, <-second.done
-			if winner.err != nil || winner.result.Version != 1 || winner.result.Skipped {
-				t.Fatalf("first ingest = %+v", winner)
+			type outcome struct {
+				result IngestResult
+				err    error
 			}
-			if next.err != nil || next.result.ErrorCode != tc.wantCode || (tc.wantCode == "" && next.result.SkipReason != IngestSkipReasonIdempotentReplay) {
-				t.Fatalf("second ingest = %+v, want error code %q", next, tc.wantCode)
+			start := make(chan struct{})
+			done := make(chan outcome, 2)
+			for _, request := range []IngestRequest{a, b} {
+				go func() {
+					<-start
+					result, err := store.Ingest(ctx, tenant, request)
+					done <- outcome{result, err}
+				}()
+			}
+			close(start)
+			winner, next := <-done, <-done
+			if winner.err != nil || winner.result.Version != 1 || winner.result.Skipped {
+				winner, next = next, winner
+			}
+			if winner.err != nil || winner.result.Version != 1 || winner.result.Skipped {
+				t.Fatalf("no applied ingest: %+v, %+v", winner, next)
+			}
+			switch tc.wantCode {
+			case IngestErrorIdempotencyConflict:
+				if !errors.Is(next.err, ErrIngestIdentityConflict) && !errors.Is(next.err, ErrIdempotencyConflict) {
+					t.Fatalf("conflicting ingest = %+v", next)
+				}
+			case IngestErrorVersionConflict:
+				if next.err != nil || next.result.ErrorCode != tc.wantCode {
+					t.Fatalf("version-conflicting ingest = %+v", next)
+				}
+			default:
+				if next.err != nil || next.result.SkipReason != IngestSkipReasonIdempotentReplay || next.result.Version != 1 {
+					t.Fatalf("replayed ingest = %+v", next)
+				}
 			}
 			if version, err := store.CurrentVersion(ctx, tenant); err != nil || version != 1 {
 				t.Fatalf("graph version = %d, err = %v, want 1", version, err)

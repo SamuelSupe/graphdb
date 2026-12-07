@@ -641,9 +641,6 @@ func (s *Server) executeQueryAdmittedWithTarget(r *http.Request, tenantID string
 		}()
 	}
 	useCachedGraph := s.cachedMaterializedQueryAvailable(tenantID, target)
-	if !useCachedGraph && s.Mode == "all" && s.Cache != nil && s.Store.IsStandaloneLocal() {
-		s.Cache.WarmTenantAsync(tenantID)
-	}
 	if !skipLazy {
 		options, version, ok := s.Store.SelectQueryRead(r.Context(), tenantID, request, target.TargetVersion, target.ManifestVersion, useCachedGraph)
 		if ok {

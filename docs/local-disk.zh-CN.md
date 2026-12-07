@@ -2,7 +2,7 @@
 
 [English](local-disk.md)
 
-适用于 **GGraphDB 2.7.4**；发行资格见[版本验证](release-checklist.md#274-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.7.5**；发行资格见[版本验证](release-checklist.md#275-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
 
 默认单机部署采用单进程、多租户并发读写。`GRAPHDB_DATA_DIR` 保存图数据、控制元数据、后台任务
 及本地备份，运行时无需 PostgreSQL 或远端在线存储。可选的
@@ -29,7 +29,7 @@ Raft 快照捕获和安装使用带归属标记的本地临时目录。中断后
 | `GRAPHDB_COORDINATION` | 仅支持 `local`，拒绝 PostgreSQL 配置 |
 | `GRAPHDB_DISK_SYNC_MODE` | 单机默认 `barrier`，Raft 默认 `full`。`fsync` 使用操作系统的 fsync 调用。`async` 跳过存储同步，仅适用于可丢弃的单机数据，Raft 和同步确认 WAL 均拒绝该设置。 |
 | `GRAPHDB_INGEST_MODE` | `graphdb serve` 默认 `direct`，单机 Compose 默认 `wal` |
-| `GRAPHDB_WRITE_MAX_PER_TENANT` | 单机 `direct` 默认沿用全局写入限制，其余模式默认 1。设为 1 时同一租户的请求串行执行，设为 0 时关闭租户级限制。 |
+| `GRAPHDB_WRITE_MAX_PER_TENANT` | 默认为 1。设为 0 时关闭租户级受理限制。 |
 | `GRAPHDB_INGEST_WAL_DURABILITY` | 默认 `sync`，确认前同步 WAL 段和持久化边界 |
 | `GRAPHDB_INGEST_WAL_FSYNC_INTERVAL` | 默认 `5ms`；上一组包含并发请求时，最多等待配置值和 200 微秒两者中较小的时间以合并后续请求 |
 | `GRAPHDB_INGEST_FLUSH_INTERVAL` | 默认 `10s`，单机 Compose 可传入 `500ms` 等覆盖值 |
@@ -40,6 +40,9 @@ Raft 快照捕获和安装使用带归属标记的本地临时目录。中断后
 | `GRAPHDB_INDEX_ADJACENCY_PAGES` | v2.4.0 新增，默认 `false`；依赖范围页，升级全部相关节点后显式重建；业务写入不自动转换无根桶。详见[邻接与合并契约](entity-range-paging-implementation.zh-CN.md#邻接-id-树与局部合并) |
 | `GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES` | 仅旧写布局生效；默认 32 MiB，限制合并实体页的估算内存；旧单个逻辑分片可以超过此值 |
 | `GRAPHDB_READER_INDEX_CACHE_MAX_BYTES` | 默认 256 MiB；解码实体页缓存另受该值一半的上限约束 |
+
+单机 direct 写入先发布回执，同一租户的下一次写入随后检查是否为幂等重放。
+走持久索引的读取仅在执行路径有需要时加载完整图。
 
 文件系统必须支持文件锁、原子重命名及文件/目录同步。不支持网络共享目录、多进程共享目录，
 也不能在运行中从外部修改数据文件。目录锁覆盖服务和离线 CLI；在线管理使用 HTTP API。
@@ -166,7 +169,7 @@ WAL 绑定的租户代次保存在租户目录之外，并在清空或恢复时�
 
 ## 验证与性能
 
-当前发行的工作流和二进制验证范围见[发布验收](release-checklist.md#274-qualification)，完整归档包含该版本的验证记录。[2.1.2 验证记录](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.1.2.md) 和[写入长尾报告](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-write-tail.md) 属于旧版；该历史版本的 30 分钟负载提前停止，不计为通过，也不豁免当前发行门禁。
+当前发行的工作流和二进制验证范围见[发布验收](release-checklist.md#275-qualification)，完整归档包含该版本的验证记录。[2.1.2 验证记录](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.1.2.md) 和[写入长尾报告](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-write-tail.md) 属于旧版；该历史版本的 30 分钟负载提前停止，不计为通过，也不豁免当前发行门禁。
 [2.0 验证报告](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-v2.0.md)及以下旧版报告仅作历史参考。
 
 日常优化先运行代表性单轮对比，出现明确退化后才定向复测。已有工具
@@ -285,7 +288,7 @@ GC 每批至多访问 512 个候选，在对象之间检查 50 ms / 16 MiB 预�
 观察延迟工作尝试全量重建的次数，`phase="index_deferred_load"` 记录写缓存未命中时加载目标 manifest 的耗时。
 `graphdb_maintenance_estimated_bytes` 显示执行和排队预留，不表示实测 RSS。
 
-详见[版本边界](naming-and-compatibility.zh-CN.md)、[摘要规范](content-hash-v2.md)和[当前发行验证](release-checklist.md#274-qualification)。
+详见[版本边界](naming-and-compatibility.zh-CN.md)、[摘要规范](content-hash-v2.md)和[当前发行验证](release-checklist.md#275-qualification)。
 
 ## 索引失败与 WAL 准入
 

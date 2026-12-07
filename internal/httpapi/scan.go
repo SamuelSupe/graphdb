@@ -326,9 +326,6 @@ func (s *Server) listEntitiesPage(ctx context.Context, tenantID string, options 
 			pinned = hasCatalogBinding
 			return result, err
 		}
-		if s.Mode == "all" && s.Cache != nil && s.Store.IsStandaloneLocal() {
-			s.Cache.WarmTenantAsync(tenantID)
-		}
 	}
 	indexedOptions := options
 	indexedOptions.SkipGraphFallback = s.Cache != nil

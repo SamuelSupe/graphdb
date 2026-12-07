@@ -81,34 +81,6 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 	hooks IngestBatchHooks,
 	saveFailures bool,
 ) (results []IngestResult, err error) {
-	return s.ingestDurableBatchWithMode(ctx, tenantID, entries, hooks, saveFailures, true)
-}
-
-type directBatchPipeline struct {
-	onUnlocked   func()
-	waitPrevMeta func()
-}
-
-func (s *TenantStore) ingestDurableBatchWithMode(
-	ctx context.Context,
-	tenantID string,
-	entries []IngestBatchEntry,
-	hooks IngestBatchHooks,
-	saveFailures bool,
-	walAccepted bool,
-) (results []IngestResult, err error) {
-	return s.ingestDurableBatchWithPipeline(ctx, tenantID, entries, hooks, saveFailures, walAccepted, nil)
-}
-
-func (s *TenantStore) ingestDurableBatchWithPipeline(
-	ctx context.Context,
-	tenantID string,
-	entries []IngestBatchEntry,
-	hooks IngestBatchHooks,
-	saveFailures bool,
-	walAccepted bool,
-	pipeline *directBatchPipeline,
-) (results []IngestResult, err error) {
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.ingest.batch",
 		tenantTraceAttr(tenantID),
 		attribute.Int("graphdb.ingest.batch.requests", len(entries)),
@@ -143,14 +115,8 @@ func (s *TenantStore) ingestDurableBatchWithPipeline(
 	if err := s.EnsureTenantWritable(ctx, tenantID); err != nil {
 		return nil, err
 	}
-	if walAccepted {
-		if err := s.checkAcceptedWALBackpressure(ctx, tenantID, false); err != nil {
-			return nil, err
-		}
-	} else {
-		if err := s.checkWriteBackpressure(ctx, tenantID, false); err != nil {
-			return nil, err
-		}
+	if err := s.checkAcceptedWALBackpressure(ctx, tenantID, false); err != nil {
+		return nil, err
 	}
 	var foregroundUnlock func()
 	{
@@ -184,14 +150,8 @@ func (s *TenantStore) ingestDurableBatchWithPipeline(
 			return nil, err
 		}
 	}
-	if walAccepted {
-		if err := s.checkAcceptedWALBackpressure(ctx, tenantID, true); err != nil {
-			return nil, err
-		}
-	} else {
-		if err := s.checkWriteBackpressure(ctx, tenantID, true); err != nil {
-			return nil, err
-		}
+	if err := s.checkAcceptedWALBackpressure(ctx, tenantID, true); err != nil {
+		return nil, err
 	}
 	if err := s.addTenantToRegistry(ctx, tenantID); err != nil {
 		return nil, err
@@ -377,16 +337,9 @@ func (s *TenantStore) ingestDurableBatchWithPipeline(
 		foregroundUnlock()
 		foregroundUnlock = nil
 	}
-	if pipeline != nil && pipeline.onUnlocked != nil {
-		pipeline.onUnlocked()
-	}
 
 	if hooks.Stats != nil {
 		hooks.Stats(stats)
-	}
-
-	if pipeline != nil && pipeline.waitPrevMeta != nil {
-		pipeline.waitPrevMeta()
 	}
 
 	metadataCtx, metadataSpan := startStorageSpan(ctx, "graphdb.storage.ingest.finalize_metadata",

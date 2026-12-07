@@ -170,11 +170,7 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 	cache.Start(bgCtx)
 	admission := httpapi.NewQueryAdmission(cfg.QueryMaxConcurrent, cfg.QueryMaxPerTenant, cfg.QueryQueueTimeout)
 	readAdmission := httpapi.NewQueryAdmission(cfg.ReadMaxConcurrent, cfg.ReadMaxPerTenant, cfg.ReadQueueTimeout)
-	writeMaxPerTenant := cfg.WriteMaxPerTenant
-	if !cfg.Raft.Enabled && cfg.IngestMode == "direct" && !cfg.WriteMaxPerTenantExplicit && writeMaxPerTenant > 0 && writeMaxPerTenant < cfg.WriteMaxConcurrent {
-		writeMaxPerTenant = cfg.WriteMaxConcurrent
-	}
-	writeAdmission := httpapi.NewWriteAdmission(cfg.WriteMaxConcurrent, writeMaxPerTenant, cfg.WriteQueueTimeout)
+	writeAdmission := httpapi.NewWriteAdmission(cfg.WriteMaxConcurrent, cfg.WriteMaxPerTenant, cfg.WriteQueueTimeout)
 	var apiIngestService httpapi.IngestService
 	if ingestService != nil {
 		apiIngestService = ingestService

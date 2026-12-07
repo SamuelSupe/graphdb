@@ -414,3 +414,22 @@ func (s *FileStore) beginLifecycleOperation(ctx context.Context) (func(), error)
 	s.runtime.active.Add(1)
 	return s.runtime.active.Done, nil
 }
+
+func (s *TenantStore) hasStandardLocalObjectChain() bool {
+	obj := s.Objects
+	for obj != nil {
+		switch wrapped := obj.(type) {
+		case *FileStore:
+			return wrapped.Exclusive()
+		case *WriterObjectCache:
+			obj = wrapped.UnwrapObjectStore()
+		case *MeteredObjectStore:
+			obj = wrapped.UnwrapObjectStore()
+		case *ReadProtectedObjectStore:
+			obj = wrapped.UnwrapObjectStore()
+		default:
+			return false
+		}
+	}
+	return false
+}
