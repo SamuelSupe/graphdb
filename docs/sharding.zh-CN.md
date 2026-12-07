@@ -1,6 +1,6 @@
 # 租户分片与扩容
 
-适用于 **GGraphDB 2.7.5**；发行资格见[版本验证](release-checklist.md#275-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.7.6**；发行资格见[版本验证](release-checklist.md#276-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
 
 分片模式使用独立的 Raft 数据组承载不同租户，保留默认单机和原有单组 Raft 部署。每个租户的完整图、版本、接入身份和维护记录都归一个组管理。新增组可以增加多个租户的存储和写入容量；单个租户仍由一个 Leader 服务，没有单租户图切分或跨分片关联查询。
 
@@ -101,6 +101,7 @@ curl -fsS http://127.0.0.1:8080/v1/cluster \
 | `discard` | 源已恢复，清理未启用的目标 | 已在取消 |
 
 `move.error` 显示最近一次失败，协调器持续重试。取消只允许目录切换前，并推进源的路由代次，使旧协调器和旧请求失效。目标不可用时，源可以先恢复服务，目标清理等待其恢复。
+如果 Router 在发送读请求前无法找到缓存归属的 Leader，会向目录重新查询一次，并使用已启用的新归属。已转发的请求按原有错误和重试契约处理。
 
 ```sh
 curl -fsS -X POST http://127.0.0.1:8080/v1/cluster/moves/demo/cancel \

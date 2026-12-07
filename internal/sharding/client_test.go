@@ -324,6 +324,82 @@ func TestRouterCachedPlacementDuringMigration(t *testing.T) {
 	}
 }
 
+func TestRouterRefreshesPlacementWhenOldShardHasNoLeader(t *testing.T) {
+	var restored atomic.Bool
+	var lookups, oldRequests, recoveredRequests atomic.Int64
+	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/raft/status" {
+			oldRequests.Add(1)
+		}
+		http.Error(w, "shard unavailable", http.StatusServiceUnavailable)
+	}))
+	defer old.Close()
+	recovered := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/raft/status":
+			_ = json.NewEncoder(w).Encode(map[string]int{"leader_id": 1})
+		case "/cluster/data/v1/entities/host:1":
+			recoveredRequests.Add(1)
+			if req.Header.Get("X-Tenant-ID") != "tenant-a" || req.Header.Get(EpochHeader) != "4" {
+				t.Errorf("forwarded tenant and epoch = %q, %q", req.Header.Get("X-Tenant-ID"), req.Header.Get(EpochHeader))
+			}
+			_, _ = io.WriteString(w, `{"entity":{"id":"host:1"}}`)
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	defer recovered.Close()
+	catalog := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/raft/status":
+			_ = json.NewEncoder(w).Encode(map[string]int{"leader_id": 1})
+		case "/cluster/placement/tenant-a":
+			lookups.Add(1)
+			epoch, id, peer := uint64(2), "shard-b", old.URL
+			if restored.Load() {
+				epoch, id, peer = 4, "shard-a", recovered.URL
+			}
+			_ = json.NewEncoder(w).Encode(Resolution{
+				Placement: Placement{Tenant: "tenant-a", Shard: id, State: "active", Epoch: epoch},
+				Shard:     Shard{ID: id, ClusterID: id, Peers: map[uint64]string{1: peer}},
+			})
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	defer catalog.Close()
+	router := NewRouter(Shard{ID: "catalog", ClusterID: "catalog", Peers: map[uint64]string{1: catalog.URL}}, "test")
+	defer router.Client.HTTP.CloseIdleConnections()
+	if _, err := router.resolve(t.Context(), "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+	read := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/v1/entities/host:1", nil)
+		req.Header.Set("X-Tenant-ID", "tenant-a")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		return w
+	}
+	restored.Store(true)
+	if w := read(); w.Code != http.StatusOK || w.Body.String() != `{"entity":{"id":"host:1"}}` {
+		t.Fatalf("read after source recovered = %d %s", w.Code, w.Body)
+	}
+	if lookups.Load() != 2 || oldRequests.Load() != 0 || recoveredRequests.Load() != 1 {
+		t.Fatalf("request counts: catalog=%d old=%d recovered=%d", lookups.Load(), oldRequests.Load(), recoveredRequests.Load())
+	}
+	restored.Store(false)
+	router.forgetPlacement("tenant-a")
+	if _, err := router.resolve(t.Context(), "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+	if w := read(); w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "1" {
+		t.Fatalf("unchanged unavailable route = %d %s", w.Code, w.Body)
+	}
+	if lookups.Load() != 4 || oldRequests.Load() != 0 {
+		t.Fatalf("unavailable route was forwarded or repeatedly refreshed: catalog=%d old=%d", lookups.Load(), oldRequests.Load())
+	}
+}
+
 func TestRouterTenantPagesUseCatalogOrderAndOwnershipHeaders(t *testing.T) {
 	state := Catalog{Shards: map[string]Shard{}, Tenants: map[string]Placement{}}
 	var detailReads atomic.Int64

@@ -34,7 +34,7 @@ func (r *Router) serveGraph(w http.ResponseWriter, request *http.Request, resolu
 		if errors.Is(err, storage.ErrNotFound) || errors.Is(err, partition.ErrPlacementChanged) {
 			r.forgetPlacement(tenant)
 		} else if errors.Is(err, partition.ErrShardUnavailable) {
-			r.expirePlacement(tenant)
+			r.expirePlacement(tenant, resolution.Shard.ID, resolution.Placement.Epoch)
 		}
 		graphError(w, err)
 		return true

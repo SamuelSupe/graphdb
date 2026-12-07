@@ -1,6 +1,6 @@
 # Read And Query
 
-Applies to **GGraphDB 2.7.5**; see [release validation](../release-checklist.md#275-qualification) and [version boundaries](../naming-and-compatibility.md).
+Applies to **GGraphDB 2.7.6**; see [release validation](../release-checklist.md#276-qualification) and [version boundaries](../naming-and-compatibility.md).
 
 [中文](read-query.zh-CN.md)
 

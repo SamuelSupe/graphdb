@@ -372,19 +372,20 @@ func (r *Router) forgetPlacement(tenant string) {
 	r.placementFlight.Forget(tenant)
 }
 
-func (r *Router) expirePlacement(tenant string) {
+func (r *Router) expirePlacement(tenant string, shard string, epoch uint64) {
 	if tenant == "" {
 		return
 	}
-	r.metrics.Event("placement_cache_invalidation")
 	r.mu.Lock()
-	r.bumpPlacementEpochLocked(tenant)
-	if cached, exists := r.placements[tenant]; exists {
-		cached.expires = time.Time{}
-		r.placements[tenant] = cached
+	defer r.mu.Unlock()
+	cached, exists := r.placements[tenant]
+	if !exists || cached.expires.IsZero() || cached.resolution.Shard.ID != shard || cached.resolution.Placement.Epoch != epoch {
+		return
 	}
-	r.mu.Unlock()
-	r.placementFlight.Forget(tenant)
+	r.metrics.Event("placement_cache_invalidation")
+	r.bumpPlacementEpochLocked(tenant)
+	cached.expires = time.Time{}
+	r.placements[tenant] = cached
 }
 
 func (r *Router) assign(ctx context.Context, tenant, shard string) (Resolution, error) {
@@ -478,7 +479,7 @@ func (r *Router) reverseProxyFor(origin string, target *url.URL) *httputil.Rever
 			state, _ := response.Request.Context().Value(proxyCallKey{}).(*proxyCallState)
 			if state != nil {
 				if state.tenant != "" && response.StatusCode >= 500 && response.StatusCode != http.StatusGatewayTimeout && !isApplication503(response) {
-					r.expirePlacement(state.tenant)
+					r.expirePlacement(state.tenant, state.shard.ID, state.epoch)
 				}
 				if response.StatusCode == http.StatusServiceUnavailable && !isApplication503(response) {
 					r.Client.ForgetLeader(state.shard)
@@ -514,7 +515,7 @@ func (r *Router) reverseProxyFor(origin string, target *url.URL) *httputil.Rever
 				if !errors.Is(failure, context.Canceled) {
 					r.Client.ForgetLeader(state.shard)
 					if state.tenant != "" {
-						r.expirePlacement(state.tenant)
+						r.expirePlacement(state.tenant, state.shard.ID, state.epoch)
 					}
 				}
 			}
@@ -549,7 +550,19 @@ func (r *Router) proxy(w http.ResponseWriter, request *http.Request, shard Shard
 		operation = "proxy_read"
 	}
 	finish := r.metrics.Start(operation)
-	origin, err := r.Client.Leader(request.Context(), shard)
+	ctx := request.Context()
+	origin, err := r.Client.Leader(ctx, shard)
+	if err != nil && isRead && tenant != "" && ctx.Err() == nil {
+		// The cached source may be unavailable while the tenant already serves
+		// on another shard. Discovery has not forwarded the data request.
+		r.expirePlacement(tenant, shard.ID, epoch)
+		if current, lookupErr := r.resolve(ctx, tenant); lookupErr == nil &&
+			current.Placement.Mode != "partitioned" &&
+			(current.Shard.ID != shard.ID || current.Placement.Epoch != epoch) {
+			shard, epoch = current.Shard, current.Placement.Epoch
+			origin, err = r.Client.Leader(ctx, shard)
+		}
+	}
 	state := &proxyCallState{shard: shard, epoch: epoch, tenant: tenant, isRead: isRead}
 	defer func() {
 		if aborted := recover(); aborted != nil {

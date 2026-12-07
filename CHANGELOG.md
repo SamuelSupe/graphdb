@@ -5,8 +5,11 @@ versioning; release tags and binaries expose the exact build commit and date.
 
 ## [Unreleased]
 
-## [2.7.5] - 2026-12-07
+## [2.7.6] - 2026-12-07
 
+- Refresh a tenant's cached placement when read routing cannot find the old
+  shard leader. This lets a recovered source serve the read during migration
+  cancellation while the unavailable target awaits cleanup.
 - Publish each standalone direct ingest receipt before advancing the tenant's
   next write. Concurrent requests preserve replay and expected-version checks.
 - Bound standalone foreground work during index maintenance. Materialize graphs
