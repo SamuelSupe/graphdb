@@ -2,7 +2,7 @@
 
 [中文](local-disk.zh-CN.md)
 
-Applies to **GGraphDB 2.7.6**; see [release validation](release-checklist.md#276-qualification) and [version boundaries](naming-and-compatibility.md).
+Applies to **GGraphDB 2.7.7**; see [release validation](release-checklist.md#277-qualification) and [version boundaries](naming-and-compatibility.md).
 
 The default standalone deployment runs one process with concurrent tenant workloads. The process owns
 `GRAPHDB_DATA_DIR`; graph data, control metadata, background tasks and backups are
@@ -46,8 +46,10 @@ without that marker is incomplete. The write deadline is fixed at 10 minutes fro
 | `GRAPHDB_INGEST_WAL_FSYNC_INTERVAL` | `5ms`; after a concurrent append group the writer may wait up to the smaller of this value and 200 µs to coalesce more requests |
 | `GRAPHDB_INGEST_WAL_DIR` | `<data-dir>/wal/ingest` |
 | `GRAPHDB_INGEST_FLUSH_INTERVAL` | `10s`; standalone Compose passes through overrides such as `500ms` |
+| `GRAPHDB_PARQUET_DECODE_MAX_CONCURRENT` | Defaults to `GOMAXPROCS` clamped to 4–8. Set 0 to disable the process-wide limit. |
 | `GRAPHDB_READER_CACHE_MAX_BYTES` | 512 MiB |
 | `GRAPHDB_READER_CACHE_MAX_TENANTS` | 64 |
+| `GRAPHDB_READER_INDEX_CACHE_MAX_BYTES` | 384 MiB. Local decoded entity pages can use the full configured budget, subject to the entry and byte limits of their cache. |
 
 Standalone direct writes publish the ingest receipt before the next write to
 the same tenant can check for a replay. Reads backed by the persisted index
@@ -80,6 +82,9 @@ Parquet entity pages, edge shards, secondary indexes and snapshots use random fi
 column/row-group selection and content/schema checks. File descriptors and decode
 admission slots are released when the operation finishes. Graph caches are
 invalidated by local publication, including restore to an older version.
+Concurrent requests can share the decode of the same immutable entity page.
+Each wide query has a bound on parallel cold-page lookups. An eligible sorted
+NDJSON match can use buffered index execution and return NDJSON results.
 Decoded manifests have an 8 MiB / 4096-entry bound and are invalidated by file
 generation, so a restored graph version cannot reuse an earlier cached head.
 On a cache miss, the manifest is read from the current disk file, bypassing byte
@@ -133,6 +138,8 @@ Live workers are tracked in process; task liveness does not depend on heartbeats
 and remove a small temporary file. Concurrent dependency probes share work. A
 readable but unwritable directory is not ready for the local write service;
 `/v1/health` remains a liveness check.
+Tenant graph and index caches warm on demand. Before sending full traffic to a
+restarted large tenant, validate representative queries and their latency.
 
 Compose accepts `GRAPHDB_MEMORY_LIMIT`, `GOMEMLIMIT`, and reader/writer cache byte
 limits. Defaults keep the container/runtime memory limits unset and both graph
@@ -145,6 +152,8 @@ GRAPHDB_MEMORY_LIMIT=7g GOMEMLIMIT=5GiB docker compose up -d
 This is a starting configuration, not a capacity guarantee. `GOMEMLIMIT` is a Go
 soft heap budget, not an RSS limit; leave room for decoding, snapshots, stacks,
 file access and other caches. Validate the actual dataset with maintenance enabled.
+The graph-cache estimate uses four times the logical content size with a
+structural floor based on entity, edge, and schema counts.
 
 ## Ingestion
 
@@ -170,8 +179,9 @@ and rebuild with the new binary before downgrading.
 
 With the legacy write layout, entity page packing defaults to a 32 MiB estimated-memory budget
 (`GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES`). One logical shard can exceed this budget.
-The decoded entity-page cache is capped at half of the configured
-`GRAPHDB_READER_INDEX_CACHE_MAX_BYTES`. The decoded edge cache uses a quarter of
+On exclusive local storage, the decoded entity-page cache can use up to the
+configured `GRAPHDB_READER_INDEX_CACHE_MAX_BYTES` within its entry and byte
+limits. The decoded edge cache uses a quarter of
 that budget; the field-postings share allocates up to 16 MiB to adjacency nodes.
 Field postings are immutable, bounded by LRU capacity, and shared across pages at
 the same catalog version.
@@ -267,7 +277,7 @@ a different restore or backup.
 
 ## Validation and performance
 
-See the [current release checks](release-checklist.md#276-qualification) for the workflow and evidence for the packaged binary. Historical [2.1.2 validation](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.1.2.md) and [write-tail measurements](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-write-tail.md) describe that older build. Its 30-minute run was stopped by explicit release decision and is not a pass; that historical waiver does not apply to the current release gates.
+See the [current release checks](release-checklist.md#277-qualification) for the workflow and evidence for the packaged binary. Historical [2.1.2 validation](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.1.2.md) and [write-tail measurements](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-write-tail.md) describe that older build. Its 30-minute run was stopped by explicit release decision and is not a pass; that historical waiver does not apply to the current release gates.
 The [2.0 report](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-v2.0.md) and earlier reports below are historical.
 
 Start performance work with one representative comparison and repeat only to
@@ -344,7 +354,7 @@ Index health reports `updating: true` while a published graph is ahead of its qu
 
 `GRAPHDB_MAINTENANCE_MAX_BYTES` defaults to `512MiB`. It is one shared estimate budget for active index/snapshot builds and queued asynchronous index graphs. Queue reservations transfer into execution without releasing and reacquiring memory. At most two builds and four partition encoding/write jobs run concurrently. An oversized build runs alone to preserve progress. On the retained-byte or eight-work-item limit, callers catch up synchronously after releasing the tenant lock.
 
-During local compact or rebuild, ingest coalesces bounded catch-up demand without retaining intermediate graphs or reserving memory needed by maintenance. Demand retains only old scalar values and edge endpoints, bounded by 8192 changed IDs and an estimated byte cap of min(maintenance budget / 64, 8 MiB). The worker waits for its predecessor and the graph-build budget before loading the latest head. If concurrent writes grew the graph beyond its reservation, it releases the reservation and retries admission with the latest estimate. Budget waits hold neither the tenant lock nor intermediate graphs, and demand continues coalescing; oversized builds run alone. Once adequately admitted, the worker freezes its inputs and catches up incrementally against a matching base catalog. Limit overflow, schema changes or a catalog gap fall back to a full build. Explicit commit requests still wait for their own ordered index work. A process interruption can lose in-memory catch-up demand; configured automatic maintenance repairs a stale catalog, or an operator can explicitly rebuild when automatic repair is disabled.
+During local compact or rebuild, and when the estimated index work for standalone direct or WAL ingest exceeds the maintenance budget, ingest coalesces bounded catch-up demand without retaining intermediate graphs or reserving memory needed by maintenance. Demand retains only old scalar values and edge endpoints, bounded by 8192 changed IDs and an estimated byte cap of min(maintenance budget / 64, 8 MiB). The worker waits for its predecessor and the graph-build budget before loading the target manifest. If concurrent writes grew the graph beyond its reservation, it releases the reservation and retries admission with the latest estimate. Demand can continue coalescing during budget waits. These waits hold no tenant lock or intermediate graphs. Oversized builds run alone. Once admitted, the worker freezes its inputs and catches up incrementally against a matching base catalog. Limit overflow, schema changes or a catalog gap can require a full build. The tenant may continue publishing graph versions while the persisted index catches up. Explicit commit requests still wait for their own ordered index work. A process interruption can lose in-memory catch-up demand. Configured automatic maintenance repairs a stale catalog, or an operator can explicitly rebuild when automatic repair is disabled.
 
 Entity-page builds, incremental entity/forward-edge pages, and reverse-edge pages use the same bounded file-write queue. Independent packs may finish concurrently; entity records and catalogs still wait for their referenced packs and directory barriers. The local queue admits at most 64 files per batch and checks 16 MiB / 50 ms cooperative budgets between files. The same queue applies during Raft application without relaxing its rollback journal or commit barriers.
 

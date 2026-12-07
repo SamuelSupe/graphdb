@@ -5,6 +5,20 @@ versioning; release tags and binaries expose the exact build commit and date.
 
 ## [Unreleased]
 
+## [2.7.7] - 2026-12-08
+
+- Share concurrent loads of the same cold entity page and limit per-query
+  decode fan-out. Prefetch cold edge ranges across relation types.
+- Use buffered index execution for eligible NDJSON queries when the streaming
+  executor declines the plan, including sorted matches.
+- Reuse a prewarmed graph across local writer lease takeover when the
+  authoritative graph and manifest read set are unchanged.
+- Scale the default Parquet decode limit from 4 to 8 with `GOMAXPROCS`. Set the
+  default reader index cache budget to 384 MiB and allow local decoded entity
+  pages to use that budget within their cache limits.
+- Reduce the logical-size multiplier for graph cache accounting from 8 to 4.
+  Defer oversized standalone direct-ingest index work in publication order.
+
 ## [2.7.6] - 2026-12-07
 
 - Refresh a tenant's cached placement when read routing cannot find the old

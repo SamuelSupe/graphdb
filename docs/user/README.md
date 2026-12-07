@@ -1,6 +1,6 @@
 # GGraphDB User Guide
 
-Applies to **GGraphDB 2.7.6**; [简体中文](README.zh-CN.md) · [Documentation](../README.md) · [Release validation](../release-checklist.md#276-qualification)
+Applies to **GGraphDB 2.7.7**; [简体中文](README.zh-CN.md) · [Documentation](../README.md) · [Release validation](../release-checklist.md#277-qualification)
 
 For service owners, client developers and operators. Start with a complete data
 workflow. GGraphDB is a general-purpose property graph database; CMDB is one

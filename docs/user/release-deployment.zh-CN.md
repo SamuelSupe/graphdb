@@ -1,6 +1,6 @@
-# GGraphDB 2.7.6 发行版部署
+# GGraphDB 2.7.7 发行版部署
 
-[English](release-deployment.md) · [用户指南](README.zh-CN.md) · [下载发行版](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.6)
+[English](release-deployment.md) · [用户指南](README.zh-CN.md) · [下载发行版](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.7)
 
 先选择部署，再校验发行包并启动。单机使用一个进程和一个持久化本地目录，
 每个 Raft 副本使用独立目录。
@@ -13,19 +13,19 @@
 | 单组 Raft | [docker-compose.raft.yml](../../docker-compose.raft.yml) | [Raft 运维](../raft-operations.zh-CN.md) |
 | 租户分片 Raft | [docker-compose.sharded.yml](../../docker-compose.sharded.yml) | [分片与迁移](../sharding.zh-CN.md) |
 
-以下步骤启动单机。集群部署及验收范围见对应指南与[发布验收状态](../release-checklist.md#276-qualification)。
+以下步骤启动单机。集群部署及验收范围见对应指南与[发布验收状态](../release-checklist.md#277-qualification)。
 
 ## 安装发行包
 
-Linux 用户可从 [2.7.6 Release](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.6) 下载对应架构的安装包和同名 `.sha256` 文件。
+Linux 用户可从 [2.7.7 Release](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.7) 下载对应架构的安装包和同名 `.sha256` 文件。
 
 | 主机架构 | 安装包 |
 | --- | --- |
-| x86_64（AMD64） | `graphdb-v2.7.6-linux-amd64.tar.gz` |
-| aarch64（ARM64） | `graphdb-v2.7.6-linux-arm64.tar.gz` |
+| x86_64（AMD64） | `graphdb-v2.7.7-linux-amd64.tar.gz` |
+| aarch64（ARM64） | `graphdb-v2.7.7-linux-arm64.tar.gz` |
 
 ```sh
-archive=graphdb-v2.7.6-linux-amd64.tar.gz
+archive=graphdb-v2.7.7-linux-amd64.tar.gz
 sha256sum -c "$archive.sha256"
 tar -xzf "$archive"
 cd "${archive%.tar.gz}"
@@ -39,15 +39,15 @@ GRAPHDB_DATA_DIR=/var/lib/graphdb-v2 ./graphdb serve
 
 ### 1. 下载并校验
 
-从 [2.7.6 Release](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.6)
-下载 `graphdb-v2.7.6.tar.gz` 和 `graphdb-v2.7.6.tar.gz.sha256`，放在同一目录。
+从 [2.7.7 Release](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.7)
+下载 `graphdb-v2.7.7.tar.gz` 和 `graphdb-v2.7.7.tar.gz.sha256`，放在同一目录。
 
 Linux 上执行：
 
 ```sh
-sha256sum -c graphdb-v2.7.6.tar.gz.sha256
-tar -xzf graphdb-v2.7.6.tar.gz
-cd v2.7.6
+sha256sum -c graphdb-v2.7.7.tar.gz.sha256
+tar -xzf graphdb-v2.7.7.tar.gz
+cd v2.7.7
 sha256sum -c SHA256SUMS
 ```
 
@@ -85,7 +85,7 @@ curl -fsS http://127.0.0.1:8080/v1/health
 
 ## 使用容器
 
-在仓库根目录或解压后的 `v2.7.6/` 目录执行：
+在仓库根目录或解压后的 `v2.7.7/` 目录执行：
 
 ```sh
 docker compose up -d --build
@@ -99,7 +99,7 @@ docker compose up -d --build
 
 | 已有安装 | 升级规则 |
 | --- | --- |
-| 单机 2.0–2.7 | 停止旧进程，使用 2.7.6 沿用兼容目录 |
+| 单机 2.0–2.7 | 停止旧进程，使用 2.7.7 沿用兼容目录 |
 | Raft | 部署前核对[已验收的版本和协议组合](../raft-rolling-upgrade.zh-CN.md#兼容窗口)，其他组合使用维护或迁移流程 |
 | 1.x | 使用新目录，不提供 1.x 数据迁移 |
 
@@ -107,7 +107,7 @@ docker compose up -d --build
 
 1. 创建并验证升级前的完整运行状态备份，包含数据目录和 WAL 目录。仅备份逻辑图无法保留回执与协调状态。
 2. 停止旧进程，禁止两个版本同时使用同一目录。
-3. 替换程序，使用相同 `GRAPHDB_DATA_DIR` 和 prefix 启动 2.7.6。
+3. 替换程序，使用相同 `GRAPHDB_DATA_DIR` 和 prefix 启动 2.7.7。
 4. 检查就绪、代表性查询和 WAL 状态，再恢复流量。
 
 单机 `serve` 会在启用打包回执前持久化本地目录格式 v2。回退旧版时，将升级前的完整备份恢复到独立目录。详见[版本边界](../naming-and-compatibility.zh-CN.md)。

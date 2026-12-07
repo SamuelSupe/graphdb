@@ -1,6 +1,6 @@
 # GGraphDB 2.x 本地磁盘架构
 
-适用于 **GGraphDB 2.7.6**；发行资格见[版本验证](release-checklist.md#276-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.7.7**；发行资格见[版本验证](release-checklist.md#277-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
 
 [English](architecture.en.md)
 

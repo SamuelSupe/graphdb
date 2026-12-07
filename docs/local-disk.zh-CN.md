@@ -2,7 +2,7 @@
 
 [English](local-disk.md)
 
-适用于 **GGraphDB 2.7.6**；发行资格见[版本验证](release-checklist.md#276-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.7.7**；发行资格见[版本验证](release-checklist.md#277-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
 
 默认单机部署采用单进程、多租户并发读写。`GRAPHDB_DATA_DIR` 保存图数据、控制元数据、后台任务
 及本地备份，运行时无需 PostgreSQL 或远端在线存储。可选的
@@ -34,12 +34,13 @@ Raft 快照捕获和安装使用带归属标记的本地临时目录。中断后
 | `GRAPHDB_INGEST_WAL_FSYNC_INTERVAL` | 默认 `5ms`；上一组包含并发请求时，最多等待配置值和 200 微秒两者中较小的时间以合并后续请求 |
 | `GRAPHDB_INGEST_FLUSH_INTERVAL` | 默认 `10s`，单机 Compose 可传入 `500ms` 等覆盖值 |
 | `GRAPHDB_INGEST_WAL_DIR` | 默认 `<data-dir>/wal/ingest` |
+| `GRAPHDB_PARQUET_DECODE_MAX_CONCURRENT` | 默认为限制在 4–8 之间的 `GOMAXPROCS`。设为 0 时关闭进程级解码并发上限。 |
 | `GRAPHDB_READER_CACHE_MAX_BYTES` | 默认 512 MiB |
 | `GRAPHDB_READER_CACHE_MAX_TENANTS` | 默认 64 |
 | `GRAPHDB_INDEX_RANGE_PAGES` | 默认 `false`；所有读节点和副本升级后显式开启，实体、正向边、反向边按 ID 范围分页，每页最多 1024 条、编码目标 8 MiB，单条超大记录允许独立成页 |
 | `GRAPHDB_INDEX_ADJACENCY_PAGES` | v2.4.0 新增，默认 `false`；依赖范围页，升级全部相关节点后显式重建；业务写入不自动转换无根桶。详见[邻接与合并契约](entity-range-paging-implementation.zh-CN.md#邻接-id-树与局部合并) |
 | `GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES` | 仅旧写布局生效；默认 32 MiB，限制合并实体页的估算内存；旧单个逻辑分片可以超过此值 |
-| `GRAPHDB_READER_INDEX_CACHE_MAX_BYTES` | 默认 256 MiB；解码实体页缓存另受该值一半的上限约束 |
+| `GRAPHDB_READER_INDEX_CACHE_MAX_BYTES` | 默认 384 MiB。独占本地存储的解码实体页可使用完整的配置预算，同时受该缓存的条目数和字节上限约束。 |
 
 单机 direct 写入先发布回执，同一租户的下一次写入随后检查是否为幂等重放。
 走持久索引的读取仅在执行路径有需要时加载完整图。
@@ -59,6 +60,8 @@ manifest/catalog 仍以单文件原子替换发布；失败可能留下无引用
 
 实体页、边分片、二级索引、快照直接使用文件随机读取，保留列/行组筛选、内容及 schema 校验。
 操作完成或取消后释放文件句柄和解码并发名额。图缓存根据本地发布事件失效，包括恢复旧版本。
+并发读取可以共用同一不可变实体页的解码结果，宽查询的冷页加载并发有上限。
+符合索引执行条件的排序匹配可先从索引生成结果，再以 NDJSON 返回。
 解码后的 manifest 缓存限制为 8 MiB、4096 项，并通过文件写入代次失效，避免恢复后复用同版本旧 head。
 缓存未命中时直接读取当前磁盘 manifest，跳过可能仍持有发布前读取结果的字节缓存和共享在途读取。
 旧式单文件快照及备份/任务结果也从文件句柄解码，避免在内存中再保留一份完整压缩文件。
@@ -91,6 +94,7 @@ cleanup 使用同一批次机制。进程内活跃 GC 任务不因心跳延迟�
 
 `/v1/readiness` 会验证目录存在，并创建、写入、同步、删除一个很小的临时文件；
 并发探测复用同一次检查。目录可读但不可写时返回未就绪，`/v1/health` 仍是存活检查。
+租户图缓存和索引页缓存按需预热。大租户重启后，放入全量流量前先验证代表性查询及其延迟。
 
 Compose 支持同时设置 `GRAPHDB_MEMORY_LIMIT`、`GOMEMLIMIT` 和读写缓存字节上限。
 默认不限制容器或 Go 运行时内存，两个图缓存默认各 512 MiB。有限内存部署可从以下配置开始：
@@ -101,6 +105,7 @@ GRAPHDB_MEMORY_LIMIT=7g GOMEMLIMIT=5GiB docker compose up -d
 
 这不是容量保证。`GOMEMLIMIT` 是 Go 软内存预算，不是 RSS 硬上限；需为解码、快照、
 栈、文件访问和其他缓存留出余量，并用实际数据验证包含后台维护的负载。
+图缓存按逻辑内容大小的四倍估算，并以实体、边和 Schema 数量计算结构开销下限。
 
 ## WAL 与状态查询
 
@@ -127,13 +132,13 @@ Direct/WAL ingest 的 manifest 发布后，索引在进程内按版本顺序追�
 
 本地索引重建进入同一条有序索引发布队列；ingest 可继续发布，后续索引在重建之后追赶。
 任务完成表示已处理其捕获的版本；持续写入时，更新的图头仍可能等待后续索引工作。
-本地 compact 或重建期间，以及单机 WAL 批次的图索引估算超过维护预算时，追平工作有界合并需求，
+本地 compact 或重建期间，以及单机 direct 或 WAL 写入的索引工作量估算超过维护预算时，追平工作有界合并需求，
 只保留增量，等前序工作（包括同步索引更新）和构建预算就绪后再加载图；
 队列只保留旧标量值和旧边端点，最多 8192 个变更引用，字节估计上限为 `min(维护预算 / 64, 8MiB)`。
 等待前序工作和图构建预算后才加载该段目标图；若等待期间合并增量增大了估算，先释放不足的预算，再按最新估算申请。
 预算等待不持有租户锁或保留中间图，期间继续合并追平需求；超预算的构建独占维护预算。
 取得足够预算后固定输入，对匹配的基准 catalog 增量追平；
-单个 WAL 刷新发布的增量超限时通常同步执行增量索引更新。合并增量超限时，
+单次发布的增量超过队列预算时，通常同步执行增量索引更新。合并增量超限时，
 封存原段和目标 manifest，新发布进入下一段。索引按版本依次原子发布。
 如果写缓存没有对应版本，后台在维护预算内加载该段 manifest，加载期间释放租户锁。
 Schema 变化或基准不匹配也可能需要全量重建。显式 `/v1/commits` 仍等待自身索引更新。
@@ -170,7 +175,7 @@ WAL 绑定的租户代次保存在租户目录之外，并在清空或恢复时�
 
 ## 验证与性能
 
-当前发行的工作流和二进制验证范围见[发布验收](release-checklist.md#276-qualification)，完整归档包含该版本的验证记录。[2.1.2 验证记录](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.1.2.md) 和[写入长尾报告](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-write-tail.md) 属于旧版；该历史版本的 30 分钟负载提前停止，不计为通过，也不豁免当前发行门禁。
+当前发行的工作流和二进制验证范围见[发布验收](release-checklist.md#277-qualification)，完整归档包含该版本的验证记录。[2.1.2 验证记录](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.1.2.md) 和[写入长尾报告](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-write-tail.md) 属于旧版；该历史版本的 30 分钟负载提前停止，不计为通过，也不豁免当前发行门禁。
 [2.0 验证报告](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-v2.0.md)及以下旧版报告仅作历史参考。
 
 日常优化先运行代表性单轮对比，出现明确退化后才定向复测。已有工具
@@ -289,7 +294,7 @@ GC 每批至多访问 512 个候选，在对象之间检查 50 ms / 16 MiB 预�
 观察延迟工作尝试全量重建的次数，`phase="index_deferred_load"` 记录写缓存未命中时加载目标 manifest 的耗时。
 `graphdb_maintenance_estimated_bytes` 显示执行和排队预留，不表示实测 RSS。
 
-详见[版本边界](naming-and-compatibility.zh-CN.md)、[摘要规范](content-hash-v2.md)和[当前发行验证](release-checklist.md#276-qualification)。
+详见[版本边界](naming-and-compatibility.zh-CN.md)、[摘要规范](content-hash-v2.md)和[当前发行验证](release-checklist.md#277-qualification)。
 
 ## 索引失败与 WAL 准入
 
@@ -310,7 +315,7 @@ compact。已持久化 PREPARED 的组保留原子发布，不能拆开。
 
 已有目录的安全检查可并发进行；目录创建和失败的父目录 fsync 重试仍排他执行，避免在目录尚未持久化时确认其下对象。
 
-图缓存除本地发布通知失效外，再按 TTL 重验 manifest。`GRAPHDB_POLL_INTERVAL` 默认 2 秒；这不增加共享目录或多进程 reader 部署支持。解码后的边和字段 postings 缓存分别使用 `GRAPHDB_READER_INDEX_CACHE_MAX_BYTES` 的四分之一，均有 LRU 容量上限；实体页仍为二分之一。
+图缓存除本地发布通知失效外，再按 TTL 重验 manifest。`GRAPHDB_POLL_INTERVAL` 默认 2 秒；这不增加共享目录或多进程 reader 部署支持。解码后的边和字段 postings 缓存分别使用 `GRAPHDB_READER_INDEX_CACHE_MAX_BYTES` 的四分之一，均有 LRU 容量上限。
 
 单机 WAL 把已完成历史折叠为带校验和的 `.checkpoint`，保留所有未完成请求及 PREPARED 计划，先同步检查点，再删除旧段。一个故障租户保留自己的输入，不再钉住其他租户的全部历史；修复底层故障前它仍保持 pending。`.durable` 标记是否必须存在检查点，必需检查点丢失或损坏时拒绝启动。备份、恢复必须包含整个 WAL 目录。存在 checkpointed pending WAL 时不要直接降级；先排空，或保留当前程序和完整目录。
 
