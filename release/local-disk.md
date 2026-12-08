@@ -16,7 +16,7 @@ and successful ingest receipts default to a 12-hour retention window.
 
 大图重启时，已就绪的进程仍会按需加载租户图和索引。放入全量流量前检查代表性查询的延迟。
 持续写入和维护重叠时，持久索引可能落后于已发布图版本。可通过 `GET /v1/indexes/health` 检查追赶进度。
-依赖较长重试周期的单机采集器应按实际窗口配置[回执保留期](https://github.com/SamuelSupe/graphdb/blob/v2.8.0/docs/user/write-ingest.zh-CN.md#成功批次回执保留期)。
+依赖较长重试周期的单机采集器应按实际窗口配置[回执保留期](https://github.com/SamuelSupe/graphdb/blob/v2.8.0/docs/user/write-ingest.zh-CN.md#成功批次回执的保留期)。
 
 Process readiness checks local storage. Large tenants warm their graph and index
 caches on demand. Validate representative query latency before restoring full

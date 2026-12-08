@@ -12,7 +12,7 @@
 
 ## 发行版本
 
-**[2.8.0](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.0)** 新增条件实体更新与删除、[去重邻居分页与计数](docs/distinct-neighbors.md)、后台 WAL 检查点，并默认以平铺路径写入新的 Parquet 索引。单机成功采集批次回执默认[保留 12 小时](docs/user/write-ingest.zh-CN.md#成功批次回执保留期)。
+**[2.8.0](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.0)** 新增条件实体更新与删除、[去重邻居分页与计数](docs/distinct-neighbors.md)、后台 WAL 检查点，并默认以平铺路径写入新的 Parquet 索引。单机成功采集批次回执默认[保留 12 小时](docs/user/write-ingest.zh-CN.md#成功批次回执的保留期)。
 
 **[2.7.8](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.8)** 减少冷图读取时的解码争用，并将大型 direct 写入后的索引更新移至有界后台队列。
 
