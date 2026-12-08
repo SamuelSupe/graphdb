@@ -770,8 +770,15 @@ func (r *Router) listTenants(w http.ResponseWriter, request *http.Request) {
 	}
 	sort.Strings(ids)
 	privatePath := "/cluster/data/v1/tenants"
+	values := url.Values{}
 	if options.IncludeLegacy {
-		privatePath += "?include_legacy=true"
+		values.Set("include_legacy", "true")
+	}
+	if options.MetadataOnly {
+		values.Set("details", "false")
+	}
+	if len(values) > 0 {
+		privatePath += "?" + values.Encode()
 	}
 	var headers []http.Header
 	if storage.IsAdminAuthorized(request.Context()) {
@@ -806,7 +813,7 @@ func (r *Router) listTenants(w http.ResponseWriter, request *http.Request) {
 		tenants = append(tenants, list...)
 	}
 	sort.Slice(tenants, func(i, j int) bool { return tenants[i].TenantID < tenants[j].TenantID })
-	r.writeJSON(w, http.StatusOK, map[string]any{"tenants": tenants})
+	r.writeTenantList(w, storage.TenantInfoPage{Tenants: tenants}, options)
 }
 
 func (r *Router) listTenantPage(w http.ResponseWriter, request *http.Request, state Catalog, options storage.TenantListOptions) {
@@ -878,7 +885,7 @@ func (r *Router) listTenantPage(w http.ResponseWriter, request *http.Request, st
 			if storage.IsAdminAuthorized(request.Context()) {
 				reqHeader.Set("X-GraphDB-Raft-Admin", "1")
 			}
-			err := r.Client.JSON(pageCtx, state.Shards[p.Shard], http.MethodGet, "/cluster/data/v1/tenants/"+url.PathEscape(id), nil, &info, reqHeader)
+			err := r.Client.JSON(pageCtx, state.Shards[p.Shard], http.MethodGet, shardTenantInfoPath(id, options.MetadataOnly), nil, &info, reqHeader)
 			var response *HTTPError
 			if errors.As(err, &response) && (response.Status == http.StatusNotFound || response.Status == http.StatusConflict) {
 				entries[i] = pageEntry{skip: true}
@@ -905,16 +912,12 @@ func (r *Router) listTenantPage(w http.ResponseWriter, request *http.Request, st
 			items = append(items, entry.info)
 		}
 	}
-	r.writeJSON(w, http.StatusOK, storage.TenantInfoPage{Tenants: items, Total: total, NextCursor: next})
+	r.writeTenantList(w, storage.TenantInfoPage{Tenants: items, Total: total, NextCursor: next}, options)
 }
 
 func (r *Router) listScopedTenant(w http.ResponseWriter, request *http.Request, state Catalog, options storage.TenantListOptions, scope string) {
 	writeEmpty := func() {
-		if options.Limit > 0 {
-			r.writeJSON(w, http.StatusOK, storage.TenantInfoPage{Tenants: []storage.TenantInfo{}, Total: 0})
-			return
-		}
-		r.writeJSON(w, http.StatusOK, map[string]any{"tenants": []storage.TenantInfo{}})
+		r.writeTenantList(w, storage.TenantInfoPage{Tenants: []storage.TenantInfo{}}, options)
 	}
 	p, ok := state.Tenants[scope]
 	if !ok || (p.State != "" && p.State != "active") {
@@ -931,7 +934,7 @@ func (r *Router) listScopedTenant(w http.ResponseWriter, request *http.Request, 
 		reqHeader.Set("X-GraphDB-Raft-Admin", "1")
 	}
 	var info storage.TenantInfo
-	err := r.Client.JSON(request.Context(), shard, http.MethodGet, "/cluster/data/v1/tenants/"+url.PathEscape(scope), nil, &info, reqHeader)
+	err := r.Client.JSON(request.Context(), shard, http.MethodGet, shardTenantInfoPath(scope, options.MetadataOnly), nil, &info, reqHeader)
 	var response *HTTPError
 	if errors.As(err, &response) && (response.Status == http.StatusNotFound || response.Status == http.StatusConflict) {
 		writeEmpty()
@@ -947,10 +950,35 @@ func (r *Router) listScopedTenant(w http.ResponseWriter, request *http.Request, 
 		if len(pageIDs) == 1 {
 			items = append(items, info)
 		}
-		r.writeJSON(w, http.StatusOK, storage.TenantInfoPage{Tenants: items, Total: total, NextCursor: next})
+		r.writeTenantList(w, storage.TenantInfoPage{Tenants: items, Total: total, NextCursor: next}, options)
 		return
 	}
-	r.writeJSON(w, http.StatusOK, map[string]any{"tenants": []storage.TenantInfo{info}})
+	r.writeTenantList(w, storage.TenantInfoPage{Tenants: []storage.TenantInfo{info}}, options)
+}
+
+func shardTenantInfoPath(tenantID string, metadataOnly bool) string {
+	path := "/cluster/data/v1/tenants/" + url.PathEscape(tenantID)
+	if metadataOnly {
+		path += "?details=false"
+	}
+	return path
+}
+
+func (r *Router) writeTenantList(w http.ResponseWriter, page storage.TenantInfoPage, options storage.TenantListOptions) {
+	if options.MetadataOnly {
+		metadata := page.MetadataPage()
+		if options.Limit > 0 {
+			r.writeJSON(w, http.StatusOK, metadata)
+			return
+		}
+		r.writeJSON(w, http.StatusOK, map[string]any{"tenants": metadata.Tenants})
+		return
+	}
+	if options.Limit > 0 {
+		r.writeJSON(w, http.StatusOK, page)
+		return
+	}
+	r.writeJSON(w, http.StatusOK, map[string]any{"tenants": page.Tenants})
 }
 
 func strictDecodeJSON(w http.ResponseWriter, body io.ReadCloser, limit int64, dst any) error {

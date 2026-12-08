@@ -933,6 +933,11 @@ func TestHAShardPagedTenantListing(t *testing.T) {
 		if json.Unmarshal(w.Body.Bytes(), &page) != nil || len(page.Tenants) != 1 || page.Total != 2 || page.Tenants[0].TenantID != sample.id || page.NextCursor != sample.next {
 			t.Fatalf("page=%s", w.Body.String())
 		}
+		w = request(http.MethodGet, sample.path+"&details=false", nil)
+		var metadata storage.TenantMetadataPage
+		if json.Unmarshal(w.Body.Bytes(), &metadata) != nil || len(metadata.Tenants) != 1 || metadata.Total != 2 || metadata.Tenants[0].TenantID != sample.id || metadata.NextCursor != sample.next || strings.Contains(w.Body.String(), `"manifest_version"`) {
+			t.Fatalf("metadata page=%s", w.Body.String())
+		}
 	}
 	w := request(http.MethodGet, "/v1/cluster?limit=1&q=tenant-b", nil)
 	var page struct {

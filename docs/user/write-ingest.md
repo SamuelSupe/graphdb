@@ -1,6 +1,6 @@
 # Write And Ingest
 
-Applies to **GGraphDB 2.7.8**; see [release validation](../release-checklist.md#278-qualification) and [version boundaries](../naming-and-compatibility.md).
+Applies to **GGraphDB 2.8.0**; see [release validation](../release-checklist.md#280-qualification) and [version boundaries](../naming-and-compatibility.md).
 
 [中文](write-ingest.zh-CN.md)
 
@@ -77,14 +77,8 @@ curl -sS -X POST "$WRITER/v1/commits" \
 
 The optional `write_queue_timeout_ms` and `write_execution_timeout_ms` query
 parameters override the corresponding server defaults for one direct commit.
-
-## Traffic-Test No-op Mode
-
-`GRAPHDB_COMMIT_NOOP=true` deliberately discards requests and should only be
-used for controlled traffic tests. `POST /v1/commits` returns `200` with
-`skipped=true` and `noop=true`. `POST /v1/ingest/batches` returns `200` with
-`skipped=true` and `skip_reason=noop` in both direct and WAL modes.
-Tenant checks, request decoding, validation, WAL append, and persistence are skipped.
+Each accepts a single integer from 1 to 600,000 milliseconds. Invalid values
+return HTTP 400 before the commit is applied.
 
 ## Entities
 

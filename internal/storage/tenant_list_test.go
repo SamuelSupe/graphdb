@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
@@ -237,8 +238,13 @@ func TestTenantInfoPagesBoundDetailReadsAndResumeAfterDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(page.Tenants) != 25 || page.Total != 10000 || page.NextCursor != "tenant-00024" || objects.detailReads != 50 {
-		t.Fatalf("page=%+v detail reads=%d", page, objects.detailReads)
+	if len(page.Tenants) != 25 || page.Total != 10000 || page.NextCursor != "tenant-00024" || objects.detailReads.Load() != 50 {
+		t.Fatalf("page=%+v detail reads=%d", page, objects.detailReads.Load())
+	}
+	objects.manifestReads.Store(0)
+	metadata, err := store.ListTenantInfoPage(ctx, TenantListOptions{Limit: 25, MetadataOnly: true})
+	if err != nil || len(metadata.Tenants) != 25 || metadata.Total != page.Total || metadata.NextCursor != page.NextCursor || objects.manifestReads.Load() != 0 {
+		t.Fatalf("metadata page=%+v manifest reads=%d err=%v", metadata, objects.manifestReads.Load(), err)
 	}
 	// Removing earlier IDs must not shift the next page past unseen records.
 	_, meta, err := base.GetWithMeta(ctx, store.tenantRegistryKey())
@@ -270,12 +276,16 @@ func TestTenantInfoPagesBoundDetailReadsAndResumeAfterDeletion(t *testing.T) {
 
 type tenantPageReadStore struct {
 	ObjectStore
-	detailReads int
+	detailReads   atomic.Int64
+	manifestReads atomic.Int64
 }
 
 func (s *tenantPageReadStore) GetWithMeta(ctx context.Context, key string) ([]byte, ObjectMeta, error) {
-	if strings.HasSuffix(key, "/metadata.parquet") || strings.HasSuffix(key, "/manifest.parquet") {
-		s.detailReads++
+	if strings.HasSuffix(key, "/manifest.parquet") {
+		s.manifestReads.Add(1)
+		s.detailReads.Add(1)
+	} else if strings.HasSuffix(key, "/metadata.parquet") {
+		s.detailReads.Add(1)
 	}
 	return s.ObjectStore.GetWithMeta(ctx, key)
 }

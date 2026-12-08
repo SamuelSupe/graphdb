@@ -15,10 +15,16 @@ type TenantListOptions struct {
 	Query         string
 	Cursor        string
 	IncludeLegacy bool
+	MetadataOnly  bool
 }
 
 func ParseTenantListOptions(values url.Values) (TenantListOptions, error) {
-	options := TenantListOptions{Query: strings.TrimSpace(values.Get("q")), Cursor: values.Get("cursor"), IncludeLegacy: values.Get("include_legacy") == "true"}
+	options := TenantListOptions{
+		Query:         strings.TrimSpace(values.Get("q")),
+		Cursor:        values.Get("cursor"),
+		IncludeLegacy: values.Get("include_legacy") == "true",
+		MetadataOnly:  values.Get("details") == "false",
+	}
 	if values.Has("limit") || values.Has("q") || values.Has("cursor") {
 		options.Limit = 50
 		if values.Has("limit") {
@@ -73,6 +79,20 @@ type TenantInfoPage struct {
 	NextCursor string       `json:"next_cursor,omitempty"`
 }
 
+type TenantMetadataPage struct {
+	Tenants    []TenantMetadata `json:"tenants"`
+	Total      int              `json:"total"`
+	NextCursor string           `json:"next_cursor,omitempty"`
+}
+
+func (page TenantInfoPage) MetadataPage() TenantMetadataPage {
+	metadata := make([]TenantMetadata, len(page.Tenants))
+	for index, tenant := range page.Tenants {
+		metadata[index] = tenant.TenantMetadata
+	}
+	return TenantMetadataPage{Tenants: metadata, Total: page.Total, NextCursor: page.NextCursor}
+}
+
 // ListTenantInfoPage reads the registry once and loads details only for the page.
 // IncludeLegacy explicitly opts into a full object-prefix discovery scan.
 // ponytail: the ID registry still reads O(n); partition it only when that I/O is the bottleneck.
@@ -88,6 +108,6 @@ func (s *TenantStore) ListTenantInfoPage(ctx context.Context, options TenantList
 		return TenantInfoPage{}, err
 	}
 	page, total, next := PageTenantIDs(ids, options)
-	items, err := s.tenantInfos(ctx, page)
+	items, err := s.tenantInfos(ctx, page, options.MetadataOnly)
 	return TenantInfoPage{Tenants: items, Total: total, NextCursor: next}, err
 }

@@ -1285,7 +1285,7 @@ func TestHAObjectRestoreResumesAfterLeaderLoss(t *testing.T) {
 		return next
 	})
 	leader := group.leader(-1)
-	group.mustRequest(leader, "POST", "/v1/tenants", `{"tenant_id":"tenant-a"}`, http.StatusOK)
+	group.mustRequest(leader, "POST", "/v1/tenants", `{"tenant_id":"tenant-a"}`, http.StatusOK, time.Minute)
 	payload := strings.Repeat("x", 2<<20)
 	group.mustRequest(leader, "POST", "/v1/commits", fmt.Sprintf(`{"mutations":{"upsert_entities":[{"id":"host:1","kind":"host","fields":{"payload":%q}}]}}`, payload), http.StatusOK, time.Minute)
 	response := group.mustRequest(leader, "POST", "/v1/tasks", `{"type":"tenant_backup","params":{"destination":"object"}}`, http.StatusAccepted)

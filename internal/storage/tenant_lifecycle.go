@@ -199,24 +199,38 @@ func (s *TenantStore) CreateTenant(ctx context.Context, tenantID string, options
 }
 
 func (s *TenantStore) GetTenantInfo(ctx context.Context, tenantID string) (TenantInfo, error) {
-	if err := ValidateTenantID(tenantID); err != nil {
+	metadata, configured, err := s.tenantMetadataForInfo(ctx, tenantID)
+	if err != nil {
 		return TenantInfo{}, err
+	}
+	return s.tenantInfoFromMetadata(ctx, metadata, configured)
+}
+
+// GetTenantMetadata returns lifecycle metadata without loading the manifest.
+func (s *TenantStore) GetTenantMetadata(ctx context.Context, tenantID string) (TenantMetadata, error) {
+	metadata, _, err := s.tenantMetadataForInfo(ctx, tenantID)
+	return metadata, err
+}
+
+func (s *TenantStore) tenantMetadataForInfo(ctx context.Context, tenantID string) (TenantMetadata, bool, error) {
+	if err := ValidateTenantID(tenantID); err != nil {
+		return TenantMetadata{}, false, err
 	}
 	metadata, configured, _, err := s.getTenantMetadataWithMeta(ctx, tenantID)
 	if err != nil {
-		return TenantInfo{}, err
+		return TenantMetadata{}, false, err
 	}
 	if configured {
-		return s.tenantInfoFromMetadata(ctx, metadata, true)
+		return metadata, true, nil
 	}
 	exists, err := s.tenantPrefixExists(ctx, tenantID)
 	if err != nil {
-		return TenantInfo{}, err
+		return TenantMetadata{}, false, err
 	}
 	if !exists {
-		return TenantInfo{}, ErrNotFound
+		return TenantMetadata{}, false, ErrNotFound
 	}
-	return s.tenantInfoFromMetadata(ctx, legacyTenantMetadata(tenantID), false)
+	return legacyTenantMetadata(tenantID), false, nil
 }
 
 func (s *TenantStore) ListManagedTenantInfos(ctx context.Context) ([]TenantInfo, error) {
@@ -224,7 +238,7 @@ func (s *TenantStore) ListManagedTenantInfos(ctx context.Context) ([]TenantInfo,
 	if err != nil {
 		return nil, err
 	}
-	return s.tenantInfos(ctx, tenants)
+	return s.tenantInfos(ctx, tenants, false)
 }
 
 func (s *TenantStore) ListTenantInfosIncludingLegacy(ctx context.Context) ([]TenantInfo, error) {
@@ -232,7 +246,7 @@ func (s *TenantStore) ListTenantInfosIncludingLegacy(ctx context.Context) ([]Ten
 	if err != nil {
 		return nil, err
 	}
-	return s.tenantInfos(ctx, tenants)
+	return s.tenantInfos(ctx, tenants, false)
 }
 
 func (s *TenantStore) ListManagedTenantMetadata(ctx context.Context) ([]TenantMetadata, error) {
@@ -251,7 +265,7 @@ func (s *TenantStore) ListTenantMetadataIncludingLegacy(ctx context.Context) ([]
 	return s.tenantMetadataList(ctx, tenants)
 }
 
-func (s *TenantStore) tenantInfos(ctx context.Context, tenants []string) ([]TenantInfo, error) {
+func (s *TenantStore) tenantInfos(ctx context.Context, tenants []string, metadataOnly bool) ([]TenantInfo, error) {
 	return loadTenantListItems(ctx, tenants, func(ctx context.Context, tenantID string) (TenantInfo, error) {
 		metadata, configured, _, err := s.getTenantMetadataWithMeta(ctx, tenantID)
 		if err != nil {
@@ -259,6 +273,9 @@ func (s *TenantStore) tenantInfos(ctx context.Context, tenants []string) ([]Tena
 		}
 		if !configured {
 			metadata = legacyTenantMetadata(tenantID)
+		}
+		if metadataOnly {
+			return TenantInfo{TenantMetadata: metadata}, nil
 		}
 		return s.tenantInfoFromMetadata(ctx, metadata, configured)
 	})

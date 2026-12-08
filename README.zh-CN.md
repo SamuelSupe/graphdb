@@ -2,7 +2,7 @@
 
 **多租户属性图数据库，内置中英文管理控制台。**
 
-[English](README.md) · [下载稳定版](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.8) · [文档中心](docs/README.zh-CN.md) · [发行说明](release/local-disk.md)
+[English](README.md) · [下载稳定版](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.0) · [文档中心](docs/README.zh-CN.md) · [发行说明](release/local-disk.md)
 
 管理实体、关系与来源治理，通过 JSON DSL 或 GraphQL 查询图数据。从一个进程、
 一块本地磁盘开始；需要高可用时增加独立 Raft 副本，需要横向扩展时使用租户分片。
@@ -11,6 +11,8 @@
 [快速启动](#启动) · [写入与查询](#写入与查询) · [选择部署](#部署方式) · [验证范围](#验证与限制)
 
 ## 发行版本
+
+**[2.8.0](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.0)** 新增条件实体更新与删除、[去重邻居分页与计数](docs/distinct-neighbors.md)、后台 WAL 检查点，并默认以平铺路径写入新的 Parquet 索引。单机成功采集批次回执默认[保留 12 小时](docs/user/write-ingest.zh-CN.md#成功批次回执保留期)。
 
 **[2.7.8](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.8)** 减少冷图读取时的解码争用，并将大型 direct 写入后的索引更新移至有界后台队列。
 
@@ -32,16 +34,17 @@
 
 **[2.5.1](https://github.com/SamuelSupe/graphdb/releases/tag/v2.5.1)** 在单机 Compose 中默认启用持久化 WAL 异步接入，并将超出合并预算的索引增量分段追平。发行二进制使用 **Go 1.27.3**。
 
-| 领域 | 2.7.8 提供的能力 |
+| 领域 | 2.8.0 提供的能力 |
 | --- | --- |
 | 管理 UI | `/ui/` 内嵌英文／简体中文控制台，无需独立前端服务 |
 | 日常操作 | 图表概览、结构化表单与详情、查询工作台、数据接入和维护 |
 | 大量租户 | 服务端租户 ID 搜索，租户切换和集群归属使用有界分页 |
-| 有界索引 | 可选邻接树、局部页合并、分片 COW 映射和范围裁剪，保留旧布局与全局边游标 |
-| 稳定性 | 回执持久发布、WAL 重放、离线回执校验、manifest 保护、ReadIndex 线性一致读和 inode 自动回收 |
+| 图写入与查询 | 原子条件实体变更、去重出向邻居分页与计数、支持新鲜度约束的类型目录读取 |
+| 本地存储 | 新 Parquet 索引使用平铺路径、后台 WAL 检查点、可续跑的索引与空目录回收 |
+| 稳定性 | 回执持久发布、WAL 重放、manifest 保护和 ReadIndex 线性一致读 |
 | 部署 | 单机 direct/WAL、独立 Raft 副本、按租户分片的 Raft 组，可选启用大图分片和分片 WAL |
 
-验证证据见[发布验收](docs/release-checklist.md#278-qualification)，兼容规则见[版本边界](docs/naming-and-compatibility.zh-CN.md)。
+验证证据见[发布验收](docs/release-checklist.md#280-qualification)，兼容规则见[版本边界](docs/naming-and-compatibility.zh-CN.md)。
 
 ## 启动
 
@@ -187,7 +190,7 @@ Raft 在协议允许时把维护准备移出应用屏障，仅暂停维护租户
 | 使用控制台 | [管理 UI](docs/management-ui.zh-CN.md) |
 | 编写查询或客户端 | [查询能力](docs/query_capabilities.md) · [GraphQL](docs/graphql.zh-CN.md) · [OpenAPI](docs/openapi.yaml) · [Go SDK](sdk/go/graphdb/README.md) · [Python SDK](sdk/python/README.md) |
 | 维护服务 | [产品运维](docs/product-operations.zh-CN.md) · [Raft 运维](docs/raft-operations.zh-CN.md) · [诊断指标](docs/diagnostics-metrics.zh-CN.md) |
-| 核对发行证据 | [2.7.8 发布验收](docs/release-checklist.md#278-qualification) · [兼容规则](docs/naming-and-compatibility.zh-CN.md) |
+| 核对发行证据 | [2.8.0 发布验收](docs/release-checklist.md#280-qualification) · [兼容规则](docs/naming-and-compatibility.zh-CN.md) |
 
 用户指南与控制台文档提供中英文版本；部分集群运维专题目前仅有中文。
 

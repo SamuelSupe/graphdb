@@ -1,21 +1,22 @@
-# GGraphDB v2.7.8
+# GGraphDB v2.8.0
 
-- 并发读取共用同一冷实体页的解码结果。限制单个宽查询的解码并发，并行预取多个关系类型的冷边页。
-- 符合索引执行条件的排序匹配可先从索引生成结果，再以 NDJSON 返回。Writer 租约交接会重新验证图和清单，验证通过后复用预热图。
-- Parquet 默认解码并发根据 `GOMAXPROCS` 取 4–8。读端索引缓存预算默认 384 MiB，本地解码实体页可在自身缓存上限内使用完整预算。
-- 大型单机 direct 写入的索引工作进入有界后台队列，按提交顺序追赶。图缓存按逻辑内容大小的四倍估算，并保留结构开销下限。
+- `POST /v1/commits` 支持原子条件更新与删除实体，也支持为单次提交指定写入排队和执行超时。
+- JSON DSL 支持对去重后的出向邻居分页、批量计数，类型目录读取支持按版本校验新鲜度。
+- 新 Parquet 索引默认采用平铺路径。索引和空目录回收支持续跑，`graphdb cleanup-storage` 可在停机时清理遗留文件。
+- WAL 常规检查点在后台执行。单机成功采集批次回执默认保留 12 小时，待处理的 WAL 或 Raft 写入所需回执受到保护。
+- 租户创建、备份恢复和分片迁移保留管理元数据。Prometheus 指标可通过管理监听器的 `/v1/metrics` 读取，`/metrics` 继续兼容。
+- `GET /v1/tenants?details=false` 在分页与 Router 路由时也只读取租户元数据。
 
-This patch shares cold entity-page decodes across requests, bounds parallel
-lookups from wide queries, and lets eligible sorted NDJSON queries use
-buffered index execution. A writer lease takeover can reuse a prewarmed graph
-after revalidating the manifest read set. Oversized standalone direct-ingest
-index updates catch up in publication order through the bounded background
-queue. The release retains the 2.7.6 storage and protocol formats.
+Version 2.8.0 adds atomic conditional entity mutations, distinct outgoing-neighbor
+pages and counts, and schema catalog reads with version checks. New Parquet indexes
+use a flat layout by default. Standalone WAL checkpoints run in the background,
+and successful ingest receipts default to a 12-hour retention window.
 
 ## 运行边界
 
 大图重启时，已就绪的进程仍会按需加载租户图和索引。放入全量流量前检查代表性查询的延迟。
 持续写入和维护重叠时，持久索引可能落后于已发布图版本。可通过 `GET /v1/indexes/health` 检查追赶进度。
+依赖较长重试周期的单机采集器应按实际窗口配置[回执保留期](https://github.com/SamuelSupe/graphdb/blob/v2.8.0/docs/user/write-ingest.zh-CN.md#成功批次回执保留期)。
 
 Process readiness checks local storage. Large tenants warm their graph and index
 caches on demand. Validate representative query latency before restoring full
@@ -24,24 +25,24 @@ published graph version. Use `GET /v1/indexes/health` to check catch-up progress
 
 ## 升级
 
-单机升级前先备份完整运行状态，停止旧进程，再用新二进制打开兼容的数据目录。Raft 集群保留当前协议，按已验收的版本和协议组合滚动升级。租户分片部署还需逐个摘流并替换 Router。升级后检查就绪状态，并验证常用的写入和查询。[部署和升级](https://github.com/SamuelSupe/graphdb/blob/v2.7.8/docs/user/release-deployment.zh-CN.md) · [Raft 滚动升级](https://github.com/SamuelSupe/graphdb/blob/v2.7.8/docs/raft-rolling-upgrade.zh-CN.md)
+单机升级前备份完整运行状态，停止旧进程，再用新二进制打开兼容的数据目录。回退时从升级前的备份恢复到独立目录。Raft 集群按已验收的版本组合滚动升级，并保留已配置的协议。混部期间关闭平铺写入、增量合包和回执清理，全部副本升级并追平后再启用这些功能和条件实体写入。租户分片部署还需逐个摘流并替换 Router。升级后检查就绪状态和代表性读写。[部署和升级](https://github.com/SamuelSupe/graphdb/blob/v2.8.0/docs/user/release-deployment.zh-CN.md) · [Raft 滚动升级](https://github.com/SamuelSupe/graphdb/blob/v2.8.0/docs/raft-rolling-upgrade.zh-CN.md)
 
 ## 下载和校验
 
 | 平台 | 归档 |
 | --- | --- |
-| Linux x86_64 | `graphdb-v2.7.8-linux-amd64.tar.gz` |
-| Linux aarch64 | `graphdb-v2.7.8-linux-arm64.tar.gz` |
-| 完整版（含 macOS ARM64 二进制） | `graphdb-v2.7.8.tar.gz` |
+| Linux x86_64 | `graphdb-v2.8.0-linux-amd64.tar.gz` |
+| Linux aarch64 | `graphdb-v2.8.0-linux-arm64.tar.gz` |
+| 完整版（含 macOS ARM64 二进制） | `graphdb-v2.8.0.tar.gz` |
 
 将归档和对应的 `.sha256` 放在同一目录。
 
 ```sh
-archive=graphdb-v2.7.8-linux-amd64.tar.gz
+archive=graphdb-v2.8.0-linux-amd64.tar.gz
 sha256sum -c "$archive.sha256"
 tar -xzf "$archive"
-./graphdb-v2.7.8-linux-amd64/graphdb version
+./graphdb-v2.8.0-linux-amd64/graphdb version
 ```
 
 完整版包含源码、Go/Python SDK、OpenAPI、部署示例和发布门禁证据。
-`BUILD-METADATA.json` 记录版本、构建提交和 Go 版本。[发布验收](https://github.com/SamuelSupe/graphdb/blob/v2.7.8/docs/release-checklist.md#278-qualification) · [标签流水线](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml?query=branch%3Av2.7.8)
+`BUILD-METADATA.json` 记录版本、构建提交和 Go 版本。[发布验收](https://github.com/SamuelSupe/graphdb/blob/v2.8.0/docs/release-checklist.md#280-qualification) · [标签流水线](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml?query=branch%3Av2.8.0)

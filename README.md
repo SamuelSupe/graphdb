@@ -2,7 +2,7 @@
 
 **A multi-tenant property graph database, with a built-in management console.**
 
-[简体中文](README.zh-CN.md) · [Stable download](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.8) · [Documentation](docs/README.md) · [Release notes](release/local-disk.md)
+[简体中文](README.zh-CN.md) · [Stable download](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.0) · [Documentation](docs/README.md) · [Release notes](release/local-disk.md)
 
 Manage entities, relationships and source-governed ingestion; query the graph with
 JSON DSL or GraphQL. Start with one process and one local disk. Add independent
@@ -13,6 +13,8 @@ storage is optional for snapshot backups.
 [Start](#start) · [Write and query](#write-and-query) · [Choose a deployment](#deployment-options) · [Validation](#validation-and-limits)
 
 ## Releases
+
+**[2.8.0](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.0)** adds conditional entity updates and deletes, [distinct-neighbor pagination and counts](docs/distinct-neighbors.md), background WAL checkpoints, and a flat layout for new Parquet indexes. Successful ingest receipts on standalone deployments now default to a [12-hour retention window](docs/user/write-ingest.md#successful-batch-receipt-retention).
 
 **[2.7.8](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.8)** reduces contention during cold graph reads and moves oversized direct-ingest index updates to bounded background catch-up.
 
@@ -34,16 +36,17 @@ storage is optional for snapshot backups.
 
 **[2.5.1](https://github.com/SamuelSupe/graphdb/releases/tag/v2.5.1)** enables durable asynchronous WAL ingestion in standalone Compose and splits oversized index catch-up into ordered incremental updates. Release binaries use **Go 1.27.3**.
 
-| Area | Capabilities in 2.7.8 |
+| Area | Capabilities in 2.8.0 |
 | --- | --- |
 | Management UI | Embedded English / Simplified Chinese console at `/ui/`; no separate frontend service |
 | Daily workflows | Chart overview, structured forms and details, query workbench, ingestion and maintenance |
 | Large tenant registries | Server-side tenant ID search and bounded pages for tenant selection and cluster placements |
-| Bounded indexes | Opt-in adjacency trees, local page merging, sharded COW maps and pruned range scans; legacy layouts and global edge cursors retained |
-| Reliability | Durable receipt publication, WAL replay, offline receipt checks, manifest protection, ReadIndex linearizable reads and automatic inode reclamation |
+| Graph writes and queries | Atomic conditional entity mutations, distinct outgoing-neighbor pages and counts, and freshness-aware schema reads |
+| Local storage | Flat paths for new Parquet indexes, background WAL checkpoints, and resumable index and empty-directory cleanup |
+| Reliability | Durable receipt publication, WAL replay, manifest protection, and ReadIndex linearizable reads |
 | Deployment | Standalone direct/WAL, independent Raft replicas and tenant-sharded Raft groups, with opt-in large-graph partitioning and partitioned WAL |
 
-See [release checks](docs/release-checklist.md#278-qualification) for evidence and [version boundaries](docs/naming-and-compatibility.md) for compatibility.
+See [release checks](docs/release-checklist.md#280-qualification) for evidence and [version boundaries](docs/naming-and-compatibility.md) for compatibility.
 
 ## Start
 
@@ -198,7 +201,7 @@ decoding and rollback still consume resources. See [architecture](docs/architect
 | Use the console | [Management UI](docs/management-ui.md) |
 | Build a query or client | [Query capabilities](docs/query_capabilities.md) · [GraphQL](docs/graphql.md) · [OpenAPI](docs/openapi.yaml) · [Go SDK](sdk/go/graphdb/README.md) · [Python SDK](sdk/python/README.md) |
 | Maintain the service | [Product operations](docs/product-operations.zh-CN.md) · [Raft operations](docs/raft-operations.zh-CN.md) · [Diagnostic metrics](docs/diagnostics-metrics.zh-CN.md) |
-| Check release evidence | [2.7.8 release checks](docs/release-checklist.md#278-qualification) · [Compatibility](docs/naming-and-compatibility.md) |
+| Check release evidence | [2.8.0 release checks](docs/release-checklist.md#280-qualification) · [Compatibility](docs/naming-and-compatibility.md) |
 
 Some cluster operations guides are currently Chinese-only; the user guide and console documentation are bilingual.
 

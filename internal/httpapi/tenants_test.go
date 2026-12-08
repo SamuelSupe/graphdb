@@ -287,6 +287,19 @@ func TestHTTPTenantPaginationAndSearch(t *testing.T) {
 		if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &page) != nil || len(page.Tenants) != 1 || page.Tenants[0].TenantID != sample.id || page.Total != sample.total || page.NextCursor != sample.next {
 			t.Fatalf("%s: %d %s", sample.path, rr.Code, rr.Body.String())
 		}
+		rr = serveJSON(handler, http.MethodGet, sample.path+"&details=false", "", nil)
+		var metadataPage struct {
+			Tenants []struct {
+				storage.TenantMetadata
+				ManifestVersion *int64 `json:"manifest_version"`
+			} `json:"tenants"`
+			Total      int    `json:"total"`
+			NextCursor string `json:"next_cursor"`
+		}
+		decodeResponse(t, rr, &metadataPage)
+		if rr.Code != http.StatusOK || len(metadataPage.Tenants) != 1 || metadataPage.Tenants[0].Name != sample.id || metadataPage.Tenants[0].ManifestVersion != nil || metadataPage.Total != sample.total || metadataPage.NextCursor != sample.next {
+			t.Fatalf("metadata page for %s: %d %s", sample.path, rr.Code, rr.Body.String())
+		}
 	}
 	for _, query := range []string{"limit=0", "limit=201", "limit=abc", "cursor=../invalid", "q=" + strings.Repeat("a", 129)} {
 		rr := serveJSON(handler, http.MethodGet, "/v1/tenants?"+query, "", nil)

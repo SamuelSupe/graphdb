@@ -142,6 +142,9 @@ class Deployment:
                     '    image: '+self.images.get(service, BASE), '    environment:',
                     '      GRAPHDB_RAFT_SNAPSHOT_ENTRIES: "5"', '      GRAPHDB_INGEST_MODE: "wal"',
                     '      GRAPHDB_INGEST_FLUSH_INTERVAL: "100ms"',
+                    '      GRAPHDB_INDEX_FLAT_LAYOUT: "false"',
+                    '      GRAPHDB_INDEX_INCREMENTAL_PACKING: "false"',
+                    '      GRAPHDB_INGEST_RECEIPT_GC_ENABLED: "false"',
                     '      GRAPHDB_RAFT_ALLOW_LEGACY_PROTOCOL: "'+str(self.legacy.get(service, True)).lower()+'"']
         if self.sharded:
             for i, service in enumerate(['router', 'router2'], 1):
@@ -380,7 +383,9 @@ class Deployment:
 
 
 metadata = {'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(), 'result':'RUNNING',
-    'base':image_identity(BASE), 'target':image_identity(TARGET), 'cross_host_qualification':'NOT RUN'}
+    'base':image_identity(BASE), 'target':image_identity(TARGET), 'cross_host_qualification':'NOT RUN',
+    'mixed_version_index_flat_layout':False, 'mixed_version_incremental_packing':False,
+    'mixed_version_ingest_receipt_gc_enabled':False}
 assert metadata['base']['binary_sha256'] == BASE_SHA, 'unqualified legacy source binary'
 assert metadata['base']['binary_sha256'] != metadata['target']['binary_sha256'], 'mixed-version gate used one binary twice'
 path = OUT/'metadata.json'

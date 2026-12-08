@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: GGraphDB API
-  version: 2.7.8
+  version: 2.8.0
   description: GGraphDB 2.x local-disk, multi-tenant graph API. The default is single-process; optional Raft HA uses three independent replicas and majority durability. Optional tenant sharding uses an independent catalog group and multiple data groups, with stable placements and complete-tenant migration through serve-router. HA clients pair min_version with X-GraphDB-Read-Generation from the prior X-GraphDB-Tenant-Generation response header. Standalone 2.2 retains the 2.0/2.1 data format and optional S3 backup automation; Raft has separate replica-directory and protocol upgrade requirements. Stop the old process before reusing a 2.0/2.1 directory. Replacing 1.x requires a fresh directory; no 1.x migration is provided.
 servers:
   - url: http://localhost:8080
@@ -376,26 +376,25 @@ paths:
       summary: Apply an atomic direct mutation commit.
       description: |
         Partitioned commits that exceed the planning budget return 422 with `mutation_budget_exceeded` and publish no graph version. With home Raft protocol 13, the same idempotency key and body can be planned again after the graph version advances. A repeated request at the same version returns the saved budget result. If the request supplied `expected_version`, that check still applies.
-        Set GRAPHDB_COMMIT_NOOP=true to discard the request before tenant checks,
-        body decoding, admission, or persistence and return 200 with skipped=true
-        and noop=true.
       parameters:
         - name: write_queue_timeout_ms
           in: query
           required: false
-          description: Override the write-admission queue timeout for this request. Omit it to use GRAPHDB_WRITE_QUEUE_TIMEOUT; 0 disables the queue deadline while request cancellation still applies.
+          description: Override the write-admission queue timeout for this request in milliseconds. Omit it to use GRAPHDB_WRITE_QUEUE_TIMEOUT.
           schema:
             type: integer
             format: int64
-            minimum: 0
+            minimum: 1
+            maximum: 600000
         - name: write_execution_timeout_ms
           in: query
           required: false
-          description: Override the write execution timeout for this request. Omit it to use GRAPHDB_WRITE_EXECUTION_TIMEOUT; 0 disables the internal execution deadline while request cancellation still applies.
+          description: Override the write execution timeout for this request in milliseconds. Omit it to use GRAPHDB_WRITE_EXECUTION_TIMEOUT.
           schema:
             type: integer
             format: int64
-            minimum: 0
+            minimum: 1
+            maximum: 600000
       requestBody:
         required: true
         content:
@@ -1057,13 +1056,7 @@ paths:
           schema:
             type: boolean
           description: Scan legacy tenant prefixes when true; default lists only lifecycle-managed tenants.
-        - name: details
-          in: query
-          required: false
-          schema:
-            type: boolean
-            default: true
-          description: Load manifest-derived version details when true (default); set false to return tenant metadata without loading manifests.
+        - $ref: '#/components/parameters/TenantDetails'
       responses:
         '200':
           description: Tenant list.
@@ -1126,6 +1119,7 @@ paths:
       summary: Get tenant status and metadata.
       parameters:
         - $ref: '#/components/parameters/TenantID'
+        - $ref: '#/components/parameters/TenantDetails'
       responses:
         '200':
           description: Tenant info.
@@ -2160,6 +2154,13 @@ components:
       schema:
         type: string
       description: Last tenant ID from the previous page. IDs use ascending case-sensitive order. Reuse the same q; pages are live and concurrent inserts before the cursor require restarting at page one.
+    TenantDetails:
+      name: details
+      in: query
+      schema:
+        type: boolean
+        default: true
+      description: Set false to return lifecycle metadata without reading manifests. The response omits manifest_version, snapshot_version, commit_tail_length, exists, and last_updated_at. Lists retain their pagination metadata.
     TenantID:
       name: tenant_id
       in: path
@@ -2622,9 +2623,6 @@ components:
           type: string
         skipped:
           type: boolean
-        noop:
-          type: boolean
-          description: True when no-op mode discarded the request without processing it.
         idempotent_replay:
           type: boolean
         data_hash:

@@ -67,7 +67,7 @@ func (s *Server) listTenants(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var tenants []storage.TenantInfo
-		info, err := s.Store.GetTenantInfo(r.Context(), scope)
+		info, err := s.readTenantInfo(r.Context(), scope, options.MetadataOnly)
 		if err != nil && !errors.Is(err, storage.ErrNotFound) {
 			writeStorageError(w, err)
 			return
@@ -85,7 +85,11 @@ func (s *Server) listTenants(w http.ResponseWriter, r *http.Request) {
 			if len(pageIDs) == 1 && len(tenants) == 1 {
 				items = append(items, tenants[0])
 			}
-			writeJSON(w, http.StatusOK, storage.TenantInfoPage{Tenants: items, Total: total, NextCursor: next})
+			writeTenantListPage(w, storage.TenantInfoPage{Tenants: items, Total: total, NextCursor: next}, options.MetadataOnly)
+			return
+		}
+		if options.MetadataOnly {
+			writeJSON(w, http.StatusOK, map[string]any{"tenants": (storage.TenantInfoPage{Tenants: tenants}).MetadataPage().Tenants})
 			return
 		}
 		if tenants == nil {
@@ -100,12 +104,12 @@ func (s *Server) listTenants(w http.ResponseWriter, r *http.Request) {
 			writeStorageError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, page)
+		writeTenantListPage(w, page, options.MetadataOnly)
 		return
 	}
-	if q.Get("details") == "false" {
+	if options.MetadataOnly {
 		var metadata []storage.TenantMetadata
-		if q.Get("include_legacy") == "true" {
+		if options.IncludeLegacy {
 			metadata, err = s.Store.ListTenantMetadataIncludingLegacy(r.Context())
 		} else {
 			metadata, err = s.Store.ListManagedTenantMetadata(r.Context())
@@ -118,7 +122,7 @@ func (s *Server) listTenants(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var tenants []storage.TenantInfo
-	if q.Get("include_legacy") == "true" {
+	if options.IncludeLegacy {
 		tenants, err = s.Store.ListTenantInfosIncludingLegacy(r.Context())
 	} else {
 		tenants, err = s.Store.ListManagedTenantInfos(r.Context())
@@ -128,6 +132,22 @@ func (s *Server) listTenants(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"tenants": tenants})
+}
+
+func writeTenantListPage(w http.ResponseWriter, page storage.TenantInfoPage, metadataOnly bool) {
+	if metadataOnly {
+		writeJSON(w, http.StatusOK, page.MetadataPage())
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func (s *Server) readTenantInfo(ctx context.Context, tenantID string, metadataOnly bool) (storage.TenantInfo, error) {
+	if metadataOnly {
+		metadata, err := s.Store.GetTenantMetadata(ctx, tenantID)
+		return storage.TenantInfo{TenantMetadata: metadata}, err
+	}
+	return s.Store.GetTenantInfo(ctx, tenantID)
 }
 
 func (s *Server) createTenant(w http.ResponseWriter, r *http.Request) {
@@ -184,9 +204,14 @@ func (s *Server) tenantInfo(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	info, err := s.Store.GetTenantInfo(r.Context(), tenantID)
+	metadataOnly := r.URL.Query().Get("details") == "false"
+	info, err := s.readTenantInfo(r.Context(), tenantID, metadataOnly)
 	if err != nil {
 		writeStorageError(w, err)
+		return
+	}
+	if metadataOnly {
+		writeJSON(w, http.StatusOK, info.TenantMetadata)
 		return
 	}
 	writeJSON(w, http.StatusOK, info)

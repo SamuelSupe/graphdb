@@ -1,6 +1,6 @@
 # 写入与采集
 
-适用于 **GGraphDB 2.7.8**；[发行验证](../release-checklist.md#278-qualification)与[版本边界](../naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.8.0**；[发行验证](../release-checklist.md#280-qualification)与[版本边界](../naming-and-compatibility.zh-CN.md)。
 
 [English](write-ingest.md)
 
@@ -67,15 +67,8 @@ curl -sS -X POST "$WRITER/v1/commits" \
 ```
 
 可选查询参数 `write_queue_timeout_ms` 和 `write_execution_timeout_ms` 可以
-仅为当前直接提交覆盖服务端默认超时。
-
-## 流量测试 No-op 模式
-
-`GRAPHDB_COMMIT_NOOP=true` 会主动丢弃请求，仅适合受控流量测试。
-该开关会让 `POST /v1/commits` 直接返回 `200`、`skipped=true`
-和 `noop=true`；也会让 direct 和 WAL 模式的 `POST /v1/ingest/batches`
-直接返回 `200`、`skipped=true` 和 `skip_reason=noop`。
-租户检查、请求解码、校验、WAL 追加和持久化均会跳过。
+仅为当前直接提交覆盖服务端默认超时。每项接受一个 1 至 600,000 毫秒的整数，
+无效值会在应用提交前返回 HTTP 400。
 
 ## 实体
 

@@ -1,6 +1,6 @@
 # 分片 WAL 接入与复制受理队列
 
-适用于 **GGraphDB 2.7.8** 中已启用大图分片且 home group 运行协议 6 或更高版本的租户。使用范围见[分片实施说明](large-graph-sharding-implementation.zh-CN.md)，启用前请核对[协议与升级步骤](#显式启用与升级)。
+适用于 **GGraphDB 2.8.0** 中已启用大图分片且 home group 运行协议 6 或更高版本的租户。使用范围见[分片实施说明](large-graph-sharding-implementation.zh-CN.md)，启用前请核对[协议与升级步骤](#显式启用与升级)。
 
 ## 接入契约
 
@@ -211,7 +211,7 @@ home group 的分片 WAL 受理落盘后，唤醒该租户的分片后台驱动�
 
 ## 显式启用与升级
 
-2.7.8 支持 Raft 协议 1–14，默认仍为 1。先按[管理接口](large-graph-sharding-implementation.zh-CN.md#管理接口)显式启用大图分片。需要异步受理时，home group 至少使用协议 6，并为每个副本设置 `GRAPHDB_INGEST_MODE=wal`。
+2.8.0 支持 Raft 协议 1–14，默认仍为 1。先按[管理接口](large-graph-sharding-implementation.zh-CN.md#管理接口)显式启用大图分片。需要异步受理时，home group 至少使用协议 6，并为每个副本设置 `GRAPHDB_INGEST_MODE=wal`。
 
 按组为全部投票副本设置 `GRAPHDB_RAFT_PROTOCOL_VERSION`。在 Compose 部署中，通过附加的 Compose 配置为每个副本的 `environment` 显式设置。基本分片部署的目录组可使用协议 5。使用[转换取消](large-graph-sharding-implementation.zh-CN.md#管理接口)时，目录组和相关数据组均需协议 13 或更高。
 

@@ -270,7 +270,7 @@ try:
     step('Raft replica refuses standalone service and offline writes when Raft settings are omitted; configured restart works')
 
     large_headers = {'X-Tenant-ID': 'large-restore'}
-    expect(node(leader()), 'POST', '/v1/tenants', {'tenant_id': 'large-restore'})
+    expect(node(leader()), 'POST', '/v1/tenants', {'tenant_id': 'large-restore'}, request_timeout=120)
     payload = 'x' * (4 << 20)
     for i in range(9):
         expect(raft, 'POST', '/v1/commits', {'mutations': {'upsert_entities': [

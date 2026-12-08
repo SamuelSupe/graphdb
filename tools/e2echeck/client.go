@@ -8,8 +8,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/SamuelSupe/graphdb/v2/internal/httpapi"
 )
 
 type apiClient struct {
@@ -74,12 +77,28 @@ func (c *apiClient) doWithHeaders(ctx context.Context, method string, path strin
 	if err != nil {
 		return apiResponse{status: resp.StatusCode}, fmt.Errorf("%s %s read response: %w", method, path, err)
 	}
-	if !statusAllowed(resp.StatusCode, want) {
-		return apiResponse{status: resp.StatusCode, body: data}, fmt.Errorf("%s %s returned %d: %s", method, path, resp.StatusCode, string(data))
-	}
 	out := apiResponse{status: resp.StatusCode, body: data, headers: resp.Header.Clone()}
 	_ = json.Unmarshal(data, &out.json)
+	if !statusAllowed(resp.StatusCode, want) {
+		return out, fmt.Errorf("%s %s returned %d: %s", method, path, resp.StatusCode, string(data))
+	}
 	return out, nil
+}
+
+func (c *apiClient) runMaintenance(ctx context.Context, path string, body any) (apiResponse, error) {
+	for attempt := 1; ; attempt++ {
+		response, err := c.do(ctx, http.MethodPost, path, body, http.StatusOK)
+		// The maintenance admission check rejects before executing the operation.
+		if err == nil || response.status != http.StatusTooManyRequests || response.json["code"] != string(httpapi.ErrorCodeMaintenanceTaskRunning) || attempt == 6 {
+			return response, err
+		}
+		seconds, _ := strconv.Atoi(response.headers.Get("Retry-After"))
+		select {
+		case <-ctx.Done():
+			return response, ctx.Err()
+		case <-time.After(time.Duration(max(seconds, 1)) * time.Second):
+		}
+	}
 }
 
 func (c *apiClient) ndjson(ctx context.Context, path string, body any) ([]map[string]any, error) {

@@ -432,7 +432,7 @@ func (r *runner) checkIndexesAndLazyQuery(ctx context.Context) error {
 	if err := r.checkIndexDDL(ctx); err != nil {
 		return err
 	}
-	if _, err := r.writer.do(ctx, http.MethodPost, "/v1/indexes/rebuild", nil, http.StatusOK); err != nil {
+	if _, err := r.writer.runMaintenance(ctx, "/v1/indexes/rebuild", nil); err != nil {
 		return err
 	}
 	health, err := r.writer.do(ctx, http.MethodGet, "/v1/indexes/health", nil, http.StatusOK)
@@ -596,7 +596,7 @@ func usageHasCategory(body map[string]any, name string) bool {
 }
 
 func (r *runner) checkParquetIndexes(ctx context.Context, id ids) error {
-	catalog, err := r.writer.do(ctx, http.MethodPost, "/v1/indexes/rebuild", nil, http.StatusOK)
+	catalog, err := r.writer.runMaintenance(ctx, "/v1/indexes/rebuild", nil)
 	if err != nil {
 		return err
 	}
@@ -666,7 +666,7 @@ func (r *runner) checkIndexedDelete(ctx context.Context) error {
 	}}}); err != nil {
 		return err
 	}
-	if _, err := r.writer.do(ctx, http.MethodPost, "/v1/indexes/rebuild", nil, http.StatusOK); err != nil {
+	if _, err := r.writer.runMaintenance(ctx, "/v1/indexes/rebuild", nil); err != nil {
 		return err
 	}
 	resp, err := r.writer.do(ctx, http.MethodPost, "/v1/commits", httpapi.CommitRequest{Mutations: graph.Mutations{DeleteEntities: []string{id}}}, http.StatusOK)
@@ -691,7 +691,7 @@ func (r *runner) checkIndexedDelete(ctx context.Context) error {
 }
 
 func (r *runner) checkCompactAndControl(ctx context.Context, id string) error {
-	if _, err := r.writer.do(ctx, http.MethodPost, "/v1/compact", nil, http.StatusOK); err != nil {
+	if _, err := r.writer.runMaintenance(ctx, "/v1/compact", nil); err != nil {
 		return err
 	}
 	if err := r.waitReaderEntity(ctx, id); err != nil {
@@ -700,13 +700,13 @@ func (r *runner) checkCompactAndControl(ctx context.Context, id string) error {
 	if _, err := r.writer.do(ctx, http.MethodGet, "/v1/control/writer-lease", nil, http.StatusOK); err != nil {
 		return err
 	}
-	if _, err := r.writer.do(ctx, http.MethodPost, "/v1/control/recover", nil, http.StatusOK); err != nil {
+	if _, err := r.writer.runMaintenance(ctx, "/v1/control/recover", nil); err != nil {
 		return err
 	}
-	if _, err := r.writer.do(ctx, http.MethodPost, "/v1/control/cleanup-commits", nil, http.StatusOK); err != nil {
+	if _, err := r.writer.runMaintenance(ctx, "/v1/control/cleanup-commits", nil); err != nil {
 		return err
 	}
-	if _, err := r.writer.do(ctx, http.MethodPost, "/v1/control/gc", map[string]any{"keep_snapshots": 1, "cleanup_index_orphans": true}, http.StatusOK); err != nil {
+	if _, err := r.writer.runMaintenance(ctx, "/v1/control/gc", map[string]any{"keep_snapshots": 1, "cleanup_index_orphans": true}); err != nil {
 		return err
 	}
 	pass("compact and control")
