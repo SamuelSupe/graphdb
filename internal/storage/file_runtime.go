@@ -127,6 +127,7 @@ type fileRuntime struct {
 func (s *FileStore) Close() error {
 	if s.runtime == nil {
 		s.gcEnumeration.invalidate("")
+		s.ingestReceiptHints.invalidatePrefix("")
 		return nil
 	}
 	s.runtime.closeOnce.Do(func() {
@@ -142,6 +143,7 @@ func (s *FileStore) Close() error {
 		s.runtime.mu.Unlock()
 		s.runtime.active.Wait()
 		s.gcEnumeration.invalidate("")
+		s.ingestReceiptHints.invalidatePrefix("")
 		s.runtime.replicationMu.Lock()
 		journalErr := s.closeReplicationJournalLocked()
 		s.runtime.replicationMu.Unlock()
@@ -190,6 +192,9 @@ func (s *FileStore) changed(key, etag string, removed bool) {
 }
 
 func (s *FileStore) changedContext(ctx context.Context, key, etag string, removed bool) {
+	if strings.Contains(key, "/ingest/") {
+		s.ingestReceiptHints.invalidate(key)
+	}
 	if s.runtime == nil {
 		return
 	}

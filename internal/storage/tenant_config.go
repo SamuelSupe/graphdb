@@ -343,19 +343,6 @@ func validateTenantConfig(config TenantConfig) error {
 	return validateDurationSeconds("maintenance.task_max_age_seconds", config.Maintenance.TaskMaxAgeSeconds)
 }
 
-// DefaultIngestReceiptMaxAge is the global automatic-cleanup retention window.
-const DefaultIngestReceiptMaxAge = 12 * time.Hour
-
-// MaxIngestReceiptMaxAgeSeconds prevents seconds-to-duration overflow.
-const MaxIngestReceiptMaxAgeSeconds = int64(1<<63-1) / int64(time.Second)
-
-func validateIngestReceiptMaxAgeSeconds(seconds int64) error {
-	if seconds < 0 || seconds > MaxIngestReceiptMaxAgeSeconds {
-		return fmt.Errorf("ingest_receipt_max_age_seconds must be between 0 and %d", MaxIngestReceiptMaxAgeSeconds)
-	}
-	return nil
-}
-
 func validateDurationSeconds(name string, value *int64) error {
 	if value != nil && (*value < 0 || *value > MaxDurationSeconds) {
 		return fmt.Errorf("%s must be between 0 and %d", name, MaxDurationSeconds)

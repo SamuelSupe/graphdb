@@ -234,7 +234,21 @@ func (s *FileStore) openReceiptDB(key string, write bool) (*receiptDBHandle, err
 }
 
 func installEmptyReceiptDB(filename string) error {
-	temp, err := os.CreateTemp(filepath.Dir(filename), ".tmp-receipts-")
+	// Creation is serialized by the receipt database key. Recover interrupted
+	// initialization only for this tenant, without scanning historical objects.
+	parent := filepath.Dir(filename)
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".tmp-receipts-") && entry.Type().IsRegular() {
+			if err := os.Remove(filepath.Join(parent, entry.Name())); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
+	temp, err := os.CreateTemp(parent, ".tmp-receipts-")
 	if err != nil {
 		return err
 	}

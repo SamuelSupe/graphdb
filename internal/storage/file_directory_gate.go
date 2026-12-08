@@ -70,11 +70,13 @@ func (s *FileStore) beginDirectoryChange(ctx context.Context, key string) (func(
 			closeErr := s.closeReceiptDBs(prefix)
 			unlock()
 			s.gcEnumeration.invalidate(prefix)
+			s.ingestReceiptHints.invalidatePrefix(prefix)
 			finish := sync.OnceFunc(func() {
 				s.queueReceiptDirectory(prefix)
 				// Also discard sessions created while this replacement drained
 				// old scans. No idle session holds a directory/lifecycle pin.
 				s.gcEnumeration.invalidate(prefix)
+				s.ingestReceiptHints.invalidatePrefix(prefix)
 				r.mu.Lock()
 				delete(r.directoryChanges, prefix)
 				close(done)

@@ -69,6 +69,7 @@ func (s *TenantStore) RepairTenant(ctx context.Context, tenantID string, options
 	if !options.Apply {
 		return report, nil
 	}
+	ctx = s.repairingTenant(ctx, tenantID)
 	if err := s.EnsureTenantWritable(ctx, tenantID); err != nil {
 		return report, err
 	}

@@ -98,6 +98,9 @@ func (s *TenantStore) tenantBackupMetadata(
 	if !configured {
 		metadata = legacyTenantMetadata(tenantID)
 	}
+	if metadata.Status == TenantStatusInitializing {
+		return TenantMetadata{}, ErrTenantInitializing
+	}
 	return metadata, nil
 }
 

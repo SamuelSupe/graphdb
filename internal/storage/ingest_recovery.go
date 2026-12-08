@@ -11,11 +11,12 @@ import (
 // data. Terminal history is released as it is scanned, even when an older
 // request prevents its segments from being pruned.
 type ingestRecovery struct {
-	pending    map[string]*ingestPending
-	live       ingestWALLiveRecords
-	selective  bool
-	highestLSN uint64
-	records    int
+	pending           map[string]*ingestPending
+	live              ingestWALLiveRecords
+	selective         bool
+	highestLSN        uint64
+	records           int
+	unmatchedPrepared map[string]uint64
 }
 
 func (r *ingestRecovery) apply(record IngestWALRecord) error {
@@ -35,8 +36,15 @@ func (r *ingestRecovery) apply(record IngestWALRecord) error {
 					// A shared frame can also contain plans retired after it.
 					continue
 				}
-				if pending == nil || prepared.Prepared == nil {
+				if prepared.RecordID == "" || prepared.Prepared == nil {
 					return fmt.Errorf("%w: incomplete prepared batch at LSN %d", ErrIngestWALCorrupt, record.LSN)
+				}
+				if pending == nil {
+					if r.unmatchedPrepared == nil {
+						r.unmatchedPrepared = make(map[string]uint64)
+					}
+					r.unmatchedPrepared[prepared.RecordID] = record.LSN
+					continue
 				}
 				pending.bytes += share
 				pending.envelope.State = IngestStatePrepared
@@ -61,6 +69,9 @@ func (r *ingestRecovery) apply(record IngestWALRecord) error {
 	r.live.update(envelope.RecordID, ref)
 	switch record.Type {
 	case IngestWALAccepted:
+		if lsn, ok := r.unmatchedPrepared[envelope.RecordID]; ok {
+			return fmt.Errorf("%w: ACCEPTED reuses unresolved prepared record %q at LSN %d", ErrIngestWALCorrupt, envelope.RecordID, lsn)
+		}
 		envelope.AcceptedLSN = record.LSN
 		pending := &ingestPending{
 			envelope:    envelope,
@@ -96,11 +107,15 @@ func (r *ingestRecovery) apply(record IngestWALRecord) error {
 		}
 	case IngestWALFinalized, IngestWALFailed:
 		delete(r.pending, envelope.RecordID)
+		delete(r.unmatchedPrepared, envelope.RecordID)
 	}
 	return nil
 }
 
 func (r *ingestRecovery) finish(s *IngestService) ([]*ingestPending, error) {
+	if err := r.validate(); err != nil {
+		return nil, err
+	}
 	s.highestLSN = r.highestLSN
 	out := make([]*ingestPending, 0, len(r.pending))
 	for _, pending := range r.pending {
@@ -145,4 +160,20 @@ func (r *ingestRecovery) finish(s *IngestService) ([]*ingestPending, error) {
 		return out[i].acceptedLSN < out[j].acceptedLSN
 	})
 	return out, nil
+}
+
+// A retained PREPARED record can outlive the ACCEPTED segment after pruning.
+// Only a later terminal record proves the missing request has already finished.
+func (r *ingestRecovery) validate() error {
+	var first uint64
+	var id string
+	for recordID, lsn := range r.unmatchedPrepared {
+		if first == 0 || lsn < first {
+			first, id = lsn, recordID
+		}
+	}
+	if first != 0 {
+		return fmt.Errorf("%w: incomplete prepared batch record %q at LSN %d", ErrIngestWALCorrupt, id, first)
+	}
+	return nil
 }

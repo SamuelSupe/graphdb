@@ -17,6 +17,21 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 	if options.IngestReceiptMaxAge < 0 {
 		return GCReport{}, fmt.Errorf("%w: ingest receipt max age must be non-negative", ErrInvalidArgument)
 	}
+	if options.IngestReceiptMaxAge > 0 && s.offlineIngestWAL.dir != "" {
+		pending, lock, err := s.offlineIngestWAL.inspect(ctx, tenantID)
+		if err != nil {
+			return GCReport{}, fmt.Errorf("inspect ingest WAL for offline receipt GC: %w", err)
+		}
+		if lock != nil {
+			defer lock.Close()
+		}
+		options.pendingReceipts = pending
+	} else if options.IngestReceiptMaxAge > 0 {
+		options.pendingReceipts, err = replicatedPendingReceipts(ctx, tenantID)
+		if err != nil {
+			return GCReport{}, err
+		}
+	}
 	started := time.Now()
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.gc", tenantTraceAttr(tenantID))
 	changes := &gcFileChanges{}

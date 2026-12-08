@@ -120,13 +120,17 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 	}
 	var foregroundUnlock func()
 	{
+		_, viewSpan := startStorageSpan(ctx, "graphdb.storage.ingest.batch.wait_read_view", tenantTraceAttr(tenantID))
 		viewCtx, releaseView, err := s.ReadViewContext(ctx, tenantID)
+		endStorageSpan(viewSpan, err)
 		if err != nil {
 			return nil, err
 		}
 		defer releaseView()
 		ctx = viewCtx
+		_, lockSpan := startStorageSpan(ctx, "graphdb.storage.ingest.batch.lock_tenant", tenantTraceAttr(tenantID))
 		unlock, err := s.lockTenantForeground(ctx, tenantID)
+		endStorageSpan(lockSpan, err)
 		if err != nil {
 			return nil, err
 		}
@@ -205,6 +209,9 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 			}
 			return nil, err
 		} else if ok {
+			if entry.Prepared != nil && !storedIngestResultsEqual(previous.Result, entry.Prepared.Result) {
+				return nil, fmt.Errorf("%w: prepared ingest result conflicts with saved receipt for batch %q", ErrIngestRepairRequired, request.BatchID)
+			}
 			result := previous.Result
 			result.Skipped = true
 			result.SkipReason = IngestSkipReasonIdempotentReplay
@@ -332,6 +339,11 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 		if hooks.Published != nil {
 			hooks.Published()
 		}
+	} else if loaded.Graph != nil {
+		if finalGraph == loaded.Graph {
+			s.setWriteCacheContext(ctx, tenantID, loaded)
+		}
+		span.SetAttributes(attribute.Bool("graphdb.ingest.batch.noop_cache_refresh_attempted", true))
 	}
 	if foregroundUnlock != nil {
 		foregroundUnlock()
@@ -388,7 +400,7 @@ func (s *TenantStore) checkIngestProjectedCommitTail(
 		return nil
 	}
 	return admission.NewError([]BackpressureReason{{
-		Code:      "commit_tail_too_long",
+		Code:      backpressureReasonCommitTailTooLong,
 		Current:   float64(projected),
 		Threshold: float64(config.MaxCommitTail),
 		Message:   "compact required before ingest flush",

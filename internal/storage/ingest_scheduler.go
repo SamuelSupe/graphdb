@@ -19,16 +19,19 @@ type ingestWorkerCompletion struct {
 type ingestForceRequest struct {
 	tenantID   string
 	throughLSN uint64
+	recovered  bool
+	flushOnly  bool           // Expedite initial batching without bypassing retry backoff.
 	pending    *ingestPending // a wait=committed request skips batching only
 }
 
 type ingestTenantQueue struct {
-	tenantID string
-	items    []*ingestPending
-	bytes    int64
-	deadline time.Time
-	retryAt  time.Time
-	index    int
+	tenantID       string
+	items          []*ingestPending
+	bytes          int64
+	deadline       time.Time
+	retryAt        time.Time
+	index          int
+	retryNotBefore time.Time
 }
 
 type ingestDeadlineHeap []*ingestTenantQueue
@@ -106,8 +109,8 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 			queue.bytes >= s.config.FlushMaxBytes ||
 			pending.envelope.Request.FullSync ||
 			pending.flushRequested ||
-			pending.acceptedLSN <= forceThrough[tenantID] {
-			queue.deadline = time.Now()
+			(pending.acceptedLSN <= forceThrough[tenantID] && queue.items[0].retryAttempts == 0) {
+			queue.deadline = maxDeadline(time.Now(), queue.retryNotBefore)
 			if queue.deadline.Before(queue.retryAt) {
 				queue.deadline = queue.retryAt
 			}
@@ -130,6 +133,13 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 			enqueue(next)
 		}
 	}
+
+	// Install the entire recovered cohort before dispatching an expired queue.
+	// A prepared batch must not be split while its durable plan is replayed.
+	for _, pending := range recovered {
+		admit(pending)
+	}
+	recovered = nil
 
 	resetTimer := func() <-chan time.Time {
 		if deadlines.Len() == 0 {
@@ -200,7 +210,7 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 				force.pending.flushRequested = true
 				if queue := queues[force.tenantID]; queue != nil && queue.items[0].acceptedLSN <= force.throughLSN {
 					now := time.Now()
-					if queue.deadline.After(now) && !queue.retryAt.After(now) {
+					if queue.deadline.After(now) && !queue.retryAt.After(now) && !queue.retryNotBefore.After(now) {
 						queue.deadline = now
 						pushOrFix(queue)
 					}
@@ -208,11 +218,17 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 				continue
 			}
 			forceThrough[force.tenantID] = max(forceThrough[force.tenantID], force.throughLSN)
-			if busy[force.tenantID] {
+			if !force.flushOnly && busy[force.tenantID] && (force.recovered || !s.commitTailBlocked(force.tenantID)) {
 				forceRetry[force.tenantID] = true
 			}
 			if queue := queues[force.tenantID]; queue != nil {
-				queue.deadline = time.Now()
+				if force.flushOnly && len(queue.items) > 0 && queue.items[0].retryAttempts > 0 {
+					continue
+				}
+				if force.recovered {
+					queue.retryNotBefore = time.Time{}
+				}
+				queue.deadline = maxDeadline(time.Now(), queue.retryNotBefore)
 				queue.retryAt = time.Time{}
 				pushOrFix(queue)
 			}
@@ -233,6 +249,9 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 				} else {
 					queue.deadline = retryDeadline
 				}
+				if _, blocked := findBackpressureReason(completion.retry[0].err, backpressureReasonCommitTailTooLong); blocked && !forced {
+					queue.retryNotBefore = retryDeadline
+				}
 				queue.items = append(append([]*ingestPending(nil), completion.retry...), queue.items...)
 				for _, pending := range completion.retry {
 					queue.bytes += pending.bytes
@@ -240,6 +259,7 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 				// A force received during this flush must survive a failed attempt,
 				// but only bypass backoff once so persistent faults cannot spin.
 				if forced {
+					queue.retryNotBefore = time.Time{}
 					queue.deadline = time.Now()
 				} else {
 					queue.retryAt = retryDeadline

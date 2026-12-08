@@ -611,8 +611,7 @@ func TestLocalMaintenanceAllowsWALPublicationAndCatchesUp(t *testing.T) {
 	for _, maintenanceType := range []string{TaskTypeIndexRebuild, TaskTypeCompact, "direct_rebuild"} {
 		for _, byteLimit := range []int64{1, defaultMaintenanceBytes} {
 			t.Run(fmt.Sprintf("%s/budget_%d", maintenanceType, byteLimit), func(t *testing.T) {
-
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 				defer cancel()
 				files, err := OpenFileStore(t.TempDir())
 				if err != nil {
@@ -665,6 +664,10 @@ func TestLocalMaintenanceAllowsWALPublicationAndCatchesUp(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal("rebuild did not start")
 				}
+				// All 32 durable publications must finish while the rebuild is
+				// blocked. Give this phase its own deadline for disk IO.
+				writeCtx, cancelWrites := context.WithTimeout(ctx, 30*time.Second)
+				defer cancelWrites()
 				committed := make(chan error, 1)
 				go func() {
 					for i := 0; i < 32; i++ {
@@ -678,7 +681,7 @@ func TestLocalMaintenanceAllowsWALPublicationAndCatchesUp(t *testing.T) {
 						case 2:
 							request.Items = append(request.Items, IngestItem{ExternalID: "new-edge", DeleteEdge: &graph.EdgeDeleteRequest{Type: "runs_on", From: "service:api", To: "host:online-0"}})
 						}
-						results, err := store.IngestDurableBatch(ctx, "tenant-a", []IngestBatchEntry{{Request: request}})
+						results, err := store.IngestDurableBatch(writeCtx, "tenant-a", []IngestBatchEntry{{Request: request}})
 						if err != nil {
 							committed <- err
 							return
@@ -695,10 +698,10 @@ func TestLocalMaintenanceAllowsWALPublicationAndCatchesUp(t *testing.T) {
 					if err != nil {
 						t.Fatalf("WAL publication during rebuild: %v", err)
 					}
-				case <-time.After(5 * time.Second):
+				case <-writeCtx.Done():
 					resume()
 					<-committed
-					t.Fatal("WAL acknowledgment waited for the blocked rebuild")
+					t.Fatalf("WAL publication did not finish while rebuild was blocked: %v", writeCtx.Err())
 				}
 				store.indexUpdateMu.Lock()
 				pending := store.pendingIngestIndexes["tenant-a"]

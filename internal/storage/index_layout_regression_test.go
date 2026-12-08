@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,8 +50,8 @@ func TestPackedFieldMultiValueReadsEachFileOnce(t *testing.T) {
 	if pack == seedKey {
 		pack = keys[1]
 	}
-	probe := &indexLayoutReadProbe{ObjectStore: files, key: pack}
-	seedProbe := &indexLayoutReadProbe{ObjectStore: probe, key: seedKey}
+	probe := &gcReceiptReadProbe{ObjectStore: files, key: pack}
+	seedProbe := &gcReceiptReadProbe{ObjectStore: probe, key: seedKey}
 	reader := NewTenantStoreWithOptions(seedProbe, "test", TenantStoreOptions{})
 	defer reader.ShutdownTasks(ctx)
 	lookup := &PersistedIndexLookup{Store: reader, TenantID: "tenant-a", Version: catalog.Version, Catalog: catalog}
@@ -131,7 +130,7 @@ func TestIncrementalUpdateRejectsForeignKeyBeforeReading(t *testing.T) {
 	defer files.Close()
 	other := parquetIndexLayout{Prefix: "previous-root", IndexWriteLayout: IndexWriteLayout{WriteIndexFlatLayout: true}}
 	key := other.parquetSecondaryIndexVersionKey("tenant-a", 1, "host", "hostname")
-	probe := &indexLayoutReadProbe{ObjectStore: files, key: key}
+	probe := &gcReceiptReadProbe{ObjectStore: files, key: key}
 	store := NewTenantStoreWithOptions(probe, "current-root", TenantStoreOptions{})
 	defer store.ShutdownTasks(ctx)
 	before := graph.New()
@@ -141,24 +140,4 @@ func TestIncrementalUpdateRejectsForeignKeyBeforeReading(t *testing.T) {
 	if err == nil || len(writes) != 0 || probe.opens.Load() != 0 || probe.gets.Load() != 0 {
 		t.Fatalf("writes=%d opens=%d gets=%d err=%v", len(writes), probe.opens.Load(), probe.gets.Load(), err)
 	}
-}
-
-type indexLayoutReadProbe struct {
-	ObjectStore
-	key         string
-	opens, gets atomic.Int64
-}
-
-func (s *indexLayoutReadProbe) UnwrapObjectStore() ObjectStore { return s.ObjectStore }
-func (s *indexLayoutReadProbe) GetWithMeta(ctx context.Context, key string) ([]byte, ObjectMeta, error) {
-	if key == s.key {
-		s.gets.Add(1)
-	}
-	return s.ObjectStore.GetWithMeta(ctx, key)
-}
-func (s *indexLayoutReadProbe) OpenReader(ctx context.Context, key string) (fileReader, error) {
-	if key == s.key {
-		s.opens.Add(1)
-	}
-	return openFileReader(ctx, s.ObjectStore, key)
 }

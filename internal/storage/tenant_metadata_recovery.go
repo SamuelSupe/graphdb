@@ -235,6 +235,14 @@ func (s *TenantStore) scheduleTenantMetadataRepair(tenant string) {
 }
 
 func (s *TenantStore) repairLocalTenantMetadata(ctx context.Context, tenant string) (string, error) {
+	// A create's metadata probe can enqueue repair before the create takes
+	// the maintenance lock. Let that create finish before deciding whether
+	// the manifest still needs a synthesized management record.
+	releaseCreate, err := s.acquireTenantCreate(ctx, tenant)
+	if err != nil {
+		return "", err
+	}
+	defer releaseCreate()
 	unlock, err := s.lockTenantMaintenance(ctx, tenant)
 	if err != nil {
 		return "", err

@@ -116,17 +116,22 @@ func TestIngestSchedulerCollectsAcceptedWorkBeforeExpiredDispatch(t *testing.T) 
 			}
 			order := []uint64{3, 1, 4, 2}
 			if recovered {
-				order = []uint64{1, 2, 3, 4}
+				order = []uint64{1, 2, 3, 4, 5, 6, 7, 8}
 			}
+			var initial []*ingestPending
 			for _, sequence := range order {
 				pending := &ingestPending{acceptedLSN: sequence, acceptedSequence: sequence, bytes: 1,
 					envelope: walIngestEnvelope{RecordID: fmt.Sprint(sequence), TenantID: "tenant-a", AcceptedAt: time.Now().Add(-time.Hour)}}
 				if recovered {
 					pending.acceptedSequence = 0
 				}
-				service.enqueueCh <- pending
+				if recovered {
+					initial = append(initial, pending)
+				} else {
+					service.enqueueCh <- pending
+				}
 			}
-			go service.schedule()
+			go service.schedule(initial...)
 			var flush ingestTenantFlush
 			select {
 			case flush = <-service.readyCh:
@@ -137,7 +142,7 @@ func TestIngestSchedulerCollectsAcceptedWorkBeforeExpiredDispatch(t *testing.T) 
 			}
 			cancel()
 			<-service.schedulerOK
-			if len(flush.items) != 4 {
+			if len(flush.items) != len(order) {
 				t.Fatalf("split already accepted work into another publication: got %d items, recovered=%v", len(flush.items), recovered)
 			}
 			for index, pending := range flush.items {

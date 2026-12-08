@@ -27,6 +27,7 @@ const (
 	IngestErrorVersionConflict       = ingest.IngestErrorVersionConflict
 	IngestFailureModeAtomic          = ingest.IngestFailureModeAtomic
 	IngestFailureModeBestEffort      = ingest.IngestFailureModeBestEffort
+	IngestSkipReasonNoop             = "noop"
 	IngestSkipReasonIdempotentReplay = ingest.IngestSkipReasonIdempotentReplay
 	IngestSkipReasonLogicalNoop      = ingest.IngestSkipReasonLogicalNoop
 	legacyUnboundIngestGeneration    = ingest.LegacyUnboundIngestGeneration

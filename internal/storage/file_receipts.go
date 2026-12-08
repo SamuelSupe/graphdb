@@ -461,26 +461,128 @@ func (s *FileStore) deletePackedReceipt(ctx context.Context, key string, conditi
 	return err
 }
 
-// Collector history is the only logical listing of packed records. Tenant
-// usage, purge and offline archives continue to enumerate physical objects.
+type packedReceiptDeleteItem struct {
+	key  string
+	etag string
+}
+
+func (s *FileStore) isPackedOnlyReceipt(key string) (string, bool) {
+	location, ok := s.receipt(key)
+	if !ok || !location.ingest {
+		return "", false
+	}
+	diskPath, err := s.path(key)
+	if err != nil {
+		return "", false
+	}
+	if _, statErr := os.Lstat(diskPath); !os.IsNotExist(statErr) {
+		return "", false
+	}
+	return location.database, true
+}
+
+func (s *FileStore) deletePackedReceiptsBatch(ctx context.Context, database string, items []packedReceiptDeleteItem) (deleted []string, conflicts []string, err error) {
+	if len(items) == 0 || s.receiptPrefix == "" || s.replicatedWrites.Load() {
+		return nil, nil, nil
+	}
+	unlock, err := s.beginOperation(ctx, database)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer unlock()
+	dbPath, err := s.path(database)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := s.verifySafeParent(dbPath); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+	if info, statErr := os.Lstat(dbPath); os.IsNotExist(statErr) {
+		return nil, nil, nil
+	} else if statErr != nil {
+		return nil, nil, statErr
+	} else if !info.Mode().IsRegular() {
+		return nil, nil, ErrReceiptStoreUnavailable
+	}
+	err = s.withReceiptDB(ctx, database, true, func(db *bolt.DB) error {
+		return db.Update(func(tx *bolt.Tx) error {
+			bucket := tx.Bucket(receiptBucket)
+			if bucket == nil {
+				return nil
+			}
+			for _, item := range items {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				loc, ok := s.receipt(item.key)
+				if !ok || loc.database != database {
+					continue
+				}
+				name := []byte(loc.key)
+				stored := bucket.Get(name)
+				if stored == nil {
+					continue
+				}
+				if item.etag != "" && sha256Hex(stored) != item.etag {
+					conflicts = append(conflicts, item.key)
+					continue
+				}
+				if err := bucket.Delete(name); err != nil {
+					return err
+				}
+				deleted = append(deleted, item.key)
+			}
+			return nil
+		})
+	})
+	if err == nil && len(deleted) > 0 {
+		s.changed(database, "", false)
+		for _, key := range deleted {
+			s.changed(key, "", true)
+		}
+	}
+	return deleted, conflicts, err
+}
+
+func (s *FileStore) packedIngestListTarget(prefix string) (database string, start string, ok bool) {
+	if s.receiptPrefix == "" || s.replicatedWrites.Load() {
+		return "", "", false
+	}
+	relative, matched := strings.CutPrefix(prefix, s.receiptPrefix)
+	if !matched {
+		return "", "", false
+	}
+	tenant, sub, found := strings.Cut(relative, "/")
+	if !found || tenant == "" || (sub != "ingest" && !strings.HasPrefix(sub, "ingest/")) {
+		return "", "", false
+	}
+	return s.receiptPrefix + tenant + "/" + receiptDatabase, sub, true
+}
+
+// Logical ingest listings (collector history and ingest receipt GC) merge packed
+// records under tenants/<id>/ingest/. Tenant-root listings for usage, purge,
+// migration and offline archives continue to enumerate physical objects only.
 func (s *FileStore) mergePackedIngestPage(ctx context.Context, prefix, after string, limit int, loose []ObjectInfo, next string) ([]ObjectInfo, string, error) {
-	location, ok := s.receipt(prefix + "entry.parquet")
-	if !ok || !location.ingest || !strings.Contains(location.key, "/batches/") {
+	database, subPrefix, ok := s.packedIngestListTarget(prefix)
+	if !ok {
 		return loose, next, nil
 	}
-	unlock, err := s.beginOperation(ctx, location.database)
+	unlock, err := s.beginOperation(ctx, database)
 	if err != nil {
 		return nil, "", err
 	}
 	defer unlock()
-	base := strings.TrimSuffix(path.Dir(location.database), "/") + "/"
-	start := []byte(strings.TrimSuffix(location.key, "entry.parquet"))
+	base := strings.TrimSuffix(path.Dir(database), "/") + "/"
+	start := []byte(subPrefix)
 	lower := start
 	if value, ok := strings.CutPrefix(after, base); ok && value > string(lower) {
 		lower = []byte(value)
 	}
 	var packed []ObjectInfo
-	err = s.withReceiptDB(ctx, location.database, false, func(db *bolt.DB) error {
+	err = s.withReceiptDB(ctx, database, false, func(db *bolt.DB) error {
 		return db.View(func(tx *bolt.Tx) error {
 			bucket := tx.Bucket(receiptBucket)
 			if bucket == nil {

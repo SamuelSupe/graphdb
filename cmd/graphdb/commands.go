@@ -98,6 +98,9 @@ func run(args []string) (err error) {
 	if command.handler == nil {
 		return fmt.Errorf("command %q is not executable", command.name)
 	}
+	// Offline commands hold the data-directory lock but do not start the
+	// ingest service. Receipt GC must inspect its WAL even in direct mode.
+	store.ConfigureOfflineReceiptGC(cfg.IngestWALDir, cfg.IngestMode == "wal")
 	return command.handler(ctx, args[1:], store)
 }
 

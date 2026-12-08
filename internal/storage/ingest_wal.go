@@ -1,11 +1,17 @@
 package storage
 
 import (
+	"bufio"
 	"context"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -167,10 +173,12 @@ type ingestWALBatchRecord struct {
 }
 
 type ingestWALPruneRequest struct {
+	ctx        context.Context
 	beforeLSN  uint64
 	checkpoint bool
 	generation uint64
 	done       chan error
+	completed  func(error)
 }
 
 type ingestWALSegment struct {
@@ -445,7 +453,7 @@ func (w *IngestWAL) prune(ctx context.Context, beforeLSN uint64, checkpoint bool
 	if len(since) > 0 {
 		generation = since[0]
 	}
-	request := ingestWALPruneRequest{beforeLSN: beforeLSN, checkpoint: checkpoint, generation: generation, done: make(chan error, 1)}
+	request := ingestWALPruneRequest{ctx: ctx, beforeLSN: beforeLSN, checkpoint: checkpoint, generation: generation, done: make(chan error, 1)}
 	select {
 	case w.pruneCh <- request:
 	case <-ctx.Done():
@@ -499,4 +507,222 @@ func (w *IngestWAL) unavailableError() error {
 		return errors.Join(ErrIngestWALClosed, err)
 	}
 	return ErrIngestWALClosed
+}
+
+func (r ingestWALPruneRequest) complete(err error) {
+	if r.completed != nil {
+		r.completed(err)
+	}
+	if r.done != nil {
+		r.done <- err
+	}
+}
+
+// Terminal completion only schedules optional reclamation. Keep at most one
+// queued maintenance request; active checkpoint work also covers completions
+// that preceded its snapshot. Pressure-driven prune still waits explicitly.
+func (w *IngestWAL) requestCheckpoint(completed func(error)) {
+	request := ingestWALPruneRequest{
+		ctx: context.Background(), checkpoint: true,
+		generation: w.checkpointGeneration.Load(), completed: completed,
+	}
+	select {
+	case <-w.done:
+	case w.pruneCh <- request:
+	default:
+	}
+}
+
+func acquireIngestWALLock(dir string) (*os.File, error) {
+	lock, err := dirlock.Acquire(filepath.Join(dir, ingestWALLockFile))
+	if errors.Is(err, dirlock.ErrLocked) {
+		return nil, fmt.Errorf("%w: %v", ErrIngestWALLocked, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open ingest WAL process lock: %w", err)
+	}
+	return lock, nil
+}
+
+func scanIngestWALFiles(dir string, replay func(IngestWALRecord) error, repairTail bool) ([]ingestWALSegment, uint64, int64, error) {
+	durable, err := loadIngestWALDurableTail(dir)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	checkpoint, checkpointBytes, err := loadIngestWALCheckpoint(dir)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if checkpoint.Version != 0 && (durable == nil || checkpoint.Through > durable.lastLSN) {
+		return nil, 0, 0, fmt.Errorf("%w: checkpoint exceeds durable WAL boundary", ErrIngestWALCorrupt)
+	}
+	if durable != nil && durable.checkpoint && checkpoint.Version == 0 {
+		return nil, 0, 0, fmt.Errorf("%w: required ingest checkpoint is missing", ErrIngestWALCorrupt)
+	}
+	for _, envelope := range checkpoint.Pending {
+		payload, err := json.Marshal(envelope)
+		if err == nil && replay != nil {
+			err = replay(IngestWALRecord{Type: IngestWALAccepted, LSN: envelope.AcceptedLSN, Payload: payload})
+		}
+		if err != nil {
+			return nil, 0, 0, err
+		}
+	}
+	visitor := func(record IngestWALRecord) error {
+		if record.LSN <= checkpoint.Through || replay == nil {
+			return nil
+		}
+		return replay(record)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	paths := make([]string, 0)
+	for _, entry := range entries {
+		if entry.Type().IsRegular() && strings.HasSuffix(entry.Name(), ingestWALFileExtension) {
+			if _, ok := parseIngestWALSegmentName(entry.Name()); ok {
+				paths = append(paths, filepath.Join(dir, entry.Name()))
+			}
+		}
+	}
+	sort.Strings(paths)
+	if durable != nil {
+		found := false
+		for _, name := range paths {
+			start, _ := parseIngestWALSegmentName(filepath.Base(name))
+			found = found || start == durable.startLSN
+		}
+		if !found {
+			return nil, 0, 0, fmt.Errorf("%w: durable WAL segment is missing", ErrIngestWALCorrupt)
+		}
+	}
+	segments := make([]ingestWALSegment, 0, len(paths))
+	var lastLSN uint64
+	totalBytes := checkpointBytes
+	for index, path := range paths {
+		startLSN, _ := parseIngestWALSegmentName(filepath.Base(path))
+		if index == 0 {
+			if checkpoint.Version != 0 && startLSN > checkpoint.Through+1 {
+				return nil, 0, 0, fmt.Errorf("%w: WAL suffix after checkpoint is missing", ErrIngestWALCorrupt)
+			}
+			lastLSN = startLSN - 1
+		} else if startLSN != lastLSN+1 {
+			return nil, 0, 0, fmt.Errorf(
+				"%w: segment %q starts at LSN %d after LSN %d",
+				ErrIngestWALCorrupt, path, startLSN, lastLSN,
+			)
+		}
+		repairSegment := repairTail && index == len(paths)-1
+		segmentLastLSN, size, err := scanIngestWALSegmentPrefix(path, repairSegment, lastLSN, visitor, durable, -1)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		segment := ingestWALSegment{path: path, startLSN: startLSN, size: size}
+		if segmentLastLSN > lastLSN {
+			segment.maxLSN = segmentLastLSN
+			lastLSN = segmentLastLSN
+		}
+		segments = append(segments, segment)
+		totalBytes += size
+	}
+	return segments, lastLSN + 1, totalBytes, nil
+}
+
+// A non-negative prefixSize reads an immutable, already-durable prefix while
+// the writer may append to the same file. Snapshot scans never truncate files.
+func scanIngestWALSegmentPrefix(path string, repairTail bool, previousLSN uint64, replay func(IngestWALRecord) error, durable *ingestWALDurableTail, prefixSize int64) (uint64, int64, error) {
+	mode := os.O_RDONLY
+	if repairTail && prefixSize < 0 {
+		mode = os.O_RDWR
+	}
+	file, err := os.OpenFile(path, mode, 0o600)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return 0, 0, err
+	}
+	size := info.Size()
+	if prefixSize >= 0 {
+		if size < prefixSize {
+			return 0, 0, fmt.Errorf("%w: WAL snapshot prefix is missing", ErrIngestWALCorrupt)
+		}
+		size = prefixSize
+	}
+	reader := bufio.NewReaderSize(io.LimitReader(file, size), 64<<10)
+	start, _ := parseIngestWALSegmentName(filepath.Base(path))
+	boundaryVerified := durable != nil && (start > durable.startLSN || (start == durable.startLSN && durable.offset == 0 && previousLSN == durable.lastLSN))
+	if durable != nil && start == durable.startLSN && size < durable.offset {
+		return 0, 0, fmt.Errorf("%w: WAL is shorter than its durable boundary", ErrIngestWALCorrupt)
+	}
+	var offset int64
+	var lastLSN = previousLSN
+	badTail := func(at int64, reason string, incomplete bool) (uint64, int64, error) {
+		provenUnacknowledged := durable != nil && !durable.uncertain && boundaryVerified && (start > durable.startLSN || (start == durable.startLSN && at >= durable.offset))
+		if prefixSize < 0 && repairTail && (provenUnacknowledged || (durable == nil && incomplete)) {
+			length, err := truncateIngestWALTail(file, path, at)
+			return lastLSN, length, err
+		}
+		return 0, 0, fmt.Errorf("%w: %s at %s:%d", ErrIngestWALCorrupt, reason, path, at)
+	}
+	checksumTable := ingestWALCRCTable
+	var header [ingestWALHeaderBytes]byte
+	for offset < size {
+		recordOffset := offset
+		read, readErr := io.ReadFull(reader, header[:])
+		if readErr != nil {
+			if !errors.Is(readErr, io.ErrUnexpectedEOF) {
+				return 0, 0, fmt.Errorf("read WAL header: %w", readErr)
+			}
+			return badTail(recordOffset, "incomplete header", true)
+		}
+		offset += int64(read)
+		if string(header[:4]) != ingestWALMagic || binary.BigEndian.Uint16(header[4:6]) != ingestWALFormatVersion {
+			return badTail(recordOffset, "invalid header", false)
+		}
+		kind := IngestWALRecordType(header[6])
+		lsn := binary.BigEndian.Uint64(header[8:16])
+		payloadBytes := binary.BigEndian.Uint32(header[16:20])
+		if !validIngestWALRecordType(kind) || payloadBytes > ingestWALMaxPayload || lsn != lastLSN+1 {
+			return badTail(recordOffset, "invalid record metadata", false)
+		}
+		body := make([]byte, int(payloadBytes)+ingestWALChecksumBytes)
+		read, readErr = io.ReadFull(reader, body)
+		if readErr != nil {
+			if !errors.Is(readErr, io.ErrUnexpectedEOF) && !errors.Is(readErr, io.EOF) {
+				return 0, 0, fmt.Errorf("read WAL payload: %w", readErr)
+			}
+			return badTail(recordOffset, "incomplete payload", true)
+		}
+		offset += int64(read)
+		payload := body[:payloadBytes]
+		wantCRC := binary.BigEndian.Uint32(body[payloadBytes:])
+		checksum := crc32.Update(crc32.Checksum(header[:], checksumTable), checksumTable, payload)
+		if checksum != wantCRC {
+			return badTail(recordOffset, "checksum mismatch", false)
+		}
+		if durable != nil && start == durable.startLSN && !boundaryVerified && offset >= durable.offset {
+			if offset != durable.offset || lsn != durable.lastLSN {
+				return 0, 0, fmt.Errorf("%w: WAL durable boundary is not a record boundary", ErrIngestWALCorrupt)
+			}
+			boundaryVerified = true
+		}
+		if err := replay(IngestWALRecord{
+			Type:    kind,
+			LSN:     lsn,
+			Segment: filepath.Base(path),
+			Offset:  recordOffset,
+			Payload: payload,
+		}); err != nil {
+			return 0, 0, err
+		}
+		lastLSN = lsn
+	}
+	if durable != nil && start == durable.startLSN && !boundaryVerified {
+		return 0, 0, fmt.Errorf("%w: WAL durable boundary is not present", ErrIngestWALCorrupt)
+	}
+	return lastLSN, size, nil
 }

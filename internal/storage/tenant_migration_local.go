@@ -65,6 +65,8 @@ func copyTenantMigrationStaged(ctx context.Context, source *TenantStore, sourceT
 	stageFiles := NewFileStore(filepath.Join(dir, "build"))
 	stage := NewTenantStore(stageFiles, target.Prefix)
 	stage.InstanceID = target.InstanceID
+	stage.TaskLogger = target.TaskLogger
+	stage.tenantMetadataStaging = true
 	lease, err := target.Objects.Get(ctx, target.writerLeaseKey(targetTenantID))
 	if err != nil {
 		return report, err

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"sort"
 	"time"
 
@@ -197,11 +198,21 @@ func (c *Cluster) scheduleHAMaintenanceOnce(ctx context.Context, now time.Time, 
 				if cfg.Maintenance.KeepSnapshots != nil && *cfg.Maintenance.KeepSnapshots >= 1 {
 					keepSnapshots = *cfg.Maintenance.KeepSnapshots
 				}
-				if c.proposeScheduledTask(ctx, tenant, routeEpoch, storage.TaskTypeGC, map[string]any{
+				params := map[string]any{
 					"keep_snapshots":        keepSnapshots,
 					"cleanup_index_orphans": true,
 					"max_deletes":           4096,
-				}) {
+				}
+				if cfg.Maintenance.IngestReceiptMaxAgeSeconds != nil && *cfg.Maintenance.IngestReceiptMaxAgeSeconds > 0 {
+					params["ingest_receipt_max_age_seconds"] = *cfg.Maintenance.IngestReceiptMaxAgeSeconds
+				}
+				if cfg.Maintenance.DeadLetterMaxAgeSeconds != nil && *cfg.Maintenance.DeadLetterMaxAgeSeconds > 0 {
+					params["dead_letter_max_age_seconds"] = *cfg.Maintenance.DeadLetterMaxAgeSeconds
+				}
+				if cfg.Maintenance.TaskMaxAgeSeconds != nil && *cfg.Maintenance.TaskMaxAgeSeconds > 0 {
+					params["task_max_age_seconds"] = *cfg.Maintenance.TaskMaxAgeSeconds
+				}
+				if c.proposeScheduledTask(ctx, tenant, routeEpoch, storage.TaskTypeGC, params) {
 					lastGC[tenant] = now
 				}
 			}
@@ -338,7 +349,7 @@ func (c *Cluster) runQueuedTask(ctx context.Context) (err error) {
 		if err == nil {
 			defer source.Close()
 			finish := c.metrics.Start("maintenance_prepare")
-			input, buildErr := source.Build(workCtx, snapshotBudget)
+			input, buildErr := source.Build(storage.ReplicatedReceiptGCContext(workCtx, c.App.snapshotPendingReceipts), snapshotBudget)
 			finish(buildErr)
 			err = buildErr
 			if err == nil {
@@ -463,4 +474,8 @@ func permanentTaskPreparationError(err error) bool {
 		return status >= 400 && status < 500 && status != 408 && status != 409 && status != 429
 	}
 	return false
+}
+
+func (a *Application) buildReplicatedMaintenance(ctx context.Context, source *storage.ReplicatedMaintenanceSource) (*os.File, error) {
+	return source.Build(storage.ReplicatedReceiptGCContext(ctx, a.snapshotPendingReceipts), a.MaxSnapshotBytes)
 }

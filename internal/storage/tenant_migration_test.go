@@ -207,6 +207,9 @@ func TestCopyTenantObjectsFailurePreservesLocalTarget(t *testing.T) {
 			ctx := context.Background()
 			sourceObjects := NewMemoryStore()
 			source := NewTenantStore(sourceObjects, "source")
+			if _, err := source.CreateTenant(ctx, "tenant-a", TenantCreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
 			result, err := source.Commit(ctx, "tenant-a", graph.Mutations{
 				UpsertEntities: []graph.Entity{{ID: "host:source", Kind: "host"}},
 			}, CommitOptions{})
@@ -296,6 +299,9 @@ func TestCopyTenantObjectsPinsManifestBeforeListing(t *testing.T) {
 		prefix:      "source/tenants/tenant-a/",
 	}
 	source := NewTenantStore(sourceObjects, "source")
+	if _, err := source.CreateTenant(ctx, "tenant-a", TenantCreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := source.Commit(ctx, "tenant-a", graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "host:first", Kind: "host"}},
 	}, CommitOptions{}); err != nil {
@@ -335,6 +341,9 @@ func TestCopyTenantObjectsPinsManifestBeforeListing(t *testing.T) {
 func TestCopyTenantObjectsPublishesManifestLast(t *testing.T) {
 	ctx := context.Background()
 	source := NewTenantStore(NewMemoryStore(), "source")
+	if _, err := source.CreateTenant(ctx, "tenant-a", TenantCreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := source.Commit(ctx, "tenant-a", graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "host:first", Kind: "host"}},
 	}, CommitOptions{}); err != nil {
@@ -402,6 +411,9 @@ func TestCopyTenantObjectsReadsEachPayloadOnce(t *testing.T) {
 		gets:        map[string]int{},
 	}
 	source := NewTenantStore(sourceObjects, "source")
+	if _, err := source.CreateTenant(ctx, "tenant-a", TenantCreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := source.Commit(ctx, "tenant-a", graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "host:source", Kind: "host"}},
 	}, CommitOptions{}); err != nil {
@@ -426,6 +438,9 @@ func TestCopyTenantObjectsUsesBoundedObjectPages(t *testing.T) {
 	ctx := context.Background()
 	sourceBase := NewMemoryStore()
 	seed := NewTenantStore(sourceBase, "source")
+	if _, err := seed.CreateTenant(ctx, "tenant-a", TenantCreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := seed.Commit(ctx, "tenant-a", graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "host:source", Kind: "host"}},
 	}, CommitOptions{}); err != nil {
@@ -458,6 +473,9 @@ func TestCopyTenantObjectsUsesBoundedObjectPages(t *testing.T) {
 func TestCopyTenantObjectsRechecksTargetAfterWriterFence(t *testing.T) {
 	ctx := context.Background()
 	source := NewTenantStore(NewMemoryStore(), "source")
+	if _, err := source.CreateTenant(ctx, "tenant-a", TenantCreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := source.Commit(ctx, "tenant-a", graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "host:source", Kind: "host"}},
 	}, CommitOptions{}); err != nil {

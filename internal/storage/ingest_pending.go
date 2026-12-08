@@ -13,13 +13,25 @@ func (s *IngestService) setPendingRetry(pending *ingestPending, err error) {
 	pending.state = IngestStateRetrying
 	pending.err = err
 	pending.retryAttempts++
-
 	s.mu.Unlock()
+	if _, blocked := findBackpressureReason(err, backpressureReasonCommitTailTooLong); blocked {
+		if notifier, ok := s.store.(interface{ RequestMaintenance(string, string) }); ok {
+			notifier.RequestMaintenance(pending.envelope.TenantID, MaintenanceCommitTail)
+		}
+	}
 }
 
 func (s *IngestService) ingestRetryDelay(pending *ingestPending) time.Duration {
 	var pressure *BackpressureError
 	if errors.As(pending.err, &pressure) {
+		if _, blocked := findBackpressureReason(pending.err, backpressureReasonCommitTailTooLong); blocked {
+			delay := max(s.config.RetryInterval, pressure.RetryAfter, time.Millisecond)
+			maximum := max(30*time.Second, delay)
+			for attempt := 1; attempt < min(pending.retryAttempts, 8) && delay < maximum; attempt++ {
+				delay = min(maximum, delay*2)
+			}
+			return delay
+		}
 		if pressure.RetryAfter > 0 {
 			return pressure.RetryAfter
 		}
@@ -49,7 +61,7 @@ func (s *IngestService) completePendingBatch(items []*ingestPending, results []I
 	shouldPrune := s.finishPendingCompletionsLocked()
 	s.mu.Unlock()
 	if shouldPrune {
-		_ = s.prune(context.Background())
+		s.scheduleCheckpoint()
 	}
 }
 
@@ -59,7 +71,7 @@ func (s *IngestService) completePendingState(pending *ingestPending, result Inge
 	shouldPrune := s.finishPendingCompletionsLocked()
 	s.mu.Unlock()
 	if shouldPrune {
-		_ = s.prune(context.Background())
+		s.scheduleCheckpoint()
 	}
 }
 
@@ -165,13 +177,6 @@ func (s *IngestService) prune(ctx context.Context, generation ...uint64) error {
 	} else {
 		err = s.wal.prune(ctx, 0, true, generation...)
 	}
-	if err != nil {
-		s.recordError(err)
-	}
-	if err == nil {
-		s.mu.Lock()
-		s.walFull = false
-		s.mu.Unlock()
-	}
+	s.checkpointCompleted(err)
 	return err
 }

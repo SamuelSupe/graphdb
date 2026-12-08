@@ -247,6 +247,10 @@ func TestRepairRebuildsTenantMetadataAndRegistry(t *testing.T) {
 	if err := store.Objects.Delete(ctx, store.tenantRegistryKey()); err != nil {
 		t.Fatalf("delete registry: %v", err)
 	}
+	if err := store.Objects.Delete(ctx, store.tenantMetadataKey("tenant-a")); err != nil {
+		t.Fatal(err)
+	}
+	store.deleteCachedTenantMetadata("tenant-a")
 	dryRun, err := store.RepairTenant(ctx, "tenant-a", RepairOptions{})
 	if err != nil {
 		t.Fatalf("repair dry-run: %v", err)

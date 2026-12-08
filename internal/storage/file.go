@@ -45,6 +45,7 @@ type FileStore struct {
 	emptyDirectoryGC       emptyDirectorySweep
 	emptyDirectoryGCPool   emptyDirectoryPool
 	gcEnumeration          gcEnumerationCache
+	ingestReceiptHints     ingestReceiptHintCache
 }
 
 func (s *FileStore) Probe(ctx context.Context) error {
