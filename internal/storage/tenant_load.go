@@ -100,6 +100,7 @@ func (s *TenantStore) advanceGraphToManifest(ctx context.Context, tenantID strin
 	advanced = base.Clone()
 	cloneDuration = time.Since(cloneStarted)
 	replayStarted = time.Now()
+	sawUntagged := false
 	for _, segment := range target.CommitSegments {
 		if segment.LastVersion <= base.Version {
 			continue
@@ -114,7 +115,14 @@ func (s *TenantStore) advanceGraphToManifest(ctx context.Context, tenantID strin
 				return nil, false, nil
 			}
 			before := advanced.Version
+			if item.Commit.Version > before && item.Commit.MergeSemantics == 0 {
+				sawUntagged = true
+			}
 			if applyErr := applyManifestCommit(advanced, item.Key, item.Commit); applyErr != nil {
+				if sawUntagged && strings.HasPrefix(target.DataHash, graph.ContentHashAlgorithm+":") {
+					reason = "untagged_replay_fallback"
+					return nil, false, nil
+				}
 				return nil, false, applyErr
 			}
 			if advanced.Version > before {
@@ -141,7 +149,14 @@ func (s *TenantStore) advanceGraphToManifest(ctx context.Context, tenantID strin
 			return nil, false, nil
 		}
 		before := advanced.Version
+		if commit.Version > before && commit.MergeSemantics == 0 {
+			sawUntagged = true
+		}
 		if applyErr := applyManifestCommit(advanced, commitKey, commit); applyErr != nil {
+			if sawUntagged && strings.HasPrefix(target.DataHash, graph.ContentHashAlgorithm+":") {
+				reason = "untagged_replay_fallback"
+				return nil, false, nil
+			}
 			return nil, false, applyErr
 		}
 		if advanced.Version > before {
@@ -151,6 +166,16 @@ func (s *TenantStore) advanceGraphToManifest(ctx context.Context, tenantID strin
 	if advanced.Version != target.Version {
 		reason = "commit_gap"
 		return nil, false, nil
+	}
+	if sawUntagged && strings.HasPrefix(target.DataHash, graph.ContentHashAlgorithm+":") {
+		digest, hashErr := advanced.ContentHash()
+		if hashErr != nil {
+			return nil, false, hashErr
+		}
+		if digest != target.DataHash {
+			reason = "hash_mismatch"
+			return nil, false, nil
+		}
 	}
 	if _, err := advanced.ContentFingerprint(); err != nil {
 		return nil, false, err
@@ -256,6 +281,37 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 		}
 		endStorageSpan(span, err)
 	}()
+	loaded, sawUntagged, err := s.loadManifestGraphWithOptions(ctx, tenantID, manifest, meta, graph.ApplyOptions{})
+	if err == nil {
+		return loaded, nil
+	}
+	if sawUntagged &&
+		strings.HasPrefix(manifest.DataHash, graph.ContentHashAlgorithm+":") &&
+		!errors.Is(err, ErrNotFound) &&
+		!errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded) {
+		fallbackLoaded, _, fallbackErr := s.loadManifestGraphWithOptions(
+			ctx,
+			tenantID,
+			manifest,
+			meta,
+			graph.ApplyOptions{LegacyUntaggedMergeSemantics: true},
+		)
+		if fallbackErr == nil {
+			span.SetAttributes(attribute.Bool("graphdb.load.legacy_untagged_merge_fallback", true))
+			return fallbackLoaded, nil
+		}
+	}
+	return loadedGraph{}, err
+}
+
+func (s *TenantStore) loadManifestGraphWithOptions(
+	ctx context.Context,
+	tenantID string,
+	manifest Manifest,
+	meta ObjectMeta,
+	applyOptions graph.ApplyOptions,
+) (loadedGraph, bool, error) {
 	g := graph.New()
 	if manifest.SnapshotCatalogKey != "" {
 		snapshotCtx, snapshotSpan := startStorageSpan(ctx, "graphdb.storage.load_snapshot_catalog",
@@ -264,12 +320,12 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 		)
 		if err := s.validateTenantObjectKey(tenantID, manifest.SnapshotCatalogKey); err != nil {
 			endStorageSpan(snapshotSpan, err)
-			return loadedGraph{}, err
+			return loadedGraph{}, false, err
 		}
 		catalog, err := s.getShardedSnapshotCatalog(snapshotCtx, tenantID, manifest.SnapshotCatalogKey)
 		if err != nil {
 			endStorageSpan(snapshotSpan, err)
-			return loadedGraph{}, err
+			return loadedGraph{}, false, err
 		}
 		snapshotSpan.SetAttributes(
 			attribute.Int64("graphdb.snapshot.catalog_version", catalog.Version),
@@ -279,17 +335,17 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 		if manifest.SnapshotVersion != 0 && catalog.Version != manifest.SnapshotVersion {
 			err := fmt.Errorf("snapshot catalog version mismatch: manifest snapshot version %d catalog version %d", manifest.SnapshotVersion, catalog.Version)
 			endStorageSpan(snapshotSpan, err)
-			return loadedGraph{}, err
+			return loadedGraph{}, false, err
 		}
 		if catalog.Version > manifest.Version {
 			err := fmt.Errorf("snapshot catalog version %d is ahead of manifest version %d", catalog.Version, manifest.Version)
 			endStorageSpan(snapshotSpan, err)
-			return loadedGraph{}, err
+			return loadedGraph{}, false, err
 		}
 		snapshot, loadStats, err := s.loadSnapshotFromCatalog(snapshotCtx, tenantID, catalog)
 		if err != nil {
 			endStorageSpan(snapshotSpan, err)
-			return loadedGraph{}, err
+			return loadedGraph{}, false, err
 		}
 		_, buildSpan := startStorageSpan(snapshotCtx, "graphdb.storage.load_snapshot_graph_build",
 			tenantTraceAttr(tenantID),
@@ -314,7 +370,7 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 		snapshotSpan.SetAttributes(snapshotDecodeTimingAttrs(loadStats)...)
 		endStorageSpan(snapshotSpan, err)
 		if err != nil {
-			return loadedGraph{}, err
+			return loadedGraph{}, false, err
 		}
 	} else if manifest.SnapshotKey != "" {
 		snapshotCtx, snapshotSpan := startStorageSpan(ctx, "graphdb.storage.load_snapshot_record",
@@ -323,32 +379,32 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 		)
 		if err := s.validateTenantObjectKey(tenantID, manifest.SnapshotKey); err != nil {
 			endStorageSpan(snapshotSpan, err)
-			return loadedGraph{}, err
+			return loadedGraph{}, false, err
 		}
 		record, err := s.loadSnapshotRecord(snapshotCtx, manifest.SnapshotKey)
 		if err != nil {
 			endStorageSpan(snapshotSpan, err)
-			return loadedGraph{}, err
+			return loadedGraph{}, false, err
 		}
 		if record.TenantID != "" && record.TenantID != tenantID {
 			err := fmt.Errorf("snapshot tenant mismatch: key tenant %q object %q contains tenant %q", tenantID, manifest.SnapshotKey, record.TenantID)
 			endStorageSpan(snapshotSpan, err)
-			return loadedGraph{}, err
+			return loadedGraph{}, false, err
 		}
 		snapshot := record.Snapshot
 		if err := validateSnapshotObjectIdentity(manifest.SnapshotKey, snapshot); err != nil {
 			endStorageSpan(snapshotSpan, err)
-			return loadedGraph{}, err
+			return loadedGraph{}, false, err
 		}
 		if manifest.SnapshotVersion != 0 && snapshot.Version != manifest.SnapshotVersion {
 			err := fmt.Errorf("snapshot version mismatch: manifest snapshot version %d object version %d", manifest.SnapshotVersion, snapshot.Version)
 			endStorageSpan(snapshotSpan, err)
-			return loadedGraph{}, err
+			return loadedGraph{}, false, err
 		}
 		if snapshot.Version > manifest.Version {
 			err := fmt.Errorf("snapshot version %d is ahead of manifest version %d", snapshot.Version, manifest.Version)
 			endStorageSpan(snapshotSpan, err)
-			return loadedGraph{}, err
+			return loadedGraph{}, false, err
 		}
 		g, err = graph.FromSnapshot(snapshot)
 		snapshotSpan.SetAttributes(
@@ -358,7 +414,7 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 		)
 		endStorageSpan(snapshotSpan, err)
 		if err != nil {
-			return loadedGraph{}, err
+			return loadedGraph{}, false, err
 		}
 	}
 
@@ -367,13 +423,13 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 		attribute.Int("graphdb.commit_segments.count", len(manifest.CommitSegments)),
 		attribute.Int("graphdb.commit_segments.load_concurrency", s.commitSegmentLoadConcurrency()),
 	)
-	segmentItems, err := s.applyCommitSegments(
-		segmentsCtx, tenantID, manifest.CommitSegments, g,
+	segmentItems, segmentUntagged, err := s.applyCommitSegments(
+		segmentsCtx, tenantID, manifest.CommitSegments, g, applyOptions,
 	)
 	segmentsSpan.SetAttributes(attribute.Int("graphdb.commit_segments.items", segmentItems))
 	endStorageSpan(segmentsSpan, err)
 	if err != nil {
-		return loadedGraph{}, err
+		return loadedGraph{}, segmentUntagged, err
 	}
 
 	commitsCtx, commitsSpan := startStorageSpan(ctx, "graphdb.storage.load_commit_tail",
@@ -381,27 +437,28 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 		attribute.Int("graphdb.commit_keys.count", len(manifest.CommitKeys)),
 		attribute.Int("graphdb.commit_keys.load_concurrency", min(commitTailLoadConcurrency, len(manifest.CommitKeys))),
 	)
-	looseCommits, appliedCommits, err := s.applyCommitTail(
-		commitsCtx, tenantID, manifest.CommitKeys, g,
+	looseCommits, appliedCommits, tailUntagged, err := s.applyCommitTail(
+		commitsCtx, tenantID, manifest.CommitKeys, g, applyOptions,
 	)
 	commitsSpan.SetAttributes(attribute.Int("graphdb.commit_keys.applied", appliedCommits))
 	endStorageSpan(commitsSpan, err)
+	sawUntagged := segmentUntagged || tailUntagged
 	if err != nil {
-		return loadedGraph{}, err
+		return loadedGraph{}, sawUntagged, err
 	}
 
 	if g.Version != manifest.Version {
-		return loadedGraph{}, fmt.Errorf("manifest version mismatch: manifest version %d loaded graph version %d", manifest.Version, g.Version)
+		return loadedGraph{}, sawUntagged, fmt.Errorf("manifest version mismatch: manifest version %d loaded graph version %d", manifest.Version, g.Version)
 	}
 	// Legacy heads may have an empty digest or a different hash algorithm.
 	var logicalBytes int64
 	if strings.HasPrefix(manifest.DataHash, graph.ContentHashAlgorithm+":") {
 		digest, size, err := g.ContentHashWithLogicalSize()
 		if err != nil {
-			return loadedGraph{}, err
+			return loadedGraph{}, sawUntagged, err
 		}
 		if digest != manifest.DataHash {
-			return loadedGraph{}, fmt.Errorf("graph content hash mismatch for tenant %q at version %d", tenantID, manifest.Version)
+			return loadedGraph{}, sawUntagged, fmt.Errorf("graph content hash mismatch for tenant %q at version %d", tenantID, manifest.Version)
 		}
 		logicalBytes = size
 	}
@@ -415,7 +472,7 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 			g, logicalBytes, commitTail,
 		),
 		CommitTail: commitTail,
-	}, nil
+	}, sawUntagged, nil
 }
 
 func sameManifestReadSet(a, b Manifest) bool {
@@ -437,6 +494,10 @@ func sameManifestReadSet(a, b Manifest) bool {
 }
 
 func applyManifestCommit(g *graph.Graph, commitKey string, commit graph.Commit) error {
+	return applyManifestCommitWithOptions(g, commitKey, commit, graph.ApplyOptions{})
+}
+
+func applyManifestCommitWithOptions(g *graph.Graph, commitKey string, commit graph.Commit, options graph.ApplyOptions) error {
 	if err := validateCommitObjectIdentity(commitKey, commit); err != nil {
 		return err
 	}
@@ -446,5 +507,5 @@ func applyManifestCommit(g *graph.Graph, commitKey string, commit graph.Commit) 
 	if commit.Version != g.Version+1 {
 		return fmt.Errorf("non-contiguous commit version %d after graph version %d in %q", commit.Version, g.Version, commitKey)
 	}
-	return g.ApplyCommitInPlaceForStorage(commit)
+	return g.ApplyCommitInPlaceForStorageWithOptions(commit, options)
 }

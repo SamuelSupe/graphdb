@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 	"github.com/SamuelSupe/graphdb/v2/internal/replication"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
 )
 
 func TestHAProtocol4ReplicatesTupleIdentityAcrossRestart(t *testing.T) {
@@ -224,4 +226,72 @@ func TestDrainedReplicaHandsOffAfterLeaderLoss(t *testing.T) {
 	}
 	group.mustRequest(replacement, "POST", "/v1/commits", `{"mutations":{"upsert_entities":[{"id":"host:after-drain","kind":"host"}]}}`, http.StatusOK)
 	group.mustRequest(drained, "GET", "/v1/entities/host:after-drain", "", http.StatusOK)
+}
+
+func TestHAProtocol15TagsCommitMergeSemantics(t *testing.T) {
+	group := newTestCluster(t, false)
+	for i := range group.nodes {
+		group.stop(i)
+	}
+	for i := range group.nodes {
+		group.nodes[i].cfg.Raft.Protocol = 14
+		group.start(i)
+	}
+	leader := group.leader(-1)
+	group.mustRequest(leader, "POST", "/v1/commits", `{"mutations":{"upsert_entities":[{"id":"host:p14","kind":"host"}]}}`, http.StatusOK)
+	checkpoint, err := group.nodes[leader].files.ReplicationCheckpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for i := range group.nodes {
+		group.waitApplied(i, checkpoint.Index)
+		manifest, err := group.nodes[i].store.CurrentManifest(ctx, "tenant-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := group.nodes[i].store.Objects.Get(ctx, manifest.CommitKeys[len(manifest.CommitKeys)-1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		commit, err := codec.DecodeCommit(ctx, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if commit.MergeSemantics != 0 {
+			t.Fatalf("replica %d protocol 14 commit MergeSemantics=%d, want 0", i, commit.MergeSemantics)
+		}
+	}
+
+	for i := range group.nodes {
+		group.stop(i)
+	}
+	for i := range group.nodes {
+		group.nodes[i].cfg.Raft.Protocol = mergeSemanticsProtocol
+		group.start(i)
+	}
+	leader = group.leader(-1)
+	group.mustRequest(leader, "POST", "/v1/commits", `{"mutations":{"upsert_entities":[{"id":"host:p15","kind":"host"}]}}`, http.StatusOK)
+	checkpoint, err = group.nodes[leader].files.ReplicationCheckpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range group.nodes {
+		group.waitApplied(i, checkpoint.Index)
+		manifest, err := group.nodes[i].store.CurrentManifest(ctx, "tenant-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := group.nodes[i].store.Objects.Get(ctx, manifest.CommitKeys[len(manifest.CommitKeys)-1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		commit, err := codec.DecodeCommit(ctx, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if commit.MergeSemantics != graph.MergeSemanticsV1 {
+			t.Fatalf("replica %d protocol 15 commit MergeSemantics=%d, want %d", i, commit.MergeSemantics, graph.MergeSemanticsV1)
+		}
+	}
 }

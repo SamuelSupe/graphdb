@@ -20,18 +20,25 @@ func (g *Graph) prepareEntityUpsert(
 	version int64,
 	updatedAt time.Time,
 	fieldsPrepared bool,
+	legacyMerge bool,
 ) (preparedEntityUpsert, error) {
 	normalized, err := normalizeEntityWithOptions(entity, fieldsPrepared)
 	if err != nil {
 		return preparedEntityUpsert{}, err
 	}
-	sanitizeIncomingEntitySources(&normalized)
+	sanitizeIncomingEntitySourcesWithLegacy(&normalized, legacyMerge)
 	fields, err := g.effectiveFieldsCached(normalized.Kind, fieldSpecsByKind)
 	if err != nil {
 		return preparedEntityUpsert{}, err
 	}
-	if err := g.validateExplicitEntityFieldsWithSpecs(&normalized, fields); err != nil {
-		return preparedEntityUpsert{}, err
+	if legacyMerge {
+		if err := g.applyEntitySchemaWithSpecs(&normalized, fields); err != nil {
+			return preparedEntityUpsert{}, err
+		}
+	} else {
+		if err := g.validateExplicitEntityFieldsWithSpecs(&normalized, fields); err != nil {
+			return preparedEntityUpsert{}, err
+		}
 	}
 	incomingID := normalized.ID
 	targetID, err := g.resolveEntityID(normalized)
@@ -62,16 +69,19 @@ func (g *Graph) prepareEntityUpsert(
 		}
 		normalized.ID = incomingID
 		var mergeReport ApplyReport
-		normalized, mergeReport = mergeEntityForUpsert(
+		normalized, mergeReport = mergeEntityForUpsertWithLegacy(
 			previous,
 			normalized,
 			targetID,
 			fields,
 			version,
 			updatedAt,
+			legacyMerge,
 		)
-		if err := g.applyEntitySchemaWithSpecs(&normalized, fields); err != nil {
-			return preparedEntityUpsert{}, err
+		if !legacyMerge {
+			if err := g.applyEntitySchemaWithSpecs(&normalized, fields); err != nil {
+				return preparedEntityUpsert{}, err
+			}
 		}
 		prepared.suppressed = append(
 			prepared.suppressed,
@@ -83,8 +93,10 @@ func (g *Graph) prepareEntityUpsert(
 		prepared.previous = previous
 		prepared.existed = true
 	} else {
-		if err := g.applyEntitySchemaWithSpecs(&normalized, fields); err != nil {
-			return preparedEntityUpsert{}, err
+		if !legacyMerge {
+			if err := g.applyEntitySchemaWithSpecs(&normalized, fields); err != nil {
+				return preparedEntityUpsert{}, err
+			}
 		}
 		if normalized.CreatedAt.IsZero() {
 			normalized.CreatedAt = updatedAt

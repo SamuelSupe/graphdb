@@ -63,6 +63,11 @@ func (b *CommitBuilder) Apply(row ParquetCommitRow) error {
 			return fmt.Errorf("invalid commit identity encoding %q", row.Name)
 		}
 		b.commit.IdentityEncoding = graph.IdentityEncodingTuple
+	case "merge_semantics":
+		if row.Name != "1" || b.commit.MergeSemantics != 0 {
+			return fmt.Errorf("invalid commit merge semantics %q", row.Name)
+		}
+		b.commit.MergeSemantics = graph.MergeSemanticsV1
 	case CommitRowUpsertCIType, CommitRowCITypeExtends, CommitRowCITypeField, CommitRowCITypeFieldEnum, CommitRowCITypeFieldDefault, CommitRowCITypeIdentity, CommitRowCITypeIdentityField:
 		return b.applyCITypeRow(row)
 	case commitRowDeleteCIType:

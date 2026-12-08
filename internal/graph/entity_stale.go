@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-func (g *Graph) applySourceStale(request SourceStaleRequest, version int64, now time.Time, tracker *mutationFingerprintTracker) (ApplyReport, error) {
+func (g *Graph) applySourceStale(request SourceStaleRequest, version int64, now time.Time, tracker *mutationFingerprintTracker, legacyMerge bool) (ApplyReport, error) {
 	request.Source = strings.TrimSpace(request.Source)
 	request.Kind = strings.TrimSpace(request.Kind)
 	request.Action = strings.TrimSpace(request.Action)
@@ -16,7 +16,7 @@ func (g *Graph) applySourceStale(request SourceStaleRequest, version int64, now 
 	if request.Action == "" {
 		request.Action = "mark_stale"
 	}
-	if request.Action != "mark_stale" && request.Action != "delete" {
+	if !legacyMerge && request.Action != "mark_stale" && request.Action != "delete" {
 		return ApplyReport{}, fmt.Errorf("unsupported source stale action %q", request.Action)
 	}
 	observed := observedExternalIDSet(request.ObservedExternalIDs)

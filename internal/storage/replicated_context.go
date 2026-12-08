@@ -22,6 +22,8 @@ type legacyTenantScopeKey struct{}
 
 type legacyIdentityKey struct{}
 
+type untaggedMergeSemanticsKey struct{}
+
 type adminAuthorizedKey struct{}
 
 // WithAdminAuthorized marks a request context that passed admin authentication
@@ -46,6 +48,19 @@ func commitIdentityEncoding(ctx context.Context) int {
 		return 0
 	}
 	return graph.IdentityEncodingTuple
+}
+
+// UntaggedMergeSemanticsContext omits Commit.MergeSemantics on persisted
+// commits so older Raft replicas in a rolling upgrade can decode them.
+func UntaggedMergeSemanticsContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, untaggedMergeSemanticsKey{}, true)
+}
+
+func commitMergeSemantics(ctx context.Context) int {
+	if untagged, _ := ctx.Value(untaggedMergeSemanticsKey{}).(bool); untagged {
+		return 0
+	}
+	return graph.MergeSemanticsV1
 }
 
 // LegacyTenantScopeContext preserves the authorization semantics of commands

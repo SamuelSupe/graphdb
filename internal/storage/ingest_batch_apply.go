@@ -112,6 +112,7 @@ func (s *TenantStore) applyIngestBatchCandidateGroup(
 			candidate.commit = graph.Commit{
 				LayoutVersion:    CurrentObjectLayoutVersion,
 				IdentityEncoding: commitIdentityEncoding(ctx),
+				MergeSemantics:   commitMergeSemantics(ctx),
 				ID:               commitID,
 				TenantID:         tenantID,
 				Version:          nextVersion,
@@ -373,6 +374,7 @@ func (s *TenantStore) applyIngestBatchCandidatesIsolatedWithGuards(
 				candidate.commit = graph.Commit{
 					LayoutVersion:    CurrentObjectLayoutVersion,
 					IdentityEncoding: commitIdentityEncoding(ctx),
+					MergeSemantics:   commitMergeSemantics(ctx),
 					ID:               commitID,
 					TenantID:         tenantID,
 					Mutations:        candidate.mutations,

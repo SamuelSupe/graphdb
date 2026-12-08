@@ -19,9 +19,10 @@ func (s *TenantStore) applyCommitSegments(
 	tenantID string,
 	refs []CommitSegmentRef,
 	g *graph.Graph,
-) (int, error) {
+	options graph.ApplyOptions,
+) (int, bool, error) {
 	if len(refs) == 0 {
-		return 0, nil
+		return 0, false, nil
 	}
 
 	loadCtx, cancel := context.WithCancel(ctx)
@@ -60,6 +61,7 @@ func (s *TenantStore) applyCommitSegments(
 	pending := make(map[int][]commitSegmentItem, workers)
 	next := 0
 	total := 0
+	sawUntagged := false
 	for next < len(refs) {
 		var result commitSegmentLoadResult
 		select {
@@ -67,14 +69,14 @@ func (s *TenantStore) applyCommitSegments(
 			cancel()
 			close(jobs)
 			group.Wait()
-			return total, ctx.Err()
+			return total, sawUntagged, ctx.Err()
 		case result = <-results:
 		}
 		if result.err != nil {
 			cancel()
 			close(jobs)
 			group.Wait()
-			return total, result.err
+			return total, sawUntagged, result.err
 		}
 		pending[result.index] = result.items
 		advanced := 0
@@ -84,11 +86,14 @@ func (s *TenantStore) applyCommitSegments(
 				break
 			}
 			for _, item := range items {
-				if err := applyManifestCommit(g, item.Key, item.Commit); err != nil {
+				if item.Commit.Version > g.Version && item.Commit.MergeSemantics == 0 {
+					sawUntagged = true
+				}
+				if err := applyManifestCommitWithOptions(g, item.Key, item.Commit, options); err != nil {
 					cancel()
 					close(jobs)
 					group.Wait()
-					return total, err
+					return total, sawUntagged, err
 				}
 			}
 			total += len(items)
@@ -104,5 +109,5 @@ func (s *TenantStore) applyCommitSegments(
 	}
 	close(jobs)
 	group.Wait()
-	return total, nil
+	return total, sawUntagged, nil
 }

@@ -17,6 +17,11 @@ func VisitCommitRows(commit graph.Commit, visit func(ParquetCommitRow) error) er
 			return err
 		}
 	}
+	if commit.MergeSemantics != 0 {
+		if err := visit(ParquetCommitRow{Kind: "merge_semantics", Name: fmt.Sprint(commit.MergeSemantics)}); err != nil {
+			return err
+		}
+	}
 	for i, ciType := range commit.Mutations.UpsertCITypes {
 		ciRows, err := CITypeRows(i, ciType)
 		if err != nil {

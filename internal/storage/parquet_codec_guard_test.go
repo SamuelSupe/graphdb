@@ -459,6 +459,7 @@ func TestParquetCodecReflectiveFullFieldRoundTrip(t *testing.T) {
 		item.Commit.Version = 2
 		item.Commit.LayoutVersion = CurrentObjectLayoutVersion
 		item.Commit.IdentityEncoding = graph.IdentityEncodingTuple
+		item.Commit.MergeSemantics = graph.MergeSemanticsV1
 		alignGraphMutationsFieldWriteModes(&item.Commit.Mutations)
 		assertAllExportedNonZero(t, reflect.ValueOf(item), "commitSegmentItem", nil)
 		data, err := marshalParquetCommitSegment(ctx, "tenant-a", []commitSegmentItem{item})

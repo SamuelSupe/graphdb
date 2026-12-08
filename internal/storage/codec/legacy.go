@@ -34,6 +34,7 @@ type legacyMutations struct {
 
 type legacyCommit struct {
 	IdentityEncoding int             `json:"identity_encoding,omitempty"`
+	MergeSemantics   int             `json:"merge_semantics,omitempty"`
 	LayoutVersion    int             `json:"layout_version,omitempty"`
 	ID               string          `json:"id"`
 	TenantID         string          `json:"tenant_id"`
@@ -45,6 +46,7 @@ type legacyCommit struct {
 func legacyCommitWire(commit graph.Commit) legacyCommit {
 	return legacyCommit{
 		IdentityEncoding: commit.IdentityEncoding,
+		MergeSemantics:   commit.MergeSemantics,
 		LayoutVersion:    commit.LayoutVersion,
 		ID:               commit.ID,
 		TenantID:         commit.TenantID,

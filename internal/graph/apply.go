@@ -123,7 +123,11 @@ func (g *Graph) ApplyCommitBatchStorageCopyWithOptions(commits []Commit, options
 			fieldsPrepared = true
 		}
 		next.Version = commit.Version
-		report, err := next.applyMutations(commit, fieldsPrepared)
+		legacyMerge, err := commitUsesLegacyMergeSemantics(commit, option.LegacyUntaggedMergeSemantics)
+		if err != nil {
+			return nil, reports, fmt.Errorf("%w: commit %d: %v", ErrBatchApplyRequiresIsolation, index, err)
+		}
+		report, err := next.applyMutations(commit, fieldsPrepared, legacyMerge)
 		if err != nil {
 			return nil, reports, fmt.Errorf("%w: commit %d: %v", ErrBatchApplyRequiresIsolation, index, err)
 		}
@@ -142,15 +146,35 @@ func (g *Graph) ApplyCommitBatchStorageCopyWithOptions(commits []Commit, options
 // ApplyCommitInPlaceForStorage replays a commit into a private graph being
 // loaded from storage. The caller must discard the graph when an error occurs.
 func (g *Graph) ApplyCommitInPlaceForStorage(commit Commit) error {
+	return g.ApplyCommitInPlaceForStorageWithOptions(commit, ApplyOptions{})
+}
+
+// ApplyCommitInPlaceForStorageWithOptions replays a commit into a private graph
+// being loaded from storage with explicit compatibility options.
+func (g *Graph) ApplyCommitInPlaceForStorageWithOptions(commit Commit, options ApplyOptions) error {
 	if commit.Version <= g.Version {
 		return fmt.Errorf("commit version %d must be greater than graph version %d", commit.Version, g.Version)
+	}
+	legacyMerge, err := commitUsesLegacyMergeSemantics(commit, options.LegacyUntaggedMergeSemantics)
+	if err != nil {
+		return err
 	}
 	if err := g.ensureContentFingerprint(); err != nil {
 		return err
 	}
 	g.Version = commit.Version
-	_, err := g.applyMutations(commit, false)
+	_, err = g.applyMutations(commit, false, legacyMerge)
 	return err
+}
+
+func commitUsesLegacyMergeSemantics(commit Commit, legacyUntagged bool) (bool, error) {
+	if commit.MergeSemantics < 0 || commit.MergeSemantics > MergeSemanticsV1 {
+		return false, fmt.Errorf("unsupported commit merge semantics %d", commit.MergeSemantics)
+	}
+	if commit.MergeSemantics >= MergeSemanticsV1 {
+		return false, nil
+	}
+	return legacyUntagged, nil
 }
 
 // ApplyCommitInPlaceForStorageDroppingMissingRelationTypeEdges is reserved for
@@ -206,7 +230,11 @@ func (g *Graph) applyCommitToCopy(clone *Graph, commit Commit, options ApplyOpti
 		fieldsPrepared = true
 	}
 	clone.Version = commit.Version
-	report, err := clone.applyMutations(commit, fieldsPrepared)
+	legacyMerge, err := commitUsesLegacyMergeSemantics(commit, options.LegacyUntaggedMergeSemantics)
+	if err != nil {
+		return nil, ApplyReport{}, err
+	}
+	report, err := clone.applyMutations(commit, fieldsPrepared, legacyMerge)
 	if err != nil {
 		return nil, ApplyReport{}, err
 	}
@@ -215,7 +243,7 @@ func (g *Graph) applyCommitToCopy(clone *Graph, commit Commit, options ApplyOpti
 	return clone, report, nil
 }
 
-func (g *Graph) applyMutations(commit Commit, fieldsPrepared bool) (ApplyReport, error) {
+func (g *Graph) applyMutations(commit Commit, fieldsPrepared bool, legacyMerge bool) (ApplyReport, error) {
 	if err := g.useCommitIdentity(commit); err != nil {
 		return ApplyReport{}, err
 	}
@@ -351,6 +379,7 @@ func (g *Graph) applyMutations(commit Commit, fieldsPrepared bool) (ApplyReport,
 			commit.Version,
 			now,
 			fieldsPrepared,
+			legacyMerge,
 		)
 		if err != nil {
 			return ApplyReport{}, err
@@ -404,7 +433,7 @@ func (g *Graph) applyMutations(commit Commit, fieldsPrepared bool) (ApplyReport,
 		}
 	}
 	for _, request := range commit.Mutations.MarkSourceStale {
-		staleReport, err := g.applySourceStale(request, commit.Version, now, tracker)
+		staleReport, err := g.applySourceStale(request, commit.Version, now, tracker, legacyMerge)
 		if err != nil {
 			return ApplyReport{}, err
 		}
@@ -423,6 +452,7 @@ func (g *Graph) applyMutations(commit Commit, fieldsPrepared bool) (ApplyReport,
 			tracker,
 			affected,
 			affectedEdges,
+			legacyMerge,
 		); err != nil {
 			return ApplyReport{}, err
 		}
@@ -439,6 +469,7 @@ func (g *Graph) applyMutations(commit Commit, fieldsPrepared bool) (ApplyReport,
 			affectedEdges,
 			&report.Suppressed,
 			fieldsPrepared,
+			legacyMerge,
 		); err != nil {
 			return ApplyReport{}, err
 		}
@@ -466,7 +497,7 @@ func (g *Graph) applyMutations(commit Commit, fieldsPrepared bool) (ApplyReport,
 		previous, exists := g.Edges.Get(normalized.ID)
 		if exists {
 			var mergeReport ApplyReport
-			normalized, mergeReport = mergeEdgeForUpsert(previous, normalized, normalized.ID, incomingID, commit.Version, now)
+			normalized, mergeReport = mergeEdgeForUpsertWithLegacy(previous, normalized, normalized.ID, incomingID, commit.Version, now, legacyMerge)
 			report.Suppressed = append(report.Suppressed, mergeReport.Suppressed...)
 			if !previous.CreatedAt.IsZero() {
 				normalized.CreatedAt = previous.CreatedAt

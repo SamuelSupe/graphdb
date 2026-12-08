@@ -265,8 +265,14 @@ type SplitRequest struct {
 // IdentityEncodingTuple separates identity components without delimiter collisions.
 const IdentityEncodingTuple = 1
 
+// MergeSemanticsV1 marks commits persisted with the v2.7.0+ entity/edge merge,
+// provenance, and post-merge schema-default rules. Zero means the commit
+// predates explicit merge-semantics tagging.
+const MergeSemanticsV1 = 1
+
 type Commit struct {
 	IdentityEncoding int       `json:"identity_encoding,omitempty"`
+	MergeSemantics   int       `json:"merge_semantics,omitempty"`
 	LayoutVersion    int       `json:"layout_version,omitempty"`
 	ID               string    `json:"id"`
 	TenantID         string    `json:"tenant_id"`
@@ -277,6 +283,11 @@ type Commit struct {
 
 type ApplyOptions struct {
 	SourcePolicy *SourcePolicy
+	// LegacyUntaggedMergeSemantics replays commits with MergeSemantics == 0
+	// using pre-v2.7.0 merge, provenance, and schema-default rules. Commits
+	// with an explicit MergeSemantics >= MergeSemanticsV1 always use their
+	// tagged semantics.
+	LegacyUntaggedMergeSemantics bool
 }
 
 type ApplyReport struct {

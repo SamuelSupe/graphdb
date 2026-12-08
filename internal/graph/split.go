@@ -16,6 +16,7 @@ func (g *Graph) applySplit(
 	affectedEdges *uniqueStringCollector,
 	suppressed *[]FieldConflict,
 	fieldsPrepared bool,
+	legacyMerge bool,
 ) error {
 	if request.SourceID == "" {
 		return fmt.Errorf("split source_id is required")
@@ -44,7 +45,7 @@ func (g *Graph) applySplit(
 		if err != nil {
 			return err
 		}
-		sanitizeIncomingEntitySources(&normalized)
+		sanitizeIncomingEntitySourcesWithLegacy(&normalized, legacyMerge)
 		if normalized.ID == "" {
 			if normalized.Source != "" && normalized.ExternalID != "" {
 				normalized.ID = canonicalEntityID(normalized)

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"testing"
 
 	"go.etcd.io/raft/v3/raftpb"
@@ -101,7 +102,7 @@ func TestSnapshotProbeHandlerReturns503OnShutdown(t *testing.T) {
 	}
 	body, _ := json.Marshal(snapshotProbe{Index: 10, Leader: 1, Term: 2})
 	req := httptest.NewRequest(http.MethodPost, "/raft/snapshot/probe", bytes.NewReader(body))
-	req.Header.Set(protocolHeader, "14")
+	req.Header.Set(protocolHeader, strconv.Itoa(MaxProtocolVersion))
 	rec := httptest.NewRecorder()
 	n.snapshotProbeHandler(rec, req)
 	if rec.Code != http.StatusServiceUnavailable {

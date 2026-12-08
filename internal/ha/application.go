@@ -38,6 +38,7 @@ type command struct {
 	OrdinaryReceiptRetention  time.Duration `json:"ordinary_receipt_retention_ns,omitempty"`
 
 	TupleIdentity         bool                        `json:"tuple_identity,omitempty"`
+	MergeSemantics        bool                        `json:"merge_semantics,omitempty"`
 	TenantScopeValidation bool                        `json:"tenant_scope_validation,omitempty"`
 	GuardPendingReceipts  bool                        `json:"protect_pending_receipts,omitempty"`
 	AdminAuthorized       bool                        `json:"admin_authorized,omitempty"`
@@ -489,6 +490,9 @@ func (a *Application) applyBatch(ctx context.Context, entries []replication.Appl
 			}
 			if !cmd.TupleIdentity {
 				commandCtx = storage.LegacyIdentityContext(commandCtx)
+			}
+			if !cmd.MergeSemantics {
+				commandCtx = storage.UntaggedMergeSemanticsContext(commandCtx)
 			}
 			if cmd.Backpressure != nil {
 				commandCtx = storage.ReplicatedBackpressureContext(commandCtx, *cmd.Backpressure)

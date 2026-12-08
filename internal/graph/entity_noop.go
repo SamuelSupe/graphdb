@@ -12,6 +12,9 @@ func (g *Graph) PreviewStorageEntityNoop(commit Commit) (ApplyReport, bool, erro
 	if commit.IdentityEncoding < 0 || commit.IdentityEncoding > IdentityEncodingTuple {
 		return ApplyReport{}, false, fmt.Errorf("unsupported commit identity encoding %d", commit.IdentityEncoding)
 	}
+	if commit.MergeSemantics < 0 || commit.MergeSemantics > MergeSemanticsV1 {
+		return ApplyReport{}, false, fmt.Errorf("unsupported commit merge semantics %d", commit.MergeSemantics)
+	}
 	if g.legacyIdentity != legacyCommitIdentity(commit) || !onlyEntityUpserts(commit.Mutations) {
 		return ApplyReport{}, false, nil
 	}
@@ -46,6 +49,7 @@ func (g *Graph) PreviewStorageEntityNoop(commit Commit) (ApplyReport, bool, erro
 			fieldSpecsByKind,
 			commit.Version,
 			now,
+			false,
 			false,
 		)
 		if err != nil {

@@ -26,6 +26,8 @@ import (
 	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 )
 
+const mergeSemanticsProtocol = 15
+
 type Cluster struct {
 	cancel                   context.CancelFunc
 	background               sync.WaitGroup
@@ -236,6 +238,7 @@ func (c *Cluster) propose(ctx context.Context, cmd command) ([]byte, error) {
 	defer release()
 	cmd.Role = c.App.replicationRole()
 	cmd.TupleIdentity = c.config.Protocol >= 4
+	cmd.MergeSemantics = c.config.Protocol >= mergeSemanticsProtocol
 	// Keep replay of pre-fix GC commands on its original semantics.
 	cmd.GuardPendingReceipts = cmd.Kind == "task" || (cmd.Kind == "http" && !publicationCommand(cmd))
 	cmd.Prefix = c.App.Store.Prefix

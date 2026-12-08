@@ -598,6 +598,7 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 	commit := graph.Commit{
 		LayoutVersion:    CurrentObjectLayoutVersion,
 		IdentityEncoding: commitIdentityEncoding(ctx),
+		MergeSemantics:   commitMergeSemantics(ctx),
 		ID:               commitID,
 		TenantID:         tenantID,
 		Version:          version,

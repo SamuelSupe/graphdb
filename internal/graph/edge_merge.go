@@ -7,6 +7,10 @@ import (
 )
 
 func mergeEdgeForUpsert(existing Edge, incoming Edge, canonicalID string, incomingID string, version int64, updatedAt time.Time) (Edge, ApplyReport) {
+	return mergeEdgeForUpsertWithLegacy(existing, incoming, canonicalID, incomingID, version, updatedAt, false)
+}
+
+func mergeEdgeForUpsertWithLegacy(existing Edge, incoming Edge, canonicalID string, incomingID string, version int64, updatedAt time.Time, legacyMerge bool) (Edge, ApplyReport) {
 	merged := copyEdge(existing)
 	backfillEdgeSources(&merged, merged.Version, merged.UpdatedAt)
 	incomingOwner := writeOwnerFromEdge(incoming, version, updatedAt)
@@ -23,10 +27,7 @@ func mergeEdgeForUpsert(existing Edge, incoming Edge, canonicalID string, incomi
 			continue
 		}
 		if isEmptyFieldValue(current) {
-			if !isEmptyFieldValue(value) {
-				merged.Fields[field] = copyAny(value)
-				setEdgeFieldSource(&merged, field, incomingOwner)
-			} else if incomingCanOverwrite(edgeFieldSourceOrOwner(merged, field), incomingOwner) {
+			if legacyMerge || !isEmptyFieldValue(value) || incomingCanOverwrite(edgeFieldSourceOrOwner(merged, field), incomingOwner) {
 				merged.Fields[field] = copyAny(value)
 				setEdgeFieldSource(&merged, field, incomingOwner)
 			}
@@ -190,6 +191,11 @@ func mergeStoredEdge(existing Edge, incoming Edge, canonicalID string, incomingI
 
 func mergeEdgeList(edges []Edge, version int64, updatedAt time.Time) (*ShardedMap[Edge],
 	ApplyReport) {
+	return mergeEdgeListWithLegacy(edges, version, updatedAt, false)
+}
+
+func mergeEdgeListWithLegacy(edges []Edge, version int64, updatedAt time.Time, legacyMerge bool) (*ShardedMap[Edge],
+	ApplyReport) {
 	next := NewShardedMap[Edge]()
 	report := ApplyReport{}
 	for _, edge := range edges {
@@ -198,7 +204,11 @@ func mergeEdgeList(edges []Edge, version int64, updatedAt time.Time) (*ShardedMa
 		edge = canonicalizeEdge(edge, firstNonZero(edge.Version, version), firstNonZeroTime(edge.UpdatedAt, updatedAt))
 		if existing, ok := next.Get(edge.ID); ok {
 			var mergeReport ApplyReport
-			edge, mergeReport = mergeStoredEdge(existing, edge, edge.ID, incomingID, firstNonZero(edge.Version, version), firstNonZeroTime(edge.UpdatedAt, updatedAt))
+			if legacyMerge {
+				edge, mergeReport = mergeEdgeForUpsertWithLegacy(existing, edge, edge.ID, incomingID, firstNonZero(edge.Version, version), firstNonZeroTime(edge.UpdatedAt, updatedAt), true)
+			} else {
+				edge, mergeReport = mergeStoredEdge(existing, edge, edge.ID, incomingID, firstNonZero(edge.Version, version), firstNonZeroTime(edge.UpdatedAt, updatedAt))
+			}
 			report.Suppressed = append(report.Suppressed, mergeReport.Suppressed...)
 			if !existing.CreatedAt.IsZero() {
 				edge.CreatedAt = existing.CreatedAt
