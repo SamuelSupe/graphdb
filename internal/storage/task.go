@@ -357,7 +357,11 @@ func (s *TenantStore) runTaskOperation(ctx context.Context, task Task) (map[stri
 			}
 			return s.updateTaskProgress(ctx, task, "repair_"+action.Type, min(1+completed, taskTotal-1), taskTotal, checkpoint)
 		}
-		report, err := s.RepairTenant(ctx, task.TenantID, RepairOptions{Apply: boolTaskParam(task.Params, "apply"), Progress: progress})
+		report, err := s.RepairTenant(ctx, task.TenantID, RepairOptions{
+			Apply:         boolTaskParam(task.Params, "apply"),
+			AllowDataLoss: boolTaskParam(task.Params, "allow_data_loss"),
+			Progress:      progress,
+		})
 		if err == nil {
 			taskTotal := max(total, len(report.Plan)+2)
 			_ = s.updateTaskProgress(ctx, task, "repair_done", taskTotal, taskTotal, map[string]any{"phase": "repair_done", "status": report.Status, "actions": len(report.Actions), "remaining_issues": len(report.RemainingIssues), "verification_status": verificationStatus(report.Verification)})
@@ -619,6 +623,7 @@ func gcOptionsFromTask(params map[string]any) GCOptions {
 		KeepSnapshots:       intTaskParam(params, "keep_snapshots"),
 		DeadLetterMaxAge:    time.Duration(int64TaskParam(params, "deadletter_max_age_seconds")) * time.Second,
 		TaskMaxAge:          time.Duration(int64TaskParam(params, "task_max_age_seconds")) * time.Second,
+		IngestReceiptMaxAge: time.Duration(int64TaskParam(params, "ingest_receipt_max_age_seconds")) * time.Second,
 		CleanupIndexOrphans: boolTaskParam(params, "cleanup_index_orphans"),
 		CheckpointCursor:    stringTaskParam(params, "cursor"),
 		MaxDeletes:          intTaskParam(params, "max_deletes"),

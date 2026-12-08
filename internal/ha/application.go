@@ -25,7 +25,8 @@ import (
 )
 
 type command struct {
-	snapshotCleanup bool // Leader-side admission only.
+	IndexLayout     *storage.IndexWriteLayout `json:"index_layout,omitempty"`
+	snapshotCleanup bool                      // Leader-side admission only.
 
 	// Logged so replay keeps the original acceptance and completion semantics.
 	ReplaySourceIngest        bool          `json:"replay_source_ingest,omitempty"`
@@ -76,22 +77,22 @@ type httpResult struct {
 //	      -> FileStore.objectLock
 //	        -> FileStore.receiptMu
 type Application struct {
-	metrics              *observability.OperationMetrics
-	graphCacheMu         sync.RWMutex
-	graphCache           map[string]graphDescriptor
-	logicalDigests       partition.LogicalDigestCache
-	Store                *storage.TenantStore
-	Files                *storage.FileStore
-	Handler              http.Handler
-	MaxSnapshotBytes     int64
-	MaxPendingBytes      int64
-	FlushInterval        time.Duration
-	ShardID              string
-	Catalog              bool
-	mu                   sync.RWMutex
-	readers              sync.RWMutex
-	readMu               sync.Mutex
-	activeReads          map[*applicationRead]struct{}
+	metrics                    *observability.OperationMetrics
+	graphCacheMu               sync.RWMutex
+	graphCache                 map[string]graphDescriptor
+	logicalDigests             partition.LogicalDigestCache
+	Store                      *storage.TenantStore
+	Files                      *storage.FileStore
+	Handler                    http.Handler
+	MaxSnapshotBytes           int64
+	MaxPendingBytes            int64
+	FlushInterval              time.Duration
+	ShardID                    string
+	Catalog                    bool
+	mu                         sync.RWMutex
+	readers                    sync.RWMutex
+	readMu                     sync.Mutex
+	activeReads                map[*applicationRead]struct{}
 	pending                    map[string]pendingAcceptance
 	pendingByTenant            map[string]tenantPendingStats
 	pendingPartitionedByTenant map[string]map[string]struct{}
@@ -99,19 +100,19 @@ type Application struct {
 	pendingBytes               int64
 	pendingIndex               pendingReceiptIndex
 	pendingDirty               bool
-	tenantReceiptsMu      sync.Mutex
-	tenantReceipts        map[string]map[string]struct{}
-	tenantReceiptOwners   map[string]string
-	tenantReceiptScanning bool
-	tenantReceiptScanWait chan struct{}
-	tenantReceiptDeltas   []tenantReceiptDelta
-	ingestNotifyMu       sync.Mutex
-	ingestNotify         chan struct{}
-	queueObservation     atomic.Pointer[queueObservation]
-	catalogObservation   atomic.Pointer[catalogObservation]
-	catalogPending       *catalogObservation
-	catalogState         atomic.Pointer[sharding.Catalog]
-	catalogStatePending  *sharding.Catalog
+	tenantReceiptsMu           sync.Mutex
+	tenantReceipts             map[string]map[string]struct{}
+	tenantReceiptOwners        map[string]string
+	tenantReceiptScanning      bool
+	tenantReceiptScanWait      chan struct{}
+	tenantReceiptDeltas        []tenantReceiptDelta
+	ingestNotifyMu             sync.Mutex
+	ingestNotify               chan struct{}
+	queueObservation           atomic.Pointer[queueObservation]
+	catalogObservation         atomic.Pointer[catalogObservation]
+	catalogPending             *catalogObservation
+	catalogState               atomic.Pointer[sharding.Catalog]
+	catalogStatePending        *sharding.Catalog
 }
 
 func (a *Application) Applied() (uint64, error) {
@@ -477,6 +478,11 @@ func (a *Application) applyBatch(ctx context.Context, entries []replication.Appl
 				indexQueue = true
 			}
 			commandCtx := storage.ReplicatedContext(applyCtx, cmd.ID, cmd.At)
+			if cmd.IndexLayout != nil {
+				commandCtx = storage.ReplicatedIndexLayoutContext(commandCtx, *cmd.IndexLayout)
+			} else {
+				commandCtx = storage.ReplicatedIndexLayoutContext(commandCtx, storage.IndexWriteLayout{})
+			}
 			if !cmd.TupleIdentity {
 				commandCtx = storage.LegacyIdentityContext(commandCtx)
 			}

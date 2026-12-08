@@ -32,6 +32,8 @@ type entityPageVisitTraceStats struct {
 	objectLoads               int
 	parquetDecodes            int
 	parquetDecodeDuration     time.Duration
+	decodeReuses              int
+	decodeSharedWait          time.Duration
 	uniqueObjects             map[string]struct{}
 	physicalObjectReuses      int
 	candidateFilterRequests   int
@@ -100,6 +102,10 @@ func (l *PersistedIndexLookup) VisitEntities(ctx context.Context, kind string, f
 	ctx = parquetio.WithDecodeTraceStats(ctx, decodeStats)
 	defer func() {
 		stats.parquetAdmissions, stats.parquetAdmissionWait = decodeStats.Snapshot()
+		var cacheState entityPageCacheState
+		if l != nil && l.Store != nil {
+			cacheState = l.Store.entityPageCache.state()
+		}
 		span.SetAttributes(
 			attribute.Bool("graphdb.index_lookup.available", available),
 			attribute.Int("graphdb.index_lookup.page_groups_total", stats.pageGroupsTotal),
@@ -118,6 +124,14 @@ func (l *PersistedIndexLookup) VisitEntities(ctx context.Context, kind string, f
 			attribute.Int("graphdb.index_lookup.object_loads", stats.objectLoads),
 			attribute.Int("graphdb.index_lookup.parquet_decodes", stats.parquetDecodes),
 			attribute.Int64("graphdb.index_lookup.parquet_decode_ms", stats.parquetDecodeDuration.Milliseconds()),
+			attribute.Int("graphdb.index_lookup.decode_reuses", stats.decodeReuses),
+			attribute.Int64("graphdb.index_lookup.decode_shared_wait_ms", stats.decodeSharedWait.Milliseconds()),
+			attribute.Int("graphdb.index_lookup.decoded_cache_entries", cacheState.entries),
+			attribute.Int("graphdb.index_lookup.decoded_cache_max_entries", cacheState.maxEntries),
+			attribute.Int64("graphdb.index_lookup.decoded_cache_bytes", cacheState.bytes),
+			attribute.Int64("graphdb.index_lookup.decoded_cache_max_bytes", cacheState.maxBytes),
+			attribute.Int64("graphdb.index_lookup.decoded_cache_evictions_total", cacheState.evictions),
+			attribute.Int64("graphdb.index_lookup.decoded_cache_oversized_total", cacheState.oversized),
 			attribute.Int("graphdb.index_lookup.unique_objects", len(stats.uniqueObjects)),
 			attribute.Int("graphdb.index_lookup.physical_object_reuses", stats.physicalObjectReuses),
 			attribute.Int("graphdb.index_lookup.candidate_filter_requests", stats.candidateFilterRequests),

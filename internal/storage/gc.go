@@ -13,35 +13,53 @@ import (
 type GCOptions struct {
 	// RunBudget yields at an already completed checkpoint. A single batch
 	// still follows the normal GC safety checks and may take longer.
-	RunBudget               time.Duration
-	KeepSnapshots           int
-	DeadLetterMaxAge        time.Duration
-	TaskMaxAge              time.Duration
-	CleanupIndexOrphans     bool
-	ReaderMaxAge            time.Duration
-	ReaderScanLimit         int
-	CheckpointCursor        string
-	MaxDeletes              int
+	RunBudget time.Duration
+	// UseReceiptHints is an automatic-GC optimization for exclusive local stores.
+	// It is never persisted in tasks or used during replicated execution.
+	UseReceiptHints     bool
+	KeepSnapshots       int
+	DeadLetterMaxAge    time.Duration
+	TaskMaxAge          time.Duration
+	IngestReceiptMaxAge time.Duration
+	CleanupIndexOrphans bool
+	ReaderMaxAge        time.Duration
+	ReaderScanLimit     int
+	CheckpointCursor    string
+	MaxDeletes          int
+	// MaxDuration is a cooperative local run budget, checked between batches
+	// after making resumable progress. It never changes replicated deletion sets.
+	MaxDuration             time.Duration
 	DryRun                  bool
 	SkipEntityRecordCleanup bool
 	SkipSnapshotCleanup     bool
 	listings                map[string]gcListing
+	deferListings           bool
 	listBefore              time.Time
+	candidateEnumeration    *gcEnumerationLease
+	candidateDirectories    *fileListDirectories
 	view                    *gcView
 	retainedAdjacency       *gcAdjacencyCache
 	replicated              bool
+	orderedIndex            bool
 }
 
 type GCReport struct {
+	// Process-local diagnostics must not enter replicated/persisted task results.
+	TraceID     string                `json:"-"`
+	ReadViews   GCReadViewDiagnostics `json:"-"`
+	FileChanges GCFileChanges         `json:"-"`
+
 	TenantID                     string        `json:"tenant_id"`
 	ManifestVersion              int64         `json:"manifest_version"`
 	DeletedSnapshots             int           `json:"deleted_snapshots"`
 	DeletedDeadLetters           int           `json:"deleted_deadletters"`
+	DeletedIngestReceipts        int           `json:"deleted_ingest_receipts"`
 	DeletedTasks                 int           `json:"deleted_tasks"`
 	DeletedTaskResults           int           `json:"deleted_task_results"`
 	DeletedImportSources         int           `json:"deleted_import_sources"`
 	DeletedIndexTasks            int           `json:"deleted_index_tasks"`
 	DeletedEntityRecords         int           `json:"deleted_entity_records"`
+	DeletedIndexObjects          int           `json:"deleted_index_objects"`
 	DeletedCoordinatorManifests  int           `json:"deleted_coordinator_manifests"`
 	DeletedWriteContexts         int           `json:"deleted_write_contexts"`
 	ReaderWatermarkVersion       int64         `json:"reader_watermark_version,omitempty"`
@@ -55,31 +73,35 @@ type GCReport struct {
 	CommitCleanup                CleanupReport `json:"commit_cleanup"`
 	DeletedKeys                  []string      `json:"deleted_keys,omitempty"`
 	Checkpoint                   GCCheckpoint  `json:"checkpoint,omitempty"`
+	listing                      *gcListingRequest
+	indexCleanupErr              error
 }
 
 type GCCheckpoint struct {
-	Cursor          string   `json:"cursor,omitempty"`
-	NextCursor      string   `json:"next_cursor,omitempty"`
-	LastKey         string   `json:"last_key,omitempty"`
-	ScannedPrefixes []string `json:"scanned_prefixes,omitempty"`
-	ScannedKeys     int      `json:"scanned_keys,omitempty"`
-	DeferredFiles   int      `json:"deferred_files,omitempty"`
-	SkippedByCursor int      `json:"skipped_by_cursor,omitempty"`
-	DeletedKeys     []string `json:"deleted_keys,omitempty"`
-	PlannedKeys     []string `json:"planned_keys,omitempty"`
-	FailedKeys      []string `json:"failed_keys,omitempty"`
-	Deleted         int      `json:"deleted,omitempty"`
-	Planned         int      `json:"planned,omitempty"`
-	MaxDeletes      int      `json:"max_deletes,omitempty"`
-	DryRun          bool     `json:"dry_run,omitempty"`
-	Paused          bool     `json:"paused,omitempty"`
-	Completed       bool     `json:"completed"`
+	ObjectsByKind       GCObjectCounts     `json:"-"`
+	Cursor              string             `json:"cursor,omitempty"`
+	NextCursor          string             `json:"next_cursor,omitempty"`
+	LastKey             string             `json:"last_key,omitempty"`
+	ScannedPrefixes     []string           `json:"scanned_prefixes,omitempty"`
+	ScannedKeys         int                `json:"scanned_keys,omitempty"`
+	VisitedObjects      int                `json:"visited_objects,omitempty"`
+	DeferredFiles       int                `json:"deferred_files,omitempty"`
+	DeferredReadViews   int                `json:"deferred_read_views,omitempty"`
+	DeferredRootChanges int                `json:"deferred_root_changes,omitempty"`
+	ReadViewBarrier     *GCReadViewBarrier `json:"-"`
+	SkippedByCursor     int                `json:"skipped_by_cursor,omitempty"`
+	DeletedKeys         []string           `json:"deleted_keys,omitempty"`
+	PlannedKeys         []string           `json:"planned_keys,omitempty"`
+	FailedKeys          []string           `json:"failed_keys,omitempty"`
+	Deleted             int                `json:"deleted,omitempty"`
+	Planned             int                `json:"planned,omitempty"`
+	MaxDeletes          int                `json:"max_deletes,omitempty"`
+	DryRun              bool               `json:"dry_run,omitempty"`
+	Paused              bool               `json:"paused,omitempty"`
+	Completed           bool               `json:"completed"`
 }
 
 func (s *TenantStore) runGCBatch(ctx context.Context, tenantID string, options GCOptions) (report GCReport, err error) {
-	if !options.listBefore.IsZero() {
-		ctx = context.WithValue(ctx, fileListBeforeKey{}, options.listBefore)
-	}
 	localFiles := s.localFileStore()
 	batchedDeletes := false
 	// Flush delete-directory barriers and prune empty parents AFTER releasing
@@ -151,8 +173,9 @@ func (s *TenantStore) runGCBatch(ctx context.Context, tenantID string, options G
 	finish := func(err error) (GCReport, error) {
 		sort.Strings(report.DeletedKeys)
 		report.Checkpoint = checkpoint.result()
+		report.listing = checkpoint.listing
 		if gcPaused(err) {
-			if indexErr != nil {
+			if indexErr != nil && report.listing == nil {
 				report.Checkpoint.Completed = false
 				return report, indexErr
 			}
@@ -173,12 +196,19 @@ func (s *TenantStore) runGCBatch(ctx context.Context, tenantID string, options G
 		report.IndexCleanupAttempt = true
 		before := len(checkpoint.checkpoint.DeletedKeys)
 		err := s.cleanupIndexOrphansLocked(ctx, tenantID, checkpoint, &report)
-		report.DeletedKeys = append(report.DeletedKeys, checkpoint.checkpoint.DeletedKeys[before:]...)
+		deleted := checkpoint.checkpoint.DeletedKeys[before:]
+		report.DeletedKeys = append(report.DeletedKeys, deleted...)
+		for _, key := range deleted {
+			if strings.HasPrefix(key, s.tenantObjectPrefix(tenantID)+"indexes/") {
+				report.DeletedIndexObjects++
+			}
+		}
 		if err != nil {
 			if gcPaused(err) || ctx.Err() != nil {
 				return finish(errors.Join(indexErr, err))
 			}
 			report.IndexCleanupError = err.Error()
+			report.indexCleanupErr = err
 			indexErr = err
 		}
 	}
@@ -329,6 +359,10 @@ func (s *TenantStore) cleanupCommitSegmentsLocked(ctx context.Context, tenantID 
 }
 
 func (s *TenantStore) cleanupSnapshotsLocked(ctx context.Context, tenantID string, manifest Manifest, keepSnapshots int, checkpoint *gcCheckpointRunner) (int, []string, error) {
+	optionsCursor, reportCursor := checkpoint.options.CheckpointCursor, checkpoint.checkpoint.Cursor
+	defer func() {
+		checkpoint.options.CheckpointCursor, checkpoint.checkpoint.Cursor = optionsCursor, reportCursor
+	}()
 	if keepSnapshots < 1 {
 		keepSnapshots = 1
 	}
@@ -347,7 +381,7 @@ func (s *TenantStore) cleanupSnapshotsLocked(ctx context.Context, tenantID strin
 		if err != nil {
 			return deleted, keys, err
 		}
-		removed, err := checkpoint.deleteKeyIgnoringCursor(ctx, s.Objects, s.snapshotKey(tenantID, version))
+		removed, err := checkpoint.deleteExistingKeyIgnoringCursor(ctx, s.Objects, s.snapshotKey(tenantID, version))
 		if err != nil {
 			return deleted, keys, err
 		}
@@ -359,8 +393,10 @@ func (s *TenantStore) cleanupSnapshotsLocked(ctx context.Context, tenantID strin
 			return deleted, keys, errGCPaused
 		}
 		pageCursor = s.snapshotKey(tenantID, version)
-		checkpoint.options.CheckpointCursor = pageCursor
-		checkpoint.checkpoint.Cursor = pageCursor
+		// The group cursor orders children before their flat anchor. Once the
+		// group is finished, resume the flat traversal even when its candidate
+		// page is already cached (and no listing handoff rebases the cursor).
+		checkpoint.options.CheckpointCursor, checkpoint.checkpoint.Cursor = pageCursor, pageCursor
 	} else {
 		var skip bool
 		pageCursor, skip = checkpoint.pageCursor(prefix)
@@ -380,7 +416,18 @@ func (s *TenantStore) cleanupSnapshotsLocked(ctx context.Context, tenantID strin
 		if err := ctx.Err(); err != nil {
 			return deleted, keys, err
 		}
-		objects, pageNext, err := listObjectPage(ctx, s.Objects, prefix, listCursor, pageLimit)
+		var objects []ObjectInfo
+		var pageNext string
+		var err error
+		if checkpoint.options.deferListings {
+			objects, pageNext, err = checkpoint.loadListing(ctx, s.Objects, prefix, listCursor, pageLimit)
+			if page, ok := checkpoint.options.listings[prefix]; ok && err == nil && listCursor > page.after && pageNext != "" && len(objects) <= keepSnapshots {
+				delete(checkpoint.options.listings, prefix)
+				objects, pageNext, err = checkpoint.loadListing(ctx, s.Objects, prefix, listCursor, pageLimit)
+			}
+		} else {
+			objects, pageNext, err = listObjectPage(ctx, s.Objects, prefix, listCursor, pageLimit)
+		}
 		if err != nil {
 			return deleted, keys, err
 		}
@@ -408,10 +455,10 @@ func (s *TenantStore) cleanupSnapshotsLocked(ctx context.Context, tenantID strin
 			continue
 		}
 		shardedKeys, err := s.deleteShardedSnapshotVersionObjectsLocked(ctx, tenantID, item.Version, checkpoint)
+		keys = append(keys, shardedKeys...)
 		if err != nil {
 			return deleted, keys, err
 		}
-		keys = append(keys, shardedKeys...)
 		removedSnapshot, err := checkpoint.deleteKey(ctx, s.Objects, item.Key)
 		if err != nil {
 			return deleted, keys, err
@@ -476,62 +523,6 @@ func shardedSnapshotVersionFromCursor(snapshotPrefix string, cursor string) (int
 	}
 	version, err := strconv.ParseInt(rest, 10, 64)
 	return version, err == nil && version >= 0
-}
-
-func (s *TenantStore) cleanupDeadLettersLocked(ctx context.Context, tenantID string, maxAge time.Duration, checkpoint *gcCheckpointRunner) (int, []string, error) {
-	prefix := s.tenantObjectPrefix(tenantID) + "ingest/"
-	objects, next, skip, err := checkpoint.listPage(ctx, s.Objects, prefix)
-	if err != nil {
-		return 0, nil, err
-	}
-	if skip {
-		return 0, nil, nil
-	}
-	cutoff := mutationTime(ctx).Add(-maxAge)
-	deleted := 0
-	keys := make([]string, 0)
-	for _, object := range objects {
-		if err := checkpoint.visit(object); err != nil {
-			return deleted, keys, err
-		}
-		if !strings.Contains(object.Key, "/deadletters/") || !strings.HasSuffix(object.Key, ".parquet") {
-			continue
-		}
-		var letter DeadLetter
-		data, err := s.Objects.Get(ctx, object.Key)
-		if errors.Is(err, ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return deleted, keys, err
-		}
-		if !isParquetBytes(data) {
-			continue
-		}
-		letter, err = decodeParquetDeadLetter(ctx, data)
-		if err != nil {
-			continue
-		}
-		updated := letter.UpdatedAt
-		if updated.IsZero() {
-			updated = letter.CreatedAt
-		}
-		if updated.IsZero() || updated.After(cutoff) {
-			continue
-		}
-		removed, err := checkpoint.deleteKey(ctx, s.Objects, object.Key)
-		if err != nil {
-			return deleted, keys, err
-		}
-		if removed {
-			deleted++
-			keys = append(keys, object.Key)
-		}
-	}
-	if err := checkpoint.pauseAfterPage(next); err != nil {
-		return deleted, keys, err
-	}
-	return deleted, keys, nil
 }
 
 func (s *TenantStore) cleanupEntityRecordsLocked(ctx context.Context, tenantID string, checkpoint *gcCheckpointRunner) (int, []string, error) {
@@ -828,4 +819,56 @@ func (s *TenantStore) cleanupShardedSnapshotOrphansLocked(ctx context.Context, t
 		}
 	}
 	return keys, checkpoint.pauseAfterPage(next)
+}
+
+func (s *TenantStore) cleanupDeadLettersLocked(ctx context.Context, tenantID string, maxAge time.Duration, checkpoint *gcCheckpointRunner) (int, []string, error) {
+	prefix := s.tenantObjectPrefix(tenantID) + "ingest/"
+	objects, next, skip, err := checkpoint.listPage(ctx, s.Objects, prefix)
+	if err != nil {
+		return 0, nil, err
+	}
+	if skip {
+		return 0, nil, nil
+	}
+	cutoff := mutationTime(ctx).Add(-maxAge)
+	deleted := 0
+	keys := make([]string, 0)
+	for _, object := range objects {
+		if err := checkpoint.visit(object); err != nil {
+			return deleted, keys, err
+		}
+		if !strings.Contains(object.Key, "/deadletters/") || !strings.HasSuffix(object.Key, ".parquet") {
+			continue
+		}
+		data, err := s.Objects.Get(ctx, object.Key)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return deleted, keys, err
+		}
+		if !isParquetBytes(data) {
+			continue
+		}
+		letter, err := decodeParquetDeadLetter(ctx, data)
+		if err != nil {
+			continue
+		}
+		updated := letter.UpdatedAt
+		if updated.IsZero() {
+			updated = letter.CreatedAt
+		}
+		if updated.IsZero() || updated.After(cutoff) {
+			continue
+		}
+		removed, err := checkpoint.deleteKey(ctx, s.Objects, object.Key)
+		if err != nil {
+			return deleted, keys, err
+		}
+		if removed {
+			deleted++
+			keys = append(keys, object.Key)
+		}
+	}
+	return deleted, keys, checkpoint.pauseAfterPage(next)
 }

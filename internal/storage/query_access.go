@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/query"
@@ -58,7 +59,9 @@ func (s *TenantStore) SelectQueryRead(ctx context.Context, tenant string, reques
 		trace.SpanFromContext(ctx).SetAttributes(attribute.Bool("graphdb.query.lazy_suppressed", true))
 		return options, version, false
 	}
-	return options, version, ok && version >= minVersion && query.SupportsLazyRead(request, options.PlannerStats)
+	eligible := ok && version >= minVersion && query.SupportsLazyRead(request, options.PlannerStats)
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Bool("graphdb.query.lazy_eligible", eligible))
+	return options, version, eligible
 }
 
 func (s *TenantStore) QueryOptions(
@@ -72,6 +75,12 @@ func (s *TenantStore) QueryOptions(
 		expectedVersion = 0
 	}
 	catalog, err := s.QueryCatalog(ctx, tenantID, expectedVersion)
+	if errors.Is(err, ErrNotFound) && expectedVersion > 0 {
+		catalog, err = s.SnapshotIndexCatalogAtVersion(ctx, tenantID, expectedVersion)
+		if err == nil {
+			trace.SpanFromContext(ctx).SetAttributes(attribute.String("graphdb.query.lazy_catalog_source", "snapshot_catalog"), attribute.Int64("graphdb.query.lazy_catalog_version", catalog.Version))
+		}
+	}
 	if err != nil || catalog.Version <= 0 || catalog.Version > maxVersion {
 		return query.ExecuteOptions{}, 0, false
 	}

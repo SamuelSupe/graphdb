@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"testing"
 	"time"
@@ -11,8 +12,12 @@ import (
 )
 
 func TestPreparedMaintenanceRejectsSupersededGraphAndPublishesCurrent(t *testing.T) {
-	for _, kind := range []string{TaskTypeCompact, TaskTypeIndexRebuild} {
-		t.Run(kind, func(t *testing.T) {
+	for _, tc := range []struct {
+		kind string
+		flat bool
+	}{{TaskTypeCompact, false}, {TaskTypeIndexRebuild, false}, {TaskTypeCompact, true}, {TaskTypeIndexRebuild, true}} {
+		t.Run(fmt.Sprintf("%s/flat=%v", tc.kind, tc.flat), func(t *testing.T) {
+			kind := tc.kind
 			ctx := ReplicatedContext(context.Background(), "maintenance", time.Now().UTC())
 			files, err := OpenFileStore(t.TempDir())
 			if err != nil {
@@ -20,6 +25,7 @@ func TestPreparedMaintenanceRejectsSupersededGraphAndPublishesCurrent(t *testing
 			}
 			defer files.Close()
 			store := NewTenantStore(files, "test")
+			store.WriteIndexFlatLayout = tc.flat
 			defer store.ShutdownTasks(context.Background())
 			if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host", Fields: graph.Fields{"revision": "first"}}}}, CommitOptions{}); err != nil {
 				t.Fatal(err)
@@ -32,6 +38,7 @@ func TestPreparedMaintenanceRejectsSupersededGraphAndPublishesCurrent(t *testing
 			if err != nil {
 				t.Fatal(err)
 			}
+			defer source.Close()
 			replicaFiles, err := OpenFileStore(t.TempDir())
 			if err != nil {
 				t.Fatal(err)
@@ -60,8 +67,22 @@ func TestPreparedMaintenanceRejectsSupersededGraphAndPublishesCurrent(t *testing
 				source.Close()
 				t.Fatal(err)
 			}
+			defer input.Close()
 			if _, err := replica.PublishReplicatedMaintenance(ctx, "tenant-a", task.ID, input, 32<<20); err != nil {
 				t.Fatal(err)
+			}
+			if kind == TaskTypeIndexRebuild {
+				catalog, err := replica.GetIndexCatalog(ctx, "tenant-a")
+				if err != nil || len(catalog.EntityPages) == 0 {
+					t.Fatalf("prepared maintenance catalog: %+v %v", catalog, err)
+				}
+				for _, page := range catalog.EntityPages {
+					for _, object := range page.Objects {
+						if flat := logicalParquetObjectKey(object.Key) != object.Key; flat != tc.flat {
+							t.Fatalf("prepared maintenance lost flat layout: %s", object.Key)
+						}
+					}
+				}
 			}
 			captured, manifest, err := replica.Load(ctx, "tenant-a")
 			if err != nil || manifest.Version != 1 || captured.Entities.Len() != 1 {

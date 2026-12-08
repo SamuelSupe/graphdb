@@ -71,6 +71,21 @@ func TestFileStoreReclaimsEmptyParentsWithConcurrentWrites(t *testing.T) {
 		})
 	}
 	workers.Wait()
+	// Busy writers can defer optional parent pruning. Subsequent GC passes
+	// drain the bounded retry set even when no new objects were deleted.
+	retryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for {
+		if err := files.pruneEmptyObjectParents(retryCtx, nil); err != nil {
+			t.Fatal(err)
+		}
+		files.runtime.mu.Lock()
+		pending := len(files.runtime.pendingPrunes)
+		files.runtime.mu.Unlock()
+		if pending == 0 {
+			break
+		}
+	}
 	if _, err := os.Stat(filepath.Join(root, "objects")); !os.IsNotExist(err) {
 		t.Fatalf("empty object tree retained: %v", err)
 	}
@@ -82,7 +97,7 @@ func TestFileStoreReclaimsEmptyParentsWithConcurrentWrites(t *testing.T) {
 	}
 }
 
-func TestFileStoreStartupReclaimsLegacyGarbage(t *testing.T) {
+func TestFileStoreOfflineCleanupReclaimsLegacyGarbage(t *testing.T) {
 	root := t.TempDir()
 	outside := t.TempDir()
 	for _, dir := range []string{"objects/old/empty", "objects/current", ".graphdb-raft/empty", ".maintenance-kept/empty"} {
@@ -111,6 +126,9 @@ func TestFileStoreStartupReclaimsLegacyGarbage(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer files.Close()
+	if err := cleanAbandonedObjectFiles(context.Background(), root, nil); err != nil {
+		t.Fatal(err)
+	}
 	for _, key := range []string{"objects/old", ".tmp-probe-456"} {
 		if _, err := os.Lstat(filepath.Join(root, key)); !os.IsNotExist(err) {
 			t.Fatalf("garbage retained %s: %v", key, err)

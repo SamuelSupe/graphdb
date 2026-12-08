@@ -139,7 +139,8 @@ func checkAvailableDiskSpace(status DiskSpaceStatus, additionalBytes int64, acce
 	minimum := status.MinimumFreeBytes
 	minimumInodes := status.MinimumFreeInodes
 	// Accepted work can consume the admission reserve to reach a durable terminal
-	// result. New requests and maintenance builds cannot consume that reserve.
+	// result. Compaction has a separate, inode-only recovery reservation; other
+	// maintenance builds and new requests cannot consume this reserve.
 	if accepted {
 		minimum = min(minimum, 64<<20)
 		minimumInodes = min(minimumInodes, 64)
@@ -193,6 +194,14 @@ func (s *TenantStore) CheckTaskDiskSpace(ctx context.Context, task Task) error {
 	switch task.Type {
 	case TaskTypeGC, TaskTypeReplayDeadLetter:
 		return nil
+	case TaskTypeCompact:
+		if err := ValidateTenantID(task.TenantID); err != nil {
+			return err
+		}
+		// The build checks its actual input graph before writing snapshots. Do
+		// not scan historical tenant objects just to admit recovery compaction.
+		_, err := files.admitCompactionDiskSpace(ctx, 8<<20, compactionFixedInodes, false)
+		return err
 	case TaskTypeRepair:
 		if !boolTaskParam(task.Params, "apply") {
 			return nil

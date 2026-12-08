@@ -9,7 +9,7 @@ import (
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
 
-func (s *TenantStore) decorateIndexCatalog(catalog *IndexCatalog, tenantID string) {
+func (s parquetIndexLayout) decorateIndexCatalog(catalog *IndexCatalog, tenantID string) {
 	for i := range catalog.Indexes {
 		index := &catalog.Indexes[i]
 		index.Format = IndexFormatParquet

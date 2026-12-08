@@ -13,18 +13,19 @@ import (
 
 type blockingReverseCatalogStore struct {
 	ObjectStore
-	release chan struct{}
-	started chan struct{}
-	once    sync.Once
-	calls   atomic.Int64
+	release   chan struct{}
+	started   chan struct{}
+	once      sync.Once
+	calls     atomic.Int64
+	firstOnly bool
 }
 
 func (s *blockingReverseCatalogStore) GetWithMeta(
 	ctx context.Context,
 	key string,
 ) ([]byte, ObjectMeta, error) {
-	if strings.Contains(key, "/reverse-index/catalog.json") {
-		s.calls.Add(1)
+	data, meta, err := s.ObjectStore.GetWithMeta(ctx, key)
+	if strings.Contains(key, "/reverse-index/catalog.json") && (s.calls.Add(1) == 1 || !s.firstOnly) {
 		s.once.Do(func() { close(s.started) })
 		select {
 		case <-s.release:
@@ -32,7 +33,62 @@ func (s *blockingReverseCatalogStore) GetWithMeta(
 			return nil, ObjectMeta{}, ctx.Err()
 		}
 	}
-	return s.ObjectStore.GetWithMeta(ctx, key)
+	return data, meta, err
+}
+
+func TestReverseIndexCatalogReadAcrossTenantReplacement(t *testing.T) {
+	const tenant = "tenant-a"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	base := NewMemoryStore()
+	objects := &blockingReverseCatalogStore{
+		ObjectStore: base, firstOnly: true, release: make(chan struct{}), started: make(chan struct{}),
+	}
+	release := sync.OnceFunc(func() { close(objects.release) })
+	defer release()
+	store := NewTenantStore(objects, "test")
+	writeCatalog := func(updated time.Time) {
+		t.Helper()
+		data, err := json.Marshal(ReverseIndexCatalog{
+			LayoutVersion: reverseIndexLayoutVersion, TenantID: tenant, Version: 4, UpdatedAt: updated,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := base.Put(ctx, store.reverseIndexCatalogKey(tenant), data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original := time.Unix(100, 0).UTC()
+	restored := original.Add(time.Hour)
+	writeCatalog(original)
+	type readResult struct {
+		catalog ReverseIndexCatalog
+		err     error
+	}
+	first := make(chan readResult, 1)
+	go func() {
+		catalog, err := store.GetReverseIndexCatalog(ctx, tenant, 4)
+		first <- readResult{catalog, err}
+	}()
+	select {
+	case <-objects.started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// Overwrite restore invalidates both catalogs. The graph version can
+	// match the old one even when the restored data is different.
+	writeCatalog(restored)
+	store.deleteCachedIndexCatalog(tenant)
+	current, err := store.GetReverseIndexCatalog(ctx, tenant, 4)
+	if err != nil || !current.UpdatedAt.Equal(restored) {
+		t.Fatalf("new read joined obsolete catalog load: updated=%s err=%v", current.UpdatedAt, err)
+	}
+	release()
+	got := <-first
+	if got.err != nil || !got.catalog.UpdatedAt.Equal(restored) {
+		t.Fatalf("in-flight read used obsolete catalog: updated=%s err=%v", got.catalog.UpdatedAt, got.err)
+	}
 }
 
 func TestReverseIndexCatalogConcurrentMissSharesObjectRead(t *testing.T) {

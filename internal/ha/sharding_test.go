@@ -33,6 +33,9 @@ func TestHAShardPersistedChunkFailureStopsReplicaUntilReplay(t *testing.T) {
 			app := group.nodes[leader].cluster.App
 			objects := storage.NewMemoryStore()
 			source := storage.NewTenantStore(objects, "graphdb")
+			if _, err := source.CreateTenant(ctx, "tenant-a", storage.TenantCreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := source.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:source", Kind: "host"}}}, storage.CommitOptions{}); err != nil {
 				t.Fatal(err)
 			}
@@ -168,10 +171,13 @@ func TestHAShardRejectsInvalidGraphTransferWithoutStoppingReplicas(t *testing.T)
 			t.Fatalf("%s status want %d: %s", input.Operation, want, result)
 		}
 	}
-	for _, failure := range []string{"missing-commit", "malformed-manifest", "malformed-index", "wrong-checksum", "wrong-install-size", "missing-stage", "legacy-staging"} {
+	for _, failure := range []string{"missing-commit", "missing-metadata", "malformed-manifest", "malformed-index", "wrong-checksum", "wrong-install-size", "missing-stage", "legacy-staging"} {
 		tenant, move := "tenant-"+failure, "move-"+failure
 		objects := storage.NewMemoryStore()
 		source := storage.NewTenantStore(objects, "graphdb")
+		if _, err := source.CreateTenant(ctx, tenant, storage.TenantCreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
 		manifest, err := source.Commit(ctx, tenant, graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:source", Kind: "host"}}}, storage.CommitOptions{})
 		if err != nil {
 			t.Fatal(err)
@@ -183,6 +189,9 @@ func TestHAShardRejectsInvalidGraphTransferWithoutStoppingReplicas(t *testing.T)
 		transfer := sharding.Transfer{Tenant: tenant, MoveID: move}
 		for _, item := range listed {
 			if failure == "missing-commit" && item.Key == manifest.CommitKeys[0] {
+				continue
+			}
+			if failure == "missing-metadata" && strings.HasSuffix(item.Key, "/metadata.parquet") {
 				continue
 			}
 			data, err := objects.Get(ctx, item.Key)
@@ -290,33 +299,44 @@ func TestHAShardRejectsInvalidGraphTransferWithoutStoppingReplicas(t *testing.T)
 	}
 }
 
-func TestHAShardExportRejectsMissingPublishedCommit(t *testing.T) {
-	ctx := context.Background()
-	files := storage.NewFileStore(t.TempDir())
-	store := storage.NewTenantStore(files, "graphdb")
-	manifest, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:source", Kind: "host"}}}, storage.CommitOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	app := &Application{Files: files, Store: store, MaxSnapshotBytes: 8 << 20}
-	action := sharding.Action{Tenant: "tenant-a", MoveID: "move-corrupt", Epoch: 1}
-	owner, _ := json.Marshal(sharding.Ownership{State: "frozen", Epoch: 1, MoveID: action.MoveID})
-	if err := files.Put(ctx, app.ownershipKey(action.Tenant), owner); err != nil {
-		t.Fatal(err)
-	}
-	if err := files.Delete(ctx, manifest.CommitKeys[0]); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := app.tenantTransfer(ctx, action.Tenant, action.MoveID, action.Epoch); err == nil {
-		t.Error("legacy export accepted a missing published commit")
-	}
-	cluster := &Cluster{App: app}
-	exported, err := cluster.buildTenantExport(ctx, action)
-	if exported != nil {
-		exported.close()
-	}
-	if err == nil {
-		t.Fatal("chunked export accepted a missing published commit")
+func TestHAShardExportRejectsMissingRequiredObjects(t *testing.T) {
+	for _, missing := range []string{"commit", "metadata"} {
+		t.Run(missing, func(t *testing.T) {
+			ctx := context.Background()
+			files := storage.NewFileStore(t.TempDir())
+			store := storage.NewTenantStore(files, "graphdb")
+			if _, err := store.CreateTenant(ctx, "tenant-a", storage.TenantCreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			manifest, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:source", Kind: "host"}}}, storage.CommitOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			app := &Application{Files: files, Store: store, MaxSnapshotBytes: 8 << 20}
+			action := sharding.Action{Tenant: "tenant-a", MoveID: "move-corrupt", Epoch: 1}
+			owner, _ := json.Marshal(sharding.Ownership{State: "frozen", Epoch: 1, MoveID: action.MoveID})
+			if err := files.Put(ctx, app.ownershipKey(action.Tenant), owner); err != nil {
+				t.Fatal(err)
+			}
+			missingKey := manifest.CommitKeys[0]
+			if missing == "metadata" {
+				missingKey = "graphdb/tenants/tenant-a/metadata.parquet"
+			}
+			if err := files.Delete(ctx, missingKey); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := app.tenantTransfer(ctx, action.Tenant, action.MoveID, action.Epoch); err == nil {
+				t.Error("legacy export accepted a missing required object")
+			}
+			cluster := &Cluster{App: app}
+			exported, err := cluster.buildTenantExport(ctx, action)
+			if exported != nil {
+				exported.close()
+			}
+			if err == nil {
+				t.Fatal("chunked export accepted a missing required object")
+			}
+		})
 	}
 }
 
@@ -351,14 +371,19 @@ func TestHAShardSlowExportDoesNotHoldControlLock(t *testing.T) {
 			t.Fatalf("%s: %s %v", operation, result, err)
 		}
 		if operation == "own" {
-			request := httptest.NewRequest(http.MethodPost, "/v1/commits", strings.NewReader(`{"mutations":{"upsert_entities":[{"id":"host:export","kind":"host"}]}}`)).WithContext(ctx)
-			request.Header.Set("Content-Type", "application/json")
-			request.Header.Set("X-Tenant-ID", action.Tenant)
-			request.Header.Set(sharding.EpochHeader, "1")
-			written := httptest.NewRecorder()
-			group.nodes[leader].handler.ServeHTTP(written, request)
-			if written.Code != http.StatusOK {
-				t.Fatalf("seed export: %d %s", written.Code, written.Body.String())
+			for _, input := range []struct{ path, body string }{
+				{"/v1/tenants", `{"tenant_id":"tenant-a"}`},
+				{"/v1/commits", `{"mutations":{"upsert_entities":[{"id":"host:export","kind":"host"}]}}`},
+			} {
+				request := httptest.NewRequest(http.MethodPost, input.path, strings.NewReader(input.body)).WithContext(ctx)
+				request.Header.Set("Content-Type", "application/json")
+				request.Header.Set("X-Tenant-ID", action.Tenant)
+				request.Header.Set(sharding.EpochHeader, "1")
+				written := httptest.NewRecorder()
+				group.nodes[leader].handler.ServeHTTP(written, request)
+				if written.Code != http.StatusOK {
+					t.Fatalf("seed export: %d %s", written.Code, written.Body.String())
+				}
 			}
 		}
 	}

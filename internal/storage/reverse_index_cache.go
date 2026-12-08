@@ -34,12 +34,7 @@ func (s *TenantStore) getReverseIndexCatalogForWriteWithMeta(
 	if catalog, meta, ok := s.getCachedReverseIndexCatalog(tenantID); ok {
 		return catalog, meta, nil
 	}
-	catalog, meta, err := s.getReverseIndexCatalogWithMeta(ctx, tenantID)
-	if err != nil {
-		return ReverseIndexCatalog{}, meta, err
-	}
-	s.setCachedReverseIndexCatalog(tenantID, catalog, meta)
-	return catalog, meta, nil
+	return s.loadReverseIndexCatalogMode(ctx, tenantID, true)
 }
 
 func (s *TenantStore) getCachedReverseIndexCatalogLocked(
@@ -57,8 +52,17 @@ func (s *TenantStore) loadReverseIndexCatalog(
 	ctx context.Context,
 	tenantID string,
 ) (ReverseIndexCatalog, ObjectMeta, error) {
+	return s.loadReverseIndexCatalogMode(ctx, tenantID, false)
+}
+
+func (s *TenantStore) loadReverseIndexCatalogMode(
+	ctx context.Context,
+	tenantID string,
+	forceRefresh bool,
+) (ReverseIndexCatalog, ObjectMeta, error) {
 	return loadSingleflightCatalog(s, ctx, tenantID, catalogSingleflightOps[ReverseIndexCatalog]{
 		abortMessage: "reverse index catalog load aborted",
+		forceRefresh: forceRefresh,
 		getFresh:     s.getCachedReverseIndexCatalogLocked,
 		getLoads:     func() map[string]*reverseIndexCatalogLoad { return s.reverseIndexCatalogLoads },
 		setLoads:     func(m map[string]*reverseIndexCatalogLoad) { s.reverseIndexCatalogLoads = m },
@@ -87,11 +91,15 @@ func (s *TenantStore) setCachedReverseIndexCatalog(
 	catalog ReverseIndexCatalog,
 	meta ObjectMeta,
 ) {
-	s.setReverseIndexCatalogCacheEntry(tenantID, cachedReverseIndexCatalog{
+	entry := cachedReverseIndexCatalog{
 		catalog: copyReverseIndexCatalog(catalog),
 		meta:    meta,
 		checked: time.Now(),
-	})
+	}
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	s.bumpReverseIndexCatalogGenerationLocked(tenantID)
+	s.setReverseIndexCatalogCacheEntryLocked(tenantID, entry)
 }
 
 func (s *TenantStore) setReverseIndexCatalogCacheEntry(
@@ -128,4 +136,9 @@ func copyReverseIndexCatalog(
 			append([]IndexObject(nil), catalog.EdgeShards[i].Objects...)
 	}
 	return catalog
+}
+
+func (s *TenantStore) invalidateReverseIndexCatalogLocked(tenantID string) {
+	delete(s.reverseIndexCatalogCache, tenantID)
+	delete(s.reverseIndexCatalogLoads, tenantID)
 }

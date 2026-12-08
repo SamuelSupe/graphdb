@@ -76,11 +76,13 @@ func (e cacheEntry) lastAccessTime() time.Time {
 }
 
 type cacheLoad struct {
-	done      chan struct{}
-	err       error
-	uncached  cacheEntry
-	bypass    bool
-	published *cacheEntry
+	result     cacheEntry
+	hasResult  bool
+	generation uint64
+	done       chan struct{}
+	err        error
+	bypass     bool
+	published  *cacheEntry
 
 	minVersion           int64
 	phaseCtx             context.Context
@@ -106,7 +108,7 @@ type ReaderCacheStatus struct {
 
 func NewReaderCache(store *TenantStore, ttl time.Duration) *ReaderCache {
 	if ttl <= 0 {
-		ttl = 2 * time.Second
+		ttl = 15 * time.Second
 	}
 	cache := &ReaderCache{
 		Store:            store,
@@ -262,10 +264,10 @@ func (c *ReaderCache) load(ctx context.Context, tenantID string, minVersion int6
 			return nil, Manifest{}, err
 		}
 		if !acquired {
-			if load.bypass && load.uncached.manifest.Version >= minVersion {
-				c.recordCache(tenantID, "miss_uncached")
-				c.recordVisible(tenantID, load.uncached.manifest.Version)
-				return cacheEntryGraph(load.uncached, shared)
+			if result, usable, err := c.completedLoadEntry(ctx, tenantID, minVersion, load); err != nil {
+				return nil, Manifest{}, err
+			} else if usable {
+				return cacheEntryGraph(result, shared)
 			}
 			c.recordCache(tenantID, "wait")
 			continue
@@ -276,14 +278,6 @@ func (c *ReaderCache) load(ctx context.Context, tenantID string, minVersion int6
 		}
 		if done {
 			return g, manifest, nil
-		}
-		if load.bypass && load.uncached.manifest.Version >= minVersion {
-			if err := ctx.Err(); err != nil {
-				return nil, Manifest{}, err
-			}
-			c.recordCache(tenantID, "miss_uncached")
-			c.recordVisible(tenantID, load.uncached.manifest.Version)
-			return cacheEntryGraph(load.uncached, shared)
 		}
 	}
 }
@@ -394,10 +388,10 @@ func (c *ReaderCache) runAcquiredLoad(
 	if err := waitCacheLoad(ctx, load); err != nil {
 		return nil, Manifest{}, true, err
 	}
-	if load.bypass && load.uncached.manifest.Version >= minVersion {
-		c.recordCache(tenantID, "miss_uncached")
-		c.recordVisible(tenantID, load.uncached.manifest.Version)
-		g, m, err := cacheEntryGraph(load.uncached, shared)
+	if entry, ok, err := c.completedLoadEntry(ctx, tenantID, minVersion, load); err != nil {
+		return nil, Manifest{}, true, err
+	} else if ok {
+		g, m, err := cacheEntryGraph(entry, shared)
 		return g, m, true, err
 	}
 	now = time.Now()

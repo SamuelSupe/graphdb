@@ -105,3 +105,14 @@ func edgeLookupCacheKey(
 		"\x00" + spec.Shard + "\x00" + spec.ContentHash +
 		"\x00" + spec.SchemaHash
 }
+
+func copyEdgeSlice(edges []graph.Edge) []graph.Edge {
+	if len(edges) == 0 {
+		return nil
+	}
+	out := make([]graph.Edge, len(edges))
+	for i, edge := range edges {
+		out[i] = graph.CopyEdge(edge)
+	}
+	return out
+}

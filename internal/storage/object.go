@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/storage/backend"
 )
@@ -30,3 +31,5 @@ func objectContextErr(ctx context.Context) error {
 func validateObjectKey(key string) error {
 	return backend.ValidateKey(key)
 }
+
+var ErrTenantInitializing = errors.New("tenant initialization incomplete; retry the lifecycle operation")

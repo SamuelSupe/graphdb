@@ -194,13 +194,16 @@ func (b *directorySyncBarrier) drain(publicationMu *sync.Mutex, allowMissing boo
 				err := syncDir(item.dir)
 				if allowMissing && os.IsNotExist(err) {
 					// For delete barriers, a concurrently pruned/replaced directory
-					// is already gone; sync its parent so the removal is durable
-					// without permanently poisoning GC.
+					// is already gone; sync its nearest existing ancestor so removal
+					// is durable without permanently poisoning GC.
 					err = nil
-					if parent := filepath.Dir(item.dir); parent != "" && parent != item.dir {
-						if parentErr := syncDir(parent); parentErr != nil && !os.IsNotExist(parentErr) {
-							err = parentErr
+					for parent := filepath.Dir(item.dir); parent != "" && parent != item.dir; parent = filepath.Dir(parent) {
+						parentErr := syncDir(parent)
+						if os.IsNotExist(parentErr) {
+							continue
 						}
+						err = parentErr
+						break
 					}
 				}
 				item.waiter.err = err
@@ -241,4 +244,21 @@ func (b *directorySyncBarrier) drain(publicationMu *sync.Mutex, allowMissing boo
 	}
 	b.mu.Unlock()
 	return result
+}
+
+// The caller holds publicationMu and a mutation pin until this barrier is
+// registered. Cleanup can inspect the pending paths without waiting for an
+// unrelated batch's fsync; publicationMu still orders all batch publications.
+func (s *FileStore) deferBatchDirectorySync(dir string) {
+	if isIndexDirectoryPath(dir) {
+		s.runtime.pendingIndexDirectories.mark(dir)
+		return
+	}
+	s.runtime.pendingDirectories.mark(dir)
+}
+
+func (b *directorySyncBarrier) pending(dir string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.dirs[dir] != nil
 }

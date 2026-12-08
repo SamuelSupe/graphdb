@@ -45,11 +45,16 @@ type CommitOptions struct {
 	// WriteBackpressureChecked avoids repeating the full admission scan when
 	// the HTTP layer already completed it for this request.
 	WriteBackpressureChecked bool
-	directCommit             *directCommitReservation
-	collectorState           *CollectorStateUpdate
-	ingestPreconditions      []IngestPrecondition
-	ingestAcceptedAt         time.Time
-	rejectSuppressed         bool
+	// AfterPublication releases external tenant admission after a local commit
+	// is published and its index work is ordered. The caller must keep its
+	// global resource bound until CommitWithReport returns. It is not an ACK:
+	// indexes and idempotency completion still finish before returning.
+	AfterPublication    func() `json:"-"`
+	directCommit        *directCommitReservation
+	collectorState      *CollectorStateUpdate
+	ingestPreconditions []IngestPrecondition
+	ingestAcceptedAt    time.Time
+	rejectSuppressed    bool
 }
 
 // TenantStore coordinates versioned graph storage, derived indexes, backups,
@@ -64,18 +69,28 @@ type CommitOptions struct {
 //	      -> FileStore.objectLock (per-key / journal)
 //	        -> FileStore.receiptMu
 type TenantStore struct {
-	ReplicationMode  bool
-	queryMu          sync.Mutex
-	queryUnavailable map[string]queryIndexFailure
-	Objects          ObjectStore
-	files            *FileStore
-	viewsMu          sync.RWMutex
-	readViews        []*ReaderCache
-	viewGenerations  sync.Map
-	unsubscribe      func()
-	Backups          *backupstore.Repository
+	snapshotLoads           snapshotLoadGroup
+	writeCacheEvictions     uint64
+	writeCacheOversized     uint64
+	maintenanceHints        maintenanceHintQueue
+	indexGCCandidates       indexGCCandidateQueue
+	tenantCreates           map[string]chan struct{}
+	entityPageDecodes       entityPageDecodeGroup
+	TaskLogger              TaskLogger
+	SnapshotLoadConcurrency int
+	SegmentLoadConcurrency  int
+	ReplicationMode         bool
+	queryMu                 sync.Mutex
+	queryUnavailable        map[string]queryIndexFailure
+	Objects                 ObjectStore
+	files                   *FileStore
+	viewsMu                 sync.RWMutex
+	readViews               []*ReaderCache
+	viewGenerations         sync.Map
+	unsubscribe             func()
+	Backups                 *backupstore.Repository
 
-	Prefix string
+	parquetIndexLayout
 
 	objectProbeMu                 sync.Mutex
 	objectProbeActive             *objectStoreProbeCall
@@ -94,14 +109,15 @@ type TenantStore struct {
 	objectKeyCache                map[string]struct{}
 	objectKeyPrefixes             map[string]map[string]struct{}
 	objectKeyIndexed              int
-	tenantMetadataCache           map[string]cachedTenantMetadata
+	tenantMetadataCache           map[string]*cachedTenantMetadata
+	tenantMetadataStaging         bool
 	metadataRepairMu              sync.Mutex
 	metadataRepairs               map[string]bool
 	metadataRepairQueue           chan string
 	MetadataRecoveryLogger        IngestLogger
 	purgeTombstoneCache           map[string]cachedTenantPurgeTombstone
 	sourcePolicyCache             map[string]cachedSourcePolicy
-	tenantConfigCache             map[string]cachedTenantConfig
+	tenantConfigCache             map[string]*cachedTenantConfig
 	indexCatalogCache             map[string]cachedIndexCatalog
 	indexCatalogLoads             map[string]*indexCatalogLoad
 	indexCatalogGeneration        map[string]uint64
@@ -146,22 +162,21 @@ type TenantStore struct {
 	TaskPersistenceTimeout        time.Duration
 	MaxRetries                    int
 
-	MaxWriteCacheTenants   int
-	MaxMaintenanceBytes    int64
-	MaxWriteCacheBytes     int64
-	EntityPagePackMaxBytes int64
-	IndexPrefetchTimeout   time.Duration
+	MaxWriteCacheTenants int
+	MaxMaintenanceBytes  int64
+	MaxWriteCacheBytes   int64
+	IndexPrefetchTimeout time.Duration
 	// WriteIndexRangePages requires all readers upgraded; false writes the downgrade-compatible layout.
 	WriteIndexRangePages       bool
 	WriteIndexAdjacencyPages   bool
-	WriteEntityRecords         bool
 	UseEntityRecordsForRead    bool
 	MaterializeCollectorStatus bool
 	Backpressure               *WritePressure
 	backpressureObserver       BackpressureObserver
 	cacheObserver              ReaderCacheObserver
 
-	ingestBarrier func(context.Context, string) error
+	ingestBarrier   func(context.Context, string) error
+	ingestReceiptMu sync.RWMutex
 }
 
 type loadedGraph struct {
@@ -180,10 +195,16 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 	}
 	backgroundCtx, stopBackground := context.WithCancel(context.Background())
 	store := &TenantStore{
-		backgroundCtx: backgroundCtx, stopBackground: stopBackground,
-		Objects:                       objects,
-		files:                         exclusiveFileStore(objects),
-		Prefix:                        cleanPrefix(prefix),
+		SnapshotLoadConcurrency: 8,
+		SegmentLoadConcurrency:  8,
+		backgroundCtx:           backgroundCtx, stopBackground: stopBackground,
+		Objects: objects,
+		files:   exclusiveFileStore(objects),
+		parquetIndexLayout: parquetIndexLayout{
+			Prefix:                 cleanPrefix(prefix),
+			WriteEntityRecords:     true,
+			EntityPagePackMaxBytes: defaultEntityPagePackMaxBytes,
+		},
 		tenantLocks:                   map[string]*tenantLock{},
 		writeCache:                    map[string]loadedGraph{},
 		writerLeaseCache:              map[string]cachedWriterLease{},
@@ -192,10 +213,10 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		readerHeartbeatCache:          map[string]cachedReaderHeartbeat{},
 		objectKeyCache:                map[string]struct{}{},
 		objectKeyPrefixes:             map[string]map[string]struct{}{},
-		tenantMetadataCache:           map[string]cachedTenantMetadata{},
+		tenantMetadataCache:           map[string]*cachedTenantMetadata{},
 		purgeTombstoneCache:           map[string]cachedTenantPurgeTombstone{},
 		sourcePolicyCache:             map[string]cachedSourcePolicy{},
-		tenantConfigCache:             map[string]cachedTenantConfig{},
+		tenantConfigCache:             map[string]*cachedTenantConfig{},
 		indexCatalogCache:             map[string]cachedIndexCatalog{},
 		indexCatalogLoads:             map[string]*indexCatalogLoad{},
 		indexCatalogGeneration:        map[string]uint64{},
@@ -216,7 +237,7 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		taskQueueSlots:                make(chan struct{}, defaultTaskQueueLimit),
 		taskExecutionSlots:            make(chan struct{}, defaultTaskExecutionLimit),
 		taskBackupSlots:               make(chan struct{}, 2),
-		taskResidentSlots:             make(chan struct{}, defaultTaskExecutionLimit),
+		taskResidentSlots:             make(chan struct{}, defaultTaskResidentLimit),
 		taskTenantSlots:               newTaskTenantSlots(defaultTaskTenantStripes),
 		InstanceID:                    instanceID,
 		ReaderID:                      instanceID,
@@ -224,13 +245,11 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		TaskPersistenceTimeout:        10 * time.Second,
 		MaxRetries:                    3,
 
-		MaxWriteCacheTenants:       64,
+		MaxWriteCacheTenants:       128,
 		MaxWriteCacheBytes:         512 * 1024 * 1024,
 		MaxMaintenanceBytes:        defaultMaintenanceBytes,
-		maintenance:                &maintenanceResources{builds: make(chan struct{}, 2), encodes: make(chan struct{}, indexWriteConcurrency)},
-		EntityPagePackMaxBytes:     defaultEntityPagePackMaxBytes,
+		maintenance:                &maintenanceResources{builds: make(chan struct{}, defaultMaintenanceBuildConcurrent), encodes: make(chan struct{}, indexWriteConcurrency)},
 		IndexPrefetchTimeout:       defaultIndexObjectPrefetchTimeout,
-		WriteEntityRecords:         true,
 		MaterializeCollectorStatus: true,
 	}
 	if files, ok := unwrapTenantMigrationStore(objects).(*FileStore); ok {
@@ -241,6 +260,7 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 	return store
 }
 
+// InitTenant publishes lifecycle metadata through the fenced manifest guard.
 func (s *TenantStore) InitTenant(ctx context.Context, tenantID string) (Manifest, error) {
 	if err := ValidateTenantID(tenantID); err != nil {
 		return Manifest{}, err
@@ -332,6 +352,13 @@ func (s *TenantStore) Compact(ctx context.Context, tenantID string) (Manifest, e
 		return Manifest{}, err
 	}
 	defer releaseMemory()
+	if !alreadyCompacted {
+		releaseDisk, err := s.reserveCompactionDiskSpace(ctx, tenantID, g)
+		if err != nil {
+			return Manifest{}, err
+		}
+		defer releaseDisk()
+	}
 	var snapshotCatalog ShardedSnapshotCatalog
 	var snapshotKey string
 	if !alreadyCompacted {

@@ -63,6 +63,7 @@ type Config struct {
 	WriteMaxBytesPerTenant            int64
 	WriteMaxEntitiesPerTenant         int
 	WriteMaxEdgesPerTenant            int
+	WriteCacheMaxTenants              int
 	MaintenanceMaxBytes               int64
 	WriteCacheMaxBytes                int64
 	WriterObjectCache                 bool
@@ -85,10 +86,18 @@ type Config struct {
 	IngestFlushMaxRequests            int
 	IngestFlushMaxBytes               int64
 	IngestFlushWorkers                int
+	IngestFlushTimeout                time.Duration
 	IngestShutdownTimeout             time.Duration
 	SlowQueryThreshold                time.Duration
 	IndexHealthInterval               time.Duration
 	MaintenanceInterval               time.Duration
+	MaintenanceMaxConcurrent          int
+	MaintenanceBuildMaxConcurrent     int
+	GCWorkers                         int
+	IngestReceiptGCEnabled            bool
+	IngestReceiptMaxAge               time.Duration
+	EmptyDirectoryGCInterval          time.Duration
+	EmptyDirectoryGCWorkers           int
 	MaintenanceGC                     maintenance.GCConfig
 	TenantUsageCacheTTL               time.Duration
 	ReaderCatchupTimeout              time.Duration
@@ -96,9 +105,15 @@ type Config struct {
 	ReaderIndexCacheEntries           int
 	ReaderIndexCacheMaxBytes          int64
 	ReaderIndexCacheDir               string
+	ReaderEntityPageCacheEntries      int
+	ReaderEntityPageCacheMaxBytes     int64
 	IndexRangePages                   bool
+	IndexFlatLayout                   bool
+	IndexIncrementalPacking           bool
 	IndexAdjacencyPages               bool
 	IndexEntityRecords                bool
+	SnapshotLoadConcurrency           int
+	CommitSegmentLoadConcurrency      int
 	EntityPagePackMaxBytes            int64
 	FaultObjectReadDelay              time.Duration
 	OTLPEndpoint                      string
@@ -166,8 +181,9 @@ func Load() (Config, error) {
 		WriteObjectErrorThreshold:         1,
 		WriteCASConflictWindow:            30 * time.Second,
 		WriteCASConflictThreshold:         5,
+		WriteCacheMaxTenants:              128,
 		WriteMaxCommitTail:                1500,
-		MaintenanceMaxBytes:               512 * 1024 * 1024,
+		MaintenanceMaxBytes:               1 << 30,
 		WriteCacheMaxBytes:                512 * 1024 * 1024,
 		WriterObjectCache:                 true,
 		WriterObjectCacheMaxBytes:         512 * 1024 * 1024,
@@ -186,17 +202,30 @@ func Load() (Config, error) {
 		IngestFlushMaxRequests:            256,
 		IngestFlushMaxBytes:               8 * 1024 * 1024,
 		IngestFlushWorkers:                1,
+		IngestFlushTimeout:                90 * time.Second,
 		IngestShutdownTimeout:             30 * time.Second,
 		SlowQueryThreshold:                500 * time.Millisecond,
 		IndexHealthInterval:               30 * time.Second,
 		MaintenanceInterval:               30 * time.Second,
+		MaintenanceMaxConcurrent:          8,
+		MaintenanceBuildMaxConcurrent:     4,
+		GCWorkers:                         6,
+		IngestReceiptGCEnabled:            true,
+		IngestReceiptMaxAge:               storage.DefaultIngestReceiptMaxAge,
+		EmptyDirectoryGCInterval:          250 * time.Millisecond,
+		EmptyDirectoryGCWorkers:           6,
 		MaintenanceGC:                     maintenance.DefaultGCConfig(),
 		TenantUsageCacheTTL:               60 * time.Second,
-		ReaderCatchupTimeout:              2 * time.Second,
+		ReaderCatchupTimeout:              20 * time.Second,
 		ReadinessTimeout:                  2 * time.Second,
 		ReaderIndexCacheEntries:           4096,
 		ReaderIndexCacheMaxBytes:          384 * 1024 * 1024,
+		ReaderEntityPageCacheEntries:      8192,
+		ReaderEntityPageCacheMaxBytes:     1 << 30,
+		IndexFlatLayout:                   true,
 		IndexEntityRecords:                false,
+		SnapshotLoadConcurrency:           8,
+		CommitSegmentLoadConcurrency:      8,
 		EntityPagePackMaxBytes:            32 * 1024 * 1024,
 		OTLPEndpoint:                      os.Getenv("GRAPHDB_OTLP_ENDPOINT"),
 		ServiceName:                       getenv("GRAPHDB_SERVICE_NAME", "graphdb"),
@@ -226,6 +255,42 @@ func Load() (Config, error) {
 		key    string
 		target *time.Duration
 	}
+	if err := loadIntEnv("GRAPHDB_WRITE_CACHE_MAX_TENANTS", &cfg.WriteCacheMaxTenants); err != nil {
+		return Config{}, err
+	}
+	if err := loadIntEnv("GRAPHDB_MAINTENANCE_MAX_CONCURRENT", &cfg.MaintenanceMaxConcurrent); err != nil {
+		return Config{}, err
+	}
+	if err := loadIntEnv("GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT", &cfg.MaintenanceBuildMaxConcurrent); err != nil {
+		return Config{}, err
+	}
+	if err := loadBoolEnv("GRAPHDB_INGEST_RECEIPT_GC_ENABLED", &cfg.IngestReceiptGCEnabled); err != nil {
+		return Config{}, err
+	}
+	if err := loadDurationEnv("GRAPHDB_INGEST_RECEIPT_MAX_AGE", &cfg.IngestReceiptMaxAge); err != nil {
+		return Config{}, err
+	}
+	if err := loadIntEnv("GRAPHDB_GC_WORKERS", &cfg.GCWorkers); err != nil {
+		return Config{}, err
+	}
+	if err := loadDurationEnv("GRAPHDB_EMPTY_DIRECTORY_GC_INTERVAL", &cfg.EmptyDirectoryGCInterval); err != nil {
+		return Config{}, err
+	}
+	if err := loadIntEnv("GRAPHDB_EMPTY_DIRECTORY_GC_WORKERS", &cfg.EmptyDirectoryGCWorkers); err != nil {
+		return Config{}, err
+	}
+	if err := loadIntEnv("GRAPHDB_READER_ENTITY_PAGE_CACHE_ENTRIES", &cfg.ReaderEntityPageCacheEntries); err != nil {
+		return Config{}, err
+	}
+	if err := loadBytesEnv("GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES", &cfg.ReaderEntityPageCacheMaxBytes); err != nil {
+		return Config{}, err
+	}
+	if err := loadBoolEnv("GRAPHDB_INDEX_FLAT_LAYOUT", &cfg.IndexFlatLayout); err != nil {
+		return Config{}, err
+	}
+	if err := loadBoolEnv("GRAPHDB_INDEX_INCREMENTAL_PACKING", &cfg.IndexIncrementalPacking); err != nil {
+		return Config{}, err
+	}
 	for _, e := range []boolEnv{
 		{"GRAPHDB_PPROF_ENABLED", &cfg.PprofEnabled},
 		{"GRAPHDB_REQUIRE_TENANT_SCOPE", &cfg.RequireTenantScope},
@@ -240,6 +305,21 @@ func Load() (Config, error) {
 		if err := loadBoolEnv(e.key, e.target); err != nil {
 			return Config{}, err
 		}
+	}
+	if cfg.MaintenanceMaxConcurrent < 1 {
+		return Config{}, fmt.Errorf("GRAPHDB_MAINTENANCE_MAX_CONCURRENT must be >= 1")
+	}
+	if cfg.MaintenanceBuildMaxConcurrent < 1 {
+		return Config{}, fmt.Errorf("GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT must be >= 1")
+	}
+	if cfg.IngestReceiptMaxAge < time.Second || cfg.IngestReceiptMaxAge%time.Second != 0 {
+		return Config{}, fmt.Errorf("GRAPHDB_INGEST_RECEIPT_MAX_AGE must be a positive whole number of seconds")
+	}
+	if cfg.EmptyDirectoryGCWorkers < 1 || cfg.EmptyDirectoryGCWorkers > storage.MaxEmptyDirectoryGCWorkers {
+		return Config{}, fmt.Errorf("GRAPHDB_EMPTY_DIRECTORY_GC_WORKERS must be between 1 and %d", storage.MaxEmptyDirectoryGCWorkers)
+	}
+	if cfg.GCWorkers < 1 {
+		return Config{}, fmt.Errorf("GRAPHDB_GC_WORKERS must be >= 1")
 	}
 	if cfg.IndexAdjacencyPages && !cfg.IndexRangePages {
 		return Config{}, fmt.Errorf("GRAPHDB_INDEX_ADJACENCY_PAGES requires GRAPHDB_INDEX_RANGE_PAGES")
@@ -316,6 +396,7 @@ func Load() (Config, error) {
 		{"GRAPHDB_HA_INGEST_RECEIPT_RETENTION", &cfg.HAIngestReceiptRetention},
 		{"GRAPHDB_PARTITION_INGEST_RECEIPT_RETENTION", &cfg.PartitionIngestReceiptRetention},
 		{"GRAPHDB_INGEST_FLUSH_INTERVAL", &cfg.IngestFlushInterval},
+		{"GRAPHDB_INGEST_FLUSH_TIMEOUT", &cfg.IngestFlushTimeout},
 		{"GRAPHDB_INGEST_SHUTDOWN_TIMEOUT", &cfg.IngestShutdownTimeout},
 		{"GRAPHDB_SLOW_QUERY_THRESHOLD", &cfg.SlowQueryThreshold},
 		{"GRAPHDB_INDEX_HEALTH_INTERVAL", &cfg.IndexHealthInterval},
@@ -330,6 +411,12 @@ func Load() (Config, error) {
 		}
 	}
 	if err := cfg.DiskSpacePolicy().Validate(); err != nil {
+		return Config{}, err
+	}
+	if err := loadIntEnv("GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY", &cfg.SnapshotLoadConcurrency); err != nil {
+		return Config{}, err
+	}
+	if err := loadIntEnv("GRAPHDB_COMMIT_SEGMENT_LOAD_CONCURRENCY", &cfg.CommitSegmentLoadConcurrency); err != nil {
 		return Config{}, err
 	}
 	cfg.IngestWALDir = strings.TrimSpace(os.Getenv("GRAPHDB_INGEST_WAL_DIR"))
@@ -425,7 +512,7 @@ func (cfg Config) IngestServiceConfig() storage.IngestServiceConfig {
 		FlushMaxRequests: cfg.IngestFlushMaxRequests,
 		FlushMaxBytes:    cfg.IngestFlushMaxBytes,
 		FlushWorkers:     cfg.IngestFlushWorkers,
-		FlushTimeout:     cfg.WriteExecutionTimeout,
+		FlushTimeout:     cfg.IngestFlushTimeout,
 		RetryInterval:    time.Second,
 	}
 }

@@ -91,7 +91,7 @@ func putExpiredTaskObjectGroup(
 	t *testing.T,
 	ctx context.Context,
 	store *TenantStore,
-	objects *MemoryStore,
+	objects ObjectStore,
 ) map[string]string {
 	t.Helper()
 	old := time.Now().UTC().Add(-2 * time.Hour)

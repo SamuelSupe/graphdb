@@ -145,7 +145,7 @@ func (s *TenantStore) getRelationSchemaCatalogWithMeta(ctx context.Context, tena
 	}
 
 	key := s.relationSchemaCatalogKey(tenantID)
-	data, meta, err := s.Objects.GetWithMeta(ctx, key)
+	data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return emptyRelationSchemaCatalog(tenantID), ObjectMeta{Key: key}, nil
 	}

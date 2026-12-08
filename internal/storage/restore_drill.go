@@ -102,6 +102,7 @@ func (s *TenantStore) tenantRestoreDrillTask(
 		}
 	}
 	targetStore := s.restoreDrillTargetStore(targetPrefix, targetObjects)
+	targetStore.IndexWriteLayout = s.indexLayoutFor(ctx).IndexWriteLayout
 	defer targetStore.ShutdownTasks(context.Background())
 	dryRun := boolTaskParam(task.Params, "dry_run")
 	cleanup := restoreDrillCleanup(task.Params)
@@ -343,6 +344,7 @@ func (s *TenantStore) restoreDrillTargetStore(targetPrefix string, objects Objec
 	target.IndexPrefetchTimeout = s.IndexPrefetchTimeout
 	target.WriteIndexRangePages = s.WriteIndexRangePages
 	target.WriteIndexAdjacencyPages = s.WriteIndexAdjacencyPages
+	target.IndexWriteLayout = s.IndexWriteLayout
 	target.WriteEntityRecords = s.WriteEntityRecords
 	target.UseEntityRecordsForRead = s.UseEntityRecordsForRead
 	target.MaxRetries = s.MaxRetries

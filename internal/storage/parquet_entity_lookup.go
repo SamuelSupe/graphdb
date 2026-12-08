@@ -65,8 +65,8 @@ func (s *TenantStore) loadParquetEntityPageObject(ctx context.Context, tenantID 
 	return result, resultETag, ok, err
 }
 
-// Lookup pages stay immutable. Copy only selected entities at the public lookup
-// boundary instead of copying every entity before applying IDs and projections.
+// borrowValidatedParquetEntityPageObject returns an immutable page. Point lookup
+// indexes may retain it, but must copy projected entities before returning them.
 func (s *TenantStore) borrowValidatedParquetEntityPageObject(ctx context.Context, tenantID string, version int64, spec EntityPageSpec) (EntityPageData, string, bool, error) {
 	var result EntityPageData
 	var resultETag string
@@ -120,7 +120,7 @@ func (s *TenantStore) withParquetEntityPageObject(ctx context.Context, tenantID 
 				s.dropCachedEntityPage(tenantID, version, key, spec.ContentHash, spec.SchemaHash)
 				cacheValid = false
 			} else {
-				s.entityPageCache.markValidated(entityPageCacheKey(tenantID, version, key, spec.ContentHash, spec.SchemaHash), meta.ETag)
+				s.entityPageCache.markValidated(s.entityPageObjectCacheKey(tenantID, version, key, spec.ContentHash, spec.SchemaHash), meta.ETag)
 				etag = meta.ETag
 			}
 		}
@@ -134,72 +134,59 @@ func (s *TenantStore) withParquetEntityPageObject(ctx context.Context, tenantID 
 	if traceStats != nil {
 		traceStats.decodedCacheMisses++
 	}
-	cacheKey := ""
-	if spec.ContentHash != "" && spec.SchemaHash != "" && key != "" {
-		cacheKey = entityPageCacheKey(tenantID, version, key, spec.ContentHash, spec.SchemaHash)
-	}
-	allowCacheHit := exclusiveFileStore(s.Objects) != nil
-	entry, available, readable, err := s.entityPageCache.load(ctx, cacheKey, allowCacheHit, func() (cachedEntityPage, bool, bool, error) {
-		if exclusiveFileStore(s.Objects) != nil {
+	if exclusiveFileStore(s.Objects) != nil {
+		cacheKey := ""
+		if spec.ContentHash != "" && spec.SchemaHash != "" && key != "" {
+			cacheKey = s.entityPageObjectCacheKey(tenantID, version, key, spec.ContentHash, spec.SchemaHash)
+		}
+		entry, available, readable, err := s.entityPageCache.load(ctx, cacheKey, true, func() (cachedEntityPage, bool, bool, error) {
 			loaded, loadErr := s.loadLocalEntityPage(ctx, tenantID, version, spec, EntityScanOptions{}, scanCursor{})
 			if loadErr != nil || !loaded.available {
 				return cachedEntityPage{}, loaded.available, false, loadErr
 			}
+			loaded.page.logicalContentHash = entityPageContentHash(loaded.page)
 			valid := entityPageReadable(loaded.page, tenantID, version, spec)
 			return cachedEntityPage{page: loaded.page, validatedAt: time.Now()}, true, valid, nil
+		})
+		if err != nil || !available {
+			return available, err
 		}
-		data, meta, ok, cached, loadErr := s.loadParquetEntityPageObjectBytes(ctx, tenantID, version, spec)
-		if loadErr != nil || !ok {
-			return cachedEntityPage{}, ok, false, loadErr
+		return true, visit(entry.page, entry.etag, readable)
+	}
+	data, meta, ok, cached, err := s.loadParquetEntityPageObjectBytes(ctx, tenantID, version, spec)
+	if err != nil || !ok {
+		return ok, err
+	}
+	if traceStats != nil {
+		if cached {
+			traceStats.rawCacheHits++
+		} else {
+			traceStats.objectLoads++
+		}
+	}
+	page, err := s.decodeAndCacheEntityPage(ctx, tenantID, version, spec, data, meta)
+	readable := err == nil && entityPageReadable(page, tenantID, version, spec)
+	if !readable && cached {
+		s.dropCachedIndexObject("entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash)
+		var retryCached bool
+		data, meta, ok, retryCached, err = s.loadParquetEntityPageObjectBytes(ctx, tenantID, version, spec)
+		if err != nil || !ok {
+			return ok, err
 		}
 		if traceStats != nil {
-			if cached {
+			if retryCached {
 				traceStats.rawCacheHits++
 			} else {
 				traceStats.objectLoads++
 			}
 		}
-		decodeStart := time.Now()
-		page, decodeErr := decodeParquetEntityPage(ctx, data, tenantID, spec.Shard, 0)
-		if traceStats != nil {
-			traceStats.parquetDecodes++
-			traceStats.parquetDecodeDuration += time.Since(decodeStart)
-		}
-		valid := decodeErr == nil && entityPageReadable(page, tenantID, version, spec)
-		if !valid && cached {
-			s.dropCachedIndexObject("entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash)
-			var retryCached bool
-			data, meta, ok, retryCached, loadErr = s.loadParquetEntityPageObjectBytes(ctx, tenantID, version, spec)
-			if loadErr != nil || !ok {
-				return cachedEntityPage{}, ok, false, loadErr
-			}
-			if traceStats != nil {
-				if retryCached {
-					traceStats.rawCacheHits++
-				} else {
-					traceStats.objectLoads++
-				}
-			}
-			decodeStart = time.Now()
-			page, decodeErr = decodeParquetEntityPage(ctx, data, tenantID, spec.Shard, 0)
-			if traceStats != nil {
-				traceStats.parquetDecodes++
-				traceStats.parquetDecodeDuration += time.Since(decodeStart)
-			}
-			valid = decodeErr == nil && entityPageReadable(page, tenantID, version, spec)
-		}
-		if decodeErr != nil {
-			return cachedEntityPage{}, false, false, decodeErr
-		}
-		if valid {
-			s.putCachedIndexObject("entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash, data, meta)
-		}
-		return cachedEntityPage{page: page, etag: meta.ETag, validatedAt: time.Now()}, true, valid, nil
-	})
-	if err != nil || !available {
-		return available, err
+		page, err = s.decodeAndCacheEntityPage(ctx, tenantID, version, spec, data, meta)
+		readable = err == nil && entityPageReadable(page, tenantID, version, spec)
 	}
-	return true, visit(entry.page, entry.etag, readable)
+	if err != nil {
+		return false, err
+	}
+	return true, visit(page, meta.ETag, readable)
 }
 
 func (s *TenantStore) loadParquetEntityPageObjectBytes(ctx context.Context, tenantID string, version int64, spec EntityPageSpec) ([]byte, ObjectMeta, bool, bool, error) {

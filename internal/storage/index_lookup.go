@@ -45,8 +45,8 @@ type PersistedIndexLookup struct {
 }
 
 func (l *PersistedIndexLookup) MatchFieldIndex(ctx context.Context, kind string, field string, values []any) ([]string, bool, error) {
-	ids := []string{}
-	ok, err := l.VisitFieldIndex(ctx, kind, field, values, "", func(id string) (bool, error) {
+	ids := make([]string, 0)
+	ok, err := l.visitFieldIndex(ctx, kind, field, values, "", l.loadFieldPostings, func(id string) (bool, error) {
 		ids = append(ids, id)
 		return true, nil
 	})

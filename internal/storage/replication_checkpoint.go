@@ -651,6 +651,9 @@ func (s *FileStore) journalDirectory(ctx context.Context, targetKey, incoming st
 			if entry.IsDir() {
 				return nil
 			}
+			if isFileStoreTemp(entry.Name()) {
+				return nil
+			}
 			if !entry.Type().IsRegular() {
 				return fmt.Errorf("non-regular replication object %s", filename)
 			}

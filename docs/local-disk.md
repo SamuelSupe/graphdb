@@ -64,6 +64,16 @@ Do not change files underneath a running service. The directory lock also covers
 offline CLI tools, including local-to-local tenant copy. A second opener fails
 immediately; the operating system releases the lock after process death.
 
+Ordinary startup no longer scans the full object tree for abandoned temporary
+files or empty directories. Ownership and required restore/replication recovery
+remain mandatory, as does WAL validation when configured. The service logs
+`startup_cleanup_skipped` with `reason=offline_maintenance`. To reclaim historical
+garbage, stop the standalone service and run `graphdb cleanup-storage` with the
+same `GRAPHDB_DATA_DIR`. This offline command acquires the normal exclusive lock,
+rejects Raft data roots, and preserves regular Parquet objects. It retains the
+`startup_cleanup_*` progress logs on stderr and checks cancellation between scan
+operations. Normal delete/GC empty-parent pruning remains enabled.
+
 Runtime backup and restore also lock independent WAL/Raft roots, preventing
 backup of active logs or replacement
 during interrupted restore when the data root is idle. Keep ownership lock files
@@ -132,6 +142,74 @@ Replicated and remote
 backfills retain their admission barriers. Cleanup uses the same batch locks.
 Live workers are tracked in process; task liveness does not depend on heartbeats.
 
+`GRAPHDB_MAINTENANCE_MAX_CONCURRENT` sets the shared execution capacity for GC,
+compaction, index rebuilds and other tasks. It defaults to `8`, accepts positive
+integers, and requires a restart to change. `GRAPHDB_GC_WORKERS` independently
+controls automatic standalone GC workers (default `6`); their execution also
+shares this capacity. Imports/restores retaining data while waiting keep a
+separate limit of four. Maintenance memory budgets, build/encode concurrency
+and backup upload limits do not grow with the execution pool.
+
+Automatic GC discovers initialized tenants independently at startup and at most
+30-second intervals, without usage scans, compaction or index builds. Completed
+passes schedule their own next deadline. When free inodes fall below the reserve
+plus 1% of total inodes, the effective interval is the smaller of the tenant's
+configured interval and one minute. The normal interval resumes at the reserve
+plus 2%, avoiding oscillation. Disabled GC, retention, read views, backoff and
+resource admission still apply; this is a scheduling interval, not a completion
+deadline. `maintenance_gc_pressure_changed` reports transitions;
+`maintenance_gc_completed` includes `next_run_at`, `gc_interval_seconds` and
+`inode_pressure`.
+
+Local index updates remain mergeable while waiting for build resources. A group
+publishes the latest consecutive tenant version once, after reserving enough
+memory; all joined callers wait for that publication. Uncontended updates have no
+batching delay. The `graphdb.index_update.coalesced_updates` span attribute counts
+joined updates. Change limits, writer fences and publication ordering still apply.
+
+Standalone local catalog publication hard-links the version compatibility path
+to its immutable hash path, saving one file inode and temporary-file write per
+new version on supported filesystems. Both old lookup paths remain readable;
+distinct catalogs at the same version retain separate hash files, and the version
+path still holds the first publication. Unsupported filesystems fall back to
+copying; replicated publication is unchanged. Existing files are not rewritten,
+and version directories are still created. GC unlinks only unreferenced paths;
+the file inode is reclaimed after the last hard link is removed.
+
+Historical empty directories have a separate background worker pool, enabled
+for standalone writers with maintenance enabled. `GRAPHDB_EMPTY_DIRECTORY_GC_WORKERS`
+defaults to `6`, accepts `1` through `32`, and requires a restart. Stable tenant
+partitions have independent cursors; one tenant is never scanned by two workers.
+This setting is independent of `GRAPHDB_GC_WORKERS`. `GRAPHDB_EMPTY_DIRECTORY_GC_INTERVAL`
+defaults to `250ms` of yielding after each worker's batch; `0` disables it. Each batch has
+256 traversal steps, at most 16 successful directory removals and a cooperative
+20ms budget. Streaming directory traversal avoids full-directory sorting; bounded
+checkpoints resume across restarts with the same worker count, and complete passes
+repeat after five minutes. Legacy single-worker progress is migrated; changing an
+existing multi-worker layout starts a fresh complete pass. Worker count increases
+directory handles, scan state and metadata IO; a single large tenant remains serial.
+Only empty directories below tenant index, snapshot and commit roots are removed
+with `rmdir`. Files, root directories, WAL/control paths, symlinks and other
+filesystems remain protected. Cleanup takes a nonblocking shared IO permit and
+guards only the directory being removed; unrelated reads, writes and batch fsyncs
+do not block it. Mutations pin their parent and ancestors through publication and
+durability. Busy subtrees are retained for the next pass while other directories
+continue; global IO contention preserves the current cursor and yields. Fixed
+busy reasons are exposed in metrics, progress logs and spans. Individual
+filesystem calls and checkpoint persistence can exceed the time budget. See the
+[inode diagnostics](inode-diagnostics.zh-CN.md) for progress metrics and logs.
+
+After a pass encounters files protected by active read views, automatic GC polls
+the old readers every 30 seconds without enumerating directories or acquiring a
+maintenance execution slot. New readers do not extend that wait. GC starts a
+fresh pass once the blocking readers finish, or after five minutes even if they
+remain active, so newly reclaimable files still make progress. Partial cursors
+continue normally; changing retention resets the wait and starts a fresh pass.
+Every deletion still validates current roots and read-view protection.
+`maintenance_gc_completed` reports `deferred_read_views` and
+`deferred_root_changes` separately within `deferred_files`. Known deferrals are
+checked before object deletion, avoiding unnecessary filesystem work and errors.
+
 ## Readiness and memory budgets
 
 `/v1/readiness` checks that the data directory exists and can create, write, sync
@@ -157,6 +235,30 @@ structural floor based on entity, edge, and schema counts.
 
 ## Ingestion
 
+`GRAPHDB_INDEX_FLAT_LAYOUT=true` writes new versioned Parquet index objects and
+hashed catalogs directly under their version directory, using reversible,
+lowercase Base32hex filenames. Names exceeding 255 bytes retain the nested path.
+It defaults to `true`. During mixed-version upgrades, explicitly set it to
+`false` until every reader, writer, GC node and replica has been upgraded, then
+enable it consistently or remove the override. A standalone process can use the
+new default on its first upgraded startup. New binaries read both layouts regardless of this
+write flag. Existing objects are reused, not moved; disabling the flag does not
+make retained flat objects compatible with older binaries. Snapshot, WAL,
+adjacency-tree and dedicated reverse-index namespaces are unchanged.
+
+`GRAPHDB_INDEX_INCREMENTAL_PACKING=false` independently controls packing of new
+small secondary-index shards during incremental updates. It defaults to `false`;
+set it to `true` to pack shards from the same
+field and update into at most 2048 postings, 64 logical shards and 8 MiB of
+estimated logical payload per new merged object. This applies independently of
+the flat-layout flag. Disabling it leaves new shards separate but does not unpack
+existing files. Existing physical groups retain their rewrite boundary;
+an oversized single shard remains legal. Neither flag migrates historical data,
+and readers and GC support both layouts regardless of the flags. Existing full
+index rebuild, entity/edge page and range-page packing policies are unchanged.
+No batching delay is added. See
+[layout, compatibility and inode validation](index-flat-layout.zh-CN.md).
+
 `GRAPHDB_INDEX_RANGE_PAGES=true` enables bounded ID range pages for entities,
 forward edges and reverse edges: at most 1024 records and an 8 MiB encoded target
 per file; one oversized record remains legal. The default is `false` for a staged
@@ -179,10 +281,16 @@ and rebuild with the new binary before downgrading.
 
 With the legacy write layout, entity page packing defaults to a 32 MiB estimated-memory budget
 (`GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES`). One logical shard can exceed this budget.
-On exclusive local storage, the decoded entity-page cache can use up to the
-configured `GRAPHDB_READER_INDEX_CACHE_MAX_BYTES` within its entry and byte
-limits. The decoded edge cache uses a quarter of
-that budget; the field-postings share allocates up to 16 MiB to adjacency nodes.
+Decoded entity pages and snapshot edge shards share a separate cache with defaults
+of `GRAPHDB_READER_ENTITY_PAGE_CACHE_ENTRIES=8192` and
+`GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES=1GiB`. Explicit environment values
+override these defaults. Setting entries to `0` inherits the raw index-cache entry
+limit; setting bytes to `0` restores automatic sizing, capped at 512 MiB and, when
+positive, the full `GRAPHDB_READER_INDEX_CACHE_MAX_BYTES` on exclusive local storage
+or half of `GRAPHDB_READER_INDEX_CACHE_MAX_BYTES` on object storage. This is an estimated
+retained-memory budget, not preallocated memory or an RSS limit.
+The separate decoded edge lookup cache uses a quarter of the raw index-cache
+byte budget; the field-postings share allocates up to 16 MiB to adjacency nodes.
 Field postings are immutable, bounded by LRU capacity, and shared across pages at
 the same catalog version.
 
@@ -352,9 +460,18 @@ The same bounded coalescing applies to local updates waiting behind a synchronou
 
 Index health reports `updating: true` while a published graph is ahead of its queued or running index update. Automatic maintenance waits for that update instead of starting a redundant full rebuild that competes for maintenance resources. Failed updates remain eligible for repair on the next maintenance cycle. Explicit rebuild requests still run.
 
-`GRAPHDB_MAINTENANCE_MAX_BYTES` defaults to `512MiB`. It is one shared estimate budget for active index/snapshot builds and queued asynchronous index graphs. Queue reservations transfer into execution without releasing and reacquiring memory. At most two builds and four partition encoding/write jobs run concurrently. An oversized build runs alone to preserve progress. On the retained-byte or eight-work-item limit, callers catch up synchronously after releasing the tenant lock.
+`GRAPHDB_MAINTENANCE_MAX_BYTES` defaults to `1GiB`. It is one shared estimate budget for active index/snapshot builds and queued asynchronous index graphs. Queue reservations transfer into execution without releasing and reacquiring memory. `GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT` sets the index/snapshot build limit (default `4`, positive integer, restart required); partition encoding/write concurrency remains four. Increasing the build limit does not increase the memory budget or shared maintenance execution pool. An oversized build runs alone to preserve progress. On the retained-byte or eight-work-item limit, callers catch up synchronously after releasing the tenant lock.
 
-During local compact or rebuild, and when the estimated index work for standalone direct or WAL ingest exceeds the maintenance budget, ingest coalesces bounded catch-up demand without retaining intermediate graphs or reserving memory needed by maintenance. Demand retains only old scalar values and edge endpoints, bounded by 8192 changed IDs and an estimated byte cap of min(maintenance budget / 64, 8 MiB). The worker waits for its predecessor and the graph-build budget before loading the target manifest. If concurrent writes grew the graph beyond its reservation, it releases the reservation and retries admission with the latest estimate. Demand can continue coalescing during budget waits. These waits hold no tenant lock or intermediate graphs. Oversized builds run alone. Once admitted, the worker freezes its inputs and catches up incrementally against a matching base catalog. Limit overflow, schema changes or a catalog gap can require a full build. The tenant may continue publishing graph versions while the persisted index catches up. Explicit commit requests still wait for their own ordered index work. A process interruption can lose in-memory catch-up demand. Configured automatic maintenance repairs a stale catalog, or an operator can explicitly rebuild when automatic repair is disabled.
+Ordered standalone commits repair an existing catalog version gap from their
+immutable committed graph, including changes missed by a failed predecessor.
+They retain the writer fence and read view through publication. Unsupported
+unordered/replicated gaps fail before resource admission. Incremental updates
+reload the current catalog and CAS token after admission, skipping work
+already covered by a newer publication. Graph commits remain durable when index
+publication fails; HTTP responses and `commit_applied` logs include
+`index_warnings` in that case.
+
+During local compact or rebuild, and when the estimated index work for standalone direct or WAL ingest exceeds the maintenance budget, ingest coalesces bounded catch-up demand without retaining intermediate graphs or reserving memory needed by maintenance. Demand retains only old scalar values and edge endpoints, bounded by 8192 changed IDs and an estimated byte cap of min(maintenance budget / 64, 8 MiB). After its predecessor and any ongoing local maintenance finish, the deferred worker checks the tenant’s index catalog. If the catalog is absent or already covers the queued version, the worker skips graph loading and build admission. Otherwise it reserves the build budget before loading the target manifest. If concurrent writes grew the graph beyond its reservation, it releases the reservation and retries admission with the latest estimate. Budget waits hold neither the tenant lock nor intermediate graphs, and demand continues coalescing; oversized builds run alone. Once adequately admitted, the worker freezes its inputs and catches up incrementally against a matching base catalog. Limit overflow, schema changes or a catalog gap can require a full build. The tenant may continue publishing graph versions while the persisted index catches up. Explicit commit requests still wait for their own ordered index work. A process interruption can lose in-memory catch-up demand; configured automatic maintenance repairs a stale catalog, or an operator can explicitly rebuild when automatic repair is disabled.
 
 Entity-page builds, incremental entity/forward-edge pages, and reverse-edge pages use the same bounded file-write queue. Independent packs may finish concurrently; entity records and catalogs still wait for their referenced packs and directory barriers. The local queue admits at most 64 files per batch and checks 16 MiB / 50 ms cooperative budgets between files. The same queue applies during Raft application without relaxing its rollback journal or commit barriers.
 
@@ -374,7 +491,11 @@ When the write cache is empty, a resident reader graph can serve the first write
 
 Compaction encodes its already-normalized graph snapshot directly instead of decoding a second full graph through JSON. The stored content hash still uses the same legacy JSON payload, and externally supplied snapshot records continue through normalization. Full snapshot records, sharded snapshots and their publication barriers remain present.
 
-`graphdb_maintenance_phase_seconds` exposes `gc_wait_views`, `gc_wait_tenant`, `gc_hold`, `gc_sync`, `index_wait_previous`, `index_work`, `memory_wait`, `tenant_wait`, `tenant_hold`, and `file_batch_sync`. Phases can nest and must not be added as independent durations. Use the histogram's `_count` with `phase="index_deferred_overflow"` for coalescing splits and `phase="index_deferred_rebuild"` for deferred rebuild attempts. `phase="index_deferred_load"` measures loading a target manifest when its graph is unavailable in the write cache. `graphdb_maintenance_estimated_bytes{pool="active"}` and `{pool="pending_indexes"}` report charged memory estimates.
+Standalone local GC enumerates candidate pages outside the tenant mutation lock and maintenance execution slot. Each deletion batch reacquires the locks and reloads the manifest/catalogs before using those candidates; pinned-reader protection, the run-start file modification-time cutoff, and directory sync barriers still apply. Raft application keeps enumeration inline. A slow scan therefore no longer holds the tenant mutation lock while `/v1/commits` waits for accepted WAL batches to publish.
+
+Local `list`, `list_page`, and `read_file` durations measure complete walks or reader lifetimes, including decoding. They remain visible in traces and object-operation metrics but no longer enter write-pressure latency samples. Storage-unavailable errors and deadlines still enter error-pressure accounting; latency sampling for ordinary get/write operations is unchanged. Trace attribute `graphdb.object.write_pressure_latency_sampled` identifies the sampling decision. GC enumeration has a `graphdb.storage.gc.list_candidates` span; WAL batch admission exposes `graphdb.storage.ingest.batch.wait_read_view` and `graphdb.storage.ingest.batch.lock_tenant`.
+
+`graphdb_maintenance_phase_seconds` exposes `gc_wait_views`, `gc_wait_tenant`, `gc_list`, `gc_hold`, `gc_sync`, `index_wait_previous`, `index_work`, `memory_wait`, `memory_budget_wait`, `build_slot_wait`, `tenant_wait`, `tenant_hold`, and `file_batch_sync`. `memory_budget_wait` measures memory admission; `build_slot_wait` measures build concurrency admission, including queued index activation. The existing `memory_wait` remains their combined duration for ordinary builds. Phases can nest and must not be added as independent durations. `graphdb_maintenance_estimated_bytes{pool="active"}` and `{pool="pending_indexes"}` report charged estimates, not measured RSS.
 
 Entity, edge, top-level adjacency and field-index maps use 256 copy-on-write buckets;
 maps with at most 32 entries retain a compact representation. Published versions
@@ -430,3 +551,62 @@ On an exclusively owned local file store, task listings with a limit cache order
 Local path spelling checks retain a bounded cache (256directories,8MiB), revalidated by parent identity, timestamp and size, with a fresh listing when the spelling is absent; component symlink checks remain. GC reuses adjacency reachability only within one run and invalidates it on root publication. A bad catalog leaves index cleanup failed while allowing independent snapshot, task and dead-letter retention to run. Local manual-backup task metadata/results are retained because the backup manifest requires them; queued HA tasks are not expired by task retention. Dead-letter replay keeps precommit failures pending and reuses a durable attempt identity after claim expiry. Manifest repair rejects conflicting commit IDs at the same version; the commit format has no parent-ID chain, so this does not prove publication of an otherwise ambiguous orphan.
 
 Pruned remote edge pages retain only compact footer statistics (up to256KiB per footer) in the existing bounded object cache, preserving repeated-scan reuse without retaining or writing the rejected payload.
+
+## Global successful ingest receipt cleanup
+
+Standalone writer/all background maintenance enables successful receipt cleanup
+by default. No per-tenant opt-in is required:
+
+```sh
+GRAPHDB_INGEST_RECEIPT_GC_ENABLED=true
+GRAPHDB_INGEST_RECEIPT_MAX_AGE=12h
+```
+
+The switch disables automatic receipt cleanup for every tenant when `false`;
+explicit manual GC requests keep their supplied retention. The duration must be
+a positive whole number of seconds. Both settings require a restart. Omitted
+tenant `maintenance.ingest_receipt_max_age_seconds` inherits the global window;
+explicit `0` opts the tenant out, and a positive value overrides retention.
+Background maintenance and tenant `gc_interval_seconds` must remain enabled.
+Readers do not run automatic cleanup; Raft retains its replicated task scheduler.
+
+Only completed successful receipts strictly older than the cutoff are eligible.
+Local WAL recovery, conditional deletion and prepared-publication validation
+protect receipts still in use or replaced concurrently. Replay does not renew
+completion time. After eventual deletion, historical status returns 404 and an
+old identity may be handled as a new request. GC budgets and cursor continuation
+still apply. `maintenance_gc_completed` reports the effective seconds and
+`deleted_ingest_receipts`, counting separate batch/idempotency objects individually.
+`/v1/metrics` exposes the process settings as `graphdb_ingest_receipt_gc_enabled`
+and `graphdb_ingest_receipt_gc_retention_seconds` (defaults 1 and 43200).
+
+## Storage growth metrics
+
+`/v1/metrics` exports `graphdb_local_object_bytes_added_total{kind,method}` and
+`graphdb_local_object_bytes_removed_total{kind,reason}` from publication lengths
+and existing metadata, without directory scans. `method` is `written` or `linked`;
+removal `reason` is `replaced` or `deleted`. Replacement accounts for both the new
+payload and the old size. The fixed `kind` labels distinguish field/entity/edge/
+catalog indexes, snapshots, commits, ingest metadata and other object classes.
+The shared-hard-link subset is reported by
+`graphdb_local_object_shared_unlink_bytes_total`.
+
+```promql
+sum by (instance, kind) (rate(graphdb_local_object_bytes_added_total[5m]))
+- sum by (instance, kind) (rate(graphdb_local_object_bytes_removed_total[5m]))
+```
+
+These are observed logical byte deltas since startup, not a physical disk
+inventory. Links, open descriptors, temporary files, whole-directory restores,
+filesystem overhead and other writers can differ from `df`; historical deletion
+can give a negative delta. Use `increase`/`rate` across process counter resets.
+WAL has a recovered footprint: `graphdb_ingest_wal_disk_bytes` equals retained
+segment plus published checkpoint bytes. The components are
+`graphdb_ingest_wal_segment_bytes` and `graphdb_ingest_wal_checkpoint_bytes`;
+`graphdb_ingest_wal_segments` counts retained segments. Actual prune progress is
+available as `graphdb_ingest_wal_pruned_bytes_total`,
+`graphdb_ingest_wal_pruned_segments_total` and `graphdb_ingest_wal_prune_total{status}`.
+Partial progress before a prune error is counted once; already missing files are
+excluded. WAL gauges exclude temporary checkpoint builds and filesystem overhead.
+Compare WAL growth with pending queue age and prune errors to diagnose a stalled
+retention watermark. See [diagnostic queries](inode-diagnostics.zh-CN.md).

@@ -195,6 +195,11 @@ func (s *TenantStore) putTenantPurgeState(ctx context.Context, tenantID string, 
 	next, err := s.Objects.PutConditional(ctx, s.tenantPurgeTombstoneKey(tenantID), data, condition)
 	if err == nil {
 		s.deleteCachedTenantPurgeTombstone(tenantID)
+		if phase == tenantPurgePhaseRunning || phase == tenantPurgePhaseComplete {
+			// The durable purge marker fences publication. Discard only after
+			// it succeeds; a failed purge admission must retain valid GC hints.
+			s.indexGCCandidates.discardTenant(tenantID)
+		}
 	}
 	return next, err
 }
@@ -235,7 +240,7 @@ func IsCompleteTenantPurgeTombstone(ctx context.Context, tenantID string, data [
 func (s *TenantStore) getTenantPurgeTombstone(ctx context.Context, tenantID string) (TenantMetadata, bool, ObjectMeta, error) {
 	key := s.tenantPurgeTombstoneKey(tenantID)
 	s.clearWriterObjectKey(key)
-	data, meta, err := s.Objects.GetWithMeta(ctx, key)
+	data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return TenantMetadata{}, false, ObjectMeta{Key: key}, nil
 	}

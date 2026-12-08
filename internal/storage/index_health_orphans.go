@@ -56,5 +56,6 @@ func (s *TenantStore) checkOrphanIndexObjects(ctx context.Context, tenantID stri
 }
 
 func isVersionedIndexCatalogKey(key string) bool {
+	key = logicalParquetObjectKey(key)
 	return strings.HasSuffix(key, "/catalog.parquet") || strings.Contains(key, "/catalogs/")
 }

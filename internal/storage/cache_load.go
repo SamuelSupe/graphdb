@@ -57,6 +57,10 @@ func (c *ReaderCache) startStoreLoad(
 			loadCtx, tenantID, minVersion,
 			manifest, manifestMeta,
 		)
+		var entryBytes int64
+		if err == nil {
+			entryBytes = prepareReaderCacheEntryBytes(loadCtx, tenantID, loaded)
+		}
 		// Publish completion only after the global load slot is reusable. This
 		// keeps a waiter from observing a finished load and immediately being
 		// rejected by admission for work that has already stopped.
@@ -95,8 +99,10 @@ func (c *ReaderCache) startStoreLoad(
 		next := cacheEntry{
 			graph: loaded.Graph, manifest: loaded.Manifest, meta: loaded.Meta,
 			cachedAt: now, expiresAt: c.expiry(now), lastAccess: now,
-			bytes: readerCacheEntryBytes(loaded),
+			bytes: entryBytes,
 		}
+		load.generation = startGen
+		load.result, load.hasResult = next, true
 		if err := c.storeEntryLocked(tenantID, next); err != nil {
 			c.mu.Unlock()
 			finished = true
@@ -177,6 +183,16 @@ func (c *ReaderCache) loadStoreAtLeastFromEntry(
 		return loaded, nil
 	}
 
+	c.mu.RLock()
+	cached, cachedOK := c.entries[tenantID]
+	c.mu.RUnlock()
+	if cachedOK && cached.graph != nil && manifest.Version >= minVersion && manifest.Version > cached.manifest.Version {
+		advanced, available, err := c.Store.advanceGraphToManifest(ctx, tenantID, cached.graph, cached.manifest, manifest)
+		if err == nil && available {
+			c.recordCache(tenantID, "incremental")
+			return loadedGraph{Graph: advanced, Manifest: manifest, Meta: manifestMeta, DataHash: manifest.DataHash}, nil
+		}
+	}
 	return c.loadStoreAtLeast(ctx, tenantID, minVersion)
 }
 
@@ -231,7 +247,7 @@ func (c *ReaderCache) beginLoad(ctx context.Context, tenantID string, minVersion
 		return current, false, nil
 	}
 	phaseCtx, cancel := context.WithCancel(ctx)
-	load := &cacheLoad{done: make(chan struct{}), phaseCtx: phaseCtx, cancelPhase: cancel, cancel: cancel, minVersion: minVersion}
+	load := &cacheLoad{done: make(chan struct{}), phaseCtx: phaseCtx, cancelPhase: cancel, cancel: cancel, minVersion: minVersion, generation: c.Store.readGeneration(tenantID)}
 	if c.loading == nil {
 		c.loading = map[string]*cacheLoad{}
 	}
@@ -279,11 +295,11 @@ func (c *ReaderCache) completeLoad(tenantID string, load *cacheLoad, err error, 
 	c.mu.Lock()
 	generation := publication.generation.Load()
 	if !c.closed && load.published != nil && generation == load.supersededGeneration {
-		load.uncached = *load.published
+		load.result, load.hasResult, load.generation = *load.published, true, generation
 		load.bypass = true
 		err = nil
 	} else if !c.closed && uncached != nil && generation == startGen {
-		load.uncached = *uncached
+		load.result, load.hasResult, load.generation = *uncached, true, startGen
 		load.bypass = true
 	}
 	entry, exists := c.entries[tenantID]

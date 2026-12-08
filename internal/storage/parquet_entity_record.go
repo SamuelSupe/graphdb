@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/apache/arrow-go/v18/arrow/memory"
+
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
 	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
@@ -75,25 +77,7 @@ const (
 )
 
 func marshalParquetEntityRecord(ctx context.Context, record EntityRecord) ([]byte, error) {
-	cols := acquireParquetEntityRecordColumns()
-	defer releaseParquetEntityRecordColumns(cols)
-
-	recordUpdatedAt := parquetio.FormatTime(record.UpdatedAt)
-	entityCreatedAt := parquetio.FormatTime(record.Entity.CreatedAt)
-	entityUpdatedAt := parquetio.FormatTime(record.Entity.UpdatedAt)
-	if err := codec.VisitEntityRows(record.Entity, func(row codec.EntityRow) error {
-		cols.appendRow(record, recordUpdatedAt, entityCreatedAt, entityUpdatedAt, row)
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-
-	var buf bytes.Buffer
-	buf.Grow(4096)
-	if err := writeParquetEntityRecordColumns(&buf, cols); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), objectContextErr(ctx)
+	return marshalParquetEntityRecordWithWorkspacePool(ctx, record, &entityEncodingWorkspaces)
 }
 
 func decodeParquetEntityRecord(ctx context.Context, data []byte, tenantID string, id string) (EntityRecord, error) {
@@ -484,4 +468,66 @@ var cachedParquetEntityRecordSchemaHash = objectSchemaHash([]string{
 
 func parquetEntityRecordSchemaHash() string {
 	return cachedParquetEntityRecordSchemaHash
+}
+
+func marshalParquetEntityRecordWithWorkspacePool(ctx context.Context, record EntityRecord, pool *entityEncodingWorkspacePool) ([]byte, error) {
+	work := pool.get()
+	defer pool.put(work)
+	schema := parquetEntityRecordArrowSchema()
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+	defer builder.Release()
+
+	rows, err := work.entityRows(record.Entity)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		builder.Field(parquetEntityRecordColumnTenantID).(*array.StringBuilder).Append(record.TenantID)
+		builder.Field(parquetEntityRecordColumnID).(*array.StringBuilder).Append(record.ID)
+		builder.Field(parquetEntityRecordColumnPage).(*array.StringBuilder).Append(record.Page)
+		builder.Field(parquetEntityRecordColumnOrdinal).(*array.Int64Builder).Append(int64(record.Ordinal))
+		builder.Field(parquetEntityRecordColumnPageHash).(*array.StringBuilder).Append(record.PageHash)
+		builder.Field(parquetEntityRecordColumnPageETag).(*array.StringBuilder).Append(record.PageETag)
+		builder.Field(parquetEntityRecordColumnContentHash).(*array.StringBuilder).Append(record.ContentHash)
+		builder.Field(parquetEntityRecordColumnDeleted).(*array.BooleanBuilder).Append(record.Deleted)
+		builder.Field(parquetEntityRecordColumnVersion).(*array.Int64Builder).Append(record.Version)
+		builder.Field(parquetEntityRecordColumnUpdatedAt).(*array.StringBuilder).Append(parquetio.FormatTime(record.UpdatedAt))
+		builder.Field(parquetEntityRecordColumnKind).(*array.StringBuilder).Append(record.Entity.Kind)
+		builder.Field(parquetEntityRecordColumnSource).(*array.StringBuilder).Append(record.Entity.Source)
+		builder.Field(parquetEntityRecordColumnExternalID).(*array.StringBuilder).Append(record.Entity.ExternalID)
+		builder.Field(parquetEntityRecordColumnEntityVersion).(*array.Int64Builder).Append(record.Entity.Version)
+		builder.Field(parquetEntityRecordColumnEntityCreatedAt).(*array.StringBuilder).Append(parquetio.FormatTime(record.Entity.CreatedAt))
+		builder.Field(parquetEntityRecordColumnEntityUpdatedAt).(*array.StringBuilder).Append(parquetio.FormatTime(record.Entity.UpdatedAt))
+		builder.Field(parquetEntityRecordColumnConfidence).(*array.Float64Builder).Append(record.Entity.Confidence)
+		builder.Field(parquetEntityRecordColumnSourceRank).(*array.Int64Builder).Append(int64(record.Entity.SourceRank))
+		builder.Field(parquetEntityRecordColumnSplitFrom).(*array.StringBuilder).Append(record.Entity.SplitFrom)
+		builder.Field(parquetEntityRecordColumnRowKind).(*array.StringBuilder).Append(row.Kind)
+		builder.Field(parquetEntityRecordColumnRowOrdinal).(*array.Int64Builder).Append(int64(row.Ordinal))
+		builder.Field(parquetEntityRecordColumnEntryKey).(*array.StringBuilder).Append(row.Key)
+		builder.Field(parquetEntityRecordColumnValueKind).(*array.StringBuilder).Append(row.Value.Kind)
+		builder.Field(parquetEntityRecordColumnStringValue).(*array.StringBuilder).Append(row.Value.StringValue)
+		builder.Field(parquetEntityRecordColumnBoolValue).(*array.BooleanBuilder).Append(row.Value.BoolValue)
+		builder.Field(parquetEntityRecordColumnFloatValue).(*array.Float64Builder).Append(row.Value.FloatValue)
+		builder.Field(parquetEntityRecordColumnFieldSourceSource).(*array.StringBuilder).Append(row.FieldSource.Source)
+		builder.Field(parquetEntityRecordColumnFieldSourcePriority).(*array.Int64Builder).Append(int64(row.FieldSource.Priority))
+		builder.Field(parquetEntityRecordColumnFieldSourceConfidence).(*array.Float64Builder).Append(row.FieldSource.Confidence)
+		builder.Field(parquetEntityRecordColumnFieldSourceVersion).(*array.Int64Builder).Append(row.FieldSource.Version)
+		builder.Field(parquetEntityRecordColumnFieldSourceUpdatedAt).(*array.StringBuilder).Append(parquetio.FormatTime(row.FieldSource.UpdatedAt))
+		builder.Field(parquetEntityRecordColumnEntitySourceSource).(*array.StringBuilder).Append(row.EntitySource.Source)
+		builder.Field(parquetEntityRecordColumnEntitySourceExternalID).(*array.StringBuilder).Append(row.EntitySource.ExternalID)
+		builder.Field(parquetEntityRecordColumnEntitySourceConfidence).(*array.Float64Builder).Append(row.EntitySource.Confidence)
+		builder.Field(parquetEntityRecordColumnEntitySourcePriority).(*array.Int64Builder).Append(int64(row.EntitySource.Priority))
+		builder.Field(parquetEntityRecordColumnEntitySourceObservedAt).(*array.StringBuilder).Append(parquetio.FormatTime(row.EntitySource.ObservedAt))
+		builder.Field(parquetEntityRecordColumnEntitySourceStale).(*array.BooleanBuilder).Append(row.EntitySource.Stale)
+		builder.Field(parquetEntityRecordColumnEntitySourceStaleAt).(*array.StringBuilder).Append(parquetio.FormatTime(row.EntitySource.StaleAt))
+	}
+
+	batch := builder.NewRecordBatch()
+	defer batch.Release()
+
+	var buf bytes.Buffer
+	if err := writeParquetEntityRecordBatch(&buf, batch); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), objectContextErr(ctx)
 }

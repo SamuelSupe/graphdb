@@ -98,7 +98,12 @@ func entityPageContentHash(page EntityPageData) string {
 	}
 	entities := page.Entities
 	if !page.hashCanonical {
-		entities = normalizeGraphEntities(entities)
+		if !entityPageHashJSONStable(entities) {
+			entities = normalizeGraphEntities(entities)
+		} else if entities == nil {
+			// The legacy JSON round trip turns a nil page into an empty page.
+			entities = []graph.Entity{}
+		}
 	}
 	return indexContentHash(struct {
 		Shard    string         `json:"shard"`

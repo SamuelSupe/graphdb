@@ -449,8 +449,8 @@ func (b *entityBuild) applyFromColumns(columns parquetCommitColumnSet, row int, 
 			BoolValue:   columns.boolValue.Value(row),
 			FloatValue:  columns.floatValue.Value(row),
 		}
-	case entityPageRowFieldSource, EntityPageRowExistenceSource:
-		if compKind == entityPageRowFieldSource {
+	case EntityPageRowFieldSource, EntityPageRowExistenceSource:
+		if compKind == EntityPageRowFieldSource {
 			er.Key = cloneNonEmpty(columns.entryKey.Value(row))
 		}
 		er.FieldSource = graph.FieldSource{
@@ -460,7 +460,7 @@ func (b *entityBuild) applyFromColumns(columns parquetCommitColumnSet, row int, 
 			Version:    columns.fieldSourceVersion.Value(row),
 			UpdatedAt:  parquetio.ParseTime(columns.fieldSourceUpdatedAt.Value(row)),
 		}
-	case entityPageRowIdentity:
+	case EntityPageRowIdentity:
 		er.Key = cloneNonEmpty(columns.entryKey.Value(row))
 		er.Value = parquetio.Value{
 			Kind:        columns.valueKind.Value(row),
@@ -478,7 +478,7 @@ func (b *entityBuild) applyFromColumns(columns parquetCommitColumnSet, row int, 
 			Stale:      columns.entitySourceStale.Value(row),
 			StaleAt:    parquetio.ParseTime(columns.entitySourceStaleAt.Value(row)),
 		}
-	case entityPageRowMergedFrom:
+	case EntityPageRowMergedFrom:
 		er.Value = parquetio.Value{
 			Kind:        columns.valueKind.Value(row),
 			StringValue: cloneNonEmpty(columns.stringValue.Value(row)),

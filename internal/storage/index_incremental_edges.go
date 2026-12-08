@@ -25,7 +25,7 @@ func (s *TenantStore) buildIncrementalEdgeShards(ctx context.Context, tenantID s
 			return edgeShardID(edge.From)
 		},
 		func(catalog *IndexCatalog) {
-			s.decorateIndexCatalog(catalog, tenantID)
+			s.indexLayoutFor(ctx).decorateIndexCatalog(catalog, tenantID)
 		},
 	)
 }
@@ -189,7 +189,7 @@ func (s *TenantStore) buildIncrementalEdgeShardsFor(ctx context.Context, tenantI
 					if reverse {
 						next.Key = s.reverseEdgeShardVersionKey(tenantID, version, relationType, objectID)
 					} else {
-						next.Key = s.parquetEdgeShardVersionKey(tenantID, version, relationType, objectID)
+						next.Key = s.indexLayoutFor(ctx).parquetEdgeShardVersionKey(tenantID, version, relationType, objectID)
 					}
 					if ranged && object.ContentHash == next.ContentHash && object.SchemaHash == next.SchemaHash {
 						next = object

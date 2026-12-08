@@ -152,8 +152,7 @@ func (s *TenantStore) getIndexDefinitionsWithMeta(ctx context.Context, tenantID 
 		return IndexDefinitionRecord{}, ObjectMeta{}, err
 	}
 	key := s.indexDefinitionsKey(tenantID)
-
-	data, meta, err := s.Objects.GetWithMeta(ctx, key)
+	data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return IndexDefinitionRecord{TenantID: tenantID}, ObjectMeta{Key: key}, nil
 	}

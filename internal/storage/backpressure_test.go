@@ -84,8 +84,9 @@ func TestInodePressurePreservesReadsDrainAndCleanup(t *testing.T) {
 	available = 128
 	_, err = store.Commit(ctx, "tenant-a", mutations, CommitOptions{})
 	assertBackpressureReason(t, err, "disk_inodes_low")
-	_, err = store.Compact(ctx, "tenant-a")
-	assertBackpressureReason(t, err, "disk_inodes_low")
+	if _, err = store.Compact(ctx, "tenant-a"); err != nil {
+		t.Fatalf("inode recovery compaction: %v", err)
+	}
 	status, err := store.DiskSpace(ctx)
 	if err != nil || status.WriteReady || status.MinimumFreeInodes != 500 {
 		t.Fatalf("disk status=%+v err=%v", status, err)

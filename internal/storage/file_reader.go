@@ -9,6 +9,7 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/parquet"
 )
 
@@ -68,6 +69,32 @@ func openFileReader(ctx context.Context, objects ObjectStore, key string) (fileR
 	return &managedFileReader{ReaderAtSeeker: bytes.NewReader(data), ctx: ctx, close: func() error { return nil }}, nil
 }
 
+type parquetDecodeFile struct {
+	source  borrowedParquetSource // Arrow may close the source; the caller owns the actual handle.
+	release func()
+}
+
+func (f *parquetDecodeFile) Close() error {
+	defer f.release()
+	return f.source.fileReader.Close()
+}
+
+// openParquetDecodeReader always takes decode admission before an object-read slot.
+// The caller owns both until Close; the nested decoder reuses the admission.
+func openParquetDecodeReader(ctx context.Context, objects ObjectStore, key string) (context.Context, *parquetDecodeFile, error) {
+	release, err := parquetio.AcquireDecode(ctx)
+	if err != nil {
+		return ctx, nil, err
+	}
+	ctx = parquetio.WithDecodeAdmission(ctx)
+	reader, err := openFileReader(ctx, objects, key)
+	if err != nil {
+		release()
+		return ctx, nil, err
+	}
+	return ctx, &parquetDecodeFile{source: borrowedParquetSource{reader}, release: release}, nil
+}
+
 func (s *FileStore) OpenReader(ctx context.Context, key string) (result fileReader, err error) {
 	defer func() { recordReplicationFailure(ctx, err) }()
 	releaseOperation, operationErr := s.beginLifecycleOperation(ctx)
@@ -86,7 +113,12 @@ func (s *FileStore) OpenReader(ctx context.Context, key string) (result fileRead
 	}
 	// An open descriptor remains valid across directory renames. Only opening
 	// it participates in the switch barrier; its lifetime still pins Close.
-	defer unlock()
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			unlock()
+		}
+	}()
 	if err := objectContextErr(ctx); err != nil {
 		return nil, err
 	}
@@ -97,11 +129,29 @@ func (s *FileStore) OpenReader(ctx context.Context, key string) (result fileRead
 	if err != nil {
 		return nil, err
 	}
+	openPackedFallback := func() (fileReader, error) {
+		unlock()
+		unlocked = true
+		data, packedErr := s.packedReceipt(ctx, key)
+		if packedErr != nil {
+			return nil, packedErr
+		}
+		transferred = true
+		return &managedFileReader{ReaderAtSeeker: bytes.NewReader(data), ctx: ctx, close: func() error { releaseOperation(); return nil }}, nil
+	}
 	if err := s.verifySafeMutationParent(ctx, path); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			if _, isReceipt := s.receipt(key); isReceipt {
+				return openPackedFallback()
+			}
+		}
 		return nil, err
 	}
 	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if os.IsNotExist(err) {
+		if _, isReceipt := s.receipt(key); isReceipt {
+			return openPackedFallback()
+		}
 		return nil, ErrNotFound
 	}
 	if err != nil {
@@ -150,9 +200,13 @@ func (s *ReadProtectedObjectStore) Exists(ctx context.Context, key string) (bool
 	return objectExists(ctx, s.Inner, key)
 }
 func (s *MeteredObjectStore) Exists(ctx context.Context, key string) (bool, error) {
-	ctx, done := s.start(ctx, "head", key, -1)
+	ctx, done := s.start(withExpectedObjectNotFound(ctx), "head", key, -1)
 	ok, err := objectExists(ctx, s.Inner, key)
-	done(err)
+	if !ok && err == nil {
+		done(ErrNotFound)
+	} else {
+		done(err)
+	}
 	return ok, err
 }
 

@@ -73,6 +73,9 @@ func run(args []string) (err error) {
 	if cfg.Raft.Enabled && command.kind != commandServe {
 		return fmt.Errorf("offline commands are disabled in HA mode; use the cluster HTTP API")
 	}
+	if command.kind == commandStorageCleanup {
+		return cleanupStorage(args[1:], cfg)
+	}
 	if command.kind == commandReceiptCheck {
 		return runReceiptCheck(cfg, args[1:])
 	}

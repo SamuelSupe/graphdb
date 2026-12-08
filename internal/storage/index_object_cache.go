@@ -26,6 +26,10 @@ type IndexObjectCacheConfig struct {
 	DiskMaxBytes  int64
 	DiskTTL       time.Duration
 	RevalidateTTL time.Duration
+	// Zero preserves decoded-cache sizing derived from MaxEntries and MaxBytes.
+	// Decoded entity pages and snapshot edge shards share this separate budget.
+	EntityPageCacheEntries  int
+	EntityPageCacheMaxBytes int64
 }
 
 type indexObjectCache struct {
@@ -103,8 +107,14 @@ func (s *TenantStore) ConfigureIndexObjectCache(config IndexObjectCacheConfig) {
 		cache.disk = newIndexDiskCache(config.DiskDir, cache.max, diskMaxBytes, ttl)
 	}
 	s.indexCache = cache
-	s.entityPageCache = newConfiguredEntityPageCache(config.MaxEntries)
-	if config.MaxBytes > 0 {
+	pageEntries := config.EntityPageCacheEntries
+	if pageEntries == 0 {
+		pageEntries = config.MaxEntries
+	}
+	s.entityPageCache = newConfiguredEntityPageCache(pageEntries)
+	if config.EntityPageCacheMaxBytes > 0 {
+		s.entityPageCache.maxBytes = config.EntityPageCacheMaxBytes
+	} else if config.MaxBytes > 0 {
 		entityMax := config.MaxBytes / 2
 		if exclusiveFileStore(s.Objects) != nil {
 			// Local disk entity pages read directly from the OS page cache
@@ -135,7 +145,7 @@ func (s *TenantStore) cachedIndexObjectWithVerification(ctx context.Context, kin
 	if s.indexCache == nil || contentHash == "" || schemaHash == "" {
 		return nil, ObjectMeta{}, false, false, nil
 	}
-	cacheKey := indexObjectCacheKey(kind, tenantID, version, objectKey, contentHash, schemaHash)
+	cacheKey := indexObjectCacheKey(kind, tenantID, s.indexObjectCacheVersion(tenantID, version, objectKey), objectKey, contentHash, schemaHash)
 	entry, ok, err := s.indexCache.getForContent(ctx, cacheKey, objectKey, contentHash)
 	s.recordIndexCache(tenantID, kind, cacheStatus(ok, err))
 	if err != nil || !ok {
@@ -198,7 +208,7 @@ func (s *TenantStore) putCachedIndexObjectState(kind string, tenantID string, ve
 	if s.indexCache == nil || contentHash == "" || schemaHash == "" || len(data) == 0 {
 		return
 	}
-	cacheKey := indexObjectCacheKey(kind, tenantID, version, objectKey, contentHash, schemaHash)
+	cacheKey := indexObjectCacheKey(kind, tenantID, s.indexObjectCacheVersion(tenantID, version, objectKey), objectKey, contentHash, schemaHash)
 	s.indexCache.putForContent(cacheKey, contentHash, cachedIndexObject{data: data, meta: meta, validatedAt: time.Now(), verified: verified})
 }
 
@@ -207,7 +217,7 @@ func (s *TenantStore) markCachedIndexObjectVerified(kind string, tenantID string
 		return
 	}
 	s.indexCache.markContentVerified(
-		indexObjectCacheKey(kind, tenantID, version, objectKey, contentHash, schemaHash),
+		indexObjectCacheKey(kind, tenantID, s.indexObjectCacheVersion(tenantID, version, objectKey), objectKey, contentHash, schemaHash),
 		contentHash,
 	)
 }
@@ -216,7 +226,18 @@ func (s *TenantStore) dropCachedIndexObject(kind string, tenantID string, versio
 	if s.indexCache == nil || contentHash == "" || schemaHash == "" || objectKey == "" {
 		return
 	}
-	s.indexCache.drop(indexObjectCacheKey(kind, tenantID, version, objectKey, contentHash, schemaHash))
+	s.indexCache.drop(indexObjectCacheKey(kind, tenantID, s.indexObjectCacheVersion(tenantID, version, objectKey), objectKey, contentHash, schemaHash))
+}
+
+// Unchanged immutable index objects are shared by later catalogs. Key them by
+// the object's own version, not the moving catalog version. Mutable/legacy and
+// future-object paths keep the old version isolation. Tenant, path, content,
+// schema and existing ETag revalidation remain part of cache validation.
+func (s *TenantStore) indexObjectCacheVersion(tenantID string, version int64, key string) int64 {
+	if objectVersion, ok := s.parquetVersionFromKey(tenantID, key); ok && objectVersion >= 0 && objectVersion <= version {
+		return objectVersion
+	}
+	return version
 }
 
 func (s *TenantStore) prefetchIndexObject(ctx context.Context, kind string, tenantID string, version int64, objectKey string, contentHash string, schemaHash string) {

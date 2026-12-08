@@ -112,6 +112,7 @@ func (s *TenantStore) compactRangeSlice(ctx context.Context, tenant string, skip
 	if manifest.Version != catalog.Version {
 		return false, true, 0, nil
 	}
+	previousCatalog := cloneIndexCatalog(catalog)
 	var entities []EntityPageData
 	var edges []EdgeShardData
 	var reverse ReverseIndexCatalog
@@ -312,6 +313,11 @@ func (s *TenantStore) compactRangeSlice(ctx context.Context, tenant string, skip
 		err = mutator.PublishReverseCatalog(ctx, tenant, reverse, catalog.Version, reverseMeta)
 	} else {
 		_, err = mutator.PublishForwardCatalog(ctx, tenant, catalog, meta, true)
+		if err == nil {
+			// The temporary encoder store is not serviced by maintenance. Keep
+			// publication hints on the owning store's bounded background queue.
+			s.enqueueObsoleteIndexObjects(ctx, tenant, previousCatalog, catalog)
+		}
 	}
 	return err == nil, false, 0, err
 }

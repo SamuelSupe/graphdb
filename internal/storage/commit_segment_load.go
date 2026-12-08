@@ -8,8 +8,6 @@ import (
 	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
 )
 
-const commitSegmentLoadConcurrency = 4
-
 type commitSegmentLoadResult struct {
 	index int
 	items []commitSegmentItem
@@ -28,7 +26,7 @@ func (s *TenantStore) applyCommitSegments(
 
 	loadCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	workers := min(parquetio.ControlLoadConcurrency(ctx, commitSegmentLoadConcurrency), len(refs))
+	workers := min(parquetio.ControlLoadConcurrency(ctx, s.commitSegmentLoadConcurrency()), len(refs))
 	jobs := make(chan int, workers)
 	results := make(chan commitSegmentLoadResult, workers)
 	var group sync.WaitGroup

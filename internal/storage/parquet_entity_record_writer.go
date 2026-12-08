@@ -8,6 +8,8 @@ import (
 
 	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
 	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
@@ -249,38 +251,95 @@ func writeParquetEntityRecordColumns(output io.Writer, cols *parquetEntityRecord
 	case func() bool { err = writeInt64(parquetEntityRecordColumnOrdinal, cols.ordinal); return err != nil }():
 	case func() bool { err = writeBytes(parquetEntityRecordColumnPageHash, cols.pageHash); return err != nil }():
 	case func() bool { err = writeBytes(parquetEntityRecordColumnPageETag, cols.pageETag); return err != nil }():
-	case func() bool { err = writeBytes(parquetEntityRecordColumnContentHash, cols.contentHash); return err != nil }():
+	case func() bool {
+		err = writeBytes(parquetEntityRecordColumnContentHash, cols.contentHash)
+		return err != nil
+	}():
 	case func() bool { err = writeBool(parquetEntityRecordColumnDeleted, cols.deleted); return err != nil }():
 	case func() bool { err = writeInt64(parquetEntityRecordColumnVersion, cols.version); return err != nil }():
 	case func() bool { err = writeBytes(parquetEntityRecordColumnUpdatedAt, cols.updatedAt); return err != nil }():
 	case func() bool { err = writeBytes(parquetEntityRecordColumnKind, cols.kind); return err != nil }():
 	case func() bool { err = writeBytes(parquetEntityRecordColumnSource, cols.source); return err != nil }():
 	case func() bool { err = writeBytes(parquetEntityRecordColumnExternalID, cols.externalID); return err != nil }():
-	case func() bool { err = writeInt64(parquetEntityRecordColumnEntityVersion, cols.entityVersion); return err != nil }():
-	case func() bool { err = writeBytes(parquetEntityRecordColumnEntityCreatedAt, cols.entityCreatedAt); return err != nil }():
-	case func() bool { err = writeBytes(parquetEntityRecordColumnEntityUpdatedAt, cols.entityUpdatedAt); return err != nil }():
-	case func() bool { err = writeFloat64(parquetEntityRecordColumnConfidence, cols.confidence); return err != nil }():
+	case func() bool {
+		err = writeInt64(parquetEntityRecordColumnEntityVersion, cols.entityVersion)
+		return err != nil
+	}():
+	case func() bool {
+		err = writeBytes(parquetEntityRecordColumnEntityCreatedAt, cols.entityCreatedAt)
+		return err != nil
+	}():
+	case func() bool {
+		err = writeBytes(parquetEntityRecordColumnEntityUpdatedAt, cols.entityUpdatedAt)
+		return err != nil
+	}():
+	case func() bool {
+		err = writeFloat64(parquetEntityRecordColumnConfidence, cols.confidence)
+		return err != nil
+	}():
 	case func() bool { err = writeInt64(parquetEntityRecordColumnSourceRank, cols.sourceRank); return err != nil }():
 	case func() bool { err = writeBytes(parquetEntityRecordColumnSplitFrom, cols.splitFrom); return err != nil }():
 	case func() bool { err = writeBytes(parquetEntityRecordColumnRowKind, cols.rowKind); return err != nil }():
 	case func() bool { err = writeInt64(parquetEntityRecordColumnRowOrdinal, cols.rowOrdinal); return err != nil }():
 	case func() bool { err = writeBytes(parquetEntityRecordColumnEntryKey, cols.entryKey); return err != nil }():
 	case func() bool { err = writeBytes(parquetEntityRecordColumnValueKind, cols.valueKind); return err != nil }():
-	case func() bool { err = writeBytes(parquetEntityRecordColumnStringValue, cols.stringValue); return err != nil }():
+	case func() bool {
+		err = writeBytes(parquetEntityRecordColumnStringValue, cols.stringValue)
+		return err != nil
+	}():
 	case func() bool { err = writeBool(parquetEntityRecordColumnBoolValue, cols.boolValue); return err != nil }():
-	case func() bool { err = writeFloat64(parquetEntityRecordColumnFloatValue, cols.floatValue); return err != nil }():
-	case func() bool { err = writeBytes(parquetEntityRecordColumnFieldSourceSource, cols.fieldSourceSource); return err != nil }():
-	case func() bool { err = writeInt64(parquetEntityRecordColumnFieldSourcePriority, cols.fieldSourcePriority); return err != nil }():
-	case func() bool { err = writeFloat64(parquetEntityRecordColumnFieldSourceConfidence, cols.fieldSourceConfidence); return err != nil }():
-	case func() bool { err = writeInt64(parquetEntityRecordColumnFieldSourceVersion, cols.fieldSourceVersion); return err != nil }():
-	case func() bool { err = writeBytes(parquetEntityRecordColumnFieldSourceUpdatedAt, cols.fieldSourceUpdatedAt); return err != nil }():
-	case func() bool { err = writeBytes(parquetEntityRecordColumnEntitySourceSource, cols.entitySourceSource); return err != nil }():
-	case func() bool { err = writeBytes(parquetEntityRecordColumnEntitySourceExternalID, cols.entitySourceExternalID); return err != nil }():
-	case func() bool { err = writeFloat64(parquetEntityRecordColumnEntitySourceConfidence, cols.entitySourceConfidence); return err != nil }():
-	case func() bool { err = writeInt64(parquetEntityRecordColumnEntitySourcePriority, cols.entitySourcePriority); return err != nil }():
-	case func() bool { err = writeBytes(parquetEntityRecordColumnEntitySourceObservedAt, cols.entitySourceObservedAt); return err != nil }():
-	case func() bool { err = writeBool(parquetEntityRecordColumnEntitySourceStale, cols.entitySourceStale); return err != nil }():
-	case func() bool { err = writeBytes(parquetEntityRecordColumnEntitySourceStaleAt, cols.entitySourceStaleAt); return err != nil }():
+	case func() bool {
+		err = writeFloat64(parquetEntityRecordColumnFloatValue, cols.floatValue)
+		return err != nil
+	}():
+	case func() bool {
+		err = writeBytes(parquetEntityRecordColumnFieldSourceSource, cols.fieldSourceSource)
+		return err != nil
+	}():
+	case func() bool {
+		err = writeInt64(parquetEntityRecordColumnFieldSourcePriority, cols.fieldSourcePriority)
+		return err != nil
+	}():
+	case func() bool {
+		err = writeFloat64(parquetEntityRecordColumnFieldSourceConfidence, cols.fieldSourceConfidence)
+		return err != nil
+	}():
+	case func() bool {
+		err = writeInt64(parquetEntityRecordColumnFieldSourceVersion, cols.fieldSourceVersion)
+		return err != nil
+	}():
+	case func() bool {
+		err = writeBytes(parquetEntityRecordColumnFieldSourceUpdatedAt, cols.fieldSourceUpdatedAt)
+		return err != nil
+	}():
+	case func() bool {
+		err = writeBytes(parquetEntityRecordColumnEntitySourceSource, cols.entitySourceSource)
+		return err != nil
+	}():
+	case func() bool {
+		err = writeBytes(parquetEntityRecordColumnEntitySourceExternalID, cols.entitySourceExternalID)
+		return err != nil
+	}():
+	case func() bool {
+		err = writeFloat64(parquetEntityRecordColumnEntitySourceConfidence, cols.entitySourceConfidence)
+		return err != nil
+	}():
+	case func() bool {
+		err = writeInt64(parquetEntityRecordColumnEntitySourcePriority, cols.entitySourcePriority)
+		return err != nil
+	}():
+	case func() bool {
+		err = writeBytes(parquetEntityRecordColumnEntitySourceObservedAt, cols.entitySourceObservedAt)
+		return err != nil
+	}():
+	case func() bool {
+		err = writeBool(parquetEntityRecordColumnEntitySourceStale, cols.entitySourceStale)
+		return err != nil
+	}():
+	case func() bool {
+		err = writeBytes(parquetEntityRecordColumnEntitySourceStaleAt, cols.entitySourceStaleAt)
+		return err != nil
+	}():
 	}
 	if err != nil {
 		_ = writer.Close()
@@ -291,4 +350,78 @@ func writeParquetEntityRecordColumns(output io.Writer, cols *parquetEntityRecord
 		return err
 	}
 	return writer.Close()
+}
+
+func writeParquetEntityRecordBatch(output io.Writer, batch arrow.RecordBatch) error {
+	writer := file.NewParquetWriter(
+		output,
+		sharedParquetEntityRecordFileSchema.Root(),
+		file.WithWriterProps(parquetEntityRecordWriterProperties),
+	)
+	rowGroup := writer.AppendRowGroup()
+	for column := 0; column < int(batch.NumCols()); column++ {
+		columnWriter, err := rowGroup.NextColumn()
+		if err != nil {
+			_ = writer.Close()
+			return err
+		}
+		if err := writeParquetEntityRecordColumn(columnWriter, batch.Column(column)); err != nil {
+			_ = writer.Close()
+			return fmt.Errorf("write entity record column %d: %w", column, err)
+		}
+	}
+	if err := rowGroup.Close(); err != nil {
+		_ = writer.Close()
+		return err
+	}
+	return writer.Close()
+}
+
+func writeParquetEntityRecordColumn(writer file.ColumnChunkWriter, values arrow.Array) error {
+	if values.NullN() != 0 {
+		return fmt.Errorf("unexpected null values")
+	}
+	switch typed := values.(type) {
+	case *array.String:
+		column, ok := writer.(*file.ByteArrayColumnChunkWriter)
+		if !ok {
+			return fmt.Errorf("unexpected string writer %T", writer)
+		}
+		offsets := typed.ValueOffsets()
+		data := typed.ValueBytes()
+		base := offsets[0]
+		encoded := make([]parquet.ByteArray, typed.Len())
+		for i := range encoded {
+			encoded[i] = data[offsets[i]-base : offsets[i+1]-base]
+		}
+		_, err := column.WriteBatch(encoded, nil, nil)
+		return err
+	case *array.Int64:
+		column, ok := writer.(*file.Int64ColumnChunkWriter)
+		if !ok {
+			return fmt.Errorf("unexpected int64 writer %T", writer)
+		}
+		_, err := column.WriteBatch(typed.Int64Values(), nil, nil)
+		return err
+	case *array.Float64:
+		column, ok := writer.(*file.Float64ColumnChunkWriter)
+		if !ok {
+			return fmt.Errorf("unexpected float64 writer %T", writer)
+		}
+		_, err := column.WriteBatch(typed.Float64Values(), nil, nil)
+		return err
+	case *array.Boolean:
+		column, ok := writer.(*file.BooleanColumnChunkWriter)
+		if !ok {
+			return fmt.Errorf("unexpected bool writer %T", writer)
+		}
+		encoded := make([]bool, typed.Len())
+		for i := range encoded {
+			encoded[i] = typed.Value(i)
+		}
+		_, err := column.WriteBatch(encoded, nil, nil)
+		return err
+	default:
+		return fmt.Errorf("unsupported array type %T", values)
+	}
 }

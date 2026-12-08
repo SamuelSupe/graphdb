@@ -238,6 +238,8 @@ func (c *Cluster) propose(ctx context.Context, cmd command) ([]byte, error) {
 	cmd.TupleIdentity = c.config.Protocol >= 4
 	cmd.Prefix = c.App.Store.Prefix
 	c.App.mu.RLock()
+	layout := c.App.Store.IndexWriteLayout
+	cmd.IndexLayout = &layout
 	if cmd.Kind == "http" || cmd.Kind == "accept" || cmd.Kind == "flush" || cmd.Kind == "task" {
 		policy := storage.BackpressureConfig{}
 		if c.App.Store.Backpressure != nil {

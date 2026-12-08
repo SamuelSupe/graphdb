@@ -108,6 +108,39 @@ func TestTenantStoreCommitLoadAndCompact(t *testing.T) {
 	}
 }
 
+func TestCompactForIngestRecoverySkipsIngestBarrier(t *testing.T) {
+	ctx := context.Background()
+	store := NewTenantStore(NewMemoryStore(), "test")
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
+	}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	barrierCalls := 0
+	store.SetIngestBarrier(func(context.Context, string) error {
+		barrierCalls++
+		return errors.New("pending WAL cannot flush")
+	})
+	if _, err := store.Compact(ctx, "tenant-a"); err != nil {
+		t.Fatalf("regular compact: %v", err)
+	}
+	if barrierCalls != 0 {
+		t.Fatalf("regular compact barrier calls = %d, want 0", barrierCalls)
+	}
+
+	manifest, err := store.Compact(ctx, "tenant-a")
+	if err != nil {
+		t.Fatalf("recovery compact: %v", err)
+	}
+	if barrierCalls != 0 {
+		t.Fatalf("recovery compact invoked barrier; calls = %d, want 0", barrierCalls)
+	}
+	if manifest.SnapshotVersion != manifest.Version || ManifestCommitTailLength(manifest) != 0 {
+		t.Fatalf("recovery compact manifest = %#v", manifest)
+	}
+}
+
 func TestCompactSnapshotBuildDoesNotBlockCommit(t *testing.T) {
 	ctx := context.Background()
 	base := NewMemoryStore()
@@ -1191,6 +1224,29 @@ func TestReaderCacheRefreshCachedEvictsIdleTenants(t *testing.T) {
 	}
 }
 
+func TestReaderCacheRefreshCachedKeepsIdleTenantWhenEvictionDisabled(t *testing.T) {
+	ctx := context.Background()
+	store := NewTenantStore(NewMemoryStore(), "test")
+	cache := NewReaderCache(store, time.Minute)
+	cache.IdleTTL = 0
+	if _, err := store.Commit(ctx, "tenant-a", sampleMutations(), CommitOptions{}); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if _, _, err := cache.Load(ctx, "tenant-a"); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	cache.mu.Lock()
+	entry := cache.entries["tenant-a"]
+	entry.lastAccess = time.Now().Add(-time.Hour)
+	cache.entries["tenant-a"] = entry
+	cache.mu.Unlock()
+
+	cache.RefreshCached(ctx)
+	if !cacheHasTenant(cache, "tenant-a") {
+		t.Fatal("idle tenant was evicted while idle eviction was disabled")
+	}
+}
+
 func TestReaderCacheRefreshCachedKeepsActiveStaleTenant(t *testing.T) {
 	ctx := context.Background()
 	store := NewTenantStore(NewMemoryStore(), "test")
@@ -1390,8 +1446,8 @@ func TestReaderCacheRefreshAndLoadShareTenantLoad(t *testing.T) {
 		t.Fatal("load during refresh did not observe refreshed graph")
 	}
 	<-refreshDone
-	if got := counting.Count(); got != 2 {
-		t.Fatalf("commit object reads = %d, want one shared refresh/load of two commits", got)
+	if got := counting.Count(); got != 1 {
+		t.Fatalf("commit object reads = %d, want only the new commit during shared incremental refresh", got)
 	}
 }
 

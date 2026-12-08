@@ -87,7 +87,7 @@ func (s *FileStore) ensureSafeDirectory(dir string, journal *replicationJournal)
 	// Standalone writers require an immediate parent barrier. Replicated
 	// writers share the journal's rollback and final publication barrier.
 	s.directoryMu.RLock()
-	if s.pendingDirectorySync == "" {
+	if s.pendingDirectorySync.Load() == nil {
 		err := s.walkSafeDir(dir, false, nil)
 		if !errors.Is(err, ErrNotFound) {
 			s.directoryMu.RUnlock()
@@ -99,11 +99,11 @@ func (s *FileStore) ensureSafeDirectory(dir string, journal *replicationJournal)
 	// must not publish beneath a mkdir whose parent has not been synced yet.
 	s.directoryMu.Lock()
 	defer s.directoryMu.Unlock()
-	if s.pendingDirectorySync != "" {
-		if err := syncDir(s.pendingDirectorySync); err != nil {
+	if pending := s.pendingDirectorySync.Load(); pending != nil {
+		if err := syncDir(*pending); err != nil {
 			return err
 		}
-		s.pendingDirectorySync = ""
+		s.pendingDirectorySync.Store(nil)
 	}
 	return s.walkSafeDir(dir, true, journal)
 }
@@ -214,17 +214,20 @@ func (s *FileStore) ensureSafeDirComponent(path string, create bool, journal *re
 		if !create {
 			return nil, ErrNotFound
 		}
-		if err := os.Mkdir(path, 0o755); err != nil && !os.IsExist(err) {
+		if err := os.Mkdir(path, 0o755); err == nil {
+			s.recordDirectoryChange(context.Background(), path, inodeCreated)
+		} else if !os.IsExist(err) {
 			return nil, err
 		}
 		if journal != nil {
 			journal.deferDirectorySync(filepath.Dir(path))
 		} else {
-			s.pendingDirectorySync = filepath.Dir(path)
-			if err := syncDir(s.pendingDirectorySync); err != nil {
+			parent := filepath.Dir(path)
+			s.pendingDirectorySync.Store(&parent)
+			if err := syncDir(parent); err != nil {
 				return nil, err
 			}
-			s.pendingDirectorySync = ""
+			s.pendingDirectorySync.Store(nil)
 		}
 		info, err = os.Lstat(path)
 	}
@@ -240,7 +243,7 @@ func (s *FileStore) ensureSafeDirComponent(path string, create bool, journal *re
 	return info, nil
 }
 
-func readFileStoreObjectState(path string, includeETag bool) (string, bool, error) {
+func readFileStoreObjectState(path string, includeETag bool, observed ...*os.FileInfo) (string, bool, error) {
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
 		return "", false, nil
@@ -250,6 +253,9 @@ func readFileStoreObjectState(path string, includeETag bool) (string, bool, erro
 	}
 	if !info.Mode().IsRegular() {
 		return "", false, fmt.Errorf("object path %q is not a regular file", path)
+	}
+	if len(observed) > 0 && observed[0] != nil {
+		*observed[0] = info
 	}
 	if !includeETag {
 		return "", true, nil

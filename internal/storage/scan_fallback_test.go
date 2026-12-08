@@ -26,7 +26,7 @@ func TestReadViewEntityPagesPreserveOrderingAndOwnership(t *testing.T) {
 	}
 	manifest := Manifest{TenantID: "tenant-a", Version: 7}
 	cache := NewReaderCache(NewTenantStore(NewMemoryStore(), "test"), time.Minute)
-	if err := cache.storeEntryLocked("tenant-a", cacheEntry{graph: g, manifest: manifest}); err != nil {
+	if err := cache.storeEntryLocked("tenant-a", cacheEntry{graph: g, manifest: manifest, bytes: readerCacheEntryBytes(loadedGraph{Graph: g})}); err != nil {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
@@ -72,7 +72,7 @@ func TestReadViewEntityPagesPreserveOrderingAndOwnership(t *testing.T) {
 	restored.Version = 7
 	restored.Entities.Set("host:restored", graph.Entity{ID: "host:restored", Kind: "host"})
 	cache.Invalidate("tenant-a")
-	if err := cache.storeEntryLocked("tenant-a", cacheEntry{graph: restored, manifest: manifest}); err != nil {
+	if err := cache.storeEntryLocked("tenant-a", cacheEntry{graph: restored, manifest: manifest, bytes: readerCacheEntryBytes(loadedGraph{Graph: restored})}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := cache.ListEntitiesFromReadView(ctx, "tenant-a", restored, manifest, EntityScanOptions{})

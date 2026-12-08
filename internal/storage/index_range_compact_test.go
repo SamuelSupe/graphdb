@@ -10,6 +10,14 @@ import (
 )
 
 func TestRangeCompactionOnePairPerSliceAndResourceRelease(t *testing.T) {
+	for _, flat := range []bool{false, true} {
+		t.Run(fmt.Sprintf("flat=%v", flat), func(t *testing.T) {
+			testRangeCompactionOnePair(t, flat)
+		})
+	}
+}
+
+func testRangeCompactionOnePair(t *testing.T, flat bool) {
 	ctx := context.Background()
 	files, err := OpenFileStore(t.TempDir())
 	if err != nil {
@@ -18,6 +26,7 @@ func TestRangeCompactionOnePairPerSliceAndResourceRelease(t *testing.T) {
 	defer files.Close()
 	s := NewTenantStore(files, "test")
 	s.WriteIndexRangePages = true
+	s.WriteIndexFlatLayout = flat
 	s.WriteEntityRecords = false
 	defer s.ShutdownTasks(ctx)
 	var entities []graph.Entity
@@ -96,6 +105,11 @@ func TestRangeCompactionOnePairPerSliceAndResourceRelease(t *testing.T) {
 	}
 	if len(next.EntityPages[0].Objects) != 3 {
 		t.Fatal("one slice merged more than one pair")
+	}
+	for _, object := range next.EntityPages[0].Objects {
+		if got := logicalParquetObjectKey(object.Key) != object.Key; got != flat {
+			t.Fatalf("range compaction changed the write layout: %s", object.Key)
+		}
 	}
 	if s.maintenance.bytes != 0 || len(s.maintenance.builds) != 0 || len(s.maintenance.encodes) != 0 {
 		t.Fatal("slice retained maintenance resources")

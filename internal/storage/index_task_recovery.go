@@ -45,9 +45,16 @@ func (s *TenantStore) reconcileInactiveIndexTask(
 			return nil
 		},
 	)
-	if err == nil || errors.Is(err, errTaskRecoveryStateChanged) {
+	if err == nil {
+		if s.TaskLogger != nil {
+			s.TaskLogger.InfoContext(ctx, "index_rebuild_task_recovered", indexTaskLogFields(updated))
+		}
 		return updated
 	}
+	if errors.Is(err, errTaskRecoveryStateChanged) {
+		return updated
+	}
+	s.logIndexTaskError(ctx, "index_rebuild_task_recovery_failed", task, err)
 	return task
 }
 
@@ -83,11 +90,13 @@ func (s *TenantStore) mutateIndexTask(
 		if err == nil {
 			if current.Type == "rebuild" &&
 				!indexTaskStillActive(current) {
-				_ = s.clearIndexRebuildRunningMarker(
+				if err := s.clearIndexRebuildRunningMarker(
 					ctx,
 					tenantID,
 					taskID,
-				)
+				); err != nil {
+					s.logIndexTaskError(ctx, "index_rebuild_marker_cleanup_failed", current, err)
+				}
 			}
 			return current, nil
 		}

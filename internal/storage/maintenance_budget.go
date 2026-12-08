@@ -6,10 +6,14 @@ import (
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"go.opentelemetry.io/otel/attribute"
 	"golang.org/x/sync/semaphore"
 )
 
-const defaultMaintenanceBytes int64 = 512 << 20
+const (
+	defaultMaintenanceBytes           int64 = 1 << 30
+	defaultMaintenanceBuildConcurrent       = 4
+)
 
 type maintenanceBudgetKey struct{}
 
@@ -46,10 +50,19 @@ func (s *TenantStore) admitMaintenance(ctx context.Context, bytes int64) (contex
 	budget := resources.memory
 	resources.mu.Unlock()
 	weight := min(bytes, limit)
-	if err := budget.Acquire(ctx, weight); err != nil {
+	waitStarted := time.Now()
+	waitCtx, waitSpan := startStorageSpan(ctx, "graphdb.storage.maintenance.memory_budget_wait",
+		attribute.Int64("graphdb.maintenance.estimated_bytes", bytes),
+		attribute.Int64("graphdb.maintenance.reserved_bytes", weight),
+		attribute.Int64("graphdb.maintenance.budget_bytes", limit),
+	)
+	err := budget.Acquire(waitCtx, weight)
+	endStorageSpan(waitSpan, err)
+	s.recordMaintenance("memory_budget_wait", waitStarted)
+	if err != nil {
 		return ctx, nil, err
 	}
-	if !acquireTaskSlot(ctx, resources.builds) {
+	if !s.acquireMaintenanceBuild(ctx) {
 		budget.Release(weight)
 		return ctx, nil, ctx.Err()
 	}
@@ -65,6 +78,21 @@ func (s *TenantStore) admitMaintenance(ctx context.Context, bytes int64) (contex
 		budget.Release(weight)
 		releaseTaskSlot(resources.builds)
 	}), nil
+}
+
+func (s *TenantStore) acquireMaintenanceBuild(ctx context.Context) bool {
+	started := time.Now()
+	defer s.recordMaintenance("build_slot_wait", started)
+	waitCtx, waitSpan := startStorageSpan(ctx, "graphdb.storage.maintenance.build_slot_wait",
+		attribute.Int("graphdb.maintenance.build_limit", cap(s.maintenance.builds)),
+	)
+	ok := acquireTaskSlot(waitCtx, s.maintenance.builds)
+	var err error
+	if !ok {
+		err = ctx.Err()
+	}
+	endStorageSpan(waitSpan, err)
+	return ok
 }
 
 type MaintenanceObserver interface {
@@ -134,7 +162,7 @@ func (r *maintenanceReservation) resize(bytes int64) bool {
 
 func (r *maintenanceReservation) activate(ctx context.Context) (context.Context, error) {
 	resources := r.store.maintenance
-	if !acquireTaskSlot(ctx, resources.builds) {
+	if !r.store.acquireMaintenanceBuild(ctx) {
 		return ctx, ctx.Err()
 	}
 	resources.mu.Lock()

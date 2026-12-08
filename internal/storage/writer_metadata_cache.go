@@ -19,9 +19,11 @@ type cachedSourcePolicy struct {
 }
 
 type cachedTenantConfig struct {
-	config     TenantConfig
-	configured bool
-	meta       ObjectMeta
+	ready          bool
+	indexGCEnabled bool
+	config         TenantConfig
+	configured     bool
+	meta           ObjectMeta
 }
 
 type cachedTenantMetadata struct {
@@ -61,21 +63,15 @@ func (s *TenantStore) deleteCachedSourcePolicy(tenantID string) {
 	delete(s.sourcePolicyCache, tenantID)
 }
 
-func (s *TenantStore) getCachedTenantConfig(tenantID string) (TenantConfig, bool, ObjectMeta, bool) {
+func (s *TenantStore) setCachedTenantConfig(tenant string, config TenantConfig, configured bool, meta ObjectMeta) {
+	cached := newCachedTenantConfig(config, configured, meta)
 	s.lockMu.Lock()
-	defer s.lockMu.Unlock()
-	cached, ok := s.tenantConfigCache[tenantID]
-	if !ok {
-		return TenantConfig{}, false, ObjectMeta{}, false
+	evictOneCacheEntry(s.tenantConfigCache, tenant, maxWriterMetadataCacheEntries)
+	s.tenantConfigCache[tenant] = cached
+	s.lockMu.Unlock()
+	if !cached.indexGCEnabled {
+		s.indexGCCandidates.discardTenant(tenant)
 	}
-	return cached.config, cached.configured, cached.meta, true
-}
-
-func (s *TenantStore) setCachedTenantConfig(tenantID string, config TenantConfig, configured bool, meta ObjectMeta) {
-	s.lockMu.Lock()
-	defer s.lockMu.Unlock()
-	evictOneCacheEntry(s.tenantConfigCache, tenantID, maxWriterMetadataCacheEntries)
-	s.tenantConfigCache[tenantID] = cachedTenantConfig{config: config, configured: configured, meta: meta}
 }
 
 func (s *TenantStore) deleteCachedTenantConfig(tenantID string) {
@@ -88,14 +84,14 @@ func (s *TenantStore) setCachedTenantMetadata(tenantID string, metadata TenantMe
 	s.lockMu.Lock()
 	defer s.lockMu.Unlock()
 	evictOneCacheEntry(s.tenantMetadataCache, tenantID, maxWriterMetadataCacheEntries)
-	s.tenantMetadataCache[tenantID] = cachedTenantMetadata{metadata: metadata, configured: configured, meta: meta, checkedAt: time.Now().UTC()}
+	s.tenantMetadataCache[tenantID] = &cachedTenantMetadata{metadata: metadata, configured: configured, meta: meta, checkedAt: time.Now().UTC()}
 }
 
 func (s *TenantStore) getCachedTenantMetadataFresh(tenantID string, now time.Time) (TenantMetadata, bool, ObjectMeta, bool) {
 	s.lockMu.Lock()
 	defer s.lockMu.Unlock()
 	cached, ok := s.tenantMetadataCache[tenantID]
-	if !ok || now.Sub(cached.checkedAt) >= s.lifecycleCacheTTL() {
+	if !ok || cached.checkedAt.IsZero() || now.Sub(cached.checkedAt) >= s.lifecycleCacheTTL() {
 		return TenantMetadata{}, false, ObjectMeta{}, false
 	}
 	return cached.metadata, cached.configured, cached.meta, true
@@ -152,18 +148,11 @@ func (s *TenantStore) getCachedIndexCatalog(tenantID string) (IndexCatalog, Obje
 	return copyIndexCatalog(cached.catalog), cached.meta, true
 }
 
-func (s *TenantStore) setCachedIndexCatalog(tenantID string, catalog IndexCatalog, meta ObjectMeta) {
-	contentHash := catalog.contentHash
-	if contentHash == "" {
-		contentHash, _ = indexCatalogContentHash(catalog)
-	}
-	s.setCachedIndexCatalogWithHash(tenantID, catalog, meta, contentHash)
-}
-
 func (s *TenantStore) setCachedIndexCatalogWithHash(tenantID string, catalog IndexCatalog, meta ObjectMeta, contentHash string) {
 	catalog.contentHash = contentHash
 	s.lockMu.Lock()
 	defer s.lockMu.Unlock()
+	delete(s.indexCatalogLoads, tenantID)
 	s.bumpIndexCatalogGenerationLocked(tenantID)
 	s.setCachedIndexCatalogEntryLocked(tenantID, cachedIndexCatalog{
 		catalog:     copyIndexCatalog(catalog),
@@ -223,7 +212,8 @@ func (s *TenantStore) deleteCachedIndexCatalog(tenantID string) {
 	s.bumpIndexCatalogGenerationLocked(tenantID)
 	s.bumpReverseIndexCatalogGenerationLocked(tenantID)
 	delete(s.indexCatalogCache, tenantID)
-	delete(s.reverseIndexCatalogCache, tenantID)
+	delete(s.indexCatalogLoads, tenantID)
+	s.invalidateReverseIndexCatalogLocked(tenantID)
 	for key := range s.compiledScanCatalogCache {
 		if strings.HasPrefix(key, tenantID+"\x00") {
 			delete(s.compiledScanCatalogCache, key)
@@ -253,4 +243,47 @@ func copyIndexCatalog(catalog IndexCatalog) IndexCatalog {
 		catalog.EntityPages[i].Objects = append([]IndexObject(nil), catalog.EntityPages[i].Objects...)
 	}
 	return catalog
+}
+
+// Missing config reads also get an identity. A concurrent config write, restore
+// or eviction replaces it so a slow read cannot refill the cache with old policy.
+func (s *TenantStore) tenantConfigReadToken(tenant string) *cachedTenantConfig {
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	if token := s.tenantConfigCache[tenant]; token != nil {
+		return token
+	}
+	evictOneCacheEntry(s.tenantConfigCache, tenant, maxWriterMetadataCacheEntries)
+	token := &cachedTenantConfig{}
+	s.tenantConfigCache[tenant] = token
+	return token
+}
+
+func newCachedTenantConfig(config TenantConfig, configured bool, meta ObjectMeta) *cachedTenantConfig {
+	return &cachedTenantConfig{config: config, configured: configured, meta: meta, ready: true, indexGCEnabled: config.Maintenance.indexCandidateGCEnabled()}
+}
+
+// The entry identity fences reads across mutations, invalidation and eviction.
+// A placeholder also protects a read which began with an empty cache, without
+// retaining an unbounded per-tenant generation map.
+func (s *TenantStore) tenantMetadataReadToken(tenantID string) *cachedTenantMetadata {
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	if cached := s.tenantMetadataCache[tenantID]; cached != nil {
+		return cached
+	}
+	evictOneCacheEntry(s.tenantMetadataCache, tenantID, maxWriterMetadataCacheEntries)
+	token := &cachedTenantMetadata{}
+	s.tenantMetadataCache[tenantID] = token
+	return token
+}
+
+func (s *TenantStore) cacheTenantMetadataRead(tenantID string, token *cachedTenantMetadata, metadata TenantMetadata, configured bool, meta ObjectMeta) bool {
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	if s.tenantMetadataCache[tenantID] != token {
+		return false
+	}
+	s.tenantMetadataCache[tenantID] = &cachedTenantMetadata{metadata: metadata, configured: configured, meta: meta, checkedAt: time.Now().UTC()}
+	return true
 }

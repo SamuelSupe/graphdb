@@ -173,6 +173,9 @@ func TestTenantMigrationRejectsInvalidStaleRelationSchemaData(t *testing.T) {
 	ctx := context.Background()
 	objects := NewMemoryStore()
 	store := NewTenantStore(objects, "test")
+	if _, err := store.CreateTenant(ctx, "tenant-a", TenantCreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	seedRelationSchemaGraph(t, ctx, store)
 	if _, err := store.PutRelationSchema(
 		ctx,

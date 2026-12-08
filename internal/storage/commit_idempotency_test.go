@@ -325,7 +325,10 @@ func TestDirectCommitIdempotencyRejectsDifferentPayload(t *testing.T) {
 
 func TestDirectCommitPreparedRecordRecoversAmbiguousManifestPublish(t *testing.T) {
 	ctx := context.Background()
-	objects := &writeThenFailManifestStore{ObjectStore: NewMemoryStore()}
+	objects := &writeThenFailManifestStore{
+		ObjectStore:       NewMemoryStore(),
+		staleReadsToServe: 1,
+	}
 	store := NewTenantStore(objects, "test")
 	mutations := graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}}}
 
@@ -338,6 +341,12 @@ func TestDirectCommitPreparedRecordRecoversAmbiguousManifestPublish(t *testing.T
 	}
 	if manifest.Version != 1 {
 		t.Fatalf("manifest version = %d, want published version 1", manifest.Version)
+	}
+	if len(manifest.CommitKeys) != 1 {
+		t.Fatalf("manifest commit keys = %#v, want one published commit", manifest.CommitKeys)
+	}
+	if _, err := objects.ObjectStore.Get(ctx, manifest.CommitKeys[0]); err != nil {
+		t.Fatalf("published commit object was removed after ambiguous manifest response: %v", err)
 	}
 
 	replay, err := store.CommitWithReport(ctx, "tenant-a", mutations, CommitOptions{IdempotencyKey: "idem-ambiguous"})
@@ -499,8 +508,10 @@ func TestDirectCommitWriterTakeoverInvalidatesIdempotencyMiss(t *testing.T) {
 
 type writeThenFailManifestStore struct {
 	ObjectStore
-	mu     sync.Mutex
-	failed bool
+	mu                sync.Mutex
+	failed            bool
+	ambiguous         bool
+	staleReadsToServe int
 }
 
 func (s *writeThenFailManifestStore) PutConditional(ctx context.Context, key string, data []byte, condition PutCondition) (ObjectMeta, error) {
@@ -518,11 +529,30 @@ func (s *writeThenFailManifestStore) PutConditional(ctx context.Context, key str
 				if err != nil {
 					return meta, err
 				}
+				s.mu.Lock()
+				s.ambiguous = true
+				s.mu.Unlock()
 				return meta, context.DeadlineExceeded
 			}
 		}
 	}
 	return s.ObjectStore.PutConditional(ctx, key, data, condition)
+}
+
+func (s *writeThenFailManifestStore) GetWithMeta(ctx context.Context, key string) ([]byte, ObjectMeta, error) {
+	if strings.HasSuffix(key, "/manifest.parquet") {
+		_, cleanupRead := ctx.Deadline()
+		s.mu.Lock()
+		serveStale := cleanupRead && s.ambiguous && s.staleReadsToServe > 0
+		if serveStale {
+			s.staleReadsToServe--
+		}
+		s.mu.Unlock()
+		if serveStale {
+			return nil, ObjectMeta{Key: key}, ErrNotFound
+		}
+	}
+	return s.ObjectStore.GetWithMeta(ctx, key)
 }
 
 type failNthIdempotencyPutStore struct {

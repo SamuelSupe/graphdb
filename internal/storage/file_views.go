@@ -4,11 +4,14 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
+
+	"go.opentelemetry.io/otel/trace"
 )
 
 type localViewGate struct {
 	clock                  uint64
-	active                 map[uint64]struct{}
+	active                 map[uint64]localReadView
 	cancelers              map[uint64]context.CancelFunc
 	retired                map[string]uint64
 	rootGeneration         uint64
@@ -26,11 +29,13 @@ func (s *TenantStore) PinReadView(ctx context.Context, tenantID string) (func(),
 }
 
 func (s *TenantStore) lockReadViews(ctx context.Context, tenantID string, write bool) (func(), error) {
-	return s.lockLocalGateWithEpoch(ctx, tenantID, write, false, false)
+	return s.lockLocalGate(ctx, tenantID, write, false)
 }
 
-func (s *TenantStore) beginIngestAcceptance(ctx context.Context, tenantID string) (func(), error) {
-	return s.lockLocalGateWithEpoch(ctx, tenantID, false, true, false)
+func (s *TenantStore) beginIngestAcceptance(ctx context.Context, tenantID string) (release func(), err error) {
+	ctx, span := startStorageSpan(ctx, "graphdb.storage.ingest.accept.local_gate", tenantTraceAttr(tenantID))
+	defer func() { endStorageSpan(span, err) }()
+	return s.lockLocalGate(ctx, tenantID, false, true)
 }
 
 func (s *TenantStore) pauseLocalIngest(ctx context.Context, tenantID string) (release func(), err error) {
@@ -92,17 +97,32 @@ func (s *TenantStore) lockLocalGateWithEpoch(ctx context.Context, tenantID strin
 		gates[key] = g
 	}
 	g.refs++
+	finishRef := func() {
+		g.refs--
+		if g.waiting > 0 || g.waitingReaders > 0 {
+			close(g.changed)
+			g.changed = make(chan struct{})
+		} else if g.refs == 0 {
+			delete(gates, key)
+			// A GC retry may still reference this gate. With no readers left,
+			// its retirement proofs are no longer needed.
+			g.retired = nil
+		}
+	}
+	pin := func() uint64 {
+		g.clock++
+		if g.active == nil {
+			g.active = make(map[uint64]localReadView)
+		}
+		g.active[g.clock] = localReadView{started: time.Now(), span: trace.SpanContextFromContext(ctx)}
+		return g.clock
+	}
 	// Fast path: uncontended reader when no exclusive writer is active or waiting.
 	if !write && !g.writer && g.waiting == 0 && ctx.Err() == nil {
 		g.readers++
 		var epoch uint64
 		if trackEpoch {
-			g.clock++
-			epoch = g.clock
-			if g.active == nil {
-				g.active = make(map[uint64]struct{}, 16)
-			}
-			g.active[epoch] = struct{}{}
+			epoch = pin()
 		}
 		r.mu.Unlock()
 		var released atomic.Bool
@@ -115,15 +135,12 @@ func (s *TenantStore) lockLocalGateWithEpoch(ctx context.Context, tenantID strin
 				delete(g.active, epoch)
 			}
 			g.readers--
-			g.refs--
-			if g.waiting > 0 || g.waitingReaders > 0 {
-				close(g.changed)
-				g.changed = make(chan struct{})
-			} else if g.refs == 0 && len(g.retired) == 0 {
-				delete(gates, key)
-			}
+			finishRef()
 			r.mu.Unlock()
 			releaseOperation()
+			if trackEpoch {
+				s.indexGCCandidates.readViewsReleased(tenantID)
+			}
 		}, nil
 	}
 	var cancelStreams []context.CancelFunc
@@ -156,15 +173,6 @@ func (s *TenantStore) lockLocalGateWithEpoch(ctx context.Context, tenantID strin
 			}
 		}
 	}
-	finishRef := func() {
-		g.refs--
-		if g.waiting > 0 || g.waitingReaders > 0 {
-			close(g.changed)
-			g.changed = make(chan struct{})
-		} else if g.refs == 0 && len(g.retired) == 0 {
-			delete(gates, key)
-		}
-	}
 	for {
 		if err := ctx.Err(); err != nil {
 			leaveQueue()
@@ -185,12 +193,7 @@ func (s *TenantStore) lockLocalGateWithEpoch(ctx context.Context, tenantID strin
 			} else {
 				g.readers++
 				if trackEpoch {
-					g.clock++
-					epoch = g.clock
-					if g.active == nil {
-						g.active = make(map[uint64]struct{}, 16)
-					}
-					g.active[epoch] = struct{}{}
+					epoch = pin()
 				}
 			}
 			r.mu.Unlock()
@@ -213,6 +216,9 @@ func (s *TenantStore) lockLocalGateWithEpoch(ctx context.Context, tenantID strin
 				finishRef()
 				r.mu.Unlock()
 				releaseOperation()
+				if trackEpoch {
+					s.indexGCCandidates.readViewsReleased(tenantID)
+				}
 			}, nil
 		}
 		changed := g.changed

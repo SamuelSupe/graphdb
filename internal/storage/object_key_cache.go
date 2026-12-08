@@ -15,7 +15,7 @@ func (s *TenantStore) objectKeyMayExist(ctx context.Context, key string) (bool, 
 		return true, nil
 	}
 
-	exists, err := objectExists(ctx, s.Objects, key)
+	exists, err := objectExists(withExpectedObjectNotFound(ctx), s.Objects, key)
 	if err != nil {
 		// The caller will perform the authoritative Get and return its richer
 		// error. Failing open here avoids turning a transient HEAD limitation

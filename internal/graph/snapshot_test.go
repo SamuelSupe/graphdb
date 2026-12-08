@@ -1,6 +1,9 @@
 package graph
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func TestFromSnapshotRejectsCardinalityViolations(t *testing.T) {
 	_, err := FromSnapshot(Snapshot{
@@ -101,4 +104,42 @@ func TestFromSnapshotPreservesExplicitSourceIdentities(t *testing.T) {
 			t.Fatalf("snapshot invented a source alias for the edge: %+v", got)
 		}
 	})
+}
+
+func TestFromSnapshotRepairDropsOnlyEdgesWithMissingRelationTypes(t *testing.T) {
+	snapshot := Snapshot{
+		Version: 4,
+		Entities: []Entity{
+			{ID: "host:a", Kind: "host"},
+			{ID: "host:b", Kind: "host"},
+		},
+		Edges: []Edge{
+			{Type: "links", From: "host:a", To: "host:b"},
+			{Type: "runs_on", From: "host:a", To: "host:b"},
+		},
+	}
+	if _, err := FromSnapshot(snapshot); err == nil {
+		t.Fatal("invalid snapshot loaded successfully")
+	} else {
+		var missingRelationType *MissingRelationTypeError
+		if !errors.As(err, &missingRelationType) || missingRelationType.RelationType != "links" {
+			t.Fatalf("error = %v, want missing links relation type", err)
+		}
+	}
+
+	repaired, dropped, err := FromSnapshotDroppingMissingRelationTypeEdges(snapshot)
+	if err != nil {
+		t.Fatalf("repair snapshot: %v", err)
+	}
+	if repaired.Version != 4 || repaired.Entities.Len() != 2 || repaired.Edges.Len() != 1 {
+		t.Fatalf("repaired graph = %#v", repaired)
+	}
+	if len(dropped) != 1 || dropped[0].Type != "links" {
+		t.Fatalf("dropped edges = %#v", dropped)
+	}
+	for _, edge := range repaired.Edges.All() {
+		if edge.Type != "runs_on" {
+			t.Fatalf("unexpected retained edge = %#v", edge)
+		}
+	}
 }

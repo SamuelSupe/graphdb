@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 type TenantUsageReport struct {
@@ -32,24 +34,41 @@ type TenantUsageCategory struct {
 }
 
 type TenantRetentionStatus struct {
-	KeepSnapshots           int   `json:"keep_snapshots"`
-	DeadLetterMaxAgeSeconds int64 `json:"deadletter_max_age_seconds,omitempty"`
-	TaskMaxAgeSeconds       int64 `json:"task_max_age_seconds,omitempty"`
-	CleanupIndexOrphans     bool  `json:"cleanup_index_orphans"`
+	KeepSnapshots              int   `json:"keep_snapshots"`
+	DeadLetterMaxAgeSeconds    int64 `json:"deadletter_max_age_seconds,omitempty"`
+	TaskMaxAgeSeconds          int64 `json:"task_max_age_seconds,omitempty"`
+	IngestReceiptMaxAgeSeconds int64 `json:"ingest_receipt_max_age_seconds,omitempty"`
+	CleanupIndexOrphans        bool  `json:"cleanup_index_orphans"`
 }
 
-func (s *TenantStore) TenantUsage(ctx context.Context, tenantID string) (TenantUsageReport, error) {
+func (s *TenantStore) TenantUsage(ctx context.Context, tenantID string) (report TenantUsageReport, err error) {
+	ctx, span := startStorageSpan(ctx, "graphdb.storage.tenant_usage", tenantTraceAttr(tenantID))
+	pages := 0
+	objectsScanned := 0
+	var bytesScanned int64
+	defer func() {
+		span.SetAttributes(
+			attribute.Int("graphdb.tenant_usage.pages", pages),
+			attribute.Int("graphdb.tenant_usage.objects", objectsScanned),
+			attribute.Int64("graphdb.tenant_usage.bytes", bytesScanned),
+		)
+		endStorageSpan(span, err)
+	}()
 	if err := ValidateTenantID(tenantID); err != nil {
 		return TenantUsageReport{}, err
 	}
 	prefix := s.tenantObjectPrefix(tenantID)
-	report := TenantUsageReport{
+	report = TenantUsageReport{
 		TenantID:  tenantID,
 		Prefix:    prefix,
 		CheckedAt: mutationTime(ctx),
 	}
 	categories := map[string]*TenantUsageCategory{}
-	err := scanObjectPrefix(ctx, s.Objects, prefix, func(objects []ObjectInfo) error {
+	// Reuse directory entries only within this scan. Completed subtrees are
+	// evicted by ListPage; concurrent or subsequent usage scans get fresh maps.
+	ctx = context.WithValue(ctx, fileListDirectoriesKey{}, newFileListDirectories())
+	err = scanObjectPrefix(ctx, s.Objects, prefix, func(objects []ObjectInfo) error {
+		pages++
 		for _, object := range objects {
 			name := tenantUsageCategory(prefix, object.Key)
 			category := categories[name]
@@ -61,6 +80,8 @@ func (s *TenantStore) TenantUsage(ctx context.Context, tenantID string) (TenantU
 			category.Bytes += object.Size
 			report.ObjectCount++
 			report.TotalBytes += object.Size
+			objectsScanned++
+			bytesScanned += object.Size
 		}
 		return nil
 	})
@@ -144,10 +165,11 @@ func sortedUsageCategories(categories map[string]*TenantUsageCategory) []TenantU
 
 func retentionStatusFromConfig(config TenantMaintenanceConfig) TenantRetentionStatus {
 	return TenantRetentionStatus{
-		KeepSnapshots:           intValue(config.KeepSnapshots, 1),
-		DeadLetterMaxAgeSeconds: int64Value(config.DeadLetterMaxAgeSeconds, 0),
-		TaskMaxAgeSeconds:       int64Value(config.TaskMaxAgeSeconds, 0),
-		CleanupIndexOrphans:     boolPtrValue(config.CleanupIndexOrphans, true),
+		KeepSnapshots:              intValue(config.KeepSnapshots, 1),
+		DeadLetterMaxAgeSeconds:    int64Value(config.DeadLetterMaxAgeSeconds, 0),
+		TaskMaxAgeSeconds:          int64Value(config.TaskMaxAgeSeconds, 0),
+		IngestReceiptMaxAgeSeconds: int64Value(config.IngestReceiptMaxAgeSeconds, 0),
+		CleanupIndexOrphans:        boolPtrValue(config.CleanupIndexOrphans, true),
 	}
 }
 

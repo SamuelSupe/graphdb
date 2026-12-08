@@ -45,7 +45,7 @@ func (s *TenantStore) buildAdjacencyRoots(ctx context.Context, tenant string, ve
 	if localFiles := s.localFileStore(); localFiles != nil && !IsReplicatedContext(ctx) {
 		ctx = context.WithValue(ctx, fileBatchKey{}, localFiles)
 		defer func() {
-			err = errors.Join(err, localFiles.syncPendingDirectories())
+			err = errors.Join(err, localFiles.syncPendingDirectories(), localFiles.syncPendingIndexDirectories())
 		}()
 	}
 	byKey := make(map[string]int, len(specs))
@@ -92,7 +92,7 @@ func (s *TenantStore) updateEdgeAdjacency(ctx context.Context, tenant string, ol
 	if localFiles := s.localFileStore(); localFiles != nil && !IsReplicatedContext(ctx) {
 		ctx = context.WithValue(ctx, fileBatchKey{}, localFiles)
 		defer func() {
-			err = errors.Join(err, localFiles.syncPendingDirectories())
+			err = errors.Join(err, localFiles.syncPendingDirectories(), localFiles.syncPendingIndexDirectories())
 		}()
 	}
 	var changes []adjacencyChange

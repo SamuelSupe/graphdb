@@ -57,12 +57,12 @@ func (s *TenantStore) writeParquetSecondaryIndexesWithOptions(ctx context.Contex
 }
 
 func (s *TenantStore) putParquetSecondaryIndex(ctx context.Context, tenantID string, index SecondaryIndex, checkExisting bool) error {
-	key := s.parquetSecondaryIndexVersionKey(tenantID, index.Version, index.Kind, index.Field)
+	key := s.indexLayoutFor(ctx).parquetSecondaryIndexVersionKey(tenantID, index.Version, index.Kind, index.Field)
 	return s.putParquetSecondaryIndexObject(ctx, key, tenantID, index, checkExisting)
 }
 
 func (s *TenantStore) putParquetSecondaryIndexShard(ctx context.Context, tenantID string, shardID string, index SecondaryIndex, checkExisting bool) error {
-	key := s.parquetSecondaryIndexShardVersionKey(tenantID, index.Version, index.Kind, index.Field, shardID)
+	key := s.indexLayoutFor(ctx).parquetSecondaryIndexShardVersionKey(tenantID, index.Version, index.Kind, index.Field, shardID)
 	return s.putParquetSecondaryIndexObject(ctx, key, tenantID, index, checkExisting)
 }
 
@@ -107,7 +107,7 @@ func (s *TenantStore) parquetSecondaryIndexUnchanged(ctx context.Context, key st
 	if err != nil || !mayExist {
 		return false, err
 	}
-	data, _, err := s.Objects.GetWithMeta(ctx, key)
+	data, _, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return false, nil
 	}
@@ -345,7 +345,7 @@ func (l *PersistedIndexLookup) ScanFieldIndexWithFilters(ctx context.Context, ki
 }
 
 func (s *TenantStore) loadParquetSecondaryIndexObject(ctx context.Context, tenantID string, version int64, spec IndexSpec) (SecondaryIndex, bool, error) {
-	fallback := IndexObject{Role: "postings", Key: s.parquetSecondaryIndexVersionKey(tenantID, version, spec.Kind, spec.Field), ContentHash: spec.ContentHash, SchemaHash: spec.SchemaHash}
+	fallback := IndexObject{Role: "postings", Key: logicalParquetObjectKey(s.parquetSecondaryIndexVersionKey(tenantID, version, spec.Kind, spec.Field)), ContentHash: spec.ContentHash, SchemaHash: spec.SchemaHash}
 	if object, ok := indexObjectByRole(spec.Objects, "postings"); ok && object.Key != "" {
 		if object.ContentHash == "" {
 			object.ContentHash = spec.ContentHash
@@ -395,13 +395,7 @@ func (s *TenantStore) loadParquetSecondaryIndexObjectByObject(ctx context.Contex
 		s.dropCachedIndexObject("secondary_index", tenantID, version, object.Key, object.ContentHash, object.SchemaHash)
 	}
 	if s.localFileStore() != nil {
-		releaseDecode, err := parquetio.AcquireDecode(ctx)
-		if err != nil {
-			return SecondaryIndex{}, false, err
-		}
-		defer releaseDecode()
-		ctx = parquetio.WithDecodeAdmission(ctx)
-		reader, err := openFileReader(ctx, s.Objects, object.Key)
+		ctx, reader, err := openParquetDecodeReader(ctx, s.Objects, object.Key)
 		if errors.Is(err, ErrNotFound) {
 			return SecondaryIndex{}, false, nil
 		}
@@ -409,7 +403,7 @@ func (s *TenantStore) loadParquetSecondaryIndexObjectByObject(ctx context.Contex
 			return SecondaryIndex{}, false, err
 		}
 		defer reader.Close()
-		index, err := decodeParquetSecondaryIndexReader(ctx, borrowedParquetSource{reader}, tenantID, spec.Kind, spec.Field, 0, secondaryIndexSpecUnique(spec))
+		index, err := decodeParquetSecondaryIndexReader(ctx, reader.source, tenantID, spec.Kind, spec.Field, 0, secondaryIndexSpecUnique(spec))
 		if err == nil {
 			index.cacheVerified = secondaryIndexObjectMatches(index, tenantID, version, spec, object.ContentHash)
 		}

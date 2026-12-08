@@ -49,6 +49,7 @@ type TenantMaintenanceConfig struct {
 	KeepSnapshots               *int   `json:"keep_snapshots,omitempty"`
 	DeadLetterMaxAgeSeconds     *int64 `json:"deadletter_max_age_seconds,omitempty"`
 	TaskMaxAgeSeconds           *int64 `json:"task_max_age_seconds,omitempty"`
+	IngestReceiptMaxAgeSeconds  *int64 `json:"ingest_receipt_max_age_seconds,omitempty"`
 	CleanupIndexOrphans         *bool  `json:"cleanup_index_orphans,omitempty"`
 }
 
@@ -59,7 +60,7 @@ type TenantIndexConfig struct {
 
 func DefaultTenantConfig() TenantConfig {
 	autoCompact := true
-	compactTail := 1000
+	compactTail := DefaultCompactCommitTailThreshold
 	smallObjects := 1000
 	smallBytes := int64(64 * 1024)
 	gcInterval := int64(30 * 60)
@@ -187,7 +188,7 @@ func (s *TenantStore) getTenantConfigWithMeta(ctx context.Context, tenantID stri
 	}
 
 	key := s.tenantConfigKey(tenantID)
-	data, meta, err := s.Objects.GetWithMeta(ctx, key)
+	data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return TenantConfig{}, false, ObjectMeta{Key: key}, nil
 	}
@@ -239,15 +240,11 @@ func (s *TenantStore) effectiveBackpressureConfig(ctx context.Context, tenantID 
 }
 
 func (s *TenantStore) getTenantConfigForWrite(ctx context.Context, tenantID string) (TenantConfig, bool, ObjectMeta, error) {
-	if config, configured, meta, ok := s.getCachedTenantConfig(tenantID); ok {
-		return config, configured, meta, nil
-	}
-	config, configured, meta, err := s.getTenantConfigWithMeta(ctx, tenantID)
+	cached, err := s.tenantConfigForWrite(ctx, tenantID)
 	if err != nil {
 		return TenantConfig{}, false, ObjectMeta{}, err
 	}
-	s.setCachedTenantConfig(tenantID, config, configured, meta)
-	return config, configured, meta, nil
+	return cached.config, cached.configured, cached.meta, nil
 }
 
 func applyTenantBackpressureConfig(base *BackpressureConfig, config TenantBackpressureConfig) {
@@ -338,7 +335,25 @@ func validateTenantConfig(config TenantConfig) error {
 	if err := validateDurationSeconds("maintenance.deadletter_max_age_seconds", config.Maintenance.DeadLetterMaxAgeSeconds); err != nil {
 		return err
 	}
+	if config.Maintenance.IngestReceiptMaxAgeSeconds != nil {
+		if err := validateIngestReceiptMaxAgeSeconds(*config.Maintenance.IngestReceiptMaxAgeSeconds); err != nil {
+			return err
+		}
+	}
 	return validateDurationSeconds("maintenance.task_max_age_seconds", config.Maintenance.TaskMaxAgeSeconds)
+}
+
+// DefaultIngestReceiptMaxAge is the global automatic-cleanup retention window.
+const DefaultIngestReceiptMaxAge = 12 * time.Hour
+
+// MaxIngestReceiptMaxAgeSeconds prevents seconds-to-duration overflow.
+const MaxIngestReceiptMaxAgeSeconds = int64(1<<63-1) / int64(time.Second)
+
+func validateIngestReceiptMaxAgeSeconds(seconds int64) error {
+	if seconds < 0 || seconds > MaxIngestReceiptMaxAgeSeconds {
+		return fmt.Errorf("ingest_receipt_max_age_seconds must be between 0 and %d", MaxIngestReceiptMaxAgeSeconds)
+	}
+	return nil
 }
 
 func validateDurationSeconds(name string, value *int64) error {
@@ -367,4 +382,34 @@ func nonNegativeInt64(name string, value *int64) error {
 		return fmt.Errorf("%s must be >= 0", name)
 	}
 	return nil
+}
+
+const DefaultCompactCommitTailThreshold = 200
+
+func (s *TenantStore) tenantConfigForWrite(ctx context.Context, tenant string) (*cachedTenantConfig, error) {
+	for {
+		token := s.tenantConfigReadToken(tenant)
+		if token.ready {
+			return token, nil
+		}
+		config, configured, meta, err := s.getTenantConfigWithMeta(ctx, tenant)
+		if err != nil {
+			return nil, err
+		}
+		cached := newCachedTenantConfig(config, configured, meta)
+		s.lockMu.Lock()
+		if s.tenantConfigCache[tenant] == token {
+			s.tenantConfigCache[tenant] = cached
+			s.lockMu.Unlock()
+			return cached, nil
+		}
+		s.lockMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func (c TenantMaintenanceConfig) indexCandidateGCEnabled() bool {
+	return (c.GCIntervalSeconds == nil || *c.GCIntervalSeconds > 0) && boolPtrValue(c.CleanupIndexOrphans, true)
 }

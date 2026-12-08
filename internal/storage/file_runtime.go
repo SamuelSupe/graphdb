@@ -21,15 +21,17 @@ var ErrFileStoreClosed = errors.New("file store is closed")
 
 // OpenFileStore owns the entire directory until Close. All processes, including
 // offline tools, must acquire this lock before accessing a live database.
+// Opening performs journal recovery, but never scans the ordinary object tree
+// for historical garbage. Use CleanupFileStore during offline maintenance.
 func OpenFileStore(root string) (*FileStore, error) {
-	return openFileStore(root, false)
+	return openFileStore(root, false, nil)
 }
 
 // OpenFileStoreForRecovery holds the normal directory lock while allowing the
 // runtime-restore tool to finish an interrupted, journaled installation.
-func OpenFileStoreForRecovery(root string) (*FileStore, error) { return openFileStore(root, true) }
+func OpenFileStoreForRecovery(root string) (*FileStore, error) { return openFileStore(root, true, nil) }
 
-func openFileStore(root string, recovery bool) (*FileStore, error) {
+func openFileStore(root string, recovery bool, logger StartupCleanupLogger) (*FileStore, error) {
 	root, err := filepath.Abs(root)
 	if err != nil {
 		return nil, err
@@ -66,9 +68,10 @@ func openFileStore(root string, recovery bool) (*FileStore, error) {
 			return nil, fmt.Errorf("runtime restore is incomplete; rerun runtime-restore with the original archive")
 		}
 	}
-	if err := cleanAbandonedObjectFiles(root); err != nil {
-		_ = s.Close()
-		return nil, fmt.Errorf("clean abandoned object files: %w", err)
+	if logger != nil {
+		logger.Info("startup_cleanup_skipped", map[string]any{
+			"data_dir": root, "reason": "offline_maintenance", "command": "graphdb cleanup-storage",
+		})
 	}
 	if err := s.recoverRestoreDirectories(); err != nil {
 		_ = s.Close()
@@ -109,16 +112,21 @@ type fileRuntime struct {
 	listenerID               uint64
 	closeOnce                sync.Once
 	closeErr                 error
-	restoreCleanup           chan string
+	restoreCleanup           chan restoreCleanupJob
 	parentCleanup            chan []string
 	parentCleanupStop        context.CancelFunc
 	replicationMu            sync.Mutex
 	replicationDB            *bolt.DB
 	retainedCheckpoint       atomic.Pointer[[]byte]
+	directoryScans           map[*fileDirectoryScan]struct{}
+	directoryMutations       map[string]int
+	directoryPrunes          map[string]chan struct{}
+	pendingPrunes            map[string]string
 }
 
 func (s *FileStore) Close() error {
 	if s.runtime == nil {
+		s.gcEnumeration.invalidate("")
 		return nil
 	}
 	s.runtime.closeOnce.Do(func() {
@@ -133,10 +141,11 @@ func (s *FileStore) Close() error {
 		}
 		s.runtime.mu.Unlock()
 		s.runtime.active.Wait()
+		s.gcEnumeration.invalidate("")
 		s.runtime.replicationMu.Lock()
 		journalErr := s.closeReplicationJournalLocked()
 		s.runtime.replicationMu.Unlock()
-		s.runtime.closeErr = errors.Join(journalErr, s.closeReceiptDBs(""), syscall.Flock(int(s.runtime.lock.Fd()), syscall.LOCK_UN), s.runtime.lock.Close())
+		s.runtime.closeErr = errors.Join(s.closeEmptyDirectorySweep(), journalErr, s.closeReceiptDBs(""), syscall.Flock(int(s.runtime.lock.Fd()), syscall.LOCK_UN), s.runtime.lock.Close())
 	})
 	return s.runtime.closeErr
 }
@@ -176,6 +185,7 @@ func (s *FileStore) onChangeContext(listener func(context.Context, string)) func
 }
 
 func (s *FileStore) changed(key, etag string, removed bool) {
+
 	s.changedContext(context.Background(), key, etag, removed)
 }
 
@@ -227,17 +237,23 @@ func (s *FileStore) changedContext(ctx context.Context, key, etag string, remove
 
 // The cache is valid only while this process owns the directory. Every local
 // mutation invalidates it while holding the same per-key lock as metadata reads.
-func (s *FileStore) objectState(key, path string, hash bool) (string, bool, error) {
+func (s *FileStore) objectState(key, path string, hash bool, observed ...*os.FileInfo) (string, bool, error) {
 	if !hash || s.runtime == nil || s.isReceiptDB(key) {
-		return readFileStoreObjectState(path, hash)
+		return readFileStoreObjectState(path, hash, observed...)
 	}
 	s.runtime.mu.Lock()
 	etag, ok := s.runtime.etags[key]
 	s.runtime.mu.Unlock()
 	if ok {
+		if len(observed) > 0 && observed[0] != nil {
+			// A cached digest alone cannot supply the old byte size. Preserve
+			// the digest cache while checking metadata for this mutation.
+			_, exists, err := readFileStoreObjectState(path, false, observed...)
+			return etag, exists, err
+		}
 		return etag, true, nil
 	}
-	etag, exists, err := readFileStoreObjectState(path, true)
+	etag, exists, err := readFileStoreObjectState(path, true, observed...)
 	if err == nil && exists {
 		s.runtime.mu.Lock()
 		if len(s.runtime.etags) >= 4096 {
@@ -413,6 +429,34 @@ func (s *FileStore) beginLifecycleOperation(ctx context.Context) (func(), error)
 	}
 	s.runtime.active.Add(1)
 	return s.runtime.active.Done, nil
+}
+
+// OpenFileStoreWithStartupLogger reports that full-tree cleanup is deferred to
+// offline maintenance. Required journal recovery still completes before return.
+func OpenFileStoreWithStartupLogger(root string, logger StartupCleanupLogger) (*FileStore, error) {
+	return openFileStore(root, false, logger)
+}
+
+// Optional maintenance must not queue an exclusive waiter: semaphore fairness
+// would otherwise block subsequent foreground IO behind a slow shared reader.
+func (s *FileStore) tryLockDirectoryIO(ctx context.Context, weight int64) (func(), bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if s.runtime == nil {
+		return func() {}, true, nil
+	}
+	if !s.runtime.ioGate.TryAcquire(weight) {
+		return nil, false, nil
+	}
+	s.runtime.mu.Lock()
+	operationErr := s.runtime.restoreErr
+	s.runtime.mu.Unlock()
+	if err := errors.Join(ctx.Err(), operationErr); err != nil {
+		s.runtime.ioGate.Release(weight)
+		return nil, false, err
+	}
+	return func() { s.runtime.ioGate.Release(weight) }, true, nil
 }
 
 func (s *TenantStore) hasStandardLocalObjectChain() bool {

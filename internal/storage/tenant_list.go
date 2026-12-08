@@ -177,8 +177,7 @@ func (s *TenantStore) updateTenantRegistry(ctx context.Context, update func(map[
 
 func (s *TenantStore) updateTenantRegistryOnce(ctx context.Context, update func(map[string]struct{}) bool) error {
 	key := s.tenantRegistryKey()
-
-	data, meta, err := s.Objects.GetWithMeta(ctx, key)
+	data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	registry := tenantRegistry{}
 	if errors.Is(err, ErrNotFound) {
 		meta = ObjectMeta{Key: key}
@@ -213,8 +212,7 @@ func (s *TenantStore) updateTenantRegistryOnce(ctx context.Context, update func(
 
 func (s *TenantStore) getTenantRegistry(ctx context.Context) ([]string, bool, error) {
 	key := s.tenantRegistryKey()
-
-	data, _, err := s.Objects.GetWithMeta(ctx, key)
+	data, _, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return nil, false, nil
 	}
