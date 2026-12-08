@@ -3,7 +3,7 @@
 All notable GGraphDB changes are recorded here. Versions follow semantic
 versioning; release tags and binaries expose the exact build commit and date.
 
-## [2.8.0] - 2026-12-08
+## [2.8.1] - 2026-12-08
 
 - Flatten new Parquet index paths by default, add resumable GC for retired
   indexes and empty directories, and move historical full-tree cleanup out of
@@ -24,6 +24,8 @@ versioning; release tags and binaries expose the exact build commit and date.
   inode/GC/WAL diagnostics, and `/v1/metrics` compatibility alongside `/metrics`.
 - Honor `details=false` in tenant list pages and through the Router so a
   metadata-only request skips loading graph manifests.
+- Give each large-restore setup commit a stable idempotency key so release
+  validation can continue through a Raft leader change.
 
 ## [2.7.8] - 2026-12-08
 

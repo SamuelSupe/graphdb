@@ -271,11 +271,14 @@ try:
 
     large_headers = {'X-Tenant-ID': 'large-restore'}
     expect(node(leader()), 'POST', '/v1/tenants', {'tenant_id': 'large-restore'}, request_timeout=120)
+    wait_ready(raft)
     payload = 'x' * (4 << 20)
     for i in range(9):
-        expect(raft, 'POST', '/v1/commits', {'mutations': {'upsert_entities': [
-            {'id': f'host:{i}', 'kind': 'host', 'fields': {'payload': payload}}]}}, headers=large_headers,
-            request_timeout=120)
+        expect(raft, 'POST', '/v1/commits', {
+            'idempotency_key': f'large-restore-seed-{i}',
+            'mutations': {'upsert_entities': [
+                {'id': f'host:{i}', 'kind': 'host', 'fields': {'payload': payload}}]},
+        }, headers=large_headers, request_timeout=120)
     backup = expect(raft, 'POST', '/v1/tenants/large-restore/backup', {}, 202, large_headers)
 
     def completed_task(id):

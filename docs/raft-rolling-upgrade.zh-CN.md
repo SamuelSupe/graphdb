@@ -1,6 +1,6 @@
 # Raft 不停机滚动升级
 
-**GGraphDB 2.8.0** 的大图分片协议按[显式启用与升级](partition-wal-ingestion.zh-CN.md#显式启用与升级)在维护窗口激活。
+**GGraphDB 2.8.1** 的大图分片协议按[显式启用与升级](partition-wal-ingestion.zh-CN.md#显式启用与升级)在维护窗口激活。
 
 滚动升级适用于至少三个投票副本的 Raft 组。分片的目录组和每个数据组分别遵守同一流程，入口至少两个 router。Compose 的 HAProxy 持续解析 Docker 服务名，避免替换容器改变 IP 后仍连接旧地址；其他部署需配置对应 DNS/服务发现。每次只替换一个进程，保留节点 ID、配置、数据目录和 Raft 日志；该副本追赶并恢复健康后才操作下一个。始终保留多数派，正常图请求继续执行强一致屏障。
 
@@ -12,9 +12,9 @@ Leader 切换、连接关闭或健康检查传播期间，单次请求仍可能�
 
 2.7.2 的标签门禁通过了 **v2.3.0 → v2.7.2、协议 1** 的单组和租户分片滚动验证。测试使用同一宿主机上的独立容器。来源由已发布 v2.3.0 的固定提交构建，目标 Linux AMD64 二进制的 SHA-256 与发行包一致。构建身份和两端摘要见完整版发行包中的 `release/evidence/raft-gate/rolling/metadata.json`。发布结果见[部署验收](raft-release-readiness.zh-CN.md)。
 
-2.8.0 支持 Raft 协议 1–14，默认协议仍为 1。滚动替换二进制时保持已配置的协议。更高协议的激活和持久化格式变更另行安排。其他来源／目标／协议组合，以及跨宿主机带载升级，需要单独验证。尚未验证的组合采用[整组维护或迁移流程](raft-operations.zh-CN.md)。
+2.8.1 支持 Raft 协议 1–14，默认协议仍为 1。滚动替换二进制时保持已配置的协议。更高协议的激活和持久化格式变更另行安排。其他来源／目标／协议组合，以及跨宿主机带载升级，需要单独验证。尚未验证的组合采用[整组维护或迁移流程](raft-operations.zh-CN.md)。
 
-升到 2.8.0 的混部期间，在新版副本上将 `GRAPHDB_INDEX_FLAT_LAYOUT`、`GRAPHDB_INDEX_INCREMENTAL_PACKING` 和 `GRAPHDB_INGEST_RECEIPT_GC_ENABLED` 设为 `false`。等所有副本升级并追平后再启用新布局、回执清理或条件实体写入。[索引布局升级顺序](index-flat-layout.zh-CN.md#默认行为升级顺序与历史数据)
+升到 2.8.1 的混部期间，在新版副本上将 `GRAPHDB_INDEX_FLAT_LAYOUT`、`GRAPHDB_INDEX_INCREMENTAL_PACKING` 和 `GRAPHDB_INGEST_RECEIPT_GC_ENABLED` 设为 `false`。等所有副本升级并追平后再启用新布局、回执清理或条件实体写入。[索引布局升级顺序](index-flat-layout.zh-CN.md#默认行为升级顺序与历史数据)
 
 严格模式要求通信双方声明支持当前协议。历史日志和快照保留各自的编码语义。仅在已经核验的首次桥接窗口内临时允许无协议声明的来源。
 
@@ -76,7 +76,7 @@ python3 scripts/raft_rolling_upgrade.py --inventory upgrade.json --execute \
 
 ## 验收入口
 
-当前版本的滚动门禁与归档见[发布验收](release-checklist.md#280-qualification)。
+当前版本的滚动门禁与归档见[发布验收](release-checklist.md#281-qualification)。
 
 [`scripts/raft_rolling_gate.py`](../scripts/raft_rolling_gate.py) 绑定真实来源二进制，验收两个不同二进制的混部、换主、旧程序安装新版快照、导入任务、单组与分片持续读写、关闭 legacy 窗口以及严格模式协调脚本。负载按原幂等身份重试，记录尝试次数、重试和最终失败；每个副本轮流成为 Leader 后核对自己的强一致导出。临时独立项目和卷结束后清理。
 

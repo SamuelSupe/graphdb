@@ -108,7 +108,7 @@ Profiles expose `distinct-neighbor-targets`, `distinct-neighbor-existence`, and
 `distinct-neighbor-page`; scanned stats count examined edges. Object page
 caches and decoded pages can contain other entities in the same shard.
 
-GGraphDB 2.8.0 introduces these operations. Upgrade the server before enabling
+GGraphDB 2.8.1 introduces these operations. Upgrade the server before enabling
 dependent Kodo endpoints. Existing Go SDK
 `QueryRequest`/`QueryResponse` JSON types can call it without a dependency
 replacement; the server must advertise `neighbors_contract:1` on successful

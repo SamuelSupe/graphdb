@@ -1,6 +1,6 @@
 # 扫描与导出
 
-适用于 **GGraphDB 2.8.0**；[发行验证](../release-checklist.md#280-qualification)与[版本边界](../naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.8.1**；[发行验证](../release-checklist.md#281-qualification)与[版本边界](../naming-and-compatibility.zh-CN.md)。
 
 [English](scan-export.md)
 

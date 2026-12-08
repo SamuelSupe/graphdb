@@ -1,6 +1,6 @@
 # GGraphDB Usage Manual
 
-Applies to **GGraphDB 2.8.0**; see [release validation](../release-checklist.md#280-qualification) and [version boundaries](../naming-and-compatibility.md).
+Applies to **GGraphDB 2.8.1**; see [release validation](../release-checklist.md#281-qualification) and [version boundaries](../naming-and-compatibility.md).
 
 [中文](usage-manual.zh-CN.md)
 

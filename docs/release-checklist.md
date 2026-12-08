@@ -4,13 +4,13 @@ Complete this checklist against the exact candidate binary and retained evidence
 A passing short test does not establish a performance claim. This is the default
 checklist. Check the release-specific evidence for completed items.
 
-## 2.8.0 qualification
+## 2.8.1 qualification
 
-The [tag workflow](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml?query=branch%3Av2.8.0)
+The [tag workflow](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml?query=branch%3Av2.8.1)
 covers standalone direct and WAL ingestion, restart recovery, standalone and
 Raft mixed workloads, S3 backup and empty-directory restore, TLS gateway roles,
 Raft and tenant sharding, rolling upgrades, partitioned WAL recovery, and native
-Linux AMD64 and ARM64 archive smoke tests. The [full archive](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.0)
+Linux AMD64 and ARM64 archive smoke tests. The [full archive](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.1)
 contains gate reports under `release/evidence/`. The Raft and sharding fixtures
 use separate containers on a single host.
 
@@ -102,7 +102,7 @@ Earlier results, including any failures or waivers, remain in the
 - [ ] Standalone direct/WAL and Raft remain usable concurrently with independent directories.
 - [ ] Live network isolation rejects reads/writes at the old leader while the majority continues; accepted writes survive takeover and reconnect.
 - [ ] Large restore, replica replacement, shard addition, migration interruption/cancellation and old-directory role protection pass.
-  The large-restore fixture allows 120 seconds to create its tenant and for each 4 MiB setup commit. Ordinary and isolation probes retain their five-second client budget. Rolling gates observe gateway readiness after transfer before starting a non-idempotent operation. Background requests keep their 25-second identity-preserving retry budget.
+  The large-restore fixture allows 120 seconds to create its tenant and for each 4 MiB setup commit, and uses stable keys to retry those commits across leader changes. Ordinary and isolation probes retain their five-second client budget. Rolling gates observe gateway readiness after transfer before starting a non-idempotent operation. Background requests keep their 25-second identity-preserving retry budget.
 - [ ] Thirty-minute Raft WAL mixed workload with compact, GC and index rebuild passes; record its actual size and rate without a capacity claim.
 - [ ] Three independent fault domains pass host-loss/network/recovery qualification, or record NOT RUN with the release boundary explicitly restricted.
 - [ ] Qualified rolling windows, separate protocol activation, unsupported downgrade combinations, protected private transport, redundant entry points and backup recovery are documented and validated for the deployment.
