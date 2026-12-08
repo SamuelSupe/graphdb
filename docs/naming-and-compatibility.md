@@ -45,6 +45,14 @@ No-op writes retain the current version and hash; idempotent retries return the
 recorded result. `expected_version`, `min_version`, cursor version checks and
 WAL accepted/published/terminal distinctions remain supported.
 
+For an untagged pre-2.7 commit tail, 2.8.1 first tries current merge rules. It
+accepts a replay with legacy rules only when it matches the stored
+`sha256-shards-v2` digest. When later writes publish a new head, the manifest
+keeps the verified version boundary until a snapshot covers it. The boundary
+preserves both historical provenance and current merge behavior across restarts.
+If replay still fails, restore from a verified backup or replay trusted input
+into a fresh directory. Standalone tags new commits with their merge semantics.
+
 Version 2.2.4 canonicalizes typed timestamps to UTC in both Parquet
 columns and object content hashes, including entity/edge provenance, task and
 idempotency metadata. The represented instant and opaque user field values are
@@ -62,11 +70,14 @@ the [Raft administration APIs](raft-ha.zh-CN.md).
 ## Raft protocols and upgrades
 
 Product versions, Raft protocols and snapshot formats are separate identifiers.
-Raft defaults to protocol 1. Version 2.8.1 supports protocols 1 through 14, with separate steps for [large-graph sharding and partitioned WAL activation](partition-wal-ingestion.zh-CN.md#显式启用与升级). Activate protocol-2 streaming
+Raft defaults to protocol 1. Version 2.8.1 supports protocols 1 through 15, with separate steps for [large-graph sharding and partitioned WAL activation](partition-wal-ingestion.zh-CN.md#显式启用与升级). Activate protocol-2 streaming
 snapshots/prepared maintenance or protocol-3 prepared GC only after all voters
 support them. A protocol-2-only binary cannot open a directory whose protocol-3
 minimum has been persisted. Rolling upgrades cover only the
 [qualified source/target/protocol window](raft-rolling-upgrade.zh-CN.md).
+Protocol 15 tags new materialized graph commits with their merge semantics.
+Enable it after all relevant replicas and Routers have upgraded. A directory
+whose minimum protocol is 15 requires a binary that supports it.
 Standalone and replica directories cannot be interchanged; migrate through API
 imports or backup restoration into a fresh directory.
 

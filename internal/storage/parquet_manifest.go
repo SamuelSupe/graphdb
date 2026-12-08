@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -36,6 +37,7 @@ const (
 	parquetManifestColumnWriterFence
 	parquetManifestColumnWriterFenceEpoch
 	parquetManifestColumnDataHash
+	parquetManifestColumnLegacyMergeThrough
 )
 
 const (
@@ -55,7 +57,11 @@ func marshalParquetManifest(ctx context.Context, manifest Manifest) ([]byte, err
 	segmentCount := int64(len(normalized.CommitSegments))
 	commitKeyCount := int64(len(normalized.CommitKeys))
 
-	return parquetio.WriteRecordTable(ctx, parquetManifestArrowSchema(), nil, true, func(builder *array.RecordBuilder) error {
+	schema := cachedParquetManifestSchema
+	if normalized.LegacyMergeThrough != 0 {
+		schema = parquetManifestLegacyMergeSchema
+	}
+	return parquetio.WriteRecordTable(ctx, schema, nil, true, func(builder *array.RecordBuilder) error {
 		rowCount := len(normalized.CommitSegments) + len(normalized.CommitKeys)
 		if rowCount == 0 {
 			rowCount = 1
@@ -109,6 +115,9 @@ func marshalParquetManifest(ctx context.Context, manifest Manifest) ([]byte, err
 			bWriterFence.Append(normalized.WriterFence)
 			bWriterFenceEpoch.Append(normalized.WriterFenceEpoch)
 			bDataHash.Append(normalized.DataHash)
+			if normalized.LegacyMergeThrough != 0 {
+				builder.Field(parquetManifestColumnLegacyMergeThrough).(*array.Int64Builder).Append(normalized.LegacyMergeThrough)
+			}
 		}
 
 		if len(normalized.CommitSegments) == 0 && len(normalized.CommitKeys) == 0 {
@@ -178,6 +187,9 @@ func decodeParquetManifest(ctx context.Context, data []byte) (Manifest, error) {
 				}
 				if columns.dataHash != nil {
 					manifest.DataHash = strings.Clone(columns.dataHash.Value(i))
+				}
+				if columns.legacyMergeThrough != nil {
+					manifest.LegacyMergeThrough = columns.legacyMergeThrough.Value(i)
 				}
 				expectedHash = strings.Clone(columns.contentHash.Value(i))
 				segmentCount = columns.commitSegmentCount.Value(i)
@@ -253,6 +265,7 @@ type parquetManifestColumnSet struct {
 	writerFence         *array.String
 	writerFenceEpoch    *array.Int64
 	dataHash            *array.String
+	legacyMergeThrough  *array.Int64
 }
 
 func parquetManifestColumns(batch arrow.RecordBatch) (parquetManifestColumnSet, error) {
@@ -333,6 +346,11 @@ func parquetManifestColumns(batch arrow.RecordBatch) (parquetManifestColumnSet, 
 			return columns, err
 		}
 	}
+	if batch.NumCols() > int64(parquetManifestColumnLegacyMergeThrough) {
+		if columns.legacyMergeThrough, err = parquetio.Int64Column(batch, parquetManifestColumnLegacyMergeThrough, "legacy_merge_through"); err != nil {
+			return columns, err
+		}
+	}
 	return columns, nil
 }
 
@@ -362,9 +380,8 @@ var cachedParquetManifestSchema = arrow.NewSchema([]arrow.Field{
 	{Name: "data_hash", Type: arrow.BinaryTypes.String, Nullable: false},
 }, nil)
 
-func parquetManifestArrowSchema() *arrow.Schema {
-	return cachedParquetManifestSchema
-}
+var parquetManifestLegacyMergeSchema = arrow.NewSchema(append(cachedParquetManifestSchema.Fields(),
+	arrow.Field{Name: "legacy_merge_through", Type: arrow.PrimitiveTypes.Int64}), nil)
 
 func normalizeManifestForParquet(manifest Manifest) Manifest {
 	manifest.LayoutVersion = CurrentObjectLayoutVersion
@@ -390,6 +407,9 @@ func manifestRowMatchesMetadata(manifest Manifest, expectedUpdatedAt string, col
 		return false
 	}
 	if columns.dataHash != nil && manifest.DataHash != columns.dataHash.Value(row) {
+		return false
+	}
+	if columns.legacyMergeThrough != nil && manifest.LegacyMergeThrough != columns.legacyMergeThrough.Value(row) {
 		return false
 	}
 	rowUpdatedAt := columns.updatedAt.Value(row)
@@ -419,6 +439,14 @@ func manifestContentHash(manifest Manifest) (string, error) {
 	}
 	if normalized.DataHash != "" {
 		parts = append(parts, normalized.DataHash)
+	}
+	if normalized.LegacyMergeThrough != 0 {
+		if normalized.LegacyMergeThrough <= normalized.SnapshotVersion ||
+			normalized.LegacyMergeThrough > normalized.Version ||
+			!strings.HasPrefix(normalized.DataHash, graph.ContentHashAlgorithm+":") {
+			return "", fmt.Errorf("invalid legacy merge boundary %d for snapshot %d and head %d", normalized.LegacyMergeThrough, normalized.SnapshotVersion, normalized.Version)
+		}
+		parts = append(parts, "legacy_merge_through", formatInt64ForHash(normalized.LegacyMergeThrough))
 	}
 	for _, segment := range normalized.CommitSegments {
 		parts = append(parts,

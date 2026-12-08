@@ -6,11 +6,14 @@
 - WAL 常规检查点在后台执行。单机成功采集批次回执默认保留 12 小时，待处理的 WAL 或 Raft 写入所需回执受到保护。
 - 租户创建、备份恢复和分片迁移保留管理元数据。Prometheus 指标可通过管理监听器的 `/v1/metrics` 读取，`/metrics` 继续兼容。
 - `GET /v1/tenants?details=false` 在分页与 Router 路由时也只读取租户元数据。
+- 用图摘要校验 2.7 之前未标记提交的历史重放。后续直接写入和 WAL 发布会保留已验证的历史版本边界，重启后仍能正确恢复数据来源。
 
 Version 2.8.1 adds atomic conditional entity mutations, distinct outgoing-neighbor
 pages and counts, and schema catalog reads with version checks. New Parquet indexes
 use a flat layout by default. Standalone WAL checkpoints run in the background,
-and successful ingest receipts default to a 12-hour retention window.
+and successful ingest receipts default to a 12-hour retention window. Verified
+legacy replay preserves entity and edge provenance when new writes follow an
+upgrade.
 
 ## 运行边界
 
@@ -26,6 +29,8 @@ published graph version. Use `GET /v1/indexes/health` to check catch-up progress
 ## 升级
 
 单机升级前备份完整运行状态，停止旧进程，再用新二进制打开兼容的数据目录。回退时从升级前的备份恢复到独立目录。Raft 集群按已验收的版本组合滚动升级，并保留已配置的协议。混部期间关闭平铺写入、增量合包和回执清理，全部副本升级并追平后再启用这些功能和条件实体写入。租户分片部署还需逐个摘流并替换 Router。升级后检查就绪状态和代表性读写。[部署和升级](https://github.com/SamuelSupe/graphdb/blob/v2.8.1/docs/user/release-deployment.zh-CN.md) · [Raft 滚动升级](https://github.com/SamuelSupe/graphdb/blob/v2.8.1/docs/raft-rolling-upgrade.zh-CN.md)
+
+Raft 默认使用协议 1。协议 15 为新提交标记合并语义，在全部相关副本和 Router 升级后于维护窗口激活。包含旧提交尾部的租户恢复写入前，应先验证冷加载及图摘要。[协议 15 激活步骤](https://github.com/SamuelSupe/graphdb/blob/v2.8.1/docs/raft-rolling-upgrade.zh-CN.md#激活协议-15)
 
 ## 下载和校验
 

@@ -36,16 +36,17 @@ type ReaderCacheObserver interface {
 }
 
 type cacheEntry struct {
-	graph                  *graph.Graph
-	manifest               Manifest
-	meta                   ObjectMeta
-	cachedAt               time.Time
-	expiresAt              time.Time
-	lastAccess             time.Time
-	accessBaselineUnixNano int64
-	accessUnixNano         *atomic.Int64
-	bytes                  int64
-	entityScanOrder        *cachedEntityScanOrder
+	graph                      *graph.Graph
+	manifest                   Manifest
+	meta                       ObjectMeta
+	cachedAt                   time.Time
+	expiresAt                  time.Time
+	lastAccess                 time.Time
+	accessBaselineUnixNano     int64
+	accessUnixNano             *atomic.Int64
+	bytes                      int64
+	entityScanOrder            *cachedEntityScanOrder
+	verifiedLegacyMergeThrough int64
 }
 
 func (e *cacheEntry) initAccess(now time.Time) {

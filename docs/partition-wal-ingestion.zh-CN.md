@@ -211,7 +211,7 @@ home group 的分片 WAL 受理落盘后，唤醒该租户的分片后台驱动�
 
 ## 显式启用与升级
 
-2.8.1 支持 Raft 协议 1–14，默认仍为 1。先按[管理接口](large-graph-sharding-implementation.zh-CN.md#管理接口)显式启用大图分片。需要异步受理时，home group 至少使用协议 6，并为每个副本设置 `GRAPHDB_INGEST_MODE=wal`。
+2.8.1 支持 Raft 协议 1–15，默认仍为 1。先按[管理接口](large-graph-sharding-implementation.zh-CN.md#管理接口)显式启用大图分片。需要异步受理时，home group 至少使用协议 6，并为每个副本设置 `GRAPHDB_INGEST_MODE=wal`。物化图提交的[协议 15 激活步骤](raft-rolling-upgrade.zh-CN.md#激活协议-15)适用于各相关数据组。
 
 按组为全部投票副本设置 `GRAPHDB_RAFT_PROTOCOL_VERSION`。在 Compose 部署中，通过附加的 Compose 配置为每个副本的 `environment` 显式设置。基本分片部署的目录组可使用协议 5。使用[转换取消](large-graph-sharding-implementation.zh-CN.md#管理接口)时，目录组和相关数据组均需协议 13 或更高。
 

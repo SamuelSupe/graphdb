@@ -14,6 +14,10 @@ Linux AMD64 and ARM64 archive smoke tests. The [full archive](https://github.com
 contains gate reports under `release/evidence/`. The Raft and sharding fixtures
 use separate containers on a single host.
 
+The Go race suite exercises digest-verified legacy replay, direct and WAL
+publication followed by a cold load, incremental replay, and compaction of the
+mixed history. A three-voter test checks protocol 15 commit tags and restart.
+
 ## 2.7.8 qualification
 
 The [tag workflow](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml?query=branch%3Av2.7.8)

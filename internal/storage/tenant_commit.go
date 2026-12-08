@@ -739,6 +739,7 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 			err = errors.Join(err, fmt.Errorf("rollback unpublished commit object %q: %w", commitKey, cleanupErr))
 		}
 	}()
+	manifest.LegacyMergeThrough = loaded.legacyMergeThrough()
 	manifest.TenantID = tenantID
 	manifest.LayoutVersion = CurrentObjectLayoutVersion
 	manifest.Version = version

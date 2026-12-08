@@ -118,7 +118,7 @@ func (s *TenantStore) advanceGraphToManifest(ctx context.Context, tenantID strin
 			if item.Commit.Version > before && item.Commit.MergeSemantics == 0 {
 				sawUntagged = true
 			}
-			if applyErr := applyManifestCommit(advanced, item.Key, item.Commit); applyErr != nil {
+			if applyErr := applyManifestCommit(advanced, item.Key, item.Commit, target.LegacyMergeThrough); applyErr != nil {
 				if sawUntagged && strings.HasPrefix(target.DataHash, graph.ContentHashAlgorithm+":") {
 					reason = "untagged_replay_fallback"
 					return nil, false, nil
@@ -152,7 +152,7 @@ func (s *TenantStore) advanceGraphToManifest(ctx context.Context, tenantID strin
 		if commit.Version > before && commit.MergeSemantics == 0 {
 			sawUntagged = true
 		}
-		if applyErr := applyManifestCommit(advanced, commitKey, commit); applyErr != nil {
+		if applyErr := applyManifestCommit(advanced, commitKey, commit, target.LegacyMergeThrough); applyErr != nil {
 			if sawUntagged && strings.HasPrefix(target.DataHash, graph.ContentHashAlgorithm+":") {
 				reason = "untagged_replay_fallback"
 				return nil, false, nil
@@ -281,23 +281,24 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 		}
 		endStorageSpan(span, err)
 	}()
-	loaded, sawUntagged, err := s.loadManifestGraphWithOptions(ctx, tenantID, manifest, meta, graph.ApplyOptions{})
+	loaded, sawUntagged, err := s.loadManifestGraphThrough(ctx, tenantID, manifest, meta, manifest.LegacyMergeThrough)
 	if err == nil {
 		return loaded, nil
 	}
-	if sawUntagged &&
+	if manifest.LegacyMergeThrough == 0 && sawUntagged &&
 		strings.HasPrefix(manifest.DataHash, graph.ContentHashAlgorithm+":") &&
 		!errors.Is(err, ErrNotFound) &&
 		!errors.Is(err, context.Canceled) &&
 		!errors.Is(err, context.DeadlineExceeded) {
-		fallbackLoaded, _, fallbackErr := s.loadManifestGraphWithOptions(
+		fallbackLoaded, _, fallbackErr := s.loadManifestGraphThrough(
 			ctx,
 			tenantID,
 			manifest,
 			meta,
-			graph.ApplyOptions{LegacyUntaggedMergeSemantics: true},
+			manifest.Version,
 		)
 		if fallbackErr == nil {
+			fallbackLoaded.verifiedLegacyMergeThrough = manifest.Version
 			span.SetAttributes(attribute.Bool("graphdb.load.legacy_untagged_merge_fallback", true))
 			return fallbackLoaded, nil
 		}
@@ -305,12 +306,12 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 	return loadedGraph{}, err
 }
 
-func (s *TenantStore) loadManifestGraphWithOptions(
+func (s *TenantStore) loadManifestGraphThrough(
 	ctx context.Context,
 	tenantID string,
 	manifest Manifest,
 	meta ObjectMeta,
-	applyOptions graph.ApplyOptions,
+	legacyMergeThrough int64,
 ) (loadedGraph, bool, error) {
 	g := graph.New()
 	if manifest.SnapshotCatalogKey != "" {
@@ -424,7 +425,7 @@ func (s *TenantStore) loadManifestGraphWithOptions(
 		attribute.Int("graphdb.commit_segments.load_concurrency", s.commitSegmentLoadConcurrency()),
 	)
 	segmentItems, segmentUntagged, err := s.applyCommitSegments(
-		segmentsCtx, tenantID, manifest.CommitSegments, g, applyOptions,
+		segmentsCtx, tenantID, manifest.CommitSegments, g, legacyMergeThrough,
 	)
 	segmentsSpan.SetAttributes(attribute.Int("graphdb.commit_segments.items", segmentItems))
 	endStorageSpan(segmentsSpan, err)
@@ -438,7 +439,7 @@ func (s *TenantStore) loadManifestGraphWithOptions(
 		attribute.Int("graphdb.commit_keys.load_concurrency", min(commitTailLoadConcurrency, len(manifest.CommitKeys))),
 	)
 	looseCommits, appliedCommits, tailUntagged, err := s.applyCommitTail(
-		commitsCtx, tenantID, manifest.CommitKeys, g, applyOptions,
+		commitsCtx, tenantID, manifest.CommitKeys, g, legacyMergeThrough,
 	)
 	commitsSpan.SetAttributes(attribute.Int("graphdb.commit_keys.applied", appliedCommits))
 	endStorageSpan(commitsSpan, err)
@@ -477,6 +478,7 @@ func (s *TenantStore) loadManifestGraphWithOptions(
 
 func sameManifestReadSet(a, b Manifest) bool {
 	if a.Version != b.Version ||
+		a.LegacyMergeThrough != b.LegacyMergeThrough ||
 		a.SnapshotKey != b.SnapshotKey ||
 		a.SnapshotCatalogKey != b.SnapshotCatalogKey ||
 		a.SnapshotVersion != b.SnapshotVersion {
@@ -493,11 +495,7 @@ func sameManifestReadSet(a, b Manifest) bool {
 	return true
 }
 
-func applyManifestCommit(g *graph.Graph, commitKey string, commit graph.Commit) error {
-	return applyManifestCommitWithOptions(g, commitKey, commit, graph.ApplyOptions{})
-}
-
-func applyManifestCommitWithOptions(g *graph.Graph, commitKey string, commit graph.Commit, options graph.ApplyOptions) error {
+func applyManifestCommit(g *graph.Graph, commitKey string, commit graph.Commit, legacyMergeThrough int64) error {
 	if err := validateCommitObjectIdentity(commitKey, commit); err != nil {
 		return err
 	}
@@ -507,5 +505,7 @@ func applyManifestCommitWithOptions(g *graph.Graph, commitKey string, commit gra
 	if commit.Version != g.Version+1 {
 		return fmt.Errorf("non-contiguous commit version %d after graph version %d in %q", commit.Version, g.Version, commitKey)
 	}
-	return g.ApplyCommitInPlaceForStorageWithOptions(commit, options)
+	return g.ApplyCommitInPlaceForStorageWithOptions(commit, graph.ApplyOptions{
+		LegacyUntaggedMergeSemantics: commit.Version <= legacyMergeThrough,
+	})
 }

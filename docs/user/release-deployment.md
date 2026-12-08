@@ -119,6 +119,9 @@ Standalone `serve` persists local directory format v2 before enabling packed
 receipts. To return to an older binary, restore the complete pre-upgrade backup
 into a separate directory. See [version boundaries](../naming-and-compatibility.md).
 
+For tenants with a pre-2.7 commit tail, verify cold queries and the recorded graph
+digest before resuming writes. [Historical replay compatibility](../naming-and-compatibility.md#data-and-api-contracts)
+
 ### Tenant-sharded upgrade
 
 Upgrade each Raft group using the applicable procedure in the table above.

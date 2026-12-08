@@ -22,7 +22,7 @@ func (s *TenantStore) applyCommitTail(
 	tenantID string,
 	keys []string,
 	g *graph.Graph,
-	options graph.ApplyOptions,
+	legacyMergeThrough int64,
 ) ([]commitSegmentItem, int, bool, error) {
 	if len(keys) == 0 {
 		return nil, 0, false, nil
@@ -104,7 +104,7 @@ func (s *TenantStore) applyCommitTail(
 			if result.commit.Version > g.Version && result.commit.MergeSemantics == 0 {
 				sawUntagged = true
 			}
-			if err := applyManifestCommitWithOptions(g, key, result.commit, options); err != nil {
+			if err := applyManifestCommit(g, key, result.commit, legacyMergeThrough); err != nil {
 				cancel()
 				close(jobs)
 				group.Wait()

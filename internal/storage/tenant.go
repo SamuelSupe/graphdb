@@ -195,6 +195,8 @@ type loadedGraph struct {
 	DataHash   string
 	CommitTail commitTailCache
 	CacheBytes int64
+	// A digest-verified boundary discovered on load, before a writer persists it.
+	verifiedLegacyMergeThrough int64
 }
 
 func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {

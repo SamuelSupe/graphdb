@@ -73,7 +73,7 @@ func (s *TenantStore) ReadCurrentSchema(ctx context.Context, tenant string) (*gr
 			return errTenantCommitMismatch(tenant, key, commit.TenantID)
 		}
 		commit.Mutations = graph.Mutations{UpsertCITypes: commit.Mutations.UpsertCITypes, DeleteCITypes: commit.Mutations.DeleteCITypes, UpsertRelationTypes: commit.Mutations.UpsertRelationTypes, DeleteRelationTypes: commit.Mutations.DeleteRelationTypes}
-		return applyManifestCommit(g, key, commit)
+		return applyManifestCommit(g, key, commit, 0)
 	}
 	segments := append([]CommitSegmentRef(nil), manifest.CommitSegments...)
 	sort.Slice(segments, func(i, j int) bool { return segments[i].FirstVersion < segments[j].FirstVersion })

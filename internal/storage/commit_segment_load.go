@@ -19,7 +19,7 @@ func (s *TenantStore) applyCommitSegments(
 	tenantID string,
 	refs []CommitSegmentRef,
 	g *graph.Graph,
-	options graph.ApplyOptions,
+	legacyMergeThrough int64,
 ) (int, bool, error) {
 	if len(refs) == 0 {
 		return 0, false, nil
@@ -89,7 +89,7 @@ func (s *TenantStore) applyCommitSegments(
 				if item.Commit.Version > g.Version && item.Commit.MergeSemantics == 0 {
 					sawUntagged = true
 				}
-				if err := applyManifestCommitWithOptions(g, item.Key, item.Commit, options); err != nil {
+				if err := applyManifestCommit(g, item.Key, item.Commit, legacyMergeThrough); err != nil {
 					cancel()
 					close(jobs)
 					group.Wait()

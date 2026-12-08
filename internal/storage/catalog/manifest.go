@@ -19,6 +19,7 @@ type Manifest struct {
 	WriterFence        string             `json:"-"`
 	WriterFenceEpoch   int64              `json:"-"`
 	DataHash           string             `json:"-"`
+	LegacyMergeThrough int64              `json:"-"` // Inclusive version boundary for legacy untagged commits.
 }
 
 type CommitSegmentRef struct {

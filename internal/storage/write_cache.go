@@ -130,12 +130,23 @@ func (s *TenantStore) readerGraphForWrite(tenantID string, manifest Manifest, me
 			}
 			loaded.Manifest = manifest
 			loaded.Meta = meta
+			loaded.verifiedLegacyMergeThrough = entry.verifiedLegacyMergeThrough
 			loaded.DataHash = dataHash
 			loaded.CacheBytes = normalizedWriteCacheBytes(loaded)
 			return loaded, true
 		}
 	}
 	return loadedGraph{}, false
+}
+
+// Keep the verified replay boundary in the same publication as the new head.
+// This also lets older Raft protocols append untagged commits with current rules.
+func (loaded loadedGraph) legacyMergeThrough() int64 {
+	manifest := loaded.Manifest
+	if manifest.LegacyMergeThrough == 0 && loaded.verifiedLegacyMergeThrough > manifest.SnapshotVersion {
+		return loaded.verifiedLegacyMergeThrough
+	}
+	return manifest.LegacyMergeThrough
 }
 
 func cachedManifestMatches(cached loadedGraph, manifest Manifest, meta ObjectMeta) bool {

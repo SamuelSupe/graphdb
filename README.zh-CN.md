@@ -14,6 +14,8 @@
 
 **[2.8.1](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.1)** 新增条件实体更新与删除、[去重邻居分页与计数](docs/distinct-neighbors.md)、后台 WAL 检查点，并默认以平铺路径写入新的 Parquet 索引。单机成功采集批次回执默认[保留 12 小时](docs/user/write-ingest.zh-CN.md#成功批次回执的保留期)。
 
+2.8.1 使用已存储的图摘要校验历史提交重放，使升级后的新写入能够保留旧实体和边的来源信息。[数据兼容性与 Raft 协议 15](docs/naming-and-compatibility.zh-CN.md#raft-协议与升级)
+
 **[2.7.8](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.8)** 减少冷图读取时的解码争用，并将大型 direct 写入后的索引更新移至有界后台队列。
 
 **[2.7.6](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.6)** 缩短单机 WAL 批次等待，减少查询与扫描开销。并发 direct 写入保留幂等重放与期望版本检查，Router 可刷新迁移后失效的读路由。沿用 2.7.3 数据格式。

@@ -180,7 +180,7 @@ func commitUsesLegacyMergeSemantics(commit Commit, legacyUntagged bool) (bool, e
 // ApplyCommitInPlaceForStorageDroppingMissingRelationTypeEdges is reserved for
 // explicit data-loss repair. Invalid edge upserts are omitted while every other
 // mutation in the commit is replayed normally.
-func (g *Graph) ApplyCommitInPlaceForStorageDroppingMissingRelationTypeEdges(commit Commit) ([]Edge, error) {
+func (g *Graph) ApplyCommitInPlaceForStorageDroppingMissingRelationTypeEdges(commit Commit, options ApplyOptions) ([]Edge, error) {
 	available := make(map[string]struct{}, len(g.RelationTypes)+len(commit.Mutations.UpsertRelationTypes))
 	for name := range g.RelationTypes {
 		available[name] = struct{}{}
@@ -209,7 +209,7 @@ func (g *Graph) ApplyCommitInPlaceForStorageDroppingMissingRelationTypeEdges(com
 		kept = append(kept, edge)
 	}
 	commit.Mutations.UpsertEdges = kept
-	if err := g.ApplyCommitInPlaceForStorage(commit); err != nil {
+	if err := g.ApplyCommitInPlaceForStorageWithOptions(commit, options); err != nil {
 		return nil, err
 	}
 	return dropped, nil

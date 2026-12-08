@@ -57,6 +57,7 @@ func (s *TenantStore) prepareIngestBatchManifest(
 	}
 	last := newItems[len(newItems)-1].Commit
 	manifest := loaded.Manifest
+	manifest.LegacyMergeThrough = loaded.legacyMergeThrough()
 	manifest.TenantID = tenantID
 	manifest.LayoutVersion = CurrentObjectLayoutVersion
 	manifest.Version = last.Version

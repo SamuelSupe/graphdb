@@ -16,6 +16,8 @@ storage is optional for snapshot backups.
 
 **[2.8.1](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.1)** adds conditional entity updates and deletes, [distinct-neighbor pagination and counts](docs/distinct-neighbors.md), background WAL checkpoints, and a flat layout for new Parquet indexes. Successful ingest receipts on standalone deployments now default to a [12-hour retention window](docs/user/write-ingest.md#successful-batch-receipt-retention).
 
+Version 2.8.1 also verifies legacy commit replay against the stored graph digest, preserving historical entity and edge provenance when new writes follow an upgrade. [Data compatibility and Raft protocol 15](docs/naming-and-compatibility.md#raft-protocols-and-upgrades)
+
 **[2.7.8](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.8)** reduces contention during cold graph reads and moves oversized direct-ingest index updates to bounded background catch-up.
 
 **[2.7.6](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.6)** reduces standalone WAL batching delay and work in queries and scans. It preserves replay and version checks for concurrent direct ingestion, refreshes stale read routes after shard migration, and retains the 2.7.3 data format.

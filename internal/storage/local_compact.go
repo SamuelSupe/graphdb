@@ -46,6 +46,9 @@ func (s *TenantStore) publishLocalCompaction(
 	candidate.SnapshotKey = snapshotKey
 	candidate.SnapshotCatalogKey = snapshotCatalogKey
 	candidate.SnapshotVersion = snapshotVersion
+	if candidate.LegacyMergeThrough <= snapshotVersion {
+		candidate.LegacyMergeThrough = 0
+	}
 	candidate.CommitSegments, candidate.CommitKeys, err = s.commitTailAfterVersion(
 		ctx, tenantID, current, snapshotVersion,
 	)

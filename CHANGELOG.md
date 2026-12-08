@@ -5,6 +5,11 @@ versioning; release tags and binaries expose the exact build commit and date.
 
 ## [2.8.1] - 2026-12-08
 
+- Recover eligible pre-2.7 untagged commit history only when legacy replay matches
+  the stored graph digest. Persist the verified replay boundary with subsequent
+  writes so legacy and current merge rules survive restart, including direct and
+  WAL writes under Raft protocols 1–14. Standalone and Raft protocol 15 tag new
+  commits with their merge semantics.
 - Flatten new Parquet index paths by default, add resumable GC for retired
   indexes and empty directories, and move historical full-tree cleanup out of
   service startup into `graphdb cleanup-storage`.

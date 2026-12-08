@@ -112,6 +112,8 @@ docker compose up -d --build
 
 单机 `serve` 会在启用打包回执前持久化本地目录格式 v2。回退旧版时，将升级前的完整备份恢复到独立目录。详见[版本边界](../naming-and-compatibility.zh-CN.md)。
 
+仍保留 2.7 之前提交尾部的租户，应在恢复写入前验证冷查询和已记录的图摘要。[历史重放兼容规则](../naming-and-compatibility.zh-CN.md#数据与-api-契约)
+
 ### 租户分片升级
 
 按上表适用的流程升级各 Raft 组。逐个从负载均衡器摘流并替换 Router。全部 Router 就绪后，通过负载均衡器确认 JSON 查询响应能完整解析，并确认 NDJSON 流以 `done: true` 记录结束。详见[分片运维](../sharding.zh-CN.md)。

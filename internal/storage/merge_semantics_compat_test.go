@@ -183,17 +183,14 @@ func TestColdLoadLegacyUntaggedTailHashVerifiedFallbackAndMixedUpgrade(t *testin
 	if err != nil {
 		t.Fatalf("load snapshot for check: %v", err)
 	}
-	if _, _, _, err := writer.applyCommitTail(ctx, tenant, nil, snapGraph, graph.ApplyOptions{}); err != nil {
-		t.Fatal(err)
-	}
 	manifest, _, err := writer.getManifest(ctx, tenant)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := writer.applyCommitSegments(ctx, tenant, manifest.CommitSegments, snapGraph, graph.ApplyOptions{}); err != nil {
+	if _, _, err := writer.applyCommitSegments(ctx, tenant, manifest.CommitSegments, snapGraph, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := writer.applyCommitTail(ctx, tenant, manifest.CommitKeys, snapGraph, graph.ApplyOptions{}); err != nil {
+	if _, _, _, err := writer.applyCommitTail(ctx, tenant, manifest.CommitKeys, snapGraph, 0); err != nil {
 		t.Fatal(err)
 	}
 	hardenedHash, err := snapGraph.ContentHash()
@@ -318,6 +315,76 @@ func TestColdLoadLegacyUntaggedTailHashVerifiedFallbackAndMixedUpgrade(t *testin
 	}
 }
 
+func TestColdLoadLegacyTailAfterUntaggedWrites(t *testing.T) {
+	ctx := context.Background()
+	writeCtx := UntaggedMergeSemanticsContext(ReplicatedContext(ctx, "raft-v5", time.Now()))
+	const tenant = "tenant-legacy-raft"
+	update := graph.Entity{
+		ID: "host:existence", Kind: "host", Source: "cmdb",
+		ExternalID: "cmdb-2", SourceRank: 100,
+		Fields: graph.Fields{"name": "upgraded"},
+	}
+	for _, mode := range []string{"direct", "wal"} {
+		t.Run(mode, func(t *testing.T) {
+			objects := NewMemoryStore()
+			writer := NewTenantStore(objects, "test")
+			_, snapshot := seedLegacyUntaggedTenantHistory(t, ctx, writer, tenant, true)
+
+			if mode == "direct" {
+				// Direct writes can borrow the reader's already verified graph.
+				cache := NewReaderCache(writer, time.Minute)
+				t.Cleanup(cache.Close)
+				if _, _, err := cache.Load(ctx, tenant); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := writer.Commit(writeCtx, tenant, graph.Mutations{
+					UpsertEntities: []graph.Entity{update},
+				}, CommitOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				results, err := writer.IngestDurableBatch(writeCtx, tenant, []IngestBatchEntry{{
+					Request: IngestRequest{
+						Source: "cmdb", CollectorID: "c1", BatchID: "raft-v5",
+						Items: []IngestItem{{ExternalID: update.ExternalID, Entity: &update}},
+					},
+					AcceptedAt: time.Now(),
+				}})
+				if err != nil || len(results) != 1 || results[0].Failed != 0 {
+					t.Fatalf("WAL publication: %v, results=%+v", err, results)
+				}
+			}
+
+			reopened := NewTenantStore(objects, "test")
+			opened, manifest, err := reopened.Load(ctx, tenant)
+			if err != nil {
+				t.Fatalf("cold load after an acknowledged write: %v", err)
+			}
+			old, _ := opened.Entities.Get("host:empty-owner")
+			updated, _ := opened.Entities.Get("host:existence")
+			if manifest.Version != 5 || old.FieldSources["desc"].Source != "scanner" ||
+				updated.ExistenceSource == nil || updated.ExistenceSource.Source != "cmdb" {
+				t.Fatalf("cold load lost provenance at v%d: %+v %+v", manifest.Version, old, updated)
+			}
+			base, err := reopened.loadSnapshotForVerification(ctx, tenant, snapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			advanced, available, err := reopened.advanceGraphToManifest(ctx, tenant, base, snapshot, manifest)
+			if err != nil || !available || advanced.Version != manifest.Version {
+				t.Fatalf("incremental replay of mixed history: available=%v err=%v", available, err)
+			}
+			compacted, err := reopened.Compact(ctx, tenant)
+			if err != nil || compacted.SnapshotVersion != 5 || compacted.DataHash != manifest.DataHash {
+				t.Fatalf("compact mixed history: %+v err=%v", compacted, err)
+			}
+			if _, _, err := NewTenantStore(objects, "test").Load(ctx, tenant); err != nil {
+				t.Fatalf("cold load of compacted history: %v", err)
+			}
+		})
+	}
+}
+
 func TestColdLoadUntaggedHardenedTailDoesNotRegress(t *testing.T) {
 	ctx := context.Background()
 	objects := NewMemoryStore()
@@ -436,7 +503,7 @@ func (s *TenantStore) loadSnapshotForVerification(ctx context.Context, tenantID 
 	snapOnly.CommitSegments = nil
 	snapOnly.CommitKeys = nil
 	snapOnly.DataHash = ""
-	loaded, _, err := s.loadManifestGraphWithOptions(ctx, tenantID, snapOnly, ObjectMeta{}, graph.ApplyOptions{})
+	loaded, _, err := s.loadManifestGraphThrough(ctx, tenantID, snapOnly, ObjectMeta{}, 0)
 	if err != nil {
 		return nil, err
 	}

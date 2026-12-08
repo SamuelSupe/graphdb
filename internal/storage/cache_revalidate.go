@@ -185,7 +185,8 @@ func (c *ReaderCache) refresh(ctx context.Context, tenantID string, markAccess b
 	}
 	next := cacheEntry{
 		graph: loaded.Graph, manifest: loaded.Manifest, meta: loaded.Meta,
-		cachedAt: now, expiresAt: c.expiry(now), lastAccess: lastAccess,
+		verifiedLegacyMergeThrough: loaded.verifiedLegacyMergeThrough,
+		cachedAt:                   now, expiresAt: c.expiry(now), lastAccess: lastAccess,
 		bytes: entryBytes,
 	}
 	if err := c.storeEntryLocked(tenantID, next); err != nil {
@@ -330,13 +331,14 @@ func (c *ReaderCache) publishGraph(tenantID string, loaded loadedGraph) bool {
 		return true
 	}
 	next := cacheEntry{
-		graph:      loaded.Graph,
-		manifest:   loaded.Manifest,
-		meta:       loaded.Meta,
-		cachedAt:   now,
-		expiresAt:  c.expiry(now),
-		lastAccess: now,
-		bytes:      entryBytes,
+		verifiedLegacyMergeThrough: loaded.verifiedLegacyMergeThrough,
+		graph:                      loaded.Graph,
+		manifest:                   loaded.Manifest,
+		meta:                       loaded.Meta,
+		cachedAt:                   now,
+		expiresAt:                  c.expiry(now),
+		lastAccess:                 now,
+		bytes:                      entryBytes,
 	}
 	if err := c.storeEntryLocked(tenantID, next); err != nil {
 		// Give an existing load the already committed graph without retaining

@@ -98,7 +98,8 @@ func (c *ReaderCache) startStoreLoad(
 		}
 		next := cacheEntry{
 			graph: loaded.Graph, manifest: loaded.Manifest, meta: loaded.Meta,
-			cachedAt: now, expiresAt: c.expiry(now), lastAccess: now,
+			verifiedLegacyMergeThrough: loaded.verifiedLegacyMergeThrough,
+			cachedAt:                   now, expiresAt: c.expiry(now), lastAccess: now,
 			bytes: entryBytes,
 		}
 		load.generation = startGen
