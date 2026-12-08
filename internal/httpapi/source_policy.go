@@ -39,10 +39,10 @@ func (s *Server) putSourcePolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	policy, err := s.Store.PutSourcePolicy(r.Context(), tenantID, policy)
 	if err != nil {
-		s.auditError("source_policy_update_failed", tenantID, err, map[string]any{})
+		s.auditError(r.Context(), "source_policy_update_failed", tenantID, err, map[string]any{})
 		writeStorageError(w, err)
 		return
 	}
-	s.auditInfo("source_policy_updated", tenantID, map[string]any{"sources": len(policy.Sources), "default_priority": policy.DefaultPriority})
+	s.auditInfo(r.Context(), "source_policy_updated", tenantID, map[string]any{"sources": len(policy.Sources), "default_priority": policy.DefaultPriority})
 	writeJSON(w, http.StatusOK, SourcePolicyResponse{Configured: true, Policy: policy})
 }

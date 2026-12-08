@@ -118,7 +118,7 @@ func TestRouterDrainRemovesReadinessButKeepsInFlightRouting(t *testing.T) {
 	}
 	server.Close()
 	call("POST", "/v1/router/drain", "secret")
-	for _, path := range []string{"/metrics", "/v1/diagnostics"} {
+	for _, path := range []string{"/v1/metrics", "/v1/diagnostics"} {
 		if call("GET", path, "wrong") != http.StatusUnauthorized || call("POST", path, "secret") != http.StatusMethodNotAllowed {
 			t.Fatalf("diagnostics authorization/method contract failed: %s", path)
 		}
@@ -131,7 +131,7 @@ func TestRouterDrainRemovesReadinessButKeepsInFlightRouting(t *testing.T) {
 		if writer.Code != http.StatusOK {
 			t.Fatalf("drained router diagnostics contacted unavailable catalog: %d %s", writer.Code, writer.Body)
 		}
-		if path == "/metrics" && !strings.Contains(writer.Body.String(), "graphdb_router_draining 1") {
+		if path == "/v1/metrics" && !strings.Contains(writer.Body.String(), "graphdb_router_draining 1") {
 			t.Fatalf("missing local drain metric: %s", writer.Body)
 		}
 	}

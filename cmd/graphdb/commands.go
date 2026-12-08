@@ -135,6 +135,7 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 	logOut := observability.NewBufferedLogWriter(os.Stdout, 50*time.Millisecond)
 	defer func() { _ = logOut.Close() }()
 	obs := observability.New(logOut, cfg.SlowQueryThreshold)
+	store.TaskLogger = obs.Logger
 	store.MetadataRecoveryLogger = obs.Logger
 	cache := storage.NewReaderCache(store, cfg.PollInterval)
 	cache.IdleTTL = cfg.ReaderCacheIdleTTL
@@ -182,23 +183,28 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		apiIngestService = ingestService
 	}
 	api := &httpapi.Server{
-		Store:                 store,
-		Cache:                 cache,
-		Mode:                  cfg.Mode,
-		AuthToken:             cfg.AuthToken,
-		AdminToken:            cfg.AdminToken,
-		RequireTenantScope:    cfg.RequireTenantScope,
-		Admission:             admission,
-		ReadAdmission:         readAdmission,
-		WriteAdmission:        writeAdmission,
-		WriteExecutionTimeout: cfg.WriteExecutionTimeout,
-		ReaderCatchupTimeout:  cfg.ReaderCatchupTimeout,
-		ReadinessTimeout:      cfg.ReadinessTimeout,
-		IngestService:         apiIngestService,
-		Observability:         obs,
-		UsageCacheTTL:         cfg.TenantUsageCacheTTL,
-		DisableUsageCache:     cfg.TenantUsageCacheTTL <= 0,
-		MaintenanceGC:         cfg.MaintenanceGC,
+		Store:                    store,
+		Cache:                    cache,
+		Mode:                     cfg.Mode,
+		AuthToken:                cfg.AuthToken,
+		AdminToken:               cfg.AdminToken,
+		RequireTenantScope:       cfg.RequireTenantScope,
+		Admission:                admission,
+		ReadAdmission:            readAdmission,
+		WriteAdmission:           writeAdmission,
+		WriteExecutionTimeout:    cfg.WriteExecutionTimeout,
+		ReaderCatchupTimeout:     cfg.ReaderCatchupTimeout,
+		ReadinessTimeout:         cfg.ReadinessTimeout,
+		IngestService:            apiIngestService,
+		Observability:            obs,
+		UsageCacheTTL:            cfg.TenantUsageCacheTTL,
+		DisableUsageCache:        cfg.TenantUsageCacheTTL <= 0,
+		MaintenanceGC:            cfg.MaintenanceGC,
+		GCWorkers:                cfg.GCWorkers,
+		IngestReceiptGCEnabled:   &cfg.IngestReceiptGCEnabled,
+		IngestReceiptMaxAge:      cfg.IngestReceiptMaxAge,
+		EmptyDirectoryGCInterval: cfg.EmptyDirectoryGCInterval,
+		EmptyDirectoryGCWorkers:  cfg.EmptyDirectoryGCWorkers,
 	}
 	var cluster *ha.Cluster
 	var clusterCloseOnce sync.Once
@@ -257,9 +263,11 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 	obs.Logger.Info("server_start", map[string]any{
 		"addr": cfg.Addr, "admin_addr": cfg.AdminAddr, "pprof_enabled": cfg.PprofEnabled,
 		"mode": cfg.Mode, "storage": cfg.StoreKind, "prefix": cfg.Prefix,
-		"coordination": store.CoordinationBackend(),
-		"ingest_mode":  cfg.IngestMode,
-		"otlp_enabled": cfg.OTLPEndpoint != "",
+		"coordination":            store.CoordinationBackend(),
+		"ingest_mode":             cfg.IngestMode,
+		"otlp_enabled":            cfg.OTLPEndpoint != "",
+		"write_cache_max_tenants": cfg.WriteCacheMaxTenants,
+		"write_cache_max_bytes":   cfg.WriteCacheMaxBytes,
 	})
 	serverErr := runStagedHTTPServers(ctx, publicServers, privateServers, httpShutdownTimeout, func() error {
 		stopBg()
@@ -440,6 +448,8 @@ Environment:
   GRAPHDB_WRITE_MAX_ENTITIES_PER_TENANT=0
   GRAPHDB_WRITE_MAX_EDGES_PER_TENANT=0
   GRAPHDB_INGEST_MODE=direct|wal
+  GRAPHDB_INGEST_RECEIPT_GC_ENABLED=true
+  GRAPHDB_INGEST_RECEIPT_MAX_AGE=12h
   GRAPHDB_INGEST_WAL_DIR=${GRAPHDB_DATA_DIR}/wal/ingest
   GRAPHDB_INGEST_WAL_DURABILITY=sync|os
   GRAPHDB_INGEST_WAL_BUFFER_BYTES=4MiB
@@ -454,6 +464,10 @@ Environment:
   GRAPHDB_SLOW_QUERY_THRESHOLD=500ms
   GRAPHDB_INDEX_HEALTH_INTERVAL=30s
   GRAPHDB_MAINTENANCE_INTERVAL=30s
+  GRAPHDB_MAINTENANCE_MAX_BYTES=1GiB
+  GRAPHDB_MAINTENANCE_MAX_CONCURRENT=8
+  GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT=4
+  GRAPHDB_GC_WORKERS=6
   GRAPHDB_MAINTENANCE_GC_MAX_DELETES=4096
   GRAPHDB_MAINTENANCE_GC_RUN_BUDGET=2s
   GRAPHDB_MAINTENANCE_GC_CONTINUATION_INTERVAL=1s
@@ -470,7 +484,11 @@ Environment:
   GRAPHDB_READER_INDEX_CACHE_ENTRIES=4096
   GRAPHDB_READER_INDEX_CACHE_MAX_BYTES=384MiB
   GRAPHDB_READER_INDEX_CACHE_DIR= (optional; disabled by default)
+  GRAPHDB_READER_ENTITY_PAGE_CACHE_ENTRIES=8192
+  GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES=1GiB
   GRAPHDB_INDEX_RANGE_PAGES=false (enable only after all readers upgrade)
+  GRAPHDB_INDEX_FLAT_LAYOUT=true (set false during mixed-version upgrades)
+  GRAPHDB_INDEX_INCREMENTAL_PACKING=false (pack new incremental secondary-index shards only)
   GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES=32MiB (legacy layout only)
   GRAPHDB_FAULT_OBJECT_READ_DELAY=0
   GRAPHDB_OTLP_ENDPOINT=http://otel-collector:4318/v1/traces

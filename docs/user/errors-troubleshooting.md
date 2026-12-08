@@ -164,7 +164,7 @@ curl -sS -X POST "$WRITER/v1/control/repair" \
 Metrics:
 
 ```sh
-curl -sS "$BASE/metrics"
+curl -sS "$BASE/v1/metrics"
 ```
 
 Useful signals:

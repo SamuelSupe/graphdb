@@ -49,7 +49,7 @@ func TestCompileRequestNormalizesIRAcrossOps(t *testing.T) {
 }
 
 func TestLazyOperatorCapabilityTableCoversAllSupportedOps(t *testing.T) {
-	wantOps := []string{"match", "pattern", "traverse", "shortest_path", "neighbors", "impact"}
+	wantOps := []string{"match", "pattern", "traverse", "shortest_path", "neighbors", "neighbors_page", "neighbors_count", "impact"}
 	if len(lazyOperatorCapabilities) != len(wantOps) {
 		t.Fatalf("lazyOperatorCapabilities len = %d, want %d", len(lazyOperatorCapabilities), len(wantOps))
 	}

@@ -381,6 +381,28 @@ func (g *Graph) applyMutations(commit Commit, fieldsPrepared bool) (ApplyReport,
 		uniqueValidator.add(normalized)
 		affected.add(normalized.ID)
 	}
+	for _, mutation := range commit.Mutations.ConditionalEntities {
+		if mutation.Delete {
+			continue
+		}
+		if err := g.applyConditionalEntityMutation(
+			mutation, commit.Version, now, uniqueValidator, fieldSpecsByKind,
+			tracker, affected, affectedEdges,
+		); err != nil {
+			return ApplyReport{}, err
+		}
+	}
+	for _, mutation := range commit.Mutations.ConditionalEntities {
+		if !mutation.Delete {
+			continue
+		}
+		if err := g.applyConditionalEntityMutation(
+			mutation, commit.Version, now, uniqueValidator, fieldSpecsByKind,
+			tracker, affected, affectedEdges,
+		); err != nil {
+			return ApplyReport{}, err
+		}
+	}
 	for _, request := range commit.Mutations.MarkSourceStale {
 		staleReport, err := g.applySourceStale(request, commit.Version, now, tracker)
 		if err != nil {

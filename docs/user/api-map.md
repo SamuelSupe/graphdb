@@ -13,7 +13,7 @@ This is a user-facing endpoint map. The detailed schema contract is
 | --- | --- | --- |
 | `GET` | `/v1/health` | Process liveness, mode, and coordinator status; remains HTTP 200 when degraded. |
 | `GET` | `/v1/readiness` | Traffic readiness; returns HTTP 503 when the local disk is unwritable or WAL recovery is incomplete. |
-| `GET` | `/metrics` | Prometheus metrics. |
+| `GET` | `/v1/metrics` | Prometheus metrics. |
 | `GET` | `/openapi.yaml` | OpenAPI contract. |
 | `GET` | `/ui/` | Embedded bilingual management console on management/combined listeners and routers; data-only listeners return 404. |
 | `GET` | `/debug/pprof/` | Optional admin-listener-only profiling index; disabled by default. |
@@ -75,6 +75,14 @@ This is a user-facing endpoint map. The detailed schema contract is
 | `GET` | `/v1/query/templates` | List saved queries. |
 | `POST` | `/v1/query/templates` | Save query template. |
 | `POST` | `/v1/query/templates/{name}/run` | Run saved query. |
+
+`/v1/entity-types` and `/v1/ci-types` use a lightweight schema catalog. Without
+`min_version`, they return the in-process cache or the latest compacted snapshot
+schema and do not synchronously replay the commit tail. Stale cache entries are
+returned immediately and refreshed from snapshots in the background. Pass
+`min_version` or `X-GraphDB-Min-Version` when the response must include at least
+a specific committed version; that authoritative path may replay the commit
+tail and is therefore more expensive.
 
 ## Scan And Export
 

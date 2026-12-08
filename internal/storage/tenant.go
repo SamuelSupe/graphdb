@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"container/list"
 	"context"
 	"fmt"
 	"sync"
@@ -79,6 +80,12 @@ type TenantStore struct {
 	TaskLogger              TaskLogger
 	SnapshotLoadConcurrency int
 	SegmentLoadConcurrency  int
+	MaxCITypeCatalogTenants int
+	CITypeCatalogTTL        time.Duration
+	ciTypeCatalogCache      map[string]cachedCITypeCatalog
+	ciTypeCatalogOrder      *list.List
+	ciTypeCatalogLRU        map[string]*list.Element
+	ciTypeCatalogLoading    map[string]chan struct{}
 	ReplicationMode         bool
 	queryMu                 sync.Mutex
 	queryUnavailable        map[string]queryIndexFailure
@@ -197,6 +204,12 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 	}
 	backgroundCtx, stopBackground := context.WithCancel(context.Background())
 	store := &TenantStore{
+		ciTypeCatalogCache:      map[string]cachedCITypeCatalog{},
+		ciTypeCatalogOrder:      list.New(),
+		ciTypeCatalogLRU:        map[string]*list.Element{},
+		ciTypeCatalogLoading:    map[string]chan struct{}{},
+		MaxCITypeCatalogTenants: 4096,
+		CITypeCatalogTTL:        defaultCITypeCatalogTTL,
 		SnapshotLoadConcurrency: 8,
 		SegmentLoadConcurrency:  8,
 		backgroundCtx:           backgroundCtx, stopBackground: stopBackground,

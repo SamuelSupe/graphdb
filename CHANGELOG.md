@@ -5,6 +5,24 @@ versioning; release tags and binaries expose the exact build commit and date.
 
 ## [Unreleased]
 
+- Flatten new Parquet index paths by default, add resumable GC for retired
+  indexes and empty directories, and move historical full-tree cleanup out of
+  service startup into `graphdb cleanup-storage`.
+- Release local listing IO permits between directory-read batches and file
+  stats. Pin overlapping directory replacements separately to preserve restore
+  safety. Empty-parent pruning tries exclusive IO without queuing ahead of
+  foreground reads/writes, bounds each pass, and retains up to 1024 parents for
+  retry by later deletes/GC.
+- Run routine WAL checkpoints in the background, check data disk space and
+  inodes before accepting local WAL batches, verify durable results before
+  treating prepared writes as replays, and reclaim expired standalone and
+  replicated ingest receipts while protecting pending WAL and Raft writes.
+- Preserve tenant management metadata across initialization, restore, and
+  migration, and reject transfers when required metadata is missing.
+- Add conditional entity mutations, distinct-neighbor pagination and counts,
+  bounded per-request commit timeout overrides, `/v1/ci-types` catalog caching,
+  inode/GC/WAL diagnostics, and `/v1/metrics` compatibility alongside `/metrics`.
+
 ## [2.7.8] - 2026-12-08
 
 - Share concurrent loads of the same cold entity page and limit per-query

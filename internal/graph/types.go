@@ -209,20 +209,47 @@ type SourceStaleRequest struct {
 	Reason              string   `json:"reason,omitempty"`
 }
 
+// EntityCondition is evaluated against the current entity while the tenant
+// write lock is held. Logical operators use Children; comparison operators use
+// Field and Value.
+type EntityCondition struct {
+	Op       string            `json:"op,omitempty"`
+	Field    string            `json:"field,omitempty"`
+	Value    any               `json:"value,omitempty"`
+	Children []EntityCondition `json:"children,omitempty"`
+}
+
+// ConditionalEntityMutation atomically checks Condition and then either
+// applies an exact field patch or force-deletes the matched entity. A missing
+// entity or a false condition is a successful no-op.
+type ConditionalEntityMutation struct {
+	ID              string           `json:"id"`
+	Kind            string           `json:"kind,omitempty"`
+	Condition       *EntityCondition `json:"condition"`
+	SetFields       Fields           `json:"set_fields,omitempty"`
+	UnsetFields     []string         `json:"unset_fields,omitempty"`
+	Delete          bool             `json:"delete,omitempty"`
+	Source          string           `json:"source,omitempty"`
+	SourceRank      int              `json:"source_priority,omitempty"`
+	Confidence      float64          `json:"confidence,omitempty"`
+	FieldPriorities map[string]int   `json:"-"`
+}
+
 type Mutations struct {
-	UpsertCITypes        []CIType              `json:"upsert_ci_types,omitempty"`
-	DeleteCITypes        []string              `json:"delete_ci_types,omitempty"`
-	UpsertRelationTypes  []RelationType        `json:"upsert_relation_types,omitempty"`
-	DeleteRelationTypes  []string              `json:"delete_relation_types,omitempty"`
-	UpsertEntities       []Entity              `json:"upsert_entities,omitempty"`
-	DeleteEntities       []string              `json:"delete_entities,omitempty"`
-	DeleteEntityRequests []EntityDeleteRequest `json:"delete_entity_requests,omitempty"`
-	MarkSourceStale      []SourceStaleRequest  `json:"mark_source_stale,omitempty"`
-	UpsertEdges          []Edge                `json:"upsert_edges,omitempty"`
-	DeleteEdges          []string              `json:"delete_edges,omitempty"`
-	DeleteEdgeRequests   []EdgeDeleteRequest   `json:"delete_edge_requests,omitempty"`
-	MergeEntities        []MergeRequest        `json:"merge_entities,omitempty"`
-	SplitEntities        []SplitRequest        `json:"split_entities,omitempty"`
+	UpsertCITypes        []CIType                    `json:"upsert_ci_types,omitempty"`
+	DeleteCITypes        []string                    `json:"delete_ci_types,omitempty"`
+	UpsertRelationTypes  []RelationType              `json:"upsert_relation_types,omitempty"`
+	DeleteRelationTypes  []string                    `json:"delete_relation_types,omitempty"`
+	UpsertEntities       []Entity                    `json:"upsert_entities,omitempty"`
+	ConditionalEntities  []ConditionalEntityMutation `json:"conditional_entities,omitempty"`
+	DeleteEntities       []string                    `json:"delete_entities,omitempty"`
+	DeleteEntityRequests []EntityDeleteRequest       `json:"delete_entity_requests,omitempty"`
+	MarkSourceStale      []SourceStaleRequest        `json:"mark_source_stale,omitempty"`
+	UpsertEdges          []Edge                      `json:"upsert_edges,omitempty"`
+	DeleteEdges          []string                    `json:"delete_edges,omitempty"`
+	DeleteEdgeRequests   []EdgeDeleteRequest         `json:"delete_edge_requests,omitempty"`
+	MergeEntities        []MergeRequest              `json:"merge_entities,omitempty"`
+	SplitEntities        []SplitRequest              `json:"split_entities,omitempty"`
 }
 
 type MergeRequest struct {

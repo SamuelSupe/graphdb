@@ -23,7 +23,11 @@ result, err := client.Commit(ctx, graphdb.Mutations{
 }, &graphdb.CommitOptions{IdempotencyKey: "batch-001"})
 ```
 
-See [SDK user guide](../../../docs/user/sdk.md) for the full user
+`Client.Ingest` waits for `committed`; use `Client.SubmitIngest` plus
+`Client.GetIngestStatus` or `Client.WaitIngest` for the default asynchronous
+WAL path.
+
+See [../../docs/user/sdk.md](../../../docs/user/sdk.md) for the full user
 guide.
 
 Consume query, GQL, entity, edge and snapshot streams through EOF and check `Stream.Err()`. A missing final completion marker returns `io.ErrUnexpectedEOF`. A terminal error frame is available to the caller and sets an `APIError`. Closing early cancels consumption.

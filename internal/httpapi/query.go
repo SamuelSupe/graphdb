@@ -45,7 +45,7 @@ func (s *Server) query(w http.ResponseWriter, r *http.Request) {
 	}
 	start := time.Now()
 	if err := query.ValidateRequest(request); err != nil {
-		s.observeQuery(tenantID, request, query.Response{}, err, time.Since(start))
+		s.observeQuery(r.Context(), tenantID, request, query.Response{}, err, time.Since(start))
 		writeQueryError(w, err)
 		return
 	}
@@ -54,7 +54,7 @@ func (s *Server) query(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-GraphDB-Query-ID", queryID)
 	r = r.WithContext(ctx)
 	response, err := s.executeValidatedQuery(r, tenantID, request)
-	s.observeQuery(tenantID, request, response, err, time.Since(start))
+	s.observeQuery(r.Context(), tenantID, request, response, err, time.Since(start))
 	if err != nil {
 		writeQueryError(w, err)
 		return
@@ -76,7 +76,7 @@ func (s *Server) queryGQL(w http.ResponseWriter, r *http.Request) {
 	}
 	start := time.Now()
 	if err := query.ValidateRequest(request); err != nil {
-		s.observeQuery(tenantID, request, query.Response{}, err, time.Since(start))
+		s.observeQuery(r.Context(), tenantID, request, query.Response{}, err, time.Since(start))
 		writeQueryError(w, err)
 		return
 	}
@@ -85,7 +85,7 @@ func (s *Server) queryGQL(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-GraphDB-Query-ID", queryID)
 	r = r.WithContext(ctx)
 	response, err := s.executeValidatedQuery(r, tenantID, request)
-	s.observeQuery(tenantID, request, response, err, time.Since(start))
+	s.observeQuery(r.Context(), tenantID, request, response, err, time.Since(start))
 	if err != nil {
 		writeQueryError(w, err)
 		return
@@ -187,7 +187,7 @@ func (s *Server) queryStream(w http.ResponseWriter, r *http.Request) {
 func (s *Server) executeQueryStream(w http.ResponseWriter, r *http.Request, tenantID string, request query.Request, route string) {
 	start := time.Now()
 	if err := query.ValidateRequest(request); err != nil {
-		s.observeQuery(tenantID, request, query.Response{}, err, time.Since(start))
+		s.observeQuery(r.Context(), tenantID, request, query.Response{}, err, time.Since(start))
 		writeQueryError(w, err)
 		return
 	}
@@ -200,7 +200,7 @@ func (s *Server) executeQueryStream(w http.ResponseWriter, r *http.Request, tena
 	release, err := s.acquireQuery(r.Context(), tenantID)
 	if err != nil {
 		err = normalizeQueryExecutionError(r.Context(), err)
-		s.observeQuery(tenantID, request, query.Response{}, err, time.Since(start))
+		s.observeQuery(r.Context(), tenantID, request, query.Response{}, err, time.Since(start))
 		writeQueryError(w, err)
 		return
 	}
@@ -226,7 +226,7 @@ func (s *Server) executeQueryStream(w http.ResponseWriter, r *http.Request, tena
 	if err != nil {
 		err = normalizeQueryExecutionError(r.Context(), err)
 	}
-	s.observeQuery(tenantID, request, response, err, time.Since(start))
+	s.observeQuery(r.Context(), tenantID, request, response, err, time.Since(start))
 	if err != nil {
 		stream.finishError(err)
 		return
@@ -581,7 +581,7 @@ func (s *Server) runQueryTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 	start := time.Now()
 	if err := query.ValidateRequest(saved.Request); err != nil {
-		s.observeQuery(tenantID, saved.Request, query.Response{}, err, time.Since(start))
+		s.observeQuery(r.Context(), tenantID, saved.Request, query.Response{}, err, time.Since(start))
 		writeQueryError(w, err)
 		return
 	}
@@ -590,7 +590,7 @@ func (s *Server) runQueryTemplate(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-GraphDB-Query-ID", queryID)
 	r = r.WithContext(ctx)
 	response, err := s.executeValidatedQuery(r, tenantID, saved.Request)
-	s.observeQuery(tenantID, saved.Request, response, err, time.Since(start))
+	s.observeQuery(r.Context(), tenantID, saved.Request, response, err, time.Since(start))
 	if err != nil {
 		writeQueryError(w, err)
 		return
@@ -645,6 +645,7 @@ func (s *Server) executeQueryAdmittedWithTarget(r *http.Request, tenantID string
 			endHTTPSpan(span, err)
 		}()
 	}
+	setEffectiveQueryFreshnessTraceAttributes(ctx, span, target)
 	useCachedGraph := s.cachedMaterializedQueryAvailable(tenantID, target)
 	if !skipLazy {
 		options, version, ok := s.Store.SelectQueryRead(r.Context(), tenantID, request, target.TargetVersion, target.ManifestVersion, useCachedGraph)
@@ -770,7 +771,7 @@ func queryErrorResponse(err error) (int, ErrorResponse) {
 	return storageErrorStatus(response.Code), response
 }
 
-func (s *Server) observeQuery(tenantID string, request query.Request, response query.Response, err error, duration time.Duration) {
+func (s *Server) observeQuery(ctx context.Context, tenantID string, request query.Request, response query.Response, err error, duration time.Duration) {
 	status := "ok"
 	if err != nil {
 		status = "error"
@@ -797,6 +798,7 @@ func (s *Server) observeQuery(tenantID string, request query.Request, response q
 		errMsg = err.Error()
 	}
 	obs.Logger.LogQueryCompleted(
+		ctx,
 		slow,
 		tenantID,
 		op,

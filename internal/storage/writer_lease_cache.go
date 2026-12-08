@@ -88,6 +88,7 @@ func (s *TenantStore) invalidateTenantObjectCaches(tenantID string) {
 	s.deleteCachedSourcePolicy(tenantID)
 	s.deleteCachedIndexCatalog(tenantID)
 	s.deleteCachedReverseIndexCatalog(tenantID)
+	s.deleteCachedCITypeCatalog(tenantID)
 	s.deleteCachedTenantCollectorStatuses(tenantID)
 	s.deleteCachedTenantPurgeTombstone(tenantID)
 	s.clearObjectKeyPrefix(s.tenantObjectPrefix(tenantID))

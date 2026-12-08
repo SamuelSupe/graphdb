@@ -110,7 +110,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	ctx, cancel := context.WithTimeout(request.Context(), 10*time.Minute)
 	defer cancel()
 	request = request.WithContext(ctx)
-	if request.URL.Path == "/metrics" || request.URL.Path == "/v1/diagnostics" {
+	if request.URL.Path == "/metrics" || request.URL.Path == "/v1/metrics" || request.URL.Path == "/v1/diagnostics" {
 		r.diagnostics(w, request)
 		return
 	}

@@ -12,7 +12,7 @@ GGraphDB 有三条写入路径：
 - `POST /v1/imports`：基于 ingest batch 的异步 CSV/JSONL 批量导入，支持
   task checkpoint 和恢复。
 
-三者都需要 `X-Tenant-ID`；在 reader 模式都返回 `405`。
+三者都需要 `X-Tenant-ID`；当前运行时使用 `mode=all`。
 
 2.4.3会在新租户的首次 manifest 发布前持久化 active 管理元数据，
 覆盖直接提交、批量摄取和 `init-tenant`。元数据写入失败则初始化失败，可在故障解除后重试；
@@ -65,6 +65,17 @@ curl -sS -X POST "$WRITER/v1/commits" \
   -H 'Content-Type: application/json' \
   -d @examples/commit-cmdb.json
 ```
+
+可选查询参数 `write_queue_timeout_ms` 和 `write_execution_timeout_ms` 可以
+仅为当前直接提交覆盖服务端默认超时。
+
+## 流量测试 No-op 模式
+
+`GRAPHDB_COMMIT_NOOP=true` 会主动丢弃请求，仅适合受控流量测试。
+该开关会让 `POST /v1/commits` 直接返回 `200`、`skipped=true`
+和 `noop=true`；也会让 direct 和 WAL 模式的 `POST /v1/ingest/batches`
+直接返回 `200`、`skipped=true` 和 `skip_reason=noop`。
+租户检查、请求解码、校验、WAL 追加和持久化均会跳过。
 
 ## 实体
 
@@ -295,6 +306,28 @@ direct 模式成功返回 `200`；普通 item 级失败返回 `207`；过期的
 - `failures`：item 级错误；
 - `conflicts`：被抑制冲突和提交失败原因。
 
+### 成功批次回执的保留期
+
+单机 writer 的成功 ingest 回执默认由后台 GC 保留 12 小时，全局开关
+`GRAPHDB_INGEST_RECEIPT_GC_ENABLED` 默认开启，默认窗口由
+`GRAPHDB_INGEST_RECEIPT_MAX_AGE=12h` 配置。租户
+`maintenance.ingest_receipt_max_age_seconds` 省略时继承全局策略，正数覆盖保留
+秒数，显式 `0` 关闭该租户回执自动清理；全局开关关闭时不执行自动清理。
+后台维护/租户 GC 必须启用，回收异步执行。保留期按持久化 `finished_at` 计算，
+重放不会续期。保留期内，相同批次或幂等键
+仍按原规则返回历史结果或报告身份冲突，批次状态查询不受影响。失败和未完成
+回执不由此策略删除。过期回执被 GC 实际删除后，状态查询返回 `404`，旧身份
+可能作为新请求处理；上游应在保留窗口内完成重试和结果确认。对于本地 WAL 或 Raft
+已受理但尚未完成的请求，GC 会保留其依赖的批次回执和幂等记录，直到请求处理完成。
+Raft 在发布准备式 GC 任务前也会重新核对待处理请求。滚动升级期间，等所有副本升级并追平后
+再恢复回执 GC。历史 GC 命令重放时保持原有行为。此策略不改变 `/v1/commits` 的幂等记录。
+
+当 `GRAPHDB_INGEST_COLLECTOR_STATUS_MATERIALIZED=false` 时，还没有持久化状态的采集器
+需要保留批次回执，供重启后重建游标和累计计数。单独的幂等键副本仍可到期回收。
+已有持久化状态的采集器会继续更新该状态，因为更早的批次可能已经回收。
+GC 只清理已被持久化状态覆盖的过期批次。
+配置方式见 [GC](tasks-maintenance.zh-CN.md#gc)。
+
 ### 每个 writer 的 WAL CAS cohort
 
 在 `GRAPHDB_COORDINATION=local` 下，同一
@@ -408,7 +441,13 @@ WAL 为终态记录保留独立额度。旧卷已耗尽额度时，恢复过程�
 
 非分片和按租户分片的 Raft HA 在数据组所有副本启用协议 13 后，可用 `GRAPHDB_HA_INGEST_RECEIPT_RETENTION` 为新受理的 WAL 批次设置终态保留期，默认 `0s`。从批次进入 `committed` 或 `failed` 起算。客户端应保存完整的 `status_url`，包括返回的 `accepted_lsn` 和 `accepted_epoch`。租户迁移后原地址和到期时间继续有效。回收前，同内容使用已受管理的幂等键重试会取回原受理，不同内容返回 409。回收后原状态地址返回 404，批次 ID 和幂等键可复用。待决批次和此前未设置期限的回执沿用原有规则。从批次历史推导的采集器状态按仍保留的记录计算。
 
-`/metrics` 提供 `graphdb_ingest_wal_*`、`graphdb_ingest_queue_*` 和
+#### 稀疏多租户运行保障
+
+每租户自动 maintenance 的 GC 和索引追赶会等待 ingest 空闲满 1 分钟。commit
+tail 达到 compact 阈值时，可在 ingest 活跃期间压缩已经发布的数据；未发布 WAL
+请求继续留在队列并在新 snapshot 上重试。后台重型任务默认单并发。
+
+`/v1/metrics` 提供 `graphdb_ingest_wal_*`、`graphdb_ingest_queue_*` 和
 `graphdb_ingest_flush_*` 指标，包括 append/fsync、WAL 内存与磁盘占用、
 written/durable LSN、待处理请求与最老等待时间、状态缓存命中/淘汰、flush
 延迟与请求/commit/segment/manifest 数，以及 recovery 结果。这些指标只有

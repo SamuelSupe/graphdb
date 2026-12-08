@@ -124,6 +124,7 @@ func logicalEntitiesPossiblyEqual(left, right Entity) bool {
 
 func onlyEntityUpserts(mutations Mutations) bool {
 	return len(mutations.UpsertEntities) > 0 &&
+		len(mutations.ConditionalEntities) == 0 &&
 		len(mutations.UpsertCITypes) == 0 &&
 		len(mutations.DeleteCITypes) == 0 &&
 		len(mutations.UpsertRelationTypes) == 0 &&

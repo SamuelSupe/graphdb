@@ -47,7 +47,7 @@ def proc_sample(pid):
 
 
 def sync_metrics():
-    raw, _ = request("/metrics", tenant="")
+    raw, _ = request("/v1/metrics", tenant="")
     return {line.split()[0]: float(line.split()[1]) for line in raw.decode().splitlines()
             if line.startswith("graphdb_disk_sync_")}
 

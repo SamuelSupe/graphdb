@@ -230,7 +230,7 @@ func (idx *sourcePolicyIndex) fieldPriorityFor(source, kind, field string) (int,
 }
 
 func ApplySourcePolicy(mutations Mutations, policy SourcePolicy) (Mutations, ApplyReport, error) {
-	if len(mutations.UpsertEntities) == 0 && len(mutations.SplitEntities) == 0 && len(mutations.UpsertEdges) == 0 && len(mutations.DeleteEdgeRequests) == 0 &&
+	if len(mutations.UpsertEntities) == 0 && len(mutations.ConditionalEntities) == 0 && len(mutations.SplitEntities) == 0 && len(mutations.UpsertEdges) == 0 && len(mutations.DeleteEdgeRequests) == 0 &&
 		len(mutations.DeleteEntityRequests) == 0 && len(mutations.MarkSourceStale) == 0 {
 		return mutations, ApplyReport{}, nil
 	}
@@ -250,6 +250,10 @@ func ApplySourcePolicy(mutations Mutations, policy SourcePolicy) (Mutations, App
 		applyPolicyToEntityIndexed(&mutations.UpsertEntities[i], idx)
 		report.Suppressed = append(report.Suppressed, applyFieldAliasesToEntityIndexed(&mutations.UpsertEntities[i], idx)...)
 		applyFieldPrioritiesToEntity(&mutations.UpsertEntities[i], idx)
+	}
+	mutations.ConditionalEntities = append([]ConditionalEntityMutation(nil), mutations.ConditionalEntities...)
+	for i := range mutations.ConditionalEntities {
+		applyPolicyToConditionalEntity(&mutations.ConditionalEntities[i], idx)
 	}
 	for i := range mutations.SplitEntities {
 		for j := range mutations.SplitEntities[i].Entities {
@@ -342,4 +346,49 @@ func applyPolicyToEntityDelete(request *EntityDeleteRequest, idx *sourcePolicyIn
 func applyPolicyToSourceStale(request *SourceStaleRequest, idx *sourcePolicyIndex) {
 	request.Source = strings.TrimSpace(request.Source)
 	request.SourceRank = idx.priorityFor(request.Source)
+}
+
+func applyPolicyToConditionalEntity(mutation *ConditionalEntityMutation, idx *sourcePolicyIndex) {
+	mutation.Source = strings.TrimSpace(mutation.Source)
+	mutation.Kind = strings.TrimSpace(mutation.Kind)
+	if mutation.Source != "" {
+		mutation.SourceRank = idx.priorityFor(mutation.Source)
+	}
+	aliases := idx.aliasesFor(mutation.Source, mutation.Kind)
+	if len(aliases) > 0 {
+		if len(mutation.SetFields) > 0 {
+			rewritten := make(Fields, len(mutation.SetFields))
+			for field, value := range mutation.SetFields {
+				canonical := field
+				if mapped, ok := aliases[field]; ok && mapped != "" {
+					canonical = mapped
+				}
+				if _, exists := mutation.SetFields[canonical]; !exists || canonical == field {
+					rewritten[canonical] = value
+				}
+			}
+			mutation.SetFields = rewritten
+		}
+		if len(mutation.UnsetFields) > 0 {
+			rewrittenUnset := make([]string, 0, len(mutation.UnsetFields))
+			for _, field := range mutation.UnsetFields {
+				if mapped, ok := aliases[field]; ok && mapped != "" {
+					field = mapped
+				}
+				rewrittenUnset = append(rewrittenUnset, field)
+			}
+			mutation.UnsetFields = rewrittenUnset
+		}
+	}
+	mutation.FieldPriorities = nil
+	if mutation.Source != "" && len(mutation.SetFields) > 0 {
+		for field := range mutation.SetFields {
+			if p, ok := idx.fieldPriorityFor(mutation.Source, mutation.Kind, field); ok {
+				if mutation.FieldPriorities == nil {
+					mutation.FieldPriorities = make(map[string]int, len(mutation.SetFields))
+				}
+				mutation.FieldPriorities[field] = p
+			}
+		}
+	}
 }

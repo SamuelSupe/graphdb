@@ -111,9 +111,10 @@ func indexCandidateFixtureWithLayout(t *testing.T, flat bool) (context.Context, 
 func indexCandidateHeartbeat(t *testing.T, ctx context.Context, store *TenantStore, timestamp float64) IndexCatalog {
 	t.Helper()
 	result, err := store.CommitWithReport(ctx, "tenant-a", graph.Mutations{
-		UpsertEntities: []graph.Entity{{
+		ConditionalEntities: []graph.ConditionalEntityMutation{{
 			ID: "host:heartbeat", Kind: "host", Source: "catalog",
-			Fields: graph.Fields{"last_report_at": timestamp},
+			Condition: &graph.EntityCondition{Field: "last_report_at", Op: "lt", Value: timestamp},
+			SetFields: graph.Fields{"last_report_at": timestamp},
 		}},
 	}, CommitOptions{})
 	if err != nil || len(result.IndexWarnings) != 0 {

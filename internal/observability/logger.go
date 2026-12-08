@@ -3,12 +3,15 @@ package observability
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"math"
 	"strconv"
 	"sync"
 	"time"
+
+	"go.opentelemetry.io/otel/trace"
 )
 
 // BufferedLogWriter wraps an io.Writer (such as os.Stdout) with a 64 KiB
@@ -83,7 +86,7 @@ type Logger struct {
 
 // LogHTTPRequest writes a structured http_request log entry directly without
 // allocating an intermediate map[string]any per request.
-func (l *Logger) LogHTTPRequest(tenant, method, path, route string, interrupted bool, status int, durationMS float64) {
+func (l *Logger) LogHTTPRequest(ctx context.Context, tenant, method, path, route string, interrupted bool, status int, durationMS float64) {
 	if l == nil || l.out == nil || l.out == io.Discard {
 		return
 	}
@@ -115,6 +118,10 @@ func (l *Logger) LogHTTPRequest(tenant, method, path, route string, interrupted 
 	buf.Write(strconv.AppendInt(buf.AvailableBuffer(), int64(status), 10))
 	buf.WriteString(`,"duration_ms":`)
 	buf.Write(strconv.AppendFloat(buf.AvailableBuffer(), durationMS, 'g', -1, 64))
+	if span := trace.SpanContextFromContext(ctx); span.HasTraceID() {
+		buf.WriteString(`,"trace_id":`)
+		appendJSONString(buf, span.TraceID().String())
+	}
 	buf.WriteString("}\n")
 
 	l.writeRaw(buf.Bytes())
@@ -123,6 +130,7 @@ func (l *Logger) LogHTTPRequest(tenant, method, path, route string, interrupted 
 // LogQueryCompleted writes a structured query_completed or slow_query log line
 // without allocating a map[string]any on every query.
 func (l *Logger) LogQueryCompleted(
+	ctx context.Context,
 	slow bool,
 	tenant, op, status string,
 	durationMS float64,
@@ -176,6 +184,12 @@ func (l *Logger) LogQueryCompleted(
 		buf.WriteString(`,"error":`)
 		appendJSONString(buf, errMsg)
 	}
+	if ctx != nil {
+		if span := trace.SpanContextFromContext(ctx); span.HasTraceID() {
+			buf.WriteString(`,"trace_id":`)
+			appendJSONString(buf, span.TraceID().String())
+		}
+	}
 	buf.WriteString("}\n")
 
 	l.writeRaw(buf.Bytes())
@@ -206,14 +220,14 @@ func (l *Logger) Enabled() bool {
 }
 
 func (l *Logger) Info(event string, fields map[string]any) {
-	l.write("info", event, fields)
+	l.write(nil, "info", event, fields)
 }
 
 func (l *Logger) Error(event string, fields map[string]any) {
-	l.write("error", event, fields)
+	l.write(nil, "error", event, fields)
 }
 
-func (l *Logger) write(level string, event string, fields map[string]any) {
+func (l *Logger) write(ctx context.Context, level string, event string, fields map[string]any) {
 	if l == nil || l.out == nil || l.out == io.Discard {
 		return
 	}
@@ -300,6 +314,13 @@ func (l *Logger) write(level string, event string, fields map[string]any) {
 			return
 		}
 	}
+	if _, set := fields["trace_id"]; !set && ctx != nil {
+		if span := trace.SpanContextFromContext(ctx); span.HasTraceID() {
+			if err := writeField(&first, "trace_id", span.TraceID().String()); err != nil {
+				return
+			}
+		}
+	}
 	buf.WriteString("}\n")
 
 	l.writeRaw(buf.Bytes())
@@ -328,4 +349,12 @@ func appendJSONString(buf *bytes.Buffer, s string) {
 	}
 	data, _ := json.Marshal(s)
 	buf.Write(data)
+}
+
+func (l *Logger) InfoContext(ctx context.Context, event string, fields map[string]any) {
+	l.write(ctx, "info", event, fields)
+}
+
+func (l *Logger) ErrorContext(ctx context.Context, event string, fields map[string]any) {
+	l.write(ctx, "error", event, fields)
 }

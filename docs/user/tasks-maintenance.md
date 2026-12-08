@@ -68,6 +68,87 @@ the tenant-scoped source and constructs the task parameters safely. The task
 checkpoint records source position, batch number, counts, and sampled issues so
 retry can resume without changing stable batch identities.
 
+### Index rebuild recovery
+
+For object-store coordination, a legacy index rebuild owned by the current writer
+is active only while its local worker is registered (including queueing and
+cleanup). A valid writer lease alone does not keep an exited task alive. Task
+lookups and write-admission checks on that writer automatically mark orphaned
+tasks as `failed` and clear their running marker when storage is available.
+This also handles restarts that reuse a StatefulSet instance ID. Remote owners
+still use writer leases; PostgreSQL coordination still uses task-scoped leases.
+
+`finished_at` is set at finalization, not when backfill enters cleanup. Failed
+terminal-state persistence emits `index_rebuild_task_finalize_failed`; orphan
+recovery emits `index_rebuild_task_recovered` or
+`index_rebuild_task_recovery_failed`. These events include the tenant and task ID.
+Marker deletion failures emit `index_rebuild_marker_cleanup_failed`.
+
+Legacy index tasks (`result.legacy_index_task=true`) do not support the unified
+cancel endpoint; retry requires a failed or canceled task. Do not delete WAL
+files to unblock them. After updating the writer, check the task state and
+whether pending WAL records decrease; other
+backpressure reasons can still prevent progress. No SDK or WAL-format migration
+is required for this recovery behavior.
+
+### Automatic recovery priorities and limits
+
+With writer maintenance enabled (`GRAPHDB_MAINTENANCE_INTERVAL > 0`), WAL
+`commit_tail_too_long` errors notify a separate serial recovery worker. Up to
+256 tenant/reason hints are coalesced, with commit tails prioritized; periodic
+scans cover overflow and restarts. Recovery respects `maintenance.auto_compact`
+and existing maintenance admission, compacts only published data, and wakes WAL
+flush on success. Repeated tail failures back off up to 30 seconds (or the
+configured retry interval if longer); newly accepted batches cannot bypass it.
+
+Active ingestion no longer skips index-gap repair indefinitely. Automatic
+rebuilds respect `indexes.auto_rebuild` / `rebuild_on_stale`, with at most one
+outstanding automatic rebuild per server. Failed repairs cool down for five
+minutes; successful repairs cool down for at least one minute per tenant.
+Existing task fencing and publication checks remain in force. Queued/running
+rebuilds can still apply write backpressure to their tenant. Each tenant
+maintenance pass has a two-minute budget, and newly created automatic rebuilds
+have a five-minute budget including queueing. Manual task deadlines are
+unchanged; very large tenants can use manual rebuilds.
+
+Reverse-index construction and immutable uploads run outside the tenant
+publication lock. Manifest, index definitions and writer ownership are still
+rechecked under the lock before conditional catalog publication. Post-rebuild
+synchronous GC has a separate five-second budget so scanning historical objects
+cannot consume the whole rebuild deadline. Cleanup timeout does not roll back
+published indexes: a task can be `succeeded` with `index cleanup failed` in its
+`error`. Remaining objects are retained safely for subsequent regular GC. This
+budget does not change standalone GC deadlines.
+
+Accepted WAL batches check index/GC tasks before waiting for the tenant lock,
+retain records on maintenance backpressure, and use the existing retry schedule.
+The full check still runs under the lock. Forward and reverse incremental indexes
+use the batch's actual base graph version, not an assumed single-version step.
+Existing index gaps still require background repair. Terminal markers are deleted
+conditionally using the task ID and ETag from the same read, preserving newer tasks.
+
+Query caches reuse unchanged immutable index objects across catalog versions,
+while preserving tenant/content/schema isolation, ETag revalidation, version
+bounds and existing capacity limits. Legacy mutable paths remain version-isolated.
+New spans under `graphdb.storage.` include `index_rebuild.task`,
+`index_rebuild.lock_wait`, `index_rebuild.publish`, `index_rebuild.cleanup`,
+`gc.lock_wait` and `gc.critical_section` to separate building, lock waits,
+publication and cleanup. No SDK, WAL-format or environment-variable change is
+required.
+
+Inspect `queue_wait_ms`, `duration_ms`, `compacted`, `skipped`, and `errors` in
+`maintenance_priority_finished`, together with compact/index-task logs and WAL
+pending/oldest age. Pod readiness alone does not prove recovery.
+
+No-op ingestion attempts to retain its validated graph within existing write
+cache limits. Snapshot edge shards and entity pages share the existing decoded
+cache budget; concurrent immutable-part loads are coalesced, while integrity
+checks still read storage. Snapshot spans expose
+`graphdb.snapshot.parquet_admission_wait_total_ms`, `parquet_active_total_ms`,
+`shared_load_wait_total_ms`, and `shared_loads` (all with the same
+`graphdb.snapshot.` prefix). Admission wait is separate from elapsed decode/row
+conversion time, not CPU time. Part times are summed, not request wall time.
+
 ## Compact
 
 Synchronous endpoint:
@@ -100,6 +181,7 @@ curl -sS -X POST "$WRITER/v1/control/gc" \
     "keep_snapshots": 2,
     "deadletter_max_age_seconds": 604800,
     "task_max_age_seconds": 604800,
+    "ingest_receipt_max_age_seconds": 86400,
     "cleanup_index_orphans": true,
     "dry_run": true,
     "max_deletes": 1000
@@ -118,6 +200,34 @@ curl -sS -X POST "$WRITER/v1/tasks" \
   -H 'Content-Type: application/json' \
   -d '{"type":"gc","params":{"keep_snapshots":2,"dry_run":false}}'
 ```
+
+`ingest_receipt_max_age_seconds` only removes successful ingest receipts
+(`failed=0`, no terminal error), including batch and separate idempotency objects.
+Expiration is strictly after `finished_at` plus the retention period. Omitted or
+`0` in an explicit GC request skips receipt cleanup. Failed, incomplete, corrupt or mismatched records
+are retained, as are receipts still needed by the local WAL. Graph data, collector
+status, direct commit idempotency records and dead letters are not part of this
+policy; dead letters have their own retention setting.
+
+The synchronous endpoint and `gc` task `params` accept the same option. The CLI
+accepts receipt retention as the fourth positional argument, for example
+`graphdb gc demo 0 0 86400`. These calls use explicit options; omission does not
+inherit the tenant's receipt policy. Background GC uses tenant configuration
+`maintenance.ingest_receipt_max_age_seconds`: omission inherits the global `12h`
+default, explicit `0` opts that tenant out, and a positive value overrides retention.
+`GRAPHDB_INGEST_RECEIPT_GC_ENABLED` defaults to `true`; `false` disables automatic
+receipt cleanup for all tenants. `GRAPHDB_INGEST_RECEIPT_MAX_AGE` defaults to `12h`
+and controls the inherited window. Global environment changes require a restart;
+explicit manual GC remains independent of the automatic-cleanup switch.
+Background execution is scheduled by `gc_interval_seconds`,
+with the existing deletion budget, read-view protection and resumable cursor.
+Disabling background GC also disables automatic receipt cleanup.
+
+Cleanup is eventual. Once removed, expired batch status returns `404` and replay
+of an old identity is no longer guaranteed to return its historical result.
+`deleted_ingest_receipts` counts deleted objects, so two separate copies count
+twice. Dry runs only populate `checkpoint.planned_keys`. Background audit event
+`maintenance_gc_completed` includes this count and the effective retention seconds.
 
 ## Repair And Integrity Audit
 
@@ -147,6 +257,29 @@ curl -sS -X POST "$WRITER/v1/control/repair" \
 ```
 
 Use audit after repair to verify the remaining issue count.
+
+Check every tenant for manifests that reference missing commit or commit-segment
+objects, and for edges that reference a missing relation type:
+
+```sh
+go run ./cmd/graphdb repair-commit-references
+```
+
+The command is scan-only by default and reports missing objects, graph
+consistency issues, the current version, and the planned repair version. If the
+objects cannot be restored from backup, or invalid edges with a missing
+relation type must be removed, explicitly allow data loss:
+
+```sh
+go run ./cmd/graphdb repair-commit-references --apply --allow-data-loss
+```
+
+Apply mode rebuilds the manifest. For `missing_relation_type`, it removes the
+invalid edges and publishes a new repair snapshot while preserving readable
+entities and other commit data. It then uses the existing repair flow to
+compact, rebuild indexes, and verify integrity. Changes contained only in a
+missing commit and removed invalid edges cannot be recovered, so
+`--allow-data-loss` is mandatory.
 
 ## Recovery And Commit Cleanup
 
@@ -265,9 +398,11 @@ go run ./cmd/graphdb task demo <task-id>
 go run ./cmd/graphdb cancel-task demo <task-id>
 go run ./cmd/graphdb retry-task demo <task-id>
 go run ./cmd/graphdb compact demo
-go run ./cmd/graphdb gc demo 604800 604800
+go run ./cmd/graphdb gc demo 604800 604800 86400
 go run ./cmd/graphdb repair demo --apply
 go run ./cmd/graphdb integrity-audit demo
+go run ./cmd/graphdb repair-commit-references
+go run ./cmd/graphdb repair-commit-references --apply --allow-data-loss
 go run ./cmd/graphdb create-index demo host hostname host_hostname
 go run ./cmd/graphdb rebuild-indexes demo
 go run ./cmd/graphdb backup-tenant demo

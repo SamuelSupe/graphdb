@@ -108,12 +108,15 @@ func (o *Observability) checkKnownTenantIndexes(ctx context.Context, check func(
 			return
 		}
 		status, issues, err := check(ctx, tenantID)
+		if ctx.Err() != nil {
+			return
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
 			if o.Logger != nil {
-				o.Logger.Error("index_health_check_failed", map[string]any{"tenant": tenantID, "error": err.Error()})
+				o.Logger.ErrorContext(ctx, "index_health_check_failed", map[string]any{"tenant": tenantID, "error": err.Error()})
 			}
 			status, issues = "error", 1
 		}

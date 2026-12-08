@@ -14,7 +14,7 @@
 
 ## 监控与处置
 
-逐副本周期采集 `/v1/diagnostics` 和 `/metrics`，同时检查 Raft 状态采样年龄；`/v1/health` 读取实时 Raft 状态，存储阻塞时可能等待。健康接口可以返回 HTTP 200，同时携带 Raft 错误；告警必须检查内容。`raft.ready` 是本地角色/错误状态，入口可用性以 `/v1/readiness` 的新多数派确认及存储探测为准。就绪检查不等待已有维护任务应用完成，让仍有多数派的 Leader 接受等待中的请求；正常图操作仍执行完整读取屏障，未应用提交不能被跳过，超过请求期限会返回超时。Follower readiness 经当前 Leader 确认多数派；摘流节点返回 503。根据本地 health 的节点 ID 与 Leader ID 判断角色，不能从 readiness 推断角色。
+逐副本周期采集 `/v1/diagnostics` 和 `/v1/metrics`，同时检查 Raft 状态采样年龄；`/v1/health` 读取实时 Raft 状态，存储阻塞时可能等待。健康接口可以返回 HTTP 200，同时携带 Raft 错误；告警必须检查内容。`raft.ready` 是本地角色/错误状态，入口可用性以 `/v1/readiness` 的新多数派确认及存储探测为准。就绪检查不等待已有维护任务应用完成，让仍有多数派的 Leader 接受等待中的请求；正常图操作仍执行完整读取屏障，未应用提交不能被跳过，超过请求期限会返回超时。Follower readiness 经当前 Leader 确认多数派；摘流节点返回 503。根据本地 health 的节点 ID 与 Leader ID 判断角色，不能从 readiness 推断角色。
 
 | 条件 | 起始告警策略 | 处置 |
 | --- | --- | --- |

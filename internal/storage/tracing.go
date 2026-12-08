@@ -83,6 +83,7 @@ func mutationTraceAttrs(mutations graph.Mutations) []attribute.KeyValue {
 		len(mutations.UpsertRelationTypes) +
 		len(mutations.DeleteRelationTypes) +
 		len(mutations.UpsertEntities) +
+		len(mutations.ConditionalEntities) +
 		len(mutations.DeleteEntities) +
 		len(mutations.DeleteEntityRequests) +
 		len(mutations.MarkSourceStale) +
@@ -98,6 +99,7 @@ func mutationTraceAttrs(mutations graph.Mutations) []attribute.KeyValue {
 		attribute.Int("graphdb.mutations.upsert_relation_types", len(mutations.UpsertRelationTypes)),
 		attribute.Int("graphdb.mutations.delete_relation_types", len(mutations.DeleteRelationTypes)),
 		attribute.Int("graphdb.mutations.upsert_entities", len(mutations.UpsertEntities)),
+		attribute.Int("graphdb.mutations.conditional_entities", len(mutations.ConditionalEntities)),
 		attribute.Int("graphdb.mutations.delete_entities", len(mutations.DeleteEntities)),
 		attribute.Int("graphdb.mutations.delete_entity_requests", len(mutations.DeleteEntityRequests)),
 		attribute.Int("graphdb.mutations.mark_source_stale", len(mutations.MarkSourceStale)),

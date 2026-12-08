@@ -6,6 +6,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib import parse
+from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -20,7 +21,7 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length)
         self.__class__.requests.append((self.command, self.path, dict(self.headers), body))
-        if self.path == "/v1/commits":
+        if urlsplit(self.path).path == "/v1/commits":
             self._json({"version": 3, "readable_version": 3})
         elif self.path == "/v1/query/gql":
             self._json({"version": 9, "results": [], "stats": {"returned": 0}})
@@ -250,12 +251,24 @@ class ClientTest(unittest.TestCase):
         Handler.requests = []
 
     def test_commit_sets_tenant_header(self):
-        client = GraphDBClient(self.base_url, tenant_id="tenant-a", bearer_token="test-token")
-        result = client.commit({"upsert_entities": [{"id": "host:1", "kind": "host"}]}, idempotency_key="idem-1")
+        client = GraphDBClient(
+            self.base_url,
+            tenant_id="tenant-a",
+            bearer_token="test-token",
+        )
+        result = client.commit(
+            {"upsert_entities": [{"id": "host:1", "kind": "host"}]},
+            idempotency_key="idem-1",
+            write_queue_timeout_ms=250,
+            write_execution_timeout_ms=500,
+        )
         self.assertEqual(result["version"], 3)
         method, path, headers, body = Handler.requests[-1]
         headers_lower = {key.lower(): value for key, value in headers.items()}
-        self.assertEqual((method, path), ("POST", "/v1/commits"))
+        parsed_path = urlsplit(path)
+        self.assertEqual((method, parsed_path.path), ("POST", "/v1/commits"))
+        self.assertEqual(parse_qs(parsed_path.query)["write_queue_timeout_ms"], ["250"])
+        self.assertEqual(parse_qs(parsed_path.query)["write_execution_timeout_ms"], ["500"])
         self.assertEqual(headers_lower["x-tenant-id"], "tenant-a")
         self.assertEqual(headers_lower["user-agent"], f"graphdb-python-sdk/{__version__}")
         self.assertEqual(headers_lower["authorization"], "Bearer test-token")

@@ -528,6 +528,11 @@ func buildPlan(ctx context.Context, view View, request CommitRequest, at time.Ti
 	for _, edge := range m.UpsertEdges {
 		prefetchIDs = append(prefetchIDs, strings.TrimSpace(edge.From), strings.TrimSpace(edge.To))
 	}
+	for _, cm := range m.ConditionalEntities {
+		if trimmed := strings.TrimSpace(cm.ID); trimmed != "" {
+			prefetchIDs = append(prefetchIDs, trimmed)
+		}
+	}
 	for _, condition := range conditions {
 		if condition.ResourceType == "entity" {
 			if trimmed := strings.TrimSpace(condition.ID); trimmed != "" {
@@ -551,6 +556,20 @@ func buildPlan(ctx context.Context, view View, request CommitRequest, at time.Ti
 		return Plan{}, err
 	}
 	var incident []string
+	for _, cm := range m.ConditionalEntities {
+		trimmed := strings.TrimSpace(cm.ID)
+		if trimmed == "" {
+			continue
+		}
+		owners, err := l.entity(trimmed)
+		if err != nil {
+			return Plan{}, err
+		}
+		if cm.Delete {
+			incident = append(incident, trimmed)
+			incident = append(incident, owners...)
+		}
+	}
 	for _, id := range m.DeleteEntities {
 		if trimmed := strings.TrimSpace(id); trimmed != "" {
 			incident = append(incident, trimmed)

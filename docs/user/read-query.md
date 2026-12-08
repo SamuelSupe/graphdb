@@ -267,12 +267,13 @@ For the next page, submit the same query with returned `cursor`:
 {"op":"match","kind":"host","limit":100,"cursor":"..."}
 ```
 
-Cursors are tied to query shape and snapshot version. Reusing a cursor with a
-different query or incompatible version is rejected. Match cursors without an
-explicit sort also bind the internal scan order and must be treated as opaque.
-Legacy numeric offset cursors require `min_version` equal to the graph version;
-they are rejected after that version advances. Encoded cursors require a positive
-version even when they contain only an offset. Prefer the opaque returned cursor.
+Cursors are tied to query shape. Reusing a cursor with a different query is
+rejected, but a graph version change alone does not invalidate it. Each page
+reads the graph version selected for that request; pagination across commits
+does not provide snapshot consistency and may skip or repeat results when data
+changes. If the cursor anchor no longer exists or matches the query, continuation
+is still rejected. Match cursors without an explicit sort also bind the internal
+scan order and must be treated as opaque.
 
 ## Streaming
 

@@ -105,21 +105,22 @@ type RelationSchemaCatalog struct {
 }
 
 type Mutations struct {
-	UpsertCITypes        []CIType              `json:"upsert_ci_types,omitempty"`
-	DeleteCITypes        []string              `json:"delete_ci_types,omitempty"`
-	UpsertEntityTypes    []EntityType          `json:"upsert_entity_types,omitempty"`
-	DeleteEntityTypes    []string              `json:"delete_entity_types,omitempty"`
-	UpsertRelationTypes  []RelationType        `json:"upsert_relation_types,omitempty"`
-	DeleteRelationTypes  []string              `json:"delete_relation_types,omitempty"`
-	UpsertEntities       []Entity              `json:"upsert_entities,omitempty"`
-	DeleteEntities       []string              `json:"delete_entities,omitempty"`
-	DeleteEntityRequests []EntityDeleteRequest `json:"delete_entity_requests,omitempty"`
-	MarkSourceStale      []SourceStaleRequest  `json:"mark_source_stale,omitempty"`
-	UpsertEdges          []Edge                `json:"upsert_edges,omitempty"`
-	DeleteEdges          []string              `json:"delete_edges,omitempty"`
-	DeleteEdgeRequests   []EdgeDeleteRequest   `json:"delete_edge_requests,omitempty"`
-	MergeEntities        []MergeRequest        `json:"merge_entities,omitempty"`
-	SplitEntities        []SplitRequest        `json:"split_entities,omitempty"`
+	UpsertCITypes        []CIType                    `json:"upsert_ci_types,omitempty"`
+	DeleteCITypes        []string                    `json:"delete_ci_types,omitempty"`
+	UpsertEntityTypes    []EntityType                `json:"upsert_entity_types,omitempty"`
+	DeleteEntityTypes    []string                    `json:"delete_entity_types,omitempty"`
+	UpsertRelationTypes  []RelationType              `json:"upsert_relation_types,omitempty"`
+	DeleteRelationTypes  []string                    `json:"delete_relation_types,omitempty"`
+	UpsertEntities       []Entity                    `json:"upsert_entities,omitempty"`
+	ConditionalEntities  []ConditionalEntityMutation `json:"conditional_entities,omitempty"`
+	DeleteEntities       []string                    `json:"delete_entities,omitempty"`
+	DeleteEntityRequests []EntityDeleteRequest       `json:"delete_entity_requests,omitempty"`
+	MarkSourceStale      []SourceStaleRequest        `json:"mark_source_stale,omitempty"`
+	UpsertEdges          []Edge                      `json:"upsert_edges,omitempty"`
+	DeleteEdges          []string                    `json:"delete_edges,omitempty"`
+	DeleteEdgeRequests   []EdgeDeleteRequest         `json:"delete_edge_requests,omitempty"`
+	MergeEntities        []MergeRequest              `json:"merge_entities,omitempty"`
+	SplitEntities        []SplitRequest              `json:"split_entities,omitempty"`
 }
 
 type EntityDeleteRequest struct {
@@ -151,6 +152,25 @@ type SourceStaleRequest struct {
 	SourcePriority      int      `json:"source_priority,omitempty"`
 	Confidence          float64  `json:"confidence,omitempty"`
 	Reason              string   `json:"reason,omitempty"`
+}
+
+type EntityCondition struct {
+	Op       string            `json:"op,omitempty"`
+	Field    string            `json:"field,omitempty"`
+	Value    any               `json:"value,omitempty"`
+	Children []EntityCondition `json:"children,omitempty"`
+}
+
+type ConditionalEntityMutation struct {
+	ID             string           `json:"id"`
+	Kind           string           `json:"kind,omitempty"`
+	Condition      *EntityCondition `json:"condition"`
+	SetFields      Fields           `json:"set_fields,omitempty"`
+	UnsetFields    []string         `json:"unset_fields,omitempty"`
+	Delete         bool             `json:"delete,omitempty"`
+	Source         string           `json:"source,omitempty"`
+	SourcePriority int              `json:"source_priority,omitempty"`
+	Confidence     float64          `json:"confidence,omitempty"`
 }
 
 type MergeRequest struct {

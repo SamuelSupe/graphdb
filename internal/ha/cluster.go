@@ -305,7 +305,7 @@ func (c *Cluster) ServeRoute(w http.ResponseWriter, r *http.Request, mutation, r
 		return
 	}
 	if runtimeOnly {
-		if c.App.Catalog && r.URL.Path != "/metrics" && r.URL.Path != "/v1/diagnostics" {
+		if c.App.Catalog && r.URL.Path != "/metrics" && r.URL.Path != "/v1/metrics" && r.URL.Path != "/v1/diagnostics" {
 			http.NotFound(w, r)
 			return
 		}
@@ -315,7 +315,7 @@ func (c *Cluster) ServeRoute(w http.ResponseWriter, r *http.Request, mutation, r
 		return
 	}
 	switch r.URL.Path {
-	case "/v1/health", "/openapi.yaml", "/metrics":
+	case "/v1/health", "/openapi.yaml", "/metrics", "/v1/metrics":
 		next.ServeHTTP(w, r)
 		return
 	case "/v1/readiness":

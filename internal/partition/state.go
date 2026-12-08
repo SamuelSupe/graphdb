@@ -115,17 +115,17 @@ type DataState struct {
 	GC             *DataGC           `json:"gc,omitempty"`
 	LastGC         string            `json:"last_gc,omitempty"`
 	LastGCRecovery bool              `json:"last_gc_recovery,omitempty"`
-	CaptureRoot  Root              `json:"capture_root"`
-	Capture      string            `json:"capture,omitempty"`
-	Tenant       string            `json:"tenant_id"`
-	Generation   int64             `json:"generation"`
-	Partition    uint8             `json:"partition"`
-	Epoch        uint64            `json:"epoch"`
-	State        string            `json:"state"`
-	Sequence     uint64            `json:"sequence"`
-	LastTxn      string            `json:"last_txn,omitempty"`
-	Root         Root              `json:"root"`
-	Prepared     *Prepared         `json:"prepared,omitempty"`
+	CaptureRoot    Root              `json:"capture_root"`
+	Capture        string            `json:"capture,omitempty"`
+	Tenant         string            `json:"tenant_id"`
+	Generation     int64             `json:"generation"`
+	Partition      uint8             `json:"partition"`
+	Epoch          uint64            `json:"epoch"`
+	State          string            `json:"state"`
+	Sequence       uint64            `json:"sequence"`
+	LastTxn        string            `json:"last_txn,omitempty"`
+	Root           Root              `json:"root"`
+	Prepared       *Prepared         `json:"prepared,omitempty"`
 }
 
 // Action is applied inside the existing replication journal. The coordinator

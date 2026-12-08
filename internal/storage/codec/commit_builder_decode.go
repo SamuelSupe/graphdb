@@ -1,6 +1,7 @@
 package codec
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -82,6 +83,19 @@ func (b *CommitBuilder) Apply(row ParquetCommitRow) error {
 			return err
 		}
 		return entity.apply(row, b.entityOrdinals)
+	case commitRowConditionalEntity:
+		if row.ParentOrdinal != len(b.commit.Mutations.ConditionalEntities) {
+			return fmt.Errorf("non-contiguous commit ordinal for %q", row.Kind)
+		}
+		payload, err := StringFromCommitValue(row.Value)
+		if err != nil {
+			return err
+		}
+		var mutation graph.ConditionalEntityMutation
+		if err := json.Unmarshal([]byte(payload), &mutation); err != nil {
+			return fmt.Errorf("decode conditional entity mutation %d: %w", row.ParentOrdinal, err)
+		}
+		b.commit.Mutations.ConditionalEntities = append(b.commit.Mutations.ConditionalEntities, mutation)
 	case CommitRowDeleteEntity:
 		if row.ParentOrdinal > len(b.commit.Mutations.DeleteEntities) {
 			return fmt.Errorf("non-contiguous commit ordinal for %q", row.Kind)

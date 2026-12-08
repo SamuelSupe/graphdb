@@ -60,7 +60,7 @@ func StreamContextWithOptions(ctx context.Context, g *graph.Graph, request Reque
 		if parseErr != nil {
 			return 0, parseErr
 		}
-		return 0, validateCursor(cursor, g.Version, request)
+		return 0, validateCursor(cursor, request)
 	}); err != nil {
 		return true, err
 	}

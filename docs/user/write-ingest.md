@@ -12,7 +12,7 @@ GGraphDB has three write paths:
 - `POST /v1/imports`: asynchronous CSV or JSONL bulk import built on ingestion
   batches, with task checkpoints and resumability.
 
-All three require `X-Tenant-ID`. In reader mode they return `405`.
+All three require `X-Tenant-ID`. The current runtime uses `mode=all`.
 
 Version 2.4.3 persists active management metadata before a new
 tenant's first manifest, including direct commits, ingestion and `init-tenant`.
@@ -74,6 +74,17 @@ curl -sS -X POST "$WRITER/v1/commits" \
   -H 'Content-Type: application/json' \
   -d @examples/commit-cmdb.json
 ```
+
+The optional `write_queue_timeout_ms` and `write_execution_timeout_ms` query
+parameters override the corresponding server defaults for one direct commit.
+
+## Traffic-Test No-op Mode
+
+`GRAPHDB_COMMIT_NOOP=true` deliberately discards requests and should only be
+used for controlled traffic tests. `POST /v1/commits` returns `200` with
+`skipped=true` and `noop=true`. `POST /v1/ingest/batches` returns `200` with
+`skipped=true` and `skip_reason=noop` in both direct and WAL modes.
+Tenant checks, request decoding, validation, WAL append, and persistence are skipped.
 
 ## Entities
 
@@ -319,6 +330,34 @@ Response fields:
 - `failures`: item-level errors.
 - `conflicts`: suppressed conflicts and failed commit reasons.
 
+### Successful batch receipt retention
+
+Standalone writers automatically retain successful ingest receipts for 12 hours
+by default. `GRAPHDB_INGEST_RECEIPT_GC_ENABLED` defaults to `true` and
+`GRAPHDB_INGEST_RECEIPT_MAX_AGE` to `12h`. Tenant setting
+`maintenance.ingest_receipt_max_age_seconds` inherits this policy when omitted;
+a positive value overrides the window, and explicit `0` opts the tenant out.
+Disabling the global switch stops automatic receipt cleanup. Background
+maintenance and tenant GC must be enabled; cleanup is eventual. The window
+starts at persisted `finished_at`, and replay
+does not renew it. Within retention, the same batch or idempotency key still
+returns the stored result or identity conflict, and status lookup is unchanged.
+This policy does not remove failed or incomplete receipts. After GC physically
+removes an expired receipt, status returns `404` and its old identity may be
+treated as a new request. Complete upstream retries and status confirmation
+within the configured window. Receipt GC keeps the batch and idempotency records
+needed by pending local WAL or Raft-accepted requests until those requests finish.
+Raft also rechecks pending requests before publishing a prepared GC task. During
+a rolling upgrade, resume receipt GC once all replicas have upgraded and caught up.
+Replaying older GC commands preserves their original behavior.
+`/v1/commits` idempotency records are outside
+this policy. With `GRAPHDB_INGEST_COLLECTOR_STATUS_MATERIALIZED=false`, GraphDB
+keeps batch receipts for collectors without a persisted status to rebuild cursors
+and cumulative counts after restart. Separate idempotency-key copies can still
+expire. Collectors already using a persisted status continue updating it because
+older batches may have been reclaimed. GC removes expired per-collector batch
+receipts only after their persisted status covers them. See [GC](tasks-maintenance.md#gc) for configuration.
+
 ### Per-writer WAL CAS cohorts
 
 With `GRAPHDB_COORDINATION=local`, a
@@ -449,7 +488,15 @@ status is derived from batch history, it reflects the retained history.
 In tenant-sharded HA, keep both `accepted_epoch` and `accepted_lsn` when
 present in the returned URL. A tenant move keeps the original URL and expiry time.
 
-`/metrics` exposes `graphdb_ingest_wal_*`, `graphdb_ingest_queue_*`, and
+#### Sparse-tenant operation
+
+Per-tenant GC and index catch-up wait for one minute of ingest idleness. When
+the commit tail reaches the compaction threshold, automatic maintenance may
+compact already-published data while ingest remains active; unpublished WAL
+requests stay queued and retry on the new snapshot. Heavy background task
+execution is single-concurrency by default.
+
+`/v1/metrics` exposes `graphdb_ingest_wal_*`, `graphdb_ingest_queue_*`, and
 `graphdb_ingest_flush_*` metrics for append/fsync activity, WAL memory and disk
 usage, written/durable LSNs, pending work and oldest age, status-cache
 hits/evictions, flush latency and request/commit/segment/manifest counts, and

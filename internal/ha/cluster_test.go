@@ -722,7 +722,7 @@ func TestHADiagnosticsRemainLocalWithoutQuorum(t *testing.T) {
 	catalogGate := &Cluster{App: &Application{Catalog: true}}
 	app.mu.Lock()
 	defer app.mu.Unlock()
-	for _, uri := range []string{"/v1/diagnostics", "/metrics"} {
+	for _, uri := range []string{"/v1/diagnostics", "/v1/metrics"} {
 		request := httptest.NewRequest("GET", uri, nil)
 		request = request.WithContext(ctx)
 		writer := httptest.NewRecorder()
@@ -739,7 +739,7 @@ func TestHADiagnosticsRemainLocalWithoutQuorum(t *testing.T) {
 		if writer.Code != http.StatusOK {
 			t.Fatalf("local observation %s: %d %s", uri, writer.Code, writer.Body.String())
 		}
-		if uri == "/metrics" {
+		if uri == "/v1/metrics" {
 			for _, want := range []string{
 				`graphdb_raft_operation_seconds_count{operation="read_barrier",status="timeout"}`,
 				`graphdb_raft_voters 3`,

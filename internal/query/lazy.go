@@ -67,6 +67,8 @@ var lazyOperatorCapabilities = map[string]lazyOperatorCapability{
 			return pathLevelsRequireReverse(target, normalizedDepth(target.Depth))
 		},
 	},
+	"neighbors_page":  {Op: "neighbors_page", CanExecute: func(_ Request, stats PlannerStats) bool { return forwardEdgeIndexAvailable(stats) }, RequiresReverse: func(Request) bool { return false }},
+	"neighbors_count": {Op: "neighbors_count", CanExecute: func(_ Request, stats PlannerStats) bool { return forwardEdgeIndexAvailable(stats) }, RequiresReverse: func(Request) bool { return false }},
 	"neighbors": {
 		Op: "neighbors",
 		CanExecute: func(target Request, stats PlannerStats) bool {

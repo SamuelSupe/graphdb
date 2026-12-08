@@ -2,7 +2,7 @@
 
 适用于 **GGraphDB 2.7.8**；发行资格见[版本验证](release-checklist.md#278-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
 
-单机 direct/WAL、单组 Raft、catalog、数据分片和 router 均提供本地诊断。数据库节点使用管理监听器 `GET /metrics`、`GET /v1/diagnostics`；兼容单监听器部署也保留入口。router 使用自身监听器上的同名路径，必须携带 `Authorization: Bearer <router token>`，只接受 GET。
+单机 direct/WAL、单组 Raft、catalog、数据分片和 router 均提供本地诊断。数据库节点使用管理监听器 `GET /v1/metrics`、`GET /v1/diagnostics`；兼容单监听器部署也保留入口。router 使用自身监听器上的同名路径，必须携带 `Authorization: Bearer <router token>`，只接受 GET。
 
 2.4.3将 HTTP 499（调用方取消）在外层 HTTP span 和 API span 均标记为错误；API 属性 `graphdb.api.result=canceled`，并保留实际 HTTP 状态码。不能将旧版外层 span 的非错误状态当作请求成功。
 
@@ -29,7 +29,9 @@
 
 `graphdb_raft_tick_seconds` 表示心跳间隔，`graphdb_raft_election_timeout_seconds` 表示最短选举等待；随机化后的等待小于其两倍。排查换主时将持久化/传输长尾与这个窗口比较，不能把最短等待当作接管时延承诺。
 
-指标的精确定义随 `/metrics` 的 HELP 输出。未发生过的操作/事件可能尚无样本；累计 counter、直方图的 count/sum 及 leader 变化从进程启动计数，重启后归零。
+指标的精确定义随 `/v1/metrics` 的 HELP 输出。未发生过的操作/事件可能尚无样本；累计 counter、直方图的 count/sum 及 leader 变化从进程启动计数，重启后归零。
+
+inode 持续紧张时，可使用新增的本地文件/目录变化、空目录清理、GC 保留分类和活跃读视图观测；具体指标、日志字段、链路关联及统计边界见 [inode 诊断](inode-diagnostics.zh-CN.md)。
 
 ## 操作耗时
 
@@ -85,13 +87,40 @@ histogram_quantile(0.99, sum by (instance, le) (
 
 ## 观察边界与部署
 
+### 本地写入等待与 WAL checkpoint
+
+本地 `/v1/commits` 在持久化发布并将索引任务排入版本顺序后，可以释放租户的发布名额。
+每租户额外允许的索引收尾请求数最多等于其写入并发上限；达到该上限后，后续提交仍持有
+租户名额至完成。所有请求一直计入全局 `graphdb_admission_active{pool="write"}`，
+并在索引和幂等收尾完成后才返回。因此本地写入的 `per_tenant_limit` 约束发布阶段，
+包含索引收尾的请求总数最多为该值的两倍，且仍受全局上限约束。远程/复制路径不提前释放。
+
+分析提交延迟时，区分 HTTP 的 `write_admission.acquire`、
+`graphdb.storage.commit.index_wait_previous`、
+`graphdb.storage.commit.index_resource_wait`、
+`graphdb.storage.maintenance.memory_budget_wait`、
+`graphdb.storage.maintenance.build_slot_wait` 与实际 `update_indexes`。
+预算等待记录 `estimated_bytes/reserved_bytes/budget_bytes`，构建等待记录 `build_limit`，
+这些属性均位于 `graphdb.maintenance.*` 下。嵌套阶段的分位数不能直接相加。
+
+WAL checkpoint 先固定已持久化的前缀，再在后台扫描和编码；期间 writer 继续处理 append。
+前缀文件在 checkpoint 完成前不会被其他 prune 删除；新记录保留为恢复后缀。安装和回收
+仍保留必要的同步与持久化边界校验，不改变 WAL/checkpoint 的文件格式。
+普通终态完成仅触发一个有界、可合并的清理请求，不占住 flush worker 等待 checkpoint；
+空间压力、启动恢复和正常关闭仍明确等待需要的 checkpoint。
+
+日志 `ingest_wal_checkpoint_started/completed/failed` 记录起始 LSN、段数量、总耗时或错误。
+链路 `graphdb.storage.ingest_wal.checkpoint` 下的 `scan/write/install/prune` 分别区分
+扫描、编码写入、安装边界同步和旧段回收。`wait_committed.force_flush` 表示同步请求触发
+批量发布；它不改变持久化受理后的取消和重试语义。
+
 [2.2.4 的离线恢复保护](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/product-p0-p1-review5-2026-10-03.zh-CN.md)在 CLI 错误中区分角色目录锁、Raft 数据库锁和归档目标子目录冲突；失败命令以非零状态退出。这些命令在 HTTP 服务之外运行，没有新增服务指标。Raft 启动的目录锁冲突也记录在启动日志；先检查所有角色目录的真实占用进程，不要删除锁文件绕过检查。
 
 [2.2.4 的完整性保护](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/product-p0-p1-review4-2026-10-03.zh-CN.md)将已确认迁移分块的本地丢失/摘要变化作为副本应用故障；结合节点诊断的 `error`、应用位置和 `apply` 错误计数判断，不能只看提案是否多数派成功。Raft 快照图校验错误计入既有 `snapshot_build`（源端构建）或 `snapshot_restore`（接收端）操作失败，错误包含租户；源文件恢复或成员重建后再核对应用位置。合法的输入拒绝仍可能成功消费日志，需结合 409 和 catalog 的 `move.error`；缺少分块绑定的旧 importing 状态也返回 409，不是物理坏盘诊断。
 
 数据前缀绑定不一致会在启动日志中报告原值和配置值；启动拒绝时没有新的 HTTP 指标。已运行节点收到前缀不符的命令，按 `apply` 故障观察；快照命名空间不符按上述构建/恢复故障观察。错误包含对象键或前缀，先核对全组 `GRAPHDB_PREFIX`，恢复原配置后检查应用位置和已确认数据。
 
-`/metrics` 和 `/v1/diagnostics` 使用最近一次本地 Raft 状态采样，JSON 提供 `status_known`、`status_age_seconds`、`status_observed_at`。term、配置、复制进度等值可能在存储或 Raft 阻塞期间变旧；本地错误、Leader ID、摘流状态及 `durable_commit_index/durable_application_lag` 直接读取当前进程状态。后两项只表示本地已经持久化的提交，不包含尚未持久化的 Raft 内存进度。`/v1/health`、私有控制接口和升级预检继续读取实时状态，阻塞时可能等待。文件系统检查等 OS 调用仍可能受到宿主机停顿影响。
+`/v1/metrics` 和 `/v1/diagnostics` 使用最近一次本地 Raft 状态采样，JSON 提供 `status_known`、`status_age_seconds`、`status_observed_at`。term、配置、复制进度等值可能在存储或 Raft 阻塞期间变旧；本地错误、Leader ID、摘流状态及 `durable_commit_index/durable_application_lag` 直接读取当前进程状态。后两项只表示本地已经持久化的提交，不包含尚未持久化的 Raft 内存进度。`/v1/health`、私有控制接口和升级预检继续读取实时状态，阻塞时可能等待。文件系统检查等 OS 调用仍可能受到宿主机停顿影响。
 
 Raft state/leader_known/recent_active 描述本地观测。副本 match 记录日志复制位置。用逐节点 applied_index/application_lag 判断应用积压时，同时检查采样年龄。从 2.7.3 起，写入确认前会先推进处理该写入的副本的实时应用位置。诊断采样仍可能滞后。`application_bytes` 统计已载入内存的应用数据，写入反压还会检查已持久化但尚未应用的日志量。Follower 无 Leader 的进度信息时 `progress_known=0`。catalog 和接入数量为本地缓存，应结合 known 字段和观测时间解读。
 

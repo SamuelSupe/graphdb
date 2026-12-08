@@ -18,9 +18,14 @@ result = client.commit({
     "upsert_entities": [
         {"id": "host:1", "kind": "host", "fields": {"hostname": "app-01"}}
     ]
-}, idempotency_key="batch-001")
+}, idempotency_key="batch-001", write_queue_timeout_ms=10000,
+   write_execution_timeout_ms=120000)
 ```
 
-See [SDK user guide](../../docs/user/sdk.md) for the full user guide.
+`client.ingest()` waits for `committed`; use `client.submit_ingest()` plus
+`client.get_ingest_status()` or `client.wait_ingest()` for the default
+asynchronous WAL path.
 
 Consume query, GQL, entity, edge and snapshot streams to the end. A missing final completion marker raises `EOFError`. Iteration yields a terminal error frame and then raises `GraphDBAPIError`. Closing early cancels consumption.
+
+See [../../docs/user/sdk.md](../../docs/user/sdk.md) for the full user guide.
