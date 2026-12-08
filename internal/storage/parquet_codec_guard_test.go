@@ -238,6 +238,10 @@ func TestParquetCodecReflectiveFullFieldRoundTrip(t *testing.T) {
 		pop.includeNonJSON = true
 		pop.fillValue(reflect.ValueOf(&manifest).Elem(), "Manifest", 0)
 		manifest.LayoutVersion = CurrentObjectLayoutVersion
+		manifest.SnapshotVersion = 4
+		manifest.LegacyMergeThrough = 7
+		manifest.Version = 10
+		manifest.DataHash = graph.ContentHashAlgorithm + ":" + strings.Repeat("a", 64)
 		assertAllExportedNonZeroOpts(t, reflect.ValueOf(manifest), "Manifest", nil, true)
 
 		data, err := marshalParquetManifest(ctx, manifest)
