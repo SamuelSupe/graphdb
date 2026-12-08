@@ -6,7 +6,7 @@
 - WAL 常规检查点在后台执行。单机成功采集批次回执默认保留 12 小时，待处理的 WAL 或 Raft 写入所需回执受到保护。
 - 租户创建、备份恢复和分片迁移保留管理元数据。Prometheus 指标可通过管理监听器的 `/v1/metrics` 读取，`/metrics` 继续兼容。
 - `GET /v1/tenants?details=false` 在分页与 Router 路由时也只读取租户元数据。
-- 用图摘要校验 2.7 之前未标记提交的历史重放。后续直接写入和 WAL 发布会保留已验证的历史版本边界，重启后仍能正确恢复数据来源。
+- 用图摘要校验 2.7 之前未标记提交的历史重放。后续直接写入、WAL 发布和中断提交恢复都会保留已验证的历史版本边界，确保重启后正确恢复数据来源。
 
 Version 2.8.1 adds atomic conditional entity mutations, distinct outgoing-neighbor
 pages and counts, and schema catalog reads with version checks. New Parquet indexes

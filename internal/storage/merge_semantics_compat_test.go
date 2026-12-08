@@ -324,13 +324,14 @@ func TestColdLoadLegacyTailAfterUntaggedWrites(t *testing.T) {
 		ExternalID: "cmdb-2", SourceRank: 100,
 		Fields: graph.Fields{"name": "upgraded"},
 	}
-	for _, mode := range []string{"direct", "wal"} {
+	for _, mode := range []string{"direct", "wal", "recovery"} {
 		t.Run(mode, func(t *testing.T) {
 			objects := NewMemoryStore()
 			writer := NewTenantStore(objects, "test")
 			_, snapshot := seedLegacyUntaggedTenantHistory(t, ctx, writer, tenant, true)
 
-			if mode == "direct" {
+			switch mode {
+			case "direct":
 				// Direct writes can borrow the reader's already verified graph.
 				cache := NewReaderCache(writer, time.Minute)
 				t.Cleanup(cache.Close)
@@ -342,7 +343,7 @@ func TestColdLoadLegacyTailAfterUntaggedWrites(t *testing.T) {
 				}, CommitOptions{}); err != nil {
 					t.Fatal(err)
 				}
-			} else {
+			case "wal":
 				results, err := writer.IngestDurableBatch(writeCtx, tenant, []IngestBatchEntry{{
 					Request: IngestRequest{
 						Source: "cmdb", CollectorID: "c1", BatchID: "raft-v5",
@@ -352,6 +353,22 @@ func TestColdLoadLegacyTailAfterUntaggedWrites(t *testing.T) {
 				}})
 				if err != nil || len(results) != 1 || results[0].Failed != 0 {
 					t.Fatalf("WAL publication: %v, results=%+v", err, results)
+				}
+			case "recovery":
+				// An older writer may have persisted the commit object before
+				// interruption without publishing a manifest that references it.
+				orphan := graph.Commit{
+					LayoutVersion:    CurrentObjectLayoutVersion,
+					IdentityEncoding: graph.IdentityEncodingTuple,
+					ID:               "interrupted-v5", TenantID: tenant, Version: 5, CreatedAt: time.Now(),
+					Mutations: graph.Mutations{UpsertEntities: []graph.Entity{update}},
+				}
+				if err := writer.putCommitObjectIfAbsent(ctx, writer.commitKey(tenant, orphan.Version, orphan.ID), orphan); err != nil {
+					t.Fatal(err)
+				}
+				report, err := writer.RecoverTenant(ctx, tenant)
+				if err != nil || report.Recovered != 1 {
+					t.Fatalf("recovery publication: %+v err=%v", report, err)
 				}
 			}
 

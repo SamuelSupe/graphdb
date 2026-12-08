@@ -130,6 +130,7 @@ func (s *TenantStore) RecoverTenant(ctx context.Context, tenantID string) (Recov
 		if err != nil {
 			return report, err
 		}
+		loaded.Manifest.LegacyMergeThrough = loaded.legacyMergeThrough()
 		loaded.Manifest.LayoutVersion = CurrentObjectLayoutVersion
 		loaded.Manifest.Version = item.Commit.Version
 		loaded.Manifest.HeadCommitID = item.Commit.ID

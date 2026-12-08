@@ -15,8 +15,9 @@ contains gate reports under `release/evidence/`. The Raft and sharding fixtures
 use separate containers on a single host.
 
 The Go race suite exercises digest-verified legacy replay, direct and WAL
-publication followed by a cold load, incremental replay, and compaction of the
-mixed history. A three-voter test checks protocol 15 commit tags and restart.
+publication, interrupted commit recovery, and cold load, incremental replay,
+and compaction of the mixed history. A three-voter test checks protocol 15
+commit tags after a group restart.
 
 ## 2.7.8 qualification
 
