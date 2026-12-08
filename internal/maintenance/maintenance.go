@@ -102,6 +102,7 @@ type state struct {
 const gcContinuationRetryBackoff = 30 * time.Second
 
 const autoCompactObjectMinTail = 16
+const maintenanceHintBusyRetry = 250 * time.Millisecond
 
 type MaintenanceReport struct {
 	StartedAt      time.Time                 `json:"started_at"`
@@ -195,9 +196,7 @@ func (s *Runner) Start(ctx context.Context, interval time.Duration) {
 						if !ok {
 							break
 						}
-						report := MaintenanceReport{}
-						s.maintainTenant(ctx, hint.TenantID, time.Now().UTC(), false, false, &report)
-						s.Store.CompleteMaintenanceHint(hint)
+						s.runMaintenanceHint(ctx, hint)
 					}
 				case <-ticker.C:
 					_ = s.Run(ctx, time.Now().UTC())
@@ -244,6 +243,30 @@ func (s *Runner) Start(ctx context.Context, interval time.Duration) {
 			}
 		})
 	})
+}
+
+func (s *Runner) runMaintenanceHint(ctx context.Context, hint storage.MaintenanceHint) {
+	report := MaintenanceReport{}
+	tenant := s.maintainTenant(ctx, hint.TenantID, time.Now().UTC(), false, false, &report)
+	if hint.Reason == storage.MaintenanceCommitTail && tenant.Skipped == "maintenance_busy" {
+		// Keep the hint coalesced while another maintenance operation holds
+		// capacity, without making other tenants wait behind this one.
+		if s.Store.StartBackground(ctx, func(ctx context.Context) {
+			timer := time.NewTimer(maintenanceHintBusyRetry)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+			case <-timer.C:
+			}
+			s.Store.CompleteMaintenanceHint(hint)
+			if ctx.Err() == nil {
+				s.Store.RequestMaintenance(hint.TenantID, hint.Reason)
+			}
+		}) {
+			return
+		}
+	}
+	s.Store.CompleteMaintenanceHint(hint)
 }
 
 type receiptPackProgress struct {

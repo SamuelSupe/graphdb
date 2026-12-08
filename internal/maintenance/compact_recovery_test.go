@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 	"github.com/SamuelSupe/graphdb/v2/internal/storage"
@@ -79,6 +80,51 @@ func (p *compactionRecoveryProbe) CommitTailRecoveryReason(tenant string) (stora
 func (p *compactionRecoveryProbe) WakeTenantAfterRecovery(context.Context, string) error {
 	p.wakes++
 	return p.wakeErr
+}
+
+func TestCommitTailMaintenanceHintRetriesBusyAdmission(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	defer store.ShutdownTasks(ctx)
+	const tenant = "tenant-a"
+	initial, err := store.Commit(ctx, tenant, graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
+	}, storage.CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := &compactionRecoveryProbe{store: store, before: true}
+	runner := &Runner{Store: store, Ingest: probe}
+	wake := store.MaintenanceWake()
+	store.RequestMaintenance(tenant, storage.MaintenanceCommitTail)
+	<-wake
+	hint, ok := store.TakeMaintenanceHint()
+	if !ok {
+		t.Fatal("commit-tail hint missing")
+	}
+
+	release, err := store.TryAcquireMaintenance(tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner.runMaintenanceHint(ctx, hint)
+	release()
+
+	select {
+	case <-wake:
+	case <-ctx.Done():
+		t.Fatal("busy compaction dropped the WAL recovery hint")
+	}
+	hint, ok = store.TakeMaintenanceHint()
+	if !ok || hint.TenantID != tenant || hint.Reason != storage.MaintenanceCommitTail {
+		t.Fatalf("unexpected retried hint: %+v", hint)
+	}
+	runner.runMaintenanceHint(ctx, hint)
+	manifest, err := store.CurrentManifest(ctx, tenant)
+	if err != nil || manifest.SnapshotVersion != initial.Version || probe.wakes != 1 {
+		t.Fatalf("WAL recovery after busy admission: manifest=%+v wakes=%d err=%v", manifest, probe.wakes, err)
+	}
 }
 
 func TestAutoCompactRechecksWALRecoveryAfterPublication(t *testing.T) {

@@ -98,7 +98,9 @@ With writer maintenance enabled (`GRAPHDB_MAINTENANCE_INTERVAL > 0`), WAL
 256 tenant/reason hints are coalesced, with commit tails prioritized; periodic
 scans cover overflow and restarts. Recovery respects `maintenance.auto_compact`
 and existing maintenance admission, compacts only published data, and wakes WAL
-flush on success. Repeated tail failures back off up to 30 seconds (or the
+flush on success. When a maintenance slot is busy, the hint stays coalesced
+during a short retry delay while the worker handles other tenants. Repeated
+tail failures back off up to 30 seconds (or the
 configured retry interval if longer); newly accepted batches cannot bypass it.
 
 Active ingestion no longer skips index-gap repair indefinitely. Automatic

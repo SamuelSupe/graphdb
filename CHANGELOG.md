@@ -23,6 +23,8 @@ versioning; release tags and binaries expose the exact build commit and date.
   inodes before accepting local WAL batches, verify durable results before
   treating prepared writes as replays, and reclaim expired standalone and
   replicated ingest receipts while protecting pending WAL and Raft writes.
+- Retry WAL recovery compaction when maintenance capacity is busy so another
+  maintenance task cannot consume the only wakeup for a blocked tenant.
 - Preserve tenant management metadata across initialization, restore, and
   migration, and reject transfers when required metadata is missing.
 - Add conditional entity mutations, distinct-neighbor pagination and counts,
