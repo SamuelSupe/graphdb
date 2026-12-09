@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 type RecoveryReport struct {
@@ -76,9 +76,7 @@ func (s *TenantStore) RecoverTenant(ctx context.Context, tenantID string) (Recov
 		return RecoveryReport{}, err
 	}
 	loaded, err := s.loadWithMeta(ctx, tenantID)
-	if errors.Is(err, errMissingGraphManifest) && !IsReplicatedContext(ctx) {
-		// Standalone recovery can adopt the first unpublished commit. A Raft
-		// replica must instead stop and recover its published head from a peer.
+	if errors.Is(err, errMissingGraphManifest) {
 		manifest, meta, readErr := s.readManifest(ctx, tenantID, true)
 		if readErr != nil {
 			return RecoveryReport{}, readErr

@@ -17,7 +17,7 @@ type queuedTaskCatalog struct {
 // rollback and restore. Only nonterminal tasks and changed IDs are retained;
 // historical task payloads are decoded once, not at every proposal.
 func (s *TenantStore) queuedTasks(ctx context.Context, tenant string, options TaskListOptions) ([]Task, error) {
-	if s.localFileStore() == nil || s.unsubscribe == nil {
+	if s.unsubscribe == nil {
 		return s.listTasks(ctx, tenant, options)
 	}
 	s.taskMu.Lock()

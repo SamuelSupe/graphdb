@@ -3,7 +3,7 @@ package storage
 import (
 	"context"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -48,11 +48,6 @@ func (s *TenantStore) compactTask(ctx context.Context, task Task) (map[string]an
 		return nil, "", err
 	}
 	defer releaseMemory()
-	releaseDisk, err := s.reserveCompactionDiskSpace(ctx, task.TenantID, g)
-	if err != nil {
-		return nil, "", err
-	}
-	defer releaseDisk()
 	snapshot := g.SnapshotForStorage()
 	dataHash := loaded.DataHash
 	if dataHash == "" {
@@ -214,23 +209,16 @@ func (s *TenantStore) compactTaskSnapshots(ctx context.Context, task Task, snaps
 	}
 	var catalog ShardedSnapshotCatalog
 	var err error
-	if s.localFileStore() != nil {
-		group, buildCtx := errgroup.WithContext(ctx)
-		group.Go(func() error {
-			var buildErr error
-			catalog, buildErr = s.compactTaskSnapshotCatalog(buildCtx, task, snapshot, total)
-			return buildErr
-		})
-		group.Go(func() error {
-			return s.runFileWriteJobs(buildCtx, 1, func(workCtx context.Context, _ int) error { return writeRecord(workCtx) })
-		})
-		err = group.Wait()
-	} else {
-		catalog, err = s.compactTaskSnapshotCatalog(ctx, task, snapshot, total)
-		if err == nil {
-			err = writeRecord(ctx)
-		}
-	}
+	group, buildCtx := errgroup.WithContext(ctx)
+	group.Go(func() error {
+		var buildErr error
+		catalog, buildErr = s.compactTaskSnapshotCatalog(buildCtx, task, snapshot, total)
+		return buildErr
+	})
+	group.Go(func() error {
+		return s.runFileWriteJobs(buildCtx, 1, func(workCtx context.Context, _ int) error { return writeRecord(workCtx) })
+	})
+	err = group.Wait()
 	if err != nil {
 		_ = s.updateTaskActionProgress(context.WithoutCancel(ctx), task, "compact_write_snapshot_record", 3, total, taskActionUpdate{ID: "write_snapshot_record", Err: err}, nil)
 		return ShardedSnapshotCatalog{}, err

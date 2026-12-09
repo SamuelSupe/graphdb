@@ -6,18 +6,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 func TestRemovedAsyncCommitEndpointReturnsNotFound(t *testing.T) {
-	for _, mode := range []string{"standalone", "raft"} {
+	for _, mode := range []string{"all", "writer", "reader"} {
 		t.Run(mode, func(t *testing.T) {
 			store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
-			store.ReplicationMode = mode == "raft"
-			server := &Server{Store: store, Mode: "all"}
-			if store.ReplicationMode {
-				server.Cluster = removedEndpointClusterGate{t: t}
-			}
+			server := &Server{Store: store, Mode: mode}
 			for name, handler := range map[string]http.Handler{
 				"combined": server.Handler(),
 				"data":     server.DataHandler(),
@@ -34,15 +30,4 @@ func TestRemovedAsyncCommitEndpointReturnsNotFound(t *testing.T) {
 			}
 		})
 	}
-}
-
-type removedEndpointClusterGate struct{ t *testing.T }
-
-func (g removedEndpointClusterGate) ServeRoute(http.ResponseWriter, *http.Request, bool, bool, http.Handler) {
-	g.t.Fatal("removed endpoint reached Raft admission")
-}
-
-func (g removedEndpointClusterGate) Status() map[string]any {
-	g.t.Fatal("removed endpoint requested cluster status")
-	return nil
 }

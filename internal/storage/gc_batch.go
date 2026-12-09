@@ -3,30 +3,123 @@ package storage
 import (
 	"context"
 	"fmt"
-	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
-
-	"go.opentelemetry.io/otel/attribute"
 )
 
-const gcBatchDeletes = 4096
+const (
+	gcBatchDeletes      = 4096
+	gcResumeMaxSessions = 256
+	gcResumeSessionTTL  = 5 * time.Minute
+)
+
+type gcResumePolicy struct {
+	keepSnapshots, keepCoordArchives         int
+	deadLetterAge, taskAge, receiptAge       time.Duration
+	readerAge                                time.Duration
+	readerLimit                              int
+	cleanupIndexes, dryRun, skipEntityRecord bool
+}
+
+func newGCResumePolicy(options GCOptions) gcResumePolicy {
+	return gcResumePolicy{
+		keepSnapshots:     options.KeepSnapshots,
+		keepCoordArchives: options.KeepCoordArchives,
+		deadLetterAge:     options.DeadLetterMaxAge,
+		taskAge:           options.TaskMaxAge,
+		receiptAge:        options.IngestReceiptMaxAge,
+		readerAge:         options.ReaderMaxAge,
+		readerLimit:       options.ReaderScanLimit,
+		cleanupIndexes:    options.CleanupIndexOrphans,
+		dryRun:            options.DryRun,
+		skipEntityRecord:  options.SkipEntityRecordCleanup,
+	}
+}
+
+type gcResumeSession struct {
+	prefix  string
+	policy  gcResumePolicy
+	cursor  string
+	before  time.Time
+	touched time.Time
+	inUse   bool
+}
+
+type gcResumeSessionCache struct {
+	mu       sync.Mutex
+	sessions map[string]*gcResumeSession
+}
+
+func (c *gcResumeSessionCache) acquire(prefix string, options GCOptions, now time.Time) *gcResumeSession {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, session := range c.sessions {
+		if !session.inUse && now.Sub(session.touched) >= gcResumeSessionTTL {
+			delete(c.sessions, key)
+		}
+	}
+	policy := newGCResumePolicy(options)
+	if previous := c.sessions[prefix]; previous != nil {
+		if previous.inUse {
+			return nil
+		}
+		if options.CheckpointCursor != "" && previous.cursor == options.CheckpointCursor && previous.policy == policy {
+			previous.inUse = true
+			return previous
+		}
+		delete(c.sessions, prefix)
+	}
+	if len(c.sessions) >= gcResumeMaxSessions {
+		var oldestKey string
+		var oldestTime time.Time
+		for key, session := range c.sessions {
+			if !session.inUse && (oldestKey == "" || session.touched.Before(oldestTime)) {
+				oldestKey, oldestTime = key, session.touched
+			}
+		}
+		if oldestKey == "" {
+			return nil
+		}
+		delete(c.sessions, oldestKey)
+	}
+	if c.sessions == nil {
+		c.sessions = make(map[string]*gcResumeSession)
+	}
+	session := &gcResumeSession{
+		prefix:  prefix,
+		policy:  policy,
+		before:  now,
+		touched: now,
+		inUse:   true,
+	}
+	c.sessions[prefix] = session
+	return session
+}
+
+func (c *gcResumeSessionCache) finish(session *gcResumeSession, cursor string, keep bool, now time.Time) {
+	if session == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !keep {
+		if c.sessions[session.prefix] == session {
+			delete(c.sessions, session.prefix)
+		}
+		return
+	}
+	session.cursor = cursor
+	session.touched = now
+	session.inUse = false
+}
 
 func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOptions) (report GCReport, err error) {
 	if options.IngestReceiptMaxAge < 0 {
 		return GCReport{}, fmt.Errorf("%w: ingest receipt max age must be non-negative", ErrInvalidArgument)
 	}
-	if options.IngestReceiptMaxAge > 0 && s.offlineIngestWAL.dir != "" {
-		pending, lock, err := s.offlineIngestWAL.inspect(ctx, tenantID)
-		if err != nil {
-			return GCReport{}, fmt.Errorf("inspect ingest WAL for offline receipt GC: %w", err)
-		}
-		if lock != nil {
-			defer lock.Close()
-		}
-		options.pendingReceipts = pending
-	} else if options.IngestReceiptMaxAge > 0 {
+	if options.IngestReceiptMaxAge > 0 {
 		options.pendingReceipts, err = replicatedPendingReceipts(ctx, tenantID)
 		if err != nil {
 			return GCReport{}, err
@@ -37,25 +130,21 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 	changes := &gcFileChanges{}
 	ctx = context.WithValue(ctx, gcFileChangesKey{}, changes)
 	defer func() { s.finishGCObservation(ctx, span, tenantID, options, &report, changes, started, err) }()
-	files := s.localFileStore()
-	options.orderedIndex = files != nil && !files.replicatedWrites.Load() && !s.ReplicationMode && !IsReplicatedContext(ctx) && supportsGCIndexListing(s.Objects)
+	options.orderedIndex = false
 	indexPrefix := s.parquetVersionRootPrefix(tenantID)
 	if strings.Contains(options.CheckpointCursor, gcIndexVersionsPath+gcIndexCursorMarker) {
 		key, _, valid := decodeGCIndexCursor(options.CheckpointCursor)
 		if !valid || !options.orderedIndex || gcIndexPrefix(key) != indexPrefix {
 			return GCReport{}, fmt.Errorf("%w: invalid or unsupported index GC cursor", ErrInvalidArgument)
 		}
-	} else if options.orderedIndex && (strings.HasPrefix(options.CheckpointCursor, indexPrefix) || options.CheckpointCursor == strings.TrimSuffix(indexPrefix, "/")) {
-		// A legacy lexical cursor cannot prove that numerically earlier versions
-		// have been visited. Restart only this phase rather than skipping them.
-		options.CheckpointCursor = encodeGCIndexCursor(indexPrefix, indexPrefix, false)
 	}
-	if files == nil {
+	options.deterministicTime = hasExplicitMutationTime(ctx)
+	if !hasRandomAccessObjectStore(s.Objects) {
 		return s.runGCBatch(ctx, tenantID, options)
 	}
 	initialCursor := options.CheckpointCursor
 	var indexCleanupErr error
-	var enumeration *gcEnumerationLease
+	var resumeSession *gcResumeSession
 	defer func() {
 		// A listing handoff can advance beyond the index prefix. Preserve an
 		// earlier catalog failure while independent retention continues.
@@ -68,39 +157,13 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 		}
 		report.listing, report.indexCleanupErr = nil, nil
 		sort.Strings(report.DeletedKeys)
-		if enumeration != nil {
-			checkpoint := report.Checkpoint
-			enumeration.finish(checkpoint.NextCursor, err == nil && ctx.Err() == nil &&
-				checkpoint.Paused && !checkpoint.Completed && checkpoint.NextCursor != "", time.Now())
-			span.SetAttributes(
-				attribute.Bool("graphdb.gc.enumeration.resumed", enumeration.resumed),
-				attribute.Int("graphdb.gc.enumeration.directory_hits", enumeration.hits),
-				attribute.Int("graphdb.gc.enumeration.directory_reads", enumeration.reads),
-			)
+		if resumeSession != nil {
+			cp := report.Checkpoint
+			s.gcResumeSessions.finish(resumeSession, cp.NextCursor,
+				err == nil && ctx.Err() == nil && cp.Paused && !cp.Completed && cp.NextCursor != "",
+				time.Now())
 		}
 	}()
-	cache := &gcAdjacencyCache{}
-	options.retainedAdjacency = cache
-	prefix := s.tenantObjectPrefix(tenantID)
-	stop := files.OnChange(func(key string) {
-		if !strings.HasPrefix(key, prefix) {
-			return
-		}
-		name := strings.TrimPrefix(key, prefix)
-		if root, historical := gcRootFile(key, name); root {
-			// Historical removal cannot introduce a reference. GC itself removes
-			// catalogs; treating those deletions as publication defeats the mark cache.
-			if historical {
-				if filename, err := files.path(key); err == nil {
-					if _, err = os.Lstat(filename); os.IsNotExist(err) {
-						return
-					}
-				}
-			}
-			cache.generation.Add(1)
-		}
-	})
-	defer stop()
 	// Each batch reacquires the read-view and tenant locks, then reloads the
 	// manifest and catalogs. A listing is only a candidate list, never a root.
 	maxDeletes := max(0, options.MaxDeletes)
@@ -108,21 +171,35 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 	if maxDeletes > 0 {
 		options.MaxDeletes = min(options.MaxDeletes, maxDeletes)
 	}
+	cache := &gcAdjacencyCache{}
+	options.retainedAdjacency = cache
+	prefix := s.tenantObjectPrefix(tenantID)
+	if source, ok := unwrapTenantMigrationStore(s.Objects).(interface{ OnChange(func(string)) func() }); ok {
+		stop := source.OnChange(func(key string) {
+			if !strings.HasPrefix(key, prefix) {
+				return
+			}
+			name := strings.TrimPrefix(key, prefix)
+			if root, historical := gcRootFile(key, name); root {
+				if historical {
+					if exists, existsErr := objectExists(context.Background(), s.Objects, key); existsErr == nil && !exists {
+						return
+					}
+				}
+				cache.generation.Add(1)
+			}
+		})
+		defer stop()
+	}
 	options.listings = make(map[string]gcListing)
-	options.replicated = IsReplicatedContext(ctx)
-	if !options.replicated {
+	if !options.deterministicTime {
 		options.listBefore = time.Now()
 		options.deferListings = true
-		enumeration = files.gcEnumeration.acquire(prefix, options, options.listBefore)
-		if enumeration != nil {
-			options.listBefore = enumeration.session.before
-			options.candidateEnumeration = enumeration
+		resumeSession = s.gcResumeSessions.acquire(prefix, options, options.listBefore)
+		if resumeSession != nil {
+			options.listBefore = resumeSession.before
 		}
 	}
-	if enumeration == nil {
-		options.candidateDirectories = newFileListDirectories()
-	}
-	ctx = WithFileListPageCache(ctx)
 	var admission *taskExecutionAdmission
 	if parent, ok := s.taskAdmissionFromContext(ctx); ok {
 		parent.release()
@@ -134,6 +211,8 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 			}
 		}()
 	}
+	var lastListing gcListingRequest
+	hasLastListing := false
 	for {
 		if admission != nil && !admission.acquire(ctx) {
 			return report, ctx.Err()
@@ -156,12 +235,16 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 		// Yield only at a resumable boundary, never at an initial listing
 		// handoff with no progress. Otherwise every retry could spend its budget
 		// loading the same roots without ever visiting an object.
-		if !options.replicated && options.MaxDuration > 0 && time.Since(started) >= options.MaxDuration &&
+		if !options.deterministicTime && options.MaxDuration > 0 && time.Since(started) >= options.MaxDuration &&
 			batch.Checkpoint.Paused && batch.Checkpoint.NextCursor != "" &&
 			(s.gcCursorAdvanced(tenantID, initialCursor, batch.Checkpoint.NextCursor) || used > 0) {
 			return report, nil
 		}
 		if listing := batch.listing; listing != nil {
+			if hasLastListing && *listing == lastListing && batch.Checkpoint.Deleted+batch.Checkpoint.Planned == 0 {
+				return report, fmt.Errorf("gc listing did not advance for prefix %q after %q", listing.prefix, listing.after)
+			}
+			lastListing, hasLastListing = *listing, true
 			if maxDeletes > 0 && used >= maxDeletes {
 				return report, nil
 			}
@@ -174,6 +257,7 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 			}
 			continue
 		}
+		hasLastListing = false
 		if !batch.Checkpoint.Paused || batch.IndexCleanupError != "" || (maxDeletes > 0 && used >= maxDeletes) {
 			return report, err
 		}
@@ -200,37 +284,15 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 	}
 }
 
-func gcCursorAdvanced(prev, next string) bool {
-	if next == "" || next == prev {
-		return false
+func gcRootFile(key, relative string) (root, historical bool) {
+	switch relative {
+	case "manifest.parquet", "indexes/catalog.parquet", "extensions/v1.1/reverse-index/catalog.json":
+		return true, false
 	}
-	if prev == "" {
-		return true
+	if isVersionedIndexCatalogKey(key) {
+		return true, true
 	}
-	if prevPrefix, prevVer, ok := splitShardedSnapshotCursor(prev); ok {
-		if nextPrefix, nextVer, nextSharded := splitShardedSnapshotCursor(next); nextSharded && nextPrefix == prevPrefix {
-			return nextVer > prevVer || (nextVer == prevVer && next > prev)
-		}
-		if strings.HasPrefix(next, prevPrefix) {
-			if nextVer, ok := snapshotIdentityFromKey(next); ok {
-				return nextVer >= prevVer
-			}
-			// Transition from sharded/v<N>/... into ~sharded-orphans/ is forward.
-			return next > prev
-		}
-		return next > prevPrefix
-	}
-	return next > prev
-}
-
-func splitShardedSnapshotCursor(cursor string) (snapshotPrefix string, version int64, ok bool) {
-	idx := strings.Index(cursor, "/snapshots/sharded/v")
-	if idx < 0 {
-		return "", 0, false
-	}
-	snapshotPrefix = cursor[:idx+len("/snapshots/")]
-	version, ok = shardedSnapshotVersionFromCursor(snapshotPrefix, cursor)
-	return snapshotPrefix, version, ok
+	return false, false
 }
 
 const gcReportKeySampleLimit = 10000
@@ -274,6 +336,8 @@ func mergeGCReport(total *GCReport, batch GCReport) {
 	total.DeletedEntityRecords += batch.DeletedEntityRecords
 	total.DeletedIndexObjects += batch.DeletedIndexObjects
 	total.DeletedCoordinatorManifests += batch.DeletedCoordinatorManifests
+	total.DeletedCoordinatorMetadataSnapshots += batch.DeletedCoordinatorMetadataSnapshots
+	total.DeletedCoordinatorControlArchives += batch.DeletedCoordinatorControlArchives
 	total.DeletedWriteContexts += batch.DeletedWriteContexts
 	total.ReaderWatermarkVersion = batch.ReaderWatermarkVersion
 	total.ReaderWatermarkReaders = batch.ReaderWatermarkReaders
@@ -341,7 +405,7 @@ func (s *TenantStore) gcCursorAdvanced(tenant, previous, next string) bool {
 	position := func(cursor string) string {
 		prefix := s.snapshotPrefix(tenant)
 		if version, ok := shardedSnapshotVersionFromCursor(prefix, cursor); ok {
-			child := strings.TrimPrefix(cursor, s.snapshotVersionPrefix(tenant, version)+"/")
+			child := strings.TrimPrefix(strings.TrimPrefix(cursor, s.snapshotVersionPrefix(tenant, version)), "/")
 			return s.snapshotKey(tenant, version) + "/0/" + child
 		}
 		if strings.HasPrefix(cursor, prefix) && !strings.Contains(strings.TrimPrefix(cursor, prefix), "/") {

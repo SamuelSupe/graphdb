@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func (c *ReaderCache) Refresh(ctx context.Context, tenantID string) (*graph.Graph, Manifest, error) {
@@ -362,6 +362,7 @@ func (c *ReaderCache) publishGraph(tenantID string, loaded loadedGraph) bool {
 	if load := c.loading[tenantID]; load != nil && load.cancel != nil && loaded.Manifest.Version >= load.minVersion {
 		// A durable resident graph makes the shared disk load obsolete. Cancel
 		// it so waiters can reuse publication after its slot and view are released.
+		load.published = nil
 		load.superseded = true
 		load.supersededGeneration = c.Store.readGeneration(tenantID)
 		cancel = load.cancel

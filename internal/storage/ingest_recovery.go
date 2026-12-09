@@ -20,6 +20,10 @@ type ingestRecovery struct {
 }
 
 func (r *ingestRecovery) apply(record IngestWALRecord) error {
+	if record.Type == IngestWALCheckpointMeta {
+		r.highestLSN = max(r.highestLSN, record.LSN)
+		return nil
+	}
 	if r.pending == nil {
 		r.pending = make(map[string]*ingestPending)
 	}

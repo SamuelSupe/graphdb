@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestIncrementalSecondaryPacksBoundedAndDeterministic(t *testing.T) {
@@ -80,11 +80,7 @@ func TestIncrementalSecondaryPackingIndependentOfFlatLayout(t *testing.T) {
 		for _, packing := range []bool{false, true} {
 			t.Run(fmt.Sprintf("flat=%v/packing=%v", flat, packing), func(t *testing.T) {
 				ctx := context.Background()
-				files, err := OpenFileStore(t.TempDir())
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer files.Close()
+				files := NewMemoryStore()
 				store := NewTenantStoreWithOptions(files, "test", TenantStoreOptions{})
 				defer func() { store.ShutdownTasks(ctx) }()
 				if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
@@ -164,12 +160,7 @@ func TestIncrementalSecondaryPackingIndependentOfFlatLayout(t *testing.T) {
 
 func TestIncrementalSecondaryPacksMixedLayoutAndPinnedGC(t *testing.T) {
 	ctx := context.Background()
-	root := t.TempDir()
-	files, err := OpenFileStore(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { files.Close() }()
+	files := NewMemoryStore()
 	store := NewTenantStoreWithOptions(files, "test", TenantStoreOptions{})
 	defer func() { store.ShutdownTasks(ctx) }()
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
@@ -212,6 +203,7 @@ func TestIncrementalSecondaryPacksMixedLayoutAndPinnedGC(t *testing.T) {
 	}
 	// A fresh reader does not need the writer's layout flag or caches.
 	reader := NewTenantStoreWithOptions(files, "test", TenantStoreOptions{})
+	reader.viewGateRuntime = store.viewGateRuntime
 	defer reader.ShutdownTasks(ctx)
 	assertPackValues := func(catalog IndexCatalog, changed bool) {
 		t.Helper()
@@ -292,11 +284,6 @@ func TestIncrementalSecondaryPacksMixedLayoutAndPinnedGC(t *testing.T) {
 	}
 	reader.ShutdownTasks(ctx)
 	store.ShutdownTasks(ctx)
-	files.Close()
-	files, err = OpenFileStore(root)
-	if err != nil {
-		t.Fatal(err)
-	}
 	store = NewTenantStoreWithOptions(files, "test", TenantStoreOptions{})
 	reader = store
 	current, err = store.GetIndexCatalog(ctx, "tenant-a")

@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -261,8 +261,10 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 		return false
 	}
 	loadPage := func(spec EntityPageSpec, key string) (loaded loadedEntityScanPage, loadErr error) {
-		if exclusiveFileStore(s.Objects) != nil {
-			return s.loadLocalEntityPage(ctx, tenantID, version, spec, options, cursor)
+		if shouldScanParquetEntityCandidates(options) && objectRefCounts[key] <= 1 && isS3BackedStore(s.Objects) {
+			if _, _, cached, _ := s.cachedIndexObject(ctx, "entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash); !cached {
+				return s.loadLocalEntityPage(ctx, tenantID, version, spec, options, cursor)
+			}
 		}
 		keepPhysicalObject := objectRefCounts[key] > 1
 		if object, ok := objectBytes[key]; ok {

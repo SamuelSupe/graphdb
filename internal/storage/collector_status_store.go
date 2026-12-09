@@ -62,6 +62,7 @@ func (s *TenantStore) saveCollectorStatusBatch(
 			return nil
 		}
 		changed := false
+		previousStatus := status
 		for _, update := range updates {
 			if collectorStatusCoversResult(status, update.result) {
 				continue
@@ -72,7 +73,7 @@ func (s *TenantStore) saveCollectorStatusBatch(
 		if !changed {
 			return nil
 		}
-		if nextMeta, err := s.putCollectorStatusWithMeta(ctx, key, status, meta); err == nil {
+		if nextMeta, err := s.putCollectorStatusWithPrevious(ctx, key, status, &previousStatus, meta); err == nil {
 			s.setCachedCollectorStatus(key, status, nextMeta)
 			return nil
 		} else if !errors.Is(err, ErrConflict) {
@@ -116,8 +117,9 @@ func (s *TenantStore) repairCollectorStatusAfterSkip(ctx context.Context, tenant
 		if migrated || collectorStatusCoversResult(status, result) || !collectorStatusCanRepairSkippedResult(status, meta, result) {
 			return nil
 		}
+		previousStatus := status
 		applyCollectorStatusResult(&status, tenantID, request, result, record.StartedAt, record.FinishedAt)
-		if nextMeta, err := s.putCollectorStatusWithMeta(ctx, key, status, meta); err == nil {
+		if nextMeta, err := s.putCollectorStatusWithPrevious(ctx, key, status, &previousStatus, meta); err == nil {
 			s.setCachedCollectorStatus(key, status, nextMeta)
 			return nil
 		} else if !errors.Is(err, ErrConflict) {
@@ -199,11 +201,26 @@ func (s *TenantStore) loadCollectorStatusWithMeta(ctx context.Context, tenantID 
 }
 
 func (s *TenantStore) putCollectorStatusWithMeta(ctx context.Context, key string, status CollectorStatus, meta ObjectMeta) (ObjectMeta, error) {
+	return s.putCollectorStatusWithPrevious(ctx, key, status, nil, meta)
+}
+
+func (s *TenantStore) putCollectorStatusWithPrevious(ctx context.Context, key string, status CollectorStatus, previous *CollectorStatus, meta ObjectMeta) (ObjectMeta, error) {
 	data, err := marshalParquetCollectorStatus(ctx, status)
 	if err != nil {
 		return ObjectMeta{}, err
 	}
-	return s.putBytesWithMetaResult(ctx, key, data, meta)
+	condition := PutCondition{}
+	if meta.Exists {
+		condition.IfMatch = meta.ETag
+		if previous != nil && !s.coordFencedControlKey(status.TenantID, key) {
+			if prevBytes, encErr := marshalParquetCollectorStatus(ctx, *previous); encErr == nil {
+				condition = condition.WithBeforeImage(prevBytes, meta)
+			}
+		}
+	} else {
+		condition.IfNoneMatch = true
+	}
+	return s.putTenantConditionalIfBound(ctx, status.TenantID, key, data, condition)
 }
 
 func applyCollectorStatusResult(status *CollectorStatus, tenantID string, request IngestRequest, result IngestResult, started time.Time, finished time.Time) {

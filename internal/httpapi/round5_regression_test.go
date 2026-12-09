@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/query"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/query"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 func TestRound5ReaderModeProtectsRunningQueryDeleteFromCrossOrigin(t *testing.T) {
@@ -30,9 +30,7 @@ func TestRound5ReaderModeProtectsRunningQueryDeleteFromCrossOrigin(t *testing.T)
 
 func TestRound5MissingEntityQueryDoesNotPoisonTenantIndexCache(t *testing.T) {
 	ctx := context.Background()
-	fs := storage.NewFileStore(t.TempDir())
-	defer fs.Close()
-	store := storage.NewTenantStore(fs, "graphdb")
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "graphdb")
 	if _, err := store.CreateTenant(ctx, "t1", storage.TenantCreateOptions{}); err != nil {
 		t.Fatal(err)
 	}

@@ -3,7 +3,7 @@ package config
 import (
 	"os"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/backupstore"
+	"github.com/SamuelSupe/graphdb/v3/internal/backupstore"
 )
 
 func loadBackupConfig() (backupstore.Config, error) {

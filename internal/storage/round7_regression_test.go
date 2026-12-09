@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestRound7GCProtectsLiveShardedSnapshotWhenMonolithicKeyEmpty(t *testing.T) {
@@ -126,11 +126,7 @@ func TestRound7RepairTenantMetadataRepairsCorruptMetadata(t *testing.T) {
 
 func TestRound7RangeCompactionPreservesLiveCachesAndUpdatesEntityRecords(t *testing.T) {
 	ctx := context.Background()
-	fs, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer fs.Close()
+	fs := NewMemoryStore()
 	store := NewTenantStore(fs, "r7-compact-cache")
 	defer store.ShutdownTasks(ctx)
 	store.WriteEntityRecords = true

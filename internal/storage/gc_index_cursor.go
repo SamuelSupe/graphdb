@@ -69,7 +69,7 @@ func validGCIndexCursorKey(prefix, key string) bool {
 		return false
 	}
 	root := strings.TrimSuffix(prefix, "/")
-	if validateFileStoreKey(root) != nil || validateFileStoreKey(strings.TrimSuffix(key, "/")) != nil {
+	if validateObjectKey(root) != nil || validateObjectKey(strings.TrimSuffix(key, "/")) != nil {
 		return false
 	}
 	if key != root && strings.LastIndex(key, gcIndexVersionsPath) != len(prefix)-len(gcIndexVersionsPath) {

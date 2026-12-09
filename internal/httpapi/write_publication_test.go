@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 type indexAdmissionGate struct {
@@ -29,12 +29,7 @@ func (g *indexAdmissionGate) RecordMaintenancePhase(phase string, _ time.Duratio
 func TestHTTPCommitReleasesPublicationSlotButWaitsForCoalescedIndexes(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	files, err := storage.OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
-	store := storage.NewTenantStore(files, "test")
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
 	defer store.ShutdownTasks(context.Background())
 	mutation := func(id string) graph.Mutations {
 		return graph.Mutations{UpsertEntities: []graph.Entity{{ID: id, Kind: "host"}}}
@@ -89,7 +84,7 @@ func TestHTTPCommitReleasesPublicationSlotButWaitsForCoalescedIndexes(t *testing
 		t.Fatal("waiting commits released their global resource bound")
 	}
 	probe, stop := context.WithTimeout(ctx, 20*time.Millisecond)
-	_, _, err = admission.Acquire(probe, "other-tenant")
+	_, _, err := admission.Acquire(probe, "other-tenant")
 	stop()
 	if err == nil {
 		t.Fatalf("index wait bypassed global limit: %v", err)

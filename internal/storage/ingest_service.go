@@ -9,7 +9,7 @@ import (
 
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/ingest"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/ingest"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -214,6 +214,7 @@ type ingestPending struct {
 	lastFlushPhase string
 	retryAttempts  int
 	flushRequested bool // scheduler-owned
+	skipSequence   bool // scheduler-owned no-op sequence advancement after late canceled WAL accept
 }
 
 type ingestAcceptFlight struct {
@@ -238,6 +239,7 @@ type IngestService struct {
 	highestLSN        uint64
 	completedBytes    int64
 	closed            bool
+	schedulerStopped  bool
 	lastError         string
 	oldestPending     time.Time
 	failedStatuses    []ingestFailedStatus
@@ -260,14 +262,21 @@ type IngestService struct {
 	closeErr    error
 }
 
-func (s *IngestService) DiskSpace(ctx context.Context) (DiskSpaceStatus, error) {
-	return InspectDiskSpace(ctx, s.config.WAL.Dir, s.config.WAL.DiskSpace)
-}
-
 func OpenIngestService(store IngestStore, config IngestServiceConfig) (*IngestService, error) {
 	recoveryStarted := time.Now()
 	if store == nil {
 		return nil, fmt.Errorf("tenant store is required")
+	}
+	if provider, ok := store.(ingestObjectStoreProvider); ok {
+		if config.WAL.Objects == nil {
+			config.WAL.Objects = provider.ObjectStoreBackend()
+		}
+		if config.WAL.Prefix == "" {
+			config.WAL.Prefix = provider.ObjectStorePrefix()
+		}
+	}
+	if config.WAL.OwnerID == "" && config.OwnerID != "" {
+		config.WAL.OwnerID = config.OwnerID
 	}
 
 	if config.WAL.ControlReserveBytes == 0 {
@@ -309,22 +318,12 @@ func OpenIngestService(store IngestStore, config IngestServiceConfig) (*IngestSe
 		cancel:      cancel,
 	}
 	recovered, err := recovery.finish(service)
-	service.highestLSN = max(service.highestLSN, wal.recoveredLSN)
 	if err != nil {
 		recordIngestRecovery(config, "error", recovery.records, 0, 0, recoveryStarted, err)
 		endStorageSpan(recoverySpan, err)
 		cancel()
 		_ = wal.Close()
 		return nil, err
-	}
-	if wal.recoveredSegmentsNeedPruning {
-		if err := service.prune(context.Background()); err != nil && !errors.Is(err, ErrIngestWALFull) {
-			recordIngestRecovery(config, "error", recovery.records, len(recovered), 0, recoveryStarted, err)
-			endStorageSpan(recoverySpan, err)
-			cancel()
-			_ = wal.Close()
-			return nil, fmt.Errorf("prune recovered ingest WAL: %w", err)
-		}
 	}
 	prepared := 0
 	for _, pending := range recovered {
@@ -421,6 +420,28 @@ func (s *IngestService) FlushTenant(ctx context.Context, tenantID string) (err e
 			}
 			continue
 		}
+		s.mu.Unlock()
+		// Wait for any late WAL adoption callbacks whose Accept context timed out
+		// so durably written records are enqueued into s.active before snapshotting.
+		if err := s.wal.WaitLateCallbacks(ctx); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return ErrIngestWALClosed
+		}
+		stillAccepting := false
+		for _, flight := range s.accepting {
+			if flight != nil && flight.tenantID == tenantID {
+				stillAccepting = true
+				break
+			}
+		}
+		if stillAccepting {
+			s.mu.Unlock()
+			continue
+		}
 		phase = "snapshot_pending"
 		_, snapshotSpan = startStorageSpan(ctx, "graphdb.storage.ingest.flush_tenant.snapshot_pending", tenantTraceAttr(tenantID))
 		activeRequests = len(s.active)
@@ -511,6 +532,13 @@ func (s *IngestService) Close(ctx context.Context) error {
 			s.closeErr = ctx.Err()
 			s.cancel()
 		}
+		if err := s.wal.WaitLateCallbacks(ctx); err != nil && s.closeErr == nil {
+			s.closeErr = err
+			s.cancel()
+		}
+		s.mu.Lock()
+		s.schedulerStopped = true
+		s.mu.Unlock()
 		close(s.shutdownCh)
 		select {
 		case <-s.schedulerOK:

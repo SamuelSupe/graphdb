@@ -5,12 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"path"
-	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/query"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/query"
 )
 
 const defaultRestoreDrillQueryTimeout = 30 * time.Second
@@ -90,20 +89,15 @@ func (s *TenantStore) tenantRestoreDrillTask(
 	targetPrefix := restoreDrillTargetPrefix(s.Prefix, task)
 	targetObjects := s.Objects
 	if task.Type == TaskTypeTenantBackup && boolTaskParam(task.Params, "automatic") {
-		if files := s.localFileStore(); files != nil {
-			// Disposable builds have no publish journal. Reopening the data
-			// directory also removes them after a killed verification process.
-			dir, err := files.newRestoreDirectory()
-			if err != nil {
-				return report, err
-			}
-			defer func() { returnErr = errors.Join(returnErr, removeRestoreDirectory(dir)) }()
-			targetObjects = NewFileStore(filepath.Join(dir, "build"))
-		}
+		targetObjects = NewMemoryStore()
 	}
 	targetStore := s.restoreDrillTargetStore(targetPrefix, targetObjects)
 	targetStore.IndexWriteLayout = s.indexLayoutFor(ctx).IndexWriteLayout
-	defer targetStore.ShutdownTasks(context.Background())
+	targetStore.StartLeaseRenewal(ctx)
+	defer func() {
+		targetStore.StopBackground()
+		_ = targetStore.ShutdownTasks(context.Background())
+	}()
 	dryRun := boolTaskParam(task.Params, "dry_run")
 	cleanup := restoreDrillCleanup(task.Params)
 	if !dryRun {
@@ -153,14 +147,9 @@ func (s *TenantStore) tenantRestoreDrillTask(
 			cleanupGeneratedBackup(cleanupCtx)
 		}()
 	}
-	var sourceUsage TenantUsageReport
-	if preCaptured, ok := ctx.Value(restoreDrillSourceUsageKey{}).(TenantUsageReport); ok {
-		sourceUsage = preCaptured
-	} else {
-		sourceUsage, err = s.TenantUsage(ctx, task.TenantID)
-		if err != nil {
-			return report, err
-		}
+	sourceUsage, err := s.TenantUsage(ctx, task.TenantID)
+	if err != nil {
+		return report, err
 	}
 	report.SourceUsage = &sourceUsage
 	if dryRun {
@@ -340,6 +329,7 @@ func (s *TenantStore) createRestoreDrillBackup(ctx context.Context, tenantID str
 func (s *TenantStore) restoreDrillTargetStore(targetPrefix string, objects ObjectStore) *TenantStore {
 	target := NewTenantStore(objects, targetPrefix)
 	target.InstanceID = s.InstanceID
+	target.LeaseTTL = s.LeaseTTL
 	target.TaskPersistenceTimeout = s.TaskPersistenceTimeout
 	target.IndexPrefetchTimeout = s.IndexPrefetchTimeout
 	target.WriteIndexRangePages = s.WriteIndexRangePages
@@ -431,9 +421,9 @@ func (s *TenantStore) runRestoreDrillQueries(ctx context.Context, task Task, g *
 		queryCtx, cancel := context.WithTimeout(ctx, timeout)
 		response, err := query.ExecuteContext(queryCtx, g, item.Request)
 		cancel()
-		result := TenantRestoreDrillQueryResult{Name: item.Name}
-		if !IsReplicatedContext(ctx) {
-			result.DurationMS = time.Since(start).Milliseconds()
+		result := TenantRestoreDrillQueryResult{
+			Name:       item.Name,
+			DurationMS: time.Since(start).Milliseconds(),
 		}
 		if err != nil {
 			result.Status = "error"

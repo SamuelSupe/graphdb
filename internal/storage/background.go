@@ -1,6 +1,11 @@
 package storage
 
-import "context"
+import (
+	"context"
+	"fmt"
+	"os"
+	"runtime/debug"
+)
 
 // Staged restore and restore drills execute synchronously, but their persisted
 // tasks still need a live owner while progress and recovery inspect them.
@@ -26,6 +31,19 @@ func (s *TenantStore) StartBackground(ctx context.Context, run func(context.Cont
 		defer s.taskWorkers.Done()
 		defer cancel()
 		defer stop()
+		defer func() {
+			if r := recover(); r != nil {
+				stack := string(debug.Stack())
+				if s.TaskLogger != nil {
+					s.TaskLogger.ErrorContext(ctx, "background_worker_panic", map[string]any{
+						"panic": fmt.Sprint(r),
+						"stack": stack,
+					})
+				} else {
+					_, _ = fmt.Fprintf(os.Stderr, "graphdb background worker panic: %v\n%s\n", r, stack)
+				}
+			}
+		}()
 		run(ctx)
 	}()
 	return true

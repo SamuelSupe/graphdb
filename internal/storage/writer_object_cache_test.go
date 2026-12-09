@@ -11,11 +11,7 @@ import (
 )
 
 func TestLocalTaskReadKeepsListCacheAndObservesDirectReplacement(t *testing.T) {
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	cache := NewWriterObjectCache(files, WriterObjectCacheConfig{MaxBytes: 1 << 20, MaxKeys: 100})
 	store := NewTenantStore(cache, "db")
 	task := Task{ID: "cleanup", TenantID: "tenant-a", Type: TaskTypeGC, Status: TaskStatusQueued}

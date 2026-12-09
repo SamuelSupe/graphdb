@@ -3,7 +3,7 @@ package storage
 import (
 	"strings"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func trimEntityFields(entity graph.Entity, fields []string) graph.Entity {

@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/query"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/query"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 func runQuery(ctx context.Context, args []string, store *storage.TenantStore) error {

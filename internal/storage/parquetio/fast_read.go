@@ -3,6 +3,7 @@ package parquetio
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"strings"
 
@@ -16,7 +17,91 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 )
 
-const fastReadByteArrayBatch = 1024
+const (
+	fastReadByteArrayBatch     = 1024
+	maxParquetDecodeRows       = int64(16_000_000)
+	maxParquetDecodeAllocBytes = int64(256 << 20)
+	maxParquetRowsPerCompByte  = int64(4096)
+	minParquetRatioCheckRows   = int64(65536)
+)
+
+// ValidateParquetRowBudget rejects corrupt or adversarial Parquet footers that
+// declare absurdly large NumRows relative to actual column chunk bytes BEFORE
+// ReadRowGroupsFast or pqarrow allocates upfront column buffers (preventing OOM).
+func ValidateParquetRowBudget(pqReader *pqfile.Reader, rowGroups []int) error {
+	if pqReader == nil {
+		return nil
+	}
+	fileMeta := pqReader.MetaData()
+	if fileMeta == nil || fileMeta.Schema == nil {
+		return nil
+	}
+	numRG := fileMeta.NumRowGroups()
+	numCols := fileMeta.Schema.NumColumns()
+	if numRG == 0 || numCols == 0 {
+		return nil
+	}
+	selected := rowGroups
+	if selected == nil {
+		selected = make([]int, numRG)
+		for i := 0; i < numRG; i++ {
+			selected[i] = i
+		}
+	}
+	var totalRows int64
+	var totalUpfront int64
+	for _, rgIdx := range selected {
+		if rgIdx < 0 || rgIdx >= numRG {
+			continue
+		}
+		rgMeta := fileMeta.RowGroup(rgIdx)
+		rgRows := rgMeta.NumRows()
+		if rgRows < 0 || rgRows > maxParquetDecodeRows {
+			return fmt.Errorf("corrupt parquet row group %d: row count %d exceeds safe limit %d", rgIdx, rgRows, maxParquetDecodeRows)
+		}
+		totalRows += rgRows
+		if totalRows > maxParquetDecodeRows {
+			return fmt.Errorf("corrupt parquet file: total row count %d exceeds safe limit %d", totalRows, maxParquetDecodeRows)
+		}
+		if rgRows == 0 {
+			continue
+		}
+		var rgCompressed int64
+		for c := 0; c < numCols; c++ {
+			colMeta, err := rgMeta.ColumnChunk(c)
+			if err != nil {
+				return fmt.Errorf("corrupt parquet column chunk (%d,%d): %w", rgIdx, c, err)
+			}
+			comp := colMeta.TotalCompressedSize()
+			uncomp := colMeta.TotalUncompressedSize()
+			if comp < 0 || uncomp < 0 {
+				return fmt.Errorf("corrupt parquet column chunk (%d,%d): negative size", rgIdx, c)
+			}
+			if colMeta.NumValues() < rgRows {
+				return fmt.Errorf("corrupt parquet column chunk (%d,%d): num_values %d < row_group rows %d", rgIdx, c, colMeta.NumValues(), rgRows)
+			}
+			rgCompressed += comp
+			switch colMeta.Type() {
+			case parquet.Types.Int64, parquet.Types.Double:
+				totalUpfront += rgRows * 8
+			case parquet.Types.ByteArray, parquet.Types.Int32, parquet.Types.Float:
+				totalUpfront += (rgRows + 1) * 4
+			default:
+				totalUpfront += rgRows
+			}
+			if totalUpfront > maxParquetDecodeAllocBytes {
+				return fmt.Errorf("corrupt parquet file: required buffer allocation %d exceeds safe limit %d", totalUpfront, maxParquetDecodeAllocBytes)
+			}
+		}
+		if rgCompressed <= 0 {
+			return fmt.Errorf("corrupt parquet row group %d: %d rows with zero compressed data", rgIdx, rgRows)
+		}
+		if rgRows > minParquetRatioCheckRows && rgRows > rgCompressed*maxParquetRowsPerCompByte {
+			return fmt.Errorf("corrupt parquet row group %d: implausible row count %d for %d compressed bytes", rgIdx, rgRows, rgCompressed)
+		}
+	}
+	return nil
+}
 
 // readFlatTableFast reads flat non-nullable primitive Parquet tables directly
 // via pqfile, opening each row group once (avoiding arrow-go's per-column
@@ -31,6 +116,9 @@ func readFlatTableFast(ctx context.Context, pqReader *pqfile.Reader) (arrow.Tabl
 // via pqfile without pqarrow's per-column RowGroup expansion.
 func ReadRowGroupsFast(ctx context.Context, pqReader *pqfile.Reader, rowGroups []int) (arrow.Table, bool, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if err := ValidateParquetRowBudget(pqReader, rowGroups); err != nil {
 		return nil, false, err
 	}
 	fileMeta := pqReader.MetaData()
@@ -254,7 +342,7 @@ func ReadRowGroupsFast(ctx context.Context, pqReader *pqfile.Reader, rowGroups [
 }
 
 func columnStatsProveZero(colMeta *metadata.ColumnChunkMetaData, fieldType arrow.Type, parquetGoWriter bool) bool {
-	if colMeta == nil {
+	if colMeta == nil || colMeta.TotalCompressedSize() <= 0 {
 		return false
 	}
 	// Float64 is intentionally excluded so -0.0 or NaN never gets coerced to +0.0.

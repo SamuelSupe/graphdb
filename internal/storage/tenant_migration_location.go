@@ -1,9 +1,6 @@
 package storage
 
-import (
-	"path/filepath"
-	"reflect"
-)
+import "reflect"
 
 func sameTenantMigrationLocation(
 	source ObjectStore,
@@ -20,10 +17,9 @@ func sameTenantMigrationLocation(
 	case *MemoryStore:
 		targetStore, ok := target.(*MemoryStore)
 		return ok && sourceStore == targetStore
-	case *FileStore:
-		targetStore, ok := target.(*FileStore)
-		return ok && sameFileStoreRoot(sourceStore.root, targetStore.root)
-
+	case *S3Store:
+		targetStore, ok := target.(*S3Store)
+		return ok && sourceStore.bucket == targetStore.bucket && sourceStore.endpoint == targetStore.endpoint
 	}
 	sourceValue := reflect.ValueOf(source)
 	targetValue := reflect.ValueOf(target)
@@ -47,13 +43,4 @@ func unwrapTenantMigrationStore(store ObjectStore) ObjectStore {
 		store = next
 	}
 	return nil
-}
-
-func sameFileStoreRoot(left string, right string) bool {
-	leftPath, leftErr := filepath.Abs(left)
-	rightPath, rightErr := filepath.Abs(right)
-	if leftErr != nil || rightErr != nil {
-		return filepath.Clean(left) == filepath.Clean(right)
-	}
-	return filepath.Clean(leftPath) == filepath.Clean(rightPath)
 }

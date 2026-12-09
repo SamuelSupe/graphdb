@@ -3,9 +3,11 @@ package maintenance
 import (
 	"context"
 	"errors"
+	"fmt"
+	"runtime/debug"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 const (
@@ -310,8 +312,15 @@ func (s *Runner) runGCWorker(ctx context.Context) {
 	for ctx.Err() == nil {
 		tenant, wait, wake := s.nextGC(time.Now())
 		if tenant != "" {
-			s.resumeGC(ctx, tenant)
-			s.finishGCDispatch(tenant)
+			func() {
+				defer s.finishGCDispatch(tenant)
+				defer func() {
+					if r := recover(); r != nil {
+						s.auditError("maintenance_gc_worker_panic", tenant, fmt.Errorf("panic: %v", r), map[string]any{"stack": string(debug.Stack())})
+					}
+				}()
+				s.resumeGC(ctx, tenant)
+			}()
 			wait, wake = maintenanceGCYield, nil
 		}
 		timer := time.NewTimer(wait)

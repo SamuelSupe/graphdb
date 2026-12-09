@@ -85,7 +85,7 @@ func TestIndexCandidateGCReadReleaseBeforeRetryRecordedIsNotLost(t *testing.T) {
 	if block != gcDeletionReadView {
 		t.Fatalf("reader did not establish the expected barrier: %v", block)
 	}
-	barrier := &GCReadViewBarrier{files: view.files, gate: view.gate, epoch: epoch}
+	barrier := &GCReadViewBarrier{runtime: view.runtime, gate: view.gate, epoch: epoch}
 	// No deferred entry exists at release time, so its hook cannot send a
 	// useful wake. Recording the attempt must check that barrier again.
 	release()

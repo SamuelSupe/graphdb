@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 func listTenants(ctx context.Context, args []string, store *storage.TenantStore) error {

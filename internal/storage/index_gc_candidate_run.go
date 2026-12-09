@@ -121,8 +121,6 @@ func (s *TenantStore) runIndexCandidateGC(ctx context.Context, tenant string, op
 		return report, err
 	}
 	keep := indexObjectKeys(s, tenant, catalog)
-	files := s.localFileStore()
-	ctx = context.WithValue(ctx, gcDeleteBatchKey{}, files)
 	type disposition struct {
 		candidate indexGCCandidate
 		remove    bool
@@ -133,15 +131,9 @@ func (s *TenantStore) runIndexCandidateGC(ctx context.Context, tenant string, op
 	finished := make([]disposition, 0, len(items))
 	var candidateErrors error
 	defer func() {
-		// Do not acknowledge a deletion whose directory durability failed.
-		// Every item remains a harmless hint if the process stops here.
-		syncErr := files.syncPendingDeleteDirectories()
-		if syncErr == nil {
-			syncErr = files.pruneEmptyObjectParents(ctx, checkpoint.checkpoint.DeletedKeys)
-		}
-		report.CandidateErrorsOnly = candidateErrors != nil && err == nil && syncErr == nil && !options.DryRun
-		err = errors.Join(err, candidateErrors, syncErr)
-		if syncErr == nil && !options.DryRun {
+		report.CandidateErrorsOnly = candidateErrors != nil && err == nil && !options.DryRun
+		err = errors.Join(err, candidateErrors)
+		if !options.DryRun {
 			for _, item := range finished {
 				if item.remove {
 					s.indexGCCandidates.finish(tenant, item.candidate, true)
@@ -211,6 +203,23 @@ func (s *TenantStore) reclaimIndexCandidate(ctx context.Context, tenant, key str
 	}
 	if checkpoint.deferPinnedKey(key) {
 		return false, nil
+	}
+	grace := checkpoint.options.MinObjectAge
+	if grace == 0 {
+		grace = s.GCGracePeriod
+	}
+	if grace > 0 {
+		meta, headErr := objectMeta(withExpectedObjectNotFound(ctx), s.Objects, key)
+		if errors.Is(headErr, ErrNotFound) {
+			return true, nil
+		}
+		if headErr != nil {
+			return false, headErr
+		}
+		if meta.Exists && gcObjectWithinGracePeriod(meta.LastModified, mutationTime(ctx), grace) {
+			checkpoint.deferRecheck(key)
+			return false, nil
+		}
 	}
 	safe, err := s.listedParquetFileSafeToDelete(withExpectedObjectNotFound(ctx), tenant, key, version, catalog.Version)
 	if errors.Is(err, ErrNotFound) {

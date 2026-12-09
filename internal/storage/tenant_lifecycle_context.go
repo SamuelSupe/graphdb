@@ -2,8 +2,9 @@ package storage
 
 import (
 	"context"
+	"errors"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func (s *TenantStore) putLocalLifecycleWriteContext(
@@ -13,11 +14,18 @@ func (s *TenantStore) putLocalLifecycleWriteContext(
 	graphVersion int64,
 ) error {
 	if record.Config != nil {
+		cfgKey := s.tenantConfigKey(tenantID)
+		_, existingMeta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), cfgKey)
+		if errors.Is(err, ErrNotFound) {
+			existingMeta = ObjectMeta{Key: cfgKey}
+		} else if err != nil {
+			return err
+		}
 		meta, err := s.putTenantConfigRecordWithMeta(
 			ctx,
 			tenantID,
 			tenantConfigRecord{TenantID: tenantID, Config: *record.Config},
-			ObjectMeta{Key: s.tenantConfigKey(tenantID)},
+			existingMeta,
 		)
 		if err != nil {
 			return err
@@ -29,11 +37,18 @@ func (s *TenantStore) putLocalLifecycleWriteContext(
 		if err != nil {
 			return err
 		}
+		policyKey := s.sourcePolicyKey(tenantID)
+		_, existingMeta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), policyKey)
+		if errors.Is(err, ErrNotFound) {
+			existingMeta = ObjectMeta{Key: policyKey}
+		} else if err != nil {
+			return err
+		}
 		meta, err := s.putSourcePolicyRecordWithMeta(
 			ctx,
 			tenantID,
 			sourcePolicyRecord{TenantID: tenantID, SourcePolicy: policy},
-			ObjectMeta{Key: s.sourcePolicyKey(tenantID)},
+			existingMeta,
 		)
 		if err != nil {
 			return err

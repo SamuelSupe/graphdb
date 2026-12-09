@@ -11,7 +11,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/identity"
+	"github.com/SamuelSupe/graphdb/v3/internal/coord"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/identity"
 )
 
 var errMissingGraphManifest = errors.New("manifest missing while graph objects exist; explicit repair is required")
@@ -24,21 +25,9 @@ func (s *TenantStore) getManifest(ctx context.Context, tenantID string) (Manifes
 // Ordinary reads must not reinterpret persisted graph objects as a new tenant.
 func (s *TenantStore) readManifest(ctx context.Context, tenantID string, allowMissing bool) (manifest Manifest, meta ObjectMeta, err error) {
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.read_manifest", tenantTraceAttr(tenantID))
-	defer func() { recordReplicationFailure(ctx, err); endStorageSpan(span, err) }()
+	defer func() { endStorageSpan(span, err) }()
 	key := s.manifestKey(tenantID)
-	files := s.localFileStore()
 	objects := s.Objects
-	var generation uint64
-	if files != nil {
-		cached, meta, current, ok, err := files.cachedManifest(ctx, key)
-		if err != nil || ok {
-			return cached, meta, err
-		}
-		generation = current
-		// Mutable heads must bypass byte caches and in-flight read sharing:
-		// either can still contain a read that began before publication.
-		objects = files
-	}
 	// Missing is a valid new-tenant probe. The semantic span still fails if
 	// existing graph objects below prove that a required head was lost.
 	data, meta, err := objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
@@ -72,9 +61,6 @@ func (s *TenantStore) readManifest(ctx context.Context, tenantID string, allowMi
 	if manifest.TenantID != tenantID {
 		return Manifest{}, ObjectMeta{}, fmt.Errorf("manifest tenant mismatch: key tenant %q contains tenant %q", tenantID, manifest.TenantID)
 	}
-	if files != nil {
-		files.cacheManifest(key, manifest, meta, generation, false)
-	}
 	return manifest, meta, nil
 }
 
@@ -84,23 +70,32 @@ func (s *TenantStore) putManifest(ctx context.Context, tenantID string, manifest
 }
 
 func (s *TenantStore) putManifestMeta(ctx context.Context, tenantID string, manifest Manifest, meta ObjectMeta) (ObjectMeta, error) {
-	lease, _, ok := s.getCachedWriterLeaseAny(tenantID)
-	if !ok {
-		if err := s.acquireWriterLease(ctx, tenantID); err != nil {
+	var fence writerFenceRef
+	if bound, ok := s.writerFenceFromContext(ctx, tenantID); ok {
+		if err := s.ensureBoundWriterLease(ctx, tenantID, bound.fence); err != nil {
 			return ObjectMeta{}, err
 		}
-		lease, _, ok = s.getCachedWriterLeaseAny(tenantID)
+		fence = bound.fence
+	} else {
+		l, _, ok := s.getCachedWriterLeaseAny(tenantID)
 		if !ok {
-			return ObjectMeta{}, fmt.Errorf("%w: tenant %q has no cached writer fence", ErrLeaseHeld, tenantID)
+			if err := s.acquireWriterLease(ctx, tenantID); err != nil {
+				return ObjectMeta{}, err
+			}
+			l, _, ok = s.getCachedWriterLeaseAny(tenantID)
+			if !ok {
+				return ObjectMeta{}, fmt.Errorf("%w: tenant %q has no cached writer fence", ErrLeaseHeld, tenantID)
+			}
 		}
+		fence = writerFenceRef{ownerID: l.OwnerID, token: l.FenceToken, epoch: l.FenceEpoch}
 	}
-	if lease.FenceToken == "" || lease.FenceEpoch <= 0 {
+	if fence.token == "" || fence.epoch <= 0 {
 		return ObjectMeta{}, fmt.Errorf("%w: tenant %q has an invalid writer fence", ErrLeaseHeld, tenantID)
 	}
-	if manifest.WriterFence != "" && manifest.WriterFence != lease.FenceToken {
+	if manifest.WriterFence != "" && manifest.WriterFence != fence.token {
 		return ObjectMeta{}, fmt.Errorf("%w: tenant %q manifest belongs to another writer fence", ErrLeaseHeld, tenantID)
 	}
-	if manifest.WriterFenceEpoch > lease.FenceEpoch {
+	if manifest.WriterFenceEpoch > fence.epoch {
 		return ObjectMeta{}, fmt.Errorf("%w: tenant %q manifest belongs to a newer writer fence", ErrLeaseHeld, tenantID)
 	}
 	boundCtx, err := s.bindCurrentWriterFence(ctx, tenantID)
@@ -116,8 +111,8 @@ func (s *TenantStore) putManifestMeta(ctx context.Context, tenantID string, mani
 			return ObjectMeta{}, err
 		}
 	}
-	manifest.WriterFence = lease.FenceToken
-	manifest.WriterFenceEpoch = lease.FenceEpoch
+	manifest.WriterFence = fence.token
+	manifest.WriterFenceEpoch = fence.epoch
 	return s.putManifestMetaUnchecked(ctx, tenantID, manifest, meta)
 }
 
@@ -134,12 +129,20 @@ func (s *TenantStore) putManifestMetaUnchecked(ctx context.Context, tenantID str
 		condition.IfNoneMatch = true
 	}
 	next, err := s.Objects.PutConditional(ctx, s.manifestKey(tenantID), data, condition)
+	if errors.Is(err, ErrLeaseHeld) {
+		if bound, ok := s.writerFenceFromContext(ctx, tenantID); ok {
+			s.evictCachedWriterLeaseIfMatches(tenantID, bound.fence)
+		} else if manifest.WriterFence != "" && manifest.WriterFenceEpoch > 0 {
+			s.evictCachedWriterLeaseIfMatches(tenantID, writerFenceRef{
+				ownerID: s.InstanceID,
+				token:   manifest.WriterFence,
+				epoch:   manifest.WriterFenceEpoch,
+			})
+		}
+	}
 	if errors.Is(err, ErrConflict) {
 		s.recordManifestCASConflict(ctx, tenantID)
 		return ObjectMeta{}, fmt.Errorf("%w: manifest for tenant %q changed while publishing", ErrConflict, tenantID)
-	}
-	if files := s.localFileStore(); err == nil && files != nil {
-		files.cacheManifest(s.manifestKey(tenantID), manifest, next, 0, true)
 	}
 	return next, err
 }
@@ -147,6 +150,14 @@ func (s *TenantStore) putManifestMetaUnchecked(ctx context.Context, tenantID str
 func (s *TenantStore) publishWriterFence(ctx context.Context, tenantID string, lease WriterLease) error {
 	if lease.FenceToken == "" || lease.FenceEpoch <= 0 {
 		return fmt.Errorf("writer fence token is required")
+	}
+	if s.coordStore() != nil {
+		ctx = coord.WithFenceCheck(ctx, coord.FenceCheck{
+			Namespace:  coord.TenantLeaseNamespace(s.Prefix, tenantID),
+			OwnerID:    lease.OwnerID,
+			FenceToken: lease.FenceToken,
+			FenceEpoch: lease.FenceEpoch,
+		})
 	}
 	key := s.manifestKey(tenantID)
 	for attempt := 0; attempt < s.retryCount(); attempt++ {

@@ -6,17 +6,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 )
 
 func TestColdWriteLoadProgressesWhileBulkDecodeSaturated(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	defer store.ShutdownTasks(ctx)
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host", Fields: graph.Fields{"name": "original"}}}}, CommitOptions{}); err != nil {
@@ -397,11 +393,7 @@ func BenchmarkReaderCacheHotRead(b *testing.B) {
 func TestLocalDirectAndWALPublishReadViewWithoutHTTPCallbacks(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	cache := NewReaderCache(store, time.Hour)
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "direct", Kind: "host"}}}, CommitOptions{}); err != nil {
@@ -444,11 +436,7 @@ func TestLocalDirectAndWALPublishReadViewWithoutHTTPCallbacks(t *testing.T) {
 
 func TestLocalWriterLeaseUpdateRevalidatesReadView(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	cache := NewReaderCache(store, time.Hour)
 	if _, err := store.Commit(ctx, "tenant-a", sampleMutations(), CommitOptions{}); err != nil {

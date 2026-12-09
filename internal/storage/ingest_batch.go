@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/admission"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/ingest"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/admission"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/ingest"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -226,19 +226,32 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 			if entry.Prepared.Result.BatchID != request.BatchID {
 				return results, fmt.Errorf("%w: prepared ingest batch identity changed", ErrIngestRepairRequired)
 			}
-			published, err := s.preparedIngestPublished(ctx, tenantID, *entry.Prepared)
+			published, staleUnpublished, err := s.preparedIngestPublished(ctx, tenantID, *entry.Prepared)
 			if err != nil {
 				return results, err
 			}
 			if published {
 				candidate.result = entry.Prepared.Result
 				candidate.metadataOnly = true
+				candidate.preparedPlan = entry.Prepared
+			} else if staleUnpublished {
+				// Decisively proven unpublished because another writer committed a different
+				// commit at or past BaseVersion: drop stale plan and re-plan against live head.
+				candidate.prepared = false
+				candidate.preparedPlan = nil
 			} else if entry.Prepared.Commit != nil {
 				candidate.commit = *entry.Prepared.Commit
 				candidate.mutations = candidate.commit.Mutations
 				candidate.prepared = true
+				candidate.preparedPlan = entry.Prepared
+			} else {
+				// Prepared no-op or isolated failure within an unpublished cohort: it has no
+				// graph commit to apply; mark metadataOnly so sibling prepared commits keep
+				// exact contiguous versions in applyIngestBatchCandidates.
+				candidate.result = entry.Prepared.Result
+				candidate.metadataOnly = true
+				candidate.preparedPlan = entry.Prepared
 			}
-			candidate.preparedPlan = entry.Prepared
 		}
 		candidates = append(candidates, candidate)
 	}
@@ -386,9 +399,7 @@ func (s *TenantStore) checkIngestProjectedCommitTail(
 	manifest Manifest,
 	changedCommits int,
 ) error {
-	// Resource pressure defers proposals on the leader. Rejecting a committed
-	// flush would stop application on every replica and prevent compaction.
-	if IsReplicatedContext(ctx) || s.Backpressure == nil || changedCommits == 0 {
+	if s.Backpressure == nil || changedCommits == 0 {
 		return nil
 	}
 	config, err := s.effectiveBackpressureConfig(ctx, tenantID)

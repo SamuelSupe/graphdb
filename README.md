@@ -1,99 +1,75 @@
-# GGraphDB
+# GGraphDB 3.0
 
-**A multi-tenant property graph database, with a built-in management console.**
+**A cloud-native, pure object-storage multi-tenant property graph database with a built-in bilingual management console.**
 
-[简体中文](README.zh-CN.md) · [Stable download](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.1) · [Documentation](docs/README.md) · [Release notes](release/local-disk.md)
+> **Release track**: `3.0` is the cloud-native object-storage architecture line (`branch: 3.0`, module `github.com/SamuelSupe/graphdb/v3`). The `2.x` local-disk/Raft line on `main` remains the primary `Latest` release series.
 
-Manage entities, relationships and source-governed ingestion; query the graph with
-JSON DSL or GraphQL. Start with one process and one local disk. Add independent
-Raft replicas for high availability or tenant-sharded Raft groups for horizontal
-expansion. Object storage and PostgreSQL are not required at runtime; S3-compatible
-storage is optional for snapshot backups.
+[简体中文](README.zh-CN.md) · [Architecture](docs/architecture.md) · [OpenAPI](docs/openapi.yaml)
 
-[Start](#start) · [Write and query](#write-and-query) · [Choose a deployment](#deployment-options) · [Validation](#validation-and-limits)
+Manage entities, relationships, and source-governed ingestion; query the graph with JSON DSL or GraphQL. **GGraphDB 3.0** stores all graph snapshots, commit logs, Parquet derived indexes, single-writer leases, and group-commit ingest WAL segments on **S3-compatible object storage** (AWS S3, Cloudflare R2, GCS, MinIO, RustFS, Ceph RGW), paired with either **S3 conditional writes (`s3cas`)** or the **built-in dual-mode control-plane coordinator (`embedded` / 3-node Raft `remote`)** for zero-S3-CAS hot-path coordination and S3-backed disaster recovery.
 
-## Releases
+[Start](#start) · [Write and query](#write-and-query) · [Deployment roles](#deployment-roles) · [Architecture](#architecture-highlights)
 
-**[2.8.1](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.1)** adds conditional entity updates and deletes, [distinct-neighbor pagination and counts](docs/distinct-neighbors.md), background WAL checkpoints, and a flat layout for new Parquet indexes. Successful ingest receipts on standalone deployments now default to a [12-hour retention window](docs/user/write-ingest.md#successful-batch-receipt-retention).
+## What's New in 3.0.0
 
-Version 2.8.1 also verifies legacy commit replay against the stored graph digest, preserving historical entity and edge provenance when new writes follow an upgrade. [Data compatibility and Raft protocol 15](docs/naming-and-compatibility.md#raft-protocols-and-upgrades)
+- **Pure Object-Storage Engine (`GRAPHDB_STORAGE=s3`)**: Immutable Parquet commits, sharded snapshots, and derived indexes live directly in S3, with atomic root publication via either `PutObject` conditional writes (`s3cas`) or the built-in coordinator (`embedded` / `remote`).
+- **Dual-Mode Built-in Coordinator (`GRAPHDB_COORD_MODE=embedded|remote|s3cas`)**: Run zero-external-dependency control-plane coordination with `embedded` or a 3-node Raft cluster (`graphdb coord serve`), eliminating S3 CAS on the hot path while continuously archiving control metadata to S3 for cold DR rebuild (`graphdb coord rebuild`).
+- **Stateless `all` / `writer` / `reader` Role Separation (`GRAPHDB_MODE`)**: Scale stateless `reader` replicas horizontally against shared S3 storage with Watch-driven cache invalidation, while `writer` (or `all`) nodes enforce single-writer safety per tenant via `WriterLease` TTL + `FenceEpoch`, active background lease renewal, zero-wait shutdown handover, and automatic failover.
+- **Zero-Disk Object-Storage Group-Commit WAL (`GRAPHDB_INGEST_MODE=wal`)**: Coalesces concurrent HTTP `202` ingestion batches into immutable CRC32-framed S3 WAL segment objects with `fenceEpoch` fencing, asynchronously flushes them into tenant graph versions in FIFO order, compacts epoch-watermarked checkpoints, and automatically recovers expired orphan writer WAL streams.
+- **HTTP `Range` + `If-Match` Random-Access Parquet Reader**: Prefetches the 256 KiB Parquet footer/tail and fetches only required column/row-group blocks via bounded LRU cache + optional ephemeral container SSD/tmpfs cache (`GRAPHDB_READER_INDEX_CACHE_DIR`), protected by pre-allocation row-budget OOM guards.
+- **Reader-Safe Grace-Period GC (`GRAPHDB_GC_GRACE_PERIOD`)**: Combines persistent Parquet reader heartbeats/watermarks with a configurable minimum object age grace window (default `5m`) so stateless readers never hit transient `404`s during root flips.
 
-**[2.7.8](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.8)** reduces contention during cold graph reads and moves oversized direct-ingest index updates to bounded background catch-up.
-
-**[2.7.6](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.6)** reduces standalone WAL batching delay and work in queries and scans. It preserves replay and version checks for concurrent direct ingestion, refreshes stale read routes after shard migration, and retains the 2.7.3 data format.
-
-**[2.7.3](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.3)** hardens Raft apply and backpressure, graph and query execution, and Go SDK stream closure.
-
-**[2.7.2](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.2)** fixes occasional JSON and NDJSON response truncation in tenant-sharded clusters, corrects sorted path pagination and edge-based neighbor aggregations, and completes the final NDJSON record for partitioned graph queries.
-
-**[2.7.1](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.1)** fixes index health reporting after a reverse index catalog write fails during a full rebuild or an incremental update.
-
-**[2.7.0](https://github.com/SamuelSupe/graphdb/releases/tag/v2.7.0)** converges core storage, WAL, backup, and query IR subsystems, adds Raft ReadIndex, inline snapshot transfer, retained Raft log-tail indexing, and sharded copy-on-write adjacency/partition maps, expands Raft protocol support to 1–14 (defaulting to protocol 1), and delivers comprehensive stability, durability, lock-ordering, query, HTTP, and SDK hardening.
-
-**[2.6.5](https://github.com/SamuelSupe/graphdb/releases/tag/v2.6.5)** fixes a local-disk GC failure during concurrent writes and preserves completed partition GC work on recovery. It also reports interrupted HTTP streams in Prometheus and detects incomplete reads in the Go and Python SDKs.
-
-**[2.6.1](https://github.com/SamuelSupe/graphdb/releases/tag/v2.6.1)** returns a complete, retryable HTTP 503 when Raft maintenance cancels a read before its response starts. Writes on interrupted streams remain bounded.
-
-**[2.6.0](https://github.com/SamuelSupe/graphdb/releases/tag/v2.6.0)** includes opt-in large-graph sharding and partitioned WAL. Raft defaults to protocol 1. Protocol 12 requires explicit activation on the home group. See [activation and upgrade limits](docs/partition-wal-ingestion.zh-CN.md#显式启用与升级) and [2.6.0 validation](https://github.com/SamuelSupe/graphdb/blob/v2.6.0/release/local-disk.md#持续写入验证).
-
-**[2.5.1](https://github.com/SamuelSupe/graphdb/releases/tag/v2.5.1)** enables durable asynchronous WAL ingestion in standalone Compose and splits oversized index catch-up into ordered incremental updates. Release binaries use **Go 1.27.3**.
-
-| Area | Capabilities in 2.8.1 |
+| Area | Capabilities in 3.0.0 |
 | --- | --- |
 | Management UI | Embedded English / Simplified Chinese console at `/ui/`; no separate frontend service |
-| Daily workflows | Chart overview, structured forms and details, query workbench, ingestion and maintenance |
-| Large tenant registries | Server-side tenant ID search and bounded pages for tenant selection and cluster placements |
-| Graph writes and queries | Atomic conditional entity mutations, distinct outgoing-neighbor pages and counts, and freshness-aware schema reads |
-| Local storage | Flat paths for new Parquet indexes, background WAL checkpoints, and resumable index and empty-directory cleanup |
-| Reliability | Durable receipt publication, WAL replay, manifest protection, and ReadIndex linearizable reads |
-| Deployment | Standalone direct/WAL, independent Raft replicas and tenant-sharded Raft groups, with opt-in large-graph partitioning and partitioned WAL |
-
-See [release checks](docs/release-checklist.md#281-qualification) for evidence and [version boundaries](docs/naming-and-compatibility.md) for compatibility.
+| Graph writes & governance | Atomic conditional entity mutations, identity merge, source priority, idempotency, collector cursors |
+| Graph queries | JSON DSL & GraphQL: match, pattern, distinct neighbors, traversal, impact, shortest path, streaming |
+| Primary storage | S3-compatible object storage (`s3`) + in-memory backend (`memory`) for embedded testing |
+| Coordination | `s3cas` object-CAS `WriterLease` or built-in `embedded` / 3-node Raft `remote` coordinator + S3 DR |
+| Ingest WAL | `direct` synchronous commits or zero-local-disk `wal` group-commit S3 segments |
+| Deployment | Stateless `all`, `writer`, and `reader` containers on Kubernetes, ECS, Cloud Run, or Compose |
 
 ## Start
 
-### 1. Run the service
-
-From the repository root, with the Go version in [go.mod](go.mod):
-
-```sh
-go build -o bin/graphdb ./cmd/graphdb
-GRAPHDB_DATA_DIR=./.graphdb bin/graphdb serve
-```
-
-Prefer a packaged binary? Follow [release deployment](docs/user/release-deployment.md) to download and verify it.
-
-<details>
-<summary>Container alternative</summary>
-
-Run from the repository root. The standalone Compose deployment has one service and one persistent volume. Ingest batches use the local WAL and return HTTP 202 after fsync. Use `GRAPHDB_INGEST_MODE=direct` for synchronous ingestion without a WAL, or send `Prefer: wait=committed` to wait for a WAL batch's terminal result.
+### 1. Run with Docker Compose (MinIO + Stateless Writer & Reader)
 
 ```sh
 docker compose up -d --build
 ```
 
+This starts an S3-compatible `minio` bucket alongside a stateless `graphdb-writer` (`:8080`, `GRAPHDB_INGEST_MODE=wal`) and `graphdb-reader` (`:8082`, `GRAPHDB_MODE=reader`) with zero persistent local volumes on the GraphDB containers.
+
+<details>
+<summary>Run binary directly against any S3 endpoint</summary>
+
+```sh
+go build -o bin/graphdb ./cmd/graphdb
+GRAPHDB_STORAGE=s3 \
+GRAPHDB_S3_ENDPOINT=http://127.0.0.1:9000 \
+GRAPHDB_S3_BUCKET=graphdb \
+GRAPHDB_S3_ACCESS_KEY_ID=minioadmin \
+GRAPHDB_S3_SECRET_ACCESS_KEY=minioadmin \
+GRAPHDB_MODE=all \
+GRAPHDB_INGEST_MODE=wal \
+bin/graphdb serve
+```
+
+For quick local development without an S3 bucket, use `GRAPHDB_STORAGE=memory bin/graphdb serve`.
+
 </details>
 
 ### 2. Open the console
 
-Open **[http://127.0.0.1:8080/ui/](http://127.0.0.1:8080/ui/)**. Choose a tenant in
-the top bar and a language at the bottom of the sidebar. With split listeners,
-open the management port. See the [console guide](docs/management-ui.md).
+Open **[http://127.0.0.1:8080/ui/](http://127.0.0.1:8080/ui/)**. Choose a tenant in the top bar and switch between English and Simplified Chinese in the sidebar.
 
-### 3. Check the service
-
-In another terminal:
+### 3. Check liveness and S3 readiness
 
 ```sh
 curl -fsS http://127.0.0.1:8080/v1/health
+curl -fsS http://127.0.0.1:8080/v1/ready
 ```
 
-Health is a liveness check. Use the [readiness checks](docs/local-disk.md#readiness-and-memory-budgets) before sending production traffic.
-
 ## Write and query
-
-Keep the service running. Execute these commands from the repository root so the
-[example files](examples/) resolve correctly. They use the default combined listener.
 
 ### 1. Create a tenant
 
@@ -113,7 +89,7 @@ curl -fsS -X POST http://127.0.0.1:8080/v1/commits \
   --data @examples/commit.json
 ```
 
-### 3. Query with JSON DSL
+### 3. Query with JSON DSL (from Writer or Stateless Reader)
 
 ```sh
 curl -fsS -X POST http://127.0.0.1:8080/v1/query \
@@ -122,106 +98,35 @@ curl -fsS -X POST http://127.0.0.1:8080/v1/query \
   --data @examples/query-match.json
 ```
 
-For GraphQL, follow the [GraphQL examples](docs/graphql.md). The console also
-provides a query workbench with table, JSON and graph result views.
-
 | Contract | Meaning |
 | --- | --- |
 | `X-Tenant-ID` | Selects the tenant for data APIs |
-| `version` | Pass the write response's version as `min_version` when the read must observe that write |
+| `version` | Pass the write response's version as `min_version` when a stateless reader must observe that write |
 | `data_hash` | Commit digest, identified as `sha256-shards-v2:<hex>` |
-| WAL acceptance | `GRAPHDB_INGEST_MODE=wal` enables WAL; HTTP 202 confirms acceptance, and `Prefer: wait=committed` waits for the terminal result |
+| WAL acceptance | `GRAPHDB_INGEST_MODE=wal` persists group-commit segments to S3 before returning HTTP `202`; `Prefer: wait=committed` waits for the published graph version |
 
-## Capabilities
+## Deployment roles
 
-| Workflow | Supported operations |
-| --- | --- |
-| Model and govern | Entity/relationship types, field constraints, identity keys, source priority, idempotency and collector state |
-| Query | Match, pattern, neighbors, traversal, impact, shortest path, aggregation, pagination and streaming |
-| Store and ingest | Direct commits, durable WAL ingestion, Parquet commits, snapshots and persistent indexes |
-| Operate | Import/export, saved queries, tenant lifecycle, backup/restore, repair, compaction, GC and persistent tasks |
-| Integrate and observe | Go/Python SDKs, Prometheus metrics, JSON logs and optional OTLP traces |
-
-## Deployment options
-
-| Deployment | Use when | Start here |
+| Role (`GRAPHDB_MODE`) | Responsibilities | Scaling model |
 | --- | --- | --- |
-| Standalone | One process with synchronous local direct/WAL writes | [Local disk guide](docs/local-disk.md) · [Compose](docker-compose.yml) |
-| Raft | Majority persistence and leader failover; each replica holds a full copy on its own disk | [Three-replica guide](docs/raft-ha.zh-CN.md) · [Compose](docker-compose.raft.yml) |
-| Sharded Raft | Independent catalog/shard groups, tenant placement and explicit migration | [Sharding guide](docs/sharding.zh-CN.md) · [Compose](docker-compose.sharded.yml) |
+| `all` | Serves both reads and writes, renews tenant `WriterLease`s, flushes S3 WAL, and runs background compaction/GC | Single-service simplicity or tenant-routed active/standby |
+| `writer` | Dedicated write, WAL ingestion, async task, compaction, and GC fleet; automatically takes over expired leases & orphan WAL streams | 1 active writer per tenant (fenced by `WriterLease` CAS), hot standby failover |
+| `reader` | Pure read-only query/GraphQL/stream fleet (`405` on mutations); publishes reader heartbeats and optionally caches Parquet pages in memory/ephemeral SSD | Horizontal auto-scaling (`1..N` stateless replicas) |
 
-All three support direct and WAL ingestion. Standalone leaves `GRAPHDB_RAFT_*`
-unset; Raft requires the complete node configuration. Sharding adds catalog/shard
-roles and `serve-router`. Separate deployments need separate ports and directories.
+## Architecture highlights
 
-**Directory ownership.** One process exclusively owns each data directory. Stop
-it before running offline CLI tools on that directory; use HTTP for live
-administration. Linux and macOS local filesystems are supported. Separate
-reader/writer processes and shared network filesystems are unsupported.
-
-**Upgrade and recovery.** Stop the old standalone 2.0/2.1/2.2 process before reusing
-its directory. Raft directories cannot become standalone by removing settings,
-and standalone data cannot bootstrap a replica. Use API imports or backup restore
-into a new directory when moving between deployments. Raft upgrades follow the
-[qualified rolling window](docs/raft-rolling-upgrade.zh-CN.md). No 1.x migration is provided.
-
-**Backups and access.** Standalone supports built-in S3 scheduling; Raft uses
-external scheduling of cluster backup APIs. The [backup worker](docs/backup-automation.md)
-provides retries, verification, isolated drills and Compose/systemd examples for
-both. Configure authentication, tenant authorization and TLS at your
-[gateway](docs/security-deployment.md) before exposing the service.
-
-## Validation and limits
-
-Development testing exercised power loss during shared graph-file publication, first receipt database creation and WAL replay. The [2.5.0 power-cut record](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.5.0.md), exact-tag gates and packaged evidence define release qualification.
-
-Across three same-host HTTP repetitions of a 16,000-string array, median `append_unique` latency fell from approximately **4.25 seconds in v2.4.3 to 7 milliseconds** in the candidate. This focused comparison does not establish production throughput, overall write P99 or capacity. [Historical tail measurements](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-tail-validation-2026-10-20.zh-CN.md) remain relevant.
-
-**Upgrade boundary.** Standalone startup persists local directory format v2 before enabling packed receipts. Keep a complete pre-upgrade runtime backup and restore it into a separate directory for rollback. Raft defaults to protocol 1. See [version boundaries](docs/naming-and-compatibility.md). Cross-host reliability, day-scale stability and production capacity remain unqualified.
-
-<details>
-<summary>Storage and publication design</summary>
-
-Data files are synced before manifest/catalog publication. A bounded four-worker
-write path coalesces directory syncs with file, byte and time budgets; Parquet
-random reads select columns and row groups. Bounded caches invalidate on local
-publication. GC protects active read views; destructive lifecycle operations wait
-for them to finish.
-
-Raft prepares maintenance outside the application barrier where the protocol
-permits, pauses conflicting writes for the maintenance tenant, uses separate
-bounded control queues and migrates with disk-backed chunks. Publication, graph
-decoding and rollback still consume resources. See [architecture](docs/architecture.en.md).
-
-</details>
-
-## Documentation
-
-| I want to… | Read |
-| --- | --- |
-| Browse all guides | [Documentation index](docs/README.md) · [User guide](docs/user/README.md) |
-| Use the console | [Management UI](docs/management-ui.md) |
-| Build a query or client | [Query capabilities](docs/query_capabilities.md) · [GraphQL](docs/graphql.md) · [OpenAPI](docs/openapi.yaml) · [Go SDK](sdk/go/graphdb/README.md) · [Python SDK](sdk/python/README.md) |
-| Maintain the service | [Product operations](docs/product-operations.zh-CN.md) · [Raft operations](docs/raft-operations.zh-CN.md) · [Diagnostic metrics](docs/diagnostics-metrics.zh-CN.md) |
-| Check release evidence | [2.8.1 release checks](docs/release-checklist.md#281-qualification) · [Compatibility](docs/naming-and-compatibility.md) |
-
-Some cluster operations guides are currently Chinese-only; the user guide and console documentation are bilingual.
+See [docs/architecture.md](docs/architecture.md) for full details on object layout, `WriterLease` CAS fencing, Group-Commit S3 WAL, HTTP `Range` Parquet decoding, and reader-safe GC.
 
 ## Development
 
-Use OrbStack Linux with a Linux volume for backend runtime validation.
+All builds, static checks, and tests run in Linux (OrbStack):
 
 | Check | Command |
 | --- | --- |
-| Unit tests | `go test -mod=readonly ./...` |
-| Static analysis | `go vet -mod=readonly ./...` |
-| Full static release gate | `RELEASE_GATE_VERIFY_ONLY=1 scripts/release_gate.sh` |
-| Runtime integration | `RELEASE_GATE_SKIP_STATIC=1 scripts/release_gate.sh` |
-| 30-minute maintenance soak | `GRAPHDB_GATE_SOAK=1 RELEASE_GATE_SKIP_STATIC=1 scripts/release_gate.sh` |
-
-The runtime gate exercises direct/WAL ingestion, graph APIs, maintenance and
-restart consistency. Scripts manage their own processes and retain evidence in
-the printed output directory.
+| Unit & integration tests | `go test ./...` |
+| Race detector verification | `go test -race ./internal/... ./sdk/go/...` |
+| Static analysis | `go vet ./...` |
+| Python SDK tests | `pytest sdk/python` |
 
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 

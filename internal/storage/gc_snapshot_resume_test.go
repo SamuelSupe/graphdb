@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 )
@@ -28,11 +26,7 @@ func TestLocalGCResumesSnapshotGroupsAcrossPages(t *testing.T) {
 			dryRun := tt.dryRun
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			files, err := OpenFileStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer files.Close()
+			files := NewMemoryStore()
 			store := NewTenantStore(files, "test")
 			if _, err := store.CreateTenant(ctx, "tenant-a", TenantCreateOptions{}); err != nil {
 				t.Fatal(err)
@@ -50,14 +44,7 @@ func TestLocalGCResumesSnapshotGroupsAcrossPages(t *testing.T) {
 			want := make(map[string]bool)
 			put := func(key string) {
 				t.Helper()
-				name, err := files.path(key)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := os.MkdirAll(filepath.Dir(name), 0755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(name, []byte("snapshot fixture"), 0600); err != nil {
+				if err := files.Put(ctx, key, []byte("snapshot fixture")); err != nil {
 					t.Fatal(err)
 				}
 			}

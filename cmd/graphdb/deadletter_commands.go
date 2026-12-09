@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 func deadLetters(ctx context.Context, args []string, store *storage.TenantStore) error {

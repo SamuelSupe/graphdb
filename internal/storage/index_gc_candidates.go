@@ -35,9 +35,8 @@ func (q *indexGCCandidateQueue) initLocked() {
 	}
 }
 
-func (s *TenantStore) indexCandidateGCEnabled(ctx context.Context) bool {
-	files := s.localFileStore()
-	return files != nil && !s.ReplicationMode && !IsReplicatedContext(ctx) && !files.replicatedWrites.Load()
+func (s *TenantStore) indexCandidateGCEnabled(_ context.Context) bool {
+	return true
 }
 
 // enqueueObsoleteIndexObjects is called only after the mutable catalog CAS

@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/ingest"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/ingest"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -137,7 +137,7 @@ func (s *TenantStore) publishIngestBatch(
 		version:     manifest.Version,
 		manifest:    manifest,
 	}
-	if s.localFileStore() != nil && s.enqueueLocalIngestIndexUpdate(ctx, tenantID, indexWork, true) {
+	if s.enqueueLocalIngestIndexUpdate(ctx, tenantID, indexWork, true) {
 		// The WAL and manifest are already durable. Index failures cannot undo
 		// acceptance or publication; reads retain their version-checked fallback.
 		return nil, nil
@@ -177,24 +177,31 @@ func (s *TenantStore) preparedIngestPublished(
 	ctx context.Context,
 	tenantID string,
 	prepared IngestPreparedRequest,
-) (bool, error) {
+) (published bool, staleUnpublished bool, err error) {
 	if prepared.FlushID == "" || prepared.FinalVersion < prepared.BaseVersion {
-		return false, fmt.Errorf("%w: invalid prepared flush identity", ErrIngestRepairRequired)
+		return false, false, fmt.Errorf("%w: invalid prepared flush identity", ErrIngestRepairRequired)
+	}
+	// A prepared no-op/isolated-failure cohort with no graph commit has no
+	// manifest publication to verify (including at version 0 or <= SnapshotVersion).
+	if prepared.Commit == nil && prepared.FinalVersion == prepared.BaseVersion {
+		return true, false, nil
 	}
 	manifest, _, err := s.getManifest(ctx, tenantID)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if manifest.Version == prepared.BaseVersion && manifest.HeadCommitID == prepared.BaseHeadCommitID {
-		return false, nil
+		return false, false, nil
 	}
 	if manifest.Version == prepared.FinalVersion && manifest.HeadCommitID == prepared.FinalHeadCommitID {
-		return true, nil
+		return true, false, nil
 	}
-	if manifest.Version <= prepared.FinalVersion {
-		return false, fmt.Errorf(
-			"%w: manifest is neither the prepared base nor final state",
+	if manifest.Version < prepared.BaseVersion {
+		return false, false, fmt.Errorf(
+			"%w: manifest version %d regressed below prepared base %d",
 			ErrIngestRepairRequired,
+			manifest.Version,
+			prepared.BaseVersion,
 		)
 	}
 
@@ -204,22 +211,27 @@ func (s *TenantStore) preparedIngestPublished(
 		targetVersion = prepared.Commit.Version
 		targetCommitID = prepared.Commit.ID
 	}
-	published, decisive, err := s.directCommitPreparedPublished(ctx, tenantID, DirectCommitRecord{
+	pub, decisive, err := s.directCommitPreparedPublished(ctx, tenantID, DirectCommitRecord{
 		Result: CommitResult{Manifest: Manifest{
 			Version:      targetVersion,
 			HeadCommitID: targetCommitID,
 		}},
 	})
 	if err != nil {
-		return false, fmt.Errorf("%w: %v", ErrIngestRepairRequired, err)
+		return false, false, fmt.Errorf("%w: %v", ErrIngestRepairRequired, err)
 	}
-	if !decisive || !published {
-		return false, fmt.Errorf(
-			"%w: prepared flush is not present in the current manifest history",
+	if !decisive {
+		return false, false, fmt.Errorf(
+			"%w: prepared flush is not verifiable in the current manifest history",
 			ErrIngestRepairRequired,
 		)
 	}
-	return true, nil
+	if pub {
+		return true, false, nil
+	}
+	// Decisively proven NEVER published (another writer committed a different commit
+	// at or before targetVersion during writer failover): safe to re-plan against head.
+	return false, true, nil
 }
 
 func (s *TenantStore) preparedIngestBatchPlans(

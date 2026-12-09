@@ -8,24 +8,12 @@ import (
 
 func TestIngestReceiptRetentionConfigPersistsAcrossRestart(t *testing.T) {
 	ctx := context.Background()
-	root := t.TempDir()
-	files, err := OpenFileStore(root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	age := int64(86400)
 	if _, err := store.PutTenantConfig(ctx, "tenant-a", TenantConfig{Maintenance: TenantMaintenanceConfig{IngestReceiptMaxAgeSeconds: &age}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := files.Close(); err != nil {
-		t.Fatal(err)
-	}
-	files, err = OpenFileStore(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
 	store = NewTenantStore(files, "test")
 	config, configured, err := store.GetTenantConfig(ctx, "tenant-a")
 	if err != nil || !configured || config.Maintenance.IngestReceiptMaxAgeSeconds == nil || *config.Maintenance.IngestReceiptMaxAgeSeconds != age {

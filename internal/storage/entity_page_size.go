@@ -1,6 +1,6 @@
 package storage
 
-import "github.com/SamuelSupe/graphdb/v2/internal/graph"
+import "github.com/SamuelSupe/graphdb/v3/internal/graph"
 
 func estimateEntityPageBytes(page EntityPageData) int64 {
 	size := int64(128 + len(page.TenantID) + len(page.Shard))

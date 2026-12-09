@@ -66,10 +66,17 @@ func taskProgressTotal(taskType string) int {
 var (
 	sharedStoreTaskHeartbeatInterval = time.Minute
 	errTaskHeartbeatStop             = errors.New("task heartbeat stopped")
+	errTaskHeartbeatRemoteCancel     = errors.New("task remotely canceled or superseded")
 )
 
+type taskHeartbeatActiveKey struct{}
+
 func (s *TenantStore) startTaskHeartbeat(ctx context.Context, task Task) func() {
-	if s.localFileStore() != nil || s.ReplicationMode || task.OwnerID == "" {
+	return s.startTaskHeartbeatWithCancel(ctx, nil, task)
+}
+
+func (s *TenantStore) startTaskHeartbeatWithCancel(ctx context.Context, cancelRun context.CancelFunc, task Task) func() {
+	if task.OwnerID == "" {
 		return func() {}
 	}
 	interval := sharedStoreTaskHeartbeatInterval
@@ -90,7 +97,7 @@ func (s *TenantStore) startTaskHeartbeat(ctx context.Context, task Task) func() 
 				writeCtx, writeCancel := s.taskPersistenceContext(hbCtx)
 				_, err := s.mutateTask(writeCtx, task.TenantID, task.ID, func(current *Task) error {
 					if taskTerminal(current.Status) || current.OwnerID != task.OwnerID {
-						return errTaskHeartbeatStop
+						return errTaskHeartbeatRemoteCancel
 					}
 					current.UpdatedAt = time.Now().UTC()
 					return nil
@@ -100,7 +107,7 @@ func (s *TenantStore) startTaskHeartbeat(ctx context.Context, task Task) func() 
 						if rebound, bindErr := s.rebindCurrentWriterFence(writeCtx, task.TenantID); bindErr == nil {
 							_, err = s.mutateTask(rebound, task.TenantID, task.ID, func(current *Task) error {
 								if taskTerminal(current.Status) || current.OwnerID != task.OwnerID {
-									return errTaskHeartbeatStop
+									return errTaskHeartbeatRemoteCancel
 								}
 								current.UpdatedAt = time.Now().UTC()
 								return nil
@@ -109,6 +116,12 @@ func (s *TenantStore) startTaskHeartbeat(ctx context.Context, task Task) func() 
 					}
 				}
 				writeCancel()
+				if errors.Is(err, errTaskHeartbeatRemoteCancel) {
+					if cancelRun != nil {
+						cancelRun()
+					}
+					return
+				}
 				if errors.Is(err, errTaskHeartbeatStop) {
 					return
 				}

@@ -5,8 +5,8 @@ import (
 	"errors"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/admission"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/admission"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -15,12 +15,6 @@ func (s *TenantStore) CheckWriteBackpressure(ctx context.Context, tenantID strin
 }
 
 func (s *TenantStore) checkWriteBackpressure(ctx context.Context, tenantID string, authoritative bool) (err error) {
-	if IsReplicatedContext(ctx) {
-		return nil
-	}
-	if err := s.checkDiskSpace(ctx, 0, false); err != nil {
-		return err
-	}
 	return s.checkWriteBackpressureWithOptions(ctx, tenantID, authoritative, writeBackpressureCheckOptions{})
 }
 
@@ -30,12 +24,6 @@ type writeBackpressureCheckOptions struct {
 }
 
 func (s *TenantStore) checkAcceptedWALBackpressure(ctx context.Context, tenantID string, authoritative bool) error {
-	if IsReplicatedContext(ctx) {
-		return nil
-	}
-	if err := s.checkDiskSpace(ctx, 0, true); err != nil {
-		return err
-	}
 	return s.checkWriteBackpressureWithOptions(ctx, tenantID, authoritative, writeBackpressureCheckOptions{
 		ignoreCASConflicts: false,
 		checkMaintenance:   true,
@@ -124,7 +112,10 @@ func (s *TenantStore) checkWriteBackpressureWithOptions(
 			attribute.Bool("graphdb.write_backpressure.index_rebuild_running", true),
 			attribute.String("graphdb.write_backpressure.index_rebuild_task_id", taskID),
 		)
-		if s.localFileStore() == nil || s.ReplicationMode {
+		s.indexUpdateMu.Lock()
+		onlineMaint := s.localIndexMaintenance[tenantID] > 0
+		s.indexUpdateMu.Unlock()
+		if !onlineMaint {
 			reasons = append(reasons, BackpressureReason{
 				Code:    "index_rebuild_running",
 				Current: 1,
@@ -228,8 +219,8 @@ func (s *TenantStore) objectStoreBackpressureError(err error) error {
 }
 
 func (s *TenantStore) checkQuotaAfterApply(ctx context.Context, tenantID string, previous *graph.Graph, next *graph.Graph) error {
-	_, replicated := ctx.Value(replicatedBackpressureKey{}).(BackpressureConfig)
-	if (s.Backpressure == nil && !replicated) || next == nil {
+	_ = previous
+	if s.Backpressure == nil || next == nil {
 		return nil
 	}
 	config, err := s.effectiveBackpressureConfig(ctx, tenantID)

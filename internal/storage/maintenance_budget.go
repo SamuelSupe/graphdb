@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 	"go.opentelemetry.io/otel/attribute"
 	"golang.org/x/sync/semaphore"
 )
@@ -35,7 +35,7 @@ func maintenanceGraphBytes(g *graph.Graph) int64 {
 // Estimates bound overlapping builds, not process RSS. One oversized build may
 // run alone so a tenant larger than the budget can still compact and recover.
 func (s *TenantStore) admitMaintenance(ctx context.Context, bytes int64) (context.Context, func(), error) {
-	if s.localFileStore() == nil || ctx.Value(maintenanceBudgetKey{}) == s {
+	if ctx.Value(maintenanceBudgetKey{}) == s {
 		return ctx, func() {}, nil
 	}
 	started := time.Now()

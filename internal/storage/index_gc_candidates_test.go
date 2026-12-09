@@ -10,13 +10,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 // Exercise actual publication and file deletion while making any fallback to
 // historical directory enumeration visible to these targeted-GC tests.
 type indexCandidateTestStore struct {
-	*FileStore
+	*MemoryStore
 	denyList       atomic.Bool
 	listCalls      atomic.Int64
 	failCatalog    atomic.Bool
@@ -25,14 +25,14 @@ type indexCandidateTestStore struct {
 	beforeDelete   func(context.Context, string) error
 }
 
-func (s *indexCandidateTestStore) UnwrapObjectStore() ObjectStore { return s.FileStore }
+func (s *indexCandidateTestStore) UnwrapObjectStore() ObjectStore { return s.MemoryStore }
 
 func (s *indexCandidateTestStore) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
 	if s.denyList.Load() {
 		s.listCalls.Add(1)
 		return nil, errors.New("targeted GC attempted a directory listing")
 	}
-	return s.FileStore.List(ctx, prefix)
+	return s.MemoryStore.List(ctx, prefix)
 }
 
 func (s *indexCandidateTestStore) ListPage(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, string, error) {
@@ -40,14 +40,14 @@ func (s *indexCandidateTestStore) ListPage(ctx context.Context, prefix, after st
 		s.listCalls.Add(1)
 		return nil, "", errors.New("targeted GC attempted a paged directory listing")
 	}
-	return s.FileStore.ListPage(ctx, prefix, after, limit)
+	return s.MemoryStore.ListPage(ctx, prefix, after, limit)
 }
 
 func (s *indexCandidateTestStore) PutConditional(ctx context.Context, key string, data []byte, condition PutCondition) (ObjectMeta, error) {
 	if key == s.catalogKey && s.failCatalog.Load() {
 		return ObjectMeta{}, ErrConflict
 	}
-	return s.FileStore.PutConditional(ctx, key, data, condition)
+	return s.MemoryStore.PutConditional(ctx, key, data, condition)
 }
 
 func (s *indexCandidateTestStore) Delete(ctx context.Context, key string) error {
@@ -63,7 +63,7 @@ func (s *indexCandidateTestStore) DeleteConditional(ctx context.Context, key str
 			return err
 		}
 	}
-	return s.FileStore.DeleteConditional(ctx, key, condition)
+	return s.MemoryStore.DeleteConditional(ctx, key, condition)
 }
 
 func indexCandidateFixture(t *testing.T) (context.Context, *TenantStore, *indexCandidateTestStore, IndexCatalog) {
@@ -75,12 +75,8 @@ func indexCandidateFixtureWithLayout(t *testing.T, flat bool) (context.Context, 
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = files.Close() })
-	objects := &indexCandidateTestStore{FileStore: files, catalogKey: "test/tenants/tenant-a/indexes/catalog.parquet"}
+	files := NewMemoryStore()
+	objects := &indexCandidateTestStore{MemoryStore: files, catalogKey: "test/tenants/tenant-a/indexes/catalog.parquet"}
 	store := NewTenantStore(objects, "test")
 	t.Cleanup(func() { _ = store.ShutdownTasks(context.Background()) })
 	store.WriteIndexFlatLayout = flat
@@ -555,27 +551,15 @@ func TestIndexCandidateGCUnsortedPagesKeepCrossSpecReferences(t *testing.T) {
 	}
 }
 
-func TestIndexCandidateGCOnlyQueuesLocalNonReplicatedStores(t *testing.T) {
-	ctx, store, files, _ := indexCandidateFixture(t)
-	previous := IndexCatalog{Version: 1, EntityPages: []EntityPageSpec{{Objects: []IndexObject{{Key: store.parquetEntityPageVersionKey("tenant-a", 1, "retired")}}}}}
-	current := IndexCatalog{Version: 2}
-	store.ReplicationMode = true
-	store.enqueueObsoleteIndexObjects(ctx, "tenant-a", previous, current)
-	if len(store.PendingIndexGCTenants()) != 0 {
-		t.Fatal("replicated tenant store admitted nondeterministic cleanup hints")
-	}
-	store.ReplicationMode = false
-	files.replicatedWrites.Store(true)
-	store.enqueueObsoleteIndexObjects(ctx, "tenant-a", previous, current)
-	files.replicatedWrites.Store(false)
-	if len(store.PendingIndexGCTenants()) != 0 {
-		t.Fatal("replicated file store admitted nondeterministic cleanup hints")
-	}
+func TestIndexCandidateGCQueuesObsoleteObjectsOnObjectStore(t *testing.T) {
+	ctx := context.Background()
 	remote := NewTenantStore(NewMemoryStore(), "test")
 	defer remote.ShutdownTasks(context.Background())
+	previous := IndexCatalog{Version: 1, EntityPages: []EntityPageSpec{{Objects: []IndexObject{{Key: remote.parquetEntityPageVersionKey("tenant-a", 1, "retired")}}}}}
+	current := IndexCatalog{Version: 2}
 	remote.enqueueObsoleteIndexObjects(ctx, "tenant-a", previous, current)
-	if len(remote.PendingIndexGCTenants()) != 0 {
-		t.Fatal("non-local store admitted local cleanup hints")
+	if len(remote.PendingIndexGCTenants()) != 1 {
+		t.Fatalf("expected obsolete index candidate queued on object store, got %v", remote.PendingIndexGCTenants())
 	}
 }
 
@@ -583,12 +567,7 @@ func BenchmarkIndexCandidateEnqueueLargeCatalog(b *testing.B) {
 	for _, pages := range []int{1024, 16384} {
 		b.Run(fmt.Sprintf("entity_pages_%d", pages), func(b *testing.B) {
 			ctx := context.Background()
-			files, err := OpenFileStore(b.TempDir())
-			if err != nil {
-				b.Fatal(err)
-			}
-			b.Cleanup(func() { _ = files.Close() })
-			store := NewTenantStore(files, "test")
+			store := NewTenantStore(NewMemoryStore(), "test")
 			b.Cleanup(func() { _ = store.ShutdownTasks(context.Background()) })
 			previous := IndexCatalog{Version: 1, TenantID: "tenant-a", EntityPages: make([]EntityPageSpec, pages)}
 			for i := range previous.EntityPages {

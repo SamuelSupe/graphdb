@@ -3,11 +3,13 @@ package maintenance
 import (
 	"context"
 	"errors"
+	"fmt"
+	"runtime/debug"
 	"sort"
 	"sync"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 const (
@@ -199,7 +201,13 @@ func (s *Runner) runIndexCandidateGCWorker(ctx context.Context, jobs <-chan stri
 	}
 }
 
-func (s *Runner) runIndexCandidateGCTenant(ctx context.Context, tenant string) (storage.IndexCandidateGCReport, error, string) {
+func (s *Runner) runIndexCandidateGCTenant(ctx context.Context, tenant string) (report storage.IndexCandidateGCReport, err error, skipped string) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v", r)
+			s.auditError("maintenance_index_candidate_gc_panic", tenant, err, map[string]any{"stack": string(debug.Stack())})
+		}
+	}()
 	started := time.Now()
 	ctx, release, err := s.Store.TryAcquireMaintenanceContext(ctx, tenant)
 	if err != nil {
@@ -209,7 +217,7 @@ func (s *Runner) runIndexCandidateGCTenant(ctx context.Context, tenant string) (
 		return storage.IndexCandidateGCReport{}, err, ""
 	}
 	defer release()
-	report, err := s.Store.RunIndexCandidateGC(ctx, tenant, storage.GCOptions{
+	report, err = s.Store.RunIndexCandidateGC(ctx, tenant, storage.GCOptions{
 		CleanupIndexOrphans: true,
 		MaxDeletes:          maintenanceIndexCandidateGCMaxDeletes,
 		MaxDuration:         maintenanceGCRunBudget,

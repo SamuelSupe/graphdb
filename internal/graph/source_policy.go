@@ -230,6 +230,10 @@ func (idx *sourcePolicyIndex) fieldPriorityFor(source, kind, field string) (int,
 }
 
 func ApplySourcePolicy(mutations Mutations, policy SourcePolicy) (Mutations, ApplyReport, error) {
+	return ApplySourcePolicyWithKindResolver(mutations, policy, nil)
+}
+
+func ApplySourcePolicyWithKindResolver(mutations Mutations, policy SourcePolicy, resolveKind func(id string) string) (Mutations, ApplyReport, error) {
 	if len(mutations.UpsertEntities) == 0 && len(mutations.ConditionalEntities) == 0 && len(mutations.SplitEntities) == 0 && len(mutations.UpsertEdges) == 0 && len(mutations.DeleteEdgeRequests) == 0 &&
 		len(mutations.DeleteEntityRequests) == 0 && len(mutations.MarkSourceStale) == 0 {
 		return mutations, ApplyReport{}, nil
@@ -245,15 +249,28 @@ func ApplySourcePolicy(mutations Mutations, policy SourcePolicy) (Mutations, App
 	}
 	idx := newSourcePolicyIndex(policy)
 	report := ApplyReport{}
+	upsertKinds := make(map[string]string, len(mutations.UpsertEntities))
 	for i := range mutations.UpsertEntities {
 		mutations.UpsertEntities[i].FieldSources = nil
 		applyPolicyToEntityIndexed(&mutations.UpsertEntities[i], idx)
 		report.Suppressed = append(report.Suppressed, applyFieldAliasesToEntityIndexed(&mutations.UpsertEntities[i], idx)...)
 		applyFieldPrioritiesToEntity(&mutations.UpsertEntities[i], idx)
+		if mutations.UpsertEntities[i].ID != "" && mutations.UpsertEntities[i].Kind != "" {
+			upsertKinds[mutations.UpsertEntities[i].ID] = mutations.UpsertEntities[i].Kind
+		}
 	}
 	mutations.ConditionalEntities = append([]ConditionalEntityMutation(nil), mutations.ConditionalEntities...)
 	for i := range mutations.ConditionalEntities {
-		applyPolicyToConditionalEntity(&mutations.ConditionalEntities[i], idx)
+		kindResolver := func(id string) string {
+			if k := upsertKinds[id]; k != "" {
+				return k
+			}
+			if resolveKind != nil {
+				return resolveKind(id)
+			}
+			return ""
+		}
+		applyPolicyToConditionalEntity(&mutations.ConditionalEntities[i], idx, kindResolver)
 	}
 	for i := range mutations.SplitEntities {
 		for j := range mutations.SplitEntities[i].Entities {
@@ -348,22 +365,42 @@ func applyPolicyToSourceStale(request *SourceStaleRequest, idx *sourcePolicyInde
 	request.SourceRank = idx.priorityFor(request.Source)
 }
 
-func applyPolicyToConditionalEntity(mutation *ConditionalEntityMutation, idx *sourcePolicyIndex) {
+func applyPolicyToConditionalEntity(mutation *ConditionalEntityMutation, idx *sourcePolicyIndex, resolveKind func(string) string) {
 	mutation.Source = strings.TrimSpace(mutation.Source)
 	mutation.Kind = strings.TrimSpace(mutation.Kind)
 	if mutation.Source != "" {
 		mutation.SourceRank = idx.priorityFor(mutation.Source)
 	}
-	aliases := idx.aliasesFor(mutation.Source, mutation.Kind)
+	effectiveKind := mutation.Kind
+	if effectiveKind == "" && resolveKind != nil && mutation.ID != "" {
+		effectiveKind = strings.TrimSpace(resolveKind(strings.TrimSpace(mutation.ID)))
+	}
+	aliases := idx.aliasesFor(mutation.Source, effectiveKind)
 	if len(aliases) > 0 {
 		if len(mutation.SetFields) > 0 {
 			rewritten := make(Fields, len(mutation.SetFields))
-			for field, value := range mutation.SetFields {
+			// Sort field keys so competing aliases mapping to the same canonical field
+			// resolve deterministically across Go map iterations (canonical field wins first,
+			// then lexicographically smallest alias).
+			keys := make([]string, 0, len(mutation.SetFields))
+			for field := range mutation.SetFields {
+				keys = append(keys, field)
+			}
+			sort.Strings(keys)
+			for _, field := range keys {
+				value := mutation.SetFields[field]
 				canonical := field
 				if mapped, ok := aliases[field]; ok && mapped != "" {
 					canonical = mapped
 				}
-				if _, exists := mutation.SetFields[canonical]; !exists || canonical == field {
+				if canonical == field {
+					rewritten[canonical] = value
+					continue
+				}
+				if _, explicitCanonical := mutation.SetFields[canonical]; explicitCanonical {
+					continue
+				}
+				if _, alreadyMapped := rewritten[canonical]; !alreadyMapped {
 					rewritten[canonical] = value
 				}
 			}
@@ -383,7 +420,7 @@ func applyPolicyToConditionalEntity(mutation *ConditionalEntityMutation, idx *so
 	mutation.FieldPriorities = nil
 	if mutation.Source != "" && len(mutation.SetFields) > 0 {
 		for field := range mutation.SetFields {
-			if p, ok := idx.fieldPriorityFor(mutation.Source, mutation.Kind, field); ok {
+			if p, ok := idx.fieldPriorityFor(mutation.Source, effectiveKind, field); ok {
 				if mutation.FieldPriorities == nil {
 					mutation.FieldPriorities = make(map[string]int, len(mutation.SetFields))
 				}

@@ -1,6 +1,6 @@
 package query
 
-import "github.com/SamuelSupe/graphdb/v2/internal/graph"
+import "github.com/SamuelSupe/graphdb/v3/internal/graph"
 
 func (b *budget) allowsEntity(entity graph.Entity) bool {
 	return b == nil || b.entityPredicate == nil || b.entityPredicate(entity)
@@ -21,7 +21,7 @@ func executeMatch(g *graph.Graph, request Request, plan Plan, cursor cursorState
 	if canPageMatchEarly(request) {
 		return executeMatchPage(g, request, plan, cursor, budget)
 	}
-	bounded := canBuildBoundedMatchPage(request, cursor)
+	bounded := canBuildBoundedMatchPage(g.Version, request, cursor)
 	if bounded && plan.Strategy == "kind-scan" && !lazyExecution(g, budget) {
 		return executeBoundedMatchPageByKindScan(g, request, plan, cursor, budget)
 	}
@@ -81,8 +81,12 @@ func executeMatch(g *graph.Graph, request Request, plan Plan, cursor cursorState
 	return buildResponse(g.Version, results, request, cursor, budget)
 }
 
-func canBuildBoundedMatchPage(request Request, cursor cursorState) bool {
-	hasBoundedCursor := cursor.After == "" || cursor.Offset > 0
+func canBuildBoundedMatchPage(version int64, request Request, cursor cursorState) bool {
+	// Bounded top-K keeping (cursor.Offset + limit + 1) rows is only exact when
+	// there is no After cursor or the graph version matches the version that
+	// emitted the cursor (immutable snapshot -> zero concurrent shifts).
+	hasBoundedCursor := cursor.After == "" ||
+		(cursor.Offset > 0 && cursor.Version > 0 && cursor.Version == version)
 	return !cursor.Legacy && hasBoundedCursor &&
 		(len(request.Sort) > 0 ||
 			len(request.Aggregate) > 0 ||

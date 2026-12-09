@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestIndexHealthUsesBoundedObjectPages(t *testing.T) {
@@ -59,11 +59,7 @@ func TestHealthBucketsPreserveCurrentAndLegacyShards(t *testing.T) {
 
 func BenchmarkIndexHealth10K(b *testing.B) {
 	ctx := context.Background()
-	files, err := OpenFileStore(b.TempDir())
-	if err != nil {
-		b.Fatal(err)
-	}
-	b.Cleanup(func() { files.Close() })
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "bench")
 	store.WriteEntityRecords = false
 	entities := make([]graph.Entity, 10_000)

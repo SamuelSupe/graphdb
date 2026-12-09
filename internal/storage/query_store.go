@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/query"
+	"github.com/SamuelSupe/graphdb/v3/internal/query"
 )
 
 type SavedQuery struct {

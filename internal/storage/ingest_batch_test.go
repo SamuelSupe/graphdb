@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestIngestDurableBatchPublishesOneSegmentAndManifest(t *testing.T) {
@@ -65,16 +65,9 @@ func TestConcurrentDirectIngestPreservesConflictAndReplay(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			files, err := OpenFileStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = files.Close() })
+			files := NewMemoryStore()
 			store := NewTenantStore(files, "test")
 			const tenant = "tenant-a"
-			if err := files.EnableLocalReceiptPacking(ctx, store.Prefix); err != nil {
-				t.Fatal(err)
-			}
 			a, b := ingestEntityRequest("batch-1", "host:1"), ingestEntityRequest("batch-2", "host:2")
 			tc.prepare(&a, &b)
 			type outcome struct {
@@ -465,6 +458,7 @@ func TestIngestDurableBatchPublishedHookRunsAfterManifestPublish(t *testing.T) {
 
 func TestIngestDurableBatchMergesExistingLooseTail(t *testing.T) {
 	store := NewTenantStore(NewMemoryStore(), "test")
+	defer store.ShutdownTasks(context.Background())
 	if _, err := store.Commit(context.Background(), "tenant-a", graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "host:seed", Kind: "host"}},
 	}, CommitOptions{}); err != nil {
@@ -509,6 +503,16 @@ func TestIngestDurableBatchMergesExistingLooseTail(t *testing.T) {
 	if loadedManifest.Version != 3 || loaded.Entities.Len() != 3 {
 		t.Fatalf("reloaded graph/manifest = %d entities, version %d", loaded.Entities.Len(), loadedManifest.Version)
 	}
+	store.indexUpdateMu.Lock()
+	indexDone := store.indexUpdateTails["tenant-a"]
+	store.indexUpdateMu.Unlock()
+	if indexDone != nil {
+		select {
+		case <-indexDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("background index update did not catch up")
+		}
+	}
 	catalog, err := reloaded.GetIndexCatalog(context.Background(), "tenant-a")
 	if err != nil || catalog.Version != manifest.Version {
 		t.Fatalf("batch index version = %d, want %d: %v", catalog.Version, manifest.Version, err)
@@ -529,11 +533,7 @@ func TestIngestDurableBatchMergesExistingLooseTail(t *testing.T) {
 func TestLocalIngestPublishesWhileIndexesCatchUp(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { files.Close() })
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	store.WriteEntityRecords = false
 	if _, err := store.Commit(ctx, "tenant-a", indexMutations(), CommitOptions{}); err != nil {
@@ -613,13 +613,10 @@ func TestLocalMaintenanceAllowsWALPublicationAndCatchesUp(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/budget_%d", maintenanceType, byteLimit), func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 				defer cancel()
-				files, err := OpenFileStore(t.TempDir())
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer files.Close()
+				files := NewMemoryStore()
 				store := NewTenantStore(files, "test")
 				store.WriteEntityRecords = false
+				store.PipelinedIndexRebuild = true
 				store.MaxMaintenanceBytes = byteLimit
 				store.Backpressure = NewWritePressure(BackpressureConfig{})
 				defer store.ShutdownTasks(context.Background())
@@ -644,6 +641,7 @@ func TestLocalMaintenanceAllowsWALPublicationAndCatchesUp(t *testing.T) {
 				defer resume()
 				store.Objects = blocked
 				var task Task
+				var err error
 				var directDone chan struct{}
 				var directErr error
 				if maintenanceType == "direct_rebuild" {
@@ -783,11 +781,7 @@ func TestLocalMaintenanceAllowsWALPublicationAndCatchesUp(t *testing.T) {
 func TestLocalIngestByteBudgetFallsBackAfterPublishing(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { files.Close() })
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	store.MaxMaintenanceBytes = 1
 	if _, err := store.Commit(ctx, "tenant-a", indexMutations(), CommitOptions{}); err != nil {
@@ -877,11 +871,7 @@ func TestLocalIngestByteBudgetFallsBackAfterPublishing(t *testing.T) {
 func TestLocalIngestBoundsBackgroundIndexWorkAcrossTenants(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { files.Close() })
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	store.WriteEntityRecords = false
 	var objects ObjectStore = files
@@ -1826,11 +1816,7 @@ func (s *ingestBatchCountingStore) countLooseCommits(commitPrefix string, segmen
 func TestLocalShutdownCancelsPendingIncrementalIndex(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	defer store.ShutdownTasks(context.Background())
 	if _, err := store.Commit(ctx, "tenant-a", indexMutations(), CommitOptions{}); err != nil {
@@ -1868,11 +1854,7 @@ func TestLocalShutdownCancelsPendingIncrementalIndex(t *testing.T) {
 func TestLocalDirectIngestDefersOversizedIndexUpdateWithoutBlockingWriters(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	store.WriteEntityRecords = false
 	store.MaxMaintenanceBytes = 256 << 10

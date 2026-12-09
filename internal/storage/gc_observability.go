@@ -47,29 +47,19 @@ func mergeGCObjectCounts(total *GCObjectCounts, batch GCObjectCounts) {
 }
 
 func (s *TenantStore) finishGCObservation(ctx context.Context, span trace.Span, tenant string, options GCOptions, report *GCReport, changes *gcFileChanges, started time.Time, err error) {
-	status, index := "completed", 0
+	status := "completed"
 	switch {
 	case err != nil:
-		status, index = "error", 2
+		status = "error"
 	case options.DryRun:
-		status, index = "dry_run", 3
+		status = "dry_run"
 	case report.Checkpoint.Paused:
-		status, index = "paused", 1
+		status = "paused"
 	}
 	report.FileChanges = GCFileChanges{DeletedFiles: changes.files.Load(), DeletedDirectories: changes.directories.Load()}
-	if !IsReplicatedContext(ctx) {
-		report.ReadViews = s.gcReadViewDiagnostics(tenant)
-	}
+	report.ReadViews = s.gcReadViewDiagnostics(tenant)
 	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
 		report.TraceID = sc.TraceID().String()
-	}
-	if files := s.localFileStore(); files != nil {
-		files.inodes.gcRuns[index].Add(1)
-		for k, kind := range inodeKinds {
-			for o, outcome := range gcObjectOutcomes {
-				files.inodes.gcObjects[k][o].Add(uint64(report.Checkpoint.ObjectsByKind[kind][outcome]))
-			}
-		}
 	}
 	span.SetAttributes(
 		attribute.String("graphdb.gc.result", status),

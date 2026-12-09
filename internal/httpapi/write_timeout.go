@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 	"net/http"
 	"strconv"
 	"strings"
@@ -21,7 +20,7 @@ func (s *Server) writeExecutionContext(parent context.Context, override ...*time
 		requested = override[0]
 	}
 	timeout := s.writeExecutionTimeout(requested)
-	if timeout <= 0 || storage.IsReplicatedContext(parent) {
+	if timeout <= 0 {
 		return parent, func() {}
 	}
 	return context.WithTimeout(parent, timeout)

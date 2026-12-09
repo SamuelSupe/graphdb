@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func receiptGCFixture(batch string, finished time.Time) IngestBatchRecord {
@@ -35,7 +35,7 @@ func putReceiptGCCollectorStatus(t *testing.T, store *TenantStore, record Ingest
 func TestIngestReceiptGCExpiresOnlyCompletedSuccess(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)
-	gcCtx := ReplicatedContext(ctx, "receipt-gc", now)
+	gcCtx := WithMutationTime(ctx, now)
 	store := NewTenantStore(NewMemoryStore(), "test")
 	old := now.Add(-2 * time.Hour)
 	cases := []struct {
@@ -138,11 +138,7 @@ func TestIngestReceiptGCExpiresOnlyCompletedSuccess(t *testing.T) {
 
 func TestIngestReceiptGCPreservesReplayAndStatusWithinRetention(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	request := ingestEntityRequest("retained", "host:retained")
 	request.IdempotencyKey = "retained-idem"
@@ -218,11 +214,7 @@ func TestIngestReceiptGCBudgetAndDryRun(t *testing.T) {
 			ctx := context.Background()
 			var objects ObjectStore = NewMemoryStore()
 			if local {
-				files, err := OpenFileStore(t.TempDir())
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer files.Close()
+				files := NewMemoryStore()
 				objects = files
 			}
 			store := NewTenantStore(objects, "test")
@@ -498,14 +490,7 @@ func TestPackedLocalReceiptsReclaimedByReceiptGCWithAndWithoutHints(t *testing.T
 		}
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
-			files, err := OpenFileStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer files.Close()
-			if err := files.EnableLocalReceiptPacking(ctx, "graphdb"); err != nil {
-				t.Fatal(err)
-			}
+			files := NewMemoryStore()
 			store := NewTenantStore(files, "graphdb")
 			defer store.ShutdownTasks(ctx)
 
@@ -519,10 +504,10 @@ func TestPackedLocalReceiptsReclaimedByReceiptGCWithAndWithoutHints(t *testing.T
 				Source: "agent", CollectorID: "collector-b", BatchID: "fresh-batch", IdempotencyKey: "fresh-idem",
 				Items: []IngestItem{{Entity: &graph.Entity{ID: "host:fresh", Kind: "host"}}},
 			}
-			if _, err := store.Ingest(ReplicatedContext(ctx, "old", oldAt), "tenant-a", expiredReq); err != nil {
+			if _, err := store.Ingest(WithMutationTime(ctx, oldAt), "tenant-a", expiredReq); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := store.Ingest(ReplicatedContext(ctx, "fresh", freshAt), "tenant-a", freshReq); err != nil {
+			if _, err := store.Ingest(WithMutationTime(ctx, freshAt), "tenant-a", freshReq); err != nil {
 				t.Fatal(err)
 			}
 			// Re-run GC on the current time so cutoff is now - 12h.

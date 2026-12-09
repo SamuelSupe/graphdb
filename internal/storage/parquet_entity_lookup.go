@@ -3,9 +3,8 @@ package storage
 import (
 	"context"
 	"errors"
-	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func (l *PersistedIndexLookup) getEntityByIDFromParquetPage(ctx context.Context, id string, fields []string, spec EntityPageSpec) (graph.Entity, bool, error) {
@@ -133,25 +132,6 @@ func (s *TenantStore) withParquetEntityPageObject(ctx context.Context, tenantID 
 	}
 	if traceStats != nil {
 		traceStats.decodedCacheMisses++
-	}
-	if exclusiveFileStore(s.Objects) != nil {
-		cacheKey := ""
-		if spec.ContentHash != "" && spec.SchemaHash != "" && key != "" {
-			cacheKey = s.entityPageObjectCacheKey(tenantID, version, key, spec.ContentHash, spec.SchemaHash)
-		}
-		entry, available, readable, err := s.entityPageCache.load(ctx, cacheKey, true, func() (cachedEntityPage, bool, bool, error) {
-			loaded, loadErr := s.loadLocalEntityPage(ctx, tenantID, version, spec, EntityScanOptions{}, scanCursor{})
-			if loadErr != nil || !loaded.available {
-				return cachedEntityPage{}, loaded.available, false, loadErr
-			}
-			loaded.page.logicalContentHash = entityPageContentHash(loaded.page)
-			valid := entityPageReadable(loaded.page, tenantID, version, spec)
-			return cachedEntityPage{page: loaded.page, validatedAt: time.Now()}, true, valid, nil
-		})
-		if err != nil || !available {
-			return available, err
-		}
-		return true, visit(entry.page, entry.etag, readable)
 	}
 	data, meta, ok, cached, err := s.loadParquetEntityPageObjectBytes(ctx, tenantID, version, spec)
 	if err != nil || !ok {

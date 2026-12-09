@@ -267,7 +267,7 @@ func (s *IngestService) flushTenantGroup(items []*ingestPending) []*ingestPendin
 				}
 				terminalResults[index] = result
 			}
-			if retryItems, appendErr := s.appendTerminalBatchPending(items, terminalResults); appendErr != nil {
+			if retryItems, appendErr := s.appendTerminalBatchPendingWithOptions(items, terminalResults, errors.Is(err, errIngestGenerationFenced)); appendErr != nil {
 				flushErr = appendErr
 				s.recordError(appendErr)
 				for _, retry := range retryItems {

@@ -217,14 +217,24 @@ func TestRequiredMissingManifestStillCreatesErrorSpan(t *testing.T) {
 	ctx := context.Background()
 	objects := NewMemoryStore()
 	store := NewTenantStore(NewMeteredObjectStore(objects, nil, nil), "test")
-	if _, err := store.InitTenant(ctx, "tenant-a"); err != nil { t.Fatal(err) }
-	if _, err := store.Compact(ctx, "tenant-a"); err != nil { t.Fatal(err) }
-	if err := objects.Delete(ctx, store.manifestKey("tenant-a")); err != nil { t.Fatal(err) }
+	if _, err := store.InitTenant(ctx, "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Compact(ctx, "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := objects.Delete(ctx, store.manifestKey("tenant-a")); err != nil {
+		t.Fatal(err)
+	}
 	recorder := installStorageSpanRecorder(t)
 	_, _, err := store.getManifest(ctx, "tenant-a")
-	if !errors.Is(err, errMissingGraphManifest) { t.Fatalf("missing manifest: %v", err) }
+	if !errors.Is(err, errMissingGraphManifest) {
+		t.Fatalf("missing manifest: %v", err)
+	}
 	span := requireStorageSpan(t, recorder.Ended(), "graphdb.storage.read_manifest")
-	if span.Status().Code != codes.Error { t.Fatal("required manifest failure was hidden") }
+	if span.Status().Code != codes.Error {
+		t.Fatal("required manifest failure was hidden")
+	}
 }
 
 func TestObjectKeyTenantAndKind(t *testing.T) {

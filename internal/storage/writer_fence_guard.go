@@ -6,7 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/lease"
+	"github.com/SamuelSupe/graphdb/v3/internal/coord"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/lease"
 )
 
 type writerFenceContextKey struct{}
@@ -25,8 +26,8 @@ type writerFenceRef struct {
 }
 
 type tenantGenerationRef struct {
-	fenceEpoch int64
-	protected  bool
+	lifecycleGen   int64
+	manifestExists bool
 }
 
 func (s *TenantStore) prepareTenantWrite(ctx context.Context, tenantID string) (writerFenceRef, error) {
@@ -68,7 +69,16 @@ func (s *TenantStore) rebindCurrentWriterFence(ctx context.Context, tenantID str
 			epoch:   lease.FenceEpoch,
 		},
 	}
-	return context.WithValue(ctx, writerFenceContextKey{}, bound), nil
+	ctx = context.WithValue(ctx, writerFenceContextKey{}, bound)
+	if s.coordStore() != nil {
+		ctx = coord.WithFenceCheck(ctx, coord.FenceCheck{
+			Namespace:  coord.TenantLeaseNamespace(s.Prefix, tenantID),
+			OwnerID:    lease.OwnerID,
+			FenceToken: lease.FenceToken,
+			FenceEpoch: lease.FenceEpoch,
+		})
+	}
+	return ctx, nil
 }
 
 func (s *TenantStore) acquireAndBindWriterFence(ctx context.Context, tenantID string) (context.Context, error) {
@@ -102,28 +112,84 @@ func (s *TenantStore) putTenantConditionalIfBound(ctx context.Context, tenantID 
 	return s.putTenantGenerationConditional(ctx, tenantID, key, data, condition)
 }
 
-func (s *TenantStore) writerFenceStillCurrent(ctx context.Context, tenantID string, expected writerFenceRef) error {
+func (s *TenantStore) fetchCurrentWriterLease(ctx context.Context, tenantID string, expected writerFenceRef) (WriterLease, ObjectMeta, error) {
 	key := s.writerLeaseKey(tenantID)
-	if s.localFileStore() == nil {
-		s.clearWriterObjectKey(key)
-	}
-	lease, _, err := s.getWriterLease(ctx, tenantID, key)
+	s.clearWriterObjectKey(key)
+	l, meta, err := s.getWriterLease(ctx, tenantID, key)
 	if errors.Is(err, ErrNotFound) {
 		s.evictCachedWriterLeaseIfMatches(tenantID, expected)
-		return fmt.Errorf("%w: tenant %q writer fence was removed", ErrLeaseHeld, tenantID)
+		return WriterLease{}, ObjectMeta{}, fmt.Errorf("%w: tenant %q writer fence was removed", ErrLeaseHeld, tenantID)
 	}
 	if err != nil {
-		return err
+		return WriterLease{}, ObjectMeta{}, err
 	}
-	if !writerLeaseMatchesFence(lease, expected) {
+	if !writerLeaseMatchesFence(l, expected) {
 		s.evictCachedWriterLeaseIfMatches(tenantID, expected)
-		return fmt.Errorf("%w: tenant %q writer fence changed", ErrLeaseHeld, tenantID)
+		return WriterLease{}, ObjectMeta{}, fmt.Errorf("%w: tenant %q writer fence changed", ErrLeaseHeld, tenantID)
 	}
-	return nil
+	now := mutationTime(ctx)
+	if s.coordStore() != nil {
+		now = time.Now().UTC()
+	}
+	if !l.ExpiresAt.IsZero() && !now.Before(l.ExpiresAt) {
+		s.evictCachedWriterLeaseIfMatches(tenantID, expected)
+		return WriterLease{}, ObjectMeta{}, fmt.Errorf("%w: tenant %q writer fence expired", ErrLeaseHeld, tenantID)
+	}
+	return l, meta, nil
+}
+
+func (s *TenantStore) writerFenceStillCurrent(ctx context.Context, tenantID string, expected writerFenceRef) error {
+	_, _, err := s.fetchCurrentWriterLease(ctx, tenantID, expected)
+	return err
 }
 
 func (s *TenantStore) ensureBoundWriterLease(ctx context.Context, tenantID string, expected writerFenceRef) error {
-	return s.writerFenceStillCurrent(ctx, tenantID, expected)
+	l, meta, err := s.fetchCurrentWriterLease(ctx, tenantID, expected)
+	if err != nil {
+		return err
+	}
+	s.setCachedWriterLeaseIfMissingOrMatches(tenantID, expected, l, meta)
+	ttl := s.writerLeaseTTL()
+	if ttl <= 0 {
+		return nil
+	}
+	now := mutationTime(ctx)
+	if s.coordStore() != nil {
+		now = time.Now().UTC()
+	}
+	if !s.cachedWriterLeaseUsable(l, now) {
+		if cs := s.coordStore(); cs != nil {
+			ns := coord.TenantLeaseNamespace(s.Prefix, tenantID)
+			cl, renewErr := cs.RenewLease(ctx, ns, expected.ownerID, expected.token, expected.epoch, ttl)
+			if renewErr != nil {
+				if errors.Is(renewErr, coord.ErrLeaseFenced) || errors.Is(renewErr, coord.ErrLeaseHeld) {
+					s.evictCachedWriterLeaseIfMatches(tenantID, expected)
+				}
+				return translateCoordErr(renewErr)
+			}
+			next := writerLeaseFromCoord(tenantID, cl)
+			nextMeta := ObjectMeta{
+				Key:          s.writerLeaseKey(tenantID),
+				ETag:         formatLeaseETag(cl),
+				LastModified: cl.UpdatedAt,
+				Exists:       true,
+			}
+			s.setCachedWriterLeaseIfMissingOrMatches(tenantID, expected, next, nextMeta)
+			return nil
+		}
+		next := l
+		next.UpdatedAt = now
+		next.ExpiresAt = now.Add(ttl)
+		nextMeta, renewErr := s.putLease(ctx, s.writerLeaseKey(tenantID), next, meta)
+		if renewErr != nil {
+			if errors.Is(renewErr, ErrConflict) {
+				s.evictCachedWriterLeaseIfMatches(tenantID, expected)
+			}
+			return renewErr
+		}
+		s.setCachedWriterLeaseIfMissingOrMatches(tenantID, expected, next, nextMeta)
+	}
+	return nil
 }
 
 func writerLeaseMatchesFence(l WriterLease, expected writerFenceRef) bool {
@@ -134,17 +200,41 @@ func writerLeaseMatchesFence(l WriterLease, expected writerFenceRef) bool {
 	})
 }
 
+func (s *TenantStore) coordFencedControlKey(tenantID, key string) bool {
+	cs := FindCoordinatedObjectStore(s.Objects)
+	if cs == nil {
+		return false
+	}
+	tid, ok := cs.fencedTenantForControlKey(key)
+	return ok && tid == tenantID
+}
+
 func (s *TenantStore) putTenantConditional(ctx context.Context, tenantID string, key string, data []byte, condition PutCondition) (ObjectMeta, error) {
 	fence, err := s.prepareTenantWrite(ctx, tenantID)
 	if err != nil {
 		return ObjectMeta{}, err
 	}
-	if err := s.writerFenceStillCurrent(ctx, tenantID, fence); err != nil {
-		return ObjectMeta{}, err
+	atomicCoordFence := s.coordFencedControlKey(tenantID, key)
+	if atomicCoordFence {
+		// Attach RequireFence so coord.CompareAndSwap verifies the active lease
+		// atomically at the commit point — eliminating 2 redundant GetLease RTTs
+		// and skipping the pre-write before-image fetch when IfMatch/IfNoneMatch
+		// is already provided.
+		ctx = coord.WithFenceCheck(ctx, coord.FenceCheck{
+			Namespace:  coord.TenantLeaseNamespace(s.Prefix, tenantID),
+			OwnerID:    fence.ownerID,
+			FenceToken: fence.token,
+			FenceEpoch: fence.epoch,
+		})
+	} else {
+		if err := s.writerFenceStillCurrent(ctx, tenantID, fence); err != nil {
+			return ObjectMeta{}, err
+		}
 	}
 	var previous []byte
 	var previousMeta ObjectMeta
-	if !condition.IfNoneMatch {
+	needBefore := !atomicCoordFence || (!condition.IfNoneMatch && condition.IfMatch == "")
+	if needBefore && !condition.IfNoneMatch {
 		if before := condition.BeforeImage(); before != nil && before.Meta.Exists && condition.IfMatch == before.Meta.ETag {
 			previous, previousMeta = before.Data, before.Meta
 		} else {
@@ -164,15 +254,18 @@ func (s *TenantStore) putTenantConditional(ctx context.Context, tenantID string,
 	condition = condition.ClearBeforeImage()
 	meta, err := s.Objects.PutConditional(ctx, key, data, condition)
 	if err != nil {
+		if atomicCoordFence && errors.Is(err, ErrLeaseHeld) {
+			s.evictCachedWriterLeaseIfMatches(tenantID, fence)
+		}
 		return meta, err
+	}
+	if atomicCoordFence {
+		return meta, nil
 	}
 	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if err := s.writerFenceStillCurrent(checkCtx, tenantID, fence); err != nil {
 		if !errors.Is(err, ErrLeaseHeld) {
-			// A failed validation read does not establish that this write is stale.
-			// Preserve the published object; Raft must roll back the whole application.
-			recordReplicationFailure(ctx, err)
 			return ObjectMeta{}, err
 		}
 		rollbackErr := s.rollbackTenantWrite(checkCtx, key, meta, previous, previousMeta)
@@ -220,7 +313,6 @@ func (s *TenantStore) putTenantGenerationConditional(ctx context.Context, tenant
 	defer cancel()
 	if err := s.tenantGenerationStillCurrent(checkCtx, tenantID, generation); err != nil {
 		if !errors.Is(err, ErrTenantDeleted) {
-			recordReplicationFailure(ctx, err)
 			return ObjectMeta{}, err
 		}
 		rollbackErr := s.rollbackTenantWrite(checkCtx, key, meta, previous, previousMeta)
@@ -233,35 +325,40 @@ func (s *TenantStore) putTenantGenerationConditional(ctx context.Context, tenant
 }
 
 func (s *TenantStore) currentTenantGeneration(ctx context.Context, tenantID string) (tenantGenerationRef, error) {
-	manifest, meta, err := s.getManifest(ctx, tenantID)
-	if err != nil {
-		return tenantGenerationRef{}, err
-	}
-	if meta.Exists && manifest.WriterFenceEpoch > 0 {
-		return tenantGenerationRef{fenceEpoch: manifest.WriterFenceEpoch, protected: true}, nil
-	}
 	if deleted, err := s.tenantPurgeTombstoneExists(ctx, tenantID); err != nil {
 		return tenantGenerationRef{}, err
 	} else if deleted {
 		return tenantGenerationRef{}, ErrTenantDeleted
 	}
-	return tenantGenerationRef{}, nil
+	lifecycleGen, err := s.localIngestGeneration(ctx, tenantID)
+	if err != nil {
+		return tenantGenerationRef{}, err
+	}
+	_, meta, err := s.getManifest(ctx, tenantID)
+	if err != nil {
+		return tenantGenerationRef{}, err
+	}
+	return tenantGenerationRef{lifecycleGen: lifecycleGen, manifestExists: meta.Exists}, nil
 }
 
 func (s *TenantStore) tenantGenerationStillCurrent(ctx context.Context, tenantID string, expected tenantGenerationRef) error {
-	manifest, meta, err := s.getManifest(ctx, tenantID)
-	if err != nil {
-		return err
-	}
-	if expected.protected {
-		if !meta.Exists || manifest.WriterFenceEpoch != expected.fenceEpoch {
-			return ErrTenantDeleted
-		}
-		return nil
-	}
 	if deleted, err := s.tenantPurgeTombstoneExists(ctx, tenantID); err != nil {
 		return err
 	} else if deleted {
+		return ErrTenantDeleted
+	}
+	lifecycleGen, err := s.localIngestGeneration(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	if expected.lifecycleGen > 0 && lifecycleGen != expected.lifecycleGen {
+		return ErrTenantDeleted
+	}
+	_, meta, err := s.getManifest(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	if expected.manifestExists && !meta.Exists {
 		return ErrTenantDeleted
 	}
 	return nil
@@ -295,6 +392,22 @@ func (s *TenantStore) deleteTenantObject(ctx context.Context, tenantID string, k
 	if err != nil {
 		return err
 	}
+	if s.coordFencedControlKey(tenantID, key) {
+		ctx = coord.WithFenceCheck(ctx, coord.FenceCheck{
+			Namespace:  coord.TenantLeaseNamespace(s.Prefix, tenantID),
+			OwnerID:    fence.ownerID,
+			FenceToken: fence.token,
+			FenceEpoch: fence.epoch,
+		})
+		err = s.Objects.DeleteConditional(withExpectedObjectNotFound(ctx), key, PutCondition{})
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if errors.Is(err, ErrLeaseHeld) {
+			s.evictCachedWriterLeaseIfMatches(tenantID, fence)
+		}
+		return err
+	}
 	_, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 	if errors.Is(err, ErrNotFound) {
 		return nil
@@ -306,6 +419,12 @@ func (s *TenantStore) deleteTenantObject(ctx context.Context, tenantID string, k
 		return err
 	}
 	err = s.Objects.DeleteConditional(withExpectedObjectNotFound(ctx), key, PutCondition{IfMatch: meta.ETag})
+	if errors.Is(err, ErrConditionalDeleteUnsupported) {
+		if err := s.writerFenceStillCurrent(ctx, tenantID, fence); err != nil {
+			return err
+		}
+		err = s.Objects.Delete(withExpectedObjectNotFound(ctx), key)
+	}
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
@@ -331,6 +450,12 @@ func (s *TenantStore) deleteTenantGenerationObject(ctx context.Context, tenantID
 		return err
 	}
 	err = s.Objects.DeleteConditional(withExpectedObjectNotFound(ctx), key, PutCondition{IfMatch: meta.ETag})
+	if errors.Is(err, ErrConditionalDeleteUnsupported) {
+		if err := s.tenantGenerationStillCurrent(ctx, tenantID, generation); err != nil {
+			return err
+		}
+		err = s.Objects.Delete(withExpectedObjectNotFound(ctx), key)
+	}
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}

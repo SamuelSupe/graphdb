@@ -104,7 +104,7 @@ func (s *TenantStore) ValidateScanCursor(ctx context.Context, tenantID, raw stri
 
 // PinGeneration also binds graph-fallback cursors, which have no index catalog.
 func (binding ScanCursorBinding) PinGeneration(raw string) (string, error) {
-	if raw == "" || binding.generation == 0 {
+	if raw == "" || binding.generation <= 1 {
 		return raw, nil
 	}
 	cursor, err := decodeScanCursor(raw)
@@ -168,7 +168,11 @@ func (binding ScanCursorBinding) Pin(raw string) (string, error) {
 		return "", fmt.Errorf("cursor version %d does not match catalog version %d", cursor.Version, binding.version)
 	}
 	cursor.CatalogHash = binding.contentHash
-	cursor.Generation = binding.generation
+	if binding.generation > 1 {
+		cursor.Generation = binding.generation
+	} else {
+		cursor.Generation = 0
+	}
 	return encodeScanCursor(cursor), nil
 }
 

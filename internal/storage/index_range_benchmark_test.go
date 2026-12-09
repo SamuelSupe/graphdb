@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 // This isolates data-page and flat-directory I/O. Graph mutation, secondary
@@ -15,11 +15,7 @@ func BenchmarkIncrementalRangeDataAndDirectoryIO(b *testing.B) {
 	for _, size := range []int{10_000, 100_000, 1_000_000} {
 		b.Run(fmt.Sprint(size), func(b *testing.B) {
 			ctx := context.Background()
-			files, err := OpenFileStore(b.TempDir())
-			if err != nil {
-				b.Fatal(err)
-			}
-			defer files.Close()
+			files := NewMemoryStore()
 			store := NewTenantStore(files, "bench")
 			store.WriteEntityRecords = false
 			store.WriteIndexRangePages = true

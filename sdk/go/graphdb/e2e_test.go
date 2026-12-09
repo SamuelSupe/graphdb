@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/httpapi"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/httpapi"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 func TestGoSDKCompleteFlowAgainstRealServer(t *testing.T) {

@@ -104,7 +104,7 @@ func (s *entityPageVisitSession) visitPage(ctx context.Context, spec EntityPageS
 	if !entityPageReadable(loaded.page, s.tenantID, s.version, spec) {
 		return false, false, nil
 	}
-	if exclusiveFileStore(s.store.Objects) != nil {
+	if len(loaded.data) == 0 {
 		s.store.putOwnedCachedEntityPage(s.tenantID, s.version, key, spec.ContentHash, spec.SchemaHash, loaded.page, loaded.meta.ETag)
 	}
 	return true, false, visit(loaded.page)
@@ -117,7 +117,7 @@ func (s *entityPageVisitSession) skipPage(ctx context.Context, spec EntityPageSp
 		// columns, never the discarded field payload, using the same bytes/view.
 		var scan parquetEntityCandidateScan
 		var err error
-		if exclusiveFileStore(s.store.Objects) != nil {
+		if len(loaded.data) == 0 {
 			decodeCtx, reader, openErr := openParquetDecodeReader(ctx, s.store.Objects, key)
 			if openErr != nil {
 				return false, false, openErr
@@ -142,8 +142,10 @@ func (s *entityPageVisitSession) skipPage(ctx context.Context, spec EntityPageSp
 }
 
 func (s *entityPageVisitSession) loadAndDecodePage(ctx context.Context, spec EntityPageSpec, key string) (loaded loadedEntityScanPage, err error) {
-	if exclusiveFileStore(s.store.Objects) != nil {
-		return s.store.loadLocalEntityPage(ctx, s.tenantID, s.version, spec, EntityScanOptions{Kind: s.kind}, scanCursor{})
+	if s.kind != "" && s.objectRefCounts[key] <= 1 && isS3BackedStore(s.store.Objects) {
+		if _, _, cached, _ := s.store.cachedIndexObject(ctx, "entity_page", s.tenantID, s.version, key, spec.ContentHash, spec.SchemaHash); !cached {
+			return s.store.loadLocalEntityPage(ctx, s.tenantID, s.version, spec, EntityScanOptions{Kind: s.kind}, scanCursor{})
+		}
 	}
 	reusePhysicalObject := s.objectRefCounts[key] > 1
 	if object, ok := s.objectBytes[key]; reusePhysicalObject && ok {

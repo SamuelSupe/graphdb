@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 type gcWorkerProbeStore struct {
@@ -69,14 +69,6 @@ func TestGCWorkerPoolBoundsConcurrencyAndStops(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			var base storage.ObjectStore = storage.NewMemoryStore()
-			if tt.local {
-				files, err := storage.OpenFileStore(t.TempDir())
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer files.Close()
-				base = files
-			}
 			tenantCount := max(6, tt.want+2)
 			objects := &gcWorkerProbeStore{ObjectStore: base, entered: make(chan string, tenantCount), release: make(chan struct{}), byTenant: make(map[string]int)}
 			unblock := sync.OnceFunc(func() { close(objects.release) })

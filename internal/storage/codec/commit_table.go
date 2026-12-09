@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/arrow/array"
 )
 
@@ -153,6 +153,17 @@ func NormalizeCommitForParquet(commit graph.Commit) (graph.Commit, string, error
 	var normalized graph.Commit
 	if err := json.Unmarshal(payload, &normalized); err != nil {
 		return graph.Commit{}, "", err
+	}
+	if len(commit.Mutations.ConditionalEntities) > 0 && len(normalized.Mutations.ConditionalEntities) == len(commit.Mutations.ConditionalEntities) {
+		for i, src := range commit.Mutations.ConditionalEntities {
+			if len(src.FieldPriorities) > 0 {
+				fp := make(map[string]int, len(src.FieldPriorities))
+				for k, v := range src.FieldPriorities {
+					fp[k] = v
+				}
+				normalized.Mutations.ConditionalEntities[i].FieldPriorities = fp
+			}
+		}
 	}
 	return normalized, ContentHash(payload), nil
 }

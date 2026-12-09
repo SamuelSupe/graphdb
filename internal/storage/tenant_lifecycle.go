@@ -4,11 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -109,11 +110,6 @@ func (s *TenantStore) CreateTenant(ctx context.Context, tenantID string, options
 	span.SetAttributes(attribute.Bool("graphdb.tenant.create.fast_path", hit))
 	if hit {
 		return info, nil
-	}
-	if s.localFileStore() != nil {
-		return s.publishLocalTenantLifecycle(ctx, tenantID, false, func(stage *TenantStore) (TenantInfo, error) {
-			return stage.CreateTenant(ctx, tenantID, options)
-		})
 	}
 
 	_, lockSpan := startStorageSpan(ctx, "graphdb.storage.tenant.create.lock_wait", tenantTraceAttr(tenantID))
@@ -344,11 +340,6 @@ func (s *TenantStore) SetTenantStatus(ctx context.Context, tenantID string, stat
 			return TenantInfo{}, err
 		}
 		defer resume()
-		if s.localFileStore() == nil && s.ingestBarrier != nil {
-			if err := s.ingestBarrier(ctx, tenantID); err != nil {
-				return TenantInfo{}, err
-			}
-		}
 	}
 	info, err := s.mutateTenantMetadata(ctx, tenantID, true, func(metadata *TenantMetadata) {
 		now := mutationTime(ctx)
@@ -385,7 +376,7 @@ func (s *TenantStore) purgeTenantWithViewsLocked(ctx context.Context, tenantID s
 	if err := ValidateTenantID(tenantID); err != nil {
 		return TenantPurgeReport{}, err
 	}
-	if s.localFileStore() == nil && s.ingestBarrier != nil {
+	if s.ingestBarrier != nil {
 		if err := s.ingestBarrier(ctx, tenantID); err != nil {
 			return TenantPurgeReport{}, err
 		}
@@ -414,6 +405,11 @@ func (s *TenantStore) purgeTenantWithViewsLocked(ctx context.Context, tenantID s
 	if err := s.acquireWriterLeaseForPurge(ctx, tenantID); err != nil {
 		return TenantPurgeReport{}, err
 	}
+	boundCtx, err := s.rebindCurrentWriterFence(ctx, tenantID)
+	if err != nil {
+		return TenantPurgeReport{}, err
+	}
+	ctx = boundCtx
 	report, err := s.purgeTenantLocked(
 		ctx, tenantID, force,
 	)
@@ -449,17 +445,14 @@ func (s *TenantStore) purgeTenantLocked(
 		}
 	}
 	if retainMetadata {
-		boundCtx, err := s.bindCurrentWriterFence(ctx, tenantID)
-		if err != nil {
-			return TenantPurgeReport{}, err
-		}
-		ctx = boundCtx
 		if err := s.putTenantMetadata(withTenantMetadataOperation(ctx, "restore"), tenantID, retainedMetadata); err != nil {
 			return TenantPurgeReport{}, err
 		}
 	}
+	// Always stamp a fresh unique operationID (replaceRunning=true) so any stalled
+	// prior purge cannot share our operationID or complete/remove a recreated tenant.
 	operationID, alreadyComplete, err := s.beginTenantPurge(
-		ctx, tenantID, false,
+		ctx, tenantID, true,
 	)
 	if err != nil {
 		return TenantPurgeReport{}, err
@@ -467,15 +460,14 @@ func (s *TenantStore) purgeTenantLocked(
 	if alreadyComplete {
 		return TenantPurgeReport{TenantID: tenantID}, nil
 	}
-	if files := s.localFileStore(); files != nil {
-		files.gcEnumeration.invalidate(s.tenantObjectPrefix(tenantID))
-		files.ingestReceiptHints.invalidatePrefix(s.tenantObjectPrefix(tenantID))
-	}
 	if err := s.advanceLocalIngestGeneration(ctx, tenantID); err != nil {
 		return TenantPurgeReport{}, err
 	}
 	report := TenantPurgeReport{TenantID: tenantID}
 	leaseKey := s.writerLeaseKey(tenantID)
+	// Suppress delete-tombstone archival while purging the tenant so deleting
+	// control keys after control-archives/ does not recreate residual archive files.
+	purgeDeleteCtx := withSkipControlArchive(ctx)
 	err = scanObjectPrefix(
 		ctx,
 		s.Objects,
@@ -484,14 +476,22 @@ func (s *TenantStore) purgeTenantLocked(
 			if err := objectContextErr(ctx); err != nil {
 				return err
 			}
+			tenantPrefix := s.tenantObjectPrefix(tenantID)
 			filtered := objects[:0]
 			for _, object := range objects {
-				if object.Key != leaseKey && !(retainMetadata && object.Key == s.tenantMetadataKey(tenantID)) {
-					filtered = append(filtered, object)
+				if object.Key == leaseKey {
+					continue
 				}
+				if retainMetadata {
+					rel := strings.TrimPrefix(object.Key, tenantPrefix)
+					if object.Key == s.tenantMetadataKey(tenantID) || strings.HasPrefix(rel, "tasks/") || strings.HasPrefix(rel, "backups/") {
+						continue
+					}
+				}
+				filtered = append(filtered, object)
 			}
-			deletedKeys, err := s.deleteTenantPurgePage(
-				ctx, filtered,
+			deletedKeys, err := s.deleteTenantPurgePageFenced(
+				purgeDeleteCtx, tenantID, filtered,
 			)
 			for _, key := range deletedKeys {
 				if key == s.tenantMetadataKey(tenantID) {
@@ -509,16 +509,36 @@ func (s *TenantStore) purgeTenantLocked(
 	if err != nil {
 		return report, err
 	}
+	// Drain any pre-purge async control archive uploads and sweep residual archive
+	// subtrees so subsequent CreateTenant/RestoreTenant never sees leftover objects.
+	if cs := FindCoordinatedObjectStore(s.Objects); cs != nil {
+		if err := cs.FlushArchive(ctx); err != nil {
+			return report, err
+		}
+		for _, sub := range []string{controlArchivesDirName + "/", "manifests/", "metadata-snapshots/"} {
+			if err := scanObjectPrefix(ctx, s.Objects, s.tenantObjectPrefix(tenantID)+sub, func(objects []ObjectInfo) error {
+				deletedKeys, delErr := s.deleteTenantPurgePageFenced(purgeDeleteCtx, tenantID, objects)
+				report.Deleted += len(deletedKeys)
+				report.recordDeletedKeys(deletedKeys)
+				return delErr
+			}); err != nil {
+				return report, err
+			}
+		}
+	}
+	if err := objectContextErr(ctx); err != nil {
+		return report, err
+	}
+	// Atomically verify & complete the purge tombstone BEFORE removing the tenant
+	// from _registry.parquet so a stalled/superseded purge can never unregister a
+	// newly recreated tenant.
+	if err := s.completeTenantPurge(ctx, tenantID, operationID); err != nil {
+		return report, err
+	}
 	if err := objectContextErr(ctx); err != nil {
 		return report, err
 	}
 	if err := s.removeTenantFromRegistry(ctx, tenantID); err != nil {
-		return report, err
-	}
-	if err := objectContextErr(ctx); err != nil {
-		return report, err
-	}
-	if err := s.completeTenantPurge(ctx, tenantID, operationID); err != nil {
 		return report, err
 	}
 	if err := s.releaseWriterLeaseForPurge(ctx, tenantID); err != nil {
@@ -561,11 +581,6 @@ func (s *TenantStore) CloneTenant(ctx context.Context, sourceTenantID string, op
 	)
 	if err != nil {
 		return TenantInfo{}, err
-	}
-	if s.localFileStore() != nil {
-		return s.publishLocalTenantLifecycle(ctx, targetTenantID, true, func(stage *TenantStore) (TenantInfo, error) {
-			return stage.cloneTenantRecord(ctx, sourceTenantID, sourceInfo, sourceRecord, dataHash, options)
-		})
 	}
 	return s.cloneTenantRecord(ctx, sourceTenantID, sourceInfo, sourceRecord, dataHash, options)
 }
@@ -729,7 +744,7 @@ func (s *TenantStore) mutateTenantMetadata(ctx context.Context, tenantID string,
 			} else if !manifestMeta.Exists {
 				return TenantInfo{}, ErrNotFound
 			}
-			if !allowMissing && s.recoverableMetadataFiles(ctx) == nil {
+			if !allowMissing && !s.recoverableMetadataEnabled(ctx) {
 				return TenantInfo{}, ErrTenantMetadataMissing
 			}
 			metadata = legacyTenantMetadata(tenantID)
@@ -770,7 +785,7 @@ func (s *TenantStore) getTenantMetadataWithMeta(ctx context.Context, tenantID st
 		endStorageSpan(span, err)
 	}()
 
-	if files := s.recoverableMetadataFiles(ctx); files != nil && files.Exclusive() {
+	if s.recoverableMetadataEnabled(ctx) {
 		metadata, configured, meta, err = s.getLocalTenantMetadata(ctx, tenantID)
 		if err == nil {
 			result = "missing"
@@ -826,9 +841,6 @@ func (s *TenantStore) tenantMetadataStatus(ctx context.Context, tenantID string)
 }
 
 func (s *TenantStore) getTenantMetadataForStatus(ctx context.Context, tenantID string) (TenantMetadata, bool, ObjectMeta, error) {
-	if IsReplicatedContext(ctx) {
-		return s.getTenantMetadataWithMeta(ctx, tenantID)
-	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return TenantMetadata{}, false, ObjectMeta{}, err
@@ -856,9 +868,7 @@ func (s *TenantStore) getTenantMetadataForStatus(ctx context.Context, tenantID s
 }
 
 func (s *TenantStore) getTenantMetadataWithMetaFresh(ctx context.Context, tenantID string) (TenantMetadata, bool, ObjectMeta, error) {
-	if s.localFileStore() == nil {
-		s.clearWriterObjectKey(s.tenantMetadataKey(tenantID))
-	}
+	s.clearWriterObjectKey(s.tenantMetadataKey(tenantID))
 	return s.getTenantMetadataWithMeta(ctx, tenantID)
 }
 
@@ -918,7 +928,7 @@ func (s *TenantStore) applyTenantCreateTemplates(ctx context.Context, tenantID s
 func (s *TenantStore) putTenantMetadata(ctx context.Context, tenantID string, metadata TenantMetadata) (err error) {
 	ctx, done := s.startTenantLifecyclePhase(ctx, tenantID, "metadata.write", map[string]any{"status": metadata.Status})
 	defer func() { done(err) }()
-	if s.recoverableMetadataFiles(ctx) != nil {
+	if s.recoverableMetadataEnabled(ctx) {
 		_, meta, err := s.Objects.GetWithMeta(ctx, s.tenantMetadataKey(tenantID))
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return err
@@ -948,7 +958,7 @@ func (s *TenantStore) putTenantMetadataWithMeta(ctx context.Context, tenantID st
 	if err != nil {
 		return ObjectMeta{}, err
 	}
-	if s.recoverableMetadataFiles(ctx) != nil {
+	if s.recoverableMetadataEnabled(ctx) {
 		next, err = s.putRecoverableTenantMetadata(ctx, tenantID, data, meta)
 	} else {
 		next, err = s.putTenantBytesWithMetaResult(ctx, tenantID, s.tenantMetadataKey(tenantID), data, meta)

@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 const (

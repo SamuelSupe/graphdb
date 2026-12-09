@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/query"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/query"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 func TestFastJSONMatchesStdlibEncoding(t *testing.T) {
@@ -20,13 +20,13 @@ func TestFastJSONMatchesStdlibEncoding(t *testing.T) {
 		ID:   "host:alpha\"<>&\n\t\x01\u2028\u2029",
 		Kind: "host",
 		Fields: graph.Fields{
-			"hostname":               "web-01",
-			"cpu":                    float64(8),
-			"load":                   0.125,
-			"small_sci":              1e-8,
-			"active":                 true,
-			"nil_val":                nil,
-			"nested":                 map[string]any{"b": 2, "a": []any{"x", 1.5, false}},
+			"hostname":                "web-01",
+			"cpu":                     float64(8),
+			"load":                    0.125,
+			"small_sci":               1e-8,
+			"active":                  true,
+			"nil_val":                 nil,
+			"nested":                  map[string]any{"b": 2, "a": []any{"x", 1.5, false}},
 			graph.ReservedLabelsField: []any{"prod", "tier-1"},
 		},
 		FieldWriteModes: map[string]string{"hostname": "replace", "cpu": "merge"},

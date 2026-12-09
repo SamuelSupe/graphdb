@@ -3,13 +3,14 @@ package maintenance
 import (
 	"context"
 	"errors"
-	"maps"
+	"fmt"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 type Runner struct {
@@ -25,14 +26,10 @@ type Runner struct {
 	// Explicit manual GC requests continue to use their supplied retention.
 	IngestReceiptGCEnabled *bool
 	IngestReceiptMaxAge    time.Duration
-	// Zero disables historical empty-directory scanning for embedded callers.
-	EmptyDirectoryGCInterval time.Duration
-	// Independent of object GC workers. Zero uses six; set before Start.
-	EmptyDirectoryGCWorkers int
-	Usage                   func(context.Context, string) (storage.TenantUsageReport, error)
-	Audit                   func(event, tenant string, err error, fields map[string]any)
-	GC                      GCConfig
-	maintenance             state
+	Usage                  func(context.Context, string) (storage.TenantUsageReport, error)
+	Audit                  func(event, tenant string, err error, fields map[string]any)
+	GC                     GCConfig
+	maintenance            state
 }
 
 type GCConfig struct {
@@ -97,7 +94,10 @@ type state struct {
 	gcOnce          sync.Once
 	gcStarted       bool
 	gcInodePressure bool
+	lastCoordBlobGC time.Time
 }
+
+const coordBlobGCInterval = 5 * time.Minute
 
 const gcContinuationRetryBackoff = 30 * time.Second
 
@@ -149,20 +149,6 @@ func (s *Runner) Start(ctx context.Context, interval time.Duration) {
 		return
 	}
 	s.maintenance.gcOnce.Do(func() {
-		if s.EmptyDirectoryGCInterval > 0 {
-			workers := s.EmptyDirectoryGCWorkers
-			if workers <= 0 {
-				workers = 6
-			}
-			workers = min(workers, storage.MaxEmptyDirectoryGCWorkers)
-			for worker := range workers {
-				if !s.Store.StartBackground(ctx, func(ctx context.Context) {
-					s.runEmptyDirectoryGC(ctx, worker, workers)
-				}) {
-					break
-				}
-			}
-		}
 		s.maintenance.mu.Lock()
 		workers := s.GCWorkers
 		if workers <= 0 {
@@ -179,10 +165,10 @@ func (s *Runner) Start(ctx context.Context, interval time.Duration) {
 			s.runGCDiscovery(ctx, min(interval, maintenanceGCDiscoveryInterval))
 		})
 		// Newly replaced index files have their own bounded worker pool. They must
-		// neither reset the historical GC cursor nor wait for a directory scan.
+		// neither reset the historical GC cursor nor wait for a prefix scan.
 		s.Store.StartBackground(ctx, s.runIndexCandidateGC)
-		// Run full multi-tenant sweeps independently from fast receipt packing and
-		// inode-pressure/GC continuation so a slow compaction cannot starve them.
+		// Run full multi-tenant sweeps independently from GC continuation so a slow
+		// compaction cannot starve background reclamation.
 		s.Store.StartBackground(ctx, func(ctx context.Context) {
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
@@ -203,40 +189,15 @@ func (s *Runner) Start(ctx context.Context, interval time.Duration) {
 				}
 			}
 		})
-		if s.Store.LocalReceiptPackingEnabled() {
-			s.Store.StartBackground(ctx, func(ctx context.Context) {
-				receipts := time.NewTicker(time.Second)
-				defer receipts.Stop()
-				packs := map[string]receiptPackProgress{}
-				var discovery receiptPackDiscovery
-				receiptOffset := 0
-				for {
-					select {
-					case <-ctx.Done():
-						return
-					case <-receipts.C:
-						s.packLocalReceipts(ctx, &discovery, packs, &receiptOffset)
-					}
-				}
-			})
-		}
 		s.Store.StartBackground(ctx, func(ctx context.Context) {
 			gc := s.gcConfig()
 			followup := time.NewTicker(gc.ContinuationInterval)
 			defer followup.Stop()
-			var pressureTick <-chan time.Time
-			if gc.InodePressureInterval > 0 {
-				pressure := time.NewTicker(gc.InodePressureInterval)
-				defer pressure.Stop()
-				pressureTick = pressure.C
-			}
 			gcOffset := 0
 			for {
 				select {
 				case <-ctx.Done():
 					return
-				case <-pressureTick:
-					_ = s.run(ctx, time.Now().UTC(), true)
 				case <-followup.C:
 					s.continueGC(ctx, &gcOffset)
 				}
@@ -246,6 +207,18 @@ func (s *Runner) Start(ctx context.Context, interval time.Duration) {
 }
 
 func (s *Runner) runMaintenanceHint(ctx context.Context, hint storage.MaintenanceHint) {
+	completed := false
+	defer func() {
+		if r := recover(); r != nil {
+			s.auditError("maintenance_hint_panic", hint.TenantID, fmt.Errorf("panic: %v", r), map[string]any{
+				"reason": hint.Reason,
+				"stack":  string(debug.Stack()),
+			})
+			if !completed {
+				s.Store.CompleteMaintenanceHint(hint)
+			}
+		}
+	}()
 	report := MaintenanceReport{}
 	tenant := s.maintainTenant(ctx, hint.TenantID, time.Now().UTC(), false, false, &report)
 	if hint.Reason == storage.MaintenanceCommitTail && tenant.Skipped == "maintenance_busy" {
@@ -263,71 +236,12 @@ func (s *Runner) runMaintenanceHint(ctx context.Context, hint storage.Maintenanc
 				s.Store.RequestMaintenance(hint.TenantID, hint.Reason)
 			}
 		}) {
+			completed = true
 			return
 		}
 	}
+	completed = true
 	s.Store.CompleteMaintenanceHint(hint)
-}
-
-type receiptPackProgress struct {
-	revision uint64
-	cursor   string
-	retryAt  time.Time
-}
-
-type receiptPackDiscovery struct {
-	done    bool
-	retryAt time.Time
-}
-
-func (s *Runner) packLocalReceipts(ctx context.Context, discovery *receiptPackDiscovery, packs map[string]receiptPackProgress, offset *int) {
-	if !discovery.done && !time.Now().Before(discovery.retryAt) {
-		list, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := s.Store.QueueExistingLocalReceiptPacks(list)
-		cancel()
-		if err == nil {
-			discovery.done = true
-		} else if ctx.Err() == nil {
-			discovery.retryAt = time.Now().Add(30 * time.Second)
-			s.auditError("receipt_pack_list_failed", "", err, map[string]any{"retry_at": discovery.retryAt.UTC()})
-		}
-	}
-	work, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
-	defer cancel()
-	pending := s.Store.PendingLocalReceiptPacks()
-	for tenant := range packs {
-		if _, ok := pending[tenant]; !ok {
-			delete(packs, tenant)
-		}
-	}
-	tenants := slices.Sorted(maps.Keys(pending))
-	for count := 0; count < len(tenants) && work.Err() == nil; count++ {
-		tenant := tenants[*offset%len(tenants)]
-		*offset = (*offset + 1) % len(tenants)
-		progress := packs[tenant]
-		if time.Now().Before(progress.retryAt) {
-			continue
-		}
-		if progress.revision == 0 {
-			progress.revision = pending[tenant]
-		}
-		next, _, err := s.Store.PackLocalReceipts(work, tenant, progress.cursor)
-		if err != nil {
-			if work.Err() == nil {
-				s.auditError("receipt_pack_failed", tenant, err, nil)
-				progress.retryAt = time.Now().Add(30 * time.Second)
-			}
-			packs[tenant] = progress
-			continue
-		}
-		if next == "" {
-			s.Store.CompleteLocalReceiptPack(tenant, progress.revision)
-			delete(packs, tenant)
-		} else {
-			progress.cursor = next
-			packs[tenant] = progress
-		}
-	}
 }
 
 // Continue one tenant per tick, rotating across the active cursors. A
@@ -412,6 +326,21 @@ func (s *Runner) run(ctx context.Context, now time.Time, pressureOnly bool) (rep
 	if s.Store == nil {
 		return report
 	}
+	if orphanRecoverer, ok := s.Ingest.(interface {
+		RecoverOrphanWriterWALs(context.Context) (int, error)
+	}); ok && !pressureOnly {
+		recoverCtx, cancelRecover := context.WithTimeout(ctx, 30*time.Second)
+		recovered, recoverErr := orphanRecoverer.RecoverOrphanWriterWALs(recoverCtx)
+		cancelRecover()
+		if recoverErr != nil {
+			s.auditError("maintenance_orphan_wal_recovery_failed", "", recoverErr, nil)
+		} else if recovered > 0 {
+			s.auditInfo("maintenance_orphan_wal_recovered", "", map[string]any{"recovered_records": recovered})
+		}
+	}
+	if !pressureOnly {
+		s.maybeCleanupCoordBlobs(ctx, now)
+	}
 	inodePressure := s.inodePressure(ctx)
 	if pressureOnly && !inodePressure {
 		return report
@@ -456,14 +385,8 @@ func (s *Runner) run(ctx context.Context, now time.Time, pressureOnly bool) (rep
 	return report
 }
 
-func (s *Runner) inodePressure(ctx context.Context) bool {
-	gc := s.gcConfig()
-	if gc.InodePressureInterval <= 0 {
-		return false
-	}
-	disk, err := s.Store.DiskSpace(ctx)
-	return err == nil && disk.InodesKnown && disk.MinimumFreeInodes > 0 &&
-		disk.AvailableInodes/gc.InodePressureMultiplier < disk.MinimumFreeInodes
+func (s *Runner) inodePressure(_ context.Context) bool {
+	return false
 }
 
 func (s *Runner) maintainTenant(ctx context.Context, tenantID string, now time.Time, inodePressure, pressureOnly bool, report *MaintenanceReport) TenantMaintenanceReport {
@@ -633,8 +556,22 @@ func (s *Runner) maybeRunGC(ctx context.Context, tenantID string, now time.Time,
 	if !ok {
 		return
 	}
+	gcCompleted := false
+	defer func() {
+		if r := recover(); r != nil {
+			err := fmt.Errorf("panic: %v", r)
+			if !gcCompleted {
+				s.retryGC(tenantID, true)
+			}
+			if report != nil {
+				report.addError(tenantID, "gc", err)
+			}
+			s.auditError("maintenance_gc_panic", tenantID, err, map[string]any{"stack": string(debug.Stack())})
+		}
+	}()
 	ctx, release, ok := s.enterScheduledMaintenance(ctx, tenantID, "gc", report, tenantReport)
 	if !ok {
+		gcCompleted = true
 		s.retryGC(tenantID, false)
 		return
 	}
@@ -679,6 +616,7 @@ func (s *Runner) maybeRunGC(ctx context.Context, tenantID string, now time.Time,
 	if err != nil {
 		// Do not acknowledge a partial cursor on errors: a failed directory
 		// barrier must be retried from the last successful checkpoint.
+		gcCompleted = true
 		s.retryGC(tenantID, true)
 		if gcTenantGone(err) {
 			s.forgetGC(tenantID)
@@ -690,6 +628,7 @@ func (s *Runner) maybeRunGC(ctx context.Context, tenantID string, now time.Time,
 		s.auditError("maintenance_gc_failed", tenantID, err, fields)
 		return
 	}
+	gcCompleted = true
 	s.markGC(tenantID, now.Add(time.Since(started)), gcReport.Checkpoint)
 	s.maintenance.mu.Lock()
 	if work := s.maintenance.gcWork[tenantID]; work != nil {
@@ -913,6 +852,31 @@ func (s *Runner) clearCompactRetry(tenantID string) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	delete(state.compactRetries, tenantID)
+}
+
+func (s *Runner) maybeCleanupCoordBlobs(ctx context.Context, now time.Time) {
+	state := &s.maintenance
+	state.mu.Lock()
+	if !state.lastCoordBlobGC.IsZero() && now.Before(state.lastCoordBlobGC.Add(coordBlobGCInterval)) {
+		state.mu.Unlock()
+		return
+	}
+	state.lastCoordBlobGC = now
+	state.mu.Unlock()
+
+	minAge := max(s.Store.GCGracePeriod, 10*time.Minute)
+	gcCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	rep, err := s.Store.CleanupCoordBlobs(gcCtx, minAge, false)
+	if err != nil {
+		s.auditError("maintenance_coord_blob_gc_failed", "", err, nil)
+		return
+	}
+	if rep.Deleted > 0 {
+		s.auditInfo("maintenance_coord_blob_gc_completed", "", map[string]any{
+			"scanned": rep.Scanned, "referenced": rep.Referenced, "deleted": rep.Deleted,
+		})
+	}
 }
 
 func (s *Runner) gcCursor(tenantID string) string {

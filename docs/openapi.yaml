@@ -1,8 +1,8 @@
 openapi: 3.0.3
 info:
   title: GGraphDB API
-  version: 2.8.1
-  description: GGraphDB 2.x local-disk, multi-tenant graph API. The default is single-process; optional Raft HA uses three independent replicas and majority durability. Optional tenant sharding uses an independent catalog group and multiple data groups, with stable placements and complete-tenant migration through serve-router. HA clients pair min_version with X-GraphDB-Read-Generation from the prior X-GraphDB-Tenant-Generation response header. Standalone 2.2 retains the 2.0/2.1 data format and optional S3 backup automation; Raft has separate replica-directory and protocol upgrade requirements. Stop the old process before reusing a 2.0/2.1 directory. Replacing 1.x requires a fresh directory; no 1.x migration is provided.
+  version: 3.0.0
+  description: GGraphDB 3.0 cloud-native pure object-storage multi-tenant graph API. Graph snapshots, commits, Parquet derived indexes, single-writer leases, and group-commit ingest WAL segments persist directly on S3-compatible object storage without local database volumes, Raft, or PostgreSQL. Supports stateless all, writer, and reader roles with If-Match/If-None-Match CAS writer fencing, automatic lease renewal and failover, and HTTP Range random-access Parquet reads.
 servers:
   - url: http://localhost:8080
 security:

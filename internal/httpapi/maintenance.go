@@ -4,8 +4,8 @@ import (
 	"context"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/maintenance"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/maintenance"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 type MaintenanceReport = maintenance.MaintenanceReport
@@ -15,10 +15,8 @@ type StorageLayoutFinding = maintenance.StorageLayoutFinding
 func (s *Server) maintenanceRuntime() *maintenance.Runner {
 	s.maintenanceOnce.Do(func() {
 		s.maintenance = &maintenance.Runner{Store: s.Store, GC: s.MaintenanceGC, GCWorkers: s.GCWorkers,
-			IngestReceiptGCEnabled:   s.IngestReceiptGCEnabled,
-			IngestReceiptMaxAge:      s.IngestReceiptMaxAge,
-			EmptyDirectoryGCInterval: s.EmptyDirectoryGCInterval,
-			EmptyDirectoryGCWorkers:  s.EmptyDirectoryGCWorkers,
+			IngestReceiptGCEnabled: s.IngestReceiptGCEnabled,
+			IngestReceiptMaxAge:    s.IngestReceiptMaxAge,
 			Usage: func(ctx context.Context, tenant string) (storage.TenantUsageReport, error) {
 				return s.cachedTenantUsage(ctx, tenant, time.Now().UTC())
 			},

@@ -3,7 +3,10 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
+
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestGCResumeMarksHistoricalCatalogPublishedAfterCandidateScan(t *testing.T) {
@@ -14,9 +17,27 @@ func TestGCResumeMarksHistoricalCatalogPublishedAfterCandidateScan(t *testing.T)
 		t.Run(layout.name, func(t *testing.T) {
 			ctx := context.Background()
 			const tenant = "tenant-a"
-			files, store, _ := gcIndexScanFixture(t, 10)
+			files := NewMemoryStore()
+			store := NewTenantStore(files, "test")
+			store.WriteEntityRecords = false
+			t.Cleanup(func() { _ = store.ShutdownTasks(context.Background()) })
+			for i := range 10 {
+				if _, err := store.Commit(ctx, tenant, graph.Mutations{UpsertEntities: []graph.Entity{{ID: fmt.Sprintf("host:%d", i), Kind: "host"}}}, CommitOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := store.RebuildIndexes(ctx, tenant); err != nil {
+				t.Fatal(err)
+			}
 			store.WriteIndexFlatLayout = layout.flat
-			firstCandidate := gcIndexScanPage(t, files, store, 1, "first")
+			firstCandidate := store.parquetEntityPageVersionKey(tenant, 1, "first")
+			firstData, err := marshalParquetEntityPage(ctx, EntityPageData{TenantID: tenant, Shard: "first", Version: 1, Entities: []graph.Entity{{ID: "host:old", Kind: "host"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := files.Put(ctx, firstCandidate, firstData); err != nil {
+				t.Fatal(err)
+			}
 			writeLeaf := func(id string) *AdjacencyRef {
 				t.Helper()
 				root, err := store.updateAdjacency(ctx, tenant, store.adjacencyPrefix(tenant, 2, "out"), nil,

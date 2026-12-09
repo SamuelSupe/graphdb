@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestIngestBatchAdvancesIndexesFromBatchBase(t *testing.T) {
@@ -32,6 +32,15 @@ func TestIngestBatchAdvancesIndexesFromBatchBase(t *testing.T) {
 	wantVersion := initial.Version + 3
 	if len(results) != 3 || results[2].Version != wantVersion {
 		t.Fatalf("results = %#v", results)
+	}
+	store.indexUpdateMu.Lock()
+	tail := store.indexUpdateTails["a"]
+	store.indexUpdateMu.Unlock()
+	if tail != nil {
+		<-tail
+	}
+	if err := store.ShutdownTasks(ctx); err != nil {
+		t.Fatal(err)
 	}
 	catalog, _, err := store.getIndexCatalogForWriteWithMeta(ctx, "a")
 	if err != nil || catalog.Version != wantVersion {

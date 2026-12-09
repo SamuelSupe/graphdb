@@ -1,126 +1,93 @@
-# GGraphDB 2.x 本地磁盘架构
+# GGraphDB 3.0 纯对象存储云原生架构
 
-适用于 **GGraphDB 2.8.1**；发行资格见[版本验证](release-checklist.md#281-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 3.0.0**（Go Module `github.com/SamuelSupe/graphdb/v3`，HTTP API 路径保持 `/v1`）。
 
-[English](architecture.en.md)
-
-默认采用单机、单进程、多租户并发读写。可选 [Raft 高可用](raft-ha.zh-CN.md) 默认每组使用三个独立本地盘副本，可用[租户分片](sharding.zh-CN.md) 将不同租户分配和迁移到多个数据组。图模型、JSON DSL、GraphQL、来源治理和运维功能
-保持独立于存储介质，底层继续使用 Parquet 提交、快照、索引与可选 WAL。
+GGraphDB 3.0 采用**存算分离、完全基于 S3 兼容对象存储（Pure Object-Storage）**的云原生架构。计算节点彻底无状态化（无需本地数据库磁盘、无需 Raft 复制组、无需外部 PostgreSQL 协调库），所有持久态数据、派生索引、单写者租约与 Group-Commit WAL 均直接保存在对象存储中。
 
 ```mermaid
 flowchart LR
-  Client[HTTP / GraphQL / SDK] --> API[单进程 API 与并发准入]
-  API --> Read[存储层查询视图选择]
-  Read --> Graph[图模型与查询执行]
-  API --> Ingest[Direct / WAL 写入]
-  Graph --> Cache[有界缓存与版本通知]
-  Cache --> Files[本地文件随机读取]
-  Ingest --> Publish[数据文件同步 → manifest 发布]
-  Publish --> Disk[独占本地数据目录]
-  Files --> Disk
-  Maintenance[维护调度] --> Tasks[统一持久化任务执行器]
-  API --> Tasks
-  Tasks --> Disk
-  Views[活跃读视图] --> GC[GC / 恢复 / 清空保护]
-  GC --> Disk
+  Client["HTTP / GraphQL / Go & Python SDK"] --> Writer["无状态 Writer / All 节点"]
+  Client --> Reader["无状态 Reader 节点集群 (1..N)"]
+
+  subgraph Compute["无状态计算层 (Zero Persistent Local Disk)"]
+    Writer --> WAL["内存微批合并 Group-Commit WAL"]
+    Writer --> Fence["WriterLease 续租与 FenceEpoch 校验"]
+    Writer --> Maint["后台压实 / 宽限期 GC / 孤儿 WAL 接管"]
+    Reader --> RCache["有界图缓存 + Parquet 页缓存 (内存 / 可选临时盘)"]
+  end
+
+  subgraph ObjectStore["S3 兼容对象存储 (AWS S3 / R2 / GCS / MinIO / RustFS)"]
+    LeaseObj["tenants/<id>/control/writer-lease.json (If-Match CAS)"]
+    WALObj["wal/writers/<stream>/segments/<seq>-<lsn>.wal (If-None-Match)"]
+    ManifestObj["tenants/<id>/manifest.parquet (If-Match CAS)"]
+    GraphObj["commits/ · snapshots/ · indexes/parquet/ (不可变对象)"]
+    HeartbeatObj["tenants/<id>/control/readers/<reader>.parquet"]
+  end
+
+  WAL -->|"PutConditional (If-None-Match)"| WALObj
+  Fence -->|"PutConditional (If-Match / TTL)"| LeaseObj
+  Writer -->|"先写不可变数据对象，再 CAS 发布 Manifest"| GraphObj
+  Writer -->|"PutConditional (If-Match)"| ManifestObj
+  Maint -->|"读取水位线 + GCGracePeriod"| HeartbeatObj
+  RCache -->|"Head / ETag 校验"| ManifestObj
+  RCache -->|"HTTP Range + If-Match 随机读取 Footer 与列块"| GraphObj
+  Reader -->|"周期性上报可见版本水位线"| HeartbeatObj
 ```
 
-## 写入
+## 1. 对象存储引擎与条件写契约（`internal/storage/s3.go`）
 
-同一租户通过现有前台锁串行发布，不同租户并发处理。数据文件先落盘并同步，再原子发布
-manifest；读端只读取已发布版本。索引按租户顺序更新，索引落后时维持既有 freshness/回退契约。
-四个共享编码名额按文件数、16 MiB 和 50 ms 合作式预算分批发布，引用文件和目录全部同步后才发布 catalog。
-实体、边、邻接目录和字段索引按 256 个分片写时复制；不超过 32 项的小集合使用紧凑 map，增长后再分片。逻辑内容使用增量分片 SHA-256，提交返回 `data_hash`。
+1. **原子 CAS 原语**：
+   - `PutConditional(IfNoneMatch: true)` -> S3 `If-None-Match: "*"`，用于不可变 WAL 段写入、首次创建租约、首次初始化租户头部及幂等记录抢占。
+   - `PutConditional(IfMatch: "<etag>")` -> S3 `If-Match: "<etag>"`，用于 `manifest.parquet`、`index_catalog`、租户配置、任务状态推进和 `WriterLease` 续租／接管。
+   - 当网络重试导致条件写结果不明确时，自动回查远端状态以区分幂等成功与真实并发冲突（`ErrConflict`）。
+2. **条件删除探测与安全降级**：
+   - 自动探测对象存储端点是否真实执行 `DELETE` 上的 `If-Match`（识别部分兼容实现静默忽略 `If-Match` 的行为并标记 `ErrConditionalDeleteUnsupported`）。
+   - 在已绑定并实时复核当前 `WriterLease` 代次（`writerFenceStillCurrent`）的前提下安全降级删除；批量清理走 S3 `DeleteObjects`（单批最多 1000 个键）。
+3. **HTTP `Range` 随机读（`internal/storage/s3_reader.go`）**：
+   - `OpenReader` 对 `<= 512 KiB` 的小对象直接一次内联读取；对大型 Parquet 页执行 `HeadObject` 固定文件大小与 `ETag`，并预取末尾 `256 KiB`（覆盖 Parquet Footer、Schema 与 RowGroup 统计信息）。
+   - 后续列读取按 `256 KiB` 对齐分块发起 `Range: bytes=start-end` + `If-Match: "<etag>"` 请求，内置 16 块 LRU 缓存。若对象在读取中途被替换，`412 Precondition Failed` 会立即转化为确定性的失效错误，杜绝跨版本脏拼页。
 
-[2.3.0 已包含的头部完整性修复](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/product-p0-p1-review2-2026-10-03.zh-CN.md)在 manifest 缺失但图对象仍存在时拒绝普通读取和发布，避免将已有租户当作空图重建。完整图冷加载还核对 `sha256-shards-v2` 摘要；缺省或旧算法摘要继续兼容，但没有这项额外校验。局部 Parquet/索引查询和已发布内存视图不逐次计算全图摘要；这不替代深度完整性审计，也不防止整个目录被替换为另一份自洽数据。
+## 2. 读写角色分离与 Lease-CAS 无状态选主（`internal/storage/lease.go`）
 
-首次隐式写入先发布空 head，再暂存提交，保留失败重试边界。快照的显式来源身份为权威记录，来源所有者和外部 ID 可能来自不同来源，不能将二者拼接成新身份。来源身份修复的混部升级限制见上述审核记录。
+- **三种运行模式（`GRAPHDB_MODE`）**：
+  - `all`：单节点同时承担读写、租约续租、S3 WAL 刷盘与后台维护。
+  - `writer`：专职写入、WAL 接入、异步任务与维护调度。
+  - `reader`：纯无状态只读节点，所有变更路由返回 HTTP `405`；不争抢 `WriterLease`，不启动 WAL 与 GC，仅轮询或按 `min_version` 刷新已发布版本并上报读心跳。
+- **单写者租约与防脑裂（Split-Brain Fencing）**：
+  - 每个租户拥有独立的 `writer-lease.json`，包含 `OwnerID`、`FenceToken`、`FenceEpoch` 与 `ExpiresAt`（`GRAPHDB_WRITER_LEASE_TTL` 默认 `30s`）。
+  - 活跃 Writer 后台每 `TTL/3` 自动 CAS 续租；当另一存活节点持有未过期租约时，竞争方立即收到 `ErrLeaseHeld`（HTTP `409`/`503` 可重试）。
+  - 若原 Writer 崩溃且租约超过 TTL，新 Writer 通过 `If-Match` 旧租约 `ETag` 原子接管并递增 `FenceEpoch`，先将新 `FenceToken`/`FenceEpoch` 封印至 `manifest.parquet`。即使旧 Writer 从长时间 GC 停顿中恢复，其后续任何 `manifest` 或控制对象 CAS 均因 `ETag` 与 `FenceEpoch` 失配被对象存储直接拒绝。
+  - 优雅停机（滚动发布）时，先排空并刷完内存 WAL，再主动调用 `ReleaseHeldWriterLeases` 释放租约，实现零等待平滑切主。
 
-WAL 模式保留同步接管、分组发布、幂等和崩溃重放协议。202 与已提交版本仍然区分。
+## 3. 零本地盘的对象存储 Group-Commit WAL（`internal/storage/ingest_wal_object.go`）
 
-[2.3.0 已包含的迁移修复](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/product-p0-p1-review3-2026-10-03.zh-CN.md)在实际复制文件上验证完整图、当前摘要和关系 schema；本地独占目录以恢复日志发布暂存结果。源读取或校验失败不会覆盖旧目标，Raft 非法安装输入在修改代次和归属前拒绝。干运行只是对象清单；任意非本地对象存储的覆盖仍不具有目录级原子性。
+- **微批合并写入**：
+  - 每个活跃 Writer 实例维护独立的对象流前缀 `<prefix>/wal/writers/<stream>/`（包含 `lease.json`、`checkpoint.wal` 和 `segments/<seq>-<lsn>.wal`）。
+  - 并发 `POST /v1/ingest` 请求在自适应微批窗口（默认 `15ms` 或达到 `4 MiB` 缓冲上限）内合并编码为单个 CRC32 帧格式 WAL 段对象，仅需**一次** `PutConditional(IfNoneMatch: true)` 即可同时持久化数十至数百个采集批次，随后立即向所有调用方返回 durable HTTP `202`。
+- **异步版本合并与检查点折叠**：
+  - 后台调度器按租户聚合已受理批次，单次图提交（`IngestDurableBatch`）合并发布为一个新 `manifest` 版本，大幅摊薄高频采集下的对象存储 `PUT` 次数与 CAS 争用。
+  - 已完成批次通过 `checkpoint.wal` 折叠活跃记录，并调用 `DeleteBatch` 批量回收旧 WAL 段对象。
+- **崩溃重放与孤儿流自动接管（`internal/storage/ingest_wal_orphan.go`）**：
+  - 固定 `GRAPHDB_INSTANCE_ID` 的节点重启时直接重放自身未完成段；
+  - 无状态临时容器崩溃且其流 `lease.json` 过期后，其他存活 Writer 的维护循环会自动通过 `RecoverOrphanWriterWALs` CAS 接管孤儿流、按幂等回执去重重放未提交批次，并在排空后清理孤儿流对象。
 
-## 读取和回收
+## 4. 读缓存、水位线与宽限期 GC
 
-[2.3.0 已包含的复制完整性修复](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/product-p0-p1-review4-2026-10-03.zh-CN.md)将迁移分块的实际 SHA256 与总字节数保存在复制归属记录中；已确认分块的本地丢失或变化属于副本故障，不能消费为输入拒绝。Raft 快照在固定源视图和解码目标文件上冷加载图、核对当前摘要与关系 schema；传输校验和不能代替图完整性。流式源验证随后台构建执行，接收端在替换健康状态前验证。旧进行中迁移缺少分块绑定，需按运维流程取消后重启传输。
+- **多级读缓存**：无状态节点维护内存不可变图缓存（`ReaderCache`）、已解码实体页／边分片／二级索引 LRU 缓存，以及可选的容器本地临时 SSD / `tmpfs` 字节缓存（`GRAPHDB_READER_INDEX_CACHE_DIR`），通过内容哈希与 `ETag` 校验确保跨节点一致性。
+- **锁外分页列举与双重读保护 GC**：
+  - GC 候选对象列举（`ListObjectsV2` 分页）在租户写锁之外执行，绝不因远端列举阻塞前台提交。
+  - 淘汰旧快照与旧 Parquet 索引页时，同时遵守**活跃读视图屏障**、**跨节点 `ReaderHeartbeat` 最低可见版本水位线**以及**最小对象存活宽限期 `GRAPHDB_GC_GRACE_PERIOD`（默认 `5m`）**，确保正在执行长查询的无状态 Reader 不会遇到对象被提前删除的瞬时错误。
 
-同一修复把 Raft 数据目录绑定到 `GRAPHDB_PREFIX`：旧目录首次启动时检查所有业务对象的前缀，再保存本地身份；重启配置不符直接拒绝。新复制命令携带前缀并在写入前核对；源/目标快照检查全部业务对象属于配置前缀，不能因该前缀下没有租户就将其他命名空间当作合法空数据安装。快照不会替换目标的本地前缀身份。旧日志无此字段仍可重放，旧二进制混部时必须保持全组原前缀一致。
-
-Parquet 基于文件句柄随机读取，支持列和行组筛选；现有解码准入与有界缓存继续限制内存。
-图缓存由本地版本变化通知更新，无需远端轮询。恢复、删除和配置变化也触发失效，防止同版本旧缓存复用。
-已提交的新图成功驻留缓存并满足共享冷加载的最低版本时，会取消过时的磁盘加载；解码工作、全局加载名额和本地 ReadView 释放后，再唤醒等待查询。单个 HTTP 请求取消仍不会放弃其他请求共享的加载，原加载时限继续生效。
-读视图覆盖一次 HTTP 读取。GC 按读视图进入的代次延迟回收旧文件，新查询可以继续进入；
-manifest/catalog 变化会使当批删除依据失效，同版本索引发布也受保护。回收标记有界，超限时保守
-延迟删除。恢复、清空、显式恢复检查/提交清理仍使用租户排他保护。扫描完成时仍可能存在
-`checkpoint.deferred_files`，维护调度会再次清理。读写缓存共用发布代次与不可变图，保留预算仍分别
-管理；空闲淘汰保留，freshness 不再依赖周期轮询。
-
-已持久化图的发布集中在 `TenantStore`。Direct、WAL、恢复与 compact 使用同一发布入口，
-HTTP 和 WAL 启动代码不再各自推动读缓存更新。读缓存可以复用不可变图；写缓存是否保留该图
-不影响本次读端发布。文件替换通知负责失效，包括恢复到较低版本或相同版本的情况。
-
-普通和流式查询共用存储层的索引选择、版本约束与失败退避规则。一次请求内复用 manifest 和
-catalog 查询结果，绑定具体 store 与租户。该复用不代替活跃读视图保护，调用者仍需持有读视图。
-
-## 任务与本地协调
-
-新建索引重建任务使用普通 `index_rebuild` 任务执行器，共用有界排队、取消、重试、进度和终态
-持久化。索引接口保留原有响应结构；以前独立保存的索引任务记录仍可查询。索引定义变化可以
-排入替代任务，旧任务的进度和结束不会覆盖替代任务。清理阶段按批次让出执行容量。
-
-本地任务是否存活由进程内注册表判定，取消直接通知执行上下文。正常运行无需取消状态轮询或
-GC 任务心跳。重启后没有执行者的活动记录会在查询/恢复检查中标记失败，可按已有 checkpoint
-重试；这不等于自动重跑所有任务。WAL 仍使用自己的受理、发布和重放协议。
-
-目录独占锁保证只有一个进程访问数据。持久化 writer 记录的 token/epoch 用于隔离租户代次，
-本地路径不依赖租约到期或续租。条件写、内容校验和发布前后的代次检查仍保留，避免恢复、删除
-或重建租户后旧任务继续写入。代次记录通过文件元数据验证缓存，减少重复 Parquet 解码。
-
-运行时统一取消并等待普通任务、增量索引和维护循环退出，纳入 WAL 关闭并将错误返回服务/CLI。
-最后才释放数据目录锁；后台工作退出超时则保留独占锁，后续可重试关闭。
-
-[2.3.0 已包含的离线恢复修复](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/product-p0-p1-review5-2026-10-03.zh-CN.md)为 Raft 持有独立目录锁，并复用 WAL 的固定锁文件。完整运行状态备份/恢复持有全部角色锁；恢复还锁定旧、新 `raft.db` inode 以保护旧程序。归档中的角色对象不能进入另一角色的嵌套根目录，旧归档中的锁对象只校验而不发布。恢复暂存文件以同文件系统硬链接发布，目标已出现时拒绝覆盖；中断恢复日志继续负责跨角色续跑。
-
-## 备份自动化
-
-以下自动化适用于单机；Raft 由外部调度调用集群备份 API，见[运维手册](raft-operations.zh-CN.md)。
-
-维护循环调度持久化普通备份任务，支持重启续做、失败退避、完整下载校验、可选隔离恢复演练及
-有界 S3 保留清理，复用现有任务执行器。配置和边界见[对象备份指南](object-backup.zh-CN.md)。
-
-## 模块边界
+## 5. 模块职责
 
 | 模块 | 职责 |
 | --- | --- |
-| `internal/adminui` | Go 二进制内嵌双语控制台、图表与结构化操作；调用既有 API，授权由网关负责 |
-| `internal/httpapi` | HTTP/GraphQL 协议、租户路由、请求准入、响应与追踪；认证授权由外部网关负责 |
-| `internal/ha` / `internal/replication` | Raft 多数派复制、成员与协议、快照和副本恢复 |
-| `internal/sharding` | 目录组、租户归属、路由与跨数据组迁移 |
-| `internal/storage` | 持久化、租户代次、读视图与缓存发布、查询索引选择、任务生命周期 |
-| `internal/storage/ingest` | 写入请求和结果契约、路径校验、前置条件、mutation 转换与冲突定位 |
-| `internal/storage/codec` | 提交 Parquet 编解码、共享实体/边行、布局版本与兼容内容哈希 |
-| `internal/storage/parquetio` | Arrow 列访问、值转换、读写参数与进程级解码准入 |
-| `internal/storage/admission` | 写入背压采样、阈值计算与背压错误 |
-| `internal/storage/identity` | 租户标识校验、对象路径分段转义与提交 ID 生成 |
-| `internal/maintenance` | 维护调度和决策，复用存储任务与预算，通过回调接入用量缓存及审计 |
-| `internal/graph` / `internal/query` | 图结构、查询规划与执行 |
-| `internal/backupstore` | 可选对象存储备份传输，不参与在线读写 |
-
-文件存储直接使用本地随机读取与有界目录遍历；保留测试和观测所需的窄接口，移除无调用者的
-单写入者包装层。维护调度不依赖 HTTP，可由同进程其他入口调用。
-
-存储子包不反向依赖 `storage`。租户锁、WAL 调度、发布和恢复仍由 `storage` 协调；原有公共
-类型和入口通过类型别名及薄封装保留。文件职责和依赖方向见[存储模块说明](../internal/storage/README.md)。
-此拆分保持对象键、Parquet/WAL 编码、错误身份及发布顺序。
-
-## 部署与数据格式
-
-服务与离线 CLI 独占 `GRAPHDB_DATA_DIR`。在线维护使用 HTTP，目录不能与另一个实例或旧版本共享。
-持久化布局仍为 `<prefix>/tenants/<tenant>/` 下的 manifest、commits、snapshots、indexes、config、tasks 等。
-本次精简保持已发布 2.0 的 Parquet/WAL 格式及数据目录兼容性，不引入第二种元数据编码。
-启动拒绝远端主存储配置和 PostgreSQL 协调标记。可选 Raft 模式提供复制和选主；需要新目录，其部署、恢复和任务限制见 [运行说明](raft-ha.zh-CN.md)。
-
-运行参数、兼容性和验收矩阵见[本地磁盘指南](local-disk.zh-CN.md)。
-
-单机 2.3.0 沿用 2.0/2.1/2.2 数据格式；停止旧进程后可复用原目录。替换 1.x 时须使用新目录，
-不提供 1.x 数据迁移或旧 MD5 契约，见[版本边界](naming-and-compatibility.zh-CN.md)。
+| `cmd/graphdb` | CLI 与 `serve` 服务入口（支持 `all` / `writer` / `reader` 模式） |
+| `internal/bootstrap` | S3 / Memory 存储栈装配、读写保护包装、租约续租生命周期与优雅停机释放 |
+| `internal/config` | 3.0 环境变量解析与对象存储／角色／WAL／GC 参数校验 |
+| `internal/storage` | `S3Store`、HTTP `Range` Reader、`WriterLease` CAS、对象存储 Group-Commit WAL、版本化图与 Parquet 索引、异步任务与宽限期 GC |
+| `internal/maintenance` | 自动压实、分批可续跑 GC、索引候选快速回收与孤儿 Writer WAL 自动接管 |
+| `internal/graph` / `internal/query` | 属性图数据模型、来源治理、JSON DSL 与 GraphQL 查询规划执行 |
+| `internal/httpapi` / `internal/adminui` | `/v1` HTTP API、读写准入背压、诊断指标与内嵌双语管理控制台 |
+| `internal/backupstore` | 跨桶／跨区域逻辑快照备份与无本地持久盘流式恢复 |
+| `sdk/go` / `sdk/python` | Go 与 Python 官方客户端 SDK（3.0.0） |

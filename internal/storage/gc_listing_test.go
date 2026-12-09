@@ -4,13 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 type blockedGCListingStore struct {
@@ -25,15 +23,6 @@ func (s *blockedGCListingStore) UnwrapObjectStore() ObjectStore { return s.Objec
 
 func (s *blockedGCListingStore) ListPage(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, string, error) {
 	if prefix == s.prefix {
-		// Model the FileStore permit held by one stalled filesystem call,
-		// in addition to the surrounding GC locks.
-		if files := exclusiveFileStore(s.ObjectStore); files != nil {
-			release, err := files.beginOperation(ctx, prefix)
-			if err != nil {
-				return nil, "", err
-			}
-			defer release()
-		}
 		s.once.Do(func() { close(s.entered) })
 		select {
 		case <-s.release:
@@ -47,11 +36,7 @@ func (s *blockedGCListingStore) ListPage(ctx context.Context, prefix, after stri
 func TestGCListingAllowsCommitAndWALBarrierProgress(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	objects := &blockedGCListingStore{ObjectStore: files, entered: make(chan struct{}), release: make(chan struct{})}
 	store := NewTenantStore(objects, "test")
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:seed", Kind: "host"}}}, CommitOptions{}); err != nil {
@@ -161,11 +146,7 @@ func TestLocalGCListingRetentionAndResume(t *testing.T) {
 			t.Run(fmt.Sprintf("dry_%t_budget_%d", dryRun, budget), func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
-				files, err := OpenFileStore(t.TempDir())
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer files.Close()
+				files := NewMemoryStore()
 				store := NewTenantStore(files, "test")
 				defer store.ShutdownTasks(ctx)
 				want := make(map[string]bool)
@@ -249,11 +230,7 @@ func TestLocalGCListingRetentionAndResume(t *testing.T) {
 func TestGCListingCancellationReleasesLocks(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	objects := &blockedGCListingStore{ObjectStore: files, entered: make(chan struct{}), release: make(chan struct{})}
 	store := NewTenantStore(objects, "test")
 	if _, err := store.InitTenant(ctx, "tenant-a"); err != nil {
@@ -273,49 +250,14 @@ func TestGCListingCancellationReleasesLocks(t *testing.T) {
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled listing: %v", err)
 	}
-	if len(files.gcEnumeration.sessions) != 0 || files.gcEnumeration.bytes != 0 {
-		t.Fatal("canceled GC retained continuation state")
-	}
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:1", Kind: "host"}}}, CommitOptions{}); err != nil {
 		t.Fatalf("canceled GC leaked a lock: %v", err)
 	}
 }
 
-func TestGCListingHandoffDoesNotHideSyncFailure(t *testing.T) {
-	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
-	store := NewTenantStore(files, "test")
-	if _, err := store.InitTenant(ctx, "tenant-a"); err != nil {
-		t.Fatal(err)
-	}
-	parent := filepath.Join(t.TempDir(), "file")
-	if err := os.WriteFile(parent, []byte("not a directory"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	missing := filepath.Join(parent, "child")
-	files.runtime.pendingDeleteDirectories.mark(missing)
-	defer clearTestPendingDir(&files.runtime.pendingDeleteDirectories, missing)
-	report, err := store.RunGC(ctx, "tenant-a", GCOptions{})
-	var pathErr *os.PathError
-	if !errors.As(err, &pathErr) || pathErr.Path != missing || report.Checkpoint.Completed {
-		t.Fatalf("directory sync failure was hidden by listing handoff: %+v %v", report.Checkpoint, err)
-	}
-	if len(files.gcEnumeration.sessions) != 0 || files.gcEnumeration.bytes != 0 {
-		t.Fatal("failed GC retained continuation state")
-	}
-}
-
 func TestLocalGCListingRetainsCatalogFailure(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	if _, err := store.CreateTenant(ctx, "tenant-a", TenantCreateOptions{}); err != nil {
 		t.Fatal(err)

@@ -64,9 +64,6 @@ func (s *TenantStore) TenantUsage(ctx context.Context, tenantID string) (report 
 		CheckedAt: mutationTime(ctx),
 	}
 	categories := map[string]*TenantUsageCategory{}
-	// Reuse directory entries only within this scan. Completed subtrees are
-	// evicted by ListPage; concurrent or subsequent usage scans get fresh maps.
-	ctx = context.WithValue(ctx, fileListDirectoriesKey{}, newFileListDirectories())
 	err = scanObjectPrefix(ctx, s.Objects, prefix, func(objects []ObjectInfo) error {
 		pages++
 		for _, object := range objects {

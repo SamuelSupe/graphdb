@@ -27,7 +27,7 @@ func (s *TenantStore) ensureInitialTenantMetadata(ctx context.Context, tenant st
 	var metadata TenantMetadata
 	var meta ObjectMeta
 	var configured, repair bool
-	if files := s.recoverableMetadataFiles(ctx); files != nil && files.Exclusive() {
+	if s.recoverableMetadataEnabled(ctx) {
 		unlock, err := s.lockLocalTenantMetadata(ctx, tenant)
 		if err != nil {
 			return err

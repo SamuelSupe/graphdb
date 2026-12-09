@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func (s parquetIndexLayout) decorateIndexCatalog(catalog *IndexCatalog, tenantID string) {

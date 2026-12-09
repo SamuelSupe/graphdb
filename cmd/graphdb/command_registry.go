@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 type commandKind uint8
@@ -11,13 +11,10 @@ type commandKind uint8
 const (
 	commandRegular commandKind = iota
 	commandServe
+	commandCoord
 	commandCoordinator
 	commandVersion
 	commandHelp
-	commandRouter
-	commandRecovery
-	commandStorageCleanup
-	commandReceiptCheck
 )
 
 type commandHandler func(context.Context, []string, *storage.TenantStore) error
@@ -31,14 +28,14 @@ type commandSpec struct {
 }
 
 var commandSpecs = []commandSpec{
-	{name: "cleanup-storage", usage: []string{"graphdb cleanup-storage (offline standalone: remove abandoned temporary files and empty directories)"}, kind: commandStorageCleanup, mutation: true},
-	{name: "receipt-check", usage: []string{"graphdb receipt-check <tenant-id> (offline)"}, kind: commandReceiptCheck},
-	{name: "runtime-backup", usage: []string{"graphdb runtime-backup <archive> [--max-bytes <bytes>] (offline)"}, kind: commandRecovery},
-	{name: "runtime-restore", usage: []string{"graphdb runtime-restore <archive> [--max-bytes <bytes>] [--isolated-cluster-recovery] (offline, empty target; isolation acknowledgement required for Raft)"}, kind: commandRecovery, mutation: true},
 	{name: "serve", usage: []string{"graphdb serve"}, kind: commandServe},
-	{name: "serve-router", usage: []string{"graphdb serve-router"}, kind: commandRouter},
+	{name: "coord", usage: []string{
+		"graphdb coord serve [--listen :9090] [--data-dir ./coord-data] [--storage local|memory] [--auth-token <token>] [--s3-bucket <bucket>] [--s3-endpoint <url>]",
+		"graphdb coord rebuild-from-s3 --data-dir <dir> --s3-bucket <bucket> [--s3-endpoint <url>] [--prefix <prefix>] [--dry-run] [--ignore-coord-snapshots]",
+		"graphdb coord inspect --endpoint <url> [--auth-token <token>] [--tenant <tenant-id>] [--prefix <prefix>]",
+	}, kind: commandCoord},
 	{name: "version", usage: []string{"graphdb version"}, kind: commandVersion},
-	{name: "coordinator", usage: []string{"graphdb coordinator (unsupported in local disk edition)"}, kind: commandCoordinator},
+	{name: "coordinator", usage: []string{"graphdb coordinator (unsupported in 3.0 object-storage edition)"}, kind: commandCoordinator},
 	{name: "init-tenant", usage: []string{"graphdb init-tenant <tenant-id>"}, mutation: true, handler: initTenant},
 	{name: "list-tenants", usage: []string{"graphdb list-tenants"}, handler: listTenants},
 	{name: "tenant", usage: []string{"graphdb tenant <tenant-id>"}, handler: tenantInfo},
@@ -63,7 +60,7 @@ var commandSpecs = []commandSpec{
 	{name: "deadletters", usage: []string{"graphdb deadletters <tenant-id> <source>"}, handler: deadLetters},
 	{name: "replay-deadletters", usage: []string{"graphdb replay-deadletters <tenant-id> <source> [limit]"}, mutation: true, handler: replayDeadLetters},
 	{name: "query", usage: []string{"graphdb query <tenant-id> <query.json>"}, handler: runQuery},
-	{name: "graphql", usage: []string{"graphdb graphql <tenant-id> <graphql-request.json>"}, handler: runGraphQL},
+	{name: "graphql", usage: []string{"graphdb graphql <tenant-id> <graphql-request.json>"}, mutation: false, handler: runGraphQL},
 	{name: "gql", usage: []string{"graphdb gql <tenant-id> <legacy-query.gql> (deprecated legacy text DSL)"}, handler: runGQL},
 	{name: "save-query", usage: []string{"graphdb save-query <tenant-id> <saved-query.json>"}, mutation: true, handler: saveQuery},
 	{name: "list-queries", usage: []string{"graphdb list-queries <tenant-id>"}, handler: listQueries},

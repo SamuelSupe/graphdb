@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 // sharedNoNotifyBackend wraps a MemoryStore without exposing OnChange so the
@@ -37,9 +37,9 @@ func TestStatefulStorageModelWithFaultInjection(t *testing.T) {
 			},
 		},
 		{
-			name: "local_file_store",
+			name: "memory_store",
 			newObject: func(t *testing.T) ObjectStore {
-				return NewFileStore(t.TempDir())
+				return NewMemoryStore()
 			},
 		},
 	}
@@ -157,6 +157,12 @@ func runStatefulStorageModelSeed(t *testing.T, objects ObjectStore, seed int64) 
 			}
 		}
 		if requireDeepAudit && hasSnapshot {
+			activeStore.indexUpdateMu.Lock()
+			tail := activeStore.indexUpdateTails[tenant]
+			activeStore.indexUpdateMu.Unlock()
+			if tail != nil {
+				<-tail
+			}
 			report, err := activeStore.AuditIntegrity(ctx, tenant, IntegrityAuditOptions{Deep: true})
 			if err != nil {
 				t.Fatalf("step %d (%s) AuditIntegrity error: %v", step, op, err)

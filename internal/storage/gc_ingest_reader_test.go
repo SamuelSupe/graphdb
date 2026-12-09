@@ -76,17 +76,9 @@ func (r *gcReceiptReadFault) ReadAt(p []byte, off int64) (int, error) {
 	return r.fileReader.ReadAt(p, off)
 }
 
-func newGCReceiptReadFixture(t testing.TB) (*TenantStore, *FileStore, *gcReceiptReadProbe, *WriterObjectCache) {
+func newGCReceiptReadFixture(t testing.TB) (*TenantStore, *MemoryStore, *gcReceiptReadProbe, *WriterObjectCache) {
 	t.Helper()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := files.Close(); err != nil {
-			t.Error(err)
-		}
-	})
+	files := NewMemoryStore()
 	cache := NewWriterObjectCache(files, WriterObjectCacheConfig{MaxBytes: 8 << 20, MaxKeys: 100})
 	probe := &gcReceiptReadProbe{ObjectStore: cache}
 	store := NewTenantStore(probe, "test")
@@ -196,9 +188,9 @@ func TestLocalReceiptReaderDoesNotCacheUnknownCompletionHint(t *testing.T) {
 			if probe.opens.Load() != 2 {
 				t.Fatalf("unknown timestamp cached: opens=%d", probe.opens.Load())
 			}
-			files.ingestReceiptHints.mu.Lock()
-			cached := len(files.ingestReceiptHints.entries)
-			files.ingestReceiptHints.mu.Unlock()
+			store.ingestReceiptHints.mu.Lock()
+			cached := len(store.ingestReceiptHints.entries)
+			store.ingestReceiptHints.mu.Unlock()
 			if cached != 0 {
 				t.Fatalf("unknown timestamp left %d hints", cached)
 			}
@@ -336,9 +328,13 @@ func TestLocalReceiptReaderRejectsHintFromReplacedOpenFile(t *testing.T) {
 	probe.wrap = func(source fileReader) fileReader {
 		return &gcReceiptBeforeRead{fileReader: source, action: func() error {
 			if changed.CompareAndSwap(false, true) {
-				// OpenReader already pinned the old inode. Replacing its key
-				// invalidates the lease before that old fd returns its footer.
-				return files.Put(ctx, key, replacementData)
+				// OpenReader already pinned the old snapshot. Replacing its key
+				// invalidates the lease before that old reader returns its footer.
+				if err := files.Put(ctx, key, replacementData); err != nil {
+					return err
+				}
+				store.localFileChanged(key)
+				return nil
 			}
 			return nil
 		}}
@@ -347,9 +343,9 @@ func TestLocalReceiptReaderRejectsHintFromReplacedOpenFile(t *testing.T) {
 	if err != nil || !read.retained || !changed.Load() {
 		t.Fatalf("old immutable fd not exercised: %+v %v", read, err)
 	}
-	files.ingestReceiptHints.mu.Lock()
-	cached := len(files.ingestReceiptHints.entries)
-	files.ingestReceiptHints.mu.Unlock()
+	store.ingestReceiptHints.mu.Lock()
+	cached := len(store.ingestReceiptHints.entries)
+	store.ingestReceiptHints.mu.Unlock()
 	if cached != 0 {
 		t.Fatalf("stale read refilled %d hints after replacement", cached)
 	}
@@ -363,46 +359,19 @@ func TestLocalReceiptReaderRejectsHintFromReplacedOpenFile(t *testing.T) {
 }
 
 func TestReceiptReaderHintsModeBoundary(t *testing.T) {
-	for _, mode := range []string{"manual", "memory", "non-exclusive", "replication-mode", "replicated-context", "replicated-store"} {
-		t.Run(mode, func(t *testing.T) {
-			ctx := context.Background()
-			var objects ObjectStore
-			var files *FileStore
-			if mode == "memory" {
-				objects = NewMemoryStore()
-			} else if mode == "non-exclusive" {
-				objects = NewFileStore(t.TempDir())
-			} else {
-				var err error
-				files, err = OpenFileStore(t.TempDir())
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { files.Close() })
-				objects = files
-			}
-			probe := &gcReceiptReadProbe{ObjectStore: objects}
-			store := NewTenantStore(probe, "test")
-			record := receiptGCFixture(mode, time.Now().UTC())
-			key := store.ingestBatchKey("tenant-a", "agent", "collector-a", mode)
-			probe.key = key
-			if err := objects.Put(ctx, key, retentionReceiptFixture(t, record, "current")); err != nil {
-				t.Fatal(err)
-			}
-			if mode == "replication-mode" {
-				store.ReplicationMode = true
-			}
-			if mode == "replicated-store" {
-				files.replicatedWrites.Store(true)
-			}
-			if mode == "replicated-context" {
-				ctx = ReplicatedContext(ctx, "gc-receipt-test", time.Now().UTC())
-			}
-			read, err := readGCReceiptForTest(store, ctx, key, time.Now().UTC().Add(-time.Hour), mode != "manual")
-			if err != nil || !read.retained || probe.opens.Load() != 0 || probe.gets.Load() != 1 {
-				t.Fatalf("hint crossed mode boundary: %+v opens=%d gets=%d err=%v", read, probe.opens.Load(), probe.gets.Load(), err)
-			}
-		})
+	ctx := context.Background()
+	objects := NewMemoryStore()
+	probe := &gcReceiptReadProbe{ObjectStore: objects}
+	store := NewTenantStore(probe, "test")
+	record := receiptGCFixture("manual", time.Now().UTC())
+	key := store.ingestBatchKey("tenant-a", "agent", "collector-a", "manual")
+	probe.key = key
+	if err := objects.Put(ctx, key, retentionReceiptFixture(t, record, "current")); err != nil {
+		t.Fatal(err)
+	}
+	read, err := readGCReceiptForTest(store, ctx, key, time.Now().UTC().Add(-time.Hour), false)
+	if err != nil || !read.retained || probe.opens.Load() != 0 || probe.gets.Load() != 1 {
+		t.Fatalf("manual mode used hints: %+v opens=%d gets=%d err=%v", read, probe.opens.Load(), probe.gets.Load(), err)
 	}
 }
 
@@ -446,9 +415,9 @@ func TestLocalReceiptReaderErrorsAndCancellation(t *testing.T) {
 			if !errors.Is(err, wantErr) {
 				t.Fatalf("error swallowed: got=%v want=%v", err, wantErr)
 			}
-			files.ingestReceiptHints.mu.Lock()
-			cached := len(files.ingestReceiptHints.entries)
-			files.ingestReceiptHints.mu.Unlock()
+			store.ingestReceiptHints.mu.Lock()
+			cached := len(store.ingestReceiptHints.entries)
+			store.ingestReceiptHints.mu.Unlock()
 			if cached != 0 {
 				t.Fatalf("failed read left %d hint entries", cached)
 			}
@@ -490,7 +459,7 @@ func BenchmarkGCReceiptReader(b *testing.B) {
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
 					if path == "cold" {
-						files.ingestReceiptHints.invalidate(key)
+						store.ingestReceiptHints.invalidate(key)
 					}
 					read, err := readGCReceiptForTest(store, ctx, key, now.Add(-time.Hour), path != "baseline")
 					if err != nil || read.invalid || read.retained != (age == "retained") {

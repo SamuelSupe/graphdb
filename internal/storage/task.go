@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"path"
 	"strings"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/backupstore"
-	storagetask "github.com/SamuelSupe/graphdb/v2/internal/storage/task"
+	storagetask "github.com/SamuelSupe/graphdb/v3/internal/storage/task"
 )
 
 const (
@@ -32,6 +32,15 @@ type (
 )
 
 func (s *TenantStore) StartTask(ctx context.Context, tenantID string, taskType string, params map[string]any) (Task, error) {
+	// Reject untrusted internal checkpoint injection on public StartTask calls;
+	// only RetryTask loads a verified checkpoint from an existing task record.
+	if _, injected := params[taskResumeCheckpointParam]; injected {
+		return Task{}, fmt.Errorf("%w: internal %s parameter is not allowed", ErrInvalidArgument, taskResumeCheckpointParam)
+	}
+	return s.startTaskInternal(ctx, tenantID, taskType, params)
+}
+
+func (s *TenantStore) startTaskInternal(ctx context.Context, tenantID string, taskType string, params map[string]any) (Task, error) {
 	if err := ValidateTenantID(tenantID); err != nil {
 		return Task{}, err
 	}
@@ -39,20 +48,11 @@ func (s *TenantStore) StartTask(ctx context.Context, tenantID string, taskType s
 	if err != nil {
 		return Task{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
-	if s.ReplicationMode && boolTaskParam(params, "automatic") {
-		return Task{}, fmt.Errorf("%w: automatic task scheduling is unavailable in HA; start tasks through the cluster API", ErrInvalidArgument)
-	}
-	if s.ReplicationMode && taskType == TaskTypeTenantRestoreDrill && stringTaskParam(params, "backup_key") == "" {
-		return Task{}, fmt.Errorf("%w: HA restore drills require an explicit backup_key", ErrInvalidArgument)
-	}
 	params = cloneTaskParams(params)
 	if err := validateTaskParams(taskType, params); err != nil {
 		return Task{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
 	namespace := s.Backups.Namespace()
-	if replicated, ok := ctx.Value(replicatedBackupNamespaceKey{}).(backupstore.Namespace); ok {
-		namespace = replicated
-	}
 	if taskType == TaskTypeTenantBackup && stringTaskParam(params, "destination") == "object" && namespace.Bucket == "" {
 		return Task{}, fmt.Errorf("%w: object backups are not configured; set GRAPHDB_BACKUP_S3_BUCKET", ErrInvalidArgument)
 	}
@@ -112,26 +112,6 @@ func (s *TenantStore) startTaskIDLocked(ctx context.Context, tenantID, taskType 
 	if err := s.EnsureTenantWritable(checkCtx, tenantID); err != nil {
 		return Task{}, err
 	}
-	if s.ReplicationMode && !replace {
-		tasks, err := s.queuedTasks(ctx, tenantID, TaskListOptions{Type: taskType, Status: TaskStatusQueued, Limit: 1})
-		if err != nil {
-			return Task{}, err
-		}
-		if len(tasks) > 0 {
-			current, err := json.Marshal(tasks[0].Params)
-			if err != nil {
-				return Task{}, err
-			}
-			next, err := json.Marshal(params)
-			if err != nil {
-				return Task{}, err
-			}
-			if string(current) != string(next) {
-				return Task{}, fmt.Errorf("%w: a different %s task is already queued", ErrConflict, taskType)
-			}
-			return tasks[0], nil
-		}
-	}
 
 	_, resuming := params[taskResumeCheckpointParam]
 	resuming = resuming || stringTaskParam(params, "retry_of") != ""
@@ -139,12 +119,6 @@ func (s *TenantStore) startTaskIDLocked(ctx context.Context, tenantID, taskType 
 	checkpoint, err = s.prepareTaskIngestCheckpoint(ctx, tenantID, taskType, checkpoint, resuming)
 	if err != nil {
 		return Task{}, err
-	}
-	if digest, _ := ctx.Value(replicatedImportKey{}).(string); taskType == TaskTypeBulkImport && digest != "" {
-		if checkpoint == nil {
-			checkpoint = make(map[string]any)
-		}
-		checkpoint[importSourceDigestCheckpoint] = digest
 	}
 	now := mutationTime(ctx)
 	task := Task{
@@ -189,15 +163,6 @@ func (s *TenantStore) startTaskIDLocked(ctx context.Context, tenantID, taskType 
 	if err := s.saveTask(ctx, task); err != nil {
 		cancel()
 		return Task{}, err
-	}
-	if IsReplicatedContext(ctx) {
-		cancel()
-		// Replicated workers discover queued work through the tenant registry,
-		// including restores whose target graph does not exist yet.
-		if err := s.addTenantToRegistry(ctx, tenantID); err != nil {
-			return Task{}, err
-		}
-		return task, nil
 	}
 	s.registerTaskCancel(tenantID, id, cancel)
 	launchPending = false
@@ -282,19 +247,39 @@ func (s *TenantStore) runTask(ctx context.Context, cancel context.CancelFunc, ta
 	task.ProgressTotal = taskProgressTotal(task.Type)
 	task.UpdatedAt = mutationTime(ctx)
 	s.trySaveTask(ctx, task)
-	stopHeartbeat := s.startTaskHeartbeat(ctx, task)
-	defer stopHeartbeat()
+	// Start heartbeat here only if not already started by runTaskAdmitted (e.g. direct unit-test calls to runTask).
+	stopHeartbeat := func() {}
+	if ctx.Value(taskHeartbeatActiveKey{}) == nil {
+		stopHeartbeat = s.startTaskHeartbeatWithCancel(ctx, cancel, task)
+		defer stopHeartbeat()
+	}
 	result, resultKey, err := s.runTaskOperation(ctx, task)
 	stopHeartbeat()
 	writeCtx, writeCancel := s.taskFinalizationContext(ctx)
 	defer writeCancel()
 	if task.Type == TaskTypeTenantRestore {
 		current, stateErr := s.GetTask(writeCtx, task.TenantID, task.ID)
-		if stateErr == nil && current.OwnerID == task.OwnerID && taskCheckpointBool(current, "purged_existing") {
-			if rebound, bindErr := s.rebindCurrentWriterFence(writeCtx, task.TenantID); bindErr != nil {
-				err = errors.Join(err, bindErr)
-			} else {
-				writeCtx = rebound
+		if stateErr == nil && current.OwnerID == task.OwnerID {
+			needsRebind := taskCheckpointBool(current, "purged_existing")
+			if !needsRebind {
+				if bound, ok := s.writerFenceFromContext(writeCtx, task.TenantID); ok {
+					needsRebind = s.writerFenceStillCurrent(writeCtx, task.TenantID, bound.fence) != nil
+				}
+			}
+			if needsRebind {
+				if rebound, bindErr := s.rebindCurrentWriterFence(writeCtx, task.TenantID); bindErr == nil {
+					writeCtx = rebound
+				} else if err != nil {
+					// If purge released the writer lease before re-acquisition failed,
+					// reacquire under purge rules so terminal failure state can persist.
+					if acqErr := s.acquireWriterLeaseForPurge(writeCtx, task.TenantID); acqErr == nil {
+						if rebound2, bindErr2 := s.rebindCurrentWriterFence(writeCtx, task.TenantID); bindErr2 == nil {
+							writeCtx = rebound2
+						}
+					}
+				} else {
+					err = errors.Join(err, bindErr)
+				}
 			}
 		}
 	}
@@ -329,9 +314,6 @@ func (s *TenantStore) runTask(ctx context.Context, cancel context.CancelFunc, ta
 }
 
 func (s *TenantStore) runTaskOperation(ctx context.Context, task Task) (map[string]any, string, error) {
-	if err := s.CheckTaskDiskSpace(ctx, task); err != nil {
-		return nil, "", err
-	}
 	ctx, err := s.taskIngestContext(ctx, task)
 	if err != nil {
 		return nil, "", err
@@ -433,6 +415,10 @@ func (s *TenantStore) rebuildIndexesForTask(ctx context.Context, tenantID string
 func (s *TenantStore) exportSnapshotTask(ctx context.Context, task Task) (map[string]any, string, error) {
 	total := taskProgressTotal(task.Type)
 	if resultKey := taskCheckpointString(task, "result_key"); resultKey != "" {
+		resTenant, _, okID := s.taskResultIdentityFromKey(resultKey)
+		if !okID || resTenant != task.TenantID {
+			return nil, "", fmt.Errorf("%w: export result checkpoint key is outside tenant scope", ErrInvalidArgument)
+		}
 		result, ok, err := s.loadTaskResultByKey(ctx, resultKey)
 		if err != nil {
 			return nil, "", err
@@ -625,8 +611,23 @@ func validateTaskParams(taskType string, params map[string]any) error {
 			return err
 		}
 	}
-	if intTaskParam(params, "limit") < 0 || intTaskParam(params, "keep_snapshots") < 0 || intTaskParam(params, "max_deletes") < 0 || int64TaskParam(params, "deadletter_max_age_seconds") < 0 || int64TaskParam(params, "task_max_age_seconds") < 0 || int64TaskParam(params, "query_timeout_ms") < 0 {
-		return fmt.Errorf("task numeric params must be non-negative")
+	for _, key := range []string{"limit", "keep_snapshots", "max_deletes", "deadletter_max_age_seconds", "task_max_age_seconds", "ingest_receipt_max_age_seconds", "query_timeout_ms"} {
+		val, present, err := parseInt64TaskParam(params, key)
+		if err != nil {
+			return err
+		}
+		if present && val < 0 {
+			return fmt.Errorf("task numeric params must be non-negative")
+		}
+	}
+	if dlAge, _, _ := parseInt64TaskParam(params, "deadletter_max_age_seconds"); dlAge > maxTaskDurationSeconds {
+		return fmt.Errorf("deadletter_max_age_seconds must be between 0 and %d", maxTaskDurationSeconds)
+	}
+	if taskAge, _, _ := parseInt64TaskParam(params, "task_max_age_seconds"); taskAge > maxTaskDurationSeconds {
+		return fmt.Errorf("task_max_age_seconds must be between 0 and %d", maxTaskDurationSeconds)
+	}
+	if queryMS, _, _ := parseInt64TaskParam(params, "query_timeout_ms"); queryMS > maxTaskDurationMillis {
+		return fmt.Errorf("query_timeout_ms must be between 0 and %d", maxTaskDurationMillis)
 	}
 	if err := validateIngestReceiptMaxAgeSeconds(int64TaskParam(params, "ingest_receipt_max_age_seconds")); err != nil {
 		return err
@@ -637,13 +638,69 @@ func validateTaskParams(taskType string, params map[string]any) error {
 func gcOptionsFromTask(params map[string]any) GCOptions {
 	return GCOptions{
 		KeepSnapshots:       intTaskParam(params, "keep_snapshots"),
-		DeadLetterMaxAge:    time.Duration(int64TaskParam(params, "deadletter_max_age_seconds")) * time.Second,
-		TaskMaxAge:          time.Duration(int64TaskParam(params, "task_max_age_seconds")) * time.Second,
-		IngestReceiptMaxAge: time.Duration(int64TaskParam(params, "ingest_receipt_max_age_seconds")) * time.Second,
+		DeadLetterMaxAge:    safeDurationFromSeconds(int64TaskParam(params, "deadletter_max_age_seconds")),
+		TaskMaxAge:          safeDurationFromSeconds(int64TaskParam(params, "task_max_age_seconds")),
+		IngestReceiptMaxAge: safeDurationFromSeconds(int64TaskParam(params, "ingest_receipt_max_age_seconds")),
 		CleanupIndexOrphans: boolTaskParam(params, "cleanup_index_orphans"),
 		CheckpointCursor:    stringTaskParam(params, "cursor"),
 		MaxDeletes:          intTaskParam(params, "max_deletes"),
 		DryRun:              boolTaskParam(params, "dry_run"),
+	}
+}
+
+const (
+	maxTaskDurationSeconds = int64(math.MaxInt64 / int64(time.Second))
+	maxTaskDurationMillis  = int64(math.MaxInt64 / int64(time.Millisecond))
+)
+
+func safeDurationFromSeconds(seconds int64) time.Duration {
+	if seconds <= 0 {
+		return 0
+	}
+	if seconds >= maxTaskDurationSeconds {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func parseInt64TaskParam(params map[string]any, key string) (int64, bool, error) {
+	value, ok := params[key]
+	if !ok || value == nil {
+		return 0, false, nil
+	}
+	switch typed := value.(type) {
+	case int:
+		return int64(typed), true, nil
+	case int64:
+		return typed, true, nil
+	case int32:
+		return int64(typed), true, nil
+	case uint:
+		if uint64(typed) > math.MaxInt64 {
+			return 0, true, fmt.Errorf("%s overflows int64", key)
+		}
+		return int64(typed), true, nil
+	case uint64:
+		if typed > math.MaxInt64 {
+			return 0, true, fmt.Errorf("%s overflows int64", key)
+		}
+		return int64(typed), true, nil
+	case float64:
+		if math.IsNaN(typed) || math.IsInf(typed, 0) || math.Trunc(typed) != typed {
+			return 0, true, fmt.Errorf("%s must be a finite integer", key)
+		}
+		if typed < float64(math.MinInt64) || typed >= float64(math.MaxInt64) {
+			return 0, true, fmt.Errorf("%s overflows int64", key)
+		}
+		return int64(typed), true, nil
+	case json.Number:
+		n, err := typed.Int64()
+		if err != nil {
+			return 0, true, fmt.Errorf("%s must be a valid int64: %v", key, err)
+		}
+		return n, true, nil
+	default:
+		return 0, true, fmt.Errorf("%s must be an integer", key)
 	}
 }
 
@@ -703,23 +760,11 @@ func intTaskParam(params map[string]any, key string) int {
 }
 
 func int64TaskParam(params map[string]any, key string) int64 {
-	value, ok := params[key]
-	if !ok {
+	n, _, err := parseInt64TaskParam(params, key)
+	if err != nil {
 		return 0
 	}
-	switch typed := value.(type) {
-	case int:
-		return int64(typed)
-	case int64:
-		return typed
-	case float64:
-		return int64(typed)
-	case json.Number:
-		n, _ := typed.Int64()
-		return n
-	default:
-		return 0
-	}
+	return n
 }
 
 func taskIDFromKey(key string) (string, bool) {
@@ -741,7 +786,7 @@ func (s *TenantStore) getTaskObject(ctx context.Context, tenantID string, taskID
 
 func (s *TenantStore) getTaskObjectWithMeta(ctx context.Context, tenantID string, taskID string) (Task, ObjectMeta, error) {
 	key := s.taskKey(tenantID, taskID)
-	if s.localFileStore() == nil {
+	if s.unsubscribe == nil {
 		s.clearWriterObjectKey(key)
 	}
 	data, meta, err := s.Objects.GetWithMeta(ctx, key)

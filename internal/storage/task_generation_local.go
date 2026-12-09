@@ -19,10 +19,8 @@ func taskUsesIngest(taskType string) bool {
 	return taskType == TaskTypeBulkImport || taskType == TaskTypeReplayDeadLetter
 }
 
-// Called under the tenant lock. Checkpoints from before generation tracking can
-// resume only in a tenant that has never been replaced.
 func (s *TenantStore) prepareTaskIngestCheckpoint(ctx context.Context, tenantID, taskType string, checkpoint map[string]any, resuming bool) (map[string]any, error) {
-	if s.localFileStore() == nil || !taskUsesIngest(taskType) {
+	if !taskUsesIngest(taskType) {
 		return checkpoint, nil
 	}
 	current, err := s.localIngestGeneration(ctx, tenantID)
@@ -47,7 +45,7 @@ func (s *TenantStore) prepareTaskIngestCheckpoint(ctx context.Context, tenantID,
 }
 
 func (s *TenantStore) taskIngestContext(ctx context.Context, task Task) (context.Context, error) {
-	if s.localFileStore() == nil || !taskUsesIngest(task.Type) {
+	if !taskUsesIngest(task.Type) {
 		return ctx, nil
 	}
 	generation := int64(1)

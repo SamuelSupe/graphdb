@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/query"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/query"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 )
 
 func TestEntityCursorSkipsEarlierPageObjects(t *testing.T) {
@@ -393,11 +393,7 @@ func TestRangeEdgeScanPrunesBeforePayloadDecode(t *testing.T) {
 			}
 		}
 	}
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	local := NewTenantStore(files, "test")
 	if err := local.writeParquetEdgeShards(ctx, "tenant-a", shards); err != nil {
 		t.Fatal(err)

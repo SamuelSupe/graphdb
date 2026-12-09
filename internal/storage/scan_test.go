@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestListEntitiesUsesPagesWithFiltersAndCursor(t *testing.T) {
@@ -354,11 +354,7 @@ func TestLocalScanCursorsRejectReplacedTenant(t *testing.T) {
 	for _, indexed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("indexed=%v", indexed), func(t *testing.T) {
 			ctx := context.Background()
-			files, err := OpenFileStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer files.Close()
+			files := NewMemoryStore()
 			store := NewTenantStore(files, "review")
 			for tenant, epoch := range map[string]string{"source": "new", "target": "old"} {
 				entities := []graph.Entity{}

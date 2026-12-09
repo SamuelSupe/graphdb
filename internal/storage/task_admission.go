@@ -80,11 +80,17 @@ func (s *TenantStore) admitTaskMode(ctx context.Context, task Task, replace bool
 		return Task{}, false, ErrTaskServiceClosed
 	}
 	key := taskActiveKey(task.TenantID, task.Type)
-	if active, ok := s.taskActive[key]; ok && !taskTerminal(active.Status) && !replace {
-		if !sameTaskParams(active.Params, task.Params) {
-			return Task{}, false, fmt.Errorf("%w: tenant %q already has %s task %q with different parameters", ErrConflict, task.TenantID, task.Type, active.ID)
+	if active, ok := s.taskActive[key]; ok && !replace {
+		_, stillRunning := s.taskCancels[taskRuntimeKey(active.TenantID, active.ID)]
+		if !taskTerminal(active.Status) || stillRunning {
+			if stillRunning && taskTerminal(active.Status) {
+				return Task{}, false, fmt.Errorf("%w: tenant %q %s task %q is still canceling", ErrTaskConflict, task.TenantID, task.Type, active.ID)
+			}
+			if !sameTaskParams(active.Params, task.Params) {
+				return Task{}, false, fmt.Errorf("%w: tenant %q already has %s task %q with different parameters", ErrConflict, task.TenantID, task.Type, active.ID)
+			}
+			return active, true, nil
 		}
-		return active, true, nil
 	}
 	select {
 	case s.taskQueueSlots <- struct{}{}:
@@ -122,6 +128,12 @@ func (s *TenantStore) runTaskAdmitted(ctx context.Context, cancel context.Cancel
 	defer cancel()
 	defer s.releaseTaskAdmission(task)
 	defer s.unregisterTaskCancel(task.TenantID, task.ID)
+	// Start heartbeat BEFORE waiting on queue/resident/execution slots so long-queued
+	// tasks are not mistakenly marked failed by remote reconcileInactiveTask, and remote
+	// cancellations promptly cancel runCtx.
+	stopHeartbeat := s.startTaskHeartbeatWithCancel(ctx, cancel, task)
+	defer stopHeartbeat()
+	ctx = context.WithValue(ctx, taskHeartbeatActiveKey{}, true)
 	if task.Type == TaskTypeTenantBackup && stringTaskParam(task.Params, "destination") == "object" {
 		// Network waits must not occupy the pool that compaction needs to
 		// relieve WAL backpressure. Bound captures and uploads together.

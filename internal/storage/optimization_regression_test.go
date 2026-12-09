@@ -10,57 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/admission"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/admission"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/codec"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 )
-
-func TestWriteReaderAtomicContextCrossStoreBatchIsolation(t *testing.T) {
-	ctx := context.Background()
-	storeNilRuntime := NewFileStore(t.TempDir())
-	defer storeNilRuntime.Close()
-
-	storeA, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatalf("open storeA: %v", err)
-	}
-	defer storeA.Close()
-	storeB, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatalf("open storeB: %v", err)
-	}
-	defer storeB.Close()
-
-	// Case 1: batch context carrying a non-exclusive FileStore (nil runtime)
-	// must not panic when writing to itself or to storeB.
-	nilBatchCtx := context.WithValue(ctx, fileBatchKey{}, storeNilRuntime)
-	if err := storeNilRuntime.Put(nilBatchCtx, "tenants/t1/probe0.bin", []byte("payload-0")); err != nil {
-		t.Fatalf("storeNilRuntime Put under own batch ctx: %v", err)
-	}
-	if err := storeB.Put(nilBatchCtx, "tenants/t1/probe1.bin", []byte("payload-1")); err != nil {
-		t.Fatalf("storeB Put under nil-runtime batch ctx: %v", err)
-	}
-
-	// Case 2: batch context carrying storeA (initialized runtime) must NOT defer
-	// storeB's directory sync into storeA's or storeB's pending directories.
-	batchCtx := context.WithValue(ctx, fileBatchKey{}, storeA)
-	if err := storeB.Put(batchCtx, "tenants/t1/probe2.bin", []byte("payload-2")); err != nil {
-		t.Fatalf("storeB Put under storeA batch ctx: %v", err)
-	}
-	storeA.runtime.pendingDirectories.mu.Lock()
-	pendingA := len(storeA.runtime.pendingDirectories.dirs)
-	storeA.runtime.pendingDirectories.mu.Unlock()
-	if pendingA != 0 {
-		t.Fatalf("expected storeA pendingDirs to remain empty, got %d", pendingA)
-	}
-	storeB.runtime.pendingDirectories.mu.Lock()
-	pendingB := len(storeB.runtime.pendingDirectories.dirs)
-	storeB.runtime.pendingDirectories.mu.Unlock()
-	if pendingB != 0 {
-		t.Fatalf("expected storeB pendingDirs to remain empty (synced eagerly), got %d", pendingB)
-	}
-}
 
 func TestIndexDiskCacheOversizedObjectDoesNotEvictWarmEntries(t *testing.T) {
 	dir := t.TempDir()
@@ -161,8 +115,7 @@ func TestGCSkipSnapshotCleanupPreservesExtraSnapshots(t *testing.T) {
 
 func TestWriterObjectCacheExistsOpenReaderAndSortedList(t *testing.T) {
 	ctx := context.Background()
-	inner := NewFileStore(t.TempDir())
-	defer inner.Close()
+	inner := NewMemoryStore()
 
 	cache := NewWriterObjectCache(inner, WriterObjectCacheConfig{
 		MaxBytes:    1 << 20,

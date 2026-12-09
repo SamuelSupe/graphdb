@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func (s *TenantStore) ListEdges(ctx context.Context, tenantID string, options EdgeScanOptions) (result EdgeScanResult, err error) {

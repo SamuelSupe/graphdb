@@ -5,18 +5,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 func TestAutomaticGCReusesReceiptHintsAndReportsObservations(t *testing.T) {
 	ctx := context.Background()
-	files, err := storage.OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
-	store := storage.NewTenantStore(files, "test")
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
 	defer store.ShutdownTasks(ctx)
 	request := storage.IngestRequest{Source: "agent", CollectorID: "collector", BatchID: "retained",
 		Items: []storage.IngestItem{{ExternalID: "a", Entity: &graph.Entity{ID: "host:a", Kind: "host"}}}}

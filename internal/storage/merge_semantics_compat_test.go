@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/codec"
 )
 
 func seedLegacyUntaggedTenantHistory(
@@ -317,7 +317,7 @@ func TestColdLoadLegacyUntaggedTailHashVerifiedFallbackAndMixedUpgrade(t *testin
 
 func TestColdLoadLegacyTailAfterUntaggedWrites(t *testing.T) {
 	ctx := context.Background()
-	writeCtx := UntaggedMergeSemanticsContext(ReplicatedContext(ctx, "raft-v5", time.Now()))
+	writeCtx := UntaggedMergeSemanticsContext(WithMutationTime(ctx, time.Now()))
 	const tenant = "tenant-legacy-raft"
 	update := graph.Entity{
 		ID: "host:existence", Kind: "host", Source: "cmdb",

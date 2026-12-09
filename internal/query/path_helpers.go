@@ -1,6 +1,6 @@
 package query
 
-import "github.com/SamuelSupe/graphdb/v2/internal/graph"
+import "github.com/SamuelSupe/graphdb/v3/internal/graph"
 
 func stringSliceAllows(value string, allowed []string) bool {
 	if len(allowed) == 0 {
@@ -45,10 +45,14 @@ func projectPathResult(result *Result, projection []string) {
 }
 
 func maxPathResults(request Request) int {
+	return maxPathResultsForVersion(0, request)
+}
+
+func maxPathResultsForVersion(version int64, request Request) int {
 	if request.Path.MaxPaths > 0 {
 		capLimit := maxQueryLimit + 1
 		if request.Cursor != "" {
-			capLimit = max(capLimit, pathPageResultLimit(request))
+			capLimit = max(capLimit, pathPageResultLimitForVersion(version, request))
 		}
 		if request.Path.MaxPaths > capLimit {
 			return capLimit
@@ -58,10 +62,14 @@ func maxPathResults(request Request) int {
 	if requiresCompletePathScan(request) {
 		return costResultLimit(request)
 	}
-	return pathPageResultLimit(request)
+	return pathPageResultLimitForVersion(version, request)
 }
 
 func pathPageResultLimit(request Request) int {
+	return pathPageResultLimitForVersion(0, request)
+}
+
+func pathPageResultLimitForVersion(version int64, request Request) int {
 	page := normalizedLimit(request.Limit)
 	if request.Cursor == "" {
 		return page + 1
@@ -69,6 +77,11 @@ func pathPageResultLimit(request Request) int {
 	cursor, err := parseCursor(request.Cursor)
 	if err != nil {
 		return page + 1
+	}
+	if !cursor.Legacy && cursor.After != "" && version > 0 && cursor.Version != version {
+		// Concurrent graph mutations may have shifted rows before cursor.After;
+		// avoid truncating the sorted window below the new cursor position.
+		return costResultLimit(request)
 	}
 	offset := cursor.Offset
 	if offset <= 0 && !cursor.Legacy {

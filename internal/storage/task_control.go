@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	storagetask "github.com/SamuelSupe/graphdb/v2/internal/storage/task"
+	storagetask "github.com/SamuelSupe/graphdb/v3/internal/storage/task"
 )
 
 const (
@@ -62,9 +62,18 @@ func (s *TenantStore) RetryTask(ctx context.Context, tenantID string, taskID str
 	if task.Status != TaskStatusFailed && task.Status != TaskStatusCanceled {
 		return Task{}, fmt.Errorf("%w: only failed or canceled tasks can be retried", ErrTaskConflict)
 	}
+	// If the canceled task's local goroutine is still unwinding cleanup, wait for
+	// it to exit before launching the retry so concurrent cleanup cannot race.
+	if done := s.taskRuntimeDone(tenantID, taskID); done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return Task{}, fmt.Errorf("%w: task %q is still canceling: %v", ErrTaskConflict, taskID, ctx.Err())
+		}
+	}
 	params := retryTaskParams(task)
 	params["retry_of"] = task.ID
-	return s.StartTask(ctx, tenantID, task.Type, params)
+	return s.startTaskInternal(ctx, tenantID, task.Type, params)
 }
 
 func retryTaskParams(task Task) map[string]any {
@@ -122,8 +131,24 @@ func (s *TenantStore) registerTaskCancel(tenantID string, taskID string, cancel 
 	if s.taskCancels == nil {
 		s.taskCancels = map[string]context.CancelFunc{}
 	}
-	s.taskCancels[taskRuntimeKey(tenantID, taskID)] = cancel
+	if s.taskDone == nil {
+		s.taskDone = map[string]chan struct{}{}
+	}
+	rtKey := taskRuntimeKey(tenantID, taskID)
+	s.taskCancels[rtKey] = cancel
+	if _, exists := s.taskDone[rtKey]; !exists {
+		s.taskDone[rtKey] = make(chan struct{})
+	}
 	s.taskMu.Unlock()
+}
+
+func (s *TenantStore) taskRuntimeDone(tenantID string, taskID string) <-chan struct{} {
+	s.taskMu.Lock()
+	defer s.taskMu.Unlock()
+	if s.taskDone == nil {
+		return nil
+	}
+	return s.taskDone[taskRuntimeKey(tenantID, taskID)]
 }
 
 func (s *TenantStore) ShutdownTasks(ctx context.Context) error {
@@ -171,7 +196,12 @@ func (s *TenantStore) StopBackground() {
 func (s *TenantStore) unregisterTaskCancel(tenantID string, taskID string) {
 	s.taskMu.Lock()
 	defer s.taskMu.Unlock()
-	delete(s.taskCancels, taskRuntimeKey(tenantID, taskID))
+	rtKey := taskRuntimeKey(tenantID, taskID)
+	delete(s.taskCancels, rtKey)
+	if ch, ok := s.taskDone[rtKey]; ok {
+		delete(s.taskDone, rtKey)
+		close(ch)
+	}
 }
 
 func (s *TenantStore) cancelTaskRuntime(tenantID string, taskID string) {

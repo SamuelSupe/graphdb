@@ -123,13 +123,10 @@ func (s *TenantStore) executionEnv(ctx context.Context) ExecutionEnv {
 	}
 	// Compatibility bridge for legacy white-box callers setting bare keys
 	// when no store-scoped ExecutionEnv is present.
-	if muted, _ := ctx.Value(taskProgressMutedKey{}).(bool); muted {
-		env.Progress = MutedReporter{}
-	}
 	if adj, _ := ctx.Value(adjacencyBuildKey{}).(bool); adj {
 		env.BuildOpts.AdjacencyEnabled = true
 	}
-	if ord, _ := ctx.Value(orderedIndexUpdateKey{}).(bool); ord {
+	if ord, _ := ctx.Value(orderedIndexUpdateKey{}).(bool); ord && !hasExplicitMutationTime(ctx) {
 		env.BuildOpts.OrderedCatchup = true
 	}
 	if online, _ := ctx.Value(explicitOnlineRebuildKey{}).(bool); online {

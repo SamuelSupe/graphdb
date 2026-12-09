@@ -50,7 +50,7 @@ func (p *rangeScanPrefetch) advance(kind, tenant string, version int64, objects 
 		return err
 	}
 	s := p.store
-	if decoded || n+1 >= len(objects) || exclusiveFileStore(s.Objects) != nil || s.indexCache == nil || s.indexCache.max == 0 {
+	if decoded || n+1 >= len(objects) || s.indexCache == nil || s.indexCache.max == 0 {
 		return nil
 	}
 	object := objects[n+1]

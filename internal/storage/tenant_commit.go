@@ -7,8 +7,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/ingest"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/ingest"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -55,7 +55,6 @@ func (s *TenantStore) enqueueCommitIndexUpdate(ctx context.Context, tenantID str
 	work.retainIndexInputs()
 	work.done = make(chan struct{})
 	bound, local := s.writerFenceFromContext(ctx, tenantID)
-	local = local && s.localFileStore() != nil && !IsReplicatedContext(ctx)
 	if local {
 		work.fence = bound.fence
 	}
@@ -254,7 +253,7 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 		attribute.Int("graphdb.index_update.coalesced_updates", work.coalesced),
 		attribute.Bool("graphdb.commit.outside_tenant_lock", true),
 	)
-	if s.localFileStore() != nil && s.writerFenceBound(ctx, tenantID) {
+	if s.writerFenceBound(ctx, tenantID) {
 		indexCtx = s.withBuildOpts(indexCtx, func(opts *IndexBuildOpts) {
 			opts.OrderedCatchup = true
 		})
@@ -320,13 +319,16 @@ func (s *TenantStore) CommitWithReport(ctx context.Context, tenantID string, mut
 		return CommitResult{}, err
 	}
 	span.SetAttributes(attribute.Bool("graphdb.commit.ingest_barrier_enabled", s.ingestBarrier != nil))
-	if s.localFileStore() == nil && s.ingestBarrier != nil {
+	resumeIngest := func() {}
+	if s.ingestBarrier != nil {
 		barrierCtx, barrierSpan := startStorageSpan(ctx, "graphdb.storage.commit.ingest_barrier", tenantTraceAttr(tenantID))
-		barrierErr := s.ingestBarrier(barrierCtx, tenantID)
+		resume, barrierErr := s.pauseLocalIngest(barrierCtx, tenantID)
 		endStorageSpan(barrierSpan, barrierErr)
-		if err := barrierErr; err != nil {
-			return CommitResult{}, err
+		if barrierErr != nil {
+			return CommitResult{}, barrierErr
 		}
+		resumeIngest = sync.OnceFunc(resume)
+		defer resumeIngest()
 	}
 
 	ensureCtx, ensureSpan := startStorageSpan(ctx, "graphdb.storage.commit.ensure_tenant_writable", tenantTraceAttr(tenantID))
@@ -354,7 +356,8 @@ func (s *TenantStore) CommitWithReport(ctx context.Context, tenantID string, mut
 	}
 	endStorageSpan(preflightSpan, nil)
 
-	result, reservation, err := s.commitWithinTenantLock(ctx, tenantID, mutations, opts, request)
+	result, reservation, err := s.commitWithinTenantLock(ctx, tenantID, mutations, opts, request, resumeIngest)
+	resumeIngest()
 	if err != nil {
 		return CommitResult{}, err
 	}
@@ -372,18 +375,7 @@ func (s *TenantStore) CommitWithReport(ctx context.Context, tenantID string, mut
 	return result, nil
 }
 
-func (s *TenantStore) commitWithinTenantLock(ctx context.Context, tenantID string, mutations graph.Mutations, opts CommitOptions, request DirectCommitRequest) (result CommitResult, reservation *directCommitReservation, err error) {
-	resumeIngest := func() {}
-	if s.localFileStore() != nil && s.ingestBarrier != nil {
-		barrierCtx, barrierSpan := startStorageSpan(ctx, "graphdb.storage.commit.ingest_barrier", tenantTraceAttr(tenantID))
-		resume, err := s.pauseLocalIngest(barrierCtx, tenantID)
-		endStorageSpan(barrierSpan, err)
-		if err != nil {
-			return CommitResult{}, nil, err
-		}
-		resumeIngest = sync.OnceFunc(resume)
-		defer resumeIngest()
-	}
+func (s *TenantStore) commitWithinTenantLock(ctx context.Context, tenantID string, mutations graph.Mutations, opts CommitOptions, request DirectCommitRequest, resumeIngest func()) (result CommitResult, reservation *directCommitReservation, err error) {
 	ctx, releaseView, err := s.ReadViewContext(ctx, tenantID)
 	if err != nil {
 		return CommitResult{}, nil, err
@@ -477,7 +469,7 @@ func (s *TenantStore) commitWithinTenantLock(ctx context.Context, tenantID strin
 	result.indexUpdate = nil
 	s.enqueueCommitIndexUpdate(criticalCtx, tenantID, indexWork)
 	releaseCritical()
-	if opts.AfterPublication != nil && s.localFileStore() != nil && !IsReplicatedContext(ctx) {
+	if opts.AfterPublication != nil {
 		opts.AfterPublication()
 	}
 	s.finishCommitIndexUpdate(criticalCtx, tenantID, indexWork, &result)
@@ -578,7 +570,7 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 
 	var policyReport graph.ApplyReport
 	policyCtx, policySpan := startStorageSpan(ctx, "graphdb.storage.commit.resolve_source_policy", tenantTraceAttr(tenantID))
-	mutations, policyReport, err = s.resolveSourcePolicy(policyCtx, tenantID, mutations)
+	mutations, policyReport, err = s.resolveSourcePolicyWithGraph(policyCtx, tenantID, mutations, loaded.Graph)
 	policySpan.SetAttributes(attribute.Int("graphdb.commit.policy_suppressed", len(policyReport.Suppressed)))
 	endStorageSpan(policySpan, err)
 	if err != nil {

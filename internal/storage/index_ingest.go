@@ -5,8 +5,8 @@ import (
 	"errors"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/admission"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/admission"
 )
 
 const (
@@ -18,9 +18,6 @@ const (
 // Coalesce the last queued batch in publication order. Each worker retains a
 // read view through index publication.
 func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantID string, work *commitIndexUpdate, deferOversized bool) bool {
-	if IsReplicatedContext(ctx) {
-		return false
-	}
 	s.taskMu.Lock()
 	if s.taskClosing {
 		s.taskMu.Unlock()
@@ -201,10 +198,7 @@ type localMaintenanceCompletion struct {
 
 // While immutable maintenance objects are prepared, retain coalesced index
 // demand rather than letting foreground WAL completion wait for build memory.
-func (s *TenantStore) beginLocalIndexMaintenance(ctx context.Context, tenantID string) func() {
-	if s.localFileStore() == nil || s.ReplicationMode || IsReplicatedContext(ctx) {
-		return func() {}
-	}
+func (s *TenantStore) beginLocalIndexMaintenance(_ context.Context, tenantID string) func() {
 	s.indexUpdateMu.Lock()
 	if s.localIndexMaintenance == nil {
 		s.localIndexMaintenance = make(map[string]int)

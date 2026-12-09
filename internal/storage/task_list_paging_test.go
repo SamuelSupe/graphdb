@@ -94,11 +94,7 @@ type countedTaskFiles struct{ *countingObjectStore }
 func (s countedTaskFiles) UnwrapObjectStore() ObjectStore { return s.ObjectStore }
 
 func TestLocalTaskListReadsOnlySelectedTerminalPayloads(t *testing.T) {
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	counter := newCountingObjectStore(files)
 	store := NewTenantStore(countedTaskFiles{counter}, "test")
 	ctx := t.Context()
@@ -164,14 +160,9 @@ func TestLocalTaskListReadsOnlySelectedTerminalPayloads(t *testing.T) {
 }
 
 func TestQueuedMaintenancePollTracksChangesWithoutReadingHistory(t *testing.T) {
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	counter := newCountingObjectStore(files)
 	store := NewTenantStore(countedTaskFiles{counter}, "test")
-	store.ReplicationMode = true
 	const tenant = "tenant-a"
 	for i := range 256 {
 		task := Task{ID: fmt.Sprintf("finished-%03d", i), TenantID: tenant, Type: TaskTypeGC, Status: TaskStatusSucceeded}

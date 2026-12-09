@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"fmt"
+	"strings"
 )
 
 func (s *TenantStore) prepareTenantCreateLease(ctx context.Context, tenantID string) error {
@@ -33,11 +34,20 @@ func (s *TenantStore) prepareTenantCreateLease(ctx context.Context, tenantID str
 
 func (s *TenantStore) tenantResidualObjectsExist(ctx context.Context, tenantID string) (bool, error) {
 	leaseKey := s.writerLeaseKey(tenantID)
+	tenantPrefix := s.tenantObjectPrefix(tenantID)
 	return objectPrefixMatches(
-		ctx, s.Objects, s.tenantObjectPrefix(tenantID),
+		ctx, s.Objects, tenantPrefix,
 		func(object ObjectInfo) bool {
-			_, retained := s.retainedRestoreMetadata(ctx, tenantID)
-			return object.Key != leaseKey && !(retained && object.Key == s.tenantMetadataKey(tenantID))
+			if object.Key == leaseKey {
+				return false
+			}
+			if _, retained := s.retainedRestoreMetadata(ctx, tenantID); retained {
+				rel := strings.TrimPrefix(object.Key, tenantPrefix)
+				if object.Key == s.tenantMetadataKey(tenantID) || strings.HasPrefix(rel, "tasks/") || strings.HasPrefix(rel, "backups/") {
+					return false
+				}
+			}
+			return true
 		},
 	)
 }

@@ -15,9 +15,7 @@ var rangeCompactionSlot = make(chan struct{}, 1)
 const rangeCompactionBytesPerSecond = int64(16 << 20)
 
 func (s *TenantStore) scheduleRangeCompaction(tenant string) {
-	// Raft maintenance is invoked by the replicated maintenance command. Never
-	// create independent, non-replicated publications on individual replicas.
-	if !s.WriteIndexAdjacencyPages || s.ReplicationMode || s.localFileStore() == nil {
+	if !s.WriteIndexAdjacencyPages {
 		return
 	}
 	select {

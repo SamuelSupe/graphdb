@@ -4,14 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func persistedIndexObjectKeys(t *testing.T, store *TenantStore, tenant string, catalog IndexCatalog) map[string]struct{} {
@@ -33,11 +31,7 @@ func persistedIndexObjectKeys(t *testing.T, store *TenantStore, tenant string, c
 func TestLocalGCWaitingForPinnedViewAllowsNewReads(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { files.Close() })
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	if _, err := store.Commit(ctx, "tenant-a", indexMutations(), CommitOptions{}); err != nil {
 		t.Fatal(err)
@@ -68,29 +62,9 @@ func TestLocalGCWaitingForPinnedViewAllowsNewReads(t *testing.T) {
 	}
 }
 
-func BenchmarkLocalViewInvalidation(b *testing.B) {
-	for _, tenants := range []int{1, 1000} {
-		b.Run(fmt.Sprint(tenants), func(b *testing.B) {
-			runtime := fileRuntime{views: make(map[string]*localViewGate, tenants)}
-			for i := range tenants {
-				runtime.views[fmt.Sprintf("test/tenants/tenant-%d/", i)] = &localViewGate{}
-			}
-			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				runtime.invalidateViewFile("test/tenants/tenant-0/indexes/catalog.parquet", false)
-			}
-		})
-	}
-}
-
 func TestLocalGCRetirementSurvivesReadersAndSameVersionCatalogChanges(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	defer store.ShutdownTasks(ctx)
 	for _, id := range []string{"host:a", "host:b"} {
@@ -109,7 +83,7 @@ func TestLocalGCRetirementSurvivesReadersAndSameVersionCatalogChanges(t *testing
 	if err := files.Put(ctx, key, data); err != nil {
 		t.Fatal(err)
 	}
-	reads := &gcOrphanReadStore{FileStore: files, key: key}
+	reads := &gcOrphanReadStore{MemoryStore: files, key: key}
 	store.Objects = reads
 	old, err := store.PinReadView(ctx, "tenant-a")
 	if err != nil {
@@ -177,18 +151,18 @@ func TestLocalGCRetirementSurvivesReadersAndSameVersionCatalogChanges(t *testing
 }
 
 type gcOrphanReadStore struct {
-	*FileStore
+	*MemoryStore
 	key   string
 	opens atomic.Int64
 }
 
-func (s *gcOrphanReadStore) UnwrapObjectStore() ObjectStore { return s.FileStore }
+func (s *gcOrphanReadStore) UnwrapObjectStore() ObjectStore { return s.MemoryStore }
 
 func (s *gcOrphanReadStore) OpenReader(ctx context.Context, key string) (fileReader, error) {
 	if key == s.key {
 		s.opens.Add(1)
 	}
-	return s.FileStore.OpenReader(ctx, key)
+	return s.MemoryStore.OpenReader(ctx, key)
 }
 
 func TestRebuildIndexesDefersOrphanIndexObjectCleanupToGC(t *testing.T) {
@@ -675,11 +649,7 @@ func (s unsupportedConditionalDeleteStore) DeleteConditional(ctx context.Context
 
 func TestIndexGCCheckpointRechecksReferencesAndProtectsReadViews(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	store := newParquetIndexTenantStore(files, "test")
 	for i := 0; i < 2; i++ {
 		if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: fmt.Sprintf("host:%d", i), Kind: "host"}}}, CommitOptions{}); err != nil {
@@ -767,20 +737,12 @@ func TestIndexGCCheckpointRechecksReferencesAndProtectsReadViews(t *testing.T) {
 // Seed the on-disk orphan fixture before starting any readers or collectors.
 // These tests exercise GC on existing files; no writer durability barrier is
 // needed for each fixture file. Real writes during collection use FileStore.
-func seedObsoleteGCRecords(t *testing.T, files *FileStore, store *TenantStore, count int) {
+func seedObsoleteGCRecords(t *testing.T, files ObjectStore, store *TenantStore, count int) {
 	t.Helper()
+	ctx := context.Background()
 	for i := 0; i < count; i++ {
 		key := store.entityRecordKey("tenant-a", fmt.Sprintf("host:%04d", i))
-		filename, err := files.path(key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if i == 0 {
-			if err := os.MkdirAll(filepath.Dir(filename), 0700); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := os.WriteFile(filename, []byte("obsolete"), 0600); err != nil {
+		if err := files.Put(ctx, key, []byte("obsolete")); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -790,11 +752,7 @@ func TestLocalGCAllowsReadViewsBetweenBatches(t *testing.T) {
 	for _, maxDeletes := range []int{0, gcBatchDeletes + 17} {
 		t.Run(fmt.Sprintf("max_deletes_%d", maxDeletes), func(t *testing.T) {
 			ctx := context.Background()
-			files, err := OpenFileStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer files.Close()
+			files := NewMemoryStore()
 			objects := newBlockingTenantDeleteStore(files, "test/tenants/tenant-a/indexes/entities/by-id/")
 			store := NewTenantStore(objects, "test")
 			if _, err := store.InitTenant(ctx, "tenant-a"); err != nil {
@@ -883,11 +841,7 @@ func TestLocalGCAllowsReadViewsBetweenBatches(t *testing.T) {
 
 func TestLocalGCYieldsTaskExecutionBetweenBatches(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	objects := newBlockingTenantDeleteStore(files, "test/tenants/tenant-a/indexes/entities/by-id/")
 	store := NewTenantStore(objects, "test")
 	store.taskExecutionSlots = make(chan struct{}, 1)

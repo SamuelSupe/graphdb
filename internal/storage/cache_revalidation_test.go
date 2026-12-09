@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 type pausedManifestReadStore struct {
@@ -128,11 +128,7 @@ func TestReaderCachePublicationSupersedesQueuedLoad(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			files, err := OpenFileStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer files.Close()
+			files := NewMemoryStore()
 			writer := NewTenantStore(files, "test")
 			if _, err := writer.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "one", Kind: "host"}}}, CommitOptions{}); err != nil {
 				t.Fatal(err)
@@ -157,10 +153,11 @@ func TestReaderCachePublicationSupersedesQueuedLoad(t *testing.T) {
 				}
 				done <- err
 			}()
+			runtime := reader.ensureViewRuntime()
 			for {
-				files.runtime.mu.Lock()
-				views := len(files.runtime.views)
-				files.runtime.mu.Unlock()
+				runtime.mu.Lock()
+				views := len(runtime.views)
+				runtime.mu.Unlock()
 				if views != 0 {
 					break
 				}
@@ -180,9 +177,9 @@ func TestReaderCachePublicationSupersedesQueuedLoad(t *testing.T) {
 			if cache.Status("tenant-a").Loading || len(cache.loadSlots) != 1 {
 				t.Fatal("publication retained load registration or changed another load's admission")
 			}
-			files.runtime.mu.Lock()
-			views := len(files.runtime.views)
-			files.runtime.mu.Unlock()
+			runtime.mu.Lock()
+			views := len(runtime.views)
+			runtime.mu.Unlock()
 			if views != 0 {
 				t.Fatal("queued load retained its read view")
 			}
@@ -417,11 +414,7 @@ func TestReaderCachePublicationReleasesObsoleteSharedLoad(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/%v", timeout, cancelError), func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				files, err := OpenFileStore(t.TempDir())
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer files.Close()
+				files := NewMemoryStore()
 				writer := NewTenantStore(files, "test")
 				defer writer.ShutdownTasks(context.Background())
 				if _, err := writer.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "one", Kind: "host"}}}, CommitOptions{}); err != nil {
@@ -472,9 +465,10 @@ func TestReaderCachePublicationReleasesObsoleteSharedLoad(t *testing.T) {
 				if cache.Status("tenant-a").Loading || len(cache.loadSlots) != 0 {
 					t.Fatal("obsolete shared load retained registration or global admission")
 				}
-				files.runtime.mu.Lock()
-				views := len(files.runtime.views)
-				files.runtime.mu.Unlock()
+				runtime := reader.ensureViewRuntime()
+				runtime.mu.Lock()
+				views := len(runtime.views)
+				runtime.mu.Unlock()
 				if views != 0 {
 					t.Fatal("obsolete shared load retained its local read view")
 				}

@@ -1,14 +1,14 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
+	"path"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -16,19 +16,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 
 	"go.opentelemetry.io/otel"
 )
 
 func TestIngestServiceRecoveryBoundsTerminalHistory(t *testing.T) {
 	config := DefaultIngestServiceConfig(t.TempDir())
+	config.WAL.Objects = NewMemoryStore()
+	config.WAL.Prefix = "test"
 	config.QueueMemoryBytes = 8 << 20
 	config.FlushInterval = time.Hour
-	file, err := os.Create(filepath.Join(config.WAL.Dir, ingestWALSegmentName(1)))
-	if err != nil {
-		t.Fatal(err)
-	}
+	var segBuf bytes.Buffer
 	var lsn uint64
 	write := func(kind IngestWALRecordType, value any) {
 		t.Helper()
@@ -37,7 +36,7 @@ func TestIngestServiceRecoveryBoundsTerminalHistory(t *testing.T) {
 			t.Fatal(err)
 		}
 		lsn++
-		if _, err := file.Write(encodeIngestWALFrame(kind, lsn, payload)); err != nil {
+		if err := encodeIngestWALFrame(&segBuf, kind, lsn, payload); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -50,7 +49,8 @@ func TestIngestServiceRecoveryBoundsTerminalHistory(t *testing.T) {
 			write(IngestWALFinalized, walPendingStateEnvelope{RecordID: id, State: IngestStateCommitted})
 		}
 	}
-	if err := file.Close(); err != nil {
+	segKey := path.Join(config.WAL.streamPrefix(), "segments", formatObjectWALSegmentName(1, 1, 1))
+	if err := config.WAL.Objects.Put(context.Background(), segKey, segBuf.Bytes()); err != nil {
 		t.Fatal(err)
 	}
 	runtime.GC()
@@ -1384,98 +1384,6 @@ func TestIngestServicePersistsIdentityConflictStatusAcrossRestart(t *testing.T) 
 	}
 }
 
-func TestIngestServiceFailsClosedAfterRuntimeWALFailure(t *testing.T) {
-	store := NewTenantStore(NewMemoryStore(), "test")
-	config := testIngestServiceConfig(t)
-	config.FlushInterval = time.Hour
-	config.FlushMaxRequests = 8
-	fault := &ingestWALFaultFile{failAfterWrite: 1}
-	config.WAL.openWriterFile = ingestWALFaultOpener(fault)
-	service, err := OpenIngestService(store, config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	closed := false
-	defer func() {
-		if !closed {
-			_ = service.Close(context.Background())
-		}
-	}()
-
-	prefixRequest := ingestEntityRequest("batch-wal-prefix", "host:prefix")
-	prefixAccepted, err := service.Accept(context.Background(), "tenant-a", prefixRequest)
-	if err != nil {
-		t.Fatalf("accept valid WAL prefix: %v", err)
-	}
-	readiness := service.Readiness()
-	if readiness.Pending != 1 {
-		t.Fatalf("readiness after valid prefix = %#v, want one pending request", readiness)
-	}
-
-	_, err = service.Accept(
-		context.Background(),
-		"tenant-a",
-		ingestEntityRequest("batch-wal-failure", "host:failure"),
-	)
-	if !errors.Is(err, ErrIngestWALFailed) {
-		t.Fatalf("runtime WAL failure acceptance err = %v, want ErrIngestWALFailed", err)
-	}
-	readiness = service.Readiness()
-	if readiness.Ready || readiness.Writable || readiness.LastError == "" {
-		t.Fatalf("readiness after runtime WAL failure = %#v, want not ready/writable with error", readiness)
-	}
-	_, err = service.Accept(
-		context.Background(),
-		"tenant-a",
-		ingestEntityRequest("batch-wal-after-failure", "host:after-failure"),
-	)
-	if !errors.Is(err, ErrIngestWALFailed) {
-		t.Fatalf("post-failure acceptance err = %v, want ErrIngestWALFailed", err)
-	}
-	waitCtx, stopWait := context.WithTimeout(context.Background(), time.Second)
-	_, waitErr := service.Wait(waitCtx, prefixAccepted)
-	stopWait()
-	if !errors.Is(waitErr, ErrIngestWALFailed) {
-		t.Errorf("wait after fatal WAL error = %v, want ErrIngestWALFailed", waitErr)
-	}
-
-	closeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
-	started := time.Now()
-	closeErr := service.Close(closeCtx)
-	cancel()
-	closed = true
-	if elapsed := time.Since(started); elapsed >= time.Second {
-		t.Fatalf("close with pending request took %s, want under one second", elapsed)
-	}
-	if !errors.Is(closeErr, ErrIngestWALFailed) {
-		t.Fatalf("close after runtime WAL failure err = %v, want ErrIngestWALFailed", closeErr)
-	}
-
-	recoveryConfig := config
-	recoveryConfig.WAL.openWriterFile = nil
-	reopened, err := OpenIngestService(store, recoveryConfig)
-	if err != nil {
-		t.Fatalf("reopen after runtime WAL failure: %v", err)
-	}
-	defer closeIngestService(t, reopened)
-	recovered, err := reopened.Accept(context.Background(), "tenant-a", prefixRequest)
-	if err != nil {
-		t.Fatalf("accept recovered prefix: %v", err)
-	}
-	flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer flushCancel()
-	if err := reopened.FlushTenant(flushCtx, "tenant-a"); err != nil {
-		t.Fatalf("flush recovered prefix: %v", err)
-	}
-	recoveredResult, err := reopened.Wait(flushCtx, recovered)
-	if err != nil {
-		t.Fatalf("wait recovered prefix: %v", err)
-	}
-	if recoveredResult.Version != 1 || recoveredResult.Applied != 1 || recoveredResult.Failed != 0 {
-		t.Fatalf("recovered prefix result = %#v, want one applied mutation at version 1", recoveredResult)
-	}
-}
-
 func TestIngestServiceFailsClosedWhenFlushRequiresRepair(t *testing.T) {
 	store := &repairRequiredIngestStore{
 		TenantStore: NewTenantStore(NewMemoryStore(), "test"),
@@ -1922,6 +1830,8 @@ func (s *failIngestRecordOnceStore) DeleteConditional(ctx context.Context, key s
 func testIngestServiceConfig(t *testing.T) IngestServiceConfig {
 	t.Helper()
 	config := DefaultIngestServiceConfig(t.TempDir())
+	config.WAL.Objects = NewMemoryStore()
+	config.WAL.Prefix = "test"
 	config.WAL.FsyncInterval = time.Millisecond
 	config.WAL.BufferBytes = 1024
 	config.WAL.MaxBytes = 16 * 1024 * 1024

@@ -5,9 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path"
-	"path/filepath"
 	"time"
 )
 
@@ -41,21 +39,16 @@ func (s *TenantStore) coordinationMarkerKey() string {
 }
 
 func (s *TenantStore) EnsureLocalWriterAllowed(ctx context.Context) error {
-	files := s.localFileStore()
-	return s.ensureLocalWriterAllowed(ctx, files != nil && files.receiptPrefix != "" && !files.replicatedWrites.Load())
-}
-
-// An offline migration may copy an intact packed database as a physical file.
-func (s *TenantStore) EnsureLocalMigrationAllowed(ctx context.Context) error {
-	if files := s.localFileStore(); files != nil {
-		if err := files.CheckStandaloneDirectory(); err != nil {
-			return err
+	// Guard against split-brain when an s3cas (non-coordinated) writer opens a
+	// prefix actively owned by an embedded/remote/raft coordinator.
+	if FindCoordinatedObjectStore(s.Objects) == nil {
+		if owner, active, err := ActiveCoordOwner(ctx, s.Objects, s.Prefix); err != nil {
+			return fmt.Errorf("check coordinator owner marker: %w", err)
+		} else if active {
+			return fmt.Errorf("%w: cannot open prefix %q in s3cas mode while owned by %s coordinator cluster %q (instance=%q)",
+				ErrCoordOwnerConflict, cleanPrefix(s.Prefix), owner.Mode, owner.ClusterID, owner.InstanceID)
 		}
 	}
-	return s.ensureLocalWriterAllowed(ctx, true)
-}
-
-func (s *TenantStore) ensureLocalWriterAllowed(ctx context.Context, allowPacked bool) error {
 	data, err := s.Objects.Get(ctx, s.coordinationMarkerKey())
 	if errors.Is(err, ErrNotFound) {
 		return nil
@@ -68,105 +61,14 @@ func (s *TenantStore) ensureLocalWriterAllowed(ctx context.Context, allowPacked 
 		return err
 	}
 	if marker.Backend == "postgres" {
-		return fmt.Errorf("local writer is disabled: object prefix is managed by PostgreSQL coordinator namespace %q", marker.Namespace)
+		return fmt.Errorf("writer is disabled: object prefix is managed by legacy PostgreSQL coordinator namespace %q", marker.Namespace)
 	}
-	if marker.LayoutVersion == packedReceiptMarkerLayoutVersion && !allowPacked {
-		return fmt.Errorf("packed receipts require standalone storage with receipt packing enabled")
-	}
-	return nil
-}
-
-// The existing marker is checked by older binaries before they serve requests.
-// Publish it before opening a pack or removing any legacy receipt.
-func (s *FileStore) EnableLocalReceiptPacking(ctx context.Context, prefix string) error {
-	if !s.Exclusive() {
-		return fmt.Errorf("packed receipts require exclusive data-directory ownership")
-	}
-	if err := s.ensurePackedReceiptMarker(ctx, prefix); err != nil {
-		return err
-	}
-	s.receiptPrefix = path.Join(cleanPrefix(prefix), "tenants") + "/"
-	s.receiptReadOnly = false
-	return nil
-}
-
-// Offline inspection can read packed receipts without changing the format.
-// An offline mutation keeps a legacy directory on the loose-file layout.
-func (s *FileStore) UseLocalReceiptsOffline(ctx context.Context, prefix string, mutate bool) error {
-	tenantPrefix := path.Join(cleanPrefix(prefix), "tenants")
-	if !mutate {
-		s.receiptPrefix = tenantPrefix + "/"
-		s.receiptReadOnly = true
-		return nil
-	}
-	data, err := s.Get(ctx, path.Join(cleanPrefix(prefix), "coordination", "mode.json"))
-	if err == nil {
-		marker, err := decodeCoordinationMarker(data)
-		if err != nil {
-			return err
-		}
-		if marker.LayoutVersion == packedReceiptMarkerLayoutVersion {
-			return s.EnableLocalReceiptPacking(ctx, prefix)
-		}
-	} else if !errors.Is(err, ErrNotFound) {
-		return err
-	}
-	// Preview builds could leave packs without a guard. Protect those
-	// directories before allowing an offline mutation to change their data.
-	dir, err := s.path(tenantPrefix)
-	if err != nil {
-		return err
-	}
-	if err := s.walkSafeDir(dir, false, nil); err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil
-		}
-		return err
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !entry.IsDir() {
-			continue
-		}
-		if _, err := os.Lstat(filepath.Join(dir, entry.Name(), receiptDatabase)); err == nil {
-			return s.EnableLocalReceiptPacking(ctx, prefix)
-		} else if !os.IsNotExist(err) {
-			return err
-		}
+	if marker.LayoutVersion == packedReceiptMarkerLayoutVersion {
+		return fmt.Errorf("object prefix contains 2.x local packed-receipt marker; use a clean 3.0 object-storage prefix or restore from backup")
 	}
 	return nil
 }
 
-func (s *FileStore) ensurePackedReceiptMarker(ctx context.Context, prefix string) error {
-	key := path.Join(cleanPrefix(prefix), "coordination", "mode.json")
-	data, meta, err := s.GetWithMeta(ctx, key)
-	if err == nil {
-		marker, err := decodeCoordinationMarker(data)
-		if err != nil {
-			return err
-		}
-		if marker.Backend != "local" {
-			return fmt.Errorf("cannot enable packed receipts for %q coordination", marker.Backend)
-		}
-		if marker.LayoutVersion == packedReceiptMarkerLayoutVersion {
-			return nil
-		}
-	} else if !errors.Is(err, ErrNotFound) {
-		return err
-	}
-	marker := coordinationMarker{LayoutVersion: packedReceiptMarkerLayoutVersion, Backend: "local", UpdatedAt: time.Now().UTC()}
-	encoded, err := json.Marshal(marker)
-	if err != nil {
-		return err
-	}
-	if _, err := s.PutConditional(ctx, key, encoded, PutCondition{IfMatch: meta.ETag, IfNoneMatch: !meta.Exists}); err != nil {
-		return fmt.Errorf("protect packed receipts from older binaries: %w", err)
-	}
-	return nil
+func (s *TenantStore) EnsureLocalMigrationAllowed(ctx context.Context) error {
+	return s.EnsureLocalWriterAllowed(ctx)
 }

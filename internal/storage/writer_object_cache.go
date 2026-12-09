@@ -115,7 +115,6 @@ func FindWriterObjectCache(objects ObjectStore) *WriterObjectCache {
 }
 
 func (s *WriterObjectCache) Get(ctx context.Context, key string) (result []byte, err error) {
-	defer func() { recordReplicationFailure(ctx, err) }()
 	if err := objectContextErr(ctx); err != nil {
 		return nil, err
 	}
@@ -135,7 +134,6 @@ func (s *WriterObjectCache) Get(ctx context.Context, key string) (result []byte,
 }
 
 func (s *WriterObjectCache) GetWithMeta(ctx context.Context, key string) (result []byte, resultMeta ObjectMeta, err error) {
-	defer func() { recordReplicationFailure(ctx, err) }()
 	if err := objectContextErr(ctx); err != nil {
 		return nil, ObjectMeta{Key: key}, err
 	}
@@ -155,7 +153,6 @@ func (s *WriterObjectCache) GetWithMeta(ctx context.Context, key string) (result
 }
 
 func (s *WriterObjectCache) Head(ctx context.Context, key string) (result ObjectMeta, err error) {
-	defer func() { recordReplicationFailure(ctx, err) }()
 	if err := objectContextErr(ctx); err != nil {
 		return ObjectMeta{Key: key}, err
 	}
@@ -191,7 +188,6 @@ func (s *WriterObjectCache) withMutationContext(ctx context.Context) context.Con
 func (s *WriterObjectCache) Put(ctx context.Context, key string, data []byte) error {
 	generation := s.generation(key)
 	if err := s.Inner.Put(s.withMutationContext(ctx), key, data); err != nil {
-		s.invalidateKey(key)
 		s.invalidateMutation(key)
 		return err
 	}
@@ -215,7 +211,6 @@ func (s *WriterObjectCache) PutConditional(ctx context.Context, key string, data
 func (s *WriterObjectCache) Delete(ctx context.Context, key string) error {
 	generation := s.generation(key)
 	if err := s.Inner.Delete(s.withMutationContext(ctx), key); err != nil {
-		s.invalidateKey(key)
 		s.invalidateMutation(key)
 		return err
 	}
@@ -235,7 +230,6 @@ func (s *WriterObjectCache) DeleteConditional(ctx context.Context, key string, c
 }
 
 func (s *WriterObjectCache) List(ctx context.Context, prefix string) (result []ObjectInfo, err error) {
-	defer func() { recordReplicationFailure(ctx, err) }()
 	if err := objectContextErr(ctx); err != nil {
 		return nil, err
 	}
@@ -306,6 +300,34 @@ func (s *WriterObjectCache) getData(key string) ([]byte, bool, error) {
 	data := entry.data
 	s.mu.Unlock()
 	return append([]byte(nil), data...), true, nil
+}
+
+// getReadOnlyDataWithMeta returns the immutable cached byte slice and metadata without cloning.
+// Callers must never mutate the returned slice.
+func (s *WriterObjectCache) getReadOnlyDataWithMeta(key string) ([]byte, ObjectMeta, bool, bool, error) {
+	now := time.Now()
+	s.mu.Lock()
+	entry, ok := s.objects[key]
+	if !ok {
+		s.mu.Unlock()
+		return nil, ObjectMeta{}, false, false, nil
+	}
+	if entry.negative {
+		if s.negativeExpiredLocked(key, entry, now) {
+			s.mu.Unlock()
+			return nil, ObjectMeta{}, false, false, nil
+		}
+		s.mu.Unlock()
+		return nil, ObjectMeta{}, false, true, ErrNotFound
+	}
+	if !entry.hasData {
+		s.mu.Unlock()
+		return nil, ObjectMeta{}, false, false, nil
+	}
+	s.objectLRU.MoveToFront(entry.elem)
+	data, meta, hasMeta := entry.data, entry.meta, entry.hasMeta
+	s.mu.Unlock()
+	return data, meta, hasMeta, true, nil
 }
 
 // getReadOnlyData returns the immutable cached byte slice without cloning.
@@ -651,14 +673,18 @@ func (s *WriterObjectCache) invalidateKey(key string) {
 	s.invalidateKeyLocked(key)
 }
 
-func (s *WriterObjectCache) invalidateKeyLocked(key string) {
-	s.removeObjectLocked(key)
+func (s *WriterObjectCache) invalidateListsForKeyLocked(key string) {
 	for _, prefix := range writerObjectListPrefixes(key) {
 		delete(s.listFills, prefix)
 		if s.lists[prefix] != nil {
 			s.removeListLocked(prefix)
 		}
 	}
+}
+
+func (s *WriterObjectCache) invalidateKeyLocked(key string) {
+	s.removeObjectLocked(key)
+	s.invalidateListsForKeyLocked(key)
 }
 
 func (s *WriterObjectCache) ensureObjectEntryLocked(key string) *writerObjectEntry {
@@ -777,15 +803,33 @@ func (s *TenantStore) clearWriterObjectKey(key string) {
 	}
 }
 
-// invalidateMutation discards both the object and related list entries after a
-// failed mutation. A timeout or transport error does not prove that the remote
-// store rejected the mutation, so neither the old object nor an incrementally
-// edited list is safe to retain.
-func (s *WriterObjectCache) invalidateMutation(key string) {
+func (s *TenantStore) clearWriterObjectKeyIfOlderCoordRev(key string, rev uint64) {
+	if cache := FindWriterObjectCache(s.Objects); cache != nil {
+		cache.invalidateKeyIfOlderCoordRev(key, rev)
+	}
+}
+
+func (s *WriterObjectCache) invalidateKeyIfOlderCoordRev(key string, rev uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.removeObjectLocked(key)
-	for _, prefix := range writerObjectListPrefixes(key) {
-		s.removeListLocked(prefix)
+	if rev > 0 {
+		if entry := s.objects[key]; entry != nil && !entry.negative && entry.hasMeta {
+			if cachedRev, ok := parseCoordETag(entry.meta.ETag); ok && cachedRev >= rev {
+				// Even when the object entry was already populated via direct Get/Head
+				// before Watch arrived, parent cached List snapshots may still omit/stale
+				// this key; always invalidate covering list entries.
+				s.invalidateListsForKeyLocked(key)
+				return
+			}
+		}
 	}
+	*s.generationSlot(key)++
+	s.invalidateKeyLocked(key)
+}
+
+// invalidateMutation discards both the object and related list entries after a
+// failed mutation, advancing the key generation and clearing in-flight list
+// fills so concurrent reads cannot repopulate stale data.
+func (s *WriterObjectCache) invalidateMutation(key string) {
+	s.invalidateKey(key)
 }

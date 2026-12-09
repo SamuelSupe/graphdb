@@ -6,29 +6,24 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 type gcListCountingStore struct {
-	*storage.FileStore
+	*storage.MemoryStore
 	lists atomic.Int64
 }
 
-func (s *gcListCountingStore) UnwrapObjectStore() storage.ObjectStore { return s.FileStore }
+func (s *gcListCountingStore) UnwrapObjectStore() storage.ObjectStore { return s.MemoryStore }
 
 func (s *gcListCountingStore) ListPage(ctx context.Context, prefix, after string, limit int) ([]storage.ObjectInfo, string, error) {
 	s.lists.Add(1)
-	return s.FileStore.ListPage(ctx, prefix, after, limit)
+	return s.MemoryStore.ListPage(ctx, prefix, after, limit)
 }
 
 func TestGCContinuationWaitsForOldReadersWithoutRescanning(t *testing.T) {
 	ctx := context.Background()
-	files, err := storage.OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { files.Close() })
-	objects := &gcListCountingStore{FileStore: files}
+	objects := &gcListCountingStore{MemoryStore: storage.NewMemoryStore()}
 	store, prefix := gcBacklogFixture(t, objects, 4)
 	release, err := store.PinReadView(ctx, "tenant-a")
 	if err != nil {
@@ -90,12 +85,7 @@ func TestGCReadViewWaitHasRescanDeadlineAndHonorsPolicyChanges(t *testing.T) {
 	for _, name := range []string{"deadline", "retention_change"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
-			files, err := storage.OpenFileStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { files.Close() })
-			store, _ := gcBacklogFixture(t, files, 1)
+			store, _ := gcBacklogFixture(t, storage.NewMemoryStore(), 1)
 			release, err := store.PinReadView(ctx, "tenant-a")
 			if err != nil {
 				t.Fatal(err)

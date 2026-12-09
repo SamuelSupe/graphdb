@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/query"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/query"
 )
 
 func TestRebuildReverseIndexPreparationAllowsCommit(t *testing.T) {
@@ -154,11 +154,7 @@ func TestRebuildIndexObjectBuildDoesNotBlockCommit(t *testing.T) {
 
 func TestIncrementalIndexUpdateDoesNotHoldTenantLock(t *testing.T) {
 	ctx := context.Background()
-	base, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { base.Close() })
+	base := NewMemoryStore()
 	store := NewTenantStore(base, "test")
 	if _, err := store.Commit(ctx, "tenant-a", indexMutations(), CommitOptions{}); err != nil {
 		t.Fatalf("seed commit: %v", err)

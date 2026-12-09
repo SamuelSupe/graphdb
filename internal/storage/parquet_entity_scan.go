@@ -6,10 +6,11 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
 	pqfile "github.com/apache/arrow-go/v18/parquet/file"
+	"github.com/apache/arrow-go/v18/parquet/metadata"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 )
 
@@ -227,7 +228,50 @@ func parquetRowGroupStringMayContain(reader *pqfile.Reader, rowGroup int, column
 	if value == "" && stats.HasNullCount() && stats.NullCount() > 0 {
 		return true
 	}
-	minValue := string(stats.EncodeMin())
-	maxValue := string(stats.EncodeMax())
+	minBytes := stats.EncodeMin()
+	maxBytes := stats.EncodeMax()
+	minValue := string(minBytes)
+	maxValue := string(maxBytes)
+	// arrow-go clears Max (leaving EncodeMax()==nil -> "") when any string in the
+	// column chunk exceeds DefaultMaxStatsSize (4096 B) while keeping HasMinMax()==true
+	// whenever Min is set! Guard against dropped Max by treating upper bound as +infinity
+	// whenever maxBytes is empty and either minBytes is non-empty or the chunk's byte
+	// size proves it could hold a >DefaultMaxStatsSize string rather than all-empty "".
+	if len(maxBytes) == 0 && (len(minBytes) > 0 || parquetChunkMayHaveDroppedMax(reader, chunk, column)) {
+		return value >= minValue
+	}
 	return value >= minValue && value <= maxValue
+}
+
+// parquetChunkMayHaveDroppedMax distinguishes a legitimately all-empty string column
+// (min=="", max=="") from a column where min=="" and a >DefaultMaxStatsSize (4096 B)
+// string caused arrow-go to drop Max.
+func parquetChunkMayHaveDroppedMax(reader *pqfile.Reader, chunk *metadata.ColumnChunkMetaData, column int) bool {
+	if chunk.TotalUncompressedSize() < parquet.DefaultMaxStatsSize {
+		return false
+	}
+	colDescr := reader.MetaData().Schema.Column(column)
+	if colDescr == nil || colDescr.MaxDefinitionLevel() != 0 || colDescr.MaxRepetitionLevel() != 0 {
+		return true
+	}
+	isPlainOnly := true
+	hasPlain := false
+	for _, enc := range chunk.Encodings() {
+		switch enc {
+		case parquet.Encodings.Plain:
+			hasPlain = true
+		case parquet.Encodings.RLE, parquet.Encodings.BitPacked:
+		default:
+			isPlainOnly = false
+		}
+	}
+	if !hasPlain || !isPlainOnly {
+		// Dictionary/delta encodings compress all-empty columns to a few bytes;
+		// >= DefaultMaxStatsSize implies a potentially >4096B string whose Max was dropped.
+		return true
+	}
+	// Pure non-nullable PLAIN ByteArray writes (4 + len(s_i)) bytes per value.
+	// Any string > DefaultMaxStatsSize guarantees TotalUncompressedSize > 4*NumValues + DefaultMaxStatsSize,
+	// whereas an all-empty column writes 4*NumValues + tiny page headers (<< 4096 B).
+	return chunk.TotalUncompressedSize() > 4*chunk.NumValues()+parquet.DefaultMaxStatsSize
 }

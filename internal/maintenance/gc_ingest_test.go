@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 func TestGCReceiptRetentionPolicyChangeRestartsScan(t *testing.T) {
@@ -23,7 +23,7 @@ func TestGCReceiptRetentionPolicyChangeRestartsScan(t *testing.T) {
 			Source: "agent", CollectorID: "collector", BatchID: batch, IdempotencyKey: batch + "-idem",
 			Items: []storage.IngestItem{{ExternalID: batch, Entity: &graph.Entity{ID: "host:" + batch, Kind: "host"}}},
 		}
-		if _, err := store.Ingest(storage.ReplicatedContext(ctx, batch, at), "tenant-a", request); err != nil {
+		if _, err := store.Ingest(storage.WithMutationTime(ctx, at), "tenant-a", request); err != nil {
 			t.Fatal(err)
 		}
 	}

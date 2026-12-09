@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 var benchmarkIndexBuildArtifacts indexBuildArtifacts
@@ -67,11 +67,7 @@ func TestPageAndEdgeWritesUseSharedEncodeBudget(t *testing.T) {
 	}
 	for _, mode := range []string{"pages", "incremental_pages", "incremental_edges", "reverse_edges"} {
 		t.Run(mode, func(t *testing.T) {
-			files, err := OpenFileStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { files.Close() })
+			files := NewMemoryStore()
 			blocked := &blockOncePutStore{ObjectStore: files, substring: "/", paused: make(chan struct{}), resume: make(chan struct{})}
 			store := NewTenantStore(blocked, "test")
 			store.WriteEntityRecords = false
@@ -117,11 +113,8 @@ func TestPageAndEdgeWritesUseSharedEncodeBudget(t *testing.T) {
 
 func TestLocalMaintenanceMemoryBudgetCancellationAndProgress(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { files.Close() })
+	files := NewMemoryStore()
+	var err error
 	store := NewTenantStore(files, "test")
 	store.MaxMaintenanceBytes = 1 // Both tenants exceed the budget and must run alone.
 	target := store.restoreDrillTargetStore("drill", store.Objects)
@@ -419,11 +412,7 @@ func BenchmarkBuildIndexArtifacts10K(b *testing.B) {
 }
 
 func TestQueuedIndexReservationAllowsProgressWithWaitingMaintenance(t *testing.T) {
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { files.Close() })
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	store.MaxMaintenanceBytes = 100
 	queued := store.reserveIndexMemory(100)
@@ -457,11 +446,7 @@ func TestQueuedIndexReservationAllowsProgressWithWaitingMaintenance(t *testing.T
 }
 
 func TestIndexQueueDoesNotReserveBehindSynchronousPredecessor(t *testing.T) {
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { files.Close() })
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	ctx, err := store.acquireAndBindWriterFence(context.Background(), "tenant-a")
 	if err != nil {
@@ -536,11 +521,7 @@ func TestBackgroundIndexFailureReleasesResourcesAndAllowsRepair(t *testing.T) {
 			t.Run(fmt.Sprintf("deferred=%v/transient=%v", deferred, transient), func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				files, err := OpenFileStore(t.TempDir())
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer files.Close()
+				files := NewMemoryStore()
 				fault := errors.New("persistent corrupt catalog")
 				if transient {
 					fault = ErrObjectStoreUnavailable
@@ -583,7 +564,7 @@ func TestBackgroundIndexFailureReleasesResourcesAndAllowsRepair(t *testing.T) {
 					case <-time.After(time.Millisecond):
 					}
 				}
-				wantAttempts := int32(1)
+				wantAttempts := int64(1)
 				if transient {
 					wantAttempts = 3
 				}
@@ -673,11 +654,7 @@ func (s *versionedCatalogPause) PutConditional(ctx context.Context, key string, 
 func TestDeferredIndexBudgetCoversConcurrentGrowth(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	objects := &versionedCatalogPause{ObjectStore: files, version: 3, paused: make(chan struct{}), resume: make(chan struct{})}
 	store := NewTenantStore(objects, "test")
 	store.WriteEntityRecords = false
@@ -696,7 +673,7 @@ func TestDeferredIndexBudgetCoversConcurrentGrowth(t *testing.T) {
 	defer resumeAdmission()
 	store.backpressureObserver = pause
 	endMaintenance := store.beginLocalIndexMaintenance(ctx, "tenant-a")
-	_, err = store.Ingest(ctx, "tenant-a", ingestEntityRequest("small", "host:small"))
+	_, err := store.Ingest(ctx, "tenant-a", ingestEntityRequest("small", "host:small"))
 	endMaintenance()
 	if err != nil {
 		t.Fatal(err)
@@ -761,11 +738,7 @@ func TestBackgroundIndexRetryReleasesViewAndCapturesFreshHead(t *testing.T) {
 		t.Run(fmt.Sprintf("purge=%v", purge), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			files, err := OpenFileStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer files.Close()
+			files := NewMemoryStore()
 			objects := &localIngestPublicationFault{ObjectStore: files, err: ErrObjectStoreUnavailable}
 			store := NewTenantStore(objects, "test")
 			store.WriteEntityRecords = false

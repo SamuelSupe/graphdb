@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/query"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/query"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 func TestHTTPDistinctNeighborsPersistedLazyRead(t *testing.T) {

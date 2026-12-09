@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestCopyTenantObjectsRejectsMissingManagementMetadata(t *testing.T) {
@@ -106,16 +106,8 @@ func TestCopyTenantObjectsPreservesSourceLifecycleStatus(t *testing.T) {
 
 func newMigrationMetadataTarget(t *testing.T, backend string) *TenantStore {
 	t.Helper()
-	var objects ObjectStore = NewMemoryStore()
-	if backend == "local" {
-		files, err := OpenFileStore(t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = files.Close() })
-		objects = files
-	}
-	return NewTenantStore(objects, "target")
+	_ = backend
+	return NewTenantStore(NewMemoryStore(), "target")
 }
 
 func seedMigrationMetadataTarget(t *testing.T, store *TenantStore, status string) {

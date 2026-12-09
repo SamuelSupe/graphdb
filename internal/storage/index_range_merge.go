@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 const indexPageMergeRows = 768
@@ -59,15 +59,6 @@ func mergeRangeObjects(ctx context.Context, objects []IndexObject, shrank map[st
 }
 
 func (s *TenantStore) tryRangeMerge(ctx context.Context) (context.Context, func(), bool) {
-	if s.localFileStore() == nil {
-		return ctx, func() {}, true
-	}
-	// Replica catalogs must not diverge with local encoder occupancy: cursors
-	// bind their catalog hash across replicas. Replicated application waits
-	// within its existing deadline rather than making an optional local choice.
-	if s.ReplicationMode || IsReplicatedContext(ctx) {
-		return s.rangeEncodeContext(ctx), func() {}, true
-	}
 	select {
 	case s.maintenance.encodes <- struct{}{}:
 		return context.WithValue(ctx, rangeEncodeBudgetKey{}, false), func() { <-s.maintenance.encodes }, true

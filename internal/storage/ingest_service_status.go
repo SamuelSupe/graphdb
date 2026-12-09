@@ -164,6 +164,24 @@ func (s *IngestService) Status(ctx context.Context, tenantID string, source stri
 	), nil
 }
 
+// IngestBatchStatusFromRecord converts a persisted IngestBatchRecord into the
+// canonical IngestBatchStatus contract returned by GET /v1/ingest/batches/...
+// across both WAL-backed writers and reader / direct-mode nodes.
+func IngestBatchStatusFromRecord(
+	ownerID string,
+	tenantID string,
+	source string,
+	collectorID string,
+	batchID string,
+	record IngestBatchRecord,
+) IngestBatchStatus {
+	state := IngestStateCommitted
+	if record.Result.Failed > 0 && record.Result.Applied == 0 {
+		state = IngestStateFailed
+	}
+	return ingestBatchStatusFromRecord(ownerID, tenantID, source, collectorID, batchID, record, state)
+}
+
 func ingestBatchStatusFromRecord(
 	ownerID string,
 	tenantID string,

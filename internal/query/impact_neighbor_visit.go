@@ -1,6 +1,6 @@
 package query
 
-import "github.com/SamuelSupe/graphdb/v2/internal/graph"
+import "github.com/SamuelSupe/graphdb/v3/internal/graph"
 
 func visitIndexedImpactNeighbors(
 	g *graph.Graph,

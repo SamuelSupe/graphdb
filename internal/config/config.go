@@ -3,20 +3,20 @@ package config
 import (
 	"fmt"
 	"math"
+	"net/url"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/backupstore"
-	"github.com/SamuelSupe/graphdb/v2/internal/maintenance"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/backupstore"
+	"github.com/SamuelSupe/graphdb/v3/internal/maintenance"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 type Config struct {
-	Raft                              RaftConfig
+	S3                                storage.S3Config
 	Backup                            backupstore.Config
 	Addr                              string
 	AdminAddr                         string
@@ -33,13 +33,9 @@ type Config struct {
 	ReaderCacheLoadTimeout            time.Duration
 	ReaderCacheLoadMaxConcurrent      int
 	ReaderCacheLoadQueueTimeout       time.Duration
-	DataDir                           string
-	DiskSyncMode                      string
-	DiskMinFreeBytes                  int64
-	DiskMinFreePercent                int
-	DiskMinFreeInodes                 int64
-	DiskMinFreeInodesPercent          int
 	StoreKind                         string
+	WriterLeaseTTL                    time.Duration
+	GCGracePeriod                     time.Duration
 	QueryMaxConcurrent                int
 	QueryMaxPerTenant                 int
 	QueryQueueTimeout                 time.Duration
@@ -72,7 +68,6 @@ type Config struct {
 	WriterObjectCacheNegativeTTL      time.Duration
 	IngestCollectorStatusMaterialized bool
 	IngestMode                        string
-	IngestWALDir                      string
 	IngestWALDurability               string
 	IngestWALBufferBytes              int64
 	IngestWALFsyncInterval            time.Duration
@@ -80,8 +75,6 @@ type Config struct {
 	IngestWALSegmentBytes             int64
 	IngestWALAppendQueue              int
 	IngestQueueMemoryBytes            int64
-	HAIngestReceiptRetention          time.Duration
-	PartitionIngestReceiptRetention   time.Duration
 	IngestFlushInterval               time.Duration
 	IngestFlushMaxRequests            int
 	IngestFlushMaxBytes               int64
@@ -96,8 +89,6 @@ type Config struct {
 	GCWorkers                         int
 	IngestReceiptGCEnabled            bool
 	IngestReceiptMaxAge               time.Duration
-	EmptyDirectoryGCInterval          time.Duration
-	EmptyDirectoryGCWorkers           int
 	MaintenanceGC                     maintenance.GCConfig
 	TenantUsageCacheTTL               time.Duration
 	ReaderCatchupTimeout              time.Duration
@@ -121,6 +112,19 @@ type Config struct {
 	ServiceName                       string
 	InstanceID                        string
 	Coordination                      string
+	CoordMode                         string
+	CoordStorage                      string
+	CoordDataDir                      string
+	CoordEndpoints                    []string
+	CoordAuthToken                    string
+	CoordTLSCAFile                    string
+	CoordTLSCertFile                  string
+	CoordTLSKeyFile                   string
+	CoordTLSServerName                string
+	CoordSnapshotInterval             time.Duration
+	CoordSnapshotRetention            int
+	CoordFsyncInterval                time.Duration
+	CoordFsyncIntervalSet             bool
 	PostgresDSN                       string
 	PostgresSchema                    string
 	CoordinatorNamespace              string
@@ -137,17 +141,30 @@ func Load() (Config, error) {
 	}
 	for _, env := range os.Environ() {
 		key, value, _ := strings.Cut(env, "=")
-		if value != "" && (strings.HasPrefix(key, "GRAPHDB_POSTGRES_") || strings.HasPrefix(key, "GRAPHDB_COORDINATOR_")) {
-			return Config{}, fmt.Errorf("%s is unsupported in the local disk edition", key)
+		if value != "" && (strings.HasPrefix(key, "GRAPHDB_POSTGRES_") || strings.HasPrefix(key, "GRAPHDB_COORDINATOR_") || strings.HasPrefix(key, "GRAPHDB_RAFT_")) {
+			return Config{}, fmt.Errorf("%s is unsupported in the 3.0 object-storage edition", key)
 		}
 	}
+	s3Cfg, err := loadPrimaryS3Config()
+	if err != nil {
+		return Config{}, err
+	}
+	storeKind := strings.ToLower(strings.TrimSpace(os.Getenv("GRAPHDB_STORAGE")))
+	if storeKind == "" {
+		storeKind = "s3"
+	}
+	defaultGCGrace := time.Duration(0)
+	if storeKind == "s3" {
+		defaultGCGrace = 5 * time.Minute
+	}
 	cfg := Config{
+		S3:                                s3Cfg,
 		Backup:                            backup,
 		Addr:                              getenv("GRAPHDB_ADDR", ":8080"),
 		AdminAddr:                         strings.TrimSpace(os.Getenv("GRAPHDB_ADMIN_ADDR")),
 		AuthToken:                         strings.TrimSpace(os.Getenv("GRAPHDB_AUTH_TOKEN")),
 		AdminToken:                        strings.TrimSpace(os.Getenv("GRAPHDB_ADMIN_TOKEN")),
-		Mode:                              getenv("GRAPHDB_MODE", "all"),
+		Mode:                              strings.ToLower(strings.TrimSpace(getenv("GRAPHDB_MODE", "all"))),
 		Prefix:                            getenv("GRAPHDB_PREFIX", "graphdb"),
 		PollInterval:                      2 * time.Second,
 		ReaderCacheIdleTTL:                15 * time.Minute,
@@ -156,13 +173,9 @@ func Load() (Config, error) {
 		ReaderCacheLoadTimeout:            time.Minute,
 		ReaderCacheLoadMaxConcurrent:      4,
 		ReaderCacheLoadQueueTimeout:       2 * time.Second,
-		DataDir:                           getenv("GRAPHDB_DATA_DIR", ".graphdb"),
-		DiskSyncMode:                      strings.ToLower(strings.TrimSpace(os.Getenv("GRAPHDB_DISK_SYNC_MODE"))),
-		DiskMinFreeBytes:                  256 << 20,
-		DiskMinFreePercent:                5,
-		DiskMinFreeInodes:                 1024,
-		DiskMinFreeInodesPercent:          5,
-		StoreKind:                         os.Getenv("GRAPHDB_STORAGE"),
+		StoreKind:                         storeKind,
+		WriterLeaseTTL:                    storage.DefaultWriterLeaseTTL,
+		GCGracePeriod:                     defaultGCGrace,
 		QueryMaxConcurrent:                64,
 		QueryMaxPerTenant:                 32,
 		QueryQueueTimeout:                 5 * time.Second,
@@ -193,9 +206,9 @@ func Load() (Config, error) {
 		IngestMode:                        strings.ToLower(strings.TrimSpace(getenv("GRAPHDB_INGEST_MODE", "direct"))),
 		IngestWALDurability:               strings.ToLower(strings.TrimSpace(getenv("GRAPHDB_INGEST_WAL_DURABILITY", storage.IngestWALDurabilitySync))),
 		IngestWALBufferBytes:              4 * 1024 * 1024,
-		IngestWALFsyncInterval:            5 * time.Millisecond,
+		IngestWALFsyncInterval:            15 * time.Millisecond,
 		IngestWALMaxBytes:                 10 * 1024 * 1024 * 1024,
-		IngestWALSegmentBytes:             256 * 1024 * 1024,
+		IngestWALSegmentBytes:             64 * 1024 * 1024,
 		IngestWALAppendQueue:              4096,
 		IngestQueueMemoryBytes:            256 * 1024 * 1024,
 		IngestFlushInterval:               10 * time.Second,
@@ -212,8 +225,6 @@ func Load() (Config, error) {
 		GCWorkers:                         6,
 		IngestReceiptGCEnabled:            true,
 		IngestReceiptMaxAge:               storage.DefaultIngestReceiptMaxAge,
-		EmptyDirectoryGCInterval:          250 * time.Millisecond,
-		EmptyDirectoryGCWorkers:           6,
 		MaintenanceGC:                     maintenance.DefaultGCConfig(),
 		TenantUsageCacheTTL:               60 * time.Second,
 		ReaderCatchupTimeout:              20 * time.Second,
@@ -231,6 +242,18 @@ func Load() (Config, error) {
 		ServiceName:                       getenv("GRAPHDB_SERVICE_NAME", "graphdb"),
 		InstanceID:                        strings.TrimSpace(os.Getenv("GRAPHDB_INSTANCE_ID")),
 		Coordination:                      normalizeCoordination(os.Getenv("GRAPHDB_COORDINATION")),
+		CoordMode:                         normalizeCoordMode(os.Getenv("GRAPHDB_COORD_MODE")),
+		CoordStorage:                      strings.ToLower(strings.TrimSpace(getenv("GRAPHDB_COORD_STORAGE", "local"))),
+		CoordDataDir:                      strings.TrimSpace(getenv("GRAPHDB_COORD_DATA_DIR", "./coord-data")),
+		CoordEndpoints:                    parseCSVEnv("GRAPHDB_COORD_ENDPOINTS"),
+		CoordAuthToken:                    strings.TrimSpace(os.Getenv("GRAPHDB_COORD_AUTH_TOKEN")),
+		CoordTLSCAFile:                    strings.TrimSpace(os.Getenv("GRAPHDB_COORD_TLS_CA_FILE")),
+		CoordTLSCertFile:                  strings.TrimSpace(os.Getenv("GRAPHDB_COORD_TLS_CERT_FILE")),
+		CoordTLSKeyFile:                   strings.TrimSpace(os.Getenv("GRAPHDB_COORD_TLS_KEY_FILE")),
+		CoordTLSServerName:                strings.TrimSpace(os.Getenv("GRAPHDB_COORD_TLS_SERVER_NAME")),
+		CoordSnapshotInterval:             30 * time.Second,
+		CoordSnapshotRetention:            10,
+		CoordFsyncInterval:                2 * time.Millisecond,
 		PostgresDSN:                       strings.TrimSpace(os.Getenv("GRAPHDB_POSTGRES_DSN")),
 		PostgresSchema:                    strings.TrimSpace(os.Getenv("GRAPHDB_POSTGRES_SCHEMA")),
 		CoordinatorNamespace:              strings.TrimSpace(os.Getenv("GRAPHDB_COORDINATOR_NAMESPACE")),
@@ -255,43 +278,10 @@ func Load() (Config, error) {
 		key    string
 		target *time.Duration
 	}
-	if err := loadIntEnv("GRAPHDB_WRITE_CACHE_MAX_TENANTS", &cfg.WriteCacheMaxTenants); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_MAINTENANCE_MAX_CONCURRENT", &cfg.MaintenanceMaxConcurrent); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT", &cfg.MaintenanceBuildMaxConcurrent); err != nil {
-		return Config{}, err
-	}
-	if err := loadBoolEnv("GRAPHDB_INGEST_RECEIPT_GC_ENABLED", &cfg.IngestReceiptGCEnabled); err != nil {
-		return Config{}, err
-	}
-	if err := loadDurationEnv("GRAPHDB_INGEST_RECEIPT_MAX_AGE", &cfg.IngestReceiptMaxAge); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_GC_WORKERS", &cfg.GCWorkers); err != nil {
-		return Config{}, err
-	}
-	if err := loadDurationEnv("GRAPHDB_EMPTY_DIRECTORY_GC_INTERVAL", &cfg.EmptyDirectoryGCInterval); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_EMPTY_DIRECTORY_GC_WORKERS", &cfg.EmptyDirectoryGCWorkers); err != nil {
-		return Config{}, err
-	}
-	if err := loadIntEnv("GRAPHDB_READER_ENTITY_PAGE_CACHE_ENTRIES", &cfg.ReaderEntityPageCacheEntries); err != nil {
-		return Config{}, err
-	}
-	if err := loadBytesEnv("GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES", &cfg.ReaderEntityPageCacheMaxBytes); err != nil {
-		return Config{}, err
-	}
-	if err := loadBoolEnv("GRAPHDB_INDEX_FLAT_LAYOUT", &cfg.IndexFlatLayout); err != nil {
-		return Config{}, err
-	}
-	if err := loadBoolEnv("GRAPHDB_INDEX_INCREMENTAL_PACKING", &cfg.IndexIncrementalPacking); err != nil {
-		return Config{}, err
-	}
 	for _, e := range []boolEnv{
+		{"GRAPHDB_INGEST_RECEIPT_GC_ENABLED", &cfg.IngestReceiptGCEnabled},
+		{"GRAPHDB_INDEX_FLAT_LAYOUT", &cfg.IndexFlatLayout},
+		{"GRAPHDB_INDEX_INCREMENTAL_PACKING", &cfg.IndexIncrementalPacking},
 		{"GRAPHDB_PPROF_ENABLED", &cfg.PprofEnabled},
 		{"GRAPHDB_REQUIRE_TENANT_SCOPE", &cfg.RequireTenantScope},
 		{"GRAPHDB_READ_OBJECT_SINGLEFLIGHT", &cfg.ReadObjectSingleflight},
@@ -306,25 +296,12 @@ func Load() (Config, error) {
 			return Config{}, err
 		}
 	}
-	if cfg.MaintenanceMaxConcurrent < 1 {
-		return Config{}, fmt.Errorf("GRAPHDB_MAINTENANCE_MAX_CONCURRENT must be >= 1")
-	}
-	if cfg.MaintenanceBuildMaxConcurrent < 1 {
-		return Config{}, fmt.Errorf("GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT must be >= 1")
-	}
-	if cfg.IngestReceiptMaxAge < time.Second || cfg.IngestReceiptMaxAge%time.Second != 0 {
-		return Config{}, fmt.Errorf("GRAPHDB_INGEST_RECEIPT_MAX_AGE must be a positive whole number of seconds")
-	}
-	if cfg.EmptyDirectoryGCWorkers < 1 || cfg.EmptyDirectoryGCWorkers > storage.MaxEmptyDirectoryGCWorkers {
-		return Config{}, fmt.Errorf("GRAPHDB_EMPTY_DIRECTORY_GC_WORKERS must be between 1 and %d", storage.MaxEmptyDirectoryGCWorkers)
-	}
-	if cfg.GCWorkers < 1 {
-		return Config{}, fmt.Errorf("GRAPHDB_GC_WORKERS must be >= 1")
-	}
-	if cfg.IndexAdjacencyPages && !cfg.IndexRangePages {
-		return Config{}, fmt.Errorf("GRAPHDB_INDEX_ADJACENCY_PAGES requires GRAPHDB_INDEX_RANGE_PAGES")
-	}
 	for _, e := range []intEnv{
+		{"GRAPHDB_WRITE_CACHE_MAX_TENANTS", &cfg.WriteCacheMaxTenants},
+		{"GRAPHDB_MAINTENANCE_MAX_CONCURRENT", &cfg.MaintenanceMaxConcurrent},
+		{"GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT", &cfg.MaintenanceBuildMaxConcurrent},
+		{"GRAPHDB_GC_WORKERS", &cfg.GCWorkers},
+		{"GRAPHDB_READER_ENTITY_PAGE_CACHE_ENTRIES", &cfg.ReaderEntityPageCacheEntries},
 		{"GRAPHDB_READER_CACHE_MAX_TENANTS", &cfg.ReaderCacheMaxTenants},
 		{"GRAPHDB_READER_CACHE_LOAD_MAX_CONCURRENT", &cfg.ReaderCacheLoadMaxConcurrent},
 		{"GRAPHDB_QUERY_MAX_CONCURRENT", &cfg.QueryMaxConcurrent},
@@ -339,8 +316,6 @@ func Load() (Config, error) {
 		{"GRAPHDB_WRITE_CAS_CONFLICT_THRESHOLD", &cfg.WriteCASConflictThreshold},
 		{"GRAPHDB_WRITE_MAX_COMMIT_TAIL", &cfg.WriteMaxCommitTail},
 		{"GRAPHDB_WRITE_MAX_OBJECTS_PER_TENANT", &cfg.WriteMaxObjectsPerTenant},
-		{"GRAPHDB_DISK_MIN_FREE_PERCENT", &cfg.DiskMinFreePercent},
-		{"GRAPHDB_DISK_MIN_FREE_INODES_PERCENT", &cfg.DiskMinFreeInodesPercent},
 		{"GRAPHDB_WRITE_MAX_ENTITIES_PER_TENANT", &cfg.WriteMaxEntitiesPerTenant},
 		{"GRAPHDB_WRITE_MAX_EDGES_PER_TENANT", &cfg.WriteMaxEdgesPerTenant},
 		{"GRAPHDB_WRITER_OBJECT_CACHE_MAX_KEYS", &cfg.WriterObjectCacheMaxKeys},
@@ -348,6 +323,9 @@ func Load() (Config, error) {
 		{"GRAPHDB_INGEST_FLUSH_MAX_REQUESTS", &cfg.IngestFlushMaxRequests},
 		{"GRAPHDB_INGEST_FLUSH_WORKERS", &cfg.IngestFlushWorkers},
 		{"GRAPHDB_READER_INDEX_CACHE_ENTRIES", &cfg.ReaderIndexCacheEntries},
+		{"GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY", &cfg.SnapshotLoadConcurrency},
+		{"GRAPHDB_COMMIT_SEGMENT_LOAD_CONCURRENCY", &cfg.CommitSegmentLoadConcurrency},
+		{"GRAPHDB_COORD_SNAPSHOT_RETENTION", &cfg.CoordSnapshotRetention},
 	} {
 		if err := loadIntEnv(e.key, e.target); err != nil {
 			return Config{}, err
@@ -355,15 +333,14 @@ func Load() (Config, error) {
 	}
 	for _, e := range []int64Env{
 		{"GRAPHDB_WRITE_MAX_BYTES_PER_TENANT", &cfg.WriteMaxBytesPerTenant},
-		{"GRAPHDB_DISK_MIN_FREE_INODES", &cfg.DiskMinFreeInodes},
 	} {
 		if err := loadInt64Env(e.key, e.target); err != nil {
 			return Config{}, err
 		}
 	}
 	for _, e := range []bytesEnv{
+		{"GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES", &cfg.ReaderEntityPageCacheMaxBytes},
 		{"GRAPHDB_READER_CACHE_MAX_BYTES", &cfg.ReaderCacheMaxBytes},
-		{"GRAPHDB_DISK_MIN_FREE_BYTES", &cfg.DiskMinFreeBytes},
 		{"GRAPHDB_MAINTENANCE_MAX_BYTES", &cfg.MaintenanceMaxBytes},
 		{"GRAPHDB_WRITE_CACHE_MAX_BYTES", &cfg.WriteCacheMaxBytes},
 		{"GRAPHDB_WRITER_OBJECT_CACHE_MAX_BYTES", &cfg.WriterObjectCacheMaxBytes},
@@ -380,10 +357,13 @@ func Load() (Config, error) {
 		}
 	}
 	for _, e := range []durationEnv{
+		{"GRAPHDB_INGEST_RECEIPT_MAX_AGE", &cfg.IngestReceiptMaxAge},
 		{"GRAPHDB_POLL_INTERVAL", &cfg.PollInterval},
 		{"GRAPHDB_READER_CACHE_IDLE_TTL", &cfg.ReaderCacheIdleTTL},
 		{"GRAPHDB_READER_CACHE_LOAD_TIMEOUT", &cfg.ReaderCacheLoadTimeout},
 		{"GRAPHDB_READER_CACHE_LOAD_QUEUE_TIMEOUT", &cfg.ReaderCacheLoadQueueTimeout},
+		{"GRAPHDB_WRITER_LEASE_TTL", &cfg.WriterLeaseTTL},
+		{"GRAPHDB_GC_GRACE_PERIOD", &cfg.GCGracePeriod},
 		{"GRAPHDB_QUERY_QUEUE_TIMEOUT", &cfg.QueryQueueTimeout},
 		{"GRAPHDB_READ_QUEUE_TIMEOUT", &cfg.ReadQueueTimeout},
 		{"GRAPHDB_WRITE_QUEUE_TIMEOUT", &cfg.WriteQueueTimeout},
@@ -393,8 +373,6 @@ func Load() (Config, error) {
 		{"GRAPHDB_WRITE_CAS_CONFLICT_WINDOW", &cfg.WriteCASConflictWindow},
 		{"GRAPHDB_WRITER_OBJECT_CACHE_NEGATIVE_TTL", &cfg.WriterObjectCacheNegativeTTL},
 		{"GRAPHDB_INGEST_WAL_FSYNC_INTERVAL", &cfg.IngestWALFsyncInterval},
-		{"GRAPHDB_HA_INGEST_RECEIPT_RETENTION", &cfg.HAIngestReceiptRetention},
-		{"GRAPHDB_PARTITION_INGEST_RECEIPT_RETENTION", &cfg.PartitionIngestReceiptRetention},
 		{"GRAPHDB_INGEST_FLUSH_INTERVAL", &cfg.IngestFlushInterval},
 		{"GRAPHDB_INGEST_FLUSH_TIMEOUT", &cfg.IngestFlushTimeout},
 		{"GRAPHDB_INGEST_SHUTDOWN_TIMEOUT", &cfg.IngestShutdownTimeout},
@@ -405,27 +383,42 @@ func Load() (Config, error) {
 		{"GRAPHDB_READER_CATCHUP_TIMEOUT", &cfg.ReaderCatchupTimeout},
 		{"GRAPHDB_READINESS_TIMEOUT", &cfg.ReadinessTimeout},
 		{"GRAPHDB_FAULT_OBJECT_READ_DELAY", &cfg.FaultObjectReadDelay},
+		{"GRAPHDB_COORD_SNAPSHOT_INTERVAL", &cfg.CoordSnapshotInterval},
+		{"GRAPHDB_COORD_FSYNC_INTERVAL", &cfg.CoordFsyncInterval},
 	} {
 		if err := loadDurationEnv(e.key, e.target); err != nil {
 			return Config{}, err
 		}
 	}
-	if err := cfg.DiskSpacePolicy().Validate(); err != nil {
-		return Config{}, err
+	if os.Getenv("GRAPHDB_COORD_FSYNC_INTERVAL") != "" {
+		cfg.CoordFsyncIntervalSet = true
 	}
-	if err := loadIntEnv("GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY", &cfg.SnapshotLoadConcurrency); err != nil {
-		return Config{}, err
+	if cfg.CoordMode != "s3cas" {
+		if os.Getenv("GRAPHDB_S3_DISABLE_CAS") == "" {
+			cfg.S3.DisableConditionalWrites = true
+		}
 	}
-	if err := loadIntEnv("GRAPHDB_COMMIT_SEGMENT_LOAD_CONCURRENCY", &cfg.CommitSegmentLoadConcurrency); err != nil {
-		return Config{}, err
+	if cfg.MaintenanceMaxConcurrent < 1 {
+		return Config{}, fmt.Errorf("GRAPHDB_MAINTENANCE_MAX_CONCURRENT must be >= 1")
 	}
-	cfg.IngestWALDir = strings.TrimSpace(os.Getenv("GRAPHDB_INGEST_WAL_DIR"))
+	if cfg.MaintenanceBuildMaxConcurrent < 1 {
+		return Config{}, fmt.Errorf("GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT must be >= 1")
+	}
+	if cfg.IngestReceiptMaxAge < time.Second || cfg.IngestReceiptMaxAge%time.Second != 0 {
+		return Config{}, fmt.Errorf("GRAPHDB_INGEST_RECEIPT_MAX_AGE must be a positive whole number of seconds")
+	}
+	if cfg.GCWorkers < 1 {
+		return Config{}, fmt.Errorf("GRAPHDB_GC_WORKERS must be >= 1")
+	}
+	if cfg.IndexAdjacencyPages && !cfg.IndexRangePages {
+		return Config{}, fmt.Errorf("GRAPHDB_INDEX_ADJACENCY_PAGES requires GRAPHDB_INDEX_RANGE_PAGES")
+	}
+	if cfg.WriterLeaseTTL < time.Second {
+		return Config{}, fmt.Errorf("GRAPHDB_WRITER_LEASE_TTL must be >= 1s")
+	}
 	cfg.ReaderIndexCacheDir = strings.TrimSpace(os.Getenv("GRAPHDB_READER_INDEX_CACHE_DIR"))
 	if err := loadMaintenanceGCConfig(&cfg.MaintenanceGC); err != nil {
 		return Config{}, err
-	}
-	if cfg.StoreKind == "" {
-		cfg.StoreKind = "local"
 	}
 	prefix, err := normalizeObjectPrefix(cfg.Prefix)
 	if err != nil {
@@ -433,17 +426,10 @@ func Load() (Config, error) {
 	}
 	cfg.Prefix = prefix
 
-	if cfg.IngestWALDir == "" && cfg.DataDir != "" {
-		cfg.IngestWALDir = filepath.Join(cfg.DataDir, "wal", "ingest")
-	}
 	switch cfg.Mode {
-	case "all":
+	case "all", "writer", "reader":
 	default:
-		return Config{}, fmt.Errorf("unsupported GRAPHDB_MODE %q", cfg.Mode)
-	}
-	diskSyncMode, err := storage.ParseDiskSyncMode(cfg.DiskSyncMode)
-	if err != nil {
-		return Config{}, fmt.Errorf("GRAPHDB_DISK_SYNC_MODE: %w", err)
+		return Config{}, fmt.Errorf("unsupported GRAPHDB_MODE %q (expected all, writer, or reader)", cfg.Mode)
 	}
 	if err := cfg.validateObjectStore(); err != nil {
 		return Config{}, err
@@ -460,23 +446,60 @@ func Load() (Config, error) {
 	if cfg.AdminAddr != "" && cfg.AdminAddr == cfg.Addr {
 		return Config{}, fmt.Errorf("GRAPHDB_ADMIN_ADDR must differ from GRAPHDB_ADDR")
 	}
-	cfg.Raft, err = loadRaftConfig(cfg.DataDir)
-	if err != nil {
-		return Config{}, err
+	return cfg, nil
+}
+
+func loadPrimaryS3Config() (storage.S3Config, error) {
+	endpoint := firstNonEmptyEnv("GRAPHDB_S3_ENDPOINT", "S3_ENDPOINT")
+	cfg := storage.S3Config{
+		Bucket:          firstNonEmptyEnv("GRAPHDB_S3_BUCKET", "S3_BUCKET"),
+		Endpoint:        endpoint,
+		Region:          firstNonEmptyEnv("GRAPHDB_S3_REGION", "S3_REGION"),
+		AccessKeyID:     firstNonEmptyEnv("GRAPHDB_S3_ACCESS_KEY_ID", "S3_ACCESS_KEY_ID"),
+		SecretAccessKey: firstNonEmptyEnv("GRAPHDB_S3_SECRET_ACCESS_KEY", "S3_SECRET_ACCESS_KEY"),
+		SessionToken:    firstNonEmptyEnv("GRAPHDB_S3_SESSION_TOKEN", "S3_SESSION_TOKEN"),
+		PathStyle:       endpoint != "",
 	}
-	if diskSyncMode == storage.DiskSyncAsync && (cfg.Raft.Enabled || (cfg.IngestMode == "wal" && cfg.IngestWALDurability == storage.IngestWALDurabilitySync)) {
-		return Config{}, fmt.Errorf("GRAPHDB_DISK_SYNC_MODE=async requires standalone direct ingest or WAL with GRAPHDB_INGEST_WAL_DURABILITY=os")
+	if cfg.Region == "" {
+		cfg.Region = "us-east-1"
 	}
-	if cfg.Raft.Enabled {
-		if cfg.Raft.Addr == cfg.Addr || cfg.Raft.Addr == cfg.AdminAddr {
-			return Config{}, fmt.Errorf("Raft listener must differ from API listeners")
+	if os.Getenv("GRAPHDB_S3_PATH_STYLE") != "" {
+		if err := loadBoolEnv("GRAPHDB_S3_PATH_STYLE", &cfg.PathStyle); err != nil {
+			return cfg, err
 		}
-		cfg.InstanceID = "raft-" + cfg.Raft.ClusterID
+	} else if os.Getenv("S3_PATH_STYLE") != "" {
+		if err := loadBoolEnv("S3_PATH_STYLE", &cfg.PathStyle); err != nil {
+			return cfg, err
+		}
+	}
+	if err := loadBytesEnv("GRAPHDB_S3_RANGE_BLOCK_BYTES", &cfg.RangeBlockBytes); err != nil {
+		return cfg, err
+	}
+	if err := loadBytesEnv("GRAPHDB_S3_MAX_INLINE_OBJECT_BYTES", &cfg.MaxInlineObjectBytes); err != nil {
+		return cfg, err
+	}
+	if err := loadBoolEnv("GRAPHDB_S3_DISABLE_CAS", &cfg.DisableConditionalWrites); err != nil {
+		return cfg, err
 	}
 	return cfg, nil
 }
 
+func firstNonEmptyEnv(keys ...string) string {
+	for _, key := range keys {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func (cfg Config) validateIngest() error {
+	if cfg.Mode == "reader" {
+		if cfg.IngestMode == "" || cfg.IngestMode == "direct" || cfg.IngestMode == "wal" {
+			return nil
+		}
+		return fmt.Errorf("unsupported GRAPHDB_INGEST_MODE %q", cfg.IngestMode)
+	}
 	switch cfg.IngestMode {
 	case "direct":
 		return nil
@@ -487,25 +510,17 @@ func (cfg Config) validateIngest() error {
 	}
 }
 
-func (cfg Config) DiskSpacePolicy() storage.DiskSpacePolicy {
-	return storage.DiskSpacePolicy{
-		MinFreeBytes: cfg.DiskMinFreeBytes, MinFreePercent: cfg.DiskMinFreePercent,
-		MinFreeInodes: cfg.DiskMinFreeInodes, MinFreeInodesPercent: cfg.DiskMinFreeInodesPercent,
-	}
-}
-
 func (cfg Config) IngestServiceConfig() storage.IngestServiceConfig {
 	return storage.IngestServiceConfig{
 		OwnerID: cfg.InstanceID,
 		WAL: storage.IngestWALConfig{
-			DiskSpace:     cfg.DiskSpacePolicy(),
-			Dir:           cfg.IngestWALDir,
 			Durability:    cfg.IngestWALDurability,
 			BufferBytes:   int(cfg.IngestWALBufferBytes),
 			FsyncInterval: cfg.IngestWALFsyncInterval,
 			MaxBytes:      cfg.IngestWALMaxBytes,
 			SegmentBytes:  cfg.IngestWALSegmentBytes,
 			AppendQueue:   cfg.IngestWALAppendQueue,
+			LeaseTTL:      cfg.WriterLeaseTTL,
 		},
 		QueueMemoryBytes: cfg.IngestQueueMemoryBytes,
 		FlushInterval:    cfg.IngestFlushInterval,
@@ -518,18 +533,86 @@ func (cfg Config) IngestServiceConfig() storage.IngestServiceConfig {
 }
 
 func (cfg Config) ValidateCoordination() error {
-	if cfg.coordinationMode() != storage.CoordinationLocal {
-		return fmt.Errorf("GRAPHDB_COORDINATION=%s is unsupported; local disk edition requires local", cfg.Coordination)
+	mode := cfg.coordinationMode()
+	if mode != storage.CoordinationLocal && mode != "object" {
+		return fmt.Errorf("GRAPHDB_COORDINATION=%s is unsupported in 3.0; use object (or default local/object CAS)", cfg.Coordination)
 	}
 	for _, key := range []string{"GRAPHDB_WRITE_CAS_MAX_RETRIES", "GRAPHDB_COORDINATOR_IDEMPOTENCY_RETENTION", "GRAPHDB_COORDINATOR_PENDING_RESERVATION_TTL", "GRAPHDB_COORDINATOR_OUTBOX_RETENTION", "GRAPHDB_COORDINATOR_CLEANUP_INTERVAL", "GRAPHDB_COORDINATOR_CLEANUP_BATCH_SIZE"} {
 		if os.Getenv(key) != "" {
-			return fmt.Errorf("%s is unsupported in the local disk edition", key)
+			return fmt.Errorf("%s is unsupported in the 3.0 object-storage edition", key)
 		}
 	}
 	if cfg.PostgresDSN != "" || cfg.CoordinatorNamespace != "" || cfg.PostgresSchema != "" {
 		return fmt.Errorf("PostgreSQL coordinator configuration is unsupported")
 	}
+	coordMode := normalizeCoordMode(cfg.CoordMode)
+	switch coordMode {
+	case "s3cas":
+		if cfg.S3.DisableConditionalWrites {
+			return fmt.Errorf("GRAPHDB_S3_DISABLE_CAS=true cannot be used with GRAPHDB_COORD_MODE=s3cas; set GRAPHDB_COORD_MODE=embedded or remote")
+		}
+	case "embedded":
+		if strings.EqualFold(strings.TrimSpace(cfg.Mode), "reader") {
+			return fmt.Errorf("GRAPHDB_MODE=reader cannot use GRAPHDB_COORD_MODE=embedded; use remote or s3cas")
+		}
+		coordStorage := strings.ToLower(strings.TrimSpace(cfg.CoordStorage))
+		if coordStorage == "" {
+			coordStorage = "local"
+		}
+		switch coordStorage {
+		case "local":
+			if strings.TrimSpace(cfg.CoordDataDir) == "" {
+				return fmt.Errorf("GRAPHDB_COORD_DATA_DIR is required when GRAPHDB_COORD_MODE=embedded and GRAPHDB_COORD_STORAGE=local")
+			}
+		case "memory":
+		default:
+			return fmt.Errorf("unsupported GRAPHDB_COORD_STORAGE %q (expected local or memory)", cfg.CoordStorage)
+		}
+	case "remote":
+		if len(cfg.CoordEndpoints) == 0 {
+			return fmt.Errorf("GRAPHDB_COORD_ENDPOINTS is required when GRAPHDB_COORD_MODE=remote")
+		}
+		if (strings.TrimSpace(cfg.CoordTLSCertFile) == "") != (strings.TrimSpace(cfg.CoordTLSKeyFile) == "") {
+			return fmt.Errorf("GRAPHDB_COORD_TLS_CERT_FILE and GRAPHDB_COORD_TLS_KEY_FILE must both be set for mTLS")
+		}
+		requireHTTPS := strings.TrimSpace(cfg.CoordTLSCAFile) != "" || strings.TrimSpace(cfg.CoordTLSCertFile) != "" ||
+			strings.TrimSpace(cfg.CoordTLSKeyFile) != "" || strings.TrimSpace(cfg.CoordTLSServerName) != ""
+		for _, ep := range cfg.CoordEndpoints {
+			u, err := url.Parse(strings.TrimRight(strings.TrimSpace(ep), "/"))
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+				return fmt.Errorf("invalid GRAPHDB_COORD_ENDPOINTS entry %q (expected clean http:// or https:// URL)", ep)
+			}
+			if requireHTTPS && u.Scheme != "https" {
+				return fmt.Errorf("GRAPHDB_COORD_ENDPOINTS entry %q must use https:// when Coord TLS is configured", ep)
+			}
+		}
+	default:
+		return fmt.Errorf("unsupported GRAPHDB_COORD_MODE %q (expected s3cas, embedded, or remote)", cfg.CoordMode)
+	}
 	return nil
+}
+
+func normalizeCoordMode(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	if value == "" {
+		return "s3cas"
+	}
+	return value
+}
+
+func parseCSVEnv(key string) []string {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func (cfg Config) coordinationMode() string {
@@ -583,7 +666,6 @@ func loadMaintenanceGCConfig(gc *maintenance.GCConfig) error {
 	}{
 		{"RUN_BUDGET", &gc.RunBudget, false},
 		{"CONTINUATION_INTERVAL", &gc.ContinuationInterval, false},
-		{"INODE_PRESSURE_INTERVAL", &gc.InodePressureInterval, true},
 	} {
 		key := prefix + setting.name
 		if err := loadDurationEnv(key, setting.value); err != nil {
@@ -592,12 +674,6 @@ func loadMaintenanceGCConfig(gc *maintenance.GCConfig) error {
 		if !setting.zeroOK && *setting.value == 0 {
 			return fmt.Errorf("%s must be > 0", key)
 		}
-	}
-	if err := loadInt64Env(prefix+"INODE_PRESSURE_MULTIPLIER", &gc.InodePressureMultiplier); err != nil {
-		return err
-	}
-	if gc.InodePressureMultiplier == 0 {
-		return fmt.Errorf("%sINODE_PRESSURE_MULTIPLIER must be > 0", prefix)
 	}
 	return nil
 }
@@ -717,15 +793,25 @@ func parseBytes(raw string) (int64, error) {
 }
 
 func (cfg Config) validateObjectStore() error {
-	if cfg.StoreKind != "" && cfg.StoreKind != "local" {
-		return fmt.Errorf("GRAPHDB_STORAGE=%s is unsupported; local disk edition requires local", cfg.StoreKind)
+	kind := strings.ToLower(strings.TrimSpace(cfg.StoreKind))
+	if kind == "" {
+		kind = "s3"
 	}
-	if strings.TrimSpace(cfg.DataDir) == "" {
-		return fmt.Errorf("GRAPHDB_DATA_DIR is required")
+	switch kind {
+	case "s3":
+		if strings.TrimSpace(cfg.S3.Bucket) == "" {
+			return fmt.Errorf("GRAPHDB_S3_BUCKET (or S3_BUCKET) is required when GRAPHDB_STORAGE=s3")
+		}
+		if err := cfg.S3.Validate(); err != nil {
+			return err
+		}
+	case "memory":
+	default:
+		return fmt.Errorf("GRAPHDB_STORAGE=%s is unsupported in 3.0; use s3 or memory", cfg.StoreKind)
 	}
-	for _, key := range []string{"S3_ENDPOINT", "S3_BUCKET", "S3_PROVIDER", "S3_PATH_STYLE", "S3_REGION", "S3_VERSIONING", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "GRAPHDB_WRITER_TOPOLOGY"} {
+	for _, key := range []string{"GRAPHDB_DATA_DIR", "GRAPHDB_DISK_SYNC_MODE", "GRAPHDB_WRITER_TOPOLOGY"} {
 		if os.Getenv(key) != "" {
-			return fmt.Errorf("%s is unsupported in the local disk edition", key)
+			return fmt.Errorf("%s is unsupported in the 3.0 object-storage edition", key)
 		}
 	}
 	return nil

@@ -9,7 +9,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
@@ -276,7 +276,8 @@ func (s *Server) ingestBatchStatus(w http.ResponseWriter, r *http.Request) {
 		writeStorageError(w, recordErr)
 		return
 	}
-	writeJSON(w, http.StatusOK, record)
+	status := storage.IngestBatchStatusFromRecord(s.Store.InstanceID, tenantID, parts[0], parts[1], parts[2], record)
+	writeJSON(w, http.StatusOK, status)
 }
 
 func ingestBatchStatusPath(source string, collectorID string, batchID string) string {

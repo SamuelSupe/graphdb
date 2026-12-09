@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/httpapi"
+	"github.com/SamuelSupe/graphdb/v3/internal/httpapi"
 )
 
 type apiClient struct {

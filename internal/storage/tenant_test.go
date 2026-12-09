@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestTenantStoreCommitLoadAndCompact(t *testing.T) {
@@ -202,11 +202,7 @@ func TestLocalCompactPreparesBothSnapshotsBeforePublication(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			files, err := OpenFileStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer files.Close()
+			files := NewMemoryStore()
 			blocking := &blockOncePutStore{ObjectStore: files, substring: "/snapshots/sharded/", paused: make(chan struct{}), resume: make(chan struct{})}
 			store := NewTenantStore(blocking, "test")
 			defer store.ShutdownTasks(context.Background())

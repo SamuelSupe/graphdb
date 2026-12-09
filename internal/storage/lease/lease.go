@@ -1,11 +1,11 @@
-// Package lease encapsulates WriterLease contracts, fence matching, and
-// bounded lease caching with atomic mismatch eviction for shared backends.
+// Package lease encapsulates WriterLease contracts, fence matching, TTL
+// expiration checks, and bounded lease caching for stateless object-storage writers.
 package lease
 
 import (
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/backend"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/backend"
 )
 
 type WriterLease struct {
@@ -31,11 +31,27 @@ func MatchesFence(l WriterLease, expected FenceRef) bool {
 		expected.Epoch > 0
 }
 
-func UsableForOwner(l WriterLease, ownerID string) bool {
-	if l.OwnerID != ownerID {
+func Expired(l WriterLease, now time.Time) bool {
+	if l.OwnerID == "" {
+		return true
+	}
+	if l.ExpiresAt.IsZero() {
+		return true
+	}
+	return !now.Before(l.ExpiresAt)
+}
+
+func UsableForOwner(l WriterLease, ownerID string, now time.Time, renewMargin time.Duration) bool {
+	if l.OwnerID == "" || l.OwnerID != ownerID {
 		return false
 	}
-	return l.FenceToken != "" && l.FenceEpoch > 0
+	if l.FenceToken == "" || l.FenceEpoch <= 0 {
+		return false
+	}
+	if l.ExpiresAt.IsZero() {
+		return true
+	}
+	return now.Add(renewMargin).Before(l.ExpiresAt)
 }
 
 type Entry struct {

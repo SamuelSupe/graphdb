@@ -9,24 +9,24 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/query"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/query"
 )
 
 // Pause after opening and reading the file so the response contains the catalog
 // that was on disk before the tenant directory switch.
 type pausedCatalogResponse struct {
-	*FileStore
+	*MemoryStore
 	key     string
 	armed   atomic.Bool
 	read    chan struct{}
 	release chan struct{}
 }
 
-func (p *pausedCatalogResponse) UnwrapObjectStore() ObjectStore { return p.FileStore }
+func (p *pausedCatalogResponse) UnwrapObjectStore() ObjectStore { return p.MemoryStore }
 
 func (p *pausedCatalogResponse) GetWithMeta(ctx context.Context, key string) ([]byte, ObjectMeta, error) {
-	data, meta, err := p.FileStore.GetWithMeta(ctx, key)
+	data, meta, err := p.MemoryStore.GetWithMeta(ctx, key)
 	if key == p.key && p.armed.CompareAndSwap(true, false) {
 		close(p.read)
 		select {
@@ -42,12 +42,8 @@ func TestInvalidatedCatalogLoadDoesNotHideRemoval(t *testing.T) {
 	const tenant = "tenant-a"
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
-	pause := &pausedCatalogResponse{FileStore: files, read: make(chan struct{}), release: make(chan struct{})}
+	files := NewMemoryStore()
+	pause := &pausedCatalogResponse{MemoryStore: files, read: make(chan struct{}), release: make(chan struct{})}
 	store := NewTenantStore(pause, "test")
 	defer store.ShutdownTasks(context.Background())
 	pause.key = store.indexCatalogKey(tenant)
@@ -87,12 +83,8 @@ func TestRestoredTenantWALQueriesIgnorePreRestoreCatalogRead(t *testing.T) {
 	const tenant = "tenant-a"
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
-	pause := &pausedCatalogResponse{FileStore: files, read: make(chan struct{}), release: make(chan struct{})}
+	files := NewMemoryStore()
+	pause := &pausedCatalogResponse{MemoryStore: files, read: make(chan struct{}), release: make(chan struct{})}
 	store := NewTenantStore(pause, "test")
 	defer store.ShutdownTasks(context.Background())
 	store.LifecycleCacheTTL = time.Hour // exercise a cache hit regardless of test scheduling

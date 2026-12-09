@@ -4,9 +4,8 @@ import (
 	"context"
 	"fmt"
 	"testing"
-	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestRangeCompactionOnePairPerSliceAndResourceRelease(t *testing.T) {
@@ -19,11 +18,7 @@ func TestRangeCompactionOnePairPerSliceAndResourceRelease(t *testing.T) {
 
 func testRangeCompactionOnePair(t *testing.T, flat bool) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	s := NewTenantStore(files, "test")
 	s.WriteIndexRangePages = true
 	s.WriteIndexFlatLayout = flat
@@ -81,16 +76,8 @@ func testRangeCompactionOnePair(t *testing.T, flat bool) {
 	eligible := map[string]bool{pair[0].ContentHash: true}
 	unchanged, _, err := s.mergeEntityRanges(ctx, "tenant-a", catalog.Version, catalog.EntityPages[0], pair, nil, eligible)
 	if err != nil || len(unchanged) != 2 {
-		t.Fatalf("busy standalone merge blocked or mutated: %v", err)
+		t.Fatalf("busy merge blocked or mutated: %v", err)
 	}
-	s.ReplicationMode = true
-	deadline, cancelDeadline := context.WithTimeout(ctx, 20*time.Millisecond)
-	_, _, err = s.mergeEntityRanges(deadline, "tenant-a", catalog.Version, catalog.EntityPages[0], pair, nil, eligible)
-	cancelDeadline()
-	if err != context.DeadlineExceeded {
-		t.Fatalf("replicated merge ignored encoder deadline: %v", err)
-	}
-	s.ReplicationMode = false
 	for i := 0; i < cap(s.maintenance.encodes); i++ {
 		<-s.maintenance.encodes
 	}

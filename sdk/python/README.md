@@ -1,6 +1,6 @@
 # GGraphDB Python SDK
 
-Version **2.8.1**, matching the [server release](../../release/local-disk.md).
+Version **3.0.0**, matching the GGraphDB 3.0 cloud-native object-storage release.
 
 Install locally:
 

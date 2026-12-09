@@ -88,11 +88,7 @@ func TestGetIndexTaskFailsAfterOwnerLeaseExpires(t *testing.T) {
 func TestIndexRebuildUsesTaskCancellationAndRetry(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	defer store.ShutdownTasks(ctx)
 	if _, err := store.InitTenant(ctx, "tenant-a"); err != nil {

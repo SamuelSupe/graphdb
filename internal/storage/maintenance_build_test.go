@@ -31,11 +31,8 @@ func TestMaintenanceBuildCapacityAndCancellation(t *testing.T) {
 		configured, want int
 	}{{"default", 0, 4}, {"configured", 2, 2}} {
 		t.Run(tc.name, func(t *testing.T) {
-			files, err := OpenFileStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer files.Close()
+			files := NewMemoryStore()
+			var err error
 			store := NewTenantStoreWithOptions(files, "test", TenantStoreOptions{MaxMaintenanceBytes: 100, MaxMaintenanceBuildConcurrent: tc.configured})
 			observer := &maintenancePhaseRecorder{}
 			store.SetObservers(observer, nil)

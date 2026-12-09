@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 type entityPageCache struct {
@@ -95,7 +95,7 @@ func (s *TenantStore) borrowCachedEntityPage(tenantID string, version int64, obj
 	if !ok || entry.edgeShard != nil || entry.page.Version > version {
 		return cachedEntityPage{}, false, false
 	}
-	return entry, exclusiveFileStore(s.Objects) == nil && s.entityPageCache.needsRevalidation(entry), true
+	return entry, s.entityPageCache.needsRevalidation(entry), true
 }
 
 func (s *TenantStore) dropCachedEntityPage(tenantID string, version int64, objectKey string, contentHash string, schemaHash string) {
@@ -141,7 +141,7 @@ func (s *TenantStore) hasFastCachedEntityPage(tenantID string, version int64, ob
 	if !ok || entry.edgeShard != nil || entry.page.Version > version {
 		return false
 	}
-	return exclusiveFileStore(s.Objects) != nil || !c.needsRevalidation(entry)
+	return !c.needsRevalidation(entry)
 }
 
 func (c *entityPageCache) get(key string) (cachedEntityPage, bool) {

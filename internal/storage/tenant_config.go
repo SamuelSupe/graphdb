@@ -7,7 +7,7 @@ import (
 	"math"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/admission"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/admission"
 )
 
 const MaxDurationSeconds = math.MaxInt64 / int64(time.Second)
@@ -139,9 +139,6 @@ func (s *TenantStore) GetTenantConfig(ctx context.Context, tenantID string) (Ten
 }
 
 func (s *TenantStore) PutTenantConfig(ctx context.Context, tenantID string, config TenantConfig) (TenantConfig, error) {
-	if s.ReplicationMode && config.Backup.Enabled != nil && *config.Backup.Enabled {
-		return TenantConfig{}, fmt.Errorf("%w: automatic backup scheduling is unavailable in HA; start tenant_backup tasks through the cluster API", ErrInvalidArgument)
-	}
 	if err := ValidateTenantID(tenantID); err != nil {
 		return TenantConfig{}, err
 	}
@@ -222,9 +219,7 @@ func (s *TenantStore) putTenantConfigRecordWithMeta(ctx context.Context, tenantI
 
 func (s *TenantStore) effectiveBackpressureConfig(ctx context.Context, tenantID string) (BackpressureConfig, error) {
 	base := BackpressureConfig{}
-	if replicated, ok := ctx.Value(replicatedBackpressureKey{}).(BackpressureConfig); ok {
-		base = replicated
-	} else if s.Backpressure != nil {
+	if s.Backpressure != nil {
 		base = s.Backpressure.Config()
 	}
 	config, ok, _, err := s.getTenantConfigForWrite(ctx, tenantID)

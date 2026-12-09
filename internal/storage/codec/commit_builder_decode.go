@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 )
 
 // CommitBuilder reconstructs shared mutation rows without exposing its maps.
@@ -49,6 +49,14 @@ type entityBuild struct {
 type edgeBuild struct {
 	item        graph.Edge
 	initialized bool
+}
+
+// storedConditionalEntityMutation preserves server-resolved FieldPriorities
+// across Parquet commit persistence while keeping graph.ConditionalEntityMutation.FieldPriorities
+// tagged json:"-" on the external HTTP API boundary.
+type storedConditionalEntityMutation struct {
+	graph.ConditionalEntityMutation
+	StoredFieldPriorities map[string]int `json:"field_priorities,omitempty"`
 }
 
 func (b *CommitBuilder) Apply(row ParquetCommitRow) error {
@@ -96,9 +104,13 @@ func (b *CommitBuilder) Apply(row ParquetCommitRow) error {
 		if err != nil {
 			return err
 		}
-		var mutation graph.ConditionalEntityMutation
-		if err := json.Unmarshal([]byte(payload), &mutation); err != nil {
+		var stored storedConditionalEntityMutation
+		if err := json.Unmarshal([]byte(payload), &stored); err != nil {
 			return fmt.Errorf("decode conditional entity mutation %d: %w", row.ParentOrdinal, err)
+		}
+		mutation := stored.ConditionalEntityMutation
+		if len(stored.StoredFieldPriorities) > 0 {
+			mutation.FieldPriorities = stored.StoredFieldPriorities
 		}
 		b.commit.Mutations.ConditionalEntities = append(b.commit.Mutations.ConditionalEntities, mutation)
 	case CommitRowDeleteEntity:

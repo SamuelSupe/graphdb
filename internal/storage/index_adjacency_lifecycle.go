@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func (s *TenantStore) walkAdjacency(ctx context.Context, tenant string, root AdjacencyRef, seen map[string]struct{}, visit func(adjacencyKey) error) error {

@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/adminui"
-	"github.com/SamuelSupe/graphdb/v2/internal/observability"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/adminui"
+	"github.com/SamuelSupe/graphdb/v3/internal/observability"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 // Handler preserves the 1.0 single-listener API surface, with pprof disabled.
@@ -59,10 +59,6 @@ func (s *Server) handler(data, admin, enablePprof, enforceAuth bool) http.Handle
 
 func (s *Server) routeAuthMiddleware(adminOnly bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if storage.IsReplicatedContext(r.Context()) {
-			next.ServeHTTP(w, r)
-			return
-		}
 		auth := r.Header.Get("Authorization")
 		token := ""
 		if strings.HasPrefix(auth, "Bearer ") {
@@ -114,12 +110,6 @@ func (s *Server) registerRoutes(mux *http.ServeMux, enforceAuth, defaultAdmin bo
 		}
 		if !route.bypassTenantLifecycle {
 			handler = s.tenantLifecycleGate(route.mutation, handler)
-		}
-		if s.Cluster != nil {
-			next := handler
-			handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				s.Cluster.ServeRoute(w, r, route.mutation, route.runtimeOnly, next)
-			})
 		}
 		if route.mutation && (s.writeAllowed() || route.runtimeOnly || route.readerActive) {
 			handler = ProtectBrowserWrite(handler)

@@ -3,10 +3,6 @@ package storage
 import (
 	"context"
 	"errors"
-
-	"os"
-	"path/filepath"
-
 	"sync"
 	"testing"
 	"time"
@@ -41,46 +37,6 @@ func TestObjectStoreProbeDoesNotChangeWriteBackpressure(t *testing.T) {
 	}
 	if reasons := pressure.Reasons("tenant-a"); len(reasons) != 0 {
 		t.Fatalf("readiness probe changed write pressure: %#v", reasons)
-	}
-}
-
-func TestFileStoreProbeRejectsNonDirectoryRoot(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "objects")
-	if err := os.WriteFile(root, []byte("not a directory"), 0o600); err != nil {
-		t.Fatalf("write root file: %v", err)
-	}
-	store := NewTenantStore(NewFileStore(root), "test")
-	if status := store.ObjectStoreStatus(context.Background()); status.Available {
-		t.Fatalf("file-root status = %#v", status)
-	}
-}
-
-func TestFileStoreProbeDuringPublication(t *testing.T) {
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
-	release, err := files.lockDirectoryIOWeight(context.Background(), directoryIOCapacity)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	err = files.Probe(ctx)
-	cancel()
-	release()
-	if err != nil {
-		t.Fatalf("healthy directory during publication: %v", err)
-	}
-	files.runtime.mu.Lock()
-	files.runtime.restoreErr = errors.New("incomplete recovery")
-	files.runtime.mu.Unlock()
-	if err := files.Probe(context.Background()); err == nil || err.Error() != "incomplete recovery" {
-		t.Fatalf("failed recovery probe: %v", err)
-	}
-	files.Close()
-	if err := files.Probe(context.Background()); !errors.Is(err, ErrFileStoreClosed) {
-		t.Fatalf("closed directory probe: %v", err)
 	}
 }
 

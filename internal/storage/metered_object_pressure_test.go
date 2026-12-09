@@ -9,19 +9,13 @@ import (
 )
 
 func TestLocalScanLatencyDoesNotCreateWriteBackpressure(t *testing.T) {
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	for _, backend := range []struct {
 		name    string
 		objects ObjectStore
-		local   bool
 	}{
-		{"local", files, true},
-		{"wrapped_local", &blockedGCListingStore{ObjectStore: files}, true},
-		{"other", NewMemoryStore(), false},
+		{"direct", files},
+		{"wrapped", &blockedGCListingStore{ObjectStore: files}},
 	} {
 		for _, operation := range []string{"list", "list_page", "read_file", "get", "put_conditional"} {
 			t.Run(backend.name+"/"+operation, func(t *testing.T) {
@@ -31,7 +25,7 @@ func TestLocalScanLatencyDoesNotCreateWriteBackpressure(t *testing.T) {
 				metered := NewMeteredObjectStore(backend.objects, pressure, observer)
 				_, done := metered.start(context.Background(), operation, "test/tenants/a/indexes/", -1)
 				done(nil)
-				skipLatency := backend.local && (operation == "list" || operation == "list_page" || operation == "read_file")
+				skipLatency := operation == "list" || operation == "list_page" || operation == "read_file"
 				reasons := pressure.ReasonsWithConfig("a", pressure.Config())
 				if skipLatency && len(reasons) != 0 {
 					t.Fatalf("scan/reader lifetime rejected writes: %+v", reasons)

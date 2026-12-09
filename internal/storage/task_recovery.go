@@ -14,9 +14,6 @@ func (s *TenantStore) reconcileInactiveTask(
 	ctx context.Context,
 	task Task,
 ) Task {
-	if s.ReplicationMode {
-		return task
-	}
 	if !s.taskOwnerStopped(task) {
 		return task
 	}
@@ -51,7 +48,7 @@ func (s *TenantStore) taskOwnerStopped(task Task) bool {
 	if !taskStillActive(task) || task.OwnerID == "" {
 		return false
 	}
-	if s.localFileStore() == nil && s.InstanceID != "" && task.OwnerID != s.InstanceID {
+	if s.InstanceID != "" && task.OwnerID != s.InstanceID {
 		if !task.UpdatedAt.IsZero() && time.Since(task.UpdatedAt) < sharedStoreRemoteTaskStaleAfter {
 			return false
 		}

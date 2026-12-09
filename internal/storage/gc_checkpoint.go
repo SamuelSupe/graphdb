@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/backend"
 )
 
 var errGCPaused = errors.New("gc checkpoint paused")
@@ -58,7 +60,7 @@ func (r *gcCheckpointRunner) visit(object ObjectInfo) error {
 		r.recordObject(object.Key, "visited")
 		return nil
 	}
-	if r.visited > 0 && (r.visited >= 512 || r.bytes >= gcBatchBytes || (!r.options.replicated && time.Since(r.started) >= gcBatchDuration)) {
+	if r.visited > 0 && (r.visited >= 512 || r.bytes >= gcBatchBytes || (!r.options.deterministicTime && time.Since(r.started) >= gcBatchDuration)) {
 		if r.lastVisitedKey != "" && r.lastVisitedKey < object.Key && r.lastVisitedKey > r.checkpoint.Cursor {
 			r.pauseAt(r.lastVisitedKey)
 		} else {
@@ -273,9 +275,26 @@ func (r *gcCheckpointRunner) deleteKeyWithCondition(ctx context.Context, objects
 	}
 	if r.options.view != nil {
 		ctx = context.WithValue(ctx, gcViewKey{}, r.options.view)
+	} else if ctxView, _ := ctx.Value(gcViewKey{}).(*gcView); ctxView != nil {
+		r.options.view = ctxView
+	}
+	if view := r.options.view; view != nil {
+		ctx = backend.WithDeleteGuard(ctx, func(k string) error {
+			if !view.canDelete(k) {
+				return errGCViewPinned
+			}
+			return nil
+		})
+	}
+	if r.options.fenceCheck != nil {
+		if err := r.options.fenceCheck(ctx); err != nil {
+			return false, err
+		}
 	}
 	var deleteErr error
-	if etag != "" {
+	if v, _ := ctx.Value(gcViewKey{}).(*gcView); v != nil && !v.canDelete(key) {
+		deleteErr = errGCViewPinned
+	} else if etag != "" {
 		deleteErr = objects.DeleteConditional(ctx, key, PutCondition{IfMatch: etag})
 		if errors.Is(deleteErr, ErrConflict) || errors.Is(deleteErr, ErrConditionalDeleteUnsupported) {
 			// A changed object must be revalidated. Never fall back to an
@@ -303,6 +322,9 @@ func (r *gcCheckpointRunner) deleteKeyWithCondition(ctx context.Context, objects
 		return false, err
 	}
 	r.checkpoint.Deleted++
+	if changes, _ := ctx.Value(gcFileChangesKey{}).(*gcFileChanges); changes != nil {
+		changes.files.Add(1)
+	}
 	r.recordObject(key, "deleted")
 	r.checkpoint.DeletedKeys = append(r.checkpoint.DeletedKeys, key)
 	if r.limitReached() {
@@ -327,8 +349,8 @@ func (r *gcCheckpointRunner) deferPinnedKey(key string) bool {
 		barrier := r.checkpoint.ReadViewBarrier
 		// Most candidates share the same oldest reader. Retain one hint per
 		// batch without allocating a barrier for every deferred file.
-		if barrier == nil || barrier.files != v.files || barrier.gate != v.gate || epoch < barrier.epoch {
-			r.checkpoint.ReadViewBarrier = barrier.Merge(&GCReadViewBarrier{files: v.files, gate: v.gate, epoch: epoch})
+		if barrier == nil || barrier.runtime != v.runtime || barrier.gate != v.gate || epoch < barrier.epoch {
+			r.checkpoint.ReadViewBarrier = barrier.Merge(&GCReadViewBarrier{runtime: v.runtime, gate: v.gate, epoch: epoch})
 		}
 	}
 	return true
@@ -370,6 +392,12 @@ func (r *gcCheckpointRunner) loadListing(ctx context.Context, objects ObjectStor
 				r.checkpoint.NextCursor = r.checkpoint.LastKey
 				if r.checkpoint.NextCursor == "" {
 					r.checkpoint.NextCursor = r.options.CheckpointCursor
+				}
+				if cursor == "" && len(prefix) > 1 {
+					boundary := prefix[:len(prefix)-1]
+					if r.checkpoint.NextCursor == "" || r.comparePositions(r.checkpoint.NextCursor, boundary) < 0 {
+						r.checkpoint.NextCursor = boundary
+					}
 				}
 				r.listing = &gcListingRequest{prefix: prefix, after: cursor, limit: limit}
 				return nil, "", errGCPaused

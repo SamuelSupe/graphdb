@@ -3,6 +3,18 @@
 All notable GGraphDB changes are recorded here. Versions follow semantic
 versioning; release tags and binaries expose the exact build commit and date.
 
+## [3.0.0] - 2026-12-09
+
+> **Branch & release track**: Published on branch `3.0` (`github.com/SamuelSupe/graphdb/v3`). The `2.x` series on `main` (`v2.8.1`) remains the primary/latest release line.
+
+- **Pure Object-Storage Engine (`GRAPHDB_STORAGE=s3`)**: Stores immutable Parquet commits, sharded snapshots, derived Parquet indexes, single-writer leases, and zero-local-disk group-commit ingest WAL segments directly on S3-compatible object storage (AWS S3, Cloudflare R2, GCS, MinIO, RustFS, Ceph RGW).
+- **Dual-Mode Native Control-Plane Coordinator (`GRAPHDB_COORD_MODE=embedded|remote|s3cas`)**:
+  - Built-in lightweight KV/Lease/Watch coordinator (`internal/coord/engine` + `internal/coord/raft` + `internal/coord/rpc`) with optional 3-node Raft HA (`graphdb coord serve`), eliminating S3 conditional-write (`If-Match` / `If-None-Match`) requirements on the hot path (`zero-S3-CAS` mode).
+  - Background retryable S3 control-object archiver (`control-archives/`), active coordinator ownership fencing (`owner.json`), and full cold disaster-recovery rebuild (`graphdb coord rebuild`) with monotonic lease/WAL epoch bumping and Raft bootstrap snapshot generation.
+- **Stateless `all` / `writer` / `reader` Role Separation (`GRAPHDB_MODE`)**: Horizontally scalable stateless readers with HTTP `Range` + `If-Match` random-access Parquet reads, bounded LRU block + ephemeral local index cache, Watch-driven multi-layer cache invalidation, and reader-safe grace-period GC (`GRAPHDB_GC_GRACE_PERIOD`).
+- **Zero-Disk Object-Storage Group-Commit WAL (`GRAPHDB_INGEST_MODE=wal`)**: CRC32-framed immutable WAL segments with `fenceEpoch` naming, epoch-watermarked checkpoints, monotonic lease renewal, and per-tenant orphan writer WAL recovery.
+- **Hardening & Formal Verification**: Verified 31 formal invariants and 107 P0/P1 stability/correctness fixes across Raft, RPC, DR rebuild, Ingest/WAL, lifecycle/purge/GC/restore/tasks, Parquet statistics pruning & anti-OOM row-budget validation, Watch cache coherency, GraphQL introspection/fragment DAG defense, and conditional entity replay determinism.
+
 ## [2.8.1] - 2026-12-08
 
 - Recover eligible pre-2.7 untagged commit history only when legacy replay matches

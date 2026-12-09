@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/observability"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/observability"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 func TestHTTPCommitBackpressureReturns429(t *testing.T) {
@@ -401,13 +401,13 @@ func (s *timeoutMatchingPutStore) PutConditional(ctx context.Context, key string
 	return s.ObjectStore.PutConditional(ctx, key, data, condition)
 }
 
-func TestReplicatedWriteKeepsCallerCancellationWithoutLocalTimeout(t *testing.T) {
-	server := &Server{WriteExecutionTimeout: time.Nanosecond}
+func TestWriteExecutionContextPropagatesCallerCancellation(t *testing.T) {
+	server := &Server{WriteExecutionTimeout: 0}
 	parent, cancelParent := context.WithCancel(context.Background())
-	ctx, release := server.writeExecutionContext(storage.ReplicatedContext(parent, "committed", time.Now()))
+	ctx, release := server.writeExecutionContext(parent)
 	defer release()
 	if _, ok := ctx.Deadline(); ok {
-		t.Fatal("local execution deadline applied to committed replication")
+		t.Fatal("unexpected deadline when WriteExecutionTimeout is disabled")
 	}
 	cancelParent()
 	if ctx.Err() != context.Canceled {

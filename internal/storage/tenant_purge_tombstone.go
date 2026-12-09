@@ -7,7 +7,7 @@ import (
 	"path"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/identity"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/identity"
 )
 
 const (
@@ -288,10 +288,8 @@ func (s *TenantStore) tenantPurgeTombstoneExists(ctx context.Context, tenantID s
 }
 
 func (s *TenantStore) tenantPurgeTombstoneExistsCached(ctx context.Context, tenantID string) (bool, error) {
-	if !IsReplicatedContext(ctx) {
-		if cached, ok := s.getCachedTenantPurgeTombstone(tenantID, time.Now().UTC()); ok {
-			return cached.exists && cached.phase != tenantPurgePhaseCleared, nil
-		}
+	if cached, ok := s.getCachedTenantPurgeTombstone(tenantID, time.Now().UTC()); ok {
+		return cached.exists && cached.phase != tenantPurgePhaseCleared, nil
 	}
 	return s.tenantPurgeTombstoneExists(ctx, tenantID)
 }

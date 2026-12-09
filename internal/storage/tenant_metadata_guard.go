@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/codec"
 )
 
 // Task admission checks must not create a tenant as a side effect.
@@ -103,7 +103,7 @@ func (s *TenantStore) ensureTenantManagementMetadata(ctx context.Context, tenant
 			return nil
 		}
 		writeCtx := withTenantMetadataOperation(ctx, "auto_initialize")
-		if files := s.recoverableMetadataFiles(ctx); files != nil && files.Exclusive() {
+		if s.recoverableMetadataEnabled(ctx) {
 			// A failed first publication may have only a pending/backup record.
 			// Preserve its lifecycle state instead of overwriting it as active.
 			err = s.ensureInitialTenantMetadata(writeCtx, tenant)

@@ -7,18 +7,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 func TestGCDiscoveryAndPeriodicRunsDoNotWaitForMaintenanceSweep(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	files, err := storage.OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := storage.NewMemoryStore()
 	store, prefix := gcBacklogFixture(t, files, 1)
 	defer func() {
 		cancel()
@@ -112,7 +108,7 @@ func TestGCDiscoveryAndPeriodicRunsDoNotWaitForMaintenanceSweep(t *testing.T) {
 	}
 }
 
-func TestGCPressureReschedulesOnlyPeriodicWork(t *testing.T) {
+func TestGCExtendedIntervalRequeuesDispatchedPeriodicWork(t *testing.T) {
 	runner := &Runner{}
 	state := &runner.maintenance
 	state.gcStarted = true
@@ -120,32 +116,6 @@ func TestGCPressureReschedulesOnlyPeriodicWork(t *testing.T) {
 	state.lastGC = map[string]time.Time{"periodic": now}
 	state.gcWorkFor("periodic").interval = 30 * time.Minute
 	state.queuePeriodicGC("periodic", now.Add(30*time.Minute))
-	state.gcWorkFor("retry").interval = 30 * time.Minute
-	state.queueGC("retry", maintenanceGCErrorRetry)
-	retryAt := state.gcWork["retry"].retryAt
-	disk := storage.DiskSpaceStatus{TotalInodes: 10000, MinimumFreeInodes: 500, AvailableInodes: 590, InodesKnown: true}
-	runner.updateGCPressure(disk)
-	if !state.gcInodePressure || !state.gcWork["periodic"].retryAt.Equal(now.Add(time.Minute)) {
-		t.Fatal("periodic GC not advanced as inode reserve approaches")
-	}
-	if !state.gcWork["retry"].retryAt.Equal(retryAt) {
-		t.Fatal("pressure bypassed failure backoff")
-	}
-	if got := state.gcInterval(10 * time.Second); got != 10*time.Second {
-		t.Fatalf("pressure slowed a shorter configured interval: %v", got)
-	}
-	disk.AvailableInodes = 650
-	runner.updateGCPressure(disk)
-	if !state.gcInodePressure {
-		t.Fatal("no hysteresis near inode admission threshold")
-	}
-	disk.AvailableInodes = 700
-	runner.updateGCPressure(disk)
-	if state.gcInodePressure || !state.gcWork["periodic"].retryAt.Equal(now.Add(30*time.Minute)) {
-		t.Fatal("normal interval not restored after pressure cleared")
-	}
-	// A worker already dispatched under the old interval must requeue itself
-	// if pressure/configuration relaxes before it claims the work.
 	work := state.gcWork["periodic"]
 	work.queued, work.dispatched = false, true
 	state.gcQueue = nil

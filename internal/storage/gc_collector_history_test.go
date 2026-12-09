@@ -11,11 +11,7 @@ import (
 
 func TestIngestReceiptGCPreservesDerivedCollectorHistory(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	store.MaterializeCollectorStatus = false
 	old := time.Now().UTC().Add(-24 * time.Hour)
@@ -26,7 +22,7 @@ func TestIngestReceiptGCPreservesDerivedCollectorHistory(t *testing.T) {
 		req.Cursor, req.IdempotencyKey = "cursor-"+batch, "idem-"+batch
 		entries = append(entries, IngestBatchEntry{Request: req})
 	}
-	if _, err := store.IngestDurableBatch(ReplicatedContext(ctx, "group", old), "tenant-a", entries); err != nil {
+	if _, err := store.IngestDurableBatch(WithMutationTime(ctx, old), "tenant-a", entries); err != nil {
 		t.Fatal(err)
 	}
 	status := func(s *TenantStore) CollectorStatus {
@@ -73,67 +69,6 @@ func TestIngestReceiptGCPreservesDerivedCollectorHistory(t *testing.T) {
 	}
 }
 
-func TestPreparedReceiptGCProtectsCollectorHistoryOnPublication(t *testing.T) {
-	ctx := context.Background()
-	for _, materializedAtBuild := range []bool{false, true} {
-		t.Run(fmt.Sprintf("materialized_at_build_%t", materializedAtBuild), func(t *testing.T) {
-			files, err := OpenFileStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer files.Close()
-			store := NewTenantStore(files, "test")
-			store.ReplicationMode = true
-			store.MaterializeCollectorStatus = materializedAtBuild
-			defer store.ShutdownTasks(ctx)
-			req := ingestEntityRequest("batch", "host:a")
-			req.Cursor, req.IdempotencyKey = "cursor", "idem"
-			now := time.Now().UTC()
-			if _, err := store.Ingest(ReplicatedContext(ctx, "ingest", now.Add(-24*time.Hour)), "tenant-a", req); err != nil {
-				t.Fatal(err)
-			}
-			task, err := store.StartTask(ReplicatedContext(ctx, "task", now), "tenant-a", TaskTypeGC, map[string]any{"ingest_receipt_max_age_seconds": 3600})
-			if err != nil {
-				t.Fatal(err)
-			}
-			src, err := store.CaptureReplicatedMaintenance(ctx, task)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer src.Close()
-			archive, err := src.Build(ctx, 8<<20)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer archive.Close()
-			store.MaterializeCollectorStatus = false
-			if materializedAtBuild {
-				// Model a follower that derived this collector from its batches.
-				if err := files.Delete(ctx, store.collectorStatusKey("tenant-a", req.Source, req.CollectorID)); err != nil {
-					t.Fatal(err)
-				}
-			}
-			published, err := store.PublishReplicatedMaintenance(ctx, "tenant-a", task.ID, archive, 8<<20)
-			if materializedAtBuild {
-				if err == nil || errors.Is(err, ErrConflict) {
-					t.Fatalf("expected publication to reject deletion of required history: %v", err)
-				}
-				if _, err := files.Get(ctx, store.ingestIdempotencyKey("tenant-a", req.Source, req.CollectorID, req.IdempotencyKey)); err != nil {
-					t.Fatalf("rejected publication partially deleted receipts: %v", err)
-				}
-			} else if err != nil || published.Status != TaskStatusSucceeded || fmt.Sprint(published.Result["deleted_ingest_receipts"]) != "1" {
-				t.Fatalf("prepared cleanup = %+v, error = %v", published, err)
-			}
-			reopened := NewTenantStore(files, "test")
-			reopened.MaterializeCollectorStatus = false
-			status, err := reopened.GetCollectorStatus(ctx, "tenant-a", req.Source, req.CollectorID)
-			if err != nil || status.LastCursor != req.Cursor || status.AppliedTotal != 1 {
-				t.Fatalf("reopened status = %+v, error = %v", status, err)
-			}
-		})
-	}
-}
-
 func TestCollectorStatusAcrossGCAndMaterializationChanges(t *testing.T) {
 	ctx := context.Background()
 	objects := NewMemoryStore()
@@ -164,18 +99,18 @@ func TestCollectorStatusAcrossGCAndMaterializationChanges(t *testing.T) {
 		}
 	}
 	store := open(true)
-	if _, err := store.Ingest(ReplicatedContext(ctx, "first", old), "tenant-a", request(1)); err != nil {
+	if _, err := store.Ingest(WithMutationTime(ctx, old), "tenant-a", request(1)); err != nil {
 		t.Fatal(err)
 	}
 	collect(store, 1)
 	check(open(false), 1)
 	disabled := open(false)
-	if _, err := disabled.IngestDurableBatch(ReplicatedContext(ctx, "group", old.Add(time.Minute)), "tenant-a", []IngestBatchEntry{{Request: request(2)}, {Request: request(3)}}); err != nil {
+	if _, err := disabled.IngestDurableBatch(WithMutationTime(ctx, old.Add(time.Minute)), "tenant-a", []IngestBatchEntry{{Request: request(2)}, {Request: request(3)}}); err != nil {
 		t.Fatal(err)
 	}
 	check(open(false), 3)
 	reenabled := open(true)
-	if _, err := reenabled.Ingest(ReplicatedContext(ctx, "last", old.Add(2*time.Minute)), "tenant-a", request(4)); err != nil {
+	if _, err := reenabled.Ingest(WithMutationTime(ctx, old.Add(2*time.Minute)), "tenant-a", request(4)); err != nil {
 		t.Fatal(err)
 	}
 	check(reenabled, 4)

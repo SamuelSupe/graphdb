@@ -39,43 +39,8 @@ func (s *TenantStore) cleanupIngestRecordsLocked(ctx context.Context, tenantID s
 	receiptCutoff := now.Add(-options.IngestReceiptMaxAge)
 	deadLetterCutoff := now.Add(-options.DeadLetterMaxAge)
 	var collectorHistory gcCollectorHistory
-	files := s.localFileStore()
-	canBatchPacked := files != nil && !s.ReplicationMode && !files.replicatedWrites.Load() && !IsReplicatedContext(ctx) && !options.DryRun
-	var packedDatabase string
-	var packedBatch []packedReceiptDeleteItem
-	flushPackedBatch := func() error {
-		if len(packedBatch) == 0 {
-			return nil
-		}
-		items := packedBatch
-		packedBatch = nil
-		deleted, conflicts, batchErr := files.deletePackedReceiptsBatch(ctx, packedDatabase, items)
-		if batchErr != nil {
-			for _, item := range items {
-				checkpoint.checkpoint.FailedKeys = append(checkpoint.checkpoint.FailedKeys, item.key)
-			}
-			return batchErr
-		}
-		for _, conflictKey := range conflicts {
-			checkpoint.deferRecheck(conflictKey)
-		}
-		for _, deletedKey := range deleted {
-			checkpoint.checkpoint.Deleted++
-			checkpoint.recordObject(deletedKey, "deleted")
-			checkpoint.checkpoint.DeletedKeys = append(checkpoint.checkpoint.DeletedKeys, deletedKey)
-			report.receipts++
-			report.keys = append(report.keys, deletedKey)
-		}
-		if checkpoint.limitReached() {
-			checkpoint.pause()
-		}
-		return objectContextErr(ctx)
-	}
 	for _, object := range objects {
 		if err := checkpoint.visit(object); err != nil {
-			if flushErr := flushPackedBatch(); flushErr != nil {
-				return report, flushErr
-			}
 			return report, err
 		}
 		if !strings.HasSuffix(object.Key, ".parquet") {
@@ -87,7 +52,6 @@ func (s *TenantStore) cleanupIngestRecordsLocked(ctx context.Context, tenantID s
 				continue
 			}
 			if err != nil {
-				_ = flushPackedBatch()
 				return report, err
 			}
 			if read.invalid {
@@ -103,7 +67,6 @@ func (s *TenantStore) cleanupIngestRecordsLocked(ctx context.Context, tenantID s
 			}
 			keep, err := collectorHistory.required(ctx, s, tenantID, object.Key, record)
 			if err != nil {
-				_ = flushPackedBatch()
 				return report, err
 			}
 			if keep {
@@ -113,48 +76,6 @@ func (s *TenantStore) cleanupIngestRecordsLocked(ctx context.Context, tenantID s
 			if s.ingestReceiptInUse(tenantID, record.Request) || options.pendingReceipts.inUse(tenantID, record.Request) {
 				checkpoint.deferRecheck(object.Key)
 				continue
-			}
-			if canBatchPacked && meta.ETag != "" {
-				if dbKey, packedOnly := files.isPackedOnlyReceipt(object.Key); packedOnly {
-					if checkpoint.checkpoint.Paused {
-						if flushErr := flushPackedBatch(); flushErr != nil {
-							return report, flushErr
-						}
-						return report, errGCPaused
-					}
-					if checkpoint.checkpoint.Cursor != "" && checkpoint.comparePositions(object.Key, checkpoint.checkpoint.Cursor) <= 0 {
-						checkpoint.checkpoint.SkippedByCursor++
-						continue
-					}
-					if checkpoint.options.MaxDeletes > 0 && checkpoint.checkpoint.Deleted+checkpoint.checkpoint.Planned+len(packedBatch) >= checkpoint.options.MaxDeletes {
-						if flushErr := flushPackedBatch(); flushErr != nil {
-							return report, flushErr
-						}
-						checkpoint.pause()
-						return report, errGCPaused
-					}
-					checkpoint.checkpoint.ScannedKeys++
-					checkpoint.checkpoint.LastKey = object.Key
-					if checkpoint.deferPinnedKey(object.Key) {
-						continue
-					}
-					if packedDatabase != "" && packedDatabase != dbKey {
-						if flushErr := flushPackedBatch(); flushErr != nil {
-							return report, flushErr
-						}
-					}
-					packedDatabase = dbKey
-					packedBatch = append(packedBatch, packedReceiptDeleteItem{key: object.Key, etag: meta.ETag})
-					if checkpoint.options.MaxDeletes > 0 && checkpoint.checkpoint.Deleted+checkpoint.checkpoint.Planned+len(packedBatch) >= checkpoint.options.MaxDeletes {
-						if flushErr := flushPackedBatch(); flushErr != nil {
-							return report, flushErr
-						}
-					}
-					continue
-				}
-			}
-			if flushErr := flushPackedBatch(); flushErr != nil {
-				return report, flushErr
 			}
 			removed, err := checkpoint.deleteKeyIfMatch(ctx, s.Objects, object.Key, meta.ETag)
 			if err != nil {
@@ -168,9 +89,6 @@ func (s *TenantStore) cleanupIngestRecordsLocked(ctx context.Context, tenantID s
 		}
 		if options.DeadLetterMaxAge <= 0 || !strings.Contains(object.Key, "/deadletters/") {
 			continue
-		}
-		if flushErr := flushPackedBatch(); flushErr != nil {
-			return report, flushErr
 		}
 		data, err := s.Objects.Get(ctx, object.Key)
 		if errors.Is(err, ErrNotFound) {
@@ -201,9 +119,6 @@ func (s *TenantStore) cleanupIngestRecordsLocked(ctx context.Context, tenantID s
 			report.deadLetters++
 			report.keys = append(report.keys, object.Key)
 		}
-	}
-	if err := flushPackedBatch(); err != nil {
-		return report, err
 	}
 	if err := checkpoint.pauseAfterPage(next); err != nil {
 		return report, err

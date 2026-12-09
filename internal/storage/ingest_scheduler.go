@@ -130,7 +130,9 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 			next := awaitingAdmission[nextAcceptedSequence]
 			delete(awaitingAdmission, nextAcceptedSequence)
 			nextAcceptedSequence++
-			enqueue(next)
+			if !next.skipSequence {
+				enqueue(next)
+			}
 		}
 	}
 

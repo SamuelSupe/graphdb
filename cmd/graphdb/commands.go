@@ -12,14 +12,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/bootstrap"
-	"github.com/SamuelSupe/graphdb/v2/internal/buildinfo"
-	"github.com/SamuelSupe/graphdb/v2/internal/config"
-	"github.com/SamuelSupe/graphdb/v2/internal/ha"
-	"github.com/SamuelSupe/graphdb/v2/internal/httpapi"
-	"github.com/SamuelSupe/graphdb/v2/internal/observability"
-	"github.com/SamuelSupe/graphdb/v2/internal/sharding"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/bootstrap"
+	"github.com/SamuelSupe/graphdb/v3/internal/buildinfo"
+	"github.com/SamuelSupe/graphdb/v3/internal/config"
+	"github.com/SamuelSupe/graphdb/v3/internal/httpapi"
+	"github.com/SamuelSupe/graphdb/v3/internal/observability"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 const (
@@ -44,40 +42,17 @@ func run(args []string) (err error) {
 		printHelp()
 		return nil
 	}
-	if command.kind == commandCoordinator {
-		return fmt.Errorf("coordinator commands are unsupported in the local disk edition")
-	}
-	if command.kind == commandRouter {
-		cfg, err := config.LoadRouter()
-		if err != nil {
-			return err
-		}
+	if command.kind == commandCoord {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		router := sharding.NewRouterWithGraphLimits(cfg.Catalog, cfg.Token, cfg.GraphLimits)
-		router.AuthToken = cfg.AuthToken
-		router.AdminToken = cfg.AdminToken
-		router.RequireTenantScope = cfg.RequireTenantScope
-		defer router.Client.HTTP.CloseIdleConnections()
-		return runHTTPServer(ctx, newHTTPServerWithHandler(cfg.Addr, router), httpShutdownTimeout)
+		return runCoordCommand(ctx, args[1:])
+	}
+	if command.kind == commandCoordinator {
+		return fmt.Errorf("coordinator commands are unsupported in the 3.0 object-storage edition")
 	}
 	cfg, err := config.Load()
 	if err != nil {
 		return err
-	}
-	if command.kind == commandRecovery {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
-		return runRuntimeRecovery(ctx, args, cfg)
-	}
-	if cfg.Raft.Enabled && command.kind != commandServe {
-		return fmt.Errorf("offline commands are disabled in HA mode; use the cluster HTTP API")
-	}
-	if command.kind == commandStorageCleanup {
-		return cleanupStorage(args[1:], cfg)
-	}
-	if command.kind == commandReceiptCheck {
-		return runReceiptCheck(cfg, args[1:])
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -98,15 +73,12 @@ func run(args []string) (err error) {
 	if command.handler == nil {
 		return fmt.Errorf("command %q is not executable", command.name)
 	}
-	// Offline commands hold the data-directory lock but do not start the
-	// ingest service. Receipt GC must inspect its WAL even in direct mode.
-	store.ConfigureOfflineReceiptGC(cfg.IngestWALDir, cfg.IngestMode == "wal")
 	return command.handler(ctx, args[1:], store)
 }
 
 func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.StorageRuntime) (returnErr error) {
 	store := runtime.Store
-	// Keep background services (cache, Raft cluster, maintenance, index health)
+	// Keep background services (cache, lease renewal, maintenance, index health)
 	// alive until public HTTP listeners finish draining in-flight requests.
 	bgCtx, stopBg := context.WithCancel(context.Background())
 	defer stopBg()
@@ -146,8 +118,12 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		cfg.ReaderCacheLoadQueueTimeout,
 	)
 	var ingestService *storage.IngestService
-	if cfg.IngestMode == "wal" && !cfg.Raft.Enabled {
+	isWriter := cfg.Mode == "" || cfg.Mode == "all" || cfg.Mode == "writer"
+	if cfg.IngestMode == "wal" && isWriter {
 		ingestConfig := cfg.IngestServiceConfig()
+		if ingestConfig.OwnerID == "" {
+			ingestConfig.OwnerID = store.InstanceID
+		}
 		ingestConfig.Observer = obs.Metrics
 		ingestConfig.Logger = obs.Logger
 
@@ -183,52 +159,30 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		apiIngestService = ingestService
 	}
 	api := &httpapi.Server{
-		Store:                    store,
-		Cache:                    cache,
-		Mode:                     cfg.Mode,
-		AuthToken:                cfg.AuthToken,
-		AdminToken:               cfg.AdminToken,
-		RequireTenantScope:       cfg.RequireTenantScope,
-		Admission:                admission,
-		ReadAdmission:            readAdmission,
-		WriteAdmission:           writeAdmission,
-		WriteExecutionTimeout:    cfg.WriteExecutionTimeout,
-		ReaderCatchupTimeout:     cfg.ReaderCatchupTimeout,
-		ReadinessTimeout:         cfg.ReadinessTimeout,
-		IngestService:            apiIngestService,
-		Observability:            obs,
-		UsageCacheTTL:            cfg.TenantUsageCacheTTL,
-		DisableUsageCache:        cfg.TenantUsageCacheTTL <= 0,
-		MaintenanceGC:            cfg.MaintenanceGC,
-		GCWorkers:                cfg.GCWorkers,
-		IngestReceiptGCEnabled:   &cfg.IngestReceiptGCEnabled,
-		IngestReceiptMaxAge:      cfg.IngestReceiptMaxAge,
-		EmptyDirectoryGCInterval: cfg.EmptyDirectoryGCInterval,
-		EmptyDirectoryGCWorkers:  cfg.EmptyDirectoryGCWorkers,
+		Store:                  store,
+		Cache:                  cache,
+		Mode:                   cfg.Mode,
+		StorageBackend:         cfg.StoreKind,
+		AuthToken:              cfg.AuthToken,
+		AdminToken:             cfg.AdminToken,
+		RequireTenantScope:     cfg.RequireTenantScope,
+		Admission:              admission,
+		ReadAdmission:          readAdmission,
+		WriteAdmission:         writeAdmission,
+		WriteExecutionTimeout:  cfg.WriteExecutionTimeout,
+		ReaderCatchupTimeout:   cfg.ReaderCatchupTimeout,
+		ReadinessTimeout:       cfg.ReadinessTimeout,
+		IngestService:          apiIngestService,
+		Observability:          obs,
+		UsageCacheTTL:          cfg.TenantUsageCacheTTL,
+		DisableUsageCache:      cfg.TenantUsageCacheTTL <= 0,
+		MaintenanceGC:          cfg.MaintenanceGC,
+		GCWorkers:              cfg.GCWorkers,
+		IngestReceiptGCEnabled: &cfg.IngestReceiptGCEnabled,
+		IngestReceiptMaxAge:    cfg.IngestReceiptMaxAge,
 	}
-	var cluster *ha.Cluster
-	var clusterCloseOnce sync.Once
-	var clusterCloseErr error
-	closeCluster := func() error {
-		if cluster == nil {
-			return nil
-		}
-		clusterCloseOnce.Do(func() {
-			clusterCloseErr = cluster.Close()
-		})
-		return clusterCloseErr
-	}
-	if cfg.Raft.Enabled {
-		cluster = ha.New(cfg, store, runtime.Files)
-		api.Cluster = cluster
-		cluster.App.Handler = api.InternalHandler()
-		if err := cluster.Start(bgCtx, cfg.Raft); err != nil {
-			return err
-		}
-		defer func() { _ = closeCluster() }()
-	} else {
-		api.StartMaintenanceLoop(bgCtx, cfg.MaintenanceInterval)
-	}
+	api.StartMaintenanceLoop(bgCtx, cfg.MaintenanceInterval)
+
 	var publicServers []*http.Server
 	if cfg.AdminAddr != "" {
 		publicServers = []*http.Server{
@@ -237,12 +191,6 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		}
 	} else {
 		publicServers = []*http.Server{newHTTPServer(cfg, api)}
-	}
-	var privateServers []*http.Server
-	if cluster != nil {
-		private := newHTTPServerWithHandler(cfg.Raft.Addr, cluster.PrivateHandler())
-		private.ReadTimeout = 10 * time.Minute
-		privateServers = append(privateServers, private)
 	}
 	if cfg.AuthToken == "" && cfg.AdminToken == "" {
 		if !isLoopbackListenAddr(cfg.Addr) {
@@ -263,18 +211,18 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 	obs.Logger.Info("server_start", map[string]any{
 		"addr": cfg.Addr, "admin_addr": cfg.AdminAddr, "pprof_enabled": cfg.PprofEnabled,
 		"mode": cfg.Mode, "storage": cfg.StoreKind, "prefix": cfg.Prefix,
+		"s3_bucket":               cfg.S3.Bucket,
+		"s3_endpoint":             cfg.S3.Endpoint,
+		"writer_lease_ttl":        cfg.WriterLeaseTTL.String(),
+		"gc_grace_period":         cfg.GCGracePeriod.String(),
 		"coordination":            store.CoordinationBackend(),
 		"ingest_mode":             cfg.IngestMode,
 		"otlp_enabled":            cfg.OTLPEndpoint != "",
 		"write_cache_max_tenants": cfg.WriteCacheMaxTenants,
 		"write_cache_max_bytes":   cfg.WriteCacheMaxBytes,
 	})
-	serverErr := runStagedHTTPServers(ctx, publicServers, privateServers, httpShutdownTimeout, func() error {
-		stopBg()
-		return closeCluster()
-	})
+	serverErr := runHTTPServers(ctx, publicServers, httpShutdownTimeout)
 	stopBg()
-	_ = closeCluster()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), max(backgroundTaskShutdownTimeout, cfg.IngestShutdownTimeout))
 	defer cancel()
 	shutdownDone = true
@@ -321,21 +269,12 @@ func runHTTPServer(ctx context.Context, server *http.Server, shutdownTimeout tim
 }
 
 func runHTTPServers(ctx context.Context, servers []*http.Server, shutdownTimeout time.Duration) error {
-	return runStagedHTTPServers(ctx, servers, nil, shutdownTimeout, nil)
-}
-
-func runStagedHTTPServers(ctx context.Context, publicServers, privateServers []*http.Server, shutdownTimeout time.Duration, beforePrivateShutdown func() error) error {
-	total := len(publicServers) + len(privateServers)
+	total := len(servers)
 	if total == 0 {
 		return nil
 	}
 	errCh := make(chan error, total)
-	for _, server := range publicServers {
-		go func(server *http.Server) {
-			errCh <- server.ListenAndServe()
-		}(server)
-	}
-	for _, server := range privateServers {
+	for _, server := range servers {
 		go func(server *http.Server) {
 			errCh <- server.ListenAndServe()
 		}(server)
@@ -351,11 +290,7 @@ func runStagedHTTPServers(ctx context.Context, publicServers, privateServers []*
 	case <-ctx.Done():
 	}
 
-	firstErr = errors.Join(firstErr, shutdownHTTPServerGroup(publicServers, shutdownTimeout))
-	if beforePrivateShutdown != nil {
-		firstErr = errors.Join(firstErr, beforePrivateShutdown())
-	}
-	firstErr = errors.Join(firstErr, shutdownHTTPServerGroup(privateServers, shutdownTimeout))
+	firstErr = errors.Join(firstErr, shutdownHTTPServerGroup(servers, shutdownTimeout))
 	for received < total {
 		err := <-errCh
 		received++
@@ -379,8 +314,6 @@ func shutdownHTTPServerGroup(servers []*http.Server, shutdownTimeout time.Durati
 		go func(idx int, srv *http.Server) {
 			defer wg.Done()
 			if err := srv.Shutdown(shutdownCtx); err != nil {
-				// Shutdown leaves active request contexts alive on timeout. Close
-				// their connections so canceled reads release their file views.
 				errs[idx] = errors.Join(err, srv.Close())
 			}
 		}(i, server)
@@ -402,33 +335,28 @@ func printHelp() {
 		}
 	}
 	fmt.Println(`
-Environment:
+Environment (GGraphDB 3.0 Object-Storage Edition):
   GRAPHDB_ADDR=:8080
   GRAPHDB_ADMIN_ADDR=127.0.0.1:8081 (optional separate admin listener)
   GRAPHDB_AUTH_TOKEN= (optional bearer token for data/API endpoints)
   GRAPHDB_ADMIN_TOKEN= (optional bearer token for admin/lifecycle endpoints)
   GRAPHDB_REQUIRE_TENANT_SCOPE=false (fail closed when X-Tenant-ID is missing)
   GRAPHDB_PPROF_ENABLED=false (requires GRAPHDB_ADMIN_ADDR)
-  GRAPHDB_MODE=all
-  GRAPHDB_COORDINATION=local
-  GRAPHDB_READINESS_TIMEOUT=2s
-  GRAPHDB_STORAGE=local
-  GRAPHDB_DATA_DIR=.graphdb
+  GRAPHDB_MODE=all|writer|reader
+  GRAPHDB_STORAGE=s3|memory (defaults to s3)
   GRAPHDB_PREFIX=graphdb
-  GRAPHDB_RAFT_NODE_ID= (set to enable HA; initial IDs 1,2,3)
-  GRAPHDB_RAFT_CLUSTER_ID= (required in HA)
-  GRAPHDB_RAFT_ADDR=:8082 (required separate private listener in HA)
-  GRAPHDB_RAFT_PEERS= (JSON map of IDs to private HTTP origins)
-  GRAPHDB_RAFT_TOKEN= (shared token, at least 32 bytes)
-  GRAPHDB_RAFT_BOOTSTRAP=true (false for a replacement learner)
-  GRAPHDB_RAFT_DIR=${GRAPHDB_DATA_DIR}/.graphdb-raft
-  GRAPHDB_RAFT_SNAPSHOT_ENTRIES=1000
-  GRAPHDB_RAFT_MAX_SNAPSHOT_BYTES=512MiB
-  GRAPHDB_RAFT_STREAM_SNAPSHOTS=true (negotiated format2; false forces inline compatibility)
-  GRAPHDB_RAFT_PROTOCOL_VERSION=1 (2 enables prepared compact/index maintenance)
-  GRAPHDB_DISK_SYNC_MODE=barrier|fsync|full|async (defaults to barrier for standalone and full for Raft)
-  GRAPHDB_DISK_MIN_FREE_BYTES=256MiB
-  GRAPHDB_DISK_MIN_FREE_PERCENT=5
+  GRAPHDB_S3_BUCKET= (or S3_BUCKET; required when GRAPHDB_STORAGE=s3)
+  GRAPHDB_S3_ENDPOINT= (or S3_ENDPOINT; optional for AWS S3, set for MinIO/R2/RustFS/Ceph)
+  GRAPHDB_S3_REGION=us-east-1 (or S3_REGION)
+  GRAPHDB_S3_ACCESS_KEY_ID= (or S3_ACCESS_KEY_ID)
+  GRAPHDB_S3_SECRET_ACCESS_KEY= (or S3_SECRET_ACCESS_KEY)
+  GRAPHDB_S3_SESSION_TOKEN= (or S3_SESSION_TOKEN)
+  GRAPHDB_S3_PATH_STYLE= (defaults to true when ENDPOINT is set, false otherwise)
+  GRAPHDB_S3_RANGE_BLOCK_BYTES=256KiB
+  GRAPHDB_S3_MAX_INLINE_OBJECT_BYTES=512KiB
+  GRAPHDB_WRITER_LEASE_TTL=30s (object-CAS single-writer lease TTL)
+  GRAPHDB_GC_GRACE_PERIOD=5m (retention grace window protecting in-flight stateless readers)
+  GRAPHDB_READINESS_TIMEOUT=2s
   GRAPHDB_QUERY_MAX_CONCURRENT=64
   GRAPHDB_QUERY_MAX_PER_TENANT=32
   GRAPHDB_QUERY_QUEUE_TIMEOUT=5s
@@ -447,14 +375,14 @@ Environment:
   GRAPHDB_WRITE_MAX_COMMIT_TAIL=1500
   GRAPHDB_WRITE_MAX_ENTITIES_PER_TENANT=0
   GRAPHDB_WRITE_MAX_EDGES_PER_TENANT=0
-  GRAPHDB_INGEST_MODE=direct|wal
+  GRAPHDB_INGEST_MODE=direct|wal (group-commit object-storage WAL requires zero persistent local disk)
   GRAPHDB_INGEST_RECEIPT_GC_ENABLED=true
   GRAPHDB_INGEST_RECEIPT_MAX_AGE=12h
-  GRAPHDB_INGEST_WAL_DIR=${GRAPHDB_DATA_DIR}/wal/ingest
-  GRAPHDB_INGEST_WAL_DURABILITY=sync|os
+  GRAPHDB_INGEST_WAL_DURABILITY=sync|object
   GRAPHDB_INGEST_WAL_BUFFER_BYTES=4MiB
-  GRAPHDB_INGEST_WAL_FSYNC_INTERVAL=5ms (upper bound for the adaptive coalescing window)
+  GRAPHDB_INGEST_WAL_FSYNC_INTERVAL=15ms (adaptive group-commit coalescing window on object storage)
   GRAPHDB_INGEST_WAL_MAX_BYTES=10GiB
+  GRAPHDB_INGEST_WAL_SEGMENT_BYTES=64MiB
   GRAPHDB_INGEST_QUEUE_MEMORY_MAX_BYTES=256MiB
   GRAPHDB_INGEST_FLUSH_INTERVAL=10s
   GRAPHDB_INGEST_FLUSH_MAX_REQUESTS=256
@@ -471,8 +399,6 @@ Environment:
   GRAPHDB_MAINTENANCE_GC_MAX_DELETES=4096
   GRAPHDB_MAINTENANCE_GC_RUN_BUDGET=2s
   GRAPHDB_MAINTENANCE_GC_CONTINUATION_INTERVAL=1s
-  GRAPHDB_MAINTENANCE_GC_INODE_PRESSURE_INTERVAL=30s
-  GRAPHDB_MAINTENANCE_GC_INODE_PRESSURE_MULTIPLIER=2
   GRAPHDB_TENANT_USAGE_CACHE_TTL=60s
   GRAPHDB_READER_CACHE_IDLE_TTL=15m
   GRAPHDB_READER_CACHE_MAX_TENANTS=64
@@ -480,16 +406,16 @@ Environment:
   GRAPHDB_READER_CACHE_LOAD_TIMEOUT=1m
   GRAPHDB_READER_CACHE_LOAD_MAX_CONCURRENT=4
   GRAPHDB_READER_CACHE_LOAD_QUEUE_TIMEOUT=2s
-  GRAPHDB_READER_CATCHUP_TIMEOUT=2s
+  GRAPHDB_READER_CATCHUP_TIMEOUT=20s
   GRAPHDB_READER_INDEX_CACHE_ENTRIES=4096
   GRAPHDB_READER_INDEX_CACHE_MAX_BYTES=384MiB
-  GRAPHDB_READER_INDEX_CACHE_DIR= (optional; disabled by default)
+  GRAPHDB_READER_INDEX_CACHE_DIR= (optional ephemeral SSD/tmpfs cache; disabled by default)
   GRAPHDB_READER_ENTITY_PAGE_CACHE_ENTRIES=8192
   GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES=1GiB
-  GRAPHDB_INDEX_RANGE_PAGES=false (enable only after all readers upgrade)
-  GRAPHDB_INDEX_FLAT_LAYOUT=true (set false during mixed-version upgrades)
-  GRAPHDB_INDEX_INCREMENTAL_PACKING=false (pack new incremental secondary-index shards only)
-  GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES=32MiB (legacy layout only)
+  GRAPHDB_INDEX_RANGE_PAGES=false
+  GRAPHDB_INDEX_FLAT_LAYOUT=true
+  GRAPHDB_INDEX_INCREMENTAL_PACKING=false
+  GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES=32MiB
   GRAPHDB_FAULT_OBJECT_READ_DELAY=0
   GRAPHDB_OTLP_ENDPOINT=http://otel-collector:4318/v1/traces
   GRAPHDB_OTLP_INSECURE=false

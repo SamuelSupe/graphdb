@@ -7,7 +7,9 @@ import (
 )
 
 func (s *TenantStore) cleanupReverseIndexOrphans(ctx context.Context, tenantID string, checkpoint *gcCheckpointRunner) error {
-	catalog, _, err := s.readReverseIndexCatalog(ctx, unwrapTenantMigrationStore(s.Objects), tenantID)
+	// Peel only *WriterObjectCache so 3.0 CoordinatedObjectStore reads remain
+	// authoritative instead of falling through to stale/missing S3 legacy catalogs.
+	catalog, _, err := s.readReverseIndexCatalog(ctx, unwrapWriterObjectCache(s.Objects), tenantID)
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
@@ -20,6 +22,11 @@ func (s *TenantStore) cleanupReverseIndexOrphans(ctx context.Context, tenantID s
 			referenced[object.Key] = struct{}{}
 		}
 	}
+	grace := checkpoint.options.MinObjectAge
+	if grace == 0 {
+		grace = s.GCGracePeriod
+	}
+	now := mutationTime(ctx)
 	prefix := s.reverseIndexPrefix(tenantID)
 	objects, next, skip, err := checkpoint.listPage(ctx, s.Objects, prefix)
 	if err != nil || skip {
@@ -35,6 +42,10 @@ func (s *TenantStore) cleanupReverseIndexOrphans(ctx context.Context, tenantID s
 		}
 		version, ok := versionFromObjectKey(prefix, object.Key)
 		if !ok || version >= catalog.Version || !strings.HasSuffix(object.Key, ".parquet") {
+			continue
+		}
+		if gcObjectWithinGracePeriod(object.LastModified, now, grace) {
+			checkpoint.deferRecheck(object.Key)
 			continue
 		}
 		if !checkpoint.options.view.canDelete(object.Key) {

@@ -9,7 +9,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func (s *TenantStore) updateIndexesAfterCommit(ctx context.Context, tenantID string, before *graph.Graph, after *graph.Graph, mutations graph.Mutations, report graph.ApplyReport, baseVersion, version int64, rebuild, rebuildOnGap bool) (updateErr error) {
@@ -62,7 +62,7 @@ func (s *TenantStore) updateIndexesAfterCommit(ctx context.Context, tenantID str
 	// publication. Heal a failed predecessor instead of making every subsequent
 	// direct commit repeat the same stale-catalog warning. Replicated/unordered
 	// callers retain their explicit rebuild policy.
-	repairGap := rebuildOnGap || (ordered && !IsReplicatedContext(ctx))
+	repairGap := rebuildOnGap || (ordered && catalog.Version > 0)
 	if catalog.Version != baseVersion && !rebuild && !repairGap {
 		return fmt.Errorf("index catalog version %d does not match previous graph version %d", catalog.Version, baseVersion)
 	}

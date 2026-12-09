@@ -1,6 +1,6 @@
 package query
 
-import "github.com/SamuelSupe/graphdb/v2/internal/graph"
+import "github.com/SamuelSupe/graphdb/v3/internal/graph"
 
 type pathResultCollector struct {
 	request Request
@@ -11,7 +11,11 @@ type pathResultCollector struct {
 }
 
 func newPathResultCollector(request Request) *pathResultCollector {
-	keep := pathPageResultLimit(request)
+	return newPathResultCollectorForVersion(0, request)
+}
+
+func newPathResultCollectorForVersion(version int64, request Request) *pathResultCollector {
+	keep := pathPageResultLimitForVersion(version, request)
 	if request.Path.MaxPaths > 0 {
 		keep = min(keep, request.Path.MaxPaths)
 	}

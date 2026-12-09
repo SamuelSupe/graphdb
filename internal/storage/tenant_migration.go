@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/identity"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/codec"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/identity"
 )
 
 const tenantMigrationSampleLimit = 100
@@ -411,7 +411,7 @@ func copyTenantObjects(ctx context.Context, source *TenantStore, sourceTenantID 
 	if err := writeObject(targetCtx, target.tenantMetadataKey(targetTenantID), metadataBytes); err != nil {
 		return report, err
 	}
-	target.deleteCachedTenantMetadata(targetTenantID)
+	target.invalidateTenantState(targetTenantID)
 	if metadataSample >= 0 {
 		report.Samples[metadataSample].SHA256 = codec.ContentHash(metadataBytes)
 	}
@@ -653,6 +653,12 @@ func (s *TenantStore) rewriteTenantMigrationObject(ctx context.Context, data []b
 	default:
 		return nil, "", false, nil
 	}
+}
+
+func cloneManifest(manifest Manifest) Manifest {
+	manifest.CommitKeys = append([]string(nil), manifest.CommitKeys...)
+	manifest.CommitSegments = append([]CommitSegmentRef(nil), manifest.CommitSegments...)
+	return manifest
 }
 
 func rewriteTenantMigrationManifest(

@@ -7,17 +7,21 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 type storeFlags struct {
-	kind    string
-	prefix  string
-	dataDir string
+	kind            string
+	prefix          string
+	bucket          string
+	endpoint        string
+	region          string
+	accessKeyID     string
+	secretAccessKey string
+	pathStyle       bool
 }
 
 func main() {
@@ -31,7 +35,7 @@ func run() error {
 	var source storeFlags
 	var target storeFlags
 	tenantID := flag.String("tenant", "", "source tenant id")
-	targetTenantID := flag.String("target-tenant", "", "target tenant id; must match -tenant for byte-copy migration")
+	targetTenantID := flag.String("target-tenant", "", "target tenant id; defaults to -tenant")
 	dryRun := flag.Bool("dry-run", false, "report planned copy without writing target objects")
 	overwrite := flag.Bool("overwrite", false, "replace existing target tenant after staging and validation")
 
@@ -42,27 +46,22 @@ func run() error {
 	if strings.TrimSpace(*tenantID) == "" {
 		return fmt.Errorf("-tenant is required")
 	}
-	sourceStore, err := openStore(source)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	sourceStore, err := openStore(ctx, source)
 	if err != nil {
 		return fmt.Errorf("source store: %w", err)
 	}
-	defer sourceStore.Close()
-	sourceKind := strings.ToLower(strings.TrimSpace(source.kind))
-	targetKind := strings.ToLower(strings.TrimSpace(target.kind))
-	sourceRoot := canonicalLocalDir(source.dataDir)
-	targetRoot := canonicalLocalDir(target.dataDir)
 	targetStore := sourceStore
-	if sourceRoot != targetRoot || sourceKind != "local" || targetKind != "local" {
-		targetStore, err = openStore(target)
+	if !sameStoreTarget(source, target) {
+		targetStore, err = openStore(ctx, target)
 		if err != nil {
 			return fmt.Errorf("target store: %w", err)
 		}
-		defer targetStore.Close()
 	}
 	sourceTenant := storage.NewTenantStore(sourceStore, source.prefix)
 	targetTenant := storage.NewTenantStore(targetStore, target.prefix)
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	for _, store := range []*storage.TenantStore{sourceTenant, targetTenant} {
 		if err := store.EnsureLocalMigrationAllowed(ctx); err != nil {
 			return err
@@ -89,30 +88,38 @@ func run() error {
 }
 
 func addStoreFlags(prefix string, target *storeFlags) {
-	flag.StringVar(&target.kind, prefix+"-storage", "local", "storage kind: local")
+	flag.StringVar(&target.kind, prefix+"-storage", "s3", "storage kind: s3 or memory")
 	flag.StringVar(&target.prefix, prefix+"-prefix", "graphdb", "GGraphDB object prefix")
-	flag.StringVar(&target.dataDir, prefix+"-data-dir", ".graphdb", "local data directory")
+	flag.StringVar(&target.bucket, prefix+"-s3-bucket", "", "S3 bucket name")
+	flag.StringVar(&target.endpoint, prefix+"-s3-endpoint", "", "S3 endpoint URL")
+	flag.StringVar(&target.region, prefix+"-s3-region", "us-east-1", "S3 region")
+	flag.StringVar(&target.accessKeyID, prefix+"-s3-access-key-id", "", "S3 access key ID")
+	flag.StringVar(&target.secretAccessKey, prefix+"-s3-secret-access-key", "", "S3 secret access key")
+	flag.BoolVar(&target.pathStyle, prefix+"-s3-path-style", true, "Use S3 path-style addressing")
 }
 
-func openStore(cfg storeFlags) (*storage.FileStore, error) {
+func sameStoreTarget(a, b storeFlags) bool {
+	return strings.EqualFold(strings.TrimSpace(a.kind), "s3") &&
+		strings.EqualFold(strings.TrimSpace(b.kind), "s3") &&
+		strings.TrimSpace(a.bucket) == strings.TrimSpace(b.bucket) &&
+		strings.TrimRight(strings.TrimSpace(a.endpoint), "/") == strings.TrimRight(strings.TrimSpace(b.endpoint), "/") &&
+		strings.TrimSpace(a.region) == strings.TrimSpace(b.region)
+}
+
+func openStore(ctx context.Context, cfg storeFlags) (storage.ObjectStore, error) {
 	switch strings.ToLower(strings.TrimSpace(cfg.kind)) {
-	case "local":
-		return storage.OpenFileStore(cfg.dataDir)
+	case "s3":
+		return storage.NewS3Store(ctx, storage.S3Config{
+			Bucket:          cfg.bucket,
+			Endpoint:        cfg.endpoint,
+			Region:          cfg.region,
+			AccessKeyID:     cfg.accessKeyID,
+			SecretAccessKey: cfg.secretAccessKey,
+			PathStyle:       cfg.pathStyle,
+		})
+	case "memory":
+		return storage.NewMemoryStore(), nil
 	default:
-		return nil, fmt.Errorf("unsupported storage kind %q", cfg.kind)
+		return nil, fmt.Errorf("unsupported storage kind %q (expected s3 or memory)", cfg.kind)
 	}
-}
-
-func canonicalLocalDir(dir string) string {
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return filepath.Clean(dir)
-	}
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return resolved
-	}
-	if parent, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
-		return filepath.Join(parent, filepath.Base(abs))
-	}
-	return abs
 }

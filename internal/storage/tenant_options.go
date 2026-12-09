@@ -2,11 +2,14 @@ package storage
 
 import (
 	"context"
+	"time"
 )
 
 type TenantStoreOptions struct {
 	InstanceID              string
 	ReaderID                string
+	LeaseTTL                time.Duration
+	GCGracePeriod           time.Duration
 	MaxWriteCacheTenants    int
 	SnapshotLoadConcurrency int
 	SegmentLoadConcurrency  int
@@ -38,6 +41,12 @@ func NewTenantStoreWithOptions(objects ObjectStore, prefix string, options Tenan
 	}
 	if options.ReaderID != "" {
 		store.ReaderID = options.ReaderID
+	}
+	if options.LeaseTTL > 0 {
+		store.LeaseTTL = options.LeaseTTL
+	}
+	if options.GCGracePeriod > 0 {
+		store.GCGracePeriod = options.GCGracePeriod
 	}
 	store.MaxMaintenanceBytes = options.MaxMaintenanceBytes
 	if options.MaxMaintenanceConcurrent > 0 {

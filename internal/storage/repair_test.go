@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestJSONManifestIsRejectedAndRepairRebuildsParquet(t *testing.T) {
@@ -318,11 +318,7 @@ func TestMissingManifestRejectsColdReadAndWriteUntilRepair(t *testing.T) {
 	for _, compact := range []bool{false, true} {
 		t.Run(fmt.Sprintf("snapshot_%t", compact), func(t *testing.T) {
 			ctx := context.Background()
-			dir := t.TempDir()
-			files, err := OpenFileStore(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
+			files := NewMemoryStore()
 			store := NewTenantStore(files, "test")
 			if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:seed", Kind: "host"}}}, CommitOptions{}); err != nil {
 				t.Fatal(err)
@@ -336,14 +332,6 @@ func TestMissingManifestRejectsColdReadAndWriteUntilRepair(t *testing.T) {
 				t.Fatal(err)
 			}
 			store.StopBackground()
-			if err := files.Close(); err != nil {
-				t.Fatal(err)
-			}
-			files, err = OpenFileStore(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer files.Close()
 			store = NewTenantStore(files, "test")
 			defer store.StopBackground()
 			if g, m, err := store.Load(ctx, "tenant-a"); err == nil {

@@ -7,16 +7,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestLocalWriterReopenAdvancesFence(t *testing.T) {
 	ctx := context.Background()
-	root := t.TempDir()
-	files, err := OpenFileStore(root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "a", Kind: "host"}}}, CommitOptions{}); err != nil {
 		t.Fatal(err)
@@ -25,17 +21,6 @@ func TestLocalWriterReopenAdvancesFence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := OpenFileStore(root); !errors.Is(err, ErrDataDirectoryLocked) {
-		t.Fatalf("directory lock: %v", err)
-	}
-	if err := files.Close(); err != nil {
-		t.Fatal(err)
-	}
-	files, err = OpenFileStore(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
 	store = NewTenantStore(files, "test")
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "b", Kind: "host"}}}, CommitOptions{}); err != nil {
 		t.Fatal(err)
@@ -98,8 +83,8 @@ func TestWriterLeaseAcceptsEmptyTenantObject(t *testing.T) {
 	}
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
-	}, CommitOptions{}); err != nil {
-		t.Fatalf("commit err = %v, want successful local takeover", err)
+	}, CommitOptions{}); !errors.Is(err, ErrLeaseHeld) {
+		t.Fatalf("commit err = %v, want ErrLeaseHeld on active lease", err)
 	}
 }
 
@@ -1361,26 +1346,5 @@ func TestDeadLetterExpiredClaimReusesDurableAttempt(t *testing.T) {
 	_, manifest, err := store.Load(ctx, "tenant-a")
 	if err != nil || manifest.Version != 3 {
 		t.Fatalf("expired replay applied twice: %+v %v", manifest, err)
-	}
-}
-
-// A HA follower may have no local worker for legitimately queued work.
-func TestGCDoesNotExpireQueuedReplicatedTask(t *testing.T) {
-	ctx := context.Background()
-	store := NewTenantStore(NewMemoryStore(), "root")
-	store.ReplicationMode = true
-	if _, err := store.InitTenant(ctx, "tenant-a"); err != nil {
-		t.Fatal(err)
-	}
-	old := time.Now().Add(-48 * time.Hour)
-	task := Task{ID: "queued-old", TenantID: "tenant-a", Type: TaskTypeCompact, Status: TaskStatusQueued, OwnerID: "old-leader", StartedAt: old, UpdatedAt: old}
-	if err := store.saveTask(ctx, task); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.RunGC(ctx, "tenant-a", GCOptions{TaskMaxAge: time.Hour}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.GetTask(ctx, "tenant-a", task.ID); err != nil {
-		t.Fatalf("queued replicated task expired: %v", err)
 	}
 }

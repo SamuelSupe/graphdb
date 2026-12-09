@@ -4,13 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestIngestServiceFinalizesLifecycleFenceAsFailed(t *testing.T) {
@@ -469,12 +468,12 @@ func TestIngestServicePruneRetainsAcceptedWALBeforeActiveRegistration(t *testing
 		t.Fatalf("second Accept: %v", second.err)
 	}
 
-	records, segments, _, _, err := recoverIngestWAL(config.WAL.Dir)
+	records, segments, err := recoverIngestWALConfig(config.WAL)
 	if err != nil {
 		t.Fatalf("inspect WAL before prune: %v", err)
 	}
-	if len(records) != 2 || len(segments) < 2 || records[0].Type != IngestWALAccepted || records[1].Type != IngestWALAccepted {
-		t.Fatalf("WAL before prune records=%#v segments=%#v; want two accepted records in separate segments", records, segments)
+	if len(records) != 2 || len(segments) < 1 || records[0].Type != IngestWALAccepted || records[1].Type != IngestWALAccepted {
+		t.Fatalf("WAL before prune records=%#v segments=%#v; want two accepted records", records, segments)
 	}
 	firstLSN := records[0].LSN
 	if records[1].LSN != second.acceptance.acceptedLSN || firstLSN >= records[1].LSN {
@@ -484,7 +483,7 @@ func TestIngestServicePruneRetainsAcceptedWALBeforeActiveRegistration(t *testing
 	if err := service.prune(ctx); err != nil {
 		t.Fatalf("prune while first Accept is returning from WAL append: %v", err)
 	}
-	records, _, _, _, err = recoverIngestWAL(config.WAL.Dir)
+	records, _, err = recoverIngestWALConfig(config.WAL)
 	if err != nil {
 		t.Fatalf("inspect WAL after prune: %v", err)
 	}
@@ -976,18 +975,14 @@ var _ IngestStore = (*lifecycleFencingIngestStore)(nil)
 func TestLocalIngestWALFencesPurgeAndRecreate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	root := t.TempDir()
-	files, err := OpenFileStore(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "review")
-	if _, err = store.CreateTenant(ctx, "tenant-a", TenantCreateOptions{}); err != nil {
+	if _, err := store.CreateTenant(ctx, "tenant-a", TenantCreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	config := testIngestServiceConfig(t)
-	config.WAL.Dir = filepath.Join(root, "wal")
+	config.WAL.Objects = files
+	config.WAL.Prefix = "review"
 	config.FlushInterval = time.Hour
 	config.FlushMaxRequests = 256
 	service, err := OpenIngestService(store, config)
@@ -999,14 +994,6 @@ func TestLocalIngestWALFencesPurgeAndRecreate(t *testing.T) {
 		t.Fatal(err)
 	}
 	crashIngestService(t, service)
-	if err = files.Close(); err != nil {
-		t.Fatal(err)
-	}
-	files, err = OpenFileStore(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
 	store = NewTenantStore(files, "review")
 	if _, err = store.PurgeTenant(ctx, "tenant-a", true); err != nil {
 		t.Fatal(err)
@@ -1037,13 +1024,9 @@ func TestLocalIngestWALFencesPurgeAndRecreate(t *testing.T) {
 }
 
 func TestLocalPurgeDrainsPendingWAL(t *testing.T) {
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "review")
-	if _, err = store.CreateTenant(context.Background(), "tenant-a", TenantCreateOptions{}); err != nil {
+	if _, err := store.CreateTenant(context.Background(), "tenant-a", TenantCreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	config := testIngestServiceConfig(t)
@@ -1070,11 +1053,7 @@ func TestLocalLegacyWALOnlyRecoversInitialTenant(t *testing.T) {
 		t.Run(map[bool]string{false: "initial", true: "recreated"}[recreated], func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			files, err := OpenFileStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer files.Close()
+			files := NewMemoryStore()
 			store := NewTenantStore(files, "test")
 			if _, err := store.CreateTenant(ctx, "tenant-a", TenantCreateOptions{}); err != nil {
 				t.Fatal(err)

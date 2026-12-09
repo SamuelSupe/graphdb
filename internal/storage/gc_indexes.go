@@ -24,7 +24,7 @@ func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID st
 	if err != nil || skip {
 		return err
 	}
-	catalog, err := s.GetIndexCatalog(ctx, tenantID)
+	catalog, catalogMeta, err := s.getIndexCatalogWithMeta(ctx, tenantID)
 	if errors.Is(err, ErrNotFound) {
 		report.IndexCleanupSkippedReason = "catalog_missing"
 		return checkpoint.pauseAfterPage(next)
@@ -46,7 +46,7 @@ func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID st
 		markAdjacency = markAdjacency || isAdjacencyObjectKey(o.Key)
 	}
 	if markAdjacency {
-		adjacency, err := s.cachedRetainedAdjacencyKeys(ctx, tenantID, catalog, checkpoint.options.retainedAdjacency)
+		adjacency, err := s.cachedRetainedAdjacencyKeys(ctx, tenantID, catalog, catalogMeta.ETag, checkpoint.options.retainedAdjacency)
 		if err != nil {
 			return err
 		}
@@ -54,6 +54,11 @@ func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID st
 			keep[key] = struct{}{}
 		}
 	}
+	grace := checkpoint.options.MinObjectAge
+	if grace == 0 {
+		grace = s.GCGracePeriod
+	}
+	now := mutationTime(ctx)
 	for _, object := range objects {
 		if err := checkpoint.visit(object); err != nil {
 			return err
@@ -69,6 +74,10 @@ func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID st
 		}
 		if version >= catalog.Version {
 			checkpoint.recordObject(object.Key, "kept_current_or_future")
+			continue
+		}
+		if gcObjectWithinGracePeriod(object.LastModified, now, grace) {
+			checkpoint.deferRecheck(object.Key)
 			continue
 		}
 		// A pinned orphan cannot be removed in this pass. Retire it before
@@ -112,31 +121,42 @@ func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID st
 	return checkpoint.pauseAfterPage(next)
 }
 
-// Only shared by sequential batches in one GC run. Any root publication
-// invalidates the mark set; deletion still checks the freshly acquired GC view.
+// Only shared by sequential batches in one GC run. Keyed on live catalog ETag,
+// reverse catalog ETag, and store change generation so S3/CoordinatedObjectStore
+// (which do not fire local OnChange callbacks) never reuse stale mark sets across
+// same-version rebuilds or reverse-index updates.
 type gcAdjacencyCache struct {
 	generation       atomic.Uint64
 	markedGeneration uint64
 	version          int64
+	catalogETag      string
+	reverseETag      string
 	keys             map[string]struct{}
 }
 
-func (s *TenantStore) cachedRetainedAdjacencyKeys(ctx context.Context, tenant string, catalog IndexCatalog, cache *gcAdjacencyCache) (map[string]struct{}, error) {
+func (s *TenantStore) cachedRetainedAdjacencyKeys(ctx context.Context, tenant string, catalog IndexCatalog, catalogETag string, cache *gcAdjacencyCache) (map[string]struct{}, error) {
 	if cache == nil {
 		return s.retainedAdjacencyKeys(ctx, tenant, catalog)
 	}
+	revETag := ""
+	if _, revMeta, revErr := s.getReverseIndexCatalogWithMeta(ctx, tenant); revErr == nil {
+		revETag = revMeta.ETag
+	}
 	generation := cache.generation.Load()
-	if cache.keys != nil && cache.version == catalog.Version && cache.markedGeneration == generation {
+	if cache.keys != nil &&
+		cache.version == catalog.Version &&
+		cache.markedGeneration == generation &&
+		catalogETag != "" && cache.catalogETag == catalogETag &&
+		cache.reverseETag == revETag {
 		return cache.keys, nil
 	}
-	// Reuse directory names only between pages of this mark. A new mark
-	// starts from live directory contents, including new immutable aliases.
-	ctx = context.WithValue(ctx, fileListDirectoriesKey{}, newFileListDirectories())
 	keys, err := s.retainedAdjacencyKeys(ctx, tenant, catalog)
-	if err == nil && cache.generation.Load() == generation {
+	if err == nil && cache.generation.Load() == generation && catalogETag != "" {
 		cache.keys = keys
 		cache.markedGeneration = generation
 		cache.version = catalog.Version
+		cache.catalogETag = catalogETag
+		cache.reverseETag = revETag
 	}
 	return keys, err
 }

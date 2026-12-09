@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"reflect"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/codec"
 )
 
 func (s *TenantStore) putSnapshotRecordIfAbsentOrEquivalent(ctx context.Context, key string, record snapshotRecord) error {
@@ -36,14 +36,6 @@ func (s *TenantStore) putSnapshotRecordIfAbsentOrEquivalent(ctx context.Context,
 }
 
 func (s *TenantStore) loadSnapshotRecord(ctx context.Context, key string) (snapshotRecord, error) {
-	if s.localFileStore() != nil {
-		ctx, reader, err := openParquetDecodeReader(ctx, s.Objects, key)
-		if err != nil {
-			return snapshotRecord{}, err
-		}
-		defer reader.Close()
-		return decodeParquetSnapshotRecordReader(ctx, reader.source)
-	}
 	data, err := s.Objects.Get(ctx, key)
 	if err != nil {
 		return snapshotRecord{}, err

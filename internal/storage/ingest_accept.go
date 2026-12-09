@@ -194,10 +194,13 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 
 		checkpointGeneration := s.wal.checkpointGeneration.Load()
 		recordIDs := []string{envelope.RecordID}
-		appendResult, appendErr := s.wal.append(ctx, IngestWALAccepted, payload, recordIDs)
+		lateAdopt := func(res ingestWALAppendResult) {
+			s.adoptLateAcceptedWALRecord(flight, envelope, identity, statusKey, recordBytes, acceptedAt, res)
+		}
+		appendResult, appendErr := s.wal.appendAccepted(ctx, payload, recordIDs, lateAdopt)
 		if errors.Is(appendErr, ErrIngestWALFull) {
 			if pruneErr := s.prune(ctx, checkpointGeneration); pruneErr == nil {
-				appendResult, appendErr = s.wal.append(ctx, IngestWALAccepted, payload, recordIDs)
+				appendResult, appendErr = s.wal.appendAccepted(ctx, payload, recordIDs, lateAdopt)
 			}
 		}
 		s.mu.Lock()
@@ -284,6 +287,81 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 			endStorageSpan(enqueueSpan, nil)
 			return accepted, nil
 		}
+	}
+}
+
+func (s *IngestService) adoptLateAcceptedWALRecord(
+	flight *ingestAcceptFlight,
+	envelope walIngestEnvelope,
+	identity string,
+	statusKey string,
+	recordBytes int64,
+	acceptedAt time.Time,
+	appendResult ingestWALAppendResult,
+) {
+	if flight != nil {
+		select {
+		case <-flight.done:
+		case <-s.runCtx.Done():
+			return
+		}
+	}
+	sendSkip := func() {
+		if appendResult.acceptedSequence == 0 {
+			return
+		}
+		marker := &ingestPending{
+			acceptedSequence: appendResult.acceptedSequence,
+			skipSequence:     true,
+		}
+		select {
+		case s.enqueueCh <- marker:
+		case <-s.runCtx.Done():
+		}
+	}
+	s.mu.Lock()
+	if s.schedulerStopped || s.fatalErr != nil ||
+		s.accepting[identity] != nil || s.acceptingStatus[statusKey] != nil {
+		s.mu.Unlock()
+		sendSkip()
+		return
+	}
+	if existing := s.active[identity]; existing != nil && existing.state != IngestStateFailed {
+		s.mu.Unlock()
+		sendSkip()
+		return
+	}
+	if existing := s.activeByStatus[statusKey]; existing != nil && existing.state != IngestStateFailed {
+		s.mu.Unlock()
+		sendSkip()
+		return
+	}
+	envelope.AcceptedLSN = appendResult.LSN
+	s.walFull = false
+	s.pendingBytes += recordBytes
+	pending := &ingestPending{
+		envelope:         envelope,
+		acceptedLSN:      appendResult.LSN,
+		acceptedSequence: appendResult.acceptedSequence,
+		estimated:        acceptedAt.Add(s.config.FlushInterval),
+		bytes:            recordBytes,
+		state:            IngestStateAccepted,
+		done:             make(chan struct{}),
+	}
+	if envelope.Request.FullSync {
+		pending.estimated = acceptedAt
+	}
+	s.active[identity] = pending
+	s.activeByStatus[statusKey] = pending
+	s.highestLSN = max(s.highestLSN, appendResult.LSN)
+	if s.oldestPending.IsZero() || acceptedAt.Before(s.oldestPending) {
+		s.oldestPending = acceptedAt
+	}
+	s.observeQueueLocked()
+	s.mu.Unlock()
+	select {
+	case s.enqueueCh <- pending:
+	case <-s.runCtx.Done():
 	}
 }
 

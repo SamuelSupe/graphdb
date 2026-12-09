@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/backupstore"
+	"github.com/SamuelSupe/graphdb/v3/internal/backupstore"
 )
 
 func (s *TenantStore) finishAutomaticBackup(ctx context.Context, task Task, entry backupstore.Entry) (map[string]any, error) {

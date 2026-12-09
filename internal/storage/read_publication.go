@@ -53,7 +53,11 @@ func (s *TenantStore) publishGraphIfGeneration(tenantID string, loaded loadedGra
 // Direct file replacement (including restore) invalidates readers before a
 // newly published graph can be installed. This also fences in-flight cache loads.
 func (s *TenantStore) localFileChanged(key string) {
-	s.localFileChangedContext(context.Background(), key)
+	s.localFileChangedContextWithRemoval(context.Background(), key, false)
+}
+
+func (s *TenantStore) localFileChangedWithRemoval(key string, removed bool) {
+	s.localFileChangedContextWithRemoval(context.Background(), key, removed)
 }
 
 func (s *TenantStore) invalidateDirectObjectChange(key string) {
@@ -76,9 +80,14 @@ func (s *TenantStore) invalidateDirectObjectChange(key string) {
 }
 
 func (s *TenantStore) localFileChangedContext(ctx context.Context, key string) {
+	s.localFileChangedContextWithRemoval(ctx, key, false)
+}
+
+func (s *TenantStore) localFileChangedContextWithRemoval(ctx context.Context, key string, removed bool) {
+	s.ingestReceiptHints.invalidate(key)
 	cache := FindWriterObjectCache(s.Objects)
 	viaWriterCache := cache != nil && ctx != nil && ctx.Value(writerObjectCacheMutationKey{}) == cache
-	if !viaWriterCache && s.localFileStore() != nil {
+	if !viaWriterCache {
 		s.invalidateDirectObjectChange(key)
 	}
 	if key == s.tenantRegistryKey() {
@@ -151,6 +160,7 @@ func (s *TenantStore) localFileChangedContext(ctx context.Context, key string) {
 		s.deleteWriteCache(tenant)
 	}
 	manifest := name == "manifest.parquet"
+	s.notifyViewFileChanged(tenant, key, name, removed)
 	invalidate := metadata || (strings.HasPrefix(name, "config/") && name != "config/backup-schedule.parquet")
 	if manifest || invalidate || name == "indexes/catalog.parquet" || name == "extensions/v1.1/reverse-index/catalog.json" {
 		s.queryMu.Lock()

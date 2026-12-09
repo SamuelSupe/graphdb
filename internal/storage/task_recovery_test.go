@@ -6,16 +6,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestLocalTasksRecoverAfterDirectoryReopen(t *testing.T) {
 	ctx := context.Background()
-	root := t.TempDir()
-	files, err := OpenFileStore(root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	store.InstanceID = "fixed-local-node"
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "one", Kind: "host"}}}, CommitOptions{}); err != nil {
@@ -38,14 +34,6 @@ func TestLocalTasksRecoverAfterDirectoryReopen(t *testing.T) {
 	if err := store.saveIndexTask(ctx, index); err != nil {
 		t.Fatal(err)
 	}
-	if err := files.Close(); err != nil {
-		t.Fatal(err)
-	}
-	files, err = OpenFileStore(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
 	store = NewTenantStore(files, "test")
 	store.InstanceID = "fixed-local-node"
 	defer store.ShutdownTasks(ctx)
@@ -167,11 +155,7 @@ func TestRunGCCleansExpiredTaskAfterOwnerStops(t *testing.T) {
 
 func TestGetIndexTaskKeepsRuntimeIndexTaskAfterWriterLeaseExpires(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	if _, err := store.InitTenant(ctx, "tenant-a"); err != nil {
 		t.Fatalf("init tenant: %v", err)

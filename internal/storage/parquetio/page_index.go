@@ -62,6 +62,9 @@ func prepareParquetPageIndexes(ctx context.Context, reader *pqfile.Reader, rowGr
 // The caller already owns a decode admission slot and the Parquet reader. This
 // also lets receipt GC reuse its parsed footer after the retention prefilter.
 func ReadPreparedTable(ctx context.Context, reader *pqfile.Reader) (arrow.Table, error) {
+	if err := ValidateParquetRowBudget(reader, nil); err != nil {
+		return nil, err
+	}
 	if err := prepareParquetPageIndexes(ctx, reader, nil); err != nil {
 		return nil, err
 	}

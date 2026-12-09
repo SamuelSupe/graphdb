@@ -3,7 +3,7 @@ package query
 import (
 	"fmt"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func executeTraverse(g *graph.Graph, request Request, cursor cursorState, budget *budget) (Response, error) {
@@ -34,7 +34,7 @@ func executeTraverse(g *graph.Graph, request Request, cursor cursorState, budget
 	var paths []graph.Path
 	if err := budget.measure("bounded-bfs", fmt.Sprintf("depth=%d", normalizedDepth(request.Depth)), 0, func() (int, error) {
 		var err error
-		paths, err = collectPaths(g, start, request, maxPathResults(request), budget)
+		paths, err = collectPaths(g, start, request, maxPathResultsForVersion(g.Version, request), budget)
 		return len(paths), err
 	}); err != nil {
 		return Response{}, err
@@ -56,7 +56,7 @@ func executeCompleteTraverse(
 	cursor cursorState,
 	budget *budget,
 ) (Response, error) {
-	collector := newPathResultCollector(request)
+	collector := newPathResultCollectorForVersion(g.Version, request)
 	if err := budget.measure(
 		"bounded-bfs",
 		fmt.Sprintf("depth=%d", normalizedDepth(request.Depth)),

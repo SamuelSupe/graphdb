@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/codec"
 )
 
 func TestCommitObjectParquetRoundTrip(t *testing.T) {
@@ -163,7 +163,7 @@ func TestCommitObjectRejectsNonParquetJSON(t *testing.T) {
 
 func TestTenantStoreWritesCommitEnvelope(t *testing.T) {
 	at := time.Date(2026, 10, 3, 10, 11, 12, 13, time.FixedZone("UTC-7", -7*60*60))
-	ctx := ReplicatedContext(context.Background(), "offset-clock", at)
+	ctx := WithMutationTime(context.Background(), at)
 	store := NewTenantStore(NewMemoryStore(), "test")
 	result, err := store.CommitWithReport(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{
 		ID: "host:a", Kind: "host", Fields: graph.Fields{"hostname": "app-01"},

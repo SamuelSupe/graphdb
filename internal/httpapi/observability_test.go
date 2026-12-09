@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/observability"
-	"github.com/SamuelSupe/graphdb/v2/internal/query"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/observability"
+	"github.com/SamuelSupe/graphdb/v3/internal/query"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 
 	"go.opentelemetry.io/otel/trace"
 )
@@ -60,17 +60,13 @@ func TestMetricsEndpointRoutes(t *testing.T) {
 	}
 }
 
-func TestMetricsEndpointExposesLocalInodeDiagnostics(t *testing.T) {
-	files, err := storage.OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+func TestMetricsEndpointExposesObjectStoreAvailability(t *testing.T) {
+	objects := storage.NewMemoryStore()
 	ctx := context.Background()
-	if err := files.Put(ctx, "test/tenants/a/indexes/parquet/versions/v1/entities/pages/0.parquet", []byte("page")); err != nil {
+	if err := objects.Put(ctx, "test/tenants/a/indexes/parquet/versions/v1/entities/pages/0.parquet", []byte("page")); err != nil {
 		t.Fatal(err)
 	}
-	store := storage.NewTenantStore(storage.NewMeteredObjectStore(files, nil, nil), "test")
+	store := storage.NewTenantStore(storage.NewMeteredObjectStore(objects, nil, nil), "test")
 	_, release, err := store.ReadViewContext(ctx, "a")
 	if err != nil {
 		t.Fatal(err)
@@ -81,15 +77,8 @@ func TestMetricsEndpointExposesLocalInodeDiagnostics(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatalf("metrics status=%d body=%s", rr.Code, rr.Body)
 	}
-	for _, want := range []string{
-		`graphdb_local_entries_total{entry="file",kind="index_entity_page",operation="created"} 1`,
-		`graphdb_local_read_views_active 1`,
-		`graphdb_local_parent_prune_pending 0`,
-		`graphdb_gc_runs_total{outcome="completed"} 0`,
-	} {
-		if !strings.Contains(rr.Body.String(), want+"\n") {
-			t.Fatalf("missing inode diagnostic %s", want)
-		}
+	if !strings.Contains(rr.Body.String(), "graphdb_object_store_available 1\n") {
+		t.Fatalf("missing graphdb_object_store_available metric in:\n%s", rr.Body.String())
 	}
 }
 

@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -412,6 +412,7 @@ func (s *TenantStore) refreshCITypeCatalogFromSnapshot(ctx context.Context, tena
 		return nil
 	}
 	if cached, ok := s.getCachedCITypeCatalog(tenantID); ok &&
+		cached.manifest.Version == manifest.Version &&
 		cached.manifest.SnapshotVersion == manifest.SnapshotVersion &&
 		cached.manifest.SnapshotKey == manifest.SnapshotKey &&
 		cached.manifest.SnapshotCatalogKey == manifest.SnapshotCatalogKey {

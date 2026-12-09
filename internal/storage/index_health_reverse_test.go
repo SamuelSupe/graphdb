@@ -6,18 +6,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestIndexCatalogPublicationWaitsForReverseCatalog(t *testing.T) {
 	for _, mode := range []string{"rebuild", "incremental"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
-			files, err := OpenFileStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = files.Close() })
+			files := NewMemoryStore()
 			objects := &localIngestPublicationFault{ObjectStore: files, err: ErrObjectStoreUnavailable}
 			store := NewTenantStore(objects, "test")
 			t.Cleanup(func() { _ = store.ShutdownTasks(ctx) })

@@ -6,7 +6,7 @@ import (
 	"path"
 	"strings"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/identity"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/identity"
 )
 
 const (
@@ -55,9 +55,6 @@ func (s *TenantStore) StartImport(ctx context.Context, tenantID string, data []b
 		"collector_id": options.CollectorID,
 		"batch_size":   options.BatchSize,
 		"on_error":     options.OnError,
-	}
-	if IsReplicatedContext(ctx) {
-		ctx = context.WithValue(ctx, replicatedImportKey{}, sha256Hex(data))
 	}
 	task, err := s.StartTask(ctx, tenantID, TaskTypeBulkImport, params)
 	if err != nil {

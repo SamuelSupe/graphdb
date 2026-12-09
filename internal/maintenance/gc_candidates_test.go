@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 func readyIndexCandidateTenants(tenants ...string) []storage.IndexCandidateGCTenantState {
@@ -192,26 +192,33 @@ func TestIndexCandidateGCScheduleCandidateErrorsUseQueueDeadline(t *testing.T) {
 }
 
 type indexCandidateListProbe struct {
-	*storage.FileStore
+	storage.ObjectStore
 	indexLists atomic.Int64
 	deletes    *indexCandidateConcurrencyProbe
 	configs    *indexCandidateConcurrencyProbe
 }
 
-func (s *indexCandidateListProbe) UnwrapObjectStore() storage.ObjectStore { return s.FileStore }
+func (s *indexCandidateListProbe) UnwrapObjectStore() storage.ObjectStore { return s.ObjectStore }
 
 func (s *indexCandidateListProbe) List(ctx context.Context, prefix string) ([]storage.ObjectInfo, error) {
 	if strings.Contains(prefix, "/indexes/") {
 		s.indexLists.Add(1)
 	}
-	return s.FileStore.List(ctx, prefix)
+	return s.ObjectStore.List(ctx, prefix)
 }
 
 func (s *indexCandidateListProbe) ListPage(ctx context.Context, prefix, after string, limit int) ([]storage.ObjectInfo, string, error) {
 	if strings.Contains(prefix, "/indexes/") {
 		s.indexLists.Add(1)
 	}
-	return s.FileStore.ListPage(ctx, prefix, after, limit)
+	lp, ok := s.ObjectStore.(interface {
+		ListPage(ctx context.Context, prefix, after string, limit int) ([]storage.ObjectInfo, string, error)
+	})
+	if !ok {
+		items, err := s.ObjectStore.List(ctx, prefix)
+		return items, "", err
+	}
+	return lp.ListPage(ctx, prefix, after, limit)
 }
 
 func (s *indexCandidateListProbe) GetWithMeta(ctx context.Context, key string) ([]byte, storage.ObjectMeta, error) {
@@ -222,7 +229,7 @@ func (s *indexCandidateListProbe) GetWithMeta(ctx context.Context, key string) (
 		}
 		defer finish()
 	}
-	return s.FileStore.GetWithMeta(ctx, key)
+	return s.ObjectStore.GetWithMeta(ctx, key)
 }
 
 func (s *indexCandidateListProbe) Delete(ctx context.Context, key string) error {
@@ -237,7 +244,7 @@ func (s *indexCandidateListProbe) DeleteConditional(ctx context.Context, key str
 		}
 		defer finish()
 	}
-	return s.FileStore.DeleteConditional(ctx, key, condition)
+	return s.ObjectStore.DeleteConditional(ctx, key, condition)
 }
 
 type indexCandidateConcurrencyProbe struct {
@@ -286,12 +293,7 @@ func (p *indexCandidateConcurrencyProbe) wait(ctx context.Context, key string) (
 
 func indexCandidateFixture(t *testing.T, tenants ...string) (*storage.TenantStore, *indexCandidateListProbe) {
 	t.Helper()
-	files, err := storage.OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = files.Close() })
-	objects := &indexCandidateListProbe{FileStore: files}
+	objects := &indexCandidateListProbe{ObjectStore: storage.NewMemoryStore()}
 	store := storage.NewTenantStore(objects, "test")
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

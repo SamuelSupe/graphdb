@@ -10,8 +10,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/query"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/query"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -348,11 +348,7 @@ func defaultRetryable(status int) bool {
 
 func errorResponseFor(status int, err error, message string, detail any) ErrorResponse {
 	if err != nil && message == "" {
-		if errors.Is(err, storage.ErrReceiptStoreUnavailable) {
-			message = storage.ErrReceiptStoreUnavailable.Error()
-		} else {
-			message = err.Error()
-		}
+		message = err.Error()
 	}
 	code := defaultErrorCode(status)
 	retryable := defaultRetryable(status)
@@ -390,7 +386,7 @@ func classifyError(err error, fallback ErrorCode, retryable bool) (ErrorCode, bo
 		return ErrorCodeIdempotencyConflict, false
 	case errors.Is(err, storage.ErrMaintenanceBusy):
 		return ErrorCodeMaintenanceTaskRunning, true
-	case errors.Is(err, storage.ErrIngestRepairRequired), errors.Is(err, storage.ErrTenantMetadataMissing), errors.Is(err, storage.ErrReceiptStoreUnavailable), errors.Is(err, storage.ErrTenantInitializing):
+	case errors.Is(err, storage.ErrIngestRepairRequired), errors.Is(err, storage.ErrTenantMetadataMissing), errors.Is(err, storage.ErrTenantInitializing):
 		return ErrorCodeRepairRequired, false
 	case errors.Is(err, storage.ErrTenantDisabled):
 		return ErrorCodeTenantDisabled, false

@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 	pqfile "github.com/apache/arrow-go/v18/parquet/file"
 )
 
@@ -70,11 +70,7 @@ func TestBulkDecodeLeavesControlMetadataCapacityWithinTotalLimit(t *testing.T) {
 }
 
 func TestQueuedEntityDecodeLeavesControlReadsAvailable(t *testing.T) {
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { files.Close() })
+	files := NewMemoryStore()
 	ctx := context.Background()
 	if err := files.Put(ctx, "control", []byte("ready")); err != nil {
 		t.Fatal(err)
@@ -241,15 +237,15 @@ func TestBatchLookupConcurrencyAndLocalEntityPageBudget(t *testing.T) {
 		t.Fatalf("limit=2 batch lookup concurrency = %d, want 1", got)
 	}
 
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	localStore := NewTenantStore(files, "test")
 	localStore.ConfigureIndexObjectCache(IndexObjectCacheConfig{MaxEntries: 4096, MaxBytes: 384 << 20})
+	if localStore.entityPageCache.maxBytes != 192<<20 {
+		t.Fatalf("default object-store entityPageCache maxBytes = %d, want %d", localStore.entityPageCache.maxBytes, int64(192<<20))
+	}
+	localStore.ConfigureIndexObjectCache(IndexObjectCacheConfig{MaxEntries: 4096, MaxBytes: 384 << 20, EntityPageCacheMaxBytes: 384 << 20})
 	if localStore.entityPageCache.maxBytes != 384<<20 {
-		t.Fatalf("local entityPageCache maxBytes = %d, want %d", localStore.entityPageCache.maxBytes, int64(384<<20))
+		t.Fatalf("explicit entityPageCache maxBytes = %d, want %d", localStore.entityPageCache.maxBytes, int64(384<<20))
 	}
 }
 
@@ -275,11 +271,8 @@ func TestSnapshotAndReceiptGCShareSingleDecodeAndReadSlot(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			files, err := OpenFileStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer files.Close()
+			files := NewMemoryStore()
+			var err error
 			const tenant, key, shard = "tenant-a", "snapshot-part", "00"
 			guarded := NewReadProtectedObjectStore(files, ReadProtectionConfig{MaxConcurrent: 1})
 			probe := &gcReceiptReadProbe{ObjectStore: guarded, key: key}

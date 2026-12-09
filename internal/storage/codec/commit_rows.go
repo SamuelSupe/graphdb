@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 )
 
 func VisitCommitRows(commit graph.Commit, visit func(ParquetCommitRow) error) error {
@@ -56,7 +56,10 @@ func VisitCommitRows(commit graph.Commit, visit func(ParquetCommitRow) error) er
 		}
 	}
 	for i, mutation := range commit.Mutations.ConditionalEntities {
-		payload, err := json.Marshal(mutation)
+		payload, err := json.Marshal(storedConditionalEntityMutation{
+			ConditionalEntityMutation: mutation,
+			StoredFieldPriorities:     mutation.FieldPriorities,
+		})
 		if err != nil {
 			return fmt.Errorf("marshal conditional entity mutation %d: %w", i, err)
 		}

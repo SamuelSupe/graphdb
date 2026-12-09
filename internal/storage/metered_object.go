@@ -127,10 +127,7 @@ func (s *MeteredObjectStore) start(ctx context.Context, operation string, key st
 	// the reader's entire decoding lifetime. Neither is a single I/O latency
 	// sample. Keep their metrics and real errors, without making a successful
 	// maintenance scan reject unrelated foreground writes.
-	sampleLatency := true
-	if operation == "list" || operation == "list_page" || operation == "read_file" {
-		sampleLatency = exclusiveFileStore(s.Inner) == nil
-	}
+	sampleLatency := operation != "list" && operation != "list_page" && operation != "read_file"
 	attrs := []attribute.KeyValue{
 		attribute.String("graphdb.object.operation", operation),
 		attribute.String("graphdb.object.kind", objectKind),
@@ -147,10 +144,6 @@ func (s *MeteredObjectStore) start(ctx context.Context, operation string, key st
 	}
 	ctx, span := startStorageSpan(ctx, "graphdb.object_store."+operation, attrs...)
 	return ctx, func(err error) {
-		switch operation {
-		case "get", "get_with_meta", "head", "list", "list_page", "read_file":
-			recordReplicationFailure(ctx, err)
-		}
 		duration := time.Since(start)
 		status := objectOperationStatus(err)
 		if s.Pressure != nil {

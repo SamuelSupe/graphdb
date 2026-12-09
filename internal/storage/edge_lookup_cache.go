@@ -1,6 +1,6 @@
 package storage
 
-import "github.com/SamuelSupe/graphdb/v2/internal/graph"
+import "github.com/SamuelSupe/graphdb/v3/internal/graph"
 
 const defaultEdgeLookupCacheMaxBytes = int64(256 << 20)
 

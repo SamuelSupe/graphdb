@@ -33,6 +33,15 @@ func (s *TenantStore) validateRestoreDrillTarget(targetPrefix string, targetTena
 	if targetRoot == s.Prefix || strings.HasPrefix(targetTenantPrefix, sourceTenantRoot) || strings.HasPrefix(sourceTenantRoot, targetTenantPrefix) {
 		return fmt.Errorf("restore drill target must be isolated from the source tenant namespace")
 	}
+	// Prevent writing restore-drill objects into reserved source control/WAL/coord namespaces.
+	for _, reserved := range []string{"control", "coord", "coordination", "wal"} {
+		reservedPrefix := path.Join(s.Prefix, reserved)
+		if targetRoot == reservedPrefix ||
+			strings.HasPrefix(targetRoot+"/", reservedPrefix+"/") ||
+			strings.HasPrefix(reservedPrefix+"/", targetRoot+"/") {
+			return fmt.Errorf("restore drill target prefix %q overlaps reserved namespace %q", targetRoot, reservedPrefix)
+		}
+	}
 	return nil
 }
 

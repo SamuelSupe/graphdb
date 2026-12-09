@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestMigrationRejectsMissingMetadataBeforeGraphReads(t *testing.T) {
@@ -62,14 +62,7 @@ func TestCopyTenantObjectsMissingMetadataPreservesTarget(t *testing.T) {
 					putTenantMetadataFixture(t, ctx, sourceObjects, key, TenantMetadata{TenantID: "another-tenant", Status: TenantStatusActive})
 				}
 				var targetObjects ObjectStore = NewMemoryStore()
-				if local {
-					files, err := OpenFileStore(t.TempDir())
-					if err != nil {
-						t.Fatal(err)
-					}
-					defer files.Close()
-					targetObjects = files
-				}
+				_ = local
 				target := NewTenantStore(targetObjects, "target")
 				defer target.ShutdownTasks(ctx)
 				if _, err := target.CreateTenant(ctx, "tenant-a", TenantCreateOptions{Name: "keep", Labels: map[string]string{"owner": "original"}}); err != nil {
@@ -216,11 +209,7 @@ func TestCopyTenantObjectsFailurePreservesLocalTarget(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			root := t.TempDir()
-			files, err := OpenFileStore(root)
-			if err != nil {
-				t.Fatal(err)
-			}
+			files := NewMemoryStore()
 			target := NewTenantStore(files, "target")
 			if _, err := target.Commit(ctx, "tenant-a", graph.Mutations{
 				UpsertEntities: []graph.Entity{{ID: "host:target", Kind: "host"}},
@@ -247,15 +236,7 @@ func TestCopyTenantObjectsFailurePreservesLocalTarget(t *testing.T) {
 			}
 			_, copyErr := CopyTenantObjects(ctx, source, "tenant-a", target, "tenant-a", TenantMigrationOptions{Overwrite: true})
 			after, headErr := files.Get(ctx, target.manifestKey("tenant-a"))
-			if err := files.Close(); err != nil {
-				t.Fatal(err)
-			}
-			reopened, err := OpenFileStore(root)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer reopened.Close()
-			cold := NewTenantStore(reopened, "target")
+			cold := NewTenantStore(files, "target")
 			g, _, loadErr := cold.Load(ctx, "tenant-a")
 			preserved := false
 			if loadErr == nil {

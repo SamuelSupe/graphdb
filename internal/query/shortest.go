@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func executeShortestPath(g *graph.Graph, request Request, cursor cursorState, budget *budget) (Response, error) {

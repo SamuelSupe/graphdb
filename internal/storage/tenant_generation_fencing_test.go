@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestTaskProgressValidationReadFailurePreservesTask(t *testing.T) {
@@ -45,62 +45,6 @@ func TestTaskProgressValidationReadFailurePreservesTask(t *testing.T) {
 			}
 			if _, err := store.GetTask(context.Background(), task.TenantID, task.ID); err != nil {
 				t.Fatalf("published task became unreadable after a validation read failed: %v", err)
-			}
-		})
-	}
-}
-
-func TestTaskProgressValidationReadFailureRollsBackRaftApplication(t *testing.T) {
-	for _, bound := range []bool{false, true} {
-		t.Run(fmt.Sprint("bound=", bound), func(t *testing.T) {
-			files, err := OpenFileStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer files.Close()
-			if err := files.RequireReplicatedWrites(); err != nil {
-				t.Fatal(err)
-			}
-			objects := &taskValidationReadFailureStore{ObjectStore: files}
-			store := NewTenantStore(objects, "test")
-			task := Task{ID: "published-task", TenantID: "tenant-a", Type: TaskTypeCompact,
-				Status: TaskStatusRunning, StartedAt: time.Now().UTC()}
-			_, err = files.ApplyReplicated(context.Background(), 1, "create-task", time.Unix(1, 0), func(ctx context.Context) ([]byte, error) {
-				if _, err := store.CreateTenant(ctx, task.TenantID, TenantCreateOptions{}); err != nil {
-					return nil, err
-				}
-				return nil, store.saveTask(ctx, task)
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			objects.writeKey = store.taskKey(task.TenantID, task.ID)
-			objects.readKey = store.manifestKey(task.TenantID)
-			if bound {
-				objects.readKey = store.writerLeaseKey(task.TenantID)
-			}
-			_, err = files.ApplyReplicated(context.Background(), 2, "task-progress", time.Unix(2, 0), func(ctx context.Context) ([]byte, error) {
-				if bound {
-					var err error
-					ctx, err = store.acquireAndBindWriterFence(ctx, task.TenantID)
-					if err != nil {
-						return nil, err
-					}
-				}
-				// HTTP handlers can translate a storage error into a response.
-				_ = store.updateTaskProgress(ctx, task, "compacting", 1, 2, nil)
-				return []byte("translated-error"), nil
-			})
-			if !errors.Is(err, io.ErrUnexpectedEOF) {
-				t.Fatalf("validation I/O failure was checkpointed: %v", err)
-			}
-			checkpoint, err := files.ReplicationCheckpoint()
-			if err != nil || checkpoint.Index != 1 {
-				t.Fatalf("failed validation advanced checkpoint: %+v, %v", checkpoint, err)
-			}
-			current, err := store.GetTask(context.Background(), task.TenantID, task.ID)
-			if err != nil || current.ProgressCompleted != 0 || current.Phase != "" {
-				t.Fatalf("failed validation did not restore the acknowledged task: %+v, %v", current, err)
 			}
 		})
 	}
@@ -416,11 +360,7 @@ func (s *purgeDuringPutStore) Triggered() bool {
 
 func TestLocalTaskCannotAdoptRecreatedTenantGeneration(t *testing.T) {
 	ctx := context.Background()
-	base, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer base.Close()
+	base := NewMemoryStore()
 	runner := NewTenantStore(base, "test")
 	if _, err := runner.CreateTenant(ctx, "tenant-a", TenantCreateOptions{}); err != nil {
 		t.Fatalf("create tenant: %v", err)

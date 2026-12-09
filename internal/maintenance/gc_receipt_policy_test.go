@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 func TestGlobalReceiptGCDefaultAndTenantOverrides(t *testing.T) {
@@ -37,7 +37,7 @@ func TestGlobalReceiptGCDefaultAndTenantOverrides(t *testing.T) {
 				name string
 				age  time.Duration
 			}{{"old", 13 * time.Hour}, {"retained", 11 * time.Hour}} {
-				_, err := store.Ingest(storage.ReplicatedContext(ctx, batch.name, now.Add(-batch.age)), "tenant-a", storage.IngestRequest{
+				_, err := store.Ingest(storage.WithMutationTime(ctx, now.Add(-batch.age)), "tenant-a", storage.IngestRequest{
 					Source: "agent", CollectorID: "collector", BatchID: batch.name, IdempotencyKey: batch.name + "-idem",
 					Items: []storage.IngestItem{{ExternalID: batch.name, Entity: &graph.Entity{ID: "host:" + batch.name, Kind: "host"}}},
 				})

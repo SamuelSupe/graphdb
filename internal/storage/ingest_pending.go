@@ -5,7 +5,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/ingest"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/ingest"
 )
 
 func (s *IngestService) setPendingRetry(pending *ingestPending, err error) {

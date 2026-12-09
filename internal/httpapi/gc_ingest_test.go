@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 func TestHTTPIngestReceiptRetention(t *testing.T) {
@@ -18,7 +18,7 @@ func TestHTTPIngestReceiptRetention(t *testing.T) {
 	handler := (&Server{Store: store, Mode: "all"}).Handler()
 	seed := func(batch string, at time.Time) {
 		t.Helper()
-		_, err := store.Ingest(storage.ReplicatedContext(ctx, batch, at), "tenant-a", storage.IngestRequest{
+		_, err := store.Ingest(storage.WithMutationTime(ctx, at), "tenant-a", storage.IngestRequest{
 			Source: "agent", CollectorID: "collector", BatchID: batch, IdempotencyKey: batch + "-idem",
 			Items: []storage.IngestItem{{ExternalID: batch, Entity: &graph.Entity{ID: "host:" + batch, Kind: "host"}}},
 		})

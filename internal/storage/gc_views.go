@@ -1,9 +1,8 @@
 package storage
 
 import (
-	"context"
 	"errors"
-	"strings"
+	"time"
 )
 
 type gcViewKey struct{}
@@ -11,20 +10,19 @@ type gcViewKey struct{}
 var errGCViewPinned = errors.New("gc file is pinned by a read view")
 
 // GCReadViewBarrier is a process-local scheduling hint, never permission to
-// delete a file. Once these old readers finish, GC must still reload all roots.
-// It retains one epoch per tenant rather than a list of millions of file keys.
+// delete an object. Once these old readers finish, GC still reloads all roots.
 type GCReadViewBarrier struct {
-	files *FileStore
-	gate  *localViewGate
-	epoch uint64
+	runtime *viewRuntime
+	gate    *localViewGate
+	epoch   uint64
 }
 
 func (b *GCReadViewBarrier) Pending() bool {
-	if b == nil {
+	if b == nil || b.runtime == nil || b.gate == nil {
 		return false
 	}
-	b.files.runtime.mu.Lock()
-	defer b.files.runtime.mu.Unlock()
+	b.runtime.mu.Lock()
+	defer b.runtime.mu.Unlock()
 	for active := range b.gate.active {
 		if active <= b.epoch {
 			return true
@@ -33,8 +31,6 @@ func (b *GCReadViewBarrier) Pending() bool {
 	return false
 }
 
-// Merge waits only for the earliest blocked retirement epoch. Later readers
-// must not continually extend a completed pass's retry barrier.
 func (b *GCReadViewBarrier) Merge(other *GCReadViewBarrier) *GCReadViewBarrier {
 	if b == nil {
 		return other
@@ -42,8 +38,7 @@ func (b *GCReadViewBarrier) Merge(other *GCReadViewBarrier) *GCReadViewBarrier {
 	if other == nil {
 		return b
 	}
-	if b.gate != other.gate || b.files != other.files {
-		// Tenant replacement changed the view domain; force revalidation.
+	if b.gate != other.gate || b.runtime != other.runtime {
 		return nil
 	}
 	if other.epoch < b.epoch {
@@ -61,27 +56,21 @@ const (
 )
 
 type gcView struct {
-	files          *FileStore
+	runtime        *viewRuntime
 	gate           *localViewGate
 	rootGeneration uint64
 }
 
-// Retire only files already proven unreachable by the current roots. A view
-// admitted before that proof may still open an old file later. New views cannot
-// discover an orphan through a current manifest/catalog. Queued index work pins
-// its inputs before creating or publishing files, just like foreground reads.
-// Root publication during a batch invalidates the proof, including same-version
-// catalog rebuilds. File replacement also removes the old retirement marker.
 func (v *gcView) canDelete(key string) bool {
 	blocked, _ := v.deletionBlock(key)
 	return blocked == gcDeletionAllowed
 }
 
 func (v *gcView) deletionBlock(key string) (gcDeletionBlock, uint64) {
-	if v == nil {
+	if v == nil || v.runtime == nil || v.gate == nil {
 		return gcDeletionAllowed, 0
 	}
-	r := v.files.runtime
+	r := v.runtime
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	g := v.gate
@@ -103,17 +92,14 @@ func (v *gcView) deletionBlock(key string) (gcDeletionBlock, uint64) {
 			return gcDeletionReadView, epoch
 		}
 	}
-	// Keep the retirement epoch through preflight and deletion checks. The
-	// actual file mutation clears it; clearing it here would make a newer
-	// reader pin this orphan again before Delete reaches the filesystem.
 	return gcDeletionAllowed, 0
 }
 
 func (v *gcView) stale() bool {
-	if v == nil {
+	if v == nil || v.runtime == nil || v.gate == nil {
 		return false
 	}
-	r := v.files.runtime
+	r := v.runtime
 	r.mu.Lock()
 	stale := v.gate.rootGeneration != v.rootGeneration
 	r.mu.Unlock()
@@ -121,26 +107,18 @@ func (v *gcView) stale() bool {
 }
 
 func (s *TenantStore) gcView(tenant string) *gcView {
-	files := s.localFileStore()
-	if files == nil {
-		return nil
-	}
-	r := files.runtime
+	r := s.ensureViewRuntime()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	g := r.views[s.tenantObjectPrefix(tenant)]
 	if g == nil {
 		return nil
 	}
-	return &gcView{files: files, gate: g, rootGeneration: g.rootGeneration}
+	return &gcView{runtime: r, gate: g, rootGeneration: g.rootGeneration}
 }
 
 func (s *TenantStore) protectCatalogObjects(tenant string, catalog IndexCatalog) {
-	files := s.localFileStore()
-	if files == nil {
-		return
-	}
-	r := files.runtime
+	r := s.ensureViewRuntime()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	g := r.views[s.tenantObjectPrefix(tenant)]
@@ -151,10 +129,6 @@ func (s *TenantStore) protectCatalogObjects(tenant string, catalog IndexCatalog)
 		if shard.AdjacencyRoot == nil {
 			continue
 		}
-		// COW children can become reachable again without rewriting their
-		// files. Clear their old retirement proofs without walking the tree
-		// on every commit. This bounded retirement table is conservative; GC
-		// still recursively marks current and retained roots before deletion.
 		for key := range g.retired {
 			if isAdjacencyObjectKey(key) {
 				delete(g.retired, key)
@@ -179,33 +153,15 @@ func (s *TenantStore) protectCatalogObjects(tenant string, catalog IndexCatalog)
 	}
 }
 
-func gcRootFile(key, tenantRelative string) (root, historical bool) {
-	if tenantRelative == "manifest.parquet" || tenantRelative == "metadata.parquet" {
-		return true, false
+// gcObjectWithinGracePeriod defers deletion of newly written/retired objects
+// on shared object storage so stateless remote readers that opened an immutable
+// page or snapshot right before a root flip never encounter transient 404s.
+func gcObjectWithinGracePeriod(lastModified time.Time, now time.Time, grace time.Duration) bool {
+	if grace <= 0 || lastModified.IsZero() {
+		return false
 	}
-	if strings.HasPrefix(tenantRelative, "indexes/parquet/versions/") {
-		return isVersionedIndexCatalogKey(key) || strings.HasSuffix(tenantRelative, "/catalog.json"), true
+	if lastModified.After(now) {
+		return true
 	}
-	root = strings.HasSuffix(tenantRelative, "/catalog.parquet") || strings.HasSuffix(tenantRelative, "/catalog.json")
-	return root, root && strings.HasPrefix(tenantRelative, "snapshots/sharded/")
-}
-
-func (r *fileRuntime) invalidateViewFile(key string, removed bool) {
-	for end := strings.LastIndexByte(key, '/'); end >= 0; end = strings.LastIndexByte(key[:end], '/') {
-		view := r.views[key[:end+1]]
-		if view == nil {
-			continue
-		}
-		delete(view.retired, key)
-		// Removing historical catalogs cannot introduce a reference. Keep
-		// publication invalidation, including version aliases and failed writes.
-		if root, historical := gcRootFile(key, key[end+1:]); root && !(historical && removed) {
-			view.rootGeneration++
-		}
-	}
-}
-
-func (s *TenantStore) lockGCReadViews(ctx context.Context, tenantID string) (func(), error) {
-	// GC is a lifecycle reader, but not a consumer of retired graph versions.
-	return s.lockReadViews(ctx, tenantID, false)
+	return now.Sub(lastModified) < grace
 }

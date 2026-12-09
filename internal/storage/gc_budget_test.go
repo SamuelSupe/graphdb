@@ -3,8 +3,6 @@ package storage
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 )
@@ -14,30 +12,19 @@ func TestLocalGCTimeBudgetResumesRetainedPages(t *testing.T) {
 		t.Run(fmt.Sprintf("replicated_%t", replicated), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			files, err := OpenFileStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer files.Close()
+			files := NewMemoryStore()
 			store := NewTenantStore(files, "test")
 			if _, err := store.CreateTenant(ctx, "tenant-a", TenantCreateOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			prefix := store.tenantObjectPrefix("tenant-a") + "ingest/source/batches/collector/"
 			for i := range 1300 {
-				name, err := files.path(fmt.Sprintf("%s%04d.parquet", prefix, i))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := os.MkdirAll(filepath.Dir(name), 0755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(name, []byte("retained result"), 0600); err != nil {
+				if err := files.Put(ctx, fmt.Sprintf("%s%04d.parquet", prefix, i), []byte("retained result")); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if replicated {
-				ctx = ReplicatedContext(ctx, "gc-budget", time.Now())
+				ctx = WithMutationTime(ctx, time.Now())
 			}
 			options := GCOptions{MaxDeletes: 1024, MaxDuration: time.Nanosecond, DeadLetterMaxAge: time.Hour}
 			visited, calls := 0, 0

@@ -5,8 +5,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/ingest"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/ingest"
 )
 
 // Typed timestamps must have the same UTC representation in JSON content

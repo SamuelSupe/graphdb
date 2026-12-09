@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 type adjacencyBuildKey struct{}
@@ -41,12 +41,6 @@ func (s *TenantStore) buildAdjacencyRoots(ctx context.Context, tenant string, ve
 	}
 	if !s.WriteIndexRangePages {
 		return fmt.Errorf("adjacency pages require range pages")
-	}
-	if localFiles := s.localFileStore(); localFiles != nil && !IsReplicatedContext(ctx) {
-		ctx = context.WithValue(ctx, fileBatchKey{}, localFiles)
-		defer func() {
-			err = errors.Join(err, localFiles.syncPendingDirectories(), localFiles.syncPendingIndexDirectories())
-		}()
 	}
 	byKey := make(map[string]int, len(specs))
 	for i, spec := range specs {
@@ -88,12 +82,6 @@ func (s *TenantStore) updateEdgeAdjacency(ctx context.Context, tenant string, ol
 		}
 	} else if old.AdjacencyRoot.Count != old.EdgeCount {
 		return fmt.Errorf("%w: root count mismatch", errAdjacencyIndex)
-	}
-	if localFiles := s.localFileStore(); localFiles != nil && !IsReplicatedContext(ctx) {
-		ctx = context.WithValue(ctx, fileBatchKey{}, localFiles)
-		defer func() {
-			err = errors.Join(err, localFiles.syncPendingDirectories(), localFiles.syncPendingIndexDirectories())
-		}()
 	}
 	var changes []adjacencyChange
 	keyFor := func(g *graph.Graph, id string) (adjacencyKey, bool) {

@@ -15,9 +15,9 @@ import (
 	pqfile "github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/codec"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 )
 
 func TestIngestReceiptRetentionHint(t *testing.T) {
@@ -131,7 +131,7 @@ func TestIngestReceiptGCHintFallsBackAndPreservesValidation(t *testing.T) {
 	now := time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)
 	for _, mode := range []string{"metadata-later", "bad-hash", "no-statistics", "mixed-footer", "active-wal"} {
 		t.Run(mode, func(t *testing.T) {
-			ctx := ReplicatedContext(context.Background(), "retention-test", now)
+			ctx := WithMutationTime(context.Background(), now)
 			store := NewTenantStore(NewMemoryStore(), "test")
 			record := receiptGCFixture(mode, now.Add(-2*time.Hour))
 			putReceiptGCCollectorStatus(t, store, record)

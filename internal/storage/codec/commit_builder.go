@@ -3,7 +3,7 @@ package codec
 import (
 	"iter"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 // CITypes visits decoded upserts in wire ordinal order. Missing ordinals stay

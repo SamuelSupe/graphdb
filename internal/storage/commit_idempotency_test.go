@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestLocalPreparedCommitSurvivesCompactionAndReopen(t *testing.T) {
@@ -25,12 +25,7 @@ func TestLocalPreparedCommitSurvivesCompactionAndReopen(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				ctx := context.Background()
-				root := t.TempDir()
-				files, err := OpenFileStore(root)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer files.Close()
+				files := NewMemoryStore()
 				fault := &failNthIdempotencyPutStore{ObjectStore: files, failAt: 3}
 				store := NewTenantStore(fault, "test")
 				mutations := graph.Mutations{}
@@ -56,15 +51,7 @@ func TestLocalPreparedCommitSurvivesCompactionAndReopen(t *testing.T) {
 				if _, err := store.RunGC(ctx, "tenant", GCOptions{KeepSnapshots: 1}); err != nil {
 					t.Fatal(err)
 				}
-				if err := files.Close(); err != nil {
-					t.Fatal(err)
-				}
-				reopened, err := OpenFileStore(root)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer reopened.Close()
-				store = NewTenantStore(reopened, "test")
+				store = NewTenantStore(files, "test")
 				result, err := store.CommitWithReport(ctx, "tenant", mutations, opts)
 				if err != nil || !result.IdempotentReplay || result.Version != first.Version || result.DataHash != first.DataHash {
 					t.Fatalf("replay after compact, GC and reopen = %+v, %v", result, err)
@@ -108,11 +95,7 @@ func TestDirectCommitResumesPersistedPendingRecord(t *testing.T) {
 
 func TestCompactionKeepsHistoryWhenIdempotencySettlementFails(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	fault := &failNthIdempotencyPutStore{ObjectStore: files, failAt: 3}
 	store := NewTenantStore(fault, "test")
 	request := graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}}}

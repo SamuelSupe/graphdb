@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestAdjacencyPublicationFailurePreservesAcceptedGraphAndOldRoot(t *testing.T) {
@@ -68,11 +68,7 @@ func TestAdjacencyPublicationFailurePreservesAcceptedGraphAndOldRoot(t *testing.
 
 func TestAdjacencyPinnedGCAndMissingRootNeverMeanEmpty(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	s := NewTenantStore(files, "test")
 	s.WriteIndexRangePages = true
 	s.WriteIndexAdjacencyPages = true

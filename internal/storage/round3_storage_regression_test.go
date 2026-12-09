@@ -3,40 +3,11 @@ package storage
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
-	"strings"
 	"testing"
 	"time"
-	"unicode"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
-
-func TestDirectoryFoldASCIIParity(t *testing.T) {
-	slowFold := func(name string) string {
-		return strings.Map(func(r rune) rune {
-			smallest := r
-			for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
-				if next < smallest {
-					smallest = next
-				}
-			}
-			return smallest
-		}, name)
-	}
-	for b := 0; b < 128; b++ {
-		s := string(byte(b))
-		if got, want := directoryFold(s), slowFold(s); got != want {
-			t.Fatalf("directoryFold(%q) = %q, want %q", s, got, want)
-		}
-	}
-	for _, sample := range []string{"tenants", "TENANTS", "AbC_123-xyz.parquet", "sigma-Σ", "sigma-ς", "k\u212as\u017f"} {
-		if got, want := directoryFold(sample), slowFold(sample); got != want {
-			t.Fatalf("directoryFold(%q) = %q, want %q", sample, got, want)
-		}
-	}
-}
 
 func TestReaderCacheClosePreventsReinsertion(t *testing.T) {
 	ctx := context.Background()
@@ -160,53 +131,10 @@ func TestInvalidateTenantStateClearsQueryUnavailable(t *testing.T) {
 	}
 }
 
-func TestDeletePackedReceiptRejectsSymlinkDB(t *testing.T) {
-	root := t.TempDir()
-	files := NewFileStore(root)
-	files.receiptPrefix = "receipts/"
-	dbKey := "receipts/tenant-a/receipts.v1.db"
-	dbPath := filepath.Join(root, filepath.FromSlash(dbKey))
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	// Create a dangling symlink where receipts.v1.db would live.
-	if err := os.Symlink(filepath.Join(root, "does-not-exist"), dbPath); err != nil {
-		t.Fatal(err)
-	}
-	err := files.deletePackedReceipt(context.Background(), "receipts/tenant-a/idempotency/commits/item-1.parquet", PutCondition{})
-	if !errors.Is(err, ErrReceiptStoreUnavailable) {
-		t.Fatalf("deletePackedReceipt on dangling symlink err = %v, want ErrReceiptStoreUnavailable", err)
-	}
-}
-
-func TestCleanupIngestWALTempsRemovesDurableTmp(t *testing.T) {
-	dir := t.TempDir()
-	tmpPath := filepath.Join(dir, ".tmp-12345")
-	if err := os.WriteFile(tmpPath, []byte("partial"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := cleanupIngestWALTemps(dir); err != nil {
-		t.Fatalf("cleanupIngestWALTemps: %v", err)
-	}
-	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
-		t.Fatalf("expected %s to be removed, stat err = %v", tmpPath, err)
-	}
-}
-
 func TestLocalOverwriteMigrationAdvancesIngestGeneration(t *testing.T) {
 	ctx := context.Background()
-	srcFiles, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatalf("open src: %v", err)
-	}
-	defer srcFiles.Close()
-	dstFiles, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatalf("open dst: %v", err)
-	}
-	defer dstFiles.Close()
-	src := NewTenantStore(srcFiles, "test")
-	dst := NewTenantStore(dstFiles, "test")
+	src := NewTenantStore(NewMemoryStore(), "test")
+	dst := NewTenantStore(NewMemoryStore(), "test")
 
 	if _, err := src.Commit(ctx, "tenant-a", graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "e-src", Kind: "host"}},

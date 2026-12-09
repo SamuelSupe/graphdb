@@ -6,8 +6,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 	"github.com/apache/arrow-go/v18/parquet"
 	pqfile "github.com/apache/arrow-go/v18/parquet/file"
 )
@@ -47,21 +48,6 @@ func (s *TenantStore) scanEdgeRange(ctx context.Context, tenant string, version 
 		return s.borrowEdgeRange(ctx, tenant, version, spec, n)
 	}
 	part := edgeRangeSpec(spec, o)
-	if exclusiveFileStore(s.Objects) != nil {
-		reader, err := openFileReader(ctx, s.Objects, o.Key)
-		if errors.Is(err, ErrNotFound) {
-			return nil, false, nil
-		}
-		if err != nil {
-			return nil, false, err
-		}
-		mayMatch, err := edgeRangeMayMatch(reader, options)
-		reader.Close()
-		if err != nil || !mayMatch {
-			return nil, err == nil, err
-		}
-		return s.borrowEdgeRange(ctx, tenant, version, spec, n)
-	}
 	// Reuse only compact footer statistics for rejected pages. Keeping their
 	// payload would displace hot data and synchronously write megabytes to disk.
 	footer, _, hasFooter, err := s.cachedIndexObject(ctx, "edge_footer", tenant, version, o.Key, o.ContentHash, o.SchemaHash)
@@ -80,6 +66,32 @@ func (s *TenantStore) scanEdgeRange(ctx context.Context, tenant string, version 
 	data, meta, cached, err := s.cachedIndexObject(ctx, "edge_shard", tenant, version, o.Key, o.ContentHash, o.SchemaHash)
 	if err != nil {
 		return nil, false, err
+	}
+	if !cached && isS3BackedStore(s.Objects) {
+		reader, err := openFileReader(ctx, s.Objects, o.Key)
+		if errors.Is(err, ErrNotFound) {
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		mayMatch, err := edgeRangeMayMatch(reader, options)
+		if err == nil && !mayMatch {
+			if footer := compactParquetFooterFromReader(reader); len(footer) > 0 {
+				var etag string
+				if etagger, ok := reader.(interface{ ObjectETag() string }); ok {
+					etag = etagger.ObjectETag()
+				}
+				s.putCachedIndexObject("edge_footer", tenant, version, o.Key, o.ContentHash, o.SchemaHash, footer, ObjectMeta{Key: o.Key, Exists: true, ETag: etag})
+			}
+			_ = reader.Close()
+			return nil, true, nil
+		}
+		_ = reader.Close()
+		if err != nil {
+			return nil, false, err
+		}
+		return s.borrowEdgeRange(ctx, tenant, version, spec, n)
 	}
 	if !cached {
 		data, meta, err = s.Objects.GetWithMeta(ctx, o.Key)
@@ -140,5 +152,26 @@ func compactParquetFooter(data []byte) []byte {
 	footer := make([]byte, 4+int(size))
 	copy(footer, "PAR1")
 	copy(footer[4:], data[len(data)-int(size):])
+	return footer
+}
+
+func compactParquetFooterFromReader(r parquet.ReaderAtSeeker) []byte {
+	totalSize, err := r.Seek(0, io.SeekEnd)
+	if err != nil || totalSize < 12 {
+		return nil
+	}
+	var tail [8]byte
+	if _, err := r.ReadAt(tail[:], totalSize-8); err != nil || string(tail[4:]) != "PAR1" {
+		return nil
+	}
+	size := int64(binary.LittleEndian.Uint32(tail[:4])) + 8
+	if size <= 8 || size > 256<<10 || size > totalSize-4 {
+		return nil
+	}
+	footer := make([]byte, 4+int(size))
+	copy(footer, "PAR1")
+	if _, err := r.ReadAt(footer[4:], totalSize-size); err != nil {
+		return nil
+	}
 	return footer
 }

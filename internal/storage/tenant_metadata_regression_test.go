@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 // A delayed status reader must not overwrite a completed lifecycle mutation.
@@ -17,11 +17,7 @@ func TestTenantMetadataCacheDoesNotUndoDisable(t *testing.T) {
 			defer cancel()
 			var objects ObjectStore = NewMemoryStore()
 			if backend == "local" {
-				files, err := OpenFileStore(t.TempDir())
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer files.Close()
+				files := NewMemoryStore()
 				objects = files
 			}
 			store := NewTenantStore(objects, "test")

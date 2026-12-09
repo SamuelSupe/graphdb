@@ -92,6 +92,5 @@ func (s *TenantStore) logTenantCreateState(ctx context.Context, tenantID string,
 	s.logTenantMetadata(ctx, "tenant_create_state", tenantID, map[string]any{
 		"reason": reason, "metadata_exists": configured, "metadata_status": metadata.Status,
 		"manifest_exists": manifestMeta.Exists, "manifest_version": manifest.Version,
-		"local": s.localFileStore() != nil,
 	}, nil)
 }

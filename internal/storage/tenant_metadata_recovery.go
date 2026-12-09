@@ -16,21 +16,39 @@ func (s *TenantStore) tenantMetadataPendingKey(tenant string) string {
 	return s.tenantObjectPrefix(tenant) + "control/tenant-metadata-pending.parquet"
 }
 
-// The separate key cannot collide with an object path. It serializes metadata
-// copies with each other and with local directory publication, not graph IO.
 func (s *TenantStore) lockLocalTenantMetadata(ctx context.Context, tenant string) (func(), error) {
-	if files, ok := unwrapTenantMigrationStore(s.Objects).(*FileStore); ok {
-		return files.lockObjectContext(ctx, "\x00metadata:"+s.tenantMetadataKey(tenant))
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	return func() {}, ctx.Err()
+	s.metadataRepairMu.Lock()
+	if s.metadataLocks == nil {
+		s.metadataLocks = make(map[string]chan struct{})
+	}
+	for {
+		wait := s.metadataLocks[tenant]
+		if wait == nil {
+			done := make(chan struct{})
+			s.metadataLocks[tenant] = done
+			s.metadataRepairMu.Unlock()
+			return func() {
+				s.metadataRepairMu.Lock()
+				delete(s.metadataLocks, tenant)
+				close(done)
+				s.metadataRepairMu.Unlock()
+			}, nil
+		}
+		s.metadataRepairMu.Unlock()
+		select {
+		case <-wait:
+			s.metadataRepairMu.Lock()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
-func (s *TenantStore) recoverableMetadataFiles(ctx context.Context) *FileStore {
-	files, _ := unwrapTenantMigrationStore(s.Objects).(*FileStore)
-	if files == nil || files.replicatedWrites.Load() || s.ReplicationMode || IsReplicatedContext(ctx) {
-		return nil
-	}
-	return files
+func (s *TenantStore) recoverableMetadataEnabled(_ context.Context) bool {
+	return false
 }
 
 type tenantMetadataRecord struct {
@@ -44,13 +62,6 @@ type tenantMetadataRecord struct {
 func (s *TenantStore) readTenantMetadataRecord(ctx context.Context, key string) (tenantMetadataRecord, error) {
 	s.clearWriterObjectKey(key)
 	data, meta, err := s.Objects.GetWithMeta(ctx, key)
-	if err == nil || errors.Is(err, ErrNotFound) {
-		// Disk damage bypasses FileStore mutation notifications. Reconcile the
-		// CAS cache with this fresh read so repair cannot loop on a stale ETag.
-		if files := s.recoverableMetadataFiles(ctx); files != nil {
-			files.invalidateStaleObjectMeta(key, meta)
-		}
-	}
 	record := tenantMetadataRecord{data: data, meta: meta}
 	if errors.Is(err, ErrNotFound) {
 		return record, nil
@@ -263,9 +274,6 @@ func (s *TenantStore) repairLocalTenantMetadata(ctx context.Context, tenant stri
 	_, manifestMeta, err := s.readManifest(ctx, tenant, true)
 	if err != nil || !manifestMeta.Exists {
 		return "", err
-	}
-	if err := s.checkDiskSpace(ctx, 1<<20, false); err != nil {
-		return source, err
 	}
 	ctx, err = s.acquireAndBindWriterFence(ctx, tenant)
 	if err != nil {

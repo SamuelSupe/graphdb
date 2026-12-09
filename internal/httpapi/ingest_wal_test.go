@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/observability"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/observability"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
@@ -599,11 +599,7 @@ func TestHTTPIngestWALMetricsLogsAndTraceLinks(t *testing.T) {
 		`graphdb_ingest_flush_total{status="ok"} 1`,
 		`graphdb_ingest_flush_manifest_publishes_count{status="ok"} 1`,
 		`graphdb_ingest_wal_recovery_total{status="ok"} 1`,
-		`graphdb_filesystem_inspection_success{role="wal"} 1`,
-		`graphdb_filesystem_write_ready{role="wal"} 1`,
-		`graphdb_filesystem_available_inodes{role="wal"}`,
-		`graphdb_filesystem_minimum_free_inodes{role="wal"}`,
-		`graphdb_filesystem_inodes_known{role="wal"}`,
+		`graphdb_object_store_available 1`,
 		`graphdb_build_info{`,
 		`graphdb_go_heap_objects_bytes`,
 	} {
@@ -706,47 +702,47 @@ func spanHasLink(span interface {
 	return false
 }
 
-func TestHTTPWALDiskPressurePreservesRetryContract(t *testing.T) {
-	for _, resource := range []string{"bytes", "inodes"} {
-		t.Run(resource, func(t *testing.T) {
-			store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
-			config := storage.DefaultIngestServiceConfig(t.TempDir())
-			config.WAL.DiskSpace = storage.DiskSpacePolicy{MinFreeBytes: 1 << 60}
-			if resource == "inodes" {
-				status, err := storage.InspectDiskSpace(context.Background(), config.WAL.Dir, storage.DiskSpacePolicy{})
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !status.InodesKnown {
-					t.Skip("filesystem does not report finite inode capacity")
-				}
-				config.WAL.DiskSpace = storage.DiskSpacePolicy{MinFreeInodes: 1 << 60}
-			}
-			service, err := storage.OpenIngestService(store, config)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer service.Close(context.Background())
-			handler := (&Server{Store: store, Mode: "all", IngestService: service}).Handler()
-			request := storage.IngestRequest{Source: "agent", CollectorID: "collector", BatchID: "disk-pressure", Items: []storage.IngestItem{{Entity: &graph.Entity{ID: "host:disk", Kind: "host"}}}}
-			response := serveJSON(handler, http.MethodPost, "/v1/ingest/batches", "tenant-a", request)
-			var body struct {
-				Retryable bool `json:"retryable"`
-			}
-			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
-				t.Fatal(err)
-			}
-			if response.Code != http.StatusTooManyRequests || response.Header().Get("Retry-After") == "" || !body.Retryable {
-				t.Fatalf("disk pressure classified as a permanent input error: %d %s", response.Code, response.Body.String())
-			}
-			status := serveJSON(handler, http.MethodGet, "/v1/ingest/batches/agent/collector/disk-pressure", "tenant-a", nil)
-			if status.Code != http.StatusNotFound {
-				t.Fatalf("rejected request was accepted: %d %s", status.Code, status.Body.String())
-			}
-			if !service.Readiness().Ready {
-				t.Fatal("disk admission rejection failed the WAL writer")
-			}
-		})
+func TestHTTPWALCapacityPressurePreservesRetryContract(t *testing.T) {
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	config := storage.DefaultIngestServiceConfig(t.TempDir())
+	config.FlushInterval = time.Hour
+	config.QueueMemoryBytes = 2500
+	config.WAL.SegmentBytes = 4096
+	config.WAL.MaxBytes = 4096
+	config.WAL.ControlReserveBytes = 512
+	service, err := storage.OpenIngestService(store, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close(context.Background())
+	handler := (&Server{Store: store, Mode: "all", IngestService: service}).Handler()
+	first := storage.IngestRequest{
+		Source: "agent", CollectorID: "collector", BatchID: "seed-fill",
+		Items: []storage.IngestItem{{Entity: &graph.Entity{ID: "host:seed", Kind: "host", Fields: graph.Fields{"pad": strings.Repeat("x", 900)}}}},
+	}
+	if seed := serveJSON(handler, http.MethodPost, "/v1/ingest/batches?async=true", "tenant-a", first); seed.Code != http.StatusAccepted {
+		t.Fatalf("seed batch rejected: %d %s", seed.Code, seed.Body.String())
+	}
+	request := storage.IngestRequest{
+		Source: "agent", CollectorID: "collector", BatchID: "wal-full",
+		Items: []storage.IngestItem{{Entity: &graph.Entity{ID: "host:full", Kind: "host", Fields: graph.Fields{"pad": strings.Repeat("y", 2000)}}}},
+	}
+	response := serveJSON(handler, http.MethodPost, "/v1/ingest/batches?async=true", "tenant-a", request)
+	var body struct {
+		Retryable bool `json:"retryable"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusTooManyRequests || response.Header().Get("Retry-After") == "" || !body.Retryable {
+		t.Fatalf("WAL capacity pressure classified as a permanent input error: %d %s", response.Code, response.Body.String())
+	}
+	status := serveJSON(handler, http.MethodGet, "/v1/ingest/batches/agent/collector/wal-full", "tenant-a", nil)
+	if status.Code != http.StatusNotFound {
+		t.Fatalf("rejected request was accepted: %d %s", status.Code, status.Body.String())
+	}
+	if !service.Readiness().Ready {
+		t.Fatal("WAL capacity rejection failed the WAL writer")
 	}
 }
 

@@ -8,7 +8,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func (s *TenantStore) refreshParquetIndexesAfterCommit(ctx context.Context, tenantID string, previous IndexCatalog, previousMeta ObjectMeta, before *graph.Graph, g *graph.Graph, report graph.ApplyReport, version int64) error {
@@ -17,7 +17,8 @@ func (s *TenantStore) refreshParquetIndexesAfterCommit(ctx context.Context, tena
 	}); err != nil {
 		return err
 	}
-	buildCtx, buildSpan := startStorageSpan(ctx, "graphdb.storage.index_update.build_artifacts", tenantTraceAttr(tenantID))
+	mutator := s.catalogMutator()
+	buildCtx, buildSpan := startStorageSpan(mutator.WithAdjacencyInheritance(ctx, previous, true), "graphdb.storage.index_update.build_artifacts", tenantTraceAttr(tenantID))
 	artifacts, err := s.buildIncrementalIndexArtifacts(buildCtx, tenantID, previous, before, g, report, version)
 	buildSpan.SetAttributes(attribute.String("graphdb.index_update.build_mode", "incremental"),
 		attribute.Bool("graphdb.index_update.fallback", err != nil),
@@ -74,7 +75,6 @@ func (s *TenantStore) refreshParquetIndexesAfterCommit(ctx context.Context, tena
 	}); err != nil {
 		return err
 	}
-	mutator := s.catalogMutator()
 	reverseCtx := mutator.WithAdjacencyInheritance(ctx, previous, true)
 	if err := s.refreshReverseIndexAfterCommit(
 		reverseCtx,

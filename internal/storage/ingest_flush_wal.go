@@ -15,6 +15,10 @@ func (s *IngestService) appendTerminalBatch(items []*ingestPending, results []In
 }
 
 func (s *IngestService) appendTerminalBatchPending(items []*ingestPending, results []IngestResult) ([]*ingestPending, error) {
+	return s.appendTerminalBatchPendingWithOptions(items, results, false)
+}
+
+func (s *IngestService) appendTerminalBatchPendingWithOptions(items []*ingestPending, results []IngestResult, skipAttemptPersistence bool) ([]*ingestPending, error) {
 	if len(items) != len(results) {
 		return items, fmt.Errorf("terminal ingest result count mismatch")
 	}
@@ -23,17 +27,19 @@ func (s *IngestService) appendTerminalBatchPending(items []*ingestPending, resul
 	for index, pending := range items {
 		result := results[index]
 		if result.Failed > 0 && result.Applied == 0 {
-			if failureStore, ok := s.store.(ingestAttemptFailureStore); ok {
-				if err := failureStore.PersistIngestAttemptFailure(
-					s.runCtx,
-					s.config.OwnerID,
-					pending.envelope.TenantID,
-					pending.envelope.Request,
-					result,
-					pending.envelope.AcceptedAt,
-					time.Now().UTC(),
-				); err != nil {
-					return items, fmt.Errorf("persist ingest attempt failure: %w", err)
+			if !skipAttemptPersistence {
+				if failureStore, ok := s.store.(ingestAttemptFailureStore); ok {
+					if err := failureStore.PersistIngestAttemptFailure(
+						s.runCtx,
+						s.config.OwnerID,
+						pending.envelope.TenantID,
+						pending.envelope.Request,
+						result,
+						pending.envelope.AcceptedAt,
+						time.Now().UTC(),
+					); err != nil && !errors.Is(err, ErrTenantDeleted) && !errors.Is(err, errIngestGenerationFenced) {
+						return items, fmt.Errorf("persist ingest attempt failure: %w", err)
+					}
 				}
 			}
 			payload, err := pendingStatePayload(
@@ -55,7 +61,7 @@ func (s *IngestService) appendTerminalBatchPending(items []*ingestPending, resul
 					result,
 					pending.envelope.AcceptedAt,
 					time.Now().UTC(),
-				); err != nil {
+				); err != nil && !errors.Is(err, ErrTenantDeleted) && !errors.Is(err, errIngestGenerationFenced) {
 					return items, fmt.Errorf("resolve ingest attempt failure: %w", err)
 				}
 			}
@@ -128,6 +134,17 @@ func (s *IngestService) appendWALBatchWithPrune(records []ingestWALBatchRecord) 
 	return responses
 }
 
+func preparedPlanSupersedesStale(previous, next *IngestPreparedRequest) bool {
+	if previous == nil || next == nil {
+		return false
+	}
+	if previous.FlushID == next.FlushID {
+		return false
+	}
+	return next.BaseVersion > previous.BaseVersion ||
+		(next.BaseVersion == previous.BaseVersion && next.BaseHeadCommitID != previous.BaseHeadCommitID)
+}
+
 func (s *IngestService) appendPreparedBatchState(
 	ctx context.Context,
 	items []*ingestPending,
@@ -148,11 +165,14 @@ func (s *IngestService) appendPreparedBatchState(
 		s.mu.Unlock()
 		if previous != nil {
 			// Recovery reconstructs this same durable plan. Retrying a failed
-			// publication or metadata write must not consume WAL space again.
-			if !reflect.DeepEqual(previous, plans[index]) {
+			// publication or metadata write must not consume WAL space again,
+			// unless a decisively unpublished plan was re-planned against a newer head.
+			if reflect.DeepEqual(previous, plans[index]) {
+				continue
+			}
+			if !preparedPlanSupersedesStale(previous, plans[index]) {
 				return fmt.Errorf("%w: durable prepared ingest plan changed", ErrIngestRepairRequired)
 			}
-			continue
 		}
 		encoded, err := json.Marshal(plans[index])
 		if err != nil {
@@ -172,11 +192,51 @@ func (s *IngestService) appendPreparedBatchState(
 	if err != nil {
 		return err
 	}
+	applyInMemoryPrepared := func(lsn uint64, late bool) error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.highestLSN = max(s.highestLSN, lsn)
+		for index, pending := range items {
+			if plans[index] == nil {
+				continue
+			}
+			current := s.activeByStatus[ingestStatusKey(
+				pending.envelope.TenantID,
+				pending.envelope.Request.Source,
+				pending.envelope.Request.CollectorID,
+				pending.envelope.Request.BatchID,
+			)]
+			if current == nil || current.envelope.RecordID != pending.envelope.RecordID {
+				if late {
+					continue
+				}
+				return fmt.Errorf("prepared ingest request is no longer active")
+			}
+			if late && current.envelope.Prepared != nil && !preparedPlanSupersedesStale(current.envelope.Prepared, plans[index]) {
+				continue
+			}
+			delta := planBytes[current.envelope.RecordID]
+			if current.envelope.Prepared == nil {
+				current.bytes += delta
+				s.pendingBytes += delta
+			}
+			current.envelope.State = IngestStatePrepared
+			current.envelope.Prepared = plans[index]
+			current.envelope.Result = &plans[index].Result
+			current.envelope.Error = ""
+			current.state = IngestStatePrepared
+			current.err = nil
+		}
+		return nil
+	}
+	onLatePrepared := func(res ingestWALAppendResult) {
+		_ = applyInMemoryPrepared(res.LSN, true)
+	}
 	checkpointGeneration := s.wal.checkpointGeneration.Load()
-	appendResult, err := s.wal.append(ctx, IngestWALPrepared, payload, recordIDs)
+	appendResult, err := s.wal.appendWithLate(ctx, IngestWALPrepared, payload, recordIDs, false, onLatePrepared)
 	if errors.Is(err, ErrIngestWALFull) {
 		if pruneErr := s.prune(ctx, checkpointGeneration); pruneErr == nil {
-			appendResult, err = s.wal.append(ctx, IngestWALPrepared, payload, recordIDs)
+			appendResult, err = s.wal.appendWithLate(ctx, IngestWALPrepared, payload, recordIDs, false, onLatePrepared)
 		}
 		if len(items) == 1 && errors.Is(err, ErrIngestWALFull) {
 			// A checkpoint still needs the accepted request before the plan can
@@ -195,40 +255,14 @@ func (s *IngestService) appendPreparedBatchState(
 				return fmt.Errorf("%w: accepted request and prepared plan need at least %d bytes, WAL preparation limit is %d", ErrIngestWALRecordTooLarge, minimum, limit)
 			}
 			if !s.hasOtherActiveTenant(items[0].envelope.TenantID) {
-				appendResult, err = s.wal.appendHeadOfLine(ctx, IngestWALPrepared, payload, recordIDs)
+				appendResult, err = s.wal.appendWithLate(ctx, IngestWALPrepared, payload, recordIDs, true, onLatePrepared)
 			}
 		}
 	}
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	s.highestLSN = max(s.highestLSN, appendResult.LSN)
-	for index, pending := range items {
-		if plans[index] == nil {
-			continue
-		}
-		current := s.activeByStatus[ingestStatusKey(
-			pending.envelope.TenantID,
-			pending.envelope.Request.Source,
-			pending.envelope.Request.CollectorID,
-			pending.envelope.Request.BatchID,
-		)]
-		if current == nil || current.envelope.RecordID != pending.envelope.RecordID {
-			s.mu.Unlock()
-			return fmt.Errorf("prepared ingest request is no longer active")
-		}
-		current.bytes += planBytes[current.envelope.RecordID]
-		s.pendingBytes += planBytes[current.envelope.RecordID]
-		current.envelope.State = IngestStatePrepared
-		current.envelope.Prepared = plans[index]
-		current.envelope.Result = &plans[index].Result
-		current.envelope.Error = ""
-		current.state = IngestStatePrepared
-		current.err = nil
-	}
-	s.mu.Unlock()
-	return nil
+	return applyInMemoryPrepared(appendResult.LSN, false)
 }
 
 func (s *IngestService) hasOtherActiveTenant(tenantID string) bool {

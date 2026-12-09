@@ -2,187 +2,13 @@ package storage
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
-	"os"
-	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/backupstore"
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/query"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/query"
 )
-
-func TestRound6AutomaticBackupRestoreDrillPersistsIsolatedRestoreTask(t *testing.T) {
-	ctx := context.Background()
-	fs, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer fs.Close()
-	if err := fs.EnableLocalReceiptPacking(ctx, "graphdb"); err != nil {
-		t.Fatal(err)
-	}
-	store := NewTenantStore(fs, "graphdb")
-	defer store.ShutdownTasks(ctx)
-	s3 := newRound5FakeS3Server(t)
-	store.Backups, err = backupstore.New(ctx, backupstore.Config{
-		Bucket:          "test-backups",
-		Prefix:          "backups",
-		Endpoint:        s3.URL,
-		Region:          "us-east-1",
-		AccessKeyID:     "test",
-		SecretAccessKey: "test",
-		PathStyle:       true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	tenant := "r6-drill-backup"
-	if _, err := store.CreateTenant(ctx, tenant, TenantCreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.Commit(ctx, tenant, graph.Mutations{
-		UpsertRelationTypes: []graph.RelationType{
-			{Name: "calls", FromKind: "service", ToKind: "service", Directed: true},
-		},
-		UpsertEntities: []graph.Entity{
-			{ID: "svc:1", Kind: "service", Fields: graph.Fields{"name": "payments"}},
-			{ID: "svc:2", Kind: "service", Fields: graph.Fields{"name": "ledger"}},
-		},
-		UpsertEdges: []graph.Edge{
-			{ID: "e1", Type: "calls", From: "svc:1", To: "svc:2"},
-		},
-	}, CommitOptions{}); err != nil {
-		t.Fatal(err)
-	}
-
-	taskID := "auto-drill-1"
-	task := Task{
-		ID:       taskID,
-		TenantID: tenant,
-		Type:     TaskTypeTenantBackup,
-		Status:   TaskStatusQueued,
-		Params: map[string]any{
-			"destination":   "object",
-			"automatic":     true,
-			"restore_drill": true,
-			"keep_count":    2,
-		},
-		StartedAt: time.Now().UTC(),
-		UpdatedAt: time.Now().UTC(),
-	}
-	if err := store.saveTask(ctx, task); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.CaptureReplicatedObjectBackup(ctx, tenant, taskID); err != nil {
-		t.Fatalf("CaptureReplicatedObjectBackup failed: %v", err)
-	}
-
-	prepared, err := store.PrepareReplicatedTask(ctx, task)
-	if err != nil {
-		t.Fatalf("PrepareReplicatedTask with restore_drill=true failed: %v", err)
-	}
-	var payload replicatedBackupPayload
-	if err := json.Unmarshal(prepared, &payload); err != nil {
-		t.Fatalf("unmarshal prepared payload: %v", err)
-	}
-	if payload.Automation == nil || payload.Automation["restore_drill"] == nil {
-		t.Fatalf("expected restore_drill report in automation payload, got %+v", payload.Automation)
-	}
-	done, err := store.RunReplicatedTask(ctx, tenant, taskID, prepared)
-	if err != nil {
-		t.Fatalf("RunReplicatedTask failed: %v", err)
-	}
-	if done.Status != TaskStatusSucceeded {
-		t.Fatalf("task status = %q, err = %q", done.Status, done.Error)
-	}
-}
-
-func TestRound6ObjectBackupIDUsesCheckpointRemoteBackupID(t *testing.T) {
-	ctx := context.Background()
-	fs, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer fs.Close()
-	store := NewTenantStore(fs, "graphdb")
-	defer store.ShutdownTasks(ctx)
-	s3 := newRound5FakeS3Server(t)
-	store.Backups, err = backupstore.New(ctx, backupstore.Config{
-		Bucket:          "test-backups",
-		Prefix:          "backups",
-		Endpoint:        s3.URL,
-		Region:          "us-east-1",
-		AccessKeyID:     "test",
-		SecretAccessKey: "test",
-		PathStyle:       true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	tenant := "r6-remote-id"
-	if _, err := store.CreateTenant(ctx, tenant, TenantCreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.Commit(ctx, tenant, graph.Mutations{
-		UpsertRelationTypes: []graph.RelationType{
-			{Name: "calls", FromKind: "service", ToKind: "service", Directed: true},
-		},
-		UpsertEntities: []graph.Entity{{ID: "h1", Kind: "host"}},
-	}, CommitOptions{}); err != nil {
-		t.Fatal(err)
-	}
-
-	customBackupID := "scheduled-prior-crash-id"
-	task := Task{
-		ID:         "retry-task-2",
-		TenantID:   tenant,
-		Type:       TaskTypeTenantBackup,
-		Status:     TaskStatusQueued,
-		Params:     map[string]any{"destination": "object", "automatic": true},
-		Checkpoint: map[string]any{"remote_backup_id": customBackupID},
-		StartedAt:  time.Now().UTC(),
-		UpdatedAt:  time.Now().UTC(),
-	}
-	if err := store.saveTask(ctx, task); err != nil {
-		t.Fatal(err)
-	}
-
-	captured, err := store.ReplicatedObjectBackupCaptured(ctx, task)
-	if err != nil || captured {
-		t.Fatalf("expected captured=false before capture, got captured=%v err=%v", captured, err)
-	}
-	if err := store.CaptureReplicatedObjectBackup(ctx, tenant, task.ID); err != nil {
-		t.Fatalf("CaptureReplicatedObjectBackup failed: %v", err)
-	}
-	captured, err = store.ReplicatedObjectBackupCaptured(ctx, task)
-	if err != nil || !captured {
-		t.Fatalf("expected captured=true after capture under checkpoint remote_backup_id, got captured=%v err=%v", captured, err)
-	}
-	if _, err := store.loadTenantBackupRecord(ctx, store.taskResultKey(tenant, customBackupID)); err != nil {
-		t.Fatalf("expected backup record under custom checkpoint ID %q: %v", customBackupID, err)
-	}
-
-	prepared, err := store.PrepareReplicatedTask(ctx, task)
-	if err != nil {
-		t.Fatalf("PrepareReplicatedTask failed: %v", err)
-	}
-	var payload replicatedBackupPayload
-	if err := json.Unmarshal(prepared, &payload); err != nil {
-		t.Fatalf("unmarshal payload: %v", err)
-	}
-	if payload.Entry.BackupID != customBackupID {
-		t.Fatalf("published BackupID = %q, want %q", payload.Entry.BackupID, customBackupID)
-	}
-	done, err := store.RunReplicatedTask(ctx, tenant, task.ID, prepared)
-	if err != nil || done.Status != TaskStatusSucceeded {
-		t.Fatalf("RunReplicatedTask failed: status=%q err=%q runErr=%v", done.Status, done.Error, err)
-	}
-}
 
 func TestRound6TaskHeartbeatSurvivesOverwriteRestoreAndRebindsFence(t *testing.T) {
 	ctx := context.Background()
@@ -248,101 +74,6 @@ func TestRound6TaskHeartbeatSurvivesOverwriteRestoreAndRebindsFence(t *testing.T
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("expected overwrite restore heartbeat to survive transient ErrNotFound and rebind fence epoch")
-}
-
-func TestRound6IngestWALSyncCloseOnFailedWALAndMissingSegmentsAfterCheckpoint(t *testing.T) {
-	// 1. Failed async WAL must not advance .durable on syncAndClose.
-	dir := t.TempDir()
-	cfg := DefaultIngestWALConfig(dir)
-	cfg.Durability = IngestWALDurabilityOS
-	wal, err := OpenIngestWAL(cfg, func(IngestWALRecord) error { return nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	state := &ingestWALWriterState{
-		wal:        wal,
-		writtenLSN: 5,
-		durableLSN: 2,
-		segments:   []ingestWALSegment{{path: filepath.Join(dir, ingestWALSegmentName(1)), startLSN: 1, maxLSN: 5}},
-		current:    0,
-	}
-	wal.recordError(errors.New("injected io failure"))
-	if err := state.syncAndClose(); err != nil {
-		t.Fatalf("syncAndClose returned unexpected error: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, ".durable")); !os.IsNotExist(err) {
-		t.Fatalf("expected failed async WAL syncAndClose not to persist .durable, stat err=%v", err)
-	}
-	_ = wal.Close()
-
-	// 2. scanIngestWALWithDurability must reject checkpoint with 0 segments.
-	cpDir := t.TempDir()
-	if _, err := writeIngestWALCheckpoint(cpDir, ingestWALCheckpoint{Version: 1, Through: 10}, 1<<20); err != nil {
-		t.Fatal(err)
-	}
-	_, _, _, err = scanIngestWALWithDurability(cpDir, IngestWALDurabilitySync, nil)
-	if !errors.Is(err, ErrIngestWALCorrupt) {
-		t.Fatalf("expected ErrIngestWALCorrupt when checkpoint exists with no WAL segments, got %v", err)
-	}
-}
-
-func TestRound6FileStoreReceiptDBConditionalCASUsesSnapshotETag(t *testing.T) {
-	ctx := context.Background()
-	fs, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer fs.Close()
-	if err := fs.EnableLocalReceiptPacking(ctx, "graphdb"); err != nil {
-		t.Fatal(err)
-	}
-	store := NewTenantStore(fs, "graphdb")
-	defer store.ShutdownTasks(ctx)
-	tenant := "r6-cas-db"
-	if _, err := store.CreateTenant(ctx, tenant, TenantCreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.Ingest(ctx, tenant, IngestRequest{
-		Source:      "s1",
-		CollectorID: "c1",
-		BatchID:     "b1",
-		Items: []IngestItem{
-			{Entity: &graph.Entity{ID: "h1", Kind: "host"}},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	dbKey := fs.receiptPrefix + tenant + "/" + receiptDatabase
-	snapshotData, meta, err := fs.GetWithMeta(ctx, dbKey)
-	if err != nil {
-		t.Fatalf("GetWithMeta(%s) failed: %v", dbKey, err)
-	}
-	if !meta.Exists || meta.ETag == "" {
-		t.Fatalf("expected existing receipt DB with non-empty ETag, got %+v", meta)
-	}
-
-	// Wrong IfMatch must fail with ErrConflict.
-	if _, err := fs.PutConditional(ctx, dbKey, snapshotData, PutCondition{IfMatch: "deadbeef"}); !errors.Is(err, ErrConflict) {
-		t.Fatalf("expected ErrConflict for wrong PutConditional IfMatch, got %v", err)
-	}
-	if err := fs.DeleteConditional(ctx, dbKey, PutCondition{IfMatch: "deadbeef"}); !errors.Is(err, ErrConflict) {
-		t.Fatalf("expected ErrConflict for wrong DeleteConditional IfMatch, got %v", err)
-	}
-
-	// Matching snapshot ETag must succeed for PutConditional without deadlocking.
-	nextMeta, err := fs.PutConditional(ctx, dbKey, snapshotData, PutCondition{IfMatch: meta.ETag})
-	if err != nil {
-		t.Fatalf("PutConditional with matching receipt DB snapshot ETag failed: %v", err)
-	}
-	if nextMeta.ETag == "" {
-		t.Fatalf("expected non-empty ETag after PutConditional")
-	}
-
-	// Matching snapshot ETag must succeed for DeleteConditional.
-	if err := fs.DeleteConditional(ctx, dbKey, PutCondition{IfMatch: nextMeta.ETag}); err != nil {
-		t.Fatalf("DeleteConditional with matching receipt DB snapshot ETag failed: %v", err)
-	}
 }
 
 func TestRound6RepairManifestReconstructsSpanningCommitSegment(t *testing.T) {
@@ -552,12 +283,7 @@ func TestRound6IngestRecordAndDeadLetterParquetRoundTripSkipReasonAndDetailsTrun
 
 func TestRound6AdjacencyPreservedAcrossSchemaRebuild(t *testing.T) {
 	ctx := context.Background()
-	fs, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer fs.Close()
-	store := NewTenantStore(fs, "r6-adj")
+	store := NewTenantStore(NewMemoryStore(), "r6-adj")
 	defer store.ShutdownTasks(ctx)
 	store.WriteIndexRangePages = true
 	store.WriteIndexAdjacencyPages = true
@@ -625,13 +351,9 @@ func TestRound6AdjacencyPreservedAcrossSchemaRebuild(t *testing.T) {
 
 func TestRound6RangeCompactionPreservesOtherEntityRecords(t *testing.T) {
 	ctx := context.Background()
-	fs, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer fs.Close()
-	store := NewTenantStore(fs, "r6-compact")
+	store := NewTenantStore(NewMemoryStore(), "r6-compact")
 	defer store.ShutdownTasks(ctx)
+	var err error
 	store.WriteEntityRecords = true
 	store.WriteIndexRangePages = true
 	store.WriteIndexAdjacencyPages = true

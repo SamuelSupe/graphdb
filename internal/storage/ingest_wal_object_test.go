@@ -1,0 +1,387 @@
+package storage
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestObjectIngestWALGroupCommitCoalescesConcurrentBatchesOnS3(t *testing.T) {
+	ctx := context.Background()
+	srv := newFakeS3Server(t, "graphdb-wal-coalesce", false)
+	s3Objects := srv.newStore(t)
+
+	store := NewTenantStoreWithOptions(s3Objects, "prod", TenantStoreOptions{
+		InstanceID: "writer-pod-a",
+		LeaseTTL:   5 * time.Second,
+	})
+	defer store.StopBackground()
+
+	cfg := DefaultIngestServiceConfig("writer-pod-a")
+	cfg.OwnerID = "writer-pod-a"
+	cfg.WAL.Objects = s3Objects
+	cfg.WAL.Prefix = "prod"
+	cfg.WAL.OwnerID = "writer-pod-a"
+	cfg.WAL.FsyncInterval = 30 * time.Millisecond // 30ms coalescing window
+	cfg.WAL.BufferBytes = 4 << 20
+	cfg.FlushInterval = time.Hour // hold asynchronous graph flush until we check WAL segments
+
+	service, err := OpenIngestService(store, cfg)
+	if err != nil {
+		t.Fatalf("OpenIngestService: %v", err)
+	}
+	defer closeIngestService(t, service)
+
+	srv.resetCounters()
+
+	const workers = 16
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	accepted := make([]IngestAcceptance, workers)
+	errs := make([]error, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			req := ingestEntityRequest(fmt.Sprintf("batch-%02d", idx), fmt.Sprintf("host:%02d", idx))
+			accepted[idx], errs[idx] = service.Accept(ctx, "tenant-a", req)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("worker %d Accept failed: %v", i, err)
+		}
+	}
+
+	// 16 concurrent Accept calls must coalesce into far fewer S3 segment PUTs via group-commit.
+	segObjects, err := s3Objects.List(ctx, "prod/wal/writers/writer-pod-a/segments/")
+	if err != nil {
+		t.Fatalf("List WAL segments: %v", err)
+	}
+	if len(segObjects) == 0 || len(segObjects) > 4 {
+		t.Fatalf("16 concurrent batches produced %d S3 WAL segments, want 1..4 coalesced segments", len(segObjects))
+	}
+
+	flushCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := service.FlushTenant(flushCtx, "tenant-a"); err != nil {
+		t.Fatalf("FlushTenant: %v", err)
+	}
+	for i, acc := range accepted {
+		res, err := service.Wait(flushCtx, acc)
+		if err != nil || res.Applied != 1 {
+			t.Fatalf("Wait worker %d = %+v, %v", i, res, err)
+		}
+	}
+
+	g, manifest, err := store.Load(ctx, "tenant-a")
+	if err != nil {
+		t.Fatalf("Load tenant-a: %v", err)
+	}
+	if g.Entities.Len() != workers || manifest.Version < 1 {
+		t.Fatalf("flushed graph entities=%d version=%d, want %d entities", g.Entities.Len(), manifest.Version, workers)
+	}
+}
+
+func TestObjectIngestWALRuntimeFailureFailsClosedOnS3(t *testing.T) {
+	ctx := context.Background()
+	srv := newFakeS3Server(t, "graphdb-wal-failclosed", false)
+	s3Objects := srv.newStore(t)
+	store := NewTenantStore(s3Objects, "prod")
+
+	cfg := DefaultIngestServiceConfig("writer-a")
+	cfg.OwnerID = "writer-a"
+	cfg.WAL.Objects = s3Objects
+	cfg.WAL.Prefix = "prod"
+	cfg.WAL.OwnerID = "writer-a"
+	cfg.WAL.FsyncInterval = time.Millisecond
+	cfg.FlushInterval = time.Hour
+
+	service, err := OpenIngestService(store, cfg)
+	if err != nil {
+		t.Fatalf("OpenIngestService: %v", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = service.Close(ctx)
+		}
+	}()
+
+	prefixReq := ingestEntityRequest("batch-ok", "host:ok")
+	prefixAcc, err := service.Accept(ctx, "tenant-a", prefixReq)
+	if err != nil {
+		t.Fatalf("accept durable prefix: %v", err)
+	}
+
+	// Inject S3 PutObject failure on WAL segments.
+	srv.failPutPrefix.Store("prod/wal/writers/writer-a/segments/")
+	if _, err := service.Accept(ctx, "tenant-a", ingestEntityRequest("batch-fail", "host:fail")); !errors.Is(err, ErrIngestWALFailed) {
+		t.Fatalf("Accept on S3 WAL outage err = %v, want ErrIngestWALFailed", err)
+	}
+	readiness := service.Readiness()
+	if readiness.Ready || readiness.Writable || readiness.LastError == "" {
+		t.Fatalf("Readiness after fatal S3 WAL failure = %+v, want not ready/writable", readiness)
+	}
+	waitCtx, cancelWait := context.WithTimeout(ctx, time.Second)
+	_, waitErr := service.Wait(waitCtx, prefixAcc)
+	cancelWait()
+	if !errors.Is(waitErr, ErrIngestWALFailed) {
+		t.Fatalf("Wait after fatal WAL error = %v, want ErrIngestWALFailed", waitErr)
+	}
+
+	closeCtx, cancelClose := context.WithTimeout(ctx, 2*time.Second)
+	closeErr := service.Close(closeCtx)
+	cancelClose()
+	closed = true
+	if !errors.Is(closeErr, ErrIngestWALFailed) {
+		t.Fatalf("Close after fatal WAL error = %v, want ErrIngestWALFailed", closeErr)
+	}
+
+	// Heal S3 and verify clean recovery of the durable prefix batch.
+	srv.failPutPrefix.Store("")
+	reopened, err := OpenIngestService(store, cfg)
+	if err != nil {
+		t.Fatalf("reopen IngestService: %v", err)
+	}
+	defer closeIngestService(t, reopened)
+
+	flushCtx, flushCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer flushCancel()
+	if err := reopened.FlushTenant(flushCtx, "tenant-a"); err != nil {
+		t.Fatalf("FlushTenant after recovery: %v", err)
+	}
+	g, _, err := store.Load(ctx, "tenant-a")
+	if err != nil {
+		t.Fatalf("Load after recovery: %v", err)
+	}
+	if _, ok := g.GetEntity("host:ok"); !ok {
+		t.Fatal("durable prefix batch lost across S3 WAL failure recovery")
+	}
+	if _, leaked := g.GetEntity("host:fail"); leaked {
+		t.Fatal("unacknowledged failed WAL batch leaked into graph")
+	}
+}
+
+func TestObjectIngestWALOrphanWriterStreamRecoveryOnS3(t *testing.T) {
+	ctx := context.Background()
+	srv := newFakeS3Server(t, "graphdb-wal-orphan", false)
+
+	// Writer A accepts 3 batches into S3 WAL and then crashes before flushing to graph.
+	s3A := srv.newStore(t)
+	storeA := NewTenantStoreWithOptions(s3A, "prod", TenantStoreOptions{
+		InstanceID: "writer-pod-a",
+		LeaseTTL:   180 * time.Millisecond,
+	})
+	cfgA := DefaultIngestServiceConfig("writer-pod-a")
+	cfgA.OwnerID = "writer-pod-a"
+	cfgA.WAL.Objects = s3A
+	cfgA.WAL.Prefix = "prod"
+	cfgA.WAL.OwnerID = "writer-pod-a"
+	cfgA.WAL.LeaseTTL = 180 * time.Millisecond
+	cfgA.WAL.FsyncInterval = time.Millisecond
+	cfgA.FlushInterval = time.Hour
+
+	serviceA, err := OpenIngestService(storeA, cfgA)
+	if err != nil {
+		t.Fatalf("OpenIngestService A: %v", err)
+	}
+	for i := 1; i <= 3; i++ {
+		req := ingestEntityRequest(fmt.Sprintf("orphan-batch-%d", i), fmt.Sprintf("host:orphan-%d", i))
+		if _, err := serviceA.Accept(ctx, "tenant-a", req); err != nil {
+			t.Fatalf("writerA Accept %d: %v", i, err)
+		}
+	}
+
+	// Simulate abrupt pod SIGKILL: stop local goroutines WITHOUT flushing queue or releasing S3 WAL lease.
+	serviceA.cancel()
+	<-serviceA.schedulerOK
+	serviceA.workers.Wait()
+	close(serviceA.wal.leaseClose)
+	serviceA.wal.leaseWG.Wait()
+	close(serviceA.wal.closeCh)
+	<-serviceA.wal.doneCh
+	storeA.StopBackground()
+
+	// Stateless Writer B starts immediately: while writer A's WAL stream lease is still valid,
+	// RecoverOrphanWriterWALs must NOT steal the active stream.
+	s3B := srv.newStore(t)
+	storeB := NewTenantStoreWithOptions(s3B, "prod", TenantStoreOptions{
+		InstanceID: "writer-pod-b",
+		LeaseTTL:   180 * time.Millisecond,
+	})
+	defer storeB.StopBackground()
+
+	cfgB := DefaultIngestServiceConfig("writer-pod-b")
+	cfgB.OwnerID = "writer-pod-b"
+	cfgB.WAL.Objects = s3B
+	cfgB.WAL.Prefix = "prod"
+	cfgB.WAL.OwnerID = "writer-pod-b"
+	cfgB.WAL.LeaseTTL = 180 * time.Millisecond
+	cfgB.WAL.FsyncInterval = time.Millisecond
+	cfgB.FlushInterval = 20 * time.Millisecond
+
+	serviceB, err := OpenIngestService(storeB, cfgB)
+	if err != nil {
+		t.Fatalf("OpenIngestService B: %v", err)
+	}
+	defer closeIngestService(t, serviceB)
+
+	if premature, err := serviceB.RecoverOrphanWriterWALs(ctx); err != nil || premature != 0 {
+		t.Fatalf("premature orphan recovery = %d, %v, want 0 while lease active", premature, err)
+	}
+
+	// Wait for writer A's WAL stream lease & tenant writer lease TTL to expire.
+	time.Sleep(240 * time.Millisecond)
+
+	recovered, err := serviceB.RecoverOrphanWriterWALs(ctx)
+	if err != nil || recovered != 3 {
+		t.Fatalf("RecoverOrphanWriterWALs = %d, %v, want 3 replayed batches", recovered, err)
+	}
+
+	// Verify all 3 orphaned batches were committed to tenant-a in a single
+	// batched manifest publish (1 commit segment covering versions 1..3) and
+	// writer A's S3 WAL stream was cleaned up.
+	g, manifest, err := storeB.Load(ctx, "tenant-a")
+	if err != nil {
+		t.Fatalf("Load tenant-a after orphan recovery: %v", err)
+	}
+	if g.Entities.Len() != 3 || manifest.Version != 3 {
+		t.Fatalf("recovered graph entities=%d version=%d, want 3 entities version=3", g.Entities.Len(), manifest.Version)
+	}
+	if len(manifest.CommitSegments) != 1 || manifest.CommitSegments[0].Count != 3 {
+		t.Fatalf("orphan batched CommitSegments = %+v, want 1 batched segment with count=3", manifest.CommitSegments)
+	}
+	for i := 1; i <= 3; i++ {
+		id := fmt.Sprintf("host:orphan-%d", i)
+		if _, ok := g.GetEntity(id); !ok {
+			t.Fatalf("missing recovered entity %s", id)
+		}
+	}
+	leftover, err := s3B.List(ctx, "prod/wal/writers/writer-pod-a/")
+	if err != nil {
+		t.Fatalf("list orphan WAL stream objects: %v", err)
+	}
+	// All segments and checkpoints must be removed; lease.json stays retired in-place
+	// to preserve FenceEpoch monotonically and prevent epoch-1 zombie shadowing.
+	if len(leftover) != 1 || leftover[0].Key != "prod/wal/writers/writer-pod-a/lease.json" {
+		t.Fatalf("orphan WAL stream leftover objects = %+v, want only retired lease.json", leftover)
+	}
+	rawLease, err := s3B.Get(ctx, leftover[0].Key)
+	if err != nil {
+		t.Fatalf("get retired lease.json: %v", err)
+	}
+	var retired objectWALStreamLease
+	if err := json.Unmarshal(rawLease, &retired); err != nil || retired.Token != "" || retired.FenceEpoch < 2 {
+		t.Fatalf("retired lease.json = %+v (err=%v), want empty Token and preserved FenceEpoch >= 2", retired, err)
+	}
+}
+
+func TestObjectIngestWALOrphanRecoveryReleasesLeaseOnApplyError(t *testing.T) {
+	ctx := context.Background()
+	srv := newFakeS3Server(t, "graphdb-wal-orphan-release", false)
+
+	// Writer A accepts 2 batches for tenant-a and 1 for tenant-b, then crashes.
+	s3A := srv.newStore(t)
+	storeA := NewTenantStoreWithOptions(s3A, "prod", TenantStoreOptions{
+		InstanceID: "writer-pod-a",
+		LeaseTTL:   160 * time.Millisecond,
+	})
+	cfgA := DefaultIngestServiceConfig("writer-pod-a")
+	cfgA.OwnerID = "writer-pod-a"
+	cfgA.WAL.Objects = s3A
+	cfgA.WAL.Prefix = "prod"
+	cfgA.WAL.OwnerID = "writer-pod-a"
+	cfgA.WAL.LeaseTTL = 160 * time.Millisecond
+	cfgA.WAL.FsyncInterval = time.Millisecond
+	cfgA.FlushInterval = time.Hour
+
+	serviceA, err := OpenIngestService(storeA, cfgA)
+	if err != nil {
+		t.Fatalf("OpenIngestService A: %v", err)
+	}
+	for _, item := range []struct {
+		tenant string
+		key    string
+		id     string
+	}{
+		{"tenant-a", "orphan-a1", "host:a1"},
+		{"tenant-b", "orphan-b1", "host:b1"},
+		{"tenant-a", "orphan-a2", "host:a2"},
+	} {
+		if _, err := serviceA.Accept(ctx, item.tenant, ingestEntityRequest(item.key, item.id)); err != nil {
+			t.Fatalf("writerA Accept %s: %v", item.key, err)
+		}
+	}
+	// Crash writer A abruptly without closing WAL cleanly.
+	serviceA.cancel()
+	<-serviceA.schedulerOK
+	serviceA.workers.Wait()
+	close(serviceA.wal.leaseClose)
+	serviceA.wal.leaseWG.Wait()
+	close(serviceA.wal.closeCh)
+	<-serviceA.wal.doneCh
+	storeA.StopBackground()
+
+	// Wait for writer A's WAL stream lease to expire.
+	time.Sleep(220 * time.Millisecond)
+
+	// Writer B uses a long WAL LeaseTTL (10s) and fails during apply due to an injected
+	// S3 Put failure on tenant commits. It must immediately release the orphan claim lease
+	// on failure so a retry succeeds right away without waiting 10s!
+	s3B := srv.newStore(t)
+	storeB := NewTenantStoreWithOptions(s3B, "prod", TenantStoreOptions{
+		InstanceID: "writer-pod-b",
+		LeaseTTL:   10 * time.Second,
+	})
+	defer storeB.StopBackground()
+
+	cfgB := DefaultIngestServiceConfig("writer-pod-b")
+	cfgB.OwnerID = "writer-pod-b"
+	cfgB.WAL.Objects = s3B
+	cfgB.WAL.Prefix = "prod"
+	cfgB.WAL.OwnerID = "writer-pod-b"
+	cfgB.WAL.LeaseTTL = 10 * time.Second
+	cfgB.WAL.FsyncInterval = time.Millisecond
+	cfgB.FlushInterval = 20 * time.Millisecond
+
+	serviceB, err := OpenIngestService(storeB, cfgB)
+	if err != nil {
+		t.Fatalf("OpenIngestService B: %v", err)
+	}
+	defer closeIngestService(t, serviceB)
+
+	srv.failPutPrefix.Store("prod/tenants/")
+	recovered, err := serviceB.RecoverOrphanWriterWALs(ctx)
+	if err != nil {
+		t.Fatalf("RecoverOrphanWriterWALs top-level err = %v", err)
+	}
+	if recovered != 0 {
+		t.Fatalf("recovered during injected tenant Put failure = %d, want 0", recovered)
+	}
+
+	// Clear injected failure and immediately retry: must recover all 3 batches right away
+	// (proving the 10s claim lease was released on apply error) while preserving interleaved
+	// tenant ordering (tenant-a gets v1 then v2, tenant-b gets v1).
+	srv.failPutPrefix.Store("")
+	recovered, err = serviceB.RecoverOrphanWriterWALs(ctx)
+	if err != nil || recovered != 3 {
+		t.Fatalf("immediate retry RecoverOrphanWriterWALs = %d, %v, want 3", recovered, err)
+	}
+	gA, mA, err := storeB.Load(ctx, "tenant-a")
+	if err != nil || gA.Entities.Len() != 2 || mA.Version != 2 {
+		t.Fatalf("tenant-a after interleaved recovery entities=%d version=%d err=%v, want 2 entities version=2", gA.Entities.Len(), mA.Version, err)
+	}
+	gB, mB, err := storeB.Load(ctx, "tenant-b")
+	if err != nil || gB.Entities.Len() != 1 || mB.Version != 1 {
+		t.Fatalf("tenant-b after interleaved recovery entities=%d version=%d err=%v, want 1 entity version=1", gB.Entities.Len(), mB.Version, err)
+	}
+}

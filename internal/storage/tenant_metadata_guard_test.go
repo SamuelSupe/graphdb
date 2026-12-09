@@ -3,12 +3,10 @@ package storage
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestFirstWriteCreatesManagementMetadata(t *testing.T) {
@@ -333,33 +331,5 @@ func TestFailedObjectRestoreRetainsBlockedMetadata(t *testing.T) {
 				t.Fatalf("restore did not complete: %+v exists=%v err=%v", metadata, exists, err)
 			}
 		})
-	}
-}
-
-func TestDirectoryPublicationRejectsMissingManagementMetadata(t *testing.T) {
-	ctx := context.Background()
-	s := newMigrationMetadataTarget(t, "local")
-	if _, err := s.CreateTenant(ctx, "tenant-a", TenantCreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	files := s.localFileStore()
-	before := migrationMetadataObjects(t, s.Objects)
-	dir, err := files.newRestoreDirectory()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
-	targetKey := filepath.ToSlash(filepath.Join(s.Prefix, "tenants", "tenant-a"))
-	if err := os.MkdirAll(filepath.Join(dir, "build", filepath.FromSlash(targetKey)), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := files.publishTenantDirectory(ctx, dir, targetKey); !errors.Is(err, ErrTenantMetadataMissing) {
-		t.Fatal(err)
-	}
-	after := migrationMetadataObjects(t, s.Objects)
-	for key, want := range before {
-		if after[key] != want {
-			t.Fatalf("rejected publication changed %s", key)
-		}
 	}
 }

@@ -4,9 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -26,7 +27,7 @@ func (s *TenantStore) loadForWriteLocked(ctx context.Context, tenantID string) (
 			s.recordIndexCache(tenantID, "write", cacheStatus)
 		}
 		if span.IsRecording() {
-			s.lockMu.Lock()
+			s.writeCacheMu.Lock()
 			span.SetAttributes(
 				attribute.Int("graphdb.write_cache.tenants", len(s.writeCache)),
 				attribute.Int64("graphdb.write_cache.bytes", s.writeCacheBytes),
@@ -35,7 +36,7 @@ func (s *TenantStore) loadForWriteLocked(ctx context.Context, tenantID string) (
 				attribute.Int64("graphdb.write_cache.capacity_evictions", int64(s.writeCacheEvictions)),
 				attribute.Int64("graphdb.write_cache.oversized_rejections", int64(s.writeCacheOversized)),
 			)
-			s.lockMu.Unlock()
+			s.writeCacheMu.Unlock()
 		}
 		if err == nil {
 			span.SetAttributes(manifestTraceAttrs("graphdb.manifest", loaded.Manifest)...)
@@ -128,6 +129,9 @@ func (s *TenantStore) readerGraphForWrite(tenantID string, manifest Manifest, me
 			if err != nil {
 				continue
 			}
+			if strings.HasPrefix(manifest.DataHash, graph.ContentHashAlgorithm+":") && dataHash != manifest.DataHash {
+				continue
+			}
 			loaded.Manifest = manifest
 			loaded.Meta = meta
 			loaded.verifiedLegacyMergeThrough = entry.verifiedLegacyMergeThrough
@@ -177,10 +181,7 @@ func (s *TenantStore) setWriteCacheContext(ctx context.Context, tenantID string,
 	publish := true
 	defer func() {
 		if publish {
-			expectedGen := s.readGeneration(tenantID)
-			if !deferReplicationCommit(ctx, func() { s.publishGraphIfGeneration(tenantID, loaded, expectedGen) }) {
-				s.publishGraph(tenantID, loaded)
-			}
+			s.publishGraph(tenantID, loaded)
 		}
 	}()
 	s.writeCacheMu.Lock()
@@ -210,6 +211,29 @@ func (s *TenantStore) deleteWriteCache(tenantID string) {
 	s.writeCacheMu.Lock()
 	defer s.writeCacheMu.Unlock()
 	s.removeWriteCacheLocked(tenantID)
+}
+
+func (s *TenantStore) deleteWriteCacheIfOlderCoordRev(tenantID string, rev uint64) {
+	s.writeCacheMu.Lock()
+	defer s.writeCacheMu.Unlock()
+	cached, ok := s.writeCache[tenantID]
+	if !ok {
+		return
+	}
+	if rev > 0 {
+		if cachedRev, ok := parseCoordETag(cached.Meta.ETag); ok && cachedRev >= rev {
+			return
+		}
+	}
+	s.removeWriteCacheLocked(tenantID)
+}
+
+func (s *TenantStore) clearWriteCache() {
+	s.writeCacheMu.Lock()
+	defer s.writeCacheMu.Unlock()
+	clear(s.writeCache)
+	s.writeCacheOrder = nil
+	s.writeCacheBytes = 0
 }
 
 func (s *TenantStore) handleManifestPublishFailureCache(

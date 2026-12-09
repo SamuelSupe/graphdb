@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestRunGCCleansOldSnapshotsAndOrphanCommits(t *testing.T) {
@@ -48,11 +48,7 @@ func TestRunGCCleansOldSnapshotsAndOrphanCommits(t *testing.T) {
 
 func TestRunGCProtectsSnapshotAndCommitsForActiveReadView(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	objects := &gcDeleteCountingStore{ObjectStore: files}
 	store := NewTenantStore(objects, "test")
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:1", Kind: "host"}}}, CommitOptions{}); err != nil {
@@ -156,11 +152,7 @@ func TestRunGCIgnoresStaleReaderHeartbeat(t *testing.T) {
 
 func TestRunGCProtectsPinnedSnapshotFiles(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:1", Kind: "host"}}}, CommitOptions{}); err != nil {
 		t.Fatalf("commit 1: %v", err)
@@ -419,11 +411,7 @@ func TestTaskRetentionPreservesLocalBackup(t *testing.T) {
 
 func TestGCReacquiresParentTaskAdmission(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	if _, err := store.CreateTenant(ctx, "tenant-a", TenantCreateOptions{}); err != nil {
 		t.Fatal(err)
@@ -507,11 +495,8 @@ func (s *gcHistoryReadCounter) GetWithMeta(ctx context.Context, key string) ([]b
 }
 func TestGCMarksRetainedAdjacencyWithBoundedHistoryReads(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
+	var err error
 	store := NewTenantStore(files, "test")
 	defer store.ShutdownTasks(ctx)
 	store.WriteIndexRangePages = true

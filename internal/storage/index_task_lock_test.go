@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 var errIndexTaskMarkerProbe = errors.New("index task marker probe failed")
@@ -110,11 +110,7 @@ func TestIndexTaskStartHonorsContext(t *testing.T) {
 func TestIndexCleanupReleasesMaintenanceExecution(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	objects := newBlockingTenantDeleteStore(files, "")
 	store := NewTenantStore(objects, "test")
 	defer store.ShutdownTasks(ctx)

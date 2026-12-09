@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 type concurrentSegmentReadStore struct {
@@ -106,8 +106,7 @@ func (s *concurrentCommitTailReadStore) Get(ctx context.Context, key string) ([]
 }
 
 func TestTenantStoreSegmentsCommitTailAndLoadsAfterLooseCleanup(t *testing.T) {
-	ctx := ReplicatedContext(context.Background(), "offset-segment-clock",
-		time.Date(2026, 10, 3, 10, 11, 12, 13, time.FixedZone("UTC+8", 8*60*60)))
+	ctx := WithMutationTime(context.Background(), time.Date(2026, 10, 3, 10, 11, 12, 13, time.FixedZone("UTC+8", 8*60*60)))
 	store := NewTenantStore(NewMemoryStore(), "test")
 	for i := 0; i < commitSegmentTargetCount; i++ {
 		if _, err := store.CommitWithReport(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{

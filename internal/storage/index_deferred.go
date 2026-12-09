@@ -1,6 +1,6 @@
 package storage
 
-import "github.com/SamuelSupe/graphdb/v2/internal/graph"
+import "github.com/SamuelSupe/graphdb/v3/internal/graph"
 
 // Keep old scalar values and edge endpoints, not graphs or source histories.
 // A small byte cap also bounds an unusually large indexed scalar value.

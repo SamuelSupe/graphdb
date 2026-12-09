@@ -12,11 +12,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/buildinfo"
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/maintenance"
-	"github.com/SamuelSupe/graphdb/v2/internal/observability"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/buildinfo"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/maintenance"
+	"github.com/SamuelSupe/graphdb/v3/internal/observability"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -25,45 +25,38 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-type ClusterGate interface {
-	ServeRoute(http.ResponseWriter, *http.Request, bool, bool, http.Handler)
-	Status() map[string]any
-}
-
 type Server struct {
-	Cluster                  ClusterGate
-	Store                    *storage.TenantStore
-	Cache                    *storage.ReaderCache
-	Mode                     string
-	AuthToken                string
-	AdminToken               string
-	RequireTenantScope       bool
-	Admission                *QueryAdmission
-	ReadAdmission            *QueryAdmission
-	WriteAdmission           *WriteAdmission
-	WriteExecutionTimeout    time.Duration
-	ReaderCatchupTimeout     time.Duration
-	ReadinessTimeout         time.Duration
-	QueryRegistry            *RunningQueryRegistry
-	IngestService            IngestService
-	Observability            *observability.Observability
-	UsageCacheTTL            time.Duration
-	DisableUsageCache        bool
-	MaintenanceGC            maintenance.GCConfig
-	maintenance              *maintenance.Runner
-	maintenanceOnce          sync.Once
-	prepareOnce              sync.Once
-	usageCache               *tenantUsageCache
-	emptyProbeMu             sync.Mutex
-	emptyProbes              map[string]time.Time
-	GCWorkers                int
-	IngestReceiptGCEnabled   *bool
-	IngestReceiptMaxAge      time.Duration
-	EmptyDirectoryGCInterval time.Duration
-	EmptyDirectoryGCWorkers  int
-	maintenanceWG            sync.WaitGroup
-	acceptedHTTPLogCount     atomic.Uint64
-	lazyUnavailable          sync.Map
+	Store                  *storage.TenantStore
+	Cache                  *storage.ReaderCache
+	Mode                   string
+	StorageBackend         string
+	AuthToken              string
+	AdminToken             string
+	RequireTenantScope     bool
+	Admission              *QueryAdmission
+	ReadAdmission          *QueryAdmission
+	WriteAdmission         *WriteAdmission
+	WriteExecutionTimeout  time.Duration
+	ReaderCatchupTimeout   time.Duration
+	ReadinessTimeout       time.Duration
+	QueryRegistry          *RunningQueryRegistry
+	IngestService          IngestService
+	Observability          *observability.Observability
+	UsageCacheTTL          time.Duration
+	DisableUsageCache      bool
+	MaintenanceGC          maintenance.GCConfig
+	maintenance            *maintenance.Runner
+	maintenanceOnce        sync.Once
+	prepareOnce            sync.Once
+	usageCache             *tenantUsageCache
+	emptyProbeMu           sync.Mutex
+	emptyProbes            map[string]time.Time
+	GCWorkers              int
+	IngestReceiptGCEnabled *bool
+	IngestReceiptMaxAge    time.Duration
+	maintenanceWG          sync.WaitGroup
+	acceptedHTTPLogCount   atomic.Uint64
+	lazyUnavailable        sync.Map
 }
 
 type IngestService interface {
@@ -99,9 +92,6 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	}
 	response := map[string]any{
 		"status": status, "mode": s.Mode, "coordination": coordinator, "build": buildinfo.Current(),
-	}
-	if s.Cluster != nil {
-		response["raft"] = s.Cluster.Status()
 	}
 	if s.IngestService != nil {
 		response["ingest_wal"] = s.IngestService.Readiness()
@@ -187,9 +177,7 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	bw := bufio.NewWriterSize(w, 16<<10)
 	s.writeResourceMetrics(bw, r.Context())
 	_, _ = bw.Write(s.obs().Metrics.SnapshotPrometheus())
-	storage.WriteDiskMetrics(bw)
 	_ = bw.Flush()
-	s.Store.WriteInodeMetrics(w)
 	s.writeReceiptGCPolicyMetrics(w)
 }
 
@@ -851,5 +839,3 @@ func (s *Server) auditError(ctx context.Context, event string, tenantID string, 
 }
 
 const acceptedHTTPLogEvery = 1024
-
-

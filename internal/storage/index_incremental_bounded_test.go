@@ -3,12 +3,11 @@ package storage
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestIncrementalEntityPageRewriteIsBounded(t *testing.T) {
@@ -131,14 +130,6 @@ func TestBoundedIndexPagesRoundTrip(t *testing.T) {
 		t.Run(fmt.Sprintf("local=%v", local), func(t *testing.T) {
 			ctx := context.Background()
 			var objects ObjectStore = NewMemoryStore()
-			if local {
-				files, err := OpenFileStore(filepath.Join(t.TempDir(), "data"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer files.Close()
-				objects = files
-			}
 			store := NewTenantStore(objects, "test")
 			store.WriteIndexRangePages = true
 			defer store.ShutdownTasks(ctx)

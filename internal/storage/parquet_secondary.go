@@ -8,9 +8,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/query"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/query"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/parquet"
@@ -394,7 +394,7 @@ func (s *TenantStore) loadParquetSecondaryIndexObjectByObject(ctx context.Contex
 		}
 		s.dropCachedIndexObject("secondary_index", tenantID, version, object.Key, object.ContentHash, object.SchemaHash)
 	}
-	if s.localFileStore() != nil {
+	if hasRandomAccessObjectStore(s.Objects) && (s.indexCache == nil || s.indexCache.max <= 0) {
 		ctx, reader, err := openParquetDecodeReader(ctx, s.Objects, object.Key)
 		if errors.Is(err, ErrNotFound) {
 			return SecondaryIndex{}, false, nil

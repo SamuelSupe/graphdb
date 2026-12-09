@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestStaleGCRunningMarkerDoesNotBlockWrites(t *testing.T) {
@@ -44,11 +44,7 @@ func TestStaleGCRunningMarkerDoesNotBlockWrites(t *testing.T) {
 
 func TestLocalGCMarkerKeepsLiveWorkerAfterHeartbeatExpires(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	old := time.Now().UTC().Add(-time.Hour)
 	task := Task{ID: "live-gc", TenantID: "tenant-a", Type: TaskTypeGC,

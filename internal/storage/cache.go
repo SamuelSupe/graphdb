@@ -3,11 +3,14 @@ package storage
 import (
 	"context"
 	"errors"
+	"path"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/coord"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 type ReaderCache struct {
@@ -26,6 +29,8 @@ type ReaderCache struct {
 	loading   map[string]*cacheLoad
 	loadSlots chan struct{}
 	bytes     int64
+
+	watchEvents atomic.Uint64
 }
 
 var ErrReaderLoadBusy = errors.New("reader graph load admission timeout")
@@ -156,10 +161,217 @@ func (c *ReaderCache) Start(ctx context.Context) {
 			}
 		}
 	})
+	if cs := c.Store.coordStore(); cs != nil {
+		c.Store.StartBackground(ctx, func(loopCtx context.Context) {
+			c.runCoordWatch(loopCtx, cs)
+		})
+	}
+}
+
+// WatchEventsReceived reports the total number of coordinator Watch events
+// processed by this ReaderCache instance.
+func (c *ReaderCache) WatchEventsReceived() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.watchEvents.Load()
+}
+
+func (c *ReaderCache) runCoordWatch(ctx context.Context, cs coord.Store) {
+	prefix := cleanPrefix(c.Store.Prefix)
+	storeWatchPrefix := coordKVPrefix
+	if prefix != "" {
+		storeWatchPrefix = coordKVKey(prefix + "/")
+	}
+	tenantsWatchPrefix := coordKVKey(path.Join(prefix, "tenants") + "/")
+	purgesWatchPrefix := coordKVKey(path.Join(prefix, "control", "tenant-purges") + "/")
+	var lastRev uint64
+	needsResync := false
+	backoff := 100 * time.Millisecond
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		resyncAfterConnect := needsResync || lastRev == 0
+		ch, err := cs.Watch(ctx, storeWatchPrefix, lastRev)
+		if err != nil {
+			if errors.Is(err, coord.ErrWatchCompacted) {
+				lastRev = 0
+				needsResync = true
+				c.expireAllEntries()
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			backoff = min(backoff*2, 5*time.Second)
+			continue
+		}
+		if resyncAfterConnect {
+			// Expire cached entries and invalidate WriterObjectCache AFTER the
+			// fresh since=0 watch stream is attached so mutations during the
+			// disconnect/backoff gap cannot remain cached forever.
+			c.expireAllEntries()
+			needsResync = false
+		}
+		backoff = 100 * time.Millisecond
+		for ev := range ch {
+			if ev.Revision > lastRev {
+				lastRev = ev.Revision
+			}
+			c.handleCoordWatchEvent(tenantsWatchPrefix, purgesWatchPrefix, ev)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		// Watch stream closed unexpectedly (gap, compaction, or failover without anchor):
+		// expire all cached entries and reset lastRev so reconnect resyncs cleanly.
+		c.expireAllEntries()
+		lastRev = 0
+		needsResync = true
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		backoff = min(backoff*2, 5*time.Second)
+	}
+}
+
+func (c *ReaderCache) handleCoordWatchEvent(tenantsWatchPrefix, purgesWatchPrefix string, ev coord.WatchEvent) {
+	evRev := ev.Revision
+	if ev.Entry.Revision > evRev {
+		evRev = ev.Entry.Revision
+	}
+	if objectKey, ok := strings.CutPrefix(ev.Entry.Key, coordKVPrefix); ok && objectKey != "" {
+		if ev.Type == coord.WatchEventDelete || evRev == 0 {
+			c.Store.clearWriterObjectKey(objectKey)
+		} else {
+			c.Store.clearWriterObjectKeyIfOlderCoordRev(objectKey, evRev)
+		}
+	}
+	if strings.HasPrefix(ev.Entry.Key, purgesWatchPrefix) {
+		base := strings.TrimPrefix(ev.Entry.Key, purgesWatchPrefix)
+		tenantID := strings.TrimSuffix(base, ".parquet")
+		if tenantID != "" {
+			c.Store.deleteCachedTenantPurgeTombstone(tenantID)
+		}
+		return
+	}
+	if !strings.HasPrefix(ev.Entry.Key, tenantsWatchPrefix) {
+		return
+	}
+	rel := strings.TrimPrefix(ev.Entry.Key, tenantsWatchPrefix)
+	if rel == "_registry.parquet" {
+		c.Store.clearRegisteredTenantCache()
+		return
+	}
+	tenantID, rest, ok := strings.Cut(rel, "/")
+	if !ok || tenantID == "" {
+		return
+	}
+	switch {
+	case rest == "manifest.parquet":
+		c.Store.deleteCachedCITypeCatalog(tenantID)
+		if ev.Type == coord.WatchEventDelete {
+			c.Store.deleteWriteCache(tenantID)
+			c.Invalidate(tenantID)
+			c.watchEvents.Add(1)
+			return
+		}
+		c.Store.deleteWriteCacheIfOlderCoordRev(tenantID, evRev)
+		c.expireTenantIfOlderCoordRev(tenantID, evRev)
+		c.watchEvents.Add(1)
+	case rest == "indexes/catalog.parquet":
+		c.Store.deleteCachedIndexCatalog(tenantID)
+		c.expireTenant(tenantID)
+		c.watchEvents.Add(1)
+	case rest == "extensions/v1.1/reverse-index/catalog.json":
+		c.Store.deleteCachedReverseIndexCatalog(tenantID)
+	case rest == "metadata.parquet":
+		c.Store.deleteCachedTenantMetadata(tenantID)
+	case rest == "config/tenant-config.parquet":
+		c.Store.deleteCachedTenantConfig(tenantID)
+	case rest == "config/source-policy.parquet":
+		c.Store.deleteCachedSourcePolicy(tenantID)
+	case strings.HasPrefix(rest, "tasks/") || strings.HasPrefix(rest, "indexes/tasks/"):
+		c.Store.invalidateTenantTaskHeaders(tenantID)
+		c.Store.taskMu.Lock()
+		delete(c.Store.queuedTaskCatalogs, tenantID)
+		c.Store.taskMu.Unlock()
+	case strings.HasPrefix(rest, "ingest/") && strings.Contains(rest, "/collectors/"):
+		c.Store.deleteCachedTenantCollectorStatuses(tenantID)
+	}
+}
+
+func (c *ReaderCache) expireTenant(tenantID string) {
+	if c.Store != nil {
+		c.Store.readPublication(tenantID).generation.Add(1)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, ok := c.entries[tenantID]; ok {
+		// Use a non-zero past timestamp because cacheEntryFresh treats zero expiresAt as never-expiring.
+		entry.expiresAt = time.Unix(1, 0)
+		c.entries[tenantID] = entry
+	}
+}
+
+func (c *ReaderCache) expireTenantIfOlderCoordRev(tenantID string, rev uint64) {
+	c.mu.Lock()
+	entry, ok := c.entries[tenantID]
+	if ok && rev > 0 {
+		if cachedRev, parsed := parseCoordETag(entry.meta.ETag); parsed && cachedRev >= rev {
+			c.mu.Unlock()
+			return
+		}
+	}
+	// Increment readPublication generation WHILE holding c.mu so any concurrent
+	// cold load in startStoreLoad observes the bumped generation before storing
+	// a stale graph with a fresh TTL.
+	if c.Store != nil {
+		c.Store.readPublication(tenantID).generation.Add(1)
+	}
+	if ok {
+		entry.expiresAt = time.Unix(1, 0)
+		c.entries[tenantID] = entry
+	}
+	c.mu.Unlock()
+}
+
+func (c *ReaderCache) expireAllEntries() {
+	c.mu.Lock()
+	expired := time.Unix(1, 0)
+	seen := make(map[string]struct{}, len(c.entries)+len(c.loading))
+	for tenantID, entry := range c.entries {
+		entry.expiresAt = expired
+		c.entries[tenantID] = entry
+		seen[tenantID] = struct{}{}
+		if c.Store != nil {
+			c.Store.readPublication(tenantID).generation.Add(1)
+		}
+	}
+	for tenantID := range c.loading {
+		if _, ok := seen[tenantID]; !ok {
+			if c.Store != nil {
+				c.Store.readPublication(tenantID).generation.Add(1)
+			}
+		}
+	}
+	c.mu.Unlock()
+	if c.Store != nil {
+		c.Store.clearAllControlCachesForWatchResync()
+	}
 }
 
 // Close marks the cache closing and cancels any detached store loads so
-// FileStore.Close does not block waiting on background read views during shutdown.
+// store shutdown does not block waiting on background read views.
 func (c *ReaderCache) Close() {
 	if c == nil {
 		return

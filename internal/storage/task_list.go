@@ -14,7 +14,7 @@ func (s *TenantStore) listTasks(
 	tenantID string,
 	options TaskListOptions,
 ) ([]Task, error) {
-	if options.Limit > 0 && s.localFileStore() != nil && s.unsubscribe != nil {
+	if options.Limit > 0 && s.unsubscribe != nil {
 		return s.listLocalTasks(ctx, tenantID, options)
 	}
 	return s.listTasksFull(ctx, tenantID, options)

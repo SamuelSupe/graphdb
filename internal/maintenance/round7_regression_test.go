@@ -5,10 +5,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
-func TestRound7MaintenancePrunesLastGCAndStaleReceiptPacks(t *testing.T) {
+func TestRound7MaintenancePrunesLastGC(t *testing.T) {
 	ctx := context.Background()
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "r7-maint")
 	defer store.ShutdownTasks(ctx)
@@ -35,16 +35,5 @@ func TestRound7MaintenancePrunesLastGCAndStaleReceiptPacks(t *testing.T) {
 	runner.maintenance.mu.Unlock()
 	if staleLastGC || staleCursor {
 		t.Fatalf("expected purged-tenant to be pruned from lastGC and gcCursor, got staleLastGC=%v staleCursor=%v", staleLastGC, staleCursor)
-	}
-
-	// Stale entries in packs not present in PendingLocalReceiptPacks must be pruned.
-	packs := map[string]receiptPackProgress{
-		"purged-tenant": {cursor: "c1", retryAt: time.Now().Add(time.Minute)},
-	}
-	offset := 0
-	var discovery receiptPackDiscovery
-	runner.packLocalReceipts(ctx, &discovery, packs, &offset)
-	if _, exists := packs["purged-tenant"]; exists {
-		t.Fatalf("expected stale purged-tenant entry to be removed from packs")
 	}
 }

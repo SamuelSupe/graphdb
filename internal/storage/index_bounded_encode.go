@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func balancedRangeBoundary(count int, weight func(int) int64) int {
@@ -31,9 +31,6 @@ func balancedRangeBoundary(count int, weight func(int) int64) int {
 type rangeEncodeBudgetKey struct{}
 
 func (s *TenantStore) rangeEncodeContext(ctx context.Context) context.Context {
-	if s.localFileStore() == nil {
-		return ctx
-	}
 	return context.WithValue(ctx, rangeEncodeBudgetKey{}, s.maintenance.encodes)
 }
 

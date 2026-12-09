@@ -8,9 +8,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/codec"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
@@ -734,7 +734,7 @@ func (s *TenantStore) loadParquetEdgeShardObject(ctx context.Context, tenantID s
 		return s.loadEdgeRangePage(ctx, tenantID, version, spec)
 	}
 	key := firstIndexObjectKey(spec.Objects, "shard", s.parquetEdgeShardVersionKey(tenantID, version, spec.RelationType, spec.Shard))
-	if exclusiveFileStore(s.Objects) != nil {
+	if hasRandomAccessObjectStore(s.Objects) {
 		ctx, reader, err := openParquetDecodeReader(ctx, s.Objects, key)
 		if errors.Is(err, ErrNotFound) {
 			return EdgeShardData{}, false, nil

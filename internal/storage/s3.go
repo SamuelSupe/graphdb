@@ -1,0 +1,848 @@
+package storage
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"path"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/backend"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/identity"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
+)
+
+const (
+	defaultS3MaxConns             = 128
+	defaultS3MaxAttempts          = 3
+	defaultS3DeleteBatchLimit     = 1000
+	defaultS3RangeBlockBytes      = 256 << 10 // 256 KiB tail/chunk prefetch
+	defaultS3MaxInlineObjectBytes = 512 << 10 // <= 512 KiB fetched in one GET
+	maxS3PreallocReadBytes        = 256 << 20 // cap single-shot ContentLength preallocation
+)
+
+type S3Config struct {
+	Bucket                   string
+	Endpoint                 string
+	Region                   string
+	AccessKeyID              string
+	SecretAccessKey          string
+	SessionToken             string
+	PathStyle                bool
+	DisableConditionalWrites bool
+	RangeBlockBytes          int64
+	MaxInlineObjectBytes     int64
+	HTTPClient               *http.Client
+}
+
+func (c S3Config) Validate() error {
+	bucket := strings.TrimSpace(c.Bucket)
+	if bucket == "" {
+		return fmt.Errorf("S3 bucket is required")
+	}
+	if strings.Contains(bucket, "/") || strings.Contains(bucket, "\\") || strings.Contains(bucket, "..") {
+		return fmt.Errorf("invalid S3 bucket %q", bucket)
+	}
+	if (c.AccessKeyID == "") != (c.SecretAccessKey == "") || (c.SessionToken != "" && c.AccessKeyID == "") {
+		return fmt.Errorf("S3 static credentials require both access key ID and secret access key")
+	}
+	if c.Endpoint != "" {
+		u, err := url.Parse(strings.TrimRight(c.Endpoint, "/"))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("S3 endpoint must be an HTTP(S) origin")
+		}
+	}
+	return nil
+}
+
+type s3ConditionalDeleteState = uint32
+
+const (
+	s3ConditionalDeleteUnknown s3ConditionalDeleteState = iota
+	s3ConditionalDeleteAvailable
+	s3ConditionalDeleteUnavailable
+)
+
+// S3Store implements ObjectStore, pagination, batch deletion, health probing,
+// conditional CAS writes, and HTTP Range random-access Parquet reading over S3.
+type S3Store struct {
+	client                   *s3.Client
+	bucket                   string
+	endpoint                 string
+	disableConditionalWrites bool
+	rangeBlockBytes          int64
+	maxInlineObjectBytes     int64
+
+	conditionalDeleteMu    sync.Mutex
+	conditionalDeleteState atomic.Uint32
+	deleteBatchUnsupported atomic.Bool
+}
+
+func NewS3Store(ctx context.Context, cfg S3Config) (*S3Store, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		transport := &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          defaultS3MaxConns * 2,
+			MaxIdleConnsPerHost:   defaultS3MaxConns,
+			MaxConnsPerHost:       defaultS3MaxConns,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ExpectContinueTimeout: time.Second,
+			ResponseHeaderTimeout: 60 * time.Second,
+		}
+		httpClient = &http.Client{Transport: transport}
+	}
+	region := strings.TrimSpace(cfg.Region)
+	if region == "" {
+		region = "us-east-1"
+	}
+	loadOpts := []func(*awsconfig.LoadOptions) error{
+		awsconfig.WithHTTPClient(httpClient),
+		awsconfig.WithRegion(region),
+		awsconfig.WithRetryMaxAttempts(defaultS3MaxAttempts),
+	}
+	if cfg.AccessKeyID != "" {
+		loadOpts = append(loadOpts, awsconfig.WithCredentialsProvider(
+			credentials.NewStaticCredentialsProvider(cfg.AccessKeyID, cfg.SecretAccessKey, cfg.SessionToken),
+		))
+	}
+	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, loadOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("load S3 configuration: %w", err)
+	}
+	endpoint := strings.TrimRight(strings.TrimSpace(cfg.Endpoint), "/")
+	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
+		o.UsePathStyle = cfg.PathStyle
+		if endpoint != "" {
+			o.BaseEndpoint = aws.String(endpoint)
+		}
+		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
+	})
+	rangeBlock := cfg.RangeBlockBytes
+	if rangeBlock <= 0 {
+		rangeBlock = defaultS3RangeBlockBytes
+	}
+	maxInline := cfg.MaxInlineObjectBytes
+	if maxInline <= 0 {
+		maxInline = defaultS3MaxInlineObjectBytes
+	}
+	return &S3Store{
+		client:                   client,
+		bucket:                   strings.TrimSpace(cfg.Bucket),
+		endpoint:                 endpoint,
+		disableConditionalWrites: cfg.DisableConditionalWrites,
+		rangeBlockBytes:          rangeBlock,
+		maxInlineObjectBytes:     maxInline,
+	}, nil
+}
+
+func (s *S3Store) Bucket() string   { return s.bucket }
+func (s *S3Store) Endpoint() string { return s.endpoint }
+
+func (s *S3Store) Probe(ctx context.Context) error {
+	if err := objectContextErr(ctx); err != nil {
+		return err
+	}
+	_, err := s.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		Bucket:  aws.String(s.bucket),
+		MaxKeys: aws.Int32(1),
+	})
+	return s.translateError(err)
+}
+
+func (s *S3Store) Get(ctx context.Context, key string) ([]byte, error) {
+	data, _, err := s.GetWithMeta(ctx, key)
+	return data, err
+}
+
+func (s *S3Store) GetWithMeta(ctx context.Context, key string) ([]byte, ObjectMeta, error) {
+	if err := objectContextErr(ctx); err != nil {
+		return nil, ObjectMeta{Key: key}, err
+	}
+	if err := validateObjectKey(key); err != nil {
+		return nil, ObjectMeta{Key: key}, err
+	}
+	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(s.bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		return nil, ObjectMeta{Key: key}, s.translateError(err)
+	}
+	defer out.Body.Close()
+	data, readErr := readS3Body(ctx, out.Body, aws.ToInt64(out.ContentLength), key)
+	if readErr != nil {
+		return nil, ObjectMeta{Key: key}, readErr
+	}
+	meta := ObjectMeta{
+		Key:    key,
+		ETag:   cleanS3ETag(aws.ToString(out.ETag)),
+		Exists: true,
+	}
+	if out.LastModified != nil {
+		meta.LastModified = out.LastModified.UTC()
+	}
+	return data, meta, nil
+}
+
+func (s *S3Store) Head(ctx context.Context, key string) (ObjectMeta, error) {
+	meta, _, err := s.headWithSize(ctx, key)
+	return meta, err
+}
+
+func (s *S3Store) headWithSize(ctx context.Context, key string) (ObjectMeta, int64, error) {
+	if err := objectContextErr(ctx); err != nil {
+		return ObjectMeta{Key: key}, 0, err
+	}
+	if err := validateObjectKey(key); err != nil {
+		return ObjectMeta{Key: key}, 0, err
+	}
+	out, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(s.bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		return ObjectMeta{Key: key}, 0, s.translateError(err)
+	}
+	meta := ObjectMeta{
+		Key:    key,
+		ETag:   cleanS3ETag(aws.ToString(out.ETag)),
+		Exists: true,
+	}
+	if out.LastModified != nil {
+		meta.LastModified = out.LastModified.UTC()
+	}
+	return meta, aws.ToInt64(out.ContentLength), nil
+}
+
+func (s *S3Store) Exists(ctx context.Context, key string) (bool, error) {
+	meta, err := s.Head(ctx, key)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return meta.Exists, nil
+}
+
+func (s *S3Store) Put(ctx context.Context, key string, data []byte) error {
+	if err := objectContextErr(ctx); err != nil {
+		return err
+	}
+	if err := validateObjectKey(key); err != nil {
+		return err
+	}
+	_, err := s.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:        aws.String(s.bucket),
+		Key:           aws.String(key),
+		Body:          bytes.NewReader(data),
+		ContentLength: aws.Int64(int64(len(data))),
+	})
+	return s.translateError(err)
+}
+
+func (s *S3Store) PutConditional(ctx context.Context, key string, data []byte, condition PutCondition) (ObjectMeta, error) {
+	if err := objectContextErr(ctx); err != nil {
+		return ObjectMeta{Key: key}, err
+	}
+	if err := validateObjectKey(key); err != nil {
+		return ObjectMeta{Key: key}, err
+	}
+	if s.disableConditionalWrites {
+		out, err := s.client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket:        aws.String(s.bucket),
+			Key:           aws.String(key),
+			Body:          bytes.NewReader(data),
+			ContentLength: aws.Int64(int64(len(data))),
+		})
+		if err != nil {
+			return ObjectMeta{Key: key}, s.translateError(err)
+		}
+		meta := ObjectMeta{
+			Key:          key,
+			ETag:         cleanS3ETag(aws.ToString(out.ETag)),
+			LastModified: time.Now().UTC(),
+			Exists:       true,
+		}
+		if meta.ETag == "" {
+			headMeta, headErr := s.Head(ctx, key)
+			if headErr != nil {
+				return ObjectMeta{Key: key}, headErr
+			}
+			meta = headMeta
+		}
+		return meta, nil
+	}
+	if condition.IfNoneMatch && condition.IfMatch != "" {
+		return ObjectMeta{Key: key}, ErrConflict
+	}
+	input := &s3.PutObjectInput{
+		Bucket:        aws.String(s.bucket),
+		Key:           aws.String(key),
+		Body:          bytes.NewReader(data),
+		ContentLength: aws.Int64(int64(len(data))),
+	}
+	if condition.IfNoneMatch {
+		input.IfNoneMatch = aws.String("*")
+	}
+	if condition.IfMatch != "" {
+		input.IfMatch = aws.String(quoteS3ETag(condition.IfMatch))
+	}
+	out, err := s.client.PutObject(ctx, input)
+	if err != nil {
+		translated := s.translateConditionalError(err)
+		if errors.Is(translated, ErrConflict) || (condition.IfMatch != "" && errors.Is(translated, ErrNotFound)) {
+			return ObjectMeta{Key: key}, ErrConflict
+		}
+		if errors.Is(translated, ErrConditionalWriteUnsupported) {
+			return ObjectMeta{Key: key}, ErrConditionalWriteUnsupported
+		}
+		// On ambiguous transport/5xx errors for If-Match updates where our conditional PUT
+		// may have landed before the response was lost, verify the ETag actually advanced
+		// and stored the exact payload. Never resolve IfNoneMatch blindly by byte equality,
+		// as another writer creating identical bytes would violate mutual exclusion.
+		if condition.IfMatch != "" {
+			if resolved, ok := s.resolveAmbiguousConditionalPut(ctx, key, condition.IfMatch, data); ok {
+				return resolved, nil
+			}
+		}
+		return ObjectMeta{Key: key}, translated
+	}
+	meta := ObjectMeta{
+		Key:          key,
+		ETag:         cleanS3ETag(aws.ToString(out.ETag)),
+		LastModified: time.Now().UTC(),
+		Exists:       true,
+	}
+	if meta.ETag == "" {
+		headMeta, headErr := s.Head(ctx, key)
+		if headErr != nil {
+			return ObjectMeta{Key: key}, headErr
+		}
+		meta = headMeta
+	}
+	return meta, nil
+}
+
+func (s *S3Store) resolveAmbiguousConditionalPut(ctx context.Context, key, prevETag string, expected []byte) (ObjectMeta, bool) {
+	if ctx.Err() != nil {
+		return ObjectMeta{}, false
+	}
+	current, meta, err := s.GetWithMeta(ctx, key)
+	if err != nil || meta.ETag == "" || cleanS3ETag(meta.ETag) == cleanS3ETag(prevETag) || !bytes.Equal(current, expected) {
+		return ObjectMeta{}, false
+	}
+	return meta, true
+}
+
+func (s *S3Store) Delete(ctx context.Context, key string) error {
+	if err := objectContextErr(ctx); err != nil {
+		return err
+	}
+	if err := validateObjectKey(key); err != nil {
+		return err
+	}
+	if err := backend.CheckDeleteGuard(ctx, key); err != nil {
+		return err
+	}
+	_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String(s.bucket),
+		Key:    aws.String(key),
+	})
+	translated := s.translateError(err)
+	if errors.Is(translated, ErrNotFound) {
+		return nil
+	}
+	return translated
+}
+
+func (s *S3Store) DeleteConditional(ctx context.Context, key string, condition PutCondition) error {
+	if err := objectContextErr(ctx); err != nil {
+		return err
+	}
+	if err := validateObjectKey(key); err != nil {
+		return err
+	}
+	if !condition.IfNoneMatch && condition.IfMatch == "" {
+		return s.Delete(ctx, key)
+	}
+	if s.disableConditionalWrites {
+		return ErrConditionalDeleteUnsupported
+	}
+	if condition.IfNoneMatch {
+		exists, err := s.Exists(ctx, key)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return ErrConflict
+		}
+		return nil
+	}
+	supported, err := s.supportsConditionalDelete(ctx, key)
+	if err != nil {
+		return err
+	}
+	if !supported {
+		return ErrConditionalDeleteUnsupported
+	}
+	if err := backend.CheckDeleteGuard(ctx, key); err != nil {
+		return err
+	}
+	_, err = s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket:  aws.String(s.bucket),
+		Key:     aws.String(key),
+		IfMatch: aws.String(quoteS3ETag(condition.IfMatch)),
+	})
+	if err == nil {
+		return nil
+	}
+	translated := s.translateConditionalError(err)
+	if errors.Is(translated, ErrNotFound) {
+		return ErrConflict
+	}
+	return translated
+}
+
+func (s *S3Store) supportsConditionalDelete(ctx context.Context, targetKey string) (bool, error) {
+	switch s.conditionalDeleteState.Load() {
+	case s3ConditionalDeleteAvailable:
+		return true, nil
+	case s3ConditionalDeleteUnavailable:
+		return false, nil
+	}
+	s.conditionalDeleteMu.Lock()
+	defer s.conditionalDeleteMu.Unlock()
+	switch s.conditionalDeleteState.Load() {
+	case s3ConditionalDeleteAvailable:
+		return true, nil
+	case s3ConditionalDeleteUnavailable:
+		return false, nil
+	}
+	supported, err := s.probeConditionalDelete(ctx, targetKey)
+	if err != nil {
+		return false, err
+	}
+	if supported {
+		s.conditionalDeleteState.Store(s3ConditionalDeleteAvailable)
+	} else {
+		s.conditionalDeleteState.Store(s3ConditionalDeleteUnavailable)
+	}
+	return supported, nil
+}
+
+// probeConditionalDelete verifies that the S3 endpoint actively enforces If-Match
+// on DeleteObject rather than silently ignoring the header and deleting mismatched objects.
+func (s *S3Store) probeConditionalDelete(ctx context.Context, targetKey string) (bool, error) {
+	probeID, err := identity.NewCommitID()
+	if err != nil {
+		return false, err
+	}
+	dir := path.Dir(targetKey)
+	if dir == "." {
+		dir = ""
+	}
+	probeKey := path.Join(dir, ".graphdb-cond-del-probe-"+probeID)
+	first, err := s.PutConditional(ctx, probeKey, []byte("v1"), PutCondition{IfNoneMatch: true})
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		// Use a clean background context so caller DeleteGuards or cancellation cannot leak probe objects.
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = s.Delete(cleanupCtx, probeKey)
+	}()
+	second, err := s.PutConditional(ctx, probeKey, []byte("v2"), PutCondition{IfMatch: first.ETag})
+	if err != nil {
+		return false, err
+	}
+	_, delErr := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket:  aws.String(s.bucket),
+		Key:     aws.String(probeKey),
+		IfMatch: aws.String(quoteS3ETag(first.ETag)),
+	})
+	if delErr != nil {
+		translated := s.translateConditionalError(delErr)
+		if errors.Is(translated, ErrConditionalDeleteUnsupported) || errors.Is(translated, ErrConditionalWriteUnsupported) {
+			return false, nil
+		}
+		if !errors.Is(translated, ErrConflict) {
+			// 400 InvalidArgument on If-Match header means conditional delete is unsupported.
+			if statusCode := s3HTTPStatusCode(delErr); statusCode == http.StatusBadRequest || statusCode == http.StatusNotImplemented {
+				return false, nil
+			}
+			return false, translated
+		}
+	}
+	current, headErr := s.Head(ctx, probeKey)
+	if errors.Is(headErr, ErrNotFound) {
+		// Server silently ignored If-Match and deleted v2!
+		return false, nil
+	}
+	if headErr != nil {
+		return false, headErr
+	}
+	if cleanS3ETag(current.ETag) != cleanS3ETag(second.ETag) {
+		return false, nil
+	}
+	_, matchDelErr := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket:  aws.String(s.bucket),
+		Key:     aws.String(probeKey),
+		IfMatch: aws.String(quoteS3ETag(second.ETag)),
+	})
+	if matchDelErr != nil {
+		translated := s.translateConditionalError(matchDelErr)
+		if errors.Is(translated, ErrConditionalDeleteUnsupported) || errors.Is(translated, ErrConditionalWriteUnsupported) {
+			return false, nil
+		}
+		if statusCode := s3HTTPStatusCode(matchDelErr); statusCode == http.StatusBadRequest || statusCode == http.StatusNotImplemented {
+			return false, nil
+		}
+		return false, translated
+	}
+	_, verifyErr := s.Head(ctx, probeKey)
+	if errors.Is(verifyErr, ErrNotFound) {
+		return true, nil
+	}
+	return false, verifyErr
+}
+
+func (s *S3Store) DeleteBatch(ctx context.Context, keys []string) error {
+	if err := objectContextErr(ctx); err != nil {
+		return err
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	for _, key := range keys {
+		if err := validateObjectKey(key); err != nil {
+			return err
+		}
+		if err := backend.CheckDeleteGuard(ctx, key); err != nil {
+			return err
+		}
+	}
+	if s.deleteBatchUnsupported.Load() {
+		for _, key := range keys {
+			if delErr := s.Delete(ctx, key); delErr != nil {
+				return delErr
+			}
+		}
+		return nil
+	}
+	for start := 0; start < len(keys); start += defaultS3DeleteBatchLimit {
+		if err := objectContextErr(ctx); err != nil {
+			return err
+		}
+		end := min(len(keys), start+defaultS3DeleteBatchLimit)
+		identifiers := make([]types.ObjectIdentifier, 0, end-start)
+		for _, key := range keys[start:end] {
+			identifiers = append(identifiers, types.ObjectIdentifier{Key: aws.String(key)})
+		}
+		out, err := s.client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: aws.String(s.bucket),
+			Delete: &types.Delete{
+				Objects: identifiers,
+				Quiet:   aws.Bool(true),
+			},
+		})
+		if err != nil {
+			// Fallback to individual deletes if the S3 provider lacks multi-delete XML POST.
+			if code := s3HTTPStatusCode(err); code == http.StatusNotImplemented || code == http.StatusMethodNotAllowed {
+				s.deleteBatchUnsupported.Store(true)
+				for _, key := range keys[start:] {
+					if delErr := s.Delete(ctx, key); delErr != nil {
+						return delErr
+					}
+				}
+				return nil
+			}
+			return s.translateError(err)
+		}
+		for _, itemErr := range out.Errors {
+			code := aws.ToString(itemErr.Code)
+			if code == "NoSuchKey" || code == "NotFound" {
+				continue
+			}
+			return fmt.Errorf("%w: batch delete %q failed (%s): %s", ErrObjectStoreUnavailable, aws.ToString(itemErr.Key), code, aws.ToString(itemErr.Message))
+		}
+	}
+	return nil
+}
+
+func (s *S3Store) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
+	if err := objectContextErr(ctx); err != nil {
+		return nil, err
+	}
+	var items []ObjectInfo
+	var continuationToken *string
+	for {
+		if err := objectContextErr(ctx); err != nil {
+			return nil, err
+		}
+		out, err := s.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket:            aws.String(s.bucket),
+			Prefix:            aws.String(prefix),
+			ContinuationToken: continuationToken,
+		})
+		if err != nil {
+			return nil, s.translateError(err)
+		}
+		if items == nil && len(out.Contents) > 0 {
+			items = make([]ObjectInfo, 0, len(out.Contents))
+		}
+		for _, obj := range out.Contents {
+			key := aws.ToString(obj.Key)
+			if !strings.HasPrefix(key, prefix) {
+				continue
+			}
+			info := ObjectInfo{
+				Key:  key,
+				Size: aws.ToInt64(obj.Size),
+				ETag: cleanS3ETag(aws.ToString(obj.ETag)),
+			}
+			if obj.LastModified != nil {
+				info.LastModified = obj.LastModified.UTC()
+			}
+			items = append(items, info)
+		}
+		if !aws.ToBool(out.IsTruncated) || out.NextContinuationToken == nil {
+			break
+		}
+		continuationToken = out.NextContinuationToken
+	}
+	if !slices.IsSortedFunc(items, func(a, b ObjectInfo) int { return strings.Compare(a.Key, b.Key) }) {
+		sort.Slice(items, func(i, j int) bool {
+			return items[i].Key < items[j].Key
+		})
+	}
+	return items, nil
+}
+
+func readS3Body(ctx context.Context, body io.Reader, contentLength int64, key string) ([]byte, error) {
+	if contentLength > 0 && contentLength <= maxS3PreallocReadBytes {
+		buf := make([]byte, contentLength)
+		n, err := io.ReadFull(body, buf)
+		if err == nil {
+			// Drain EOF so HTTP/1.1 keep-alive connections return cleanly to the pool.
+			var extra [1]byte
+			en, extraErr := body.Read(extra[:])
+			if en == 0 && (extraErr == nil || errors.Is(extraErr, io.EOF)) {
+				return buf, nil
+			}
+			if en > 0 {
+				rest, restErr := io.ReadAll(body)
+				if restErr != nil {
+					if ctxErr := objectContextErr(ctx); ctxErr != nil {
+						return nil, ctxErr
+					}
+					return nil, fmt.Errorf("%w: read S3 object %q: %v", ErrObjectStoreUnavailable, key, restErr)
+				}
+				out := make([]byte, 0, len(buf)+1+len(rest))
+				out = append(out, buf...)
+				out = append(out, extra[0])
+				out = append(out, rest...)
+				return out, nil
+			}
+			if ctxErr := objectContextErr(ctx); ctxErr != nil {
+				return nil, ctxErr
+			}
+			return nil, fmt.Errorf("%w: read S3 object %q: %v", ErrObjectStoreUnavailable, key, extraErr)
+		}
+		if ctxErr := objectContextErr(ctx); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, fmt.Errorf("%w: truncated S3 object %q: read %d of %d bytes: %v", ErrObjectStoreUnavailable, key, n, contentLength, err)
+		}
+		return nil, fmt.Errorf("%w: read S3 object %q: %v", ErrObjectStoreUnavailable, key, err)
+	}
+	data, err := io.ReadAll(body)
+	if err != nil {
+		if ctxErr := objectContextErr(ctx); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, fmt.Errorf("%w: read S3 object %q: %v", ErrObjectStoreUnavailable, key, err)
+	}
+	return data, nil
+}
+
+func (s *S3Store) ListPage(ctx context.Context, prefix string, after string, limit int) ([]ObjectInfo, string, error) {
+	if err := objectContextErr(ctx); err != nil {
+		return nil, "", err
+	}
+	if limit <= 0 {
+		items, err := s.List(ctx, prefix)
+		if err != nil {
+			return nil, "", err
+		}
+		if after != "" {
+			idx := sort.Search(len(items), func(i int) bool { return items[i].Key > after })
+			items = items[idx:]
+		}
+		return items, "", nil
+	}
+	items := make([]ObjectInfo, 0, min(limit, 1000))
+	startAfter := after
+	var continuationToken *string
+	for len(items) < limit {
+		if err := objectContextErr(ctx); err != nil {
+			return nil, "", err
+		}
+		remaining := limit - len(items)
+		maxKeys := int32(min(remaining, 1000))
+		input := &s3.ListObjectsV2Input{
+			Bucket:  aws.String(s.bucket),
+			Prefix:  aws.String(prefix),
+			MaxKeys: aws.Int32(maxKeys),
+		}
+		if continuationToken != nil {
+			input.ContinuationToken = continuationToken
+		} else if startAfter != "" {
+			input.StartAfter = aws.String(startAfter)
+		}
+		out, err := s.client.ListObjectsV2(ctx, input)
+		if err != nil {
+			return nil, "", s.translateError(err)
+		}
+		for _, obj := range out.Contents {
+			key := aws.ToString(obj.Key)
+			if !strings.HasPrefix(key, prefix) || (after != "" && key <= after) {
+				continue
+			}
+			info := ObjectInfo{
+				Key:  key,
+				Size: aws.ToInt64(obj.Size),
+				ETag: cleanS3ETag(aws.ToString(obj.ETag)),
+			}
+			if obj.LastModified != nil {
+				info.LastModified = obj.LastModified.UTC()
+			}
+			items = append(items, info)
+			if len(items) == limit {
+				break
+			}
+		}
+		if !aws.ToBool(out.IsTruncated) {
+			return items, "", nil
+		}
+		if len(items) == limit {
+			return items, items[len(items)-1].Key, nil
+		}
+		if out.NextContinuationToken == nil {
+			return items, "", nil
+		}
+		continuationToken = out.NextContinuationToken
+	}
+	if len(items) == 0 {
+		return items, "", nil
+	}
+	return items, items[len(items)-1].Key, nil
+}
+
+func (s *S3Store) translateConditionalError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	status := s3HTTPStatusCode(err)
+	switch status {
+	case http.StatusPreconditionFailed, http.StatusConflict:
+		return ErrConflict
+	case http.StatusNotImplemented:
+		return ErrConditionalWriteUnsupported
+	}
+	if isS3APIError(err, "PreconditionFailed", "ConditionalRequestConflict") {
+		return ErrConflict
+	}
+	if isS3APIError(err, "NotImplemented") {
+		return ErrConditionalWriteUnsupported
+	}
+	return s.translateError(err)
+}
+
+func (s *S3Store) translateError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if isS3APIError(err, "NoSuchBucket") {
+		return fmt.Errorf("%w: S3 bucket %q does not exist: %v", ErrObjectStoreUnavailable, s.bucket, err)
+	}
+	status := s3HTTPStatusCode(err)
+	if status == http.StatusNotFound || isS3APIError(err, "NoSuchKey", "NotFound", "404") {
+		return ErrNotFound
+	}
+	return fmt.Errorf("%w: %v", ErrObjectStoreUnavailable, err)
+}
+
+func isS3APIError(err error, codes ...string) bool {
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	for _, code := range codes {
+		if strings.EqualFold(apiErr.ErrorCode(), code) {
+			return true
+		}
+	}
+	return false
+}
+
+func s3HTTPStatusCode(err error) int {
+	var respErr *awshttp.ResponseError
+	if errors.As(err, &respErr) {
+		return respErr.HTTPStatusCode()
+	}
+	return 0
+}
+
+func cleanS3ETag(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	trimmed = strings.TrimPrefix(trimmed, "W/")
+	trimmed = strings.Trim(trimmed, `"`)
+	return trimmed
+}
+
+func quoteS3ETag(etag string) string {
+	cleaned := cleanS3ETag(etag)
+	if cleaned == "*" {
+		return "*"
+	}
+	return `"` + cleaned + `"`
+}

@@ -8,7 +8,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 type IndexSpec struct {
@@ -163,9 +163,6 @@ func (s *TenantStore) rebuildIndexes(ctx context.Context, tenantID string, creat
 	if err := ValidateTenantID(tenantID); err != nil {
 		return IndexCatalog{}, err
 	}
-	if err := s.CheckTaskDiskSpace(ctx, Task{TenantID: tenantID, Type: TaskTypeIndexRebuild}); err != nil {
-		return IndexCatalog{}, err
-	}
 	ctx, releaseView, err := s.ReadViewContext(ctx, tenantID)
 	if err != nil {
 		return IndexCatalog{}, err
@@ -178,7 +175,7 @@ func (s *TenantStore) rebuildIndexes(ctx context.Context, tenantID string, creat
 			return IndexCatalog{}, err
 		}
 	}
-	if s.localFileStore() != nil && !s.ReplicationMode && !IsReplicatedContext(ctx) {
+	if s.PipelinedIndexRebuild || isS3BackedStore(s.Objects) {
 		return s.rebuildLocalIndexes(ctx, tenantID)
 	}
 	return s.rebuildIndexesWithView(ctx, tenantID)
@@ -267,10 +264,16 @@ func (s *TenantStore) rebuildIndexesFromGraph(ctx context.Context, tenantID stri
 		}
 		return current, nil
 	}
-	previousMeta = currentMeta
 	if errors.Is(err, ErrNotFound) {
+		previous = IndexCatalog{}
 		previousMeta = ObjectMeta{Key: s.indexCatalogKey(tenantID)}
+		found = false
+	} else {
+		previous = current
+		previousMeta = currentMeta
+		found = true
 	}
+	ctx = mutator.WithAdjacencyInheritance(ctx, previous, found)
 	artifacts, err := s.buildAndWriteIndexArtifacts(ctx, tenantID, g, manifest.Version, definitions)
 	if err != nil {
 		return IndexCatalog{}, err
@@ -345,7 +348,7 @@ func (s *TenantStore) rebuildIndexesFromGraph(ctx context.Context, tenantID stri
 	}
 	s.scheduleRangeCompaction(tenantID)
 
-	return catalog, nil
+	return s.GetIndexCatalog(ctx, tenantID)
 }
 
 func (s *TenantStore) ensureIndexRebuildCurrent(ctx context.Context, tenantID string, loaded Manifest) error {
@@ -535,14 +538,6 @@ func (s *TenantStore) putIndexCatalogVersion(ctx context.Context, tenantID strin
 	hashKey := s.indexLayoutFor(ctx).indexCatalogVersionHashKey(tenantID, catalog.Version, hash)
 	if err := s.putImmutableIndexCatalogVersion(ctx, hashKey, catalog.Version, data, fast); err != nil {
 		return "", err
-	}
-	if files := s.localFileStore(); files != nil && !s.ReplicationMode && !IsReplicatedContext(ctx) {
-		// Keep both historical lookup paths (including old readers/cursors),
-		// but allocate only one inode for identical immutable catalog contents.
-		// The ordinary object-store call still performs CAS and wrapper hooks.
-		ctx = context.WithValue(ctx, immutableFileLinkKey{}, immutableFileLink{
-			files: files, source: hashKey, target: s.indexCatalogVersionKey(tenantID, catalog.Version),
-		})
 	}
 	if err := s.putLegacyIndexCatalogVersion(ctx, tenantID, catalog.Version, data, fast); err != nil {
 		return "", err

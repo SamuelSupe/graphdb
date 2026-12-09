@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/identity"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/identity"
 )
 
 type BackupAutomationStatus struct {

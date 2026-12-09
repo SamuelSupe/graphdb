@@ -3,91 +3,12 @@ package storage
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/codec"
 )
-
-func TestDirectorySyncBarrierWaitsForInFlightSync(t *testing.T) {
-	var barrier directorySyncBarrier
-	dir := t.TempDir()
-
-	barrier.mark(dir)
-
-	// Simulate an in-flight syncDir for generation 1.
-	w := &dirSyncWaiter{done: make(chan struct{})}
-	barrier.mu.Lock()
-	barrier.dirs[dir].inFlight = w
-	barrier.mu.Unlock()
-
-	done := make(chan error, 1)
-	go func() {
-		done <- barrier.drain(nil, false)
-	}()
-
-	select {
-	case err := <-done:
-		t.Fatalf("drain returned early while syncDir was in flight: err=%v", err)
-	case <-time.After(30 * time.Millisecond):
-	}
-
-	// Mark the directory dirty again while generation 1 is still in flight;
-	// release generation 1 and verify drain completes cleanly after syncing gen 2.
-	barrier.mark(dir)
-	barrier.mu.Lock()
-	barrier.dirs[dir].synced = 1
-	barrier.dirs[dir].inFlight = nil
-	close(w.done)
-	barrier.mu.Unlock()
-
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("expected nil drain error, got %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("drain timed out waiting for in-flight directory sync")
-	}
-
-	// Write barrier (allowMissing=false) must surface ENOENT so publications never bypass an unsynced directory.
-	missingDir := filepath.Join(dir, "does-not-exist")
-	barrier.mark(missingDir)
-	if err := barrier.drain(nil, false); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected ENOENT on write barrier, got %v", err)
-	}
-	if barrier.pendingCount() != 1 {
-		t.Fatalf("expected missing write dir to remain pending for retry, pending=%d", barrier.pendingCount())
-	}
-
-	// Delete barrier (allowMissing=true) must drain ENOENT cleanly without poisoning subsequent GC passes.
-	var deleteBarrier directorySyncBarrier
-	removedDir := filepath.Join(dir, "already-removed")
-	deleteBarrier.mark(removedDir)
-	var wg sync.WaitGroup
-	errs := make(chan error, 4)
-	for i := 0; i < 4; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			errs <- deleteBarrier.drain(nil, true)
-		}()
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatalf("expected ENOENT delete dir to drain cleanly without poisoning barrier, got %v", err)
-		}
-	}
-	if deleteBarrier.pendingCount() != 0 {
-		t.Fatalf("expected delete barrier to be clear after ENOENT drain, pending=%d", deleteBarrier.pendingCount())
-	}
-}
 
 func TestGCCursorAdvancedHandlesShardedSnapshotTransitions(t *testing.T) {
 	cases := []struct {
@@ -133,8 +54,9 @@ func TestGCCursorAdvancedHandlesShardedSnapshotTransitions(t *testing.T) {
 			want: true,
 		},
 	}
+	store := NewTenantStore(NewMemoryStore(), "")
 	for _, tc := range cases {
-		if got := gcCursorAdvanced(tc.prev, tc.next); got != tc.want {
+		if got := store.gcCursorAdvanced("t", tc.prev, tc.next); got != tc.want {
 			t.Errorf("%s: gcCursorAdvanced(%q, %q) = %v, want %v", tc.name, tc.prev, tc.next, got, tc.want)
 		}
 	}
@@ -225,11 +147,7 @@ func TestReaderCachePublishGraphEvictsStaleEntryWhenOversized(t *testing.T) {
 
 func TestReverseIndexGCRespectsPinnedReadView(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatalf("OpenFileStore: %v", err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "")
 
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
@@ -395,12 +313,7 @@ func TestReaderCacheCloseCancelsDetachedStoreLoad(t *testing.T) {
 
 func TestReadViewContextCancelableCanceledByExclusiveLock(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatalf("OpenFileStore: %v", err)
-	}
-	defer files.Close()
-	store := NewTenantStore(files, "")
+	store := NewTenantStore(NewMemoryStore(), "")
 
 	streamCtx, releaseStream, err := store.ReadViewContextCancelable(ctx, "tenant-a")
 	if err != nil {
@@ -425,8 +338,7 @@ func TestReadViewContextCancelableCanceledByExclusiveLock(t *testing.T) {
 
 func TestValidateTenantMigrationSourceRejectsFutureIndexCatalog(t *testing.T) {
 	ctx := context.Background()
-	files := NewFileStore(t.TempDir())
-	defer files.Close()
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "")
 
 	if _, err := store.CreateTenant(ctx, "tenant-a", TenantCreateOptions{Name: "Tenant A"}); err != nil {
@@ -465,24 +377,6 @@ func TestValidateTenantMigrationSourceRejectsFutureIndexCatalog(t *testing.T) {
 	}
 	if tenantMigrationRelativeExceedsVersion("tenants/tenant-a/snapshots/00000000000000000001.parquet", "snapshots/00000000000000000001.parquet", 1) {
 		t.Fatal("expected current version snapshot key to be allowed")
-	}
-}
-
-func TestValidateMigrationReceiptDBRejectsCorruptDBSafely(t *testing.T) {
-	ctx := context.Background()
-	mem := NewMemoryStore()
-	key := "tenants/tenant-a/" + receiptDatabase
-	if err := mem.Put(ctx, key, []byte("not-a-valid-bolt-db")); err != nil {
-		t.Fatal(err)
-	}
-	if err := validateMigrationReceiptDB(ctx, mem, key); err == nil {
-		t.Fatal("expected corrupt receipt DB bytes to be rejected")
-	}
-	if err := mem.Put(ctx, key, []byte{}); err != nil {
-		t.Fatal(err)
-	}
-	if err := validateMigrationReceiptDB(ctx, mem, key); err == nil {
-		t.Fatal("expected empty receipt DB to be rejected")
 	}
 }
 
@@ -527,56 +421,6 @@ func TestPublishGraphOversizedSupersedesInFlightLoad(t *testing.T) {
 	}
 	if load.err != nil {
 		t.Fatalf("expected load.err == nil for superseded waiters, got %v", load.err)
-	}
-}
-
-func TestBatchedDeleteLooseReceiptWithPackedReceiptDBDoesNotDeadlock(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	root := t.TempDir()
-	files, err := OpenFileStore(root)
-	if err != nil {
-		t.Fatalf("OpenFileStore: %v", err)
-	}
-	defer files.Close()
-	files.receiptPrefix = "tenants/"
-	store := NewTenantStore(files, "")
-	if _, err := store.CreateTenant(ctx, "tenant-a", TenantCreateOptions{Name: "Tenant A"}); err != nil {
-		t.Fatalf("CreateTenant: %v", err)
-	}
-	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
-		UpsertCITypes: []graph.CIType{{Name: "host"}},
-	}, CommitOptions{}); err != nil {
-		t.Fatalf("Commit schema: %v", err)
-	}
-	// Create a packed ingest receipt so receipts.v1.db exists on disk.
-	if _, err := store.Ingest(ctx, "tenant-a", IngestRequest{
-		Source:      "cmdb",
-		CollectorID: "c1",
-		BatchID:     "b1",
-		Items: []IngestItem{{
-			ExternalID: "host-1",
-			Entity:     &graph.Entity{ID: "host:1", Kind: "host"},
-		}},
-	}); err != nil {
-		t.Fatalf("Ingest: %v", err)
-	}
-	// Seed a loose direct-commit idempotency receipt file alongside receipts.v1.db
-	// (simulating an uncompacted direct commit receipt).
-	loosePath := filepath.Join(root, "tenants", "tenant-a", "idempotency", "commits", "loose.parquet")
-	if err := os.MkdirAll(filepath.Dir(loosePath), 0755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	if err := os.WriteFile(loosePath, []byte("PAR1"), 0644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(root, "tenants", "tenant-a", receiptDatabase)); err != nil {
-		t.Fatalf("expected receipts.v1.db to exist before purge: %v", err)
-	}
-	// PurgeTenant deletes loose receipts using gcDeleteBatchKey while receipts.v1.db
-	// still exists; must complete cleanly without self-deadlocking on publicationMu.
-	if _, err := store.PurgeTenant(ctx, "tenant-a", true); err != nil {
-		t.Fatalf("PurgeTenant: %v", err)
 	}
 }
 

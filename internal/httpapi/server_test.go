@@ -18,10 +18,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/query"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
-	sdk "github.com/SamuelSupe/graphdb/v2/sdk/go/graphdb"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/query"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
+	sdk "github.com/SamuelSupe/graphdb/v3/sdk/go/graphdb"
 )
 
 func TestEntityHTTPResponsesPreserveJSON(t *testing.T) {
@@ -291,12 +291,7 @@ func TestHTTPDirectIngestPublishesReaderCache(t *testing.T) {
 
 func warmHTTPReaderCache(t *testing.T, ctx context.Context) (*storage.TenantStore, *storage.ReaderCache, http.Handler) {
 	t.Helper()
-	files, err := storage.OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = files.Close() })
-	store := storage.NewTenantStore(files, "test")
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "host:old", Kind: "host"}},
 	}, storage.CommitOptions{}); err != nil {
@@ -2084,12 +2079,7 @@ func (s *switchListStore) List(ctx context.Context, prefix string) ([]storage.Ob
 }
 
 func TestHTTPLocalRunningQueryControlWhileGCWaits(t *testing.T) {
-	files, err := storage.OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
-	store := storage.NewTenantStore(files, "review")
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "review")
 	admission := NewQueryAdmission(0, 1, 10*time.Second)
 	release, err := admission.Acquire(context.Background(), "tenant-a")
 	if err != nil {

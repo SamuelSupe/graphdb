@@ -10,7 +10,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/codec"
 )
 
 const ingestRecordProbeConcurrency = 4
@@ -85,9 +85,6 @@ func (s *TenantStore) ReclaimReplicatedIngestReceipts(ctx context.Context, recei
 	if len(receipts) == 0 {
 		return nil
 	}
-	if !IsReplicatedContext(ctx) {
-		return ErrInvalidArgument
-	}
 	var keys []string
 	collectors := make(map[string]struct{})
 	for _, record := range receipts {
@@ -115,11 +112,6 @@ func (s *TenantStore) ReclaimReplicatedIngestReceipts(ctx context.Context, recei
 					collectors[s.collectorStatusKey(tenant, request.Source, request.CollectorID)] = struct{}{}
 				}
 			}
-		}
-	}
-	if files := s.localFileStore(); files != nil {
-		if err := files.JournalReplicatedObjects(ctx, keys); err != nil {
-			return err
 		}
 	}
 	for _, key := range keys {
@@ -232,27 +224,6 @@ func (s *TenantStore) loadIngestRecord(ctx context.Context, tenantID string, req
 		)
 	}
 	if len(candidates) == 0 {
-		return IngestBatchRecord{}, false, nil
-	}
-
-	if files := s.localFileStore(); files != nil && s.LocalReceiptPackingEnabled() && s.hasStandardLocalObjectChain() {
-		keys := make([]string, len(candidates))
-		for i, c := range candidates {
-			keys[i] = c.key
-		}
-		exists, err := files.existsLocalIngestReceiptKeys(ctx, keys)
-		if err != nil {
-			return IngestBatchRecord{}, false, err
-		}
-		for i, candidate := range candidates {
-			if !exists[i] {
-				continue
-			}
-			record, ok, err := s.loadIngestRecordCandidate(ctx, tenantID, candidate, request, true)
-			if err != nil || ok {
-				return record, ok, err
-			}
-		}
 		return IngestBatchRecord{}, false, nil
 	}
 
@@ -433,36 +404,6 @@ func (s *TenantStore) saveIngestBatchRecord(ctx context.Context, tenantID string
 	}
 
 	idempotencyKey := s.ingestIdempotencyKey(tenantID, record.Request.Source, record.Request.CollectorID, record.Request.IdempotencyKey)
-	if s.LocalReceiptPackingEnabled() {
-		packCtx := ctx
-		done := func(error) {}
-		if metered := FindMeteredObjectStore(s.Objects); metered != nil {
-			packCtx, done = metered.start(ctx, "put_ingest_receipt_pair", batchKey, len(data)*2)
-		}
-		cache := FindWriterObjectCache(s.Objects)
-		keys := [...]string{batchKey, idempotencyKey}
-		var generations [len(keys)]uint64
-		if cache != nil {
-			for i, key := range keys {
-				generations[i] = cache.generation(key)
-			}
-		}
-		meta, stored, err := s.localFileStore().putNewIngestReceiptPair(packCtx, batchKey, idempotencyKey, data)
-		done(err)
-		if err != nil {
-			return false, fmt.Errorf("save packed ingest receipts: %w", err)
-		}
-		if stored {
-			for i, key := range keys {
-				s.markObjectKeyCached(key)
-				if cache != nil {
-					meta.Key = key
-					cache.finishMutation(key, generations[i], data, meta, true, false)
-				}
-			}
-			return true, nil
-		}
-	}
 	var (
 		idempotencyErr error
 		batchErr       error
@@ -493,7 +434,7 @@ func (s *TenantStore) saveIngestBatchRecord(ctx context.Context, tenantID string
 // The bool proves that this write, or an equivalent prior write, stores the
 // receipt of the same HA acceptance. A storage-only replay can still succeed.
 func (s *TenantStore) saveEncodedIngestRecord(ctx context.Context, tenantID string, key string, data []byte, record IngestBatchRecord) (bool, error) {
-	_, err := s.Objects.PutConditional(ctx, key, data, PutCondition{IfNoneMatch: true})
+	_, err := s.putTenantConditionalIfBound(ctx, tenantID, key, data, PutCondition{IfNoneMatch: true})
 	if err == nil {
 		s.markObjectKeyCached(key)
 		return true, nil
@@ -503,7 +444,7 @@ func (s *TenantStore) saveEncodedIngestRecord(ctx context.Context, tenantID stri
 	}
 	existing, meta, err := s.loadIngestRecordWithMeta(ctx, key)
 	if errors.Is(err, ErrNotFound) {
-		_, retryErr := s.Objects.PutConditional(ctx, key, data, PutCondition{IfNoneMatch: true})
+		_, retryErr := s.putTenantConditionalIfBound(ctx, tenantID, key, data, PutCondition{IfNoneMatch: true})
 		if retryErr == nil {
 			s.markObjectKeyCached(key)
 		}
@@ -543,7 +484,7 @@ func (s *TenantStore) saveEncodedIngestRecord(ctx context.Context, tenantID stri
 		}
 		return false, fmt.Errorf("%w: ingest record for source %q collector %q batch %q idempotency %q changed while publishing", ErrConflict, record.Request.Source, record.Request.CollectorID, record.Request.BatchID, record.Request.IdempotencyKey)
 	}
-	_, err = s.Objects.PutConditional(ctx, key, data, PutCondition{IfMatch: meta.ETag})
+	_, err = s.putTenantConditionalIfBound(ctx, tenantID, key, data, PutCondition{IfMatch: meta.ETag})
 	if err == nil {
 		s.markObjectKeyCached(key)
 	}

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestLocalIndexUpdatesCoalesceWhileWaitingForBuildResources(t *testing.T) {
@@ -16,11 +16,7 @@ func TestLocalIndexUpdatesCoalesceWhileWaitingForBuildResources(t *testing.T) {
 		t.Run(fmt.Sprintf("schema_change_%t", schemaChange), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			files, err := OpenFileStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer files.Close()
+			files := NewMemoryStore()
 			store := NewTenantStore(files, "test")
 			defer store.ShutdownTasks(context.Background())
 			if _, err := store.Commit(ctx, "tenant-a", indexMutations(), CommitOptions{}); err != nil {
@@ -122,11 +118,7 @@ func TestLocalIndexUpdatesCoalesceWhileWaitingForBuildResources(t *testing.T) {
 }
 
 func TestSupersededIndexUpdateSkipsBuildAdmission(t *testing.T) {
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	defer store.ShutdownTasks(context.Background())
 	ctx := context.Background()

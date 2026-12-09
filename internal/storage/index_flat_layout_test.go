@@ -4,14 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"path"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestFlatIndexObjectIdentityAndFallback(t *testing.T) {
@@ -69,12 +67,7 @@ func TestFlatIndexLayoutReducesDirectoriesAndSurvivesRestart(t *testing.T) {
 			counts := map[bool]int{}
 			for _, flat := range []bool{false, true} {
 				ctx := context.Background()
-				root := t.TempDir()
-				files, err := OpenFileStore(root)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { files.Close() })
+				files := NewMemoryStore()
 				store := NewTenantStoreWithOptions(files, "test", TenantStoreOptions{WriteIndexFlatLayout: flat, WriteIndexRangePages: ranges})
 				t.Cleanup(func() { store.ShutdownTasks(ctx) })
 				mutations := indexMutations()
@@ -94,22 +87,24 @@ func TestFlatIndexLayoutReducesDirectoriesAndSurvivesRestart(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				versionRoot := filepath.Join(root, filepath.FromSlash(store.parquetVersionPrefix("tenant-a", catalog.Version)))
-				err = filepath.WalkDir(versionRoot, func(_ string, entry fs.DirEntry, err error) error {
-					if err == nil && entry.IsDir() {
-						counts[flat]++
+				versionPrefix := store.parquetVersionPrefix("tenant-a", catalog.Version)
+				listed, err := files.List(ctx, versionPrefix+"/")
+				if err != nil {
+					t.Fatal(err)
+				}
+				dirs := map[string]struct{}{versionPrefix: {}}
+				for _, obj := range listed {
+					dir := path.Dir(obj.Key)
+					for strings.HasPrefix(dir, versionPrefix) {
+						dirs[dir] = struct{}{}
+						if dir == versionPrefix {
+							break
+						}
+						dir = path.Dir(dir)
 					}
-					return err
-				})
-				if err != nil {
-					t.Fatal(err)
 				}
+				counts[flat] = len(dirs)
 				store.ShutdownTasks(ctx)
-				files.Close()
-				files, err = OpenFileStore(root)
-				if err != nil {
-					t.Fatal(err)
-				}
 				// Both range and layout write flags are disabled on the new reader.
 				store = NewTenantStoreWithOptions(files, "test", TenantStoreOptions{})
 				catalog, err = store.GetIndexCatalog(ctx, "tenant-a")

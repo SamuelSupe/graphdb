@@ -8,16 +8,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestPackedFieldMultiValueReadsEachFileOnce(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
+	var err error
 	writer := NewTenantStoreWithOptions(files, "test", TenantStoreOptions{WriteIndexFlatLayout: true, WriteIndexIncrementalPacking: true})
 	defer writer.ShutdownTasks(ctx)
 	_, err = writer.Commit(ctx, "tenant-a", graph.Mutations{
@@ -123,11 +120,7 @@ func TestRebaseParquetObjectRequiresTenantAndPrefix(t *testing.T) {
 
 func TestIncrementalUpdateRejectsForeignKeyBeforeReading(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	other := parquetIndexLayout{Prefix: "previous-root", IndexWriteLayout: IndexWriteLayout{WriteIndexFlatLayout: true}}
 	key := other.parquetSecondaryIndexVersionKey("tenant-a", 1, "host", "hostname")
 	probe := &gcReceiptReadProbe{ObjectStore: files, key: key}

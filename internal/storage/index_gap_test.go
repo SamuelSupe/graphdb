@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 type indexCatalogFailureStore struct {
@@ -29,11 +29,7 @@ func (s *indexCatalogFailureStore) PutConditional(ctx context.Context, key strin
 func TestLocalCommitRepairsIndexGapAfterFailedPublication(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	objects := &indexCatalogFailureStore{ObjectStore: files}
 	store := NewTenantStore(objects, "test")
 	defer store.ShutdownTasks(context.Background())
@@ -91,11 +87,7 @@ func testIndexUpdateReloadsCatalogAfterAdmission(t *testing.T, rebuild bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	defer store.ShutdownTasks(context.Background())
 	if _, err := store.Commit(ctx, "tenant-a", indexMutations(), CommitOptions{}); err != nil {
@@ -165,11 +157,7 @@ func TestIndexGapRejectedBeforeResourceWaitOutsideLocalOrder(t *testing.T) {
 	for _, replicated := range []bool{false, true} {
 		t.Run(map[bool]string{false: "unordered", true: "replicated"}[replicated], func(t *testing.T) {
 			ctx := context.Background()
-			files, err := OpenFileStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer files.Close()
+			files := NewMemoryStore()
 			store := NewTenantStore(files, "test")
 			defer store.ShutdownTasks(context.Background())
 			if _, err := store.Commit(ctx, "tenant-a", indexMutations(), CommitOptions{}); err != nil {
@@ -186,7 +174,7 @@ func TestIndexGapRejectedBeforeResourceWaitOutsideLocalOrder(t *testing.T) {
 			waitCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
 			defer cancel()
 			if replicated {
-				waitCtx = context.WithValue(ReplicatedContext(waitCtx, "entry", time.Now()), orderedIndexUpdateKey{}, true)
+				waitCtx = context.WithValue(WithMutationTime(waitCtx, time.Now()), orderedIndexUpdateKey{}, true)
 			}
 			err = store.updateIndexesAfterCommit(waitCtx, "tenant-a", nil, nil, graph.Mutations{}, graph.ApplyReport{}, 2, 3, false, false)
 			if err == nil || !strings.Contains(err.Error(), "does not match previous graph version") {

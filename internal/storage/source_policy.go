@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 type sourcePolicyRecord struct {
@@ -98,6 +98,10 @@ func (s *TenantStore) putSourcePolicyRecordWithMeta(ctx context.Context, tenantI
 }
 
 func (s *TenantStore) resolveSourcePolicy(ctx context.Context, tenantID string, mutations graph.Mutations) (graph.Mutations, graph.ApplyReport, error) {
+	return s.resolveSourcePolicyWithGraph(ctx, tenantID, mutations, nil)
+}
+
+func (s *TenantStore) resolveSourcePolicyWithGraph(ctx context.Context, tenantID string, mutations graph.Mutations, g *graph.Graph) (graph.Mutations, graph.ApplyReport, error) {
 	policy, ok, _, err := s.getSourcePolicyForWrite(ctx, tenantID)
 	if err != nil {
 		return graph.Mutations{}, graph.ApplyReport{}, err
@@ -109,7 +113,20 @@ func (s *TenantStore) resolveSourcePolicy(ctx context.Context, tenantID string, 
 		}
 		return clearIncomingEntityFieldSources(prepared), graph.ApplyReport{}, nil
 	}
-	return graph.ApplySourcePolicy(mutations, policy)
+	var resolveKind func(string) string
+	if g != nil {
+		resolveKind = func(id string) string {
+			resolved := g.ResolveEntityReference(id)
+			if resolved == "" {
+				return ""
+			}
+			if entity, found := g.GetEntity(resolved); found {
+				return entity.Kind
+			}
+			return ""
+		}
+	}
+	return graph.ApplySourcePolicyWithKindResolver(mutations, policy, resolveKind)
 }
 
 func (s *TenantStore) getSourcePolicyForWrite(ctx context.Context, tenantID string) (graph.SourcePolicy, bool, ObjectMeta, error) {

@@ -7,10 +7,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/backupstore"
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/catalog"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/identity"
+	"github.com/SamuelSupe/graphdb/v3/internal/backupstore"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/catalog"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/identity"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -59,22 +59,14 @@ type CommitOptions struct {
 }
 
 // TenantStore coordinates versioned graph storage, derived indexes, backups,
-// maintenance, and async tasks for all tenants.
-//
-// Lock Hierarchy (strictly acquire top-to-bottom, never in reverse, and never
-// hold global/instance locks across network I/O or multi-megabyte codecs):
-//
-//	ha.Application.readers (ReadersBarrier)
-//	  -> ha.Application.mu
-//	    -> TenantStore tenantLock (foreground / maintenance)
-//	      -> FileStore.objectLock (per-key / journal)
-//	        -> FileStore.receiptMu
+// maintenance, and async tasks for all tenants over an ObjectStore backend.
 type TenantStore struct {
 	snapshotLoads           snapshotLoadGroup
 	writeCacheEvictions     uint64
 	writeCacheOversized     uint64
 	maintenanceHints        maintenanceHintQueue
 	indexGCCandidates       indexGCCandidateQueue
+	ingestReceiptHints      ingestReceiptHintCache
 	tenantCreates           map[string]chan struct{}
 	entityPageDecodes       entityPageDecodeGroup
 	TaskLogger              TaskLogger
@@ -86,11 +78,10 @@ type TenantStore struct {
 	ciTypeCatalogOrder      *list.List
 	ciTypeCatalogLRU        map[string]*list.Element
 	ciTypeCatalogLoading    map[string]chan struct{}
-	ReplicationMode         bool
 	queryMu                 sync.Mutex
 	queryUnavailable        map[string]queryIndexFailure
 	Objects                 ObjectStore
-	files                   *FileStore
+	viewGateRuntime         *viewRuntime
 	viewsMu                 sync.RWMutex
 	readViews               []*ReaderCache
 	viewGenerations         sync.Map
@@ -119,6 +110,7 @@ type TenantStore struct {
 	tenantMetadataCache           map[string]*cachedTenantMetadata
 	tenantMetadataStaging         bool
 	metadataRepairMu              sync.Mutex
+	metadataLocks                 map[string]chan struct{}
 	metadataRepairs               map[string]bool
 	metadataRepairQueue           chan string
 	MetadataRecoveryLogger        IngestLogger
@@ -151,10 +143,12 @@ type TenantStore struct {
 	terminalTaskHeaders           map[taskListKey]Task
 	taskHeaderEpoch               uint64
 	taskCancels                   map[string]context.CancelFunc
+	taskDone                      map[string]chan struct{}
 	taskActive                    map[string]Task
 	taskWorkers                   sync.WaitGroup
 	backgroundCtx                 context.Context
 	stopBackground                context.CancelFunc
+	gcResumeSessions              gcResumeSessionCache
 	taskClosing                   bool
 	taskShutdownOnce              sync.Once
 	taskShutdownDone              chan struct{}
@@ -165,6 +159,8 @@ type TenantStore struct {
 	taskTenantSlots               []chan struct{}
 	InstanceID                    string
 	ReaderID                      string
+	LeaseTTL                      time.Duration
+	GCGracePeriod                 time.Duration
 	LifecycleCacheTTL             time.Duration
 	TaskPersistenceTimeout        time.Duration
 	MaxRetries                    int
@@ -178,6 +174,7 @@ type TenantStore struct {
 	WriteIndexAdjacencyPages   bool
 	UseEntityRecordsForRead    bool
 	MaterializeCollectorStatus bool
+	PipelinedIndexRebuild      bool
 	Backpressure               *WritePressure
 	backpressureObserver       BackpressureObserver
 	cacheObserver              ReaderCacheObserver
@@ -185,7 +182,6 @@ type TenantStore struct {
 	ingestBarrier      func(context.Context, string) error
 	ingestReceiptMu    sync.RWMutex
 	ingestReceiptGuard func(string, IngestRequest) bool
-	offlineIngestWAL   offlineIngestWAL
 }
 
 type loadedGraph struct {
@@ -215,8 +211,9 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		SnapshotLoadConcurrency: 8,
 		SegmentLoadConcurrency:  8,
 		backgroundCtx:           backgroundCtx, stopBackground: stopBackground,
-		Objects: objects,
-		files:   exclusiveFileStore(objects),
+		PipelinedIndexRebuild: isS3BackedStore(objects),
+		Objects:               objects,
+		viewGateRuntime:       newViewRuntime(),
 		parquetIndexLayout: parquetIndexLayout{
 			Prefix:                 cleanPrefix(prefix),
 			WriteEntityRecords:     true,
@@ -258,6 +255,7 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		taskTenantSlots:               newTaskTenantSlots(defaultTaskTenantStripes),
 		InstanceID:                    instanceID,
 		ReaderID:                      instanceID,
+		LeaseTTL:                      defaultTenantLeaseTTL(objects),
 		LifecycleCacheTTL:             time.Second,
 		TaskPersistenceTimeout:        10 * time.Second,
 		MaxRetries:                    3,
@@ -269,12 +267,25 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		IndexPrefetchTimeout:       defaultIndexObjectPrefetchTimeout,
 		MaterializeCollectorStatus: true,
 	}
-	if files, ok := unwrapTenantMigrationStore(objects).(*FileStore); ok {
-		store.unsubscribe = files.onChangeContext(store.localFileChangedContext)
+	if source, ok := unwrapTenantMigrationStore(objects).(interface {
+		OnChangeWithRemoval(func(string, bool)) func()
+	}); ok {
+		store.unsubscribe = source.OnChangeWithRemoval(func(key string, removed bool) {
+			store.localFileChangedWithRemoval(key, removed)
+		})
 	} else if source, ok := unwrapTenantMigrationStore(objects).(interface{ OnChange(func(string)) func() }); ok {
-		store.unsubscribe = source.OnChange(store.localFileChanged)
+		store.unsubscribe = source.OnChange(func(key string) {
+			store.localFileChanged(key)
+		})
 	}
 	return store
+}
+
+func defaultTenantLeaseTTL(objects ObjectStore) time.Duration {
+	if isS3BackedStore(objects) {
+		return DefaultWriterLeaseTTL
+	}
+	return 0
 }
 
 // InitTenant publishes lifecycle metadata through the fenced manifest guard.
@@ -331,9 +342,6 @@ func (s *TenantStore) Compact(ctx context.Context, tenantID string) (Manifest, e
 	if err := ValidateTenantID(tenantID); err != nil {
 		return Manifest{}, err
 	}
-	if err := s.CheckTaskDiskSpace(ctx, Task{TenantID: tenantID, Type: TaskTypeCompact}); err != nil {
-		return Manifest{}, err
-	}
 
 	boundCtx, err := s.acquireAndBindWriterFence(ctx, tenantID)
 	if err != nil {
@@ -369,13 +377,6 @@ func (s *TenantStore) Compact(ctx context.Context, tenantID string) (Manifest, e
 		return Manifest{}, err
 	}
 	defer releaseMemory()
-	if !alreadyCompacted {
-		releaseDisk, err := s.reserveCompactionDiskSpace(ctx, tenantID, g)
-		if err != nil {
-			return Manifest{}, err
-		}
-		defer releaseDisk()
-	}
 	var snapshotCatalog ShardedSnapshotCatalog
 	var snapshotKey string
 	if !alreadyCompacted {
@@ -384,27 +385,18 @@ func (s *TenantStore) Compact(ctx context.Context, tenantID string) (Manifest, e
 		snapshot := g.SnapshotForStorage()
 		snapshotKey = s.snapshotKey(tenantID, snapshot.Version)
 		record := snapshotRecord{LayoutVersion: CurrentObjectLayoutVersion, TenantID: tenantID, Snapshot: snapshot, normalized: true}
-		if s.localFileStore() != nil {
-			// Both immutable representations must finish before publication.
-			// Share the encode limit so parallel preparation stays bounded.
-			group, buildCtx := errgroup.WithContext(ctx)
-			group.Go(func() error {
-				catalog, buildErr := s.putShardedSnapshot(buildCtx, tenantID, snapshot)
-				snapshotCatalog = catalog
-				return buildErr
+		group, buildCtx := errgroup.WithContext(ctx)
+		group.Go(func() error {
+			catalog, buildErr := s.putShardedSnapshot(buildCtx, tenantID, snapshot)
+			snapshotCatalog = catalog
+			return buildErr
+		})
+		group.Go(func() error {
+			return s.runFileWriteJobs(buildCtx, 1, func(workCtx context.Context, _ int) error {
+				return s.putSnapshotRecordIfAbsentOrEquivalent(workCtx, snapshotKey, record)
 			})
-			group.Go(func() error {
-				return s.runFileWriteJobs(buildCtx, 1, func(workCtx context.Context, _ int) error {
-					return s.putSnapshotRecordIfAbsentOrEquivalent(workCtx, snapshotKey, record)
-				})
-			})
-			err = group.Wait()
-		} else {
-			snapshotCatalog, err = s.putShardedSnapshot(ctx, tenantID, snapshot)
-			if err == nil {
-				err = s.putSnapshotRecordIfAbsentOrEquivalent(ctx, snapshotKey, record)
-			}
-		}
+		})
+		err = group.Wait()
 		if err != nil {
 			return Manifest{}, err
 		}

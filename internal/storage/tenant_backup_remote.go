@@ -6,15 +6,23 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"sync"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/backupstore"
+	"github.com/SamuelSupe/graphdb/v3/internal/backupstore"
 )
 
+func objectBackupID(task Task) string {
+	if id := taskCheckpointString(task, "remote_backup_id"); id != "" {
+		return id
+	}
+	if boolTaskParam(task.Params, "automatic") {
+		return "scheduled-" + task.ID
+	}
+	return task.ID
+}
+
 func (s *TenantStore) tenantObjectBackupTask(ctx context.Context, task Task) (map[string]any, string, error) {
-	replicated, hasReplicated := ctx.Value(replicatedBackupKey{}).(replicatedBackupPayload)
-	if !hasReplicated && s.Backups == nil {
+	if s.Backups == nil {
 		return nil, "", fmt.Errorf("object backups are not configured")
 	}
 	// Protect capture until its descriptor is open. The descriptor survives
@@ -26,12 +34,9 @@ func (s *TenantStore) tenantObjectBackupTask(ctx context.Context, task Task) (ma
 	release = sync.OnceFunc(release)
 	defer release()
 	backupID := objectBackupID(task)
-	uri := replicated.BackupKey
-	if !hasReplicated {
-		uri, err = s.Backups.URI(task.TenantID, backupID)
-		if err != nil {
-			return nil, "", err
-		}
+	uri, err := s.Backups.URI(task.TenantID, backupID)
+	if err != nil {
+		return nil, "", err
 	}
 	resultKey := s.taskResultKey(task.TenantID, backupID)
 	if err := s.updateTaskActionProgress(ctx, task, "backup_capture", 1, 5, taskActionUpdate{ID: "load_snapshot_metadata", Status: "running"}, map[string]any{
@@ -89,15 +94,7 @@ func (s *TenantStore) tenantObjectBackupTask(ctx context.Context, task Task) (ma
 	if admission, ok := s.taskAdmissionFromContext(ctx); ok {
 		admission.release()
 	}
-	var entry backupstore.Entry
-	if hasReplicated {
-		entry = replicated.Entry
-		if entry.TenantID != manifest.TenantID || entry.BackupID != manifest.BackupID || entry.Version != manifest.Version {
-			err = fmt.Errorf("replicated object backup identity mismatch")
-		}
-	} else {
-		entry, err = s.Backups.Publish(ctx, manifest, io.NewSectionReader(source, 0, size))
-	}
+	entry, err := s.Backups.Publish(ctx, manifest, io.NewSectionReader(source, 0, size))
 	err = errors.Join(err, closeSource())
 	if err != nil {
 		_ = s.updateTaskActionProgress(context.WithoutCancel(ctx), task, "backup_upload", 3, 5, taskActionUpdate{ID: "publish_object_backup", Err: err}, nil)
@@ -110,13 +107,9 @@ func (s *TenantStore) tenantObjectBackupTask(ctx context.Context, task Task) (ma
 	}
 	var automation map[string]any
 	if manifest.Automatic {
-		if hasReplicated {
-			automation = replicated.Automation
-		} else {
-			automation, err = s.finishAutomaticBackup(ctx, task, entry)
-			if err != nil {
-				return nil, "", err
-			}
+		automation, err = s.finishAutomaticBackup(ctx, task, entry)
+		if err != nil {
+			return nil, "", err
 		}
 		// The scheduler reclaims the capture only after observing durable task
 		// success. Automatic backup results reference the remote manifest.
@@ -192,35 +185,17 @@ func (s *TenantStore) loadObjectBackupInputForTenant(ctx context.Context, uri st
 }
 
 func (s *TenantStore) backupStagingFile(ctx context.Context) (*os.File, func(), error) {
-	files := s.localFileStore()
-	if files == nil {
-		return nil, nil, fmt.Errorf("object restore requires local disk storage")
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
-	release, err := files.beginLifecycleOperation(ctx)
+	file, err := os.CreateTemp("", "graphdb-backup-stage-*")
 	if err != nil {
 		return nil, nil, err
 	}
-	unlock, err := files.lockDirectoryIO(ctx)
-	if err != nil {
-		release()
-		return nil, nil, err
-	}
-	defer unlock()
-	if err := files.ensureSafeParent(filepath.Join(files.root, ".tmp-backup"), nil); err != nil {
-		release()
-		return nil, nil, err
-	}
-	file, err := os.CreateTemp(files.root, ".tmp-backup-*")
-	if err != nil {
-		release()
-		return nil, nil, err
-	}
-	// An unlinked staging file survives an overwrite of the target tenant and
-	// is reclaimed by the OS on cancellation, normal close, or process death.
+	// Unlink immediately so no temporary file lingers on container exit or crash.
 	if err := os.Remove(file.Name()); err != nil {
 		file.Close()
-		release()
 		return nil, nil, err
 	}
-	return file, func() { file.Close(); release() }, nil
+	return file, func() { _ = file.Close() }, nil
 }

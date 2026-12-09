@@ -41,9 +41,7 @@ func listObjectPage(ctx context.Context, objects ObjectStore, prefix string, aft
 	if err != nil {
 		return nil, "", err
 	}
-	if _, sorted := objects.(*FileStore); !sorted {
-		sort.Slice(items, func(i, j int) bool { return items[i].Key < items[j].Key })
-	}
+	sort.Slice(items, func(i, j int) bool { return items[i].Key < items[j].Key })
 	start := sort.Search(len(items), func(i int) bool { return items[i].Key > after })
 	items = items[start:]
 	if limit <= 0 || len(items) <= limit {

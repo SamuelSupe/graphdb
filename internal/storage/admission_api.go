@@ -1,6 +1,6 @@
 package storage
 
-import "github.com/SamuelSupe/graphdb/v2/internal/storage/admission"
+import "github.com/SamuelSupe/graphdb/v3/internal/storage/admission"
 
 type (
 	BackpressureConfig   = admission.BackpressureConfig

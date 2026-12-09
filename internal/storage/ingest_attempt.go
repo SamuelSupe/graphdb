@@ -58,6 +58,11 @@ func (s *TenantStore) PersistIngestAttemptFailure(
 	if result.Failed == 0 || result.Applied != 0 {
 		return fmt.Errorf("ingest attempt failure must be terminally failed")
 	}
+	if deleted, err := s.tenantPurgeTombstoneExists(ctx, tenantID); err != nil {
+		return err
+	} else if deleted {
+		return ErrTenantDeleted
+	}
 	record := IngestBatchRecord{
 		TenantID: tenantID,
 		Request: IngestRequest{
@@ -86,7 +91,11 @@ func (s *TenantStore) PersistIngestAttemptFailure(
 		} else if !existing.FinishedAt.Before(finished) {
 			return nil
 		}
-		if _, err := s.putBytesWithMetaResult(ctx, key, data, meta); err == nil {
+		cond := PutCondition{IfNoneMatch: !meta.Exists}
+		if meta.Exists {
+			cond.IfMatch = meta.ETag
+		}
+		if _, err := s.putTenantGenerationConditional(ctx, tenantID, key, data, cond); err == nil {
 			s.markObjectKeyCached(key)
 			return nil
 		} else if !errors.Is(err, ErrConflict) {

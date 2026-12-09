@@ -6,7 +6,7 @@ import (
 	"path"
 	"strings"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/codec"
 )
 
 // NormalizeDirectCommitRequest preserves the canonical request comparison

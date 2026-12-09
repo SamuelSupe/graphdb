@@ -3,7 +3,7 @@ package query
 import (
 	"fmt"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func executeNeighbors(g *graph.Graph, request Request, cursor cursorState, budget *budget) (Response, error) {
@@ -39,7 +39,7 @@ func executeNeighbors(g *graph.Graph, request Request, cursor cursorState, budge
 		return Response{}, err
 	}
 	acc, groupAcc := newQueryAggregators(request)
-	bounded := canBuildBoundedMatchPage(request, cursor)
+	bounded := canBuildBoundedMatchPage(g.Version, request, cursor)
 	keep := boundedMatchPageLimit(request, cursor)
 	var results []Result
 	var sorted *boundedResults

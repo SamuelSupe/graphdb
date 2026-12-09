@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -96,6 +96,36 @@ func (s *TenantStore) advanceGraphToManifest(ctx context.Context, tenantID strin
 		reason = "snapshot_advanced"
 		return nil, false, nil
 	}
+	if target.SnapshotVersion != baseManifest.SnapshotVersion ||
+		target.SnapshotKey != baseManifest.SnapshotKey ||
+		target.SnapshotCatalogKey != baseManifest.SnapshotCatalogKey {
+		reason = "snapshot_lineage_changed"
+		return nil, false, nil
+	}
+	if baseManifest.Version > baseManifest.SnapshotVersion {
+		baseInSegment := false
+		for _, segment := range target.CommitSegments {
+			if segment.FirstVersion <= baseManifest.Version && baseManifest.Version <= segment.LastVersion {
+				baseInSegment = true
+				break
+			}
+		}
+		baseInCommitKeys := false
+		for _, commitKey := range target.CommitKeys {
+			if version, commitID, ok := commitIdentityFromKey(commitKey); ok && version == baseManifest.Version {
+				if baseManifest.HeadCommitID != "" && commitID != baseManifest.HeadCommitID {
+					reason = "lineage_mismatch"
+					return nil, false, nil
+				}
+				baseInCommitKeys = true
+				break
+			}
+		}
+		if !baseInSegment && !baseInCommitKeys {
+			reason = "lineage_mismatch"
+			return nil, false, nil
+		}
+	}
 	cloneStarted := time.Now()
 	advanced = base.Clone()
 	cloneDuration = time.Since(cloneStarted)
@@ -110,6 +140,10 @@ func (s *TenantStore) advanceGraphToManifest(ctx context.Context, tenantID strin
 			return nil, false, loadErr
 		}
 		for _, item := range items {
+			if item.Commit.Version == baseManifest.Version && baseManifest.HeadCommitID != "" && item.Commit.ID != baseManifest.HeadCommitID {
+				reason = "lineage_mismatch"
+				return nil, false, nil
+			}
 			if item.Commit.Version > advanced.Version+1 {
 				reason = "commit_gap"
 				return nil, false, nil
@@ -167,7 +201,7 @@ func (s *TenantStore) advanceGraphToManifest(ctx context.Context, tenantID strin
 		reason = "commit_gap"
 		return nil, false, nil
 	}
-	if sawUntagged && strings.HasPrefix(target.DataHash, graph.ContentHashAlgorithm+":") {
+	if strings.HasPrefix(target.DataHash, graph.ContentHashAlgorithm+":") {
 		digest, hashErr := advanced.ContentHash()
 		if hashErr != nil {
 			return nil, false, hashErr
@@ -204,12 +238,6 @@ func (s *TenantStore) CurrentVersion(ctx context.Context, tenantID string) (int6
 	if err := ValidateTenantID(tenantID); err != nil {
 		return 0, err
 	}
-	if files := s.localFileStore(); files != nil {
-		if version, ok, err := files.cachedManifestVersion(ctx, s.manifestKey(tenantID)); err != nil || ok {
-			return version, err
-		}
-	}
-
 	manifest, _, err := s.getManifest(ctx, tenantID)
 	return manifest.Version, err
 }
@@ -273,11 +301,6 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 	defer func() {
 		if err == nil {
 			span.SetAttributes(graphTraceAttrs("graphdb.graph", loaded.Graph)...)
-		} else {
-			// These objects are required by an already-published manifest.
-			// A missing or malformed dependency is a replica failure, even
-			// when a task converts the returned error into a failed outcome.
-			recordReplicationFailure(ctx, fmt.Errorf("load persisted graph for tenant %q: %v", tenantID, err))
 		}
 		endStorageSpan(span, err)
 	}()

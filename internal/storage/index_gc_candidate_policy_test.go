@@ -21,12 +21,7 @@ func candidatePolicyCatalog(s *TenantStore, tenant string, keys int) IndexCatalo
 
 func TestIndexCandidateGCDisabledTenantsLeaveProcessCapacityForEnabledTenant(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
-	store := NewTenantStore(files, "test")
+	store := NewTenantStore(NewMemoryStore(), "test")
 	defer store.ShutdownTasks(ctx)
 	// Each of these publications replaces a full tenant quota. Together they
 	// would exhaust every slot and cause the final enabled publisher to drop.
@@ -53,7 +48,7 @@ func TestIndexCandidateGCDisabledTenantsLeaveProcessCapacityForEnabledTenant(t *
 }
 
 type candidatePolicyReadProbe struct {
-	*FileStore
+	*MemoryStore
 	configKey       string
 	pause           atomic.Bool
 	fail            atomic.Bool
@@ -61,17 +56,17 @@ type candidatePolicyReadProbe struct {
 	started, resume chan struct{}
 }
 
-func (p *candidatePolicyReadProbe) UnwrapObjectStore() ObjectStore { return p.FileStore }
+func (p *candidatePolicyReadProbe) UnwrapObjectStore() ObjectStore { return p.MemoryStore }
 
 func (p *candidatePolicyReadProbe) GetWithMeta(ctx context.Context, key string) ([]byte, ObjectMeta, error) {
 	if key != p.configKey {
-		return p.FileStore.GetWithMeta(ctx, key)
+		return p.MemoryStore.GetWithMeta(ctx, key)
 	}
 	p.reads.Add(1)
 	if p.fail.Load() {
 		return nil, ObjectMeta{}, errors.New("config unavailable")
 	}
-	data, meta, err := p.FileStore.GetWithMeta(ctx, key)
+	data, meta, err := p.MemoryStore.GetWithMeta(ctx, key)
 	if p.pause.CompareAndSwap(true, false) {
 		close(p.started)
 		select {
@@ -86,13 +81,9 @@ func (p *candidatePolicyReadProbe) GetWithMeta(ctx context.Context, key string) 
 func TestIndexCandidateGCPolicyColdReadsAndConcurrentDisable(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	const tenant = "tenant"
-	probe := &candidatePolicyReadProbe{FileStore: files, started: make(chan struct{}), resume: make(chan struct{})}
+	probe := &candidatePolicyReadProbe{MemoryStore: files, started: make(chan struct{}), resume: make(chan struct{})}
 	store := NewTenantStore(probe, "test")
 	defer store.ShutdownTasks(ctx)
 	probe.configKey = store.tenantConfigKey(tenant)

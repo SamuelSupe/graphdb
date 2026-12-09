@@ -9,18 +9,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 	"go.opentelemetry.io/otel/trace"
 )
 
 func TestGCAuditIncludesInodeDiagnosticsAndTraceCorrelation(t *testing.T) {
-	files, err := storage.OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
-	store, _ := gcBacklogFixture(t, files, 4)
+	store, _ := gcBacklogFixture(t, storage.NewMemoryStore(), 4)
 	sc := trace.NewSpanContext(trace.SpanContextConfig{
 		TraceID: trace.TraceID{1, 2, 3}, SpanID: trace.SpanID{4, 5, 6}, TraceFlags: trace.FlagsSampled,
 	})
@@ -77,7 +72,7 @@ func gcBacklogFixture(t *testing.T, objects storage.ObjectStore, count int) (*st
 func TestGCContinuationRunsWhileUsageScanIsBlocked(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	store, prefix := gcBacklogFixture(t, storage.NewMemoryStore(), 1600)
+	store, prefix := gcBacklogFixture(t, storage.NewMemoryStore(), 4500)
 	indexPrefix := "test/tenants/tenant-a/indexes/"
 	beforeIndexes, err := store.Objects.List(ctx, indexPrefix)
 	if err != nil {

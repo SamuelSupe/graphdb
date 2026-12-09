@@ -7,8 +7,8 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/query"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/query"
 )
 
 func TestPersistedFieldIndexMixedValueParity(t *testing.T) {
@@ -122,11 +122,8 @@ func TestLegacyDefaultPageCursorAdvances(t *testing.T) {
 
 func TestOrderedRebuildPreservesNewerCatalog(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
+	var err error
 	store := newParquetIndexTenantStore(files, "test")
 	store.WriteEntityRecords = false
 	if _, err = store.Commit(ctx, "tenant-a", indexMutations(), CommitOptions{}); err != nil {

@@ -1,6 +1,6 @@
 package query
 
-import "github.com/SamuelSupe/graphdb/v2/internal/graph"
+import "github.com/SamuelSupe/graphdb/v3/internal/graph"
 
 // EntityOrderComparator returns a canonical comparator for entity IDs under
 // order (EntityPageOrderIdentity or EntityPageOrderShard).

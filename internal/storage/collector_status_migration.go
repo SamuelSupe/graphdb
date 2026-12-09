@@ -31,6 +31,9 @@ func (s *TenantStore) ensureMaterializedCollectorStatus(ctx context.Context, ten
 			s.setCachedCollectorStatus(key, status, nextMeta)
 			return status, nextMeta, true, nil
 		}
+		if errors.Is(err, ErrTenantDeleted) && !s.writerFenceBound(ctx, tenantID) {
+			return status, meta, false, nil
+		}
 		if !errors.Is(err, ErrConflict) {
 			return CollectorStatus{}, ObjectMeta{}, false, err
 		}

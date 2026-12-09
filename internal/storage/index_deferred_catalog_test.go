@@ -57,11 +57,7 @@ func TestDeferredWALSkipsGraphLoadWithoutCatalog(t *testing.T) {
 			const tenant = "tenant-a"
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			files, err := OpenFileStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer files.Close()
+			files := NewMemoryStore()
 			reads := &deferredCatalogReadStore{countingReadStore: newCountingReadStore(files)}
 			store := NewTenantStore(reads, "test")
 			defer store.ShutdownTasks(context.Background())
@@ -147,13 +143,10 @@ func TestDeferredWALSkipsGraphLoadWithoutCatalog(t *testing.T) {
 func TestDeferredWALWaitsForFirstIndexCatalog(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	blocked := &blockOncePutStore{ObjectStore: files, substring: "/indexes/parquet/versions/", paused: make(chan struct{}), resume: make(chan struct{})}
 	store := NewTenantStore(blocked, "test")
+	store.PipelinedIndexRebuild = true
 	defer store.ShutdownTasks(context.Background())
 	const tenant = "tenant-a"
 	if _, err := store.Commit(ctx, tenant, indexMutations(), CommitOptions{}); err != nil {

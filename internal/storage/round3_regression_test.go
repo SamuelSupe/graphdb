@@ -3,22 +3,20 @@ package storage
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/query"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/query"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/codec"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 )
 
 func TestRound3SaveQueryUsesMutationTime(t *testing.T) {
 	store := NewTenantStore(NewMemoryStore(), "test")
 	defer store.ShutdownTasks(context.Background())
 	fixed := time.Date(2026, 5, 1, 12, 30, 0, 0, time.UTC)
-	ctx := ReplicatedContext(context.Background(), "cmd-save-query", fixed)
+	ctx := WithMutationTime(context.Background(), fixed)
 
 	saved, err := store.SaveQuery(ctx, "tenant-a", SavedQuery{
 		Name: "hosts",
@@ -64,53 +62,6 @@ func TestRound3PurgeTenantClearsCollectorStatusCache(t *testing.T) {
 	}
 	if after.LastBatchID != "" || after.AppliedTotal != 0 {
 		t.Fatalf("stale collector status survived purge: %+v", after)
-	}
-}
-
-func TestRound3IngestWALOSModeRemovesStaleDurableFile(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "wal")
-	syncCfg := DefaultIngestWALConfig(dir)
-	syncCfg.Durability = IngestWALDurabilitySync
-	wal, err := OpenIngestWAL(syncCfg, func(IngestWALRecord) error { return nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := wal.Append(context.Background(), IngestWALAccepted, []byte(`{"batch":"b1"}`)); err != nil {
-		t.Fatal(err)
-	}
-	if err := wal.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, ingestWALDurableFile)); err != nil {
-		t.Fatalf("expected .durable after sync mode: %v", err)
-	}
-	// Reopen in OS durability mode; stale .durable must be removed so OS mode recovery never truncates committed frames.
-	osCfg := DefaultIngestWALConfig(dir)
-	osCfg.Durability = IngestWALDurabilityOS
-	wal2, err := OpenIngestWAL(osCfg, func(IngestWALRecord) error { return nil })
-	if err != nil {
-		t.Fatalf("reopen in OS mode failed: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, ingestWALDurableFile)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("stale .durable was not removed in OS durability mode: err=%v", err)
-	}
-	if _, err := wal2.Append(context.Background(), IngestWALAccepted, []byte(`{"batch":"b2"}`)); err != nil {
-		t.Fatal(err)
-	}
-	if err := wal2.Close(); err != nil {
-		t.Fatal(err)
-	}
-	replayed := 0
-	wal3, err := OpenIngestWAL(osCfg, func(IngestWALRecord) error {
-		replayed++
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("second reopen in OS mode failed: %v", err)
-	}
-	defer wal3.Close()
-	if replayed != 2 {
-		t.Fatalf("expected 2 replayed records, got %d", replayed)
 	}
 }
 

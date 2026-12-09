@@ -6,7 +6,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 // loadManifestGraphDroppingMissingRelationTypeEdges replays the complete

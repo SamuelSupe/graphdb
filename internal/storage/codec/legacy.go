@@ -3,7 +3,7 @@ package codec
 import (
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 // LegacyEntity has the 1.0 Entity fields and JSON tags without 1.1's
@@ -21,7 +21,7 @@ type legacyMutations struct {
 	UpsertRelationTypes  []graph.RelationType              `json:"upsert_relation_types,omitempty"`
 	DeleteRelationTypes  []string                          `json:"delete_relation_types,omitempty"`
 	UpsertEntities       []LegacyEntity                    `json:"upsert_entities,omitempty"`
-	ConditionalEntities  []graph.ConditionalEntityMutation `json:"conditional_entities,omitempty"`
+	ConditionalEntities  []storedConditionalEntityMutation `json:"conditional_entities,omitempty"`
 	DeleteEntities       []string                          `json:"delete_entities,omitempty"`
 	DeleteEntityRequests []graph.EntityDeleteRequest       `json:"delete_entity_requests,omitempty"`
 	MarkSourceStale      []graph.SourceStaleRequest        `json:"mark_source_stale,omitempty"`
@@ -63,7 +63,7 @@ func legacyMutationWire(mutations graph.Mutations) legacyMutations {
 		UpsertRelationTypes:  mutations.UpsertRelationTypes,
 		DeleteRelationTypes:  mutations.DeleteRelationTypes,
 		UpsertEntities:       LegacyEntities(mutations.UpsertEntities),
-		ConditionalEntities:  mutations.ConditionalEntities,
+		ConditionalEntities:  storedConditionalEntities(mutations.ConditionalEntities),
 		DeleteEntities:       mutations.DeleteEntities,
 		DeleteEntityRequests: mutations.DeleteEntityRequests,
 		MarkSourceStale:      mutations.MarkSourceStale,
@@ -95,6 +95,20 @@ func legacySplits(splits []graph.SplitRequest) []legacySplitRequest {
 		result[i] = legacySplitRequest{
 			SourceID: splits[i].SourceID,
 			Entities: LegacyEntities(splits[i].Entities),
+		}
+	}
+	return result
+}
+
+func storedConditionalEntities(items []graph.ConditionalEntityMutation) []storedConditionalEntityMutation {
+	if items == nil {
+		return nil
+	}
+	result := make([]storedConditionalEntityMutation, len(items))
+	for i := range items {
+		result[i] = storedConditionalEntityMutation{
+			ConditionalEntityMutation: items[i],
+			StoredFieldPriorities:     items[i].FieldPriorities,
 		}
 	}
 	return result

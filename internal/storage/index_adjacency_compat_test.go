@@ -6,18 +6,14 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestListEdgesOldCursorSurvivesAdjacencyMigrationAndMerge(t *testing.T) {
 	for _, ranges := range []bool{false, true} {
 		t.Run(fmt.Sprintf("old_ranges=%v", ranges), func(t *testing.T) {
 			ctx := context.Background()
-			files, err := OpenFileStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer files.Close()
+			files := NewMemoryStore()
 			s := NewTenantStore(files, "test")
 			s.WriteIndexRangePages = ranges
 			s.WriteEntityRecords = false

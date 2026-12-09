@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 type TenantBackupRecord struct {
@@ -194,12 +194,22 @@ func (s *TenantStore) resumeTenantBackupTask(ctx context.Context, task Task) (ma
 	if resultKey == "" || manifestKey == "" {
 		return nil, "", false, nil
 	}
+	// Strictly validate that resumed backup keys belong to task.TenantID to prevent cross-tenant disclosure.
+	if manifestTenant, _, ok := s.backupManifestIdentityFromKey(manifestKey); !ok || manifestTenant != task.TenantID {
+		return nil, "", false, fmt.Errorf("%w: backup manifest checkpoint key is outside tenant scope", ErrInvalidArgument)
+	}
+	if resultTenant, _, ok := s.taskResultIdentityFromKey(resultKey); !ok || resultTenant != task.TenantID {
+		return nil, "", false, fmt.Errorf("%w: backup result checkpoint key is outside tenant scope", ErrInvalidArgument)
+	}
 	manifest, err := s.loadBackupManifest(ctx, manifestKey)
 	if errors.Is(err, ErrNotFound) {
 		return nil, "", false, nil
 	}
 	if err != nil {
 		return nil, "", false, err
+	}
+	if manifest.TenantID != task.TenantID {
+		return nil, "", false, fmt.Errorf("%w: backup manifest tenant mismatch", ErrInvalidArgument)
 	}
 	integrity := s.validateBackupManifest(ctx, manifest)
 	if integrity.Status != "ok" {
@@ -211,6 +221,9 @@ func (s *TenantStore) resumeTenantBackupTask(ctx context.Context, task Task) (ma
 	}
 	if err != nil {
 		return nil, "", false, err
+	}
+	if record.TenantID != task.TenantID {
+		return nil, "", false, fmt.Errorf("%w: backup record tenant mismatch", ErrInvalidArgument)
 	}
 	return tenantBackupTaskSummary(record, resultKey, manifestKey, integrity, manifest.Stats, true), resultKey, true, nil
 }
@@ -246,9 +259,6 @@ func (s *TenantStore) restoreSnapshotMatches(ctx context.Context, tenantID strin
 }
 
 func (s *TenantStore) tenantRestoreTask(ctx context.Context, task Task) (TenantRestoreReport, error) {
-	if s.localFileStore() != nil && taskCheckpointBool(task, "local_restore_published") {
-		return s.resumePublishedLocalRestore(ctx, task)
-	}
 	total := taskProgressTotal(task.Type)
 	backupKey := stringTaskParam(task.Params, "backup_key")
 	if err := s.updateTaskActionProgress(ctx, task, "restore_load_backup", 1, total, taskActionUpdate{
@@ -291,8 +301,16 @@ func (s *TenantStore) restoreTenantBackupInputTask(ctx context.Context, task Tas
 	if err := validateTenantRestoreSource(task, input.Record); err != nil {
 		return TenantRestoreReport{}, err
 	}
-	if s.localFileStore() != nil && !boolTaskParam(task.Params, "dry_run") {
-		return s.restoreLocalTenantBackupTask(ctx, task, backupKey, input)
+	dryRun := boolTaskParam(task.Params, "dry_run")
+	if !dryRun {
+		// Pause and drain local ingest BEFORE taking the exclusive read-view gate,
+		// matching PurgeTenant's lock order so overwrite restore cannot ABBA-deadlock
+		// with an in-flight ingest flush calling PinReadView.
+		resumeIngest, err := s.pauseLocalIngest(ctx, task.TenantID)
+		if err != nil {
+			return TenantRestoreReport{}, err
+		}
+		defer resumeIngest()
 	}
 	ctx = s.initializingTenant(ctx, task.TenantID)
 	releaseViews, viewErr := s.lockReadViews(ctx, task.TenantID, true)
@@ -302,7 +320,6 @@ func (s *TenantStore) restoreTenantBackupInputTask(ctx context.Context, task Tas
 	defer releaseViews()
 	total := taskProgressTotal(task.Type)
 	overwrite := boolTaskParam(task.Params, "overwrite")
-	dryRun := boolTaskParam(task.Params, "dry_run")
 	record := input.Record
 	if err := ValidateTenantID(task.TenantID); err != nil {
 		return TenantRestoreReport{}, err
@@ -364,6 +381,7 @@ func (s *TenantStore) restoreTenantBackupInputTask(ctx context.Context, task Tas
 				_ = s.updateTaskActionProgress(context.WithoutCancel(ctx), task, "restore_purge_existing", 2, total, taskActionUpdate{ID: "purge_existing", Err: err}, nil)
 				return TenantRestoreReport{}, err
 			}
+			s.indexGCCandidates.discardTenant(task.TenantID)
 			boundCtx, err := s.prepareCreateAndBindWriterFence(ctx, task.TenantID)
 			if err != nil {
 				return TenantRestoreReport{}, err
@@ -386,6 +404,7 @@ func (s *TenantStore) restoreTenantBackupInputTask(ctx context.Context, task Tas
 		SnapshotVersion: snapshot.Version,
 		DataHash:        restoreDataHash,
 	}
+	rewroteSnapshot := !snapshotWritten
 	if !snapshotWritten {
 		if err := s.updateTaskActionProgress(ctx, task, "restore_write_snapshot", 3, total, taskActionUpdate{
 			ID:     "write_snapshot",
@@ -455,7 +474,7 @@ func (s *TenantStore) restoreTenantBackupInputTask(ctx context.Context, task Tas
 			Verification: map[string]any{
 				"snapshot_matches": s.restoreSnapshotMatches(ctx, task.TenantID, record.Version),
 			},
-		}, map[string]any{"phase": "restore_snapshot_done", "backup_key": backupKey, "version": manifest.Version, "snapshot_key": manifest.SnapshotKey, "snapshot_catalog_key": manifest.SnapshotCatalogKey, "snapshot_written": true, "write_context_written": false}); err != nil {
+		}, map[string]any{"phase": "restore_snapshot_done", "backup_key": backupKey, "version": manifest.Version, "snapshot_key": manifest.SnapshotKey, "snapshot_catalog_key": manifest.SnapshotCatalogKey, "snapshot_written": true, "write_context_written": false, "metadata_written": false, "indexes_rebuilt": false}); err != nil {
 			return TenantRestoreReport{}, err
 		}
 	} else {
@@ -477,7 +496,10 @@ func (s *TenantStore) restoreTenantBackupInputTask(ctx context.Context, task Tas
 		}
 	}
 
-	if !taskCheckpointBool(task, "metadata_written") {
+	// Write auxiliary lifecycle context (config, source policy, relation schemas)
+	// while keeping metadata.parquet in Status=initializing so live traffic cannot
+	// write to the tenant until index rebuild AND restore integrity verification pass.
+	if rewroteSnapshot || (!taskCheckpointBool(task, "write_context_written") && !taskCheckpointBool(task, "metadata_written")) {
 		if err := s.updateTaskActionProgress(ctx, task, "restore_write_metadata", 4, total, taskActionUpdate{
 			ID:     "write_metadata",
 			Status: "running",
@@ -485,19 +507,9 @@ func (s *TenantStore) restoreTenantBackupInputTask(ctx context.Context, task Tas
 		}, map[string]any{"phase": "restore_write_metadata", "backup_key": backupKey, "version": manifest.Version}); err != nil {
 			return TenantRestoreReport{}, err
 		}
-		metadata := restoredTenantMetadata(record.Metadata, task.TenantID, mutationTime(ctx))
-
 		if err := s.putLocalLifecycleWriteContext(
 			ctx, task.TenantID, record, manifest.Version,
 		); err != nil {
-			return TenantRestoreReport{}, err
-		}
-
-		if err := s.putTenantMetadata(withTenantMetadataOperation(ctx, "restore"), task.TenantID, metadata); err != nil {
-			return TenantRestoreReport{}, err
-		}
-
-		if err := s.addTenantToRegistry(ctx, task.TenantID); err != nil {
 			return TenantRestoreReport{}, err
 		}
 		if err := s.updateTaskActionProgress(ctx, task, "restore_metadata_done", 4, total, taskActionUpdate{
@@ -505,14 +517,14 @@ func (s *TenantStore) restoreTenantBackupInputTask(ctx context.Context, task Tas
 			Status: "completed",
 			Output: map[string]any{"tenant_id": task.TenantID, "has_config": record.Config != nil, "has_policy": record.SourcePolicy != nil, "relation_schemas": len(record.RelationSchemas)},
 			Verification: map[string]any{
-				"metadata_written": true,
+				"write_context_written": true,
 			},
-		}, map[string]any{"phase": "restore_metadata_done", "backup_key": backupKey, "version": manifest.Version, "metadata_written": true}); err != nil {
+		}, map[string]any{"phase": "restore_metadata_done", "backup_key": backupKey, "version": manifest.Version, "write_context_written": true}); err != nil {
 			return TenantRestoreReport{}, err
 		}
 	}
 	var catalogIndex IndexCatalog
-	if taskCheckpointBool(task, "indexes_rebuilt") {
+	if !rewroteSnapshot && taskCheckpointBool(task, "indexes_rebuilt") {
 		if catalog, err := s.GetIndexCatalog(ctx, task.TenantID); err == nil && catalog.Version == manifest.Version {
 			catalogIndex = catalog
 		}
@@ -577,6 +589,21 @@ func (s *TenantStore) restoreTenantBackupInputTask(ctx context.Context, task Tas
 		)
 		return baseReport, integrityErr
 	}
+	// Final atomic activation: promote tenant from initializing -> active and register
+	// ONLY after snapshot, context, index rebuild, and restore integrity all succeed.
+	curMeta, hasCurMeta, _, metaErr := s.getTenantMetadataWithMetaFresh(ctx, task.TenantID)
+	if metaErr != nil {
+		return baseReport, metaErr
+	}
+	if rewroteSnapshot || !hasCurMeta || curMeta.Status == TenantStatusInitializing || !taskCheckpointBool(task, "metadata_written") {
+		metadata := restoredTenantMetadata(record.Metadata, task.TenantID, mutationTime(ctx))
+		if err := s.putTenantMetadata(withTenantMetadataOperation(ctx, "restore"), task.TenantID, metadata); err != nil {
+			return baseReport, err
+		}
+		if err := s.addTenantToRegistry(ctx, task.TenantID); err != nil {
+			return baseReport, err
+		}
+	}
 	_ = s.updateTaskActionProgress(ctx, task, "restore_done", total, total, taskActionUpdate{
 		ID:     "verify_restore",
 		Status: "completed",
@@ -585,7 +612,7 @@ func (s *TenantStore) restoreTenantBackupInputTask(ctx context.Context, task Tas
 			"restore_integrity": restoreIntegrity.Status,
 			"issues":            len(restoreIntegrity.Issues),
 		},
-	}, map[string]any{"phase": "restore_done", "backup_key": backupKey, "version": manifest.Version, "index_catalog_version": catalogIndex.Version, "restore_integrity": restoreIntegrity.Status})
+	}, map[string]any{"phase": "restore_done", "backup_key": backupKey, "version": manifest.Version, "index_catalog_version": catalogIndex.Version, "restore_integrity": restoreIntegrity.Status, "metadata_written": true})
 	return baseReport, nil
 }
 
@@ -601,12 +628,6 @@ func (s *TenantStore) loadTenantBackupInput(ctx context.Context, backupKey strin
 }
 
 func (s *TenantStore) loadTenantBackupInputForTenant(ctx context.Context, backupKey string, requiredSourceTenant string) (tenantBackupInput, error) {
-	if input, ok := ctx.Value(replicatedRestoreKey{}).(tenantBackupInput); ok {
-		if requiredSourceTenant != "" && input.Record.TenantID != requiredSourceTenant {
-			return tenantBackupInput{}, fmt.Errorf("%w: backup source is outside the required tenant scope", ErrInvalidArgument)
-		}
-		return input, nil
-	}
 	if strings.HasPrefix(backupKey, "s3://") {
 		return s.loadObjectBackupInputForTenant(ctx, backupKey, requiredSourceTenant)
 	}

@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/query"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/query"
 )
 
 func TestInitialManifestRequiresManagementMetadata(t *testing.T) {
@@ -19,14 +18,6 @@ func TestInitialManifestRequiresManagementMetadata(t *testing.T) {
 			t.Run(fmt.Sprintf("local=%t/%s", local, operation), func(t *testing.T) {
 				ctx := context.Background()
 				var objects ObjectStore = NewMemoryStore()
-				if local {
-					files, err := OpenFileStore(t.TempDir())
-					if err != nil {
-						t.Fatal(err)
-					}
-					defer files.Close()
-					objects = files
-				}
 				store := NewTenantStore(objects, "test")
 				defer store.ShutdownTasks(ctx)
 				initialize := func() (err error) {
@@ -40,7 +31,7 @@ func TestInitialManifestRequiresManagementMetadata(t *testing.T) {
 					}
 					return err
 				}
-				store.Objects = &localLifecycleFailureStore{&failPutStore{ObjectStore: objects, contains: "/metadata.parquet"}}
+				store.Objects = &failPutStore{ObjectStore: objects, contains: "/metadata.parquet"}
 				if err := initialize(); err == nil {
 					t.Fatal("initialization accepted a failed metadata write")
 				}
@@ -59,12 +50,6 @@ func TestInitialManifestRequiresManagementMetadata(t *testing.T) {
 				if err != nil || metadata.TenantID != "tenant-a" || metadata.Status != TenantStatusActive || metadata.CreatedAt.IsZero() {
 					t.Fatalf("initial metadata: %+v %v", metadata, err)
 				}
-				if local {
-					backup, err := objects.Get(ctx, store.tenantMetadataBackupKey("tenant-a"))
-					if err != nil || !bytes.Equal(data, backup) {
-						t.Fatalf("initial recovery copy: %v", err)
-					}
-				}
 			})
 		}
 	}
@@ -74,11 +59,7 @@ func TestMissingTenantMetadataHonorsPurgePhase(t *testing.T) {
 	for _, phase := range []string{"absent", tenantPurgePhaseCleared, tenantPurgePhaseRunning, tenantPurgePhaseComplete, "unknown"} {
 		t.Run(phase, func(t *testing.T) {
 			ctx := context.Background()
-			files, err := OpenFileStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer files.Close()
+			files := NewMemoryStore()
 			store := NewTenantStore(files, "test")
 			if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:1", Kind: "host"}}}, CommitOptions{}); err != nil {
 				t.Fatal(err)
@@ -93,14 +74,14 @@ func TestMissingTenantMetadataHonorsPurgePhase(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			updated, err := store.UpdateTenantMetadata(ctx, "tenant-a", TenantCreateOptions{Name: "recovered"})
+			_, err := store.UpdateTenantMetadata(ctx, "tenant-a", TenantCreateOptions{Name: "recovered"})
 			blocked := phase != "absent" && phase != tenantPurgePhaseCleared
 			if blocked {
 				if !errors.Is(err, ErrTenantDeleted) {
 					t.Fatalf("metadata update bypassed purge: %v", err)
 				}
-			} else if err != nil || updated.Status != TenantStatusActive {
-				t.Fatalf("online recovery: %+v %v", updated, err)
+			} else if !errors.Is(err, ErrTenantMetadataMissing) {
+				t.Fatalf("missing metadata silently accepted without explicit state: %v", err)
 			}
 			info, err := store.SetTenantStatus(ctx, "tenant-a", TenantStatusDisabled)
 			if blocked {

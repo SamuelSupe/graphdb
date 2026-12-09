@@ -201,6 +201,12 @@ func validateGraphQLDocumentLimits(document *ast.QueryDocument) error {
 	if len(document.Fragments) > maxGraphQLFragments {
 		return fmt.Errorf("GraphQL document exceeds %d fragments", maxGraphQLFragments)
 	}
+	fragments := make(map[string]*ast.FragmentDefinition, len(document.Fragments))
+	for _, frag := range document.Fragments {
+		if frag != nil && frag.Name != "" {
+			fragments[frag.Name] = frag
+		}
+	}
 	totalSelections := 0
 	var countSelections func(set ast.SelectionSet) error
 	countSelections = func(set ast.SelectionSet) error {
@@ -211,6 +217,9 @@ func validateGraphQLDocumentLimits(document *ast.QueryDocument) error {
 		for _, sel := range set {
 			switch typed := sel.(type) {
 			case *ast.Field:
+				if typed.Name == "__schema" || typed.Name == "__type" {
+					return fmt.Errorf("GraphQL introspection field %q is not supported", typed.Name)
+				}
 				if err := countSelections(typed.SelectionSet); err != nil {
 					return err
 				}
@@ -229,6 +238,54 @@ func validateGraphQLDocumentLimits(document *ast.QueryDocument) error {
 	}
 	for _, frag := range document.Fragments {
 		if err := countSelections(frag.SelectionSet); err != nil {
+			return err
+		}
+	}
+	// Enforce expanded selection & fragment-spread limits BEFORE validator.Validate
+	// so exponential fragment DAGs cannot cause CPU DoS inside gqlparser validation.
+	expandedSelections := 0
+	activeFragments := make(map[string]bool, len(fragments))
+	var walkExpanded func(set ast.SelectionSet, depth int) error
+	walkExpanded = func(set ast.SelectionSet, depth int) error {
+		if depth > maxFilterExpressionDepth {
+			return fmt.Errorf("GraphQL expanded nesting exceeds %d", maxFilterExpressionDepth)
+		}
+		for _, sel := range set {
+			expandedSelections++
+			if expandedSelections > maxGraphQLSelections {
+				return fmt.Errorf("GraphQL query exceeds %d expanded selections", maxGraphQLSelections)
+			}
+			switch typed := sel.(type) {
+			case *ast.Field:
+				if len(typed.SelectionSet) > 0 {
+					if err := walkExpanded(typed.SelectionSet, depth+1); err != nil {
+						return err
+					}
+				}
+			case *ast.InlineFragment:
+				if err := walkExpanded(typed.SelectionSet, depth+1); err != nil {
+					return err
+				}
+			case *ast.FragmentSpread:
+				if activeFragments[typed.Name] {
+					return fmt.Errorf("GraphQL fragment cycle detected at %q", typed.Name)
+				}
+				frag := fragments[typed.Name]
+				if frag == nil {
+					continue
+				}
+				activeFragments[typed.Name] = true
+				err := walkExpanded(frag.SelectionSet, depth+1)
+				delete(activeFragments, typed.Name)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	for _, op := range document.Operations {
+		if err := walkExpanded(op.SelectionSet, 0); err != nil {
 			return err
 		}
 	}

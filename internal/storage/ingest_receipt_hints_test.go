@@ -125,11 +125,7 @@ func TestIngestReceiptHintsConcurrentInvalidation(t *testing.T) {
 
 func TestIngestReceiptHintsFollowLocalLifecycle(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = files.Close() })
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	if _, err := store.Ingest(ctx, "tenant-a", ingestEntityRequest("initial", "host:initial")); err != nil {
 		t.Fatal(err)
@@ -138,14 +134,14 @@ func TestIngestReceiptHintsFollowLocalLifecycle(t *testing.T) {
 	key := prefix + "ingest/agent/batches/collector-a/initial.parquet"
 	finished := time.Now().UTC()
 	fill := func() *ingestReceiptHint {
-		lease, _ := files.ingestReceiptHints.acquire(prefix, key, finished)
-		files.ingestReceiptHints.finish(lease, finished)
+		lease, _ := store.ingestReceiptHints.acquire(prefix, key, finished)
+		store.ingestReceiptHints.finish(lease, finished)
 		return lease
 	}
 	assertAbsent := func(old *ingestReceiptHint) {
 		t.Helper()
-		files.ingestReceiptHints.finish(old, finished)
-		if files.ingestReceiptHints.entries[key] != nil {
+		store.ingestReceiptHints.finish(old, finished)
+		if store.ingestReceiptHints.entries[key] != nil {
 			t.Fatal("lifecycle kept stale receipt hint")
 		}
 	}
@@ -153,40 +149,25 @@ func TestIngestReceiptHintsFollowLocalLifecycle(t *testing.T) {
 	if err := files.Put(ctx, key, []byte("replacement")); err != nil {
 		t.Fatal(err)
 	}
+	store.localFileChanged(key)
 	assertAbsent(lease)
 	lease = fill()
 	if err := files.Delete(ctx, key); err != nil {
 		t.Fatal(err)
 	}
+	store.localFileChanged(key)
 	assertAbsent(lease)
 	lease = fill()
-	// Ordinary graph publication must not destroy receipt cache reuse.
-	files.changed(prefix+"manifest.parquet", "", false)
-	if _, hit := files.ingestReceiptHints.acquire(prefix, key, finished); !hit {
+	// Unrelated graph publication must not destroy receipt cache reuse.
+	store.localFileChanged(prefix + "manifest.parquet")
+	if _, hit := store.ingestReceiptHints.acquire(prefix, key, finished); !hit {
 		t.Fatal("unrelated publication invalidated receipt")
 	}
-	resume, err := files.beginDirectoryChange(ctx, prefix)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertAbsent(lease)
-	lease = fill() // A load that started while the switch drained old IO.
-	resume()
-	assertAbsent(lease)
-	lease = fill() // No file at this key: purge must clear even absent hints.
+	lease = fill()
 	if _, err := store.PurgeTenant(ctx, "tenant-a", true); err != nil {
 		t.Fatal(err)
 	}
 	assertAbsent(lease)
-	lease = fill()
-	if err := files.Close(); err != nil {
-		t.Fatal(err)
-	}
-	assertAbsent(lease)
-	_, err = store.readIngestReceiptForGC(ctx, "tenant-a", key, finished, GCOptions{UseReceiptHints: true}, newGCCheckpointRunner(GCOptions{}))
-	if !errors.Is(err, ErrFileStoreClosed) {
-		t.Fatalf("closed cache read: %v", err)
-	}
 }
 
 func TestIngestReceiptHintHitsRespectLifecycleFailures(t *testing.T) {
@@ -207,16 +188,6 @@ func TestIngestReceiptHintHitsRespectLifecycleFailures(t *testing.T) {
 	if _, err := readGCReceiptForTest(store, canceled, key, finished.Add(-time.Hour), true); !errors.Is(err, context.Canceled) {
 		t.Fatalf("hit hid cancellation: %v", err)
 	}
-	restoreErr := errors.New("restore needs recovery")
-	files.runtime.mu.Lock()
-	files.runtime.restoreErr = restoreErr
-	files.runtime.mu.Unlock()
-	if _, err := readGCReceiptForTest(store, ctx, key, finished.Add(-time.Hour), true); !errors.Is(err, restoreErr) {
-		t.Fatalf("hit hid restore failure: %v", err)
-	}
-	files.runtime.mu.Lock()
-	files.runtime.restoreErr = nil
-	files.runtime.mu.Unlock()
 	if probe.opens.Load() != 1 {
 		t.Fatal("lifecycle checks performed additional IO")
 	}

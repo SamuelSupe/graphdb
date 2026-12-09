@@ -16,20 +16,20 @@ type Graph struct {
 	RelationTypes map[string]RelationType
 	Edges         *ShardedMap[Edge]
 
-	out                *ShardedMap[*ShardedMap[struct{}]]
-	in                 *ShardedMap[*ShardedMap[struct{}]]
-	edgeAliasIndex     *ShardedMap[*ShardedMap[struct{}]]
-	edgeTypeIndex      *ShardedMap[*ShardedMap[struct{}]]
-	entityAliasIndex   *ShardedMap[*ShardedMap[struct{}]]
-	kindCounts         map[string]int
-	kindEntityIDs      *ShardedMap[*ShardedMap[struct{}]]
-	nonScalarFields    *ShardedMap[int]
-	fieldIndex         map[string]map[string]*fieldValueIndex
-	identityIndex      map[string]*ShardedMap[string]
-	legacyIdentity     bool
-	entityPartitions   *entityPartitions
-	entityPartitionsMu sync.Mutex
-	cow                *copyOnWriteState
+	out                   *ShardedMap[*ShardedMap[struct{}]]
+	in                    *ShardedMap[*ShardedMap[struct{}]]
+	edgeAliasIndex        *ShardedMap[*ShardedMap[struct{}]]
+	edgeTypeIndex         *ShardedMap[*ShardedMap[struct{}]]
+	entityAliasIndex      *ShardedMap[*ShardedMap[struct{}]]
+	kindCounts            map[string]int
+	kindEntityIDs         *ShardedMap[*ShardedMap[struct{}]]
+	nonScalarFields       *ShardedMap[int]
+	fieldIndex            map[string]map[string]*fieldValueIndex
+	identityIndex         map[string]*ShardedMap[string]
+	legacyIdentity        bool
+	entityPartitions      *entityPartitions
+	entityPartitionsMu    sync.Mutex
+	cow                   *copyOnWriteState
 	entityOrder           map[string][]string
 	entityOrderMu         sync.Mutex
 	entityOrderBytes      int64

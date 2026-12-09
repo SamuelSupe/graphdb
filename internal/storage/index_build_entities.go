@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func buildEntityPages(g *graph.Graph, version int64, at ...time.Time) []EntityPageData {

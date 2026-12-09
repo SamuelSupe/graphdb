@@ -1,11 +1,11 @@
 # GGraphDB Go SDK
 
-Version **2.8.1**, matching the [server release](../../../release/local-disk.md).
+Version **3.0.0**, matching the GGraphDB 3.0 cloud-native object-storage release.
 
 Import path inside this repository:
 
 ```go
-import graphdb "github.com/SamuelSupe/graphdb/v2/sdk/go/graphdb"
+import graphdb "github.com/SamuelSupe/graphdb/v3/sdk/go/graphdb"
 ```
 
 Example:

@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/query"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/query"
 )
 
 func TestRangeEdgesMoveBetweenBucketsAndPreserveSelfLoops(t *testing.T) {
@@ -150,11 +150,7 @@ func TestRangeMigrationDoesNotDuplicateLegacyBucketCandidates(t *testing.T) {
 
 func TestRangeCanceledEncoderWaitReleasesMaintenance(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	store.WriteIndexRangePages = true
 	store.WriteEntityRecords = false
@@ -313,11 +309,7 @@ func TestRangePublicationFailuresRetainPreviousCatalog(t *testing.T) {
 
 func TestRangeSplitDeleteReinsertAndPinnedGC(t *testing.T) {
 	ctx := context.Background()
-	objects, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer objects.Close()
+	objects := NewMemoryStore()
 	store := NewTenantStore(objects, "test")
 	store.WriteIndexRangePages = true
 	store.WriteEntityRecords = false

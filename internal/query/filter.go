@@ -12,7 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func requestFilters(request Request) []Filter {
@@ -80,11 +80,8 @@ func requestEntityMatches(request *Request, entity *graph.Entity) bool {
 }
 
 func indexedField(field string) (string, bool) {
-	if field == "labels" {
-		return graph.ReservedLabelsField, true
-	}
 	switch field {
-	case "", "id", "kind", "source", "external_id", "confidence", "source_priority", "created_at", "updated_at":
+	case "", "id", "kind", "labels", "source", "external_id", "confidence", "source_priority", "created_at", "updated_at":
 		return "", false
 	}
 	if strings.HasPrefix(field, "identity.") {
@@ -713,31 +710,56 @@ func containsFold(s, substr string) bool {
 	if substr == "" {
 		return true
 	}
-	// Fast path for ASCII haystack and needle (zero allocations).
 	if isASCIIString(s) && isASCIIString(substr) {
 		if len(substr) > len(s) {
 			return false
 		}
-		first := asciiLower(substr[0])
-		limit := len(s) - len(substr)
-		for i := 0; i <= limit; i++ {
-			if asciiLower(s[i]) != first {
-				continue
-			}
-			matched := true
-			for j := 1; j < len(substr); j++ {
-				if asciiLower(s[i+j]) != asciiLower(substr[j]) {
-					matched = false
-					break
+		// Keep zero-alloc naive scan only for short needles; longer needles use
+		// linear-time strings.Contains over ASCII-lowercased copies to prevent
+		// quadratic O(N*M) CPU DoS bypassing query timeout/cost budgets.
+		if len(substr) <= 32 {
+			first := asciiLower(substr[0])
+			limit := len(s) - len(substr)
+			for i := 0; i <= limit; i++ {
+				if asciiLower(s[i]) != first {
+					continue
+				}
+				matched := true
+				for j := 1; j < len(substr); j++ {
+					if asciiLower(s[i+j]) != asciiLower(substr[j]) {
+						matched = false
+						break
+					}
+				}
+				if matched {
+					return true
 				}
 			}
-			if matched {
-				return true
-			}
+			return false
 		}
-		return false
+		return strings.Contains(asciiLowerString(s), asciiLowerString(substr))
 	}
 	return strings.Contains(strings.ToLower(s), strings.ToLower(substr))
+}
+
+func asciiLowerString(s string) string {
+	var b []byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			if b == nil {
+				b = make([]byte, len(s))
+				copy(b, s[:i])
+			}
+			b[i] = c + ('a' - 'A')
+		} else if b != nil {
+			b[i] = c
+		}
+	}
+	if b == nil {
+		return s
+	}
+	return string(b)
 }
 
 func isASCIIString(s string) bool {

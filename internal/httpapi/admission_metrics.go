@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/observability"
+	"github.com/SamuelSupe/graphdb/v3/internal/observability"
 )
 
 type admissionObservation struct {

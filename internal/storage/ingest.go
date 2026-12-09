@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/SamuelSupe/graphdb/v2/internal/graph"
-	"github.com/SamuelSupe/graphdb/v2/internal/storage/ingest"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/ingest"
 )
 
 func (s *TenantStore) Ingest(ctx context.Context, tenantID string, request IngestRequest) (IngestResult, error) {
@@ -32,7 +32,7 @@ func (s *TenantStore) ingest(ctx context.Context, tenantID string, request Inges
 		return IngestResult{}, err
 	}
 	resumeIngest := func() {}
-	if s.localFileStore() != nil && s.ingestBarrier != nil {
+	if s.ingestBarrier != nil {
 		resume, err := s.pauseLocalIngest(ctx, tenantID)
 		if err != nil {
 			return IngestResult{}, err
@@ -137,16 +137,10 @@ func (s *TenantStore) ingest(ctx context.Context, tenantID string, request Inges
 			result.Conflicts = append(result.Conflicts, ingest.IngestConflicts(request, commitResult.Suppressed)...)
 		}
 	}
-	if indexWork != nil && s.localFileStore() != nil && s.enqueueLocalIngestIndexUpdate(ctx, tenantID, indexWork, true) {
+	if indexWork != nil && s.enqueueLocalIngestIndexUpdate(ctx, tenantID, indexWork, true) {
 		indexWork = nil
 	} else {
 		s.enqueueCommitIndexUpdate(ctx, tenantID, indexWork)
-	}
-	// Standalone direct ingest keeps duplicate requests behind the receipt
-	// write. The next request uses that receipt to decide whether to replay.
-	if s.localFileStore() == nil || s.ReplicationMode || IsReplicatedContext(ctx) {
-		unlock()
-		foregroundLockHeld = false
 	}
 	finished := mutationTime(ctx)
 	metadataErr := s.saveIngestResultMetadata(ctx, tenantID, request, result, started, finished, saveFailures)
@@ -195,6 +189,18 @@ func (s *TenantStore) PersistIngestFailure(
 	started time.Time,
 	finished time.Time,
 ) error {
+	if deleted, err := s.tenantPurgeTombstoneExists(ctx, tenantID); err != nil {
+		return err
+	} else if deleted {
+		return ErrTenantDeleted
+	}
+	if !s.writerFenceBound(ctx, tenantID) {
+		boundCtx, err := s.acquireAndBindWriterFence(ctx, tenantID)
+		if err != nil {
+			return err
+		}
+		ctx = boundCtx
+	}
 	return s.saveIngestBatch(ctx, tenantID, IngestBatchRecord{
 		TenantID:   tenantID,
 		Request:    request,
@@ -212,6 +218,17 @@ func (s *TenantStore) ResolveIngestFailure(
 	finished time.Time,
 ) (IngestResult, error) {
 	request, started := entry.Request, entry.AcceptedAt
+	if deleted, err := s.tenantPurgeTombstoneExists(ctx, tenantID); err != nil {
+		return result, err
+	} else if deleted {
+		return result, nil
+	}
+	if err := s.validateLocalIngestGeneration(ctx, tenantID, normalizedIngestAcceptedGeneration(entry)); err != nil {
+		if errors.Is(err, errIngestGenerationFenced) || errors.Is(err, ErrTenantDeleted) {
+			return result, nil
+		}
+		return result, err
+	}
 	if entry.Prepared != nil {
 		viewCtx, release, err := s.ReadViewContext(ctx, tenantID)
 		if err != nil {
@@ -230,7 +247,7 @@ func (s *TenantStore) ResolveIngestFailure(
 			}
 			return result, err
 		}
-		published, err := s.preparedIngestPublished(ctx, tenantID, *entry.Prepared)
+		published, _, err := s.preparedIngestPublished(ctx, tenantID, *entry.Prepared)
 		if err != nil {
 			return result, err
 		}
@@ -254,6 +271,9 @@ func (s *TenantStore) ResolveIngestFailure(
 		return replayedIngestResult(previous.Result), nil
 	}
 	if err := s.PersistIngestFailure(ctx, tenantID, request, result, started, finished); err != nil {
+		if errors.Is(err, ErrTenantDeleted) || errors.Is(err, errIngestGenerationFenced) {
+			return result, nil
+		}
 		if !errors.Is(err, ErrConflict) &&
 			!errors.Is(err, ErrIngestIdentityConflict) &&
 			!errors.Is(err, ErrIdempotencyConflict) {

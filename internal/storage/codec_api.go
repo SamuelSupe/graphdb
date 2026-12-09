@@ -1,6 +1,6 @@
 package storage
 
-import "github.com/SamuelSupe/graphdb/v2/internal/storage/codec"
+import "github.com/SamuelSupe/graphdb/v3/internal/storage/codec"
 
 type (
 	commitBuild            = codec.CommitBuilder

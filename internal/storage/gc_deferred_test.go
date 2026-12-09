@@ -20,11 +20,7 @@ func (s *gcDeleteCountingStore) Delete(ctx context.Context, key string) error {
 
 func TestGCDeferralRootChangeStillRequiresFreshProof(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	objects := &gcDeleteCountingStore{ObjectStore: files}
 	store := NewTenantStore(objects, "test")
 	key := "test/tenants/tenant-a/commits/orphan.parquet"
@@ -58,11 +54,7 @@ func TestGCDeferralRootChangeStillRequiresFreshProof(t *testing.T) {
 
 func TestGCReadViewBarrierMergeAllowsProgressAfterEarliestReader(t *testing.T) {
 	ctx := context.Background()
-	files, err := OpenFileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
+	files := NewMemoryStore()
 	store := NewTenantStore(files, "test")
 	oldRelease, err := store.PinReadView(ctx, "tenant-a")
 	if err != nil {
@@ -98,8 +90,9 @@ func TestGCReadViewBarrierMergeAllowsProgressAfterEarliestReader(t *testing.T) {
 	if second.checkpoint.ReadViewBarrier.Pending() {
 		t.Fatal("finished view still blocks retries")
 	}
-	files.runtime.mu.Lock()
-	defer files.runtime.mu.Unlock()
+	runtime := store.ensureViewRuntime()
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
 	if len(second.checkpoint.ReadViewBarrier.gate.retired) != 0 {
 		t.Fatal("scheduler hint retained retired file keys after all views finished")
 	}
