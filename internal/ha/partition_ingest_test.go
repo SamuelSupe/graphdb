@@ -508,7 +508,13 @@ func testHAPartitionIngestRecovery(t *testing.T, protocol int) {
 	if err := restored.Restore(ctx, checkpoint.Index, snapshot); err != nil {
 		t.Fatal(err)
 	}
-	stagePrefix := fmt.Sprintf("graphdb/control/graphs/big/%d/inputs/", g.Generation)
+	// An interrupted schema import can leave unrelated, unclaimed stages
+	// until input GC. Check the active WAL input and its actual contents.
+	input := g.Active.Inputs[0]
+	if _, err := restored.partitionStore().Input(ctx, "big", g.Generation, input); err != nil {
+		t.Fatalf("restored snapshot cannot resolve the active ingest input: %v", err)
+	}
+	stagePrefix := fmt.Sprintf("graphdb/control/graphs/big/%d/inputs/%s/", g.Generation, input.Stage)
 	staged, err := files.List(ctx, stagePrefix)
 	expectedStaged := 0
 	if !compact {
@@ -517,7 +523,7 @@ func testHAPartitionIngestRecovery(t *testing.T, protocol int) {
 	if err != nil || len(staged) != expectedStaged {
 		t.Fatalf("unexpected staged input files in restored snapshot: %v %v", staged, err)
 	}
-	t.Logf("active home snapshot: %d compressed bytes, %d staged input objects", len(snapshot), len(staged))
+	t.Logf("active home snapshot: %d compressed bytes, %d staged objects for the active input", len(snapshot), len(staged))
 	pending, err := restored.pendingSnapshot(ctx)
 	if err != nil || len(pending) != 2 {
 		t.Fatalf("snapshot lost accepted work: %d %v", len(pending), err)

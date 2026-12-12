@@ -531,7 +531,7 @@ func TestPublishGraphOversizedSupersedesInFlightLoad(t *testing.T) {
 }
 
 func TestBatchedDeleteLooseReceiptWithPackedReceiptDBDoesNotDeadlock(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	root := t.TempDir()
 	files, err := OpenFileStore(root)
@@ -573,10 +573,15 @@ func TestBatchedDeleteLooseReceiptWithPackedReceiptDBDoesNotDeadlock(t *testing.
 	if _, err := os.Stat(filepath.Join(root, "tenants", "tenant-a", receiptDatabase)); err != nil {
 		t.Fatalf("expected receipts.v1.db to exist before purge: %v", err)
 	}
-	// PurgeTenant deletes loose receipts using gcDeleteBatchKey while receipts.v1.db
-	// still exists; must complete cleanly without self-deadlocking on publicationMu.
-	if _, err := store.PurgeTenant(ctx, "tenant-a", true); err != nil {
+	// Time the batched delete independently of schema and receipt publication.
+	// It must neither deadlock on publicationMu nor leave a pack blocking reuse.
+	purgeCtx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	if _, err := store.PurgeTenant(purgeCtx, "tenant-a", true); err != nil {
 		t.Fatalf("PurgeTenant: %v", err)
+	}
+	if _, err := store.CreateTenant(t.Context(), "tenant-a", TenantCreateOptions{Name: "Replacement"}); err != nil {
+		t.Fatalf("recreate after purge: %v", err)
 	}
 }
 

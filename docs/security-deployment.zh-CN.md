@@ -1,6 +1,6 @@
 # 生产安全边界
 
-适用于 **GGraphDB 2.8.1**；发行资格见[版本验证](release-checklist.md#281-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.8.2**；发行资格见[版本验证](release-checklist.md#282-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
 
 [English](security-deployment.md)
 

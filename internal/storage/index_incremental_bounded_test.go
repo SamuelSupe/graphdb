@@ -251,7 +251,7 @@ func TestBoundedIndexPagesRoundTrip(t *testing.T) {
 			}
 			// Each fresh lookup has cold data caches; a deep page must not load
 			// the earlier physical pages in the same logical bucket.
-			for _, mode := range []string{"point", "batch", "entity_visit", "entity_scan", "out", "in", "both"} {
+			for _, mode := range []string{"point", "batch", "existing", "entity_visit", "entity_scan", "out", "in", "both"} {
 				t.Run(mode, func(t *testing.T) {
 					counted := &countingMetaReadStore{ObjectStore: objects}
 					cold := NewTenantStore(counted, "test")
@@ -271,6 +271,16 @@ func TestBoundedIndexPagesRoundTrip(t *testing.T) {
 							t.Fatalf("batch: %d %v %v", len(values), ok, err)
 						}
 						limit = 2
+					case "existing":
+						// Separate target batches in one query must reuse the range
+						// even when it cannot fit in the shared reader cache.
+						cold.ConfigureIndexObjectCache(IndexObjectCacheConfig{EntityPageCacheMaxBytes: 1})
+						for _, id := range []string{entities[1800].ID, entities[1801].ID} {
+							values, ok, err := q.GetExistingEntities(ctx, []string{id}, []string{"id"})
+							if err != nil || !ok || len(values) != 1 || values[id].ID != id {
+								t.Fatalf("existing: %v %v %v", values, ok, err)
+							}
+						}
 					case "entity_visit":
 						ok, err := q.VisitEntities(ctx, "host", nil, entities[1800].ID, func(e graph.Entity) (bool, error) { count++; return count < 7, nil })
 						if err != nil || !ok || count != 7 {

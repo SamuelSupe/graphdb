@@ -414,47 +414,25 @@ func (s *FileStore) deletePackedReceipt(ctx context.Context, key string, conditi
 	if !ok {
 		return checkCondition(condition, "", false)
 	}
-	dbPath, err := s.path(location.database)
-	if err != nil {
-		return err
-	}
-	if err := s.verifySafeParent(dbPath); err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return checkCondition(condition, "", false)
+	err := s.withReceiptDBForDelete(ctx, location.database, func(bucket *bolt.Bucket) error {
+		name := []byte(location.key)
+		stored := bucket.Get(name)
+		if stored == nil {
+			return ErrNotFound
 		}
-		return err
-	}
-	if info, statErr := os.Lstat(dbPath); os.IsNotExist(statErr) {
-		return checkCondition(condition, "", false)
-	} else if statErr != nil {
-		return statErr
-	} else if !info.Mode().IsRegular() {
-		return ErrReceiptStoreUnavailable
-	}
-	deleted := false
-	err = s.withReceiptDB(ctx, location.database, true, func(db *bolt.DB) error {
-		return db.Update(func(tx *bolt.Tx) error {
-			bucket := tx.Bucket(receiptBucket)
-			if bucket == nil {
-				return checkCondition(condition, "", false)
-			}
-			name := []byte(location.key)
-			stored := bucket.Get(name)
-			etag := ""
-			if stored != nil && condition.IfMatch != "" {
-				etag = sha256Hex(stored)
-			}
-			if err := checkCondition(condition, etag, stored != nil); err != nil {
-				return err
-			}
-			if stored == nil {
-				return nil
-			}
-			deleted = true
-			return bucket.Delete(name)
-		})
+		etag := ""
+		if condition.IfMatch != "" {
+			etag = sha256Hex(stored)
+		}
+		if err := checkCondition(condition, etag, true); err != nil {
+			return err
+		}
+		return bucket.Delete(name)
 	})
-	if err == nil && deleted {
+	if errors.Is(err, ErrNotFound) {
+		return checkCondition(condition, "", false)
+	}
+	if err == nil {
 		s.changed(location.database, "", false)
 		s.changed(key, "", true)
 	}
@@ -490,55 +468,38 @@ func (s *FileStore) deletePackedReceiptsBatch(ctx context.Context, database stri
 		return nil, nil, err
 	}
 	defer unlock()
-	dbPath, err := s.path(database)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := s.verifySafeParent(dbPath); err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil, nil, nil
+	err = s.withReceiptDBForDelete(ctx, database, func(bucket *bolt.Bucket) error {
+		for _, item := range items {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			loc, ok := s.receipt(item.key)
+			if !ok || loc.database != database {
+				continue
+			}
+			name := []byte(loc.key)
+			stored := bucket.Get(name)
+			if stored == nil {
+				continue
+			}
+			if item.etag != "" && sha256Hex(stored) != item.etag {
+				conflicts = append(conflicts, item.key)
+				continue
+			}
+			if err := bucket.Delete(name); err != nil {
+				return err
+			}
+			deleted = append(deleted, item.key)
 		}
-		return nil, nil, err
-	}
-	if info, statErr := os.Lstat(dbPath); os.IsNotExist(statErr) {
-		return nil, nil, nil
-	} else if statErr != nil {
-		return nil, nil, statErr
-	} else if !info.Mode().IsRegular() {
-		return nil, nil, ErrReceiptStoreUnavailable
-	}
-	err = s.withReceiptDB(ctx, database, true, func(db *bolt.DB) error {
-		return db.Update(func(tx *bolt.Tx) error {
-			bucket := tx.Bucket(receiptBucket)
-			if bucket == nil {
-				return nil
-			}
-			for _, item := range items {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				loc, ok := s.receipt(item.key)
-				if !ok || loc.database != database {
-					continue
-				}
-				name := []byte(loc.key)
-				stored := bucket.Get(name)
-				if stored == nil {
-					continue
-				}
-				if item.etag != "" && sha256Hex(stored) != item.etag {
-					conflicts = append(conflicts, item.key)
-					continue
-				}
-				if err := bucket.Delete(name); err != nil {
-					return err
-				}
-				deleted = append(deleted, item.key)
-			}
-			return nil
-		})
+		if len(deleted) == 0 {
+			return ErrNotFound
+		}
+		return nil
 	})
-	if err == nil && len(deleted) > 0 {
+	if errors.Is(err, ErrNotFound) {
+		return nil, conflicts, nil
+	}
+	if err == nil {
 		s.changed(database, "", false)
 		for _, key := range deleted {
 			s.changed(key, "", true)

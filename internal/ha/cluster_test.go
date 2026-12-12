@@ -2932,7 +2932,11 @@ func TestHASlowNetworkReadCannotRetainControlBarrier(t *testing.T) {
 	group := newTestCluster(t, false)
 	leader := group.leader(-1)
 	group.mustRequest(leader, "POST", "/v1/tenants", `{"tenant_id":"tenant-a"}`, http.StatusOK)
-	entered, finished := make(chan struct{}), make(chan error, 1)
+	type writeResult struct {
+		at  time.Time
+		err error
+	}
+	entered, finished := make(chan struct{}), make(chan writeResult, 1)
 	extendDeadline := make(chan error, 1)
 	api := &httpapi.Server{Store: group.nodes[leader].store, Mode: "all", Cluster: controlledReadGate{
 		Cluster: group.nodes[leader].cluster,
@@ -2946,7 +2950,7 @@ func TestHASlowNetworkReadCannotRetainControlBarrier(t *testing.T) {
 			_ = controller.Flush()
 			close(entered)
 			_, err := w.Write(bytes.Repeat([]byte("x"), 32<<20))
-			finished <- err
+			finished <- writeResult{at: time.Now(), err: err}
 		}),
 	}}
 	server := httptest.NewServer(api.Handler())
@@ -2972,11 +2976,17 @@ func TestHASlowNetworkReadCannotRetainControlBarrier(t *testing.T) {
 		t.Fatal("fixture did not retain a blocked socket write")
 	case <-time.After(50 * time.Millisecond):
 	}
-	group.mustRequest(leader, "POST", "/v1/tenants", `{"tenant_id":"tenant-b"}`, http.StatusOK, 3*time.Second)
+	// Bound the blocked write itself. After the read barrier drains, Raft
+	// still needs time to apply the tenant creation and acknowledge it.
+	started := time.Now()
+	group.mustRequest(leader, "POST", "/v1/tenants", `{"tenant_id":"tenant-b"}`, http.StatusOK)
 	select {
-	case err := <-finished:
-		if err == nil {
+	case result := <-finished:
+		if result.err == nil {
 			t.Fatal("blocked stream wrote its full response")
+		}
+		if elapsed := result.at.Sub(started); elapsed > 3*time.Second {
+			t.Fatalf("revoked socket writer took %s to release", elapsed)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("revoked socket writer did not release")

@@ -145,6 +145,13 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 			}
 			return s.runCommitIndexUpdate(ctx, tenantID, work)
 		}()
+		// Keep only the size of the failed version across backoff. Small
+		// cold retries can then share capacity without retaining their graph.
+		var retry indexRebuildRequest
+		if indexErr != nil && work.after != nil {
+			retry.estimatedVersion = work.version
+			retry.graphBytes = maintenanceGraphBytes(work.after)
+		}
 		work = nil
 		// Retry recognized transient failures after releasing the old view,
 		// reservation and queue position. Capture a fresh head in publication
@@ -156,7 +163,7 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 				return
 			}
 			s.recordMaintenance("index_retry", started)
-			_, indexErr = s.rebuildIndexes(runCtx, tenantID, false)
+			_, indexErr = s.rebuildIndexes(runCtx, tenantID, retry)
 		}
 	}()
 	return true

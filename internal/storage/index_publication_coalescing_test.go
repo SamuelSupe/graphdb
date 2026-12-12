@@ -148,9 +148,14 @@ func TestSupersededIndexUpdateSkipsBuildAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	work := &commitIndexUpdate{version: 1, baseVersion: 0, before: graph.New(), after: graph.New()}
-	store.enqueueCommitIndexUpdate(ctx, "tenant-a", work)
-	if err := store.runCommitIndexUpdate(ctx, "tenant-a", work); err != nil {
-		t.Fatalf("superseded work waited for build resources: %v", err)
+	for _, work := range []*commitIndexUpdate{
+		{version: 1, baseVersion: 0, before: graph.New(), after: graph.New()},
+		// A queued retry may be overtaken by the preceding publication.
+		{version: 1, baseVersion: 1, after: graph.New(), rebuild: true, onlineRebuild: true},
+	} {
+		store.enqueueCommitIndexUpdate(ctx, "tenant-a", work)
+		if err := store.runCommitIndexUpdate(ctx, "tenant-a", work); err != nil {
+			t.Fatalf("superseded work (rebuild=%v) waited for build resources: %v", work.rebuild, err)
+		}
 	}
 }

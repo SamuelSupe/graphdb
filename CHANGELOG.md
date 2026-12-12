@@ -3,6 +3,18 @@
 All notable GGraphDB changes are recorded here. Versions follow semantic
 versioning; release tags and binaries expose the exact build commit and date.
 
+## [2.8.2] - 2026-12-12
+
+- Read only the entity ranges needed for distinct-neighbor pages and counts.
+  Reuse validated pages across batches and use bounded allocation hints for
+  local Parquet decoding.
+- Skip background index retries when a previous publication has caught up.
+  Reserve maintenance memory before cold replay, sharing capacity for small
+  graphs when the size estimate still matches the current version.
+- Prevent concurrent receipt cleanup from recreating a deleted tenant database.
+  Avoid committing empty receipt deletions and reject attempts to reopen a
+  tenant while an interrupted purge is still in progress.
+
 ## [2.8.1] - 2026-12-08
 
 - Recover eligible pre-2.7 untagged commit history only when legacy replay matches

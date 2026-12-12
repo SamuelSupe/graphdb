@@ -1,6 +1,6 @@
 # Tasks And Maintenance
 
-Applies to **GGraphDB 2.8.1**; see [release validation](../release-checklist.md#281-qualification) and [version boundaries](../naming-and-compatibility.md).
+Applies to **GGraphDB 2.8.2**; see [release validation](../release-checklist.md#282-qualification) and [version boundaries](../naming-and-compatibility.md).
 
 [中文](tasks-maintenance.zh-CN.md)
 

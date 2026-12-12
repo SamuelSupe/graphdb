@@ -153,13 +153,22 @@ type IndexCatalog struct {
 func (s *TenantStore) RebuildIndexes(ctx context.Context, tenantID string) (IndexCatalog, error) {
 	ctx = s.withBuildOpts(ctx, func(opts *IndexBuildOpts) {
 		opts.AdjacencyEnabled = true
+		// Only an explicit rebuild must rewrite an up-to-date catalog.
+		// Retries share its publication queue, but can be overtaken by a repair.
+		opts.ExplicitOnlineRebuild = true
 	})
-	return s.rebuildIndexes(ctx, tenantID, true)
+	return s.rebuildIndexes(ctx, tenantID, indexRebuildRequest{createCatalog: true})
+}
+
+type indexRebuildRequest struct {
+	createCatalog    bool
+	estimatedVersion int64
+	graphBytes       int64
 }
 
 // Only explicit maintenance may create the first catalog or opt existing
 // buckets into the adjacency format.
-func (s *TenantStore) rebuildIndexes(ctx context.Context, tenantID string, createCatalog bool) (IndexCatalog, error) {
+func (s *TenantStore) rebuildIndexes(ctx context.Context, tenantID string, request indexRebuildRequest) (IndexCatalog, error) {
 	if err := ValidateTenantID(tenantID); err != nil {
 		return IndexCatalog{}, err
 	}
@@ -171,7 +180,7 @@ func (s *TenantStore) rebuildIndexes(ctx context.Context, tenantID string, creat
 		return IndexCatalog{}, err
 	}
 	defer releaseView()
-	if !createCatalog {
+	if !request.createCatalog {
 		// A retry captures a fresh view after releasing the failed update.
 		// Its tenant may never have had a catalog, or restore may have removed it.
 		if _, err := s.getIndexCatalogVersionForWrite(ctx, tenantID); err != nil {
@@ -179,12 +188,12 @@ func (s *TenantStore) rebuildIndexes(ctx context.Context, tenantID string, creat
 		}
 	}
 	if s.localFileStore() != nil && !s.ReplicationMode && !IsReplicatedContext(ctx) {
-		return s.rebuildLocalIndexes(ctx, tenantID)
+		return s.rebuildLocalIndexes(ctx, tenantID, request)
 	}
 	return s.rebuildIndexesWithView(ctx, tenantID)
 }
 
-func (s *TenantStore) rebuildLocalIndexes(ctx context.Context, tenantID string) (IndexCatalog, error) {
+func (s *TenantStore) rebuildLocalIndexes(ctx context.Context, tenantID string, request indexRebuildRequest) (IndexCatalog, error) {
 	unlock, err := s.lockTenantForeground(ctx, tenantID)
 	if err != nil {
 		return IndexCatalog{}, err
@@ -198,13 +207,37 @@ func (s *TenantStore) rebuildLocalIndexes(ctx context.Context, tenantID string) 
 		if err := s.EnsureTenantWritable(boundCtx, tenantID); err != nil {
 			return nil, ctx, err
 		}
-		loaded, err := s.loadForWriteLocked(boundCtx, tenantID)
-		if err != nil {
-			return nil, ctx, err
+		work := &commitIndexUpdate{rebuild: true, onlineRebuild: true}
+		if request.createCatalog {
+			loaded, err := s.loadForWriteLocked(boundCtx, tenantID)
+			if err != nil {
+				return nil, ctx, err
+			}
+			work.after, work.version = loaded.Graph, loaded.Manifest.Version
+		} else {
+			// A foreground commit may have repaired the catalog during backoff.
+			head, meta, err := s.getManifest(boundCtx, tenantID)
+			if err != nil {
+				return nil, ctx, err
+			}
+			published, err := s.getIndexCatalogVersionForWrite(boundCtx, tenantID)
+			if err != nil || published >= head.Version {
+				return nil, boundCtx, err
+			}
+			// The read view pins this exact head. On a cache miss, defer replay
+			// until the preceding publication has had a chance to cover it.
+			work.manifest, work.version = head, head.Version
+			if cached, ok := s.getWriteCache(tenantID); ok && sameManifestReadSet(cached.Manifest, head) {
+				work.after = cached.Graph
+			} else if cached, ok := s.readerGraphForWrite(tenantID, head, meta); ok {
+				work.after = cached.Graph
+			} else if request.estimatedVersion == head.Version {
+				work.graphEstimateBytes = request.graphBytes
+			}
 		}
 		// Serialize catalog publication with incremental updates, while later
 		// graph commits remain free to publish and queue behind this rebuild.
-		work := &commitIndexUpdate{before: loaded.Graph, after: loaded.Graph, baseVersion: loaded.Manifest.Version, version: loaded.Manifest.Version, rebuild: true, onlineRebuild: true}
+		work.baseVersion = work.version
 		s.enqueueCommitIndexUpdate(boundCtx, tenantID, work)
 		return work, boundCtx, nil
 	}()

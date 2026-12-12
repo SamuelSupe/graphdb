@@ -236,9 +236,18 @@ func TestBatchLookupConcurrencyAndLocalEntityPageBudget(t *testing.T) {
 	if got := parquetio.BatchLookupConcurrency(ctx, 16); got != 2 {
 		t.Fatalf("limit=4 batch lookup concurrency = %d, want 2", got)
 	}
+	// Three slots allow two data pages to progress. Rounding the ordinary
+	// batch allowance down to one must not serialize a cold existence scan.
+	ConfigureParquetDecodeMaxConcurrent(3)
+	if got := parquetio.ExistenceLookupConcurrency(16); got != 2 {
+		t.Fatalf("limit=3 existence lookup concurrency = %d, want 2", got)
+	}
 	ConfigureParquetDecodeMaxConcurrent(2)
 	if got := parquetio.BatchLookupConcurrency(ctx, 16); got != 1 {
 		t.Fatalf("limit=2 batch lookup concurrency = %d, want 1", got)
+	}
+	if got := parquetio.ExistenceLookupConcurrency(16); got != 1 {
+		t.Fatalf("limit=2 existence lookup concurrency = %d, want a single data reader", got)
 	}
 
 	files, err := OpenFileStore(t.TempDir())

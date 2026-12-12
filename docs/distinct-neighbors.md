@@ -94,6 +94,14 @@ no partial response is labeled complete.
 ## Implementation and compatibility
 
 The lazy path visits outgoing adjacency and batches target identity checks.
+It groups IDs by physical page, routes range-paged IDs to their covering
+ranges, and searches the sorted entities on each page. Batches in one query
+reuse the same validated pages even if the shared reader cache evicts them.
+On a cold lookup, one additional page read can overlap content validation
+when at least two data slots are available. All decodes still share the
+process limit and its reservation for control metadata. Local reads use
+the catalog count to size the entity slice and validate the decoded page
+against the catalog as before.
 `EntityExistingBatchLookup` distinguishes proven absence from unavailable or
 unreadable entity pages, supports current and legacy shard IDs, and preserves
 the all-IDs-required semantics of the existing `GetEntities` method. The
@@ -102,13 +110,15 @@ Missing/unusable indexes may use the server's ordinary materialized fallback;
 Kodo never downloads all graph edges or replays edge cursors to produce a page.
 
 Counts still require visiting the selected parents' candidate edges and
-identities. Their memory and cost are proportional to this selected collection,
-not the response page size. The existing cost limit prevents unbounded work.
+identities. Query memory depends on the distinct IDs, per-parent membership
+sets and decoded pages touched. A small response can still touch many pages.
+The cost limit bounds logical work. The number of decoded bytes depends on
+the size and layout of the pages.
 Profiles expose `distinct-neighbor-targets`, `distinct-neighbor-existence`, and
 `distinct-neighbor-page`; scanned stats count examined edges. Object page
 caches and decoded pages can contain other entities in the same shard.
 
-GGraphDB 2.8.1 introduces these operations. Upgrade the server before enabling
+GGraphDB 2.8.1 introduced these operations. Upgrade the server before enabling
 dependent Kodo endpoints. Existing Go SDK
 `QueryRequest`/`QueryResponse` JSON types can call it without a dependency
 replacement; the server must advertise `neighbors_contract:1` on successful

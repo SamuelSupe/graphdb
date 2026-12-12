@@ -68,6 +68,13 @@ func (s *TenantStore) publishLocalTenantLifecycle(ctx context.Context, tenantID 
 			return TenantInfo{}, err
 		}
 		if configured && metadata.Status != TenantStatusDeleted && metadata.Status != TenantStatusInitializing {
+			// An interrupted forced purge may leave the old active metadata
+			// on a page that has not been deleted yet.
+			if purged, err := s.tenantPurgeTombstoneExists(ctx, tenantID); err != nil {
+				return TenantInfo{}, err
+			} else if purged {
+				return TenantInfo{}, ErrTenantDeleted
+			}
 			if err := s.addTenantToRegistry(ctx, tenantID); err != nil {
 				return TenantInfo{}, err
 			}

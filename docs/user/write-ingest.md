@@ -1,6 +1,6 @@
 # Write And Ingest
 
-Applies to **GGraphDB 2.8.1**; see [release validation](../release-checklist.md#281-qualification) and [version boundaries](../naming-and-compatibility.md).
+Applies to **GGraphDB 2.8.2**; see [release validation](../release-checklist.md#282-qualification) and [version boundaries](../naming-and-compatibility.md).
 
 [中文](write-ingest.zh-CN.md)
 
@@ -645,9 +645,16 @@ cohorts retain their original atomic publication and are never split.
 Background index publication makes at most three attempts, including the initial
 update. Only object-store-unavailable, CAS-conflict and operation-deadline errors
 are retried. Each retry releases the old read view, build/memory reservation and
-queue position before backoff, then captures the current head in a fresh ordered
-rebuild under the original writer fence. The eight-worker limit includes retrying
-workers so retries cannot create an unbounded background queue. Permanent failures
+queue position before backoff. It then checks the current head under the original
+writer fence. If another update has already caught up, the retry skips graph
+loading and publication. Otherwise it queues an ordered rebuild of the pinned
+head. On a cache miss it waits for the preceding publication and rechecks the
+catalog outside the tenant write lock. Before replay it reserves maintenance
+memory. A retry for the same graph version can reuse its size estimate and
+share capacity with other tenants. Without a matching estimate, the retry
+reserves the full budget because a newer graph may be larger. An explicit
+rebuild can still replace a catalog at the same version. The eight-worker limit
+includes retrying workers to bound the background queue. Permanent failures
 and exhausted retries leave index health stale and eligible for automatic
 maintenance or an explicit rebuild. Published graph commits remain durable.
 Joined and predecessor waits honor cancellation; a canceled queue entry still

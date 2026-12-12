@@ -875,25 +875,29 @@ func TestLocalIngestByteBudgetFallsBackAfterPublishing(t *testing.T) {
 }
 
 func TestLocalIngestBoundsBackgroundIndexWorkAcrossTenants(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	files, err := OpenFileStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { files.Close() })
 	store := NewTenantStore(files, "test")
+	t.Cleanup(func() { store.ShutdownTasks(context.Background()) })
 	store.WriteEntityRecords = false
 	var objects ObjectStore = files
 	blocked := make([]*blockOncePutStore, maxBackgroundIndexUpdates+1)
 	resumes := make([]func(), len(blocked))
+	// Preparing nine independent catalogs can exhaust the entire capacity
+	// test deadline before the first background job has even been submitted.
 	for i := range blocked {
 		tenant := fmt.Sprintf("tenant-%d", i)
-		if _, err := store.Commit(ctx, tenant, indexMutations(), CommitOptions{}); err != nil {
-			t.Fatal(err)
+		setupCtx, stopSetup := context.WithTimeout(t.Context(), 15*time.Second)
+		_, err := store.Commit(setupCtx, tenant, indexMutations(), CommitOptions{})
+		if err == nil {
+			_, err = store.RebuildIndexes(setupCtx, tenant)
 		}
-		if _, err := store.RebuildIndexes(ctx, tenant); err != nil {
-			t.Fatal(err)
+		stopSetup()
+		if err != nil {
+			t.Fatalf("prepare %s: %v", tenant, err)
 		}
 		blocked[i] = &blockOncePutStore{ObjectStore: objects, substring: "/tenants/" + tenant + "/indexes/parquet/", paused: make(chan struct{}), resume: make(chan struct{})}
 		objects = blocked[i]
@@ -901,18 +905,25 @@ func TestLocalIngestBoundsBackgroundIndexWorkAcrossTenants(t *testing.T) {
 		t.Cleanup(resumes[i])
 	}
 	store.Objects = objects
+	fillCtx, stopFill := context.WithTimeout(t.Context(), 30*time.Second)
+	defer stopFill()
 	for i := 0; i < maxBackgroundIndexUpdates; i++ {
-		if _, err := store.Ingest(ctx, fmt.Sprintf("tenant-%d", i), ingestEntityRequest("batch", "host:new")); err != nil {
+		if _, err := store.Ingest(fillCtx, fmt.Sprintf("tenant-%d", i), ingestEntityRequest("batch", "host:new")); err != nil {
 			t.Fatal(err)
 		}
 		if i < 2 {
 			select {
 			case <-blocked[i].paused:
-			case <-ctx.Done():
+			case <-fillCtx.Done():
 				t.Fatal("background index did not start")
 			}
 		}
 	}
+	// The ninth caller has its own deadline. The eight accepted jobs must
+	// keep their slots even after the submitting requests have ended.
+	stopFill()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
 	tenant := fmt.Sprintf("tenant-%d", maxBackgroundIndexUpdates)
 	completed := make(chan error, 1)
 	go func() {

@@ -4,6 +4,20 @@ Complete this checklist against the exact candidate binary and retained evidence
 A passing short test does not establish a performance claim. This is the default
 checklist. Check the release-specific evidence for completed items.
 
+## 2.8.2 qualification
+
+The [tag workflow](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml?query=branch%3Av2.8.2)
+runs the Go race suite, SDK and API checks, direct and WAL recovery, backup and
+restore, gateway checks, and standalone and Raft mixed workloads. It tests the
+packaged Linux AMD64 and ARM64 binaries on their respective architectures.
+See the [full archive](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.2)
+for reports under `release/evidence/`. The Raft and sharding fixtures use
+separate containers on one host.
+
+Regression tests cover range-aware neighbor lookups, catalog repair during
+retry backoff, maintenance memory admission before replay, concurrent receipt
+cleanup and tenant recreation after an interrupted purge.
+
 ## 2.8.1 qualification
 
 The [tag workflow](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml?query=branch%3Av2.8.1)

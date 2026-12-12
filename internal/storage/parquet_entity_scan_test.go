@@ -226,7 +226,9 @@ func TestDecodeParquetEntityPageReadsPackedShardAcrossRowGroups(t *testing.T) {
 func TestDecodeParquetEntityPageKeepsLegacyEmptyShardRows(t *testing.T) {
 	ctx := context.Background()
 	ids, shard := parquetEntityIDsInShard(t, "system:legacy-empty-shard", 2, "")
-	entities := []graph.Entity{parquetShardTestEntity(ids[0]), parquetShardTestEntity(ids[1])}
+	// The catalog count is only a sizing hint. Legacy rows can also be out
+	// of order, but page lookups always require complete entities in ID order.
+	entities := []graph.Entity{parquetShardTestEntity(ids[1]), parquetShardTestEntity(ids[0])}
 	data, err := marshalParquetEntityPage(ctx, EntityPageData{
 		TenantID: "tenant-a",
 		Shard:    "",
@@ -236,16 +238,18 @@ func TestDecodeParquetEntityPageKeepsLegacyEmptyShardRows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal legacy page: %v", err)
 	}
-	decoded, err := decodeParquetEntityPage(ctx, data, "tenant-a", shard, 1)
-	if err != nil {
-		t.Fatalf("decode legacy page: %v", err)
-	}
-	if len(decoded.Entities) != len(entities) {
-		t.Fatalf("decoded legacy entities = %d, want %d", len(decoded.Entities), len(entities))
-	}
-	for _, entity := range decoded.Entities {
-		if got := entity.Fields["field-3"]; got != entity.ID+":value-3" {
-			t.Fatalf("decoded legacy entity %q field-3 = %#v, want complete field value", entity.ID, got)
+	for _, hint := range []int{0, 1, 2, 3} {
+		decoded, err := decodeParquetEntityPageWithCount(ctx, bytes.NewReader(data), "tenant-a", shard, 1, hint)
+		if err != nil {
+			t.Fatalf("hint %d: decode legacy page: %v", hint, err)
+		}
+		if len(decoded.Entities) != len(ids) {
+			t.Fatalf("hint %d: decoded %d legacy entities, want %d", hint, len(decoded.Entities), len(ids))
+		}
+		for i, entity := range decoded.Entities {
+			if entity.ID != ids[i] || entity.Fields["field-3"] != ids[i]+":value-3" {
+				t.Fatalf("hint %d: got %+v at position %d, want complete entity %q", hint, entity, i, ids[i])
+			}
 		}
 	}
 }

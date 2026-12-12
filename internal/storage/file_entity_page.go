@@ -32,7 +32,7 @@ func (s *TenantStore) loadLocalEntityPage(ctx context.Context, tenantID string, 
 			return loaded, nil
 		}
 	}
-	loaded.page, err = decodeParquetEntityPageReader(ctx, reader.source, tenantID, spec.Shard, 0)
+	loaded.page, err = decodeParquetEntityPageWithCount(ctx, reader.source, tenantID, spec.Shard, 0, spec.EntityCount)
 	return loaded, err
 }
 

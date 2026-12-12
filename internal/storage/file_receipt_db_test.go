@@ -9,9 +9,63 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	bolt "go.etcd.io/bbolt"
 )
+
+func TestReceiptDeleteQueuedBehindPurgeDoesNotRecreateDatabase(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		files, err := OpenFileStore(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer files.Close()
+		ctx := context.Background()
+		if err := files.EnableLocalReceiptPacking(ctx, "graphdb"); err != nil {
+			t.Fatal(err)
+		}
+		key := "graphdb/tenants/hot/ingest/agent/batches/collector/one.parquet"
+		database := "graphdb/tenants/hot/" + receiptDatabase
+		if err := files.Put(ctx, key, []byte("outcome")); err != nil {
+			t.Fatal(err)
+		}
+
+		// Queue the physical unlink first, while the pack still exists for
+		// both a conditional receipt delete and a GC batch to observe.
+		unlock := files.lockObject(database)
+		purged := make(chan error, 1)
+		go func() { purged <- files.Delete(ctx, database) }()
+		synctest.Wait()
+		single := make(chan error, 1)
+		go func() {
+			single <- files.DeleteConditional(ctx, key, PutCondition{IfMatch: sha256Hex([]byte("outcome"))})
+		}()
+		batch := make(chan error, 1)
+		go func() {
+			deleted, conflicts, err := files.deletePackedReceiptsBatch(ctx, database, []packedReceiptDeleteItem{{key: key}})
+			if len(deleted)+len(conflicts) != 0 {
+				t.Errorf("GC reported purged records: deleted=%v conflicts=%v", deleted, conflicts)
+			}
+			batch <- err
+		}()
+		synctest.Wait()
+		unlock()
+		if err := <-purged; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-single; !errors.Is(err, ErrConflict) {
+			t.Fatalf("conditional delete after purge: %v", err)
+		}
+		if err := <-batch; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(filepath.Join(root, database)); !os.IsNotExist(err) {
+			t.Fatalf("receipt database recreated after purge: %v", err)
+		}
+	})
+}
 
 func TestReceiptHandleEvictionAllowsConcurrentReopens(t *testing.T) {
 	ctx := context.Background()

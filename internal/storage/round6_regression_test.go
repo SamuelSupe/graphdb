@@ -322,6 +322,20 @@ func TestRound6FileStoreReceiptDBConditionalCASUsesSnapshotETag(t *testing.T) {
 		t.Fatalf("expected existing receipt DB with non-empty ETag, got %+v", meta)
 	}
 
+	// Deleting an absent receipt or skipping a replaced batch must not
+	// invalidate the physical snapshot used by a concurrent CAS.
+	missing := store.ingestBatchKey(tenant, "s1", "c1", "missing")
+	if err := fs.Delete(ctx, missing); err != nil {
+		t.Fatal(err)
+	}
+	key := store.ingestBatchKey(tenant, "s1", "c1", "b1")
+	deleted, conflicts, err := fs.deletePackedReceiptsBatch(ctx, dbKey, []packedReceiptDeleteItem{
+		{key: missing}, {key: key, etag: "stale"},
+	})
+	if err != nil || len(deleted) != 0 || len(conflicts) != 1 || conflicts[0] != key {
+		t.Fatalf("no-op GC: deleted=%v conflicts=%v err=%v", deleted, conflicts, err)
+	}
+
 	// Wrong IfMatch must fail with ErrConflict.
 	if _, err := fs.PutConditional(ctx, dbKey, snapshotData, PutCondition{IfMatch: "deadbeef"}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("expected ErrConflict for wrong PutConditional IfMatch, got %v", err)

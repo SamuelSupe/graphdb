@@ -2,7 +2,7 @@
 
 [中文](local-disk.zh-CN.md)
 
-Applies to **GGraphDB 2.8.1**; see [release validation](release-checklist.md#281-qualification) and [version boundaries](naming-and-compatibility.md).
+Applies to **GGraphDB 2.8.2**; see [release validation](release-checklist.md#282-qualification) and [version boundaries](naming-and-compatibility.md).
 
 The default standalone deployment runs one process with concurrent tenant workloads. The process owns
 `GRAPHDB_DATA_DIR`; graph data, control metadata, background tasks and backups are
@@ -383,9 +383,19 @@ initial generation. Concurrent tasks reuse an active task only with identical
 parameters; conflicting parameters return a conflict instead of silently using
 a different restore or backup.
 
+On a standalone server, purge removes both loose receipts and the tenant's
+`receipts.v1.db`. Concurrent receipt cleanup cannot recreate a pack after purge
+has removed it. If no packed record qualifies for deletion, cleanup preserves
+the database snapshot ETag and avoids committing an empty transaction.
+An interrupted purge blocks creation under the same ID even when the old
+metadata still says active. Resume the purge before creating the replacement.
+If a purge on an older build left an empty pack that blocks
+recreation, verify the tenant is still purged and retry the purge before
+reusing the tenant ID. Do not remove receipt files by hand.
+
 ## Validation and performance
 
-See the [current release checks](release-checklist.md#281-qualification) for the workflow and evidence for the packaged binary. Historical [2.1.2 validation](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.1.2.md) and [write-tail measurements](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-write-tail.md) describe that older build. Its 30-minute run was stopped by explicit release decision and is not a pass; that historical waiver does not apply to the current release gates.
+See the [current release checks](release-checklist.md#282-qualification) for the workflow and evidence for the packaged binary. Historical [2.1.2 validation](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.1.2.md) and [write-tail measurements](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-write-tail.md) describe that older build. Its 30-minute run was stopped by explicit release decision and is not a pass; that historical waiver does not apply to the current release gates.
 The [2.0 report](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-v2.0.md) and earlier reports below are historical.
 
 Start performance work with one representative comparison and repeat only to
@@ -519,9 +529,16 @@ cohorts retain their original atomic publication and are never split.
 Background index publication makes at most three attempts, including the initial
 update. Only object-store-unavailable, CAS-conflict and operation-deadline errors
 are retried. Each retry releases the old read view, build/memory reservation and
-queue position before backoff, then captures the current head in a fresh ordered
-rebuild under the original writer fence. The eight-worker limit includes retrying
-workers so retries cannot create an unbounded background queue. Permanent failures
+queue position before backoff. It then checks the current head under the original
+writer fence. If another update has already caught up, the retry skips graph
+loading and publication. Otherwise it queues an ordered rebuild of the pinned
+head. On a cache miss it waits for the preceding publication and rechecks the
+catalog outside the tenant write lock. Before replay it reserves maintenance
+memory. A retry for the same graph version can reuse its size estimate and
+share capacity with other tenants. Without a matching estimate, the retry
+reserves the full budget because a newer graph may be larger. An explicit
+rebuild can still replace a catalog at the same version. The eight-worker limit
+includes retrying workers to bound the background queue. Permanent failures
 and exhausted retries leave index health stale and eligible for automatic
 maintenance or an explicit rebuild. Published graph commits remain durable.
 Joined and predecessor waits honor cancellation; a canceled queue entry still

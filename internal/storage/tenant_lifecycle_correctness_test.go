@@ -123,6 +123,34 @@ func TestMissingTenantMetadataHonorsPurgePhase(t *testing.T) {
 	}
 }
 
+func TestLocalCreateRejectsInterruptedPurgeWithActiveMetadata(t *testing.T) {
+	ctx := t.Context()
+	files, err := OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	store := NewTenantStore(files, "test")
+	defer store.ShutdownTasks(ctx)
+	if _, err := store.CreateTenant(ctx, "tenant-a", TenantCreateOptions{Name: "old"}); err != nil {
+		t.Fatal(err)
+	}
+	// A forced purge can stop before the page containing active metadata.
+	if _, _, err := store.beginTenantPurge(ctx, "tenant-a", false); err != nil {
+		t.Fatal(err)
+	}
+	replacement := TenantCreateOptions{Name: "replacement"}
+	if _, err := store.CreateTenant(ctx, "tenant-a", replacement); !errors.Is(err, ErrTenantDeleted) {
+		t.Fatalf("create during interrupted purge: %v", err)
+	}
+	if _, err := store.PurgeTenant(ctx, "tenant-a", true); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := store.CreateTenant(ctx, "tenant-a", replacement); err != nil || info.Name != replacement.Name {
+		t.Fatalf("recreate after completing purge: name=%q err=%v", info.Name, err)
+	}
+}
+
 func TestTenantDisableWaitsForPublishingCommit(t *testing.T) {
 	ctx := context.Background()
 	objects := newBlockingManifestStore(NewMemoryStore())

@@ -29,7 +29,7 @@ type commitIndexUpdate struct {
 	deferredEntities   map[string]graph.Entity
 	deferredEdges      map[string]graph.Edge
 	deferredBytes      int64
-	deferredGraphBytes int64
+	graphEstimateBytes int64
 	manifest           Manifest
 	fence              writerFenceRef
 	waitFor            <-chan struct{}
@@ -176,6 +176,31 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 		defer release()
 		ctx = trace.ContextWithSpan(buildCtx, trace.SpanFromContext(ctx))
 	}
+	if work.onlineRebuild && work.after == nil {
+		// A cold retry queued only its pinned manifest. The previous update
+		// can now be current, or a later commit can already own the live head.
+		published, err := s.getIndexCatalogVersionForWrite(ctx, tenantID)
+		if err != nil || published >= work.version {
+			return err
+		}
+		// A newer manifest may represent a much larger graph and carries
+		// no size. Only a retry without a matching estimate must run alone.
+		bytes := work.graphEstimateBytes
+		if bytes == 0 {
+			bytes = s.backgroundIndexByteLimit()
+		}
+		buildCtx, release, err := s.admitMaintenance(ctx, bytes)
+		if err != nil {
+			return err
+		}
+		defer release()
+		loaded, err := s.loadManifestGraph(buildCtx, tenantID, work.manifest, ObjectMeta{})
+		if err != nil {
+			return err
+		}
+		work.after = loaded.Graph
+		ctx = buildCtx
+	}
 	if work.deferred {
 		// The predecessor or online maintenance may have created the tenant's
 		// first catalog. Check after both waits, before reserving build memory
@@ -199,7 +224,7 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 				s.indexUpdateMu.Unlock()
 				return ctx.Err()
 			}
-			estimatedBytes := addWriteCacheBytes(work.deferredGraphBytes, work.deferredBytes)
+			estimatedBytes := addWriteCacheBytes(work.graphEstimateBytes, work.deferredBytes)
 			s.indexUpdateMu.Unlock()
 			buildCtx, releaseMemory, err := s.admitMaintenance(buildCtx, estimatedBytes)
 			if err != nil {
@@ -211,7 +236,7 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 				return err
 			}
 			s.indexUpdateMu.Lock()
-			actualBytes := addWriteCacheBytes(work.deferredGraphBytes, work.deferredBytes)
+			actualBytes := addWriteCacheBytes(work.graphEstimateBytes, work.deferredBytes)
 			limit := s.backgroundIndexByteLimit()
 			// Demand can grow during admission. Release an undersized reservation
 			// before retrying; growing it in place can deadlock concurrent builds.
@@ -257,11 +282,6 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 	if s.localFileStore() != nil && s.writerFenceBound(ctx, tenantID) {
 		indexCtx = s.withBuildOpts(indexCtx, func(opts *IndexBuildOpts) {
 			opts.OrderedCatchup = true
-		})
-	}
-	if work.onlineRebuild {
-		indexCtx = s.withBuildOpts(indexCtx, func(opts *IndexBuildOpts) {
-			opts.ExplicitOnlineRebuild = true
 		})
 	}
 	indexErr = s.updateIndexesAfterCommit(

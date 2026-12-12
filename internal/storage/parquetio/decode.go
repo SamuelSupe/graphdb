@@ -204,6 +204,17 @@ func ControlLoadConcurrency(ctx context.Context, maxWorkers int) int {
 // process-wide Parquet decode concurrency is bounded, preventing wide match
 // queries from flooding the FIFO decode queue ahead of short traversals.
 func BatchLookupConcurrency(ctx context.Context, maxWorkers int) int {
+	return batchLookupConcurrency(maxWorkers, 0)
+}
+
+// ExistenceLookupConcurrency overlaps a page's content validation with the next
+// read. Even a small result can require checking targets on many cold pages.
+// Keep a single data slot serial and never use the reserved control capacity.
+func ExistenceLookupConcurrency(maxWorkers int) int {
+	return batchLookupConcurrency(maxWorkers, 1)
+}
+
+func batchLookupConcurrency(maxWorkers, overlap int) int {
 	if maxWorkers <= 1 {
 		return maxWorkers
 	}
@@ -217,7 +228,7 @@ func BatchLookupConcurrency(ctx context.Context, maxWorkers int) int {
 	if data == nil {
 		return 1
 	}
-	return max(1, min(maxWorkers, min(cap(data), max(1, (cap(data)+1)/2))))
+	return min(maxWorkers, cap(data), (cap(data)+1)/2+overlap)
 }
 
 // WithDecodeAdmission reuses a slot already held by an enclosing decode.

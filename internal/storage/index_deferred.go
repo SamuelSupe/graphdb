@@ -20,7 +20,7 @@ func (s *TenantStore) mergeDeferredIndexUpdate(pending, next *commitIndexUpdate)
 		}
 		pending.version = next.version
 		pending.manifest = next.manifest
-		pending.deferredGraphBytes = maintenanceGraphBytes(next.after)
+		pending.graphEstimateBytes = maintenanceGraphBytes(next.after)
 		pending.deferredBytes = bytes
 		if pending.baseVersion < 0 {
 			pending.deferredEntities, pending.deferredEdges = nil, nil

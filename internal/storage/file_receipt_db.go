@@ -43,14 +43,7 @@ func (s *FileStore) withReceiptDB(ctx context.Context, key string, write bool, o
 	return s.withReceiptDBMode(ctx, key, write, false, operation)
 }
 
-func (s *FileStore) withReceiptDBLocked(ctx context.Context, key string, write bool, operation func(*bolt.DB) error) (err error) {
-	return s.withReceiptDBMode(ctx, key, write, true, operation)
-}
-
 func (s *FileStore) withReceiptDBMode(ctx context.Context, key string, write bool, objectLocked bool, operation func(*bolt.DB) error) (err error) {
-	if write && s.receiptReadOnly {
-		return fmt.Errorf("packed receipts are read-only for this command")
-	}
 	var h *receiptDBHandle
 	if objectLocked {
 		h, err = s.acquireReceiptDBLocked(ctx, key, write)
@@ -60,6 +53,28 @@ func (s *FileStore) withReceiptDBMode(ctx context.Context, key string, write boo
 	if err != nil {
 		return err
 	}
+	return s.useReceiptDB(ctx, key, h, write, operation)
+}
+
+// Return ErrNotFound when no receipt qualifies for deletion. Rolling back the
+// empty transaction avoids a durable metadata write and a new snapshot ETag.
+func (s *FileStore) withReceiptDBForDelete(ctx context.Context, key string, operation func(*bolt.Bucket) error) error {
+	h, err := s.acquireReceiptDBForDelete(ctx, key)
+	if err != nil {
+		return err
+	}
+	return s.useReceiptDB(ctx, key, h, true, func(db *bolt.DB) error {
+		return db.Update(func(tx *bolt.Tx) error {
+			bucket := tx.Bucket(receiptBucket)
+			if bucket == nil {
+				return ErrNotFound
+			}
+			return operation(bucket)
+		})
+	})
+}
+
+func (s *FileStore) useReceiptDB(ctx context.Context, key string, h *receiptDBHandle, write bool, operation func(*bolt.DB) error) (err error) {
 	defer s.releaseReceiptDB(h)
 	if write {
 		if err := h.writer.Acquire(ctx, 1); err != nil {
@@ -128,7 +143,39 @@ func (s *FileStore) acquireReceiptDB(ctx context.Context, key string, write bool
 	return s.acquireReceiptDBLocked(ctx, key, write)
 }
 
+// Purge can unlink the pack while another worker clears a loose receipt's
+// packed copy. Check existence and pin the handle under the same object lock,
+// then let reads proceed during the delete transaction and directory sync.
+func (s *FileStore) acquireReceiptDBForDelete(ctx context.Context, key string) (*receiptDBHandle, error) {
+	unlock, err := s.lockObjectContext(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	filename, err := s.path(key)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.verifySafeParent(filename); err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(filename)
+	if os.IsNotExist(err) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, ErrReceiptStoreUnavailable
+	}
+	return s.acquireReceiptDBLocked(ctx, key, true)
+}
+
 func (s *FileStore) acquireReceiptDBLocked(ctx context.Context, key string, write bool) (*receiptDBHandle, error) {
+	if write && s.receiptReadOnly {
+		return nil, fmt.Errorf("packed receipts are read-only for this command")
+	}
 	for {
 		s.receiptMu.Lock()
 		h := s.receiptDBs[key]

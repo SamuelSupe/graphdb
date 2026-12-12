@@ -213,6 +213,10 @@ func decodeParquetEntityPage(ctx context.Context, data []byte, tenantID string, 
 }
 
 func decodeParquetEntityPageReader(ctx context.Context, source parquet.ReaderAtSeeker, tenantID string, shard string, version int64) (EntityPageData, error) {
+	return decodeParquetEntityPageWithCount(ctx, source, tenantID, shard, version, 0)
+}
+
+func decodeParquetEntityPageWithCount(ctx context.Context, source parquet.ReaderAtSeeker, tenantID, shard string, version int64, countHint int) (EntityPageData, error) {
 	reader, err := pqfile.NewParquetReader(source)
 	if err != nil {
 		return EntityPageData{}, err
@@ -229,7 +233,6 @@ func decodeParquetEntityPageReader(ctx context.Context, source parquet.ReaderAtS
 		Entities:      []graph.Entity{},
 		hashCanonical: true,
 	}
-	byID := map[string]*graph.Entity{}
 	rowGroups := parquetEntityShardRowGroups(reader, shard)
 	if len(rowGroups) == 0 {
 		return page, objectContextErr(ctx)
@@ -238,9 +241,17 @@ func decodeParquetEntityPageReader(ctx context.Context, source parquet.ReaderAtS
 	for _, rgIdx := range rowGroups {
 		selectedRows += reader.MetaData().RowGroup(rgIdx).NumRows()
 	}
+	// Decode directly into the final slice when the catalog count is exact.
+	// A stale count must never invent entities, drop rows or size an unbounded
+	// allocation. Keep addresses stable while merging rows for the same ID.
+	const maxFastRows = 65536
+	if countHint > 0 && int64(countHint) <= selectedRows && countHint <= maxFastRows {
+		page.Entities = make([]graph.Entity, countHint)
+	}
+	byID := make(map[string]*graph.Entity, len(page.Entities))
 	entityOrdinals := reader.NumRows()
 	usedFast := false
-	if selectedRows > 0 && selectedRows <= 65536 {
+	if selectedRows > 0 && selectedRows <= maxFastRows {
 		releaseFast, err := parquetio.AcquireDecode(ctx)
 		if err != nil {
 			return EntityPageData{}, err
@@ -294,12 +305,19 @@ func decodeParquetEntityPageReader(ctx context.Context, source parquet.ReaderAtS
 			return EntityPageData{}, err
 		}
 	}
-	page.Entities = make([]graph.Entity, 0, len(byID))
-	for _, entity := range byID {
-		codec.NormalizeDecodedEntityInPlace(entity)
-		page.Entities = append(page.Entities, *entity)
+	if len(page.Entities) != len(byID) {
+		page.Entities = make([]graph.Entity, 0, len(byID))
+		for _, entity := range byID {
+			page.Entities = append(page.Entities, *entity)
+		}
 	}
-	sort.Slice(page.Entities, func(i, j int) bool { return page.Entities[i].ID < page.Entities[j].ID })
+	for i := range page.Entities {
+		codec.NormalizeDecodedEntityInPlace(&page.Entities[i])
+	}
+	less := func(i, j int) bool { return page.Entities[i].ID < page.Entities[j].ID }
+	if !sort.SliceIsSorted(page.Entities, less) {
+		sort.Slice(page.Entities, less)
+	}
 	return page, nil
 }
 
@@ -353,7 +371,12 @@ func appendParquetEntityPageRecord(record arrow.RecordBatch, tenantID string, sh
 		entityID := columns.id.Value(i)
 		entity := byID[entityID]
 		if entity == nil {
-			created := graph.Entity{
+			if n := len(byID); n < len(page.Entities) {
+				entity = &page.Entities[n]
+			} else {
+				entity = new(graph.Entity)
+			}
+			*entity = graph.Entity{
 				ID:         strings.Clone(entityID),
 				Kind:       strings.Clone(columns.kind.Value(i)),
 				Source:     strings.Clone(columns.source.Value(i)),
@@ -365,8 +388,7 @@ func appendParquetEntityPageRecord(record arrow.RecordBatch, tenantID string, sh
 				SourceRank: int(columns.sourceRank.Value(i)),
 				SplitFrom:  strings.Clone(columns.splitFrom.Value(i)),
 			}
-			byID[created.ID] = &created
-			entity = &created
+			byID[entity.ID] = entity
 		}
 		if err := codec.ApplyEntityRow(entity, entityPageRowFromColumns(columns, i), entityOrdinals); err != nil {
 			return err

@@ -530,12 +530,57 @@ func TestIndexUpdateCancellationPreservesPublicationOrder(t *testing.T) {
 	}
 }
 
+// A catalog can already be current while its retry is still running. Check
+// completion and cleanup independently of fixture setup and later repairs.
+func waitForBackgroundIndexIdle(t *testing.T, store *TenantStore, fault *localIngestPublicationFault) {
+	t.Helper()
+	// Each failed publication proves progress. Under -race, three successive
+	// builds can exceed one deadline even when no individual build stalls.
+	const stallLimit = 5 * time.Second
+	attempts := fault.attempts.Load()
+	stall := time.NewTimer(stallLimit)
+	defer stall.Stop()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		store.indexUpdateMu.Lock()
+		active := store.activeIngestIndexUpdates
+		queued := len(store.indexUpdateTails) + len(store.indexUnreservedTails) + len(store.indexDeferredTails) +
+			len(store.pendingIngestIndexes) + len(store.localIndexMaintenance)
+		store.indexUpdateMu.Unlock()
+		if active == 0 {
+			if queued != 0 {
+				t.Fatal("finished work retained index queue or maintenance state")
+			}
+			break
+		}
+		select {
+		case <-stall.C:
+			t.Fatalf("background index work stalled: active=%d queued=%d failed publications=%d", active, queued, attempts)
+		case <-tick.C:
+			if n := fault.attempts.Load(); n != attempts {
+				if n > maxBackgroundIndexAttempts {
+					t.Fatalf("background index work exceeded its retry budget: %d attempts", n)
+				}
+				attempts = n
+				stall.Reset(stallLimit)
+			}
+		}
+	}
+	store.maintenance.mu.Lock()
+	activeBytes, queuedBytes := store.maintenance.bytes, store.maintenance.queued
+	store.maintenance.mu.Unlock()
+	if activeBytes != 0 || queuedBytes != 0 || len(store.maintenance.builds) != 0 {
+		t.Fatalf("leaked resources: active=%d queued=%d slots=%d", activeBytes, queuedBytes, len(store.maintenance.builds))
+	}
+}
+
 func TestBackgroundIndexFailureReleasesResourcesAndAllowsRepair(t *testing.T) {
 	for _, deferred := range []bool{false, true} {
 		for _, transient := range []bool{false, true} {
 			t.Run(fmt.Sprintf("deferred=%v/transient=%v", deferred, transient), func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
+				setupCtx, stopSetup := context.WithTimeout(t.Context(), 15*time.Second)
+				defer stopSetup()
 				files, err := OpenFileStore(t.TempDir())
 				if err != nil {
 					t.Fatal(err)
@@ -549,40 +594,24 @@ func TestBackgroundIndexFailureReleasesResourcesAndAllowsRepair(t *testing.T) {
 				store := NewTenantStore(objects, "test")
 				store.WriteEntityRecords = false
 				defer store.ShutdownTasks(context.Background())
-				if _, err := store.Commit(ctx, "tenant-a", indexMutations(), CommitOptions{}); err != nil {
+				if _, err := store.Commit(setupCtx, "tenant-a", indexMutations(), CommitOptions{}); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := store.RebuildIndexes(ctx, "tenant-a"); err != nil {
+				if _, err := store.RebuildIndexes(setupCtx, "tenant-a"); err != nil {
 					t.Fatal(err)
 				}
 				objects.key = store.indexCatalogKey("tenant-a")
 				objects.failing.Store(true)
 				endMaintenance := func() {}
 				if deferred {
-					endMaintenance = store.beginLocalIndexMaintenance(ctx, "tenant-a")
+					endMaintenance = store.beginLocalIndexMaintenance(setupCtx, "tenant-a")
 				}
-				result, err := store.Ingest(ctx, "tenant-a", ingestEntityRequest("fault", "host:new"))
+				result, err := store.Ingest(setupCtx, "tenant-a", ingestEntityRequest("fault", "host:new"))
 				endMaintenance()
 				if err != nil {
 					t.Fatal(err)
 				}
-				for {
-					store.indexUpdateMu.Lock()
-					active := store.activeIngestIndexUpdates
-					queued := len(store.indexUpdateTails) + len(store.indexUnreservedTails) + len(store.localIndexMaintenance)
-					store.indexUpdateMu.Unlock()
-					if active == 0 {
-						if queued != 0 {
-							t.Fatal("failed work retained index queue or maintenance state")
-						}
-						break
-					}
-					select {
-					case <-ctx.Done():
-						t.Fatal("persistent index error stranded a background worker")
-					case <-time.After(time.Millisecond):
-					}
-				}
+				waitForBackgroundIndexIdle(t, store, objects)
 				wantAttempts := int32(1)
 				if transient {
 					wantAttempts = 3
@@ -590,12 +619,8 @@ func TestBackgroundIndexFailureReleasesResourcesAndAllowsRepair(t *testing.T) {
 				if got := objects.attempts.Load(); got != wantAttempts {
 					t.Fatalf("publication attempts=%d want=%d", got, wantAttempts)
 				}
-				store.maintenance.mu.Lock()
-				activeBytes, queuedBytes := store.maintenance.bytes, store.maintenance.queued
-				store.maintenance.mu.Unlock()
-				if activeBytes != 0 || queuedBytes != 0 || len(store.maintenance.builds) != 0 {
-					t.Fatalf("leaked resources: active=%d queued=%d slots=%d", activeBytes, queuedBytes, len(store.maintenance.builds))
-				}
+				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+				defer cancel()
 				health, err := store.IndexHealthWithOptions(ctx, "tenant-a", IndexHealthOptions{})
 				if err != nil || health.Status != "stale" || health.Updating || health.ManifestVersion != result.Version {
 					t.Fatalf("failed work hidden from repair: health=%+v err=%v", health, err)
@@ -631,11 +656,20 @@ type indexRetryPause struct {
 	calls          atomic.Int64
 	paused, resume chan struct{}
 	phase          string
+	onAdmission    func(int64)
 }
 
-func (*indexRetryPause) RecordManifestCASConflict(string)      {}
-func (*indexRetryPause) RecordCommitTail(string, int)          {}
-func (*indexRetryPause) RecordMaintenanceMemory(string, int64) {}
+func (*indexRetryPause) RecordManifestCASConflict(string) {}
+func (*indexRetryPause) RecordCommitTail(string, int)     {}
+func (p *indexRetryPause) RecordMaintenanceMemory(pool string, bytes int64) {
+	if pool == "active" && bytes > 0 && p.onAdmission != nil {
+		select {
+		case <-p.resume:
+			p.onAdmission(bytes)
+		default:
+		}
+	}
+}
 func (p *indexRetryPause) RecordMaintenancePhase(phase string, _ time.Duration) {
 	if phase == p.phase || (p.phase == "" && phase == "index_retry") {
 		p.calls.Add(1)
@@ -757,34 +791,47 @@ func TestDeferredIndexBudgetCoversConcurrentGrowth(t *testing.T) {
 }
 
 func TestBackgroundIndexRetryReleasesViewAndCapturesFreshHead(t *testing.T) {
-	for _, purge := range []bool{false, true} {
-		t.Run(fmt.Sprintf("purge=%v", purge), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
+	for _, scenario := range []string{"unchanged", "repaired", "queued", "stale", "purged"} {
+		t.Run(scenario, func(t *testing.T) {
 			files, err := OpenFileStore(t.TempDir())
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer files.Close()
-			objects := &localIngestPublicationFault{ObjectStore: files, err: ErrObjectStoreUnavailable}
+			reads := &deferredCatalogReadStore{countingReadStore: newCountingReadStore(files)}
+			objects := &localIngestPublicationFault{ObjectStore: reads, err: ErrObjectStoreUnavailable}
 			store := NewTenantStore(objects, "test")
 			store.WriteEntityRecords = false
+			store.MaxMaintenanceBytes = 64 << 10
 			defer store.ShutdownTasks(context.Background())
-			if _, err := store.Commit(ctx, "tenant-a", indexMutations(), CommitOptions{}); err != nil {
+			// Bound fixture creation separately from the waits under test.
+			setupCtx, stopSetup := context.WithTimeout(t.Context(), 15*time.Second)
+			defer stopSetup()
+			if _, err := store.Commit(setupCtx, "tenant-a", indexMutations(), CommitOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := store.RebuildIndexes(ctx, "tenant-a"); err != nil {
+			if _, err := store.RebuildIndexes(setupCtx, "tenant-a"); err != nil {
 				t.Fatal(err)
 			}
 			pause := &indexRetryPause{paused: make(chan struct{}), resume: make(chan struct{})}
+			var readsBeforeAdmission, reserved atomic.Int64
+			readsBeforeAdmission.Store(-1)
+			pause.onAdmission = func(bytes int64) {
+				if readsBeforeAdmission.CompareAndSwap(-1, int64(reads.CountContains(store.commitPrefix("tenant-a")))) {
+					reserved.Store(bytes)
+				}
+			}
 			resume := sync.OnceFunc(func() { close(pause.resume) })
 			defer resume()
 			store.backpressureObserver = pause
 			objects.key = store.indexCatalogKey("tenant-a")
 			objects.failing.Store(true)
-			if _, err := store.Ingest(ctx, "tenant-a", ingestEntityRequest("retry", "host:new")); err != nil {
+			first, err := store.Ingest(setupCtx, "tenant-a", ingestEntityRequest("retry", "host:new"))
+			if err != nil {
 				t.Fatal(err)
 			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
 			select {
 			case <-pause.paused:
 			case <-ctx.Done():
@@ -800,49 +847,101 @@ func TestBackgroundIndexRetryReleasesViewAndCapturesFreshHead(t *testing.T) {
 				t.Fatal("retry retained maintenance resources: ", err)
 			}
 			releaseMemory()
-			objects.failing.Store(false)
-			if purge {
-				if _, err := store.PurgeTenant(ctx, "tenant-a", true); err != nil {
+			// Fault injection and the intervening foreground operation can each
+			// take most of a deadline on a CPU-constrained race build.
+			foregroundCtx, stopForeground := context.WithTimeout(t.Context(), 5*time.Second)
+			defer stopForeground()
+			resumeCold := func() {
+				store.deleteWriteCache("tenant-a")
+				reads.Reset()
+				resume()
+			}
+			latest := first.Version
+			objects.failing.Store(scenario == "stale")
+			if scenario == "purged" {
+				if _, err := store.PurgeTenant(foregroundCtx, "tenant-a", true); err != nil {
 					t.Fatal("repair could not purge during backoff: ", err)
 				}
-				resume()
-				for {
-					store.indexUpdateMu.Lock()
-					active := store.activeIngestIndexUpdates
-					store.indexUpdateMu.Unlock()
-					if active == 0 {
-						break
-					}
-					select {
-					case <-ctx.Done():
-						t.Fatal("retry did not stop after tenant purge")
-					case <-time.After(time.Millisecond):
+			} else if scenario != "unchanged" {
+				var opts CommitOptions
+				if scenario == "queued" {
+					// Resume after the foreground graph is durable but before
+					// its index work runs. Neither update needs a cold replay.
+					opts.AfterPublication = func() {
+						resumeCold()
+						for {
+							store.indexUpdateMu.Lock()
+							queued := store.localIndexMaintenance["tenant-a"] > 0
+							store.indexUpdateMu.Unlock()
+							if queued {
+								return
+							}
+							select {
+							case <-foregroundCtx.Done():
+								t.Error("retry did not queue behind foreground publication")
+								return
+							case <-time.After(time.Millisecond):
+							}
+						}
 					}
 				}
-				if _, err := store.GetIndexCatalog(ctx, "tenant-a"); !errors.Is(err, ErrNotFound) {
+				entity := graph.Entity{ID: "host:later", Kind: "host"}
+				if scenario == "stale" {
+					// The failed version's estimate cannot cover this new head.
+					entity.Fields = graph.Fields{"payload": strings.Repeat("x", 64<<10)}
+				}
+				later, err := store.CommitWithReport(foregroundCtx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{entity}}, opts)
+				wantWarning := scenario == "stale"
+				if err != nil || (len(later.IndexWarnings) != 0) != wantWarning {
+					t.Fatalf("intervening commit: warnings=%v err=%v", later.IndexWarnings, err)
+				}
+				if wantWarning && objects.attempts.Load() != 2 {
+					t.Fatalf("foreground repair did not hit the publication fault: %v", later.IndexWarnings)
+				}
+				latest = later.Version
+				// Only a stale catalog needs another publication. Fail any
+				// redundant write after a successful foreground repair.
+				objects.failing.Store(!wantWarning)
+			}
+			if scenario != "queued" {
+				resumeCold()
+			}
+			waitForBackgroundIndexIdle(t, store, objects)
+			verifyCtx, stopVerify := context.WithTimeout(t.Context(), 15*time.Second)
+			defer stopVerify()
+			if scenario == "purged" {
+				if _, err := store.GetIndexCatalog(verifyCtx, "tenant-a"); !errors.Is(err, ErrNotFound) {
 					t.Fatalf("retry resurrected a purged catalog: %v", err)
 				}
 				return
 			}
-			later, err := store.CommitWithReport(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:later", Kind: "host"}}}, CommitOptions{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			resume()
-			for {
-				catalog, err := store.GetIndexCatalog(ctx, "tenant-a")
-				if err == nil && catalog.Version == later.Version {
-					break
+			if scenario == "stale" || scenario == "unchanged" {
+				if n := readsBeforeAdmission.Load(); n != 0 {
+					t.Fatalf("commit reads before retry memory admission = %d, want 0", n)
 				}
-				select {
-				case <-ctx.Done():
-					t.Fatalf("retry did not capture latest head: catalog=%d latest=%d err=%v", catalog.Version, later.Version, err)
-				case <-time.After(time.Millisecond):
+				if bytes := reserved.Load(); (bytes >= store.MaxMaintenanceBytes) != (scenario == "stale") {
+					t.Fatalf("cold retry reserved %d of %d bytes for %s head", bytes, store.MaxMaintenanceBytes, scenario)
+				}
+				if reads.CountContains(store.commitPrefix("tenant-a")) == 0 {
+					t.Fatal("stale cold retry did not reload the committed graph")
+				}
+			} else {
+				if n := reads.CountContains(store.commitPrefix("tenant-a")); n != 0 {
+					t.Errorf("retry replayed %d commit objects for a repaired catalog", n)
+				}
+				if n := objects.attempts.Load(); n != 1 {
+					t.Fatalf("retry rewrote a repaired catalog: %d failed publications", n)
 				}
 			}
-			health, err := store.IndexHealth(ctx, "tenant-a")
-			if err != nil || health.Status != "ready" {
+			health, err := store.IndexHealth(verifyCtx, "tenant-a")
+			if err != nil || health.Status != "ready" || health.CatalogVersion != latest {
 				t.Fatalf("retry lost intervening data: %+v err=%v", health, err)
+			}
+			if scenario == "repaired" {
+				// The same-version shortcut must not suppress explicit maintenance.
+				if _, err := store.RebuildIndexes(verifyCtx, "tenant-a"); !errors.Is(err, ErrObjectStoreUnavailable) {
+					t.Fatalf("explicit rebuild did not report the publication fault: %v", err)
+				}
 			}
 		})
 	}

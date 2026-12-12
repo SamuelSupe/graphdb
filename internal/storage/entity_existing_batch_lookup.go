@@ -2,7 +2,6 @@ package storage
 
 import (
 	"context"
-	"sync"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
@@ -15,11 +14,14 @@ func (l *PersistedIndexLookup) GetExistingEntities(ctx context.Context, ids, fie
 	if l == nil || l.Catalog.Version != l.Version {
 		return nil, false, nil
 	}
+	if err := l.compileCatalog(); err != nil {
+		return nil, false, err
+	}
 	out := make(map[string]graph.Entity, len(ids))
 	// Prefer current shards and consult legacy shards only for unresolved IDs,
 	// matching GetEntity's deterministic compatibility order.
 	for pass := 0; pass < 2; pass++ {
-		groups := map[string][]string{}
+		pages := entityBatchPages{}
 		for _, id := range ids {
 			if _, found := out[id]; found {
 				continue
@@ -28,55 +30,17 @@ func (l *PersistedIndexLookup) GetExistingEntities(ctx context.Context, ids, fie
 			if pass >= len(candidates) {
 				continue
 			}
-			shard := candidates[pass]
-			if _, ok := l.catalogEntityPageSpec(shard); ok {
-				groups[shard] = append(groups[shard], id)
+			if spec, ok := l.catalogEntityPageSpec(candidates[pass]); ok {
+				if specFormat(spec.Format) != IndexFormatParquet {
+					return nil, false, ErrNotFound
+				}
+				pages.add(spec, id)
 			}
 		}
-		var wg sync.WaitGroup
-		var mu sync.Mutex
-		var firstErr error
-		sem := make(chan struct{}, entityBatchLookupConcurrency)
-		for shard, shardIDs := range groups {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				select {
-				case sem <- struct{}{}:
-					defer func() { <-sem }()
-				case <-ctx.Done():
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = ctx.Err()
-					}
-					mu.Unlock()
-					return
-				}
-				page, err := l.loadEntityPage(ctx, shard)
-				if err != nil {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = err
-					}
-					mu.Unlock()
-					return
-				}
-				local := map[string]graph.Entity{}
-				for _, id := range shardIDs {
-					if entity, found := l.entityFromCachedPage(shard, id, page); found {
-						local[id] = trimEntityFields(entity, fields)
-					}
-				}
-				mu.Lock()
-				for id, entity := range local {
-					out[id] = entity
-				}
-				mu.Unlock()
-			}()
-		}
-		wg.Wait()
-		if firstErr != nil {
-			return nil, false, firstErr
+		// Distinct-neighbor queries check targets in small batches. Keep only
+		// the physical pages touched by this lookup across those batches.
+		if err := l.readEntityBatch(ctx, pages, fields, out, true); err != nil {
+			return nil, false, err
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, false, err

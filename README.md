@@ -2,7 +2,7 @@
 
 **A multi-tenant property graph database, with a built-in management console.**
 
-[简体中文](README.zh-CN.md) · [Stable download](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.1) · [Documentation](docs/README.md) · [Release notes](release/local-disk.md)
+[简体中文](README.zh-CN.md) · [Stable download](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.2) · [Documentation](docs/README.md) · [Release notes](release/local-disk.md)
 
 Manage entities, relationships and source-governed ingestion; query the graph with
 JSON DSL or GraphQL. Start with one process and one local disk. Add independent
@@ -13,6 +13,8 @@ storage is optional for snapshot backups.
 [Start](#start) · [Write and query](#write-and-query) · [Choose a deployment](#deployment-options) · [Validation](#validation-and-limits)
 
 ## Releases
+
+**[2.8.2](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.2)** reduces work on cold [distinct-neighbor queries](docs/distinct-neighbors.md). Background index retries skip repairs that have already finished and reserve memory before replay. Standalone tenant purges now handle concurrent receipt cleanup and interrupted deletion.
 
 **[2.8.1](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.1)** adds conditional entity updates and deletes, [distinct-neighbor pagination and counts](docs/distinct-neighbors.md), background WAL checkpoints, and a flat layout for new Parquet indexes. Successful ingest receipts on standalone deployments now default to a [12-hour retention window](docs/user/write-ingest.md#successful-batch-receipt-retention).
 
@@ -38,7 +40,7 @@ Version 2.8.1 also verifies legacy commit replay against the stored graph digest
 
 **[2.5.1](https://github.com/SamuelSupe/graphdb/releases/tag/v2.5.1)** enables durable asynchronous WAL ingestion in standalone Compose and splits oversized index catch-up into ordered incremental updates. Release binaries use **Go 1.27.3**.
 
-| Area | Capabilities in 2.8.1 |
+| Area | Capabilities in 2.8.2 |
 | --- | --- |
 | Management UI | Embedded English / Simplified Chinese console at `/ui/`; no separate frontend service |
 | Daily workflows | Chart overview, structured forms and details, query workbench, ingestion and maintenance |
@@ -48,7 +50,7 @@ Version 2.8.1 also verifies legacy commit replay against the stored graph digest
 | Reliability | Durable receipt publication, WAL replay, manifest protection, and ReadIndex linearizable reads |
 | Deployment | Standalone direct/WAL, independent Raft replicas and tenant-sharded Raft groups, with opt-in large-graph partitioning and partitioned WAL |
 
-See [release checks](docs/release-checklist.md#281-qualification) for evidence and [version boundaries](docs/naming-and-compatibility.md) for compatibility.
+See [release checks](docs/release-checklist.md#282-qualification) for evidence and [version boundaries](docs/naming-and-compatibility.md) for compatibility.
 
 ## Start
 
@@ -203,7 +205,7 @@ decoding and rollback still consume resources. See [architecture](docs/architect
 | Use the console | [Management UI](docs/management-ui.md) |
 | Build a query or client | [Query capabilities](docs/query_capabilities.md) · [GraphQL](docs/graphql.md) · [OpenAPI](docs/openapi.yaml) · [Go SDK](sdk/go/graphdb/README.md) · [Python SDK](sdk/python/README.md) |
 | Maintain the service | [Product operations](docs/product-operations.zh-CN.md) · [Raft operations](docs/raft-operations.zh-CN.md) · [Diagnostic metrics](docs/diagnostics-metrics.zh-CN.md) |
-| Check release evidence | [2.8.1 release checks](docs/release-checklist.md#281-qualification) · [Compatibility](docs/naming-and-compatibility.md) |
+| Check release evidence | [2.8.2 release checks](docs/release-checklist.md#282-qualification) · [Compatibility](docs/naming-and-compatibility.md) |
 
 Some cluster operations guides are currently Chinese-only; the user guide and console documentation are bilingual.
 

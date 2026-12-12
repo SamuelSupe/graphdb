@@ -2,7 +2,7 @@
 
 [English](local-disk.md)
 
-适用于 **GGraphDB 2.8.1**；发行资格见[版本验证](release-checklist.md#281-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.8.2**；发行资格见[版本验证](release-checklist.md#282-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
 
 默认单机部署采用单进程、多租户并发读写。`GRAPHDB_DATA_DIR` 保存图数据、控制元数据、后台任务
 及本地备份，运行时无需 PostgreSQL 或远端在线存储。可选的
@@ -236,9 +236,15 @@ WAL 绑定的租户代次保存在租户目录之外，并在清空或恢复时�
 不带代次的旧 WAL 仅允许在初始代次恢复。并发任务只有参数相同时才复用；不同参数返回冲突，
 不会静默使用另一份恢复源、备份目标或 dry-run 任务。
 
+单机清空租户时会删除散回执和租户的 `receipts.v1.db`。并发清理回执不会重新创建已删除的回执库。
+没有符合删除条件的打包记录时，清理保留回执库快照的 ETag，避免提交空事务。
+清空中断后，即使旧元数据仍显示为活跃，也必须先重试并完成清空，才能创建同名租户。
+如果旧版本清空后残留的空库阻止同名重建，请先确认租户仍处于已清空状态，再重试清空并复用租户 ID。
+不要手工删除回执文件。
+
 ## 验证与性能
 
-当前发行的工作流和二进制验证范围见[发布验收](release-checklist.md#281-qualification)，完整归档包含该版本的验证记录。[2.1.2 验证记录](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.1.2.md) 和[写入长尾报告](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-write-tail.md) 属于旧版；该历史版本的 30 分钟负载提前停止，不计为通过，也不豁免当前发行门禁。
+当前发行的工作流和二进制验证范围见[发布验收](release-checklist.md#282-qualification)，完整归档包含该版本的验证记录。[2.1.2 验证记录](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/validation-v2.1.2.md) 和[写入长尾报告](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-write-tail.md) 属于旧版；该历史版本的 30 分钟负载提前停止，不计为通过，也不豁免当前发行门禁。
 [2.0 验证报告](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/performance-v2.0.md)及以下旧版报告仅作历史参考。
 
 日常优化先运行代表性单轮对比，出现明确退化后才定向复测。已有工具
@@ -369,7 +375,7 @@ GC 每批至多访问 512 个候选，在对象之间检查 50 ms / 16 MiB 预�
 观察延迟工作尝试全量重建的次数，`phase="index_deferred_load"` 记录写缓存未命中时加载目标 manifest 的耗时。
 `graphdb_maintenance_estimated_bytes` 显示执行和排队预留，不表示实测 RSS。
 
-详见[版本边界](naming-and-compatibility.zh-CN.md)、[摘要规范](content-hash-v2.md)和[当前发行验证](release-checklist.md#281-qualification)。
+详见[版本边界](naming-and-compatibility.zh-CN.md)、[摘要规范](content-hash-v2.md)和[当前发行验证](release-checklist.md#282-qualification)。
 
 ## 索引失败与 WAL 准入
 
@@ -380,8 +386,12 @@ WAL 磁盘／队列上限及租户生命周期检查保持生效。直接 ingest
 compact。已持久化 PREPARED 的组保留原子发布，不能拆开。
 
 后台索引发布最多尝试三次，包含首次更新；只重试明确的对象存储不可用、CAS 冲突和
-操作超时。每次重试前释放旧读视图、构建／内存预留及队列位置，然后重新捕获当前图，
-在原 writer fence 下排队重建。八个后台 worker 的总限额包含正在退避的任务，避免重试
+操作超时。重试前释放旧读视图、构建／内存预留及队列位置。退避结束后，在原 writer
+fence 下核对当前图版本。目录已追平时跳过图加载和发布，否则固定当前图版本并排队重建。
+缓存未命中时，在租户写锁外等待前序发布完成，再次核对目录。若仍需回放，加载前先
+申请维护内存。图版本没变时可以复用大小估计，与其他租户共享预算。没有对应版本的
+估计时，新图可能更大，重试会独占维护预算完成重建。
+显式重建仍可改写同版本目录。八个后台 worker 的总限额包含正在退避的任务，避免重试
 扩张为无界队列。永久错误或重试耗尽后，索引健康仍显示 stale，由自动维护或显式 rebuild
 修复；已经发布的图提交仍然持久化。合并等待及前驱等待均响应取消，取消的队列项仍保留
 前驱顺序屏障，后继不能提前发布。图已发布后的取消不会回滚已提交数据。
