@@ -23,7 +23,12 @@ type ingestForceRequest struct {
 	pending    *ingestPending // a wait=committed request skips batching only
 }
 
+// A burst with concurrent admission should begin publishing before the
+// pressure window closes. A trailing partial group can then drain promptly.
+const walBurstRequests = 12
+
 type ingestTenantQueue struct {
+	burst          bool
 	tenantID       string
 	items          []*ingestPending
 	bytes          int64
@@ -64,6 +69,8 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 	defer close(s.schedulerOK)
 	defer close(s.readyCh)
 	queues := map[string]*ingestTenantQueue{}
+	// Presence serializes each tenant. The value carries burst mode through
+	// overlapping partial groups until the tenant has no follow-up queue.
 	busy := map[string]bool{}
 	forceThrough := map[string]uint64{}
 	forceRetry := map[string]bool{}
@@ -78,7 +85,7 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 	draining := false
 	shutdownCh := s.shutdownCh
 	pushOrFix := func(queue *ingestTenantQueue) {
-		if busy[queue.tenantID] {
+		if _, active := busy[queue.tenantID]; active {
 			return
 		}
 		if queue.index < 0 {
@@ -91,9 +98,14 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 		tenantID := pending.envelope.TenantID
 		queue := queues[tenantID]
 		if queue == nil {
+			interval := s.config.FlushInterval
+			if busy[tenantID] {
+				interval = min(interval, 50*time.Millisecond)
+			}
 			queue = &ingestTenantQueue{
+				burst:    busy[tenantID],
 				tenantID: tenantID,
-				deadline: pending.envelope.AcceptedAt.Add(s.config.FlushInterval),
+				deadline: pending.envelope.AcceptedAt.Add(interval),
 				index:    -1,
 			}
 			if draining || pending.envelope.Request.FullSync {
@@ -104,7 +116,10 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 		}
 		queue.items = append(queue.items, pending)
 		queue.bytes += pending.bytes
-		if len(queue.items) >= s.config.FlushMaxRequests ||
+		fullBurst := s.config.AdaptiveFlush && len(queue.items) >= walBurstRequests
+		queue.burst = queue.burst || fullBurst
+		if fullBurst ||
+			len(queue.items) >= s.config.FlushMaxRequests ||
 			queue.bytes >= s.config.FlushMaxBytes ||
 			pending.envelope.Request.FullSync ||
 			pending.flushRequested ||
@@ -203,7 +218,7 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 			// Keep completion handling live when the worker queue is full.
 			heap.Pop(&deadlines)
 			delete(queues, queue.tenantID)
-			busy[queue.tenantID] = true
+			busy[queue.tenantID] = queue.burst
 		case pending := <-s.enqueueCh:
 			admit(pending)
 		case force := <-s.forceCh:
@@ -219,7 +234,7 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 				continue
 			}
 			forceThrough[force.tenantID] = max(forceThrough[force.tenantID], force.throughLSN)
-			if busy[force.tenantID] && (force.recovered || !s.commitTailBlocked(force.tenantID)) {
+			if _, active := busy[force.tenantID]; active && (force.recovered || !s.commitTailBlocked(force.tenantID)) {
 				forceRetry[force.tenantID] = true
 			}
 			if queue := queues[force.tenantID]; queue != nil {

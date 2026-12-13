@@ -396,7 +396,7 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 		}
 	}
 	if len(commitItems) > 0 {
-		indexWork, err = s.publishIngestBatch(ctx, tenantID, loaded, finalGraph, finalManifest, preparedSegment, commitItems, candidates, logicalBytes)
+		indexWork, err = s.publishIngestBatch(ctx, tenantID, loaded, finalGraph, finalManifest, preparedSegment, commitItems, candidates, logicalBytes, hooks.IndexDrain)
 		if err != nil {
 			return results, err
 		}

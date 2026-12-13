@@ -39,6 +39,9 @@ type IngestPreparedRequest struct {
 }
 
 type IngestBatchHooks struct {
+	// IndexDrain signals when queued WAL successors have reached a terminal
+	// state. Return nil to let the index builder proceed immediately.
+	IndexDrain    func() <-chan struct{}
 	Prepared      func(context.Context, []*IngestPreparedRequest) error
 	Published     func()
 	Stats         func(IngestBatchStats)

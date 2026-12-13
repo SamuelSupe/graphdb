@@ -184,7 +184,8 @@ func (s *IngestService) flushTenantGroup(items []*ingestPending) []*ingestPendin
 		tenantID,
 		entries,
 		IngestBatchHooks{
-			Prepared: preparedHook,
+			Prepared:   preparedHook,
+			IndexDrain: func() <-chan struct{} { return s.walIndexDrain(tenantID, len(items)) },
 			Published: func() {
 				if s.config.OnGraphPublished != nil {
 					s.config.OnGraphPublished(tenantID)

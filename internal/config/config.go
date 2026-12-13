@@ -621,6 +621,7 @@ func (cfg Config) IngestServiceConfig() storage.IngestServiceConfig {
 			LeaseTTL:      cfg.WriterLeaseTTL,
 		},
 		QueueMemoryBytes: cfg.IngestQueueMemoryBytes,
+		AdaptiveFlush:    cfg.IngestWALMaxPerTenant > 1,
 		FlushInterval:    cfg.IngestFlushInterval,
 		FlushMaxRequests: cfg.IngestFlushMaxRequests,
 		FlushMaxBytes:    cfg.IngestFlushMaxBytes,

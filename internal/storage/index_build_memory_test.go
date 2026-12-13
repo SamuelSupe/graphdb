@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
@@ -891,6 +892,58 @@ func TestIndexPageWritePreservesHotObjectsUntilPageIsRead(t *testing.T) {
 	got, gotMeta, err := writer.GetWithMeta(ctx, pageKey)
 	if err != nil || gotMeta.ETag != repaired.ETag || bytes.Equal(got, oldData) {
 		t.Fatalf("late block fill hid repaired page: %+v, %v", gotMeta, err)
+	}
+}
+
+func TestWALIndexResumesOnDrainOrBoundedWait(t *testing.T) {
+	for _, continuous := range []bool{false, true} {
+		t.Run(fmt.Sprintf("continuous=%t", continuous), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const tenant = "tenant-a"
+				files := newIngestBatchCountingStore(NewMemoryStore())
+				store := NewTenantStore(files, "test")
+				defer store.ShutdownTasks(context.Background())
+				ctx := t.Context()
+				if _, err := store.Commit(ctx, tenant, indexMutations(), CommitOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.RebuildIndexes(ctx, tenant); err != nil {
+					t.Fatal(err)
+				}
+				files.reset()
+				drained := make(chan struct{})
+				hooks := IngestBatchHooks{IndexDrain: func() <-chan struct{} { return drained }}
+				for _, id := range []string{"host:first", "host:last"} {
+					entries := []IngestBatchEntry{{Request: ingestEntityRequest(id, id)}}
+					if _, err := store.IngestDurableBatchWithHooks(ctx, tenant, entries, hooks); err != nil {
+						t.Fatal(err)
+					}
+					synctest.Wait()
+					if files.count(store.indexCatalogKey(tenant)) != 0 {
+						t.Fatal("catalog published before the pending burst could merge")
+					}
+				}
+				store.indexUpdateMu.Lock()
+				done := store.indexUpdateTails[tenant]
+				store.indexUpdateMu.Unlock()
+				wait := time.Second
+				if !continuous {
+					close(drained)
+					wait = 100 * time.Millisecond
+				}
+				select {
+				case <-done:
+				case <-time.After(wait):
+					t.Fatal("deferred index did not make progress")
+				}
+				cold := NewTenantStore(files, "test")
+				defer cold.StopBackground()
+				version, err := cold.getIndexCatalogVersionForWrite(ctx, tenant)
+				if err != nil || version != 3 || files.count(store.indexCatalogKey(tenant)) != 1 {
+					t.Fatalf("expected one final catalog at version 3, got %d: %v", version, err)
+				}
+			})
+		})
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 )
 
 type commitIndexUpdate struct {
+	walDrain           <-chan struct{}
 	walTarget          bool
 	maintenanceDone    <-chan struct{}
 	before             *graph.Graph
@@ -189,6 +190,22 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 		ctx = trace.ContextWithSpan(buildCtx, trace.SpanFromContext(ctx))
 	}
 	if work.deferred {
+		// Keep this target mergeable while durable successors drain, before
+		// taking build capacity or loading the graph. Bound the delay even
+		// when the tenant never goes idle or a terminal record must retry.
+		if work.walDrain != nil {
+			started := time.Now()
+			timer := time.NewTimer(750 * time.Millisecond)
+			select {
+			case <-work.walDrain:
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			}
+			timer.Stop()
+			s.recordMaintenance("index_wal_drain", started)
+		}
 		// The predecessor or online maintenance may have created the tenant's
 		// first catalog. Check after both waits, before reserving build memory
 		// or replaying the manifest of a cold or oversized graph.

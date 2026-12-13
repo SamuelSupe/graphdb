@@ -68,10 +68,10 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 	s.indexUpdateMu.Lock()
 	maintenance := s.localIndexMaintenance[tenantID] > 0
 	deferredTail := deferOversized && s.indexDeferredTails[tenantID] != nil
-	// A WAL successor needs only the changed keys and latest immutable
-	// manifest. Do not reserve another pair of graphs behind a live build.
-	walSuccessor := work.walTarget && s.indexUpdateTails[tenantID] != nil
-	deferred := maintenance || oversized || deferredTail || walSuccessor
+	// Keep a manifest and changed keys while waiting for either the
+	// previous build or a known WAL backlog. Neither needs a graph yet.
+	walQueued := work.walTarget && (s.indexUpdateTails[tenantID] != nil || work.walDrain != nil)
+	deferred := maintenance || oversized || deferredTail || walQueued
 	if pending := s.pendingIngestIndexes[tenantID]; pending != nil && pending.fence == work.fence && s.indexUpdateTails[tenantID] == pending.done {
 		walPair := pending.walTarget && work.walTarget
 		if pending.deferred && (deferred || pending.maintenanceDone != nil) && (!walPair || pending.version == work.baseVersion) {
@@ -129,7 +129,7 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 		// Retain only the delta until the predecessor and build budget are ready.
 		next := commitIndexUpdate{
 			baseVersion: work.baseVersion, version: work.baseVersion, fence: work.fence,
-			walTarget: work.walTarget, deferred: true, background: true,
+			walTarget: work.walTarget, walDrain: work.walDrain, deferred: true, background: true,
 		}
 		overflow := s.mergeDeferredIndexUpdate(&next, work)
 		if overflow && !maintenance && !work.walTarget {

@@ -7,6 +7,7 @@ This version targets the `3.0` object-storage branch. It retains the HTTP namesp
 ## Changes
 
 - WAL acceptance defaults to two concurrent requests per tenant and narrows to one under pressure. Setting only `GRAPHDB_WRITE_MAX_PER_TENANT` keeps the shared gate. Set `GRAPHDB_INGEST_WAL_MAX_PER_TENANT=0` to opt back into sharing. Consecutive queued WAL updates under the same writer fence can rebuild one final catalog when the delta budget fills.
+- Separate WAL limits of 2–4 enable early dispatch at 12 batches. Overlapping tails use at most 50 ms for batching. With at least 12 outstanding batches and two or more outside the current publication, a local index build can coalesce for up to 750 ms before requesting memory. Monitor acceptance latency, time to a versioned read and object costs together.
 - A stream can persist new appends while one frozen checkpoint is encoded, published and cleaned up. Coordinated stores must write a revision-addressed checkpoint archive before deleting the covered WAL segments. A failed archive retains the segments for retry. The shadow recovery probe reports unconfirmed checkpoint images separately from graph version lag.
 - All WAL shards share the configured queue limit. An optional process budget coordinates major cache, queue and maintenance limits with Go's soft memory limit.
 - Simple ingest upserts can use the indexed read path while the catalog lags. A compact, optional Parquet hint lets readers verify the resolved changes against the writer. Missing hints, unsupported identity rules or discrepancies retain the conservative fallback.
@@ -24,6 +25,7 @@ Drain all writers and check receipts. Stop services, back up the whole object pr
 
 - 检查点编码、上传与旧段回收期间，同流可继续追加。使用协调层时，旧段必须等到可供重建的归档写入成功后才能回收。影子恢复探针分别报告图版本差和未确认的检查点。
 - 默认每租户可并发受理两个 WAL 请求，压力上升时收紧至一个。只配置普通写入上限或设置 `GRAPHDB_INGEST_WAL_MAX_PER_TENANT=0` 时沿用共享模式。同一租约代次的连续 WAL 索引目标在增量超出预算时合并为一次最终重建。见[同版本性能对照](../docs/wal-admission-3.2.zh-CN.md)。
+- 独立受理上限为 2 至 4 时，排队达到 12 批可以提前刷新，连续重叠的尾批最多合并 50 ms。同租户待处理量达到 12 批且当前组以外还有至少两批时，后台索引任务可在申请内存前等待排空，额外等待不超过 750 ms。见[突发写入与尾延迟对照](../docs/wal-burst-3.2.zh-CN.md)。
 - WAL 分片共享队列总额。可选的进程预算统一调整主要缓存、队列和维护额度，并设置 Go 软内存限制。
 - 为简单采集更新附加可选的 Parquet 指纹。局部重放与提交结果一致时，读者可在索引落后期间增量查询。复杂身份规则、缺少必要信息或不一致时保留原回退路径。
 - 索引繁忙时可延后处理有界数量的 WAL 目标。紧急维护和定时巡检独立运行。容量与成本接口增加反向索引、待检查的回收候选和分类写入统计。

@@ -8,6 +8,7 @@ type walTenantLoad struct {
 	pending      int
 	lastProgress time.Time
 	draining     bool
+	idle         chan struct{}
 }
 
 func (s *IngestService) trackWALPendingLocked(p *ingestPending) {
@@ -30,6 +31,9 @@ func (s *IngestService) trackWALPendingLocked(p *ingestPending) {
 func (s *IngestService) trackWALCompletionLocked(id string, now time.Time) {
 	load := s.loadByTenant[id]
 	if load.pending <= 1 {
+		if load.idle != nil {
+			close(load.idle)
+		}
 		delete(s.loadByTenant, id)
 		return
 	}
@@ -39,6 +43,22 @@ func (s *IngestService) trackWALCompletionLocked(id string, now time.Time) {
 		load.draining = false
 	}
 	s.loadByTenant[id] = load
+}
+
+// Wait only on a burst, with more than one successor. Ordinary trickle
+// traffic can overlap a slow publication without needing a delayed build.
+func (s *IngestService) walIndexDrain(id string, publishing int) <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	load := s.loadByTenant[id]
+	if load.pending < walBurstRequests || load.pending-publishing < 2 {
+		return nil
+	}
+	if load.idle == nil {
+		load.idle = make(chan struct{})
+		s.loadByTenant[id] = load
+	}
+	return load.idle
 }
 
 // WALUnderPressure only narrows HTTP concurrency. Never block the flush or

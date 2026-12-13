@@ -197,10 +197,57 @@ func TestWaitCommittedDoesNotForceLaterBatches(t *testing.T) {
 	})
 }
 
+func TestWALBurstDrainsPartialGroupsWithoutAdvancingOtherTenants(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		service := &IngestService{
+			config: IngestServiceConfig{AdaptiveFlush: true, FlushInterval: 10 * time.Second, FlushMaxRequests: 256, FlushMaxBytes: 1024},
+			runCtx: ctx, enqueueCh: make(chan *ingestPending), readyCh: make(chan ingestTenantFlush, 2),
+			forceCh: make(chan ingestForceRequest), completeCh: make(chan ingestWorkerCompletion),
+			shutdownCh: make(chan struct{}), schedulerOK: make(chan struct{}),
+		}
+		go service.schedule()
+		send := func(tenant string, lsn uint64) {
+			service.enqueueCh <- &ingestPending{acceptedLSN: lsn, envelope: walIngestEnvelope{TenantID: tenant, AcceptedAt: time.Now()}}
+		}
+		receive := func(first uint64, size int) {
+			t.Helper()
+			select {
+			case group := <-service.readyCh:
+				if group.tenantID != "hot" || len(group.items) != size || group.items[0].acceptedLSN != first {
+					t.Fatalf("unexpected group: tenant=%s size=%d first=%d", group.tenantID, len(group.items), group.items[0].acceptedLSN)
+				}
+			case <-time.After(100 * time.Millisecond):
+				t.Fatal("a burst fell back to the full batching interval")
+			}
+		}
+		send("cold", 1)
+		for i := uint64(2); i < 2+walBurstRequests; i++ {
+			send("hot", i)
+		}
+		receive(2, walBurstRequests)
+		// A small group following another small group used to wait a
+		// full interval even if the tenant was continuously busy.
+		for i := uint64(2 + walBurstRequests); i < 4+walBurstRequests; i++ {
+			send("hot", i)
+			service.completeCh <- ingestWorkerCompletion{tenantID: "hot", maxLSN: i - 1}
+			receive(i, 1)
+		}
+		service.completeCh <- ingestWorkerCompletion{tenantID: "hot", maxLSN: 3 + walBurstRequests}
+		send("hot", 4+walBurstRequests)
+		select {
+		case group := <-service.readyCh:
+			t.Fatalf("idle tenant %s inherited burst mode", group.tenantID)
+		case <-time.After(time.Second):
+		}
+	})
+}
+
 func TestIngestSchedulerPreservesForceDuringFailedFlush(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	service := &IngestService{
-		config:      IngestServiceConfig{FlushInterval: time.Hour, FlushMaxRequests: 1, FlushMaxBytes: 1024, RetryInterval: time.Hour},
+		config:      IngestServiceConfig{AdaptiveFlush: true, FlushInterval: time.Hour, FlushMaxRequests: 1, FlushMaxBytes: 1024, RetryInterval: time.Hour},
 		runCtx:      ctx,
 		enqueueCh:   make(chan *ingestPending),
 		readyCh:     make(chan ingestTenantFlush),
@@ -230,10 +277,12 @@ func TestIngestSchedulerPreservesForceDuringFailedFlush(t *testing.T) {
 	}
 	service.completeCh <- completion
 	service.forceCh <- ingestForceRequest{tenantID: "tenant-a", throughLSN: 1, pending: pending}
-	service.enqueueCh <- &ingestPending{acceptedLSN: 2, envelope: walIngestEnvelope{TenantID: "tenant-a", AcceptedAt: time.Now()}}
+	for seq := uint64(2); seq <= walBurstRequests+1; seq++ {
+		service.enqueueCh <- &ingestPending{acceptedLSN: seq, envelope: walIngestEnvelope{TenantID: "tenant-a", AcceptedAt: time.Now()}}
+	}
 	select {
 	case <-service.readyCh:
-		t.Fatal("a committed wait or a new batch disabled retry backoff")
+		t.Fatal("a committed wait or a burst disabled retry backoff")
 	case <-time.After(20 * time.Millisecond):
 	}
 	service.forceCh <- ingestForceRequest{tenantID: "tenant-a", throughLSN: 1}
@@ -1953,6 +2002,13 @@ func TestIngestWALPressureIsolatedUntilSharedBudgetFills(t *testing.T) {
 		if _, err := svc.Accept(ctx, "hot", ingestEntityRequest(id, id)); err != nil {
 			t.Fatal(err)
 		}
+		if i == 3 && svc.walIndexDrain("hot", 1) != nil {
+			t.Fatal("a small group of overlapping requests must not delay indexing")
+		}
+	}
+	drained := svc.walIndexDrain("hot", 1)
+	if drained == nil || svc.walIndexDrain("cold", 1) != nil {
+		t.Fatal("only the busy tenant has queued index successors")
 	}
 	if !svc.WALUnderPressure("hot") || svc.WALUnderPressure("cold") {
 		t.Fatal("only the tenant with an outstanding backlog should narrow its window")
@@ -1962,6 +2018,11 @@ func TestIngestWALPressureIsolatedUntilSharedBudgetFills(t *testing.T) {
 	}
 	if svc.WALUnderPressure("hot") {
 		t.Fatal("tenant admission did not reopen after all batches committed")
+	}
+	select {
+	case <-drained:
+	default:
+		t.Fatal("terminal WAL records did not release the waiting index")
 	}
 }
 

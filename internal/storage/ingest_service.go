@@ -35,6 +35,7 @@ type IngestServiceConfig struct {
 	SkipInstallBarrier bool
 	QueueMemoryBytes   int64
 	queueBudget        *ingestQueueBudget
+	AdaptiveFlush      bool
 	FlushInterval      time.Duration
 	FlushMaxRequests   int
 	FlushMaxBytes      int64

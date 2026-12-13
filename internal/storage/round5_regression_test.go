@@ -19,6 +19,14 @@ import (
 )
 
 func TestRound5RangeCompactionPreservesSecondaryIndexCatalogKeys(t *testing.T) {
+	// This test installs its own page pair and drives compactRangeSlice.
+	// Keep automatic sweeps from replacing the fixture's catalog mid-build.
+	select {
+	case rangeCompactionSlot <- struct{}{}:
+		defer func() { <-rangeCompactionSlot }()
+	case <-time.After(10 * time.Second):
+		t.Fatal("background compaction did not release its slot")
+	}
 	ctx := context.Background()
 	fs := NewMemoryStore()
 	store := NewTenantStore(fs, "graphdb")
@@ -30,10 +38,6 @@ func TestRound5RangeCompactionPreservesSecondaryIndexCatalogKeys(t *testing.T) {
 	if _, err := store.CreateTenant(ctx, tenant, TenantCreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.CreateIndex(ctx, tenant, IndexDefinition{Kind: "host", Field: "env"}); err != nil {
-		t.Fatal(err)
-	}
-
 	var entities []graph.Entity
 	for i := 0; len(entities) < 400; i++ {
 		id := fmt.Sprintf("host:r5-%07d", i)
@@ -48,7 +52,14 @@ func TestRound5RangeCompactionPreservesSecondaryIndexCatalogKeys(t *testing.T) {
 	if _, err := store.Commit(ctx, tenant, graph.Mutations{UpsertEntities: entities}, CommitOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	catalog, err := store.RebuildIndexes(ctx, tenant)
+	// CreateIndex already launches a rebuild. Let that job index the
+	// seeded graph instead of racing it with a second catalog publisher.
+	created, err := store.CreateIndex(ctx, tenant, IndexDefinition{Kind: "host", Field: "env"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForTask(t, ctx, store, tenant, created.Task.ID)
+	catalog, err := store.GetIndexCatalog(ctx, tenant)
 	if err != nil {
 		t.Fatal(err)
 	}

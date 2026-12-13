@@ -7,6 +7,7 @@ versioning; release tags and binaries expose the exact build commit and date.
 
 ## [3.2.0] - Local build
 
+- Dispatch bursts early on multi-slot WAL windows and shorten batching for overlapping tail groups. Allow queued local index work to merge until the tenant drains or a bounded wait expires. Preserve retry backoff and independent per-batch receipts.
 - Separate WAL acceptance from ordinary HTTP writes by default. Narrow the two-request window to one under pressure. Preserve explicitly configured shared limits and expose the WAL limit and contraction counter. Merge consecutive queued WAL index targets under the same writer fence and rebuild only the latest target if the delta exceeds its budget.
 - Freeze WAL checkpoints without stopping subsequent appends. Keep a recoverable segment prefix until a coordinated checkpoint archive succeeds. Verify live WAL checkpoints in the shadow recovery probe.
 - Share queue reservations across WAL streams, including recovery and prepared state. Add optional process memory sizing and a Go soft limit.

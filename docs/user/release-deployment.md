@@ -131,6 +131,11 @@ tenant access controls and TLS before allowing external traffic.
   timeout rules. WAL releases capacity before an optional wait for commit.
   Compare time to a successful `min_version` read, pending bytes, index lag,
   throttling and memory at equal durability. More WAL shards do not split a tenant.
+- A separate limit of `2` to `4` enables early dispatch at 12 queued batches per tenant.
+  Overlapping follow-up groups wait up to 50 ms for batching, or less if the configured
+  interval is shorter. Sparse arrivals can still wait for `GRAPHDB_INGEST_FLUSH_INTERVAL`
+  (default `10s`). Shared mode and a separate limit of `1` preserve prior scheduling.
+  Early publication can increase PUTs and acceptance latency. See the [comparison in Chinese](../wal-burst-3.2.zh-CN.md).
 - New entity and edge index pages enter the object byte caches on first read.
   A first read can incur an object GET. Measure read traffic and index catch-up
   alongside peak process RSS. The cache budgets do not bound the entire Go heap

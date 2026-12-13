@@ -79,6 +79,7 @@ func (s *TenantStore) publishIngestBatch(
 	newItems []commitSegmentItem,
 	candidates []*ingestBatchCandidate,
 	logicalBytes int64,
+	indexDrain func() <-chan struct{},
 ) (indexWork *commitIndexUpdate, err error) {
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.ingest.publish",
 		tenantTraceAttr(tenantID),
@@ -137,6 +138,9 @@ func (s *TenantStore) publishIngestBatch(
 		report:      aggregateReport,
 		version:     manifest.Version,
 		manifest:    manifest,
+	}
+	if indexDrain != nil {
+		indexWork.walDrain = indexDrain()
 	}
 	if s.enqueueLocalIngestIndexUpdate(ctx, tenantID, indexWork, true) {
 		// The WAL and manifest are already durable. Index failures cannot undo

@@ -381,7 +381,7 @@ func TestLoadAllowsWriteRequestPipeliningPerTenant(t *testing.T) {
 	t.Setenv("GRAPHDB_INGEST_WAL_MAX_PER_TENANT", "")
 	t.Setenv("GRAPHDB_INGEST_MODE", "wal")
 	cfg, err := Load()
-	if err != nil || cfg.WriteMaxPerTenant != 1 || cfg.IngestWALMaxPerTenant != 2 {
+	if err != nil || cfg.WriteMaxPerTenant != 1 || cfg.IngestWALMaxPerTenant != 2 || !cfg.IngestServiceConfig().AdaptiveFlush {
 		t.Fatalf("default windows: writes=%d wal=%d err=%v", cfg.WriteMaxPerTenant, cfg.IngestWALMaxPerTenant, err)
 	}
 	t.Setenv("GRAPHDB_WRITE_MAX_PER_TENANT", "4")
@@ -389,7 +389,7 @@ func TestLoadAllowsWriteRequestPipeliningPerTenant(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.WriteMaxPerTenant != 4 || cfg.IngestWALMaxPerTenant != 0 {
+	if cfg.WriteMaxPerTenant != 4 || cfg.IngestWALMaxPerTenant != 0 || cfg.IngestServiceConfig().AdaptiveFlush {
 		t.Fatalf("explicit write window must remain shared: writes=%d wal=%d", cfg.WriteMaxPerTenant, cfg.IngestWALMaxPerTenant)
 	}
 	t.Setenv("GRAPHDB_INGEST_WAL_MAX_PER_TENANT", "3")
