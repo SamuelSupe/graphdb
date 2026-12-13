@@ -163,9 +163,9 @@ type ingestAdmissionStore interface {
 	beginIngestAcceptance(context.Context, string) (func(), error)
 }
 
-const (
-	ingestWALGenerationCaptureTimeout = 25 * time.Millisecond
-)
+// A generation lookup may require two sequential object reads, including
+// the purge tombstone. Keep a ceiling even for callers without a deadline.
+const ingestWALGenerationCaptureTimeout = 5 * time.Second
 
 type walIngestEnvelope struct {
 	RecordID           string                 `json:"record_id"`

@@ -120,8 +120,8 @@ func (s *TenantStore) buildOutOfCoreCommitIndexUpdate(
 		work.baseVersion = -1
 	}
 	// Pass after strictly as an ephemeral single-call handoff for uncontended
-	// synchronous index updates; runCommitIndexUpdate immediately clears it
-	// before waiting on any predecessor, coalescing, admission retry, or exit
+	// synchronous index updates. Clear it under the queue lock before any
+	// predecessor or maintenance wait, coalescing, admission retry, or exit
 	// so large graphs are never pinned in RAM AND uncontended out-of-core
 	// commits avoid reloading the entire graph back from S3 (Bug #190).
 	work.ephemeralAfter = after

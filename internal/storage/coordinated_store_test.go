@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -212,7 +213,9 @@ func TestCoordinatedStoreZombieWriterSplitBrainFencing(t *testing.T) {
 	ctx := context.Background()
 	srv := newStrictZeroCASS3Server(t, "graphdb-split-brain")
 
+	var offset atomic.Int64
 	eng, err := coordengine.Open(coordengine.Config{
+		Clock:                func() time.Time { return time.Now().UTC().Add(time.Duration(offset.Load())) },
 		Storage:              coordengine.StorageLocal,
 		DataDir:              t.TempDir(),
 		DisableFsyncInterval: true,
@@ -222,8 +225,8 @@ func TestCoordinatedStoreZombieWriterSplitBrainFencing(t *testing.T) {
 	}
 	defer eng.Close()
 
-	writerA, coordA := newCoordinatedTestStore(t, srv, eng, "prod", "writer-a", 180*time.Millisecond, 0)
-	writerB, _ := newCoordinatedTestStore(t, srv, eng, "prod", "writer-b", 180*time.Millisecond, 0)
+	writerA, coordA := newCoordinatedTestStore(t, srv, eng, "prod", "writer-a", 30*time.Second, 0)
+	writerB, _ := newCoordinatedTestStore(t, srv, eng, "prod", "writer-b", 30*time.Second, 0)
 
 	// Writer A acquires Epoch=1 and commits v1.
 	m1, err := writerA.Commit(ctx, "tenant-a", graph.Mutations{
@@ -247,7 +250,7 @@ func TestCoordinatedStoreZombieWriterSplitBrainFencing(t *testing.T) {
 	}
 
 	// Simulate Writer A STW pause beyond LeaseTTL.
-	time.Sleep(240 * time.Millisecond)
+	offset.Store(int64(time.Minute))
 
 	// Writer B seamlessly acquires Epoch=2 and commits v2.
 	m2, err := writerB.Commit(ctx, "tenant-a", graph.Mutations{

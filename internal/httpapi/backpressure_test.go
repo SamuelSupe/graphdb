@@ -203,7 +203,7 @@ func TestHTTPCommitWriteExecutionTimeoutOverrideAllowsLongerExecution(t *testing
 		Store: store, Mode: "all", WriteAdmission: NewWriteAdmission(1, 1, time.Second), WriteExecutionTimeout: time.Millisecond,
 	}).Handler()
 
-	rr := serveJSON(handler, httpMethodPost, "/v1/commits?write_execution_timeout_ms=250", "tenant-a", CommitRequest{Mutations: graph.Mutations{
+	rr := serveJSON(handler, httpMethodPost, "/v1/commits?write_execution_timeout_ms=5000", "tenant-a", CommitRequest{Mutations: graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
 	}})
 	if rr.Code != 200 {

@@ -367,20 +367,43 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 	checkpointKey := path.Join(streamPrefix, ingestWALCheckpointObject)
 	segmentsPrefix := path.Join(streamPrefix, "segments") + "/"
 
-	// Probe checkpoint.wal epoch and segments/ max epoch BEFORE invoking caller replay
-	// or capturing ckptMeta so any epoch bump + lease re-acquisition happens while
-	// holding the exclusive lease continuously afterwards (P0-R7-13).
-	observedMaxEpoch, probeErr := probeObservedObjectWALEpoch(context.Background(), objects, checkpointKey, segmentsPrefix)
-	if probeErr != nil {
-		_ = releaseObjectWALStreamLease(context.Background(), objects, leaseKey, acquired)
-		return nil, probeErr
+	w := &IngestWAL{
+		config:        cfg,
+		objects:       objects,
+		streamPrefix:  streamPrefix,
+		leaseKey:      leaseKey,
+		checkpointKey: checkpointKey,
+		appendCh:      make(chan ingestWALAppendRequest, max(64, cfg.AppendQueue)),
+		pruneCh:       make(chan ingestWALPruneRequest, 16),
+		bgCkptCh:      make(chan func(error), 16),
+		closeCh:       make(chan struct{}),
+		doneCh:        make(chan struct{}),
+	}
+	// A checkpoint probe or replay can outlast the initial lease. Keep ownership
+	// through recovery and retire the latest ETag on any failed open.
+	w.startLeaseRenewal(acquired)
+	started := false
+	defer func() {
+		if !started && w.leaseClose != nil {
+			w.stopLeaseRenewal()
+			w.releaseLease()
+		}
+	}()
+
+	observedMaxEpoch, err := probeObservedObjectWALEpoch(context.Background(), objects, checkpointKey, segmentsPrefix)
+	if err != nil {
+		return nil, err
 	}
 	if observedMaxEpoch >= acquired.epoch {
-		bumped, bumpErr := ensureObjectWALLeaseAboveObservedEpochs(context.Background(), objects, leaseKey, cfg.streamID(), token, cfg.LeaseTTL, acquired, observedMaxEpoch)
-		if bumpErr != nil {
-			return nil, bumpErr
+		// Serialize the epoch change with renewal, which can replace the CAS
+		// token. The epoch helper releases the lease itself if the bump fails.
+		w.stopLeaseRenewal()
+		acquired.meta = w.leaseMeta
+		acquired, err = ensureObjectWALLeaseAboveObservedEpochs(context.Background(), objects, leaseKey, cfg.streamID(), token, cfg.LeaseTTL, acquired, observedMaxEpoch)
+		if err != nil {
+			return nil, err
 		}
-		acquired = bumped
+		w.startLeaseRenewal(acquired)
 	}
 
 	liveState := make(map[string]*objectWALLiveRecord)
@@ -422,7 +445,6 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 		return applyAndTrack(rec)
 	})
 	if ckptErr != nil {
-		_ = releaseObjectWALStreamLease(context.Background(), objects, leaseKey, acquired)
 		return nil, ckptErr
 	}
 	if ckptFound {
@@ -434,18 +456,15 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 	}
 	ckptMeta, ckptMetaErr := objectMeta(context.Background(), objects, checkpointKey)
 	if ckptMetaErr != nil && !errors.Is(ckptMetaErr, ErrNotFound) {
-		_ = releaseObjectWALStreamLease(context.Background(), objects, leaseKey, acquired)
 		return nil, ckptMetaErr
 	}
 
 	listed, err := objects.List(context.Background(), segmentsPrefix)
 	if err != nil {
-		_ = releaseObjectWALStreamLease(context.Background(), objects, leaseKey, acquired)
 		return nil, err
 	}
 	parsed, staleZombies, higherMinLSN, maxSegEpoch := filterAndSortObjectWALSegmentsWithWatermark(listed, ckptEpoch)
 	if max(ckptEpoch, maxSegEpoch) >= acquired.epoch {
-		_ = releaseObjectWALStreamLease(context.Background(), objects, leaseKey, acquired)
 		return nil, fmt.Errorf("%w: WAL stream epoch %d exceeded acquired lease epoch %d", ErrIngestWALLocked, max(ckptEpoch, maxSegEpoch), acquired.epoch)
 	}
 
@@ -465,7 +484,6 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 				return nil
 			})
 			if decodeErr != nil {
-				_ = releaseObjectWALStreamLease(context.Background(), objects, leaseKey, acquired)
 				return nil, decodeErr
 			}
 			if !segFound {
@@ -480,7 +498,6 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 					continue
 				}
 				if applyErr := applyAndTrack(rec); applyErr != nil {
-					_ = releaseObjectWALStreamLease(context.Background(), objects, leaseKey, acquired)
 					return nil, applyErr
 				}
 			}
@@ -495,7 +512,6 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 				return applyAndTrack(rec)
 			})
 			if decodeErr != nil {
-				_ = releaseObjectWALStreamLease(context.Background(), objects, leaseKey, acquired)
 				return nil, decodeErr
 			}
 			if !segFound {
@@ -517,34 +533,6 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 			bytes:    segBytes,
 		})
 	}
-	if len(staleZombies) > 0 {
-		zombieKeys := make([]string, len(staleZombies))
-		for i, z := range staleZombies {
-			zombieKeys[i] = z.info.Key
-		}
-		_ = deleteObjectBatch(context.Background(), objects, zombieKeys)
-	}
-
-	w := &IngestWAL{
-		config:            cfg,
-		objects:           objects,
-		streamPrefix:      streamPrefix,
-		leaseKey:          leaseKey,
-		walFenceNS:        acquired.fenceNS,
-		leaseOwner:        acquired.ownerID,
-		leaseToken:        acquired.fenceToken,
-		leaseEpoch:        acquired.epoch,
-		leaseMeta:         acquired.meta,
-		leaseExpiresAt:    acquired.expiresAt,
-		leaseDeadlineMono: acquired.localDeadline,
-		checkpointKey:     checkpointKey,
-		appendCh:          make(chan ingestWALAppendRequest, max(64, cfg.AppendQueue)),
-		pruneCh:           make(chan ingestWALPruneRequest, 16),
-		bgCkptCh:          make(chan func(error), 16),
-		closeCh:           make(chan struct{}),
-		doneCh:            make(chan struct{}),
-		leaseClose:        make(chan struct{}),
-	}
 	w.hasCheckpoint.Store(hasCheckpoint)
 
 	state := &objectWALWriterState{
@@ -562,10 +550,19 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 		writtenLSN:     highestLSN,
 		durableLSN:     highestLSN,
 	}
-	state.observeState(0)
+	if err := state.ensureLeaseBeforeMutation(); err != nil {
+		return nil, err
+	}
+	if len(staleZombies) > 0 {
+		zombieKeys := make([]string, len(staleZombies))
+		for i, z := range staleZombies {
+			zombieKeys[i] = z.info.Key
+		}
+		_ = deleteObjectBatch(context.Background(), objects, zombieKeys)
+	}
 
-	w.leaseWG.Add(1)
-	go w.runLeaseRenewal()
+	state.observeState(0)
+	started = true
 	go state.run()
 	return w, nil
 }
@@ -948,6 +945,25 @@ func releaseObjectWALStreamLease(ctx context.Context, objects ObjectStore, key s
 	return nil
 }
 
+func (w *IngestWAL) startLeaseRenewal(lease acquiredWALStreamLease) {
+	w.walFenceNS = lease.fenceNS
+	w.leaseOwner = lease.ownerID
+	w.leaseToken = lease.fenceToken
+	w.leaseEpoch = lease.epoch
+	w.leaseMeta = lease.meta
+	w.leaseExpiresAt = lease.expiresAt
+	w.leaseDeadlineMono = lease.localDeadline
+	w.leaseClose = make(chan struct{})
+	w.leaseWG.Add(1)
+	go w.runLeaseRenewal()
+}
+
+func (w *IngestWAL) stopLeaseRenewal() {
+	close(w.leaseClose)
+	w.leaseWG.Wait()
+	w.leaseClose = nil
+}
+
 func (w *IngestWAL) runLeaseRenewal() {
 	defer w.leaseWG.Done()
 	interval := w.config.LeaseTTL / 3
@@ -1244,26 +1260,29 @@ func (w *IngestWAL) requestCheckpoint(callback func(error)) {
 	}
 }
 
+func (w *IngestWAL) releaseLease() {
+	w.leaseMu.Lock()
+	meta := w.leaseMeta
+	exp := w.leaseExpiresAt
+	w.leaseMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = releaseObjectWALStreamLease(ctx, w.objects, w.leaseKey, acquiredWALStreamLease{
+		fenceNS:    w.walFenceNS,
+		ownerID:    w.leaseOwner,
+		fenceToken: w.leaseToken,
+		epoch:      w.leaseEpoch,
+		meta:       meta,
+		expiresAt:  exp,
+	})
+}
+
 func (w *IngestWAL) Close() error {
 	w.closeOnce.Do(func() {
-		close(w.leaseClose)
-		w.leaseWG.Wait()
+		w.stopLeaseRenewal()
 		close(w.closeCh)
 		<-w.doneCh
-		w.leaseMu.Lock()
-		meta := w.leaseMeta
-		exp := w.leaseExpiresAt
-		w.leaseMu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = releaseObjectWALStreamLease(ctx, w.objects, w.leaseKey, acquiredWALStreamLease{
-			fenceNS:    w.walFenceNS,
-			ownerID:    w.leaseOwner,
-			fenceToken: w.leaseToken,
-			epoch:      w.leaseEpoch,
-			meta:       meta,
-			expiresAt:  exp,
-		})
+		w.releaseLease()
 		if fatal := w.currentError(); fatal != nil && !errors.Is(fatal, ErrIngestWALClosed) {
 			w.closeErr = fatal
 		}

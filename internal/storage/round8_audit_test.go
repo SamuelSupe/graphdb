@@ -846,6 +846,121 @@ func TestProp_Round8_PITRAuthoritativeReplayAndAtomicClone(t *testing.T) {
 	if _, err := store.CloneTenantAtVersion(ctx, "t-pitr-r8", 2, "t-pitr-r8-clone"); !errors.Is(err, ErrConflict) {
 		t.Fatalf("duplicate CloneTenantAtVersion err = %v, want ErrConflict", err)
 	}
+	_, snapshot, err := cold.LoadAtVersion(ctx, "t-pitr-r8", 1)
+	if err != nil || !snapshot.UpdatedAt.Equal(t0) || snapshot.HeadCommitID == "" {
+		t.Errorf("retained snapshot lost its commit metadata: %+v, err=%v", snapshot, err)
+	}
+
+	// A manifest reference must remain authoritative even when its object is missing.
+	manifest, _, err := store.getManifest(ctx, "t-pitr-r8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := manifest.CommitKeys[0]
+	data, err := mem.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.Delete(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cold.LoadAtVersion(ctx, "t-pitr-r8", 2); !errors.Is(err, ErrHistoryUnavailable) {
+		t.Errorf("missing published commit with a same-version orphan: %v", err)
+	}
+	if err := mem.Put(ctx, key, data); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Compact(ctx, "t-pitr-r8"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cold.LoadAtVersion(ctx, "t-pitr-r8", 2); !errors.Is(err, ErrHistoryUnavailable) {
+		t.Errorf("ambiguous compacted history: %v", err)
+	}
+}
+
+func TestLoadAtVersionPinsHeadDuringPublication(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	objects := NewMemoryStore()
+	writer := NewTenantStore(objects, "test")
+	commit := func(id string) {
+		t.Helper()
+		if _, err := writer.Commit(ctx, "tenant", graph.Mutations{
+			UpsertEntities: []graph.Entity{{ID: id, Kind: "host"}},
+		}, CommitOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit("first")
+	paused := &pausedManifestReadStore{ObjectStore: objects, started: make(chan struct{}), release: make(chan struct{})}
+	paused.block.Store(true)
+	reader := NewTenantStore(paused, "test")
+	done := make(chan error, 1)
+	go func() {
+		g, m, err := reader.LoadAtVersion(ctx, "tenant", 1)
+		if err == nil && (m.Version != 1 || g.Version != 1 || g.Entities.Len() != 1) {
+			err = fmt.Errorf("read returned graph v%d, manifest v%d, entities %d, want only the first commit", g.Version, m.Version, g.Entities.Len())
+		}
+		done <- err
+	}()
+	select {
+	case <-paused.started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	commit("second")
+	close(paused.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+type replaceHistoryHeadStore struct {
+	ObjectStore
+	reads   atomic.Int32
+	replace func()
+}
+
+func (s *replaceHistoryHeadStore) GetWithMeta(ctx context.Context, key string) ([]byte, ObjectMeta, error) {
+	if strings.HasSuffix(key, "/source/manifest.parquet") && s.reads.Add(1) == 2 {
+		s.replace()
+	}
+	return s.ObjectStore.GetWithMeta(ctx, key)
+}
+
+func TestLoadAtTimeRejectsRecreatedTenantAtSameVersion(t *testing.T) {
+	ctx := context.Background()
+	objects := NewMemoryStore()
+	writer := NewTenantStore(objects, "test")
+	at := time.Now().UTC().Add(-time.Minute)
+	commit := func(ts time.Time, id string) {
+		t.Helper()
+		if _, err := writer.Commit(WithMutationTime(ctx, ts), "source", graph.Mutations{
+			UpsertEntities: []graph.Entity{{ID: id, Kind: "host"}},
+		}, CommitOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit(at.Add(-time.Minute), "old")
+	reader := NewTenantStore(&replaceHistoryHeadStore{ObjectStore: objects, replace: func() {
+		if _, err := writer.PurgeTenant(ctx, "source", true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writer.CreateTenant(ctx, "source", TenantCreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		commit(at.Add(time.Minute), "replacement")
+	}}, "test")
+	g, _, err := reader.LoadAtTime(ctx, "source", at)
+	if errors.Is(err, ErrHistoryUnavailable) {
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := g.GetEntity("old"); !ok {
+		t.Fatal("historical read returned a different incarnation of the tenant")
+	}
 }
 
 type snapGetCountingStore struct {
@@ -929,7 +1044,11 @@ func TestProp_Round8_OutOfCoreNoDoubleReloadAndDRProbeStrictness(t *testing.T) {
 	})
 
 	t.Run("Bug191_CoordLeaseHandoverAndMeteredAccounting", func(t *testing.T) {
-		eng, err := engine.Open(engine.Config{Storage: engine.StorageMemory})
+		var offset atomic.Int64
+		eng, err := engine.Open(engine.Config{
+			Storage: engine.StorageMemory,
+			Clock:   func() time.Time { return time.Now().UTC().Add(time.Duration(offset.Load())) },
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -946,8 +1065,8 @@ func TestProp_Round8_OutOfCoreNoDoubleReloadAndDRProbeStrictness(t *testing.T) {
 		defer coordObj.CloseArchive(ctx)
 
 		metered := NewMeteredObjectStore(coordObj, nil, nil)
-		w1 := NewTenantStoreWithOptions(metered, "graphdb", TenantStoreOptions{InstanceID: "w-1", LeaseTTL: 60 * time.Millisecond})
-		w2 := NewTenantStoreWithOptions(metered, "graphdb", TenantStoreOptions{InstanceID: "w-2", LeaseTTL: 60 * time.Millisecond})
+		w1 := NewTenantStoreWithOptions(metered, "graphdb", TenantStoreOptions{InstanceID: "w-1", LeaseTTL: 30 * time.Second})
+		w2 := NewTenantStoreWithOptions(metered, "graphdb", TenantStoreOptions{InstanceID: "w-2", LeaseTTL: 30 * time.Second})
 
 		if _, err := w1.Commit(ctx, "t-handover", graph.Mutations{
 			UpsertCITypes:  []graph.CIType{{Name: "host"}},
@@ -961,8 +1080,8 @@ func TestProp_Round8_OutOfCoreNoDoubleReloadAndDRProbeStrictness(t *testing.T) {
 		}, CommitOptions{}); !errors.Is(err, ErrLeaseHeld) {
 			t.Fatalf("expected ErrLeaseHeld, got %v", err)
 		}
-		// Wait for lease expiry, then w2 takes over -> MUST record LeaseHandover!
-		time.Sleep(80 * time.Millisecond)
+		// Expire the first lease without making either commit race a wall-clock deadline.
+		offset.Store(int64(time.Minute))
 		if _, err := w2.Commit(ctx, "t-handover", graph.Mutations{
 			UpsertEntities: []graph.Entity{{ID: "h:2", Kind: "host"}},
 		}, CommitOptions{}); err != nil {

@@ -703,7 +703,7 @@ func TestLocalMaintenanceAllowsWALPublicationAndCatchesUp(t *testing.T) {
 				}
 				store.indexUpdateMu.Lock()
 				pending := store.pendingIngestIndexes["tenant-a"]
-				retainedGraphs := directDone == nil && (pending == nil || pending.before != nil || pending.after != nil)
+				retainedGraphs := directDone == nil && (pending == nil || pending.before != nil || pending.after != nil || pending.ephemeralAfter != nil)
 				done := store.indexUpdateTails["tenant-a"]
 				store.indexUpdateMu.Unlock()
 				if retainedGraphs {

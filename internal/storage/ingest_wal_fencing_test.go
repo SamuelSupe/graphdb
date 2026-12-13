@@ -8,6 +8,7 @@ import (
 	"path"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	coordengine "github.com/SamuelSupe/graphdb/v3/internal/coord/engine"
@@ -33,6 +34,54 @@ func TestIngestWALEpochFencedSegmentNamesAndLegacyCompat(t *testing.T) {
 	if _, _, _, ok := parseObjectWALSegmentName("bad-name.txt"); ok {
 		t.Fatal("expected non-.wal filename to be rejected")
 	}
+}
+
+func TestIngestWALRetainsLeaseDuringReplay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		cfg := DefaultIngestWALConfig("slow-replay")
+		cfg.Objects = NewMemoryStore()
+		cfg.LeaseTTL = time.Second
+		cfg.FsyncInterval = 0
+		leaseKey := path.Join(cfg.streamPrefix(), ingestWALLeaseObject)
+		// Force an epoch bump on the first open and a normal acquisition on retry.
+		if err := cfg.Objects.Put(ctx, leaseKey, []byte(`{"fence_epoch":1}`)); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		if err := encodeIngestWALFrame(&buf, IngestWALAccepted, 1, []byte(`{"record_id":"live"}`)); err != nil {
+			t.Fatal(err)
+		}
+		segKey := path.Join(cfg.streamPrefix(), "segments", formatObjectWALSegmentName(7, 1, 1))
+		if err := cfg.Objects.Put(ctx, segKey, buf.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		replayErr := errors.New("abort replay")
+		_, err := openIngestWAL(cfg, func(IngestWALRecord) error {
+			time.Sleep(2 * cfg.LeaseTTL)
+			if _, err := acquireObjectWALStreamLease(ctx, cfg.Objects, leaseKey, cfg.streamID(), "other", cfg.LeaseTTL); !errors.Is(err, ErrIngestWALLocked) {
+				t.Errorf("competing writer during replay: got %v, want ErrIngestWALLocked", err)
+			}
+			return replayErr
+		}, nil)
+		if !errors.Is(err, replayErr) {
+			t.Fatalf("abort replay: %v", err)
+		}
+
+		// Failed recovery must immediately release the latest renewed lease.
+		w, err := openIngestWAL(cfg, func(IngestWALRecord) error {
+			time.Sleep(2 * cfg.LeaseTTL)
+			return nil
+		}, nil)
+		if err != nil {
+			t.Fatalf("retry replay: %v", err)
+		}
+		defer w.Close()
+		res, err := w.Append(ctx, IngestWALAccepted, []byte(`{"record_id":"next"}`))
+		if err != nil || res.LSN != 2 || w.leaseEpoch <= 7 {
+			t.Fatalf("append after replay: epoch=%d result=%+v err=%v", w.leaseEpoch, res, err)
+		}
+	})
 }
 
 func TestIngestWALZeroS3CASZombieWriterCannotOverwriteOrResurrect(t *testing.T) {

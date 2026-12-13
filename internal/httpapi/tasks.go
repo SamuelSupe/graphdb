@@ -74,7 +74,36 @@ func (s *Server) task(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "task path must be /v1/tasks/{id}")
 		return
 	}
+	// Restore holds an exclusive graph read view and temporarily marks the
+	// tenant as purged. Its retained task record remains readable throughout.
+	status, err := s.Store.TenantStatus(r.Context(), tenantID)
+	if err != nil {
+		writeStorageError(w, err)
+		return
+	}
+	var blocked error
+	switch status {
+	case storage.TenantStatusDeleted:
+		blocked = storage.ErrTenantDeleted
+	case storage.TenantStatusInitializing:
+		blocked = storage.ErrTenantInitializing
+	}
+	if blocked != nil {
+		visible, err := s.Store.RestoreTaskVisible(r.Context(), tenantID)
+		if err != nil {
+			writeStorageError(w, err)
+			return
+		}
+		if !visible {
+			writeStorageError(w, blocked)
+			return
+		}
+	}
 	task, err := s.Store.GetTask(r.Context(), tenantID, taskID)
+	if blocked != nil && (err != nil || task.Type != storage.TaskTypeTenantRestore) {
+		writeStorageError(w, blocked)
+		return
+	}
 	if err != nil {
 		writeStorageError(w, err)
 		return

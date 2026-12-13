@@ -69,9 +69,27 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 	if coordMode == "" {
 		coordMode = "s3cas"
 	}
+	indexCacheDir := strings.TrimSpace(cfg.ReaderIndexCacheDir)
 	blockCacheDir := strings.TrimSpace(cfg.BlockCacheDir)
-	if blockCacheDir == "" && strings.TrimSpace(cfg.ReaderIndexCacheDir) != "" {
-		blockCacheDir = filepath.Join(strings.TrimSpace(cfg.ReaderIndexCacheDir), "blocks")
+	if storeKind == "s3" && (indexCacheDir != "" || blockCacheDir != "") {
+		// Object keys only identify data within a backend. A reused cache
+		// volume must not serve or evict files from another bucket.
+		endpoint := strings.TrimRight(strings.TrimSpace(cfg.S3.Endpoint), "/")
+		region := strings.TrimSpace(cfg.S3.Region)
+		if region == "" {
+			region = "us-east-1"
+		}
+		identity := strings.Join([]string{endpoint, region, strings.TrimSpace(cfg.S3.Bucket)}, "\x00")
+		namespace := fmt.Sprintf("s3-%x", sha256.Sum256([]byte(identity)))
+		if indexCacheDir != "" {
+			indexCacheDir = filepath.Join(indexCacheDir, namespace)
+		}
+		if blockCacheDir != "" {
+			blockCacheDir = filepath.Join(blockCacheDir, namespace, "blocks")
+		}
+	}
+	if blockCacheDir == "" && indexCacheDir != "" {
+		blockCacheDir = filepath.Join(indexCacheDir, "blocks")
 	}
 	var blockCache *storage.ImmutableBlockCache
 	if cfg.BlockCacheMaxMemoryBytes > 0 || blockCacheDir != "" {
@@ -338,7 +356,7 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 		IndexObjectCache: storage.IndexObjectCacheConfig{
 			MaxEntries:              cfg.ReaderIndexCacheEntries,
 			MaxBytes:                cfg.ReaderIndexCacheMaxBytes,
-			DiskDir:                 cfg.ReaderIndexCacheDir,
+			DiskDir:                 indexCacheDir,
 			EntityPageCacheEntries:  cfg.ReaderEntityPageCacheEntries,
 			EntityPageCacheMaxBytes: cfg.ReaderEntityPageCacheMaxBytes,
 		},

@@ -1454,14 +1454,17 @@ func TestReaderCacheInvalidationDuringSlowLoadPreventsStalePublish(t *testing.T)
 	if _, err := store.Commit(ctx, "tenant-a", sampleMutations(), CommitOptions{}); err != nil {
 		t.Fatalf("commit v1: %v", err)
 	}
-	cache := NewReaderCache(store, time.Nanosecond)
+	// Use a separate reader so the writer cannot complete the paused load
+	// through write-through publication before the explicit invalidation.
+	reader := NewTenantStore(base, "test")
+	cache := NewReaderCache(reader, time.Minute)
 	if _, _, err := cache.Load(ctx, "tenant-a"); err != nil {
 		t.Fatalf("warm cache: %v", err)
 	}
 	cache.Invalidate("tenant-a")
-	store.deleteWriteCache("tenant-a")
+	reader.deleteWriteCache("tenant-a")
 	pausing := &pauseOnceReadStore{ObjectStore: base, substring: "/commits/", paused: make(chan struct{}), resume: make(chan struct{})}
-	store.Objects = pausing
+	reader.Objects = pausing
 
 	done := make(chan struct {
 		manifest Manifest

@@ -12,12 +12,25 @@ import (
 )
 
 func TestLocalIndexUpdatesCoalesceWhileWaitingForBuildResources(t *testing.T) {
-	for _, schemaChange := range []bool{false, true} {
-		t.Run(fmt.Sprintf("schema_change_%t", schemaChange), func(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		schemaChange bool
+		outOfCore    bool
+	}{
+		{name: "schema_change_false"},
+		{name: "schema_change_true", schemaChange: true},
+		{name: "cross_out_of_core_threshold", outOfCore: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			files := NewMemoryStore()
 			store := NewTenantStore(files, "test")
+			if tc.outOfCore {
+				// The first update owns a full graph. Subsequent updates only
+				// carry a deferred delta once the fourth entity is published.
+				store.OutOfCoreWriteThresholdEntities = 4
+			}
 			defer store.ShutdownTasks(context.Background())
 			if _, err := store.Commit(ctx, "tenant-a", indexMutations(), CommitOptions{}); err != nil {
 				t.Fatal(err)
@@ -48,7 +61,7 @@ func TestLocalIndexUpdatesCoalesceWhileWaitingForBuildResources(t *testing.T) {
 			}
 			for i := range 3 {
 				m := graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:joined", Kind: "host", Fields: graph.Fields{"hostname": fmt.Sprintf("joined-%d", i), "payload": strings.Repeat("x", (i+1)*16000)}}}}
-				if schemaChange && i == 1 {
+				if tc.schemaChange && i == 1 {
 					m.UpsertCITypes = []graph.CIType{{Name: "host", Fields: map[string]graph.FieldSpec{"hostname": {Type: "string", Indexed: true}, "payload": {Type: "string"}}}}
 				}
 				commit(m)
@@ -93,7 +106,7 @@ func TestLocalIndexUpdatesCoalesceWhileWaitingForBuildResources(t *testing.T) {
 					t.Fatal("coalesced callers did not complete")
 				}
 			}
-			if count := counted.count(store.indexCatalogKey("tenant-a")); count != 1 {
+			if count := counted.count(store.indexCatalogKey("tenant-a")); !tc.outOfCore && count != 1 {
 				t.Fatalf("catalog publications = %d, want one latest publication for four updates", count)
 			}
 			catalog, err := store.GetIndexCatalog(ctx, "tenant-a")

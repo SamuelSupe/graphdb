@@ -1,15 +1,16 @@
 package storage
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"golang.org/x/sync/errgroup"
 )
 
 // ErrHistoryUnavailable indicates the requested historical version or timestamp
@@ -67,6 +68,11 @@ func (s *TenantStore) ListVersionHistory(ctx context.Context, tenantID string, l
 	if err := ValidateTenantID(tenantID); err != nil {
 		return nil, err
 	}
+	ctx, release, err := s.ReadViewContext(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	manifest, _, err := s.getManifest(ctx, tenantID)
 	if err != nil {
 		return nil, err
@@ -160,7 +166,12 @@ func (s *TenantStore) LoadAtVersion(ctx context.Context, tenantID string, target
 	if targetVersion < 0 {
 		return nil, Manifest{}, fmt.Errorf("%w: target version %d must be non-negative", ErrInvalidArgument, targetVersion)
 	}
-	liveManifest, _, err := s.getManifest(ctx, tenantID)
+	ctx, release, err := s.ReadViewContext(ctx, tenantID)
+	if err != nil {
+		return nil, Manifest{}, err
+	}
+	defer release()
+	liveManifest, meta, err := s.getManifest(ctx, tenantID)
 	if err != nil {
 		return nil, Manifest{}, err
 	}
@@ -171,7 +182,27 @@ func (s *TenantStore) LoadAtVersion(ctx context.Context, tenantID string, target
 		return graph.New(), Manifest{TenantID: tenantID, Version: 0}, nil
 	}
 	if targetVersion == liveManifest.Version {
-		return s.Load(ctx, tenantID)
+		// A second head lookup could follow a concurrent commit past targetVersion.
+		loaded, err := s.loadManifestGraph(ctx, tenantID, liveManifest, meta)
+		if err != nil {
+			return nil, Manifest{}, historyReadError(err)
+		}
+		// Compaction can advance manifest.UpdatedAt without changing the
+		// graph. Prefer the same commit time shown in version history.
+		if tail := loaded.CommitTail.items; len(tail) > 0 && tail[len(tail)-1].Commit.Version == targetVersion {
+			if ts := tail[len(tail)-1].Commit.CreatedAt; !ts.IsZero() {
+				loaded.Manifest.UpdatedAt = ts.UTC()
+			}
+		} else if liveManifest.SnapshotVersion > 0 {
+			commits, err := s.discoverRetainedCommitsRange(ctx, tenantID, liveManifest, targetVersion, targetVersion)
+			if err != nil {
+				return nil, Manifest{}, err
+			}
+			if ts := commits[targetVersion].Commit.CreatedAt; !ts.IsZero() {
+				loaded.Manifest.UpdatedAt = ts.UTC()
+			}
+		}
+		return loaded.Graph, loaded.Manifest, nil
 	}
 
 	// Find highest available snapshot <= targetVersion (fast-pathing liveManifest
@@ -183,7 +214,22 @@ func (s *TenantStore) LoadAtVersion(ctx context.Context, tenantID string, target
 
 	var headCommitID string
 	var updatedAt time.Time
-	if baseVersion < targetVersion {
+	if baseVersion == targetVersion {
+		// Snapshots preserve graph state but do not encode commit identity.
+		commits, err := s.discoverRetainedCommitsRange(ctx, tenantID, liveManifest, targetVersion, targetVersion)
+		if err != nil {
+			return nil, Manifest{}, err
+		}
+		if item, ok := commits[targetVersion]; ok {
+			headCommitID, updatedAt = item.Commit.ID, item.Commit.CreatedAt
+		} else {
+			meta, err := objectMeta(ctx, s.Objects, cmp.Or(baseCatKey, baseSnapKey))
+			if err != nil {
+				return nil, Manifest{}, historyReadError(err)
+			}
+			updatedAt = meta.LastModified.UTC()
+		}
+	} else {
 		commits, err := s.discoverRetainedCommitsRange(ctx, tenantID, liveManifest, baseVersion+1, targetVersion)
 		if err != nil {
 			return nil, Manifest{}, err
@@ -224,33 +270,69 @@ func (s *TenantStore) LoadAtVersion(ctx context.Context, tenantID string, target
 	return baseGraph, histManifest, nil
 }
 
-// ResolveVersionAtTime resolves the latest historical version whose recorded
-// timestamp is <= targetTime without decoding or replaying graph payloads.
+// ResolveVersionAtTime selects the latest retained version recorded at or before targetTime.
 func (s *TenantStore) ResolveVersionAtTime(ctx context.Context, tenantID string, targetTime time.Time) (int64, error) {
+	entry, err := s.historyEntryAtTime(ctx, tenantID, targetTime)
+	return entry.Version, err
+}
+
+func (s *TenantStore) historyEntryAtTime(ctx context.Context, tenantID string, targetTime time.Time) (VersionHistoryEntry, error) {
 	if targetTime.IsZero() {
-		return 0, fmt.Errorf("%w: target timestamp is required", ErrInvalidArgument)
+		return VersionHistoryEntry{}, fmt.Errorf("%w: target timestamp is required", ErrInvalidArgument)
 	}
 	history, err := s.ListVersionHistory(ctx, tenantID, 0)
 	if err != nil {
-		return 0, err
+		return VersionHistoryEntry{}, err
 	}
-	targetUTC := targetTime.UTC()
 	for _, entry := range history {
-		if !entry.Timestamp.IsZero() && !entry.Timestamp.UTC().After(targetUTC) {
-			return entry.Version, nil
+		if !entry.Timestamp.IsZero() && !entry.Timestamp.After(targetTime) {
+			return entry, nil
 		}
 	}
-	return 0, fmt.Errorf("%w: no version recorded at or before %s", ErrHistoryUnavailable, targetUTC.Format(time.RFC3339Nano))
+	return VersionHistoryEntry{}, fmt.Errorf("%w: no version recorded at or before %s", ErrHistoryUnavailable, targetTime.UTC().Format(time.RFC3339Nano))
 }
 
-// LoadAtTime resolves the latest historical version whose commit or snapshot
-// timestamp is <= targetTime and reconstructs its exact graph state.
+// LoadAtTime reconstructs a retained graph at or before targetTime.
 func (s *TenantStore) LoadAtTime(ctx context.Context, tenantID string, targetTime time.Time) (*graph.Graph, Manifest, error) {
-	ver, err := s.ResolveVersionAtTime(ctx, tenantID, targetTime)
+	ctx, release, err := s.ReadViewContext(ctx, tenantID)
 	if err != nil {
 		return nil, Manifest{}, err
 	}
-	return s.LoadAtVersion(ctx, tenantID, ver)
+	defer release()
+	entry, err := s.historyEntryAtTime(ctx, tenantID, targetTime)
+	if err != nil {
+		return nil, Manifest{}, err
+	}
+	return s.loadHistoryEntry(ctx, tenantID, entry)
+}
+
+func (s *TenantStore) loadHistoryEntry(ctx context.Context, tenantID string, entry VersionHistoryEntry) (*graph.Graph, Manifest, error) {
+	g, m, err := s.LoadAtVersion(ctx, tenantID, entry.Version)
+	if err != nil {
+		return nil, Manifest{}, err
+	}
+	// A remote purge and recreation can reuse a version number between
+	// discovery and replay. A snapshot without a commit only has its timestamp.
+	if (entry.CommitID != "" && entry.CommitID != m.HeadCommitID) ||
+		(!entry.Timestamp.IsZero() && !entry.Timestamp.Equal(m.UpdatedAt)) {
+		return nil, Manifest{}, fmt.Errorf("%w: version %d changed during replay", ErrHistoryUnavailable, entry.Version)
+	}
+	return g, m, nil
+}
+
+// CloneTenantAtTime branches the graph selected by targetTime and returns its source version.
+func (s *TenantStore) CloneTenantAtTime(ctx context.Context, srcTenantID string, targetTime time.Time, dstTenantID string) (Manifest, int64, error) {
+	ctx, release, err := s.ReadViewContext(ctx, srcTenantID)
+	if err != nil {
+		return Manifest{}, 0, err
+	}
+	defer release()
+	entry, err := s.historyEntryAtTime(ctx, srcTenantID, targetTime)
+	if err != nil {
+		return Manifest{}, 0, err
+	}
+	dst, err := s.cloneTenantFromHistory(ctx, srcTenantID, entry, dstTenantID)
+	return dst, entry.Version, err
 }
 
 // CloneTenantAtVersion creates a brand-new tenant dstTenantID initialized from
@@ -258,6 +340,10 @@ func (s *TenantStore) LoadAtTime(ctx context.Context, tenantID string, targetTim
 // into an independent snapshot. Fails with ErrConflict if dstTenantID already
 // has data.
 func (s *TenantStore) CloneTenantAtVersion(ctx context.Context, srcTenantID string, targetVersion int64, dstTenantID string) (Manifest, error) {
+	return s.cloneTenantFromHistory(ctx, srcTenantID, VersionHistoryEntry{Version: targetVersion}, dstTenantID)
+}
+
+func (s *TenantStore) cloneTenantFromHistory(ctx context.Context, srcTenantID string, entry VersionHistoryEntry, dstTenantID string) (Manifest, error) {
 	if err := ValidateTenantID(srcTenantID); err != nil {
 		return Manifest{}, err
 	}
@@ -271,11 +357,15 @@ func (s *TenantStore) CloneTenantAtVersion(ctx context.Context, srcTenantID stri
 		return Manifest{}, err
 	}
 	// Ensure destination tenant does not already have committed data.
-	if existing, _, err := s.getManifest(ctx, dstTenantID); err == nil && existing.Version > 0 {
+	existing, _, err := s.getManifest(ctx, dstTenantID)
+	if err != nil {
+		return Manifest{}, err
+	}
+	if existing.Version > 0 {
 		return Manifest{}, fmt.Errorf("%w: destination tenant %q already exists at version %d", ErrConflict, dstTenantID, existing.Version)
 	}
 
-	histGraph, _, err := s.LoadAtVersion(ctx, srcTenantID, targetVersion)
+	histGraph, _, err := s.loadHistoryEntry(ctx, srcTenantID, entry)
 	if err != nil {
 		return Manifest{}, err
 	}
@@ -425,12 +515,12 @@ func (s *TenantStore) discoverRetainedCommitsRange(ctx context.Context, tenantID
 
 	// 1. Authoritative commit segments & loose commit keys referenced by liveManifest first.
 	for _, seg := range liveManifest.CommitSegments {
-		if seg.LastVersion < minVersion || seg.FirstVersion > maxVersion {
+		if (seg.LastVersion > 0 && seg.LastVersion < minVersion) || seg.FirstVersion > maxVersion {
 			continue
 		}
 		items, err := s.loadCommitSegment(ctx, tenantID, seg)
 		if err != nil {
-			continue
+			return nil, historyReadError(err)
 		}
 		for _, item := range items {
 			if v := item.Commit.Version; v >= minVersion && v <= maxVersion {
@@ -450,111 +540,118 @@ func (s *TenantStore) discoverRetainedCommitsRange(ctx context.Context, tenantID
 		}
 		pendingKeys = append(pendingKeys, key)
 	}
-	if len(pendingKeys) == 1 {
-		if c, err := s.getCommitObject(ctx, pendingKeys[0]); err == nil {
-			if v := c.Version; v >= minVersion && v <= maxVersion {
-				if _, exists := out[v]; !exists {
-					out[v] = commitSegmentItem{Key: pendingKeys[0], Commit: c}
-				}
+	results := make([]commitSegmentItem, len(pendingKeys))
+	group, readCtx := errgroup.WithContext(ctx)
+	group.SetLimit(8)
+	for i, key := range pendingKeys {
+		if readCtx.Err() != nil {
+			break
+		}
+		group.Go(func() error {
+			item, err := s.readHistoryCommit(readCtx, tenantID, key)
+			if err != nil {
+				return historyReadError(err)
 			}
-		}
-	} else if len(pendingKeys) > 1 {
-		workers := min(8, len(pendingKeys))
-		results := make([]commitSegmentItem, len(pendingKeys))
-		okFlags := make([]bool, len(pendingKeys))
-		jobs := make(chan int, len(pendingKeys))
-		for i := range pendingKeys {
-			jobs <- i
-		}
-		close(jobs)
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for range workers {
-			go func() {
-				defer wg.Done()
-				for idx := range jobs {
-					if ctx.Err() != nil {
-						return
-					}
-					c, err := s.getCommitObject(ctx, pendingKeys[idx])
-					if err == nil {
-						results[idx] = commitSegmentItem{Key: pendingKeys[idx], Commit: c}
-						okFlags[idx] = true
-					}
-				}
-			}()
-		}
-		wg.Wait()
-		for i, item := range results {
-			if !okFlags[i] {
-				continue
-			}
-			if v := item.Commit.Version; v >= minVersion && v <= maxVersion {
-				if _, exists := out[v]; !exists {
-					out[v] = item
-				}
-			}
-		}
+			results[i] = item
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for _, item := range results {
+		out[item.Commit.Version] = item
 	}
 	if len(out) >= neededCount {
 		return out, nil
 	}
 
-	// 2. Scan S3 commits/ ONLY for versions still missing from liveManifest (e.g., pre-compaction history),
-	// skipping any key/segment outside [minVersion, maxVersion] or already populated.
-	commitPrefix := s.commitPrefix(tenantID)
+	// Compaction drops old references. A listing can contain both a published
+	// commit and the losing side of a CAS. Key order cannot identify the winner.
+	candidates := make(map[int64]commitSegmentItem)
+	addCandidate := func(item commitSegmentItem) error {
+		v := item.Commit.Version
+		if v < minVersion || v > maxVersion {
+			return nil
+		}
+		if _, published := out[v]; published {
+			return nil
+		}
+		if v == liveManifest.Version && liveManifest.HeadCommitID != "" && item.Commit.ID != liveManifest.HeadCommitID {
+			return nil
+		}
+		if previous, ok := candidates[v]; ok && previous.Commit.ID != item.Commit.ID {
+			return fmt.Errorf("%w: conflicting retained commits at version %d", ErrHistoryUnavailable, v)
+		}
+		candidates[v] = item
+		return nil
+	}
 	segPrefix := s.commitSegmentPrefix(tenantID)
-	objects, err := s.Objects.List(ctx, commitPrefix)
+	objects, err := s.Objects.List(ctx, s.commitPrefix(tenantID))
 	if err != nil {
 		return nil, err
 	}
 	for _, obj := range objects {
 		if strings.HasPrefix(obj.Key, segPrefix) {
-			if first, last, ok := commitSegmentIdentityFromKey(obj.Key); ok {
-				if last < minVersion || first > maxVersion {
-					continue
-				}
-				allHave := true
-				for v := max(first, minVersion); v <= min(last, maxVersion); v++ {
-					if _, exists := out[v]; !exists {
-						allHave = false
-						break
-					}
-				}
-				if allHave {
-					continue
-				}
+			first, last, ok := commitSegmentIdentityFromKey(obj.Key)
+			if ok && (last < minVersion || first > maxVersion) {
+				continue
 			}
 			items, err := s.loadCommitSegment(ctx, tenantID, CommitSegmentRef{Key: obj.Key})
 			if err != nil {
-				continue
+				return nil, historyReadError(err)
 			}
 			for _, item := range items {
-				if v := item.Commit.Version; v >= minVersion && v <= maxVersion {
-					if _, exists := out[v]; !exists {
-						out[v] = item
-					}
+				if err := addCandidate(item); err != nil {
+					return nil, err
 				}
 			}
 			continue
 		}
-		if ver, _, ok := commitIdentityFromKey(obj.Key); ok {
-			if ver < minVersion || ver > maxVersion {
-				continue
-			}
-			if _, exists := out[ver]; exists {
-				continue
-			}
-		}
-		c, err := s.getCommitObject(ctx, obj.Key)
-		if err != nil {
+		ver, _, ok := commitIdentityFromKey(obj.Key)
+		if !ok || ver < minVersion || ver > maxVersion {
 			continue
 		}
-		if v := c.Version; v >= minVersion && v <= maxVersion {
-			if _, exists := out[v]; !exists {
-				out[v] = commitSegmentItem{Key: obj.Key, Commit: c}
-			}
+		if _, published := out[ver]; published {
+			continue
+		}
+		item, err := s.readHistoryCommit(ctx, tenantID, obj.Key)
+		if err != nil {
+			return nil, historyReadError(err)
+		}
+		if err := addCandidate(item); err != nil {
+			return nil, err
 		}
 	}
+	for v, item := range candidates {
+		out[v] = item
+	}
 	return out, nil
+}
+
+func (s *TenantStore) readHistoryCommit(ctx context.Context, tenantID, key string) (commitSegmentItem, error) {
+	if err := s.validateTenantObjectKey(tenantID, key); err != nil {
+		return commitSegmentItem{}, err
+	}
+	c, err := s.getCommitObject(ctx, key)
+	if err != nil {
+		return commitSegmentItem{}, err
+	}
+	if c.TenantID != tenantID {
+		return commitSegmentItem{}, errTenantCommitMismatch(tenantID, key, c.TenantID)
+	}
+	if err := validateCommitObjectIdentity(key, c); err != nil {
+		return commitSegmentItem{}, err
+	}
+	return commitSegmentItem{Key: key, Commit: c}, nil
+}
+
+func historyReadError(err error) error {
+	if errors.Is(err, ErrNotFound) {
+		return fmt.Errorf("%w: %w", ErrHistoryUnavailable, err)
+	}
+	return err
 }

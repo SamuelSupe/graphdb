@@ -216,9 +216,15 @@ func TestArch_P2_2_NativePITRTimeTravelRetentionAnchorAndBranchCloneINV46(t *tes
 	commitAt(t0.Add(30*time.Minute), graph.Mutations{
 		DeleteEntities: []string{"host:1"},
 	})
-	if _, err := store.Compact(WithMutationTime(ctx, t0.Add(30*time.Minute)), "t-pitr"); err != nil {
+	if _, err := store.Compact(WithMutationTime(ctx, t0.Add(35*time.Minute)), "t-pitr"); err != nil {
 		t.Fatalf("Compact v4: %v", err)
 	}
+	// Compaction preserves the timestamp of the last graph change.
+	_, head, err := store.LoadAtTime(ctx, "t-pitr", t0.Add(32*time.Minute))
+	if err != nil || head.Version != 4 || !head.UpdatedAt.Equal(t0.Add(30*time.Minute)) {
+		t.Fatalf("compacted head at 10:32 = v%d at %v, err=%v", head.Version, head.UpdatedAt, err)
+	}
+
 	// v5 @ 10:40
 	commitAt(t0.Add(40*time.Minute), graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "host:5", Kind: "host", Fields: graph.Fields{"ver": "v5"}}},

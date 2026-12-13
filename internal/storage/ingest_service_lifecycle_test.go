@@ -12,6 +12,37 @@ import (
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
+func TestIngestAcceptReadsGenerationWithinRequestDeadline(t *testing.T) {
+	objects := &countingDelayReadStore{
+		ObjectStore: NewMemoryStore(), substring: "control/tenant-generations/", delay: 60 * time.Millisecond,
+	}
+	store := NewTenantStore(objects, "graphdb")
+	service, err := OpenIngestService(store, testIngestServiceConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeIngestService(t, service)
+	request := ingestEntityRequest("batch-generation", "host:slow")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if _, err := service.Accept(ctx, "tenant-a", request); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired acceptance: %v", err)
+	}
+	retryCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	accepted, err := service.Accept(retryCtx, "tenant-a", request)
+	if err != nil {
+		t.Fatalf("retry with sufficient time for object storage: %v", err)
+	}
+	if err := service.FlushTenant(retryCtx, "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+	result, err := service.Wait(retryCtx, accepted)
+	if err != nil || result.Applied != 1 || result.Failed != 0 {
+		t.Fatalf("retry result = %+v, err = %v", result, err)
+	}
+}
+
 func TestIngestServiceFinalizesLifecycleFenceAsFailed(t *testing.T) {
 	store := &lifecycleFencingIngestStore{err: ErrTenantDeleted}
 	config := testIngestServiceConfig(t)

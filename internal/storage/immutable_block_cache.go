@@ -26,7 +26,7 @@ const (
 	defaultBlockCacheMaxItemBytes  = 16 << 20 // cap single whole-object entry to 16 MiB
 	defaultBlockCacheMaxMemEntries = 65536    // cap total RAM entries (protects against 0-byte flooding)
 	defaultBlockCacheMaxDiskFiles  = 262144   // cap total disk files (protects inode exhaustion)
-	immMemShardCount               = 64
+	maxImmMemShards                = 64
 	immDiskHeaderVersion           = 1
 )
 
@@ -145,7 +145,7 @@ type ImmutableBlockCache struct {
 	maxItemBytes int64
 	dir          string
 
-	memShards [immMemShardCount]immMemShard
+	memShards []immMemShard
 
 	// Lock ordering: ALWAYS acquire ioLocks[h] BEFORE diskMu. Never acquire ioLocks while holding diskMu.
 	diskMu      sync.Mutex
@@ -191,19 +191,19 @@ func NewImmutableBlockCache(cfg ImmutableBlockCacheConfig) (*ImmutableBlockCache
 		diskLRU:      list.New(),
 	}
 	if maxMem > 0 {
-		perShard := maxMem / immMemShardCount
-		rem := maxMem % immMemShardCount
-		perShardEnts := defaultBlockCacheMaxMemEntries / immMemShardCount
+		// Give each shard room for one maximum-size item without borrowing
+		// from other shards. Their independent LRU limits sum to maxMem.
+		count := min(maxImmMemShards, max(1, maxMem/maxItem))
+		c.memShards = make([]immMemShard, count)
+		perShard := maxMem / count
+		rem := maxMem % count
 		for i := range c.memShards {
 			limit := perShard
 			if int64(i) < rem {
 				limit++
 			}
-			if limit == 0 {
-				limit = maxMem
-			}
 			c.memShards[i].maxMem = limit
-			c.memShards[i].maxEnts = perShardEnts
+			c.memShards[i].maxEnts = defaultBlockCacheMaxMemEntries / len(c.memShards)
 			c.memShards[i].entries = make(map[immCacheKey]*immMemEntry)
 		}
 	}
@@ -262,7 +262,7 @@ func isImmutableDataPlaneKey(key string) bool {
 	}
 }
 
-func immMemShardIndex(k immCacheKey) uint32 {
+func (c *ImmutableBlockCache) memShard(k immCacheKey) *immMemShard {
 	var h uint64 = 14695981039346656037
 	const prime = 1099511628211
 	h = (h ^ uint64(k.kind)) * prime
@@ -271,7 +271,7 @@ func immMemShardIndex(k immCacheKey) uint32 {
 	}
 	h = (h ^ uint64(k.a)) * prime
 	h = (h ^ uint64(k.b)) * prime
-	return uint32(h & (immMemShardCount - 1))
+	return &c.memShards[h%uint64(len(c.memShards))]
 }
 
 func (c *ImmutableBlockCache) ioLock(id string) *sync.Mutex {
@@ -597,7 +597,7 @@ func (c *ImmutableBlockCache) invalidateMatch(match func(objectKey string) bool)
 
 func (c *ImmutableBlockCache) get(k immCacheKey) ([]byte, string, bool) {
 	if c.maxMemBytes > 0 {
-		sh := &c.memShards[immMemShardIndex(k)]
+		sh := c.memShard(k)
 		sh.mu.Lock()
 		if e, ok := sh.entries[k]; ok {
 			sh.moveToFrontLocked(e)
@@ -689,17 +689,10 @@ func (c *ImmutableBlockCache) put(k immCacheKey, etag string, data []byte) {
 }
 
 func (c *ImmutableBlockCache) putMemOwned(k immCacheKey, etag string, owned []byte) {
-	if c.maxMemBytes <= 0 || int64(len(owned)) > c.maxMemBytes {
+	if c.maxMemBytes <= 0 || int64(len(owned)) > min(c.maxMemBytes, c.maxItemBytes) {
 		return
 	}
-	sh := &c.memShards[immMemShardIndex(k)]
-	if int64(len(owned)) > sh.maxMem {
-		// Allow items larger than one shard's even slice as long as they fit maxMemBytes
-		// by temporarily permitting a single entry up to maxMemBytes.
-		if int64(len(owned)) > c.maxMemBytes {
-			return
-		}
-	}
+	sh := c.memShard(k)
 	sh.mu.Lock()
 	if existing, ok := sh.entries[k]; ok {
 		sh.bytes -= int64(len(existing.data))
@@ -715,7 +708,7 @@ func (c *ImmutableBlockCache) putMemOwned(k immCacheKey, etag string, owned []by
 		sh.entries[k] = e
 		sh.bytes += int64(len(owned))
 	}
-	for (sh.bytes > sh.maxMem && len(sh.entries) > 1) || len(sh.entries) > sh.maxEnts {
+	for sh.bytes > sh.maxMem || len(sh.entries) > sh.maxEnts {
 		ev := sh.tail
 		if ev == nil {
 			break

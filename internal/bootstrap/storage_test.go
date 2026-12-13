@@ -4,8 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -49,6 +54,63 @@ func TestStorageRuntimeModesAndValidation(t *testing.T) {
 
 	if _, err := NewStorageRuntime(ctx, config.Config{StoreKind: "s3"}); err == nil || !strings.Contains(err.Error(), "GRAPHDB_S3_BUCKET") {
 		t.Fatalf("expected missing S3 bucket error, got %v", err)
+	}
+}
+
+func TestStorageRuntimeScopesDiskCachesToS3Backend(t *testing.T) {
+	const key = "p/tenants/t/snapshots/v1.parquet"
+	var gets atomic.Int32
+	server := func(name string) *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gets.Add(1)
+			w.Header().Set("ETag", `"test-etag"`)
+			fmt.Fprint(w, name+r.URL.Path)
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	first, second := server("first"), server("second")
+	for _, explicit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("explicitBlockDir=%t", explicit), func(t *testing.T) {
+			indexDir := t.TempDir()
+			cfg := config.Config{
+				StoreKind: "s3", Mode: "reader", Prefix: "p",
+				S3:                  storage.S3Config{PathStyle: true, AccessKeyID: "test", SecretAccessKey: "test"},
+				ReaderIndexCacheDir: indexDir, ReaderIndexCacheEntries: 4,
+			}
+			if explicit {
+				cfg.BlockCacheDir = t.TempDir()
+			}
+			// A pre-existing root may also contain unrelated Parquet files.
+			original := filepath.Join(indexDir, "existing.parquet")
+			if err := os.WriteFile(original, []byte("original"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			read := func(endpoint, bucket, want string) {
+				t.Helper()
+				cfg.S3.Endpoint, cfg.S3.Bucket = endpoint, bucket
+				rt, err := NewStorageRuntime(t.Context(), cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rt.Close()
+				got, err := rt.Store.Objects.Get(t.Context(), key)
+				if err != nil || string(got) != want+"/"+bucket+"/"+key {
+					t.Fatalf("read %s/%s: got %q, err=%v", endpoint, bucket, got, err)
+				}
+			}
+			before := gets.Load()
+			read(first.URL, "bucket-a", "first")
+			read(first.URL, "bucket-b", "first")
+			read(second.URL, "bucket-a", "second")
+			read(first.URL, "bucket-a", "first")
+			if calls := gets.Load() - before; calls != 3 {
+				t.Fatalf("got %d requests, expected one per backend and a warm restart", calls)
+			}
+			if data, err := os.ReadFile(original); err != nil || string(data) != "original" {
+				t.Fatalf("cache initialization changed existing root data: %q, %v", data, err)
+			}
+		})
 	}
 }
 

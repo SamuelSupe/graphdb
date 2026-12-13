@@ -182,19 +182,8 @@ func (s *TenantStore) runGCBatch(ctx context.Context, tenantID string, options G
 		return GCReport{}, err
 	}
 	options.readerWatermark = wm
-	if options.RetainHistoryWindow <= 0 {
-		if cfg, ok, cfgErr := s.GetTenantConfig(ctx, tenantID); cfgErr == nil && ok && cfg.Maintenance.RetainHistoryWindowSeconds != nil && *cfg.Maintenance.RetainHistoryWindowSeconds > 0 {
-			options.RetainHistoryWindow = time.Duration(*cfg.Maintenance.RetainHistoryWindowSeconds) * time.Second
-		}
-	}
-	if options.RetainHistoryWindow > 0 {
-		now := mutationTime(ctx)
-		options.pitrCutoff = now.Add(-options.RetainHistoryWindow)
-		anchorVer, anchorErr := s.computePITRAnchorSnapshotVersionLocked(ctx, tenantID, manifest, options.pitrCutoff)
-		if anchorErr != nil {
-			return GCReport{}, anchorErr
-		}
-		options.pitrAnchorVersion = anchorVer
+	if err := s.initHistoryRetentionLocked(ctx, tenantID, manifest, &options); err != nil {
+		return GCReport{}, err
 	}
 	report = GCReport{
 		TenantID:               tenantID,
@@ -314,6 +303,34 @@ func (s *TenantStore) validateGCSnapshotCursor(tenantID string, manifest Manifes
 	return fmt.Errorf("gc checkpoint cursor references current or future snapshot version %d", version)
 }
 
+func (s *TenantStore) initHistoryRetentionLocked(ctx context.Context, tenantID string, manifest Manifest, options *GCOptions) error {
+	if options.RetainHistoryWindow <= 0 {
+		cfg, ok, err := s.GetTenantConfig(ctx, tenantID)
+		if err != nil {
+			return err
+		}
+		if !ok || cfg.Maintenance.RetainHistoryWindowSeconds == nil || *cfg.Maintenance.RetainHistoryWindowSeconds <= 0 {
+			return nil
+		}
+		options.RetainHistoryWindow = time.Duration(*cfg.Maintenance.RetainHistoryWindowSeconds) * time.Second
+	}
+	options.pitrCutoff = mutationTime(ctx).Add(-options.RetainHistoryWindow)
+	anchor, err := s.computePITRAnchorSnapshotVersionLocked(ctx, tenantID, manifest, options.pitrCutoff)
+	if err != nil {
+		return err
+	}
+	options.pitrAnchorVersion = anchor
+	return nil
+}
+
+func (o *GCOptions) retainsHistoryCommit(version int64, createdAt, modified time.Time) bool {
+	// Without a snapshot at or before the cutoff, the only replay base is
+	// version zero. Even commits older than the window are then required.
+	return o.RetainHistoryWindow > 0 && (version >= o.pitrAnchorVersion ||
+		(!createdAt.IsZero() && !createdAt.Before(o.pitrCutoff)) ||
+		modified.IsZero() || !modified.Before(o.pitrCutoff))
+}
+
 func (s *TenantStore) cleanupCommitsLocked(ctx context.Context, tenantID string, manifest Manifest, checkpoint *gcCheckpointRunner) (CleanupReport, error) {
 	report := CleanupReport{TenantID: tenantID, ManifestVersion: manifest.Version}
 	referenced := referencedCommits(manifest)
@@ -367,15 +384,9 @@ func (s *TenantStore) cleanupCommitsLocked(ctx context.Context, tenantID string,
 			checkpoint.deferRecheck(item.Key)
 			continue
 		}
-		if checkpoint.options.RetainHistoryWindow > 0 {
-			// Protect anchor commit (v == pitrAnchorVersion) as well as all newer commits,
-			// and fail closed when object.LastModified is zero.
-			if (checkpoint.options.pitrAnchorVersion > 0 && item.Commit.Version >= checkpoint.options.pitrAnchorVersion) ||
-				(!item.Commit.CreatedAt.IsZero() && !item.Commit.CreatedAt.Before(checkpoint.options.pitrCutoff)) ||
-				object.LastModified.IsZero() || !object.LastModified.Before(checkpoint.options.pitrCutoff) {
-				checkpoint.deferRecheck(item.Key)
-				continue
-			}
+		if checkpoint.options.retainsHistoryCommit(item.Commit.Version, item.Commit.CreatedAt, object.LastModified) {
+			checkpoint.deferRecheck(item.Key)
+			continue
 		}
 		deleted, err := checkpoint.deleteKey(ctx, s.Objects, item.Key)
 		if err != nil {
@@ -437,14 +448,9 @@ func (s *TenantStore) cleanupCommitSegmentsLocked(ctx context.Context, tenantID 
 			checkpoint.deferRecheck(object.Key)
 			continue
 		}
-		if checkpoint.options.RetainHistoryWindow > 0 {
-			lastTime := items[len(items)-1].Commit.CreatedAt
-			if (checkpoint.options.pitrAnchorVersion > 0 && last >= checkpoint.options.pitrAnchorVersion) ||
-				(!lastTime.IsZero() && !lastTime.Before(checkpoint.options.pitrCutoff)) ||
-				object.LastModified.IsZero() || !object.LastModified.Before(checkpoint.options.pitrCutoff) {
-				checkpoint.deferRecheck(object.Key)
-				continue
-			}
+		if checkpoint.options.retainsHistoryCommit(last, items[len(items)-1].Commit.CreatedAt, object.LastModified) {
+			checkpoint.deferRecheck(object.Key)
+			continue
 		}
 		deleted, err := checkpoint.deleteKey(ctx, s.Objects, object.Key)
 		if err != nil {

@@ -238,6 +238,47 @@ func TestArch_P0_1_InlineSizeEliminatesS3HeadAndSharesBlockCache(t *testing.T) {
 	}
 }
 
+func TestImmutableBlockCacheMemoryBudget(t *testing.T) {
+	const budget = 256 << 10
+	const prefix = "p/tenants/t/commits/"
+	cfg := ImmutableBlockCacheConfig{Dir: t.TempDir(), MaxMemBytes: budget, MaxItemBytes: budget / 4}
+	cache, err := NewImmutableBlockCache(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("a"), budget/4)
+	keys := make([]string, 32)
+	var writes sync.WaitGroup
+	for i := range keys {
+		key := fmt.Sprintf("%s%d.parquet", prefix, i)
+		keys[i] = key
+		writes.Go(func() { cache.PutObject(key, payload) })
+	}
+	writes.Wait()
+	if st := cache.Stats(); st.MemBytes > budget || st.MemEntries == 0 {
+		t.Fatalf("memory budget %d after concurrent writes: %+v", budget, st)
+	}
+
+	// A cold restart with a smaller memory budget can still read all disk entries.
+	cfg.MaxMemBytes = int64(len(payload))
+	cold, err := NewImmutableBlockCache(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range keys {
+		if got, ok := cold.GetObject(key); !ok || !bytes.Equal(got, payload) {
+			t.Fatalf("failed to reload %q", key)
+		}
+	}
+	if st := cold.Stats(); st.MemBytes != cfg.MaxMemBytes || st.MemEntries != 1 {
+		t.Fatalf("expected one full-size item after disk promotion: %+v", st)
+	}
+	cold.InvalidatePrefix(prefix)
+	if st := cold.Stats(); st.MemBytes != 0 || st.MemEntries != 0 || st.DiskEntries != 0 {
+		t.Fatalf("cache still retains invalidated data: %+v", st)
+	}
+}
+
 func TestArch_P0_1_InlineSizeRoundTripManifestSnapshotAndIndexCatalog(t *testing.T) {
 	ctx := context.Background()
 	store := NewTenantStore(NewMemoryStore(), "graphdb")

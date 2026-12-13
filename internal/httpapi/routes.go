@@ -207,7 +207,7 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux, enforceAuth, allowForwa
 		routeSpec{pattern: "POST /v1/query/templates", handler: s.saveQueryTemplate, mutation: true},
 		routeSpec{pattern: "GET /v1/tasks", handler: s.listTasks},
 		routeSpec{pattern: "POST /v1/tasks", handler: s.startTask, mutation: true},
-		routeSpec{pattern: "GET /v1/tasks/", handler: s.task},
+		routeSpec{pattern: "GET /v1/tasks/", handler: s.task, bypassTenantLifecycle: true, skipReadView: true},
 		routeSpec{pattern: "POST /v1/tasks/", handler: s.taskAction, mutation: true},
 		routeSpec{pattern: "GET /v1/indexes", handler: s.indexCatalog},
 		routeSpec{pattern: "POST /v1/indexes", handler: s.createIndex, mutation: true},

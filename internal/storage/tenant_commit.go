@@ -60,10 +60,8 @@ func (s *TenantStore) enqueueCommitIndexUpdate(ctx context.Context, tenantID str
 		work.fence = bound.fence
 	}
 	s.indexUpdateMu.Lock()
-	if pending := s.pendingIngestIndexes[tenantID]; local && !work.rebuild && pending != nil && !pending.deferred && !pending.onlineRebuild && pending.reservation == nil &&
-		s.indexUpdateTails[tenantID] == pending.done && pending.version == work.baseVersion && pending.fence == work.fence &&
-		len(pending.report.AffectedEntityIDs)+len(work.report.AffectedEntityIDs)+
-			len(pending.report.AffectedEdgeIDs)+len(work.report.AffectedEdgeIDs) <= maxPendingIndexChanges {
+	if pending := s.pendingIngestIndexes[tenantID]; local && !work.rebuild && pending != nil && !pending.onlineRebuild && pending.reservation == nil &&
+		s.indexUpdateTails[tenantID] == pending.done && pending.fence == work.fence && canMergePendingIndexUpdate(pending, work) {
 		mergePendingIndexUpdate(pending, work)
 		// Both callers wait for the merged catalog publication. Drop the later
 		// work's graph references instead of retaining every intermediate view.
@@ -79,7 +77,7 @@ func (s *TenantStore) enqueueCommitIndexUpdate(ctx context.Context, tenantID str
 			s.indexDeferredTails = make(map[string]chan struct{})
 		}
 		s.indexDeferredTails[tenantID] = work.done
-		if work.waitFor != nil {
+		if work.waitFor != nil || work.maintenanceDone != nil {
 			work.ephemeralAfter = nil
 		}
 	}
@@ -113,10 +111,11 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 	defer s.recordMaintenance("index_work", time.Now())
 	catalogMissing := false
 	defer func() {
+		// Cancellation can leave this work open to coalescing until cleanup.
+		s.indexUpdateMu.Lock()
 		work.before = nil
 		work.after = nil
 		work.err = indexErr
-		s.indexUpdateMu.Lock()
 		work.ephemeralAfter = nil
 		if s.pendingIngestIndexes[tenantID] == work {
 			delete(s.pendingIngestIndexes, tenantID)
@@ -147,7 +146,6 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 		}
 	}()
 	if work.waitFor != nil {
-		work.ephemeralAfter = nil
 		started := time.Now()
 		_, waitSpan := startStorageSpan(ctx, "graphdb.storage.commit.index_wait_previous", tenantTraceAttr(tenantID))
 		select {
@@ -166,7 +164,6 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 	}
 	s.indexUpdateMu.Unlock()
 	if work.maintenanceDone != nil {
-		work.ephemeralAfter = nil
 		select {
 		case <-work.maintenanceDone:
 		case <-ctx.Done():

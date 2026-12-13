@@ -354,7 +354,10 @@ func TestObjectBackupAutomationReopenRetryRetentionAndDrill(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.ShutdownTasks(ctx)
+	// Reopen as the same writer. A different instance must respect the
+	// remote task grace period before declaring its owner inactive.
 	store = NewTenantStore(files, "test")
+	store.InstanceID = interrupted.OwnerID
 	store.Backups, err = backupstore.New(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)

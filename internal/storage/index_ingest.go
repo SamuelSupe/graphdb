@@ -81,9 +81,7 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 			deferred = true
 			defer s.recordMaintenance("index_deferred_overflow", started)
 		}
-		if !deferred && s.indexUnreservedTails[tenantID] == nil && pending.reservation != nil && pending.version == work.baseVersion &&
-			len(pending.report.AffectedEntityIDs)+len(work.report.AffectedEntityIDs)+
-				len(pending.report.AffectedEdgeIDs)+len(work.report.AffectedEdgeIDs) <= maxPendingIndexChanges &&
+		if !deferred && s.indexUnreservedTails[tenantID] == nil && pending.reservation != nil && canMergePendingIndexUpdate(pending, work) &&
 			pending.reservation.resize(pendingIndexBytes(pending.before, work.after)) {
 			mergePendingIndexUpdate(pending, work)
 			s.indexUpdateMu.Unlock()
@@ -173,6 +171,15 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 		}
 	}()
 	return true
+}
+
+func canMergePendingIndexUpdate(pending, next *commitIndexUpdate) bool {
+	// Crossing the out-of-core threshold produces a delta with no after graph.
+	// It must keep its own queue position instead of replacing the graph of a
+	// pending in-memory build.
+	return !pending.deferred && !next.deferred && pending.version == next.baseVersion &&
+		len(pending.report.AffectedEntityIDs)+len(next.report.AffectedEntityIDs)+
+			len(pending.report.AffectedEdgeIDs)+len(next.report.AffectedEdgeIDs) <= maxPendingIndexChanges
 }
 
 func mergePendingIndexUpdate(pending, next *commitIndexUpdate) {

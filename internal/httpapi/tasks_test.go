@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -165,5 +166,103 @@ func TestScopedRestoreTaskCannotOverrideSource(t *testing.T) {
 		if response.Code != http.StatusForbidden {
 			t.Fatalf("explicit target %s = %d: %s", param, response.Code, response.Body.String())
 		}
+	}
+}
+
+type pausedRestoreStore struct {
+	storage.ObjectStore
+	purged  atomic.Bool
+	reached chan struct{}
+	resume  chan struct{}
+}
+
+func (s *pausedRestoreStore) Delete(ctx context.Context, key string) error {
+	if key == "test/tenants/tenant-a/manifest.parquet" {
+		s.purged.Store(true)
+		s.pause(ctx)
+	}
+	return s.ObjectStore.Delete(ctx, key)
+}
+
+func (s *pausedRestoreStore) PutConditional(ctx context.Context, key string, data []byte, cond storage.PutCondition) (storage.ObjectMeta, error) {
+	if key == "test/tenants/tenant-a/manifest.parquet" && s.purged.Swap(false) {
+		s.pause(ctx)
+	}
+	return s.ObjectStore.PutConditional(ctx, key, data, cond)
+}
+
+func (s *pausedRestoreStore) pause(ctx context.Context) {
+	select {
+	case s.reached <- struct{}{}:
+		<-s.resume
+	case <-ctx.Done():
+	}
+}
+
+func TestHTTPRestoreTaskPollingDuringOverwrite(t *testing.T) {
+	ctx := context.Background()
+	objects := &pausedRestoreStore{ObjectStore: storage.NewMemoryStore(), reached: make(chan struct{}), resume: make(chan struct{})}
+	store := storage.NewTenantStore(objects, "test")
+	defer store.ShutdownTasks(ctx)
+	defer close(objects.resume)
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
+	}, storage.CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	backup, err := store.StartTask(ctx, "tenant-a", storage.TaskTypeTenantBackup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup = waitForHTTPTask(t, store, "tenant-a", backup.ID)
+	handler := (&Server{Store: store, Mode: "all"}).Handler()
+	start := serveJSON(handler, http.MethodPost, "/v1/tenants/tenant-a/restore", "tenant-a",
+		map[string]any{"backup_key": backup.ResultKey, "overwrite": true})
+	if start.Code != http.StatusAccepted {
+		t.Fatalf("start = %d: %s", start.Code, start.Body)
+	}
+	var restore storage.Task
+	decodeResponse(t, start, &restore)
+	// The restore holds the exclusive graph read view during this entire phase.
+	pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	poll := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(pollCtx, http.MethodGet, path, nil)
+		req.Header.Set("X-Tenant-ID", "tenant-a")
+		out := httptest.NewRecorder()
+		handler.ServeHTTP(out, req)
+		return out
+	}
+	reader := storage.NewTenantStore(objects, "test")
+	defer reader.StopBackground()
+	reader.LifecycleCacheTTL = time.Minute
+	for _, blocked := range []int{http.StatusGone, http.StatusConflict} {
+		select {
+		case <-objects.reached:
+		case <-pollCtx.Done():
+			t.Fatal("restore did not reach the expected phase")
+		}
+		got := poll("/v1/tasks/" + restore.ID)
+		var task storage.Task
+		decodeResponse(t, got, &task)
+		if got.Code != http.StatusOK || task.ID != restore.ID || task.Status != storage.TaskStatusRunning {
+			t.Fatalf("restore task = %d: %s", got.Code, got.Body)
+		}
+		for _, path := range []string{"/v1/entities/host:a", "/v1/tasks/" + backup.ID} {
+			if rr := poll(path); rr.Code != blocked {
+				t.Fatalf("%s = %d: %s", path, rr.Code, rr.Body)
+			}
+		}
+		if blocked == http.StatusConflict {
+			if status, err := reader.TenantStatus(ctx, "tenant-a"); err != nil || status != storage.TenantStatusInitializing {
+				t.Fatalf("reader lifecycle state = %q, %v", status, err)
+			}
+		}
+		objects.resume <- struct{}{}
+	}
+	waitForHTTPTask(t, store, "tenant-a", restore.ID)
+	handler = (&Server{Store: reader, Mode: "reader"}).Handler()
+	if got := poll("/v1/tasks/" + restore.ID); got.Code != http.StatusOK {
+		t.Fatalf("reader with cached initializing state after activation = %d: %s", got.Code, got.Body)
 	}
 }

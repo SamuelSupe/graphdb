@@ -197,7 +197,11 @@ func (s *TenantStore) CleanupCommits(ctx context.Context, tenantID string) (Clea
 	if err != nil {
 		return CleanupReport{}, err
 	}
-	return s.cleanupCommitsLocked(ctx, tenantID, manifest, newGCCheckpointRunner(GCOptions{}))
+	var options GCOptions
+	if err := s.initHistoryRetentionLocked(ctx, tenantID, manifest, &options); err != nil {
+		return CleanupReport{}, err
+	}
+	return s.cleanupCommitsLocked(ctx, tenantID, manifest, newGCCheckpointRunner(options))
 }
 
 type commitObject struct {

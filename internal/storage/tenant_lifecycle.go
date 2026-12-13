@@ -715,6 +715,24 @@ func (s *TenantStore) TenantStatus(ctx context.Context, tenantID string) (string
 	return s.tenantMetadataStatus(ctx, tenantID)
 }
 
+// RestoreTaskVisible rechecks a blocked tenant before returning a restore task.
+// Overwrite retains its initializing metadata while the purge marker is set.
+// Either cached lifecycle marker may also outlive the final activation on a reader.
+func (s *TenantStore) RestoreTaskVisible(ctx context.Context, tenantID string) (bool, error) {
+	meta, exists, _, err := s.getTenantMetadataWithMetaFresh(ctx, tenantID)
+	if err != nil || !exists {
+		return false, err
+	}
+	if meta.Status == TenantStatusInitializing {
+		return meta.InitializationOperation == "restore", nil
+	}
+	if meta.Status != TenantStatusActive && meta.Status != TenantStatusDisabled {
+		return false, nil
+	}
+	purged, err := s.tenantPurgeTombstoneExists(ctx, tenantID)
+	return !purged && err == nil, err
+}
+
 func (s *TenantStore) mutateTenantMetadata(ctx context.Context, tenantID string, allowMissing bool, mutate func(*TenantMetadata)) (TenantInfo, error) {
 	if err := ValidateTenantID(tenantID); err != nil {
 		return TenantInfo{}, err

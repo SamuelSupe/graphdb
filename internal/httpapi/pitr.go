@@ -142,22 +142,18 @@ func (s *Server) branchTenantAt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var targetVersion int64
+	var manifest storage.Manifest
 	if req.Version != nil {
 		targetVersion = *req.Version
+		manifest, err = s.Store.CloneTenantAtVersion(r.Context(), srcTenantID, targetVersion, req.TargetTenantID)
 	} else {
 		targetTime, parseErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(req.At))
 		if parseErr != nil {
 			writeError(w, http.StatusBadRequest, "at must be a valid RFC3339 timestamp")
 			return
 		}
-		resolvedVer, resolveErr := s.Store.ResolveVersionAtTime(r.Context(), srcTenantID, targetTime)
-		if resolveErr != nil {
-			writeStorageError(w, resolveErr)
-			return
-		}
-		targetVersion = resolvedVer
+		manifest, targetVersion, err = s.Store.CloneTenantAtTime(r.Context(), srcTenantID, targetTime, req.TargetTenantID)
 	}
-	manifest, err := s.Store.CloneTenantAtVersion(r.Context(), srcTenantID, targetVersion, req.TargetTenantID)
 	if err != nil {
 		writeStorageError(w, err)
 		return

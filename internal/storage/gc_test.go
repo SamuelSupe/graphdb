@@ -2,14 +2,79 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
+
+func TestHistoryRetentionPreservesReplayBeforeFirstSnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		files := NewMemoryStore()
+		store := NewTenantStore(files, "test")
+		defer store.ShutdownTasks(ctx)
+		window := int64(3600)
+		if _, err := store.PutTenantConfig(ctx, "tenant-a", TenantConfig{
+			Maintenance: TenantMaintenanceConfig{RetainHistoryWindowSeconds: &window},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// The old segment and loose commit both precede the retention window.
+		// The first snapshot is newer than the version we need to reconstruct.
+		if _, err := store.IngestDurableBatch(ctx, "tenant-a", []IngestBatchEntry{
+			{Request: ingestEntityRequest("batch-1", "host:1")},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		commit := func(id string) {
+			t.Helper()
+			if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
+				UpsertEntities: []graph.Entity{{ID: id, Kind: "host"}},
+			}, CommitOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		commit("host:2")
+		time.Sleep(2 * time.Hour)
+		commit("host:3")
+		target := time.Now()
+		time.Sleep(time.Minute)
+		commit("host:4")
+		if _, err := store.Compact(ctx, "tenant-a"); err != nil {
+			t.Fatal(err)
+		}
+		store.Objects = newFaultMatrixStore(files, faultMatrixRule{
+			op: "get_with_meta", contains: store.tenantConfigKey("tenant-a"), err: ErrObjectStoreUnavailable, remaining: 2,
+		})
+		if _, err := store.RunGC(ctx, "tenant-a", GCOptions{}); !errors.Is(err, ErrObjectStoreUnavailable) {
+			t.Fatalf("GC ignored unreadable retention policy: %v", err)
+		}
+		if _, err := store.CleanupCommits(ctx, "tenant-a"); !errors.Is(err, ErrObjectStoreUnavailable) {
+			t.Fatalf("commit cleanup ignored unreadable retention policy: %v", err)
+		}
+		if _, err := store.RunGC(ctx, "tenant-a", GCOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.CleanupCommits(ctx, "tenant-a"); err != nil {
+			t.Fatal(err)
+		}
+		reader := NewTenantStore(files, "test")
+		g, m, err := reader.LoadAtTime(ctx, "tenant-a", target)
+		if err != nil || m.Version != 3 || g.Entities.Len() != 3 {
+			t.Fatalf("retained v3 could not be replayed after cleanup: version=%d err=%v", m.Version, err)
+		}
+		time.Sleep(2 * time.Hour)
+		if report, err := store.CleanupCommits(ctx, "tenant-a"); err != nil || report.Deleted == 0 {
+			t.Fatalf("expired replay prefix was never reclaimed: %+v, %v", report, err)
+		}
+	})
+}
 
 func TestRunGCCleansOldSnapshotsAndOrphanCommits(t *testing.T) {
 	ctx := context.Background()
