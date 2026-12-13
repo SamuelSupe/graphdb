@@ -5,7 +5,7 @@ versioning; release tags and binaries expose the exact build commit and date.
 
 ## Unreleased
 
-## [3.2.0] - Local build
+## [3.2.0] - 2026-12-13
 
 - Dispatch bursts early on multi-slot WAL windows and shorten batching for overlapping tail groups. Allow queued local index work to merge until the tenant drains or a bounded wait expires. Preserve retry backoff and independent per-batch receipts.
 - Separate WAL acceptance from ordinary HTTP writes by default. Narrow the two-request window to one under pressure. Preserve explicitly configured shared limits and expose the WAL limit and contraction counter. Merge consecutive queued WAL index targets under the same writer fence and rebuild only the latest target if the delta exceeds its budget.
@@ -13,7 +13,7 @@ versioning; release tags and binaries expose the exact build commit and date.
 - Share queue reservations across WAL streams, including recovery and prepared state. Add optional process memory sizing and a Go soft limit.
 - Record a compatible Parquet fingerprint hint for resolved ingest upserts. Verify the affected subgraph before using the index overlay. Defer bounded WAL index targets when build slots are busy.
 - Separate urgent maintenance from scheduled sweeps, page and coalesce orphan discovery, refresh large usage samples before expiration and group logical write costs.
-- See the [3.2 validation report](docs/architecture-3.2-validation.zh-CN.md) for failure injection, performance results and limitations.
+- See the [3.2 validation report](docs/architecture-3.2-validation.zh-CN.md) for failure injection and recovery. The [WAL burst comparison](docs/wal-burst-3.2.zh-CN.md) covers the final scheduling changes, including latency and memory tradeoffs.
 
 ## [3.1.1] - 2026-12-13
 

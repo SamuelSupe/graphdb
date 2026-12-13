@@ -1,6 +1,6 @@
 # GGraphDB 3.2.0
 
-[简体中文](README.zh-CN.md) · [Published releases](https://github.com/SamuelSupe/graphdb/releases) · [User guide](docs/user/README.md) · [OpenAPI](docs/openapi.yaml) · [Architecture](docs/architecture.en.md)
+[简体中文](README.zh-CN.md) · [v3.2.0 release](https://github.com/SamuelSupe/graphdb/releases/tag/v3.2.0) · [User guide](docs/user/README.md) · [OpenAPI](docs/openapi.yaml) · [Architecture](docs/architecture.en.md)
 
 GGraphDB is a multi-tenant property graph database. Store entities, relationships, snapshots and indexes in S3-compatible storage. Query them using the JSON DSL, GraphQL or the built-in bilingual console.
 

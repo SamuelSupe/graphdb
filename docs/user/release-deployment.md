@@ -1,8 +1,8 @@
 # Deploy GGraphDB 3.2.0
 
-[简体中文](release-deployment.zh-CN.md) · [Quickstart](quickstart.md) · [Published releases](https://github.com/SamuelSupe/graphdb/releases)
+[简体中文](release-deployment.zh-CN.md) · [Quickstart](quickstart.md) · [v3.2.0 release](https://github.com/SamuelSupe/graphdb/releases/tag/v3.2.0)
 
-For an unpublished build, run `go build -mod=readonly -o bin/graphdb ./cmd/graphdb` in this checkout, set `graphdb="$PWD/bin/graphdb"` and skip the download steps. The archive commands below require a published **v3.2.0** tag. GitHub's
+Download **v3.2.0** by tag for the object-storage edition. GitHub's
 **Latest** release follows 2.x on `main`. The [2.8.1 deployment guide](https://github.com/SamuelSupe/graphdb/blob/v2.8.1/docs/user/release-deployment.md)
 covers the earlier local-disk and Raft deployments.
 

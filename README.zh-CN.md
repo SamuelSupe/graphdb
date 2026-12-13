@@ -1,6 +1,6 @@
 # GGraphDB 3.2.0
 
-[English](README.md) · [已发布版本](https://github.com/SamuelSupe/graphdb/releases) · [用户指南](docs/user/README.zh-CN.md) · [OpenAPI](docs/openapi.yaml) · [架构](docs/architecture.md)
+[English](README.md) · [v3.2.0 发行版](https://github.com/SamuelSupe/graphdb/releases/tag/v3.2.0) · [用户指南](docs/user/README.zh-CN.md) · [OpenAPI](docs/openapi.yaml) · [架构](docs/architecture.md)
 
 GGraphDB 是多租户属性图数据库。实体、关系、快照和索引保存在 S3 兼容对象存储中，支持 JSON DSL、GraphQL 和内置中英文管理控制台。
 

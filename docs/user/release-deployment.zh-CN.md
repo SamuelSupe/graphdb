@@ -1,8 +1,8 @@
 # 部署 GGraphDB 3.2.0
 
-[English](release-deployment.md) · [快速上手](quickstart.zh-CN.md) · [已发布版本](https://github.com/SamuelSupe/graphdb/releases)
+[English](release-deployment.md) · [快速上手](quickstart.zh-CN.md) · [v3.2.0 发行版](https://github.com/SamuelSupe/graphdb/releases/tag/v3.2.0)
 
-版本尚未发布时，在本地源码根目录执行 `go build -mod=readonly -o bin/graphdb ./cmd/graphdb` 和 `graphdb="$PWD/bin/graphdb"`，跳过下载步骤。下列下载命令在 **v3.2.0** 正式发布后可用。GitHub 的 **Latest**
+请按 **v3.2.0** 标签下载对象存储版。GitHub 的 **Latest**
 仍指向 `main` 上的 2.x 系列。原本地磁盘版和 Raft 部署请参阅
 [2.8.1 发行版部署指南](https://github.com/SamuelSupe/graphdb/blob/v2.8.1/docs/user/release-deployment.zh-CN.md)。
 
