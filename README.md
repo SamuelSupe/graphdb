@@ -8,6 +8,7 @@ The `3.0` branch tracks object-storage releases. Use an explicit 3.x tag and the
 
 ## What's new in 3.2.0
 
+- WAL can accept two requests concurrently per tenant by default. It narrows to one under pressure. [Explicit limits](docs/user/release-deployment.md) can retain the shared write gate.
 - Build WAL checkpoints off the append path. Coordinated deployments confirm the recovery archive before retiring segments. All WAL shards share the queue budget.
 - Verify simple ingest changes against a commit fingerprint before serving an incremental read. Coalesce bounded index targets when builds are busy.
 - Set `GRAPHDB_MEMORY_BUDGET_BYTES` to size caches, maintenance and WAL admission together. Inspect reverse index usage and write traffic by purpose.

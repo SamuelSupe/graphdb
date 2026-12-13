@@ -6,6 +6,7 @@ This version targets the `3.0` object-storage branch. It retains the HTTP namesp
 
 ## Changes
 
+- WAL acceptance defaults to two concurrent requests per tenant and narrows to one under pressure. Setting only `GRAPHDB_WRITE_MAX_PER_TENANT` keeps the shared gate. Set `GRAPHDB_INGEST_WAL_MAX_PER_TENANT=0` to opt back into sharing. Consecutive queued WAL updates under the same writer fence can rebuild one final catalog when the delta budget fills.
 - A stream can persist new appends while one frozen checkpoint is encoded, published and cleaned up. Coordinated stores must write a revision-addressed checkpoint archive before deleting the covered WAL segments. A failed archive retains the segments for retry. The shadow recovery probe reports unconfirmed checkpoint images separately from graph version lag.
 - All WAL shards share the configured queue limit. An optional process budget coordinates major cache, queue and maintenance limits with Go's soft memory limit.
 - Simple ingest upserts can use the indexed read path while the catalog lags. A compact, optional Parquet hint lets readers verify the resolved changes against the writer. Missing hints, unsupported identity rules or discrepancies retain the conservative fallback.
@@ -22,6 +23,7 @@ Drain all writers and check receipts. Stop services, back up the whole object pr
 3.2.0 沿用 `3.0` 对象存储分支、HTTP `/v1`、Go 模块路径和现有图摘要、WAL 帧格式。
 
 - 检查点编码、上传与旧段回收期间，同流可继续追加。使用协调层时，旧段必须等到可供重建的归档写入成功后才能回收。影子恢复探针分别报告图版本差和未确认的检查点。
+- 默认每租户可并发受理两个 WAL 请求，压力上升时收紧至一个。只配置普通写入上限或设置 `GRAPHDB_INGEST_WAL_MAX_PER_TENANT=0` 时沿用共享模式。同一租约代次的连续 WAL 索引目标在增量超出预算时合并为一次最终重建。见[同版本性能对照](../docs/wal-admission-3.2.zh-CN.md)。
 - WAL 分片共享队列总额。可选的进程预算统一调整主要缓存、队列和维护额度，并设置 Go 软内存限制。
 - 为简单采集更新附加可选的 Parquet 指纹。局部重放与提交结果一致时，读者可在索引落后期间增量查询。复杂身份规则、缺少必要信息或不一致时保留原回退路径。
 - 索引繁忙时可延后处理有界数量的 WAL 目标。紧急维护和定时巡检独立运行。容量与成本接口增加反向索引、待检查的回收候选和分类写入统计。

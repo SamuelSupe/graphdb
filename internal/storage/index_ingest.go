@@ -68,11 +68,25 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 	s.indexUpdateMu.Lock()
 	maintenance := s.localIndexMaintenance[tenantID] > 0
 	deferredTail := deferOversized && s.indexDeferredTails[tenantID] != nil
-	deferred := maintenance || oversized || deferredTail
+	// A WAL successor needs only the changed keys and latest immutable
+	// manifest. Do not reserve another pair of graphs behind a live build.
+	walSuccessor := work.walTarget && s.indexUpdateTails[tenantID] != nil
+	deferred := maintenance || oversized || deferredTail || walSuccessor
 	if pending := s.pendingIngestIndexes[tenantID]; pending != nil && pending.fence == work.fence && s.indexUpdateTails[tenantID] == pending.done {
-		if pending.deferred && (deferred || pending.maintenanceDone != nil) {
+		walPair := pending.walTarget && work.walTarget
+		if pending.deferred && (deferred || pending.maintenanceDone != nil) && (!walPair || pending.version == work.baseVersion) {
 			started := time.Now()
-			if !s.mergeDeferredIndexUpdate(pending, work) {
+			overflow := s.mergeDeferredIndexUpdate(pending, work)
+			if overflow && walPair {
+				// The changed-key budget is exhausted. Keep the one queued
+				// target and rebuild its final version, never a partial delta.
+				pending.baseVersion = -1
+				s.mergeDeferredIndexUpdate(pending, work)
+				defer s.recordMaintenance("index_deferred_overflow", started)
+			}
+			if !overflow || walPair {
+				pending.coalesced += work.coalesced + 1
+				pending.walTarget = walPair
 				s.indexUpdateMu.Unlock()
 				release()
 				return true
@@ -113,7 +127,10 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 	}
 	if deferred {
 		// Retain only the delta until the predecessor and build budget are ready.
-		next := commitIndexUpdate{baseVersion: work.baseVersion, version: work.baseVersion, deferred: true, background: true, fence: work.fence}
+		next := commitIndexUpdate{
+			baseVersion: work.baseVersion, version: work.baseVersion, fence: work.fence,
+			walTarget: work.walTarget, deferred: true, background: true,
+		}
 		overflow := s.mergeDeferredIndexUpdate(&next, work)
 		if overflow && !maintenance && !work.walTarget {
 			// The original update can still apply a single large batch incrementally.
@@ -191,6 +208,7 @@ func canMergePendingIndexUpdate(pending, next *commitIndexUpdate) bool {
 
 func mergePendingIndexUpdate(pending, next *commitIndexUpdate) {
 	pending.coalesced += next.coalesced + 1
+	pending.walTarget = pending.walTarget && next.walTarget
 	pending.after = next.after
 	pending.manifest = next.manifest
 	pending.version = next.version

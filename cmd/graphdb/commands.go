@@ -175,6 +175,9 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 	admission := httpapi.NewQueryAdmission(cfg.QueryMaxConcurrent, cfg.QueryMaxPerTenant, cfg.QueryQueueTimeout)
 	readAdmission := httpapi.NewQueryAdmission(cfg.ReadMaxConcurrent, cfg.ReadMaxPerTenant, cfg.ReadQueueTimeout)
 	writeAdmission := httpapi.NewWriteAdmission(cfg.WriteMaxConcurrent, cfg.WriteMaxPerTenant, cfg.WriteQueueTimeout)
+	if apiIngestService != nil && cfg.IngestWALMaxPerTenant > 0 {
+		writeAdmission.ConfigureWAL(cfg.IngestWALMaxPerTenant)
+	}
 	api := &httpapi.Server{
 		Store:                  store,
 		Cache:                  cache,
@@ -402,6 +405,7 @@ Environment (GGraphDB 3.x Object-Storage Edition):
   GRAPHDB_INGEST_MODE=direct|wal (group-commit object-storage WAL requires zero persistent local disk)
   GRAPHDB_INGEST_RECEIPT_GC_ENABLED=true
   GRAPHDB_INGEST_RECEIPT_MAX_AGE=12h
+  GRAPHDB_INGEST_WAL_MAX_PER_TENANT=2 (1..4 adaptive acceptance, 0 shares the write limit, implicit 0 with explicit GRAPHDB_WRITE_MAX_PER_TENANT)
   GRAPHDB_INGEST_WAL_DURABILITY=sync|object
   GRAPHDB_INGEST_WAL_BUFFER_BYTES=4MiB
   GRAPHDB_INGEST_WAL_FSYNC_INTERVAL=15ms (adaptive group-commit coalescing window on object storage)

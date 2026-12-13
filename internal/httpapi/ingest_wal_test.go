@@ -878,3 +878,55 @@ func TestHTTPWALAcceptsAndReplaysDuringPublicationBackpressure(t *testing.T) {
 		})
 	}
 }
+
+func TestWALWindowRespectsSharedCapacityAndPressure(t *testing.T) {
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	defer store.StopBackground()
+	store.Backpressure = storage.NewWritePressure(storage.BackpressureConfig{MaxObjectsPerTenant: 500})
+	cfg := storage.DefaultIngestServiceConfig("window")
+	cfg.FlushInterval = time.Hour
+	svc, err := storage.OpenIngestService(store, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close(context.Background())
+	a := NewWriteAdmission(3, 1, 30*time.Millisecond)
+	a.ConfigureWAL(2)
+	handler := (&Server{Store: store, Mode: "all", IngestService: svc, WriteAdmission: a}).Handler()
+	do := func(tenant string, want int) {
+		t.Helper()
+		req := storage.IngestRequest{Source: "agent", CollectorID: "collector", BatchID: "batch", Items: []storage.IngestItem{{Entity: &graph.Entity{ID: "host:1", Kind: "host"}}}}
+		response := serveJSON(handler, http.MethodPost, "/v1/ingest/batches", tenant, req)
+		if response.Code != want {
+			t.Fatalf("%s: got %d, want %d: %s", tenant, response.Code, want, response.Body)
+		}
+	}
+	ctx := t.Context()
+	write, _, err := a.Acquire(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer write()
+	one, _, err := a.acquireFor(ctx, "tenant-a", time.Second, svc.WALUnderPressure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer one.release()
+	do("tenant-a", http.StatusAccepted)
+	two, _, err := a.acquireFor(ctx, "tenant-a", time.Second, svc.WALUnderPressure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer two.release()
+	do("tenant-b", http.StatusTooManyRequests) // shared global capacity
+	two.release()
+	store.Backpressure.RecordTenantUsage("tenant-a", 500, 0)
+	do("tenant-a", http.StatusTooManyRequests)
+	store.Backpressure.RecordTenantUsage("tenant-a", 0, 0)
+	do("tenant-a", http.StatusAccepted)
+	one.release()
+	write()
+	if a.active.Load() != 0 || a.waiting.Load() != 0 || len(a.wal.tenants) != 0 {
+		t.Fatal("WAL permits leaked after timeout and retry")
+	}
+}

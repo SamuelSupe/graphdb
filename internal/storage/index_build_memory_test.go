@@ -893,3 +893,57 @@ func TestIndexPageWritePreservesHotObjectsUntilPageIsRead(t *testing.T) {
 		t.Fatalf("late block fill hid repaired page: %+v, %v", gotMeta, err)
 	}
 }
+
+func TestWALPublishesLatestIndexAfterDeltaOverflow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	const tenant = "tenant-a"
+	files := newIngestBatchCountingStore(NewMemoryStore())
+	store := NewTenantStore(files, "test")
+	defer store.ShutdownTasks(context.Background())
+	store.MaxMaintenanceBytes = 128 << 10
+	if _, err := store.Commit(ctx, tenant, indexMutations(), CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RebuildIndexes(ctx, tenant); err != nil {
+		t.Fatal(err)
+	}
+	files.reset()
+	// The first queued target waits while the following batches outgrow
+	// its old-value budget. Only the final catalog may replace the baseline.
+	resume := sync.OnceFunc(store.beginLocalIndexMaintenance(ctx, tenant))
+	defer resume()
+	for i := 1; i <= 6; i++ {
+		id := fmt.Sprintf("host:wal%d", i)
+		results, err := store.IngestDurableBatch(ctx, tenant, []IngestBatchEntry{{Request: ingestEntityRequest(id, id)}})
+		if err != nil || len(results) != 1 || results[0].Version != int64(i+1) {
+			t.Fatalf("batch %d: %+v, %v", i, results, err)
+		}
+	}
+	store.indexUpdateMu.Lock()
+	done := store.indexUpdateTails[tenant]
+	store.indexUpdateMu.Unlock()
+	resume()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if n := files.count(store.indexCatalogKey(tenant)); n != 1 {
+		t.Fatalf("published %d catalogs, want just the final target", n)
+	}
+	reader := NewTenantStore(files, "test")
+	defer reader.StopBackground()
+	opts, v, ok := reader.QueryOptions(ctx, tenant, 7, false)
+	lookup, persisted := opts.IndexLookup.(*PersistedIndexLookup)
+	if !ok || v != 7 || !persisted {
+		t.Fatalf("v=%d ready=%v type=%T", v, ok, opts.IndexLookup)
+	}
+	for i := 1; i <= 6; i++ {
+		id := fmt.Sprintf("host:wal%d", i)
+		e, found, err := lookup.GetEntity(ctx, id, nil)
+		if err != nil || !found || e.ID != id {
+			t.Fatalf("missing %s at final catalog: %v", id, err)
+		}
+	}
+}

@@ -8,10 +8,12 @@ import (
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/query"
+	"golang.org/x/sync/semaphore"
 )
 
 type slotAdmission struct {
 	finishingEnabled bool
+	adaptive         bool
 	global           chan struct{}
 	perTenantMax     int
 	queueTimeout     time.Duration
@@ -24,6 +26,7 @@ type slotAdmission struct {
 }
 
 type tenantAdmission struct {
+	window    *semaphore.Weighted
 	finishing chan struct{}
 	slot      chan struct{}
 	refs      int
@@ -137,6 +140,9 @@ func (a *slotAdmission) retainTenant(tenantID string) *tenantAdmission {
 			a.idle = a.idle[:n-1]
 		} else {
 			tenant = &tenantAdmission{slot: make(chan struct{}, a.perTenantMax)}
+			if a.adaptive {
+				tenant.window = semaphore.NewWeighted(int64(a.perTenantMax))
+			}
 			if a.finishingEnabled {
 				tenant.finishing = make(chan struct{}, a.perTenantMax)
 			}

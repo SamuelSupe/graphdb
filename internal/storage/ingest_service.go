@@ -237,6 +237,7 @@ type IngestService struct {
 	config       IngestServiceConfig
 
 	mu                sync.RWMutex
+	loadByTenant      map[string]walTenantLoad
 	active            map[string]*ingestPending
 	activeByStatus    map[string]*ingestPending
 	accepting         map[string]*ingestAcceptFlight

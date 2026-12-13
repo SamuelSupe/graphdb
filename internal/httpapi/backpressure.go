@@ -160,6 +160,10 @@ func (s *Server) enterWriteLease(w http.ResponseWriter, r *http.Request, tenantI
 }
 
 func (s *Server) acquireWriteLease(w http.ResponseWriter, r *http.Request, tenantID string, override ...*time.Duration) (writeAdmissionLease, time.Duration, error) {
+	return s.acquireWriteLeaseFor(w, r, tenantID, nil, override...)
+}
+
+func (s *Server) acquireWriteLeaseFor(w http.ResponseWriter, r *http.Request, tenantID string, walPressure func(string) bool, override ...*time.Duration) (writeAdmissionLease, time.Duration, error) {
 	acquireCtx := r.Context()
 	var acquireSpan trace.Span
 	queueTimeout := s.WriteAdmission.QueueTimeout()
@@ -175,7 +179,7 @@ func (s *Server) acquireWriteLease(w http.ResponseWriter, r *http.Request, tenan
 			attribute.Bool("graphdb.write_admission.queue_timeout_overridden", len(override) > 0 && override[0] != nil),
 		))
 	}
-	lease, waited, err := s.WriteAdmission.acquireLease(acquireCtx, tenantID, queueTimeout)
+	lease, waited, err := s.WriteAdmission.acquireFor(acquireCtx, tenantID, queueTimeout, walPressure)
 	if acquireSpan != nil {
 		acquireSpan.SetAttributes(attribute.Int64("graphdb.write_admission.wait_ms", waited.Milliseconds()))
 	}

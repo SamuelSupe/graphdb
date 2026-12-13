@@ -152,6 +152,7 @@ func (r *ingestRecovery) finish(s *IngestService) ([]*ingestPending, error) {
 			)
 		}
 		s.active[identity] = pending
+		s.trackWALPendingLocked(pending)
 		s.activeByStatus[statusKey] = pending
 		s.adjustQueueLocked(pending.bytes)
 		if s.oldestPending.IsZero() || pending.envelope.AcceptedAt.Before(s.oldestPending) {

@@ -58,5 +58,9 @@ func (s *Server) writeAdmissionMetrics(w io.Writer) {
 			fmt.Fprintf(w, "%s{pool=%q} %g\n", name, pool, metric.value(observations[pool]))
 		}
 	}
+	if a := s.WriteAdmission; a != nil && a.wal != nil {
+		observability.WriteScalar(w, "graphdb_ingest_wal_accept_limit_per_tenant", "Configured per-tenant WAL acceptance window before pressure reductions.", "gauge", float64(a.wal.perTenantMax))
+		observability.WriteScalar(w, "graphdb_ingest_wal_accept_contractions_total", "WAL admissions requesting exclusive tenant capacity under pressure.", "counter", float64(a.walContractions.Load()))
+	}
 	observability.WriteScalar(w, "graphdb_queries_running", "Queries registered in this local process, including admission waiters.", "gauge", float64(s.QueryRegistry.Count()))
 }

@@ -121,13 +121,16 @@ tenant access controls and TLS before allowing external traffic.
 - `GRAPHDB_INGEST_MODE=wal` enables asynchronous batch ingestion. The binary
   defaults to `direct`. The [SDK guide](sdk.md) explains how to check the
   terminal result after a WAL acknowledgment.
-- `GRAPHDB_WRITE_MAX_PER_TENANT` defaults to `1`. In sync mode, a WAL request
-  holds a write slot through durable acceptance, then releases it before an optional
-  wait for commit. For concurrent producers on one tenant, test `2` on a
-  separate instance before trying `4`. The limit applies to
-  other HTTP writes as well. Compare time to a successful `min_version`
-  read, outstanding WAL bytes, index lag, throttling and memory at the same
-  durability level. Changing the WAL shard count will not split one tenant.
+- `GRAPHDB_WRITE_MAX_PER_TENANT` defaults to `1` for regular writes. In WAL mode,
+  `GRAPHDB_INGEST_WAL_MAX_PER_TENANT` sets a separate acceptance limit from `1` to `4`.
+  If neither variable is set, WAL accepts up to `2` requests per tenant at a time.
+  Setting only the regular limit preserves the shared gate. Set the WAL limit to
+  `0` to restore sharing or `1` to serialize WAL acceptance separately.
+- Under backlog, indexing or storage pressure, the separate gate serializes new
+  WAL admissions for affected tenants. Both paths share global capacity and queue
+  timeout rules. WAL releases capacity before an optional wait for commit.
+  Compare time to a successful `min_version` read, pending bytes, index lag,
+  throttling and memory at equal durability. More WAL shards do not split a tenant.
 - New entity and edge index pages enter the object byte caches on first read.
   A first read can incur an object GET. Measure read traffic and index catch-up
   alongside peak process RSS. The cache budgets do not bound the entire Go heap

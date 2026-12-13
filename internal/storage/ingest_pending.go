@@ -75,6 +75,7 @@ func (s *IngestService) completePendingStateLocked(pending *ingestPending, resul
 	}
 	s.adjustQueueLocked(-pending.bytes)
 	delete(s.active, ingestRequestIdentity(pending.envelope.TenantID, pending.envelope.Request))
+	s.trackWALCompletionLocked(pending.envelope.TenantID, pending.finishedAt)
 	statusKey := ingestStatusKey(
 		pending.envelope.TenantID,
 		pending.envelope.Request.Source,

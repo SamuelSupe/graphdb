@@ -252,6 +252,7 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 			pending.estimated = acceptedAt
 		}
 		s.active[identity] = pending
+		s.trackWALPendingLocked(pending)
 		s.activeByStatus[statusKey] = pending
 		s.highestLSN = max(s.highestLSN, appendResult.LSN)
 		if s.oldestPending.IsZero() || acceptedAt.Before(s.oldestPending) {
@@ -396,6 +397,7 @@ func (s *IngestService) adoptLateAcceptedWALRecord(
 		pending.estimated = acceptedAt
 	}
 	s.active[identity] = pending
+	s.trackWALPendingLocked(pending)
 	s.activeByStatus[statusKey] = pending
 	s.highestLSN = max(s.highestLSN, appendResult.LSN)
 	if s.oldestPending.IsZero() || acceptedAt.Before(s.oldestPending) {

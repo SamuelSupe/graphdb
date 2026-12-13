@@ -405,7 +405,11 @@ func TestResolvedIngestOverlayMatchesColdGraph(t *testing.T) {
 			} else if _, err := store.Ingest(ctx, tenant, req); err != nil {
 				t.Fatal(err)
 			}
-			store.StopBackground()
+			// A catalog PUT already in flight can finish after cancellation.
+			// Drain the publisher before restoring the lagging catalog.
+			if err := store.ShutdownTasks(ctx); err != nil {
+				t.Fatal(err)
+			}
 			if err := mem.Put(ctx, key, saved); err != nil {
 				t.Fatal(err)
 			}

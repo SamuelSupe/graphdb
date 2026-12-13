@@ -1932,6 +1932,39 @@ func (s *IngestService) recover(records []IngestWALRecord) ([]*ingestPending, er
 	return recovery.finish(s)
 }
 
+func TestIngestWALPressureIsolatedUntilSharedBudgetFills(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	store := NewTenantStore(NewMemoryStore(), "test")
+	defer store.StopBackground()
+	if _, err := store.Commit(ctx, "hot", indexMutations(), CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := testIngestServiceConfig(t)
+	cfg.FlushInterval = time.Hour
+	cfg.FlushMaxRequests = 256
+	svc, err := OpenIngestService(store, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeIngestService(t, svc)
+	for i := 0; i < 32; i++ {
+		id := fmt.Sprintf("host:load%d", i)
+		if _, err := svc.Accept(ctx, "hot", ingestEntityRequest(id, id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !svc.WALUnderPressure("hot") || svc.WALUnderPressure("cold") {
+		t.Fatal("only the tenant with an outstanding backlog should narrow its window")
+	}
+	if err := svc.FlushTenant(ctx, "hot"); err != nil {
+		t.Fatal(err)
+	}
+	if svc.WALUnderPressure("hot") {
+		t.Fatal("tenant admission did not reopen after all batches committed")
+	}
+}
+
 func TestIngestSharedShardBudgetAcrossTenants(t *testing.T) {
 	ctx := context.Background()
 	store := NewTenantStore(NewMemoryStore(), "prod")
@@ -1954,15 +1987,21 @@ func TestIngestSharedShardBudgetAcrossTenants(t *testing.T) {
 	}
 	defer svc.Close(ctx)
 	req := ingestEntityRequest("budget", "host:1")
-	req.Items[0].Entity.Fields["name"] = strings.Repeat("x", 40<<10)
+	req.Items[0].Entity.Fields["name"] = strings.Repeat("x", 52<<10)
 	if _, err := svc.Accept(ctx, "tenant-a", req); err != nil {
 		t.Fatal(err)
+	}
+	if !svc.WALUnderPressure("tenant-b") {
+		t.Fatal("the second shard did not narrow admission at high shared queue usage")
 	}
 	if _, err := svc.Accept(ctx, "tenant-b", req); !errors.Is(err, ErrIngestQueueFull) {
 		t.Fatalf("cross shard quota: %v", err)
 	}
 	if err := svc.FlushTenant(ctx, "tenant-a"); err != nil {
 		t.Fatal(err)
+	}
+	if svc.WALUnderPressure("tenant-b") {
+		t.Fatal("the second shard did not reopen after the shared queue drained")
 	}
 	if _, err := svc.Accept(ctx, "tenant-b", req); err != nil {
 		t.Fatal(err)

@@ -23,11 +23,15 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 	}
 	var release func()
 	if s.IngestService != nil {
-		var err error
-		release, _, err = s.acquireWriteSlot(w, r, tenantID)
+		var pressure func(string) bool
+		if service, ok := s.IngestService.(interface{ WALUnderPressure(string) bool }); ok {
+			pressure = service.WALUnderPressure
+		}
+		lease, _, err := s.acquireWriteLeaseFor(w, r, tenantID, pressure)
 		if err != nil {
 			return
 		}
+		release = lease.release
 	} else {
 		release, ok = s.enterWrite(w, r, tenantID)
 		if !ok {

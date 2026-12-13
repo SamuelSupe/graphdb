@@ -77,6 +77,7 @@ type Config struct {
 	IngestWALSegmentBytes             int64
 	IngestWALAppendQueue              int
 	IngestWALShards                   int
+	IngestWALMaxPerTenant             int
 	IngestQueueMemoryBytes            int64
 	IngestFlushInterval               time.Duration
 	IngestFlushMaxRequests            int
@@ -313,6 +314,11 @@ func Load() (Config, error) {
 			return Config{}, err
 		}
 	}
+	// Keep an explicitly configured shared write limit unless the operator
+	// selects a separate WAL acceptance window.
+	if os.Getenv("GRAPHDB_WRITE_MAX_PER_TENANT") == "" {
+		cfg.IngestWALMaxPerTenant = 2
+	}
 	for _, e := range []intEnv{
 		{"GRAPHDB_WRITE_CACHE_MAX_TENANTS", &cfg.WriteCacheMaxTenants},
 		{"GRAPHDB_MAINTENANCE_MAX_CONCURRENT", &cfg.MaintenanceMaxConcurrent},
@@ -338,6 +344,7 @@ func Load() (Config, error) {
 		{"GRAPHDB_WRITER_OBJECT_CACHE_MAX_KEYS", &cfg.WriterObjectCacheMaxKeys},
 		{"GRAPHDB_INGEST_WAL_APPEND_QUEUE", &cfg.IngestWALAppendQueue},
 		{"GRAPHDB_INGEST_WAL_SHARDS", &cfg.IngestWALShards},
+		{"GRAPHDB_INGEST_WAL_MAX_PER_TENANT", &cfg.IngestWALMaxPerTenant},
 		{"GRAPHDB_INGEST_FLUSH_MAX_REQUESTS", &cfg.IngestFlushMaxRequests},
 		{"GRAPHDB_INGEST_FLUSH_WORKERS", &cfg.IngestFlushWorkers},
 		{"GRAPHDB_READER_INDEX_CACHE_ENTRIES", &cfg.ReaderIndexCacheEntries},
@@ -348,6 +355,9 @@ func Load() (Config, error) {
 		if err := loadIntEnv(e.key, e.target); err != nil {
 			return Config{}, err
 		}
+	}
+	if cfg.IngestWALMaxPerTenant > 4 {
+		return Config{}, fmt.Errorf("GRAPHDB_INGEST_WAL_MAX_PER_TENANT must be between 0 and 4")
 	}
 	for _, e := range []int64Env{
 		{"GRAPHDB_WRITE_MAX_BYTES_PER_TENANT", &cfg.WriteMaxBytesPerTenant},

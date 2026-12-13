@@ -74,13 +74,22 @@ flowchart LR
 - **微批合并写入**：
   - 每个活跃 Writer 实例维护独立的对象流前缀 `<prefix>/wal/writers/<stream>/`（包含 `lease.json`、`checkpoint.wal` 和 `segments/<seq>-<lsn>.wal`）。
   - `POST /v1/commits` 同步发布。仅 `POST /v1/ingest/batches` 由 `GRAPHDB_INGEST_MODE` 选择直写或 WAL。启用 WAL 时按可配置的微批窗口合并并发请求，写入带 CRC32 校验的不可变段。`sync` 持久化下 HTTP 202 表示已持久化受理。调用方还需查询 `status_url`，或使用 `Prefer: wait=committed` 等待版本发布并检查失败项。
+  - 默认每租户允许两个请求并发受理，普通写入默认仍为一个。显式设置普通写入上限时保留原共享行为，详见[部署指南](user/release-deployment.zh-CN.md)。独立窗口与普通写入共用全局写入容量。只有通过租户排队的请求才采样压力，等待串行受理时不占全局名额。
+  - 每租户从 WAL 受理到终态累计待处理批次，包含迟到的受理和恢复记录。达到 `min(32, GRAPHDB_INGEST_FLUSH_MAX_REQUESTS)` 后收紧窗口，降至一半或更低时解除这项限制。超过一次刷新间隔加 500 ms 没有终态进展、队列或维护预算使用约 75%、待建索引需要重建或累计版本跨度达到 48、已有存储背压时也会收紧。压力下新请求独占窗口，已受理批次继续提交和重试。
   - `GRAPHDB_INGEST_WAL_SHARDS` 默认为 1。升级时保持分片数及已配置的实例 ID 不变。读取租户代次最多等待 5 秒，调用方设置的更短期限优先。
 - **异步版本合并与检查点折叠**：
   - 后台调度器按租户聚合已受理批次，单次图提交（`IngestDurableBatch`）合并发布为一个新 `manifest` 版本，大幅摊薄高频采集下的对象存储 `PUT` 次数与 CAS 争用。
+  - 同一租户已有索引工作时，后续 WAL 目标只保留最新清单和有界的变更前值。相同写租约代次下，连续且尚未开工的 WAL 目标可合并。超过增量预算时，丢弃不完整增量，按最终目标重建。正在构建的索引仍按顺序发布，图版本和每批回执独立保留。
   - 已完成批次通过 `checkpoint.wal` 折叠活跃记录，并调用 `DeleteBatch` 批量回收旧 WAL 段对象。
 - **崩溃重放与孤儿流自动接管（`internal/storage/ingest_wal_orphan.go`）**：
   - 固定 `GRAPHDB_INSTANCE_ID` 的节点重启时，在检查点探测和未完成段重放期间持续续租。打开失败时释放持有的租约，进入可写状态前再次核对租约。
   - 无状态临时容器崩溃且其流 `lease.json` 过期后，其他存活 Writer 的维护循环会自动通过 `RecoverOrphanWriterWALs` CAS 接管孤儿流、按幂等回执去重重放未提交批次，并在排空后清理孤儿流对象。
+
+启用独立 WAL 受理窗口时，`graphdb_admission_per_tenant_limit{pool="write"}` 表示普通写入上限。
+`graphdb_ingest_wal_accept_limit_per_tenant` 表示 WAL 配置上限。
+`graphdb_ingest_wal_accept_contractions_total` 统计因压力而申请独占多名额窗口的请求次数，
+包含后来排队超时或取消的请求。它不能用于推算被拒绝的批次数。共享模式不导出这两项 WAL 指标。
+结合待处理字节、终态延迟、索引落后和 HTTP 429 判断是否需要降低发送速率。
 
 ## 4. 读缓存、水位线与宽限期 GC
 
