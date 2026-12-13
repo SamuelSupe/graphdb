@@ -178,7 +178,7 @@ func TestIngestServiceRecoversLegacyWALAtInitialGeneration(t *testing.T) {
 	config := testIngestServiceConfig(t)
 	config.OwnerID = "writer-a"
 	config.FlushInterval = time.Hour
-	config.FlushMaxRequests = 1
+	config.FlushMaxRequests = 2 // Inspect the single recovered request before FlushTenant retires it.
 	request := writeLegacyAcceptedWAL(t, config, "tenant-a", ingestEntityRequest("batch-legacy-generation-one", "host:legacy-one"))
 
 	service, err := OpenIngestService(store, config)
@@ -212,7 +212,7 @@ func TestIngestServiceFencesLegacyWALAfterInitialGeneration(t *testing.T) {
 	config := testIngestServiceConfig(t)
 	config.OwnerID = "writer-a"
 	config.FlushInterval = time.Hour
-	config.FlushMaxRequests = 1
+	config.FlushMaxRequests = 2 // Keep the recovered request pending until the explicit fence check.
 	request := writeLegacyAcceptedWAL(t, config, "tenant-a", ingestEntityRequest("batch-legacy-generation-two", "host:legacy-two"))
 
 	service, err := OpenIngestService(store, config)
