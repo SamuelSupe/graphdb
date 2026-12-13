@@ -233,8 +233,11 @@ func consumeEntityOrdinal(remaining *int64, index, length int) bool {
 		return true
 	}
 	gap := int64(index - length)
+	if gap >= defaultMaxEntityOrdinalGap {
+		return false
+	}
 	if remaining == nil {
-		return gap < defaultMaxEntityOrdinalGap
+		return true
 	}
 	if gap >= *remaining {
 		return false

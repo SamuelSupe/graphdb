@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/backupstore"
@@ -100,11 +101,14 @@ type TenantStore struct {
 	writeCacheOrder               []string
 	writeCacheBytes               int64
 	writerLeaseCache              map[string]cachedWriterLease
+	writerFencePins               map[string]int
+	gcRetiredAt                   map[string]time.Time
 	registeredTenantCache         map[string]struct{}
 	collectorStatusCache          map[string]cachedCollectorStatus
 	readerHeartbeatCache          map[string]cachedReaderHeartbeat
 	objectKeyMu                   sync.Mutex
 	objectKeyCache                map[string]struct{}
+	objectKeySizes                map[string]int64
 	objectKeyPrefixes             map[string]map[string]struct{}
 	objectKeyIndexed              int
 	tenantMetadataCache           map[string]*cachedTenantMetadata
@@ -158,17 +162,28 @@ type TenantStore struct {
 	taskResidentSlots             chan struct{}
 	taskTenantSlots               []chan struct{}
 	InstanceID                    string
+	AdvertiseEndpoint             string
 	ReaderID                      string
+	ReadOnly                      bool
 	LeaseTTL                      time.Duration
+	WriterLeaseIdleTTL            time.Duration
 	GCGracePeriod                 time.Duration
 	LifecycleCacheTTL             time.Duration
 	TaskPersistenceTimeout        time.Duration
 	MaxRetries                    int
 
-	MaxWriteCacheTenants int
-	MaxMaintenanceBytes  int64
-	MaxWriteCacheBytes   int64
-	IndexPrefetchTimeout time.Duration
+	MaxWriteCacheTenants            int
+	MaxMaintenanceBytes             int64
+	MaxWriteCacheBytes              int64
+	IndexDeltaOverlayMaxLag         int
+	deltaOverlayMu                  sync.Mutex
+	deltaOverlayCache               map[deltaOverlayCacheKey]*CommitTailDelta
+	OutOfCoreWriteThresholdEntities int
+	outOfCoreCommits                atomic.Uint64
+	outOfCoreDeferredIndexUpdates   atomic.Uint64
+	costTracker                     *TenantCostTracker
+	lastDRProbe                     atomic.Pointer[ShadowDRProbeReport]
+	IndexPrefetchTimeout            time.Duration
 	// WriteIndexRangePages requires all readers upgraded; false writes the downgrade-compatible layout.
 	WriteIndexRangePages       bool
 	WriteIndexAdjacencyPages   bool
@@ -201,7 +216,17 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		instanceID = fmt.Sprintf("%d", time.Now().UnixNano())
 	}
 	backgroundCtx, stopBackground := context.WithCancel(context.Background())
+	var tracker *TenantCostTracker
+	if metered := FindMeteredObjectStore(objects); metered != nil {
+		if metered.CostTracker == nil {
+			metered.CostTracker = NewTenantCostTracker()
+		}
+		tracker = metered.CostTracker
+	} else {
+		tracker = NewTenantCostTracker()
+	}
 	store := &TenantStore{
+		costTracker:             tracker,
 		ciTypeCatalogCache:      map[string]cachedCITypeCatalog{},
 		ciTypeCatalogOrder:      list.New(),
 		ciTypeCatalogLRU:        map[string]*list.Element{},
@@ -222,6 +247,8 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		tenantLocks:                   map[string]*tenantLock{},
 		writeCache:                    map[string]loadedGraph{},
 		writerLeaseCache:              map[string]cachedWriterLease{},
+		writerFencePins:               map[string]int{},
+		gcRetiredAt:                   map[string]time.Time{},
 		registeredTenantCache:         map[string]struct{}{},
 		collectorStatusCache:          map[string]cachedCollectorStatus{},
 		readerHeartbeatCache:          map[string]cachedReaderHeartbeat{},
@@ -342,6 +369,7 @@ func (s *TenantStore) Compact(ctx context.Context, tenantID string) (Manifest, e
 	if err := ValidateTenantID(tenantID); err != nil {
 		return Manifest{}, err
 	}
+	defer s.pinWriterLease(tenantID)()
 
 	boundCtx, err := s.acquireAndBindWriterFence(ctx, tenantID)
 	if err != nil {
@@ -431,6 +459,9 @@ func (s *TenantStore) Compact(ctx context.Context, tenantID string) (Manifest, e
 			)
 		}
 		return current, nil
+	}
+	if err := s.verifyReusedShardedSnapshotObjects(ctx, tenantID, snapshotCatalog); err != nil {
+		return Manifest{}, err
 	}
 	manifest, _, err = s.publishLocalCompaction(
 		ctx, tenantID, loaded, snapshotKey, snapshotCatalog.Key, dataHash,

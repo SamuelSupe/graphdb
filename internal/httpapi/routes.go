@@ -42,13 +42,15 @@ func (s *Server) handler(data, admin, enablePprof, enforceAuth bool) http.Handle
 	authRequired := enforceAuth && (s.AuthToken != "" || s.AdminToken != "" || s.RequireTenantScope)
 	s.registerCommonRoutes(mux)
 	if data {
-		s.registerDataRoutes(mux, authRequired, false)
+		s.registerDataRoutes(mux, authRequired, false, enforceAuth)
 	}
 	if admin {
 		adminui.Register(mux)
-		s.registerAdminRoutes(mux, authRequired)
+		// Only allow transparent forwarding on admin routes when single-port Handler() is used
+		// (data && admin); split AdminHandler runs on a separate port from AdvertiseURL!
+		s.registerAdminRoutes(mux, authRequired, enforceAuth && data)
 		if !data {
-			s.registerRoutes(mux, authRequired, true, routeSpec{pattern: "GET /v1/query/templates", handler: s.listQueryTemplates, adminOnly: true})
+			s.registerRoutes(mux, authRequired, true, false, routeSpec{pattern: "GET /v1/query/templates", handler: s.listQueryTemplates, adminOnly: true})
 		}
 	}
 	if enablePprof {
@@ -102,7 +104,7 @@ type routeSpec struct {
 	adminOnly             bool
 }
 
-func (s *Server) registerRoutes(mux *http.ServeMux, enforceAuth, defaultAdmin bool, routes ...routeSpec) {
+func (s *Server) registerRoutes(mux *http.ServeMux, enforceAuth, defaultAdmin, allowForward bool, routes ...routeSpec) {
 	for _, route := range routes {
 		handler := http.Handler(route.handler)
 		if !route.mutation && !route.runtimeOnly && !route.skipReadView {
@@ -111,7 +113,10 @@ func (s *Server) registerRoutes(mux *http.ServeMux, enforceAuth, defaultAdmin bo
 		if !route.bypassTenantLifecycle {
 			handler = s.tenantLifecycleGate(route.mutation, handler)
 		}
-		if route.mutation && (s.writeAllowed() || route.runtimeOnly || route.readerActive) {
+		if route.mutation && !route.runtimeOnly {
+			handler = s.writerForwardMiddleware(allowForward, handler)
+		}
+		if route.mutation && (s.writeAllowed() || (allowForward && s.WriterForwarding) || route.runtimeOnly || route.readerActive) {
 			handler = ProtectBrowserWrite(handler)
 		}
 		if enforceAuth {
@@ -137,15 +142,15 @@ func (s *Server) prepareHandler() {
 }
 
 func (s *Server) registerCommonRoutes(mux *http.ServeMux) {
-	s.registerRoutes(mux, false, false,
+	s.registerRoutes(mux, false, false, false,
 		routeSpec{pattern: "GET /v1/health", handler: s.health, bypassTenantLifecycle: true, skipReadView: true},
 		routeSpec{pattern: "GET /v1/readiness", handler: s.readiness, bypassTenantLifecycle: true, skipReadView: true},
 		routeSpec{pattern: "GET /openapi.yaml", handler: s.openAPI, bypassTenantLifecycle: true, skipReadView: true},
 	)
 }
 
-func (s *Server) registerDataRoutes(mux *http.ServeMux, enforceAuth, defaultAdmin bool) {
-	s.registerRoutes(mux, enforceAuth, defaultAdmin,
+func (s *Server) registerDataRoutes(mux *http.ServeMux, enforceAuth, defaultAdmin, allowForward bool) {
+	s.registerRoutes(mux, enforceAuth, defaultAdmin, allowForward,
 		routeSpec{pattern: "POST /v1/commits", handler: s.commit, mutation: true},
 		routeSpec{pattern: "POST /v1/ingest/batches", handler: s.ingest, mutation: true, bypassTenantLifecycle: true},
 		routeSpec{pattern: "GET /v1/ingest/batches/", handler: s.ingestBatchStatus, bypassTenantLifecycle: true},
@@ -158,6 +163,8 @@ func (s *Server) registerDataRoutes(mux *http.ServeMux, enforceAuth, defaultAdmi
 		routeSpec{pattern: "GET /v1/edges/stream", handler: s.streamEdges, cancelableReadView: true},
 		routeSpec{pattern: "GET /v1/export/snapshot", handler: s.exportSnapshot, cancelableReadView: true},
 		routeSpec{pattern: "GET /v1/export/snapshot/stream", handler: s.streamSnapshot, cancelableReadView: true},
+		routeSpec{pattern: "GET /v1/history", handler: s.listVersionHistory},
+		routeSpec{pattern: "GET /v1/graph/at", handler: s.graphAt, cancelableReadView: true},
 		routeSpec{pattern: "GET /v1/ci-types", handler: s.ciTypes},
 		routeSpec{pattern: "GET /v1/entity-types", handler: s.entityTypes},
 		routeSpec{pattern: "GET /v1/relation-types", handler: s.relationTypes},
@@ -175,12 +182,14 @@ func (s *Server) registerDataRoutes(mux *http.ServeMux, enforceAuth, defaultAdmi
 	)
 }
 
-func (s *Server) registerAdminRoutes(mux *http.ServeMux, enforceAuth bool) {
-	s.registerRoutes(mux, enforceAuth, true,
+func (s *Server) registerAdminRoutes(mux *http.ServeMux, enforceAuth, allowForward bool) {
+	s.registerRoutes(mux, enforceAuth, true, allowForward,
 		routeSpec{pattern: "POST /v1/backup-automation/reset", handler: s.resetBackupAutomation, mutation: true},
 		routeSpec{pattern: "GET /metrics", handler: s.metrics, runtimeOnly: true, bypassTenantLifecycle: true},
 		routeSpec{pattern: "GET /v1/metrics", handler: s.metrics, runtimeOnly: true, bypassTenantLifecycle: true},
 		routeSpec{pattern: "GET /v1/diagnostics", handler: s.diagnostics, runtimeOnly: true, bypassTenantLifecycle: true},
+		routeSpec{pattern: "GET /v1/ops/dr/probe", handler: s.opsShadowDRProbe, runtimeOnly: true, bypassTenantLifecycle: true},
+		routeSpec{pattern: "GET /v1/ops/cost", handler: s.opsCostAndLeaseReport, runtimeOnly: true, bypassTenantLifecycle: true},
 		routeSpec{pattern: "GET /v1/tenants", handler: s.tenantLifecycle, bypassTenantLifecycle: true},
 		routeSpec{pattern: "/v1/tenants", handler: s.tenantLifecycle, mutation: true, bypassTenantLifecycle: true},
 		routeSpec{pattern: "GET /v1/tenants/", handler: s.tenantLifecycle, bypassTenantLifecycle: true},

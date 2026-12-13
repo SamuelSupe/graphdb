@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/coord"
@@ -13,6 +14,7 @@ import (
 
 type StoreConfig struct {
 	NodeID, DataDir, AuthToken, BackupPrefix string
+	ClusterID                                string
 	Peers                                    []Peer
 	ClientTLSConfig                          *tls.Config
 	Transport                                Transport
@@ -20,8 +22,10 @@ type StoreConfig struct {
 	ElectionMax, SweepInterval               time.Duration
 	SnapshotInterval                         time.Duration
 	SnapshotThreshold                        uint64
+	SnapshotChunkBytes                       int
 	SnapshotRetentionCount                   int
 	DisableReadLease                         bool
+	AllowFollowerWatch                       bool
 	BackupStore                              engine.BlobBackupStore
 	OnLeaderChange                           func(isLeader bool, term uint64)
 }
@@ -74,20 +78,42 @@ func OpenStore(cfg StoreConfig) (*Store, error) {
 	if tr == nil {
 		tr = NewHTTPTransport(cfg.AuthToken, cfg.ClientTLSConfig, 3*time.Second)
 	}
+	var nodeRef atomic.Pointer[Node]
 	node, err := NewNode(NodeConfig{
 		ID: cfg.NodeID, Peers: cfg.Peers, DataDir: cfg.DataDir, Transport: tr,
 		FSM: engineFSMAdapter{eng: eng}, HeartbeatInterval: cfg.HeartbeatInterval,
 		ElectionMin: cfg.ElectionMin, ElectionMax: cfg.ElectionMax,
-		SnapshotThreshold: cfg.SnapshotThreshold, DisableReadLease: cfg.DisableReadLease,
+		SnapshotThreshold: cfg.SnapshotThreshold, SnapshotChunkBytes: cfg.SnapshotChunkBytes,
+		DisableReadLease: cfg.DisableReadLease, AllowFollowerWatch: cfg.AllowFollowerWatch,
 		OnLeaderChange: func(isLeader bool, term uint64) {
 			if !isLeader {
-				eng.CloseAllWatchers()
+				// Only close watchers if this node is still not leader (or term has not
+				// moved on to a newer leadership term), preventing delayed async callbacks
+				// from killing freshly attached watchers after re-election.
+				closeWatchers := func() {
+					if cfg.AllowFollowerWatch {
+						eng.CloseLeaderOnlyWatchers()
+					} else {
+						eng.CloseAllWatchers()
+					}
+				}
+				if cur := nodeRef.Load(); cur == nil {
+					closeWatchers()
+				} else {
+					role, liveTerm, _, _, _, _ := cur.Status()
+					if role != RoleLeader || liveTerm <= term {
+						closeWatchers()
+					}
+				}
 			}
 			if cfg.OnLeaderChange != nil {
 				cfg.OnLeaderChange(isLeader, term)
 			}
 		},
 	})
+	if err == nil {
+		nodeRef.Store(node)
+	}
 	if err != nil {
 		if closer, ok := tr.(interface{ Close() }); ok {
 			closer.Close()
@@ -101,9 +127,18 @@ func OpenStore(cfg StoreConfig) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) Node() *Node                                  { return s.node }
-func (s *Store) Engine() *engine.Engine                       { return s.eng }
-func (s *Store) IsRaftCluster() bool                          { return true }
+func (s *Store) Node() *Node            { return s.node }
+func (s *Store) Engine() *engine.Engine { return s.eng }
+func (s *Store) ClusterMembers() []Peer { return s.node.Members() }
+func (s *Store) AddLearner(ctx context.Context, id, endpoint string) error {
+	return s.node.AddLearner(ctx, id, endpoint)
+}
+func (s *Store) PromoteVoter(ctx context.Context, id string) error {
+	return s.node.PromoteVoter(ctx, id)
+}
+func (s *Store) RemoveNode(ctx context.Context, id string) error {
+	return s.node.RemoveNode(ctx, id)
+}
 func (s *Store) HandlePreVote(r VoteRequest) VoteResponse     { return s.node.HandlePreVote(r) }
 func (s *Store) HandleRequestVote(r VoteRequest) VoteResponse { return s.node.HandleRequestVote(r) }
 func (s *Store) HandleAppendEntries(r AppendEntriesRequest) AppendEntriesResponse {
@@ -185,7 +220,7 @@ func (s *Store) AcquireLease(ctx context.Context, ns, owner string, ttl time.Dur
 	if err != nil {
 		return coord.Lease{}, err
 	}
-	res, err := s.proposeFSM(ctx, engine.FSMCommand{Op: engine.FSMOpAcquireLease, Namespace: ns, OwnerID: owner, GeneratedToken: tok, TTL: ttl})
+	res, err := s.proposeFSM(ctx, engine.FSMCommand{Op: engine.FSMOpAcquireLease, Namespace: ns, OwnerID: owner, OwnerEndpoint: coord.LeaseOwnerEndpointFromContext(ctx), GeneratedToken: tok, TTL: ttl})
 	return res.Lease, err
 }
 func (s *Store) RenewLease(ctx context.Context, ns, owner, tok string, epoch int64, ttl time.Duration) (coord.Lease, error) {
@@ -195,7 +230,7 @@ func (s *Store) RenewLease(ctx context.Context, ns, owner, tok string, epoch int
 	if ttl <= 0 {
 		return coord.Lease{}, fmt.Errorf("coord: lease ttl must be > 0")
 	}
-	res, err := s.proposeFSM(ctx, engine.FSMCommand{Op: engine.FSMOpRenewLease, Namespace: ns, OwnerID: owner, Token: tok, Epoch: epoch, TTL: ttl})
+	res, err := s.proposeFSM(ctx, engine.FSMCommand{Op: engine.FSMOpRenewLease, Namespace: ns, OwnerID: owner, OwnerEndpoint: coord.LeaseOwnerEndpointFromContext(ctx), Token: tok, Epoch: epoch, TTL: ttl})
 	return res.Lease, err
 }
 func (s *Store) ReleaseLease(ctx context.Context, ns, owner, tok string, epoch int64) error {
@@ -225,6 +260,12 @@ func (s *Store) ListLeases(ctx context.Context, prefix string) ([]coord.Lease, e
 	return s.eng.ListLeases(ctx, prefix)
 }
 func (s *Store) Watch(ctx context.Context, prefix string, since uint64) (<-chan coord.WatchEvent, error) {
+	if s.cfg.AllowFollowerWatch && coord.AllowFollowerWatchFromContext(ctx) {
+		if s.node.HasFreshLeader() {
+			return s.eng.Watch(ctx, prefix, since)
+		}
+		return nil, &coord.NotLeaderError{LeaderEndpoint: s.node.LeaderEndpoint()}
+	}
 	if err := s.node.ReadIndex(ctx); err != nil {
 		return nil, err
 	}
@@ -232,17 +273,28 @@ func (s *Store) Watch(ctx context.Context, prefix string, since uint64) (<-chan 
 	if role != RoleLeader {
 		return nil, &coord.NotLeaderError{LeaderEndpoint: s.node.LeaderEndpoint()}
 	}
-	ch, err := s.eng.Watch(ctx, prefix, since)
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	ch, err := s.eng.Watch(watchCtx, prefix, since)
 	if err != nil {
+		cancelWatch()
 		return nil, err
 	}
 	// Re-verify leadership after Watch registration to close the step-down race
-	// where CloseAllWatchers fired before s.eng.Watch acquired e.mu.
+	// without leaking the newly registered watcher goroutine.
 	role2, term2, _, _, _, _ := s.node.Status()
 	if role2 != RoleLeader || term2 != term {
-		s.eng.CloseAllWatchers()
+		cancelWatch()
+		if s.cfg.AllowFollowerWatch {
+			s.eng.CloseLeaderOnlyWatchers()
+		} else {
+			s.eng.CloseAllWatchers()
+		}
 		return nil, &coord.NotLeaderError{LeaderEndpoint: s.node.LeaderEndpoint()}
 	}
+	go func() {
+		<-ctx.Done()
+		cancelWatch()
+	}()
 	return ch, nil
 }
 func (s *Store) Snapshot(ctx context.Context) ([]byte, uint64, error) {
@@ -251,6 +303,10 @@ func (s *Store) Snapshot(ctx context.Context) ([]byte, uint64, error) {
 	}
 	return s.eng.Snapshot(ctx)
 }
+func (s *Store) Ready(ctx context.Context) error {
+	return s.node.ReadIndex(ctx)
+}
+
 func (s *Store) Stats(ctx context.Context) (coord.Stats, error) {
 	st, err := s.eng.Stats(ctx)
 	if err != nil {
@@ -258,6 +314,7 @@ func (s *Store) Stats(ctx context.Context) (coord.Stats, error) {
 	}
 	role, _, _, _, _, _ := s.node.Status()
 	st.StorageMode = "raft/" + role.String()
+	st.ClusterID = s.cfg.ClusterID
 	return st, nil
 }
 

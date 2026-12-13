@@ -76,4 +76,5 @@ func (s *Server) writeResourceMetrics(w io.Writer, ctx context.Context) {
 	observability.WriteScalar(w, "graphdb_object_store_available", "Primary object store probe succeeded.", "gauge", available)
 	observability.WriteRuntimeMetrics(w)
 	s.writeAdmissionMetrics(w)
+	s.writeOpsObservabilityMetrics(w)
 }

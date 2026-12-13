@@ -2,14 +2,6 @@ package query
 
 import "github.com/SamuelSupe/graphdb/v3/internal/graph"
 
-// EntityOrderComparator returns a canonical comparator for entity IDs under
-// order (EntityPageOrderIdentity or EntityPageOrderShard).
-func EntityOrderComparator(order string) func(left, right string) int {
-	return func(left, right string) int {
-		return compareEntityPageOrder(left, right, order)
-	}
-}
-
 // scanSourceEntities is the single source-entity iteration adapter shared by
 // operators that start from entity scans (such as pattern and match). It
 // enforces requestEntityMatches AND budget.allowsEntity (EntityPredicate) in

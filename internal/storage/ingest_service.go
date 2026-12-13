@@ -28,18 +28,21 @@ const (
 )
 
 type IngestServiceConfig struct {
-	OwnerID          string
-	WAL              IngestWALConfig
-	QueueMemoryBytes int64
-	FlushInterval    time.Duration
-	FlushMaxRequests int
-	FlushMaxBytes    int64
-	FlushWorkers     int
-	FlushTimeout     time.Duration
-	RetryInterval    time.Duration
-	Observer         IngestObserver
-	Logger           IngestLogger
-	OnGraphPublished func(string)
+	OwnerID            string
+	WAL                IngestWALConfig
+	WALShards          int
+	SkipStreamIDs      map[string]struct{}
+	SkipInstallBarrier bool
+	QueueMemoryBytes   int64
+	FlushInterval      time.Duration
+	FlushMaxRequests   int
+	FlushMaxBytes      int64
+	FlushWorkers       int
+	FlushTimeout       time.Duration
+	RetryInterval      time.Duration
+	Observer           IngestObserver
+	Logger             IngestLogger
+	OnGraphPublished   func(string)
 }
 
 func DefaultIngestServiceConfig(walDir string) IngestServiceConfig {
@@ -343,11 +346,13 @@ func OpenIngestService(store IngestStore, config IngestServiceConfig) (*IngestSe
 		attribute.Int("graphdb.ingest.recovery.prepared", prepared),
 	)
 	endStorageSpan(recoverySpan, nil)
-	store.SetIngestBarrier(service.FlushTenant)
-	if receipts, ok := store.(interface {
-		setIngestReceiptGCGuard(func(string, IngestRequest) bool)
-	}); ok {
-		receipts.setIngestReceiptGCGuard(service.ingestReceiptInUse)
+	if !config.SkipInstallBarrier {
+		store.SetIngestBarrier(service.FlushTenant)
+		if receipts, ok := store.(interface {
+			setIngestReceiptGCGuard(func(string, IngestRequest) bool)
+		}); ok {
+			receipts.setIngestReceiptGCGuard(service.ingestReceiptInUse)
+		}
 	}
 	return service, nil
 }

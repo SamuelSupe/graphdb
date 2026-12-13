@@ -20,7 +20,12 @@ func (s *TenantStore) mergeDeferredIndexUpdate(pending, next *commitIndexUpdate)
 		}
 		pending.version = next.version
 		pending.manifest = next.manifest
-		pending.deferredGraphBytes = maintenanceGraphBytes(next.after)
+		pending.ephemeralAfter = nil
+		if next.after != nil {
+			pending.deferredGraphBytes = maintenanceGraphBytes(next.after)
+		} else if next.deferredGraphBytes > 0 {
+			pending.deferredGraphBytes = next.deferredGraphBytes
+		}
 		pending.deferredBytes = bytes
 		if pending.baseVersion < 0 {
 			pending.deferredEntities, pending.deferredEdges = nil, nil
@@ -47,7 +52,7 @@ func (s *TenantStore) mergeDeferredIndexUpdate(pending, next *commitIndexUpdate)
 					image.Fields[field] = value
 				}
 			}
-			if bytes > limit || len(pending.deferredEntities)+len(pending.deferredEdges) == maxPendingIndexChanges {
+			if bytes > limit || len(pending.deferredEntities)+len(pending.deferredEdges) >= maxPendingIndexChanges {
 				return true
 			}
 			pending.deferredEntities[id] = image
@@ -58,7 +63,7 @@ func (s *TenantStore) mergeDeferredIndexUpdate(pending, next *commitIndexUpdate)
 		if _, seen := pending.deferredEdges[id]; !seen {
 			edge, _ := next.before.Edges.Get(id)
 			bytes += int64(1024 + len(id) + len(edge.Type) + len(edge.From) + len(edge.To))
-			if bytes > limit || len(pending.deferredEntities)+len(pending.deferredEdges) == maxPendingIndexChanges {
+			if bytes > limit || len(pending.deferredEntities)+len(pending.deferredEdges) >= maxPendingIndexChanges {
 				return true
 			}
 			pending.deferredEdges[id] = graph.Edge{ID: edge.ID, Type: edge.Type, From: edge.From, To: edge.To}

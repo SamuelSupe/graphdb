@@ -147,7 +147,9 @@ func (s *TenantStore) buildIncrementalEntityPages(ctx context.Context, tenantID 
 				} else {
 					next := IndexObject{Role: part.pageRole, Key: s.indexLayoutFor(ctx).parquetEntityPageVersionKey(tenantID, version, boundedPageObjectID(shard, part.logicalContentHash)), RowCount: len(part.Entities), ContentHash: part.logicalContentHash, SchemaHash: parquetEntityPageSchemaHash()}
 					if ranged && object.ContentHash == next.ContentHash && object.SchemaHash == next.SchemaHash {
+						role := next.Role
 						next = object
+						next.Role = role
 					} else {
 						pages = append(pages, part)
 					}

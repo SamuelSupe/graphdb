@@ -7,8 +7,11 @@ import (
 
 type TenantStoreOptions struct {
 	InstanceID              string
+	AdvertiseEndpoint       string
 	ReaderID                string
+	ReadOnly                bool
 	LeaseTTL                time.Duration
+	WriterLeaseIdleTTL      time.Duration
 	GCGracePeriod           time.Duration
 	MaxWriteCacheTenants    int
 	SnapshotLoadConcurrency int
@@ -39,11 +42,18 @@ func NewTenantStoreWithOptions(objects ObjectStore, prefix string, options Tenan
 	if options.InstanceID != "" {
 		store.InstanceID = options.InstanceID
 	}
+	if options.AdvertiseEndpoint != "" {
+		store.AdvertiseEndpoint = options.AdvertiseEndpoint
+	}
 	if options.ReaderID != "" {
 		store.ReaderID = options.ReaderID
 	}
+	store.ReadOnly = options.ReadOnly
 	if options.LeaseTTL > 0 {
 		store.LeaseTTL = options.LeaseTTL
+	}
+	if options.WriterLeaseIdleTTL > 0 {
+		store.WriterLeaseIdleTTL = options.WriterLeaseIdleTTL
 	}
 	if options.GCGracePeriod > 0 {
 		store.GCGracePeriod = options.GCGracePeriod

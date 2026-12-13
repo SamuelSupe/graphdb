@@ -116,7 +116,17 @@ func (g *Graph) ApplyCommitBatchStorageCopyWithOptions(commits []Commit, options
 		fieldsPrepared := false
 		if option.SourcePolicy != nil {
 			var err error
-			commit.Mutations, policyReport, err = ApplySourcePolicy(commit.Mutations, *option.SourcePolicy)
+			resolveKind := func(id string) string {
+				resolved := next.ResolveEntityReference(id)
+				if resolved == "" {
+					return ""
+				}
+				if entity, ok := next.GetEntity(resolved); ok {
+					return entity.Kind
+				}
+				return ""
+			}
+			commit.Mutations, policyReport, err = ApplySourcePolicyWithKindResolver(commit.Mutations, *option.SourcePolicy, resolveKind)
 			if err != nil {
 				return nil, reports, fmt.Errorf("%w: commit %d: %v", ErrBatchApplyRequiresIsolation, index, err)
 			}
@@ -223,7 +233,17 @@ func (g *Graph) applyCommitToCopy(clone *Graph, commit Commit, options ApplyOpti
 	fieldsPrepared := false
 	if options.SourcePolicy != nil {
 		var err error
-		commit.Mutations, policyReport, err = ApplySourcePolicy(commit.Mutations, *options.SourcePolicy)
+		resolveKind := func(id string) string {
+			resolved := clone.ResolveEntityReference(id)
+			if resolved == "" {
+				return ""
+			}
+			if entity, ok := clone.GetEntity(resolved); ok {
+				return entity.Kind
+			}
+			return ""
+		}
+		commit.Mutations, policyReport, err = ApplySourcePolicyWithKindResolver(commit.Mutations, *options.SourcePolicy, resolveKind)
 		if err != nil {
 			return nil, ApplyReport{}, err
 		}

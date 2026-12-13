@@ -387,6 +387,7 @@ func (s *TenantStore) purgeTenantWithViewsLocked(ctx context.Context, tenantID s
 	}
 	defer unlock()
 
+	reopenCompleted := false
 	if metadata, exists, _, err := s.getTenantPurgeTombstone(ctx, tenantID); err != nil {
 		return TenantPurgeReport{}, err
 	} else if phase, _ := tenantPurgeState(metadata, exists); phase == tenantPurgePhaseComplete {
@@ -398,9 +399,7 @@ func (s *TenantStore) purgeTenantWithViewsLocked(ctx context.Context, tenantID s
 		if !residual {
 			return TenantPurgeReport{TenantID: tenantID}, nil
 		}
-		if err := s.reopenCompletedTenantPurge(ctx, tenantID); err != nil {
-			return TenantPurgeReport{}, err
-		}
+		reopenCompleted = true
 	}
 	if err := s.acquireWriterLeaseForPurge(ctx, tenantID); err != nil {
 		return TenantPurgeReport{}, err
@@ -410,6 +409,11 @@ func (s *TenantStore) purgeTenantWithViewsLocked(ctx context.Context, tenantID s
 		return TenantPurgeReport{}, err
 	}
 	ctx = boundCtx
+	if reopenCompleted {
+		if err := s.reopenCompletedTenantPurge(ctx, tenantID); err != nil {
+			return TenantPurgeReport{}, err
+		}
+	}
 	report, err := s.purgeTenantLocked(
 		ctx, tenantID, force,
 	)
@@ -529,16 +533,19 @@ func (s *TenantStore) purgeTenantLocked(
 	if err := objectContextErr(ctx); err != nil {
 		return report, err
 	}
-	// Atomically verify & complete the purge tombstone BEFORE removing the tenant
-	// from _registry.parquet so a stalled/superseded purge can never unregister a
-	// newly recreated tenant.
-	if err := s.completeTenantPurge(ctx, tenantID, operationID); err != nil {
+	// Remove the tenant from _registry.parquet BEFORE completing the purge
+	// tombstone while holding the purge fence, so CreateTenant cannot race in
+	// and get unregistered by a stalled purge (P0-R7-21).
+	if err := s.verifyPurgeFence(ctx, tenantID); err != nil {
+		return report, err
+	}
+	if err := s.removeTenantFromRegistry(ctx, tenantID); err != nil {
 		return report, err
 	}
 	if err := objectContextErr(ctx); err != nil {
 		return report, err
 	}
-	if err := s.removeTenantFromRegistry(ctx, tenantID); err != nil {
+	if err := s.completeTenantPurge(ctx, tenantID, operationID); err != nil {
 		return report, err
 	}
 	if err := s.releaseWriterLeaseForPurge(ctx, tenantID); err != nil {

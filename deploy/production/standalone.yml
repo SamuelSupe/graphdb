@@ -7,15 +7,22 @@ services:
     environment:
       GRAPHDB_ADDR: :8080
       GRAPHDB_ADMIN_ADDR: :8081
-      GRAPHDB_DATA_DIR: /var/lib/graphdb
+      GRAPHDB_STORAGE: s3
+      GRAPHDB_PREFIX: "${GRAPHDB_PREFIX:-graphdb}"
+      GRAPHDB_S3_BUCKET: "${GRAPHDB_S3_BUCKET:?set the primary S3 bucket}"
+      GRAPHDB_S3_ENDPOINT: "${GRAPHDB_S3_ENDPOINT:-}"
+      GRAPHDB_S3_REGION: "${GRAPHDB_S3_REGION:-us-east-1}"
+      GRAPHDB_S3_PATH_STYLE: "${GRAPHDB_S3_PATH_STYLE:-false}"
+      GRAPHDB_S3_ACCESS_KEY_ID: "${GRAPHDB_S3_ACCESS_KEY_ID:-}"
+      GRAPHDB_S3_SECRET_ACCESS_KEY: "${GRAPHDB_S3_SECRET_ACCESS_KEY:-}"
+      GRAPHDB_COORD_MODE: "${GRAPHDB_COORD_MODE:-embedded}"
+      GRAPHDB_COORD_DATA_DIR: /var/lib/graphdb/coord-data
+      GRAPHDB_WRITER_LEASE_TTL: "${GRAPHDB_WRITER_LEASE_TTL:-30s}"
+      GRAPHDB_GC_GRACE_PERIOD: "${GRAPHDB_GC_GRACE_PERIOD:-5m}"
       GRAPHDB_INGEST_MODE: ${GRAPHDB_INGEST_MODE:-wal}
       GRAPHDB_INGEST_WAL_DURABILITY: sync
       GRAPHDB_INGEST_FLUSH_INTERVAL: "${GRAPHDB_INGEST_FLUSH_INTERVAL:-10s}"
-      GRAPHDB_DISK_MIN_FREE_BYTES: ${GRAPHDB_DISK_MIN_FREE_BYTES:-256MiB}
-      GRAPHDB_DISK_MIN_FREE_PERCENT: ${GRAPHDB_DISK_MIN_FREE_PERCENT:-5}
-      GRAPHDB_DISK_MIN_FREE_INODES: ${GRAPHDB_DISK_MIN_FREE_INODES:-1024}
-      GRAPHDB_DISK_MIN_FREE_INODES_PERCENT: ${GRAPHDB_DISK_MIN_FREE_INODES_PERCENT:-5}
-    volumes: [data:/var/lib/graphdb]
+    volumes: [coord-data:/var/lib/graphdb]
     networks: [private]
   gateway:
     image: nginx:1.28.0-bookworm
@@ -31,4 +38,4 @@ networks:
   private: {internal: true}
   edge: {}
 volumes:
-  data: {}
+  coord-data: {}

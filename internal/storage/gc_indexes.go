@@ -59,11 +59,13 @@ func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID st
 		grace = s.GCGracePeriod
 	}
 	now := mutationTime(ctx)
+	wm := checkpoint.options.readerWatermark
 	for _, object := range objects {
 		if err := checkpoint.visit(object); err != nil {
 			return err
 		}
 		if _, referenced := keep[object.Key]; referenced {
+			s.clearGCRetiredKey(object.Key)
 			checkpoint.recordObject(object.Key, "kept_referenced")
 			continue
 		}
@@ -76,7 +78,15 @@ func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID st
 			checkpoint.recordObject(object.Key, "kept_current_or_future")
 			continue
 		}
-		if gcObjectWithinGracePeriod(object.LastModified, now, grace) {
+		// Fail closed whenever any active reader lags behind catalog.Version,
+		// because incremental indexing copies forward unchanged older-version
+		// shard files whose filename version is < wm.version (P0-R7-19).
+		if wm.active && wm.version > 0 && wm.version < catalog.Version {
+			checkpoint.recordObject(object.Key, "kept_reader_watermark")
+			checkpoint.deferRecheck(object.Key)
+			continue
+		}
+		if s.gcObjectWithinRetirementGrace(object.Key, object.LastModified, now, grace, checkpoint.options.DryRun) {
 			checkpoint.deferRecheck(object.Key)
 			continue
 		}
@@ -95,13 +105,16 @@ func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID st
 			continue
 		}
 		if isAdjacencyObjectKey(object.Key) {
-			if _, err := checkpoint.deleteKey(ctx, s.Objects, object.Key); err != nil {
+			if deleted, err := checkpoint.deleteKey(ctx, s.Objects, object.Key); err != nil {
 				return err
+			} else if deleted {
+				s.clearGCRetiredKey(object.Key)
 			}
 			continue
 		}
 		safe, err := s.listedParquetFileSafeToDelete(ctx, tenantID, object.Key, version, catalog.Version)
 		if errors.Is(err, ErrNotFound) {
+			s.clearGCRetiredKey(object.Key)
 			continue
 		}
 		if err != nil {
@@ -114,8 +127,10 @@ func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID st
 			checkpoint.recordObject(object.Key, "kept_validation")
 			continue
 		}
-		if _, err := checkpoint.deleteKey(ctx, s.Objects, object.Key); err != nil {
+		if deleted, err := checkpoint.deleteKey(ctx, s.Objects, object.Key); err != nil {
 			return err
+		} else if deleted {
+			s.clearGCRetiredKey(object.Key)
 		}
 	}
 	return checkpoint.pauseAfterPage(next)

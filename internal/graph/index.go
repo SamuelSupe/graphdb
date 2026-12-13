@@ -128,10 +128,6 @@ func (g *Graph) addEntityToIndexesWithSignatures(id string, entity Entity, signa
 	}
 }
 
-func (g *Graph) updateEntityIndexes(id string, before, after Entity) {
-	g.updateEntityIndexesWithSignatures(id, before, after, g.identitySignatures(after))
-}
-
 func (g *Graph) updateEntityIndexesWithSignatures(id string, before, after Entity, newIdentities []identitySignature) {
 	if before.Kind != after.Kind {
 		g.removeEntityFromIndexes(id, before)

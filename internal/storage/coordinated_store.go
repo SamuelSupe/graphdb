@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/coord"
@@ -53,19 +54,36 @@ type coordBlobPointer struct {
 }
 
 type CoordinatedStoreConfig struct {
-	Blobs              ObjectStore
-	Coord              coord.Store
-	Prefix             string
-	BlobThresholdBytes int64
-	SyncArchive        bool
+	Blobs               ObjectStore
+	Coord               coord.Store
+	Prefix              string
+	BlobThresholdBytes  int64
+	SyncArchive         bool
+	EphemeralControlTTL time.Duration
+	ArchiveBundleMax    int
 }
 
 type CoordinatedObjectStore struct {
-	blobs              ObjectStore
-	coord              coord.Store
-	prefix             string
-	blobThresholdBytes int64
-	archiver           *controlArchiver
+	blobs               ObjectStore
+	coord               coord.Store
+	prefix              string
+	blobThresholdBytes  int64
+	ephemeralControlTTL time.Duration
+	archiver            *controlArchiver
+	gcOwnerID           string
+	statusMu            sync.RWMutex
+	lastStatus          CoordinatorStatus
+	hasLastStatus       bool
+}
+
+type ControlPlaneTierStats struct {
+	Revision       uint64            `json:"revision"`
+	KeyCount       int               `json:"key_count"`
+	ActiveLeases   int               `json:"active_leases"`
+	TrackedEpochs  int               `json:"tracked_epochs"`
+	ActiveWatchers int               `json:"active_watchers"`
+	StorageMode    string            `json:"storage_mode,omitempty"`
+	Archive        CoordArchiveStats `json:"archive"`
 }
 
 func NewCoordinatedObjectStore(cfg CoordinatedStoreConfig) (*CoordinatedObjectStore, error) {
@@ -77,10 +95,35 @@ func NewCoordinatedObjectStore(cfg CoordinatedStoreConfig) (*CoordinatedObjectSt
 		threshold = defaultCoordBlobThresholdBytes
 	}
 	prefix := cleanPrefix(cfg.Prefix)
+	var ownerRand [8]byte
+	_, _ = rand.Read(ownerRand[:])
 	return &CoordinatedObjectStore{
 		blobs: cfg.Blobs, coord: cfg.Coord, prefix: prefix, blobThresholdBytes: threshold,
-		archiver: newControlArchiver(controlArchiverConfig{Blobs: cfg.Blobs, Prefix: prefix, SyncMode: cfg.SyncArchive}),
+		ephemeralControlTTL: cfg.EphemeralControlTTL,
+		gcOwnerID:           "coord-gc-" + hex.EncodeToString(ownerRand[:]),
+		archiver:            newControlArchiver(controlArchiverConfig{Blobs: cfg.Blobs, Prefix: prefix, SyncMode: cfg.SyncArchive, BundleMaxEntries: cfg.ArchiveBundleMax}),
 	}, nil
+}
+
+func (s *CoordinatedObjectStore) ControlPlaneTierStats(ctx context.Context) (ControlPlaneTierStats, error) {
+	var out ControlPlaneTierStats
+	if s == nil {
+		return out, nil
+	}
+	out.Archive = s.ArchiveStats()
+	if insp, ok := s.coord.(coord.Inspector); ok {
+		st, err := insp.Stats(ctx)
+		if err != nil {
+			return out, translateCoordErr(err)
+		}
+		out.Revision = st.Revision
+		out.KeyCount = st.KeyCount
+		out.ActiveLeases = st.ActiveLeases
+		out.TrackedEpochs = st.TrackedEpochs
+		out.ActiveWatchers = st.ActiveWatchers
+		out.StorageMode = st.StorageMode
+	}
+	return out, nil
 }
 
 func (s *CoordinatedObjectStore) UnwrapObjectStore() ObjectStore { return s.blobs }
@@ -212,11 +255,6 @@ func (s *CoordinatedObjectStore) leaseTarget(key string) (ns, id string, isWAL, 
 		return coord.WALLeaseNamespace(s.prefix, sid), sid, true, true
 	}
 	return "", "", false, false
-}
-
-func (s *CoordinatedObjectStore) writerLeaseTenantFromKey(key string) (string, bool) {
-	_, tid, isWAL, ok := s.leaseTarget(key)
-	return tid, ok && !isWAL
 }
 
 func (s *CoordinatedObjectStore) isReaderHeartbeatKey(key string) bool {
@@ -442,6 +480,36 @@ func (s *CoordinatedObjectStore) putNativeLease(ctx context.Context, key, ns, ow
 	return ObjectMeta{Key: key, ETag: formatLeaseETag(l), LastModified: l.UpdatedAt, Exists: true}, nil
 }
 
+func (s *CoordinatedObjectStore) setCachedCoordinatorStatus(st CoordinatorStatus) {
+	s.statusMu.Lock()
+	s.lastStatus = st
+	s.hasLastStatus = true
+	s.statusMu.Unlock()
+}
+
+func (s *CoordinatedObjectStore) cachedCoordinatorStatus() (CoordinatorStatus, bool) {
+	s.statusMu.RLock()
+	st, ok := s.lastStatus, s.hasLastStatus
+	s.statusMu.RUnlock()
+	return st, ok
+}
+
+// ProbeCoord performs a quorum-verified coordinator check (executing ReadIndex
+// on Raft backends instead of reading stale local Stats).
+func (s *CoordinatedObjectStore) ProbeCoord(ctx context.Context) error {
+	if err := objectContextErr(ctx); err != nil {
+		return err
+	}
+	if rc, ok := s.coord.(coord.ReadyChecker); ok {
+		return translateCoordErr(rc.Ready(ctx))
+	}
+	_, err := s.coord.Get(ctx, coordKVKey("__probe__"))
+	if errors.Is(err, coord.ErrNotFound) {
+		return nil
+	}
+	return translateCoordErr(err)
+}
+
 func (s *CoordinatedObjectStore) Probe(ctx context.Context) error {
 	if err := objectContextErr(ctx); err != nil {
 		return err
@@ -451,12 +519,7 @@ func (s *CoordinatedObjectStore) Probe(ctx context.Context) error {
 			return err
 		}
 	}
-	if insp, ok := s.coord.(coord.Inspector); ok {
-		_, err := insp.Stats(ctx)
-		return translateCoordErr(err)
-	}
-	_, _, err := s.coord.ListPrefix(ctx, coordKVPrefix, "", 1)
-	return translateCoordErr(err)
+	return s.ProbeCoord(ctx)
 }
 
 func (s *CoordinatedObjectStore) Get(ctx context.Context, key string) ([]byte, error) {
@@ -561,7 +624,11 @@ func (s *CoordinatedObjectStore) PutConditional(ctx context.Context, key string,
 		if err != nil {
 			return ObjectMeta{Key: key}, err
 		}
-		return s.putNativeLease(ctx, key, ns, wl.OwnerID, wl.FenceEpoch, wl.ExpiresAt, DefaultWriterLeaseTTL, condition)
+		leaseCtx := ctx
+		if wl.OwnerEndpoint != "" {
+			leaseCtx = coord.WithLeaseOwnerEndpoint(ctx, wl.OwnerEndpoint)
+		}
+		return s.putNativeLease(leaseCtx, key, ns, wl.OwnerID, wl.FenceEpoch, wl.ExpiresAt, DefaultWriterLeaseTTL, condition)
 	}
 	if !s.isControlPlaneKey(key) {
 		return s.blobs.PutConditional(ctx, key, data, condition)
@@ -585,6 +652,9 @@ func (s *CoordinatedObjectStore) PutConditional(ctx context.Context, key string,
 	var ttl time.Duration
 	if ephemeral {
 		ttl = readerHeartbeatCoordTTL
+		if s.ephemeralControlTTL > 0 && s.ephemeralControlTTL < ttl {
+			ttl = s.ephemeralControlTTL
+		}
 	}
 	entry, err := s.coord.CompareAndSwap(ctx, coordKVKey(key), storedValue, ttl, casCond)
 	if err != nil {
@@ -697,7 +767,9 @@ func (s *CoordinatedObjectStore) DeleteBatch(ctx context.Context, keys []string)
 	return nil
 }
 
-const coordListPageSize = 512
+// coordListPageSize caps each single coord.ListPrefix RPC page so inline 64 KiB
+// control values stay well under rpc.Client's 32 MiB frame limit (256 * 64 KiB = 16 MiB).
+const coordListPageSize = 256
 
 func (s *CoordinatedObjectStore) listAllControlEntries(ctx context.Context, kvPrefix, kvAfter string) ([]coord.Entry, error) {
 	var all []coord.Entry
@@ -731,9 +803,28 @@ func (s *CoordinatedObjectStore) listControlObjects(ctx context.Context, prefix,
 	if limit <= 0 {
 		entries, err = s.listAllControlEntries(ctx, coordKVKey(prefix), kvAfter)
 	} else {
-		entries, nextKV, err = s.coord.ListPrefix(ctx, coordKVKey(prefix), kvAfter, limit)
-		if err != nil {
-			err = translateCoordErr(err)
+		// Paginate internally in <= coordListPageSize chunks (also cooperating with
+		// rpc.Server's 16 MiB opList response cap) so callers requesting limit=1000
+		// never fail with "response exceeded 33554432 bytes" over remote RPC.
+		cursor := kvAfter
+		for len(entries) < limit {
+			if err = objectContextErr(ctx); err != nil {
+				break
+			}
+			want := min(limit-len(entries), coordListPageSize)
+			var page []coord.Entry
+			var next string
+			page, next, err = s.coord.ListPrefix(ctx, coordKVKey(prefix), cursor, want)
+			if err != nil {
+				err = translateCoordErr(err)
+				break
+			}
+			entries = append(entries, page...)
+			nextKV = next
+			if next == "" || len(page) == 0 || next == cursor {
+				break
+			}
+			cursor = next
 		}
 	}
 	if err != nil {
@@ -870,11 +961,15 @@ func mergeObjectInfos(dataItems, ctrlItems []ObjectInfo) []ObjectInfo {
 }
 
 func (s *CoordinatedObjectStore) OpenReader(ctx context.Context, key string) (fileReader, error) {
+	return s.OpenReaderWithSize(ctx, key, objectSizeHintFromContext(ctx, key))
+}
+
+func (s *CoordinatedObjectStore) OpenReaderWithSize(ctx context.Context, key string, knownSize int64) (fileReader, error) {
 	if err := objectContextErr(ctx); err != nil {
 		return nil, err
 	}
 	if !s.isControlPlaneKey(key) {
-		return openFileReader(ctx, s.blobs, key)
+		return openFileReaderWithSize(ctx, s.blobs, key, knownSize)
 	}
 	data, meta, err := s.GetWithMeta(ctx, key)
 	if err != nil {
@@ -926,11 +1021,67 @@ func (s *CoordinatedObjectStore) CleanupCoordBlobs(ctx context.Context, minAge t
 	if err := objectContextErr(ctx); err != nil {
 		return report, err
 	}
+	// Serialize coordinator blob/archive GC across multi-writer fleets with a
+	// dedicated coordinator singleton lease so concurrent pods never clobber
+	// coord/blob-gc-candidates.json or double-scan snapshots.
+	if !dryRun && s.coord != nil {
+		gcNS := coord.CoordMaintenanceLeaseNamespace(s.prefix, "coord-blob-gc")
+		ownerID := s.gcOwnerID
+		if ownerID == "" {
+			ownerID = "coord-gc"
+		}
+		gcLease, err := s.coord.AcquireLease(ctx, gcNS, ownerID, 2*time.Minute)
+		if err != nil {
+			if errors.Is(err, coord.ErrLeaseHeld) {
+				return report, nil
+			}
+			return report, translateCoordErr(err)
+		}
+		defer func() {
+			relCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = s.coord.ReleaseLease(relCtx, gcNS, ownerID, gcLease.FenceToken, gcLease.FenceEpoch)
+		}()
+	}
+
 	blobInfos, err := s.blobs.List(ctx, path.Join(s.prefix, "coord", "blobs")+"/")
-	if err != nil || len(blobInfos) == 0 {
+	if err != nil {
 		return report, err
 	}
-	report.Scanned = len(blobInfos)
+	walItems, err := s.blobs.List(ctx, path.Join(s.prefix, "wal", "writers")+"/")
+	if err != nil {
+		return report, err
+	}
+	var walCkptBlobs []ObjectInfo
+	walCkptArchivesByStream := make(map[string][]ObjectInfo)
+	walWritersPrefix := path.Join(s.prefix, "wal", "writers") + "/"
+	for _, info := range walItems {
+		rel := strings.TrimPrefix(info.Key, walWritersPrefix)
+		streamID, sub, ok := strings.Cut(rel, "/")
+		if !ok || streamID == "" || !strings.HasPrefix(sub, "checkpoints/") {
+			continue
+		}
+		base := path.Base(info.Key)
+		if _, _, parsed := parseWALCheckpointArchive(base); parsed {
+			walCkptArchivesByStream[streamID] = append(walCkptArchivesByStream[streamID], info)
+		} else if strings.HasSuffix(base, ".wal") {
+			walCkptBlobs = append(walCkptBlobs, info)
+		}
+	}
+	rootArchivePrefix := path.Join(s.prefix, controlArchivesDirName, rootControlArchivesSubdir) + "/"
+	rootArchiveItems, err := s.blobs.List(ctx, rootArchivePrefix)
+	if err != nil {
+		return report, err
+	}
+	bundleArchivePrefix := path.Join(s.prefix, controlArchivesDirName, controlArchiveBundlesSubdir) + "/"
+	bundleArchiveItems, err := s.blobs.List(ctx, bundleArchivePrefix)
+	if err != nil {
+		return report, err
+	}
+	if len(blobInfos) == 0 && len(walCkptBlobs) == 0 && len(walCkptArchivesByStream) == 0 && len(rootArchiveItems) == 0 && len(bundleArchiveItems) == 0 {
+		return report, nil
+	}
+
 	referenced := make(map[string]struct{})
 	collect := func(entries []coord.Entry) {
 		for _, entry := range entries {
@@ -948,8 +1099,10 @@ func (s *CoordinatedObjectStore) CleanupCoordBlobs(ctx context.Context, minAge t
 	if err != nil {
 		return report, fmt.Errorf("coord blob gc: list coordinator snapshots: %w", err)
 	}
+	var latestSnapRev uint64
 	for _, snap := range snapItems {
-		if !strings.HasSuffix(snap.Key, ".snap.gz") {
+		rev, hasRev := parseS3CoordSnapshotRev(path.Base(snap.Key))
+		if !hasRev && !strings.HasSuffix(path.Base(snap.Key), ".snap.gz") {
 			continue
 		}
 		raw, err := s.blobs.Get(ctx, snap.Key)
@@ -963,25 +1116,29 @@ func (s *CoordinatedObjectStore) CleanupCoordBlobs(ctx context.Context, minAge t
 		if err != nil {
 			return report, fmt.Errorf("coord blob gc: decode coordinator snapshot %q: %w", snap.Key, err)
 		}
+		// Advance latestSnapRev ONLY after both Get and DecodeSnapshot succeed.
+		if hasRev && rev > latestSnapRev {
+			latestSnapRev = rev
+		}
+		if decoded.Revision > latestSnapRev {
+			latestSnapRev = decoded.Revision
+		}
 		collect(decoded.Entries)
 	}
+
 	now := time.Now().UTC()
 	candKey := path.Join(s.prefix, "coord", "blob-gc-candidates.json")
 	candidates := make(map[string]time.Time)
+	var candMeta ObjectMeta
 	if minAge > 0 {
-		if raw, err := s.blobs.Get(ctx, candKey); err == nil {
+		if raw, meta, err := s.blobs.GetWithMeta(ctx, candKey); err == nil {
+			candMeta = meta
 			_ = json.Unmarshal(raw, &candidates)
 		}
 	}
 	nextCandidates := make(map[string]time.Time)
-	for _, info := range blobInfos {
-		if ctx.Err() != nil {
-			return report, ctx.Err()
-		}
-		if _, ok := referenced[info.Key]; ok {
-			report.Referenced++
-			continue
-		}
+
+	reclaimObject := func(info ObjectInfo) error {
 		if minAge > 0 {
 			// Gate deletion on time since the blob was first observed UNREFERENCED
 			// (retirement time) as well as LastModified, so long-lived blobs that
@@ -991,27 +1148,143 @@ func (s *CoordinatedObjectStore) CleanupCoordBlobs(ctx context.Context, minAge t
 			if !seen {
 				nextCandidates[info.Key] = now
 				report.DeferredRecent++
-				continue
+				return nil
 			}
 			if now.Sub(firstUnref) < minAge || gcObjectWithinGracePeriod(info.LastModified, now, minAge) {
 				nextCandidates[info.Key] = firstUnref
 				report.DeferredRecent++
-				continue
+				return nil
 			}
 		}
 		if !dryRun {
 			if err := s.blobs.Delete(ctx, info.Key); err != nil && !errors.Is(err, ErrNotFound) {
-				return report, err
+				return err
 			}
 		}
 		report.Deleted++
 		report.DeletedKeys = append(report.DeletedKeys, info.Key)
+		return nil
 	}
+
+	allBlobs := make([]ObjectInfo, 0, len(blobInfos)+len(walCkptBlobs))
+	allBlobs = append(allBlobs, blobInfos...)
+	allBlobs = append(allBlobs, walCkptBlobs...)
+	report.Scanned += len(allBlobs)
+	for _, info := range allBlobs {
+		if ctx.Err() != nil {
+			return report, ctx.Err()
+		}
+		if _, ok := referenced[info.Key]; ok {
+			report.Referenced++
+			continue
+		}
+		if err := reclaimObject(info); err != nil {
+			return report, err
+		}
+	}
+
+	pruneArchiveGroup := func(items []ObjectInfo) error {
+		if len(items) == 0 {
+			return nil
+		}
+		sort.Slice(items, func(i, j int) bool { return items[i].Key < items[j].Key })
+		report.Scanned += len(items)
+		safeCount := max(0, len(items)-defaultControlArchiveKeepPerKey)
+		lastObj := items[len(items)-1]
+		lastBase := path.Base(lastObj.Key)
+		rev, isDel, parsed := parseControlArchiveName(lastBase)
+		if !parsed {
+			rev, isDel, parsed = parseWALCheckpointArchive(lastBase)
+		}
+		var delTombstone *ObjectInfo
+		if parsed && isDel {
+			safeCount = max(0, len(items)-1)
+			if latestSnapRev > 0 && rev <= latestSnapRev {
+				tomb := lastObj
+				delTombstone = &tomb
+			}
+		}
+		if delTombstone == nil {
+			report.Referenced += len(items) - safeCount
+		}
+		allEarlierDeleted := true
+		for _, info := range items[:safeCount] {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if _, ok := referenced[info.Key]; ok {
+				report.Referenced++
+				allEarlierDeleted = false
+				continue
+			}
+			beforeDel := report.Deleted
+			if err := reclaimObject(info); err != nil {
+				return err
+			}
+			if report.Deleted == beforeDel {
+				allEarlierDeleted = false
+			}
+		}
+		if delTombstone != nil {
+			if !allEarlierDeleted {
+				report.Referenced++
+			} else if _, ok := referenced[delTombstone.Key]; ok {
+				report.Referenced++
+			} else if err := reclaimObject(*delTombstone); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	for _, items := range walCkptArchivesByStream {
+		if err := pruneArchiveGroup(items); err != nil {
+			return report, err
+		}
+	}
+	rootGroups := make(map[string][]ObjectInfo)
+	for _, info := range rootArchiveItems {
+		rel := strings.TrimPrefix(info.Key, rootArchivePrefix)
+		dir, _, ok := strings.Cut(rel, "/")
+		if !ok || dir == "" {
+			continue
+		}
+		rootGroups[dir] = append(rootGroups[dir], info)
+	}
+	for _, items := range rootGroups {
+		if err := pruneArchiveGroup(items); err != nil {
+			return report, err
+		}
+	}
+	// Reclaim micro-batch archive bundles whose maxRev is safely covered by latest S3 snapshot.
+	report.Scanned += len(bundleArchiveItems)
+	for _, info := range bundleArchiveItems {
+		if ctx.Err() != nil {
+			return report, ctx.Err()
+		}
+		maxRev, ok := parseControlArchiveBundleMaxRev(path.Base(info.Key))
+		if !ok || latestSnapRev == 0 || maxRev > latestSnapRev {
+			report.Referenced++
+			continue
+		}
+		if err := reclaimObject(info); err != nil {
+			return report, err
+		}
+	}
+
 	if minAge > 0 && !dryRun {
 		if len(nextCandidates) == 0 {
-			_ = s.blobs.Delete(ctx, candKey)
+			if candMeta.Exists {
+				if err := s.blobs.DeleteConditional(ctx, candKey, PutCondition{IfMatch: candMeta.ETag}); errors.Is(err, ErrConditionalDeleteUnsupported) {
+					_ = s.blobs.Delete(ctx, candKey)
+				}
+			}
 		} else if raw, err := json.Marshal(nextCandidates); err == nil {
-			_ = s.blobs.Put(ctx, candKey, raw)
+			cond := PutCondition{IfNoneMatch: true}
+			if candMeta.Exists {
+				cond = PutCondition{IfMatch: candMeta.ETag}
+			}
+			_, _ = s.blobs.PutConditional(ctx, candKey, raw, cond)
 		}
 	}
 	return report, nil

@@ -179,9 +179,12 @@ func (s *TenantStore) setWriteCache(tenantID string, loaded loadedGraph) {
 func (s *TenantStore) setWriteCacheContext(ctx context.Context, tenantID string, loaded loadedGraph) {
 	loaded.CacheBytes = normalizedWriteCacheBytes(loaded)
 	publish := true
+	dropReadView := false
 	defer func() {
 		if publish {
 			s.publishGraph(tenantID, loaded)
+		} else if dropReadView {
+			s.invalidateReadViews(tenantID, false)
 		}
 	}()
 	s.writeCacheMu.Lock()
@@ -191,7 +194,15 @@ func (s *TenantStore) setWriteCacheContext(ctx context.Context, tenantID string,
 		publish = false
 		return
 	}
-	if s.MaxWriteCacheTenants <= 0 || s.MaxWriteCacheBytes <= 0 || loaded.CacheBytes > s.MaxWriteCacheBytes {
+	outOfCoreEntities := s.OutOfCoreWriteThresholdEntities > 0 && loaded.Graph != nil && loaded.Graph.Entities.Len() >= s.OutOfCoreWriteThresholdEntities
+	if s.MaxWriteCacheTenants <= 0 || s.MaxWriteCacheBytes <= 0 || loaded.CacheBytes > s.MaxWriteCacheBytes || outOfCoreEntities {
+		if (s.MaxWriteCacheBytes > 0 && loaded.CacheBytes > s.MaxWriteCacheBytes) || outOfCoreEntities {
+			s.writeCacheOversized++
+		}
+		if outOfCoreEntities {
+			publish = false
+			dropReadView = true
+		}
 		s.removeWriteCacheLocked(tenantID)
 		return
 	}
@@ -204,6 +215,7 @@ func (s *TenantStore) setWriteCacheContext(ctx context.Context, tenantID string,
 	for len(s.writeCache) > s.MaxWriteCacheTenants || s.writeCacheBytes > s.MaxWriteCacheBytes {
 		oldest := s.writeCacheOrder[0]
 		s.removeWriteCacheLocked(oldest)
+		s.writeCacheEvictions++
 	}
 }
 

@@ -177,6 +177,9 @@ func decodeParquetSnapshotRecordReader(ctx context.Context, source parquet.Reade
 		}
 		record.Snapshot.RelationTypes = codec.SetRelationTypeAt(record.Snapshot.RelationTypes, ordinal, item)
 	}
+	if record.Snapshot.RelationTypes == nil {
+		record.Snapshot.RelationTypes = []graph.RelationType{}
+	}
 	if maxOrd := build.MaxEntityOrdinal(); maxOrd >= 0 {
 		if maxOrd >= rows {
 			return snapshotRecord{}, fmt.Errorf("invalid snapshot entity ordinal %d", maxOrd)

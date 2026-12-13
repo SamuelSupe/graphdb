@@ -165,6 +165,7 @@ func copyTenantObjects(ctx context.Context, source *TenantStore, sourceTenantID 
 			ErrConflict, targetTenantID,
 		)
 	}
+	defer target.pinWriterLease(targetTenantID)()
 	targetCtx, err := target.acquireAndBindWriterFence(ctx, targetTenantID)
 	if err != nil {
 		return report, err
@@ -269,6 +270,10 @@ func copyTenantObjects(ctx context.Context, source *TenantStore, sourceTenantID 
 			report.Bytes += object.Size
 			if relative == "control/writer-lease.parquet" ||
 				strings.HasPrefix(relative, "coordination/") ||
+				strings.HasPrefix(relative, "manifests/") ||
+				strings.HasPrefix(relative, "control-archives/") ||
+				strings.HasPrefix(relative, "metadata-snapshots/") ||
+				strings.HasPrefix(relative, "wal/") ||
 				tenantMigrationRelativeExceedsVersion(object.Key, relative, sourceManifest.Version) {
 				report.Skipped++
 				continue
@@ -554,8 +559,13 @@ func (s *TenantStore) rewriteTenantMigrationObject(ctx context.Context, data []b
 		}
 		catalog.TenantID = targetTenantID
 		for i := range catalog.Indexes {
+			wasObjectSetHash := catalog.Indexes[i].ContentHash != "" &&
+				catalog.Indexes[i].ContentHash == secondaryIndexObjectSetContentHash(catalog.Indexes[i].Objects)
 			for j := range catalog.Indexes[i].Objects {
 				catalog.Indexes[i].Objects[j].Key = rewriteTenantObjectKey(catalog.Indexes[i].Objects[j].Key, sourcePrefix, targetPrefix)
+			}
+			if wasObjectSetHash {
+				catalog.Indexes[i].ContentHash = secondaryIndexObjectSetContentHash(catalog.Indexes[i].Objects)
 			}
 		}
 		for i := range catalog.EdgeShards {

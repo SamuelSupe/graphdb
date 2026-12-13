@@ -68,7 +68,7 @@ func (s *TenantStore) scanEdgeRange(ctx context.Context, tenant string, version 
 		return nil, false, err
 	}
 	if !cached && isS3BackedStore(s.Objects) {
-		reader, err := openFileReader(ctx, s.Objects, o.Key)
+		reader, err := openFileReader(withObjectSizeHint(ctx, o.Key, o.Size), s.Objects, o.Key)
 		if errors.Is(err, ErrNotFound) {
 			return nil, false, nil
 		}

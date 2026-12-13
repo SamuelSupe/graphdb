@@ -17,6 +17,7 @@ type MeteredObjectStore struct {
 	Inner       ObjectStore
 	Pressure    *WritePressure
 	Observer    ObjectOperationObserver
+	CostTracker *TenantCostTracker
 	LatencyOnly bool
 }
 
@@ -45,7 +46,7 @@ func expectedObjectNotFound(ctx context.Context) bool {
 }
 
 func NewMeteredObjectStore(inner ObjectStore, pressure *WritePressure, observer ObjectOperationObserver) *MeteredObjectStore {
-	return &MeteredObjectStore{Inner: inner, Pressure: pressure, Observer: observer}
+	return &MeteredObjectStore{Inner: inner, Pressure: pressure, Observer: observer, CostTracker: NewTenantCostTracker()}
 }
 
 func FindMeteredObjectStore(objects ObjectStore) *MeteredObjectStore {
@@ -68,13 +69,31 @@ func FindMeteredObjectStore(objects ObjectStore) *MeteredObjectStore {
 
 func (s *MeteredObjectStore) Get(ctx context.Context, key string) (data []byte, err error) {
 	ctx, done := s.start(ctx, "get", key, -1)
-	defer func() { done(err) }()
+	defer func() {
+		if s.CostTracker != nil {
+			var readBytes int64
+			if err == nil {
+				readBytes = int64(len(data))
+			}
+			s.CostTracker.RecordObjectOp("get", key, readBytes, 0)
+		}
+		done(err)
+	}()
 	return s.Inner.Get(ctx, key)
 }
 
 func (s *MeteredObjectStore) GetWithMeta(ctx context.Context, key string) (data []byte, meta ObjectMeta, err error) {
 	ctx, done := s.start(ctx, "get_with_meta", key, -1)
-	defer func() { done(err) }()
+	defer func() {
+		if s.CostTracker != nil {
+			var readBytes int64
+			if err == nil {
+				readBytes = int64(len(data))
+			}
+			s.CostTracker.RecordObjectOp("get_with_meta", key, readBytes, 0)
+		}
+		done(err)
+	}()
 	return s.Inner.GetWithMeta(ctx, key)
 }
 
@@ -110,6 +129,35 @@ func (s *MeteredObjectStore) DeleteConditional(ctx context.Context, key string, 
 	ctx, done := s.start(ctx, "delete_conditional", key, -1)
 	defer func() { done(err) }()
 	return s.Inner.DeleteConditional(ctx, key, condition)
+}
+
+func (s *MeteredObjectStore) DeleteBatch(ctx context.Context, keys []string) (err error) {
+	if len(keys) == 0 {
+		return nil
+	}
+	ctx, done := s.start(ctx, "delete_batch", keys[0], -1)
+	defer func() {
+		if s.CostTracker != nil {
+			firstTenant := objectKeyTenant(keys[0])
+			s.CostTracker.RecordObjectOp("delete_batch", keys[0], 0, 0)
+			var seen map[string]struct{}
+			for _, k := range keys[1:] {
+				tid := objectKeyTenant(k)
+				if tid == firstTenant {
+					continue
+				}
+				if seen == nil {
+					seen = map[string]struct{}{firstTenant: {}}
+				}
+				if _, ok := seen[tid]; !ok {
+					seen[tid] = struct{}{}
+					s.CostTracker.RecordObjectOp("delete_batch", k, 0, 0)
+				}
+			}
+		}
+		done(err)
+	}()
+	return deleteObjectBatch(ctx, s.Inner, keys)
 }
 
 func (s *MeteredObjectStore) List(ctx context.Context, prefix string) (items []ObjectInfo, err error) {
@@ -152,6 +200,13 @@ func (s *MeteredObjectStore) start(ctx context.Context, operation string, key st
 				pressureDuration = 0
 			}
 			s.Pressure.RecordObjectOperation(pressureDuration, err)
+		}
+		if s.CostTracker != nil && operation != "get" && operation != "get_with_meta" && operation != "delete_batch" {
+			var written int64
+			if err == nil && (operation == "put" || operation == "put_conditional") && bytes > 0 {
+				written = int64(bytes)
+			}
+			s.CostTracker.RecordObjectOp(operation, key, 0, written)
 		}
 		if s.Observer != nil {
 			s.Observer.RecordObjectStoreOperation(operation, status, duration)

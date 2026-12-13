@@ -154,9 +154,7 @@ func decodeParquetSourcePolicy(ctx context.Context, data []byte) (sourcePolicyRe
 	if table.NumCols() < int64(parquetSourcePolicyColumnSourceDescription+1) {
 		return sourcePolicyRecord{}, fmt.Errorf("parquet source policy has %d columns, want at least %d", table.NumCols(), parquetSourcePolicyColumnSourceDescription+1)
 	}
-	if table.NumCols() < int64(parquetSourcePolicyColumnAliasTarget+1) {
-		return decodeParquetSourcePolicyV1Table(table)
-	}
+	hasFieldAliases := table.NumCols() >= int64(parquetSourcePolicyColumnAliasTarget+1)
 	hasFieldPriorities := table.NumCols() >= int64(parquetSourcePolicyColumnPriorityValue+1)
 
 	reader := array.NewTableReader(table, 1024)
@@ -199,29 +197,33 @@ func decodeParquetSourcePolicy(ctx context.Context, data []byte) (sourcePolicyRe
 		if err != nil {
 			return sourcePolicyRecord{}, err
 		}
-		fieldAliasCountColumn, err := parquetio.Int64Column(batch, parquetSourcePolicyColumnFieldAliasCount, "field_alias_count")
-		if err != nil {
-			return sourcePolicyRecord{}, err
-		}
-		rowKindColumn, err := parquetio.StringColumn(batch, parquetSourcePolicyColumnRowKind, "row_kind")
-		if err != nil {
-			return sourcePolicyRecord{}, err
-		}
-		aliasSourceColumn, err := parquetio.StringColumn(batch, parquetSourcePolicyColumnAliasSource, "alias_source")
-		if err != nil {
-			return sourcePolicyRecord{}, err
-		}
-		aliasKindColumn, err := parquetio.StringColumn(batch, parquetSourcePolicyColumnAliasKind, "alias_kind")
-		if err != nil {
-			return sourcePolicyRecord{}, err
-		}
-		aliasNameColumn, err := parquetio.StringColumn(batch, parquetSourcePolicyColumnAliasName, "alias_name")
-		if err != nil {
-			return sourcePolicyRecord{}, err
-		}
-		aliasTargetColumn, err := parquetio.StringColumn(batch, parquetSourcePolicyColumnAliasTarget, "alias_target")
-		if err != nil {
-			return sourcePolicyRecord{}, err
+		var fieldAliasCountColumn *array.Int64
+		var rowKindColumn, aliasSourceColumn, aliasKindColumn, aliasNameColumn, aliasTargetColumn *array.String
+		if hasFieldAliases {
+			fieldAliasCountColumn, err = parquetio.Int64Column(batch, parquetSourcePolicyColumnFieldAliasCount, "field_alias_count")
+			if err != nil {
+				return sourcePolicyRecord{}, err
+			}
+			rowKindColumn, err = parquetio.StringColumn(batch, parquetSourcePolicyColumnRowKind, "row_kind")
+			if err != nil {
+				return sourcePolicyRecord{}, err
+			}
+			aliasSourceColumn, err = parquetio.StringColumn(batch, parquetSourcePolicyColumnAliasSource, "alias_source")
+			if err != nil {
+				return sourcePolicyRecord{}, err
+			}
+			aliasKindColumn, err = parquetio.StringColumn(batch, parquetSourcePolicyColumnAliasKind, "alias_kind")
+			if err != nil {
+				return sourcePolicyRecord{}, err
+			}
+			aliasNameColumn, err = parquetio.StringColumn(batch, parquetSourcePolicyColumnAliasName, "alias_name")
+			if err != nil {
+				return sourcePolicyRecord{}, err
+			}
+			aliasTargetColumn, err = parquetio.StringColumn(batch, parquetSourcePolicyColumnAliasTarget, "alias_target")
+			if err != nil {
+				return sourcePolicyRecord{}, err
+			}
 		}
 		var fieldPriorityCountColumn *array.Int64
 		var prioritySourceColumn *array.String
@@ -255,18 +257,25 @@ func decodeParquetSourcePolicy(ctx context.Context, data []byte) (sourcePolicyRe
 				record.TenantID = strings.Clone(tenantColumn.Value(i))
 				record.DefaultPriority = int(defaultPriorityColumn.Value(i))
 				sourceCount = sourceCountColumn.Value(i)
-				fieldAliasCount = fieldAliasCountColumn.Value(i)
+				if hasFieldAliases {
+					fieldAliasCount = fieldAliasCountColumn.Value(i)
+				}
 				if hasFieldPriorities {
 					fieldPriorityCount = fieldPriorityCountColumn.Value(i)
 				}
 				expectedHash = strings.Clone(hashColumn.Value(i))
 			}
 			if record.TenantID != tenantColumn.Value(i) || int64(record.DefaultPriority) != defaultPriorityColumn.Value(i) || sourceCount != sourceCountColumn.Value(i) ||
-				fieldAliasCount != fieldAliasCountColumn.Value(i) || expectedHash != hashColumn.Value(i) ||
+				expectedHash != hashColumn.Value(i) ||
+				(hasFieldAliases && fieldAliasCount != fieldAliasCountColumn.Value(i)) ||
 				(hasFieldPriorities && fieldPriorityCount != fieldPriorityCountColumn.Value(i)) {
 				return sourcePolicyRecord{}, fmt.Errorf("source policy identity mismatch")
 			}
-			switch rowKindColumn.Value(i) {
+			rowKind := sourcePolicyRowSource
+			if hasFieldAliases {
+				rowKind = rowKindColumn.Value(i)
+			}
+			switch rowKind {
 			case "", sourcePolicyRowSource:
 				name := strings.Clone(sourceNameColumn.Value(i))
 				if name != "" {
@@ -312,7 +321,7 @@ func decodeParquetSourcePolicy(ctx context.Context, data []byte) (sourcePolicyRe
 					priorityRules[key] = rule
 				}
 			default:
-				return sourcePolicyRecord{}, fmt.Errorf("unknown source policy row kind %q", rowKindColumn.Value(i))
+				return sourcePolicyRecord{}, fmt.Errorf("unknown source policy row kind %q", rowKind)
 			}
 			rows++
 		}
@@ -327,90 +336,21 @@ func decodeParquetSourcePolicy(ctx context.Context, data []byte) (sourcePolicyRe
 	if int64(len(record.Sources)) != sourceCount {
 		return sourcePolicyRecord{}, fmt.Errorf("source policy source count mismatch")
 	}
-	if int64(len(sourcePolicyAliasPairs(record))) != fieldAliasCount {
+	if hasFieldAliases && int64(len(sourcePolicyAliasPairs(record))) != fieldAliasCount {
 		return sourcePolicyRecord{}, fmt.Errorf("source policy field alias count mismatch")
 	}
 	if hasFieldPriorities && int64(len(sourcePolicyPriorityPairs(record))) != fieldPriorityCount {
 		return sourcePolicyRecord{}, fmt.Errorf("source policy field priority count mismatch")
 	}
-	hash, err := sourcePolicyContentHash(record)
-	if err != nil {
-		return sourcePolicyRecord{}, err
-	}
-	if !hasFieldPriorities {
+	var hash string
+	switch {
+	case !hasFieldAliases:
+		hash, err = sourcePolicyContentHashV1(record)
+	case !hasFieldPriorities:
 		hash, err = sourcePolicyContentHashV2(record)
-		if err != nil {
-			return sourcePolicyRecord{}, err
-		}
+	default:
+		hash, err = sourcePolicyContentHash(record)
 	}
-	if expectedHash == "" || expectedHash != hash {
-		return sourcePolicyRecord{}, fmt.Errorf("source policy content hash mismatch")
-	}
-	return normalizeSourcePolicyRecord(record)
-}
-
-func decodeParquetSourcePolicyV1Table(table arrow.Table) (sourcePolicyRecord, error) {
-	reader := array.NewTableReader(table, 1024)
-	defer reader.Release()
-	record := sourcePolicyRecord{}
-	var sourceCount int64
-	var expectedHash string
-	rows := 0
-	for reader.Next() {
-		batch := reader.RecordBatch()
-		tenantColumn, err := parquetio.StringColumn(batch, parquetSourcePolicyColumnTenantID, "tenant_id")
-		if err != nil {
-			return sourcePolicyRecord{}, err
-		}
-		defaultPriorityColumn, err := parquetio.Int64Column(batch, parquetSourcePolicyColumnDefaultPriority, "default_priority")
-		if err != nil {
-			return sourcePolicyRecord{}, err
-		}
-		sourceCountColumn, err := parquetio.Int64Column(batch, parquetSourcePolicyColumnSourceCount, "source_count")
-		if err != nil {
-			return sourcePolicyRecord{}, err
-		}
-		hashColumn, err := parquetio.StringColumn(batch, parquetSourcePolicyColumnContentHash, "content_hash")
-		if err != nil {
-			return sourcePolicyRecord{}, err
-		}
-		sourceNameColumn, err := parquetio.StringColumn(batch, parquetSourcePolicyColumnSourceName, "source_name")
-		if err != nil {
-			return sourcePolicyRecord{}, err
-		}
-		sourcePriorityColumn, err := parquetio.Int64Column(batch, parquetSourcePolicyColumnSourcePriority, "source_priority")
-		if err != nil {
-			return sourcePolicyRecord{}, err
-		}
-		sourceDescriptionColumn, err := parquetio.StringColumn(batch, parquetSourcePolicyColumnSourceDescription, "source_description")
-		if err != nil {
-			return sourcePolicyRecord{}, err
-		}
-		for i := 0; i < int(batch.NumRows()); i++ {
-			if rows == 0 {
-				record.TenantID = tenantColumn.Value(i)
-				record.DefaultPriority = int(defaultPriorityColumn.Value(i))
-				sourceCount = sourceCountColumn.Value(i)
-				expectedHash = hashColumn.Value(i)
-			}
-			if record.TenantID != tenantColumn.Value(i) || int64(record.DefaultPriority) != defaultPriorityColumn.Value(i) || sourceCount != sourceCountColumn.Value(i) || expectedHash != hashColumn.Value(i) {
-				return sourcePolicyRecord{}, fmt.Errorf("source policy identity mismatch")
-			}
-			name := sourceNameColumn.Value(i)
-			if name != "" {
-				record.Sources = append(record.Sources, graph.SourcePolicyItem{
-					Name:        name,
-					Priority:    int(sourcePriorityColumn.Value(i)),
-					Description: sourceDescriptionColumn.Value(i),
-				})
-			}
-			rows++
-		}
-	}
-	if int64(len(record.Sources)) != sourceCount {
-		return sourcePolicyRecord{}, fmt.Errorf("source policy source count mismatch")
-	}
-	hash, err := sourcePolicyContentHashV1(record)
 	if err != nil {
 		return sourcePolicyRecord{}, err
 	}

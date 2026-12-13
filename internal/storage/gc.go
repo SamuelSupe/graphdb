@@ -4,11 +4,25 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+type gcProtectedShardedCache struct {
+	manifestVersion    int64
+	snapshotVersion    int64
+	snapshotCatalogKey string
+	keepSnapshots      int
+	wmVersion          int64
+	pitrAnchor         int64
+	wmBaseVersion      int64
+	protectedKeys      map[string]struct{}
+	ready              bool
+}
 
 type GCOptions struct {
 	// RunBudget yields at an already completed checkpoint. A single batch
@@ -22,6 +36,7 @@ type GCOptions struct {
 	DeadLetterMaxAge    time.Duration
 	TaskMaxAge          time.Duration
 	IngestReceiptMaxAge time.Duration
+	RetainHistoryWindow time.Duration
 	CleanupIndexOrphans bool
 	ReaderMaxAge        time.Duration
 	ReaderScanLimit     int
@@ -42,7 +57,10 @@ type GCOptions struct {
 	fenceCheck              func(context.Context) error
 	deterministicTime       bool
 	orderedIndex            bool
-	pendingReceipts         *PendingIngestReceipts
+	readerWatermark         gcReaderWatermark
+	pitrCutoff              time.Time
+	pitrAnchorVersion       int64
+	protectedSharded        *gcProtectedShardedCache
 }
 
 type GCReport struct {
@@ -159,7 +177,32 @@ func (s *TenantStore) runGCBatch(ctx context.Context, tenantID string, options G
 	if err := s.validateGCSnapshotCursor(tenantID, manifest, options.CheckpointCursor); err != nil {
 		return GCReport{}, err
 	}
-	report = GCReport{TenantID: tenantID, ManifestVersion: manifest.Version}
+	wm, err := s.computeGCReaderWatermark(ctx, tenantID, options)
+	if err != nil {
+		return GCReport{}, err
+	}
+	options.readerWatermark = wm
+	if options.RetainHistoryWindow <= 0 {
+		if cfg, ok, cfgErr := s.GetTenantConfig(ctx, tenantID); cfgErr == nil && ok && cfg.Maintenance.RetainHistoryWindowSeconds != nil && *cfg.Maintenance.RetainHistoryWindowSeconds > 0 {
+			options.RetainHistoryWindow = time.Duration(*cfg.Maintenance.RetainHistoryWindowSeconds) * time.Second
+		}
+	}
+	if options.RetainHistoryWindow > 0 {
+		now := mutationTime(ctx)
+		options.pitrCutoff = now.Add(-options.RetainHistoryWindow)
+		anchorVer, anchorErr := s.computePITRAnchorSnapshotVersionLocked(ctx, tenantID, manifest, options.pitrCutoff)
+		if anchorErr != nil {
+			return GCReport{}, anchorErr
+		}
+		options.pitrAnchorVersion = anchorVer
+	}
+	report = GCReport{
+		TenantID:               tenantID,
+		ManifestVersion:        manifest.Version,
+		ReaderWatermarkVersion: wm.version,
+		ReaderWatermarkReaders: wm.readers,
+		ReaderWatermarkIgnored: wm.ignored,
+	}
 	checkpoint := newGCCheckpointRunner(options)
 	var indexErr error
 	finish := func(err error) (GCReport, error) {
@@ -299,9 +342,10 @@ func (s *TenantStore) cleanupCommitsLocked(ctx context.Context, tenantID string,
 			return report, err
 		}
 		if _, ok := referenced[object.Key]; ok {
+			s.clearGCRetiredKey(object.Key)
 			continue
 		}
-		if gcObjectWithinGracePeriod(object.LastModified, now, grace) {
+		if s.gcObjectWithinRetirementGrace(object.Key, object.LastModified, now, grace, checkpoint.options.DryRun) {
 			checkpoint.deferRecheck(object.Key)
 			continue
 		}
@@ -319,11 +363,26 @@ func (s *TenantStore) cleanupCommitsLocked(ctx context.Context, tenantID string,
 			report.FutureKeys = append(report.FutureKeys, item.Key)
 			continue
 		}
+		if wm := checkpoint.options.readerWatermark; wm.active && wm.version > 0 && wm.version < manifest.Version && (wm.snapshotFloor == 0 || item.Commit.Version > wm.snapshotFloor) {
+			checkpoint.deferRecheck(item.Key)
+			continue
+		}
+		if checkpoint.options.RetainHistoryWindow > 0 {
+			// Protect anchor commit (v == pitrAnchorVersion) as well as all newer commits,
+			// and fail closed when object.LastModified is zero.
+			if (checkpoint.options.pitrAnchorVersion > 0 && item.Commit.Version >= checkpoint.options.pitrAnchorVersion) ||
+				(!item.Commit.CreatedAt.IsZero() && !item.Commit.CreatedAt.Before(checkpoint.options.pitrCutoff)) ||
+				object.LastModified.IsZero() || !object.LastModified.Before(checkpoint.options.pitrCutoff) {
+				checkpoint.deferRecheck(item.Key)
+				continue
+			}
+		}
 		deleted, err := checkpoint.deleteKey(ctx, s.Objects, item.Key)
 		if err != nil {
 			return report, err
 		}
 		if deleted {
+			s.clearGCRetiredKey(item.Key)
 			report.Deleted++
 			report.DeletedKeys = append(report.DeletedKeys, item.Key)
 		}
@@ -356,9 +415,10 @@ func (s *TenantStore) cleanupCommitSegmentsLocked(ctx context.Context, tenantID 
 			return err
 		}
 		if _, ok := referenced[object.Key]; ok {
+			s.clearGCRetiredKey(object.Key)
 			continue
 		}
-		if gcObjectWithinGracePeriod(object.LastModified, now, grace) {
+		if s.gcObjectWithinRetirementGrace(object.Key, object.LastModified, now, grace, checkpoint.options.DryRun) {
 			checkpoint.deferRecheck(object.Key)
 			continue
 		}
@@ -373,11 +433,25 @@ func (s *TenantStore) cleanupCommitSegmentsLocked(ctx context.Context, tenantID 
 			report.FutureKeys = append(report.FutureKeys, object.Key)
 			continue
 		}
+		if wm := checkpoint.options.readerWatermark; wm.active && wm.version > 0 && wm.version < manifest.Version && (wm.snapshotFloor == 0 || last > wm.snapshotFloor) {
+			checkpoint.deferRecheck(object.Key)
+			continue
+		}
+		if checkpoint.options.RetainHistoryWindow > 0 {
+			lastTime := items[len(items)-1].Commit.CreatedAt
+			if (checkpoint.options.pitrAnchorVersion > 0 && last >= checkpoint.options.pitrAnchorVersion) ||
+				(!lastTime.IsZero() && !lastTime.Before(checkpoint.options.pitrCutoff)) ||
+				object.LastModified.IsZero() || !object.LastModified.Before(checkpoint.options.pitrCutoff) {
+				checkpoint.deferRecheck(object.Key)
+				continue
+			}
+		}
 		deleted, err := checkpoint.deleteKey(ctx, s.Objects, object.Key)
 		if err != nil {
 			return err
 		}
 		if deleted {
+			s.clearGCRetiredKey(object.Key)
 			report.Deleted++
 			report.DeletedKeys = append(report.DeletedKeys, object.Key)
 		}
@@ -400,11 +474,19 @@ func (s *TenantStore) cleanupSnapshotsLocked(ctx context.Context, tenantID strin
 	}
 	prefix := s.snapshotPrefix(tenantID)
 	checkpoint.addPrefix(prefix)
+	// Always compute (or hit cached) COMPLETE protected sharded keys across ALL
+	// flat snapshots—including resumed sharded/vN/ and ~sharded-orphans/ cursors—so
+	// KeepSnapshots, PITR, reader watermarks, and grace-deferred snapshots can NEVER
+	// lose live reused shards (INV-43 / INV-46).
+	protectedShardedKeys, wmBaseVersion, protErr := s.resolveProtectedShardedSnapshotStateLocked(ctx, tenantID, manifest, keepSnapshots, checkpoint)
+	if protErr != nil {
+		return 0, nil, protErr
+	}
 	deleted := 0
 	keys := make([]string, 0)
 	pageCursor := ""
 	if version, ok := shardedSnapshotVersionFromCursor(prefix, checkpoint.options.CheckpointCursor); ok {
-		shardedKeys, err := s.deleteShardedSnapshotVersionObjectsLocked(ctx, tenantID, version, checkpoint)
+		shardedKeys, err := s.deleteShardedSnapshotVersionObjectsLocked(ctx, tenantID, version, protectedShardedKeys, checkpoint)
 		keys = append(keys, shardedKeys...)
 		if err != nil {
 			return deleted, keys, err
@@ -478,20 +560,43 @@ func (s *TenantStore) cleanupSnapshotsLocked(ctx context.Context, tenantID strin
 	}
 	safeCount := max(0, len(items)-keepSnapshots)
 	protected := manifest.ProtectedSnapshotSelector()
+	wm := checkpoint.options.readerWatermark
 	grace := checkpoint.options.MinObjectAge
 	if grace == 0 {
 		grace = s.GCGracePeriod
 	}
 	now := mutationTime(ctx)
+	pitrActive := checkpoint.options.RetainHistoryWindow > 0
+	pitrCutoff := checkpoint.options.pitrCutoff
+	pitrAnchor := checkpoint.options.pitrAnchorVersion
+	pitrProtectsSnapshot := func(ver int64, lastMod time.Time) bool {
+		if !pitrActive {
+			return false
+		}
+		if pitrAnchor > 0 && ver >= pitrAnchor {
+			return true
+		}
+		// Fail closed on missing LastModified when PITR retention is enabled.
+		return lastMod.IsZero() || !lastMod.Before(pitrCutoff)
+	}
 	for _, item := range items[:safeCount] {
 		if protected.ProtectsSnapshotKey(item.Key, item.Version) {
+			s.clearGCRetiredKey(item.Key)
 			continue
 		}
-		if gcObjectWithinGracePeriod(item.LastModified, now, grace) {
+		if pitrProtectsSnapshot(item.Version, item.LastModified) {
 			checkpoint.deferRecheck(item.Key)
 			continue
 		}
-		shardedKeys, err := s.deleteShardedSnapshotVersionObjectsLocked(ctx, tenantID, item.Version, checkpoint)
+		if wm.active && wm.version > 0 && (item.Version >= wm.version || (wmBaseVersion > 0 && item.Version == wmBaseVersion)) {
+			checkpoint.deferRecheck(item.Key)
+			continue
+		}
+		if s.gcObjectWithinRetirementGrace(item.Key, item.LastModified, now, grace, checkpoint.options.DryRun) {
+			checkpoint.deferRecheck(item.Key)
+			continue
+		}
+		shardedKeys, err := s.deleteShardedSnapshotVersionObjectsLocked(ctx, tenantID, item.Version, protectedShardedKeys, checkpoint)
 		keys = append(keys, shardedKeys...)
 		if err != nil {
 			return deleted, keys, err
@@ -501,6 +606,7 @@ func (s *TenantStore) cleanupSnapshotsLocked(ctx context.Context, tenantID strin
 			return deleted, keys, err
 		}
 		if removedSnapshot {
+			s.clearGCRetiredKey(item.Key)
 			deleted++
 			keys = append(keys, item.Key)
 		}
@@ -516,12 +622,210 @@ func (s *TenantStore) cleanupSnapshotsLocked(ctx context.Context, tenantID strin
 		checkpoint.pauseAt(resume)
 		return deleted, keys, errGCPaused
 	}
-	orphanKeys, err := s.cleanupShardedSnapshotOrphansLocked(ctx, tenantID, manifest, checkpoint)
+	orphanKeys, err := s.cleanupShardedSnapshotOrphansWithProtectedLocked(ctx, tenantID, manifest, protectedShardedKeys, wmBaseVersion, checkpoint)
 	keys = append(keys, orphanKeys...)
 	return deleted, keys, err
 }
 
-func (s *TenantStore) deleteShardedSnapshotVersionObjectsLocked(ctx context.Context, tenantID string, version int64, checkpoint *gcCheckpointRunner) ([]string, error) {
+// resolveProtectedShardedSnapshotStateLocked computes (and caches across GC
+// batches) the COMPLETE set of immutable sharded snapshot keys referenced by
+// EVERY retained snapshot (manifest + KeepSnapshots + PITR + reader watermark +
+// GCGracePeriod) so resumed cursors and orphan scans can NEVER delete live
+// reused shards (INV-43 / INV-46) and never re-decode catalogs per batch.
+func (s *TenantStore) resolveProtectedShardedSnapshotStateLocked(
+	ctx context.Context,
+	tenantID string,
+	manifest Manifest,
+	keepSnapshots int,
+	checkpoint *gcCheckpointRunner,
+) (map[string]struct{}, int64, error) {
+	if keepSnapshots < 1 {
+		keepSnapshots = 1
+	}
+	wm := checkpoint.options.readerWatermark
+	pitrAnchor := checkpoint.options.pitrAnchorVersion
+	if c := checkpoint.options.protectedSharded; c != nil && c.ready &&
+		c.manifestVersion == manifest.Version &&
+		c.snapshotVersion == manifest.SnapshotVersion &&
+		c.snapshotCatalogKey == manifest.SnapshotCatalogKey &&
+		c.keepSnapshots == keepSnapshots &&
+		c.wmVersion == wm.version &&
+		c.pitrAnchor == pitrAnchor {
+		return c.protectedKeys, c.wmBaseVersion, nil
+	}
+
+	prefix := s.snapshotPrefix(tenantID)
+	type flatSnap struct {
+		Key          string
+		Version      int64
+		LastModified time.Time
+	}
+	var allFlat []flatSnap
+	after := ""
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		page, next, err := listObjectPage(ctx, s.Objects, prefix, after, 1000)
+		if err != nil {
+			return nil, 0, err
+		}
+		reachedSharded := false
+		for _, obj := range page {
+			if strings.HasPrefix(obj.Key, prefix+"sharded/") {
+				reachedSharded = true
+				break
+			}
+			if ver, ok := snapshotIdentityFromKey(obj.Key); ok {
+				allFlat = append(allFlat, flatSnap{Key: obj.Key, Version: ver, LastModified: obj.LastModified})
+			}
+		}
+		if reachedSharded || next == "" {
+			break
+		}
+		after = next
+	}
+
+	var wmBaseVersion int64
+	if wm.active && wm.version > 0 {
+		for _, item := range allFlat {
+			if item.Version <= wm.version && item.Version > wmBaseVersion {
+				wmBaseVersion = item.Version
+			}
+		}
+	}
+	grace := checkpoint.options.MinObjectAge
+	if grace == 0 {
+		grace = s.GCGracePeriod
+	}
+	now := mutationTime(ctx)
+	pitrActive := checkpoint.options.RetainHistoryWindow > 0
+	pitrCutoff := checkpoint.options.pitrCutoff
+	protectedSel := manifest.ProtectedSnapshotSelector()
+	safeCount := max(0, len(allFlat)-keepSnapshots)
+	retainedVersions := make([]int64, 0, keepSnapshots+4)
+	for idx, item := range allFlat {
+		pitrKeep := pitrActive && ((pitrAnchor > 0 && item.Version >= pitrAnchor) || item.LastModified.IsZero() || !item.LastModified.Before(pitrCutoff))
+		wmKeep := wm.active && wm.version > 0 && (item.Version >= wm.version || (wmBaseVersion > 0 && item.Version == wmBaseVersion))
+		graceKeep := grace > 0 && s.gcObjectWithinRetirementGrace(item.Key, item.LastModified, now, grace, true)
+		if idx >= safeCount || protectedSel.ProtectsSnapshotKey(item.Key, item.Version) || pitrKeep || wmKeep || graceKeep {
+			retainedVersions = append(retainedVersions, item.Version)
+		}
+	}
+
+	protectedKeys, err := s.collectProtectedShardedSnapshotKeysLocked(ctx, tenantID, manifest, retainedVersions)
+	if err != nil {
+		return nil, 0, err
+	}
+	if c := checkpoint.options.protectedSharded; c != nil {
+		c.manifestVersion = manifest.Version
+		c.snapshotVersion = manifest.SnapshotVersion
+		c.snapshotCatalogKey = manifest.SnapshotCatalogKey
+		c.keepSnapshots = keepSnapshots
+		c.wmVersion = wm.version
+		c.pitrAnchor = pitrAnchor
+		c.wmBaseVersion = wmBaseVersion
+		c.protectedKeys = protectedKeys
+		c.ready = true
+	}
+	return protectedKeys, wmBaseVersion, nil
+}
+
+// collectProtectedShardedSnapshotKeysLocked gathers every immutable sharded
+// snapshot object key (schema, entity pages, edge shards, catalog) referenced
+// by the live manifest OR any retained snapshot version using bounded parallel
+// catalog reads so incremental dirty-shard compaction can safely reuse older
+// shards without GC ever deleting a live reused shard (INV-43). Fails closed.
+func (s *TenantStore) collectProtectedShardedSnapshotKeysLocked(ctx context.Context, tenantID string, manifest Manifest, retainedVersions []int64) (map[string]struct{}, error) {
+	seenCatalogKeys := make(map[string]struct{}, len(retainedVersions)+2)
+	catalogKeys := make([]string, 0, len(retainedVersions)+2)
+	enqueue := func(k string) {
+		if k == "" {
+			return
+		}
+		if _, dup := seenCatalogKeys[k]; dup {
+			return
+		}
+		seenCatalogKeys[k] = struct{}{}
+		catalogKeys = append(catalogKeys, k)
+	}
+	enqueue(manifest.SnapshotCatalogKey)
+	if manifest.SnapshotVersion > 0 {
+		enqueue(s.snapshotCatalogKey(tenantID, manifest.SnapshotVersion))
+	}
+	for _, ver := range retainedVersions {
+		if ver > 0 {
+			enqueue(s.snapshotCatalogKey(tenantID, ver))
+		}
+	}
+	protected := make(map[string]struct{})
+	if len(catalogKeys) == 0 {
+		return protected, nil
+	}
+	var (
+		mu       sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+		sem      = make(chan struct{}, min(8, len(catalogKeys)))
+	)
+	for _, ck := range catalogKeys {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(catalogKey string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			raw, err := s.Objects.Get(withExpectedObjectNotFound(ctx), catalogKey)
+			if errors.Is(err, ErrNotFound) {
+				return
+			}
+			if err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("collect protected sharded snapshot keys from %q: %w", catalogKey, err)
+				}
+				mu.Unlock()
+				return
+			}
+			keys := []string{catalogKey}
+			if isParquetBytes(raw) {
+				cat, decErr := decodeShardedSnapshotCatalogObject(ctx, raw)
+				if decErr != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = fmt.Errorf("collect protected sharded snapshot keys from %q: %w", catalogKey, decErr)
+					}
+					mu.Unlock()
+					return
+				}
+				if cat.Schema.Key != "" {
+					keys = append(keys, cat.Schema.Key)
+				}
+				for _, p := range cat.EntityPages {
+					if p.Key != "" {
+						keys = append(keys, p.Key)
+					}
+				}
+				for _, es := range cat.EdgeShards {
+					if es.Key != "" {
+						keys = append(keys, es.Key)
+					}
+				}
+			}
+			mu.Lock()
+			for _, k := range keys {
+				protected[k] = struct{}{}
+			}
+			mu.Unlock()
+		}(ck)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return protected, nil
+}
+
+func (s *TenantStore) deleteShardedSnapshotVersionObjectsLocked(ctx context.Context, tenantID string, version int64, protectedKeys map[string]struct{}, checkpoint *gcCheckpointRunner) ([]string, error) {
 	prefix := s.snapshotVersionPrefix(tenantID, version) + "/"
 	objects, next, skip, err := checkpoint.listPage(ctx, s.Objects, prefix)
 	if err != nil {
@@ -534,6 +838,10 @@ func (s *TenantStore) deleteShardedSnapshotVersionObjectsLocked(ctx context.Cont
 	for _, object := range objects {
 		if err := checkpoint.visit(object); err != nil {
 			return keys, err
+		}
+		if _, live := protectedKeys[object.Key]; live {
+			s.clearGCRetiredKey(object.Key)
+			continue
 		}
 		deleted, err := checkpoint.deleteKey(ctx, s.Objects, object.Key)
 		if err != nil {
@@ -613,37 +921,45 @@ func (s *TenantStore) cleanupUnifiedTasksLocked(ctx context.Context, tenantID st
 	// task (e.g., an active retried bulk_import or tenant_backup) so deleting an
 	// older failed/canceled attempt never deletes artifacts still needed by a retry.
 	protectedRefs := make(map[string]struct{})
-	if allTasks, listErr := s.Objects.List(ctx, prefix); listErr == nil {
-		for _, item := range allTasks {
-			rest := strings.TrimPrefix(item.Key, prefix)
-			if strings.Contains(rest, "/") {
-				continue
+	allTasks, listErr := s.Objects.List(ctx, prefix)
+	if listErr != nil {
+		return listErr
+	}
+	for _, item := range allTasks {
+		rest := strings.TrimPrefix(item.Key, prefix)
+		if strings.Contains(rest, "/") {
+			continue
+		}
+		tID, ok := taskIDFromKey(item.Key)
+		if !ok {
+			continue
+		}
+		raw, getErr := s.Objects.Get(ctx, item.Key)
+		if errors.Is(getErr, ErrNotFound) {
+			continue
+		}
+		if getErr != nil {
+			return getErr
+		}
+		if !isParquetBytes(raw) {
+			continue
+		}
+		t, decErr := decodeParquetTask(ctx, raw)
+		if decErr != nil || t.TenantID != tenantID || t.ID != tID {
+			continue
+		}
+		if t.ID == schedule.TaskID ||
+			(taskStillActive(t) && !s.taskOwnerStopped(t)) ||
+			!taskExpired(t.StartedAt, t.UpdatedAt, t.FinishedAt, cutoff) {
+			if sk := stringTaskParam(t.Params, "source_key"); sk != "" {
+				protectedRefs[sk] = struct{}{}
 			}
-			tID, ok := taskIDFromKey(item.Key)
-			if !ok {
-				continue
+			if t.ResultKey != "" {
+				protectedRefs[t.ResultKey] = struct{}{}
 			}
-			raw, getErr := s.Objects.Get(ctx, item.Key)
-			if getErr != nil || !isParquetBytes(raw) {
-				continue
-			}
-			t, decErr := decodeParquetTask(ctx, raw)
-			if decErr != nil || t.TenantID != tenantID || t.ID != tID {
-				continue
-			}
-			if t.ID == schedule.TaskID ||
-				(taskStillActive(t) && !s.taskOwnerStopped(t)) ||
-				!taskExpired(t.StartedAt, t.UpdatedAt, t.FinishedAt, cutoff) {
-				if sk := stringTaskParam(t.Params, "source_key"); sk != "" {
-					protectedRefs[sk] = struct{}{}
-				}
-				if t.ResultKey != "" {
-					protectedRefs[t.ResultKey] = struct{}{}
-				}
-				for _, ck := range []string{"result_key", "backup_key", "source_result_key"} {
-					if v := taskCheckpointString(t, ck); v != "" {
-						protectedRefs[v] = struct{}{}
-					}
+			for _, ck := range []string{"result_key", "backup_key", "source_result_key"} {
+				if v := taskCheckpointString(t, ck); v != "" {
+					protectedRefs[v] = struct{}{}
 				}
 			}
 		}
@@ -850,6 +1166,14 @@ func taskExpired(startedAt time.Time, updatedAt time.Time, finishedAt time.Time,
 }
 
 func (s *TenantStore) cleanupShardedSnapshotOrphansLocked(ctx context.Context, tenant string, manifest Manifest, checkpoint *gcCheckpointRunner) ([]string, error) {
+	protected, wmBaseVersion, err := s.resolveProtectedShardedSnapshotStateLocked(ctx, tenant, manifest, checkpoint.options.KeepSnapshots, checkpoint)
+	if err != nil {
+		return nil, err
+	}
+	return s.cleanupShardedSnapshotOrphansWithProtectedLocked(ctx, tenant, manifest, protected, wmBaseVersion, checkpoint)
+}
+
+func (s *TenantStore) cleanupShardedSnapshotOrphansWithProtectedLocked(ctx context.Context, tenant string, manifest Manifest, protectedKeys map[string]struct{}, wmBaseVersion int64, checkpoint *gcCheckpointRunner) ([]string, error) {
 	prefix := s.snapshotPrefix(tenant) + "sharded/"
 	// The older sharded cursor resumes deletion of an entire snapshot version.
 	// An orphan scan also visits retained/current/future versions, so its cursor
@@ -873,12 +1197,33 @@ func (s *TenantStore) cleanupShardedSnapshotOrphansLocked(ctx context.Context, t
 	}
 	var keys []string
 	anchors := make(map[int64]bool)
+	grace := checkpoint.options.MinObjectAge
+	if grace == 0 {
+		grace = s.GCGracePeriod
+	}
+	now := mutationTime(ctx)
+	wm := checkpoint.options.readerWatermark
+	pitrActive := checkpoint.options.RetainHistoryWindow > 0
+	pitrCutoff := checkpoint.options.pitrCutoff
+	pitrAnchor := checkpoint.options.pitrAnchorVersion
 	for _, object := range objects {
 		if err := checkpoint.visit(object); err != nil {
 			return keys, err
 		}
+		if _, live := protectedKeys[object.Key]; live {
+			s.clearGCRetiredKey(object.Key)
+			continue
+		}
 		version, ok := shardedSnapshotVersionFromCursor(s.snapshotPrefix(tenant), object.Key)
 		if !ok || manifest.ProtectedSnapshotSelector().ProtectsShardedOrphanVersion(version) {
+			continue
+		}
+		if pitrActive && ((pitrAnchor > 0 && version >= pitrAnchor) || object.LastModified.IsZero() || !object.LastModified.Before(pitrCutoff)) {
+			checkpoint.deferRecheck(object.Key)
+			continue
+		}
+		if wm.active && wm.version > 0 && (version >= wm.version || (wmBaseVersion > 0 && version == wmBaseVersion)) {
+			checkpoint.deferRecheck(object.Key)
 			continue
 		}
 		anchored, checked := anchors[version]
@@ -891,6 +1236,11 @@ func (s *TenantStore) cleanupShardedSnapshotOrphansLocked(ctx context.Context, t
 			anchors[version] = anchored
 		}
 		if anchored {
+			s.clearGCRetiredKey(object.Key)
+			continue
+		}
+		if s.gcObjectWithinRetirementGrace(object.Key, object.LastModified, now, grace, checkpoint.options.DryRun) {
+			checkpoint.deferRecheck(object.Key)
 			continue
 		}
 		removed, err := checkpoint.deleteKey(ctx, s.Objects, object.Key)
@@ -898,6 +1248,7 @@ func (s *TenantStore) cleanupShardedSnapshotOrphansLocked(ctx context.Context, t
 			return keys, err
 		}
 		if removed {
+			s.clearGCRetiredKey(object.Key)
 			keys = append(keys, object.Key)
 		}
 	}
@@ -1016,7 +1367,7 @@ func (s *TenantStore) cleanupCoordArchivePrefixLocked(
 		if isProtected != nil && isProtected(prefix, obj.Key) {
 			continue
 		}
-		if gcObjectWithinGracePeriod(obj.LastModified, now, grace) {
+		if s.gcObjectWithinRetirementGrace(obj.Key, obj.LastModified, now, grace, checkpoint.options.DryRun) {
 			checkpoint.deferRecheck(obj.Key)
 			continue
 		}
@@ -1025,6 +1376,7 @@ func (s *TenantStore) cleanupCoordArchivePrefixLocked(
 			return deleted, keys, err
 		}
 		if removed {
+			s.clearGCRetiredKey(obj.Key)
 			deleted++
 			keys = append(keys, obj.Key)
 		}
@@ -1091,6 +1443,7 @@ func (s *TenantStore) cleanupControlArchivesLocked(ctx context.Context, tenantID
 	// avoid pruning its tail until resumed from the start of that group.
 	processCount := len(groups)
 	resumeCursor := next
+	singleTruncatedGroup := false
 	if next != "" && processCount > 0 {
 		lastGrp := groups[processCount-1]
 		processCount--
@@ -1098,19 +1451,57 @@ func (s *TenantStore) cleanupControlArchivesLocked(ctx context.Context, tenantID
 			prevGrp := groups[processCount-1]
 			resumeCursor = prevGrp.items[len(prevGrp.items)-1].Key
 		} else {
-			// Single group spans >512 revisions; safe to keep newest 2 in this page and resume.
+			// Single group spans >512 revisions: reclaim only up to safeCount and resume
+			// right after the last pruned item so the kept tail is re-evaluated with the
+			// remaining revisions on the next page (P0-R7-20).
 			processCount = 1
-			resumeCursor = lastGrp.items[len(lastGrp.items)-1].Key
+			singleTruncatedGroup = true
+			if safe := max(0, len(lastGrp.items)-defaultControlArchiveKeepPerKey); safe > 0 && safe < len(lastGrp.items) {
+				resumeCursor = lastGrp.items[safe-1].Key
+			} else {
+				resumeCursor = lastGrp.items[len(lastGrp.items)-1].Key
+			}
 		}
+	}
+	var snapRev uint64
+	if cs := FindCoordinatedObjectStore(s.Objects); cs != nil {
+		snapRev = latestCoordSnapshotRev(ctx, cs.Blobs(), s.Prefix)
 	}
 	for _, grp := range groups[:processCount] {
 		safeCount := max(0, len(grp.items)-defaultControlArchiveKeepPerKey)
+		var delTombstone *ObjectInfo
+		if !singleTruncatedGroup && len(grp.items) > 0 {
+			lastObj := grp.items[len(grp.items)-1]
+			if rev, isDel, parsed := parseControlArchiveName(path.Base(lastObj.Key)); parsed && isDel {
+				safeCount = max(0, len(grp.items)-1)
+				if snapRev > 0 && rev <= snapRev {
+					// Retain metadata.parquet / manifest.parquet -del- markers while older
+					// snapshots exist in metadata-snapshots/ or manifests/ (P0-R7-20).
+					keepTombstone := false
+					if grp.dir == "metadata.parquet" {
+						if snaps, _, snapErr := listObjectPage(ctx, s.Objects, s.tenantObjectPrefix(tenantID)+"metadata-snapshots/", "", 1); snapErr != nil || len(snaps) > 0 {
+							keepTombstone = true
+						}
+					} else if grp.dir == "manifest.parquet" {
+						if manifests, _, manErr := listObjectPage(ctx, s.Objects, s.tenantObjectPrefix(tenantID)+"manifests/", "", 1); manErr != nil || len(manifests) > 0 {
+							keepTombstone = true
+						}
+					}
+					if !keepTombstone {
+						tomb := lastObj
+						delTombstone = &tomb
+					}
+				}
+			}
+		}
+		allEarlierDeleted := true
 		for _, obj := range grp.items[:safeCount] {
 			if err := checkpoint.visit(obj); err != nil {
 				return err
 			}
-			if gcObjectWithinGracePeriod(obj.LastModified, now, grace) {
+			if s.gcObjectWithinRetirementGrace(obj.Key, obj.LastModified, now, grace, checkpoint.options.DryRun) {
 				checkpoint.deferRecheck(obj.Key)
+				allEarlierDeleted = false
 				continue
 			}
 			removed, err := checkpoint.deleteKey(ctx, s.Objects, obj.Key)
@@ -1118,8 +1509,33 @@ func (s *TenantStore) cleanupControlArchivesLocked(ctx context.Context, tenantID
 				return err
 			}
 			if removed {
+				s.clearGCRetiredKey(obj.Key)
 				report.DeletedCoordinatorControlArchives++
 				report.DeletedKeys = append(report.DeletedKeys, obj.Key)
+			} else {
+				allEarlierDeleted = false
+			}
+		}
+		// Only delete the trailing -del- tombstone AFTER every older revision in the
+		// group has actually been removed (never leaving earlier -put- revisions behind
+		// when grace/budget defers them) (P0-R7-20).
+		if delTombstone != nil && allEarlierDeleted && !checkpoint.checkpoint.Paused {
+			obj := *delTombstone
+			if err := checkpoint.visit(obj); err != nil {
+				return err
+			}
+			if s.gcObjectWithinRetirementGrace(obj.Key, obj.LastModified, now, grace, checkpoint.options.DryRun) {
+				checkpoint.deferRecheck(obj.Key)
+			} else {
+				removed, err := checkpoint.deleteKey(ctx, s.Objects, obj.Key)
+				if err != nil {
+					return err
+				}
+				if removed {
+					s.clearGCRetiredKey(obj.Key)
+					report.DeletedCoordinatorControlArchives++
+					report.DeletedKeys = append(report.DeletedKeys, obj.Key)
+				}
 			}
 		}
 	}

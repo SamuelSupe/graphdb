@@ -34,6 +34,11 @@ func (s *TenantStore) repairingTenant(ctx context.Context, tenant string) contex
 	return context.WithValue(ctx, tenantInitializationKey{s, tenant}, false)
 }
 
+func (s *TenantStore) isRepairingTenant(ctx context.Context, tenant string) bool {
+	resume, ok := ctx.Value(tenantInitializationKey{s, tenant}).(bool)
+	return ok && !resume
+}
+
 func initializingMetadata(metadata TenantMetadata, operation string) TenantMetadata {
 	metadata.Status = TenantStatusInitializing
 	metadata.InitializationOperation = operation
@@ -74,6 +79,12 @@ func (s *TenantStore) ensureTenantManagementMetadata(ctx context.Context, tenant
 	for attempt := 0; attempt < s.retryCount(); attempt++ {
 		metadata, configured, meta, err := s.getTenantMetadataForStatus(ctx, tenant)
 		if err != nil {
+			// Allow TaskTypeRepair / RepairTenant admission when metadata.parquet is
+			// unreadable/corrupt (while still enforcing purge tombstone above and not
+			// swallowing transport/lease/cancellation errors) (P1-R7-23).
+			if s.isRepairingTenant(ctx, tenant) && ctx.Err() == nil && !errors.Is(err, ErrObjectStoreUnavailable) && !errors.Is(err, ErrLeaseHeld) {
+				return nil
+			}
 			return err
 		}
 		if configured {
@@ -93,6 +104,17 @@ func (s *TenantStore) ensureTenantManagementMetadata(ctx context.Context, tenant
 			return err
 		}
 		if manifestMeta.Exists {
+			// Guard against the TOCTOU race where a concurrent first writer
+			// created metadata.parquet and published manifest.parquet between our
+			// initial metadata read and manifest read.
+			if freshMeta, freshConfigured, _, freshErr := s.getTenantMetadataWithMetaFresh(ctx, tenant); freshErr == nil && freshConfigured {
+				s.deleteCachedTenantMetadata(tenant)
+				resume, _ := ctx.Value(tenantInitializationKey{s, tenant}).(bool)
+				if freshMeta.Status == TenantStatusInitializing && resume {
+					return nil
+				}
+				return tenantWritableStatus(freshMeta.Status)
+			}
 			err := fmt.Errorf("%w: tenant %q; explicitly restore its lifecycle metadata before writing", ErrTenantMetadataMissing, tenant)
 			s.logTenantMetadata(ctx, "tenant_write_rejected", tenant, map[string]any{"reason": "metadata_missing"}, err)
 			return err

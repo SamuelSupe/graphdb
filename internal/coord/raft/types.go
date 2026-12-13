@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -9,8 +10,28 @@ import (
 	"github.com/SamuelSupe/graphdb/v3/internal/coord"
 )
 
+var (
+	ErrConfChangeInProgress = errors.New("coord raft: another configuration change is already uncommitted")
+	ErrInvalidConfChange    = errors.New("coord raft: invalid configuration change")
+)
+
 type Peer struct {
-	ID, Endpoint string
+	ID        string `json:"id"`
+	Endpoint  string `json:"endpoint"`
+	IsLearner bool   `json:"is_learner,omitempty"`
+}
+
+func ValidatePeerEndpoint(ep string) (string, error) {
+	ep = strings.TrimRight(strings.TrimSpace(ep), "/")
+	u, err := url.Parse(ep)
+	if err != nil {
+		return "", fmt.Errorf("coord raft: invalid peer endpoint %q (must be clean http:// or https:// URL)", ep)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Host == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("coord raft: invalid peer endpoint %q (must be clean http:// or https:// URL)", ep)
+	}
+	return scheme + "://" + strings.ToLower(u.Host), nil
 }
 
 func ParsePeers(raw string) ([]Peer, error) {
@@ -25,14 +46,25 @@ func ParsePeers(raw string) ([]Peer, error) {
 		if item = strings.TrimSpace(item); item == "" {
 			continue
 		}
-		id, ep, ok := strings.Cut(item, "=")
-		id, ep = strings.TrimSpace(id), strings.TrimRight(strings.TrimSpace(ep), "/")
-		if !ok || id == "" || ep == "" {
-			return nil, fmt.Errorf("coord raft: invalid peer %q (expected id=endpoint)", item)
+		id, rest, ok := strings.Cut(item, "=")
+		id = strings.TrimSpace(id)
+		ep, roleTag, hasTag := strings.Cut(strings.TrimSpace(rest), "|")
+		isLearner := false
+		if hasTag {
+			switch strings.ToLower(strings.TrimSpace(roleTag)) {
+			case "learner":
+				isLearner = true
+			case "voter", "":
+			default:
+				return nil, fmt.Errorf("coord raft: invalid peer role %q in %q (expected voter or learner)", roleTag, item)
+			}
 		}
-		u, err := url.Parse(ep)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-			return nil, fmt.Errorf("coord raft: invalid peer endpoint %q (must be clean http:// or https:// URL)", ep)
+		ep, err := ValidatePeerEndpoint(ep)
+		if !ok || id == "" || err != nil {
+			if err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("coord raft: invalid peer %q (expected id=endpoint[|learner])", item)
 		}
 		if _, dup := seenIDs[id]; dup {
 			return nil, fmt.Errorf("coord raft: duplicate peer id %q", id)
@@ -41,10 +73,19 @@ func ParsePeers(raw string) ([]Peer, error) {
 			return nil, fmt.Errorf("coord raft: duplicate peer endpoint %q", ep)
 		}
 		seenIDs[id], seenEPs[ep] = struct{}{}, struct{}{}
-		peers = append(peers, Peer{ID: id, Endpoint: ep})
+		peers = append(peers, Peer{ID: id, Endpoint: ep, IsLearner: isLearner})
 	}
 	if len(peers) == 0 {
 		return nil, fmt.Errorf("coord raft: at least one peer is required")
+	}
+	voters := 0
+	for _, p := range peers {
+		if !p.IsLearner {
+			voters++
+		}
+	}
+	if voters == 0 {
+		return nil, fmt.Errorf("coord raft: at least one voter peer is required")
 	}
 	return peers, nil
 }
@@ -69,7 +110,70 @@ type EntryKind uint8
 const (
 	EntryNoop EntryKind = iota
 	EntryCommand
+	EntryConfChange
 )
+
+type ConfChangeOp uint8
+
+const (
+	ConfAddLearner ConfChangeOp = iota + 1
+	ConfPromoteVoter
+	ConfRemoveNode
+)
+
+type ConfChange struct {
+	Op   ConfChangeOp `json:"op"`
+	Peer Peer         `json:"peer"`
+}
+
+func encodeConfChange(cc ConfChange) []byte {
+	w := coord.BinWriter{B: make([]byte, 0, 16+len(cc.Peer.ID)+len(cc.Peer.Endpoint))}
+	w.U8(uint8(cc.Op))
+	w.Str(cc.Peer.ID)
+	w.Str(cc.Peer.Endpoint)
+	w.Bool(cc.Peer.IsLearner)
+	return w.B
+}
+
+func decodeConfChange(b []byte) (ConfChange, error) {
+	rd := coord.BinReader{B: b}
+	cc := ConfChange{
+		Op:   ConfChangeOp(rd.U8()),
+		Peer: Peer{ID: rd.Str(), Endpoint: rd.Str(), IsLearner: rd.Bool()},
+	}
+	if rd.Err != nil {
+		return ConfChange{}, rd.Err
+	}
+	return cc, nil
+}
+
+func writePeers(w *coord.BinWriter, peers []Peer) {
+	w.U32(uint32(len(peers)))
+	for _, p := range peers {
+		w.Str(p.ID)
+		w.Str(p.Endpoint)
+		w.Bool(p.IsLearner)
+	}
+}
+
+func readPeers(r *coord.BinReader) []Peer {
+	n := uint64(r.U32())
+	if r.Err != nil || n == 0 {
+		return nil
+	}
+	if n > uint64(len(r.B)-r.Pos)/9 {
+		r.Err = io.ErrUnexpectedEOF
+		return nil
+	}
+	out := make([]Peer, 0, min(int(n), 256))
+	for range n {
+		out = append(out, Peer{ID: r.Str(), Endpoint: r.Str(), IsLearner: r.Bool()})
+		if r.Err != nil {
+			return nil
+		}
+	}
+	return out
+}
 
 type LogEntry struct {
 	Index, Term uint64
@@ -82,6 +186,7 @@ type HardState struct {
 }
 type SnapshotMeta struct {
 	LastIncludedIndex, LastIncludedTerm uint64
+	Peers                               []Peer
 }
 type VoteRequest struct {
 	Term, LastLogIndex, LastLogTerm uint64
@@ -105,6 +210,11 @@ type InstallSnapshotRequest struct {
 	Term, LastIncludedIndex, LastIncludedTerm uint64
 	LeaderID, LeaderEndpoint                  string
 	Data                                      []byte
+	SnapshotID                                string
+	Offset                                    int64
+	TotalBytes                                int64
+	Done                                      bool
+	Peers                                     []Peer
 }
 type InstallSnapshotResponse struct {
 	Term    uint64
@@ -200,21 +310,44 @@ func decodeAppendResp(b []byte) (AppendEntriesResponse, error) {
 	return AppendEntriesResponse{Term: rd.U64(), Success: rd.Bool(), ConflictIndex: rd.U64(), ConflictTerm: rd.U64()}, rd.Err
 }
 func encodeSnapReq(r InstallSnapshotRequest) []byte {
-	w := coord.BinWriter{B: make([]byte, 0, 64+len(r.Data))}
+	w := coord.BinWriter{B: make([]byte, 0, 96+len(r.Data))}
 	w.U64(r.Term)
 	w.Str(r.LeaderID)
 	w.Str(r.LeaderEndpoint)
 	w.U64(r.LastIncludedIndex)
 	w.U64(r.LastIncludedTerm)
 	w.Bytes(r.Data)
+	if r.SnapshotID != "" || r.Offset > 0 || r.TotalBytes > 0 || len(r.Peers) > 0 {
+		w.Str(r.SnapshotID)
+		w.U64(uint64(r.Offset))
+		w.U64(uint64(r.TotalBytes))
+		w.Bool(r.Done)
+		writePeers(&w, r.Peers)
+	}
 	return w.B
 }
 func decodeSnapReq(b []byte) (InstallSnapshotRequest, error) {
 	rd := coord.BinReader{B: b}
-	return InstallSnapshotRequest{
+	req := InstallSnapshotRequest{
 		Term: rd.U64(), LeaderID: rd.Str(), LeaderEndpoint: rd.Str(),
 		LastIncludedIndex: rd.U64(), LastIncludedTerm: rd.U64(), Data: rd.Bytes(),
-	}, rd.Err
+	}
+	if rd.Err != nil {
+		return InstallSnapshotRequest{}, rd.Err
+	}
+	if rd.Pos < len(b) {
+		req.SnapshotID = rd.Str()
+		req.Offset = int64(rd.U64())
+		req.TotalBytes = int64(rd.U64())
+		req.Done = rd.Bool()
+		if rd.Err == nil && rd.Pos < len(b) {
+			req.Peers = readPeers(&rd)
+		}
+	} else {
+		req.Done = true
+		req.TotalBytes = int64(len(req.Data))
+	}
+	return req, rd.Err
 }
 func encodeSnapResp(r InstallSnapshotResponse) []byte {
 	w := coord.BinWriter{B: make([]byte, 0, 9)}

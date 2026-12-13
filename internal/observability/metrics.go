@@ -75,10 +75,8 @@ type Metrics struct {
 	writeBatchSize         map[label2Key]*histogram
 	manifestConflicts      map[string]float64
 	commitTailLength       map[string]float64
-	coordinatorCAS         map[label2Key]float64
 	coordinatorCleanup     map[string]float64
 	coordinatorCleanupRuns map[string]float64
-	coordinatorHeads       map[string]float64
 	coordinatorStatus      map[label2Key]float64
 
 	suppressed               map[label2Key]float64
@@ -153,10 +151,8 @@ func NewMetrics() *Metrics {
 		writeBatchSize:         map[label2Key]*histogram{},
 		manifestConflicts:      map[string]float64{},
 		commitTailLength:       map[string]float64{},
-		coordinatorCAS:         map[label2Key]float64{},
 		coordinatorCleanup:     map[string]float64{},
 		coordinatorCleanupRuns: map[string]float64{},
-		coordinatorHeads:       map[string]float64{},
 		coordinatorStatus:      map[label2Key]float64{},
 		suppressed:             map[label2Key]float64{},
 		ingestSuppressed:       map[label2Key]float64{},
@@ -297,34 +293,6 @@ func (m *Metrics) RecordCommitTail(tenantID string, length int) {
 		return
 	}
 	m.commitTailLength[tenantID] = float64(length)
-}
-
-func (m *Metrics) RecordCoordinatorCAS(tenantID string, status string) {
-	if m == nil {
-		return
-	}
-	tenantID, epoch := m.metricTenant(tenantID)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if !m.tenantAllowed(tenantID, epoch) {
-		return
-	}
-	m.coordinatorCAS[label2Key{tenantID, status}]++
-}
-
-func (m *Metrics) RecordCoordinatorHeadRevision(tenantID string, revision int64) {
-	if m == nil {
-		return
-	}
-	tenantID, epoch := m.metricTenant(tenantID)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if !m.tenantAllowed(tenantID, epoch) {
-		return
-	}
-	if value := float64(revision); value > m.coordinatorHeads[tenantID] {
-		m.coordinatorHeads[tenantID] = value
-	}
 }
 
 func (m *Metrics) RecordCoordinatorCleanup(status string, idempotencyDeleted, outboxDeleted int64) {
@@ -661,12 +629,10 @@ func (m *Metrics) forgetTenant(tenant string) {
 	deleteTenant2(m.writeBatchSize, tenant)
 	deleteTenant2(m.taskFailures, tenant)
 	deleteTenant2(m.writeAdmission, tenant)
-	deleteTenant2(m.coordinatorCAS, tenant)
 	deleteTenant2(m.suppressed, tenant)
 	deleteTenant2(m.indexHealthChecks, tenant)
 	delete(m.manifestConflicts, tenant)
 	delete(m.commitTailLength, tenant)
-	delete(m.coordinatorHeads, tenant)
 	delete(m.indexHealthStatus, tenant)
 	delete(m.indexHealthIssues, tenant)
 }
@@ -775,10 +741,8 @@ func (m *Metrics) snapshot() *Metrics {
 		writeAdmission:         cloneHistograms(m.writeAdmission),
 		manifestConflicts:      maps.Clone(m.manifestConflicts),
 		commitTailLength:       maps.Clone(m.commitTailLength),
-		coordinatorCAS:         maps.Clone(m.coordinatorCAS),
 		coordinatorCleanup:     maps.Clone(m.coordinatorCleanup),
 		coordinatorCleanupRuns: maps.Clone(m.coordinatorCleanupRuns),
-		coordinatorHeads:       maps.Clone(m.coordinatorHeads),
 		coordinatorStatus:      maps.Clone(m.coordinatorStatus),
 		suppressed:             maps.Clone(m.suppressed),
 		ingestSuppressed:       ingestSuppressed,
@@ -843,10 +807,8 @@ func (m *Metrics) SnapshotPrometheus() []byte {
 	writeCounter2(&b, "graphdb_write_backpressure_total", "Rejected writes by tenant and backpressure reason.", "tenant", "reason", m.writeBackpressure)
 	writeHistogram2(&b, "graphdb_write_admission_queue_seconds", "Write admission queue wait time.", "tenant", "status", m.writeAdmission)
 	writeCounter1(&b, "graphdb_manifest_cas_conflicts_total", "Manifest compare-and-swap conflicts by tenant.", "tenant", m.manifestConflicts)
-	writeCounter2(&b, "graphdb_coordinator_cas_total", "PostgreSQL head CAS results by tenant and status.", "tenant", "status", m.coordinatorCAS)
 	writeCounter1(&b, "graphdb_coordinator_cleanup_runs_total", "PostgreSQL coordination cleanup runs by status.", "status", m.coordinatorCleanupRuns)
 	writeCounter1(&b, "graphdb_coordinator_cleanup_deleted_total", "Expired PostgreSQL coordination rows deleted by table.", "table", m.coordinatorCleanup)
-	writeGaugeValues1(&b, "graphdb_coordinator_head_revision", "Latest PostgreSQL head revision observed by this process.", "tenant", m.coordinatorHeads)
 	writeGaugeValues2(&b, "graphdb_coordinator_status", "Coordinator availability and queue gauges by backend and metric.", "backend", "metric", m.coordinatorStatus)
 	writeGaugeValues1(&b, "graphdb_commit_tail_length", "Latest commit tail length by tenant.", "tenant", m.commitTailLength)
 	writeCounter2(&b, "graphdb_write_suppressed_conflicts_total", "Suppressed write conflicts by tenant and resource type.", "tenant", "resource_type", m.suppressed)

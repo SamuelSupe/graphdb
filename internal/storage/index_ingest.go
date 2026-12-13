@@ -34,6 +34,22 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 			finish()
 		}
 	}()
+	// Fast-path: if no index catalog exists and no online index maintenance or
+	// predecessor update is active for this tenant, skip spawning a throwaway
+	// background worker and holding a transient ReadView that can stall GC.
+	s.indexUpdateMu.Lock()
+	idleForIndex := s.localIndexMaintenance[tenantID] == 0 && s.indexUpdateTails[tenantID] == nil
+	s.indexUpdateMu.Unlock()
+	if idleForIndex {
+		if _, err := s.getIndexCatalogVersionForWrite(ctx, tenantID); errors.Is(err, ErrNotFound) {
+			s.indexUpdateMu.Lock()
+			stillIdle := s.localIndexMaintenance[tenantID] == 0 && s.indexUpdateTails[tenantID] == nil
+			s.indexUpdateMu.Unlock()
+			if stillIdle {
+				return true
+			}
+		}
+	}
 	ctx, release, err := s.ReadViewContext(runCtx, tenantID)
 	if err != nil {
 		return false

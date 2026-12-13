@@ -233,31 +233,3 @@ func runGC(ctx context.Context, args []string, store *storage.TenantStore) error
 	}
 	return printJSON(report)
 }
-
-func repairCommitReferences(args []string, store *storage.TenantStore) error {
-	options := storage.CommitReferenceRepairOptions{}
-	for _, arg := range args {
-		switch arg {
-		case "--apply":
-			options.Apply = true
-		case "--allow-data-loss":
-			options.AllowDataLoss = true
-		default:
-			return fmt.Errorf("usage: graphdb repair-commit-references [--apply --allow-data-loss]")
-		}
-	}
-	if options.AllowDataLoss && !options.Apply {
-		return fmt.Errorf("--allow-data-loss requires --apply")
-	}
-	report, err := store.RepairAllCommitReferences(context.Background(), options)
-	if err != nil {
-		return err
-	}
-	if err := printJSON(report); err != nil {
-		return err
-	}
-	if options.Apply && report.RemainingInconsistent > 0 {
-		return fmt.Errorf("commit reference repair incomplete: %d tenants remain inconsistent", report.RemainingInconsistent)
-	}
-	return nil
-}

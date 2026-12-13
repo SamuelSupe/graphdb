@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,17 +39,19 @@ type SnapshotValidator interface {
 }
 
 type NodeConfig struct {
-	ID                string
-	Peers             []Peer
-	DataDir           string
-	Transport         Transport
-	FSM               StateMachine
-	HeartbeatInterval time.Duration
-	ElectionMin       time.Duration
-	ElectionMax       time.Duration
-	SnapshotThreshold uint64
-	DisableReadLease  bool
-	OnLeaderChange    func(isLeader bool, term uint64)
+	ID                 string
+	Peers              []Peer
+	DataDir            string
+	Transport          Transport
+	FSM                StateMachine
+	HeartbeatInterval  time.Duration
+	ElectionMin        time.Duration
+	ElectionMax        time.Duration
+	SnapshotThreshold  uint64
+	SnapshotChunkBytes int
+	DisableReadLease   bool
+	AllowFollowerWatch bool
+	OnLeaderChange     func(isLeader bool, term uint64)
 }
 
 type proposeResult struct {
@@ -57,6 +60,7 @@ type proposeResult struct {
 }
 type proposeItem struct {
 	ctx  context.Context
+	kind EntryKind
 	data []byte
 	ch   chan proposeResult
 }
@@ -77,6 +81,8 @@ type Node struct {
 	bootTime       time.Time
 	self           Peer
 	peers          []Peer
+	voters         []Peer
+	selfIsVoter    bool
 	peerByID       map[string]Peer
 	quorum         int
 	storage        *raftStorage
@@ -117,14 +123,18 @@ type Node struct {
 	pendingReads *readBatch
 	readWakeCh   chan struct{}
 
-	applyMu       sync.Mutex
-	applyNotifyCh chan struct{}
-	peerWakeCh    map[string]chan struct{}
-	resetElectCh  chan struct{}
-	nodeCtx       context.Context
-	nodeCancel    context.CancelFunc
-	stopCh        chan struct{}
-	wg            sync.WaitGroup
+	applyMu        sync.Mutex
+	snapStage      *snapStreamStage
+	applyNotifyCh  chan struct{}
+	peerWakeCh     map[string]chan struct{}
+	peerStops      map[string]chan struct{}
+	appliedPeers   []Peer
+	pendingConfIdx uint64
+	resetElectCh   chan struct{}
+	nodeCtx        context.Context
+	nodeCancel     context.CancelFunc
+	stopCh         chan struct{}
+	wg             sync.WaitGroup
 }
 
 func NewNode(cfg NodeConfig) (*Node, error) {
@@ -145,16 +155,10 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	}
 	var self Peer
 	foundSelf := false
-	others := make([]Peer, 0, len(cfg.Peers))
-	peerByID := make(map[string]Peer, len(cfg.Peers))
-	peerWake := make(map[string]chan struct{}, len(cfg.Peers))
 	for _, p := range cfg.Peers {
-		peerByID[p.ID] = p
 		if p.ID == cfg.ID {
 			self, foundSelf = p, true
-		} else {
-			others = append(others, p)
-			peerWake[p.ID] = make(chan struct{}, 1)
+			break
 		}
 	}
 	if !foundSelf {
@@ -172,6 +176,23 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 			return nil, fmt.Errorf("coord raft: restore snapshot: %w", err)
 		}
 	}
+	basePeers := cfg.Peers
+	if len(snapMeta.Peers) > 0 {
+		basePeers = snapMeta.Peers
+	}
+	activePeers := clonePeers(basePeers)
+	_, confEntries := st.ConfChangeEntries()
+	var highestConf uint64
+	for _, e := range confEntries {
+		if cc, err := decodeConfChange(e.Data); err == nil {
+			if next, err := applyConfChangeToPeers(activePeers, cc); err == nil {
+				activePeers = next
+				if e.Index > highestConf {
+					highestConf = e.Index
+				}
+			}
+		}
+	}
 	lastIdx, _ := st.LastIndexAndTerm()
 	batchFSM, _ := cfg.FSM.(BatchStateMachine)
 	nodeCtx, nodeCancel := context.WithCancel(context.Background())
@@ -181,32 +202,37 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	// hold a valid ReadLease backed by our prior AppendEntries acks. Guard vote
 	// grants for one ElectionMin window after restart so no new leader can be
 	// elected while the old leader's ReadLease is still valid.
-	if !cfg.DisableReadLease && len(others) > 0 && (hs.CurrentTerm > 0 || lastIdx > 0 || snapMeta.LastIncludedIndex > 0) {
+	if !cfg.DisableReadLease && len(activePeers) > 1 && (hs.CurrentTerm > 0 || lastIdx > 0 || snapMeta.LastIncludedIndex > 0) {
 		initialLeaderContact = time.Now()
 	}
 	n := &Node{
-		cfg: cfg, bootTime: time.Now(), self: self, peers: others, peerByID: peerByID,
-		quorum: len(cfg.Peers)/2 + 1, storage: st, transport: cfg.Transport,
+		cfg: cfg, bootTime: time.Now(), self: self,
+		storage: st, transport: cfg.Transport,
 		fsm: cfg.FSM, batchFSM: batchFSM, onLeaderChange: cfg.OnLeaderChange,
 		role: RoleFollower, currentTerm: hs.CurrentTerm, votedFor: hs.VotedFor,
 		persistedIndex: lastIdx, commitIndex: snapMeta.LastIncludedIndex, appliedIndex: snapMeta.LastIncludedIndex,
 		lastLeaderContact: initialLeaderContact,
-		nextIndex:         make(map[string]uint64, len(others)), matchIndex: make(map[string]uint64, len(others)),
-		lastPeerAck: make(map[string]time.Time, len(others)), peerLeaseMono: make(map[string]int64, len(others)),
+		nextIndex:         make(map[string]uint64, len(activePeers)), matchIndex: make(map[string]uint64, len(activePeers)),
+		lastPeerAck: make(map[string]time.Time, len(activePeers)), peerLeaseMono: make(map[string]int64, len(activePeers)),
 		proposals:     make(map[uint64]chan proposeResult),
 		proposeWakeCh: make(chan struct{}, 1), readWakeCh: make(chan struct{}, 1),
-		applyNotifyCh: make(chan struct{}, 1), peerWakeCh: peerWake,
-		resetElectCh: make(chan struct{}, 1), nodeCtx: nodeCtx, nodeCancel: nodeCancel, stopCh: make(chan struct{}),
+		applyNotifyCh:  make(chan struct{}, 1),
+		peerWakeCh:     make(map[string]chan struct{}, len(activePeers)),
+		peerStops:      make(map[string]chan struct{}, len(activePeers)),
+		appliedPeers:   clonePeers(basePeers),
+		pendingConfIdx: highestConf,
+		resetElectCh:   make(chan struct{}, 1), nodeCtx: nodeCtx, nodeCancel: nodeCancel, stopCh: make(chan struct{}),
 	}
+	n.applyMembershipUpdateLocked(activePeers, false)
 	n.commitAtomic.Store(snapMeta.LastIncludedIndex)
 	n.appliedAtomic.Store(snapMeta.LastIncludedIndex)
-	n.wg.Add(4 + len(others))
+	n.wg.Add(4 + len(n.peers))
 	go n.runLoop()
 	go n.proposeLoop()
 	go n.readIndexLoop()
 	go n.applyLoop()
-	for _, p := range others {
-		go n.peerReplicator(p)
+	for _, p := range n.peers {
+		go n.peerReplicator(p, n.peerWakeCh[p.ID], n.peerStops[p.ID])
 	}
 	return n, nil
 }
@@ -221,6 +247,21 @@ func (n *Node) IsLeader() bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return n.role == RoleLeader && !n.closed
+}
+
+// HasFreshLeader reports whether this node is an active leader OR a follower
+// that has received a valid leader contact within ElectionMax (so partitioned
+// followers immediately reject/close AllowFollowerWatch streams).
+func (n *Node) HasFreshLeader() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.closed {
+		return false
+	}
+	if n.role == RoleLeader {
+		return n.hasActiveQuorumLocked(time.Now(), n.cfg.ElectionMax)
+	}
+	return n.role == RoleFollower && n.leaderID != "" && !n.lastLeaderContact.IsZero() && time.Since(n.lastLeaderContact) < n.cfg.ElectionMax
 }
 func (n *Node) LeaderEndpoint() string { n.mu.Lock(); defer n.mu.Unlock(); return n.leaderEndpoint }
 func (n *Node) notLeaderErrLocked() error {
@@ -238,21 +279,35 @@ func signalCh(ch chan struct{}) {
 	default:
 	}
 }
-func (n *Node) wakeAllPeers() {
+func (n *Node) wakeAllPeersLocked() {
 	for _, ch := range n.peerWakeCh {
 		signalCh(ch)
 	}
 }
+func (n *Node) wakeAllPeers() {
+	n.mu.Lock()
+	n.wakeAllPeersLocked()
+	n.mu.Unlock()
+}
 
-func quorumMedian[T cmp.Ordered](self T, peers []Peer, vals map[string]T, quorum int) T {
+func quorumMedianVoters[T cmp.Ordered](includeSelf bool, self T, voters []Peer, vals map[string]T, quorum int) T {
 	var stack [8]T
-	total := 1 + len(peers)
+	total := len(voters)
+	if includeSelf {
+		total++
+	}
+	if total == 0 || quorum <= 0 || quorum > total {
+		var zero T
+		return zero
+	}
 	arr := stack[:0]
 	if total > len(stack) {
 		arr = make([]T, 0, total)
 	}
-	arr = append(arr, self)
-	for _, p := range peers {
+	if includeSelf {
+		arr = append(arr, self)
+	}
+	for _, p := range voters {
 		arr = append(arr, vals[p.ID])
 	}
 	slices.Sort(arr)
@@ -264,7 +319,7 @@ func (n *Node) refreshReadLeaseLocked() {
 		n.leaseUntilMono.Store(0)
 		return
 	}
-	quorumSent := quorumMedian(n.monoNow(), n.peers, n.peerLeaseMono, n.quorum)
+	quorumSent := quorumMedianVoters(n.selfIsVoterLocked(), n.monoNow(), n.votersLocked(), n.peerLeaseMono, n.quorum)
 	if quorumSent <= 0 {
 		return
 	}
@@ -362,7 +417,7 @@ func (n *Node) runLoop() {
 			electTimer.Reset(n.randomElectionTimeout())
 		case <-electTimer.C:
 			n.mu.Lock()
-			tryElect := !n.closed && n.role != RoleLeader
+			tryElect := !n.closed && n.role != RoleLeader && n.selfIsVoterLocked()
 			n.mu.Unlock()
 			if tryElect {
 				n.startElection()
@@ -371,34 +426,28 @@ func (n *Node) runLoop() {
 		case <-hbTicker.C:
 			n.mu.Lock()
 			isLeader := !n.closed && n.role == RoleLeader
-			if isLeader && len(n.peers) > 0 {
-				now, active := time.Now(), 1
-				for _, p := range n.peers {
-					if ack, ok := n.lastPeerAck[p.ID]; ok && now.Sub(ack) <= n.cfg.ElectionMax {
-						active++
-					}
-				}
-				if active < n.quorum {
-					_ = n.stepDownLocked(n.currentTerm, "", "")
-					isLeader = false
-				}
+			if isLeader && len(n.votersLocked()) > 0 && !n.hasActiveQuorumLocked(time.Now(), n.cfg.ElectionMax) {
+				_ = n.stepDownLocked(n.currentTerm, "", "")
+				isLeader = false
+			}
+			if isLeader {
+				n.wakeAllPeersLocked()
 			}
 			n.mu.Unlock()
-			if isLeader {
-				n.wakeAllPeers()
-			}
 		}
 	}
 }
 
 func (n *Node) startElection() {
 	n.mu.Lock()
-	if n.closed || n.role == RoleLeader ||
+	if n.closed || n.role == RoleLeader || !n.selfIsVoterLocked() ||
 		(!n.lastLeaderContact.IsZero() && time.Since(n.lastLeaderContact) < n.cfg.ElectionMin) {
 		n.mu.Unlock()
 		return
 	}
-	if len(n.peers) == 0 {
+	voters := n.votersLocked()
+	quorum := n.quorum
+	if len(voters) == 0 {
 		if nextTerm := n.currentTerm + 1; n.storage.SaveHardState(HardState{CurrentTerm: nextTerm, VotedFor: n.self.ID}) == nil {
 			n.currentTerm, n.votedFor = nextTerm, n.self.ID
 			n.becomeLeaderLocked()
@@ -411,32 +460,34 @@ func (n *Node) startElection() {
 	selfID := n.self.ID
 	n.mu.Unlock()
 
-	if !n.collectVotes(true, VoteRequest{Term: preTerm, CandidateID: selfID, LastLogIndex: preIdx, LastLogTerm: preLastTerm, PreVote: true}) {
+	if !n.collectVotes(true, voters, quorum, VoteRequest{Term: preTerm, CandidateID: selfID, LastLogIndex: preIdx, LastLogTerm: preLastTerm, PreVote: true}) {
 		return
 	}
 	n.mu.Lock()
-	if n.closed || n.role == RoleLeader || n.currentTerm+1 != preTerm ||
+	if n.closed || n.role == RoleLeader || !n.selfIsVoterLocked() || n.currentTerm+1 != preTerm ||
+		(!n.lastLeaderContact.IsZero() && time.Since(n.lastLeaderContact) < n.cfg.ElectionMin) ||
 		n.storage.SaveHardState(HardState{CurrentTerm: preTerm, VotedFor: selfID}) != nil {
 		n.mu.Unlock()
 		return
 	}
 	n.role, n.currentTerm, n.votedFor, n.leaderID, n.leaderEndpoint = RoleCandidate, preTerm, selfID, "", ""
 	voteIdx, voteLastTerm := n.storage.LastIndexAndTerm()
+	voters, quorum = n.votersLocked(), n.quorum
 	n.mu.Unlock()
 
-	if n.collectVotes(false, VoteRequest{Term: preTerm, CandidateID: selfID, LastLogIndex: voteIdx, LastLogTerm: voteLastTerm}) {
+	if n.collectVotes(false, voters, quorum, VoteRequest{Term: preTerm, CandidateID: selfID, LastLogIndex: voteIdx, LastLogTerm: voteLastTerm}) {
 		n.mu.Lock()
-		became := !n.closed && n.role == RoleCandidate && n.currentTerm == preTerm && n.becomeLeaderLocked()
-		n.mu.Unlock()
+		became := !n.closed && n.role == RoleCandidate && n.currentTerm == preTerm && n.selfIsVoterLocked() && n.becomeLeaderLocked()
 		if became {
-			n.wakeAllPeers()
+			n.wakeAllPeersLocked()
 		}
+		n.mu.Unlock()
 	}
 }
 
-func (n *Node) collectVotes(preVote bool, req VoteRequest) bool {
-	ch := make(chan VoteResponse, len(n.peers))
-	for _, p := range n.peers {
+func (n *Node) collectVotes(preVote bool, voters []Peer, quorum int, req VoteRequest) bool {
+	ch := make(chan VoteResponse, len(voters))
+	for _, p := range voters {
 		go func(peer Peer) {
 			rpcCtx, cancel := context.WithTimeout(n.nodeCtx, n.cfg.ElectionMin)
 			defer cancel()
@@ -457,7 +508,7 @@ func (n *Node) collectVotes(preVote bool, req VoteRequest) bool {
 		}(p)
 	}
 	votes := 1
-	for range n.peers {
+	for range voters {
 		select {
 		case resp := <-ch:
 			if resp.Term > req.Term {
@@ -469,7 +520,7 @@ func (n *Node) collectVotes(preVote bool, req VoteRequest) bool {
 				return false
 			}
 			if resp.VoteGranted {
-				if votes++; votes >= n.quorum {
+				if votes++; votes >= quorum {
 					return true
 				}
 			}
@@ -477,7 +528,7 @@ func (n *Node) collectVotes(preVote bool, req VoteRequest) bool {
 			return false
 		}
 	}
-	return votes >= n.quorum
+	return votes >= quorum
 }
 
 func (n *Node) becomeLeaderLocked() bool {
@@ -495,7 +546,7 @@ func (n *Node) becomeLeaderLocked() bool {
 	for _, p := range n.peers {
 		n.nextIndex[p.ID], n.matchIndex[p.ID], n.lastPeerAck[p.ID], n.peerLeaseMono[p.ID] = noopIdx+1, 0, now, 0
 	}
-	if len(n.peers) == 0 {
+	if len(n.votersLocked()) == 0 && n.selfIsVoterLocked() {
 		n.commitIndex = noopIdx
 		n.commitAtomic.Store(noopIdx)
 		n.refreshReadLeaseLocked()
@@ -514,11 +565,15 @@ func (n *Node) logUpToDateLocked(candTerm, candIdx uint64) bool {
 }
 
 func (n *Node) hasActiveQuorumLocked(now time.Time, window time.Duration) bool {
-	if len(n.peers) == 0 {
-		return true
+	voters := n.votersLocked()
+	if len(voters) == 0 {
+		return n.selfIsVoterLocked()
 	}
-	active := 1
-	for _, p := range n.peers {
+	active := 0
+	if n.selfIsVoterLocked() {
+		active = 1
+	}
+	for _, p := range voters {
 		if ack, ok := n.lastPeerAck[p.ID]; ok && now.Sub(ack) <= window {
 			active++
 		}
@@ -536,10 +591,15 @@ func (n *Node) hasFreshLeaderLocked(now time.Time) bool {
 	return !n.lastLeaderContact.IsZero() && now.Sub(n.lastLeaderContact) < n.cfg.ElectionMin
 }
 
+func (n *Node) candidateIsVoterLocked(candidateID string) bool {
+	p, ok := n.peerByID[candidateID]
+	return ok && !p.IsLearner
+}
+
 func (n *Node) HandlePreVote(req VoteRequest) VoteResponse {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.closed || n.role == RoleLeader || req.Term < n.currentTerm || n.hasFreshLeaderLocked(time.Now()) {
+	if n.closed || n.role == RoleLeader || !n.selfIsVoterLocked() || !n.candidateIsVoterLocked(req.CandidateID) || req.Term < n.currentTerm || n.hasFreshLeaderLocked(time.Now()) {
 		return VoteResponse{Term: n.currentTerm}
 	}
 	return VoteResponse{Term: n.currentTerm, VoteGranted: n.logUpToDateLocked(req.LastLogTerm, req.LastLogIndex)}
@@ -548,7 +608,7 @@ func (n *Node) HandlePreVote(req VoteRequest) VoteResponse {
 func (n *Node) HandleRequestVote(req VoteRequest) VoteResponse {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.closed || req.Term < n.currentTerm || n.hasFreshLeaderLocked(time.Now()) {
+	if n.closed || !n.selfIsVoterLocked() || !n.candidateIsVoterLocked(req.CandidateID) || req.Term < n.currentTerm || n.hasFreshLeaderLocked(time.Now()) {
 		return VoteResponse{Term: n.currentTerm}
 	}
 	if req.Term > n.currentTerm {
@@ -576,7 +636,7 @@ func (n *Node) HandleAppendEntries(req AppendEntriesRequest) AppendEntriesRespon
 	if req.Term < n.currentTerm || n.acceptLeaderLocked(req.Term, req.LeaderID, req.LeaderEndpoint) != nil {
 		return AppendEntriesResponse{Term: n.currentTerm}
 	}
-	matched, conflictIdx, conflictTerm, persistedEnd, err := n.storage.AppendFromLeader(req.PrevLogIndex, req.PrevLogTerm, req.Entries)
+	matched, truncated, conflictIdx, conflictTerm, persistedEnd, err := n.storage.appendFromLeader(req.PrevLogIndex, req.PrevLogTerm, req.Entries)
 	if err != nil {
 		return AppendEntriesResponse{Term: n.currentTerm}
 	}
@@ -585,6 +645,18 @@ func (n *Node) HandleAppendEntries(req AppendEntriesRequest) AppendEntriesRespon
 		return AppendEntriesResponse{Term: n.currentTerm, ConflictIndex: conflictIdx, ConflictTerm: conflictTerm}
 	}
 	n.persistedIndex = max(n.persistedIndex, persistedEnd)
+	hasConf := false
+	for _, e := range req.Entries {
+		if e.Kind == EntryConfChange {
+			hasConf = true
+			break
+		}
+	}
+	// Reconcile membership ONLY when ConfChange entries arrived or conflicting suffix
+	// entries were truncated (eliminates O(log) scan + map rebuild on every heartbeat!).
+	if hasConf || truncated {
+		n.reconcileConfigFromStorageLocked()
+	}
 	if verifiedLast := req.PrevLogIndex + uint64(len(req.Entries)); req.LeaderCommit > n.commitIndex && verifiedLast > n.commitIndex {
 		n.commitIndex = min(req.LeaderCommit, verifiedLast)
 		n.commitAtomic.Store(n.commitIndex)
@@ -597,28 +669,85 @@ func (n *Node) HandleAppendEntries(req AppendEntriesRequest) AppendEntriesRespon
 func (n *Node) HandleInstallSnapshot(req InstallSnapshotRequest) InstallSnapshotResponse {
 	n.applyMu.Lock()
 	defer n.applyMu.Unlock()
+
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	if n.closed {
+		n.mu.Unlock()
 		return InstallSnapshotResponse{Term: 0}
 	}
 	if req.Term < n.currentTerm || n.acceptLeaderLocked(req.Term, req.LeaderID, req.LeaderEndpoint) != nil {
-		return InstallSnapshotResponse{Term: n.currentTerm}
+		curTerm := n.currentTerm
+		n.mu.Unlock()
+		return InstallSnapshotResponse{Term: curTerm}
 	}
+	reqTerm := n.currentTerm
 	lastIdx, _ := n.storage.LastIndexAndTerm()
-	if req.LastIncludedIndex <= n.appliedIndex && req.LastIncludedIndex <= lastIdx {
+	alreadyCovered := req.LastIncludedIndex <= n.appliedIndex && req.LastIncludedIndex <= lastIdx
+	if alreadyCovered {
 		n.lastLeaderContact = time.Now()
-		return InstallSnapshotResponse{Term: n.currentTerm, Success: true}
+	}
+	n.mu.Unlock()
+
+	if alreadyCovered {
+		if n.snapStage != nil {
+			n.snapStage.cleanup()
+			n.snapStage = nil
+		}
+		return InstallSnapshotResponse{Term: reqTerm, Success: true}
+	}
+
+	// Perform chunk staging, validation, SaveSnapshot, and fsm.Restore while holding
+	// n.applyMu WITHOUT holding n.mu so concurrent heartbeats and Status() never stall!
+	snapData, done, stageErr := n.stageSnapshotChunk(req)
+	if stageErr != nil {
+		return InstallSnapshotResponse{Term: reqTerm, Success: false}
+	}
+	if !done {
+		n.mu.Lock()
+		n.lastLeaderContact = time.Now()
+		curTerm := n.currentTerm
+		n.mu.Unlock()
+		return InstallSnapshotResponse{Term: curTerm, Success: true}
 	}
 	if v, ok := n.fsm.(SnapshotValidator); ok {
-		if v.ValidateSnapshot(req.Data) != nil {
-			return InstallSnapshotResponse{Term: n.currentTerm}
+		if v.ValidateSnapshot(snapData) != nil {
+			return InstallSnapshotResponse{Term: reqTerm}
 		}
 	}
-	if n.storage.SaveSnapshot(SnapshotMeta{LastIncludedIndex: req.LastIncludedIndex, LastIncludedTerm: req.LastIncludedTerm}, req.Data) != nil ||
-		n.fsm.Restore(req.Data) != nil {
-		return InstallSnapshotResponse{Term: n.currentTerm}
+	// Re-check term/closed before committing snapshot to disk & FSM.
+	n.mu.Lock()
+	if n.closed || n.currentTerm != reqTerm || req.LastIncludedIndex <= n.appliedIndex {
+		curTerm := n.currentTerm
+		covered := !n.closed && n.currentTerm == reqTerm && req.LastIncludedIndex <= n.appliedIndex
+		n.mu.Unlock()
+		return InstallSnapshotResponse{Term: curTerm, Success: covered}
 	}
+	n.mu.Unlock()
+
+	meta := SnapshotMeta{
+		LastIncludedIndex: req.LastIncludedIndex,
+		LastIncludedTerm:  req.LastIncludedTerm,
+		Peers:             clonePeers(req.Peers),
+	}
+	if err := n.storage.SaveSnapshot(meta, snapData); err != nil {
+		return InstallSnapshotResponse{Term: reqTerm}
+	}
+	if err := n.fsm.Restore(snapData); err != nil {
+		// Disk snapshot already advanced while FSM restore failed: poison storage so this
+		// node cannot serve diverged state until restarted/recovered.
+		n.storage.poisoned.Store(true)
+		return InstallSnapshotResponse{Term: reqTerm}
+	}
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(meta.Peers) > 0 {
+		n.appliedPeers = clonePeers(meta.Peers)
+	} else {
+		n.appliedPeers = clonePeers(n.cfg.Peers)
+	}
+	// Always reconcile config from storage even for legacy snapshots with empty meta.Peers.
+	n.reconcileConfigFromStorageLocked()
 	lastIdx, _ = n.storage.LastIndexAndTerm()
 	n.persistedIndex = max(req.LastIncludedIndex, lastIdx)
 	n.commitIndex, n.appliedIndex = max(n.commitIndex, req.LastIncludedIndex), max(n.appliedIndex, req.LastIncludedIndex)
@@ -629,16 +758,20 @@ func (n *Node) HandleInstallSnapshot(req InstallSnapshotRequest) InstallSnapshot
 	return InstallSnapshotResponse{Term: n.currentTerm, Success: true}
 }
 
-func (n *Node) peerReplicator(peer Peer) {
+func (n *Node) peerReplicator(peer Peer, wakeCh chan struct{}, stopCh chan struct{}) {
 	defer n.wg.Done()
 	for {
 		select {
 		case <-n.stopCh:
 			return
-		case <-n.peerWakeCh[peer.ID]:
+		case <-stopCh:
+			return
+		case <-wakeCh:
 			for n.replicateOnce(peer) {
 				select {
 				case <-n.stopCh:
+					return
+				case <-stopCh:
 					return
 				default:
 				}
@@ -664,11 +797,100 @@ func (n *Node) replicateOnce(peer Peer) bool {
 		return false
 	}
 	if needSnap {
-		req := InstallSnapshotRequest{Term: term, LeaderID: leaderID, LeaderEndpoint: leaderEP, LastIncludedIndex: snapMeta.LastIncludedIndex, LastIncludedTerm: snapMeta.LastIncludedTerm, Data: snapData}
+		chunkSize := n.snapshotChunkBytes()
+		snapPeers := clonePeers(snapMeta.Peers)
+		if len(snapPeers) == 0 {
+			// Fall back to initial pre-ConfChange cfg.Peers (NEVER post-ConfChange appliedPeers!)
+			// so followers replaying intermediate ConfChanges after an older snapshot cannot split-brain.
+			snapPeers = clonePeers(n.cfg.Peers)
+		}
+		hbInterval := n.cfg.HeartbeatInterval
 		n.mu.Unlock()
-		rpcCtx, cancel := context.WithTimeout(n.nodeCtx, 30*time.Second)
-		resp, err := n.transport.InstallSnapshot(rpcCtx, peer, req)
+		rpcCtx, cancel := context.WithTimeout(n.nodeCtx, 60*time.Second)
+		// Keep empty leader heartbeats flowing while a large snapshot streams so
+		// the follower does not time out its election timer and bump term mid-transfer.
+		hbDone := make(chan struct{})
+		go func() {
+			defer close(hbDone)
+			if hbInterval <= 0 {
+				return
+			}
+			tk := time.NewTicker(hbInterval)
+			defer tk.Stop()
+			for {
+				select {
+				case <-rpcCtx.Done():
+					return
+				case <-tk.C:
+					n.mu.Lock()
+					stillLeader := !n.closed && n.role == RoleLeader && n.currentTerm == term
+					curCommit := n.commitIndex
+					n.mu.Unlock()
+					if !stillLeader {
+						cancel()
+						return
+					}
+					hbSentMono := n.monoNow()
+					hbCtx, hbCancel := context.WithTimeout(rpcCtx, hbInterval)
+					hbResp, hbErr := n.transport.AppendEntries(hbCtx, peer, AppendEntriesRequest{
+						Term: term, LeaderID: leaderID, LeaderEndpoint: leaderEP, LeaderCommit: curCommit,
+					})
+					hbCancel()
+					if hbErr != nil {
+						continue
+					}
+					n.mu.Lock()
+					if hbResp.Term > n.currentTerm {
+						_ = n.stepDownLocked(hbResp.Term, "", "")
+						n.mu.Unlock()
+						cancel()
+						return
+					}
+					if !n.closed && n.role == RoleLeader && n.currentTerm == term && hbResp.Term == term &&
+						(hbResp.Success || hbResp.ConflictIndex > 0) {
+						n.lastPeerAck[peer.ID] = time.Now()
+						if hbSentMono > n.peerLeaseMono[peer.ID] {
+							n.peerLeaseMono[peer.ID] = hbSentMono
+						}
+						n.refreshReadLeaseLocked()
+					}
+					n.mu.Unlock()
+				}
+			}
+		}()
+		var (
+			resp InstallSnapshotResponse
+			err  error
+		)
+		if len(snapData) <= chunkSize {
+			req := InstallSnapshotRequest{
+				Term: term, LeaderID: leaderID, LeaderEndpoint: leaderEP,
+				LastIncludedIndex: snapMeta.LastIncludedIndex, LastIncludedTerm: snapMeta.LastIncludedTerm,
+				Data: snapData, TotalBytes: int64(len(snapData)), Done: true, Peers: snapPeers,
+			}
+			resp, err = n.transport.InstallSnapshot(rpcCtx, peer, req)
+		} else {
+			snapID := fmt.Sprintf("t%d-i%d-%d", term, snapMeta.LastIncludedIndex, sentMono)
+			total := len(snapData)
+			for off := 0; off < total; off += chunkSize {
+				end := min(off+chunkSize, total)
+				isDone := end == total
+				req := InstallSnapshotRequest{
+					Term: term, LeaderID: leaderID, LeaderEndpoint: leaderEP,
+					LastIncludedIndex: snapMeta.LastIncludedIndex, LastIncludedTerm: snapMeta.LastIncludedTerm,
+					Data: snapData[off:end], SnapshotID: snapID, Offset: int64(off), TotalBytes: int64(total), Done: isDone,
+				}
+				if isDone {
+					req.Peers = snapPeers
+				}
+				resp, err = n.transport.InstallSnapshot(rpcCtx, peer, req)
+				if err != nil || resp.Term > term || !resp.Success {
+					break
+				}
+			}
+		}
 		cancel()
+		<-hbDone
 		if err != nil {
 			return false
 		}
@@ -692,8 +914,12 @@ func (n *Node) replicateOnce(peer Peer) bool {
 		return n.nextIndex[peer.ID] <= lastIdx
 	}
 	prevIdx := nextIdx - 1
+	rpcTimeout := min(2*time.Second, max(n.cfg.ElectionMin, 2*n.cfg.HeartbeatInterval))
+	if rpcTimeout <= 0 {
+		rpcTimeout = 500 * time.Millisecond
+	}
 	n.mu.Unlock()
-	rpcCtx, cancel := context.WithTimeout(n.nodeCtx, 2*time.Second)
+	rpcCtx, cancel := context.WithTimeout(n.nodeCtx, rpcTimeout)
 	resp, err := n.transport.AppendEntries(rpcCtx, peer, AppendEntriesRequest{
 		Term: term, LeaderID: leaderID, LeaderEndpoint: leaderEP,
 		PrevLogIndex: prevIdx, PrevLogTerm: prevTerm, Entries: entries, LeaderCommit: commitIdx,
@@ -741,29 +967,33 @@ func (n *Node) replicateOnce(peer Peer) bool {
 	if cand == 0 && n.nextIndex[peer.ID] > 1 {
 		cand = n.nextIndex[peer.ID] - 1
 	}
+	oldNext := n.nextIndex[peer.ID]
 	n.nextIndex[peer.ID] = max(n.matchIndex[peer.ID]+1, max(cand, uint64(1)))
-	return true
+	return n.nextIndex[peer.ID] != oldNext
 }
 
 func (n *Node) advanceCommitIndexLocked() {
-	if qIdx := quorumMedian(n.persistedIndex, n.peers, n.matchIndex, n.quorum); qIdx > n.commitIndex {
-		if t, ok := n.storage.Term(qIdx); ok && t == n.currentTerm {
+	if qIdx := quorumMedianVoters(n.selfIsVoterLocked(), n.persistedIndex, n.votersLocked(), n.matchIndex, n.quorum); qIdx > n.commitIndex {
+		if n.storage.TermAndMark(qIdx, n.currentTerm, func() { n.commitAtomic.Store(qIdx) }) {
 			n.commitIndex = qIdx
-			n.commitAtomic.Store(qIdx)
 			signalCh(n.applyNotifyCh)
-			n.wakeAllPeers()
+			n.wakeAllPeersLocked()
 		}
 	}
 }
 
 func (n *Node) Propose(ctx context.Context, cmdData []byte) (any, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	if len(cmdData) > maxRaftCommandBytes {
 		return nil, fmt.Errorf("coord raft: proposal size %d exceeds maximum %d bytes", len(cmdData), maxRaftCommandBytes)
 	}
-	item := &proposeItem{ctx: ctx, data: append([]byte(nil), cmdData...), ch: make(chan proposeResult, 1)}
+	return n.proposeEntry(ctx, EntryCommand, append([]byte(nil), cmdData...))
+}
+
+func (n *Node) proposeEntry(ctx context.Context, kind EntryKind, data []byte) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	item := &proposeItem{ctx: ctx, kind: kind, data: data, ch: make(chan proposeResult, 1)}
 	n.inboxMu.Lock()
 	n.proposeInbox = append(n.proposeInbox, item)
 	n.inboxMu.Unlock()
@@ -874,20 +1104,76 @@ func (n *Node) commitProposeBatch(batch []*proposeItem) {
 	}
 	term := n.currentTerm
 	lastIdx, _ := n.storage.LastIndexAndTerm()
-	entries := make([]LogEntry, len(active))
-	for i, it := range active {
-		entries[i] = LogEntry{Index: lastIdx + 1 + uint64(i), Term: term, Kind: EntryCommand, Data: it.data}
-		n.proposals[entries[i].Index] = it.ch
+	accepted := make([]*proposeItem, 0, len(active))
+	entries := make([]LogEntry, 0, len(active))
+	var (
+		confNextPeers []Peer
+		confIdx       uint64
+	)
+	for _, it := range active {
+		kind := it.kind
+		if kind == 0 {
+			kind = EntryCommand
+		}
+		if kind == EntryConfChange {
+			// Ongaro §4.1 + §6: leader must have committed an entry from its current term
+			// (leaderNoopIndex) AND have at most ONE uncommitted ConfChange in flight.
+			if n.commitIndex < n.leaderNoopIndex || n.pendingConfIdx > n.commitIndex || confIdx > 0 {
+				select {
+				case it.ch <- proposeResult{err: ErrConfChangeInProgress}:
+				default:
+				}
+				continue
+			}
+			cc, err := decodeConfChange(it.data)
+			if err != nil {
+				select {
+				case it.ch <- proposeResult{err: fmt.Errorf("%w: %v", ErrInvalidConfChange, err)}:
+				default:
+				}
+				continue
+			}
+			nextPeers, err := applyConfChangeToPeers(n.allMembersLocked(), cc)
+			if err != nil {
+				select {
+				case it.ch <- proposeResult{err: err}:
+				default:
+				}
+				continue
+			}
+			idx := lastIdx + 1 + uint64(len(entries))
+			entries = append(entries, LogEntry{Index: idx, Term: term, Kind: EntryConfChange, Data: it.data})
+			n.proposals[idx] = it.ch
+			accepted = append(accepted, it)
+			confNextPeers = nextPeers
+			confIdx = idx
+			continue
+		}
+		idx := lastIdx + 1 + uint64(len(entries))
+		entries = append(entries, LogEntry{Index: idx, Term: term, Kind: kind, Data: it.data})
+		n.proposals[idx] = it.ch
+		accepted = append(accepted, it)
+	}
+	if len(entries) == 0 {
+		n.mu.Unlock()
+		return
 	}
 	frame, logGen := n.storage.AppendMem(entries)
+	if confIdx > 0 {
+		n.pendingConfIdx = confIdx
+		n.applyMembershipUpdateLocked(confNextPeers, true)
+	}
 	batchStart, batchEnd, singleNode := entries[0].Index, entries[len(entries)-1].Index, len(n.peers) == 0
+	if !singleNode {
+		n.wakeAllPeersLocked()
+	}
 	n.mu.Unlock()
 
-	if !singleNode {
-		n.wakeAllPeers()
-	}
 	if err := n.storage.WriteWALFrameGuarded(frame, logGen, batchStart, batchEnd, term, n.commitAtomic.Load); err != nil {
 		n.mu.Lock()
+		if confIdx > 0 {
+			n.reconcileConfigFromStorageLocked()
+		}
 		if !errors.Is(err, errSupersededWALWrite) && n.role == RoleLeader && n.currentTerm == term {
 			_ = n.stepDownLocked(n.currentTerm, "", "")
 		}
@@ -896,7 +1182,7 @@ func (n *Node) commitProposeBatch(batch []*proposeItem) {
 		if errors.Is(err, errSupersededWALWrite) {
 			clientErr = coord.ErrUnavailable
 		}
-		for _, it := range active {
+		for _, it := range accepted {
 			select {
 			case it.ch <- proposeResult{err: clientErr}:
 			default:
@@ -923,8 +1209,9 @@ func (n *Node) ReadIndex(ctx context.Context) error {
 			}
 		}
 	}
-	if len(n.peers) == 0 {
-		n.mu.Lock()
+	n.mu.Lock()
+	singleVoter := len(n.votersLocked()) == 0 && n.selfIsVoterLocked()
+	if singleVoter {
 		if n.closed || n.role != RoleLeader {
 			err := coord.ErrUnavailable
 			if !n.closed {
@@ -937,6 +1224,7 @@ func (n *Node) ReadIndex(ctx context.Context) error {
 		n.mu.Unlock()
 		return n.waitApplied(ctx, readIdx, term)
 	}
+	n.mu.Unlock()
 	n.readMu.Lock()
 	if n.pendingReads == nil {
 		n.pendingReads = &readBatch{done: make(chan struct{})}
@@ -997,16 +1285,22 @@ func (n *Node) executeReadRound() error {
 	}
 	term, readIdx := n.currentTerm, max(n.commitIndex, n.leaderNoopIndex)
 	prevIdx, prevTerm := n.storage.LastIndexAndTerm()
+	voters, quorum, selfVoter := n.votersLocked(), n.quorum, n.selfIsVoterLocked()
 	req := AppendEntriesRequest{Term: term, LeaderID: n.self.ID, LeaderEndpoint: n.self.Endpoint, PrevLogIndex: prevIdx, PrevLogTerm: prevTerm, LeaderCommit: n.commitIndex}
 	n.mu.Unlock()
 
+	if len(voters) == 0 && selfVoter {
+		waitCtx, cancel := context.WithTimeout(n.nodeCtx, n.cfg.ElectionMax)
+		defer cancel()
+		return n.waitApplied(waitCtx, readIdx, term)
+	}
 	type ackMsg struct {
 		peerID string
 		term   uint64
 		ok     bool
 	}
-	ackCh := make(chan ackMsg, len(n.peers))
-	for _, p := range n.peers {
+	ackCh := make(chan ackMsg, len(voters))
+	for _, p := range voters {
 		go func(peer Peer) {
 			rpcCtx, cancel := context.WithTimeout(n.nodeCtx, n.cfg.ElectionMin)
 			resp, err := n.transport.AppendEntries(rpcCtx, peer, req)
@@ -1018,8 +1312,15 @@ func (n *Node) executeReadRound() error {
 			ackCh <- ackMsg{peerID: peer.ID, term: resp.Term, ok: resp.Term == term && (resp.Success || resp.ConflictIndex > 0)}
 		}(p)
 	}
-	acks, confirmed := 1, false
-	for range n.peers {
+	acks := 0
+	if selfVoter {
+		acks = 1
+	}
+	confirmed := acks >= quorum
+	for range voters {
+		if confirmed {
+			break
+		}
 		select {
 		case msg := <-ackCh:
 			if msg.term > term {
@@ -1038,7 +1339,7 @@ func (n *Node) executeReadRound() error {
 					n.refreshReadLeaseLocked()
 				}
 				n.mu.Unlock()
-				if acks++; acks >= n.quorum {
+				if acks++; acks >= quorum {
 					confirmed = true
 				}
 			}
@@ -1122,6 +1423,7 @@ func (n *Node) applyCommitted() {
 			return
 		}
 		nextApply, target, isLeader := n.appliedIndex+1, n.commitIndex, n.role == RoleLeader
+		emitWatch := isLeader || n.cfg.AllowFollowerWatch
 		n.mu.Unlock()
 		entries, ok := n.storage.EntriesFrom(nextApply, int(min(target-nextApply+1, maxBatchEntries)))
 		if !ok || len(entries) == 0 {
@@ -1135,12 +1437,12 @@ func (n *Node) applyCommitted() {
 					cmds[i] = e.Data
 				}
 			}
-			results = n.batchFSM.ApplyBatch(cmds, isLeader)
+			results = n.batchFSM.ApplyBatch(cmds, emitWatch)
 		} else {
 			results = make([]any, len(entries))
 			for i, e := range entries {
 				if e.Kind == EntryCommand {
-					results[i] = n.fsm.Apply(e.Data, isLeader)
+					results[i] = n.fsm.Apply(e.Data, emitWatch)
 				}
 			}
 		}
@@ -1148,7 +1450,18 @@ func (n *Node) applyCommitted() {
 		n.mu.Lock()
 		n.appliedIndex = lastEntry.Index
 		n.appliedAtomic.Store(lastEntry.Index)
+		stepDownSelf := false
 		for i, e := range entries {
+			if e.Kind == EntryConfChange {
+				if cc, err := decodeConfChange(e.Data); err == nil {
+					if nextApplied, err := applyConfChangeToPeers(n.appliedPeers, cc); err == nil {
+						n.appliedPeers = nextApplied
+					}
+					if cc.Op == ConfRemoveNode && strings.TrimSpace(cc.Peer.ID) == n.self.ID && n.role == RoleLeader {
+						stepDownSelf = true
+					}
+				}
+			}
 			if ch, ok := n.proposals[e.Index]; ok {
 				delete(n.proposals, e.Index)
 				select {
@@ -1157,13 +1470,22 @@ func (n *Node) applyCommitted() {
 				}
 			}
 		}
+		if stepDownSelf {
+			_ = n.stepDownLocked(n.currentTerm, "", "")
+		}
 		n.wakeReadWaitersLocked()
 		applied := n.appliedIndex
+		snapMeta, _ := n.storage.Snapshot()
+		shouldSnap := applied > snapMeta.LastIncludedIndex &&
+			applied-snapMeta.LastIncludedIndex >= n.cfg.SnapshotThreshold && lastEntry.Term > 0
+		var snapPeers []Peer
+		if shouldSnap {
+			snapPeers = clonePeers(n.appliedPeers)
+		}
 		n.mu.Unlock()
-		if snapMeta, _ := n.storage.Snapshot(); applied > snapMeta.LastIncludedIndex &&
-			applied-snapMeta.LastIncludedIndex >= n.cfg.SnapshotThreshold && lastEntry.Term > 0 {
+		if shouldSnap {
 			if snapData, err := n.fsm.Snapshot(); err == nil {
-				_ = n.storage.SaveSnapshot(SnapshotMeta{LastIncludedIndex: applied, LastIncludedTerm: lastEntry.Term}, snapData)
+				_ = n.storage.SaveSnapshot(SnapshotMeta{LastIncludedIndex: applied, LastIncludedTerm: lastEntry.Term, Peers: snapPeers}, snapData)
 			}
 		}
 	}
@@ -1203,5 +1525,11 @@ func (n *Node) Close() error {
 	n.nodeCancel()
 	close(n.stopCh)
 	n.wg.Wait()
+	n.applyMu.Lock()
+	if n.snapStage != nil {
+		n.snapStage.cleanup()
+		n.snapStage = nil
+	}
+	n.applyMu.Unlock()
 	return n.storage.Close()
 }

@@ -29,6 +29,7 @@ type CommitSegmentRef struct {
 	LastVersion  int64  `json:"last_version"`
 	Count        int    `json:"count"`
 	ContentHash  string `json:"content_hash"`
+	Size         int64  `json:"size,omitempty"`
 }
 
 // ProtectedSnapshotSelector is the single source of truth describing which

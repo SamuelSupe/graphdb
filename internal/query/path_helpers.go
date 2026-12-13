@@ -65,10 +65,6 @@ func maxPathResultsForVersion(version int64, request Request) int {
 	return pathPageResultLimitForVersion(version, request)
 }
 
-func pathPageResultLimit(request Request) int {
-	return pathPageResultLimitForVersion(0, request)
-}
-
 func pathPageResultLimitForVersion(version int64, request Request) int {
 	page := normalizedLimit(request.Limit)
 	if request.Cursor == "" {

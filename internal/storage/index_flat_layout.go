@@ -24,20 +24,8 @@ type parquetIndexLayout struct {
 	EntityPagePackMaxBytes int64
 }
 
-type replicatedIndexLayoutKey struct{}
-
-// ReplicatedIndexLayoutContext pins the writer's policy for this command and
-// its workers, without changing the defaults used by concurrent operations.
-func ReplicatedIndexLayoutContext(ctx context.Context, layout IndexWriteLayout) context.Context {
-	return context.WithValue(ctx, replicatedIndexLayoutKey{}, layout)
-}
-
-func (s *TenantStore) indexLayoutFor(ctx context.Context) parquetIndexLayout {
-	layout := s.parquetIndexLayout
-	if recorded, ok := ctx.Value(replicatedIndexLayoutKey{}).(IndexWriteLayout); ok {
-		layout.IndexWriteLayout = recorded
-	}
-	return layout
+func (s *TenantStore) indexLayoutFor(_ context.Context) parquetIndexLayout {
+	return s.parquetIndexLayout
 }
 
 const flatIndexObjectPrefix = "flat1_"

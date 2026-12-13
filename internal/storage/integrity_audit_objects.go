@@ -76,7 +76,7 @@ func (s *TenantStore) auditSnapshotEntityPage(ctx context.Context, tenantID stri
 	}
 	contentHash := entityPageContentHash(page)
 	report.updateLastCheck(len(page.Entities), contentHash, parquetEntityPageSchemaHash())
-	if page.Version != version || page.Shard != spec.Shard {
+	if page.Version <= 0 || page.Version > version || page.Shard != spec.Shard {
 		report.addIssue("snapshot_entity_page_metadata_mismatch", "error", "snapshot_entity_page", resourceID, spec.Key, "snapshot entity page metadata does not match catalog")
 	}
 	if len(page.Entities) != spec.EntityCount {
@@ -100,7 +100,7 @@ func (s *TenantStore) auditSnapshotEdgeShard(ctx context.Context, tenantID strin
 	}
 	contentHash := edgeShardContentHash(shard)
 	report.updateLastCheck(len(shard.Edges), contentHash, parquetEdgeShardSchemaHash())
-	if shard.Version != version || shard.RelationType != spec.RelationType || shard.Shard != spec.Shard {
+	if shard.Version <= 0 || shard.Version > version || shard.RelationType != spec.RelationType || shard.Shard != spec.Shard {
 		report.addIssue("snapshot_edge_shard_metadata_mismatch", "error", "snapshot_edge_shard", resourceID, spec.Key, "snapshot edge shard metadata does not match catalog")
 	}
 	if len(shard.Edges) != spec.EdgeCount {

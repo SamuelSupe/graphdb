@@ -192,7 +192,12 @@ func (s *TenantStore) putTenantPurgeState(ctx context.Context, tenantID string, 
 	if meta.Exists {
 		condition.IfMatch = meta.ETag
 	}
-	next, err := s.Objects.PutConditional(ctx, s.tenantPurgeTombstoneKey(tenantID), data, condition)
+	var next ObjectMeta
+	if s.writerFenceBound(ctx, tenantID) {
+		next, err = s.putTenantConditional(ctx, tenantID, s.tenantPurgeTombstoneKey(tenantID), data, condition)
+	} else {
+		next, err = s.Objects.PutConditional(ctx, s.tenantPurgeTombstoneKey(tenantID), data, condition)
+	}
 	if err == nil {
 		s.deleteCachedTenantPurgeTombstone(tenantID)
 		if phase == tenantPurgePhaseRunning || phase == tenantPurgePhaseComplete {

@@ -41,30 +41,45 @@ func (s *TenantStore) coordinationMarkerKey() string {
 func (s *TenantStore) EnsureLocalWriterAllowed(ctx context.Context) error {
 	// Guard against split-brain when an s3cas (non-coordinated) writer opens a
 	// prefix actively owned by an embedded/remote/raft coordinator.
-	if FindCoordinatedObjectStore(s.Objects) == nil {
+	cs := FindCoordinatedObjectStore(s.Objects)
+	if cs == nil {
 		if owner, active, err := ActiveCoordOwner(ctx, s.Objects, s.Prefix); err != nil {
 			return fmt.Errorf("check coordinator owner marker: %w", err)
-		} else if active {
+		} else if active && owner.ClusterID != S3CASCoordClusterID {
 			return fmt.Errorf("%w: cannot open prefix %q in s3cas mode while owned by %s coordinator cluster %q (instance=%q)",
 				ErrCoordOwnerConflict, cleanPrefix(s.Prefix), owner.Mode, owner.ClusterID, owner.InstanceID)
 		}
 	}
-	data, err := s.Objects.Get(ctx, s.coordinationMarkerKey())
-	if errors.Is(err, ErrNotFound) {
+	checkMarker := func(store ObjectStore) error {
+		data, err := store.Get(ctx, s.coordinationMarkerKey())
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		marker, err := decodeCoordinationMarker(data)
+		if err != nil {
+			return err
+		}
+		if marker.Backend == "postgres" {
+			return fmt.Errorf("writer is disabled: object prefix is managed by legacy PostgreSQL coordinator namespace %q", marker.Namespace)
+		}
+		if marker.LayoutVersion == packedReceiptMarkerLayoutVersion {
+			return fmt.Errorf("object prefix contains 2.x local packed-receipt marker; use a clean 3.0 object-storage prefix or restore from backup")
+		}
 		return nil
 	}
-	if err != nil {
+	if err := checkMarker(s.Objects); err != nil {
 		return err
 	}
-	marker, err := decodeCoordinationMarker(data)
-	if err != nil {
-		return err
-	}
-	if marker.Backend == "postgres" {
-		return fmt.Errorf("writer is disabled: object prefix is managed by legacy PostgreSQL coordinator namespace %q", marker.Namespace)
-	}
-	if marker.LayoutVersion == packedReceiptMarkerLayoutVersion {
-		return fmt.Errorf("object prefix contains 2.x local packed-receipt marker; use a clean 3.0 object-storage prefix or restore from backup")
+	// In coordinated mode, s.Objects routes coordination/mode.json to coord KV only;
+	// also inspect the underlying S3/blob store so legacy 2.x PostgreSQL / packed-receipt
+	// prefixes cannot bypass the marker guard.
+	if cs != nil && cs.Blobs() != nil {
+		if err := checkMarker(cs.Blobs()); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -77,7 +77,7 @@ func (s *TenantStore) putParquetSecondaryIndexObject(ctx context.Context, key st
 		return err
 	}
 	if _, err := s.Objects.PutConditional(ctx, key, data, PutCondition{IfNoneMatch: true}); err == nil {
-		s.markObjectKeyCached(key)
+		s.recordObjectKeySize(key, int64(len(data)))
 		return nil
 	} else if !errors.Is(err, ErrConflict) {
 		return err
@@ -92,12 +92,12 @@ func (s *TenantStore) putConflictingParquetSecondaryIndexObject(ctx context.Cont
 	}
 	decoded, decodeErr := decodeParquetSecondaryIndex(ctx, existing, tenantID, index.Kind, index.Field, index.Version, index.Unique)
 	if decodeErr == nil && secondaryIndexContentHash(decoded) == secondaryIndexContentHash(index) {
-		s.markObjectKeyCached(key)
+		s.recordObjectKeySize(key, int64(len(existing)))
 		return nil
 	}
 	_, err = s.Objects.PutConditional(ctx, key, data, PutCondition{IfMatch: meta.ETag})
 	if err == nil {
-		s.markObjectKeyCached(key)
+		s.recordObjectKeySize(key, int64(len(data)))
 	}
 	return err
 }
@@ -118,7 +118,11 @@ func (s *TenantStore) parquetSecondaryIndexUnchanged(ctx context.Context, key st
 	if err != nil {
 		return false, nil
 	}
-	return secondaryIndexContentHash(existing) == secondaryIndexContentHash(index), nil
+	if secondaryIndexContentHash(existing) == secondaryIndexContentHash(index) {
+		s.recordObjectKeySize(key, int64(len(data)))
+		return true, nil
+	}
+	return false, nil
 }
 
 func marshalParquetSecondaryIndex(ctx context.Context, index SecondaryIndex) ([]byte, error) {
@@ -395,7 +399,7 @@ func (s *TenantStore) loadParquetSecondaryIndexObjectByObject(ctx context.Contex
 		s.dropCachedIndexObject("secondary_index", tenantID, version, object.Key, object.ContentHash, object.SchemaHash)
 	}
 	if hasRandomAccessObjectStore(s.Objects) && (s.indexCache == nil || s.indexCache.max <= 0) {
-		ctx, reader, err := openParquetDecodeReader(ctx, s.Objects, object.Key)
+		ctx, reader, err := openParquetDecodeReader(withObjectSizeHint(ctx, object.Key, object.Size), s.Objects, object.Key)
 		if errors.Is(err, ErrNotFound) {
 			return SecondaryIndex{}, false, nil
 		}

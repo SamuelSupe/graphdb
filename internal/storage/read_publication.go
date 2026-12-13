@@ -33,23 +33,6 @@ func (s *TenantStore) publishGraph(tenantID string, loaded loadedGraph) {
 	}
 }
 
-// publishGraphIfGeneration fences deferred replication post-commit publications
-// so an earlier cached graph (for example from a pre-restore lease renewal)
-// cannot overwrite ReaderCache after a later restore, purge, or newer commit
-// invalidated the tenant within the same ApplyReplicated transaction.
-func (s *TenantStore) publishGraphIfGeneration(tenantID string, loaded loadedGraph, expectedGen uint64) {
-	publication := s.readPublication(tenantID)
-	publication.mu.Lock()
-	defer publication.mu.Unlock()
-	if publication.generation.Load() != expectedGen {
-		return
-	}
-	publication.generation.Add(1)
-	for _, cache := range s.readerCaches() {
-		cache.publishGraph(tenantID, loaded)
-	}
-}
-
 // Direct file replacement (including restore) invalidates readers before a
 // newly published graph can be installed. This also fences in-flight cache loads.
 func (s *TenantStore) localFileChanged(key string) {
@@ -63,6 +46,9 @@ func (s *TenantStore) localFileChangedWithRemoval(key string, removed bool) {
 func (s *TenantStore) invalidateDirectObjectChange(key string) {
 	s.clearWriterObjectKey(key)
 	s.deleteObjectKeyCached(key)
+	if bc := FindImmutableBlockCache(s.Objects); bc != nil {
+		bc.InvalidateKey(key)
+	}
 	for objects := s.Objects; objects != nil; {
 		if protected, ok := objects.(*ReadProtectedObjectStore); ok {
 			protected.invalidateRead(key)
@@ -77,10 +63,6 @@ func (s *TenantStore) invalidateDirectObjectChange(key string) {
 		}
 		objects = next
 	}
-}
-
-func (s *TenantStore) localFileChangedContext(ctx context.Context, key string) {
-	s.localFileChangedContextWithRemoval(ctx, key, false)
 }
 
 func (s *TenantStore) localFileChangedContextWithRemoval(ctx context.Context, key string, removed bool) {
@@ -154,10 +136,13 @@ func (s *TenantStore) localFileChangedContextWithRemoval(ctx context.Context, ke
 		s.deleteCachedSourcePolicy(tenant)
 	case "indexes/catalog.parquet":
 		s.deleteCachedIndexCatalog(tenant)
+		s.invalidateDeltaOverlayTenant(tenant)
 	case "extensions/v1.1/reverse-index/catalog.json":
 		s.deleteCachedReverseIndexCatalog(tenant)
+		s.invalidateDeltaOverlayTenant(tenant)
 	case "manifest.parquet":
 		s.deleteWriteCache(tenant)
+		s.invalidateDeltaOverlayTenant(tenant)
 	}
 	manifest := name == "manifest.parquet"
 	s.notifyViewFileChanged(tenant, key, name, removed)
@@ -209,6 +194,7 @@ func (s *TenantStore) ResetCaches() {
 	s.lockMu.Unlock()
 
 	s.resetObjectKeyCache()
+	s.invalidateDeltaOverlayTenant("")
 	s.indexCache.clear()
 	s.entityPageCache.clear()
 	s.edgeLookupCache.clear()
@@ -243,6 +229,9 @@ func (s *TenantStore) ResetCaches() {
 	}
 	if cache := FindWriterObjectCache(s.Objects); cache != nil {
 		cache.ClearPrefix("")
+	}
+	if bc := FindImmutableBlockCache(s.Objects); bc != nil {
+		bc.InvalidatePrefix("")
 	}
 	s.viewGenerations.Range(func(_, value any) bool {
 		pub := value.(*readPublicationState)

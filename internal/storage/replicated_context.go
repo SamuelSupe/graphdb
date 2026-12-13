@@ -8,7 +8,6 @@ import (
 	"github.com/SamuelSupe/graphdb/v3/internal/storage/identity"
 )
 
-type legacyTenantScopeKey struct{}
 type legacyIdentityKey struct{}
 type untaggedMergeSemanticsKey struct{}
 type adminAuthorizedKey struct{}
@@ -57,13 +56,8 @@ func commitMergeSemantics(ctx context.Context) int {
 	return graph.MergeSemanticsV1
 }
 
-func LegacyTenantScopeContext(ctx context.Context) context.Context {
-	return context.WithValue(ctx, legacyTenantScopeKey{}, true)
-}
-
-func EnforceTenantScope(ctx context.Context) bool {
-	legacy, _ := ctx.Value(legacyTenantScopeKey{}).(bool)
-	return !legacy
+func EnforceTenantScope(_ context.Context) bool {
+	return true
 }
 
 func hasExplicitMutationTime(ctx context.Context) bool {

@@ -58,6 +58,7 @@ class GraphDBAPIError(Exception):
         detail: Any = None,
         reasons: list[dict] | None = None,
         body: bytes = b"",
+        writer_hint: str = "",
     ) -> None:
         self.status_code = status_code
         self.code = code
@@ -67,6 +68,7 @@ class GraphDBAPIError(Exception):
         self.detail = {} if detail is None else detail
         self.reasons = reasons or []
         self.body = body
+        self.writer_hint = writer_hint
         super().__init__(self._format())
 
     def _format(self) -> str:

@@ -3,7 +3,6 @@ package storage
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,130 +60,6 @@ func (s *TenantStore) GetIngestBatch(ctx context.Context, tenantID string, sourc
 		}
 	}
 	return IngestBatchRecord{}, ErrNotFound
-}
-
-func (s *TenantStore) GetReplicatedIngestReceipt(ctx context.Context, tenant string, generation int64, source, collector, batch string) (IngestBatchRecord, error) {
-	request := IngestRequest{Source: source, CollectorID: collector, BatchID: batch}
-	if ValidateTenantID(tenant) != nil || ValidateIngestStorageIdentifiers(request) != nil {
-		return IngestBatchRecord{}, ErrNotFound
-	}
-	record, _, err := s.loadIngestRecordWithMeta(ctx, s.ingestBatchKey(tenant, source, collector, batch))
-	if err != nil {
-		return IngestBatchRecord{}, err
-	}
-	if record.ReplicatedReceipt == nil || record.ReplicatedReceipt.Generation != generation ||
-		!ingestRecordMatchesBatchIdentity(record, tenant, request) {
-		return IngestBatchRecord{}, ErrNotFound
-	}
-	return record, nil
-}
-
-// ReclaimReplicatedIngestReceipts removes only tenant copies bound to the
-// supplied HA acceptances, as part of the caller's Raft apply.
-func (s *TenantStore) ReclaimReplicatedIngestReceipts(ctx context.Context, receipts []IngestBatchRecord) error {
-	if len(receipts) == 0 {
-		return nil
-	}
-	var keys []string
-	collectors := make(map[string]struct{})
-	for _, record := range receipts {
-		tenant, request, receipt := record.TenantID, record.Request, record.ReplicatedReceipt
-		if receipt == nil || ValidateTenantID(tenant) != nil || ValidateIngestStorageIdentifiers(request) != nil {
-			return ErrInvalidArgument
-		}
-		candidates := []string{s.ingestBatchKey(tenant, request.Source, request.CollectorID, request.BatchID)}
-		if request.IdempotencyKey != "" && request.IdempotencyKey != request.BatchID {
-			candidates = append(candidates, s.ingestIdempotencyKey(tenant, request.Source, request.CollectorID, request.IdempotencyKey))
-		}
-		for _, key := range candidates {
-			stored, _, err := s.loadIngestRecordWithMeta(ctx, key)
-			if errors.Is(err, ErrNotFound) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			binding := stored.ReplicatedReceipt
-			if binding != nil && binding.Generation == receipt.Generation && binding.Index == receipt.Index && binding.Epoch == receipt.Epoch && binding.Digest == receipt.Digest &&
-				ingestRecordMatchesBatchIdentity(stored, tenant, request) && stored.Request.IdempotencyKey == request.IdempotencyKey {
-				keys = append(keys, key)
-				if !s.MaterializeCollectorStatus {
-					collectors[s.collectorStatusKey(tenant, request.Source, request.CollectorID)] = struct{}{}
-				}
-			}
-		}
-	}
-	for _, key := range keys {
-		if err := s.Objects.Delete(ctx, key); err != nil {
-			return err
-		}
-	}
-	for key := range collectors {
-		s.deleteCachedCollectorStatus(key)
-	}
-	return nil
-}
-
-// BindReplicatedIngestReceipt checks that a legacy Parquet record can replace
-// the original terminal control record without changing the receipt.
-func (s *TenantStore) BindReplicatedIngestReceipt(ctx context.Context, desired IngestBatchRecord, reclaimedBytes int64, publish bool) (bool, error) {
-	if desired.ReplicatedReceipt == nil || desired.Result.SkipReason == IngestSkipReasonIdempotentReplay {
-		return false, nil
-	}
-	key := s.ingestBatchKey(desired.TenantID, desired.Request.Source, desired.Request.CollectorID, desired.Request.BatchID)
-	raw, meta, err := s.Objects.GetWithMeta(ctx, key)
-	if errors.Is(err, ErrNotFound) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	stored, err := decodeParquetIngestRecord(ctx, raw)
-	if err != nil {
-		return false, err
-	}
-	if !ingestRecordMatchesBatchIdentity(stored, desired.TenantID, desired.Request) ||
-		!stored.StartedAt.Equal(desired.StartedAt) || !stored.FinishedAt.Equal(desired.FinishedAt) {
-		return false, nil
-	}
-	request, err := json.Marshal(stored.Request)
-	if err != nil {
-		return false, err
-	}
-	if fmt.Sprintf("%x", sha256.Sum256(request)) != desired.ReplicatedReceipt.Digest {
-		return false, nil
-	}
-	desired.Request = stored.Request
-	if !ingestRecordSameResult(stored, desired) {
-		return false, nil
-	}
-	if stored.ReplicatedReceipt != nil {
-		return *stored.ReplicatedReceipt == *desired.ReplicatedReceipt, nil
-	}
-	stored.ReplicatedReceipt = desired.ReplicatedReceipt
-	data, err := marshalParquetIngestRecord(ctx, stored)
-	if err != nil {
-		return false, err
-	}
-	if int64(len(data)-len(raw)) > reclaimedBytes {
-		return false, nil
-	}
-	if publish {
-		if _, err := s.Objects.PutConditional(ctx, key, data, PutCondition{IfMatch: meta.ETag}); err != nil {
-			return false, err
-		}
-		s.markObjectKeyCached(key)
-	}
-	return true, nil
-}
-
-// LookupIngestReplay finds a terminal receipt for a prepared request and checks
-// that any matching batch or idempotency identity still refers to its content.
-func (s *TenantStore) LookupIngestReplay(ctx context.Context, tenantID string, request IngestRequest) (IngestBatchRecord, bool, error) {
-	if err := ValidateTenantID(tenantID); err != nil {
-		return IngestBatchRecord{}, false, err
-	}
-	return s.loadIngestRecord(ctx, tenantID, request)
 }
 
 func (s *TenantStore) loadIngestRecord(ctx context.Context, tenantID string, request IngestRequest) (IngestBatchRecord, bool, error) {

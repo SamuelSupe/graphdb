@@ -118,7 +118,8 @@ func (s *entityPageVisitSession) skipPage(ctx context.Context, spec EntityPageSp
 		var scan parquetEntityCandidateScan
 		var err error
 		if len(loaded.data) == 0 {
-			decodeCtx, reader, openErr := openParquetDecodeReader(ctx, s.store.Objects, key)
+			obj, _ := firstIndexObject(spec.Objects, "page", IndexObject{Key: key})
+			decodeCtx, reader, openErr := openParquetDecodeReader(withObjectSizeHint(ctx, key, obj.Size), s.store.Objects, key)
 			if openErr != nil {
 				return false, false, openErr
 			}

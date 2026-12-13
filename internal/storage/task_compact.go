@@ -8,6 +8,7 @@ import (
 )
 
 func (s *TenantStore) compactTask(ctx context.Context, task Task) (map[string]any, string, error) {
+	defer s.pinWriterLease(task.TenantID)()
 	total := taskProgressTotal(task.Type)
 	boundCtx, err := s.acquireAndBindWriterFence(ctx, task.TenantID)
 	if err != nil {

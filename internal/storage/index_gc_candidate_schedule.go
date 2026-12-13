@@ -26,6 +26,7 @@ type indexGCCandidate struct {
 	serial                uint64
 	incarnation           uint64
 	bytes                 int
+	retiredAt             time.Time
 	publicationGeneration uint64
 	readGeneration        uint64
 	retry                 bool
@@ -93,6 +94,9 @@ func (q *indexGCCandidateQueue) addLocked(tenant, key string) {
 			// An error is still an error after a new publication: preserve its
 			// backoff, but invalidate any older acknowledgement of this hint.
 			entry.candidate.serial = q.serial
+			if entry.candidate.retiredAt.IsZero() {
+				entry.candidate.retiredAt = time.Now().UTC()
+			}
 			if entry.ready == nil && entry.reason == indexGCRetryError {
 				heap.Fix(&t.deadlines, entry.deadlineIndex)
 				return
@@ -117,7 +121,7 @@ func (q *indexGCCandidateQueue) addLocked(tenant, key string) {
 		q.tenants[strings.Clone(tenant)] = t
 	}
 	e := &indexGCCandidateEntry{
-		candidate:     indexGCCandidate{key: strings.Clone(key), serial: q.serial, incarnation: q.serial, bytes: cost},
+		candidate:     indexGCCandidate{key: strings.Clone(key), serial: q.serial, incarnation: q.serial, bytes: cost, retiredAt: time.Now().UTC()},
 		deadlineIndex: -1, versionIndex: -1,
 	}
 	t.keys[e.candidate.key] = e

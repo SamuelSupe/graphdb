@@ -173,6 +173,7 @@ func (s *TenantStore) prepareCommitSegment(
 		ref: CommitSegmentRef{
 			Key: key, Codec: commitSegmentCodecParquet, FirstVersion: first,
 			LastVersion: last, Count: len(items), ContentHash: hash,
+			Size: int64(len(data)),
 		},
 		data: data,
 	}, nil
@@ -203,7 +204,7 @@ func (s *TenantStore) loadCommitSegment(ctx context.Context, tenantID string, re
 	if err := s.validateTenantObjectKey(tenantID, ref.Key); err != nil {
 		return nil, err
 	}
-	data, err := s.Objects.Get(ctx, ref.Key)
+	data, err := s.Objects.Get(withObjectSizeHint(ctx, ref.Key, ref.Size), ref.Key)
 	if err != nil {
 		return nil, err
 	}
@@ -358,7 +359,9 @@ func commitSegmentsEqual(left []CommitSegmentRef, right []CommitSegmentRef) bool
 		return false
 	}
 	for i := range left {
-		if left[i] != right[i] {
+		a, b := left[i], right[i]
+		a.Size, b.Size = 0, 0
+		if a != b {
 			return false
 		}
 	}

@@ -28,6 +28,7 @@ type FSMCommand struct {
 	Key            string
 	Namespace      string
 	OwnerID        string
+	OwnerEndpoint  string
 	Token          string
 	GeneratedToken string
 	Value          []byte
@@ -66,12 +67,18 @@ func EncodeFSMCommand(c FSMCommand) []byte {
 		w.Str(c.OwnerID)
 		w.Str(c.GeneratedToken)
 		w.U64(uint64(c.TTL))
+		if c.OwnerEndpoint != "" {
+			w.Str(c.OwnerEndpoint)
+		}
 	case FSMOpRenewLease:
 		w.Str(c.Namespace)
 		w.Str(c.OwnerID)
 		w.Str(c.Token)
 		w.U64(uint64(c.Epoch))
 		w.U64(uint64(c.TTL))
+		if c.OwnerEndpoint != "" {
+			w.Str(c.OwnerEndpoint)
+		}
 	case FSMOpReleaseLease:
 		w.Str(c.Namespace)
 		w.Str(c.OwnerID)
@@ -96,8 +103,14 @@ func DecodeFSMCommand(raw []byte) (FSMCommand, error) {
 		c.Key = r.Str()
 	case FSMOpAcquireLease:
 		c.Namespace, c.OwnerID, c.GeneratedToken, c.TTL = r.Str(), r.Str(), r.Str(), time.Duration(int64(r.U64()))
+		if r.Err == nil && r.Pos < len(r.B) {
+			c.OwnerEndpoint = r.Str()
+		}
 	case FSMOpRenewLease:
 		c.Namespace, c.OwnerID, c.Token, c.Epoch, c.TTL = r.Str(), r.Str(), r.Str(), int64(r.U64()), time.Duration(int64(r.U64()))
+		if r.Err == nil && r.Pos < len(r.B) {
+			c.OwnerEndpoint = r.Str()
+		}
 	case FSMOpReleaseLease:
 		c.Namespace, c.OwnerID, c.Token, c.Epoch = r.Str(), r.Str(), r.Str(), int64(r.U64())
 	case FSMOpEnsureMinEpoch:
@@ -121,9 +134,9 @@ func (e *Engine) applyFSMLocked(cmd FSMCommand, emitWatch bool) FSMResult {
 	case FSMOpDeleteExpired:
 		req = commitReq{kind: cmdDeleteExpired, key: cmd.Key}
 	case FSMOpAcquireLease:
-		req = commitReq{kind: cmdAcquireLease, ns: cmd.Namespace, owner: cmd.OwnerID, genToken: cmd.GeneratedToken, ttl: cmd.TTL}
+		req = commitReq{kind: cmdAcquireLease, ns: cmd.Namespace, owner: cmd.OwnerID, ownerEndpoint: cmd.OwnerEndpoint, genToken: cmd.GeneratedToken, ttl: cmd.TTL}
 	case FSMOpRenewLease:
-		req = commitReq{kind: cmdRenewLease, ns: cmd.Namespace, owner: cmd.OwnerID, token: cmd.Token, epoch: cmd.Epoch, ttl: cmd.TTL}
+		req = commitReq{kind: cmdRenewLease, ns: cmd.Namespace, owner: cmd.OwnerID, ownerEndpoint: cmd.OwnerEndpoint, token: cmd.Token, epoch: cmd.Epoch, ttl: cmd.TTL}
 	case FSMOpReleaseLease:
 		req = commitReq{kind: cmdReleaseLease, ns: cmd.Namespace, owner: cmd.OwnerID, token: cmd.Token, epoch: cmd.Epoch}
 	case FSMOpEnsureMinEpoch:
@@ -208,6 +221,19 @@ func (e *Engine) RestoreSnapshot(data []byte) error {
 func (e *Engine) CloseAllWatchers() {
 	e.mu.Lock()
 	e.closeWatchersLocked()
+	e.mu.Unlock()
+}
+
+// CloseLeaderOnlyWatchers closes only strict leader-only watchers on step-down
+// while allowing healthy follower-watch subscribers to continue streaming.
+func (e *Engine) CloseLeaderOnlyWatchers() {
+	e.mu.Lock()
+	for id, sub := range e.watchers {
+		if sub.leaderOnly {
+			delete(e.watchers, id)
+			sub.close()
+		}
+	}
 	e.mu.Unlock()
 }
 

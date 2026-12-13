@@ -100,10 +100,3 @@ func findCommand(name string) (commandSpec, bool) {
 	}
 	return commandSpec{}, false
 }
-
-func (c commandSpec) mayWrite(mode string) bool {
-	if c.kind == commandServe {
-		return mode == "all" || mode == "writer"
-	}
-	return c.mutation
-}

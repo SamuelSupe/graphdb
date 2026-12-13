@@ -113,7 +113,7 @@ func (s *TenantStore) putParquetEntityPageObject(ctx context.Context, key string
 	}
 	meta, err := s.Objects.PutConditional(ctx, key, data, PutCondition{IfNoneMatch: true})
 	if err == nil {
-		s.markObjectKeyCached(key)
+		s.recordObjectKeySize(key, int64(len(data)))
 	}
 	if errors.Is(err, ErrConflict) {
 		meta, err = s.putConflictingParquetEntityPageObject(ctx, key, tenantID, page, data)
@@ -130,12 +130,12 @@ func (s *TenantStore) putConflictingParquetEntityPageObject(ctx context.Context,
 	}
 	decoded, decodeErr := decodeParquetEntityPage(ctx, existing, tenantID, page.Shard, page.Version)
 	if decodeErr == nil && entityPageContentHash(decoded) == entityPageContentHash(page) {
-		s.markObjectKeyCached(key)
+		s.recordObjectKeySize(key, int64(len(existing)))
 		return meta, nil
 	}
 	nextMeta, err := s.Objects.PutConditional(ctx, key, data, PutCondition{IfMatch: meta.ETag})
 	if err == nil {
-		s.markObjectKeyCached(key)
+		s.recordObjectKeySize(key, int64(len(data)))
 	}
 	return nextMeta, err
 }
@@ -158,6 +158,7 @@ func (s *TenantStore) existingParquetEntityPageMeta(ctx context.Context, key str
 	}
 	pageHash := entityPageContentHash(page)
 	if entityPageContentHash(existing) == pageHash {
+		s.recordObjectKeySize(key, int64(len(data)))
 		s.putCachedEntityPage(tenantID, page.Version, key, pageHash, parquetEntityPageSchemaHash(), existing, meta.ETag)
 		return meta, true, nil
 	}
@@ -201,6 +202,7 @@ func (s *TenantStore) existingParquetEntityPagePackMeta(ctx context.Context, key
 			return meta, false, nil
 		}
 	}
+	s.recordObjectKeySize(key, int64(len(data)))
 	return meta, true, nil
 }
 

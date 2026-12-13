@@ -192,7 +192,9 @@ func (s *TenantStore) buildIncrementalEdgeShardsFor(ctx context.Context, tenantI
 						next.Key = s.indexLayoutFor(ctx).parquetEdgeShardVersionKey(tenantID, version, relationType, objectID)
 					}
 					if ranged && object.ContentHash == next.ContentHash && object.SchemaHash == next.SchemaHash {
+						role := next.Role
 						next = object
+						next.Role = role
 					} else {
 						shards = append(shards, part)
 					}

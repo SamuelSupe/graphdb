@@ -62,11 +62,13 @@ type Config struct {
 }
 
 type watchSubscriber struct {
-	id     uint64
-	prefix string
-	ch     chan coord.WatchEvent
-	done   chan struct{}
-	closed atomic.Bool
+	id         uint64
+	prefix     string
+	leaderOnly bool
+	lastRev    uint64
+	ch         chan coord.WatchEvent
+	done       chan struct{}
+	closed     atomic.Bool
 }
 
 func (s *watchSubscriber) close() {
@@ -93,6 +95,7 @@ type commitReq struct {
 	ctx              context.Context
 	kind             cmdKind
 	key, ns, owner   string
+	ownerEndpoint    string
 	token, genToken  string
 	value            []byte
 	ttl              time.Duration
@@ -502,7 +505,7 @@ func (e *Engine) AcquireLease(ctx context.Context, ns, owner string, ttl time.Du
 	if ns == "" || owner == "" || ttl <= 0 {
 		return coord.Lease{}, fmt.Errorf("coord: lease namespace, ownerID, and ttl > 0 are required")
 	}
-	req := commitReq{ctx: ctx, kind: cmdAcquireLease, ns: ns, owner: owner, ttl: ttl}
+	req := commitReq{ctx: ctx, kind: cmdAcquireLease, ns: ns, owner: owner, ownerEndpoint: coord.LeaseOwnerEndpointFromContext(ctx), ttl: ttl}
 	return req.outLease, e.submit(ctx, &req)
 }
 
@@ -513,7 +516,7 @@ func (e *Engine) RenewLease(ctx context.Context, ns, owner, tok string, epoch in
 	if ttl <= 0 {
 		return coord.Lease{}, fmt.Errorf("coord: lease ttl must be > 0")
 	}
-	req := commitReq{ctx: ctx, kind: cmdRenewLease, ns: ns, owner: owner, token: tok, epoch: epoch, ttl: ttl}
+	req := commitReq{ctx: ctx, kind: cmdRenewLease, ns: ns, owner: owner, ownerEndpoint: coord.LeaseOwnerEndpointFromContext(ctx), token: tok, epoch: epoch, ttl: ttl}
 	return req.outLease, e.submit(ctx, &req)
 }
 
@@ -659,7 +662,8 @@ func (e *Engine) commitLoop() {
 		e.pendingBatch = nil
 		e.inboxMu.Unlock()
 
-		walBuf, records, committed = walBuf[:0], records[:0], committed[:0]
+		var staged []*commitReq
+		walBuf, records, committed, staged = walBuf[:0], records[:0], committed[:0], staged[:0]
 		now := e.now()
 		ov.reset(e.revision, len(b.reqs) == 1)
 		for _, req := range b.reqs {
@@ -669,8 +673,8 @@ func (e *Engine) commitLoop() {
 			}
 			if req.kind == cmdCompactPrepare {
 				if len(walBuf) > 0 {
-					e.flushAndApply(walBuf, records, committed)
-					walBuf, records, committed = walBuf[:0], records[:0], committed[:0]
+					e.flushAndApply(walBuf, records, committed, staged)
+					walBuf, records, committed, staged = walBuf[:0], records[:0], committed[:0], staged[:0]
 					ov.reset(e.revision, false)
 				}
 				sealed, err := e.wal.RotateOnly()
@@ -704,6 +708,12 @@ func (e *Engine) commitLoop() {
 			}
 			rec, mutated := e.stageReq(&ov, req, now)
 			if !mutated {
+				// Track requests evaluated against the speculative batch overlay so
+				// a subsequent WAL WriteBatch failure cannot leave them with phantom
+				// success/conflict outcomes derived from rolled-back mutations.
+				if len(committed) > 0 {
+					staged = append(staged, req)
+				}
 				continue
 			}
 			var err error
@@ -739,15 +749,18 @@ func (e *Engine) commitLoop() {
 			committed = append(committed, req)
 		}
 		if len(walBuf) > 0 {
-			e.flushAndApply(walBuf, records, committed)
+			e.flushAndApply(walBuf, records, committed, staged)
 		}
 		close(b.done)
 	}
 }
 
-func (e *Engine) flushAndApply(walBuf []byte, records []walRecord, reqs []*commitReq) {
+func (e *Engine) flushAndApply(walBuf []byte, records []walRecord, reqs []*commitReq, nonMutated []*commitReq) {
 	if err := e.wal.WriteBatch(walBuf); err != nil {
 		for _, req := range reqs {
+			req.err = err
+		}
+		for _, req := range nonMutated {
 			req.err = err
 		}
 		return
@@ -880,6 +893,9 @@ func (e *Engine) stageReq(ov *batchOverlay, req *commitReq, now time.Time) (walR
 		next := cur
 		if hasCur && cur.Active(now) && cur.OwnerID == req.owner {
 			next.UpdatedAt, next.ExpiresAt = now, now.Add(req.ttl)
+			if req.ownerEndpoint != "" {
+				next.OwnerEndpoint = req.ownerEndpoint
+			}
 			maxEp = max(maxEp, next.FenceEpoch)
 		} else {
 			tok := req.genToken
@@ -891,7 +907,7 @@ func (e *Engine) stageReq(ov *batchOverlay, req *commitReq, now time.Time) (walR
 				}
 			}
 			maxEp = max(maxEp, cur.FenceEpoch) + 1
-			next = coord.Lease{Namespace: req.ns, OwnerID: req.owner, FenceToken: tok, FenceEpoch: maxEp, ExpiresAt: now.Add(req.ttl), UpdatedAt: now}
+			next = coord.Lease{Namespace: req.ns, OwnerID: req.owner, OwnerEndpoint: req.ownerEndpoint, FenceToken: tok, FenceEpoch: maxEp, ExpiresAt: now.Add(req.ttl), UpdatedAt: now}
 		}
 		req.outLease = next
 		return ov.stageLease(next, maxEp), true
@@ -903,6 +919,9 @@ func (e *Engine) stageReq(ov *batchOverlay, req *commitReq, now time.Time) (walR
 			return walRecord{}, false
 		}
 		cur.UpdatedAt, cur.ExpiresAt = now, now.Add(req.ttl)
+		if req.ownerEndpoint != "" {
+			cur.OwnerEndpoint = req.ownerEndpoint
+		}
 		req.outLease = cur
 		return ov.stageLease(cur, max(ov.getMaxEpoch(req.ns), cur.FenceEpoch)), true
 
@@ -1006,7 +1025,13 @@ func (e *Engine) Watch(ctx context.Context, prefix string, sinceRevision uint64)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	sub := &watchSubscriber{prefix: prefix, ch: make(chan coord.WatchEvent, defaultWatchChannelBuffer), done: make(chan struct{})}
+	sub := &watchSubscriber{
+		prefix:     prefix,
+		leaderOnly: !coord.AllowFollowerWatchFromContext(ctx),
+		lastRev:    sinceRevision,
+		ch:         make(chan coord.WatchEvent, defaultWatchChannelBuffer),
+		done:       make(chan struct{}),
+	}
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
@@ -1023,6 +1048,7 @@ func (e *Engine) Watch(ctx context.Context, prefix string, sinceRevision uint64)
 		if ev.Revision <= sinceRevision || (prefix != "" && !strings.HasPrefix(ev.Entry.Key, prefix)) {
 			continue
 		}
+		sub.lastRev = max(sub.lastRev, ev.Revision)
 		select {
 		case sub.ch <- ev:
 		default:
@@ -1056,16 +1082,30 @@ func (e *Engine) publishWatchLocked(ev coord.WatchEvent, notifyWatchers bool) {
 		e.watchHead = (e.watchHead + 1) % watchRingSize
 	}
 	if !notifyWatchers {
+		// If any live watchers remain registered while applying in follower mode
+		// (e.g. async step-down CloseAllWatchers hasn't executed yet), close them
+		// immediately under e.mu so no watcher can silently skip an applied revision
+		// if this node regains leadership later.
+		if len(e.watchers) > 0 {
+			for id, sub := range e.watchers {
+				delete(e.watchers, id)
+				sub.close()
+			}
+		}
 		return
 	}
 	for id, sub := range e.watchers {
 		if sub.prefix != "" && !strings.HasPrefix(ev.Entry.Key, sub.prefix) {
 			continue
 		}
+		if ev.Revision > 0 && ev.Revision <= sub.lastRev {
+			continue
+		}
 		if sub.closed.Load() {
 			delete(e.watchers, id)
 			continue
 		}
+		sub.lastRev = max(sub.lastRev, ev.Revision)
 		select {
 		case sub.ch <- ev:
 		default:

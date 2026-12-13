@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -17,6 +19,7 @@ import (
 	"github.com/SamuelSupe/graphdb/v3/internal/coord"
 	"github.com/SamuelSupe/graphdb/v3/internal/coord/engine"
 	coordraft "github.com/SamuelSupe/graphdb/v3/internal/coord/raft"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/identity"
 )
 
 const (
@@ -34,15 +37,16 @@ type CoordRebuildOptions struct {
 }
 
 type CoordRebuildTenantSummary struct {
-	TenantID          string `json:"tenant_id"`
-	Version           int64  `json:"version"`
-	ManifestArchive   string `json:"manifest_archive"`
-	CatalogRestored   string `json:"catalog_restored,omitempty"`
-	MetadataRestored  string `json:"metadata_restored,omitempty"`
-	ControlKeysLoaded int    `json:"control_keys_loaded,omitempty"`
-	ObservedMaxEpoch  int64  `json:"observed_max_epoch"`
-	NewFenceEpoch     int64  `json:"new_fence_epoch"`
-	SkippedInvalid    int    `json:"skipped_invalid_manifests,omitempty"`
+	TenantID          string    `json:"tenant_id"`
+	Version           int64     `json:"version"`
+	UpdatedAt         time.Time `json:"updated_at,omitempty"`
+	ManifestArchive   string    `json:"manifest_archive"`
+	CatalogRestored   string    `json:"catalog_restored,omitempty"`
+	MetadataRestored  string    `json:"metadata_restored,omitempty"`
+	ControlKeysLoaded int       `json:"control_keys_loaded,omitempty"`
+	ObservedMaxEpoch  int64     `json:"observed_max_epoch"`
+	NewFenceEpoch     int64     `json:"new_fence_epoch"`
+	SkippedInvalid    int       `json:"skipped_invalid_manifests,omitempty"`
 }
 
 type CoordRebuildReport struct {
@@ -67,6 +71,16 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 	if !opts.DryRun && strings.TrimSpace(opts.DataDir) == "" {
 		return CoordRebuildReport{}, fmt.Errorf("coord rebuild: DataDir is required unless DryRun is enabled")
 	}
+	if !opts.DryRun {
+		if err := os.MkdirAll(opts.DataDir, 0o755); err != nil {
+			return CoordRebuildReport{}, err
+		}
+		dirLock, err := coord.AcquireDirLock(filepath.Join(opts.DataDir, "LOCK"))
+		if err != nil {
+			return CoordRebuildReport{}, fmt.Errorf("coord rebuild: %w", err)
+		}
+		defer func() { _ = dirLock.Close() }()
+	}
 	threshold := opts.BlobThresholdBytes
 	if threshold <= 0 {
 		threshold = defaultCoordBlobThresholdBytes
@@ -78,7 +92,9 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 	leases := make(map[string]coord.Lease)
 	maxEpochs := make(map[string]int64)
 	discoveredTenants := make(map[string]struct{})
+	dryRunSpilled := make(map[string][]byte)
 	var rev uint64
+	var baseSnapshotRev uint64
 
 	if !opts.IgnoreCoordSnapshots {
 		snapItems, err := opts.Blobs.List(ctx, engine.S3SnapshotPrefix(prefix))
@@ -112,22 +128,51 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 				maxEpochs[ns] = max(maxEpochs[ns], ep)
 			}
 			rev = max(rev, decoded.Revision)
+			baseSnapshotRev = decoded.Revision
 			report.BaseCoordSnapshot = bestSnap
 		}
 	}
 
-	putEntry := func(objKey string, data []byte, archiveKey string, srcRev uint64) error {
+	resolveEntryValue := func(entry coord.Entry) ([]byte, error) {
+		raw := entry.Value
+		if ptr, isPtr, err := decodeBlobPointer(raw); err == nil && isPtr && ptr.BlobKey != "" {
+			if opts.DryRun {
+				if local, ok := dryRunSpilled[ptr.BlobKey]; ok {
+					return local, nil
+				}
+			}
+			spilled, getErr := opts.Blobs.Get(ctx, ptr.BlobKey)
+			if getErr != nil {
+				return nil, getErr
+			}
+			return spilled, nil
+		}
+		return raw, nil
+	}
+
+	putEntry := func(objKey string, data []byte, srcRev uint64) error {
 		val := data
 		if int64(len(data)) > threshold {
 			sum := sha256.Sum256(data)
 			hashHex := hex.EncodeToString(sum[:])
-			blobKey := archiveKey
-			if blobKey == "" {
-				blobKey = path.Join(prefix, "coord", "blobs", hashHex+".bin")
-				if !opts.DryRun {
-					if err := opts.Blobs.Put(ctx, blobKey, data); err != nil {
-						return err
-					}
+			var nonce [8]byte
+			_, _ = rand.Read(nonce[:])
+			// Always spill oversized entries to GC-tracked coord/blobs/ (or
+			// timestamped WAL checkpoint blobs), NEVER reusing archive keys
+			// which control-archive GC prunes independently (P0-R7-8).
+			rel := objKey
+			if prefix != "" && strings.HasPrefix(objKey, prefix+"/") {
+				rel = strings.TrimPrefix(objKey, prefix+"/")
+			}
+			blobKey := path.Join(prefix, "coord", "blobs", hashHex+"-"+hex.EncodeToString(nonce[:])+".bin")
+			if strings.HasPrefix(rel, "wal/writers/") && strings.HasSuffix(rel, "/"+ingestWALCheckpointObject) {
+				blobKey = path.Join(path.Dir(objKey), "checkpoints", fmt.Sprintf("%020d-%s-%s.wal", time.Now().UTC().UnixNano(), hashHex[:16], hex.EncodeToString(nonce[:4])))
+			}
+			if opts.DryRun {
+				dryRunSpilled[blobKey] = append([]byte(nil), data...)
+			} else {
+				if err := opts.Blobs.Put(ctx, blobKey, data); err != nil {
+					return err
 				}
 			}
 			var err error
@@ -135,9 +180,18 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 				return err
 			}
 		}
-		rev = max(rev+1, srcRev)
+		var entryRev uint64
+		if srcRev > 0 {
+			entryRev = srcRev
+			if srcRev > rev {
+				rev = srcRev
+			}
+		} else {
+			rev++
+			entryRev = rev
+		}
 		kvKey := coordKVKey(objKey)
-		entriesByKey[kvKey] = coord.Entry{Key: kvKey, Value: val, Revision: rev, CreatedAt: now, UpdatedAt: now}
+		entriesByKey[kvKey] = coord.Entry{Key: kvKey, Value: val, Revision: entryRev, CreatedAt: now, UpdatedAt: now}
 		return nil
 	}
 
@@ -150,26 +204,31 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 	for _, id := range foundIDs {
 		discoveredTenants[id] = struct{}{}
 	}
-	tenantIDs := make([]string, 0, len(discoveredTenants))
-	for id := range discoveredTenants {
-		tenantIDs = append(tenantIDs, id)
-	}
-	sort.Strings(tenantIDs)
 
-	// Recover root control-plane archives (control/tenant-purges/*, control/tenant-generations/*, coordination/mode.json).
+	// Recover root control-plane archives (control/tenant-purges/*, control/tenant-generations/*, coordination/mode.json)
+	// BEFORE finalizing tenantIDs so cleanly purged tenants with empty S3 subtrees are
+	// discovered from their root purge tombstones and receive FenceEpoch bumps (P1-R7-12).
 	rootArchPrefix := path.Join(prefix, controlArchivesDirName, rootControlArchivesSubdir) + "/"
 	rootInfos, err := opts.Blobs.List(ctx, rootArchPrefix)
 	if err != nil {
 		return report, fmt.Errorf("coord rebuild: list root control archives: %w", err)
 	}
 	type ctrlArch struct {
-		key     string
-		rev     uint64
-		deleted bool
+		key        string
+		rev        uint64
+		deleted    bool
+		inlineData []byte
+		hasInline  bool
 	}
 	latestRoot := make(map[string]ctrlArch)
 	for _, info := range rootInfos {
 		if relPath, aRev, del, ok := parseControlArchiveEntry(strings.TrimPrefix(info.Key, rootArchPrefix)); ok {
+			// Never replay control archives at or below baseSnapshotRev: keys deleted
+			// before baseSnapshotRev are already absent from the base snapshot and
+			// replaying older puts would resurrect zombie keys (Bug #187).
+			if baseSnapshotRev > 0 && aRev <= baseSnapshotRev {
+				continue
+			}
 			if prev, exists := latestRoot[relPath]; !exists || aRev > prev.rev || (aRev == prev.rev && info.Key > prev.key) {
 				latestRoot[relPath] = ctrlArch{key: info.Key, rev: aRev, deleted: del}
 			}
@@ -184,7 +243,7 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 		arch := latestRoot[relPath]
 		objKey := path.Join(prefix, relPath)
 		kvKey := coordKVKey(objKey)
-		if baseEntry, ok := entriesByKey[kvKey]; ok && baseEntry.Revision > arch.rev {
+		if baseEntry, ok := entriesByKey[kvKey]; ok && (baseEntry.Revision > arch.rev || (!arch.deleted && baseEntry.Revision == arch.rev)) {
 			continue
 		}
 		if arch.deleted {
@@ -199,10 +258,80 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 		if err != nil {
 			return report, fmt.Errorf("coord rebuild: read root control archive %q: %w", arch.key, err)
 		}
-		if err := putEntry(objKey, raw, arch.key, arch.rev); err != nil {
+		if err := putEntry(objKey, raw, arch.rev); err != nil {
 			return report, err
 		}
 	}
+
+	purgesKVPrefix := coordKVKey(path.Join(prefix, "control", "tenant-purges") + "/")
+	for k, e := range entriesByKey {
+		if !strings.HasPrefix(k, purgesKVPrefix) {
+			continue
+		}
+		if rawPurge, err := resolveEntryValue(e); err == nil {
+			if pm, err := decodeParquetTenantMetadata(ctx, rawPurge); err == nil && pm.TenantID != "" && ValidateTenantID(pm.TenantID) == nil {
+				discoveredTenants[pm.TenantID] = struct{}{}
+			}
+		}
+	}
+
+	type bundledTenantEntry struct {
+		rev     uint64
+		deleted bool
+		data    []byte
+	}
+	bundledByTenant := make(map[string]map[string]bundledTenantEntry)
+	bundlePrefix := path.Join(prefix, controlArchivesDirName, controlArchiveBundlesSubdir) + "/"
+	bundleItems, err := opts.Blobs.List(ctx, bundlePrefix)
+	if err != nil {
+		return report, fmt.Errorf("coord rebuild: list control archive bundles: %w", err)
+	}
+	sort.Slice(bundleItems, func(i, j int) bool { return bundleItems[i].Key < bundleItems[j].Key })
+	tenantsObjPrefix := path.Join(prefix, "tenants") + "/"
+	for _, bInfo := range bundleItems {
+		if maxRev, ok := parseControlArchiveBundleMaxRev(path.Base(bInfo.Key)); ok && baseSnapshotRev > 0 && maxRev <= baseSnapshotRev {
+			continue
+		}
+		rawBundle, bErr := opts.Blobs.Get(ctx, bInfo.Key)
+		if errors.Is(bErr, ErrNotFound) {
+			// Concurrently GC'd archive bundle: skip gracefully like individual archives.
+			continue
+		}
+		if bErr != nil {
+			return report, fmt.Errorf("coord rebuild: read control archive bundle %q: %w", bInfo.Key, bErr)
+		}
+		entries, decErr := decodeControlArchiveBundle(rawBundle)
+		if decErr != nil {
+			return report, fmt.Errorf("coord rebuild: decode control archive bundle %q: %w", bInfo.Key, decErr)
+		}
+		for _, ent := range entries {
+			if baseSnapshotRev > 0 && ent.Rev <= baseSnapshotRev {
+				continue
+			}
+			if !strings.HasPrefix(ent.ObjectKey, tenantsObjPrefix) {
+				continue
+			}
+			tid, rest, ok := strings.Cut(strings.TrimPrefix(ent.ObjectKey, tenantsObjPrefix), "/")
+			if !ok || tid == "" || rest == "" || ValidateTenantID(tid) != nil {
+				continue
+			}
+			discoveredTenants[tid] = struct{}{}
+			byRest := bundledByTenant[tid]
+			if byRest == nil {
+				byRest = make(map[string]bundledTenantEntry)
+				bundledByTenant[tid] = byRest
+			}
+			if prev, exists := byRest[rest]; !exists || ent.Rev > prev.rev || (ent.Rev == prev.rev && ent.Deleted) {
+				byRest[rest] = bundledTenantEntry{rev: ent.Rev, deleted: ent.Deleted, data: ent.Data}
+			}
+		}
+	}
+
+	tenantIDs := make([]string, 0, len(discoveredTenants))
+	for id := range discoveredTenants {
+		tenantIDs = append(tenantIDs, id)
+	}
+	sort.Strings(tenantIDs)
 
 	var recoveredTenants []string
 	bumpedNamespaces := make(map[string]bool)
@@ -211,6 +340,55 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 			return report, err
 		}
 		tenantRoot := path.Join(prefix, "tenants", tenantID)
+		tenantKVPrefix := coordKVKey(tenantRoot) + "/"
+
+		// Inspect authoritative root purge tombstone restored from control-archives/_root/
+		// BEFORE overlaying per-tenant archives. Only when a purge tombstone exists
+		// (phase="running"|"complete"|"cleared") do we evict pre-purge generation-1 keys
+		// (Revision <= purgeRev) from an older base coordinator snapshot so purged tenants
+		// can never be resurrected and gen-1 keys can never leak into a recreated/restored
+		// tenant. (Do NOT use tenant-generations rev alone without a purge tombstone,
+		// since normal non-purge generation writes do not invalidate live tenant keys.)
+		purgeObjKey := path.Join(prefix, "control", "tenant-purges", identity.ObjectSegment(tenantID)+".parquet")
+		var (
+			purgeWatermarkRev uint64
+			purgePhase        string
+			purgeRev          uint64
+			purgeFenceEpoch   int64
+		)
+		if pe, ok := entriesByKey[coordKVKey(purgeObjKey)]; ok {
+			purgeRev = pe.Revision
+			if rawPurge, err := resolveEntryValue(pe); err == nil {
+				if pm, err := decodeParquetTenantMetadata(ctx, rawPurge); err == nil {
+					purgePhase, _ = tenantPurgeState(pm, true)
+					purgeFenceEpoch = max(purgeFenceEpoch, tenantPurgeFenceEpoch(pm))
+				}
+			}
+			if purgePhase == tenantPurgePhaseComplete || purgePhase == tenantPurgePhaseCleared || purgePhase == tenantPurgePhaseRunning {
+				purgeWatermarkRev = purgeRev
+			}
+		}
+
+		// Record observed epoch from any base-snapshot manifest BEFORE evicting
+		// pre-purge base-snapshot keys so deleted-tenant epoch bumping still honors it.
+		var maxObsEpoch int64 = purgeFenceEpoch
+		manifestObjKey := path.Join(tenantRoot, "manifest.parquet")
+		manifestKVKey := coordKVKey(manifestObjKey)
+		if preBase, ok := entriesByKey[manifestKVKey]; ok {
+			if rawBase, err := resolveEntryValue(preBase); err == nil {
+				if bm, err := decodeParquetManifest(ctx, rawBase); err == nil {
+					maxObsEpoch = max(maxObsEpoch, bm.WriterFenceEpoch)
+				}
+			}
+		}
+		if purgeWatermarkRev > 0 {
+			for k, e := range entriesByKey {
+				if strings.HasPrefix(k, tenantKVPrefix) && e.Revision <= purgeWatermarkRev {
+					delete(entriesByKey, k)
+				}
+			}
+		}
+
 		manifestInfos, err := opts.Blobs.List(ctx, tenantRoot+"/manifests/")
 		if err != nil {
 			return report, fmt.Errorf("coord rebuild: list manifests for %q: %w", tenantID, err)
@@ -223,9 +401,24 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 		ctrlPrefix := tenantRoot + "/" + controlArchivesDirName + "/"
 		for _, info := range ctrlInfos {
 			if rest, aRev, del, ok := parseControlArchiveEntry(strings.TrimPrefix(info.Key, ctrlPrefix)); ok {
+				if baseSnapshotRev > 0 && aRev <= baseSnapshotRev {
+					continue
+				}
+				if purgeWatermarkRev > 0 && aRev <= purgeWatermarkRev {
+					continue
+				}
 				if prev, exists := latestCtrl[rest]; !exists || aRev > prev.rev || (aRev == prev.rev && info.Key > prev.key) {
 					latestCtrl[rest] = ctrlArch{key: info.Key, rev: aRev, deleted: del}
 				}
+			}
+		}
+
+		for rest, bEnt := range bundledByTenant[tenantID] {
+			if purgeWatermarkRev > 0 && bEnt.rev <= purgeWatermarkRev {
+				continue
+			}
+			if prev, exists := latestCtrl[rest]; !exists || bEnt.rev > prev.rev || (bEnt.rev == prev.rev && bEnt.deleted && !prev.deleted) {
+				latestCtrl[rest] = ctrlArch{rev: bEnt.rev, deleted: bEnt.deleted, inlineData: bEnt.data, hasInline: true}
 			}
 		}
 
@@ -242,7 +435,7 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 			arch := latestCtrl[rest]
 			objKey := path.Join(tenantRoot, rest)
 			kvKey := coordKVKey(objKey)
-			if baseEntry, ok := entriesByKey[kvKey]; ok && baseEntry.Revision > arch.rev {
+			if baseEntry, ok := entriesByKey[kvKey]; ok && (baseEntry.Revision > arch.rev || (!arch.deleted && baseEntry.Revision == arch.rev)) {
 				continue
 			}
 			if arch.deleted {
@@ -250,37 +443,37 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 				delete(entriesByKey, kvKey)
 				continue
 			}
-			raw, err := opts.Blobs.Get(ctx, arch.key)
-			if errors.Is(err, ErrNotFound) {
-				continue
+			var raw []byte
+			if arch.hasInline {
+				raw = arch.inlineData
+			} else {
+				var err error
+				raw, err = opts.Blobs.Get(ctx, arch.key)
+				if errors.Is(err, ErrNotFound) {
+					continue
+				}
+				if err != nil {
+					return report, fmt.Errorf("coord rebuild: read control archive %q: %w", arch.key, err)
+				}
 			}
-			if err != nil {
-				return report, fmt.Errorf("coord rebuild: read control archive %q: %w", arch.key, err)
-			}
-			if err := putEntry(objKey, raw, arch.key, arch.rev); err != nil {
+			if err := putEntry(objKey, raw, arch.rev); err != nil {
 				return report, err
 			}
 			controlKeysLoaded++
 		}
 
-		manifestObjKey := path.Join(tenantRoot, "manifest.parquet")
-		manifestKVKey := coordKVKey(manifestObjKey)
 		baseManifestEntry, hasBaseManifest := entriesByKey[manifestKVKey]
 		var baseManifest Manifest
 		hasDecodedBaseManifest := false
 		if hasBaseManifest {
-			baseBytes := baseManifestEntry.Value
-			if ptr, isPtr, err := decodeBlobPointer(baseBytes); err == nil && isPtr && ptr.BlobKey != "" {
-				raw, getErr := opts.Blobs.Get(ctx, ptr.BlobKey)
-				if getErr != nil && !errors.Is(getErr, ErrNotFound) {
-					return report, fmt.Errorf("coord rebuild: read spilled base manifest %q: %w", ptr.BlobKey, getErr)
-				}
-				if getErr == nil {
-					baseBytes = raw
-				}
+			baseBytes, getErr := resolveEntryValue(baseManifestEntry)
+			if getErr != nil && !errors.Is(getErr, ErrNotFound) {
+				return report, fmt.Errorf("coord rebuild: read spilled base manifest for %q: %w", tenantID, getErr)
 			}
-			if bm, err := decodeParquetManifest(ctx, baseBytes); err == nil {
-				baseManifest, hasDecodedBaseManifest = bm, true
+			if getErr == nil {
+				if bm, err := decodeParquetManifest(ctx, baseBytes); err == nil {
+					baseManifest, hasDecodedBaseManifest = bm, true
+				}
 			}
 		}
 
@@ -289,6 +482,9 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 			manifestTombstoneRev = mDel.rev
 			rev = max(rev, mDel.rev)
 		}
+		if (purgePhase == tenantPurgePhaseComplete || purgePhase == tenantPurgePhaseRunning) && purgeRev > manifestTombstoneRev {
+			manifestTombstoneRev = purgeRev
+		}
 		type candidate struct {
 			key      string
 			data     []byte
@@ -296,7 +492,6 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 			rev      uint64
 		}
 		var candidates []candidate
-		var maxObsEpoch int64
 		if hasDecodedBaseManifest {
 			maxObsEpoch = max(maxObsEpoch, baseManifest.WriterFenceEpoch)
 		}
@@ -344,7 +539,11 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 		existsCache := make(map[string]bool)
 		var chosen *candidate
 		for i := range candidates {
-			if manifestTombstoneRev > 0 && candidates[i].rev < manifestTombstoneRev {
+			if manifestTombstoneRev > 0 && candidates[i].rev <= manifestTombstoneRev {
+				skipped++
+				continue
+			}
+			if purgeWatermarkRev > 0 && candidates[i].rev <= purgeWatermarkRev {
 				skipped++
 				continue
 			}
@@ -370,16 +569,40 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 			}
 		}
 
+		evictAllTenantEntries := func() {
+			for k := range entriesByKey {
+				if strings.HasPrefix(k, tenantKVPrefix) {
+					delete(entriesByKey, k)
+				}
+			}
+		}
+
 		// Never roll back a newer base coordinator snapshot manifest with a lagging archive,
-		// and never let an older delete tombstone erase a newer base snapshot entry.
+		// never resurrect a purged tenant, and verify base manifest object references exist.
 		useBaseManifest := false
 		if hasBaseManifest {
 			if manifestTombstoneRev > 0 && manifestTombstoneRev >= baseManifestEntry.Revision && chosen == nil {
-				delete(entriesByKey, manifestKVKey)
+				evictAllTenantEntries()
 				bumpDeletedTenantEpoch()
 				continue
 			}
 			if chosen == nil {
+				if purgePhase == tenantPurgePhaseComplete && purgeRev >= baseManifestEntry.Revision {
+					evictAllTenantEntries()
+					bumpDeletedTenantEpoch()
+					continue
+				}
+				if hasDecodedBaseManifest {
+					intact, err := manifestReferencesIntactOnDemand(ctx, opts.Blobs, baseManifest, existsCache)
+					if err != nil {
+						return report, fmt.Errorf("coord rebuild: verify base manifest for %q: %w", tenantID, err)
+					}
+					if !intact {
+						evictAllTenantEntries()
+						bumpDeletedTenantEpoch()
+						continue
+					}
+				}
 				useBaseManifest = true
 			} else if hasDecodedBaseManifest &&
 				(baseManifest.Version > chosen.manifest.Version ||
@@ -393,6 +616,9 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 				}
 			}
 		} else if chosen == nil {
+			if purgePhase == tenantPurgePhaseComplete || manifestTombstoneRev > 0 {
+				evictAllTenantEntries()
+			}
 			bumpDeletedTenantEpoch()
 			continue
 		}
@@ -402,16 +628,16 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 		if useBaseManifest {
 			chosenVersion = baseManifest.Version
 			summary = CoordRebuildTenantSummary{
-				TenantID: tenantID, Version: baseManifest.Version,
+				TenantID: tenantID, Version: baseManifest.Version, UpdatedAt: baseManifest.UpdatedAt,
 				ManifestArchive: report.BaseCoordSnapshot, ControlKeysLoaded: controlKeysLoaded, SkippedInvalid: skipped,
 			}
 		} else {
-			if err := putEntry(manifestObjKey, chosen.data, chosen.key, chosen.rev); err != nil {
+			if err := putEntry(manifestObjKey, chosen.data, chosen.rev); err != nil {
 				return report, err
 			}
 			chosenVersion = chosen.manifest.Version
 			summary = CoordRebuildTenantSummary{
-				TenantID: tenantID, Version: chosen.manifest.Version,
+				TenantID: tenantID, Version: chosen.manifest.Version, UpdatedAt: chosen.manifest.UpdatedAt,
 				ManifestArchive: chosen.key, ControlKeysLoaded: controlKeysLoaded, SkippedInvalid: skipped,
 			}
 		}
@@ -433,7 +659,7 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 						return report, fmt.Errorf("coord rebuild: read index catalog %q: %w", catKey, err)
 					}
 					if err == nil {
-						if err := putEntry(catObjKey, rawCat, catKey, 0); err != nil {
+						if err := putEntry(catObjKey, rawCat, 0); err != nil {
 							return report, err
 						}
 						summary.CatalogRestored = catKey
@@ -453,6 +679,11 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 			minMetaRev := uint64(0)
 			if base, ok := entriesByKey[coordKVKey(metaObjKey)]; ok {
 				minMetaRev = base.Revision
+			} else if report.BaseCoordSnapshot != "" && baseSnapshotRev > 0 {
+				minMetaRev = baseSnapshotRev
+			}
+			if purgeWatermarkRev > minMetaRev {
+				minMetaRev = purgeWatermarkRev
 			}
 			if md, ok := latestCtrl["metadata.parquet"]; ok && md.deleted {
 				rev = max(rev, md.rev)
@@ -476,7 +707,7 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 					return report, fmt.Errorf("coord rebuild: read metadata snapshot %q: %w", mi.Key, err)
 				}
 				if _, err := decodeParquetTenantMetadata(ctx, rawMeta); err == nil {
-					if err := putEntry(metaObjKey, rawMeta, mi.Key, metaRev); err != nil {
+					if err := putEntry(metaObjKey, rawMeta, metaRev); err != nil {
 						return report, err
 					}
 					summary.MetadataRestored = mi.Key
@@ -496,13 +727,31 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 		report.Tenants = append(report.Tenants, summary)
 	}
 
-	// Recover archived object-WAL checkpoints AND bump WALLeaseNamespace epochs above
-	// any pre-DR segment epochs so post-DR writers never get shadowed as zombies (Bug #23B).
+	// Recover archived object-WAL checkpoints FIRST, extract checkpoint meta epochs,
+	// and bump WALLeaseNamespace epochs above both segments AND checkpoint epochs so
+	// post-DR writers never get shadowed as zombies (even when segments/ was compacted
+	// to empty) and orphan recovery always discovers checkpointed streams.
 	writersPrefix := path.Join(prefix, "wal", "writers") + "/"
 	streams, err := discoverSubtreeIDs(ctx, opts.Blobs, writersPrefix, func(id string) bool { return id != "" })
 	if err != nil {
 		return report, fmt.Errorf("coord rebuild: discover WAL streams: %w", err)
 	}
+	streamSet := make(map[string]struct{}, len(streams))
+	for _, sID := range streams {
+		streamSet[sID] = struct{}{}
+	}
+	writersKVPrefix := coordKVKey(writersPrefix)
+	for k := range entriesByKey {
+		if strings.HasPrefix(k, writersKVPrefix) {
+			if sid, _, ok := strings.Cut(strings.TrimPrefix(k, writersKVPrefix), "/"); ok && sid != "" {
+				if _, exists := streamSet[sid]; !exists {
+					streamSet[sid] = struct{}{}
+					streams = append(streams, sid)
+				}
+			}
+		}
+	}
+	sort.Strings(streams)
 	for _, streamID := range streams {
 		streamRoot := path.Join(prefix, "wal", "writers", streamID)
 		var maxObsWALEpoch int64
@@ -515,20 +764,10 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 				maxObsWALEpoch = ep
 			}
 		}
-		walNS := coord.WALLeaseNamespace(prefix, streamID)
-		if maxObsWALEpoch > 0 || maxEpochs[walNS] > 0 {
-			newEpoch := max(maxObsWALEpoch, maxEpochs[walNS]) + rebuildEpochSafetyMargin
-			maxEpochs[walNS] = newEpoch
-			leases[walNS] = coord.Lease{Namespace: walNS, FenceEpoch: newEpoch, ExpiresAt: now.Add(-time.Nanosecond), UpdatedAt: now}
-			bumpedNamespaces[walNS] = true
-		}
 
 		ckpts, err := opts.Blobs.List(ctx, streamRoot+"/checkpoints/")
 		if err != nil {
 			return report, fmt.Errorf("coord rebuild: list WAL checkpoints for %q: %w", streamID, err)
-		}
-		if len(ckpts) == 0 {
-			continue
 		}
 		var bestKey string
 		var bestRev uint64
@@ -540,30 +779,48 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 				}
 			}
 		}
-		if bestKey == "" {
-			continue
-		}
 		objKey := path.Join(streamRoot, ingestWALCheckpointObject)
 		kvKey := coordKVKey(objKey)
-		if baseEntry, ok := entriesByKey[kvKey]; ok && baseEntry.Revision > bestRev {
-			continue
+		if bestKey != "" {
+			if baseEntry, ok := entriesByKey[kvKey]; !ok || baseEntry.Revision < bestRev || (bestDel && baseEntry.Revision == bestRev) {
+				if bestDel {
+					rev = max(rev, bestRev)
+					delete(entriesByKey, kvKey)
+				} else {
+					raw, err := opts.Blobs.Get(ctx, bestKey)
+					if err != nil && !errors.Is(err, ErrNotFound) {
+						return report, fmt.Errorf("coord rebuild: read WAL checkpoint %q: %w", bestKey, err)
+					}
+					if err == nil {
+						if err := putEntry(objKey, raw, bestRev); err != nil {
+							return report, err
+						}
+						report.WALCheckpointsLoaded++
+					}
+				}
+			}
 		}
-		if bestDel {
-			rev = max(rev, bestRev)
-			delete(entriesByKey, kvKey)
-			continue
+		checkpointPresent := false
+		if ckptEntry, ok := entriesByKey[kvKey]; ok {
+			checkpointPresent = true
+			if rawCkpt, err := resolveEntryValue(ckptEntry); err == nil {
+				_, _, _ = decodeIngestWALReader(bytes.NewReader(rawCkpt), ingestWALCheckpointObject, func(rec IngestWALRecord) error {
+					if rec.Type == IngestWALCheckpointMeta {
+						if meta := decodeObjectWALCheckpointMeta(rec.Payload); meta.Epoch > maxObsWALEpoch {
+							maxObsWALEpoch = meta.Epoch
+						}
+					}
+					return nil
+				})
+			}
 		}
-		raw, err := opts.Blobs.Get(ctx, bestKey)
-		if errors.Is(err, ErrNotFound) {
-			continue
+		walNS := coord.WALLeaseNamespace(prefix, streamID)
+		if maxObsWALEpoch > 0 || maxEpochs[walNS] > 0 || checkpointPresent {
+			newEpoch := max(maxObsWALEpoch, maxEpochs[walNS]) + rebuildEpochSafetyMargin
+			maxEpochs[walNS] = newEpoch
+			leases[walNS] = coord.Lease{Namespace: walNS, FenceEpoch: newEpoch, ExpiresAt: now.Add(-time.Nanosecond), UpdatedAt: now}
+			bumpedNamespaces[walNS] = true
 		}
-		if err != nil {
-			return report, fmt.Errorf("coord rebuild: read WAL checkpoint %q: %w", bestKey, err)
-		}
-		if err := putEntry(objKey, raw, bestKey, bestRev); err != nil {
-			return report, err
-		}
-		report.WALCheckpointsLoaded++
 	}
 
 	regObjKey := path.Join(prefix, "tenants", "_registry.parquet")
@@ -573,7 +830,7 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 		if err != nil {
 			return report, err
 		}
-		if err := putEntry(regObjKey, regBytes, "", 0); err != nil {
+		if err := putEntry(regObjKey, regBytes, 0); err != nil {
 			return report, err
 		}
 	} else {
@@ -610,9 +867,6 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 
 	snapBytes, err := engine.BuildSnapshotBytes(report.RebuiltRevision, finalEntries, leases, maxEpochs, now)
 	if err != nil {
-		return report, err
-	}
-	if err := os.MkdirAll(opts.DataDir, 0o755); err != nil {
 		return report, err
 	}
 	// Write & fsync both the standalone engine snapshot and the Raft bootstrap
@@ -755,12 +1009,7 @@ func pickLatestS3CoordSnapshot(items []ObjectInfo) string {
 	var bestKey string
 	var bestRev uint64
 	for _, item := range items {
-		base := path.Base(item.Key)
-		if !strings.HasSuffix(base, ".snap.gz") {
-			continue
-		}
-		revStr, _, _ := strings.Cut(strings.TrimSuffix(base, ".snap.gz"), "-")
-		if rev, err := strconv.ParseUint(revStr, 10, 64); err == nil && (bestKey == "" || rev > bestRev || (rev == bestRev && item.Key > bestKey)) {
+		if rev, ok := parseS3CoordSnapshotRev(path.Base(item.Key)); ok && (bestKey == "" || rev > bestRev || (rev == bestRev && item.Key > bestKey)) {
 			bestKey, bestRev = item.Key, rev
 		}
 	}

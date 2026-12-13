@@ -16,8 +16,12 @@ RUN test "$(go env GOVERSION)" = go1.27.3 && buildinfo_package=github.com/Samuel
 
 FROM alpine:3.20
 RUN apk add --no-cache ca-certificates && adduser -D -H graphdb
-RUN mkdir -p /usr/local/share/graphdb
+RUN mkdir -p /usr/local/share/graphdb /var/lib/graphdb/coord-data && \
+    chown -R graphdb:graphdb /var/lib/graphdb
+WORKDIR /var/lib/graphdb
 ENV GRAPHDB_STORAGE=s3
+ENV GRAPHDB_COORD_DATA_DIR=/var/lib/graphdb/coord-data
+VOLUME /var/lib/graphdb
 USER graphdb
 COPY --from=build /out/graphdb /usr/local/bin/graphdb
 COPY docs/openapi.yaml /usr/local/share/graphdb/openapi.yaml

@@ -82,6 +82,12 @@ func FromSnapshotDroppingMissingRelationTypeEdges(snapshot Snapshot) (*Graph, []
 func fromSnapshot(snapshot Snapshot, dropMissing bool) (*Graph, []Edge, error) {
 	g := New()
 	g.Version = snapshot.Version
+	if snapshot.RelationTypes != nil {
+		// Explicit relation-type snapshot (including empty non-nil slice when all
+		// standard relation types were deleted) is authoritative; nil retains
+		// StandardRelationTypes() for shorthand callers and legacy snapshots (P0-R7-22).
+		g.RelationTypes = map[string]RelationType{}
+	}
 	for _, ciType := range snapshot.CITypes {
 		normalized, err := normalizeCIType(ciType)
 		if err != nil {

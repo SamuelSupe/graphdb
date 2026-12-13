@@ -207,7 +207,7 @@ func (s *TenantStore) checkSnapshotEntityPageObject(ctx context.Context, tenantI
 	if !indexTenantMatches(page.TenantID, tenantID) {
 		health.Issues = append(health.Issues, label+" tenant mismatch")
 	}
-	if page.Version != catalog.Version {
+	if page.Version <= 0 || page.Version > catalog.Version {
 		health.Issues = append(health.Issues, label+" version mismatch")
 	}
 	if page.Shard != spec.Shard {
@@ -246,7 +246,7 @@ func (s *TenantStore) checkSnapshotEdgeShardObject(ctx context.Context, tenantID
 	if !indexTenantMatches(shard.TenantID, tenantID) {
 		health.Issues = append(health.Issues, label+" tenant mismatch")
 	}
-	if shard.Version != catalog.Version {
+	if shard.Version <= 0 || shard.Version > catalog.Version {
 		health.Issues = append(health.Issues, label+" version mismatch")
 	}
 	if shard.RelationType != spec.RelationType || shard.Shard != spec.Shard {

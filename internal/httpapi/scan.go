@@ -33,21 +33,30 @@ type streamDoneItem struct {
 	Version int64 `json:"version"`
 }
 
-func (s *Server) listEntities(w http.ResponseWriter, r *http.Request) {
+func (s *Server) enterScanRead(w http.ResponseWriter, r *http.Request) (string, readTarget, func(), bool) {
 	tenantID, ok := tenantFromRequest(w, r)
 	if !ok {
-		return
+		return "", readTarget{}, nil, false
 	}
 	release, ok := s.enterRead(w, r, tenantID)
+	if !ok {
+		return "", readTarget{}, nil, false
+	}
+	target, err := s.readTarget(r, tenantID, readFreshness{})
+	if err != nil {
+		release()
+		writeReadError(w, err)
+		return "", readTarget{}, nil, false
+	}
+	return tenantID, target, release, true
+}
+
+func (s *Server) listEntities(w http.ResponseWriter, r *http.Request) {
+	tenantID, target, release, ok := s.enterScanRead(w, r)
 	if !ok {
 		return
 	}
 	defer release()
-	target, err := s.readTarget(r, tenantID, readFreshness{})
-	if err != nil {
-		writeReadError(w, err)
-		return
-	}
 	options := entityScanOptions(r)
 	setAPITraceAttributes(r.Context(), attribute.String("graphdb.scan.kind", options.Kind),
 		attribute.Int("graphdb.scan.requested_limit", options.Limit),
@@ -84,20 +93,11 @@ func (s *Server) listEntities(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) streamEntities(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := tenantFromRequest(w, r)
-	if !ok {
-		return
-	}
-	release, ok := s.enterRead(w, r, tenantID)
+	tenantID, target, release, ok := s.enterScanRead(w, r)
 	if !ok {
 		return
 	}
 	defer release()
-	target, err := s.readTarget(r, tenantID, readFreshness{})
-	if err != nil {
-		writeReadError(w, err)
-		return
-	}
 	options := entityScanOptions(r)
 	options.BorrowReadOnly = true
 	enforceTarget := options.Cursor == "" || hasExplicitReadMinVersion(r)
@@ -217,20 +217,11 @@ func (s *Server) streamEntitiesFromCatalog(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) listEdges(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := tenantFromRequest(w, r)
-	if !ok {
-		return
-	}
-	release, ok := s.enterRead(w, r, tenantID)
+	tenantID, target, release, ok := s.enterScanRead(w, r)
 	if !ok {
 		return
 	}
 	defer release()
-	target, err := s.readTarget(r, tenantID, readFreshness{})
-	if err != nil {
-		writeReadError(w, err)
-		return
-	}
 	options := edgeScanOptions(r)
 	enforceTarget := options.Cursor == "" || hasExplicitReadMinVersion(r)
 	if enforceTarget {
@@ -250,20 +241,11 @@ func (s *Server) listEdges(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) streamEdges(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := tenantFromRequest(w, r)
-	if !ok {
-		return
-	}
-	release, ok := s.enterRead(w, r, tenantID)
+	tenantID, target, release, ok := s.enterScanRead(w, r)
 	if !ok {
 		return
 	}
 	defer release()
-	target, err := s.readTarget(r, tenantID, readFreshness{})
-	if err != nil {
-		writeReadError(w, err)
-		return
-	}
 	options := edgeScanOptions(r)
 	enforceTarget := options.Cursor == "" || hasExplicitReadMinVersion(r)
 	if enforceTarget {
@@ -472,9 +454,11 @@ func (s *Server) streamSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	if catalog, err := s.Store.CurrentScanCatalog(r.Context(), tenantID); err == nil {
 		if target.requiresVersion(catalog.Version) {
-			s.recordReaderVisible(tenantID, catalog.Version)
-			s.streamIndexedSnapshot(w, r, tenantID, catalog)
-			return
+			if schemaGraph, ok, schemaErr := s.Store.ReadSchemaAtVersion(r.Context(), tenantID, catalog.Version); schemaErr == nil && ok && schemaGraph != nil {
+				s.recordReaderVisible(tenantID, catalog.Version)
+				s.streamIndexedSnapshot(w, r, tenantID, catalog, schemaGraph)
+				return
+			}
 		}
 	}
 	s.streamLoadedSnapshot(w, r, tenantID, target)
@@ -542,7 +526,7 @@ func (s *Server) streamSnapshotRefs(w http.ResponseWriter, r *http.Request, tena
 	abortScanWrite(flusher.finish())
 }
 
-func (s *Server) streamIndexedSnapshot(w http.ResponseWriter, r *http.Request, tenantID string, catalog storage.IndexCatalog) {
+func (s *Server) streamIndexedSnapshot(w http.ResponseWriter, r *http.Request, tenantID string, catalog storage.IndexCatalog, schemaGraph *graph.Graph) {
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	flusher := newBufferedStreamFlusher(w)
 	defer flusher.release()
@@ -551,16 +535,13 @@ func (s *Server) streamIndexedSnapshot(w http.ResponseWriter, r *http.Request, t
 	abortScanWrite(encodeStreamItem(r.Context(), encoder, streamIndexedSnapshotHeader{
 		Stream: "snapshot", TenantID: tenantID, Version: catalog.Version, IndexedRead: true,
 	}, flusher))
-	if schemaGraph, _, err := s.Store.ReadCurrentSchema(r.Context(), tenantID); err == nil && schemaGraph != nil {
+	if schemaGraph != nil {
 		for _, ciType := range schemaGraph.ListCITypes() {
 			abortScanWrite(encodeStreamItem(r.Context(), encoder, streamCITypeItem{CIType: ciType}, flusher))
 		}
 		for _, relType := range schemaGraph.ListRelationTypes() {
 			abortScanWrite(encodeStreamItem(r.Context(), encoder, streamRelationTypeItem{RelationType: relType}, flusher))
 		}
-	} else if err != nil && !errors.Is(err, storage.ErrNotFound) {
-		abortScanWrite(encodeStreamError(w, encoder, flusher, readStreamError(err)))
-		return
 	}
 	entityOptions := storage.EntityScanOptions{Limit: scanStreamPageSize}
 	for {

@@ -25,10 +25,14 @@ const (
 	parquetWriterLeaseColumnContentHash
 	parquetWriterLeaseColumnFenceToken
 	parquetWriterLeaseColumnFenceEpoch
+	parquetWriterLeaseColumnOwnerEndpoint
 )
 
 func marshalParquetWriterLease(ctx context.Context, lease WriterLease) ([]byte, error) {
 	schema := parquetWriterLeaseArrowSchema()
+	if lease.OwnerEndpoint != "" {
+		schema = parquetWriterLeaseEndpointArrowSchema()
+	}
 	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
 	defer builder.Release()
 
@@ -39,6 +43,9 @@ func marshalParquetWriterLease(ctx context.Context, lease WriterLease) ([]byte, 
 	builder.Field(parquetWriterLeaseColumnContentHash).(*array.StringBuilder).Append(writerLeaseContentHash(lease))
 	builder.Field(parquetWriterLeaseColumnFenceToken).(*array.StringBuilder).Append(lease.FenceToken)
 	builder.Field(parquetWriterLeaseColumnFenceEpoch).(*array.Int64Builder).Append(lease.FenceEpoch)
+	if lease.OwnerEndpoint != "" {
+		builder.Field(parquetWriterLeaseColumnOwnerEndpoint).(*array.StringBuilder).Append(lease.OwnerEndpoint)
+	}
 
 	batch := builder.NewRecordBatch()
 	defer batch.Release()
@@ -114,6 +121,13 @@ func decodeParquetWriterLease(ctx context.Context, data []byte) (WriterLease, er
 		}
 		lease.FenceEpoch = fenceEpochColumn.Value(0)
 	}
+	if table.NumCols() > int64(parquetWriterLeaseColumnOwnerEndpoint) {
+		epColumn, err := parquetio.StringColumn(batch, parquetWriterLeaseColumnOwnerEndpoint, "owner_endpoint")
+		if err != nil {
+			return WriterLease{}, err
+		}
+		lease.OwnerEndpoint = strings.Clone(epColumn.Value(0))
+	}
 	if lease.TenantID != tenantColumn.Value(0) || lease.OwnerID != ownerColumn.Value(0) {
 		return WriterLease{}, fmt.Errorf("writer lease identity mismatch")
 	}
@@ -136,6 +150,13 @@ func parquetWriterLeaseArrowSchema() *arrow.Schema {
 	}, nil)
 }
 
+func parquetWriterLeaseEndpointArrowSchema() *arrow.Schema {
+	fields := append(parquetWriterLeaseArrowSchema().Fields(),
+		arrow.Field{Name: "owner_endpoint", Type: arrow.BinaryTypes.String, Nullable: false},
+	)
+	return arrow.NewSchema(fields, nil)
+}
+
 func writerLeaseContentHash(lease WriterLease) string {
 	parts := []string{
 		lease.TenantID,
@@ -148,6 +169,9 @@ func writerLeaseContentHash(lease WriterLease) string {
 	}
 	if lease.FenceEpoch > 0 {
 		parts = append(parts, formatInt64ForHash(lease.FenceEpoch))
+	}
+	if lease.OwnerEndpoint != "" {
+		parts = append(parts, lease.OwnerEndpoint)
 	}
 	return parquetScalarContentHash(parts...)
 }

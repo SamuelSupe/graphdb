@@ -10,7 +10,11 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/SamuelSupe/graphdb/v3/internal/coord"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/identity"
 )
 
 type ingestObjectStoreProvider interface {
@@ -61,6 +65,9 @@ func (s *IngestService) RecoverOrphanWriterWALs(ctx context.Context) (int, error
 		rel := strings.TrimPrefix(info.Key, writersPrefix)
 		streamID, _, ok := strings.Cut(rel, "/")
 		if !ok || streamID == "" || streamID == myStream {
+			continue
+		}
+		if _, skip := s.config.SkipStreamIDs[streamID]; skip {
 			continue
 		}
 		leaseKeys = append(leaseKeys, info.Key)
@@ -117,14 +124,33 @@ func (s *IngestService) recoverSingleOrphanWALStream(ctx context.Context, leaseK
 		if ckptErr != nil && !errors.Is(ckptErr, ErrNotFound) {
 			return 0, ckptErr
 		}
-		if len(preSegs) == 0 && errors.Is(ckptErr, ErrNotFound) {
-			return 0, nil
+		if len(preSegs) == 0 {
+			if errors.Is(ckptErr, ErrNotFound) {
+				return 0, nil
+			}
+			// Treat a watermark-only checkpoint.wal (0 live records) with 0 segments as cleanly idle.
+			hasLiveRec := false
+			_, _, _, decErr := decodeObjectWALKey(ctx, objects, ckptKey, func(rec IngestWALRecord) error {
+				if rec.Type != IngestWALCheckpointMeta {
+					hasLiveRec = true
+				}
+				return nil
+			})
+			if decErr == nil && !hasLiveRec {
+				return 0, nil
+			}
 		}
 	}
 
 	// Acquire exclusive WAL stream lease BEFORE listing segments and inspecting
 	// checkpoint.wal so no late writes from the old owner can slip in unrecovered.
-	claimToken := "orphan-claim-" + s.wal.leaseOwner
+	// Use a fresh unique claim token per invocation so a stalled recoverer can never
+	// collide with a subsequent pass on the same FenceEpoch.
+	claimNonce, nonceErr := identity.NewCommitID()
+	if nonceErr != nil {
+		claimNonce = fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	claimToken := "orphan-claim-" + s.wal.leaseOwner + "-" + claimNonce
 	streamID := current.StreamID
 	if streamID == "" {
 		streamID = path.Base(streamPrefix)
@@ -139,6 +165,23 @@ func (s *IngestService) recoverSingleOrphanWALStream(ctx context.Context, leaseK
 			return 0, nil
 		}
 		return 0, err
+	}
+	// Ensure orphan claim epoch strictly exceeds any existing checkpoint or segment
+	// epoch BEFORE reading/replaying or writing prepared/watermark objects (P0-R7-13).
+	observedMaxEpoch, probeErr := probeObservedObjectWALEpoch(ctx, objects, ckptKey, segPrefix)
+	if probeErr != nil {
+		_ = releaseObjectWALStreamLease(context.WithoutCancel(ctx), objects, leaseKey, acquired)
+		return 0, probeErr
+	}
+	if observedMaxEpoch >= acquired.epoch {
+		bumped, bumpErr := ensureObjectWALLeaseAboveObservedEpochs(ctx, objects, leaseKey, streamID, claimToken, claimTTL, acquired, observedMaxEpoch)
+		if bumpErr != nil {
+			if errors.Is(bumpErr, ErrIngestWALLocked) || errors.Is(bumpErr, ErrConflict) {
+				return 0, nil
+			}
+			return 0, bumpErr
+		}
+		acquired = bumped
 	}
 	// Always retire the stream lease in-place on exit to preserve FenceEpoch monotonically.
 	defer func() {
@@ -189,6 +232,9 @@ func (s *IngestService) recoverSingleOrphanWALStream(ctx context.Context, leaseK
 		}
 	}
 	parsedSegs, staleZombies, higherMinLSN, maxSegEpoch := filterAndSortObjectWALSegmentsWithWatermark(segs, ckptEpoch)
+	if max(ckptEpoch, maxSegEpoch) >= acquired.epoch {
+		return 0, fmt.Errorf("%w: orphan WAL stream epoch %d exceeded claim epoch %d", ErrIngestWALLocked, max(ckptEpoch, maxSegEpoch), acquired.epoch)
+	}
 	cleanupSegKeys := make([]string, 0, len(parsedSegs)+len(staleZombies))
 	for _, z := range staleZombies {
 		cleanupSegKeys = append(cleanupSegKeys, z.info.Key)
@@ -300,8 +346,18 @@ func (s *IngestService) recoverSingleOrphanWALStream(ctx context.Context, leaseK
 			return err
 		}
 		segKey := segPrefix + formatObjectWALSegmentName(acquired.epoch, seq, lsn)
+		putStarted := time.Now()
 		if _, err := objects.PutConditional(hookCtx, segKey, buf.Bytes(), PutCondition{IfNoneMatch: true}); err != nil {
 			return err
+		}
+		// Post-PUT lease verification prevents an expired orphan recoverer from
+		// proceeding after another recoverer took over the stream.
+		if time.Until(acquired.localDeadline) <= 0 || time.Since(putStarted) >= claimTTL/2 {
+			renewed, rErr := renewObjectWALStreamLease(ctx, objects, leaseKey, streamID, acquired, claimTTL)
+			if rErr != nil {
+				return fmt.Errorf("%w: orphan WAL claim lease lost after prepared segment write: %v", ErrIngestWALLocked, rErr)
+			}
+			acquired = renewed
 		}
 		nextOrphanLSN++
 		nextOrphanSeq++
@@ -447,33 +503,42 @@ func (s *IngestService) recoverSingleOrphanWALStream(ctx context.Context, leaseK
 		}
 	}
 
-	// Re-verify claim lease before deleting segments/checkpoint so an expired
-	// recovery can never delete a newly restarted writer's objects.
-	// Delete segments BEFORE checkpoint.wal: every pending entry is already
-	// committed idempotently to S3, so a crash mid-cleanup keeps Accepted records
-	// in checkpoint.wal alive and prevents orphan Prepared segments from triggering
-	// permanent ErrIngestWALCorrupt on the next recovery pass.
+	// Re-verify claim lease before cleanup. Persist a watermark-only checkpoint.wal
+	// stamped with acquired.epoch and highest recovered LSN BEFORE deleting recovered
+	// segments (instead of deleting checkpoint.wal) so any late zombie segment from an
+	// older epoch is cleanly discarded rather than bricking the WAL or resurrecting
+	// rejected batches on subsequent restarts/orphan passes.
 	if err := ensureClaimFresh(); err != nil {
 		return replayed, err
 	}
-	if len(cleanupSegKeys) > 0 {
-		if err := deleteObjectBatch(acquired.fencedContext(ctx), objects, cleanupSegKeys); err != nil {
+	if len(cleanupSegKeys) > 0 || hasCkpt {
+		watermarkLSN := max(highestLSN, nextOrphanLSN-1)
+		var wmBuf bytes.Buffer
+		if err := encodeIngestWALFrame(&wmBuf, IngestWALCheckpointMeta, watermarkLSN, encodeObjectWALCheckpointMeta(acquired.epoch)); err != nil {
 			return replayed, err
 		}
-	}
-	if hasCkpt {
-		if err := ensureClaimFresh(); err != nil {
+		cond := PutCondition{}
+		if hasCkpt {
+			cond.IfMatch = ckptMeta.ETag
+		} else {
+			cond.IfNoneMatch = true
+		}
+		putStart := time.Now()
+		if _, err := objects.PutConditional(acquired.fencedContext(ctx), ckptKey, wmBuf.Bytes(), cond); err != nil {
 			return replayed, err
 		}
-		delErr := objects.DeleteConditional(acquired.fencedContext(ctx), ckptKey, PutCondition{IfMatch: ckptMeta.ETag})
-		if errors.Is(delErr, ErrConditionalDeleteUnsupported) {
+		if time.Until(acquired.localDeadline) <= 0 || time.Since(putStart) >= claimTTL/2 {
 			if err := ensureClaimFresh(); err != nil {
 				return replayed, err
 			}
-			delErr = objects.Delete(acquired.fencedContext(ctx), ckptKey)
 		}
-		if delErr != nil && !errors.Is(delErr, ErrNotFound) {
-			return replayed, delErr
+	}
+	if len(cleanupSegKeys) > 0 {
+		if err := ensureClaimFresh(); err != nil {
+			return replayed, err
+		}
+		if err := deleteObjectBatch(acquired.fencedContext(ctx), objects, cleanupSegKeys); err != nil {
+			return replayed, err
 		}
 	}
 	if s.config.Logger != nil && replayed > 0 {
@@ -483,4 +548,200 @@ func (s *IngestService) recoverSingleOrphanWALStream(ctx context.Context, leaseK
 		})
 	}
 	return replayed, nil
+}
+
+// StartOrphanWALWatcher launches a background event-driven orphan WAL monitor.
+// In coordinated 3.0 mode it watches coordinator WAL events AND performs cheap
+// in-memory coordinator lease expiry checks (zero S3 LIST polling!) so expired
+// crashed writer streams are detected and taken over within seconds; in pure-S3
+// mode it runs periodic fallback sweeps. Returns a stop function.
+func (s *IngestService) StartOrphanWALWatcher(ctx context.Context, fallbackInterval time.Duration) func() {
+	if s == nil || s.wal == nil || s.wal.objects == nil {
+		return func() {}
+	}
+	if fallbackInterval <= 0 {
+		fallbackInterval = 15 * time.Second
+	}
+	watchCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		objects := unwrapWriterObjectCache(s.wal.objects)
+		cs := FindCoordinatedObjectStore(objects)
+		myStream := s.wal.config.streamID()
+		base := strings.Trim(strings.TrimSpace(s.wal.config.Prefix), "/")
+		writersPrefix := "wal/writers/"
+		if base != "" {
+			writersPrefix = path.Join(base, "wal", "writers") + "/"
+		}
+		triggerCh := make(chan struct{}, 1)
+		var (
+			cleanMu       sync.Mutex
+			verifiedClean = make(map[string]int64) // streamID -> FenceEpoch verified cleanly retired with 0 segments
+			failBackoff   = make(map[string]time.Time)
+		)
+		signal := func() {
+			select {
+			case triggerCh <- struct{}{}:
+			default:
+			}
+		}
+
+		// Subscribe to coordinator Watch events on wal/writers/ when available.
+		var watchWG sync.WaitGroup
+		if cs != nil && cs.Coord() != nil {
+			watchWG.Add(1)
+			go func() {
+				defer watchWG.Done()
+				reconnectBackoff := 50 * time.Millisecond
+				for watchCtx.Err() == nil {
+					startedAt := time.Now()
+					ch, err := cs.Coord().Watch(coord.WithAllowFollowerWatch(watchCtx), coordKVPrefix+writersPrefix, 0)
+					if err != nil {
+						t := time.NewTimer(min(fallbackInterval, reconnectBackoff))
+						select {
+						case <-watchCtx.Done():
+							t.Stop()
+							return
+						case <-t.C:
+						}
+						reconnectBackoff = min(reconnectBackoff*2, 2*time.Second)
+						continue
+					}
+					for {
+						select {
+						case <-watchCtx.Done():
+							return
+						case ev, ok := <-ch:
+							if !ok {
+								goto reconnect
+							}
+							reconnectBackoff = 50 * time.Millisecond
+							// Invalidate verified-clean cache for any mutated WAL stream.
+							if rel := strings.TrimPrefix(strings.TrimPrefix(ev.Entry.Key, coordKVPrefix), writersPrefix); rel != "" {
+								if sid, _, found := strings.Cut(rel, "/"); found && sid != "" {
+									cleanMu.Lock()
+									delete(verifiedClean, sid)
+									delete(failBackoff, sid)
+									cleanMu.Unlock()
+								}
+							}
+							signal()
+						}
+					}
+				reconnect:
+					// Back off on rapid watch disconnects to avoid CPU/RPC spin storms.
+					if time.Since(startedAt) < time.Second && watchCtx.Err() == nil {
+						t := time.NewTimer(reconnectBackoff)
+						select {
+						case <-watchCtx.Done():
+							t.Stop()
+							return
+						case <-t.C:
+						}
+						reconnectBackoff = min(reconnectBackoff*2, 2*time.Second)
+					} else {
+						reconnectBackoff = 50 * time.Millisecond
+					}
+				}
+			}()
+		}
+		defer watchWG.Wait()
+
+		// Fast in-memory coordinator lease scan catches silent TTL expiry (crashed
+		// pod stopped renewing without writing any KV mutation) in ~1s with 0 S3 LISTs
+		// on already-verified cleanly retired streams.
+		fastInterval := min(fallbackInterval, 2*time.Second)
+		if s.wal.config.LeaseTTL > 0 && s.wal.config.LeaseTTL/3 < fastInterval {
+			fastInterval = max(50*time.Millisecond, s.wal.config.LeaseTTL/3)
+		}
+		fastTicker := time.NewTicker(fastInterval)
+		defer fastTicker.Stop()
+		fallbackTicker := time.NewTicker(fallbackInterval)
+		defer fallbackTicker.Stop()
+
+		sweepExpiredCoordLeases := func() {
+			if cs == nil || cs.Coord() == nil {
+				return
+			}
+			insp, ok := cs.Coord().(coord.Inspector)
+			if !ok {
+				return
+			}
+			nsPrefix := coord.WALLeaseNamespace(base, "")
+			probeCtx, probeCancel := context.WithTimeout(watchCtx, 3*time.Second)
+			leases, err := insp.ListLeases(probeCtx, nsPrefix)
+			probeCancel()
+			if err != nil {
+				return
+			}
+			now := time.Now().UTC()
+			for _, l := range leases {
+				sid := strings.TrimPrefix(l.Namespace, nsPrefix)
+				if sid == "" || sid == myStream {
+					continue
+				}
+				if _, skip := s.config.SkipStreamIDs[sid]; skip {
+					continue
+				}
+				if l.Active(now) {
+					cleanMu.Lock()
+					delete(verifiedClean, sid)
+					delete(failBackoff, sid)
+					cleanMu.Unlock()
+					continue
+				}
+				// Skip streams already verified cleanly retired at this exact FenceEpoch
+				// (eliminates O(retired_streams) S3 LIST storms every 2 seconds!).
+				cleanMu.Lock()
+				cachedEpoch, isClean := verifiedClean[sid]
+				retryAfter := failBackoff[sid]
+				cleanMu.Unlock()
+				if l.OwnerID == "" && isClean && cachedEpoch == l.FenceEpoch {
+					continue
+				}
+				if !retryAfter.IsZero() && now.Before(retryAfter) {
+					continue
+				}
+				leaseKey := path.Join(writersPrefix, sid, ingestWALLeaseObject)
+				recCtx, recCancel := context.WithTimeout(watchCtx, 30*time.Second)
+				replayed, recErr := s.recoverSingleOrphanWALStream(recCtx, leaseKey)
+				recCancel()
+				cleanMu.Lock()
+				if recErr != nil {
+					failBackoff[sid] = time.Now().UTC().Add(fallbackInterval)
+				} else {
+					delete(failBackoff, sid)
+					if l.OwnerID == "" && replayed == 0 {
+						verifiedClean[sid] = l.FenceEpoch
+					} else if replayed > 0 {
+						// Re-read retired epoch next sweep or clear cache once retired.
+						delete(verifiedClean, sid)
+					}
+				}
+				cleanMu.Unlock()
+			}
+		}
+
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-triggerCh:
+				sweepExpiredCoordLeases()
+			case <-fastTicker.C:
+				if cs != nil {
+					sweepExpiredCoordLeases()
+				}
+			case <-fallbackTicker.C:
+				recCtx, recCancel := context.WithTimeout(watchCtx, 30*time.Second)
+				_, _ = s.RecoverOrphanWriterWALs(recCtx)
+				recCancel()
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }

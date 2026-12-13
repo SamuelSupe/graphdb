@@ -157,8 +157,19 @@ func (c *ReaderCache) loadStoreAtLeast(
 ) (loadedGraph, error) {
 	loaded, err := c.Store.loadWithMeta(ctx, tenantID)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrTenantDeleted) {
+			c.Invalidate(tenantID)
+		}
 		return loadedGraph{}, err
 	}
+	// If live storage regressed below a previously cached version (purge+recreate
+	// or overwrite-restore), evict the stale high-version entry so fallback calls
+	// to CachedAtLeast / WithCachedReadOnlyGraphAtLeast can never serve deleted data.
+	c.mu.Lock()
+	if existing, ok := c.entries[tenantID]; ok && loaded.Manifest.Version < existing.manifest.Version {
+		c.deleteEntryLocked(tenantID)
+	}
+	c.mu.Unlock()
 	if minVersion > 0 && loaded.Manifest.Version < minVersion {
 		return loadedGraph{}, fmt.Errorf(
 			"loaded graph version %d is below required version %d",

@@ -62,6 +62,7 @@ type APIError struct {
 	Message    string
 	Retryable  bool
 	RetryAfter time.Duration
+	WriterHint string
 	Detail     map[string]any
 	RawDetail  any
 	Reasons    []map[string]any
@@ -84,6 +85,7 @@ func (e *APIError) Error() string {
 func parseAPIError(resp *http.Response) error {
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	apiErr := apiErrorFromBody(resp.StatusCode, data)
+	apiErr.WriterHint = strings.TrimSpace(resp.Header.Get("X-GraphDB-Writer-Hint"))
 	if apiErr.RetryAfter <= 0 {
 		if retryAfter := parseRetryAfter(resp.Header.Get("Retry-After")); retryAfter > 0 {
 			apiErr.RetryAfter = retryAfter

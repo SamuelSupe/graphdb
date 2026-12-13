@@ -54,6 +54,12 @@ type Server struct {
 	GCWorkers              int
 	IngestReceiptGCEnabled *bool
 	IngestReceiptMaxAge    time.Duration
+	AdvertiseURL           string
+	WriterForwarding       bool
+	WriterForwardAllowlist []string
+	WriterForwardTimeout   time.Duration
+	forwardClientOnce      sync.Once
+	forwardClient          *http.Client
 	maintenanceWG          sync.WaitGroup
 	acceptedHTTPLogCount   atomic.Uint64
 	lazyUnavailable        sync.Map

@@ -29,7 +29,7 @@ import (
 
 func runCoordCommand(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: graphdb coord <serve|rebuild-from-s3|inspect> [flags]")
+		return fmt.Errorf("usage: graphdb coord <serve|rebuild-from-s3|inspect|member> [flags]")
 	}
 	switch args[0] {
 	case "serve":
@@ -38,8 +38,10 @@ func runCoordCommand(ctx context.Context, args []string) error {
 		return runCoordRebuildFromS3(ctx, args[1:])
 	case "inspect":
 		return runCoordInspect(ctx, args[1:])
+	case "member":
+		return runCoordMember(ctx, args[1:])
 	default:
-		return fmt.Errorf("unknown coord subcommand %q (expected serve, rebuild-from-s3, or inspect)", args[0])
+		return fmt.Errorf("unknown coord subcommand %q (expected serve, rebuild-from-s3, inspect, or member)", args[0])
 	}
 }
 
@@ -180,6 +182,7 @@ func runCoordServe(ctx context.Context, args []string) error {
 	nodeID := fs.String("node-id", strings.TrimSpace(os.Getenv("GRAPHDB_COORD_NODE_ID")), "Raft node ID")
 	peersRaw := fs.String("peers", strings.TrimSpace(os.Getenv("GRAPHDB_COORD_PEERS")), "Raft peers id1=url1,id2=url2,id3=url3")
 	clusterIDFlag := fs.String("cluster-id", strings.TrimSpace(os.Getenv("GRAPHDB_COORD_CLUSTER_ID")), "shared Raft cluster ID")
+	allowFollowerWatch := fs.Bool("allow-follower-watch", strings.EqualFold(strings.TrimSpace(os.Getenv("GRAPHDB_COORD_ALLOW_FOLLOWER_WATCH")), "true"), "allow Raft followers to serve opt-in Watch fanout streams")
 	fsyncInterval := fs.Duration("fsync-interval", 2*time.Millisecond, "WAL fsync interval")
 	snapInterval := fs.Duration("snapshot-interval", 30*time.Second, "S3 snapshot interval")
 	snapRetention := fs.Int("snapshot-retention", envIntOrDefault("GRAPHDB_COORD_SNAPSHOT_RETENTION", 10), "max S3 snapshots")
@@ -235,11 +238,17 @@ func runCoordServe(ctx context.Context, args []string) error {
 	}()
 
 	var (
-		coordStore  coord.Store
-		raftHandler coordraft.RPCHandler
-		rsPtr       atomic.Pointer[coordraft.Store]
-		ownerStopCh chan struct{}
+		coordStore      coord.Store
+		raftHandler     coordraft.RPCHandler
+		rsPtr           atomic.Pointer[coordraft.Store]
+		ownerStopCh     chan struct{}
+		serverClusterID string
 	)
+	abortOnConflict := func(conflictErr error) {
+		ownerConflicted.Store(true)
+		ownerConflictErr.CompareAndSwap(nil, &conflictErr)
+		serveCancel()
+	}
 	if raftMode {
 		var peerTLSCfg *tls.Config
 		pCert, pKey := strings.TrimSpace(*peerTLSCert), strings.TrimSpace(*peerTLSKey)
@@ -262,6 +271,7 @@ func runCoordServe(ctx context.Context, args []string) error {
 		if sharedClusterID == "" {
 			sharedClusterID = defaultRaftClusterID(*prefix, peers)
 		}
+		serverClusterID = sharedClusterID
 		if s3Store != nil {
 			if existing, active, chkErr := storage.ActiveCoordOwner(ctx, s3Store, strings.TrimSpace(*prefix)); chkErr != nil {
 				return fmt.Errorf("coord serve: check S3 owner: %w", chkErr)
@@ -285,11 +295,6 @@ func runCoordServe(ctx context.Context, args []string) error {
 		raftDir := strings.TrimSpace(*dataDir)
 		if modeNorm == coordengine.StorageMemory {
 			raftDir = ""
-		}
-		abortOnConflict := func(conflictErr error) {
-			ownerConflicted.Store(true)
-			ownerConflictErr.CompareAndSwap(nil, &conflictErr)
-			serveCancel()
 		}
 		syncOwner := func() {
 			if s3Store == nil || ownerConflicted.Load() {
@@ -320,10 +325,11 @@ func runCoordServe(ctx context.Context, args []string) error {
 			}
 		}
 		rs, err := coordraft.OpenStore(coordraft.StoreConfig{
-			NodeID: strings.TrimSpace(*nodeID), Peers: peers, DataDir: raftDir,
+			NodeID: strings.TrimSpace(*nodeID), ClusterID: sharedClusterID, Peers: peers, DataDir: raftDir,
 			AuthToken: *authToken, ClientTLSConfig: peerTLSCfg, BackupStore: backup,
 			BackupPrefix: strings.TrimSpace(*prefix), SnapshotInterval: *snapInterval, SnapshotRetentionCount: *snapRetention,
-			OnLeaderChange: func(_ bool, _ uint64) { syncOwner() },
+			AllowFollowerWatch: *allowFollowerWatch,
+			OnLeaderChange:     func(_ bool, _ uint64) { syncOwner() },
 		})
 		if err != nil {
 			return fmt.Errorf("coord serve raft: %w", err)
@@ -347,6 +353,23 @@ func runCoordServe(ctx context.Context, args []string) error {
 		}
 		coordStore, raftHandler = rs, rs
 	} else {
+		// Guard S3 backups behind active ownership so a rejected startup or late
+		// owner conflict NEVER uploads stale snapshots on Engine.Close() or ticks.
+		var standaloneClaimed atomic.Bool
+		if backup != nil {
+			backup = guardedCoordBackupStore{
+				base: backup,
+				allow: func() bool {
+					if !standaloneClaimed.Load() || ownerConflicted.Load() {
+						return false
+					}
+					ownerMu.Lock()
+					g := ownerGuard
+					ownerMu.Unlock()
+					return g != nil && !g.Conflicted() && !g.Superseded()
+				},
+			}
+		}
 		// Open local engine FIRST so flock prevents a duplicate process from clobbering S3 owner.json.
 		eng, err := coordengine.Open(coordengine.Config{
 			Storage: modeNorm, DataDir: strings.TrimSpace(*dataDir),
@@ -357,24 +380,38 @@ func runCoordServe(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
+		clusterDir := ""
+		if modeNorm == coordengine.StorageLocal {
+			clusterDir = strings.TrimSpace(*dataDir)
+		}
+		cid := strings.TrimSpace(*clusterIDFlag)
+		if cid == "" {
+			cid, err = storage.LoadOrCreateCoordClusterID(clusterDir)
+			if err != nil {
+				_ = eng.Close()
+				return fmt.Errorf("coord serve: %w", err)
+			}
+		}
+		serverClusterID = cid
 		if s3Store != nil {
-			clusterDir := ""
-			if modeNorm == coordengine.StorageLocal {
-				clusterDir = strings.TrimSpace(*dataDir)
-			}
-			cid, err := storage.LoadOrCreateCoordClusterID(clusterDir)
-			if err != nil {
-				_ = eng.Close()
-				return fmt.Errorf("coord serve: %w", err)
-			}
 			host, _ := os.Hostname()
-			ownerGuard, err = storage.ClaimCoordOwner(ctx, storage.CoordOwnerConfig{
+			g, claimErr := storage.ClaimCoordOwner(ctx, storage.CoordOwnerConfig{
 				Blobs: s3Store, Prefix: strings.TrimSpace(*prefix), ClusterID: cid, InstanceID: host, Mode: "remote", StartHeartbeat: true,
+				OnConflict: func(existing storage.CoordOwnerMarker) {
+					cErr := fmt.Errorf("coord serve: %w: S3 owner conflict with %s cluster=%q instance=%q",
+						storage.ErrCoordOwnerConflict, existing.Mode, existing.ClusterID, existing.InstanceID)
+					_, _ = fmt.Fprintf(os.Stderr, "%v\n", cErr)
+					abortOnConflict(cErr)
+				},
 			})
-			if err != nil {
+			if claimErr != nil {
 				_ = eng.Close()
-				return fmt.Errorf("coord serve: %w", err)
+				return fmt.Errorf("coord serve: %w", claimErr)
 			}
+			ownerMu.Lock()
+			ownerGuard = g
+			ownerMu.Unlock()
+			standaloneClaimed.Store(true)
 		}
 		coordStore = eng
 	}
@@ -386,7 +423,8 @@ func runCoordServe(ctx context.Context, args []string) error {
 	}()
 
 	srv, err := coordrpc.NewServer(coordrpc.ServerConfig{
-		Store: coordStore, RaftHandler: raftHandler, AuthToken: *authToken, ReadAuthToken: *readAuthToken,
+		Store: coordStore, RaftHandler: raftHandler, ClusterID: serverClusterID,
+		AuthToken: *authToken, ReadAuthToken: *readAuthToken,
 		TLSCertFile: *tlsCert, TLSKeyFile: *tlsKey, TLSClientCAFile: *tlsClientCA,
 	})
 	if err != nil {
@@ -482,6 +520,63 @@ func runCoordInspect(ctx context.Context, args []string) error {
 	}
 	defer func() { _ = client.Close() }()
 	resp, err := client.Inspect(ctx, strings.TrimSpace(*tenant), strings.TrimSpace(*prefix), *limit)
+	if err != nil {
+		return err
+	}
+	return writeIndentedJSON(resp)
+}
+
+func runCoordMember(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: graphdb coord member <list|add-learner|promote|remove> [flags]")
+	}
+	action := strings.ToLower(strings.TrimSpace(args[0]))
+	fs := flag.NewFlagSet("coord member "+action, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	endpoint := fs.String("endpoint", firstEnv("GRAPHDB_COORD_ENDPOINTS"), "coord endpoint URL(s)")
+	authToken := fs.String("auth-token", strings.TrimSpace(os.Getenv("GRAPHDB_COORD_AUTH_TOKEN")), "read-write bearer token")
+	tlsCA := fs.String("tls-ca", strings.TrimSpace(os.Getenv("GRAPHDB_COORD_TLS_CA_FILE")), "TLS CA PEM")
+	tlsCert := fs.String("tls-cert", strings.TrimSpace(os.Getenv("GRAPHDB_COORD_TLS_CERT_FILE")), "client TLS cert PEM")
+	tlsKey := fs.String("tls-key", strings.TrimSpace(os.Getenv("GRAPHDB_COORD_TLS_KEY_FILE")), "client TLS key PEM")
+	tlsServerName := fs.String("tls-server-name", strings.TrimSpace(os.Getenv("GRAPHDB_COORD_TLS_SERVER_NAME")), "TLS server name")
+	id := fs.String("id", "", "member node ID")
+	peerEndpoint := fs.String("peer-endpoint", "", "member HTTP(S) URL (for add-learner)")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*endpoint) == "" {
+		return fmt.Errorf("--endpoint (or GRAPHDB_COORD_ENDPOINTS) is required")
+	}
+	client, err := coordrpc.NewClient(coordrpc.ClientConfig{
+		Endpoints: strings.Split(*endpoint, ","), AuthToken: *authToken,
+		TLSCAFile: *tlsCA, TLSCertFile: *tlsCert, TLSKeyFile: *tlsKey, TLSServerName: *tlsServerName,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = client.Close() }()
+	var resp coordrpc.ClusterMembersResponse
+	switch action {
+	case "list":
+		resp, err = client.ClusterMembers(ctx)
+	case "add-learner":
+		if strings.TrimSpace(*id) == "" || strings.TrimSpace(*peerEndpoint) == "" {
+			return fmt.Errorf("add-learner requires --id and --peer-endpoint")
+		}
+		resp, err = client.AddLearner(ctx, strings.TrimSpace(*id), strings.TrimSpace(*peerEndpoint))
+	case "promote":
+		if strings.TrimSpace(*id) == "" {
+			return fmt.Errorf("promote requires --id")
+		}
+		resp, err = client.PromoteVoter(ctx, strings.TrimSpace(*id))
+	case "remove":
+		if strings.TrimSpace(*id) == "" {
+			return fmt.Errorf("remove requires --id")
+		}
+		resp, err = client.RemoveNode(ctx, strings.TrimSpace(*id))
+	default:
+		return fmt.Errorf("unknown member subcommand %q (expected list, add-learner, promote, or remove)", action)
+	}
 	if err != nil {
 		return err
 	}

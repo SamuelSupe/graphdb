@@ -307,6 +307,10 @@ func (s *Runner) continueGC(ctx context.Context, offset *int) {
 		var runReport MaintenanceReport
 		var tenantReport TenantMaintenanceReport
 		s.maybeRunGC(opCtx, tenant, now, config.Maintenance, false, &runReport, &tenantReport)
+		if tenantReport.Skipped == "owned_by_other_writer" {
+			s.forgetGC(tenant)
+			continue
+		}
 		if len(runReport.Errors) > 0 && opCtx.Err() == nil {
 			s.deferGCContinuation(tenant, now.Add(gcContinuationRetryBackoff))
 		}
@@ -390,6 +394,9 @@ func (s *Runner) inodePressure(_ context.Context) bool {
 }
 
 func (s *Runner) maintainTenant(ctx context.Context, tenantID string, now time.Time, inodePressure, pressureOnly bool, report *MaintenanceReport) TenantMaintenanceReport {
+	if heldByOther, err := s.Store.TenantWriterLeaseHeldByOther(ctx, tenantID); err == nil && heldByOther {
+		return TenantMaintenanceReport{TenantID: tenantID, Skipped: "owned_by_other_writer"}
+	}
 	manifest, err := s.Store.CurrentManifest(ctx, tenantID)
 	if err != nil {
 		report.addError(tenantID, "manifest", err)
@@ -542,6 +549,12 @@ func (s *Runner) CompactDecision(ctx context.Context, tenantID string, manifest 
 }
 
 func (s *Runner) maybeRunGC(ctx context.Context, tenantID string, now time.Time, config storage.TenantMaintenanceConfig, inodePressure bool, report *MaintenanceReport, tenantReport *TenantMaintenanceReport) {
+	if heldByOther, err := s.Store.TenantWriterLeaseHeldByOther(ctx, tenantID); err == nil && heldByOther {
+		if tenantReport != nil && tenantReport.Skipped == "" {
+			tenantReport.Skipped = "owned_by_other_writer"
+		}
+		return
+	}
 	config = s.effectiveGCConfig(config)
 	if config.GCIntervalSeconds == nil || *config.GCIntervalSeconds <= 0 {
 		s.forgetGC(tenantID)

@@ -326,6 +326,8 @@ func (c *ReaderCache) publishGraph(tenantID string, loaded loadedGraph) bool {
 		return false
 	}
 	if current, exists := c.entries[tenantID]; exists &&
+		!current.expiresAt.Equal(time.Unix(1, 0)) &&
+		cacheEntryFresh(current, now, 0) &&
 		cacheEntryNewerThanLoaded(current, loaded) {
 		c.mu.Unlock()
 		return true
@@ -390,7 +392,7 @@ func (c *ReaderCache) CachedAtLeast(tenantID string, minVersion int64) (*graph.G
 	now := time.Now()
 	c.mu.RLock()
 	entry, ok := c.entries[tenantID]
-	if !ok || entry.manifest.Version < minVersion {
+	if !ok || entry.manifest.Version < minVersion || entry.expiresAt.Equal(time.Unix(1, 0)) {
 		c.mu.RUnlock()
 		return nil, Manifest{}, false, nil
 	}
@@ -413,7 +415,7 @@ func (c *ReaderCache) WithCachedReadOnlyGraphAtLeast(tenantID string, minVersion
 	now := time.Now()
 	c.mu.RLock()
 	entry, ok := c.entries[tenantID]
-	if !ok || entry.manifest.Version < minVersion {
+	if !ok || entry.manifest.Version < minVersion || entry.expiresAt.Equal(time.Unix(1, 0)) {
 		c.mu.RUnlock()
 		return false, nil
 	}

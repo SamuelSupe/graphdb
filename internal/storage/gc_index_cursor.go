@@ -92,13 +92,6 @@ func gcIndexPrefix(key string) string {
 	return ""
 }
 
-func gcIndexCursorKey(cursor string) string {
-	if key, _, ok := decodeGCIndexCursor(cursor); ok {
-		return key
-	}
-	return cursor
-}
-
 func gcIndexVersionPosition(prefix, key string) (version int64, name, child string, ok bool) {
 	relative := strings.TrimPrefix(key, prefix)
 	name, child, _ = strings.Cut(relative, "/")
@@ -140,21 +133,6 @@ func gcIndexObjectPosition(key string, done bool) gcIndexPosition {
 		p.version, p.versionName, _, p.versioned = gcIndexVersionPosition(p.prefix, p.key)
 	}
 	return p
-}
-
-// Retain the same validation/canonicalization as encodeGCIndexCursor while
-// leaving the position decoded until a continuation is returned to the caller.
-func newGCIndexPosition(prefix, key string, done bool) (gcIndexPosition, bool) {
-	if original, directoryDone, ok := decodeGCIndexCursor(key); ok {
-		key, done = original, directoryDone
-	}
-	if done {
-		key = strings.TrimSuffix(key, "/")
-	}
-	if !validGCIndexCursorKey(prefix, key) {
-		return gcIndexPosition{}, false
-	}
-	return gcIndexObjectPosition(key, done), true
 }
 
 // compareGCIndexPositions accepts both real object keys and encoded GC

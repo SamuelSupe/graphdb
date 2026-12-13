@@ -1,8 +1,14 @@
 package storage
 
 import (
+	"context"
 	"errors"
+	"path"
+	"strconv"
+	"strings"
 	"time"
+
+	"github.com/SamuelSupe/graphdb/v3/internal/coord/engine"
 )
 
 type gcViewKey struct{}
@@ -164,4 +170,192 @@ func gcObjectWithinGracePeriod(lastModified time.Time, now time.Time, grace time
 		return true
 	}
 	return now.Sub(lastModified) < grace
+}
+
+const maxGCRetiredTrackedKeys = 65536
+
+// gcObjectWithinRetirementGrace gates object deletion on BOTH creation time
+// (LastModified) and true retirement observation time (first time GC observed
+// the object unreferenced). This prevents long-lived (>grace) snapshots,
+// commits, or index pages from being deleted immediately upon supersession
+// while stateless remote readers are still reading them.
+func (s *TenantStore) gcObjectWithinRetirementGrace(key string, lastModified time.Time, now time.Time, grace time.Duration, dryRun bool) bool {
+	if grace <= 0 {
+		return false
+	}
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	if s.gcRetiredAt == nil {
+		s.gcRetiredAt = make(map[string]time.Time)
+	}
+	firstUnref, seen := s.gcRetiredAt[key]
+	if !seen {
+		if !dryRun {
+			if len(s.gcRetiredAt) >= maxGCRetiredTrackedKeys {
+				for k, ts := range s.gcRetiredAt {
+					if now.Sub(ts) >= grace {
+						delete(s.gcRetiredAt, k)
+					}
+					if len(s.gcRetiredAt) < maxGCRetiredTrackedKeys {
+						break
+					}
+				}
+				if len(s.gcRetiredAt) >= maxGCRetiredTrackedKeys {
+					for k := range s.gcRetiredAt {
+						delete(s.gcRetiredAt, k)
+						break
+					}
+				}
+			}
+			s.gcRetiredAt[key] = now
+		}
+		return true
+	}
+	if gcObjectWithinGracePeriod(lastModified, now, grace) {
+		return true
+	}
+	if firstUnref.After(now) {
+		return true
+	}
+	return now.Sub(firstUnref) < grace
+}
+
+func (s *TenantStore) clearGCRetiredKey(key string) {
+	if key == "" {
+		return
+	}
+	s.lockMu.Lock()
+	delete(s.gcRetiredAt, key)
+	s.lockMu.Unlock()
+}
+
+func (s *TenantStore) clearGCRetiredPrefix(prefix string) {
+	if prefix == "" {
+		return
+	}
+	s.lockMu.Lock()
+	for k := range s.gcRetiredAt {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.gcRetiredAt, k)
+		}
+	}
+	s.lockMu.Unlock()
+}
+
+type gcReaderWatermark struct {
+	active           bool
+	version          int64
+	snapshotFloor    int64
+	hasSnapshotFloor bool
+	readers          int
+	ignored          int
+}
+
+// computeGCReaderWatermark scans active remote reader heartbeats so GC never
+// reclaims snapshots, commits, or index files still needed by lagging remote
+// stateless readers. Fails closed on incomplete heartbeat scans.
+func (s *TenantStore) computeGCReaderWatermark(ctx context.Context, tenantID string, options GCOptions) (gcReaderWatermark, error) {
+	maxAge := options.ReaderMaxAge
+	if maxAge <= 0 {
+		maxAge = readerHeartbeatDefaultMaxAge
+	}
+	scanLimit := options.ReaderScanLimit
+	if scanLimit <= 0 {
+		scanLimit = readerHeartbeatScanLimit
+	}
+	heartbeats, err := s.ListReaderHeartbeatsWithOptions(ctx, tenantID, ReaderHeartbeatListOptions{
+		MaxAge:        maxAge,
+		Limit:         readerHeartbeatListLimit,
+		ScanLimit:     scanLimit,
+		DeleteExpired: !options.DryRun,
+	})
+	if err != nil {
+		return gcReaderWatermark{}, err
+	}
+	now := time.Now().UTC()
+	var wm gcReaderWatermark
+	for _, hb := range heartbeats {
+		if maxAge > 0 && !hb.LastSeenAt.IsZero() && now.Sub(hb.LastSeenAt) > maxAge {
+			continue
+		}
+		v := hb.VisibleVersion
+		if hb.SnapshotVersion > 0 && (v <= 0 || hb.SnapshotVersion < v) {
+			v = hb.SnapshotVersion
+		}
+		// Do NOT filter out !hb.Consistent: production reader heartbeats set
+		// Consistent = (VersionLag == 0), so every lagging remote reader publishes
+		// Consistent=false and MUST still be protected by the watermark (P0-R7-18).
+		if v <= 0 {
+			wm.ignored++
+			continue
+		}
+		wm.readers++
+		if !wm.active || v < wm.version {
+			wm.active = true
+			wm.version = v
+		}
+		if !wm.hasSnapshotFloor || hb.SnapshotVersion < wm.snapshotFloor {
+			wm.hasSnapshotFloor = true
+			wm.snapshotFloor = hb.SnapshotVersion
+		}
+	}
+	return wm, nil
+}
+
+// parseControlArchiveName parses "r<20-digit-rev>-<put|del>-<hash>.bin".
+func parseControlArchiveName(base string) (rev uint64, deleted bool, ok bool) {
+	if !strings.HasPrefix(base, "r") || !strings.HasSuffix(base, ".bin") {
+		return 0, false, false
+	}
+	parts := strings.SplitN(strings.TrimPrefix(base, "r"), "-", 3)
+	if len(parts) != 3 {
+		return 0, false, false
+	}
+	parsedRev, err := strconv.ParseUint(parts[0], 10, 64)
+	if err != nil {
+		return 0, false, false
+	}
+	switch parts[1] {
+	case "del":
+		return parsedRev, true, true
+	case "put":
+		return parsedRev, false, true
+	default:
+		return 0, false, false
+	}
+}
+
+// parseS3CoordSnapshotRev parses BOTH real engine.BackupSnapshotToS3 filenames
+// ("<20-digit-rev>-<timestamp>.snap.gz") and legacy ("snap-<rev>.snap.gz") (P0-R7-20).
+func parseS3CoordSnapshotRev(base string) (uint64, bool) {
+	if !strings.HasSuffix(base, ".snap.gz") {
+		return 0, false
+	}
+	stem := strings.TrimSuffix(base, ".snap.gz")
+	if strings.HasPrefix(stem, "snap-") {
+		rev, err := strconv.ParseUint(strings.TrimPrefix(stem, "snap-"), 10, 64)
+		return rev, err == nil
+	}
+	revStr, _, _ := strings.Cut(stem, "-")
+	rev, err := strconv.ParseUint(revStr, 10, 64)
+	return rev, err == nil
+}
+
+// latestCoordSnapshotRev returns the highest coordinator S3 snapshot revision
+// present under <prefix>/coord/snapshots/ (0 if none exist).
+func latestCoordSnapshotRev(ctx context.Context, blobs ObjectStore, prefix string) uint64 {
+	if blobs == nil {
+		return 0
+	}
+	items, err := blobs.List(ctx, engine.S3SnapshotPrefix(prefix))
+	if err != nil {
+		return 0
+	}
+	var maxRev uint64
+	for _, item := range items {
+		if rev, ok := parseS3CoordSnapshotRev(path.Base(item.Key)); ok && rev > maxRev {
+			maxRev = rev
+		}
+	}
+	return maxRev
 }

@@ -20,6 +20,7 @@ import (
 const (
 	fastReadByteArrayBatch     = 1024
 	maxParquetDecodeRows       = int64(16_000_000)
+	maxParquetStreamingRows    = int64(256_000_000)
 	maxParquetDecodeAllocBytes = int64(256 << 20)
 	maxParquetRowsPerCompByte  = int64(4096)
 	minParquetRatioCheckRows   = int64(65536)
@@ -29,6 +30,17 @@ const (
 // declare absurdly large NumRows relative to actual column chunk bytes BEFORE
 // ReadRowGroupsFast or pqarrow allocates upfront column buffers (preventing OOM).
 func ValidateParquetRowBudget(pqReader *pqfile.Reader, rowGroups []int) error {
+	return validateParquetRowBudget(pqReader, rowGroups, maxParquetDecodeRows, maxParquetDecodeAllocBytes)
+}
+
+// ValidateParquetStreamingRowBudget validates Parquet footer & row-group row
+// counts and compression ratios before streaming batch decoding (ReadRecordReader),
+// rejecting forged multi-billion-row footers and compression bombs without OOM.
+func ValidateParquetStreamingRowBudget(pqReader *pqfile.Reader, rowGroups []int) error {
+	return validateParquetRowBudget(pqReader, rowGroups, maxParquetStreamingRows, 0)
+}
+
+func validateParquetRowBudget(pqReader *pqfile.Reader, rowGroups []int, maxRows int64, maxUpfrontBytes int64) error {
 	if pqReader == nil {
 		return nil
 	}
@@ -38,8 +50,32 @@ func ValidateParquetRowBudget(pqReader *pqfile.Reader, rowGroups []int) error {
 	}
 	numRG := fileMeta.NumRowGroups()
 	numCols := fileMeta.Schema.NumColumns()
-	if numRG == 0 || numCols == 0 {
+	fileNumRows := fileMeta.NumRows
+	if fileNumRows < 0 || fileNumRows > maxRows {
+		return fmt.Errorf("corrupt parquet file: declared num_rows %d exceeds safe limit %d", fileNumRows, maxRows)
+	}
+	if numRG == 0 {
+		if fileNumRows > 0 {
+			return fmt.Errorf("corrupt parquet file: declared %d rows with zero row groups", fileNumRows)
+		}
 		return nil
+	}
+	if numCols == 0 {
+		return nil
+	}
+	var allRGRows int64
+	for i := 0; i < numRG; i++ {
+		rgRows := fileMeta.RowGroup(i).NumRows()
+		if rgRows < 0 || rgRows > maxRows {
+			return fmt.Errorf("corrupt parquet row group %d: row count %d exceeds safe limit %d", i, rgRows, maxRows)
+		}
+		allRGRows += rgRows
+		if allRGRows > maxRows {
+			return fmt.Errorf("corrupt parquet file: total row count %d exceeds safe limit %d", allRGRows, maxRows)
+		}
+	}
+	if fileNumRows > allRGRows {
+		return fmt.Errorf("corrupt parquet file: declared num_rows %d exceeds row group sum %d", fileNumRows, allRGRows)
 	}
 	selected := rowGroups
 	if selected == nil {
@@ -56,12 +92,9 @@ func ValidateParquetRowBudget(pqReader *pqfile.Reader, rowGroups []int) error {
 		}
 		rgMeta := fileMeta.RowGroup(rgIdx)
 		rgRows := rgMeta.NumRows()
-		if rgRows < 0 || rgRows > maxParquetDecodeRows {
-			return fmt.Errorf("corrupt parquet row group %d: row count %d exceeds safe limit %d", rgIdx, rgRows, maxParquetDecodeRows)
-		}
 		totalRows += rgRows
-		if totalRows > maxParquetDecodeRows {
-			return fmt.Errorf("corrupt parquet file: total row count %d exceeds safe limit %d", totalRows, maxParquetDecodeRows)
+		if totalRows > maxRows {
+			return fmt.Errorf("corrupt parquet file: total row count %d exceeds safe limit %d", totalRows, maxRows)
 		}
 		if rgRows == 0 {
 			continue
@@ -81,16 +114,18 @@ func ValidateParquetRowBudget(pqReader *pqfile.Reader, rowGroups []int) error {
 				return fmt.Errorf("corrupt parquet column chunk (%d,%d): num_values %d < row_group rows %d", rgIdx, c, colMeta.NumValues(), rgRows)
 			}
 			rgCompressed += comp
-			switch colMeta.Type() {
-			case parquet.Types.Int64, parquet.Types.Double:
-				totalUpfront += rgRows * 8
-			case parquet.Types.ByteArray, parquet.Types.Int32, parquet.Types.Float:
-				totalUpfront += (rgRows + 1) * 4
-			default:
-				totalUpfront += rgRows
-			}
-			if totalUpfront > maxParquetDecodeAllocBytes {
-				return fmt.Errorf("corrupt parquet file: required buffer allocation %d exceeds safe limit %d", totalUpfront, maxParquetDecodeAllocBytes)
+			if maxUpfrontBytes > 0 {
+				switch colMeta.Type() {
+				case parquet.Types.Int64, parquet.Types.Double:
+					totalUpfront += rgRows * 8
+				case parquet.Types.ByteArray, parquet.Types.Int32, parquet.Types.Float:
+					totalUpfront += (rgRows + 1) * 4
+				default:
+					totalUpfront += rgRows
+				}
+				if totalUpfront > maxUpfrontBytes {
+					return fmt.Errorf("corrupt parquet file: required buffer allocation %d exceeds safe limit %d", totalUpfront, maxUpfrontBytes)
+				}
 			}
 		}
 		if rgCompressed <= 0 {

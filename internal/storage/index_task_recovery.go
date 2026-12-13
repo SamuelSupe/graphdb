@@ -11,7 +11,7 @@ func (s *TenantStore) reconcileInactiveIndexTask(
 	ctx context.Context,
 	task IndexTask,
 ) IndexTask {
-	if !indexTaskStillActive(task) || task.OwnerID == "" {
+	if s.ReadOnly || !indexTaskStillActive(task) || task.OwnerID == "" {
 		return task
 	}
 	active, err := s.indexTaskActive(

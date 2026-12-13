@@ -17,6 +17,7 @@ type commitIndexUpdate struct {
 	maintenanceDone    <-chan struct{}
 	before             *graph.Graph
 	after              *graph.Graph
+	ephemeralAfter     *graph.Graph
 	mutations          graph.Mutations
 	report             graph.ApplyReport
 	version            int64
@@ -73,6 +74,15 @@ func (s *TenantStore) enqueueCommitIndexUpdate(ctx context.Context, tenantID str
 	work.waitFor = s.indexUpdateTails[tenantID]
 	s.indexUpdateTails[tenantID] = work.done
 	s.indexUnreservedTails[tenantID] = work.done
+	if work.deferred {
+		if s.indexDeferredTails == nil {
+			s.indexDeferredTails = make(map[string]chan struct{})
+		}
+		s.indexDeferredTails[tenantID] = work.done
+		if work.waitFor != nil {
+			work.ephemeralAfter = nil
+		}
+	}
 	if work.onlineRebuild {
 		if s.localIndexMaintenance == nil {
 			s.localIndexMaintenance = make(map[string]int)
@@ -103,8 +113,11 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 	defer s.recordMaintenance("index_work", time.Now())
 	catalogMissing := false
 	defer func() {
+		work.before = nil
+		work.after = nil
 		work.err = indexErr
 		s.indexUpdateMu.Lock()
+		work.ephemeralAfter = nil
 		if s.pendingIngestIndexes[tenantID] == work {
 			delete(s.pendingIngestIndexes, tenantID)
 		}
@@ -134,6 +147,7 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 		}
 	}()
 	if work.waitFor != nil {
+		work.ephemeralAfter = nil
 		started := time.Now()
 		_, waitSpan := startStorageSpan(ctx, "graphdb.storage.commit.index_wait_previous", tenantTraceAttr(tenantID))
 		select {
@@ -152,6 +166,7 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 	}
 	s.indexUpdateMu.Unlock()
 	if work.maintenanceDone != nil {
+		work.ephemeralAfter = nil
 		select {
 		case <-work.maintenanceDone:
 		case <-ctx.Done():
@@ -216,6 +231,7 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 			// before retrying; growing it in place can deadlock concurrent builds.
 			// Keep coalescing without retaining a graph until its budget fits.
 			if min(actualBytes, limit) > min(estimatedBytes, limit) {
+				work.ephemeralAfter = nil
 				s.indexUpdateMu.Unlock()
 				unlock()
 				releaseMemory()
@@ -224,12 +240,17 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 			if s.pendingIngestIndexes[tenantID] == work {
 				delete(s.pendingIngestIndexes, tenantID)
 			}
+			ephemeralAfter := work.ephemeralAfter
+			work.ephemeralAfter = nil
+			targetVersion := work.version
 			s.indexUpdateMu.Unlock()
 			cached, ok := s.getWriteCache(tenantID)
 			unlock()
 			defer releaseMemory()
 			if ok && sameManifestReadSet(cached.Manifest, work.manifest) {
 				work.after = cached.Graph
+			} else if ephemeralAfter != nil && ephemeralAfter.Version == targetVersion {
+				work.after = ephemeralAfter
 			} else {
 				// The read view pins the immutable snapshot and commits even if
 				// newer publications or compaction have replaced the tenant head.
@@ -468,6 +489,8 @@ func (s *TenantStore) commitWithinTenantLock(ctx context.Context, tenantID strin
 	indexWork := result.indexUpdate
 	result.indexUpdate = nil
 	s.enqueueCommitIndexUpdate(criticalCtx, tenantID, indexWork)
+	unpinLease := s.pinWriterLease(tenantID)
+	defer unpinLease()
 	releaseCritical()
 	if opts.AfterPublication != nil {
 		opts.AfterPublication()
@@ -787,10 +810,11 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 			tenantTraceAttr(tenantID),
 		}, manifestTraceAttrs("graphdb.manifest", manifest)...)...,
 	)
+	nextCacheBytes := writeCacheBytesForGraphWithCommitTail(nextGraph, logicalBytes, commitTail)
 	err = s.publishCommittedGraph(putManifestCtx, tenantID, loaded, loadedGraph{
 		Graph: nextGraph, Manifest: manifest, DataHash: nextHash,
 		CommitTail: commitTail,
-		CacheBytes: writeCacheBytesForGraphWithCommitTail(nextGraph, logicalBytes, commitTail),
+		CacheBytes: nextCacheBytes,
 	})
 	endStorageSpan(putManifestSpan, err)
 	if err != nil {
@@ -801,14 +825,29 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 		result.IndexWarnings = append(result.IndexWarnings, "relation schema validation checkpoint update failed: "+schemaErr.Error())
 	}
 
-	result.indexUpdate = &commitIndexUpdate{
-		baseVersion: loaded.Manifest.Version,
-		before:      loaded.Graph,
-		after:       nextGraph,
-		mutations:   mutations,
-		report:      report,
-		version:     version,
-		manifest:    manifest,
+	if s.shouldUseOutOfCoreCommitPath(nextGraph, nextCacheBytes) {
+		s.outOfCoreCommits.Add(1)
+		s.outOfCoreDeferredIndexUpdates.Add(1)
+		result.indexUpdate = s.buildOutOfCoreCommitIndexUpdate(
+			loaded.Manifest.Version,
+			version,
+			loaded.Graph,
+			nextGraph,
+			mutations,
+			report,
+			manifest,
+			nextCacheBytes,
+		)
+	} else {
+		result.indexUpdate = &commitIndexUpdate{
+			baseVersion: loaded.Manifest.Version,
+			before:      loaded.Graph,
+			after:       nextGraph,
+			mutations:   mutations,
+			report:      report,
+			version:     version,
+			manifest:    manifest,
+		}
 	}
 
 	return result, nil

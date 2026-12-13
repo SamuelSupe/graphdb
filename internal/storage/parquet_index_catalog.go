@@ -52,6 +52,7 @@ const (
 	parquetIndexCatalogColumnObjectContentHash
 	parquetIndexCatalogColumnSchemaHash
 	parquetIndexCatalogColumnSpecUpdatedAt
+	parquetIndexCatalogColumnObjectSize
 )
 
 const (
@@ -84,7 +85,19 @@ func marshalParquetIndexCatalog(ctx context.Context, catalog IndexCatalog) ([]by
 	edgeShardCount := int64(len(catalog.EdgeShards))
 	entityPageCount := int64(len(catalog.EntityPages))
 
-	return parquetio.WriteRecordTable(ctx, parquetIndexCatalogArrowSchema(), nil, true, func(builder *array.RecordBuilder) error {
+	hasObjectSize := false
+	for _, row := range rows {
+		if row.ObjectSize > 0 {
+			hasObjectSize = true
+			break
+		}
+	}
+	schema := parquetIndexCatalogArrowSchema()
+	if hasObjectSize {
+		schema = cachedParquetIndexCatalogSizedSchema
+	}
+
+	return parquetio.WriteRecordTable(ctx, schema, nil, true, func(builder *array.RecordBuilder) error {
 		bLayoutVersion := builder.Field(parquetIndexCatalogColumnLayoutVersion).(*array.Int64Builder)
 		bTenantID := builder.Field(parquetIndexCatalogColumnTenantID).(*array.StringBuilder)
 		bVersion := builder.Field(parquetIndexCatalogColumnVersion).(*array.Int64Builder)
@@ -117,6 +130,10 @@ func marshalParquetIndexCatalog(ctx context.Context, catalog IndexCatalog) ([]by
 		bObjectContentHash := builder.Field(parquetIndexCatalogColumnObjectContentHash).(*array.StringBuilder)
 		bSchemaHash := builder.Field(parquetIndexCatalogColumnSchemaHash).(*array.StringBuilder)
 		bSpecUpdatedAt := builder.Field(parquetIndexCatalogColumnSpecUpdatedAt).(*array.StringBuilder)
+		var bObjectSize *array.Int64Builder
+		if hasObjectSize {
+			bObjectSize = builder.Field(parquetIndexCatalogColumnObjectSize).(*array.Int64Builder)
+		}
 
 		for _, row := range rows {
 			bLayoutVersion.Append(layoutVersion)
@@ -151,6 +168,9 @@ func marshalParquetIndexCatalog(ctx context.Context, catalog IndexCatalog) ([]by
 			bObjectContentHash.Append(row.ContentHash)
 			bSchemaHash.Append(row.SchemaHash)
 			bSpecUpdatedAt.Append(parquetio.FormatTime(row.UpdatedAt))
+			if bObjectSize != nil {
+				bObjectSize.Append(row.ObjectSize)
+			}
 		}
 		return nil
 	})
@@ -261,6 +281,7 @@ type indexCatalogRow struct {
 	ContentHash    string
 	SchemaHash     string
 	UpdatedAt      time.Time
+	ObjectSize     int64
 }
 
 type parquetIndexCatalogColumnSet struct {
@@ -296,6 +317,7 @@ type parquetIndexCatalogColumnSet struct {
 	objectContentHash *array.String
 	schemaHash        *array.String
 	specUpdatedAt     *array.String
+	objectSize        *array.Int64
 }
 
 func indexCatalogRows(catalog IndexCatalog) ([]indexCatalogRow, error) {
@@ -402,6 +424,7 @@ func indexCatalogRowFromObject(kind string, parent int, child int, object IndexO
 		RowCount:      object.RowCount,
 		ContentHash:   object.ContentHash,
 		SchemaHash:    object.SchemaHash,
+		ObjectSize:    object.Size,
 	}
 }
 
@@ -508,6 +531,7 @@ func (row indexCatalogRow) indexObject() IndexObject {
 		RowCount:    row.RowCount,
 		ContentHash: row.ContentHash,
 		SchemaHash:  row.SchemaHash,
+		Size:        row.ObjectSize,
 	}
 }
 
@@ -610,10 +634,19 @@ func parquetIndexCatalogColumns(batch arrow.RecordBatch) (parquetIndexCatalogCol
 	if columns.specUpdatedAt, err = parquetio.StringColumn(batch, parquetIndexCatalogColumnSpecUpdatedAt, "spec_updated_at"); err != nil {
 		return columns, err
 	}
+	if batch.NumCols() > int64(parquetIndexCatalogColumnObjectSize) {
+		if columns.objectSize, err = parquetio.Int64Column(batch, parquetIndexCatalogColumnObjectSize, "object_size"); err != nil {
+			return columns, err
+		}
+	}
 	return columns, nil
 }
 
 func indexCatalogRowFromColumns(columns parquetIndexCatalogColumnSet, row int) indexCatalogRow {
+	var objSize int64
+	if columns.objectSize != nil {
+		objSize = columns.objectSize.Value(row)
+	}
 	return indexCatalogRow{
 		Kind:           strings.Clone(columns.rowKind.Value(row)),
 		ParentOrdinal:  int(columns.parentOrdinal.Value(row)),
@@ -639,6 +672,7 @@ func indexCatalogRowFromColumns(columns parquetIndexCatalogColumnSet, row int) i
 		ContentHash:    strings.Clone(columns.objectContentHash.Value(row)),
 		SchemaHash:     strings.Clone(columns.schemaHash.Value(row)),
 		UpdatedAt:      parquetio.ParseTime(columns.specUpdatedAt.Value(row)),
+		ObjectSize:     objSize,
 	}
 }
 
@@ -677,6 +711,10 @@ var (
 		{Name: "schema_hash", Type: arrow.BinaryTypes.String, Nullable: false},
 		{Name: "spec_updated_at", Type: arrow.BinaryTypes.String, Nullable: false},
 	}, nil)
+	cachedParquetIndexCatalogSizedSchema = arrow.NewSchema(append(
+		cachedParquetIndexCatalogSchema.Fields(),
+		arrow.Field{Name: "object_size", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+	), nil)
 	cachedParquetIndexCatalogSchemaHash = objectSchemaHash([]string{
 		"layout_version",
 		"tenant_id",

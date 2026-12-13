@@ -144,6 +144,7 @@ func (s *TenantStore) writerFenceStillCurrent(ctx context.Context, tenantID stri
 }
 
 func (s *TenantStore) ensureBoundWriterLease(ctx context.Context, tenantID string, expected writerFenceRef) error {
+	s.touchCachedWriterLease(tenantID)
 	l, meta, err := s.fetchCurrentWriterLease(ctx, tenantID, expected)
 	if err != nil {
 		return err
@@ -160,7 +161,8 @@ func (s *TenantStore) ensureBoundWriterLease(ctx context.Context, tenantID strin
 	if !s.cachedWriterLeaseUsable(l, now) {
 		if cs := s.coordStore(); cs != nil {
 			ns := coord.TenantLeaseNamespace(s.Prefix, tenantID)
-			cl, renewErr := cs.RenewLease(ctx, ns, expected.ownerID, expected.token, expected.epoch, ttl)
+			renewCtx := coord.WithLeaseOwnerEndpoint(ctx, s.AdvertiseEndpoint)
+			cl, renewErr := cs.RenewLease(renewCtx, ns, expected.ownerID, expected.token, expected.epoch, ttl)
 			if renewErr != nil {
 				if errors.Is(renewErr, coord.ErrLeaseFenced) || errors.Is(renewErr, coord.ErrLeaseHeld) {
 					s.evictCachedWriterLeaseIfMatches(tenantID, expected)
@@ -178,12 +180,20 @@ func (s *TenantStore) ensureBoundWriterLease(ctx context.Context, tenantID strin
 			return nil
 		}
 		next := l
+		if s.AdvertiseEndpoint != "" {
+			next.OwnerEndpoint = s.AdvertiseEndpoint
+		}
 		next.UpdatedAt = now
 		next.ExpiresAt = now.Add(ttl)
 		nextMeta, renewErr := s.putLease(ctx, s.writerLeaseKey(tenantID), next, meta)
 		if renewErr != nil {
 			if errors.Is(renewErr, ErrConflict) {
-				s.evictCachedWriterLeaseIfMatches(tenantID, expected)
+				if latest, latestMeta, gErr := s.getWriterLease(ctx, tenantID, s.writerLeaseKey(tenantID)); gErr == nil &&
+					writerLeaseMatchesFence(latest, expected) && s.cachedWriterLeaseUsable(latest, now) {
+					s.setCachedWriterLeaseIfMissingOrMatches(tenantID, expected, latest, latestMeta)
+					return nil
+				}
+				s.evictCachedWriterLeaseIfMatchesETag(tenantID, expected, meta.ETag)
 			}
 			return renewErr
 		}
@@ -214,6 +224,7 @@ func (s *TenantStore) putTenantConditional(ctx context.Context, tenantID string,
 	if err != nil {
 		return ObjectMeta{}, err
 	}
+	s.touchCachedWriterLease(tenantID)
 	atomicCoordFence := s.coordFencedControlKey(tenantID, key)
 	if atomicCoordFence {
 		// Attach RequireFence so coord.CompareAndSwap verifies the active lease
@@ -234,24 +245,14 @@ func (s *TenantStore) putTenantConditional(ctx context.Context, tenantID string,
 	var previous []byte
 	var previousMeta ObjectMeta
 	needBefore := !atomicCoordFence || (!condition.IfNoneMatch && condition.IfMatch == "")
-	if needBefore && !condition.IfNoneMatch {
-		if before := condition.BeforeImage(); before != nil && before.Meta.Exists && condition.IfMatch == before.Meta.ETag {
-			previous, previousMeta = before.Data, before.Meta
-		} else {
-			previous, previousMeta, err = s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
-		}
-		if err != nil && !errors.Is(err, ErrNotFound) {
+	if needBefore {
+		previous, previousMeta, condition, err = s.prepareConditionalBeforeImage(ctx, key, condition)
+		if err != nil {
 			return ObjectMeta{}, err
 		}
+	} else {
+		condition = condition.ClearBeforeImage()
 	}
-	if !condition.IfNoneMatch && condition.IfMatch == "" {
-		if previousMeta.Exists {
-			condition.IfMatch = previousMeta.ETag
-		} else {
-			condition.IfNoneMatch = true
-		}
-	}
-	condition = condition.ClearBeforeImage()
 	meta, err := s.Objects.PutConditional(ctx, key, data, condition)
 	if err != nil {
 		if atomicCoordFence && errors.Is(err, ErrLeaseHeld) {
@@ -277,16 +278,10 @@ func (s *TenantStore) putTenantConditional(ctx context.Context, tenantID string,
 	return meta, nil
 }
 
-func (s *TenantStore) putTenantGenerationConditional(ctx context.Context, tenantID string, key string, data []byte, condition PutCondition) (ObjectMeta, error) {
-	if s.writerFenceBound(ctx, tenantID) {
-		return s.putTenantConditional(ctx, tenantID, key, data, condition)
-	}
-	generation, err := s.currentTenantGeneration(ctx, tenantID)
-	if err != nil {
-		return ObjectMeta{}, err
-	}
+func (s *TenantStore) prepareConditionalBeforeImage(ctx context.Context, key string, condition PutCondition) ([]byte, ObjectMeta, PutCondition, error) {
 	var previous []byte
 	var previousMeta ObjectMeta
+	var err error
 	if !condition.IfNoneMatch {
 		if before := condition.BeforeImage(); before != nil && before.Meta.Exists && condition.IfMatch == before.Meta.ETag {
 			previous, previousMeta = before.Data, before.Meta
@@ -294,7 +289,7 @@ func (s *TenantStore) putTenantGenerationConditional(ctx context.Context, tenant
 			previous, previousMeta, err = s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 		}
 		if err != nil && !errors.Is(err, ErrNotFound) {
-			return ObjectMeta{}, err
+			return nil, ObjectMeta{}, PutCondition{}, err
 		}
 	}
 	if !condition.IfNoneMatch && condition.IfMatch == "" {
@@ -304,7 +299,21 @@ func (s *TenantStore) putTenantGenerationConditional(ctx context.Context, tenant
 			condition.IfNoneMatch = true
 		}
 	}
-	condition = condition.ClearBeforeImage()
+	return previous, previousMeta, condition.ClearBeforeImage(), nil
+}
+
+func (s *TenantStore) putTenantGenerationConditional(ctx context.Context, tenantID string, key string, data []byte, condition PutCondition) (ObjectMeta, error) {
+	if s.writerFenceBound(ctx, tenantID) {
+		return s.putTenantConditional(ctx, tenantID, key, data, condition)
+	}
+	generation, err := s.currentTenantGeneration(ctx, tenantID)
+	if err != nil {
+		return ObjectMeta{}, err
+	}
+	previous, previousMeta, condition, err := s.prepareConditionalBeforeImage(ctx, key, condition)
+	if err != nil {
+		return ObjectMeta{}, err
+	}
 	meta, err := s.Objects.PutConditional(ctx, key, data, condition)
 	if err != nil {
 		return meta, err
@@ -462,7 +471,40 @@ func (s *TenantStore) deleteTenantGenerationObject(ctx context.Context, tenantID
 	return err
 }
 
+// conditionalWritesDisabledForKey returns true when key routes directly to an
+// S3Store configured with disableConditionalWrites=true (ignoring IfMatch/IfNoneMatch).
+func conditionalWritesDisabledForKey(store ObjectStore, key string) bool {
+	if cs := FindCoordinatedObjectStore(store); cs != nil {
+		if cs.isControlPlaneKey(key) {
+			return false
+		}
+		store = cs.Blobs()
+	}
+	cur := store
+	for cur != nil {
+		if s3s, ok := cur.(*S3Store); ok {
+			return s3s.disableConditionalWrites
+		}
+		wrapper, ok := cur.(interface{ UnwrapObjectStore() ObjectStore })
+		if !ok {
+			return false
+		}
+		next := wrapper.UnwrapObjectStore()
+		if next == nil || next == cur {
+			return false
+		}
+		cur = next
+	}
+	return false
+}
+
 func (s *TenantStore) rollbackTenantWrite(ctx context.Context, key string, published ObjectMeta, previous []byte, previousMeta ObjectMeta) error {
+	// Never issue an unconditional PutObject rollback when conditional writes are
+	// disabled on the target store: doing so could silently clobber a newer writer's
+	// object after a fence/generation loss.
+	if conditionalWritesDisabledForKey(s.Objects, key) {
+		return ErrConditionalDeleteUnsupported
+	}
 	condition := PutCondition{IfMatch: published.ETag}
 	if previousMeta.Exists {
 		_, err := s.Objects.PutConditional(ctx, key, previous, condition)

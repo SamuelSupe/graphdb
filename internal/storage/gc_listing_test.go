@@ -167,6 +167,19 @@ func TestLocalGCListingRetentionAndResume(t *testing.T) {
 						for _, object := range objects {
 							want[object.Key] = true
 						}
+					} else if manifest.SnapshotCatalogKey != "" {
+						// Incremental dirty-shard compaction (INV-43) legitimately reuses
+						// unchanged v1/v2 shards inside the live v3 snapshot catalog;
+						// exclude those live reused keys from deletion expectations.
+						if liveCat, catErr := store.getShardedSnapshotCatalog(ctx, "tenant-a", manifest.SnapshotCatalogKey); catErr == nil {
+							delete(want, liveCat.Schema.Key)
+							for _, p := range liveCat.EntityPages {
+								delete(want, p.Key)
+							}
+							for _, es := range liveCat.EdgeShards {
+								delete(want, es.Key)
+							}
+						}
 					}
 				}
 				for _, key := range putExpiredTaskObjectGroup(t, ctx, store, files) {

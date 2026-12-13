@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/coord"
 )
@@ -28,7 +29,7 @@ const (
 // WriteBootstrapSnapshot writes a fresh Raft snapshot and matching HardState
 // (removing any obsolete raft.wal) so DR tools such as RebuildCoordFromS3 can
 // bootstrap standalone AND 3-node Raft coordinator data directories identically.
-func WriteBootstrapSnapshot(dir string, term, index uint64, fsmSnapshot []byte) error {
+func WriteBootstrapSnapshot(dir string, term, index uint64, fsmSnapshot []byte, peers ...Peer) error {
 	if dir == "" {
 		return nil
 	}
@@ -41,10 +42,13 @@ func WriteBootstrapSnapshot(dir string, term, index uint64, fsmSnapshot []byte) 
 	if index == 0 {
 		index = 1
 	}
-	snapW := coord.BinWriter{B: make([]byte, 0, 20+len(fsmSnapshot))}
+	snapW := coord.BinWriter{B: make([]byte, 0, 24+len(fsmSnapshot))}
 	snapW.U64(index)
 	snapW.U64(term)
 	snapW.Bytes(fsmSnapshot)
+	if len(peers) > 0 {
+		writePeers(&snapW, clonePeers(peers))
+	}
 	if err := coord.WriteCRCFile(filepath.Join(dir, raftSnapshotFile), snapW.B); err != nil {
 		return err
 	}
@@ -57,6 +61,7 @@ func WriteBootstrapSnapshot(dir string, term, index uint64, fsmSnapshot []byte) 
 	if err := os.Remove(filepath.Join(dir, raftWALFile)); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("coord raft: remove obsolete %s: %w", raftWALFile, err)
 	}
+	coord.SyncDir(dir)
 	return nil
 }
 
@@ -69,11 +74,12 @@ var (
 type raftStorage struct {
 	diskMu   sync.Mutex // strict lock order: diskMu -> mu
 	dir      string
+	dirLock  *coord.DirLock
 	walFile  *os.File
 	walPos   int64
 	walCap   int64
 	diskEnd  uint64 // highest log index durably written to WAL (Bug #26B)
-	poisoned bool
+	poisoned atomic.Bool
 
 	mu        sync.Mutex
 	logGen    uint64 // monotonic generation bumped on any log truncation / divergent snapshot
@@ -94,13 +100,27 @@ func openRaftStorage(dir string) (*raftStorage, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("coord raft: mkdir %q: %w", dir, err)
 	}
+	lock, err := coord.AcquireDirLock(filepath.Join(dir, "LOCK"))
+	if err != nil {
+		return nil, err
+	}
+	st.dirLock = lock
+	// Remove any orphaned partial streaming snapshot staging files left by a prior crash.
+	if matches, globErr := filepath.Glob(filepath.Join(dir, "install-*.tmp")); globErr == nil {
+		for _, p := range matches {
+			_ = os.Remove(p)
+		}
+	}
 	if err := st.loadHardState(); err != nil {
+		_ = st.Close()
 		return nil, err
 	}
 	if err := st.loadSnapshot(); err != nil {
+		_ = st.Close()
 		return nil, err
 	}
 	if err := st.openAndReplayWAL(); err != nil {
+		_ = st.Close()
 		return nil, err
 	}
 	return st, nil
@@ -109,11 +129,17 @@ func openRaftStorage(dir string) (*raftStorage, error) {
 func (s *raftStorage) Close() error {
 	s.diskMu.Lock()
 	defer s.diskMu.Unlock()
-	if s.walFile == nil {
-		return nil
+	var err error
+	if s.walFile != nil {
+		err = s.walFile.Close()
+		s.walFile = nil
 	}
-	err := s.walFile.Close()
-	s.walFile = nil
+	if s.dirLock != nil {
+		if lErr := s.dirLock.Close(); err == nil {
+			err = lErr
+		}
+		s.dirLock = nil
+	}
 	return err
 }
 
@@ -139,6 +165,22 @@ func (s *raftStorage) Term(index uint64) (uint64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.termLocked(index)
+}
+
+// TermAndMark checks whether index exists at expectedTerm while holding s.mu,
+// invoking onMatch inside s.mu so commitAtomic updates are strictly serialized
+// with WriteWALFrameGuarded's failure rollback check.
+func (s *raftStorage) TermAndMark(index, expectedTerm uint64, onMatch func()) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.termLocked(index)
+	if !ok || t != expectedTerm {
+		return false
+	}
+	if onMatch != nil {
+		onMatch()
+	}
+	return true
 }
 
 func (s *raftStorage) termLocked(index uint64) (uint64, bool) {
@@ -175,6 +217,24 @@ func (s *raftStorage) EntriesFrom(startIndex uint64, maxCount int) ([]LogEntry, 
 	out := make([]LogEntry, end-off)
 	copy(out, s.entries[off:end])
 	return out, true
+}
+
+// ConfChangeEntries returns all EntryConfChange records currently in the active log
+// suffix (after snapMeta.LastIncludedIndex) in index order, along with snapMeta.Peers.
+func (s *raftStorage) ConfChangeEntries() ([]Peer, []LogEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var base []Peer
+	if len(s.snapMeta.Peers) > 0 {
+		base = append([]Peer(nil), s.snapMeta.Peers...)
+	}
+	var out []LogEntry
+	for _, e := range s.entries {
+		if e.Kind == EntryConfChange {
+			out = append(out, e)
+		}
+	}
+	return base, out
 }
 
 // ReadReplicationSlice atomically inspects snapshot vs log suffix under s.mu so a
@@ -214,22 +274,6 @@ func (s *raftStorage) ReadReplicationSlice(nextIdx uint64, maxCount, maxBytes in
 	return false, SnapshotMeta{}, nil, prevTerm, entries, true
 }
 
-func (s *raftStorage) FirstIndexOfTerm(term, upTo uint64) uint64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	first := upTo
-	for i := len(s.entries) - 1; i >= 0; i-- {
-		if e := s.entries[i]; e.Index <= upTo {
-			if e.Term == term {
-				first = e.Index
-			} else if e.Term < term {
-				break
-			}
-		}
-	}
-	return first
-}
-
 func (s *raftStorage) LastIndexOfTerm(term uint64) (uint64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -250,7 +294,7 @@ func (s *raftStorage) LastIndexOfTerm(term uint64) (uint64, bool) {
 func (s *raftStorage) SaveHardState(hs HardState) error {
 	s.diskMu.Lock()
 	defer s.diskMu.Unlock()
-	if s.poisoned {
+	if s.poisoned.Load() {
 		return ErrRaftLogCorrupt
 	}
 	if s.dir != "" {
@@ -307,7 +351,7 @@ func (s *raftStorage) WriteWALFrameGuarded(frame []byte, expectedGen, startIndex
 	}
 	s.diskMu.Lock()
 	defer s.diskMu.Unlock()
-	if s.poisoned {
+	if s.poisoned.Load() {
 		return ErrRaftLogCorrupt
 	}
 	toWrite := frame
@@ -358,7 +402,7 @@ func (s *raftStorage) WriteWALFrameGuarded(frame []byte, expectedGen, startIndex
 			committed = committedIdxFn()
 		}
 		if committed > s.diskEnd {
-			s.poisoned = true
+			s.poisoned.Store(true)
 			s.mu.Unlock()
 			return err
 		}
@@ -376,54 +420,109 @@ func (s *raftStorage) WriteWALFrameGuarded(frame []byte, expectedGen, startIndex
 	return nil
 }
 
-// AppendFromLeader atomically verifies PrevLogIndex/PrevLogTerm, resolves conflicts,
-// flushes any matching in-memory unpersisted prefix so raft.wal never develops gaps
-// or acknowledges unpersisted entries, persists truncations/appends to raft.wal, and
-// updates in-memory entries while holding s.diskMu.
-func (s *raftStorage) AppendFromLeader(prevIdx, prevTerm uint64, entries []LogEntry) (matched bool, conflictIdx, conflictTerm, persistedEnd uint64, err error) {
-	s.diskMu.Lock()
-	defer s.diskMu.Unlock()
-	if s.poisoned {
-		return false, 0, 0, 0, ErrRaftLogCorrupt
+func (s *raftStorage) checkPrevLogLocked(prevIdx, prevTerm uint64) (matched bool, conflictIdx, conflictTerm uint64) {
+	if prevIdx == 0 {
+		return true, 0, 0
 	}
-	s.mu.Lock()
 	snapIdx := s.snapMeta.LastIncludedIndex
+	if prevIdx < snapIdx {
+		return false, snapIdx + 1, 0
+	}
 	lastIdx := snapIdx
 	if n := len(s.entries); n > 0 {
 		lastIdx = s.entries[n-1].Index
 	}
-	if prevIdx > 0 {
-		if prevIdx < snapIdx {
-			s.mu.Unlock()
-			return false, snapIdx + 1, 0, 0, nil
-		}
-		if prevIdx > lastIdx {
-			s.mu.Unlock()
-			return false, lastIdx + 1, 0, 0, nil
-		}
-		if gotTerm, ok := s.termLocked(prevIdx); !ok || gotTerm != prevTerm {
-			firstOfTerm := prevIdx
-			for i := len(s.entries) - 1; i >= 0; i-- {
-				if e := s.entries[i]; e.Index <= prevIdx {
-					if e.Term == gotTerm {
-						firstOfTerm = e.Index
-					} else if e.Term < gotTerm {
-						break
-					}
+	if prevIdx > lastIdx {
+		return false, lastIdx + 1, 0
+	}
+	if gotTerm, ok := s.termLocked(prevIdx); !ok || gotTerm != prevTerm {
+		firstOfTerm := prevIdx
+		for i := len(s.entries) - 1; i >= 0; i-- {
+			if e := s.entries[i]; e.Index <= prevIdx {
+				if e.Term == gotTerm {
+					firstOfTerm = e.Index
+				} else if e.Term < gotTerm {
+					break
 				}
 			}
-			s.mu.Unlock()
-			return false, firstOfTerm, gotTerm, 0, nil
 		}
+		return false, firstOfTerm, gotTerm
 	}
-	// Validate entry contiguity and determine exact truncation/append point against LIVE snapIdx.
-	var truncateFrom uint64
-	var toAppend []LogEntry
+	return true, 0, 0
+}
+
+func (s *raftStorage) persistWALTruncateAndAppendLocked(diskTruncate uint64, diskEntries []LogEntry) error {
+	if s.dir == "" {
+		return nil
+	}
+	var buf []byte
+	if diskTruncate > 0 {
+		w := coord.BinWriter{B: make([]byte, 0, 8)}
+		w.U64(diskTruncate)
+		buf = coord.WrapFrame(buf, raftWALMagic, raftWALVersion, raftWALOpTruncate, w.B)
+	}
+	if len(diskEntries) > 0 {
+		buf = append(buf, encodeRaftWALAppend(diskEntries)...)
+	}
+	if len(buf) == 0 {
+		return nil
+	}
+	return s.writeWALFrameLocked(buf)
+}
+
+func (s *raftStorage) AppendFromLeader(prevIdx, prevTerm uint64, entries []LogEntry) (matched bool, conflictIdx, conflictTerm, persistedEnd uint64, err error) {
+	matched, _, conflictIdx, conflictTerm, persistedEnd, err = s.appendFromLeader(prevIdx, prevTerm, entries)
+	return
+}
+
+// appendFromLeader atomically verifies PrevLogIndex/PrevLogTerm, resolves conflicts,
+// flushes any matching in-memory unpersisted prefix so raft.wal never develops gaps
+// or acknowledges unpersisted entries, persists truncations/appends to raft.wal, and
+// updates in-memory entries while holding s.diskMu. Returns truncated=true whenever
+// conflicting suffix entries were truncated.
+func (s *raftStorage) appendFromLeader(prevIdx, prevTerm uint64, entries []LogEntry) (matched, truncated bool, conflictIdx, conflictTerm, persistedEnd uint64, err error) {
+	// Fast path for empty heartbeats / commitIndex advances: when prevIdx is
+	// already durably persisted (<= s.diskEnd), validate under s.mu without
+	// blocking behind concurrent SaveSnapshot disk fsyncs on s.diskMu!
+	if len(entries) == 0 {
+		s.mu.Lock()
+		if s.poisoned.Load() {
+			s.mu.Unlock()
+			return false, false, 0, 0, 0, ErrRaftLogCorrupt
+		}
+		if ok, cIdx, cTerm := s.checkPrevLogLocked(prevIdx, prevTerm); !ok {
+			s.mu.Unlock()
+			return false, false, cIdx, cTerm, 0, nil
+		}
+		if prevIdx <= s.diskEnd {
+			persistedEnd = s.diskEnd
+			s.mu.Unlock()
+			return true, false, 0, 0, persistedEnd, nil
+		}
+		s.mu.Unlock()
+	}
+	s.diskMu.Lock()
+	defer s.diskMu.Unlock()
+	if s.poisoned.Load() {
+		return false, false, 0, 0, 0, ErrRaftLogCorrupt
+	}
+	s.mu.Lock()
+	if ok, cIdx, cTerm := s.checkPrevLogLocked(prevIdx, prevTerm); !ok {
+		s.mu.Unlock()
+		return false, false, cIdx, cTerm, 0, nil
+	}
+	snapIdx := s.snapMeta.LastIncludedIndex
+	// Validate contiguity across ALL incoming entries first before locating the
+	// first missing or conflicting entry so trailing gaps can never bypass validation.
 	for i, e := range entries {
 		if e.Index != prevIdx+1+uint64(i) {
 			s.mu.Unlock()
-			return false, 0, 0, 0, fmt.Errorf("%w: non-contiguous leader entry %d", ErrRaftLogCorrupt, e.Index)
+			return false, false, 0, 0, 0, fmt.Errorf("%w: non-contiguous leader entry %d", ErrRaftLogCorrupt, e.Index)
 		}
+	}
+	var truncateFrom uint64
+	var toAppend []LogEntry
+	for i, e := range entries {
 		if e.Index <= snapIdx {
 			continue
 		}
@@ -442,7 +541,7 @@ func (s *raftStorage) AppendFromLeader(prevIdx, prevTerm uint64, entries []LogEn
 	if truncateFrom == 0 && len(toAppend) == 0 && verifiedLast <= s.diskEnd {
 		persistedEnd = s.diskEnd
 		s.mu.Unlock()
-		return true, 0, 0, persistedEnd, nil
+		return true, false, 0, 0, persistedEnd, nil
 	}
 	var diskTruncate uint64
 	diskCut := max(s.diskEnd, snapIdx)
@@ -463,27 +562,15 @@ func (s *raftStorage) AppendFromLeader(prevIdx, prevTerm uint64, entries []LogEn
 	diskEntries = append(diskEntries, toAppend...)
 	s.mu.Unlock()
 
-	if s.dir != "" {
-		var buf []byte
-		if diskTruncate > 0 {
-			w := coord.BinWriter{B: make([]byte, 0, 8)}
-			w.U64(diskTruncate)
-			buf = coord.WrapFrame(buf, raftWALMagic, raftWALVersion, raftWALOpTruncate, w.B)
-		}
-		if len(diskEntries) > 0 {
-			buf = append(buf, encodeRaftWALAppend(diskEntries)...)
-		}
-		if len(buf) > 0 {
-			if err := s.writeWALFrameLocked(buf); err != nil {
-				return false, 0, 0, 0, err
-			}
-		}
+	if err := s.persistWALTruncateAndAppendLocked(diskTruncate, diskEntries); err != nil {
+		return false, false, 0, 0, 0, err
 	}
 	s.mu.Lock()
 	if truncateFrom > 0 && truncateFrom > s.snapMeta.LastIncludedIndex {
 		if cut := int(truncateFrom - s.snapMeta.LastIncludedIndex - 1); cut >= 0 && cut < len(s.entries) {
 			s.entries = s.entries[:cut]
 			s.logGen++
+			truncated = true
 		}
 	}
 	if len(toAppend) > 0 {
@@ -504,7 +591,7 @@ func (s *raftStorage) AppendFromLeader(prevIdx, prevTerm uint64, entries []LogEn
 	}
 	persistedEnd = s.diskEnd
 	s.mu.Unlock()
-	return true, 0, 0, persistedEnd, nil
+	return true, truncated, 0, 0, persistedEnd, nil
 }
 
 func (s *raftStorage) Append(entries []LogEntry) error { return s.TruncateAndAppend(0, entries) }
@@ -515,7 +602,7 @@ func (s *raftStorage) TruncateAndAppend(truncateFrom uint64, entries []LogEntry)
 	}
 	s.diskMu.Lock()
 	defer s.diskMu.Unlock()
-	if s.poisoned {
+	if s.poisoned.Load() {
 		return ErrRaftLogCorrupt
 	}
 	s.mu.Lock()
@@ -539,21 +626,8 @@ func (s *raftStorage) TruncateAndAppend(truncateFrom uint64, entries []LogEntry)
 	}
 	diskEntries = append(diskEntries, entries...)
 	s.mu.Unlock()
-	if s.dir != "" {
-		var buf []byte
-		if diskTruncate > 0 {
-			w := coord.BinWriter{B: make([]byte, 0, 8)}
-			w.U64(diskTruncate)
-			buf = coord.WrapFrame(buf, raftWALMagic, raftWALVersion, raftWALOpTruncate, w.B)
-		}
-		if len(diskEntries) > 0 {
-			buf = append(buf, encodeRaftWALAppend(diskEntries)...)
-		}
-		if len(buf) > 0 {
-			if err := s.writeWALFrameLocked(buf); err != nil {
-				return err
-			}
-		}
+	if err := s.persistWALTruncateAndAppendLocked(diskTruncate, diskEntries); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	if doTrunc && truncateFrom > s.snapMeta.LastIncludedIndex {
@@ -577,7 +651,7 @@ func (s *raftStorage) TruncateAndAppend(truncateFrom uint64, entries []LogEntry)
 func (s *raftStorage) SaveSnapshot(meta SnapshotMeta, data []byte) error {
 	s.diskMu.Lock()
 	defer s.diskMu.Unlock()
-	if s.poisoned {
+	if s.poisoned.Load() {
 		return ErrRaftLogCorrupt
 	}
 	s.mu.Lock()
@@ -599,11 +673,17 @@ func (s *raftStorage) SaveSnapshot(meta SnapshotMeta, data []byte) error {
 	}
 	s.mu.Unlock()
 	snapCopy := append([]byte(nil), data...)
+	if len(meta.Peers) > 0 {
+		meta.Peers = append([]Peer(nil), meta.Peers...)
+	}
 	if s.dir != "" {
-		w := coord.BinWriter{B: make([]byte, 0, 20+len(snapCopy))}
+		w := coord.BinWriter{B: make([]byte, 0, 24+len(snapCopy))}
 		w.U64(meta.LastIncludedIndex)
 		w.U64(meta.LastIncludedTerm)
 		w.Bytes(snapCopy)
+		if len(meta.Peers) > 0 {
+			writePeers(&w, meta.Peers)
+		}
 		if err := coord.WriteCRCFile(filepath.Join(s.dir, raftSnapshotFile), w.B); err != nil {
 			return err
 		}
@@ -615,12 +695,16 @@ func (s *raftStorage) SaveSnapshot(meta SnapshotMeta, data []byte) error {
 		if err := coord.AtomicWriteFile(walPath, newWAL); err != nil {
 			return err
 		}
-		if s.walFile != nil {
-			_ = s.walFile.Close()
-		}
+		// Open replacement WAL file BEFORE closing the old FD so a transient
+		// open error cannot leave s.walFile closed; if reopening fails after
+		// raft.wal was already atomically replaced on disk, poison storage.
 		f, err := os.OpenFile(walPath, os.O_CREATE|os.O_RDWR, 0o600)
 		if err != nil {
+			s.poisoned.Store(true)
 			return err
+		}
+		if s.walFile != nil {
+			_ = s.walFile.Close()
 		}
 		s.walFile, s.walPos, s.walCap = f, int64(len(newWAL)), int64(len(newWAL))
 	}
@@ -650,6 +734,9 @@ func (s *raftStorage) loadSnapshot() error {
 	}
 	rd := coord.BinReader{B: payload}
 	meta, data := SnapshotMeta{LastIncludedIndex: rd.U64(), LastIncludedTerm: rd.U64()}, rd.Bytes()
+	if rd.Err == nil && rd.Pos < len(payload) {
+		meta.Peers = readPeers(&rd)
+	}
 	if rd.Err != nil {
 		return fmt.Errorf("%w: %v", ErrRaftLogCorrupt, rd.Err)
 	}
@@ -658,9 +745,15 @@ func (s *raftStorage) loadSnapshot() error {
 }
 
 func (s *raftStorage) openAndReplayWAL() error {
-	f, err := os.OpenFile(filepath.Join(s.dir, raftWALFile), os.O_CREATE|os.O_RDWR, 0o600)
+	walPath := filepath.Join(s.dir, raftWALFile)
+	_, statErr := os.Stat(walPath)
+	existed := statErr == nil
+	f, err := os.OpenFile(walPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return err
+	}
+	if !existed {
+		coord.SyncDir(s.dir)
 	}
 	info, err := f.Stat()
 	if err != nil {
@@ -892,7 +985,7 @@ func (s *raftStorage) writeWALFrameLocked(data []byte) error {
 	if err != nil {
 		if s.walFile != nil {
 			if tErr := s.walFile.Truncate(prev); tErr != nil {
-				s.poisoned = true
+				s.poisoned.Store(true)
 			} else {
 				s.walCap = prev
 			}
@@ -904,12 +997,31 @@ func (s *raftStorage) writeWALFrameLocked(data []byte) error {
 	return nil
 }
 
+// raftWALChunkBytes caps each individual raftWALOpAppend frame well below
+// raftWALMaxFrame (64 MiB) so large SaveSnapshot suffixes or AppendFromLeader
+// flushes never emit an unreadable >64 MiB frame that bricks node restarts.
+const raftWALChunkBytes = 16 << 20
+
 func encodeRaftWALAppend(entries []LogEntry) []byte {
-	est := 4
-	for _, e := range entries {
-		est += 21 + len(e.Data)
+	if len(entries) == 0 {
+		return nil
 	}
-	w := coord.BinWriter{B: make([]byte, 0, est)}
-	writeEntries(&w, entries)
-	return coord.WrapFrame(nil, raftWALMagic, raftWALVersion, raftWALOpAppend, w.B)
+	var out []byte
+	for start := 0; start < len(entries); {
+		chunkBytes := 4
+		end := start
+		for end < len(entries) {
+			entryBytes := 21 + len(entries[end].Data)
+			if end > start && chunkBytes+entryBytes > raftWALChunkBytes {
+				break
+			}
+			chunkBytes += entryBytes
+			end++
+		}
+		w := coord.BinWriter{B: make([]byte, 0, chunkBytes)}
+		writeEntries(&w, entries[start:end])
+		out = coord.WrapFrame(out, raftWALMagic, raftWALVersion, raftWALOpAppend, w.B)
+		start = end
+	}
+	return out
 }

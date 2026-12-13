@@ -10,6 +10,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/coord"
 	"github.com/SamuelSupe/graphdb/v3/internal/storage/identity"
@@ -143,6 +144,31 @@ func (s *TenantStore) putManifestMetaUnchecked(ctx context.Context, tenantID str
 	if errors.Is(err, ErrConflict) {
 		s.recordManifestCASConflict(ctx, tenantID)
 		return ObjectMeta{}, fmt.Errorf("%w: manifest for tenant %q changed while publishing", ErrConflict, tenantID)
+	}
+	// In pure-S3 mode, initial manifest creation (!meta.Exists, IfNoneMatch) is not
+	// fenced by a prior manifest ETag (publishWriterFence skips missing manifests).
+	// Verify post-PUT that our writer fence is still current and no purge tombstone
+	// appeared, rolling back the newly created manifest if fenced.
+	if err == nil && s.coordStore() == nil && !meta.Exists {
+		if bound, ok := s.writerFenceFromContext(ctx, tenantID); ok {
+			checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			fenceErr := s.writerFenceStillCurrent(checkCtx, tenantID, bound.fence)
+			if fenceErr == nil {
+				if purged, pErr := s.tenantPurgeTombstoneExists(checkCtx, tenantID); pErr != nil {
+					fenceErr = pErr
+				} else if purged {
+					fenceErr = ErrTenantDeleted
+				}
+			}
+			if fenceErr != nil {
+				rollbackErr := s.rollbackTenantWrite(checkCtx, s.manifestKey(tenantID), next, nil, ObjectMeta{})
+				if rollbackErr != nil && !errors.Is(rollbackErr, ErrConflict) && !errors.Is(rollbackErr, ErrNotFound) && !errors.Is(rollbackErr, ErrConditionalDeleteUnsupported) {
+					return ObjectMeta{}, errors.Join(fenceErr, fmt.Errorf("rollback stale initial manifest %q: %w", s.manifestKey(tenantID), rollbackErr))
+				}
+				return ObjectMeta{}, fenceErr
+			}
+		}
 	}
 	return next, err
 }

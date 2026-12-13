@@ -37,6 +37,80 @@ func (s *TenantStore) writerLeaseRenewMargin() time.Duration {
 	return margin
 }
 
+func (s *TenantStore) writerLeaseIdleTTL() time.Duration {
+	if s.WriterLeaseIdleTTL > 0 {
+		return s.WriterLeaseIdleTTL
+	}
+	ttl := s.writerLeaseTTL()
+	if ttl <= 0 {
+		return 0
+	}
+	return max(4*ttl, 2*time.Minute)
+}
+
+// TenantWriterLeaseHeldByOther reports whether another writer instance currently
+// holds an unexpired writer lease for tenantID. Used by background maintenance
+// in multi-writer deployments to avoid stealing leases or churning ErrLeaseHeld.
+func (s *TenantStore) TenantWriterLeaseHeldByOther(ctx context.Context, tenantID string) (bool, error) {
+	if s.writerLeaseTTL() <= 0 || ValidateTenantID(tenantID) != nil {
+		return false, nil
+	}
+	now := time.Now().UTC()
+	if cached, _, ok := s.getCachedWriterLeaseAny(tenantID); ok &&
+		cached.OwnerID == s.InstanceID &&
+		(cached.ExpiresAt.IsZero() || now.Before(cached.ExpiresAt)) {
+		return false, nil
+	}
+	current, _, err := s.getWriterLease(ctx, tenantID, s.writerLeaseKey(tenantID))
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if current.OwnerID == "" || current.OwnerID == s.InstanceID {
+		return false, nil
+	}
+	return !lease.Expired(current, now), nil
+}
+
+// LookupTenantWriterEndpoint reports the currently active writer lease owner and
+// advertised HTTP(S) endpoint for tenantID. Returns ownedBySelf=true when this
+// instance holds the active lease, or empty ownerID/endpoint when unowned/expired.
+func (s *TenantStore) LookupTenantWriterEndpoint(ctx context.Context, tenantID string) (ownerID, endpoint string, ownedBySelf bool, err error) {
+	if err := ValidateTenantID(tenantID); err != nil {
+		return "", "", false, err
+	}
+	now := time.Now().UTC()
+	if cached, _, ok := s.getCachedWriterLeaseAny(tenantID); ok &&
+		cached.OwnerID == s.InstanceID &&
+		(cached.ExpiresAt.IsZero() || now.Before(cached.ExpiresAt)) {
+		ep := cached.OwnerEndpoint
+		if ep == "" {
+			ep = s.AdvertiseEndpoint
+		}
+		return cached.OwnerID, ep, true, nil
+	}
+	current, _, err := s.getWriterLease(ctx, tenantID, s.writerLeaseKey(tenantID))
+	if errors.Is(err, ErrNotFound) {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+	if current.OwnerID == "" || lease.Expired(current, now) {
+		return "", "", false, nil
+	}
+	if current.OwnerID == s.InstanceID {
+		ep := current.OwnerEndpoint
+		if ep == "" {
+			ep = s.AdvertiseEndpoint
+		}
+		return current.OwnerID, ep, true, nil
+	}
+	return current.OwnerID, current.OwnerEndpoint, false, nil
+}
+
 func (s *TenantStore) acquireWriterLease(ctx context.Context, tenantID string) error {
 	if bound, ok := s.writerFenceFromContext(ctx, tenantID); ok {
 		return s.ensureBoundWriterLease(ctx, tenantID, bound.fence)
@@ -49,6 +123,9 @@ func (s *TenantStore) acquireWriterLeaseForPurge(ctx context.Context, tenantID s
 }
 
 func (s *TenantStore) acquireWriterLeaseMode(ctx context.Context, tenantID string, allowPurged bool) error {
+	if s.ReadOnly {
+		return fmt.Errorf("%w: tenant %q cannot acquire writer lease on read-only store", ErrLeaseHeld, tenantID)
+	}
 	now := mutationTime(ctx)
 	if _, _, ok := s.getCachedWriterLeaseAt(tenantID, now); ok {
 		return nil
@@ -75,12 +152,13 @@ func (s *TenantStore) acquireWriterLeaseMode(ctx context.Context, tenantID strin
 		expiresAt = now.Add(ttl)
 	}
 	next := WriterLease{
-		TenantID:   tenantID,
-		OwnerID:    s.InstanceID,
-		FenceToken: token,
-		FenceEpoch: 1,
-		UpdatedAt:  now,
-		ExpiresAt:  expiresAt,
+		TenantID:      tenantID,
+		OwnerID:       s.InstanceID,
+		OwnerEndpoint: s.AdvertiseEndpoint,
+		FenceToken:    token,
+		FenceEpoch:    1,
+		UpdatedAt:     now,
+		ExpiresAt:     expiresAt,
 	}
 	if allowPurged {
 		metadata, exists, _, err := s.getTenantPurgeTombstone(ctx, tenantID)
@@ -109,6 +187,7 @@ func (s *TenantStore) acquireWriterLeaseMode(ctx context.Context, tenantID strin
 		case errors.Is(err, ErrNotFound):
 			if meta, err := s.putLease(ctx, key, next, ObjectMeta{Key: key}); err == nil {
 				s.invalidateWriterTakeoverState(tenantID)
+				s.recordLeaseAcquire(tenantID, "", next.OwnerID, next.FenceEpoch)
 				return s.finishWriterLeaseAcquire(ctx, tenantID, next, meta)
 			} else if !errors.Is(err, ErrConflict) {
 				return err
@@ -131,6 +210,7 @@ func (s *TenantStore) acquireWriterLeaseMode(ctx context.Context, tenantID strin
 			if meta, err := s.putLease(ctx, key, candidate, meta); err == nil {
 				if !sameOwner || !hadPrev || prev.FenceToken != candidate.FenceToken || prev.FenceEpoch != candidate.FenceEpoch || current.FenceToken != candidate.FenceToken {
 					s.invalidateWriterTakeoverState(tenantID)
+					s.recordLeaseAcquire(tenantID, current.OwnerID, candidate.OwnerID, candidate.FenceEpoch)
 					return s.finishWriterLeaseAcquire(ctx, tenantID, candidate, meta)
 				}
 				// Same owner lease renewal with already-published fence:
@@ -142,6 +222,8 @@ func (s *TenantStore) acquireWriterLeaseMode(ctx context.Context, tenantID strin
 			}
 		default:
 			s.deleteCachedWriterLease(tenantID)
+			s.recordObservedLeaseOwner(tenantID, current.OwnerID, current.FenceEpoch)
+			s.recordLeaseConflict(tenantID)
 			return fmt.Errorf("%w: tenant %q writer lease is held by %q until %s", ErrLeaseHeld, tenantID, current.OwnerID, current.ExpiresAt.Format(time.RFC3339))
 		}
 		s.deleteCachedWriterLease(tenantID)
@@ -170,7 +252,9 @@ func (s *TenantStore) StartLeaseRenewal(ctx context.Context) {
 	if ttl <= 0 {
 		return
 	}
-	interval := max(50*time.Millisecond, ttl/3)
+	// Stagger background renewal strictly earlier than foreground writerLeaseRenewMargin
+	// (ttl/3) to avoid synchronized pure-S3 CAS collisions at 2*ttl/3.
+	interval := max(50*time.Millisecond, ttl/4)
 	s.StartBackground(ctx, func(loopCtx context.Context) {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
@@ -203,7 +287,7 @@ func (s *TenantStore) renewSingleWriterLease(ctx context.Context, tenantID strin
 	if ttl <= 0 {
 		return nil
 	}
-	cached, meta, ok := s.getCachedWriterLeaseAny(tenantID)
+	cached, meta, lastActivityAt, busy, ok := s.getCachedWriterLeaseWithActivity(tenantID)
 	if !ok || cached.OwnerID == "" || cached.OwnerID != s.InstanceID {
 		return nil
 	}
@@ -217,12 +301,34 @@ func (s *TenantStore) renewSingleWriterLease(ctx context.Context, tenantID strin
 		s.evictCachedWriterLeaseIfMatches(tenantID, expected)
 		return nil
 	}
+	// Release idle writer leases cleanly when no foreground write, local tenant
+	// lock, active durable task, or unlocked bound-fence operation has been active
+	// for writerLeaseIdleTTL, using an atomic lock+cache handoff to prevent TOCTOU
+	// races against concurrent foreground mutations (P0-R7-14).
+	if idleTTL := s.writerLeaseIdleTTL(); !busy && idleTTL > 0 && !lastActivityAt.IsZero() && now.Sub(lastActivityAt) >= idleTTL {
+		if relLease, relMeta, relExpected, unlock, ok := s.tryBeginIdleLeaseRelease(tenantID, now, idleTTL); ok {
+			defer unlock()
+			s.releaseSingleWriterLease(ctx, tenantID, relLease, relMeta, relExpected)
+			return nil
+		}
+		// Tenant became busy between checks; re-read activity below before deciding on renewal.
+		cached, meta, lastActivityAt, busy, ok = s.getCachedWriterLeaseWithActivity(tenantID)
+		if !ok || cached.OwnerID == "" || cached.OwnerID != s.InstanceID {
+			return nil
+		}
+		expected = writerFenceRef{
+			ownerID: cached.OwnerID,
+			token:   cached.FenceToken,
+			epoch:   cached.FenceEpoch,
+		}
+	}
 	if !cached.ExpiresAt.IsZero() && now.Add(ttl/2).Before(cached.ExpiresAt) {
 		return nil
 	}
 	if cs := s.coordStore(); cs != nil {
 		ns := coord.TenantLeaseNamespace(s.Prefix, tenantID)
-		cl, err := cs.RenewLease(ctx, ns, cached.OwnerID, cached.FenceToken, cached.FenceEpoch, ttl)
+		renewCtx := coord.WithLeaseOwnerEndpoint(ctx, s.AdvertiseEndpoint)
+		cl, err := cs.RenewLease(renewCtx, ns, cached.OwnerID, cached.FenceToken, cached.FenceEpoch, ttl)
 		if err != nil {
 			if errors.Is(err, coord.ErrLeaseFenced) || errors.Is(err, coord.ErrLeaseHeld) {
 				s.evictCachedWriterLeaseIfMatches(tenantID, expected)
@@ -240,13 +346,24 @@ func (s *TenantStore) renewSingleWriterLease(ctx context.Context, tenantID strin
 		return nil
 	}
 	next := cached
+	if s.AdvertiseEndpoint != "" {
+		next.OwnerEndpoint = s.AdvertiseEndpoint
+	}
 	next.UpdatedAt = now
 	next.ExpiresAt = now.Add(ttl)
 	key := s.writerLeaseKey(tenantID)
 	nextMeta, err := s.putLease(ctx, key, next, meta)
 	if err != nil {
 		if errors.Is(err, ErrConflict) {
-			s.evictCachedWriterLeaseIfMatches(tenantID, expected)
+			// Another goroutine on this same instance (e.g., foreground acquireWriterLease
+			// or ensureBoundWriterLease) may have already renewed this exact fence with a
+			// newer ETag; re-read before evicting so we never wipe a freshly renewed entry.
+			if latest, latestMeta, gErr := s.getWriterLease(ctx, tenantID, key); gErr == nil &&
+				writerLeaseMatchesFence(latest, expected) && s.cachedWriterLeaseUsable(latest, now) {
+				s.updateCachedWriterLeaseIfMatches(tenantID, expected, latest, latestMeta)
+				return nil
+			}
+			s.evictCachedWriterLeaseIfMatchesETag(tenantID, expected, meta.ETag)
 		}
 		return err
 	}
@@ -254,12 +371,28 @@ func (s *TenantStore) renewSingleWriterLease(ctx context.Context, tenantID strin
 	return nil
 }
 
+func (s *TenantStore) releaseSingleWriterLease(ctx context.Context, tenantID string, cached WriterLease, meta ObjectMeta, expected writerFenceRef) {
+	if cs := s.coordStore(); cs != nil {
+		ns := coord.TenantLeaseNamespace(s.Prefix, tenantID)
+		_ = cs.ReleaseLease(ctx, ns, cached.OwnerID, cached.FenceToken, cached.FenceEpoch)
+		s.evictCachedWriterLeaseIfMatches(tenantID, expected)
+		return
+	}
+	now := time.Now().UTC()
+	retired := cached
+	retired.OwnerID = ""
+	retired.OwnerEndpoint = ""
+	retired.ExpiresAt = now.Add(-time.Nanosecond)
+	retired.UpdatedAt = now
+	_, _ = s.putLease(ctx, s.writerLeaseKey(tenantID), retired, meta)
+	s.evictCachedWriterLeaseIfMatches(tenantID, expected)
+}
+
 // ReleaseHeldWriterLeases retires all writer leases currently cached on this
 // node in-place (preserving FenceEpoch so the next writer still increments the
 // epoch) to allow zero-wait stateless failover during rolling shutdowns.
 func (s *TenantStore) ReleaseHeldWriterLeases(ctx context.Context) {
 	tenants := s.cachedWriterLeaseTenants()
-	cs := s.coordStore()
 	runBoundedTenantWork(ctx, tenants, writerLeaseBatchConcurrency, func(workCtx context.Context, tenantID string) {
 		cached, meta, ok := s.getCachedWriterLeaseAny(tenantID)
 		if !ok || cached.OwnerID == "" || cached.OwnerID != s.InstanceID {
@@ -270,19 +403,7 @@ func (s *TenantStore) ReleaseHeldWriterLeases(ctx context.Context) {
 			token:   cached.FenceToken,
 			epoch:   cached.FenceEpoch,
 		}
-		if cs != nil {
-			ns := coord.TenantLeaseNamespace(s.Prefix, tenantID)
-			_ = cs.ReleaseLease(workCtx, ns, cached.OwnerID, cached.FenceToken, cached.FenceEpoch)
-			s.evictCachedWriterLeaseIfMatches(tenantID, expected)
-			return
-		}
-		now := time.Now().UTC()
-		retired := cached
-		retired.OwnerID = ""
-		retired.ExpiresAt = now.Add(-time.Nanosecond)
-		retired.UpdatedAt = now
-		_, _ = s.putLease(workCtx, s.writerLeaseKey(tenantID), retired, meta)
-		s.evictCachedWriterLeaseIfMatches(tenantID, expected)
+		s.releaseSingleWriterLease(workCtx, tenantID, cached, meta, expected)
 	})
 }
 
@@ -391,8 +512,11 @@ func (s *TenantStore) getWriterLease(ctx context.Context, tenantID string, key s
 		}
 		return wl, meta, nil
 	}
+	// Always bypass WriterObjectCache when reading pure-S3 writer leases so
+	// GetWriterLease / TenantWriterLeaseHeldByOther never observe stale ownership (P1-R7-17).
+	rawObjects := unwrapWriterObjectCache(s.Objects)
 	if cached, meta, ok := s.getCachedWriterLeaseAny(tenantID); ok {
-		current, err := objectMeta(ctx, s.Objects, key)
+		current, err := objectMeta(ctx, rawObjects, key)
 		if err != nil {
 			return WriterLease{}, current, err
 		}
@@ -400,7 +524,7 @@ func (s *TenantStore) getWriterLease(ctx context.Context, tenantID string, key s
 			return cached, current, nil
 		}
 	}
-	data, meta, err := s.Objects.GetWithMeta(ctx, key)
+	data, meta, err := rawObjects.GetWithMeta(ctx, key)
 	if err != nil {
 		return WriterLease{}, meta, err
 	}
@@ -443,12 +567,13 @@ func (s *TenantStore) retryCount() int {
 
 func writerLeaseFromCoord(tenantID string, cl coord.Lease) WriterLease {
 	return WriterLease{
-		TenantID:   tenantID,
-		OwnerID:    cl.OwnerID,
-		FenceToken: cl.FenceToken,
-		FenceEpoch: cl.FenceEpoch,
-		UpdatedAt:  cl.UpdatedAt,
-		ExpiresAt:  cl.ExpiresAt,
+		TenantID:      tenantID,
+		OwnerID:       cl.OwnerID,
+		OwnerEndpoint: cl.OwnerEndpoint,
+		FenceToken:    cl.FenceToken,
+		FenceEpoch:    cl.FenceEpoch,
+		UpdatedAt:     cl.UpdatedAt,
+		ExpiresAt:     cl.ExpiresAt,
 	}
 }
 
@@ -470,9 +595,16 @@ func (s *TenantStore) acquireCoordWriterLeaseMode(ctx context.Context, cs coord.
 	}
 	prev, _, hadPrev := s.getCachedWriterLeaseAny(tenantID)
 	s.clearWriterObjectKey(key)
-	cl, err := cs.AcquireLease(ctx, ns, s.InstanceID, s.writerLeaseTTL())
+	acqCtx := coord.WithLeaseOwnerEndpoint(ctx, s.AdvertiseEndpoint)
+	cl, err := cs.AcquireLease(acqCtx, ns, s.InstanceID, s.writerLeaseTTL())
 	if err != nil {
 		s.deleteCachedWriterLease(tenantID)
+		if errors.Is(err, coord.ErrLeaseHeld) {
+			if cur, gErr := cs.GetLease(ctx, ns); gErr == nil && cur.OwnerID != "" {
+				s.recordObservedLeaseOwner(tenantID, cur.OwnerID, cur.FenceEpoch)
+			}
+			s.recordLeaseConflict(tenantID)
+		}
 		return translateCoordErr(err)
 	}
 	next := writerLeaseFromCoord(tenantID, cl)
@@ -484,6 +616,11 @@ func (s *TenantStore) acquireCoordWriterLeaseMode(ctx context.Context, cs coord.
 	}
 	if !hadPrev || prev.FenceToken != next.FenceToken || prev.FenceEpoch != next.FenceEpoch {
 		s.invalidateWriterTakeoverState(tenantID)
+		prevOwner := ""
+		if hadPrev {
+			prevOwner = prev.OwnerID
+		}
+		s.recordLeaseAcquire(tenantID, prevOwner, next.OwnerID, next.FenceEpoch)
 		return s.finishWriterLeaseAcquire(ctx, tenantID, next, meta)
 	}
 	s.setCachedWriterLease(tenantID, next, meta)

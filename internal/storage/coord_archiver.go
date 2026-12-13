@@ -24,16 +24,21 @@ const (
 	rootControlArchivesSubdir   = "_root"
 	controlArchivePutOp         = "put"
 	controlArchiveDelOp         = "del"
+
+	archivePriorityLow uint8 = iota
+	archivePriorityNormal
+	archivePriorityCritical
 )
 
 // CoordArchiveStats reports asynchronous control-plane archival health.
 type CoordArchiveStats struct {
-	Enqueued  uint64 `json:"enqueued"`
-	Succeeded uint64 `json:"succeeded"`
-	Retried   uint64 `json:"retried"`
-	Dropped   uint64 `json:"dropped"`
-	Pending   int    `json:"pending"`
-	LastError string `json:"last_error,omitempty"`
+	Enqueued       uint64 `json:"enqueued"`
+	Succeeded      uint64 `json:"succeeded"`
+	Retried        uint64 `json:"retried"`
+	Dropped        uint64 `json:"dropped"`
+	BundlesWritten uint64 `json:"bundles_written,omitempty"`
+	Pending        int    `json:"pending"`
+	LastError      string `json:"last_error,omitempty"`
 }
 
 type archiveJob struct {
@@ -42,38 +47,44 @@ type archiveJob struct {
 	coalesceKey string // empty for per-version manifest history; objectKey for latest-wins coalescing
 	data        []byte
 	rev         uint64
+	priority    uint8
 	deleted     bool
 	attempts    int
 	nextRetryAt time.Time
 }
 
 type controlArchiverConfig struct {
-	Blobs        ObjectStore
-	Prefix       string
-	Workers      int
-	MaxQueue     int
-	InitialRetry time.Duration
-	MaxRetry     time.Duration
-	MaxAttempts  int
-	SyncMode     bool
+	Blobs            ObjectStore
+	Prefix           string
+	Workers          int
+	MaxQueue         int
+	InitialRetry     time.Duration
+	MaxRetry         time.Duration
+	MaxAttempts      int
+	SyncMode         bool
+	BundleMaxEntries int
+	BundleMaxBytes   int
 }
 
 // controlArchiver asynchronously mirrors committed control-plane puts/deletes
 // to immutable S3 archives with per-key latest-wins coalescing and exponential
 // retry so transient S3 failures never cause false-negative commits.
 type controlArchiver struct {
-	blobs        ObjectStore
-	prefix       string
-	maxQueue     int
-	initialRetry time.Duration
-	maxRetry     time.Duration
-	maxAttempts  int
-	syncMode     bool
+	blobs            ObjectStore
+	prefix           string
+	maxQueue         int
+	initialRetry     time.Duration
+	maxRetry         time.Duration
+	maxAttempts      int
+	syncMode         bool
+	bundleMaxEntries int
+	bundleMaxBytes   int
 
 	stopCtx    context.Context
 	stopCancel context.CancelFunc
 
 	mu          sync.Mutex
+	closing     bool
 	closed      bool
 	queue       []*archiveJob
 	pendingByK  map[string]*archiveJob
@@ -85,10 +96,11 @@ type controlArchiver struct {
 	wakeCh      chan struct{}
 	wg          sync.WaitGroup
 
-	enqueued  atomic.Uint64
-	succeeded atomic.Uint64
-	retried   atomic.Uint64
-	dropped   atomic.Uint64
+	enqueued       atomic.Uint64
+	succeeded      atomic.Uint64
+	retried        atomic.Uint64
+	dropped        atomic.Uint64
+	bundlesWritten atomic.Uint64
 }
 
 func newControlArchiver(cfg controlArchiverConfig) *controlArchiver {
@@ -112,10 +124,15 @@ func newControlArchiver(cfg controlArchiverConfig) *controlArchiver {
 	if maxAttempts <= 0 {
 		maxAttempts = defaultArchiverMaxAttempts
 	}
+	bundleMaxBytes := cfg.BundleMaxBytes
+	if bundleMaxBytes <= 0 {
+		bundleMaxBytes = defaultArchiveBundleBytes
+	}
 	stopCtx, stopCancel := context.WithCancel(context.Background())
 	a := &controlArchiver{
 		blobs: cfg.Blobs, prefix: cleanPrefix(cfg.Prefix), maxQueue: maxQueue,
 		initialRetry: initRetry, maxRetry: maxRetry, maxAttempts: maxAttempts, syncMode: cfg.SyncMode,
+		bundleMaxEntries: cfg.BundleMaxEntries, bundleMaxBytes: bundleMaxBytes,
 		stopCtx: stopCtx, stopCancel: stopCancel,
 		pendingByK: make(map[string]*archiveJob), inFlightByK: make(map[string]int), latestRev: make(map[string]uint64),
 		wakeCh: make(chan struct{}),
@@ -159,14 +176,14 @@ func (a *controlArchiver) buildJob(key string, data []byte, rev uint64, deleted 
 		name := fmt.Sprintf("r%020d-%s-%s.wal", rev, op, shortHash)
 		return &archiveJob{
 			objectKey: key, archiveKey: path.Join(a.prefix, "wal", "writers", streamID, "checkpoints", name),
-			coalesceKey: key, data: payload, rev: rev, deleted: deleted,
+			coalesceKey: key, data: payload, rev: rev, priority: archivePriorityCritical, deleted: deleted,
 		}, true
 	}
 	if rel == "coordination/mode.json" || strings.HasPrefix(rel, "control/") {
 		name := fmt.Sprintf("r%020d-%s-%s.bin", rev, op, shortHash)
 		return &archiveJob{
 			objectKey: key, archiveKey: path.Join(a.prefix, controlArchivesDirName, rootControlArchivesSubdir, url.PathEscape(rel), name),
-			coalesceKey: key, data: payload, rev: rev, deleted: deleted,
+			coalesceKey: key, data: payload, rev: rev, priority: archivePriorityCritical, deleted: deleted,
 		}, true
 	}
 	if !strings.HasPrefix(rel, "tenants/") {
@@ -185,20 +202,33 @@ func (a *controlArchiver) buildJob(key string, data []byte, rev uint64, deleted 
 		name := fmt.Sprintf("%020d-r%020d-e%d-s%d-%s.parquet", ver, rev, epoch, snapVer, shortHash)
 		return &archiveJob{
 			objectKey: key, archiveKey: path.Join(a.prefix, "tenants", tenantID, "manifests", name),
-			data: payload, rev: rev,
+			data: payload, rev: rev, priority: archivePriorityCritical,
 		}, true
 	case rest == "metadata.parquet" && !deleted:
 		name := fmt.Sprintf("%020d-%s.parquet", rev, shortHash)
 		return &archiveJob{
 			objectKey: key, archiveKey: path.Join(a.prefix, "tenants", tenantID, "metadata-snapshots", name),
-			coalesceKey: key, data: payload, rev: rev,
+			coalesceKey: key, data: payload, rev: rev, priority: archivePriorityCritical,
 		}, true
 	default:
 		name := fmt.Sprintf("r%020d-%s-%s.bin", rev, op, shortHash)
 		return &archiveJob{
 			objectKey: key, archiveKey: path.Join(a.prefix, "tenants", tenantID, controlArchivesDirName, url.PathEscape(rest), name),
-			coalesceKey: key, data: payload, rev: rev, deleted: deleted,
+			coalesceKey: key, data: payload, rev: rev, priority: tenantControlArchivePriority(rest), deleted: deleted,
 		}, true
+	}
+}
+
+func tenantControlArchivePriority(rest string) uint8 {
+	switch {
+	case rest == "manifest.parquet" || rest == "metadata.parquet" ||
+		rest == "indexes/catalog.parquet" || rest == "indexes/definitions.parquet" ||
+		strings.HasPrefix(rest, "config/") || strings.HasPrefix(rest, "extensions/v1.1/"):
+		return archivePriorityCritical
+	case strings.HasPrefix(rest, "tasks/") || strings.HasPrefix(rest, "queries/"):
+		return archivePriorityNormal
+	default:
+		return archivePriorityLow
 	}
 }
 
@@ -219,7 +249,7 @@ func (a *controlArchiver) Enqueue(ctx context.Context, key string, data []byte, 
 		return nil
 	}
 	a.mu.Lock()
-	if a.closed {
+	if a.closed || a.closing {
 		a.mu.Unlock()
 		return nil
 	}
@@ -239,19 +269,22 @@ func (a *controlArchiver) Enqueue(ctx context.Context, key string, data []byte, 
 				}
 			}
 		}
-		a.latestRev[job.coalesceKey] = job.rev
 		if existing, exists := a.pendingByK[job.coalesceKey]; exists {
+			a.latestRev[job.coalesceKey] = job.rev
 			*existing = *job
 			a.broadcastWakeLocked()
 			a.mu.Unlock()
 			return nil
 		}
-		if len(a.queue) >= a.maxQueue {
-			a.evictOneLocked()
+		if len(a.queue) >= a.maxQueue && !a.evictOneForLocked(job) {
+			a.mu.Unlock()
+			return nil
 		}
+		a.latestRev[job.coalesceKey] = job.rev
 		a.pendingByK[job.coalesceKey] = job
-	} else if len(a.queue) >= a.maxQueue {
-		a.evictOneLocked()
+	} else if len(a.queue) >= a.maxQueue && !a.evictOneForLocked(job) {
+		a.mu.Unlock()
+		return nil
 	}
 	a.queue = append(a.queue, job)
 	a.broadcastWakeLocked()
@@ -259,18 +292,47 @@ func (a *controlArchiver) Enqueue(ctx context.Context, key string, data []byte, 
 	return nil
 }
 
-// evictOneLocked prefers evicting an oldest coalesced job over an irreplaceable
-// per-version manifest archive and zeroes the tail pointer to avoid slice leaks (Bug #22C).
-func (a *controlArchiver) evictOneLocked() {
-	if len(a.queue) == 0 {
-		return
+// evictOneForLocked protects critical DR archives (manifests, purge tombstones,
+// WAL checkpoints, metadata, config, index catalogs) from eviction by low-priority
+// ingest/idempotency floods (P1-R7-9). Returns false if the incoming job itself
+// was shed because the queue only holds higher-priority items.
+func (a *controlArchiver) evictOneForLocked(incoming *archiveJob) bool {
+	if len(a.queue) < a.maxQueue {
+		return true
 	}
-	dropIdx := 0
+	if len(a.queue) == 0 {
+		return false
+	}
+	dropIdx := -1
+	var dropPrio uint8 = archivePriorityCritical + 1
+	dropCoalesced := false
 	for i, j := range a.queue {
-		if j.coalesceKey != "" {
-			dropIdx = i
-			break
+		if j.priority >= incoming.priority {
+			continue
 		}
+		if dropIdx < 0 || j.priority < dropPrio || (j.priority == dropPrio && !dropCoalesced && j.coalesceKey != "") {
+			dropIdx = i
+			dropPrio = j.priority
+			dropCoalesced = j.coalesceKey != ""
+		}
+	}
+	if dropIdx < 0 {
+		for i, j := range a.queue {
+			if j.priority != incoming.priority {
+				continue
+			}
+			if dropIdx < 0 || (!dropCoalesced && j.coalesceKey != "") {
+				dropIdx = i
+				dropCoalesced = j.coalesceKey != ""
+				if dropCoalesced {
+					break
+				}
+			}
+		}
+	}
+	if dropIdx < 0 {
+		a.dropped.Add(1)
+		return false
 	}
 	evicted := a.queue[dropIdx]
 	copy(a.queue[dropIdx:], a.queue[dropIdx+1:])
@@ -283,6 +345,7 @@ func (a *controlArchiver) evictOneLocked() {
 		}
 	}
 	a.dropped.Add(1)
+	return true
 }
 
 func (a *controlArchiver) broadcastWakeLocked() {
@@ -293,11 +356,11 @@ func (a *controlArchiver) broadcastWakeLocked() {
 func (a *controlArchiver) workerLoop() {
 	defer a.wg.Done()
 	for {
-		job, waitDur, wakeCh, stopped := a.nextJob()
+		batch, waitDur, wakeCh, stopped := a.nextJobBatch()
 		if stopped {
 			return
 		}
-		if job == nil {
+		if len(batch) == 0 {
 			if waitDur > 0 {
 				t := time.NewTimer(waitDur)
 				select {
@@ -317,11 +380,15 @@ func (a *controlArchiver) workerLoop() {
 			}
 			continue
 		}
-		a.executeJob(job)
+		if len(batch) == 1 {
+			a.executeJob(batch[0])
+		} else {
+			a.executeBundle(batch)
+		}
 	}
 }
 
-func (a *controlArchiver) nextJob() (*archiveJob, time.Duration, <-chan struct{}, bool) {
+func (a *controlArchiver) nextJobBatch() ([]*archiveJob, time.Duration, <-chan struct{}, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	// Always honor shutdown even when retrying jobs remain queued (Bug #22B).
@@ -333,11 +400,18 @@ func (a *controlArchiver) nextJob() (*archiveJob, time.Duration, <-chan struct{}
 	}
 	now := time.Now()
 	bestIdx := -1
+	var bestPrio uint8
 	var earliestRetry time.Time
 	for i, job := range a.queue {
 		if job.nextRetryAt.IsZero() || !now.Before(job.nextRetryAt) {
-			bestIdx = i
-			break
+			if bestIdx < 0 || job.priority > bestPrio {
+				bestIdx = i
+				bestPrio = job.priority
+				if bestPrio == archivePriorityCritical {
+					break
+				}
+			}
+			continue
 		}
 		if earliestRetry.IsZero() || job.nextRetryAt.Before(earliestRetry) {
 			earliestRetry = job.nextRetryAt
@@ -346,18 +420,148 @@ func (a *controlArchiver) nextJob() (*archiveJob, time.Duration, <-chan struct{}
 	if bestIdx < 0 {
 		return nil, max(time.Until(earliestRetry), time.Millisecond), a.wakeCh, false
 	}
-	job := a.queue[bestIdx]
-	copy(a.queue[bestIdx:], a.queue[bestIdx+1:])
-	a.queue[len(a.queue)-1] = nil
-	a.queue = a.queue[:len(a.queue)-1]
-	if job.coalesceKey != "" {
-		if a.pendingByK[job.coalesceKey] == job {
-			delete(a.pendingByK, job.coalesceKey)
+	popAt := func(idx int) *archiveJob {
+		job := a.queue[idx]
+		copy(a.queue[idx:], a.queue[idx+1:])
+		a.queue[len(a.queue)-1] = nil
+		a.queue = a.queue[:len(a.queue)-1]
+		if job.coalesceKey != "" {
+			if a.pendingByK[job.coalesceKey] == job {
+				delete(a.pendingByK, job.coalesceKey)
+			}
+			a.inFlightByK[job.coalesceKey]++
 		}
-		a.inFlightByK[job.coalesceKey]++
+		a.inFlight++
+		return job
 	}
-	a.inFlight++
-	return job, 0, nil, false
+	first := popAt(bestIdx)
+	if a.bundleMaxEntries <= 1 || first.priority >= archivePriorityCritical {
+		return []*archiveJob{first}, 0, nil, false
+	}
+	// Single-pass O(Q) compaction of ready jobs matching first.priority (so low-priority
+	// jobs are never bundled ahead of ready normal-priority jobs, and without O(B*Q) shifts).
+	batch := []*archiveJob{first}
+	totalBytes := len(first.objectKey) + len(first.data)
+	keep := a.queue[:0]
+	for _, job := range a.queue {
+		if len(batch) < a.bundleMaxEntries &&
+			job.priority == first.priority &&
+			(job.nextRetryAt.IsZero() || !now.Before(job.nextRetryAt)) &&
+			totalBytes+len(job.objectKey)+len(job.data) <= a.bundleMaxBytes {
+			if job.coalesceKey != "" {
+				if a.pendingByK[job.coalesceKey] == job {
+					delete(a.pendingByK, job.coalesceKey)
+				}
+				a.inFlightByK[job.coalesceKey]++
+			}
+			a.inFlight++
+			totalBytes += len(job.objectKey) + len(job.data)
+			batch = append(batch, job)
+			continue
+		}
+		keep = append(keep, job)
+	}
+	clear(a.queue[len(keep):])
+	a.queue = keep
+	return batch, 0, nil, false
+}
+
+func (a *controlArchiver) executeBundle(batch []*archiveJob) {
+	active := make([]*archiveJob, 0, len(batch))
+	entries := make([]controlArchiveBundleEntry, 0, len(batch))
+	var maxRev uint64
+	a.mu.Lock()
+	for _, job := range batch {
+		if job.coalesceKey != "" && job.rev < a.latestRev[job.coalesceKey] {
+			a.decInFlightKeyLocked(job.coalesceKey)
+			a.pruneLatestRevLocked(job)
+			a.inFlight--
+			continue
+		}
+		active = append(active, job)
+		entries = append(entries, controlArchiveBundleEntry{
+			ObjectKey: job.objectKey,
+			Rev:       job.rev,
+			Deleted:   job.deleted,
+			Data:      job.data,
+		})
+		if job.rev > maxRev {
+			maxRev = job.rev
+		}
+	}
+	if len(active) == 0 {
+		a.notifyIdleLocked()
+		a.mu.Unlock()
+		return
+	}
+	a.mu.Unlock()
+
+	if len(active) == 1 {
+		a.executeJob(active[0])
+		return
+	}
+	bundleKey := controlArchiveBundleKey(a.prefix, maxRev)
+	bundleData := encodeControlArchiveBundle(entries)
+	putCtx, cancel := context.WithTimeout(a.stopCtx, 15*time.Second)
+	err := a.blobs.Put(putCtx, bundleKey, bundleData)
+	cancel()
+	if err == nil {
+		a.succeeded.Add(uint64(len(active)))
+		a.bundlesWritten.Add(1)
+		a.mu.Lock()
+		for _, job := range active {
+			a.decInFlightKeyLocked(job.coalesceKey)
+			a.pruneLatestRevLocked(job)
+			a.inFlight--
+		}
+		a.notifyIdleLocked()
+		a.mu.Unlock()
+		return
+	}
+	// On transient S3 failure, re-queue each non-superseded job for exponential retry.
+	for _, job := range active {
+		a.requeueFailedJob(job, err)
+	}
+}
+
+func (a *controlArchiver) requeueFailedJob(job *archiveJob, err error) {
+	job.attempts++
+	a.mu.Lock()
+	a.lastErr = err.Error()
+	a.decInFlightKeyLocked(job.coalesceKey)
+	superseded := job.coalesceKey != "" && job.rev < a.latestRev[job.coalesceKey]
+	if !a.closed && !superseded && job.attempts < a.maxAttempts {
+		delay := min(a.initialRetry<<min(job.attempts-1, 10), a.maxRetry)
+		job.nextRetryAt = time.Now().Add(delay)
+		if job.coalesceKey != "" {
+			if existing, exists := a.pendingByK[job.coalesceKey]; !exists {
+				if len(a.queue) >= a.maxQueue && !a.evictOneForLocked(job) {
+					a.pruneLatestRevLocked(job)
+				} else {
+					a.pendingByK[job.coalesceKey] = job
+					a.queue = append(a.queue, job)
+					a.retried.Add(1)
+				}
+			} else if existing.rev < job.rev {
+				*existing = *job
+				a.retried.Add(1)
+			}
+		} else {
+			if len(a.queue) < a.maxQueue || a.evictOneForLocked(job) {
+				a.queue = append(a.queue, job)
+				a.retried.Add(1)
+			}
+		}
+	} else {
+		if !superseded {
+			a.dropped.Add(1)
+		}
+		a.pruneLatestRevLocked(job)
+	}
+	a.inFlight--
+	a.notifyIdleLocked()
+	a.broadcastWakeLocked()
+	a.mu.Unlock()
 }
 
 func (a *controlArchiver) executeJob(job *archiveJob) {
@@ -378,42 +582,7 @@ func (a *controlArchiver) executeJob(job *archiveJob) {
 		a.finishInFlight(job)
 		return
 	}
-
-	job.attempts++
-	a.mu.Lock()
-	a.lastErr = err.Error()
-	a.decInFlightKeyLocked(job.coalesceKey)
-	superseded := job.coalesceKey != "" && job.rev < a.latestRev[job.coalesceKey]
-	if !a.closed && !superseded && job.attempts < a.maxAttempts {
-		delay := min(a.initialRetry<<min(job.attempts-1, 10), a.maxRetry)
-		job.nextRetryAt = time.Now().Add(delay)
-		if job.coalesceKey != "" {
-			if existing, exists := a.pendingByK[job.coalesceKey]; !exists {
-				if len(a.queue) >= a.maxQueue {
-					a.evictOneLocked()
-				}
-				a.pendingByK[job.coalesceKey] = job
-				a.queue = append(a.queue, job)
-			} else if existing.rev < job.rev {
-				*existing = *job
-			}
-		} else {
-			if len(a.queue) >= a.maxQueue {
-				a.evictOneLocked()
-			}
-			a.queue = append(a.queue, job)
-		}
-		a.retried.Add(1)
-	} else {
-		if !superseded {
-			a.dropped.Add(1)
-		}
-		a.pruneLatestRevLocked(job)
-	}
-	a.inFlight--
-	a.notifyIdleLocked()
-	a.broadcastWakeLocked()
-	a.mu.Unlock()
+	a.requeueFailedJob(job, err)
 }
 
 func (a *controlArchiver) decInFlightKeyLocked(coalesceKey string) {
@@ -503,6 +672,15 @@ func (a *controlArchiver) Close(ctx context.Context) error {
 	if a == nil || a.syncMode {
 		return nil
 	}
+	// Reject new enqueues BEFORE draining so nothing can slip in between Flush() and closed=true.
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil
+	}
+	a.closing = true
+	a.mu.Unlock()
+
 	flushErr := a.Flush(ctx)
 	a.mu.Lock()
 	if a.closed {
@@ -531,7 +709,8 @@ func (a *controlArchiver) Stats() CoordArchiveStats {
 	return CoordArchiveStats{
 		Enqueued: a.enqueued.Load(), Succeeded: a.succeeded.Load(),
 		Retried: a.retried.Load(), Dropped: a.dropped.Load(),
-		Pending: pending, LastError: lastErr,
+		BundlesWritten: a.bundlesWritten.Load(),
+		Pending:        pending, LastError: lastErr,
 	}
 }
 

@@ -119,12 +119,6 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 	if options.IngestReceiptMaxAge < 0 {
 		return GCReport{}, fmt.Errorf("%w: ingest receipt max age must be non-negative", ErrInvalidArgument)
 	}
-	if options.IngestReceiptMaxAge > 0 {
-		options.pendingReceipts, err = replicatedPendingReceipts(ctx, tenantID)
-		if err != nil {
-			return GCReport{}, err
-		}
-	}
 	started := time.Now()
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.gc", tenantTraceAttr(tenantID))
 	changes := &gcFileChanges{}
@@ -173,6 +167,7 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 	}
 	cache := &gcAdjacencyCache{}
 	options.retainedAdjacency = cache
+	options.protectedSharded = &gcProtectedShardedCache{}
 	prefix := s.tenantObjectPrefix(tenantID)
 	if source, ok := unwrapTenantMigrationStore(s.Objects).(interface{ OnChange(func(string)) func() }); ok {
 		stop := source.OnChange(func(key string) {

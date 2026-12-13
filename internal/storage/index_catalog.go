@@ -37,6 +37,7 @@ type IndexObject struct {
 	RowCount    int    `json:"row_count,omitempty"`
 	ContentHash string `json:"content_hash,omitempty"`
 	SchemaHash  string `json:"schema_hash,omitempty"`
+	Size        int64  `json:"size,omitempty"`
 
 	rangeBounds         *cachedIndexRange
 	inspectKind         string
@@ -182,6 +183,7 @@ func (s *TenantStore) rebuildIndexes(ctx context.Context, tenantID string, creat
 }
 
 func (s *TenantStore) rebuildLocalIndexes(ctx context.Context, tenantID string) (IndexCatalog, error) {
+	defer s.pinWriterLease(tenantID)()
 	unlock, err := s.lockTenantForeground(ctx, tenantID)
 	if err != nil {
 		return IndexCatalog{}, err
@@ -216,6 +218,7 @@ func (s *TenantStore) rebuildLocalIndexes(ctx context.Context, tenantID string) 
 
 // The caller retains a shared or exclusive view until catalog publication.
 func (s *TenantStore) rebuildIndexesWithView(ctx context.Context, tenantID string) (IndexCatalog, error) {
+	defer s.pinWriterLease(tenantID)()
 	if err := s.acquireWriterLease(ctx, tenantID); err != nil {
 		return IndexCatalog{}, err
 	}
@@ -504,7 +507,22 @@ func (s *TenantStore) putIndexCatalogWithMetaFast(ctx context.Context, tenantID 
 }
 
 func (s *TenantStore) putIndexCatalogWithMetaMode(ctx context.Context, tenantID string, catalog IndexCatalog, meta ObjectMeta, fast bool) (ObjectMeta, error) {
+	for _, spec := range catalog.EntityPages {
+		if hasIndexRanges(spec.Objects) {
+			if err := validateRangeObjects(spec.Objects, spec.EntityCount, spec.ContentHash); err != nil {
+				return ObjectMeta{}, fmt.Errorf("invalid entity page range catalog for shard %q: %w", spec.Shard, err)
+			}
+		}
+	}
+	for _, spec := range catalog.EdgeShards {
+		if hasIndexRanges(spec.Objects) {
+			if err := validateRangeObjects(spec.Objects, spec.EdgeCount, spec.ContentHash); err != nil {
+				return ObjectMeta{}, fmt.Errorf("invalid edge shard range catalog for %q/%q: %w", spec.RelationType, spec.Shard, err)
+			}
+		}
+	}
 	s.protectCatalogObjects(tenantID, catalog)
+	s.populateIndexCatalogSizes(&catalog)
 	catalog.TenantID = tenantID
 	key := s.indexCatalogKey(tenantID)
 	data, err := marshalParquetIndexCatalog(ctx, catalog)

@@ -128,9 +128,15 @@ func openWAL(dir string, onFsync func(time.Duration)) (*walLog, error) {
 	if len(files) > 0 {
 		seq = files[len(files)-1].num
 	}
-	f, err := os.OpenFile(filepath.Join(dir, fmt.Sprintf("%s%020d%s", walFilePrefix, seq, walFileSuffix)), os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+	walPath := filepath.Join(dir, fmt.Sprintf("%s%020d%s", walFilePrefix, seq, walFileSuffix))
+	_, statErr := os.Stat(walPath)
+	existed := statErr == nil
+	f, err := os.OpenFile(walPath, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("coord: open WAL: %w", err)
+	}
+	if !existed {
+		coord.SyncDir(dir)
 	}
 	info, err := f.Stat()
 	if err != nil {

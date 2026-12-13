@@ -97,22 +97,7 @@ func (s *TenantStore) putSourcePolicyRecordWithMeta(ctx context.Context, tenantI
 	return s.putTenantBytesWithMetaResult(ctx, tenantID, s.sourcePolicyKey(tenantID), data, meta)
 }
 
-func (s *TenantStore) resolveSourcePolicy(ctx context.Context, tenantID string, mutations graph.Mutations) (graph.Mutations, graph.ApplyReport, error) {
-	return s.resolveSourcePolicyWithGraph(ctx, tenantID, mutations, nil)
-}
-
 func (s *TenantStore) resolveSourcePolicyWithGraph(ctx context.Context, tenantID string, mutations graph.Mutations, g *graph.Graph) (graph.Mutations, graph.ApplyReport, error) {
-	policy, ok, _, err := s.getSourcePolicyForWrite(ctx, tenantID)
-	if err != nil {
-		return graph.Mutations{}, graph.ApplyReport{}, err
-	}
-	if !ok {
-		prepared, err := graph.PrepareEntityFieldWrites(mutations)
-		if err != nil {
-			return graph.Mutations{}, graph.ApplyReport{}, err
-		}
-		return clearIncomingEntityFieldSources(prepared), graph.ApplyReport{}, nil
-	}
 	var resolveKind func(string) string
 	if g != nil {
 		resolveKind = func(id string) string {
@@ -125,6 +110,21 @@ func (s *TenantStore) resolveSourcePolicyWithGraph(ctx context.Context, tenantID
 			}
 			return ""
 		}
+	}
+	return s.resolveSourcePolicyWithResolver(ctx, tenantID, mutations, resolveKind)
+}
+
+func (s *TenantStore) resolveSourcePolicyWithResolver(ctx context.Context, tenantID string, mutations graph.Mutations, resolveKind func(string) string) (graph.Mutations, graph.ApplyReport, error) {
+	policy, ok, _, err := s.getSourcePolicyForWrite(ctx, tenantID)
+	if err != nil {
+		return graph.Mutations{}, graph.ApplyReport{}, err
+	}
+	if !ok {
+		prepared, err := graph.PrepareEntityFieldWrites(mutations)
+		if err != nil {
+			return graph.Mutations{}, graph.ApplyReport{}, err
+		}
+		return clearIncomingEntityFieldSources(prepared), graph.ApplyReport{}, nil
 	}
 	return graph.ApplySourcePolicyWithKindResolver(mutations, policy, resolveKind)
 }

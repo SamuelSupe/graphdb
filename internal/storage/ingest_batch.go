@@ -259,22 +259,6 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 	mutationCandidates := make([]*ingestBatchCandidate, 0, len(candidates))
 	for _, candidate := range candidates {
 		if !candidate.metadataOnly {
-			mutations := candidate.mutations
-			policyReport := graph.ApplyReport{}
-			if !candidate.prepared {
-				mutations, policyReport, err = s.resolveSourcePolicy(ctx, tenantID, mutations)
-				if err != nil {
-					return results, err
-				}
-			}
-			mutations, relationSchema, schemaMeta, err := s.prepareRelationSchemaMutations(ctx, tenantID, mutations)
-			if err != nil {
-				return results, err
-			}
-			candidate.mutations = mutations
-			candidate.policyReport = policyReport
-			candidate.relationSchema = relationSchema
-			candidate.schemaMeta = schemaMeta
 			mutationCandidates = append(mutationCandidates, candidate)
 		}
 	}
@@ -293,6 +277,51 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 		loaded, err = s.loadForWriteLocked(ctx, tenantID)
 		if err != nil {
 			return results, err
+		}
+		batchEntityKinds := make(map[string]string)
+		resolveKind := func(id string) string {
+			if k := batchEntityKinds[id]; k != "" {
+				return k
+			}
+			if loaded.Graph != nil {
+				resolved := loaded.Graph.ResolveEntityReference(id)
+				if resolved != "" {
+					if entity, found := loaded.Graph.GetEntity(resolved); found {
+						return entity.Kind
+					}
+				}
+			}
+			return ""
+		}
+		for _, candidate := range mutationCandidates {
+			mutations := candidate.mutations
+			policyReport := graph.ApplyReport{}
+			if !candidate.prepared {
+				mutations, policyReport, err = s.resolveSourcePolicyWithResolver(ctx, tenantID, mutations, resolveKind)
+				if err != nil {
+					return results, err
+				}
+			}
+			mutations, relationSchema, schemaMeta, err := s.prepareRelationSchemaMutations(ctx, tenantID, mutations)
+			if err != nil {
+				return results, err
+			}
+			for _, entity := range mutations.UpsertEntities {
+				if entity.ID != "" && entity.Kind != "" {
+					batchEntityKinds[entity.ID] = entity.Kind
+				}
+			}
+			for _, split := range mutations.SplitEntities {
+				for _, entity := range split.Entities {
+					if entity.ID != "" && entity.Kind != "" {
+						batchEntityKinds[entity.ID] = entity.Kind
+					}
+				}
+			}
+			candidate.mutations = mutations
+			candidate.policyReport = policyReport
+			candidate.relationSchema = relationSchema
+			candidate.schemaMeta = schemaMeta
 		}
 		applyCtx, applySpan := startStorageSpan(ctx, "graphdb.storage.ingest.batch_apply",
 			tenantTraceAttr(tenantID),
@@ -358,6 +387,8 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 		}
 		span.SetAttributes(attribute.Bool("graphdb.ingest.batch.noop_cache_refresh_attempted", true))
 	}
+	unpinLease := s.pinWriterLease(tenantID)
+	defer unpinLease()
 	if foregroundUnlock != nil {
 		foregroundUnlock()
 		foregroundUnlock = nil

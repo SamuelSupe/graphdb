@@ -102,6 +102,14 @@ func (s *TenantStore) putReverseIndexCatalogWithMeta(
 	catalog ReverseIndexCatalog,
 	meta ObjectMeta,
 ) error {
+	for _, shard := range catalog.EdgeShards {
+		if hasIndexRanges(shard.Objects) {
+			if err := validateRangeObjects(shard.Objects, shard.EdgeCount, shard.ContentHash); err != nil {
+				return fmt.Errorf("invalid reverse edge shard range catalog for %q/%q: %w", shard.RelationType, shard.Shard, err)
+			}
+		}
+	}
+	s.populateReverseIndexCatalogSizes(&catalog)
 	s.protectCatalogObjects(tenantID, IndexCatalog{EdgeShards: catalog.EdgeShards})
 	data, err := json.Marshal(catalog)
 	if err != nil {

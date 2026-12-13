@@ -12,10 +12,15 @@ func trimEntityFields(entity graph.Entity, fields []string) graph.Entity {
 	}
 	fieldSources := entity.FieldSources
 	fieldWriteModes := entity.FieldWriteModes
-	keep := make(map[string]struct{}, len(fields))
+	keep := make(map[string]struct{}, len(fields)+1)
 	for _, field := range fields {
 		if fieldName, ok := entityFieldName(field); ok {
 			keep[fieldName] = struct{}{}
+			if field == "labels" {
+				// Preserve legacy/unreserved "labels" field alongside graph.ReservedLabelsField
+				// to match in-memory query projection parity.
+				keep["labels"] = struct{}{}
+			}
 		}
 	}
 	if len(keep) == 0 {

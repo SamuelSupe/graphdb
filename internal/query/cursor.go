@@ -85,10 +85,6 @@ func validCursorOrder(order string) bool {
 	return order == EntityPageOrderIdentity || order == EntityPageOrderShard
 }
 
-func paginate(version int64, results []Result, request Request, cursor cursorState) ([]Result, string, error) {
-	return paginateWithBudget(version, results, request, cursor, nil)
-}
-
 func paginateWithBudget(version int64, results []Result, request Request, cursor cursorState, budget *budget) ([]Result, string, error) {
 	limit := normalizedLimit(request.Limit)
 	start := cursor.Offset

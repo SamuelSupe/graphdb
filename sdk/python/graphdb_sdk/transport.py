@@ -425,6 +425,9 @@ class TransportMixin:
         retry_after_ms = envelope.get("retry_after_ms")
         if retry_after_ms is None and headers and headers.get("Retry-After"):
             retry_after_ms = self._parse_retry_after_ms(headers["Retry-After"])
+        writer_hint = ""
+        if headers and headers.get("X-GraphDB-Writer-Hint"):
+            writer_hint = str(headers["X-GraphDB-Writer-Hint"]).strip()
         return GraphDBAPIError(
             status_code=status,
             code=envelope.get("code", ""),
@@ -434,6 +437,7 @@ class TransportMixin:
             detail=envelope.get("detail"),
             reasons=envelope.get("reasons"),
             body=body,
+            writer_hint=writer_hint,
         )
 
     def _parse_retry_after_ms(self, raw: str) -> int | None:

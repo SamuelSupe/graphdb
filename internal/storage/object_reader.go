@@ -20,6 +20,40 @@ type fileOpener interface {
 	OpenReader(context.Context, string) (fileReader, error)
 }
 
+type sizedFileOpener interface {
+	OpenReaderWithSize(context.Context, string, int64) (fileReader, error)
+}
+
+type objectSizeHint struct {
+	key  string
+	size int64
+}
+
+type objectSizeHintCtxKey struct{}
+
+// withObjectSizeHint attaches the known byte size of an immutable object key to
+// ctx so S3Store.OpenReader can skip the extra HEAD Object RTT.
+func withObjectSizeHint(ctx context.Context, key string, size int64) context.Context {
+	if key == "" || size <= 0 {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, objectSizeHintCtxKey{}, objectSizeHint{key: key, size: size})
+}
+
+func objectSizeHintFromContext(ctx context.Context, key string) int64 {
+	if ctx == nil || key == "" {
+		return 0
+	}
+	hint, ok := ctx.Value(objectSizeHintCtxKey{}).(objectSizeHint)
+	if !ok || hint.key != key || hint.size <= 0 {
+		return 0
+	}
+	return hint.size
+}
+
 type genericReaderOpener interface {
 	OpenReader(context.Context, string) (interface {
 		io.Reader
@@ -49,14 +83,14 @@ func (r *managedFileReader) ObjectETag() string {
 }
 
 func (r *managedFileReader) ReadAt(p []byte, off int64) (n int, err error) {
-	if err := r.ctx.Err(); err != nil {
+	if err := objectContextErr(r.ctx); err != nil {
 		return 0, err
 	}
 	return r.ReaderAtSeeker.ReadAt(p, off)
 }
 
 func (r *managedFileReader) Seek(offset int64, whence int) (position int64, err error) {
-	if err := r.ctx.Err(); err != nil {
+	if err := objectContextErr(r.ctx); err != nil {
 		return 0, err
 	}
 	return r.ReaderAtSeeker.Seek(offset, whence)
@@ -71,69 +105,66 @@ func (r *managedFileReader) Close() error {
 
 func hasRandomAccessObjectStore(objects ObjectStore) bool {
 	for objects != nil {
-		switch s := objects.(type) {
-		case *WriterObjectCache:
-			objects = s.Inner
-			continue
-		case *MeteredObjectStore:
-			objects = s.Inner
-			continue
-		case *ReadProtectedObjectStore:
-			objects = s.Inner
-			continue
-		case *DelayedReadObjectStore:
-			objects = s.Inner
-			continue
-		}
-		if _, ok := objects.(fileOpener); ok {
-			return true
-		}
-		if _, ok := objects.(genericReaderOpener); ok {
-			return true
-		}
-		if u, ok := objects.(objectStoreUnwrapper); ok {
-			next := u.UnwrapObjectStore()
-			if next != nil && next != objects {
-				objects = next
-				continue
+		switch objects.(type) {
+		case *WriterObjectCache, *MeteredObjectStore, *ReadProtectedObjectStore, *DelayedReadObjectStore:
+			// These transparent wrappers implement fileOpener only by forwarding;
+			// inspect their inner store so non-random-access backends aren't misclassified.
+		default:
+			if _, ok := objects.(fileOpener); ok {
+				return true
+			}
+			if _, ok := objects.(genericReaderOpener); ok {
+				return true
 			}
 		}
-		return false
+		u, ok := objects.(objectStoreUnwrapper)
+		if !ok {
+			return false
+		}
+		next := u.UnwrapObjectStore()
+		if next == nil || next == objects {
+			return false
+		}
+		objects = next
 	}
 	return false
 }
 
 func isS3BackedStore(objects ObjectStore) bool {
 	for objects != nil {
-		switch s := objects.(type) {
-		case *S3Store:
+		if _, ok := objects.(*S3Store); ok {
 			return true
-		case *WriterObjectCache:
-			objects = s.Inner
-			continue
-		case *MeteredObjectStore:
-			objects = s.Inner
-			continue
-		case *ReadProtectedObjectStore:
-			objects = s.Inner
-			continue
-		case *DelayedReadObjectStore:
-			objects = s.Inner
-			continue
 		}
-		if u, ok := objects.(objectStoreUnwrapper); ok {
-			next := u.UnwrapObjectStore()
-			if next != nil && next != objects {
-				objects = next
-				continue
-			}
+		u, ok := objects.(objectStoreUnwrapper)
+		if !ok {
+			return false
 		}
-		return false
+		next := u.UnwrapObjectStore()
+		if next == nil || next == objects {
+			return false
+		}
+		objects = next
 	}
 	return false
 }
 
 func openFileReader(ctx context.Context, objects ObjectStore, key string) (fileReader, error) {
+	if knownSize := objectSizeHintFromContext(ctx, key); knownSize > 0 {
+		return openFileReaderWithSize(ctx, objects, key, knownSize)
+	}
+	return openFileReaderUncachedSize(ctx, objects, key)
+}
+
+func openFileReaderWithSize(ctx context.Context, objects ObjectStore, key string, knownSize int64) (fileReader, error) {
+	if knownSize > 0 {
+		if opener, ok := objects.(sizedFileOpener); ok {
+			return opener.OpenReaderWithSize(ctx, key, knownSize)
+		}
+	}
+	return openFileReaderUncachedSize(ctx, objects, key)
+}
+
+func openFileReaderUncachedSize(ctx context.Context, objects ObjectStore, key string) (fileReader, error) {
 	if opener, ok := objects.(fileOpener); ok {
 		return opener.OpenReader(ctx, key)
 	}
@@ -187,8 +218,12 @@ type borrowedParquetSource struct{ fileReader }
 func (borrowedParquetSource) Close() error { return nil }
 
 func (s *TenantStore) loadLocalEntityPage(ctx context.Context, tenantID string, version int64, spec EntityPageSpec, options EntityScanOptions, cursor scanCursor) (loaded loadedEntityScanPage, err error) {
-	key := firstIndexObjectKey(spec.Objects, "page", s.parquetEntityPageVersionKey(tenantID, version, spec.Shard))
-	ctx, reader, err := openParquetDecodeReader(ctx, s.Objects, key)
+	obj, _ := firstIndexObject(spec.Objects, "page", IndexObject{Key: logicalParquetObjectKey(s.parquetEntityPageVersionKey(tenantID, version, spec.Shard))})
+	key := obj.Key
+	if key == "" {
+		key = logicalParquetObjectKey(s.parquetEntityPageVersionKey(tenantID, version, spec.Shard))
+	}
+	ctx, reader, err := openParquetDecodeReader(withObjectSizeHint(ctx, key, obj.Size), s.Objects, key)
 	if errors.Is(err, ErrNotFound) {
 		return loaded, nil
 	}
@@ -255,6 +290,10 @@ func (s *MeteredObjectStore) Exists(ctx context.Context, key string) (bool, erro
 }
 
 func (s *WriterObjectCache) OpenReader(ctx context.Context, key string) (reader fileReader, err error) {
+	return s.OpenReaderWithSize(ctx, key, objectSizeHintFromContext(ctx, key))
+}
+
+func (s *WriterObjectCache) OpenReaderWithSize(ctx context.Context, key string, knownSize int64) (reader fileReader, err error) {
 	if err := objectContextErr(ctx); err != nil {
 		return nil, err
 	}
@@ -266,22 +305,30 @@ func (s *WriterObjectCache) OpenReader(ctx context.Context, key string) (reader 
 			return &managedFileReader{ReaderAtSeeker: bytes.NewReader(data), etag: meta.ETag, ctx: ctx, close: func() error { return nil }}, nil
 		}
 	}
-	return openFileReader(ctx, s.Inner, key)
+	return openFileReaderWithSize(ctx, s.Inner, key, knownSize)
 }
 
 func (s *DelayedReadObjectStore) OpenReader(ctx context.Context, key string) (fileReader, error) {
+	return s.OpenReaderWithSize(ctx, key, objectSizeHintFromContext(ctx, key))
+}
+
+func (s *DelayedReadObjectStore) OpenReaderWithSize(ctx context.Context, key string, knownSize int64) (fileReader, error) {
 	if err := s.wait(ctx); err != nil {
 		return nil, err
 	}
-	return openFileReader(ctx, s.Inner, key)
+	return openFileReaderWithSize(ctx, s.Inner, key, knownSize)
 }
 
 func (s *ReadProtectedObjectStore) OpenReader(ctx context.Context, key string) (fileReader, error) {
+	return s.OpenReaderWithSize(ctx, key, objectSizeHintFromContext(ctx, key))
+}
+
+func (s *ReadProtectedObjectStore) OpenReaderWithSize(ctx context.Context, key string, knownSize int64) (fileReader, error) {
 	release, err := s.acquireRead(ctx)
 	if err != nil {
 		return nil, err
 	}
-	r, err := openFileReader(ctx, s.Inner, key)
+	r, err := openFileReaderWithSize(ctx, s.Inner, key, knownSize)
 	if err != nil {
 		release()
 		return nil, err
@@ -290,8 +337,12 @@ func (s *ReadProtectedObjectStore) OpenReader(ctx context.Context, key string) (
 }
 
 func (s *MeteredObjectStore) OpenReader(ctx context.Context, key string) (fileReader, error) {
+	return s.OpenReaderWithSize(ctx, key, objectSizeHintFromContext(ctx, key))
+}
+
+func (s *MeteredObjectStore) OpenReaderWithSize(ctx context.Context, key string, knownSize int64) (fileReader, error) {
 	ctx, done := s.start(ctx, "read_file", key, -1)
-	r, err := openFileReader(ctx, s.Inner, key)
+	r, err := openFileReaderWithSize(ctx, s.Inner, key, knownSize)
 	if err != nil {
 		done(err)
 		return nil, err

@@ -1,14 +1,17 @@
 package storage
 
 import (
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/storage/lease"
 )
 
 type cachedWriterLease struct {
-	lease WriterLease
-	meta  ObjectMeta
+	lease          WriterLease
+	meta           ObjectMeta
+	lastActivityAt time.Time
 }
 
 func (s *TenantStore) getCachedWriterLease(tenantID string) (WriterLease, ObjectMeta, bool) {
@@ -25,7 +28,124 @@ func (s *TenantStore) getCachedWriterLeaseAt(tenantID string, now time.Time) (Wr
 	if !s.cachedWriterLeaseUsable(cached.lease, now) {
 		return WriterLease{}, ObjectMeta{}, false
 	}
+	cached.lastActivityAt = time.Now().UTC()
+	s.writerLeaseCache[tenantID] = cached
 	return cached.lease, cached.meta, true
+}
+
+func (s *TenantStore) getCachedWriterLeaseWithActivity(tenantID string) (WriterLease, ObjectMeta, time.Time, bool, bool) {
+	activeTask := s.hasActiveTaskForTenant(tenantID)
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	cached, ok := s.writerLeaseCache[tenantID]
+	if !ok {
+		return WriterLease{}, ObjectMeta{}, time.Time{}, false, false
+	}
+	busy := activeTask || s.tenantLocks[tenantID] != nil || s.writerFencePins[tenantID] > 0
+	if busy {
+		cached.lastActivityAt = time.Now().UTC()
+		s.writerLeaseCache[tenantID] = cached
+	}
+	return cached.lease, cached.meta, cached.lastActivityAt, busy, true
+}
+
+func (s *TenantStore) pinWriterLease(tenantID string) func() {
+	if s == nil || tenantID == "" {
+		return func() {}
+	}
+	s.lockMu.Lock()
+	if s.writerFencePins == nil {
+		s.writerFencePins = map[string]int{}
+	}
+	s.writerFencePins[tenantID]++
+	if cached, ok := s.writerLeaseCache[tenantID]; ok {
+		cached.lastActivityAt = time.Now().UTC()
+		s.writerLeaseCache[tenantID] = cached
+	}
+	s.lockMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.lockMu.Lock()
+			if n := s.writerFencePins[tenantID] - 1; n > 0 {
+				s.writerFencePins[tenantID] = n
+			} else {
+				delete(s.writerFencePins, tenantID)
+			}
+			if cached, ok := s.writerLeaseCache[tenantID]; ok {
+				cached.lastActivityAt = time.Now().UTC()
+				s.writerLeaseCache[tenantID] = cached
+			}
+			s.lockMu.Unlock()
+		})
+	}
+}
+
+func (s *TenantStore) touchCachedWriterLease(tenantID string) {
+	if s == nil || tenantID == "" {
+		return
+	}
+	s.lockMu.Lock()
+	if cached, ok := s.writerLeaseCache[tenantID]; ok {
+		cached.lastActivityAt = time.Now().UTC()
+		s.writerLeaseCache[tenantID] = cached
+	}
+	s.lockMu.Unlock()
+}
+
+func (s *TenantStore) hasActiveTaskForTenant(tenantID string) bool {
+	if s == nil || tenantID == "" {
+		return false
+	}
+	prefix := tenantID + "\x00"
+	s.taskMu.Lock()
+	defer s.taskMu.Unlock()
+	for k := range s.taskCancels {
+		if strings.HasPrefix(k, prefix) {
+			return true
+		}
+	}
+	for k, t := range s.taskActive {
+		if strings.HasPrefix(k, prefix) && taskStillActive(t) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *TenantStore) tryBeginIdleLeaseRelease(tenantID string, now time.Time, idleTTL time.Duration) (WriterLease, ObjectMeta, writerFenceRef, func(), bool) {
+	if idleTTL <= 0 || s.hasActiveTaskForTenant(tenantID) {
+		return WriterLease{}, ObjectMeta{}, writerFenceRef{}, nil, false
+	}
+	s.lockMu.Lock()
+	cached, ok := s.writerLeaseCache[tenantID]
+	if !ok || cached.lease.OwnerID == "" || cached.lease.OwnerID != s.InstanceID {
+		s.lockMu.Unlock()
+		return WriterLease{}, ObjectMeta{}, writerFenceRef{}, nil, false
+	}
+	if s.tenantLocks[tenantID] != nil || s.writerFencePins[tenantID] > 0 {
+		cached.lastActivityAt = time.Now().UTC()
+		s.writerLeaseCache[tenantID] = cached
+		s.lockMu.Unlock()
+		return WriterLease{}, ObjectMeta{}, writerFenceRef{}, nil, false
+	}
+	if cached.lastActivityAt.IsZero() || now.Sub(cached.lastActivityAt) < idleTTL {
+		s.lockMu.Unlock()
+		return WriterLease{}, ObjectMeta{}, writerFenceRef{}, nil, false
+	}
+	// Atomically claim the local tenant lock and remove the cached lease before
+	// releasing remotely so concurrent foreground writes wait cleanly instead of
+	// racing with idle retirement (P0-R7-14).
+	lock := &tenantLock{held: true, refs: 1}
+	s.tenantLocks[tenantID] = lock
+	delete(s.writerLeaseCache, tenantID)
+	s.lockMu.Unlock()
+	expected := writerFenceRef{
+		ownerID: cached.lease.OwnerID,
+		token:   cached.lease.FenceToken,
+		epoch:   cached.lease.FenceEpoch,
+	}
+	return cached.lease, cached.meta, expected, s.tenantUnlock(tenantID, lock), true
 }
 
 func (s *TenantStore) getCachedWriterLeaseAny(tenantID string) (WriterLease, ObjectMeta, bool) {
@@ -51,13 +171,21 @@ func (s *TenantStore) setCachedWriterLease(tenantID string, lease WriterLease, m
 	s.lockMu.Lock()
 	defer s.lockMu.Unlock()
 	evictOneCacheEntry(s.writerLeaseCache, tenantID, maxWriterMetadataCacheEntries)
-	s.writerLeaseCache[tenantID] = cachedWriterLease{lease: lease, meta: meta}
+	s.writerLeaseCache[tenantID] = cachedWriterLease{lease: lease, meta: meta, lastActivityAt: time.Now().UTC()}
 }
 
 func (s *TenantStore) deleteCachedWriterLease(tenantID string) {
 	s.lockMu.Lock()
 	defer s.lockMu.Unlock()
 	delete(s.writerLeaseCache, tenantID)
+}
+
+func (s *TenantStore) evictCachedWriterLeaseIfMatchesETag(tenantID string, expected writerFenceRef, etag string) {
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	if cached, ok := s.writerLeaseCache[tenantID]; ok && writerLeaseMatchesFence(cached.lease, expected) && (etag == "" || cached.meta.ETag == etag) {
+		delete(s.writerLeaseCache, tenantID)
+	}
 }
 
 func (s *TenantStore) evictCachedWriterLeaseIfMatches(tenantID string, expected writerFenceRef) {
@@ -72,7 +200,8 @@ func (s *TenantStore) updateCachedWriterLeaseIfMatches(tenantID string, expected
 	s.lockMu.Lock()
 	defer s.lockMu.Unlock()
 	if cached, ok := s.writerLeaseCache[tenantID]; ok && writerLeaseMatchesFence(cached.lease, expected) {
-		s.writerLeaseCache[tenantID] = cachedWriterLease{lease: next, meta: meta}
+		// Preserve lastActivityAt so background renewals do not keep idle leases alive indefinitely.
+		s.writerLeaseCache[tenantID] = cachedWriterLease{lease: next, meta: meta, lastActivityAt: cached.lastActivityAt}
 	}
 }
 
@@ -83,7 +212,7 @@ func (s *TenantStore) setCachedWriterLeaseIfMissingOrMatches(tenantID string, ex
 		return
 	}
 	evictOneCacheEntry(s.writerLeaseCache, tenantID, maxWriterMetadataCacheEntries)
-	s.writerLeaseCache[tenantID] = cachedWriterLease{lease: next, meta: meta}
+	s.writerLeaseCache[tenantID] = cachedWriterLease{lease: next, meta: meta, lastActivityAt: time.Now().UTC()}
 }
 
 func (s *TenantStore) cachedWriterLeaseUsable(l WriterLease, now time.Time) bool {
@@ -124,18 +253,24 @@ func (s *TenantStore) invalidateTenantObjectCaches(tenantID string) {
 	s.deleteCachedSourcePolicy(tenantID)
 	s.deleteCachedIndexCatalog(tenantID)
 	s.deleteCachedReverseIndexCatalog(tenantID)
+	s.invalidateDeltaOverlayTenant(tenantID)
 	s.deleteCachedCITypeCatalog(tenantID)
 	s.deleteCachedTenantCollectorStatuses(tenantID)
 	s.deleteCachedTenantPurgeTombstone(tenantID)
+	s.clearGCRetiredPrefix(s.tenantObjectPrefix(tenantID))
 	s.clearObjectKeyPrefix(s.tenantObjectPrefix(tenantID))
 	if cache := FindWriterObjectCache(s.Objects); cache != nil {
 		cache.ClearPrefix(s.tenantObjectPrefix(tenantID))
+	}
+	if bc := FindImmutableBlockCache(s.Objects); bc != nil {
+		bc.InvalidatePrefix(s.tenantObjectPrefix(tenantID))
 	}
 	s.clearWriterObjectKey(s.tenantPurgeTombstoneKey(tenantID))
 }
 
 func (s *TenantStore) clearAllControlCachesForWatchResync() {
 	s.clearWriteCache()
+	s.invalidateDeltaOverlayTenant("")
 	s.lockMu.Lock()
 	for tenantID := range s.indexCatalogCache {
 		s.bumpIndexCatalogGenerationLocked(tenantID)

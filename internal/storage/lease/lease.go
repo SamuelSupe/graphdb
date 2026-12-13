@@ -9,12 +9,13 @@ import (
 )
 
 type WriterLease struct {
-	TenantID   string    `json:"tenant_id"`
-	OwnerID    string    `json:"owner_id"`
-	FenceToken string    `json:"fence_token,omitempty"`
-	FenceEpoch int64     `json:"fence_epoch,omitempty"`
-	ExpiresAt  time.Time `json:"expires_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	TenantID      string    `json:"tenant_id"`
+	OwnerID       string    `json:"owner_id"`
+	OwnerEndpoint string    `json:"owner_endpoint,omitempty"`
+	FenceToken    string    `json:"fence_token,omitempty"`
+	FenceEpoch    int64     `json:"fence_epoch,omitempty"`
+	ExpiresAt     time.Time `json:"expires_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }
 
 type FenceRef struct {

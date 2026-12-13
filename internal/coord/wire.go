@@ -36,13 +36,25 @@ func (w *BinWriter) Entry(e Entry) {
 	w.Time(e.UpdatedAt)
 	w.Time(e.ExpiresAt)
 }
+
+const leaseWireHasEndpointFlag = uint64(1) << 63
+
 func (w *BinWriter) Lease(l Lease) {
 	w.Str(l.Namespace)
 	w.Str(l.OwnerID)
 	w.Str(l.FenceToken)
 	w.U64(uint64(l.FenceEpoch))
 	w.Time(l.ExpiresAt)
-	w.Time(l.UpdatedAt)
+	var updatedRaw uint64
+	if !l.UpdatedAt.IsZero() {
+		updatedRaw = uint64(l.UpdatedAt.UnixNano()) &^ leaseWireHasEndpointFlag
+	}
+	if l.OwnerEndpoint != "" {
+		w.U64(updatedRaw | leaseWireHasEndpointFlag)
+		w.Str(l.OwnerEndpoint)
+	} else {
+		w.U64(updatedRaw)
+	}
 }
 func (w *BinWriter) Cond(c CASCondition) {
 	var flags uint8
@@ -138,10 +150,23 @@ func (r *BinReader) Entry() Entry {
 	}
 }
 func (r *BinReader) Lease() Lease {
-	return Lease{
-		Namespace: r.Str(), OwnerID: r.Str(), FenceToken: r.Str(),
-		FenceEpoch: int64(r.U64()), ExpiresAt: r.Time(), UpdatedAt: r.Time(),
+	l := Lease{
+		Namespace:  r.Str(),
+		OwnerID:    r.Str(),
+		FenceToken: r.Str(),
+		FenceEpoch: int64(r.U64()),
+		ExpiresAt:  r.Time(),
 	}
+	updatedRaw := r.U64()
+	hasEndpoint := updatedRaw&leaseWireHasEndpointFlag != 0
+	updatedRaw &^= leaseWireHasEndpointFlag
+	if updatedRaw != 0 {
+		l.UpdatedAt = time.Unix(0, int64(updatedRaw)).UTC()
+	}
+	if hasEndpoint {
+		l.OwnerEndpoint = r.Str()
+	}
+	return l
 }
 func (r *BinReader) Cond() CASCondition {
 	flags := r.U8()

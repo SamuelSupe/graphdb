@@ -70,11 +70,21 @@ func (s *TenantStore) RepairTenant(ctx context.Context, tenantID string, options
 		return report, nil
 	}
 	ctx = s.repairingTenant(ctx, tenantID)
+	working := report
+	structuralRepair := false
+	// Repair missing/corrupt tenant metadata BEFORE EnsureTenantWritable and
+	// rebuild_manifest so corrupt metadata.parquet does not deadlock repair (P1-R7-23).
+	if reportNeedsTenantMetadataRepair(working) {
+		if err := runRepairAction(ctx, options, &report, "rebuild_tenant_metadata", func() (string, error) {
+			return "tenant metadata rebuilt", s.repairTenantMetadata(ctx, tenantID)
+		}); err != nil {
+			return report, err
+		}
+		structuralRepair = true
+	}
 	if err := s.EnsureTenantWritable(ctx, tenantID); err != nil {
 		return report, err
 	}
-	working := report
-	structuralRepair := false
 	if reportNeedsManifestRebuild(working) {
 		if reportNeedsMissingCommitRepair(working) && !options.AllowDataLoss {
 			return report, fmt.Errorf("repairing missing manifest commit references requires allow_data_loss=true")
@@ -82,14 +92,6 @@ func (s *TenantStore) RepairTenant(ctx context.Context, tenantID string, options
 		if err := runRepairAction(ctx, options, &report, "rebuild_manifest", func() (string, error) {
 			manifest, err := s.repairManifest(ctx, tenantID)
 			return fmt.Sprintf("manifest version %d rebuilt", manifest.Version), err
-		}); err != nil {
-			return report, err
-		}
-		structuralRepair = true
-	}
-	if reportNeedsTenantMetadataRepair(working) {
-		if err := runRepairAction(ctx, options, &report, "rebuild_tenant_metadata", func() (string, error) {
-			return "tenant metadata rebuilt", s.repairTenantMetadata(ctx, tenantID)
 		}); err != nil {
 			return report, err
 		}
@@ -179,7 +181,6 @@ func (s *TenantStore) inspectTenantRepair(ctx context.Context, tenantID string) 
 		CurrentLayout:    CurrentObjectLayoutVersion,
 		SupportedLayouts: []int{LegacyObjectLayoutVersion, CurrentObjectLayoutVersion},
 	}
-	report.Issues = append(report.Issues, s.layoutIssues(ctx, tenantID)...)
 	report.Issues = append(report.Issues, s.tenantLifecycleIssues(ctx, tenantID)...)
 	manifest, manifestMeta, err := s.getManifest(ctx, tenantID)
 	if err != nil {

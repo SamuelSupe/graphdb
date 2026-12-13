@@ -84,6 +84,11 @@ func (s *indexCandidateGCSchedule) finish(tenant string, now time.Time, report s
 	work := s.retry[tenant]
 	delay := maintenanceGCYield
 	switch {
+	case skipped == "owned_by_other_writer":
+		// Back off instead of clearing retry state so pending local hints do not
+		// hot-loop while another writer owns the tenant (P1-R7-25).
+		work.delay = min(maintenanceGCMaxErrorRetry, max(maintenanceGCErrorRetry, work.delay*2))
+		delay = work.delay
 	case skipped != "":
 		delete(s.retry, tenant)
 		return
@@ -208,6 +213,9 @@ func (s *Runner) runIndexCandidateGCTenant(ctx context.Context, tenant string) (
 			s.auditError("maintenance_index_candidate_gc_panic", tenant, err, map[string]any{"stack": string(debug.Stack())})
 		}
 	}()
+	if heldByOther, leaseErr := s.Store.TenantWriterLeaseHeldByOther(ctx, tenant); leaseErr == nil && heldByOther {
+		return storage.IndexCandidateGCReport{}, nil, "owned_by_other_writer"
+	}
 	started := time.Now()
 	ctx, release, err := s.Store.TryAcquireMaintenanceContext(ctx, tenant)
 	if err != nil {

@@ -143,11 +143,3 @@ func mergeEdgeShardPack(group edgeShardDataPackGroup) EdgeShardData {
 func edgeShardID(from string) string {
 	return hashedIndexShardID(from)
 }
-
-func edgeShardCounts(g *graph.Graph) map[string]int {
-	shards := map[string]int{}
-	for _, edge := range g.Edges.All() {
-		shards[edge.Type+"\x00"+edgeShardID(edge.From)]++
-	}
-	return shards
-}

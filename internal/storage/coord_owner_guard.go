@@ -14,12 +14,60 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/SamuelSupe/graphdb/v3/internal/coord/engine"
 )
 
 const (
 	defaultCoordOwnerTTL = 60 * time.Second
 	coordClusterIDFile   = "cluster.id"
+	// S3CASCoordClusterID is the shared owner marker ClusterID claimed by live
+	// s3cas writers so multiple s3cas nodes coexist while preventing embedded/remote/raft
+	// coordinators from opening the same prefix concurrently in split-brain.
+	S3CASCoordClusterID = "s3cas"
 )
+
+// GuardedCoordBackupStore wraps an engine.BlobBackupStore and blocks all S3
+// snapshot writes/deletes whenever allow() returns false (before ClaimCoordOwner
+// succeeds or after owner conflict/supersession).
+type GuardedCoordBackupStore struct {
+	base  engine.BlobBackupStore
+	allow func() bool
+}
+
+func NewGuardedCoordBackupStore(base engine.BlobBackupStore, allow func() bool) engine.BlobBackupStore {
+	if base == nil {
+		return nil
+	}
+	return GuardedCoordBackupStore{base: base, allow: allow}
+}
+
+func (g GuardedCoordBackupStore) Put(ctx context.Context, key string, data []byte) error {
+	if g.allow != nil && !g.allow() {
+		return ErrCoordOwnerConflict
+	}
+	return g.base.Put(ctx, key, data)
+}
+
+func (g GuardedCoordBackupStore) Get(ctx context.Context, key string) ([]byte, error) {
+	return g.base.Get(ctx, key)
+}
+
+func (g GuardedCoordBackupStore) Delete(ctx context.Context, key string) error {
+	if g.allow != nil && !g.allow() {
+		return ErrCoordOwnerConflict
+	}
+	if d, ok := g.base.(interface {
+		Delete(context.Context, string) error
+	}); ok {
+		return d.Delete(ctx, key)
+	}
+	return nil
+}
+
+func (g GuardedCoordBackupStore) List(ctx context.Context, prefix string) ([]engine.BlobBackupInfo, error) {
+	return g.base.List(ctx, prefix)
+}
 
 var ErrCoordOwnerConflict = errors.New("coord owner conflict: prefix already claimed by another active coordinator")
 
@@ -222,8 +270,19 @@ func (g *CoordOwnerGuard) renewOnce(ctx context.Context) {
 	}
 	if err == nil {
 		var existing CoordOwnerMarker
-		if json.Unmarshal(raw, &existing) == nil && existing.ClusterID != "" && existing.active(now) {
+		if json.Unmarshal(raw, &existing) == nil && existing.ClusterID != "" {
+			// Check conflict & explicit retirement UNCONDITIONALLY (without gating on
+			// existing.active(now)) so a partitioned zombie coordinator can NEVER
+			// un-retire itself after DR RetireCoordOwner or hijack owner.json after
+			// another cluster retired or expired.
 			if existing.ClusterID != g.clusterID {
+				g.conflicted.Store(true)
+				if g.onConflict != nil {
+					g.onConflict(existing)
+				}
+				return
+			}
+			if existing.Retired {
 				g.conflicted.Store(true)
 				if g.onConflict != nil {
 					g.onConflict(existing)
@@ -233,7 +292,8 @@ func (g *CoordOwnerGuard) renewOnce(ctx context.Context) {
 			// Another instance of our own cluster (e.g. new Raft leader) now owns the marker;
 			// mark superseded and stop overwriting so we never clobber its newer claim,
 			// while allowing syncRaftOwnerGuard to reclaim if Raft leadership fails back.
-			if existing.ClaimNonce != "" && g.claimNonce != "" && existing.ClaimNonce != g.claimNonce {
+			// Shared s3cas writers coexist under S3CASCoordClusterID.
+			if g.clusterID != S3CASCoordClusterID && existing.ClaimNonce != "" && g.claimNonce != "" && existing.ClaimNonce != g.claimNonce {
 				g.superseded.Store(true)
 				return
 			}

@@ -277,28 +277,10 @@ func (s *WriterObjectCache) ClearPrefix(prefix string) {
 }
 
 func (s *WriterObjectCache) getData(key string) ([]byte, bool, error) {
-	now := time.Now()
-	s.mu.Lock()
-	entry, ok := s.objects[key]
-	if !ok {
-		s.mu.Unlock()
-		return nil, false, nil
+	data, _, _, hit, err := s.getReadOnlyDataWithMeta(key)
+	if !hit || err != nil {
+		return nil, hit, err
 	}
-	if entry.negative {
-		if s.negativeExpiredLocked(key, entry, now) {
-			s.mu.Unlock()
-			return nil, false, nil
-		}
-		s.mu.Unlock()
-		return nil, true, ErrNotFound
-	}
-	if !entry.hasData {
-		s.mu.Unlock()
-		return nil, false, nil
-	}
-	s.objectLRU.MoveToFront(entry.elem)
-	data := entry.data
-	s.mu.Unlock()
 	return append([]byte(nil), data...), true, nil
 }
 
@@ -328,34 +310,6 @@ func (s *WriterObjectCache) getReadOnlyDataWithMeta(key string) ([]byte, ObjectM
 	data, meta, hasMeta := entry.data, entry.meta, entry.hasMeta
 	s.mu.Unlock()
 	return data, meta, hasMeta, true, nil
-}
-
-// getReadOnlyData returns the immutable cached byte slice without cloning.
-// Callers must never mutate the returned slice.
-func (s *WriterObjectCache) getReadOnlyData(key string) ([]byte, bool, error) {
-	now := time.Now()
-	s.mu.Lock()
-	entry, ok := s.objects[key]
-	if !ok {
-		s.mu.Unlock()
-		return nil, false, nil
-	}
-	if entry.negative {
-		if s.negativeExpiredLocked(key, entry, now) {
-			s.mu.Unlock()
-			return nil, false, nil
-		}
-		s.mu.Unlock()
-		return nil, true, ErrNotFound
-	}
-	if !entry.hasData {
-		s.mu.Unlock()
-		return nil, false, nil
-	}
-	s.objectLRU.MoveToFront(entry.elem)
-	data := entry.data
-	s.mu.Unlock()
-	return data, true, nil
 }
 
 func (s *WriterObjectCache) getCachedExists(key string) (exists bool, hit bool) {
@@ -490,6 +444,26 @@ func (s *WriterObjectCache) fillObject(key string, generation uint64, entry writ
 	defer s.mu.Unlock()
 	if *s.generationSlot(key) != generation {
 		return
+	}
+	if existing := s.objects[key]; existing != nil && !existing.negative && existing.hasMeta {
+		// Prevent a slower concurrent cold-miss read from regressing a newer cached
+		// coordinator revision or poisoning a live positive entry with stale ErrNotFound.
+		if entry.negative {
+			return
+		}
+		if existingRev, hasExistingRev := parseCoordETag(existing.meta.ETag); hasExistingRev {
+			if !entry.hasMeta {
+				return
+			}
+			if incomingRev, hasIncomingRev := parseCoordETag(entry.meta.ETag); hasIncomingRev {
+				if incomingRev < existingRev {
+					return
+				}
+				if incomingRev > existingRev {
+					*s.generationSlot(key)++
+				}
+			}
+		}
 	}
 	switch {
 	case !cacheable:
@@ -812,6 +786,10 @@ func (s *TenantStore) clearWriterObjectKeyIfOlderCoordRev(key string, rev uint64
 func (s *WriterObjectCache) invalidateKeyIfOlderCoordRev(key string, rev uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Always bump the key's generation slot even when the currently cached entry
+	// already satisfies rev so any slower in-flight cold-miss Get/Head that observed
+	// an older revision or ErrNotFound before this Watch event cannot overwrite it.
+	*s.generationSlot(key)++
 	if rev > 0 {
 		if entry := s.objects[key]; entry != nil && !entry.negative && entry.hasMeta {
 			if cachedRev, ok := parseCoordETag(entry.meta.ETag); ok && cachedRev >= rev {
@@ -823,7 +801,6 @@ func (s *WriterObjectCache) invalidateKeyIfOlderCoordRev(key string, rev uint64)
 			}
 		}
 	}
-	*s.generationSlot(key)++
 	s.invalidateKeyLocked(key)
 }
 

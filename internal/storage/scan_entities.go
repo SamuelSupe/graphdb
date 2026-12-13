@@ -533,10 +533,6 @@ func entityMatchesScan(entity graph.Entity, options EntityScanOptions) bool {
 	return entityMatchesSource(entity, options.Source)
 }
 
-func EntityMatchesSource(entity graph.Entity, source string) bool {
-	return entityMatchesSource(entity, source)
-}
-
 func entityMatchesSource(entity graph.Entity, source string) bool {
 	if source == "" {
 		return true

@@ -133,10 +133,6 @@ func (s *TenantStore) ListObjectBackups(ctx context.Context, tenantID, cursor st
 	return s.Backups.List(ctx, tenantID, cursor, limit)
 }
 
-func (s *TenantStore) loadObjectBackupInput(ctx context.Context, uri string) (tenantBackupInput, error) {
-	return s.loadObjectBackupInputForTenant(ctx, uri, "")
-}
-
 func (s *TenantStore) loadObjectBackupInputForTenant(ctx context.Context, uri string, requiredSourceTenant string) (tenantBackupInput, error) {
 	if s.Backups == nil {
 		return tenantBackupInput{}, fmt.Errorf("object backups are not configured")

@@ -74,6 +74,7 @@ type Config struct {
 	IngestWALMaxBytes                 int64
 	IngestWALSegmentBytes             int64
 	IngestWALAppendQueue              int
+	IngestWALShards                   int
 	IngestQueueMemoryBytes            int64
 	IngestFlushInterval               time.Duration
 	IngestFlushMaxRequests            int
@@ -96,6 +97,9 @@ type Config struct {
 	ReaderIndexCacheEntries           int
 	ReaderIndexCacheMaxBytes          int64
 	ReaderIndexCacheDir               string
+	BlockCacheDir                     string
+	BlockCacheMaxMemoryBytes          int64
+	BlockCacheMaxDiskBytes            int64
 	ReaderEntityPageCacheEntries      int
 	ReaderEntityPageCacheMaxBytes     int64
 	IndexRangePages                   bool
@@ -111,6 +115,10 @@ type Config struct {
 	OTLPInsecure                      bool
 	ServiceName                       string
 	InstanceID                        string
+	AdvertiseURL                      string
+	WriterForwarding                  bool
+	WriterForwardAllowlist            []string
+	WriterForwardTimeout              time.Duration
 	Coordination                      string
 	CoordMode                         string
 	CoordStorage                      string
@@ -210,6 +218,7 @@ func Load() (Config, error) {
 		IngestWALMaxBytes:                 10 * 1024 * 1024 * 1024,
 		IngestWALSegmentBytes:             64 * 1024 * 1024,
 		IngestWALAppendQueue:              4096,
+		IngestWALShards:                   1,
 		IngestQueueMemoryBytes:            256 * 1024 * 1024,
 		IngestFlushInterval:               10 * time.Second,
 		IngestFlushMaxRequests:            256,
@@ -231,6 +240,8 @@ func Load() (Config, error) {
 		ReadinessTimeout:                  2 * time.Second,
 		ReaderIndexCacheEntries:           4096,
 		ReaderIndexCacheMaxBytes:          384 * 1024 * 1024,
+		BlockCacheMaxMemoryBytes:          128 * 1024 * 1024,
+		BlockCacheMaxDiskBytes:            4 * 1024 * 1024 * 1024,
 		ReaderEntityPageCacheEntries:      8192,
 		ReaderEntityPageCacheMaxBytes:     1 << 30,
 		IndexFlatLayout:                   true,
@@ -241,6 +252,9 @@ func Load() (Config, error) {
 		OTLPEndpoint:                      os.Getenv("GRAPHDB_OTLP_ENDPOINT"),
 		ServiceName:                       getenv("GRAPHDB_SERVICE_NAME", "graphdb"),
 		InstanceID:                        strings.TrimSpace(os.Getenv("GRAPHDB_INSTANCE_ID")),
+		AdvertiseURL:                      strings.TrimRight(strings.TrimSpace(os.Getenv("GRAPHDB_ADVERTISE_URL")), "/"),
+		WriterForwardAllowlist:            parseCSVEnv("GRAPHDB_WRITER_FORWARD_ALLOWLIST"),
+		WriterForwardTimeout:              30 * time.Second,
 		Coordination:                      normalizeCoordination(os.Getenv("GRAPHDB_COORDINATION")),
 		CoordMode:                         normalizeCoordMode(os.Getenv("GRAPHDB_COORD_MODE")),
 		CoordStorage:                      strings.ToLower(strings.TrimSpace(getenv("GRAPHDB_COORD_STORAGE", "local"))),
@@ -286,6 +300,7 @@ func Load() (Config, error) {
 		{"GRAPHDB_REQUIRE_TENANT_SCOPE", &cfg.RequireTenantScope},
 		{"GRAPHDB_READ_OBJECT_SINGLEFLIGHT", &cfg.ReadObjectSingleflight},
 		{"GRAPHDB_WRITER_OBJECT_CACHE", &cfg.WriterObjectCache},
+		{"GRAPHDB_WRITER_FORWARDING", &cfg.WriterForwarding},
 		{"GRAPHDB_INGEST_COLLECTOR_STATUS_MATERIALIZED", &cfg.IngestCollectorStatusMaterialized},
 		{"GRAPHDB_INDEX_RANGE_PAGES", &cfg.IndexRangePages},
 		{"GRAPHDB_INDEX_ADJACENCY_PAGES", &cfg.IndexAdjacencyPages},
@@ -320,6 +335,7 @@ func Load() (Config, error) {
 		{"GRAPHDB_WRITE_MAX_EDGES_PER_TENANT", &cfg.WriteMaxEdgesPerTenant},
 		{"GRAPHDB_WRITER_OBJECT_CACHE_MAX_KEYS", &cfg.WriterObjectCacheMaxKeys},
 		{"GRAPHDB_INGEST_WAL_APPEND_QUEUE", &cfg.IngestWALAppendQueue},
+		{"GRAPHDB_INGEST_WAL_SHARDS", &cfg.IngestWALShards},
 		{"GRAPHDB_INGEST_FLUSH_MAX_REQUESTS", &cfg.IngestFlushMaxRequests},
 		{"GRAPHDB_INGEST_FLUSH_WORKERS", &cfg.IngestFlushWorkers},
 		{"GRAPHDB_READER_INDEX_CACHE_ENTRIES", &cfg.ReaderIndexCacheEntries},
@@ -350,6 +366,8 @@ func Load() (Config, error) {
 		{"GRAPHDB_INGEST_QUEUE_MEMORY_MAX_BYTES", &cfg.IngestQueueMemoryBytes},
 		{"GRAPHDB_INGEST_FLUSH_MAX_BYTES", &cfg.IngestFlushMaxBytes},
 		{"GRAPHDB_READER_INDEX_CACHE_MAX_BYTES", &cfg.ReaderIndexCacheMaxBytes},
+		{"GRAPHDB_BLOCK_CACHE_MAX_MEMORY_BYTES", &cfg.BlockCacheMaxMemoryBytes},
+		{"GRAPHDB_BLOCK_CACHE_MAX_DISK_BYTES", &cfg.BlockCacheMaxDiskBytes},
 		{"GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES", &cfg.EntityPagePackMaxBytes},
 	} {
 		if err := loadBytesEnv(e.key, e.target); err != nil {
@@ -385,6 +403,7 @@ func Load() (Config, error) {
 		{"GRAPHDB_FAULT_OBJECT_READ_DELAY", &cfg.FaultObjectReadDelay},
 		{"GRAPHDB_COORD_SNAPSHOT_INTERVAL", &cfg.CoordSnapshotInterval},
 		{"GRAPHDB_COORD_FSYNC_INTERVAL", &cfg.CoordFsyncInterval},
+		{"GRAPHDB_WRITER_FORWARD_TIMEOUT", &cfg.WriterForwardTimeout},
 	} {
 		if err := loadDurationEnv(e.key, e.target); err != nil {
 			return Config{}, err
@@ -393,8 +412,11 @@ func Load() (Config, error) {
 	if os.Getenv("GRAPHDB_COORD_FSYNC_INTERVAL") != "" {
 		cfg.CoordFsyncIntervalSet = true
 	}
+	if os.Getenv("GRAPHDB_S3_DISABLE_CAS") != "" {
+		cfg.S3.DisableConditionalWritesSet = true
+	}
 	if cfg.CoordMode != "s3cas" {
-		if os.Getenv("GRAPHDB_S3_DISABLE_CAS") == "" {
+		if !cfg.S3.DisableConditionalWritesSet {
 			cfg.S3.DisableConditionalWrites = true
 		}
 	}
@@ -417,6 +439,7 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("GRAPHDB_WRITER_LEASE_TTL must be >= 1s")
 	}
 	cfg.ReaderIndexCacheDir = strings.TrimSpace(os.Getenv("GRAPHDB_READER_INDEX_CACHE_DIR"))
+	cfg.BlockCacheDir = strings.TrimSpace(os.Getenv("GRAPHDB_BLOCK_CACHE_DIR"))
 	if err := loadMaintenanceGCConfig(&cfg.MaintenanceGC); err != nil {
 		return Config{}, err
 	}
@@ -512,7 +535,8 @@ func (cfg Config) validateIngest() error {
 
 func (cfg Config) IngestServiceConfig() storage.IngestServiceConfig {
 	return storage.IngestServiceConfig{
-		OwnerID: cfg.InstanceID,
+		OwnerID:   cfg.InstanceID,
+		WALShards: cfg.IngestWALShards,
 		WAL: storage.IngestWALConfig{
 			Durability:    cfg.IngestWALDurability,
 			BufferBytes:   int(cfg.IngestWALBufferBytes),

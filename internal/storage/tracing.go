@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/identity"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -192,25 +193,59 @@ func objectKeyKind(key string) string {
 	}
 }
 
-func objectKeyTenant(key string) string {
-	parts := strings.Split(strings.Trim(key, "/"), "/")
-	for i := len(parts) - 2; i >= 0; i-- {
-		if parts[i] != "tenants" {
-			continue
-		}
-		tenantID, err := url.PathUnescape(parts[i+1])
-		if err == nil && ValidateTenantID(tenantID) == nil {
-			return tenantID
-		}
+func unescapeTenantSegment(seg string) (string, bool) {
+	if seg == "" {
+		return "", false
 	}
-	for i := len(parts) - 2; i >= 0; i-- {
-		if parts[i] != "tenant-purges" {
-			continue
+	if strings.IndexByte(seg, '%') >= 0 {
+		unescaped, err := url.PathUnescape(seg)
+		if err != nil {
+			return "", false
 		}
-		tenantID, err := url.PathUnescape(strings.TrimSuffix(parts[i+1], ".parquet"))
-		if err == nil && ValidateTenantID(tenantID) == nil {
-			return tenantID
+		seg = unescaped
+	}
+	if !identity.IsValidTenantID(seg) {
+		return "", false
+	}
+	return seg, true
+}
+
+func findLastSegmentAfter(trimmed, marker string, trimParquetSuffix bool) string {
+	end := len(trimmed)
+	nextStart := end
+	nextEnd := end
+	hasNext := false
+	for end > 0 {
+		slash := strings.LastIndexByte(trimmed[:end], '/')
+		segStart := slash + 1
+		seg := trimmed[segStart:end]
+		if hasNext && seg == marker {
+			cand := trimmed[nextStart:nextEnd]
+			if trimParquetSuffix {
+				cand = strings.TrimSuffix(cand, ".parquet")
+			}
+			if tid, ok := unescapeTenantSegment(cand); ok {
+				return tid
+			}
 		}
+		nextStart = segStart
+		nextEnd = end
+		hasNext = true
+		if slash < 0 {
+			break
+		}
+		end = slash
 	}
 	return ""
+}
+
+func objectKeyTenant(key string) string {
+	trimmed := strings.Trim(key, "/")
+	if trimmed == "" {
+		return ""
+	}
+	if tid := findLastSegmentAfter(trimmed, "tenants", false); tid != "" {
+		return tid
+	}
+	return findLastSegmentAfter(trimmed, "tenant-purges", true)
 }

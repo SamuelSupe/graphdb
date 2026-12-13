@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
@@ -20,7 +21,6 @@ import (
 )
 
 const (
-	snapshotSchemaCodecParquet  = "snapshot-schema-arrow-parquet-v1"
 	snapshotCatalogCodecParquet = "snapshot-catalog-arrow-parquet-v1"
 )
 
@@ -45,6 +45,7 @@ const (
 	parquetSnapshotCatalogColumnObjectFormat
 	parquetSnapshotCatalogColumnObjectCount
 	parquetSnapshotCatalogColumnObjectContentHash
+	parquetSnapshotCatalogColumnObjectSize
 )
 
 const (
@@ -138,8 +139,14 @@ func decodeParquetSnapshotSchema(ctx context.Context, data []byte) (snapshotSche
 	for ordinal, item := range build.Relations() {
 		schemaData.RelationTypes = codec.SetRelationTypeAt(schemaData.RelationTypes, ordinal, item)
 	}
+	if schemaData.RelationTypes == nil {
+		schemaData.RelationTypes = []graph.RelationType{}
+	}
 	if err := normalizeObjectAfterRead(&schemaData, "snapshot schema"); err != nil {
 		return snapshotSchemaData{}, err
+	}
+	if schemaData.RelationTypes == nil {
+		schemaData.RelationTypes = []graph.RelationType{}
 	}
 	if expectedHash == "" || snapshotSchemaContentHash(schemaData) != expectedHash {
 		return snapshotSchemaData{}, fmt.Errorf("snapshot schema content hash mismatch")
@@ -190,7 +197,18 @@ func snapshotSchemaRows(schemaData snapshotSchemaData) ([]parquetCommitRow, erro
 func marshalParquetShardedSnapshotCatalog(ctx context.Context, catalog ShardedSnapshotCatalog) ([]byte, error) {
 	catalog = normalizeShardedSnapshotCatalog(catalog)
 	hash := shardedSnapshotCatalogContentHash(catalog)
+	rows := shardedSnapshotCatalogRows(catalog)
+	hasSize := false
+	for _, row := range rows {
+		if row.Size > 0 {
+			hasSize = true
+			break
+		}
+	}
 	schema := parquetSnapshotCatalogArrowSchema()
+	if hasSize {
+		schema = parquetSnapshotCatalogSizedArrowSchema()
+	}
 	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
 	defer builder.Release()
 
@@ -215,8 +233,10 @@ func marshalParquetShardedSnapshotCatalog(ctx context.Context, catalog ShardedSn
 		builder.Field(parquetSnapshotCatalogColumnObjectFormat).(*array.StringBuilder).Append(row.Format)
 		builder.Field(parquetSnapshotCatalogColumnObjectCount).(*array.Int64Builder).Append(int64(row.Count))
 		builder.Field(parquetSnapshotCatalogColumnObjectContentHash).(*array.StringBuilder).Append(row.ContentHash)
+		if hasSize {
+			builder.Field(parquetSnapshotCatalogColumnObjectSize).(*array.Int64Builder).Append(row.Size)
+		}
 	}
-	rows := shardedSnapshotCatalogRows(catalog)
 	if len(rows) == 0 {
 		rows = []snapshotCatalogRow{{Kind: snapshotCatalogRowMetadata}}
 	}
@@ -315,6 +335,7 @@ type snapshotCatalogRow struct {
 	Format       string
 	Count        int
 	ContentHash  string
+	Size         int64
 }
 
 type parquetSnapshotCatalogColumnSet struct {
@@ -338,6 +359,7 @@ type parquetSnapshotCatalogColumnSet struct {
 	objectFormat      *array.String
 	objectCount       *array.Int64
 	objectContentHash *array.String
+	objectSize        *array.Int64
 }
 
 func shardedSnapshotCatalogRows(catalog ShardedSnapshotCatalog) []snapshotCatalogRow {
@@ -351,6 +373,7 @@ func shardedSnapshotCatalogRows(catalog ShardedSnapshotCatalog) []snapshotCatalo
 			Format:      page.Format,
 			Count:       page.EntityCount,
 			ContentHash: page.ContentHash,
+			Size:        page.Size,
 		})
 	}
 	for i, shard := range catalog.EdgeShards {
@@ -363,6 +386,7 @@ func shardedSnapshotCatalogRows(catalog ShardedSnapshotCatalog) []snapshotCatalo
 			Format:       shard.Format,
 			Count:        shard.EdgeCount,
 			ContentHash:  shard.ContentHash,
+			Size:         shard.Size,
 		})
 	}
 	return rows
@@ -382,6 +406,7 @@ func applySnapshotCatalogRow(catalog *ShardedSnapshotCatalog, row snapshotCatalo
 			Format:      row.Format,
 			EntityCount: row.Count,
 			ContentHash: row.ContentHash,
+			Size:        row.Size,
 		})
 	case snapshotCatalogRowEdgeShard:
 		if len(catalog.EdgeShards) != row.Ordinal {
@@ -394,6 +419,7 @@ func applySnapshotCatalogRow(catalog *ShardedSnapshotCatalog, row snapshotCatalo
 			Format:       row.Format,
 			EdgeCount:    row.Count,
 			ContentHash:  row.ContentHash,
+			Size:         row.Size,
 		})
 	default:
 		return fmt.Errorf("unknown snapshot catalog row kind %q", row.Kind)
@@ -464,10 +490,19 @@ func parquetSnapshotCatalogColumns(batch arrow.RecordBatch) (parquetSnapshotCata
 	if columns.objectContentHash, err = parquetio.StringColumn(batch, parquetSnapshotCatalogColumnObjectContentHash, "object_content_hash"); err != nil {
 		return columns, err
 	}
+	if batch.NumCols() > int64(parquetSnapshotCatalogColumnObjectSize) {
+		if columns.objectSize, err = parquetio.Int64Column(batch, parquetSnapshotCatalogColumnObjectSize, "object_size"); err != nil {
+			return columns, err
+		}
+	}
 	return columns, nil
 }
 
 func snapshotCatalogRowFromColumns(columns parquetSnapshotCatalogColumnSet, row int) snapshotCatalogRow {
+	var size int64
+	if columns.objectSize != nil {
+		size = columns.objectSize.Value(row)
+	}
 	return snapshotCatalogRow{
 		Kind:         strings.Clone(columns.rowKind.Value(row)),
 		Ordinal:      int(columns.ordinal.Value(row)),
@@ -477,6 +512,7 @@ func snapshotCatalogRowFromColumns(columns parquetSnapshotCatalogColumnSet, row 
 		Format:       strings.Clone(columns.objectFormat.Value(row)),
 		Count:        int(columns.objectCount.Value(row)),
 		ContentHash:  strings.Clone(columns.objectContentHash.Value(row)),
+		Size:         size,
 	}
 }
 
@@ -503,6 +539,13 @@ func parquetSnapshotCatalogArrowSchema() *arrow.Schema {
 		{Name: "object_count", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
 		{Name: "object_content_hash", Type: arrow.BinaryTypes.String, Nullable: false},
 	}, nil)
+}
+
+func parquetSnapshotCatalogSizedArrowSchema() *arrow.Schema {
+	fields := append(parquetSnapshotCatalogArrowSchema().Fields(),
+		arrow.Field{Name: "object_size", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+	)
+	return arrow.NewSchema(fields, nil)
 }
 
 func parquetSnapshotCatalogSchemaHash() string {
@@ -652,13 +695,50 @@ func shardedSnapshotCatalogContentHash(catalog ShardedSnapshotCatalog) string {
 	return parquetScalarContentHash(parts...)
 }
 
+func normalizeReusableSnapshotShardKey(key string) string {
+	const marker = "/snapshots/sharded/v"
+	idx := strings.Index(key, marker)
+	if idx < 0 {
+		return key
+	}
+	rest := key[idx+len(marker):]
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 {
+		return key
+	}
+	if _, err := strconv.ParseInt(rest[:slash], 10, 64); err != nil {
+		return key
+	}
+	return key[:idx+len(marker)] + "*" + rest[slash:]
+}
+
 func equivalentShardedSnapshotCatalog(left, right ShardedSnapshotCatalog) bool {
 	// Decode and verify the original order-sensitive hash before calling this.
 	// Older writers emitted edge shards in arbitrary order; changing the disk
 	// hash or normalizing that order on decode would invalidate those files.
+	// With P1-3 incremental dirty-shard reuse, two catalogs for the same snapshot
+	// version may legitimately reference either a reused older-version key or a
+	// freshly written key under /snapshots/sharded/v*/ with identical suffix,
+	// counts, and content hashes—while arbitrary/tampered keys still conflict!
+	normPages := func(in []SnapshotEntityPageSpec) []SnapshotEntityPageSpec {
+		out := append([]SnapshotEntityPageSpec(nil), in...)
+		for i := range out {
+			out[i].Key = normalizeReusableSnapshotShardKey(out[i].Key)
+			out[i].Size = 0
+		}
+		return out
+	}
+	normShards := func(in []SnapshotEdgeShardSpec) []SnapshotEdgeShardSpec {
+		out := append([]SnapshotEdgeShardSpec(nil), in...)
+		for i := range out {
+			out[i].Key = normalizeReusableSnapshotShardKey(out[i].Key)
+			out[i].Size = 0
+		}
+		return out
+	}
 	return sameShardedSnapshotCatalogMetadata(left, right) &&
-		sameSnapshotCatalogSpecs(left.EntityPages, right.EntityPages) &&
-		sameSnapshotCatalogSpecs(left.EdgeShards, right.EdgeShards)
+		sameSnapshotCatalogSpecs(normPages(left.EntityPages), normPages(right.EntityPages)) &&
+		sameSnapshotCatalogSpecs(normShards(left.EdgeShards), normShards(right.EdgeShards))
 }
 
 func sameSnapshotCatalogSpecs[T comparable](left, right []T) bool {

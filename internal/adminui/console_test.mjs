@@ -213,3 +213,48 @@ test('tenant pages fetch bounded results, reset search cursors and ignore late p
   assert.equal((await import('./static/api.js')).tenant, 'tenant-09999');
   setTenant(initialTenant);
 });
+
+test('3.0 overview and cluster pages render cloud-native object_store & coordination without dead 2.x endpoints', async () => {
+  const { setTenant } = await import('./static/api.js');
+  const { setLanguage } = await import('./static/i18n.js');
+  const { overviewPage } = await import('./static/overview.js');
+  const { clusterPage } = await import('./static/system.js');
+  setTenant('');
+  setLanguage('en');
+  let html = '';
+  const calledPaths = [];
+  const reports = {
+    '/v1/health': { status: 'ok' },
+    '/v1/readiness': { status: 'ready', ready: true },
+    '/v1/diagnostics': {
+      status: 'ok',
+      deployment: 'cloud-native-object-storage',
+      storage_backend: 's3',
+      mode: 'all',
+      object_store: { available: true },
+      coordination: { backend: 'coord', healthy: true, status: 'ok' },
+      ingest_wal: { ready: true },
+      admission: { query: { active: 0, global_limit: 16, waiting: 0 }, read: { active: 0, global_limit: 64, waiting: 0 }, write: { active: 0, global_limit: 16, waiting: 0 } },
+      tasks: [],
+      tasks_limit: 100,
+    },
+  };
+  const ctx = {
+    valid: () => true,
+    header: () => {},
+    connection: () => {},
+    html: value => { html = value; },
+    get: async (_endpoint, path) => { calledPaths.push(path); return reports[path]; },
+  };
+  await overviewPage(ctx);
+  assert.match(html, /aria-label="Object store: Healthy"/);
+  assert.match(html, /aria-label="Coordination: Healthy"/);
+  assert.match(html, /aria-label="Ingest WAL: Ready"/);
+  assert.match(html, /s3 · coord · all/);
+
+  calledPaths.length = 0;
+  await clusterPage(ctx);
+  assert.deepEqual(calledPaths, ['/v1/diagnostics', '/v1/readiness']);
+  assert.match(html, /cloud-native-object-storage/);
+  assert.doesNotMatch(html, /data-action="(raft-|router-|register|assign|move)/);
+});

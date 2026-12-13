@@ -86,21 +86,6 @@ func VisitEdgeRows(edge graph.Edge, visit func(EdgeRow) error) error {
 	return nil
 }
 
-func EdgeRows(edge graph.Edge) ([]EdgeRow, error) {
-	rowCount := len(edge.Fields) + len(edge.FieldSources) + len(edge.Sources)
-	if edge.ExistenceSource != nil {
-		rowCount++
-	}
-	rows := make([]EdgeRow, 0, max(1, rowCount))
-	if err := VisitEdgeRows(edge, func(row EdgeRow) error {
-		rows = append(rows, row)
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	return rows, nil
-}
-
 func ApplyEdgeRow(edge *graph.Edge, row EdgeRow) error {
 	switch row.Kind {
 	case edgeShardRowMetadata:

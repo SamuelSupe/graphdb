@@ -73,7 +73,7 @@ func (s *TenantStore) cleanupIngestRecordsLocked(ctx context.Context, tenantID s
 				checkpoint.recordObject(object.Key, "kept_collector_history")
 				continue
 			}
-			if s.ingestReceiptInUse(tenantID, record.Request) || options.pendingReceipts.inUse(tenantID, record.Request) {
+			if s.ingestReceiptInUse(tenantID, record.Request) {
 				checkpoint.deferRecheck(object.Key)
 				continue
 			}
@@ -179,31 +179,6 @@ func (h *gcCollectorHistory) required(ctx context.Context, store *TenantStore, t
 	// In that tie only the batch explicitly named by the checkpoint is proven.
 	return h.status.LastVersion == record.Result.Version && h.status.LastFinishedAt.Equal(record.FinishedAt) &&
 		h.status.LastBatchID != record.Result.BatchID, nil
-}
-
-func (s *TenantStore) validatePreparedIngestReceiptDeletion(ctx context.Context, tenantID, key string, task Task, history *gcCollectorHistory, pending *PendingIngestReceipts) error {
-	maxAge := gcOptionsFromTask(task.Params).IngestReceiptMaxAge
-	if maxAge <= 0 {
-		return fmt.Errorf("%w: receipt deletion requires a positive retention", ErrConflict)
-	}
-	record, _, err := s.loadIngestRecordWithMeta(ctx, key)
-	if errors.Is(err, ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if !s.expiredSuccessfulIngestReceipt(tenantID, key, record, task.StartedAt.Add(-maxAge)) || s.ingestReceiptInUse(tenantID, record.Request) || pending.inUse(tenantID, record.Request) {
-		return fmt.Errorf("%w: ingest receipt changed during maintenance preparation", ErrConflict)
-	}
-	keep, err := history.required(ctx, s, tenantID, key, record)
-	if err != nil {
-		return err
-	}
-	if keep {
-		return fmt.Errorf("prepared GC would delete collector history %q", key)
-	}
-	return nil
 }
 
 // The WAL service installs this guard after recovery, before background GC is

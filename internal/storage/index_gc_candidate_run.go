@@ -111,6 +111,16 @@ func (s *TenantStore) runIndexCandidateGC(ctx context.Context, tenant string, op
 		return report, nil
 	}
 	checkpoint.options.view = s.gcView(tenant)
+	if options.ReaderMaxAge > 0 || isS3BackedStore(s.Objects) || s.coordStore() != nil {
+		wm, err := s.computeGCReaderWatermark(ctx, tenant, options)
+		if err != nil {
+			return report, err
+		}
+		checkpoint.options.readerWatermark = wm
+		report.ReaderWatermarkVersion = wm.version
+		report.ReaderWatermarkReaders = wm.readers
+		report.ReaderWatermarkIgnored = wm.ignored
+	}
 	manifest, _, err := s.getManifest(ctx, tenant)
 	if err != nil {
 		return report, err
@@ -154,7 +164,7 @@ func (s *TenantStore) runIndexCandidateGC(ctx context.Context, tenant string, op
 			return report, err
 		}
 		readDeferred, rootDeferred := checkpoint.checkpoint.DeferredReadViews, checkpoint.checkpoint.DeferredRootChanges
-		remove, deleteErr := s.reclaimIndexCandidate(ctx, tenant, candidate.key, catalog, keep, checkpoint)
+		remove, deleteErr := s.reclaimIndexCandidate(ctx, tenant, candidate, catalog, keep, checkpoint)
 		item := disposition{candidate: candidate, remove: remove, reason: indexGCRetryRecheck}
 		if deleteErr != nil {
 			if ctx.Err() != nil {
@@ -184,8 +194,10 @@ func (s *TenantStore) runIndexCandidateGC(ctx context.Context, tenant string, op
 	return report, nil
 }
 
-func (s *TenantStore) reclaimIndexCandidate(ctx context.Context, tenant, key string, catalog IndexCatalog, keep map[string]struct{}, checkpoint *gcCheckpointRunner) (bool, error) {
+func (s *TenantStore) reclaimIndexCandidate(ctx context.Context, tenant string, candidate indexGCCandidate, catalog IndexCatalog, keep map[string]struct{}, checkpoint *gcCheckpointRunner) (bool, error) {
+	key := candidate.key
 	if _, referenced := keep[key]; referenced {
+		s.clearGCRetiredKey(key)
 		checkpoint.recordObject(key, "kept_referenced")
 		return true, nil
 	}
@@ -201,6 +213,11 @@ func (s *TenantStore) reclaimIndexCandidate(ctx context.Context, tenant, key str
 		checkpoint.deferRecheck(key)
 		return false, nil
 	}
+	if wm := checkpoint.options.readerWatermark; wm.active && wm.version > 0 && wm.version < catalog.Version {
+		checkpoint.recordObject(key, "kept_reader_watermark")
+		checkpoint.deferRecheck(key)
+		return false, nil
+	}
 	if checkpoint.deferPinnedKey(key) {
 		return false, nil
 	}
@@ -209,20 +226,27 @@ func (s *TenantStore) reclaimIndexCandidate(ctx context.Context, tenant, key str
 		grace = s.GCGracePeriod
 	}
 	if grace > 0 {
+		now := mutationTime(ctx)
+		if !candidate.retiredAt.IsZero() && gcObjectWithinGracePeriod(candidate.retiredAt, now, grace) {
+			checkpoint.deferRecheck(key)
+			return false, nil
+		}
 		meta, headErr := objectMeta(withExpectedObjectNotFound(ctx), s.Objects, key)
 		if errors.Is(headErr, ErrNotFound) {
+			s.clearGCRetiredKey(key)
 			return true, nil
 		}
 		if headErr != nil {
 			return false, headErr
 		}
-		if meta.Exists && gcObjectWithinGracePeriod(meta.LastModified, mutationTime(ctx), grace) {
+		if meta.Exists && s.gcObjectWithinRetirementGrace(key, meta.LastModified, now, grace, checkpoint.options.DryRun) {
 			checkpoint.deferRecheck(key)
 			return false, nil
 		}
 	}
 	safe, err := s.listedParquetFileSafeToDelete(withExpectedObjectNotFound(ctx), tenant, key, version, catalog.Version)
 	if errors.Is(err, ErrNotFound) {
+		s.clearGCRetiredKey(key)
 		return true, nil
 	}
 	if err != nil {
@@ -236,5 +260,8 @@ func (s *TenantStore) reclaimIndexCandidate(ctx context.Context, tenant, key str
 		return true, nil
 	}
 	deleted, err := checkpoint.deleteKeyIgnoringCursor(ctx, s.Objects, key)
+	if deleted {
+		s.clearGCRetiredKey(key)
+	}
 	return deleted, err
 }

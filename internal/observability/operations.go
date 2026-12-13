@@ -89,12 +89,3 @@ func WriteScalar(w io.Writer, name, help, metricType string, value float64) {
 	writeScalar(&b, name, help, metricType, value)
 	_, _ = w.Write(b.Bytes())
 }
-
-func WriteInfo(w io.Writer, name, help string, labels, values []string) {
-	var b bytes.Buffer
-	writeMetricHeader(&b, name, help, "gauge")
-	b.WriteString(name)
-	writePromLabels(&b, labels, values)
-	b.WriteString(" 1\n")
-	_, _ = w.Write(b.Bytes())
-}

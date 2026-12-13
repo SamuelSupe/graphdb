@@ -77,18 +77,6 @@ type ExecutionEnv struct {
 
 type executionEnvKey struct{}
 
-// NewExecutionEnv creates an explicit ExecutionEnv bound to s.
-func (s *TenantStore) NewExecutionEnv(progress ProgressReporter, buildOpts IndexBuildOpts) ExecutionEnv {
-	if progress == nil {
-		progress = NewLiveTaskReporter(s)
-	}
-	return ExecutionEnv{
-		Store:     s,
-		Progress:  progress,
-		BuildOpts: buildOpts,
-	}
-}
-
 // WithExecutionEnv attaches an ExecutionEnv explicitly bound to s.
 func (s *TenantStore) WithExecutionEnv(ctx context.Context, env ExecutionEnv) context.Context {
 	env.Store = s

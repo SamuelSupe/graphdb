@@ -65,16 +65,6 @@ func (s *IngestService) completePendingBatch(items []*ingestPending, results []I
 	}
 }
 
-func (s *IngestService) completePendingState(pending *ingestPending, result IngestResult, err error, state string) {
-	s.mu.Lock()
-	s.completePendingStateLocked(pending, result, err, state)
-	shouldPrune := s.finishPendingCompletionsLocked()
-	s.mu.Unlock()
-	if shouldPrune {
-		s.scheduleCheckpoint()
-	}
-}
-
 func (s *IngestService) completePendingStateLocked(pending *ingestPending, result IngestResult, err error, state string) {
 	pending.state = state
 	pending.result = result

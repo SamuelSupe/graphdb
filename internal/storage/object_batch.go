@@ -45,10 +45,7 @@ func deleteObjectBatch(ctx context.Context, objects ObjectStore, keys []string) 
 		}
 		return err
 	case *MeteredObjectStore:
-		ctx, done := store.start(ctx, "delete_batch", keys[0], -1)
-		err := deleteObjectBatch(ctx, store.Inner, keys)
-		done(err)
-		return err
+		return store.DeleteBatch(ctx, keys)
 	case *ReadProtectedObjectStore:
 		return deleteObjectBatch(ctx, store.Inner, keys)
 	case *DelayedReadObjectStore:

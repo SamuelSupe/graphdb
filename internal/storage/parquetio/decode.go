@@ -160,6 +160,9 @@ func ReadTableReader(ctx context.Context, source parquet.ReaderAtSeeker) (arrow.
 // ReadRecordReader holds one admission slot while a streaming reader
 // owns its Arrow decode buffers. Callers must release both returned values.
 func ReadRecordReader(ctx context.Context, reader *pqarrow.FileReader, columns []int, rowGroups []int) (pqarrow.RecordReader, func(), error) {
+	if err := ValidateParquetStreamingRowBudget(reader.ParquetReader(), rowGroups); err != nil {
+		return nil, nil, err
+	}
 	release, err := AcquireDecode(ctx)
 	if err != nil {
 		return nil, nil, err

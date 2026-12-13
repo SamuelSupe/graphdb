@@ -10,15 +10,37 @@ var errTaskRecoveryStateChanged = errors.New("task state changed during recovery
 
 const inactiveTaskError = "task owner stopped before terminal state was persisted"
 
+func (s *TenantStore) prepareRestoreTaskMutationContext(ctx context.Context, task Task) context.Context {
+	if s.ReadOnly || task.Type != TaskTypeTenantRestore || s.writerFenceBound(ctx, task.TenantID) {
+		return ctx
+	}
+	resumedCtx, err := s.resumeTenantRestoreAdmission(ctx, task.TenantID)
+	if err != nil {
+		return ctx
+	}
+	if _, ok := s.retainedRestoreMetadata(resumedCtx, task.TenantID); !ok {
+		return ctx
+	}
+	boundCtx, err := s.rebindCurrentWriterFence(resumedCtx, task.TenantID)
+	if err != nil {
+		return resumedCtx
+	}
+	return boundCtx
+}
+
 func (s *TenantStore) reconcileInactiveTask(
 	ctx context.Context,
 	task Task,
 ) Task {
+	if s.ReadOnly {
+		return task
+	}
 	if !s.taskOwnerStopped(task) {
 		return task
 	}
+	writeCtx := s.prepareRestoreTaskMutationContext(ctx, task)
 	updated, err := s.mutateTask(
-		ctx,
+		writeCtx,
 		task.TenantID,
 		task.ID,
 		func(current *Task) error {

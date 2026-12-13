@@ -34,12 +34,6 @@ var (
 	)
 )
 
-// DefaultMetadataWriterProperties returns cached Snappy writer properties for
-// small control/metadata Parquet tables.
-func DefaultMetadataWriterProperties() *parquet.WriterProperties {
-	return defaultMetadataWriterProps
-}
-
 // NoStatsDataWriterProperties returns cached Snappy writer properties with
 // column statistics and dictionaries disabled.
 func NoStatsDataWriterProperties() *parquet.WriterProperties {

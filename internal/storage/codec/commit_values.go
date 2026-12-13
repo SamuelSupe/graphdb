@@ -82,22 +82,6 @@ func SetRelationTypeAt(values []graph.RelationType, index int, value graph.Relat
 	return values
 }
 
-func SetEntityAt(values []graph.Entity, index int, value graph.Entity) []graph.Entity {
-	for len(values) <= index {
-		values = append(values, graph.Entity{})
-	}
-	values[index] = value
-	return values
-}
-
-func SetEdgeAt(values []graph.Edge, index int, value graph.Edge) []graph.Edge {
-	for len(values) <= index {
-		values = append(values, graph.Edge{})
-	}
-	values[index] = value
-	return values
-}
-
 func ensureIdentityLen(values []graph.IdentityKey, index int) []graph.IdentityKey {
 	for len(values) <= index {
 		values = append(values, graph.IdentityKey{})

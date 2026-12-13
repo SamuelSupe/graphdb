@@ -208,11 +208,17 @@ func writeJSONFallback(w http.ResponseWriter, status int, value any) {
 
 func writeError(w http.ResponseWriter, status int, message string) {
 	response := errorResponseFor(status, nil, message, nil)
+	if isStableErrorCode(response.Code) {
+		w.Header().Set("X-GraphDB-Error-Code", string(response.Code))
+	}
 	writeJSON(w, status, response)
 }
 
 func writeErrorErr(w http.ResponseWriter, status int, err error) {
 	response := errorResponseFor(status, err, "", nil)
+	if isStableErrorCode(response.Code) {
+		w.Header().Set("X-GraphDB-Error-Code", string(response.Code))
+	}
 	writeJSON(w, status, response)
 }
 
@@ -224,6 +230,9 @@ func writeStorageError(w http.ResponseWriter, err error) {
 	response := errorResponseFor(http.StatusInternalServerError, err, "", nil)
 	if response.Code == ErrorCodeInternal {
 		response = buildErrorResponse(ErrorCodeInternal, "internal storage error", false, nil)
+	}
+	if isStableErrorCode(response.Code) {
+		w.Header().Set("X-GraphDB-Error-Code", string(response.Code))
 	}
 	writeJSON(w, storageErrorStatus(response.Code), response)
 }
@@ -398,7 +407,7 @@ func classifyError(err error, fallback ErrorCode, retryable bool) (ErrorCode, bo
 			return ErrorCodeManifestCASConflict, true
 		}
 		return ErrorCodeObjectWriteConflict, true
-	case errors.Is(err, storage.ErrNotFound):
+	case errors.Is(err, storage.ErrNotFound), errors.Is(err, storage.ErrHistoryUnavailable):
 		return ErrorCodeNotFound, false
 	case errors.Is(err, storage.ErrInvalidArgument):
 		return ErrorCodeBadRequest, false

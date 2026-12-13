@@ -319,21 +319,65 @@ func (s *IngestService) adoptLateAcceptedWALRecord(
 		case <-s.runCtx.Done():
 		}
 	}
-	s.mu.Lock()
-	if s.schedulerStopped || s.fatalErr != nil ||
-		s.accepting[identity] != nil || s.acceptingStatus[statusKey] != nil {
-		s.mu.Unlock()
-		sendSkip()
-		return
+	for {
+		s.mu.Lock()
+		if s.schedulerStopped || s.fatalErr != nil {
+			s.mu.Unlock()
+			sendSkip()
+			return
+		}
+		other := s.accepting[identity]
+		if other == nil {
+			other = s.acceptingStatus[statusKey]
+		}
+		if other != nil {
+			// A concurrent retry flight currently holds this identity; wait for it to
+			// settle instead of dropping our already-durable WAL record (if the retry
+			// fails before WAL durability, we MUST adopt our durable record so it is
+			// flushed and FlushTenant/pruning never stall).
+			done := other.done
+			s.mu.Unlock()
+			select {
+			case <-done:
+				continue
+			case <-s.runCtx.Done():
+				return
+			}
+		}
+		break
+	}
+	retireDuplicateWALRecord := func() {
+		payload, err := json.Marshal(walPendingStateEnvelope{
+			RecordID:   envelope.RecordID,
+			State:      IngestStateFailed,
+			Error:      "superseded late accepted ingest record",
+			FinishedAt: time.Now().UTC(),
+		})
+		if err != nil {
+			return
+		}
+		if res, appendErr := s.wal.append(s.runCtx, IngestWALFailed, payload, []string{envelope.RecordID}); appendErr == nil {
+			s.mu.Lock()
+			s.highestLSN = max(s.highestLSN, res.LSN)
+			s.mu.Unlock()
+		}
 	}
 	if existing := s.active[identity]; existing != nil && existing.state != IngestStateFailed {
+		dupRecord := existing.envelope.RecordID != envelope.RecordID
 		s.mu.Unlock()
 		sendSkip()
+		if dupRecord {
+			retireDuplicateWALRecord()
+		}
 		return
 	}
 	if existing := s.activeByStatus[statusKey]; existing != nil && existing.state != IngestStateFailed {
+		dupRecord := existing.envelope.RecordID != envelope.RecordID
 		s.mu.Unlock()
 		sendSkip()
+		if dupRecord {
+			retireDuplicateWALRecord()
+		}
 		return
 	}
 	envelope.AcceptedLSN = appendResult.LSN

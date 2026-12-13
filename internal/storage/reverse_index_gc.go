@@ -32,11 +32,13 @@ func (s *TenantStore) cleanupReverseIndexOrphans(ctx context.Context, tenantID s
 	if err != nil || skip {
 		return err
 	}
+	wm := checkpoint.options.readerWatermark
 	for _, object := range objects {
 		if err := checkpoint.visit(object); err != nil {
 			return err
 		}
 		if _, keep := referenced[object.Key]; keep {
+			s.clearGCRetiredKey(object.Key)
 			checkpoint.recordObject(object.Key, "kept_referenced")
 			continue
 		}
@@ -44,7 +46,12 @@ func (s *TenantStore) cleanupReverseIndexOrphans(ctx context.Context, tenantID s
 		if !ok || version >= catalog.Version || !strings.HasSuffix(object.Key, ".parquet") {
 			continue
 		}
-		if gcObjectWithinGracePeriod(object.LastModified, now, grace) {
+		if wm.active && wm.version > 0 && wm.version < catalog.Version {
+			checkpoint.recordObject(object.Key, "kept_reader_watermark")
+			checkpoint.deferRecheck(object.Key)
+			continue
+		}
+		if s.gcObjectWithinRetirementGrace(object.Key, object.LastModified, now, grace, checkpoint.options.DryRun) {
 			checkpoint.deferRecheck(object.Key)
 			continue
 		}
@@ -58,8 +65,10 @@ func (s *TenantStore) cleanupReverseIndexOrphans(ctx context.Context, tenantID s
 			}
 			continue
 		}
-		if _, err := checkpoint.deleteKey(ctx, s.Objects, object.Key); err != nil {
+		if deleted, err := checkpoint.deleteKey(ctx, s.Objects, object.Key); err != nil {
 			return err
+		} else if deleted {
+			s.clearGCRetiredKey(object.Key)
 		}
 	}
 	return checkpoint.pauseAfterPage(next)

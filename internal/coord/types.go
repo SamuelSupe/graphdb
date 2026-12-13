@@ -62,12 +62,13 @@ func (e Entry) Expired(now time.Time) bool {
 }
 
 type Lease struct {
-	Namespace  string    `json:"namespace"`
-	OwnerID    string    `json:"owner_id"`
-	FenceToken string    `json:"fence_token"`
-	FenceEpoch int64     `json:"fence_epoch"`
-	ExpiresAt  time.Time `json:"expires_at,omitempty"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	Namespace     string    `json:"namespace"`
+	OwnerID       string    `json:"owner_id"`
+	OwnerEndpoint string    `json:"owner_endpoint,omitempty"`
+	FenceToken    string    `json:"fence_token"`
+	FenceEpoch    int64     `json:"fence_epoch"`
+	ExpiresAt     time.Time `json:"expires_at,omitempty"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }
 
 func (l Lease) Active(now time.Time) bool {
@@ -107,6 +108,13 @@ type Stats struct {
 	CASConflicts   uint64 `json:"cas_conflicts"`
 	FsyncTotal     uint64 `json:"fsync_total"`
 	StorageMode    string `json:"storage_mode,omitempty"`
+	ClusterID      string `json:"cluster_id,omitempty"`
+}
+
+// ReadyChecker is optionally implemented by Store backends (e.g. Raft) whose
+// readiness requires live quorum/leader verification rather than local stats.
+type ReadyChecker interface {
+	Ready(ctx context.Context) error
 }
 
 type Store interface {
@@ -152,6 +160,13 @@ func WALLeaseNamespace(prefix, streamID string) string {
 	return "wal:" + streamID
 }
 
+func CoordMaintenanceLeaseNamespace(prefix, task string) string {
+	if clean := strings.Trim(strings.TrimSpace(prefix), "/"); clean != "" {
+		return clean + "/maint:" + task
+	}
+	return "maint:" + task
+}
+
 type fenceContextKey struct{}
 
 func WithFenceCheck(ctx context.Context, fence FenceCheck) context.Context {
@@ -172,4 +187,47 @@ func FenceCheckFromContext(ctx context.Context) (*FenceCheck, bool) {
 	}
 	cp := *fc
 	return &cp, true
+}
+
+type leaseOwnerEndpointCtxKey struct{}
+
+// WithLeaseOwnerEndpoint attaches the writer's advertised HTTP(S) endpoint to
+// AcquireLease/RenewLease calls so other writers and gateways can transparently
+// route tenant writes to the active lease owner.
+func WithLeaseOwnerEndpoint(ctx context.Context, endpoint string) context.Context {
+	ep := strings.TrimSpace(endpoint)
+	if ep == "" {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, leaseOwnerEndpointCtxKey{}, ep)
+}
+
+func LeaseOwnerEndpointFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	ep, _ := ctx.Value(leaseOwnerEndpointCtxKey{}).(string)
+	return strings.TrimSpace(ep)
+}
+
+type allowFollowerWatchCtxKey struct{}
+
+// WithAllowFollowerWatch opts a Watch call into receiving committed revision
+// streams directly from a synced Raft follower when enabled on the server.
+func WithAllowFollowerWatch(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, allowFollowerWatchCtxKey{}, true)
+}
+
+func AllowFollowerWatchFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(allowFollowerWatchCtxKey{}).(bool)
+	return v
 }

@@ -233,7 +233,7 @@ func TestProp_RaftHardStatePersistenceAndMonotonicNextIndexUnderFaults(t *testin
 
 	// Poison storage to simulate failed disk persistence.
 	node.storage.diskMu.Lock()
-	node.storage.poisoned = true
+	node.storage.poisoned.Store(true)
 	node.storage.diskMu.Unlock()
 
 	resp := node.HandleRequestVote(VoteRequest{Term: 5, CandidateID: "n2", LastLogIndex: 10, LastLogTerm: 5})

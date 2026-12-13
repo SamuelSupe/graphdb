@@ -162,11 +162,14 @@ func TestProp_Round4_ModeAllWatchInvalidatesWriterObjectCacheAndNegativeCache(t 
 		t.Fatalf("writerA PutTenantConfig: %v", err)
 	}
 
-	// Wait for Watch push on nodeB to invalidate negative & positive caches.
+	// Wait for Watch push on nodeB to invalidate negative & positive caches
+	// (both manifest.parquet and config.parquet events).
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		g, m, err := cacheB.Load(ctx, "tenant-x")
-		if err == nil && m.Version == 1 && g.Entities.Len() == 1 {
+		cfg, configured, cfgErr := nodeB.GetTenantConfig(ctx, "tenant-x")
+		if err == nil && m.Version == 1 && g.Entities.Len() == 1 &&
+			cfgErr == nil && configured && cfg.Maintenance.KeepSnapshots != nil && *cfg.Maintenance.KeepSnapshots == 7 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)

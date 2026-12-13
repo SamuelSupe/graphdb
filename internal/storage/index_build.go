@@ -154,17 +154,6 @@ func secondaryIndexDefinitions(g *graph.Graph, version int64, definitions []Inde
 	return items, nil
 }
 
-func buildSecondaryIndexesWithDefinitions(g *graph.Graph, version int64, definitions []IndexDefinition, at ...time.Time) ([]SecondaryIndex, error) {
-	indexes, err := secondaryIndexDefinitions(g, version, definitions, at...)
-	if err != nil {
-		return nil, err
-	}
-	for i := range indexes {
-		addEntitiesToIndex(g, &indexes[i])
-	}
-	return indexes, nil
-}
-
 func addEntitiesToIndex(g *graph.Graph, index *SecondaryIndex) {
 	_ = addEntitiesToIndexContext(context.Background(), g, index)
 }

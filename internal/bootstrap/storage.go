@@ -2,10 +2,15 @@ package bootstrap
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/backupstore"
@@ -17,10 +22,12 @@ import (
 )
 
 type StorageRuntime struct {
-	Store      *storage.TenantStore
-	Ingest     *storage.IngestService
-	Coord      coord.Store
-	ownerGuard *storage.CoordOwnerGuard
+	Store         *storage.TenantStore
+	Ingest        *storage.IngestService
+	IngestCloser  interface{ Close(context.Context) error }
+	Coord         coord.Store
+	ownerGuard    *storage.CoordOwnerGuard
+	ownerStopOnly bool
 }
 
 func NewStorageRuntime(ctx context.Context, cfg config.Config) (*StorageRuntime, error) {
@@ -62,11 +69,29 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 	if coordMode == "" {
 		coordMode = "s3cas"
 	}
+	blockCacheDir := strings.TrimSpace(cfg.BlockCacheDir)
+	if blockCacheDir == "" && strings.TrimSpace(cfg.ReaderIndexCacheDir) != "" {
+		blockCacheDir = filepath.Join(strings.TrimSpace(cfg.ReaderIndexCacheDir), "blocks")
+	}
+	var blockCache *storage.ImmutableBlockCache
+	if cfg.BlockCacheMaxMemoryBytes > 0 || blockCacheDir != "" {
+		blockCache, err = storage.NewImmutableBlockCache(storage.ImmutableBlockCacheConfig{
+			Dir:          blockCacheDir,
+			MaxMemBytes:  cfg.BlockCacheMaxMemoryBytes,
+			MaxDiskBytes: cfg.BlockCacheMaxDiskBytes,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("init immutable block cache: %w", err)
+		}
+	}
 	switch storeKind {
 	case "s3":
 		s3Cfg := cfg.S3
-		if coordMode != "s3cas" {
+		if coordMode != "s3cas" && !s3Cfg.DisableConditionalWritesSet {
 			s3Cfg.DisableConditionalWrites = true
+		}
+		if s3Cfg.BlockCache == nil {
+			s3Cfg.BlockCache = blockCache
 		}
 		objects, err = storage.NewS3Store(ctx, s3Cfg)
 		if err != nil {
@@ -74,6 +99,9 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 		}
 	case "memory":
 		objects = storage.NewMemoryStore()
+		if blockCache != nil {
+			objects = storage.NewImmutableCacheObjectStore(objects, blockCache)
+		}
 	default:
 		return nil, fmt.Errorf("unsupported GRAPHDB_STORAGE %q", cfg.StoreKind)
 	}
@@ -81,9 +109,26 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 	var coordStore coord.Store
 	var coordObjStore *storage.CoordinatedObjectStore
 	var ownerGuard *storage.CoordOwnerGuard
+	var ownerStopOnly bool
 	isWriter := mode == "all" || mode == "writer"
 	switch coordMode {
 	case "s3cas":
+		if storeKind == "s3" && isWriter && serve {
+			ownerGuard, err = storage.ClaimCoordOwner(ctx, storage.CoordOwnerConfig{
+				Blobs:          objects,
+				Prefix:         cfg.Prefix,
+				ClusterID:      storage.S3CASCoordClusterID,
+				InstanceID:     readerID(cfg),
+				Mode:           "s3cas",
+				StartHeartbeat: true,
+			})
+			if err != nil {
+				return nil, err
+			}
+			// Shared multi-writer marker: stopping one s3cas writer must never write
+			// Retired: true and kill surviving s3cas writers' owner guards.
+			ownerStopOnly = true
+		}
 	case "embedded":
 		coordStorage := strings.ToLower(strings.TrimSpace(cfg.CoordStorage))
 		if coordStorage == "" {
@@ -95,10 +140,17 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 		}
 		rawBlobs := objects
 		claimOwner := isWriter || (!serve && mutate)
+		var ownerClaimed atomic.Bool
+		var ownerConflicted atomic.Bool
 		var backupAdapter coordengine.BlobBackupStore
-		// Never attach S3 snapshot backup to read-only embedded opens that do not hold S3 ownership.
+		// Guard S3 snapshot backups behind active ownership so a rejected or
+		// conflicted embedded coordinator NEVER uploads stale snapshots on Close()
+		// or continues writing split-brain snapshots after losing owner.json.
 		if storeKind == "s3" && claimOwner {
-			backupAdapter = storage.NewCoordBlobBackupAdapter(rawBlobs)
+			backupAdapter = storage.NewGuardedCoordBackupStore(
+				storage.NewCoordBlobBackupAdapter(rawBlobs),
+				func() bool { return ownerClaimed.Load() && !ownerConflicted.Load() },
+			)
 		}
 		// Open local coordinator BEFORE ClaimCoordOwner so local flock prevents a
 		// duplicate process from touching S3 owner.json on startup failure.
@@ -133,11 +185,18 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 				InstanceID:     readerID(cfg),
 				Mode:           "embedded",
 				StartHeartbeat: serve,
+				OnConflict: func(existing storage.CoordOwnerMarker) {
+					ownerConflicted.Store(true)
+					_, _ = fmt.Fprintf(os.Stderr, "embedded coordinator ERROR: S3 owner conflict with %s cluster=%q instance=%q (halting S3 backups and closing embedded coordinator)\n",
+						existing.Mode, existing.ClusterID, existing.InstanceID)
+					_ = coordStore.Close()
+				},
 			})
 			if err != nil {
 				_ = coordStore.Close()
 				return nil, err
 			}
+			ownerClaimed.Store(true)
 		}
 		coordObjStore, err = storage.NewCoordinatedObjectStore(storage.CoordinatedStoreConfig{
 			Blobs:  rawBlobs,
@@ -155,6 +214,7 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 		}
 		objects = coordObjStore
 	case "remote":
+		rawBlobs := objects
 		coordStore, err = coordrpc.NewClient(coordrpc.ClientConfig{
 			Endpoints:     cfg.CoordEndpoints,
 			AuthToken:     cfg.CoordAuthToken,
@@ -166,13 +226,52 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 		if err != nil {
 			return nil, fmt.Errorf("open remote coordinator client: %w", err)
 		}
+		if storeKind == "s3" && (isWriter || (!serve && mutate)) {
+			remoteClusterID, idErr := remoteCoordClusterID(ctx, coordStore, cfg.Prefix, cfg.CoordEndpoints)
+			if idErr != nil {
+				_ = coordStore.Close()
+				return nil, fmt.Errorf("probe remote coordinator cluster identity: %w", idErr)
+			}
+			if existing, active, chkErr := storage.ActiveCoordOwner(ctx, rawBlobs, cfg.Prefix); chkErr != nil {
+				_ = coordStore.Close()
+				return nil, fmt.Errorf("check S3 coordinator owner marker: %w", chkErr)
+			} else if active {
+				if existing.ClusterID != remoteClusterID {
+					_ = coordStore.Close()
+					return nil, fmt.Errorf("%w: prefix %q is actively owned by %s cluster %q (remote coordinator cluster=%q)",
+						storage.ErrCoordOwnerConflict, cfg.Prefix, existing.Mode, existing.ClusterID, remoteClusterID)
+				}
+			} else {
+				// Remote coordinator has no S3 owner marker (e.g. coord serve without --s3-bucket):
+				// claim/heartbeat under remoteClusterID so s3cas/embedded/other clusters cannot split-brain.
+				ownerGuard, err = storage.ClaimCoordOwner(ctx, storage.CoordOwnerConfig{
+					Blobs:          rawBlobs,
+					Prefix:         cfg.Prefix,
+					ClusterID:      remoteClusterID,
+					InstanceID:     readerID(cfg),
+					Mode:           "remote",
+					StartHeartbeat: serve,
+					OnConflict: func(storage.CoordOwnerMarker) {
+						_ = coordStore.Close()
+					},
+				})
+				if err != nil {
+					_ = coordStore.Close()
+					return nil, err
+				}
+				ownerStopOnly = true
+			}
+		}
 		coordObjStore, err = storage.NewCoordinatedObjectStore(storage.CoordinatedStoreConfig{
-			Blobs:  objects,
+			Blobs:  rawBlobs,
 			Coord:  coordStore,
 			Prefix: cfg.Prefix,
 		})
 		if err != nil {
 			_ = coordStore.Close()
+			if ownerGuard != nil {
+				ownerGuard.Stop()
+			}
 			return nil, err
 		}
 		objects = coordObjStore
@@ -190,7 +289,11 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 				_ = coordStore.Close()
 			}
 			if ownerGuard != nil {
-				_ = ownerGuard.Release(cleanCtx)
+				if ownerStopOnly {
+					ownerGuard.Stop()
+				} else {
+					_ = ownerGuard.Release(cleanCtx)
+				}
 			}
 			cancel()
 		}
@@ -210,7 +313,9 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 
 	store := storage.NewTenantStoreWithOptions(objects, cfg.Prefix, storage.TenantStoreOptions{
 		InstanceID:                    cfg.InstanceID,
+		AdvertiseEndpoint:             cfg.AdvertiseURL,
 		ReaderID:                      readerID(cfg),
+		ReadOnly:                      !isWriter && !mutate,
 		LeaseTTL:                      cfg.WriterLeaseTTL,
 		GCGracePeriod:                 cfg.GCGracePeriod,
 		MaxWriteCacheTenants:          cfg.WriteCacheMaxTenants,
@@ -254,7 +359,30 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 		return nil, err
 	}
 	closeCoordOnErr = false
-	return &StorageRuntime{Store: store, Coord: coordStore, ownerGuard: ownerGuard}, nil
+	return &StorageRuntime{Store: store, Coord: coordStore, ownerGuard: ownerGuard, ownerStopOnly: ownerStopOnly}, nil
+}
+
+func remoteCoordClusterID(ctx context.Context, cs coord.Store, prefix string, endpoints []string) (string, error) {
+	if insp, ok := cs.(coord.Inspector); ok {
+		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		st, err := insp.Stats(probeCtx)
+		cancel()
+		if err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(st.ClusterID) != "" {
+			return strings.TrimSpace(st.ClusterID), nil
+		}
+	}
+	norm := make([]string, 0, len(endpoints))
+	for _, ep := range endpoints {
+		if trimmed := strings.TrimRight(strings.TrimSpace(ep), "/"); trimmed != "" {
+			norm = append(norm, trimmed)
+		}
+	}
+	slices.Sort(norm)
+	sum := sha256.Sum256([]byte(strings.TrimSpace(prefix) + "|" + strings.Join(norm, ",")))
+	return "remote-" + hex.EncodeToString(sum[:8]), nil
 }
 
 func (r *StorageRuntime) Close() error {
@@ -270,7 +398,9 @@ func (r *StorageRuntime) Shutdown(ctx context.Context) error {
 	var ingestErr error
 	// Drain and flush pending WAL segments BEFORE stopping background writer
 	// lease renewal so final batch publications hold a valid writer fence.
-	if r.Ingest != nil {
+	if r.IngestCloser != nil {
+		ingestErr = r.IngestCloser.Close(ctx)
+	} else if r.Ingest != nil {
 		ingestErr = r.Ingest.Close(ctx)
 	}
 	if r.Store != nil {
@@ -289,9 +419,13 @@ func (r *StorageRuntime) Shutdown(ctx context.Context) error {
 			coordErr = r.Coord.Close()
 		}
 		if r.ownerGuard != nil {
-			ownerCtx, ownerCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			ownerErr = r.ownerGuard.Release(ownerCtx)
-			ownerCancel()
+			if r.ownerStopOnly {
+				r.ownerGuard.Stop()
+			} else {
+				ownerCtx, ownerCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				ownerErr = r.ownerGuard.Release(ownerCtx)
+				ownerCancel()
+			}
 		}
 		return errors.Join(ingestErr, taskErr, archiveErr, coordErr, ownerErr)
 	}
@@ -300,9 +434,13 @@ func (r *StorageRuntime) Shutdown(ctx context.Context) error {
 		coordErr = r.Coord.Close()
 	}
 	if r.ownerGuard != nil {
-		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		ownerErr = r.ownerGuard.Release(releaseCtx)
-		cancel()
+		if r.ownerStopOnly {
+			r.ownerGuard.Stop()
+		} else {
+			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			ownerErr = r.ownerGuard.Release(releaseCtx)
+			cancel()
+		}
 	}
 	return errors.Join(ingestErr, coordErr, ownerErr)
 }

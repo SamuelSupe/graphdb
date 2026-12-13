@@ -109,7 +109,7 @@ func (s *TenantStore) putParquetEdgeShardObject(ctx context.Context, key string,
 		}
 	}
 	if _, err := s.Objects.PutConditional(ctx, key, data, PutCondition{IfNoneMatch: true}); err == nil {
-		s.markObjectKeyCached(key)
+		s.recordObjectKeySize(key, int64(len(data)))
 		return nil
 	} else if !errors.Is(err, ErrConflict) {
 		return err
@@ -124,12 +124,12 @@ func (s *TenantStore) putConflictingParquetEdgeShardObject(ctx context.Context, 
 	}
 	decoded, decodeErr := decodeParquetEdgeShard(ctx, existing, tenantID, shard.RelationType, shard.Shard, shard.Version)
 	if decodeErr == nil && edgeShardContentHash(decoded) == edgeShardContentHash(shard) {
-		s.markObjectKeyCached(key)
+		s.recordObjectKeySize(key, int64(len(existing)))
 		return nil
 	}
 	_, err = s.Objects.PutConditional(ctx, key, data, PutCondition{IfMatch: meta.ETag})
 	if err == nil {
-		s.markObjectKeyCached(key)
+		s.recordObjectKeySize(key, int64(len(data)))
 	}
 	return err
 }
@@ -150,7 +150,11 @@ func (s *TenantStore) parquetEdgeShardUnchanged(ctx context.Context, key string,
 	if err != nil {
 		return false, nil
 	}
-	return edgeShardContentHash(existing) == edgeShardContentHash(shard), nil
+	if edgeShardContentHash(existing) == edgeShardContentHash(shard) {
+		s.recordObjectKeySize(key, int64(len(data)))
+		return true, nil
+	}
+	return false, nil
 }
 
 func (s *TenantStore) existingParquetEdgeShardPackMeta(ctx context.Context, key string, tenantID string, shards []EdgeShardData) (ObjectMeta, bool, error) {
@@ -194,6 +198,7 @@ func (s *TenantStore) existingParquetEdgeShardPackMeta(ctx context.Context, key 
 			return meta, false, nil
 		}
 	}
+	s.recordObjectKeySize(key, int64(len(data)))
 	return meta, true, nil
 }
 
@@ -733,9 +738,13 @@ func (s *TenantStore) loadParquetEdgeShardObject(ctx context.Context, tenantID s
 	if hasIndexRanges(spec.Objects) {
 		return s.loadEdgeRangePage(ctx, tenantID, version, spec)
 	}
-	key := firstIndexObjectKey(spec.Objects, "shard", s.parquetEdgeShardVersionKey(tenantID, version, spec.RelationType, spec.Shard))
+	obj, _ := firstIndexObject(spec.Objects, "shard", IndexObject{Key: logicalParquetObjectKey(s.parquetEdgeShardVersionKey(tenantID, version, spec.RelationType, spec.Shard))})
+	key := obj.Key
+	if key == "" {
+		key = logicalParquetObjectKey(s.parquetEdgeShardVersionKey(tenantID, version, spec.RelationType, spec.Shard))
+	}
 	if hasRandomAccessObjectStore(s.Objects) {
-		ctx, reader, err := openParquetDecodeReader(ctx, s.Objects, key)
+		ctx, reader, err := openParquetDecodeReader(withObjectSizeHint(ctx, key, obj.Size), s.Objects, key)
 		if errors.Is(err, ErrNotFound) {
 			return EdgeShardData{}, false, nil
 		}

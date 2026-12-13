@@ -270,12 +270,34 @@ func TestObjectIngestWALOrphanWriterStreamRecoveryOnS3(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list orphan WAL stream objects: %v", err)
 	}
-	// All segments and checkpoints must be removed; lease.json stays retired in-place
-	// to preserve FenceEpoch monotonically and prevent epoch-1 zombie shadowing.
-	if len(leftover) != 1 || leftover[0].Key != "prod/wal/writers/writer-pod-a/lease.json" {
-		t.Fatalf("orphan WAL stream leftover objects = %+v, want only retired lease.json", leftover)
+	// All segments must be removed; watermark-only checkpoint.wal (0 live records)
+	// and retired lease.json stay in-place so late older-epoch zombies can never
+	// resurrect already-recovered batches and FenceEpoch stays monotonic.
+	if len(leftover) != 2 ||
+		leftover[0].Key != "prod/wal/writers/writer-pod-a/checkpoint.wal" ||
+		leftover[1].Key != "prod/wal/writers/writer-pod-a/lease.json" {
+		t.Fatalf("orphan WAL stream leftover objects = %+v, want watermark checkpoint.wal + retired lease.json", leftover)
 	}
-	rawLease, err := s3B.Get(ctx, leftover[0].Key)
+	rawCkpt, err := s3B.Get(ctx, leftover[0].Key)
+	if err != nil {
+		t.Fatalf("get watermark checkpoint.wal: %v", err)
+	}
+	var ckptLive int
+	var ckptEpoch int64
+	if _, ckptErr := decodeIngestWALFrames(rawCkpt, leftover[0].Key, func(rec IngestWALRecord) error {
+		if rec.Type == IngestWALCheckpointMeta {
+			meta := decodeObjectWALCheckpointMeta(rec.Payload)
+			if meta.Epoch > ckptEpoch {
+				ckptEpoch = meta.Epoch
+			}
+			return nil
+		}
+		ckptLive++
+		return nil
+	}); ckptErr != nil || ckptLive != 0 || ckptEpoch < 2 {
+		t.Fatalf("watermark checkpoint.wal live=%d epoch=%d err=%v, want 0 live recs with epoch >= 2", ckptLive, ckptEpoch, ckptErr)
+	}
+	rawLease, err := s3B.Get(ctx, leftover[1].Key)
 	if err != nil {
 		t.Fatalf("get retired lease.json: %v", err)
 	}

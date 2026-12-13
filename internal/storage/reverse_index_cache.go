@@ -102,16 +102,6 @@ func (s *TenantStore) setCachedReverseIndexCatalog(
 	s.setReverseIndexCatalogCacheEntryLocked(tenantID, entry)
 }
 
-func (s *TenantStore) setReverseIndexCatalogCacheEntry(
-	tenantID string,
-	entry cachedReverseIndexCatalog,
-) {
-	s.lockMu.Lock()
-	defer s.lockMu.Unlock()
-	s.bumpReverseIndexCatalogGenerationLocked(tenantID)
-	s.setReverseIndexCatalogCacheEntryLocked(tenantID, entry)
-}
-
 func (s *TenantStore) setReverseIndexCatalogCacheEntryLocked(
 	tenantID string,
 	entry cachedReverseIndexCatalog,

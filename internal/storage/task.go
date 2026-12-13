@@ -91,16 +91,31 @@ func (s *TenantStore) startTaskLocked(ctx context.Context, tenantID, taskType st
 }
 
 func (s *TenantStore) startTaskIDLocked(ctx context.Context, tenantID, taskType string, params map[string]any, replace bool, id string) (Task, error) {
+	var boundCtx context.Context
+	var err error
 	if taskType == TaskTypeTenantRestore {
-		var err error
 		ctx, err = s.resumeTenantRestoreAdmission(ctx, tenantID)
 		if err != nil {
 			return Task{}, err
 		}
+		if _, resumingRestore := s.retainedRestoreMetadata(ctx, tenantID); !resumingRestore && !boolTaskParam(params, "dry_run") {
+			purgeMeta, purgeExists, _, purgeErr := s.getTenantPurgeTombstone(ctx, tenantID)
+			if purgeErr != nil {
+				return Task{}, purgeErr
+			}
+			if phase, _ := tenantPurgeState(purgeMeta, purgeExists); purgeExists && phase == tenantPurgePhaseComplete {
+				boundCtx, err = s.prepareCreateAndBindWriterFence(ctx, tenantID)
+				if err != nil {
+					return Task{}, err
+				}
+			}
+		}
 	}
-	boundCtx, err := s.acquireAndBindWriterFence(ctx, tenantID)
-	if err != nil {
-		return Task{}, err
+	if boundCtx == nil {
+		boundCtx, err = s.acquireAndBindWriterFence(ctx, tenantID)
+		if err != nil {
+			return Task{}, err
+		}
 	}
 	ctx = boundCtx
 	checkCtx := context.WithValue(ctx, tenantMetadataAdmissionKey{}, true)
@@ -165,8 +180,10 @@ func (s *TenantStore) startTaskIDLocked(ctx context.Context, tenantID, taskType 
 		return Task{}, err
 	}
 	s.registerTaskCancel(tenantID, id, cancel)
+	unpinLease := s.pinWriterLease(tenantID)
 	launchPending = false
 	go func() {
+		defer unpinLease()
 		defer s.taskWorkers.Done()
 		s.runTaskAdmitted(runCtx, cancel, task)
 	}()
@@ -224,6 +241,7 @@ func (s *TenantStore) ListTasks(ctx context.Context, tenantID string, options Ta
 }
 
 func (s *TenantStore) runTask(ctx context.Context, cancel context.CancelFunc, task Task) {
+	defer s.pinWriterLease(task.TenantID)()
 	defer s.unregisterTaskCancel(task.TenantID, task.ID)
 	defer func() {
 		if recovered := recover(); recovered != nil {

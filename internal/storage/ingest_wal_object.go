@@ -367,6 +367,22 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 	checkpointKey := path.Join(streamPrefix, ingestWALCheckpointObject)
 	segmentsPrefix := path.Join(streamPrefix, "segments") + "/"
 
+	// Probe checkpoint.wal epoch and segments/ max epoch BEFORE invoking caller replay
+	// or capturing ckptMeta so any epoch bump + lease re-acquisition happens while
+	// holding the exclusive lease continuously afterwards (P0-R7-13).
+	observedMaxEpoch, probeErr := probeObservedObjectWALEpoch(context.Background(), objects, checkpointKey, segmentsPrefix)
+	if probeErr != nil {
+		_ = releaseObjectWALStreamLease(context.Background(), objects, leaseKey, acquired)
+		return nil, probeErr
+	}
+	if observedMaxEpoch >= acquired.epoch {
+		bumped, bumpErr := ensureObjectWALLeaseAboveObservedEpochs(context.Background(), objects, leaseKey, cfg.streamID(), token, cfg.LeaseTTL, acquired, observedMaxEpoch)
+		if bumpErr != nil {
+			return nil, bumpErr
+		}
+		acquired = bumped
+	}
+
 	liveState := make(map[string]*objectWALLiveRecord)
 	applyAndTrack := func(rec IngestWALRecord) error {
 		trackObjectWALLiveRecord(liveState, rec, "")
@@ -416,6 +432,11 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 		ckptWatermark = max(ckptWatermark, ckptLSN)
 		highestLSN = max(highestLSN, ckptWatermark)
 	}
+	ckptMeta, ckptMetaErr := objectMeta(context.Background(), objects, checkpointKey)
+	if ckptMetaErr != nil && !errors.Is(ckptMetaErr, ErrNotFound) {
+		_ = releaseObjectWALStreamLease(context.Background(), objects, leaseKey, acquired)
+		return nil, ckptMetaErr
+	}
 
 	listed, err := objects.List(context.Background(), segmentsPrefix)
 	if err != nil {
@@ -423,6 +444,10 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 		return nil, err
 	}
 	parsed, staleZombies, higherMinLSN, maxSegEpoch := filterAndSortObjectWALSegmentsWithWatermark(listed, ckptEpoch)
+	if max(ckptEpoch, maxSegEpoch) >= acquired.epoch {
+		_ = releaseObjectWALStreamLease(context.Background(), objects, leaseKey, acquired)
+		return nil, fmt.Errorf("%w: WAL stream epoch %d exceeded acquired lease epoch %d", ErrIngestWALLocked, max(ckptEpoch, maxSegEpoch), acquired.epoch)
+	}
 
 	for _, seg := range parsed {
 		var segLastLSN uint64
@@ -527,6 +552,8 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 		segmentsPrefix: segmentsPrefix,
 		segments:       segments,
 		live:           liveState,
+		ckptMeta:       ckptMeta,
+		ckptEpoch:      ckptEpoch,
 		ckptBytes:      ckptBytes,
 		ckptHasLive:    ckptHasLive,
 		totalBytes:     totalBytes,
@@ -550,9 +577,68 @@ type parsedObjectWALSegment struct {
 	info     ObjectInfo
 }
 
-func parseAndSortObjectWALSegments(listed []ObjectInfo) []parsedObjectWALSegment {
-	valid, _ := filterAndSortObjectWALSegments(listed)
-	return valid
+func probeObservedObjectWALEpoch(ctx context.Context, objects ObjectStore, checkpointKey, segmentsPrefix string) (int64, error) {
+	var maxEpoch int64
+	_, _, _, ckptErr := decodeObjectWALKey(ctx, objects, checkpointKey, func(rec IngestWALRecord) error {
+		if rec.Type == IngestWALCheckpointMeta {
+			if meta := decodeObjectWALCheckpointMeta(rec.Payload); meta.Epoch > maxEpoch {
+				maxEpoch = meta.Epoch
+			}
+		}
+		return nil
+	})
+	if ckptErr != nil {
+		return 0, ckptErr
+	}
+	listed, err := objects.List(ctx, segmentsPrefix)
+	if err != nil {
+		return 0, err
+	}
+	for _, item := range listed {
+		if epoch, _, _, ok := parseObjectWALSegmentName(path.Base(item.Key)); ok && epoch > maxEpoch {
+			maxEpoch = epoch
+		}
+	}
+	return maxEpoch, nil
+}
+
+// ensureObjectWALLeaseAboveObservedEpochs guarantees acquired.epoch > observedMaxEpoch.
+// On error, it releases acquired before returning.
+func ensureObjectWALLeaseAboveObservedEpochs(
+	ctx context.Context,
+	objects ObjectStore,
+	leaseKey string,
+	streamID string,
+	ownerToken string,
+	ttl time.Duration,
+	acquired acquiredWALStreamLease,
+	observedMaxEpoch int64,
+) (acquiredWALStreamLease, error) {
+	if observedMaxEpoch < acquired.epoch {
+		return acquired, nil
+	}
+	if cs := FindCoordinatedObjectStore(objects); cs != nil && acquired.fenceNS != "" {
+		if setter, ok := cs.Coord().(coord.EpochWatermarkSetter); ok {
+			if bumpErr := setter.EnsureMinEpoch(ctx, acquired.fenceNS, observedMaxEpoch); bumpErr != nil {
+				_ = releaseObjectWALStreamLease(ctx, objects, leaseKey, acquired)
+				return acquiredWALStreamLease{}, translateCoordErr(bumpErr)
+			}
+		}
+		_ = releaseObjectWALStreamLease(ctx, objects, leaseKey, acquired)
+		reacquired, reErr := acquireObjectWALStreamLease(ctx, objects, leaseKey, streamID, ownerToken, ttl)
+		if reErr != nil {
+			return acquiredWALStreamLease{}, reErr
+		}
+		return reacquired, nil
+	}
+	bumped := acquired
+	bumped.epoch = observedMaxEpoch + 1
+	renewed, rErr := renewObjectWALStreamLease(ctx, objects, leaseKey, streamID, bumped, ttl)
+	if rErr != nil {
+		_ = releaseObjectWALStreamLease(ctx, objects, leaseKey, acquired)
+		return acquiredWALStreamLease{}, rErr
+	}
+	return renewed, nil
 }
 
 // filterAndSortObjectWALSegments parses epoch-fenced and legacy segment names,
@@ -809,7 +895,7 @@ func acquireObjectWALStreamLease(ctx context.Context, objects ObjectStore, key s
 			if current.Token != "" && current.Token != ownerToken && !current.ExpiresAt.IsZero() && now.Before(current.ExpiresAt) {
 				return acquiredWALStreamLease{}, fmt.Errorf("%w: stream %q is owned until %s", ErrIngestWALLocked, streamID, current.ExpiresAt.Format(time.RFC3339))
 			}
-			if current.Token == ownerToken && current.FenceEpoch > 0 {
+			if current.Token == ownerToken && current.FenceEpoch > 0 && !current.ExpiresAt.IsZero() && now.Before(current.ExpiresAt) {
 				next.FenceEpoch = current.FenceEpoch
 			} else if current.FenceEpoch >= next.FenceEpoch {
 				next.FenceEpoch = current.FenceEpoch + 1
@@ -1002,10 +1088,6 @@ func (w *IngestWAL) WaitLateCallbacks(ctx context.Context) error {
 	}
 }
 
-func (w *IngestWAL) appendHeadOfLine(ctx context.Context, kind IngestWALRecordType, payload []byte, ids []string) (ingestWALAppendResult, error) {
-	return w.appendInternal(ctx, kind, payload, ids, true, nil)
-}
-
 func (w *IngestWAL) appendInternal(ctx context.Context, kind IngestWALRecordType, payload []byte, ids []string, headOfLine bool, onLateSuccess func(ingestWALAppendResult)) (result ingestWALAppendResult, err error) {
 	started := time.Now()
 	typeName := ingestWALRecordTypeName(kind)
@@ -1194,6 +1276,8 @@ type objectWALWriterState struct {
 	segmentsPrefix  string
 	segments        []objectWALSegmentMeta
 	live            map[string]*objectWALLiveRecord
+	ckptMeta        ObjectMeta
+	ckptEpoch       int64
 	ckptBytes       int64
 	ckptHasLive     bool
 	totalBytes      int64
@@ -1221,7 +1305,13 @@ func (s *objectWALWriterState) run() {
 			req.respCh <- s.handlePrune(req)
 			continue
 		case cb := <-s.wal.bgCkptCh:
-			err := s.writeCheckpointAndPrune(context.Background())
+			err := s.wal.currentError()
+			if err == nil {
+				err = s.wal.leaseExpiredError()
+			}
+			if err == nil {
+				err = s.writeCheckpointAndPrune(context.Background())
+			}
 			if cb != nil {
 				cb(err)
 			}
@@ -1235,7 +1325,13 @@ func (s *objectWALWriterState) run() {
 		case req := <-s.wal.pruneCh:
 			req.respCh <- s.handlePrune(req)
 		case cb := <-s.wal.bgCkptCh:
-			err := s.writeCheckpointAndPrune(context.Background())
+			err := s.wal.currentError()
+			if err == nil {
+				err = s.wal.leaseExpiredError()
+			}
+			if err == nil {
+				err = s.writeCheckpointAndPrune(context.Background())
+			}
 			if cb != nil {
 				cb(err)
 			}
@@ -1583,7 +1679,71 @@ func (s *objectWALWriterState) handlePrune(req ingestWALPruneRequest) error {
 	return s.pruneBeforeLSN(req.ctx, req.beforeLSN)
 }
 
+func (s *objectWALWriterState) ensureLeaseBeforeMutation() error {
+	if err := s.wal.currentError(); err != nil {
+		return err
+	}
+	if err := s.wal.leaseExpiredError(); err != nil {
+		s.wal.recordError(err)
+		return err
+	}
+	s.wal.leaseMu.Lock()
+	remaining := time.Until(s.wal.leaseDeadlineMono)
+	s.wal.leaseMu.Unlock()
+	if remaining <= s.wal.config.LeaseTTL/3 {
+		if !s.wal.renewLease() {
+			err := s.wal.currentError()
+			if err == nil {
+				err = s.wal.leaseExpiredError()
+			}
+			if err == nil {
+				err = fmt.Errorf("%w: WAL stream lease lost before checkpoint/prune", ErrIngestWALFailed)
+			}
+			s.wal.recordError(err)
+			return err
+		}
+	}
+	return s.wal.currentError()
+}
+
+func (s *objectWALWriterState) putCheckpointFenced(ctx context.Context, ckptData []byte) error {
+	cond := PutCondition{}
+	if s.ckptMeta.Exists {
+		cond.IfMatch = s.ckptMeta.ETag
+	} else {
+		cond.IfNoneMatch = true
+	}
+	started := time.Now()
+	nextMeta, err := s.wal.objects.PutConditional(ctx, s.wal.checkpointKey, ckptData, cond)
+	if err != nil {
+		if errors.Is(err, ErrConflict) || errors.Is(err, ErrLeaseHeld) {
+			s.wal.recordError(fmt.Errorf("%w: %v", ErrIngestWALFailed, err))
+		}
+		return err
+	}
+	// Verify lease after slow checkpoint upload before allowing segment deletion.
+	if err := s.wal.leaseExpiredError(); err != nil || time.Since(started) >= s.wal.config.LeaseTTL/2 {
+		if !s.wal.renewLease() {
+			postErr := s.wal.currentError()
+			if postErr == nil {
+				postErr = s.wal.leaseExpiredError()
+			}
+			if postErr == nil {
+				postErr = fmt.Errorf("%w: WAL stream lease lost after checkpoint upload", ErrIngestWALFailed)
+			}
+			s.wal.recordError(postErr)
+			return postErr
+		}
+	}
+	s.ckptMeta = nextMeta
+	s.ckptEpoch = s.wal.leaseEpoch
+	return nil
+}
+
 func (s *objectWALWriterState) pruneBeforeLSN(ctx context.Context, beforeLSN uint64) error {
+	if err := s.ensureLeaseBeforeMutation(); err != nil {
+		return err
+	}
 	if len(s.segments) == 0 && !s.wal.hasCheckpoint.Load() {
 		return nil
 	}
@@ -1611,27 +1771,33 @@ func (s *objectWALWriterState) pruneBeforeLSN(ctx context.Context, beforeLSN uin
 		kept = append(kept, seg)
 		keptBytes += seg.bytes
 	}
-	flushEmptyCkpt := len(s.live) == 0 && (len(toDelete) > 0 || s.ckptHasLive)
-	if len(toDelete) == 0 && !flushEmptyCkpt {
+	// Always rewrite checkpoint.wal before deleting segments whenever checkpoint.wal
+	// contains live records (even at the same leaseEpoch!), because segments being
+	// deleted may carry FINALIZED/FAILED tombstones for records still in checkpoint.wal;
+	// deleting those segments without rewriting checkpoint.wal would resurrect finalized
+	// records on restart (P1-R7-15).
+	if len(toDelete) > 0 && len(s.live) > 0 && s.ckptHasLive {
+		return s.writeCheckpointAndPrune(ctx)
+	}
+	flushWatermarkCkpt := (len(s.live) == 0 && (len(toDelete) > 0 || s.ckptHasLive)) ||
+		(len(toDelete) > 0 && !s.ckptHasLive)
+	if len(toDelete) == 0 && !flushWatermarkCkpt {
 		return nil
 	}
 	delCtx := s.wal.fencedContext(context.WithoutCancel(ctx))
 	deletedCount := 0
-	if flushEmptyCkpt {
-		// Persist a tiny epoch+LSN watermark checkpoint BEFORE deleting pruned segments
-		// so older-epoch zombies can never resurrect rejected records or shadow newer
-		// epochs even after all earlier segments are pruned.
-		watermarkLSN := max(s.writtenLSN, maxPrunedLSN)
+	if flushWatermarkCkpt {
+		watermarkLSN := maxPrunedLSN
+		if len(s.live) == 0 {
+			watermarkLSN = max(s.writtenLSN, maxPrunedLSN)
+		}
 		watermarkPayload := encodeObjectWALCheckpointMeta(s.wal.leaseEpoch)
 		var buf bytes.Buffer
 		if err := encodeIngestWALFrame(&buf, IngestWALCheckpointMeta, watermarkLSN, watermarkPayload); err != nil {
 			return err
 		}
 		ckptData := buf.Bytes()
-		if err := s.wal.objects.Put(delCtx, s.wal.checkpointKey, ckptData); err != nil {
-			if errors.Is(err, ErrLeaseHeld) {
-				s.wal.recordError(fmt.Errorf("%w: %v", ErrIngestWALFailed, err))
-			}
+		if err := s.putCheckpointFenced(delCtx, ckptData); err != nil {
 			return err
 		}
 		s.ckptBytes = int64(len(ckptData))
@@ -1639,6 +1805,9 @@ func (s *objectWALWriterState) pruneBeforeLSN(ctx context.Context, beforeLSN uin
 		s.wal.hasCheckpoint.Store(true)
 	}
 	if len(toDelete) > 0 {
+		if err := s.ensureLeaseBeforeMutation(); err != nil {
+			return err
+		}
 		if err := deleteObjectBatch(delCtx, s.wal.objects, toDelete); err != nil {
 			if errors.Is(err, ErrLeaseHeld) {
 				s.wal.recordError(fmt.Errorf("%w: %v", ErrIngestWALFailed, err))
@@ -1668,6 +1837,9 @@ func (s *objectWALWriterState) pruneBeforeLSN(ctx context.Context, beforeLSN uin
 func (s *objectWALWriterState) writeCheckpointAndPrune(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := s.ensureLeaseBeforeMutation(); err != nil {
+		return err
 	}
 	var ordered []IngestWALRecord
 	for _, entry := range s.live {
@@ -1713,10 +1885,7 @@ func (s *objectWALWriterState) writeCheckpointAndPrune(ctx context.Context) erro
 	}
 	ckptPayload := buf.Bytes()
 	ckptCtx := s.wal.fencedContext(context.WithoutCancel(ctx))
-	if err := s.wal.objects.Put(ckptCtx, s.wal.checkpointKey, ckptPayload); err != nil {
-		if errors.Is(err, ErrLeaseHeld) {
-			s.wal.recordError(fmt.Errorf("%w: %v", ErrIngestWALFailed, err))
-		}
+	if err := s.putCheckpointFenced(ckptCtx, ckptPayload); err != nil {
 		return err
 	}
 	s.wal.hasCheckpoint.Store(true)
@@ -1728,6 +1897,9 @@ func (s *objectWALWriterState) writeCheckpointAndPrune(ctx context.Context) erro
 		toDelete = append(toDelete, seg.key)
 	}
 	if len(toDelete) > 0 {
+		if err := s.ensureLeaseBeforeMutation(); err != nil {
+			return err
+		}
 		if err := deleteObjectBatch(ckptCtx, s.wal.objects, toDelete); err != nil {
 			if errors.Is(err, ErrLeaseHeld) {
 				s.wal.recordError(fmt.Errorf("%w: %v", ErrIngestWALFailed, err))

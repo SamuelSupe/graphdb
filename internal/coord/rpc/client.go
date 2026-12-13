@@ -294,7 +294,11 @@ func (c *Client) doBin(ctx context.Context, op rpcOp, idempotent bool, enc func(
 		}
 		rd := coord.BinReader{B: body}
 		if code := rd.U8(); code == errOK {
-			c.rememberLeader(ep)
+			// Never overwrite the cached leader endpoint on non-leader-enforced inspection
+			// RPCs (opStats succeeds on Raft followers and would poison leader stickiness).
+			if op != opStats {
+				c.rememberLeader(ep)
+			}
 			return rd, nil
 		} else {
 			err = errorFromCode(code, rd.Str())
@@ -391,7 +395,15 @@ func (c *Client) DeleteIfWithRev(ctx context.Context, key string, cond coord.CAS
 }
 
 func (c *Client) AcquireLease(ctx context.Context, ns, owner string, ttl time.Duration) (coord.Lease, error) {
-	rd, err := c.doBin(ctx, opAcquireLease, false, func(w *coord.BinWriter) { w.Str(ns); w.Str(owner); w.U64(uint64(ttl)) })
+	ownerEP := coord.LeaseOwnerEndpointFromContext(ctx)
+	rd, err := c.doBin(ctx, opAcquireLease, false, func(w *coord.BinWriter) {
+		w.Str(ns)
+		w.Str(owner)
+		w.U64(uint64(ttl))
+		if ownerEP != "" {
+			w.Str(ownerEP)
+		}
+	})
 	if err != nil {
 		return coord.Lease{}, err
 	}
@@ -399,12 +411,16 @@ func (c *Client) AcquireLease(ctx context.Context, ns, owner string, ttl time.Du
 }
 
 func (c *Client) RenewLease(ctx context.Context, ns, owner, tok string, epoch int64, ttl time.Duration) (coord.Lease, error) {
+	ownerEP := coord.LeaseOwnerEndpointFromContext(ctx)
 	rd, err := c.doBin(ctx, opRenewLease, false, func(w *coord.BinWriter) {
 		w.Str(ns)
 		w.Str(owner)
 		w.Str(tok)
 		w.U64(uint64(epoch))
 		w.U64(uint64(ttl))
+		if ownerEP != "" {
+			w.Str(ownerEP)
+		}
 	})
 	if err != nil {
 		return coord.Lease{}, err
@@ -457,14 +473,18 @@ func (c *Client) Stats(ctx context.Context) (coord.Stats, error) {
 	if err != nil {
 		return coord.Stats{}, err
 	}
-	return coord.Stats{
+	st := coord.Stats{
 		Revision: rd.U64(), KeyCount: int(rd.U32()), ActiveLeases: int(rd.U32()),
 		TrackedEpochs: int(rd.U32()), ActiveWatchers: int(rd.U32()),
 		CASTotal: rd.U64(), CASConflicts: rd.U64(), FsyncTotal: rd.U64(), StorageMode: rd.Str(),
-	}, rd.Err
+	}
+	if rd.Pos < len(rd.B) && rd.Err == nil {
+		st.ClusterID = rd.Str()
+	}
+	return st, rd.Err
 }
 
-func (c *Client) getHTTP(ctx context.Context, pathAndQuery string) ([]byte, http.Header, error) {
+func (c *Client) getHTTP(ctx context.Context, pathAndQuery string, rememberLeader bool) ([]byte, http.Header, error) {
 	if c.closed.Load() {
 		return nil, nil, coord.ErrUnavailable
 	}
@@ -515,7 +535,9 @@ func (c *Client) getHTTP(ctx context.Context, pathAndQuery string) ([]byte, http
 			continue
 		}
 		if resp.StatusCode == http.StatusOK {
-			c.rememberLeader(ep)
+			if rememberLeader {
+				c.rememberLeader(ep)
+			}
 			return data, resp.Header, nil
 		}
 		if resp.StatusCode == http.StatusForbidden {
@@ -555,7 +577,7 @@ func (c *Client) Inspect(ctx context.Context, tenant, prefix string, limit int) 
 	if enc := q.Encode(); enc != "" {
 		p += "?" + enc
 	}
-	raw, _, err := c.getHTTP(ctx, p)
+	raw, _, err := c.getHTTP(ctx, p, true)
 	if err != nil {
 		return InspectResponse{}, err
 	}
@@ -564,12 +586,104 @@ func (c *Client) Inspect(ctx context.Context, tenant, prefix string, limit int) 
 }
 
 func (c *Client) Snapshot(ctx context.Context) ([]byte, uint64, error) {
-	raw, hdr, err := c.getHTTP(ctx, "/coord/v1/snapshot")
+	raw, hdr, err := c.getHTTP(ctx, "/coord/v1/snapshot", true)
 	if err != nil {
 		return nil, 0, err
 	}
 	rev, _ := strconv.ParseUint(hdr.Get("X-Coord-Revision"), 10, 64)
 	return raw, rev, nil
+}
+
+func (c *Client) ClusterMembers(ctx context.Context) (ClusterMembersResponse, error) {
+	// Followers also serve /coord/v1/cluster/members with HTTP 200; never poison leader stickiness!
+	raw, _, err := c.getHTTP(ctx, "/coord/v1/cluster/members", false)
+	if err != nil {
+		return ClusterMembersResponse{}, err
+	}
+	var out ClusterMembersResponse
+	return out, json.Unmarshal(raw, &out)
+}
+
+func (c *Client) changeClusterMember(ctx context.Context, req ClusterMemberChangeRequest) (ClusterMembersResponse, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return ClusterMembersResponse{}, err
+	}
+	if len(c.endpoints) == 0 {
+		return ClusterMembersResponse{}, coord.ErrUnavailable
+	}
+	var (
+		lastErr        error
+		targetOverride string
+	)
+	for attempt := 0; attempt < max(len(c.endpoints)+3, 4); attempt++ {
+		if err := ctx.Err(); err != nil {
+			return ClusterMembersResponse{}, err
+		}
+		ep := targetOverride
+		targetOverride = ""
+		if ep == "" && attempt == 0 {
+			ep = c.cachedLeader()
+		}
+		if ep == "" {
+			ep = c.endpoints[attempt%len(c.endpoints)]
+		}
+		httpReq, err := c.newReq(ctx, http.MethodPost, ep+"/coord/v1/cluster/members", bytes.NewReader(body))
+		if err != nil {
+			return ClusterMembersResponse{}, err
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		resp, err := c.httpClient.Do(httpReq)
+		if err != nil {
+			c.clearLeader(ep)
+			lastErr = fmt.Errorf("%w: %v", coord.ErrUnavailable, err)
+			// Only retry non-idempotent ConfChange when the connection never reached the peer
+			// (e.g., dial refused); post-send errors have ambiguous commit status!
+			if isPreConnectDialErr(err) {
+				continue
+			}
+			return ClusterMembersResponse{}, lastErr
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			c.rememberLeader(ep)
+			var out ClusterMembersResponse
+			return out, json.Unmarshal(raw, &out)
+		}
+		msg := strings.TrimSpace(string(raw))
+		if hint, valid := c.validateHint(resp.Header.Get("X-Coord-Leader")); valid && hint != ep {
+			c.rememberLeader(hint)
+			targetOverride = hint
+			lastErr = &coord.NotLeaderError{LeaderEndpoint: hint}
+			continue
+		}
+		if resp.StatusCode == http.StatusServiceUnavailable {
+			c.clearLeader(ep)
+			lastErr = fmt.Errorf("%w: %s", coord.ErrUnavailable, msg)
+			continue
+		}
+		if resp.StatusCode == http.StatusForbidden {
+			return ClusterMembersResponse{}, fmt.Errorf("%w: %s", coord.ErrForbidden, msg)
+		}
+		return ClusterMembersResponse{}, fmt.Errorf("coord cluster member change HTTP %d: %s", resp.StatusCode, msg)
+	}
+	if lastErr == nil {
+		lastErr = coord.ErrUnavailable
+	}
+	return ClusterMembersResponse{}, lastErr
+}
+
+func (c *Client) AddLearner(ctx context.Context, id, endpoint string) (ClusterMembersResponse, error) {
+	return c.changeClusterMember(ctx, ClusterMemberChangeRequest{Op: "add_learner", ID: id, Endpoint: endpoint})
+}
+
+func (c *Client) PromoteVoter(ctx context.Context, id string) (ClusterMembersResponse, error) {
+	return c.changeClusterMember(ctx, ClusterMemberChangeRequest{Op: "promote_voter", ID: id})
+}
+
+func (c *Client) RemoveNode(ctx context.Context, id string) (ClusterMembersResponse, error) {
+	return c.changeClusterMember(ctx, ClusterMemberChangeRequest{Op: "remove_node", ID: id})
 }
 
 func (c *Client) Watch(ctx context.Context, prefix string, sinceRevision uint64) (<-chan coord.WatchEvent, error) {
@@ -630,6 +744,7 @@ func (c *Client) watchLoop(ctx context.Context, prefix string, since uint64, out
 	targetOverride := ""
 	fastRetries := 0
 	maxFastRetries := max(2, len(c.endpoints)+1)
+	allowFollower := coord.AllowFollowerWatchFromContext(ctx)
 	for ctx.Err() == nil && !c.closed.Load() {
 		q := url.Values{}
 		if prefix != "" {
@@ -638,9 +753,12 @@ func (c *Client) watchLoop(ctx context.Context, prefix string, since uint64, out
 		if lastRev > 0 {
 			q.Set("since", strconv.FormatUint(lastRev, 10))
 		}
+		if allowFollower {
+			q.Set("allow_follower", "true")
+		}
 		ep := targetOverride
 		targetOverride = ""
-		if ep == "" {
+		if ep == "" && !allowFollower {
 			ep = c.cachedLeader()
 		}
 		if ep == "" {
@@ -660,7 +778,9 @@ func (c *Client) watchLoop(ctx context.Context, prefix string, since uint64, out
 			return
 		}
 		if resp, err := c.watchHTTP.Do(req); err == nil && resp.StatusCode == http.StatusOK {
-			c.rememberLeader(ep)
+			if !allowFollower {
+				c.rememberLeader(ep)
+			}
 			signalReady(nil)
 			prevRev := lastRev
 			gotFrame := false
@@ -682,6 +802,10 @@ func (c *Client) watchLoop(ctx context.Context, prefix string, since uint64, out
 					continue
 				}
 				if f.Event == nil {
+					continue
+				}
+				// Filter duplicate or out-of-order revisions across follower/leader watch failover.
+				if f.Event.Revision > 0 && f.Event.Revision <= lastRev {
 					continue
 				}
 				lastRev = max(lastRev, f.Event.Revision)

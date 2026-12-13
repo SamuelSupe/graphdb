@@ -35,6 +35,10 @@ func (s *Runner) discoverGC(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		if heldByOther, leaseErr := s.Store.TenantWriterLeaseHeldByOther(ctx, tenant); leaseErr == nil && heldByOther {
+			s.forgetGC(tenant)
+			continue
+		}
 		manifest, err := s.Store.CurrentManifest(ctx, tenant)
 		if err == nil && uninitializedManifest(manifest) {
 			s.forgetGC(tenant)

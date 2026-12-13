@@ -26,7 +26,11 @@ func (s *TenantStore) prepareTenantCreateLease(ctx context.Context, tenantID str
 		if err := s.acquireWriterLeaseForPurge(ctx, tenantID); err != nil {
 			return err
 		}
-		return s.clearTenantPurgeTombstone(ctx, tenantID)
+		boundCtx, err := s.rebindCurrentWriterFence(ctx, tenantID)
+		if err != nil {
+			return err
+		}
+		return s.clearTenantPurgeTombstone(boundCtx, tenantID)
 	default:
 		return s.acquireWriterLease(ctx, tenantID)
 	}

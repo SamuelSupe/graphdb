@@ -94,6 +94,8 @@ func (s *TenantStore) repairTenantMetadata(ctx context.Context, tenantID string)
 			return fmt.Errorf("%w: tenant %q is disabled", ErrTenantDisabled, tenantID)
 		case TenantStatusDeleted:
 			return fmt.Errorf("%w: tenant %q is deleted", ErrTenantDeleted, tenantID)
+		case TenantStatusInitializing:
+			return fmt.Errorf("%w: tenant %q is initializing", ErrTenantInitializing, tenantID)
 		}
 	}
 	manifest, _, _ := s.getManifest(ctx, tenantID)

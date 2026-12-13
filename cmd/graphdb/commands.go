@@ -117,7 +117,8 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		cfg.ReaderCacheLoadMaxConcurrent,
 		cfg.ReaderCacheLoadQueueTimeout,
 	)
-	var ingestService *storage.IngestService
+	var apiIngestService httpapi.IngestService
+	var stopOrphanWatcher func()
 	isWriter := cfg.Mode == "" || cfg.Mode == "all" || cfg.Mode == "writer"
 	if cfg.IngestMode == "wal" && isWriter {
 		ingestConfig := cfg.IngestServiceConfig()
@@ -127,12 +128,27 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		ingestConfig.Observer = obs.Metrics
 		ingestConfig.Logger = obs.Logger
 
-		ingestService, err = storage.OpenIngestService(store, ingestConfig)
-		if err != nil {
-			return fmt.Errorf("open ingest WAL service: %w", err)
+		if ingestConfig.WALShards > 1 {
+			shardedIngest, err := storage.OpenShardedIngestService(store, ingestConfig)
+			if err != nil {
+				return fmt.Errorf("open sharded ingest WAL service: %w", err)
+			}
+			runtime.IngestCloser = shardedIngest
+			apiIngestService = shardedIngest
+			stopOrphanWatcher = shardedIngest.StartOrphanWALWatcher(bgCtx, max(time.Second, cfg.MaintenanceInterval))
+		} else {
+			ingestService, err := storage.OpenIngestService(store, ingestConfig)
+			if err != nil {
+				return fmt.Errorf("open ingest WAL service: %w", err)
+			}
+			runtime.Ingest = ingestService
+			apiIngestService = ingestService
+			stopOrphanWatcher = ingestService.StartOrphanWALWatcher(bgCtx, max(time.Second, cfg.MaintenanceInterval))
 		}
 	}
-	runtime.Ingest = ingestService
+	if stopOrphanWatcher != nil {
+		defer stopOrphanWatcher()
+	}
 	if metered := storage.FindMeteredObjectStore(store.Objects); metered != nil {
 		metered.Observer = obs.Metrics
 	}
@@ -154,10 +170,6 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 	admission := httpapi.NewQueryAdmission(cfg.QueryMaxConcurrent, cfg.QueryMaxPerTenant, cfg.QueryQueueTimeout)
 	readAdmission := httpapi.NewQueryAdmission(cfg.ReadMaxConcurrent, cfg.ReadMaxPerTenant, cfg.ReadQueueTimeout)
 	writeAdmission := httpapi.NewWriteAdmission(cfg.WriteMaxConcurrent, cfg.WriteMaxPerTenant, cfg.WriteQueueTimeout)
-	var apiIngestService httpapi.IngestService
-	if ingestService != nil {
-		apiIngestService = ingestService
-	}
 	api := &httpapi.Server{
 		Store:                  store,
 		Cache:                  cache,
@@ -180,6 +192,10 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		GCWorkers:              cfg.GCWorkers,
 		IngestReceiptGCEnabled: &cfg.IngestReceiptGCEnabled,
 		IngestReceiptMaxAge:    cfg.IngestReceiptMaxAge,
+		AdvertiseURL:           cfg.AdvertiseURL,
+		WriterForwarding:       cfg.WriterForwarding,
+		WriterForwardAllowlist: cfg.WriterForwardAllowlist,
+		WriterForwardTimeout:   cfg.WriterForwardTimeout,
 	}
 	api.StartMaintenanceLoop(bgCtx, cfg.MaintenanceInterval)
 

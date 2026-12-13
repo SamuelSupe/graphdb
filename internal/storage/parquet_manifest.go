@@ -11,8 +11,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 )
 
-const manifestCodecParquet = "manifest-arrow-parquet-v2"
-
 const (
 	parquetManifestColumnLayoutVersion = iota
 	parquetManifestColumnTenantID
@@ -38,6 +36,7 @@ const (
 	parquetManifestColumnWriterFenceEpoch
 	parquetManifestColumnDataHash
 	parquetManifestColumnLegacyMergeThrough
+	parquetManifestColumnSegmentSize
 )
 
 const (
@@ -57,8 +56,17 @@ func marshalParquetManifest(ctx context.Context, manifest Manifest) ([]byte, err
 	segmentCount := int64(len(normalized.CommitSegments))
 	commitKeyCount := int64(len(normalized.CommitKeys))
 
+	hasSegmentSize := false
+	for _, seg := range normalized.CommitSegments {
+		if seg.Size > 0 {
+			hasSegmentSize = true
+			break
+		}
+	}
 	schema := cachedParquetManifestSchema
-	if normalized.LegacyMergeThrough != 0 {
+	if hasSegmentSize {
+		schema = parquetManifestExtendedSchema
+	} else if normalized.LegacyMergeThrough != 0 {
 		schema = parquetManifestLegacyMergeSchema
 	}
 	return parquetio.WriteRecordTable(ctx, schema, nil, true, func(builder *array.RecordBuilder) error {
@@ -115,8 +123,11 @@ func marshalParquetManifest(ctx context.Context, manifest Manifest) ([]byte, err
 			bWriterFence.Append(normalized.WriterFence)
 			bWriterFenceEpoch.Append(normalized.WriterFenceEpoch)
 			bDataHash.Append(normalized.DataHash)
-			if normalized.LegacyMergeThrough != 0 {
+			if hasSegmentSize || normalized.LegacyMergeThrough != 0 {
 				builder.Field(parquetManifestColumnLegacyMergeThrough).(*array.Int64Builder).Append(normalized.LegacyMergeThrough)
+			}
+			if hasSegmentSize {
+				builder.Field(parquetManifestColumnSegmentSize).(*array.Int64Builder).Append(segment.Size)
 			}
 		}
 
@@ -146,9 +157,6 @@ func decodeParquetManifest(ctx context.Context, data []byte) (Manifest, error) {
 	}
 	if table.NumRows() < 1 {
 		return Manifest{}, fmt.Errorf("parquet manifest is empty")
-	}
-	if table.NumCols() < int64(parquetManifestColumnSegmentContentHash+1) {
-		return Manifest{}, fmt.Errorf("parquet manifest has %d columns, want at least %d", table.NumCols(), parquetManifestColumnSegmentContentHash+1)
 	}
 
 	reader := array.NewTableReader(table, 1024)
@@ -209,14 +217,18 @@ func decodeParquetManifest(ctx context.Context, data []byte) (Manifest, error) {
 				if int64(len(manifest.CommitSegments)) != columns.ordinal.Value(i) {
 					return Manifest{}, fmt.Errorf("manifest commit segment ordinal mismatch")
 				}
-				manifest.CommitSegments = append(manifest.CommitSegments, CommitSegmentRef{
+				seg := CommitSegmentRef{
 					Key:          strings.Clone(columns.segmentKey.Value(i)),
 					Codec:        strings.Clone(columns.segmentCodec.Value(i)),
 					FirstVersion: columns.segmentFirstVersion.Value(i),
 					LastVersion:  columns.segmentLastVersion.Value(i),
 					Count:        int(columns.segmentCount.Value(i)),
 					ContentHash:  strings.Clone(columns.segmentContentHash.Value(i)),
-				})
+				}
+				if columns.segmentSize != nil {
+					seg.Size = columns.segmentSize.Value(i)
+				}
+				manifest.CommitSegments = append(manifest.CommitSegments, seg)
 			case manifestRowKindCommitKey:
 				if int64(len(manifest.CommitKeys)) != columns.ordinal.Value(i) {
 					return Manifest{}, fmt.Errorf("manifest commit key ordinal mismatch")
@@ -266,6 +278,7 @@ type parquetManifestColumnSet struct {
 	writerFenceEpoch    *array.Int64
 	dataHash            *array.String
 	legacyMergeThrough  *array.Int64
+	segmentSize         *array.Int64
 }
 
 func parquetManifestColumns(batch arrow.RecordBatch) (parquetManifestColumnSet, error) {
@@ -351,6 +364,11 @@ func parquetManifestColumns(batch arrow.RecordBatch) (parquetManifestColumnSet, 
 			return columns, err
 		}
 	}
+	if batch.NumCols() > int64(parquetManifestColumnSegmentSize) {
+		if columns.segmentSize, err = parquetio.Int64Column(batch, parquetManifestColumnSegmentSize, "segment_size"); err != nil {
+			return columns, err
+		}
+	}
 	return columns, nil
 }
 
@@ -382,6 +400,9 @@ var cachedParquetManifestSchema = arrow.NewSchema([]arrow.Field{
 
 var parquetManifestLegacyMergeSchema = arrow.NewSchema(append(cachedParquetManifestSchema.Fields(),
 	arrow.Field{Name: "legacy_merge_through", Type: arrow.PrimitiveTypes.Int64}), nil)
+
+var parquetManifestExtendedSchema = arrow.NewSchema(append(parquetManifestLegacyMergeSchema.Fields(),
+	arrow.Field{Name: "segment_size", Type: arrow.PrimitiveTypes.Int64}), nil)
 
 func normalizeManifestForParquet(manifest Manifest) Manifest {
 	manifest.LayoutVersion = CurrentObjectLayoutVersion

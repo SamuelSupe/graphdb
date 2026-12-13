@@ -32,7 +32,8 @@ func (s *TenantStore) CancelTask(ctx context.Context, tenantID string, taskID st
 			return Task{}, fmt.Errorf("%w: legacy index task cancellation is not supported", ErrTaskConflict)
 		}
 	}
-	task, err = s.mutateTask(ctx, tenantID, taskID, func(current *Task) error {
+	writeCtx := s.prepareRestoreTaskMutationContext(ctx, task)
+	task, err = s.mutateTask(writeCtx, tenantID, taskID, func(current *Task) error {
 		if taskTerminal(current.Status) {
 			return nil
 		}

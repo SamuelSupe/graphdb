@@ -79,13 +79,6 @@ func (o *Observability) Tenants() []string {
 	return values
 }
 
-func (o *Observability) StartIndexHealthMonitor(ctx context.Context, interval time.Duration, check func(context.Context, string) (string, int, error)) {
-	if o == nil || interval <= 0 || check == nil {
-		return
-	}
-	go o.RunIndexHealthMonitor(ctx, interval, check)
-}
-
 func (o *Observability) RunIndexHealthMonitor(ctx context.Context, interval time.Duration, check func(context.Context, string) (string, int, error)) {
 	if o == nil || interval <= 0 || check == nil {
 		return

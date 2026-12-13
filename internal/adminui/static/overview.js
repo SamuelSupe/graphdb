@@ -49,8 +49,32 @@ function healthChart(reports) {
   }).join('')}</div>`;
 }
 
-function diskChart(diagnostics) {
-  const disk = diagnostics?.disk, total = number(disk?.total_bytes), available = number(disk?.available_bytes);
+function storageRuntimeChart(diagnostics) {
+  if (!diagnostics) return unavailable();
+  if (diagnostics.object_store || diagnostics.coordination || diagnostics.ingest_wal) {
+    const gauges = [];
+    if (diagnostics.object_store) {
+      const st = diagnostics.object_store.available === true ? 'ok' : diagnostics.object_store.available === false ? 'degraded' : 'unknown';
+      gauges.push({ key: 'objectStore', status: st });
+    }
+    if (diagnostics.coordination) {
+      const c = diagnostics.coordination;
+      const st = c.available === true ? 'ok' : c.available === false ? 'degraded' : c.healthy === true ? 'ok' : c.healthy === false ? 'degraded' : (c.status || 'unknown');
+      gauges.push({ key: 'coordination', status: st });
+    }
+    if (diagnostics.ingest_wal) {
+      const st = diagnostics.ingest_wal.ready === true ? 'ready' : diagnostics.ingest_wal.ready === false ? 'degraded' : 'unknown';
+      gauges.push({ key: 'ingestWal', status: st });
+    }
+    const items = gauges.map(({ key, status }) => {
+      const healthy = ['ok', 'ready'].includes(status);
+      const color = healthy ? colors.green : status === 'unknown' ? colors.gray : colors.amber;
+      return `<button class="health-gauge" type="button" data-action="inspect:diagnostics" aria-label="${e(t(key) + ': ' + t(status))}"><svg viewBox="0 0 100 100" role="img" aria-label="${e(t(status))}"><circle cx="50" cy="50" r="35" fill="#fff" stroke="#edf1f7" stroke-width="8"/><circle cx="50" cy="50" r="35" fill="none" stroke="${color}" stroke-width="8" ${healthy ? '' : 'stroke-dasharray="5 5"'}/><text x="50" y="60" text-anchor="middle" font-size="28" fill="${color}">${healthy ? '✓' : status === 'unknown' ? '?' : '!'}</text></svg><span>${e(t(key))}</span><strong>${e(t(status))}</strong></button>`;
+    }).join('');
+    const meta = [diagnostics.storage_backend, diagnostics.coordination?.backend, diagnostics.mode].filter(Boolean).map(v => e(scalar(v))).join(' · ');
+    return `<div class="health-chart">${items}</div>${meta ? `<p class="chart-note">${meta}</p>` : ''}`;
+  }
+  const disk = diagnostics.disk, total = number(disk?.total_bytes), available = number(disk?.available_bytes);
   if (!total || available === null || available > total) return unavailable();
   const used = total - available, percent = new Intl.NumberFormat(language, { maximumFractionDigits: 1 }).format(used / total * 100);
   return donut('diskCapacity', [{ label: t('diskUsed'), value: used, display: bytes(used), color: disk.write_ready === false ? colors.red : colors.blue }, { label: t('diskAvailable'), value: available, display: bytes(available), color: '#dbe7fc' }], percent + '%', t('diskUsed')) + `<p class="chart-note">${e(t('diskTotal'))} ${e(bytes(total))} · ${e(t(disk.write_ready === false ? 'diskBlocked' : 'diskData'))}</p>`;
@@ -101,7 +125,7 @@ export async function overviewPage(ctx) {
   const diagnostics = value('diagnostics'), usage = value('usage'), freshness = value('freshness');
   ctx.connection(reports.health.status === 'fulfilled' ? 'connected' : 'disconnected');
   ctx.header(button('download', 'download'));
-  ctx.html(`<div class="overview-caption"><span>${e(t('snapshotCharts'))}</span><span>${e(new Date().toLocaleTimeString(language))}</span></div><div class="overview-grid">${panel('systemStatus', 'diagnostics', healthChart(reports))}${panel('diskCapacity', 'diagnostics', diskChart(diagnostics))}${panel('taskDistribution', 'diagnostics', tasksChart(diagnostics))}${panel('storageComposition', 'usage', storageChart(usage), 'overview-wide', tenant)}${panel('admissionLoad', 'diagnostics', admissionChart(diagnostics))}${panel('versionPosition', 'freshness', versionsChart(freshness, usage), 'overview-full')}</div><div class="overview-tools">${button('metrics', 'metrics')}${button('trafficGate', 'traffic')}${button('writerLease', 'writer')}<p class="hint">${e(t('localHint'))}</p></div>`);
+  ctx.html(`<div class="overview-caption"><span>${e(t('snapshotCharts'))}</span><span>${e(new Date().toLocaleTimeString(language))}</span></div><div class="overview-grid">${panel('systemStatus', 'diagnostics', healthChart(reports))}${panel('storageRuntime', 'diagnostics', storageRuntimeChart(diagnostics))}${panel('taskDistribution', 'diagnostics', tasksChart(diagnostics))}${panel('storageComposition', 'usage', storageChart(usage), 'overview-wide', tenant)}${panel('admissionLoad', 'diagnostics', admissionChart(diagnostics))}${panel('versionPosition', 'freshness', versionsChart(freshness, usage), 'overview-full')}</div><div class="overview-tools">${button('metrics', 'metrics')}${button('trafficGate', 'traffic')}${button('writerLease', 'writer')}<p class="hint">${e(t('localHint'))}</p></div>`);
   ctx.action = async action => {
     if (action.startsWith('inspect:')) {
       const name = action.slice(8), report = reports[name];

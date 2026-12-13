@@ -49,10 +49,11 @@ const (
 )
 
 const (
-	maxRPCBodyBytes         = 32 << 20
-	maxReaderHeartbeatBytes = 64 << 10
-	maxReaderHeartbeatTTL   = 2 * time.Hour
-	watchHeartbeatPeriod    = 15 * time.Second
+	maxRPCBodyBytes          = 32 << 20
+	maxReaderHeartbeatBytes  = 64 << 10
+	maxReaderHeartbeatTTL    = 2 * time.Hour
+	maxLeaseOwnerEndpointLen = 512
+	watchHeartbeatPeriod     = 15 * time.Second
 )
 
 type watchFrame struct {
@@ -188,18 +189,19 @@ func isReaderHeartbeatKVKey(key string) bool {
 type ServerConfig struct {
 	Store           coord.Store
 	RaftHandler     coordraft.RPCHandler // optional; when set, mounts /coord/raft/v1/* peer endpoints
+	ClusterID       string               // optional cluster identity reported via Stats for split-brain checks
 	AuthToken       string               // read-write / admin Bearer token
 	ReadAuthToken   string               // optional read-only Bearer token (readers + watch + ephemeral heartbeats)
 	TLSCertFile     string
 	TLSKeyFile      string
 	TLSClientCAFile string
 	TLSConfig       *tls.Config
-	Logger          func(event string, fields map[string]any)
 }
 
 type Server struct {
 	store         coord.Store
 	raftMode      bool
+	clusterID     string
 	authToken     string
 	readAuthToken string
 	tlsConfig     *tls.Config
@@ -228,7 +230,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		}
 	}
 	s := &Server{
-		store: cfg.Store, raftMode: raftHandler != nil, authToken: authTok, readAuthToken: readTok,
+		store: cfg.Store, raftMode: raftHandler != nil, clusterID: strings.TrimSpace(cfg.ClusterID),
+		authToken: authTok, readAuthToken: readTok,
 		tlsConfig: tlsCfg, mux: http.NewServeMux(), closeCh: make(chan struct{}),
 	}
 	s.mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -240,6 +243,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	s.mux.HandleFunc("/coord/v1/watch", s.withRole(roleReadOnly, s.handleWatch))
 	s.mux.HandleFunc("/coord/v1/snapshot", s.withRole(roleReadWrite, s.handleSnapshot))
 	s.mux.HandleFunc("/coord/v1/inspect", s.withRole(roleReadOnly, s.handleInspect))
+	s.mux.HandleFunc("/coord/v1/cluster/members", s.withRole(roleReadOnly, s.handleClusterMembers))
 	if raftHandler != nil {
 		coordraft.RegisterHandlers(s.mux, raftHandler, authTok)
 	}
@@ -347,10 +351,25 @@ func (s *Server) handleBinOp(w http.ResponseWriter, r *http.Request) {
 	case opList:
 		if p, a, l := rd.Str(), rd.Str(), int(rd.U32()); rd.Err == nil {
 			if items, next, err := s.store.ListPrefix(ctx, p, a, l); err == nil {
+				// Bound binary response payload strictly below maxRPCBodyBytes (32 MiB)
+				// so listing hundreds of 64 KiB inline control objects never overflows
+				// rpc.Client's frame limit; resume cleanly from the last emitted key.
+				const maxListRespBytes = maxRPCBodyBytes / 2
+				emitted := len(items)
+				usedBytes := 0
+				for i, item := range items {
+					est := 48 + len(item.Key) + len(item.Value)
+					if i > 0 && usedBytes+est > maxListRespBytes {
+						emitted = i
+						next = items[i-1].Key
+						break
+					}
+					usedBytes += est
+				}
 				out.U8(errOK)
 				out.Str(next)
-				out.U32(uint32(len(items)))
-				for _, item := range items {
+				out.U32(uint32(emitted))
+				for _, item := range items[:emitted] {
 					out.Entry(item)
 				}
 			} else {
@@ -394,24 +413,46 @@ func (s *Server) handleBinOp(w http.ResponseWriter, r *http.Request) {
 		}
 	case opAcquireLease:
 		if ns, own, ttl := rd.Str(), rd.Str(), time.Duration(int64(rd.U64())); rd.Err == nil {
-			if authRoleFromContext(ctx) < roleReadWrite {
-				opErr = fmt.Errorf("%w: lease acquisition requires read-write token", coord.ErrForbidden)
-			} else if l, err := s.store.AcquireLease(ctx, ns, own, ttl); err == nil {
-				out.U8(errOK)
-				out.Lease(l)
-			} else {
-				opErr = err
+			if rd.Pos < len(rd.B) {
+				if ep := rd.Str(); rd.Err == nil && ep != "" {
+					if len(ep) > maxLeaseOwnerEndpointLen {
+						opErr = fmt.Errorf("%w: owner endpoint exceeds %d bytes", coord.ErrForbidden, maxLeaseOwnerEndpointLen)
+					} else {
+						ctx = coord.WithLeaseOwnerEndpoint(ctx, ep)
+					}
+				}
+			}
+			if rd.Err == nil && opErr == nil {
+				if authRoleFromContext(ctx) < roleReadWrite {
+					opErr = fmt.Errorf("%w: lease acquisition requires read-write token", coord.ErrForbidden)
+				} else if l, err := s.store.AcquireLease(ctx, ns, own, ttl); err == nil {
+					out.U8(errOK)
+					out.Lease(l)
+				} else {
+					opErr = err
+				}
 			}
 		}
 	case opRenewLease:
 		if ns, own, tok, ep, ttl := rd.Str(), rd.Str(), rd.Str(), int64(rd.U64()), time.Duration(int64(rd.U64())); rd.Err == nil {
-			if authRoleFromContext(ctx) < roleReadWrite {
-				opErr = fmt.Errorf("%w: lease renewal requires read-write token", coord.ErrForbidden)
-			} else if l, err := s.store.RenewLease(ctx, ns, own, tok, ep, ttl); err == nil {
-				out.U8(errOK)
-				out.Lease(l)
-			} else {
-				opErr = err
+			if rd.Pos < len(rd.B) {
+				if ownerEP := rd.Str(); rd.Err == nil && ownerEP != "" {
+					if len(ownerEP) > maxLeaseOwnerEndpointLen {
+						opErr = fmt.Errorf("%w: owner endpoint exceeds %d bytes", coord.ErrForbidden, maxLeaseOwnerEndpointLen)
+					} else {
+						ctx = coord.WithLeaseOwnerEndpoint(ctx, ownerEP)
+					}
+				}
+			}
+			if rd.Err == nil && opErr == nil {
+				if authRoleFromContext(ctx) < roleReadWrite {
+					opErr = fmt.Errorf("%w: lease renewal requires read-write token", coord.ErrForbidden)
+				} else if l, err := s.store.RenewLease(ctx, ns, own, tok, ep, ttl); err == nil {
+					out.U8(errOK)
+					out.Lease(l)
+				} else {
+					opErr = err
+				}
 			}
 		}
 	case opReleaseLease:
@@ -464,6 +505,9 @@ func (s *Server) handleBinOp(w http.ResponseWriter, r *http.Request) {
 			st, opErr = insp.Stats(ctx)
 		}
 		if opErr == nil {
+			if st.ClusterID == "" {
+				st.ClusterID = s.clusterID
+			}
 			out.U8(errOK)
 			out.U64(st.Revision)
 			out.U32(uint32(st.KeyCount))
@@ -474,6 +518,7 @@ func (s *Server) handleBinOp(w http.ResponseWriter, r *http.Request) {
 			out.U64(st.CASConflicts)
 			out.U64(st.FsyncTotal)
 			out.Str(st.StorageMode)
+			out.Str(st.ClusterID)
 		}
 	default:
 		http.Error(w, "unknown op", http.StatusBadRequest)
@@ -508,6 +553,15 @@ func (s *Server) handleBinOp(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	if rc, ok := s.store.(coord.ReadyChecker); ok {
+		if err := rc.Ready(r.Context()); err != nil {
+			if leaderEP, hasHint := coord.LeaderEndpointFromError(err); hasHint {
+				w.Header().Set("X-Coord-Leader", leaderEP)
+			}
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+	}
 	if insp, ok := s.store.(coord.Inspector); ok {
 		st, err := insp.Stats(r.Context())
 		if err != nil {
@@ -556,8 +610,13 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 	since, _ := strconv.ParseUint(r.URL.Query().Get("since"), 10, 64)
+	allowFollower := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("allow_follower")), "true") ||
+		strings.TrimSpace(r.URL.Query().Get("allow_follower")) == "1"
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	if allowFollower {
+		ctx = coord.WithAllowFollowerWatch(ctx)
+	}
 	// Capture a conservative lower-bound revision BEFORE subscribing when since==0
 	// so reconnecting clients can anchor their watch cursor without missing events.
 	var anchorRev uint64
@@ -607,8 +666,14 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case <-ticker.C:
-			if lc, ok := s.store.(interface{ Node() *coordraft.Node }); ok && !lc.Node().IsLeader() {
-				return
+			if lc, ok := s.store.(interface{ Node() *coordraft.Node }); ok {
+				if allowFollower {
+					if !lc.Node().HasFreshLeader() {
+						return
+					}
+				} else if !lc.Node().IsLeader() {
+					return
+				}
 			}
 			if !send(watchFrame{Heartbeat: true}) {
 				return

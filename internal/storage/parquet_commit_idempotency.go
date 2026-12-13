@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
@@ -11,8 +12,6 @@ import (
 	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/arrow/array"
 )
-
-const directCommitRecordCodecParquet = "direct-commit-record-arrow-parquet-v1"
 
 const (
 	directCommitRowMetadata        = "direct_commit_metadata"
@@ -168,13 +167,22 @@ func applyDirectCommitRow(record *DirectCommitRecord, build *commitBuild, row pa
 		if err != nil {
 			return err
 		}
-		record.Result.CommitSegments = setCommitSegmentRefAt(record.Result.CommitSegments, row.ParentOrdinal, CommitSegmentRef{
+		var segSize int64
+		if row.TargetID != "" {
+			parsedSize, parseErr := strconv.ParseInt(row.TargetID, 10, 64)
+			if parseErr != nil {
+				return fmt.Errorf("invalid commit segment size %q: %w", row.TargetID, parseErr)
+			}
+			segSize = parsedSize
+		}
+		record.Result.CommitSegments = setSliceAt(record.Result.CommitSegments, row.ParentOrdinal, CommitSegmentRef{
 			Key:          row.EntryKey,
 			Codec:        row.Action,
 			FirstVersion: row.VersionValue,
 			LastVersion:  row.FieldSource.Version,
 			Count:        row.SourcePriority,
 			ContentHash:  hash,
+			Size:         segSize,
 		})
 	case directCommitRowCommitKey:
 		value, err := codec.StringFromCommitValue(row.Value)
@@ -183,7 +191,7 @@ func applyDirectCommitRow(record *DirectCommitRecord, build *commitBuild, row pa
 		}
 		record.Result.CommitKeys = codec.SetStringAt(record.Result.CommitKeys, row.ParentOrdinal, value)
 	case directCommitRowSuppressed:
-		record.Result.Suppressed = setFieldConflictAt(record.Result.Suppressed, row.ParentOrdinal, graph.FieldConflict{
+		record.Result.Suppressed = setSliceAt(record.Result.Suppressed, row.ParentOrdinal, graph.FieldConflict{
 			ResourceType:     row.ComponentKind,
 			EntityID:         row.ID,
 			EdgeID:           row.TargetID,
@@ -202,7 +210,7 @@ func applyDirectCommitRow(record *DirectCommitRecord, build *commitBuild, row pa
 		if err != nil {
 			return err
 		}
-		record.Result.Suppressed = ensureFieldConflictLen(record.Result.Suppressed, row.ParentOrdinal)
+		record.Result.Suppressed = ensureSliceLen(record.Result.Suppressed, row.ParentOrdinal)
 		switch row.ComponentKind {
 		case directCommitValueExisting:
 			record.Result.Suppressed[row.ParentOrdinal].ExistingValue = value
@@ -212,7 +220,7 @@ func applyDirectCommitRow(record *DirectCommitRecord, build *commitBuild, row pa
 			return fmt.Errorf("unknown direct commit suppressed value role %q", row.ComponentKind)
 		}
 	case directCommitRowCanonicalEntity:
-		record.Result.CanonicalEntities = setEntityCanonicalizationAt(record.Result.CanonicalEntities, row.ParentOrdinal, graph.EntityCanonicalization{
+		record.Result.CanonicalEntities = setSliceAt(record.Result.CanonicalEntities, row.ParentOrdinal, graph.EntityCanonicalization{
 			CanonicalID: row.ID,
 			IncomingID:  row.ExternalID,
 			Kind:        row.KindName,
@@ -220,7 +228,7 @@ func applyDirectCommitRow(record *DirectCommitRecord, build *commitBuild, row pa
 			ExternalID:  row.SourceID,
 		})
 	case directCommitRowCanonicalEdge:
-		record.Result.CanonicalEdges = setEdgeCanonicalizationAt(record.Result.CanonicalEdges, row.ParentOrdinal, graph.EdgeCanonicalization{
+		record.Result.CanonicalEdges = setSliceAt(record.Result.CanonicalEdges, row.ParentOrdinal, graph.EdgeCanonicalization{
 			CanonicalID: row.ID,
 			IncomingID:  row.ExternalID,
 			Type:        row.TypeName,
@@ -285,11 +293,16 @@ func directCommitRecordRows(record DirectCommitRecord) ([]parquetCommitRow, erro
 		}
 	}
 	for i, ref := range record.Result.CommitSegments {
+		sizeStr := ""
+		if ref.Size > 0 {
+			sizeStr = strconv.FormatInt(ref.Size, 10)
+		}
 		rows = append(rows, parquetCommitRow{
 			Kind:           directCommitRowSegment,
 			ParentOrdinal:  i,
 			EntryKey:       ref.Key,
 			Action:         ref.Codec,
+			TargetID:       sizeStr,
 			VersionValue:   ref.FirstVersion,
 			SourcePriority: ref.Count,
 			Value:          codec.StringCommitValue(ref.ContentHash),
@@ -359,8 +372,26 @@ func directCommitRecordRows(record DirectCommitRecord) ([]parquetCommitRow, erro
 	return rows, nil
 }
 
+func canonicalizeDirectCommitRecord(record DirectCommitRecord) DirectCommitRecord {
+	record.StartedAt = record.StartedAt.UTC()
+	record.FinishedAt = record.FinishedAt.UTC()
+	record.Result.UpdatedAt = record.Result.UpdatedAt.UTC()
+	record.Request.Mutations = codec.MutationTimesUTC(record.Request.Mutations)
+	record.Request.IdempotencyKey = strings.TrimSpace(record.Request.IdempotencyKey)
+	if len(record.Result.CommitSegments) > 0 {
+		segs := append([]CommitSegmentRef(nil), record.Result.CommitSegments...)
+		for i := range segs {
+			if segs[i].Size < 0 {
+				segs[i].Size = 0
+			}
+		}
+		record.Result.CommitSegments = segs
+	}
+	return record
+}
+
 func normalizeDirectCommitRecordForParquet(record DirectCommitRecord) (DirectCommitRecord, string, error) {
-	payload, err := directCommitRecordPayloadJSON(record)
+	payload, err := json.Marshal(canonicalizeDirectCommitRecord(record))
 	if err != nil {
 		return DirectCommitRecord{}, "", err
 	}
@@ -368,52 +399,14 @@ func normalizeDirectCommitRecordForParquet(record DirectCommitRecord) (DirectCom
 	if err := json.Unmarshal(payload, &normalized); err != nil {
 		return DirectCommitRecord{}, "", err
 	}
-	hash, err := directCommitRecordPayloadHash(normalized)
+	hash, err := codec.HashJSON(canonicalizeDirectCommitRecord(normalized))
 	if err != nil {
 		return DirectCommitRecord{}, "", err
 	}
 	return normalized, hash, nil
 }
 
-func directCommitRecordPayloadHash(record DirectCommitRecord) (string, error) {
-	record.StartedAt = record.StartedAt.UTC()
-	record.FinishedAt = record.FinishedAt.UTC()
-	record.Result.UpdatedAt = record.Result.UpdatedAt.UTC()
-	record.Request.Mutations = codec.MutationTimesUTC(record.Request.Mutations)
-	record.Request.IdempotencyKey = strings.TrimSpace(record.Request.IdempotencyKey)
-	return codec.HashJSON(record)
-}
-
-func directCommitRecordPayloadJSON(record DirectCommitRecord) ([]byte, error) {
-	record.StartedAt = record.StartedAt.UTC()
-	record.FinishedAt = record.FinishedAt.UTC()
-	record.Result.UpdatedAt = record.Result.UpdatedAt.UTC()
-	record.Request.Mutations = codec.MutationTimesUTC(record.Request.Mutations)
-	record.Request.IdempotencyKey = strings.TrimSpace(record.Request.IdempotencyKey)
-	return json.Marshal(record)
-}
-
 func directCommitRecordContentHash(record DirectCommitRecord) (string, error) {
 	_, hash, err := normalizeDirectCommitRecordForParquet(record)
 	return hash, err
-}
-
-func setCommitSegmentRefAt(values []CommitSegmentRef, index int, value CommitSegmentRef) []CommitSegmentRef {
-	return setSliceAt(values, index, value)
-}
-
-func ensureFieldConflictLen(values []graph.FieldConflict, index int) []graph.FieldConflict {
-	return ensureSliceLen(values, index)
-}
-
-func setFieldConflictAt(values []graph.FieldConflict, index int, value graph.FieldConflict) []graph.FieldConflict {
-	return setSliceAt(values, index, value)
-}
-
-func setEntityCanonicalizationAt(values []graph.EntityCanonicalization, index int, value graph.EntityCanonicalization) []graph.EntityCanonicalization {
-	return setSliceAt(values, index, value)
-}
-
-func setEdgeCanonicalizationAt(values []graph.EdgeCanonicalization, index int, value graph.EdgeCanonicalization) []graph.EdgeCanonicalization {
-	return setSliceAt(values, index, value)
 }

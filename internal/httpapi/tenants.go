@@ -509,6 +509,13 @@ func (s *Server) tenantLifecycle(w http.ResponseWriter, r *http.Request) {
 			}
 			s.cloneTenant(w, r)
 			return
+		case "branch-at":
+			if r.Method != http.MethodPost {
+				writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+			s.branchTenantAt(w, r)
+			return
 		case "backup":
 			if r.Method != http.MethodPost {
 				writeError(w, http.StatusMethodNotAllowed, "method not allowed")

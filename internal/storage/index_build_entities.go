@@ -226,11 +226,3 @@ func (s *TenantStore) entityIDFromRecordKey(tenantID string, key string) (string
 	}
 	return id, true, nil
 }
-
-func entityPageCounts(g *graph.Graph) map[string]int {
-	pages := map[string]int{}
-	for _, entity := range g.Entities.All() {
-		pages[entityShardID(entity.ID)]++
-	}
-	return pages
-}

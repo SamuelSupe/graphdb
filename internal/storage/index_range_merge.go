@@ -99,6 +99,7 @@ func (s *TenantStore) mergeEntityRanges(ctx context.Context, tenant string, vers
 			return IndexObject{}, false, err
 		}
 		left.Entities = append(append([]graph.Entity(nil), left.Entities...), right.Entities...)
+		left.hashCanonical = left.hashCanonical && right.hashCanonical
 		left.pageRole = a.Role
 		left.Version = version
 		parts, err := prepareBoundedEntityPages(ctx, tenant, []EntityPageData{left})
@@ -163,6 +164,7 @@ func (s *TenantStore) mergeEdgeRanges(ctx context.Context, tenant string, versio
 			return IndexObject{}, false, err
 		}
 		left.Edges = append(append([]graph.Edge(nil), left.Edges...), right.Edges...)
+		left.hashCanonical = left.hashCanonical && right.hashCanonical
 		left.pageRole = a.Role
 		left.Version = version
 		left.reverse = reverse
