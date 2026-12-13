@@ -1546,9 +1546,20 @@ func TestIngestCollectorStatusCASRetryPreservesConcurrentTotals(t *testing.T) {
 }
 
 func TestLoadIngestRecordProbesCompatibilityKeysConcurrently(t *testing.T) {
+	t.Run("distinct keys", func(t *testing.T) {
+		testIngestRecordProbes(t, "idempotency-a", "")
+	})
+	t.Run("shared batch and idempotency key", func(t *testing.T) {
+		testIngestRecordProbes(t, "batch-a", "test/tenants/tenant-a/ingest/")
+	})
+}
+
+func testIngestRecordProbes(t *testing.T, idempotencyKey, blockPrefix string) {
+	t.Helper()
 	release := make(chan struct{})
 	objects := &blockingCompatibilityProbeStore{
 		ObjectStore: NewMemoryStore(),
+		blockPrefix: blockPrefix,
 		started:     make(chan string, 6),
 		release:     release,
 	}
@@ -1569,7 +1580,7 @@ func TestLoadIngestRecordProbesCompatibilityKeysConcurrently(t *testing.T) {
 			Source:         "loadtest",
 			CollectorID:    "collector-a",
 			BatchID:        "batch-a",
-			IdempotencyKey: "idempotency-a",
+			IdempotencyKey: idempotencyKey,
 		})
 		if err == nil && found {
 			err = errors.New("unexpected ingest record")
@@ -1587,6 +1598,45 @@ func TestLoadIngestRecordProbesCompatibilityKeysConcurrently(t *testing.T) {
 	close(release)
 	if err := <-done; err != nil {
 		t.Fatalf("load ingest record: %v", err)
+	}
+}
+
+func TestIngestDurableBatchOverlapsReceiptChecksAndPreservesOrder(t *testing.T) {
+	release := make(chan struct{})
+	objects := &blockingCompatibilityProbeStore{
+		ObjectStore: NewMemoryStore(), started: make(chan string, 2), release: release,
+		blockPrefix: "test/tenants/tenant-a/ingest/agent/batches/collector-a/",
+	}
+	store := NewTenantStore(objects, "test")
+	defer store.StopBackground()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	entries := []IngestBatchEntry{
+		{Request: ingestEntityRequest("batch-1", "host:1")},
+		{Request: ingestEntityRequest("batch-2", "host:2")},
+	}
+	done := make(chan error, 1)
+	go func() {
+		results, err := store.IngestDurableBatch(ctx, "tenant-a", entries)
+		if err == nil && (len(results) != 2 || results[0].Version != 1 || results[1].Version != 2) {
+			err = fmt.Errorf("unexpected WAL order: %+v", results)
+		}
+		done <- err
+	}()
+	keys := make(map[string]bool)
+	for len(keys) < len(entries) {
+		select {
+		case key := <-objects.started:
+			keys[key] = true
+		case err := <-done:
+			t.Fatalf("batch ended before receipt checks overlapped: %v", err)
+		case <-ctx.Done():
+			t.Fatalf("receipt probes serialized: %v", keys)
+		}
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1690,18 +1740,23 @@ func TestSaveIngestBatchCanonicalizesReplayBeforePersisting(t *testing.T) {
 
 type blockingCompatibilityProbeStore struct {
 	ObjectStore
-	mu      sync.Mutex
-	calls   int
-	started chan string
-	release chan struct{}
+	blockPrefix string
+	mu          sync.Mutex
+	calls       int
+	started     chan string
+	release     chan struct{}
 }
 
 func (s *blockingCompatibilityProbeStore) Head(ctx context.Context, key string) (ObjectMeta, error) {
+	if s.blockPrefix != "" && !strings.HasPrefix(key, s.blockPrefix) {
+		_, meta, err := s.ObjectStore.GetWithMeta(ctx, key)
+		return meta, err
+	}
 	s.mu.Lock()
 	s.calls++
 	call := s.calls
 	s.mu.Unlock()
-	if call == 1 {
+	if s.blockPrefix == "" && call == 1 {
 		return ObjectMeta{Key: key}, ErrNotFound
 	}
 	select {

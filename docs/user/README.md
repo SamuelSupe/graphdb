@@ -1,4 +1,4 @@
-# GGraphDB 3.1.0 user guide
+# GGraphDB 3.1.1 user guide
 
 [简体中文](README.zh-CN.md) · [OpenAPI](../openapi.yaml) · [Version compatibility](../naming-and-compatibility.md)
 
@@ -88,4 +88,4 @@ and do not apply a cloud provider's prices.
 
 The [2.8.1 user guide](https://github.com/SamuelSupe/graphdb/blob/v2.8.1/docs/user/README.md)
 preserves the local-disk, replica and router workflows. Pages marked 2.x
-are historical references. Use the 3.1.0 guides above for this branch.
+are historical references. Use the 3.1.1 guides above for this branch.

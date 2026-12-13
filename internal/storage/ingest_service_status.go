@@ -13,18 +13,6 @@ import (
 // WaitCommitted skips the normal batching delay through this acceptance.
 // Earlier batches still run first, and a failed attempt keeps its retry delay.
 func (s *IngestService) WaitCommitted(ctx context.Context, acceptance IngestAcceptance) (IngestResult, error) {
-	if pending := acceptance.pending; pending != nil {
-		select {
-		case <-acceptance.completion:
-		default:
-			select {
-			case s.forceCh <- ingestForceRequest{tenantID: pending.envelope.TenantID, throughLSN: acceptance.acceptedLSN, pending: pending}:
-			case <-acceptance.completion:
-			case <-ctx.Done():
-			case <-s.runCtx.Done():
-			}
-		}
-	}
 	return s.Wait(ctx, acceptance)
 }
 
@@ -57,10 +45,8 @@ func (s *IngestService) Wait(ctx context.Context, acceptance IngestAcceptance) (
 	if acceptance.completion == nil || pending == nil || pending.envelope.RecordID != acceptance.recordID {
 		return IngestResult{}, fmt.Errorf("invalid ingest acceptance")
 	}
-	// A synchronous caller needs this durable request published now, rather
-	// than after the ordinary batching interval. The scheduler coalesces this
-	// watermark with other requests and still serializes each tenant's flushes.
-	// Completed outcomes must remain readable even after the service stops.
+	// Target the acceptance itself. A tenant-wide wake while this record is
+	// already in flight would also force the next, unrelated queue to flush.
 	select {
 	case <-acceptance.completion:
 	default:
@@ -71,7 +57,7 @@ func (s *IngestService) Wait(ctx context.Context, acceptance IngestAcceptance) (
 		)
 		select {
 		case <-acceptance.completion:
-		case s.forceCh <- ingestForceRequest{tenantID: pending.envelope.TenantID, throughLSN: pending.acceptedLSN, flushOnly: true}:
+		case s.forceCh <- ingestForceRequest{tenantID: pending.envelope.TenantID, throughLSN: pending.acceptedLSN, pending: pending}:
 		case <-ctx.Done():
 			err = ctx.Err()
 		case <-s.runCtx.Done():

@@ -1,6 +1,6 @@
-# GGraphDB 3.1.0 文档
+# GGraphDB 3.1.1 文档
 
-[English](README.md) · [项目首页](../README.zh-CN.md) · [发布说明](../release/object-storage.md) · [下载 v3.1.0](https://github.com/SamuelSupe/graphdb/releases/tag/v3.1.0)
+[English](README.md) · [项目首页](../README.zh-CN.md) · [发布说明](../release/object-storage.md) · [下载 v3.1.1](https://github.com/SamuelSupe/graphdb/releases/tag/v3.1.1)
 
 ## 按任务查阅
 

@@ -1,13 +1,13 @@
 # GGraphDB versions and compatibility
 
-[简体中文](naming-and-compatibility.zh-CN.md) · [Deployment and upgrades](user/release-deployment.md) · [3.1.0 release](https://github.com/SamuelSupe/graphdb/releases/tag/v3.1.0)
+[简体中文](naming-and-compatibility.zh-CN.md) · [Deployment and upgrades](user/release-deployment.md) · [3.1.1 release](https://github.com/SamuelSupe/graphdb/releases/tag/v3.1.1)
 
 ## Version identifiers
 
 | Identifier | Object-storage edition |
 | --- | --- |
-| Git branch and release tag | `3.0` and `v3.1.0` |
-| Product, Go SDK, Python SDK and OpenAPI version | `3.1.0` |
+| Git branch and release tag | `3.0` and `v3.1.1` |
+| Product, Go SDK, Python SDK and OpenAPI version | `3.1.1` |
 | Go module | `github.com/SamuelSupe/graphdb/v3` |
 | Go SDK import | `github.com/SamuelSupe/graphdb/v3/sdk/go/graphdb` |
 | HTTP API namespace | `/v1/...` |
@@ -23,7 +23,7 @@ versions. A shared API path or digest format does not imply storage compatibilit
   is for disposable tests. The default `s3cas` coordinator relies on conditional
   object writes. The `embedded` and `remote` modes can also have persistent
   coordinator state outside the graph objects.
-- **From 3.0.0.** Plan a maintenance window. Drain pending WAL batches and
+- **From 3.0.0 or 3.1.0.** Plan a maintenance window. Drain pending WAL batches and
   back up the complete prefix and coordinator state. Preserve writer IDs,
   WAL shard counts and coordinator membership. Follow the
   [upgrade and recovery procedure](user/release-deployment.md#upgrade-and-recovery)

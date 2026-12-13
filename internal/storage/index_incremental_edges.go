@@ -58,6 +58,7 @@ func (s *TenantStore) buildIncrementalEdgeShardsFor(ctx context.Context, tenantI
 	replacements := map[string]EdgeShard{}
 	removed := map[string]bool{}
 	var shards []EdgeShardData
+	remainingRows := after.Edges.Len()
 	for _, key := range sortedStringKeys(changed) {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
@@ -65,24 +66,13 @@ func (s *TenantStore) buildIncrementalEdgeShardsFor(ctx context.Context, tenantI
 		relationType, shardID := splitShard(key)
 		old, exists := previousByKey[key]
 		ranged := hasIndexRanges(old.Objects)
-		objects := old.Objects
-		if ranged {
-			if err := validateRangeObjects(objects, old.EdgeCount, old.ContentHash); err != nil {
-				return nil, nil, err
-			}
-		} else {
-			objects = []IndexObject{{}}
-		}
-		byRange := map[int][]string{}
-		for id := range changed[key] {
-			n := 0
-			if ranged {
-				n = rangeObjectIndex(objects, id)
-			}
-			byRange[n] = append(byRange[n], id)
-		}
 		if !ranged && !s.WriteIndexRangePages && len(shardID) == 2 {
+			// A stale catalog must not multiply the graph-wide allocation
+			// budget across changed shards. Each edge belongs to one shard.
+			capacity := max(0, min(old.EdgeCount, remainingRows, indexPackTargetRows))
+			remainingRows -= capacity
 			shard := EdgeShardData{
+				Edges:         make([]graph.Edge, 0, capacity),
 				LayoutVersion: CurrentObjectLayoutVersion,
 				TenantID:      tenantID,
 				RelationType:  relationType,
@@ -112,6 +102,22 @@ func (s *TenantStore) buildIncrementalEdgeShardsFor(ctx context.Context, tenantI
 			shards = append(shards, shard)
 			replacements[key] = nextSpec
 			continue
+		}
+		objects := old.Objects
+		if ranged {
+			if err := validateRangeObjects(objects, old.EdgeCount, old.ContentHash); err != nil {
+				return nil, nil, err
+			}
+		} else {
+			objects = []IndexObject{{}}
+		}
+		byRange := map[int][]string{}
+		for id := range changed[key] {
+			n := 0
+			if ranged {
+				n = rangeObjectIndex(objects, id)
+			}
+			byRange[n] = append(byRange[n], id)
 		}
 		var nextObjects []IndexObject
 		shrank := map[string]bool{}
@@ -162,6 +168,7 @@ func (s *TenantStore) buildIncrementalEdgeShardsFor(ctx context.Context, tenantI
 			if ranged {
 				shard.pageRole = object.Role
 			}
+			shard.Edges = make([]graph.Edge, 0, len(rows))
 			for _, edge := range rows {
 				shard.Edges = append(shard.Edges, edge)
 				shard.hashCanonical = shard.hashCanonical && graphEdgeHashCanonical(edge)

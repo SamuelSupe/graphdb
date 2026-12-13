@@ -499,6 +499,18 @@ func (c *ImmutableBlockCache) PutObjectWithETag(key string, data []byte, etag st
 	c.put(immCacheKey{kind: immKindObject, objectKey: key}, cleanS3ETag(etag), data)
 }
 
+// Invalidate all ranges even when the page body is not admitted on write.
+// A repair can replace an object at an existing versioned key.
+func (c *ImmutableBlockCache) afterConditionalPut(ctx context.Context, key string, data []byte, etag string) {
+	if c == nil || !isImmutableDataPlaneKey(key) {
+		return
+	}
+	c.InvalidateKey(key)
+	if !isIndexPageWrite(ctx, key) {
+		c.PutObjectWithETag(key, data, etag)
+	}
+}
+
 func (c *ImmutableBlockCache) GetBlock(key string, blockIdx, blockBytes int64) ([]byte, bool) {
 	data, _, ok := c.GetBlockWithETag(key, blockIdx, blockBytes)
 	return data, ok
@@ -883,9 +895,8 @@ func (s *ImmutableCacheObjectStore) Put(ctx context.Context, key string, data []
 
 func (s *ImmutableCacheObjectStore) PutConditional(ctx context.Context, key string, data []byte, condition PutCondition) (ObjectMeta, error) {
 	meta, err := s.Inner.PutConditional(ctx, key, data, condition)
-	if err == nil && s.Cache != nil && isImmutableDataPlaneKey(key) {
-		s.Cache.InvalidateKey(key)
-		s.Cache.PutObjectWithETag(key, data, meta.ETag)
+	if err == nil {
+		s.Cache.afterConditionalPut(ctx, key, data, meta.ETag)
 	}
 	return meta, err
 }

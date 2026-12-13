@@ -332,10 +332,7 @@ func (s *S3Store) PutConditional(ctx context.Context, key string, data []byte, c
 			}
 			meta = headMeta
 		}
-		if s.blockCache != nil && isImmutableDataPlaneKey(key) {
-			s.blockCache.InvalidateKey(key)
-			s.blockCache.PutObjectWithETag(key, data, meta.ETag)
-		}
+		s.blockCache.afterConditionalPut(ctx, key, data, meta.ETag)
 		return meta, nil
 	}
 	if condition.IfNoneMatch && condition.IfMatch != "" {
@@ -393,10 +390,7 @@ func (s *S3Store) PutConditional(ctx context.Context, key string, data []byte, c
 		}
 		meta = headMeta
 	}
-	if s.blockCache != nil && isImmutableDataPlaneKey(key) {
-		s.blockCache.InvalidateKey(key)
-		s.blockCache.PutObjectWithETag(key, data, meta.ETag)
-	}
+	s.blockCache.afterConditionalPut(ctx, key, data, meta.ETag)
 	return meta, nil
 }
 

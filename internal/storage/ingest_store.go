@@ -63,6 +63,39 @@ func (s *TenantStore) GetIngestBatch(ctx context.Context, tenantID string, sourc
 }
 
 func (s *TenantStore) loadIngestRecord(ctx context.Context, tenantID string, request IngestRequest) (IngestBatchRecord, bool, error) {
+	return s.loadIngestRecordWithProbeLimit(ctx, tenantID, request, ingestRecordProbeConcurrency)
+}
+
+type ingestRecordLookup struct {
+	record IngestBatchRecord
+	found  bool
+	err    error
+}
+
+// Receipt reads are independent until publication. Keep at most one window of
+// decoded records live and share its I/O budget with the legacy-key probes.
+// Callers consume errors, repair replays and build commits in WAL order.
+func (s *TenantStore) lookupIngestReceipts(ctx context.Context, tenantID string, entries []IngestBatchEntry) []ingestRecordLookup {
+	count := min(len(entries), ingestRecordProbeConcurrency)
+	lookups := make([]ingestRecordLookup, count)
+	if count == 1 {
+		lookups[0].record, lookups[0].found, lookups[0].err = s.loadIngestRecord(ctx, tenantID, entries[0].Request)
+		return lookups
+	}
+	var group sync.WaitGroup
+	for i := range count {
+		group.Go(func() {
+			result := &lookups[i]
+			result.record, result.found, result.err = s.loadIngestRecordWithProbeLimit(
+				ctx, tenantID, entries[i].Request, ingestRecordProbeConcurrency/count,
+			)
+		})
+	}
+	group.Wait()
+	return lookups
+}
+
+func (s *TenantStore) loadIngestRecordWithProbeLimit(ctx context.Context, tenantID string, request IngestRequest, limit int) (IngestBatchRecord, bool, error) {
 	candidates := make([]ingestRecordLookupCandidate, 0, 6)
 	if request.IdempotencyKey != "" {
 		candidates = append(candidates,
@@ -102,17 +135,19 @@ func (s *TenantStore) loadIngestRecord(ctx context.Context, tenantID string, req
 		return IngestBatchRecord{}, false, nil
 	}
 
-	record, ok, err := s.loadIngestRecordCandidate(
-		ctx, tenantID, candidates[0], request, false,
-	)
-	if err != nil || ok || len(candidates) == 1 {
-		return record, ok, err
+	// When both keys coincide, saveIngestBatchRecord stores only the batch
+	// object. Probe the usually absent idempotency key alongside the other
+	// keys, but still resolve any pre-existing alias first. A distinct primary
+	// keeps its single-key replay fast path.
+	if request.IdempotencyKey == "" || request.IdempotencyKey != request.BatchID || limit == 1 {
+		record, ok, err := s.loadIngestRecordCandidate(ctx, tenantID, candidates[0], request, false)
+		if err != nil || ok {
+			return record, ok, err
+		}
+		candidates = candidates[1:]
 	}
-
-	// Keep the current-format primary lookup latency unchanged for replays.
-	// Only the independent compatibility fallbacks are probed concurrently.
-	probes := s.probeIngestRecordKeys(ctx, candidates[1:])
-	for i, candidate := range candidates[1:] {
+	probes := s.probeIngestRecordKeys(ctx, candidates, limit)
+	for i, candidate := range candidates {
 		probe := probes[i]
 		if probe.err != nil {
 			return IngestBatchRecord{}, false, probe.err
@@ -130,15 +165,21 @@ func (s *TenantStore) loadIngestRecord(ctx context.Context, tenantID string, req
 	return IngestBatchRecord{}, false, nil
 }
 
-func (s *TenantStore) probeIngestRecordKeys(ctx context.Context, candidates []ingestRecordLookupCandidate) []ingestRecordKeyProbe {
+func (s *TenantStore) probeIngestRecordKeys(ctx context.Context, candidates []ingestRecordLookupCandidate, limit int) []ingestRecordKeyProbe {
 	probes := make([]ingestRecordKeyProbe, len(candidates))
+	workers := min(limit, len(candidates))
+	if workers <= 1 {
+		for i, candidate := range candidates {
+			probes[i].mayExist, probes[i].err = s.objectKeyMayExist(ctx, candidate.key)
+		}
+		return probes
+	}
 	jobs := make(chan int, len(candidates))
 	for i := range candidates {
 		jobs <- i
 	}
 	close(jobs)
 
-	workers := min(ingestRecordProbeConcurrency, len(candidates))
 	var wait sync.WaitGroup
 	wait.Add(workers)
 	for range workers {

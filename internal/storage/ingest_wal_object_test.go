@@ -1,14 +1,161 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
+
+func TestObjectIngestWALSerialAcceptRechecksCoalescingAfterIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := DefaultIngestWALConfig("serial-accept")
+		cfg.Objects = NewMemoryStore()
+		wal, err := openIngestWAL(cfg, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wal.Close()
+		accept := func(id string) {
+			t.Helper()
+			res, err := wal.Append(context.Background(), IngestWALAccepted, []byte(fmt.Sprintf(`{"record_id":%q}`, id)))
+			if err != nil || !res.Durable {
+				t.Errorf("accept %s: %+v, %v", id, res, err)
+			}
+		}
+		accept("first")
+		now := time.Now()
+		accept("second")
+		if delay := time.Since(now); delay != 0 {
+			t.Fatalf("serial accept incurred a %v timer delay", delay)
+		}
+		time.Sleep(cfg.FsyncInterval)
+		go accept("third")
+		synctest.Wait()
+		accept("fourth")
+		synctest.Wait()
+		segments, err := cfg.Objects.List(context.Background(), wal.streamPrefix+"/segments/")
+		if err != nil || len(segments) != 3 {
+			t.Fatalf("after an idle gap concurrent accepts should share a PUT, segments=%d, err=%v", len(segments), err)
+		}
+	})
+}
+
+func TestObjectIngestWALCheckpointPreservesPreparedFieldsAfterPartialRetirement(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultIngestWALConfig("prepared-checkpoint")
+	cfg.Objects = NewMemoryStore()
+	cfg.FsyncInterval = 0
+	wal, err := openIngestWAL(cfg, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wal.Close()
+	service := &IngestService{wal: wal, activeByStatus: make(map[string]*ingestPending)}
+	var items []*ingestPending
+	var plans []*IngestPreparedRequest
+	for _, id := range []string{"retired", "live"} {
+		pending := &ingestPending{envelope: walIngestEnvelope{
+			RecordID: id, TenantID: "tenant", Request: IngestRequest{BatchID: id},
+		}}
+		service.activeByStatus[ingestStatusKey("tenant", "", "", id)] = pending
+		payload, err := json.Marshal(pending.envelope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := wal.Append(ctx, IngestWALAccepted, payload); err != nil {
+			t.Fatal(err)
+		}
+		clear(payload) // The public API cannot retain its caller's buffer.
+		items = append(items, pending)
+		plans = append(plans, &IngestPreparedRequest{
+			FlushID: "flush",
+			Commit: &graph.Commit{Mutations: graph.Mutations{UpsertEntities: []graph.Entity{{
+				ID: id, Kind: "host", Fields: graph.Fields{"counter": int64(1<<53 + 1)},
+			}}}},
+		})
+	}
+	if err := service.appendPreparedBatchState(ctx, items, plans); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wal.Append(ctx, IngestWALFinalized, []byte(`{"record_id":"retired"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := wal.prune(ctx, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	want, err := json.Marshal(walPreparedBatchEnvelope{Items: []walPreparedEnvelope{{RecordID: "live", Prepared: plans[1]}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var accepted, prepared int
+	_, _, found, err := decodeObjectWALKey(ctx, cfg.Objects, wal.checkpointKey, func(rec IngestWALRecord) error {
+		switch rec.Type {
+		case IngestWALAccepted:
+			accepted++
+			var env walIngestEnvelope
+			if err := json.Unmarshal(rec.Payload, &env); err != nil || env.RecordID != "live" || rec.LSN != 2 {
+				t.Fatalf("accepted record mismatch at %d: %s", rec.LSN, rec.Payload)
+			}
+		case IngestWALPrepared:
+			prepared++
+			if rec.LSN != 3 || !bytes.Equal(rec.Payload, want) {
+				t.Fatalf("checkpoint changed the surviving prepared plan at %d: %s, want %s", rec.LSN, rec.Payload, want)
+			}
+		}
+		return nil
+	})
+	if err != nil || !found || accepted != 1 || prepared != 1 {
+		t.Fatalf("checkpoint found=%v accepted=%d prepared=%d err=%v", found, accepted, prepared, err)
+	}
+}
+
+func TestObjectIngestWALCompletedControlBatchDoesNotWaitForNewWriters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		cfg := DefaultIngestWALConfig("control-batch")
+		cfg.Objects = NewMemoryStore()
+		wal, err := openIngestWAL(cfg, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wal.Close()
+		records := []ingestWALBatchRecord{
+			{kind: IngestWALFinalized, id: "one", payload: []byte(`{"record_id":"one"}`)},
+			{kind: IngestWALFailed, id: "two", payload: []byte(`{"record_id":"two"}`)},
+		}
+		for i, rec := range records {
+			res, err := wal.Append(ctx, IngestWALAccepted, rec.payload)
+			if err != nil || !res.Durable || res.LSN != uint64(i+1) {
+				t.Fatalf("accepted: %+v, %v", res, err)
+			}
+		}
+		start := time.Now()
+		responses := wal.appendBatch(ctx, records)
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("complete terminal group incurred a %v timer delay", elapsed)
+		}
+		for i, resp := range responses {
+			if resp.err != nil || !resp.result.Durable || resp.result.LSN != uint64(3+i) {
+				t.Fatalf("terminal: %+v", resp)
+			}
+		}
+		start = time.Now()
+		if res, err := wal.Append(ctx, IngestWALAccepted, records[0].payload); err != nil || !res.Durable {
+			t.Fatalf("next acceptance: %+v, %v", res, err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Millisecond {
+			t.Fatalf("terminal frames counted as concurrent writers: waited %v", elapsed)
+		}
+	})
+}
 
 func TestObjectIngestWALGroupCommitCoalescesConcurrentBatchesOnS3(t *testing.T) {
 	ctx := context.Background()

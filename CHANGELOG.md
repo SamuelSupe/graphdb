@@ -3,6 +3,17 @@
 All notable GGraphDB changes are recorded here. Versions follow semantic
 versioning; release tags and binaries expose the exact build commit and date.
 
+## Unreleased
+
+## [3.1.1] - 2026-12-13
+
+- Reuse the verified graph version while its manifest bytes remain in the writer object cache. Avoid a duplicate tenant-generation read on normal entity and edge pages. Reuse pooled Arrow buffers when writing entity indexes.
+- Overlap independent receipt checks within the existing four-probe budget. Complete WAL control groups without waiting for more client traffic. Serialize local WAL flushes and orphan recovery for the same tenant through receipt persistence to prevent duplicate publication during replay.
+- Reuse encoded WAL plans and preserve their JSON numbers during partial checkpoint rewrites. Avoid an extra batching delay for consecutive serial accepts. Scope synchronous flush requests to the accepted record and reuse one relation schema per publication.
+- Admit newly created entity and edge index pages to the byte caches on first read. Keep repaired pages warm and reduce temporary allocations for incremental page updates and packed index writes.
+- Retry a conflicted S3 writer lease release once after an unacknowledged renewal, only if the tenant, owner, token and epoch still match.
+- See the [design and validation notes](docs/object-storage-read-wal.zh-CN.md) for the workload, consistency checks and tuning constraints.
+
 ## [3.1.0] - 2026-12-13
 
 The [object-storage release](release/object-storage.md) is published from branch `3.0`.

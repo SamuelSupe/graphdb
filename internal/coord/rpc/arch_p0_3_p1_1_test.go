@@ -128,15 +128,30 @@ func TestArch_P0_3_P1_1_ChunkedSnapshotConfChangeLearnerAndFollowerWatch(t *test
 
 	// 1. Write 25 sizable keys (> SnapshotThreshold=12) so Leader compacts into a multi-kilobyte snapshot!
 	bigPayload := bytes.Repeat([]byte("snapshot-stream-payload-"), 128) // ~3 KiB each -> > 6 chunks at 512B/chunk!
+	var lastWrite coord.Entry
 	for i := 0; i < 25; i++ {
 		key := fmt.Sprintf("/kv/k-%03d", i)
-		if _, err := cli.CompareAndSwap(ctx, key, bigPayload, 0, coord.CASCondition{}); err != nil {
+		lastWrite, err = cli.CompareAndSwap(ctx, key, bigPayload, 0, coord.CASCondition{})
+		if err != nil {
 			t.Fatalf("CAS %s: %v", key, err)
 		}
 	}
 
 	// 2. Follower Watch Fanout: subscribe directly to a Follower endpoint with AllowFollowerWatch!
 	followerIdx := (leaderIdx + 1) % 3
+	// A quorum commit can leave this follower installing a snapshot. Restore
+	// closes existing watches, so wait for local application before subscribing.
+	follower := members[followerIdx]
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		applied, err := follower.store.Engine().Get(ctx, lastWrite.Key)
+		if err == nil && applied.Revision == lastWrite.Revision {
+			break
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			t.Fatalf("follower %s did not apply %q at revision %d: got revision %d, err=%v", follower.id, lastWrite.Key, lastWrite.Revision, applied.Revision, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	followerCli, err := coordrpc.NewClient(coordrpc.ClientConfig{
 		Endpoints: []string{muxes[followerIdx].URL},
 		AuthToken: token,
@@ -159,7 +174,10 @@ func TestArch_P0_3_P1_1_ChunkedSnapshotConfChangeLearnerAndFollowerWatch(t *test
 		t.Fatalf("CAS watch-test: %v", err)
 	}
 	select {
-	case ev := <-watchCh:
+	case ev, ok := <-watchCh:
+		if !ok {
+			t.Fatalf("follower %s watch closed before revision %d", follower.id, ent.Revision)
+		}
 		if ev.Type != coord.WatchEventPut || ev.Entry.Key != "/kv/watch-test/a" || string(ev.Entry.Value) != "hello-follower" || ev.Revision != ent.Revision {
 			t.Fatalf("unexpected follower watch event: %+v (want rev=%d)", ev, ent.Revision)
 		}

@@ -9,8 +9,15 @@ import (
 
 func (s *TenantStore) prepareRelationSchemaMutations(ctx context.Context, tenantID string, mutations graph.Mutations) (graph.Mutations, RelationSchemaCatalog, ObjectMeta, error) {
 	catalog, meta, err := s.getRelationSchemaCatalogWithMeta(ctx, tenantID)
-	if err != nil || len(catalog.RelationSchemas) == 0 {
+	if err != nil {
 		return mutations, catalog, meta, err
+	}
+	return applyRelationSchemaDefaults(mutations, catalog), catalog, meta, nil
+}
+
+func applyRelationSchemaDefaults(mutations graph.Mutations, catalog RelationSchemaCatalog) graph.Mutations {
+	if len(catalog.RelationSchemas) == 0 {
+		return mutations
 	}
 	mutations.UpsertEdges = append([]graph.Edge(nil), mutations.UpsertEdges...)
 	for i, edge := range mutations.UpsertEdges {
@@ -22,7 +29,7 @@ func (s *TenantStore) prepareRelationSchemaMutations(ctx context.Context, tenant
 		edge.Fields = graph.ApplyPropertyDefaults(edge.Fields, schema.Fields)
 		mutations.UpsertEdges[i] = edge
 	}
-	return mutations, catalog, meta, nil
+	return mutations
 }
 
 func (s *TenantStore) advanceRelationSchemaValidation(ctx context.Context, tenantID string, catalog RelationSchemaCatalog, meta ObjectMeta, graphVersion int64) error {

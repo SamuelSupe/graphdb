@@ -62,6 +62,9 @@ func (s *TenantStore) readManifest(ctx context.Context, tenantID string, allowMi
 	if manifest.TenantID != tenantID {
 		return Manifest{}, ObjectMeta{}, fmt.Errorf("manifest tenant mismatch: key tenant %q contains tenant %q", tenantID, manifest.TenantID)
 	}
+	if cache, ok := objects.(*WriterObjectCache); ok {
+		cache.rememberManifestVersion(key, data, manifest)
+	}
 	return manifest, meta, nil
 }
 

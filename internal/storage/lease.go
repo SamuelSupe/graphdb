@@ -384,7 +384,15 @@ func (s *TenantStore) releaseSingleWriterLease(ctx context.Context, tenantID str
 	retired.OwnerEndpoint = ""
 	retired.ExpiresAt = now.Add(-time.Nanosecond)
 	retired.UpdatedAt = now
-	_, _ = s.putLease(ctx, s.writerLeaseKey(tenantID), retired, meta)
+	key := s.writerLeaseKey(tenantID)
+	if _, err := s.putLease(ctx, key, retired, meta); errors.Is(err, ErrConflict) {
+		// Shutdown may cancel a renewal after S3 accepted it but before its
+		// ETag reached the cache. Retry once, only for the same fenced lease.
+		latest, current, err := readWriterLeaseObject(ctx, unwrapWriterObjectCache(s.Objects), key)
+		if err == nil && current.Exists && current.ETag != "" && latest.TenantID == tenantID && writerLeaseMatchesFence(latest, expected) {
+			_, _ = s.putLease(ctx, key, retired, current)
+		}
+	}
 	s.evictCachedWriterLeaseIfMatches(tenantID, expected)
 }
 
@@ -524,14 +532,7 @@ func (s *TenantStore) getWriterLease(ctx context.Context, tenantID string, key s
 			return cached, current, nil
 		}
 	}
-	data, meta, err := rawObjects.GetWithMeta(ctx, key)
-	if err != nil {
-		return WriterLease{}, meta, err
-	}
-	if !isParquetBytes(data) {
-		return WriterLease{}, meta, fmt.Errorf("unsupported writer lease: only parquet leases are readable")
-	}
-	lease, err := decodeParquetWriterLease(ctx, data)
+	lease, meta, err := readWriterLeaseObject(ctx, rawObjects, key)
 	if err != nil {
 		return WriterLease{}, meta, err
 	}
@@ -542,6 +543,18 @@ func (s *TenantStore) getWriterLease(ctx context.Context, tenantID string, key s
 		lease.TenantID = tenantID
 	}
 	return lease, meta, nil
+}
+
+func readWriterLeaseObject(ctx context.Context, objects ObjectStore, key string) (WriterLease, ObjectMeta, error) {
+	data, meta, err := objects.GetWithMeta(ctx, key)
+	if err != nil {
+		return WriterLease{}, meta, err
+	}
+	if !isParquetBytes(data) {
+		return WriterLease{}, meta, fmt.Errorf("unsupported writer lease: only parquet leases are readable")
+	}
+	lease, err := decodeParquetWriterLease(ctx, data)
+	return lease, meta, err
 }
 
 func (s *TenantStore) putLease(ctx context.Context, key string, lease WriterLease, meta ObjectMeta) (ObjectMeta, error) {

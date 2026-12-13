@@ -108,7 +108,7 @@ func (s *TenantStore) putParquetEdgeShardObject(ctx context.Context, key string,
 			return err
 		}
 	}
-	if _, err := s.Objects.PutConditional(ctx, key, data, PutCondition{IfNoneMatch: true}); err == nil {
+	if _, err := s.createIndexPage(ctx, key, data); err == nil {
 		s.recordObjectKeySize(key, int64(len(data)))
 		return nil
 	} else if !errors.Is(err, ErrConflict) {

@@ -3,11 +3,110 @@ package storage
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 )
+
+func TestCurrentVersionLateReadCannotLabelNewManifest(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	base := NewMemoryStore()
+	paused := &pausedManifestReadStore{ObjectStore: base, started: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(paused.release) })
+	defer release()
+	cache := NewWriterObjectCache(paused, WriterObjectCacheConfig{MaxKeys: 8})
+	store := NewTenantStore(cache, "test")
+	key := store.manifestKey("a")
+	old, err := marshalParquetManifest(ctx, Manifest{TenantID: "a", Version: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := base.Put(ctx, key, old); err != nil {
+		t.Fatal(err)
+	}
+	paused.block.Store(true)
+	done := make(chan error, 1)
+	go func() {
+		_, err := store.CurrentVersion(ctx, "a")
+		done <- err
+	}()
+	select {
+	case <-paused.started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	next, err := marshalParquetManifest(ctx, Manifest{TenantID: "a", Version: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.PutConditional(ctx, key, next, PutCondition{}); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.CurrentVersion(ctx, "a"); err != nil || got != 3 {
+		t.Fatalf("after delayed old read: version = %d, err = %v", got, err)
+	}
+}
+
+func TestCurrentVersionReusesOnlyValidatedManifestBytes(t *testing.T) {
+	ConfigureParquetDecodeMaxConcurrent(2)
+	defer ConfigureParquetDecodeMaxConcurrent(0)
+	ctx := context.Background()
+	cache := NewWriterObjectCache(NewMemoryStore(), WriterObjectCacheConfig{MaxKeys: 8, NegativeTTL: time.Hour})
+	store := NewTenantStore(cache, "test")
+	key := store.manifestKey("a")
+	write := func(tenant string, version int64) {
+		t.Helper()
+		data, err := marshalParquetManifest(ctx, Manifest{TenantID: tenant, Version: version})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = cache.PutConditional(ctx, key, data, PutCondition{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("a", 7)
+	stats := &parquetio.DecodeTraceStats{}
+	probe := parquetio.WithDecodeTraceStats(ctx, stats)
+	for range 3 {
+		if got, err := store.CurrentVersion(probe, "a"); err != nil || got != 7 {
+			t.Fatalf("version = %d, err = %v", got, err)
+		}
+	}
+	if n, _ := stats.Snapshot(); n != 1 {
+		t.Fatalf("unchanged head required %d Parquet decodes, want 1", n)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := store.CurrentVersion(canceled, "a"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled read: %v", err)
+	}
+	write("a", 8)
+	if got, err := store.CurrentVersion(ctx, "a"); err != nil || got != 8 {
+		t.Fatalf("after publication: version = %d, err = %v", got, err)
+	}
+	write("b", 8)
+	if _, err := store.CurrentVersion(ctx, "a"); err == nil {
+		t.Fatal("accepted a replacement manifest belonging to a different tenant")
+	}
+	write("a", 1)
+	if got, err := store.CurrentVersion(ctx, "a"); err != nil || got != 1 {
+		t.Fatalf("after replacement: version = %d, err = %v", got, err)
+	}
+	if err := cache.Delete(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.CurrentVersion(ctx, "a"); err != nil || got != 0 {
+		t.Fatalf("after deletion: version = %d, err = %v", got, err)
+	}
+}
 
 func TestLoadRefreshesStaleManifestAfterReferencedCommitDisappears(t *testing.T) {
 	ctx := context.Background()

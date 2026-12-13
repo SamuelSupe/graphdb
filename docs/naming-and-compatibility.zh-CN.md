@@ -1,13 +1,13 @@
 # GGraphDB 版本与兼容性
 
-[English](naming-and-compatibility.md) · [部署与升级](user/release-deployment.zh-CN.md) · [3.1.0 发行版](https://github.com/SamuelSupe/graphdb/releases/tag/v3.1.0)
+[English](naming-and-compatibility.md) · [部署与升级](user/release-deployment.zh-CN.md) · [3.1.1 发行版](https://github.com/SamuelSupe/graphdb/releases/tag/v3.1.1)
 
 ## 版本标识
 
 | 标识 | 对象存储版 |
 | --- | --- |
-| Git 分支和发行标签 | `3.0` 和 `v3.1.0` |
-| 产品、Go SDK、Python SDK 及 OpenAPI 版本 | `3.1.0` |
+| Git 分支和发行标签 | `3.0` 和 `v3.1.1` |
+| 产品、Go SDK、Python SDK 及 OpenAPI 版本 | `3.1.1` |
 | Go 模块 | `github.com/SamuelSupe/graphdb/v3` |
 | Go SDK 导入路径 | `github.com/SamuelSupe/graphdb/v3/sdk/go/graphdb` |
 | HTTP API 命名空间 | `/v1/...` |
@@ -21,7 +21,7 @@ HTTP 命名空间和摘要算法分别拥有独立的版本号。接口路径或
 - **新安装。** 使用新 S3 存储桶或独立前缀。`GRAPHDB_STORAGE=memory` 仅用于临时测试。
   默认协调模式 `s3cas` 依赖对象存储的条件写入。`embedded` 或 `remote`
   模式还可能在图数据对象之外保存协调器持久状态。
-- **从 3.0.0 升级。** 安排维护窗口，排空待处理 WAL 批次，完整备份对象前缀和协调器状态。
+- **从 3.0.0 或 3.1.0 升级。** 安排维护窗口，排空待处理 WAL 批次，完整备份对象前缀和协调器状态。
   保留写入实例标识、WAL 分片数和协调器成员配置。
   停机顺序和升级后检查见[升级与恢复](user/release-deployment.zh-CN.md#升级与恢复)。
   混合版本运行和原地降级均未经验证。

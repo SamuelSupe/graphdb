@@ -238,6 +238,14 @@ func (s *TenantStore) CurrentVersion(ctx context.Context, tenantID string) (int6
 	if err := ValidateTenantID(tenantID); err != nil {
 		return 0, err
 	}
+	if cache, ok := s.Objects.(*WriterObjectCache); ok {
+		if err := objectContextErr(ctx); err != nil {
+			return 0, err
+		}
+		if version, hit := cache.cachedManifestVersion(s.manifestKey(tenantID), tenantID); hit {
+			return version, nil
+		}
+	}
 	manifest, _, err := s.getManifest(ctx, tenantID)
 	return manifest.Version, err
 }

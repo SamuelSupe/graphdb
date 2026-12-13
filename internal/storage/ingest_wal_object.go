@@ -193,6 +193,8 @@ type ingestWALAppendRequest struct {
 	payload    []byte
 	ids        []string
 	headOfLine bool
+	flushGroup bool
+	queuedAt   time.Time
 	respCh     chan ingestWALAppendResponse
 }
 
@@ -254,6 +256,17 @@ type objectWALSegmentMeta struct {
 	lastLSN  uint64
 	key      string
 	bytes    int64
+}
+
+// Keep prepared plans opaque during WAL framing and checkpointing. Only the
+// recovery path needs to reconstruct commits and their arbitrary JSON fields.
+type encodedWALPreparedBatch struct {
+	Items []encodedWALPreparedItem `json:"items"`
+}
+
+type encodedWALPreparedItem struct {
+	RecordID string          `json:"record_id"`
+	Prepared json.RawMessage `json:"prepared"`
 }
 
 type objectWALLiveRecord struct {
@@ -1076,6 +1089,12 @@ func (w *IngestWAL) Append(ctx context.Context, kind IngestWALRecordType, payloa
 }
 
 func (w *IngestWAL) append(ctx context.Context, kind IngestWALRecordType, payload []byte, ids []string) (ingestWALAppendResult, error) {
+	// Append may return on cancellation while the writer still needs the
+	// payload. Leave oversized requests to appendInternal for error reporting
+	// without copying bytes that cannot enter the queue.
+	if len(payload) <= ingestWALMaxPayload {
+		payload = bytes.Clone(payload)
+	}
 	return w.appendInternal(ctx, kind, payload, ids, false, nil)
 }
 
@@ -1139,6 +1158,8 @@ func (w *IngestWAL) appendInternal(ctx context.Context, kind IngestWALRecordType
 		payload:    payload,
 		ids:        ids,
 		headOfLine: headOfLine,
+		flushGroup: kind == IngestWALPrepared,
+		queuedAt:   started,
 		respCh:     make(chan ingestWALAppendResponse, 1),
 	}
 	select {
@@ -1178,6 +1199,7 @@ func (w *IngestWAL) appendBatch(ctx context.Context, records []ingestWALBatchRec
 	}
 	requests := make([]ingestWALAppendRequest, len(records))
 	queued := make([]bool, len(records))
+	started := time.Now()
 	for i, rec := range records {
 		if len(rec.payload) > ingestWALMaxPayload {
 			responses[i] = ingestWALAppendResponse{err: ErrIngestWALRecordTooLarge}
@@ -1188,11 +1210,13 @@ func (w *IngestWAL) appendBatch(ctx context.Context, records []ingestWALBatchRec
 			continue
 		}
 		req := ingestWALAppendRequest{
-			ctx:     ctx,
-			kind:    rec.kind,
-			payload: rec.payload,
-			ids:     []string{rec.id},
-			respCh:  make(chan ingestWALAppendResponse, 1),
+			ctx:        ctx,
+			kind:       rec.kind,
+			payload:    rec.payload,
+			ids:        []string{rec.id},
+			flushGroup: i == len(records)-1,
+			queuedAt:   started,
+			respCh:     make(chan ingestWALAppendResponse, 1),
 		}
 		select {
 		case <-w.closeCh:
@@ -1304,7 +1328,8 @@ type objectWALWriterState struct {
 	nextSeq         uint64
 	writtenLSN      uint64
 	durableLSN      uint64
-	lastGroupSize   int
+	lastAccepts     int
+	lastAcceptAck   time.Time
 	headProgressID  string
 	headTerminalIDs map[string]struct{}
 	coalesceTimer   *time.Timer
@@ -1377,6 +1402,7 @@ func (s *objectWALWriterState) drainRemainingOnClose() {
 func (s *objectWALWriterState) handleAppendGroup(first ingestWALAppendRequest) {
 	requests := []ingestWALAppendRequest{first}
 	payloadBytes := len(first.payload) + ingestWALHeaderBytes + ingestWALChecksumBytes
+	flush := first.flushGroup
 
 	// Drain any immediately queued concurrent requests up to BufferBytes.
 drainReady:
@@ -1389,23 +1415,33 @@ drainReady:
 				s.flushGroup(requests)
 				requests = []ingestWALAppendRequest{next}
 				payloadBytes = nextBytes
+				flush = next.flushGroup
 				continue
 			}
 			requests = append(requests, next)
 			payloadBytes += nextBytes
+			flush = flush || next.flushGroup
 		default:
 			break drainReady
 		}
 	}
 
-	// Adaptive micro-batch coalescing window for object storage PUT reduction:
-	// coalesce concurrent arrivals when FsyncInterval > 0 and previous groups saw concurrency
-	// or multiple writers are queued.
-	if s.wal.config.FsyncInterval > 0 && payloadBytes < s.wal.config.BufferBytes {
+	// A prepared cohort or the last terminal frame already completes a batch.
+	// Accepts queued behind an earlier PUT have spent part of their window.
+	if !flush && s.wal.config.FsyncInterval > 0 && payloadBytes < s.wal.config.BufferBytes {
 		waitWindow := min(s.wal.config.FsyncInterval, 10*time.Millisecond)
-		if s.lastGroupSize < 2 && len(s.wal.appendCh) == 0 {
-			waitWindow = min(s.wal.config.FsyncInterval, 500*time.Microsecond)
+		if s.lastAccepts < 2 && len(s.wal.appendCh) == 0 {
+			// A single sender immediately following its own acknowledgement
+			// cannot join the previous PUT. Probe again after an idle gap or
+			// when an arrival overlaps a PUT, and always drain ready peers.
+			gap := requests[0].queuedAt.Sub(s.lastAcceptAck)
+			if len(requests) == 1 && requests[0].kind == IngestWALAccepted && gap >= 0 && gap < waitWindow {
+				waitWindow = 0
+			} else {
+				waitWindow = min(waitWindow, 500*time.Microsecond)
+			}
 		}
+		waitWindow -= time.Since(requests[0].queuedAt)
 		if waitWindow > 0 {
 			if s.coalesceTimer == nil {
 				s.coalesceTimer = time.NewTimer(waitWindow)
@@ -1425,6 +1461,9 @@ drainReady:
 					}
 					requests = append(requests, next)
 					payloadBytes += nextBytes
+					if next.flushGroup {
+						break coalesceLoop
+					}
 				case <-s.coalesceTimer.C:
 					break coalesceLoop
 				case <-s.wal.closeCh:
@@ -1435,7 +1474,6 @@ drainReady:
 		}
 	}
 
-	s.lastGroupSize = len(requests)
 	s.flushGroup(requests)
 }
 
@@ -1457,22 +1495,16 @@ func (s *objectWALWriterState) flushGroup(requests []ingestWALAppendRequest) {
 		return
 	}
 
-	type trackedRecord struct {
-		rec      IngestWALRecord
-		recordID string
-	}
 	estimatedBytes := 0
 	for i := range requests {
 		estimatedBytes += len(requests[i].payload) + ingestWALHeaderBytes + ingestWALChecksumBytes
 	}
 	var buf bytes.Buffer
 	buf.Grow(estimatedBytes)
-	admitted := make([]int, 0, len(requests))
-	records := make([]trackedRecord, 0, len(requests))
-	lsns := make([]uint64, 0, len(requests))
+	admitted := requests[:0]
 
 	runningBytes := s.totalBytes
-	for i, req := range requests {
+	for _, req := range requests {
 		if err := req.ctx.Err(); err != nil {
 			req.respCh <- ingestWALAppendResponse{err: err}
 			continue
@@ -1530,52 +1562,24 @@ func (s *objectWALWriterState) flushGroup(requests []ingestWALAppendRequest) {
 			s.headTerminalIDs[req.ids[0]] = struct{}{}
 		}
 		lsn := s.nextLSN + uint64(len(admitted))
-		offset := int64(buf.Len())
 		if err := encodeIngestWALFrame(&buf, req.kind, lsn, req.payload); err != nil {
 			req.respCh <- ingestWALAppendResponse{err: err}
 			continue
 		}
-		var knownID string
-		if len(req.ids) == 1 {
-			knownID = req.ids[0]
-		}
-		// Copy payload only for live (non-terminal) frames; terminal records only
-		// remove entries from s.live and never retain payload bytes in memory.
-		var trackedPayload []byte
-		if req.kind != IngestWALFinalized && req.kind != IngestWALFailed {
-			trackedPayload = append([]byte(nil), req.payload...)
-		} else if knownID == "" {
-			trackedPayload = req.payload
-		}
-		admitted = append(admitted, i)
-		lsns = append(lsns, lsn)
-		records = append(records, trackedRecord{
-			rec: IngestWALRecord{
-				Type:    req.kind,
-				LSN:     lsn,
-				Payload: trackedPayload,
-				Offset:  offset,
-			},
-			recordID: knownID,
-		})
+		admitted = append(admitted, req)
 	}
 
 	if len(admitted) == 0 {
 		return
 	}
 
-	admittedReqs := make([]ingestWALAppendRequest, len(admitted))
-	for idx, orig := range admitted {
-		admittedReqs[idx] = requests[orig]
-	}
-
 	segBytes := buf.Bytes()
-	firstLSN := lsns[0]
-	lastLSN := lsns[len(lsns)-1]
+	firstLSN := s.nextLSN
+	lastLSN := firstLSN + uint64(len(admitted)) - 1
 	segName := formatObjectWALSegmentName(s.wal.leaseEpoch, s.nextSeq, firstLSN)
 	segKey := s.segmentsPrefix + segName
 
-	groupSpan := startIngestWALGroupSpan(admittedReqs, len(segBytes), s.wal.config.Durability)
+	groupSpan := startIngestWALGroupSpan(admitted, len(segBytes), s.wal.config.Durability)
 	groupSpan.SetAttributes(
 		attribute.Int64("graphdb.ingest.wal.first_lsn", int64(firstLSN)),
 		attribute.Int64("graphdb.ingest.wal.last_lsn", int64(lastLSN)),
@@ -1607,8 +1611,8 @@ func (s *objectWALWriterState) flushGroup(requests []ingestWALAppendRequest) {
 		}
 		fatalErr := fmt.Errorf("%w: %v", ErrIngestWALFailed, putErr)
 		s.wal.recordError(fatalErr)
-		for _, orig := range admitted {
-			requests[orig].respCh <- ingestWALAppendResponse{err: fatalErr}
+		for _, req := range admitted {
+			req.respCh <- ingestWALAppendResponse{err: fatalErr}
 		}
 		return
 	}
@@ -1635,8 +1639,8 @@ func (s *objectWALWriterState) flushGroup(requests []ingestWALAppendRequest) {
 	}
 	if postErr != nil {
 		s.wal.recordError(postErr)
-		for _, orig := range admitted {
-			requests[orig].respCh <- ingestWALAppendResponse{err: postErr}
+		for _, req := range admitted {
+			req.respCh <- ingestWALAppendResponse{err: postErr}
 		}
 		return
 	}
@@ -1654,9 +1658,14 @@ func (s *objectWALWriterState) flushGroup(requests []ingestWALAppendRequest) {
 		key:      segKey,
 		bytes:    int64(len(segBytes)),
 	})
-	for i := range records {
-		records[i].rec.Segment = segName
-		trackObjectWALLiveRecordOwned(s.live, records[i].rec, records[i].recordID)
+	for i, req := range admitted {
+		var id string
+		if len(req.ids) == 1 {
+			id = req.ids[0]
+		}
+		trackObjectWALLiveRecordOwned(s.live, IngestWALRecord{
+			Type: req.kind, LSN: firstLSN + uint64(i), Payload: req.payload,
+		}, id)
 	}
 
 	if s.wal.config.Observer != nil {
@@ -1665,14 +1674,19 @@ func (s *objectWALWriterState) flushGroup(requests []ingestWALAppendRequest) {
 	s.observeState(0)
 
 	durable := s.wal.config.Durability == IngestWALDurabilitySync
-	for idx, orig := range admitted {
+	// A single flush can emit many terminal records without any concurrent
+	// clients. Only accepted requests predict demand for a longer window.
+	s.lastAccepts = 0
+	for idx, req := range admitted {
 		var seq uint64
-		if requests[orig].kind == IngestWALAccepted {
+		if req.kind == IngestWALAccepted {
+			s.lastAcceptAck = time.Now()
+			s.lastAccepts++
 			seq = s.wal.acceptSeq.Add(1)
 		}
-		requests[orig].respCh <- ingestWALAppendResponse{
+		req.respCh <- ingestWALAppendResponse{
 			result: ingestWALAppendResult{
-				LSN:              lsns[idx],
+				LSN:              firstLSN + uint64(idx),
 				Durable:          durable,
 				acceptedSequence: seq,
 			},
@@ -1956,18 +1970,19 @@ func trackObjectWALLiveRecordOwned(live map[string]*objectWALLiveRecord, rec Ing
 	if rec.Type == IngestWALCheckpointMeta {
 		return
 	}
-	if rec.Type == IngestWALPrepared {
-		var batch walPreparedBatchEnvelope
+	// A service-provided singleton already has exactly the checkpoint format.
+	if rec.Type == IngestWALPrepared && knownRecordID == "" {
+		var batch encodedWALPreparedBatch
 		if err := json.Unmarshal(rec.Payload, &batch); err == nil && len(batch.Items) > 0 {
 			for _, item := range batch.Items {
-				if item.RecordID == "" || item.Prepared == nil {
+				if item.RecordID == "" || len(item.Prepared) == 0 || bytes.Equal(item.Prepared, []byte("null")) {
 					continue
 				}
 				entry := live[item.RecordID]
 				if entry == nil {
 					continue
 				}
-				singlePayload, err := json.Marshal(walPreparedBatchEnvelope{Items: []walPreparedEnvelope{item}})
+				singlePayload, err := json.Marshal(encodedWALPreparedBatch{Items: []encodedWALPreparedItem{item}})
 				if err != nil {
 					continue
 				}

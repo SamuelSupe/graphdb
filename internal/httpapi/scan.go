@@ -300,30 +300,16 @@ func (s *Server) streamEdgesFromCatalog(w http.ResponseWriter, r *http.Request, 
 }
 
 func (s *Server) listEntitiesPage(ctx context.Context, tenantID string, options storage.EntityScanOptions, target readTarget) (result storage.EntityScanResult, err error) {
-	binding, err := s.Store.ValidateScanCursor(ctx, tenantID, options.Cursor)
-	if err != nil {
-		return result, err
-	}
-	pinned := false
-	defer func() {
-		if err == nil && !pinned {
-			result.NextCursor, err = binding.PinGeneration(result.NextCursor)
+	scan := func(g *graph.Graph, manifest storage.Manifest, pin func(string) (string, error)) error {
+		result, err = s.Cache.ListEntitiesFromReadView(ctx, tenantID, g, manifest, options)
+		if err == nil {
+			result.NextCursor, err = pin(result.NextCursor)
 		}
-	}()
+		return err
+	}
 	if options.Cursor == "" {
-		var result storage.EntityScanResult
-		var hasCatalogBinding bool
-		used, err := s.withCachedScanGraph(ctx, tenantID, options.MinVersion, func(g *graph.Graph, manifest storage.Manifest, catalogBinding storage.ScanCursorBinding, hasBinding bool) error {
-			var err error
-			result, err = s.Cache.ListEntitiesFromReadView(ctx, tenantID, g, manifest, options)
-			if err == nil && hasBinding {
-				result.NextCursor, err = catalogBinding.Pin(result.NextCursor)
-				hasCatalogBinding = true
-			}
-			return err
-		})
+		used, err := s.withCachedScanGraph(ctx, tenantID, options.MinVersion, scan)
 		if used || err != nil {
-			pinned = hasCatalogBinding
 			return result, err
 		}
 	}
@@ -334,38 +320,21 @@ func (s *Server) listEntitiesPage(ctx context.Context, tenantID string, options 
 		return result, err
 	}
 	target.TargetVersion = options.MinVersion
-	err = s.withReadOnlyGraphForRead(ctx, tenantID, target, func(g *graph.Graph, manifest storage.Manifest) error {
-		result, err = s.Cache.ListEntitiesFromReadView(ctx, tenantID, g, manifest, options)
-		return err
-	})
+	err = s.withFallbackScanGraph(ctx, tenantID, target, options.Cursor, scan)
 	return result, err
 }
 
 func (s *Server) listEdgesPage(ctx context.Context, tenantID string, options storage.EdgeScanOptions, target readTarget) (result storage.EdgeScanResult, err error) {
-	binding, err := s.Store.ValidateScanCursor(ctx, tenantID, options.Cursor)
-	if err != nil {
-		return result, err
-	}
-	pinned := false
-	defer func() {
-		if err == nil && !pinned {
-			result.NextCursor, err = binding.PinGeneration(result.NextCursor)
+	scan := func(g *graph.Graph, manifest storage.Manifest, pin func(string) (string, error)) error {
+		result, err = storage.ListEdgesFromGraph(ctx, tenantID, g, manifest, options)
+		if err == nil {
+			result.NextCursor, err = pin(result.NextCursor)
 		}
-	}()
+		return err
+	}
 	if options.Cursor == "" {
-		var result storage.EdgeScanResult
-		var hasCatalogBinding bool
-		used, err := s.withCachedScanGraph(ctx, tenantID, options.MinVersion, func(g *graph.Graph, manifest storage.Manifest, catalogBinding storage.ScanCursorBinding, hasBinding bool) error {
-			var err error
-			result, err = storage.ListEdgesFromGraph(ctx, tenantID, g, manifest, options)
-			if err == nil && hasBinding {
-				result.NextCursor, err = catalogBinding.Pin(result.NextCursor)
-				hasCatalogBinding = true
-			}
-			return err
-		})
+		used, err := s.withCachedScanGraph(ctx, tenantID, options.MinVersion, scan)
 		if used || err != nil {
-			pinned = hasCatalogBinding
 			return result, err
 		}
 	}
@@ -376,10 +345,7 @@ func (s *Server) listEdgesPage(ctx context.Context, tenantID string, options sto
 		return result, err
 	}
 	target.TargetVersion = options.MinVersion
-	err = s.withReadOnlyGraphForRead(ctx, tenantID, target, func(g *graph.Graph, manifest storage.Manifest) error {
-		result, err = storage.ListEdgesFromGraph(ctx, tenantID, g, manifest, options)
-		return err
-	})
+	err = s.withFallbackScanGraph(ctx, tenantID, target, options.Cursor, scan)
 	return result, err
 }
 

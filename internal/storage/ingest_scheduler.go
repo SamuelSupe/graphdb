@@ -20,7 +20,6 @@ type ingestForceRequest struct {
 	tenantID   string
 	throughLSN uint64
 	recovered  bool
-	flushOnly  bool           // Expedite initial batching without bypassing retry backoff.
 	pending    *ingestPending // a wait=committed request skips batching only
 }
 
@@ -220,13 +219,10 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 				continue
 			}
 			forceThrough[force.tenantID] = max(forceThrough[force.tenantID], force.throughLSN)
-			if !force.flushOnly && busy[force.tenantID] && (force.recovered || !s.commitTailBlocked(force.tenantID)) {
+			if busy[force.tenantID] && (force.recovered || !s.commitTailBlocked(force.tenantID)) {
 				forceRetry[force.tenantID] = true
 			}
 			if queue := queues[force.tenantID]; queue != nil {
-				if force.flushOnly && len(queue.items) > 0 && queue.items[0].retryAttempts > 0 {
-					continue
-				}
 				if force.recovered {
 					queue.retryNotBefore = time.Time{}
 				}

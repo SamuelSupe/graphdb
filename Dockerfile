@@ -1,6 +1,6 @@
 FROM golang:1.27.3-bookworm AS build
 ENV GOTOOLCHAIN=local
-ARG VERSION=3.1.0
+ARG VERSION=3.1.1
 ARG COMMIT=unknown
 ARG BUILD_DATE=unknown
 WORKDIR /src

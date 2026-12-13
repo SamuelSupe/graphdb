@@ -132,7 +132,21 @@ func writeGraphSnapshotJSON(w http.ResponseWriter, ctx context.Context, tenant s
 	return err
 }
 
-func (s *Server) withCachedScanGraph(ctx context.Context, tenantID string, minVersion int64, visit func(*graph.Graph, storage.Manifest, storage.ScanCursorBinding, bool) error) (bool, error) {
+type scanGraphVisitor func(*graph.Graph, storage.Manifest, func(string) (string, error)) error
+
+func (s *Server) withFallbackScanGraph(ctx context.Context, tenantID string, target readTarget, cursor string, visit scanGraphVisitor) error {
+	// Store.List* validates and pins its own pages. A fallback switches to a
+	// separate read path, so check the generation again before borrowing it.
+	binding, err := s.Store.ValidateScanCursor(ctx, tenantID, cursor)
+	if err != nil {
+		return err
+	}
+	return s.withReadOnlyGraphForRead(ctx, tenantID, target, func(g *graph.Graph, manifest storage.Manifest) error {
+		return visit(g, manifest, binding.PinGeneration)
+	})
+}
+
+func (s *Server) withCachedScanGraph(ctx context.Context, tenantID string, minVersion int64, visit scanGraphVisitor) (bool, error) {
 	if s.Mode != "all" || s.Cache == nil {
 		return false, nil
 	}
@@ -145,7 +159,7 @@ func (s *Server) withCachedScanGraph(ctx context.Context, tenantID string, minVe
 			// would fall back to this exact cached graph anyway.
 			if currentVersion, verErr := s.Store.CurrentVersion(ctx, tenantID); verErr == nil && currentVersion == manifest.Version {
 				used = true
-				return visit(g, manifest, storage.ScanCursorBinding{}, false)
+				return visit(g, manifest, binding.PinGeneration)
 			}
 			return nil
 		}
@@ -155,7 +169,7 @@ func (s *Server) withCachedScanGraph(ctx context.Context, tenantID string, minVe
 		// A returned cursor must remain readable through the persisted catalog
 		// after this in-memory version has been replaced or evicted.
 		used = true
-		return visit(g, manifest, binding, true)
+		return visit(g, manifest, binding.Pin)
 	})
 	return used, err
 }

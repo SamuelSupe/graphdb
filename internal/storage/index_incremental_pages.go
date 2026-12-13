@@ -34,12 +34,37 @@ func (s *TenantStore) buildIncrementalEntityPages(ctx context.Context, tenantID 
 	replacements := map[string]EntityPageSpec{}
 	removed := map[string]bool{}
 	var pages []EntityPageData
+	var shardIDs []string
 	for _, shard := range sortedStringKeys(changed) {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
 		old, exists := previousByShard[shard]
 		ranged := hasIndexRanges(old.Objects)
+		if index, ok := graph.ParseEntityStorageShardIndex(shard); !ranged && !s.WriteIndexRangePages && ok {
+			shardIDs = after.AppendEntityStorageShardIDs(index, shardIDs[:0])
+			if len(shardIDs) == 0 {
+				removed[shard] = true
+				continue
+			}
+			// Sort only the IDs before materializing the much wider entity rows.
+			sort.Strings(shardIDs)
+			page := EntityPageData{LayoutVersion: CurrentObjectLayoutVersion, TenantID: tenantID, Shard: shard, Version: version, UpdatedAt: now, hashCanonical: true}
+			page.Entities = make([]graph.Entity, len(shardIDs))
+			for i, id := range shardIDs {
+				entity := after.Entities.At(id)
+				page.Entities[i] = entity
+				page.hashCanonical = page.hashCanonical && graphEntityHashCanonical(entity)
+			}
+			page.logicalContentHash = entityPageContentHash(page)
+			nextSpec := entityPageSpecs([]EntityPageData{page})[0]
+			if old.ContentHash == nextSpec.ContentHash {
+				nextSpec.Objects = append([]IndexObject(nil), old.Objects...)
+			}
+			pages = append(pages, page)
+			replacements[shard] = nextSpec
+			continue
+		}
 		objects := old.Objects
 		if ranged {
 			if err := validateRangeObjects(objects, old.EntityCount, old.ContentHash); err != nil {
@@ -55,29 +80,6 @@ func (s *TenantStore) buildIncrementalEntityPages(ctx context.Context, tenantID 
 				n = rangeObjectIndex(objects, id)
 			}
 			byRange[n] = append(byRange[n], id)
-		}
-		if !ranged && !s.WriteIndexRangePages && len(shard) == 2 {
-			page := EntityPageData{LayoutVersion: CurrentObjectLayoutVersion, TenantID: tenantID, Shard: shard, Version: version, UpdatedAt: now, hashCanonical: true}
-			if err := after.VisitEntityStorageShard(shard, func(entity graph.Entity) error {
-				page.Entities = append(page.Entities, entity)
-				page.hashCanonical = page.hashCanonical && graphEntityHashCanonical(entity)
-				return nil
-			}); err != nil {
-				return nil, nil, err
-			}
-			if len(page.Entities) == 0 {
-				removed[shard] = true
-				continue
-			}
-			sort.Slice(page.Entities, func(i, j int) bool { return page.Entities[i].ID < page.Entities[j].ID })
-			page.logicalContentHash = entityPageContentHash(page)
-			nextSpec := entityPageSpecs([]EntityPageData{page})[0]
-			if old.ContentHash == nextSpec.ContentHash {
-				nextSpec.Objects = append([]IndexObject(nil), old.Objects...)
-			}
-			pages = append(pages, page)
-			replacements[shard] = nextSpec
-			continue
 		}
 		var nextObjects []IndexObject
 		shrank := map[string]bool{}
@@ -123,6 +125,7 @@ func (s *TenantStore) buildIncrementalEntityPages(ctx context.Context, tenantID 
 			if ranged {
 				page.pageRole = object.Role
 			}
+			page.Entities = make([]graph.Entity, 0, len(rows))
 			for _, entity := range rows {
 				page.Entities = append(page.Entities, entity)
 				page.hashCanonical = page.hashCanonical && graphEntityHashCanonical(entity)

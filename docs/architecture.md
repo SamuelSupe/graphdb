@@ -1,6 +1,6 @@
-# GGraphDB 3.1.0 对象存储架构
+# GGraphDB 3.1.1 对象存储架构
 
-适用于 **GGraphDB 3.1.0**（Go Module `github.com/SamuelSupe/graphdb/v3`，HTTP API 路径保持 `/v1`）。
+适用于 **GGraphDB 3.1.1**（Go Module `github.com/SamuelSupe/graphdb/v3`，HTTP API 路径保持 `/v1`）。
 
 [English](architecture.en.md) · [部署指南](user/release-deployment.zh-CN.md) · [生产模板](../deploy/production/README.md)
 
@@ -111,4 +111,4 @@ flowchart LR
 | `internal/graph` / `internal/query` | 属性图数据模型、来源治理、JSON DSL 与 GraphQL 查询规划执行 |
 | `internal/httpapi` / `internal/adminui` | `/v1` HTTP API、读写准入背压、诊断指标与内嵌双语管理控制台 |
 | `internal/backupstore` | 跨桶／跨区域逻辑快照备份与无本地持久盘流式恢复 |
-| `sdk/go` / `sdk/python` | Go 与 Python 官方客户端 SDK（3.1.0） |
+| `sdk/go` / `sdk/python` | Go 与 Python 官方客户端 SDK（3.1.1） |

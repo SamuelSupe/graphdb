@@ -103,7 +103,7 @@ func edgeShardDataPackGroupsWithTargetRows(shards []EdgeShardData, targetRows in
 	groups := planIndexPacksWithLimits(items, targetRows, 0)
 	out := bounded
 	for _, group := range groups {
-		packed := edgeShardDataPackGroup{ID: group.ID}
+		packed := edgeShardDataPackGroup{ID: group.ID, Shards: make([]EdgeShardData, 0, len(group.Items))}
 		for _, item := range group.Items {
 			packed.Shards = append(packed.Shards, byKey[item.Group+"\x00"+item.ID])
 		}
@@ -121,6 +121,10 @@ func mergeEdgeShardPack(group edgeShardDataPackGroup) EdgeShardData {
 	if len(group.Shards) == 1 {
 		return group.Shards[0]
 	}
+	rows := 0
+	for _, shard := range group.Shards {
+		rows += len(shard.Edges)
+	}
 	first := group.Shards[0]
 	merged := EdgeShardData{
 		LayoutVersion: CurrentObjectLayoutVersion,
@@ -131,6 +135,9 @@ func mergeEdgeShardPack(group edgeShardDataPackGroup) EdgeShardData {
 		UpdatedAt:     first.UpdatedAt,
 		hashCanonical: true,
 		reverse:       first.reverse,
+	}
+	if rows > 0 {
+		merged.Edges = make([]graph.Edge, 0, rows)
 	}
 	for _, shard := range group.Shards {
 		merged.Edges = append(merged.Edges, shard.Edges...)

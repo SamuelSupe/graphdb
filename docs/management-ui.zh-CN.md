@@ -1,6 +1,6 @@
 # 管理控制台
 
-**GGraphDB 3.1.0** · [English](management-ui.md) · [用户指南](user/README.zh-CN.md) · [2.8.1 控制台历史文档](https://github.com/SamuelSupe/graphdb/blob/v2.8.1/docs/management-ui.zh-CN.md)
+**GGraphDB 3.1.1** · [English](management-ui.md) · [用户指南](user/README.zh-CN.md) · [2.8.1 控制台历史文档](https://github.com/SamuelSupe/graphdb/blob/v2.8.1/docs/management-ui.zh-CN.md)
 
 控制台内嵌于 Go 程序，支持英文和简体中文。运行时无需 Node、npm、前端构建或
 独立 UI 服务。

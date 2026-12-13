@@ -8,6 +8,19 @@ import (
 
 const indexWriteConcurrency = 4
 
+type indexPageWriteKey struct{}
+
+// Index builds can publish many generations before any reader opens a page.
+// Keep the ETag and listing hot, but let demand reads admit the encoded bytes.
+// Repairs still warm the corrected bytes to mask late fills of the old object.
+func (s *TenantStore) createIndexPage(ctx context.Context, key string, data []byte) (ObjectMeta, error) {
+	return s.Objects.PutConditional(context.WithValue(ctx, indexPageWriteKey{}, key), key, data, PutCondition{IfNoneMatch: true})
+}
+
+func isIndexPageWrite(ctx context.Context, key string) bool {
+	return ctx != nil && ctx.Value(indexPageWriteKey{}) == key
+}
+
 func runIndexWriteJobs(ctx context.Context, count int, fn func(context.Context, int) error) error {
 	return runWriteJobs(ctx, count, indexWriteConcurrency, fn)
 }

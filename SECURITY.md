@@ -2,7 +2,7 @@
 
 ## Release lines
 
-The `3.0` branch carries object-storage releases. Use the [v3.1.0 release](https://github.com/SamuelSupe/graphdb/releases/tag/v3.1.0) and include the exact build commit in reports. See [version boundaries](docs/naming-and-compatibility.md) for migration details.
+The `3.0` branch carries object-storage releases. Use the [v3.1.1 release](https://github.com/SamuelSupe/graphdb/releases/tag/v3.1.1) and include the exact build commit in reports. See [version boundaries](docs/naming-and-compatibility.md) for migration details.
 
 ### Local-disk series on main
 

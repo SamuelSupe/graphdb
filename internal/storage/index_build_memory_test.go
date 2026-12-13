@@ -820,3 +820,76 @@ func TestBackgroundIndexRetryReleasesViewAndCapturesFreshHead(t *testing.T) {
 		})
 	}
 }
+
+func TestIndexPageWritePreservesHotObjectsUntilPageIsRead(t *testing.T) {
+	ctx := t.Context()
+	blobs := newCountingObjectStore(NewMemoryStore())
+	blocks, err := NewImmutableBlockCache(ImmutableBlockCacheConfig{MaxMemBytes: 64 << 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := NewWriterObjectCache(NewImmutableCacheObjectStore(blobs, blocks), WriterObjectCacheConfig{
+		MaxKeys: 100, MaxBytes: 64 << 10, NegativeTTL: time.Minute,
+	})
+	store := NewTenantStore(writer, "db")
+	hot := "db/tenants/t/commits/hot"
+	if err := writer.Put(ctx, hot, bytes.Repeat([]byte("x"), 63<<10)); err != nil {
+		t.Fatal(err)
+	}
+	pageKey := store.parquetEntityPageVersionKey("t", 2, "00")
+	edgeKey := store.parquetEdgeShardVersionKey("t", 2, "links", "01")
+	if _, err := writer.Get(ctx, pageKey); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	if _, err := writer.List(ctx, "db/tenants/t/indexes/"); err != nil {
+		t.Fatal(err)
+	}
+	page := EntityPageData{Shard: "00", Version: 2, TenantID: "t", Entities: []graph.Entity{{ID: "a", Kind: "host"}}}
+	meta, err := store.putParquetEntityPageObject(ctx, pageKey, "t", page, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge := EdgeShardData{Shard: "01", Version: 2, TenantID: "t", RelationType: "links", Edges: []graph.Edge{{ID: "e", Type: "links", From: "a", To: "b"}}}
+	if err := store.putParquetEdgeShardObject(ctx, edgeKey, "t", edge, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, hit, err := writer.getData(hot); !hit || err != nil {
+		t.Fatalf("cold index output evicted active writer data: %v", err)
+	}
+	if _, hit := blocks.GetObject(hot); !hit {
+		t.Fatal("cold index output evicted active block")
+	}
+	if got, hit, err := writer.getMeta(pageKey); !hit || err != nil || got.ETag != meta.ETag {
+		t.Fatalf("published metadata = %+v, hit=%v err=%v", got, hit, err)
+	}
+	if items, err := writer.List(ctx, "db/tenants/t/indexes/"); err != nil || len(items) != 2 || items[0].Size == 0 || items[1].Size == 0 {
+		t.Fatalf("index list = %+v, %v", items, err)
+	}
+	for _, key := range []string{pageKey, edgeKey} {
+		blobs.reset()
+		data, meta, err := writer.GetWithMeta(ctx, key)
+		want, stored, readErr := blobs.ObjectStore.GetWithMeta(ctx, key)
+		if err != nil || readErr != nil || meta.ETag != stored.ETag || !bytes.Equal(data, want) {
+			t.Fatalf("read back %s: %v, %v", key, err, readErr)
+		}
+		if _, err := writer.Get(ctx, key); err != nil || blobs.getWithMetaCalls != 1 {
+			t.Fatalf("expected one cold read then a hit for %s: calls=%d, err=%v", key, blobs.getWithMetaCalls, err)
+		}
+	}
+
+	oldData, oldMeta, err := writer.GetWithMeta(ctx, pageKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page.Entities[0].ID = "corrected"
+	repaired, err := store.putParquetEntityPageObject(ctx, pageKey, "t", page, false)
+	if err != nil || repaired.ETag == oldMeta.ETag {
+		t.Fatalf("repair = %+v, %v", repaired, err)
+	}
+	// A read started before the repair can finish populating the lower cache late.
+	blocks.PutObjectWithETag(pageKey, oldData, oldMeta.ETag)
+	got, gotMeta, err := writer.GetWithMeta(ctx, pageKey)
+	if err != nil || gotMeta.ETag != repaired.ETag || bytes.Equal(got, oldData) {
+		t.Fatalf("late block fill hid repaired page: %+v, %v", gotMeta, err)
+	}
+}

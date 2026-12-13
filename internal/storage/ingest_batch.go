@@ -118,7 +118,7 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 	if err := s.checkAcceptedWALBackpressure(ctx, tenantID, false); err != nil {
 		return nil, err
 	}
-	var foregroundUnlock func()
+	var batchUnlock, foregroundUnlock func()
 	{
 		_, viewSpan := startStorageSpan(ctx, "graphdb.storage.ingest.batch.wait_read_view", tenantTraceAttr(tenantID))
 		viewCtx, releaseView, err := s.ReadViewContext(ctx, tenantID)
@@ -128,6 +128,14 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 		}
 		defer releaseView()
 		ctx = viewCtx
+		// Orphan recovery and the local flusher can publish to the same tenant.
+		// A later batch must not check identities between manifest publication
+		// and receipt persistence. Keep unrelated graph writes outside this gate.
+		batchUnlock, err = s.lockTenantContext(ctx, "\x00ingest-batch:"+tenantID, true)
+		if err != nil {
+			return nil, err
+		}
+		defer batchUnlock()
 		_, lockSpan := startStorageSpan(ctx, "graphdb.storage.ingest.batch.lock_tenant", tenantTraceAttr(tenantID))
 		unlock, err := s.lockTenantForeground(ctx, tenantID)
 		endStorageSpan(lockSpan, err)
@@ -163,6 +171,7 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 
 	results = make([]IngestResult, len(preparedEntries))
 	candidates := make([]*ingestBatchCandidate, 0, len(preparedEntries))
+	var receipts []ingestRecordLookup
 	for index, entry := range preparedEntries {
 		request := entry.Request
 		result, mutations, appliedIndices := ingest.BuildIngestMutations(request)
@@ -189,7 +198,12 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 			candidate.metadataOnly = true
 		}
 
-		if previous, ok, err := s.loadIngestRecord(ctx, tenantID, request); err != nil {
+		if len(receipts) == 0 {
+			receipts = s.lookupIngestReceipts(ctx, tenantID, preparedEntries[index:])
+		}
+		receipt := receipts[0]
+		receipts = receipts[1:]
+		if err := receipt.err; err != nil {
 			if errors.Is(err, ErrIngestIdentityConflict) {
 				markIngestCandidateFailure(candidate, err)
 				candidate.metadataOnly = true
@@ -208,7 +222,8 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 				continue
 			}
 			return nil, err
-		} else if ok {
+		} else if receipt.found {
+			previous := receipt.record
 			if entry.Prepared != nil && !storedIngestResultsEqual(previous.Result, entry.Prepared.Result) {
 				return nil, fmt.Errorf("%w: prepared ingest result conflicts with saved receipt for batch %q", ErrIngestRepairRequired, request.BatchID)
 			}
@@ -293,7 +308,11 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 			}
 			return ""
 		}
-		for _, candidate := range mutationCandidates {
+		// Relation schema writes take the same tenant lock. All logical
+		// versions in this publication use one catalog and validation ETag.
+		var relationSchema RelationSchemaCatalog
+		var schemaMeta ObjectMeta
+		for i, candidate := range mutationCandidates {
 			mutations := candidate.mutations
 			policyReport := graph.ApplyReport{}
 			if !candidate.prepared {
@@ -302,10 +321,13 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 					return results, err
 				}
 			}
-			mutations, relationSchema, schemaMeta, err := s.prepareRelationSchemaMutations(ctx, tenantID, mutations)
-			if err != nil {
-				return results, err
+			if i == 0 {
+				relationSchema, schemaMeta, err = s.getRelationSchemaCatalogWithMeta(ctx, tenantID)
+				if err != nil {
+					return results, err
+				}
 			}
+			mutations = applyRelationSchemaDefaults(mutations, relationSchema)
 			for _, entity := range mutations.UpsertEntities {
 				if entity.ID != "" && entity.Kind != "" {
 					batchEntityKinds[entity.ID] = entity.Kind
@@ -394,10 +416,6 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 		foregroundUnlock = nil
 	}
 
-	if hooks.Stats != nil {
-		hooks.Stats(stats)
-	}
-
 	metadataCtx, metadataSpan := startStorageSpan(ctx, "graphdb.storage.ingest.finalize_metadata",
 		tenantTraceAttr(tenantID),
 		attribute.Int("graphdb.ingest.metadata.requests", len(candidates)),
@@ -406,10 +424,14 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 		results[candidate.index] = candidate.result
 	}
 	metadataErr := s.saveIngestBatchResultMetadataWithFailures(metadataCtx, tenantID, candidates, saveFailures)
+	batchUnlock()
 	if indexWork != nil {
 		s.finishCommitIndexUpdate(ctx, tenantID, indexWork, nil)
 	}
 	endStorageSpan(metadataSpan, metadataErr)
+	if hooks.Stats != nil {
+		hooks.Stats(stats)
+	}
 	if metadataErr != nil {
 		return results, metadataErr
 	}

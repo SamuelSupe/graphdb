@@ -1,4 +1,4 @@
-# GGraphDB 3.1.0 object-storage architecture
+# GGraphDB 3.1.1 object-storage architecture
 
 [中文](architecture.md) · [Deployment](user/release-deployment.md) · [OpenAPI](openapi.yaml)
 

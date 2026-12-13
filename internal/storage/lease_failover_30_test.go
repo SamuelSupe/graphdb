@@ -139,6 +139,62 @@ func TestS3WriterLeaseBackgroundRenewalAndGracefulHandover(t *testing.T) {
 	}
 }
 
+func TestS3WriterLeaseHandoverAfterUnacknowledgedRenewal(t *testing.T) {
+	ctx := context.Background()
+	srv := newFakeS3Server(t, "graphdb-lease-renew-lost-response", false)
+	objects := srv.newStore(t)
+	writerA := NewTenantStoreWithOptions(objects, "prod", TenantStoreOptions{InstanceID: "writer-a", LeaseTTL: time.Minute})
+	defer writerA.StopBackground()
+	writerB := NewTenantStoreWithOptions(srv.newStore(t), "prod", TenantStoreOptions{InstanceID: "writer-b", LeaseTTL: time.Minute})
+	defer writerB.StopBackground()
+
+	for _, tc := range []struct {
+		name   string
+		change func(*WriterLease)
+	}{
+		{"renewed", nil},
+		{"owner", func(l *WriterLease) { l.OwnerID = "writer-c" }},
+		{"token", func(l *WriterLease) { l.FenceToken += "-new" }},
+		{"epoch", func(l *WriterLease) { l.FenceEpoch++ }},
+		{"tenant", func(l *WriterLease) { l.TenantID = "tenant-other" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tenantID := "tenant-" + tc.name
+			key := writerA.writerLeaseKey(tenantID)
+			if err := writerA.acquireWriterLease(ctx, tenantID); err != nil {
+				t.Fatal(err)
+			}
+			lease, meta, err := writerA.getWriterLease(ctx, tenantID, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A shutdown can cancel a renewal response after S3 applied its PUT,
+			// leaving the old ETag in the local cache.
+			lease.ExpiresAt = lease.ExpiresAt.Add(time.Second)
+			if tc.change != nil {
+				tc.change(&lease)
+			}
+			remote, err := writerA.putLease(ctx, key, lease, meta)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writerA.ReleaseHeldWriterLeases(ctx)
+			if tc.change != nil {
+				if current, err := objectMeta(ctx, objects, key); err != nil || current.ETag != remote.ETag {
+					t.Fatalf("release overwrote a different lease: current=%+v remote=%+v err=%v", current, remote, err)
+				}
+				return
+			}
+			if err := writerB.acquireWriterLease(ctx, tenantID); err != nil {
+				t.Fatalf("immediate takeover after unacknowledged renewal: %v", err)
+			}
+			if current, err := writerB.GetWriterLease(ctx, tenantID); err != nil || current.OwnerID != writerB.InstanceID || current.FenceEpoch != lease.FenceEpoch+1 {
+				t.Fatalf("lease after handover = %+v, err=%v", current, err)
+			}
+		})
+	}
+}
+
 func TestS3WriterLeaseParallelMultiTenantRenewalAndHandover(t *testing.T) {
 	ctx := context.Background()
 	srv := newFakeS3Server(t, "graphdb-lease-parallel", false)

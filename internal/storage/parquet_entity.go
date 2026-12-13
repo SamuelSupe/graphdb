@@ -111,7 +111,7 @@ func (s *TenantStore) putParquetEntityPageObject(ctx context.Context, key string
 			return ObjectMeta{}, err
 		}
 	}
-	meta, err := s.Objects.PutConditional(ctx, key, data, PutCondition{IfNoneMatch: true})
+	meta, err := s.createIndexPage(ctx, key, data)
 	if err == nil {
 		s.recordObjectKeySize(key, int64(len(data)))
 	}
@@ -381,7 +381,7 @@ func marshalParquetEntityPageWithWorkspacePool(ctx context.Context, page EntityP
 	work := pool.get()
 	defer pool.put(work)
 	schema := parquetEntityPageArrowSchema()
-	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+	builder := array.NewRecordBuilder(parquetio.PooledAllocator(), schema)
 	defer builder.Release()
 	pageUpdatedAt := parquetio.FormatTime(page.UpdatedAt)
 
@@ -471,8 +471,7 @@ func marshalParquetEntityPageWithWorkspacePool(ctx context.Context, page EntityP
 	defer record.Release()
 	var buf bytes.Buffer
 	writerProps := parquetio.DataWriterProperties(schema)
-	arrowProps := pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema(), pqarrow.WithAllocator(memory.DefaultAllocator))
-	writer, err := pqarrow.NewFileWriter(schema, &buf, writerProps, arrowProps)
+	writer, err := pqarrow.NewFileWriter(schema, &buf, writerProps, parquetio.DefaultArrowWriterProperties())
 	if err != nil {
 		return nil, err
 	}

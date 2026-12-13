@@ -1,8 +1,8 @@
-# Deploy GGraphDB 3.1.0
+# Deploy GGraphDB 3.1.1
 
-[简体中文](release-deployment.zh-CN.md) · [Quickstart](quickstart.md) · [Download v3.1.0](https://github.com/SamuelSupe/graphdb/releases/tag/v3.1.0)
+[简体中文](release-deployment.zh-CN.md) · [Quickstart](quickstart.md) · [Download v3.1.1](https://github.com/SamuelSupe/graphdb/releases/tag/v3.1.1)
 
-Use the explicit **v3.1.0** tag on the `3.0` object-storage branch. GitHub's
+Use the explicit **v3.1.1** tag on the `3.0` object-storage branch. GitHub's
 **Latest** release follows 2.x on `main`. The [2.8.1 deployment guide](https://github.com/SamuelSupe/graphdb/blob/v2.8.1/docs/user/release-deployment.md)
 covers the earlier local-disk and Raft deployments.
 
@@ -11,14 +11,14 @@ covers the earlier local-disk and Raft deployments.
 Choose one of the two procedures below. Start in an empty directory with
 `curl` and `tar` available. Each archive has a matching `.sha256` file.
 Continue only after the checksum passes and the binary reports version
-`3.1.0`. Keep the same shell for startup so the `graphdb` variable is set.
+`3.1.1`. Keep the same shell for startup so the `graphdb` variable is set.
 
 ### Linux binary
 
 | Architecture | Release asset |
 | --- | --- |
-| x86_64 | `graphdb-v3.1.0-linux-amd64.tar.gz` |
-| aarch64 | `graphdb-v3.1.0-linux-arm64.tar.gz` |
+| x86_64 | `graphdb-v3.1.1-linux-amd64.tar.gz` |
+| aarch64 | `graphdb-v3.1.1-linux-arm64.tar.gz` |
 
 ```sh
 case "$(uname -m)" in
@@ -26,8 +26,8 @@ case "$(uname -m)" in
   aarch64|arm64) arch=arm64 ;;
   *) echo 'Unsupported architecture' >&2; exit 1 ;;
 esac
-archive="graphdb-v3.1.0-linux-$arch.tar.gz"
-url="https://github.com/SamuelSupe/graphdb/releases/download/v3.1.0/$archive"
+archive="graphdb-v3.1.1-linux-$arch.tar.gz"
+url="https://github.com/SamuelSupe/graphdb/releases/download/v3.1.1/$archive"
 curl -fL -o "$archive" "$url" &&
 curl -fL -o "$archive.sha256" "$url.sha256" &&
 sha256sum -c "$archive.sha256" &&
@@ -38,31 +38,31 @@ graphdb="$PWD/${archive%.tar.gz}/graphdb" &&
 
 ### Full archive
 
-`graphdb-v3.1.0.tar.gz` includes source, SDKs and these executables.
+`graphdb-v3.1.1.tar.gz` includes source, SDKs and these executables.
 
 | Platform | Extracted path |
 | --- | --- |
-| Linux AMD64 | `v3.1.0/bin/graphdb-linux-amd64` |
-| Linux ARM64 | `v3.1.0/bin/graphdb-linux-arm64` |
-| macOS Apple Silicon | `v3.1.0/bin/graphdb-darwin-arm64` |
+| Linux AMD64 | `v3.1.1/bin/graphdb-linux-amd64` |
+| Linux ARM64 | `v3.1.1/bin/graphdb-linux-arm64` |
+| macOS Apple Silicon | `v3.1.1/bin/graphdb-darwin-arm64` |
 
 Use `shasum` as shown or substitute `sha256sum -c "$archive.sha256"`
 on Linux if `shasum` is unavailable.
 
 ```sh
-archive=graphdb-v3.1.0.tar.gz
+archive=graphdb-v3.1.1.tar.gz
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) platform=linux-amd64 ;;
   Linux-aarch64|Linux-arm64) platform=linux-arm64 ;;
   Darwin-arm64) platform=darwin-arm64 ;;
   *) echo 'Unsupported platform' >&2; exit 1 ;;
 esac
-url="https://github.com/SamuelSupe/graphdb/releases/download/v3.1.0/$archive"
+url="https://github.com/SamuelSupe/graphdb/releases/download/v3.1.1/$archive"
 curl -fL -o "$archive" "$url" &&
 curl -fL -o "$archive.sha256" "$url.sha256" &&
 shasum -a 256 -c "$archive.sha256" &&
 tar -xzf "$archive" &&
-graphdb="$PWD/v3.1.0/bin/graphdb-$platform" &&
+graphdb="$PWD/v3.1.1/bin/graphdb-$platform" &&
 "$graphdb" version
 ```
 
@@ -121,6 +121,17 @@ tenant access controls and TLS before allowing external traffic.
 - `GRAPHDB_INGEST_MODE=wal` enables asynchronous batch ingestion. The binary
   defaults to `direct`. The [SDK guide](sdk.md) explains how to check the
   terminal result after a WAL acknowledgment.
+- `GRAPHDB_WRITE_MAX_PER_TENANT` defaults to `1`. In sync mode, a WAL request
+  holds a write slot through durable acceptance, then releases it before an optional
+  wait for commit. For concurrent producers on one tenant, test `2` on a
+  separate instance before trying `4`. The limit applies to
+  other HTTP writes as well. Compare time to a successful `min_version`
+  read, outstanding WAL bytes, index lag, throttling and memory at the same
+  durability level. Changing the WAL shard count will not split one tenant.
+- New entity and edge index pages enter the object byte caches on first read.
+  A first read can incur an object GET. Measure read traffic and index catch-up
+  alongside peak process RSS. The cache budgets do not bound the entire Go heap
+  or include memory used by the object store.
 
 <a id="upgrade-from-20"></a>
 
@@ -130,7 +141,7 @@ tenant access controls and TLS before allowing external traffic.
 original installation intact. Plan and verify a separate logical migration
 to a new bucket or prefix before cutting over.
 
-**From 3.0.0.** Schedule a maintenance window. Mixed-version operation and
+**From 3.0.0 or 3.1.0.** Schedule a maintenance window. Mixed-version operation and
 in-place downgrade are unverified.
 
 1. Pause producers and drain in-flight requests. For WAL writers, check
@@ -141,7 +152,7 @@ in-place downgrade are unverified.
    Back up the complete object prefix, including WAL segments, checkpoints
    and receipts, plus coordinator data, configuration and member identities.
    Verify the backup before replacing any executable.
-3. Replace all service and coordinator binaries with 3.1.0 while stopped.
+3. Replace all service and coordinator binaries with 3.1.1 while stopped.
    Preserve the bucket, prefix, coordination mode, member configuration,
    `GRAPHDB_INGEST_WAL_SHARDS` and each configured `GRAPHDB_INSTANCE_ID`.
 4. Start the remote coordinators first, then the write services and readers.
@@ -152,4 +163,4 @@ in-place downgrade are unverified.
 If recovery requires the previous release, isolate the new deployment and
 restore the verified pre-upgrade state to a separate environment. Reconcile
 writes accepted after the backup before switching traffic. Do not point the
-older binaries at state already modified by 3.1.0.
+older binaries at state already modified by 3.1.1.

@@ -99,7 +99,7 @@ func entityPageDataPackGroups(pages []EntityPageData, packPages bool, maxBytes i
 	groups := planIndexPacksWithMaxBytes(items, maxBytes)
 	out := bounded
 	for _, group := range groups {
-		packed := entityPageDataPackGroup{ID: group.ID}
+		packed := entityPageDataPackGroup{ID: group.ID, Pages: make([]EntityPageData, 0, len(group.Items))}
 		for _, item := range group.Items {
 			packed.Pages = append(packed.Pages, byShard[item.ID])
 		}
@@ -117,6 +117,10 @@ func mergeEntityPagePack(group entityPageDataPackGroup) EntityPageData {
 	if len(group.Pages) == 1 {
 		return group.Pages[0]
 	}
+	rows := 0
+	for _, page := range group.Pages {
+		rows += len(page.Entities)
+	}
 	first := group.Pages[0]
 	merged := EntityPageData{
 		LayoutVersion: CurrentObjectLayoutVersion,
@@ -125,6 +129,9 @@ func mergeEntityPagePack(group entityPageDataPackGroup) EntityPageData {
 		Version:       first.Version,
 		UpdatedAt:     first.UpdatedAt,
 		hashCanonical: true,
+	}
+	if rows > 0 {
+		merged.Entities = make([]graph.Entity, 0, rows)
 	}
 	for _, page := range group.Pages {
 		merged.Entities = append(merged.Entities, page.Entities...)

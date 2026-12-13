@@ -153,7 +153,7 @@ func (s *IngestService) appendPreparedBatchState(
 	if len(items) != len(plans) {
 		return fmt.Errorf("prepared ingest plan count mismatch")
 	}
-	envelopes := make([]walPreparedEnvelope, 0, len(items))
+	envelopes := make([]encodedWALPreparedItem, 0, len(items))
 	recordIDs := make([]string, 0, len(items))
 	planBytes := make(map[string]int64, len(items))
 	for index, pending := range items {
@@ -179,16 +179,16 @@ func (s *IngestService) appendPreparedBatchState(
 			return err
 		}
 		planBytes[pending.envelope.RecordID] = int64(len(encoded))
-		envelopes = append(envelopes, walPreparedEnvelope{
+		envelopes = append(envelopes, encodedWALPreparedItem{
 			RecordID: pending.envelope.RecordID,
-			Prepared: plans[index],
+			Prepared: encoded,
 		})
 		recordIDs = append(recordIDs, pending.envelope.RecordID)
 	}
 	if len(envelopes) == 0 {
 		return nil
 	}
-	payload, err := json.Marshal(walPreparedBatchEnvelope{Items: envelopes})
+	payload, err := json.Marshal(encodedWALPreparedBatch{Items: envelopes})
 	if err != nil {
 		return err
 	}

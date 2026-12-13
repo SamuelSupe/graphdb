@@ -8,18 +8,22 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestIngestDurableBatchPublishesOneSegmentAndManifest(t *testing.T) {
-	objects := newIngestBatchCountingStore(NewMemoryStore())
+	reads := &ingestPublishSlotObjectStore{ObjectStore: NewMemoryStore()}
+	reads.reset()
+	objects := newIngestBatchCountingStore(reads)
 	store := NewTenantStore(objects, "test")
 	if _, err := store.InitTenant(context.Background(), "tenant-a"); err != nil {
 		t.Fatal(err)
 	}
 	objects.reset()
+	reads.reset()
 
 	results, err := store.IngestDurableBatch(context.Background(), "tenant-a", []IngestBatchEntry{
 		{Request: ingestEntityRequest("batch-1", "host:1")},
@@ -47,6 +51,69 @@ func TestIngestDurableBatchPublishesOneSegmentAndManifest(t *testing.T) {
 	if puts := objects.countLooseCommits(store.commitPrefix("tenant-a"), store.commitSegmentPrefix("tenant-a")); puts != 0 {
 		t.Fatalf("loose commit PUTs = %d, want 0", puts)
 	}
+	if gets := reads.getCount(store.relationSchemaCatalogKey("tenant-a")); gets != 1 {
+		t.Fatalf("relation schema GETs = %d, want a single snapshot for this publication", gets)
+	}
+}
+
+func TestIngestDurableBatchWaitsForOverlappingReceiptBeforeReplay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		const tenant = "tenant-a"
+		objects := &blockOncePutStore{
+			ObjectStore: NewMemoryStore(), substring: "/ingest/agent/batches/collector-a/shared.parquet",
+			paused: make(chan struct{}), resume: make(chan struct{}),
+		}
+		store := NewTenantStore(objects, "test")
+		defer store.ShutdownTasks(ctx)
+		resume := sync.OnceFunc(func() { close(objects.resume) })
+		defer resume()
+		type outcome struct {
+			results []IngestResult
+			err     error
+		}
+		flush := func(entries ...IngestBatchEntry) <-chan outcome {
+			done := make(chan outcome, 1)
+			go func() {
+				results, err := store.IngestDurableBatch(ctx, tenant, entries)
+				done <- outcome{results, err}
+			}()
+			return done
+		}
+		first := flush(IngestBatchEntry{Request: ingestEntityRequest("shared", "host:first")})
+		select {
+		case <-objects.paused:
+		case got := <-first:
+			t.Fatalf("first batch ended before receipt write: %+v", got)
+		}
+		// An orphan stream can race a local flush after manifest publication.
+		second := flush(
+			IngestBatchEntry{Request: ingestEntityRequest("other", "host:other")},
+			IngestBatchEntry{Request: ingestEntityRequest("shared", "host:conflict")},
+		)
+		synctest.Wait()
+		if version, err := store.CurrentVersion(ctx, tenant); err != nil || version != 1 {
+			t.Fatalf("second batch published before original receipt: version=%d err=%v", version, err)
+		}
+		probe, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		unlock, err := store.lockTenantForeground(probe, tenant)
+		if err != nil {
+			t.Fatalf("receipt I/O blocked unrelated foreground writes: %v", err)
+		}
+		unlock()
+		resume()
+		if got := <-first; got.err != nil || len(got.results) != 1 || got.results[0].Version != 1 {
+			t.Fatalf("first batch: %+v", got)
+		}
+		if got := <-second; got.err != nil || len(got.results) != 2 || got.results[0].Version != 2 ||
+			got.results[1].ErrorCode != IngestErrorIdempotencyConflict || got.results[1].Applied != 0 {
+			t.Fatalf("overlapping batch: %+v", got)
+		}
+		if version, err := store.CurrentVersion(ctx, tenant); err != nil || version != 2 {
+			t.Fatalf("conflicting request consumed a version: version=%d err=%v", version, err)
+		}
+	})
 }
 
 func TestConcurrentDirectIngestPreservesConflictAndReplay(t *testing.T) {

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"container/list"
 	"context"
 	"errors"
@@ -40,6 +41,7 @@ type WriterObjectCache struct {
 type writerObjectEntry struct {
 	key       string
 	data      []byte
+	manifest  *validatedManifestVersion
 	hasData   bool
 	meta      ObjectMeta
 	hasMeta   bool
@@ -47,6 +49,11 @@ type writerObjectEntry struct {
 	expiresAt time.Time
 	size      int64
 	elem      *list.Element
+}
+
+type validatedManifestVersion struct {
+	tenantID string
+	version  int64
 }
 
 type writerListEntry struct {
@@ -193,7 +200,7 @@ func (s *WriterObjectCache) Put(ctx context.Context, key string, data []byte) er
 	}
 	// Put does not return the store ETag. Keep cached bytes but do not synthesize
 	// metadata that may later be used as an If-Match value.
-	s.finishMutation(key, generation, data, ObjectMeta{Key: key}, false, false)
+	s.finishMutation(ctx, key, generation, data, ObjectMeta{Key: key}, false, false)
 	return nil
 }
 
@@ -204,7 +211,7 @@ func (s *WriterObjectCache) PutConditional(ctx context.Context, key string, data
 		s.invalidateMutation(key)
 		return meta, err
 	}
-	s.finishMutation(key, generation, data, meta, true, false)
+	s.finishMutation(ctx, key, generation, data, meta, true, false)
 	return meta, nil
 }
 
@@ -214,7 +221,7 @@ func (s *WriterObjectCache) Delete(ctx context.Context, key string) error {
 		s.invalidateMutation(key)
 		return err
 	}
-	s.finishMutation(key, generation, nil, ObjectMeta{}, false, true)
+	s.finishMutation(ctx, key, generation, nil, ObjectMeta{}, false, true)
 	return nil
 }
 
@@ -225,7 +232,7 @@ func (s *WriterObjectCache) DeleteConditional(ctx context.Context, key string, c
 		s.invalidateMutation(key)
 		return err
 	}
-	s.finishMutation(key, generation, nil, ObjectMeta{}, false, true)
+	s.finishMutation(ctx, key, generation, nil, ObjectMeta{}, false, true)
 	return nil
 }
 
@@ -331,6 +338,28 @@ func (s *WriterObjectCache) getCachedExists(key string) (exists bool, hit bool) 
 	}
 	s.objectLRU.MoveToFront(entry.elem)
 	return true, true
+}
+
+// Keep the decoded version on the same LRU entry as the bytes. A late decode
+// may finish after a publication, tenant restore, or watch invalidation.
+func (s *WriterObjectCache) rememberManifestVersion(key string, data []byte, m Manifest) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := s.objects[key]
+	if entry != nil && entry.hasMeta && entry.hasData && entry.manifest == nil && bytes.Equal(entry.data, data) {
+		entry.manifest = &validatedManifestVersion{tenantID: m.TenantID, version: m.Version}
+	}
+}
+
+func (s *WriterObjectCache) cachedManifestVersion(key, tenantID string) (int64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := s.objects[key]
+	if entry == nil || entry.manifest == nil || entry.manifest.tenantID != tenantID {
+		return 0, false
+	}
+	s.objectLRU.MoveToFront(entry.elem)
+	return entry.manifest.version, true
 }
 
 func (s *WriterObjectCache) getDataWithMeta(key string) ([]byte, ObjectMeta, bool, error) {
@@ -481,9 +510,10 @@ func (s *WriterObjectCache) fillObject(key string, generation uint64, entry writ
 	}
 }
 
-func (s *WriterObjectCache) finishMutation(key string, generation uint64, data []byte, meta ObjectMeta, hasMeta, deleted bool) {
+func (s *WriterObjectCache) finishMutation(ctx context.Context, key string, generation uint64, data []byte, meta ObjectMeta, hasMeta, deleted bool) {
 	size := int64(len(data))
-	cacheable := s.cacheableData(data)
+	metadataOnly := hasMeta && isIndexPageWrite(ctx, key)
+	cacheable := !metadataOnly && s.cacheableData(data)
 	if cacheable {
 		data = append([]byte(nil), data...)
 	}
@@ -500,6 +530,9 @@ func (s *WriterObjectCache) finishMutation(key string, generation uint64, data [
 	switch {
 	case deleted:
 		s.cacheNegativeLocked(key)
+	case metadataOnly:
+		s.removeObjectLocked(key)
+		s.cacheMetaLocked(key, meta)
 	case cacheable:
 		s.cachePositiveLocked(key, data, meta, hasMeta)
 	default:
@@ -512,6 +545,7 @@ func (s *WriterObjectCache) cachePositiveLocked(key string, data []byte, meta Ob
 	entry := s.ensureObjectEntryLocked(key)
 	s.bytes -= entry.size
 	entry.data = data
+	entry.manifest = nil
 	entry.hasData = true
 	entry.size = int64(len(entry.data))
 	entry.meta = normalizeObjectMeta(key, meta)
@@ -547,6 +581,7 @@ func (s *WriterObjectCache) cacheMetaLocked(key string, meta ObjectMeta) {
 	if entry.hasData && (!entry.hasMeta || entry.meta.ETag != meta.ETag) {
 		s.bytes -= entry.size
 		entry.data = nil
+		entry.manifest = nil
 		entry.size = 0
 		entry.hasData = false
 	}
@@ -566,6 +601,7 @@ func (s *WriterObjectCache) cacheNegativeLocked(key string) {
 	entry := s.ensureObjectEntryLocked(key)
 	s.bytes -= entry.size
 	entry.data = nil
+	entry.manifest = nil
 	entry.hasData = false
 	entry.meta = ObjectMeta{Key: key}
 	entry.hasMeta = false

@@ -116,7 +116,8 @@ func (binding ScanCursorBinding) PinGeneration(raw string) (string, error) {
 }
 
 // GetScanCursorBinding requires the current catalog to match the borrowed graph
-// version. The binding remains valid after that catalog is replaced.
+// version. On ErrNotFound the binding still carries the verified generation for
+// PinGeneration if the caller can independently verify the current graph head.
 func (s *TenantStore) GetScanCursorBinding(ctx context.Context, tenantID string, version int64) (ScanCursorBinding, error) {
 	if err := ValidateTenantID(tenantID); err != nil {
 		return ScanCursorBinding{}, err
@@ -133,7 +134,7 @@ func (s *TenantStore) GetScanCursorBinding(ctx context.Context, tenantID string,
 	fresh := ok && time.Since(cached.checkedAt) < s.lifecycleCacheTTL()
 	if fresh && (!cached.meta.Exists || cached.catalog.Version != version) {
 		s.lockMu.Unlock()
-		return ScanCursorBinding{}, ErrNotFound
+		return binding, ErrNotFound
 	}
 	if fresh && cached.meta.Exists && cached.contentHash != "" && cached.catalog.Version == version {
 		binding.version, binding.contentHash = version, cached.contentHash
@@ -143,10 +144,10 @@ func (s *TenantStore) GetScanCursorBinding(ctx context.Context, tenantID string,
 	s.lockMu.Unlock()
 	catalog, _, err := s.loadIndexCatalog(ctx, tenantID, false)
 	if err != nil {
-		return ScanCursorBinding{}, err
+		return binding, err
 	}
 	if catalog.Version != version || catalog.contentHash == "" {
-		return ScanCursorBinding{}, ErrNotFound
+		return binding, ErrNotFound
 	}
 	binding.version, binding.contentHash = version, catalog.contentHash
 	return binding, nil

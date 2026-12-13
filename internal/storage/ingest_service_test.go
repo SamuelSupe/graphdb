@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
@@ -152,6 +153,48 @@ func TestIngestSchedulerCollectsAcceptedWorkBeforeExpiredDispatch(t *testing.T) 
 			}
 		}
 	}
+}
+
+func TestWaitCommittedDoesNotForceLaterBatches(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		service := &IngestService{
+			config: IngestServiceConfig{FlushInterval: time.Hour, FlushMaxRequests: 4, FlushMaxBytes: 1024},
+			runCtx: ctx, enqueueCh: make(chan *ingestPending), readyCh: make(chan ingestTenantFlush, 1),
+			forceCh: make(chan ingestForceRequest), completeCh: make(chan ingestWorkerCompletion),
+			shutdownCh: make(chan struct{}), schedulerOK: make(chan struct{}),
+		}
+		go service.schedule()
+		first := &ingestPending{acceptedLSN: 1, done: make(chan struct{}), envelope: walIngestEnvelope{
+			TenantID: "tenant-a", RecordID: "first", AcceptedAt: time.Now(), Request: IngestRequest{FullSync: true},
+		}}
+		service.enqueueCh <- first
+		<-service.readyCh
+		second := &ingestPending{acceptedLSN: 2, envelope: walIngestEnvelope{
+			TenantID: "tenant-a", RecordID: "second", AcceptedAt: time.Now(),
+		}}
+		service.enqueueCh <- second
+		// A late synchronous waiter for the in-flight batch must not turn
+		// unrelated asynchronous writes into one-request publications.
+		done := make(chan error, 1)
+		go func() {
+			_, err := service.WaitCommitted(ctx, acceptanceFromPending(first, "writer", IngestWALDurabilitySync))
+			done <- err
+		}()
+		synctest.Wait()
+		close(first.done)
+		service.completeCh <- ingestWorkerCompletion{tenantID: "tenant-a", maxLSN: 1}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		select {
+		case <-service.readyCh:
+			t.Fatal("waiting for the in-flight batch bypassed the next batch's flush interval")
+		default:
+		}
+	})
 }
 
 func TestIngestSchedulerPreservesForceDuringFailedFlush(t *testing.T) {

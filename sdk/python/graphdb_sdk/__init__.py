@@ -46,7 +46,7 @@ from .errors import (
     GraphDBAPIError,
 )
 
-__version__ = "3.1.0"
+__version__ = "3.1.1"
 
 __all__ = [
     "GraphDBClient",

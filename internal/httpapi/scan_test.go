@@ -176,6 +176,71 @@ func TestHTTPWarmScanCursorSurvivesManifestAdvanceAndCacheClear(t *testing.T) {
 	}
 }
 
+func TestHTTPWarmScanChecksGenerationOncePerReadPath(t *testing.T) {
+	for _, indexed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("indexed=%v", indexed), func(t *testing.T) {
+			ctx := context.Background()
+			base := storage.NewMemoryStore()
+			counting := &queryCountingStore{ObjectStore: base}
+			protected := storage.NewReadProtectedObjectStore(counting, storage.ReadProtectionConfig{})
+			objects := storage.NewWriterObjectCache(protected, storage.WriterObjectCacheConfig{MaxKeys: 256, NegativeTTL: time.Minute})
+			store := storage.NewTenantStore(objects, "test")
+			store.LifecycleCacheTTL = time.Minute
+			seedHTTPScanTenant(t, ctx, store)
+			if indexed {
+				if _, err := store.RebuildIndexes(ctx, "tenant-a"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cache := storage.NewReaderCache(store, time.Minute)
+			defer cache.Close()
+			if _, _, err := cache.Load(ctx, "tenant-a"); err != nil {
+				t.Fatal(err)
+			}
+			handler := (&Server{Store: store, Cache: cache, Mode: "all"}).Handler()
+			const path = "/v1/entities?kind=host&limit=1"
+			firstPage := func() storage.EntityScanResult {
+				t.Helper()
+				before := counting.countContains("/control/tenant-generations/")
+				first := serveJSON(handler, http.MethodGet, path, "tenant-a", nil)
+				var page storage.EntityScanResult
+				if first.Code != http.StatusOK || json.Unmarshal(first.Body.Bytes(), &page) != nil || len(page.Entities) != 1 || page.IndexedRead || page.NextCursor == "" {
+					t.Fatalf("warm page = %d %s", first.Code, first.Body.String())
+				}
+				if got := counting.countContains("/control/tenant-generations/") - before; got != 1 {
+					t.Errorf("warm page read generation %d times, want one fresh lookup", got)
+				}
+				return page
+			}
+			original := firstPage()
+			before := counting.countContains("/control/tenant-generations/")
+			edges := serveJSON(handler, http.MethodGet, "/v1/edges?type=runs_on&limit=1", "tenant-a", nil)
+			if got := counting.countContains("/control/tenant-generations/") - before; edges.Code != http.StatusOK || got != 1 {
+				t.Fatalf("warm edges = %d %s, generation lookups = %d", edges.Code, edges.Body.String(), got)
+			}
+			// Simulate another writer advancing the generation without changing
+			// the cached graph version or invalidating this node's object cache.
+			if err := base.Put(ctx, "test/control/tenant-generations/tenant-a.json", []byte("3")); err != nil {
+				t.Fatal(err)
+			}
+			if stale := serveJSON(handler, http.MethodGet, path+"&cursor="+original.NextCursor, "tenant-a", nil); stale.Code == http.StatusOK {
+				t.Fatalf("accepted cursor from previous generation: %s", stale.Body.String())
+			}
+			fresh := firstPage()
+			before = counting.countContains("/control/tenant-generations/")
+			second := serveJSON(handler, http.MethodGet, path+"&cursor="+fresh.NextCursor, "tenant-a", nil)
+			var page storage.EntityScanResult
+			if second.Code != http.StatusOK || json.Unmarshal(second.Body.Bytes(), &page) != nil ||
+				len(page.Entities) != 1 || page.Entities[0].ID == fresh.Entities[0].ID || page.NextCursor != "" || page.IndexedRead != indexed {
+				t.Fatalf("new generation continuation = %d %s", second.Code, second.Body.String())
+			}
+			if got := counting.countContains("/control/tenant-generations/") - before; indexed && got != 1 {
+				t.Errorf("index continuation read generation %d times, want one fresh lookup", got)
+			}
+		})
+	}
+}
+
 func TestHTTPListEdgesCursorStaysOnPinnedVersionAfterManifestAdvance(t *testing.T) {
 	ctx := context.Background()
 	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
