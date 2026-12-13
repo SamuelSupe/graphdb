@@ -1931,3 +1931,40 @@ func (s *IngestService) recover(records []IngestWALRecord) ([]*ingestPending, er
 	}
 	return recovery.finish(s)
 }
+
+func TestIngestSharedShardBudgetAcrossTenants(t *testing.T) {
+	ctx := context.Background()
+	store := NewTenantStore(NewMemoryStore(), "prod")
+	defer store.StopBackground()
+	cfg := DefaultIngestServiceConfig("shards")
+	cfg.WAL.Objects = store.Objects
+	cfg.WAL.Prefix = "prod"
+	cfg.OwnerID = "writer"
+	cfg.WALShards = 2
+	cfg.QueueMemoryBytes = 64 << 10
+	cfg.FlushInterval = time.Hour
+	for _, tenant := range []string{"tenant-a", "tenant-b"} {
+		if _, err := store.Commit(ctx, tenant, graph.Mutations{UpsertCITypes: []graph.CIType{{Name: "host"}}}, CommitOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc, err := OpenShardedIngestService(store, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close(ctx)
+	req := ingestEntityRequest("budget", "host:1")
+	req.Items[0].Entity.Fields["name"] = strings.Repeat("x", 40<<10)
+	if _, err := svc.Accept(ctx, "tenant-a", req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Accept(ctx, "tenant-b", req); !errors.Is(err, ErrIngestQueueFull) {
+		t.Fatalf("cross shard quota: %v", err)
+	}
+	if err := svc.FlushTenant(ctx, "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Accept(ctx, "tenant-b", req); err != nil {
+		t.Fatal(err)
+	}
+}

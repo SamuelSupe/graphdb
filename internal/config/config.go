@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"math"
+	"math/bits"
 	"net/url"
 	"os"
 	"runtime"
@@ -16,6 +17,7 @@ import (
 )
 
 type Config struct {
+	MemoryBudgetBytes                 int64
 	S3                                storage.S3Config
 	Backup                            backupstore.Config
 	Addr                              string
@@ -355,6 +357,7 @@ func Load() (Config, error) {
 		}
 	}
 	for _, e := range []bytesEnv{
+		{"GRAPHDB_MEMORY_BUDGET_BYTES", &cfg.MemoryBudgetBytes},
 		{"GRAPHDB_READER_ENTITY_PAGE_CACHE_MAX_BYTES", &cfg.ReaderEntityPageCacheMaxBytes},
 		{"GRAPHDB_READER_CACHE_MAX_BYTES", &cfg.ReaderCacheMaxBytes},
 		{"GRAPHDB_MAINTENANCE_MAX_BYTES", &cfg.MaintenanceMaxBytes},
@@ -460,6 +463,9 @@ func Load() (Config, error) {
 	if err := cfg.ValidateCoordination(); err != nil {
 		return Config{}, err
 	}
+	if err := cfg.applyMemoryBudget(); err != nil {
+		return Config{}, err
+	}
 	if err := cfg.validateIngest(); err != nil {
 		return Config{}, err
 	}
@@ -514,6 +520,64 @@ func firstNonEmptyEnv(keys ...string) string {
 		}
 	}
 	return ""
+}
+
+// Reserve a quarter for transient work like decoding, queries and checkpoint
+// encoding. These are pool admission estimates, not a bound on process RSS.
+// Never increase a smaller operator limit or turn a disabled cache back on.
+func (cfg *Config) applyMemoryBudget() error {
+	if cfg.MemoryBudgetBytes == 0 {
+		return nil
+	}
+	if cfg.MemoryBudgetBytes < 64<<20 {
+		return fmt.Errorf("GRAPHDB_MEMORY_BUDGET_BYTES must be zero or at least 64 MiB")
+	}
+	pools := []*int64{&cfg.ReaderCacheMaxBytes, &cfg.ReaderIndexCacheMaxBytes, &cfg.ReaderEntityPageCacheMaxBytes, &cfg.BlockCacheMaxMemoryBytes, &cfg.MaintenanceMaxBytes}
+	if cfg.Mode != "reader" {
+		pools = append(pools, &cfg.WriteCacheMaxBytes)
+		if cfg.WriterObjectCache {
+			if cfg.WriterObjectCacheMaxBytes == 0 {
+				cfg.WriterObjectCacheMaxBytes = 512 << 20
+			}
+			pools = append(pools, &cfg.WriterObjectCacheMaxBytes)
+		}
+		if cfg.IngestMode == "wal" {
+			pools = append(pools, &cfg.IngestQueueMemoryBytes)
+		}
+	}
+	// Zero on these pools selects a built-in default rather than disabling it.
+	if cfg.ReaderCacheMaxBytes == 0 {
+		cfg.ReaderCacheMaxBytes = 512 << 20
+	}
+	if cfg.MaintenanceMaxBytes == 0 {
+		cfg.MaintenanceMaxBytes = 1 << 30
+	}
+	if cfg.ReaderIndexCacheMaxBytes == 0 {
+		cfg.ReaderIndexCacheMaxBytes = 384 << 20
+	}
+	if cfg.ReaderEntityPageCacheMaxBytes == 0 {
+		cfg.ReaderEntityPageCacheMaxBytes = 1 << 30
+	}
+	var total int64
+	for _, p := range pools {
+		if *p > math.MaxInt64-total {
+			return fmt.Errorf("configured memory pools exceed int64 capacity")
+		}
+		total += *p
+	}
+	limit := cfg.MemoryBudgetBytes/4*3 - int64(len(pools))
+	if total > limit {
+		// Allocate proportionally without overflowing when multiplying byte counts.
+		for _, p := range pools {
+			if *p == 0 {
+				continue
+			}
+			hi, lo := bits.Mul64(uint64(*p), uint64(limit))
+			n, _ := bits.Div64(hi, lo, uint64(total))
+			*p = max(1, int64(n))
+		}
+	}
+	return nil
 }
 
 func (cfg Config) validateIngest() error {

@@ -6,7 +6,7 @@ GGraphDB provides lightweight Go and Python SDKs over the HTTP API. They do not
 import service `internal` packages and are safe to vendor into collectors,
 internal services, and operations tools.
 
-The Go and Python SDKs are version `3.1.1` and use the HTTP `/v1` API.
+The Go and Python SDKs are version `3.2.0` and use the HTTP `/v1` API.
 Both support direct results (`200` or `207`), asynchronous WAL acceptance
 (`202`), status polling, version checks, preconditions and atomic batches.
 

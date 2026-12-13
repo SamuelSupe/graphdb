@@ -5,7 +5,7 @@
 GGraphDB 提供基于 HTTP API 的轻量 Go 和 Python SDK。SDK 不导入服务端
 `internal` 包，可以安全地 vendoring 到采集器、内部服务和运维工具。
 
-Go 和 Python SDK 均为 `3.1.1`，使用 HTTP `/v1` 接口。两者都支持
+Go 和 Python SDK 均为 `3.2.0`，使用 HTTP `/v1` 接口。两者都支持
 direct 模式的终态结果（`200` 或 `207`）、WAL 异步接收（`202`）、
 状态轮询、版本检查、前置条件和原子批量写入。
 

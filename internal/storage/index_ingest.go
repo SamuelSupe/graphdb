@@ -12,6 +12,7 @@ import (
 const (
 	maxPendingIndexChanges     = 8192
 	maxBackgroundIndexUpdates  = 8
+	maxDeferredWALTargets      = 8
 	maxBackgroundIndexAttempts = 3
 )
 
@@ -89,16 +90,22 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 			return true
 		}
 	}
-	// An unreserved predecessor may need the full budget before it can finish.
-	if (!deferred && s.indexUnreservedTails[tenantID] != nil) || s.activeIngestIndexUpdates >= maxBackgroundIndexUpdates {
+	// A bounded overflow lane holds only WAL targets, never complete graphs.
+	// Deferred workers join the same build admission queue after their predecessor;
+	// they cannot pin memory that an earlier update needs to make progress.
+	atCapacity := s.activeIngestIndexUpdates >= maxBackgroundIndexUpdates
+	canDefer := deferOversized && work.manifest.Version > 0 && work.manifest.Version == work.version
+	if atCapacity && (!work.walTarget || s.activeIngestIndexUpdates >= maxBackgroundIndexUpdates+maxDeferredWALTargets) {
 		s.indexUpdateMu.Unlock()
 		release()
 		return false
 	}
 	if !deferred {
-		// Capacity can become available after the caller releases the tenant lock.
-		work.reservation = s.reserveIndexMemory(bytes)
-		if work.reservation == nil {
+		if !atCapacity && s.indexUnreservedTails[tenantID] == nil {
+			work.reservation = s.reserveIndexMemory(bytes)
+		}
+		deferred = work.reservation == nil
+		if deferred && !canDefer {
 			s.indexUpdateMu.Unlock()
 			release()
 			return false
@@ -108,7 +115,7 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 		// Retain only the delta until the predecessor and build budget are ready.
 		next := commitIndexUpdate{baseVersion: work.baseVersion, version: work.baseVersion, deferred: true, background: true, fence: work.fence}
 		overflow := s.mergeDeferredIndexUpdate(&next, work)
-		if overflow && !maintenance {
+		if overflow && !maintenance && !work.walTarget {
 			// The original update can still apply a single large batch incrementally.
 			s.indexUpdateMu.Unlock()
 			release()
@@ -185,6 +192,7 @@ func canMergePendingIndexUpdate(pending, next *commitIndexUpdate) bool {
 func mergePendingIndexUpdate(pending, next *commitIndexUpdate) {
 	pending.coalesced += next.coalesced + 1
 	pending.after = next.after
+	pending.manifest = next.manifest
 	pending.version = next.version
 	if pending.rebuild || next.rebuild || !canIncrementIndexes(pending.mutations) || !canIncrementIndexes(next.mutations) {
 		// Schema changes require rebuilding the catalog.

@@ -218,7 +218,7 @@ func (s *IngestService) appendPreparedBatchState(
 			delta := planBytes[current.envelope.RecordID]
 			if current.envelope.Prepared == nil {
 				current.bytes += delta
-				s.pendingBytes += delta
+				s.adjustQueueLocked(delta)
 			}
 			current.envelope.State = IngestStatePrepared
 			current.envelope.Prepared = plans[index]

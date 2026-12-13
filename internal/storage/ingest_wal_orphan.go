@@ -38,6 +38,12 @@ func unwrapWriterObjectCache(objects ObjectStore) ObjectStore {
 	return objects
 }
 
+type orphanScanResult struct {
+	done      chan struct{}
+	recovered int
+	err       error
+}
+
 // RecoverOrphanWriterWALs scans object-storage WAL streams belonging to other
 // stateless writers whose stream lease has expired, atomically claims each
 // expired stream via CAS, replays any unfinalized accepted batches in LSN order,
@@ -46,31 +52,58 @@ func (s *IngestService) RecoverOrphanWriterWALs(ctx context.Context) (int, error
 	if s == nil || s.wal == nil || s.wal.objects == nil {
 		return 0, nil
 	}
+	// The periodic maintenance pass and watch fallback share one scan.
+	s.orphanScanMu.Lock()
+	if active := s.orphanScan; active != nil {
+		s.orphanScanMu.Unlock()
+		select {
+		case <-active.done:
+			return active.recovered, active.err
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+	active := &orphanScanResult{done: make(chan struct{})}
+	s.orphanScan = active
+	s.orphanScanMu.Unlock()
+	defer func() {
+		s.orphanScanMu.Lock()
+		s.orphanScan = nil
+		close(active.done)
+		s.orphanScanMu.Unlock()
+	}()
+	active.recovered, active.err = s.scanOrphanWriterWALs(ctx)
+	return active.recovered, active.err
+}
+
+func (s *IngestService) scanOrphanWriterWALs(ctx context.Context) (int, error) {
 	objects := unwrapWriterObjectCache(s.wal.objects)
 	base := strings.Trim(strings.TrimSpace(s.wal.config.Prefix), "/")
 	writersPrefix := "wal/writers/"
 	if base != "" {
 		writersPrefix = path.Join(base, "wal", "writers") + "/"
 	}
-	listed, err := objects.List(ctx, writersPrefix)
-	if err != nil {
-		return 0, err
-	}
 	myStream := s.wal.config.streamID()
 	var leaseKeys []string
-	for _, info := range listed {
-		if path.Base(info.Key) != ingestWALLeaseObject {
-			continue
+	err := scanObjectPrefixFresh(ctx, objects, writersPrefix, func(listed []ObjectInfo) error {
+		for _, info := range listed {
+			if path.Base(info.Key) != ingestWALLeaseObject {
+				continue
+			}
+			rel := strings.TrimPrefix(info.Key, writersPrefix)
+			streamID, _, ok := strings.Cut(rel, "/")
+			if !ok || streamID == "" || streamID == myStream {
+				continue
+			}
+			if _, skip := s.config.SkipStreamIDs[streamID]; skip {
+				continue
+			}
+			leaseKeys = append(leaseKeys, info.Key)
 		}
-		rel := strings.TrimPrefix(info.Key, writersPrefix)
-		streamID, _, ok := strings.Cut(rel, "/")
-		if !ok || streamID == "" || streamID == myStream {
-			continue
-		}
-		if _, skip := s.config.SkipStreamIDs[streamID]; skip {
-			continue
-		}
-		leaseKeys = append(leaseKeys, info.Key)
+		return nil
+	})
+	if err != nil {
+		return 0, err
 	}
 	recoveredCount := 0
 	for _, leaseKey := range leaseKeys {

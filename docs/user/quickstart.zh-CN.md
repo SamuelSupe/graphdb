@@ -1,25 +1,19 @@
-# GGraphDB 3.1.1 快速上手
+# GGraphDB 3.2.0 快速上手
 
 [English](quickstart.md) · [发行版部署](release-deployment.zh-CN.md) · [Go 和 Python SDK](sdk.zh-CN.md)
 
-请使用 `3.0` 分支发布的 [v3.1.1](https://github.com/SamuelSupe/graphdb/releases/tag/v3.1.1)。
-GitHub 的 **Latest** 仍指向 2.x。本地磁盘版请参阅 [2.8.1 快速上手](https://github.com/SamuelSupe/graphdb/blob/v2.8.1/docs/user/quickstart.zh-CN.md)。
-
 ## 1. 选择一种启动方式
 
-**临时内存环境。** 按[发行包安装步骤](release-deployment.zh-CN.md)设置程序路径变量
-`graphdb`，在同一个终端执行以下命令。停止进程后，内存中的数据会丢失。
+在 3.2.0 源码根目录执行以下命令。内存模式仅供体验，进程退出后数据会清空。
 
 ```sh
-GRAPHDB_ADDR=127.0.0.1:8080 GRAPHDB_STORAGE=memory "$graphdb" serve
+go build -mod=readonly -o bin/graphdb ./cmd/graphdb
+GRAPHDB_ADDR=127.0.0.1:8080 GRAPHDB_STORAGE=memory ./bin/graphdb serve
 ```
 
-**可保留数据的 Compose 示例。** 也可以从指定版本的源码启动 Docker Compose。
-已有 v3.1.1 源码时，在仓库根目录执行最后一条命令即可。
+如需保留数据，可在同一源码根目录改用 Compose。
 
 ```sh
-git clone --depth 1 --branch v3.1.1 https://github.com/SamuelSupe/graphdb.git graphdb-v3.1.1
-cd graphdb-v3.1.1
 docker compose up -d --build
 ```
 

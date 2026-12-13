@@ -447,3 +447,51 @@ func TestProp_CoordRebuildBumpsWALEpochsAndHonorsCatalogArchives(t *testing.T) {
 		t.Fatalf("Bug #23B regression: post-DR WAL FenceEpoch = %d, want >= 1007 (pre-DR max 7 + 1000)", l.FenceEpoch)
 	}
 }
+
+func TestWALArchiveFailureRetainsSegmentsUntilRetry(t *testing.T) {
+	ctx := context.Background()
+	eng, err := coordengine.Open(coordengine.Config{Storage: coordengine.StorageMemory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	blobs := &flakyArchiveBlobs{ObjectStore: NewMemoryStore(), failPrefix: "/checkpoints/"}
+	cs, err := NewCoordinatedObjectStore(CoordinatedStoreConfig{Blobs: blobs, Coord: eng, Prefix: "prod"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.CloseArchive(ctx)
+	ts := NewTenantStore(cs, "prod")
+	defer ts.StopBackground()
+	cfg := DefaultIngestWALConfig("wal-dr")
+	cfg.Objects = cs
+	cfg.Prefix = "prod"
+	w, err := openIngestWAL(cfg, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if _, err := w.Append(ctx, IngestWALAccepted, []byte(`{"record_id":"a"}`)); err != nil {
+		t.Fatal(err)
+	}
+	blobs.remainingErr.Store(1)
+	if err := w.prune(ctx, 0, true); !errors.Is(err, ErrObjectStoreUnavailable) {
+		t.Fatalf("archive failure: %v", err)
+	}
+	check := func(wantSegments int, wantHealthy bool) {
+		t.Helper()
+		segments, err := blobs.List(ctx, w.streamPrefix+"/segments/")
+		if err != nil || len(segments) != wantSegments {
+			t.Fatalf("segments=%d err=%v", len(segments), err)
+		}
+		probe, err := ts.RunShadowDRProbe(ctx, ShadowDRProbeOptions{IgnoreCoordSnapshots: true})
+		if err != nil || probe.WALCheckpointsChecked != 1 || probe.Healthy != wantHealthy {
+			t.Fatalf("probe=%+v err=%v", probe, err)
+		}
+	}
+	check(1, false)
+	if err := w.prune(ctx, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	check(0, true)
+}

@@ -6,10 +6,49 @@ import (
 	"fmt"
 	"hash/fnv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/storage/identity"
 )
+
+// Shared by sibling streams. Recovery and already durable work cannot be
+// rejected. Account for them even above the limit and block new admissions.
+type ingestQueueBudget struct {
+	limit int64
+	used  atomic.Int64
+}
+
+func (s *IngestService) reserveQueueLocked(n int64) bool {
+	if n > s.config.QueueMemoryBytes-s.pendingBytes {
+		return false
+	}
+	if b := s.config.queueBudget; b != nil {
+		for {
+			used := b.used.Load()
+			if n > b.limit-used {
+				return false
+			}
+			if b.used.CompareAndSwap(used, used+n) {
+				break
+			}
+		}
+	}
+	s.pendingBytes += n
+	return true
+}
+
+func (s *IngestService) adjustQueueLocked(delta int64) {
+	s.pendingBytes += delta
+	if b := s.config.queueBudget; b != nil {
+		b.used.Add(delta)
+	}
+}
+
+func (s *IngestService) queueWritableLocked() bool {
+	b := s.config.queueBudget
+	return s.pendingBytes < s.config.QueueMemoryBytes && (b == nil || b.used.Load() < b.limit)
+}
 
 // ShardedIngestService partitions Object WAL streams deterministically across N
 // independent IngestService shards (hashed by tenantID). Each shard maintains
@@ -61,6 +100,7 @@ func OpenShardedIngestService(store IngestStore, cfg IngestServiceConfig) (*Shar
 		skipStreams[identity.ObjectSegment(sid)] = struct{}{}
 	}
 
+	cfg.queueBudget = &ingestQueueBudget{limit: cfg.QueueMemoryBytes}
 	shards := make([]*IngestService, 0, n)
 	for i := 0; i < n; i++ {
 		shardCfg := cfg
@@ -71,7 +111,7 @@ func OpenShardedIngestService(store IngestStore, cfg IngestServiceConfig) (*Shar
 		shardCfg.SkipStreamIDs = skipStreams
 		shardCfg.SkipInstallBarrier = true
 		if shardCfg.QueueMemoryBytes > 0 {
-			split := max(int64(4<<20), cfg.QueueMemoryBytes/int64(n))
+			split := min(cfg.QueueMemoryBytes, max(int64(4<<20), cfg.QueueMemoryBytes/int64(n)))
 			if shardCfg.WAL.MaxBytes > 0 {
 				reserve := shardCfg.WAL.ControlReserveBytes
 				if reserve == 0 {

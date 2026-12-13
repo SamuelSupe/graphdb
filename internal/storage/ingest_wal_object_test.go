@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -569,5 +570,71 @@ func TestObjectIngestWALOrphanRecoveryReleasesLeaseOnApplyError(t *testing.T) {
 	gB, mB, err := storeB.Load(ctx, "tenant-b")
 	if err != nil || gB.Entities.Len() != 1 || mB.Version != 1 {
 		t.Fatalf("tenant-b after interleaved recovery entities=%d version=%d err=%v, want 1 entity version=1", gB.Entities.Len(), mB.Version, err)
+	}
+}
+
+type pausedCheckpointStore struct {
+	ObjectStore
+	entered, resume chan struct{}
+}
+
+func (b *pausedCheckpointStore) PutConditional(ctx context.Context, key string, data []byte, cond PutCondition) (ObjectMeta, error) {
+	if strings.HasSuffix(key, "/checkpoint.wal") {
+		close(b.entered)
+		<-b.resume
+	}
+	return b.ObjectStore.PutConditional(ctx, key, data, cond)
+}
+
+func TestObjectIngestWALConcurrentCheckpointKeepsNewTail(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	b := &pausedCheckpointStore{NewMemoryStore(), make(chan struct{}), make(chan struct{})}
+	cfg := DefaultIngestWALConfig("checkpoint-tail")
+	cfg.Objects = b
+	w, err := openIngestWAL(cfg, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	resume := sync.OnceFunc(func() { close(b.resume) })
+	defer resume()
+	appendFrame := func(kind IngestWALRecordType, id string) {
+		t.Helper()
+		if r, err := w.Append(ctx, kind, []byte(fmt.Sprintf(`{"record_id":%q}`, id))); err != nil || !r.Durable {
+			t.Fatalf("append %s: %+v %v", id, r, err)
+		}
+	}
+	appendFrame(IngestWALAccepted, "a")
+	done := make(chan error, 1)
+	w.requestCheckpoint(func(err error) { done <- err })
+	select {
+	case <-b.entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	appendFrame(IngestWALFinalized, "a")
+	appendFrame(IngestWALAccepted, "b")
+	resume()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	reopened, err := openIngestWAL(cfg, func(rec IngestWALRecord) error {
+		if rec.Type != IngestWALCheckpointMeta {
+			got = append(got, fmt.Sprintf("%d/%d/%s", rec.LSN, rec.Type, rec.Payload))
+		}
+		return nil
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	want := fmt.Sprintf(`[1/%d/{"record_id":"a"} 2/%d/{"record_id":"a"} 3/%d/{"record_id":"b"}]`, IngestWALAccepted, IngestWALFinalized, IngestWALAccepted)
+	if fmt.Sprint(got) != want {
+		t.Fatalf("replayed %v, want %s", got, want)
 	}
 }

@@ -36,5 +36,33 @@ func (s *Server) cachedTenantUsage(
 	tenantID string,
 	now time.Time,
 ) (storage.TenantUsageReport, error) {
-	return s.usageCache.getOrLoad(ctx, tenantID, now, s.Store.TenantUsage)
+	c := s.usageCache
+	report, err := c.getOrLoad(ctx, tenantID, now, s.Store.TenantUsage)
+	if err == nil && report.Cached && report.ObjectCount >= 1000 && c.ttl > 0 && report.CacheAgeMS >= (c.ttl-c.ttl/4).Milliseconds() {
+		s.refreshTenantUsage(tenantID, now)
+	}
+	return report, err
+}
+
+// Refresh at most one large tenant at a time, while the previous sample
+// is still valid. Expired foreground reads join the same bounded scan.
+func (s *Server) refreshTenantUsage(tenantID string, now time.Time) {
+	c := s.usageCache
+	c.mu.Lock()
+	entry, ok := c.entries[tenantID]
+	if !ok || c.refreshing || c.loading[tenantID] != nil || now.Sub(entry.cachedAt) < c.ttl-c.ttl/4 {
+		c.mu.Unlock()
+		return
+	}
+	c.refreshing = true
+	c.mu.Unlock()
+	finish := func() { c.mu.Lock(); c.refreshing = false; c.mu.Unlock() }
+	if !s.Store.StartBackground(context.Background(), func(ctx context.Context) {
+		defer finish()
+		scan, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		_, _ = c.load(scan, tenantID, time.Now().UTC(), s.Store.TenantUsage, &entry.cachedAt)
+	}) {
+		finish()
+	}
 }

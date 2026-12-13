@@ -10,21 +10,22 @@ import (
 )
 
 type TenantUsageReport struct {
-	TenantID          string                `json:"tenant_id"`
-	Prefix            string                `json:"prefix"`
-	CheckedAt         time.Time             `json:"checked_at"`
-	Cached            bool                  `json:"cached,omitempty"`
-	Stale             bool                  `json:"stale,omitempty"`
-	CacheAgeMS        int64                 `json:"cache_age_ms,omitempty"`
-	StaleReason       string                `json:"stale_reason,omitempty"`
-	ManifestVersion   int64                 `json:"manifest_version,omitempty"`
-	SnapshotVersion   int64                 `json:"snapshot_version,omitempty"`
-	CommitTailLength  int                   `json:"commit_tail_length"`
-	ObjectCount       int                   `json:"object_count"`
-	TotalBytes        int64                 `json:"total_bytes"`
-	Categories        []TenantUsageCategory `json:"categories"`
-	Retention         TenantRetentionStatus `json:"retention"`
-	TenantConfigFound bool                  `json:"tenant_config_found"`
+	PendingIndexGCCandidates int                   `json:"pending_index_gc_candidates,omitempty"`
+	TenantID                 string                `json:"tenant_id"`
+	Prefix                   string                `json:"prefix"`
+	CheckedAt                time.Time             `json:"checked_at"`
+	Cached                   bool                  `json:"cached,omitempty"`
+	Stale                    bool                  `json:"stale,omitempty"`
+	CacheAgeMS               int64                 `json:"cache_age_ms,omitempty"`
+	StaleReason              string                `json:"stale_reason,omitempty"`
+	ManifestVersion          int64                 `json:"manifest_version,omitempty"`
+	SnapshotVersion          int64                 `json:"snapshot_version,omitempty"`
+	CommitTailLength         int                   `json:"commit_tail_length"`
+	ObjectCount              int                   `json:"object_count"`
+	TotalBytes               int64                 `json:"total_bytes"`
+	Categories               []TenantUsageCategory `json:"categories"`
+	Retention                TenantRetentionStatus `json:"retention"`
+	TenantConfigFound        bool                  `json:"tenant_config_found"`
 }
 
 type TenantUsageCategory struct {
@@ -86,6 +87,7 @@ func (s *TenantStore) TenantUsage(ctx context.Context, tenantID string) (report 
 		return TenantUsageReport{}, err
 	}
 	report.Categories = sortedUsageCategories(categories)
+	report.PendingIndexGCCandidates, _ = s.indexGCCandidates.stats(tenantID)
 	if manifest, _, err := s.getManifest(ctx, tenantID); err == nil {
 		report.ManifestVersion = manifest.Version
 		report.SnapshotVersion = manifest.SnapshotVersion
@@ -116,6 +118,10 @@ func tenantUsageCategory(prefix string, key string) string {
 		return "commits"
 	case strings.HasPrefix(rest, "snapshots/"):
 		return "snapshots"
+	case strings.HasPrefix(rest, "extensions/v1.1/reverse-index/"):
+		return "reverse_indexes"
+	case strings.HasPrefix(rest, "extensions/"):
+		return "extensions"
 	case strings.HasPrefix(rest, "indexes/tasks/"):
 		return "index_tasks"
 	case strings.HasPrefix(rest, "indexes/"):

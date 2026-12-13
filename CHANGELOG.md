@@ -5,6 +5,14 @@ versioning; release tags and binaries expose the exact build commit and date.
 
 ## Unreleased
 
+## [3.2.0] - Local build
+
+- Freeze WAL checkpoints without stopping subsequent appends. Keep a recoverable segment prefix until a coordinated checkpoint archive succeeds. Verify live WAL checkpoints in the shadow recovery probe.
+- Share queue reservations across WAL streams, including recovery and prepared state. Add optional process memory sizing and a Go soft limit.
+- Record a compatible Parquet fingerprint hint for resolved ingest upserts. Verify the affected subgraph before using the index overlay. Defer bounded WAL index targets when build slots are busy.
+- Separate urgent maintenance from scheduled sweeps, page and coalesce orphan discovery, refresh large usage samples before expiration and group logical write costs.
+- See the [3.2 validation report](docs/architecture-3.2-validation.zh-CN.md) for failure injection, performance results and limitations.
+
 ## [3.1.1] - 2026-12-13
 
 - Reuse the verified graph version while its manifest bytes remain in the writer object cache. Avoid a duplicate tenant-generation read on normal entity and edge pages. Reuse pooled Arrow buffers when writing entity indexes.

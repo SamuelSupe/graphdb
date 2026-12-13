@@ -53,6 +53,14 @@ type coordBlobPointer struct {
 	SHA256  string `json:"sha256"`
 }
 
+type checkpointArchiveError struct {
+	meta  ObjectMeta
+	cause error
+}
+
+func (e *checkpointArchiveError) Error() string { return "archive WAL checkpoint: " + e.cause.Error() }
+func (e *checkpointArchiveError) Unwrap() error { return e.cause }
+
 type CoordinatedStoreConfig struct {
 	Blobs               ObjectStore
 	Coord               coord.Store
@@ -663,12 +671,23 @@ func (s *CoordinatedObjectStore) PutConditional(ctx context.Context, key string,
 		}
 		return ObjectMeta{Key: key}, translateCoordErr(err)
 	}
+	meta := ObjectMeta{Key: key, ETag: formatCoordETag(entry.Revision), LastModified: entry.UpdatedAt, Exists: true}
 	if !ephemeral && s.archiver != nil {
-		if err := s.archiver.Enqueue(ctx, key, data, entry.Revision, false); err != nil {
+		// Only a revision-named archive is discoverable by archive-only DR.
+		// Never permit segment retirement on admission to the async queue.
+		if _, sub, ok := s.walStreamFromKey(key); ok && sub == ingestWALCheckpointObject {
+			job, valid := s.archiver.buildJob(key, data, entry.Revision, false)
+			if !valid {
+				return meta, &checkpointArchiveError{meta, fmt.Errorf("invalid checkpoint key %q", key)}
+			}
+			if err := s.archiver.writeArchive(ctx, job); err != nil {
+				return meta, &checkpointArchiveError{meta, err}
+			}
+		} else if err := s.archiver.Enqueue(ctx, key, data, entry.Revision, false); err != nil {
 			return ObjectMeta{Key: key}, err
 		}
 	}
-	return ObjectMeta{Key: key, ETag: formatCoordETag(entry.Revision), LastModified: entry.UpdatedAt, Exists: true}, nil
+	return meta, nil
 }
 
 func (s *CoordinatedObjectStore) Delete(ctx context.Context, key string) error {

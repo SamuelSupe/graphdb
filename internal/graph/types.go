@@ -271,6 +271,9 @@ const IdentityEncodingTuple = 1
 const MergeSemanticsV1 = 1
 
 type Commit struct {
+	// DeltaFingerprint is an optional Parquet read hint. It is excluded from
+	// commit identity, WAL plans and the public JSON representation.
+	DeltaFingerprint string    `json:"-"`
 	IdentityEncoding int       `json:"identity_encoding,omitempty"`
 	MergeSemantics   int       `json:"merge_semantics,omitempty"`
 	LayoutVersion    int       `json:"layout_version,omitempty"`
@@ -291,6 +294,7 @@ type ApplyOptions struct {
 }
 
 type ApplyReport struct {
+	DeltaFingerprint   string                   `json:"-"`
 	Suppressed         []FieldConflict          `json:"suppressed,omitempty"`
 	CanonicalEntities  []EntityCanonicalization `json:"canonical_entities,omitempty"`
 	CanonicalEdges     []EdgeCanonicalization   `json:"canonical_edges,omitempty"`

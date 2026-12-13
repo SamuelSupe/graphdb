@@ -2,6 +2,7 @@ package storage
 
 import (
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,22 +19,23 @@ const (
 // TenantCostAndLeaseStats captures per-tenant object-storage API cost counters,
 // data volume, and writer-lease contention/handover thrashing metrics.
 type TenantCostAndLeaseStats struct {
-	TenantID          string `json:"tenant_id"`
-	GetOps            uint64 `json:"get_ops"`
-	PutOps            uint64 `json:"put_ops"`
-	DeleteOps         uint64 `json:"delete_ops"`
-	ListOps           uint64 `json:"list_ops"`
-	HeadOps           uint64 `json:"head_ops"`
-	RangeGetOps       uint64 `json:"range_get_ops"`
-	TotalAPIOps       uint64 `json:"total_api_ops"`
-	BytesRead         uint64 `json:"bytes_read"`
-	BytesWritten      uint64 `json:"bytes_written"`
-	LeaseAcquires     uint64 `json:"lease_acquires"`
-	LeaseHandovers    uint64 `json:"lease_handovers"`
-	LeaseConflicts    uint64 `json:"lease_conflicts"`
-	RecentHandovers60 int    `json:"recent_handovers_60s"`
-	ThrashingDetected bool   `json:"thrashing_detected"`
-	LastLeaseOwner    string `json:"last_lease_owner,omitempty"`
+	WriteGroups       map[string]ObjectWriteStats `json:"write_groups,omitempty"`
+	TenantID          string                      `json:"tenant_id"`
+	GetOps            uint64                      `json:"get_ops"`
+	PutOps            uint64                      `json:"put_ops"`
+	DeleteOps         uint64                      `json:"delete_ops"`
+	ListOps           uint64                      `json:"list_ops"`
+	HeadOps           uint64                      `json:"head_ops"`
+	RangeGetOps       uint64                      `json:"range_get_ops"`
+	TotalAPIOps       uint64                      `json:"total_api_ops"`
+	BytesRead         uint64                      `json:"bytes_read"`
+	BytesWritten      uint64                      `json:"bytes_written"`
+	LeaseAcquires     uint64                      `json:"lease_acquires"`
+	LeaseHandovers    uint64                      `json:"lease_handovers"`
+	LeaseConflicts    uint64                      `json:"lease_conflicts"`
+	RecentHandovers60 int                         `json:"recent_handovers_60s"`
+	ThrashingDetected bool                        `json:"thrashing_detected"`
+	LastLeaseOwner    string                      `json:"last_lease_owner,omitempty"`
 }
 
 // CostAndLeaseReport aggregates per-tenant S3 cost attribution, writer-lease
@@ -47,7 +49,34 @@ type CostAndLeaseReport struct {
 	WriteCache       WriteCacheStats           `json:"write_cache"`
 }
 
+// ObjectWriteStats counts logical PUT attempts and successful payload bytes.
+// Shared WAL objects are accounted to the system bucket.
+type ObjectWriteStats struct {
+	Puts  uint64 `json:"puts"`
+	Bytes uint64 `json:"bytes"`
+}
+
+var writeGroups = [...]string{"wal", "commit", "receipt", "index", "snapshot", "other"}
+
+func objectWriteGroup(key string) int {
+	switch {
+	case strings.Contains(key, "/wal/writers/") || strings.HasPrefix(key, "wal/writers/"):
+		return 0
+	case strings.Contains(key, "/commits/") || strings.HasSuffix(key, "/manifest.parquet"):
+		return 1
+	case strings.Contains(key, "/ingest/") || strings.Contains(key, "/idempotency/"):
+		return 2
+	case strings.Contains(key, "/indexes/") || strings.Contains(key, "/reverse-index/"):
+		return 3
+	case strings.Contains(key, "/snapshots/"):
+		return 4
+	default:
+		return 5
+	}
+}
+
 type tenantCostEntry struct {
+	writes         [len(writeGroups)]struct{ puts, bytes atomic.Uint64 }
 	getOps         atomic.Uint64
 	putOps         atomic.Uint64
 	deleteOps      atomic.Uint64
@@ -142,6 +171,11 @@ func (t *TenantCostTracker) RecordObjectOp(operation, key string, bytesRead, byt
 		e.getOps.Add(1)
 	case "put", "put_conditional":
 		e.putOps.Add(1)
+		group := &e.writes[objectWriteGroup(key)]
+		group.puts.Add(1)
+		if bytesWritten > 0 {
+			group.bytes.Add(uint64(bytesWritten))
+		}
 	case "delete", "delete_conditional", "delete_batch":
 		e.deleteOps.Add(1)
 	case "list", "list_page":
@@ -256,7 +290,18 @@ func (t *TenantCostTracker) snapshotEntry(tid string, e *tenantCostEntry, now ti
 	rangeGetOps := e.rangeGetOps.Load()
 	totalOps := getOps + putOps + deleteOps + listOps + headOps + rangeGetOps
 	isThrashing := recent >= t.thrashLimit
+	var groups map[string]ObjectWriteStats
+	for i, name := range writeGroups {
+		w := &e.writes[i]
+		if n := w.puts.Load(); n > 0 {
+			if groups == nil {
+				groups = make(map[string]ObjectWriteStats)
+			}
+			groups[name] = ObjectWriteStats{Puts: n, Bytes: w.bytes.Load()}
+		}
+	}
 	return TenantCostAndLeaseStats{
+		WriteGroups:       groups,
 		TenantID:          tid,
 		GetOps:            getOps,
 		PutOps:            putOps,
@@ -297,6 +342,15 @@ func (t *TenantCostTracker) Snapshot(now time.Time) ([]TenantCostAndLeaseStats, 
 	accumulate := func(tid string, e *tenantCostEntry) {
 		st, isThrashing := t.snapshotEntry(tid, e, now)
 		list = append(list, st)
+		for name, delta := range st.WriteGroups {
+			if totals.WriteGroups == nil {
+				totals.WriteGroups = make(map[string]ObjectWriteStats)
+			}
+			sum := totals.WriteGroups[name]
+			sum.Puts += delta.Puts
+			sum.Bytes += delta.Bytes
+			totals.WriteGroups[name] = sum
+		}
 		totals.GetOps += st.GetOps
 		totals.PutOps += st.PutOps
 		totals.DeleteOps += st.DeleteOps

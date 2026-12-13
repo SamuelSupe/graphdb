@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"sync"
 	"syscall"
 	"time"
@@ -56,6 +57,10 @@ func run(args []string) (err error) {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if limit := cfg.MemoryBudgetBytes; limit > 0 && limit < debug.SetMemoryLimit(-1) {
+		previous := debug.SetMemoryLimit(limit)
+		defer debug.SetMemoryLimit(previous)
+	}
 	var runtime *bootstrap.StorageRuntime
 	if command.kind == commandServe {
 		runtime, err = bootstrap.NewStorageRuntime(ctx, cfg)
@@ -227,15 +232,18 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 	obs.Logger.Info("server_start", map[string]any{
 		"addr": cfg.Addr, "admin_addr": cfg.AdminAddr, "pprof_enabled": cfg.PprofEnabled,
 		"mode": cfg.Mode, "storage": cfg.StoreKind, "prefix": cfg.Prefix,
-		"s3_bucket":               cfg.S3.Bucket,
-		"s3_endpoint":             cfg.S3.Endpoint,
-		"writer_lease_ttl":        cfg.WriterLeaseTTL.String(),
-		"gc_grace_period":         cfg.GCGracePeriod.String(),
-		"coordination":            store.CoordinationBackend(),
-		"ingest_mode":             cfg.IngestMode,
-		"otlp_enabled":            cfg.OTLPEndpoint != "",
-		"write_cache_max_tenants": cfg.WriteCacheMaxTenants,
-		"write_cache_max_bytes":   cfg.WriteCacheMaxBytes,
+		"s3_bucket":                     cfg.S3.Bucket,
+		"s3_endpoint":                   cfg.S3.Endpoint,
+		"writer_lease_ttl":              cfg.WriterLeaseTTL.String(),
+		"gc_grace_period":               cfg.GCGracePeriod.String(),
+		"coordination":                  store.CoordinationBackend(),
+		"ingest_mode":                   cfg.IngestMode,
+		"otlp_enabled":                  cfg.OTLPEndpoint != "",
+		"write_cache_max_tenants":       cfg.WriteCacheMaxTenants,
+		"memory_budget_bytes":           cfg.MemoryBudgetBytes,
+		"maintenance_max_bytes":         cfg.MaintenanceMaxBytes,
+		"ingest_queue_memory_max_bytes": cfg.IngestQueueMemoryBytes,
+		"write_cache_max_bytes":         cfg.WriteCacheMaxBytes,
 	})
 	serverErr := runHTTPServers(ctx, publicServers, httpShutdownTimeout)
 	stopBg()
@@ -351,7 +359,7 @@ func printHelp() {
 		}
 	}
 	fmt.Println(`
-Environment (GGraphDB 3.0 Object-Storage Edition):
+Environment (GGraphDB 3.x Object-Storage Edition):
   GRAPHDB_ADDR=:8080
   GRAPHDB_ADMIN_ADDR=127.0.0.1:8081 (optional separate admin listener)
   GRAPHDB_AUTH_TOKEN= (optional bearer token for data/API endpoints)
@@ -408,6 +416,7 @@ Environment (GGraphDB 3.0 Object-Storage Edition):
   GRAPHDB_SLOW_QUERY_THRESHOLD=500ms
   GRAPHDB_INDEX_HEALTH_INTERVAL=30s
   GRAPHDB_MAINTENANCE_INTERVAL=30s
+  GRAPHDB_MEMORY_BUDGET_BYTES=0 (optional process soft limit, minimum 64MiB when enabled)
   GRAPHDB_MAINTENANCE_MAX_BYTES=1GiB
   GRAPHDB_MAINTENANCE_MAX_CONCURRENT=8
   GRAPHDB_MAINTENANCE_BUILD_MAX_CONCURRENT=4

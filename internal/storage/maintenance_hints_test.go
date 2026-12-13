@@ -117,3 +117,21 @@ func TestIngestRecoveryWakeSurvivesWorkerCompletion(t *testing.T) {
 		})
 	}
 }
+
+func TestIndexMaintenanceEventuallyRunsUnderContinuousTailPressure(t *testing.T) {
+	s := NewTenantStore(NewMemoryStore(), "test")
+	defer s.StopBackground()
+	s.RequestMaintenance("cold", MaintenanceIndexGap)
+	for i := 0; i < 9; i++ {
+		s.RequestMaintenance("hot", MaintenanceCommitTail)
+		hint, ok := s.TakeMaintenanceHint()
+		if !ok {
+			t.Fatal("lost pending hints")
+		}
+		s.CompleteMaintenanceHint(hint)
+		if hint.TenantID == "cold" {
+			return
+		}
+	}
+	t.Fatal("index recovery starved behind the same writer")
+}

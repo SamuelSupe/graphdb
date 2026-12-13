@@ -1,4 +1,4 @@
-# GGraphDB 3.1.1 用户指南
+# GGraphDB 3.2.0 用户指南
 
 [English](README.md) · [OpenAPI](../openapi.yaml) · [版本兼容性](../naming-and-compatibility.zh-CN.md)
 
@@ -81,4 +81,4 @@ curl -fsS "$BASE/v1/graph/at?version=1" -H 'X-Tenant-ID: demo'
 
 [2.8.1 用户指南](https://github.com/SamuelSupe/graphdb/blob/v2.8.1/docs/user/README.zh-CN.md)
 保留本地磁盘、副本和路由操作流程。标注 2.x 的页面仅供历史版本参考，
-本分支请优先使用上面的 3.1.1 指南。
+本分支请优先使用上面的 3.2.0 指南。

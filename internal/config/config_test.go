@@ -633,6 +633,7 @@ func setLocalConfigEnv(t *testing.T) {
 }
 
 func setMemoryConfigEnv(t *testing.T) {
+	t.Setenv("GRAPHDB_MEMORY_BUDGET_BYTES", "")
 	t.Helper()
 	for _, key := range []string{
 		"GRAPHDB_RAFT_NODE_ID", "GRAPHDB_RAFT_CLUSTER_ID", "GRAPHDB_RAFT_ADDR", "GRAPHDB_RAFT_PEERS",
@@ -678,4 +679,24 @@ func setMemoryConfigEnv(t *testing.T) {
 	}
 	t.Setenv("GRAPHDB_STORAGE", "memory")
 	t.Setenv("GRAPHDB_MODE", "all")
+}
+
+func TestProcessMemoryBudgetSharesLimitsWithoutExpandingSmallPools(t *testing.T) {
+	setMemoryConfigEnv(t)
+	t.Setenv("GRAPHDB_INGEST_MODE", "wal")
+	t.Setenv("GRAPHDB_MEMORY_BUDGET_BYTES", "1GiB")
+	t.Setenv("GRAPHDB_READER_CACHE_MAX_BYTES", "1")
+	t.Setenv("GRAPHDB_BLOCK_CACHE_MAX_MEMORY_BYTES", "0")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	managed := cfg.ReaderCacheMaxBytes + cfg.WriteCacheMaxBytes + cfg.WriterObjectCacheMaxBytes + cfg.BlockCacheMaxMemoryBytes + cfg.ReaderIndexCacheMaxBytes + cfg.ReaderEntityPageCacheMaxBytes + cfg.IngestQueueMemoryBytes + cfg.MaintenanceMaxBytes
+	if cfg.ReaderCacheMaxBytes != 1 || cfg.BlockCacheMaxMemoryBytes != 0 || managed > 768<<20 || cfg.IngestQueueMemoryBytes <= 0 || cfg.MaintenanceMaxBytes <= 0 {
+		t.Fatalf("read=%d block=%d managed=%d wal=%d maintenance=%d", cfg.ReaderCacheMaxBytes, cfg.BlockCacheMaxMemoryBytes, managed, cfg.IngestQueueMemoryBytes, cfg.MaintenanceMaxBytes)
+	}
+	t.Setenv("GRAPHDB_MEMORY_BUDGET_BYTES", "12MiB")
+	if _, err := Load(); err == nil {
+		t.Fatal("accepted unusable process budget")
+	}
 }

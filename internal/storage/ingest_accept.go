@@ -179,7 +179,7 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 			s.mu.Unlock()
 			return IngestAcceptance{}, err
 		}
-		if s.pendingBytes+recordBytes > s.config.QueueMemoryBytes {
+		if !s.reserveQueueLocked(recordBytes) {
 			delete(s.accepting, identity)
 			if s.acceptingStatus[statusKey] == flight {
 				delete(s.acceptingStatus, statusKey)
@@ -189,7 +189,7 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 			s.mu.Unlock()
 			return IngestAcceptance{}, ErrIngestQueueFull
 		}
-		s.pendingBytes += recordBytes
+
 		s.mu.Unlock()
 
 		checkpointGeneration := s.wal.checkpointGeneration.Load()
@@ -209,7 +209,7 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 			delete(s.acceptingStatus, statusKey)
 		}
 		if appendErr != nil {
-			s.pendingBytes -= recordBytes
+			s.adjustQueueLocked(-recordBytes)
 			if errors.Is(appendErr, ErrIngestWALFull) {
 				s.walFull = true
 			}
@@ -382,7 +382,7 @@ func (s *IngestService) adoptLateAcceptedWALRecord(
 	}
 	envelope.AcceptedLSN = appendResult.LSN
 	s.walFull = false
-	s.pendingBytes += recordBytes
+	s.adjustQueueLocked(recordBytes)
 	pending := &ingestPending{
 		envelope:         envelope,
 		acceptedLSN:      appendResult.LSN,

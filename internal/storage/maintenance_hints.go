@@ -20,10 +20,11 @@ type MaintenanceHint struct {
 }
 
 type maintenanceHintQueue struct {
-	mu      sync.Mutex
-	wake    chan struct{}
-	pending []MaintenanceHint
-	active  map[[2]string]bool
+	priorityBurst int
+	mu            sync.Mutex
+	wake          chan struct{}
+	pending       []MaintenanceHint
+	active        map[[2]string]bool
 }
 
 func (q *maintenanceHintQueue) initLocked() {
@@ -82,12 +83,20 @@ func (s *TenantStore) TakeMaintenanceHint() (MaintenanceHint, bool) {
 		return MaintenanceHint{}, false
 	}
 	index := 0
-	// Unblock durable writes before spending admission capacity on index repair.
-	for i, hint := range q.pending {
-		if hint.Reason == MaintenanceCommitTail {
-			index = i
-			break
+	// Prefer blocked writers but grant the oldest request a turn after
+	// eight consecutive priority dispatches.
+	if q.priorityBurst < 8 {
+		for i, hint := range q.pending {
+			if hint.Reason == MaintenanceCommitTail {
+				index = i
+				break
+			}
 		}
+	}
+	if index == 0 {
+		q.priorityBurst = 0
+	} else {
+		q.priorityBurst++
 	}
 	hint := q.pending[index]
 	q.pending = append(q.pending[:index], q.pending[index+1:]...)

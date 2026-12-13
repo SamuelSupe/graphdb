@@ -221,3 +221,34 @@ func (c *usageDoneObservedContext) Done() <-chan struct{} {
 	c.once.Do(func() { close(c.observed) })
 	return c.Context.Done()
 }
+
+func TestTenantUsageRefreshDoesNotBlockReadersOrUndoInvalidation(t *testing.T) {
+	objects := &blockingTenantUsageStore{ObjectStore: storage.NewMemoryStore(), entered: make(chan struct{}, 1), release: make(chan struct{})}
+	server := &Server{Store: storage.NewTenantStore(objects, "test"), usageCache: newTenantUsageCache(time.Minute)}
+	defer server.Store.StopBackground()
+	now := time.Now().UTC()
+	c := server.usageCache
+	const tenant = "tenant-a"
+	c.putLocked(tenant, storage.TenantUsageReport{TenantID: tenant, ObjectCount: 5000}, now.Add(-50*time.Second))
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for i := 0; i < 2; i++ {
+		sample, err := server.cachedTenantUsage(ctx, tenant, now)
+		if err != nil || !sample.Cached || sample.Stale || sample.ObjectCount != 5000 {
+			t.Fatalf("sample=%+v error=%v", sample, err)
+		}
+		if i == 0 {
+			select {
+			case <-objects.entered:
+			case <-ctx.Done():
+				t.Fatal("no refresh")
+			}
+		}
+	}
+	c.invalidate(tenant)
+	close(objects.release)
+	server.Store.StopBackground()
+	if _, ok := c.stale(tenant, now, "failure"); ok {
+		t.Fatal("refresh resurrected invalidated sample")
+	}
+}

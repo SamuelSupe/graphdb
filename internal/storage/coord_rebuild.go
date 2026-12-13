@@ -50,6 +50,7 @@ type CoordRebuildTenantSummary struct {
 }
 
 type CoordRebuildReport struct {
+	walDigests            map[string][sha256.Size]byte
 	Prefix                string                      `json:"prefix"`
 	DataDir               string                      `json:"data_dir,omitempty"`
 	DryRun                bool                        `json:"dry_run"`
@@ -804,6 +805,12 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 		if ckptEntry, ok := entriesByKey[kvKey]; ok {
 			checkpointPresent = true
 			if rawCkpt, err := resolveEntryValue(ckptEntry); err == nil {
+				if opts.DryRun {
+					if report.walDigests == nil {
+						report.walDigests = make(map[string][sha256.Size]byte)
+					}
+					report.walDigests[objKey] = sha256.Sum256(rawCkpt)
+				}
 				_, _, _ = decodeIngestWALReader(bytes.NewReader(rawCkpt), ingestWALCheckpointObject, func(rec IngestWALRecord) error {
 					if rec.Type == IngestWALCheckpointMeta {
 						if meta := decodeObjectWALCheckpointMeta(rec.Payload); meta.Epoch > maxObsWALEpoch {

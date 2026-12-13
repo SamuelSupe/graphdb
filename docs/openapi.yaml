@@ -1,8 +1,8 @@
 openapi: 3.0.3
 info:
   title: GGraphDB API
-  version: 3.1.1
-  description: GGraphDB 3.1 object-storage API. Graph data and WAL segments live on S3-compatible storage. The control plane uses S3 conditional writes, an embedded coordinator or a remote coordinator cluster. HTTP paths retain the /v1 namespace.
+  version: 3.2.0
+  description: GGraphDB 3.2 object-storage API. Graph data and WAL segments live on S3-compatible storage. The control plane uses S3 conditional writes, an embedded coordinator or a remote coordinator cluster. HTTP paths retain the /v1 namespace.
 servers:
   - url: http://localhost:8080
 security:
@@ -205,6 +205,8 @@ paths:
                   healthy: {type: boolean}
                   total_tenants: {type: integer}
                   recoverable_tenants: {type: integer}
+                  wal_checkpoints_checked: {type: integer, description: Live coordinated WAL checkpoints compared with the dry run.}
+                  wal_checkpoints_unconfirmed: {type: integer, description: Missing or different checkpoint images. Concurrent publication may require a repeat probe.}
                   rpo_version_lag_max: {type: integer, format: int64}
                   rpo_time_lag_seconds_max: {type: number}
                   tenants: {type: array, items: {type: object}}
@@ -217,7 +219,7 @@ paths:
         - GatewayBearer: []
       responses:
         '200':
-          description: Process counters since startup. No monetary pricing is applied.
+          description: Process counters since startup. The write_groups in totals and tenant entries report logical PUT attempts and successful payload bytes by purpose. Shared WAL writes are attributed to the system bucket. No monetary pricing is applied.
           content:
             application/json:
               schema:
@@ -4005,6 +4007,9 @@ components:
           type: integer
         total_bytes:
           type: integer
+        pending_index_gc_candidates:
+          type: integer
+          description: Local index object hints awaiting reachability checks. A hint alone does not authorize deletion.
         tenant_config_found:
           type: boolean
         retention:

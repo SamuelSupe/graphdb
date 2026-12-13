@@ -124,6 +124,37 @@ func (s *TenantStore) OpenIndexLookupWithOverlay(ctx context.Context, tenantID s
 	return opts, ver, true, nil
 }
 
+// Only certify simple, one-to-one upserts. A canonicalization to a
+// different ID cannot be reconstructed by fetching the submitted IDs.
+// This consumes the same resolved write set used by incremental indexing.
+func withResolvedDelta(c graph.Commit, r graph.ApplyReport) graph.Commit {
+	c.DeltaFingerprint = ""
+	m := c.Mutations
+	if !r.Changed || len(r.Suppressed) > 0 || !canIncrementIndexes(m) ||
+		len(m.MergeEntities)+len(m.SplitEntities)+len(m.MarkSourceStale)+len(m.ConditionalEntities)+len(m.DeleteEntities)+len(m.DeleteEdges)+len(m.DeleteEntityRequests)+len(m.DeleteEdgeRequests) > 0 ||
+		len(m.UpsertEntities) != len(r.AffectedEntityIDs) || len(m.UpsertEdges) != len(r.AffectedEdgeIDs) ||
+		len(m.UpsertEntities)+len(m.UpsertEdges) > defaultIndexDeltaOverlayMaxMutations {
+		return c
+	}
+	external := false
+	for i, e := range m.UpsertEntities {
+		if e.ID == "" || e.ID != r.AffectedEntityIDs[i] || (e.ExternalID != "" && e.ExternalID != e.ID) {
+			return c
+		}
+		external = external || e.ExternalID != ""
+	}
+	for i, e := range m.UpsertEdges {
+		if e.ID == "" || e.ID != r.AffectedEdgeIDs[i] || (e.ExternalID != "" && e.ExternalID != e.ID) {
+			return c
+		}
+		external = external || e.ExternalID != ""
+	}
+	if external {
+		c.DeltaFingerprint = r.DeltaFingerprint
+	}
+	return c
+}
+
 // BuildCommitTailDelta constructs (or retrieves from cache) an exact
 // CommitTailDelta covering commits in (baseLookup.Version, manifest.Version]
 // using baseLookup batched point reads + graph.ApplyCommitInPlaceForStorageWithOptions
@@ -135,7 +166,8 @@ func (s *TenantStore) BuildCommitTailDelta(
 	baseLookup *PersistedIndexLookup,
 	manifest Manifest,
 ) (*CommitTailDelta, bool, error) {
-	if baseLookup == nil || baseLookup.Version <= 0 || manifest.Version <= baseLookup.Version {
+	if baseLookup == nil || baseLookup.Version <= 0 || manifest.Version <= baseLookup.Version ||
+		baseLookup.TenantID != tenantID || manifest.TenantID != tenantID {
 		return nil, false, nil
 	}
 	maxLag := s.indexDeltaOverlayMaxLag()
@@ -152,6 +184,17 @@ func (s *TenantStore) BuildCommitTailDelta(
 		return cached, true, nil
 	}
 
+	// A short tail can still contain a very large physical segment. Avoid
+	// fetching it speculatively before falling back to the regular reader.
+	remaining := int64(8 << 20)
+	for _, seg := range manifest.CommitSegments {
+		if seg.LastVersion > baseLookup.Version && seg.FirstVersion <= manifest.Version && seg.Size > 0 {
+			if seg.Size > remaining {
+				return nil, false, nil
+			}
+			remaining -= seg.Size
+		}
+	}
 	commits, ok, err := s.loadContiguousCommitTailRange(ctx, tenantID, manifest, baseLookup.Version+1, manifest.Version)
 	if err != nil || !ok {
 		return nil, false, err
@@ -165,8 +208,17 @@ func (s *TenantStore) BuildCommitTailDelta(
 	deletedEntityIDs := make(map[string]struct{})
 	edgeSourceIDs := make(map[string]struct{})
 	totalOps := 0
+	allCertified := true
+	if len(commits) == 0 || commits[len(commits)-1].ID != manifest.HeadCommitID {
+		return nil, false, nil
+	}
 
 	for _, c := range commits {
+		if c.TenantID != tenantID {
+			return nil, false, nil
+		}
+		certified := c.DeltaFingerprint != ""
+		allCertified = allCertified && certified
 		m := c.Mutations
 		if len(m.UpsertCITypes) > 0 || len(m.DeleteCITypes) > 0 ||
 			len(m.UpsertRelationTypes) > 0 || len(m.DeleteRelationTypes) > 0 ||
@@ -176,7 +228,7 @@ func (s *TenantStore) BuildCommitTailDelta(
 		}
 		for _, ent := range m.UpsertEntities {
 			id := strings.TrimSpace(ent.ID)
-			if id == "" || ent.ExternalID != "" || len(ent.Identity) > 0 || len(ent.Sources) > 0 || len(ent.MergedFrom) > 0 {
+			if id == "" || (ent.ExternalID != "" && (!certified || ent.ExternalID != id)) || len(ent.Identity) > 0 || len(ent.Sources) > 0 || len(ent.MergedFrom) > 0 {
 				return nil, false, nil
 			}
 			mutatedEntityIDs[id] = struct{}{}
@@ -207,7 +259,7 @@ func (s *TenantStore) BuildCommitTailDelta(
 			eid := strings.TrimSpace(edge.ID)
 			from := strings.TrimSpace(edge.From)
 			to := strings.TrimSpace(edge.To)
-			if eid == "" || from == "" || to == "" || edge.ExternalID != "" || len(edge.Sources) > 0 {
+			if eid == "" || from == "" || to == "" || (edge.ExternalID != "" && (!certified || edge.ExternalID != eid)) || len(edge.Sources) > 0 {
 				return nil, false, nil
 			}
 			touchedEdgeIDs[eid] = struct{}{}
@@ -292,9 +344,9 @@ func (s *TenantStore) BuildCommitTailDelta(
 	if baseEntities == nil {
 		baseEntities = make(map[string]graph.Entity)
 	}
-	// Fail closed if any touched base entity carries merged provenance or external-ID aliases.
+	// Base provenance requires a verified transition across the whole tail.
 	for _, ent := range baseEntities {
-		if len(ent.MergedFrom) > 0 || ent.ExternalID != "" || len(ent.Sources) > 0 {
+		if len(ent.MergedFrom) > 0 || len(ent.Identity) > 0 || ((ent.ExternalID != "" || len(ent.Sources) > 0) && !allCertified) {
 			return nil, false, nil
 		}
 	}
@@ -381,7 +433,13 @@ func (s *TenantStore) BuildCommitTailDelta(
 		applyOpts := graph.ApplyOptions{
 			LegacyUntaggedMergeSemantics: manifest.LegacyMergeThrough >= c.Version,
 		}
-		if err := miniGraph.ApplyCommitInPlaceForStorageWithOptions(c, applyOpts); err != nil {
+		if c.DeltaFingerprint != "" {
+			next, report, applyErr := miniGraph.ApplyCommitStorageCopyWithOptions(c, applyOpts)
+			if applyErr != nil || withResolvedDelta(c, report).DeltaFingerprint != c.DeltaFingerprint {
+				return nil, false, nil
+			}
+			miniGraph = next
+		} else if err := miniGraph.ApplyCommitInPlaceForStorageWithOptions(c, applyOpts); err != nil {
 			// Fail closed on any apply discrepancy -> fall back to full load.
 			return nil, false, nil
 		}
@@ -497,9 +555,6 @@ func (s *TenantStore) loadContiguousCommitTailRange(ctx context.Context, tenantI
 	expected := startVer
 	out := make([]graph.Commit, 0, endVer-startVer+1)
 	for _, c := range found {
-		if c.Version < expected {
-			continue
-		}
 		if c.Version != expected {
 			return nil, false, nil
 		}

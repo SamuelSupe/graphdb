@@ -1,6 +1,6 @@
-# GGraphDB 3.1.1 documentation
+# GGraphDB 3.2.0 documentation
 
-[简体中文](README.zh-CN.md) · [Project home](../README.md) · [Release notes](../release/object-storage.md) · [Download v3.1.1](https://github.com/SamuelSupe/graphdb/releases/tag/v3.1.1)
+[简体中文](README.zh-CN.md) · [Project home](../README.md) · [Release notes](../release/object-storage.md) · [Published releases](https://github.com/SamuelSupe/graphdb/releases)
 
 ## Start with a task
 

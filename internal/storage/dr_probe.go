@@ -2,8 +2,10 @@ package storage
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"path"
 	"sort"
 	"time"
 )
@@ -36,20 +38,22 @@ type ShadowDRTenantProbe struct {
 // tenants so operators can continuously monitor real RPO and archive health
 // without mutating live coordinator or S3 state.
 type ShadowDRProbeReport struct {
-	Mode                  string                `json:"mode"` // "coordinated" or "s3cas"
-	CheckedAt             time.Time             `json:"checked_at"`
-	DurationMS            int64                 `json:"duration_ms"`
-	BaseCoordSnapshot     string                `json:"base_coord_snapshot,omitempty"`
-	RebuiltRevision       uint64                `json:"rebuilt_revision,omitempty"`
-	TotalTenants          int                   `json:"total_tenants"`
-	RecoverableTenants    int                   `json:"recoverable_tenants"`
-	MissingOrStaleTenants int                   `json:"missing_or_stale_tenants"`
-	RPOVersionLagMax      int64                 `json:"rpo_version_lag_max"`
-	RPOTimeLagSecondsMax  float64               `json:"rpo_time_lag_seconds_max"`
-	IntactRatio           float64               `json:"intact_ratio"`
-	Healthy               bool                  `json:"healthy"`
-	Tenants               []ShadowDRTenantProbe `json:"tenants,omitempty"`
-	Error                 string                `json:"error,omitempty"`
+	WALCheckpointsChecked     int                   `json:"wal_checkpoints_checked,omitempty"`
+	WALCheckpointsUnconfirmed int                   `json:"wal_checkpoints_unconfirmed,omitempty"`
+	Mode                      string                `json:"mode"` // "coordinated" or "s3cas"
+	CheckedAt                 time.Time             `json:"checked_at"`
+	DurationMS                int64                 `json:"duration_ms"`
+	BaseCoordSnapshot         string                `json:"base_coord_snapshot,omitempty"`
+	RebuiltRevision           uint64                `json:"rebuilt_revision,omitempty"`
+	TotalTenants              int                   `json:"total_tenants"`
+	RecoverableTenants        int                   `json:"recoverable_tenants"`
+	MissingOrStaleTenants     int                   `json:"missing_or_stale_tenants"`
+	RPOVersionLagMax          int64                 `json:"rpo_version_lag_max"`
+	RPOTimeLagSecondsMax      float64               `json:"rpo_time_lag_seconds_max"`
+	IntactRatio               float64               `json:"intact_ratio"`
+	Healthy                   bool                  `json:"healthy"`
+	Tenants                   []ShadowDRTenantProbe `json:"tenants,omitempty"`
+	Error                     string                `json:"error,omitempty"`
 }
 
 // LastShadowDRProbe returns the most recently completed ShadowDRProbeReport on
@@ -121,6 +125,29 @@ func (s *TenantStore) RunShadowDRProbe(ctx context.Context, opts ShadowDRProbeOp
 			DryRun:               true,
 			IgnoreCoordSnapshots: opts.IgnoreCoordSnapshots,
 		})
+		if rErr == nil {
+			// Compare with live state after the dry run. Concurrent publication
+			// can cause a conservative warning until the next probe.
+			var items []ObjectInfo
+			items, _, rErr = cs.listControlObjects(ctx, path.Join(cs.prefix, "wal/writers")+"/", "", 0)
+			for _, item := range items {
+				if rErr != nil {
+					break
+				}
+				if _, sub, ok := cs.walStreamFromKey(item.Key); !ok || sub != ingestWALCheckpointObject {
+					continue
+				}
+				var data []byte
+				data, rErr = cs.Get(ctx, item.Key)
+				if rErr != nil {
+					break
+				}
+				report.WALCheckpointsChecked++
+				if digest, ok := rebuildRep.walDigests[item.Key]; !ok || sha256.Sum256(data) != digest {
+					report.WALCheckpointsUnconfirmed++
+				}
+			}
+		}
 		if rErr != nil {
 			report.DurationMS = time.Since(started).Milliseconds()
 			report.Error = rErr.Error()
@@ -267,6 +294,7 @@ func (s *TenantStore) RunShadowDRProbe(ctx context.Context, opts ShadowDRProbeOp
 		report.IntactRatio = float64(report.RecoverableTenants) / float64(report.TotalTenants)
 		report.Healthy = report.MissingOrStaleTenants == 0
 	}
+	report.Healthy = report.Healthy && report.WALCheckpointsUnconfirmed == 0
 	report.DurationMS = time.Since(started).Milliseconds()
 	s.storeDRProbeReport(report)
 	return report, nil

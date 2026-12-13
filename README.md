@@ -1,18 +1,18 @@
-# GGraphDB 3.1.1
+# GGraphDB 3.2.0
 
-[简体中文](README.zh-CN.md) · [Download v3.1.1](https://github.com/SamuelSupe/graphdb/releases/tag/v3.1.1) · [User guide](docs/user/README.md) · [OpenAPI](docs/openapi.yaml) · [Architecture](docs/architecture.en.md)
+[简体中文](README.zh-CN.md) · [Published releases](https://github.com/SamuelSupe/graphdb/releases) · [User guide](docs/user/README.md) · [OpenAPI](docs/openapi.yaml) · [Architecture](docs/architecture.en.md)
 
 GGraphDB is a multi-tenant property graph database. Store entities, relationships, snapshots and indexes in S3-compatible storage. Query them using the JSON DSL, GraphQL or the built-in bilingual console.
 
 The `3.0` branch tracks object-storage releases. Use an explicit 3.x tag and the Go module `github.com/SamuelSupe/graphdb/v3`. GitHub **Latest** continues to follow the local-disk 2.x line on `main`. HTTP routes remain under `/v1`.
 
-## What's new in 3.1.1
+## What's new in 3.2.0
 
-- Reduce memory use during index publication. New entity and edge pages enter the byte caches on first read.
-- Reuse encoded WAL plans, preserve JSON numbers in rewritten checkpoints and avoid flushing unrelated batches when waiting for a commit.
-- Improve writer handover after an interrupted lease renewal and prevent duplicate publication during overlapping replay. See the [performance and recovery notes](docs/object-storage-read-wal.zh-CN.md).
+- Build WAL checkpoints off the append path. Coordinated deployments confirm the recovery archive before retiring segments. All WAL shards share the queue budget.
+- Verify simple ingest changes against a commit fingerprint before serving an incremental read. Coalesce bounded index targets when builds are busy.
+- Set `GRAPHDB_MEMORY_BUDGET_BYTES` to size caches, maintenance and WAL admission together. Inspect reverse index usage and write traffic by purpose.
 
-See the [release notes](release/object-storage.md) for fixes and upgrade limits. For a 3.0.0 or 3.1.0 installation, [drain writes and back up the complete deployment](docs/user/release-deployment.md#upgrade-and-recovery) before upgrading. A 2.x data directory requires a separate migration.
+See the [architecture](docs/architecture.en.md), [validation results in Chinese](docs/architecture-3.2-validation.zh-CN.md) and [version notes](release/object-storage.md). For upgrades from 3.0.0 or 3.1.x, [drain writes and back up the complete deployment](docs/user/release-deployment.md#upgrade-and-recovery). A 2.x data directory requires a separate migration.
 
 ## Start
 

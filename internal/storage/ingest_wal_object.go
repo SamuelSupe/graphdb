@@ -554,7 +554,6 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 		segments:       segments,
 		live:           liveState,
 		ckptMeta:       ckptMeta,
-		ckptEpoch:      ckptEpoch,
 		ckptBytes:      ckptBytes,
 		ckptHasLive:    ckptHasLive,
 		totalBytes:     totalBytes,
@@ -563,7 +562,7 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 		writtenLSN:     highestLSN,
 		durableLSN:     highestLSN,
 	}
-	if err := state.ensureLeaseBeforeMutation(); err != nil {
+	if err := w.ensureLeaseBeforeMutation(); err != nil {
 		return nil, err
 	}
 	if len(staleZombies) > 0 {
@@ -1303,9 +1302,9 @@ func (w *IngestWAL) releaseLease() {
 
 func (w *IngestWAL) Close() error {
 	w.closeOnce.Do(func() {
-		w.stopLeaseRenewal()
 		close(w.closeCh)
 		<-w.doneCh
+		w.stopLeaseRenewal()
 		w.releaseLease()
 		if fatal := w.currentError(); fatal != nil && !errors.Is(fatal, ErrIngestWALClosed) {
 			w.closeErr = fatal
@@ -1320,7 +1319,6 @@ type objectWALWriterState struct {
 	segments        []objectWALSegmentMeta
 	live            map[string]*objectWALLiveRecord
 	ckptMeta        ObjectMeta
-	ckptEpoch       int64
 	ckptBytes       int64
 	ckptHasLive     bool
 	totalBytes      int64
@@ -1343,39 +1341,13 @@ func (s *objectWALWriterState) run() {
 		close(s.wal.doneCh)
 	}()
 	for {
-		// Priority 1: drain prune/checkpoint requests when present.
-		select {
-		case req := <-s.wal.pruneCh:
-			req.respCh <- s.handlePrune(req)
-			continue
-		case cb := <-s.wal.bgCkptCh:
-			err := s.wal.currentError()
-			if err == nil {
-				err = s.wal.leaseExpiredError()
-			}
-			if err == nil {
-				err = s.writeCheckpointAndPrune(context.Background())
-			}
-			if cb != nil {
-				cb(err)
-			}
-			continue
-		default:
-		}
-
 		select {
 		case first := <-s.wal.appendCh:
 			s.handleAppendGroup(first)
 		case req := <-s.wal.pruneCh:
 			req.respCh <- s.handlePrune(req)
 		case cb := <-s.wal.bgCkptCh:
-			err := s.wal.currentError()
-			if err == nil {
-				err = s.wal.leaseExpiredError()
-			}
-			if err == nil {
-				err = s.writeCheckpointAndPrune(context.Background())
-			}
+			err := s.handlePrune(ingestWALPruneRequest{ctx: context.Background(), checkpoint: true})
 			if cb != nil {
 				cb(err)
 			}
@@ -1692,265 +1664,6 @@ func (s *objectWALWriterState) flushGroup(requests []ingestWALAppendRequest) {
 			},
 		}
 	}
-}
-
-func (s *objectWALWriterState) handlePrune(req ingestWALPruneRequest) error {
-	if fatal := s.wal.currentError(); fatal != nil {
-		return fatal
-	}
-	if expErr := s.wal.leaseExpiredError(); expErr != nil {
-		s.wal.recordError(expErr)
-		return expErr
-	}
-	if req.hasGen && s.wal.checkpointGeneration.Load() > req.generation {
-		// Another concurrent checkpoint cycle already folded older segments.
-		return nil
-	}
-	if req.checkpoint {
-		return s.writeCheckpointAndPrune(req.ctx)
-	}
-	return s.pruneBeforeLSN(req.ctx, req.beforeLSN)
-}
-
-func (s *objectWALWriterState) ensureLeaseBeforeMutation() error {
-	if err := s.wal.currentError(); err != nil {
-		return err
-	}
-	if err := s.wal.leaseExpiredError(); err != nil {
-		s.wal.recordError(err)
-		return err
-	}
-	s.wal.leaseMu.Lock()
-	remaining := time.Until(s.wal.leaseDeadlineMono)
-	s.wal.leaseMu.Unlock()
-	if remaining <= s.wal.config.LeaseTTL/3 {
-		if !s.wal.renewLease() {
-			err := s.wal.currentError()
-			if err == nil {
-				err = s.wal.leaseExpiredError()
-			}
-			if err == nil {
-				err = fmt.Errorf("%w: WAL stream lease lost before checkpoint/prune", ErrIngestWALFailed)
-			}
-			s.wal.recordError(err)
-			return err
-		}
-	}
-	return s.wal.currentError()
-}
-
-func (s *objectWALWriterState) putCheckpointFenced(ctx context.Context, ckptData []byte) error {
-	cond := PutCondition{}
-	if s.ckptMeta.Exists {
-		cond.IfMatch = s.ckptMeta.ETag
-	} else {
-		cond.IfNoneMatch = true
-	}
-	started := time.Now()
-	nextMeta, err := s.wal.objects.PutConditional(ctx, s.wal.checkpointKey, ckptData, cond)
-	if err != nil {
-		if errors.Is(err, ErrConflict) || errors.Is(err, ErrLeaseHeld) {
-			s.wal.recordError(fmt.Errorf("%w: %v", ErrIngestWALFailed, err))
-		}
-		return err
-	}
-	// Verify lease after slow checkpoint upload before allowing segment deletion.
-	if err := s.wal.leaseExpiredError(); err != nil || time.Since(started) >= s.wal.config.LeaseTTL/2 {
-		if !s.wal.renewLease() {
-			postErr := s.wal.currentError()
-			if postErr == nil {
-				postErr = s.wal.leaseExpiredError()
-			}
-			if postErr == nil {
-				postErr = fmt.Errorf("%w: WAL stream lease lost after checkpoint upload", ErrIngestWALFailed)
-			}
-			s.wal.recordError(postErr)
-			return postErr
-		}
-	}
-	s.ckptMeta = nextMeta
-	s.ckptEpoch = s.wal.leaseEpoch
-	return nil
-}
-
-func (s *objectWALWriterState) pruneBeforeLSN(ctx context.Context, beforeLSN uint64) error {
-	if err := s.ensureLeaseBeforeMutation(); err != nil {
-		return err
-	}
-	if len(s.segments) == 0 && !s.wal.hasCheckpoint.Load() {
-		return nil
-	}
-	// Never prune any segment that still contains a live record in s.live
-	// (e.g., a late-adopted accepted record not yet visible to IngestService.prune).
-	effectiveBeforeLSN := beforeLSN
-	for _, entry := range s.live {
-		if entry.accepted != nil && entry.accepted.LSN < effectiveBeforeLSN {
-			effectiveBeforeLSN = entry.accepted.LSN
-		}
-		if entry.latest != nil && entry.latest.LSN < effectiveBeforeLSN {
-			effectiveBeforeLSN = entry.latest.LSN
-		}
-	}
-	var toDelete []string
-	var maxPrunedLSN uint64
-	kept := make([]objectWALSegmentMeta, 0, len(s.segments))
-	var keptBytes int64
-	for _, seg := range s.segments {
-		if seg.lastLSN < effectiveBeforeLSN {
-			toDelete = append(toDelete, seg.key)
-			maxPrunedLSN = max(maxPrunedLSN, seg.lastLSN)
-			continue
-		}
-		kept = append(kept, seg)
-		keptBytes += seg.bytes
-	}
-	// Always rewrite checkpoint.wal before deleting segments whenever checkpoint.wal
-	// contains live records (even at the same leaseEpoch!), because segments being
-	// deleted may carry FINALIZED/FAILED tombstones for records still in checkpoint.wal;
-	// deleting those segments without rewriting checkpoint.wal would resurrect finalized
-	// records on restart (P1-R7-15).
-	if len(toDelete) > 0 && len(s.live) > 0 && s.ckptHasLive {
-		return s.writeCheckpointAndPrune(ctx)
-	}
-	flushWatermarkCkpt := (len(s.live) == 0 && (len(toDelete) > 0 || s.ckptHasLive)) ||
-		(len(toDelete) > 0 && !s.ckptHasLive)
-	if len(toDelete) == 0 && !flushWatermarkCkpt {
-		return nil
-	}
-	delCtx := s.wal.fencedContext(context.WithoutCancel(ctx))
-	deletedCount := 0
-	if flushWatermarkCkpt {
-		watermarkLSN := maxPrunedLSN
-		if len(s.live) == 0 {
-			watermarkLSN = max(s.writtenLSN, maxPrunedLSN)
-		}
-		watermarkPayload := encodeObjectWALCheckpointMeta(s.wal.leaseEpoch)
-		var buf bytes.Buffer
-		if err := encodeIngestWALFrame(&buf, IngestWALCheckpointMeta, watermarkLSN, watermarkPayload); err != nil {
-			return err
-		}
-		ckptData := buf.Bytes()
-		if err := s.putCheckpointFenced(delCtx, ckptData); err != nil {
-			return err
-		}
-		s.ckptBytes = int64(len(ckptData))
-		s.ckptHasLive = false
-		s.wal.hasCheckpoint.Store(true)
-	}
-	if len(toDelete) > 0 {
-		if err := s.ensureLeaseBeforeMutation(); err != nil {
-			return err
-		}
-		if err := deleteObjectBatch(delCtx, s.wal.objects, toDelete); err != nil {
-			if errors.Is(err, ErrLeaseHeld) {
-				s.wal.recordError(fmt.Errorf("%w: %v", ErrIngestWALFailed, err))
-			}
-			s.totalBytes = s.ckptBytes
-			for _, seg := range s.segments {
-				s.totalBytes += seg.bytes
-			}
-			s.observeState(0)
-			return err
-		}
-		deletedCount += len(toDelete)
-	}
-	s.segments = kept
-	s.totalBytes = s.ckptBytes + keptBytes
-	s.wal.checkpointGeneration.Add(1)
-	s.observeState(0)
-	if s.wal.config.Logger != nil {
-		s.wal.config.Logger.Info("ingest_wal_segments_pruned", map[string]any{
-			"deleted_objects": deletedCount,
-			"remaining_bytes": s.totalBytes,
-		})
-	}
-	return nil
-}
-
-func (s *objectWALWriterState) writeCheckpointAndPrune(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := s.ensureLeaseBeforeMutation(); err != nil {
-		return err
-	}
-	var ordered []IngestWALRecord
-	for _, entry := range s.live {
-		if entry.accepted != nil {
-			ordered = append(ordered, *entry.accepted)
-		}
-		if entry.latest != nil {
-			ordered = append(ordered, *entry.latest)
-		}
-	}
-	sort.Slice(ordered, func(i, j int) bool {
-		return ordered[i].LSN < ordered[j].LSN
-	})
-
-	if len(ordered) == 0 {
-		// Nothing live remains: write watermark checkpoint & delete all segments!
-		return s.pruneBeforeLSN(ctx, s.nextLSN)
-	}
-
-	watermarkLSN := s.writtenLSN
-	for _, rec := range ordered {
-		if rec.LSN > watermarkLSN {
-			watermarkLSN = rec.LSN
-		}
-	}
-	watermarkPayload := encodeObjectWALCheckpointMeta(s.wal.leaseEpoch)
-
-	ckptEstimated := len(watermarkPayload) + ingestWALHeaderBytes + ingestWALChecksumBytes
-	for _, rec := range ordered {
-		ckptEstimated += len(rec.Payload) + ingestWALHeaderBytes + ingestWALChecksumBytes
-	}
-	var buf bytes.Buffer
-	buf.Grow(ckptEstimated)
-	for _, rec := range ordered {
-		if err := encodeIngestWALFrame(&buf, rec.Type, rec.LSN, rec.Payload); err != nil {
-			return err
-		}
-	}
-	// Record the folded writtenLSN & epoch watermark so surviving pre-checkpoint segments
-	// and late older-epoch zombies after a crash mid-prune are skipped cleanly.
-	if err := encodeIngestWALFrame(&buf, IngestWALCheckpointMeta, watermarkLSN, watermarkPayload); err != nil {
-		return err
-	}
-	ckptPayload := buf.Bytes()
-	ckptCtx := s.wal.fencedContext(context.WithoutCancel(ctx))
-	if err := s.putCheckpointFenced(ckptCtx, ckptPayload); err != nil {
-		return err
-	}
-	s.wal.hasCheckpoint.Store(true)
-	s.ckptHasLive = true
-	s.ckptBytes = int64(len(ckptPayload))
-
-	var toDelete []string
-	for _, seg := range s.segments {
-		toDelete = append(toDelete, seg.key)
-	}
-	if len(toDelete) > 0 {
-		if err := s.ensureLeaseBeforeMutation(); err != nil {
-			return err
-		}
-		if err := deleteObjectBatch(ckptCtx, s.wal.objects, toDelete); err != nil {
-			if errors.Is(err, ErrLeaseHeld) {
-				s.wal.recordError(fmt.Errorf("%w: %v", ErrIngestWALFailed, err))
-			}
-			// Keep s.segments intact so failed deletions are retried on the next prune cycle.
-			s.totalBytes = s.ckptBytes
-			for _, seg := range s.segments {
-				s.totalBytes += seg.bytes
-			}
-			s.observeState(0)
-			return err
-		}
-	}
-	s.segments = nil
-	s.totalBytes = s.ckptBytes
-	s.wal.checkpointGeneration.Add(1)
-	s.observeState(0)
-	return nil
 }
 
 func (s *objectWALWriterState) observeState(bufferBytes int) {

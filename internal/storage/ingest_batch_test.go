@@ -942,7 +942,7 @@ func TestLocalIngestBoundsBackgroundIndexWorkAcrossTenants(t *testing.T) {
 	store := NewTenantStore(files, "test")
 	store.WriteEntityRecords = false
 	var objects ObjectStore = files
-	blocked := make([]*blockOncePutStore, maxBackgroundIndexUpdates+1)
+	blocked := make([]*blockOncePutStore, maxBackgroundIndexUpdates+2)
 	resumes := make([]func(), len(blocked))
 	for i := range blocked {
 		tenant := fmt.Sprintf("tenant-%d", i)
@@ -970,6 +970,14 @@ func TestLocalIngestBoundsBackgroundIndexWorkAcrossTenants(t *testing.T) {
 			}
 		}
 	}
+	// A durable WAL publication may queue a compact target while the direct
+	// ingest below must still respect the normal background limit.
+	walTenant := fmt.Sprintf("tenant-%d", maxBackgroundIndexUpdates+1)
+	results, err := store.IngestDurableBatch(ctx, walTenant, []IngestBatchEntry{{Request: ingestEntityRequest("durable", "host:wal")}})
+	if err != nil || len(results) != 1 || results[0].Version != 2 {
+		t.Fatalf("deferred WAL result=%+v err=%v", results, err)
+	}
+	resumes[maxBackgroundIndexUpdates+1]()
 	tenant := fmt.Sprintf("tenant-%d", maxBackgroundIndexUpdates)
 	completed := make(chan error, 1)
 	go func() {
@@ -1015,6 +1023,12 @@ func TestLocalIngestBoundsBackgroundIndexWorkAcrossTenants(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("foreground fallback did not finish")
 	}
+	select {
+	case <-blocked[maxBackgroundIndexUpdates+1].paused:
+	case <-ctx.Done():
+		t.Fatal("deferred WAL target never reached index publication")
+	}
+	store.StopBackground()
 }
 
 func TestIngestDurableBatchIsolatesBadRequestAndContinues(t *testing.T) {

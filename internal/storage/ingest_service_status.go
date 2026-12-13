@@ -198,7 +198,7 @@ func (s *IngestService) Readiness() IngestServiceReadiness {
 	status := IngestServiceReadiness{
 		WriterID:     s.config.OwnerID,
 		Ready:        !s.closed && s.fatalErr == nil,
-		Writable:     !s.closed && s.fatalErr == nil && !s.walFull && s.pendingBytes < s.config.QueueMemoryBytes,
+		Writable:     !s.closed && s.fatalErr == nil && !s.walFull && s.queueWritableLocked(),
 		Recovered:    true,
 		Pending:      len(s.active),
 		PendingBytes: s.pendingBytes,

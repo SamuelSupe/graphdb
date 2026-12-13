@@ -153,3 +153,15 @@ func TestArch_P2_3_PerTenantS3CostAttributionAndLeaseThrashingDetection(t *testi
 		t.Fatalf("missing per-tenant attribution (alpha=%v beta=%v, tenants=%+v)", seenAlpha, seenBeta, rep.Tenants)
 	}
 }
+
+func TestCostAttributionSeparatesSharedWALAndDerivedIndexes(t *testing.T) {
+	tracker := NewTenantCostTracker()
+	tracker.RecordObjectOp("put_conditional", "db/wal/writers/w/segments/s.wal", 0, 100)
+	tracker.RecordObjectOp("put_conditional", "db/tenants/app/commits/segments/s", 0, 10)
+	tracker.RecordObjectOp("put", "db/tenants/app/extensions/v1.1/reverse-index/v1/b", 0, 20)
+	tracker.RecordObjectOp("put", "db/tenants/app/indexes/pages/c", 0, 30)
+	tenants, total, _ := tracker.Snapshot(time.Now())
+	if len(tenants) != 2 || total.WriteGroups["wal"] != (ObjectWriteStats{1, 100}) || total.WriteGroups["index"] != (ObjectWriteStats{2, 50}) || total.WriteGroups["commit"] != (ObjectWriteStats{1, 10}) || total.PutOps != 4 || total.BytesWritten != 160 {
+		t.Fatalf("tenants=%+v total=%+v", tenants, total)
+	}
+}

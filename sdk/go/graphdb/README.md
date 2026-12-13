@@ -1,11 +1,11 @@
 # GGraphDB Go SDK
 
-Version **3.1.1** for the GGraphDB 3.x object-storage release line.
+Version **3.2.0** for the GGraphDB 3.x object-storage release line.
 
-Install the Go SDK in your module.
+For a local build, run `go mod edit -replace github.com/SamuelSupe/graphdb/v3=/absolute/path/to/GraphDB` in the consuming module and run `go mod tidy` after importing the SDK. The following command requires a published tag.
 
 ```sh
-go get github.com/SamuelSupe/graphdb/v3/sdk/go/graphdb@v3.1.1
+go get github.com/SamuelSupe/graphdb/v3/sdk/go/graphdb@v3.2.0
 ```
 
 Start the [Compose environment](../../../README.md#start) and create the

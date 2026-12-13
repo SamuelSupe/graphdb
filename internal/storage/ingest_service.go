@@ -34,6 +34,7 @@ type IngestServiceConfig struct {
 	SkipStreamIDs      map[string]struct{}
 	SkipInstallBarrier bool
 	QueueMemoryBytes   int64
+	queueBudget        *ingestQueueBudget
 	FlushInterval      time.Duration
 	FlushMaxRequests   int
 	FlushMaxBytes      int64
@@ -229,9 +230,11 @@ type ingestAcceptFlight struct {
 }
 
 type IngestService struct {
-	store  IngestStore
-	wal    *IngestWAL
-	config IngestServiceConfig
+	orphanScanMu sync.Mutex
+	orphanScan   *orphanScanResult
+	store        IngestStore
+	wal          *IngestWAL
+	config       IngestServiceConfig
 
 	mu                sync.RWMutex
 	active            map[string]*ingestPending

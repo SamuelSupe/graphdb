@@ -170,8 +170,6 @@ func (s *Runner) Start(ctx context.Context, interval time.Duration) {
 		// Run full multi-tenant sweeps independently from GC continuation so a slow
 		// compaction cannot starve background reclamation.
 		s.Store.StartBackground(ctx, func(ctx context.Context) {
-			ticker := time.NewTicker(interval)
-			defer ticker.Stop()
 			for {
 				select {
 				case <-ctx.Done():
@@ -183,7 +181,21 @@ func (s *Runner) Start(ctx context.Context, interval time.Duration) {
 							break
 						}
 						s.runMaintenanceHint(ctx, hint)
+						if ctx.Err() != nil {
+							return
+						}
 					}
+				}
+			}
+		})
+		// Recovery hints must remain responsive during slow multi-tenant sweeps.
+		s.Store.StartBackground(ctx, func(ctx context.Context) {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
 				case <-ticker.C:
 					_ = s.Run(ctx, time.Now().UTC())
 				}
@@ -220,7 +232,9 @@ func (s *Runner) runMaintenanceHint(ctx context.Context, hint storage.Maintenanc
 		}
 	}()
 	report := MaintenanceReport{}
-	tenant := s.maintainTenant(ctx, hint.TenantID, time.Now().UTC(), false, false, &report)
+	hintCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	tenant := s.maintainTenant(hintCtx, hint.TenantID, time.Now().UTC(), false, false, &report)
 	if hint.Reason == storage.MaintenanceCommitTail && tenant.Skipped == "maintenance_busy" {
 		// Keep the hint coalesced while another maintenance operation holds
 		// capacity, without making other tenants wait behind this one.

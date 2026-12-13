@@ -149,7 +149,7 @@ func (s *TenantStore) applyIngestBatchCandidateGroup(
 				})
 				items = append(items, commitSegmentItem{
 					Key:    s.commitKey(tenantID, candidate.commit.Version, candidate.commit.ID),
-					Commit: candidate.commit,
+					Commit: withResolvedDelta(candidate.commit, candidate.report),
 				})
 			}
 			if err := validatePreparedIngestResults(originalCandidates); err != nil {
@@ -456,7 +456,7 @@ func (s *TenantStore) applyIngestBatchCandidatesIsolatedWithGuards(
 		})
 		items = append(items, commitSegmentItem{
 			Key:    s.commitKey(tenantID, candidate.commit.Version, candidate.commit.ID),
-			Commit: candidate.commit,
+			Commit: withResolvedDelta(candidate.commit, candidate.report),
 		})
 	}
 	if err := validatePreparedIngestResults(candidates); err != nil {

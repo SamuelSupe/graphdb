@@ -163,7 +163,7 @@ func (a *controlArchiver) buildJob(key string, data []byte, rev uint64, deleted 
 	if deleted {
 		op = controlArchiveDelOp
 	} else {
-		payload = append([]byte(nil), data...)
+		payload = data
 	}
 	sum := sha256.Sum256(payload)
 	shortHash := hex.EncodeToString(sum[:8])
@@ -238,16 +238,26 @@ func (a *controlArchiver) Enqueue(ctx context.Context, key string, data []byte, 
 		return nil
 	}
 	if a.syncMode {
-		a.enqueued.Add(1)
-		if err := a.blobs.Put(ctx, job.archiveKey, job.data); err != nil {
-			a.mu.Lock()
-			a.lastErr = err.Error()
-			a.mu.Unlock()
-			return err
-		}
-		a.succeeded.Add(1)
-		return nil
+		return a.writeArchive(ctx, job)
 	}
+	// Only asynchronous work may outlive its caller.
+	job.data = append([]byte(nil), job.data...)
+	return a.enqueueJob(job)
+}
+
+func (a *controlArchiver) writeArchive(ctx context.Context, job *archiveJob) error {
+	a.enqueued.Add(1)
+	if err := a.blobs.Put(ctx, job.archiveKey, job.data); err != nil {
+		a.mu.Lock()
+		a.lastErr = err.Error()
+		a.mu.Unlock()
+		return err
+	}
+	a.succeeded.Add(1)
+	return nil
+}
+
+func (a *controlArchiver) enqueueJob(job *archiveJob) error {
 	a.mu.Lock()
 	if a.closed || a.closing {
 		a.mu.Unlock()

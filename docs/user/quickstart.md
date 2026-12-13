@@ -1,27 +1,19 @@
-# GGraphDB 3.1.1 quickstart
+# GGraphDB 3.2.0 quickstart
 
 [简体中文](quickstart.zh-CN.md) · [Release deployment](release-deployment.md) · [Go and Python SDKs](sdk.md)
 
-Use the [v3.1.1 release](https://github.com/SamuelSupe/graphdb/releases/tag/v3.1.1)
-from the `3.0` branch. GitHub's **Latest** link still points to the 2.x line.
-For local-disk installations, see the [2.8.1 quickstart](https://github.com/SamuelSupe/graphdb/blob/v2.8.1/docs/user/quickstart.md).
-
 ## 1. Start one environment
 
-**Temporary in-memory service.** Follow the [archive instructions](release-deployment.md)
-to set `graphdb` to the executable path. Run this in the same shell. Stopping
-the process discards all data.
+Run these commands from the 3.2.0 source checkout. Stopping the in-memory service discards all data.
 
 ```sh
-GRAPHDB_ADDR=127.0.0.1:8080 GRAPHDB_STORAGE=memory "$graphdb" serve
+go build -mod=readonly -o bin/graphdb ./cmd/graphdb
+GRAPHDB_ADDR=127.0.0.1:8080 GRAPHDB_STORAGE=memory ./bin/graphdb serve
 ```
 
-**Persistent Compose demo.** Alternatively, use the tagged source with Docker
-Compose. For an existing v3.1.1 checkout, run just the last command at its root.
+For persistent data, run Compose from the same source root instead.
 
 ```sh
-git clone --depth 1 --branch v3.1.1 https://github.com/SamuelSupe/graphdb.git graphdb-v3.1.1
-cd graphdb-v3.1.1
 docker compose up -d --build
 ```
 

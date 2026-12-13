@@ -129,6 +129,7 @@ func (s *TenantStore) publishIngestBatch(
 		aggregateReport.AffectedEdgeIDs = append(aggregateReport.AffectedEdgeIDs, candidate.report.AffectedEdgeIDs...)
 	}
 	indexWork = &commitIndexUpdate{
+		walTarget:   true,
 		baseVersion: loaded.Manifest.Version,
 		before:      loaded.Graph,
 		after:       finalGraph,

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -357,5 +359,102 @@ func TestArch_P2_2_OutOfCoreLargeTenantWriteEvictionAndDeferredIndex(t *testing.
 	}
 	if e0, ok := g.GetEntity("node:00"); !ok || e0.Fields["k"] != "updated" {
 		t.Fatalf("node:00 = %+v ok=%v, want updated", e0, ok)
+	}
+}
+
+func TestResolvedIngestOverlayMatchesColdGraph(t *testing.T) {
+	for _, wal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("wal=%v", wal), func(t *testing.T) {
+			ctx := context.Background()
+			mem := NewMemoryStore()
+			store := NewTenantStore(mem, "graphdb")
+			defer store.StopBackground()
+			const tenant = "delta"
+			if _, err := store.Commit(ctx, tenant, indexMutations(), CommitOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.Compact(ctx, tenant); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.RebuildIndexes(ctx, tenant); err != nil {
+				t.Fatal(err)
+			}
+			key := store.indexCatalogKey(tenant)
+			saved, err := mem.Get(ctx, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := ingestEntityRequest("one", "host:new")
+			req.Items[0].ExternalID = ""
+			if wal {
+				cfg := testIngestServiceConfig(t)
+				cfg.WAL.Objects = mem
+				cfg.WAL.Prefix = "graphdb"
+				cfg.OwnerID = "delta-writer"
+				svc, err := OpenIngestService(store, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer closeIngestService(t, svc)
+				if _, err := svc.Accept(ctx, tenant, req); err != nil {
+					t.Fatal(err)
+				}
+				if err := svc.FlushTenant(ctx, tenant); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := store.Ingest(ctx, tenant, req); err != nil {
+				t.Fatal(err)
+			}
+			store.StopBackground()
+			if err := mem.Put(ctx, key, saved); err != nil {
+				t.Fatal(err)
+			}
+			reader := NewTenantStore(mem, "graphdb")
+			defer reader.StopBackground()
+			g, m, err := reader.Load(ctx, tenant)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts, v, ok, err := reader.OpenIndexLookupWithOverlay(ctx, tenant, false)
+			if err != nil || !ok || v != 2 {
+				commits, _, _ := reader.loadContiguousCommitTailRange(ctx, tenant, m, 2, 2)
+				t.Fatalf("lookup version=%d usable=%v err=%v commits=%+v", v, ok, err, commits)
+			}
+			overlay, ok := opts.IndexLookup.(*DeltaOverlayLookup)
+			if !ok {
+				t.Fatalf("lookup %T", opts.IndexLookup)
+			}
+			got, ok, err := overlay.GetEntity(ctx, "host:new", nil)
+			want, found := g.GetEntity("host:new")
+			if !ok || err != nil || !found || !reflect.DeepEqual(got, want) {
+				t.Fatalf("overlay %+v, graph %+v, err %v", got, want, err)
+			}
+
+			// The same logical commit must remain readable without a hint, but
+			// an old or inconsistent hint cannot authorize an incremental read.
+			commits, ok, err := reader.loadContiguousCommitTailRange(ctx, tenant, m, 2, 2)
+			if err != nil || !ok || len(commits) != 1 {
+				t.Fatalf("load ingest commit: %v, %v", ok, err)
+			}
+			c := commits[0]
+			loose := reader.commitKey(tenant, c.Version, c.ID)
+			m.CommitKeys, m.CommitSegments = []string{loose}, nil
+			for _, hint := range []string{"", strings.Repeat("0", 64)} {
+				c.DeltaFingerprint = hint
+				data, err := marshalCommitObject(c)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := mem.Put(ctx, loose, data); err != nil {
+					t.Fatal(err)
+				}
+				cold := NewTenantStore(mem, "graphdb")
+				_, usable, err := cold.BuildCommitTailDelta(ctx, tenant, overlay.Base, m)
+				cold.StopBackground()
+				if err != nil || usable {
+					t.Fatalf("unverified ingest hint %q allowed overlay=%v, err=%v", hint, usable, err)
+				}
+			}
+		})
 	}
 }

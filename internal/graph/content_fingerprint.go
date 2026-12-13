@@ -195,6 +195,7 @@ func (t *mutationFingerprintTracker) finish(report *ApplyReport) error {
 	}
 
 	t.graph.contentFingerprintMu.Lock()
+	beforeCommit := t.graph.contentFingerprint
 	changed := false
 	apply := func(category int, key string, before trackedFingerprint, after trackedFingerprint, data []byte) {
 		if before == after {
@@ -284,6 +285,10 @@ func (t *mutationFingerprintTracker) finish(report *ApplyReport) error {
 		t.graph.contentFingerprintMu.Unlock()
 		return t.err
 	}
+	// Unchanged records cancel. The same mutation replayed over a subset
+	// must produce the same change to the logical graph fingerprint.
+	xorFingerprint(&beforeCommit, t.graph.contentFingerprint)
+	report.DeltaFingerprint = hex.EncodeToString(beforeCommit[:])
 	report.Changed = changed
 	report.ContentFingerprint = hex.EncodeToString(t.graph.contentFingerprint[:])
 	t.graph.contentFingerprintMu.Unlock()

@@ -20,6 +20,7 @@ type tenantUsageCache struct {
 	loading      map[string]*tenantUsageLoad
 	invalidation map[string]uint64
 	globalEpoch  uint64
+	refreshing   bool
 }
 
 type tenantUsageCacheEntry struct {
@@ -77,18 +78,30 @@ func (c *tenantUsageCache) freshLocked(
 	return report, true
 }
 
-func (c *tenantUsageCache) getOrLoad(
+func (c *tenantUsageCache) getOrLoad(ctx context.Context, tenantID string, now time.Time, loader func(context.Context, string) (storage.TenantUsageReport, error)) (storage.TenantUsageReport, error) {
+	return c.load(ctx, tenantID, now, loader, nil)
+}
+
+func (c *tenantUsageCache) load(
 	ctx context.Context,
 	tenantID string,
 	now time.Time,
 	loader func(context.Context, string) (storage.TenantUsageReport, error),
+	refreshEntry *time.Time,
 ) (storage.TenantUsageReport, error) {
 	if c == nil {
 		return loader(ctx, tenantID)
 	}
 	for {
 		c.mu.Lock()
-		if c.ttl >= 0 {
+		if refreshEntry != nil {
+			// A mutation or a foreground refresh may have replaced this sample
+			// between scheduling the worker and actually starting its scan.
+			if entry, ok := c.entries[tenantID]; !ok || !entry.cachedAt.Equal(*refreshEntry) || c.loading[tenantID] != nil {
+				c.mu.Unlock()
+				return storage.TenantUsageReport{}, nil
+			}
+		} else if c.ttl >= 0 {
 			if report, ok := c.freshLocked(tenantID, now); ok {
 				c.mu.Unlock()
 				return report, nil

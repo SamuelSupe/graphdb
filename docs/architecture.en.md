@@ -1,4 +1,4 @@
-# GGraphDB 3.1.1 object-storage architecture
+# GGraphDB 3.2.0 object-storage architecture
 
 [中文](architecture.md) · [Deployment](user/release-deployment.md) · [OpenAPI](openapi.yaml)
 
@@ -36,3 +36,26 @@ Configure `maintenance.retain_history_window_seconds` in the tenant configuratio
 - `GET /v1/ops/dr/probe` evaluates recoverability. Inspect `healthy` and per-tenant lag even on HTTP 200. Rehearse `graphdb coord rebuild-from-s3` against an isolated recovery directory, then verify graph data with a fresh reader before cutover. Archive lag can affect the recovery point.
 
 For the earlier local-disk architecture, see the [2.x architecture on main](https://github.com/SamuelSupe/graphdb/blob/main/docs/architecture.en.md).
+
+## 3.2 recovery, reads and resource limits
+
+### Checkpoint publication
+
+Each stream freezes one immutable prefix at a time. A worker sorts and encodes live records, conditionally publishes the checkpoint and retires at most 256 segments per delete batch, rechecking the lease between batches. New appends, including terminal markers, remain in the newer tail. Capacity pressure can still require a wait for space.
+
+In embedded and remote modes, the checkpoint CAS is followed by a revision-addressed archive write before any covered segments can be removed. An archive failure preserves the segments and the new revision for a later retry. Other control records retain their own archival policy. The shadow recovery probe compares SHA-256 digests of live coordinated checkpoints with dry-run recovery images. It reports `wal_checkpoints_checked` and `wal_checkpoints_unconfirmed`. Unconfirmed checkpoints degrade health. Repeat after concurrent publication settles. This does not verify every request, receipt or blob. Test full recovery separately.
+
+### Incremental reads and indexing
+
+For simple one-to-one upserts, the writer uses the same resolved IDs as incremental indexing. Optional Parquet metadata holds up to 64 per-commit differences between the pre- and post-commit logical fingerprints. These hints are excluded from the commit identity and graph digest. For ingest records with external IDs equal to their own IDs, readers replay a small affected subgraph and verify the affected IDs and fingerprint changes. If the required hints are missing, identities are complex, the schema changes, versions are discontinuous or verification fails, retain the ordinary graph path. The default overlay limits are 16 versions and 512 mutations. Skip speculative reads when the known sizes of overlapping commit segments exceed 8 MiB. Older objects need no rewrite.
+
+Once the eight ordinary background index positions fill, up to eight extra WAL targets may wait with a manifest and bounded change information. Actual builds share the maintenance budget. Saturation can still trigger synchronous work. Track acceptance, publication, receipts, reader visibility, index readiness and archive coverage separately.
+
+### Resource controls
+
+- `GRAPHDB_INGEST_QUEUE_MEMORY_MAX_BYTES` defaults to 256 MiB across all streams. A new request needs room in its shard and in the shared budget. Recovered records and prepared plans can temporarily exceed the limit. Restrict new admission until that work drains.
+- `GRAPHDB_MEMORY_BUDGET_BYTES` defaults to zero for the previous behavior. An enabled budget must be at least 64 MiB. For example, 4 GiB scales the major caches, build allowance and applicable queue limits down to a combined maximum of about 3 GiB. The remaining quarter is headroom for transient work. A smaller Go soft memory limit takes precedence. One oversized maintenance job may still run alone. Measure actual RSS for large tenants and leave container headroom.
+- When the budget scales down pools, their configured limits also determine their relative shares. If index lag, PUT counts and peak RSS rise together, compare different `GRAPHDB_MAINTENANCE_MAX_BYTES` settings under the same total budget. Check the resulting limits in the startup log and monitor the other pools. See the [comparison in Chinese](architecture-3.2-validation.zh-CN.md).
+- Urgent maintenance runs independently of scheduled sweeps. Serve the oldest hint after eight priority bypasses. Concurrent full orphan discovery requests share a paginated scan.
+- The `write_groups` field on `/v1/ops/cost` groups logical PUT attempts and successful payload bytes by WAL, commit, receipt, index, snapshot and other work. Shared WAL writes use the system bucket. These counters do not measure retained data or provider charges.
+- Usage scans report `reverse_indexes`, `extensions` and a process-local `pending_index_gc_candidates` count. Candidates still require reachability, reader and retention checks. For at least 1,000 objects, a cache hit in the final quarter of its TTL can start a background refresh. Each service schedules at most one such refresh at a time. An invalidation prevents an older scan from repopulating the cache.

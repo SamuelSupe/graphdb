@@ -1,8 +1,8 @@
-# 部署 GGraphDB 3.1.1
+# 部署 GGraphDB 3.2.0
 
-[English](release-deployment.md) · [快速上手](quickstart.zh-CN.md) · [下载 v3.1.1](https://github.com/SamuelSupe/graphdb/releases/tag/v3.1.1)
+[English](release-deployment.md) · [快速上手](quickstart.zh-CN.md) · [已发布版本](https://github.com/SamuelSupe/graphdb/releases)
 
-请直接选择对象存储分支 `3.0` 发布的 **v3.1.1** 标签。GitHub 的 **Latest**
+版本尚未发布时，在本地源码根目录执行 `go build -mod=readonly -o bin/graphdb ./cmd/graphdb` 和 `graphdb="$PWD/bin/graphdb"`，跳过下载步骤。下列下载命令在 **v3.2.0** 正式发布后可用。GitHub 的 **Latest**
 仍指向 `main` 上的 2.x 系列。原本地磁盘版和 Raft 部署请参阅
 [2.8.1 发行版部署指南](https://github.com/SamuelSupe/graphdb/blob/v2.8.1/docs/user/release-deployment.zh-CN.md)。
 
@@ -10,14 +10,14 @@
 
 以下两种方式任选其一。准备一个空目录，并确认已安装 `curl` 和 `tar`。
 每个发行包都配有同名的 `.sha256` 文件。校验通过且程序报告的版本为
-`3.1.1` 后再继续。请在同一终端启动服务，以便沿用 `graphdb` 路径变量。
+`3.2.0` 后再继续。请在同一终端启动服务，以便沿用 `graphdb` 路径变量。
 
 ### Linux 单平台包
 
 | 架构 | 发行包 |
 | --- | --- |
-| x86_64 | `graphdb-v3.1.1-linux-amd64.tar.gz` |
-| aarch64 | `graphdb-v3.1.1-linux-arm64.tar.gz` |
+| x86_64 | `graphdb-v3.2.0-linux-amd64.tar.gz` |
+| aarch64 | `graphdb-v3.2.0-linux-arm64.tar.gz` |
 
 ```sh
 case "$(uname -m)" in
@@ -25,8 +25,8 @@ case "$(uname -m)" in
   aarch64|arm64) arch=arm64 ;;
   *) echo 'Unsupported architecture' >&2; exit 1 ;;
 esac
-archive="graphdb-v3.1.1-linux-$arch.tar.gz"
-url="https://github.com/SamuelSupe/graphdb/releases/download/v3.1.1/$archive"
+archive="graphdb-v3.2.0-linux-$arch.tar.gz"
+url="https://github.com/SamuelSupe/graphdb/releases/download/v3.2.0/$archive"
 curl -fL -o "$archive" "$url" &&
 curl -fL -o "$archive.sha256" "$url.sha256" &&
 sha256sum -c "$archive.sha256" &&
@@ -37,31 +37,31 @@ graphdb="$PWD/${archive%.tar.gz}/graphdb" &&
 
 ### 完整发行包
 
-`graphdb-v3.1.1.tar.gz` 包含源码、SDK 和以下可执行程序。
+`graphdb-v3.2.0.tar.gz` 包含源码、SDK 和以下可执行程序。
 
 | 平台 | 解压后的路径 |
 | --- | --- |
-| Linux AMD64 | `v3.1.1/bin/graphdb-linux-amd64` |
-| Linux ARM64 | `v3.1.1/bin/graphdb-linux-arm64` |
-| macOS Apple Silicon | `v3.1.1/bin/graphdb-darwin-arm64` |
+| Linux AMD64 | `v3.2.0/bin/graphdb-linux-amd64` |
+| Linux ARM64 | `v3.2.0/bin/graphdb-linux-arm64` |
+| macOS Apple Silicon | `v3.2.0/bin/graphdb-darwin-arm64` |
 
 以下命令使用 `shasum` 校验。Linux 上如果没有 `shasum`，可将校验命令
 替换为 `sha256sum -c "$archive.sha256"`。
 
 ```sh
-archive=graphdb-v3.1.1.tar.gz
+archive=graphdb-v3.2.0.tar.gz
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) platform=linux-amd64 ;;
   Linux-aarch64|Linux-arm64) platform=linux-arm64 ;;
   Darwin-arm64) platform=darwin-arm64 ;;
   *) echo 'Unsupported platform' >&2; exit 1 ;;
 esac
-url="https://github.com/SamuelSupe/graphdb/releases/download/v3.1.1/$archive"
+url="https://github.com/SamuelSupe/graphdb/releases/download/v3.2.0/$archive"
 curl -fL -o "$archive" "$url" &&
 curl -fL -o "$archive.sha256" "$url.sha256" &&
 shasum -a 256 -c "$archive.sha256" &&
 tar -xzf "$archive" &&
-graphdb="$PWD/v3.1.1/bin/graphdb-$platform" &&
+graphdb="$PWD/v3.2.0/bin/graphdb-$platform" &&
 "$graphdb" version
 ```
 
@@ -130,7 +130,7 @@ curl -fsS http://127.0.0.1:8080/v1/readiness
 **从 2.x 迁移。** 3.x 服务不能直接打开 2.x 数据目录。请保留原环境，
 在新存储桶或独立前缀中单独规划和验证逻辑迁移，再切换流量。
 
-**从 3.0.0 或 3.1.0 升级。** 请安排维护窗口。混合版本运行和原地降级均未经验证。
+**从 3.0.0 或 3.1.x 升级。** 请安排维护窗口。混合版本运行和原地降级均未经验证。
 
 1. 暂停写入方，等待在途请求结束。对启用 WAL 的每个写入实例，检查
    `/v1/readiness` 中的 `ingest_wal.pending`，直到待处理数量归零。
@@ -138,7 +138,7 @@ curl -fsS http://127.0.0.1:8080/v1/readiness
 2. 正常停止 GraphDB 各服务，再停止所有远程协调器。完整备份对象前缀下的内容，
    包含 WAL 段、检查点和回执，同时保存协调器数据、配置及成员标识。确认备份
    可恢复后再替换程序。
-3. 在全部停机期间，将所有服务和协调器程序统一替换为 3.1.1。沿用原存储桶、
+3. 在全部停机期间，将所有服务和协调器程序统一替换为 3.2.0。沿用原存储桶、
    前缀、协调模式、成员配置、`GRAPHDB_INGEST_WAL_SHARDS` 和每个实例原先
    配置的 `GRAPHDB_INSTANCE_ID`。
 4. 先启动远程协调器，再启动写入服务和只读实例。核对就绪状态、WAL 恢复、
@@ -146,5 +146,5 @@ curl -fsS http://127.0.0.1:8080/v1/readiness
    再恢复流量。
 
 若需恢复至旧版本，先隔离新部署，将已验证的升级前备份恢复到独立环境。
-切换流量前需核对并处理备份后接收的写入。不要让旧版程序直接使用 3.1.1
+切换流量前需核对并处理备份后接收的写入。不要让旧版程序直接使用 3.2.0
 已修改的存储状态。

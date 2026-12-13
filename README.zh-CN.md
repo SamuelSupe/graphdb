@@ -1,18 +1,18 @@
-# GGraphDB 3.1.1
+# GGraphDB 3.2.0
 
-[English](README.md) · [下载 v3.1.1](https://github.com/SamuelSupe/graphdb/releases/tag/v3.1.1) · [用户指南](docs/user/README.zh-CN.md) · [OpenAPI](docs/openapi.yaml) · [架构](docs/architecture.md)
+[English](README.md) · [已发布版本](https://github.com/SamuelSupe/graphdb/releases) · [用户指南](docs/user/README.zh-CN.md) · [OpenAPI](docs/openapi.yaml) · [架构](docs/architecture.md)
 
 GGraphDB 是多租户属性图数据库。实体、关系、快照和索引保存在 S3 兼容对象存储中，支持 JSON DSL、GraphQL 和内置中英文管理控制台。
 
 对象存储版本在 `3.0` 分支维护。请使用明确的 3.x 标签和 Go 模块 `github.com/SamuelSupe/graphdb/v3`。GitHub **Latest** 继续指向 `main` 上的 2.x 本地磁盘版本。HTTP API 路径仍为 `/v1`。
 
-## 3.1.1 更新
+## 3.2.0 更新
 
-- 降低索引发布期间的内存占用，新建实体页和边页在首次读取时才缓存正文。
-- 复用 WAL 预备计划编码，保留检查点改写时的 JSON 数值精度，等待提交时不再催刷无关批次。
-- 改进续租中断后的写者交接，避免并发重放时重复发布。详见[设计与性能复测](docs/object-storage-read-wal.zh-CN.md)。
+- WAL 检查点在后台生成。使用协调器时，先确认可独立恢复的归档，再回收旧段。多个 WAL 分片共享采集队列预算。
+- 读节点可以校验简单采集变更的指纹。验证通过时，索引短暂落后也能增量读取。写端在索引繁忙时合并有界的待处理目标。
+- 可选的 `GRAPHDB_MEMORY_BUDGET_BYTES` 同时约束主要缓存、采集队列和维护工作。容量统计区分反向索引，成本接口按用途统计写操作。
 
-[发布说明](release/object-storage.md)列出了主要修复和升级限制。3.0.0 或 3.1.0 用户升级前请[排空写入并备份完整部署](docs/user/release-deployment.zh-CN.md)。从 2.x 本地目录迁移需要单独规划。
+详见[架构与配置](docs/architecture.md)、[验证与性能对照](docs/architecture-3.2-validation.zh-CN.md)和[版本说明](release/object-storage.md)。从 3.0.0 或 3.1.x 升级前请[排空写入并备份完整部署](docs/user/release-deployment.zh-CN.md)。2.x 本地目录需要单独迁移。
 
 ## 快速启动
 

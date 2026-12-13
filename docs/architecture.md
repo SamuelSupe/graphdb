@@ -1,8 +1,8 @@
-# GGraphDB 3.1.1 对象存储架构
+# GGraphDB 3.2.0 对象存储架构
 
-适用于 **GGraphDB 3.1.1**（Go Module `github.com/SamuelSupe/graphdb/v3`，HTTP API 路径保持 `/v1`）。
+适用于 **GGraphDB 3.2.0**（Go Module `github.com/SamuelSupe/graphdb/v3`，HTTP API 路径保持 `/v1`）。
 
-[English](architecture.en.md) · [部署指南](user/release-deployment.zh-CN.md) · [生产模板](../deploy/production/README.md)
+[English](architecture.en.md) · [3.2 验证与性能对照](architecture-3.2-validation.zh-CN.md) · [部署指南](user/release-deployment.zh-CN.md) · [生产模板](../deploy/production/README.md)
 
 图提交、快照、派生索引和采集 WAL 保存在 S3 兼容对象存储中。控制面的持久化方式由 `GRAPHDB_COORD_MODE` 决定。
 
@@ -111,4 +111,27 @@ flowchart LR
 | `internal/graph` / `internal/query` | 属性图数据模型、来源治理、JSON DSL 与 GraphQL 查询规划执行 |
 | `internal/httpapi` / `internal/adminui` | `/v1` HTTP API、读写准入背压、诊断指标与内嵌双语管理控制台 |
 | `internal/backupstore` | 跨桶／跨区域逻辑快照备份与无本地持久盘流式恢复 |
-| `sdk/go` / `sdk/python` | Go 与 Python 官方客户端 SDK（3.1.1） |
+| `sdk/go` / `sdk/python` | Go 与 Python 官方客户端 SDK（3.2.0） |
+
+## 7. 3.2 写入、读取与资源预算
+
+### WAL 的恢复边界
+
+每个流同时只处理一个检查点。写循环冻结存活记录引用和段截止位置，后台任务排序、编码、条件发布并每批最多回收 256 个旧段。每批回收前检查租约。并发追加与终态标记保留在新尾部，直到后续检查点覆盖。新追加仍须满足原有持久化、租约和容量要求。空间耗尽时可能等待回收。
+
+在 embedded 和 remote 模式下，协调层 CAS 成功后还要写入按修订号命名的检查点归档。只有成功后才允许删除覆盖范围内的旧段。归档失败保留旧段及新修订号，以供下一次折叠重试。其他控制对象继续按原策略归档。影子恢复探针将当前检查点与模拟重建结果按 SHA-256 比较，报告 `wal_checkpoints_checked` 和 `wal_checkpoints_unconfirmed`。后者非零时健康检查降级。并发发布也可能短暂触发警告，应在写入稳定后复测。这项检查不逐条验证所有请求、回执或对象，完整容灾仍需实际恢复演练。
+
+### 索引与增量读取
+
+简单的一对一更新可复用写入端的实际变更记录。提交对象的 Parquet 元数据可携带变更前后逻辑指纹的异或差值，最多 64 条。它不参与提交身份或图摘要。对外部 ID 与自身 ID 相同的采集写入，读端在最小子图上重放并核对实际受影响的 ID 与指纹。没有必要提示、身份复杂、模式变化、变更不连续或校验不符时，保留常规图读取路径。整体增量路径默认限制为 16 个版本、512 项变更，已知物理大小的相关提交段超过 8 MiB 时提前回退。旧对象无需重写。
+
+索引使用有序的租户目标和维护预算。常规后台任务上限为 8。达到上限后，最多额外接纳 8 个延后的 WAL 索引目标，在获得构建额度前仅保存清单和有界增量。队列饱和时仍允许同步回退。归档成功、图发布、回执、读节点可见和索引就绪必须分别观察。
+
+### 内存和维护
+
+- `GRAPHDB_INGEST_QUEUE_MEMORY_MAX_BYTES` 默认 256 MiB，由所有 WAL 分片共享。新请求同时检查单片和共享余量。已持久记录、恢复和准备计划照实计入，必要时可暂时超额，排空前限制新写。队列字节与 RSS 口径不同。
+- `GRAPHDB_MEMORY_BUDGET_BYTES` 默认 0，保持原配置。启用时最小 64 MiB。例如 `GRAPHDB_MEMORY_BUDGET_BYTES=4GiB` 会将主要缓存、后台构建和适用的 WAL 队列上限按比例缩减到合计约 3 GiB 以内。其余约四分之一为解码、查询、检查点等临时工作预留。较小的 Go 内存软限制优先。单个超大维护任务仍能独占预算运行。该设置无法保证 RSS 硬上限，需结合容器限制和真实大租户压测选值。
+- 当总预算触发缩减时，各池的配置值也决定分配比例。若索引持续落后，同时 PUT 次数和峰值内存升高，可在总额不变时单独调整 `GRAPHDB_MAINTENANCE_MAX_BYTES`，核验启动日志中的生效值和其他池的剩余空间。参见[同预算对照](architecture-3.2-validation.zh-CN.md)。
+- 紧急维护与定期巡检独立调度。连续优先处理 8 次插队的写入恢复后，为最早排队的任务保留一次机会。并发的孤立 WAL 全流发现共享分页扫描。
+- `/v1/ops/cost` 的 `write_groups` 按 WAL、提交、回执、索引、快照及其他对象累计逻辑 PUT 尝试次数及成功载荷字节。共享 WAL 归入系统项。此处无法推断 S3 实际计费或净存量。
+- 容量接口按对象分页统计，单列 `reverse_indexes` 和 `extensions`，并给出本地索引回收候选数 `pending_index_gc_candidates`。候选仍须核验读视图、保留期与可达性。对至少 1,000 个对象的租户，缓存有效期已过四分之三时，访问可触发后台刷新。每个服务同时最多主动刷新一个租户，失效样本不会被旧任务重新写回。

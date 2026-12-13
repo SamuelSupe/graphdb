@@ -14,6 +14,7 @@ import (
 )
 
 type commitIndexUpdate struct {
+	walTarget          bool
 	maintenanceDone    <-chan struct{}
 	before             *graph.Graph
 	after              *graph.Graph
@@ -720,6 +721,7 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 		s.deleteWriteCache(tenantID)
 		return CommitResult{}, err
 	}
+	commit = withResolvedDelta(commit, report)
 	commitKey := s.commitKey(tenantID, version, commitID)
 	putCommitCtx, putCommitSpan := startStorageSpan(ctx, "graphdb.storage.commit.put_commit_object",
 		tenantTraceAttr(tenantID),

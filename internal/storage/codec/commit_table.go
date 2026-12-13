@@ -10,8 +10,11 @@ import (
 
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 )
+
+const commitDeltaKey = "graphdb.delta.v1."
 
 func MarshalCommitItems(ctx context.Context, tenantID string, items []CommitTableItem) ([]byte, error) {
 	normalized := make([]CommitTableItem, 0, len(items))
@@ -35,6 +38,19 @@ func MarshalNormalizedCommitItems(
 	items []CommitTableItem,
 ) ([]byte, error) {
 	schema := ParquetCommitArrowSchema()
+	// File metadata keeps the original columns and payload hashes readable
+	// by older binaries. Never require hints to recover or replay a commit.
+	var keys, values []string
+	for _, item := range items {
+		if item.Commit.DeltaFingerprint != "" && len(keys) < 64 {
+			keys = append(keys, commitDeltaKey+item.Commit.ID)
+			values = append(values, item.Commit.DeltaFingerprint)
+		}
+	}
+	if len(keys) > 0 {
+		md := arrow.NewMetadata(keys, values)
+		schema = arrow.NewSchema(schema.Fields(), &md)
+	}
 	return parquetio.WriteRecordTable(ctx, schema, ParquetCommitNoStatsWriterProperties(), false, func(builder *array.RecordBuilder) error {
 		rowWriter := NewParquetCommitRowWriter(builder)
 		for _, item := range items {
@@ -133,6 +149,9 @@ func DecodeCommitItems(ctx context.Context, data []byte) ([]CommitTableItem, err
 		if err != nil {
 			return nil, err
 		}
+		if hint, ok := table.Schema().Metadata().GetValue(commitDeltaKey + item.Commit.ID); ok && len(hint) == 64 {
+			item.Commit.DeltaFingerprint = hint
+		}
 		items = append(items, item)
 	}
 	return items, nil
@@ -165,6 +184,7 @@ func NormalizeCommitForParquet(commit graph.Commit) (graph.Commit, string, error
 			}
 		}
 	}
+	normalized.DeltaFingerprint = commit.DeltaFingerprint
 	return normalized, ContentHash(payload), nil
 }
 
