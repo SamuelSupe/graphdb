@@ -170,10 +170,10 @@ func TestObjectIngestWALGroupCommitCoalescesConcurrentBatchesOnS3(t *testing.T) 
 
 	cfg := DefaultIngestServiceConfig("writer-pod-a")
 	cfg.OwnerID = "writer-pod-a"
-	cfg.WAL.Objects = s3Objects
+	delayed := &delayedWALPutStore{ObjectStore: s3Objects, entered: make(chan struct{}), release: make(chan struct{})}
+	cfg.WAL.Objects = delayed
 	cfg.WAL.Prefix = "prod"
 	cfg.WAL.OwnerID = "writer-pod-a"
-	cfg.WAL.FsyncInterval = 30 * time.Millisecond // 30ms coalescing window
 	cfg.WAL.BufferBytes = 4 << 20
 	cfg.FlushInterval = time.Hour // hold asynchronous graph flush until we check WAL segments
 
@@ -186,20 +186,34 @@ func TestObjectIngestWALGroupCommitCoalescesConcurrentBatchesOnS3(t *testing.T) 
 	srv.resetCounters()
 
 	const workers = 16
-	start := make(chan struct{})
+	// Concurrent callers perform independent S3 reads before enqueueing.
+	// Hold the first PUT so the other requests overlap at the WAL even
+	// when scheduling and network delays exceed the coalescing window.
+	delayed.armed.Store(true)
 	var wg sync.WaitGroup
 	accepted := make([]IngestAcceptance, workers)
 	errs := make([]error, workers)
 	for i := range workers {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			<-start
-			req := ingestEntityRequest(fmt.Sprintf("batch-%02d", idx), fmt.Sprintf("host:%02d", idx))
-			accepted[idx], errs[idx] = service.Accept(ctx, "tenant-a", req)
-		}(i)
+		wg.Go(func() {
+			req := ingestEntityRequest(fmt.Sprintf("batch-%02d", i), fmt.Sprintf("host:%02d", i))
+			accepted[i], errs[i] = service.Accept(ctx, "tenant-a", req)
+		})
+		if i == 0 {
+			select {
+			case <-delayed.entered:
+			case <-time.After(5 * time.Second):
+				close(delayed.release)
+				wg.Wait()
+				t.Fatalf("first WAL PUT did not start, Accept error: %v", errs[0])
+			}
+		}
 	}
-	close(start)
+	deadline := time.Now().Add(5 * time.Second)
+	for len(service.wal.appendCh) < workers-1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	queued := len(service.wal.appendCh)
+	close(delayed.release)
 	wg.Wait()
 
 	for i, err := range errs {
@@ -208,13 +222,16 @@ func TestObjectIngestWALGroupCommitCoalescesConcurrentBatchesOnS3(t *testing.T) 
 		}
 	}
 
-	// 16 concurrent Accept calls must coalesce into far fewer S3 segment PUTs via group-commit.
+	if queued != workers-1 {
+		t.Fatalf("only %d of %d requests queued behind the first PUT", queued, workers-1)
+	}
+	// All queued requests fit in a single segment behind the first PUT.
 	segObjects, err := s3Objects.List(ctx, "prod/wal/writers/writer-pod-a/segments/")
 	if err != nil {
 		t.Fatalf("List WAL segments: %v", err)
 	}
-	if len(segObjects) == 0 || len(segObjects) > 4 {
-		t.Fatalf("16 concurrent batches produced %d S3 WAL segments, want 1..4 coalesced segments", len(segObjects))
+	if len(segObjects) != 2 {
+		t.Fatalf("16 concurrent batches produced %d S3 WAL segments, want 2", len(segObjects))
 	}
 
 	flushCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
