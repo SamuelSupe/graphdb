@@ -38,8 +38,12 @@ class RealServerE2ETest(unittest.TestCase):
         }
         self.assertEqual(c.put_source_policy(policy)["policy"]["sources"][0]["name"], "manual")
         self.assertTrue(c.get_source_policy()["configured"])
-        self.assertTrue(c.put_tenant_config({"retention": {"keep_snapshots": 2}})["configured"])
-        self.assertTrue(c.get_tenant_config()["configured"])
+        maintenance = {"keep_snapshots": 3, "retain_history_window_seconds": 7200}
+        self.assertTrue(c.put_tenant_config({"maintenance": maintenance})["configured"])
+        saved_config = c.get_tenant_config()
+        self.assertTrue(saved_config["configured"])
+        self.assertEqual(saved_config["config"]["maintenance"]["keep_snapshots"], 3)
+        self.assertEqual(saved_config["config"]["maintenance"]["retain_history_window_seconds"], 7200)
 
         mutations = {
             "upsert_ci_types": [

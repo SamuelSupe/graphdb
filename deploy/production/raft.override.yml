@@ -1,75 +1,35 @@
-# GGraphDB 3.0 HA Coordinator (3-node Raft) + Stateless Writer/Reader override.
-# Usage: docker compose -f deploy/production/standalone.yml -f deploy/production/raft.override.yml config
+# Combine with standalone.yml to use a three-node Raft control plane.
+x-coordinator: &coordinator
+  image: ${GRAPHDB_IMAGE:?set a qualified image digest}
+  restart: unless-stopped
+  environment:
+    GRAPHDB_COORD_LISTEN: ":9100"
+    GRAPHDB_COORD_DATA_DIR: /var/lib/graphdb/coord-data
+    GRAPHDB_COORD_CLUSTER_ID: "${GRAPHDB_COORD_CLUSTER_ID:-graphdb-prod-coord}"
+    GRAPHDB_COORD_PEERS: "1=http://coord1:9100,2=http://coord2:9100,3=http://coord3:9100"
+    GRAPHDB_COORD_AUTH_TOKEN: "${GRAPHDB_COORD_AUTH_TOKEN:?set coordinator auth token}"
+    GRAPHDB_PREFIX: "${GRAPHDB_PREFIX:-graphdb}"
+    GRAPHDB_S3_BUCKET: "${GRAPHDB_S3_BUCKET:?set the primary S3 bucket}"
+    GRAPHDB_S3_ENDPOINT: "${GRAPHDB_S3_ENDPOINT:-}"
+    GRAPHDB_S3_REGION: "${GRAPHDB_S3_REGION:-us-east-1}"
+    GRAPHDB_S3_PATH_STYLE: "${GRAPHDB_S3_PATH_STYLE:-false}"
+    GRAPHDB_S3_ACCESS_KEY_ID: "${GRAPHDB_S3_ACCESS_KEY_ID:-}"
+    GRAPHDB_S3_SECRET_ACCESS_KEY: "${GRAPHDB_S3_SECRET_ACCESS_KEY:-}"
+  networks: [private, s3-egress]
+
 services:
   coord1:
-    image: ${GRAPHDB_IMAGE:?set a qualified image digest}
-    command:
-      - coord
-      - serve
-      - --addr=:9100
-      - --data-dir=/var/lib/graphdb/coord-data
-      - --cluster-id=${GRAPHDB_COORD_CLUSTER_ID:-graphdb-prod-coord}
-      - --raft-node-id=1
-      - --raft-peers=1=http://coord1:9100,2=http://coord2:9100,3=http://coord3:9100
-      - --auth-token=${GRAPHDB_COORD_AUTH_TOKEN:?set coordinator auth token}
-    restart: unless-stopped
-    environment:
-      GRAPHDB_STORAGE: s3
-      GRAPHDB_PREFIX: "${GRAPHDB_PREFIX:-graphdb}"
-      GRAPHDB_S3_BUCKET: "${GRAPHDB_S3_BUCKET:?set the primary S3 bucket}"
-      GRAPHDB_S3_ENDPOINT: "${GRAPHDB_S3_ENDPOINT:-}"
-      GRAPHDB_S3_REGION: "${GRAPHDB_S3_REGION:-us-east-1}"
-      GRAPHDB_S3_PATH_STYLE: "${GRAPHDB_S3_PATH_STYLE:-false}"
-      GRAPHDB_S3_ACCESS_KEY_ID: "${GRAPHDB_S3_ACCESS_KEY_ID:-}"
-      GRAPHDB_S3_SECRET_ACCESS_KEY: "${GRAPHDB_S3_SECRET_ACCESS_KEY:-}"
+    <<: *coordinator
+    command: [coord, serve, "--node-id=1"]
     volumes: [coord1-data:/var/lib/graphdb]
-    networks: [private]
   coord2:
-    image: ${GRAPHDB_IMAGE:?set a qualified image digest}
-    command:
-      - coord
-      - serve
-      - --addr=:9100
-      - --data-dir=/var/lib/graphdb/coord-data
-      - --cluster-id=${GRAPHDB_COORD_CLUSTER_ID:-graphdb-prod-coord}
-      - --raft-node-id=2
-      - --raft-peers=1=http://coord1:9100,2=http://coord2:9100,3=http://coord3:9100
-      - --auth-token=${GRAPHDB_COORD_AUTH_TOKEN:?set coordinator auth token}
-    restart: unless-stopped
-    environment:
-      GRAPHDB_STORAGE: s3
-      GRAPHDB_PREFIX: "${GRAPHDB_PREFIX:-graphdb}"
-      GRAPHDB_S3_BUCKET: "${GRAPHDB_S3_BUCKET:?set the primary S3 bucket}"
-      GRAPHDB_S3_ENDPOINT: "${GRAPHDB_S3_ENDPOINT:-}"
-      GRAPHDB_S3_REGION: "${GRAPHDB_S3_REGION:-us-east-1}"
-      GRAPHDB_S3_PATH_STYLE: "${GRAPHDB_S3_PATH_STYLE:-false}"
-      GRAPHDB_S3_ACCESS_KEY_ID: "${GRAPHDB_S3_ACCESS_KEY_ID:-}"
-      GRAPHDB_S3_SECRET_ACCESS_KEY: "${GRAPHDB_S3_SECRET_ACCESS_KEY:-}"
+    <<: *coordinator
+    command: [coord, serve, "--node-id=2"]
     volumes: [coord2-data:/var/lib/graphdb]
-    networks: [private]
   coord3:
-    image: ${GRAPHDB_IMAGE:?set a qualified image digest}
-    command:
-      - coord
-      - serve
-      - --addr=:9100
-      - --data-dir=/var/lib/graphdb/coord-data
-      - --cluster-id=${GRAPHDB_COORD_CLUSTER_ID:-graphdb-prod-coord}
-      - --raft-node-id=3
-      - --raft-peers=1=http://coord1:9100,2=http://coord2:9100,3=http://coord3:9100
-      - --auth-token=${GRAPHDB_COORD_AUTH_TOKEN:?set coordinator auth token}
-    restart: unless-stopped
-    environment:
-      GRAPHDB_STORAGE: s3
-      GRAPHDB_PREFIX: "${GRAPHDB_PREFIX:-graphdb}"
-      GRAPHDB_S3_BUCKET: "${GRAPHDB_S3_BUCKET:?set the primary S3 bucket}"
-      GRAPHDB_S3_ENDPOINT: "${GRAPHDB_S3_ENDPOINT:-}"
-      GRAPHDB_S3_REGION: "${GRAPHDB_S3_REGION:-us-east-1}"
-      GRAPHDB_S3_PATH_STYLE: "${GRAPHDB_S3_PATH_STYLE:-false}"
-      GRAPHDB_S3_ACCESS_KEY_ID: "${GRAPHDB_S3_ACCESS_KEY_ID:-}"
-      GRAPHDB_S3_SECRET_ACCESS_KEY: "${GRAPHDB_S3_SECRET_ACCESS_KEY:-}"
+    <<: *coordinator
+    command: [coord, serve, "--node-id=3"]
     volumes: [coord3-data:/var/lib/graphdb]
-    networks: [private]
   graphdb:
     depends_on: [coord1, coord2, coord3]
     environment:

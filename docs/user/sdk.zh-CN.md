@@ -5,10 +5,9 @@
 GGraphDB 提供基于 HTTP API 的轻量 Go 和 Python SDK。SDK 不导入服务端
 `internal` 包，可以安全地 vendoring 到采集器、内部服务和运维工具。
 
-当前 SDK 已对齐当前 ingest 合同。两套 SDK 都保留 direct 模式的终态
-`200/207` 结果，并提供 WAL 的 `202` acceptance、`Location`/local status
-资源、轮询/等待，以及 ingest CAS、条件和 atomic 选项。Go 和 Python SDK
-包版本均为 `2.8.1`。
+Go 和 Python SDK 均为 `3.1.0`，使用 HTTP `/v1` 接口。两者都支持
+direct 模式的终态结果（`200` 或 `207`）、WAL 异步接收（`202`）、
+状态轮询、版本检查、前置条件和原子批量写入。
 
 Go SDK 的 `Stream.Close()` 会立即释放响应。需要完整读取 NDJSON 时，
 请遍历至 `Next` 返回 `false`，检查 `Err()`，再关闭流。
@@ -25,9 +24,11 @@ SDK 覆盖：
 - task、索引健康/重建、reader freshness、writer lease、审计/修复；
 - 带错误码和重试提示的结构化 API 错误。
 
-SDK 不自动重试结果不确定的变更，也不自动保存 Raft 租户代次。HA 的 `min_version` 读取须保存写响应的 `X-GraphDB-Tenant-Generation`，并传 `X-GraphDB-Read-Generation`；需要响应头时使用 HTTP 客户端显式处理。集群管理、迁移和滚动升级使用专用 API/脚本，见 [Raft 运维](../raft-operations.zh-CN.md)。
+写入请求发给 `all` 或 `writer` 实例。通过独立 `reader` 读取刚写入的数据时，
+在同一租户的读取请求中将已提交的 `version` 作为 `min_version` 传入。
+WAL 接收回执尚无已提交版本，请先等待批次结果。SDK 不自动重试结果不确定的变更。
 
-2.3.9 起，恢复默认只接受同租户备份。私有平台跨租户迁移须显式声明来源，
+恢复默认只接受同租户备份。私有平台跨租户迁移须显式声明来源，
 Python 使用 `restore_tenant("target", backup_key, source_tenant_id="source")`，
 Go 使用 `RestoreTenantFromSource(ctx, "target", "source", backupKey, false, false)`。
 这些平台请求不带租户头；受限租户调用方无法覆盖来源。见[对象备份](../object-backup.zh-CN.md)。
@@ -45,7 +46,7 @@ ID，不匹配名称；历史发现需显式启用，会扫描存储对象。分
 包：
 
 ```go
-import graphdb "github.com/SamuelSupe/graphdb/v2/sdk/go/graphdb"
+import graphdb "github.com/SamuelSupe/graphdb/v3/sdk/go/graphdb"
 ```
 
 创建客户端：
@@ -61,11 +62,14 @@ if err != nil {
 }
 ```
 
-可以使用不同客户端配置，但它们应指向同一个单机服务或已鉴权的 HA 入口；不提供独立 reader/writer 进程：
+[Compose 环境](../../README.zh-CN.md) 默认通过 8080 端口提供写入服务，
+通过 8082 端口提供独立读取服务。单个 `all` 实例可共用同一地址。
 
 ```go
-writer, _ := graphdb.NewClient("http://127.0.0.1:38080", graphdb.WithTenant("demo"))
-reader, _ := graphdb.NewClient("http://127.0.0.1:38080", graphdb.WithTenant("demo"))
+writer, _ := graphdb.NewClient("http://127.0.0.1:8080", graphdb.WithTenant("demo"))
+reader, _ := graphdb.NewClient("http://127.0.0.1:8082", graphdb.WithTenant("demo"))
+defer writer.Close()
+defer reader.Close()
 ```
 
 ### Go：直接 Commit
@@ -139,11 +143,10 @@ if err != nil {
 fmt.Println(result.Version, result.ErrorCode, result.Applied, result.Failed)
 ```
 
-需要非阻塞地接收 WAL 时使用 `SubmitIngest`，并保存返回的 status URL。direct
-模式会在 `Result` 中返回终态结果（状态为 `200` 或 `207`）；WAL 模式会在
-`Accepted` 中返回 durable acceptance（状态为 `202`）。`SubmitIngest` 优先
-读取 `status_url`，没有时使用 HTTP `Location` header，因此可以把状态请求
-路由给 本地服务：
+异步提交使用 `SubmitIngest`。direct 模式在 `Result` 中返回终态结果（`200`
+或 `207`），WAL 模式在 `Accepted` 中返回接收回执（`202`）。SDK 优先读取
+`status_url`，缺失时使用 HTTP `Location` 响应头。请使用同一个写入客户端
+轮询返回的相对地址。
 
 ```go
 submission, err := writer.SubmitIngest(ctx, request)
@@ -158,7 +161,10 @@ if submission.StatusCode == 202 {
     if err != nil {
         return err
     }
-    fmt.Println(status.State, status.Result.Version)
+    if status.State != "committed" || status.Result == nil {
+        return fmt.Errorf("ingest %s: %s", status.State, status.LastError)
+    }
+    fmt.Println(status.Result.Version)
 } else {
     fmt.Println(submission.StatusCode, submission.Result.Version)
 }
@@ -166,11 +172,11 @@ if submission.StatusCode == 202 {
 
 需要自行控制轮询时，`GetIngestStatus` 只执行一次状态读取。终态为
 `committed` 和 `failed`；中间状态包括 `accepted`、`prepared`、`published`、
-`retrying`。`202` 只表示 writer 已持久接管，不表示图版本已经提交。终态条件
+`retrying`。`202` 表示 WAL 已接收请求，图版本将在发布后可用。终态条件
 失败会在 `IngestResult.ErrorCode` 中返回：`version_conflict`、
 `precondition_failed`、`atomic_validation_failed` 或 `atomic_suppressed`。
 
-### Go：Schema 与文件导入（2.0）
+### Go：Schema 与文件导入
 
 ```go
 catalog, err := writer.PutRelationSchema(ctx, graphdb.RelationSchema{
@@ -241,7 +247,10 @@ if err := stream.Err(); err != nil {
 }
 ```
 
-查询、GQL、实体、边和快照的流式读取都应消费到结尾。缺少完成标记时，Go 的 `Stream.Err()` 返回 `io.ErrUnexpectedEOF`，Python 迭代抛出 `EOFError`。终止错误帧仍可读取，随后 Go 通过 `Stream.Err()` 报告 `APIError`，Python 迭代抛出 `GraphDBAPIError`。
+查询、GQL、实体、边和快照的流式读取都应消费到结尾。缺少完成标记时，Go 的
+`Stream.Err()` 返回 `io.ErrUnexpectedEOF`，Python 迭代抛出 `EOFError`。
+遇到终止错误帧时，Go 的 `Next` 返回 `false`，通过 `Err` 读取 `*APIError`，
+Python 迭代直接抛出 `GraphDBAPIError`。提前关闭流会取消读取。
 
 ### Go：错误处理
 
@@ -269,8 +278,8 @@ python3 -m pip install -e sdk/python
 ```python
 from graphdb_sdk import GraphDBClient
 
-writer = GraphDBClient("https://graphdb.example.com", tenant_id="demo", bearer_token=token)
-reader = GraphDBClient("https://graphdb.example.com", tenant_id="demo", bearer_token=token)
+writer = GraphDBClient("http://127.0.0.1:8080", tenant_id="demo")
+reader = GraphDBClient("http://127.0.0.1:8082", tenant_id="demo")
 ```
 
 ### Python：直接 Commit
@@ -331,7 +340,7 @@ print(result["version"], result.get("error_code"), result["applied"], result["fa
 终态响应可能包含 `error_code`：`version_conflict`、`precondition_failed`、
 `atomic_validation_failed` 或 `atomic_suppressed`。
 
-### Python：Schema 与文件导入（2.0）
+### Python：Schema 与文件导入
 
 ```python
 catalog = writer.put_relation_schema("cites", {
@@ -460,6 +469,12 @@ writer.put_source_policy({
 
 ## 运维调用
 
+`PutTenantConfig` 和 `put_tenant_config` 会替换整个租户配置。请先读取
+`Config`（Python 为 `["config"]`），修改目标字段后再提交完整对象。
+例如，调整 `maintenance.keep_snapshots` 时，应保留原来的
+`maintenance.retain_history_window_seconds`。Go 用嵌套 map 传递这些字段，
+Python 用嵌套字典。
+
 Go：
 
 ```go
@@ -482,8 +497,8 @@ freshness = reader.reader_freshness()
 
 - 始终设置 `idempotency_key`；
 - 429 时遵守 SDK 重试提示，用相同 payload 和相同 key 重试；
-- 将 WAL `202` 视为 durable takeover，而不是已提交图版本；在将 mutation
-  视为 committed 前轮询 本地的 status URL（或使用阻塞式 ingest helper）；
+- 收到 WAL `202` 后，轮询返回的 `status_url` 或使用阻塞式采集接口。
+  继续操作前，检查 `failed` 和 `failures` 以确认各条记录的处理结果。
 - `idempotency_conflict` 表示 payload 不同，除非 payload 与原请求完全一致，
   不要继续使用同一个 key；
 - 被抑制的 source-priority 冲突会在成功响应中返回，不会成为 SDK 异常。

@@ -54,11 +54,14 @@ func TestGoSDKCompleteFlowAgainstRealServer(t *testing.T) {
 	if out, err := client.GetSourcePolicy(ctx); err != nil || !out.Configured || out.Policy.FieldAliases[0].Aliases["host_name"] != "hostname" || out.Policy.FieldPriorities[0].Fields["hostname"] != 150 {
 		t.Fatalf("get source policy = %#v err=%v", out, err)
 	}
-	if out, err := client.PutTenantConfig(ctx, map[string]any{"retention": map[string]any{"keep_snapshots": 2}}); err != nil || !out.Configured {
+	config := map[string]any{"maintenance": map[string]any{"keep_snapshots": 3, "retain_history_window_seconds": 7200}}
+	if out, err := client.PutTenantConfig(ctx, config); err != nil || !out.Configured {
 		t.Fatalf("put tenant config = %#v err=%v", out, err)
 	}
-	if out, err := client.GetTenantConfig(ctx); err != nil || !out.Configured {
-		t.Fatalf("get tenant config = %#v err=%v", out, err)
+	savedConfig, err := client.GetTenantConfig(ctx)
+	maintenance, _ := savedConfig.Config["maintenance"].(map[string]any)
+	if err != nil || !savedConfig.Configured || maintenance["keep_snapshots"] != float64(3) || maintenance["retain_history_window_seconds"] != float64(7200) {
+		t.Fatalf("get tenant config = %#v err=%v", savedConfig, err)
 	}
 
 	commit := seedSDKGraph(t, ctx, client)

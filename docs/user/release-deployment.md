@@ -1,147 +1,155 @@
-# GGraphDB 2.8.1 Release Deployment
+# Deploy GGraphDB 3.1.0
 
-[简体中文](release-deployment.zh-CN.md) · [User guide](README.md) · [Download](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.1)
+[简体中文](release-deployment.zh-CN.md) · [Quickstart](quickstart.md) · [Download v3.1.0](https://github.com/SamuelSupe/graphdb/releases/tag/v3.1.0)
 
-Choose a deployment, verify the package, then start the service. Standalone uses
-one process and one persistent local directory; each Raft replica owns a separate directory.
+Use the explicit **v3.1.0** tag on the `3.0` object-storage branch. GitHub's
+**Latest** release follows 2.x on `main`. The [2.8.1 deployment guide](https://github.com/SamuelSupe/graphdb/blob/v2.8.1/docs/user/release-deployment.md)
+covers the earlier local-disk and Raft deployments.
 
-## Choose your deployment
+## Install one archive
 
-| Mode | Packaged example | Operations guide |
-| --- | --- | --- |
-| Standalone | [docker-compose.yml](../../docker-compose.yml) | [Local disk, durability and recovery](../local-disk.md) |
-| Single-group Raft | [docker-compose.raft.yml](../../docker-compose.raft.yml) | [Raft operations](../raft-operations.zh-CN.md) |
-| Tenant-sharded Raft | [docker-compose.sharded.yml](../../docker-compose.sharded.yml) | [Sharding and migration](../sharding.zh-CN.md) |
+Choose one of the two procedures below. Start in an empty directory with
+`curl` and `tar` available. Each archive has a matching `.sha256` file.
+Continue only after the checksum passes and the binary reports version
+`3.1.0`. Keep the same shell for startup so the `graphdb` variable is set.
 
-The steps below start standalone. Cluster deployment and qualification follow the
-linked guides and [readiness report](../release-checklist.md#281-qualification).
+### Linux binary
 
-## Install a release archive
-
-For Linux, download the archive and its `.sha256` file for your architecture
-from the [2.8.1 release](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.1).
-
-| Host architecture | Archive |
+| Architecture | Release asset |
 | --- | --- |
-| x86_64 (AMD64) | `graphdb-v2.8.1-linux-amd64.tar.gz` |
-| aarch64 (ARM64) | `graphdb-v2.8.1-linux-arm64.tar.gz` |
+| x86_64 | `graphdb-v3.1.0-linux-amd64.tar.gz` |
+| aarch64 | `graphdb-v3.1.0-linux-arm64.tar.gz` |
 
 ```sh
-archive=graphdb-v2.8.1-linux-amd64.tar.gz
-sha256sum -c "$archive.sha256"
-tar -xzf "$archive"
-cd "${archive%.tar.gz}"
-./graphdb version
-GRAPHDB_DATA_DIR=/var/lib/graphdb-v2 ./graphdb serve
+case "$(uname -m)" in
+  x86_64) arch=amd64 ;;
+  aarch64|arm64) arch=arm64 ;;
+  *) echo 'Unsupported architecture' >&2; exit 1 ;;
+esac
+archive="graphdb-v3.1.0-linux-$arch.tar.gz"
+url="https://github.com/SamuelSupe/graphdb/releases/download/v3.1.0/$archive"
+curl -fL -o "$archive" "$url" &&
+curl -fL -o "$archive.sha256" "$url.sha256" &&
+sha256sum -c "$archive.sha256" &&
+tar -xzf "$archive" &&
+graphdb="$PWD/${archive%.tar.gz}/graphdb" &&
+"$graphdb" version
 ```
 
 ### Full archive
 
-The full archive includes all binaries, deployment examples and gate evidence.
-Follow these steps when using the full archive.
+`graphdb-v3.1.0.tar.gz` includes source, SDKs and these executables.
 
-### 1. Download and verify
-
-Download `graphdb-v2.8.1.tar.gz` and `graphdb-v2.8.1.tar.gz.sha256` from the
-[2.8.1 release](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.1) into the same directory.
-
-On Linux:
-
-```sh
-sha256sum -c graphdb-v2.8.1.tar.gz.sha256
-tar -xzf graphdb-v2.8.1.tar.gz
-cd v2.8.1
-sha256sum -c SHA256SUMS
-```
-
-On macOS, use `shasum -a 256 -c` in place of `sha256sum -c` for both checks.
-
-### 2. Select the binary
-
-| Platform | Binary |
+| Platform | Extracted path |
 | --- | --- |
-| Linux amd64 | `bin/graphdb-linux-amd64` |
-| Linux arm64 | `bin/graphdb-linux-arm64` |
-| macOS Apple Silicon | `bin/graphdb-darwin-arm64` |
+| Linux AMD64 | `v3.1.0/bin/graphdb-linux-amd64` |
+| Linux ARM64 | `v3.1.0/bin/graphdb-linux-arm64` |
+| macOS Apple Silicon | `v3.1.0/bin/graphdb-darwin-arm64` |
 
-### 3. Start the service
-
-For Linux amd64, after unpacking:
+Use `shasum` as shown or substitute `sha256sum -c "$archive.sha256"`
+on Linux if `shasum` is unavailable.
 
 ```sh
-bin/graphdb-linux-amd64 version
-GRAPHDB_DATA_DIR=/var/lib/graphdb-v2 bin/graphdb-linux-amd64 serve
+archive=graphdb-v3.1.0.tar.gz
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64) platform=linux-amd64 ;;
+  Linux-aarch64|Linux-arm64) platform=linux-arm64 ;;
+  Darwin-arm64) platform=darwin-arm64 ;;
+  *) echo 'Unsupported platform' >&2; exit 1 ;;
+esac
+url="https://github.com/SamuelSupe/graphdb/releases/download/v3.1.0/$archive"
+curl -fL -o "$archive" "$url" &&
+curl -fL -o "$archive.sha256" "$url.sha256" &&
+shasum -a 256 -c "$archive.sha256" &&
+tar -xzf "$archive" &&
+graphdb="$PWD/v3.1.0/bin/graphdb-$platform" &&
+"$graphdb" version
 ```
 
-The service user must be able to write to the data directory. Use the matching
-binary from the table and a writable directory on other platforms.
+## Start with S3 storage
 
-### 4. Verify and open
+For a temporary in-memory instance or a Docker Compose demo with MinIO,
+follow the [quickstart](quickstart.md). For an existing S3-compatible
+endpoint, create a bucket and choose a fresh prefix for a new installation.
+The example uses an existing local endpoint on port 9000. Adjust the endpoint,
+region, bucket and prefix for your environment. The default `s3cas` mode
+requires conditional object writes using `If-Match` and `If-None-Match`.
 
-In another terminal, check liveness:
+Provide credentials through the AWS SDK credential chain or inject
+`GRAPHDB_S3_ACCESS_KEY_ID` and `GRAPHDB_S3_SECRET_ACCESS_KEY` together.
+For temporary static credentials also inject `GRAPHDB_S3_SESSION_TOKEN`.
+
+```sh
+GRAPHDB_ADDR=127.0.0.1:8080 \
+GRAPHDB_STORAGE=s3 \
+GRAPHDB_S3_ENDPOINT=http://127.0.0.1:9000 \
+GRAPHDB_S3_REGION=us-east-1 \
+GRAPHDB_S3_BUCKET=graphdb \
+GRAPHDB_PREFIX=graphdb-demo \
+GRAPHDB_MODE=all \
+GRAPHDB_COORD_MODE=s3cas \
+GRAPHDB_INSTANCE_ID=demo-writer-1 \
+GRAPHDB_INGEST_MODE=wal \
+GRAPHDB_INGEST_WAL_SHARDS=1 \
+"$graphdb" serve
+```
+
+In a second terminal, check both endpoints.
 
 ```sh
 curl -fsS http://127.0.0.1:8080/v1/health
+curl -fsS http://127.0.0.1:8080/v1/readiness
 ```
 
-Open **[http://127.0.0.1:8080/ui/](http://127.0.0.1:8080/ui/)** and follow the
-[write/query example](../../README.md#write-and-query). Check
-[readiness](../local-disk.md#readiness-and-memory-budgets) before reopening traffic.
+Look for `status: ready`, then [commit a graph and query it](quickstart.md).
+The example binds to loopback. Configure your deployment's authentication,
+tenant access controls and TLS before allowing external traffic.
 
-## Container alternative
+## Choose roles and coordination
 
-From the repository root, or the unpacked archive's `v2.8.1/` directory:
-
-```sh
-docker compose up -d --build
-```
-
-Stop the service before using offline CLI tools on its directory. Use HTTP for live administration.
+- `GRAPHDB_MODE=all` handles reads and writes. For separate services, send
+  writes to a `writer` and queries to a `reader`. Use the same bucket, prefix
+  and coordination mode across the deployment. Give each writer a distinct
+  `GRAPHDB_INSTANCE_ID`.
+- `GRAPHDB_COORD_MODE=s3cas` uses S3 conditional writes. `embedded` runs the
+  coordinator in the service process and does not support a separate
+  `reader`. Persist `GRAPHDB_COORD_DATA_DIR` when using local coordinator storage.
+- `GRAPHDB_COORD_MODE=remote` connects to the coordinator service through
+  `GRAPHDB_COORD_ENDPOINTS`. Start the `graphdb coord serve` processes
+  before the clients. Keep a separate persistent data directory per member
+  when using local coordinator storage.
+- `GRAPHDB_INGEST_MODE=wal` enables asynchronous batch ingestion. The binary
+  defaults to `direct`. The [SDK guide](sdk.md) explains how to check the
+  terminal result after a WAL acknowledgment.
 
 <a id="upgrade-from-20"></a>
 
-## Upgrade an existing installation
+## Upgrade and recovery
 
-| Existing installation | Upgrade rule |
-| --- | --- |
-| Standalone 2.0–2.7 | Stop the old process; reuse the compatible directory with 2.8.1 |
-| Raft | Check the [qualified version and protocol window](../raft-rolling-upgrade.zh-CN.md#兼容窗口) before using it for a deployment. Other combinations use maintenance or migration |
-| 1.x | Start with a fresh directory; no 1.x data migration is provided |
+**From 2.x.** The 3.x service cannot open a 2.x data directory. Keep the
+original installation intact. Plan and verify a separate logical migration
+to a new bucket or prefix before cutting over.
 
-### Standalone upgrade checklist
+**From 3.0.0.** Schedule a maintenance window. Mixed-version operation and
+in-place downgrade are unverified.
 
-1. Create and verify a complete pre-upgrade runtime backup including the data and WAL directories. A logical graph snapshot alone cannot preserve the receipt and coordination state.
-2. Stop the old process. Never run two versions against the same directory.
-3. Replace the binary and start 2.8.1 with the same `GRAPHDB_DATA_DIR` and prefix.
-4. Check readiness, representative queries and WAL status before reopening traffic.
+1. Pause producers and drain in-flight requests. For WAL writers, check
+   `ingest_wal.pending` in `/v1/readiness` on each writer until it reaches zero.
+   Reconcile outstanding batch receipts, including failed items. Record
+   representative tenant versions and query results.
+2. Stop GraphDB services gracefully, then stop every remote coordinator.
+   Back up the complete object prefix, including WAL segments, checkpoints
+   and receipts, plus coordinator data, configuration and member identities.
+   Verify the backup before replacing any executable.
+3. Replace all service and coordinator binaries with 3.1.0 while stopped.
+   Preserve the bucket, prefix, coordination mode, member configuration,
+   `GRAPHDB_INGEST_WAL_SHARDS` and each configured `GRAPHDB_INSTANCE_ID`.
+4. Start the remote coordinators first, then the write services and readers.
+   Check readiness, WAL recovery, tenant versions and representative queries.
+   Verify an idempotent write and a reader query with `min_version` before
+   reopening traffic.
 
-Standalone `serve` persists local directory format v2 before enabling packed
-receipts. To return to an older binary, restore the complete pre-upgrade backup
-into a separate directory. See [version boundaries](../naming-and-compatibility.md).
-
-For tenants with a pre-2.7 commit tail, verify cold queries and the recorded graph
-digest before resuming writes. [Historical replay compatibility](../naming-and-compatibility.md#data-and-api-contracts)
-
-### Tenant-sharded upgrade
-
-Upgrade each Raft group using the applicable procedure in the table above.
-Drain and replace each Router in turn. After all Routers are ready, verify through
-the load balancer that JSON query bodies decode completely and NDJSON streams
-end with a `done: true` record. See [sharding operations](../sharding.zh-CN.md).
-
-## Before exposing the service
-
-| Need | Configuration |
-| --- | --- |
-| Authentication, tenant authorization, TLS | Configure the [gateway](../security-deployment.md) |
-| Off-machine recovery | Configure [object snapshots](../object-backup.md) |
-| Scheduled backups | Opt in to [standalone schedules and retention](../object-backup.md#automatic-backups), or use the [backup worker](../backup-automation.md) |
-| Client compatibility | Use matching SDKs and the `data_hash` contract in [version boundaries](../naming-and-compatibility.md) |
-
-### 2.4.2 WAL boundary migration
-
-Keep a verified pre-upgrade backup. Opening an old v1 durable marker migrates it to two-slot v2; old binaries cannot read that marker. Drain WAL before downgrade and preserve the entire WAL directory in backup/restore; do not replace individual `.durable` or `.checkpoint` files. Complete replay or fresh-directory recovery with the new program when needed. Rebuilding legacy indexes does not qualify a whole WAL/Raft directory downgrade.
-
-## 2.4.4 identity matching and rollback
-
-Standalone new commits automatically use unambiguous identity encoding. Historical commits retain their replay semantics; already merged entities are not automatically separated. Upgraded no-op writes only convert indexes and preserve entity timestamps, versions and ownership. Keep a pre-upgrade backup: older binaries must not reopen directories after new-format writes. Raft still defaults to protocol 1; separately activate protocol 4 after upgrading every voter and router. Protocols 1–3 retain historical write semantics.
+If recovery requires the previous release, isolate the new deployment and
+restore the verified pre-upgrade state to a separate environment. Reconcile
+writes accepted after the backup before switching traffic. Do not point the
+older binaries at state already modified by 3.1.0.

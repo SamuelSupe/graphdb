@@ -1,173 +1,38 @@
-# GGraphDB 2.x Local Disk Architecture
+# GGraphDB 3.1.0 object-storage architecture
 
-Applies to **GGraphDB 2.8.1**; see [release validation](release-checklist.md#281-qualification) and [version boundaries](naming-and-compatibility.md).
+[中文](architecture.md) · [Deployment](user/release-deployment.md) · [OpenAPI](openapi.yaml)
 
-[中文](architecture.md)
+The durable data plane consists of immutable graph commits, snapshots, derived Parquet indexes and ingestion WAL objects under an S3 prefix. A published tenant manifest selects a graph version. Control state depends on the coordination mode.
 
-The default deployment runs as one process on one machine, with concurrent reads and writes across tenants. Optional [Raft HA](raft-ha.zh-CN.md) defaults to three independent local-disk replicas per group. [Tenant sharding](sharding.zh-CN.md) places and migrates whole tenants across data groups.
-Parquet commits, snapshots and indexes remain the durable representation. An optional WAL
-provides durable ingestion acceptance and replay. Object storage is an optional backup destination.
+| `GRAPHDB_COORD_MODE` | Publication and ownership | Local state |
+| --- | --- | --- |
+| `s3cas` (default) | Conditional object writes protect creation and replacement of control objects | No coordinator volume |
+| `embedded` | A single process owns the coordinator | Keep the local coordinator directory persistent |
+| `remote` | Separate coordinator processes handle leases, compare-and-swap and watches | Each Raft member needs an independent durable directory |
 
-```mermaid
-flowchart LR
-  Client[HTTP / GraphQL / SDK] --> API[Protocol and admission]
-  API --> Read[Storage query view selection]
-  Read --> Query[Graph query execution]
-  Query --> Cache[Bounded caches]
-  Cache --> Files[Random file reads]
-  API --> Write[Direct / WAL]
-  Write --> Publish[Sync data then publish manifest]
-  Publish --> Disk[Exclusive local directory]
-  Files --> Disk
-  API --> Tasks[Shared task executor]
-  Maintenance[Maintenance scheduling] --> Tasks
-  Tasks --> Disk
-  Views[Active read views] --> GC[GC / restore / purge protection]
-  GC --> Disk
-```
+Keep the bucket, prefix, coordinator identity and mode stable on restart. The [production templates](../deploy/production/README.md) show the embedded and three-member remote layouts. A `reader` uses shared S3 conditional coordination or the remote service. The in-memory backend is temporary.
 
-## Writes and publication
+## Write visibility
 
-Foreground publication is serialized per tenant; different tenants can proceed concurrently.
-Referenced files and their directories are synchronized before manifest/catalog publication.
-The pointer replacement is atomic; the preceding multi-file writes are not a transaction.
-Partition encoding shares four slots and cooperative file-count, 16 MiB and 50 ms budgets.
+1. A writer acquires the tenant lease and binds writes to its fencing epoch. A takeover advances ownership. The storage layer checks the bound lease before publication.
+2. `POST /v1/commits` writes the immutable data, then publishes the manifest. An unreferenced object alone cannot establish that the write succeeded.
+3. `POST /v1/ingest/batches` uses `direct` by default. In `wal` mode, `sync` durability allows an HTTP 202 response after the immutable WAL segment has been persisted. Poll the returned status URL or send `Prefer: wait=committed` for a published result. Check item failures separately.
+4. `GRAPHDB_INGEST_WAL_SHARDS` defaults to one. Keep the shard count and configured writer IDs stable across upgrades. The WAL stream lease is renewed during checkpoint discovery and replay. A failed open releases its lease. Competing writers must wait for an active lease to expire or be released.
 
-Entities, edges, adjacency and field indexes use 256 copy-on-write partitions; small collections
-of up to 32 entries use compact maps. Incremental partitioned SHA-256 produces `data_hash`.
+Pass a published version using `min_version` for read-after-write behavior. The read-only role rejects graph mutations. A reader can use a local immutable graph, incremental commit replay, index lookups or Parquet range reads. The immutable block cache shares `GRAPHDB_BLOCK_CACHE_MAX_MEMORY_BYTES` across all shards, excluding decoder memory and other caches. On-disk index and block caches are separated by endpoint, region and bucket. Older cache files need separate disk space until removed.
 
-The [2.3.0 head-integrity fix](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/product-p0-p1-review2-2026-10-03.zh-CN.md)
-rejects ordinary reads and publication when the manifest is missing but graph
-objects remain. Cold full-graph loads also verify `sha256-shards-v2` digests;
-empty or legacy digests remain readable without that additional check. Partial
-Parquet/index queries and published memory views do not recompute the full graph
-digest on every request. This does not replace deep integrity audits or detect
-replacement of the entire directory with another internally consistent dataset.
+## Retention and branching
 
-An implicit first write persists its empty head before staging the commit, preserving
-failed-publication retries. Explicit snapshot source identities are authoritative:
-provenance ownership and the external ID may originate from different sources and
-must not be combined into a new identity. The review documents the upgrade limits
-for datasets affected by the source-identity correction.
+Configure `maintenance.retain_history_window_seconds` in the tenant configuration before depending on point-in-time reads. Garbage collection and explicit commit cleanup keep the baseline snapshot at or before the cutoff and the commits needed to replay later versions. If there is no baseline snapshot, replay needs the earlier commits from version zero. A configuration read error stops cleanup. Active read views, reader watermarks and the S3 deletion grace period provide separate protection for ongoing queries.
 
-WAL acceptance, grouped publication, idempotency and crash replay retain their existing protocol.
-An accepted request is not yet a published graph version.
+`GET /v1/history` lists retained metadata. `GET /v1/graph/at` takes exactly one of `version` or RFC 3339 `at`. The service uses the selected manifest and checks referenced commits. Missing data or conflicting historical candidates can make replay unavailable. A retained commit supplies its timestamp. If only a snapshot survives, its storage timestamp may be the only remaining time reference.
 
-The [2.3.0 replication-integrity fix](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/product-p0-p1-review4-2026-10-03.zh-CN.md)
-binds staged migration chunks to their actual SHA256 and total byte count in
-replicated ownership. Loss or alteration of acknowledged chunks stops the faulty
-replica without consuming the install entry. Raft snapshots cold-load graphs and
-relation schemas in the captured source view and decoded target before replacement;
-streaming source validation runs in the background builder. Legacy unfinished
-staging must be cancelled and transferred again before cutover.
+`POST /v1/tenants/{tenant_id}/branch-at` creates an independent graph under an unused tenant ID. It does not restore previous administrative state or move the source head. Use separate backups for operational recovery.
 
-The same fix binds Raft data directories and new commands to `GRAPHDB_PREFIX`.
-An older directory is checked for foreign business objects before its local
-prefix identity is first saved. Restart mismatches are rejected. Snapshot
-validation checks every object namespace before replacement, including archives
-with no tenants under the configured prefix, and preserves the target's local
-identity. Legacy commands without the field remain readable; all voters must
-retain the original prefix during mixed-version operation.
+## Operations
 
-`TenantStore` publishes durable immutable graphs to attached read caches. Direct commits, WAL,
-recovery and compaction use this shared path. HTTP handlers and WAL bootstrap no longer update
-read caches separately. Publication does not depend on whether the writer cache retains the graph.
-File replacement invalidates views, including restore to a lower or equal version.
+- `GET /v1/readiness` reports object-store availability, coordination and WAL recovery. Check pending batches before a planned upgrade.
+- `GET /v1/ops/cost` reports per-process object operations, bytes, cache metrics and lease contention. Apply your own provider prices if needed.
+- `GET /v1/ops/dr/probe` evaluates recoverability. Inspect `healthy` and per-tenant lag even on HTTP 200. Rehearse `graphdb coord rebuild-from-s3` against an isolated recovery directory, then verify graph data with a fresh reader before cutover. Archive lag can affect the recovery point.
 
-The [2.3.0 migration fix](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/product-p0-p1-review3-2026-10-03.zh-CN.md) validates the complete graph, current digest and relation schemas from the copied files. Exclusively opened local targets publish a staged directory using the recovery journal. Source read or validation failure preserves the previous target; Raft rejects invalid install input before changing incarnation or ownership. Dry-run is an inventory, and arbitrary non-local object-store replacement has no directory-level atomicity.
-
-## Reads and reclamation
-
-Parquet reads use closable random-access files with column and row-group selection. Decode
-admission and cache limits remain bounded. Buffered and streaming queries share storage-level
-index selection, freshness constraints and failure backoff. Request metadata reuse is scoped to
-the store and tenant; it does not replace active read-view protection.
-
-GC retires unreferenced files against active read epochs and defers only reclamation needed by
-older views. New queries can enter during GC. A changed manifest/catalog invalidates the batch
-proof, including same-version index publication. Retirement bookkeeping is bounded; overflow
-conservatively defers deletion. Restore, purge and explicit recovery/commit cleanup remain
-exclusive lifecycle operations. `checkpoint.deferred_files` can be nonzero even when a scan
-completed; maintenance retries reclamation. Caches share publication generations and immutable
-graphs, while their retention budgets remain separate. Idle eviction replaces freshness polling.
-
-## Tasks and directory ownership
-
-New index rebuilds are ordinary `index_rebuild` tasks, sharing queue limits, cancellation, retry,
-progress and terminal-state persistence with other operations. Index endpoints retain their
-response shape. Existing separately stored index task records remain readable. Definition
-changes can queue a replacement; progress from its predecessor cannot replace the active task.
-Index cleanup yields execution capacity between batches.
-
-The runtime registry identifies active local tasks. Cancellation signals the execution context
-directly; local cancellation polling and GC heartbeats are unnecessary. After restart, orphaned
-active records are marked failed when inspected/reconciled and can be retried using supported
-checkpoints. This is not automatic replay of every task. WAL replay remains a separate protocol.
-
-The directory lock excludes other processes. The persisted writer token/epoch fences previous
-tenant generations; local operation does not depend on lease expiration or renewal. Conditional
-writes, content checks and generation checks remain in place. Cached generation records are
-validated using file metadata to avoid repeated Parquet decoding.
-
-The runtime cancels and joins task, index and maintenance workers before releasing the data
-directory. WAL shutdown is included and errors propagate to service/CLI callers. A worker timeout
-retains directory ownership until a successful shutdown retry.
-
-The [2.3.0 runtime recovery fix](https://github.com/SamuelSupe/graphdb/blob/v2.7.2/docs/product-p0-p1-review5-2026-10-03.zh-CN.md)
-holds ownership locks for all configured roots throughout offline backup and restore.
-Raft also retains a directory lock, while recovery locks both existing and staged
-raft.db inodes for older processes. An archive object cannot enter another role's
-nested root. Legacy lock objects are checked but never published; staged state is
-linked on the destination filesystem without replacing existing files. The restore
-journal still governs recovery across roots after interruption.
-
-## Backup automation
-
-This internal automation applies to standalone. Raft uses external scheduling through the cluster backup API; see [Raft operations](raft-operations.zh-CN.md).
-
-The maintenance runner schedules durable ordinary backup tasks, with restart recovery, retry
-backoff, full download verification, optional isolated restore drills and bounded S3 retention.
-No separate scheduler or task execution engine is introduced. See [object backups](object-backup.md).
-
-## Module boundaries
-
-| Module | Responsibility |
-| --- | --- |
-| `internal/adminui` | Embedded bilingual console, charts and structured operations using existing APIs; gateway authorization |
-| `internal/httpapi` | HTTP/GraphQL protocol, tenant routing, admission, responses and tracing; external gateways handle authentication/authorization |
-| `internal/ha` / `internal/replication` | Raft majority replication, membership/protocols, snapshots and replica recovery |
-| `internal/sharding` | Catalog groups, tenant placement, routing and cross-group migration |
-| `internal/storage` | Persistence, tenant generations, read views, publication, query index selection and task lifecycle |
-| `internal/storage/ingest` | Ingestion contracts, identifier validation, preconditions, mutation conversion and conflict attribution |
-| `internal/storage/codec` | Commit Parquet codecs, shared entity/edge rows, layout versions and compatible content hashes |
-| `internal/storage/parquetio` | Arrow columns, scalar values, reader/writer settings and process-wide decode admission |
-| `internal/storage/admission` | Write-pressure samples, thresholds and backpressure errors |
-| `internal/storage/identity` | Tenant identifiers, escaped object-path segments and commit IDs |
-| `internal/maintenance` | Scheduling and decisions using storage operations/budgets, with usage and audit callbacks |
-| `internal/graph` / `internal/query` | Graph structures, planning and execution |
-| `internal/backupstore` | Optional object-storage backup transport, outside online reads/writes |
-
-Local file access retains narrow interfaces for testing and observation, random reads and bounded
-directory scans. The unused single-writer wrapper is removed. Maintenance scheduling can run
-without an HTTP server.
-
-Storage subpackages do not import `storage`. Tenant locking, WAL scheduling, publication and
-recovery remain coordinated by `storage`; existing public types and entry points are retained
-through aliases and thin wrappers. See the [storage module guide](../internal/storage/README.md)
-for file responsibilities and dependency direction. Object keys, Parquet/WAL encodings, error
-identity and publication order are preserved by this split.
-
-## Deployment and compatibility
-
-The service and offline CLI exclusively own `GRAPHDB_DATA_DIR`. Use HTTP for maintenance while
-the service is running. The layout remains `<prefix>/tenants/<tenant>/`, with manifest, commits,
-snapshots, indexes, config and tasks. This simplification preserves released 2.0 Parquet/WAL data
-and does not introduce another metadata encoding.
-
-Remote primary storage, PostgreSQL coordination and split reader/writer modes are rejected.
-Optional [Raft HA](raft-ha.zh-CN.md) provides replication and leader failover using fresh independent directories. See the [local disk guide](local-disk.md) for
-configuration and validation, and [version boundaries](naming-and-compatibility.md) for the
-2.0 break from 1.x data and the old MD5 contract.
-
-Standalone 2.3.0 retains 2.0/2.1/2.2 directory formats after stopping the old process.
-Raft upgrades retain their separate role, protocol and qualified rolling-window requirements.
+For the earlier local-disk architecture, see the [2.x architecture on main](https://github.com/SamuelSupe/graphdb/blob/main/docs/architecture.en.md).

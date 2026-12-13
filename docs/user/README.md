@@ -1,86 +1,91 @@
-# GGraphDB User Guide
+# GGraphDB 3.1.0 user guide
 
-Applies to **GGraphDB 2.8.1**; [简体中文](README.zh-CN.md) · [Documentation](../README.md) · [Release validation](../release-checklist.md#281-qualification)
+[简体中文](README.zh-CN.md) · [OpenAPI](../openapi.yaml) · [Version compatibility](../naming-and-compatibility.md)
 
-For service owners, client developers and operators. Start with a complete data
-workflow. GGraphDB is a general-purpose property graph database; CMDB is one
-supported scenario.
+GGraphDB stores a tenant's property graph, commits, snapshots, indexes and
+ingestion WAL on S3-compatible storage. Start with a temporary in-memory
+service or a local Compose deployment to try the HTTP API.
 
-## Follow a complete workflow
+## Choose a starting point
 
-1. [Start the service](quickstart.md) and create a tenant in the [console](../management-ui.md) or through the API.
-2. Design entities and relationships with the [data model](data-model.md), then [write or ingest](write-ingest.md) data.
-3. Read results with [queries](read-query.md) or [scan/export](scan-export.md).
-4. Configure [tenant policies](tenant-config.md) and manage runtime state through [tasks and maintenance](tasks-maintenance.md).
-
-## Document map
-
-| Stage | Guides |
+| Goal | Guide |
 | --- | --- |
-| First use and browser workflows | [Quick start](quickstart.md) · [Console](../management-ui.md) · [Usage manual](usage-manual.md) |
-| Modeling and ingestion | [Data model](data-model.md) · [Write and ingest](write-ingest.md) |
-| Queries and integration | [Read and query](read-query.md) · [Scan and export](scan-export.md) · [Go/Python SDKs](sdk.md) |
-| Configuration and operations | [Tenants and configuration](tenant-config.md) · [Tasks and maintenance](tasks-maintenance.md) · [Troubleshooting](errors-troubleshooting.md) |
-| Installation and deployment | [Release deployment](release-deployment.md) · [Deployment and operations](deploy-ops.md) |
-| API reference | [API map](api-map.md) · [OpenAPI](../openapi.yaml) · [Error codes](../error_codes.md) |
-
-Each guide links to its Chinese counterpart at the top. The [documentation index](../README.md#user-guides) lists both languages side by side.
-
-## What GGraphDB provides
-
-| Area | Behavior |
-| --- | --- |
-| Isolation | `X-Tenant-ID` selects a tenant; directed edges use `(type, from, to)` as canonical identity |
-| Modeling and governance | Schemaless entities, optional types and CI types; source priority for entity fields, edge fields and edge existence |
-| Query and management | JSON DSL, GraphQL, saved queries, running-query control, indexes, tenant lifecycle and a structured console |
-| Persistence | One process owns each local directory; Parquet manifests, commits, snapshots, entity pages, edge shards and indexes persist on disk; direct/WAL supported |
-| Expansion and recovery | Optional independent Raft replicas, tenant sharding, S3-compatible snapshots and restore |
-
-Standalone has built-in backup scheduling, retries, retention and drills. Raft
-uses externally scheduled cluster APIs. Commits follow the `data_hash` contract;
-standalone 2.0/2.1/2.2 directories remain compatible. No 1.x migration is provided.
-See [version boundaries](../naming-and-compatibility.md).
+| Create a tenant, commit an edge and query its source | [Quickstart](quickstart.md) |
+| Install a binary, connect to S3 or upgrade 3.0.0 | [Release deployment](release-deployment.md) |
+| Inspect runtime status, graph data and tenant tasks | [Management console](../management-ui.md) |
+| Use a client with batch polling and streaming | [Go and Python SDKs](sdk.md) |
+| Look up operations and response fields | [OpenAPI](../openapi.yaml) |
+| Try a richer dataset | [CMDB commit](../../examples/commit-cmdb.json) · [Collector batch](../../examples/ingest-cmdb.json) · [Shortest path](../../examples/query-cmdb-shortest-path.json) |
 
 ## Common HTTP conventions
 
+### Listeners and roles
+
+With the default [Compose configuration](../../docker-compose.yml), use the
+following addresses. For one `all` process, set all three to its address.
+
+```sh
+export WRITER=http://127.0.0.1:8080
+export READER=http://127.0.0.1:8082
+export BASE=http://127.0.0.1:8080
+```
+
+Send mutations to an `all` or `writer` instance. A `reader` can serve queries
+and rejects graph mutations. If you configure `GRAPHDB_ADMIN_ADDR`, use that
+listener for management requests, including tenant creation and diagnostics.
+
 ### Tenant and request headers
 
-Tenant-scoped data APIs use the tenant header; JSON requests also set the content type:
+Select the tenant on data requests and declare the content type for JSON bodies.
 
 ```http
-X-Tenant-ID: <tenant-id>
+X-Tenant-ID: demo
 Content-Type: application/json
 ```
+
+### Write and read a version
+
+1. Put `idempotency_key` in the JSON body of `POST /v1/commits`. Keep the same
+   payload and key when retrying. Record the returned `version` and `data_hash`.
+2. For `POST /v1/ingest/batches`, HTTP 202 acknowledges the WAL batch. Poll
+   `status_url` on the writer with the same tenant header. After `committed`,
+   take `result.version` and check for item failures. An HTTP 207 response
+   also requires inspecting the individual results.
+3. Use the committed version as `min_version` on a subsequent read. If the
+   reader cannot satisfy it, inspect `reader_not_fresh` and the retry hint.
 
 ### Read freshness
 
 | Location | Parameters |
 | --- | --- |
-| JSON body | `min_version`, `allow_stale` |
+| Query JSON body | `min_version`, `allow_stale` |
 | URL query | `?min_version=123&allow_stale=true` |
 | HTTP headers | `X-GraphDB-Min-Version`, `X-GraphDB-Allow-Stale` |
 
-When a query must observe a write, use the write response's `version` as `min_version`.
-
-### Example addresses and listeners
-
-These three variables name the same process. Examples assume a combined listener:
+`allow_stale=true` permits an older visible version while respecting a supplied
+minimum. To inspect a specific retained graph after the quickstart, run these
+requests against the service holding the `demo` tenant.
 
 ```sh
-export WRITER=http://127.0.0.1:8080
-export READER=http://127.0.0.1:8080
-export BASE=http://127.0.0.1:8080
+curl -fsS "$BASE/v1/history?limit=10" -H 'X-Tenant-ID: demo'
+curl -fsS "$BASE/v1/graph/at?version=1" -H 'X-Tenant-ID: demo'
 ```
 
-Only `GRAPHDB_MODE=all` is supported. Separate reader/writer modes, remote online
-storage and PostgreSQL coordination are rejected. With `GRAPHDB_ADMIN_ADDR`, send
-management requests to that listener or its authenticated gateway route. See
-[listener responsibilities](../security-deployment.md#listener-responsibilities).
+History lists retained metadata. Reconstruction also needs the underlying
+objects. Set `maintenance.retain_history_window_seconds` in the tenant
+configuration to retain a time window. A graph branch created through
+`POST /v1/tenants/{tenant_id}/branch-at` has its own version sequence.
 
-## Further reading
+## Check operations
 
-| Topic | Documentation |
-| --- | --- |
-| Query languages | [GraphQL](../graphql.md) · [Query capabilities](../query_capabilities.md) · [Legacy text DSL](../gql.md) |
-| Clusters | [Raft operations and upgrades](../raft-operations.zh-CN.md) · [Tenant sharding and migration](../sharding.zh-CN.md) |
-| Observability | [Diagnostic metrics](../diagnostics-metrics.zh-CN.md) |
+Use `/v1/readiness` to check dependencies and WAL state. Management endpoints
+include `/v1/ops/dr/probe` for a recovery check and `/v1/ops/cost` for object
+operations, bytes, lease contention and cache counters. Check the probe's
+`healthy` field even after HTTP 200. The counters describe this process
+and do not apply a cloud provider's prices.
+
+## Earlier releases
+
+The [2.8.1 user guide](https://github.com/SamuelSupe/graphdb/blob/v2.8.1/docs/user/README.md)
+preserves the local-disk, replica and router workflows. Pages marked 2.x
+are historical references. Use the 3.1.0 guides above for this branch.

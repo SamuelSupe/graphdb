@@ -23,8 +23,9 @@ services:
       GRAPHDB_INGEST_WAL_DURABILITY: sync
       GRAPHDB_INGEST_FLUSH_INTERVAL: "${GRAPHDB_INGEST_FLUSH_INTERVAL:-10s}"
     volumes: [coord-data:/var/lib/graphdb]
-    networks: [private]
+    networks: [private, s3-egress]
   gateway:
+    depends_on: [graphdb, identity-provider]
     image: nginx:1.28.0-bookworm
     ports: ["443:443"]
     volumes:
@@ -36,6 +37,7 @@ services:
     networks: [private, edge]
 networks:
   private: {internal: true}
+  s3-egress: {}
   edge: {}
 volumes:
   coord-data: {}

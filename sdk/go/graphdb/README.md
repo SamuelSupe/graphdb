@@ -1,33 +1,55 @@
 # GGraphDB Go SDK
 
-Version **3.0.0**, matching the GGraphDB 3.0 cloud-native object-storage release.
+Version **3.1.0** for the GGraphDB 3.x object-storage release line.
 
-Import path inside this repository:
+Install the Go SDK in your module.
 
-```go
-import graphdb "github.com/SamuelSupe/graphdb/v3/sdk/go/graphdb"
+```sh
+go get github.com/SamuelSupe/graphdb/v3/sdk/go/graphdb@v3.1.0
 ```
 
-Example:
+Start the [Compose environment](../../../README.md#start) and create the
+`demo` tenant. This example writes to the default writer on port 8080.
 
 ```go
-client, err := graphdb.NewClient("http://127.0.0.1:38080", graphdb.WithTenant("demo"))
-if err != nil {
-    panic(err)
+package main
+
+import (
+    "context"
+    "fmt"
+    "time"
+
+    "github.com/SamuelSupe/graphdb/v3/sdk/go/graphdb"
+)
+
+func main() {
+    client, err := graphdb.NewClient("http://127.0.0.1:8080", graphdb.WithTenant("demo"))
+    if err != nil {
+        panic(err)
+    }
+    defer client.Close()
+    ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+    defer cancel()
+    result, err := client.Commit(ctx, graphdb.Mutations{
+        UpsertEntities: []graphdb.Entity{{
+            ID: "host:1", Kind: "host", Fields: graphdb.Fields{"hostname": "app-01"},
+        }},
+    }, &graphdb.CommitOptions{IdempotencyKey: "go-demo-001"})
+    if err != nil {
+        panic(err)
+    }
+    fmt.Println(result.Version)
 }
-
-result, err := client.Commit(ctx, graphdb.Mutations{
-    UpsertEntities: []graphdb.Entity{{
-        ID: "host:1", Kind: "host", Fields: graphdb.Fields{"hostname": "app-01"},
-    }},
-}, &graphdb.CommitOptions{IdempotencyKey: "batch-001"})
 ```
 
-`Client.Ingest` waits for `committed`; use `Client.SubmitIngest` plus
-`Client.GetIngestStatus` or `Client.WaitIngest` for the default asynchronous
-WAL path.
+`Client.Ingest` waits for a terminal result. In WAL mode, use
+`Client.SubmitIngest` for asynchronous submission and poll the returned
+`Accepted.StatusURL` with `Client.GetIngestStatus` or `Client.WaitIngest`
+after HTTP 202. Direct mode returns the result in `Result`.
 
-See [../../docs/user/sdk.md](../../../docs/user/sdk.md) for the full user
-guide.
+See the [SDK guide](../../../docs/user/sdk.md) for read-after-write examples.
 
-Consume query, GQL, entity, edge and snapshot streams through EOF and check `Stream.Err()`. A missing final completion marker returns `io.ErrUnexpectedEOF`. A terminal error frame is available to the caller and sets an `APIError`. Closing early cancels consumption.
+Consume query, GQL, entity, edge and snapshot streams through EOF and check
+`Stream.Err()`. A missing final completion marker returns `io.ErrUnexpectedEOF`.
+On a terminal error frame, `Next` returns false and `Err` reports an `*APIError`.
+Closing early cancels consumption.

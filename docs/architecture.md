@@ -1,8 +1,18 @@
-# GGraphDB 3.0 纯对象存储云原生架构
+# GGraphDB 3.1.0 对象存储架构
 
-适用于 **GGraphDB 3.0.0**（Go Module `github.com/SamuelSupe/graphdb/v3`，HTTP API 路径保持 `/v1`）。
+适用于 **GGraphDB 3.1.0**（Go Module `github.com/SamuelSupe/graphdb/v3`，HTTP API 路径保持 `/v1`）。
 
-GGraphDB 3.0 采用**存算分离、完全基于 S3 兼容对象存储（Pure Object-Storage）**的云原生架构。计算节点彻底无状态化（无需本地数据库磁盘、无需 Raft 复制组、无需外部 PostgreSQL 协调库），所有持久态数据、派生索引、单写者租约与 Group-Commit WAL 均直接保存在对象存储中。
+[English](architecture.en.md) · [部署指南](user/release-deployment.zh-CN.md) · [生产模板](../deploy/production/README.md)
+
+图提交、快照、派生索引和采集 WAL 保存在 S3 兼容对象存储中。控制面的持久化方式由 `GRAPHDB_COORD_MODE` 决定。
+
+| 模式 | 适用方式 | 需要保留的本地状态 |
+| --- | --- | --- |
+| `s3cas`（默认） | 对象存储条件写控制清单发布及租约 | 无协调器数据卷 |
+| `embedded` | 单实例持有内嵌协调器，不能与独立只读实例配合使用 | 本地协调目录需要持久化 |
+| `remote` | 独立协调服务处理租约、条件更新与变更通知 | 每个 Raft 成员需要独立持久目录 |
+
+以下图和条件写过程以 `s3cas` 模式为例。
 
 ```mermaid
 flowchart LR
@@ -57,28 +67,39 @@ flowchart LR
   - 每个租户拥有独立的 `writer-lease.json`，包含 `OwnerID`、`FenceToken`、`FenceEpoch` 与 `ExpiresAt`（`GRAPHDB_WRITER_LEASE_TTL` 默认 `30s`）。
   - 活跃 Writer 后台每 `TTL/3` 自动 CAS 续租；当另一存活节点持有未过期租约时，竞争方立即收到 `ErrLeaseHeld`（HTTP `409`/`503` 可重试）。
   - 若原 Writer 崩溃且租约超过 TTL，新 Writer 通过 `If-Match` 旧租约 `ETag` 原子接管并递增 `FenceEpoch`，先将新 `FenceToken`/`FenceEpoch` 封印至 `manifest.parquet`。即使旧 Writer 从长时间 GC 停顿中恢复，其后续任何 `manifest` 或控制对象 CAS 均因 `ETag` 与 `FenceEpoch` 失配被对象存储直接拒绝。
-  - 优雅停机（滚动发布）时，先排空并刷完内存 WAL，再主动调用 `ReleaseHeldWriterLeases` 释放租约，实现零等待平滑切主。
+  - 优雅停机（滚动发布）时，先排空并刷完内存 WAL，再主动调用 `ReleaseHeldWriterLeases` 释放租约，缩短新写入节点的等待时间。
 
 ## 3. 零本地盘的对象存储 Group-Commit WAL（`internal/storage/ingest_wal_object.go`）
 
 - **微批合并写入**：
   - 每个活跃 Writer 实例维护独立的对象流前缀 `<prefix>/wal/writers/<stream>/`（包含 `lease.json`、`checkpoint.wal` 和 `segments/<seq>-<lsn>.wal`）。
-  - 并发 `POST /v1/ingest` 请求在自适应微批窗口（默认 `15ms` 或达到 `4 MiB` 缓冲上限）内合并编码为单个 CRC32 帧格式 WAL 段对象，仅需**一次** `PutConditional(IfNoneMatch: true)` 即可同时持久化数十至数百个采集批次，随后立即向所有调用方返回 durable HTTP `202`。
+  - `POST /v1/commits` 同步发布。仅 `POST /v1/ingest/batches` 由 `GRAPHDB_INGEST_MODE` 选择直写或 WAL。启用 WAL 时按可配置的微批窗口合并并发请求，写入带 CRC32 校验的不可变段。`sync` 持久化下 HTTP 202 表示已持久化受理。调用方还需查询 `status_url`，或使用 `Prefer: wait=committed` 等待版本发布并检查失败项。
+  - `GRAPHDB_INGEST_WAL_SHARDS` 默认为 1。升级时保持分片数及已配置的实例 ID 不变。读取租户代次最多等待 5 秒，调用方设置的更短期限优先。
 - **异步版本合并与检查点折叠**：
   - 后台调度器按租户聚合已受理批次，单次图提交（`IngestDurableBatch`）合并发布为一个新 `manifest` 版本，大幅摊薄高频采集下的对象存储 `PUT` 次数与 CAS 争用。
   - 已完成批次通过 `checkpoint.wal` 折叠活跃记录，并调用 `DeleteBatch` 批量回收旧 WAL 段对象。
 - **崩溃重放与孤儿流自动接管（`internal/storage/ingest_wal_orphan.go`）**：
-  - 固定 `GRAPHDB_INSTANCE_ID` 的节点重启时直接重放自身未完成段；
+  - 固定 `GRAPHDB_INSTANCE_ID` 的节点重启时，在检查点探测和未完成段重放期间持续续租。打开失败时释放持有的租约，进入可写状态前再次核对租约。
   - 无状态临时容器崩溃且其流 `lease.json` 过期后，其他存活 Writer 的维护循环会自动通过 `RecoverOrphanWriterWALs` CAS 接管孤儿流、按幂等回执去重重放未提交批次，并在排空后清理孤儿流对象。
 
 ## 4. 读缓存、水位线与宽限期 GC
 
-- **多级读缓存**：无状态节点维护内存不可变图缓存（`ReaderCache`）、已解码实体页／边分片／二级索引 LRU 缓存，以及可选的容器本地临时 SSD / `tmpfs` 字节缓存（`GRAPHDB_READER_INDEX_CACHE_DIR`），通过内容哈希与 `ETag` 校验确保跨节点一致性。
+- **多级读缓存**。节点分别缓存不可变图（`ReaderCache`）、已解码的实体页和边分片、索引对象以及 S3 对象和范围读取的数据块。索引对象使用内容哈希与 `ETag` 校验。不可变块缓存的内存预算由 `GRAPHDB_BLOCK_CACHE_MAX_MEMORY_BYTES` 控制，默认 128 MiB，所有分片合计执行该上限。该预算只计算驻留的有效载荷，进程还需要为其他缓存、并发读取和解码预留内存。
+- **S3 本地缓存目录**。可将 `GRAPHDB_READER_INDEX_CACHE_DIR` 指向本地 SSD 或 `tmpfs`，也可通过 `GRAPHDB_BLOCK_CACHE_DIR` 单独指定块缓存根目录。未单独指定时，块缓存使用索引缓存子目录下的 `blocks/`。两个根目录都未配置时只使用内存缓存。
+  - 从 3.1.0 起，索引和块缓存按 S3 端点、区域和桶名的组合划分子目录。切换存储后端时，同名对象不会命中原后端的缓存。切回原后端后可以复用尚未淘汰的数据。
+  - 升级后首次读取需要重新预热。旧版目录中的文件不会自动迁移或删除，规划磁盘容量时应计入这些文件以及其他后端的缓存。
 - **锁外分页列举与双重读保护 GC**：
   - GC 候选对象列举（`ListObjectsV2` 分页）在租户写锁之外执行，绝不因远端列举阻塞前台提交。
   - 淘汰旧快照与旧 Parquet 索引页时，同时遵守**活跃读视图屏障**、**跨节点 `ReaderHeartbeat` 最低可见版本水位线**以及**最小对象存活宽限期 `GRAPHDB_GC_GRACE_PERIOD`（默认 `5m`）**，确保正在执行长查询的无状态 Reader 不会遇到对象被提前删除的瞬时错误。
 
-## 5. 模块职责
+## 5. 历史版本与恢复
+
+- 依赖历史读取前，通过租户配置中的 `maintenance.retain_history_window_seconds` 设置保留窗口。GC 和显式提交清理会保留窗口起点及之前最近的基准快照和重放所需的提交。若缺少基准快照，必须保留从空图开始的重放链。读取保留配置出错时停止清理。
+- `GET /v1/history` 列出保留的版本元数据。`GET /v1/graph/at` 接受 `version` 或 RFC 3339 时间 `at`。有提交记录时优先使用其创建时间，只剩快照时可能只能使用对象时间。缺失或有歧义的记录可能无法重放。按时间读取会核对解析出的提交标识和时间，避免同名租户重建后误读同一版本号。
+- `POST /v1/tenants/{tenant_id}/branch-at` 将历史图写入独立租户。分支不会回退源租户，也不提供历史管理配置的完整还原。
+- `GET /v1/ops/cost` 返回进程内累计对象操作量、字节数、缓存和租约争用数据。费用需自行按服务商单价计算。`GET /v1/ops/dr/probe` 应同时核对 `healthy` 和各租户的恢复差距。演练时把 `graphdb coord rebuild-from-s3` 指向隔离目录，使用新读节点核对图数据。
+
+## 6. 模块职责
 
 | 模块 | 职责 |
 | --- | --- |
@@ -90,4 +111,4 @@ flowchart LR
 | `internal/graph` / `internal/query` | 属性图数据模型、来源治理、JSON DSL 与 GraphQL 查询规划执行 |
 | `internal/httpapi` / `internal/adminui` | `/v1` HTTP API、读写准入背压、诊断指标与内嵌双语管理控制台 |
 | `internal/backupstore` | 跨桶／跨区域逻辑快照备份与无本地持久盘流式恢复 |
-| `sdk/go` / `sdk/python` | Go 与 Python 官方客户端 SDK（3.0.0） |
+| `sdk/go` / `sdk/python` | Go 与 Python 官方客户端 SDK（3.1.0） |

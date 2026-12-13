@@ -8,3 +8,5 @@ soak-runs
 *.test
 
 capacity-runs
+
+.workflow

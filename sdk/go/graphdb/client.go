@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	SDKVersion       = "3.0.0"
+	SDKVersion       = "3.1.0"
 	defaultUserAgent = "graphdb-go-sdk/" + SDKVersion
 )
 

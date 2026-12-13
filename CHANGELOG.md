@@ -3,6 +3,17 @@
 All notable GGraphDB changes are recorded here. Versions follow semantic
 versioning; release tags and binaries expose the exact build commit and date.
 
+## [3.1.0] - 2026-12-13
+
+The [object-storage release](release/object-storage.md) is published from branch `3.0`.
+GitHub Latest follows the 2.x series on `main`.
+
+- Added retained version history, graph reads and tenant branches by version or timestamp, configurable historical retention, sharded object WAL, object cost counters and disaster recovery probes.
+- Pinned historical reads to the requested graph, preserved commit timestamps across compaction and rejected missing or ambiguous replay data. Checked commit identity across tenant recreation. Automatic GC and explicit cleanup preserve the replay chain and stop if the retention policy cannot be read.
+- Renewed the WAL stream lease during slow recovery and allowed for remote generation reads while honoring caller deadlines. Fixed an index queue race during maintenance and a crash when concurrent writes cross the large-graph threshold.
+- Enforced a shared memory budget for immutable block shards and separated disk caches by S3 endpoint, region and bucket. Fixed restore progress polling during tenant replacement.
+- Updated the console, OpenAPI contract, Go and Python clients, deployment templates and S3 release checks. See the [upgrade guide](docs/user/release-deployment.md#upgrade-and-recovery).
+
 ## [3.0.0] - 2026-12-09
 
 > **Branch & release track**: Published on branch `3.0` (`github.com/SamuelSupe/graphdb/v3`). The `2.x` series on `main` (`v2.8.1`) remains the primary/latest release line.

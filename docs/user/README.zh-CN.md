@@ -1,83 +1,84 @@
-# GGraphDB 用户指南
+# GGraphDB 3.1.0 用户指南
 
-适用于 **GGraphDB 2.8.1**；[English](README.md) · [文档中心](../README.zh-CN.md) · [发布验证](../release-checklist.md#281-qualification)
+[English](README.md) · [OpenAPI](../openapi.yaml) · [版本兼容性](../naming-and-compatibility.zh-CN.md)
 
-面向服务负责人、客户端开发者和运维人员，从一次完整的数据流程开始使用。
-GGraphDB 是通用属性图数据库；CMDB 是支持的场景之一。
+GGraphDB 将租户的属性图、提交、快照、索引和采集 WAL 保存在 S3 兼容对象存储中。
+可先用临时内存服务或本地 Compose 部署体验 HTTP API。
 
-## 从一个完整流程开始
+## 按目标选择指南
 
-1. [启动服务](quickstart.zh-CN.md)，通过[控制台](../management-ui.zh-CN.md)或 API 创建租户。
-2. 按[数据模型](data-model.zh-CN.md)定义实体和关系，通过[写入与采集](write-ingest.zh-CN.md)提交数据。
-3. 使用[查询](read-query.zh-CN.md)或[扫描导出](scan-export.zh-CN.md)读取结果。
-4. 配置[租户策略](tenant-config.zh-CN.md)，通过[任务与维护](tasks-maintenance.zh-CN.md)管理运行状态。
-
-## 文档地图
-
-| 阶段 | 阅读入口 |
+| 目标 | 阅读入口 |
 | --- | --- |
-| 上手与浏览器操作 | [快速开始](quickstart.zh-CN.md) · [管理控制台](../management-ui.zh-CN.md) · [使用手册](usage-manual.zh-CN.md) |
-| 建模与写入 | [数据模型](data-model.zh-CN.md) · [写入与采集](write-ingest.zh-CN.md) |
-| 查询与集成 | [读取与查询](read-query.zh-CN.md) · [扫描与导出](scan-export.zh-CN.md) · [Go/Python SDK](sdk.zh-CN.md) |
-| 配置与运维 | [租户与配置](tenant-config.zh-CN.md) · [任务与维护](tasks-maintenance.zh-CN.md) · [故障排查](errors-troubleshooting.zh-CN.md) |
-| 安装与部署 | [发行版部署](release-deployment.zh-CN.md) · [部署与运维](deploy-ops.zh-CN.md) |
-| API 参考 | [API 地图](api-map.zh-CN.md) · [OpenAPI](../openapi.yaml) · [错误码](../error_codes.md) |
-
-每份指南顶部均有对应英文链接。完整的双语对照见[文档中心](../README.zh-CN.md#用户指南)。
-
-## GGraphDB 提供什么
-
-| 领域 | 行为 |
-| --- | --- |
-| 数据隔离 | `X-Tenant-ID` 选择租户；有向边以 `(type, from, to)` 为规范身份 |
-| 模型与治理 | 无模式实体、可选类型及 CI type；实体字段、边字段和边存在性的来源优先级 |
-| 查询与管理 | JSON DSL、GraphQL、保存查询、运行中查询控制、索引、租户生命周期和结构化控制台 |
-| 持久化 | 单进程独占本地目录；Parquet manifest、commit、snapshot、entity page、edge shard 和索引落盘；支持 direct/WAL |
-| 扩展与恢复 | 可选独立 Raft 副本、租户分片、S3 兼容快照备份与恢复 |
-
-单机内置备份调度、重试、保留清理和演练；Raft 通过集群 API 使用外部调度。
-提交使用 `data_hash` 契约，已有 2.0/2.1/2.2 单机目录兼容；不提供 1.x 迁移。
-详见[版本边界](../naming-and-compatibility.zh-CN.md)。
+| 创建租户、提交一条关系并查询起点实体 | [快速上手](quickstart.zh-CN.md) |
+| 安装程序、连接 S3 或从 3.0.0 升级 | [发行版部署](release-deployment.zh-CN.md) |
+| 检查运行状态、图数据和租户任务 | [管理控制台](../management-ui.zh-CN.md) |
+| 在客户端轮询批次状态、流式读取 | [Go 和 Python SDK](sdk.zh-CN.md) |
+| 查询操作和响应字段 | [OpenAPI](../openapi.yaml) |
+| 尝试更丰富的数据集 | [CMDB 提交](../../examples/commit-cmdb.json) · [采集批次](../../examples/ingest-cmdb.json) · [最短路径](../../examples/query-cmdb-shortest-path.json) |
 
 ## HTTP 约定
 
+### 监听器与角色
+
+以下地址对应默认 [Compose 配置](../../docker-compose.yml)。只运行一个 `all`
+实例时，将三个地址都设为该实例的地址。
+
+```sh
+export WRITER=http://127.0.0.1:8080
+export READER=http://127.0.0.1:8082
+export BASE=http://127.0.0.1:8080
+```
+
+将变更请求发给 `all` 或 `writer` 实例。`reader` 可处理查询，拒绝图数据变更。
+配置了 `GRAPHDB_ADMIN_ADDR` 时，创建租户、查看诊断等管理操作请使用管理监听器。
+
 ### 租户与请求头
 
-租户范围的数据 API 使用以下请求头；JSON 请求须设置内容类型：
+数据请求通过请求头选择租户。使用 JSON 请求体时还需指定内容类型。
 
 ```http
-X-Tenant-ID: <tenant-id>
+X-Tenant-ID: demo
 Content-Type: application/json
 ```
+
+### 写入并读取版本
+
+1. 在 `POST /v1/commits` 的 JSON 请求体中填写 `idempotency_key`。
+   重试时保持请求内容和幂等键一致。记录返回的 `version` 和 `data_hash`。
+2. 对于 `POST /v1/ingest/batches`，HTTP 202 表示 WAL 已接收批次。
+   在写入端带相同租户头轮询 `status_url`。状态为 `committed` 后，
+   读取 `result.version` 并检查单条失败项。收到 HTTP 207 时也要逐项检查结果。
+3. 后续读取使用已提交的版本作为 `min_version`。如果只读实例暂时无法满足该要求，
+   请检查 `reader_not_fresh` 和重试提示。
 
 ### 读取新鲜度
 
 | 位置 | 参数 |
 | --- | --- |
-| JSON body | `min_version`、`allow_stale` |
-| URL query | `?min_version=123&allow_stale=true` |
-| HTTP header | `X-GraphDB-Min-Version`、`X-GraphDB-Allow-Stale` |
+| 查询 JSON 请求体 | `min_version`、`allow_stale` |
+| URL 查询参数 | `?min_version=123&allow_stale=true` |
+| HTTP 请求头 | `X-GraphDB-Min-Version`、`X-GraphDB-Allow-Stale` |
 
-查询需要观察某次写入时，使用写入响应的 `version` 作为 `min_version`。
-
-### 示例地址与监听器
-
-以下三个变量指向同一个进程，示例默认使用合并监听器：
+`allow_stale=true` 允许读取较旧的可见版本，仍会遵守显式设置的版本下限。
+完成快速上手后，可在包含 `demo` 租户的服务上执行以下命令，查看保留的图版本。
 
 ```sh
-export WRITER=http://127.0.0.1:8080
-export READER=http://127.0.0.1:8080
-export BASE=http://127.0.0.1:8080
+curl -fsS "$BASE/v1/history?limit=10" -H 'X-Tenant-ID: demo'
+curl -fsS "$BASE/v1/graph/at?version=1" -H 'X-Tenant-ID: demo'
 ```
 
-仅支持 `GRAPHDB_MODE=all`。独立 reader/writer、远端在线存储和 PostgreSQL 协调
-配置会报错。设置 `GRAPHDB_ADMIN_ADDR` 后，管理请求发送到该监听器或对应的
-已认证网关路径，见[监听职责](../security-deployment.zh-CN.md#listener-职责)。
+历史列表展示保留的版本元数据。重建图还需要相应的底层对象。可通过租户配置
+`maintenance.retain_history_window_seconds` 设置历史保留窗口。
+通过 `POST /v1/tenants/{tenant_id}/branch-at` 创建的图分支拥有独立的版本序列。
 
-## 进一步阅读
+## 检查运行状态
 
-| 主题 | 文档 |
-| --- | --- |
-| 查询语言 | [GraphQL](../graphql.zh-CN.md) · [查询能力](../query_capabilities.md) · [旧文本 DSL](../gql.md) |
-| 集群 | [Raft 运维与升级](../raft-operations.zh-CN.md) · [租户分片与迁移](../sharding.zh-CN.md) |
-| 观测 | [诊断指标](../diagnostics-metrics.zh-CN.md) |
+通过 `/v1/readiness` 查看依赖项和 WAL 状态。管理接口 `/v1/ops/dr/probe` 用于检查
+可恢复性，即使收到 HTTP 200 也要检查 `healthy` 字段。`/v1/ops/cost` 提供当前进程的
+对象操作次数、字节数、租约争用和缓存计数，未按云厂商价格计算费用。
+
+## 历史版本
+
+[2.8.1 用户指南](https://github.com/SamuelSupe/graphdb/blob/v2.8.1/docs/user/README.zh-CN.md)
+保留本地磁盘、副本和路由操作流程。标注 2.x 的页面仅供历史版本参考，
+本分支请优先使用上面的 3.1.0 指南。

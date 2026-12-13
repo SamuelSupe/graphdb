@@ -1,4 +1,5 @@
 {
+  "idempotency_key": "demo-commit-001",
   "mutations": {
     "upsert_relation_types": [
       {

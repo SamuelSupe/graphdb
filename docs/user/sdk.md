@@ -6,10 +6,9 @@ GGraphDB provides lightweight Go and Python SDKs over the HTTP API. They do not
 import service `internal` packages and are safe to vendor into collectors,
 internal services, and operations tools.
 
-The current SDKs expose the current ingest contract. Both preserve direct-mode
-terminal `200/207` results and expose WAL `202` acceptance, the `Location`/
-local status resource, polling/waiting, and ingest CAS/conditional/atomic
-options. The Go and Python SDK package versions are `2.8.1`.
+The Go and Python SDKs are version `3.1.0` and use the HTTP `/v1` API.
+Both support direct results (`200` or `207`), asynchronous WAL acceptance
+(`202`), status polling, version checks, preconditions and atomic batches.
 
 In the Go SDK, `Stream.Close()` releases the response immediately. To consume
 the full NDJSON response, iterate until `Next` returns false and check `Err()`
@@ -27,13 +26,13 @@ SDK scope:
 - task, index health/rebuild, reader freshness, writer lease, audit/repair.
 - structured API errors with code and retry hints.
 
-The SDKs do not automatically retry mutations with uncertain results or retain Raft
-tenant generations. HA `min_version` reads must retain the write response
-`X-GraphDB-Tenant-Generation` and send `X-GraphDB-Read-Generation`; use an HTTP client
-to handle response headers explicitly. Cluster administration, migration and rolling
-upgrades use their dedicated APIs/scripts; see [Raft operations](../raft-operations.zh-CN.md).
+Send mutations to an `all` or `writer` instance. For read-after-write access
+through a separate `reader`, pass the committed `version` as `min_version`
+on the same tenant. A WAL acceptance has no committed version yet. Wait for
+the batch result first. The SDKs do not automatically retry mutations with
+uncertain outcomes.
 
-From 2.3.9, restores default to same-tenant backups. Private platform migrations
+Restores default to same-tenant backups. Private platform migrations
 must explicitly declare the source using Python
 `restore_tenant("target", backup_key, source_tenant_id="source")` or Go
 `RestoreTenantFromSource(ctx, "target", "source", backupKey, false, false)`.
@@ -54,7 +53,7 @@ Search matches IDs, not names; legacy discovery is opt-in and scans objects.
 Package:
 
 ```go
-import graphdb "github.com/SamuelSupe/graphdb/v2/sdk/go/graphdb"
+import graphdb "github.com/SamuelSupe/graphdb/v3/sdk/go/graphdb"
 ```
 
 Create a client:
@@ -70,12 +69,14 @@ if err != nil {
 }
 ```
 
-Clients may use separate configurations, but both must address the same standalone
-service or authenticated HA entry point; separate reader/writer processes are unsupported:
+The [Compose setup](../../README.md#start) exposes the writer on port 8080
+and the reader on 8082. With a single `all` instance, use its URL for both.
 
 ```go
-writer, _ := graphdb.NewClient("http://127.0.0.1:38080", graphdb.WithTenant("demo"))
-reader, _ := graphdb.NewClient("http://127.0.0.1:38080", graphdb.WithTenant("demo"))
+writer, _ := graphdb.NewClient("http://127.0.0.1:8080", graphdb.WithTenant("demo"))
+reader, _ := graphdb.NewClient("http://127.0.0.1:8082", graphdb.WithTenant("demo"))
+defer writer.Close()
+defer reader.Close()
 ```
 
 ### Go: Direct Commit
@@ -155,7 +156,7 @@ For non-blocking WAL admission, use `SubmitIngest` and retain the returned
 status URL. Direct mode places the terminal result in `Result` with status
 `200` or `207`; WAL mode places the durable acceptance in `Accepted` with
 status `202`. `SubmitIngest` reads `status_url` and falls back to the HTTP
-`Location` header, so callers can route status requests to the owning writer:
+`Location` header. Poll that relative URL with the same writer client.
 
 ```go
 submission, err := writer.SubmitIngest(ctx, request)
@@ -170,7 +171,10 @@ if submission.StatusCode == 202 {
     if err != nil {
         return err
     }
-    fmt.Println(status.State, status.Result.Version)
+    if status.State != "committed" || status.Result == nil {
+        return fmt.Errorf("ingest %s: %s", status.State, status.LastError)
+    }
+    fmt.Println(status.Result.Version)
 } else {
     fmt.Println(submission.StatusCode, submission.Result.Version)
 }
@@ -178,12 +182,12 @@ if submission.StatusCode == 202 {
 
 `GetIngestStatus` performs one status read when a caller wants to own the poll
 loop. Terminal states are `committed` and `failed`; intermediate states include
-`accepted`, `prepared`, `published`, and `retrying`. A `202` means durable
-takeover by the writer, not a committed graph version. Terminal conditional
+`accepted`, `prepared`, `published`, and `retrying`. A `202` acknowledges WAL
+acceptance. The graph version becomes available after publication. Terminal conditional
 failures are represented by `IngestResult.ErrorCode` (`version_conflict`,
 `precondition_failed`, `atomic_validation_failed`, or `atomic_suppressed`).
 
-### Go: Schema And File Import (2.0)
+### Go: Schema And File Import
 
 ```go
 catalog, err := writer.PutRelationSchema(ctx, graphdb.RelationSchema{
@@ -254,7 +258,11 @@ if err := stream.Err(); err != nil {
 }
 ```
 
-For query, GQL, entity, edge and snapshot streams, consume to EOF. Go reports a missing completion marker through `Stream.Err()` as `io.ErrUnexpectedEOF`. Python raises `EOFError`. A terminal error frame remains readable and reports `APIError` in Go or `GraphDBAPIError` in Python. Closing early cancels consumption.
+For query, GQL, entity, edge and snapshot streams, consume to EOF. Go reports a
+missing completion marker through `Stream.Err()` as `io.ErrUnexpectedEOF`.
+Python raises `EOFError`. On a terminal error frame, Go's `Next` returns
+false and `Err` reports an `*APIError`. Python raises `GraphDBAPIError` at
+that point. Closing early cancels consumption.
 
 ### Go: Error Handling
 
@@ -282,8 +290,8 @@ Create a client:
 ```python
 from graphdb_sdk import GraphDBClient
 
-writer = GraphDBClient("https://graphdb.example.com", tenant_id="demo", bearer_token=token)
-reader = GraphDBClient("https://graphdb.example.com", tenant_id="demo", bearer_token=token)
+writer = GraphDBClient("http://127.0.0.1:8080", tenant_id="demo")
+reader = GraphDBClient("http://127.0.0.1:8082", tenant_id="demo")
 ```
 
 ### Python: Direct Commit
@@ -346,7 +354,7 @@ returned `status_url`/instance information, and call `get_ingest_status` or
 contain `error_code` values `version_conflict`, `precondition_failed`,
 `atomic_validation_failed`, or `atomic_suppressed`.
 
-### Python: Schema And File Import (2.0)
+### Python: Schema And File Import
 
 ```python
 catalog = writer.put_relation_schema("cites", {
@@ -476,6 +484,12 @@ writer.put_source_policy({
 
 ## Operational Calls
 
+`PutTenantConfig` and `put_tenant_config` replace the tenant configuration.
+Read the current `Config` (Python `["config"]`), edit the desired fields and
+submit that full object to preserve other settings. For example, keep
+`maintenance.retain_history_window_seconds` when changing `maintenance.keep_snapshots`.
+Both SDKs pass these settings through as nested maps or dictionaries.
+
 Go:
 
 ```go
@@ -498,8 +512,8 @@ For writes and ingestion:
 
 - Always set `idempotency_key`.
 - On `429`, honor SDK retry hints and retry the same payload with the same key.
-- Treat a WAL `202` as durable takeover only; poll the local status URL
-  (or use the blocking ingest helper) before treating the mutation as committed.
+- After a WAL `202`, poll the returned `status_url` or use the blocking ingest
+  helper. Check `failed` and `failures` for individual items before proceeding.
 - On `idempotency_conflict`, do not retry with the same key unless the payload
   is exactly the original payload.
 - Suppressed source-priority conflicts are returned in the successful response;

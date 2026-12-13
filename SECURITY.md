@@ -1,6 +1,10 @@
 # Security Policy
 
-## Supported Versions
+## Release lines
+
+The `3.0` branch carries object-storage releases. Use the [v3.1.0 release](https://github.com/SamuelSupe/graphdb/releases/tag/v3.1.0) and include the exact build commit in reports. See [version boundaries](docs/naming-and-compatibility.md) for migration details.
+
+### Local-disk series on main
 
 | Version | Security fixes |
 | --- | --- |
@@ -8,10 +12,7 @@
 | 1.x / local prereleases | Superseded by 2.x; no migration support |
 | Older | No |
 
-See [the latest stable release](https://github.com/SamuelSupe/graphdb/releases/latest) and its release validation record.
-Security fixes are delivered in the current 2.x release line; separate patch
-backports to each older minor version are not promised. Current version and data
-compatibility are documented in [version boundaries](docs/naming-and-compatibility.md).
+The [Latest release](https://github.com/SamuelSupe/graphdb/releases/latest) follows 2.x. Separate patch backports to older minor versions are not promised.
 
 ## Reporting A Vulnerability
 
@@ -32,12 +33,7 @@ disclosure.
 
 ## Deployment Boundary
 
-Business APIs rely on gateway authentication and authorization. `X-Tenant-ID` is
-routing metadata, not identity. Private Raft, catalog and router administration
-validate their shared Bearer token; this does not provide per-user tenant authorization. Production deployments must use the controls in
-[docs/security-deployment.md](docs/security-deployment.md), including TLS,
-authentication, tenant-header replacement, RBAC, listener isolation, and
-credential scoping.
+Follow the [production deployment guide](deploy/production/README.md) for the gateway and private listeners. A configured service token authenticates a shared caller. The gateway is responsible for user identity, tenant scoping and role checks. Derive `X-Tenant-ID` from the authenticated request. Keep the storage and coordination services private.
 
 Never attach object-store data, access tokens, or
 customer graph exports to a public report.

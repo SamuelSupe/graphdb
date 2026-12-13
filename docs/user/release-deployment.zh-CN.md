@@ -1,136 +1,142 @@
-# GGraphDB 2.8.1 发行版部署
+# 部署 GGraphDB 3.1.0
 
-[English](release-deployment.md) · [用户指南](README.zh-CN.md) · [下载发行版](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.1)
+[English](release-deployment.md) · [快速上手](quickstart.zh-CN.md) · [下载 v3.1.0](https://github.com/SamuelSupe/graphdb/releases/tag/v3.1.0)
 
-先选择部署，再校验发行包并启动。单机使用一个进程和一个持久化本地目录，
-每个 Raft 副本使用独立目录。
+请直接选择对象存储分支 `3.0` 发布的 **v3.1.0** 标签。GitHub 的 **Latest**
+仍指向 `main` 上的 2.x 系列。原本地磁盘版和 Raft 部署请参阅
+[2.8.1 发行版部署指南](https://github.com/SamuelSupe/graphdb/blob/v2.8.1/docs/user/release-deployment.zh-CN.md)。
 
-## 选择部署
+## 选择一种发行包安装
 
-| 模式 | 包内示例 | 运维指南 |
-| --- | --- | --- |
-| 单机 | [docker-compose.yml](../../docker-compose.yml) | [本地磁盘、持久化与恢复](../local-disk.zh-CN.md) |
-| 单组 Raft | [docker-compose.raft.yml](../../docker-compose.raft.yml) | [Raft 运维](../raft-operations.zh-CN.md) |
-| 租户分片 Raft | [docker-compose.sharded.yml](../../docker-compose.sharded.yml) | [分片与迁移](../sharding.zh-CN.md) |
+以下两种方式任选其一。准备一个空目录，并确认已安装 `curl` 和 `tar`。
+每个发行包都配有同名的 `.sha256` 文件。校验通过且程序报告的版本为
+`3.1.0` 后再继续。请在同一终端启动服务，以便沿用 `graphdb` 路径变量。
 
-以下步骤启动单机。集群部署及验收范围见对应指南与[发布验收状态](../release-checklist.md#281-qualification)。
+### Linux 单平台包
 
-## 安装发行包
-
-Linux 用户可从 [2.8.1 Release](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.1) 下载对应架构的安装包和同名 `.sha256` 文件。
-
-| 主机架构 | 安装包 |
+| 架构 | 发行包 |
 | --- | --- |
-| x86_64（AMD64） | `graphdb-v2.8.1-linux-amd64.tar.gz` |
-| aarch64（ARM64） | `graphdb-v2.8.1-linux-arm64.tar.gz` |
+| x86_64 | `graphdb-v3.1.0-linux-amd64.tar.gz` |
+| aarch64 | `graphdb-v3.1.0-linux-arm64.tar.gz` |
 
 ```sh
-archive=graphdb-v2.8.1-linux-amd64.tar.gz
-sha256sum -c "$archive.sha256"
-tar -xzf "$archive"
-cd "${archive%.tar.gz}"
-./graphdb version
-GRAPHDB_DATA_DIR=/var/lib/graphdb-v2 ./graphdb serve
+case "$(uname -m)" in
+  x86_64) arch=amd64 ;;
+  aarch64|arm64) arch=arm64 ;;
+  *) echo 'Unsupported architecture' >&2; exit 1 ;;
+esac
+archive="graphdb-v3.1.0-linux-$arch.tar.gz"
+url="https://github.com/SamuelSupe/graphdb/releases/download/v3.1.0/$archive"
+curl -fL -o "$archive" "$url" &&
+curl -fL -o "$archive.sha256" "$url.sha256" &&
+sha256sum -c "$archive.sha256" &&
+tar -xzf "$archive" &&
+graphdb="$PWD/${archive%.tar.gz}/graphdb" &&
+"$graphdb" version
 ```
 
 ### 完整发行包
 
-需要所有平台程序、部署示例或发行验证证据时，使用以下完整包步骤。
+`graphdb-v3.1.0.tar.gz` 包含源码、SDK 和以下可执行程序。
 
-### 1. 下载并校验
-
-从 [2.8.1 Release](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.1)
-下载 `graphdb-v2.8.1.tar.gz` 和 `graphdb-v2.8.1.tar.gz.sha256`，放在同一目录。
-
-Linux 上执行：
-
-```sh
-sha256sum -c graphdb-v2.8.1.tar.gz.sha256
-tar -xzf graphdb-v2.8.1.tar.gz
-cd v2.8.1
-sha256sum -c SHA256SUMS
-```
-
-macOS 上将两处 `sha256sum -c` 换成 `shasum -a 256 -c`。
-
-### 2. 选择程序
-
-| 平台 | 程序 |
+| 平台 | 解压后的路径 |
 | --- | --- |
-| Linux amd64 | `bin/graphdb-linux-amd64` |
-| Linux arm64 | `bin/graphdb-linux-arm64` |
-| macOS Apple Silicon | `bin/graphdb-darwin-arm64` |
+| Linux AMD64 | `v3.1.0/bin/graphdb-linux-amd64` |
+| Linux ARM64 | `v3.1.0/bin/graphdb-linux-arm64` |
+| macOS Apple Silicon | `v3.1.0/bin/graphdb-darwin-arm64` |
 
-### 3. 启动服务
-
-以 Linux amd64 为例，在解压后的目录执行：
+以下命令使用 `shasum` 校验。Linux 上如果没有 `shasum`，可将校验命令
+替换为 `sha256sum -c "$archive.sha256"`。
 
 ```sh
-bin/graphdb-linux-amd64 version
-GRAPHDB_DATA_DIR=/var/lib/graphdb-v2 bin/graphdb-linux-amd64 serve
+archive=graphdb-v3.1.0.tar.gz
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64) platform=linux-amd64 ;;
+  Linux-aarch64|Linux-arm64) platform=linux-arm64 ;;
+  Darwin-arm64) platform=darwin-arm64 ;;
+  *) echo 'Unsupported platform' >&2; exit 1 ;;
+esac
+url="https://github.com/SamuelSupe/graphdb/releases/download/v3.1.0/$archive"
+curl -fL -o "$archive" "$url" &&
+curl -fL -o "$archive.sha256" "$url.sha256" &&
+shasum -a 256 -c "$archive.sha256" &&
+tar -xzf "$archive" &&
+graphdb="$PWD/v3.1.0/bin/graphdb-$platform" &&
+"$graphdb" version
 ```
 
-服务用户必须有数据目录的写权限。其他平台使用表中对应程序，并选择可写目录。
+## 连接 S3 存储
 
-### 4. 检查并打开
+临时内存实例和使用 MinIO 的 Docker Compose 示例见[快速上手](quickstart.zh-CN.md)。
+如果已有 S3 兼容服务，请先创建存储桶，新部署使用独立前缀。以下示例假设本地
+9000 端口已提供对象存储服务。请按实际环境修改端点、区域、桶名和前缀。
+默认的 `s3cas` 模式要求对象存储支持 `If-Match` 和 `If-None-Match` 条件写入。
 
-在另一个终端检查进程存活：
+可通过 AWS SDK 凭据链提供凭据，或同时注入 `GRAPHDB_S3_ACCESS_KEY_ID` 和
+`GRAPHDB_S3_SECRET_ACCESS_KEY`。手动注入临时凭据时，还需提供
+`GRAPHDB_S3_SESSION_TOKEN`。
+
+```sh
+GRAPHDB_ADDR=127.0.0.1:8080 \
+GRAPHDB_STORAGE=s3 \
+GRAPHDB_S3_ENDPOINT=http://127.0.0.1:9000 \
+GRAPHDB_S3_REGION=us-east-1 \
+GRAPHDB_S3_BUCKET=graphdb \
+GRAPHDB_PREFIX=graphdb-demo \
+GRAPHDB_MODE=all \
+GRAPHDB_COORD_MODE=s3cas \
+GRAPHDB_INSTANCE_ID=demo-writer-1 \
+GRAPHDB_INGEST_MODE=wal \
+GRAPHDB_INGEST_WAL_SHARDS=1 \
+"$graphdb" serve
+```
+
+在另一个终端检查进程和就绪状态。
 
 ```sh
 curl -fsS http://127.0.0.1:8080/v1/health
+curl -fsS http://127.0.0.1:8080/v1/readiness
 ```
 
-打开 **[http://127.0.0.1:8080/ui/](http://127.0.0.1:8080/ui/)**，按[写入与查询示例](../../README.zh-CN.md#写入与查询)
-操作。接入流量前检查[就绪状态](../local-disk.zh-CN.md#就绪与内存预算)。
+确认 `status` 为 `ready` 后，[提交并查询图数据](quickstart.zh-CN.md)。
+示例只监听本机回环地址。对外开放前，请配置认证、租户访问控制和 TLS。
 
-## 使用容器
+## 选择角色与协调方式
 
-在仓库根目录或解压后的 `v2.8.1/` 目录执行：
-
-```sh
-docker compose up -d --build
-```
-
-对数据目录执行离线 CLI 前必须停止服务，在线管理使用 HTTP API。
+- `GRAPHDB_MODE=all` 同时处理读写。独立部署时，将写入发往 `writer`，查询发往
+  `reader`。同一部署的实例使用相同的存储桶、前缀和协调模式。每个写入实例
+  使用不同的 `GRAPHDB_INSTANCE_ID`。
+- `GRAPHDB_COORD_MODE=s3cas` 使用 S3 条件写入。`embedded` 在服务进程内运行
+  协调器，不支持独立的 `reader`。协调器使用本地存储时，应持久化
+  `GRAPHDB_COORD_DATA_DIR`。
+- `GRAPHDB_COORD_MODE=remote` 通过 `GRAPHDB_COORD_ENDPOINTS` 连接协调器。
+  先启动 `graphdb coord serve` 进程，再启动客户端服务。使用本地存储时，
+  每个协调器成员应使用独立的持久化目录。
+- `GRAPHDB_INGEST_MODE=wal` 启用异步采集，程序默认使用 `direct`。
+  [SDK 指南](sdk.zh-CN.md)说明了如何在收到 WAL 回执后检查最终结果。
 
 <a id="从-20-升级"></a>
 
-## 升级已有安装
+## 升级与恢复
 
-| 已有安装 | 升级规则 |
-| --- | --- |
-| 单机 2.0–2.7 | 停止旧进程，使用 2.8.1 沿用兼容目录 |
-| Raft | 部署前核对[已验收的版本和协议组合](../raft-rolling-upgrade.zh-CN.md#兼容窗口)，其他组合使用维护或迁移流程 |
-| 1.x | 使用新目录，不提供 1.x 数据迁移 |
+**从 2.x 迁移。** 3.x 服务不能直接打开 2.x 数据目录。请保留原环境，
+在新存储桶或独立前缀中单独规划和验证逻辑迁移，再切换流量。
 
-### 单机升级步骤
+**从 3.0.0 升级。** 请安排维护窗口。混合版本运行和原地降级均未经验证。
 
-1. 创建并验证升级前的完整运行状态备份，包含数据目录和 WAL 目录。仅备份逻辑图无法保留回执与协调状态。
-2. 停止旧进程，禁止两个版本同时使用同一目录。
-3. 替换程序，使用相同 `GRAPHDB_DATA_DIR` 和 prefix 启动 2.8.1。
-4. 检查就绪、代表性查询和 WAL 状态，再恢复流量。
+1. 暂停写入方，等待在途请求结束。对启用 WAL 的每个写入实例，检查
+   `/v1/readiness` 中的 `ingest_wal.pending`，直到待处理数量归零。
+   核对已接收批次的最终回执及失败项，并记录代表性租户的版本和查询结果。
+2. 正常停止 GraphDB 各服务，再停止所有远程协调器。完整备份对象前缀下的内容，
+   包含 WAL 段、检查点和回执，同时保存协调器数据、配置及成员标识。确认备份
+   可恢复后再替换程序。
+3. 在全部停机期间，将所有服务和协调器程序统一替换为 3.1.0。沿用原存储桶、
+   前缀、协调模式、成员配置、`GRAPHDB_INGEST_WAL_SHARDS` 和每个实例原先
+   配置的 `GRAPHDB_INSTANCE_ID`。
+4. 先启动远程协调器，再启动写入服务和只读实例。核对就绪状态、WAL 恢复、
+   租户版本和代表性查询结果。验证幂等写入及带 `min_version` 的只读查询后，
+   再恢复流量。
 
-单机 `serve` 会在启用打包回执前持久化本地目录格式 v2。回退旧版时，将升级前的完整备份恢复到独立目录。详见[版本边界](../naming-and-compatibility.zh-CN.md)。
-
-仍保留 2.7 之前提交尾部的租户，应在恢复写入前验证冷查询和已记录的图摘要。[历史重放兼容规则](../naming-and-compatibility.zh-CN.md#数据与-api-契约)
-
-### 租户分片升级
-
-按上表适用的流程升级各 Raft 组。逐个从负载均衡器摘流并替换 Router。全部 Router 就绪后，通过负载均衡器确认 JSON 查询响应能完整解析，并确认 NDJSON 流以 `done: true` 记录结束。详见[分片运维](../sharding.zh-CN.md)。
-
-## 对外开放前
-
-| 需求 | 配置 |
-| --- | --- |
-| 认证、租户授权与 TLS | 配置[网关](../security-deployment.zh-CN.md) |
-| 跨机器恢复 | 配置[对象快照](../object-backup.zh-CN.md) |
-| 定时备份 | 显式开启[单机调度与保留策略](../object-backup.zh-CN.md#自动备份)，或使用[备份 worker](../backup-automation.zh-CN.md) |
-| 客户端兼容 | 按[版本边界](../naming-and-compatibility.zh-CN.md)选择配套 SDK，使用 `data_hash` 契约 |
-
-### 2.4.2 WAL 边界迁移
-
-先保留升级前已验证备份。2.4.2 及之后版本启动可读取旧 v1 durable marker，并迁移为双槽 v2；旧程序不能读取新 marker。降级前先排空 WAL，备份/恢复包含整个 WAL 目录，不要单独替换 `.durable` 或 `.checkpoint`。需要时由新程序完成重放或恢复到新目录；索引重建降级不等于 WAL/Raft 目录降级资格。
-
-## 2.4.4 身份匹配与回退边界
-
-单机自动为新提交启用无歧义身份编码；旧提交保留原重放语义，历史误合并数据不自动拆分。首次无变化写入只转换索引，不更新实体时间、版本或归属。新格式写入后不能用旧二进制原目录回退，请保留升级前备份。Raft 默认仍为协议 1；全组副本和 router 升级完成后单独启用协议 4，协议 1–3 继续保留历史写入语义。详见[协议升级手册](../raft-rolling-upgrade.zh-CN.md)。
+若需恢复至旧版本，先隔离新部署，将已验证的升级前备份恢复到独立环境。
+切换流量前需核对并处理备份后接收的写入。不要让旧版程序直接使用 3.1.0
+已修改的存储状态。

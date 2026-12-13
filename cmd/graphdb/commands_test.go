@@ -33,8 +33,12 @@ func TestVersionAndCoordinatorCommands(t *testing.T) {
 		t.Fatalf("version command failed: %v", runErr)
 	}
 	out, _ := io.ReadAll(r)
-	if !strings.Contains(string(out), buildinfo.Version) || buildinfo.Version != "3.0.0" {
-		t.Fatalf("version output = %q (buildinfo=%q), want 3.0.0", string(out), buildinfo.Version)
+	version, err := os.ReadFile("../../VERSION")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), buildinfo.Version) || buildinfo.Version != strings.TrimSpace(string(version)) {
+		t.Fatalf("version output = %q (buildinfo=%q), want %s", string(out), buildinfo.Version, version)
 	}
 
 	if err := run([]string{"coordinator"}); err == nil || !strings.Contains(err.Error(), "unsupported in the 3.0 object-storage edition") {

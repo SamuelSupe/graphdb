@@ -1,11 +1,13 @@
 FROM golang:1.27.3-bookworm AS build
 ENV GOTOOLCHAIN=local
-ARG VERSION=3.0.0
+ARG VERSION=3.1.0
 ARG COMMIT=unknown
 ARG BUILD_DATE=unknown
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
+# Optional trust bundle for builders behind a local TLS proxy. BuildKit
+# mounts it only for downloads, keeping the runtime trust store unchanged.
+RUN --mount=type=secret,id=ca_bundle,target=/etc/ssl/certs/ca-certificates.crt go mod download
 COPY cmd ./cmd
 COPY docs/openapi_embed.go docs/openapi.yaml ./docs/
 COPY internal ./internal
@@ -15,7 +17,9 @@ RUN test "$(go env GOVERSION)" = go1.27.3 && buildinfo_package=github.com/Samuel
     -o /out/graphdb ./cmd/graphdb
 
 FROM alpine:3.20
-RUN apk add --no-cache ca-certificates && adduser -D -H graphdb
+RUN --mount=type=secret,id=ca_bundle,target=/tmp/ca-bundle.crt \
+    if [ -f /tmp/ca-bundle.crt ]; then export SSL_CERT_FILE=/tmp/ca-bundle.crt; fi && \
+    apk add --no-cache ca-certificates && adduser -D -H graphdb
 RUN mkdir -p /usr/local/share/graphdb /var/lib/graphdb/coord-data && \
     chown -R graphdb:graphdb /var/lib/graphdb
 WORKDIR /var/lib/graphdb

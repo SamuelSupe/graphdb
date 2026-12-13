@@ -146,12 +146,14 @@ graphdb runtime-restore /backup/node.runtime --max-bytes 1099511627776
 
 ## 受保护的部署示例
 
-[单机模板](../deploy/production/standalone.yml) 仅发布 TLS 网关端口，数据和管理端口分离并限制在内部网络。[Raft 覆盖配置](../deploy/production/raft.override.yml) 同样取消裸后端端口暴露，管理入口独立代理。二者复用现有 [Nginx 认证契约](../deploy/nginx/graphdb.conf.example)。
+[3.x 生产部署说明](../deploy/production/README.md) 提供了两种选择。[单机模板](../deploy/production/standalone.yml) 默认使用嵌入式协调器，叠加 [Raft 覆盖配置](../deploy/production/raft.override.yml) 后使用三个独立的协调器，两种拓扑都运行一个 `all` 实例。请为每套部署选择独立的 S3 前缀，保留协调器数据卷。切换模板不会迁移已有的协调状态。
+
+仅 TLS 网关发布宿主机端口 443，数据和管理接口分别使用内部端口 8080 和 8081。GraphDB 与协调器通过独立的 `s3-egress` 网桥访问外部对象存储。配置 `GRAPHDB_S3_BUCKET`、区域和访问凭据，使用自定义端点时按需配置 `GRAPHDB_S3_ENDPOINT` 和 `GRAPHDB_S3_PATH_STYLE=true`。从内部网络检查 `http://graphdb:8080/v1/readiness`。
 
 ```sh
-docker compose -f deploy/production/standalone.yml config
-docker compose --project-directory . -f docker-compose.raft.yml \
-  -f deploy/production/raft.override.yml config
+docker compose -f deploy/production/standalone.yml config --quiet
+docker compose -f deploy/production/standalone.yml \
+  -f deploy/production/raft.override.yml config --quiet
 ```
 
 配置前必须提供已资格验证的镜像、TLS 证书目录和实现 `/verify` 契约的身份服务镜像；Raft 还需要随机共享 token。身份服务验证凭证、角色和租户后返回 `X-GraphDB-Tenant-ID`，拒绝未授权请求；网关覆盖客户端自行提交的租户头。模板不包含身份服务实现，不能在省略认证后用于公网。

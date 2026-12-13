@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SamuelSupe/graphdb/v3/internal/buildinfo"
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
@@ -291,7 +292,7 @@ func TestCloudNative30WriterAndStatelessReaderOverSharedS3(t *testing.T) {
 		ReaderCatchupTimeout: 3 * time.Second,
 	}).Handler()
 
-	// 3. Verify /v1/diagnostics on both nodes report 3.0.0 cloud-native object-storage contract.
+	// 3. Verify /v1/diagnostics on both nodes report the cloud-native object-storage contract.
 	for role, handler := range map[string]http.Handler{"writer": writerHandler, "reader": readerHandler} {
 		resp := serveJSON(handler, http.MethodGet, "/v1/diagnostics", "", nil)
 		if resp.Code != http.StatusOK {
@@ -312,7 +313,7 @@ func TestCloudNative30WriterAndStatelessReaderOverSharedS3(t *testing.T) {
 		if err := json.Unmarshal(resp.Body.Bytes(), &diag); err != nil {
 			t.Fatalf("decode %s diagnostics: %v", role, err)
 		}
-		if diag.Status != "ok" || diag.Deployment != "cloud-native-object-storage" || diag.StorageBackend != "s3" || diag.Mode != role || diag.Build.Version != "3.0.0" || !diag.ObjectStore.Available {
+		if diag.Status != "ok" || diag.Deployment != "cloud-native-object-storage" || diag.StorageBackend != "s3" || diag.Mode != role || diag.Build.Version != buildinfo.Version || !diag.ObjectStore.Available {
 			t.Fatalf("%s diagnostics = %+v", role, diag)
 		}
 	}

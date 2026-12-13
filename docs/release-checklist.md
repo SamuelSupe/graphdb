@@ -1,8 +1,41 @@
-# GGraphDB 2.x release checklist
+# GGraphDB release checklist
 
-Complete this checklist against the exact candidate binary and retained evidence.
-A passing short test does not establish a performance claim. This is the default
-checklist. Check the release-specific evidence for completed items.
+## 3.1.0 object-storage release
+
+Qualify a reviewed commit on branch `3.0`. Use Linux with Go 1.27.3, Node 24, Python 3, curl, Git and GNU tar. On macOS use an OrbStack Linux machine. The tag workflow in this checkout targets 2.x. Release 3.x manually with the steps below.
+
+### Verification on a disposable bucket
+
+Configure an empty test bucket and inject `GRAPHDB_TEST_BACKUP_S3_ENDPOINT`, `GRAPHDB_TEST_BACKUP_S3_BUCKET`, `GRAPHDB_TEST_BACKUP_S3_ACCESS_KEY_ID` and `GRAPHDB_TEST_BACKUP_S3_SECRET_ACCESS_KEY` through the environment. Use a path-style service with conditional write support. Test objects remain under unique prefixes. Size the bucket for the soak and remove only the disposable test resources afterwards. Keep credentials, logs and captures out of Git and release packages.
+
+```sh
+export GRAPHDB_GATE_OUTPUT="$(mktemp -d)"
+export GRAPHDB_GATE_UPGRADE_FROM=/path/to/verified-v3.0.0/graphdb
+GRAPHDB_GATE_SOAK=1 scripts/release_gate.sh
+```
+
+- Verify workspace hygiene, frozen versions, Go modules, build, vet, uncached Go tests with and without the race detector, Node console tests and Python tests. Inspect skipped tests. `RELEASE_GATE_VERIFY_ONLY=1` stops after these checks. `RELEASE_GATE_SKIP_STATIC=1` runs integration only when the preceding checks ran separately.
+- Confirm reader visibility and write rejection, exclusive writer leases, takeover after SIGKILL following a durable 202, retry deduplication and cold restart. With `GRAPHDB_GATE_UPGRADE_FROM` set, compare snapshots and receipts across a stopped 3.0.0 to 3.1.0 upgrade, then check historical reads, branching and restart.
+- Verify Python live-server tests, direct and WAL end-to-end checks, 4 writers and 16 readers, then compare complete snapshots across each restart. `GRAPHDB_GATE_SOAK=1` adds a 30-minute run with compaction, GC and index rebuild. Review `soak-report.txt`, including errors, reader lag, index health and maintenance results.
+- Exercise the [production templates](../deploy/production/README.md), coordinator election, cold restart, archive-only recovery and a fresh reader. In Chrome, inspect the overview, diagnostic details, cluster and connection pages in both languages. Record which infrastructure and architectures were actually exercised.
+
+### Package and publish
+
+```sh
+scripts/package_v3.sh dist
+(cd dist && sha256sum -c graphdb-v3.1.0.tar.gz.sha256 && tar -xzf graphdb-v3.1.0.tar.gz)
+(cd dist/v3.1.0 && sha256sum -c SHA256SUMS)
+```
+
+The packager builds from `git archive HEAD` and stamps the full commit and commit date. It creates three archives and a checksum file for each. Check both Linux archives against their counterparts in the full archive. Run `graphdb version` and repeat the integration gate with `GRAPHDB_GATE_BINARY` set to the absolute path of the extracted Linux server and a fresh output directory.
+
+Confirm the remote `3.0` branch can fast-forward and the tag is unused. Push the branch and annotated tag together. Stage the six assets in a draft release with [release notes](../release/object-storage.md). Verify asset sizes and SHA-256 digests before publishing a stable release with `--latest=false`. Confirm the published tag peels to the branch commit, all six assets can be verified, and GitHub Latest still follows 2.x.
+
+---
+
+# Historical 2.x release checklist
+
+The sections below describe the local-disk series on `main`. Their workflows, artifacts and deployment checks are specific to that line.
 
 ## 2.8.1 qualification
 

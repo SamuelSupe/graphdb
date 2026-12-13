@@ -1,8 +1,8 @@
 openapi: 3.0.3
 info:
   title: GGraphDB API
-  version: 3.0.0
-  description: GGraphDB 3.0 cloud-native pure object-storage multi-tenant graph API. Graph snapshots, commits, Parquet derived indexes, single-writer leases, and group-commit ingest WAL segments persist directly on S3-compatible object storage without local database volumes, Raft, or PostgreSQL. Supports stateless all, writer, and reader roles with If-Match/If-None-Match CAS writer fencing, automatic lease renewal and failover, and HTTP Range random-access Parquet reads.
+  version: 3.1.0
+  description: GGraphDB 3.1 object-storage API. Graph data and WAL segments live on S3-compatible storage. The control plane uses S3 conditional writes, an embedded coordinator or a remote coordinator cluster. HTTP paths retain the /v1 namespace.
 servers:
   - url: http://localhost:8080
 security:
@@ -13,7 +13,7 @@ paths:
     get:
       security: []
       summary: Open the embedded English and Simplified Chinese management console.
-      description: Static UI shell on management or combined database listeners and serve-router. Data-only listeners return 404. Every API call from the console retains its own authorization requirements. A deployment gateway can require session login for the shell as well.
+      description: Static UI shell on management or combined database listeners. Data-only listeners return 404. Every API call from the console retains its own authorization requirements. A deployment gateway can require session login for the shell as well.
       responses:
         '200':
           description: Management console HTML. Assets are served under the same path.
@@ -23,289 +23,6 @@ paths:
                 type: string
         '404':
           description: Console unavailable on a data-only listener.
-  /v1/router/drain:
-    post:
-      security:
-        - GatewayBearer: []
-      summary: Remove this router from readiness during rolling maintenance (serve-router only).
-      description: Requires the router token and a direct connection to the selected router. Existing data routes remain usable until the process exits. Wait for the load balancer health check to remove this router before restarting it. Process restart clears draining state.
-      responses:
-        '204':
-          description: Router readiness now returns 503.
-        '401':
-          description: Router token missing or invalid.
-  /v1/router/resume:
-    post:
-      security:
-        - GatewayBearer: []
-      summary: Resume this router after canceling rolling maintenance (serve-router only).
-      description: Requires the router token and a direct connection to the selected router. Readiness still checks the catalog group.
-      responses:
-        '204':
-          description: Router draining state cleared.
-        '401':
-          description: Router token missing or invalid.
-  /v1/cluster:
-    get:
-      security:
-        - GatewayBearer: []
-      summary: Read the strongly consistent shard catalog (serve-router only).
-      description: Requires the router token. Returns shard definitions, persistent tenant placements and resumable migration phases. Optional tenant paging bounds the placements map while retaining all shard definitions. Data-shard health is reported separately by each node.
-      parameters:
-        - $ref: '#/components/parameters/TenantListLimit'
-        - $ref: '#/components/parameters/TenantListQuery'
-        - $ref: '#/components/parameters/TenantListCursor'
-      responses:
-        '200':
-          description: Current catalog.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ShardCatalog'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '401':
-          description: Router token missing or invalid.
-        '503':
-          description: Catalog majority or leader unavailable.
-  /v1/cluster/shards:
-    post:
-      security:
-        - GatewayBearer: []
-      summary: Register a data Raft group or update its peer seeds (serve-router only).
-      description: Probes the leader and verifies shard ID, cluster ID and object prefix. Registering a shard preserves existing placements. A registered cluster ID is immutable.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/DataShard'
-      responses:
-        '202':
-          description: Shard registration persisted by the catalog majority.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/DataShard'
-        '400':
-          description: Invalid shard definition.
-        '401':
-          description: Router token missing or invalid.
-        '409':
-          description: Shard identity, role or prefix conflicts.
-        '503':
-          description: Catalog or target shard unavailable.
-  /v1/cluster/placements:
-    post:
-      security:
-        - GatewayBearer: []
-      summary: Persist a tenant assignment (serve-router only).
-      description: Without target, selects the shard with the fewest assigned tenants, with stable ID ordering for ties. Existing placements are never overwritten. Poll GET /v1/cluster until state is active.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [tenant_id]
-              properties:
-                tenant_id:
-                  type: string
-                target:
-                  type: string
-      responses:
-        '202':
-          description: Assignment persisted; data-group ownership may still be pending.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ShardPlacement'
-        '401':
-          description: Router token missing or invalid.
-        '409':
-          description: Invalid tenant, no registered target, or conflicting placement.
-        '503':
-          description: Catalog unavailable.
-  /v1/cluster/moves:
-    post:
-      security:
-        - GatewayBearer: []
-      summary: Move a complete tenant to another Raft group (serve-router only).
-      description: Pauses this tenant's reads and writes until the source is drained and frozen, the target is installed and activated, and placement advances to a new routing epoch. Other tenants continue serving. Repeating an in-progress request for the same target returns its current state. Poll the catalog for completion and errors. Source management metadata must exist and be valid; migration preserves its lifecycle status and never synthesizes an active record. Missing metadata prevents export or installation after acceptance and is reported in move.error; restore or explicitly initialize source metadata with its intended lifecycle state before retrying.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [tenant_id, target]
-              properties:
-                tenant_id:
-                  type: string
-                target:
-                  type: string
-      responses:
-        '202':
-          description: Migration persisted; completes when active at target with no move.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ShardPlacement'
-        '401':
-          description: Router token missing or invalid.
-        '409':
-          description: Invalid placement, same source and target, or another unfinished move.
-        '503':
-          description: Catalog unavailable.
-  /v1/cluster/moves/{tenant_id}/cancel:
-    post:
-      security:
-        - GatewayBearer: []
-      summary: Cancel a tenant move before catalog cutover (serve-router only).
-      description: Advances the source routing epoch before resuming service. Destination cleanup resumes when its group is available. After cutover, cancellation is rejected; activation and cleanup continue retrying.
-      parameters:
-        - name: tenant_id
-          in: path
-          required: true
-          schema:
-            type: string
-      responses:
-        '202':
-          description: Cancellation persisted.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ShardPlacement'
-        '401':
-          description: Router token missing or invalid.
-        '409':
-          description: Move absent or already cut over.
-        '503':
-          description: Catalog unavailable.
-  /v1/cluster/graphs:
-    post:
-      security:
-        - GatewayBearer: []
-      summary: Enable a partitioned graph (development, protocol 5, serve-router only).
-      description: Requires the router token and protocol 5 or later on the catalog, home and selected data groups. The tenant must exist. Nonempty sources need current paged indexes and a published digest. Rebuild indexes before conversion. The maintenance-window conversion is resumable and preserves graph version and direct-commit identities. Protocol 6 on the home group enables incremental WAL ingest and replay of preserved source ingest receipts. New full_sync requests, online graph backup and restore, full lifecycle, and supernode splitting remain unsupported. Poll the tenant graph endpoint for progress.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [tenant_id, data_groups]
-              properties:
-                tenant_id:
-                  type: string
-                data_groups:
-                  type: array
-                  minItems: 2
-                  maxItems: 256
-                  uniqueItems: true
-                  items:
-                    type: string
-      responses:
-        '202':
-          description: Conversion persisted; this does not mean activation has completed.
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '409':
-          $ref: '#/components/responses/Conflict'
-        '503':
-          description: Catalog, home or target majority unavailable.
-  /v1/cluster/graphs/{tenant_id}:
-    parameters:
-      - $ref: '#/components/parameters/GraphTenantID'
-    get:
-      security:
-        - GatewayBearer: []
-      summary: Read conversion progress or the active graph descriptor.
-      description: Requires the router token. During conversion the response is the catalog placement including partition_error. After activation it is a graph descriptor including version, data_hash, generation, layout_revision, partition owners and any running move or GC. Internal root references are diagnostic data and are not accepted by public data APIs.
-      responses:
-        '200':
-          description: Strongly consistent status or descriptor.
-        '404':
-          description: Tenant placement absent.
-        '503':
-          description: Required control majority unavailable.
-  /v1/cluster/graphs/{tenant_id}/partitions/{partition_id}/move:
-    parameters:
-      - $ref: '#/components/parameters/GraphTenantID'
-      - $ref: '#/components/parameters/GraphPartitionID'
-    get:
-      security:
-        - GatewayBearer: []
-      summary: Read the graph's current partition move or null.
-      responses:
-        '200':
-          description: Current persistent move state or null.
-    post:
-      security:
-        - GatewayBearer: []
-      summary: Move a graph partition to a different registered data group.
-      description: Requires the router token. Copies pages reachable from the current and leased views while capturing new pages. Fences writes for final catch-up, validates the target incrementally and switches placement with a newer epoch. Active move status includes errors. Sustained failure before cutover triggers cancellation and source restoration. Graph version and data_hash remain unchanged. Cleanup protects in-flight reads for two minutes. Same-target repeats return the current move; one move runs per graph and GC must finish first. Historical catalog associations conservatively prevent group unregistration.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [target_group]
-              properties:
-                target_group:
-                  type: string
-      responses:
-        '202':
-          description: Current or newly started move.
-        '409':
-          $ref: '#/components/responses/Conflict'
-        '503':
-          description: Required majority unavailable; query state before retrying.
-  /v1/cluster/graphs/{tenant_id}/partitions/{partition_id}/cancel:
-    parameters:
-      - $ref: '#/components/parameters/GraphTenantID'
-      - $ref: '#/components/parameters/GraphPartitionID'
-    post:
-      security:
-        - GatewayBearer: []
-      summary: Cancel a partition move before cutover.
-      description: Requires the current move_id. Restores the source with a newer epoch and cleans the unexposed target. Cancellation after cutover is rejected.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [move_id]
-              properties:
-                move_id:
-                  type: string
-      responses:
-        '202':
-          description: Cancellation state persisted.
-        '409':
-          $ref: '#/components/responses/Conflict'
-  /v1/cluster/graphs/{tenant_id}/gc:
-    parameters:
-      - $ref: '#/components/parameters/GraphTenantID'
-    get:
-      security:
-        - GatewayBearer: []
-      summary: Read persistent graph GC state or null.
-      responses:
-        '200':
-          description: Phase and per-partition completion state, or null.
-    post:
-      security:
-        - GatewayBearer: []
-      summary: Start bounded graph garbage collection.
-      description: Requires the router token. Protects persistent read pins and prepared transactions. Collects leases and prunes historical views in bounded batches while writes continue. Writes pause during retention-boundary installation. A stalled installation is cancelled before sweeping to restore writes. Concurrent GC requests return the current operation. Migration and GC cannot overlap. The configured GC interval also triggers this operation in the background.
-      responses:
-        '202':
-          description: Current or newly started GC.
-        '409':
-          $ref: '#/components/responses/Conflict'
   /openapi.yaml:
     get:
       security: []
@@ -334,13 +51,13 @@ paths:
       summary: Report whether this process is ready to receive traffic.
       responses:
         '200':
-          description: The process, object store, and configured coordinator are ready. Raft HA additionally requires leader majority confirmation without waiting for committed application; graph operations still wait for application. Router readiness may use bounded verified active-route fallback during catalog outages.
+          description: The object store, coordinator and configured WAL service are ready.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProcessReadiness'
         '503':
-          description: The object store or configured coordinator is unavailable, or Raft cannot admit leader traffic.
+          description: A required dependency or the WAL service is unavailable.
           content:
             application/json:
               schema:
@@ -349,8 +66,8 @@ paths:
                   - $ref: '#/components/schemas/ErrorResponse'
   /v1/diagnostics:
     get:
-      summary: Report local disk, admission, replication, WAL and optional tenant task state.
-      description: Admin listener on database nodes. Local observations remain available without Raft quorum. HTTP 200 can contain degraded status. An optional X-Tenant-ID selects up to 100 local task observations. Router exposes local cache and drain observations without contacting catalog and requires the router Bearer token. Protect with the management network or gateway.
+      summary: Report process, object store, admission, WAL and optional tenant task state.
+      description: HTTP 200 may indicate degraded status. Set X-Tenant-ID to include up to 100 task observations.
       responses:
         '200':
           description: Local diagnostic observations, build identity and machine-readable problems.
@@ -363,7 +80,7 @@ paths:
     get:
       security: []
       summary: Export Prometheus metrics from the admin listener.
-      description: This endpoint has no tenant scope, remains locally readable without Raft quorum, and must be protected by the management network or gateway. Router exposes its own metrics on its listener and requires the router Bearer token; scrape each process directly rather than a load balancer.
+      description: This endpoint reports process-wide totals. Scrape each instance directly.
       responses:
         '200':
           description: Prometheus text exposition.
@@ -371,11 +88,152 @@ paths:
             text/plain:
               schema:
                 type: string
+  /v1/history:
+    get:
+      summary: List retained versions for the selected tenant, newest first.
+      description: A recorded version may still require earlier objects for replay. A zero limit returns all entries.
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 0, default: 100}}
+      responses:
+        '200':
+          description: Retained commit and snapshot metadata.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tenant_id, history]
+                properties:
+                  tenant_id: {type: string}
+                  history:
+                    type: array
+                    items:
+                      type: object
+                      required: [version]
+                      properties:
+                        version: {type: integer, format: int64}
+                        timestamp: {type: string, format: date-time}
+                        commit_id: {type: string}
+                        commit_key: {type: string}
+                        has_snapshot: {type: boolean}
+                        snapshot_key: {type: string}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /v1/graph/at:
+    get:
+      summary: Reconstruct a graph at a retained version or time.
+      description: Supply exactly one of version or at. Version zero denotes an empty graph. A timestamp selects the latest retained version recorded at or before that time. Missing or ambiguous history returns 404.
+      parameters:
+        - {name: version, in: query, schema: {type: integer, format: int64, minimum: 0}}
+        - {name: at, in: query, schema: {type: string, format: date-time}}
+      responses:
+        '200':
+          description: Reconstructed graph and version metadata.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tenant_id, version, timestamp, data_hash, snapshot]
+                properties:
+                  tenant_id: {type: string}
+                  version: {type: integer, format: int64}
+                  timestamp: {type: string, format: date-time}
+                  data_hash: {type: string}
+                  snapshot: {type: object, additionalProperties: true}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /v1/tenants/{tenant_id}/branch-at:
+    post:
+      summary: Copy a retained graph into a separate tenant with no committed data.
+      description: Requires access to both tenants. The destination has its own version sequence. Historical tenant configuration and ingest receipts are outside the graph snapshot.
+      security:
+        - GatewayBearer: []
+      parameters:
+        - $ref: '#/components/parameters/TenantID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target_tenant_id]
+              properties:
+                target_tenant_id: {type: string}
+                version: {type: integer, format: int64, minimum: 0}
+                at: {type: string, format: date-time}
+              oneOf:
+                - required: [version]
+                - required: [at]
+      responses:
+        '201':
+          description: Independent graph branch created.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  source_tenant_id: {type: string}
+                  source_version: {type: integer, format: int64}
+                  target_tenant_id: {type: string}
+                  manifest: {type: object, additionalProperties: true}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /v1/ops/dr/probe:
+    get:
+      summary: Check recoverability without replacing live data.
+      security:
+        - GatewayBearer: []
+      parameters:
+        - {name: ignore_coord_snapshots, in: query, schema: {type: boolean}}
+        - {name: max_version_lag, in: query, schema: {type: integer, format: int64, minimum: 0}}
+        - {name: max_time_lag_seconds, in: query, schema: {type: number, minimum: 0}}
+      responses:
+        '200':
+          description: Inspect healthy and the tenant details even when HTTP status is 200.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  healthy: {type: boolean}
+                  total_tenants: {type: integer}
+                  recoverable_tenants: {type: integer}
+                  rpo_version_lag_max: {type: integer, format: int64}
+                  rpo_time_lag_seconds_max: {type: number}
+                  tenants: {type: array, items: {type: object}}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /v1/ops/cost:
+    get:
+      summary: Inspect per-tenant object operations, bytes, lease contention and cache counters.
+      security:
+        - GatewayBearer: []
+      responses:
+        '200':
+          description: Process counters since startup. No monetary pricing is applied.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  generated_at: {type: string, format: date-time}
+                  totals: {type: object}
+                  tenants: {type: array, items: {type: object}}
+                  thrashing_tenants: {type: array, items: {type: string}}
+                  block_cache: {type: object}
+                  write_cache: {type: object}
   /v1/commits:
     post:
       summary: Apply an atomic direct mutation commit.
       description: |
-        Partitioned commits that exceed the planning budget return 422 with `mutation_budget_exceeded` and publish no graph version. With home Raft protocol 13, the same idempotency key and body can be planned again after the graph version advances. A repeated request at the same version returns the saved budget result. If the request supplied `expected_version`, that check still applies.
+        Set idempotency_key in the request body and reuse the same key and payload for retries. Use expected_version to require a particular published version.
       parameters:
         - name: write_queue_timeout_ms
           in: query
@@ -426,13 +284,9 @@ paths:
     post:
       summary: Apply a collector batch with idempotency and partial failure reporting. Synchronous WAL returns durable 202 acceptance.
       description: |
-        Partitioned ingest requires Raft protocol 6 or later on the home group. The home group majority-persists the full normalized batch in an acceptance queue independently of the active graph transaction. WAL mode returns 202 with durability=raft_majority and a router-independent status_url. Batches execute individually in tenant acceptance order. Version checks and preconditions are evaluated during execution, and accepted_at conditions retain the original timestamp. The graph decision stores the terminal ingest result until queue completion. Direct mode waits on the same durable queue. Retrying a preserved source receipt returns its original outcome and status URL after conversion. New full_sync requests return 501 before entering the queue. Other partition transaction budgets apply.
+        Direct mode waits for a terminal result. In WAL mode with sync durability, the writer persists a batch on object storage before returning HTTP 202. Poll status_url or send Prefer with wait=committed. An accepted batch may still fail during execution.
 
-        Protocol 7 can apply a configured retention period to new partitioned batches after they reach a terminal state. Protocol 13 also supports configured retention for new ordinary Raft HA WAL batches, including tenant-sharded deployments. Use the full status_url, including its accepted_lsn and accepted_epoch query parameters when present. Once an expired receipt has been removed, a retry can be accepted as a new batch.
-
-        When an accepted partitioned batch exceeds its planning budget, its terminal result has `error_code=mutation_budget_exceeded`. The batch remains queryable under its original acceptance identity, subsequent batches can proceed, and a synchronous wait returns 422 with the result in the error detail.
-
-        A local WAL flush containing at least two non-atomic mutation candidates with present and identical `expected_version` values forms a CAS cohort. The writer compares the expected version and all request preconditions once against the common flush baseline. Each request retains an independent result; changed requests receive consecutive logical versions in that writer's WAL order, while the changed cohort uses one copy-on-write apply, one commit segment, and one candidate manifest.
+        A WAL flush containing at least two non-atomic mutation candidates with present and identical `expected_version` values forms a CAS cohort. The writer compares the expected version and all request preconditions once against the common flush baseline. Each request retains an independent result; changed requests receive consecutive logical versions in that writer's WAL order, while the changed cohort uses one copy-on-write apply, one commit segment, and one candidate manifest.
 
         A stale cohort gives every member a `409` `version_conflict` result and publishes no graph version. A request-local precondition failure only fails that request; other accepted cohort members may still publish. Requests without `expected_version` and without preconditions remain on the ordinary fast batch path. Contiguous requests with different expected versions form separate WAL-order groups; a single CAS request, an atomic request, or a no-`expected_version` request with preconditions is an isolation barrier.
       parameters:
@@ -442,7 +296,7 @@ paths:
           schema:
             type: string
             enum: [wait=committed]
-          description: In WAL mode, wait for a terminal ingest result instead of returning after durable local takeover. Caller cancellation or deadline ends the wait with a request error; WAL service failure or forced shutdown ends it with a storage error. These wait errors do not revoke durable acceptance. Retain Location to check status after recovery, or retry with the same batch identity. Clients may omit this preference and poll the 202 status_url instead.
+          description: In WAL mode, wait for a terminal ingest result instead of returning after WAL acceptance. Caller cancellation or deadline ends the wait with a request error; WAL service failure or forced shutdown ends it with a storage error. These wait errors do not revoke durable acceptance. Retain Location to check status after recovery, or retry with the same batch identity. Clients may omit this preference and poll the 202 status_url instead.
       requestBody:
         required: true
         content:
@@ -475,7 +329,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/IngestResult'
         '202':
-          description: Batch durably accepted. Standalone WAL uses its configured local durability barrier; Raft HA majority-persists the logical acceptance and returns durability=raft_majority. Status is available through the cluster leader.
+          description: Batch accepted for asynchronous execution. Check durability and use status_url to follow progress.
           headers:
             Location:
               schema:
@@ -488,7 +342,7 @@ paths:
         '400':
           $ref: '#/components/responses/BadRequest'
         '404':
-          description: The original partitioned receipt was reclaimed before the synchronous waiter could read it.
+          description: The original receipt was reclaimed before the synchronous waiter could read it.
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
         '409':
@@ -520,16 +374,6 @@ paths:
           required: true
           schema:
             type: string
-        - name: accepted_lsn
-          in: query
-          description: Binds the status lookup to the original Raft WAL acceptance when a batch ID is reused.
-          schema:
-            type: integer
-        - name: accepted_epoch
-          in: query
-          description: Original tenant routing epoch for a managed WAL acceptance. Use it with accepted_lsn when both are present in the returned status_url.
-          schema:
-            type: integer
       responses:
         '200':
           description: Active or finalized batch status.
@@ -542,7 +386,7 @@ paths:
   /v1/ingest/writers/{writer_id}/{source}/{collector_id}/{batch_id}:
     get:
       summary: Retired writer-routed batch status
-      description: Local disk deployments use /v1/ingest/batches/{source}/{collector_id}/{batch_id}.
+      description: Use /v1/ingest/batches/{source}/{collector_id}/{batch_id}.
       deprecated: true
       parameters:
         - {name: writer_id, in: path, required: true, schema: {type: string}}
@@ -551,7 +395,7 @@ paths:
         - {name: batch_id, in: path, required: true, schema: {type: string}}
       responses:
         '501':
-          description: Writer routing is unsupported in the local disk edition.
+          description: Writer routing is unsupported. Follow status_url from the acceptance response.
 
   /v1/imports:
     post:
@@ -881,7 +725,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/GraphQLResponse'
         '503':
-          $ref: '#/components/responses/RaftReadUnavailable'
+          $ref: '#/components/responses/ReadUnavailable'
   /v1/query/gql:
     post:
       deprecated: true
@@ -1113,7 +957,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/TenantUsage'
         '503':
-          $ref: '#/components/responses/RaftReadUnavailable'
+          $ref: '#/components/responses/ReadUnavailable'
   /v1/tenants/{tenant_id}:
     get:
       summary: Get tenant status and metadata.
@@ -2044,6 +1888,7 @@ paths:
   /v1/tasks/{task_id}:
     get:
       summary: Get a unified operational task.
+      description: An overwrite restore can be polled by task ID while the tenant is being reinitialized. Graph reads remain gated until the tenant is active.
       parameters:
         - name: task_id
           in: path
@@ -2110,28 +1955,13 @@ components:
     GatewayBearer:
       type: http
       scheme: bearer
-      bearerFormat: JWT
-      description: Identity credential validated by the trusted gateway; GGraphDB does not validate this token directly.
+      description: A gateway can authenticate callers and set the tenant scope. When configured, GGraphDB checks static bearer tokens using GRAPHDB_AUTH_TOKEN and GRAPHDB_ADMIN_TOKEN.
     TenantHeader:
       type: apiKey
       in: header
       name: X-Tenant-ID
-      description: Tenant routing metadata injected by a trusted gateway; this header is not proof of identity. When present, lifecycle paths and create/clone targets must match it, and restore backup sources must belong to that tenant. A private platform restore without this header must explicitly declare source_tenant_id for cross-tenant migration; otherwise the source must match the target. The gateway must authenticate and isolate access independently.
+      description: A trusted gateway can set the tenant scope after authenticating the caller. The header alone does not prove identity. When present, lifecycle paths and create/clone targets must match it, and restore backup sources must belong to that tenant. A private platform restore without this header must explicitly declare source_tenant_id for cross-tenant migration. Otherwise the source must match the target. The gateway must authenticate and isolate access independently.
   parameters:
-    GraphTenantID:
-      name: tenant_id
-      in: path
-      required: true
-      schema:
-        type: string
-    GraphPartitionID:
-      name: partition_id
-      in: path
-      required: true
-      schema:
-        type: integer
-        minimum: 0
-        maximum: 255
     TenantListLimit:
       name: limit
       in: query
@@ -2259,7 +2089,7 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
     ReaderNotFresh:
-      description: The reader cannot satisfy the requested minimum version, or Raft is temporarily unable to serve the read.
+      description: The reader cannot yet satisfy the requested minimum version.
       headers:
         Retry-After:
           schema:
@@ -2269,8 +2099,8 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
-    RaftReadUnavailable:
-      description: Raft cannot serve the read, or maintenance interrupted the read before its response began. The response carries the raft_unavailable code.
+    ReadUnavailable:
+      description: The requested read is temporarily unavailable.
       headers:
         Retry-After:
           schema:
@@ -2310,7 +2140,7 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
     CoordinatorUnavailable:
-      description: The local storage or recovery state does not permit the operation. Check service readiness and disk health.
+      description: The storage or recovery state does not permit the operation. Check readiness and object store health.
       headers:
         Retry-After:
           schema:
@@ -2321,94 +2151,13 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
   schemas:
-    DataShard:
-      type: object
-      required: [id, cluster_id, peers]
-      properties:
-        id:
-          type: string
-        cluster_id:
-          type: string
-        peers:
-          type: object
-          minProperties: 3
-          description: Positive node IDs mapped to distinct private HTTP origins.
-          additionalProperties:
-            type: string
-            format: uri
-    ShardPlacement:
-      type: object
-      required: [tenant_id, shard_id, epoch, state]
-      properties:
-        mode:
-          type: string
-          enum: [partitioned]
-          description: Absent for ordinary single-group tenants.
-        graph_groups:
-          type: array
-          items:
-            type: string
-        partition_error:
-          type: string
-          description: Last conversion error; the coordinator retries the durable conversion.
-        tenant_id:
-          type: string
-        shard_id:
-          type: string
-        epoch:
-          type: integer
-          format: int64
-          minimum: 1
-        state:
-          type: string
-          enum: [assigning, active, moving, activating, cancelling, partitioning]
-        move:
-          type: object
-          required: [id, source, target, epoch, phase]
-          properties:
-            id:
-              type: string
-            source:
-              type: string
-            target:
-              type: string
-            epoch:
-              type: integer
-              format: int64
-            phase:
-              type: string
-              enum: [copy, activate, cleanup, cancel, discard]
-            error:
-              type: string
-              description: Last attempt's error; the coordinator retries until progress or explicit cancellation.
-    ShardCatalog:
-      type: object
-      required: [version, shards, tenants]
-      properties:
-        total:
-          type: integer
-          description: Matching placement count, present in paged mode.
-        next_cursor:
-          type: string
-          description: Last returned tenant ID if more placements remain.
-        version:
-          type: integer
-          format: int64
-        shards:
-          type: object
-          additionalProperties:
-            $ref: '#/components/schemas/DataShard'
-        tenants:
-          type: object
-          additionalProperties:
-            $ref: '#/components/schemas/ShardPlacement'
     CoordinatorStatus:
       type: object
       required: [backend, available, schema_version, tenants, outbox_backlog, derived_backlog, max_legacy_mirror_lag, checked_at]
       properties:
         backend:
           type: string
-          enum: [local]
+          enum: [local, s3cas, coord]
         available:
           type: boolean
         schema_version:
@@ -2453,22 +2202,6 @@ components:
           $ref: '#/components/schemas/CoordinatorStatus'
         build:
           $ref: '#/components/schemas/BuildInfo'
-        raft:
-          type: object
-          description: Present only in Raft HA. Liveness does not imply leader readiness.
-          properties:
-            node_id:
-              type: integer
-            leader_id:
-              type: integer
-            applied_index:
-              type: integer
-            ready:
-              type: boolean
-            error:
-              type: string
-            snapshot_error:
-              type: string
     ProcessReadiness:
       type: object
       required: [status, mode, coordination, object_store, build]
@@ -3202,14 +2935,14 @@ components:
             $ref: '#/components/schemas/Conflict'
         details_truncated:
           type: boolean
-          description: The partitioned ingest receipt omitted some oversized failure or conflict details. Counts and error codes still describe the complete batch.
+          description: The ingest receipt omitted some oversized failure or conflict details. Counts and error codes still describe the complete batch.
     IngestAccepted:
       type: object
       required: [writer_id, source, collector_id, batch_id, state, durability, accepted_at, estimated_flush_at, status_url]
       properties:
         writer_id:
           type: string
-          description: Stable GRAPHDB_INSTANCE_ID of the standalone WAL owner, or the stable cluster writer ID in Raft HA.
+          description: Identifier of the accepting WAL writer.
         source:
           type: string
         collector_id:
@@ -3221,23 +2954,17 @@ components:
           enum: [accepted, committed, failed]
         durability:
           type: string
-          enum: [durable, memory, raft_majority]
-        generation:
-          type: integer
-          description: Tenant incarnation in Raft HA; pair later min_version reads with this generation.
-        accepted_lsn:
-          type: integer
-          description: Raft log index for HA acceptance.
+          enum: [durable, memory]
         accepted_at:
           type: string
           format: date-time
         estimated_flush_at:
           type: string
           format: date-time
-          description: Earliest estimated flush eligibility, not a visibility deadline. For partitioned graphs this equals accepted_at because the worker does not wait for the local WAL batching interval.
+          description: Earliest estimated flush eligibility. Visibility may follow later.
         status_url:
           type: string
-          description: 'Local batch status resource: /v1/ingest/batches/{source}/{collector_id}/{batch_id}.'
+          description: 'Batch status resource: /v1/ingest/batches/{source}/{collector_id}/{batch_id}.'
     IngestBatchStatus:
       type: object
       required: [tenant_id, source, collector_id, batch_id, state, durability]
@@ -3255,7 +2982,7 @@ components:
           enum: [accepted, prepared, published, retrying, committed, failed]
         durability:
           type: string
-          enum: [durable, memory, raft_majority]
+          enum: [durable, memory]
         accepted_lsn:
           type: integer
         accepted_at:
@@ -3270,13 +2997,13 @@ components:
         receipt_expires_at:
           type: string
           format: date-time
-          description: Earliest reclamation time for a terminal Raft WAL receipt with retention enabled.
+          description: Earliest reclamation time for a terminal WAL receipt with retention enabled.
         status_url:
           type: string
           description: Optional local batch status resource. Clients must retain the status_url from the 202 response or Location header because a finalized status response may omit this convenience field.
         writer_id:
           type: string
-          description: Stable GRAPHDB_INSTANCE_ID of the WAL owner, when this batch was accepted through WAL.
+          description: Identifier of the accepting WAL writer.
         last_error:
           type: string
         recovery_pending:
@@ -4285,6 +4012,12 @@ components:
           properties:
             keep_snapshots:
               type: integer
+            retain_history_window_seconds:
+              type: integer
+              format: int64
+              minimum: 0
+              maximum: 9223372036
+              description: Retain the snapshot anchor and subsequent history for this window during GC. Cannot restore already collected objects.
             deadletter_max_age_seconds:
               type: integer
             task_max_age_seconds:
@@ -4678,6 +4411,12 @@ components:
               type: integer
             keep_snapshots:
               type: integer
+            retain_history_window_seconds:
+              type: integer
+              format: int64
+              minimum: 0
+              maximum: 9223372036
+              description: Retain the snapshot anchor and subsequent history for this window during GC. Cannot restore already collected objects.
             deadletter_max_age_seconds:
               type: integer
             task_max_age_seconds:

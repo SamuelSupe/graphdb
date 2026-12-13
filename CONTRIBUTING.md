@@ -1,51 +1,15 @@
-# Contributing
+# Contributing to GGraphDB 3.x
 
-Keep changes small, tenant-safe, and compatible with the published object
-layout. Do not commit generated graph state, credentials, capacity runs, or
-customer data.
+Use the `3.0` branch and the Go module `github.com/SamuelSupe/graphdb/v3` for object-storage changes. Keep the `/v1` HTTP contract, SDK examples and [OpenAPI](docs/openapi.yaml) aligned. See [version boundaries](docs/naming-and-compatibility.md) before changing persisted data.
 
-`main` documents the GGraphDB 2.4.0 release: one process owns local disk; object storage holds
-snapshot backups. Optional Raft uses independent replica directories and tenant-sharded
-groups; its protocol and upgrade contracts are separate. The release version is recorded in `VERSION`; HTTP `/v1`, the
-Go module `/v2`, and the persisted format are separate version identifiers.
-Standalone 2.2 retains the 2.0/2.1 data format. A fresh directory is required for a new
-installation or replacement of 1.x; stop the old process before reusing an
-existing 2.0/2.1 directory. There is no 1.x migration. See
-[version boundaries](docs/naming-and-compatibility.md).
-
-Before submitting a change:
+Build and test on Linux with Go 1.27.3, Node 24 and Python 3. Use OrbStack on macOS. The console tests rely on lossless JSON handling in Node 24. Keep generated state, test credentials, profiling data and customer data outside version control.
 
 ```sh
-gofmt -w <changed-go-files>
-go test -mod=readonly ./...
-go vet -mod=readonly ./...
-go test -mod=readonly -race ./...
-python3 -m unittest discover -s sdk/python/tests -p 'test_*.py'
-node --test internal/adminui/console_test.mjs
+RELEASE_GATE_VERIFY_ONLY=1 scripts/release_gate.sh
 ```
 
-The management console sources in `internal/adminui/static/` are embedded in the
-Go binary. No frontend build is needed; rebuild/restart after edits and validate
-affected pages and interactions in native Chrome. See [console setup](docs/management-ui.md).
+Verification-only mode runs workspace checks, version checks, module verification, build, vet, both Go suites, console tests, Python tooling and SDK tests. S3-backed backup tests require the test variables in the [release checklist](docs/release-checklist.md). The Python live-server tests run during the integration phase.
 
-GitLab release builds use the current local disk/WAL release gate. Historical
-PostgreSQL coordination, CAS soak and 1.x rollback jobs have been retired with
-their removed backend/scripts. UI boundary checks also run in both CI workflows.
+Use a disposable S3-compatible bucket for integration. Include a regression at the observable boundary of each fix. For write changes check publication, idempotent retry and restart. For lifecycle changes check interrupted work, historical retention and tenant isolation. For console changes exercise the affected flows in Chrome.
 
-Release candidates use OrbStack/Docker with a Linux local data volume:
-
-```sh
-scripts/release_gate.sh
-GRAPHDB_GATE_SOAK=1 RELEASE_GATE_SKIP_STATIC=1 scripts/release_gate.sh
-```
-
-See [local disk validation](docs/local-disk.md) for the reproducible performance
-comparison. Historical release evidence does not certify a new candidate.
-The [release checklist](docs/release-checklist.md) distinguishes default gates
-from the historical 2.1.2 endurance-test waiver; 2.3.0 passed without a waiver,
-and skipped checks are not passes.
-
-Update OpenAPI, SDK types, error codes, both English and Chinese user
-documentation, and `CHANGELOG.md` when the public contract changes. A new
-persisted field or object must document its layout version, upgrade behavior,
-rollback behavior, and reachability/GC rules.
+The [release checklist](docs/release-checklist.md) describes the extended gate, packaging and GitHub verification.
