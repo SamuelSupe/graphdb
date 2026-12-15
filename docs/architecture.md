@@ -1,6 +1,6 @@
-# GGraphDB 3.2.0 对象存储架构
+# GGraphDB 3.2.1 对象存储架构
 
-适用于 **GGraphDB 3.2.0**（Go Module `github.com/SamuelSupe/graphdb/v3`，HTTP API 路径保持 `/v1`）。
+适用于 **GGraphDB 3.2.1**（Go Module `github.com/SamuelSupe/graphdb/v3`，HTTP API 路径保持 `/v1`）。
 
 [English](architecture.en.md) · [3.2 验证与性能对照](architecture-3.2-validation.zh-CN.md) · [部署指南](user/release-deployment.zh-CN.md) · [生产模板](../deploy/production/README.md)
 
@@ -11,6 +11,8 @@
 | `s3cas`（默认） | 对象存储条件写控制清单发布及租约 | 无协调器数据卷 |
 | `embedded` | 单实例持有内嵌协调器，不能与独立只读实例配合使用 | 本地协调目录需要持久化 |
 | `remote` | 独立协调服务处理租约、条件更新与变更通知 | 每个 Raft 成员需要独立持久目录 |
+
+`embedded` 和 `remote` 模式的协调器快照按未压缩大小计算，上限为 256 MiB。超限时，协调器拒绝生成无法恢复的快照并保留恢复所需的日志。此时应监测日志占用，减少协调器中的活跃元数据，再确认新快照已成功生成。此限制不适用于图数据快照。
 
 以下图和条件写过程以 `s3cas` 模式为例。
 
@@ -85,6 +87,7 @@ flowchart LR
   - 已完成批次通过 `checkpoint.wal` 折叠活跃记录，并调用 `DeleteBatch` 批量回收旧 WAL 段对象。
 - **崩溃重放与孤儿流自动接管（`internal/storage/ingest_wal_orphan.go`）**：
   - 固定 `GRAPHDB_INSTANCE_ID` 的节点重启时，在检查点探测和未完成段重放期间持续续租。打开失败时释放持有的租约，进入可写状态前再次核对租约。
+  - `s3cas` 模式下，续租响应丢失后若下次条件写冲突，写入节点仅在远端内容与上次未确认的续租请求完全一致、且本地和远端租期都有效时，才用新的 ETag 再尝试一次条件写。任一 WAL 分片失去租约时，空闲节点也会报告未就绪。明确的租约丢失返回可重试的 `409 lease_held`，对象存储不可用返回 `503 object_store_unavailable`。已受理的请求应先按 `Location` 查询状态，重试时保持批次标识和内容不变。
   - 无状态临时容器崩溃且其流 `lease.json` 过期后，其他存活 Writer 的维护循环会自动通过 `RecoverOrphanWriterWALs` CAS 接管孤儿流、按幂等回执去重重放未提交批次，并在排空后清理孤儿流对象。
 
 启用独立 WAL 受理窗口时，`graphdb_admission_per_tenant_limit{pool="write"}` 表示普通写入上限。
@@ -107,8 +110,10 @@ flowchart LR
 
 - 依赖历史读取前，通过租户配置中的 `maintenance.retain_history_window_seconds` 设置保留窗口。GC 和显式提交清理会保留窗口起点及之前最近的基准快照和重放所需的提交。若缺少基准快照，必须保留从空图开始的重放链。读取保留配置出错时停止清理。
 - `GET /v1/history` 列出保留的版本元数据。`GET /v1/graph/at` 接受 `version` 或 RFC 3339 时间 `at`。有提交记录时优先使用其创建时间，只剩快照时可能只能使用对象时间。缺失或有歧义的记录可能无法重放。按时间读取会核对解析出的提交标识和时间，避免同名租户重建后误读同一版本号。
-- `POST /v1/tenants/{tenant_id}/branch-at` 将历史图写入独立租户。分支不会回退源租户，也不提供历史管理配置的完整还原。
+- `POST /v1/tenants/{tenant_id}/branch-at` 将历史图写入新租户。源租户须已完成初始化且未删除，选择版本 0 会创建空分支。分支保留源版本对内置关系类型的删除，不会回退源租户，也不提供历史管理配置的完整还原。
+- 目标租户已存在时，即使版本为 0，也会返回 HTTP 409。创建中断后，如果目标仍处于 `initializing` 状态，可以用相同源租户、相同版本和相同图内容重试。完成前目标不接受其他写入。已受理的本地 WAL 写入会在检查目标是否可用前完成。
 - `GET /v1/ops/cost` 返回进程内累计对象操作量、字节数、缓存和租约争用数据。费用需自行按服务商单价计算。`GET /v1/ops/dr/probe` 应同时核对 `healthy` 和各租户的恢复差距。演练时把 `graphdb coord rebuild-from-s3` 指向隔离目录，使用新读节点核对图数据。
+- `GET /v1/tenant-usage` 按对象统计用量。上次样本至少包含 1000 个对象时，缓存有效期过半后再次访问即可触发后台刷新。缓存过期时，HTTP 请求最多等待刷新 1 分钟，超时后返回标有 `stale`、`stale_reason` 和 `cache_age_ms` 的旧样本，并尝试在后台更新。首次统计和禁用缓存时仍需等待完整扫描。
 
 ## 6. 模块职责
 
@@ -122,13 +127,15 @@ flowchart LR
 | `internal/graph` / `internal/query` | 属性图数据模型、来源治理、JSON DSL 与 GraphQL 查询规划执行 |
 | `internal/httpapi` / `internal/adminui` | `/v1` HTTP API、读写准入背压、诊断指标与内嵌双语管理控制台 |
 | `internal/backupstore` | 跨桶／跨区域逻辑快照备份与无本地持久盘流式恢复 |
-| `sdk/go` / `sdk/python` | Go 与 Python 官方客户端 SDK（3.2.0） |
+| `sdk/go` / `sdk/python` | Go 与 Python 官方客户端 SDK（3.2.1） |
 
 ## 7. 3.2 写入、读取与资源预算
 
 ### WAL 的恢复边界
 
 每个流同时只处理一个检查点。写循环冻结存活记录引用和段截止位置，后台任务排序、编码、条件发布并每批最多回收 256 个旧段。每批回收前检查租约。并发追加与终态标记保留在新尾部，直到后续检查点覆盖。新追加仍须满足原有持久化、租约和容量要求。空间耗尽时可能等待回收。
+
+接管孤立的 WAL 流时，写入节点会补齐已准备请求缺失的批次回执或幂等键回执，写入终态后再推进检查点。检查点写入失败时，下一次接管可以直接清理已完成的记录。同一批次的多次尝试按受理时间判断先后，避免迟到的接管覆盖更新的状态。旧记录缺少受理时间时按完成时间比较。
 
 在 embedded 和 remote 模式下，协调层 CAS 成功后还要写入按修订号命名的检查点归档。只有成功后才允许删除覆盖范围内的旧段。归档失败保留旧段及新修订号，以供下一次折叠重试。其他控制对象继续按原策略归档。影子恢复探针将当前检查点与模拟重建结果按 SHA-256 比较，报告 `wal_checkpoints_checked` 和 `wal_checkpoints_unconfirmed`。后者非零时健康检查降级。并发发布也可能短暂触发警告，应在写入稳定后复测。这项检查不逐条验证所有请求、回执或对象，完整容灾仍需实际恢复演练。
 

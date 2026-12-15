@@ -1,4 +1,4 @@
-# GGraphDB 3.2.0 object-storage architecture
+# GGraphDB 3.2.1 object-storage architecture
 
 [中文](architecture.md) · [Deployment](user/release-deployment.md) · [OpenAPI](openapi.yaml)
 
@@ -10,6 +10,8 @@ The durable data plane consists of immutable graph commits, snapshots, derived P
 | `embedded` | A single process owns the coordinator | Keep the local coordinator directory persistent |
 | `remote` | Separate coordinator processes handle leases, compare-and-swap and watches | Each Raft member needs an independent durable directory |
 
+In `embedded` and `remote` modes, the coordinator limits its uncompressed snapshot to 256 MiB. If the snapshot would exceed this limit, the coordinator rejects it and retains the logs required for recovery. Monitor log growth, reduce live coordination metadata and verify that a new snapshot succeeds. This limit does not apply to graph snapshots.
+
 Keep the bucket, prefix, coordinator identity and mode stable on restart. The [production templates](../deploy/production/README.md) show the embedded and three-member remote layouts. A `reader` uses shared S3 conditional coordination or the remote service. The in-memory backend is temporary.
 
 ## Write visibility
@@ -18,6 +20,8 @@ Keep the bucket, prefix, coordinator identity and mode stable on restart. The [p
 2. `POST /v1/commits` writes the immutable data, then publishes the manifest. An unreferenced object alone cannot establish that the write succeeded.
 3. `POST /v1/ingest/batches` uses `direct` by default. In `wal` mode, `sync` durability allows an HTTP 202 response after the immutable WAL segment has been persisted. Poll the returned status URL or send `Prefer: wait=committed` for a published result. Check item failures separately.
 4. `GRAPHDB_INGEST_WAL_SHARDS` defaults to one. Keep the shard count and configured writer IDs stable across upgrades. The WAL stream lease is renewed during checkpoint discovery and replay. A failed open releases its lease. Competing writers must wait for an active lease to expire or be released.
+
+In `s3cas` mode, a lost renewal response may cause a conditional write conflict on the next renewal. The writer retries once with the new ETag only if the stored bytes match its unconfirmed request and both lease deadlines are still valid. An idle writer also reports itself unready when any WAL shard loses its lease. A confirmed lease loss returns `409 lease_held` and an unavailable object store returns `503 object_store_unavailable`. For accepted requests, check the status at `Location` before retrying with the same batch identity and content.
 
 With both limits unset, the server admits up to two WAL requests per tenant alongside one regular write. [Explicit limits](user/release-deployment.md) can preserve the shared gate. The separate window narrows to one under pressure. It tracks accepted work until a terminal record, including recovered batches. The backlog threshold is the smaller of 32 batches and the flush request limit. The backlog signal clears at half that threshold. Stalled commits, queue or maintenance pressure, a large pending index delta, a required rebuild or storage backpressure can also narrow the window. A request waiting for this window holds no global slot. Flush and retry workers remain independent.
 
@@ -37,12 +41,15 @@ Configure `maintenance.retain_history_window_seconds` in the tenant configuratio
 
 `GET /v1/history` lists retained metadata. `GET /v1/graph/at` takes exactly one of `version` or RFC 3339 `at`. The service uses the selected manifest and checks referenced commits. Missing data or conflicting historical candidates can make replay unavailable. A retained commit supplies its timestamp. If only a snapshot survives, its storage timestamp may be the only remaining time reference.
 
-`POST /v1/tenants/{tenant_id}/branch-at` creates an independent graph under an unused tenant ID. It does not restore previous administrative state or move the source head. Use separate backups for operational recovery.
+`POST /v1/tenants/{tenant_id}/branch-at` creates an independent graph under an unused tenant ID. The source must have finished initialization and must not be deleted. Version zero creates an empty branch. A branch preserves the selected version's deletions of standard relation types. It does not restore previous administrative state or move the source head. Use separate backups for operational recovery.
+
+Accepted local WAL writes drain before the destination check. An existing destination returns HTTP 409 even at version zero. If creation stops while the destination is still `initializing`, retry with the same source tenant, version and graph contents. Other writes remain blocked until the branch is active.
 
 ## Operations
 
 - `GET /v1/readiness` reports object-store availability, coordination and WAL recovery. Check pending batches before a planned upgrade.
 - `GET /v1/ops/cost` reports per-process object operations, bytes, cache metrics and lease contention. Apply your own provider prices if needed.
+- `GET /v1/tenant-usage` counts stored objects. For samples with at least 1,000 objects, a request after half the cache lifetime can start a background refresh. After expiry, the HTTP request waits up to one minute for a refresh. On timeout it can return the earlier sample marked with `stale`, `stale_reason` and `cache_age_ms` while a background refresh runs. Cold or uncached requests still require a complete scan.
 - `GET /v1/ops/dr/probe` evaluates recoverability. Inspect `healthy` and per-tenant lag even on HTTP 200. Rehearse `graphdb coord rebuild-from-s3` against an isolated recovery directory, then verify graph data with a fresh reader before cutover. Archive lag can affect the recovery point.
 
 For the earlier local-disk architecture, see the [2.x architecture on main](https://github.com/SamuelSupe/graphdb/blob/main/docs/architecture.en.md).
@@ -50,6 +57,8 @@ For the earlier local-disk architecture, see the [2.x architecture on main](http
 ## 3.2 recovery, reads and resource limits
 
 ### Checkpoint publication
+
+When a writer takes over an orphaned WAL stream, it repairs missing paired receipts for prepared requests and records terminal results before advancing the checkpoint. A checkpoint retry can then finish cleanup without replaying completed requests. For attempts with recorded acceptance times, a delayed recovery cannot replace the status of a newer attempt for the same batch. Older records without a start time use completion time.
 
 Each stream freezes one immutable prefix at a time. A worker sorts and encodes live records, conditionally publishes the checkpoint and retires at most 256 segments per delete batch, rechecking the lease between batches. New appends, including terminal markers, remain in the newer tail. Capacity pressure can still require a wait for space.
 

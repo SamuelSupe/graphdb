@@ -203,17 +203,18 @@ type walPendingStateEnvelope struct {
 }
 
 type ingestPending struct {
-	envelope         walIngestEnvelope
-	acceptedLSN      uint64
-	acceptedSequence uint64
-	estimated        time.Time
-	bytes            int64
-	state            string
-	result           IngestResult
-	err              error
-	finishedAt       time.Time
-	done             chan struct{}
-	completedOnce    sync.Once
+	envelope             walIngestEnvelope
+	acceptedLSN          uint64
+	acceptedSequence     uint64
+	estimated            time.Time
+	bytes                int64
+	state                string
+	result               IngestResult
+	err                  error
+	finishedAt           time.Time
+	done                 chan struct{}
+	completedOnce        sync.Once
+	suppressFailureCache bool // defer to the durable attempt ordering
 
 	lastFlushSpan  trace.SpanContext
 	lastFlushPhase string
@@ -231,11 +232,12 @@ type ingestAcceptFlight struct {
 }
 
 type IngestService struct {
-	orphanScanMu sync.Mutex
-	orphanScan   *orphanScanResult
-	store        IngestStore
-	wal          *IngestWAL
-	config       IngestServiceConfig
+	orphanScanMu      sync.Mutex
+	orphanScan        *orphanScanResult
+	orphanStatusShard func(string) *IngestService
+	store             IngestStore
+	wal               *IngestWAL
+	config            IngestServiceConfig
 
 	mu                sync.RWMutex
 	loadByTenant      map[string]walTenantLoad
@@ -334,7 +336,11 @@ func OpenIngestService(store IngestStore, config IngestServiceConfig) (*IngestSe
 		return nil, err
 	}
 	prepared := 0
+	_, durableAttempts := store.(ingestAttemptFailureStore)
 	for _, pending := range recovered {
+		// A newer orphan attempt may have finished before this writer
+		// crashed, leaving only the older request in the local WAL.
+		pending.suppressFailureCache = durableAttempts
 		if pending.envelope.Prepared != nil {
 			prepared++
 		}

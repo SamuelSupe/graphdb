@@ -89,16 +89,23 @@ func TestCommitTailMaintenanceHintRetriesBusyAdmission(t *testing.T) {
 	runner.runMaintenanceHint(ctx, hint)
 	release()
 
-	select {
-	case <-wake:
-	case <-ctx.Done():
-		t.Fatal("busy compaction dropped the WAL recovery hint")
+	// The first pass can also queue an index rebuild. It may hold the same
+	// admission slot across multiple retries after we release it.
+	for {
+		select {
+		case <-wake:
+		case <-ctx.Done():
+			t.Fatal("busy compaction dropped the WAL recovery hint")
+		}
+		hint, ok = store.TakeMaintenanceHint()
+		if !ok || hint.TenantID != tenant || hint.Reason != storage.MaintenanceCommitTail {
+			t.Fatalf("unexpected retried hint: %+v", hint)
+		}
+		runner.runMaintenanceHint(ctx, hint)
+		if probe.wakes != 0 {
+			break
+		}
 	}
-	hint, ok = store.TakeMaintenanceHint()
-	if !ok || hint.TenantID != tenant || hint.Reason != storage.MaintenanceCommitTail {
-		t.Fatalf("unexpected retried hint: %+v", hint)
-	}
-	runner.runMaintenanceHint(ctx, hint)
 	manifest, err := store.CurrentManifest(ctx, tenant)
 	if err != nil || manifest.SnapshotVersion != initial.Version || probe.wakes != 1 {
 		t.Fatalf("WAL recovery after busy admission: manifest=%+v wakes=%d err=%v", manifest, probe.wakes, err)

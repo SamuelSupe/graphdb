@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -185,6 +187,89 @@ func TestHTTPIngestWALBatchIdentityConflictUsesStableErrorCode(t *testing.T) {
 	}
 }
 
+type walSegmentFailureStore struct {
+	storage.ObjectStore
+	active          atomic.Bool
+	cause           error
+	failAfterAccept bool
+}
+
+func (s *walSegmentFailureStore) PutConditional(ctx context.Context, key string, data []byte, cond storage.PutCondition) (storage.ObjectMeta, error) {
+	if strings.Contains(key, "/segments/") {
+		if s.active.Load() {
+			return storage.ObjectMeta{}, fmt.Errorf("%w: private-backend/%s", s.cause, key)
+		}
+		if s.failAfterAccept {
+			s.active.Store(true)
+		}
+	}
+	return s.ObjectStore.PutConditional(ctx, key, data, cond)
+}
+
+func TestHTTPIngestWALRuntimeFailures(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		cause     error
+		status    int
+		code      ErrorCode
+		retryable bool
+	}{
+		{"lost_lease", storage.ErrLeaseHeld, http.StatusConflict, ErrorCodeLeaseHeld, true},
+		{"storage_outage", storage.ErrObjectStoreUnavailable, http.StatusServiceUnavailable, ErrorCodeObjectStoreUnavailable, true},
+		{"corrupt", storage.ErrIngestWALCorrupt, http.StatusInternalServerError, ErrorCodeInternal, false},
+		{"unknown", errors.New("unknown WAL error"), http.StatusInternalServerError, ErrorCodeInternal, false},
+	} {
+		for _, phase := range []string{"accept", "prepare", "finalize"} {
+			t.Run(tt.name+"/"+phase, func(t *testing.T) {
+				store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+				defer store.StopBackground()
+				objects := &walSegmentFailureStore{
+					ObjectStore: storage.NewMemoryStore(), cause: tt.cause, failAfterAccept: phase == "prepare",
+				}
+				cfg := storage.DefaultIngestServiceConfig(t.TempDir())
+				cfg.WAL.Objects = objects
+				cfg.WAL.FsyncInterval = time.Millisecond
+				cfg.OnGraphPublished = func(string) { objects.active.Store(true) }
+				service, err := storage.OpenIngestService(store, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+					defer cancel()
+					if err := service.Close(ctx); !errors.Is(err, storage.ErrIngestWALFailed) {
+						t.Errorf("close after WAL failure = %v", err)
+					}
+				}()
+				objects.active.Store(phase == "accept")
+				handler := (&Server{Store: store, Mode: "all", IngestService: service}).Handler()
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				body := `{"source":"agent","collector_id":"collector-a","batch_id":"wal-error","items":[{"entity":{"id":"host:1","kind":"host"}}]}`
+				req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/ingest/batches", strings.NewReader(body))
+				req.Header.Set("X-Tenant-ID", "tenant-a")
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Prefer", "wait=committed")
+				rr := httptest.NewRecorder()
+				handler.ServeHTTP(rr, req)
+				var failure ErrorResponse
+				decodeResponse(t, rr, &failure)
+				if rr.Code != tt.status || failure.Code != tt.code || failure.Retryable != tt.retryable ||
+					rr.Header().Get("X-GraphDB-Error-Code") != string(tt.code) || strings.Contains(rr.Body.String(), "private-backend") {
+					t.Fatalf("WAL failure response: %d, %v, %+v", rr.Code, rr.Header(), failure)
+				}
+				wantLocation := ""
+				if phase != "accept" {
+					wantLocation = "/v1/ingest/batches/agent/collector-a/wal-error"
+				}
+				if location := rr.Header().Get("Location"); location != wantLocation {
+					t.Fatalf("Location = %q, want %q", location, wantLocation)
+				}
+			})
+		}
+	}
+}
+
 type repairRequiredWALStore struct{ *storage.TenantStore }
 
 func (s *repairRequiredWALStore) IngestDurableBatchWithHooks(context.Context, string, []storage.IngestBatchEntry, storage.IngestBatchHooks) ([]storage.IngestResult, error) {
@@ -222,7 +307,7 @@ func TestHTTPWALCommittedWaitReturnsServiceFailure(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &failure); err != nil {
 		t.Fatal(err)
 	}
-	if response.Code != http.StatusConflict || failure.Code != ErrorCodeRepairRequired {
+	if response.Code != http.StatusConflict || failure.Code != ErrorCodeRepairRequired || failure.Retryable {
 		t.Fatalf("service failure response=%d %+v, want repair_required conflict", response.Code, failure)
 	}
 	if response.Header().Get("Location") == "" {

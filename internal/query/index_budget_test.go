@@ -248,3 +248,32 @@ func TestLazyUnfilteredKindPageEstimatesOnlyLimitLookahead(t *testing.T) {
 		)
 	}
 }
+
+func TestMaterializedRangeScanChargesIndexKeysForGroupedQueries(t *testing.T) {
+	g := graph.New()
+	entities := []graph.Entity{
+		{ID: "host:a", Kind: "host", Fields: graph.Fields{"score": 1}},
+		{ID: "host:b", Kind: "host", Fields: graph.Fields{"score": 2}},
+		{ID: "host:c", Kind: "host", Fields: graph.Fields{"score": 2}},
+	}
+	if err := g.ApplyCommit(graph.Commit{ID: "seed", Version: 1, Mutations: graph.Mutations{UpsertEntities: entities}}); err != nil {
+		t.Fatal(err)
+	}
+	request := Request{Op: "match", Kind: "host", Where: []Filter{{Field: "score", Op: "gte", Value: 1}}}
+	page, err := Execute(g, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.GroupBy = []string{"score"}
+	grouped, err := Execute(g, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(grouped.Groups) != 2 || grouped.Stats.Cost != page.Stats.Cost || grouped.Stats.Scanned != page.Stats.Scanned {
+		t.Fatalf("range full page %+v, grouped %+v, groups %+v", page.Stats, grouped.Stats, grouped.Groups)
+	}
+	request.CostLimit = 4 // Two distinct index keys and three entity reads require five units.
+	if _, err := Execute(g, request); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("grouped range with insufficient budget: %v", err)
+	}
+}

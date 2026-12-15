@@ -1,6 +1,6 @@
 # Tasks And Maintenance
 
-Applies to **GGraphDB 2.8.1**; see [release validation](../release-checklist.md#281-qualification) and [version boundaries](../naming-and-compatibility.md).
+This reference retains 2.x local-disk examples and includes the **3.2.1** rules for version-zero compaction. For 3.x object storage, follow the [deployment guide](release-deployment.md) and [OpenAPI contract](../openapi.yaml).
 
 [中文](tasks-maintenance.zh-CN.md)
 
@@ -169,7 +169,9 @@ curl -sS -X POST "$WRITER/v1/tasks" \
 ```
 
 Compact writes a snapshot/catalog and publishes a manifest pointing at it. It
-reduces reader replay cost and commit tail pressure.
+reduces reader replay cost and commit tail pressure. Version zero has no commits
+to compact. Both the synchronous endpoint and the background task return the
+current manifest, initializing it if needed, without writing a snapshot.
 
 ## GC
 

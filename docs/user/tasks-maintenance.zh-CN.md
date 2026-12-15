@@ -1,6 +1,6 @@
 # 任务与维护
 
-适用于 **GGraphDB 2.8.1**；[发行验证](../release-checklist.md#281-qualification)与[版本边界](../naming-and-compatibility.zh-CN.md)。
+本文保留了 2.x 本地磁盘版示例，并补充 **3.2.1** 的版本 0 压实规则。3.x 对象存储版的配置和接口请参照[部署指南](release-deployment.zh-CN.md)和 [OpenAPI](../openapi.yaml)。
 
 [English](tasks-maintenance.md)
 
@@ -149,7 +149,8 @@ curl -sS -X POST "$WRITER/v1/tasks" \
 ```
 
 Compact 写入 snapshot/catalog 并发布指向它的 manifest，降低 reader 回放成本
-和 commit tail 压力。
+和 commit tail 压力。版本 0 没有可压实的提交，服务会返回当前 manifest，
+缺少时先初始化，不生成快照。同步接口与后台任务行为相同。
 
 ## GC
 

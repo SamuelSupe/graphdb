@@ -18,6 +18,35 @@ func (s *IngestService) appendTerminalBatchPending(items []*ingestPending, resul
 	return s.appendTerminalBatchPendingWithOptions(items, results, false)
 }
 
+func (s *IngestService) persistIngestAttempt(ctx context.Context, pending *ingestPending, result IngestResult, finished time.Time) error {
+	env := &pending.envelope
+	if result.Failed > 0 && result.Applied == 0 {
+		if store, ok := s.store.(ingestAttemptFailureStore); ok {
+			err := store.PersistIngestAttemptFailure(ctx, s.config.OwnerID, env.TenantID, env.Request, result, env.AcceptedAt, finished)
+			if err != nil && !errors.Is(err, ErrTenantDeleted) && !errors.Is(err, errIngestGenerationFenced) {
+				return fmt.Errorf("persist ingest attempt failure: %w", err)
+			}
+		}
+	} else if result.SkipReason == IngestSkipReasonIdempotentReplay {
+		if resolver, ok := s.store.(ingestAttemptFailureResolver); ok {
+			err := resolver.ResolveIngestAttemptFailure(ctx, s.config.OwnerID, env.TenantID, env.Request, result, env.AcceptedAt, finished)
+			if err != nil && !errors.Is(err, ErrTenantDeleted) && !errors.Is(err, errIngestGenerationFenced) {
+				return fmt.Errorf("resolve ingest attempt failure: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+func terminalIngestWALRecord(pending *ingestPending, result IngestResult) (ingestWALBatchRecord, error) {
+	kind, state := IngestWALFinalized, IngestStateCommitted
+	if result.Failed > 0 && result.Applied == 0 {
+		kind, state = IngestWALFailed, IngestStateFailed
+	}
+	payload, err := pendingStatePayload(pending, kind, state, &result, "")
+	return ingestWALBatchRecord{kind: kind, payload: payload, id: pending.envelope.RecordID}, err
+}
+
 func (s *IngestService) appendTerminalBatchPendingWithOptions(items []*ingestPending, results []IngestResult, skipAttemptPersistence bool) ([]*ingestPending, error) {
 	if len(items) != len(results) {
 		return items, fmt.Errorf("terminal ingest result count mismatch")
@@ -26,53 +55,16 @@ func (s *IngestService) appendTerminalBatchPendingWithOptions(items []*ingestPen
 	// Preparation has not finalized any prefix; a failure here retries all items.
 	for index, pending := range items {
 		result := results[index]
-		if result.Failed > 0 && result.Applied == 0 {
-			if !skipAttemptPersistence {
-				if failureStore, ok := s.store.(ingestAttemptFailureStore); ok {
-					if err := failureStore.PersistIngestAttemptFailure(
-						s.runCtx,
-						s.config.OwnerID,
-						pending.envelope.TenantID,
-						pending.envelope.Request,
-						result,
-						pending.envelope.AcceptedAt,
-						time.Now().UTC(),
-					); err != nil && !errors.Is(err, ErrTenantDeleted) && !errors.Is(err, errIngestGenerationFenced) {
-						return items, fmt.Errorf("persist ingest attempt failure: %w", err)
-					}
-				}
-			}
-			payload, err := pendingStatePayload(
-				pending, IngestWALFailed, IngestStateFailed, &result, "",
-			)
-			if err != nil {
+		if !skipAttemptPersistence {
+			if err := s.persistIngestAttempt(s.runCtx, pending, result, time.Now().UTC()); err != nil {
 				return items, err
 			}
-			records = append(records, ingestWALBatchRecord{kind: IngestWALFailed, payload: payload, id: pending.envelope.RecordID})
-			continue
 		}
-		if result.SkipReason == IngestSkipReasonIdempotentReplay {
-			if resolver, ok := s.store.(ingestAttemptFailureResolver); ok {
-				if err := resolver.ResolveIngestAttemptFailure(
-					s.runCtx,
-					s.config.OwnerID,
-					pending.envelope.TenantID,
-					pending.envelope.Request,
-					result,
-					pending.envelope.AcceptedAt,
-					time.Now().UTC(),
-				); err != nil && !errors.Is(err, ErrTenantDeleted) && !errors.Is(err, errIngestGenerationFenced) {
-					return items, fmt.Errorf("resolve ingest attempt failure: %w", err)
-				}
-			}
-		}
-		finalized, err := pendingStatePayload(
-			pending, IngestWALFinalized, IngestStateCommitted, &result, "",
-		)
+		record, err := terminalIngestWALRecord(pending, result)
 		if err != nil {
 			return items, err
 		}
-		records = append(records, ingestWALBatchRecord{kind: IngestWALFinalized, payload: finalized, id: pending.envelope.RecordID})
+		records = append(records, record)
 	}
 
 	responses := s.appendWALBatchWithPrune(records)
@@ -94,7 +86,7 @@ func (s *IngestService) appendTerminalBatchPendingWithOptions(items []*ingestPen
 		succeededResults = append(succeededResults, results[index])
 	}
 	if len(succeededItems) > 0 {
-		s.completePendingBatch(succeededItems, succeededResults)
+		s.completePendingBatch(succeededItems, succeededResults, skipAttemptPersistence)
 	}
 	return retryItems, firstErr
 }

@@ -1,6 +1,6 @@
 # 写入与采集
 
-适用于 **GGraphDB 2.8.1**；[发行验证](../release-checklist.md#281-qualification)与[版本边界](../naming-and-compatibility.zh-CN.md)。
+本文保留了 2.x 本地磁盘版示例，并补充 **3.2.1** 的WAL 回执恢复与写入节点接管规则。3.x 对象存储版的配置和接口请参照[部署指南](release-deployment.zh-CN.md)和 [OpenAPI](../openapi.yaml)。
 
 [English](write-ingest.md)
 
@@ -301,6 +301,11 @@ direct 模式成功返回 `200`；普通 item 级失败返回 `207`；过期的
 
 ### 成功批次回执的保留期
 
+WAL 写入节点按受理时间区分同一批次的不同尝试。已提交批次的精确重试会单独记录
+受理时间，防止延迟接管或重启重放把较早的失败再次显示为当前状态。此记录和失败
+标记随租户清理，不延长原始回执的有效期。对象存储不支持条件删除时，新版仍能
+识别已解决的失败，原地换回旧写入程序可能显示旧失败。
+
 单机 writer 的成功 ingest 回执默认由后台 GC 保留 12 小时，全局开关
 `GRAPHDB_INGEST_RECEIPT_GC_ENABLED` 默认开启，默认窗口由
 `GRAPHDB_INGEST_RECEIPT_MAX_AGE=12h` 配置。租户
@@ -335,7 +340,9 @@ atomic，或没有 expected version 但带前置条件的请求作为隔离 barr
 前后的请求仍可分别形成 cohort 或走普通 fast batch。批量 apply 回退时复用已经
 完成的 cohort 预检，不会针对同一 flush 中此前产生的版本再次逐请求比较。
 
-### 本地 WAL 模式
+### WAL 受理与状态查询
+
+3.2.1 使用对象存储持久化 WAL 段和检查点。下文涉及本地文件和 fsync 的说明仅适用于 2.x。
 
 `graphdb serve` 默认同步接入并返回 `200/207`。单机 Compose 默认启用同步落盘的 WAL，
 直接运行单机二进制时可设置 `GRAPHDB_INGEST_MODE=wal` 启用同一路径。
@@ -387,8 +394,14 @@ Content-Type: application/json
 }
 ```
 
-轮询返回的资源，直到 `state` 变为 `committed` 或 `failed`。终态 status 会嵌入
-最终结果；`recovery_pending=true` 表示服务正在重建 WAL 状态，批次仍可查询：
+收到持久化的 `202` 后，如果原写入节点突然停止，使用不同实例 ID 的新节点可能
+已就绪，但仍在等待原 WAL 租约到期和接管。在这段时间里，`status_url` 可能暂时
+返回 `404`。请在恢复期限内退避轮询。需要重发时，保持租户、来源、采集器、
+批次 ID、幂等键和请求内容不变。回执过期被回收后也会返回 `404`，此时重发
+可能产生一次新写入。
+
+轮询返回的资源，直到 `state` 变为 `committed` 或 `failed`。`recovery_pending=true`
+表示当前节点正在重建已知批次的 WAL 状态。终态响应包含最终结果。
 
 ```json
 {
@@ -403,7 +416,7 @@ Content-Type: application/json
 }
 ```
 
-主要配置：
+#### 2.x 本地磁盘版的 WAL 配置与恢复
 
 - `GRAPHDB_INGEST_WAL_DIR=${GRAPHDB_DATA_DIR}/wal/ingest`
 - `GRAPHDB_INGEST_WAL_DURABILITY=sync|os`（默认 `sync`）

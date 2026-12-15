@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: GGraphDB API
-  version: 3.2.0
+  version: 3.2.1
   description: GGraphDB 3.2 object-storage API. Graph data and WAL segments live on S3-compatible storage. The control plane uses S3 conditional writes, an embedded coordinator or a remote coordinator cluster. HTTP paths retain the /v1 namespace.
 servers:
   - url: http://localhost:8080
@@ -147,8 +147,8 @@ paths:
           $ref: '#/components/responses/NotFound'
   /v1/tenants/{tenant_id}/branch-at:
     post:
-      summary: Copy a retained graph into a separate tenant with no committed data.
-      description: Requires access to both tenants. The destination has its own version sequence. Historical tenant configuration and ingest receipts are outside the graph snapshot.
+      summary: Copy a retained graph into a new tenant with an unused ID.
+      description: Requires access to both tenants. An interrupted initialization can resume only for the same source tenant, version and graph contents. The destination has its own version sequence. Historical tenant configuration and ingest receipts are outside the graph snapshot.
       security:
         - GatewayBearer: []
       parameters:
@@ -360,6 +360,11 @@ paths:
   /v1/ingest/batches/{source}/{collector_id}/{batch_id}:
     get:
       summary: Get an active WAL batch status or its finalized ingest record through the legacy-compatible status path.
+      description: >-
+        After a durable 202, a different writer can temporarily return 404
+        until it takes over the previous WAL stream. Poll with backoff within
+        a bounded recovery window. Unknown batches and collected receipts also
+        return 404.
       parameters:
         - name: source
           in: path
@@ -951,6 +956,7 @@ paths:
   /v1/tenant-usage:
     get:
       summary: Report tenant object count, bytes, and retention policy.
+      description: A cached sample with at least 1000 objects can refresh in the background. When such a sample expires, the HTTP request waits up to one minute for a refresh before falling back to the previous sample with stale set to true. Check checked_at and stale before using the result.
       responses:
         '200':
           description: Tenant usage.
@@ -1728,10 +1734,11 @@ paths:
           $ref: '#/components/responses/CoordinatorUnavailable'
   /v1/compact:
     post:
-      summary: Compact the current graph into a new immutable snapshot manifest.
+      summary: Compact the current graph and return the published manifest.
+      description: Version zero has no commits to compact. The service initializes a missing manifest and returns the current manifest without writing a snapshot.
       responses:
         '200':
-          description: New tenant manifest.
+          description: Current tenant manifest.
           content:
             application/json:
               schema:
@@ -3997,6 +4004,16 @@ components:
         checked_at:
           type: string
           format: date-time
+        cached:
+          type: boolean
+        stale:
+          type: boolean
+          description: The latest refresh failed or timed out and this is an earlier sample.
+        cache_age_ms:
+          type: integer
+          format: int64
+        stale_reason:
+          type: string
         manifest_version:
           type: integer
         snapshot_version:

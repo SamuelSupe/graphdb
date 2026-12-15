@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/coord"
@@ -219,6 +220,10 @@ func (s *failOnceManifestPutStore) PutConditional(ctx context.Context, key strin
 // mode, the next acquireWriterLease does NOT skip publishWriterFence and brick
 // the tenant permanently with ErrLeaseHeld.
 func TestProp_Round4_S3AcquireWriterLeaseRecoversAfterPublishFenceFailure(t *testing.T) {
+	synctest.Test(t, testS3AcquireWriterLeaseRecoversAfterPublishFenceFailure)
+}
+
+func testS3AcquireWriterLeaseRecoversAfterPublishFenceFailure(t *testing.T) {
 	ctx := context.Background()
 	mem := NewMemoryStore()
 	writerA := NewTenantStoreWithOptions(mem, "test", TenantStoreOptions{
@@ -260,6 +265,10 @@ func TestProp_Round4_S3AcquireWriterLeaseRecoversAfterPublishFenceFailure(t *tes
 // cause putTenantGenerationConditional / completeDirectCommit to falsely return
 // ErrTenantDeleted and roll back valid writes, while real purge+recreate still fences.
 func TestProp_Round4_DirectCommitIdempotencySurvivesWriterFailover(t *testing.T) {
+	synctest.Test(t, testDirectCommitIdempotencySurvivesWriterFailover)
+}
+
+func testDirectCommitIdempotencySurvivesWriterFailover(t *testing.T) {
 	ctx := context.Background()
 	mem := NewMemoryStore()
 	writerA := NewTenantStoreWithOptions(mem, "test", TenantStoreOptions{

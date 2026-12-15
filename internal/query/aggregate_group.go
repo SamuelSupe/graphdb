@@ -263,6 +263,13 @@ func aggregateGroupMatches(group AggregateGroup, filters []Filter, expr *FilterE
 
 func aggregateGroupValue(group AggregateGroup, field string) (any, bool) {
 	if value, ok := group.Key[field]; ok {
+		// Group keys use UTC strings on the wire. Restore the instant for
+		// HAVING so it compares timestamps with the same semantics as WHERE.
+		if field == "created_at" || field == "updated_at" {
+			if instant, err := parseTimestampFilterValue(value); err == nil {
+				return instant, true
+			}
+		}
 		return value, true
 	}
 	value, ok := group.Aggregates[field]

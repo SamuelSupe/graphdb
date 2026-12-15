@@ -266,3 +266,105 @@ func TestIngestMarksSkippedWhenCommitContentUnchanged(t *testing.T) {
 		t.Fatalf("replayed ingest = %#v, want idempotent replay", replayed)
 	}
 }
+
+func TestCompactEmptyTenantKeepsColdReadsAndFirstWrite(t *testing.T) {
+	for _, initialized := range []bool{false, true} {
+		for _, async := range []bool{false, true} {
+			t.Run(fmt.Sprintf("initialized=%t/task=%t", initialized, async), func(t *testing.T) {
+				ctx := t.Context()
+				objects := NewMemoryStore()
+				store := NewTenantStore(objects, "graphdb")
+				if initialized {
+					if _, err := store.InitTenant(ctx, "tenant"); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					result, err := store.CommitWithReport(ctx, "tenant", graph.Mutations{DeleteEntities: []string{"absent"}}, CommitOptions{})
+					if err != nil || !result.Skipped {
+						t.Fatalf("first noop: %+v, err=%v", result, err)
+					}
+				}
+				var compacted Manifest
+				if async {
+					task, err := store.StartTask(ctx, "tenant", TaskTypeCompact, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if done := waitForTask(t, ctx, store, "tenant", task.ID); done.Status != TaskStatusSucceeded {
+						t.Fatalf("compact task: %+v", done)
+					}
+				} else {
+					var err error
+					compacted, err = store.Compact(ctx, "tenant")
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				cold := NewTenantStore(objects, "graphdb")
+				g, head, err := cold.Load(ctx, "tenant")
+				if err != nil || head.Version != 0 || head.WriterFence == "" || head.SnapshotCatalogKey != "" || head.SnapshotKey != "" || len(g.RelationTypes) != len(graph.StandardRelationTypes()) {
+					t.Fatalf("cold load after compact: %+v, err=%v", head, err)
+				}
+				if !async && !reflect.DeepEqual(compacted, head) {
+					t.Fatalf("compact returned %+v, persisted %+v", compacted, head)
+				}
+				head, err = store.Commit(ctx, "tenant", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "a", Kind: "host"}}}, CommitOptions{})
+				if err != nil || head.Version != 1 {
+					t.Fatalf("first change after compact: %+v, err=%v", head, err)
+				}
+			})
+		}
+	}
+}
+
+func TestColdLoadLegacyVersionZeroCatalog(t *testing.T) {
+	ctx := t.Context()
+	objects := NewMemoryStore()
+	store := NewTenantStore(objects, "graphdb")
+	if _, err := store.InitTenant(ctx, "tenant"); err != nil {
+		t.Fatal(err)
+	}
+	head, meta, err := store.getManifest(ctx, "tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Previous versions published a sharded snapshot even before the first commit.
+	catalog, err := store.putShardedSnapshot(ctx, "tenant", graph.New().SnapshotForStorage())
+	if err != nil {
+		t.Fatal(err)
+	}
+	head.SnapshotCatalogKey = catalog.Key
+	if err := store.putManifest(ctx, "tenant", head, meta); err != nil {
+		t.Fatal(err)
+	}
+	cold := NewTenantStore(objects, "graphdb")
+	g, _, err := cold.Load(ctx, "tenant")
+	if err != nil || len(g.RelationTypes) != len(graph.StandardRelationTypes()) {
+		t.Fatalf("cold load of legacy catalog: %v", err)
+	}
+	original, err := objects.Get(ctx, catalog.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Re-encode a validly checksummed catalog with an inconsistent schema hash.
+	catalog.Schema.ContentHash = "mismatch"
+	data, err := marshalParquetShardedSnapshotCatalog(ctx, catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := objects.Put(ctx, catalog.Key, data); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cold.Load(ctx, "tenant"); err == nil {
+		t.Fatal("mismatched schema must not silently produce an empty graph")
+	}
+	if err := objects.Put(ctx, catalog.Key, original); err != nil {
+		t.Fatal(err)
+	}
+	if err := objects.Delete(ctx, catalog.Schema.Key); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cold.Load(ctx, "tenant"); err == nil {
+		t.Fatal("missing schema must not silently produce an empty graph")
+	}
+}

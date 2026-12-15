@@ -101,7 +101,7 @@ func (w *IngestWAL) ensureLeaseBeforeMutation() error {
 				err = w.leaseExpiredError()
 			}
 			if err == nil {
-				err = fmt.Errorf("%w: WAL stream lease lost before checkpoint/prune", ErrIngestWALFailed)
+				err = fmt.Errorf("%w: WAL stream lease lost before checkpoint/prune", errIngestWALLeaseLost)
 			}
 			w.recordError(err)
 			return err
@@ -131,7 +131,7 @@ func (s *objectWALCheckpoint) putCheckpointFenced(ctx context.Context, ckptData 
 			return err
 		}
 		if errors.Is(err, ErrConflict) || errors.Is(err, ErrLeaseHeld) {
-			s.wal.recordError(fmt.Errorf("%w: %v", ErrIngestWALFailed, err))
+			s.wal.recordError(ingestWALStorageFailure(err))
 		}
 		return err
 	}
@@ -143,7 +143,7 @@ func (s *objectWALCheckpoint) putCheckpointFenced(ctx context.Context, ckptData 
 				postErr = s.wal.leaseExpiredError()
 			}
 			if postErr == nil {
-				postErr = fmt.Errorf("%w: WAL stream lease lost after checkpoint upload", ErrIngestWALFailed)
+				postErr = fmt.Errorf("%w: WAL stream lease lost after checkpoint upload", errIngestWALLeaseLost)
 			}
 			s.wal.recordError(postErr)
 			return postErr
@@ -163,7 +163,7 @@ func (s *objectWALCheckpoint) retireSegments(ctx context.Context, keys []string)
 		n := min(len(keys), 256)
 		if err := deleteObjectBatch(ctx, s.wal.objects, keys[:n]); err != nil {
 			if errors.Is(err, ErrLeaseHeld) {
-				s.wal.recordError(fmt.Errorf("%w: %v", ErrIngestWALFailed, err))
+				s.wal.recordError(ingestWALStorageFailure(err))
 			}
 			return err
 		}

@@ -340,6 +340,35 @@ func (s *IngestService) recoverSingleOrphanWALStream(ctx context.Context, leaseK
 
 	nextOrphanLSN := highestLSN + 1
 	nextOrphanSeq := highestSeq + 1
+	appendSegment := func(hookCtx context.Context, records []ingestWALBatchRecord) error {
+		if err := ensureClaimFresh(); err != nil {
+			return err
+		}
+		var buf bytes.Buffer
+		for i, record := range records {
+			if err := encodeIngestWALFrame(&buf, record.kind, nextOrphanLSN+uint64(i), record.payload); err != nil {
+				return err
+			}
+		}
+		segKey := segPrefix + formatObjectWALSegmentName(acquired.epoch, nextOrphanSeq, nextOrphanLSN)
+		putStarted := time.Now()
+		if _, err := objects.PutConditional(acquired.fencedContext(hookCtx), segKey, buf.Bytes(), PutCondition{IfNoneMatch: true}); err != nil {
+			return err
+		}
+		// Post-PUT lease verification prevents an expired orphan recoverer from
+		// proceeding after another recoverer took over the stream.
+		if time.Until(acquired.localDeadline) <= 0 || time.Since(putStarted) >= claimTTL/2 {
+			renewed, rErr := renewObjectWALStreamLease(ctx, objects, leaseKey, streamID, acquired, claimTTL)
+			if rErr != nil {
+				return fmt.Errorf("%w: orphan WAL claim lease lost after segment write: %v", ErrIngestWALLocked, rErr)
+			}
+			acquired = renewed
+		}
+		nextOrphanLSN += uint64(len(records))
+		nextOrphanSeq++
+		cleanupSegKeys = append(cleanupSegKeys, segKey)
+		return nil
+	}
 	persistPrepared := func(hookCtx context.Context, group []*ingestPending, plans []*IngestPreparedRequest) error {
 		if len(group) != len(plans) {
 			return fmt.Errorf("prepared ingest plan count mismatch")
@@ -365,36 +394,13 @@ func (s *IngestService) recoverSingleOrphanWALStream(ctx context.Context, leaseK
 		if len(envelopes) == 0 {
 			return nil
 		}
-		if err := ensureClaimFresh(); err != nil {
-			return err
-		}
 		payload, err := json.Marshal(walPreparedBatchEnvelope{Items: envelopes})
 		if err != nil {
 			return err
 		}
-		lsn := nextOrphanLSN
-		seq := nextOrphanSeq
-		var buf bytes.Buffer
-		if err := encodeIngestWALFrame(&buf, IngestWALPrepared, lsn, payload); err != nil {
+		if err := appendSegment(hookCtx, []ingestWALBatchRecord{{kind: IngestWALPrepared, payload: payload}}); err != nil {
 			return err
 		}
-		segKey := segPrefix + formatObjectWALSegmentName(acquired.epoch, seq, lsn)
-		putStarted := time.Now()
-		if _, err := objects.PutConditional(hookCtx, segKey, buf.Bytes(), PutCondition{IfNoneMatch: true}); err != nil {
-			return err
-		}
-		// Post-PUT lease verification prevents an expired orphan recoverer from
-		// proceeding after another recoverer took over the stream.
-		if time.Until(acquired.localDeadline) <= 0 || time.Since(putStarted) >= claimTTL/2 {
-			renewed, rErr := renewObjectWALStreamLease(ctx, objects, leaseKey, streamID, acquired, claimTTL)
-			if rErr != nil {
-				return fmt.Errorf("%w: orphan WAL claim lease lost after prepared segment write: %v", ErrIngestWALLocked, rErr)
-			}
-			acquired = renewed
-		}
-		nextOrphanLSN++
-		nextOrphanSeq++
-		cleanupSegKeys = append(cleanupSegKeys, segKey)
 		for idx, p := range group {
 			if plans[idx] != nil {
 				p.envelope.Prepared = plans[idx]
@@ -403,6 +409,31 @@ func (s *IngestService) recoverSingleOrphanWALStream(ctx context.Context, leaseK
 			}
 		}
 		return nil
+	}
+
+	// Once attempts have been resolved, a failed checkpoint must retry
+	// cleanup only. Reapplying their status could undo a newer local retry.
+	finishGroup := func(group []*ingestPending, results []IngestResult, fenced bool) (int, error) {
+		if len(results) != len(group) {
+			return 0, fmt.Errorf("orphan ingest result count mismatch")
+		}
+		records := make([]ingestWALBatchRecord, len(group))
+		for idx, p := range group {
+			if !fenced {
+				if err := s.finishOrphanAttempt(ctx, p, results[idx]); err != nil {
+					return 0, err
+				}
+			}
+			record, err := terminalIngestWALRecord(p, results[idx])
+			if err != nil {
+				return 0, err
+			}
+			records[idx] = record
+		}
+		if err := appendSegment(ctx, records); err != nil {
+			return 0, err
+		}
+		return len(group), nil
 	}
 
 	var replayGroup func(tenantID string, group []*ingestPending) (int, error)
@@ -436,9 +467,9 @@ func (s *IngestService) recoverSingleOrphanWALStream(ctx context.Context, leaseK
 				}
 			},
 		}
-		_, applyErr := s.store.IngestDurableBatchWithHooks(ctx, tenantID, entries, hooks)
+		results, applyErr := s.store.IngestDurableBatchWithHooks(ctx, tenantID, entries, hooks)
 		if applyErr == nil {
-			return len(group), nil
+			return finishGroup(group, results, false)
 		}
 		var pressure *BackpressureError
 		split := errors.Is(applyErr, ErrIngestWALRecordTooLarge) || errors.Is(applyErr, ErrIngestWALRecordExceedsSegment) || errors.Is(applyErr, ErrIngestWALFull)
@@ -460,9 +491,11 @@ func (s *IngestService) recoverSingleOrphanWALStream(ctx context.Context, leaseK
 		}
 		if terminalIngestFlushError(applyErr) {
 			finishedAt := time.Now().UTC()
+			fenced := errors.Is(applyErr, errIngestGenerationFenced)
+			results = make([]IngestResult, len(group))
 			for idx, p := range group {
 				result := failedIngestResult(p.envelope.Request, applyErr)
-				if !errors.Is(applyErr, errIngestGenerationFenced) {
+				if !fenced {
 					var persistErr error
 					if resolver, ok := s.store.(ingestFailureResolver); ok {
 						entries[idx].Prepared = p.envelope.Prepared
@@ -474,15 +507,9 @@ func (s *IngestService) recoverSingleOrphanWALStream(ctx context.Context, leaseK
 						return 0, persistErr
 					}
 				}
-				if result.Failed > 0 && result.Applied == 0 && !errors.Is(applyErr, errIngestGenerationFenced) {
-					if failureStore, ok := s.store.(ingestAttemptFailureStore); ok {
-						if attErr := failureStore.PersistIngestAttemptFailure(ctx, s.config.OwnerID, tenantID, p.envelope.Request, result, p.envelope.AcceptedAt, finishedAt); attErr != nil && !errors.Is(attErr, ErrTenantDeleted) && !errors.Is(attErr, errIngestGenerationFenced) {
-							return 0, attErr
-						}
-					}
-				}
+				results[idx] = result
 			}
-			return len(group), nil
+			return finishGroup(group, results, fenced)
 		}
 		return 0, applyErr
 	}
@@ -581,6 +608,33 @@ func (s *IngestService) recoverSingleOrphanWALStream(ctx context.Context, leaseK
 		})
 	}
 	return replayed, nil
+}
+
+func (s *IngestService) finishOrphanAttempt(ctx context.Context, p *ingestPending, result IngestResult) error {
+	tenantID := p.envelope.TenantID
+	shard := s
+	if s.orphanStatusShard != nil {
+		shard = s.orphanStatusShard(tenantID)
+	}
+	finished := time.Now().UTC()
+	if err := shard.persistIngestAttempt(ctx, p, result, finished); err != nil {
+		return err
+	}
+	// Orphan replay bypasses Accept. An older active request must still
+	// complete for its waiter, but its failure must not hide this attempt.
+	req := p.envelope.Request
+	key := ingestStatusKey(tenantID, req.Source, req.CollectorID, req.BatchID)
+	shard.mu.Lock()
+	if cached := shard.activeByStatus[key]; cached != nil &&
+		!ingestAttemptAfter(cached.envelope.AcceptedAt, cached.finishedAt, p.envelope.AcceptedAt, finished) {
+		if cached.state == IngestStateFailed {
+			delete(shard.activeByStatus, key)
+		} else {
+			cached.suppressFailureCache = true
+		}
+	}
+	shard.mu.Unlock()
+	return nil
 }
 
 // StartOrphanWALWatcher launches a background event-driven orphan WAL monitor.

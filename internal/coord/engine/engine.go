@@ -78,6 +78,18 @@ func (s *watchSubscriber) close() {
 	}
 }
 
+func (s *watchSubscriber) enqueue(ev coord.WatchEvent) bool {
+	// The ring and byKey may share a value. Never expose that slice to subscribers.
+	ev.Entry = cloneEntry(ev.Entry)
+	select {
+	case s.ch <- ev:
+		s.lastRev = max(s.lastRev, ev.Revision)
+		return true
+	default:
+		return false
+	}
+}
+
 type cmdKind uint8
 
 const (
@@ -995,7 +1007,9 @@ func (e *Engine) captureSnapshotLocked(now time.Time, filterExpired bool) snapsh
 	}
 	for _, entry := range e.byKey {
 		if !filterExpired || !entry.Expired(now) {
-			p.Entries = append(p.Entries, cloneEntry(entry))
+			// Published values are immutable. Retain them through encoding without
+			// copying the entire store under the lock before the snapshot size check.
+			p.Entries = append(p.Entries, entry)
 		}
 	}
 	return p
@@ -1048,10 +1062,7 @@ func (e *Engine) Watch(ctx context.Context, prefix string, sinceRevision uint64)
 		if ev.Revision <= sinceRevision || (prefix != "" && !strings.HasPrefix(ev.Entry.Key, prefix)) {
 			continue
 		}
-		sub.lastRev = max(sub.lastRev, ev.Revision)
-		select {
-		case sub.ch <- ev:
-		default:
+		if !sub.enqueue(ev) {
 			e.mu.Unlock()
 			sub.close()
 			return sub.ch, nil
@@ -1105,10 +1116,7 @@ func (e *Engine) publishWatchLocked(ev coord.WatchEvent, notifyWatchers bool) {
 			delete(e.watchers, id)
 			continue
 		}
-		sub.lastRev = max(sub.lastRev, ev.Revision)
-		select {
-		case sub.ch <- ev:
-		default:
+		if !sub.enqueue(ev) {
 			delete(e.watchers, id)
 			sub.close()
 		}

@@ -64,6 +64,16 @@ func (c *tenantUsageCache) invalidate(tenantID string) {
 	c.mu.Unlock()
 }
 
+func (c *tenantUsageCache) expiredLargeSample(tenantID string, now time.Time) bool {
+	if c == nil || c.ttl <= 0 {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[tenantID]
+	return ok && entry.report.ObjectCount >= largeTenantUsageObjects && now.Sub(entry.cachedAt) > c.ttl
+}
+
 func (c *tenantUsageCache) freshLocked(
 	tenantID string,
 	now time.Time,

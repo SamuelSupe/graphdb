@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 	"sync"
 	"testing"
@@ -256,6 +257,142 @@ func TestObjectIngestWALGroupCommitCoalescesConcurrentBatchesOnS3(t *testing.T) 
 	}
 }
 
+type lostWALRenewalResponseStore struct {
+	ObjectStore
+	lost              bool
+	takeoverAfterRead bool
+}
+
+func (s *lostWALRenewalResponseStore) GetWithMeta(ctx context.Context, key string) ([]byte, ObjectMeta, error) {
+	raw, meta, err := s.ObjectStore.GetWithMeta(ctx, key)
+	if err == nil && s.takeoverAfterRead && path.Base(key) == ingestWALLeaseObject && s.lost {
+		// A competing claim lands between the verification read and the retry.
+		err = s.ObjectStore.Put(ctx, key, []byte(`{"token":"other","fence_token":"other","fence_epoch":2}`))
+	}
+	return raw, meta, err
+}
+
+func (s *lostWALRenewalResponseStore) PutConditional(ctx context.Context, key string, data []byte, cond PutCondition) (ObjectMeta, error) {
+	meta, err := s.ObjectStore.PutConditional(ctx, key, data, cond)
+	if err == nil && !s.lost && path.Base(key) == ingestWALLeaseObject && cond.IfMatch != "" {
+		s.lost = true
+		<-ctx.Done() // The new ETag is durable but the response never arrives.
+		return ObjectMeta{}, ctx.Err()
+	}
+	return meta, err
+}
+
+func TestObjectIngestWALLostRenewalResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		change            func(*objectWALStreamLease)
+		expireLocal       bool
+		takeoverAfterRead bool
+	}{
+		{name: "own_renewal"},
+		{name: "takeover_after_read", takeoverAfterRead: true},
+		{name: "local_deadline", expireLocal: true},
+		{name: "other_stream", change: func(l *objectWALStreamLease) { l.StreamID += "-other" }},
+		{name: "other_owner", change: func(l *objectWALStreamLease) { l.Token += "-other" }},
+		{name: "other_fence", change: func(l *objectWALStreamLease) { l.FenceToken += "-other" }},
+		{name: "next_epoch", change: func(l *objectWALStreamLease) { l.FenceEpoch++ }},
+		{name: "expired", change: func(l *objectWALStreamLease) { l.ExpiresAt = time.Now().UTC() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				objects := &lostWALRenewalResponseStore{ObjectStore: NewMemoryStore(), takeoverAfterRead: tc.takeoverAfterRead}
+				cfg := DefaultIngestWALConfig("lost-renewal")
+				cfg.Objects = objects
+				cfg.LeaseTTL = 30 * time.Second
+				w, err := openIngestWAL(cfg, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer w.Close()
+
+				// The first renewal at 10s times out at 15s. The next renewal
+				// at 20s uses the old ETag, before the original 30s deadline.
+				time.Sleep(16 * time.Second)
+				synctest.Wait()
+				if !objects.lost {
+					t.Fatal("missing renewal timeout")
+				}
+				if tc.expireLocal {
+					w.leaseMu.Lock()
+					w.leaseDeadlineMono = time.Now()
+					w.leaseMu.Unlock()
+				}
+				if tc.change != nil {
+					data, err := objects.Get(ctx, w.leaseKey)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var lease objectWALStreamLease
+					if err := json.Unmarshal(data, &lease); err != nil {
+						t.Fatal(err)
+					}
+					tc.change(&lease)
+					data, err = json.Marshal(lease)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := objects.Put(ctx, w.leaseKey, data); err != nil {
+						t.Fatal(err)
+					}
+				}
+				time.Sleep(5 * time.Second)
+				synctest.Wait()
+				res, err := w.Append(ctx, IngestWALAccepted, []byte(`{"record_id":"probe"}`))
+				if tc.change != nil || tc.expireLocal || tc.takeoverAfterRead {
+					if !errors.Is(err, ErrIngestWALFailed) || !errors.Is(err, ErrLeaseHeld) || res.Durable {
+						t.Fatalf("unowned WAL accepted: %+v, %v", res, err)
+					}
+					return
+				}
+				if err != nil || !res.Durable {
+					t.Fatalf("own renewal rejected: %+v, %v", res, err)
+				}
+				time.Sleep(20 * time.Second)
+				synctest.Wait()
+				if res, err := w.Append(ctx, IngestWALAccepted, []byte(`{"record_id":"after"}`)); err != nil || !res.Durable {
+					t.Fatalf("later append: %+v, %v", res, err)
+				}
+			})
+		})
+	}
+}
+
+func TestIdleWALShardLeaseLossChangesReadiness(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		objects := NewMemoryStore()
+		store := NewTenantStore(objects, "test")
+		defer store.StopBackground()
+		cfg := DefaultIngestServiceConfig("")
+		cfg.OwnerID, cfg.WALShards = "writer", 2
+		cfg.WAL.Objects, cfg.WAL.Prefix = objects, "test"
+		cfg.WAL.LeaseTTL = 30 * time.Second
+		service, err := OpenShardedIngestService(store, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer service.Close(ctx)
+		if r := service.Readiness(); !r.Ready || !r.Writable {
+			t.Fatalf("initial readiness: %+v", r)
+		}
+		// Replace a single lease while no client requests are in flight.
+		if err := objects.Put(ctx, service.shards[1].wal.leaseKey, []byte(`{"fence_epoch":2}`)); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(11 * time.Second)
+		synctest.Wait()
+		if r := service.Readiness(); r.Ready || r.Writable || r.LastError == "" || r.Pending != 0 {
+			t.Fatalf("idle writer still ready after lease loss: %+v", r)
+		}
+	})
+}
+
 func TestObjectIngestWALRuntimeFailureFailsClosedOnS3(t *testing.T) {
 	ctx := context.Background()
 	srv := newFakeS3Server(t, "graphdb-wal-failclosed", false)
@@ -469,6 +606,157 @@ func TestObjectIngestWALOrphanWriterStreamRecoveryOnS3(t *testing.T) {
 	var retired objectWALStreamLease
 	if err := json.Unmarshal(rawLease, &retired); err != nil || retired.Token != "" || retired.FenceEpoch < 2 {
 		t.Fatalf("retired lease.json = %+v (err=%v), want empty Token and preserved FenceEpoch >= 2", retired, err)
+	}
+}
+
+func TestObjectIngestWALOrphanRecoveryPreservesAttemptStatus(t *testing.T) {
+	for _, shards := range []int{1, 2} {
+		t.Run(fmt.Sprintf("shards_%d", shards), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			const tenant = "tenant-a" // routes to shard one when two shards are configured
+			objects := &failIngestRecordOnceStore{ObjectStore: NewMemoryStore()}
+			store := NewTenantStore(objects, "test")
+			defer store.StopBackground()
+			original := ingestEntityRequest("batch-1", "host:original")
+			conflict := ingestEntityRequest(original.BatchID, "host:conflict")
+			if result, err := store.Ingest(ctx, tenant, original); err != nil || result.Version != 1 {
+				t.Fatalf("original write: %+v, %v", result, err)
+			}
+			cfg := testIngestServiceConfig(t)
+			cfg.WAL.Dir = ""
+			cfg.WAL.Objects = objects
+			cfg.FlushInterval = time.Hour
+			cfg.OwnerID = "new-writer"
+			cfg.WALShards = shards
+			service, err := OpenShardedIngestService(store, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = service.Close(ctx) }()
+			oldCfg := cfg
+			oldCfg.OwnerID = "old-writer"
+			oldCfg.WAL.OwnerID = oldCfg.OwnerID
+			oldCfg.WALShards = 1
+			orphan := func(request IngestRequest) {
+				t.Helper()
+				oldStore := NewTenantStore(objects, "test")
+				defer oldStore.StopBackground()
+				old, err := OpenIngestService(oldStore, oldCfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := old.Accept(ctx, tenant, request); err != nil {
+					t.Fatal(err)
+				}
+				crashIngestService(t, old)
+			}
+			recoverStream := func(failCheckpoint bool) {
+				t.Helper()
+				prefix := oldCfg.WAL.streamPrefix()
+				if failCheckpoint {
+					objects.mu.Lock()
+					objects.failKey = path.Join(prefix, ingestWALCheckpointObject)
+					objects.failed = false
+					objects.mu.Unlock()
+				}
+				count, err := service.shards[0].recoverSingleOrphanWALStream(ctx, path.Join(prefix, ingestWALLeaseObject))
+				if (err != nil) != failCheckpoint || failCheckpoint && count != 1 {
+					t.Fatalf("orphan recovery (fail checkpoint = %t): %d, %v", failCheckpoint, count, err)
+				}
+			}
+			local := func(request IngestRequest, wantCode string) {
+				t.Helper()
+				accepted, err := service.Accept(ctx, tenant, request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if result, err := service.WaitCommitted(ctx, accepted); err != nil || result.ErrorCode != wantCode {
+					t.Fatalf("local write: %+v, %v", result, err)
+				}
+			}
+			check := func(want string) {
+				t.Helper()
+				status, err := service.Status(ctx, tenant, original.Source, original.CollectorID, original.BatchID)
+				if err != nil || status.State != want || status.Result == nil ||
+					want == IngestStateFailed && status.Result.ErrorCode != IngestErrorIdempotencyConflict ||
+					want == IngestStateCommitted && status.Result.Version != 1 {
+					t.Fatalf("want %s, got %+v, %v", want, status, err)
+				}
+				_, err = store.GetIngestAttemptFailure(ctx, service.shardFor(tenant).WriterID(), tenant, original.Source, original.CollectorID, original.BatchID)
+				if want == IngestStateFailed && err != nil || want == IngestStateCommitted && !errors.Is(err, ErrNotFound) {
+					t.Fatalf("durable attempt for %s: %v", want, err)
+				}
+			}
+
+			// The older local caller still receives its own conflict, while
+			// status follows the newer exact replay recovered before the flush.
+			older, err := service.Accept(ctx, tenant, conflict)
+			if err != nil {
+				t.Fatal(err)
+			}
+			orphan(original)
+			recoverStream(false)
+			if result, err := service.WaitCommitted(ctx, older); err != nil || result.ErrorCode != IngestErrorIdempotencyConflict {
+				t.Fatalf("older conflict: %+v, %v", result, err)
+			}
+			check(IngestStateCommitted)
+
+			// A crash after takeover only leaves the older conflict in the
+			// local WAL. Its recovery must still respect the durable ordering.
+			if _, err := service.Accept(ctx, tenant, conflict); err != nil {
+				t.Fatal(err)
+			}
+			orphan(original)
+			recoverStream(false)
+			for _, shard := range service.shards {
+				crashIngestService(t, shard)
+			}
+			restarted, err := OpenShardedIngestService(store, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			service = restarted
+			if err := service.FlushTenant(ctx, tenant); err != nil {
+				t.Fatal(err)
+			}
+			check(IngestStateCommitted)
+
+			// A fresh acceptance of a committed payload can finish before
+			// the first takeover of an older, still unpublished conflict.
+			orphan(conflict)
+			local(original, "")
+			check(IngestStateCommitted)
+			recoverStream(false)
+			check(IngestStateCommitted)
+
+			// A checkpoint retry must not restore an already resolved failure.
+			orphan(conflict)
+			recoverStream(true)
+			check(IngestStateFailed)
+			local(original, "")
+			recoverStream(false)
+			check(IngestStateCommitted)
+
+			// Even the first takeover of an older replay must leave a newer
+			// local failure and its cached status intact.
+			orphan(original)
+			local(conflict, IngestErrorIdempotencyConflict)
+			recoverStream(false)
+			check(IngestStateFailed)
+
+			// A newer exact replay clears that failure, but its cleanup must
+			// never clear a subsequent conflict.
+			orphan(original)
+			recoverStream(true)
+			check(IngestStateCommitted)
+			local(conflict, IngestErrorIdempotencyConflict)
+			recoverStream(false)
+			check(IngestStateFailed)
+			if version, err := store.CurrentVersion(ctx, tenant); err != nil || version != 1 {
+				t.Fatalf("graph version after replay = %d, err = %v", version, err)
+			}
+		})
 	}
 }
 

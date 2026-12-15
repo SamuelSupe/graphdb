@@ -1,6 +1,6 @@
 # Write And Ingest
 
-Applies to **GGraphDB 2.8.1**; see [release validation](../release-checklist.md#281-qualification) and [version boundaries](../naming-and-compatibility.md).
+This reference retains 2.x local-disk examples and includes the **3.2.1** rules for WAL receipt recovery and writer takeover. For 3.x object storage, follow the [deployment guide](release-deployment.md) and [OpenAPI contract](../openapi.yaml).
 
 [中文](write-ingest.zh-CN.md)
 
@@ -326,6 +326,13 @@ Response fields:
 
 ### Successful batch receipt retention
 
+WAL writers order attempts for the same batch by acceptance time. An exact retry
+of a committed batch records its acceptance time separately so delayed recovery
+cannot make an earlier failure current again. These records and failure markers
+are removed with the tenant. They do not extend the original receipt lifetime.
+On stores without conditional deletion, a downgraded writer may still report
+an earlier failure that the current writer recognizes as resolved.
+
 Standalone writers automatically retain successful ingest receipts for 12 hours
 by default. `GRAPHDB_INGEST_RECEIPT_GC_ENABLED` defaults to `true` and
 `GRAPHDB_INGEST_RECEIPT_MAX_AGE` to `12h`. Tenant setting
@@ -370,7 +377,9 @@ and after a barrier can still form their own cohort or ordinary fast batch. A
 batch-apply fallback reuses the already-checked cohort guards rather than
 rechecking them against versions created earlier in the same flush.
 
-### Local WAL mode
+### WAL acceptance and status
+
+Version 3.2.1 persists WAL segments and checkpoints in object storage. References to local files and fsync below apply only to 2.x.
 
 `graphdb serve` defaults to synchronous `200/207` ingestion. The standalone
 Compose configuration selects `GRAPHDB_INGEST_MODE=wal` with sync durability.
@@ -417,9 +426,17 @@ Content-Type: application/json
 }
 ```
 
-Poll the returned resource until `state` is `committed` or `failed`. A terminal
-status embeds the final result; `recovery_pending=true` means the service is
-rebuilding WAL state and the batch remains queryable:
+If the writer stops abruptly after a durable `202`, a replacement with a
+different instance ID may be ready while it waits for the old WAL lease to
+expire and takes over the stream. During that window, `status_url` can return
+a temporary `404`. Poll with backoff up to your recovery deadline. If you
+resubmit, preserve the tenant, source, collector, batch ID, idempotency key
+and payload. After receipt GC, a `404` can also mean that resubmission would
+create a new write.
+
+Poll until `state` is `committed` or `failed`. When `recovery_pending=true`,
+the current writer is rebuilding WAL state for a known batch. The terminal
+status embeds the final result.
 
 ```json
 {
@@ -433,6 +450,8 @@ rebuilding WAL state and the batch remains queryable:
   "result": {"batch_id": "aws-batch-001", "version": 43, "applied": 1, "failed": 0}
 }
 ```
+
+#### Local-disk WAL configuration and recovery in 2.x
 
 Main settings are `GRAPHDB_INGEST_WAL_DIR` (default
 `${GRAPHDB_DATA_DIR}/wal/ingest`), `GRAPHDB_INGEST_WAL_DURABILITY=sync|os`,

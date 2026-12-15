@@ -28,6 +28,7 @@ const (
 	walCRCBytes                      = coord.FrameCRCSize
 	walMaxFrameBytes                 = 32 << 20
 	maxSnapshotDecompressedBytes     = 256 << 20
+	minSnapshotEntryBytes            = 40 // key/value lengths, revision and three timestamps
 	walFilePrefix                    = "wal."
 	walFileSuffix                    = ".log"
 	snapMagic                        = "GCS2"
@@ -37,7 +38,10 @@ const (
 	snapshotRestoreEpochSafetyMargin = int64(1000)
 )
 
-var ErrWALCorrupt = errors.New("coord: WAL file is corrupt")
+var (
+	ErrWALCorrupt       = errors.New("coord: WAL file is corrupt")
+	errSnapshotTooLarge = fmt.Errorf("coord: snapshot exceeds max decompressed size %d", maxSnapshotDecompressedBytes)
+)
 
 type walOpType uint8
 
@@ -289,7 +293,16 @@ func replayWALFile(filePath string, allowTailTruncate bool, apply func(walRecord
 }
 
 func encodeSnapshotBinary(p snapshotPayload) ([]byte, error) {
-	w := coord.BinWriter{B: make([]byte, 0, 128+len(p.Entries)*64)}
+	// Avoid allocating the entire buffer when the entries alone exceed the
+	// restore limit. Check the final payload too, including leases and epochs.
+	var entryBytes uint64
+	for _, e := range p.Entries {
+		entryBytes += minSnapshotEntryBytes + uint64(len(e.Key)) + uint64(len(e.Value))
+	}
+	if entryBytes > maxSnapshotDecompressedBytes {
+		return nil, errSnapshotTooLarge
+	}
+	w := coord.BinWriter{B: make([]byte, 0, 128+entryBytes)}
 	w.B = append(w.B, snapMagic...)
 	w.U8(snapFormatVersion)
 	w.U64(p.Revision)
@@ -306,6 +319,9 @@ func encodeSnapshotBinary(p snapshotPayload) ([]byte, error) {
 	for ns, ep := range p.MaxEpochs {
 		w.Str(ns)
 		w.U64(uint64(ep))
+	}
+	if len(w.B) > maxSnapshotDecompressedBytes {
+		return nil, errSnapshotTooLarge
 	}
 	var out bytes.Buffer
 	gz, err := gzip.NewWriterLevel(&out, gzip.BestSpeed)
@@ -333,7 +349,7 @@ func decodeSnapshotBinary(data []byte) (snapshotPayload, error) {
 		return snapshotPayload{}, err
 	}
 	if len(raw) > maxSnapshotDecompressedBytes {
-		return snapshotPayload{}, fmt.Errorf("coord: snapshot exceeds max decompressed size %d", maxSnapshotDecompressedBytes)
+		return snapshotPayload{}, errSnapshotTooLarge
 	}
 	if len(raw) < 5 || string(raw[0:4]) != snapMagic || raw[4] != snapFormatVersion {
 		return snapshotPayload{}, fmt.Errorf("coord: invalid snapshot header")
@@ -341,7 +357,7 @@ func decodeSnapshotBinary(data []byte) (snapshotPayload, error) {
 	r := coord.BinReader{B: raw, Pos: 5}
 	p := snapshotPayload{Revision: r.U64(), CreatedAt: r.Time(), Leases: make(map[string]coord.Lease), MaxEpochs: make(map[string]int64)}
 	nEntries := uint64(r.U32())
-	if r.Err != nil || nEntries > uint64(len(r.B)-r.Pos)/40 {
+	if r.Err != nil || nEntries > uint64(len(r.B)-r.Pos)/minSnapshotEntryBytes {
 		return snapshotPayload{}, io.ErrUnexpectedEOF
 	}
 	p.Entries = make([]coord.Entry, 0, min(int(nEntries), 4096))

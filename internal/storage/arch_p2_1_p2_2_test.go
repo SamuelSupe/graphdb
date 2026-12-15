@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -458,6 +459,176 @@ func TestResolvedIngestOverlayMatchesColdGraph(t *testing.T) {
 				if err != nil || usable {
 					t.Fatalf("unverified ingest hint %q allowed overlay=%v, err=%v", hint, usable, err)
 				}
+			}
+		})
+	}
+}
+
+func TestBranchPreservesDeletedStandardRelations(t *testing.T) {
+	ctx := t.Context()
+	objects := NewMemoryStore()
+	store := NewTenantStore(objects, "graphdb")
+	if _, err := store.Commit(ctx, "source", graph.Mutations{
+		DeleteRelationTypes: []string{"connects_to"},
+		UpsertEntities:      []graph.Entity{{ID: "host:1", Kind: "host"}},
+	}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CloneTenantAtVersion(ctx, "source", 1, "copy"); err != nil {
+		t.Fatal(err)
+	}
+	cold := NewTenantStore(objects, "graphdb")
+	branch, _, err := cold.Load(ctx, "copy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, found := branch.RelationTypes["connects_to"]; found {
+		t.Fatal("branch restored a standard relation deleted by the source")
+	}
+	if _, found := branch.RelationTypes["contains"]; !found {
+		t.Fatal("branch lost a retained standard relation")
+	}
+}
+
+func TestBranchRetryOnlyResumesMatchingSourceVersion(t *testing.T) {
+	ctx := t.Context()
+	objects := &failPutOnceStore{ObjectStore: NewMemoryStore(), contains: "/copy/commits/"}
+	store := NewTenantStore(objects, "graphdb")
+	for _, id := range []string{"one", "two"} {
+		if _, err := store.Commit(ctx, "source", graph.Mutations{
+			UpsertEntities: []graph.Entity{{ID: id, Kind: "host"}},
+		}, CommitOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.CloneTenantAtVersion(ctx, "source", 1, "copy"); err == nil || !objects.failed {
+		t.Fatalf("expected interrupted branch publication, got %v", err)
+	}
+	if err := store.EnsureTenantWritable(ctx, "copy"); !errors.Is(err, ErrTenantInitializing) {
+		t.Fatalf("incomplete branch allowed other writes: %v", err)
+	}
+	if _, err := store.CloneTenantAtVersion(ctx, "copy", 0, "partial"); !errors.Is(err, ErrTenantInitializing) {
+		t.Fatalf("cloned an unfinished branch: %v", err)
+	}
+	if _, err := store.CloneTenantAtVersion(ctx, "source", 2, "copy"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("different version took over pending creation: %v", err)
+	}
+	if _, err := store.CloneTenantAtVersion(ctx, "source", 1, "copy"); err != nil {
+		t.Fatalf("retry failed: %v", err)
+	}
+	cold := NewTenantStore(objects, "graphdb")
+	g, m, err := cold.Load(ctx, "copy")
+	if err != nil || m.Version != 1 || g.Entities.Len() != 1 {
+		t.Fatalf("recovered branch: %+v, err=%v", m, err)
+	}
+	if _, ok := g.Entities.Get("one"); !ok {
+		t.Fatal("original branch entity missing")
+	}
+	if err := cold.EnsureTenantWritable(ctx, "copy"); err != nil {
+		t.Fatalf("branch still blocked: %v", err)
+	}
+	if _, err := store.CloneTenantAtVersion(ctx, "source", 1, "copy"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("completed branch could be replaced: %v", err)
+	}
+	if _, err := store.SetTenantStatus(ctx, "source", TenantStatusDeleted); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CloneTenantAtVersion(ctx, "source", 1, "deleted"); !errors.Is(err, ErrTenantDeleted) {
+		t.Fatalf("cloned a deleted tenant: %v", err)
+	}
+}
+
+func TestBranchRespectsAcceptedDestinationWrites(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	objects := NewMemoryStore()
+	store := NewTenantStore(objects, "graphdb")
+	defer store.StopBackground()
+	if _, err := store.Commit(ctx, "source", graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "original", Kind: "host"}},
+	}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := testIngestServiceConfig(t)
+	cfg.FlushInterval = time.Hour
+	cfg.WAL.Objects, cfg.WAL.Prefix = objects, "graphdb"
+	svc, err := OpenIngestService(store, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer crashIngestService(t, svc)
+	for _, version := range []int64{0, 1} {
+		target := fmt.Sprintf("pending-%d", version)
+		accepted, err := svc.Accept(ctx, target, ingestEntityRequest("accepted", "host:wal"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.CloneTenantAtVersion(ctx, "source", version, target); !errors.Is(err, ErrConflict) {
+			t.Fatalf("version %d ignored an accepted write: %v", version, err)
+		}
+		if result, err := svc.WaitCommitted(ctx, accepted); err != nil || result.Applied != 1 {
+			t.Fatalf("version %d blocked an accepted write: %+v, err=%v", version, result, err)
+		}
+	}
+}
+
+func TestBranchRetryAfterManifestPublication(t *testing.T) {
+	ctx := t.Context()
+	for _, tc := range []struct {
+		stage   string
+		version int64
+	}{
+		{"registry", 0},
+		{"activation", 1},
+	} {
+		t.Run(tc.stage, func(t *testing.T) {
+			base := NewMemoryStore()
+			source := NewTenantStore(base, "graphdb")
+			if _, err := source.Commit(ctx, "source", graph.Mutations{
+				UpsertEntities: []graph.Entity{{ID: "original", Kind: "host"}},
+			}, CommitOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			var fault ObjectStore = &failActiveMetadataStore{ObjectStore: base, key: source.tenantMetadataKey("copy")}
+			if tc.stage == "registry" {
+				fault = &failPutOnceStore{ObjectStore: base, contains: source.tenantRegistryKey()}
+			} else {
+				// Older heads have no content hash. A retry will read this same
+				// version from history after the source advances.
+				head, meta, err := source.getManifest(ctx, "source")
+				if err != nil {
+					t.Fatal(err)
+				}
+				head.DataHash = ""
+				if _, err := source.putManifestMeta(ctx, "source", head, meta); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writer := NewTenantStore(fault, "graphdb")
+			if _, err := writer.CloneTenantAtVersion(ctx, "source", tc.version, "copy"); err == nil {
+				t.Fatal("expected interrupted branch")
+			}
+			cold := NewTenantStore(base, "graphdb")
+			cold.InstanceID = writer.InstanceID
+			info, err := cold.GetTenantInfo(ctx, "copy")
+			if err != nil || info.Status != TenantStatusInitializing || info.ManifestVersion != tc.version {
+				t.Fatalf("interrupted branch: %+v, err=%v", info, err)
+			}
+			if _, err := source.Commit(ctx, "source", graph.Mutations{
+				UpsertEntities: []graph.Entity{{ID: "later", Kind: "host"}},
+			}, CommitOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			m, err := cold.CloneTenantAtVersion(ctx, "source", tc.version, "copy")
+			if err != nil || m.Version != tc.version {
+				t.Fatalf("retry changed version: %+v, err=%v", m, err)
+			}
+			ids, err := cold.ListManagedTenants(ctx)
+			if err != nil || !slices.Contains(ids, "copy") {
+				t.Fatalf("recovered branch missing from registry: %v, err=%v", ids, err)
+			}
+			if err := cold.EnsureTenantWritable(ctx, "copy"); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

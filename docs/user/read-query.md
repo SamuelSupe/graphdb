@@ -1,6 +1,6 @@
 # Read And Query
 
-Applies to **GGraphDB 2.8.1**; see [release validation](../release-checklist.md#281-qualification) and [version boundaries](../naming-and-compatibility.md).
+This reference retains 2.x local-disk examples and includes the **3.2.1** rules for grouped timestamps and index scan budgets. For 3.x object storage, follow the [deployment guide](release-deployment.md) and [OpenAPI contract](../openapi.yaml).
 
 [中文](read-query.zh-CN.md)
 
@@ -351,6 +351,10 @@ case-sensitive value semantics. Scalar indexes on `any`/array/object fields and
 cold catalogs without the graph schema fall back to entity scanning when needed.
 A loaded graph can use scalar indexes once its schema or values prove coverage. Signed zero compares
 and indexes identically to zero, including existing persisted negative-zero keys.
+
+For timestamp metadata groups, `having` compares instants at nanosecond precision.
+Group keys are still returned as UTC strings. Both paginated and aggregate queries
+count examined in-memory field index keys toward scan counts and query cost.
 
 Unsorted field-index pages now seek and merge immutable postings from the cursor in both JSON and streaming queries, with a bounded decoded-postings cache. Materialized neighbor pages reuse an ordered adjacency view; a cold view charges the initial edge scan, and later pages charge their visited candidates. Explicit sorts/aggregations and legacy cursors can still require broader work and remain subject to query cost limits.
 

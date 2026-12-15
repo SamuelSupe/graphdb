@@ -1,19 +1,19 @@
-# GGraphDB 3.2.0
+# GGraphDB 3.2.1
 
-[简体中文](README.zh-CN.md) · [v3.2.0 release](https://github.com/SamuelSupe/graphdb/releases/tag/v3.2.0) · [User guide](docs/user/README.md) · [OpenAPI](docs/openapi.yaml) · [Architecture](docs/architecture.en.md)
+[简体中文](README.zh-CN.md) · [v3.2.1 release](https://github.com/SamuelSupe/graphdb/releases/tag/v3.2.1) · [User guide](docs/user/README.md) · [OpenAPI](docs/openapi.yaml) · [Architecture](docs/architecture.en.md)
 
 GGraphDB is a multi-tenant property graph database. Store entities, relationships, snapshots and indexes in S3-compatible storage. Query them using the JSON DSL, GraphQL or the built-in bilingual console.
 
 The `3.0` branch tracks object-storage releases. Use an explicit 3.x tag and the Go module `github.com/SamuelSupe/graphdb/v3`. GitHub **Latest** continues to follow the local-disk 2.x line on `main`. HTTP routes remain under `/v1`.
 
-## What's new in 3.2.0
+## What's new in 3.2.1
 
-- WAL can accept two requests concurrently per tenant by default. It narrows to one under pressure. Multi-slot WAL windows can flush bursts early at 12 queued batches. [Explicit limits](docs/user/release-deployment.md) can retain the shared write gate.
-- Build WAL checkpoints off the append path. Coordinated deployments confirm the recovery archive before retiring segments. All WAL shards share the queue budget.
-- Verify simple ingest changes against a commit fingerprint before serving an incremental read. Coalesce bounded index targets when builds are busy.
-- Set `GRAPHDB_MEMORY_BUDGET_BYTES` to size caches, maintenance and WAL admission together. Inspect reverse index usage and write traffic by purpose.
+- An S3 writer can recover from a lost WAL lease renewal response. During [WAL takeover](docs/user/README.md#write-and-read-a-version), an older failure can no longer hide a later successful retry.
+- Empty tenants remain readable after compaction and restart. Interrupted historical branches can resume with the same source, version and graph contents.
+- Queries grouped by creation or update time compare timestamps at nanosecond precision in `having`. Pagination and aggregation now count scanned in-memory index keys against query limits.
+- For large tenants, a slow usage refresh can return the previous sample with `stale: true`. Check `checked_at` before using a sample for capacity planning.
 
-See the [architecture](docs/architecture.en.md), [validation results in Chinese](docs/architecture-3.2-validation.zh-CN.md) and [version notes](release/object-storage.md). For upgrades from 3.0.0 or 3.1.x, [drain writes and back up the complete deployment](docs/user/release-deployment.md#upgrade-and-recovery). A 2.x data directory requires a separate migration.
+Read the [release notes](release/object-storage.md) and [architecture](docs/architecture.en.md). Before upgrading from an earlier 3.x release, [drain writes and back up the complete deployment](docs/user/release-deployment.md#upgrade-and-recovery). A 2.x data directory requires a separate migration.
 
 ## Start
 

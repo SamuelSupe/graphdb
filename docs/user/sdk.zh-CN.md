@@ -5,7 +5,7 @@
 GGraphDB 提供基于 HTTP API 的轻量 Go 和 Python SDK。SDK 不导入服务端
 `internal` 包，可以安全地 vendoring 到采集器、内部服务和运维工具。
 
-Go 和 Python SDK 均为 `3.2.0`，使用 HTTP `/v1` 接口。两者都支持
+Go 和 Python SDK 均为 `3.2.1`，使用 HTTP `/v1` 接口。两者都支持
 direct 模式的终态结果（`200` 或 `207`）、WAL 异步接收（`202`）、
 状态轮询、版本检查、前置条件和原子批量写入。
 
@@ -499,6 +499,9 @@ freshness = reader.reader_freshness()
 - 429 时遵守 SDK 重试提示，用相同 payload 和相同 key 重试；
 - 收到 WAL `202` 后，轮询返回的 `status_url` 或使用阻塞式采集接口。
   继续操作前，检查 `failed` 和 `failures` 以确认各条记录的处理结果。
+- Go 的 `WaitIngest` 和 Python 的 `wait_ingest` 会向调用方返回 HTTP `404` 错误。
+  [写入节点接管](write-ingest.zh-CN.md)期间，对刚受理的批次可在限定时间内退避轮询，
+  保留原批次 ID 和请求内容。
 - `idempotency_conflict` 表示 payload 不同，除非 payload 与原请求完全一致，
   不要继续使用同一个 key；
 - 被抑制的 source-priority 冲突会在成功响应中返回，不会成为 SDK 异常。

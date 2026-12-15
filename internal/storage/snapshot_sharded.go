@@ -364,14 +364,23 @@ func (s *TenantStore) getShardedSnapshotCatalog(ctx context.Context, tenantID st
 	if catalog.TenantID != "" && catalog.TenantID != tenantID {
 		return ShardedSnapshotCatalog{}, fmt.Errorf("snapshot catalog tenant mismatch: key tenant %q object %q contains tenant %q", tenantID, key, catalog.TenantID)
 	}
+	// Older compactors published a schema-only snapshot before the first
+	// commit. Accept that exact layout and still load and verify its schema.
+	if catalog.Version <= 0 {
+		legacyEmpty := catalog.Version == 0 && catalog.TenantID == tenantID &&
+			catalog.Key == key && key == s.snapshotCatalogKey(tenantID, 0) &&
+			catalog.Format == snapshotFormatParquetSharded && catalog.Schema.Format == snapshotSchemaFormatParquet &&
+			catalog.Schema.Key == s.snapshotSchemaKey(tenantID, 0) && catalog.Schema.ContentHash != "" &&
+			len(catalog.EntityPages) == 0 && len(catalog.EdgeShards) == 0
+		if !legacyEmpty {
+			return ShardedSnapshotCatalog{}, ErrNotFound
+		}
+	}
 	if catalog.TenantID == "" {
 		catalog.TenantID = tenantID
 	}
 	if catalog.Key == "" {
 		catalog.Key = key
-	}
-	if catalog.Version <= 0 {
-		return ShardedSnapshotCatalog{}, ErrNotFound
 	}
 	return catalog, nil
 }
@@ -446,6 +455,9 @@ func (s *TenantStore) loadSnapshotFromCatalog(ctx context.Context, tenantID stri
 	}
 	if schema.TenantID != "" && schema.TenantID != tenantID {
 		return graph.Snapshot{}, stats, fmt.Errorf("snapshot schema tenant mismatch: key tenant %q object %q contains tenant %q", tenantID, catalog.Schema.Key, schema.TenantID)
+	}
+	if catalog.Version == 0 && (schema.Version != 0 || schema.TenantID != tenantID || snapshotSchemaContentHash(schema) != catalog.Schema.ContentHash) {
+		return graph.Snapshot{}, stats, fmt.Errorf("version-zero snapshot schema mismatch for tenant %q", tenantID)
 	}
 	snapshot = graph.Snapshot{
 		Version:       catalog.Version,

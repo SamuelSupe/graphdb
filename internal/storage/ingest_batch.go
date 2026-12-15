@@ -224,8 +224,18 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 			return nil, err
 		} else if receipt.found {
 			previous := receipt.record
-			if entry.Prepared != nil && !storedIngestResultsEqual(previous.Result, entry.Prepared.Result) {
-				return nil, fmt.Errorf("%w: prepared ingest result conflicts with saved receipt for batch %q", ErrIngestRepairRequired, request.BatchID)
+			if entry.Prepared != nil {
+				if !storedIngestResultsEqual(previous.Result, entry.Prepared.Result) {
+					return nil, fmt.Errorf("%w: prepared ingest result conflicts with saved receipt for batch %q", ErrIngestRepairRequired, request.BatchID)
+				}
+				// The two conditional receipt writes run independently. A prepared
+				// retry can find just one after a failed PUT or a writer crash.
+				// Restore the pair before retiring the WAL or advancing the collector.
+				if request.IdempotencyKey != "" && request.IdempotencyKey != request.BatchID {
+					if err := s.saveIngestBatch(ctx, tenantID, previous); err != nil {
+						return nil, fmt.Errorf("repair prepared ingest receipts: %w", err)
+					}
+				}
 			}
 			result := previous.Result
 			result.Skipped = true

@@ -57,7 +57,8 @@ func TestHTTPIndexHealthAndAsyncRebuildTask(t *testing.T) {
 func awaitIndexTask(t *testing.T, handler http.Handler, taskID string) storage.IndexTask {
 	t.Helper()
 	var task storage.IndexTask
-	for i := 0; i < 20; i++ {
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
 		req := httptest.NewRequest(http.MethodGet, "/v1/indexes/tasks/"+taskID, nil)
 		req.Header.Set("X-Tenant-ID", "tenant-a")
 		rr := httptest.NewRecorder()
@@ -68,11 +69,12 @@ func awaitIndexTask(t *testing.T, handler http.Handler, taskID string) storage.I
 		if err := json.Unmarshal(rr.Body.Bytes(), &task); err != nil {
 			t.Fatalf("decode task get: %v", err)
 		}
-		if task.Status != "running" {
+		if task.Status != "running" && task.Status != "queued" {
 			return task
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	t.Fatalf("index task %s did not complete: %+v", taskID, task)
 	return task
 }
 

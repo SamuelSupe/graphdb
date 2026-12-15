@@ -94,3 +94,65 @@ func TestArch_P2_2_HTTPPITRHistoryGraphAtAndBranchClone(t *testing.T) {
 		t.Fatalf("branched tenant entities=%d err=%v, want 1", gBranch.Entities.Len(), err)
 	}
 }
+
+func TestBranchAtRequiresUnusedTenantAndCompleteRequest(t *testing.T) {
+	ctx := t.Context()
+	objects := storage.NewMemoryStore()
+	store := storage.NewTenantStore(objects, "graphdb")
+	handler := (&Server{Store: store, Mode: "all"}).Handler()
+	seed, err := store.Commit(ctx, "source", graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:1", Kind: "host"}},
+	}, storage.CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateTenant(ctx, "reserved", storage.TenantCreateOptions{Name: "existing"}); err != nil {
+		t.Fatal(err)
+	}
+
+	const path = "/v1/tenants/source/branch-at"
+	t.Run("existing tenant at version zero", func(t *testing.T) {
+		resp := serveJSON(handler, http.MethodPost, path, "", map[string]any{
+			"target_tenant_id": "reserved", "at": seed.UpdatedAt,
+		})
+		if resp.Code != http.StatusConflict {
+			t.Errorf("branch into reserved tenant = %d, want 409", resp.Code)
+		}
+		info, err := store.GetTenantInfo(ctx, "reserved")
+		if err != nil || info.Name != "existing" || info.ManifestVersion != 0 {
+			t.Fatalf("reserved tenant changed: %+v, err=%v", info, err)
+		}
+	})
+	t.Run("empty branch persists", func(t *testing.T) {
+		body := map[string]any{"target_tenant_id": "empty", "version": 0}
+		if resp := serveJSON(handler, http.MethodPost, path, "", body); resp.Code != http.StatusCreated {
+			t.Fatalf("branch at version zero: %d %s", resp.Code, resp.Body)
+		}
+		cold := storage.NewTenantStore(objects, "graphdb")
+		info, err := cold.GetTenantInfo(ctx, "empty")
+		if err != nil || !info.Exists || info.Status != storage.TenantStatusActive || info.ManifestVersion != 0 {
+			t.Errorf("empty branch is not an initialized tenant: %+v, err=%v", info, err)
+		}
+		if resp := serveJSON(handler, http.MethodPost, path, "", body); resp.Code != http.StatusConflict {
+			t.Fatalf("duplicate empty branch = %d, want 409", resp.Code)
+		}
+	})
+	t.Run("unknown source", func(t *testing.T) {
+		resp := serveJSON(handler, http.MethodPost, "/v1/tenants/missing/branch-at", "", map[string]any{"target_tenant_id": "from-missing", "version": 0})
+		if resp.Code != http.StatusNotFound {
+			t.Fatalf("branch from missing source = %d, want 404", resp.Code)
+		}
+	})
+	t.Run("trailing document", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(`{"target_tenant_id":"invalid","version":1} {}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("invalid branch request = %d, want 400", rec.Code)
+		}
+		if resp := serveJSON(handler, http.MethodGet, "/v1/tenants/invalid", "", nil); resp.Code != http.StatusNotFound {
+			t.Fatalf("invalid request created a tenant: %d", resp.Code)
+		}
+	})
+}

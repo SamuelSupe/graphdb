@@ -281,7 +281,9 @@ func (s *IngestService) flushTenantGroup(items []*ingestPending) []*ingestPendin
 		for _, pending := range items {
 			s.setPendingRetry(pending, err)
 		}
-		if errors.Is(err, ErrIngestRepairRequired) {
+		// The PREPARED append can fail fatally before graph publication.
+		// Notify waiters just as we do for a failed terminal append.
+		if errors.Is(err, ErrIngestRepairRequired) || errors.Is(err, ErrIngestWALFailed) {
 			s.recordError(err)
 		}
 		return items

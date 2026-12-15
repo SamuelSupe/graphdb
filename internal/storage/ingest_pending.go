@@ -46,7 +46,7 @@ func (s *IngestService) ingestRetryDelay(pending *ingestPending) time.Duration {
 	return delay * time.Duration(jitterPercent) / 100
 }
 
-func (s *IngestService) completePendingBatch(items []*ingestPending, results []IngestResult) {
+func (s *IngestService) completePendingBatch(items []*ingestPending, results []IngestResult, generationFenced bool) {
 	if len(items) == 0 {
 		return
 	}
@@ -55,6 +55,11 @@ func (s *IngestService) completePendingBatch(items []*ingestPending, results []I
 		state := IngestStateCommitted
 		if results[index].Failed > 0 && results[index].Applied == 0 {
 			state = IngestStateFailed
+			if generationFenced {
+				// An old generation cannot write a failure into a recreated
+				// tenant. Its local terminal status is the only receipt.
+				pending.suppressFailureCache = false
+			}
 		}
 		s.completePendingStateLocked(pending, results[index], nil, state)
 	}
@@ -83,7 +88,7 @@ func (s *IngestService) completePendingStateLocked(pending *ingestPending, resul
 		pending.envelope.Request.BatchID,
 	)
 	if s.activeByStatus[statusKey] == pending {
-		if state == IngestStateFailed {
+		if state == IngestStateFailed && !pending.suppressFailureCache {
 			s.cacheFailedStatusLocked(statusKey, pending)
 		} else {
 			delete(s.activeByStatus, statusKey)

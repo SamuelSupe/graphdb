@@ -79,14 +79,8 @@ func executeFieldIndexPage(g *graph.Graph, request Request, plan Plan, cursor cu
 			if plan.Strategy == "field-index-scan" {
 				filters := filtersForIndexField(plan.IndexField, requestIndexFilters(request))
 				if budget.lookup == nil {
-					match := IndexScanKeyMatcher(filters)
-					err = g.VisitFilteredFieldIDs(request.Kind, plan.IndexField, runtimeIndexBounds(filters), startID, func(key string) (bool, error) {
-						if err := budget.add(1); err != nil {
-							return false, err
-						}
-						budget.scanned++
-						return match(key), nil
-					}, visit)
+					match := runtimeIndexKeyMatcher(filters, budget)
+					err = g.VisitFilteredFieldIDs(request.Kind, plan.IndexField, runtimeIndexBounds(filters), startID, match, visit)
 				} else {
 					used, err = scanner.VisitFilteredFieldIndex(budget.ctx, request.Kind, plan.IndexField, filters, startID, visit)
 				}
@@ -147,7 +141,7 @@ func runtimeCandidateIDs(
 		return g.MatchFieldIndexIDs(request.Kind, plan.IndexField, plan.IndexValues), true, nil
 	case "field-index-scan":
 		ids, err := scanRuntimeFieldIndexIDs(
-			budget.ctx,
+			budget,
 			g,
 			request.Kind,
 			plan.IndexField,

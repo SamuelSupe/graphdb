@@ -45,6 +45,8 @@ func TestCoordCommandInspectAndValidation(t *testing.T) {
 	if err := runCoordCommand(ctx, []string{"unknown"}); err == nil || !strings.Contains(err.Error(), "unknown coord subcommand") {
 		t.Fatalf("unknown subcommand err = %v", err)
 	}
+	t.Setenv("GRAPHDB_S3_BUCKET", "")
+	t.Setenv("S3_BUCKET", "")
 	if err := runCoordCommand(ctx, []string{"rebuild-from-s3", "--data-dir", t.TempDir()}); err == nil || !strings.Contains(err.Error(), "--s3-bucket") {
 		t.Fatalf("rebuild-from-s3 without bucket err = %v", err)
 	}

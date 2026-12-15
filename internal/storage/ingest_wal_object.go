@@ -46,7 +46,17 @@ var (
 	ErrIngestWALFailed               = errors.New("ingest WAL failed")
 	ErrIngestWALRecordTooLarge       = errors.New("ingest WAL payload is too large")
 	ErrIngestWALRecordExceedsSegment = errors.New("ingest WAL record exceeds segment size")
+	errIngestWALLeaseLost            = fmt.Errorf("%w: %w", ErrIngestWALFailed, ErrLeaseHeld)
 )
+
+// A fatal WAL error stops this writer. Only surface backend causes for which
+// the caller can retry on a healthy writer with the same batch identity.
+func ingestWALStorageFailure(err error) error {
+	if errors.Is(err, ErrLeaseHeld) || errors.Is(err, ErrObjectStoreUnavailable) {
+		return fmt.Errorf("%w: %w", ErrIngestWALFailed, err)
+	}
+	return fmt.Errorf("%w: %v", ErrIngestWALFailed, err)
+}
 
 type IngestWALRecordType uint8
 
@@ -314,6 +324,7 @@ type IngestWAL struct {
 	leaseDeadlineMono    time.Time // monotonic local deadline immune to wall-clock skew
 	leaseMu              sync.Mutex
 	renewMu              sync.Mutex
+	unconfirmedRenewal   []byte // last ambiguous lease PUT, protected by renewMu
 	checkpointKey        string
 	checkpointGeneration atomic.Uint64
 	hasCheckpoint        atomic.Bool
@@ -789,12 +800,12 @@ func (w *IngestWAL) leaseExpiredError() error {
 	w.leaseMu.Unlock()
 	if !deadline.IsZero() {
 		if !time.Now().Before(deadline) {
-			return fmt.Errorf("%w: object WAL stream lease expired (local monotonic deadline reached)", ErrIngestWALFailed)
+			return fmt.Errorf("%w: object WAL stream lease expired (local monotonic deadline reached)", errIngestWALLeaseLost)
 		}
 		return nil
 	}
 	if !exp.IsZero() && !time.Now().UTC().Before(exp) {
-		return fmt.Errorf("%w: object WAL stream lease expired at %s", ErrIngestWALFailed, exp.Format(time.RFC3339))
+		return fmt.Errorf("%w: object WAL stream lease expired at %s", errIngestWALLeaseLost, exp.Format(time.RFC3339))
 	}
 	return nil
 }
@@ -965,6 +976,7 @@ func (w *IngestWAL) startLeaseRenewal(lease acquiredWALStreamLease) {
 	w.leaseMeta = lease.meta
 	w.leaseExpiresAt = lease.expiresAt
 	w.leaseDeadlineMono = lease.localDeadline
+	w.unconfirmedRenewal = nil
 	w.leaseClose = make(chan struct{})
 	w.leaseWG.Add(1)
 	go w.runLeaseRenewal()
@@ -1021,11 +1033,11 @@ func (w *IngestWAL) renewLease() bool {
 			return true
 		}
 		if errors.Is(err, coord.ErrLeaseFenced) || errors.Is(err, coord.ErrLeaseHeld) {
-			w.recordError(fmt.Errorf("%w: object WAL stream lease was taken over by another writer", ErrIngestWALFailed))
+			w.recordError(fmt.Errorf("%w: object WAL stream lease was taken over by another writer", errIngestWALLeaseLost))
 			return false
 		}
 		if !prevDeadline.IsZero() && !time.Now().Before(prevDeadline) {
-			w.recordError(fmt.Errorf("%w: object WAL stream lease expired before renewal succeeded: %v", ErrIngestWALFailed, err))
+			w.recordError(fmt.Errorf("%w: object WAL stream lease expired before renewal succeeded: %v", errIngestWALLeaseLost, err))
 		}
 		return false
 	}
@@ -1045,6 +1057,24 @@ func (w *IngestWAL) renewLease() bool {
 		return false
 	}
 	written, err := w.objects.PutConditional(ctx, w.leaseKey, payload, PutCondition{IfMatch: meta.ETag})
+	if errors.Is(err, ErrConflict) && len(w.unconfirmedRenewal) > 0 && time.Now().Before(prevDeadline) {
+		// A timed-out PUT can commit after its response is lost. Require an
+		// exact match to our own previous bytes (including stream, owner,
+		// fence and epoch), then win a fresh CAS before the local deadline.
+		retryCtx, stop := context.WithDeadline(ctx, prevDeadline)
+		defer stop()
+		raw, current, readErr := w.objects.GetWithMeta(retryCtx, w.leaseKey)
+		var lease objectWALStreamLease
+		if readErr == nil && current.ETag != "" && current.ETag != meta.ETag &&
+			bytes.Equal(raw, w.unconfirmedRenewal) && json.Unmarshal(raw, &lease) == nil &&
+			time.Now().UTC().Before(lease.ExpiresAt) && time.Now().Before(prevDeadline) {
+			written, err = w.objects.PutConditional(retryCtx, w.leaseKey, payload, PutCondition{IfMatch: current.ETag})
+			if err == nil && !time.Now().Before(prevDeadline) {
+				err = ErrConflict
+			}
+		}
+	}
+	w.unconfirmedRenewal = nil
 	if err == nil {
 		nextDeadline := reqStart.Add(w.config.LeaseTTL)
 		w.leaseMu.Lock()
@@ -1057,11 +1087,12 @@ func (w *IngestWAL) renewLease() bool {
 		return true
 	}
 	if errors.Is(err, ErrConflict) {
-		w.recordError(fmt.Errorf("%w: object WAL stream lease was taken over by another writer", ErrIngestWALFailed))
+		w.recordError(fmt.Errorf("%w: object WAL stream lease was taken over by another writer", errIngestWALLeaseLost))
 		return false
 	}
+	w.unconfirmedRenewal = payload
 	if !prevDeadline.IsZero() && !time.Now().Before(prevDeadline) {
-		w.recordError(fmt.Errorf("%w: object WAL stream lease expired before renewal succeeded: %v", ErrIngestWALFailed, err))
+		w.recordError(fmt.Errorf("%w: object WAL stream lease expired before renewal succeeded: %v", errIngestWALLeaseLost, err))
 	}
 	return false
 }
@@ -1581,7 +1612,7 @@ func (s *objectWALWriterState) flushGroup(requests []ingestWALAppendRequest) {
 			// Advance sequence number if an interrupted attempt already used segName.
 			s.nextSeq++
 		}
-		fatalErr := fmt.Errorf("%w: %v", ErrIngestWALFailed, putErr)
+		fatalErr := ingestWALStorageFailure(putErr)
 		s.wal.recordError(fatalErr)
 		for _, req := range admitted {
 			req.respCh <- ingestWALAppendResponse{err: fatalErr}
@@ -1602,7 +1633,7 @@ func (s *objectWALWriterState) flushGroup(requests []ingestWALAppendRequest) {
 					postErr = s.wal.leaseExpiredError()
 				}
 				if postErr == nil {
-					postErr = fmt.Errorf("%w: failed to verify WAL stream lease after slow segment upload", ErrIngestWALFailed)
+					postErr = fmt.Errorf("%w: failed to verify WAL stream lease after slow segment upload", errIngestWALLeaseLost)
 				}
 			} else {
 				postErr = s.wal.currentError()

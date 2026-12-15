@@ -1,6 +1,6 @@
 # GGraphDB release checklist
 
-## 3.2.0 object-storage release
+## 3.2.1 object-storage release
 
 Qualify a reviewed commit on branch `3.0`. Use Linux with Go 1.27.3, Node 24, Python 3, curl, Git and GNU tar. On macOS use an OrbStack Linux machine. The tag workflow in this checkout targets 2.x. Release 3.x manually with the steps below.
 
@@ -10,12 +10,12 @@ Configure an empty test bucket and inject `GRAPHDB_TEST_BACKUP_S3_ENDPOINT`, `GR
 
 ```sh
 export GRAPHDB_GATE_OUTPUT="$(mktemp -d)"
-export GRAPHDB_GATE_UPGRADE_FROM=/path/to/verified-v3.1.1/graphdb
+export GRAPHDB_GATE_UPGRADE_FROM=/path/to/verified-v3.2.0/graphdb
 GRAPHDB_GATE_SOAK=1 scripts/release_gate.sh
 ```
 
 - Verify workspace hygiene, frozen versions, Go modules, build, vet, uncached Go tests with and without the race detector, Node console tests and Python tests. Inspect skipped tests. `RELEASE_GATE_VERIFY_ONLY=1` stops after these checks. `RELEASE_GATE_SKIP_STATIC=1` runs integration only when the preceding checks ran separately.
-- Confirm reader visibility and write rejection, exclusive writer leases, takeover after SIGKILL following a durable 202, retry deduplication and cold restart. With `GRAPHDB_GATE_UPGRADE_FROM` set, compare snapshots and receipts across a stopped 3.1.1 to 3.2.0 upgrade, then check historical reads, branching and restart.
+- Confirm reader visibility and write rejection, exclusive writer leases, takeover after SIGKILL following a durable 202, retry deduplication and cold restart. With `GRAPHDB_GATE_UPGRADE_FROM` set, compare snapshots and receipts across a stopped 3.2.0 to 3.2.1 upgrade, then check historical reads, branching and restart. Repeat with a verified 3.1.1 binary and a fresh output directory to check the previous minor release.
 - Verify Python live-server tests, direct and WAL end-to-end checks, 4 writers and 16 readers, then compare complete snapshots across each restart. `GRAPHDB_GATE_SOAK=1` adds a 30-minute run with compaction, GC and index rebuild. Review `soak-report.txt`, including errors, reader lag, index health and maintenance results.
 - Exercise the [production templates](../deploy/production/README.md), coordinator election, cold restart, archive-only recovery and a fresh reader. In Chrome, inspect the overview, diagnostic details, cluster and connection pages in both languages. Record which infrastructure and architectures were actually exercised.
 
@@ -23,8 +23,8 @@ GRAPHDB_GATE_SOAK=1 scripts/release_gate.sh
 
 ```sh
 scripts/package_v3.sh dist
-(cd dist && sha256sum -c graphdb-v3.2.0.tar.gz.sha256 && tar -xzf graphdb-v3.2.0.tar.gz)
-(cd dist/v3.2.0 && sha256sum -c SHA256SUMS)
+(cd dist && sha256sum -c graphdb-v3.2.1.tar.gz.sha256 && tar -xzf graphdb-v3.2.1.tar.gz)
+(cd dist/v3.2.1 && sha256sum -c SHA256SUMS)
 ```
 
 The packager builds from `git archive HEAD` and stamps the full commit and commit date. It creates three archives and a checksum file for each. Check both Linux archives against their counterparts in the full archive. Run `graphdb version` and repeat the integration gate with `GRAPHDB_GATE_BINARY` set to the absolute path of the extracted Linux server and a fresh output directory.

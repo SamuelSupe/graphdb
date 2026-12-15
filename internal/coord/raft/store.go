@@ -273,17 +273,15 @@ func (s *Store) Watch(ctx context.Context, prefix string, since uint64) (<-chan 
 	if role != RoleLeader {
 		return nil, &coord.NotLeaderError{LeaderEndpoint: s.node.LeaderEndpoint()}
 	}
-	watchCtx, cancelWatch := context.WithCancel(ctx)
-	ch, err := s.eng.Watch(watchCtx, prefix, since)
+	// Engine.Watch stops its cleanup goroutine on either cancellation or eviction.
+	ch, err := s.eng.Watch(ctx, prefix, since)
 	if err != nil {
-		cancelWatch()
 		return nil, err
 	}
 	// Re-verify leadership after Watch registration to close the step-down race
 	// without leaking the newly registered watcher goroutine.
 	role2, term2, _, _, _, _ := s.node.Status()
 	if role2 != RoleLeader || term2 != term {
-		cancelWatch()
 		if s.cfg.AllowFollowerWatch {
 			s.eng.CloseLeaderOnlyWatchers()
 		} else {
@@ -291,10 +289,6 @@ func (s *Store) Watch(ctx context.Context, prefix string, since uint64) (<-chan 
 		}
 		return nil, &coord.NotLeaderError{LeaderEndpoint: s.node.LeaderEndpoint()}
 	}
-	go func() {
-		<-ctx.Done()
-		cancelWatch()
-	}()
 	return ch, nil
 }
 func (s *Store) Snapshot(ctx context.Context) ([]byte, uint64, error) {

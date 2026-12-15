@@ -42,31 +42,36 @@ func scanFieldIndexIDs(ctx context.Context, scanner FieldIndexScanLookup, kind s
 }
 
 func scanRuntimeFieldIndexIDs(
-	ctx context.Context,
+	budget *budget,
 	g *graph.Graph,
 	kind string,
 	field string,
 	filters []Filter,
 ) ([]string, error) {
-	if err := ctx.Err(); err != nil {
+	if err := budget.check(); err != nil {
 		return nil, err
 	}
 	fieldFilters := filtersForIndexField(field, filters)
-	matchesKey := IndexScanKeyMatcher(fieldFilters)
-	match := func(key string) (bool, error) {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		if err := ConsumeIndexScanCost(ctx, 1); err != nil {
-			return false, err
-		}
-		return matchesKey(key), nil
-	}
+	match := runtimeIndexKeyMatcher(fieldFilters, budget)
 	bounds := runtimeIndexBounds(fieldFilters)
 	if len(bounds) > 0 {
 		return g.ScanFieldIndexRangeIDs(kind, field, bounds, match)
 	}
 	return g.ScanFieldIndexIDs(kind, field, match)
+}
+
+func runtimeIndexKeyMatcher(filters []Filter, budget *budget) func(string) (bool, error) {
+	matchesKey := IndexScanKeyMatcher(filters)
+	return func(key string) (bool, error) {
+		if err := budget.check(); err != nil {
+			return false, err
+		}
+		if err := budget.add(1); err != nil {
+			return false, err
+		}
+		budget.scanned++
+		return matchesKey(key), nil
+	}
 }
 
 func filtersForIndexField(field string, filters []Filter) []Filter {

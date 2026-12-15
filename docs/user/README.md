@@ -1,4 +1,4 @@
-# GGraphDB 3.2.0 user guide
+# GGraphDB 3.2.1 user guide
 
 [简体中文](README.zh-CN.md) · [OpenAPI](../openapi.yaml) · [Version compatibility](../naming-and-compatibility.md)
 
@@ -11,7 +11,7 @@ service or a local Compose deployment to try the HTTP API.
 | Goal | Guide |
 | --- | --- |
 | Create a tenant, commit an edge and query its source | [Quickstart](quickstart.md) |
-| Install a binary, connect to S3 or upgrade 3.0.0 | [Release deployment](release-deployment.md) |
+| Install a binary, connect to S3 or upgrade an earlier 3.x deployment | [Release deployment](release-deployment.md) |
 | Inspect runtime status, graph data and tenant tasks | [Management console](../management-ui.md) |
 | Use a client with batch polling and streaming | [Go and Python SDKs](sdk.md) |
 | Look up operations and response fields | [OpenAPI](../openapi.yaml) |
@@ -54,6 +54,11 @@ Content-Type: application/json
 3. Use the committed version as `min_version` on a subsequent read. If the
    reader cannot satisfy it, inspect `reader_not_fresh` and the retry hint.
 
+If a writer stops after a durable 202, a replacement may return 404 for
+that batch until it takes over the WAL stream. Keep the original batch ID,
+payload and idempotency key. [Poll with backoff and a deadline](sdk.md#retry-guidance).
+Once the receipt has expired and been removed, resubmission can create a new write.
+
 ### Read freshness
 
 | Location | Parameters |
@@ -75,6 +80,9 @@ History lists retained metadata. Reconstruction also needs the underlying
 objects. Set `maintenance.retain_history_window_seconds` in the tenant
 configuration to retain a time window. A graph branch created through
 `POST /v1/tenants/{tenant_id}/branch-at` has its own version sequence.
+Use an unused target name. An existing tenant at version 0 already owns
+its name. To resume an interrupted branch, use the same source, version,
+graph contents and target.
 
 ## Check operations
 
@@ -84,8 +92,13 @@ operations, bytes, lease contention and cache counters. Check the probe's
 `healthy` field even after HTTP 200. The counters describe this process
 and do not apply a cloud provider's prices.
 
+For `GET /v1/tenant-usage`, check `stale` and `checked_at` even on HTTP 200.
+If the last sample contained at least 1,000 objects and has expired, the
+request waits up to one minute for a refresh before returning the previous
+sample with `stale` set to `true`. The first scan has no cached fallback.
+
 ## Earlier releases
 
 The [2.8.1 user guide](https://github.com/SamuelSupe/graphdb/blob/v2.8.1/docs/user/README.md)
 preserves the local-disk, replica and router workflows. Pages marked 2.x
-are historical references. Use the 3.2.0 guides above for this branch.
+are historical references. Use the 3.2.1 guides above for this branch.

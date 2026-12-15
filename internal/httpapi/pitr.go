@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -126,8 +125,7 @@ func (s *Server) branchTenantAt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req branchTenantAtRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
-		writeErrorDetail(w, http.StatusBadRequest, ErrorCodeInvalidJSON, "invalid JSON request body", false, nil)
+	if !decodeJSONBody(w, r, &req, maxConfigRequestBytes) {
 		return
 	}
 	if req.TargetTenantID == "" {

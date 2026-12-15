@@ -61,3 +61,33 @@ func TestTimestampFilterRejectsInvalidValues(t *testing.T) {
 		}
 	}
 }
+
+func TestHavingTimestampUsesInstants(t *testing.T) {
+	start := time.Date(2026, 10, 19, 0, 0, 0, 500000000, time.UTC)
+	g, err := graph.FromSnapshot(graph.Snapshot{
+		Version: 1,
+		Entities: []graph.Entity{
+			{ID: "host:a", Kind: "host", CreatedAt: start, UpdatedAt: start},
+			{ID: "host:b", Kind: "host", CreatedAt: start.Add(time.Nanosecond), UpdatedAt: start.Add(time.Nanosecond)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`FIND host GROUP BY created_at HAVING created_at = "2026-10-19T01:00:00.5+01:00"`,
+		`FIND host GROUP BY updated_at HAVING NOT (updated_at > "2026-10-19T00:00:00.5Z")`,
+	} {
+		request, err := ParseGQL(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := Execute(g, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(response.Groups) != 1 || response.Groups[0].Key[request.GroupBy[0]] != "2026-10-19T00:00:00.500000000Z" || response.Groups[0].Aggregates["count"] != 1 {
+			t.Errorf("%s: unexpected groups %+v", q, response.Groups)
+		}
+	}
+}

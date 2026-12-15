@@ -341,6 +341,8 @@ func TestProp_EngineWatcherCloseZeroGoroutineLeak(t *testing.T) {
 		t.Fatalf("engine.Open: %v", err)
 	}
 	defer eng.Close()
+	cluster := newSimCluster(t, 1, false, 0)
+	_, leader := cluster.waitLeader(5 * time.Second)
 
 	runtime.GC()
 	before := runtime.NumGoroutine()
@@ -349,8 +351,12 @@ func TestProp_EngineWatcherCloseZeroGoroutineLeak(t *testing.T) {
 		if _, err := eng.Watch(context.Background(), "/kv/", 0); err != nil {
 			t.Fatalf("Watch: %v", err)
 		}
+		if _, err := leader.Watch(context.Background(), "/kv/", 0); err != nil {
+			t.Fatalf("Raft Watch: %v", err)
+		}
 	}
 	eng.CloseAllWatchers()
+	leader.Engine().CloseAllWatchers()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if runtime.NumGoroutine() <= before+5 {
@@ -358,5 +364,5 @@ func TestProp_EngineWatcherCloseZeroGoroutineLeak(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("goroutine leak after CloseAllWatchers: before=%d after=%d (launched %d watchers)", before, runtime.NumGoroutine(), count)
+	t.Fatalf("goroutine leak after CloseAllWatchers: before=%d after=%d (launched %d watchers)", before, runtime.NumGoroutine(), 2*count)
 }

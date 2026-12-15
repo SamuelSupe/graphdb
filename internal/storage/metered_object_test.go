@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/codes"
+
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 func TestObjectOperationStatusClassifiesUnsupportedConditionalDelete(t *testing.T) {
@@ -217,7 +219,10 @@ func TestRequiredMissingManifestStillCreatesErrorSpan(t *testing.T) {
 	ctx := context.Background()
 	objects := NewMemoryStore()
 	store := NewTenantStore(NewMeteredObjectStore(objects, nil, nil), "test")
-	if _, err := store.InitTenant(ctx, "tenant-a"); err != nil {
+	// A version-zero tenant has no snapshot requiring a manifest.
+	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
+	}, CommitOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Compact(ctx, "tenant-a"); err != nil {

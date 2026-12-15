@@ -388,6 +388,9 @@ func (s *TenantStore) Compact(ctx context.Context, tenantID string) (Manifest, e
 	if err != nil {
 		return Manifest{}, err
 	}
+	if loaded.Manifest.Version == 0 {
+		return s.compactEmptyTenant(ctx, tenantID, loaded.Meta.Exists)
+	}
 	g := loaded.Graph
 	manifest := loaded.Manifest
 	alreadyCompacted := manifestCommitTailLength(manifest) == 0 && manifest.Version == manifest.SnapshotVersion && manifest.SnapshotKey != "" && manifest.SnapshotCatalogKey != ""
@@ -467,4 +470,23 @@ func (s *TenantStore) Compact(ctx context.Context, tenantID string) (Manifest, e
 		ctx, tenantID, loaded, snapshotKey, snapshotCatalog.Key, dataHash,
 	)
 	return manifest, err
+}
+
+// Version zero has no commit tail. A first no-op can register a tenant without
+// publishing its head, so initialize it before creating any graph objects.
+func (s *TenantStore) compactEmptyTenant(ctx context.Context, tenantID string, hasHead bool) (Manifest, error) {
+	if !hasHead {
+		if _, err := s.InitTenant(ctx, tenantID); err != nil {
+			return Manifest{}, err
+		}
+	}
+	// Read back the persisted fence and detect a concurrent first commit.
+	current, meta, err := s.getManifest(ctx, tenantID)
+	if err != nil {
+		return Manifest{}, err
+	}
+	if !meta.Exists || current.Version != 0 {
+		return Manifest{}, fmt.Errorf("%w: manifest changed while compacting tenant %q", ErrConflict, tenantID)
+	}
+	return current, nil
 }

@@ -227,7 +227,12 @@ func writeStorageError(w http.ResponseWriter, err error) {
 	if errors.As(err, &pressure) && pressure.RetryAfter > 0 {
 		w.Header().Set("Retry-After", strconv.FormatInt(retryAfterSeconds(pressure.RetryAfter), 10))
 	}
-	response := errorResponseFor(http.StatusInternalServerError, err, "", nil)
+	message := ""
+	if errors.Is(err, storage.ErrIngestWALFailed) {
+		// Backend errors can include object keys and provider diagnostics.
+		message = "ingest WAL is unavailable. Check batch status or retry with the same batch identity"
+	}
+	response := errorResponseFor(http.StatusInternalServerError, err, message, nil)
 	if response.Code == ErrorCodeInternal {
 		response = buildErrorResponse(ErrorCodeInternal, "internal storage error", false, nil)
 	}

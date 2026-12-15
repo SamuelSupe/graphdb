@@ -826,11 +826,12 @@ func TestIngestServiceExactDuplicateDoesNotAdvanceVersion(t *testing.T) {
 
 func TestIngestServiceExactReplayAfterIdentityAttemptFailureStatusCommitted(t *testing.T) {
 	tests := []struct {
-		name   string
-		object ObjectStore
+		name      string
+		object    ObjectStore
+		canDelete bool
 	}{
-		{name: "conditional_delete", object: conditionalDeleteUnsupportedStore{ObjectStore: NewMemoryStore()}},
-		{name: "conditional_delete_supported", object: NewMemoryStore()},
+		{name: "conditional_delete_unsupported", object: conditionalDeleteUnsupportedStore{ObjectStore: NewMemoryStore()}},
+		{name: "conditional_delete_supported", object: NewMemoryStore(), canDelete: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -914,7 +915,71 @@ func TestIngestServiceExactReplayAfterIdentityAttemptFailureStatusCommitted(t *t
 			); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("attempt failure marker after exact replay = %v, want ErrNotFound", err)
 			}
+			// A delayed failure, even with the same acceptance time and a later
+			// completion, cannot restore a resolved failure. Older binaries read
+			// this key directly and reject any successful result stored there.
+			if err := store.PersistIngestAttemptFailure(
+				t.Context(), config.OwnerID, "tenant-a", payloadB, conflictResult, replay.AcceptedAt, time.Now().UTC(),
+			); err != nil {
+				t.Fatal(err)
+			}
+			key := store.ingestAttemptFailureKey("tenant-a", config.OwnerID, payloadA.Source, payloadA.CollectorID, payloadA.BatchID)
+			legacy, _, err := store.loadIngestRecordWithMeta(t.Context(), key)
+			if test.canDelete {
+				if !errors.Is(err, ErrNotFound) {
+					t.Fatalf("legacy failure key after resolution: %+v, %v", legacy, err)
+				}
+			} else if err != nil || legacy.Result.Failed != 1 || legacy.Result.Applied != 0 || !legacy.StartedAt.Equal(conflict.AcceptedAt) {
+				t.Fatalf("legacy failure changed without conditional deletion: %+v, %v", legacy, err)
+			}
 		})
+	}
+}
+
+type interleavedAttemptStore struct {
+	ObjectStore
+	key       string
+	afterRead func()
+}
+
+func (s *interleavedAttemptStore) GetWithMeta(ctx context.Context, key string) ([]byte, ObjectMeta, error) {
+	data, meta, err := s.ObjectStore.GetWithMeta(ctx, key)
+	if key == s.key && s.afterRead != nil {
+		afterRead := s.afterRead
+		s.afterRead = nil
+		afterRead()
+	}
+	return data, meta, err
+}
+
+func TestIngestAttemptResolutionPreservesConcurrentFailure(t *testing.T) {
+	ctx := t.Context()
+	objects := &interleavedAttemptStore{ObjectStore: conditionalDeleteUnsupportedStore{ObjectStore: NewMemoryStore()}}
+	store := NewTenantStore(objects, "test")
+	defer store.StopBackground()
+	const tenant, owner = "tenant-a", "writer"
+	req := ingestEntityRequest("batch-a", "host:a")
+	failure := failedIngestResult(req, ErrIngestIdentityConflict)
+	replay := IngestResult{BatchID: req.BatchID, Applied: 1, Version: 1, Skipped: true, SkipReason: IngestSkipReasonIdempotentReplay}
+	accepted := time.Now().UTC()
+	newer := accepted.Add(time.Second)
+	// A legacy failure with no acceptance time is ordered by its completion.
+	if err := store.PersistIngestAttemptFailure(ctx, owner, tenant, req, failure, time.Time{}, accepted.Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	objects.key = store.ingestAttemptFailureKey(tenant, owner, req.Source, req.CollectorID, req.BatchID)
+	objects.afterRead = func() {
+		// Another flush publishes a failure after takeover read the old one.
+		if err := store.PersistIngestAttemptFailure(ctx, owner, tenant, req, failure, newer, newer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.ResolveIngestAttemptFailure(ctx, owner, tenant, req, replay, accepted, newer.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetIngestAttemptFailure(ctx, owner, tenant, req.Source, req.CollectorID, req.BatchID)
+	if err != nil || !got.StartedAt.Equal(newer) {
+		t.Fatalf("concurrent failure lost: %+v, %v", got, err)
 	}
 }
 
@@ -995,19 +1060,19 @@ func TestIngestServiceRetriesAllPendingAfterAttemptFailure(t *testing.T) {
 					t.Fatalf("load attempt failure marker: %v", err)
 				}
 				tail = seed
-				objects.mu.Lock()
-				objects.failDeleteKey = store.ingestAttemptFailureKey(
-					"tenant-a", config.OwnerID, tail.Source, tail.CollectorID, tail.BatchID,
-				)
-				objects.mu.Unlock()
 			} else {
 				tail = conflict
-				objects.mu.Lock()
-				objects.failKey = store.ingestAttemptFailureKey(
+			}
+			objects.mu.Lock()
+			objects.failKey = store.ingestAttemptFailureKey(
+				"tenant-a", config.OwnerID, tail.Source, tail.CollectorID, tail.BatchID,
+			)
+			if test.resolve {
+				objects.failKey = store.ingestAttemptResolutionKey(
 					"tenant-a", config.OwnerID, tail.Source, tail.CollectorID, tail.BatchID,
 				)
-				objects.mu.Unlock()
 			}
+			objects.mu.Unlock()
 
 			prefixAccepted, err := service.Accept(context.Background(), "tenant-a", prefix)
 			if err != nil {
@@ -1021,14 +1086,9 @@ func TestIngestServiceRetriesAllPendingAfterAttemptFailure(t *testing.T) {
 
 			objects.mu.Lock()
 			persistFailed := objects.failed
-			resolveFailed := objects.deleteFailed
 			objects.mu.Unlock()
-			if test.resolve {
-				if !resolveFailed {
-					t.Fatal("resolver failure was not injected")
-				}
-			} else if !persistFailed {
-				t.Fatal("attempt failure persistence failure was not injected")
+			if !persistFailed {
+				t.Fatal("attempt write failure was not injected")
 			}
 
 			if results[0].Version != 2 || results[0].Applied != 1 || results[0].Failed != 0 {
@@ -1644,6 +1704,57 @@ func TestIngestDurableRetriesMetadataFailureWithoutDuplicateVersion(t *testing.T
 	}
 }
 
+func TestIngestServiceRepairsPartialReceiptBeforeFinalizing(t *testing.T) {
+	for _, missing := range []string{"batch", "idempotency"} {
+		t.Run(missing, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			const tenant = "tenant-a"
+			objects := &failIngestRecordOnceStore{ObjectStore: NewMemoryStore()}
+			store := NewTenantStore(objects, "test")
+			request := ingestEntityRequest("batch-1", "host:1")
+			request.IdempotencyKey = "idem-1"
+			if missing == "batch" {
+				objects.failKey = store.ingestBatchKey(tenant, request.Source, request.CollectorID, request.BatchID)
+			} else {
+				objects.failKey = store.ingestIdempotencyKey(tenant, request.Source, request.CollectorID, request.IdempotencyKey)
+			}
+			service, err := OpenIngestService(store, testIngestServiceConfig(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeIngestService(t, service)
+			submit := func(req IngestRequest) IngestResult {
+				t.Helper()
+				accepted, err := service.Accept(ctx, tenant, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, err := service.WaitCommitted(ctx, accepted)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return result
+			}
+			if result := submit(request); result.Version != 1 || result.Applied != 1 {
+				t.Fatalf("original batch = %+v", result)
+			}
+			status, err := service.Status(ctx, tenant, request.Source, request.CollectorID, request.BatchID)
+			if err != nil || status.State != IngestStateCommitted || status.Result == nil || status.Result.Version != 1 {
+				t.Fatalf("batch status after WAL retry = %+v, err = %v", status, err)
+			}
+			conflict := ingestEntityRequest("batch-2", "host:2")
+			conflict.IdempotencyKey = request.IdempotencyKey
+			if result := submit(conflict); result.ErrorCode != IngestErrorIdempotencyConflict || result.Applied != 0 {
+				t.Fatalf("reused idempotency key with changed payload = %+v", result)
+			}
+			if version, err := store.CurrentVersion(ctx, tenant); err != nil || version != 1 {
+				t.Fatalf("graph version after conflict = %d, err = %v", version, err)
+			}
+		})
+	}
+}
+
 func TestIngestServiceRecoversPreparedCASCohortWithoutDuplicateVersion(t *testing.T) {
 	objects := &failIngestRecordOnceStore{ObjectStore: NewMemoryStore()}
 	store := NewTenantStore(objects, "test")
@@ -1874,11 +1985,9 @@ func TestIngestServiceRecoversLegacyPreparedBatchEnvelope(t *testing.T) {
 
 type failIngestRecordOnceStore struct {
 	ObjectStore
-	mu            sync.Mutex
-	failKey       string
-	failed        bool
-	failDeleteKey string
-	deleteFailed  bool
+	mu      sync.Mutex
+	failKey string
+	failed  bool
 }
 
 type repairRequiredIngestStore struct {
@@ -1906,17 +2015,6 @@ func (s *failIngestRecordOnceStore) PutConditional(ctx context.Context, key stri
 	}
 	s.mu.Unlock()
 	return s.ObjectStore.PutConditional(ctx, key, data, condition)
-}
-
-func (s *failIngestRecordOnceStore) DeleteConditional(ctx context.Context, key string, condition PutCondition) error {
-	s.mu.Lock()
-	if s.failDeleteKey != "" && key == s.failDeleteKey && !s.deleteFailed {
-		s.deleteFailed = true
-		s.mu.Unlock()
-		return errors.New("injected ingest metadata delete failure")
-	}
-	s.mu.Unlock()
-	return s.ObjectStore.DeleteConditional(ctx, key, condition)
 }
 
 func testIngestServiceConfig(t *testing.T) IngestServiceConfig {

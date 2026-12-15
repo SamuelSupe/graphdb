@@ -411,18 +411,23 @@ func (s *TenantStore) saveEncodedIngestRecord(ctx context.Context, tenantID stri
 }
 
 func (s *TenantStore) loadIngestRecordWithMeta(ctx context.Context, key string) (IngestBatchRecord, ObjectMeta, error) {
+	record, meta, _, err := s.loadIngestRecordWithBeforeImage(ctx, key)
+	return record, meta, err
+}
+
+func (s *TenantStore) loadIngestRecordWithBeforeImage(ctx context.Context, key string) (IngestBatchRecord, ObjectMeta, []byte, error) {
 	data, meta, err := s.Objects.GetWithMeta(ctx, key)
 	if err != nil {
-		return IngestBatchRecord{}, meta, err
+		return IngestBatchRecord{}, meta, nil, err
 	}
 	if !isParquetBytes(data) {
-		return IngestBatchRecord{}, meta, fmt.Errorf("unsupported ingest record %q: only parquet ingest records are readable", key)
+		return IngestBatchRecord{}, meta, nil, fmt.Errorf("unsupported ingest record %q: only parquet ingest records are readable", key)
 	}
 	record, err := decodeParquetIngestRecord(ctx, data)
 	if err != nil {
-		return IngestBatchRecord{}, meta, err
+		return IngestBatchRecord{}, meta, nil, err
 	}
-	return record, meta, nil
+	return record, meta, data, nil
 }
 
 func ingestRecordSameResult(stored IngestBatchRecord, incoming IngestBatchRecord) bool {

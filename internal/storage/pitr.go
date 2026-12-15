@@ -337,8 +337,7 @@ func (s *TenantStore) CloneTenantAtTime(ctx context.Context, srcTenantID string,
 
 // CloneTenantAtVersion creates a brand-new tenant dstTenantID initialized from
 // srcTenantID's exact historical graph state at targetVersion, then compacts it
-// into an independent snapshot. Fails with ErrConflict if dstTenantID already
-// has data.
+// into an independent snapshot. The destination tenant must be unused.
 func (s *TenantStore) CloneTenantAtVersion(ctx context.Context, srcTenantID string, targetVersion int64, dstTenantID string) (Manifest, error) {
 	return s.cloneTenantFromHistory(ctx, srcTenantID, VersionHistoryEntry{Version: targetVersion}, dstTenantID)
 }
@@ -353,45 +352,61 @@ func (s *TenantStore) cloneTenantFromHistory(ctx context.Context, srcTenantID st
 	if srcTenantID == dstTenantID {
 		return Manifest{}, fmt.Errorf("%w: destination tenant must differ from source tenant", ErrInvalidArgument)
 	}
-	if err := s.EnsureTenantWritable(ctx, dstTenantID); err != nil {
+	if err := s.EnsureTenantWritable(ctx, dstTenantID); err != nil && !errors.Is(err, ErrTenantInitializing) {
 		return Manifest{}, err
 	}
-	// Ensure destination tenant does not already have committed data.
-	existing, _, err := s.getManifest(ctx, dstTenantID)
+	// Version zero alone cannot distinguish an empty graph from a missing
+	// tenant. Apply the same lifecycle checks as a regular tenant clone.
+	src, err := s.GetTenantMetadata(ctx, srcTenantID)
 	if err != nil {
 		return Manifest{}, err
 	}
-	if existing.Version > 0 {
-		return Manifest{}, fmt.Errorf("%w: destination tenant %q already exists at version %d", ErrConflict, dstTenantID, existing.Version)
+	switch src.Status {
+	case TenantStatusDeleted:
+		return Manifest{}, ErrTenantDeleted
+	case TenantStatusInitializing:
+		return Manifest{}, ErrTenantInitializing
+	}
+	histGraph, source, err := s.loadHistoryEntry(ctx, srcTenantID, entry)
+	if err != nil {
+		return Manifest{}, err
+	}
+	// A legacy head can lack a digest. Use the same identity when a retry
+	// must reconstruct this version from history after the source advances.
+	source.DataHash, err = histGraph.ContentHash()
+	if err != nil {
+		return Manifest{}, err
 	}
 
-	histGraph, _, err := s.loadHistoryEntry(ctx, srcTenantID, entry)
+	release, err := s.acquireTenantCreate(ctx, dstTenantID)
 	if err != nil {
 		return Manifest{}, err
 	}
-	snap := histGraph.Snapshot()
-	mutations := graph.Mutations{
-		UpsertCITypes:       snap.CITypes,
-		UpsertRelationTypes: snap.RelationTypes,
-		UpsertEntities:      snap.Entities,
-		UpsertEdges:         snap.Edges,
+	defer release()
+	ctx = s.initializingTenant(withTenantMetadataOperation(ctx, "branch"), dstTenantID)
+	ctx, pending, meta, err := s.reserveHistoryBranch(ctx, source, dstTenantID)
+	if err != nil {
+		return Manifest{}, err
 	}
-	if len(mutations.UpsertCITypes) == 0 && len(mutations.UpsertRelationTypes) == 0 &&
-		len(mutations.UpsertEntities) == 0 && len(mutations.UpsertEdges) == 0 {
-		// Ensure tenant exists as an initialized empty tenant.
-		if err := s.addTenantToRegistry(ctx, dstTenantID); err != nil {
+	manifest, head, err := s.getManifest(ctx, dstTenantID)
+	if err != nil {
+		return Manifest{}, err
+	}
+	if !head.Exists {
+		manifest, err = s.InitTenant(ctx, dstTenantID)
+		if err != nil {
 			return Manifest{}, err
 		}
-		return Manifest{TenantID: dstTenantID, Version: 0}, nil
-	}
-	// Enforce ExpectedVersion=0 atomically so concurrent writers cannot TOCTOU-merge into dstTenantID!
-	zero := int64(0)
-	manifest, err := s.Commit(ctx, dstTenantID, mutations, CommitOptions{ExpectedVersion: &zero})
-	if err != nil {
-		if errors.Is(err, ErrVersionConflict) {
-			return Manifest{}, fmt.Errorf("%w: destination tenant %q was concurrently created", ErrConflict, dstTenantID)
-		}
+	} else if err := s.addTenantToRegistry(ctx, dstTenantID); err != nil {
+		// InitTenant publishes the manifest before updating the registry.
 		return Manifest{}, err
+	}
+	// A retry after graph publication must only finish the pending lifecycle.
+	if manifest.Version == 0 && source.Version > 0 {
+		manifest, err = s.commitHistoryBranch(ctx, dstTenantID, histGraph)
+		if err != nil {
+			return Manifest{}, err
+		}
 	}
 	// Clone tenant source policy & config best-effort if present on source tenant.
 	if policy, hasPolicy, pErr := s.GetSourcePolicy(ctx, srcTenantID); pErr == nil && hasPolicy {
@@ -400,11 +415,87 @@ func (s *TenantStore) cloneTenantFromHistory(ctx context.Context, srcTenantID st
 	if cfg, hasCfg, cErr := s.GetTenantConfig(ctx, srcTenantID); cErr == nil && hasCfg {
 		_, _ = s.PutTenantConfig(ctx, dstTenantID, cfg)
 	}
-	compacted, err := s.Compact(ctx, dstTenantID)
-	if err != nil {
-		return manifest, nil
+	if manifest.Version > 0 {
+		if compacted, err := s.Compact(ctx, dstTenantID); err == nil {
+			manifest = compacted
+		}
 	}
-	return compacted, nil
+	pending.Status = TenantStatusActive
+	pending.InitializationOperation, pending.InitializationHash = "", ""
+	pending.UpdatedAt = mutationTime(ctx)
+	if _, err := s.putTenantMetadataWithMeta(ctx, dstTenantID, pending, meta); err != nil {
+		return Manifest{}, err
+	}
+	return manifest, nil
+}
+
+// Reserve the name under the destination writer fence. An unfinished branch
+// can be resumed only with the same source, graph version and contents.
+func (s *TenantStore) reserveHistoryBranch(ctx context.Context, source Manifest, dst string) (context.Context, TenantMetadata, ObjectMeta, error) {
+	// Drain accepted writes before marking the destination as initializing.
+	// Otherwise those writes cannot flush and the branch can never commit.
+	resume, err := s.pauseLocalIngest(ctx, dst)
+	if err != nil {
+		return ctx, TenantMetadata{}, ObjectMeta{}, err
+	}
+	defer resume()
+	unlock, err := s.lockTenantForeground(ctx, dst)
+	if err != nil {
+		return ctx, TenantMetadata{}, ObjectMeta{}, err
+	}
+	defer unlock()
+	ctx, err = s.acquireAndBindWriterFence(ctx, dst)
+	if err != nil {
+		return ctx, TenantMetadata{}, ObjectMeta{}, err
+	}
+	pending, configured, meta, err := s.getTenantMetadataWithMetaFresh(ctx, dst)
+	if err != nil {
+		return ctx, TenantMetadata{}, ObjectMeta{}, err
+	}
+	identity := fmt.Sprintf("%d:%s", source.Version, source.DataHash)
+	if configured && pending.Status == TenantStatusInitializing && pending.InitializationOperation == "branch" &&
+		pending.ClonedFrom == source.TenantID && pending.InitializationHash == identity {
+		return ctx, pending, meta, nil
+	}
+	if !configured {
+		configured, err = s.tenantPrefixExists(ctx, dst)
+		if err != nil {
+			return ctx, TenantMetadata{}, ObjectMeta{}, err
+		}
+	}
+	if configured {
+		return ctx, TenantMetadata{}, ObjectMeta{}, fmt.Errorf("%w: destination tenant %q already exists", ErrConflict, dst)
+	}
+	now := mutationTime(ctx)
+	pending = initializingMetadata(TenantMetadata{
+		TenantID: dst, ClonedFrom: source.TenantID, CreatedAt: now, UpdatedAt: now,
+	}, "branch")
+	pending.InitializationHash = identity
+	meta, err = s.putTenantMetadataWithMeta(ctx, dst, pending, meta)
+	return ctx, pending, meta, err
+}
+
+func (s *TenantStore) commitHistoryBranch(ctx context.Context, dstTenantID string, histGraph *graph.Graph) (Manifest, error) {
+	snap := histGraph.Snapshot()
+	mutations := graph.Mutations{
+		UpsertCITypes:       snap.CITypes,
+		UpsertRelationTypes: snap.RelationTypes,
+		UpsertEntities:      snap.Entities,
+		UpsertEdges:         snap.Edges,
+	}
+	// New graphs start with standard relations. A source may have removed
+	// some or all of them, which upserts alone cannot reproduce.
+	for _, rel := range graph.StandardRelationTypes() {
+		if _, present := histGraph.RelationTypes[rel.Name]; !present {
+			mutations.DeleteRelationTypes = append(mutations.DeleteRelationTypes, rel.Name)
+		}
+	}
+	zero := int64(0)
+	manifest, err := s.Commit(ctx, dstTenantID, mutations, CommitOptions{ExpectedVersion: &zero})
+	if errors.Is(err, ErrVersionConflict) {
+		return Manifest{}, fmt.Errorf("%w: destination tenant %q was concurrently created", ErrConflict, dstTenantID)
+	}
+	return manifest, err
 }
 
 func (s *TenantStore) loadBestSnapshotAtOrBefore(ctx context.Context, tenantID string, liveManifest Manifest, targetVersion int64) (*graph.Graph, int64, string, string, error) {

@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/storage"
@@ -251,4 +254,37 @@ func TestTenantUsageRefreshDoesNotBlockReadersOrUndoInvalidation(t *testing.T) {
 	if _, ok := c.stale(tenant, now, "failure"); ok {
 		t.Fatal("refresh resurrected invalidated sample")
 	}
+}
+
+func TestTenantUsageSlowRefreshReturnsMarkedSampleAndFinishesInBackground(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const tenant = "tenant-a"
+		objects := &blockingTenantUsageStore{
+			ObjectStore: storage.NewMemoryStore(), entered: make(chan struct{}, 2), release: make(chan struct{}),
+		}
+		server := &Server{Store: storage.NewTenantStore(objects, "test"), Mode: "all"}
+		defer server.Store.StopBackground()
+		handler := server.Handler()
+		server.usageCache.putLocked(tenant, storage.TenantUsageReport{TenantID: tenant, ObjectCount: 5000}, time.Now().Add(-90*time.Second))
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		request := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/tenant-usage", nil)
+		request.Header.Set("X-Tenant-ID", tenant)
+		slow := httptest.NewRecorder()
+		handler.ServeHTTP(slow, request)
+		var report storage.TenantUsageReport
+		decodeResponse(t, slow, &report)
+		if ctx.Err() != nil || slow.Code != http.StatusOK || !report.Cached || !report.Stale ||
+			report.StaleReason == "" || report.ObjectCount != 5000 || report.CacheAgeMS < 150000 {
+			t.Fatalf("slow listing fallback: %+v, caller error: %v", report, ctx.Err())
+		}
+		close(objects.release)
+		synctest.Wait()
+		response := serveJSON(handler, http.MethodGet, "/v1/tenant-usage", tenant, nil)
+		var fresh storage.TenantUsageReport
+		decodeResponse(t, response, &fresh)
+		if response.Code != http.StatusOK || !fresh.Cached || fresh.Stale || fresh.ObjectCount != 0 || fresh.TenantID != tenant {
+			t.Fatalf("background refresh did not replace stale sample: %+v", fresh)
+		}
+	})
 }

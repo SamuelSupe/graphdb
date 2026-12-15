@@ -139,6 +139,9 @@ func OpenShardedIngestService(store IngestStore, cfg IngestServiceConfig) (*Shar
 		observer: cfg.Observer,
 		shards:   shards,
 	}
+	// Shard zero scans all streams, but status queries and retries use
+	// the service selected by the tenant hash.
+	shards[0].orphanStatusShard = sharded.shardFor
 	if store != nil {
 		store.SetIngestBarrier(func(ctx context.Context, tenantID string) error {
 			return sharded.FlushTenant(ctx, tenantID)

@@ -538,7 +538,7 @@ func matchCandidatesForPlan(g *graph.Graph, request Request, plan Plan, budget *
 			}
 		}
 		ids, err := scanRuntimeFieldIndexIDs(
-			budget.ctx,
+			budget,
 			g,
 			request.Kind,
 			plan.IndexField,

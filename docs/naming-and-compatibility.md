@@ -6,8 +6,8 @@
 
 | Identifier | Object-storage edition |
 | --- | --- |
-| Git branch and planned tag | `3.0` and `v3.2.0` |
-| Product, Go SDK, Python SDK and OpenAPI version | `3.2.0` |
+| Git branch and release tag | `3.0` and `v3.2.1` |
+| Product, Go SDK, Python SDK and OpenAPI version | `3.2.1` |
 | Go module | `github.com/SamuelSupe/graphdb/v3` |
 | Go SDK import | `github.com/SamuelSupe/graphdb/v3/sdk/go/graphdb` |
 | HTTP API namespace | `/v1/...` |
@@ -23,12 +23,15 @@ versions. A shared API path or digest format does not imply storage compatibilit
   is for disposable tests. The default `s3cas` coordinator relies on conditional
   object writes. The `embedded` and `remote` modes can also have persistent
   coordinator state outside the graph objects.
-- **From 3.0.0 or 3.1.x.** Plan a maintenance window. Drain pending WAL batches and
+- **From 3.0.0, 3.1.x or 3.2.0.** Plan a maintenance window. Drain pending WAL batches and
   back up the complete prefix and coordinator state. Preserve writer IDs,
   WAL shard counts and coordinator membership. Follow the
   [upgrade and recovery procedure](user/release-deployment.md#upgrade-and-recovery)
   for the shutdown order and post-upgrade checks. Mixed-version operation
-  and in-place downgrade are unverified.
+  and in-place downgrade are unverified. Version 3.2.1 records resolved WAL
+  retries separately. On stores without conditional delete, an older writer
+  can show an obsolete failure after rollback. Restore the pre-upgrade backup
+  in isolation if you need to revert.
 - **From 2.x or 1.x.** Plan a separate logical migration. A local data directory,
   replica directory or historical backup bucket cannot be used directly as
   the 3.x primary store. Retain the source installation until the migrated

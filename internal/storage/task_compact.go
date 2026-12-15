@@ -30,11 +30,17 @@ func (s *TenantStore) compactTask(ctx context.Context, task Task) (map[string]an
 	g := loaded.Graph
 	current := loaded.Manifest
 	version := g.Version
-	if manifestCompacted(current, version) {
+	if version == 0 {
+		current, err = s.compactEmptyTenant(ctx, task.TenantID, loaded.Meta.Exists)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	if version == 0 || manifestCompacted(current, version) {
 		_ = s.updateTaskActionProgress(ctx, task, "compact_done", total, total, taskActionUpdate{
 			ID:     "publish_manifest",
 			Status: "completed",
-			Output: map[string]any{"version": current.Version, "snapshot_catalog_key": current.SnapshotCatalogKey, "resumed": true},
+			Output: map[string]any{"version": current.Version, "snapshot_catalog_key": current.SnapshotCatalogKey, "resumed": version != 0},
 			Verification: map[string]any{
 				"manifest_version": current.Version,
 				"snapshot_version": current.SnapshotVersion,

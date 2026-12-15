@@ -5,6 +5,15 @@ versioning; release tags and binaries expose the exact build commit and date.
 
 ## Unreleased
 
+## [3.2.1] - 2026-12-15
+
+- Recover from a lost S3 WAL renewal response when the stored lease matches the unconfirmed write and both deadlines remain valid. Report idle shard failures in readiness and surface retryable lease and object-store errors to callers waiting for a commit.
+- Repair missing paired receipts for prepared WAL batches. Persist terminal outcomes before checkpointing orphaned streams and keep delayed recovery from masking a newer retry. See the [release notes](release/object-storage.md) for takeover and rollback behavior.
+- Load validated legacy version-zero snapshots on cold start and skip empty snapshots during compaction. Require an unused branch destination, preserve deleted standard relation types and resume interrupted creation only for the same historical graph.
+- Compare timestamp groups in `HAVING` at nanosecond precision. Charge in-memory index scans to query budgets during pagination and aggregation.
+- Isolate live and replayed Watch values across subscribers. Reject coordinator snapshots beyond the 256 MiB uncompressed recovery limit before retiring logs.
+- Refresh large tenant usage samples earlier and return a marked stale sample if an expired cache refresh exceeds one minute.
+
 ## [3.2.0] - 2026-12-13
 
 - Dispatch bursts early on multi-slot WAL windows and shorten batching for overlapping tail groups. Allow queued local index work to merge until the tenant drains or a bounded wait expires. Preserve retry backoff and independent per-batch receipts.

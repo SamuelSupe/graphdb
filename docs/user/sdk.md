@@ -6,7 +6,7 @@ GGraphDB provides lightweight Go and Python SDKs over the HTTP API. They do not
 import service `internal` packages and are safe to vendor into collectors,
 internal services, and operations tools.
 
-The Go and Python SDKs are version `3.2.0` and use the HTTP `/v1` API.
+The Go and Python SDKs are version `3.2.1` and use the HTTP `/v1` API.
 Both support direct results (`200` or `207`), asynchronous WAL acceptance
 (`202`), status polling, version checks, preconditions and atomic batches.
 
@@ -514,6 +514,9 @@ For writes and ingestion:
 - On `429`, honor SDK retry hints and retry the same payload with the same key.
 - After a WAL `202`, poll the returned `status_url` or use the blocking ingest
   helper. Check `failed` and `failures` for individual items before proceeding.
+- Go `WaitIngest` and Python `wait_ingest` surface HTTP `404` to the caller.
+  During [writer takeover](write-ingest.md), retry polling a recently accepted
+  batch with backoff and a deadline. Keep the original batch ID and payload.
 - On `idempotency_conflict`, do not retry with the same key unless the payload
   is exactly the original payload.
 - Suppressed source-priority conflicts are returned in the successful response;

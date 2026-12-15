@@ -1,6 +1,6 @@
 # Management console
 
-**GGraphDB 3.2.0** · [简体中文](management-ui.zh-CN.md) · [User guide](user/README.md) · [2.8.1 console archive](https://github.com/SamuelSupe/graphdb/blob/v2.8.1/docs/management-ui.md)
+**GGraphDB 3.2.1** · [简体中文](management-ui.zh-CN.md) · [User guide](user/README.md) · [2.8.1 console archive](https://github.com/SamuelSupe/graphdb/blob/v2.8.1/docs/management-ui.md)
 
 The console is embedded in the Go binary and supports English and Simplified
 Chinese. Runtime needs no Node, npm, frontend build or separate UI service.

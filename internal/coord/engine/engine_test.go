@@ -395,6 +395,18 @@ func TestEngineLocalCompactionS3BackupAndMemoryRestore(t *testing.T) {
 	}
 }
 
+func TestSnapshotRejectsUnrestorableSize(t *testing.T) {
+	// Share the compressible fixture so testing the restore limit costs only 1 MiB.
+	value := make([]byte, 1<<20)
+	entries := make([]coord.Entry, maxSnapshotDecompressedBytes/len(value))
+	for i := range entries {
+		entries[i] = coord.Entry{Key: fmt.Sprint(i), Value: value, Revision: uint64(i + 1)}
+	}
+	if _, err := BuildSnapshotBytes(uint64(len(entries)), entries, nil, nil, time.Now()); !errors.Is(err, errSnapshotTooLarge) {
+		t.Fatalf("expected snapshot size error, got %v", err)
+	}
+}
+
 func TestEngineWatchLiveAndSinceRevisionReplay(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -408,9 +420,23 @@ func TestEngineWatchLiveAndSinceRevisionReplay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("put m1: %v", err)
 	}
+	live, err := eng.Watch(ctx, "/tenants/a/", 0)
+	if err != nil {
+		t.Fatalf("live Watch: %v", err)
+	}
 	e2, err := eng.CompareAndSwap(ctx, "/tenants/a/manifest", []byte("m2"), 0, coord.CASCondition{ExpectedRevision: e1.Revision})
 	if err != nil {
 		t.Fatalf("put m2: %v", err)
+	}
+	select {
+	case ev := <-live:
+		if string(ev.Entry.Value) != "m2" || ev.Revision != e2.Revision {
+			t.Fatalf("live event = %+v, want m2 rev=%d", ev, e2.Revision)
+		}
+		// Subscribers may reuse their own event bytes without changing replay or storage.
+		ev.Entry.Value[0] = 'X'
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for live put event")
 	}
 
 	// Subscribe since e1.Revision -> should immediately receive replayed e2, then live DELETE.
@@ -420,11 +446,15 @@ func TestEngineWatchLiveAndSinceRevisionReplay(t *testing.T) {
 	}
 	select {
 	case ev := <-ch:
-		if ev.Type != coord.WatchEventPut || ev.Revision != e2.Revision {
+		if ev.Type != coord.WatchEventPut || ev.Revision != e2.Revision || string(ev.Entry.Value) != "m2" {
 			t.Fatalf("replayed event = %+v, want PUT rev=%d", ev, e2.Revision)
 		}
+		ev.Entry.Value[0] = 'Y'
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for replayed watch event")
+	}
+	if got, err := eng.Get(ctx, e2.Key); err != nil || string(got.Value) != "m2" || got.Revision != e2.Revision {
+		t.Fatalf("after mutating watch events, Get = %+v, err=%v", got, err)
 	}
 
 	if err := eng.DeleteIf(ctx, "/tenants/a/manifest", coord.CASCondition{ExpectedRevision: e2.Revision}); err != nil {

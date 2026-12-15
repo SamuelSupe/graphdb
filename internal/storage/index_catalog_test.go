@@ -221,7 +221,9 @@ func TestIncrementalIndexUpdateDoesNotHoldTenantLock(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	gcCtx, cancelGC := context.WithTimeout(ctx, 25*time.Millisecond)
+	// The blocked PUT cannot resume until GC returns. The deadline only
+	// guards against deadlock, not the speed of the dry run under -race.
+	gcCtx, cancelGC := context.WithTimeout(ctx, 5*time.Second)
 	_, gcErr := store.RunGC(gcCtx, "tenant-a", GCOptions{DryRun: true})
 	cancelGC()
 	close(blocking.resume)

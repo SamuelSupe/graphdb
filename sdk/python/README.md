@@ -1,6 +1,6 @@
 # GGraphDB Python SDK
 
-Version **3.2.0** for the GGraphDB 3.x object-storage release line.
+Version **3.2.1** for the GGraphDB 3.x object-storage release line.
 
 Install from the repository root with Python 3.10 or later.
 

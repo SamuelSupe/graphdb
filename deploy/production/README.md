@@ -55,6 +55,12 @@ Check `GET http://graphdb:8080/v1/readiness` from the private network before
 routing traffic. The response should report `ready` with available coordination
 and object storage. With Raft, wait for a majority to elect a leader.
 
+After an abrupt stop, a replacement writer can report ready before the old
+WAL lease expires. Keep the status URLs for recent durable HTTP 202 responses.
+A temporary 404 during [WAL takeover](../../docs/user/write-ingest.md) can
+resolve once the replacement replays the batch. Poll with backoff and a
+deadline before deciding whether to resubmit the original request.
+
 The internal `private` network carries service traffic. GraphDB and the
 coordinators also join a dedicated `s3-egress` bridge so they can reach S3
 outside the Compose project. Restrict outbound traffic at the host or network

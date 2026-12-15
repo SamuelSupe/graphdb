@@ -1,6 +1,6 @@
 # 读取与查询
 
-适用于 **GGraphDB 2.8.1**；[发行验证](../release-checklist.md#281-qualification)与[版本边界](../naming-and-compatibility.zh-CN.md)。
+本文保留了 2.x 本地磁盘版示例，并补充 **3.2.1** 的时间分组与索引扫描预算规则。3.x 对象存储版的配置和接口请参照[部署指南](release-deployment.zh-CN.md)和 [OpenAPI](../openapi.yaml)。
 
 [English](read-query.md)
 
@@ -329,6 +329,8 @@ curl -sS -X DELETE "$READER/v1/queries/running/<query-id>" \
 
 时间元字段 `created_at` / `updated_at` 支持 RFC3339/Nano、`YYYY-MM-DD`（UTC 零点）
 和整数 Unix 毫秒；非法值返回 `invalid_query`，包含 `neq`、`in`。范围／前缀保持实际值的大小写语义。
+按时间元字段分组时，`having` 比较实际时间点，保留纳秒精度。分组键仍以 UTC 字符串返回。
+扫描内存字段索引时，分页和聚合查询都会把检查过的索引键计入扫描量和查询成本。
 `any`、数组、对象字段以及缺少图 schema 的冷 catalog 必要时回退实体扫描。加载图后，
 能够由 schema 或实际值证明标量覆盖时可使用索引。`-0` 与 `0` 使用相同索引键，并兼容读取旧的负零键。
 

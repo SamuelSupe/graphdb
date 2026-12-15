@@ -32,6 +32,8 @@ func TestAdjacencyPublicationFailurePreservesAcceptedGraphAndOldRoot(t *testing.
 				rule.err = ErrConflict
 			}
 			faults := newFaultMatrixStore(base, rule)
+			// Rebuild can still be compacting range pages on the original store.
+			s.taskWorkers.Wait()
 			s.Objects = faults
 			var uncertain *uncertainRangeCatalogStore
 			if mode == "uncertain_publication" {
@@ -58,6 +60,7 @@ func TestAdjacencyPublicationFailurePreservesAcceptedGraphAndOldRoot(t *testing.
 			if g.Edges.Len() != 2 {
 				t.Fatal("derived index failure lost committed edge")
 			}
+			s.taskWorkers.Wait()
 			s.Objects = base
 			if _, err := s.RebuildIndexes(ctx, "tenant-a"); err != nil {
 				t.Fatal(err)

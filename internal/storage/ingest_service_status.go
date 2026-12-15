@@ -130,7 +130,8 @@ func (s *IngestService) Status(ctx context.Context, tenantID string, source stri
 		if failureErr != nil && !errors.Is(failureErr, ErrNotFound) {
 			return IngestBatchStatus{}, failureErr
 		}
-		if failureErr == nil && (errors.Is(err, ErrNotFound) || !record.FinishedAt.After(failure.FinishedAt)) {
+		if failureErr == nil && (errors.Is(err, ErrNotFound) ||
+			!ingestAttemptAfter(record.StartedAt, record.FinishedAt, failure.StartedAt, failure.FinishedAt)) {
 			return ingestBatchStatusFromRecord(
 				s.config.OwnerID, tenantID, source, collectorID, batchID,
 				failure, IngestStateFailed,
@@ -203,6 +204,21 @@ func (s *IngestService) Readiness() IngestServiceReadiness {
 		Pending:      len(s.active),
 		PendingBytes: s.pendingBytes,
 		LastError:    s.lastError,
+	}
+	// Renewal runs independently of Accept and flush. An idle shard can
+	// lose its lease before a request propagates the failure to the service.
+	if status.Ready && s.wal != nil {
+		err := s.wal.currentError()
+		if err == nil {
+			err = s.wal.leaseExpiredError()
+		}
+		if err != nil {
+			status.Ready, status.Writable = false, false
+			status.LastError = ErrIngestWALFailed.Error()
+			if errors.Is(err, ErrLeaseHeld) {
+				status.LastError = errIngestWALLeaseLost.Error()
+			}
+		}
 	}
 	status.Oldest = s.oldestPending
 	for _, pending := range s.active {

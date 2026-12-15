@@ -1,10 +1,10 @@
-# GGraphDB 3.2.0 快速上手
+# GGraphDB 3.2.1 快速上手
 
 [English](quickstart.md) · [发行版部署](release-deployment.zh-CN.md) · [Go 和 Python SDK](sdk.zh-CN.md)
 
 ## 1. 选择一种启动方式
 
-在 3.2.0 源码根目录执行以下命令。内存模式仅供体验，进程退出后数据会清空。
+在 3.2.1 源码根目录执行以下命令。内存模式仅供体验，进程退出后数据会清空。
 
 ```sh
 go build -mod=readonly -o bin/graphdb ./cmd/graphdb
