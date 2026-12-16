@@ -430,26 +430,10 @@ func (s *TenantStore) restoreTenantBackupInputTask(ctx context.Context, task Tas
 			return TenantRestoreReport{}, err
 		}
 
-		catalog, err := s.putShardedSnapshot(ctx, task.TenantID, snapshot)
+		manifest, err = s.stageRestoreSnapshot(ctx, task.TenantID, snapshot, restoreDataHash)
 		if err != nil {
 			unlock()
 			return TenantRestoreReport{}, err
-		}
-		snapshotKey := s.snapshotKey(task.TenantID, snapshot.Version)
-		snapshotRecord := snapshotRecord{LayoutVersion: CurrentObjectLayoutVersion, TenantID: task.TenantID, Snapshot: snapshot}
-		if err := s.putSnapshotRecordIfAbsentOrEquivalent(ctx, snapshotKey, snapshotRecord); err != nil {
-			unlock()
-			return TenantRestoreReport{}, err
-		}
-		manifest = Manifest{
-			LayoutVersion:      CurrentObjectLayoutVersion,
-			TenantID:           task.TenantID,
-			Version:            snapshot.Version,
-			SnapshotKey:        snapshotKey,
-			SnapshotCatalogKey: catalog.Key,
-			SnapshotVersion:    snapshot.Version,
-			DataHash:           restoreDataHash,
-			UpdatedAt:          mutationTime(ctx),
 		}
 		currentMeta := ObjectMeta{}
 
@@ -524,12 +508,15 @@ func (s *TenantStore) restoreTenantBackupInputTask(ctx context.Context, task Tas
 		}
 	}
 	var catalogIndex IndexCatalog
+	// Version zero is a valid empty graph, so the zero value is not proof of a catalog.
+	catalogReady := false
 	if !rewroteSnapshot && taskCheckpointBool(task, "indexes_rebuilt") {
 		if catalog, err := s.GetIndexCatalog(ctx, task.TenantID); err == nil && catalog.Version == manifest.Version {
 			catalogIndex = catalog
+			catalogReady = true
 		}
 	}
-	if catalogIndex.Version != manifest.Version {
+	if !catalogReady {
 		if err := s.updateTaskActionProgress(ctx, task, "restore_rebuild_indexes", 5, total, taskActionUpdate{
 			ID:     "rebuild_indexes",
 			Status: "running",
@@ -764,4 +751,27 @@ func (s *TenantStore) taskResultIdentityFromKey(key string) (string, string, boo
 
 func (s *TenantStore) tenantRestoreDataExists(ctx context.Context, tenantID string) (bool, error) {
 	return s.tenantDataExists(ctx, tenantID)
+}
+
+// The caller publishes the staged snapshot with its own manifest precondition.
+func (s *TenantStore) stageRestoreSnapshot(ctx context.Context, tenantID string, snapshot graph.Snapshot, dataHash string) (Manifest, error) {
+	catalog, err := s.putShardedSnapshot(ctx, tenantID, snapshot)
+	if err != nil {
+		return Manifest{}, err
+	}
+	snapshotKey := s.snapshotKey(tenantID, snapshot.Version)
+	snapshotRecord := snapshotRecord{LayoutVersion: CurrentObjectLayoutVersion, TenantID: tenantID, Snapshot: snapshot}
+	if err := s.putSnapshotRecordIfAbsentOrEquivalent(ctx, snapshotKey, snapshotRecord); err != nil {
+		return Manifest{}, err
+	}
+	return Manifest{
+		LayoutVersion:      CurrentObjectLayoutVersion,
+		TenantID:           tenantID,
+		Version:            snapshot.Version,
+		SnapshotKey:        snapshotKey,
+		SnapshotCatalogKey: catalog.Key,
+		SnapshotVersion:    snapshot.Version,
+		DataHash:           dataHash,
+		UpdatedAt:          mutationTime(ctx),
+	}, nil
 }

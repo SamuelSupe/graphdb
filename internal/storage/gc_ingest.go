@@ -38,6 +38,11 @@ func (s *TenantStore) cleanupIngestRecordsLocked(ctx context.Context, tenantID s
 	now := mutationTime(ctx)
 	receiptCutoff := now.Add(-options.IngestReceiptMaxAge)
 	deadLetterCutoff := now.Add(-options.DeadLetterMaxAge)
+	var writer *WriterObjectCache
+	remoteHints := options.UseReceiptHints && s.s3IngestOptimizations && !options.deterministicTime
+	if remoteHints {
+		writer = FindWriterObjectCache(s.Objects)
+	}
 	var collectorHistory gcCollectorHistory
 	for _, object := range objects {
 		if err := checkpoint.visit(object); err != nil {
@@ -47,7 +52,15 @@ func (s *TenantStore) cleanupIngestRecordsLocked(ctx context.Context, tenantID s
 			continue
 		}
 		if options.IngestReceiptMaxAge > 0 && isIngestReceiptKey(prefix, object.Key) {
-			read, err := s.readIngestReceiptForGC(ctx, tenantID, object.Key, receiptCutoff, options, checkpoint)
+			if writer != nil && writer.retainsReceipt(tenantID, object, receiptCutoff) {
+				checkpoint.recordObject(object.Key, "receipt_hint_hit")
+				continue
+			}
+			readCtx := ctx
+			if remoteHints {
+				readCtx = withObjectSizeHint(ctx, object.Key, object.Size)
+			}
+			read, err := s.readIngestReceiptForGC(readCtx, tenantID, object, receiptCutoff, options, checkpoint)
 			if errors.Is(err, ErrNotFound) {
 				continue
 			}

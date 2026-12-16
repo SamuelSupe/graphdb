@@ -8,6 +8,24 @@ import (
 	"time"
 )
 
+// An independent reader may fall back to a materialized graph after its
+// strong query has already fetched this exact head. A 304 can only validate
+// an existing copy with the same ETag. Never replay a version-only probe.
+func (c *ReaderCache) manifestForLoad(ctx context.Context, tenantID string, minVersion int64, generation uint64, entry cacheEntry) (Manifest, ObjectMeta, error) {
+	if minVersion > 0 && c.Store.manifestVersions != nil && entry.manifest.Version <= minVersion {
+		p := c.Store.observedQueryHead(ctx, tenantID, minVersion)
+		if p.validFor(c.Store, tenantID, generation) {
+			if p.complete() {
+				return p.Manifest, p.meta, ctx.Err()
+			}
+			if entry.meta.Exists && entry.meta.ETag == p.meta.ETag && cacheEntryMatchesLogicalGraph(entry, p.Manifest) {
+				return entry.manifest, entry.meta, ctx.Err()
+			}
+		}
+	}
+	return c.Store.getManifest(ctx, tenantID)
+}
+
 func (c *ReaderCache) startStoreLoad(
 	parent context.Context,
 	tenantID string,
@@ -154,8 +172,21 @@ func (c *ReaderCache) loadStoreAtLeast(
 	ctx context.Context,
 	tenantID string,
 	minVersion int64,
+	manifest Manifest,
+	meta ObjectMeta,
 ) (loadedGraph, error) {
-	loaded, err := c.Store.loadWithMeta(ctx, tenantID)
+	var loaded loadedGraph
+	var err error
+	if c.Store.s3IndexOptimizations && meta.Exists && manifest.TenantID == tenantID && manifest.Version >= minVersion {
+		if err := ValidateTenantID(tenantID); err != nil {
+			return loadedGraph{}, err
+		}
+		// The cold path has the same complete head as incremental replay.
+		// Re-read it if a dependency disappears during admission or decoding.
+		loaded, err = c.Store.loadGraphWithManifestRetry(ctx, tenantID, manifest, meta)
+	} else {
+		loaded, err = c.Store.loadWithMeta(ctx, tenantID)
+	}
 	if err != nil {
 		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrTenantDeleted) {
 			c.Invalidate(tenantID)
@@ -205,7 +236,7 @@ func (c *ReaderCache) loadStoreAtLeastFromEntry(
 			return loadedGraph{Graph: advanced, Manifest: manifest, Meta: manifestMeta, DataHash: manifest.DataHash}, nil
 		}
 	}
-	return c.loadStoreAtLeast(ctx, tenantID, minVersion)
+	return c.loadStoreAtLeast(ctx, tenantID, minVersion, manifest, manifestMeta)
 }
 
 func cacheEntryMatchesManifest(entry cacheEntry, manifest Manifest, meta ObjectMeta) bool {

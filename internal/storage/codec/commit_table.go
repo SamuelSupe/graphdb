@@ -16,7 +16,7 @@ import (
 
 const commitDeltaKey = "graphdb.delta.v1."
 
-func MarshalCommitItems(ctx context.Context, tenantID string, items []CommitTableItem) ([]byte, error) {
+func MarshalCommitItems(ctx context.Context, tenantID string, items []CommitTableItem, compact bool) ([]byte, error) {
 	normalized := make([]CommitTableItem, 0, len(items))
 	for _, item := range items {
 		commit, hash, err := NormalizeCommitForParquet(item.Commit)
@@ -29,13 +29,14 @@ func MarshalCommitItems(ctx context.Context, tenantID string, items []CommitTabl
 		}
 		normalized = append(normalized, item)
 	}
-	return MarshalNormalizedCommitItems(ctx, tenantID, normalized)
+	return MarshalNormalizedCommitItems(ctx, tenantID, normalized, compact)
 }
 
 func MarshalNormalizedCommitItems(
 	ctx context.Context,
 	tenantID string,
 	items []CommitTableItem,
+	compact bool,
 ) ([]byte, error) {
 	schema := ParquetCommitArrowSchema()
 	// File metadata keeps the original columns and payload hashes readable
@@ -51,7 +52,11 @@ func MarshalNormalizedCommitItems(
 		md := arrow.NewMetadata(keys, values)
 		schema = arrow.NewSchema(schema.Fields(), &md)
 	}
-	return parquetio.WriteRecordTable(ctx, schema, ParquetCommitNoStatsWriterProperties(), false, func(builder *array.RecordBuilder) error {
+	props := ParquetCommitNoStatsWriterProperties()
+	if compact {
+		props = parquetio.CompactNoStatsWriterProperties()
+	}
+	return parquetio.WriteRecordTable(ctx, schema, props, false, func(builder *array.RecordBuilder) error {
 		rowWriter := NewParquetCommitRowWriter(builder)
 		for _, item := range items {
 			rowTenant := tenantID

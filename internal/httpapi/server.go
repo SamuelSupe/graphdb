@@ -399,6 +399,9 @@ func (s *Server) entity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
+	if s.Store.ReadOnly {
+		r = r.WithContext(storage.WithQueryReadMemo(r.Context()))
+	}
 	target, err := s.readTarget(r, tenantID, readFreshness{})
 	if err != nil {
 		writeReadError(w, err)
@@ -502,6 +505,9 @@ func (s *Server) relationTypes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
+	if s.Store.ReadOnly {
+		r = r.WithContext(storage.WithQueryReadMemo(r.Context()))
+	}
 	target, err := s.readTarget(r, tenantID, readFreshness{})
 	if err != nil {
 		writeReadError(w, err)

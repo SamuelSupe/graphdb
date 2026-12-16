@@ -21,7 +21,7 @@ func TestIngestReceiptHintsBoundAllLoadsAndRetainOnlyUntilCutoff(t *testing.T) {
 			c := &ingestReceiptHintCache{maxBytes: tc.bytes, maxEntries: tc.entries, maxPerTenant: tc.tenant}
 			for i := range 20 {
 				prefix := fmt.Sprintf("tenant-%d/", i%2)
-				lease, hit := c.acquire(prefix, fmt.Sprintf("%srecord-%d", prefix, i), finished.Add(-time.Hour))
+				lease, hit := c.acquire(prefix, fmt.Sprintf("%srecord-%d", prefix, i), "", finished.Add(-time.Hour))
 				if hit {
 					t.Fatal("new key hit")
 				}
@@ -45,17 +45,17 @@ func TestIngestReceiptHintsBoundAllLoadsAndRetainOnlyUntilCutoff(t *testing.T) {
 		})
 	}
 	c := &ingestReceiptHintCache{}
-	lease, _ := c.acquire("a/", "a/key", finished)
+	lease, _ := c.acquire("a/", "a/key", "", finished)
 	c.finish(lease, finished)
-	if _, hit := c.acquire("a/", "a/key", finished); !hit {
+	if _, hit := c.acquire("a/", "a/key", "", finished); !hit {
 		t.Fatal("exact cutoff must retain")
 	}
 	for range 3 {
-		if _, hit := c.acquire("a/", "a/key", finished.Add(-time.Minute)); !hit {
+		if _, hit := c.acquire("a/", "a/key", "", finished.Add(-time.Minute)); !hit {
 			t.Fatal("retention window hit lost")
 		}
 	}
-	lease, hit := c.acquire("a/", "a/key", finished.Add(time.Nanosecond))
+	lease, hit := c.acquire("a/", "a/key", "", finished.Add(time.Nanosecond))
 	if hit {
 		t.Fatal("hits renewed completion time or ignored shorter TTL")
 	}
@@ -70,7 +70,7 @@ func TestIngestReceiptHintsRejectStaleRefill(t *testing.T) {
 	for _, invalidate := range []string{"key", "prefix", "all", "eviction"} {
 		t.Run(invalidate, func(t *testing.T) {
 			c := &ingestReceiptHintCache{maxEntries: 1}
-			old, _ := c.acquire("a/", "a/key", finished)
+			old, _ := c.acquire("a/", "a/key", "", finished)
 			switch invalidate {
 			case "key":
 				c.invalidate("a/key")
@@ -79,15 +79,15 @@ func TestIngestReceiptHintsRejectStaleRefill(t *testing.T) {
 			case "all":
 				c.invalidatePrefix("")
 			case "eviction":
-				c.acquire("b/", "b/key", finished)
+				c.acquire("b/", "b/key", "", finished)
 			}
-			fresh, _ := c.acquire("a/", "a/key", finished)
+			fresh, _ := c.acquire("a/", "a/key", "", finished)
 			c.finish(old, finished.Add(time.Hour))
-			if _, hit := c.acquire("a/", "a/key", finished); hit {
+			if _, hit := c.acquire("a/", "a/key", "", finished); hit {
 				t.Fatal("stale lease filled replacement entry")
 			}
 			c.finish(fresh, finished)
-			if _, hit := c.acquire("a/", "a/key", finished); !hit {
+			if _, hit := c.acquire("a/", "a/key", "", finished); !hit {
 				t.Fatal("fresh lease did not fill")
 			}
 		})
@@ -105,7 +105,7 @@ func TestIngestReceiptHintsConcurrentInvalidation(t *testing.T) {
 			for i := range 200 {
 				prefix := fmt.Sprintf("tenant-%d/", worker%2)
 				key := fmt.Sprintf("%skey-%d", prefix, i%16)
-				lease, _ := c.acquire(prefix, key, finished.Add(-time.Second))
+				lease, _ := c.acquire(prefix, key, "", finished.Add(-time.Second))
 				if i%3 == 0 {
 					c.invalidate(key)
 				}
@@ -134,7 +134,7 @@ func TestIngestReceiptHintsFollowLocalLifecycle(t *testing.T) {
 	key := prefix + "ingest/agent/batches/collector-a/initial.parquet"
 	finished := time.Now().UTC()
 	fill := func() *ingestReceiptHint {
-		lease, _ := store.ingestReceiptHints.acquire(prefix, key, finished)
+		lease, _ := store.ingestReceiptHints.acquire(prefix, key, "", finished)
 		store.ingestReceiptHints.finish(lease, finished)
 		return lease
 	}
@@ -160,7 +160,7 @@ func TestIngestReceiptHintsFollowLocalLifecycle(t *testing.T) {
 	lease = fill()
 	// Unrelated graph publication must not destroy receipt cache reuse.
 	store.localFileChanged(prefix + "manifest.parquet")
-	if _, hit := store.ingestReceiptHints.acquire(prefix, key, finished); !hit {
+	if _, hit := store.ingestReceiptHints.acquire(prefix, key, "", finished); !hit {
 		t.Fatal("unrelated publication invalidated receipt")
 	}
 	lease = fill()

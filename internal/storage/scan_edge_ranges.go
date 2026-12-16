@@ -50,6 +50,7 @@ func (s *TenantStore) scanEdgeRange(ctx context.Context, tenant string, version 
 	part := edgeRangeSpec(spec, o)
 	// Reuse only compact footer statistics for rejected pages. Keeping their
 	// payload would displace hot data and synchronously write megabytes to disk.
+	fill := s.indexFills.observe()
 	footer, _, hasFooter, err := s.cachedIndexObject(ctx, "edge_footer", tenant, version, o.Key, o.ContentHash, o.SchemaHash)
 	if err != nil {
 		return nil, false, err
@@ -82,7 +83,9 @@ func (s *TenantStore) scanEdgeRange(ctx context.Context, tenant string, version 
 				if etagger, ok := reader.(interface{ ObjectETag() string }); ok {
 					etag = etagger.ObjectETag()
 				}
-				s.putCachedIndexObject("edge_footer", tenant, version, o.Key, o.ContentHash, o.SchemaHash, footer, ObjectMeta{Key: o.Key, Exists: true, ETag: etag})
+				fill.publish(func() {
+					s.putCachedIndexObject("edge_footer", tenant, version, o.Key, o.ContentHash, o.SchemaHash, footer, ObjectMeta{Key: o.Key, Exists: true, ETag: etag})
+				})
 			}
 			_ = reader.Close()
 			return nil, true, nil
@@ -105,7 +108,9 @@ func (s *TenantStore) scanEdgeRange(ctx context.Context, tenant string, version 
 	mayMatch, err := edgeRangeMayMatch(bytes.NewReader(data), options)
 	if err == nil && !mayMatch {
 		if footer := compactParquetFooter(data); len(footer) > 0 {
-			s.putCachedIndexObject("edge_footer", tenant, version, o.Key, o.ContentHash, o.SchemaHash, footer, meta)
+			fill.publish(func() {
+				s.putCachedIndexObject("edge_footer", tenant, version, o.Key, o.ContentHash, o.SchemaHash, footer, meta)
+			})
 		}
 		return nil, true, nil
 	}
@@ -124,7 +129,9 @@ func (s *TenantStore) scanEdgeRange(ctx context.Context, tenant string, version 
 		if !edgeShardObjectMatchesCatalog(shard, part, version) || !indexTenantMatches(shard.TenantID, tenant) {
 			return nil, false, fmt.Errorf("%w: invalid index edge range", ErrNotFound)
 		}
-		s.putVerifiedCachedIndexObject("edge_shard", tenant, version, o.Key, o.ContentHash, o.SchemaHash, data, meta)
+		fill.publish(func() {
+			s.putVerifiedCachedIndexObject("edge_shard", tenant, version, o.Key, o.ContentHash, o.SchemaHash, data, meta)
+		})
 		return map[string][]graph.Edge{"": shard.Edges}, true, nil
 	})
 	if err != nil || !ok {

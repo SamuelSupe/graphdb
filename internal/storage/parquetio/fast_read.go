@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -532,7 +533,9 @@ func readStringColumnFast(cr *pqfile.ByteArrayColumnChunkReader, n int, scratch 
 	totalBytes := 0
 	for offset < n {
 		want := min(n-offset, len(scratch))
-		_, read, err := cr.ReadBatch(int64(want), scratch[:want], nil, nil)
+		// Page-backed strings are valid until the next read. Copy them directly
+		// into the result buffer before advancing, avoiding an intermediate copy.
+		_, read, err := cr.ReadBatchInPage(int64(want), scratch[:want], nil, nil)
 		if err != nil {
 			return nil, false, err
 		}
@@ -546,8 +549,12 @@ func readStringColumnFast(cr *pqfile.ByteArrayColumnChunkReader, n int, scratch 
 		if totalBytes > math.MaxInt32-batchBytes {
 			return nil, true, nil
 		}
-		if dataRaw == nil && batchBytes > 0 {
-			dataRaw = make([]byte, 0, max(batchBytes, min(n, 64)*16))
+		if needed := totalBytes + batchBytes; needed > cap(dataRaw) {
+			// Use the observed average only for bounded preallocation. A rare
+			// large value or a sparse column can make early pages misleading.
+			estimate := int64(needed) * int64(n) / int64(offset+read)
+			hint := int(min(estimate, 8*int64(needed), 256<<10))
+			dataRaw = slices.Grow(dataRaw, max(batchBytes, hint-totalBytes))
 		}
 		for i := 0; i < read; i++ {
 			b := scratch[i]
@@ -555,6 +562,7 @@ func readStringColumnFast(cr *pqfile.ByteArrayColumnChunkReader, n int, scratch 
 			totalBytes += len(b)
 			binary.LittleEndian.PutUint32(offsetsRaw[(offset+i+1)*4:], uint32(totalBytes))
 		}
+		clear(scratch[:read])
 		offset += read
 	}
 	if offset != n {

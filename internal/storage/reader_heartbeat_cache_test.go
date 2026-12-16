@@ -81,3 +81,60 @@ func putReaderHeartbeatFixture(
 		t.Fatalf("put reader heartbeat: %v", err)
 	}
 }
+
+type heartbeatRenewingStore struct {
+	*countingObjectStore
+	renew func(string)
+}
+
+func (s *heartbeatRenewingStore) DeleteConditional(ctx context.Context, key string, condition PutCondition) error {
+	if s.renew != nil {
+		s.renew(key)
+	}
+	return s.ObjectStore.DeleteConditional(ctx, key, condition)
+}
+
+func TestS3ReaderHeartbeatRefreshesMembershipAndChangedETags(t *testing.T) {
+	ctx := t.Context()
+	const tenant = "tenant-a"
+	objects := NewMemoryStore()
+	files := &heartbeatRenewingStore{countingObjectStore: newCountingObjectStore(objects)}
+	cache := NewWriterObjectCache(files, WriterObjectCacheConfig{MaxBytes: 4 << 20, MaxKeys: 1024, NegativeTTL: time.Minute})
+	store := NewTenantStore(cache, "test")
+	store.s3IndexOptimizations = true
+	old := ReaderHeartbeat{TenantID: tenant, ReaderID: "a", VisibleVersion: 42, LastSeenAt: time.Now().UTC()}
+	key := store.readerHeartbeatKey(tenant, "a")
+	putReaderHeartbeatFixture(t, ctx, objects, key, old)
+	check := func(version int64, count, gets int) {
+		t.Helper()
+		files.reset()
+		wm, err := store.computeGCReaderWatermark(ctx, tenant, GCOptions{ReaderMaxAge: time.Minute})
+		if err != nil || wm.version != version || wm.readers != count || files.listCalls != 1 || files.getWithMetaCalls != gets {
+			t.Fatalf("watermark %+v err=%v lists=%d gets=%d, want v%d readers=%d gets=%d", wm, err, files.listCalls, files.getWithMetaCalls, version, count, gets)
+		}
+	}
+	check(42, 1, 1)
+	check(42, 1, 0)
+	old.VisibleVersion = 33
+	putReaderHeartbeatFixture(t, ctx, objects, key, old)
+	check(33, 1, 1)
+	other := old
+	other.ReaderID, other.VisibleVersion = "b", 19
+	putReaderHeartbeatFixture(t, ctx, objects, store.readerHeartbeatKey(tenant, "b"), other)
+	check(19, 2, 1)
+	old.LastSeenAt = time.Now().UTC().Add(-time.Hour)
+	putReaderHeartbeatFixture(t, ctx, objects, key, old)
+	files.renew = func(changed string) {
+		if key != changed {
+			t.Fatalf("unexpected delete %s", changed)
+		}
+		old.VisibleVersion, old.LastSeenAt = 7, time.Now().UTC()
+		putReaderHeartbeatFixture(t, ctx, objects, key, old)
+	}
+	check(7, 2, 2)
+	check(7, 2, 0)
+	if err := objects.Delete(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	check(19, 1, 0)
+}

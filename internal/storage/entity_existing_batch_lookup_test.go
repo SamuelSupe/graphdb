@@ -36,6 +36,14 @@ func TestGetExistingEntitiesAbsenceLegacyAndBrokenPage(t *testing.T) {
 		catalog.EntityPages = append(catalog.EntityPages, EntityPageSpec{Shard: shard, Format: IndexFormatParquet, ContentHash: hash, SchemaHash: schema, EntityCount: 1, Objects: []IndexObject{{Role: "page", Key: key, ContentHash: hash, SchemaHash: schema}}})
 	}
 	lookup := &PersistedIndexLookup{Store: store, TenantID: "tenant-a", Version: 1, Catalog: catalog}
+	ordered := make([]graph.Entity, 3)
+	available, err := lookup.BorrowEntities(ctx, []string{legacyID, currentID, legacyID}, ordered)
+	if err != nil || !available || ordered[0].ID != legacyID || ordered[1].ID != currentID || ordered[2].ID != legacyID {
+		t.Fatalf("candidate order across shard layouts: %#v, %t, %v", ordered, available, err)
+	}
+	if available, err := lookup.BorrowEntities(ctx, []string{currentID, missingID}, ordered[:2]); err != nil || available {
+		t.Fatalf("partial batch must trigger fallback: %t, %v", available, err)
+	}
 	got, available, err := lookup.GetExistingEntities(ctx, []string{legacyID, missingID, currentID}, []string{"id"})
 	if err != nil || !available || len(got) != 2 || got[legacyID].ID != legacyID || got[currentID].ID != currentID || len(got[legacyID].Fields) != 0 {
 		t.Fatalf("lookup: %#v %t %v", got, available, err)

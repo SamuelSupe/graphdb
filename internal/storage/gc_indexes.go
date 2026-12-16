@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync/atomic"
+	"time"
 )
 
 func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID string, checkpoint *gcCheckpointRunner, report *GCReport) error {
@@ -59,81 +60,129 @@ func (s *TenantStore) cleanupIndexOrphansLocked(ctx context.Context, tenantID st
 		grace = s.GCGracePeriod
 	}
 	now := mutationTime(ctx)
-	wm := checkpoint.options.readerWatermark
-	for _, object := range objects {
-		if err := checkpoint.visit(object); err != nil {
-			return err
-		}
-		if _, referenced := keep[object.Key]; referenced {
-			s.clearGCRetiredKey(object.Key)
-			checkpoint.recordObject(object.Key, "kept_referenced")
-			continue
-		}
-		version, ok := s.parquetVersionFromKey(tenantID, object.Key)
-		if !ok || (!strings.HasSuffix(object.Key, ".parquet") && !isAdjacencyObjectKey(object.Key)) {
-			checkpoint.recordObject(object.Key, "kept_unrecognized")
-			continue
-		}
-		if version >= catalog.Version {
-			checkpoint.recordObject(object.Key, "kept_current_or_future")
-			continue
-		}
-		// Fail closed whenever any active reader lags behind catalog.Version,
-		// because incremental indexing copies forward unchanged older-version
-		// shard files whose filename version is < wm.version (P0-R7-19).
-		if wm.active && wm.version > 0 && wm.version < catalog.Version {
-			checkpoint.recordObject(object.Key, "kept_reader_watermark")
-			checkpoint.deferRecheck(object.Key)
-			continue
-		}
-		if s.gcObjectWithinRetirementGrace(object.Key, object.LastModified, now, grace, checkpoint.options.DryRun) {
-			checkpoint.deferRecheck(object.Key)
-			continue
-		}
-		// A pinned orphan cannot be removed in this pass. Retire it before
-		// decoding so active queries do not pay for repeated, unusable GC work.
-		// Delete rechecks the view in case roots change during validation.
-		if checkpoint.deferPinnedKey(object.Key) {
-			checkpoint.checkpoint.ScannedKeys++
-			checkpoint.checkpoint.LastKey = object.Key
-			if checkpoint.options.view.stale() {
-				// Reacquire the roots for the next key. A later GC pass can
-				// reconsider this file even under repeated root publication.
-				checkpoint.pause()
-				return errGCPaused
-			}
-			continue
-		}
-		if isAdjacencyObjectKey(object.Key) {
-			if deleted, err := checkpoint.deleteKey(ctx, s.Objects, object.Key); err != nil {
-				return err
-			} else if deleted {
-				s.clearGCRetiredKey(object.Key)
-			}
-			continue
-		}
-		safe, err := s.listedParquetFileSafeToDelete(ctx, tenantID, object.Key, version, catalog.Version)
-		if errors.Is(err, ErrNotFound) {
-			s.clearGCRetiredKey(object.Key)
-			continue
-		}
+	type check struct {
+		object  ObjectInfo
+		version int64
+		safe    bool
+		err     error
+	}
+	for len(objects) > 0 {
+		wave, err := checkpoint.visitImmutable(objects, 6)
 		if err != nil {
 			return err
 		}
-		if !safe {
-			if err := ctx.Err(); err != nil {
-				return err
+		objects = objects[len(wave):]
+		checks := make([]check, 0, len(wave))
+		for _, object := range wave {
+			if _, referenced := keep[object.Key]; referenced {
+				s.clearGCRetiredKey(object.Key)
+				checkpoint.recordObject(object.Key, "kept_referenced")
+				continue
 			}
-			checkpoint.recordObject(object.Key, "kept_validation")
-			continue
+			version, ok := s.parquetVersionFromKey(tenantID, object.Key)
+			if !ok || (!strings.HasSuffix(object.Key, ".parquet") && !isAdjacencyObjectKey(object.Key)) {
+				checkpoint.recordObject(object.Key, "kept_unrecognized")
+				continue
+			}
+			if version >= catalog.Version {
+				checkpoint.recordObject(object.Key, "kept_current_or_future")
+				continue
+			}
+			if deferred, protected, err := checkpoint.deferIndexOrphan(s, object, catalog.Version, now, grace); err != nil {
+				return err
+			} else if protected {
+				// A subsequent pass must start a fresh grace period for
+				// every live object even if we skipped its listing page.
+				s.clearReferencedRetirements(keep)
+				return nil
+			} else if deferred {
+				continue
+			}
+			checks = append(checks, check{object: object, version: version})
 		}
-		if deleted, err := checkpoint.deleteKey(ctx, s.Objects, object.Key); err != nil {
+		validate := func(readCtx context.Context, i int) error {
+			c := &checks[i]
+			if isAdjacencyObjectKey(c.object.Key) {
+				c.safe = true
+				return nil
+			}
+			if checkpoint.options.remoteCandidates {
+				readCtx = withObjectSizeHint(readCtx, c.object.Key, c.object.Size)
+			}
+			c.safe, _, c.err = s.inspectListedParquetFile(readCtx, tenantID, c.object.Key, c.version, catalog.Version)
+			if errors.Is(c.err, ErrNotFound) {
+				return nil
+			}
+			return c.err
+		}
+		if err := runGCChecks(ctx, len(checks), validate); err != nil {
 			return err
-		} else if deleted {
-			s.clearGCRetiredKey(object.Key)
+		}
+		keys := make([]string, 0, len(checks))
+		for _, c := range checks {
+			if errors.Is(c.err, ErrNotFound) {
+				s.clearGCRetiredKey(c.object.Key)
+				continue
+			}
+			if !c.safe {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				checkpoint.recordObject(c.object.Key, "kept_validation")
+				continue
+			}
+			keys = append(keys, c.object.Key)
+		}
+		if _, err := s.deleteImmutableWave(ctx, checkpoint, keys); err != nil {
+			return err
 		}
 	}
 	return checkpoint.pauseAfterPage(next)
+}
+
+// A catalog may carry old-version pages forward. Protect every orphan if
+// a reader lags the current catalog, even when the filename predates it.
+func (r *gcCheckpointRunner) deferIndexOrphan(s *TenantStore, object ObjectInfo, version int64, now time.Time, grace time.Duration) (deferFile, deferPrefix bool, err error) {
+	// Keep the original local decision order. Remote sweeps can reject
+	// grace and read-view deferrals without listing reader heartbeats.
+	if !r.options.remoteCandidates {
+		if keep, err := r.laggingIndexReader(object.Key, version); err != nil || keep {
+			return keep, false, err
+		}
+	}
+	if r.deferRetiring(s, object.Key, object.LastModified, now, grace) {
+		return true, false, nil
+	}
+	if r.deferPinnedKey(object.Key) {
+		r.checkpoint.ScannedKeys++
+		r.checkpoint.LastKey = object.Key
+		if r.options.view.stale() {
+			r.pause()
+			return true, false, errGCPaused
+		}
+		return true, false, nil
+	}
+	if r.options.remoteCandidates {
+		// All remaining orphans in this prefix share this catalog and
+		// reader watermark. Defer the prefix only in automatic sweeps:
+		// explicit runs still account for every protected object.
+		blocked, err := r.laggingIndexReader(object.Key, version)
+		return blocked, blocked && r.options.automatic && !r.options.DryRun, err
+	}
+	return false, false, nil
+}
+
+func (r *gcCheckpointRunner) laggingIndexReader(key string, version int64) (bool, error) {
+	wm, err := r.readerWatermark()
+	if err != nil {
+		return false, err
+	}
+	if wm.active && wm.version > 0 && wm.version < version {
+		r.recordObject(key, "kept_reader_watermark")
+		r.deferRecheck(key)
+		return true, nil
+	}
+	return false, nil
 }
 
 // Only shared by sequential batches in one GC run. Keyed on live catalog ETag,

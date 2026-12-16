@@ -46,6 +46,9 @@ type S3Config struct {
 	SessionToken                string
 	PathStyle                   bool
 	DisableConditionalWrites    bool
+	DisableIngestOptimizations  bool
+	DisableIndexOptimizations   bool
+	DisableReceiptDirectory     bool
 	DisableConditionalWritesSet bool
 	RangeBlockBytes             int64
 	MaxInlineObjectBytes        int64
@@ -84,17 +87,23 @@ const (
 // S3Store implements ObjectStore, pagination, batch deletion, health probing,
 // conditional CAS writes, and HTTP Range random-access Parquet reading over S3.
 type S3Store struct {
-	client                   *s3.Client
-	bucket                   string
-	endpoint                 string
-	disableConditionalWrites bool
-	rangeBlockBytes          int64
-	maxInlineObjectBytes     int64
-	blockCache               *ImmutableBlockCache
+	client                     *s3.Client
+	bucket                     string
+	endpoint                   string
+	disableConditionalWrites   bool
+	disableIngestOptimizations bool
+	disableIndexOptimizations  bool
+	disableReceiptDirectory    bool
+	rangeBlockBytes            int64
+	maxInlineObjectBytes       int64
+	blockCache                 *ImmutableBlockCache
 
-	conditionalDeleteMu    sync.Mutex
-	conditionalDeleteState atomic.Uint32
-	deleteBatchUnsupported atomic.Bool
+	conditionalDeleteMu       sync.Mutex
+	conditionalDeleteState    atomic.Uint32
+	deleteBatchUnsupported    atomic.Bool
+	delimiterUnsupported      atomic.Bool
+	bucketHeadUnsupported     atomic.Bool
+	conditionalGetUnsupported atomic.Bool
 }
 
 func NewS3Store(ctx context.Context, cfg S3Config) (*S3Store, error) {
@@ -159,13 +168,16 @@ func NewS3Store(ctx context.Context, cfg S3Config) (*S3Store, error) {
 		maxInline = defaultS3MaxInlineObjectBytes
 	}
 	return &S3Store{
-		client:                   client,
-		bucket:                   strings.TrimSpace(cfg.Bucket),
-		endpoint:                 endpoint,
-		disableConditionalWrites: cfg.DisableConditionalWrites,
-		rangeBlockBytes:          rangeBlock,
-		maxInlineObjectBytes:     maxInline,
-		blockCache:               cfg.BlockCache,
+		client:                     client,
+		bucket:                     strings.TrimSpace(cfg.Bucket),
+		endpoint:                   endpoint,
+		disableConditionalWrites:   cfg.DisableConditionalWrites,
+		disableIngestOptimizations: cfg.DisableIngestOptimizations,
+		disableIndexOptimizations:  cfg.DisableIndexOptimizations,
+		disableReceiptDirectory:    cfg.DisableReceiptDirectory,
+		rangeBlockBytes:            rangeBlock,
+		maxInlineObjectBytes:       maxInline,
+		blockCache:                 cfg.BlockCache,
 	}, nil
 }
 
@@ -177,10 +189,27 @@ func (s *S3Store) Probe(ctx context.Context) error {
 	if err := objectContextErr(ctx); err != nil {
 		return err
 	}
+	// Probe the bucket on every call, without enumerating its contents.
+	// Remember only a capability mismatch confirmed by a successful LIST,
+	// never a health result. Do not double traffic on overload or timeout.
+	if !s.bucketHeadUnsupported.Load() {
+		_, err := s.client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(s.bucket)})
+		if err == nil {
+			return nil
+		}
+		switch s3HTTPStatusCode(err) {
+		case http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		default:
+			return s.translateError(err)
+		}
+	}
 	_, err := s.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
 		Bucket:  aws.String(s.bucket),
 		MaxKeys: aws.Int32(1),
 	})
+	if err == nil {
+		s.bucketHeadUnsupported.Store(true)
+	}
 	return s.translateError(err)
 }
 
@@ -212,10 +241,43 @@ func (s *S3Store) GetWithMeta(ctx context.Context, key string) ([]byte, ObjectMe
 			return cached, ObjectMeta{Key: key, ETag: etag, Exists: true}, nil
 		}
 	}
-	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(s.bucket),
-		Key:    aws.String(key),
-	})
+	fill := s.blockCache.beginFill(key)
+	data, meta, err := s.getFromOriginWithCondition(ctx, key, manifestCondition(ctx, key))
+	if err == nil {
+		fill.object(data, meta.ETag)
+	}
+	return data, meta, err
+}
+
+func (s *S3Store) getFromOrigin(ctx context.Context, key string) ([]byte, ObjectMeta, error) {
+	return s.getFromOriginWithCondition(ctx, key, "")
+}
+
+func (s *S3Store) getFromOriginWithCondition(ctx context.Context, key, etag string) ([]byte, ObjectMeta, error) {
+	input := &s3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)}
+	if etag != "" && !s.conditionalGetUnsupported.Load() {
+		input.IfNoneMatch = aws.String(quoteS3ETag(etag))
+	}
+	out, err := s.client.GetObject(ctx, input)
+	if err != nil && input.IfNoneMatch != nil {
+		switch s3HTTPStatusCode(err) {
+		case http.StatusNotModified:
+			var response *awshttp.ResponseError
+			if errors.As(err, &response) && response.HTTPResponse() != nil {
+				if tag := cleanS3ETag(response.HTTPResponse().Header.Get("ETag")); tag != "" && tag != etag {
+					return s.getFromOrigin(ctx, key)
+				}
+			}
+			return nil, ObjectMeta{Key: key, ETag: etag, Exists: true}, errManifestNotModified
+		case http.StatusBadRequest, http.StatusNotImplemented, http.StatusPreconditionFailed:
+			// Disable the capability only if a full GET succeeds.
+			data, meta, fallbackErr := s.getFromOrigin(ctx, key)
+			if fallbackErr == nil {
+				s.conditionalGetUnsupported.Store(true)
+			}
+			return data, meta, fallbackErr
+		}
+	}
 	if err != nil {
 		return nil, ObjectMeta{Key: key}, s.translateError(err)
 	}
@@ -231,9 +293,6 @@ func (s *S3Store) GetWithMeta(ctx context.Context, key string) ([]byte, ObjectMe
 	}
 	if out.LastModified != nil {
 		meta.LastModified = out.LastModified.UTC()
-	}
-	if s.blockCache != nil && isImmutableDataPlaneKey(key) {
-		s.blockCache.PutObjectWithETag(key, data, meta.ETag)
 	}
 	return data, meta, nil
 }
@@ -286,6 +345,7 @@ func (s *S3Store) Put(ctx context.Context, key string, data []byte) error {
 	if err := validateObjectKey(key); err != nil {
 		return err
 	}
+	fill := s.blockCache.beginFill(key)
 	out, err := s.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:        aws.String(s.bucket),
 		Key:           aws.String(key),
@@ -293,12 +353,10 @@ func (s *S3Store) Put(ctx context.Context, key string, data []byte) error {
 		ContentLength: aws.Int64(int64(len(data))),
 	})
 	if err != nil {
+		s.blockCache.InvalidateKey(key)
 		return s.translateError(err)
 	}
-	if s.blockCache != nil && isImmutableDataPlaneKey(key) {
-		s.blockCache.InvalidateKey(key)
-		s.blockCache.PutObjectWithETag(key, data, cleanS3ETag(aws.ToString(out.ETag)))
-	}
+	fill.replace(data, aws.ToString(out.ETag), true)
 	return nil
 }
 
@@ -309,6 +367,7 @@ func (s *S3Store) PutConditional(ctx context.Context, key string, data []byte, c
 	if err := validateObjectKey(key); err != nil {
 		return ObjectMeta{Key: key}, err
 	}
+	fill := s.blockCache.beginFill(key)
 	if s.disableConditionalWrites {
 		out, err := s.client.PutObject(ctx, &s3.PutObjectInput{
 			Bucket:        aws.String(s.bucket),
@@ -317,6 +376,7 @@ func (s *S3Store) PutConditional(ctx context.Context, key string, data []byte, c
 			ContentLength: aws.Int64(int64(len(data))),
 		})
 		if err != nil {
+			s.blockCache.InvalidateKey(key)
 			return ObjectMeta{Key: key}, s.translateError(err)
 		}
 		meta := ObjectMeta{
@@ -328,11 +388,12 @@ func (s *S3Store) PutConditional(ctx context.Context, key string, data []byte, c
 		if meta.ETag == "" {
 			headMeta, headErr := s.Head(ctx, key)
 			if headErr != nil {
+				s.blockCache.InvalidateKey(key)
 				return ObjectMeta{Key: key}, headErr
 			}
 			meta = headMeta
 		}
-		s.blockCache.afterConditionalPut(ctx, key, data, meta.ETag)
+		fill.afterConditionalPut(ctx, data, meta.ETag)
 		return meta, nil
 	}
 	if condition.IfNoneMatch && condition.IfMatch != "" {
@@ -355,15 +416,15 @@ func (s *S3Store) PutConditional(ctx context.Context, key string, data []byte, c
 	// If-Match / If-None-Match receives a self-inflicted 412 PreconditionFailed,
 	// bypassing resolveAmbiguousConditionalPut and turning a committed write into
 	// a spurious ErrConflict.
-	out, err := s.client.PutObject(ctx, input, func(o *s3.Options) {
-		o.RetryMaxAttempts = 1
-	})
+	out, err := s.putConditionalObject(ctx, input, data)
 	if err != nil {
-		translated := s.translateConditionalError(err)
-		if errors.Is(translated, ErrConflict) || (condition.IfMatch != "" && errors.Is(translated, ErrNotFound)) {
+		// A conflict or a lost reply can leave the previous object stale.
+		// Evict ranges as well, including earlier GETs still in flight.
+		s.blockCache.InvalidateKey(key)
+		if errors.Is(err, ErrConflict) || (condition.IfMatch != "" && errors.Is(err, ErrNotFound)) {
 			return ObjectMeta{Key: key}, ErrConflict
 		}
-		if errors.Is(translated, ErrConditionalWriteUnsupported) {
+		if errors.Is(err, ErrConditionalWriteUnsupported) {
 			return ObjectMeta{Key: key}, ErrConditionalWriteUnsupported
 		}
 		// On ambiguous transport/5xx errors for If-Match updates where our conditional PUT
@@ -375,7 +436,7 @@ func (s *S3Store) PutConditional(ctx context.Context, key string, data []byte, c
 				return resolved, nil
 			}
 		}
-		return ObjectMeta{Key: key}, translated
+		return ObjectMeta{Key: key}, err
 	}
 	meta := ObjectMeta{
 		Key:          key,
@@ -386,11 +447,12 @@ func (s *S3Store) PutConditional(ctx context.Context, key string, data []byte, c
 	if meta.ETag == "" {
 		headMeta, headErr := s.Head(ctx, key)
 		if headErr != nil {
+			s.blockCache.InvalidateKey(key)
 			return ObjectMeta{Key: key}, headErr
 		}
 		meta = headMeta
 	}
-	s.blockCache.afterConditionalPut(ctx, key, data, meta.ETag)
+	fill.afterConditionalPut(ctx, data, meta.ETag)
 	return meta, nil
 }
 
@@ -398,7 +460,8 @@ func (s *S3Store) resolveAmbiguousConditionalPut(ctx context.Context, key, prevE
 	if ctx.Err() != nil {
 		return ObjectMeta{}, false
 	}
-	current, meta, err := s.GetWithMeta(ctx, key)
+	// A cached copy cannot establish whether a conditional PUT took effect.
+	current, meta, err := s.getFromOrigin(ctx, key)
 	if err != nil || meta.ETag == "" || cleanS3ETag(meta.ETag) == cleanS3ETag(prevETag) || !bytes.Equal(current, expected) {
 		return ObjectMeta{}, false
 	}
@@ -419,11 +482,9 @@ func (s *S3Store) Delete(ctx context.Context, key string) error {
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(key),
 	})
+	s.blockCache.InvalidateKey(key)
 	translated := s.translateError(err)
 	if translated == nil || errors.Is(translated, ErrNotFound) {
-		if s.blockCache != nil {
-			s.blockCache.InvalidateKey(key)
-		}
 		return nil
 	}
 	return translated
@@ -469,10 +530,8 @@ func (s *S3Store) DeleteConditional(ctx context.Context, key string, condition P
 	}, func(o *s3.Options) {
 		o.RetryMaxAttempts = 1
 	})
+	s.blockCache.InvalidateKey(key)
 	if err == nil {
-		if s.blockCache != nil {
-			s.blockCache.InvalidateKey(key)
-		}
 		return nil
 	}
 	translated := s.translateConditionalError(err)
@@ -625,6 +684,11 @@ func (s *S3Store) DeleteBatch(ctx context.Context, keys []string) error {
 				Quiet:   aws.Bool(true),
 			},
 		})
+		if s.blockCache != nil {
+			for _, key := range keys[start:end] {
+				s.blockCache.InvalidateKey(key)
+			}
+		}
 		if err != nil {
 			// Fallback to individual deletes if the S3 provider lacks multi-delete XML POST
 			// or rejects aws-sdk-go-v2's CRC32 checksum in favor of legacy Content-MD5
@@ -639,11 +703,6 @@ func (s *S3Store) DeleteBatch(ctx context.Context, keys []string) error {
 				return nil
 			}
 			return s.translateError(err)
-		}
-		for _, key := range keys[start:end] {
-			if s.blockCache != nil {
-				s.blockCache.InvalidateKey(key)
-			}
 		}
 		for _, itemErr := range out.Errors {
 			code := aws.ToString(itemErr.Code)
@@ -758,6 +817,10 @@ func readS3Body(ctx context.Context, body io.Reader, contentLength int64, key st
 }
 
 func (s *S3Store) ListPage(ctx context.Context, prefix string, after string, limit int) ([]ObjectInfo, string, error) {
+	return s.listPage(ctx, prefix, after, limit, false)
+}
+
+func (s *S3Store) listPage(ctx context.Context, prefix string, after string, limit int, strict bool) ([]ObjectInfo, string, error) {
 	if err := objectContextErr(ctx); err != nil {
 		return nil, "", err
 	}
@@ -795,9 +858,18 @@ func (s *S3Store) ListPage(ctx context.Context, prefix string, after string, lim
 		if err != nil {
 			return nil, "", s.translateError(err)
 		}
+		// A filtered or incomplete response is not proof of absence. Some
+		// compatible endpoints ignore StartAfter or omit pagination fields.
+		if strict && (out.IsTruncated == nil || len(out.CommonPrefixes) > 0 || len(out.Contents) > remaining ||
+			(out.KeyCount != nil && int(*out.KeyCount) != len(out.Contents))) {
+			return nil, "", fmt.Errorf("%w: incomplete S3 listing", ErrObjectStoreUnavailable)
+		}
 		hasMoreInPage := false
 		for _, obj := range out.Contents {
 			key := aws.ToString(obj.Key)
+			if strict && (!strings.HasPrefix(key, prefix) || key <= after || len(items) > 0 && key <= items[len(items)-1].Key) {
+				return nil, "", fmt.Errorf("%w: S3 listing outside requested range", ErrObjectStoreUnavailable)
+			}
 			if !strings.HasPrefix(key, prefix) || (after != "" && key <= after) {
 				continue
 			}
@@ -821,7 +893,10 @@ func (s *S3Store) ListPage(ctx context.Context, prefix string, after string, lim
 		if !aws.ToBool(out.IsTruncated) {
 			return items, "", nil
 		}
-		if len(items) == limit {
+		if strict && len(items) == 0 {
+			return nil, "", fmt.Errorf("%w: truncated empty S3 listing", ErrObjectStoreUnavailable)
+		}
+		if strict || len(items) == limit {
 			return items, items[len(items)-1].Key, nil
 		}
 		nextTok := aws.ToString(out.NextContinuationToken)

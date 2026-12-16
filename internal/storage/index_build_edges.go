@@ -79,10 +79,10 @@ func edgeShardPackIDs(shards []EdgeShard) map[string]string {
 }
 
 func edgeShardDataPackGroups(shards []EdgeShardData) []edgeShardDataPackGroup {
-	return edgeShardDataPackGroupsWithTargetRows(shards, indexPackTargetRows)
+	return edgeShardDataPackGroupsWithLimits(shards, indexPackTargetRows, 0)
 }
 
-func edgeShardDataPackGroupsWithTargetRows(shards []EdgeShardData, targetRows int) []edgeShardDataPackGroup {
+func edgeShardDataPackGroupsWithLimits(shards []EdgeShardData, targetRows int, maxBytes int64) []edgeShardDataPackGroup {
 	var bounded []edgeShardDataPackGroup
 	var legacy []EdgeShardData
 	for _, shard := range shards {
@@ -97,10 +97,14 @@ func edgeShardDataPackGroupsWithTargetRows(shards []EdgeShardData, targetRows in
 	byKey := map[string]EdgeShardData{}
 	for _, shard := range shards {
 		key := shard.RelationType + "\x00" + shard.Shard
-		items = append(items, indexPackItem{ID: shard.Shard, Group: shard.RelationType, Rows: len(shard.Edges)})
+		item := indexPackItem{ID: shard.Shard, Group: shard.RelationType, Rows: len(shard.Edges)}
+		if maxBytes > 0 {
+			item.Bytes = estimateSnapshotEdgeShardBytes(shard, "")
+		}
+		items = append(items, item)
 		byKey[key] = shard
 	}
-	groups := planIndexPacksWithLimits(items, targetRows, 0)
+	groups := planIndexPacksWithLimits(items, targetRows, maxBytes)
 	out := bounded
 	for _, group := range groups {
 		packed := edgeShardDataPackGroup{ID: group.ID, Shards: make([]EdgeShardData, 0, len(group.Items))}

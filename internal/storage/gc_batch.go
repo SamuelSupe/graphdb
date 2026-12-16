@@ -18,7 +18,8 @@ const (
 type gcResumePolicy struct {
 	keepSnapshots, keepCoordArchives         int
 	deadLetterAge, taskAge, receiptAge       time.Duration
-	readerAge                                time.Duration
+	readerAge, minObjectAge, historyWindow   time.Duration
+	skipSnapshots                            bool
 	readerLimit                              int
 	cleanupIndexes, dryRun, skipEntityRecord bool
 }
@@ -31,6 +32,9 @@ func newGCResumePolicy(options GCOptions) gcResumePolicy {
 		taskAge:           options.TaskMaxAge,
 		receiptAge:        options.IngestReceiptMaxAge,
 		readerAge:         options.ReaderMaxAge,
+		minObjectAge:      options.MinObjectAge,
+		historyWindow:     options.RetainHistoryWindow,
+		skipSnapshots:     options.SkipSnapshotCleanup,
 		readerLimit:       options.ReaderScanLimit,
 		cleanupIndexes:    options.CleanupIndexOrphans,
 		dryRun:            options.DryRun,
@@ -39,12 +43,23 @@ func newGCResumePolicy(options GCOptions) gcResumePolicy {
 }
 
 type gcResumeSession struct {
-	prefix  string
-	policy  gcResumePolicy
-	cursor  string
-	before  time.Time
-	touched time.Time
-	inUse   bool
+	prefix     string
+	policy     gcResumePolicy
+	cursor     string
+	before     time.Time
+	touched    time.Time
+	inUse      bool
+	pagePrefix string
+	page       gcListing
+	pageBytes  int
+}
+
+func gcResumePageBytes(page gcListing) int {
+	n := cap(page.items)*80 + len(page.after) + len(page.next)
+	for _, item := range page.items {
+		n += len(item.Key) + len(item.ETag)
+	}
+	return n
 }
 
 type gcResumeSessionCache struct {
@@ -98,21 +113,84 @@ func (c *gcResumeSessionCache) acquire(prefix string, options GCOptions, now tim
 	return session
 }
 
-func (c *gcResumeSessionCache) finish(session *gcResumeSession, cursor string, keep bool, now time.Time) {
+func (c *gcResumeSessionCache) invalidate(prefix string) {
+	c.mu.Lock()
+	delete(c.sessions, prefix)
+	c.mu.Unlock()
+}
+
+// Only candidate names and object metadata travel across a yield. Roots,
+// reader watermarks, retention decisions and authorization never do.
+func (c *gcResumeSessionCache) restorePage(session *gcResumeSession, listings map[string]gcListing) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sessions[session.prefix] == session && session.pagePrefix != "" {
+		listings[session.pagePrefix] = session.page
+		session.pagePrefix, session.page = "", gcListing{}
+	}
+}
+
+func (s *TenantStore) resumableGCPage(tenant, cursor string, options GCOptions) (string, gcListing) {
+	if !options.remoteCandidates || cursor == "" {
+		return "", gcListing{}
+	}
+	// Do not cache snapshot anchors, catalog roots, or any page used for a
+	// negative proof. Select the most specific prefix for nested segments.
+	for _, prefix := range []string{s.commitSegmentPrefix(tenant), s.commitPrefix(tenant), s.parquetVersionRootPrefix(tenant), s.reverseIndexPrefix(tenant), s.tenantObjectPrefix(tenant) + "ingest/"} {
+		if !strings.HasPrefix(cursor, prefix) {
+			continue
+		}
+		page, ok := options.listings[prefix]
+		if ok && page.err == nil && page.after <= cursor && (page.next == "" || cursor < page.next) &&
+			len(page.items) <= gcRemotePageSize && page.limit > 0 {
+			return prefix, page
+		}
+		break
+	}
+	return "", gcListing{}
+}
+
+func (c *gcResumeSessionCache) finish(session *gcResumeSession, cursor string, keep bool, now time.Time, prefix string, page gcListing) {
 	if session == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !keep {
-		if c.sessions[session.prefix] == session {
-			delete(c.sessions, session.prefix)
-		}
+	if c.sessions[session.prefix] != session {
 		return
+	}
+	if !keep {
+		delete(c.sessions, session.prefix)
+		return
+	}
+	if prefix != "" {
+		// Bound retained page data separately from the small cursor cache.
+		bytes := gcResumePageBytes(page)
+		for _, other := range c.sessions {
+			if other.pagePrefix != "" {
+				bytes += other.pageBytes
+			}
+		}
+		if bytes <= 8<<20 {
+			session.pagePrefix, session.page = prefix, page
+			session.pageBytes = gcResumePageBytes(page)
+		}
 	}
 	session.cursor = cursor
 	session.touched = now
 	session.inUse = false
+}
+
+// RunMaintenanceGC resumes automatic work without producing a separate
+// public reader inventory at every scheduler yield. Any retirement or
+// deletion requiring readers still resolves them anew inside that lock slice.
+func (s *TenantStore) RunMaintenanceGC(ctx context.Context, tenantID string, options GCOptions) (GCReport, error) {
+	options.UseReceiptHints = true
+	options.automatic = true
+	if s.s3IndexOptimizations && !options.DryRun && options.CheckpointCursor != "" && !hasExplicitMutationTime(ctx) {
+		options.deferReaderScan = true
+	}
+	return s.RunGC(ctx, tenantID, options)
 }
 
 func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOptions) (report GCReport, err error) {
@@ -133,6 +211,7 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 		}
 	}
 	options.deterministicTime = hasExplicitMutationTime(ctx)
+	options.remoteCandidates = s.s3IndexOptimizations && !options.deterministicTime
 	if !hasRandomAccessObjectStore(s.Objects) {
 		return s.runGCBatch(ctx, tenantID, options)
 	}
@@ -153,9 +232,10 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 		sort.Strings(report.DeletedKeys)
 		if resumeSession != nil {
 			cp := report.Checkpoint
+			prefix, page := s.resumableGCPage(tenantID, cp.NextCursor, options)
 			s.gcResumeSessions.finish(resumeSession, cp.NextCursor,
 				err == nil && ctx.Err() == nil && cp.Paused && !cp.Completed && cp.NextCursor != "",
-				time.Now())
+				time.Now(), prefix, page)
 		}
 	}()
 	// Each batch reacquires the read-view and tenant locks, then reloads the
@@ -193,6 +273,9 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 		resumeSession = s.gcResumeSessions.acquire(prefix, options, options.listBefore)
 		if resumeSession != nil {
 			options.listBefore = resumeSession.before
+			if options.remoteCandidates {
+				options.resume = resumeSession
+			}
 		}
 	}
 	var admission *taskExecutionAdmission
@@ -213,6 +296,7 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 			return report, ctx.Err()
 		}
 		batch, err := s.runGCBatch(ctx, tenantID, options)
+		options.deferReaderScan = options.remoteCandidates
 		if admission != nil {
 			admission.release()
 		}
@@ -334,9 +418,11 @@ func mergeGCReport(total *GCReport, batch GCReport) {
 	total.DeletedCoordinatorMetadataSnapshots += batch.DeletedCoordinatorMetadataSnapshots
 	total.DeletedCoordinatorControlArchives += batch.DeletedCoordinatorControlArchives
 	total.DeletedWriteContexts += batch.DeletedWriteContexts
-	total.ReaderWatermarkVersion = batch.ReaderWatermarkVersion
-	total.ReaderWatermarkReaders = batch.ReaderWatermarkReaders
-	total.ReaderWatermarkIgnored = batch.ReaderWatermarkIgnored
+	if !batch.readerScanSkipped {
+		total.ReaderWatermarkVersion = batch.ReaderWatermarkVersion
+		total.ReaderWatermarkReaders = batch.ReaderWatermarkReaders
+		total.ReaderWatermarkIgnored = batch.ReaderWatermarkIgnored
+	}
 	total.IndexCleanupAttempt = total.IndexCleanupAttempt || batch.IndexCleanupAttempt
 	if batch.CommitCleanupSkippedReason != "" {
 		total.CommitCleanupSkippedReason = batch.CommitCleanupSkippedReason
@@ -357,11 +443,18 @@ func mergeGCReport(total *GCReport, batch GCReport) {
 	c.DeletedKeys = appendBoundedKeys(c.DeletedKeys, b.DeletedKeys)
 	c.FutureKeys = appendBoundedKeys(c.FutureKeys, b.FutureKeys)
 	c.InvalidKeys = appendBoundedKeys(c.InvalidKeys, b.InvalidKeys)
-	cp, bp := &total.Checkpoint, batch.Checkpoint
+	mergeGCCheckpoint(&total.Checkpoint, batch.Checkpoint)
+}
+
+func mergeGCCheckpoint(cp *GCCheckpoint, bp GCCheckpoint) {
 	cp.NextCursor, cp.LastKey = bp.NextCursor, bp.LastKey
 	cp.ScannedKeys += bp.ScannedKeys
 	cp.VisitedObjects += bp.VisitedObjects
 	cp.DeferredFiles += bp.DeferredFiles
+	cp.DeferredGrace += bp.DeferredGrace
+	if !bp.GraceRetryAt.IsZero() && (cp.GraceRetryAt.IsZero() || bp.GraceRetryAt.Before(cp.GraceRetryAt)) {
+		cp.GraceRetryAt = bp.GraceRetryAt
+	}
 	cp.DeferredReadViews += bp.DeferredReadViews
 	cp.DeferredRootChanges += bp.DeferredRootChanges
 	mergeGCObjectCounts(&cp.ObjectsByKind, bp.ObjectsByKind)

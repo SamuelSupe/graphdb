@@ -31,6 +31,7 @@ type budget struct {
 	planner               PlannerStats
 	authoritativeEntities bool
 	borrowReadOnlyResults bool
+	matchRows             *matchCandidateBuffer
 	entityPredicate       func(graph.Entity) bool
 	materializeReady      bool
 	materializeFields     []string

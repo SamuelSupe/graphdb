@@ -39,7 +39,8 @@ func (s *TenantStore) ListEdges(ctx context.Context, tenantID string, options Ed
 	if err != nil {
 		return EdgeScanResult{}, err
 	}
-	manifestVersion, err := s.CurrentVersion(ctx, tenantID)
+	head, err := s.QueryManifest(ctx, tenantID)
+	manifestVersion := head.Version
 	if err != nil {
 		return EdgeScanResult{}, err
 	}
@@ -71,7 +72,7 @@ func (s *TenantStore) ListEdges(ctx context.Context, tenantID string, options Ed
 	var catalog IndexCatalog
 	indexedRead := false
 	if !cursorGraphFallback {
-		catalog, indexedRead, err = s.scanCatalog(ctx, tenantID, manifestVersion)
+		catalog, indexedRead, err = s.scanCatalog(ctx, tenantID, manifestVersion, options.MinVersion)
 		if err != nil {
 			return EdgeScanResult{}, err
 		}
@@ -121,10 +122,25 @@ func (s *TenantStore) listEdgesFromShards(ctx context.Context, tenantID string, 
 		return EdgeScanResult{}, false, err
 	}
 	lastAfter := ""
-	items := make([]graph.Edge, 0, normalizedScanLimit(options.Limit)+1)
+	limit := normalizedScanLimit(options.Limit)
+	items := make([]graph.Edge, 0, limit)
+	consume := func(edge graph.Edge, group string) bool {
+		if !edgeMatchesScan(edge, options) || (cursor.After != "" && scanKey(group, edge.ID) <= cursor.After) {
+			return false
+		}
+		if len(items) == limit {
+			return true
+		}
+		items = append(items, edge)
+		if len(items) == limit {
+			lastAfter = scanKey(group, edge.ID)
+		}
+		return false
+	}
 	targets := compiled.edgeScanTargets(options)
 	specs := compiled.edgeSpecs
 	targets = targets[edgeScanStart(targets, cursor.After):]
+	filtered := options.Source != "" || options.From != "" || options.FromShard != ""
 	prefetch := rangeScanPrefetch{store: s, ctx: ctx}
 	defer prefetch.close()
 	for i, target := range targets {
@@ -132,14 +148,17 @@ func (s *TenantStore) listEdgesFromShards(ctx context.Context, tenantID string, 
 		if !ok {
 			return EdgeScanResult{}, false, nil
 		}
+		group := target.RelationType + "\x00" + target.Shard
 		if hasIndexRanges(spec.Objects) {
 			after := ""
-			prefix := target.RelationType + "\x00" + target.Shard + "\x00"
+			prefix := group + "\x00"
 			if strings.HasPrefix(cursor.After, prefix) {
 				after = strings.TrimPrefix(cursor.After, prefix)
 			}
-			for n := rangeObjectIndex(spec.Objects, after); n < len(spec.Objects); n++ {
-				if err := prefetch.edge(tenantID, version, spec, n); err != nil {
+			start := rangeObjectIndex(spec.Objects, after)
+			for n := start; n < len(spec.Objects); n++ {
+				next := prefetch.needNext(spec.Objects[n].RowCount, limit-len(items), filtered || (n == start && after != ""))
+				if err := prefetch.edge(tenantID, version, spec, n, next); err != nil {
 					return EdgeScanResult{}, false, err
 				}
 				rows, ok, err := s.scanEdgeRange(ctx, tenantID, version, spec, n, options)
@@ -150,14 +169,7 @@ func (s *TenantStore) listEdgesFromShards(ctx context.Context, tenantID string, 
 					if err := ctx.Err(); err != nil {
 						return EdgeScanResult{}, false, err
 					}
-					if !edgeMatchesScan(edge, options) || scanKey(target.RelationType+"\x00"+target.Shard, edge.ID) <= cursor.After {
-						continue
-					}
-					items = append(items, edge)
-					if len(items) <= normalizedScanLimit(options.Limit) {
-						lastAfter = scanKey(target.RelationType+"\x00"+target.Shard, edge.ID)
-					}
-					if len(items) > normalizedScanLimit(options.Limit) {
+					if consume(edge, group) {
 						return edgeScanPage(tenantID, version, items, options, true, compiled.contentHash, lastAfter), true, nil
 					}
 				}
@@ -165,9 +177,9 @@ func (s *TenantStore) listEdgesFromShards(ctx context.Context, tenantID string, 
 			continue
 		}
 		if specFormat(spec.Format) == IndexFormatParquet {
-			if i+1 < len(targets) {
+			if i+1 < len(targets) && prefetch.needNext(spec.EdgeCount, limit-len(items), filtered || group+"\x00" < cursor.After) {
 				nextTarget := targets[i+1]
-				if next, ok := specs[edgeShardTargetKey(nextTarget.RelationType, nextTarget.Shard)]; ok && specFormat(next.Format) == IndexFormatParquet {
+				if next, ok := specs[edgeShardTargetKey(nextTarget.RelationType, nextTarget.Shard)]; ok && specFormat(next.Format) == IndexFormatParquet && !hasIndexRanges(next.Objects) {
 					s.prefetchParquetEdgeShardObject(ctx, tenantID, version, next)
 				}
 			}
@@ -179,14 +191,7 @@ func (s *TenantStore) listEdgesFromShards(ctx context.Context, tenantID string, 
 				return EdgeScanResult{}, false, nil
 			}
 			for _, edge := range shard.Edges {
-				if !edgeMatchesScan(edge, options) || scanKey(target.RelationType+"\x00"+target.Shard, edge.ID) <= cursor.After {
-					continue
-				}
-				items = append(items, edge)
-				if len(items) <= normalizedScanLimit(options.Limit) {
-					lastAfter = scanKey(target.RelationType+"\x00"+target.Shard, edge.ID)
-				}
-				if len(items) > normalizedScanLimit(options.Limit) {
+				if consume(edge, group) {
 					return edgeScanPage(tenantID, version, items, options, true, compiled.contentHash, lastAfter), true, nil
 				}
 			}
@@ -221,10 +226,13 @@ func edgeScanPage(tenantID string, version int64, items []graph.Edge, options Ed
 	}
 	next := ""
 	if hasMore && len(page) > 0 {
-		last := page[len(page)-1]
-		after := scanKey(last.Type+"\x00"+edgeShardID(last.From), last.ID)
-		if len(afterOverride) > 0 && afterOverride[0] != "" {
+		var after string
+		if len(afterOverride) > 0 {
 			after = afterOverride[0]
+		}
+		if after == "" {
+			last := page[len(page)-1]
+			after = scanKey(last.Type+"\x00"+edgeShardID(last.From), last.ID)
 		}
 		next = encodeScanCursor(scanCursor{Version: version, CatalogHash: catalogHash, After: after, Query: edgeScanQueryHash(options)})
 	}

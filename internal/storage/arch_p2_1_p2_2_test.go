@@ -90,6 +90,18 @@ func TestArch_P2_1_CommitTailDeltaOverlayStrongConsistencyINV47(t *testing.T) {
 	if err := mem.Put(ctx, revCatKey, savedRevCat); err != nil {
 		t.Fatalf("restore v1 reverse catalog: %v", err)
 	}
+	// A forward-only query must still remove the outgoing edge from host:2.
+	forward := NewTenantStoreWithOptions(mem, "graphdb", TenantStoreOptions{ReadOnly: true})
+	defer forward.StopBackground()
+	forward.s3IndexOptimizations = true
+	fopts, fv, valid, loadErr := forward.OpenIndexLookupWithOverlay(ctx, "t-delta", false)
+	fl, deltaOK := fopts.IndexLookup.(*DeltaOverlayLookup)
+	if loadErr != nil || !valid || fv != 3 || !deltaOK {
+		t.Fatalf("forward delta unavailable at %d: %v", fv, loadErr)
+	}
+	if edges, ok, err := fl.OutEdges(ctx, "host:2", nil); err != nil || !ok || len(edges) != 0 {
+		t.Fatalf("forward cascade: %+v %v %v", edges, ok, err)
+	}
 	// Open a fresh reader store so no in-memory catalog caches interfere.
 	reader := NewTenantStore(mem, "graphdb")
 	opts, ver, ok, err := reader.OpenIndexLookupWithOverlay(ctx, "t-delta", true)
@@ -146,6 +158,41 @@ func TestArch_P2_1_CommitTailDeltaOverlayStrongConsistencyINV47(t *testing.T) {
 		t.Fatalf("overlay MatchFieldIndex(env=canary) = %v ok=%v err=%v, want [host:1]", canaryIDs, ok, err)
 	}
 
+	// A cursor is inclusive for cursor validation. Match through the update
+	// from prod to canary exactly once, and omit the deleted staging row.
+	for _, filtered := range []bool{false, true} {
+		visit := func(c context.Context, start string, fn func(string) (bool, error)) (bool, error) {
+			if filtered {
+				return overlay.VisitFilteredFieldIndex(c, "host", "env", []query.Filter{{Field: "env", Op: "exists", Value: true}}, start, fn)
+			}
+			return overlay.VisitFieldIndex(c, "host", "env", []any{"canary", "prod", "prod", "staging"}, start, fn)
+		}
+		for _, tc := range []struct {
+			start string
+			limit int
+			want  []string
+		}{
+			{"", 4, []string{"host:1", "host:2", "host:4"}},
+			{"host:2", 1, []string{"host:2"}},
+			{"host:3", 2, []string{"host:4"}},
+			{"host:4", 2, []string{"host:4"}},
+			{"host:9", 2, nil},
+		} {
+			var got []string
+			ok, err := visit(ctx, tc.start, func(id string) (bool, error) { got = append(got, id); return len(got) < tc.limit, nil })
+			if err != nil || !ok || !slices.Equal(got, tc.want) {
+				t.Errorf("filtered=%t start=%q got=%v want=%v ok=%t err=%v", filtered, tc.start, got, tc.want, ok, err)
+			}
+		}
+		stop, cancel := context.WithCancel(ctx)
+		var n int
+		_, err := visit(stop, "", func(id string) (bool, error) { n++; cancel(); return true, nil })
+		cancel()
+		if !errors.Is(err, context.Canceled) || n != 1 {
+			t.Errorf("filtered=%t cancellation delivered %d rows, err=%v", filtered, n, err)
+		}
+	}
+
 	// 4. Full query.ExecuteContextWithOptions using DeltaOverlayLookup vs full truth graph must match 100%!
 	req := query.Request{
 		Op:    "match",
@@ -166,6 +213,58 @@ func TestArch_P2_1_CommitTailDeltaOverlayStrongConsistencyINV47(t *testing.T) {
 	if len(overlayRes.Results) != len(truthRes.Results) || len(overlayRes.Results) != 2 {
 		t.Fatalf("overlay query count=%d truth count=%d", len(overlayRes.Results), len(truthRes.Results))
 	}
+
+	t.Run("mixed candidate order across the overlay", func(t *testing.T) {
+		ids := []string{"host:1", "host:2", "host:4", "host:2", "host:1"}
+		rows := make([]graph.Entity, len(ids))
+		if ok, err := overlay.BorrowEntities(ctx, ids, rows); err != nil || !ok {
+			t.Fatalf("mixed lookup: %t, %v", ok, err)
+		}
+		for i, id := range ids {
+			want, found := truth.GetEntity(id)
+			if !found || !reflect.DeepEqual(rows[i], want) {
+				t.Fatalf("candidate %d: got %+v, want %+v", i, rows[i], want)
+			}
+		}
+		ids[2] = "host:3"
+		if ok, err := overlay.BorrowEntities(ctx, ids, rows); err != nil || ok {
+			t.Fatalf("deleted candidate must trigger fallback: %t, %v", ok, err)
+		}
+	})
+
+	// Sorting reads both persisted and delta candidates. A read-only projection
+	// must not remove fields from either cache, or expose unselected metadata.
+	t.Run("sorted projection across base and delta", func(t *testing.T) {
+		sorted := req
+		sorted.Sort = []query.SortSpec{{Field: "id"}}
+		sorted.Project = []string{"id", "env"}
+		readOnly := opts
+		readOnly.BorrowReadOnlyResults = true
+		want, err := query.ExecuteContextWithOptions(ctx, lazyShell, sorted, opts)
+		if err != nil || len(want.Results) != 2 {
+			t.Fatalf("owned query: %+v, %v", want, err)
+		}
+		got, err := query.ExecuteContextWithOptions(ctx, lazyShell, sorted, readOnly)
+		if err != nil || !reflect.DeepEqual(got.Results, want.Results) {
+			t.Fatalf("read-only projection: %+v, want %+v, %v", got.Results, want.Results, err)
+		}
+		for _, result := range want.Results {
+			result.Entity.Fields["env"] = "changed"
+			delete(result.Entity.FieldSources, "env")
+		}
+		again, err := query.ExecuteContextWithOptions(ctx, lazyShell, req, readOnly)
+		if err != nil || !reflect.DeepEqual(again.Results, overlayRes.Results) {
+			t.Fatalf("full results after projection: %+v, want %+v, %v", again.Results, overlayRes.Results, err)
+		}
+		sorted.Limit = 1
+		for _, result := range got.Results {
+			page, err := query.ExecuteContextWithOptions(ctx, lazyShell, sorted, readOnly)
+			if err != nil || len(page.Results) != 1 || !reflect.DeepEqual(page.Results[0], result) {
+				t.Fatalf("read-only page: %+v, want %+v, %v", page.Results, result, err)
+			}
+			sorted.Cursor = page.NextCursor
+		}
+	})
 
 	// 5. Schema-changing commit v4 must FAIL CLOSED (ok=false -> fallback to full load).
 	if _, err := store.Commit(ctx, "t-delta", graph.Mutations{
@@ -363,15 +462,89 @@ func TestArch_P2_2_OutOfCoreLargeTenantWriteEvictionAndDeferredIndex(t *testing.
 	}
 }
 
+func TestReaderUsesResidentGraphWhileIndexLags(t *testing.T) {
+	ctx := t.Context()
+	const tenant = "tenant-a"
+	objects := newFakeS3Server(t, "graphdb", false).newStore(t)
+	w := NewTenantStore(objects, "test")
+	defer w.StopBackground()
+	initial := indexMutations()
+	initial.UpsertCITypes[0].Fields["hostname"] = graph.FieldSpec{Type: "string", Indexed: true, Unique: true}
+	if _, err := w.Commit(ctx, tenant, initial, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	write := func(n int) {
+		t.Helper()
+		req := ingestEntityRequest(fmt.Sprintf("batch-%d", n), fmt.Sprintf("host:%d", n))
+		req.Items[0].Entity.Fields = graph.Fields{"hostname": fmt.Sprintf("app-%d", n)}
+		rows, err := w.IngestDurableBatch(ctx, tenant, []IngestBatchEntry{{Request: req}})
+		if err != nil || len(rows) != 1 || rows[0].Version != int64(n+1) {
+			t.Fatalf("write %d: %+v, %v", n, rows, err)
+		}
+	}
+	write(1)
+	if _, err := w.RebuildIndexes(ctx, tenant); err != nil {
+		t.Fatal(err)
+	}
+	key := w.indexCatalogKey(tenant)
+	previous, err := objects.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reads := newCountingReadStore(objects)
+	r := NewTenantStoreWithOptions(objects, "test", TenantStoreOptions{ReadOnly: true})
+	r.Objects = reads
+	defer r.StopBackground()
+	cache := NewReaderCache(r, time.Minute)
+	defer cache.Close()
+	if _, _, err := cache.LoadAtLeast(ctx, tenant, 2); err != nil {
+		t.Fatal(err)
+	}
+	write(2)
+	if err := w.ShutdownTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := objects.Put(ctx, key, previous); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, want := range []int{1, 0} {
+		reads.Reset()
+		q := WithQueryReadMemo(ctx)
+		head, err := r.QueryManifest(q, tenant)
+		if err != nil || head.Version != 3 {
+			t.Fatalf("probe %v, %v", head.Version, err)
+		}
+		req := query.Request{Op: "match", Kind: "host"}
+		if _, _, lazy := r.SelectQueryRead(q, tenant, req, 3, 3, false); lazy {
+			t.Fatal("lagging catalog cannot prove unique constraint")
+		}
+		g, m, err := cache.LoadAtLeast(q, tenant, head.Version)
+		if err != nil || m.Version != 3 || g.Entities.At("host:2").Fields["hostname"] != "app-2" {
+			t.Fatalf("unexpected graph at v%d: %v", m.Version, err)
+		}
+		if n := reads.CountContains("/commits/segments/"); n != want || reads.CountContains("/manifest.parquet") != 1 {
+			t.Fatalf("graph advance got %d segments and %d manifest reads, want %d and 1", n, reads.CountContains("/manifest.parquet"), want)
+		}
+	}
+}
+
 func TestResolvedIngestOverlayMatchesColdGraph(t *testing.T) {
-	for _, wal := range []bool{false, true} {
-		t.Run(fmt.Sprintf("wal=%v", wal), func(t *testing.T) {
+	for _, tc := range []struct{ wal, update bool }{{}, {wal: true}, {update: true}, {wal: true, update: true}} {
+		wal := tc.wal
+		t.Run(fmt.Sprintf("wal=%v/update=%v", wal, tc.update), func(t *testing.T) {
 			ctx := context.Background()
 			mem := NewMemoryStore()
 			store := NewTenantStore(mem, "graphdb")
 			defer store.StopBackground()
 			const tenant = "delta"
-			if _, err := store.Commit(ctx, tenant, indexMutations(), CommitOptions{}); err != nil {
+			initial := indexMutations()
+			if tc.update {
+				initial.UpsertEntities = append(initial.UpsertEntities, graph.Entity{
+					ID: "host:new", Kind: "host", Source: "agent", ExternalID: "host:new", Fields: graph.Fields{"name": "before"},
+				})
+			}
+			if _, err := store.Commit(ctx, tenant, initial, CommitOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := store.Compact(ctx, tenant); err != nil {
@@ -386,7 +559,9 @@ func TestResolvedIngestOverlayMatchesColdGraph(t *testing.T) {
 				t.Fatal(err)
 			}
 			req := ingestEntityRequest("one", "host:new")
-			req.Items[0].ExternalID = ""
+			if !tc.update {
+				req.Items[0].ExternalID = ""
+			}
 			if wal {
 				cfg := testIngestServiceConfig(t)
 				cfg.WAL.Objects = mem
@@ -431,7 +606,7 @@ func TestResolvedIngestOverlayMatchesColdGraph(t *testing.T) {
 			}
 			got, ok, err := overlay.GetEntity(ctx, "host:new", nil)
 			want, found := g.GetEntity("host:new")
-			if !ok || err != nil || !found || !reflect.DeepEqual(got, want) {
+			if !ok || err != nil || !found || !reflect.DeepEqual(got, want) || got.Fields["name"] != "host:new" {
 				t.Fatalf("overlay %+v, graph %+v, err %v", got, want, err)
 			}
 

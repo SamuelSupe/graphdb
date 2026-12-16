@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/parquet"
@@ -310,10 +311,11 @@ func (s *TenantStore) listedParquetReaderSafeToDelete(ctx context.Context, tenan
 }
 
 func versionFromObjectKey(prefix, key string) (int64, bool) {
-	rest, ok := strings.CutPrefix(key, prefix+"v")
-	if !ok {
+	rest, ok := strings.CutPrefix(key, prefix)
+	if !ok || len(rest) == 0 || rest[0] != 'v' {
 		return 0, false
 	}
+	rest = rest[1:]
 	slash := strings.IndexByte(rest, '/')
 	if slash <= 0 {
 		return 0, false
@@ -358,16 +360,16 @@ func indexObjectKeys(s *TenantStore, tenantID string, catalog IndexCatalog) map[
 	return keys
 }
 
-func (s *TenantStore) listedParquetFileSafeToDelete(ctx context.Context, tenant, key string, version, currentVersion int64) (bool, error) {
+func (s *TenantStore) inspectListedParquetFile(ctx context.Context, tenant, key string, version, currentVersion int64) (bool, time.Time, error) {
 	if isVersionedIndexCatalogKey(key) {
 		ctx = parquetio.WithControlDecode(ctx)
 	}
 	ctx, file, err := openParquetDecodeReader(ctx, s.Objects, key)
 	if err != nil {
-		return false, err
+		return false, time.Time{}, err
 	}
 	safe := s.listedParquetReaderSafeToDelete(ctx, tenant, key, file.source, version, currentVersion)
-	return safe, file.Close()
+	return safe, readerLastModified(file.source.fileReader), file.Close()
 }
 
 func (s parquetIndexLayout) parquetVersionFromKey(tenantID string, key string) (int64, bool) {

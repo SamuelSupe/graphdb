@@ -170,7 +170,7 @@ func (s *TenantStore) replayDeadLetter(ctx context.Context, tenantID string, sou
 	identity := sha256.Sum256([]byte(fmt.Sprintf("%s/%d", deadLetterObjectKey(s, tenantID, source, claimed), claimed.Attempts)))
 	request.BatchID = fmt.Sprintf("replay-%x", identity)
 	request.IdempotencyKey = request.BatchID
-	result, err := s.ingest(ctx, tenantID, request, false, true)
+	result, err := s.ingest(ctx, tenantID, request, false, true, nil)
 	claimed.LastResult = result
 	claimed.UpdatedAt = mutationTime(ctx)
 	if err == nil || result.Version > 0 {

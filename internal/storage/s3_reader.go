@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -75,30 +76,31 @@ func (s *S3Store) OpenReaderWithSize(ctx context.Context, key string, knownSize 
 			}
 		}
 	}
+	fill := s.blockCache.beginFill(key)
 	if knownSize <= s.maxInlineObjectBytes {
-		data, etag, totalSize, err := s.fetchRangeWithMeta(ctx, key, "", 0, knownSize-1)
+		data, etag, info, err := s.fetchRangeWithMeta(ctx, key, "", 0, knownSize-1)
 		if errors.Is(err, errS3RangeNotSatisfiable) {
 			return s.openReaderViaHead(ctx, key)
 		}
 		if err != nil {
 			return nil, err
 		}
-		if int64(len(data)) != knownSize || (totalSize >= 0 && totalSize != knownSize) {
+		if int64(len(data)) != knownSize || (info.size >= 0 && info.size != knownSize) {
 			// Size hint did not match actual object length (including actualSize > knownSize);
 			// never poison blockCache with truncated bytes—fall back safely to HEAD.
 			return s.openReaderViaHead(ctx, key)
 		}
-		if s.blockCache != nil && isImmutableDataPlaneKey(key) {
-			s.blockCache.PutObjectWithETag(key, data, etag)
-		}
+		fill.object(data, etag)
 		return &managedFileReader{
 			ReaderAtSeeker: bytes.NewReader(data),
 			ctx:            ctx,
 			etag:           etag,
+			modified:       info.modified,
 			close:          func() error { return nil },
 		}, nil
 	}
 	r := &s3RangeReader{
+		fill:         fill,
 		store:        s,
 		ctx:          ctx,
 		key:          key,
@@ -124,6 +126,7 @@ func (s *S3Store) OpenReaderWithSize(ctx context.Context, key string, knownSize 
 }
 
 func (s *S3Store) openReaderViaHead(ctx context.Context, key string) (fileReader, error) {
+	fill := s.blockCache.beginFill(key)
 	meta, size, err := s.headWithSize(ctx, key)
 	if err != nil {
 		return nil, err
@@ -133,6 +136,7 @@ func (s *S3Store) openReaderViaHead(ctx context.Context, key string) (fileReader
 			ReaderAtSeeker: bytes.NewReader(nil),
 			ctx:            ctx,
 			etag:           meta.ETag,
+			modified:       meta.LastModified,
 			close:          func() error { return nil },
 		}, nil
 	}
@@ -141,21 +145,22 @@ func (s *S3Store) openReaderViaHead(ctx context.Context, key string) (fileReader
 		if err != nil {
 			return nil, err
 		}
-		if s.blockCache != nil && isImmutableDataPlaneKey(key) {
-			s.blockCache.PutObjectWithETag(key, data, meta.ETag)
-		}
+		fill.object(data, meta.ETag)
 		return &managedFileReader{
 			ReaderAtSeeker: bytes.NewReader(data),
 			ctx:            ctx,
 			etag:           meta.ETag,
+			modified:       meta.LastModified,
 			close:          func() error { return nil },
 		}, nil
 	}
 	return &s3RangeReader{
+		fill:         fill,
 		store:        s,
 		ctx:          ctx,
 		key:          key,
 		etag:         meta.ETag,
+		modified:     meta.LastModified,
 		size:         size,
 		blockBytes:   s.rangeBlockBytes,
 		blocks:       make(map[int64]*list.Element, s3RangeReaderMaxCachedBlocks),
@@ -169,16 +174,21 @@ func (s *S3Store) fetchRange(ctx context.Context, key string, etag string, start
 	return data, err
 }
 
-func (s *S3Store) fetchRangeWithMeta(ctx context.Context, key string, etag string, start, end int64) ([]byte, string, int64, error) {
+type s3RangeInfo struct {
+	size     int64
+	modified time.Time
+}
+
+func (s *S3Store) fetchRangeWithMeta(ctx context.Context, key string, etag string, start, end int64) ([]byte, string, s3RangeInfo, error) {
 	if start < 0 || end < start {
-		return nil, "", -1, fmt.Errorf("invalid S3 range %d-%d", start, end)
+		return nil, "", s3RangeInfo{size: -1}, fmt.Errorf("invalid S3 range %d-%d", start, end)
 	}
 	buf := make([]byte, end-start+1)
-	n, gotETag, totalSize, err := s.fetchRangeIntoWithMeta(ctx, key, etag, start, end, buf)
+	n, gotETag, info, err := s.fetchRangeIntoWithMeta(ctx, key, etag, start, end, buf)
 	if err != nil {
-		return nil, "", -1, err
+		return nil, "", s3RangeInfo{size: -1}, err
 	}
-	return buf[:n], gotETag, totalSize, nil
+	return buf[:n], gotETag, info, nil
 }
 
 func parseS3ContentRange(hdr string) (start, end, total int64, ok bool) {
@@ -211,16 +221,16 @@ func parseS3ContentRange(hdr string) (start, end, total int64, ok bool) {
 	return sVal, eVal, tVal, true
 }
 
-func (s *S3Store) fetchRangeIntoWithMeta(ctx context.Context, key string, etag string, start, end int64, dst []byte) (int, string, int64, error) {
+func (s *S3Store) fetchRangeIntoWithMeta(ctx context.Context, key string, etag string, start, end int64, dst []byte) (int, string, s3RangeInfo, error) {
 	if err := objectContextErr(ctx); err != nil {
-		return 0, "", -1, err
+		return 0, "", s3RangeInfo{size: -1}, err
 	}
 	if start < 0 || end < start {
-		return 0, "", -1, fmt.Errorf("invalid S3 range %d-%d", start, end)
+		return 0, "", s3RangeInfo{size: -1}, fmt.Errorf("invalid S3 range %d-%d", start, end)
 	}
 	want := int(end - start + 1)
 	if len(dst) < want {
-		return 0, "", -1, fmt.Errorf("S3 range buffer too small: have %d, want %d", len(dst), want)
+		return 0, "", s3RangeInfo{size: -1}, fmt.Errorf("S3 range buffer too small: have %d, want %d", len(dst), want)
 	}
 	rangeHeader := fmt.Sprintf("bytes=%d-%d", start, end)
 	input := &s3.GetObjectInput{
@@ -234,65 +244,69 @@ func (s *S3Store) fetchRangeIntoWithMeta(ctx context.Context, key string, etag s
 	out, err := s.client.GetObject(ctx, input)
 	if err != nil {
 		if s3HTTPStatusCode(err) == http.StatusRequestedRangeNotSatisfiable || isS3APIError(err, "InvalidRange") {
-			return 0, "", -1, errS3RangeNotSatisfiable
+			return 0, "", s3RangeInfo{size: -1}, errS3RangeNotSatisfiable
 		}
 		translated := s.translateConditionalError(err)
 		if errors.Is(translated, ErrConflict) {
 			// Immutable Parquet key was concurrently deleted/replaced while open.
-			return 0, "", -1, ErrNotFound
+			return 0, "", s3RangeInfo{size: -1}, ErrNotFound
 		}
-		return 0, "", -1, translated
+		return 0, "", s3RangeInfo{size: -1}, translated
 	}
 	defer out.Body.Close()
 
 	gotETag := cleanS3ETag(aws.ToString(out.ETag))
 	if etag != "" && gotETag != "" && cleanS3ETag(etag) != gotETag {
 		// Enforce client-side ETag pinning even when DisableConditionalWrites is true.
-		return 0, gotETag, -1, ErrNotFound
+		return 0, gotETag, s3RangeInfo{size: -1}, ErrNotFound
 	}
 
 	totalSize := int64(-1)
 	if cr := aws.ToString(out.ContentRange); cr != "" {
 		crStart, _, crTotal, ok := parseS3ContentRange(cr)
 		if !ok || crStart != start {
-			return 0, gotETag, -1, fmt.Errorf("%w: unexpected S3 Content-Range %q for %q (%s)", ErrObjectStoreUnavailable, cr, key, rangeHeader)
+			return 0, gotETag, s3RangeInfo{size: -1}, fmt.Errorf("%w: unexpected S3 Content-Range %q for %q (%s)", ErrObjectStoreUnavailable, cr, key, rangeHeader)
 		}
 		totalSize = crTotal
 	} else {
 		// Server responded with 200 OK instead of 206 Partial Content (ignored Range).
 		if start > 0 {
-			return 0, gotETag, -1, fmt.Errorf("%w: S3 ignored Range header for %q (%s)", ErrObjectStoreUnavailable, key, rangeHeader)
+			return 0, gotETag, s3RangeInfo{size: -1}, fmt.Errorf("%w: S3 ignored Range header for %q (%s)", ErrObjectStoreUnavailable, key, rangeHeader)
 		}
 		if cl := aws.ToInt64(out.ContentLength); cl >= 0 {
 			totalSize = cl
 		}
 	}
 
+	info := s3RangeInfo{size: totalSize}
+	if out.LastModified != nil {
+		info.modified = out.LastModified.UTC()
+	}
 	n, readErr := io.ReadFull(out.Body, dst[:want])
 	if readErr == nil {
 		// Drain trailing EOF so the underlying HTTP connection is eligible for keep-alive reuse.
 		var drain [1]byte
 		_, _ = out.Body.Read(drain[:])
-		return n, gotETag, totalSize, nil
+		return n, gotETag, info, nil
 	}
 	if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
 		expected := aws.ToInt64(out.ContentLength)
 		if (expected > 0 && int64(n) < expected) || (expected <= 0 && n < want) {
 			if ctxErr := objectContextErr(ctx); ctxErr != nil {
-				return n, gotETag, totalSize, ctxErr
+				return n, gotETag, info, ctxErr
 			}
 			wantBytes := expected
 			if wantBytes <= 0 {
 				wantBytes = int64(want)
 			}
-			return n, gotETag, totalSize, fmt.Errorf("%w: truncated S3 range %q (%s): read %d of %d bytes: %v", ErrObjectStoreUnavailable, key, rangeHeader, n, wantBytes, readErr)
+			return n, gotETag, info, fmt.Errorf("%w: truncated S3 range %q (%s): read %d of %d bytes: %v", ErrObjectStoreUnavailable, key, rangeHeader, n, wantBytes, readErr)
 		}
-		return n, gotETag, totalSize, nil
+		return n, gotETag, info, nil
 	}
 	if ctxErr := objectContextErr(ctx); ctxErr != nil {
-		return n, gotETag, totalSize, ctxErr
+		return n, gotETag, info, ctxErr
 	}
-	return n, gotETag, totalSize, fmt.Errorf("%w: read S3 range %q (%s): %v", ErrObjectStoreUnavailable, key, rangeHeader, readErr)
+	return n, gotETag, info, fmt.Errorf("%w: read S3 range %q (%s): %v", ErrObjectStoreUnavailable, key, rangeHeader, readErr)
 }
 
 type s3CachedBlock struct {
@@ -313,7 +327,11 @@ type s3BlockFlight struct {
 	err   error
 }
 
+func (r *s3RangeReader) ObjectLastModified() time.Time { return r.modified }
+
 type s3RangeReader struct {
+	fill       immutableFill
+	modified   time.Time // Fixed at open, before concurrent reads.
 	store      *S3Store
 	ctx        context.Context
 	key        string
@@ -360,27 +378,28 @@ func (r *s3RangeReader) prefetchAndVerifyTail() (int64, error) {
 			return r.size, nil
 		}
 	}
-	data, gotETag, totalSize, err := r.store.fetchRangeWithMeta(r.ctx, r.key, r.etag, tailStart, r.size-1)
+	data, gotETag, info, err := r.store.fetchRangeWithMeta(r.ctx, r.key, r.etag, tailStart, r.size-1)
 	if err != nil {
-		return totalSize, err
+		return info.size, err
 	}
-	if totalSize >= 0 && totalSize != r.size {
-		return totalSize, nil
+	if info.size >= 0 && info.size != r.size {
+		return info.size, nil
 	}
 	if r.store.blockCache != nil {
-		r.store.blockCache.PutTailWithETag(r.key, tailStart, r.size, data, gotETag)
+		r.fill.publish(func() { r.store.blockCache.PutTailWithETag(r.key, tailStart, r.size, data, gotETag) })
 	}
 	r.mu.Lock()
 	if !r.closed {
 		if pinErr := r.pinETagLocked(gotETag); pinErr != nil {
 			r.mu.Unlock()
-			return totalSize, pinErr
+			return info.size, pinErr
 		}
+		r.modified = info.modified
 		r.tailData = data
 		r.tailLoaded = true
 	}
 	r.mu.Unlock()
-	return totalSize, nil
+	return info.size, nil
 }
 
 func (r *s3RangeReader) Read(p []byte) (int, error) {
@@ -599,7 +618,7 @@ func (r *s3RangeReader) ensureTail() ([]byte, error) {
 		r.mu.Unlock()
 		data, gotETag, _, err = r.store.fetchRangeWithMeta(r.ctx, r.key, pinETag, tailStart, r.size-1)
 		if err == nil && r.store.blockCache != nil {
-			r.store.blockCache.PutTailWithETag(r.key, tailStart, r.size, data, gotETag)
+			r.fill.publish(func() { r.store.blockCache.PutTailWithETag(r.key, tailStart, r.size, data, gotETag) })
 		}
 	}
 
@@ -683,7 +702,7 @@ func (r *s3RangeReader) getOrLoadBlock(blockIdx int64) (s3CachedBlock, error) {
 		r.mu.Unlock()
 		data, gotETag, _, err = r.store.fetchRangeWithMeta(r.ctx, r.key, pinETag, start, end)
 		if err == nil && r.store.blockCache != nil {
-			r.store.blockCache.PutBlockWithETag(r.key, blockIdx, r.blockBytes, data, gotETag)
+			r.fill.publish(func() { r.store.blockCache.PutBlockWithETag(r.key, blockIdx, r.blockBytes, data, gotETag) })
 		}
 	}
 	block := s3CachedBlock{index: blockIdx, start: start, data: data}

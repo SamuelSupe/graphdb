@@ -24,13 +24,63 @@ func (s *TenantStore) applyCommitSegments(
 	if len(refs) == 0 {
 		return 0, false, nil
 	}
+	total := 0
+	sawUntagged := false
+	workers := parquetio.ControlLoadConcurrency(ctx, s.commitSegmentLoadConcurrency())
+	err := s.visitCommitSegments(ctx, tenantID, refs, workers, func(items []commitSegmentItem) error {
+		for _, item := range items {
+			if item.Commit.Version > g.Version && item.Commit.MergeSemantics == 0 {
+				sawUntagged = true
+			}
+			if err := applyManifestCommit(g, item.Key, item.Commit, legacyMergeThrough); err != nil {
+				return err
+			}
+		}
+		total += len(items)
+		return nil
+	})
+	return total, sawUntagged, err
+}
 
+// A query may need both a schema prefix and a short delta. Bound its
+// read-ahead below ordinary bulk loads and do not speculate on large segments.
+func (s *TenantStore) querySegmentWorkers(ctx context.Context, refs []CommitSegmentRef) int {
+	if !s.ReadOnly || !s.s3IndexOptimizations || len(refs) < 2 {
+		return 1
+	}
+	for _, ref := range refs {
+		if ref.Size <= 0 || ref.Size > 256<<10 {
+			return 1
+		}
+	}
+	limit := min(4, s.commitSegmentLoadConcurrency())
+	return parquetio.BatchLookupConcurrency(ctx, parquetio.ControlLoadConcurrency(ctx, limit))
+}
+
+// Visit in manifest order. Only release another read after advancing the
+// contiguous prefix, so a slow segment cannot cause unbounded buffering.
+func (s *TenantStore) visitCommitSegments(ctx context.Context, tenantID string, refs []CommitSegmentRef, workers int, visit func([]commitSegmentItem) error) error {
+	workers = min(workers, len(refs))
+	if workers <= 1 {
+		for _, ref := range refs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			items, err := s.loadCommitSegment(ctx, tenantID, ref)
+			if err != nil {
+				return err
+			}
+			if err := visit(items); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	loadCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	workers := min(parquetio.ControlLoadConcurrency(ctx, s.commitSegmentLoadConcurrency()), len(refs))
 	jobs := make(chan int, workers)
 	results := make(chan commitSegmentLoadResult, workers)
 	var group sync.WaitGroup
+	defer func() { cancel(); close(jobs); group.Wait() }()
 	group.Add(workers)
 	for range workers {
 		go func() {
@@ -54,29 +104,21 @@ func (s *TenantStore) applyCommitSegments(
 		}()
 	}
 
-	dispatched := min(workers, len(refs))
+	dispatched := workers
 	for index := 0; index < dispatched; index++ {
 		jobs <- index
 	}
 	pending := make(map[int][]commitSegmentItem, workers)
 	next := 0
-	total := 0
-	sawUntagged := false
 	for next < len(refs) {
 		var result commitSegmentLoadResult
 		select {
 		case <-ctx.Done():
-			cancel()
-			close(jobs)
-			group.Wait()
-			return total, sawUntagged, ctx.Err()
+			return ctx.Err()
 		case result = <-results:
 		}
 		if result.err != nil {
-			cancel()
-			close(jobs)
-			group.Wait()
-			return total, sawUntagged, result.err
+			return result.err
 		}
 		pending[result.index] = result.items
 		advanced := 0
@@ -85,18 +127,9 @@ func (s *TenantStore) applyCommitSegments(
 			if !ok {
 				break
 			}
-			for _, item := range items {
-				if item.Commit.Version > g.Version && item.Commit.MergeSemantics == 0 {
-					sawUntagged = true
-				}
-				if err := applyManifestCommit(g, item.Key, item.Commit, legacyMergeThrough); err != nil {
-					cancel()
-					close(jobs)
-					group.Wait()
-					return total, sawUntagged, err
-				}
+			if err := visit(items); err != nil {
+				return err
 			}
-			total += len(items)
 			delete(pending, next)
 			next++
 			advanced++
@@ -107,7 +140,5 @@ func (s *TenantStore) applyCommitSegments(
 			advanced--
 		}
 	}
-	close(jobs)
-	group.Wait()
-	return total, sawUntagged, nil
+	return nil
 }

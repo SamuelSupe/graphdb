@@ -82,7 +82,7 @@ type ScanCursorBinding struct {
 // retains a read view until the page is complete and pins its outgoing cursor
 // with the returned binding. Legacy cursors are accepted in generation one.
 func (s *TenantStore) ValidateScanCursor(ctx context.Context, tenantID, raw string) (ScanCursorBinding, error) {
-	generation, err := s.localIngestGeneration(ctx, tenantID)
+	generation, err := s.writerLocalGeneration(ctx, tenantID)
 	if err != nil {
 		return ScanCursorBinding{}, err
 	}

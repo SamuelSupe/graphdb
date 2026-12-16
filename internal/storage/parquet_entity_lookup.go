@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
@@ -18,7 +19,7 @@ func (l *PersistedIndexLookup) getEntityByIDFromParquetPage(ctx context.Context,
 	if !ok {
 		return graph.Entity{}, false, nil
 	}
-	entity, ok := l.entityFromCachedPage(spec.Shard, id, page)
+	entity, ok := page.findEntity(id)
 	if !ok {
 		return graph.Entity{}, false, nil
 	}
@@ -67,10 +68,23 @@ func (s *TenantStore) loadParquetEntityPageObject(ctx context.Context, tenantID 
 // borrowValidatedParquetEntityPageObject returns an immutable page. Point lookup
 // indexes may retain it, but must copy projected entities before returning them.
 func (s *TenantStore) borrowValidatedParquetEntityPageObject(ctx context.Context, tenantID string, version int64, spec EntityPageSpec) (EntityPageData, string, bool, error) {
+	return s.borrowEntityPageInBatch(ctx, tenantID, version, spec, nil)
+}
+
+// A batch worker walks one immutable object in order. Never share a
+// decoded shard or a content hash across catalog entries. Retain at most
+// one small body per worker, and only until this pack is consumed.
+type entityBatchRead struct {
+	key string
+	entityPageBytes
+	checkedAt time.Time
+}
+
+func (s *TenantStore) borrowEntityPageInBatch(ctx context.Context, tenantID string, version int64, spec EntityPageSpec, pack *entityBatchRead) (EntityPageData, string, bool, error) {
 	var result EntityPageData
 	var resultETag string
 	valid := false
-	ok, err := s.withParquetEntityPageObject(ctx, tenantID, version, spec, func(page EntityPageData, etag string, validated bool) error {
+	ok, err := s.visitEntityPageInBatch(ctx, tenantID, version, spec, pack, func(page EntityPageData, etag string, validated bool) error {
 		if validated {
 			result = page
 			resultETag = etag
@@ -82,6 +96,10 @@ func (s *TenantStore) borrowValidatedParquetEntityPageObject(ctx context.Context
 }
 
 func (s *TenantStore) withParquetEntityPageObject(ctx context.Context, tenantID string, version int64, spec EntityPageSpec, visit func(EntityPageData, string, bool) error) (bool, error) {
+	return s.visitEntityPageInBatch(ctx, tenantID, version, spec, nil, visit)
+}
+
+func (s *TenantStore) visitEntityPageInBatch(ctx context.Context, tenantID string, version int64, spec EntityPageSpec, pack *entityBatchRead, visit func(EntityPageData, string, bool) error) (bool, error) {
 	if hasIndexRanges(spec.Objects) {
 		page, ok, err := s.loadEntityRangePage(ctx, tenantID, version, spec)
 		if err != nil || !ok {
@@ -90,8 +108,11 @@ func (s *TenantStore) withParquetEntityPageObject(ctx context.Context, tenantID 
 		return true, visit(page, "", true)
 	}
 	traceStats := entityPageVisitTraceStatsFromContext(ctx)
-	key := firstIndexObjectKey(spec.Objects, "page", s.parquetEntityPageVersionKey(tenantID, version, spec.Shard))
-	if entry, revalidate, ok := s.borrowCachedEntityPage(tenantID, version, key, spec.ContentHash, spec.SchemaHash); ok {
+	key := s.entityPageObjectKey(tenantID, version, spec)
+	if pack != nil && pack.key != key {
+		pack = nil
+	}
+	if entry, revalidate, ok := s.borrowCachedEntityPage(tenantID, version, key, spec.ContentHash, spec.SchemaHash); ok && entry.page.Shard == spec.Shard {
 		if traceStats != nil {
 			traceStats.decodedCacheHits++
 		}
@@ -101,25 +122,33 @@ func (s *TenantStore) withParquetEntityPageObject(ctx context.Context, tenantID 
 			if traceStats != nil {
 				traceStats.cacheRevalidations++
 			}
-			meta, err := objectMeta(ctx, s.Objects, key)
-			if errors.Is(err, ErrNotFound) {
-				if traceStats != nil {
-					traceStats.cacheInvalidations++
+			var meta ObjectMeta
+			var checkedAt time.Time
+			var err error
+			if pack != nil && etag != "" && pack.meta.ETag == etag && !pack.checkedAt.IsZero() && time.Since(pack.checkedAt) < s.entityPageCache.revalidateAfter {
+				meta, checkedAt = pack.meta, pack.checkedAt
+			} else {
+				meta, err = s.revalidateIndexMeta(ctx, key)
+				checkedAt = time.Now()
+				if pack != nil {
+					*pack = entityBatchRead{key: key, entityPageBytes: entityPageBytes{meta: meta}, checkedAt: checkedAt}
 				}
-				s.dropCachedEntityPage(tenantID, version, key, spec.ContentHash, spec.SchemaHash)
-				return false, nil
 			}
-			if err != nil {
+			missing := errors.Is(err, ErrNotFound)
+			if err != nil && !missing {
 				return false, err
 			}
-			if meta.ETag != etag {
+			if missing || meta.ETag != etag || etag == "" {
 				if traceStats != nil {
 					traceStats.cacheInvalidations++
 				}
-				s.dropCachedEntityPage(tenantID, version, key, spec.ContentHash, spec.SchemaHash)
+				s.invalidateStaleIndex("entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash)
+				if missing {
+					return false, nil
+				}
 				cacheValid = false
 			} else {
-				s.entityPageCache.markValidated(s.entityPageObjectCacheKey(tenantID, version, key, spec.ContentHash, spec.SchemaHash), meta.ETag)
+				s.entityPageCache.markValidated(s.entityPageObjectCacheKey(tenantID, version, key, spec.ContentHash, spec.SchemaHash), meta.ETag, checkedAt)
 				etag = meta.ETag
 			}
 		}
@@ -133,57 +162,72 @@ func (s *TenantStore) withParquetEntityPageObject(ctx context.Context, tenantID 
 	if traceStats != nil {
 		traceStats.decodedCacheMisses++
 	}
-	data, meta, ok, cached, err := s.loadParquetEntityPageObjectBytes(ctx, tenantID, version, spec)
-	if err != nil || !ok {
-		return ok, err
-	}
-	if traceStats != nil {
-		if cached {
-			traceStats.rawCacheHits++
-		} else {
-			traceStats.objectLoads++
+	var object entityPageBytes
+	if pack != nil && pack.data != nil {
+		object = pack.entityPageBytes
+		if traceStats != nil {
+			traceStats.physicalObjectReuses++
+		}
+	} else {
+		var ok bool
+		var err error
+		object, ok, err = s.loadParquetEntityPageObjectBytes(ctx, tenantID, version, spec)
+		if err != nil || !ok {
+			return ok, err
+		}
+		// Cached bytes retain the normal per-shard validation retry.
+		// Even a GET may come from a lower cache, so it cannot satisfy a
+		// subsequent expired shard's remote HEAD.
+		if pack != nil && !object.cached && len(object.data) <= 2<<20 && object.meta.ETag != "" {
+			*pack = entityBatchRead{key: key, entityPageBytes: object}
+		}
+		if traceStats != nil {
+			traceStats.recordRead(object.cached)
 		}
 	}
-	page, err := s.decodeAndCacheEntityPage(ctx, tenantID, version, spec, data, meta)
+	page, err := s.decodeAndCacheEntityPage(ctx, tenantID, version, spec, object)
 	readable := err == nil && entityPageReadable(page, tenantID, version, spec)
-	if !readable && cached {
+	if !readable && object.cached {
 		s.dropCachedIndexObject("entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash)
-		var retryCached bool
-		data, meta, ok, retryCached, err = s.loadParquetEntityPageObjectBytes(ctx, tenantID, version, spec)
+		var ok bool
+		object, ok, err = s.loadParquetEntityPageObjectBytes(ctx, tenantID, version, spec)
 		if err != nil || !ok {
 			return ok, err
 		}
 		if traceStats != nil {
-			if retryCached {
-				traceStats.rawCacheHits++
-			} else {
-				traceStats.objectLoads++
-			}
+			traceStats.recordRead(object.cached)
 		}
-		page, err = s.decodeAndCacheEntityPage(ctx, tenantID, version, spec, data, meta)
+		page, err = s.decodeAndCacheEntityPage(ctx, tenantID, version, spec, object)
 		readable = err == nil && entityPageReadable(page, tenantID, version, spec)
 	}
 	if err != nil {
 		return false, err
 	}
-	return true, visit(page, meta.ETag, readable)
+	return true, visit(page, object.meta.ETag, readable)
 }
 
-func (s *TenantStore) loadParquetEntityPageObjectBytes(ctx context.Context, tenantID string, version int64, spec EntityPageSpec) ([]byte, ObjectMeta, bool, bool, error) {
-	key := firstIndexObjectKey(spec.Objects, "page", s.parquetEntityPageVersionKey(tenantID, version, spec.Shard))
-	if data, meta, cached, err := s.cachedIndexObject(ctx, "entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash); err != nil {
-		return nil, ObjectMeta{}, false, false, err
-	} else if cached {
-		return data, meta, true, true, nil
+func (stats *entityPageVisitTraceStats) recordRead(cached bool) {
+	if cached {
+		stats.rawCacheHits++
+	} else {
+		stats.objectLoads++
 	}
-	data, meta, err := s.Objects.GetWithMeta(ctx, key)
+}
+
+func (s *TenantStore) loadParquetEntityPageObjectBytes(ctx context.Context, tenantID string, version int64, spec EntityPageSpec) (entityPageBytes, bool, error) {
+	key := s.entityPageObjectKey(tenantID, version, spec)
+	object := entityPageBytes{fill: s.indexFills.observe()}
+	var err error
+	object.data, object.meta, object.cached, err = s.cachedIndexObject(ctx, "entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash)
+	if err != nil || object.cached {
+		return object, object.cached, err
+	}
+	object.fill = s.indexFills.observe()
+	object.data, object.meta, err = s.Objects.GetWithMeta(ctx, key)
 	if errors.Is(err, ErrNotFound) {
-		return nil, ObjectMeta{}, false, false, nil
+		return entityPageBytes{}, false, nil
 	}
-	if err != nil {
-		return nil, ObjectMeta{}, false, false, err
-	}
-	return data, meta, true, false, nil
+	return object, err == nil, err
 }
 
 func (s *TenantStore) inspectParquetObject(ctx context.Context, data []byte, tenantID string, object IndexObject, item *IndexInspectionObject) {

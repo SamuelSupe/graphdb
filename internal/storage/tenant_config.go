@@ -372,6 +372,36 @@ func nonNegativeInt64(name string, value *int64) error {
 
 const DefaultCompactCommitTailThreshold = 200
 
+// AutoCompactConfig returns the triggers for this maintenance pass. Retained
+// snapshots, receipts and indexes still count as small files after compaction.
+// Rebuilding both snapshots for a short new tail only adds to that inventory.
+// Check this heuristic again halfway to normal compaction or write pressure.
+// The first snapshot and the explicit tail, byte and object triggers are unchanged.
+func (s *TenantStore) AutoCompactConfig(manifest Manifest, config TenantConfig) TenantMaintenanceConfig {
+	c := config.Maintenance
+	if !s.s3IndexOptimizations || manifest.SnapshotKey == "" || manifest.SnapshotCatalogKey == "" ||
+		c.SmallFileObjectThreshold == nil || *c.SmallFileObjectThreshold <= 0 {
+		return c
+	}
+	minTail := min(*c.SmallFileObjectThreshold, DefaultCompactCommitTailThreshold/2)
+	if n := c.CompactCommitTailThreshold; n != nil && *n > 0 {
+		minTail = min(minTail, *n/2)
+	}
+	maxTail := 0
+	if n := config.Backpressure.MaxCommitTail; n != nil {
+		maxTail = *n
+	} else if s.Backpressure != nil {
+		maxTail = s.Backpressure.Config().MaxCommitTail
+	}
+	if maxTail > 0 {
+		minTail = min(minTail, maxTail/2)
+	}
+	if manifestCommitTailLength(manifest) < minTail {
+		c.SmallFileObjectThreshold = nil
+	}
+	return c
+}
+
 func (s *TenantStore) tenantConfigForWrite(ctx context.Context, tenant string) (*cachedTenantConfig, error) {
 	for {
 		token := s.tenantConfigReadToken(tenant)

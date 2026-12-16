@@ -27,22 +27,35 @@ type ingestReceiptHintCache struct {
 }
 
 type ingestReceiptHint struct {
-	key, prefix    string
-	finished       time.Time
-	size           int
-	global, tenant *list.Element
+	key, prefix, etag string
+	finished          time.Time
+	size              int
+	global, tenant    *list.Element
 }
 
-func (c *ingestReceiptHintCache) acquire(prefix, key string, cutoff time.Time) (*ingestReceiptHint, bool) {
+// Seed only successful creates. Like a decoded footer this can retain an
+// object, never make it eligible for a delete. Matching the LIST ETag lets
+// the cheap hint outlive the writer's much larger cached Parquet payload.
+func (s *TenantStore) rememberPublishedReceipt(tenantID, key string, meta ObjectMeta, finished time.Time) {
+	if !s.s3IngestOptimizations || meta.ETag == "" || finished.IsZero() {
+		return
+	}
+	hints := &s.ingestReceiptHints
+	if lease, hit := hints.acquire(s.tenantObjectPrefix(tenantID), key, meta.ETag, finished); !hit {
+		hints.finish(lease, finished.UTC().Round(0))
+	}
+}
+
+func (c *ingestReceiptHintCache) acquire(prefix, key, etag string, cutoff time.Time) (*ingestReceiptHint, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e := c.entries[key]; e != nil {
-		if !e.finished.IsZero() && !e.finished.Before(cutoff) {
+		if e.etag == etag && !e.finished.IsZero() && !e.finished.Before(cutoff) {
 			c.lru.MoveToFront(e.global)
 			c.tenants[e.prefix].MoveToFront(e.tenant)
 			return nil, true
 		}
-		if e.finished.IsZero() {
+		if e.etag == etag && e.finished.IsZero() {
 			return e, false
 		}
 		// TTL changes are applied immediately, without extending FinishedAt.
@@ -59,7 +72,7 @@ func (c *ingestReceiptHintCache) acquire(prefix, key string, cutoff time.Time) (
 		maxTenant = ingestReceiptHintMaxPerTenant
 	}
 	// Conservative allowance for two LRU nodes, maps and the entry itself.
-	size := 512 + len(key) + 2*len(prefix)
+	size := 512 + len(key) + len(etag) + 2*len(prefix)
 	if size > maxBytes || maxEntries < 1 || maxTenant < 1 {
 		return nil, false
 	}
@@ -78,7 +91,7 @@ func (c *ingestReceiptHintCache) acquire(prefix, key string, cutoff time.Time) (
 		q = list.New()
 		c.tenants[strings.Clone(prefix)] = q
 	}
-	e := &ingestReceiptHint{key: strings.Clone(key), prefix: strings.Clone(prefix), size: size}
+	e := &ingestReceiptHint{key: strings.Clone(key), prefix: strings.Clone(prefix), etag: strings.Clone(etag), size: size}
 	e.global, e.tenant = c.lru.PushFront(e), q.PushFront(e)
 	c.entries[e.key] = e
 	c.bytes += size

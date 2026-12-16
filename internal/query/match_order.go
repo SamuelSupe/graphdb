@@ -2,11 +2,108 @@ package query
 
 import (
 	"cmp"
+	"context"
 	"slices"
 	"strings"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
+
+// A successful lookup returns the exact string sort key of every candidate,
+// in input order, from the same immutable view as the filter. Missing or
+// multivalued keys require the ordinary entity-based selection.
+type stringSortLookup interface {
+	StringSortKeys(ctx context.Context, kind, field string, ids []string, keep, maxEntries int) ([]string, bool, error)
+}
+
+// Preserve the query's candidate budget even when discarded rows never
+// need to leave object storage. The ordinary result path still validates
+// filters, orders ties by identity and verifies the pagination cursor.
+func (b *budget) orderedMatchIDs(r Request, plan Plan, ids []string, keep int) ([]string, error) {
+	if keep <= 0 || keep >= len(ids) || b.readOnlyMatchReader(r) == nil || !fieldIndexFullySatisfiesRequest(r, plan) {
+		return ids, nil
+	}
+	if err := b.checkAdditionalCost(len(ids)); err != nil {
+		return nil, err
+	}
+	discarded := len(ids) - keep
+	kind, field := classifySortField(r.Sort[0].Field)
+	switch kind {
+	case sortFieldID:
+		if _, ok := b.lookup.(ReadOnlyFieldIndexLookup); !ok || !slices.IsSorted(ids) {
+			return ids, nil
+		}
+		if r.Sort[0].Desc {
+			ids = ids[discarded:]
+		} else {
+			ids = ids[:keep]
+		}
+	case sortFieldPlain:
+		reader, ok := b.lookup.(stringSortLookup)
+		if !ok || len(ids) < 256 || len(ids)/4 < keep {
+			return ids, nil
+		}
+		keys, ok, err := reader.StringSortKeys(b.ctx, r.Kind, field, ids, keep, b.limit-b.cost-len(ids))
+		if err != nil {
+			return nil, err
+		}
+		if !ok || len(keys) != len(ids) {
+			return ids, nil
+		}
+		top := newTopKHeap(keep, func(a, b int) bool {
+			if keys[a] == keys[b] {
+				return ids[a] < ids[b]
+			}
+			if r.Sort[0].Desc {
+				return keys[a] > keys[b]
+			}
+			return keys[a] < keys[b]
+		})
+		for i := range keys {
+			if i%1024 == 0 {
+				if err := b.check(); err != nil {
+					return nil, err
+				}
+			}
+			top.Add(i)
+		}
+		selected := make([]string, 0, keep)
+		for _, i := range top.items {
+			selected = append(selected, ids[i])
+		}
+		ids = selected
+	default:
+		return ids, nil
+	}
+	return ids, nil
+}
+
+func (b *budget) materializeOrderedMatch(g *graph.Graph, r Request, plan Plan, ids []string, keep int) ([]graph.Entity, error) {
+	selected, err := b.orderedMatchIDs(r, plan, ids, keep)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := materializeEntities(g, selected, r, b)
+	if err != nil || len(selected) == len(ids) {
+		return rows, err
+	}
+	if len(rows) != len(selected) {
+		return nil, ErrIndexUnavailable
+	}
+	for i := range rows {
+		if rows[i].ID != selected[i] || !requestEntityMatches(&r, &rows[i]) {
+			// An inexact filter cannot bound the number of candidates
+			// needed for this page. Fall back before charging any rows.
+			return materializeEntities(g, ids, r, b)
+		}
+	}
+	discarded := len(ids) - len(selected)
+	if err := b.add(discarded); err != nil {
+		return nil, err
+	}
+	b.scanned += discarded
+	return rows, nil
+}
 
 func lazyEntityPageOrder(budget *budget) string {
 	pager, ok := entityPageLookup(budget)

@@ -72,11 +72,15 @@ func (s *TenantStore) putParquetSecondaryIndexObject(ctx context.Context, key st
 			return err
 		}
 	}
-	data, err := marshalParquetSecondaryIndex(ctx, index)
+	data, err := encodeParquetSecondaryIndex(ctx, index, s.s3IndexOptimizations)
 	if err != nil {
 		return err
 	}
-	if _, err := s.Objects.PutConditional(ctx, key, data, PutCondition{IfNoneMatch: true}); err == nil {
+	createCtx := ctx
+	if s.s3IndexOptimizations {
+		createCtx = s.retryFencedCreate(ctx, tenantID, key)
+	}
+	if _, err := s.Objects.PutConditional(createCtx, key, data, PutCondition{IfNoneMatch: true}); err == nil {
 		s.recordObjectKeySize(key, int64(len(data)))
 		return nil
 	} else if !errors.Is(err, ErrConflict) {
@@ -126,6 +130,10 @@ func (s *TenantStore) parquetSecondaryIndexUnchanged(ctx context.Context, key st
 }
 
 func marshalParquetSecondaryIndex(ctx context.Context, index SecondaryIndex) ([]byte, error) {
+	return encodeParquetSecondaryIndex(ctx, index, false)
+}
+
+func encodeParquetSecondaryIndex(ctx context.Context, index SecondaryIndex, compact bool) ([]byte, error) {
 	updatedAt := parquetio.FormatTime(index.UpdatedAt)
 	values := make([]string, 0, len(index.Values))
 	for value := range index.Values {
@@ -133,7 +141,11 @@ func marshalParquetSecondaryIndex(ctx context.Context, index SecondaryIndex) ([]
 	}
 	sort.Strings(values)
 
-	return parquetio.WriteRecordTable(ctx, parquetSecondaryIndexArrowSchema(), cachedParquetSecondaryIndexWriterProps, false, func(builder *array.RecordBuilder) error {
+	props := cachedParquetSecondaryIndexWriterProps
+	if compact {
+		props = parquetio.CompactNoStatsWriterProperties()
+	}
+	return parquetio.WriteRecordTable(ctx, parquetSecondaryIndexArrowSchema(), props, false, func(builder *array.RecordBuilder) error {
 		bTenantID := builder.Field(parquetSecondaryColumnTenantID).(*array.StringBuilder)
 		bKind := builder.Field(parquetSecondaryColumnKind).(*array.StringBuilder)
 		bField := builder.Field(parquetSecondaryColumnField).(*array.StringBuilder)
@@ -384,14 +396,14 @@ func (s *TenantStore) loadParquetSecondaryIndexObjectByObject(ctx context.Contex
 	if object.Key == "" {
 		return SecondaryIndex{}, false, nil
 	}
-	if data, _, verified, ok, err := s.cachedIndexObjectWithVerification(ctx, "secondary_index", tenantID, version, object.Key, object.ContentHash, object.SchemaHash); err != nil {
+	if data, cachedMeta, verified, ok, err := s.cachedIndexObjectWithVerification(ctx, "secondary_index", tenantID, version, object.Key, object.ContentHash, object.SchemaHash); err != nil {
 		return SecondaryIndex{}, false, err
 	} else if ok {
 		index, err := decodeParquetSecondaryIndex(ctx, data, tenantID, spec.Kind, spec.Field, 0, secondaryIndexSpecUnique(spec))
 		index.cacheVerified = verified
 		if err == nil && secondaryIndexObjectMatches(index, tenantID, version, spec, object.ContentHash) {
 			if !verified {
-				s.markCachedIndexObjectVerified("secondary_index", tenantID, version, object.Key, object.ContentHash, object.SchemaHash)
+				s.markCachedIndexObjectVerified("secondary_index", tenantID, version, object.Key, object.ContentHash, object.SchemaHash, cachedMeta.ETag)
 			}
 			index.cacheVerified = true
 			return index, true, nil
@@ -413,6 +425,7 @@ func (s *TenantStore) loadParquetSecondaryIndexObjectByObject(ctx context.Contex
 		}
 		return index, err == nil, err
 	}
+	fill := s.indexFills.observe()
 	data, meta, err := s.Objects.GetWithMeta(ctx, object.Key)
 	if errors.Is(err, ErrNotFound) {
 		return SecondaryIndex{}, false, nil
@@ -426,7 +439,9 @@ func (s *TenantStore) loadParquetSecondaryIndexObjectByObject(ctx context.Contex
 	}
 	if secondaryIndexObjectMatches(index, tenantID, version, spec, object.ContentHash) {
 		index.cacheVerified = true
-		s.putVerifiedCachedIndexObject("secondary_index", tenantID, version, object.Key, object.ContentHash, object.SchemaHash, data, meta)
+		fill.publish(func() {
+			s.putVerifiedCachedIndexObject("secondary_index", tenantID, version, object.Key, object.ContentHash, object.SchemaHash, data, meta)
+		})
 	}
 	return index, true, nil
 }

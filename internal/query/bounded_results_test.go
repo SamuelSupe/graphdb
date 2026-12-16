@@ -77,6 +77,19 @@ func TestBoundedResultsMatchesFullSort(t *testing.T) {
 			for _, entity := range entities {
 				boundedEntities.Add(&entity)
 			}
+			view := newBoundedSelection(test.specs, test.keep, entities)
+			for i := range entities {
+				view.addAt(i)
+			}
+			slots := view.sortedSlots()
+			if len(slots) != len(expected) {
+				t.Fatalf("retained %d borrowed rows, want %d", len(slots), len(expected))
+			}
+			for i, slot := range slots {
+				if &entities[slot.idx] != expected[i].Entity {
+					t.Fatalf("borrowed row %d has ID %s, want %s", i, entities[slot.idx].ID, expected[i].Entity.ID)
+				}
+			}
 			actualEntities := boundedEntities.Sorted()
 			if len(actualEntities) != len(expected) {
 				t.Fatalf("len(entity results) = %d, want %d", len(actualEntities), len(expected))

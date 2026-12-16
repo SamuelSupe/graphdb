@@ -24,14 +24,27 @@ func (s *TenantStore) getManifest(ctx context.Context, tenantID string) (Manifes
 
 // allowMissing is only for acquiring a fence or explicitly rebuilding a head.
 // Ordinary reads must not reinterpret persisted graph objects as a new tenant.
-func (s *TenantStore) readManifest(ctx context.Context, tenantID string, allowMissing bool) (manifest Manifest, meta ObjectMeta, err error) {
+func (s *TenantStore) readManifest(ctx context.Context, tenantID string, allowMissing bool) (Manifest, ObjectMeta, error) {
+	return s.readManifestWithHint(ctx, tenantID, allowMissing, nil)
+}
+
+// Only version probes supply a hint. A 304 proves the version and commit
+// identity for its exact ETag but cannot supply the manifest's read set.
+func (s *TenantStore) readManifestWithHint(ctx context.Context, tenantID string, allowMissing bool, hint *manifestVersionHint) (manifest Manifest, meta ObjectMeta, err error) {
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.read_manifest", tenantTraceAttr(tenantID))
 	defer func() { endStorageSpan(span, err) }()
 	key := s.manifestKey(tenantID)
 	objects := s.Objects
 	// Missing is a valid new-tenant probe. The semantic span still fails if
 	// existing graph objects below prove that a required head was lost.
-	data, meta, err := objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
+	readCtx := withExpectedObjectNotFound(ctx)
+	if hint != nil && ctx.Value(snapshotReadKey{}) == nil {
+		readCtx = context.WithValue(readCtx, manifestConditionKey{}, hint)
+	}
+	data, meta, err := objects.GetWithMeta(readCtx, key)
+	if hint != nil && err == errManifestNotModified && meta.Key == key && meta.ETag == hint.etag {
+		return Manifest{TenantID: tenantID, Version: hint.version, HeadCommitID: hint.commitID, DataHash: hint.dataHash}, meta, nil
+	}
 	if errors.Is(err, ErrNotFound) && !allowMissing {
 		exists, scanErr := s.tenantGraphObjectsExist(ctx, tenantID)
 		if scanErr != nil {
@@ -76,9 +89,8 @@ func (s *TenantStore) putManifest(ctx context.Context, tenantID string, manifest
 func (s *TenantStore) putManifestMeta(ctx context.Context, tenantID string, manifest Manifest, meta ObjectMeta) (ObjectMeta, error) {
 	var fence writerFenceRef
 	if bound, ok := s.writerFenceFromContext(ctx, tenantID); ok {
-		if err := s.ensureBoundWriterLease(ctx, tenantID, bound.fence); err != nil {
-			return ObjectMeta{}, err
-		}
+		// bindCurrentWriterFence below verifies and, if necessary, renews this
+		// exact fence immediately before publication.
 		fence = bound.fence
 	} else {
 		l, _, ok := s.getCachedWriterLeaseAny(tenantID)
@@ -102,6 +114,26 @@ func (s *TenantStore) putManifestMeta(ctx context.Context, tenantID string, mani
 	if manifest.WriterFenceEpoch > fence.epoch {
 		return ObjectMeta{}, fmt.Errorf("%w: tenant %q manifest belongs to a newer writer fence", ErrLeaseHeld, tenantID)
 	}
+	manifest.TenantID = tenantID
+	manifest.WriterFence = fence.token
+	manifest.WriterFenceEpoch = fence.epoch
+	if meta.Exists && s.s3IngestOptimizations && s.writerFenceBound(ctx, tenantID) {
+		// The manifest is immutable here. Encode during the remote fence
+		// check, and join it before either publishing or returning an error.
+		checked := make(chan error, 1)
+		go func() { checked <- s.ensureBoundWriterLease(ctx, tenantID, fence) }()
+		data, err := s.encodeManifest(ctx, manifest)
+		if leaseErr := <-checked; leaseErr != nil {
+			return ObjectMeta{}, leaseErr
+		}
+		if err != nil {
+			return ObjectMeta{}, err
+		}
+		if err := s.EnsureTenantWritable(ctx, tenantID); err != nil {
+			return ObjectMeta{}, err
+		}
+		return s.publishManifestBytes(ctx, tenantID, manifest, meta, data)
+	}
 	boundCtx, err := s.bindCurrentWriterFence(ctx, tenantID)
 	if err != nil {
 		return ObjectMeta{}, err
@@ -111,21 +143,33 @@ func (s *TenantStore) putManifestMeta(ctx context.Context, tenantID string, mani
 		return ObjectMeta{}, err
 	}
 	if !meta.Exists {
+		if s.s3IngestOptimizations && s.coordStore() == nil {
+			if err := s.initializeLocalIngestGeneration(ctx, tenantID); err != nil {
+				return ObjectMeta{}, err
+			}
+		}
 		if err := s.ensureInitialTenantMetadata(ctx, tenantID); err != nil {
 			return ObjectMeta{}, err
 		}
 	}
-	manifest.WriterFence = fence.token
-	manifest.WriterFenceEpoch = fence.epoch
 	return s.putManifestMetaUnchecked(ctx, tenantID, manifest, meta)
 }
 
 func (s *TenantStore) putManifestMetaUnchecked(ctx context.Context, tenantID string, manifest Manifest, meta ObjectMeta) (ObjectMeta, error) {
 	manifest.TenantID = tenantID
-	data, err := marshalParquetManifest(ctx, manifest)
+	data, err := s.encodeManifest(ctx, manifest)
 	if err != nil {
 		return ObjectMeta{}, err
 	}
+	return s.publishManifestBytes(ctx, tenantID, manifest, meta, data)
+}
+
+func (s *TenantStore) encodeManifest(ctx context.Context, manifest Manifest) ([]byte, error) {
+	compact := s.s3IngestOptimizations && len(manifest.CommitSegments)+len(manifest.CommitKeys) >= 32
+	return encodeParquetManifest(ctx, manifest, compact)
+}
+
+func (s *TenantStore) publishManifestBytes(ctx context.Context, tenantID string, manifest Manifest, meta ObjectMeta, data []byte) (ObjectMeta, error) {
 	condition := PutCondition{}
 	if meta.Exists {
 		condition.IfMatch = meta.ETag
@@ -330,20 +374,24 @@ func (s *TenantStore) reverseEdgeShardVersionKey(tenantID string, version int64,
 	return path.Join(s.Prefix, "tenants", tenantID, "extensions", "v1.1", "reverse-index", "v"+strconv.FormatInt(version, 10), identity.ObjectSegment(relationType), identity.ObjectSegment(shard)+".parquet")
 }
 
+func (s *TenantStore) receiptSourcePrefix(tenantID, source string) string {
+	return path.Join(s.Prefix, "tenants", tenantID, "ingest", identity.ObjectSegment(source)) + "/"
+}
+
 func (s *TenantStore) ingestBatchKey(tenantID string, source string, collectorID string, batchID string) string {
-	return path.Join(s.Prefix, "tenants", tenantID, "ingest", identity.ObjectSegment(source), "batches", identity.ObjectSegment(collectorID), identity.ObjectSegment(batchID)+".parquet")
+	return path.Join(s.receiptSourcePrefix(tenantID, source), "batches", identity.ObjectSegment(collectorID), identity.ObjectSegment(batchID)+".parquet")
 }
 
 func (s *TenantStore) ingestBatchPrefix(tenantID string, source string, collectorID string) string {
-	return path.Join(s.Prefix, "tenants", tenantID, "ingest", identity.ObjectSegment(source), "batches", identity.ObjectSegment(collectorID)) + "/"
+	return path.Join(s.receiptSourcePrefix(tenantID, source), "batches", identity.ObjectSegment(collectorID)) + "/"
 }
 
 func (s *TenantStore) legacyIngestBatchKey(tenantID string, source string, batchID string) string {
-	return path.Join(s.Prefix, "tenants", tenantID, "ingest", identity.ObjectSegment(source), "batches", identity.ObjectSegment(batchID)+".parquet")
+	return path.Join(s.receiptSourcePrefix(tenantID, source), "batches", identity.ObjectSegment(batchID)+".parquet")
 }
 
 func (s *TenantStore) ingestIdempotencyKey(tenantID string, source string, collectorID string, idempotencyKey string) string {
-	return path.Join(s.Prefix, "tenants", tenantID, "ingest", identity.ObjectSegment(source), "idempotency", identity.ObjectSegment(collectorID), identity.ObjectSegment(idempotencyKey)+".parquet")
+	return path.Join(s.receiptSourcePrefix(tenantID, source), "idempotency", identity.ObjectSegment(collectorID), identity.ObjectSegment(idempotencyKey)+".parquet")
 }
 
 func (s *TenantStore) ingestAttemptFailureKey(tenantID string, ownerID string, source string, collectorID string, batchID string) string {
@@ -378,7 +426,7 @@ func (s *TenantStore) ingestAttemptKey(tenantID, ownerID, source, collectorID, b
 }
 
 func (s *TenantStore) legacyIngestIdempotencyKey(tenantID string, source string, idempotencyKey string) string {
-	return path.Join(s.Prefix, "tenants", tenantID, "ingest", identity.ObjectSegment(source), "idempotency", identity.ObjectSegment(idempotencyKey)+".parquet")
+	return path.Join(s.receiptSourcePrefix(tenantID, source), "idempotency", identity.ObjectSegment(idempotencyKey)+".parquet")
 }
 
 func (s *TenantStore) collectorStatusKey(tenantID string, source string, collectorID string) string {

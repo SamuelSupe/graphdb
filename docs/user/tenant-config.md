@@ -280,6 +280,13 @@ Config sections:
 
 `0` usually means no quota or disabled threshold, depending on the field.
 
+With S3 index optimizations and both snapshot forms present, the minimum commit
+tail for the small-file trigger is the smallest of 100, `small_file_object_threshold`,
+half the positive `compact_commit_tail_threshold` and half the effective positive
+`max_commit_tail` backpressure limit. Halves round down. The existing 16-version
+minimum for object-based triggers still applies. A low explicit commit tail can
+trigger compaction directly. This rule leaves tenant settings unchanged.
+
 Set `maintenance.ingest_receipt_max_age_seconds` to retain successful batch
 receipts for a configurable number of seconds, for example `43200` for 12 hours.
 Omission inherits the global automatic policy, enabled with a `12h` window by

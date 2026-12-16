@@ -173,6 +173,22 @@ reduces reader replay cost and commit tail pressure. Version zero has no commits
 to compact. Both the synchronous endpoint and the background task return the
 current manifest, initializing it if needed, without writing a snapshot.
 
+With S3 index optimizations, a snapshot can store up to four adjacent logical
+shards in one immutable Parquet object. Edge shards share a file only within
+one relation type. The planner limits a new group to 2,048 entities or edges
+and 2 MiB of estimated data. Large shards remain separate. A sparse edit can
+rewrite a whole group. Each member retains its own identity, count and hash.
+Cold loads share bounded reads within a group. Health checks read storage
+again. Compaction checks reused files under the publication lock, including
+the actual references found when it resumes from an existing catalog.
+
+Historical files remain until retention and GC allow removal. When a tenant
+already has both snapshot forms, automatic maintenance normally waits for 100
+new commit versions before using the small-file trigger again. Lower small-file,
+commit-tail or backpressure settings can shorten that wait. See the
+[tenant maintenance settings](tenant-config.md) for details. Manual compaction,
+recovery and explicit tail, byte and object thresholds keep their existing rules.
+
 ## GC
 
 Synchronous endpoint:
@@ -352,7 +368,10 @@ New rebuilds started through index endpoints also use the `index_rebuild` task m
 same task ID under `/v1/tasks` to inspect, cancel or retry them. Index endpoints retain their
 status response shape. Previously stored separate index task records remain readable, but
 cancellation of those legacy records is unsupported. Post-rebuild cleanup warnings appear in
-`result.cleanup_warning` and in the index status response's `error`; the rebuild can still succeed.
+`result.cleanup_warning` and in the index status response's `error`. With S3 index optimizations,
+online rebuild tasks give cleanup up to five seconds after publication. The rebuild can succeed
+with a warning. Regular GC can reclaim remaining files. This budget leaves the standalone GC
+timeout unchanged. See [S3 performance and rollout checks](s3-performance.md).
 
 Local rebuilds run in the ordered index queue while ingest continues publishing. Task success covers the captured graph version; concurrent writes can leave newer index work queued. Check `/v1/indexes/health` for current freshness. Replicated and remote backfills retain their write-admission barriers.
 

@@ -55,6 +55,36 @@ func TestStreamedIndexBuildMatchesRetainedArtifacts(t *testing.T) {
 	}
 }
 
+func TestSlowIndexFileDoesNotBlockIndependentUploads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := NewTenantStore(NewMemoryStore(), "test")
+		store.maintenance.encodes = make(chan struct{}, 2)
+		const files = 2*indexWriteConcurrency + 1
+		var finished [files]bool
+		wait := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			done <- store.runFileWriteJobs(t.Context(), files, func(_ context.Context, i int) error {
+				if i == 0 {
+					<-wait
+				}
+				finished[i] = true
+				return nil
+			})
+		}()
+		synctest.Wait()
+		for i := 1; i < files; i++ {
+			if !finished[i] {
+				t.Errorf("file %d was blocked behind one slow upload", i)
+			}
+		}
+		close(wait)
+		if err := <-done; err != nil || !finished[0] || len(store.maintenance.encodes) != 0 {
+			t.Fatalf("finished=%v, slots held=%d, err=%v", finished, len(store.maintenance.encodes), err)
+		}
+	})
+}
+
 func TestPageAndEdgeWritesUseSharedEncodeBudget(t *testing.T) {
 	g, err := graph.FromSnapshot(graph.Snapshot{
 		Version:       2,

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 	"github.com/SamuelSupe/graphdb/v3/internal/query"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -44,8 +45,77 @@ func (s *TenantStore) MarkQueryIndexUnavailable(tenant string, version int64) {
 	s.queryUnavailable[tenant] = queryIndexFailure{version, time.Now().Add(queryIndexBackoff)}
 }
 
+// A reader may already hold an exact graph from a previous fallback.
+// When the persisted catalog is behind, replaying only new, verified
+// segments avoids repeatedly opening the entire schema history.
+func (s *TenantStore) preferReaderGraphForLag(ctx context.Context, tenant string, version int64, request query.Request) bool {
+	observed := s.observedQueryHead(ctx, tenant, version)
+	if observed == nil {
+		return false
+	}
+	views := s.readerCaches()
+	if len(views) != 1 {
+		return false
+	}
+	c := views[0]
+	c.mu.RLock()
+	e, ok := c.entries[tenant]
+	room := c.MaxBytes - c.bytes
+	c.mu.RUnlock()
+	if !ok {
+		return s.preferFullHistory(ctx, tenant, observed.Manifest, room, request)
+	}
+	if e.graph == nil || e.graph.Version != e.manifest.Version {
+		return false
+	}
+	exact := cacheEntryMatchesLogicalGraph(e, observed.Manifest)
+	if !exact && len(s.readerAppendSegments(e.manifest, observed.Manifest)) == 0 {
+		return false
+	}
+	// Reuse the per-request catalog read if the index has caught up.
+	catalog, err := s.queryCatalogView(ctx, tenant, version)
+	return err == nil && catalog.Version > 0 && catalog.Version < version && catalog.Version <= e.manifest.Version
+}
+
+// Before the first snapshot, reconstructing an uncached catalog schema
+// already needs the entire history. If the graph is small and a sorted
+// match would also open most entity pages, replay that history just once.
+func (s *TenantStore) preferFullHistory(ctx context.Context, tenant string, head Manifest, room int64, request query.Request) bool {
+	if len(request.Sort) == 0 || head.SnapshotVersion != 0 || head.SnapshotKey != "" || head.SnapshotCatalogKey != "" || len(head.CommitKeys) > 0 || len(head.CommitSegments) == 0 {
+		return false
+	}
+	if request.Op == "profile" {
+		request.Op = request.TargetOp
+	}
+	if request.Op != "match" {
+		return false
+	}
+	remaining := min(int64(4<<20), room/64)
+	for _, seg := range head.CommitSegments {
+		if seg.Size <= 0 || seg.Size > remaining || seg.ContentHash == "" {
+			return false
+		}
+		remaining -= seg.Size
+	}
+	catalog, err := s.queryCatalogView(ctx, tenant, head.Version)
+	if err != nil || catalog.Version <= 0 || catalog.Version >= head.Version || len(catalog.EntityPages) == 0 {
+		return false
+	}
+	s.deltaOverlayMu.Lock()
+	schema := s.readerSchemas[tenant]
+	s.deltaOverlayMu.Unlock()
+	if schema != nil {
+		return false
+	}
+	g := graph.New()
+	g.Version = catalog.Version
+	plan := query.PlanQueryWithStats(g, request, catalog.PlannerStats())
+	return plan.Strategy == "field-index" && plan.EstimatedRows >= 4*len(catalog.EntityPages) && (request.CostLimit <= 0 || request.CostLimit >= plan.EstimatedCost)
+}
+
 // SelectQueryRead keeps index freshness and fallback rules identical for
 // buffered and streaming callers. A hot graph avoids opening disk indexes.
+// The returned lookup and its catalog are read-only for this request.
 func (s *TenantStore) SelectQueryRead(ctx context.Context, tenant string, request query.Request, minVersion, maxVersion int64, cachedGraph bool) (query.ExecuteOptions, int64, bool) {
 	if cachedGraph {
 		return query.ExecuteOptions{}, 0, false
@@ -54,7 +124,10 @@ func (s *TenantStore) SelectQueryRead(ctx context.Context, tenant string, reques
 		trace.SpanFromContext(ctx).SetAttributes(attribute.Bool("graphdb.query.lazy_suppressed", true))
 		return query.ExecuteOptions{}, 0, false
 	}
-	options, version, ok := s.QueryOptions(ctx, tenant, maxVersion, query.RequiresReverseIndex(request))
+	if s.manifestVersions != nil && minVersion == maxVersion && s.preferReaderGraphForLag(ctx, tenant, maxVersion, request) {
+		return query.ExecuteOptions{}, 0, false
+	}
+	options, version, ok := s.queryOptions(ctx, tenant, maxVersion, query.RequiresReverseIndex(request), s.queryCatalogView)
 	if ok && s.QueryIndexSuppressed(tenant, version) {
 		trace.SpanFromContext(ctx).SetAttributes(attribute.Bool("graphdb.query.lazy_suppressed", true))
 		return options, version, false
@@ -70,13 +143,28 @@ func (s *TenantStore) QueryOptions(
 	maxVersion int64,
 	includeReverse bool,
 ) (query.ExecuteOptions, int64, bool) {
+	return s.queryOptions(ctx, tenantID, maxVersion, includeReverse, s.QueryCatalog)
+}
+
+func (s *TenantStore) queryOptions(
+	ctx context.Context,
+	tenantID string,
+	maxVersion int64,
+	includeReverse bool,
+	loadCatalog func(context.Context, string, int64) (IndexCatalog, error),
+) (query.ExecuteOptions, int64, bool) {
 	expectedVersion := maxVersion
 	if maxVersion == UnconstrainedQueryVersion {
 		expectedVersion = 0
 	}
-	catalog, err := s.QueryCatalog(ctx, tenantID, expectedVersion)
+	catalog, err := loadCatalog(ctx, tenantID, expectedVersion)
 	if errors.Is(err, ErrNotFound) && expectedVersion > 0 {
-		catalog, err = s.SnapshotIndexCatalogAtVersion(ctx, tenantID, expectedVersion)
+		catalog, err = s.querySnapshotCatalog(ctx, tenantID, expectedVersion)
+		if s.manifestVersions != nil && errors.Is(err, ErrNotFound) {
+			// Reopening the same missing index immediately bypasses the
+			// reader's bounded negative cache. Fall back to the graph.
+			return query.ExecuteOptions{}, 0, false
+		}
 		if err == nil {
 			trace.SpanFromContext(ctx).SetAttributes(attribute.String("graphdb.query.lazy_catalog_source", "snapshot_catalog"), attribute.Int64("graphdb.query.lazy_catalog_version", catalog.Version))
 		}
@@ -97,6 +185,31 @@ func (s *TenantStore) QueryOptions(
 	return s.queryOptionsForCatalog(
 		ctx, tenantID, catalog, includeReverse,
 	), catalog.Version, true
+}
+
+// For an unindexed reader, remember a missing snapshot only for this
+// graph version and only for the remaining lifetime of the negative index
+// entry. Never retain a transient failure or outlive a catalog publication.
+func (s *TenantStore) querySnapshotCatalog(ctx context.Context, tenant string, version int64) (IndexCatalog, error) {
+	if s.manifestVersions == nil {
+		return s.SnapshotIndexCatalogAtVersion(ctx, tenant, version)
+	}
+	s.lockMu.Lock()
+	entry := s.indexCatalogCache[tenant]
+	s.lockMu.Unlock()
+	if !entry.meta.Exists && entry.missingSnapshotVersion == version && time.Since(entry.checkedAt) < s.lifecycleCacheTTL() {
+		return IndexCatalog{}, ErrNotFound
+	}
+	catalog, err := s.SnapshotIndexCatalogAtVersion(ctx, tenant, version)
+	if errors.Is(err, ErrNotFound) && !entry.meta.Exists && !entry.checkedAt.IsZero() {
+		s.lockMu.Lock()
+		if c := s.indexCatalogCache[tenant]; !c.meta.Exists && c.checkedAt == entry.checkedAt {
+			c.missingSnapshotVersion = version
+			s.indexCatalogCache[tenant] = c
+		}
+		s.lockMu.Unlock()
+	}
+	return catalog, err
 }
 
 func (s *TenantStore) tryQueryOptionsWithDeltaOverlay(
@@ -125,18 +238,44 @@ func (s *TenantStore) tryQueryOptionsWithDeltaOverlayForCatalog(
 	if targetVersion-catalog.Version > int64(s.indexDeltaOverlayMaxLag()) {
 		return query.ExecuteOptions{}, false
 	}
-	manifest, _, err := s.getManifest(ctx, tenantID)
-	if err != nil || manifest.Version != targetVersion {
-		return query.ExecuteOptions{}, false
+	observed := s.observedQueryHead(ctx, tenantID, targetVersion)
+	var head *Manifest
+	if observed != nil {
+		head = &observed.Manifest
 	}
-	baseOpts := s.queryOptionsForCatalog(ctx, tenantID, catalog, true)
+	var delta *CommitTailDelta
+	if observed != nil && !observed.complete() {
+		var hit bool
+		delta, hit = s.getCachedDeltaOverlay(deltaCacheKey(tenantID, catalog.Version, catalog.contentHash, *head))
+		if hit && delta == nil {
+			return query.ExecuteOptions{}, false
+		}
+		if !hit {
+			head = nil
+		}
+	}
+	if head == nil {
+		// A validator confirms a cached delta but has no commit references
+		// to reconstruct it after eviction.
+		manifest, err := s.queryManifestBody(ctx, tenantID)
+		if err != nil || manifest.Version != targetVersion {
+			return query.ExecuteOptions{}, false
+		}
+		head = &manifest
+	}
+	// Forward reads only need a reverse catalog for cascade expansion.
+	baseOpts := s.queryOptionsForCatalog(ctx, tenantID, catalog, includeReverse || !s.s3IndexOptimizations || !s.ReadOnly)
 	baseLookup, ok := baseOpts.IndexLookup.(*PersistedIndexLookup)
 	if !ok || baseLookup == nil {
 		return query.ExecuteOptions{}, false
 	}
-	delta, eligible, err := s.BuildCommitTailDelta(ctx, tenantID, baseLookup, manifest)
-	if err != nil || !eligible || delta == nil {
-		return query.ExecuteOptions{}, false
+	if delta == nil {
+		var eligible bool
+		var err error
+		delta, eligible, err = s.BuildCommitTailDelta(ctx, tenantID, baseLookup, *head)
+		if err != nil || !eligible || delta == nil {
+			return query.ExecuteOptions{}, false
+		}
 	}
 	overlay := &DeltaOverlayLookup{Base: baseLookup, Delta: delta}
 	stats := baseOpts.PlannerStats

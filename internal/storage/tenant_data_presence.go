@@ -13,6 +13,13 @@ func (s *TenantStore) tenantDataExists(ctx context.Context, tenantID string) (bo
 }
 
 func tenantDataObject(relativeKey string) bool {
+	// Coordinators also persist the restore task itself under control-archives.
+	// Classify a recognized archive by its original key, keeping unknown files.
+	if archive, ok := strings.CutPrefix(relativeKey, controlArchivesDirName+"/"); ok {
+		if key, _, _, valid := parseControlArchiveEntry(archive); valid {
+			relativeKey = key
+		}
+	}
 	return relativeKey != "" &&
 		!strings.HasPrefix(relativeKey, "control/") &&
 		!strings.HasPrefix(relativeKey, "coordination/") &&

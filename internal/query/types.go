@@ -154,13 +154,22 @@ type ExecuteOptions struct {
 	IndexLookup               IndexLookup
 	EntityLookup              EntityLookup
 	AuthoritativeEntityLookup bool
-	BorrowReadOnlyResults     bool
-	EntityPredicate           func(graph.Entity) bool
+	// BorrowReadOnlyResults allows sharing immutable nested data with the graph,
+	// index pages, or other rows. Callers must not mutate borrowed results.
+	BorrowReadOnlyResults bool
+	EntityPredicate       func(graph.Entity) bool
 }
 
 type IndexLookup interface {
 	MatchFieldIndex(ctx context.Context, kind string, field string, values []any) ([]string, bool, error)
 	OutEdges(ctx context.Context, from string, allowedRelationTypes map[string]struct{}) ([]graph.Edge, bool, error)
+}
+
+// ReadOnlyFieldIndexLookup has the same ordering, uniqueness and freshness
+// requirements as MatchFieldIndex. Its IDs can alias immutable index pages.
+// Only pass them to a read-only batch reader during this query.
+type ReadOnlyFieldIndexLookup interface {
+	BorrowFieldIndex(ctx context.Context, kind, field string, values []any) ([]string, bool, error)
 }
 
 // FieldIndexVisitLookup seeks immutable postings in identity order, including
@@ -221,6 +230,14 @@ type EntityLookup interface {
 
 type EntityBatchLookup interface {
 	GetEntities(ctx context.Context, ids []string, fields []string) (map[string]graph.Entity, bool, error)
+}
+
+// ReadOnlyEntityBatchLookup fills one row per ID in input order, including
+// duplicates. Only the headers belong to the caller. The nested data is
+// immutable. The lookup must not modify ids or retain either slice.
+// A miss invalidates the batch.
+type ReadOnlyEntityBatchLookup interface {
+	BorrowEntities(ctx context.Context, ids []string, dst []graph.Entity) (bool, error)
 }
 
 // EntityExistingBatchLookup distinguishes absent IDs from unreadable indexes.

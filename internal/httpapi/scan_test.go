@@ -176,6 +176,55 @@ func TestHTTPWarmScanCursorSurvivesManifestAdvanceAndCacheClear(t *testing.T) {
 	}
 }
 
+func TestHTTPWarmS3ScanRebindsRepeatedPage(t *testing.T) {
+	ctx := t.Context()
+	s3 := newHTTPTestS3Server(t, "graphdb")
+	objects := s3.newS3Store(t)
+	writer := storage.NewTenantStore(objects, "test")
+	defer writer.StopBackground()
+	seedHTTPScanTenant(t, ctx, writer)
+	store := storage.NewTenantStore(s3.newS3Store(t), "test")
+	defer store.StopBackground()
+	cache := storage.NewReaderCache(store, time.Minute)
+	defer cache.Close()
+	if _, _, err := cache.Load(ctx, "tenant-a"); err != nil {
+		t.Fatal(err)
+	}
+	h := (&Server{Store: store, Cache: cache, Mode: "all", StorageBackend: "s3"}).Handler()
+	const hosts = "/v1/entities?kind=host&limit=1"
+	read := func(path string) storage.EntityScanResult {
+		t.Helper()
+		r := serveJSON(h, http.MethodGet, path, "tenant-a", nil)
+		var result storage.EntityScanResult
+		if r.Code != http.StatusOK || json.Unmarshal(r.Body.Bytes(), &result) != nil || result.IndexedRead || len(result.Entities) != 1 {
+			t.Fatalf("page %d %s", r.Code, r.Body)
+		}
+		return result
+	}
+	first := read(hosts)
+	for range 3 {
+		if p := read(hosts); !reflect.DeepEqual(p, first) || p.NextCursor == "" {
+			t.Fatalf("inconsistent first page %+v", p)
+		}
+	}
+	if err := objects.Put(ctx, "test/control/tenant-generations/tenant-a.json", []byte("3")); err != nil {
+		t.Fatal(err)
+	}
+	fresh := read(hosts)
+	if fresh.NextCursor == first.NextCursor || !reflect.DeepEqual(fresh.Entities, first.Entities) {
+		t.Fatalf("page generation %+v", fresh)
+	}
+	if p := read(hosts + "&cursor=" + fresh.NextCursor); p.NextCursor != "" || p.Entities[0].ID == first.Entities[0].ID {
+		t.Fatalf("invalid continuation %+v", p)
+	}
+	if p := read("/v1/entities?kind=service&limit=1"); p.Entities[0].Kind != "service" {
+		t.Fatalf("wrong kind %+v", p)
+	}
+	if r := serveJSON(h, http.MethodGet, hosts+"&min_version=2", "tenant-a", nil); r.Code == http.StatusOK {
+		t.Fatal("served a page below min_version")
+	}
+}
+
 func TestHTTPWarmScanChecksGenerationOncePerReadPath(t *testing.T) {
 	for _, indexed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("indexed=%v", indexed), func(t *testing.T) {

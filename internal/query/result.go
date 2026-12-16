@@ -160,6 +160,10 @@ func compareAny(left, right any) int {
 }
 
 func applyProjection(result *Result, fields []string) {
+	projectResult(result, fields, nil)
+}
+
+func projectResult(result *Result, fields []string, previous *graph.Entity) {
 	if len(fields) == 0 || result.Entity == nil {
 		return
 	}
@@ -183,8 +187,13 @@ func applyProjection(result *Result, fields []string) {
 	}
 	result.Fields = projected
 	result.Entity.Fields = entityFields
-	trimEntityFieldSources(result.Entity, entityFields)
-	trimEntityFieldWriteModes(result.Entity, entityFields)
+	var sources map[string]graph.FieldSource
+	var modes map[string]string
+	if previous != nil {
+		sources, modes = previous.FieldSources, previous.FieldWriteModes
+	}
+	result.Entity.FieldSources = projectedMetadata(result.Entity.FieldSources, entityFields, sources)
+	result.Entity.FieldWriteModes = projectedMetadata(result.Entity.FieldWriteModes, entityFields, modes)
 }
 
 func projectionEntityFieldName(field string) (string, bool) {
@@ -205,46 +214,54 @@ func projectionEntityFieldName(field string) (string, bool) {
 	return field, true
 }
 
-func trimEntityFieldSources(entity *graph.Entity, fields graph.Fields) {
-	if entity == nil || len(entity.FieldSources) == 0 {
-		return
+// Preserve the input ownership contract. Read-only results can share an
+// immutable map, and callers needing owned results copy the entity at the
+// boundary. Never delete keys in place on a shared page or graph.
+func projectedMetadata[T comparable](metadata map[string]T, fields graph.Fields, previous map[string]T) map[string]T {
+	if len(metadata) == 0 {
+		return metadata
 	}
 	if len(fields) == 0 {
-		entity.FieldSources = nil
-		return
+		return nil
 	}
-	next := map[string]graph.FieldSource{}
-	for field := range fields {
-		if source, ok := entity.FieldSources[field]; ok {
-			next[field] = source
+	if len(metadata) <= len(fields) {
+		all := true
+		for name := range metadata {
+			if _, ok := fields[name]; !ok {
+				all = false
+				break
+			}
+		}
+		if all {
+			return metadata
 		}
 	}
-	if len(next) == 0 {
-		entity.FieldSources = nil
-		return
-	}
-	entity.FieldSources = next
-}
-
-func trimEntityFieldWriteModes(entity *graph.Entity, fields graph.Fields) {
-	if entity == nil || len(entity.FieldWriteModes) == 0 {
-		return
-	}
-	if len(fields) == 0 {
-		entity.FieldWriteModes = nil
-		return
-	}
-	next := make(map[string]string, min(len(entity.FieldWriteModes), len(fields)))
-	for field := range fields {
-		if mode, ok := entity.FieldWriteModes[field]; ok {
-			next[field] = mode
+	// A read-only page often has identical provenance for every projected
+	// field. Check both key sets and all values before sharing that map.
+	if len(previous) == len(fields) {
+		same := true
+		for name := range fields {
+			v, ok := metadata[name]
+			prior, found := previous[name]
+			if !ok || !found || v != prior {
+				same = false
+				break
+			}
+		}
+		if same {
+			return previous
 		}
 	}
-	if len(next) == 0 {
-		entity.FieldWriteModes = nil
-		return
+	var next map[string]T
+	for name := range fields {
+		if value, ok := metadata[name]; ok {
+			if next == nil {
+				next = make(map[string]T, min(len(metadata), len(fields)))
+			}
+			next[name] = value
+		}
 	}
-	entity.FieldWriteModes = next
+	return next
 }
 
 func pathEnd(path graph.Path) graph.Entity {

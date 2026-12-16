@@ -3,7 +3,7 @@
 [简体中文](release-deployment.zh-CN.md) · [Quickstart](quickstart.md) · [v3.2.1 release](https://github.com/SamuelSupe/graphdb/releases/tag/v3.2.1)
 
 Download **v3.2.1** by tag for the object-storage edition. GitHub's
-**Latest** release follows 2.x on `main`. The [2.8.1 deployment guide](https://github.com/SamuelSupe/graphdb/blob/v2.8.1/docs/user/release-deployment.md)
+**Latest** release follows 2.x on `main`. The [2.8.2 deployment guide](https://github.com/SamuelSupe/graphdb/blob/v2.8.2/docs/user/release-deployment.md)
 covers the earlier local-disk and Raft deployments.
 
 ## Install one archive
@@ -132,10 +132,14 @@ tenant access controls and TLS before allowing external traffic.
   Compare time to a successful `min_version` read, pending bytes, index lag,
   throttling and memory at equal durability. More WAL shards do not split a tenant.
 - A separate limit of `2` to `4` enables early dispatch at 12 queued batches per tenant.
-  Overlapping follow-up groups wait up to 50 ms for batching, or less if the configured
-  interval is shorter. Sparse arrivals can still wait for `GRAPHDB_INGEST_FLUSH_INTERVAL`
-  (default `10s`). Shared mode and a separate limit of `1` preserve prior scheduling.
-  Early publication can increase PUTs and acceptance latency. See the [comparison in Chinese](../wal-burst-3.2.zh-CN.md).
+  With S3 WAL optimizations active and `GRAPHDB_INGEST_FLUSH_INTERVAL` at most one
+  second, the threshold is four batches. Overlapping follow-up groups normally wait
+  up to 50 ms for batching, or less if the configured interval is shorter. A slow
+  acceptance can leave a bounded extra wait for peers already joining the same tenant.
+  Sparse arrivals can still wait for the configured interval (default `10s`). Shared
+  mode and a separate limit of `1` preserve prior scheduling. Early publication can
+  increase PUTs and acceptance latency. See [S3 tuning](s3-performance.md) and the
+  [3.2 burst comparison in Chinese](../wal-burst-3.2.zh-CN.md).
 - New entity and edge index pages enter the object byte caches on first read.
   A first read can incur an object GET. Measure read traffic and index catch-up
   alongside peak process RSS. The cache budgets do not bound the entire Go heap
@@ -145,7 +149,9 @@ tenant access controls and TLS before allowing external traffic.
 
 ## Upgrade and recovery
 
-**From 2.x.** The 3.x service cannot open a 2.x data directory. Keep the
+**From standalone v2.8.2.** Follow the [offline migration and verification steps](upgrade-2.8.md) with a build of this branch that includes `upgrade-2.8`. The published v3.2.1 binary predates this tool.
+
+**Other 2.x deployments.** The 3.x service cannot open a 2.x data directory. Keep the
 original installation intact. Plan and verify a separate logical migration
 to a new bucket or prefix before cutting over.
 

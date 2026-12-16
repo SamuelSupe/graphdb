@@ -237,6 +237,32 @@ func TestEntityPageBorrowedLookupDoesNotExposeMutableCache(t *testing.T) {
 	}
 }
 
+func TestEntityPageWarmLookupChecksRoutingAndExpiration(t *testing.T) {
+	store, spec, entity := entityDecodeFixture(t)
+	ctx := t.Context()
+	lookup := &PersistedIndexLookup{Store: store, TenantID: "a", Version: 1, Catalog: IndexCatalog{Version: 1, EntityPages: []EntityPageSpec{spec}}}
+	ids, rows := []string{entity.ID}, make([]graph.Entity, 1)
+	for range 2 {
+		if ok, err := lookup.BorrowEntities(ctx, ids, rows); err != nil || !ok || rows[0].ID != entity.ID {
+			t.Fatalf("reading routed page: %t %v", ok, err)
+		}
+	}
+	// The page key and hashes identify the payload, not the catalog entry
+	// that referred to it. A different shard must not inherit its validation.
+	wrong := spec
+	wrong.Shard = "other"
+	if _, _, ok, err := store.borrowValidatedParquetEntityPageObject(ctx, "a", 1, wrong); err == nil && ok {
+		t.Error("cached entity page accepted for a different shard")
+	}
+	if err := store.Objects.Delete(ctx, spec.Objects[0].Key); err != nil {
+		t.Fatal(err)
+	}
+	store.entityPageCache.revalidateAfter = 0
+	if ok, err := lookup.BorrowEntities(ctx, ids, rows); err != nil || ok {
+		t.Fatalf("expired route after object removal: %t %v", ok, err)
+	}
+}
+
 func TestEntityPageDecodeRecheckRetainsValidationBoundaries(t *testing.T) {
 	for _, name := range []string{"expired", "changed_etag", "missing_etag", "older_version", "changed_content", "changed_schema", "other_tenant", "other_shard"} {
 		t.Run(name, func(t *testing.T) {
@@ -246,7 +272,7 @@ func TestEntityPageDecodeRecheckRetainsValidationBoundaries(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := store.decodeAndCacheEntityPage(ctx, "a", 1, spec, data, meta); err != nil {
+			if _, err := store.decodeAndCacheEntityPage(ctx, "a", 1, spec, entityPageBytes{data: data, meta: meta, fill: store.indexFills.observe()}); err != nil {
 				t.Fatal(err)
 			}
 			tenant, version := "a", int64(1)
@@ -269,7 +295,7 @@ func TestEntityPageDecodeRecheckRetainsValidationBoundaries(t *testing.T) {
 				spec.Shard = "other"
 			}
 			stats := &entityPageVisitTraceStats{}
-			page, err := store.decodeAndCacheEntityPage(withEntityPageVisitTraceStats(ctx, stats), tenant, version, spec, data, meta)
+			page, err := store.decodeAndCacheEntityPage(withEntityPageVisitTraceStats(ctx, stats), tenant, version, spec, entityPageBytes{data: data, meta: meta, fill: store.indexFills.observe()})
 			if stats.parquetDecodes != 1 || stats.decodeReuses != 0 {
 				t.Fatalf("validation boundary bypassed: decodes=%d reused=%d", stats.parquetDecodes, stats.decodeReuses)
 			}
@@ -280,6 +306,169 @@ func TestEntityPageDecodeRecheckRetainsValidationBoundaries(t *testing.T) {
 				if _, _, ok := store.borrowCachedEntityPage(tenant, version, spec.Objects[0].Key, spec.ContentHash, spec.SchemaHash); ok && name != "other_shard" {
 					t.Fatal("mismatched page cached")
 				}
+			}
+		})
+	}
+}
+
+func TestExpiredEntityLookupCannotResurrectOlderBytes(t *testing.T) {
+	for _, mode := range []string{"raw-replaced", "raw-deleted", "block-replaced", "writer-deleted", "block-raw"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			writer, spec, entity := entityDecodeFixture(t)
+			defer writer.StopBackground()
+			// A separate reader is unaware of external mutation notifications.
+			origin := &countingMetaReadStore{ObjectStore: writer.Objects}
+			store := NewTenantStore(origin, "test")
+			defer store.StopBackground()
+			store.ConfigureIndexObjectCache(IndexObjectCacheConfig{MaxEntries: 16})
+			store.s3IndexOptimizations = true
+			if mode == "block-replaced" || mode == "block-raw" {
+				bc, err := NewImmutableBlockCache(ImmutableBlockCacheConfig{MaxMemBytes: 8 << 20})
+				if err != nil {
+					t.Fatal(err)
+				}
+				store.Objects = NewImmutableCacheObjectStore(origin, bc)
+				if mode == "block-raw" {
+					store.ConfigureIndexObjectCache(IndexObjectCacheConfig{MaxEntries: 16, RevalidateTTL: -1})
+				} else {
+					store.ConfigureIndexObjectCache(IndexObjectCacheConfig{EntityPageCacheEntries: 16})
+				}
+			}
+			if mode == "writer-deleted" {
+				store.Objects = NewWriterObjectCache(origin, WriterObjectCacheConfig{MaxKeys: 16})
+			}
+			lookup := &PersistedIndexLookup{Store: store, TenantID: "a", Version: 1, Catalog: IndexCatalog{Version: 1, EntityPages: []EntityPageSpec{spec}}}
+			ids := []string{entity.ID}
+			rows := make([]graph.Entity, 1)
+			if ok, err := lookup.BorrowEntities(ctx, ids, rows); !ok || err != nil {
+				t.Fatalf("warm up: %t %v", ok, err)
+			}
+			key := spec.Objects[0].Key
+			if mode == "raw-deleted" || mode == "writer-deleted" {
+				if err := origin.Delete(ctx, key); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := origin.Put(ctx, key, []byte("replaced")); err != nil {
+				t.Fatal(err)
+			}
+			// The decoded and encoded layers have independent TTLs. A HEAD
+			// observing a change must also fence the next raw-cache hit.
+			store.entityPageCache.revalidateAfter = 0
+			if mode == "block-raw" {
+				store.entityPageCache = newConfiguredEntityPageCache(16)
+			}
+			for i := 1; i <= 2; i++ {
+				if ok, err := lookup.BorrowEntities(ctx, ids, rows); ok && err == nil {
+					t.Fatalf("read %d reused obsolete bytes after revalidation", i)
+				}
+			}
+		})
+	}
+}
+
+func TestDecodingCachedIndexBytesDoesNotRenewRemoteValidation(t *testing.T) {
+	ctx := t.Context()
+	writer, spec, entity := entityDecodeFixture(t)
+	defer writer.StopBackground()
+	store := NewTenantStore(&countingMetaReadStore{ObjectStore: writer.Objects}, "test")
+	defer store.StopBackground()
+	store.ConfigureIndexObjectCache(IndexObjectCacheConfig{MaxEntries: 16, RevalidateTTL: time.Hour})
+	lookup := &PersistedIndexLookup{Store: store, TenantID: "a", Version: 1, Catalog: IndexCatalog{Version: 1, EntityPages: []EntityPageSpec{spec}}}
+	read := func() bool {
+		ok, err := lookup.BorrowEntities(ctx, []string{entity.ID}, make([]graph.Entity, 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	if !read() {
+		t.Fatal("initial read failed")
+	}
+	// Simulate pressure on the decoded LRU, with the raw observation still
+	// within its validation interval. Re-decoding it is not a remote read.
+	store.indexCache.mu.Lock()
+	for _, entry := range store.indexCache.data {
+		entry.value.validatedAt = time.Now().Add(-45 * time.Minute)
+	}
+	store.indexCache.mu.Unlock()
+	key := spec.Objects[0].Key
+	if err := writer.Objects.Delete(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	store.entityPageCache = newConfiguredEntityPageCache(16)
+	if !read() {
+		t.Fatal("expected a warm raw-cache hit")
+	}
+	store.indexCache.revalidateTTL = 30 * time.Minute
+	store.entityPageCache = newConfiguredEntityPageCache(16)
+	if read() {
+		t.Fatal("decoding cached bytes renewed their remote validation time")
+	}
+}
+
+func TestLateEntityReadCannotUndoObservedRemoval(t *testing.T) {
+	for _, mode := range []string{"revalidate", "reset"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			writer, spec, entity := entityDecodeFixture(t)
+			defer writer.StopBackground()
+			key := spec.Objects[0].Key
+			data, err := writer.Objects.Get(ctx, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			origin := &pausedCatalogResponse{MemoryStore: NewMemoryStore(), key: key, read: make(chan struct{}), release: make(chan struct{})}
+			if err := origin.Put(ctx, key, data); err != nil {
+				t.Fatal(err)
+			}
+			store := NewTenantStore(origin, "test")
+			defer store.StopBackground()
+			store.s3IndexOptimizations = true
+			store.ConfigureIndexObjectCache(IndexObjectCacheConfig{MaxEntries: 16, RevalidateTTL: time.Hour})
+			read := func() (bool, error) {
+				l := &PersistedIndexLookup{Store: store, TenantID: "a", Version: 1, Catalog: IndexCatalog{Version: 1, EntityPages: []EntityPageSpec{spec}}}
+				return l.BorrowEntities(ctx, []string{entity.ID}, make([]graph.Entity, 1))
+			}
+			origin.armed.Store(true)
+			done := make(chan error, 1)
+			go func() { _, err := read(); done <- err }()
+			select {
+			case <-origin.read:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if ok, err := read(); err != nil || !ok {
+				t.Fatalf("warm up: %t %v", ok, err)
+			}
+			if err := origin.Delete(ctx, key); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "reset" {
+				store.ResetCaches()
+			} else {
+				// One independent caller observes a missing object on revalidation.
+				store.entityPageCache.mu.Lock()
+				for k, v := range store.entityPageCache.data {
+					v.validatedAt = time.Time{}
+					store.entityPageCache.data[k] = v
+				}
+				store.entityPageCache.mu.Unlock()
+				if ok, err := read(); err != nil || ok {
+					t.Fatalf("missing object: %t %v", ok, err)
+				}
+			}
+			close(origin.release)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if ok, err := read(); err != nil || ok {
+				t.Fatalf("after stale response: %t %v", ok, err)
+			}
+			store.entityPageCache.clear()
+			if ok, err := read(); err != nil || ok {
+				t.Fatalf("encoded cache after stale response: %t %v", ok, err)
 			}
 		})
 	}

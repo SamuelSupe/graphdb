@@ -23,6 +23,7 @@ const (
 // another publication or tenant purge/recreation.
 type indexGCCandidate struct {
 	key                   string
+	objectSize            int64
 	serial                uint64
 	incarnation           uint64
 	bytes                 int
@@ -59,6 +60,7 @@ type indexGCTenantQueue struct {
 	publicationGeneration uint64
 	publishedVersion      int64
 	preferRetry           bool
+	graceWake             time.Time
 }
 
 // IndexCandidateGCTenantState includes sleeping tenants so the scheduler can
@@ -82,10 +84,10 @@ func (q *indexGCCandidateQueue) signalLocked() {
 func (q *indexGCCandidateQueue) add(tenant, key string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.addLocked(tenant, key)
+	q.addLocked(tenant, key, 0, 0)
 }
 
-func (q *indexGCCandidateQueue) addLocked(tenant, key string) {
+func (q *indexGCCandidateQueue) addLocked(tenant, key string, grace time.Duration, objectSize int64) {
 	q.initLocked()
 	t := q.tenants[tenant]
 	q.serial++
@@ -94,6 +96,7 @@ func (q *indexGCCandidateQueue) addLocked(tenant, key string) {
 			// An error is still an error after a new publication: preserve its
 			// backoff, but invalidate any older acknowledgement of this hint.
 			entry.candidate.serial = q.serial
+			entry.candidate.objectSize = objectSize
 			if entry.candidate.retiredAt.IsZero() {
 				entry.candidate.retiredAt = time.Now().UTC()
 			}
@@ -101,8 +104,15 @@ func (q *indexGCCandidateQueue) addLocked(tenant, key string) {
 				heap.Fix(&t.deadlines, entry.deadlineIndex)
 				return
 			}
-			t.makeReady(entry)
-			entry.delay = 0
+			if grace > 0 {
+				// A repeated retirement is a new lower bound on eligibility.
+				entry.candidate.retiredAt = time.Now().UTC()
+				t.detach(entry)
+				t.waitForGrace(entry, entry.candidate.retiredAt.Add(grace))
+			} else {
+				t.makeReady(entry)
+				entry.delay = 0
+			}
 			q.signalLocked()
 			return
 		}
@@ -121,16 +131,49 @@ func (q *indexGCCandidateQueue) addLocked(tenant, key string) {
 		q.tenants[strings.Clone(tenant)] = t
 	}
 	e := &indexGCCandidateEntry{
-		candidate:     indexGCCandidate{key: strings.Clone(key), serial: q.serial, incarnation: q.serial, bytes: cost, retiredAt: time.Now().UTC()},
+		candidate:     indexGCCandidate{key: strings.Clone(key), objectSize: objectSize, serial: q.serial, incarnation: q.serial, bytes: cost, retiredAt: time.Now().UTC()},
 		deadlineIndex: -1, versionIndex: -1,
 	}
 	t.keys[e.candidate.key] = e
 	t.keyCapacity = max(t.keyCapacity, len(t.keys))
-	e.ready = t.ready.PushBack(e)
+	if grace > 0 {
+		t.waitForGrace(e, e.candidate.retiredAt.Add(grace))
+	} else {
+		e.ready = t.ready.PushBack(e)
+	}
 	q.count++
 	t.bytes += cost
 	q.bytes += cost
 	q.signalLocked()
+}
+
+// A deadline is only a scheduling hint. Re-read current roots, reader
+// watermarks, object metadata and retirement state before every deletion.
+func (t *indexGCTenantQueue) waitForGrace(e *indexGCCandidateEntry, until time.Time) {
+	// Adjacent S3 publications tend to expire a few milliseconds apart.
+	// Coalesce their checks without ever moving a deadline earlier. A
+	// tenant-local window avoids synchronized bursts across tenants.
+	if window := min(10*time.Second, until.Sub(e.candidate.retiredAt)/4); window > 0 {
+		latest := until.Add(window)
+		if t.graceWake.Before(until) || t.graceWake.After(latest) {
+			t.graceWake = latest
+		}
+		until = t.graceWake
+	}
+	e.reason, e.delay, e.retryAt = indexGCRetryRecheck, 0, until
+	t.attachDeferred(e)
+}
+
+func (q *indexGCCandidateQueue) deferUntil(tenant string, candidate indexGCCandidate, until time.Time) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	t, e := q.matchLocked(tenant, candidate)
+	if e == nil {
+		return
+	}
+	t.preferRetry = !candidate.retry
+	t.detach(e)
+	t.waitForGrace(e, until)
 }
 
 func (s *TenantStore) PendingIndexGCWork(now time.Time) []IndexCandidateGCTenantState {

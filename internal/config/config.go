@@ -296,6 +296,9 @@ func Load() (Config, error) {
 		target *time.Duration
 	}
 	for _, e := range []boolEnv{
+		{"GRAPHDB_S3_DISABLE_INGEST_OPTIMIZATIONS", &cfg.S3.DisableIngestOptimizations},
+		{"GRAPHDB_S3_DISABLE_INDEX_OPTIMIZATIONS", &cfg.S3.DisableIndexOptimizations},
+		{"GRAPHDB_S3_DISABLE_RECEIPT_DIRECTORY", &cfg.S3.DisableReceiptDirectory},
 		{"GRAPHDB_INGEST_RECEIPT_GC_ENABLED", &cfg.IngestReceiptGCEnabled},
 		{"GRAPHDB_INDEX_FLAT_LAYOUT", &cfg.IndexFlatLayout},
 		{"GRAPHDB_INDEX_INCREMENTAL_PACKING", &cfg.IndexIncrementalPacking},
@@ -615,6 +618,7 @@ func (cfg Config) IngestServiceConfig() storage.IngestServiceConfig {
 			Durability:    cfg.IngestWALDurability,
 			BufferBytes:   int(cfg.IngestWALBufferBytes),
 			FsyncInterval: cfg.IngestWALFsyncInterval,
+			AcceptWindow:  cfg.IngestWALMaxPerTenant,
 			MaxBytes:      cfg.IngestWALMaxBytes,
 			SegmentBytes:  cfg.IngestWALSegmentBytes,
 			AppendQueue:   cfg.IngestWALAppendQueue,

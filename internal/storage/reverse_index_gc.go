@@ -7,6 +7,13 @@ import (
 )
 
 func (s *TenantStore) cleanupReverseIndexOrphans(ctx context.Context, tenantID string, checkpoint *gcCheckpointRunner) error {
+	prefix := s.reverseIndexPrefix(tenantID)
+	if _, skip := checkpoint.pageCursor(prefix); skip && checkpoint.options.remoteCandidates {
+		// This cursor can no longer delete reverse pages, even on retries.
+		checkpoint.addPrefix(prefix)
+		delete(checkpoint.options.listings, prefix)
+		return nil
+	}
 	// Peel only *WriterObjectCache so 3.0 CoordinatedObjectStore reads remain
 	// authoritative instead of falling through to stale/missing S3 legacy catalogs.
 	catalog, _, err := s.readReverseIndexCatalog(ctx, unwrapWriterObjectCache(s.Objects), tenantID)
@@ -27,48 +34,41 @@ func (s *TenantStore) cleanupReverseIndexOrphans(ctx context.Context, tenantID s
 		grace = s.GCGracePeriod
 	}
 	now := mutationTime(ctx)
-	prefix := s.reverseIndexPrefix(tenantID)
 	objects, next, skip, err := checkpoint.listPage(ctx, s.Objects, prefix)
 	if err != nil || skip {
 		return err
 	}
-	wm := checkpoint.options.readerWatermark
-	for _, object := range objects {
-		if err := checkpoint.visit(object); err != nil {
+	for len(objects) > 0 {
+		wave, err := checkpoint.visitImmutable(objects, 32)
+		if err != nil {
 			return err
 		}
-		if _, keep := referenced[object.Key]; keep {
-			s.clearGCRetiredKey(object.Key)
-			checkpoint.recordObject(object.Key, "kept_referenced")
-			continue
-		}
-		version, ok := versionFromObjectKey(prefix, object.Key)
-		if !ok || version >= catalog.Version || !strings.HasSuffix(object.Key, ".parquet") {
-			continue
-		}
-		if wm.active && wm.version > 0 && wm.version < catalog.Version {
-			checkpoint.recordObject(object.Key, "kept_reader_watermark")
-			checkpoint.deferRecheck(object.Key)
-			continue
-		}
-		if s.gcObjectWithinRetirementGrace(object.Key, object.LastModified, now, grace, checkpoint.options.DryRun) {
-			checkpoint.deferRecheck(object.Key)
-			continue
-		}
-		if !checkpoint.options.view.canDelete(object.Key) {
-			checkpoint.checkpoint.ScannedKeys++
-			checkpoint.checkpoint.LastKey = object.Key
-			checkpoint.checkpoint.DeferredFiles++
-			if checkpoint.options.view.stale() {
-				checkpoint.pause()
-				return errGCPaused
+		objects = objects[len(wave):]
+		keys := make([]string, 0, len(wave))
+		for _, object := range wave {
+			if _, keep := referenced[object.Key]; keep {
+				s.clearGCRetiredKey(object.Key)
+				checkpoint.recordObject(object.Key, "kept_referenced")
+				continue
 			}
-			continue
+			version, ok := versionFromObjectKey(prefix, object.Key)
+			if !ok || version >= catalog.Version || !strings.HasSuffix(object.Key, ".parquet") {
+				continue
+			}
+			if deferred, protected, err := checkpoint.deferIndexOrphan(s, object, catalog.Version, now, grace); err != nil {
+				return err
+			} else if protected {
+				// A subsequent pass must start a fresh grace period for
+				// every live object even if we skipped its listing page.
+				s.clearReferencedRetirements(referenced)
+				return nil
+			} else if deferred {
+				continue
+			}
+			keys = append(keys, object.Key)
 		}
-		if deleted, err := checkpoint.deleteKey(ctx, s.Objects, object.Key); err != nil {
+		if _, err := s.deleteImmutableWave(ctx, checkpoint, keys); err != nil {
 			return err
-		} else if deleted {
-			s.clearGCRetiredKey(object.Key)
 		}
 	}
 	return checkpoint.pauseAfterPage(next)

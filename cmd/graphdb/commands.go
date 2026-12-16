@@ -61,6 +61,9 @@ func run(args []string) (err error) {
 		previous := debug.SetMemoryLimit(limit)
 		defer debug.SetMemoryLimit(previous)
 	}
+	if command.kind == commandUpgrade282 {
+		return runUpgrade282(ctx, cfg, args[1:])
+	}
 	var runtime *bootstrap.StorageRuntime
 	if command.kind == commandServe {
 		runtime, err = bootstrap.NewStorageRuntime(ctx, cfg)
@@ -381,6 +384,9 @@ Environment (GGraphDB 3.x Object-Storage Edition):
   GRAPHDB_S3_PATH_STYLE= (defaults to true when ENDPOINT is set, false otherwise)
   GRAPHDB_S3_RANGE_BLOCK_BYTES=256KiB
   GRAPHDB_S3_MAX_INLINE_OBJECT_BYTES=512KiB
+  GRAPHDB_S3_DISABLE_INGEST_OPTIMIZATIONS=false (disable S3 ingest and WAL fast paths)
+  GRAPHDB_S3_DISABLE_RECEIPT_DIRECTORY=false (use per-key probes for receipt lookup)
+  GRAPHDB_S3_DISABLE_INDEX_OPTIMIZATIONS=false (disable S3 index and GC fast paths)
   GRAPHDB_WRITER_LEASE_TTL=30s (object-CAS single-writer lease TTL)
   GRAPHDB_GC_GRACE_PERIOD=5m (retention grace window protecting in-flight stateless readers)
   GRAPHDB_READINESS_TIMEOUT=2s
@@ -403,6 +409,7 @@ Environment (GGraphDB 3.x Object-Storage Edition):
   GRAPHDB_WRITE_MAX_ENTITIES_PER_TENANT=0
   GRAPHDB_WRITE_MAX_EDGES_PER_TENANT=0
   GRAPHDB_INGEST_MODE=direct|wal (group-commit object-storage WAL requires zero persistent local disk)
+  GRAPHDB_INGEST_COLLECTOR_STATUS_MATERIALIZED=true (persist collector progress)
   GRAPHDB_INGEST_RECEIPT_GC_ENABLED=true
   GRAPHDB_INGEST_RECEIPT_MAX_AGE=12h
   GRAPHDB_INGEST_WAL_MAX_PER_TENANT=2 (1..4 adaptive acceptance, 0 shares the write limit, implicit 0 with explicit GRAPHDB_WRITE_MAX_PER_TENANT)

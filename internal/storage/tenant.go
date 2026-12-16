@@ -138,6 +138,7 @@ type TenantStore struct {
 	reverseIndexCatalogGeneration map[string]uint64
 	compiledScanCatalogCache      map[string]*compiledScanCatalog
 	indexCache                    *indexObjectCache
+	indexFills                    cacheEpoch
 	entityPageCache               *entityPageCache
 	edgeLookupCache               *edgeLookupCache
 	adjacencyCache                *decodedLookupCache[adjacencyNode]
@@ -178,6 +179,7 @@ type TenantStore struct {
 	IndexDeltaOverlayMaxLag         int
 	deltaOverlayMu                  sync.Mutex
 	deltaOverlayCache               map[deltaOverlayCacheKey]*CommitTailDelta
+	readerSchemas                   map[string]*readerSchemaPrefix
 	OutOfCoreWriteThresholdEntities int
 	outOfCoreCommits                atomic.Uint64
 	outOfCoreDeferredIndexUpdates   atomic.Uint64
@@ -190,6 +192,10 @@ type TenantStore struct {
 	UseEntityRecordsForRead    bool
 	MaterializeCollectorStatus bool
 	PipelinedIndexRebuild      bool
+	s3IngestOptimizations      bool
+	s3IndexOptimizations       bool
+	manifestVersions           *manifestVersionHints
+	s3ReceiptDirectories       bool
 	Backpressure               *WritePressure
 	backpressureObserver       BackpressureObserver
 	cacheObserver              ReaderCacheObserver
@@ -225,6 +231,8 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 	} else {
 		tracker = NewTenantCostTracker()
 	}
+	s3 := underlyingS3Store(objects)
+	standalone := s3.optimizeIngest() && FindCoordinatedObjectStore(objects) == nil
 	store := &TenantStore{
 		costTracker:             tracker,
 		ciTypeCatalogCache:      map[string]cachedCITypeCatalog{},
@@ -236,7 +244,10 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		SnapshotLoadConcurrency: 8,
 		SegmentLoadConcurrency:  8,
 		backgroundCtx:           backgroundCtx, stopBackground: stopBackground,
-		PipelinedIndexRebuild: isS3BackedStore(objects),
+		PipelinedIndexRebuild: s3 != nil,
+		s3IngestOptimizations: standalone,
+		s3IndexOptimizations:  s3 != nil && !s3.disableIndexOptimizations,
+		s3ReceiptDirectories:  standalone && !s3.disableReceiptDirectory,
 		Objects:               objects,
 		viewGateRuntime:       newViewRuntime(),
 		parquetIndexLayout: parquetIndexLayout{
@@ -293,6 +304,11 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		maintenance:                &maintenanceResources{builds: make(chan struct{}, defaultMaintenanceBuildConcurrent), encodes: make(chan struct{}, indexWriteConcurrency)},
 		IndexPrefetchTimeout:       defaultIndexObjectPrefetchTimeout,
 		MaterializeCollectorStatus: true,
+	}
+	if standalone {
+		// Avoid evicting an entire hot tenant on each sequential sweep.
+		// The shared 32 MiB and 65,536 entry caps are unchanged.
+		store.ingestReceiptHints.maxPerTenant = ingestReceiptHintMaxEntries / 2
 	}
 	if source, ok := unwrapTenantMigrationStore(objects).(interface {
 		OnChangeWithRemoval(func(string, bool)) func()
@@ -463,11 +479,8 @@ func (s *TenantStore) Compact(ctx context.Context, tenantID string) (Manifest, e
 		}
 		return current, nil
 	}
-	if err := s.verifyReusedShardedSnapshotObjects(ctx, tenantID, snapshotCatalog); err != nil {
-		return Manifest{}, err
-	}
 	manifest, _, err = s.publishLocalCompaction(
-		ctx, tenantID, loaded, snapshotKey, snapshotCatalog.Key, dataHash,
+		ctx, tenantID, loaded, snapshotKey, snapshotCatalog, dataHash,
 	)
 	return manifest, err
 }

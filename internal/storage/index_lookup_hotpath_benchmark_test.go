@@ -174,3 +174,63 @@ func TestTrimEntityFieldsKeepsProjectedValuesIsolated(t *testing.T) {
 		t.Fatalf("projection aliases source entity: %#v", entity)
 	}
 }
+
+func BenchmarkOverlayFieldPage(b *testing.B) {
+	ctx := b.Context()
+	store := newParquetIndexTenantStore(NewMemoryStore(), "bench")
+	defer store.StopBackground()
+	store.s3IndexOptimizations = true
+	store.ConfigureIndexObjectCache(IndexObjectCacheConfig{MaxEntries: 64})
+	entities := make([]graph.Entity, 5000)
+	for i := range entities {
+		entities[i] = graph.Entity{ID: fmt.Sprintf("host:%05d", i), Kind: "host", Fields: graph.Fields{"env": "prod"}}
+	}
+	_, err := store.Commit(ctx, "a", graph.Mutations{
+		UpsertCITypes:  []graph.CIType{{Name: "host", Fields: map[string]graph.FieldSpec{"env": {Type: "string", Indexed: true}}}},
+		UpsertEntities: entities,
+	}, CommitOptions{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	catalog, err := store.RebuildIndexes(ctx, "a")
+	if err != nil {
+		b.Fatal(err)
+	}
+	base := &PersistedIndexLookup{Store: store, TenantID: "a", Version: catalog.Version, Catalog: catalog}
+	delta := &CommitTailDelta{BaseVersion: catalog.Version, TargetVersion: catalog.Version + 1, TouchedEntityIDs: map[string]struct{}{"host:03002": {}, "host:03005": {}}, UpsertedEntities: map[string]graph.Entity{"host:03005": entities[3005]}}
+	lookup := &DeltaOverlayLookup{Base: base, Delta: delta}
+	for _, tc := range []struct {
+		name  string
+		match func(context.Context, string, string, []any) ([]string, bool, error)
+		count int
+	}{
+		{"owned", base.MatchFieldIndex, len(entities)},
+		{"borrowed", base.BorrowFieldIndex, len(entities)},
+		{"merged", lookup.MatchFieldIndex, len(entities) - 1},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				ids, ok, err := tc.match(ctx, "host", "env", []any{"prod"})
+				if err != nil || !ok || len(ids) != tc.count {
+					b.Fatalf("got %d IDs, ok=%t, err=%v", len(ids), ok, err)
+				}
+			}
+		})
+	}
+	for _, from := range []string{"", "host:03000"} {
+		b.Run("cursor="+from, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				n := 0
+				ok, err := lookup.VisitFieldIndex(ctx, "host", "env", []any{"prod"}, from, func(id string) (bool, error) {
+					n++
+					return n < 20, nil
+				})
+				if err != nil || !ok || n != 20 {
+					b.Fatalf("got %d IDs, ok=%t, err=%v", n, ok, err)
+				}
+			}
+		})
+	}
+}

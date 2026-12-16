@@ -63,7 +63,7 @@ func (l *PersistedIndexLookup) GetExistingEntities(ctx context.Context, ids, fie
 				}
 				local := map[string]graph.Entity{}
 				for _, id := range shardIDs {
-					if entity, found := l.entityFromCachedPage(shard, id, page); found {
+					if entity, found := page.findEntity(id); found {
 						local[id] = trimEntityFields(entity, fields)
 					}
 				}

@@ -91,11 +91,18 @@ func (s *TenantStore) borrowCachedEntityPage(tenantID string, version int64, obj
 	if s.entityPageCache == nil || contentHash == "" || schemaHash == "" || objectKey == "" {
 		return cachedEntityPage{}, false, false
 	}
-	entry, ok := s.entityPageCache.get(s.entityPageObjectCacheKey(tenantID, version, objectKey, contentHash, schemaHash))
+	return s.entityPageCache.borrow(s.entityPageObjectCacheKey(tenantID, version, objectKey, contentHash, schemaHash), version)
+}
+
+func (c *entityPageCache) borrow(key string, version int64) (cachedEntityPage, bool, bool) {
+	if c == nil || key == "" {
+		return cachedEntityPage{}, false, false
+	}
+	entry, ok := c.get(key)
 	if !ok || entry.edgeShard != nil || entry.page.Version > version {
 		return cachedEntityPage{}, false, false
 	}
-	return entry, s.entityPageCache.needsRevalidation(entry), true
+	return entry, c.needsRevalidation(entry), true
 }
 
 func (s *TenantStore) dropCachedEntityPage(tenantID string, version int64, objectKey string, contentHash string, schemaHash string) {
@@ -127,21 +134,6 @@ func (s *TenantStore) putOwnedCachedEntityPage(tenantID string, version int64, o
 	}
 	key := s.entityPageObjectCacheKey(tenantID, version, objectKey, contentHash, schemaHash)
 	s.entityPageCache.put(key, cachedEntityPage{page: page, etag: etag, validatedAt: time.Now(), size: estimateEntityPageBytes(page)})
-}
-
-func (s *TenantStore) hasFastCachedEntityPage(tenantID string, version int64, objectKey string, contentHash string, schemaHash string) bool {
-	if s.entityPageCache == nil || contentHash == "" || schemaHash == "" || objectKey == "" {
-		return false
-	}
-	key := s.entityPageObjectCacheKey(tenantID, version, objectKey, contentHash, schemaHash)
-	c := s.entityPageCache
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry, ok := c.data[key]
-	if !ok || entry.edgeShard != nil || entry.page.Version > version {
-		return false
-	}
-	return !c.needsRevalidation(entry)
 }
 
 func (c *entityPageCache) get(key string) (cachedEntityPage, bool) {
@@ -285,17 +277,14 @@ func (c *entityPageCache) needsRevalidation(entry cachedEntityPage) bool {
 	return c.revalidateAfter <= 0 || entry.validatedAt.IsZero() || time.Since(entry.validatedAt) >= c.revalidateAfter
 }
 
-func (c *entityPageCache) markValidated(key string, etag string) {
+func (c *entityPageCache) markValidated(key string, etag string, at time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry, ok := c.data[key]
-	if !ok {
+	if !ok || entry.etag != etag || !at.After(entry.validatedAt) {
 		return
 	}
-	entry.validatedAt = time.Now()
-	if etag != "" {
-		entry.etag = etag
-	}
+	entry.validatedAt = at
 	c.data[key] = entry
 }
 

@@ -162,3 +162,43 @@ func TestAutoCompactRechecksWALRecoveryAfterPublication(t *testing.T) {
 		})
 	}
 }
+
+func TestS3SmallFileCompactionWaitsForNewTail(t *testing.T) {
+	store := storage.NewTenantStore(&storage.S3Store{}, "test")
+	defer store.StopBackground()
+	calls := 0
+	runner := &Runner{Store: store, Usage: func(context.Context, string) (storage.TenantUsageReport, error) {
+		calls++
+		// Historical objects remain above the small-file threshold after a snapshot.
+		return storage.TenantUsageReport{ObjectCount: 50000, TotalBytes: 300 << 20}, nil
+	}}
+	policy := storage.DefaultTenantConfig()
+	head := storage.Manifest{Version: 425, SnapshotKey: "snapshot", SnapshotVersion: 401, SnapshotCatalogKey: "catalog",
+		CommitSegments: []storage.CommitSegmentRef{{Count: 24}}}
+	check := func(want string, lookups int) {
+		t.Helper()
+		calls = 0
+		decision := runner.CompactDecision(t.Context(), "tenant-a", head, store.AutoCompactConfig(head, policy), &MaintenanceReport{})
+		if decision.Reason != want || decision.Compact != (want != "") || calls != lookups {
+			t.Fatalf("decision=%+v usage calls=%d, want reason %q and %d calls", decision, calls, want, lookups)
+		}
+	}
+	check("", 0)
+	// A short tail can still reach the configured pressure or explicit override.
+	store.Backpressure = storage.NewWritePressure(storage.BackpressureConfig{MaxCommitTail: 40})
+	check("small_files", 1)
+	limit := 200
+	policy.Backpressure.MaxCommitTail = &limit
+	check("", 0)
+	count := 20000
+	policy.Maintenance.CompactObjectCountThreshold = &count
+	check("object_count", 1)
+	policy.Maintenance.CompactObjectCountThreshold = nil
+	threshold := 20
+	policy.Maintenance.CompactCommitTailThreshold = &threshold
+	check("commit_tail", 0)
+	policy = storage.DefaultTenantConfig()
+	head.CommitSegments[0].Count = 110
+	head.Version = 511
+	check("small_files", 1)
+}

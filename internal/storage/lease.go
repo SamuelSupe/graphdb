@@ -215,10 +215,22 @@ func (s *TenantStore) acquireWriterLeaseMode(ctx context.Context, tenantID strin
 				}
 				// Same owner lease renewal with already-published fence:
 				// avoid rewriting manifest.parquet unnecessarily while refreshing cache.
-				s.setCachedWriterLease(tenantID, candidate, meta)
+				expected := writerFenceRef{ownerID: prev.OwnerID, token: prev.FenceToken, epoch: prev.FenceEpoch}
+				s.setCachedWriterLeaseIfMissingOrMatches(tenantID, expected, candidate, meta)
 				return nil
 			} else if !errors.Is(err, ErrConflict) {
 				return err
+			} else if s.s3IngestOptimizations && sameOwner && hadPrev {
+				// A concurrent renewal may have won the CAS. Re-read the
+				// actual lease, never just trust a matching owner name.
+				expected := writerFenceRef{ownerID: prev.OwnerID, token: prev.FenceToken, epoch: prev.FenceEpoch}
+				if writerLeaseMatchesFence(current, expected) {
+					fresh, freshMeta, e := s.fetchCurrentWriterLease(ctx, tenantID, expected)
+					if e == nil && s.cachedWriterLeaseUsable(fresh, time.Now()) {
+						s.setCachedWriterLeaseIfMissingOrMatches(tenantID, expected, fresh, freshMeta)
+						return nil
+					}
+				}
 			}
 		default:
 			s.deleteCachedWriterLease(tenantID)
@@ -255,6 +267,13 @@ func (s *TenantStore) StartLeaseRenewal(ctx context.Context) {
 	// Stagger background renewal strictly earlier than foreground writerLeaseRenewMargin
 	// (ttl/3) to avoid synchronized pure-S3 CAS collisions at 2*ttl/3.
 	interval := max(50*time.Millisecond, ttl/4)
+	if s.s3IngestOptimizations && s.coordStore() == nil {
+		// A tenant can acquire at any phase of the ticker. After half the
+		// TTL has elapsed, check again before the final third even if the
+		// previous tick just missed eligibility. Only the local scan runs
+		// more often; the remote renewal still requires half the TTL.
+		interval = max(50*time.Millisecond, ttl/8)
+	}
 	s.StartBackground(ctx, func(loopCtx context.Context) {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()

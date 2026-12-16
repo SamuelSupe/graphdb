@@ -10,8 +10,9 @@ func reuseCachedIndexObject(
 	if existing == nil || !sameCachedIndexObject(existing.value, entry) {
 		return false
 	}
-	if entry.validatedAt.After(existing.value.validatedAt) {
-		existing.value.validatedAt = entry.validatedAt
+	// A second logical shard can be decoded from bytes borrowed from this
+	// same entry. Only a remote revalidation may advance its timestamp.
+	if existing.value.meta.ETag == "" && entry.meta.ETag != "" {
 		existing.value.meta = entry.meta
 	}
 	if entry.verified {

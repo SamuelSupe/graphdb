@@ -525,7 +525,7 @@ func (s *TenantStore) putIndexCatalogWithMetaMode(ctx context.Context, tenantID 
 	s.populateIndexCatalogSizes(&catalog)
 	catalog.TenantID = tenantID
 	key := s.indexCatalogKey(tenantID)
-	data, err := marshalParquetIndexCatalog(ctx, catalog)
+	data, err := encodeParquetIndexCatalog(ctx, catalog, s.s3IndexOptimizations)
 	if err != nil {
 		return ObjectMeta{}, err
 	}
@@ -554,7 +554,11 @@ func (s *TenantStore) putIndexCatalogVersion(ctx context.Context, tenantID strin
 		return "", err
 	}
 	hashKey := s.indexLayoutFor(ctx).indexCatalogVersionHashKey(tenantID, catalog.Version, hash)
-	if err := s.putImmutableIndexCatalogVersion(ctx, hashKey, catalog.Version, data, fast); err != nil {
+	createCtx := ctx
+	if s.s3IndexOptimizations {
+		createCtx = s.retryFencedCreate(ctx, tenantID, hashKey)
+	}
+	if err := s.putImmutableIndexCatalogVersion(createCtx, hashKey, catalog.Version, data, fast); err != nil {
 		return "", err
 	}
 	if err := s.putLegacyIndexCatalogVersion(ctx, tenantID, catalog.Version, data, fast); err != nil {

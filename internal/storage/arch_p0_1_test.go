@@ -230,6 +230,38 @@ func TestArch_P0_1_InlineSizeEliminatesS3HeadAndSharesBlockCache(t *testing.T) {
 		t.Fatalf("expected >= 2 disk hits, got %+v", st)
 	}
 
+	// A reader opened before a purge may finish its pinned read. It
+	// cannot repopulate a removed range or discard unrelated objects.
+	late, err := s3Store.OpenReaderWithSize(ctx, largeKey, int64(len(largeData)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.InvalidateKey(largeKey)
+	defer late.Close()
+	if _, err := late.ReadAt(headBuf, 64<<10); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(headBuf, largeData[64<<10:64<<10+len(headBuf)]) {
+		t.Fatal("mismatched middle block")
+	}
+	reopened, err := NewImmutableBlockCache(ImmutableBlockCacheConfig{Dir: cacheDir, MaxDiskBytes: 16 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tier := range map[string]*ImmutableBlockCache{"live": cache, "reopened": reopened} {
+		for _, idx := range []int64{0, 1} {
+			if _, ok := tier.GetBlock(largeKey, idx, 64<<10); ok {
+				t.Errorf("%s served invalidated block %d", name, idx)
+			}
+		}
+		if _, ok := tier.GetTail(largeKey, 128<<10, 192<<10); ok {
+			t.Errorf("%s served invalidated tail", name)
+		}
+		if b, ok := tier.GetObject(smallKey); !ok || !bytes.Equal(b, smallData) {
+			t.Errorf("%s lost unrelated object", name)
+		}
+	}
+
 	// 3. Mutable control-plane keys MUST NEVER be cached by ImmutableBlockCache.
 	ctrlKey := "graphdb/tenants/t1/control/manifest.parquet"
 	cache.PutObject(ctrlKey, []byte("v1"))
@@ -353,5 +385,107 @@ func TestArch_P0_1_InlineSizeRoundTripManifestSnapshotAndIndexCatalog(t *testing
 	}
 	if len(reloadedCat.EntityPages) == 0 || len(reloadedCat.EntityPages[0].Objects) == 0 || reloadedCat.EntityPages[0].Objects[0].Size <= 0 {
 		t.Fatalf("reloaded IndexCatalog EntityPage Object Size = %+v, want > 0", reloadedCat.EntityPages)
+	}
+}
+
+func TestImmutableBlockCacheLateReadAfterInvalidation(t *testing.T) {
+	const prefix = "p/tenants/t/indexes/parquet/versions/v3/"
+	const key = prefix + "entities/packs/00.parquet"
+	for _, op := range []string{"repair", "prefix"} {
+		t.Run(op, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			objects := &pausedCatalogResponse{MemoryStore: NewMemoryStore(), key: key, read: make(chan struct{}), release: make(chan struct{})}
+			cfg := ImmutableBlockCacheConfig{MaxMemBytes: 1 << 20, Dir: t.TempDir()}
+			cache, err := NewImmutableBlockCache(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			origin, err := objects.PutConditional(ctx, key, []byte("first"), PutCondition{IfNoneMatch: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := NewImmutableCacheObjectStore(objects, cache)
+			objects.armed.Store(true)
+			done := make(chan error, 1)
+			go func() { _, _, err := store.GetWithMeta(ctx, key); done <- err }()
+			select {
+			case <-objects.read:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if op == "repair" {
+				_, err = store.PutConditional(ctx, key, []byte("second"), PutCondition{IfMatch: origin.ETag})
+			} else {
+				err = objects.Put(ctx, key, []byte("second"))
+				cache.InvalidatePrefix(prefix)
+			}
+			close(objects.release)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			cold, err := NewImmutableBlockCache(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for tier, bc := range map[string]*ImmutableBlockCache{"memory": cache, "reopened": cold} {
+				if d, ok := bc.GetObject(key); ok && string(d) != "second" {
+					t.Errorf("%s served old bytes after %s", tier, op)
+				}
+			}
+			got, _, err := store.GetWithMeta(ctx, key)
+			if err != nil || string(got) != "second" {
+				t.Errorf("next read = %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestImmutableBlockCacheUntaggedReplacement(t *testing.T) {
+	const key = "p/tenants/t/indexes/parquet/versions/v3/entities/packs/00.parquet"
+	cfg := ImmutableBlockCacheConfig{MaxMemBytes: 1 << 20, Dir: t.TempDir()}
+	cache, err := NewImmutableBlockCache(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.PutObjectWithETag(key, []byte("old"), "initial")
+	cache.PutObject(key, []byte("new"))
+	cold, err := NewImmutableBlockCache(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for tier, bc := range map[string]*ImmutableBlockCache{"memory": cache, "reopened": cold} {
+		if got, etag, ok := bc.GetObjectWithETag(key); !ok || string(got) != "new" || etag != "" {
+			t.Errorf("%s returned %q with ETag %q, hit=%v", tier, got, etag, ok)
+		}
+	}
+}
+
+func TestS3StoreAmbiguousRepairUsesOrigin(t *testing.T) {
+	ctx := t.Context()
+	const key = "p/tenants/t/indexes/parquet/versions/v3/entities/packs/00.parquet"
+	origin := newFakeS3Server(t, "bucket", false)
+	cache, err := NewImmutableBlockCache(ImmutableBlockCacheConfig{MaxMemBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := origin.newStore(t, func(c *S3Config) { c.BlockCache = cache })
+	old, err := store.PutConditional(ctx, key, []byte("old"), PutCondition{IfNoneMatch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A stale local copy happens to match the proposed repair. S3 rejects
+	// the write, so the caller must not be told that the ETag advanced.
+	cache.PutObjectWithETag(key, []byte("replacement"), "cached")
+	origin.failPutPrefix.Store(key)
+	if meta, err := store.PutConditional(ctx, key, []byte("replacement"), PutCondition{IfMatch: old.ETag}); err == nil {
+		t.Fatalf("failed repair reported success with ETag %q", meta.ETag)
+	}
+	got, meta, err := store.GetWithMeta(ctx, key)
+	if err != nil || string(got) != "old" || meta.ETag != old.ETag {
+		t.Fatalf("post-repair GET returned %q, %q, %v", got, meta.ETag, err)
 	}
 }

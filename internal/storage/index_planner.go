@@ -1,12 +1,19 @@
 package storage
 
-import "github.com/SamuelSupe/graphdb/v3/internal/query"
+import (
+	"slices"
+
+	"github.com/SamuelSupe/graphdb/v3/internal/query"
+)
 
 func (catalog IndexCatalog) PlannerStats() query.PlannerStats {
 	stats := query.PlannerStats{
 		Version:                   catalog.Version,
 		ForwardEdgeIndexAvailable: true,
 	}
+	stats.Indexes = slices.Grow(stats.Indexes, len(catalog.Indexes))
+	stats.EdgeShards = slices.Grow(stats.EdgeShards, len(catalog.EdgeShards))
+	stats.EntityPages = slices.Grow(stats.EntityPages, len(catalog.EntityPages))
 	for _, index := range catalog.Indexes {
 		stat := query.PlannerIndexStat{
 			Kind:           index.Kind,
@@ -15,6 +22,7 @@ func (catalog IndexCatalog) PlannerStats() query.PlannerStats {
 			EntryCount:     index.EntryCount,
 			DistinctValues: index.DistinctValues,
 		}
+		stat.TopValues = slices.Grow(stat.TopValues, len(index.TopValues))
 		for _, value := range index.TopValues {
 			stat.TopValues = append(stat.TopValues, query.PlannerValueStat{Value: value.Value, Count: value.Count})
 		}

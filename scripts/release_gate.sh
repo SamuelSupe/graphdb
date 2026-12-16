@@ -51,6 +51,10 @@ binary="${GRAPHDB_GATE_BINARY:-$RUN_DIR/graphdb}"
 if [[ -z "${GRAPHDB_GATE_BINARY:-}" ]]; then
   go build -mod=readonly -o "$binary" ./cmd/graphdb
 fi
+if [[ -n "${GRAPHDB_GATE_UPGRADE_282:-}" ]]; then
+  python3 scripts/upgrade_282_e2e.py --source-bin "$GRAPHDB_GATE_UPGRADE_282" \
+    --target-bin "$binary" | tee "$RUN_DIR/upgrade-2.8.2.log"
+fi
 upgrade_args=()
 if [[ -n "${GRAPHDB_GATE_UPGRADE_FROM:-}" ]]; then
   upgrade_args=(--upgrade-from "$GRAPHDB_GATE_UPGRADE_FROM")

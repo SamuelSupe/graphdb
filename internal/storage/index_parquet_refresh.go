@@ -49,26 +49,37 @@ func (s *TenantStore) refreshParquetIndexesAfterCommit(ctx context.Context, tena
 	}
 	catalog := artifacts.Catalog
 
-	if len(artifacts.IncrementalIndexWrites) > 0 {
-		if err := traceIndexUpdatePhase(ctx, tenantID, "write_secondary_indexes", func(phaseCtx context.Context) error {
-			return s.writeIncrementalSecondaryIndexObjects(phaseCtx, tenantID, artifacts.IncrementalIndexWrites)
+	// These write disjoint immutable objects. Each phase consumes the same
+	// process-wide file slots. All pages precede both catalogs.
+	writes := []struct {
+		name string
+		run  func(context.Context) error
+	}{
+		{"write_secondary_indexes", func(c context.Context) error {
+			if len(artifacts.IncrementalIndexWrites) > 0 {
+				return s.writeIncrementalSecondaryIndexObjects(c, tenantID, artifacts.IncrementalIndexWrites)
+			}
+			return s.writeChangedParquetSecondaryIndexesFast(c, tenantID, artifacts.Indexes, catalog, version)
+		}},
+		{"write_edge_shards", func(c context.Context) error {
+			return s.writeChangedParquetEdgeShardsFast(c, tenantID, artifacts.EdgeShards, catalog, version)
+		}},
+		{"write_entity_pages", func(c context.Context) error {
+			return s.writeChangedParquetEntityPagesFast(c, tenantID, artifacts.EntityPages, catalog, before, g, report.AffectedEntityIDs, version)
+		}},
+	}
+	if s.s3IndexOptimizations && !s.WriteEntityRecords && s.maintenance != nil && s.maintenance.encodes != nil {
+		if err := runBoundedJobs(ctx, len(writes), len(writes), func(c context.Context, i int) error {
+			return traceIndexUpdatePhase(c, tenantID, writes[i].name, writes[i].run)
 		}); err != nil {
 			return err
 		}
-	} else if err := traceIndexUpdatePhase(ctx, tenantID, "write_secondary_indexes", func(phaseCtx context.Context) error {
-		return s.writeChangedParquetSecondaryIndexesFast(phaseCtx, tenantID, artifacts.Indexes, catalog, version)
-	}); err != nil {
-		return err
-	}
-	if err := traceIndexUpdatePhase(ctx, tenantID, "write_edge_shards", func(phaseCtx context.Context) error {
-		return s.writeChangedParquetEdgeShardsFast(phaseCtx, tenantID, artifacts.EdgeShards, catalog, version)
-	}); err != nil {
-		return err
-	}
-	if err := traceIndexUpdatePhase(ctx, tenantID, "write_entity_pages", func(phaseCtx context.Context) error {
-		return s.writeChangedParquetEntityPagesFast(phaseCtx, tenantID, artifacts.EntityPages, catalog, before, g, report.AffectedEntityIDs, version)
-	}); err != nil {
-		return err
+	} else {
+		for _, phase := range writes {
+			if err := traceIndexUpdatePhase(ctx, tenantID, phase.name, phase.run); err != nil {
+				return err
+			}
+		}
 	}
 	if err := traceIndexUpdatePhase(ctx, tenantID, "ensure_current_before_publish", func(phaseCtx context.Context) error {
 		return s.ensureIncrementalIndexCurrent(phaseCtx, tenantID, version)

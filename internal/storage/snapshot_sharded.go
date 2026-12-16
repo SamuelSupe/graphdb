@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -128,6 +129,7 @@ func runSnapshotPart(ctx context.Context, index int, fn func(context.Context, in
 }
 
 type ShardedSnapshotCatalog struct {
+	fromExisting  bool                     // The catalog predates this build. Revalidate even same-version parts.
 	LayoutVersion int                      `json:"layout_version,omitempty"`
 	TenantID      string                   `json:"tenant_id,omitempty"`
 	Key           string                   `json:"key,omitempty"`
@@ -239,96 +241,56 @@ func (s *TenantStore) putShardedSnapshot(ctx context.Context, tenantID string, s
 			}
 		}
 	}
-	rawObjects := unwrapWriterObjectCache(s.Objects)
-	if err := s.runFileWriteJobs(ctx, len(entityPages)+len(edgeShards), func(workCtx context.Context, index int) error {
-		if index < len(entityPages) {
-			page := entityPages[index]
-			page.TenantID = tenantID
-			page.UpdatedAt = updatedAt
-			page.logicalContentHash = entityPageContentHash(page)
-			if prev, ok := prevEntityByShard[page.Shard]; ok && prev.ContentHash == page.logicalContentHash && prev.EntityCount == len(page.Entities) {
-				if exists, exErr := objectExists(workCtx, rawObjects, prev.Key); exErr == nil && exists {
-					catalog.EntityPages[index] = prev
-					return nil
-				}
-			}
-			key := s.snapshotEntityPageKey(tenantID, snapshot.Version, page.Shard)
-			objSize, err := s.putSnapshotParquetEntityPageIfAbsentOrSame(workCtx, key, tenantID, page)
-			if err != nil {
-				return err
-			}
-			catalog.EntityPages[index] = SnapshotEntityPageSpec{
-				Shard:       page.Shard,
-				Key:         key,
-				Format:      IndexFormatParquet,
-				EntityCount: len(page.Entities),
-				ContentHash: page.logicalContentHash,
-				Size:        objSize,
-			}
-			return nil
-		}
-		index -= len(entityPages)
-		shard := edgeShards[index]
-		shard.TenantID = tenantID
-		shard.UpdatedAt = updatedAt
-		shard.logicalContentHash = edgeShardContentHash(shard)
-		if prev, ok := prevEdgeByKey[shard.RelationType+"\x00"+shard.Shard]; ok && prev.ContentHash == shard.logicalContentHash && prev.EdgeCount == len(shard.Edges) {
-			if exists, exErr := objectExists(workCtx, rawObjects, prev.Key); exErr == nil && exists {
-				catalog.EdgeShards[index] = prev
-				return nil
-			}
-		}
-		key := s.snapshotEdgeShardKey(tenantID, snapshot.Version, shard.RelationType, shard.Shard)
-		objSize, err := s.putSnapshotParquetEdgeShardIfAbsentOrSame(workCtx, key, tenantID, shard)
-		if err != nil {
-			return err
-		}
-		catalog.EdgeShards[index] = SnapshotEdgeShardSpec{
-			RelationType: shard.RelationType,
-			Shard:        shard.Shard,
-			Key:          key,
-			Format:       IndexFormatParquet,
-			EdgeCount:    len(shard.Edges),
-			ContentHash:  shard.logicalContentHash,
-			Size:         objSize,
-		}
-		return nil
-	}); err != nil {
+	if err := s.writeSnapshotParts(ctx, catalog, entityPages, edgeShards, prevEntityByShard, prevEdgeByKey); err != nil {
 		return ShardedSnapshotCatalog{}, err
 	}
-	if err := s.putShardedSnapshotCatalogIfAbsentOrSame(ctx, catalog.Key, catalog); err != nil {
-		return ShardedSnapshotCatalog{}, err
-	}
-	return catalog, nil
+	return s.putShardedSnapshotCatalogIfAbsentOrSame(ctx, catalog.Key, catalog)
 }
 
-// verifyReusedShardedSnapshotObjects checks under tenant maintenance lock (before
-// publishing the compacted manifest) that every older-version reused shard still
-// exists on authoritative storage (closing the TOCTOU window against concurrent GC).
+// Check all reused references under the publication lock. Parts of a resumed
+// build may have been reclaimed since the checkpoint, including its schema.
 func (s *TenantStore) verifyReusedShardedSnapshotObjects(ctx context.Context, tenantID string, catalog ShardedSnapshotCatalog) error {
 	ownPrefix := s.snapshotVersionPrefix(tenantID, catalog.Version) + "/"
 	var reused []string
+	if catalog.fromExisting {
+		reused = append(reused, catalog.Key, catalog.Schema.Key)
+	}
 	for _, p := range catalog.EntityPages {
-		if p.Key != "" && !strings.HasPrefix(p.Key, ownPrefix) {
+		if catalog.fromExisting || !strings.HasPrefix(p.Key, ownPrefix) {
 			reused = append(reused, p.Key)
 		}
 	}
 	for _, e := range catalog.EdgeShards {
-		if e.Key != "" && !strings.HasPrefix(e.Key, ownPrefix) {
+		if catalog.fromExisting || !strings.HasPrefix(e.Key, ownPrefix) {
 			reused = append(reused, e.Key)
 		}
 	}
+	slices.Sort(reused)
+	reused = slices.Compact(reused)
 	if len(reused) == 0 {
 		return nil
 	}
 	rawObjects := unwrapWriterObjectCache(s.Objects)
-	for _, key := range reused {
+	check := func(ctx context.Context, i int) error {
+		key := reused[i]
+		if err := s.validateTenantObjectKey(tenantID, key); err != nil {
+			return err
+		}
 		exists, err := objectExists(ctx, rawObjects, key)
 		if err != nil {
 			return err
 		}
 		if !exists {
 			return fmt.Errorf("%w: reused snapshot shard %q disappeared before manifest publish", ErrConflict, key)
+		}
+		return nil
+	}
+	if s.s3IndexOptimizations && len(reused) > 1 {
+		return runBoundedJobs(ctx, len(reused), indexWriteConcurrency, check)
+	}
+	for i := range reused {
+		if err := check(ctx, i); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -404,7 +366,7 @@ func (s *TenantStore) CurrentShardedSnapshotCatalog(ctx context.Context, tenantI
 	if err := ValidateTenantID(tenantID); err != nil {
 		return ShardedSnapshotCatalog{}, Manifest{}, err
 	}
-	manifest, _, err = s.getManifest(ctx, tenantID)
+	manifest, err = s.queryManifestBody(ctx, tenantID)
 	if err != nil {
 		return ShardedSnapshotCatalog{}, Manifest{}, err
 	}
@@ -525,13 +487,13 @@ func (s *TenantStore) loadSnapshotParts(ctx context.Context, tenantID string, ca
 	pageParts := make([]snapshotPartLoadStats, len(pages))
 	shardParts := make([]snapshotPartLoadStats, len(shards))
 	// Entity and edge objects share one limit, including while their reads overlap.
-	err := runSnapshotPartsWithConcurrency(ctx, len(pages)+len(shards), concurrency, func(workCtx context.Context, index int) error {
+	load := func(workCtx context.Context, index int, source snapshotReadSource) error {
 		if index < len(pages) {
 			pageSpec := catalog.EntityPages[index]
 			if err := s.validateTenantObjectKey(tenantID, pageSpec.Key); err != nil {
 				return err
 			}
-			page, part, err := s.loadSnapshotEntityPageMeasured(trace.ContextWithSpan(workCtx, pageSpan), tenantID, catalog.Version, pageSpec, true)
+			page, part, err := s.loadSnapshotEntityPageMeasured(trace.ContextWithSpan(workCtx, pageSpan), tenantID, catalog.Version, pageSpec, source)
 			pageParts[index] = part
 			if err != nil {
 				return err
@@ -547,7 +509,7 @@ func (s *TenantStore) loadSnapshotParts(ctx context.Context, tenantID string, ca
 		if err := s.validateTenantObjectKey(tenantID, shardSpec.Key); err != nil {
 			return err
 		}
-		shard, part, err := s.loadSnapshotEdgeShardMeasured(trace.ContextWithSpan(workCtx, shardSpan), tenantID, catalog.Version, shardSpec, true)
+		shard, part, err := s.loadSnapshotEdgeShardMeasured(trace.ContextWithSpan(workCtx, shardSpan), tenantID, catalog.Version, shardSpec, source)
 		shardParts[index] = part
 		if err != nil {
 			return err
@@ -556,6 +518,16 @@ func (s *TenantStore) loadSnapshotParts(ctx context.Context, tenantID string, ca
 			return fmt.Errorf("snapshot edge shard %q failed validation", shardSpec.Key)
 		}
 		shards[index] = shard
+		return nil
+	}
+	starts := snapshotObjectStarts(catalog)
+	err := runSnapshotPartsWithConcurrency(ctx, len(starts)-1, concurrency, func(workCtx context.Context, i int) error {
+		src := s.snapshotSource(starts[i+1]-starts[i], true)
+		for j := starts[i]; j < starts[i+1]; j++ {
+			if err := load(workCtx, j, src); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	pageStats, shardStats := snapshotCatalogLoadStats{}, snapshotCatalogLoadStats{}
@@ -614,41 +586,41 @@ func (s *TenantStore) snapshotLoadConcurrency() int {
 }
 
 func (s *TenantStore) loadSnapshotEntityPage(ctx context.Context, tenantID string, version int64, spec SnapshotEntityPageSpec) (EntityPageData, error) {
-	page, _, err := s.loadSnapshotEntityPageMeasured(ctx, tenantID, version, spec, false)
+	page, _, err := s.loadSnapshotEntityPageMeasured(ctx, tenantID, version, spec, snapshotReadSource{})
 	return page, err
 }
 
-func (s *TenantStore) loadSnapshotEntityPageMeasured(ctx context.Context, tenantID string, version int64, spec SnapshotEntityPageSpec, allowCache bool) (EntityPageData, snapshotPartLoadStats, error) {
-	if !allowCache || spec.Format != IndexFormatParquet {
-		return s.readSnapshotEntityPage(ctx, tenantID, version, spec, false)
+func (s *TenantStore) loadSnapshotEntityPageMeasured(ctx context.Context, tenantID string, version int64, spec SnapshotEntityPageSpec, source snapshotReadSource) (EntityPageData, snapshotPartLoadStats, error) {
+	if !source.allowCache || spec.Format != IndexFormatParquet {
+		return s.readSnapshotEntityPage(ctx, tenantID, version, spec, source)
 	}
 	key := ""
 	if spec.ContentHash != "" {
 		key = "entity\x00" + entityPageCacheKey(tenantID, version, spec.Key, spec.ContentHash, parquetEntityPageSchemaHash()) + "\x00" + spec.Shard
 	}
 	result, err := s.snapshotLoads.do(ctx, key, func() (snapshotLoadResult, error) {
-		page, stats, err := s.readSnapshotEntityPage(ctx, tenantID, version, spec, true)
+		page, stats, err := s.readSnapshotEntityPage(ctx, tenantID, version, spec, source)
 		return snapshotLoadResult{page: page, stats: stats}, err
 	})
 	s.recordIndexCache(tenantID, "snapshot_entity", snapshotCacheStatus(result.stats, err))
 	return copyEntityPage(result.page), result.stats, err
 }
 
-func (s *TenantStore) readSnapshotEntityPage(ctx context.Context, tenantID string, version int64, spec SnapshotEntityPageSpec, allowCache bool) (EntityPageData, snapshotPartLoadStats, error) {
+func (s *TenantStore) readSnapshotEntityPage(ctx context.Context, tenantID string, version int64, spec SnapshotEntityPageSpec, source snapshotReadSource) (EntityPageData, snapshotPartLoadStats, error) {
 	stats := snapshotPartLoadStats{}
 	if spec.Format != IndexFormatParquet {
 		return EntityPageData{}, stats, fmt.Errorf("unsupported snapshot entity page format %q: only parquet pages are readable", spec.Format)
 	}
 	schemaHash := parquetEntityPageSchemaHash()
-	if allowCache {
-		if entry, _, ok := s.borrowCachedEntityPage(tenantID, version, spec.Key, spec.ContentHash, schemaHash); ok {
+	if source.allowCache {
+		if entry, _, ok := s.borrowCachedEntityPage(tenantID, version, spec.Key, spec.ContentHash, schemaHash); ok && entry.page.Shard == spec.Shard {
 			stats.cacheHit = true
 			return entry.page, stats, nil
 		}
 	}
 	started := time.Now()
 	decodeStats := &parquetDecodeTraceStats{}
-	decodeCtx, reader, err := openParquetDecodeReader(withObjectSizeHint(parquetio.WithDecodeTraceStats(ctx, decodeStats), spec.Key, spec.Size), s.Objects, spec.Key)
+	decodeCtx, reader, err := openParquetDecodeReader(withObjectSizeHint(parquetio.WithDecodeTraceStats(ctx, decodeStats), spec.Key, spec.Size), source.objects(s.Objects), spec.Key)
 	_, stats.decodeWait = decodeStats.Snapshot()
 	stats.decodeDuration = stats.decodeWait
 	stats.objectLoadDuration = time.Since(started) - stats.decodeWait
@@ -667,20 +639,20 @@ func (s *TenantStore) readSnapshotEntityPage(ctx context.Context, tenantID strin
 
 func (s *TenantStore) loadSnapshotEdgeShard(ctx context.Context, tenantID string, version int64, spec SnapshotEdgeShardSpec) (EdgeShardData, error) {
 	// Integrity/health checks must still read storage, not a decoded cache.
-	shard, _, err := s.loadSnapshotEdgeShardMeasured(ctx, tenantID, version, spec, false)
+	shard, _, err := s.loadSnapshotEdgeShardMeasured(ctx, tenantID, version, spec, snapshotReadSource{})
 	return shard, err
 }
 
-func (s *TenantStore) loadSnapshotEdgeShardMeasured(ctx context.Context, tenantID string, version int64, spec SnapshotEdgeShardSpec, allowCache bool) (EdgeShardData, snapshotPartLoadStats, error) {
-	if !allowCache || spec.Format != IndexFormatParquet {
-		return s.readSnapshotEdgeShard(ctx, tenantID, version, spec, false)
+func (s *TenantStore) loadSnapshotEdgeShardMeasured(ctx context.Context, tenantID string, version int64, spec SnapshotEdgeShardSpec, source snapshotReadSource) (EdgeShardData, snapshotPartLoadStats, error) {
+	if !source.allowCache || spec.Format != IndexFormatParquet {
+		return s.readSnapshotEdgeShard(ctx, tenantID, version, spec, source)
 	}
 	key := ""
 	if spec.ContentHash != "" {
 		key = snapshotEdgeCacheKey(tenantID, version, spec)
 	}
 	result, err := s.snapshotLoads.do(ctx, key, func() (snapshotLoadResult, error) {
-		shard, stats, err := s.readSnapshotEdgeShard(ctx, tenantID, version, spec, true)
+		shard, stats, err := s.readSnapshotEdgeShard(ctx, tenantID, version, spec, source)
 		return snapshotLoadResult{shard: shard, stats: stats}, err
 	})
 	s.recordIndexCache(tenantID, "snapshot_edge", snapshotCacheStatus(result.stats, err))
@@ -688,13 +660,13 @@ func (s *TenantStore) loadSnapshotEdgeShardMeasured(ctx context.Context, tenantI
 	return result.shard, result.stats, err
 }
 
-func (s *TenantStore) readSnapshotEdgeShard(ctx context.Context, tenantID string, version int64, spec SnapshotEdgeShardSpec, allowCache bool) (EdgeShardData, snapshotPartLoadStats, error) {
+func (s *TenantStore) readSnapshotEdgeShard(ctx context.Context, tenantID string, version int64, spec SnapshotEdgeShardSpec, source snapshotReadSource) (EdgeShardData, snapshotPartLoadStats, error) {
 	stats := snapshotPartLoadStats{}
 	if spec.Format != IndexFormatParquet {
 		return EdgeShardData{}, stats, fmt.Errorf("unsupported snapshot edge shard format %q: only parquet shards are readable", spec.Format)
 	}
 	key := snapshotEdgeCacheKey(tenantID, version, spec)
-	if allowCache && spec.ContentHash != "" {
+	if source.allowCache && spec.ContentHash != "" {
 		if shard, ok := s.borrowedSnapshotEdgeShard(key); ok {
 			stats.cacheHit = true
 			return shard, stats, nil
@@ -702,7 +674,7 @@ func (s *TenantStore) readSnapshotEdgeShard(ctx context.Context, tenantID string
 	}
 	started := time.Now()
 	decodeStats := &parquetDecodeTraceStats{}
-	decodeCtx, reader, err := openParquetDecodeReader(withObjectSizeHint(parquetio.WithDecodeTraceStats(ctx, decodeStats), spec.Key, spec.Size), s.Objects, spec.Key)
+	decodeCtx, reader, err := openParquetDecodeReader(withObjectSizeHint(parquetio.WithDecodeTraceStats(ctx, decodeStats), spec.Key, spec.Size), source.objects(s.Objects), spec.Key)
 	_, stats.decodeWait = decodeStats.Snapshot()
 	stats.decodeDuration = stats.decodeWait
 	stats.objectLoadDuration = time.Since(started) - stats.decodeWait
@@ -730,48 +702,6 @@ func snapshotCacheStatus(stats snapshotPartLoadStats, err error) string {
 		return "hit"
 	}
 	return "miss"
-}
-
-func (s *TenantStore) putSnapshotParquetEntityPageIfAbsentOrSame(ctx context.Context, key string, tenantID string, page EntityPageData) (int64, error) {
-	data, err := marshalParquetEntityPage(ctx, page)
-	if err != nil {
-		return 0, err
-	}
-	if _, err := s.Objects.PutConditional(ctx, key, data, PutCondition{IfNoneMatch: true}); err == nil {
-		return int64(len(data)), nil
-	} else if !errors.Is(err, ErrConflict) {
-		return 0, err
-	}
-	existing, err := s.Objects.Get(ctx, key)
-	if err != nil {
-		return 0, err
-	}
-	decoded, err := decodeParquetEntityPage(ctx, existing, tenantID, page.Shard, page.Version)
-	if err != nil || entityPageContentHash(decoded) != entityPageContentHash(page) {
-		return 0, fmt.Errorf("%w: object %q already exists with different content", ErrConflict, key)
-	}
-	return int64(len(existing)), nil
-}
-
-func (s *TenantStore) putSnapshotParquetEdgeShardIfAbsentOrSame(ctx context.Context, key string, tenantID string, shard EdgeShardData) (int64, error) {
-	data, err := marshalParquetEdgeShard(ctx, shard)
-	if err != nil {
-		return 0, err
-	}
-	if _, err := s.Objects.PutConditional(ctx, key, data, PutCondition{IfNoneMatch: true}); err == nil {
-		return int64(len(data)), nil
-	} else if !errors.Is(err, ErrConflict) {
-		return 0, err
-	}
-	existing, err := s.Objects.Get(ctx, key)
-	if err != nil {
-		return 0, err
-	}
-	decoded, err := decodeParquetEdgeShard(ctx, existing, tenantID, shard.RelationType, shard.Shard, shard.Version)
-	if err != nil || edgeShardContentHash(decoded) != edgeShardContentHash(shard) {
-		return 0, fmt.Errorf("%w: object %q already exists with different content", ErrConflict, key)
-	}
-	return int64(len(existing)), nil
 }
 
 func shardedEntityPageReadable(page EntityPageData, tenantID string, version int64, spec SnapshotEntityPageSpec) bool {

@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -223,6 +224,10 @@ func (s *fakeS3Server) handleGetObject(w http.ResponseWriter, r *http.Request, k
 	rangeHdr := strings.TrimSpace(r.Header.Get("Range"))
 	w.Header().Set("ETag", `"`+obj.etag+`"`)
 	w.Header().Set("Last-Modified", obj.lastModified.Format(http.TimeFormat))
+	if tag := cleanS3ETag(r.Header.Get("If-None-Match")); tag != "" && tag == obj.etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	if rangeHdr == "" {
 		s.fullGetRequests.Add(1)
 		w.Header().Set("Content-Length", strconv.Itoa(len(obj.data)))
@@ -374,6 +379,48 @@ func (s *fakeS3Server) handleListObjectsV2(w http.ResponseWriter, r *http.Reques
 	w.Header().Set("Content-Type", "application/xml")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(buf.Bytes())
+}
+
+func TestS3ProbeChecksLiveBucketWithoutListing(t *testing.T) {
+	for _, compatible := range []bool{true, false} {
+		t.Run(fmt.Sprintf("bucket_head_%t", compatible), func(t *testing.T) {
+			fake := newFakeS3Server(t, "bucket-probe", false)
+			var heads atomic.Int64
+			var available atomic.Bool
+			available.Store(true)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !available.Load() {
+					writeFakeS3Error(w, http.StatusForbidden, "AccessDenied", "unavailable")
+					return
+				}
+				if r.Method == http.MethodHead {
+					heads.Add(1)
+					if compatible {
+						w.WriteHeader(http.StatusOK)
+					} else {
+						w.WriteHeader(http.StatusMethodNotAllowed)
+					}
+					return
+				}
+				fake.serveHTTP(w, r)
+			}))
+			defer server.Close()
+			backend := fake.newStore(t, func(c *S3Config) { c.Endpoint = server.URL })
+			for range 2 {
+				if err := backend.Probe(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if compatible && (heads.Load() != 2 || fake.listRequests.Load() != 0) ||
+				!compatible && (heads.Load() != 1 || fake.listRequests.Load() != 2) {
+				t.Fatalf("HEAD=%d LIST=%d", heads.Load(), fake.listRequests.Load())
+			}
+			available.Store(false)
+			if err := backend.Probe(t.Context()); err == nil {
+				t.Fatal("probe reused stale health")
+			}
+		})
+	}
 }
 
 func TestS3ConfigValidation(t *testing.T) {
@@ -760,5 +807,746 @@ func TestS3RangeReaderSingleflightDirectLargeReadAndDeleteBatchGuards(t *testing
 	}
 	if got := srv.deleteRequests.Load(); got != 2 {
 		t.Fatalf("individual DELETE fallback calls = %d, want 2", got)
+	}
+}
+
+func TestS3SnapshotAnchorScanSkipsShardedBodiesAndRejectsPartialInventory(t *testing.T) {
+	const prefix = "test/tenants/tenant-a/snapshots/"
+	for _, mode := range []string{"shallow", "truncated", "ignored", "wrong-count", "unknown-child"} {
+		t.Run(mode, func(t *testing.T) {
+			fake := newFakeS3Server(t, "shallow-snapshots", false)
+			var lists atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				if r.Method == http.MethodGet && q.Get("prefix") == prefix {
+					lists.Add(1)
+					if q.Get("delimiter") == "/" && mode != "ignored" {
+						w.Header().Set("Content-Type", "application/xml")
+						count := 18
+						if mode != "shallow" {
+							count = 3
+						}
+						dir := prefix + "sharded/"
+						if mode == "unknown-child" {
+							dir = prefix + "legacy/"
+						}
+						reported := count + 1
+						if mode == "wrong-count" {
+							reported++
+						}
+						fmt.Fprintf(w, "<ListBucketResult><IsTruncated>%t</IsTruncated><KeyCount>%d</KeyCount>", mode == "truncated", reported)
+						if mode == "truncated" {
+							fmt.Fprint(w, "<NextContinuationToken>more</NextContinuationToken>")
+						}
+						for n := 1; n <= count; n++ {
+							fmt.Fprintf(w, "<Contents><Key>%s%020d.parquet</Key></Contents>", prefix, n)
+						}
+						fmt.Fprintf(w, "<CommonPrefixes><Prefix>%s</Prefix></CommonPrefixes></ListBucketResult>", dir)
+						return
+					}
+				}
+				fake.serveHTTP(w, r)
+			}))
+			defer srv.Close()
+			ctx := t.Context()
+			objects := fake.newStore(t, func(c *S3Config) { c.Endpoint = srv.URL })
+			store := NewTenantStore(objects, "test")
+			for n := int64(1); n <= 18; n++ {
+				if err := objects.Put(ctx, store.snapshotKey("tenant-a", n), []byte("flat")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := objects.Put(ctx, prefix+"sharded/v1/data", []byte("body")); err != nil {
+				t.Fatal(err)
+			}
+			cp := newGCCheckpointRunner(GCOptions{remoteCandidates: true, deferListings: true, listings: map[string]gcListing{}, MaxDeletes: 1024})
+			cp.readers = func() (gcReaderWatermark, error) { return gcReaderWatermark{active: true, version: 17}, nil }
+			_, anchor, err := store.resolveProtectedShardedSnapshotStateLocked(ctx, "tenant-a", Manifest{Version: 18}, 2, cp)
+			if err != nil || anchor != 17 || len(cp.options.listings[prefix].items) != 18 {
+				t.Fatalf("incomplete anchors: base=%d count=%d err=%v", anchor, len(cp.options.listings[prefix].items), err)
+			}
+			if (mode == "shallow") != (lists.Load() == 1) {
+				t.Fatalf("unexpected list count %d", lists.Load())
+			}
+		})
+	}
+}
+
+func TestS3ReaderSchemaAdvancesOnlyVerifiedPrefix(t *testing.T) {
+	const tenant = "tenant-a"
+	ctx := t.Context()
+	fake := newFakeS3Server(t, "graphdb", false)
+	var reads atomic.Int64
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/commits/") {
+			reads.Add(1)
+		}
+		fake.serveHTTP(w, r)
+	}))
+	defer proxy.Close()
+	objects := fake.newStore(t, func(c *S3Config) { c.Endpoint = proxy.URL })
+	writer := NewTenantStore(objects, "test")
+	defer writer.StopBackground()
+	for _, kind := range []string{"host", "app", "zone", "rack"} {
+		if _, err := writer.Commit(ctx, tenant, graph.Mutations{UpsertCITypes: []graph.CIType{{Name: kind}}}, CommitOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writer.IngestDurableBatch(ctx, tenant, []IngestBatchEntry{{Request: ingestEntityRequest("batch-"+kind, "host:"+kind)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m, err := writer.CurrentManifest(ctx, tenant)
+	if err != nil || len(m.CommitSegments) != 4 {
+		t.Fatalf("manifest %+v %v", m, err)
+	}
+	reader := NewTenantStoreWithOptions(objects, "test", TenantStoreOptions{ReadOnly: true})
+	defer reader.StopBackground()
+	check := func(target, wantReads int64, wantKind string) {
+		t.Helper()
+		reads.Store(0)
+		g, ok, err := reader.readDeltaSchema(ctx, tenant, m, target)
+		if err != nil || !ok || g.Version != target || g.CITypes[wantKind].Name != wantKind || g.CITypes["host"].Name != "host" || len(g.CITypes) != int(target/2) {
+			t.Fatalf("v%d wrong schema: %+v %v", target, g, err)
+		}
+		if n := reads.Load(); n != wantReads {
+			t.Errorf("v%d read %d segments, want %d", target, n, wantReads)
+		}
+		delete(g.CITypes, "host")
+	}
+	check(4, 2, "app")
+	check(4, 0, "app")
+	check(6, 1, "zone")
+	// A changed history cannot borrow a schema solely by version.
+	altered := m
+	altered.CommitSegments = slices.Clone(m.CommitSegments)
+	altered.CommitSegments[0].ContentHash = "wrong"
+	if _, ok, err := reader.readDeltaSchema(ctx, tenant, altered, 6); ok || err == nil {
+		t.Fatalf("changed prefix accepted: %v %v", ok, err)
+	}
+	reader.InvalidateTenantCaches(tenant)
+	check(6, 3, "zone")
+}
+
+func TestS3ReaderDeltaUsesOneManifestProbe(t *testing.T) {
+	for _, scenario := range []string{"eligible", "oversized", "unique", "external"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			fake := newFakeS3Server(t, "graphdb", false)
+			var reads, conditional, reverse, segments atomic.Int64
+			var unavailable atomic.Bool
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/manifest.parquet") {
+					reads.Add(1)
+					if r.Header.Get("If-None-Match") != "" {
+						conditional.Add(1)
+					}
+				}
+				if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/reverse-index/catalog.json") {
+					reverse.Add(1)
+				}
+				if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/commits/") {
+					segments.Add(1)
+					if unavailable.Load() {
+						writeFakeS3Error(w, http.StatusNotFound, "NoSuchKey", "commit temporarily unavailable")
+						return
+					}
+				}
+				fake.serveHTTP(w, r)
+			}))
+			defer proxy.Close()
+			objects := fake.newStore(t, func(c *S3Config) { c.Endpoint = proxy.URL })
+			writer := NewTenantStore(objects, "test")
+			defer writer.StopBackground()
+			const tenant = "tenant-a"
+			initial := indexMutations()
+			if scenario == "unique" {
+				initial.UpsertCITypes[0].Fields["env"] = graph.FieldSpec{Type: "string", Unique: true}
+			}
+			if _, err := writer.Commit(ctx, tenant, initial, CommitOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writer.Compact(ctx, tenant); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writer.RebuildIndexes(ctx, tenant); err != nil {
+				t.Fatal(err)
+			}
+			key := writer.indexCatalogKey(tenant)
+			base, err := objects.Get(ctx, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			baseHead, err := objects.Get(ctx, writer.manifestKey(tenant))
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := 1
+			if scenario == "oversized" {
+				n = defaultIndexDeltaOverlayMaxMutations + 1
+			}
+			batch := graph.Mutations{}
+			for i := range n {
+				batch.UpsertEntities = append(batch.UpsertEntities, graph.Entity{ID: fmt.Sprintf("host:%05d", i), Kind: "host", Fields: graph.Fields{"env": "prod"}})
+			}
+			if scenario == "external" {
+				batch.UpsertEntities[0].Source = "agent"
+				batch.UpsertEntities[0].ExternalID = "different"
+			}
+			if _, err := writer.Commit(ctx, tenant, batch, CommitOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.ShutdownTasks(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := objects.Put(ctx, key, base); err != nil {
+				t.Fatal(err)
+			}
+			reverse.Store(0)
+			reader := NewTenantStoreWithOptions(objects, "test", TenantStoreOptions{ReadOnly: true})
+			defer reader.StopBackground()
+			for _, tc := range []struct {
+				phase                  string
+				gets, probes, segments int64
+			}{
+				{"cold", 1, 0, 1}, {"warm", 1, 1, 0}, {"missing", 2, 1, 1}, {"recovered", 2, 1, 1},
+			} {
+				unavailable.Store(tc.phase == "missing")
+				if unavailable.Load() {
+					reader.invalidateDeltaOverlayTenant(tenant)
+				}
+				segments.Store(0)
+				reads.Store(0)
+				conditional.Store(0)
+				request := WithQueryReadMemo(ctx)
+				m, err := reader.QueryManifest(request, tenant)
+				if err != nil || m.Version != 2 {
+					t.Fatalf("probe: %+v %v", m, err)
+				}
+				options, version, ok := reader.QueryOptions(request, tenant, m.Version, false)
+				if tc.phase == "missing" || scenario != "eligible" {
+					if ok && version == 2 {
+						t.Fatalf("%s: unavailable or unsupported tail served as indexed", tc.phase)
+					}
+				} else {
+					lookup, overlay := options.IndexLookup.(*DeltaOverlayLookup)
+					if !ok || !overlay || version != 2 {
+						t.Fatalf("%s: version %d, ok=%v, type %T", tc.phase, version, ok, options.IndexLookup)
+					}
+					e, found, err := lookup.GetEntity(request, "host:00000", nil)
+					if err != nil || !found || e.Fields["env"] != "prod" {
+						t.Fatalf("%s: wrong entity %+v, %v", tc.phase, e, err)
+					}
+				}
+				if got := segments.Load(); got != tc.segments {
+					t.Errorf("%s: commit GETs %d, want %d", tc.phase, got, tc.segments)
+				}
+				if reads.Load() != tc.gets || conditional.Load() != tc.probes {
+					t.Errorf("%s: manifest GETs %d, conditional %d, want %d and %d", tc.phase, reads.Load(), conditional.Load(), tc.gets, tc.probes)
+				}
+			}
+			if n := reverse.Load(); n != 0 {
+				t.Errorf("forward-only warm and cold reads fetched %d reverse catalogs", n)
+			}
+			g, m, err := reader.Load(ctx, tenant)
+			if err != nil || m.Version != 2 || !g.Entities.Has("host:00000") {
+				t.Fatalf("fallback graph version %d: %v", m.Version, err)
+			}
+			if scenario == "eligible" {
+				// A restore can invalidate the reader between its manifest
+				// probe and opening the index. Never replay the old tail.
+				fresh := NewTenantStoreWithOptions(objects, "test", TenantStoreOptions{ReadOnly: true})
+				defer fresh.StopBackground()
+				beforeRestore := WithQueryReadMemo(ctx)
+				head, err := fresh.QueryManifest(beforeRestore, tenant)
+				if err != nil || head.Version != 2 {
+					t.Fatalf("before restore: version %d: %v", head.Version, err)
+				}
+				if err := objects.Put(ctx, writer.manifestKey(tenant), baseHead); err != nil {
+					t.Fatal(err)
+				}
+				fresh.InvalidateTenantCaches(tenant)
+				if _, version, ok := fresh.QueryOptions(beforeRestore, tenant, head.Version, false); ok && version == 2 {
+					t.Error("replayed a commit tail invalidated by restore")
+				}
+				restored, err := fresh.QueryManifest(beforeRestore, tenant)
+				if err != nil || restored.Version != 1 {
+					t.Fatalf("after restore: version %d: %v", restored.Version, err)
+				}
+			}
+		})
+	}
+}
+
+func TestS3IndexPageThrottleRequiresCurrentOwner(t *testing.T) {
+	for _, tc := range []struct {
+		mode     string
+		attempts int64
+		stored   bool
+	}{
+		{"slowdown", 2, true}, {"lost_response", 2, true}, {"lost_lease", 1, false}, {"sustained", 2, false},
+		{"long_retry", 1, false}, {"disabled", 1, false}, {"unbound", 1, false},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			ctx := t.Context()
+			const tenant = "tenant-a"
+			const key = "test/tenants/tenant-a/indexes/entities/one.parquet"
+			fake := newFakeS3Server(t, "page-throttle", false)
+			var attempts, rechecks atomic.Int64
+			var leaseKey string
+			var body []byte
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if attempts.Load() > 0 && (r.Method == http.MethodHead || r.Method == http.MethodGet) && strings.HasSuffix(r.URL.Path, "/"+leaseKey) {
+					rechecks.Add(1)
+					if tc.mode == "lost_lease" {
+						writeFakeS3Error(w, http.StatusNotFound, "NoSuchKey", "lease removed")
+						return
+					}
+				}
+				if r.Method != http.MethodPut || !strings.HasSuffix(r.URL.Path, "/"+key) {
+					fake.serveHTTP(w, r)
+					return
+				}
+				data, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(data))
+				if r.Header.Get("If-None-Match") != "*" || len(data) == 0 {
+					t.Error("expected a conditional create with a nonempty body")
+				}
+				if attempts.Load() == 0 {
+					body = data
+				}
+				n := attempts.Add(1)
+				if n > 1 {
+					if !bytes.Equal(data, body) || rechecks.Load() == 0 {
+						t.Error("retried with different content or without rechecking ownership")
+					}
+					if tc.mode != "sustained" {
+						fake.serveHTTP(w, r)
+						return
+					}
+				}
+				if tc.mode == "lost_response" {
+					recorded := httptest.NewRecorder()
+					fake.serveHTTP(recorded, r)
+					if recorded.Code != http.StatusOK {
+						t.Errorf("stage successful page: %d", recorded.Code)
+					}
+				}
+				if tc.mode == "long_retry" {
+					w.Header().Set("Retry-After", "30")
+				}
+				writeFakeS3Error(w, http.StatusServiceUnavailable, "SlowDown", "busy")
+			}))
+			defer proxy.Close()
+			objects := fake.newStore(t, func(c *S3Config) { c.Endpoint = proxy.URL; c.DisableIndexOptimizations = tc.mode == "disabled" })
+			store := NewTenantStore(objects, "test")
+			defer store.StopBackground()
+			leaseKey = store.writerLeaseKey(tenant)
+			bound, err := store.acquireAndBindWriterFence(ctx, tenant)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.mode == "unbound" {
+				bound = ctx
+			}
+			page := workspaceTestPage(4, false)
+			meta, err := store.putParquetEntityPageObject(bound, key, tenant, page, false)
+			if attempts.Load() != tc.attempts || (err == nil) != tc.stored || (tc.stored && (!meta.Exists || meta.ETag == "")) {
+				t.Fatalf("attempts=%d, ownership checks=%d, meta=%+v, err=%v", attempts.Load(), rechecks.Load(), meta, err)
+			}
+			if tc.mode == "lost_lease" && !errors.Is(err, ErrLeaseHeld) {
+				t.Fatalf("lease loss: %v", err)
+			}
+		})
+	}
+}
+
+func TestS3ReaderCatalogAfterManifestHintEviction(t *testing.T) {
+	const tenant = "tenant-a"
+	ctx := t.Context()
+	fake := newFakeS3Server(t, "graphdb", false)
+	objects := fake.newStore(t)
+	reader := NewTenantStoreWithOptions(objects, "test", TenantStoreOptions{ReadOnly: true})
+	defer reader.StopBackground()
+	reader.LifecycleCacheTTL = time.Hour
+	check := func(id string, count int) {
+		t.Helper()
+		data, err := marshalParquetManifest(ctx, Manifest{TenantID: tenant, Version: 1, HeadCommitID: id, WriterFence: "writer", WriterFenceEpoch: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := objects.Put(ctx, reader.manifestKey(tenant), data); err != nil {
+			t.Fatal(err)
+		}
+		c := IndexCatalog{TenantID: tenant, Version: 1}
+		if count > 0 {
+			c.Indexes = []IndexSpec{{Name: "host.name", Kind: "host", Field: "name", Type: "string", Status: "ready"}}
+		}
+		putIndexCatalogCacheFixture(t, ctx, reader, objects, c)
+		request := WithQueryReadMemo(ctx)
+		m, err := reader.QueryManifest(request, tenant)
+		if err != nil || m.Version != 1 {
+			t.Fatalf("read head %q: %+v %v", id, m, err)
+		}
+		got, err := reader.QueryCatalog(request, tenant, m.Version)
+		if err != nil || got.Version != 1 || len(got.Indexes) != count {
+			t.Fatalf("read head %q with catalog %+v, %v", id, got, err)
+		}
+	}
+	check("prior", 0)
+	// Simulate bounded hint eviction by another tenant. The graph was
+	// never opened, so only the stale catalog survives an offline restore.
+	for i := range reader.manifestVersions.slots {
+		reader.manifestVersions.slots[i].Store(nil)
+	}
+	check("replacement", 1)
+}
+
+func TestS3ReaderReusesAbsentCatalogsUntilRevalidation(t *testing.T) {
+	ctx := t.Context()
+	const tenant = "tenant-a"
+	fake := newFakeS3Server(t, "graphdb", false)
+	var indexes, snapshots atomic.Int64
+	var failSnapshot atomic.Bool
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/catalog.parquet") {
+			if strings.Contains(r.URL.Path, "/indexes/") {
+				indexes.Add(1)
+			} else if strings.Contains(r.URL.Path, "/snapshots/") {
+				snapshots.Add(1)
+				if failSnapshot.Swap(false) {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+			}
+		}
+		fake.serveHTTP(w, r)
+	}))
+	defer proxy.Close()
+	objects := fake.newStore(t, func(c *S3Config) { c.Endpoint = proxy.URL })
+	writer := NewTenantStore(objects, "test")
+	defer writer.StopBackground()
+	reader := NewTenantStoreWithOptions(objects, "test", TenantStoreOptions{ReadOnly: true})
+	reader.LifecycleCacheTTL = time.Minute
+	defer reader.StopBackground()
+	commit := func(id string) int64 {
+		t.Helper()
+		m, err := writer.Commit(ctx, tenant, graph.Mutations{UpsertEntities: []graph.Entity{{ID: id, Kind: "host"}}}, CommitOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m.Version
+	}
+	check := func(version int64, want bool) {
+		t.Helper()
+		r := WithQueryReadMemo(ctx)
+		m, err := reader.QueryManifest(r, tenant)
+		if err != nil || m.Version != version {
+			t.Fatalf("version=%d, want %d, err=%v", m.Version, version, err)
+		}
+		_, v, ok := reader.QueryOptions(r, tenant, version, false)
+		if ok != want || ok && v != version {
+			t.Fatalf("query options version=%d ok=%v, want v%d ok=%v", v, ok, version, want)
+		}
+	}
+	v := commit("host:one")
+	indexes.Store(0)
+	snapshots.Store(0)
+	for range 4 {
+		check(v, false)
+	}
+	if i, s := indexes.Load(), snapshots.Load(); i != 1 || s != 1 {
+		t.Errorf("unindexed v%d: index GETs=%d, snapshot GETs=%d, want one each", v, i, s)
+	}
+	v = commit("host:two")
+	snapshots.Store(0)
+	for range 2 {
+		check(v, false)
+	}
+	if s := snapshots.Load(); s != 1 {
+		t.Errorf("new version: %d snapshot GETs, want one", s)
+	}
+	v = commit("host:three")
+	snapshots.Store(0)
+	failSnapshot.Store(true)
+	for range 3 {
+		check(v, false)
+	}
+	if s := snapshots.Load(); s != 2 {
+		t.Errorf("failed snapshot read must not hide the next probe: got %d GETs, want 2", s)
+	}
+	if _, err := writer.RebuildIndexes(ctx, tenant); err != nil {
+		t.Fatal(err)
+	}
+	reader.InvalidateTenantCaches(tenant)
+	check(v, true)
+}
+
+func TestS3ReaderGraphUsesQueryHead(t *testing.T) {
+	ctx := t.Context()
+	const tenant = "tenant-a"
+	fake := newFakeS3Server(t, "graphdb", false)
+	var reads atomic.Int64
+	var delayNext atomic.Bool
+	observed, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/manifest.parquet") {
+			reads.Add(1)
+			if delayNext.Swap(false) {
+				saved := httptest.NewRecorder()
+				fake.serveHTTP(saved, r)
+				if saved.Code != http.StatusNotModified {
+					t.Errorf("delayed probe expected 304, got %d", saved.Code)
+				}
+				close(observed)
+				select {
+				case <-resume:
+					w.WriteHeader(saved.Code)
+				case <-r.Context().Done():
+				}
+				return
+			}
+		}
+		fake.serveHTTP(w, r)
+	}))
+	defer proxy.Close()
+	objects := fake.newStore(t, func(c *S3Config) { c.Endpoint = proxy.URL })
+	writer := NewTenantStore(objects, "test")
+	defer writer.StopBackground()
+	commit := func(value string) {
+		t.Helper()
+		if _, err := writer.Commit(ctx, tenant, graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:1", Kind: "host", Fields: graph.Fields{"value": value}}}}, CommitOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit("one")
+	key := writer.manifestKey(tenant)
+	reader := NewTenantStoreWithOptions(objects, "test", TenantStoreOptions{ReadOnly: true})
+	defer reader.StopBackground()
+	cache := NewReaderCache(reader, time.Minute)
+	defer cache.Close()
+	check := func(phase, want string, expected, wantReads int64) {
+		t.Helper()
+		reads.Store(0)
+		r := WithQueryReadMemo(ctx)
+		m, err := reader.QueryManifest(r, tenant)
+		if err != nil || m.Version != expected {
+			t.Fatalf("%s: version %d, %v", phase, m.Version, err)
+		}
+		g, h, err := cache.LoadAtLeast(r, tenant, expected)
+		if err != nil {
+			t.Fatalf("%s: load: %v", phase, err)
+		}
+		if value := g.Entities.At("host:1").Fields["value"]; h.Version != expected || value != want {
+			t.Fatalf("%s: got value %v v%d, want %q v%d", phase, value, h.Version, want, expected)
+		}
+		if n := reads.Load(); n != wantReads {
+			t.Errorf("%s: manifest GETs %d, want %d", phase, n, wantReads)
+		}
+	}
+	check("cold", "one", 1, 1)
+	cache.expirePublishedView(tenant)
+	check("revalidate", "one", 1, 1)
+	cache.Invalidate(tenant)
+	check("evicted", "one", 1, 2)
+
+	// A 304 has no commit references. The full read for the snapshot
+	// fallback should also supply the graph, even if the caller modifies
+	// its copy of the returned manifest.
+	cache.Invalidate(tenant)
+	reads.Store(0)
+	view := WithQueryReadMemo(ctx)
+	if _, err := reader.QueryManifest(view, tenant); err != nil {
+		t.Fatal(err)
+	}
+	_, body, err := reader.CurrentShardedSnapshotCatalog(view, tenant)
+	if !errors.Is(err, ErrNotFound) || body.Version != 1 {
+		t.Fatalf("snapshot lookup v%d: %v", body.Version, err)
+	}
+	clear(body.CommitKeys)
+	clear(body.CommitSegments)
+	resolved, _, err := cache.LoadAtLeast(view, tenant, 1)
+	if err != nil || resolved.Entities.At("host:1").Fields["value"] != "one" {
+		t.Fatalf("load after snapshot lookup: %v", err)
+	}
+	if n := reads.Load(); n != 2 {
+		t.Errorf("304 and snapshot fallback: %d manifest GETs, want 2", n)
+	}
+
+	// Delay the old validator response until another request has loaded
+	// the next graph. Normal publication must not evict that graph as
+	// though the head had been restored to an older version.
+	defer release()
+	delayNext.Store(true)
+	late := make(chan error, 1)
+	go func() {
+		_, err := reader.CurrentVersion(ctx, tenant)
+		late <- err
+	}()
+	select {
+	case <-observed:
+	case err := <-late:
+		t.Fatalf("earlier probe did not reach the store: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiting for earlier manifest response")
+	}
+	commit("two")
+	check("advanced", "two", 2, 1)
+	release()
+	if err := <-late; err != nil {
+		t.Fatal(err)
+	}
+	check("after delayed confirmation", "two", 2, 1)
+
+	// A query observation must not outlive a local invalidation.
+	original, err := objects.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := WithQueryReadMemo(ctx)
+	if _, err := reader.QueryManifest(old, tenant); err != nil {
+		t.Fatal(err)
+	}
+	commit("three")
+	previous, err := objects.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.Invalidate(tenant)
+	g, m, err := cache.LoadAtLeast(old, tenant, 2)
+	if err != nil || m.Version != 3 || g.Entities.At("host:1").Fields["value"] != "three" {
+		t.Fatalf("invalidated read: %+v, %v", m, err)
+	}
+	check("published", "three", 3, 1)
+	// Simulate an offline restore followed by a different commit that
+	// reaches the very same version while the reader still has a hot graph.
+	if err := objects.Put(ctx, key, original); err != nil {
+		t.Fatal(err)
+	}
+	writer.deleteWriteCache(tenant)
+	commit("replacement")
+	check("replaced", "replacement", 3, 2)
+	check("stable", "replacement", 3, 1)
+
+	// A graph loaded outside QueryManifest can have a different lineage
+	// from the remembered ETag even when the validator returns 304.
+	replacement, err := objects.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := objects.Put(ctx, key, previous); err != nil {
+		t.Fatal(err)
+	}
+	cache.Invalidate(tenant)
+	g, _, err = cache.LoadAtLeast(ctx, tenant, 3)
+	if err != nil || g.Entities.At("host:1").Fields["value"] != "three" {
+		t.Fatalf("alternate read: %v", err)
+	}
+	if err := objects.Put(ctx, key, replacement); err != nil {
+		t.Fatal(err)
+	}
+	check("conditional after alternate read", "replacement", 3, 2)
+	if err := objects.Put(ctx, key, original); err != nil {
+		t.Fatal(err)
+	}
+	check("regressed", "two", 2, 2)
+}
+
+func TestS3ReaderRevalidatesManifestVersion(t *testing.T) {
+	for _, mode := range []string{"supported", "unsupported", "ignored", "disabled", "forbidden", "mismatched"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			fake := newFakeS3Server(t, "graphdb", false)
+			var probes atomic.Int64
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.Header.Get("If-None-Match") != "" {
+					probes.Add(1)
+					switch mode {
+					case "unsupported":
+						writeFakeS3Error(w, http.StatusNotImplemented, "NotImplemented", "conditional GET")
+						return
+					case "ignored":
+						r.Header.Del("If-None-Match")
+					case "mismatched":
+						w.Header().Set("ETag", "\"different\"")
+						w.WriteHeader(http.StatusNotModified)
+						return
+					case "forbidden":
+						writeFakeS3Error(w, http.StatusForbidden, "AccessDenied", "read denied")
+						return
+					}
+				}
+				fake.serveHTTP(w, r)
+			}))
+			defer proxy.Close()
+			objects := fake.newStore(t, func(c *S3Config) { c.Endpoint = proxy.URL; c.DisableIndexOptimizations = mode == "disabled" })
+			observer := &tracingOperationObserver{}
+			metered := NewMeteredObjectStore(objects, nil, observer)
+			reader := NewTenantStoreWithOptions(NewReadProtectedObjectStore(metered, ReadProtectionConfig{Singleflight: true}), "test", TenantStoreOptions{ReadOnly: true})
+			defer reader.StopBackground()
+			key := reader.manifestKey("tenant-a")
+			write := func(tenant string, v int64) {
+				t.Helper()
+				data, err := marshalParquetManifest(ctx, Manifest{TenantID: tenant, Version: v, WriterFence: "writer", WriterFenceEpoch: 2})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := objects.Put(ctx, key, data); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check := func(want int64) {
+				t.Helper()
+				if v, err := reader.CurrentVersion(ctx, "tenant-a"); err != nil || v != want {
+					t.Fatalf("version %d, want %d, err %v", v, want, err)
+				}
+			}
+			write("tenant-a", 1)
+			fake.resetCounters()
+			check(1)
+			if mode == "forbidden" {
+				if _, err := reader.CurrentVersion(ctx, "tenant-a"); err == nil || fake.fullGetRequests.Load() != 1 {
+					t.Fatalf("failed revalidation served cached data: %v", err)
+				}
+				return
+			}
+			check(1)
+			check(1)
+			if !slices.Equal(observer.statuses, []string{"ok", "ok", "ok"}) {
+				t.Errorf("version validation recorded failures: %v", observer.statuses)
+			}
+			wantBody, wantProbe := int64(3), int64(2)
+			switch mode {
+			case "supported":
+				wantBody = 1
+			case "unsupported":
+				wantProbe = 1
+			case "disabled":
+				wantProbe = 0
+			}
+			if fake.fullGetRequests.Load() != wantBody || probes.Load() != wantProbe || fake.headRequests.Load() != 0 {
+				t.Errorf("full=%d conditional=%d head=%d, want %d/%d/0", fake.fullGetRequests.Load(), probes.Load(), fake.headRequests.Load(), wantBody, wantProbe)
+			}
+			write("tenant-a", 2)
+			check(2)
+			check(2)
+			if m, err := reader.CurrentManifest(ctx, "tenant-a"); err != nil || m.WriterFence != "writer" || m.Version != 2 {
+				t.Fatalf("full manifest %+v %v", m, err)
+			}
+			write("tenant-b", 3)
+			if _, err := reader.CurrentVersion(ctx, "tenant-a"); err == nil {
+				t.Fatal("used another tenant's manifest")
+			}
+			if err := objects.Delete(ctx, key); err != nil {
+				t.Fatal(err)
+			}
+			check(0)
+			write("tenant-a", 1)
+			check(1)
+		})
 	}
 }

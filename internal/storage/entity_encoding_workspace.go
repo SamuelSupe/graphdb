@@ -148,14 +148,19 @@ func workspaceSortedKeys[V any](w *entityEncodingWorkspace, values map[string]V)
 	return w.keys
 }
 
-func (w *entityEncodingWorkspace) entityRows(entity graph.Entity) ([]entityPageRow, error) {
-	clear(w.rows)
+func entityPageRowCount(entity graph.Entity) int {
 	rowCount := len(entity.Fields) + len(entity.FieldSources) + len(entity.Identity) + len(entity.Sources) + len(entity.MergedFrom)
 	if entity.ExistenceSource != nil {
 		rowCount++
 	}
-	if cap(w.rows) < max(1, rowCount) {
-		w.rows = make([]entityPageRow, 0, max(1, rowCount))
+	return max(1, rowCount)
+}
+
+func (w *entityEncodingWorkspace) entityRows(entity graph.Entity) ([]entityPageRow, error) {
+	clear(w.rows)
+	rowCount := entityPageRowCount(entity)
+	if cap(w.rows) < rowCount {
+		w.rows = make([]entityPageRow, 0, rowCount)
 	} else {
 		w.rows = w.rows[:0]
 	}

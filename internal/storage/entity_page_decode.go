@@ -89,8 +89,9 @@ func (g *entityPageDecodeGroup) do(ctx context.Context, key string, fn func() (E
 // object/candidate scan can be request-local, but decoding a full logical page
 // is independent of the query's kind, fields and cursor. Returned pages are
 // immutable; public/read results must retain their existing defensive copies.
-func (s *TenantStore) decodeAndCacheEntityPage(ctx context.Context, tenantID string, version int64, spec EntityPageSpec, data []byte, meta ObjectMeta) (EntityPageData, error) {
-	key := firstIndexObjectKey(spec.Objects, "page", s.parquetEntityPageVersionKey(tenantID, version, spec.Shard))
+func (s *TenantStore) decodeAndCacheEntityPage(ctx context.Context, tenantID string, version int64, spec EntityPageSpec, object entityPageBytes) (EntityPageData, error) {
+	data, meta := object.data, object.meta
+	key := s.entityPageObjectKey(tenantID, version, spec)
 	flightKey := ""
 	if spec.ContentHash != "" && spec.SchemaHash != "" && meta.ETag != "" {
 		// Keep requested versions separate in flight: validation against an older
@@ -131,8 +132,10 @@ func (s *TenantStore) decodeAndCacheEntityPage(ctx context.Context, tenantID str
 		page.logicalContentHash = entityPageContentHash(page)
 		endStorageSpan(validationSpan, nil)
 		if entityPageReadable(page, tenantID, version, spec) {
-			s.putCachedIndexObject("entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash, data, meta)
-			s.putOwnedCachedEntityPage(tenantID, version, key, spec.ContentHash, spec.SchemaHash, page, meta.ETag)
+			object.fill.publish(func() {
+				s.putCachedIndexObject("entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash, data, meta)
+				s.putOwnedCachedEntityPage(tenantID, version, key, spec.ContentHash, spec.SchemaHash, page, meta.ETag)
+			})
 		}
 		return page, nil
 	})

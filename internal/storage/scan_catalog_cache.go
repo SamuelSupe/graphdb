@@ -13,7 +13,7 @@ type compiledScanCatalog struct {
 	bytes        int64
 	contentHash  string
 	entityShards []string
-	entitySpecs  map[string]EntityPageSpec
+	entitySpecs  map[string]*compiledEntitySpec
 	edgeTargets  []edgeShardTarget
 	edgeSpecs    map[string]EdgeShard
 }
@@ -36,7 +36,7 @@ func (s *TenantStore) compiledScanCatalog(tenantID string, catalog IndexCatalog,
 	}
 	compiled := &compiledScanCatalog{
 		contentHash: contentHash,
-		entitySpecs: entityPageSpecMap(catalog),
+		entitySpecs: make(map[string]*compiledEntitySpec, len(catalog.EntityPages)),
 		edgeSpecs:   edgeShardSpecMap(catalog),
 	}
 	compiled.entityShards = make([]string, 0, len(catalog.EntityPages))
@@ -50,7 +50,9 @@ func (s *TenantStore) compiledScanCatalog(tenantID string, catalog IndexCatalog,
 			}
 		}
 		page.Objects = cacheIndexRanges(page.Objects)
-		compiled.entitySpecs[page.Shard] = page
+		route, routeBytes := s.compileEntitySpec(tenantID, catalog.Version, page)
+		compiled.entitySpecs[page.Shard] = route
+		compiled.bytes += routeBytes
 		compiled.bytes += 256 + int64(len(page.Shard)) + rangeReferenceBytes(page.Objects)
 		compiled.entityShards = append(compiled.entityShards, page.Shard)
 	}
@@ -122,6 +124,13 @@ func (s *TenantStore) getCompiledScanCatalog(key string) (*compiledScanCatalog, 
 
 func compiledScanCatalogKey(tenantID string, version int64, contentHash string) string {
 	return tenantID + "\x00" + strconv.FormatInt(version, 10) + "\x00" + contentHash
+}
+
+func (catalog *compiledScanCatalog) entitySpec(shard string) (EntityPageSpec, bool) {
+	if page := catalog.entitySpecs[shard]; page != nil {
+		return page.EntityPageSpec, true
+	}
+	return EntityPageSpec{}, false
 }
 
 func (catalog *compiledScanCatalog) entityTargets(requested string) []string {

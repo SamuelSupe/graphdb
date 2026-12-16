@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 )
+
+const ingestMetadataConcurrency = 8
 
 func (s *TenantStore) saveIngestBatchResultMetadata(
 	ctx context.Context,
@@ -21,9 +24,15 @@ func (s *TenantStore) saveIngestBatchResultMetadataWithFailures(
 	candidates []*ingestBatchCandidate,
 	saveFailures bool,
 ) error {
-	type collectorKey struct {
-		source      string
-		collectorID string
+	unlock, err := s.lockReceiptPublication(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if s.s3IngestOptimizations && s.coordStore() == nil {
+		if bound, ok := s.writerFenceFromContext(ctx, tenantID); ok && independentCollectorReceipts(candidates) {
+			return s.saveCollectorReceipts(ctx, tenantID, bound.fence, candidates)
+		}
 	}
 	type collectorMetadataGroup struct {
 		updates       []ingestCollectorStatusUpdate
@@ -31,9 +40,20 @@ func (s *TenantStore) saveIngestBatchResultMetadataWithFailures(
 		recordsMu     sync.Mutex
 		recordsFailed bool
 	}
-	collectorOrder := make([]collectorKey, 0)
-	collectorGroups := make(map[collectorKey]*collectorMetadataGroup)
-	finished := mutationTime(ctx)
+	collectorOrder := make([]ingestCollectorKey, 0)
+	collectorGroups := make(map[ingestCollectorKey]*collectorMetadataGroup)
+	now := mutationTime(ctx)
+	// All members originally shared a finish time. A repaired receipt
+	// must not sort after its newer siblings in a cold history scan.
+	var cohortTimes map[string]time.Time
+	for _, c := range candidates {
+		if c.recoveredReceipt != nil && !c.recoveredReceipt.IsZero() {
+			if cohortTimes == nil {
+				cohortTimes = make(map[string]time.Time)
+			}
+			cohortTimes[c.preparedPlan.FlushID] = *c.recoveredReceipt
+		}
+	}
 
 	recordJobs := make([]func() error, 0, len(candidates))
 	for _, candidate := range candidates {
@@ -41,12 +61,34 @@ func (s *TenantStore) saveIngestBatchResultMetadataWithFailures(
 			continue
 		}
 		candidate := candidate
-		key := collectorKey{source: candidate.request.Source, collectorID: candidate.request.CollectorID}
+		key := collectorFor(candidate.request)
 		group := collectorGroups[key]
 		if group == nil {
 			group = &collectorMetadataGroup{}
 			collectorGroups[key] = group
 			collectorOrder = append(collectorOrder, key)
+		}
+		started, finished := candidate.started, now
+		recovering := candidate.recoveredReceipt != nil
+		if plan := candidate.preparedPlan; plan != nil {
+			if original, ok := cohortTimes[plan.FlushID]; ok {
+				finished = original
+				recovering = plan.Commit != nil
+				if !plan.StartedAt.IsZero() {
+					started = plan.StartedAt
+				}
+			}
+		}
+		stored := candidate.recoveredReceipt != nil
+		if stored {
+			finished = *candidate.recoveredReceipt
+		}
+		group.updates = append(group.updates, ingestCollectorStatusUpdate{
+			request: candidate.request, result: candidate.result,
+			started: started, finished: finished, alreadyStored: stored, recovering: recovering,
+		})
+		if stored {
+			continue
 		}
 		group.records.Add(1)
 		recordJobs = append(recordJobs, func() error {
@@ -61,7 +103,7 @@ func (s *TenantStore) saveIngestBatchResultMetadataWithFailures(
 			}
 			stored, err := s.saveIngestBatchRecord(ctx, tenantID, IngestBatchRecord{
 				Request: candidate.request, Result: candidate.result,
-				StartedAt: candidate.started, FinishedAt: finished, ReplicatedReceipt: receipt,
+				StartedAt: started, FinishedAt: finished, ReplicatedReceipt: receipt,
 			})
 			if err != nil {
 				result = errors.Join(result, fmt.Errorf("save ingest batch: %w", err))
@@ -78,10 +120,6 @@ func (s *TenantStore) saveIngestBatchResultMetadataWithFailures(
 				group.recordsMu.Unlock()
 			}
 			return result
-		})
-		group.updates = append(group.updates, ingestCollectorStatusUpdate{
-			request: candidate.request, result: candidate.result,
-			started: candidate.started, finished: finished,
 		})
 	}
 	jobs := append(make([]func() error, 0, len(recordJobs)+len(collectorOrder)), recordJobs...)
@@ -105,10 +143,13 @@ func (s *TenantStore) saveIngestBatchResultMetadataWithFailures(
 }
 
 func runIngestMetadataJobs(jobs []func() error) error {
-	if len(jobs) == 0 {
+	switch len(jobs) {
+	case 0:
 		return nil
+	case 1:
+		return jobs[0]()
 	}
-	workerCount := min(len(jobs), 8)
+	workerCount := min(len(jobs), ingestMetadataConcurrency)
 	jobCh := make(chan func() error)
 	errCh := make(chan error, len(jobs))
 	var workers sync.WaitGroup

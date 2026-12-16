@@ -197,7 +197,7 @@ func (s *TenantStore) putIngestAttempt(
 			}
 		}
 		if data == nil {
-			data, err = marshalParquetIngestRecord(ctx, record)
+			data, err = encodeIngestReceipt(ctx, record, s.s3IngestOptimizations)
 			if err != nil {
 				return fmt.Errorf("encode ingest attempt: %w", err)
 			}

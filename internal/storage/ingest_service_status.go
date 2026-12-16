@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -105,7 +106,28 @@ func (s *IngestService) Wait(ctx context.Context, acceptance IngestAcceptance) (
 func (s *IngestService) Status(ctx context.Context, tenantID string, source string, collectorID string, batchID string) (IngestBatchStatus, error) {
 	key := ingestStatusKey(tenantID, source, collectorID, batchID)
 	s.mu.Lock()
+	// Polls racing the final group PUT can share its completion. Never
+	// force a flush or infer a terminal status from an in-flight append.
+	// On timeout return the ordinary pending view. After completion fall
+	// through to durable receipt and failure ordering, including replays.
+	if p := s.activeByStatus[key]; p != nil && p.finalizing && p.state == IngestStatePrepared {
+		s.mu.Unlock()
+		const window = 50 * time.Millisecond
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > window {
+			timer := time.NewTimer(window)
+			select {
+			case <-p.done:
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return IngestBatchStatus{}, ctx.Err()
+			}
+			timer.Stop()
+		}
+		s.mu.Lock()
+	}
 	if pending := s.activeByStatus[key]; pending != nil {
+		pending.statusRequested = true
 		status := statusFromPending(pending, s.config.OwnerID, s.config.WAL.Durability)
 		if s.config.Observer != nil {
 			s.config.Observer.RecordIngestQueueCache("hit")
@@ -117,13 +139,13 @@ func (s *IngestService) Status(ctx context.Context, tenantID string, source stri
 	var record IngestBatchRecord
 	err := ErrNotFound
 	if ValidateIngestStorageIdentifiers(IngestRequest{Source: source, CollectorID: collectorID, BatchID: batchID}) == nil {
-		record, err = s.store.GetIngestBatch(ctx, tenantID, source, collectorID, batchID)
+		record, err = s.batchForStatus(ctx, tenantID, source, collectorID, batchID)
 	}
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return IngestBatchStatus{}, err
 	}
 	failureStore, durableFailures := s.store.(ingestAttemptFailureStore)
-	if durableFailures {
+	if durableFailures && (err != nil || record.Result.Failed != 0 || !s.noAttemptFailures(ctx, tenantID, source, record.StartedAt, false)) {
 		failure, failureErr := failureStore.GetIngestAttemptFailure(
 			ctx, s.config.OwnerID, tenantID, source, collectorID, batchID,
 		)

@@ -8,33 +8,25 @@ import (
 )
 
 func marshalParquetCommitSegment(ctx context.Context, tenantID string, items []commitSegmentItem) ([]byte, error) {
-	parquetItems := make([]parquetCommitTableItem, 0, len(items))
-	for _, item := range items {
-		parquetItems = append(parquetItems, parquetCommitTableItem{Key: item.Key, Commit: item.Commit})
-	}
-	return codec.MarshalCommitItems(ctx, tenantID, parquetItems)
+	return encodeParquetCommitSegment(ctx, tenantID, items, true, false)
 }
 
-func marshalNormalizedParquetCommitSegment(
-	ctx context.Context,
-	tenantID string,
-	items []commitSegmentItem,
-) ([]byte, error) {
-	parquetItems := make([]parquetCommitTableItem, 0, len(items))
-	for _, item := range items {
-		hash, err := codec.CommitPayloadHash(item.Commit)
-		if err != nil {
-			return nil, err
+func encodeParquetCommitSegment(ctx context.Context, tenantID string, items []commitSegmentItem, normalize, compact bool) ([]byte, error) {
+	parquetItems := make([]parquetCommitTableItem, len(items))
+	for i, item := range items {
+		parquetItems[i] = parquetCommitTableItem{Key: item.Key, Commit: item.Commit}
+		if !normalize {
+			hash, err := codec.CommitPayloadHash(item.Commit)
+			if err != nil {
+				return nil, err
+			}
+			parquetItems[i].ContentHash = hash
 		}
-		parquetItems = append(parquetItems, parquetCommitTableItem{
-			Key:         item.Key,
-			Commit:      item.Commit,
-			ContentHash: hash,
-		})
 	}
-	return codec.MarshalNormalizedCommitItems(
-		ctx, tenantID, parquetItems,
-	)
+	if normalize {
+		return codec.MarshalCommitItems(ctx, tenantID, parquetItems, compact)
+	}
+	return codec.MarshalNormalizedCommitItems(ctx, tenantID, parquetItems, compact)
 }
 
 func decodeParquetCommitSegmentObject(ctx context.Context, data []byte, tenantID string, ref CommitSegmentRef) (storedCommitSegment, []commitSegmentItem, error) {

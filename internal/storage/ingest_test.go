@@ -315,6 +315,38 @@ func TestIngestCollectorStatusCanBeDerivedWhenMaterializationDisabled(t *testing
 	}
 }
 
+func TestReaderCollectorStatusObservesWriterWithoutMigratingHistory(t *testing.T) {
+	ctx := t.Context()
+	objects := NewMemoryStore()
+	writer := NewTenantStore(objects, "test")
+	writer.MaterializeCollectorStatus = false
+	reader := NewTenantStore(objects, "test")
+	reader.ReadOnly = true
+	reader.MaterializeCollectorStatus = true
+	defer writer.ShutdownTasks(ctx)
+	defer reader.ShutdownTasks(ctx)
+	const tenant = "tenant-a"
+	key := reader.collectorStatusKey(tenant, "agent", "collector-a")
+	for n := 1; n <= 3; n++ {
+		if n == 3 {
+			writer.MaterializeCollectorStatus = true
+		}
+		req := ingestEntityRequest(fmt.Sprintf("batch-%d", n), fmt.Sprintf("host:%d", n))
+		if _, err := writer.Ingest(ctx, tenant, req); err != nil {
+			t.Fatal(err)
+		}
+		status, err := reader.GetCollectorStatus(ctx, tenant, req.Source, req.CollectorID)
+		if err != nil || status.LastBatchID != req.BatchID || status.AppliedTotal != n {
+			t.Fatalf("reader after batch %d: %+v, err=%v", n, status, err)
+		}
+		if n < 3 {
+			if _, err := objects.Get(ctx, key); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("reader created a collector checkpoint during ingest: %v", err)
+			}
+		}
+	}
+}
+
 func TestCollectorStatusMaterializationMigratesDisabledHistoryOnce(t *testing.T) {
 	ctx := context.Background()
 	objects := NewMemoryStore()

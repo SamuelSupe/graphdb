@@ -17,16 +17,45 @@ type ReadProtectedObjectStore struct {
 	singleflight bool
 
 	mu    sync.Mutex
-	reads map[string]*readObjectCall
+	reads map[protectedReadKey]*readObjectCall
+}
+
+type protectedReadKey struct {
+	key  string
+	head bool
+}
+
+type indexRevalidationKey struct{}
+type indexRevalidation struct {
+	key   string
+	share bool
+}
+
+func revalidatingIndex(ctx context.Context) indexRevalidation {
+	if ctx == nil {
+		return indexRevalidation{}
+	}
+	v, _ := ctx.Value(indexRevalidationKey{}).(indexRevalidation)
+	return v
+}
+
+// Only an expiring immutable index entry can join a HEAD. A lease, manifest,
+// GC decision or explicit health check always gets its own observation.
+func (s *TenantStore) revalidateIndexMeta(ctx context.Context, key string) (ObjectMeta, error) {
+	if ctx != nil && isImmutableDataPlaneKey(key) {
+		ctx = context.WithValue(ctx, indexRevalidationKey{}, indexRevalidation{key: key, share: s.s3IndexOptimizations})
+	}
+	return objectMeta(ctx, s.Objects, key)
 }
 
 type readObjectCall struct {
-	done     chan struct{}
-	data     []byte
-	meta     ObjectMeta
-	err      error
-	canceled bool
-	joined   bool
+	condition string
+	done      chan struct{}
+	data      []byte
+	meta      ObjectMeta
+	err       error
+	canceled  bool
+	joined    bool
 }
 
 func NewReadProtectedObjectStore(inner ObjectStore, config ReadProtectionConfig) *ReadProtectedObjectStore {
@@ -35,30 +64,27 @@ func NewReadProtectedObjectStore(inner ObjectStore, config ReadProtectionConfig)
 		store.limit = make(chan struct{}, config.MaxConcurrent)
 	}
 	if config.Singleflight {
-		store.reads = map[string]*readObjectCall{}
+		store.reads = map[protectedReadKey]*readObjectCall{}
 	}
 	return store
 }
 
 func (s *ReadProtectedObjectStore) Get(ctx context.Context, key string) ([]byte, error) {
-	data, _, err := s.getWithMeta(ctx, key)
+	data, _, err := s.read(ctx, protectedReadKey{key: key})
 	return data, err
 }
 
 func (s *ReadProtectedObjectStore) GetWithMeta(ctx context.Context, key string) ([]byte, ObjectMeta, error) {
-	return s.getWithMeta(ctx, key)
+	return s.read(ctx, protectedReadKey{key: key})
 }
 
 func (s *ReadProtectedObjectStore) Head(ctx context.Context, key string) (ObjectMeta, error) {
-	release, err := s.acquireRead(ctx)
-	if err != nil {
-		return ObjectMeta{Key: key}, err
+	req := protectedReadKey{key: key, head: true}
+	if check := revalidatingIndex(ctx); s.singleflight && check.share && check.key == key {
+		_, meta, err := s.read(ctx, req)
+		return meta, err
 	}
-	defer release()
-	if head, ok := s.Inner.(objectHeadStore); ok {
-		return head.Head(ctx, key)
-	}
-	_, meta, err := s.Inner.GetWithMeta(ctx, key)
+	_, meta, err := s.loadWithMeta(ctx, req)
 	return meta, err
 }
 
@@ -95,14 +121,14 @@ func (s *ReadProtectedObjectStore) List(ctx context.Context, prefix string) ([]O
 	return s.Inner.List(ctx, prefix)
 }
 
-func (s *ReadProtectedObjectStore) getWithMeta(ctx context.Context, key string) ([]byte, ObjectMeta, error) {
+func (s *ReadProtectedObjectStore) read(ctx context.Context, req protectedReadKey) ([]byte, ObjectMeta, error) {
 	if !s.singleflight {
-		return s.loadWithMeta(ctx, key)
+		return s.loadWithMeta(ctx, req)
 	}
 	for {
-		call, owner, err := s.beginRead(ctx, key)
+		call, owner, err := s.beginRead(ctx, req)
 		if err != nil {
-			return nil, ObjectMeta{Key: key}, err
+			return nil, ObjectMeta{Key: req.key}, err
 		}
 		if !owner {
 			select {
@@ -112,24 +138,24 @@ func (s *ReadProtectedObjectStore) getWithMeta(ctx context.Context, key string) 
 				}
 				return cloneReadCall(call)
 			case <-ctx.Done():
-				return nil, ObjectMeta{Key: key}, ctx.Err()
+				return nil, ObjectMeta{Key: req.key}, ctx.Err()
 			}
 		}
-		return s.runReadOwner(ctx, key, call)
+		return s.runReadOwner(ctx, req, call)
 	}
 }
 
-func (s *ReadProtectedObjectStore) runReadOwner(ctx context.Context, key string, call *readObjectCall) ([]byte, ObjectMeta, error) {
+func (s *ReadProtectedObjectStore) runReadOwner(ctx context.Context, req protectedReadKey, call *readObjectCall) ([]byte, ObjectMeta, error) {
 	finished := false
 	defer func() {
 		if !finished {
 			call.err = errors.New("object read aborted")
-			s.finishRead(key, call)
+			s.finishRead(req, call)
 		}
 	}()
-	call.data, call.meta, call.err = s.loadWithMeta(ctx, key)
+	call.data, call.meta, call.err = s.loadWithMeta(ctx, req)
 	call.canceled = loadCanceledByContext(ctx, call.err)
-	unique := s.finishRead(key, call)
+	unique := s.finishRead(req, call)
 	finished = true
 	if unique {
 		return call.data, call.meta, call.err
@@ -137,13 +163,17 @@ func (s *ReadProtectedObjectStore) runReadOwner(ctx context.Context, key string,
 	return cloneReadCall(call)
 }
 
-func (s *ReadProtectedObjectStore) loadWithMeta(ctx context.Context, key string) ([]byte, ObjectMeta, error) {
+func (s *ReadProtectedObjectStore) loadWithMeta(ctx context.Context, req protectedReadKey) ([]byte, ObjectMeta, error) {
 	release, err := s.acquireRead(ctx)
 	if err != nil {
-		return nil, ObjectMeta{Key: key}, err
+		return nil, ObjectMeta{Key: req.key}, err
 	}
 	defer release()
-	return s.Inner.GetWithMeta(ctx, key)
+	if req.head {
+		meta, err := objectMeta(ctx, s.Inner, req.key)
+		return nil, meta, err
+	}
+	return s.Inner.GetWithMeta(ctx, req.key)
 }
 
 func (s *ReadProtectedObjectStore) acquireRead(ctx context.Context) (func(), error) {
@@ -158,25 +188,28 @@ func (s *ReadProtectedObjectStore) acquireRead(ctx context.Context) (func(), err
 	}
 }
 
-func (s *ReadProtectedObjectStore) beginRead(ctx context.Context, key string) (*readObjectCall, bool, error) {
+func (s *ReadProtectedObjectStore) beginRead(ctx context.Context, req protectedReadKey) (*readObjectCall, bool, error) {
 	if err := objectContextErr(ctx); err != nil {
 		return nil, false, err
 	}
+	condition := manifestCondition(ctx, req.key)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if call := s.reads[key]; call != nil {
+	// A normal GET can satisfy a version probe. A conditional GET may
+	// have no body, and is shareable only with the same validator.
+	if call := s.reads[req]; call != nil && (call.condition == "" || call.condition == condition) {
 		call.joined = true
 		return call, false, nil
 	}
-	call := &readObjectCall{done: make(chan struct{})}
-	s.reads[key] = call
+	call := &readObjectCall{done: make(chan struct{}), condition: condition}
+	s.reads[req] = call
 	return call, true, nil
 }
 
-func (s *ReadProtectedObjectStore) finishRead(key string, call *readObjectCall) bool {
+func (s *ReadProtectedObjectStore) finishRead(req protectedReadKey, call *readObjectCall) bool {
 	s.mu.Lock()
-	if s.reads[key] == call {
-		delete(s.reads, key)
+	if s.reads[req] == call {
+		delete(s.reads, req)
 	}
 	unique := !call.joined
 	s.mu.Unlock()
@@ -193,6 +226,7 @@ func cloneReadCall(call *readObjectCall) ([]byte, ObjectMeta, error) {
 // callers retain their own result; finishRead cannot remove a newer call.
 func (s *ReadProtectedObjectStore) invalidateRead(key string) {
 	s.mu.Lock()
-	delete(s.reads, key)
+	delete(s.reads, protectedReadKey{key: key})
+	delete(s.reads, protectedReadKey{key: key, head: true})
 	s.mu.Unlock()
 }

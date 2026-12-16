@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"reflect"
 	"testing"
 	"time"
@@ -204,5 +205,32 @@ func TestFastJSONMatchesStdlibEncoding(t *testing.T) {
 				t.Fatalf("semantic mismatch:\nstd:  %s\nfast: %s", stdBuf.String(), string(enc.buf))
 			}
 		})
+	}
+}
+
+func TestFastJSONRepeatedAndChangingFieldSets(t *testing.T) {
+	now := time.Date(2026, 11, 12, 13, 14, 15, 16, time.UTC)
+	local := now.In(time.FixedZone("offset", 8*3600))
+	fields := []graph.Fields{
+		{"a": 0.0, "b": now, "c": map[string]any{"b": "nested", "d": []any{1, 2}}},
+		{"a": math.Copysign(0, -1), "b": local, "c": map[string]any{"a": nil, "b": false}},
+		{"a": .85, "b": time.Time{}, "d": local},
+		{"a": .85, "b": now, "c": []any{now, local, 0.0, math.Copysign(0, -1), .85}},
+	}
+	enc := getFastJSONEncoder()
+	defer putFastJSONEncoder(enc)
+	for _, m := range fields {
+		// Streaming snapshots reset the output without returning the encoder.
+		enc.buf = enc.buf[:0]
+		if err := enc.appendAnyMap(m); err != nil {
+			t.Fatal(err)
+		}
+		want, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(enc.buf, want) {
+			t.Fatalf("got %s, want %s", enc.buf, want)
+		}
 	}
 }

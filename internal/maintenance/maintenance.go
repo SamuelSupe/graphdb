@@ -445,7 +445,8 @@ func (s *Runner) maintainTenant(ctx context.Context, tenantID string, now time.T
 			s.auditError("backup_schedule_failed", tenantID, err, nil)
 		}
 	}
-	manifest = s.maybeAutoCompact(ctx, tenantID, manifest, config.Maintenance, report, &tenantReport)
+	compactConfig := s.Store.AutoCompactConfig(manifest, config)
+	manifest = s.maybeAutoCompact(ctx, tenantID, manifest, compactConfig, report, &tenantReport)
 	s.scheduleGC(ctx, tenantID, now, config.Maintenance, report, &tenantReport)
 	tenantReport.StorageFindings = s.storageLayoutFindings(ctx, tenantID, config.Maintenance, report)
 	s.RebuildIndexesIfNeeded(ctx, tenantID, config.Indexes, report, &tenantReport)
@@ -605,8 +606,7 @@ func (s *Runner) maybeRunGC(ctx context.Context, tenantID string, now time.Time,
 	defer release()
 	started := time.Now()
 	keepSnapshots := intValue(config.KeepSnapshots, 1)
-	gcReport, err := s.Store.RunGC(ctx, tenantID, storage.GCOptions{
-		UseReceiptHints:     true,
+	gcReport, err := s.Store.RunMaintenanceGC(ctx, tenantID, storage.GCOptions{
 		KeepSnapshots:       keepSnapshots,
 		DeadLetterMaxAge:    time.Duration(int64Value(config.DeadLetterMaxAgeSeconds, 0)) * time.Second,
 		TaskMaxAge:          time.Duration(int64Value(config.TaskMaxAgeSeconds, 0)) * time.Second,

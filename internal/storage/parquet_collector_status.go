@@ -27,22 +27,44 @@ const (
 	parquetCollectorStatusColumnFailedTotal
 )
 
+var collectorFileSchema = primitiveFileSchema(parquetCollectorStatusArrowSchema(), parquetio.NoStatsDataWriterProperties(), parquetio.PrimitiveArrowWriterProperties())
+
 func marshalParquetCollectorStatus(ctx context.Context, status CollectorStatus) ([]byte, error) {
 	return parquetio.WriteRecordTable(ctx, parquetCollectorStatusArrowSchema(), nil, true, func(builder *array.RecordBuilder) error {
-		builder.Field(parquetCollectorStatusColumnTenantID).(*array.StringBuilder).Append(status.TenantID)
-		builder.Field(parquetCollectorStatusColumnSource).(*array.StringBuilder).Append(status.Source)
-		builder.Field(parquetCollectorStatusColumnCollectorID).(*array.StringBuilder).Append(status.CollectorID)
-		builder.Field(parquetCollectorStatusColumnLastBatchID).(*array.StringBuilder).Append(status.LastBatchID)
-		builder.Field(parquetCollectorStatusColumnLastVersion).(*array.Int64Builder).Append(status.LastVersion)
-		builder.Field(parquetCollectorStatusColumnContentHash).(*array.StringBuilder).Append(collectorStatusContentHash(status))
-		builder.Field(parquetCollectorStatusColumnLastCursor).(*array.StringBuilder).Append(status.LastCursor)
-		builder.Field(parquetCollectorStatusColumnLastStartedAt).(*array.StringBuilder).Append(parquetio.FormatTime(status.LastStartedAt))
-		builder.Field(parquetCollectorStatusColumnLastFinishedAt).(*array.StringBuilder).Append(parquetio.FormatTime(status.LastFinishedAt))
-		builder.Field(parquetCollectorStatusColumnLastError).(*array.StringBuilder).Append(status.LastError)
-		builder.Field(parquetCollectorStatusColumnAppliedTotal).(*array.Int64Builder).Append(int64(status.AppliedTotal))
-		builder.Field(parquetCollectorStatusColumnFailedTotal).(*array.Int64Builder).Append(int64(status.FailedTotal))
+		appendCollectorStatus(builder, status)
 		return nil
 	})
+}
+
+func (s *TenantStore) encodeCollectorStatus(ctx context.Context, status CollectorStatus) ([]byte, error) {
+	if !s.s3IngestOptimizations {
+		return marshalParquetCollectorStatus(ctx, status)
+	}
+	if err := objectContextErr(ctx); err != nil {
+		return nil, err
+	}
+	schema := parquetCollectorStatusArrowSchema()
+	b := array.NewRecordBuilder(parquetio.PooledAllocator(), schema)
+	defer b.Release()
+	appendCollectorStatus(b, status)
+	batch := b.NewRecordBatch()
+	defer batch.Release()
+	return writeParquetRecordGroups(ctx, batch, parquetio.NoStatsDataWriterProperties(), collectorFileSchema, nil, 1)
+}
+
+func appendCollectorStatus(builder *array.RecordBuilder, status CollectorStatus) {
+	builder.Field(parquetCollectorStatusColumnTenantID).(*array.StringBuilder).Append(status.TenantID)
+	builder.Field(parquetCollectorStatusColumnSource).(*array.StringBuilder).Append(status.Source)
+	builder.Field(parquetCollectorStatusColumnCollectorID).(*array.StringBuilder).Append(status.CollectorID)
+	builder.Field(parquetCollectorStatusColumnLastBatchID).(*array.StringBuilder).Append(status.LastBatchID)
+	builder.Field(parquetCollectorStatusColumnLastVersion).(*array.Int64Builder).Append(status.LastVersion)
+	builder.Field(parquetCollectorStatusColumnContentHash).(*array.StringBuilder).Append(collectorStatusContentHash(status))
+	builder.Field(parquetCollectorStatusColumnLastCursor).(*array.StringBuilder).Append(status.LastCursor)
+	builder.Field(parquetCollectorStatusColumnLastStartedAt).(*array.StringBuilder).Append(parquetio.FormatTime(status.LastStartedAt))
+	builder.Field(parquetCollectorStatusColumnLastFinishedAt).(*array.StringBuilder).Append(parquetio.FormatTime(status.LastFinishedAt))
+	builder.Field(parquetCollectorStatusColumnLastError).(*array.StringBuilder).Append(status.LastError)
+	builder.Field(parquetCollectorStatusColumnAppliedTotal).(*array.Int64Builder).Append(int64(status.AppliedTotal))
+	builder.Field(parquetCollectorStatusColumnFailedTotal).(*array.Int64Builder).Append(int64(status.FailedTotal))
 }
 
 func decodeParquetCollectorStatus(ctx context.Context, data []byte) (CollectorStatus, error) {

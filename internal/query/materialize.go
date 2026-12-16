@@ -2,9 +2,41 @@ package query
 
 import (
 	"sort"
+	"sync"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
+
+// Indexed matches can sort thousands of candidates to return a short
+// page. Keep only reusable header space, never references into another
+// request's pages. Oversized batches are left to the garbage collector.
+type matchCandidateBuffer struct{ rows []graph.Entity }
+
+var matchCandidateBuffers sync.Pool
+
+func (b *budget) allocateMatchRows(n int) []graph.Entity {
+	if n > 2048 || b.matchRows != nil {
+		return make([]graph.Entity, n)
+	}
+	buf, _ := matchCandidateBuffers.Get().(*matchCandidateBuffer)
+	if buf == nil {
+		buf = &matchCandidateBuffer{}
+	}
+	if cap(buf.rows) < n {
+		buf.rows = make([]graph.Entity, n)
+	}
+	buf.rows = buf.rows[:n]
+	b.matchRows = buf
+	return buf.rows
+}
+
+func (b *budget) releaseMatchRows() {
+	if buf := b.matchRows; buf != nil {
+		clear(buf.rows)
+		b.matchRows = nil
+		matchCandidateBuffers.Put(buf)
+	}
+}
 
 func materializeEntity(g *graph.Graph, id string, request Request, budget *budget) (graph.Entity, bool, error) {
 	if entity, ok := g.GetEntity(id); ok {
@@ -16,6 +48,17 @@ func materializeEntity(g *graph.Graph, id string, request Request, budget *budge
 	return budget.entities.GetEntity(budget.ctx, id, materializeFieldsForBudget(request, budget))
 }
 
+func (b *budget) readOnlyMatchReader(request Request) ReadOnlyEntityBatchLookup {
+	if !b.borrowReadOnlyResults || request.Op != "match" || b.entityPredicate != nil {
+		return nil
+	}
+	reader, _ := b.entities.(interface {
+		EntityBatchLookup
+		ReadOnlyEntityBatchLookup
+	})
+	return reader
+}
+
 func materializeEntities(g *graph.Graph, ids []string, request Request, budget *budget) ([]graph.Entity, error) {
 	if budget != nil {
 		if err := budget.checkAdditionalCost(len(ids)); err != nil {
@@ -24,6 +67,19 @@ func materializeEntities(g *graph.Graph, ids []string, request Request, budget *
 	}
 	if lazyExecution(g, budget) {
 		if batch, ok := budget.entities.(EntityBatchLookup); ok {
+			// A sorted match can materialize thousands of candidates for a
+			// small page. Delay copies and projection until selection is done.
+			if reader := budget.readOnlyMatchReader(request); reader != nil {
+				rows := budget.allocateMatchRows(len(ids))
+				found, err := reader.BorrowEntities(budget.ctx, ids, rows)
+				if err != nil {
+					return nil, err
+				}
+				if !found {
+					return nil, ErrIndexUnavailable
+				}
+				return rows, nil
+			}
 			entities, ok, err := batch.GetEntities(budget.ctx, ids, materializeFieldsForBudget(request, budget))
 			if err != nil {
 				return nil, err

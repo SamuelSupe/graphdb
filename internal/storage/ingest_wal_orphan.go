@@ -38,7 +38,17 @@ func unwrapWriterObjectCache(objects ObjectStore) ObjectStore {
 	return objects
 }
 
+// Only periodic S3 discovery may reuse a recent list of stream names.
+// Every tick still reads each known lease. Neither ownership nor replay
+// decisions are cached. Expired hints are discarded even on a quiet bucket.
+type orphanPeerInventory struct {
+	keys  []string
+	until time.Time
+	clean map[string]string
+}
+
 type orphanScanResult struct {
+	cached    bool
 	done      chan struct{}
 	recovered int
 	err       error
@@ -49,34 +59,82 @@ type orphanScanResult struct {
 // expired stream via CAS, replays any unfinalized accepted batches in LSN order,
 // and cleans up the retired stream objects.
 func (s *IngestService) RecoverOrphanWriterWALs(ctx context.Context) (int, error) {
+	return s.recoverOrphanWriterWALs(ctx, false)
+}
+
+func (s *IngestService) recoverOrphanWriterWALs(ctx context.Context, backgroundPoll bool) (int, error) {
 	if s == nil || s.wal == nil || s.wal.objects == nil {
 		return 0, nil
 	}
-	// The periodic maintenance pass and watch fallback share one scan.
+	// An explicit sweep can join another full discovery, but must not
+	// mistake an in-flight poll of previously known keys for one.
 	s.orphanScanMu.Lock()
-	if active := s.orphanScan; active != nil {
+	for s.orphanScan != nil {
+		active := s.orphanScan
 		s.orphanScanMu.Unlock()
 		select {
 		case <-active.done:
-			return active.recovered, active.err
+			if backgroundPoll || !active.cached {
+				return active.recovered, active.err
+			}
 		case <-ctx.Done():
 			return 0, ctx.Err()
 		}
+		s.orphanScanMu.Lock()
 	}
-	active := &orphanScanResult{done: make(chan struct{})}
+	started := time.Now()
+	peers := s.orphanPeers
+	if !backgroundPoll || peers == nil || !started.Before(peers.until) {
+		peers = nil
+	}
+	active := &orphanScanResult{done: make(chan struct{}), cached: peers != nil}
 	s.orphanScan = active
 	s.orphanScanMu.Unlock()
 	defer func() {
 		s.orphanScanMu.Lock()
+		s.orphanPeers = nil
+		if peers != nil && active.err == nil && ctx.Err() == nil && !peers.until.IsZero() {
+			s.orphanPeers = peers
+		}
 		s.orphanScan = nil
 		close(active.done)
 		s.orphanScanMu.Unlock()
 	}()
-	active.recovered, active.err = s.scanOrphanWriterWALs(ctx)
+	if peers == nil {
+		keys, err := s.discoverOrphanLeases(ctx)
+		if err != nil {
+			active.err = err
+			return 0, err
+		}
+		peers = &orphanPeerInventory{keys: keys}
+		// A new writer not present in the last inventory has a full lease.
+		// Bound discovery from scan start; polls never extend this deadline.
+		if s.wal.s3IngestOptimizations && s.wal.walFenceNS == "" && s.wal.config.LeaseTTL > 0 && len(keys) <= 256 {
+			peers.until = started.Add(min(s.wal.config.LeaseTTL/2, 15*time.Second))
+			peers.clean = make(map[string]string)
+		}
+	}
+	for _, key := range peers.keys {
+		if err := ctx.Err(); err != nil {
+			active.err = err
+			break
+		}
+		n, err := s.inspectOrphanWALStream(ctx, key, peers.clean)
+		active.recovered += n
+		if err != nil {
+			peers.until = time.Time{}
+			if s.config.Logger != nil {
+				s.config.Logger.Error("ingest_wal_orphan_recovery_failed", map[string]any{"lease_key": key, "error": err.Error()})
+			}
+		}
+	}
+	if active.err == nil {
+		active.err = ctx.Err()
+	}
 	return active.recovered, active.err
 }
 
-func (s *IngestService) scanOrphanWriterWALs(ctx context.Context) (int, error) {
+func (s *IngestService) discoverOrphanLeases(ctx context.Context) ([]string, error) {
 	objects := unwrapWriterObjectCache(s.wal.objects)
 	base := strings.Trim(strings.TrimSpace(s.wal.config.Prefix), "/")
 	writersPrefix := "wal/writers/"
@@ -85,7 +143,7 @@ func (s *IngestService) scanOrphanWriterWALs(ctx context.Context) (int, error) {
 	}
 	myStream := s.wal.config.streamID()
 	var leaseKeys []string
-	err := scanObjectPrefixFresh(ctx, objects, writersPrefix, func(listed []ObjectInfo) error {
+	visit := func(listed []ObjectInfo) error {
 		for _, info := range listed {
 			if path.Base(info.Key) != ingestWALLeaseObject {
 				continue
@@ -101,30 +159,28 @@ func (s *IngestService) scanOrphanWriterWALs(ctx context.Context) (int, error) {
 			leaseKeys = append(leaseKeys, info.Key)
 		}
 		return nil
-	})
-	if err != nil {
-		return 0, err
 	}
-	recoveredCount := 0
-	for _, leaseKey := range leaseKeys {
-		if err := ctx.Err(); err != nil {
-			return recoveredCount, err
-		}
-		n, err := s.recoverSingleOrphanWALStream(ctx, leaseKey)
-		recoveredCount += n
-		if err != nil && s.config.Logger != nil {
-			s.config.Logger.Error("ingest_wal_orphan_recovery_failed", map[string]any{
-				"lease_key": leaseKey,
-				"error":     err.Error(),
-			})
-		}
+	var grouped bool
+	var err error
+	if s.wal.s3IngestOptimizations {
+		grouped, err = scanWALWriterPrefixes(ctx, objects, writersPrefix, visit)
 	}
-	return recoveredCount, nil
+	if err == nil && !grouped {
+		leaseKeys = nil
+		err = scanObjectPrefixFresh(ctx, objects, writersPrefix, visit)
+	}
+	return leaseKeys, err
 }
 
 func (s *IngestService) recoverSingleOrphanWALStream(ctx context.Context, leaseKey string) (int, error) {
+	return s.inspectOrphanWALStream(ctx, leaseKey, nil)
+}
+
+func (s *IngestService) inspectOrphanWALStream(ctx context.Context, leaseKey string, clean map[string]string) (int, error) {
 	objects := unwrapWriterObjectCache(s.wal.objects)
-	raw, _, err := objects.GetWithMeta(ctx, leaseKey)
+	previous := clean[leaseKey]
+	delete(clean, leaseKey)
+	raw, leaseMeta, err := objects.GetWithMeta(ctx, leaseKey)
 	if errors.Is(err, ErrNotFound) {
 		return 0, nil
 	}
@@ -149,6 +205,29 @@ func (s *IngestService) recoverSingleOrphanWALStream(ctx context.Context, leaseK
 	// Never delete lease.json: retaining the retired lease tombstone preserves
 	// FenceEpoch monotonically so a reopened stream can never reset to epoch 1.
 	if current.Token == "" {
+		// A complete bounded list replaces the segments scan and checkpoint
+		// HEAD for retired streams. Verify any watermark against this lease.
+		if s.wal.s3IngestOptimizations && s.wal.walFenceNS == "" {
+			// A changed lease, a fresh discovery or an unverified watermark
+			// always requires a new inventory. Even an unchanged tombstone
+			// receives a full check when this discovery interval ends.
+			if previous != "" && previous == leaseMeta.ETag {
+				clean[leaseKey] = previous
+				return 0, nil
+			}
+			if info, verified := walCheckpointInventory(ctx, objects, leaseKey, ckptKey, leaseMeta.ETag); verified {
+				idle := info.Key == ""
+				if !idle {
+					_, idle = readWALWatermark(ctx, objects, info, current.FenceEpoch)
+				}
+				if idle {
+					if clean != nil {
+						clean[leaseKey] = leaseMeta.ETag
+					}
+					return 0, nil
+				}
+			}
+		}
 		preSegs, listErr := objects.List(ctx, segPrefix)
 		if listErr != nil {
 			return 0, listErr
@@ -822,7 +901,7 @@ func (s *IngestService) StartOrphanWALWatcher(ctx context.Context, fallbackInter
 				}
 			case <-fallbackTicker.C:
 				recCtx, recCancel := context.WithTimeout(watchCtx, 30*time.Second)
-				_, _ = s.RecoverOrphanWriterWALs(recCtx)
+				_, _ = s.recoverOrphanWriterWALs(recCtx, true)
 				recCancel()
 			}
 		}

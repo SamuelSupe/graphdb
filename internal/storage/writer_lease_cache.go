@@ -3,6 +3,7 @@ package storage
 import (
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/storage/lease"
@@ -12,6 +13,7 @@ type cachedWriterLease struct {
 	lease          WriterLease
 	meta           ObjectMeta
 	lastActivityAt time.Time
+	generation     *atomic.Int64
 }
 
 func (s *TenantStore) getCachedWriterLease(tenantID string) (WriterLease, ObjectMeta, bool) {
@@ -201,18 +203,27 @@ func (s *TenantStore) updateCachedWriterLeaseIfMatches(tenantID string, expected
 	defer s.lockMu.Unlock()
 	if cached, ok := s.writerLeaseCache[tenantID]; ok && writerLeaseMatchesFence(cached.lease, expected) {
 		// Preserve lastActivityAt so background renewals do not keep idle leases alive indefinitely.
-		s.writerLeaseCache[tenantID] = cachedWriterLease{lease: next, meta: meta, lastActivityAt: cached.lastActivityAt}
+		if !writerLeaseMatchesFence(next, expected) {
+			cached.generation = nil
+		}
+		cached.lease, cached.meta = next, meta
+		s.writerLeaseCache[tenantID] = cached
 	}
 }
 
 func (s *TenantStore) setCachedWriterLeaseIfMissingOrMatches(tenantID string, expected writerFenceRef, next WriterLease, meta ObjectMeta) {
 	s.lockMu.Lock()
 	defer s.lockMu.Unlock()
-	if cached, ok := s.writerLeaseCache[tenantID]; ok && !writerLeaseMatchesFence(cached.lease, expected) {
+	cached, ok := s.writerLeaseCache[tenantID]
+	if ok && !writerLeaseMatchesFence(cached.lease, expected) {
 		return
 	}
 	evictOneCacheEntry(s.writerLeaseCache, tenantID, maxWriterMetadataCacheEntries)
-	s.writerLeaseCache[tenantID] = cachedWriterLease{lease: next, meta: meta, lastActivityAt: time.Now().UTC()}
+	if !writerLeaseMatchesFence(next, expected) {
+		cached.generation = nil
+	}
+	cached.lease, cached.meta, cached.lastActivityAt = next, meta, time.Now().UTC()
+	s.writerLeaseCache[tenantID] = cached
 }
 
 func (s *TenantStore) cachedWriterLeaseUsable(l WriterLease, now time.Time) bool {
@@ -246,6 +257,7 @@ func (s *TenantStore) InvalidateTenantCaches(tenantID string) {
 }
 
 func (s *TenantStore) invalidateTenantObjectCaches(tenantID string) {
+	s.clearWriterGeneration(tenantID)
 	s.invalidateTenantTaskHeaders(tenantID)
 	s.deleteWriteCache(tenantID)
 	s.deleteCachedTenantMetadata(tenantID)
@@ -257,6 +269,7 @@ func (s *TenantStore) invalidateTenantObjectCaches(tenantID string) {
 	s.deleteCachedCITypeCatalog(tenantID)
 	s.deleteCachedTenantCollectorStatuses(tenantID)
 	s.deleteCachedTenantPurgeTombstone(tenantID)
+	s.gcResumeSessions.invalidate(s.tenantObjectPrefix(tenantID))
 	s.clearGCRetiredPrefix(s.tenantObjectPrefix(tenantID))
 	s.clearObjectKeyPrefix(s.tenantObjectPrefix(tenantID))
 	if cache := FindWriterObjectCache(s.Objects); cache != nil {

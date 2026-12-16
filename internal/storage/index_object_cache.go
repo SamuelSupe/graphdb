@@ -146,9 +146,9 @@ func (s *TenantStore) cachedIndexObjectWithVerification(ctx context.Context, kin
 		return nil, ObjectMeta{}, false, ok, err
 	}
 	if s.indexCache.needsRevalidation(entry.validatedAt) {
-		meta, metaErr := objectMeta(ctx, s.Objects, objectKey)
+		meta, metaErr := s.revalidateIndexMeta(ctx, objectKey)
 		if errors.Is(metaErr, ErrNotFound) || (metaErr == nil && meta.ETag != entry.meta.ETag) {
-			s.indexCache.drop(cacheKey)
+			s.invalidateStaleIndex(kind, tenantID, version, objectKey, contentHash, schemaHash)
 			s.recordIndexCache(tenantID, kind, "stale")
 			return nil, ObjectMeta{}, false, false, nil
 		}
@@ -206,14 +206,27 @@ func (s *TenantStore) putCachedIndexObjectState(kind string, tenantID string, ve
 	s.indexCache.putForContent(cacheKey, contentHash, cachedIndexObject{data: data, meta: meta, validatedAt: time.Now(), verified: verified})
 }
 
-func (s *TenantStore) markCachedIndexObjectVerified(kind string, tenantID string, version int64, objectKey string, contentHash string, schemaHash string) {
+func (s *TenantStore) markCachedIndexObjectVerified(kind string, tenantID string, version int64, objectKey string, contentHash string, schemaHash string, etag string) {
 	if s.indexCache == nil {
 		return
 	}
 	s.indexCache.markContentVerified(
 		indexObjectCacheKey(kind, tenantID, s.indexObjectCacheVersion(tenantID, version, objectKey), objectKey, contentHash, schemaHash),
-		contentHash,
+		contentHash, etag,
 	)
+}
+
+// Raw and decoded entries have independent TTLs. A confirmed change
+// invalidates both tiers, including any decode or prefetch still in flight.
+// Stale observations are rare, so one epoch per store bounds the bookkeeping.
+func (s *TenantStore) invalidateStaleIndex(kind, tenantID string, version int64, key, contentHash, schemaHash string) {
+	s.indexFills.invalidate(func() {
+		if kind == "entity_page" {
+			s.dropCachedEntityPage(tenantID, version, key, contentHash, schemaHash)
+		}
+		s.dropCachedIndexObject(kind, tenantID, version, key, contentHash, schemaHash)
+		s.invalidateDirectObjectChange(key)
+	})
 }
 
 func (s *TenantStore) dropCachedIndexObject(kind string, tenantID string, version int64, objectKey string, contentHash string, schemaHash string) {
@@ -240,6 +253,7 @@ func (s *TenantStore) prefetchIndexObject(ctx context.Context, kind string, tena
 		return
 	}
 	cacheKey := indexObjectCacheKey(kind, tenantID, version, objectKey, contentHash, schemaHash)
+	fill := s.indexFills.observe()
 	gen, started := s.indexCache.beginPrefetchGeneration(cacheKey)
 	if !started {
 		return
@@ -262,13 +276,15 @@ func (s *TenantStore) prefetchIndexObject(ctx context.Context, kind string, tena
 		defer cancel()
 		data, meta, err := s.Objects.GetWithMeta(loadCtx, objectKey)
 		if err == nil {
-			s.indexCache.putIfGeneration(gen, cacheKey, cachedIndexObject{data: data, meta: meta, validatedAt: time.Now()})
+			fill.publish(func() {
+				s.indexCache.putIfGeneration(gen, cacheKey, cachedIndexObject{data: data, meta: meta, validatedAt: time.Now()})
+			})
 		}
 	}()
 }
 
 func (s *TenantStore) prefetchParquetEntityPageObject(ctx context.Context, tenantID string, version int64, spec EntityPageSpec) {
-	key := firstIndexObjectKey(spec.Objects, "page", s.parquetEntityPageVersionKey(tenantID, version, spec.Shard))
+	key := s.entityPageObjectKey(tenantID, version, spec)
 	s.prefetchIndexObject(ctx, "entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash)
 }
 
@@ -303,7 +319,7 @@ func (c *indexObjectCache) getForContent(ctx context.Context, cacheKey string, o
 		value.meta = normalizeObjectMeta(objectKey, value.meta)
 		return value, true, nil
 	}
-	disk := c.disk
+	disk, gen := c.disk, c.generation
 	c.mu.Unlock()
 	if disk == nil {
 		return cachedIndexObject{}, false, nil
@@ -312,7 +328,7 @@ func (c *indexObjectCache) getForContent(ctx context.Context, cacheKey string, o
 	if err != nil || !ok {
 		return cachedIndexObject{}, ok, err
 	}
-	c.putMemoryForContent(cacheKey, contentHash, entry)
+	c.putMemoryForContentWithGeneration(gen, true, cacheKey, contentHash, entry)
 	return entry, true, objectContextErr(ctx)
 }
 
@@ -345,11 +361,6 @@ func (c *indexObjectCache) putForContent(cacheKey string, contentHash string, en
 	if changed && disk != nil {
 		_ = disk.put(cacheKey, entry)
 	}
-}
-
-func (c *indexObjectCache) putMemoryForContent(cacheKey string, contentHash string, entry cachedIndexObject) bool {
-	changed, _ := c.putMemoryForContentWithGeneration(0, false, cacheKey, contentHash, entry)
-	return changed
 }
 
 func (c *indexObjectCache) putMemoryForContentWithGeneration(gen uint64, checkGen bool, cacheKey string, contentHash string, entry cachedIndexObject) (bool, *indexDiskCache) {
@@ -410,6 +421,23 @@ func (c *indexObjectCache) putMemoryForContentWithGeneration(gen uint64, checkGe
 	return true, c.disk
 }
 
+func (c *indexObjectCache) freshVerifiedContent(key, hash string) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry := c.data[key]
+	if entry == nil || c.needsRevalidation(entry.value.validatedAt) {
+		return false
+	}
+	if _, ok := entry.verifiedContent[hash]; !ok {
+		return false
+	}
+	c.lru.MoveToFront(entry.elem)
+	return true
+}
+
 func (c *indexObjectCache) needsRevalidation(validatedAt time.Time) bool {
 	return c.revalidateTTL <= 0 || validatedAt.IsZero() || time.Since(validatedAt) >= c.revalidateTTL
 }
@@ -417,16 +445,18 @@ func (c *indexObjectCache) needsRevalidation(validatedAt time.Time) bool {
 func (c *indexObjectCache) markValidated(cacheKey string, meta ObjectMeta, at time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if entry := c.data[cacheKey]; entry != nil {
+	// HEAD and decoding run outside the lock. A replacement at the same
+	// physical key must not inherit the previous object's validation.
+	if entry := c.data[cacheKey]; entry != nil && entry.value.meta.ETag == meta.ETag && at.After(entry.value.validatedAt) {
 		entry.value.meta = meta
 		entry.value.validatedAt = at
 	}
 }
 
-func (c *indexObjectCache) markContentVerified(cacheKey string, contentHash string) {
+func (c *indexObjectCache) markContentVerified(cacheKey, contentHash, etag string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if entry := c.data[cacheKey]; entry != nil {
+	if entry := c.data[cacheKey]; entry != nil && etag != "" && entry.value.meta.ETag == etag {
 		markCachedIndexContentVerified(entry, contentHash)
 	}
 }
@@ -434,7 +464,7 @@ func (c *indexObjectCache) markContentVerified(cacheKey string, contentHash stri
 func (c *indexObjectCache) markContentUnverified(cacheKey string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if entry := c.data[cacheKey]; entry != nil {
+	if entry := c.data[cacheKey]; entry != nil && entry.value.meta.ETag == "" {
 		entry.verifiedContent = nil
 	}
 }
@@ -474,6 +504,7 @@ func (c *indexObjectCache) has(cacheKey string) bool {
 
 func (c *indexObjectCache) drop(cacheKey string) {
 	c.mu.Lock()
+	c.generation++
 	c.removeMemoryLocked(cacheKey)
 	disk := c.disk
 	c.mu.Unlock()

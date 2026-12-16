@@ -11,6 +11,7 @@ GGraphDB 将租户的属性图、提交、快照、索引和采集 WAL 保存在
 | --- | --- |
 | 创建租户、提交一条关系并查询起点实体 | [快速上手](quickstart.zh-CN.md) |
 | 安装程序、连接 S3 或从较早的 3.x 版本升级 | [发行版部署](release-deployment.zh-CN.md) |
+| 评估 S3 请求量、带宽和写入积压 | [S3 性能调优与上线检查](s3-performance.zh-CN.md) |
 | 检查运行状态、图数据和租户任务 | [管理控制台](../management-ui.zh-CN.md) |
 | 在客户端轮询批次状态、流式读取 | [Go 和 Python SDK](sdk.zh-CN.md) |
 | 查询操作和响应字段 | [OpenAPI](../openapi.yaml) |

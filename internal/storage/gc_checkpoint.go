@@ -21,6 +21,7 @@ type gcCheckpointRunner struct {
 	bytes          int64
 	lastVisitedKey string
 	listing        *gcListingRequest
+	readers        func() (gcReaderWatermark, error)
 	// Only a few repeated boundaries need parsing; object keys are transient.
 	// This fixed cache cannot grow with tenant size or candidate count.
 	positions    [4]gcCheckpointPosition
@@ -37,6 +38,9 @@ type gcListing struct {
 const (
 	gcBatchDuration = 50 * time.Millisecond
 	gcBatchBytes    = 16 << 20
+	// S3 charges per listing. A fetched page may span multiple 512-object
+	// lock slices, but never enlarges the amount of work in a slice.
+	gcRemotePageSize = 1000
 )
 
 func newGCCheckpointRunner(options GCOptions) *gcCheckpointRunner {
@@ -60,7 +64,14 @@ func (r *gcCheckpointRunner) visit(object ObjectInfo) error {
 		r.recordObject(object.Key, "visited")
 		return nil
 	}
-	if r.visited > 0 && (r.visited >= 512 || r.bytes >= gcBatchBytes || (!r.options.deterministicTime && time.Since(r.started) >= gcBatchDuration)) {
+	if r.visited == 0 && r.options.remoteCandidates {
+		// Fetching remote roots can exhaust the entire slice before the
+		// first candidate, causing one new root scan per retained file.
+		// Bound the candidate work independently, still yielding between
+		// objects on the same time, count and byte budgets.
+		r.started = time.Now()
+	}
+	if r.visitBudgetSpent() {
 		if r.lastVisitedKey != "" && r.lastVisitedKey < object.Key && r.lastVisitedKey > r.checkpoint.Cursor {
 			r.pauseAt(r.lastVisitedKey)
 		} else {
@@ -68,6 +79,15 @@ func (r *gcCheckpointRunner) visit(object ObjectInfo) error {
 		}
 		return errGCPaused
 	}
+	r.recordVisit(object)
+	return nil
+}
+
+func (r *gcCheckpointRunner) visitBudgetSpent() bool {
+	return r.visited > 0 && (r.visited >= 512 || r.bytes >= gcBatchBytes || (!r.options.deterministicTime && time.Since(r.started) >= gcBatchDuration))
+}
+
+func (r *gcCheckpointRunner) recordVisit(object ObjectInfo) {
 	r.visited++
 	r.checkpoint.VisitedObjects++
 	r.recordObject(object.Key, "visited")
@@ -75,7 +95,6 @@ func (r *gcCheckpointRunner) visit(object ObjectInfo) error {
 	if object.Key != "" {
 		r.lastVisitedKey = object.Key
 	}
-	return nil
 }
 
 func (r *gcCheckpointRunner) addPrefix(prefix string) {
@@ -87,6 +106,13 @@ func (r *gcCheckpointRunner) addPrefix(prefix string) {
 	}
 	r.prefixSeen[prefix] = struct{}{}
 	r.checkpoint.ScannedPrefixes = append(r.checkpoint.ScannedPrefixes, prefix)
+}
+
+func (r *gcCheckpointRunner) readerWatermark() (gcReaderWatermark, error) {
+	if r.readers == nil {
+		return gcReaderWatermark{}, nil
+	}
+	return r.readers()
 }
 
 func (r *gcCheckpointRunner) deleteKey(ctx context.Context, objects ObjectStore, key string) (bool, error) {
@@ -173,6 +199,9 @@ func (r *gcCheckpointRunner) scanPageLimit() int {
 		return 0
 	}
 	limit := 512
+	if r.options.remoteCandidates {
+		limit = gcRemotePageSize
+	}
 	return max(64, min(limit, r.options.MaxDeletes*2))
 }
 
@@ -237,6 +266,22 @@ func (r *gcCheckpointRunner) deleteKeyIfMatch(ctx context.Context, objects Objec
 	return r.deleteKeyWithCondition(ctx, objects, key, true, etag)
 }
 
+func (r *gcCheckpointRunner) deferRetiring(s *TenantStore, key string, modified, now time.Time, grace time.Duration) bool {
+	until := s.gcRetirementDeadline(key, modified, now, grace, r.options.DryRun)
+	if until.IsZero() {
+		return false
+	}
+	r.deferRecheck(key)
+	if r.options.remoteCandidates && !r.options.DryRun {
+		cp := &r.checkpoint
+		cp.DeferredGrace++
+		if cp.GraceRetryAt.IsZero() || until.Before(cp.GraceRetryAt) {
+			cp.GraceRetryAt = until
+		}
+	}
+	return true
+}
+
 func (r *gcCheckpointRunner) deferRecheck(key string) {
 	r.checkpoint.DeferredFiles++
 	r.recordObject(key, "deferred_recheck")
@@ -264,6 +309,9 @@ func (r *gcCheckpointRunner) deleteKeyWithCondition(ctx context.Context, objects
 	if r.deferPinnedKey(key) {
 		return false, objectContextErr(ctx)
 	}
+	if _, err := r.readerWatermark(); err != nil {
+		return false, err
+	}
 	if r.options.DryRun {
 		r.checkpoint.Planned++
 		r.recordObject(key, "planned")
@@ -273,19 +321,7 @@ func (r *gcCheckpointRunner) deleteKeyWithCondition(ctx context.Context, objects
 		}
 		return false, objectContextErr(ctx)
 	}
-	if r.options.view != nil {
-		ctx = context.WithValue(ctx, gcViewKey{}, r.options.view)
-	} else if ctxView, _ := ctx.Value(gcViewKey{}).(*gcView); ctxView != nil {
-		r.options.view = ctxView
-	}
-	if view := r.options.view; view != nil {
-		ctx = backend.WithDeleteGuard(ctx, func(k string) error {
-			if !view.canDelete(k) {
-				return errGCViewPinned
-			}
-			return nil
-		})
-	}
+	ctx = r.withDeleteGuard(ctx)
 	if r.options.fenceCheck != nil {
 		if err := r.options.fenceCheck(ctx); err != nil {
 			return false, err
@@ -321,12 +357,7 @@ func (r *gcCheckpointRunner) deleteKeyWithCondition(ctx context.Context, objects
 		r.checkpoint.FailedKeys = append(r.checkpoint.FailedKeys, key)
 		return false, err
 	}
-	r.checkpoint.Deleted++
-	if changes, _ := ctx.Value(gcFileChangesKey{}).(*gcFileChanges); changes != nil {
-		changes.files.Add(1)
-	}
-	r.recordObject(key, "deleted")
-	r.checkpoint.DeletedKeys = append(r.checkpoint.DeletedKeys, key)
+	r.recordDeleted(ctx, key)
 	if r.limitReached() {
 		r.pause()
 	}
@@ -417,4 +448,30 @@ func (r *gcCheckpointRunner) loadListing(ctx context.Context, objects ObjectStor
 		return page.items[start:], page.next, objectContextErr(ctx)
 	}
 	return listObjectPage(ctx, objects, prefix, cursor, limit)
+}
+
+func (r *gcCheckpointRunner) withDeleteGuard(ctx context.Context) context.Context {
+	if r.options.view != nil {
+		ctx = context.WithValue(ctx, gcViewKey{}, r.options.view)
+	} else if ctxView, _ := ctx.Value(gcViewKey{}).(*gcView); ctxView != nil {
+		r.options.view = ctxView
+	}
+	if view := r.options.view; view != nil {
+		ctx = backend.WithDeleteGuard(ctx, func(k string) error {
+			if !view.canDelete(k) {
+				return errGCViewPinned
+			}
+			return nil
+		})
+	}
+	return ctx
+}
+
+func (r *gcCheckpointRunner) recordDeleted(ctx context.Context, key string) {
+	r.checkpoint.Deleted++
+	if changes, _ := ctx.Value(gcFileChangesKey{}).(*gcFileChanges); changes != nil {
+		changes.files.Add(1)
+	}
+	r.recordObject(key, "deleted")
+	r.checkpoint.DeletedKeys = append(r.checkpoint.DeletedKeys, key)
 }

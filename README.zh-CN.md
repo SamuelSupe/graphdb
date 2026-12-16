@@ -13,7 +13,9 @@ GGraphDB 是多租户属性图数据库。实体、关系、快照和索引保�
 - 按创建或更新时间分组时，`having` 按纳秒精度比较时间。分页和聚合查询会把扫描的内存索引键计入查询限额。
 - 大租户的用量刷新缓慢时，接口可返回带有 `stale: true` 标记的上次采样。评估容量前请检查采样时间 `checked_at`。
 
-详见[版本说明](release/object-storage.md)和[架构与配置](docs/architecture.md)。从较早的 3.x 版本升级前请[排空写入并备份完整部署](docs/user/release-deployment.zh-CN.md#升级与恢复)。2.x 本地目录需要单独迁移。
+详见[版本说明](release/object-storage.md)和[架构与配置](docs/architecture.md)。从较早的 3.x 版本升级前请[排空写入并备份完整部署](docs/user/release-deployment.zh-CN.md#升级与恢复)。v2.8.2 单机版请使用本分支包含 `upgrade-2.8` 命令的构建，按[离线迁移指南](docs/user/upgrade-2.8.zh-CN.md)升级。
+
+在 S3 请求速率或带宽受限的环境中，参阅本分支的 [S3 性能调优与上线检查](docs/user/s3-performance.zh-CN.md)。
 
 ## 快速启动
 

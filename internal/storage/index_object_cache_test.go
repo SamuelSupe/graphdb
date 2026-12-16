@@ -125,8 +125,9 @@ func TestIndexObjectCacheAvoidsRepeatedFieldIndexReads(t *testing.T) {
 	}
 	objects := &countingMetaReadStore{ObjectStore: base}
 	store.Objects = objects
+	store.s3IndexOptimizations = true
 
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 3; i++ {
 		lookup := &PersistedIndexLookup{Store: store, TenantID: "tenant-a", Version: catalog.Version, Catalog: catalog}
 		ids, ok, err := lookup.MatchFieldIndex(ctx, "host", "hostname", []any{"app-01"})
 		if err != nil || !ok || len(ids) != 1 {
@@ -135,6 +136,24 @@ func TestIndexObjectCacheAvoidsRepeatedFieldIndexReads(t *testing.T) {
 	}
 	if got := objects.CountContains("/indexes/parquet/versions/"); got != 1 {
 		t.Fatalf("parquet index object gets = %d, want one object-store read", got)
+	}
+
+	// Decoded postings must not mask a replacement after the raw object's
+	// revalidation deadline, even when the catalog and its hash are unchanged.
+	spec := requireFieldIndexSpec(t, catalog, "host", "hostname")
+	for _, object := range uniqueIndexObjects(spec.Objects) {
+		if objects.GetWithMetaCount(object.Key) == 0 {
+			continue
+		}
+		writeParquetFieldIndexForTest(t, ctx, store, object.Key, SecondaryIndex{
+			TenantID: "tenant-a", Kind: "host", Field: "hostname", Version: catalog.Version,
+			Values: map[string][]string{"s:app-01": {"host:replacement"}},
+		})
+	}
+	store.indexCache.revalidateTTL = 0
+	lookup := &PersistedIndexLookup{Store: store, TenantID: "tenant-a", Version: catalog.Version, Catalog: catalog}
+	if ids, ok, err := lookup.MatchFieldIndex(ctx, "host", "hostname", []any{"app-01"}); err != nil || ok || len(ids) != 0 {
+		t.Fatalf("replacement must fall back to the graph, got %v, %t, %v", ids, ok, err)
 	}
 }
 

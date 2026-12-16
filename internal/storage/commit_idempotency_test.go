@@ -81,6 +81,7 @@ func TestDirectCommitResumesPersistedPendingRecord(t *testing.T) {
 				t.Fatal(err)
 			}
 		} else {
+			store.s3IngestOptimizations = true
 			store.Objects = &failNthIdempotencyPutStore{ObjectStore: store.Objects, failAt: 2}
 			if _, err := store.CommitWithReport(ctx, "tenant", request, opts); err == nil {
 				t.Fatal("expected preparation failure")

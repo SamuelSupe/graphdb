@@ -29,13 +29,15 @@ func TestReadViewEntityPagesPreserveOrderingAndOwnership(t *testing.T) {
 	if err := cache.storeEntryLocked("tenant-a", cacheEntry{graph: g, manifest: manifest, bytes: readerCacheEntryBytes(loadedGraph{Graph: g})}); err != nil {
 		t.Fatal(err)
 	}
+	cache.Store.s3IndexOptimizations = true
 	var wg sync.WaitGroup
-	for range 8 {
+	for i := range 8 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for _, filter := range []EntityScanOptions{{Limit: 17}, {Kind: "service", Source: "manual", Limit: 13}, {Shard: entityShardID("host:0001"), Limit: 3}, {Limit: -1}} {
 				for {
+					filter.BorrowReadOnly = i%2 == 0
 					got, err := cache.ListEntitiesFromReadView(ctx, "tenant-a", g, manifest, filter)
 					if err != nil {
 						t.Error(err)
@@ -47,7 +49,7 @@ func TestReadViewEntityPagesPreserveOrderingAndOwnership(t *testing.T) {
 						return
 					}
 					assertEntityPageEqual(t, got.Entities, got.NextCursor, want.Entities, want.NextCursor)
-					if len(got.Entities) > 0 {
+					if !filter.BorrowReadOnly && len(got.Entities) > 0 {
 						got.Entities[0].Fields["name"] = "changed by caller"
 						if g.Entities.At(got.Entities[0].ID).Fields["name"] == "changed by caller" {
 							t.Error("result mutated read view")
@@ -67,6 +69,9 @@ func TestReadViewEntityPagesPreserveOrderingAndOwnership(t *testing.T) {
 	if _, err := cache.ListEntitiesFromReadView(canceled, "tenant-a", g, manifest, EntityScanOptions{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled scan: %v", err)
 	}
+	if _, err := cache.ListEntitiesFromReadView(ctx, "tenant-a", g, manifest, EntityScanOptions{Limit: 17, BorrowReadOnly: true, MinVersion: 8}); err == nil {
+		t.Fatal("served a borrowed page below the minimum version")
+	}
 	// A restored view can have the same version and different entity IDs.
 	restored := graph.New()
 	restored.Version = 7
@@ -75,7 +80,7 @@ func TestReadViewEntityPagesPreserveOrderingAndOwnership(t *testing.T) {
 	if err := cache.storeEntryLocked("tenant-a", cacheEntry{graph: restored, manifest: manifest, bytes: readerCacheEntryBytes(loadedGraph{Graph: restored})}); err != nil {
 		t.Fatal(err)
 	}
-	got, err := cache.ListEntitiesFromReadView(ctx, "tenant-a", restored, manifest, EntityScanOptions{})
+	got, err := cache.ListEntitiesFromReadView(ctx, "tenant-a", restored, manifest, EntityScanOptions{BorrowReadOnly: true, Limit: 17})
 	if err != nil || len(got.Entities) != 1 || got.Entities[0].ID != "host:restored" {
 		t.Fatalf("restored page: %+v, %v", got, err)
 	}
@@ -88,7 +93,7 @@ func TestReadViewEntityPagesPreserveOrderingAndOwnership(t *testing.T) {
 	if err := cache.storeEntryLocked("tenant-a", cacheEntry{graph: g, manifest: manifest, bytes: 1}); err != nil {
 		t.Fatal(err)
 	}
-	got, err = cache.ListEntitiesFromReadView(ctx, "tenant-a", g, manifest, EntityScanOptions{Limit: 17})
+	got, err = cache.ListEntitiesFromReadView(ctx, "tenant-a", g, manifest, EntityScanOptions{Limit: 17, BorrowReadOnly: true})
 	if err != nil {
 		t.Fatal(err)
 	}

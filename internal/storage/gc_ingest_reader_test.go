@@ -86,7 +86,7 @@ func newGCReceiptReadFixture(t testing.TB) (*TenantStore, *MemoryStore, *gcRecei
 }
 
 func readGCReceiptForTest(store *TenantStore, ctx context.Context, key string, cutoff time.Time, enabled bool) (gcIngestReceiptRead, error) {
-	return store.readIngestReceiptForGC(ctx, "tenant-a", key, cutoff, GCOptions{UseReceiptHints: enabled}, newGCCheckpointRunner(GCOptions{}))
+	return store.readIngestReceiptForGC(ctx, "tenant-a", ObjectInfo{Key: key}, cutoff, GCOptions{UseReceiptHints: enabled}, newGCCheckpointRunner(GCOptions{}))
 }
 
 func TestLocalReceiptReaderRetainsWithoutPayloadCacheAndRechecksTTL(t *testing.T) {
@@ -472,3 +472,38 @@ func BenchmarkGCReceiptReader(b *testing.B) {
 }
 
 var _ io.ReaderAt = (*gcReceiptReadCounter)(nil)
+
+func TestS3ReceiptCleanupUsesPublishedETagAfterPayloadEviction(t *testing.T) {
+	ctx := t.Context()
+	const tenant = "tenant-a"
+	store, files, probe, cache := newGCReceiptReadFixture(t)
+	store.s3IngestOptimizations = true
+	if _, err := store.InitTenant(ctx, tenant); err != nil {
+		t.Fatal(err)
+	}
+	record := receiptGCFixture("published", time.Now().UTC().Add(-time.Minute))
+	key := store.ingestBatchKey(tenant, record.Request.Source, record.Request.CollectorID, record.Request.BatchID)
+	probe.key = key
+	putReceiptGCCollectorStatus(t, store, record)
+	if err := store.saveIngestBatch(ctx, tenant, record); err != nil {
+		t.Fatal(err)
+	}
+	cache.ClearPrefix(key)
+	options := GCOptions{IngestReceiptMaxAge: time.Hour, SkipSnapshotCleanup: true}
+	report, err := store.RunMaintenanceGC(ctx, tenant, options)
+	if err != nil || report.DeletedIngestReceipts != 0 || probe.opens.Load()+probe.gets.Load() != 0 {
+		t.Fatalf("fresh published object required additional reads: %+v opens=%d gets=%d err=%v", report, probe.opens.Load(), probe.gets.Load(), err)
+	}
+	// Bypass the writer cache. An unrelated replacement must not inherit
+	// the newer completion timestamp of the original receipt.
+	old := record
+	old.FinishedAt = record.FinishedAt.Add(-2 * time.Hour)
+	old.StartedAt = old.FinishedAt.Add(-time.Second)
+	if err := files.Put(ctx, key, retentionReceiptFixture(t, old, "current")); err != nil {
+		t.Fatal(err)
+	}
+	report, err = store.RunMaintenanceGC(ctx, tenant, options)
+	if err != nil || report.DeletedIngestReceipts != 1 || probe.opens.Load() != 1 {
+		t.Fatalf("changed ETag did not force validation: %+v opens=%d err=%v", report, probe.opens.Load(), err)
+	}
+}

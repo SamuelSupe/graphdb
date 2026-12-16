@@ -313,15 +313,39 @@ func (c *ReaderCache) PublishFromWriteCache(tenantID string) bool {
 		return false
 	}
 
-	return c.publishGraph(tenantID, loaded)
+	return c.publishGraphWithAdmission(tenantID, loaded, false)
 }
 
 func (c *ReaderCache) publishGraph(tenantID string, loaded loadedGraph) bool {
+	return c.publishGraphWithAdmission(tenantID, loaded, c.Store.s3IndexOptimizations)
+}
+
+// A write-through publication is speculative for a tenant without readers.
+// Avoid cycling the reader cache through tenants already in the writer cache
+// when doing so would evict a fresh graph in use. Reads still use normal LRU.
+func (c *ReaderCache) admitPublicationLocked(tenantID string, bytes int64, now time.Time) bool {
+	if _, exists := c.entries[tenantID]; exists || c.loading[tenantID] != nil ||
+		(len(c.entries) < c.MaxTenants && bytes <= c.MaxBytes-c.bytes) {
+		return true
+	}
+	for _, entry := range c.entries {
+		if cacheEntryFresh(entry, now, 0) && entry.lastAccessTime().After(entry.cachedAt) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *ReaderCache) publishGraphWithAdmission(tenantID string, loaded loadedGraph, speculative bool) bool {
 	generation := c.Store.readGeneration(tenantID)
 	entryBytes := prepareReaderCacheEntryBytes(context.Background(), tenantID, loaded)
 	now := time.Now()
 	c.mu.Lock()
 	if c.closed || c.Store.readGeneration(tenantID) != generation {
+		c.mu.Unlock()
+		return false
+	}
+	if speculative && !c.admitPublicationLocked(tenantID, entryBytes, now) {
 		c.mu.Unlock()
 		return false
 	}

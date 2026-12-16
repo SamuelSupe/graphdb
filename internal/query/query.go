@@ -64,6 +64,9 @@ func ExecuteContextWithOptions(ctx context.Context, g *graph.Graph, request Requ
 	}
 	switch request.Op {
 	case "match":
+		if budget.borrowReadOnlyResults {
+			defer budget.releaseMatchRows()
+		}
 		return run(executeMatch(g, request, plan, cursor, budget))
 	case "pattern":
 		return run(executePattern(g, request, plan, cursor, budget))

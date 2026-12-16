@@ -103,12 +103,12 @@ func (s *TenantStore) putParquetEdgeShardObject(ctx context.Context, key string,
 		}
 		data = shard.encodedParquet
 	} else {
-		data, err = marshalParquetEdgeShard(ctx, shard)
+		data, err = encodeParquetEdgeShard(ctx, shard, s.s3IndexOptimizations && len(shard.Edges) >= 128)
 		if err != nil {
 			return err
 		}
 	}
-	if _, err := s.createIndexPage(ctx, key, data); err == nil {
+	if _, err := s.createIndexPage(ctx, tenantID, key, data); err == nil {
 		s.recordObjectKeySize(key, int64(len(data)))
 		return nil
 	} else if !errors.Is(err, ErrConflict) {
@@ -203,9 +203,17 @@ func (s *TenantStore) existingParquetEdgeShardPackMeta(ctx context.Context, key 
 }
 
 func marshalParquetEdgeShard(ctx context.Context, shard EdgeShardData) ([]byte, error) {
+	return encodeParquetEdgeShard(ctx, shard, false)
+}
+
+func encodeParquetEdgeShard(ctx context.Context, shard EdgeShardData, compact bool) ([]byte, error) {
 	schema := parquetEdgeShardArrowSchema()
 	builder := array.NewRecordBuilder(parquetio.PooledAllocator(), schema)
 	defer builder.Release()
+	if compact {
+		// A sourced edge normally emits a source row and an owner row.
+		builder.Reserve(2 * min(len(shard.Edges), 8192))
+	}
 	shardUpdatedAt := parquetio.FormatTime(shard.UpdatedAt)
 
 	bTenantID := builder.Field(parquetEdgeColumnTenantID).(*array.StringBuilder)
@@ -331,46 +339,28 @@ func marshalParquetEdgeShard(ctx context.Context, shard EdgeShardData) ([]byte, 
 	record := builder.NewRecordBatch()
 	defer record.Release()
 
-	var buf bytes.Buffer
-	writer, err := pqarrow.NewFileWriter(schema, &buf, cachedParquetEdgeShardWriterProps, parquetio.DefaultArrowWriterProperties())
-	if err != nil {
-		return nil, err
-	}
-	defer writer.Close()
+	rowGroupSize := int64(parquetEntityPageRowGroupSize)
 	if order != nil && record.NumRows() > 0 {
 		shardRowEnds = append(shardRowEnds, record.NumRows())
-		rowGroupSize := int64(parquetEntityPageRowGroupSize)
-		previousEnd := int64(0)
-		for _, end := range shardRowEnds {
-			if end-previousEnd < 512 {
-				shardRowEnds = []int64{record.NumRows()}
-				rowGroupSize = 512
-				break
-			}
-			previousEnd = end
-		}
-		start := int64(0)
-		for _, end := range shardRowEnds {
-			for start < end {
-				stop := min(start+rowGroupSize, end)
-				slice := record.NewSlice(start, stop)
-				err := writer.Write(slice)
-				slice.Release()
-				if err != nil {
-					return nil, err
+		if compact {
+			shardRowEnds = coalesceShardRows(shardRowEnds, rowGroupSize/2)
+		} else {
+			previousEnd := int64(0)
+			for _, end := range shardRowEnds {
+				if end-previousEnd < 512 {
+					shardRowEnds = []int64{record.NumRows()}
+					rowGroupSize = 512
+					break
 				}
-				start = stop
+				previousEnd = end
 			}
 		}
-	} else {
-		if err := writer.Write(record); err != nil {
-			return nil, err
-		}
 	}
-	if err := writer.Close(); err != nil {
-		return nil, err
+	if compact {
+		props := parquetio.CompactPageProperties(record.NumRows())
+		return writeParquetRecordGroups(ctx, record, props, sharedEdgeShardFileSchema, shardRowEnds, rowGroupSize)
 	}
-	return buf.Bytes(), objectContextErr(ctx)
+	return writeParquetRecordGroups(ctx, record, cachedParquetEdgeShardWriterProps, nil, shardRowEnds, rowGroupSize)
 }
 
 func decodeParquetEdgeShard(ctx context.Context, data []byte, tenantID string, relationType string, shardID string, version int64) (EdgeShardData, error) {
@@ -758,20 +748,21 @@ func (s *TenantStore) loadParquetEdgeShardObject(ctx context.Context, tenantID s
 		}
 		return shard, err == nil, err
 	}
-	if data, _, verified, ok, err := s.cachedIndexObjectWithVerification(ctx, "edge_shard", tenantID, version, key, spec.ContentHash, spec.SchemaHash); err != nil {
+	if data, cachedMeta, verified, ok, err := s.cachedIndexObjectWithVerification(ctx, "edge_shard", tenantID, version, key, spec.ContentHash, spec.SchemaHash); err != nil {
 		return EdgeShardData{}, false, err
 	} else if ok {
 		shard, err := decodeParquetEdgeShard(ctx, data, tenantID, spec.RelationType, spec.Shard, 0)
 		shard.cacheVerified = verified
 		if err == nil && edgeShardObjectMatchesCatalog(shard, spec, version) {
 			if !verified {
-				s.markCachedIndexObjectVerified("edge_shard", tenantID, version, key, spec.ContentHash, spec.SchemaHash)
+				s.markCachedIndexObjectVerified("edge_shard", tenantID, version, key, spec.ContentHash, spec.SchemaHash, cachedMeta.ETag)
 			}
 			shard.cacheVerified = true
 			return shard, true, nil
 		}
 		s.dropCachedIndexObject("edge_shard", tenantID, version, key, spec.ContentHash, spec.SchemaHash)
 	}
+	fill := s.indexFills.observe()
 	data, meta, err := s.Objects.GetWithMeta(ctx, key)
 	if errors.Is(err, ErrNotFound) {
 		return EdgeShardData{}, false, nil
@@ -785,7 +776,9 @@ func (s *TenantStore) loadParquetEdgeShardObject(ctx context.Context, tenantID s
 	}
 	if edgeShardObjectMatchesCatalog(shard, spec, version) {
 		shard.cacheVerified = true
-		s.putVerifiedCachedIndexObject("edge_shard", tenantID, version, key, spec.ContentHash, spec.SchemaHash, data, meta)
+		fill.publish(func() {
+			s.putVerifiedCachedIndexObject("edge_shard", tenantID, version, key, spec.ContentHash, spec.SchemaHash, data, meta)
+		})
 	}
 	return shard, true, nil
 }

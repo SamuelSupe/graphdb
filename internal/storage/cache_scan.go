@@ -3,7 +3,9 @@ package storage
 import (
 	"context"
 	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
@@ -12,6 +14,37 @@ type cachedEntityScanOrder struct {
 	mu     sync.RWMutex
 	shards [graph.EntityStorageShardCount][]string
 	ready  [graph.EntityStorageShardCount]bool
+	first  atomic.Pointer[borrowedEntityPage]
+}
+
+type borrowedEntityPage struct {
+	options EntityScanOptions
+	page    EntityScanResult
+}
+
+// The graph already owns all nested maps and strings. Charge the additional
+// slice and key to its reader entry. A cold first page must not evict a graph.
+func (c *ReaderCache) keepFirstPage(order *cachedEntityScanOrder, options EntityScanOptions, page EntityScanResult) {
+	if len(page.Entities) == 0 || len(page.NextCursor) > 4096 || order.first.Load() != nil {
+		return
+	}
+	// Conservative weight per shallow entity header plus copied filter strings.
+	bytes := int64(cap(page.Entities))*288 + int64(512+len(page.TenantID)+len(page.NextCursor)+len(options.Kind)+len(options.Source)+len(options.Shard))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[page.TenantID]
+	if !ok || entry.entityScanOrder != order || bytes > c.MaxBytes-c.bytes || order.first.Load() != nil {
+		return
+	}
+	options.Kind = strings.Clone(options.Kind)
+	options.Source = strings.Clone(options.Source)
+	options.Shard = strings.Clone(options.Shard)
+	page.TenantID = strings.Clone(page.TenantID)
+	page.Entities = page.Entities[:len(page.Entities):len(page.Entities)]
+	order.first.Store(&borrowedEntityPage{options: options, page: page})
+	entry.bytes += bytes
+	c.entries[page.TenantID] = entry
+	c.bytes += bytes
 }
 
 func (o *cachedEntityScanOrder) shardIDs(g *graph.Graph, shard int) []string {
@@ -49,9 +82,13 @@ func (c *ReaderCache) ListEntitiesFromReadView(ctx context.Context, tenantID str
 		return EntityScanResult{}, err
 	}
 	options.normalize()
-	cursor, err := parseScanCursor(options.Cursor, manifest.Version, entityScanQueryHash(options))
-	if err != nil {
-		return EntityScanResult{}, err
+	var cursor scanCursor
+	if options.Cursor != "" {
+		parsed, err := parseScanCursor(options.Cursor, manifest.Version, entityScanQueryHash(options))
+		if err != nil {
+			return EntityScanResult{}, err
+		}
+		cursor = parsed
 	}
 	if g.Entities.Has("") {
 		return ListEntitiesFromGraph(ctx, tenantID, g, manifest, options)
@@ -61,6 +98,17 @@ func (c *ReaderCache) ListEntitiesFromReadView(ctx context.Context, tenantID str
 		return ListEntitiesFromGraph(ctx, tenantID, g, manifest, options)
 	}
 
+	reuse := options.BorrowReadOnly && options.Cursor == "" && normalizedScanLimit(options.Limit) <= 256 &&
+		len(options.Kind)+len(options.Source)+len(options.Shard) <= 1024 && c.Store != nil && c.Store.s3IndexOptimizations
+	if reuse {
+		// The minimum version was already checked above. Never share a
+		// cursor pinned by the caller, only this graph's unbound page.
+		options.MinVersion = 0
+		options.Limit = normalizedScanLimit(options.Limit)
+		if first := order.first.Load(); first != nil && first.options == options && first.page.Version == manifest.Version {
+			return first.page, ctx.Err()
+		}
+	}
 	startShard := 0
 	endShard := graph.EntityStorageShardCount
 	if options.Shard != "" {
@@ -95,7 +143,6 @@ func (c *ReaderCache) ListEntitiesFromReadView(ctx context.Context, tenantID str
 	limit := normalizedScanLimit(options.Limit)
 	items := make([]graph.Entity, 0, min(g.Entities.Len(), limit+1))
 	checked := 0
-	filterShard := options.Shard != ""
 	for shard := startShard; shard < endShard; shard++ {
 		if err := ctx.Err(); err != nil {
 			return EntityScanResult{}, err
@@ -122,9 +169,6 @@ func (c *ReaderCache) ListEntitiesFromReadView(ctx context.Context, tenantID str
 			if options.Kind != "" && entity.Kind != options.Kind {
 				continue
 			}
-			if !filterShard && options.Shard != "" && !indexShardIDMatches(entity.ID, options.Shard) {
-				continue
-			}
 			if options.Source != "" && !entityMatchesSource(entity, options.Source) {
 				continue
 			}
@@ -136,7 +180,11 @@ func (c *ReaderCache) ListEntitiesFromReadView(ctx context.Context, tenantID str
 	}
 done:
 	page := entityScanPage("", manifest.Version, items, options, len(items) > limit, "")
-	return EntityScanResult{TenantID: tenantID, Version: manifest.Version, Entities: page.Entities, NextCursor: page.NextCursor}, ctx.Err()
+	result := EntityScanResult{TenantID: tenantID, Version: manifest.Version, Entities: page.Entities, NextCursor: page.NextCursor}
+	if reuse && ctx.Err() == nil {
+		c.keepFirstPage(order, options, result)
+	}
+	return result, ctx.Err()
 }
 
 func (c *ReaderCache) readViewEntityScanOrder(tenantID string, g *graph.Graph) *cachedEntityScanOrder {

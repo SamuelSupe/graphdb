@@ -11,6 +11,7 @@ import (
 
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 	"github.com/SamuelSupe/graphdb/v3/internal/storage/codec"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/identity"
 	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -618,29 +619,32 @@ func (s *TenantStore) putSnapshotSchemaIfAbsentOrSame(ctx context.Context, key s
 	return nil
 }
 
-func (s *TenantStore) putShardedSnapshotCatalogIfAbsentOrSame(ctx context.Context, key string, catalog ShardedSnapshotCatalog) error {
+func (s *TenantStore) putShardedSnapshotCatalogIfAbsentOrSame(ctx context.Context, key string, catalog ShardedSnapshotCatalog) (ShardedSnapshotCatalog, error) {
 	catalog = normalizeShardedSnapshotCatalog(catalog)
 	data, err := marshalParquetShardedSnapshotCatalog(ctx, catalog)
 	if err != nil {
-		return err
+		return ShardedSnapshotCatalog{}, err
 	}
 	if _, err := s.Objects.PutConditional(ctx, key, data, PutCondition{IfNoneMatch: true}); err == nil {
-		return nil
+		return catalog, nil
 	} else if !errors.Is(err, ErrConflict) {
-		return err
+		return ShardedSnapshotCatalog{}, err
 	}
 	existing, err := s.Objects.Get(ctx, key)
 	if err != nil {
-		return err
+		return ShardedSnapshotCatalog{}, err
 	}
 	decoded, err := decodeShardedSnapshotCatalogObject(ctx, existing)
 	if err != nil {
-		return fmt.Errorf("%w: decode existing snapshot catalog %q: %w", ErrConflict, key, err)
+		return ShardedSnapshotCatalog{}, fmt.Errorf("%w: decode existing snapshot catalog %q: %w", ErrConflict, key, err)
 	}
 	if !equivalentShardedSnapshotCatalog(decoded, catalog) {
-		return fmt.Errorf("%w: object %q already exists with different content", ErrConflict, key)
+		return ShardedSnapshotCatalog{}, fmt.Errorf("%w: object %q already exists with different content", ErrConflict, key)
 	}
-	return nil
+	// An equivalent catalog may refer to different physical shard versions.
+	// The manifest must validate and publish the objects actually stored.
+	decoded.fromExisting = true
+	return decoded, nil
 }
 
 func decodeSnapshotSchemaObject(ctx context.Context, data []byte) (snapshotSchemaData, error) {
@@ -712,6 +716,21 @@ func normalizeReusableSnapshotShardKey(key string) string {
 	return key[:idx+len(marker)] + "*" + rest[slash:]
 }
 
+// A retry after changing the pack policy may select different physical
+// objects. Only expand a pack whose filename matches exactly the
+// listed shard IDs. The full tenant, path, relation, count and per-shard
+// hashes are still compared.
+func snapshotMemberKey(key, shard string, members map[string][]indexPackItem) string {
+	normalized := normalizeReusableSnapshotShardKey(key)
+	ids := members[key]
+	if len(ids) > 1 && len(ids) <= snapshotPackWidth && normalized != key {
+		if dir, ok := strings.CutSuffix(normalized, "/"+identity.ObjectSegment(indexPackID(ids))+".parquet"); ok {
+			return dir + "/" + identity.ObjectSegment(shard) + ".parquet"
+		}
+	}
+	return normalized
+}
+
 func equivalentShardedSnapshotCatalog(left, right ShardedSnapshotCatalog) bool {
 	// Decode and verify the original order-sensitive hash before calling this.
 	// Older writers emitted edge shards in arbitrary order; changing the disk
@@ -722,16 +741,28 @@ func equivalentShardedSnapshotCatalog(left, right ShardedSnapshotCatalog) bool {
 	// counts, and content hashes—while arbitrary/tampered keys still conflict!
 	normPages := func(in []SnapshotEntityPageSpec) []SnapshotEntityPageSpec {
 		out := append([]SnapshotEntityPageSpec(nil), in...)
+		members := make(map[string][]indexPackItem)
+		for _, spec := range in {
+			if strings.Contains(spec.Key, "/"+indexPackPrefix) {
+				members[spec.Key] = append(members[spec.Key], indexPackItem{ID: spec.Shard})
+			}
+		}
 		for i := range out {
-			out[i].Key = normalizeReusableSnapshotShardKey(out[i].Key)
+			out[i].Key = snapshotMemberKey(out[i].Key, out[i].Shard, members)
 			out[i].Size = 0
 		}
 		return out
 	}
 	normShards := func(in []SnapshotEdgeShardSpec) []SnapshotEdgeShardSpec {
 		out := append([]SnapshotEdgeShardSpec(nil), in...)
+		members := make(map[string][]indexPackItem)
+		for _, spec := range in {
+			if strings.Contains(spec.Key, "/"+indexPackPrefix) {
+				members[spec.Key] = append(members[spec.Key], indexPackItem{ID: spec.Shard})
+			}
+		}
 		for i := range out {
-			out[i].Key = normalizeReusableSnapshotShardKey(out[i].Key)
+			out[i].Key = snapshotMemberKey(out[i].Key, out[i].Shard, members)
 			out[i].Size = 0
 		}
 		return out

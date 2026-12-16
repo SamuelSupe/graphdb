@@ -63,7 +63,7 @@ func (s *TenantStore) beginDirectCommit(ctx context.Context, tenantID string, re
 		Result:    CommitResult{Manifest: Manifest{TenantID: tenantID}},
 		StartedAt: started,
 	}
-	data, err := marshalParquetDirectCommitRecord(ctx, pending)
+	data, err := encodeParquetDirectCommitRecord(ctx, pending, s.s3IngestOptimizations)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -149,7 +149,7 @@ func (s *TenantStore) completeDirectCommit(ctx context.Context, reservation *dir
 }
 
 func (s *TenantStore) updateDirectCommitReservation(ctx context.Context, reservation *directCommitReservation, record DirectCommitRecord) error {
-	data, err := marshalParquetDirectCommitRecord(ctx, record)
+	data, err := encodeParquetDirectCommitRecord(ctx, record, s.s3IngestOptimizations)
 	if err != nil {
 		return err
 	}

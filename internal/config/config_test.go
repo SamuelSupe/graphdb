@@ -28,6 +28,9 @@ func TestLoadCloudNativeObjectStorageDefaultsAndS3Config(t *testing.T) {
 	// Custom S3 endpoint defaults PathStyle=true unless overridden.
 	t.Setenv("GRAPHDB_S3_ENDPOINT", "http://minio:9000")
 	t.Setenv("GRAPHDB_S3_REGION", "ap-northeast-1")
+	t.Setenv("GRAPHDB_S3_DISABLE_INGEST_OPTIMIZATIONS", "true")
+	t.Setenv("GRAPHDB_S3_DISABLE_INDEX_OPTIMIZATIONS", "true")
+	t.Setenv("GRAPHDB_S3_DISABLE_RECEIPT_DIRECTORY", "true")
 	t.Setenv("GRAPHDB_S3_ACCESS_KEY_ID", "ak")
 	t.Setenv("GRAPHDB_S3_SECRET_ACCESS_KEY", "sk")
 	t.Setenv("GRAPHDB_S3_RANGE_BLOCK_BYTES", "512KiB")
@@ -40,6 +43,9 @@ func TestLoadCloudNativeObjectStorageDefaultsAndS3Config(t *testing.T) {
 	}
 	if !cfg.S3.PathStyle || cfg.S3.Endpoint != "http://minio:9000" || cfg.S3.Region != "ap-northeast-1" || cfg.S3.RangeBlockBytes != 512<<10 || cfg.S3.MaxInlineObjectBytes != 1<<20 {
 		t.Fatalf("unexpected custom S3 config: %+v", cfg.S3)
+	}
+	if !cfg.S3.DisableIngestOptimizations || !cfg.S3.DisableIndexOptimizations || !cfg.S3.DisableReceiptDirectory {
+		t.Fatal("S3 rollback settings ignored")
 	}
 	if cfg.WriterLeaseTTL != 15*time.Second || cfg.GCGracePeriod != 2*time.Minute {
 		t.Fatalf("unexpected custom lease/GC config: lease=%s grace=%s", cfg.WriterLeaseTTL, cfg.GCGracePeriod)

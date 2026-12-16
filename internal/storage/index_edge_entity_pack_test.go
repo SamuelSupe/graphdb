@@ -467,41 +467,47 @@ func TestPackedReverseEdgeShardDecoderStreamsRowsAndReusesHash(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal packed reverse edge shard: %v", err)
 	}
-	data = rewriteEdgeShardWithRowGroups(t, ctx, data, 64)
-	full, err := decodeParquetEdgeShard(ctx, data, pack.TenantID, pack.RelationType, pack.Shard, pack.Version)
+	fragmented := rewriteEdgeShardWithRowGroups(t, ctx, data, 64)
+	compact, err := encodeParquetEdgeShard(ctx, pack, true)
 	if err != nil {
-		t.Fatalf("decode physical pack: %v", err)
+		t.Fatal(err)
 	}
-	if len(full.Edges) != expectedByID.Len() {
-		t.Fatalf("physical pack edges=%d, want %d", len(full.Edges), expectedByID.Len())
-	}
-	for _, edge := range full.Edges {
-		want, ok := expectedByID.Get(edge.ID)
-		if !ok {
-			t.Fatalf("physical pack returned unexpected edge %#v", edge)
-		}
-		assertPackedEdgeMetadata(t, edge, want)
-	}
-	for _, shardID := range logicalShards {
-		decoded, err := decodeParquetEdgeShard(ctx, data, pack.TenantID, pack.RelationType, shardID, pack.Version)
+	for _, data := range [][]byte{fragmented, compact} {
+		full, err := decodeParquetEdgeShard(ctx, data, pack.TenantID, pack.RelationType, pack.Shard, pack.Version)
 		if err != nil {
-			t.Fatalf("decode logical shard %s: %v", shardID, err)
+			t.Fatalf("decode physical pack: %v", err)
 		}
-		wantCount := 0
-		for _, edge := range expectedByID.All() {
-			if edgeShardID(edge.To) == shardID {
-				wantCount++
-			}
+		if len(full.Edges) != expectedByID.Len() {
+			t.Fatalf("physical pack edges=%d, want %d", len(full.Edges), expectedByID.Len())
 		}
-		if len(decoded.Edges) != wantCount {
-			t.Fatalf("logical shard %s edges=%d, want %d", shardID, len(decoded.Edges), wantCount)
-		}
-		for _, edge := range decoded.Edges {
-			want := expectedByID.At(edge.ID)
-			if edgeShardID(edge.To) != shardID {
-				t.Fatalf("logical shard %s returned edge for %s: %#v", shardID, edge.To, edge)
+		for _, edge := range full.Edges {
+			want, ok := expectedByID.Get(edge.ID)
+			if !ok {
+				t.Fatalf("physical pack returned unexpected edge %#v", edge)
 			}
 			assertPackedEdgeMetadata(t, edge, want)
+		}
+		for _, shardID := range logicalShards {
+			decoded, err := decodeParquetEdgeShard(ctx, data, pack.TenantID, pack.RelationType, shardID, pack.Version)
+			if err != nil {
+				t.Fatalf("decode logical shard %s: %v", shardID, err)
+			}
+			wantCount := 0
+			for _, edge := range expectedByID.All() {
+				if edgeShardID(edge.To) == shardID {
+					wantCount++
+				}
+			}
+			if len(decoded.Edges) != wantCount {
+				t.Fatalf("logical shard %s edges=%d, want %d", shardID, len(decoded.Edges), wantCount)
+			}
+			for _, edge := range decoded.Edges {
+				want := expectedByID.At(edge.ID)
+				if edgeShardID(edge.To) != shardID {
+					t.Fatalf("logical shard %s returned edge for %s: %#v", shardID, edge.To, edge)
+				}
+				assertPackedEdgeMetadata(t, edge, want)
+			}
 		}
 	}
 

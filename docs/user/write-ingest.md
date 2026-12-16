@@ -397,7 +397,10 @@ same idempotency key when retrying an ambiguous submission. Send
 `Prefer: wait=committed` when the caller needs the terminal result before
 proceeding. On standalone WAL this wakes the tenant's flush through the accepted
 batch, skipping the normal batching interval. Earlier batches and retry backoff
-still apply. Cancellation, timeout, service failure, or forced shutdown ends
+still apply. With adaptive flushing on S3, an acceptance already in progress
+for the same tenant can join the group for up to 50 ms after the first batch
+enters the queue, bounded by the flush interval. With no such peer the batch
+is scheduled immediately. Cancellation, timeout, service failure, or forced shutdown ends
 the wait without revoking durable acceptance. A service failure returns its
 storage error instead of a request timeout. Keep `Location` for a status query
 after recovery, or retry with the same batch identity:

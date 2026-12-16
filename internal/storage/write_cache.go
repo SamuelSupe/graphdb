@@ -59,6 +59,9 @@ func (s *TenantStore) loadForWriteLocked(ctx context.Context, tenantID string) (
 		attribute.Bool("graphdb.write_cache.hit", false),
 	)
 	if len(s.readerCaches()) > 0 {
+		if err := ValidateTenantID(tenantID); err != nil {
+			return loadedGraph{}, err
+		}
 		manifest, meta, manifestErr := s.getManifest(ctx, tenantID)
 		if manifestErr != nil {
 			return loadedGraph{}, manifestErr
@@ -66,8 +69,10 @@ func (s *TenantStore) loadForWriteLocked(ctx context.Context, tenantID string) (
 		if cached, ok := s.readerGraphForWrite(tenantID, manifest, meta); ok {
 			return cached, nil
 		}
+		loaded, err = s.loadGraphWithManifestRetry(ctx, tenantID, manifest, meta)
+	} else {
+		loaded, err = s.loadWithMeta(ctx, tenantID)
 	}
-	loaded, err = s.loadWithMeta(ctx, tenantID)
 	if err == nil {
 		span.SetAttributes(attribute.Int64("graphdb.write_cache.current_manifest_version", loaded.Manifest.Version))
 	}

@@ -96,7 +96,7 @@ func TestSnapshotEdgeCacheSharesBudgetAndIntegrityChecksBypassIt(t *testing.T) {
 	store, _, catalog := snapshotCacheFixture(t)
 	ctx := context.Background()
 	spec := catalog.EdgeShards[0]
-	if _, _, err := store.loadSnapshotEdgeShardMeasured(ctx, "tenant-a", catalog.Version, spec, true); err != nil {
+	if _, _, err := store.loadSnapshotEdgeShardMeasured(ctx, "tenant-a", catalog.Version, spec, snapshotReadSource{allowCache: true}); err != nil {
 		t.Fatal(err)
 	}
 	key := snapshotEdgeCacheKey("tenant-a", catalog.Version, spec)
@@ -177,7 +177,7 @@ func TestSnapshotDecodeWaitIsMeasuredSeparately(t *testing.T) {
 	defer release()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
-	_, stats, err := store.loadSnapshotEdgeShardMeasured(ctx, "tenant-a", catalog.Version, catalog.EdgeShards[0], false)
+	_, stats, err := store.loadSnapshotEdgeShardMeasured(ctx, "tenant-a", catalog.Version, catalog.EdgeShards[0], snapshotReadSource{})
 	if !errors.Is(err, context.DeadlineExceeded) || stats.decodeWait < 20*time.Millisecond || stats.decodeDuration < stats.decodeWait {
 		t.Fatalf("decode stats=%#v err=%v", stats, err)
 	}

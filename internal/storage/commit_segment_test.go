@@ -105,6 +105,59 @@ func (s *concurrentCommitTailReadStore) Get(ctx context.Context, key string) ([]
 	return data, nil
 }
 
+func TestS3CommitSegmentReplayKeepsPublishedSizeAndDeltaHints(t *testing.T) {
+	ctx := t.Context()
+	const tenant = "tenant-a"
+	for _, firstCompact := range []bool{true, false} {
+		t.Run(fmt.Sprintf("first_compact_%t", firstCompact), func(t *testing.T) {
+			files := NewMemoryStore()
+			store := NewTenantStore(files, "test")
+			var items []commitSegmentItem
+			for v := int64(1); v <= 4; v++ {
+				c := graph.Commit{ID: fmt.Sprintf("commit-%d", v), LayoutVersion: CurrentObjectLayoutVersion, Version: v, TenantID: tenant, CreatedAt: time.Now().UTC(),
+					DeltaFingerprint: fmt.Sprintf("%064x", v), Mutations: graph.Mutations{UpsertEntities: []graph.Entity{{ID: fmt.Sprintf("host:%d", v), Kind: "host"}}}}
+				items = append(items, commitSegmentItem{Key: store.commitKey(tenant, v, c.ID), Commit: c})
+			}
+			store.s3IngestOptimizations = firstCompact
+			first, err := store.prepareCommitSegment(ctx, tenant, items, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.putPreparedCommitSegment(ctx, tenant, first); err != nil {
+				t.Fatal(err)
+			}
+			store.s3IngestOptimizations = !firstCompact
+			second, err := store.prepareCommitSegment(ctx, tenant, items, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if first.ref.Key != second.ref.Key || first.ref.Size == second.ref.Size {
+				t.Fatalf("expected same logical key and different encodings: %+v %+v", first.ref, second.ref)
+			}
+			got, err := store.putPreparedCommitSegment(ctx, tenant, second)
+			if err != nil || got != first.ref {
+				t.Fatalf("physical size lost on retry: %+v, %v", got, err)
+			}
+			cold := NewTenantStore(files, "test")
+			loaded, err := cold.loadCommitSegment(ctx, tenant, got)
+			if err != nil || len(loaded) != len(items) {
+				t.Fatalf("cold decode: %d, %v", len(loaded), err)
+			}
+			for i, it := range loaded {
+				if it.Commit.DeltaFingerprint != items[i].Commit.DeltaFingerprint || it.Commit.Mutations.UpsertEntities[0].ID != items[i].Commit.Mutations.UpsertEntities[0].ID {
+					t.Fatalf("commit %d changed: %+v", i, it)
+				}
+			}
+			if err := files.Put(ctx, first.ref.Key, []byte("bad segment")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.putPreparedCommitSegment(ctx, tenant, second); err == nil {
+				t.Fatal("corrupt segment accepted on retry")
+			}
+		})
+	}
+}
+
 func TestTenantStoreSegmentsCommitTailAndLoadsAfterLooseCleanup(t *testing.T) {
 	ctx := WithMutationTime(context.Background(), time.Date(2026, 10, 3, 10, 11, 12, 13, time.FixedZone("UTC+8", 8*60*60)))
 	store := NewTenantStore(NewMemoryStore(), "test")
@@ -153,6 +206,63 @@ func TestTenantStoreSegmentsCommitTailAndLoadsAfterLooseCleanup(t *testing.T) {
 	}
 }
 
+func TestReaderAdvancesVerifiedTailWithoutReopeningHistory(t *testing.T) {
+	ctx := t.Context()
+	const tenant = "tenant-a"
+	objects := NewMemoryStore()
+	writer := NewTenantStore(objects, "test")
+	defer writer.StopBackground()
+	add := func(n int) {
+		t.Helper()
+		req := ingestEntityRequest(fmt.Sprintf("batch-%d", n), "host:1")
+		req.Items[0].Entity.Fields["name"] = fmt.Sprintf("name-%d", n)
+		extra := ingestEntityRequest(fmt.Sprintf("extra-%d", n), fmt.Sprintf("host:%d", 100+n))
+		result, err := writer.IngestDurableBatch(ctx, tenant, []IngestBatchEntry{{Request: req}, {Request: extra}})
+		if err != nil || len(result) != 2 || result[1].Version != int64(2*n) {
+			t.Fatalf("write %d: %+v, %v", n, result, err)
+		}
+	}
+	add(1)
+	g, m, err := writer.Load(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	add(2)
+	add(3)
+	head, err := writer.CurrentManifest(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reads := newCountingReadStore(objects)
+	tracked := &concurrentSegmentReadStore{ObjectStore: reads}
+	reader := NewTenantStoreWithOptions(tracked, "test", TenantStoreOptions{ReadOnly: true, SegmentLoadConcurrency: 2})
+	defer reader.StopBackground()
+	reader.s3IndexOptimizations = true
+	reader.manifestVersions = &manifestVersionHints{}
+	advanced, ok, err := reader.advanceGraphToManifest(ctx, tenant, g, m, head)
+	if err != nil || !ok || advanced.Version != 6 {
+		t.Fatalf("advance: %v, %v", ok, err)
+	}
+	if n := reads.CountContains("/commits/segments/"); n != 2 || tracked.MaxActive() != 2 {
+		t.Fatalf("new segment reads=%d concurrency=%d, want 2 each", n, tracked.MaxActive())
+	}
+	check := func(g *graph.Graph, n int, wantHash string) {
+		t.Helper()
+		h, err := g.ContentHash()
+		if err != nil || h != wantHash || g.Version != int64(2*n) || g.Entities.At("host:1").Fields["name"] != fmt.Sprintf("name-%d", n) {
+			t.Fatalf("graph %d got version %d name %v hash %s: %v", n, g.Version, g.Entities.At("host:1").Fields["name"], h, err)
+		}
+	}
+	check(g, 1, m.DataHash)
+	check(advanced, 3, head.DataHash)
+	wrong := head
+	wrong.DataHash = m.DataHash
+	if _, ok, err := reader.advanceGraphToManifest(ctx, tenant, g, m, wrong); err != nil || ok {
+		t.Fatalf("mismatched hash accepted=%v, %v", ok, err)
+	}
+	check(g, 1, m.DataHash)
+}
+
 func TestTenantStoreCommitSegmentLoadHonorsConfiguredConcurrency(t *testing.T) {
 	ctx := context.Background()
 	objects := NewMemoryStore()
@@ -193,6 +303,22 @@ func TestTenantStoreCommitSegmentLoadHonorsConfiguredConcurrency(t *testing.T) {
 		if _, ok := loaded.GetEntity(fmt.Sprintf("host:%03d", i)); !ok {
 			t.Fatalf("missing host:%03d after ordered replay", i)
 		}
+	}
+
+	reads := newCountingReadStore(objects)
+	tracked = &concurrentSegmentReadStore{ObjectStore: reads}
+	reader := NewTenantStoreWithOptions(tracked, "test", TenantStoreOptions{ReadOnly: true, SegmentLoadConcurrency: 2})
+	reader.s3IndexOptimizations = true
+	target := manifest.CommitSegments[2].FirstVersion
+	schema, ok, err := reader.readSchemaFromManifestAtVersion(ctx, "tenant-a", manifest, target)
+	if err != nil || !ok || schema.Version != target {
+		t.Fatalf("schema at %d: got %v, %v, %v", target, schema, ok, err)
+	}
+	if n := reads.CountContains("/commits/segments/"); n != 3 {
+		t.Fatalf("schema loaded %d segments, want only the three through target", n)
+	}
+	if tracked.MaxActive() != 2 {
+		t.Fatalf("concurrent schema reads = %d, want 2", tracked.MaxActive())
 	}
 }
 

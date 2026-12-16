@@ -108,12 +108,20 @@ func (s *TenantStore) ListReaderHeartbeatsWithOptions(ctx context.Context, tenan
 	prefix := s.readerHeartbeatPrefix(tenantID)
 	cursor := ""
 	scanned := 0
+	pageSize := 256
+	listPage := listObjectPage
+	var cache *WriterObjectCache
+	if s.s3IndexOptimizations && s.coordStore() == nil {
+		pageSize = gcRemotePageSize
+		listPage = listProofPage
+		cache = FindWriterObjectCache(s.Objects)
+	}
 	for {
-		pageLimit := min(256, options.ScanLimit-scanned)
+		pageLimit := min(pageSize, options.ScanLimit-scanned)
 		if pageLimit <= 0 {
 			return nil, fmt.Errorf("%w after %d records for tenant %q", errReaderHeartbeatScanIncomplete, scanned, tenantID)
 		}
-		objects, next, err := listObjectPage(
+		objects, next, err := listPage(
 			ctx,
 			s.Objects,
 			prefix,
@@ -129,41 +137,41 @@ func (s *TenantStore) ListReaderHeartbeatsWithOptions(ctx context.Context, tenan
 			if !ok {
 				continue
 			}
-			s.clearWriterObjectKey(object.Key)
-			data, meta, err := s.Objects.GetWithMeta(ctx, object.Key)
+			heartbeat, meta, err := s.readListedHeartbeat(ctx, tenantID, readerID, object, cache)
 			if errors.Is(err, ErrNotFound) {
 				continue
 			}
 			if err != nil {
 				return nil, err
 			}
-			if !isParquetBytes(data) {
-				return nil, fmt.Errorf("unsupported reader heartbeat %q: only parquet heartbeats are readable", object.Key)
-			}
-			heartbeat, err := decodeParquetReaderHeartbeat(ctx, data)
-			if err != nil {
-				return nil, err
-			}
-			if heartbeat.TenantID != tenantID {
-				return nil, fmt.Errorf("reader heartbeat tenant mismatch: path tenant %q contains tenant %q", tenantID, heartbeat.TenantID)
-			}
-			if heartbeat.ReaderID != readerID {
-				return nil, fmt.Errorf("reader heartbeat id mismatch: path reader %q contains reader %q", readerID, heartbeat.ReaderID)
-			}
 			expired := options.MaxAge > 0 && !heartbeat.LastSeenAt.IsZero() && now.Sub(heartbeat.LastSeenAt) > options.MaxAge
 			if expired && options.DeleteExpired {
-				err := s.Objects.DeleteConditional(
-					ctx,
-					object.Key,
-					PutCondition{IfMatch: meta.ETag},
-				)
-				if err != nil && !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrConflict) && !errors.Is(err, ErrConditionalDeleteUnsupported) {
+				if meta.ETag == "" {
+					return nil, fmt.Errorf("%w: missing reader heartbeat ETag", errReaderHeartbeatScanIncomplete)
+				}
+				err := s.Objects.DeleteConditional(ctx, object.Key, PutCondition{IfMatch: meta.ETag})
+				switch {
+				case err == nil || errors.Is(err, ErrNotFound):
+					s.deleteReaderHeartbeatWrite(tenantID + "\x00" + readerID)
+					continue
+				case errors.Is(err, ErrConflict):
+					// A reader may have renewed since the listing. Do not
+					// accidentally drop that reader from this GC watermark.
+					heartbeat, _, err = s.readListedHeartbeat(ctx, tenantID, readerID, object, nil)
+					if errors.Is(err, ErrNotFound) {
+						continue
+					}
+					if err != nil {
+						return nil, err
+					}
+					if !heartbeat.LastSeenAt.IsZero() && now.Sub(heartbeat.LastSeenAt) > options.MaxAge {
+						continue
+					}
+				case errors.Is(err, ErrConditionalDeleteUnsupported):
+					continue
+				default:
 					return nil, err
 				}
-				if err == nil || errors.Is(err, ErrNotFound) {
-					s.deleteReaderHeartbeatWrite(tenantID + "\x00" + readerID)
-				}
-				continue
 			}
 			items = append(items, heartbeat)
 			if len(items) > options.Limit {
@@ -185,6 +193,43 @@ func (s *TenantStore) ListReaderHeartbeatsWithOptions(ctx context.Context, tenan
 		return items[i].LastSeenAt.After(items[j].LastSeenAt)
 	})
 	return items, nil
+}
+
+// A fresh, complete S3 listing can validate bytes already in the writer
+// cache. Never reuse the list itself, negative hits or unversioned bytes.
+func (s *TenantStore) readListedHeartbeat(ctx context.Context, tenantID, readerID string, object ObjectInfo, cache *WriterObjectCache) (ReaderHeartbeat, ObjectMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return ReaderHeartbeat{}, ObjectMeta{}, err
+	}
+	var data []byte
+	var meta ObjectMeta
+	if cache != nil && object.ETag != "" && object.Size > 0 {
+		if cached, m, hit, err := cache.getDataWithMeta(object.Key); hit && err == nil && m.ETag == object.ETag && int64(len(cached)) == object.Size && m.LastModified.Equal(object.LastModified) {
+			data, meta = cached, m
+		}
+	}
+	if data == nil {
+		s.clearWriterObjectKey(object.Key)
+		var err error
+		data, meta, err = s.Objects.GetWithMeta(ctx, object.Key)
+		if err != nil {
+			return ReaderHeartbeat{}, ObjectMeta{}, err
+		}
+	}
+	if !isParquetBytes(data) {
+		return ReaderHeartbeat{}, ObjectMeta{}, fmt.Errorf("unsupported reader heartbeat %q: only parquet heartbeats are readable", object.Key)
+	}
+	heartbeat, err := decodeParquetReaderHeartbeat(ctx, data)
+	if err != nil {
+		return ReaderHeartbeat{}, ObjectMeta{}, err
+	}
+	if heartbeat.TenantID != tenantID {
+		return ReaderHeartbeat{}, ObjectMeta{}, fmt.Errorf("reader heartbeat tenant mismatch: path tenant %q contains tenant %q", tenantID, heartbeat.TenantID)
+	}
+	if heartbeat.ReaderID != readerID {
+		return ReaderHeartbeat{}, ObjectMeta{}, fmt.Errorf("reader heartbeat id mismatch: path reader %q contains reader %q", readerID, heartbeat.ReaderID)
+	}
+	return heartbeat, meta, nil
 }
 
 func (s *TenantStore) ReaderHeartbeatID() string {

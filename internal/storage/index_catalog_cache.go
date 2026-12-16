@@ -157,15 +157,10 @@ func finishSingleflightCatalogLoad[T any](
 	s.lockMu.Unlock()
 }
 
-func (s *TenantStore) getCachedIndexCatalogFreshLocked(
-	tenantID string,
-	now time.Time,
-) (IndexCatalog, ObjectMeta, bool) {
-	cached, ok := s.indexCatalogCache[tenantID]
-	if !ok || now.Sub(cached.checkedAt) >= s.lifecycleCacheTTL() {
-		return IndexCatalog{}, ObjectMeta{}, false
-	}
-	return copyIndexCatalog(cached.catalog), cached.meta, true
+type indexCatalogRead struct {
+	forceRefresh bool
+	minimum      int64
+	borrow       bool
 }
 
 func (s *TenantStore) loadIndexCatalog(
@@ -173,14 +168,35 @@ func (s *TenantStore) loadIndexCatalog(
 	tenantID string,
 	forceRefresh bool,
 ) (IndexCatalog, ObjectMeta, error) {
+	return s.readIndexCatalog(ctx, tenantID, indexCatalogRead{forceRefresh: forceRefresh})
+}
+
+func (s *TenantStore) readIndexCatalog(ctx context.Context, tenantID string, read indexCatalogRead) (IndexCatalog, ObjectMeta, error) {
 	return loadSingleflightCatalog(s, ctx, tenantID, catalogSingleflightOps[IndexCatalog]{
-		forceRefresh: forceRefresh,
+		forceRefresh: read.forceRefresh,
 		abortMessage: "index catalog load aborted",
-		getFresh:     s.getCachedIndexCatalogFreshLocked,
-		getLoads:     func() map[string]*indexCatalogLoad { return s.indexCatalogLoads },
-		setLoads:     func(m map[string]*indexCatalogLoad) { s.indexCatalogLoads = m },
-		getGen:       func(tenantID string) uint64 { return s.indexCatalogGeneration[tenantID] },
-		fetch:        s.getIndexCatalogWithMeta,
+		getFresh: func(id string, now time.Time) (IndexCatalog, ObjectMeta, bool) {
+			// A cached older catalog can force a full graph load even after
+			// the writer has caught up. Join one revalidation on a reader.
+			// If still behind, respect the usual TTL while writes continue.
+			c, ok := s.indexCatalogCache[id]
+			if read.forceRefresh || !ok || now.Sub(c.checkedAt) >= s.lifecycleCacheTTL() {
+				return IndexCatalog{}, ObjectMeta{}, false
+			}
+			if s.ReadOnly && read.minimum > 0 && c.meta.Exists && !c.checkedBehind && c.catalog.Version < read.minimum {
+				return IndexCatalog{}, ObjectMeta{}, false
+			}
+			// Entries are replaced, never edited. Only internal scans and the
+			// request's immutable query view may retain a shared catalog.
+			if !read.borrow {
+				c.catalog = copyIndexCatalog(c.catalog)
+			}
+			return c.catalog, c.meta, true
+		},
+		getLoads: func() map[string]*indexCatalogLoad { return s.indexCatalogLoads },
+		setLoads: func(m map[string]*indexCatalogLoad) { s.indexCatalogLoads = m },
+		getGen:   func(tenantID string) uint64 { return s.indexCatalogGeneration[tenantID] },
+		fetch:    s.getIndexCatalogWithMeta,
 		prepare: func(catalog *IndexCatalog, err error) {
 			if err == nil && catalog.contentHash == "" {
 				catalog.contentHash, _ = indexCatalogContentHash(*catalog)
@@ -189,10 +205,11 @@ func (s *TenantStore) loadIndexCatalog(
 		store: func(tenantID string, catalog IndexCatalog, meta ObjectMeta, err error, now time.Time) {
 			if err == nil {
 				s.setCachedIndexCatalogEntryLocked(tenantID, cachedIndexCatalog{
-					catalog:     copyIndexCatalog(catalog),
-					meta:        meta,
-					contentHash: catalog.contentHash,
-					checkedAt:   now,
+					checkedBehind: catalog.Version < read.minimum,
+					catalog:       copyIndexCatalog(catalog),
+					meta:          meta,
+					contentHash:   catalog.contentHash,
+					checkedAt:     now,
 				})
 			} else if errors.Is(err, ErrNotFound) {
 				s.setCachedIndexCatalogEntryLocked(tenantID, cachedIndexCatalog{

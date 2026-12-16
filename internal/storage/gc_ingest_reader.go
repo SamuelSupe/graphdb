@@ -46,12 +46,12 @@ type gcIngestReceiptRead struct {
 // Reads through the normal wrappers, but uses OpenReader instead of the writer
 // payload LRU. Unknown/expired receipts still undergo the complete decoder and
 // content hash checks; the exact same opened file supplies the conditional ETag.
-func (s *TenantStore) readIngestReceiptForGC(ctx context.Context, tenant, key string, cutoff time.Time, options GCOptions, checkpoint *gcCheckpointRunner) (result gcIngestReceiptRead, err error) {
-	return s.readIngestReceiptForGCWithBuffers(ctx, tenant, key, cutoff, options, checkpoint, sharedGCReceiptBuffers)
+func (s *TenantStore) readIngestReceiptForGC(ctx context.Context, tenant string, object ObjectInfo, cutoff time.Time, options GCOptions, checkpoint *gcCheckpointRunner) (result gcIngestReceiptRead, err error) {
+	return s.readIngestReceiptForGCWithBuffers(ctx, tenant, object, cutoff, options, checkpoint, sharedGCReceiptBuffers)
 }
 
-func (s *TenantStore) readIngestReceiptForGCWithBuffers(ctx context.Context, tenant, key string, cutoff time.Time, options GCOptions, checkpoint *gcCheckpointRunner, buffers *gcReceiptBufferPool) (result gcIngestReceiptRead, err error) {
-	_ = tenant
+func (s *TenantStore) readIngestReceiptForGCWithBuffers(ctx context.Context, tenant string, object ObjectInfo, cutoff time.Time, options GCOptions, checkpoint *gcCheckpointRunner, buffers *gcReceiptBufferPool) (result gcIngestReceiptRead, err error) {
+	key := object.Key
 	if !options.UseReceiptHints || !hasRandomAccessObjectStore(s.Objects) {
 		data, meta, err := s.Objects.GetWithMeta(withExpectedObjectNotFound(ctx), key)
 		if err != nil {
@@ -72,7 +72,11 @@ func (s *TenantStore) readIngestReceiptForGCWithBuffers(ctx context.Context, ten
 	if err := objectContextErr(ctx); err != nil {
 		return result, err
 	}
-	lease, hit := s.ingestReceiptHints.acquire(s.tenantObjectPrefix(tenant), key, cutoff)
+	var hintETag string
+	if s.s3IngestOptimizations {
+		hintETag = object.ETag
+	}
+	lease, hit := s.ingestReceiptHints.acquire(s.tenantObjectPrefix(tenant), key, hintETag, cutoff)
 	if hit {
 		checkpoint.recordObject(key, "receipt_hint_hit")
 		result.retained = true
@@ -80,8 +84,9 @@ func (s *TenantStore) readIngestReceiptForGCWithBuffers(ctx context.Context, ten
 	}
 	checkpoint.recordObject(key, "receipt_hint_miss")
 	var finished time.Time
+	var sourceETag string
 	defer func() {
-		if err != nil {
+		if err != nil || (hintETag != "" && sourceETag != hintETag) {
 			finished = time.Time{}
 		}
 		s.ingestReceiptHints.finish(lease, finished)
@@ -98,7 +103,6 @@ func (s *TenantStore) readIngestReceiptForGCWithBuffers(ctx context.Context, ten
 	if err != nil {
 		return result, err
 	}
-	var sourceETag string
 	if etagger, ok := source.(interface{ ObjectETag() string }); ok {
 		sourceETag = etagger.ObjectETag()
 	}

@@ -155,6 +155,83 @@ func TestIngestSchedulerCollectsAcceptedWorkBeforeExpiredDispatch(t *testing.T) 
 	}
 }
 
+func TestWaitCommittedJoinsInflightTenantAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name, peer string
+		interval   time.Duration
+		join, skip bool
+	}{
+		{"concurrent", "tenant-a", 100 * time.Millisecond, true, false},
+		{"bulk interval", "tenant-a", 10 * time.Second, true, false},
+		{"canceled peer", "tenant-a", 100 * time.Millisecond, true, true},
+		{"other tenant", "tenant-b", 10 * time.Second, false, false},
+		{"stalled peer", "tenant-a", 10 * time.Second, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				s := &IngestService{
+					config: IngestServiceConfig{AdaptiveFlush: true, FlushInterval: tc.interval, FlushMaxRequests: 8, FlushMaxBytes: 1024},
+					wal:    &IngestWAL{s3IngestOptimizations: true},
+					runCtx: ctx, enqueueCh: make(chan *ingestPending), readyCh: make(chan ingestTenantFlush, 1),
+					forceCh: make(chan ingestForceRequest), completeCh: make(chan ingestWorkerCompletion),
+					shutdownCh: make(chan struct{}), schedulerOK: make(chan struct{}),
+				}
+				go s.schedule()
+				newItem := func(seq uint64) *ingestPending {
+					return &ingestPending{acceptedLSN: seq, acceptedSequence: seq, done: make(chan struct{}), bytes: 1,
+						envelope: walIngestEnvelope{TenantID: "tenant-a", RecordID: fmt.Sprint(seq), AcceptedAt: time.Now()}}
+				}
+				first, peer := newItem(1), newItem(2)
+				s.mu.Lock()
+				s.accepting = map[string]*ingestAcceptFlight{"second": {tenantID: tc.peer}}
+				s.mu.Unlock()
+				s.enqueueCh <- first
+				done := make(chan error, 1)
+				go func() {
+					_, err := s.WaitCommitted(ctx, acceptanceFromPending(first, "writer", IngestWALDurabilitySync))
+					done <- err
+				}()
+				start := time.Now()
+				synctest.Wait()
+				if tc.join {
+					select {
+					case <-s.readyCh:
+						t.Fatal("synchronous wait split concurrent admissions")
+					default:
+					}
+					time.Sleep(17 * time.Millisecond)
+					s.mu.Lock()
+					delete(s.accepting, "second")
+					s.mu.Unlock()
+					peer.skipSequence = tc.skip
+					s.enqueueCh <- peer
+				}
+				select {
+				case f := <-s.readyCh:
+					want := 1
+					if tc.join && !tc.skip {
+						want = 2
+					}
+					if len(f.items) != want || f.items[0] != first || want == 2 && f.items[1] != peer {
+						t.Fatalf("group size %d, want %d in WAL order", len(f.items), want)
+					}
+					if tc.peer != "tenant-a" && time.Since(start) > 0 {
+						t.Fatalf("unrelated admission delayed synchronous wait by %v", time.Since(start))
+					}
+				case <-time.After(60 * time.Millisecond):
+					t.Fatalf("synchronous wait inherited the normal batching delay (%v)", time.Since(start))
+				}
+				close(first.done)
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
 func TestWaitCommittedDoesNotForceLaterBatches(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
@@ -241,6 +318,95 @@ func TestWALBurstDrainsPartialGroupsWithoutAdvancingOtherTenants(t *testing.T) {
 			t.Fatalf("idle tenant %s inherited burst mode", group.tenantID)
 		case <-time.After(time.Second):
 		}
+	})
+}
+
+// Simulate an occupied worker. New admissions must not move an already
+// runnable tenant behind every other tenant whose timer expires in turn.
+func TestIngestSchedulerPreservesReadyOrderDuringContinuousInput(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s := &IngestService{
+			config: IngestServiceConfig{AdaptiveFlush: true, FlushInterval: 100 * time.Millisecond, FlushMaxRequests: 256, FlushMaxBytes: 1024},
+			wal:    &IngestWAL{s3IngestOptimizations: true},
+			runCtx: ctx, enqueueCh: make(chan *ingestPending), readyCh: make(chan ingestTenantFlush),
+			forceCh: make(chan ingestForceRequest), completeCh: make(chan ingestWorkerCompletion),
+			shutdownCh: make(chan struct{}), schedulerOK: make(chan struct{}),
+		}
+		go s.schedule()
+		var seq uint64
+		submit := func(tenant string) {
+			seq++
+			s.enqueueCh <- &ingestPending{acceptedLSN: seq, acceptedSequence: seq, bytes: 1, envelope: walIngestEnvelope{TenantID: tenant, AcceptedAt: time.Now()}}
+		}
+		for range 4 {
+			submit("busy")
+		}
+		submit("quiet")
+		time.Sleep(125 * time.Millisecond)
+		submit("busy")
+		synctest.Wait()
+		first := <-s.readyCh
+		if first.tenantID != "busy" || len(first.items) != 5 || first.items[4].acceptedLSN != 6 {
+			t.Fatalf("dispatched %q (%d requests) before the earliest ready cohort", first.tenantID, len(first.items))
+		}
+		submit("busy")
+		s.completeCh <- ingestWorkerCompletion{tenantID: "busy", maxLSN: 6}
+		time.Sleep(time.Second)
+		if next := <-s.readyCh; next.tenantID != "quiet" || len(next.items) != 1 {
+			t.Fatalf("follow-up overtook waiting tenant: %q (%d requests)", next.tenantID, len(next.items))
+		}
+	})
+}
+
+func TestS3RecoverySharesWorkerWithoutSplittingPreparedCohorts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s := &IngestService{
+			config: IngestServiceConfig{FlushInterval: time.Second, FlushMaxRequests: 2, FlushMaxBytes: 1024},
+			wal:    &IngestWAL{s3IngestOptimizations: true},
+			runCtx: ctx, enqueueCh: make(chan *ingestPending), readyCh: make(chan ingestTenantFlush),
+			completeCh: make(chan ingestWorkerCompletion), schedulerOK: make(chan struct{}),
+		}
+		var initial []*ingestPending
+		for n := uint64(1); n <= 6; n++ {
+			p := &ingestPending{acceptedLSN: n, bytes: 1, envelope: walIngestEnvelope{TenantID: "backlog", AcceptedAt: time.Now().Add(-2 * time.Minute)}}
+			if n <= 3 {
+				p.envelope.Prepared = &IngestPreparedRequest{FlushID: "prepared"}
+			}
+			if n == 6 {
+				p.envelope.TenantID = "other"
+				p.envelope.AcceptedAt = time.Now().Add(-time.Minute)
+			}
+			initial = append(initial, p)
+		}
+		go s.schedule(initial...)
+		check := func(tenant string, expected ...uint64) {
+			t.Helper()
+			select {
+			case g := <-s.readyCh:
+				if g.tenantID != tenant || len(g.items) != len(expected) {
+					t.Fatalf("got %s (%d requests), want %s %v", g.tenantID, len(g.items), tenant, expected)
+				}
+				for i, item := range g.items {
+					if item.acceptedLSN != expected[i] {
+						t.Fatalf("got LSN %d, want %d", item.acceptedLSN, expected[i])
+					}
+				}
+			case <-time.After(100 * time.Millisecond):
+				t.Fatalf("ready work stalled for %s", tenant)
+			}
+		}
+		check("backlog", 1, 2, 3)
+		// New work cannot overtake the original remainder.
+		s.enqueueCh <- &ingestPending{acceptedLSN: 7, bytes: 1, envelope: walIngestEnvelope{TenantID: "backlog", AcceptedAt: time.Now()}}
+		s.completeCh <- ingestWorkerCompletion{tenantID: "backlog", maxLSN: 3}
+		check("other", 6)
+		check("backlog", 4, 5)
+		s.completeCh <- ingestWorkerCompletion{tenantID: "backlog", maxLSN: 5}
+		check("backlog", 7)
 	})
 }
 
@@ -1705,16 +1871,21 @@ func TestIngestDurableRetriesMetadataFailureWithoutDuplicateVersion(t *testing.T
 }
 
 func TestIngestServiceRepairsPartialReceiptBeforeFinalizing(t *testing.T) {
-	for _, missing := range []string{"batch", "idempotency"} {
+	for _, missing := range []string{"batch", "idempotency", "s3-batch", "s3-idempotency"} {
 		t.Run(missing, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			const tenant = "tenant-a"
 			objects := &failIngestRecordOnceStore{ObjectStore: NewMemoryStore()}
-			store := NewTenantStore(objects, "test")
+			var store *TenantStore
+			if strings.HasPrefix(missing, "s3-") {
+				store = newS3IngestTestWriter(t, objects)
+			} else {
+				store = NewTenantStore(objects, "test")
+			}
 			request := ingestEntityRequest("batch-1", "host:1")
 			request.IdempotencyKey = "idem-1"
-			if missing == "batch" {
+			if strings.HasSuffix(missing, "batch") {
 				objects.failKey = store.ingestBatchKey(tenant, request.Source, request.CollectorID, request.BatchID)
 			} else {
 				objects.failKey = store.ingestIdempotencyKey(tenant, request.Source, request.CollectorID, request.IdempotencyKey)

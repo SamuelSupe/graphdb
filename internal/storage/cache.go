@@ -521,7 +521,7 @@ func (c *ReaderCache) runAcquiredLoad(
 		g, manifest, err := cacheEntryGraph(entry, shared)
 		return g, manifest, true, err
 	}
-	manifest, manifestMeta, err := c.Store.getManifest(load.phaseCtx, tenantID)
+	manifest, manifestMeta, err := c.manifestForLoad(load.phaseCtx, tenantID, minVersion, startGen, entry)
 	if err != nil {
 		loadDone = true
 		if err = c.finishLoad(tenantID, load, err); err != nil {

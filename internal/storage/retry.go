@@ -6,7 +6,10 @@ import (
 )
 
 func retryDelay(ctx context.Context, attempt int) error {
-	delay := time.Duration(attempt+1) * 20 * time.Millisecond
+	return waitForRetry(ctx, time.Duration(attempt+1)*20*time.Millisecond)
+}
+
+func waitForRetry(ctx context.Context, delay time.Duration) error {
 	if ctx == nil {
 		time.Sleep(delay)
 		return nil

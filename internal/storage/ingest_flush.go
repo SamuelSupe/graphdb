@@ -3,34 +3,39 @@ package storage
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 )
 
+// Keep a prepared publication intact, even when the new worker has
+// smaller limits than the writer that persisted its plan.
+func (s *IngestService) nextFlushGroupSize(items []*ingestPending) int {
+	end := 1
+	generation := s.pendingAcceptedGeneration(items[0])
+	if plan := items[0].envelope.Prepared; plan != nil {
+		for end < len(items) &&
+			items[end].envelope.Prepared != nil &&
+			items[end].envelope.Prepared.FlushID == plan.FlushID &&
+			s.pendingAcceptedGeneration(items[end]) == generation {
+			end++
+		}
+		return end
+	}
+	bytes := items[0].bytes
+	for end < len(items) && end < s.config.FlushMaxRequests &&
+		bytes+items[end].bytes <= s.config.FlushMaxBytes && items[end].envelope.Prepared == nil &&
+		s.pendingAcceptedGeneration(items[end]) == generation {
+		bytes += items[end].bytes
+		end++
+	}
+	return end
+}
+
 func (s *IngestService) flushTenant(items []*ingestPending) []*ingestPending {
 	for start := 0; start < len(items); {
-		end := start + 1
-		flushID := ""
-		if items[start].envelope.Prepared != nil {
-			flushID = items[start].envelope.Prepared.FlushID
-			generation := s.pendingAcceptedGeneration(items[start])
-			for end < len(items) &&
-				items[end].envelope.Prepared != nil &&
-				items[end].envelope.Prepared.FlushID == flushID &&
-				s.pendingAcceptedGeneration(items[end]) == generation {
-				end++
-			}
-		} else {
-			generation := s.pendingAcceptedGeneration(items[start])
-			bytes := items[start].bytes
-			for end < len(items) && end-start < s.config.FlushMaxRequests &&
-				bytes+items[end].bytes <= s.config.FlushMaxBytes && items[end].envelope.Prepared == nil &&
-				s.pendingAcceptedGeneration(items[end]) == generation {
-				bytes += items[end].bytes
-				end++
-			}
-		}
+		end := start + s.nextFlushGroupSize(items[start:])
 		retry := s.flushTenantGroup(items[start:end])
 		if len(retry) > 0 {
 			return append(retry, items[end:]...)
@@ -179,6 +184,7 @@ func (s *IngestService) flushTenantGroup(items []*ingestPending) []*ingestPendin
 	}
 
 	flushCtx, cancel := context.WithTimeout(flushCtx, s.config.FlushTimeout)
+	var statusReads sync.WaitGroup
 	results, err := s.store.IngestDurableBatchWithHooks(
 		flushCtx,
 		tenantID,
@@ -187,6 +193,7 @@ func (s *IngestService) flushTenantGroup(items []*ingestPending) []*ingestPendin
 			Prepared:   preparedHook,
 			IndexDrain: func() <-chan struct{} { return s.walIndexDrain(tenantID, len(items)) },
 			Published: func() {
+				s.prefetchPolledAttemptKeys(flushCtx, items, &statusReads)
 				if s.config.OnGraphPublished != nil {
 					s.config.OnGraphPublished(tenantID)
 				}
@@ -197,6 +204,7 @@ func (s *IngestService) flushTenantGroup(items []*ingestPending) []*ingestPendin
 		},
 	)
 	cancel()
+	statusReads.Wait()
 	if prepared := items[0].envelope.Prepared; prepared != nil {
 		flushID = prepared.FlushID
 	}

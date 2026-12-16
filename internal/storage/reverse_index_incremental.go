@@ -188,9 +188,14 @@ func (s *TenantStore) writeChangedReverseEdgeShards(
 		shard.TenantID = tenantID
 		changed = append(changed, shard)
 	}
-	// Reverse point reads decode the selected pack. Keep packs small so fewer
-	// writes do not turn into large cold-read amplification.
-	groups := edgeShardDataPackGroupsWithTargetRows(changed, 128)
+	// A remote PUT per small logical shard dominates graph updates. Pack
+	// them like forward edges, but bound the decoded footprint of a cold
+	// reverse lookup. A single oversized shard still gets its own object.
+	rows, maxBytes := 128, int64(0)
+	if s.s3IndexOptimizations {
+		rows, maxBytes = indexPackTargetRows, 8<<20
+	}
+	groups := edgeShardDataPackGroupsWithLimits(changed, rows, maxBytes)
 	return s.runFileWriteJobs(ctx, len(groups), func(workCtx context.Context, index int) error {
 		group := groups[index]
 		pack := mergeEdgeShardPack(group)

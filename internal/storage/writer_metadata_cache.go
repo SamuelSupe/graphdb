@@ -34,10 +34,12 @@ type cachedTenantMetadata struct {
 }
 
 type cachedIndexCatalog struct {
-	catalog     IndexCatalog
-	meta        ObjectMeta
-	contentHash string
-	checkedAt   time.Time
+	missingSnapshotVersion int64
+	checkedBehind          bool
+	catalog                IndexCatalog
+	meta                   ObjectMeta
+	contentHash            string
+	checkedAt              time.Time
 }
 
 func (s *TenantStore) getCachedSourcePolicy(tenantID string) (graph.SourcePolicy, bool, ObjectMeta, bool) {
@@ -228,16 +230,25 @@ func (s *TenantStore) deleteCachedReverseIndexCatalog(tenantID string) {
 	delete(s.reverseIndexCatalogCache, tenantID)
 }
 
+func copyEdgeShards(shards []EdgeShard) []EdgeShard {
+	out := append([]EdgeShard(nil), shards...)
+	for i := range out {
+		out[i].Objects = append([]IndexObject(nil), out[i].Objects...)
+		if root := out[i].AdjacencyRoot; root != nil {
+			ref := *root
+			out[i].AdjacencyRoot = &ref
+		}
+	}
+	return out
+}
+
 func copyIndexCatalog(catalog IndexCatalog) IndexCatalog {
 	catalog.Indexes = append([]IndexSpec(nil), catalog.Indexes...)
 	for i := range catalog.Indexes {
 		catalog.Indexes[i].Objects = append([]IndexObject(nil), catalog.Indexes[i].Objects...)
 		catalog.Indexes[i].TopValues = append([]IndexValueStat(nil), catalog.Indexes[i].TopValues...)
 	}
-	catalog.EdgeShards = append([]EdgeShard(nil), catalog.EdgeShards...)
-	for i := range catalog.EdgeShards {
-		catalog.EdgeShards[i].Objects = append([]IndexObject(nil), catalog.EdgeShards[i].Objects...)
-	}
+	catalog.EdgeShards = copyEdgeShards(catalog.EdgeShards)
 	catalog.EntityPages = append([]EntityPageSpec(nil), catalog.EntityPages...)
 	for i := range catalog.EntityPages {
 		catalog.EntityPages[i].Objects = append([]IndexObject(nil), catalog.EntityPages[i].Objects...)

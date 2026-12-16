@@ -21,7 +21,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var release func()
+	var release, afterReceipt func()
 	if s.IngestService != nil {
 		var pressure func(string) bool
 		if service, ok := s.IngestService.(interface{ WALUnderPressure(string) bool }); ok {
@@ -33,10 +33,11 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 		}
 		release = lease.release
 	} else {
-		release, ok = s.enterWrite(w, r, tenantID)
+		lease, ok := s.enterWriteLease(w, r, tenantID)
 		if !ok {
 			return
 		}
+		release, afterReceipt = lease.release, lease.releaseTenant
 	}
 	released := false
 	releaseOnce := func() {
@@ -67,7 +68,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 	writeCtx, cancel := s.writeExecutionContext(r.Context())
 	defer cancel()
 	directCtx, directSpan := startAPIPhase(writeCtx, "direct_commit", attribute.String("graphdb.tenant", tenantID), attribute.Int("graphdb.ingest.items", len(request.Items)))
-	result, err := s.Store.Ingest(directCtx, tenantID, request)
+	result, err := s.Store.IngestWithAdmission(directCtx, tenantID, request, afterReceipt)
 	if directSpan != nil {
 		directSpan.SetAttributes(ingestResultTraceAttributes(result)...)
 	}

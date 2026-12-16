@@ -92,7 +92,11 @@ func (s *MeteredObjectStore) GetWithMeta(ctx context.Context, key string) (data 
 			}
 			s.CostTracker.RecordObjectOp("get_with_meta", key, readBytes, 0)
 		}
-		done(err)
+		if err == errManifestNotModified {
+			done(nil)
+		} else {
+			done(err)
+		}
 	}()
 	return s.Inner.GetWithMeta(ctx, key)
 }
@@ -199,7 +203,14 @@ func (s *MeteredObjectStore) start(ctx context.Context, operation string, key st
 			if !sampleLatency {
 				pressureDuration = 0
 			}
-			s.Pressure.RecordObjectOperation(pressureDuration, err)
+			// One expired post-rebuild budget can cancel many concurrent reads.
+			// Keep their operation metrics and latency, without treating local
+			// cleanup cancellation as a burst of independent storage failures.
+			pressureErr := err
+			if errors.Is(err, context.DeadlineExceeded) && context.Cause(ctx) == errIndexCleanupBudget && !errors.Is(err, ErrObjectStoreUnavailable) {
+				pressureErr = nil
+			}
+			s.Pressure.RecordObjectOperation(pressureDuration, pressureErr)
 		}
 		if s.CostTracker != nil && operation != "get" && operation != "get_with_meta" && operation != "delete_batch" {
 			var written int64

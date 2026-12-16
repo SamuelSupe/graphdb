@@ -18,7 +18,13 @@ func (s *Server) maintenanceRuntime() *maintenance.Runner {
 			IngestReceiptGCEnabled: s.IngestReceiptGCEnabled,
 			IngestReceiptMaxAge:    s.IngestReceiptMaxAge,
 			Usage: func(ctx context.Context, tenant string) (storage.TenantUsageReport, error) {
-				return s.cachedTenantUsage(ctx, tenant, time.Now().UTC())
+				now := time.Now().UTC()
+				if s.StorageBackend == "s3" {
+					// The periodic caller can wait until expiry. Reserve early
+					// refreshes of large inventories for interactive usage queries.
+					return s.usageCache.getOrLoad(ctx, tenant, now, s.Store.TenantUsage)
+				}
+				return s.cachedTenantUsage(ctx, tenant, now)
 			},
 			Audit: func(event, tenant string, err error, fields map[string]any) {
 				if err != nil {

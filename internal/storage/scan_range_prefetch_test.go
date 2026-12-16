@@ -52,7 +52,7 @@ func (s *pipelineScanStore) GetWithMeta(ctx context.Context, key string) ([]byte
 
 func TestRangeScanPrefetchIsBoundedAndCanceled(t *testing.T) {
 	for _, edge := range []bool{false, true} {
-		for _, mode := range []string{"complete", "early-stop", "cancel", "hot"} {
+		for _, mode := range []string{"complete", "early-stop", "cancel", "hot", "s3-page", "s3-exact"} {
 			t.Run(fmt.Sprintf("edge=%v/%s", edge, mode), func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
@@ -102,6 +102,15 @@ func TestRangeScanPrefetchIsBoundedAndCanceled(t *testing.T) {
 				reads := &pipelineScanStore{ObjectStore: base, first: objects[0].Key, second: objects[1].Key, nextStarted: make(chan struct{}), firstStarted: make(chan struct{}), calls: map[string]int{}, blockNext: mode != "complete", blockFirst: mode == "cancel"}
 				reader := NewTenantStore(reads, "test")
 				reader.ConfigureIndexObjectCache(IndexObjectCacheConfig{MaxEntries: 8})
+				if mode == "s3-page" || mode == "s3-exact" {
+					reader.s3IndexOptimizations = true
+					reads.blockNext = false
+					if mode == "s3-page" {
+						// A short page needs no second object, so the first GET
+						// must be able to complete without another request.
+						reads.first = ""
+					}
+				}
 				if mode == "hot" {
 					reader.Objects = base
 					for n := range objects {
@@ -124,8 +133,10 @@ func TestRangeScanPrefetchIsBoundedAndCanceled(t *testing.T) {
 				done := make(chan error, 1)
 				go func() {
 					limit := 100
-					if mode == "early-stop" {
+					if mode == "early-stop" || mode == "s3-page" {
 						limit = 1
+					} else if mode == "s3-exact" {
+						limit = 2
 					}
 					if edge {
 						result, ok, err := reader.listEdgesFromShards(ctx, "tenant-a", 1, catalog, EdgeScanOptions{Limit: limit}, scanCursor{})
@@ -179,6 +190,12 @@ func TestRangeScanPrefetchIsBoundedAndCanceled(t *testing.T) {
 				want := 1
 				if mode != "complete" {
 					want = 0
+				}
+				if mode == "s3-page" && (reads.calls[objects[0].Key] != 1 || reads.calls[objects[1].Key] != 0) {
+					t.Fatalf("one-page scan opened unnecessary objects: %v", reads.calls)
+				}
+				if mode == "s3-exact" && reads.calls[objects[1].Key] != 1 {
+					t.Fatalf("expected one lookahead GET at the exact limit: %v", reads.calls)
 				}
 				if reads.calls[objects[2].Key] != want {
 					t.Fatalf("third page GETs=%d, want %d", reads.calls[objects[2].Key], want)

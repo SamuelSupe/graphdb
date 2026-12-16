@@ -32,17 +32,26 @@ func legacyIndexShardID(value string) string {
 	return indexShardHex[sum[0]]
 }
 
+// Both layouts use the same hash byte. Share the immutable candidate
+// pairs instead of allocating a two-element slice for each matching ID.
+var indexShardPairs = func() [256][2]string {
+	var pairs [256][2]string
+	for b := range pairs {
+		pairs[b] = [2]string{indexShardHex[b%indexShardBuckets], indexShardHex[b]}
+	}
+	return pairs
+}()
+
 func indexShardIDCandidates(value string) []string {
 	if value == "" {
 		return []string{"default"}
 	}
 	sum := sha256.Sum256([]byte(strings.ToLower(value)))
-	primary := indexShardHex[int(sum[0])%indexShardBuckets]
-	legacy := indexShardHex[sum[0]]
-	if legacy == primary {
-		return []string{primary}
+	ids := indexShardPairs[sum[0]][:]
+	if ids[0] == ids[1] {
+		return ids[:1:1]
 	}
-	return []string{primary, legacy}
+	return ids
 }
 
 func indexShardIDMatches(value string, shardID string) bool {

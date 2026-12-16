@@ -87,6 +87,7 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 			if !overflow || walPair {
 				pending.coalesced += work.coalesced + 1
 				pending.walTarget = walPair
+				s.signalIndexBatch(pending)
 				s.indexUpdateMu.Unlock()
 				release()
 				return true
@@ -99,6 +100,7 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 		if !deferred && s.indexUnreservedTails[tenantID] == nil && pending.reservation != nil && canMergePendingIndexUpdate(pending, work) &&
 			pending.reservation.resize(pendingIndexBytes(pending.before, work.after)) {
 			mergePendingIndexUpdate(pending, work)
+			s.signalIndexBatch(pending)
 			s.indexUpdateMu.Unlock()
 			release()
 			return true
@@ -152,6 +154,13 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 	s.activeIngestIndexUpdates++
 	work.done = make(chan struct{})
 	work.waitFor = s.indexUpdateTails[tenantID]
+	// A predecessor already occupies the publication lane. Allow one more
+	// bounded merge window, counting time spent waiting for that predecessor.
+	// Idle writes, bulk drains and maintenance never wait for this timer.
+	if s.s3IndexOptimizations && work.waitFor != nil && work.walDrain == nil && !maintenance && s.canWaitForIndexBatch(work) {
+		work.mergeDeadline = time.Now().Add(450 * time.Millisecond)
+		work.mergeReady = make(chan struct{}, 1)
+	}
 	s.indexUpdateTails[tenantID] = work.done
 	if work.deferred {
 		s.indexUnreservedTails[tenantID] = work.done
@@ -195,6 +204,39 @@ func (s *TenantStore) enqueueLocalIngestIndexUpdate(ctx context.Context, tenantI
 		}
 	}()
 	return true
+}
+
+// Called with indexUpdateMu held. Start building with headroom for writes
+// during upload, before the reader's bounded commit overlay is exhausted.
+func (s *TenantStore) canWaitForIndexBatch(work *commitIndexUpdate) bool {
+	if work.rebuild || work.baseVersion < 0 || work.version-work.baseVersion >= int64(s.indexDeltaOverlayMaxLag()/2) {
+		return false
+	}
+	changes := len(work.deferredEntities) + len(work.deferredEdges) + len(work.report.AffectedEntityIDs) + len(work.report.AffectedEdgeIDs)
+	return changes < 3*defaultIndexDeltaOverlayMaxMutations/4 && work.deferredBytes < s.backgroundIndexByteLimit()/128
+}
+
+func (s *TenantStore) signalIndexBatch(work *commitIndexUpdate) {
+	if work.mergeReady != nil && !s.canWaitForIndexBatch(work) {
+		select {
+		case work.mergeReady <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (work *commitIndexUpdate) waitForIndexBatch(ctx context.Context) error {
+	if d := time.Until(work.mergeDeadline); d > 0 {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-work.mergeReady:
+		case <-timer.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 func canMergePendingIndexUpdate(pending, next *commitIndexUpdate) bool {

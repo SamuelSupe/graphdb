@@ -13,7 +13,11 @@ import (
 )
 
 func TestPackedEntityRowsPruneShardsWithoutChangingLogicalHashes(t *testing.T) {
-	for _, fieldCount := range []int{0, 32} {
+	for _, tc := range []struct {
+		fieldCount int
+		remote     bool
+	}{{0, false}, {32, false}, {8, true}} {
+		fieldCount := tc.fieldCount
 		t.Run(fmt.Sprintf("extra-fields-%d", fieldCount), func(t *testing.T) {
 			ctx := context.Background()
 			entities := make([]graph.Entity, 2200)
@@ -28,7 +32,7 @@ func TestPackedEntityRowsPruneShardsWithoutChangingLogicalHashes(t *testing.T) {
 			pack := mergeEntityPagePack(entityPageDataPackGroup{ID: indexPackPrefix + "test", Pages: pages})
 			pack.TenantID = "tenant-a"
 			wantHash := entityPageContentHash(pack)
-			data, err := marshalParquetEntityPage(ctx, pack)
+			data, err := encodeParquetEntityPage(ctx, pack, &entityEncodingWorkspaces, tc.remote)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -53,7 +57,7 @@ func TestPackedEntityRowsPruneShardsWithoutChangingLogicalHashes(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if fieldCount > 0 && !bytes.Equal(stats.EncodeMin(), stats.EncodeMax()) {
+				if !tc.remote && fieldCount > 0 && !bytes.Equal(stats.EncodeMin(), stats.EncodeMax()) {
 					t.Fatalf("row group %d spans logical shards", group)
 				}
 			}

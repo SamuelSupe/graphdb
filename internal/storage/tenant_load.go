@@ -9,6 +9,7 @@ import (
 
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const manifestObjectMissingReloads = 2
@@ -28,24 +29,23 @@ func (s *TenantStore) LoadAtLeast(ctx context.Context, tenantID string, minVersi
 }
 
 func (s *TenantStore) loadAtLeast(ctx context.Context, tenantID string, minVersion int64) (*graph.Graph, Manifest, error) {
-	if cached, ok := s.getWriteCache(tenantID); ok {
-		if cached.Manifest.Version >= minVersion {
-			{
-				manifest, meta, err := s.getManifest(ctx, tenantID)
-				if err != nil {
-					return nil, Manifest{}, err
-				}
-				if cachedManifestMatches(cached, manifest, meta) {
-					return cloneLoadedGraph(cached)
-				}
-				// Versions restart after a tenant is purged and recreated.
-				// Discard a cache entry whose manifest identity changed even
-				// when its version is equal to or above the current manifest.
-				s.deleteWriteCache(tenantID)
-			}
+	var loaded loadedGraph
+	var err error
+	if cached, ok := s.getWriteCache(tenantID); ok && cached.Manifest.Version >= minVersion {
+		manifest, meta, manifestErr := s.getManifest(ctx, tenantID)
+		if manifestErr != nil {
+			return nil, Manifest{}, manifestErr
 		}
+		if cachedManifestMatches(cached, manifest, meta) {
+			return cloneLoadedGraph(cached)
+		}
+		// Versions can restart after purge. Reuse the authoritative head,
+		// never the stale graph, even when the version numbers are equal.
+		s.deleteWriteCache(tenantID)
+		loaded, err = s.loadGraphWithManifestRetry(ctx, tenantID, manifest, meta)
+	} else {
+		loaded, err = s.loadWithMeta(ctx, tenantID)
 	}
-	loaded, err := s.loadWithMeta(ctx, tenantID)
 	if err != nil {
 		return nil, Manifest{}, err
 	}
@@ -53,6 +53,62 @@ func (s *TenantStore) loadAtLeast(ctx context.Context, tenantID string, minVersi
 		return nil, Manifest{}, fmt.Errorf("loaded graph version %d is below required version %d", loaded.Manifest.Version, minVersion)
 	}
 	return loaded.Graph, loaded.Manifest, nil
+}
+
+// A short, strictly appended tail can share the unchanged parts of an
+// immutable reader graph. Repacked histories and legacy commits keep the
+// general replay path. The resulting graph still needs full hash verification.
+func (s *TenantStore) readerAppendSegments(base, target Manifest) []CommitSegmentRef {
+	if s.manifestVersions == nil || base.TenantID != target.TenantID || base.Version <= 0 || target.Version <= base.Version ||
+		base.SnapshotVersion != target.SnapshotVersion || base.SnapshotKey != target.SnapshotKey || base.SnapshotCatalogKey != target.SnapshotCatalogKey ||
+		target.Version-base.Version > defaultIndexDeltaOverlayMaxLag || len(base.CommitKeys) != 0 || len(target.CommitKeys) != 0 ||
+		base.LegacyMergeThrough != target.LegacyMergeThrough || target.LegacyMergeThrough > base.Version ||
+		!strings.HasPrefix(target.DataHash, graph.ContentHashAlgorithm+":") || base.DataHash == "" || target.HeadCommitID == "" {
+		return nil
+	}
+	n := len(base.CommitSegments)
+	if n >= len(target.CommitSegments) || !commitSegmentsEqual(base.CommitSegments, target.CommitSegments[:n]) {
+		return nil
+	}
+	if n == 0 && base.SnapshotVersion != base.Version || n > 0 && base.CommitSegments[n-1].LastVersion != base.Version {
+		return nil
+	}
+	refs := target.CommitSegments[n:]
+	v := base.Version
+	for _, ref := range refs {
+		if ref.Size <= 0 || ref.Size > 256<<10 || ref.ContentHash == "" || ref.FirstVersion != v+1 || ref.LastVersion < ref.FirstVersion || ref.LastVersion > target.Version || int64(ref.Count) != ref.LastVersion-v {
+			return nil
+		}
+		v = ref.LastVersion
+	}
+	if v != target.Version {
+		return nil
+	}
+	return refs
+}
+
+func (s *TenantStore) advanceReaderSegments(ctx context.Context, tenant string, base *graph.Graph, refs []CommitSegmentRef, headID string) (*graph.Graph, error) {
+	commits := make([]graph.Commit, 0, refs[len(refs)-1].LastVersion-base.Version)
+	err := s.visitCommitSegments(ctx, tenant, refs, s.querySegmentWorkers(ctx, refs), func(items []commitSegmentItem) error {
+		for _, item := range items {
+			if item.Commit.Version != base.Version+int64(len(commits))+1 {
+				return fmt.Errorf("non-contiguous incremental commit %d", item.Commit.Version)
+			}
+			commits = append(commits, item.Commit)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(commits) == 0 || commits[len(commits)-1].ID != headID {
+		return nil, nil
+	}
+	next, _, err := base.ApplyCommitBatchStorageCopyWithOptions(commits, nil)
+	if errors.Is(err, graph.ErrBatchApplyRequiresIsolation) {
+		return nil, nil
+	}
+	return next, err
 }
 
 func (s *TenantStore) advanceGraphToManifest(ctx context.Context, tenantID string, base *graph.Graph, baseManifest Manifest, target Manifest) (advanced *graph.Graph, available bool, err error) {
@@ -126,33 +182,79 @@ func (s *TenantStore) advanceGraphToManifest(ctx context.Context, tenantID strin
 			return nil, false, nil
 		}
 	}
-	cloneStarted := time.Now()
-	advanced = base.Clone()
-	cloneDuration = time.Since(cloneStarted)
-	replayStarted = time.Now()
-	sawUntagged := false
-	for _, segment := range target.CommitSegments {
-		if segment.LastVersion <= base.Version {
-			continue
+	if refs := s.readerAppendSegments(baseManifest, target); len(refs) > 0 {
+		replayStarted = time.Now()
+		advanced, err = s.advanceReaderSegments(ctx, tenantID, base, refs, target.HeadCommitID)
+		if err != nil {
+			return nil, false, err
 		}
-		items, loadErr := s.loadCommitSegment(ctx, tenantID, segment)
-		if loadErr != nil {
-			return nil, false, loadErr
+		if advanced == nil {
+			reason = "isolated_replay_required"
+			return nil, false, nil
 		}
-		for _, item := range items {
-			if item.Commit.Version == baseManifest.Version && baseManifest.HeadCommitID != "" && item.Commit.ID != baseManifest.HeadCommitID {
-				reason = "lineage_mismatch"
-				return nil, false, nil
+		applied = int(advanced.Version - base.Version)
+	} else {
+		cloneStarted := time.Now()
+		advanced = base.Clone()
+		cloneDuration = time.Since(cloneStarted)
+		replayStarted = time.Now()
+		sawUntagged := false
+		for _, segment := range target.CommitSegments {
+			if segment.LastVersion <= base.Version {
+				continue
 			}
-			if item.Commit.Version > advanced.Version+1 {
+			items, loadErr := s.loadCommitSegment(ctx, tenantID, segment)
+			if loadErr != nil {
+				return nil, false, loadErr
+			}
+			for _, item := range items {
+				if item.Commit.Version == baseManifest.Version && baseManifest.HeadCommitID != "" && item.Commit.ID != baseManifest.HeadCommitID {
+					reason = "lineage_mismatch"
+					return nil, false, nil
+				}
+				if item.Commit.Version > advanced.Version+1 {
+					reason = "commit_gap"
+					return nil, false, nil
+				}
+				before := advanced.Version
+				if item.Commit.Version > before && item.Commit.MergeSemantics == 0 {
+					sawUntagged = true
+				}
+				if applyErr := applyManifestCommit(advanced, item.Key, item.Commit, target.LegacyMergeThrough); applyErr != nil {
+					if sawUntagged && strings.HasPrefix(target.DataHash, graph.ContentHashAlgorithm+":") {
+						reason = "untagged_replay_fallback"
+						return nil, false, nil
+					}
+					return nil, false, applyErr
+				}
+				if advanced.Version > before {
+					applied++
+				}
+			}
+		}
+		for _, commitKey := range target.CommitKeys {
+			if version, _, ok := commitIdentityFromKey(commitKey); ok && version <= base.Version {
+				continue
+			}
+			if err := s.validateTenantObjectKey(tenantID, commitKey); err != nil {
+				return nil, false, err
+			}
+			commit, loadErr := s.getCommitObject(ctx, commitKey)
+			if loadErr != nil {
+				return nil, false, fmt.Errorf("load commit %q: %w", commitKey, loadErr)
+			}
+			if commit.TenantID != tenantID {
+				return nil, false, errTenantCommitMismatch(tenantID, commitKey, commit.TenantID)
+			}
+			if commit.Version > advanced.Version+1 {
 				reason = "commit_gap"
 				return nil, false, nil
 			}
 			before := advanced.Version
-			if item.Commit.Version > before && item.Commit.MergeSemantics == 0 {
+			if commit.Version > before && commit.MergeSemantics == 0 {
 				sawUntagged = true
 			}
-			if applyErr := applyManifestCommit(advanced, item.Key, item.Commit, target.LegacyMergeThrough); applyErr != nil {
+			if applyErr := applyManifestCommit(advanced, commitKey, commit, target.LegacyMergeThrough); applyErr != nil {
 				if sawUntagged && strings.HasPrefix(target.DataHash, graph.ContentHashAlgorithm+":") {
 					reason = "untagged_replay_fallback"
 					return nil, false, nil
@@ -162,39 +264,6 @@ func (s *TenantStore) advanceGraphToManifest(ctx context.Context, tenantID strin
 			if advanced.Version > before {
 				applied++
 			}
-		}
-	}
-	for _, commitKey := range target.CommitKeys {
-		if version, _, ok := commitIdentityFromKey(commitKey); ok && version <= base.Version {
-			continue
-		}
-		if err := s.validateTenantObjectKey(tenantID, commitKey); err != nil {
-			return nil, false, err
-		}
-		commit, loadErr := s.getCommitObject(ctx, commitKey)
-		if loadErr != nil {
-			return nil, false, fmt.Errorf("load commit %q: %w", commitKey, loadErr)
-		}
-		if commit.TenantID != tenantID {
-			return nil, false, errTenantCommitMismatch(tenantID, commitKey, commit.TenantID)
-		}
-		if commit.Version > advanced.Version+1 {
-			reason = "commit_gap"
-			return nil, false, nil
-		}
-		before := advanced.Version
-		if commit.Version > before && commit.MergeSemantics == 0 {
-			sawUntagged = true
-		}
-		if applyErr := applyManifestCommit(advanced, commitKey, commit, target.LegacyMergeThrough); applyErr != nil {
-			if sawUntagged && strings.HasPrefix(target.DataHash, graph.ContentHashAlgorithm+":") {
-				reason = "untagged_replay_fallback"
-				return nil, false, nil
-			}
-			return nil, false, applyErr
-		}
-		if advanced.Version > before {
-			applied++
 		}
 	}
 	if advanced.Version != target.Version {
@@ -235,19 +304,29 @@ func (s *TenantStore) CurrentManifest(ctx context.Context, tenantID string) (Man
 }
 
 func (s *TenantStore) CurrentVersion(ctx context.Context, tenantID string) (int64, error) {
+	probe, err := s.currentVersionProbe(ctx, tenantID)
+	return probe.Version, err
+}
+
+// A cached version or a 304 may have no read set. Complete manifests are
+// only needed for rebuilding, never for verifying a cached delta.
+func (s *TenantStore) currentVersionProbe(ctx context.Context, tenantID string) (manifestObservation, error) {
 	if err := ValidateTenantID(tenantID); err != nil {
-		return 0, err
+		return manifestObservation{}, err
 	}
 	if cache, ok := s.Objects.(*WriterObjectCache); ok {
 		if err := objectContextErr(ctx); err != nil {
-			return 0, err
+			return manifestObservation{}, err
 		}
 		if version, hit := cache.cachedManifestVersion(s.manifestKey(tenantID), tenantID); hit {
-			return version, nil
+			return manifestObservation{Manifest: Manifest{TenantID: tenantID, Version: version}}, nil
 		}
 	}
-	manifest, _, err := s.getManifest(ctx, tenantID)
-	return manifest.Version, err
+	if s.manifestVersions != nil {
+		return s.readerVersionProbe(ctx, tenantID)
+	}
+	manifest, meta, err := s.getManifest(ctx, tenantID)
+	return manifestObservation{Manifest: manifest, meta: meta}, err
 }
 
 func (s *TenantStore) loadWithMeta(ctx context.Context, tenantID string) (loaded loadedGraph, err error) {
@@ -271,9 +350,16 @@ func (s *TenantStore) loadWithMeta(ctx context.Context, tenantID string) (loaded
 	if err != nil {
 		return loadedGraph{}, err
 	}
+	return s.loadGraphWithManifestRetry(ctx, tenantID, manifest, meta)
+}
+
+// A cache miss already has an authoritative manifest. Only a disappearing
+// dependency requires another read of the head and a fresh writer object view.
+func (s *TenantStore) loadGraphWithManifestRetry(ctx context.Context, tenantID string, manifest Manifest, meta ObjectMeta) (loadedGraph, error) {
+	span := trace.SpanFromContext(ctx)
 	for attempt := 0; ; attempt++ {
 		span.SetAttributes(attribute.Int("graphdb.load.manifest_attempt", attempt+1))
-		loaded, err = s.loadManifestGraph(ctx, tenantID, manifest, meta)
+		loaded, err := s.loadManifestGraph(ctx, tenantID, manifest, meta)
 		if err == nil {
 			return loaded, nil
 		}

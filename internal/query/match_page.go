@@ -75,6 +75,10 @@ func executeFieldIndexPage(g *graph.Graph, request Request, plan Plan, cursor cu
 				stop, err := appendPageMatch(&results, entity, !lazy, request, cursor, state, budget)
 				return !stop, err
 			}
+			var finish func() error
+			if batch, ok := budget.entities.(ReadOnlyEntityBatchLookup); ok && lazy && budget.borrowReadOnlyResults && !budget.authoritativeEntities && budget.entityPredicate == nil {
+				visit, finish = state.batchFieldMatches(batch, visit, &results, request, cursor, budget)
+			}
 			var err error
 			if plan.Strategy == "field-index-scan" {
 				filters := filtersForIndexField(plan.IndexField, requestIndexFilters(request))
@@ -89,6 +93,9 @@ func executeFieldIndexPage(g *graph.Graph, request Request, plan Plan, cursor cu
 			} else {
 				used, err = visitor.VisitFieldIndex(budget.ctx, request.Kind, plan.IndexField, plan.IndexValues, startID, visit)
 			}
+			if used && err == nil && finish != nil {
+				err = finish()
+			}
 			return len(results), err
 		})
 		return len(results), err
@@ -100,6 +107,64 @@ func executeFieldIndexPage(g *graph.Graph, request Request, plan Plan, cursor cu
 		return Response{}, true, err
 	}
 	return pageResponseWithOrder(g.Version, results, state.hasNext, request, budget, EntityPageOrderIdentity), true, nil
+}
+
+// The postings visitor supplies IDs in cursor order. Load only enough to fill
+// this page plus its one-row lookahead. Recheck the remaining slots and
+// cost before fetching more IDs after a filter rejects a candidate.
+func (state *matchPageState) batchFieldMatches(
+	reader ReadOnlyEntityBatchLookup,
+	one func(string) (bool, error),
+	results *[]Result,
+	request Request,
+	cursor cursorState,
+	budget *budget,
+) (func(string) (bool, error), func() error) {
+	limit := normalizedLimit(request.Limit)
+	window := min(16, limit+1)
+	ids := make([]string, 0, window)
+	var rows []graph.Entity
+	flush := func() error {
+		n := len(ids)
+		if n == 0 {
+			return nil
+		}
+		if err := budget.checkAdditionalCost(n); err != nil {
+			return err
+		}
+		if rows == nil {
+			rows = budget.allocateMatchRows(window)
+		}
+		ok, err := reader.BorrowEntities(budget.ctx, ids, rows[:n])
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrIndexUnavailable
+		}
+		ids = ids[:0]
+		for i := range n {
+			// appendPageMatch owns a copy of the header. Its maps remain
+			// immutable after the request returns the scratch space.
+			stop, err := appendPageMatch(results, rows[i], false, request, cursor, state, budget)
+			if stop || err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return func(id string) (bool, error) {
+		// Validate the cursor itself before fetching any following page.
+		if !state.pastCursor {
+			return one(id)
+		}
+		ids = append(ids, id)
+		if len(ids) < min(window, limit+1-len(*results), budget.limit-budget.cost) {
+			return true, nil
+		}
+		err := flush()
+		return !state.hasNext && err == nil, err
+	}, flush
 }
 
 func measuredCandidateIDs(g *graph.Graph, request Request, plan Plan, budget *budget) ([]string, bool, error) {

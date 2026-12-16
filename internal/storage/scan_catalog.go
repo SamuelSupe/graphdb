@@ -28,13 +28,12 @@ func (s *TenantStore) CurrentScanCatalog(ctx context.Context, tenantID string) (
 	if err := ValidateTenantID(tenantID); err != nil {
 		return IndexCatalog{}, err
 	}
-	manifestVersion, err := s.CurrentVersion(ctx, tenantID)
+	head, err := s.QueryManifest(ctx, tenantID)
+	manifestVersion := head.Version
 	if err != nil {
 		return IndexCatalog{}, err
 	}
-	catalog, err = s.GetIndexCatalogAtVersion(
-		ctx, tenantID, manifestVersion,
-	)
+	catalog, _, err = s.readIndexCatalog(ctx, tenantID, indexCatalogRead{minimum: manifestVersion})
 	if err != nil {
 		return IndexCatalog{}, err
 	}

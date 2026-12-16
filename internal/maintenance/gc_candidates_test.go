@@ -136,6 +136,27 @@ func TestIndexCandidateGCScheduleDeferredWakeAndReadyTail(t *testing.T) {
 	}
 }
 
+func TestIndexCandidateGCScheduleCoalescesRemoteDeferrals(t *testing.T) {
+	var schedule indexCandidateGCSchedule
+	now := time.Now()
+	report := storage.IndexCandidateGCReport{Pending: 200, RetryAfter: 2 * time.Second}
+	schedule.finish("a", now, report, nil, "")
+	if tenant, wait := schedule.next(readyIndexCandidateTenants("a"), now.Add(time.Millisecond)); tenant != "" || wait != report.RetryAfter-time.Millisecond {
+		t.Fatalf("publication bypassed protected queue backoff: %q, %s", tenant, wait)
+	}
+	if tenant, _ := schedule.next(readyIndexCandidateTenants("a", "b"), now); tenant != "b" {
+		t.Fatalf("other tenant blocked: %q", tenant)
+	}
+	now = now.Add(report.RetryAfter)
+	if tenant, _ := schedule.next(readyIndexCandidateTenants("a"), now); tenant != "a" {
+		t.Fatal("did not recheck after delay")
+	}
+	schedule.finish("a", now, storage.IndexCandidateGCReport{Pending: 30}, nil, "")
+	if tenant, _ := schedule.next(readyIndexCandidateTenants("a"), now.Add(maintenanceGCYield)); tenant != "a" {
+		t.Fatal("successful work retained old delay")
+	}
+}
+
 func TestIndexCandidateGCScheduleWakePreservesHardBackoff(t *testing.T) {
 	for _, test := range []struct {
 		name  string

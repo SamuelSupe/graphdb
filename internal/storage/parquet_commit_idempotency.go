@@ -11,6 +11,7 @@ import (
 	"github.com/SamuelSupe/graphdb/v3/internal/storage/codec"
 	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/parquet"
 )
 
 const (
@@ -31,6 +32,10 @@ const (
 )
 
 func marshalParquetDirectCommitRecord(ctx context.Context, record DirectCommitRecord) ([]byte, error) {
+	return encodeParquetDirectCommitRecord(ctx, record, false)
+}
+
+func encodeParquetDirectCommitRecord(ctx context.Context, record DirectCommitRecord, compact bool) ([]byte, error) {
 	normalized, hash, err := normalizeDirectCommitRecordForParquet(record)
 	if err != nil {
 		return nil, err
@@ -46,7 +51,11 @@ func marshalParquetDirectCommitRecord(ctx context.Context, record DirectCommitRe
 		Version:       normalized.Result.Version,
 		CreatedAt:     normalized.FinishedAt,
 	}
-	return parquetio.WriteRecordTable(ctx, codec.ParquetCommitArrowSchema(), nil, false, func(builder *array.RecordBuilder) error {
+	var props *parquet.WriterProperties
+	if compact {
+		props = parquetio.CompactNoStatsWriterProperties()
+	}
+	return parquetio.WriteRecordTable(ctx, codec.ParquetCommitArrowSchema(), props, false, func(builder *array.RecordBuilder) error {
 		rowWriter := codec.NewParquetCommitRowWriter(builder)
 		for _, row := range rows {
 			rowWriter.Append(normalized.TenantID, "", header, hash, row)

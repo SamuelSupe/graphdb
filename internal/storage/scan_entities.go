@@ -42,7 +42,8 @@ func (s *TenantStore) ListEntities(ctx context.Context, tenantID string, options
 		return EntityScanResult{}, err
 	}
 	manifestCtx, manifestSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.get_manifest", tenantTraceAttr(tenantID))
-	manifestVersion, manifestErr := s.CurrentVersion(manifestCtx, tenantID)
+	head, manifestErr := s.QueryManifest(manifestCtx, tenantID)
+	manifestVersion := head.Version
 	manifestSpan.SetAttributes(attribute.Int64("graphdb.scan.manifest_version", manifestVersion))
 	endStorageSpan(manifestSpan, manifestErr)
 	if manifestErr != nil {
@@ -94,7 +95,7 @@ func (s *TenantStore) ListEntities(ctx context.Context, tenantID string, options
 		tenantTraceAttr(tenantID),
 		attribute.Int64("graphdb.scan.max_version", manifestVersion),
 	)
-	catalog, indexedRead, catalogErr := s.scanCatalog(catalogCtx, tenantID, manifestVersion)
+	catalog, indexedRead, catalogErr := s.scanCatalog(catalogCtx, tenantID, manifestVersion, options.MinVersion)
 	catalogSpan.SetAttributes(
 		attribute.Bool("graphdb.scan.catalog_indexed", indexedRead),
 		attribute.Int64("graphdb.scan.catalog_version", catalog.Version),
@@ -174,16 +175,15 @@ func (s *TenantStore) ListEntities(ctx context.Context, tenantID string, options
 }
 
 type loadedEntityScanPage struct {
+	entityPageBytes
 	page       EntityPageData
-	data       []byte
-	meta       ObjectMeta
 	candidates map[string]struct{}
 	available  bool
-	cached     bool
 	skip       bool
 }
 
-type entityScanObjectBytes struct {
+type entityPageBytes struct {
+	fill   cacheFill
 	data   []byte
 	meta   ObjectMeta
 	cached bool
@@ -213,28 +213,24 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 	if err != nil {
 		return EntityScanResult{}, false, err
 	}
-	items := make([]graph.Entity, 0, normalizedScanLimit(options.Limit)+1)
+	limit := normalizedScanLimit(options.Limit)
+	items := make([]graph.Entity, 0, limit)
 	lastScanKey := ""
 	pageResult := func(hasMore bool) EntityScanResult {
-		result := entityScanPage(tenantID, version, items, options, hasMore, compiled.contentHash)
-		if hasMore && len(result.Entities) > 0 {
-			result.NextCursor = encodeScanCursor(scanCursor{Version: version, CatalogHash: compiled.contentHash, After: lastScanKey, Query: entityScanQueryHash(options)})
-		}
-		return result
+		return entityScanPage(tenantID, version, items, options, hasMore, compiled.contentHash, lastScanKey)
 	}
 	shards := compiled.entityTargets(options.Shard)
 	stats.shardsTotal = len(shards)
-	specs := compiled.entitySpecs
 	shards = shards[entityScanStart(shards, cursor.After):]
 	objectRefCounts := make(map[string]int)
 	for _, shard := range shards {
-		if spec, ok := specs[shard]; ok && specFormat(spec.Format) == IndexFormatParquet {
-			key := firstIndexObjectKey(spec.Objects, "page", s.parquetEntityPageVersionKey(tenantID, version, spec.Shard))
+		if spec, ok := compiled.entitySpec(shard); ok && specFormat(spec.Format) == IndexFormatParquet {
+			key := s.entityPageObjectKey(tenantID, version, spec)
 			objectRefCounts[key]++
 		}
 	}
 	candidateScans := make(map[string]parquetEntityCandidateScan)
-	objectBytes := make(map[string]entityScanObjectBytes)
+	objectBytes := make(map[string]entityPageBytes)
 	consumePage := func(page EntityPageData, shard string, candidates map[string]struct{}, candidateFiltered bool) bool {
 		_, consumeSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.consume_page", attribute.String("graphdb.scan.shard", shard))
 		defer endStorageSpan(consumeSpan, nil)
@@ -246,16 +242,16 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 					continue
 				}
 			}
-			if !entityMatchesScan(entity, options) || scanKey(shard, entity.ID) <= cursor.After {
+			if !entityMatchesScan(entity, options) || (cursor.After != "" && scanKey(shard, entity.ID) <= cursor.After) {
 				continue
 			}
-			items = append(items, entity)
-			if len(items) <= normalizedScanLimit(options.Limit) {
-				lastScanKey = scanKey(shard, entity.ID)
-			}
-			if len(items) > normalizedScanLimit(options.Limit) {
+			if len(items) == limit {
 				stats.earlyStop = true
 				return true
+			}
+			items = append(items, entity)
+			if len(items) == limit {
+				lastScanKey = scanKey(shard, entity.ID)
 			}
 		}
 		return false
@@ -268,21 +264,19 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 		}
 		keepPhysicalObject := objectRefCounts[key] > 1
 		if object, ok := objectBytes[key]; ok {
-			loaded.data = object.data
-			loaded.meta = object.meta
-			loaded.cached = object.cached
+			loaded.entityPageBytes = object
 			loaded.available = true
 			stats.physicalObjectReuses++
 		} else {
 			loadCtx, loadSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.load_object_bytes")
-			loaded.data, loaded.meta, loaded.available, loaded.cached, loadErr = s.loadParquetEntityPageObjectBytes(loadCtx, tenantID, version, spec)
+			loaded.entityPageBytes, loaded.available, loadErr = s.loadParquetEntityPageObjectBytes(loadCtx, tenantID, version, spec)
 			loadSpan.SetAttributes(attribute.Bool("graphdb.scan.raw_cache_hit", loaded.cached), attribute.Bool("graphdb.scan.object_loaded", loaded.available && !loaded.cached))
 			endStorageSpan(loadSpan, loadErr)
 			if loadErr != nil || !loaded.available {
 				return loaded, loadErr
 			}
 			if keepPhysicalObject {
-				objectBytes[key] = entityScanObjectBytes{data: loaded.data, meta: loaded.meta, cached: loaded.cached}
+				objectBytes[key] = loaded.entityPageBytes
 			}
 			if loaded.cached {
 				stats.rawCacheHits++
@@ -361,7 +355,7 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 			}
 			return consumePage(page, spec.Shard, candidates, filtered), true, ctx.Err()
 		}
-		if entry, revalidate, hit := s.borrowCachedEntityPage(tenantID, version, key, spec.ContentHash, spec.SchemaHash); hit {
+		if entry, revalidate, hit := s.borrowCachedEntityPage(tenantID, version, key, spec.ContentHash, spec.SchemaHash); hit && entry.page.Shard == spec.Shard {
 			stats.decodedCacheHits++
 			if !revalidate {
 				return consume(entry.page, nil, false)
@@ -409,23 +403,26 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 		if err != nil {
 			return false, false, err
 		}
-		_, rawSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.cache_raw_page")
-		s.putVerifiedCachedIndexObject("entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash, loaded.data, loaded.meta)
-		if len(loaded.data) > 0 {
-			stats.rawCacheStores++
-		}
-		endStorageSpan(rawSpan, nil)
-		_, cacheSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.cache_decoded_page")
-		s.putCachedEntityPage(tenantID, version, key, spec.ContentHash, spec.SchemaHash, loaded.page, loaded.meta.ETag)
-		endStorageSpan(cacheSpan, nil)
+		loaded.fill.publish(func() {
+			_, rawSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.cache_raw_page")
+			s.putVerifiedCachedIndexObject("entity_page", tenantID, version, key, spec.ContentHash, spec.SchemaHash, loaded.data, loaded.meta)
+			if len(loaded.data) > 0 {
+				stats.rawCacheStores++
+			}
+			endStorageSpan(rawSpan, nil)
+			_, cacheSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.cache_decoded_page")
+			s.putCachedEntityPage(tenantID, version, key, spec.ContentHash, spec.SchemaHash, loaded.page, loaded.meta.ETag)
+			endStorageSpan(cacheSpan, nil)
+		})
 		return done, available, nil
 	}
+	filtered := options.Kind != "" || options.Source != "" || options.Shard != ""
 	prefetch := rangeScanPrefetch{store: s, ctx: ctx}
 	defer prefetch.close()
 
 	for i, shard := range shards {
 		stats.shardsVisited++
-		spec, ok := specs[shard]
+		spec, ok := compiled.entitySpec(shard)
 		if !ok {
 			return EntityScanResult{}, false, nil
 		}
@@ -435,8 +432,10 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 			if strings.HasPrefix(cursor.After, prefix) {
 				after = strings.TrimPrefix(cursor.After, prefix)
 			}
-			for n := rangeObjectIndex(spec.Objects, after); n < len(spec.Objects); n++ {
-				if err := prefetch.entity(tenantID, version, spec, n); err != nil {
+			start := rangeObjectIndex(spec.Objects, after)
+			for n := start; n < len(spec.Objects); n++ {
+				next := prefetch.needNext(spec.Objects[n].RowCount, limit-len(items), filtered || (n == start && after != ""))
+				if err := prefetch.entity(tenantID, version, spec, n, next); err != nil {
 					return EntityScanResult{}, false, err
 				}
 				object := spec.Objects[n]
@@ -453,11 +452,11 @@ func (s *TenantStore) listEntitiesFromPages(ctx context.Context, tenantID string
 			continue
 		}
 		if specFormat(spec.Format) == IndexFormatParquet {
-			key := firstIndexObjectKey(spec.Objects, "page", s.parquetEntityPageVersionKey(tenantID, version, spec.Shard))
+			key := s.entityPageObjectKey(tenantID, version, spec)
 			stats.markObject(key)
-			if i+1 < len(shards) {
-				if next, ok := specs[shards[i+1]]; ok && specFormat(next.Format) == IndexFormatParquet {
-					nextKey := firstIndexObjectKey(next.Objects, "page", s.parquetEntityPageVersionKey(tenantID, version, next.Shard))
+			if i+1 < len(shards) && prefetch.needNext(spec.EntityCount, limit-len(items), filtered || shard+"\x00" < cursor.After) {
+				if next, ok := compiled.entitySpec(shards[i+1]); ok && specFormat(next.Format) == IndexFormatParquet && !hasIndexRanges(next.Objects) {
+					nextKey := s.entityPageObjectKey(tenantID, version, next)
 					if nextKey != key {
 						s.prefetchParquetEntityPageObject(ctx, tenantID, version, next)
 					}
@@ -500,7 +499,7 @@ func pageEntities(candidates []graph.Entity, version int64, options EntityScanOp
 	return page.Entities, page.NextCursor
 }
 
-func entityScanPage(tenantID string, version int64, items []graph.Entity, options EntityScanOptions, hasMore bool, catalogHash string) EntityScanResult {
+func entityScanPage(tenantID string, version int64, items []graph.Entity, options EntityScanOptions, hasMore bool, catalogHash string, afterOverride ...string) EntityScanResult {
 	limit := normalizedScanLimit(options.Limit)
 	page := items
 	if len(page) > limit {
@@ -508,8 +507,15 @@ func entityScanPage(tenantID string, version int64, items []graph.Entity, option
 	}
 	next := ""
 	if hasMore && len(page) > 0 {
-		last := page[len(page)-1]
-		next = encodeScanCursor(scanCursor{Version: version, CatalogHash: catalogHash, After: scanKey(entityShardID(last.ID), last.ID), Query: entityScanQueryHash(options)})
+		var after string
+		if len(afterOverride) > 0 {
+			after = afterOverride[0]
+		}
+		if after == "" {
+			last := page[len(page)-1]
+			after = scanKey(entityShardID(last.ID), last.ID)
+		}
+		next = encodeScanCursor(scanCursor{Version: version, CatalogHash: catalogHash, After: after, Query: entityScanQueryHash(options)})
 	}
 	var entities []graph.Entity
 	if options.BorrowReadOnly {

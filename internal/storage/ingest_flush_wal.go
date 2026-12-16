@@ -67,6 +67,20 @@ func (s *IngestService) appendTerminalBatchPendingWithOptions(items []*ingestPen
 		records = append(records, record)
 	}
 
+	if s.wal != nil && s.wal.s3IngestOptimizations && len(items) > 1 {
+		s.mu.Lock()
+		for _, pending := range items {
+			pending.finalizing = pending.statusRequested
+		}
+		s.mu.Unlock()
+		defer func() {
+			s.mu.Lock()
+			for _, pending := range items {
+				pending.finalizing = false
+			}
+			s.mu.Unlock()
+		}()
+	}
 	responses := s.appendWALBatchWithPrune(records)
 	var (
 		succeededItems   []*ingestPending
@@ -146,7 +160,6 @@ func (s *IngestService) appendPreparedBatchState(
 		return fmt.Errorf("prepared ingest plan count mismatch")
 	}
 	envelopes := make([]encodedWALPreparedItem, 0, len(items))
-	recordIDs := make([]string, 0, len(items))
 	planBytes := make(map[string]int64, len(items))
 	for index, pending := range items {
 		if plans[index] == nil {
@@ -166,7 +179,7 @@ func (s *IngestService) appendPreparedBatchState(
 				return fmt.Errorf("%w: durable prepared ingest plan changed", ErrIngestRepairRequired)
 			}
 		}
-		encoded, err := json.Marshal(plans[index])
+		encoded, err := s.marshalPreparedWAL(plans[index])
 		if err != nil {
 			return err
 		}
@@ -175,12 +188,11 @@ func (s *IngestService) appendPreparedBatchState(
 			RecordID: pending.envelope.RecordID,
 			Prepared: encoded,
 		})
-		recordIDs = append(recordIDs, pending.envelope.RecordID)
 	}
 	if len(envelopes) == 0 {
 		return nil
 	}
-	payload, err := json.Marshal(encodedWALPreparedBatch{Items: envelopes})
+	req, err := s.wal.preparedRequest(envelopes)
 	if err != nil {
 		return err
 	}
@@ -225,10 +237,10 @@ func (s *IngestService) appendPreparedBatchState(
 		_ = applyInMemoryPrepared(res.LSN, true)
 	}
 	checkpointGeneration := s.wal.checkpointGeneration.Load()
-	appendResult, err := s.wal.appendWithLate(ctx, IngestWALPrepared, payload, recordIDs, false, onLatePrepared)
+	appendResult, err := s.wal.appendInternal(ctx, req, onLatePrepared)
 	if errors.Is(err, ErrIngestWALFull) {
 		if pruneErr := s.prune(ctx, checkpointGeneration); pruneErr == nil {
-			appendResult, err = s.wal.appendWithLate(ctx, IngestWALPrepared, payload, recordIDs, false, onLatePrepared)
+			appendResult, err = s.wal.appendInternal(ctx, req, onLatePrepared)
 		}
 		if len(items) == 1 && errors.Is(err, ErrIngestWALFull) {
 			// A checkpoint still needs the accepted request before the plan can
@@ -236,18 +248,19 @@ func (s *IngestService) appendPreparedBatchState(
 			// pressure caused by other requests that may finish later.
 			request := items[0].envelope
 			request.AcceptedLSN = 0
-			accepted, encodeErr := json.Marshal(request)
+			accepted, encodeErr := s.marshalAcceptedWAL(request)
 			if encodeErr != nil {
 				return encodeErr
 			}
 			const overhead = ingestWALHeaderBytes + ingestWALChecksumBytes
-			minimum := min(items[0].bytes, int64(len(accepted)+overhead)) + int64(len(payload)+overhead)
+			minimum := min(items[0].bytes, int64(len(accepted)+overhead)) + int64(len(req.payload)+overhead)
 			limit := s.config.WAL.MaxBytes - s.config.WAL.terminalReserveBytes()
 			if minimum > limit {
 				return fmt.Errorf("%w: accepted request and prepared plan need at least %d bytes, WAL preparation limit is %d", ErrIngestWALRecordTooLarge, minimum, limit)
 			}
 			if !s.hasOtherActiveTenant(items[0].envelope.TenantID) {
-				appendResult, err = s.wal.appendWithLate(ctx, IngestWALPrepared, payload, recordIDs, true, onLatePrepared)
+				req.headOfLine = true
+				appendResult, err = s.wal.appendInternal(ctx, req, onLatePrepared)
 			}
 		}
 	}

@@ -15,6 +15,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/parquet"
+	"github.com/apache/arrow-go/v18/parquet/compress"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 )
 
@@ -35,20 +36,24 @@ const (
 )
 
 var (
-	cachedParquetIngestSparseArrowProps = pqarrow.NewArrowWriterProperties(pqarrow.WithAllocator(parquetio.PooledAllocator()))
 	// Receipt GC uses the repeated finished timestamp in this footer column.
 	parquetIngestWriterProps = parquetio.DataWriterProperties(codec.ParquetCommitArrowSchema(),
 		parquet.WithStats(false), parquet.WithStatsFor("created_at", true))
+	remoteIngestWriterProps = parquetio.DataWriterProperties(codec.ParquetCommitArrowSchema(),
+		parquet.WithStats(false), parquet.WithStatsFor("created_at", true),
+		parquet.WithCompression(compress.Codecs.Zstd), parquet.WithCompressionLevel(1))
+	remoteReceiptSchema = primitiveFileSchema(codec.ParquetCommitArrowSchema(), remoteIngestWriterProps, parquetio.PrimitiveArrowWriterProperties())
 )
 
 func marshalParquetIngestRecord(ctx context.Context, record IngestBatchRecord) ([]byte, error) {
+	return encodeIngestReceipt(ctx, record, false)
+}
+
+func encodeIngestReceipt(ctx context.Context, record IngestBatchRecord, remote bool) ([]byte, error) {
 	// An epoch-free binding is only published by ordinary HA protocol 13.
 	// Tenant-sharded receipts can still move to a protocol-12 destination.
 	compact := record.ReplicatedReceipt != nil && record.ReplicatedReceipt.Epoch == 0
-	return marshalParquetIngestRecordWithMode(ctx, record, compact)
-}
 
-func marshalParquetIngestRecordWithMode(ctx context.Context, record IngestBatchRecord, compact bool) ([]byte, error) {
 	normalized, hash, err := normalizeIngestRecordForParquet(record)
 	if err != nil {
 		return nil, err
@@ -81,12 +86,20 @@ func marshalParquetIngestRecordWithMode(ctx context.Context, record IngestBatchR
 		batch = sparseIngestBatch(batch)
 		defer batch.Release()
 		schema = batch.Schema()
-		// A point lookup decodes the whole receipt. Its primitive types are
-		// recoverable directly from the Parquet schema without an Arrow footer.
 		writerProps = parquetio.NoStatsDataWriterProperties()
-		arrowProps = cachedParquetIngestSparseArrowProps
+	} else if remote && estimatedRows >= 128 {
+		writerProps = remoteIngestWriterProps
 	} else {
 		writerProps = parquetIngestWriterProps
+	}
+	// Dense remote receipts contain only required primitive columns. Preserve
+	// the entire payload and the created_at statistics used by receipt GC.
+	if remote && !compact {
+		return writeParquetRecordGroups(ctx, batch, writerProps, remoteReceiptSchema, nil, batch.NumRows())
+	}
+	if compact {
+		arrowProps = parquetio.PrimitiveArrowWriterProperties()
+	} else {
 		arrowProps = parquetio.DefaultArrowWriterProperties()
 	}
 	table := array.NewTableFromRecords(schema, []arrow.RecordBatch{batch})

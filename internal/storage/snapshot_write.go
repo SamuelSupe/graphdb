@@ -13,7 +13,7 @@ import (
 )
 
 func (s *TenantStore) putSnapshotRecordIfAbsentOrEquivalent(ctx context.Context, key string, record snapshotRecord) error {
-	data, err := marshalParquetSnapshotRecord(ctx, record)
+	data, err := encodeParquetSnapshotRecord(ctx, record, s.s3IndexOptimizations)
 	if err != nil {
 		return err
 	}

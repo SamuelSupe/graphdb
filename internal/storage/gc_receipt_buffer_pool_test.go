@@ -173,7 +173,7 @@ func (r *gcReceiptCaptureReader) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func readGCReceiptWithPool(store *TenantStore, ctx context.Context, key string, cutoff time.Time, p *gcReceiptBufferPool) (gcIngestReceiptRead, error) {
-	return store.readIngestReceiptForGCWithBuffers(ctx, "tenant-a", key, cutoff, GCOptions{UseReceiptHints: true}, newGCCheckpointRunner(GCOptions{}), p)
+	return store.readIngestReceiptForGCWithBuffers(ctx, "tenant-a", ObjectInfo{Key: key}, cutoff, GCOptions{UseReceiptHints: true}, newGCCheckpointRunner(GCOptions{}), p)
 }
 
 func TestGCReceiptBufferReadSurvivesOverwriteAfterRelease(t *testing.T) {

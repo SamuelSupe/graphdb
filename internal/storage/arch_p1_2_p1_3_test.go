@@ -136,22 +136,30 @@ func TestArch_P1_2_ShardedWALAndEventDrivenOrphanTakeover(t *testing.T) {
 }
 
 func TestArch_P1_3_IncrementalDirtyShardSnapshotAndGCProtectionINV43(t *testing.T) {
+	for _, packed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("packed=%v", packed), func(t *testing.T) { testIncrementalSnapshotGC(t, packed) })
+	}
+}
+
+func testIncrementalSnapshotGC(t *testing.T, packed bool) {
 	ctx := context.Background()
 	store := NewTenantStore(NewMemoryStore(), "graphdb")
 
+	store.s3IndexOptimizations = packed
 	// Seed 40 entities spread across multiple shards + edges.
 	entities := make([]graph.Entity, 40)
 	for i := range entities {
 		entities[i] = graph.Entity{ID: fmt.Sprintf("host:%03d", i), Kind: "host"}
 	}
+	var edges []graph.Edge
+	for i := 1; i < len(entities); i++ {
+		edges = append(edges, graph.Edge{ID: fmt.Sprintf("e-%d", i), Type: "links", From: entities[i].ID, To: entities[i-1].ID})
+	}
 	if _, err := store.Commit(ctx, "t-inc", graph.Mutations{
 		UpsertCITypes:       []graph.CIType{{Name: "host"}},
 		UpsertRelationTypes: []graph.RelationType{{Name: "links", FromKind: "host", ToKind: "host"}},
 		UpsertEntities:      entities,
-		UpsertEdges: []graph.Edge{
-			{ID: "e-0", Type: "links", From: "host:000", To: "host:001"},
-			{ID: "e-1", Type: "links", From: "host:020", To: "host:021"},
-		},
+		UpsertEdges:         edges,
 	}, CommitOptions{}); err != nil {
 		t.Fatalf("seed Commit: %v", err)
 	}
@@ -166,6 +174,37 @@ func TestArch_P1_3_IncrementalDirtyShardSnapshotAndGCProtectionINV43(t *testing.
 		t.Fatalf("expected >= 2 entity shards for incremental test, got %d", len(catV1.EntityPages))
 	}
 
+	if packed {
+		entityKeys := map[string]bool{}
+		edgeKeys := map[string]bool{}
+		for _, p := range catV1.EntityPages {
+			entityKeys[p.Key] = true
+		}
+		for _, p := range catV1.EdgeShards {
+			edgeKeys[p.Key] = true
+		}
+		if len(entityKeys) >= len(catV1.EntityPages) || len(edgeKeys) >= len(catV1.EdgeShards) {
+			t.Fatal("expected shared physical objects for both entities and edges")
+		}
+		reads := &trackedSnapshotReadStore{ObjectStore: store.Objects}
+		reader := NewTenantStore(reads, "graphdb")
+		if _, _, _, err := reader.loadSnapshotParts(ctx, "t-inc", catV1); err != nil {
+			t.Fatal(err)
+		}
+		if want := len(entityKeys) + len(edgeKeys); reads.SnapshotReads() != want {
+			t.Fatalf("cold snapshot reads=%d, physical parts=%d", reads.SnapshotReads(), want)
+		}
+		reads.Reset()
+		var health IndexHealth
+		m, err := reader.CurrentManifest(ctx, "t-inc")
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader.checkSnapshotCatalogObjects(ctx, "t-inc", m, &health)
+		if want := len(entityKeys) + len(edgeKeys) + 2; len(health.Issues) != 0 || reads.SnapshotReads() != want {
+			t.Fatalf("deep check reads=%d want=%d issues=%v", reads.SnapshotReads(), want, health.Issues)
+		}
+	}
 	// Mutate ONLY 1 entity so almost all shards remain clean!
 	if _, err := store.Commit(ctx, "t-inc", graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "host:000", Kind: "host", Fields: map[string]any{"tag": "v2"}}},
@@ -191,6 +230,20 @@ func TestArch_P1_3_IncrementalDirtyShardSnapshotAndGCProtectionINV43(t *testing.
 		t.Fatalf("expected incremental snapshot reuse (reused=%d fresh=%d, pages=%+v)", reusedCount, freshCount, catV2.EntityPages)
 	}
 
+	freshKeys := map[string]bool{}
+	for _, p := range catV2.EntityPages {
+		if strings.Contains(p.Key, "/v2/") {
+			freshKeys[p.Key] = true
+		}
+	}
+	if len(freshKeys) != 1 {
+		t.Fatalf("one sparse change rewrote %d physical entity files", len(freshKeys))
+	}
+	for _, e := range catV2.EdgeShards {
+		if !strings.Contains(e.Key, "/v1/") {
+			t.Fatalf("untouched edges rewritten: %q", e.Key)
+		}
+	}
 	// Commit v3 and compact again so v1 is eligible for GC (KeepSnapshots=1).
 	if _, err := store.Commit(ctx, "t-inc", graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "host:000", Kind: "host", Fields: map[string]any{"tag": "v3"}}},
@@ -212,13 +265,13 @@ func TestArch_P1_3_IncrementalDirtyShardSnapshotAndGCProtectionINV43(t *testing.
 	}
 
 	// Clear caches and load + integrity audit v3 from scratch!
-	store.deleteWriteCache("t-inc")
+	store = NewTenantStore(store.Objects, "graphdb")
 	g, _, err := store.Load(ctx, "t-inc")
 	if err != nil {
 		t.Fatalf("Load after GC of reused shards failed (INV-43 violated!): %v", err)
 	}
-	if g.Entities.Len() != 40 {
-		t.Fatalf("loaded entities = %d, want 40", g.Entities.Len())
+	if g.Entities.Len() != 40 || g.Edges.Len() != len(edges) {
+		t.Fatalf("reopened entities=%d edges=%d", g.Entities.Len(), g.Edges.Len())
 	}
 	if _, err := store.RebuildIndexes(ctx, "t-inc"); err != nil {
 		t.Fatalf("RebuildIndexes: %v", err)

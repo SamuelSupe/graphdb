@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"path"
 	"path/filepath"
 	"sort"
@@ -79,6 +80,7 @@ type IngestWALConfig struct {
 	Durability          string
 	BufferBytes         int
 	FsyncInterval       time.Duration // Group-commit coalescing window on object storage
+	AcceptWindow        int           // Concurrent HTTP acceptances per tenant, zero when shared
 	MaxBytes            int64
 	ControlReserveBytes int64
 	SegmentBytes        int64
@@ -198,14 +200,16 @@ type ingestWALBatchRecord struct {
 }
 
 type ingestWALAppendRequest struct {
-	ctx        context.Context
-	kind       IngestWALRecordType
-	payload    []byte
-	ids        []string
-	headOfLine bool
-	flushGroup bool
-	queuedAt   time.Time
-	respCh     chan ingestWALAppendResponse
+	acceptTenant string
+	ctx          context.Context
+	kind         IngestWALRecordType
+	payload      []byte
+	ids          []string
+	preparedEnds []int
+	headOfLine   bool
+	flushGroup   bool
+	queuedAt     time.Time
+	respCh       chan ingestWALAppendResponse
 }
 
 type ingestWALPruneRequest struct {
@@ -311,23 +315,24 @@ func resolveObjectWALStore(cfg IngestWALConfig) ObjectStore {
 // are coalesced in memory within a micro-batch window and persisted as immutable
 // CRC32-verified segment objects via conditional S3 PUT (If-None-Match: *).
 type IngestWAL struct {
-	config               IngestWALConfig
-	objects              ObjectStore
-	streamPrefix         string
-	leaseKey             string
-	walFenceNS           string
-	leaseOwner           string
-	leaseToken           string
-	leaseEpoch           int64
-	leaseMeta            ObjectMeta
-	leaseExpiresAt       time.Time
-	leaseDeadlineMono    time.Time // monotonic local deadline immune to wall-clock skew
-	leaseMu              sync.Mutex
-	renewMu              sync.Mutex
-	unconfirmedRenewal   []byte // last ambiguous lease PUT, protected by renewMu
-	checkpointKey        string
-	checkpointGeneration atomic.Uint64
-	hasCheckpoint        atomic.Bool
+	config                IngestWALConfig
+	s3IngestOptimizations bool
+	objects               ObjectStore
+	streamPrefix          string
+	leaseKey              string
+	walFenceNS            string
+	leaseOwner            string
+	leaseToken            string
+	leaseEpoch            int64
+	leaseMeta             ObjectMeta
+	leaseExpiresAt        time.Time
+	leaseDeadlineMono     time.Time // monotonic local deadline immune to wall-clock skew
+	leaseMu               sync.Mutex
+	renewMu               sync.Mutex
+	unconfirmedRenewal    []byte // last ambiguous lease PUT, protected by renewMu
+	checkpointKey         string
+	checkpointGeneration  atomic.Uint64
+	hasCheckpoint         atomic.Bool
 
 	appendCh chan ingestWALAppendRequest
 	pruneCh  chan ingestWALPruneRequest
@@ -391,17 +396,19 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 	checkpointKey := path.Join(streamPrefix, ingestWALCheckpointObject)
 	segmentsPrefix := path.Join(streamPrefix, "segments") + "/"
 
+	s3 := underlyingS3Store(objects)
 	w := &IngestWAL{
-		config:        cfg,
-		objects:       objects,
-		streamPrefix:  streamPrefix,
-		leaseKey:      leaseKey,
-		checkpointKey: checkpointKey,
-		appendCh:      make(chan ingestWALAppendRequest, max(64, cfg.AppendQueue)),
-		pruneCh:       make(chan ingestWALPruneRequest, 16),
-		bgCkptCh:      make(chan func(error), 16),
-		closeCh:       make(chan struct{}),
-		doneCh:        make(chan struct{}),
+		config:                cfg,
+		s3IngestOptimizations: s3 != nil && !s3.disableIngestOptimizations && (acquired.fenceNS != "" || !s3.disableConditionalWrites),
+		objects:               objects,
+		streamPrefix:          streamPrefix,
+		leaseKey:              leaseKey,
+		checkpointKey:         checkpointKey,
+		appendCh:              make(chan ingestWALAppendRequest, max(64, cfg.AppendQueue)),
+		pruneCh:               make(chan ingestWALPruneRequest, 16),
+		bgCkptCh:              make(chan func(error), 16),
+		closeCh:               make(chan struct{}),
+		doneCh:                make(chan struct{}),
 	}
 	// A checkpoint probe or replay can outlast the initial lease. Keep ownership
 	// through recovery and retire the latest ETag on any failed open.
@@ -414,6 +421,18 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 		}
 	}()
 
+	if w.s3IngestOptimizations && acquired.fenceNS == "" {
+		if state := w.cleanCheckpointState(context.Background(), acquired); state != nil {
+			if err := w.ensureLeaseBeforeMutation(); err != nil {
+				return nil, err
+			}
+			w.hasCheckpoint.Store(state.ckptMeta.Exists)
+			state.observeState(0)
+			started = true
+			go state.run()
+			return w, nil
+		}
+	}
 	observedMaxEpoch, err := probeObservedObjectWALEpoch(context.Background(), objects, checkpointKey, segmentsPrefix)
 	if err != nil {
 		return nil, err
@@ -501,7 +520,7 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 			// Multi-epoch recovery: buffer older-epoch segment records so we can
 			// discard the entire segment if any record spills into a higher epoch's LSN range.
 			var segRecs []IngestWALRecord
-			_, segBytes, segFound, decodeErr = decodeObjectWALKey(context.Background(), objects, seg.info.Key, func(rec IngestWALRecord) error {
+			_, segBytes, segFound, decodeErr = decodeObjectWALKey(withObjectSizeHint(context.Background(), seg.info.Key, seg.info.Size), objects, seg.info.Key, func(rec IngestWALRecord) error {
 				segLastLSN = max(segLastLSN, rec.LSN)
 				rec.Payload = append([]byte(nil), rec.Payload...)
 				segRecs = append(segRecs, rec)
@@ -528,7 +547,7 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 		} else {
 			// Highest-epoch segment: stream directly without buffering payloads so
 			// recovery memory stays strictly bounded even with 128 MiB terminal history.
-			_, segBytes, segFound, decodeErr = decodeObjectWALKey(context.Background(), objects, seg.info.Key, func(rec IngestWALRecord) error {
+			_, segBytes, segFound, decodeErr = decodeObjectWALKey(withObjectSizeHint(context.Background(), seg.info.Key, seg.info.Size), objects, seg.info.Key, func(rec IngestWALRecord) error {
 				segLastLSN = max(segLastLSN, rec.LSN)
 				if rec.LSN <= ckptWatermark {
 					return nil
@@ -556,6 +575,9 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 			key:      seg.info.Key,
 			bytes:    segBytes,
 		})
+	}
+	if highestLSN == math.MaxUint64 || highestSeq == math.MaxUint64 {
+		return nil, fmt.Errorf("%w: WAL sequence exhausted", ErrIngestWALCorrupt)
 	}
 	w.hasCheckpoint.Store(hasCheckpoint)
 
@@ -1125,15 +1147,11 @@ func (w *IngestWAL) append(ctx context.Context, kind IngestWALRecordType, payloa
 	if len(payload) <= ingestWALMaxPayload {
 		payload = bytes.Clone(payload)
 	}
-	return w.appendInternal(ctx, kind, payload, ids, false, nil)
+	return w.appendInternal(ctx, ingestWALAppendRequest{kind: kind, payload: payload, ids: ids}, nil)
 }
 
-func (w *IngestWAL) appendAccepted(ctx context.Context, payload []byte, ids []string, onLateSuccess func(ingestWALAppendResult)) (ingestWALAppendResult, error) {
-	return w.appendInternal(ctx, IngestWALAccepted, payload, ids, false, onLateSuccess)
-}
-
-func (w *IngestWAL) appendWithLate(ctx context.Context, kind IngestWALRecordType, payload []byte, ids []string, headOfLine bool, onLateSuccess func(ingestWALAppendResult)) (ingestWALAppendResult, error) {
-	return w.appendInternal(ctx, kind, payload, ids, headOfLine, onLateSuccess)
+func (w *IngestWAL) appendAccepted(ctx context.Context, tenantID string, payload []byte, ids []string, onLateSuccess func(ingestWALAppendResult)) (ingestWALAppendResult, error) {
+	return w.appendInternal(ctx, ingestWALAppendRequest{kind: IngestWALAccepted, payload: payload, ids: ids, acceptTenant: tenantID}, onLateSuccess)
 }
 
 func (w *IngestWAL) WaitLateCallbacks(ctx context.Context) error {
@@ -1153,8 +1171,9 @@ func (w *IngestWAL) WaitLateCallbacks(ctx context.Context) error {
 	}
 }
 
-func (w *IngestWAL) appendInternal(ctx context.Context, kind IngestWALRecordType, payload []byte, ids []string, headOfLine bool, onLateSuccess func(ingestWALAppendResult)) (result ingestWALAppendResult, err error) {
+func (w *IngestWAL) appendInternal(ctx context.Context, req ingestWALAppendRequest, onLateSuccess func(ingestWALAppendResult)) (result ingestWALAppendResult, err error) {
 	started := time.Now()
+	kind, payload := req.kind, req.payload
 	typeName := ingestWALRecordTypeName(kind)
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.ingest_wal.append",
 		attribute.String("graphdb.ingest.wal.record_type", typeName),
@@ -1182,16 +1201,10 @@ func (w *IngestWAL) appendInternal(ctx context.Context, kind IngestWALRecordType
 	if fatal := w.currentError(); fatal != nil {
 		return ingestWALAppendResult{}, fatal
 	}
-	req := ingestWALAppendRequest{
-		ctx:        ctx,
-		kind:       kind,
-		payload:    payload,
-		ids:        ids,
-		headOfLine: headOfLine,
-		flushGroup: kind == IngestWALPrepared,
-		queuedAt:   started,
-		respCh:     make(chan ingestWALAppendResponse, 1),
-	}
+	req.ctx = ctx
+	req.flushGroup = kind == IngestWALPrepared
+	req.queuedAt = started
+	req.respCh = make(chan ingestWALAppendResponse, 1)
 	select {
 	case <-w.closeCh:
 		return ingestWALAppendResult{}, ErrIngestWALClosed
@@ -1402,6 +1415,20 @@ func (s *objectWALWriterState) drainRemainingOnClose() {
 	}
 }
 
+// Only the configured HTTP window for a single tenant can end the wait
+// early. A mix of tenants may still have peers on the same WAL shard.
+func (w *IngestWAL) fullAcceptWindow(requests []ingestWALAppendRequest) bool {
+	if !w.s3IngestOptimizations || w.config.AcceptWindow < 2 || len(requests) != w.config.AcceptWindow || requests[0].acceptTenant == "" {
+		return false
+	}
+	for _, r := range requests[1:] {
+		if r.acceptTenant != requests[0].acceptTenant {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *objectWALWriterState) handleAppendGroup(first ingestWALAppendRequest) {
 	requests := []ingestWALAppendRequest{first}
 	payloadBytes := len(first.payload) + ingestWALHeaderBytes + ingestWALChecksumBytes
@@ -1431,9 +1458,17 @@ drainReady:
 
 	// A prepared cohort or the last terminal frame already completes a batch.
 	// Accepts queued behind an earlier PUT have spent part of their window.
-	if !flush && s.wal.config.FsyncInterval > 0 && payloadBytes < s.wal.config.BufferBytes {
-		waitWindow := min(s.wal.config.FsyncInterval, 10*time.Millisecond)
-		if s.lastAccepts < 2 && len(s.wal.appendCh) == 0 {
+	if !flush && s.wal.config.FsyncInterval > 0 && payloadBytes < s.wal.config.BufferBytes && !s.wal.fullAcceptWindow(requests) {
+		limit := 10 * time.Millisecond
+		if s.wal.s3IngestOptimizations && s.wal.config.AcceptWindow > 1 && requests[0].acceptTenant != "" {
+			// Give overlapping HTTP admissions the default window. A full
+			// tenant window still goes directly to durable storage.
+			limit = 15 * time.Millisecond
+		}
+		waitWindow := min(s.wal.config.FsyncInterval, limit)
+		// On S3 a late peer costs another full PUT. Use the configured
+		// coalescing window for acceptances arriving after an idle period.
+		if s.lastAccepts < 2 && len(s.wal.appendCh) == 0 && !s.wal.s3IngestOptimizations {
 			// A single sender immediately following its own acknowledgement
 			// cannot join the previous PUT. Probe again after an idle gap or
 			// when an arrival overlaps a PUT, and always drain ready peers.
@@ -1464,7 +1499,7 @@ drainReady:
 					}
 					requests = append(requests, next)
 					payloadBytes += nextBytes
-					if next.flushGroup {
+					if next.flushGroup || s.wal.fullAcceptWindow(requests) {
 						break coalesceLoop
 					}
 				case <-s.coalesceTimer.C:
@@ -1510,6 +1545,10 @@ func (s *objectWALWriterState) flushGroup(requests []ingestWALAppendRequest) {
 	for _, req := range requests {
 		if err := req.ctx.Err(); err != nil {
 			req.respCh <- ingestWALAppendResponse{err: err}
+			continue
+		}
+		if s.nextLSN == 0 || uint64(len(admitted)) >= math.MaxUint64-s.nextLSN || s.nextSeq == 0 || s.nextSeq == math.MaxUint64 {
+			req.respCh <- ingestWALAppendResponse{err: fmt.Errorf("%w: WAL sequence exhausted", ErrIngestWALCorrupt)}
 			continue
 		}
 		frameBytes := int64(len(req.payload) + ingestWALHeaderBytes + ingestWALChecksumBytes)
@@ -1591,7 +1630,7 @@ func (s *objectWALWriterState) flushGroup(requests []ingestWALAppendRequest) {
 
 	syncStarted := time.Now()
 	putCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	_, putErr := s.wal.objects.PutConditional(putCtx, segKey, segBytes, PutCondition{IfNoneMatch: true})
+	putErr := s.wal.putSegment(putCtx, segKey, segBytes)
 	cancel()
 	syncDuration := time.Since(syncStarted)
 	endStorageSpan(groupSpan, putErr)
@@ -1662,13 +1701,7 @@ func (s *objectWALWriterState) flushGroup(requests []ingestWALAppendRequest) {
 		bytes:    int64(len(segBytes)),
 	})
 	for i, req := range admitted {
-		var id string
-		if len(req.ids) == 1 {
-			id = req.ids[0]
-		}
-		trackObjectWALLiveRecordOwned(s.live, IngestWALRecord{
-			Type: req.kind, LSN: firstLSN + uint64(i), Payload: req.payload,
-		}, id)
+		req.trackDurable(s.live, firstLSN+uint64(i))
 	}
 
 	if s.wal.config.Observer != nil {

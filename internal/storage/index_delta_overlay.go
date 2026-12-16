@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 
@@ -17,10 +18,15 @@ const (
 )
 
 type deltaOverlayCacheKey struct {
-	tenantID      string
-	baseVersion   int64
-	targetVersion int64
-	headCommitID  string
+	tenantID           string
+	baseVersion        int64
+	targetVersion      int64
+	headCommitID       string
+	baseHash, dataHash string
+}
+
+func deltaCacheKey(tenantID string, baseVersion int64, baseHash string, manifest Manifest) deltaOverlayCacheKey {
+	return deltaOverlayCacheKey{tenantID: tenantID, baseVersion: baseVersion, targetVersion: manifest.Version, headCommitID: manifest.HeadCommitID, baseHash: baseHash, dataHash: manifest.DataHash}
 }
 
 // CommitTailDelta captures the exact net entity and edge mutations applied
@@ -97,6 +103,11 @@ func (s *TenantStore) putCachedDeltaOverlay(k deltaOverlayCacheKey, delta *Commi
 
 func (s *TenantStore) invalidateDeltaOverlayTenant(tenantID string) {
 	s.deltaOverlayMu.Lock()
+	if tenantID == "" {
+		clear(s.readerSchemas)
+	} else {
+		delete(s.readerSchemas, tenantID)
+	}
 	for k := range s.deltaOverlayCache {
 		if tenantID == "" || k.tenantID == tenantID {
 			delete(s.deltaOverlayCache, k)
@@ -155,6 +166,23 @@ func withResolvedDelta(c graph.Commit, r graph.ApplyReport) graph.Commit {
 	return c
 }
 
+// Graph.populateIdentity derives "source:<source>" from provenance. A
+// single exact self-binding adds no match beyond the source already present
+// on the entity. Never infer that for a declared identity, alias or merge.
+func simpleDeltaBaseEntity(e graph.Entity, certified bool) bool {
+	if len(e.MergedFrom) != 0 {
+		return false
+	}
+	if len(e.Identity) == 0 {
+		return certified || (e.ExternalID == "" && len(e.Sources) == 0)
+	}
+	if !certified || len(e.Identity) != 1 || len(e.Sources) != 1 || e.Source == "" || e.ID == "" || e.ExternalID != e.ID {
+		return false
+	}
+	source := e.Sources[0]
+	return !source.Stale && source.StaleAt.IsZero() && source.Source == e.Source && source.ExternalID == e.ID && e.Identity["source:"+e.Source] == e.ID
+}
+
 // BuildCommitTailDelta constructs (or retrieves from cache) an exact
 // CommitTailDelta covering commits in (baseLookup.Version, manifest.Version]
 // using baseLookup batched point reads + graph.ApplyCommitInPlaceForStorageWithOptions
@@ -174,14 +202,9 @@ func (s *TenantStore) BuildCommitTailDelta(
 	if maxLag <= 0 || manifest.Version-baseLookup.Version > int64(maxLag) {
 		return nil, false, nil
 	}
-	cacheKey := deltaOverlayCacheKey{
-		tenantID:      tenantID,
-		baseVersion:   baseLookup.Version,
-		targetVersion: manifest.Version,
-		headCommitID:  manifest.HeadCommitID,
-	}
+	cacheKey := deltaCacheKey(tenantID, baseLookup.Version, baseLookup.Catalog.contentHash, manifest)
 	if cached, hit := s.getCachedDeltaOverlay(cacheKey); hit {
-		return cached, true, nil
+		return cached, cached != nil, nil
 	}
 
 	// A short tail can still contain a very large physical segment. Avoid
@@ -213,6 +236,15 @@ func (s *TenantStore) BuildCommitTailDelta(
 		return nil, false, nil
 	}
 
+	// Nil in the bounded delta cache records an immutable reason to use the
+	// full graph for this specific head and catalog. Missing objects, lookup
+	// failures, and mutable source policies must always be checked again.
+	ineligible := func() (*CommitTailDelta, bool, error) {
+		if s.manifestVersions != nil && cacheKey.dataHash != "" && cacheKey.baseHash != "" && cacheKey.headCommitID != "" {
+			s.putCachedDeltaOverlay(cacheKey, nil)
+		}
+		return nil, false, nil
+	}
 	for _, c := range commits {
 		if c.TenantID != tenantID {
 			return nil, false, nil
@@ -224,12 +256,12 @@ func (s *TenantStore) BuildCommitTailDelta(
 			len(m.UpsertRelationTypes) > 0 || len(m.DeleteRelationTypes) > 0 ||
 			len(m.MergeEntities) > 0 || len(m.SplitEntities) > 0 ||
 			len(m.MarkSourceStale) > 0 || len(m.ConditionalEntities) > 0 {
-			return nil, false, nil
+			return ineligible()
 		}
 		for _, ent := range m.UpsertEntities {
 			id := strings.TrimSpace(ent.ID)
 			if id == "" || (ent.ExternalID != "" && (!certified || ent.ExternalID != id)) || len(ent.Identity) > 0 || len(ent.Sources) > 0 || len(ent.MergedFrom) > 0 {
-				return nil, false, nil
+				return ineligible()
 			}
 			mutatedEntityIDs[id] = struct{}{}
 			neededEntityIDs[id] = struct{}{}
@@ -238,7 +270,7 @@ func (s *TenantStore) BuildCommitTailDelta(
 		for _, rawID := range m.DeleteEntities {
 			id := strings.TrimSpace(rawID)
 			if id == "" {
-				return nil, false, nil
+				return ineligible()
 			}
 			mutatedEntityIDs[id] = struct{}{}
 			neededEntityIDs[id] = struct{}{}
@@ -248,7 +280,7 @@ func (s *TenantStore) BuildCommitTailDelta(
 		for _, req := range m.DeleteEntityRequests {
 			id := strings.TrimSpace(req.ID)
 			if id == "" || req.Source != "" || req.ExternalID != "" {
-				return nil, false, nil
+				return ineligible()
 			}
 			mutatedEntityIDs[id] = struct{}{}
 			neededEntityIDs[id] = struct{}{}
@@ -260,7 +292,7 @@ func (s *TenantStore) BuildCommitTailDelta(
 			from := strings.TrimSpace(edge.From)
 			to := strings.TrimSpace(edge.To)
 			if eid == "" || from == "" || to == "" || (edge.ExternalID != "" && (!certified || edge.ExternalID != eid)) || len(edge.Sources) > 0 {
-				return nil, false, nil
+				return ineligible()
 			}
 			touchedEdgeIDs[eid] = struct{}{}
 			neededEntityIDs[from] = struct{}{}
@@ -268,19 +300,16 @@ func (s *TenantStore) BuildCommitTailDelta(
 			edgeSourceIDs[from] = struct{}{}
 			totalOps++
 		}
-		for _, id := range m.DeleteEdges {
-			if strings.TrimSpace(id) == "" {
-				return nil, false, nil
-			}
-			// Deleting an edge by ID alone requires knowing its From/To endpoints; fail closed.
-			return nil, false, nil
+		// An ID alone cannot identify the two endpoints of a removed edge.
+		if len(m.DeleteEdges) > 0 {
+			return ineligible()
 		}
 		for _, req := range m.DeleteEdgeRequests {
 			eid := strings.TrimSpace(req.ID)
 			from := strings.TrimSpace(req.From)
 			to := strings.TrimSpace(req.To)
 			if eid == "" || from == "" || to == "" || req.Source != "" {
-				return nil, false, nil
+				return ineligible()
 			}
 			touchedEdgeIDs[eid] = struct{}{}
 			neededEntityIDs[from] = struct{}{}
@@ -289,14 +318,24 @@ func (s *TenantStore) BuildCommitTailDelta(
 			totalOps++
 		}
 		if totalOps > defaultIndexDeltaOverlayMaxMutations {
-			return nil, false, nil
+			return ineligible()
 		}
 	}
 
-	// If any entity is deleted, we MUST have the reverse index to accurately
-	// discover and cascade-delete all incoming base edges!
-	if len(deletedEntityIDs) > 0 && (baseLookup.ReverseCatalog == nil || baseLookup.ReverseCatalog.Version != baseLookup.Version) {
-		return nil, false, nil
+	// Even a forward-only query must account for incoming edges removed by
+	// a cascade. Do not mutate the caller's lookup or share its sync.Once.
+	reverseBase := baseLookup
+	if len(deletedEntityIDs) > 0 {
+		if baseLookup.ReverseCatalog == nil && s.s3IndexOptimizations && s.ReadOnly {
+			reverse, err := s.QueryReverseCatalog(ctx, tenantID, baseLookup.Version)
+			if err != nil {
+				return nil, false, nil
+			}
+			reverseBase = &PersistedIndexLookup{Store: s, TenantID: tenantID, Version: baseLookup.Version, Catalog: baseLookup.Catalog, ReverseCatalog: &reverse}
+		}
+		if reverseBase.ReverseCatalog == nil || reverseBase.ReverseCatalog.Version != baseLookup.Version {
+			return nil, false, nil
+		}
 	}
 
 	sourcePolicy, hasPolicy, err := s.GetSourcePolicy(ctx, tenantID)
@@ -309,24 +348,25 @@ func (s *TenantStore) BuildCommitTailDelta(
 
 	// Load schema at baseLookup.Version (not manifest.SnapshotVersion!) so schema
 	// matches the exact base graph state before commits in (baseVersion, targetVersion].
-	schemaSnapshot, hasSchema, err := s.loadTenantSchemaForOverlayAtVersion(ctx, tenantID, baseLookup.Version, manifest)
+	schemaGraph, hasSchema, err := s.readDeltaSchema(ctx, tenantID, manifest, baseLookup.Version)
 	if err != nil || !hasSchema {
 		return nil, false, err
 	}
+	schemaSnapshot := schemaGraph.Snapshot()
 	for _, ct := range schemaSnapshot.CITypes {
 		if len(ct.IdentityKeys) > 0 {
-			return nil, false, nil
+			return ineligible()
 		}
 		for _, fs := range ct.Fields {
 			if fs.Unique {
-				return nil, false, nil
+				return ineligible()
 			}
 		}
 	}
 	impactDirs := make(map[string]string, len(schemaSnapshot.RelationTypes))
 	for _, rt := range schemaSnapshot.RelationTypes {
 		if rt.Cardinality != "" && rt.Cardinality != graph.ManyToMany {
-			return nil, false, nil
+			return ineligible()
 		}
 		impactDirs[rt.Name] = string(rt.ImpactDirection)
 	}
@@ -346,7 +386,7 @@ func (s *TenantStore) BuildCommitTailDelta(
 	}
 	// Base provenance requires a verified transition across the whole tail.
 	for _, ent := range baseEntities {
-		if len(ent.MergedFrom) > 0 || len(ent.Identity) > 0 || ((ent.ExternalID != "" || len(ent.Sources) > 0) && !allCertified) {
+		if !simpleDeltaBaseEntity(ent, allCertified) {
 			return nil, false, nil
 		}
 	}
@@ -386,7 +426,7 @@ func (s *TenantStore) BuildCommitTailDelta(
 				extraEndpointIDs[e.To] = struct{}{}
 			}
 		}
-		inEdges, ok, err := baseLookup.InEdges(ctx, id, nil)
+		inEdges, ok, err := reverseBase.InEdges(ctx, id, nil)
 		if err != nil || !ok {
 			return nil, false, err
 		}
@@ -518,27 +558,33 @@ func (s *TenantStore) loadContiguousCommitTailRange(ctx context.Context, tenantI
 		return nil, false, nil
 	}
 	var found []graph.Commit
+	var refs []CommitSegmentRef
 	for _, seg := range manifest.CommitSegments {
-		if seg.LastVersion < startVer || seg.FirstVersion > endVer {
-			continue
+		if seg.LastVersion >= startVer && seg.FirstVersion <= endVer {
+			refs = append(refs, seg)
 		}
-		items, err := s.loadCommitSegment(ctx, tenantID, seg)
-		if err != nil {
-			if errors.Is(err, ErrNotFound) {
-				return nil, false, nil
-			}
-			return nil, false, err
-		}
+	}
+	err := s.visitCommitSegments(ctx, tenantID, refs, s.querySegmentWorkers(ctx, refs), func(items []commitSegmentItem) error {
 		for _, item := range items {
 			if item.Commit.Version >= startVer && item.Commit.Version <= endVer {
 				found = append(found, item.Commit)
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
 	}
 	for _, key := range manifest.CommitKeys {
 		// Pre-filter loose commit keys by version before issuing an S3 GET.
 		if ver, _, ok := commitIdentityFromKey(key); ok && (ver < startVer || ver > endVer) {
 			continue
+		}
+		if err := s.validateTenantObjectKey(tenantID, key); err != nil {
+			return nil, false, err
 		}
 		c, err := s.getCommitObject(ctx, key)
 		if err != nil {
@@ -567,38 +613,6 @@ func (s *TenantStore) loadContiguousCommitTailRange(ctx context.Context, tenantI
 	return out, true, nil
 }
 
-type overlaySchemaSnapshot struct {
-	CITypes       []graph.CIType
-	RelationTypes []graph.RelationType
-}
-
-func (s *TenantStore) loadTenantSchemaForOverlayAtVersion(ctx context.Context, tenantID string, baseVersion int64, manifest Manifest) (overlaySchemaSnapshot, bool, error) {
-	if schemaGraph, ok, err := s.ReadSchemaAtVersion(ctx, tenantID, baseVersion); err != nil {
-		return overlaySchemaSnapshot{}, false, err
-	} else if ok && schemaGraph != nil {
-		snap := schemaGraph.Snapshot()
-		return overlaySchemaSnapshot{CITypes: snap.CITypes, RelationTypes: snap.RelationTypes}, true, nil
-	}
-	if manifest.SnapshotVersion == baseVersion {
-		if manifest.SnapshotCatalogKey != "" {
-			cat, err := s.getShardedSnapshotCatalog(ctx, tenantID, manifest.SnapshotCatalogKey)
-			if err == nil {
-				if raw, err := s.Objects.Get(ctx, cat.Schema.Key); err == nil {
-					if schema, err := decodeSnapshotSchemaObject(ctx, raw); err == nil {
-						return overlaySchemaSnapshot{CITypes: schema.CITypes, RelationTypes: schema.RelationTypes}, true, nil
-					}
-				}
-			}
-		}
-		if manifest.SnapshotKey != "" {
-			if rec, err := s.loadSnapshotRecord(ctx, manifest.SnapshotKey); err == nil {
-				return overlaySchemaSnapshot{CITypes: rec.Snapshot.CITypes, RelationTypes: rec.Snapshot.RelationTypes}, true, nil
-			}
-		}
-	}
-	return overlaySchemaSnapshot{}, false, nil
-}
-
 // --- DeltaOverlayLookup methods ---
 
 func (d *DeltaOverlayLookup) GetEntity(ctx context.Context, id string, fields []string) (graph.Entity, bool, error) {
@@ -614,6 +628,50 @@ func (d *DeltaOverlayLookup) GetEntity(ctx context.Context, id string, fields []
 		}
 	}
 	return d.Base.GetEntity(ctx, id, fields)
+}
+
+// BorrowEntities shares both the immutable delta and the validated base.
+func (d *DeltaOverlayLookup) BorrowEntities(ctx context.Context, ids []string, out []graph.Entity) (bool, error) {
+	if d == nil || d.Base == nil || len(ids) != len(out) {
+		return false, nil
+	}
+	if d.Delta == nil {
+		return d.Base.BorrowEntities(ctx, ids, out)
+	}
+	var baseIDs []string
+	for i, id := range ids {
+		if _, deleted := d.Delta.DeletedEntities[id]; deleted {
+			return false, nil
+		}
+		if _, changed := d.Delta.UpsertedEntities[id]; changed {
+			if baseIDs == nil {
+				baseIDs = make([]string, i, len(ids))
+				copy(baseIDs, ids[:i])
+			}
+		} else if baseIDs != nil {
+			baseIDs = append(baseIDs, id)
+		}
+	}
+	if baseIDs == nil {
+		return d.Base.BorrowEntities(ctx, ids, out)
+	}
+	n := len(baseIDs)
+	if n > 0 {
+		if ok, err := d.Base.BorrowEntities(ctx, baseIDs, out[:n]); err != nil || !ok {
+			return false, err
+		}
+	}
+	// Scatter from the end so the compacted base rows still needed
+	// for earlier positions are never overwritten by delta entries.
+	for i := len(ids) - 1; i >= 0; i-- {
+		if entity, changed := d.Delta.UpsertedEntities[ids[i]]; changed {
+			out[i] = entity
+		} else {
+			n--
+			out[i] = out[n]
+		}
+	}
+	return true, nil
 }
 
 func (d *DeltaOverlayLookup) GetEntities(ctx context.Context, ids []string, fields []string) (map[string]graph.Entity, bool, error) {
@@ -803,17 +861,44 @@ func (d *DeltaOverlayLookup) VisitBothEdges(ctx context.Context, entityID string
 	return true, nil
 }
 
-func (d *DeltaOverlayLookup) MatchFieldIndex(ctx context.Context, kind string, field string, values []any) ([]string, bool, error) {
+func (d *DeltaOverlayLookup) MatchFieldIndex(ctx context.Context, kind, field string, values []any) ([]string, bool, error) {
 	if d == nil || d.Base == nil {
 		return nil, false, nil
 	}
-	baseIDs, ok, err := d.Base.MatchFieldIndex(ctx, kind, field, values)
+	if d.Delta == nil {
+		return d.Base.MatchFieldIndex(ctx, kind, field, values)
+	}
+	buckets, ok, err := d.Base.fieldIndexBuckets(ctx, kind, field, values, d.Base.matchFieldPostings)
 	if err != nil || !ok {
 		return nil, ok, err
 	}
-	if d.Delta == nil {
-		return baseIDs, true, nil
+	ids := make([]string, 0, fieldMatchCapacity(buckets))
+	err = d.visitFieldValues(ctx, buckets, kind, field, values, "", func(id string) (bool, error) {
+		ids = append(ids, id)
+		return true, nil
+	})
+	if err != nil {
+		return nil, true, err
 	}
+	return ids, true, nil
+}
+
+func (d *DeltaOverlayLookup) VisitFieldIndex(ctx context.Context, kind, field string, values []any, startID string, visit func(string) (bool, error)) (bool, error) {
+	if d == nil || d.Base == nil {
+		return false, nil
+	}
+	// Preserve MatchFieldIndex's ETag validation on the base postings.
+	buckets, ok, err := d.Base.fieldIndexBuckets(ctx, kind, field, values, d.Base.matchFieldPostings)
+	if err != nil || !ok {
+		return ok, err
+	}
+	if d.Delta == nil {
+		return true, visitFieldBuckets(ctx, buckets, startID, visit)
+	}
+	return true, d.visitFieldValues(ctx, buckets, kind, field, values, startID, visit)
+}
+
+func (d *DeltaOverlayLookup) visitFieldValues(ctx context.Context, buckets [][]string, kind, field string, values []any, startID string, visit func(string) (bool, error)) error {
 	wantKeys := make(map[string]struct{}, len(values))
 	for _, v := range values {
 		if keys, supported := secondaryIndexLookupKeys(v); supported {
@@ -822,55 +907,56 @@ func (d *DeltaOverlayLookup) MatchFieldIndex(ctx context.Context, kind string, f
 			}
 		}
 	}
-	return d.mergeFieldIDs(baseIDs, kind, field, func(k string) bool {
-		_, match := wantKeys[k]
-		return match
-	}), true, nil
-}
-
-func (d *DeltaOverlayLookup) VisitFieldIndex(ctx context.Context, kind, field string, values []any, startID string, visit func(string) (bool, error)) (bool, error) {
-	ids, ok, err := d.MatchFieldIndex(ctx, kind, field, values)
-	if err != nil || !ok {
-		return ok, err
-	}
-	for _, id := range ids {
-		if startID != "" && id < startID {
-			continue
-		}
-		keep, err := visit(id)
-		if err != nil || !keep {
-			return true, err
-		}
-	}
-	return true, nil
+	return d.visitFieldMatches(ctx, buckets, kind, field, startID, func(k string) bool {
+		_, ok := wantKeys[k]
+		return ok
+	}, visit)
 }
 
 func (d *DeltaOverlayLookup) VisitFilteredFieldIndex(ctx context.Context, kind, field string, filters []query.Filter, startID string, visit func(string) (bool, error)) (bool, error) {
 	if d == nil || d.Base == nil {
 		return false, nil
 	}
-	if d.Delta == nil {
-		return d.Base.VisitFilteredFieldIndex(ctx, kind, field, filters, startID, visit)
-	}
-	var baseIDs []string
-	ok, err := d.Base.VisitFilteredFieldIndex(ctx, kind, field, filters, "", func(id string) (bool, error) {
-		baseIDs = append(baseIDs, id)
-		return true, nil
-	})
+	buckets, ok, err := d.Base.filteredFieldBuckets(ctx, kind, field, filters)
 	if err != nil || !ok {
 		return ok, err
 	}
-	merged := d.mergeFieldIDs(baseIDs, kind, field, query.IndexScanKeyMatcher(filters))
-	for _, id := range merged {
-		if startID != "" && id < startID {
+	if d.Delta == nil {
+		return true, visitFieldBuckets(ctx, buckets, startID, visit)
+	}
+	return true, d.visitFieldMatches(ctx, buckets, kind, field, startID, query.IndexScanKeyMatcher(filters), visit)
+}
+
+// Merge the small delta as one more sorted posting list. Seek all lists to
+// the inclusive cursor and stop as soon as the page is full. A touched base
+// ID survives only when its latest value still matches the predicate.
+func (d *DeltaOverlayLookup) visitFieldMatches(ctx context.Context, buckets [][]string, kind, field, startID string, match func(string) bool, visit func(string) (bool, error)) error {
+	var changed []string
+	for id, entity := range d.Delta.UpsertedEntities {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if id < startID || (kind != "" && entity.Kind != kind) {
 			continue
 		}
-		keep, err := visit(id)
-		if err != nil || !keep {
-			return true, err
+		if val, has := entity.Fields[field]; has {
+			if key, scalar := graph.ScalarIndexKey(val); scalar && match(key) {
+				changed = append(changed, id)
+			}
 		}
 	}
-	return true, nil
+	if len(changed) > 0 {
+		sort.Strings(changed)
+		buckets = append(buckets, changed)
+	}
+	return visitFieldBuckets(ctx, buckets, startID, func(id string) (bool, error) {
+		if _, touched := d.Delta.TouchedEntityIDs[id]; touched {
+			if _, matches := slices.BinarySearch(changed, id); !matches {
+				return true, nil
+			}
+		}
+		return visit(id)
+	})
 }
 
 func (d *DeltaOverlayLookup) ScanFieldIndex(ctx context.Context, kind string, field string) (map[string][]string, bool, error) {
@@ -893,38 +979,6 @@ func (d *DeltaOverlayLookup) ScanFieldIndexWithFilters(ctx context.Context, kind
 		return nil, ok, err
 	}
 	return d.mergeFieldPostings(postings, kind, field, query.IndexScanKeyMatcher(filters)), true, nil
-}
-
-func (d *DeltaOverlayLookup) mergeFieldIDs(baseIDs []string, kind, field string, match func(string) bool) []string {
-	if d.Delta == nil {
-		return baseIDs
-	}
-	seen := make(map[string]struct{}, len(baseIDs)+len(d.Delta.UpsertedEntities))
-	out := make([]string, 0, len(baseIDs))
-	for _, id := range baseIDs {
-		if _, touched := d.Delta.TouchedEntityIDs[id]; touched {
-			continue
-		}
-		if _, dup := seen[id]; !dup {
-			seen[id] = struct{}{}
-			out = append(out, id)
-		}
-	}
-	for id, ent := range d.Delta.UpsertedEntities {
-		if kind != "" && ent.Kind != kind {
-			continue
-		}
-		if val, has := ent.Fields[field]; has {
-			if k, scalar := graph.ScalarIndexKey(val); scalar && match(k) {
-				if _, dup := seen[id]; !dup {
-					seen[id] = struct{}{}
-					out = append(out, id)
-				}
-			}
-		}
-	}
-	sort.Strings(out)
-	return out
 }
 
 func (d *DeltaOverlayLookup) mergeFieldPostings(base map[string][]string, kind, field string, match func(string) bool) map[string][]string {

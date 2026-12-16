@@ -5,6 +5,26 @@ versioning; release tags and binaries expose the exact build commit and date.
 
 ## Unreleased
 
+- Share validated manifest reads within scans and exports. Discard request-local S3 references after a reader invalidation and avoid repeated probes for missing catalogs.
+- Coalesce concurrent S3 WAL acceptances up to the configured interval, capped at 15 ms. A synchronous commit wait can include an in-flight acceptance for the same tenant without waiting for the usual flush interval.
+- Reduce cold reads for sorted matches and reuse verified schema and graph history as independent S3 readers advance. Discard incompatible cached graphs and catalogs after a head replacement.
+- Retry explicitly throttled immutable commit and index creates within a lease budget. Reduce Parquet receipt and collector costs and avoid decoding newly prepared WAL groups a second time.
+- Add [offline migration from standalone v2.8.2](docs/user/upgrade-2.8.md) to a fresh S3 prefix. Preflight a single tenant or a whole archive, carry over retained receipts, collector progress, index definitions and saved queries, and resume interrupted work from the same archive.
+- Rebuild the index catalog for empty tenant restores. Ignore the restore task’s own coordinator archives when checking for an existing destination, while protecting archived tenant data.
+- Preserve ready tenant order and yield between complete WAL publication groups. Retry explicit S3 throttling on immutable WAL segments with bounded backoff and lease checks.
+- Reduce object requests and transfer volume for [S3 ingestion and reads](docs/user/s3-performance.md). Coalesce concurrent WAL appends, group independent receipt creation behind shared ownership checks and reuse one read view during pagination. Limit receipt searches on long histories to verified ranges where possible.
+- Share tenant lease checks for independent receipts from several collectors while keeping checkpoint failures isolated. Suppress unnecessary scan prefetches and stale index cache fills.
+- Protect hot reader graphs under multi-tenant cache pressure. On a standalone S3 replay, restore a missing batch receipt or idempotency alias from its surviving counterpart.
+- Reuse a bounded first page on immutable reader graphs. Fetch small commit segments concurrently during schema and index catch-up reads and remember when a verified head requires full graph evaluation.
+- Revalidate independent S3 readers' manifest versions with conditional GETs and share identical field metadata within read-only match pages.
+- Seek sorted postings when paging through recent index changes. Reuse validated IDs in read-only matches and reduce buffer growth during Parquet writes.
+- Limit exact-key block cache invalidation to matching buckets. Prevent late reads from repopulating deleted or repaired objects and check ambiguous conditional updates at the origin.
+- Share small packed entity reads and ETag checks within a batch. Evict obsolete encoded bytes and underlying blocks on a failed freshness check.
+- Reuse immutable entity page routes for batched matches. Check the requested shard on page cache hits and keep sorted query results independent of temporary row buffers.
+- Bound parallel field-index reads by the current page and query budget. Coalesce concurrent HEAD revalidations for immutable index objects and prevent a late check from verifying replacement bytes. Reuse sort keys and repeated JSON values when returning large pages.
+- Compress Parquet payloads and pack small reverse-index shards. Bound queued index merges and recheck protection before reclaiming immutable files. Report a cleanup warning when post-rebuild cleanup reaches its time budget.
+- Pack small S3 snapshot shards into bounded Parquet objects and share their bytes during cold loads. Recheck every reused file before publishing a compacted manifest, including resumed tasks. Reduce redundant automatic compactions and GC retries while readers pin old objects.
+
 ## [3.2.1] - 2026-12-15
 
 - Recover from a lost S3 WAL renewal response when the stored lease matches the unconfirmed write and both deadlines remain valid. Report idle shard failures in readiness and surface retryable lease and object-store errors to callers waiting for a commit.

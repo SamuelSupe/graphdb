@@ -9,6 +9,7 @@ import (
 	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/parquet"
 )
 
 const (
@@ -46,6 +47,10 @@ const (
 )
 
 func marshalParquetManifest(ctx context.Context, manifest Manifest) ([]byte, error) {
+	return encodeParquetManifest(ctx, manifest, false)
+}
+
+func encodeParquetManifest(ctx context.Context, manifest Manifest, compact bool) ([]byte, error) {
 	normalized := normalizeManifestForParquet(manifest)
 	hash, err := manifestContentHash(normalized)
 	if err != nil {
@@ -69,7 +74,11 @@ func marshalParquetManifest(ctx context.Context, manifest Manifest) ([]byte, err
 	} else if normalized.LegacyMergeThrough != 0 {
 		schema = parquetManifestLegacyMergeSchema
 	}
-	return parquetio.WriteRecordTable(ctx, schema, nil, true, func(builder *array.RecordBuilder) error {
+	var props *parquet.WriterProperties
+	if compact {
+		props = parquetio.CompactManifestProperties()
+	}
+	return parquetio.WriteRecordTable(ctx, schema, props, true, func(builder *array.RecordBuilder) error {
 		rowCount := len(normalized.CommitSegments) + len(normalized.CommitKeys)
 		if rowCount == 0 {
 			rowCount = 1

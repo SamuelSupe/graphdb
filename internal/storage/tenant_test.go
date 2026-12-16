@@ -883,7 +883,7 @@ func TestManifestConditionalWriteConflict(t *testing.T) {
 
 func TestTenantStoreLoadBypassesStaleWriteCache(t *testing.T) {
 	ctx := context.Background()
-	objects := NewMemoryStore()
+	objects := newCountingReadStore(NewMemoryStore())
 	first := NewTenantStore(objects, "test")
 	if _, err := first.Commit(ctx, "tenant-a", graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}},
@@ -897,9 +897,13 @@ func TestTenantStoreLoadBypassesStaleWriteCache(t *testing.T) {
 	}, CommitOptions{}); err != nil {
 		t.Fatalf("second commit: %v", err)
 	}
+	objects.Reset()
 	g, manifest, err := first.Load(ctx, "tenant-a")
 	if err != nil {
 		t.Fatalf("load: %v", err)
+	}
+	if reads := exactObjectReads(objects, first.manifestKey("tenant-a")); reads != 1 {
+		t.Fatalf("stale write cache fallback fetched the manifest %d times", reads)
 	}
 	if manifest.Version != 2 {
 		t.Fatalf("loaded version = %d, want 2", manifest.Version)

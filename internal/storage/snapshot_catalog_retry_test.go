@@ -104,7 +104,7 @@ func TestSnapshotCatalogRetryOnlyIgnoresOrder(t *testing.T) {
 		UpdatedAt: time.Date(2026, 9, 11, 2, 0, 0, 0, time.UTC),
 		Schema:    SnapshotSchemaSpec{Key: "schema.parquet", Format: "parquet", ContentHash: "schema-hash"},
 		EntityPages: []SnapshotEntityPageSpec{
-			{Shard: "00", Key: "entities/00", Format: "parquet", EntityCount: 2, ContentHash: "entity-00"},
+			{Shard: "00", Key: "test/tenants/tenant-a/snapshots/sharded/v581/entities/00", Format: "parquet", EntityCount: 2, ContentHash: "entity-00"},
 			{Shard: "ff", Key: "entities/ff", Format: "parquet", EntityCount: 1, ContentHash: "entity-ff"},
 		},
 		EdgeShards: []SnapshotEdgeShardSpec{
@@ -118,6 +118,9 @@ func TestSnapshotCatalogRetryOnlyIgnoresOrder(t *testing.T) {
 		equivalent bool
 	}{
 		{"identical", func(*ShardedSnapshotCatalog) {}, true},
+		{"same_content_different_shard_version", func(c *ShardedSnapshotCatalog) {
+			c.EntityPages[0].Key = strings.Replace(c.EntityPages[0].Key, "/v581/", "/v582/", 1)
+		}, true},
 		{"reordered", func(c *ShardedSnapshotCatalog) {
 			c.EntityPages[0], c.EntityPages[1] = c.EntityPages[1], c.EntityPages[0]
 			c.EdgeShards[0], c.EdgeShards[1] = c.EdgeShards[1], c.EdgeShards[0]
@@ -142,7 +145,7 @@ func TestSnapshotCatalogRetryOnlyIgnoresOrder(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			store := NewTenantStore(NewMemoryStore(), "test")
-			if err := store.putShardedSnapshotCatalogIfAbsentOrSame(ctx, original.Key, original); err != nil {
+			if _, err := store.putShardedSnapshotCatalogIfAbsentOrSame(ctx, original.Key, original); err != nil {
 				t.Fatal(err)
 			}
 			before, err := store.Objects.Get(ctx, original.Key)
@@ -152,9 +155,12 @@ func TestSnapshotCatalogRetryOnlyIgnoresOrder(t *testing.T) {
 			candidate := normalizeShardedSnapshotCatalog(original)
 			tt.change(&candidate)
 			unchanged := normalizeShardedSnapshotCatalog(candidate)
-			err = store.putShardedSnapshotCatalogIfAbsentOrSame(ctx, original.Key, candidate)
+			persisted, err := store.putShardedSnapshotCatalogIfAbsentOrSame(ctx, original.Key, candidate)
 			if tt.equivalent && err != nil || !tt.equivalent && !errors.Is(err, ErrConflict) {
 				t.Fatalf("equivalent=%v, err=%v", tt.equivalent, err)
+			}
+			if tt.equivalent && (!reflect.DeepEqual(persisted.EntityPages, original.EntityPages) || !reflect.DeepEqual(persisted.EdgeShards, original.EdgeShards)) {
+				t.Fatal("retry returned references different from the persisted catalog")
 			}
 			if !reflect.DeepEqual(candidate, unchanged) {
 				t.Fatal("comparison mutated caller's catalog")
@@ -171,7 +177,7 @@ func TestSnapshotCatalogRetryOnlyIgnoresOrder(t *testing.T) {
 		if err := store.Objects.Put(ctx, original.Key, corrupt); err != nil {
 			t.Fatal(err)
 		}
-		err := store.putShardedSnapshotCatalogIfAbsentOrSame(ctx, original.Key, original)
+		_, err := store.putShardedSnapshotCatalogIfAbsentOrSame(ctx, original.Key, original)
 		if !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "decode") {
 			t.Fatalf("want conflict with decode cause, got %v", err)
 		}
@@ -180,4 +186,67 @@ func TestSnapshotCatalogRetryOnlyIgnoresOrder(t *testing.T) {
 			t.Fatalf("corrupt catalog overwritten: %v", err)
 		}
 	})
+}
+
+func TestSnapshotRetryAcrossPackPolicies(t *testing.T) {
+	ctx := t.Context()
+	const tenant = "tenant-a"
+	changes := graph.Mutations{UpsertRelationTypes: []graph.RelationType{{Name: "links", FromKind: "host", ToKind: "host"}}}
+	for i := 0; i < 80; i++ {
+		id := fmt.Sprintf("host:%d", i)
+		changes.UpsertEntities = append(changes.UpsertEntities, graph.Entity{ID: id, Kind: "host"})
+		if i > 0 {
+			changes.UpsertEdges = append(changes.UpsertEdges, graph.Edge{ID: fmt.Sprintf("edge:%d", i), Type: "links", From: id, To: "host:0"})
+		}
+	}
+	for _, packed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("initialPack=%v", packed), func(t *testing.T) {
+			store := NewTenantStore(NewMemoryStore(), "test")
+			store.s3IndexOptimizations = packed
+			if _, err := store.Commit(ctx, tenant, changes, CommitOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			g, _, err := store.Load(ctx, tenant)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A restart can change the packing policy after staging the catalog.
+			before, err := store.putShardedSnapshot(ctx, tenant, g.Snapshot())
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.s3IndexOptimizations = !packed
+			retry, err := store.putShardedSnapshot(ctx, tenant, g.Snapshot())
+			if err != nil || !reflect.DeepEqual(retry.EntityPages, before.EntityPages) || !reflect.DeepEqual(retry.EdgeShards, before.EdgeShards) {
+				t.Fatalf("retry did not return actual persisted references: %v", err)
+			}
+			if _, err = store.Compact(ctx, tenant); err != nil {
+				t.Fatal(err)
+			}
+			reader := NewTenantStore(store.Objects, "test")
+			got, _, err := reader.Load(ctx, tenant)
+			if err != nil || got.Entities.Len() != 80 || got.Edges.Len() != 79 {
+				t.Fatalf("reopen: %v", err)
+			}
+			if !packed {
+				return
+			}
+			bad := normalizeShardedSnapshotCatalog(before)
+			key := bad.EntityPages[0].Key
+			if !strings.Contains(key, "/pack_") {
+				t.Fatal("fixture needs a packed object")
+			}
+			bad.EntityPages[0].Key = store.snapshotEntityPageKey(tenant, 1, bad.EntityPages[0].Shard)
+			if _, err = store.putShardedSnapshotCatalogIfAbsentOrSame(ctx, before.Key, bad); !errors.Is(err, ErrConflict) {
+				t.Fatalf("partially relabeled pack accepted: %v", err)
+			}
+			if err = store.Objects.Put(ctx, key, []byte("truncated")); err != nil {
+				t.Fatal(err)
+			}
+			store.s3IndexOptimizations = true
+			if _, err = store.putShardedSnapshot(ctx, tenant, g.Snapshot()); !errors.Is(err, ErrConflict) {
+				t.Fatalf("corrupt immutable snapshot part accepted: %v", err)
+			}
+		})
+	}
 }

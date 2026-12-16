@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -199,4 +200,106 @@ func waitForStartedReads(t *testing.T, store *blockingReadStore, count int) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatalf("started reads = %d, want at least %d", store.startedReads(), count)
+}
+
+func TestPackedIndexRevalidationCoalescesOnlyConcurrentHeads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		const key = "test/tenants/a/indexes/parquet/versions/v7/entities/pages/packs/page.parquet"
+		data := []byte("index data")
+		base := NewMemoryStore()
+		if err := base.Put(ctx, key, data); err != nil {
+			t.Fatal(err)
+		}
+		meta, err := objectMeta(ctx, base, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inner := &blockingReadStore{ObjectStore: base, block: make(chan struct{})}
+		store := NewReadProtectedObjectStore(inner, ReadProtectionConfig{Singleflight: true})
+		tenant := NewTenantStore(store, "test")
+		defer tenant.StopBackground()
+		tenant.s3IndexOptimizations = true
+		tenant.ConfigureIndexObjectCache(IndexObjectCacheConfig{MaxEntries: 8})
+		tenant.putCachedIndexObject("entity_page", "a", 7, key, "x", "schema", data, meta)
+		tenant.indexCache.revalidateTTL = 0
+		probe := func(name string) {
+			b, m, hit, err := tenant.cachedIndexObject(ctx, "entity_page", "a", 7, key, name, "schema")
+			if err != nil || !hit || m.ETag != meta.ETag || string(b) != string(data) {
+				t.Errorf("revalidation: %t %v %+v", hit, err, m)
+			}
+		}
+		for i := range 12 {
+			go probe(fmt.Sprint(i))
+		}
+		synctest.Wait()
+		if got := inner.startedReads(); got != 1 {
+			t.Errorf("concurrent validation requests=%d, want 1", got)
+		}
+		go func() {
+			b, err := store.Get(ctx, key)
+			if err != nil || string(b) != string(data) {
+				t.Errorf("content read %q: %v", b, err)
+			}
+		}()
+		go func() {
+			if _, err := store.Head(ctx, key); err != nil {
+				t.Error(err)
+			}
+		}()
+		synctest.Wait()
+		if got := inner.startedReads(); got != 3 {
+			t.Errorf("GET and explicit HEAD must be independent: %d", got)
+		}
+		if err := store.Put(ctx, key, data); err != nil {
+			t.Error(err)
+		}
+		go probe("later")
+		synctest.Wait()
+		if got := inner.startedReads(); got != 4 {
+			t.Errorf("validation after write joined earlier request: %d", got)
+		}
+		close(inner.block)
+		synctest.Wait()
+		probe("again")
+		if got := inner.startedReads(); got != 5 {
+			t.Errorf("sequential validation reused observation: %d", got)
+		}
+	})
+}
+
+func TestReadProtectedManifestVersionAndFullReads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		base := NewMemoryStore()
+		const key = "test/tenants/a/manifest.parquet"
+		if err := base.Put(ctx, key, []byte("manifest")); err != nil {
+			t.Fatal(err)
+		}
+		inner := &blockingReadStore{ObjectStore: base, block: make(chan struct{})}
+		store := NewReadProtectedObjectStore(inner, ReadProtectionConfig{Singleflight: true})
+		read := func(tag string) {
+			request := ctx
+			if tag != "" {
+				request = context.WithValue(ctx, manifestConditionKey{}, &manifestVersionHint{key: key, etag: tag})
+			}
+			data, _, err := store.GetWithMeta(request, key)
+			if err != nil || string(data) != "manifest" {
+				t.Errorf("condition %q: %q %v", tag, data, err)
+			}
+		}
+		// A changed validator and a caller requiring actual bytes must
+		// each be independent of an earlier conditional GET.
+		for _, tag := range []string{"old", "new", ""} {
+			for range 8 {
+				go read(tag)
+			}
+			synctest.Wait()
+		}
+		if got := inner.startedReads(); got != 3 {
+			t.Errorf("GETs=%d, want one per validator and one full body", got)
+		}
+		close(inner.block)
+		synctest.Wait()
+	})
 }

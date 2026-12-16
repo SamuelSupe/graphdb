@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
@@ -29,6 +30,7 @@ type ingestBatchCandidate struct {
 	skipMetadata      bool
 	replicatedReceipt *ReplicatedIngestReceipt
 	receiptStored     bool
+	recoveredReceipt  *time.Time
 	resultManifest    Manifest
 	prepared          bool
 	preparedPlan      *IngestPreparedRequest
@@ -119,6 +121,7 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 		return nil, err
 	}
 	var batchUnlock, foregroundUnlock func()
+	var waitGeneration func() error
 	{
 		_, viewSpan := startStorageSpan(ctx, "graphdb.storage.ingest.batch.wait_read_view", tenantTraceAttr(tenantID))
 		viewCtx, releaseView, err := s.ReadViewContext(ctx, tenantID)
@@ -148,30 +151,47 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 				foregroundUnlock()
 			}
 		}()
-		if err := s.validateLocalIngestGeneration(ctx, tenantID, acceptedGeneration); err != nil {
-			return nil, err
+		if check, ok := s.beginWALGenerationCheck(ctx, tenantID, acceptedGeneration, preparedEntries); ok {
+			waitGeneration = check
+			// Even an early planning error must join the read under the lock.
+			// A fenced generation takes priority over any speculative result.
+			defer func() {
+				if generationErr := check(); generationErr != nil {
+					results, err = nil, generationErr
+				}
+			}()
+			ctx, err = s.rebindCurrentWriterFence(ctx, tenantID)
+		} else {
+			if err := s.validateLocalIngestGeneration(ctx, tenantID, acceptedGeneration); err != nil {
+				return nil, err
+			}
+			ctx, err = s.acquireAndBindWriterFence(ctx, tenantID)
 		}
-		if err := s.acquireWriterLease(ctx, tenantID); err != nil {
-			return nil, err
-		}
-		ctx, err = s.bindCurrentWriterFence(ctx, tenantID)
 		if err != nil {
 			return nil, err
 		}
-		if err := s.EnsureTenantWritable(ctx, tenantID); err != nil {
+		checkCtx := ctx
+		if waitGeneration != nil {
+			// The speculative phase must never initialize metadata.
+			checkCtx = context.WithValue(ctx, tenantMetadataAdmissionKey{}, true)
+		}
+		if err := s.EnsureTenantWritable(checkCtx, tenantID); err != nil {
 			return nil, err
 		}
 	}
 	if err := s.checkAcceptedWALBackpressure(ctx, tenantID, true); err != nil {
 		return nil, err
 	}
-	if err := s.addTenantToRegistry(ctx, tenantID); err != nil {
-		return nil, err
+	if waitGeneration == nil {
+		if err := s.addTenantToRegistry(ctx, tenantID); err != nil {
+			return nil, err
+		}
 	}
 
 	results = make([]IngestResult, len(preparedEntries))
 	candidates := make([]*ingestBatchCandidate, 0, len(preparedEntries))
 	var receipts []ingestRecordLookup
+	var recovered []*ingestBatchCandidate
 	for index, entry := range preparedEntries {
 		request := entry.Request
 		result, mutations, appliedIndices := ingest.BuildIngestMutations(request)
@@ -223,6 +243,12 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 			}
 			return nil, err
 		} else if receipt.found {
+			// Replaying an existing receipt may repair collector metadata.
+			if waitGeneration != nil {
+				if err := waitGeneration(); err != nil {
+					return nil, err
+				}
+			}
 			previous := receipt.record
 			if entry.Prepared != nil {
 				if !storedIngestResultsEqual(previous.Result, entry.Prepared.Result) {
@@ -231,7 +257,7 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 				// The two conditional receipt writes run independently. A prepared
 				// retry can find just one after a failed PUT or a writer crash.
 				// Restore the pair before retiring the WAL or advancing the collector.
-				if request.IdempotencyKey != "" && request.IdempotencyKey != request.BatchID {
+				if hasReceiptAlias(request) {
 					if err := s.saveIngestBatch(ctx, tenantID, previous); err != nil {
 						return nil, fmt.Errorf("repair prepared ingest receipts: %w", err)
 					}
@@ -241,7 +267,18 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 			result.Skipped = true
 			result.SkipReason = IngestSkipReasonIdempotentReplay
 			results[index] = result
-			if err := s.repairIngestMetadataAfterSkip(ctx, tenantID, previous, true); err != nil {
+			if entry.Prepared != nil && entry.Prepared.Commit != nil && previous.Result.Failed == 0 {
+				// Successful creates need not form a prefix of a prepared
+				// cohort. Defer their collector updates until the missing
+				// receipts are durable, preserving the original WAL order.
+				finished := previous.FinishedAt
+				candidate.request, candidate.result = previous.Request, previous.Result
+				candidate.started, candidate.recoveredReceipt = previous.StartedAt, &finished
+				candidate.preparedPlan = entry.Prepared
+				recovered = append(recovered, candidate)
+				continue
+			}
+			if err := s.repairIngestMetadataAfterSkip(ctx, tenantID, receipt, true); err != nil {
 				return results, err
 			}
 			continue
@@ -380,10 +417,17 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 			if err != nil {
 				return results, err
 			}
-		} else if finalGraph != loaded.Graph {
-			loaded.Graph = finalGraph
-			s.setWriteCacheContext(ctx, tenantID, loaded)
 		}
+	}
+	// No PREPARED hook, cache publication or durable mutation may pass
+	// this boundary until the original generation has been verified.
+	if waitGeneration != nil {
+		if err := waitGeneration(); err != nil {
+			return nil, err
+		}
+	}
+	if len(commitItems) == 0 && finalGraph != loaded.Graph {
+		loaded.Graph = finalGraph
 	}
 	stats := ingestBatchStats(candidates, commitItems, fallback)
 	span.SetAttributes(
@@ -414,9 +458,7 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 			hooks.Published()
 		}
 	} else if loaded.Graph != nil {
-		if finalGraph == loaded.Graph {
-			s.setWriteCacheContext(ctx, tenantID, loaded)
-		}
+		s.setWriteCacheContext(ctx, tenantID, loaded)
 		span.SetAttributes(attribute.Bool("graphdb.ingest.batch.noop_cache_refresh_attempted", true))
 	}
 	unpinLease := s.pinWriterLease(tenantID)
@@ -433,7 +475,12 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 	for _, candidate := range candidates {
 		results[candidate.index] = candidate.result
 	}
-	metadataErr := s.saveIngestBatchResultMetadataWithFailures(metadataCtx, tenantID, candidates, saveFailures)
+	metadata := candidates
+	if len(recovered) > 0 {
+		metadata = append(recovered, candidates...)
+		sort.Slice(metadata, func(i, j int) bool { return metadata[i].index < metadata[j].index })
+	}
+	metadataErr := s.saveIngestBatchResultMetadataWithFailures(metadataCtx, tenantID, metadata, saveFailures)
 	batchUnlock()
 	if indexWork != nil {
 		s.finishCommitIndexUpdate(ctx, tenantID, indexWork, nil)

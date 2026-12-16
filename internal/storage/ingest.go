@@ -14,16 +14,23 @@ import (
 )
 
 func (s *TenantStore) Ingest(ctx context.Context, tenantID string, request IngestRequest) (IngestResult, error) {
-	return s.ingest(ctx, tenantID, request, true, false)
+	return s.IngestWithAdmission(ctx, tenantID, request, nil)
+}
+
+// IngestWithAdmission may release a direct writer's tenant admission once its
+// receipt is durable and its place in collector order is held. The caller
+// retains global admission until this method returns, including on errors.
+func (s *TenantStore) IngestWithAdmission(ctx context.Context, tenantID string, request IngestRequest, afterReceipt func()) (IngestResult, error) {
+	return s.ingest(ctx, tenantID, request, true, false, afterReceipt)
 }
 
 // IngestDurable gives a WAL-replayed request a storage-side idempotency fence.
 // It closes the crash window between manifest publication and ingest metadata.
 func (s *TenantStore) IngestDurable(ctx context.Context, tenantID string, request IngestRequest) (IngestResult, error) {
-	return s.ingest(ctx, tenantID, request, true, true)
+	return s.ingest(ctx, tenantID, request, true, true, nil)
 }
 
-func (s *TenantStore) ingest(ctx context.Context, tenantID string, request IngestRequest, saveFailures bool, durableCommit bool) (IngestResult, error) {
+func (s *TenantStore) ingest(ctx context.Context, tenantID string, request IngestRequest, saveFailures bool, durableCommit bool, afterReceipt func()) (IngestResult, error) {
 	request, err := ingest.PrepareRequestWithPathValidation(tenantID, request, commitIdentityEncoding(ctx) != 0)
 	if err != nil {
 		return IngestResult{}, err
@@ -91,16 +98,15 @@ func (s *TenantStore) ingest(ctx context.Context, tenantID string, request Inges
 		return IngestResult{}, err
 	}
 	started := mutationTime(ctx)
-	if previousRecord, ok, err := s.loadIngestRecord(ctx, tenantID, request); err != nil {
+	receipt := s.lookupIngestReceipt(ctx, tenantID, request)
+	if err := receipt.err; err != nil {
 		if pressure := s.objectStoreBackpressureError(err); pressure != nil {
 			return IngestResult{}, pressure
 		}
 		return IngestResult{}, err
-	} else if ok {
-		previous := previousRecord.Result
-		previous.Skipped = true
-		previous.SkipReason = IngestSkipReasonIdempotentReplay
-		if err := s.repairIngestMetadataAfterSkip(ctx, tenantID, previousRecord, saveFailures); err != nil {
+	} else if receipt.found {
+		previous := replayedIngestResult(receipt.record.Result)
+		if err := s.repairIngestMetadataAfterSkip(ctx, tenantID, receipt, saveFailures); err != nil {
 			return previous, err
 		}
 		return previous, nil
@@ -143,12 +149,19 @@ func (s *TenantStore) ingest(ctx context.Context, tenantID string, request Inges
 		s.enqueueCommitIndexUpdate(ctx, tenantID, indexWork)
 	}
 	finished := mutationTime(ctx)
-	metadataErr := s.saveIngestResultMetadata(ctx, tenantID, request, result, started, finished, saveFailures)
+	var releasePublication func()
+	if afterReceipt != nil && s.s3IngestOptimizations && s.coordStore() == nil && result.Failed == 0 && !result.Skipped {
+		unpin := s.pinWriterLease(tenantID)
+		defer unpin()
+		releasePublication = func() {
+			foregroundLockHeld = false
+			unlock()
+			afterReceipt()
+		}
+	}
+	metadataErr := s.saveIngestResultMetadata(ctx, tenantID, request, result, started, finished, saveFailures, releasePublication)
 	if metadataErr != nil {
 		return result, metadataErr
-	}
-	if result.Failed > 0 {
-		return result, nil
 	}
 	return result, nil
 }
@@ -161,24 +174,32 @@ func (s *TenantStore) saveIngestResultMetadata(
 	started time.Time,
 	finished time.Time,
 	saveFailures bool,
+	releasePublication func(),
 ) error {
-	{
-		var metadataErr error
-		if err := s.saveIngestBatch(ctx, tenantID, IngestBatchRecord{
-			Request: request, Result: result, StartedAt: started, FinishedAt: finished,
-		}); err != nil {
-			metadataErr = errors.Join(metadataErr, fmt.Errorf("save ingest batch: %w", err))
-		}
-		if err := s.saveCollectorStatus(ctx, tenantID, request, result, started, finished); err != nil {
-			metadataErr = errors.Join(metadataErr, fmt.Errorf("save collector status: %w", err))
-		}
-		if saveFailures && result.Failed > 0 {
-			if err := s.saveDeadLetter(ctx, tenantID, request, result); err != nil {
-				metadataErr = errors.Join(metadataErr, fmt.Errorf("save dead letter: %w", err))
-			}
-		}
-		return metadataErr
+	updates := []ingestCollectorStatusUpdate{{request: request, result: result, started: started, finished: finished}}
+	var metadataErr error
+	// Only a fresh direct admission supplies a release callback. Both
+	// conditional creates must finish before handing off the writer slot.
+	// Keep the collector lock after the receipts: a prior request can still
+	// hold it while this one is publishing the next batch.
+	if bound, ok := s.writerFenceFromContext(ctx, tenantID); ok && releasePublication != nil && hasReceiptAlias(request) && request.BatchID != "" && request.BatchID == result.BatchID {
+		_, metadataErr = s.createReceiptGroup(ctx, tenantID, bound.fence, updates)
+	} else {
+		metadataErr = s.saveIngestBatch(ctx, tenantID, IngestBatchRecord{Request: request, Result: result, StartedAt: started, FinishedAt: finished})
 	}
+	if metadataErr != nil {
+		metadataErr = fmt.Errorf("save ingest batch: %w", metadataErr)
+		releasePublication = nil
+	}
+	if err := s.saveCollectorStatusAfterReceipt(ctx, tenantID, updates, releasePublication); err != nil {
+		metadataErr = errors.Join(metadataErr, fmt.Errorf("save collector status: %w", err))
+	}
+	if saveFailures && result.Failed > 0 {
+		if err := s.saveDeadLetter(ctx, tenantID, request, result); err != nil {
+			metadataErr = errors.Join(metadataErr, fmt.Errorf("save dead letter: %w", err))
+		}
+	}
+	return metadataErr
 }
 
 func (s *TenantStore) PersistIngestFailure(
@@ -257,7 +278,7 @@ func (s *TenantStore) ResolveIngestFailure(
 			if err != nil {
 				return result, err
 			}
-			return result, s.saveIngestResultMetadata(ctx, tenantID, request, result, started, finished, true)
+			return result, s.saveIngestResultMetadata(ctx, tenantID, request, result, started, finished, true, nil)
 		}
 	}
 	previous, ok, err := s.loadIngestRecord(ctx, tenantID, request)

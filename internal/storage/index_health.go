@@ -134,11 +134,18 @@ func (s *TenantStore) checkSnapshotCatalogObjects(ctx context.Context, tenantID 
 		health.Issues = append(health.Issues, "snapshot catalog version is ahead of manifest")
 	}
 	s.checkSnapshotSchemaObject(ctx, tenantID, catalog, health)
-	for _, spec := range catalog.EntityPages {
-		s.checkSnapshotEntityPageObject(ctx, tenantID, catalog, spec, health)
-	}
-	for _, spec := range catalog.EdgeShards {
-		s.checkSnapshotEdgeShardObject(ctx, tenantID, catalog, spec, health)
+	// A health check always starts with a fresh storage read. Only share
+	// the bytes while verifying members of this one immutable pack.
+	starts := snapshotObjectStarts(catalog)
+	for i := 0; i+1 < len(starts); i++ {
+		source := s.snapshotSource(starts[i+1]-starts[i], false)
+		for j := starts[i]; j < starts[i+1]; j++ {
+			if j < len(catalog.EntityPages) {
+				s.checkSnapshotEntityPageObject(ctx, tenantID, catalog, catalog.EntityPages[j], health, source)
+			} else {
+				s.checkSnapshotEdgeShardObject(ctx, tenantID, catalog, catalog.EdgeShards[j-len(catalog.EntityPages)], health, source)
+			}
+		}
 	}
 }
 
@@ -182,7 +189,7 @@ func (s *TenantStore) checkSnapshotSchemaObject(ctx context.Context, tenantID st
 	}
 }
 
-func (s *TenantStore) checkSnapshotEntityPageObject(ctx context.Context, tenantID string, catalog ShardedSnapshotCatalog, spec SnapshotEntityPageSpec, health *IndexHealth) {
+func (s *TenantStore) checkSnapshotEntityPageObject(ctx context.Context, tenantID string, catalog ShardedSnapshotCatalog, spec SnapshotEntityPageSpec, health *IndexHealth, source snapshotReadSource) {
 	label := "snapshot entity page " + spec.Shard
 	if spec.Format != IndexFormatParquet {
 		health.Issues = append(health.Issues, label+" is not parquet")
@@ -195,7 +202,7 @@ func (s *TenantStore) checkSnapshotEntityPageObject(ctx context.Context, tenantI
 		health.Issues = append(health.Issues, err.Error())
 		return
 	}
-	page, err := s.loadSnapshotEntityPage(ctx, tenantID, catalog.Version, spec)
+	page, _, err := s.loadSnapshotEntityPageMeasured(ctx, tenantID, catalog.Version, spec, source)
 	if errors.Is(err, ErrNotFound) {
 		health.Issues = append(health.Issues, label+" is missing")
 		return
@@ -221,7 +228,7 @@ func (s *TenantStore) checkSnapshotEntityPageObject(ctx context.Context, tenantI
 	}
 }
 
-func (s *TenantStore) checkSnapshotEdgeShardObject(ctx context.Context, tenantID string, catalog ShardedSnapshotCatalog, spec SnapshotEdgeShardSpec, health *IndexHealth) {
+func (s *TenantStore) checkSnapshotEdgeShardObject(ctx context.Context, tenantID string, catalog ShardedSnapshotCatalog, spec SnapshotEdgeShardSpec, health *IndexHealth, source snapshotReadSource) {
 	label := "snapshot edge shard " + spec.RelationType + "/" + spec.Shard
 	if spec.Format != IndexFormatParquet {
 		health.Issues = append(health.Issues, label+" is not parquet")
@@ -234,7 +241,7 @@ func (s *TenantStore) checkSnapshotEdgeShardObject(ctx context.Context, tenantID
 		health.Issues = append(health.Issues, err.Error())
 		return
 	}
-	shard, err := s.loadSnapshotEdgeShard(ctx, tenantID, catalog.Version, spec)
+	shard, _, err := s.loadSnapshotEdgeShardMeasured(ctx, tenantID, catalog.Version, spec, source)
 	if errors.Is(err, ErrNotFound) {
 		health.Issues = append(health.Issues, label+" is missing")
 		return

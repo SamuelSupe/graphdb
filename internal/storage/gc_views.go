@@ -180,8 +180,12 @@ const maxGCRetiredTrackedKeys = 65536
 // commits, or index pages from being deleted immediately upon supersession
 // while stateless remote readers are still reading them.
 func (s *TenantStore) gcObjectWithinRetirementGrace(key string, lastModified time.Time, now time.Time, grace time.Duration, dryRun bool) bool {
+	return !s.gcRetirementDeadline(key, lastModified, now, grace, dryRun).IsZero()
+}
+
+func (s *TenantStore) gcRetirementDeadline(key string, lastModified, now time.Time, grace time.Duration, dryRun bool) time.Time {
 	if grace <= 0 {
-		return false
+		return time.Time{}
 	}
 	s.lockMu.Lock()
 	defer s.lockMu.Unlock()
@@ -192,32 +196,33 @@ func (s *TenantStore) gcObjectWithinRetirementGrace(key string, lastModified tim
 	if !seen {
 		if !dryRun {
 			if len(s.gcRetiredAt) >= maxGCRetiredTrackedKeys {
-				for k, ts := range s.gcRetiredAt {
-					if now.Sub(ts) >= grace {
-						delete(s.gcRetiredAt, k)
-					}
-					if len(s.gcRetiredAt) < maxGCRetiredTrackedKeys {
-						break
-					}
-				}
-				if len(s.gcRetiredAt) >= maxGCRetiredTrackedKeys {
-					for k := range s.gcRetiredAt {
-						delete(s.gcRetiredAt, k)
-						break
-					}
+				// Forgetting an observation only restarts that key's grace
+				// period. Never scan the full table with the store lock held
+				// when a large sweep finds an entire window of fresh keys.
+				for k := range s.gcRetiredAt {
+					delete(s.gcRetiredAt, k)
+					break
 				}
 			}
 			s.gcRetiredAt[key] = now
 		}
-		return true
+		firstUnref = now
 	}
-	if gcObjectWithinGracePeriod(lastModified, now, grace) {
-		return true
+	if lastModified.After(firstUnref) {
+		firstUnref = lastModified
 	}
-	if firstUnref.After(now) {
-		return true
+	if deadline := firstUnref.Add(grace); deadline.After(now) {
+		return deadline
 	}
-	return now.Sub(firstUnref) < grace
+	return time.Time{}
+}
+
+func (s *TenantStore) clearReferencedRetirements(live map[string]struct{}) {
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	for key := range live {
+		delete(s.gcRetiredAt, key)
+	}
 }
 
 func (s *TenantStore) clearGCRetiredKey(key string) {

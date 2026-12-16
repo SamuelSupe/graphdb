@@ -72,11 +72,11 @@ func (l *PersistedIndexLookup) getEntityFromRangePage(ctx context.Context, id st
 	if err != nil || !ok {
 		return graph.Entity{}, false, err
 	}
-	i := sort.Search(len(page.Entities), func(i int) bool { return page.Entities[i].ID >= id })
-	if i == len(page.Entities) || page.Entities[i].ID != id {
+	entity, found := page.findEntity(id)
+	if !found {
 		return graph.Entity{}, false, nil
 	}
-	return trimEntityFields(page.Entities[i], fields), true, nil
+	return trimEntityFields(entity, fields), true, nil
 }
 
 func (s *TenantStore) borrowEntityRange(ctx context.Context, tenantID string, version int64, spec EntityPageSpec, n int) (EntityPageData, bool, error) {
@@ -84,20 +84,30 @@ func (s *TenantStore) borrowEntityRange(ctx context.Context, tenantID string, ve
 	if err != nil || !ok {
 		return EntityPageData{}, false, err
 	}
-	routing, _ := objectIndexRange(spec.Objects[n])
-	for _, entity := range page.Entities {
-		if !routing.contains(entity.ID) {
-			return EntityPageData{}, false, fmt.Errorf("entity is outside its index range")
-		}
+	if err := validateEntityRange(page, spec.Objects[n]); err != nil {
+		return EntityPageData{}, false, err
 	}
 	return page, true, nil
+}
+
+func validateEntityRange(page EntityPageData, object IndexObject) error {
+	routing, err := objectIndexRange(object)
+	if err != nil {
+		return err
+	}
+	for _, entity := range page.Entities {
+		if !routing.contains(entity.ID) {
+			return fmt.Errorf("entity is outside its index range")
+		}
+	}
+	return nil
 }
 
 func (l *PersistedIndexLookup) visitEntityRanges(ctx context.Context, spec EntityPageSpec, kind string, fields []string, afterID string, visit func(graph.Entity) (bool, error)) (bool, bool, error) {
 	prefetch := rangeScanPrefetch{store: l.Store, ctx: ctx}
 	defer prefetch.close()
 	for n := rangeObjectIndex(spec.Objects, afterID); n < len(spec.Objects); n++ {
-		if err := prefetch.entity(l.TenantID, l.Version, spec, n); err != nil {
+		if err := prefetch.entity(l.TenantID, l.Version, spec, n, true); err != nil {
 			return false, false, err
 		}
 		object := spec.Objects[n]

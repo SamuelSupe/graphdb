@@ -76,12 +76,18 @@ func (s *TenantStore) localFileChangedContextWithRemoval(ctx context.Context, ke
 		s.clearRegisteredTenantCache()
 		return
 	}
+	generationPrefix := path.Join(s.Prefix, "control", "tenant-generations") + "/"
+	if strings.HasPrefix(key, generationPrefix) && strings.HasSuffix(key, ".json") {
+		s.clearWriterGeneration(strings.TrimSuffix(strings.TrimPrefix(key, generationPrefix), ".json"))
+		return
+	}
 	purgePrefix := path.Join(s.Prefix, "control", "tenant-purges") + "/"
 	if s.Prefix == "" {
 		purgePrefix = "control/tenant-purges/"
 	}
 	if strings.HasPrefix(key, purgePrefix) {
 		s.clearPurgeTombstoneCache()
+		s.clearWriterGeneration(strings.TrimSuffix(strings.TrimPrefix(key, purgePrefix), ".parquet"))
 		return
 	}
 	prefix := s.Prefix + "/tenants/"
@@ -195,11 +201,6 @@ func (s *TenantStore) ResetCaches() {
 
 	s.resetObjectKeyCache()
 	s.invalidateDeltaOverlayTenant("")
-	s.indexCache.clear()
-	s.entityPageCache.clear()
-	s.edgeLookupCache.clear()
-	s.fieldLookupCache.clear()
-	s.adjacencyCache.clear()
 
 	s.taskMu.Lock()
 	clear(s.queuedTaskCatalogs)
@@ -233,6 +234,15 @@ func (s *TenantStore) ResetCaches() {
 	if bc := FindImmutableBlockCache(s.Objects); bc != nil {
 		bc.InvalidatePrefix("")
 	}
+	// Clear origin-facing caches first. Any page read from them during the
+	// reset must precede the epoch change for decoded and encoded entries.
+	s.indexFills.invalidate(func() {
+		s.indexCache.clear()
+		s.entityPageCache.clear()
+	})
+	s.edgeLookupCache.clear()
+	s.fieldLookupCache.clear()
+	s.adjacencyCache.clear()
 	s.viewGenerations.Range(func(_, value any) bool {
 		pub := value.(*readPublicationState)
 		pub.mu.Lock()

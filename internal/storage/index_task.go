@@ -77,7 +77,16 @@ func (s *TenantStore) finishIndexTaskCleanup(ctx context.Context, task Task, cat
 	if admission, ok := s.taskAdmissionFromContext(ctx); ok {
 		admission.release()
 	}
-	report, err := s.RunGC(ctx, task.TenantID, GCOptions{CleanupIndexOrphans: true, SkipEntityRecordCleanup: true, SkipSnapshotCleanup: true})
+	var budget time.Duration
+	if s.s3IndexOptimizations && !hasExplicitMutationTime(ctx) {
+		budget = indexRebuildCleanupBudget
+	}
+	report, err := s.runIndexRebuildCleanup(ctx, task.TenantID, budget)
+	// RunGC normally restores the task slot itself. A private cleanup
+	// deadline can expire before that reacquire; finish under the parent.
+	if admission, ok := s.taskAdmissionFromContext(ctx); ok && budget > 0 && !admission.acquire(ctx) {
+		return nil, "", ctx.Err()
+	}
 	result := taskResult(catalog)
 	if ctx.Err() != nil {
 		return nil, "", ctx.Err()

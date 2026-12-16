@@ -6,7 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"path"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +19,95 @@ import (
 
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
+
+func TestS3WALOriginalDecoderPreservesAcceptedAndPreparedData(t *testing.T) {
+	service := &IngestService{wal: &IngestWAL{s3IngestOptimizations: true}}
+	now := time.Date(2026, 12, 1, 17, 16, 15, 14, time.FixedZone("local", 8*3600))
+	zeroWithOffset := time.Time{}.In(now.Location())
+	entity := graph.Entity{
+		ID: "a", Kind: "host",
+		Fields: graph.Fields{"version": 0, "created_at": "0001-01-01T00:00:00Z", "nested": []any{true, "abc"}},
+	}
+	if err := graph.SetEntityLabels(&entity, []string{"blue", "dev"}); err != nil {
+		t.Fatal(err)
+	}
+	edge := graph.Edge{ID: "ab", Type: "runs_on", From: "a", To: "b"}
+	existing := graph.Entity{ID: "b", Kind: "service", Version: 6, CreatedAt: zeroWithOffset, UpdatedAt: now}
+	oldEdge := graph.Edge{ID: "ba", Type: "uses", From: "b", To: "a", Version: 7, CreatedAt: now, UpdatedAt: zeroWithOffset}
+	envelope := walIngestEnvelope{
+		RecordID: "accepted", TenantID: "tenant-a", State: IngestStateAccepted, Digest: "digest", AcceptedAt: now, AcceptedGeneration: 3,
+		Request: IngestRequest{
+			Source: "cmdb", CollectorID: "c", BatchID: "batch", IdempotencyKey: "other", Cursor: "cursor",
+			Items: []IngestItem{
+				{ExternalID: "one", Entity: &entity}, {ExternalID: "two", Edge: &edge},
+				{ExternalID: "three", Entity: &existing}, {ExternalID: "four", Edge: &oldEdge},
+				{ExternalID: "five", CIType: &graph.CIType{Name: "service"}},
+			},
+		},
+	}
+	plan := &IngestPreparedRequest{
+		FlushID: "f", StartedAt: now, BaseGeneration: 3, FinalVersion: 8,
+		Result: IngestResult{Applied: 5, BatchID: "batch", Version: 8},
+		Commit: &graph.Commit{ID: "commit", Version: 8, CreatedAt: now, Mutations: graph.Mutations{
+			UpsertEntities: []graph.Entity{entity, existing}, UpsertEdges: []graph.Edge{edge, oldEdge},
+			DeleteEntities: []string{"gone"}, UpsertCITypes: []graph.CIType{{Name: "service"}},
+		}},
+	}
+
+	check := func(name string, original any, wire []byte, err error, old, decoded any) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(original)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(raw, old); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(wire, decoded); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(old, decoded) {
+			t.Fatalf("%s lost fields on replay: %s, original %s", name, wire, raw)
+		}
+		if len(wire) >= len(raw) {
+			t.Fatalf("%s WAL payload did not shrink: %d vs %d", name, len(wire), len(raw))
+		}
+	}
+	wire, err := service.marshalAcceptedWAL(envelope)
+	check("accept", envelope, wire, err, &walIngestEnvelope{}, &walIngestEnvelope{})
+	wire, err = service.marshalPreparedWAL(plan)
+	check("prepared", plan, wire, err, &IngestPreparedRequest{}, &IngestPreparedRequest{})
+
+	items := []encodedWALPreparedItem{
+		{RecordID: "one<>&\n\"\\🚀", Prepared: wire},
+		{RecordID: "two", Prepared: json.RawMessage(`{"flush_id":"x},{y","result":{"version":9007199254740993}}`)},
+		{RecordID: "three", Prepared: wire},
+	}
+	req, err := service.wal.preparedRequest(items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected, err := json.Marshal(encodedWALPreparedBatch{Items: items})
+	if err != nil || !bytes.Equal(expected, req.payload) {
+		t.Fatalf("PREPARED frame changed: %v", err)
+	}
+	live := make(map[string]*objectWALLiveRecord)
+	for _, item := range items {
+		live[item.RecordID] = &objectWALLiveRecord{}
+	}
+	req.trackDurable(live, 7)
+	clear(req.payload)
+	for _, item := range items {
+		single, err := json.Marshal(encodedWALPreparedBatch{Items: []encodedWALPreparedItem{item}})
+		got := live[item.RecordID].latest
+		if err != nil || got == nil || got.LSN != 7 || !bytes.Equal(got.Payload, single) {
+			t.Fatalf("changed prepared plan for %q: %v", item.RecordID, err)
+		}
+	}
+}
 
 func TestObjectIngestWALSerialAcceptRechecksCoalescingAfterIdle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -52,70 +145,81 @@ func TestObjectIngestWALSerialAcceptRechecksCoalescingAfterIdle(t *testing.T) {
 
 func TestObjectIngestWALCheckpointPreservesPreparedFieldsAfterPartialRetirement(t *testing.T) {
 	ctx := context.Background()
-	cfg := DefaultIngestWALConfig("prepared-checkpoint")
-	cfg.Objects = NewMemoryStore()
-	cfg.FsyncInterval = 0
-	wal, err := openIngestWAL(cfg, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer wal.Close()
-	service := &IngestService{wal: wal, activeByStatus: make(map[string]*ingestPending)}
-	var items []*ingestPending
-	var plans []*IngestPreparedRequest
-	for _, id := range []string{"retired", "live"} {
-		pending := &ingestPending{envelope: walIngestEnvelope{
-			RecordID: id, TenantID: "tenant", Request: IngestRequest{BatchID: id},
-		}}
-		service.activeByStatus[ingestStatusKey("tenant", "", "", id)] = pending
-		payload, err := json.Marshal(pending.envelope)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := wal.Append(ctx, IngestWALAccepted, payload); err != nil {
-			t.Fatal(err)
-		}
-		clear(payload) // The public API cannot retain its caller's buffer.
-		items = append(items, pending)
-		plans = append(plans, &IngestPreparedRequest{
-			FlushID: "flush",
-			Commit: &graph.Commit{Mutations: graph.Mutations{UpsertEntities: []graph.Entity{{
-				ID: id, Kind: "host", Fields: graph.Fields{"counter": int64(1<<53 + 1)},
-			}}}},
+	for _, backend := range []string{"memory", "s3"} {
+		t.Run(backend, func(t *testing.T) {
+			cfg := DefaultIngestWALConfig("prepared-checkpoint")
+			cfg.Objects = NewMemoryStore()
+			if backend == "s3" {
+				cfg.Objects = newFakeS3Server(t, "graphdb", false).newStore(t)
+			}
+			cfg.FsyncInterval = 0
+			wal, err := openIngestWAL(cfg, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer wal.Close()
+			service := &IngestService{wal: wal, activeByStatus: make(map[string]*ingestPending)}
+			var items []*ingestPending
+			var plans []*IngestPreparedRequest
+			for _, id := range []string{"retired", "live"} {
+				pending := &ingestPending{envelope: walIngestEnvelope{
+					RecordID: id, TenantID: "tenant", Request: IngestRequest{BatchID: id},
+				}}
+				service.activeByStatus[ingestStatusKey("tenant", "", "", id)] = pending
+				payload, err := json.Marshal(pending.envelope)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := wal.Append(ctx, IngestWALAccepted, payload); err != nil {
+					t.Fatal(err)
+				}
+				clear(payload) // The public API cannot retain its caller's buffer.
+				items = append(items, pending)
+				plans = append(plans, &IngestPreparedRequest{
+					FlushID: "flush",
+					Commit: &graph.Commit{Mutations: graph.Mutations{UpsertEntities: []graph.Entity{{
+						ID: id, Kind: "host", Fields: graph.Fields{"counter": int64(1<<53 + 1)},
+					}}}},
+				})
+			}
+			if err := service.appendPreparedBatchState(ctx, items, plans); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := wal.Append(ctx, IngestWALFinalized, []byte(`{"record_id":"retired"}`)); err != nil {
+				t.Fatal(err)
+			}
+			if err := wal.prune(ctx, 0, true); err != nil {
+				t.Fatal(err)
+			}
+			survivor, err := service.marshalPreparedWAL(plans[1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := json.Marshal(encodedWALPreparedBatch{Items: []encodedWALPreparedItem{{RecordID: "live", Prepared: survivor}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var accepted, prepared int
+			_, _, found, err := decodeObjectWALKey(ctx, cfg.Objects, wal.checkpointKey, func(rec IngestWALRecord) error {
+				switch rec.Type {
+				case IngestWALAccepted:
+					accepted++
+					var env walIngestEnvelope
+					if err := json.Unmarshal(rec.Payload, &env); err != nil || env.RecordID != "live" || rec.LSN != 2 {
+						t.Fatalf("accepted record mismatch at %d: %s", rec.LSN, rec.Payload)
+					}
+				case IngestWALPrepared:
+					prepared++
+					if rec.LSN != 3 || !bytes.Equal(rec.Payload, want) {
+						t.Fatalf("checkpoint changed the surviving prepared plan at %d: %s, want %s", rec.LSN, rec.Payload, want)
+					}
+				}
+				return nil
+			})
+			if err != nil || !found || accepted != 1 || prepared != 1 {
+				t.Fatalf("checkpoint found=%v accepted=%d prepared=%d err=%v", found, accepted, prepared, err)
+			}
 		})
-	}
-	if err := service.appendPreparedBatchState(ctx, items, plans); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := wal.Append(ctx, IngestWALFinalized, []byte(`{"record_id":"retired"}`)); err != nil {
-		t.Fatal(err)
-	}
-	if err := wal.prune(ctx, 0, true); err != nil {
-		t.Fatal(err)
-	}
-	want, err := json.Marshal(walPreparedBatchEnvelope{Items: []walPreparedEnvelope{{RecordID: "live", Prepared: plans[1]}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var accepted, prepared int
-	_, _, found, err := decodeObjectWALKey(ctx, cfg.Objects, wal.checkpointKey, func(rec IngestWALRecord) error {
-		switch rec.Type {
-		case IngestWALAccepted:
-			accepted++
-			var env walIngestEnvelope
-			if err := json.Unmarshal(rec.Payload, &env); err != nil || env.RecordID != "live" || rec.LSN != 2 {
-				t.Fatalf("accepted record mismatch at %d: %s", rec.LSN, rec.Payload)
-			}
-		case IngestWALPrepared:
-			prepared++
-			if rec.LSN != 3 || !bytes.Equal(rec.Payload, want) {
-				t.Fatalf("checkpoint changed the surviving prepared plan at %d: %s, want %s", rec.LSN, rec.Payload, want)
-			}
-		}
-		return nil
-	})
-	if err != nil || !found || accepted != 1 || prepared != 1 {
-		t.Fatalf("checkpoint found=%v accepted=%d prepared=%d err=%v", found, accepted, prepared, err)
 	}
 }
 
@@ -156,6 +260,53 @@ func TestObjectIngestWALCompletedControlBatchDoesNotWaitForNewWriters(t *testing
 		if elapsed := time.Since(start); elapsed > time.Millisecond {
 			t.Fatalf("terminal frames counted as concurrent writers: waited %v", elapsed)
 		}
+	})
+}
+
+func TestObjectIngestWALFullTenantWindowSyncsWithoutExtraWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := DefaultIngestWALConfig("accept-window")
+		cfg.Objects = NewMemoryStore()
+		cfg.AcceptWindow = 2
+		cfg.FsyncInterval = 15 * time.Millisecond
+		wal, err := openIngestWAL(cfg, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wal.Close()
+		synctest.Wait()
+		wal.s3IngestOptimizations = true
+		var seq uint64
+		group := func(want, spacing time.Duration, tenants ...string) {
+			t.Helper()
+			start := time.Now()
+			var wait sync.WaitGroup
+			for i, tenant := range tenants {
+				if i > 0 && spacing > 0 {
+					time.Sleep(spacing)
+				}
+				seq++
+				id := fmt.Sprint(seq)
+				payload := []byte(fmt.Sprintf("{\"record_id\":%q}", id))
+				wait.Go(func() {
+					res, err := wal.appendAccepted(t.Context(), tenant, payload, []string{id}, nil)
+					if err != nil || !res.Durable {
+						t.Errorf("durable acceptance: %+v, %v", res, err)
+					}
+				})
+				synctest.Wait()
+			}
+			wait.Wait()
+			if elapsed := time.Since(start); elapsed != want {
+				t.Fatalf("tenants %v waited %v, want %v", tenants, elapsed, want)
+			}
+		}
+		group(0, 0, "a", "a")
+		// A staggered pair should still share one durable PUT. Splitting
+		// the pair would make the second caller wait another interval.
+		group(12*time.Millisecond, 12*time.Millisecond, "a", "a")
+		group(cfg.FsyncInterval, 0, "a", "b")
+		group(cfg.FsyncInterval, 0, "b")
 	})
 }
 
@@ -393,6 +544,105 @@ func TestIdleWALShardLeaseLossChangesReadiness(t *testing.T) {
 	})
 }
 
+func TestObjectIngestWALRetriesS3Backpressure(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failures int
+		attempts int
+		durable  bool
+	}{
+		{"slowdown", 1, 2, true},
+		{"slowdown_then_rate_limit", 2, 3, true},
+		{"persistent", 10, 3, false},
+		{"lost_response_then_conflict", 1, 2, false},
+		{"disabled", 1, 1, false},
+		{"retry_after_exceeds_budget", 1, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newFakeS3Server(t, "wal-throttle", false)
+			var mu sync.Mutex
+			var attempts int
+			var key string
+			var payload []byte
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPut || !strings.Contains(r.URL.Path, "/segments/") {
+					srv.serveHTTP(w, r)
+					return
+				}
+				data, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(data))
+				mu.Lock()
+				attempts++
+				n := attempts
+				if n == 1 {
+					key, payload = r.URL.Path, data
+				}
+				if key != r.URL.Path || !bytes.Equal(payload, data) || r.Header.Get("If-None-Match") != "*" {
+					t.Error("WAL retry changed key, content or creation condition")
+				}
+				mu.Unlock()
+				if n > tc.failures {
+					srv.serveHTTP(w, r)
+					return
+				}
+				if tc.name == "lost_response_then_conflict" {
+					rec := httptest.NewRecorder()
+					srv.serveHTTP(rec, r)
+					if rec.Code != http.StatusOK {
+						t.Errorf("staging successful write: %d", rec.Code)
+					}
+				}
+				if tc.name == "retry_after_exceeds_budget" {
+					w.Header().Set("Retry-After", "120")
+				}
+				if n == 2 {
+					writeFakeS3Error(w, http.StatusTooManyRequests, "TooManyRequests", "rate limited")
+					return
+				}
+				writeFakeS3Error(w, http.StatusServiceUnavailable, "SlowDown", "busy")
+			}))
+			defer proxy.Close()
+			cfg := DefaultIngestWALConfig("")
+			cfg.OwnerID, cfg.Prefix = "writer-a", "prod"
+			s3Objects := srv.newStore(t, func(c *S3Config) {
+				c.Endpoint = proxy.URL
+				c.DisableIngestOptimizations = tc.name == "disabled"
+			})
+			pressure := NewWritePressure(BackpressureConfig{ObjectErrorThreshold: 1, ObjectErrorWindow: 30 * time.Second})
+			cfg.Objects = NewMeteredObjectStore(s3Objects, pressure, nil)
+			wal, err := openIngestWAL(cfg, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer wal.Close()
+			res, err := wal.Append(t.Context(), IngestWALAccepted, []byte(`{"record_id":"a"}`))
+			mu.Lock()
+			got := attempts
+			mu.Unlock()
+			if res.Durable != tc.durable || (err == nil) != tc.durable || got != tc.attempts {
+				t.Fatalf("WAL attempts=%d durable=%t error=%v", got, res.Durable, err)
+			}
+			if !tc.durable && !errors.Is(err, ErrIngestWALFailed) {
+				t.Fatalf("expected failed writer: %v", err)
+			}
+			reasons := pressure.Reasons("a")
+			if tc.durable && len(reasons) > 0 {
+				t.Fatalf("recovered throttling blocked a subsequent publication: %v", reasons)
+			}
+			if tc.name == "persistent" && (len(reasons) != 1 || reasons[0].Code != "object_store_errors_high") {
+				t.Fatalf("exhausted retry did not signal store pressure: %v", reasons)
+			}
+			if tc.durable && (res.LSN != 1 || wal.currentError() != nil) {
+				t.Fatalf("unexpected stream state: %+v %v", res, wal.currentError())
+			}
+		})
+	}
+}
+
 func TestObjectIngestWALRuntimeFailureFailsClosedOnS3(t *testing.T) {
 	ctx := context.Background()
 	srv := newFakeS3Server(t, "graphdb-wal-failclosed", false)
@@ -473,6 +723,28 @@ func TestObjectIngestWALRuntimeFailureFailsClosedOnS3(t *testing.T) {
 	}
 }
 
+// Only the crashed writer's stream should expire. Keep the normal lease
+// duration for recovery, independent of the time taken by Parquet encoding.
+func expireStoppedWALLease(t *testing.T, ctx context.Context, wal *IngestWAL) {
+	t.Helper()
+	data, meta, err := wal.objects.GetWithMeta(ctx, wal.leaseKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lease objectWALStreamLease
+	if err := json.Unmarshal(data, &lease); err != nil {
+		t.Fatal(err)
+	}
+	lease.ExpiresAt = time.Now().UTC().Add(-time.Second)
+	data, err = json.Marshal(lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wal.objects.PutConditional(ctx, wal.leaseKey, data, PutCondition{IfMatch: meta.ETag}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestObjectIngestWALOrphanWriterStreamRecoveryOnS3(t *testing.T) {
 	ctx := context.Background()
 	srv := newFakeS3Server(t, "graphdb-wal-orphan", false)
@@ -481,14 +753,12 @@ func TestObjectIngestWALOrphanWriterStreamRecoveryOnS3(t *testing.T) {
 	s3A := srv.newStore(t)
 	storeA := NewTenantStoreWithOptions(s3A, "prod", TenantStoreOptions{
 		InstanceID: "writer-pod-a",
-		LeaseTTL:   180 * time.Millisecond,
 	})
 	cfgA := DefaultIngestServiceConfig("writer-pod-a")
 	cfgA.OwnerID = "writer-pod-a"
 	cfgA.WAL.Objects = s3A
 	cfgA.WAL.Prefix = "prod"
 	cfgA.WAL.OwnerID = "writer-pod-a"
-	cfgA.WAL.LeaseTTL = 180 * time.Millisecond
 	cfgA.WAL.FsyncInterval = time.Millisecond
 	cfgA.FlushInterval = time.Hour
 
@@ -518,7 +788,6 @@ func TestObjectIngestWALOrphanWriterStreamRecoveryOnS3(t *testing.T) {
 	s3B := srv.newStore(t)
 	storeB := NewTenantStoreWithOptions(s3B, "prod", TenantStoreOptions{
 		InstanceID: "writer-pod-b",
-		LeaseTTL:   180 * time.Millisecond,
 	})
 	defer storeB.StopBackground()
 
@@ -527,7 +796,6 @@ func TestObjectIngestWALOrphanWriterStreamRecoveryOnS3(t *testing.T) {
 	cfgB.WAL.Objects = s3B
 	cfgB.WAL.Prefix = "prod"
 	cfgB.WAL.OwnerID = "writer-pod-b"
-	cfgB.WAL.LeaseTTL = 180 * time.Millisecond
 	cfgB.WAL.FsyncInterval = time.Millisecond
 	cfgB.FlushInterval = 20 * time.Millisecond
 
@@ -541,8 +809,7 @@ func TestObjectIngestWALOrphanWriterStreamRecoveryOnS3(t *testing.T) {
 		t.Fatalf("premature orphan recovery = %d, %v, want 0 while lease active", premature, err)
 	}
 
-	// Wait for writer A's WAL stream lease & tenant writer lease TTL to expire.
-	time.Sleep(240 * time.Millisecond)
+	expireStoppedWALLease(t, ctx, serviceA.wal)
 
 	recovered, err := serviceB.RecoverOrphanWriterWALs(ctx)
 	if err != nil || recovered != 3 {
@@ -768,14 +1035,12 @@ func TestObjectIngestWALOrphanRecoveryReleasesLeaseOnApplyError(t *testing.T) {
 	s3A := srv.newStore(t)
 	storeA := NewTenantStoreWithOptions(s3A, "prod", TenantStoreOptions{
 		InstanceID: "writer-pod-a",
-		LeaseTTL:   160 * time.Millisecond,
 	})
 	cfgA := DefaultIngestServiceConfig("writer-pod-a")
 	cfgA.OwnerID = "writer-pod-a"
 	cfgA.WAL.Objects = s3A
 	cfgA.WAL.Prefix = "prod"
 	cfgA.WAL.OwnerID = "writer-pod-a"
-	cfgA.WAL.LeaseTTL = 160 * time.Millisecond
 	cfgA.WAL.FsyncInterval = time.Millisecond
 	cfgA.FlushInterval = time.Hour
 
@@ -806,8 +1071,7 @@ func TestObjectIngestWALOrphanRecoveryReleasesLeaseOnApplyError(t *testing.T) {
 	<-serviceA.wal.doneCh
 	storeA.StopBackground()
 
-	// Wait for writer A's WAL stream lease to expire.
-	time.Sleep(220 * time.Millisecond)
+	expireStoppedWALLease(t, ctx, serviceA.wal)
 
 	// Writer B uses a long WAL LeaseTTL (10s) and fails during apply due to an injected
 	// S3 Put failure on tenant commits. It must immediately release the orphan claim lease

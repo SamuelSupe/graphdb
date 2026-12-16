@@ -42,13 +42,14 @@ func (s *TenantStore) EnsureLocalWriterAllowed(ctx context.Context) error {
 	// Guard against split-brain when an s3cas (non-coordinated) writer opens a
 	// prefix actively owned by an embedded/remote/raft coordinator.
 	cs := FindCoordinatedObjectStore(s.Objects)
-	if cs == nil {
+	checkOwner := func() error {
 		if owner, active, err := ActiveCoordOwner(ctx, s.Objects, s.Prefix); err != nil {
 			return fmt.Errorf("check coordinator owner marker: %w", err)
 		} else if active && owner.ClusterID != S3CASCoordClusterID {
 			return fmt.Errorf("%w: cannot open prefix %q in s3cas mode while owned by %s coordinator cluster %q (instance=%q)",
 				ErrCoordOwnerConflict, cleanPrefix(s.Prefix), owner.Mode, owner.ClusterID, owner.InstanceID)
 		}
+		return nil
 	}
 	checkMarker := func(store ObjectStore) error {
 		data, err := store.Get(ctx, s.coordinationMarkerKey())
@@ -69,6 +70,22 @@ func (s *TenantStore) EnsureLocalWriterAllowed(ctx context.Context) error {
 			return fmt.Errorf("object prefix contains 2.x local packed-receipt marker; use a clean 3.0 object-storage prefix or restore from backup")
 		}
 		return nil
+	}
+	if cs == nil {
+		if s.s3IngestOptimizations {
+			// Both startup guards are read-only. Preserve owner error
+			// precedence and require both probes before starting a writer.
+			mode := make(chan error, 1)
+			go func() { mode <- checkMarker(s.Objects) }()
+			ownerErr, markerErr := checkOwner(), <-mode
+			if ownerErr != nil {
+				return ownerErr
+			}
+			return markerErr
+		}
+		if err := checkOwner(); err != nil {
+			return err
+		}
 	}
 	if err := checkMarker(s.Objects); err != nil {
 		return err

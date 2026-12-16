@@ -27,21 +27,26 @@ type WriterObjectCache struct {
 	mu   sync.Mutex
 	seed maphash.Seed
 	// Bounded generations fence slow fills without retaining every key ever written.
-	generations  [4096]uint64
-	listFills    map[string]*writerListFill
-	bytes        int64
-	listBytes    int64
-	objects      map[string]*writerObjectEntry
-	objectLRU    *list.List
-	lists        map[string]*writerListEntry
-	listLRU      *list.List
-	maxListItems int
+	generations [4096]uint64
+	listFills   map[string]*writerListFill
+	receiptDirs map[string]*receiptDirectory
+	// Admission history, never evidence that a receipt is absent.
+	recentSources [maxReceiptDirectories]uint64
+	recentNext    int
+	bytes         int64
+	listBytes     int64
+	objects       map[string]*writerObjectEntry
+	objectLRU     *list.List
+	lists         map[string]*writerListEntry
+	listLRU       *list.List
+	maxListItems  int
 }
 
 type writerObjectEntry struct {
 	key       string
 	data      []byte
 	manifest  *validatedManifestVersion
+	receipt   *writerReceiptStatus
 	hasData   bool
 	meta      ObjectMeta
 	hasMeta   bool
@@ -163,6 +168,11 @@ func (s *WriterObjectCache) Head(ctx context.Context, key string) (result Object
 	if err := objectContextErr(ctx); err != nil {
 		return ObjectMeta{Key: key}, err
 	}
+	// A decoded index entry expiring is a request for a remote observation.
+	// The writer's cached metadata may be the same observation that populated it.
+	if key != "" && revalidatingIndex(ctx).key == key {
+		return objectMeta(ctx, s.Inner, key)
+	}
 	if meta, hit, err := s.getMeta(key); hit || err != nil {
 		return meta, err
 	}
@@ -269,6 +279,11 @@ func (s *WriterObjectCache) ClearPrefix(prefix string) {
 	for key := range s.objects {
 		if strings.HasPrefix(key, prefix) {
 			s.removeObjectLocked(key)
+		}
+	}
+	for dir := range s.receiptDirs {
+		if strings.HasPrefix(dir, prefix) || strings.HasPrefix(prefix, dir) {
+			delete(s.receiptDirs, dir)
 		}
 	}
 	for cachedPrefix := range s.lists {
@@ -474,6 +489,9 @@ func (s *WriterObjectCache) fillObject(key string, generation uint64, entry writ
 	if *s.generationSlot(key) != generation {
 		return
 	}
+	if !entry.negative {
+		s.noteReceiptLocked(key)
+	}
 	if existing := s.objects[key]; existing != nil && !existing.negative && existing.hasMeta {
 		// Prevent a slower concurrent cold-miss read from regressing a newer cached
 		// coordinator revision or poisoning a live positive entry with stale ErrNotFound.
@@ -522,6 +540,7 @@ func (s *WriterObjectCache) finishMutation(ctx context.Context, key string, gene
 	slot := s.generationSlot(key)
 	previous := *slot
 	*slot++
+	s.noteReceiptLocked(key)
 	if previous != generation {
 		// Concurrent completions can arrive in a different order than the durable writes.
 		s.invalidateKeyLocked(key)
@@ -546,6 +565,7 @@ func (s *WriterObjectCache) cachePositiveLocked(key string, data []byte, meta Ob
 	s.bytes -= entry.size
 	entry.data = data
 	entry.manifest = nil
+	entry.receipt = nil
 	entry.hasData = true
 	entry.size = int64(len(entry.data))
 	entry.meta = normalizeObjectMeta(key, meta)
@@ -582,6 +602,7 @@ func (s *WriterObjectCache) cacheMetaLocked(key string, meta ObjectMeta) {
 		s.bytes -= entry.size
 		entry.data = nil
 		entry.manifest = nil
+		entry.receipt = nil
 		entry.size = 0
 		entry.hasData = false
 	}
@@ -602,6 +623,7 @@ func (s *WriterObjectCache) cacheNegativeLocked(key string) {
 	s.bytes -= entry.size
 	entry.data = nil
 	entry.manifest = nil
+	entry.receipt = nil
 	entry.hasData = false
 	entry.meta = ObjectMeta{Key: key}
 	entry.hasMeta = false
@@ -684,6 +706,7 @@ func (s *WriterObjectCache) invalidateKey(key string) {
 }
 
 func (s *WriterObjectCache) invalidateListsForKeyLocked(key string) {
+	s.noteReceiptLocked(key)
 	for _, prefix := range writerObjectListPrefixes(key) {
 		delete(s.listFills, prefix)
 		if s.lists[prefix] != nil {
@@ -723,7 +746,7 @@ func (s *WriterObjectCache) evictObjectsLocked() {
 		}
 		return
 	}
-	for len(s.objects) > s.maxKeys || (s.maxBytes > 0 && s.bytes > s.maxBytes) {
+	for len(s.objects) > s.maxKeys || (s.maxBytes > 0 && s.bytes+s.receiptDirectoryBytesLocked() > s.maxBytes) {
 		if !s.removeOldestObjectLocked() {
 			return
 		}
@@ -731,7 +754,7 @@ func (s *WriterObjectCache) evictObjectsLocked() {
 }
 
 func (s *WriterObjectCache) evictListsLocked() {
-	for len(s.lists) > s.maxListItems || (s.maxBytes > 0 && s.bytes+s.listBytes > s.maxBytes) {
+	for len(s.lists) > s.maxListItems || (s.maxBytes > 0 && s.bytes+s.listBytes+s.receiptDirectoryBytesLocked() > s.maxBytes) {
 		elem := s.listLRU.Back()
 		if elem == nil {
 			return

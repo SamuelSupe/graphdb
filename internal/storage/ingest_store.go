@@ -27,7 +27,7 @@ type ingestRecordKeyProbe struct {
 // CaptureIngestWALGeneration returns the current tenant generation that a
 // local WAL acceptance must remain bound to until terminalization.
 func (s *TenantStore) CaptureIngestWALGeneration(ctx context.Context, tenantID string) (int64, error) {
-	return s.localIngestGeneration(ctx, tenantID)
+	return s.writerLocalGeneration(ctx, tenantID)
 }
 
 func (s *TenantStore) GetIngestBatch(ctx context.Context, tenantID string, source string, collectorID string, batchID string) (IngestBatchRecord, error) {
@@ -63,10 +63,19 @@ func (s *TenantStore) GetIngestBatch(ctx context.Context, tenantID string, sourc
 }
 
 func (s *TenantStore) loadIngestRecord(ctx context.Context, tenantID string, request IngestRequest) (IngestBatchRecord, bool, error) {
+	lookup := s.lookupIngestReceipt(ctx, tenantID, request)
+	return lookup.record, lookup.found, lookup.err
+}
+
+func (s *TenantStore) lookupIngestReceipt(ctx context.Context, tenantID string, request IngestRequest) ingestRecordLookup {
+	if s.s3ReceiptDirectories {
+		s.prepareReceiptDirectory(ctx, tenantID, request)
+	}
 	return s.loadIngestRecordWithProbeLimit(ctx, tenantID, request, ingestRecordProbeConcurrency)
 }
 
 type ingestRecordLookup struct {
+	key    string
 	record IngestBatchRecord
 	found  bool
 	err    error
@@ -79,14 +88,16 @@ func (s *TenantStore) lookupIngestReceipts(ctx context.Context, tenantID string,
 	count := min(len(entries), ingestRecordProbeConcurrency)
 	lookups := make([]ingestRecordLookup, count)
 	if count == 1 {
-		lookups[0].record, lookups[0].found, lookups[0].err = s.loadIngestRecord(ctx, tenantID, entries[0].Request)
+		lookups[0] = s.lookupIngestReceipt(ctx, tenantID, entries[0].Request)
 		return lookups
+	}
+	if s.s3ReceiptDirectories {
+		s.prepareReceiptDirectory(ctx, tenantID, entries[0].Request)
 	}
 	var group sync.WaitGroup
 	for i := range count {
 		group.Go(func() {
-			result := &lookups[i]
-			result.record, result.found, result.err = s.loadIngestRecordWithProbeLimit(
+			lookups[i] = s.loadIngestRecordWithProbeLimit(
 				ctx, tenantID, entries[i].Request, ingestRecordProbeConcurrency/count,
 			)
 		})
@@ -95,7 +106,7 @@ func (s *TenantStore) lookupIngestReceipts(ctx context.Context, tenantID string,
 	return lookups
 }
 
-func (s *TenantStore) loadIngestRecordWithProbeLimit(ctx context.Context, tenantID string, request IngestRequest, limit int) (IngestBatchRecord, bool, error) {
+func (s *TenantStore) ingestReceiptCandidates(tenantID string, request IngestRequest) []ingestRecordLookupCandidate {
 	candidates := make([]ingestRecordLookupCandidate, 0, 6)
 	if request.IdempotencyKey != "" {
 		candidates = append(candidates,
@@ -131,8 +142,16 @@ func (s *TenantStore) loadIngestRecordWithProbeLimit(ctx context.Context, tenant
 			},
 		)
 	}
+	return candidates
+}
+
+func (s *TenantStore) loadIngestRecordWithProbeLimit(ctx context.Context, tenantID string, request IngestRequest, limit int) ingestRecordLookup {
+	candidates := s.ingestReceiptCandidates(tenantID, request)
+	if s.s3ReceiptDirectories && len(candidates) > 0 {
+		candidates = s.filterIngestReceiptCandidates(ctx, tenantID, request, candidates)
+	}
 	if len(candidates) == 0 {
-		return IngestBatchRecord{}, false, nil
+		return ingestRecordLookup{}
 	}
 
 	// When both keys coincide, saveIngestBatchRecord stores only the batch
@@ -142,7 +161,7 @@ func (s *TenantStore) loadIngestRecordWithProbeLimit(ctx context.Context, tenant
 	if request.IdempotencyKey == "" || request.IdempotencyKey != request.BatchID || limit == 1 {
 		record, ok, err := s.loadIngestRecordCandidate(ctx, tenantID, candidates[0], request, false)
 		if err != nil || ok {
-			return record, ok, err
+			return ingestRecordLookup{key: candidates[0].key, record: record, found: ok, err: err}
 		}
 		candidates = candidates[1:]
 	}
@@ -150,7 +169,7 @@ func (s *TenantStore) loadIngestRecordWithProbeLimit(ctx context.Context, tenant
 	for i, candidate := range candidates {
 		probe := probes[i]
 		if probe.err != nil {
-			return IngestBatchRecord{}, false, probe.err
+			return ingestRecordLookup{err: probe.err}
 		}
 		if !probe.mayExist {
 			continue
@@ -159,10 +178,10 @@ func (s *TenantStore) loadIngestRecordWithProbeLimit(ctx context.Context, tenant
 			ctx, tenantID, candidate, request, true,
 		)
 		if err != nil || ok {
-			return record, ok, err
+			return ingestRecordLookup{key: candidate.key, record: record, found: ok, err: err}
 		}
 	}
-	return IngestBatchRecord{}, false, nil
+	return ingestRecordLookup{}
 }
 
 func (s *TenantStore) probeIngestRecordKeys(ctx context.Context, candidates []ingestRecordLookupCandidate, limit int) []ingestRecordKeyProbe {
@@ -278,7 +297,52 @@ func (s *TenantStore) loadMatchingIngestIdempotencyRecord(ctx context.Context, t
 	return record, true, nil
 }
 
-func (s *TenantStore) repairIngestMetadataAfterSkip(ctx context.Context, tenantID string, record IngestBatchRecord, saveFailures bool) error {
+// Direct writes can leave just one receipt after a failed or ambiguous PUT.
+// Copy only a scoped original to its own sibling. A replay with a different
+// batch ID must not create a receipt for that new ID or extend retention.
+func (s *TenantStore) repairReceiptPair(ctx context.Context, tenantID string, receipt ingestRecordLookup) error {
+	record := receipt.record
+	r := record.Request
+	if !s.s3IngestOptimizations || record.ReplicatedReceipt != nil ||
+		record.TenantID != tenantID || !hasReceiptAlias(r) || r.BatchID == "" || r.BatchID != record.Result.BatchID {
+		return nil
+	}
+	batch := s.ingestBatchKey(tenantID, r.Source, r.CollectorID, r.BatchID)
+	alias := s.ingestIdempotencyKey(tenantID, r.Source, r.CollectorID, r.IdempotencyKey)
+	var other string
+	switch receipt.key {
+	case batch:
+		other = alias
+	case alias:
+		other = batch
+	default:
+		return nil // Legacy unscoped receipts remain read-only.
+	}
+	exists, err := objectExists(withExpectedObjectNotFound(ctx), s.Objects, other)
+	if err != nil || exists {
+		return err
+	}
+	data, err := encodeIngestReceipt(ctx, record, true)
+	if err != nil {
+		return err
+	}
+	meta, err := s.putTenantConditionalIfBound(ctx, tenantID, other, data, PutCondition{IfNoneMatch: true})
+	if err != nil {
+		return err
+	}
+	s.markObjectKeyCached(other)
+	s.rememberPublishedReceipt(tenantID, other, meta, record.FinishedAt)
+	if cache := FindWriterObjectCache(s.Objects); cache != nil {
+		cache.rememberReceiptStatus(other, data, record)
+	}
+	return nil
+}
+
+func (s *TenantStore) repairIngestMetadataAfterSkip(ctx context.Context, tenantID string, receipt ingestRecordLookup, saveFailures bool) error {
+	if err := s.repairReceiptPair(ctx, tenantID, receipt); err != nil {
+		return fmt.Errorf("repair ingest receipts: %w", err)
+	}
+	record := receipt.record
 	var metadataErr error
 
 	if err := s.repairCollectorStatusAfterSkip(ctx, tenantID, record); err != nil {
@@ -301,7 +365,7 @@ func (s *TenantStore) saveIngestBatch(ctx context.Context, tenantID string, reco
 func (s *TenantStore) saveIngestBatchRecord(ctx context.Context, tenantID string, record IngestBatchRecord) (bool, error) {
 	record.TenantID = tenantID
 	record.Result = canonicalStoredIngestResult(record.Result)
-	data, err := marshalParquetIngestRecord(ctx, record)
+	data, err := encodeIngestReceipt(ctx, record, s.s3IngestOptimizations)
 	if err != nil {
 		if record.Request.IdempotencyKey != "" &&
 			record.Request.IdempotencyKey != record.Result.BatchID {
@@ -350,19 +414,25 @@ func (s *TenantStore) saveIngestBatchRecord(ctx context.Context, tenantID string
 // The bool proves that this write, or an equivalent prior write, stores the
 // receipt of the same HA acceptance. A storage-only replay can still succeed.
 func (s *TenantStore) saveEncodedIngestRecord(ctx context.Context, tenantID string, key string, data []byte, record IngestBatchRecord) (bool, error) {
-	_, err := s.putTenantConditionalIfBound(ctx, tenantID, key, data, PutCondition{IfNoneMatch: true})
+	meta, err := s.putTenantConditionalIfBound(ctx, tenantID, key, data, PutCondition{IfNoneMatch: true})
 	if err == nil {
 		s.markObjectKeyCached(key)
+		s.rememberPublishedReceipt(tenantID, key, meta, record.FinishedAt)
 		return true, nil
 	}
 	if !errors.Is(err, ErrConflict) {
 		return false, err
 	}
+	return s.resolveIngestRecordConflict(ctx, tenantID, key, data, record)
+}
+
+func (s *TenantStore) resolveIngestRecordConflict(ctx context.Context, tenantID, key string, data []byte, record IngestBatchRecord) (bool, error) {
 	existing, meta, err := s.loadIngestRecordWithMeta(ctx, key)
 	if errors.Is(err, ErrNotFound) {
-		_, retryErr := s.putTenantConditionalIfBound(ctx, tenantID, key, data, PutCondition{IfNoneMatch: true})
+		created, retryErr := s.putTenantConditionalIfBound(ctx, tenantID, key, data, PutCondition{IfNoneMatch: true})
 		if retryErr == nil {
 			s.markObjectKeyCached(key)
+			s.rememberPublishedReceipt(tenantID, key, created, record.FinishedAt)
 		}
 		return retryErr == nil, retryErr
 	}

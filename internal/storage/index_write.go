@@ -13,7 +13,10 @@ type indexPageWriteKey struct{}
 // Index builds can publish many generations before any reader opens a page.
 // Keep the ETag and listing hot, but let demand reads admit the encoded bytes.
 // Repairs still warm the corrected bytes to mask late fills of the old object.
-func (s *TenantStore) createIndexPage(ctx context.Context, key string, data []byte) (ObjectMeta, error) {
+func (s *TenantStore) createIndexPage(ctx context.Context, tenantID, key string, data []byte) (ObjectMeta, error) {
+	if s.s3IndexOptimizations {
+		ctx = s.retryFencedCreate(ctx, tenantID, key)
+	}
 	return s.Objects.PutConditional(context.WithValue(ctx, indexPageWriteKey{}, key), key, data, PutCondition{IfNoneMatch: true})
 }
 
@@ -22,10 +25,10 @@ func isIndexPageWrite(ctx context.Context, key string) bool {
 }
 
 func runIndexWriteJobs(ctx context.Context, count int, fn func(context.Context, int) error) error {
-	return runWriteJobs(ctx, count, indexWriteConcurrency, fn)
+	return runBoundedJobs(ctx, count, indexWriteConcurrency, fn)
 }
 
-func runWriteJobs(ctx context.Context, count, concurrency int, fn func(context.Context, int) error) error {
+func runBoundedJobs(ctx context.Context, count, concurrency int, fn func(context.Context, int) error) error {
 	if count == 0 {
 		return nil
 	}
@@ -47,7 +50,7 @@ func runWriteJobs(ctx context.Context, count, concurrency int, fn func(context.C
 					if !ok {
 						return
 					}
-					if err := runIndexWriteJob(writeCtx, index, fn); err != nil {
+					if err := runBoundedJob(writeCtx, index, fn); err != nil {
 						select {
 						case errCh <- err:
 						default:
@@ -81,7 +84,7 @@ dispatch:
 	return nil
 }
 
-func runIndexWriteJob(ctx context.Context, index int, fn func(context.Context, int) error) (err error) {
+func runBoundedJob(ctx context.Context, index int, fn func(context.Context, int) error) (err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = fmt.Errorf("panic: %v", recovered)

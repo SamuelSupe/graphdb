@@ -36,6 +36,7 @@ type gcWorkState struct {
 	policySet       bool
 	readViewBarrier *storage.GCReadViewBarrier
 	rescanAt        time.Time
+	graceUntil      time.Time
 }
 
 type gcRetentionPolicy struct {
@@ -81,7 +82,14 @@ func (s *Runner) scheduleGC(ctx context.Context, tenant string, now time.Time, c
 	started := state.gcStarted
 	if started {
 		work := state.gcWorkFor(tenant)
-		work.interval = time.Duration(*config.GCIntervalSeconds) * time.Second
+		interval := time.Duration(*config.GCIntervalSeconds) * time.Second
+		// A shorter cadence or new policy need not wait for the old grace hint.
+		if !work.running && !work.dispatched && work.queued && !work.graceUntil.IsZero() && state.gcCursor[tenant] == "" &&
+			(work.policy != gcPolicy(config) || interval < work.interval) {
+			work.graceUntil = time.Time{}
+			state.queueGC(tenant, 0)
+		}
+		work.interval = interval
 		if !work.running && !work.dispatched && (!work.queued || work.periodic) {
 			if last, completed := state.lastGC[tenant]; completed && state.gcCursor[tenant] == "" && !work.deferred {
 				state.queuePeriodicGC(tenant, last.Add(state.gcInterval(work.interval)))
@@ -119,6 +127,7 @@ func (s *Runner) claimGC(tenant string, now time.Time, interval time.Duration, p
 	}
 	work.policy, work.policySet = policy, true
 	if state.gcCursor[tenant] == "" {
+		work.graceUntil = time.Time{}
 		// A completed pass already visited every candidate. Rechecking the same
 		// long-lived readers needs no directory scan or maintenance slot. New
 		// readers do not extend this barrier; periodically rescan even if an old
@@ -188,7 +197,10 @@ func (s *Runner) markGC(tenant string, now time.Time, checkpoint storage.GCCheck
 	defer state.mu.Unlock()
 	work := state.gcWorkFor(tenant)
 	work.running, work.retryDelay = false, 0
-	work.deferred = work.deferred || checkpoint.DeferredFiles > 0
+	work.deferred = work.deferred || checkpoint.DeferredFiles > checkpoint.DeferredGrace
+	if !checkpoint.GraceRetryAt.IsZero() && (work.graceUntil.IsZero() || checkpoint.GraceRetryAt.Before(work.graceUntil)) {
+		work.graceUntil = checkpoint.GraceRetryAt
+	}
 	work.readViewBarrier = work.readViewBarrier.Merge(checkpoint.ReadViewBarrier)
 	if state.gcCursor == nil {
 		state.gcCursor = make(map[string]string)
@@ -199,6 +211,18 @@ func (s *Runner) markGC(tenant string, now time.Time, checkpoint storage.GCCheck
 		return
 	}
 	delete(state.gcCursor, tenant)
+	if !work.deferred && checkpoint.Completed && !work.graceUntil.IsZero() {
+		// Every deferred key is still in grace. Give real read pins, conflicts
+		// or incomplete scans their usual retry cadence, even across pages.
+		delay := min(maintenanceGCDeferredRescan, work.graceUntil.Sub(now))
+		if work.interval > 0 {
+			delay = min(delay, state.gcInterval(work.interval))
+		}
+		delete(state.lastGC, tenant)
+		state.queueGC(tenant, max(maintenanceGCDeferredRetry, delay))
+		return
+	}
+	work.graceUntil = time.Time{}
 	if work.deferred || !checkpoint.Completed {
 		// Remember pins seen in earlier batches until the entire pass ends.
 		// A fresh pass rechecks them without spinning on a long-lived reader.

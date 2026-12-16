@@ -25,7 +25,6 @@ type PersistedIndexLookup struct {
 
 	pageMu    sync.Mutex
 	pageCache map[string]EntityPageData
-	pageIndex map[string]map[string]graph.Entity
 	pageMeta  map[string]ObjectMeta
 
 	recordMu    sync.Mutex
@@ -45,15 +44,70 @@ type PersistedIndexLookup struct {
 }
 
 func (l *PersistedIndexLookup) MatchFieldIndex(ctx context.Context, kind string, field string, values []any) ([]string, bool, error) {
-	ids := make([]string, 0)
-	ok, err := l.visitFieldIndex(ctx, kind, field, values, "", l.loadFieldPostings, func(id string) (bool, error) {
-		ids = append(ids, id)
-		return true, nil
-	})
-	if !ok || err != nil {
+	return l.matchFieldIDs(ctx, kind, field, values, false)
+}
+
+func (l *PersistedIndexLookup) BorrowFieldIndex(ctx context.Context, kind, field string, values []any) ([]string, bool, error) {
+	return l.matchFieldIDs(ctx, kind, field, values, true)
+}
+
+func (l *PersistedIndexLookup) matchFieldIDs(ctx context.Context, kind, field string, values []any, borrow bool) ([]string, bool, error) {
+	buckets, ok, err := l.fieldIndexBuckets(ctx, kind, field, values, l.matchFieldPostings)
+	if err != nil || !ok {
 		return nil, ok, err
 	}
+	if borrow {
+		if ids, err := singleFieldPosting(ctx, buckets); ids != nil || err != nil {
+			return ids, true, err
+		}
+	}
+	ids := make([]string, 0, fieldMatchCapacity(buckets))
+	if err := visitFieldBuckets(ctx, buckets, "", func(id string) (bool, error) {
+		ids = append(ids, id)
+		return true, nil
+	}); err != nil {
+		return nil, true, err
+	}
 	return ids, true, nil
+}
+
+// Scalar aliases can add empty lists. Fall back to the standard merge for
+// multiple lists or repeated IDs, even within a single list.
+func singleFieldPosting(ctx context.Context, buckets [][]string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, bucket := range buckets {
+		if len(bucket) == 0 {
+			continue
+		}
+		if ids != nil {
+			return nil, nil
+		}
+		ids = bucket
+	}
+	last := ""
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if id <= last {
+			return nil, nil
+		}
+		last = id
+	}
+	return ids[:len(ids):len(ids)], nil
+}
+
+// Do not add overlapping postings or reserve an unbounded result before
+// checking cancellation during the merge.
+func fieldMatchCapacity(buckets [][]string) int {
+	largest := 0
+	for _, bucket := range buckets {
+		largest = max(largest, len(bucket))
+	}
+	return min(largest, 4096)
 }
 
 func (l *PersistedIndexLookup) OutEdges(ctx context.Context, from string, allowed map[string]struct{}) ([]graph.Edge, bool, error) {
@@ -215,7 +269,7 @@ func (l *PersistedIndexLookup) entityRecordMatchesPage(ctx context.Context, reco
 	if spec, ok := l.catalogEntityPageSpec(record.Page); !ok || spec.ContentHash == "" || entityPageContentHash(page) != spec.ContentHash {
 		return false, nil
 	}
-	entity, ok := l.entityFromCachedPage(record.Page, record.ID, page)
+	entity, ok := page.findEntity(record.ID)
 	if !ok {
 		return false, nil
 	}
@@ -261,7 +315,7 @@ func (l *PersistedIndexLookup) loadEntityPageMeta(ctx context.Context, shard str
 	if !ok || specFormat(spec.Format) != IndexFormatParquet {
 		return ObjectMeta{}, ErrNotFound
 	}
-	key := firstIndexObjectKey(spec.Objects, "page", l.Store.parquetEntityPageVersionKey(l.TenantID, l.Version, shard))
+	key := l.Store.entityPageObjectKey(l.TenantID, l.Version, spec)
 	meta, err := objectMeta(ctx, l.Store.Objects, key)
 	if err != nil {
 		return meta, err
@@ -282,8 +336,7 @@ func indexTenantMatches(objectTenantID string, tenantID string) bool {
 
 func (l *PersistedIndexLookup) catalogEntityPageSpec(shard string) (EntityPageSpec, bool) {
 	if l.Store != nil && l.compileCatalog() == nil {
-		page, ok := l.compiled.entitySpecs[shard]
-		return page, ok
+		return l.compiled.entitySpec(shard)
 	}
 	l.entityCatalogMu.Lock()
 	defer l.entityCatalogMu.Unlock()
@@ -318,38 +371,25 @@ func (l *PersistedIndexLookup) loadEntityPage(ctx context.Context, shard string)
 		if l.pageCache == nil {
 			l.pageCache = map[string]EntityPageData{}
 		}
-		if l.pageIndex == nil {
-			l.pageIndex = map[string]map[string]graph.Entity{}
-		}
 		l.pageCache[shard] = page
-		l.pageIndex[shard] = entityPageIndex(page)
 		l.pageMu.Unlock()
 		return page, nil
 	}
 	return EntityPageData{}, ErrNotFound
 }
 
-func (l *PersistedIndexLookup) entityFromCachedPage(shard string, id string, page EntityPageData) (graph.Entity, bool) {
-	l.pageMu.Lock()
-	if l.pageIndex == nil {
-		l.pageIndex = map[string]map[string]graph.Entity{}
-	}
-	entities := l.pageIndex[shard]
-	if entities == nil {
-		entities = entityPageIndex(page)
-		l.pageIndex[shard] = entities
-	}
-	entity, ok := entities[id]
-	l.pageMu.Unlock()
-	return entity, ok
+// Both page decoders and ordered range assembly produce immutable rows in
+// ID order. A point lookup need not allocate a second index for the whole page.
+func (page EntityPageData) findEntity(id string) (graph.Entity, bool) {
+	return findPageEntity(page.Entities, id)
 }
 
-func entityPageIndex(page EntityPageData) map[string]graph.Entity {
-	entities := make(map[string]graph.Entity, len(page.Entities))
-	for _, entity := range page.Entities {
-		entities[entity.ID] = entity
+func findPageEntity(rows []graph.Entity, id string) (graph.Entity, bool) {
+	n := sort.Search(len(rows), func(i int) bool { return rows[i].ID >= id })
+	if n == len(rows) || rows[n].ID != id {
+		return graph.Entity{}, false
 	}
-	return entities
+	return rows[n], true
 }
 
 func indexTopValuesMatchCatalog(index SecondaryIndex, expected []IndexValueStat) bool {

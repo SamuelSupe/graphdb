@@ -11,6 +11,7 @@ type commandKind uint8
 const (
 	commandRegular commandKind = iota
 	commandServe
+	commandUpgrade282
 	commandCoord
 	commandCoordinator
 	commandVersion
@@ -36,6 +37,7 @@ var commandSpecs = []commandSpec{
 	}, kind: commandCoord},
 	{name: "version", usage: []string{"graphdb version"}, kind: commandVersion},
 	{name: "coordinator", usage: []string{"graphdb coordinator (unsupported in 3.0 object-storage edition)"}, kind: commandCoordinator},
+	{name: "upgrade-2.8", usage: []string{"graphdb upgrade-2.8 --archive <v2.8.2-archive> (--tenant <tenant-id> | --all-tenants) [--max-bytes <bytes>] [--apply] (offline, dry run by default)"}, kind: commandUpgrade282},
 	{name: "init-tenant", usage: []string{"graphdb init-tenant <tenant-id>"}, mutation: true, handler: initTenant},
 	{name: "list-tenants", usage: []string{"graphdb list-tenants"}, handler: listTenants},
 	{name: "tenant", usage: []string{"graphdb tenant <tenant-id>"}, handler: tenantInfo},

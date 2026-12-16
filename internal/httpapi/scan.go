@@ -52,6 +52,7 @@ func (s *Server) enterScanRead(w http.ResponseWriter, r *http.Request) (string, 
 }
 
 func (s *Server) listEntities(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(storage.WithQueryReadMemo(r.Context()))
 	tenantID, target, release, ok := s.enterScanRead(w, r)
 	if !ok {
 		return
@@ -93,6 +94,7 @@ func (s *Server) listEntities(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) streamEntities(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(storage.WithQueryReadMemo(r.Context()))
 	tenantID, target, release, ok := s.enterScanRead(w, r)
 	if !ok {
 		return
@@ -217,6 +219,7 @@ func (s *Server) streamEntitiesFromCatalog(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) listEdges(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(storage.WithQueryReadMemo(r.Context()))
 	tenantID, target, release, ok := s.enterScanRead(w, r)
 	if !ok {
 		return
@@ -241,6 +244,7 @@ func (s *Server) listEdges(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) streamEdges(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(storage.WithQueryReadMemo(r.Context()))
 	tenantID, target, release, ok := s.enterScanRead(w, r)
 	if !ok {
 		return
@@ -359,6 +363,9 @@ func (s *Server) exportSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
+	if s.Store.ReadOnly {
+		r = r.WithContext(storage.WithQueryReadMemo(r.Context()))
+	}
 	target, err := s.readTarget(r, tenantID, readFreshness{})
 	if err != nil {
 		writeReadError(w, err)
@@ -390,6 +397,9 @@ func (s *Server) streamSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
+	if s.Store.ReadOnly {
+		r = r.WithContext(storage.WithSnapshotReadMemo(r.Context()))
+	}
 	target, err := s.readTarget(r, tenantID, readFreshness{})
 	if err != nil {
 		writeReadError(w, err)

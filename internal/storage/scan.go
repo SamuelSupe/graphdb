@@ -108,8 +108,8 @@ func edgeScanResultTraceAttrs(result EdgeScanResult) []attribute.KeyValue {
 	}
 }
 
-func (s *TenantStore) scanCatalog(ctx context.Context, tenantID string, maxVersion int64) (IndexCatalog, bool, error) {
-	catalog, err := s.GetIndexCatalogAtVersion(ctx, tenantID, maxVersion)
+func (s *TenantStore) scanCatalog(ctx context.Context, tenantID string, maxVersion, minimum int64) (IndexCatalog, bool, error) {
+	catalog, _, err := s.readIndexCatalog(ctx, tenantID, indexCatalogRead{minimum: minimum, borrow: true})
 	if errors.Is(err, ErrNotFound) {
 		return IndexCatalog{}, false, nil
 	}

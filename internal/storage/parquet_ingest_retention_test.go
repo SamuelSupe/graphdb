@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -29,6 +30,13 @@ func TestIngestReceiptRetentionHint(t *testing.T) {
 		keep bool
 	}{
 		{"expired", func(r *IngestBatchRecord) {}, false},
+		{"multi-item", func(r *IngestBatchRecord) {
+			for i := 0; i < 32; i++ {
+				item := ingestEntityRequest(r.Request.BatchID, fmt.Sprintf("host:%03d", i)).Items[0]
+				r.Request.Items = append(r.Request.Items, item)
+			}
+			r.Result.Applied = len(r.Request.Items)
+		}, false},
 		{"recent", func(r *IngestBatchRecord) { r.FinishedAt = now.Add(-time.Minute) }, true},
 		{"boundary", func(r *IngestBatchRecord) { r.FinishedAt = cutoff }, true},
 		{"one-ns-old", func(r *IngestBatchRecord) { r.FinishedAt = cutoff.Add(-time.Nanosecond) }, false},
@@ -42,11 +50,23 @@ func TestIngestReceiptRetentionHint(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			record := receiptGCFixture(tc.name, now.Add(-2*time.Hour))
 			tc.edit(&record)
-			for _, mode := range []string{"current", "no-statistics", "mixed-footer"} {
+			var local IngestBatchRecord
+			for _, mode := range []string{"current", "s3", "no-statistics", "mixed-footer"} {
 				data := retentionReceiptFixture(t, record, mode)
+				if mode == "current" || mode == "s3" {
+					got, err := decodeParquetIngestRecord(t.Context(), data)
+					if err != nil {
+						t.Fatalf("%s: decode: %v", mode, err)
+					}
+					if mode == "current" {
+						local = got
+					} else if !reflect.DeepEqual(got, local) {
+						t.Fatalf("remote receipt for %s does not match local payload: %+v vs %+v", tc.name, got, local)
+					}
+				}
 				keep, err := receiptRetentionHintForTest(context.Background(), data, cutoff)
 				wantKeep := tc.keep
-				if mode == "current" && (tc.name == "failed" || tc.name == "error-code") {
+				if (mode == "current" || mode == "s3") && (tc.name == "failed" || tc.name == "error-code") {
 					// Exact old footer timestamps go directly to full validation,
 					// where failed receipts are still retained.
 					wantKeep = false
@@ -56,6 +76,54 @@ func TestIngestReceiptRetentionHint(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCollectorCheckpointRetainsPreviousEncodingForRollback(t *testing.T) {
+	ctx := t.Context()
+	// S3 has no local file change notifications on conditional writes.
+	cache := NewWriterObjectCache(struct{ ObjectStore }{NewMemoryStore()}, WriterObjectCacheConfig{MaxKeys: 64, MaxBytes: 1 << 20})
+	store := NewTenantStore(cache, "test")
+	defer store.StopBackground()
+	store.s3IngestOptimizations = true
+	r := receiptGCFixture("before", time.Date(2026, 11, 13, 9, 10, 11, 123456789, time.UTC))
+	r.Result.Cursor = "prior-cursor"
+	var prior CollectorStatus
+	applyCollectorStatusResult(&prior, r.TenantID, r.Request, r.Result, r.StartedAt, r.FinishedAt)
+	key := store.collectorStatusKey(r.TenantID, r.Request.Source, r.Request.CollectorID)
+	original, err := marshalParquetCollectorStatus(ctx, prior)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := cache.PutConditional(ctx, key, original, PutCondition{IfNoneMatch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := store.collectorBeforeImage(ctx, key, prior, m)
+	if err != nil || !bytes.Equal(before, original) {
+		t.Fatalf("rollback lost exact prior bytes: %v", err)
+	}
+	next := prior
+	next.LastVersion++
+	next.LastCursor = "new-cursor"
+	if _, err := store.putCollectorStatusWithPrevious(ctx, key, next, &prior, m); err != nil {
+		t.Fatal(err)
+	}
+	current, err := cache.Inner.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decodeParquetCollectorStatus(ctx, current)
+	if err != nil || got != next {
+		t.Fatalf("checkpoint mismatch: %+v, %v", got, err)
+	}
+	before, err = store.collectorBeforeImage(ctx, key, prior, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = decodeParquetCollectorStatus(ctx, before)
+	if err != nil || got != prior {
+		t.Fatalf("rollback picked up a different ETag: %+v, %v", got, err)
 	}
 }
 
@@ -72,8 +140,8 @@ func receiptRetentionHintForTest(ctx context.Context, data []byte, cutoff time.T
 // depending on the retention filter. All normal fields still use the real codec.
 func retentionReceiptFixture(t testing.TB, record IngestBatchRecord, mode string) []byte {
 	t.Helper()
-	if mode == "current" {
-		data, err := marshalParquetIngestRecord(context.Background(), record)
+	if mode == "current" || mode == "s3" {
+		data, err := encodeIngestReceipt(context.Background(), record, mode == "s3")
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,10 +31,11 @@ type httpTestS3Object struct {
 }
 
 type httpTestS3Server struct {
-	server  *httptest.Server
-	bucket  string
-	mu      sync.RWMutex
-	objects map[string]httpTestS3Object
+	server        *httptest.Server
+	bucket        string
+	mu            sync.RWMutex
+	objects       map[string]httpTestS3Object
+	manifestReads atomic.Int64
 }
 
 func newHTTPTestS3Server(t *testing.T, bucket string) *httpTestS3Server {
@@ -182,6 +184,9 @@ func (s *httpTestS3Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Last-Modified", obj.lastModified.Format(http.TimeFormat))
 		w.WriteHeader(http.StatusOK)
 	case http.MethodGet:
+		if strings.HasSuffix(key, "/manifest.parquet") {
+			s.manifestReads.Add(1)
+		}
 		s.mu.RLock()
 		obj, exists := s.objects[key]
 		s.mu.RUnlock()
@@ -199,6 +204,10 @@ func (s *httpTestS3Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("ETag", `"`+obj.etag+`"`)
 		w.Header().Set("Last-Modified", obj.lastModified.Format(http.TimeFormat))
+		if tag := cleanETag(r.Header.Get("If-None-Match")); tag != "" && tag == obj.etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 		if rng := strings.TrimSpace(r.Header.Get("Range")); strings.HasPrefix(rng, "bytes=") {
 			startStr, endStr, _ := strings.Cut(strings.TrimPrefix(rng, "bytes="), "-")
 			start, _ := strconv.Atoi(startStr)
@@ -235,6 +244,60 @@ func (s *httpTestS3Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func TestS3ReaderSharesManifestWithinHTTPRead(t *testing.T) {
+	ctx := t.Context()
+	const tenant = "tenant-a"
+	s3 := newHTTPTestS3Server(t, "reader-manifest")
+	objects := s3.newS3Store(t)
+	writer := storage.NewTenantStore(objects, "prod")
+	defer writer.StopBackground()
+	m, err := writer.Commit(ctx, tenant, graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:one", Kind: "host"}},
+	}, storage.CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.RebuildIndexes(ctx, tenant); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{
+		{"/v1/entities/host:one", http.StatusOK},
+		{"/v1/entities/unknown", http.StatusNotFound},
+		{"/v1/entities/host:one?min_version=99", http.StatusServiceUnavailable},
+		{"/v1/relation-types", http.StatusOK},
+		{"/v1/export/snapshot", http.StatusOK},
+		{"/v1/export/snapshot/stream", http.StatusOK},
+		{"/v1/export/snapshot/stream?inline=true", http.StatusOK},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			reader := storage.NewTenantStoreWithOptions(objects, "prod", storage.TenantStoreOptions{ReadOnly: true})
+			cache := storage.NewReaderCache(reader, time.Minute)
+			defer cache.Close()
+			handler := (&Server{Store: reader, Cache: cache, Mode: "reader", StorageBackend: "s3", ReaderCatchupTimeout: time.Second}).Handler()
+			for i := 0; i < 2; i++ {
+				s3.manifestReads.Store(0)
+				res := serveJSON(handler, http.MethodGet, tc.path, tenant, nil)
+				if res.Code != tc.status {
+					t.Fatalf("GET %d: status %d (%s)", i, res.Code, res.Body.String())
+				}
+				if tc.status == http.StatusOK {
+					var head struct{ Version int64 }
+					if err := json.NewDecoder(res.Body).Decode(&head); err != nil || head.Version != m.Version {
+						t.Fatalf("GET %d: version %d, want %d, err=%v", i, head.Version, m.Version, err)
+					}
+				}
+				if n := s3.manifestReads.Load(); n != 1 {
+					t.Errorf("GET %d: %d manifest reads, want a single fresh observation", i, n)
+				}
+			}
+		})
 	}
 }
 

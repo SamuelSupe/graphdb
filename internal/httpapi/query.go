@@ -655,6 +655,7 @@ func (s *Server) executeQueryAdmittedWithTarget(r *http.Request, tenantID string
 			}
 			g := graph.New()
 			g.Version = version
+			options.BorrowReadOnlyResults = true
 			response, err = query.ExecuteContextWithOptions(r.Context(), g, request, options)
 			if err == nil || !errors.Is(err, query.ErrIndexUnavailable) {
 				return response, err

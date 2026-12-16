@@ -476,3 +476,58 @@ func waitForIndexTaskStatus(t *testing.T, ctx context.Context, store *TenantStor
 	t.Fatalf("index task %s did not finish", taskID)
 	return IndexTask{}
 }
+
+// The task stages an immutable catalog before the publication lock. A shard
+// that disappeared in that gap must leave the current commit tail intact.
+func TestCompactTaskChecksReusedShardAtPublication(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	files := NewMemoryStore()
+	store := NewTenantStore(files, "test")
+	store.s3IndexOptimizations = true
+	const tenant = "staged"
+	if _, err := store.Commit(ctx, tenant, graph.Mutations{UpsertEntities: []graph.Entity{
+		{ID: "host:1", Kind: "host"}, {ID: "host:2", Kind: "host"}, {ID: "host:3", Kind: "host"},
+	}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Compact(ctx, tenant); err != nil {
+		t.Fatal(err)
+	}
+	prior, _, err := store.CurrentShardedSnapshotCatalog(ctx, tenant)
+	if err != nil || len(prior.EntityPages) < 2 {
+		t.Fatalf("seed pages=%d err=%v", len(prior.EntityPages), err)
+	}
+	if _, err = store.Commit(ctx, tenant, graph.Mutations{UpsertCITypes: []graph.CIType{{Name: "other"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	task := Task{ID: "compact-reuse", TenantID: tenant, Type: TaskTypeCompact, Status: TaskStatusRunning, OwnerID: store.InstanceID}
+	store.registerTaskCancel(tenant, task.ID, cancel)
+	defer store.unregisterTaskCancel(tenant, task.ID)
+	if err := store.saveTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	paused := &blockOncePutStore{ObjectStore: store.Objects, substring: store.snapshotCatalogKey(tenant, 2), paused: make(chan struct{}), resume: make(chan struct{})}
+	store.Objects = paused
+	done := make(chan error, 1)
+	go func() { _, _, err := store.compactTask(ctx, task); done <- err }()
+	select {
+	case <-paused.paused:
+	case err := <-done:
+		t.Fatalf("task did not stage catalog: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	key := prior.EntityPages[0].Key
+	if err := files.Delete(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	close(paused.resume)
+	if err := <-done; !errors.Is(err, ErrConflict) {
+		t.Fatalf("published with missing shard: %v", err)
+	}
+	head, err := store.CurrentManifest(ctx, tenant)
+	if err != nil || head.Version != 2 || head.SnapshotVersion != 1 || manifestCommitTailLength(head) != 1 {
+		t.Fatalf("compaction lost the current tail: head=%+v err=%v", head, err)
+	}
+}

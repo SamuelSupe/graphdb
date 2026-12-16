@@ -151,7 +151,7 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 			State:              IngestStateAccepted,
 			Trace:              captureWALTraceContext(ctx),
 		}
-		payload, marshalErr := json.Marshal(envelope)
+		payload, marshalErr := s.marshalAcceptedWAL(envelope)
 		if marshalErr != nil {
 			s.failAcceptFlight(identity, statusKey, flight, marshalErr)
 			return IngestAcceptance{}, marshalErr
@@ -197,10 +197,10 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 		lateAdopt := func(res ingestWALAppendResult) {
 			s.adoptLateAcceptedWALRecord(flight, envelope, identity, statusKey, recordBytes, acceptedAt, res)
 		}
-		appendResult, appendErr := s.wal.appendAccepted(ctx, payload, recordIDs, lateAdopt)
+		appendResult, appendErr := s.wal.appendAccepted(ctx, tenantID, payload, recordIDs, lateAdopt)
 		if errors.Is(appendErr, ErrIngestWALFull) {
 			if pruneErr := s.prune(ctx, checkpointGeneration); pruneErr == nil {
-				appendResult, appendErr = s.wal.appendAccepted(ctx, payload, recordIDs, lateAdopt)
+				appendResult, appendErr = s.wal.appendAccepted(ctx, tenantID, payload, recordIDs, lateAdopt)
 			}
 		}
 		s.mu.Lock()

@@ -102,6 +102,7 @@ func (s *indexCandidateGCSchedule) finish(tenant string, now time.Time, report s
 		return
 	default:
 		work.delay = 0
+		delay = max(delay, report.RetryAfter)
 	}
 	work.at = now.Add(delay)
 	s.retry[tenant] = work
@@ -245,8 +246,8 @@ func (s *Runner) runIndexCandidateGCTenant(ctx context.Context, tenant string) (
 			"deferred_read_views": report.Checkpoint.DeferredReadViews, "deferred_root_changes": report.Checkpoint.DeferredRootChanges,
 			"pending": report.Pending, "dropped": report.Dropped, "objects_by_kind": report.Checkpoint.ObjectsByKind,
 			"ready": report.Ready, "deferred": report.Deferred, "next_retry_at": report.NextRetryAt,
-			"candidate_errors": report.CandidateErrors,
-			"deleted_files":    report.FileChanges.DeletedFiles, "deleted_directories": report.FileChanges.DeletedDirectories,
+			"candidate_errors": report.CandidateErrors, "retry_after_ms": report.RetryAfter.Milliseconds(),
+			"deleted_files": report.FileChanges.DeletedFiles, "deleted_directories": report.FileChanges.DeletedDirectories,
 			"active_read_views": report.ReadViews.Active, "oldest_read_view_age_seconds": report.ReadViews.OldestAgeSeconds,
 			"skip_reason": report.IndexCleanupSkippedReason, "duration_ms": float64(time.Since(started)) / float64(time.Millisecond),
 		}

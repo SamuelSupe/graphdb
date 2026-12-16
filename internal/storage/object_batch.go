@@ -14,22 +14,16 @@ func (s *TenantStore) runFileWriteJobs(ctx context.Context, count int, fn func(c
 	if count <= 0 {
 		return objectContextErr(ctx)
 	}
-	return runIndexWriteJobs(ctx, min(indexWriteConcurrency, count), func(ctx context.Context, worker int) error {
-		for index := worker; index < count; index += min(indexWriteConcurrency, count) {
-			err := func() error {
-				if s.maintenance != nil && s.maintenance.encodes != nil {
-					if !acquireTaskSlot(ctx, s.maintenance.encodes) {
-						return ctx.Err()
-					}
-					defer releaseTaskSlot(s.maintenance.encodes)
-				}
-				return fn(ctx, index)
-			}()
-			if err != nil {
-				return err
+	// Let a free worker take the next file. A slow upload or retry should
+	// hold one encode slot, not every later file assigned to that worker.
+	return runIndexWriteJobs(ctx, count, func(ctx context.Context, index int) error {
+		if s.maintenance != nil && s.maintenance.encodes != nil {
+			if !acquireTaskSlot(ctx, s.maintenance.encodes) {
+				return ctx.Err()
 			}
+			defer releaseTaskSlot(s.maintenance.encodes)
 		}
-		return nil
+		return fn(ctx, index)
 	})
 }
 

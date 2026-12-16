@@ -157,7 +157,7 @@ func (s *Server) withCachedScanGraph(ctx context.Context, tenantID string, minVe
 			// If the cached graph already matches the current manifest head,
 			// the persisted index catalog is absent or behind and Store.List*
 			// would fall back to this exact cached graph anyway.
-			if currentVersion, verErr := s.Store.CurrentVersion(ctx, tenantID); verErr == nil && currentVersion == manifest.Version {
+			if head, verErr := s.Store.QueryManifest(ctx, tenantID); verErr == nil && head.Version == manifest.Version {
 				used = true
 				return visit(g, manifest, binding.PinGeneration)
 			}

@@ -54,7 +54,7 @@ func (s *TenantStore) enqueueObsoleteIndexObjects(ctx context.Context, tenant st
 	// collect changes within corresponding logical specs, then remove every
 	// still-referenced physical key. This avoids a full-catalog keep map on
 	// every foreground publication, including large catalogs of cold pages.
-	candidates := make(map[string]struct{})
+	candidates := make(map[string]int64)
 	var omitted uint64
 	collect := func(old, next []IndexObject) {
 		for i, object := range old {
@@ -72,7 +72,7 @@ func (s *TenantStore) enqueueObsoleteIndexObjects(ctx context.Context, tenant st
 				omitted++
 				continue
 			}
-			candidates[object.Key] = struct{}{}
+			candidates[object.Key] = object.Size
 		}
 	}
 	for i, spec := range previous.EntityPages {
@@ -128,7 +128,13 @@ func (s *TenantStore) enqueueObsoleteIndexObjects(ctx context.Context, tenant st
 // Config publication clears disabled queues after installing the new cache
 // entry. Check that entry while owning the queue: an older catalog diff cannot
 // refill freed capacity after disable, even if the tenant has since re-enabled.
-func (s *TenantStore) publishIndexGCCandidates(tenant string, policy *cachedTenantConfig, candidates map[string]struct{}, omitted uint64, version int64) {
+func (s *TenantStore) publishIndexGCCandidates(tenant string, policy *cachedTenantConfig, candidates map[string]int64, omitted uint64, version int64) {
+	// A newly retired S3 key cannot pass the grace check. Wake the worker
+	// at expiry instead of repeatedly listing remote readers in the interim.
+	var grace time.Duration
+	if s.s3IndexOptimizations {
+		grace = s.GCGracePeriod
+	}
 	q := &s.indexGCCandidates
 	addBatch := func(keys []string, last bool) bool {
 		q.mu.Lock()
@@ -140,7 +146,7 @@ func (s *TenantStore) publishIndexGCCandidates(tenant string, policy *cachedTena
 			return false
 		}
 		for _, key := range keys {
-			q.addLocked(tenant, key)
+			q.addLocked(tenant, key, grace, candidates[key])
 		}
 		if last {
 			// A publication may also unblock a version or root waiter.
@@ -210,6 +216,8 @@ type IndexCandidateGCReport struct {
 	NextRetryAt         time.Time
 	CandidateErrors     int
 	CandidateErrorsOnly bool
+	// RetryAfter limits repeated background checks of protected S3 objects.
+	RetryAfter time.Duration `json:"-"`
 }
 
 const indexCandidateGCBudget = 250 * time.Millisecond

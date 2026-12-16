@@ -477,6 +477,55 @@ func TestProjectionTrimsFieldSources(t *testing.T) {
 	}
 }
 
+func TestMatchProjectionKeepsPerRowProvenance(t *testing.T) {
+	rows := []graph.Entity{}
+	for i, id := range []string{"a", "b", "c", "d", "e"} {
+		src := graph.FieldSource{Source: "agent", Version: 1}
+		if i == 2 {
+			src.Version = 2
+		}
+		e := graph.Entity{ID: id, Kind: "host", Fields: graph.Fields{"name": id, "cpu": i, "other": true},
+			FieldSources:    map[string]graph.FieldSource{"name": src, "cpu": src, "other": src},
+			FieldWriteModes: map[string]string{"name": "same", "cpu": "first", "other": "other"}}
+		switch id {
+		case "c":
+			e.FieldWriteModes["cpu"] = "last"
+		case "d":
+			delete(e.FieldSources, "cpu")
+		case "e":
+			delete(e.Fields, "name")
+		}
+		rows = append(rows, e)
+	}
+	req := Request{Op: "match", Project: []string{"name", "cpu"}, Limit: 5}
+	project := func(readOnly bool) []Result {
+		b := &budget{ctx: t.Context(), limit: 100, borrowReadOnlyResults: readOnly}
+		r, err := buildBorrowedEntityResponse(2, rows, req, cursorState{}, b, nil, nil)
+		if err != nil || len(r.Results) != len(rows) {
+			t.Fatalf("projected page: %+v %v", r, err)
+		}
+		return r.Results
+	}
+	owned, borrowed := project(false), project(true)
+	if !reflect.DeepEqual(owned, borrowed) {
+		t.Fatalf("read-only projection changed metadata: %+v vs %+v", owned, borrowed)
+	}
+	for i, r := range borrowed {
+		if r.Entity.FieldSources["cpu"] != rows[i].FieldSources["cpu"] ||
+			r.Entity.FieldWriteModes["cpu"] != rows[i].FieldWriteModes["cpu"] || len(rows[i].FieldWriteModes) != 3 {
+			t.Fatalf("row %s projected metadata: %+v", r.Entity.ID, r.Entity)
+		}
+	}
+	if _, ok := borrowed[4].Entity.FieldSources["name"]; ok {
+		t.Fatal("row without a name inherited its predecessor's metadata")
+	}
+	delete(owned[0].Entity.FieldSources, "name")
+	owned[0].Entity.FieldWriteModes["cpu"] = "edited"
+	if owned[1].Entity.FieldSources["name"].Version != 1 || owned[1].Entity.FieldWriteModes["cpu"] != "first" || len(rows[0].FieldSources) != 3 {
+		t.Fatal("owned rows shared mutable provenance")
+	}
+}
+
 func TestProjectionTrimsFieldWriteModes(t *testing.T) {
 	entity := graph.Entity{
 		ID:              "host:modes",

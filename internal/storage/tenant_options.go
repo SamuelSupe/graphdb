@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"hash/maphash"
 	"time"
 )
 
@@ -49,6 +50,11 @@ func NewTenantStoreWithOptions(objects ObjectStore, prefix string, options Tenan
 		store.ReaderID = options.ReaderID
 	}
 	store.ReadOnly = options.ReadOnly
+	if store.ReadOnly && store.s3IndexOptimizations && FindCoordinatedObjectStore(objects) == nil {
+		if origin := underlyingS3Store(objects); origin != nil && !origin.disableConditionalWrites {
+			store.manifestVersions = &manifestVersionHints{seed: maphash.MakeSeed()}
+		}
+	}
 	if options.LeaseTTL > 0 {
 		store.LeaseTTL = options.LeaseTTL
 	}

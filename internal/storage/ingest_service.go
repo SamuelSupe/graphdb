@@ -215,6 +215,8 @@ type ingestPending struct {
 	done                 chan struct{}
 	completedOnce        sync.Once
 	suppressFailureCache bool // defer to the durable attempt ordering
+	statusRequested      bool // protected by IngestService.mu
+	finalizing           bool // terminal append in progress, protected by IngestService.mu
 
 	lastFlushSpan  trace.SpanContext
 	lastFlushPhase string
@@ -232,8 +234,10 @@ type ingestAcceptFlight struct {
 }
 
 type IngestService struct {
+	openedAt          time.Time
 	orphanScanMu      sync.Mutex
 	orphanScan        *orphanScanResult
+	orphanPeers       *orphanPeerInventory
 	orphanStatusShard func(string) *IngestService
 	store             IngestStore
 	wal               *IngestWAL
@@ -310,6 +314,7 @@ func OpenIngestService(store IngestStore, config IngestServiceConfig) (*IngestSe
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
 	service := &IngestService{
+		openedAt:        time.Now(),
 		store:           store,
 		wal:             wal,
 		config:          config,

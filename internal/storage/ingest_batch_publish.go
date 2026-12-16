@@ -95,10 +95,13 @@ func (s *TenantStore) publishIngestBatch(
 	if err != nil {
 		return nil, err
 	}
-	expected := manifest.CommitSegments[len(manifest.CommitSegments)-1]
+	last := len(manifest.CommitSegments) - 1
+	expected := manifest.CommitSegments[last]
+	expected.Size = ref.Size
 	if ref != expected {
 		return nil, fmt.Errorf("prepared commit segment changed before publish")
 	}
+	manifest.CommitSegments[last] = ref
 	err = s.publishCommittedGraph(ctx, tenantID, loaded, loadedGraph{
 		Graph: finalGraph, Manifest: manifest, DataHash: manifest.DataHash,
 		CommitTail: emptyCommitTailCache(),
@@ -114,18 +117,28 @@ func (s *TenantStore) publishIngestBatch(
 		attribute.Int64("graphdb.ingest.publish.segment_last_version", ref.LastVersion),
 	)
 
-	aggregateMutations := graph.Mutations{}
-	aggregateReport := graph.ApplyReport{Changed: true}
+	// Both index queues retain only schema changes and affected IDs.
+	// Avoid copying all graph mutations and per-request results just to
+	// discard them in retainIndexInputs, particularly on large WAL flushes.
+	var aggregateMutations graph.Mutations
 	for _, item := range newItems {
-		appendGraphMutations(&aggregateMutations, item.Commit.Mutations)
+		appendIndexSchemaChanges(&aggregateMutations, item.Commit.Mutations)
+	}
+	var entities, edges int
+	for _, candidate := range candidates {
+		if candidate.changed {
+			entities += len(candidate.report.AffectedEntityIDs)
+			edges += len(candidate.report.AffectedEdgeIDs)
+		}
+	}
+	aggregateReport := graph.ApplyReport{
+		AffectedEntityIDs: make([]string, 0, entities),
+		AffectedEdgeIDs:   make([]string, 0, edges),
 	}
 	for _, candidate := range candidates {
 		if !candidate.changed {
 			continue
 		}
-		aggregateReport.Suppressed = append(aggregateReport.Suppressed, candidate.report.Suppressed...)
-		aggregateReport.CanonicalEntities = append(aggregateReport.CanonicalEntities, candidate.report.CanonicalEntities...)
-		aggregateReport.CanonicalEdges = append(aggregateReport.CanonicalEdges, candidate.report.CanonicalEdges...)
 		aggregateReport.AffectedEntityIDs = append(aggregateReport.AffectedEntityIDs, candidate.report.AffectedEntityIDs...)
 		aggregateReport.AffectedEdgeIDs = append(aggregateReport.AffectedEdgeIDs, candidate.report.AffectedEdgeIDs...)
 	}
@@ -391,18 +404,9 @@ func markIngestCandidateFailure(candidate *ingestBatchCandidate, commitErr error
 	ingest.MarkIngestResultFailure(&candidate.result, candidate.request, candidate.appliedIndices, commitErr)
 }
 
-func appendGraphMutations(target *graph.Mutations, source graph.Mutations) {
+func appendIndexSchemaChanges(target *graph.Mutations, source graph.Mutations) {
 	target.UpsertCITypes = append(target.UpsertCITypes, source.UpsertCITypes...)
 	target.DeleteCITypes = append(target.DeleteCITypes, source.DeleteCITypes...)
 	target.UpsertRelationTypes = append(target.UpsertRelationTypes, source.UpsertRelationTypes...)
 	target.DeleteRelationTypes = append(target.DeleteRelationTypes, source.DeleteRelationTypes...)
-	target.UpsertEntities = append(target.UpsertEntities, source.UpsertEntities...)
-	target.DeleteEntities = append(target.DeleteEntities, source.DeleteEntities...)
-	target.DeleteEntityRequests = append(target.DeleteEntityRequests, source.DeleteEntityRequests...)
-	target.MarkSourceStale = append(target.MarkSourceStale, source.MarkSourceStale...)
-	target.UpsertEdges = append(target.UpsertEdges, source.UpsertEdges...)
-	target.DeleteEdges = append(target.DeleteEdges, source.DeleteEdges...)
-	target.DeleteEdgeRequests = append(target.DeleteEdgeRequests, source.DeleteEdgeRequests...)
-	target.MergeEntities = append(target.MergeEntities, source.MergeEntities...)
-	target.SplitEntities = append(target.SplitEntities, source.SplitEntities...)
 }

@@ -21,6 +21,10 @@ const snapshotRecordCodecParquet = "snapshot-record-arrow-parquet-v1"
 const parquetSnapshotRecordBatchRows = 16384
 
 func marshalParquetSnapshotRecord(ctx context.Context, record snapshotRecord) ([]byte, error) {
+	return encodeParquetSnapshotRecord(ctx, record, false)
+}
+
+func encodeParquetSnapshotRecord(ctx context.Context, record snapshotRecord, compact bool) ([]byte, error) {
 	if err := objectContextErr(ctx); err != nil {
 		return nil, err
 	}
@@ -34,7 +38,13 @@ func marshalParquetSnapshotRecord(ctx context.Context, record snapshotRecord) ([
 	rowWriter := codec.NewParquetCommitRowWriter(builder)
 	var buf bytes.Buffer
 	buf.Grow(256 << 10)
-	writer, err := pqarrow.NewFileWriter(schema, &buf, codec.ParquetCommitDataWriterProperties(), parquetio.DefaultArrowWriterProperties())
+	props := codec.ParquetCommitDataWriterProperties()
+	if compact {
+		// Restore verifies the entire snapshot across all row groups and never
+		// filters on column statistics. Keep the serialized Arrow schema.
+		props = parquetio.CompactNoStatsWriterProperties()
+	}
+	writer, err := pqarrow.NewFileWriter(schema, &buf, props, parquetio.DefaultArrowWriterProperties())
 	if err != nil {
 		return nil, err
 	}

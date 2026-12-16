@@ -8,17 +8,13 @@ import (
 	"time"
 )
 
-func (s *TenantStore) saveCollectorStatus(ctx context.Context, tenantID string, request IngestRequest, result IngestResult, started time.Time, finished time.Time) error {
-	return s.saveCollectorStatusBatch(ctx, tenantID, []ingestCollectorStatusUpdate{{
-		request: request, result: result, started: started, finished: finished,
-	}})
-}
-
 type ingestCollectorStatusUpdate struct {
-	request  IngestRequest
-	result   IngestResult
-	started  time.Time
-	finished time.Time
+	request       IngestRequest
+	result        IngestResult
+	started       time.Time
+	finished      time.Time
+	alreadyStored bool
+	recovering    bool
 }
 
 func (s *TenantStore) saveCollectorStatusBatch(
@@ -26,6 +22,10 @@ func (s *TenantStore) saveCollectorStatusBatch(
 	tenantID string,
 	updates []ingestCollectorStatusUpdate,
 ) error {
+	return s.saveCollectorStatusAfterReceipt(ctx, tenantID, updates, nil)
+}
+
+func (s *TenantStore) saveCollectorStatusAfterReceipt(ctx context.Context, tenantID string, updates []ingestCollectorStatusUpdate, releasePublication func()) error {
 	if len(updates) == 0 {
 		return nil
 	}
@@ -61,16 +61,15 @@ func (s *TenantStore) saveCollectorStatusBatch(
 		if migrated {
 			return nil
 		}
-		changed := false
-		previousStatus := status
-		for _, update := range updates {
-			if collectorStatusCoversResult(status, update.result) {
-				continue
-			}
-			applyCollectorStatusResult(&status, tenantID, update.request, update.result, update.started, update.finished)
-			changed = true
+		// A cold migration scans every visible receipt. Keep publication
+		// serialized until it has finished, so the scan cannot include a
+		// successor. A warm update retains the collector lock and writer pin.
+		if releasePublication != nil && meta.Exists {
+			releasePublication()
+			releasePublication = nil
 		}
-		if !changed {
+		previousStatus := status
+		if !applyCollectorUpdates(&status, tenantID, updates) {
 			return nil
 		}
 		if nextMeta, err := s.putCollectorStatusWithPrevious(ctx, key, status, &previousStatus, meta); err == nil {
@@ -104,7 +103,7 @@ func (s *TenantStore) repairCollectorStatusAfterSkip(ctx context.Context, tenant
 		return err
 	}
 	if !checkpointed {
-		return s.repairCachedCollectorStatusFromBatches(ctx, tenantID, record)
+		return s.repairCachedCollectorStatusFromBatches(ctx, tenantID, record.Request)
 	}
 	request := record.Request
 	result := record.Result
@@ -159,7 +158,42 @@ func (s *TenantStore) GetCollectorStatus(ctx context.Context, tenantID string, s
 		return CollectorStatus{}, fmt.Errorf("source and collector_id are required")
 	}
 
+	if s.ReadOnly {
+		// Only a writer can serialize a migration with in-flight receipt
+		// groups. A reader must not install a partial checkpoint, or keep
+		// a sliding-TTL cache that another process cannot invalidate.
+		status, meta, err := s.loadCollectorStatusWithMeta(ctx, tenantID, source, collectorID)
+		if err != nil || meta.Exists {
+			return status, err
+		}
+		derived, err := s.deriveCollectorStatusFromBatches(ctx, tenantID, source, collectorID)
+		if err != nil {
+			return CollectorStatus{}, err
+		}
+		// A concurrent migration may have let GC retire part of the scan.
+		status, meta, err = s.loadCollectorStatusWithMeta(ctx, tenantID, source, collectorID)
+		if err != nil || meta.Exists {
+			return status, err
+		}
+		return derived, nil
+	}
+
 	key := s.collectorStatusKey(tenantID, source, collectorID)
+	if status, _, ok := s.getCachedCollectorStatus(key); ok {
+		return status, nil
+	}
+	// A cold read may install the first checkpoint. Do not freeze a
+	// partial group or race another scan while receipts are being stored.
+	unlockBatch, err := s.lockReceiptPublication(ctx, tenantID)
+	if err != nil {
+		return CollectorStatus{}, err
+	}
+	defer unlockBatch()
+	unlock, err := s.lockCollectorStatus(ctx, tenantID, source, collectorID)
+	if err != nil {
+		return CollectorStatus{}, err
+	}
+	defer unlock()
 	if status, _, ok := s.getCachedCollectorStatus(key); ok {
 		return status, nil
 	}
@@ -200,12 +234,26 @@ func (s *TenantStore) loadCollectorStatusWithMeta(ctx context.Context, tenantID 
 	return status, meta, nil
 }
 
+// Prefer the exact object bytes when an older writer used a different
+// Parquet encoding. A cache miss must not introduce a remote read.
+func (s *TenantStore) collectorBeforeImage(ctx context.Context, key string, previous CollectorStatus, meta ObjectMeta) ([]byte, error) {
+	if s.s3IngestOptimizations && meta.Exists && meta.ETag != "" {
+		if cache := FindWriterObjectCache(s.Objects); cache != nil {
+			data, cached, hasMeta, hit, err := cache.getReadOnlyDataWithMeta(key)
+			if err == nil && hit && hasMeta && cached.Exists && cached.ETag == meta.ETag && len(data) > 0 {
+				return data, nil
+			}
+		}
+	}
+	return s.encodeCollectorStatus(ctx, previous)
+}
+
 func (s *TenantStore) putCollectorStatusWithMeta(ctx context.Context, key string, status CollectorStatus, meta ObjectMeta) (ObjectMeta, error) {
 	return s.putCollectorStatusWithPrevious(ctx, key, status, nil, meta)
 }
 
 func (s *TenantStore) putCollectorStatusWithPrevious(ctx context.Context, key string, status CollectorStatus, previous *CollectorStatus, meta ObjectMeta) (ObjectMeta, error) {
-	data, err := marshalParquetCollectorStatus(ctx, status)
+	data, err := s.encodeCollectorStatus(ctx, status)
 	if err != nil {
 		return ObjectMeta{}, err
 	}
@@ -213,7 +261,7 @@ func (s *TenantStore) putCollectorStatusWithPrevious(ctx context.Context, key st
 	if meta.Exists {
 		condition.IfMatch = meta.ETag
 		if previous != nil && !s.coordFencedControlKey(status.TenantID, key) {
-			if prevBytes, encErr := marshalParquetCollectorStatus(ctx, *previous); encErr == nil {
+			if prevBytes, encErr := s.collectorBeforeImage(ctx, key, *previous, meta); encErr == nil {
 				condition = condition.WithBeforeImage(prevBytes, meta)
 			}
 		}
@@ -221,6 +269,28 @@ func (s *TenantStore) putCollectorStatusWithPrevious(ctx context.Context, key st
 		condition.IfNoneMatch = true
 	}
 	return s.putTenantConditionalIfBound(ctx, status.TenantID, key, data, condition)
+}
+
+func applyCollectorUpdates(status *CollectorStatus, tenantID string, updates []ingestCollectorStatusUpdate) bool {
+	changed := false
+	for _, update := range updates {
+		if update.recovering && update.result.Version <= status.LastVersion {
+			// A reader can have migrated a partial history between attempts.
+			// Add only a receipt that was actually missing. Keep the newer
+			// cursor, including when the prior checkpoint CAS response was lost.
+			if !update.alreadyStored {
+				status.AppliedTotal += update.result.Applied
+				status.FailedTotal += update.result.Failed
+				changed = true
+			}
+			continue
+		}
+		if !collectorStatusCoversResult(*status, update.result) {
+			applyCollectorStatusResult(status, tenantID, update.request, update.result, update.started, update.finished)
+			changed = true
+		}
+	}
+	return changed
 }
 
 func applyCollectorStatusResult(status *CollectorStatus, tenantID string, request IngestRequest, result IngestResult, started time.Time, finished time.Time) {
@@ -242,6 +312,12 @@ func firstFailure(result IngestResult) string {
 		return result.Failures[0].Error
 	}
 	return ""
+}
+
+// Only the receipt phase can expose a partial group. Keep this separate
+// from the WAL planning lock so publication hooks can read the prior cursor.
+func (s *TenantStore) lockReceiptPublication(ctx context.Context, tenantID string) (func(), error) {
+	return s.lockTenantContext(ctx, "\x00ingest-metadata:"+tenantID, true)
 }
 
 func (s *TenantStore) lockCollectorStatus(ctx context.Context, tenantID, source, collectorID string) (func(), error) {

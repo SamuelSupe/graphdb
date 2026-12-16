@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 )
 
@@ -11,12 +12,16 @@ func (s *TenantStore) cacheCollectorStatusFromBatches(ctx context.Context, tenan
 	key := s.collectorStatusKey(tenantID, first.Source, first.CollectorID)
 	if status, meta, ok := s.getCachedCollectorStatus(key); ok {
 		for _, update := range updates {
-			applyCollectorStatusResult(&status, tenantID, update.request, update.result, update.started, update.finished)
+			if update.recovering {
+				// A cold reader may have cached a partial receipt set before
+				// recovery. Reconcile the complete cohort exactly once.
+				return s.repairCachedCollectorStatusFromBatches(ctx, tenantID, first)
+			}
 		}
+		applyCollectorUpdates(&status, tenantID, updates)
 		s.setCachedCollectorStatus(key, status, meta)
 		return nil
 	}
-	// All receipts in this update are already visible to the cold scan.
 	// All receipts in this group are already durable. Derive once, including
 	// the entire group, without adding any of the following updates twice.
 	status, err := s.deriveCollectorStatusFromBatches(ctx, tenantID, first.Source, first.CollectorID)
@@ -27,9 +32,9 @@ func (s *TenantStore) cacheCollectorStatusFromBatches(ctx context.Context, tenan
 	return nil
 }
 
-func (s *TenantStore) repairCachedCollectorStatusFromBatches(ctx context.Context, tenantID string, record IngestBatchRecord) error {
-	key := s.collectorStatusKey(tenantID, record.Request.Source, record.Request.CollectorID)
-	status, err := s.deriveCollectorStatusFromBatches(ctx, tenantID, record.Request.Source, record.Request.CollectorID)
+func (s *TenantStore) repairCachedCollectorStatusFromBatches(ctx context.Context, tenantID string, request IngestRequest) error {
+	key := s.collectorStatusKey(tenantID, request.Source, request.CollectorID)
+	status, err := s.deriveCollectorStatusFromBatches(ctx, tenantID, request.Source, request.CollectorID)
 	if err != nil {
 		return err
 	}
@@ -48,27 +53,38 @@ func (s *TenantStore) deriveCollectorStatusFromBatches(ctx context.Context, tena
 		s.Objects,
 		s.ingestBatchPrefix(tenantID, source, collectorID),
 		func(objects []ObjectInfo) error {
-			for _, object := range objects {
-				record, _, err := s.loadIngestRecordWithMeta(
-					ctx, object.Key,
-				)
+			// A cold derivation must inspect every retained receipt, including
+			// failures. Keep at most four decodes in flight and reduce in
+			// constant space. Equal timestamps are common in a WAL cohort.
+			var mu sync.Mutex
+			latestIndex := -1
+			read := func(ctx context.Context, i int) error {
+				record, _, err := s.loadIngestRecordWithMeta(ctx, objects[i].Key)
 				if errors.Is(err, ErrNotFound) {
-					continue
+					return nil
 				}
 				if err != nil {
 					return err
 				}
-				if !collectorStatusRecordMatches(
-					record, tenantID, source, collectorID,
-				) {
-					continue
+				if !collectorStatusRecordMatches(record, tenantID, source, collectorID) {
+					return nil
 				}
+				mu.Lock()
+				defer mu.Unlock()
 				appliedTotal += record.Result.Applied
 				failedTotal += record.Result.Failed
-				if !hasLatest ||
-					collectorStatusRecordAfter(record, latest) {
-					latest = record
-					hasLatest = true
+				if !hasLatest || collectorStatusRecordAfter(record, latest) ||
+					(i < latestIndex && !collectorStatusRecordAfter(latest, record)) {
+					latest, latestIndex, hasLatest = record, i, true
+				}
+				return nil
+			}
+			if s.s3IngestOptimizations && len(objects) > 1 {
+				return runBoundedJobs(ctx, len(objects), 4, read)
+			}
+			for i := range objects {
+				if err := read(ctx, i); err != nil {
+					return err
 				}
 			}
 			return nil

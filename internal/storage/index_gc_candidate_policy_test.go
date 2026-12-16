@@ -163,7 +163,7 @@ func TestIndexCandidateGCDiscardedPolicyCannotRepublishAfterEnable(t *testing.T)
 		t.Fatal(err)
 	}
 	// A diff prepared under the pre-disable policy can finish after re-enable.
-	store.publishIndexGCCandidates(tenant, policy, map[string]struct{}{item.key: {}}, 0, 2)
+	store.publishIndexGCCandidates(tenant, policy, map[string]int64{item.key: 0}, 0, 2)
 	if pending, _ := q.stats(tenant); pending != 0 {
 		t.Fatalf("obsolete publication resurrected %d candidates", pending)
 	}

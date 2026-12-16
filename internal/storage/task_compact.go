@@ -124,7 +124,7 @@ func (s *TenantStore) compactTask(ctx context.Context, task Task) (map[string]an
 		task.TenantID,
 		loaded,
 		snapshotKey,
-		catalog.Key,
+		catalog,
 		dataHash,
 	)
 
@@ -154,9 +154,10 @@ func (s *TenantStore) compactTask(ctx context.Context, task Task) (map[string]an
 func (s *TenantStore) compactTaskSnapshotCatalog(ctx context.Context, task Task, snapshot graph.Snapshot, total int) (ShardedSnapshotCatalog, error) {
 	current := s.taskStateOrLocal(ctx, task)
 	catalogKey := taskCheckpointString(current, "snapshot_catalog_key")
-	if taskActionCompleted(current, "write_snapshot_catalog") && s.snapshotCatalogMatches(ctx, task.TenantID, catalogKey, snapshot.Version) {
+	if taskActionCompleted(current, "write_snapshot_catalog") && catalogKey == s.snapshotCatalogKey(task.TenantID, snapshot.Version) {
 		catalog, err := s.getShardedSnapshotCatalog(ctx, task.TenantID, catalogKey)
-		if err == nil {
+		if err == nil && catalog.Version == snapshot.Version && catalog.Key == catalogKey {
+			catalog.fromExisting = true
 			_ = s.updateTaskActionProgress(ctx, task, "compact_snapshot_catalog_done", 2, total, taskActionUpdate{
 				ID:     "write_snapshot_catalog",
 				Status: "completed",
@@ -242,14 +243,6 @@ func (s *TenantStore) compactTaskSnapshots(ctx context.Context, task Task, snaps
 
 func manifestCompacted(manifest Manifest, version int64) bool {
 	return manifest.Version == version && manifest.SnapshotVersion == version && manifest.SnapshotKey != "" && manifest.SnapshotCatalogKey != "" && len(manifest.CommitKeys) == 0 && len(manifest.CommitSegments) == 0
-}
-
-func (s *TenantStore) snapshotCatalogMatches(ctx context.Context, tenantID string, key string, version int64) bool {
-	if key == "" {
-		return false
-	}
-	catalog, err := s.getShardedSnapshotCatalog(ctx, tenantID, key)
-	return err == nil && catalog.Version == version
 }
 
 func (s *TenantStore) snapshotRecordMatches(ctx context.Context, key string, tenantID string, version int64) bool {

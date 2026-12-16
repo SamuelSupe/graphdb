@@ -106,12 +106,12 @@ func (s *TenantStore) putParquetEntityPageObject(ctx context.Context, key string
 		}
 		data = page.encodedParquet
 	} else {
-		data, err = marshalParquetEntityPage(ctx, page)
+		data, err = encodeParquetEntityPage(ctx, page, &entityEncodingWorkspaces, s.s3IndexOptimizations && len(page.Entities) >= 128)
 		if err != nil {
 			return ObjectMeta{}, err
 		}
 	}
-	meta, err := s.createIndexPage(ctx, key, data)
+	meta, err := s.createIndexPage(ctx, tenantID, key, data)
 	if err == nil {
 		s.recordObjectKeySize(key, int64(len(data)))
 	}
@@ -378,11 +378,25 @@ func appendParquetEntityPageRecord(record arrow.RecordBatch, tenantID string, sh
 }
 
 func marshalParquetEntityPageWithWorkspacePool(ctx context.Context, page EntityPageData, pool *entityEncodingWorkspacePool) ([]byte, error) {
+	return encodeParquetEntityPage(ctx, page, pool, false)
+}
+
+func encodeParquetEntityPage(ctx context.Context, page EntityPageData, pool *entityEncodingWorkspacePool, compact bool) ([]byte, error) {
 	work := pool.get()
 	defer pool.put(work)
 	schema := parquetEntityPageArrowSchema()
 	builder := array.NewRecordBuilder(parquetio.PooledAllocator(), schema)
 	defer builder.Release()
+	if compact {
+		rows := 0
+		for _, entity := range page.Entities {
+			rows += entityPageRowCount(entity)
+			if rows >= 16384 {
+				break
+			}
+		}
+		builder.Reserve(min(rows, 16384))
+	}
 	pageUpdatedAt := parquetio.FormatTime(page.UpdatedAt)
 
 	// Physical shard locality lets min/max statistics skip unrelated row groups.
@@ -469,48 +483,30 @@ func marshalParquetEntityPageWithWorkspacePool(ctx context.Context, page EntityP
 
 	record := builder.NewRecordBatch()
 	defer record.Release()
-	var buf bytes.Buffer
-	writerProps := parquetio.DataWriterProperties(schema)
-	writer, err := pqarrow.NewFileWriter(schema, &buf, writerProps, parquetio.DefaultArrowWriterProperties())
-	if err != nil {
-		return nil, err
-	}
-	defer writer.Close()
-	// Align larger shards while avoiding a wide footer for each tiny shard.
-	// Small packs retain the existing 512-row statistics-pruning granularity.
+	// A tiny row group pays a full footer and 33 column headers. Coalesce
+	// adjacent small shards on S3 while keeping large shards independently
+	// prunable. Keep at most two ordinary groups in a single cold decode.
 	shardRowEnds = append(shardRowEnds, record.NumRows())
 	rowGroupSize := parquetEntityPageRowGroupSize
-	previousEnd := int64(0)
-	for _, end := range shardRowEnds {
-		if end-previousEnd < 512 {
-			shardRowEnds = append(shardRowEnds[:0], record.NumRows())
-			rowGroupSize = 512
-			break
-		}
-		previousEnd = end
-	}
-	start := int64(0)
-	for _, end := range shardRowEnds {
-		for start < end {
-			stop := min(start+rowGroupSize, end)
-			slice := record.NewSlice(start, stop)
-			err := writer.Write(slice)
-			slice.Release()
-			if err != nil {
-				return nil, err
+	if compact && len(shardRowEnds) > 1 {
+		rowGroupSize *= 2
+		shardRowEnds = coalesceShardRows(shardRowEnds, parquetEntityPageRowGroupSize)
+	} else {
+		previousEnd := int64(0)
+		for _, end := range shardRowEnds {
+			if end-previousEnd < 512 {
+				shardRowEnds = append(shardRowEnds[:0], record.NumRows())
+				rowGroupSize = 512
+				break
 			}
-			start = stop
+			previousEnd = end
 		}
 	}
-	if record.NumRows() == 0 {
-		if err := writer.Write(record); err != nil {
-			return nil, err
-		}
+	if compact {
+		props := parquetio.CompactPageProperties(record.NumRows())
+		return writeParquetRecordGroups(ctx, record, props, sharedEntityPageFileSchema, shardRowEnds, rowGroupSize)
 	}
-	if err := writer.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), objectContextErr(ctx)
+	return writeParquetRecordGroups(ctx, record, cachedParquetEntityPageWriterProps, nil, shardRowEnds, rowGroupSize)
 }
 
 func (s *TenantStore) loadValidatedParquetEntityPageObject(ctx context.Context, tenantID string, version int64, spec EntityPageSpec) (EntityPageData, string, bool, error) {
@@ -519,4 +515,20 @@ func (s *TenantStore) loadValidatedParquetEntityPageObject(ctx context.Context, 
 		return EntityPageData{}, etag, ok, err
 	}
 	return copyEntityPage(page), etag, true, nil
+}
+
+// Group neighboring small logical shards into physical row groups. Keep
+// boundaries on whole shards where possible so indexed reads can prune
+// unrelated ranges. Oversized shards are split by the writer.
+func coalesceShardRows(ends []int64, target int64) []int64 {
+	out := ends[:0]
+	var start int64
+	for i, end := range ends {
+		if end-start < target && i+1 < len(ends) && ends[i+1]-start <= target*2 {
+			continue
+		}
+		out = append(out, end)
+		start = end
+	}
+	return out
 }

@@ -12,6 +12,7 @@ service or a local Compose deployment to try the HTTP API.
 | --- | --- |
 | Create a tenant, commit an edge and query its source | [Quickstart](quickstart.md) |
 | Install a binary, connect to S3 or upgrade an earlier 3.x deployment | [Release deployment](release-deployment.md) |
+| Size a deployment for limited S3 request rates and bandwidth | [S3 performance](s3-performance.md) |
 | Inspect runtime status, graph data and tenant tasks | [Management console](../management-ui.md) |
 | Use a client with batch polling and streaming | [Go and Python SDKs](sdk.md) |
 | Look up operations and response fields | [OpenAPI](../openapi.yaml) |

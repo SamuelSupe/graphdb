@@ -803,10 +803,10 @@ func TestPersistedIndexLookupUsesRecordHashesBeforeReadingEntityPage(t *testing.
 	}
 	shard := entityShardID("host:app-01")
 	lookup.pageMu.Lock()
-	pageIndex := lookup.pageIndex[shard]
+	_, loaded := lookup.pageCache[shard]
 	lookup.pageMu.Unlock()
-	if len(pageIndex) != 0 {
-		t.Fatalf("page index entries = %d, want 0 when record hashes are sufficient", len(pageIndex))
+	if loaded {
+		t.Fatalf("field lookup loaded entity shard %s despite sufficient record hashes", shard)
 	}
 }
 

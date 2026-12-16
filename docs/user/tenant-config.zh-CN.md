@@ -255,6 +255,12 @@ curl -sS -X PUT "$WRITER/v1/tenant-config" \
 
 根据字段不同，`0` 通常表示没有配额或关闭阈值。
 
+开启 S3 索引优化且已有完整快照和分片目录时，小文件条件要求的新增提交数取
+以下值中的最小值，包括 100、`small_file_object_threshold`、正数
+`compact_commit_tail_threshold` 的一半和生效的正数背压阈值 `max_commit_tail`
+的一半。除法向下取整。原有对象类条件的 16 个版本下限仍然生效。更低的显式
+提交尾阈值可以直接触发压实。租户配置本身不会被改写。
+
 成功批次回执可通过 `maintenance.ingest_receipt_max_age_seconds` 设置保留时间
 （单位秒，例如 `43200` 表示 12 小时）。省略时继承全局自动清理策略，默认开启并
 保留 `12h`；显式 `0` 关闭该租户回执自动清理，正数覆盖保留期。全局配置

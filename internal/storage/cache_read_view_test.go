@@ -18,7 +18,10 @@ func TestColdWriteLoadProgressesWhileBulkDecodeSaturated(t *testing.T) {
 	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host", Fields: graph.Fields{"name": "original"}}}}, CommitOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	cold := NewTenantStoreWithOptions(files, store.Prefix, TenantStoreOptions{InstanceID: store.InstanceID})
+	objects := newCountingReadStore(files)
+	cold := NewTenantStoreWithOptions(objects, store.Prefix, TenantStoreOptions{InstanceID: store.InstanceID})
+	cache := NewReaderCache(cold, time.Minute)
+	defer cache.Close()
 	defer cold.ShutdownTasks(ctx)
 	ConfigureParquetDecodeMaxConcurrent(2)
 	t.Cleanup(func() { ConfigureParquetDecodeMaxConcurrent(0) })
@@ -32,6 +35,9 @@ func TestColdWriteLoadProgressesWhileBulkDecodeSaturated(t *testing.T) {
 	loaded, err := cold.loadForWriteLocked(loadCtx, "tenant-a")
 	if err != nil {
 		t.Fatalf("cold publication load behind bulk decoder: %v", err)
+	}
+	if reads := exactObjectReads(objects, cold.manifestKey("tenant-a")); reads != 1 {
+		t.Fatalf("cold writer with empty reader cache fetched the manifest %d times", reads)
 	}
 	entity, ok := loaded.Graph.GetEntity("host:a")
 	if !ok || entity.Fields["name"] != "original" || loaded.Manifest.Version != 1 {
@@ -180,6 +186,35 @@ func TestReaderCacheReusesExactWriteCacheForCatchupAndKeepsPublicResultsIsolated
 	}
 	refreshed.Entities.Delete("host:c")
 	assertReaderCacheEntityPresent(t, ctx, cache, store, "host:c", 3)
+}
+
+func TestReaderCacheColdAndRefreshUseOneManifest(t *testing.T) {
+	ctx := context.Background()
+	objects := newCountingReadStore(NewMemoryStore())
+	writer := NewTenantStore(objects, "test")
+	defer writer.ShutdownTasks(ctx)
+	if _, err := writer.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "host:a", Kind: "host"}}}, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	reader := NewTenantStoreWithOptions(objects, "test", TenantStoreOptions{ReadOnly: true})
+	reader.s3IndexOptimizations = true
+	cache := NewReaderCache(reader, time.Minute)
+	defer cache.Close()
+	for _, op := range []string{"miss", "refresh"} {
+		cache.Invalidate("tenant-a")
+		objects.Reset()
+		load := cache.Load
+		if op == "refresh" {
+			load = cache.Refresh
+		}
+		g, m, err := load(ctx, "tenant-a")
+		if err != nil || m.Version != 1 || g == nil || !g.Entities.Has("host:a") {
+			t.Fatalf("%s: version %d, %v", op, m.Version, err)
+		}
+		if n := objects.CountContains(reader.manifestKey("tenant-a")); n != 1 {
+			t.Errorf("%s fetched the manifest %d times", op, n)
+		}
+	}
 }
 
 func TestWriteReusesExactReaderGraphAndPreservesOldView(t *testing.T) {
@@ -479,4 +514,51 @@ func TestLocalWriterLeaseUpdateRevalidatesReadView(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestReadViewSurvivesColdTenantPublications(t *testing.T) {
+	ctx := t.Context()
+	objects := newCountingReadStore(NewMemoryStore())
+	store := NewTenantStore(objects, "test")
+	defer store.StopBackground()
+	store.s3IndexOptimizations = true
+	cache := NewReaderCache(store, time.Minute)
+	defer cache.Close()
+	cache.ConfigureCapacity(1, 1<<20)
+	commit := func(tenant, id string) {
+		t.Helper()
+		if _, err := store.Commit(ctx, tenant, graph.Mutations{
+			UpsertEntities: []graph.Entity{{ID: id, Kind: "host"}},
+		}, CommitOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit("tenant-a", "host:a")
+	assertReaderCacheEntityPresent(t, ctx, cache, store, "host:a", 1)
+	commit("tenant-b", "host:b")
+	commit("tenant-c", "host:c")
+	objects.Reset()
+	if _, manifest, err := cache.LoadAtLeast(ctx, "tenant-a", 1); err != nil || manifest.Version != 1 {
+		t.Fatalf("read active tenant: v%d, %v", manifest.Version, err)
+	}
+	if reads := objects.CountContains(store.manifestKey("tenant-a")); reads != 0 {
+		t.Fatalf("unrelated writes forced %d manifest reads for the active tenant", reads)
+	}
+
+	commit("tenant-a", "host:new")
+	assertReaderCacheEntityPresent(t, ctx, cache, store, "host:new", 2)
+	g, m, err := cache.LoadAtLeast(ctx, "tenant-b", 1)
+	if err != nil || m.Version != 1 {
+		t.Fatalf("admit tenant-b on demand: v%d, %v", m.Version, err)
+	}
+	if _, ok := g.GetEntity("host:b"); !ok {
+		t.Fatal("lost another tenant's committed data")
+	}
+	if _, ok := cache.CachedVersion("tenant-a"); ok {
+		t.Fatal("foreground read did not evict the old entry at capacity")
+	}
+	if !cache.PublishFromWriteCache("tenant-a") {
+		t.Fatal("explicit publication must still be admitted")
+	}
+	assertReaderCacheEntityPresent(t, ctx, cache, store, "host:new", 2)
 }

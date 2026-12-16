@@ -242,8 +242,15 @@ func (s *TenantStore) putTenantConditional(ctx context.Context, tenantID string,
 			return ObjectMeta{}, err
 		}
 	}
+	return s.putTenantAfterFence(ctx, tenantID, key, data, condition, fence, atomicCoordFence)
+}
+
+// putTenantAfterFence consumes the pre-write check for this specific write.
+// The caller must freeze the key and condition before checking ownership.
+func (s *TenantStore) putTenantAfterFence(ctx context.Context, tenantID string, key string, data []byte, condition PutCondition, fence writerFenceRef, atomicCoordFence bool) (ObjectMeta, error) {
 	var previous []byte
 	var previousMeta ObjectMeta
+	var err error
 	needBefore := !atomicCoordFence || (!condition.IfNoneMatch && condition.IfMatch == "")
 	if needBefore {
 		previous, previousMeta, condition, err = s.prepareConditionalBeforeImage(ctx, key, condition)
@@ -502,7 +509,7 @@ func (s *TenantStore) rollbackTenantWrite(ctx context.Context, key string, publi
 	// Never issue an unconditional PutObject rollback when conditional writes are
 	// disabled on the target store: doing so could silently clobber a newer writer's
 	// object after a fence/generation loss.
-	if conditionalWritesDisabledForKey(s.Objects, key) {
+	if published.ETag == "" || conditionalWritesDisabledForKey(s.Objects, key) {
 		return ErrConditionalDeleteUnsupported
 	}
 	condition := PutCondition{IfMatch: published.ETag}

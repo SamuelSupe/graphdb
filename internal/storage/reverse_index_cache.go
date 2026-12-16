@@ -120,11 +120,7 @@ func copyReverseIndexCatalog(
 	if catalog.compilation == nil {
 		catalog.compilation = &reverseCatalogCompilation{}
 	}
-	catalog.EdgeShards = append([]EdgeShard(nil), catalog.EdgeShards...)
-	for i := range catalog.EdgeShards {
-		catalog.EdgeShards[i].Objects =
-			append([]IndexObject(nil), catalog.EdgeShards[i].Objects...)
-	}
+	catalog.EdgeShards = copyEdgeShards(catalog.EdgeShards)
 	return catalog
 }
 

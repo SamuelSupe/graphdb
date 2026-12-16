@@ -202,6 +202,9 @@ func TestIngestDurableBatchDerivedCollectorTotalsMatchHistoryAfterRestart(t *tes
 		}
 		restarted := NewTenantStore(objects, "test")
 		restarted.MaterializeCollectorStatus = false
+		// The cold S3 path decodes a page concurrently. The latest
+		// version must win independently of receipt completion order.
+		restarted.s3IngestOptimizations = true
 		derived, err := restarted.GetCollectorStatus(ctx, tenant, source, collector)
 		if err != nil {
 			t.Fatal(err)
@@ -510,6 +513,12 @@ func TestIngestDurableBatchPublishedHookRunsAfterManifestPublish(t *testing.T) {
 		Published: func() {
 			hookCalls++
 			hookManifest, hookErr = store.CurrentManifest(ctx, "tenant-a")
+			probe, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+			defer cancel()
+			status, err := store.GetCollectorStatus(probe, "tenant-a", "agent", "collector-a")
+			if err != nil || status.AppliedTotal != 0 {
+				t.Errorf("collector before receipt publication: %+v, err=%v", status, err)
+			}
 		},
 	})
 	if err != nil {
@@ -1610,11 +1619,45 @@ func TestPreparedIngestFinalizesAfterTenantDisabled(t *testing.T) {
 }
 
 func TestIngestDurableBatchMetadataRetryDoesNotRepublishManifest(t *testing.T) {
-	objects := &failIngestRecordOnceStore{ObjectStore: NewMemoryStore()}
-	store := NewTenantStore(objects, "test")
+	for _, mode := range []string{"standalone", "grouped", "lost response", "partial migration", "derived", "checkpoint exists", "alias", "collectors"} {
+		t.Run(mode, func(t *testing.T) { testPreparedMetadataRetry(t, mode) })
+	}
+}
+
+func testPreparedMetadataRetry(t *testing.T, mode string) {
+	base := NewMemoryStore()
+	objects := &failIngestRecordOnceStore{ObjectStore: base}
+	var store *TenantStore
+	var afterPut *afterReceiptPutStore
+	switch mode {
+	case "standalone":
+		store = NewTenantStore(objects, "test")
+	case "grouped", "partial migration", "derived", "checkpoint exists", "alias", "collectors":
+		store = newS3IngestTestWriter(t, objects)
+		store.MaterializeCollectorStatus = mode != "derived"
+	case "lost response":
+		afterPut = &afterReceiptPutStore{ObjectStore: base, afterPut: func() error { return context.DeadlineExceeded }}
+		store = newS3IngestTestWriter(t, afterPut)
+	}
 	first := ingestEntityRequest("batch-1", "host:1")
 	second := ingestEntityRequest("batch-2", "host:2")
+	first.Cursor, second.Cursor = "cursor-one", "cursor-two"
+	if mode == "alias" || mode == "collectors" {
+		first.IdempotencyKey, second.IdempotencyKey = "key-first", "key-second"
+	}
+	if mode == "collectors" {
+		second.CollectorID = "collector-b"
+		second.BatchID, second.IdempotencyKey = first.BatchID, first.IdempotencyKey
+	}
+	if mode == "checkpoint exists" {
+		if _, err := store.GetCollectorStatus(t.Context(), "tenant-a", first.Source, first.CollectorID); err != nil {
+			t.Fatal(err)
+		}
+	}
 	objects.failKey = store.ingestBatchKey("tenant-a", first.Source, first.CollectorID, first.BatchID)
+	if afterPut != nil {
+		afterPut.trigger = objects.failKey
+	}
 	entries := []IngestBatchEntry{{Request: first}, {Request: second}}
 	var plans []*IngestPreparedRequest
 	results, err := store.IngestDurableBatchWithHooks(
@@ -1634,6 +1677,21 @@ func TestIngestDurableBatchMetadataRetryDoesNotRepublishManifest(t *testing.T) {
 	if len(plans) != len(entries) || plans[0] == nil || plans[1] == nil {
 		t.Fatalf("prepared plans = %#v", plans)
 	}
+	if mode == "collectors" {
+		for _, r := range []IngestRequest{first, second} {
+			status, meta, err := store.loadCollectorStatusWithMeta(t.Context(), "tenant-a", r.Source, r.CollectorID)
+			if err != nil || (r.CollectorID == first.CollectorID && status.AppliedTotal != 0) ||
+				(r.CollectorID == second.CollectorID && (!meta.Exists || status.AppliedTotal != 1 || status.LastVersion != 2)) {
+				t.Fatalf("partial publication for %s: %+v %v", r.CollectorID, status, err)
+			}
+		}
+	}
+	if mode == "partial migration" || mode == "derived" {
+		partial, err := store.GetCollectorStatus(t.Context(), "tenant-a", first.Source, first.CollectorID)
+		if err != nil || partial.AppliedTotal != 1 || partial.LastVersion != 2 {
+			t.Fatalf("partial checkpoint: %+v %v", partial, err)
+		}
+	}
 	for index := range entries {
 		entries[index].Prepared = plans[index]
 	}
@@ -1651,6 +1709,45 @@ func TestIngestDurableBatchMetadataRetryDoesNotRepublishManifest(t *testing.T) {
 	if manifest.Version != 2 || len(manifest.CommitSegments) != 1 {
 		t.Fatalf("manifest = %#v", manifest)
 	}
+	for i, entry := range entries {
+		r := entry.Request
+		record, err := store.GetIngestBatch(t.Context(), "tenant-a", r.Source, r.CollectorID, r.BatchID)
+		if err != nil || record.Result.Applied != 1 || record.Result.Version != int64(i+1) {
+			t.Fatalf("receipt %d: %+v %v", i, record.Result, err)
+		}
+		if mode == "alias" || mode == "collectors" {
+			key := store.ingestIdempotencyKey("tenant-a", r.Source, r.CollectorID, r.IdempotencyKey)
+			alias, _, err := store.loadIngestRecordWithMeta(t.Context(), key)
+			if err != nil || !ingestRecordSameResult(alias, record) {
+				t.Fatalf("alias %d after repair: %+v %v", i, alias.Result, err)
+			}
+		}
+	}
+	check := func(reader *TenantStore) {
+		t.Helper()
+		if mode == "collectors" {
+			for i, r := range []IngestRequest{first, second} {
+				status, err := reader.GetCollectorStatus(t.Context(), "tenant-a", r.Source, r.CollectorID)
+				if err != nil || status.AppliedTotal != 1 || status.LastCursor != r.Cursor || status.LastVersion != int64(i+1) {
+					t.Fatalf("repaired %s: %+v %v", r.CollectorID, status, err)
+				}
+			}
+			return
+		}
+		status, err := reader.GetCollectorStatus(t.Context(), "tenant-a", first.Source, first.CollectorID)
+		if err != nil || status.AppliedTotal != 2 || status.LastVersion != 2 ||
+			status.LastBatchID != second.BatchID || status.LastCursor != second.Cursor {
+			t.Fatalf("checkpoint after partial retry: %+v %v", status, err)
+		}
+	}
+	check(store)
+	if _, err := store.IngestDurableBatch(t.Context(), "tenant-a", entries); err != nil {
+		t.Fatal(err)
+	}
+	check(store)
+	cold := NewTenantStore(base, "test")
+	cold.MaterializeCollectorStatus = store.MaterializeCollectorStatus
+	check(cold)
 }
 
 func TestIngestDurableBatchReplaysPreparedPlanAfterManifestFailure(t *testing.T) {

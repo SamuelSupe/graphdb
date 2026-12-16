@@ -101,7 +101,7 @@ func (w *IngestWAL) ensureLeaseBeforeMutation() error {
 				err = w.leaseExpiredError()
 			}
 			if err == nil {
-				err = fmt.Errorf("%w: WAL stream lease lost before checkpoint/prune", errIngestWALLeaseLost)
+				err = fmt.Errorf("%w: WAL stream lease lost before mutation", errIngestWALLeaseLost)
 			}
 			w.recordError(err)
 			return err

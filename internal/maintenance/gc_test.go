@@ -340,3 +340,27 @@ func TestGCContinuationRechecksChangedSnapshotRetention(t *testing.T) {
 		t.Fatal("new retention did not finish a fresh pass")
 	}
 }
+
+func TestGCGraceRetryUsesFirstDeadlineUnlessAnotherBlockerExists(t *testing.T) {
+	for _, other := range []bool{false, true} {
+		runner := &Runner{}
+		now := time.Now()
+		if _, ok := runner.claimGC("a", now, time.Hour, gcRetentionPolicy{}); !ok {
+			t.Fatal("not claimed")
+		}
+		runner.markGC("a", now, storage.GCCheckpoint{Paused: true, NextCursor: "next", DeferredFiles: 1, DeferredGrace: 1, GraceRetryAt: now.Add(3 * time.Minute)})
+		remaining := storage.GCCheckpoint{Completed: true, DeferredFiles: 1, DeferredGrace: 1, GraceRetryAt: now.Add(4 * time.Minute)}
+		want := 3 * time.Minute
+		if other {
+			remaining.DeferredFiles++
+			want = maintenanceGCDeferredRetry
+		}
+		runner.markGC("a", now, remaining)
+		if tenant, _, _ := runner.nextGC(now.Add(want - time.Second)); tenant != "" {
+			t.Fatalf("other blocker %t: early retry of %q", other, tenant)
+		}
+		if tenant, _, _ := runner.nextGC(now.Add(want + time.Second)); tenant != "a" {
+			t.Fatalf("other blocker %t: missing retry after %v", other, want)
+		}
+	}
+}

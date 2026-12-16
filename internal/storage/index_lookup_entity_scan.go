@@ -16,7 +16,7 @@ type entityPageVisitSession struct {
 	kind            string
 	stats           *entityPageVisitTraceStats
 	objectRefCounts map[string]int
-	objectBytes     map[string]entityScanObjectBytes
+	objectBytes     map[string]entityPageBytes
 	candidateScans  map[string]parquetEntityCandidateScan
 	resumeID        string
 	skippedRows     int
@@ -30,7 +30,7 @@ func newEntityPageVisitSession(lookup *PersistedIndexLookup, kind string, stats 
 		kind:            kind,
 		stats:           stats,
 		objectRefCounts: map[string]int{},
-		objectBytes:     map[string]entityScanObjectBytes{},
+		objectBytes:     map[string]entityPageBytes{},
 		candidateScans:  map[string]parquetEntityCandidateScan{},
 	}
 	for _, spec := range lookup.Catalog.EntityPages {
@@ -53,7 +53,7 @@ func entityPageVisitSessionFromContext(ctx context.Context) *entityPageVisitSess
 }
 
 func (s *entityPageVisitSession) objectKey(spec EntityPageSpec) string {
-	return firstIndexObjectKey(spec.Objects, "page", s.store.parquetEntityPageVersionKey(s.tenantID, s.version, spec.Shard))
+	return s.store.entityPageObjectKey(s.tenantID, s.version, spec)
 }
 
 func (s *entityPageVisitSession) visitPage(ctx context.Context, spec EntityPageSpec, visit func(EntityPageData) error) (available bool, skipped bool, err error) {
@@ -105,7 +105,9 @@ func (s *entityPageVisitSession) visitPage(ctx context.Context, spec EntityPageS
 		return false, false, nil
 	}
 	if len(loaded.data) == 0 {
-		s.store.putOwnedCachedEntityPage(s.tenantID, s.version, key, spec.ContentHash, spec.SchemaHash, loaded.page, loaded.meta.ETag)
+		loaded.fill.publish(func() {
+			s.store.putOwnedCachedEntityPage(s.tenantID, s.version, key, spec.ContentHash, spec.SchemaHash, loaded.page, loaded.meta.ETag)
+		})
 	}
 	return true, false, visit(loaded.page)
 }
@@ -150,18 +152,16 @@ func (s *entityPageVisitSession) loadAndDecodePage(ctx context.Context, spec Ent
 	}
 	reusePhysicalObject := s.objectRefCounts[key] > 1
 	if object, ok := s.objectBytes[key]; reusePhysicalObject && ok {
-		loaded.data = object.data
-		loaded.meta = object.meta
-		loaded.cached = object.cached
+		loaded.entityPageBytes = object
 		loaded.available = true
 		s.stats.physicalObjectReuses++
 	} else {
-		loaded.data, loaded.meta, loaded.available, loaded.cached, err = s.store.loadParquetEntityPageObjectBytes(ctx, s.tenantID, s.version, spec)
+		loaded.entityPageBytes, loaded.available, err = s.store.loadParquetEntityPageObjectBytes(ctx, s.tenantID, s.version, spec)
 		if err != nil || !loaded.available {
 			return loaded, err
 		}
 		if reusePhysicalObject {
-			s.objectBytes[key] = entityScanObjectBytes{data: loaded.data, meta: loaded.meta, cached: loaded.cached}
+			s.objectBytes[key] = loaded.entityPageBytes
 		}
 		if loaded.cached {
 			s.stats.rawCacheHits++
@@ -212,6 +212,6 @@ func (s *entityPageVisitSession) loadAndDecodePage(ctx context.Context, spec Ent
 		}
 	}
 
-	loaded.page, err = s.store.decodeAndCacheEntityPage(ctx, s.tenantID, s.version, spec, loaded.data, loaded.meta)
+	loaded.page, err = s.store.decodeAndCacheEntityPage(ctx, s.tenantID, s.version, spec, loaded.entityPageBytes)
 	return loaded, err
 }

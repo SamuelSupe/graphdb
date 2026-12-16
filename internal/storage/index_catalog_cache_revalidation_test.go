@@ -8,6 +8,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/query"
 )
 
 type blockingIndexCatalogStore struct {
@@ -178,7 +181,7 @@ func TestScanCatalogReusesDecodedCatalogWithinTTL(t *testing.T) {
 	})
 
 	for range 2 {
-		catalog, indexed, err := store.scanCatalog(ctx, "tenant-a", 1)
+		catalog, indexed, err := store.scanCatalog(ctx, "tenant-a", 1, 1)
 		if err != nil || !indexed || catalog.Version != 1 {
 			t.Fatalf(
 				"scan catalog = %#v, indexed %t, err %v",
@@ -189,6 +192,84 @@ func TestScanCatalogReusesDecodedCatalogWithinTTL(t *testing.T) {
 	if reads := objects.countContains("/indexes/catalog.parquet"); reads != 1 {
 		t.Fatalf("scan catalog reads = %d, want one cached read", reads)
 	}
+	// Only the first miss on a reader revalidates early. A stream of
+	// moving minimums must not cause one GET for every scan.
+	store.ReadOnly = true
+	for version := int64(2); version <= 10; version++ {
+		catalog, indexed, err := store.scanCatalog(ctx, "tenant-a", version, version)
+		if err != nil || !indexed || catalog.Version != 1 {
+			t.Fatalf("lagging index v%d: %v, %v", catalog.Version, indexed, err)
+		}
+	}
+	if reads := objects.countContains("/indexes/catalog.parquet"); reads != 2 {
+		t.Fatalf("lagging catalog reads = %d, want one extra check", reads)
+	}
+}
+
+func TestReadCatalogIsolatedFromCallerChanges(t *testing.T) {
+	const tenant = "tenant-a"
+	ctx := WithQueryReadMemo(context.Background())
+	store := newParquetIndexTenantStore(NewMemoryStore(), "test")
+	store.LifecycleCacheTTL = time.Minute
+	store.WriteIndexRangePages = true
+	store.WriteIndexAdjacencyPages = true
+	m := multiHostIndexMutations()
+	edge := twoHostEdgeMutations()
+	m.UpsertRelationTypes = edge.UpsertRelationTypes
+	m.UpsertEntities = append(m.UpsertEntities, edge.UpsertEntities[0])
+	m.UpsertEdges = edge.UpsertEdges
+	if _, err := store.Commit(ctx, tenant, m, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	built, err := store.RebuildIndexes(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(built.EdgeShards) == 0 || built.EdgeShards[0].AdjacencyRoot == nil {
+		t.Fatal("expected adjacency data")
+	}
+	request := query.Request{Op: "match", Kind: "host", Filters: graph.Fields{"hostname": "app-01"}, Sort: []query.SortSpec{{Field: "hostname"}}}
+	check := func(ctx context.Context) {
+		t.Helper()
+		selected, v, ok := store.SelectQueryRead(ctx, tenant, request, built.Version, built.Version, false)
+		if !ok || v != built.Version {
+			t.Fatalf("query unavailable at v%d", v)
+		}
+		lookup := selected.IndexLookup.(*PersistedIndexLookup)
+		c := lookup.Catalog
+		if c.Indexes[0].Objects[0].Key == "" || c.Indexes[0].TopValues[0].Count != 1 || c.EntityPages[0].Objects[0].Key == "" || c.EdgeShards[0].AdjacencyRoot.Key == "" {
+			t.Fatal("caller changed cached index metadata")
+		}
+		ids, ok, err := lookup.MatchFieldIndex(ctx, "host", "hostname", []any{"app-01"})
+		if err != nil || !ok || len(ids) != 1 || ids[0] != "host:app-01" {
+			t.Fatalf("IDs %v, available %t, err %v", ids, ok, err)
+		}
+	}
+	check(ctx)
+	change := func(c IndexCatalog) {
+		c.Indexes[0].Objects[0].Key = ""
+		c.Indexes[0].TopValues[0].Count = 100
+		c.EntityPages[0].Objects[0].Key = ""
+		c.EdgeShards[0].AdjacencyRoot.Key = ""
+	}
+	c, err := store.QueryCatalog(ctx, tenant, built.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change(c)
+	check(ctx)
+	options, _, ok := store.QueryOptions(ctx, tenant, built.Version, false)
+	if !ok {
+		t.Fatal("no query options")
+	}
+	change(options.IndexLookup.(*PersistedIndexLookup).Catalog)
+	scan, err := store.CurrentScanCatalog(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change(scan)
+	check(ctx)
+	check(WithQueryReadMemo(context.Background()))
 }
 
 func TestIndexCatalogConcurrentMissSharesDecode(t *testing.T) {

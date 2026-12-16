@@ -67,6 +67,10 @@ const (
 )
 
 func marshalParquetIndexCatalog(ctx context.Context, catalog IndexCatalog) ([]byte, error) {
+	return encodeParquetIndexCatalog(ctx, catalog, false)
+}
+
+func encodeParquetIndexCatalog(ctx context.Context, catalog IndexCatalog, compact bool) ([]byte, error) {
 	catalog = normalizeIndexCatalogForParquet(catalog)
 	rows, err := indexCatalogRows(catalog)
 	if err != nil {
@@ -97,7 +101,11 @@ func marshalParquetIndexCatalog(ctx context.Context, catalog IndexCatalog) ([]by
 		schema = cachedParquetIndexCatalogSizedSchema
 	}
 
-	return parquetio.WriteRecordTable(ctx, schema, nil, true, func(builder *array.RecordBuilder) error {
+	var props *parquet.WriterProperties
+	if compact {
+		props = parquetio.CompactNoStatsWriterProperties()
+	}
+	return parquetio.WriteRecordTable(ctx, schema, props, true, func(builder *array.RecordBuilder) error {
 		bLayoutVersion := builder.Field(parquetIndexCatalogColumnLayoutVersion).(*array.Int64Builder)
 		bTenantID := builder.Field(parquetIndexCatalogColumnTenantID).(*array.StringBuilder)
 		bVersion := builder.Field(parquetIndexCatalogColumnVersion).(*array.Int64Builder)

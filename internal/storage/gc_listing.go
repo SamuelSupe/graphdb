@@ -8,6 +8,8 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 )
 
+const gcSnapshotFirstPage = 16
+
 // A GC batch stops at its first missing candidate page. Enumeration runs
 // outside the tenant lock, then the next batch revalidates current roots and
 // pinned readers before deleting anything from that page.
@@ -47,7 +49,11 @@ func (s *TenantStore) prefetchGCListing(ctx context.Context, tenantID string, op
 		after := request.after
 		for {
 			var items []ObjectInfo
-			items, page.next, err = listObjectPage(listCtx, s.Objects, request.prefix, after, request.limit)
+			limit := request.limit
+			if options.remoteCandidates && after == "" && limit > gcSnapshotFirstPage {
+				limit = gcSnapshotFirstPage
+			}
+			items, page.next, err = listObjectPage(listCtx, s.Objects, request.prefix, after, limit)
 			reachedSharded := false
 			for _, item := range items {
 				if strings.HasPrefix(item.Key, request.prefix+"sharded/") {
@@ -77,6 +83,7 @@ func (s *TenantStore) prefetchGCListing(ctx context.Context, tenantID string, op
 					filtered = append(filtered, item)
 				}
 			}
+			clear(page.items[len(filtered):])
 			page.items = filtered
 		}
 	}

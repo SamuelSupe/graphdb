@@ -23,7 +23,17 @@ func (p *rangeScanPrefetch) close() {
 	}
 }
 
-func (p *rangeScanPrefetch) entity(tenant string, version int64, spec EntityPageSpec, n int) error {
+// Prefetch when the scan might need another object, including the extra row
+// used to decide whether there is another page. Counts only guide speculation.
+// A filter or a cursor inside the current object makes its yield uncertain.
+func (p *rangeScanPrefetch) needNext(rows, remaining int, partial bool) bool {
+	return !p.store.s3IndexOptimizations || partial || rows <= remaining
+}
+
+func (p *rangeScanPrefetch) entity(tenant string, version int64, spec EntityPageSpec, n int, next bool) error {
+	if !next {
+		return p.wait()
+	}
 	cached := false
 	if n+1 < len(spec.Objects) {
 		o := spec.Objects[n+1]
@@ -32,12 +42,17 @@ func (p *rangeScanPrefetch) entity(tenant string, version int64, spec EntityPage
 	return p.advance("entity_page", tenant, version, spec.Objects, n, cached)
 }
 
-func (p *rangeScanPrefetch) edge(tenant string, version int64, spec EdgeShard, n int) error {
+func (p *rangeScanPrefetch) edge(tenant string, version int64, spec EdgeShard, n int, next bool) error {
+	if !next {
+		return p.wait()
+	}
 	cached := n+1 < len(spec.Objects) && p.store.edgeLookupCache.has(edgeRangeRowsCacheKey(tenant, version, spec, spec.Objects[n+1]))
 	return p.advance("edge_shard", tenant, version, spec.Objects, n, cached)
 }
 
-func (p *rangeScanPrefetch) advance(kind, tenant string, version int64, objects []IndexObject, n int, decoded bool) error {
+// Always join the read started by the previous iteration, even when this
+// object should finish the scan.
+func (p *rangeScanPrefetch) wait() error {
 	if p.done != nil {
 		select {
 		case <-p.done:
@@ -46,7 +61,11 @@ func (p *rangeScanPrefetch) advance(kind, tenant string, version int64, objects 
 		}
 		p.close()
 	}
-	if err := p.ctx.Err(); err != nil {
+	return p.ctx.Err()
+}
+
+func (p *rangeScanPrefetch) advance(kind, tenant string, version int64, objects []IndexObject, n int, decoded bool) error {
+	if err := p.wait(); err != nil {
 		return err
 	}
 	s := p.store
@@ -63,6 +82,7 @@ func (p *rangeScanPrefetch) advance(kind, tenant string, version int64, objects 
 	if cache.has(key) {
 		return nil
 	}
+	fill := s.indexFills.observe()
 	gen, started := cache.beginPrefetchGeneration(key)
 	if !started {
 		return nil
@@ -80,7 +100,9 @@ func (p *rangeScanPrefetch) advance(kind, tenant string, version int64, objects 
 		defer cancel()
 		data, meta, err := s.Objects.GetWithMeta(ctx, object.Key)
 		if err == nil && ctx.Err() == nil {
-			cache.putIfGeneration(gen, key, cachedIndexObject{data: data, meta: meta, validatedAt: time.Now()})
+			fill.publish(func() {
+				cache.putIfGeneration(gen, key, cachedIndexObject{data: data, meta: meta, validatedAt: time.Now()})
+			})
 		}
 	}()
 	return nil

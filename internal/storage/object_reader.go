@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 	"github.com/apache/arrow-go/v18/parquet"
@@ -64,12 +65,29 @@ type genericReaderOpener interface {
 }
 
 type managedFileReader struct {
+	modified time.Time
 	parquet.ReaderAtSeeker
 	ctx   context.Context
 	etag  string
 	close func() error
 	once  sync.Once
 	err   error
+}
+
+// Only a fresh backend response can supply a modification time. A block
+// cache hit or a reader without metadata requires the usual HEAD for GC.
+func readerLastModified(reader parquet.ReaderAtSeeker) time.Time {
+	if meta, ok := reader.(interface{ ObjectLastModified() time.Time }); ok {
+		return meta.ObjectLastModified()
+	}
+	return time.Time{}
+}
+
+func (r *managedFileReader) ObjectLastModified() time.Time {
+	if !r.modified.IsZero() {
+		return r.modified
+	}
+	return readerLastModified(r.ReaderAtSeeker)
 }
 
 func (r *managedFileReader) ObjectETag() string {
@@ -131,21 +149,29 @@ func hasRandomAccessObjectStore(objects ObjectStore) bool {
 }
 
 func isS3BackedStore(objects ObjectStore) bool {
+	return underlyingS3Store(objects) != nil
+}
+
+func (s *S3Store) optimizeIngest() bool {
+	return s != nil && !s.disableIngestOptimizations && !s.disableConditionalWrites
+}
+
+func underlyingS3Store(objects ObjectStore) *S3Store {
 	for objects != nil {
-		if _, ok := objects.(*S3Store); ok {
-			return true
+		if store, ok := objects.(*S3Store); ok {
+			return store
 		}
 		u, ok := objects.(objectStoreUnwrapper)
 		if !ok {
-			return false
+			return nil
 		}
 		next := u.UnwrapObjectStore()
 		if next == nil || next == objects {
-			return false
+			return nil
 		}
 		objects = next
 	}
-	return false
+	return nil
 }
 
 func openFileReader(ctx context.Context, objects ObjectStore, key string) (fileReader, error) {
@@ -218,6 +244,7 @@ type borrowedParquetSource struct{ fileReader }
 func (borrowedParquetSource) Close() error { return nil }
 
 func (s *TenantStore) loadLocalEntityPage(ctx context.Context, tenantID string, version int64, spec EntityPageSpec, options EntityScanOptions, cursor scanCursor) (loaded loadedEntityScanPage, err error) {
+	loaded.fill = s.indexFills.observe()
 	obj, _ := firstIndexObject(spec.Objects, "page", IndexObject{Key: logicalParquetObjectKey(s.parquetEntityPageVersionKey(tenantID, version, spec.Shard))})
 	key := obj.Key
 	if key == "" {

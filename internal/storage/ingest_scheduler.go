@@ -29,6 +29,8 @@ const walBurstRequests = 12
 
 type ingestTenantQueue struct {
 	burst          bool
+	joinUntil      time.Time
+	waitUntil      time.Time
 	tenantID       string
 	items          []*ingestPending
 	bytes          int64
@@ -36,6 +38,25 @@ type ingestTenantQueue struct {
 	retryAt        time.Time
 	index          int
 	retryNotBefore time.Time
+}
+
+// Keep the first ready time while workers are busy. Resetting it on every
+// admission can starve a continuously full queue behind newer tenants.
+func (q *ingestTenantQueue) expedite(now time.Time) {
+	q.joinUntil, q.waitUntil = time.Time{}, time.Time{}
+	if now.Before(q.deadline) {
+		q.deadline = now
+	}
+	q.deadline = maxDeadline(q.deadline, maxDeadline(q.retryAt, q.retryNotBefore))
+}
+
+// Synchronous waits skip the batching timer. Preserve only the short
+// handoff for acceptances already in progress on this tenant. If there
+// are none, nextQueue dispatches immediately.
+func (q *ingestTenantQueue) expediteWait(now time.Time) {
+	until := q.waitUntil
+	q.expedite(now)
+	q.waitUntil = until
 }
 
 type ingestDeadlineHeap []*ingestTenantQueue
@@ -69,6 +90,18 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 	defer close(s.schedulerOK)
 	defer close(s.readyCh)
 	queues := map[string]*ingestTenantQueue{}
+	burstRequests := walBurstRequests
+	var joinWindow time.Duration
+	// A small, latency-oriented window often contains just a handful of
+	// concurrent writers. Start a full admission window without waiting
+	// another object-store round trip. Keep long bulk intervals unchanged.
+	s3 := s.wal != nil && s.wal.s3IngestOptimizations
+	if s3 && s.config.FlushInterval <= time.Second {
+		burstRequests = 4
+		if s.config.AdaptiveFlush {
+			joinWindow = min(3*s.config.FlushInterval, 350*time.Millisecond)
+		}
+	}
 	// Presence serializes each tenant. The value carries burst mode through
 	// overlapping partial groups until the tenant has no follow-up queue.
 	busy := map[string]bool{}
@@ -110,24 +143,32 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 			}
 			if draining || pending.envelope.Request.FullSync {
 				queue.deadline = time.Now()
+			} else if s3 && s.config.AdaptiveFlush && pending.acceptedSequence > 0 {
+				now := time.Now()
+				queue.waitUntil = now.Add(min(interval, 50*time.Millisecond))
+				if joinWindow > 0 {
+					queue.joinUntil = now.Add(joinWindow)
+					// A slow acceptance may already have consumed the interval.
+					// Give peers released by this PUT a chance to enter admission.
+					queue.deadline = maxDeadline(queue.deadline, now.Add(min(interval/4, 15*time.Millisecond)))
+				}
 			}
 			queues[tenantID] = queue
 			pushOrFix(queue)
 		}
 		queue.items = append(queue.items, pending)
 		queue.bytes += pending.bytes
-		fullBurst := s.config.AdaptiveFlush && len(queue.items) >= walBurstRequests
+		fullBurst := s.config.AdaptiveFlush && len(queue.items) >= burstRequests
 		queue.burst = queue.burst || fullBurst
 		if fullBurst ||
 			len(queue.items) >= s.config.FlushMaxRequests ||
 			queue.bytes >= s.config.FlushMaxBytes ||
 			pending.envelope.Request.FullSync ||
-			pending.flushRequested ||
 			(pending.acceptedLSN <= forceThrough[tenantID] && queue.items[0].retryAttempts == 0) {
-			queue.deadline = maxDeadline(time.Now(), queue.retryNotBefore)
-			if queue.deadline.Before(queue.retryAt) {
-				queue.deadline = queue.retryAt
-			}
+			queue.expedite(time.Now())
+			pushOrFix(queue)
+		} else if pending.flushRequested {
+			queue.expediteWait(time.Now())
 			pushOrFix(queue)
 		}
 	}
@@ -177,14 +218,23 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 		}
 	}
 	nextQueue := func(now time.Time) *ingestTenantQueue {
-		if deadlines.Len() == 0 || deadlines[0].deadline.After(now) {
-			return nil
+		for deadlines.Len() > 0 && !deadlines[0].deadline.After(now) {
+			q := deadlines[0]
+			// A slow PUT can consume the whole interval before admission.
+			// Briefly wait only for an already in-flight peer of this tenant.
+			// No new writer can extend the original cohort deadline.
+			until := maxDeadline(q.joinUntil, q.waitUntil)
+			if !draining && now.Before(until) && s.hasJoiningAcceptance(q.tenantID, len(q.items)) {
+				q.deadline = now.Add(5 * time.Millisecond)
+				if q.deadline.After(until) {
+					q.deadline = until
+				}
+				heap.Fix(&deadlines, 0)
+				continue
+			}
+			return q
 		}
-		return deadlines[0]
-	}
-
-	for _, pending := range recovered {
-		admit(pending)
+		return nil
 	}
 
 	for {
@@ -201,9 +251,23 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 		queue := nextQueue(time.Now())
 		var readyCh chan ingestTenantFlush
 		var flush ingestTenantFlush
+		var dispatchedBytes int64
 		if queue != nil {
 			readyCh = s.readyCh
-			flush = ingestTenantFlush{tenantID: queue.tenantID, items: queue.items}
+			items := queue.items
+			if s3 && len(items) > 1 {
+				s.mu.RLock()
+				if end := s.nextFlushGroupSize(items); end < len(items) {
+					// A retry may append to the worker's slice. Keep the
+					// undispatched suffix exclusively owned by the scheduler.
+					items = items[:end:end]
+					for _, item := range items {
+						dispatchedBytes += item.bytes
+					}
+				}
+				s.mu.RUnlock()
+			}
+			flush = ingestTenantFlush{tenantID: queue.tenantID, items: items}
 		}
 		if draining && len(queues) == 0 && len(busy) == 0 && len(s.enqueueCh) == 0 && len(awaitingAdmission) == 0 {
 			return
@@ -217,7 +281,17 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 		case readyCh <- flush:
 			// Keep completion handling live when the worker queue is full.
 			heap.Pop(&deadlines)
-			delete(queues, queue.tenantID)
+			if len(flush.items) == len(queue.items) {
+				delete(queues, queue.tenantID)
+			} else {
+				// Give already-ready tenants a turn before publishing another
+				// group. Completion will prepend any retries to this suffix.
+				queue.items = queue.items[len(flush.items):]
+				queue.bytes -= dispatchedBytes
+				queue.deadline = time.Now()
+				queue.joinUntil, queue.waitUntil = time.Time{}, time.Time{}
+				queue.retryAt, queue.retryNotBefore = time.Time{}, time.Time{}
+			}
 			busy[queue.tenantID] = queue.burst
 		case pending := <-s.enqueueCh:
 			admit(pending)
@@ -225,11 +299,8 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 			if force.pending != nil {
 				force.pending.flushRequested = true
 				if queue := queues[force.tenantID]; queue != nil && queue.items[0].acceptedLSN <= force.throughLSN {
-					now := time.Now()
-					if queue.deadline.After(now) && !queue.retryAt.After(now) && !queue.retryNotBefore.After(now) {
-						queue.deadline = now
-						pushOrFix(queue)
-					}
+					queue.expediteWait(time.Now())
+					pushOrFix(queue)
 				}
 				continue
 			}
@@ -241,8 +312,8 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 				if force.recovered {
 					queue.retryNotBefore = time.Time{}
 				}
-				queue.deadline = maxDeadline(time.Now(), queue.retryNotBefore)
 				queue.retryAt = time.Time{}
+				queue.expedite(time.Now())
 				pushOrFix(queue)
 			}
 		case completion := <-s.completeCh:
@@ -262,6 +333,7 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 				} else {
 					queue.deadline = retryDeadline
 				}
+				queue.joinUntil, queue.waitUntil = time.Time{}, time.Time{}
 				if _, blocked := findBackpressureReason(completion.retry[0].err, backpressureReasonCommitTailTooLong); blocked && !forced {
 					queue.retryNotBefore = retryDeadline
 				}
@@ -279,11 +351,16 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 				}
 				pushOrFix(queue)
 			} else if queue := queues[completion.tenantID]; queue != nil {
-				if forced {
-					queue.deadline = time.Now()
+				if forced || draining {
 					queue.retryAt = time.Time{}
-				} else if draining {
-					queue.deadline = time.Now()
+					queue.expedite(time.Now())
+				} else if !queue.joinUntil.IsZero() && queue.deadline.Before(time.Now()) {
+					// A partial follow-up waited behind its predecessor. Avoid
+					// permanently splitting a closed group of concurrent clients
+					// into two alternating, smaller publications after a slow PUT.
+					now := time.Now()
+					queue.joinUntil = now.Add(joinWindow)
+					queue.deadline = now.Add(min(s.config.FlushInterval/2, 40*time.Millisecond))
 				}
 				pushOrFix(queue)
 			} else {
@@ -304,6 +381,20 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 			return
 		}
 	}
+}
+
+func (s *IngestService) hasJoiningAcceptance(tenantID string, queued int) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.loadByTenant[tenantID].pending > queued {
+		return true
+	}
+	for _, flight := range s.accepting {
+		if flight.tenantID == tenantID {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *IngestService) runWorker() {

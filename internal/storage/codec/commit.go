@@ -41,6 +41,7 @@ func MarshalCommitNormalized(
 			Commit:      normalized,
 			ContentHash: hash,
 		}},
+		false,
 	)
 	return data, normalized, err
 }

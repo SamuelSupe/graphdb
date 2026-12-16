@@ -13,7 +13,9 @@ The `3.0` branch tracks object-storage releases. Use an explicit 3.x tag and the
 - Queries grouped by creation or update time compare timestamps at nanosecond precision in `having`. Pagination and aggregation now count scanned in-memory index keys against query limits.
 - For large tenants, a slow usage refresh can return the previous sample with `stale: true`. Check `checked_at` before using a sample for capacity planning.
 
-Read the [release notes](release/object-storage.md) and [architecture](docs/architecture.en.md). Before upgrading from an earlier 3.x release, [drain writes and back up the complete deployment](docs/user/release-deployment.md#upgrade-and-recovery). A 2.x data directory requires a separate migration.
+Read the [release notes](release/object-storage.md) and [architecture](docs/architecture.en.md). Before upgrading from an earlier 3.x release, [drain writes and back up the complete deployment](docs/user/release-deployment.md#upgrade-and-recovery). For standalone v2.8.2, follow the [offline migration guide](docs/user/upgrade-2.8.md) using a build of this branch with `upgrade-2.8`.
+
+For a deployment limited by S3 request rate or bandwidth, see [S3 performance and rollout checks](docs/user/s3-performance.md) for this branch.
 
 ## Start
 

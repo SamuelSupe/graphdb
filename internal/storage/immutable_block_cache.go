@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"hash/fnv"
+	"hash/maphash"
 	"os"
 	"path"
 	"path/filepath"
@@ -88,7 +89,7 @@ type immMemShard struct {
 	maxMem  int64
 	maxEnts int
 	bytes   int64
-	entries map[immCacheKey]*immMemEntry
+	entries immutableEntries[immCacheKey, immMemEntry]
 	head    *immMemEntry
 	tail    *immMemEntry
 }
@@ -145,12 +146,14 @@ type ImmutableBlockCache struct {
 	maxItemBytes int64
 	dir          string
 
-	memShards []immMemShard
+	memShards  []immMemShard
+	objectSeed maphash.Seed
+	fills      [1024]cacheEpoch
 
 	// Lock ordering: ALWAYS acquire ioLocks[h] BEFORE diskMu. Never acquire ioLocks while holding diskMu.
 	diskMu      sync.Mutex
 	diskBytes   int64
-	diskEntries map[string]*immDiskEntry
+	diskEntries immutableEntries[string, immDiskEntry]
 	diskLRU     *list.List
 	ioLocks     [64]sync.Mutex
 
@@ -187,8 +190,9 @@ func NewImmutableBlockCache(cfg ImmutableBlockCacheConfig) (*ImmutableBlockCache
 		maxDiskBytes: maxDisk,
 		maxItemBytes: maxItem,
 		dir:          dir,
-		diskEntries:  make(map[string]*immDiskEntry),
-		diskLRU:      list.New(),
+		objectSeed:   maphash.MakeSeed(),
+
+		diskLRU: list.New(),
 	}
 	if maxMem > 0 {
 		// Give each shard room for one maximum-size item without borrowing
@@ -204,10 +208,11 @@ func NewImmutableBlockCache(cfg ImmutableBlockCacheConfig) (*ImmutableBlockCache
 			}
 			c.memShards[i].maxMem = limit
 			c.memShards[i].maxEnts = defaultBlockCacheMaxMemEntries / len(c.memShards)
-			c.memShards[i].entries = make(map[immCacheKey]*immMemEntry)
+			c.memShards[i].entries = newImmutableEntries[immCacheKey, immMemEntry](max(1, c.memShards[i].maxEnts/16))
 		}
 	}
 	if dir != "" {
+		c.diskEntries = newImmutableEntries[string, immDiskEntry](defaultBlockCacheMaxDiskFiles / 64)
 		c.loadDiskIndex()
 	}
 	return c, nil
@@ -263,12 +268,9 @@ func isImmutableDataPlaneKey(key string) bool {
 }
 
 func (c *ImmutableBlockCache) memShard(k immCacheKey) *immMemShard {
-	var h uint64 = 14695981039346656037
+	h := maphash.String(c.objectSeed, k.objectKey)
 	const prime = 1099511628211
 	h = (h ^ uint64(k.kind)) * prime
-	for i := 0; i < len(k.objectKey); i++ {
-		h = (h ^ uint64(k.objectKey[i])) * prime
-	}
 	h = (h ^ uint64(k.a)) * prime
 	h = (h ^ uint64(k.b)) * prime
 	return &c.memShards[h%uint64(len(c.memShards))]
@@ -390,7 +392,12 @@ func readImmDiskHeaderMeta(path string) (objectKey, etag string, payloadSize int
 	if payloadSize < 0 {
 		return "", "", 0, false
 	}
-	return string(metaBuf[etagLen:]), string(metaBuf[:etagLen]), payloadSize, true
+	objectKey = string(metaBuf[etagLen:])
+	k := immCacheKey{kind: immCacheKind(hdr[13]), objectKey: objectKey, a: int64(binary.LittleEndian.Uint64(hdr[14:22])), b: int64(binary.LittleEndian.Uint64(hdr[22:30]))}
+	if !isImmutableDataPlaneKey(objectKey) || immDiskFileID(k) != filepath.Base(path) {
+		return "", "", 0, false
+	}
+	return objectKey, string(metaBuf[:etagLen]), payloadSize, true
 }
 
 func (c *ImmutableBlockCache) loadDiskIndex() {
@@ -422,8 +429,8 @@ func (c *ImmutableBlockCache) loadDiskIndex() {
 			if !strings.HasSuffix(name, ".blk") {
 				continue
 			}
-			if removeLegacy {
-				// Legacy unframed root .blk file from prior version: remove safely so CRC-framed format applies.
+			if removeLegacy || c.diskFilePath(name) != full {
+				// Ignore legacy root files and misplaced duplicates of a framed block.
 				_ = os.Remove(full)
 				continue
 			}
@@ -468,7 +475,7 @@ func (c *ImmutableBlockCache) loadDiskIndex() {
 			payloadSize: it.payloadSize,
 		}
 		e.elem = c.diskLRU.PushFront(e)
-		c.diskEntries[it.id] = e
+		c.diskEntries.add(it.objectKey, it.id, e)
 		c.diskBytes += it.fileSize
 	}
 	evicted := c.evictDiskLocked()
@@ -497,18 +504,6 @@ func (c *ImmutableBlockCache) PutObjectWithETag(key string, data []byte, etag st
 		return
 	}
 	c.put(immCacheKey{kind: immKindObject, objectKey: key}, cleanS3ETag(etag), data)
-}
-
-// Invalidate all ranges even when the page body is not admitted on write.
-// A repair can replace an object at an existing versioned key.
-func (c *ImmutableBlockCache) afterConditionalPut(ctx context.Context, key string, data []byte, etag string) {
-	if c == nil || !isImmutableDataPlaneKey(key) {
-		return
-	}
-	c.InvalidateKey(key)
-	if !isIndexPageWrite(ctx, key) {
-		c.PutObjectWithETag(key, data, etag)
-	}
 }
 
 func (c *ImmutableBlockCache) GetBlock(key string, blockIdx, blockBytes int64) ([]byte, bool) {
@@ -561,10 +556,7 @@ func (c *ImmutableBlockCache) PutTailWithETag(key string, tailStart, size int64,
 // exact object key across both memory and disk tiers (needed on overwrites,
 // conflict rewrites, deletes, restores, and tenant purges).
 func (c *ImmutableBlockCache) InvalidateKey(objectKey string) {
-	if c == nil || objectKey == "" {
-		return
-	}
-	c.invalidateMatch(func(k string) bool { return k == objectKey })
+	c.beginFill(objectKey).replace(nil, "", false)
 }
 
 // InvalidatePrefix evicts all cached entries whose object key begins with prefix
@@ -573,33 +565,44 @@ func (c *ImmutableBlockCache) InvalidatePrefix(prefix string) {
 	if c == nil {
 		return
 	}
-	c.invalidateMatch(func(k string) bool { return prefix == "" || strings.HasPrefix(k, prefix) })
+	// Prefix purges are rare. Lock in a fixed order and advance all
+	// generations so even an uncached object being fetched is covered.
+	for i := range c.fills {
+		c.fills[i].mu.Lock()
+	}
+	c.invalidateMatch("", func(k string) bool { return prefix == "" || strings.HasPrefix(k, prefix) })
+	for i := range c.fills {
+		c.fills[i].version.Add(1)
+		c.fills[i].mu.Unlock()
+	}
 }
 
-func (c *ImmutableBlockCache) invalidateMatch(match func(objectKey string) bool) {
+func (c *ImmutableBlockCache) invalidateMatch(key string, match func(objectKey string) bool) {
 	if c.maxMemBytes > 0 {
 		for i := range c.memShards {
 			sh := &c.memShards[i]
 			sh.mu.Lock()
-			for k, e := range sh.entries {
-				if match(k.objectKey) {
-					sh.removeLocked(e)
-					delete(sh.entries, k)
-					sh.bytes -= int64(len(e.data))
+			for _, entries := range sh.entries.selectBuckets(key) {
+				for k, e := range entries {
+					if match(k.objectKey) {
+						sh.removeLocked(e)
+						sh.entries.remove(k.objectKey, k)
+						sh.bytes -= int64(len(e.data))
+					}
 				}
 			}
 			sh.mu.Unlock()
 		}
 	}
 	if c.dir != "" {
-		var toRemove []string
+		var toRemove []*immDiskEntry
 		c.diskMu.Lock()
-		for id, e := range c.diskEntries {
-			if match(e.objectKey) {
-				c.diskLRU.Remove(e.elem)
-				delete(c.diskEntries, id)
-				c.diskBytes -= e.fileSize
-				toRemove = append(toRemove, id)
+		for _, entries := range c.diskEntries.selectBuckets(key) {
+			for _, e := range entries {
+				if match(e.objectKey) {
+					c.removeDiskEntryLocked(e)
+					toRemove = append(toRemove, e)
+				}
 			}
 		}
 		c.diskMu.Unlock()
@@ -611,7 +614,7 @@ func (c *ImmutableBlockCache) get(k immCacheKey) ([]byte, string, bool) {
 	if c.maxMemBytes > 0 {
 		sh := c.memShard(k)
 		sh.mu.Lock()
-		if e, ok := sh.entries[k]; ok {
+		if e := sh.entries.get(k.objectKey, k); e != nil {
 			sh.moveToFrontLocked(e)
 			out := e.data
 			etag := e.etag
@@ -626,19 +629,18 @@ func (c *ImmutableBlockCache) get(k immCacheKey) ([]byte, string, bool) {
 		id := immDiskFileID(k)
 		// Fast negative check before any filesystem syscall.
 		c.diskMu.Lock()
-		_, indexed := c.diskEntries[id]
+		indexed := c.diskEntries.get(k.objectKey, id) != nil
 		c.diskMu.Unlock()
 		if indexed {
+			fill := c.beginFill(k.objectKey)
 			lock := c.ioLock(id)
 			lock.Lock()
 			fullPath := c.diskFilePath(id)
 			raw, err := os.ReadFile(fullPath)
 			if err != nil {
 				c.diskMu.Lock()
-				if e, ok := c.diskEntries[id]; ok {
-					c.diskLRU.Remove(e.elem)
-					delete(c.diskEntries, id)
-					c.diskBytes -= e.fileSize
+				if e := c.diskEntries.get(k.objectKey, id); e != nil {
+					c.removeDiskEntryLocked(e)
 				}
 				c.diskMu.Unlock()
 				lock.Unlock()
@@ -650,10 +652,8 @@ func (c *ImmutableBlockCache) get(k immCacheKey) ([]byte, string, bool) {
 				// Corrupt/bitrot/hash-collision file: remove safely under ioLock -> diskMu.
 				_ = os.Remove(fullPath)
 				c.diskMu.Lock()
-				if e, exists := c.diskEntries[id]; exists {
-					c.diskLRU.Remove(e.elem)
-					delete(c.diskEntries, id)
-					c.diskBytes -= e.fileSize
+				if e := c.diskEntries.get(k.objectKey, id); e != nil {
+					c.removeDiskEntryLocked(e)
 				}
 				c.diskMu.Unlock()
 				lock.Unlock()
@@ -661,15 +661,20 @@ func (c *ImmutableBlockCache) get(k immCacheKey) ([]byte, string, bool) {
 				return nil, "", false
 			}
 			c.diskMu.Lock()
-			if e, exists := c.diskEntries[id]; exists {
-				c.diskLRU.MoveToFront(e.elem)
+			e := c.diskEntries.get(k.objectKey, id)
+			if e == nil {
+				c.diskMu.Unlock()
+				lock.Unlock()
+				c.misses.Add(1)
+				return nil, "", false
 			}
+			c.diskLRU.MoveToFront(e.elem)
 			c.diskMu.Unlock()
 			lock.Unlock()
 
 			// Copy payload out of framed buffer so we don't pin header slack in RAM.
 			owned := immutableCopy(payload)
-			c.putMemOwned(k, etag, owned)
+			fill.publish(func() { c.putMemOwned(k, etag, owned) })
 			c.diskHits.Add(1)
 			c.bytesServed.Add(uint64(len(owned)))
 			return owned, etag, true
@@ -706,27 +711,25 @@ func (c *ImmutableBlockCache) putMemOwned(k immCacheKey, etag string, owned []by
 	}
 	sh := c.memShard(k)
 	sh.mu.Lock()
-	if existing, ok := sh.entries[k]; ok {
+	if existing := sh.entries.get(k.objectKey, k); existing != nil {
 		sh.bytes -= int64(len(existing.data))
 		existing.data = owned
-		if etag != "" {
-			existing.etag = etag
-		}
+		existing.etag = etag
 		sh.bytes += int64(len(owned))
 		sh.moveToFrontLocked(existing)
 	} else {
 		e := &immMemEntry{key: k, data: owned, etag: etag}
 		sh.pushFrontLocked(e)
-		sh.entries[k] = e
+		sh.entries.add(k.objectKey, k, e)
 		sh.bytes += int64(len(owned))
 	}
-	for sh.bytes > sh.maxMem || len(sh.entries) > sh.maxEnts {
+	for sh.bytes > sh.maxMem || sh.entries.count > sh.maxEnts {
 		ev := sh.tail
 		if ev == nil {
 			break
 		}
 		sh.removeLocked(ev)
-		delete(sh.entries, ev.key)
+		sh.entries.remove(ev.key.objectKey, ev.key)
 		sh.bytes -= int64(len(ev.data))
 		c.evictions.Add(1)
 	}
@@ -737,7 +740,7 @@ func (c *ImmutableBlockCache) putDisk(k immCacheKey, etag string, data []byte) {
 	id := immDiskFileID(k)
 	// Fast skip when already persisted on disk with matching ETag and payload size.
 	c.diskMu.Lock()
-	if existing, ok := c.diskEntries[id]; ok && existing.objectKey == k.objectKey && existing.payloadSize == int64(len(data)) && (etag == "" || existing.etag == etag) {
+	if existing := c.diskEntries.get(k.objectKey, id); existing != nil && existing.objectKey == k.objectKey && existing.payloadSize == int64(len(data)) && etag != "" && existing.etag == etag {
 		c.diskLRU.MoveToFront(existing.elem)
 		c.diskMu.Unlock()
 		return
@@ -773,12 +776,10 @@ func (c *ImmutableBlockCache) putDisk(k immCacheKey, etag string, data []byte) {
 	fileSize := int64(len(framed))
 	payloadSize := int64(len(data))
 	c.diskMu.Lock()
-	if existing, ok := c.diskEntries[id]; ok {
+	if existing := c.diskEntries.get(k.objectKey, id); existing != nil {
 		c.diskBytes -= existing.fileSize
 		existing.objectKey = k.objectKey
-		if etag != "" {
-			existing.etag = etag
-		}
+		existing.etag = etag
 		existing.fileSize = fileSize
 		existing.payloadSize = payloadSize
 		c.diskBytes += fileSize
@@ -792,7 +793,7 @@ func (c *ImmutableBlockCache) putDisk(k immCacheKey, etag string, data []byte) {
 			payloadSize: payloadSize,
 		}
 		e.elem = c.diskLRU.PushFront(e)
-		c.diskEntries[id] = e
+		c.diskEntries.add(k.objectKey, id, e)
 		c.diskBytes += fileSize
 	}
 	evicted := c.evictDiskLocked()
@@ -802,12 +803,19 @@ func (c *ImmutableBlockCache) putDisk(k immCacheKey, etag string, data []byte) {
 	c.removeEvictedDiskFiles(evicted)
 }
 
-func (c *ImmutableBlockCache) removeEvictedDiskFiles(evicted []string) {
-	for _, evID := range evicted {
+func (c *ImmutableBlockCache) removeDiskEntryLocked(e *immDiskEntry) {
+	c.diskLRU.Remove(e.elem)
+	c.diskEntries.remove(e.objectKey, e.fileID)
+	c.diskBytes -= e.fileSize
+}
+
+func (c *ImmutableBlockCache) removeEvictedDiskFiles(evicted []*immDiskEntry) {
+	for _, entry := range evicted {
+		evID := entry.fileID
 		evLock := c.ioLock(evID)
 		evLock.Lock()
 		c.diskMu.Lock()
-		_, stillPresent := c.diskEntries[evID]
+		stillPresent := c.diskEntries.get(entry.objectKey, evID) != nil
 		c.diskMu.Unlock()
 		if !stillPresent {
 			_ = os.Remove(c.diskFilePath(evID))
@@ -816,21 +824,19 @@ func (c *ImmutableBlockCache) removeEvictedDiskFiles(evicted []string) {
 	}
 }
 
-func (c *ImmutableBlockCache) evictDiskLocked() []string {
+func (c *ImmutableBlockCache) evictDiskLocked() []*immDiskEntry {
 	if c.maxDiskBytes <= 0 {
 		return nil
 	}
-	var evicted []string
-	for (c.diskBytes > c.maxDiskBytes || len(c.diskEntries) > defaultBlockCacheMaxDiskFiles) && c.diskLRU.Len() > 0 {
+	var evicted []*immDiskEntry
+	for (c.diskBytes > c.maxDiskBytes || c.diskEntries.count > defaultBlockCacheMaxDiskFiles) && c.diskLRU.Len() > 0 {
 		back := c.diskLRU.Back()
 		if back == nil {
 			break
 		}
 		ev := back.Value.(*immDiskEntry)
-		c.diskLRU.Remove(back)
-		delete(c.diskEntries, ev.fileID)
-		c.diskBytes -= ev.fileSize
-		evicted = append(evicted, ev.fileID)
+		c.removeDiskEntryLocked(ev)
+		evicted = append(evicted, ev)
 		c.evictions.Add(1)
 	}
 	return evicted
@@ -847,12 +853,12 @@ func (c *ImmutableBlockCache) Stats() ImmutableBlockCacheStats {
 			sh := &c.memShards[i]
 			sh.mu.Lock()
 			memBytes += sh.bytes
-			memEntries += len(sh.entries)
+			memEntries += sh.entries.count
 			sh.mu.Unlock()
 		}
 	}
 	c.diskMu.Lock()
-	diskBytes, diskEntries := c.diskBytes, len(c.diskEntries)
+	diskBytes, diskEntries := c.diskBytes, c.diskEntries.count
 	c.diskMu.Unlock()
 	return ImmutableBlockCacheStats{
 		MemHits:     c.memHits.Load(),
@@ -883,20 +889,22 @@ func NewImmutableCacheObjectStore(inner ObjectStore, cache *ImmutableBlockCache)
 func (s *ImmutableCacheObjectStore) UnwrapObjectStore() ObjectStore { return s.Inner }
 
 func (s *ImmutableCacheObjectStore) Put(ctx context.Context, key string, data []byte) error {
+	fill := s.Cache.beginFill(key)
 	if err := s.Inner.Put(ctx, key, data); err != nil {
+		s.Cache.InvalidateKey(key)
 		return err
 	}
-	if s.Cache != nil && isImmutableDataPlaneKey(key) {
-		s.Cache.InvalidateKey(key)
-		s.Cache.PutObject(key, data)
-	}
+	fill.replace(data, "", true)
 	return nil
 }
 
 func (s *ImmutableCacheObjectStore) PutConditional(ctx context.Context, key string, data []byte, condition PutCondition) (ObjectMeta, error) {
+	fill := s.Cache.beginFill(key)
 	meta, err := s.Inner.PutConditional(ctx, key, data, condition)
 	if err == nil {
-		s.Cache.afterConditionalPut(ctx, key, data, meta.ETag)
+		fill.afterConditionalPut(ctx, data, meta.ETag)
+	} else {
+		s.Cache.InvalidateKey(key)
 	}
 	return meta, err
 }
@@ -910,9 +918,10 @@ func (s *ImmutableCacheObjectStore) Get(ctx context.Context, key string) ([]byte
 			return data, nil
 		}
 	}
+	fill := s.Cache.beginFill(key)
 	data, meta, err := s.Inner.GetWithMeta(ctx, key)
-	if err == nil && s.Cache != nil && isImmutableDataPlaneKey(key) {
-		s.Cache.PutObjectWithETag(key, data, meta.ETag)
+	if err == nil {
+		fill.object(data, meta.ETag)
 	}
 	return data, err
 }
@@ -926,9 +935,10 @@ func (s *ImmutableCacheObjectStore) GetWithMeta(ctx context.Context, key string)
 			return data, ObjectMeta{Key: key, ETag: etag, Exists: true}, nil
 		}
 	}
+	fill := s.Cache.beginFill(key)
 	data, meta, err := s.Inner.GetWithMeta(ctx, key)
-	if err == nil && s.Cache != nil && isImmutableDataPlaneKey(key) {
-		s.Cache.PutObjectWithETag(key, data, meta.ETag)
+	if err == nil {
+		fill.object(data, meta.ETag)
 	}
 	return data, meta, err
 }
@@ -951,9 +961,7 @@ func (s *ImmutableCacheObjectStore) ListPage(ctx context.Context, prefix, after 
 
 func (s *ImmutableCacheObjectStore) Delete(ctx context.Context, key string) error {
 	err := s.Inner.Delete(ctx, key)
-	if s.Cache != nil && (err == nil || err == ErrNotFound) {
-		s.Cache.InvalidateKey(key)
-	}
+	s.Cache.InvalidateKey(key)
 	return err
 }
 
@@ -965,9 +973,7 @@ func (s *ImmutableCacheObjectStore) DeleteConditional(ctx context.Context, key s
 		return ErrConditionalDeleteUnsupported
 	}
 	err := cd.DeleteConditional(ctx, key, condition)
-	if s.Cache != nil && err == nil {
-		s.Cache.InvalidateKey(key)
-	}
+	s.Cache.InvalidateKey(key)
 	return err
 }
 

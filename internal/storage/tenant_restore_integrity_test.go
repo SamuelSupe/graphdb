@@ -6,9 +6,85 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	coordengine "github.com/SamuelSupe/graphdb/v3/internal/coord/engine"
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
+
+func TestCoordinatedRestoreIgnoresOnlyTaskArchives(t *testing.T) {
+	ctx := t.Context()
+	engine, err := coordengine.Open(coordengine.Config{Storage: coordengine.StorageMemory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { engine.Close() })
+	blobs := newStrictZeroCASS3Server(t, "graphdb-restore")
+	store, coordinated := newCoordinatedTestStore(t, blobs, engine, "prod", "writer", 30*time.Second, 0)
+	key := seedLocalRestoreBackup(t, store)
+	restore := func(tenant string, dryRun bool) Task {
+		t.Helper()
+		task, err := store.StartTask(ctx, tenant, TaskTypeTenantRestore, map[string]any{
+			"backup_key": key, "required_source_tenant": "source", "dry_run": dryRun,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return waitForTask(t, ctx, store, tenant, task.ID)
+	}
+	if dry := restore("target", true); dry.Result["target_exists"] == true {
+		t.Fatal("dry-run detected its own task as existing tenant data")
+	}
+	if err := coordinated.archiver.Enqueue(ctx, store.tenantConfigKey("archived"), []byte("saved"), 1, false); err != nil {
+		t.Fatal(err)
+	}
+	// Even if the archiver lagged behind the dry-run, its records are now visible.
+	if err := coordinated.FlushArchive(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if dry := restore("archived", true); dry.Result["target_exists"] != true {
+		t.Fatal("dry-run missed the only surviving tenant configuration archive")
+	}
+	restored := restore("target", false)
+	assertTaskActionCompleted(t, restored, "verify_restore")
+	if dry := restore("target", true); dry.Result["target_exists"] != true {
+		t.Fatal("dry-run failed to detect the restored tenant")
+	}
+}
+
+func TestRestoreEmptyTenantRebuildsVersionZeroCatalog(t *testing.T) {
+	ctx := t.Context()
+	objects := NewMemoryStore()
+	store := NewTenantStore(objects, "test")
+	defer store.ShutdownTasks(ctx)
+	if _, err := store.CreateTenant(ctx, "source", TenantCreateOptions{Name: "Empty"}); err != nil {
+		t.Fatal(err)
+	}
+	backup, err := store.StartTask(ctx, "source", TaskTypeTenantBackup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup = waitForTask(t, ctx, store, "source", backup.ID)
+	restore, err := store.StartTask(ctx, "target", TaskTypeTenantRestore, map[string]any{
+		"backup_key": backup.Result["backup_manifest_key"], "required_source_tenant": "source",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	restore = waitForTask(t, ctx, store, "target", restore.ID)
+	assertTaskActionCompleted(t, restore, "verify_restore")
+	cold := NewTenantStore(objects, "test")
+	health, err := cold.IndexHealth(ctx, "target")
+	if err != nil || health.Status != "ready" || health.CatalogVersion != 0 {
+		t.Fatalf("restored index health = %+v, err = %v", health, err)
+	}
+	manifest, err := store.Commit(ctx, "target", graph.Mutations{
+		UpsertEntities: []graph.Entity{{ID: "host:one", Kind: "host"}},
+	}, CommitOptions{})
+	if err != nil || manifest.Version != 1 {
+		t.Fatalf("first commit version = %d, err = %v", manifest.Version, err)
+	}
+}
 
 func TestRestoreRequiresExplicitSourceForCrossTenantBackup(t *testing.T) {
 	ctx := context.Background()

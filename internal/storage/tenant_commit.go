@@ -15,6 +15,8 @@ import (
 
 type commitIndexUpdate struct {
 	walDrain           <-chan struct{}
+	mergeDeadline      time.Time
+	mergeReady         chan struct{}
 	walTarget          bool
 	maintenanceDone    <-chan struct{}
 	before             *graph.Graph
@@ -158,6 +160,11 @@ func (s *TenantStore) runCommitIndexUpdate(ctx context.Context, tenantID string,
 		}
 		endStorageSpan(waitSpan, nil)
 		s.recordMaintenance("index_wait_previous", started)
+	}
+	if work.mergeReady != nil {
+		if err := work.waitForIndexBatch(ctx); err != nil {
+			return err
+		}
 	}
 	s.indexUpdateMu.Lock()
 	coalesceAdmission := !work.deferred && work.reservation == nil && s.pendingIngestIndexes[tenantID] == work && ctx.Value(maintenanceBudgetKey{}) != s

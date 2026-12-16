@@ -23,6 +23,7 @@ type indexCandidateTestStore struct {
 	failDeleteOnce atomic.Bool
 	catalogKey     string
 	beforeDelete   func(context.Context, string) error
+	deleteBatch    func(context.Context, []string) error
 }
 
 func (s *indexCandidateTestStore) UnwrapObjectStore() ObjectStore { return s.MemoryStore }
@@ -48,6 +49,13 @@ func (s *indexCandidateTestStore) PutConditional(ctx context.Context, key string
 		return ObjectMeta{}, ErrConflict
 	}
 	return s.MemoryStore.PutConditional(ctx, key, data, condition)
+}
+
+func (s *indexCandidateTestStore) DeleteBatch(ctx context.Context, keys []string) error {
+	if s.deleteBatch != nil {
+		return s.deleteBatch(ctx, keys)
+	}
+	return s.MemoryStore.DeleteBatch(ctx, keys)
 }
 
 func (s *indexCandidateTestStore) Delete(ctx context.Context, key string) error {
@@ -217,6 +225,45 @@ func testIndexCandidateGCHeartbeatPublication(t *testing.T, previousFlat bool) {
 	ids, ok, err := lookup.MatchFieldIndex(ctx, "host", "last_report_at", []any{float64(2)})
 	if err != nil || !ok || !reflect.DeepEqual(ids, []string{"host:heartbeat"}) {
 		t.Fatalf("current heartbeat index no longer readable: ids=%v ok=%v err=%v", ids, ok, err)
+	}
+}
+
+func TestS3IndexCandidateGraceDoesNotPollReaderDirectory(t *testing.T) {
+	ctx, store, objects, previous := indexCandidateFixture(t)
+	store.s3IndexOptimizations = true
+	store.GCGracePeriod = 4 * time.Second
+	current := indexCandidateHeartbeat(t, ctx, store, 2)
+	keys := indexCandidateReplacedKeys(t, store, previous, current)
+	options := GCOptions{ReaderMaxAge: time.Minute}
+	now := time.Now()
+	run := func() (IndexCandidateGCReport, error) {
+		return store.runIndexCandidateGC(WithMutationTime(ctx, now), "tenant-a", options, func() time.Time { return now })
+	}
+	checkDeferred := func() {
+		t.Helper()
+		objects.denyList.Store(true)
+		defer objects.denyList.Store(false)
+		report, err := run()
+		if err != nil || report.Ready || report.Deferred < len(keys) || !report.NextRetryAt.After(now) || objects.listCalls.Load() != 0 {
+			t.Fatalf("expected an idle queue until grace expires: %+v, err=%v", report, err)
+		}
+	}
+	checkDeferred()
+	now = now.Add(store.GCGracePeriod + 2*time.Second)
+	// The first eligible sweep establishes the actual unreferenced time.
+	// This cannot delete anything yet and needs no reader LIST.
+	objects.denyList.Store(true)
+	report, err := run()
+	objects.denyList.Store(false)
+	if err != nil || report.DeletedIndexObjects != 0 || report.Pending < len(keys) || objects.listCalls.Load() != 0 {
+		t.Fatalf("first observation must retain retired keys: %+v, err=%v", report, err)
+	}
+	now = now.Add(3 * time.Second)
+	checkDeferred()
+	now = now.Add(store.GCGracePeriod)
+	report, err = run()
+	if err != nil || report.DeletedIndexObjects < len(keys) || report.Pending != 0 {
+		t.Fatalf("eligible objects not reclaimed: %+v, err=%v", report, err)
 	}
 }
 
@@ -596,5 +643,124 @@ func BenchmarkIndexCandidateEnqueueLargeCatalog(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestS3CandidateChecksModificationTimeFromValidatedRead(t *testing.T) {
+	ctx, fixture, files, previous := indexCandidateFixture(t)
+	current := indexCandidateHeartbeat(t, ctx, fixture, 2)
+	key := indexCandidateReplacedKeys(t, fixture, previous, current)[0]
+	data, err := files.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const grace = time.Minute
+	for _, mode := range []string{"inline", "range", "cached"} {
+		t.Run(mode, func(t *testing.T) {
+			srv := newFakeS3Server(t, "graphdb-candidate", false)
+			if err := srv.newStore(t).Put(ctx, key, data); err != nil {
+				t.Fatal(err)
+			}
+			backend := srv.newStore(t, func(cfg *S3Config) {
+				if mode == "range" {
+					cfg.MaxInlineObjectBytes = 1
+				} else if mode == "cached" {
+					cache, err := NewImmutableBlockCache(ImmutableBlockCacheConfig{MaxMemBytes: 1 << 20})
+					if err != nil {
+						t.Fatal(err)
+					}
+					cfg.BlockCache = cache
+				}
+			})
+			if mode == "cached" {
+				if _, err := backend.Get(ctx, key); err != nil {
+					t.Fatal(err)
+				}
+			}
+			store := NewTenantStore(NewMeteredObjectStore(backend, nil, nil), "test")
+			defer store.StopBackground()
+			store.s3IndexOptimizations = true
+			now := time.Now().UTC()
+			old := now.Add(-2 * grace)
+			store.gcRetirementDeadline(key, time.Time{}, old, grace, false)
+			for _, expired := range []bool{false, true} {
+				at := now
+				if expired {
+					at = now.Add(2 * grace)
+				}
+				srv.resetCounters()
+				item := indexGCDisposition{candidate: indexGCCandidate{key: key, objectSize: int64(len(data)), retiredAt: old}}
+				cp := newGCCheckpointRunner(GCOptions{remoteCandidates: true, MinObjectAge: grace})
+				remove, err := store.prepareIndexCandidate(WithMutationTime(ctx, at), "tenant-a", &item, current, nil, cp)
+				if err != nil || remove || item.readyToDelete != expired || (!expired && !item.notBefore.After(now)) {
+					t.Fatalf("expired=%t ready=%t retry=%v remove=%t err=%v", expired, item.readyToDelete, item.notBefore, remove, err)
+				}
+				if mode == "cached" {
+					if h := srv.headRequests.Load(); h != 1 {
+						t.Fatalf("cached page lacks modification time, expected one HEAD, got %d", h)
+					}
+				} else if h, g := srv.headRequests.Load(), srv.rangeRequests.Load(); h != 0 || g != 1 {
+					t.Fatalf("expected validation and age check to share one GET, got HEAD=%d range=%d", h, g)
+				}
+			}
+		})
+	}
+}
+
+func TestS3IndexCandidateWaveChecksReadersBeforeDeleting(t *testing.T) {
+	ctx, store, objects, previous := indexCandidateFixture(t)
+	store.s3IndexOptimizations = true
+	current := indexCandidateHeartbeat(t, ctx, store, 2)
+	keys := indexCandidateReplacedKeys(t, store, previous, current)
+	if len(keys) < 2 {
+		t.Fatal("need multiple candidates")
+	}
+	options := GCOptions{ReaderMaxAge: time.Minute}
+	objects.denyList.Store(true)
+	report, err := store.RunIndexCandidateGC(ctx, "tenant-a", options)
+	if err == nil || report.DeletedIndexObjects != 0 || objects.listCalls.Load() != 1 || report.Pending < len(keys) {
+		t.Fatalf("incomplete reader scan must fail the entire wave once: %+v, %v, calls=%d", report, err, objects.listCalls.Load())
+	}
+	objects.denyList.Store(false)
+	if _, err := store.PutReaderHeartbeat(ctx, "tenant-a", ReaderHeartbeat{ReaderID: "reader", VisibleVersion: previous.Version, ManifestVersion: current.Version, LastSeenAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	report, err = store.RunIndexCandidateGC(ctx, "tenant-a", options)
+	if err != nil || report.ReaderWatermarkVersion != previous.Version || report.DeletedIndexObjects != 0 || report.Pending < len(keys) || report.RetryAfter <= 0 {
+		t.Fatalf("lagging reader lost protection: %+v %v", report, err)
+	}
+	for _, key := range keys {
+		if _, err := objects.Get(ctx, key); err != nil {
+			t.Fatalf("reader lost %s: %v", key, err)
+		}
+	}
+}
+
+func TestS3IndexCandidatePartialDeleteRetriesWithoutDroppingLivePages(t *testing.T) {
+	ctx, store, objects, previous := indexCandidateFixture(t)
+	store.s3IndexOptimizations = true
+	current := indexCandidateHeartbeat(t, ctx, store, 2)
+	keys := indexCandidateReplacedKeys(t, store, previous, current)
+	kept := indexCandidatePublishedKeys(t, ctx, store, current)
+	partial := &partialGCDeleteStore{MemoryStore: objects.MemoryStore, rejectOne: true}
+	objects.deleteBatch = partial.DeleteBatch
+	options := GCOptions{ReaderMaxAge: time.Minute}
+	first, err := store.RunIndexCandidateGC(ctx, "tenant-a", options)
+	if !errors.Is(err, ErrObjectStoreUnavailable) || first.Pending < len(keys) || first.DeletedIndexObjects != 0 || len(partial.waves) != 1 {
+		t.Fatalf("partial response acknowledged or lost candidates: %+v, %v", first, err)
+	}
+	second, err := store.RunIndexCandidateGC(ctx, "tenant-a", options)
+	if err != nil || second.Pending != 0 {
+		t.Fatalf("retry: %+v, %v", second, err)
+	}
+	for _, key := range keys {
+		if _, err := objects.Get(ctx, key); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("obsolete %s: %v", key, err)
+		}
+	}
+	for key := range kept {
+		if _, err := objects.Get(ctx, key); err != nil {
+			t.Fatalf("lost current %s: %v", key, err)
+		}
 	}
 }

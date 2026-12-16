@@ -17,8 +17,15 @@ import (
 const hexDigits = "0123456789abcdef"
 
 type fastJSONEncoder struct {
-	buf     []byte
-	keysBuf []string
+	buf      []byte
+	keysBuf  []string
+	keyCount int
+	// Field provenance, sources and entities often repeat the same timestamp
+	// and score. Keep only their last formatted values for this response.
+	lastTime  time.Time
+	timeJSON  []byte
+	lastFloat uint64
+	floatJSON []byte
 }
 
 var fastJSONPool = sync.Pool{
@@ -49,6 +56,10 @@ func putFastJSONEncoder(enc *fastJSONEncoder) {
 		} else {
 			enc.keysBuf = nil
 		}
+		enc.keyCount = 0
+		enc.lastTime = time.Time{}
+		enc.timeJSON = enc.timeJSON[:0]
+		enc.floatJSON = enc.floatJSON[:0]
 		fastJSONPool.Put(enc)
 	}
 }
@@ -127,6 +138,15 @@ func (e *fastJSONEncoder) tryEncode(value any) (handled bool, err error) {
 	}
 }
 
+// Avoid repeated whole-buffer copies on large pages. Use a quarter of
+// actual output as a sample and bound speculative capacity even for a skewed page.
+func (e *fastJSONEncoder) growLargePage() {
+	n := len(e.buf)
+	if n > 24<<10 && n < 1<<20 {
+		e.buf = slices.Grow(e.buf, min(3*n, 1<<20-n))
+	}
+}
+
 func (e *fastJSONEncoder) appendEntityScanResult(r *storage.EntityScanResult) error {
 	e.buf = append(e.buf, `{"tenant_id":`...)
 	e.appendString(r.TenantID)
@@ -138,6 +158,9 @@ func (e *fastJSONEncoder) appendEntityScanResult(r *storage.EntityScanResult) er
 	} else {
 		e.buf = append(e.buf, '[')
 		for i := range r.Entities {
+			if i == len(r.Entities)/4 && i >= 4 {
+				e.growLargePage()
+			}
 			if i > 0 {
 				e.buf = append(e.buf, ',')
 			}
@@ -168,6 +191,9 @@ func (e *fastJSONEncoder) appendEdgeScanResult(r *storage.EdgeScanResult) error 
 	} else {
 		e.buf = append(e.buf, '[')
 		for i := range r.Edges {
+			if i == len(r.Edges)/4 && i >= 4 {
+				e.growLargePage()
+			}
 			if i > 0 {
 				e.buf = append(e.buf, ',')
 			}
@@ -196,6 +222,9 @@ func (e *fastJSONEncoder) appendQueryResponse(r *query.Response) error {
 	} else {
 		e.buf = append(e.buf, '[')
 		for i := range r.Results {
+			if i == len(r.Results)/4 && i >= 4 {
+				e.growLargePage()
+			}
 			if i > 0 {
 				e.buf = append(e.buf, ',')
 			}
@@ -684,12 +713,24 @@ func (e *fastJSONEncoder) appendFieldSource(fs *graph.FieldSource) error {
 	return nil
 }
 
-func (e *fastJSONEncoder) appendStringMap(m map[string]string) {
-	if len(m) == 0 {
-		e.buf = append(e.buf, "{}"...)
-		return
-	}
+// A scan often repeats a field set across values, sources and rows.
+// Only the sorted top-level prefix is reusable. Nested maps own a suffix.
+func orderedJSONKeys[T any](e *fastJSONEncoder, m map[string]T) []string {
 	start := len(e.keysBuf)
+	if start == 0 && len(m) == e.keyCount {
+		keys := e.keysBuf[:e.keyCount]
+		match := true
+		for _, k := range keys {
+			if _, ok := m[k]; !ok {
+				match = false
+				break
+			}
+		}
+		if match {
+			e.keysBuf = keys
+			return keys
+		}
+	}
 	for k := range m {
 		e.keysBuf = append(e.keysBuf, k)
 	}
@@ -697,6 +738,19 @@ func (e *fastJSONEncoder) appendStringMap(m map[string]string) {
 	if len(keys) > 1 {
 		slices.Sort(keys)
 	}
+	if start == 0 {
+		e.keyCount = len(keys)
+	}
+	return keys
+}
+
+func (e *fastJSONEncoder) appendStringMap(m map[string]string) {
+	if len(m) == 0 {
+		e.buf = append(e.buf, "{}"...)
+		return
+	}
+	start := len(e.keysBuf)
+	keys := orderedJSONKeys(e, m)
 	e.buf = append(e.buf, '{')
 	for i, k := range keys {
 		if i > 0 {
@@ -716,13 +770,7 @@ func (e *fastJSONEncoder) appendFieldSourceMap(m map[string]graph.FieldSource) e
 		return nil
 	}
 	start := len(e.keysBuf)
-	for k := range m {
-		e.keysBuf = append(e.keysBuf, k)
-	}
-	keys := e.keysBuf[start:]
-	if len(keys) > 1 {
-		slices.Sort(keys)
-	}
+	keys := orderedJSONKeys(e, m)
 	e.buf = append(e.buf, '{')
 	for i, k := range keys {
 		if i > 0 {
@@ -747,13 +795,7 @@ func (e *fastJSONEncoder) appendAnyMap(m map[string]any) error {
 		return nil
 	}
 	start := len(e.keysBuf)
-	for k := range m {
-		e.keysBuf = append(e.keysBuf, k)
-	}
-	keys := e.keysBuf[start:]
-	if len(keys) > 1 {
-		slices.Sort(keys)
-	}
+	keys := orderedJSONKeys(e, m)
 	e.buf = append(e.buf, '{')
 	for i, k := range keys {
 		if i > 0 {
@@ -872,7 +914,12 @@ func (e *fastJSONEncoder) appendFloat(f float64) error {
 	}
 	abs := math.Abs(f)
 	if abs == 0 || (abs >= 1e-6 && abs < 1e21) {
-		e.buf = strconv.AppendFloat(e.buf, f, 'f', -1, 64)
+		bits := math.Float64bits(f) // Preserve negative zero.
+		if len(e.floatJSON) == 0 || e.lastFloat != bits {
+			e.floatJSON = strconv.AppendFloat(e.floatJSON[:0], f, 'f', -1, 64)
+			e.lastFloat = bits
+		}
+		e.buf = append(e.buf, e.floatJSON...)
 		return nil
 	}
 	return e.appendFallback(f)
@@ -892,12 +939,21 @@ func (e *fastJSONEncoder) appendFloat32(f float32) error {
 }
 
 func (e *fastJSONEncoder) appendTime(t time.Time) error {
-	if y := t.Year(); y < 0 || y >= 10000 {
-		return e.appendFallback(t)
+	if t == (time.Time{}) {
+		e.buf = append(e.buf, "\"0001-01-01T00:00:00Z\""...)
+		return nil
 	}
-	e.buf = append(e.buf, '"')
-	e.buf = t.AppendFormat(e.buf, time.RFC3339Nano)
-	e.buf = append(e.buf, '"')
+	// Equal instants in different time zones have different representations.
+	if t != e.lastTime || len(e.timeJSON) == 0 {
+		if y := t.Year(); y < 0 || y >= 10000 {
+			return e.appendFallback(t)
+		}
+		e.timeJSON = append(e.timeJSON[:0], '"')
+		e.timeJSON = t.AppendFormat(e.timeJSON, time.RFC3339Nano)
+		e.timeJSON = append(e.timeJSON, '"')
+		e.lastTime = t
+	}
+	e.buf = append(e.buf, e.timeJSON...)
 	return nil
 }
 

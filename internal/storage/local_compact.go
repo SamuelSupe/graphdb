@@ -10,7 +10,7 @@ func (s *TenantStore) publishLocalCompaction(
 	tenantID string,
 	loaded loadedGraph,
 	snapshotKey string,
-	snapshotCatalogKey string,
+	catalog ShardedSnapshotCatalog,
 	dataHash string,
 ) (Manifest, ObjectMeta, error) {
 	current, currentMeta, err := s.getManifest(ctx, tenantID)
@@ -44,7 +44,7 @@ func (s *TenantStore) publishLocalCompaction(
 	candidate.LayoutVersion = CurrentObjectLayoutVersion
 	candidate.TenantID = tenantID
 	candidate.SnapshotKey = snapshotKey
-	candidate.SnapshotCatalogKey = snapshotCatalogKey
+	candidate.SnapshotCatalogKey = catalog.Key
 	candidate.SnapshotVersion = snapshotVersion
 	if candidate.LegacyMergeThrough <= snapshotVersion {
 		candidate.LegacyMergeThrough = 0
@@ -59,6 +59,11 @@ func (s *TenantStore) publishLocalCompaction(
 		candidate.DataHash = dataHash
 	}
 	candidate.UpdatedAt = mutationTime(ctx)
+	// The background task may have resumed from an older checkpoint.
+	// Both publication paths must recheck reused objects under this lock.
+	if err := s.verifyReusedShardedSnapshotObjects(ctx, tenantID, catalog); err != nil {
+		return Manifest{}, ObjectMeta{}, err
+	}
 	previousCached, hasPreviousCached := s.getWriteCache(tenantID)
 	meta, err := s.putManifestMeta(ctx, tenantID, candidate, currentMeta)
 	if err != nil {

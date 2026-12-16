@@ -32,7 +32,8 @@ versions. A shared API path or digest format does not imply storage compatibilit
   retries separately. On stores without conditional delete, an older writer
   can show an obsolete failure after rollback. Restore the pre-upgrade backup
   in isolation if you need to revert.
-- **From 2.x or 1.x.** Plan a separate logical migration. A local data directory,
+- **From standalone v2.8.2.** Branch builds with `upgrade-2.8` can import an [offline archive into a new S3 prefix](user/upgrade-2.8.md). The published v3.2.1 binary predates this tool.
+- **Other 2.x or 1.x installations.** Plan a separate logical migration. A local data directory,
   replica directory or historical backup bucket cannot be used directly as
   the 3.x primary store. Retain the source installation until the migrated
   data, queries and application behavior have been verified.

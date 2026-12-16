@@ -158,14 +158,8 @@ func (s *TenantStore) prepareCommitSegment(
 	}
 	first, last := items[0].Commit.Version, items[len(items)-1].Commit.Version
 	key := s.commitSegmentKey(tenantID, first, last, hash)
-	var data []byte
-	if normalize {
-		data, err = marshalParquetCommitSegment(ctx, tenantID, items)
-	} else {
-		data, err = marshalNormalizedParquetCommitSegment(
-			ctx, tenantID, items,
-		)
-	}
+	compact := s.s3IngestOptimizations && !hasExplicitMutationTime(ctx)
+	data, err := encodeParquetCommitSegment(ctx, tenantID, items, normalize, compact)
 	if err != nil {
 		return preparedCommitSegment{}, err
 	}
@@ -188,28 +182,41 @@ func (s *TenantStore) putPreparedCommitSegment(
 	if ref.Key == "" || len(prepared.data) == 0 {
 		return CommitSegmentRef{}, fmt.Errorf("empty prepared commit segment")
 	}
-	if _, err := s.Objects.PutConditional(ctx, ref.Key, prepared.data, PutCondition{IfNoneMatch: true}); err != nil {
+	createCtx := ctx
+	if s.s3IngestOptimizations {
+		createCtx = s.retryFencedCreate(ctx, tenantID, ref.Key)
+	}
+	if _, err := s.Objects.PutConditional(createCtx, ref.Key, prepared.data, PutCondition{IfNoneMatch: true}); err != nil {
 		if !errors.Is(err, ErrConflict) {
 			return CommitSegmentRef{}, err
 		}
-		existing, loadErr := s.loadCommitSegment(ctx, tenantID, ref)
+		// A retry after a binary or encoding change may find the same
+		// immutable payload with a different physical size. Verify the full
+		// logical identity and publish the size of the object that actually won.
+		existing, size, loadErr := s.loadSizedCommitSegment(ctx, tenantID, ref)
 		if loadErr != nil || len(existing) != ref.Count {
 			return CommitSegmentRef{}, err
 		}
+		ref.Size = size
 	}
 	return ref, nil
 }
 
 func (s *TenantStore) loadCommitSegment(ctx context.Context, tenantID string, ref CommitSegmentRef) ([]commitSegmentItem, error) {
+	items, _, err := s.loadSizedCommitSegment(ctx, tenantID, ref)
+	return items, err
+}
+
+func (s *TenantStore) loadSizedCommitSegment(ctx context.Context, tenantID string, ref CommitSegmentRef) ([]commitSegmentItem, int64, error) {
 	if err := s.validateTenantObjectKey(tenantID, ref.Key); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	data, err := s.Objects.Get(withObjectSizeHint(ctx, ref.Key, ref.Size), ref.Key)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	_, items, err := decodeCommitSegmentObject(ctx, data, tenantID, ref, s)
-	return items, err
+	return items, int64(len(data)), err
 }
 
 func (s *TenantStore) loadCommitSegmentObjects(

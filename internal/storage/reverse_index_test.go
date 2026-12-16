@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -186,6 +187,101 @@ func TestPersistedReverseIndexSupportsLazyBidirectionalTraversal(t *testing.T) {
 	for _, object := range objects {
 		if _, ok := referenced[object.Key]; !ok {
 			t.Fatalf("unreferenced reverse index object remains: %s", object.Key)
+		}
+	}
+}
+
+type partialGCDeleteStore struct {
+	*MemoryStore
+	waves     [][]string
+	rejectOne bool
+}
+
+func (s *partialGCDeleteStore) DeleteBatch(ctx context.Context, keys []string) error {
+	s.waves = append(s.waves, append([]string(nil), keys...))
+	if s.rejectOne {
+		s.rejectOne = false
+		if err := s.MemoryStore.Delete(ctx, keys[0]); err != nil {
+			return err
+		}
+		return ErrObjectStoreUnavailable
+	}
+	return s.MemoryStore.DeleteBatch(ctx, keys)
+}
+
+func TestS3GCImmutableDeletesRespectBudgetAndRecoverPartialFailure(t *testing.T) {
+	ctx := t.Context()
+	files := &partialGCDeleteStore{MemoryStore: NewMemoryStore(), rejectOne: true}
+	store := NewTenantStore(files, "test")
+	store.s3IndexOptimizations = true
+	const tenant = "tenant-a"
+	if _, err := store.InitTenant(ctx, tenant); err != nil {
+		t.Fatal(err)
+	}
+	var orphans []string
+	for i := range 6 {
+		key := store.reverseEdgeShardVersionKey(tenant, 1, "rel", fmt.Sprintf("page%d", i))
+		if err := files.Put(ctx, key, []byte("page")); err != nil {
+			t.Fatal(err)
+		}
+		orphans = append(orphans, key)
+	}
+	kept := orphans[2]
+	data, err := json.Marshal(ReverseIndexCatalog{LayoutVersion: reverseIndexLayoutVersion, TenantID: tenant, Version: 2, EdgeShards: []EdgeShard{{
+		RelationType: "rel", Shard: "page2", EdgeCount: 1, ContentHash: "hash", Objects: []IndexObject{{Key: kept, ContentHash: "hash"}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := files.Put(ctx, store.reverseIndexCatalogKey(tenant), data); err != nil {
+		t.Fatal(err)
+	}
+	options := GCOptions{CleanupIndexOrphans: true, MaxDeletes: 3, DryRun: true}
+	dry, err := store.RunGC(ctx, tenant, options)
+	if err != nil || dry.Checkpoint.Planned != 3 || len(files.waves) != 0 {
+		t.Fatalf("dry run wrote objects: %+v %v", dry.Checkpoint, err)
+	}
+	options.DryRun = false
+	release, err := store.PinReadView(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked, err := store.RunGC(ctx, tenant, options)
+	release()
+	if err != nil || blocked.Checkpoint.DeferredFiles < 5 || len(files.waves) != 0 {
+		t.Fatalf("pinned: %+v %v", blocked.Checkpoint, err)
+	}
+	partial, err := store.RunGC(ctx, tenant, options)
+	if !errors.Is(err, ErrObjectStoreUnavailable) || partial.Checkpoint.Completed || partial.Checkpoint.Deleted != 0 || len(files.waves) != 1 {
+		t.Fatalf("ambiguous delete was acknowledged: %+v %v", partial.Checkpoint, err)
+	}
+	removed := 0
+	for i := 0; i < 6; i++ {
+		r, err := store.RunGC(ctx, tenant, options)
+		if err != nil || r.Checkpoint.Deleted > options.MaxDeletes {
+			t.Fatalf("retry: %+v %v", r.Checkpoint, err)
+		}
+		removed += r.Checkpoint.Deleted
+		if r.Checkpoint.Completed {
+			break
+		}
+		if !r.Checkpoint.Paused || r.Checkpoint.NextCursor == "" {
+			t.Fatalf("lost cursor: %+v", r.Checkpoint)
+		}
+		options.CheckpointCursor = r.Checkpoint.NextCursor
+	}
+	if removed != 4 {
+		t.Fatalf("removed %d after partial success", removed)
+	}
+	for _, wave := range files.waves {
+		if len(wave) > options.MaxDeletes {
+			t.Fatalf("oversized wave: %v", wave)
+		}
+	}
+	for _, key := range orphans {
+		_, err := files.Get(ctx, key)
+		if (key == kept && err != nil) || (key != kept && !errors.Is(err, ErrNotFound)) {
+			t.Fatalf("key %s, err %v", key, err)
 		}
 	}
 }

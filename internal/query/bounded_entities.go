@@ -72,6 +72,10 @@ func classifySortField(field string) (sortFieldKind, string) {
 }
 
 func newBoundedEntities(specs []SortSpec, keep int) *boundedEntities {
+	return newBoundedSelection(specs, keep, make([]graph.Entity, 0, boundedInitialCap(keep)))
+}
+
+func newBoundedSelection(specs []SortSpec, keep int, rows []graph.Entity) *boundedEntities {
 	if keep < 0 {
 		keep = 0
 	}
@@ -80,7 +84,7 @@ func newBoundedEntities(specs []SortSpec, keep int) *boundedEntities {
 		keep:      keep,
 		specs:     specs,
 		cacheKeys: len(specs) > 0 && keep <= maxCachedEntitySortKeys,
-		pool:      make([]graph.Entity, 0, initCap),
+		pool:      rows,
 		slots:     make([]entityHeapSlot, 0, initCap),
 	}
 	if len(specs) > 0 {
@@ -110,12 +114,22 @@ func (e *boundedEntities) extractFirstKey(entity *graph.Entity) (any, string, bo
 }
 
 func (e *boundedEntities) Add(entity *graph.Entity) {
+	e.add(entity, -1)
+}
+
+func (e *boundedEntities) addAt(idx int) { e.add(&e.pool[idx], idx) }
+
+// Rows from a scan have to be copied. A batch already holds every candidate
+// until selection finishes, so use its row number without rewriting the source.
+func (e *boundedEntities) add(entity *graph.Entity, idx int) {
 	if e == nil || e.keep == 0 {
 		return
 	}
 	if len(e.slots) < e.keep {
-		idx := len(e.pool)
-		e.pool = append(e.pool, *entity)
+		if idx < 0 {
+			idx = len(e.pool)
+			e.pool = append(e.pool, *entity)
+		}
 		var slot entityHeapSlot
 		slot.idx = idx
 		if e.cacheKeys {
@@ -134,8 +148,11 @@ func (e *boundedEntities) Add(entity *graph.Entity) {
 	if e.compareIncomingWithRoot(entity, firstKey, firstStr, firstIsStr) >= 0 {
 		return
 	}
-	root := e.slots[0]
-	e.pool[root.idx] = *entity
+	if idx < 0 {
+		e.pool[e.slots[0].idx] = *entity
+	} else {
+		e.slots[0].idx = idx
+	}
 	e.slots[0].key = firstKey
 	e.slots[0].strKey = firstStr
 	e.slots[0].isStr = firstIsStr
@@ -153,14 +170,17 @@ func (e *boundedEntities) Sorted() []graph.Entity {
 	if e == nil {
 		return nil
 	}
-	slices.SortStableFunc(e.slots, func(a, b entityHeapSlot) int {
-		return e.compareSlots(a, b)
-	})
-	out := make([]graph.Entity, len(e.slots))
-	for i, slot := range e.slots {
+	slots := e.sortedSlots()
+	out := make([]graph.Entity, len(slots))
+	for i, slot := range slots {
 		out[i] = e.pool[slot.idx]
 	}
 	return out
+}
+
+func (e *boundedEntities) sortedSlots() []entityHeapSlot {
+	slices.SortStableFunc(e.slots, e.compareSlots)
+	return e.slots
 }
 
 func (e *boundedEntities) sortValue(slot entityHeapSlot, specIndex int) any {
