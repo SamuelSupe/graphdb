@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -75,6 +76,7 @@ func normalizeIngestTransactionalOptions(request *IngestRequest) error {
 	if len(request.Preconditions) > maxIngestPreconditions {
 		return fmt.Errorf("preconditions must contain at most %d entries", maxIngestPreconditions)
 	}
+	request.Preconditions = slices.Clone(request.Preconditions)
 	for index := range request.Preconditions {
 		condition := &request.Preconditions[index]
 		condition.ResourceType = strings.ToLower(strings.TrimSpace(condition.ResourceType))

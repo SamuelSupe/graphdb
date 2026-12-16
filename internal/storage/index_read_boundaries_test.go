@@ -40,7 +40,7 @@ func TestLegacyEdgePaginationUsesCatalogShard(t *testing.T) {
 	writeParquetEdgeShardForTest(t, ctx, store, key, shard)
 	hash := edgeShardContentHash(shard)
 	catalog := IndexCatalog{LayoutVersion: CurrentObjectLayoutVersion, TenantID: "tenant-a", Version: 1, EdgeShards: []EdgeShard{{RelationType: "links", Shard: shard.Shard, Format: IndexFormatParquet, EdgeCount: 2, ContentHash: hash, Objects: []IndexObject{{Role: "shard", Key: key, ContentHash: hash}}}}}
-	options := EdgeScanOptions{Limit: 1}
+	options := EdgeScanOptions{Limit: 1, FromShard: edgeShardID(from)}
 	page, ok, err := store.listEdgesFromShards(ctx, "tenant-a", 1, catalog, options, scanCursor{})
 	if err != nil || !ok || len(page.Edges) != 1 || page.NextCursor == "" {
 		t.Fatalf("first: %+v %v %v", page, ok, err)

@@ -573,3 +573,21 @@ func TestManifestRepairRejectsAmbiguousCommitVersion(t *testing.T) {
 		t.Fatal("repair guessed which conflicting version was published")
 	}
 }
+
+func TestRepairIdentityThresholdMatchesEntityWrites(t *testing.T) {
+	g := graph.New()
+	schema := graph.CIType{Name: "host", IdentityKeys: []graph.IdentityKey{{Name: "serial", Fields: []string{"serial"}, ConfidenceThreshold: 0.8}}}
+	a := graph.Entity{ID: "a", Kind: "host", Confidence: 0.7, Fields: graph.Fields{"serial": "x"}}
+	b := graph.Entity{ID: "b", Kind: "host", Confidence: 0.9, Fields: graph.Fields{"serial": "x"}}
+	if err := g.ApplyCommit(graph.Commit{Version: 1, Mutations: graph.Mutations{UpsertCITypes: []graph.CIType{schema}, UpsertEntities: []graph.Entity{a, b}}}); err != nil {
+		t.Fatal(err)
+	}
+	if g.Entities.Len() != 2 || hasRepairIssue(graphConsistencyIssues(g), "duplicate_ci_identity") {
+		t.Error("low-confidence field treated as an active identity")
+	}
+	a.Sources = []graph.EntitySource{{Source: "inventory", ExternalID: "a", Confidence: 0.8}}
+	g.Entities.Set("a", a)
+	if !hasRepairIssue(graphConsistencyIssues(g), "duplicate_ci_identity") {
+		t.Error("ignored evidence at the identity threshold")
+	}
+}

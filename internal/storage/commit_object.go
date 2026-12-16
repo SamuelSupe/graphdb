@@ -43,6 +43,23 @@ func (s *TenantStore) getCommitObject(ctx context.Context, key string) (graph.Co
 	return unmarshalCommitObjectWithContext(ctx, data)
 }
 
+func (s *TenantStore) loadTenantCommit(ctx context.Context, tenantID, key string) (graph.Commit, error) {
+	if err := s.validateTenantObjectKey(tenantID, key); err != nil {
+		return graph.Commit{}, err
+	}
+	commit, err := s.getCommitObject(ctx, key)
+	if err != nil {
+		return graph.Commit{}, err
+	}
+	if commit.TenantID != tenantID {
+		return graph.Commit{}, errTenantCommitMismatch(tenantID, key, commit.TenantID)
+	}
+	if err := validateCommitObjectIdentity(key, commit); err != nil {
+		return graph.Commit{}, err
+	}
+	return commit, nil
+}
+
 func marshalCommitObject(commit graph.Commit) ([]byte, error) {
 	return codec.MarshalCommit(context.Background(), commit)
 }

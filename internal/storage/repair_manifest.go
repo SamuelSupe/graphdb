@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
-	"strings"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
@@ -139,25 +139,25 @@ func (s *TenantStore) reconstructManifestFromObjects(ctx context.Context, tenant
 	if err != nil {
 		return loadedGraph{}, err
 	}
-	identities := make(map[int64]string)
-	check := func(commit graph.Commit) error {
+	identities := make(map[int64]*graph.Commit)
+	check := func(commit *graph.Commit) error {
 		if commit.Version <= manifest.SnapshotVersion {
 			return nil
 		}
-		if previous, exists := identities[commit.Version]; exists && previous != commit.ID {
-			return fmt.Errorf("ambiguous commit version %d (%q, %q); restore a verified backup instead of guessing publication history", commit.Version, previous, commit.ID)
+		if previous, exists := identities[commit.Version]; exists && !sameRetainedCommit(*previous, *commit) {
+			return fmt.Errorf("ambiguous commit version %d (%q, %q); restore a verified backup instead of guessing publication history", commit.Version, previous.ID, commit.ID)
 		}
-		identities[commit.Version] = commit.ID
+		identities[commit.Version] = commit
 		return nil
 	}
-	for _, item := range scan.Items {
-		if err := check(item.Commit); err != nil {
+	for i := range scan.Items {
+		if err := check(&scan.Items[i].Commit); err != nil {
 			return loadedGraph{}, err
 		}
 	}
 	for _, segment := range segments {
-		for _, item := range segment.Items {
-			if err := check(item.Commit); err != nil {
+		for i := range segment.Items {
+			if err := check(&segment.Items[i].Commit); err != nil {
 				return loadedGraph{}, err
 			}
 		}
@@ -200,10 +200,27 @@ func (s *TenantStore) packReconstructedCommitTail(ctx context.Context, tenantID 
 			keys = keys[count:]
 			n -= count
 		}
+		if len(segments) > 0 && segment.FirstVersion <= segments[len(segments)-1].LastVersion {
+			// Reconstruction has checked all duplicate payloads. Preserve
+			// only the unpublished suffix of this overlapping segment.
+			covered := segments[len(segments)-1].LastVersion
+			items, err := s.loadCommitSegment(ctx, tenantID, segment)
+			if err != nil {
+				return err
+			}
+			first := sort.Search(len(items), func(i int) bool { return items[i].Commit.Version > covered })
+			if first == len(items) {
+				continue
+			}
+			segment, err = s.putCommitSegment(ctx, tenantID, items[first:])
+			if err != nil {
+				return err
+			}
+		}
 		segments = append(segments, segment)
 	}
 	manifest.CommitSegments, manifest.CommitKeys = segments, keys
-	return nil
+	return checkManifestCoverage(*manifest)
 }
 
 func applyReconstructedCommitTail(g *graph.Graph, manifest *Manifest, segments []commitSegmentObject, loose []commitObject) *graph.Graph {
@@ -223,7 +240,7 @@ func applyReconstructedCommitTail(g *graph.Graph, manifest *Manifest, segments [
 		}
 		return orderedSegments[i].Ref.Key < orderedSegments[j].Ref.Key
 	})
-	for {
+	for g.Version < math.MaxInt64 {
 		nextVersion := g.Version + 1
 		applied := false
 		for _, segment := range orderedSegments {
@@ -295,11 +312,7 @@ func (s *TenantStore) latestValidSnapshot(ctx context.Context, tenantID string) 
 		s.snapshotPrefix(tenantID),
 		func(objects []ObjectInfo) error {
 			for _, object := range objects {
-				version, ok := snapshotIdentityFromKey(object.Key)
-				if !ok && strings.HasSuffix(object.Key, "/catalog.parquet") {
-					version, ok = versionFromObjectKey(s.snapshotPrefix(tenantID)+"sharded/", object.Key)
-					ok = ok && object.Key == s.snapshotCatalogKey(tenantID, version)
-				}
+				version, ok := s.snapshotAnchorVersion(tenantID, object.Key)
 				if ok {
 					candidates = append(candidates, candidate{
 						key:     object.Key,
@@ -324,14 +337,34 @@ func (s *TenantStore) latestValidSnapshot(ctx context.Context, tenantID string) 
 		}
 		return candidates[i].version > candidates[j].version
 	})
+	// A transient read failure cannot justify a rollback. The other
+	// representation at the same version may still establish that state.
+	var uncertain error
+	var uncertainVersion int64
 	for _, candidate := range candidates {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+		if uncertain != nil && candidate.version < uncertainVersion {
+			return nil, "", uncertain
+		}
+		raw, err := s.Objects.Get(ctx, candidate.key)
+		if err != nil {
+			if !errors.Is(err, ErrNotFound) {
+				uncertain, uncertainVersion = err, candidate.version
+			}
+			continue
+		}
 		if candidate.key == s.snapshotCatalogKey(tenantID, candidate.version) {
-			catalog, err := s.getShardedSnapshotCatalog(ctx, tenantID, candidate.key)
+			catalog, err := s.decodeTenantSnapshotCatalog(ctx, tenantID, candidate.key, raw)
 			if err != nil || catalog.Version != candidate.version {
 				continue
 			}
 			snapshot, _, err := s.loadSnapshotFromCatalog(ctx, tenantID, catalog)
 			if err != nil {
+				if !errors.Is(err, ErrNotFound) {
+					uncertain, uncertainVersion = err, candidate.version
+				}
 				continue
 			}
 			if _, err := graph.FromSnapshot(snapshot); err == nil {
@@ -339,7 +372,7 @@ func (s *TenantStore) latestValidSnapshot(ctx context.Context, tenantID string) 
 			}
 			continue
 		}
-		record, err := s.loadSnapshotRecord(ctx, candidate.key)
+		record, err := decodeSnapshotRecordObject(ctx, raw)
 		if err != nil {
 			continue
 		}
@@ -355,7 +388,10 @@ func (s *TenantStore) latestValidSnapshot(ctx context.Context, tenantID string) 
 		snapshot := record.Snapshot
 		return &snapshot, candidate.key, nil
 	}
-	return nil, "", nil
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	return nil, "", uncertain
 }
 
 func (s *TenantStore) tenantGraphObjectsExist(ctx context.Context, tenantID string) (bool, error) {

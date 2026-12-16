@@ -96,11 +96,9 @@ func shortestPathBFS(g *graph.Graph, start graph.Entity, target graph.Entity, re
 	nextSerial := 1
 	previous := map[shortestState]shortestPredecessor{}
 	entities := map[string]graph.Entity{start.ID: start}
-	levelRequests := make([]Request, depth)
-	levelAllowed := make([]map[string]struct{}, depth)
-	for i := 0; i < depth; i++ {
-		levelRequests[i] = requestForPathLevel(request, i)
-		levelAllowed[i] = relationTypeSet(levelRequests[i])
+	levels, possible := pathLevels(request, depth)
+	if !possible {
+		return graph.Path{}, false, nil
 	}
 	for head := 0; head < len(queue); head++ {
 		if err := budget.check(); err != nil {
@@ -110,8 +108,8 @@ func shortestPathBFS(g *graph.Graph, start graph.Entity, target graph.Entity, re
 		if current.depth >= depth {
 			continue
 		}
-		levelRequest := levelRequests[current.depth]
-		allowed := levelAllowed[current.depth]
+		levelRequest := levels[current.depth].request
+		allowed := levels[current.depth].allowed
 		var result graph.Path
 		targetFound := false
 		processNeighbor := func(

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"path"
 	"reflect"
 	"sort"
@@ -325,10 +326,7 @@ func (s *IngestService) inspectOrphanWALStream(ctx context.Context, leaseKey str
 	if hasCkpt {
 		lastLSN, _, ckptFound, decErr := decodeObjectWALKey(ctx, objects, ckptKey, func(rec IngestWALRecord) error {
 			if rec.Type == IngestWALCheckpointMeta {
-				meta := decodeObjectWALCheckpointMeta(rec.Payload)
-				if meta.Epoch > ckptEpoch {
-					ckptEpoch = meta.Epoch
-				}
+				ckptEpoch = max(ckptEpoch, rec.checkpointEpoch)
 				ckptWatermark = max(ckptWatermark, rec.LSN)
 			}
 			return recovery.apply(rec)
@@ -351,38 +349,20 @@ func (s *IngestService) inspectOrphanWALStream(ctx context.Context, leaseKey str
 	for _, z := range staleZombies {
 		cleanupSegKeys = append(cleanupSegKeys, z.info.Key)
 	}
+	tail := objectWALReplay{watermark: ckptWatermark, through: highestLSN, hasCheckpoint: hasCkpt, apply: recovery.apply}
 	for _, seg := range parsedSegs {
 		cleanupSegKeys = append(cleanupSegKeys, seg.info.Key)
-		highestSeq = max(highestSeq, seg.seq)
-		var segLastLSN uint64
-		var segRecs []IngestWALRecord
-		_, _, segFound, decErr := decodeObjectWALKey(ctx, objects, seg.info.Key, func(rec IngestWALRecord) error {
-			segLastLSN = max(segLastLSN, rec.LSN)
-			rec.Payload = append([]byte(nil), rec.Payload...)
-			segRecs = append(segRecs, rec)
-			return nil
-		})
-		if decErr != nil {
-			return 0, decErr
+		_, stale, err := tail.segment(ctx, objects, seg, higherMinLSN[seg.epoch])
+		if err != nil {
+			return 0, err
 		}
-		if !segFound {
-			continue
+		if !stale {
+			highestSeq = max(highestSeq, seg.seq)
 		}
-		if seg.epoch < maxSegEpoch {
-			if hiMin, hasHi := higherMinLSN[seg.epoch]; hasHi && segLastLSN >= hiMin {
-				// Older-epoch segment spilled into newer epoch's LSN range: skip zombie records!
-				continue
-			}
-		}
-		for _, rec := range segRecs {
-			if rec.LSN <= ckptWatermark {
-				continue
-			}
-			if err := recovery.apply(rec); err != nil {
-				return 0, err
-			}
-		}
-		highestLSN = max(highestLSN, segLastLSN)
+	}
+	highestLSN = tail.through
+	if highestLSN == math.MaxUint64 || highestSeq == math.MaxUint64 {
+		return 0, fmt.Errorf("%w: orphan WAL sequence exhausted", ErrIngestWALCorrupt)
 	}
 	if err := recovery.validate(); err != nil {
 		return 0, err
@@ -420,6 +400,12 @@ func (s *IngestService) inspectOrphanWALStream(ctx context.Context, leaseKey str
 	nextOrphanLSN := highestLSN + 1
 	nextOrphanSeq := highestSeq + 1
 	appendSegment := func(hookCtx context.Context, records []ingestWALBatchRecord) error {
+		if len(records) == 0 {
+			return nil
+		}
+		if uint64(len(records)) > math.MaxUint64-nextOrphanLSN || nextOrphanSeq == math.MaxUint64 {
+			return fmt.Errorf("%w: orphan WAL sequence exhausted", ErrIngestWALCorrupt)
+		}
 		if err := ensureClaimFresh(); err != nil {
 			return err
 		}

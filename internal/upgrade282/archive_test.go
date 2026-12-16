@@ -276,6 +276,8 @@ func TestWALRequiresDrainedRequests(t *testing.T) {
 		{"checkpoint_completed", []member{checkpoint, checkpointTail(3), {third, done}}, true},
 		{"pruned_durable", []member{durable, {"wal/00000000000000000009.wal", nil}}, true},
 		{"missing_durable_segment", []member{durable, {first, work}, {third, done}}, false},
+		{"wrapped_lsn", []member{{"wal/18446744073709551615.wal", append(frame(^uint64(0), 4, `{"record_id":"a"}`), frame(0, 1, `{"record_id":"b","tenant_id":"example"}`)...)}}, false},
+		{"wrapped_segments", []member{{"wal/18446744073709551615.wal", frame(^uint64(0), 1, `{"record_id":"a","tenant_id":"example"}`)}, {third, done}}, false},
 		{"gap", []member{{first, work}, {"wal/00000000000000000004.wal", frame(4, 4, `{"record_id":"a"}`)}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -3,6 +3,7 @@ package graph
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -44,18 +45,33 @@ func entityCanonicalization(entity Entity, incomingID string, canonicalID string
 	}
 }
 
-func (g *Graph) canonicalizeEntitySet(version int64, updatedAt time.Time) map[string]string {
+func (g *Graph) canonicalizeEntitySet(version int64, updatedAt time.Time) (map[string]string, error) {
 	ids := sortedEntityIDs(g.Entities)
 	aliases := map[string]string{}
-	owners := map[string]string{}
+	owners := map[[3]string]string{}
 	fieldSpecsByKind := map[string]map[string]FieldSpec{}
 	for _, id := range ids {
 		entity := g.Entities.At(id)
-		targetID := findCanonicalOwner(owners, entity)
-		if targetID == "" || targetID == id {
+		targetID := ""
+		for _, source := range entity.Sources {
+			owner := owners[[3]string{entity.Kind, source.Source, source.ExternalID}]
+			if owner == "" {
+				continue
+			}
+			if targetID != "" && targetID != owner {
+				return nil, fmt.Errorf("snapshot entity %q has conflicting source owners %q and %q", id, targetID, owner)
+			}
+			targetID = owner
+		}
+		if targetID == "" {
+			targetID = id
+		}
+		for _, source := range entity.Sources {
+			owners[[3]string{entity.Kind, source.Source, source.ExternalID}] = targetID
+		}
+		if targetID == id {
 			backfillFieldSources(&entity)
 			g.Entities.Set(id, entity)
-			registerCanonicalOwners(owners, id, entity)
 			continue
 		}
 		target := g.Entities.At(targetID)
@@ -73,34 +89,9 @@ func (g *Graph) canonicalizeEntitySet(version int64, updatedAt time.Time) map[st
 		for _, oldID := range entity.MergedFrom {
 			aliases[oldID] = targetID
 		}
-		registerCanonicalOwners(owners, targetID, merged)
 	}
 	g.rebuildIndexes()
-	return aliases
-}
-
-func findCanonicalOwner(owners map[string]string, entity Entity) string {
-	for _, signature := range sourceIdentitySignatures(entity.Sources) {
-		if signature.Strategy == "reject" {
-			continue
-		}
-		if id := owners[entity.Kind+"\x00"+signature.Value]; id != "" {
-			return id
-		}
-	}
-	return ""
-}
-
-func registerCanonicalOwners(owners map[string]string, entityID string, entity Entity) {
-	for _, signature := range sourceIdentitySignatures(entity.Sources) {
-		if signature.Strategy == "reject" {
-			continue
-		}
-		key := entity.Kind + "\x00" + signature.Value
-		if owners[key] == "" {
-			owners[key] = entityID
-		}
-	}
+	return aliases, nil
 }
 
 func sortedEntityIDs(entities *ShardedMap[Entity],

@@ -3,7 +3,6 @@ package storage
 import (
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"io"
 	"math"
 	"path"
@@ -39,7 +38,7 @@ func (w *IngestWAL) cleanCheckpointState(ctx context.Context, acquired acquiredW
 		wal: w, segmentsPrefix: path.Join(w.streamPrefix, "segments") + "/",
 		live:      make(map[string]*objectWALLiveRecord),
 		ckptMeta:  ObjectMeta{Key: w.checkpointKey, ETag: info.ETag, LastModified: info.LastModified, Exists: info.Key != ""},
-		ckptBytes: info.Size, totalBytes: info.Size,
+		ckptBytes: info.Size, ckptLSN: watermark, totalBytes: info.Size,
 		nextLSN: watermark + 1, nextSeq: 1, writtenLSN: watermark, durableLSN: watermark,
 	}
 }
@@ -90,9 +89,8 @@ func readWALWatermark(ctx context.Context, objects ObjectStore, info ObjectInfo,
 		frame = r
 		return nil
 	})
-	var meta objectWALCheckpointMeta
 	if err != nil || n != size || count != 1 || frame.Type != IngestWALCheckpointMeta || frame.LSN == math.MaxUint64 ||
-		json.Unmarshal(frame.Payload, &meta) != nil || meta.Epoch <= 0 || meta.Epoch > maxEpoch {
+		frame.checkpointEpoch <= 0 || frame.checkpointEpoch > maxEpoch {
 		return 0, false
 	}
 	return frame.LSN, true

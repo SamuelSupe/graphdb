@@ -124,8 +124,10 @@ func (s *TenantStore) listEdgesFromShards(ctx context.Context, tenantID string, 
 	lastAfter := ""
 	limit := normalizedScanLimit(options.Limit)
 	items := make([]graph.Edge, 0, limit)
+	afterPosition, parsed := parseEdgeScanPosition(cursor.After)
 	consume := func(edge graph.Edge, group string) bool {
-		if !edgeMatchesScan(edge, options) || (cursor.After != "" && scanKey(group, edge.ID) <= cursor.After) {
+		pos := scanPosition{group: group, id: edge.ID}
+		if !edgeMatchesScan(edge, options) || !pos.follows(afterPosition, parsed, cursor.After) {
 			return false
 		}
 		if len(items) == limit {
@@ -151,9 +153,8 @@ func (s *TenantStore) listEdgesFromShards(ctx context.Context, tenantID string, 
 		group := target.RelationType + "\x00" + target.Shard
 		if hasIndexRanges(spec.Objects) {
 			after := ""
-			prefix := group + "\x00"
-			if strings.HasPrefix(cursor.After, prefix) {
-				after = strings.TrimPrefix(cursor.After, prefix)
+			if parsed && group == afterPosition.group {
+				after = afterPosition.id
 			}
 			start := rangeObjectIndex(spec.Objects, after)
 			for n := start; n < len(spec.Objects); n++ {
@@ -177,7 +178,7 @@ func (s *TenantStore) listEdgesFromShards(ctx context.Context, tenantID string, 
 			continue
 		}
 		if specFormat(spec.Format) == IndexFormatParquet {
-			if i+1 < len(targets) && prefetch.needNext(spec.EdgeCount, limit-len(items), filtered || group+"\x00" < cursor.After) {
+			if i+1 < len(targets) && prefetch.needNext(spec.EdgeCount, limit-len(items), filtered || (parsed && group == afterPosition.group)) {
 				nextTarget := targets[i+1]
 				if next, ok := specs[edgeShardTargetKey(nextTarget.RelationType, nextTarget.Shard)]; ok && specFormat(next.Format) == IndexFormatParquet && !hasIndexRanges(next.Objects) {
 					s.prefetchParquetEdgeShardObject(ctx, tenantID, version, next)
@@ -204,9 +205,10 @@ func (s *TenantStore) listEdgesFromShards(ctx context.Context, tenantID string, 
 
 func pageEdges(candidates []graph.Edge, version int64, options EdgeScanOptions, cursor scanCursor) ([]graph.Edge, string) {
 	items := make([]graph.Edge, 0, normalizedScanLimit(options.Limit)+1)
+	after, parsed := parseEdgeScanPosition(cursor.After)
 	for _, edge := range candidates {
-		key := scanKey(edge.Type+"\x00"+edgeShardID(edge.From), edge.ID)
-		if !edgeMatchesScan(edge, options) || key <= cursor.After {
+		pos := scanPosition{group: edgeShardTargetKey(edge.Type, edgeShardID(edge.From)), id: edge.ID}
+		if !edgeMatchesScan(edge, options) || !pos.follows(after, parsed, cursor.After) {
 			continue
 		}
 		items = append(items, edge)
@@ -297,17 +299,18 @@ func (options *EdgeScanOptions) normalize() {
 // catalog. At most four legacy buckets can contain that cursor edge; repair
 // its position without changing the cursor format or current range-page path.
 func (s *TenantStore) normalizeLegacyEdgeCursor(ctx context.Context, tenant string, version int64, catalog IndexCatalog, cursor scanCursor) (scanCursor, error) {
-	parts := strings.SplitN(cursor.After, "\x00", 3)
-	if len(parts) != 3 {
+	pos, ok := parseEdgeScanPosition(cursor.After)
+	if !ok {
 		return cursor, nil
 	}
-	bucket, err := strconv.ParseUint(parts[1], 16, 8)
+	relation, shard := splitShard(pos.group)
+	bucket, err := strconv.ParseUint(shard, 16, 8)
 	if err != nil || bucket >= 64 {
 		return cursor, nil
 	}
 	legacy := false
 	for _, spec := range catalog.EdgeShards {
-		if spec.RelationType == parts[0] && spec.Shard > "3f" && spec.Shard != "default" {
+		if spec.RelationType == relation && spec.Shard > "3f" && spec.Shard != "default" {
 			legacy = true
 			break
 		}
@@ -317,7 +320,7 @@ func (s *TenantStore) normalizeLegacyEdgeCursor(ctx context.Context, tenant stri
 	}
 	for _, spec := range catalog.EdgeShards {
 		n, err := strconv.ParseUint(spec.Shard, 16, 8)
-		if err != nil || spec.RelationType != parts[0] || n%64 != bucket || hasIndexRanges(spec.Objects) {
+		if err != nil || spec.RelationType != relation || n%64 != bucket || hasIndexRanges(spec.Objects) {
 			continue
 		}
 		rows, ok, err := s.loadParquetEdgeShardObject(ctx, tenant, version, spec)
@@ -327,9 +330,9 @@ func (s *TenantStore) normalizeLegacyEdgeCursor(ctx context.Context, tenant stri
 		if !ok || !edgeShardReadable(rows, tenant, version, spec) {
 			continue
 		}
-		nrow := sort.Search(len(rows.Edges), func(i int) bool { return rows.Edges[i].ID >= parts[2] })
-		if nrow < len(rows.Edges) && rows.Edges[nrow].ID == parts[2] {
-			cursor.After = scanKey(spec.RelationType+"\x00"+spec.Shard, parts[2])
+		nrow := sort.Search(len(rows.Edges), func(i int) bool { return rows.Edges[i].ID >= pos.id })
+		if nrow < len(rows.Edges) && rows.Edges[nrow].ID == pos.id {
+			cursor.After = scanKey(spec.RelationType+"\x00"+spec.Shard, pos.id)
 			return cursor, nil
 		}
 	}

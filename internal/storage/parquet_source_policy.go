@@ -291,7 +291,7 @@ func decodeParquetSourcePolicy(ctx context.Context, data []byte) (sourcePolicyRe
 				alias := strings.Clone(aliasNameColumn.Value(i))
 				target := strings.Clone(aliasTargetColumn.Value(i))
 				if source != "" && alias != "" && target != "" {
-					key := source + "\x00" + kind
+					key := graph.IdentityTuple(source, kind)
 					rule := aliasRules[key]
 					if rule.Source == "" {
 						rule.Source = source
@@ -310,7 +310,7 @@ func decodeParquetSourcePolicy(ctx context.Context, data []byte) (sourcePolicyRe
 				field := strings.Clone(priorityFieldColumn.Value(i))
 				priority := int(priorityValueColumn.Value(i))
 				if source != "" && field != "" {
-					key := source + "\x00" + kind
+					key := graph.IdentityTuple(source, kind)
 					rule := priorityRules[key]
 					if rule.Source == "" {
 						rule.Source = source

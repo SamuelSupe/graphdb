@@ -552,3 +552,23 @@ func marshalParquetSourcePolicyV1ForTest(ctx context.Context, record sourcePolic
 	}
 	return buf.Bytes(), objectContextErr(ctx)
 }
+
+func TestSourcePolicyParquetPreservesDistinctSourceAndKind(t *testing.T) {
+	ctx := context.Background()
+	record := sourcePolicyRecord{TenantID: "tenant-a"}
+	for i, p := range [][2]string{{"a", "b\x00c"}, {"a\x00b", "c"}} {
+		record.FieldAliases = append(record.FieldAliases, graph.FieldAliasRule{Source: p[0], Kind: p[1], Aliases: map[string]string{"address": "ip"}})
+		record.FieldPriorities = append(record.FieldPriorities, graph.FieldPriorityRule{Source: p[0], Kind: p[1], Fields: map[string]int{"ip": 10 + i}})
+	}
+	b, err := marshalParquetSourcePolicy(ctx, record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := decodeParquetSourcePolicy(ctx, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.FieldAliases) != 2 || len(loaded.FieldPriorities) != 2 || loaded.FieldPriorities[0].Fields["ip"] != 10 || loaded.FieldPriorities[1].Fields["ip"] != 11 {
+		t.Fatalf("source policy changed during round trip %+v", loaded)
+	}
+}

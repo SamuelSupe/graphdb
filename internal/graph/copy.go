@@ -106,6 +106,11 @@ func copyIdentity(identity map[string]any) map[string]any {
 	return out
 }
 
+// CopyFieldValue detaches the nested arrays and objects of a graph value.
+func CopyFieldValue(value any) any {
+	return copyAny(value)
+}
+
 func copyAny(value any) any {
 	switch typed := value.(type) {
 	case nil, string, bool, float64, float32, int, int64, int32, int16, int8, uint, uint64, uint32, uint16, uint8, time.Time:

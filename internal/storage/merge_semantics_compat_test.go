@@ -187,7 +187,7 @@ func TestColdLoadLegacyUntaggedTailHashVerifiedFallbackAndMixedUpgrade(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := writer.applyCommitSegments(ctx, tenant, manifest.CommitSegments, snapGraph, 0); err != nil {
+	if _, _, err := writer.applyCommitSegments(ctx, tenant, manifest, snapGraph, 0); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, err := writer.applyCommitTail(ctx, tenant, manifest.CommitKeys, snapGraph, 0); err != nil {

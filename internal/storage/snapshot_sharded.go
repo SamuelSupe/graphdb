@@ -319,6 +319,10 @@ func (s *TenantStore) getShardedSnapshotCatalog(ctx context.Context, tenantID st
 	if err != nil {
 		return ShardedSnapshotCatalog{}, err
 	}
+	return s.decodeTenantSnapshotCatalog(ctx, tenantID, key, data)
+}
+
+func (s *TenantStore) decodeTenantSnapshotCatalog(ctx context.Context, tenantID, key string, data []byte) (ShardedSnapshotCatalog, error) {
 	catalog, err := decodeShardedSnapshotCatalogObject(ctx, data)
 	if err != nil {
 		return ShardedSnapshotCatalog{}, err
@@ -386,6 +390,23 @@ func (s *TenantStore) CurrentShardedSnapshotCatalog(ctx context.Context, tenantI
 	return catalog, manifest, nil
 }
 
+func validateSnapshotSchema(tenantID string, catalog ShardedSnapshotCatalog, schema snapshotSchemaData) error {
+	if schema.TenantID != "" && schema.TenantID != tenantID {
+		return fmt.Errorf("snapshot schema tenant mismatch: key tenant %q object %q contains tenant %q", tenantID, catalog.Schema.Key, schema.TenantID)
+	}
+	if schema.Version != catalog.Version {
+		return fmt.Errorf("snapshot schema version mismatch: catalog version %d schema version %d", catalog.Version, schema.Version)
+	}
+	// Only old nonempty snapshots may lack tenant or digest metadata.
+	if catalog.Version == 0 && (schema.TenantID != tenantID || catalog.Schema.ContentHash == "") {
+		return fmt.Errorf("version-zero snapshot schema mismatch for tenant %q", tenantID)
+	}
+	if catalog.Schema.ContentHash != "" && snapshotSchemaContentHash(schema) != catalog.Schema.ContentHash {
+		return fmt.Errorf("snapshot schema content hash mismatch")
+	}
+	return nil
+}
+
 func (s *TenantStore) loadSnapshotFromCatalog(ctx context.Context, tenantID string, catalog ShardedSnapshotCatalog) (snapshot graph.Snapshot, stats snapshotCatalogLoadStats, err error) {
 	if err := s.validateTenantObjectKey(tenantID, catalog.Schema.Key); err != nil {
 		return graph.Snapshot{}, stats, err
@@ -415,11 +436,8 @@ func (s *TenantStore) loadSnapshotFromCatalog(ctx context.Context, tenantID stri
 	if err != nil {
 		return graph.Snapshot{}, stats, err
 	}
-	if schema.TenantID != "" && schema.TenantID != tenantID {
-		return graph.Snapshot{}, stats, fmt.Errorf("snapshot schema tenant mismatch: key tenant %q object %q contains tenant %q", tenantID, catalog.Schema.Key, schema.TenantID)
-	}
-	if catalog.Version == 0 && (schema.Version != 0 || schema.TenantID != tenantID || snapshotSchemaContentHash(schema) != catalog.Schema.ContentHash) {
-		return graph.Snapshot{}, stats, fmt.Errorf("version-zero snapshot schema mismatch for tenant %q", tenantID)
+	if err := validateSnapshotSchema(tenantID, catalog, schema); err != nil {
+		return graph.Snapshot{}, stats, err
 	}
 	snapshot = graph.Snapshot{
 		Version:       catalog.Version,

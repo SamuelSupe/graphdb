@@ -254,7 +254,7 @@ func cacheEntryMatchesLogicalGraph(entry cacheEntry, manifest Manifest) bool {
 		entry.manifest.HeadCommitID != manifest.HeadCommitID {
 		return false
 	}
-	return entry.manifest.DataHash != "" && entry.manifest.DataHash == manifest.DataHash
+	return hasVerifiableGraphHash(manifest) && entry.manifest.DataHash == manifest.DataHash
 }
 
 func cacheEntryNewerThanLoaded(entry cacheEntry, loaded loadedGraph) bool {

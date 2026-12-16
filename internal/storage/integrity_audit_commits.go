@@ -8,6 +8,9 @@ import (
 )
 
 func (s *TenantStore) auditManifestCommitTail(ctx context.Context, tenantID string, manifest Manifest, report *IntegrityAuditReport) {
+	if err := checkManifestCoverage(manifest); err != nil {
+		report.addIssue("commit_tail_version_mismatch", "error", "manifest", "", s.manifestKey(tenantID), err.Error())
+	}
 	loadedVersion := manifest.SnapshotVersion
 	for _, ref := range manifest.CommitSegments {
 		if err := s.validateTenantObjectKey(tenantID, ref.Key); err != nil {
@@ -23,6 +26,9 @@ func (s *TenantStore) auditManifestCommitTail(ctx context.Context, tenantID stri
 		if err != nil {
 			report.addIssue("commit_segment_decode_failed", "error", "commit_segment", ref.Key, ref.Key, err.Error())
 			continue
+		}
+		if err := checkSegmentHead(manifest, items); err != nil {
+			report.addIssue("commit_identity_mismatch", "error", "commit_segment", ref.Key, ref.Key, err.Error())
 		}
 		report.updateLastCheck(len(items), segment.ContentHash, "")
 		for _, item := range items {

@@ -16,7 +16,9 @@ type ingestRecovery struct {
 	selective         bool
 	highestLSN        uint64
 	records           int
-	unmatchedPrepared map[string]uint64
+	unmatchedProgress map[string]uint64
+	planLSN           uint64
+	planOwners        map[string]struct{}
 }
 
 func (r *ingestRecovery) apply(record IngestWALRecord) error {
@@ -43,11 +45,11 @@ func (r *ingestRecovery) apply(record IngestWALRecord) error {
 				if prepared.RecordID == "" || prepared.Prepared == nil {
 					return fmt.Errorf("%w: incomplete prepared batch at LSN %d", ErrIngestWALCorrupt, record.LSN)
 				}
+				if err := r.claimPlan(prepared.RecordID, record.LSN); err != nil {
+					return err
+				}
 				if pending == nil {
-					if r.unmatchedPrepared == nil {
-						r.unmatchedPrepared = make(map[string]uint64)
-					}
-					r.unmatchedPrepared[prepared.RecordID] = record.LSN
+					r.rememberUnmatched(prepared.RecordID, record.LSN)
 					continue
 				}
 				pending.bytes += share
@@ -73,8 +75,11 @@ func (r *ingestRecovery) apply(record IngestWALRecord) error {
 	r.live.update(envelope.RecordID, ref)
 	switch record.Type {
 	case IngestWALAccepted:
-		if lsn, ok := r.unmatchedPrepared[envelope.RecordID]; ok {
-			return fmt.Errorf("%w: ACCEPTED reuses unresolved prepared record %q at LSN %d", ErrIngestWALCorrupt, envelope.RecordID, lsn)
+		if prior := r.pending[envelope.RecordID]; prior != nil {
+			return fmt.Errorf("%w: duplicate ACCEPTED for active record %q at LSN %d after %d", ErrIngestWALCorrupt, envelope.RecordID, record.LSN, prior.acceptedLSN)
+		}
+		if lsn, ok := r.unmatchedProgress[envelope.RecordID]; ok {
+			return fmt.Errorf("%w: ACCEPTED reuses unresolved record %q at LSN %d", ErrIngestWALCorrupt, envelope.RecordID, lsn)
 		}
 		envelope.AcceptedLSN = record.LSN
 		pending := &ingestPending{
@@ -93,6 +98,11 @@ func (r *ingestRecovery) apply(record IngestWALRecord) error {
 		}
 		r.pending[envelope.RecordID] = pending
 	case IngestWALPrepared, IngestWALPublished:
+		if record.Type == IngestWALPrepared {
+			if err := r.claimPlan(envelope.RecordID, record.LSN); err != nil {
+				return err
+			}
+		}
 		if pending := r.pending[envelope.RecordID]; pending != nil {
 			frameBytes := int64(len(record.Payload) + ingestWALHeaderBytes + ingestWALChecksumBytes)
 			if frameBytes > pending.bytes {
@@ -108,52 +118,77 @@ func (r *ingestRecovery) apply(record IngestWALRecord) error {
 			pending.envelope.Error = envelope.Error
 			pending.envelope.FinishedAt = envelope.FinishedAt
 			pending.state = envelope.State
+		} else if !r.selective {
+			r.rememberUnmatched(envelope.RecordID, record.LSN)
 		}
 	case IngestWALFinalized, IngestWALFailed:
 		delete(r.pending, envelope.RecordID)
-		delete(r.unmatchedPrepared, envelope.RecordID)
+		delete(r.unmatchedProgress, envelope.RecordID)
 	}
 	return nil
 }
 
+// The full decoder and checkpoint decoder can deliver a shared PREPARED
+// frame in different shapes. One logical LSN can name each owner only once.
+func (r *ingestRecovery) claimPlan(id string, lsn uint64) error {
+	if r.planOwners == nil {
+		r.planOwners = make(map[string]struct{})
+	} else if r.planLSN != lsn {
+		clear(r.planOwners)
+	}
+	r.planLSN = lsn
+	if _, exists := r.planOwners[id]; exists {
+		return fmt.Errorf("%w: duplicate plan for %q at LSN %d", ErrIngestWALCorrupt, id, lsn)
+	}
+	r.planOwners[id] = struct{}{}
+	return nil
+}
+
+// Startup, takeover and disaster recovery must agree on whether a pending
+// stream can be indexed without losing either an identity or a batch status.
+func (r *ingestRecovery) indexPending() (map[string]*ingestPending, map[string]*ingestPending, error) {
+	if err := r.validateProgress(); err != nil {
+		return nil, nil, err
+	}
+	active := make(map[string]*ingestPending, len(r.pending))
+	status := make(map[string]*ingestPending, len(r.pending))
+	for _, p := range r.pending {
+		tenant, req := p.envelope.TenantID, p.envelope.Request
+		key := ingestRequestIdentity(tenant, req)
+		batch := ingestStatusKey(tenant, req.Source, req.CollectorID, req.BatchID)
+		if active[key] != nil {
+			return nil, nil, fmt.Errorf("%w: duplicate active ingest identity in WAL", ErrIngestWALCorrupt)
+		}
+		if status[batch] != nil {
+			return nil, nil, fmt.Errorf("%w: source %q collector %q batch %q has multiple active WAL identities",
+				ErrIngestWALCorrupt, req.Source, req.CollectorID, req.BatchID)
+		}
+		active[key], status[batch] = p, p
+	}
+	return active, status, nil
+}
+
+func (r *ingestRecovery) validate() error {
+	_, _, err := r.indexPending()
+	return err
+}
+
 func (r *ingestRecovery) finish(s *IngestService) ([]*ingestPending, error) {
-	if err := r.validate(); err != nil {
+	active, status, err := r.indexPending()
+	if err != nil {
 		return nil, err
 	}
+	for _, pending := range r.pending {
+		if owner := pending.envelope.WriterID; owner != "" && owner != s.config.OwnerID {
+			return nil, fmt.Errorf("ingest WAL owner mismatch: volume belongs to %q, configured owner is %q", owner, s.config.OwnerID)
+		}
+	}
 	s.highestLSN = r.highestLSN
+	s.active, s.activeByStatus = active, status
 	out := make([]*ingestPending, 0, len(r.pending))
 	for _, pending := range r.pending {
-		if pending.envelope.WriterID == "" {
-			pending.envelope.WriterID = s.config.OwnerID
-		} else if pending.envelope.WriterID != s.config.OwnerID {
-			return nil, fmt.Errorf(
-				"ingest WAL owner mismatch: volume belongs to %q, configured owner is %q",
-				pending.envelope.WriterID,
-				s.config.OwnerID,
-			)
-		}
-		identity := ingestRequestIdentity(pending.envelope.TenantID, pending.envelope.Request)
-		statusKey := ingestStatusKey(
-			pending.envelope.TenantID,
-			pending.envelope.Request.Source,
-			pending.envelope.Request.CollectorID,
-			pending.envelope.Request.BatchID,
-		)
-		if existing := s.active[identity]; existing != nil && existing.envelope.RecordID != pending.envelope.RecordID {
-			return nil, fmt.Errorf("%w: duplicate active ingest identity in WAL", ErrIngestWALCorrupt)
-		}
-		if existing := s.activeByStatus[statusKey]; existing != nil && existing.envelope.RecordID != pending.envelope.RecordID {
-			return nil, fmt.Errorf(
-				"%w: source %q collector %q batch %q has multiple active WAL identities",
-				ErrIngestWALCorrupt,
-				pending.envelope.Request.Source,
-				pending.envelope.Request.CollectorID,
-				pending.envelope.Request.BatchID,
-			)
-		}
-		s.active[identity] = pending
+		pending.envelope.WriterID = s.config.OwnerID
 		s.trackWALPendingLocked(pending)
-		s.activeByStatus[statusKey] = pending
 		s.adjustQueueLocked(pending.bytes)
 		if s.oldestPending.IsZero() || pending.envelope.AcceptedAt.Before(s.oldestPending) {
 			s.oldestPending = pending.envelope.AcceptedAt
@@ -167,18 +202,27 @@ func (r *ingestRecovery) finish(s *IngestService) ([]*ingestPending, error) {
 	return out, nil
 }
 
-// A retained PREPARED record can outlive the ACCEPTED segment after pruning.
+func (r *ingestRecovery) rememberUnmatched(id string, lsn uint64) {
+	if r.unmatchedProgress == nil {
+		r.unmatchedProgress = make(map[string]uint64)
+	}
+	if _, seen := r.unmatchedProgress[id]; !seen {
+		r.unmatchedProgress[id] = lsn
+	}
+}
+
+// A retained PREPARED or PUBLISHED record can outlive its ACCEPTED segment.
 // Only a later terminal record proves the missing request has already finished.
-func (r *ingestRecovery) validate() error {
+func (r *ingestRecovery) validateProgress() error {
 	var first uint64
 	var id string
-	for recordID, lsn := range r.unmatchedPrepared {
+	for recordID, lsn := range r.unmatchedProgress {
 		if first == 0 || lsn < first {
 			first, id = lsn, recordID
 		}
 	}
 	if first != 0 {
-		return fmt.Errorf("%w: incomplete prepared batch record %q at LSN %d", ErrIngestWALCorrupt, id, first)
+		return fmt.Errorf("%w: unresolved progress for record %q at LSN %d", ErrIngestWALCorrupt, id, first)
 	}
 	return nil
 }

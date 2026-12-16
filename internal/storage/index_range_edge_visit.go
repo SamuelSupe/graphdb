@@ -178,15 +178,20 @@ type rangeEdgeHeap []*rangeEdgeCursor
 func (h rangeEdgeHeap) Len() int { return len(h) }
 func (h rangeEdgeHeap) Less(i, j int) bool {
 	a, b := h[i], h[j]
-	if a.current.ID != b.current.ID {
-		return a.current.ID < b.current.ID
+	return edgeVisitLess(&a.current, a.direction, &b.current, b.direction)
+}
+
+func edgeVisitLess(a *graph.Edge, aDir string, b *graph.Edge, bDir string) bool {
+	if a.ID != b.ID {
+		return a.ID < b.ID
 	}
-	x, y := bothEdgeNeighborID(a.current, a.direction), bothEdgeNeighborID(b.current, b.direction)
+	x, y := bothEdgeNeighborID(*a, aDir), bothEdgeNeighborID(*b, bDir)
 	if x != y {
 		return x < y
 	}
-	return a.direction < b.direction
+	return aDir < bDir
 }
+
 func (h rangeEdgeHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
 func (h *rangeEdgeHeap) Push(v any)   { *h = append(*h, v.(*rangeEdgeCursor)) }
 func (h *rangeEdgeHeap) Pop() any {

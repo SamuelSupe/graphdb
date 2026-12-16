@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -80,6 +81,9 @@ func FromSnapshotDroppingMissingRelationTypeEdges(snapshot Snapshot) (*Graph, []
 }
 
 func fromSnapshot(snapshot Snapshot, dropMissing bool) (*Graph, []Edge, error) {
+	if snapshot.Version < 0 {
+		return nil, nil, fmt.Errorf("invalid negative snapshot version %d", snapshot.Version)
+	}
 	g := New()
 	g.Version = snapshot.Version
 	if snapshot.RelationTypes != nil {
@@ -93,25 +97,51 @@ func fromSnapshot(snapshot Snapshot, dropMissing bool) (*Graph, []Edge, error) {
 		if err != nil {
 			return nil, nil, err
 		}
+		if _, exists := g.CITypes[normalized.Name]; exists {
+			return nil, nil, fmt.Errorf("snapshot contains duplicate ci type %q", normalized.Name)
+		}
 		g.CITypes[normalized.Name] = normalized
+	}
+	if err := g.validateCITypes(); err != nil {
+		return nil, nil, err
 	}
 	for _, relationType := range snapshot.RelationTypes {
 		normalized, err := normalizeRelationType(relationType)
 		if err != nil {
 			return nil, nil, err
 		}
+		if _, exists := g.RelationTypes[normalized.Name]; exists {
+			return nil, nil, fmt.Errorf("snapshot contains duplicate relation type %q", normalized.Name)
+		}
 		g.RelationTypes[normalized.Name] = normalized
 	}
 	for _, entity := range snapshot.Entities {
-		normalized, err := normalizeEntity(entity)
+		if entity.Version < 0 || entity.Version > snapshot.Version {
+			return nil, nil, fmt.Errorf("entity %q version %d is outside snapshot version %d", entity.ID, entity.Version, snapshot.Version)
+		}
+		normalized, err := normalizeStoredEntity(entity)
 		if err != nil {
 			return nil, nil, err
 		}
+		if _, exists := g.Entities.Get(normalized.ID); exists {
+			return nil, nil, fmt.Errorf("snapshot contains duplicate entity %q", normalized.ID)
+		}
 		g.Entities.Set(normalized.ID, normalized)
 	}
-	entityAliases := g.canonicalizeEntitySet(snapshot.Version, snapshotVersionTime(snapshot))
+	entityAliases, err := g.canonicalizeEntitySet(snapshot.Version, snapshotVersionTime(snapshot))
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(g.CITypes) > 0 && g.Entities.Len() > 0 {
+		if err := g.validateEntitiesAgainstCITypesForKinds(nil); err != nil {
+			return nil, nil, err
+		}
+	}
 	edges := make([]Edge, 0, len(snapshot.Edges))
 	for _, edge := range snapshot.Edges {
+		if edge.Version < 0 || edge.Version > snapshot.Version {
+			return nil, nil, fmt.Errorf("edge %q version %d is outside snapshot version %d", edge.ID, edge.Version, snapshot.Version)
+		}
 		normalized, err := normalizeEdge(edge)
 		if err != nil {
 			return nil, nil, err
@@ -124,7 +154,10 @@ func fromSnapshot(snapshot Snapshot, dropMissing bool) (*Graph, []Edge, error) {
 		}
 		edges = append(edges, normalized)
 	}
-	g.Edges, _ = mergeEdgeList(edges, snapshot.Version, snapshotVersionTime(snapshot))
+	g.Edges, _, err = mergeEdgeList(edges, snapshot.Version, snapshotVersionTime(snapshot))
+	if err != nil {
+		return nil, nil, err
+	}
 	dropped := []Edge{}
 	if dropMissing {
 		for id, edge := range g.Edges.All() {

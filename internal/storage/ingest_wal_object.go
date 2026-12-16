@@ -175,11 +175,12 @@ func (c IngestWALConfig) streamPrefix() string {
 }
 
 type IngestWALRecord struct {
-	Type    IngestWALRecordType
-	LSN     uint64
-	Payload []byte
-	Segment string
-	Offset  int64
+	Type            IngestWALRecordType
+	LSN             uint64
+	Payload         []byte
+	Segment         string
+	Offset          int64
+	checkpointEpoch int64
 }
 
 type ingestWALAppendResult struct {
@@ -245,8 +246,11 @@ func (l ingestWALLiveRecords) update(recordID string, ref ingestWALFrameRef) {
 			l[recordID] = []ingestWALFrameRef{ref}
 			return
 		}
-		// Keep original ACCEPTED frame + latest intermediate state frame.
 		if existing[0].kind == IngestWALAccepted {
+			if ref.kind == IngestWALPublished && len(existing) > 1 && existing[1].kind == IngestWALPrepared {
+				l[recordID] = []ingestWALFrameRef{existing[0], existing[1], ref}
+				return
+			}
 			l[recordID] = []ingestWALFrameRef{existing[0], ref}
 		} else {
 			l[recordID] = []ingestWALFrameRef{ref}
@@ -286,6 +290,17 @@ type encodedWALPreparedItem struct {
 type objectWALLiveRecord struct {
 	accepted *IngestWALRecord
 	latest   *IngestWALRecord
+	// A legacy PUBLISHED marker changes state without repeating the plan.
+	planBeforePublish *IngestWALRecord
+}
+
+func (e *objectWALLiveRecord) progress(rec *IngestWALRecord) {
+	if rec.Type == IngestWALPrepared {
+		e.planBeforePublish = nil
+	} else if e.latest != nil && e.latest.Type == IngestWALPrepared {
+		e.planBeforePublish = e.latest
+	}
+	e.latest = rec
 }
 
 var (
@@ -352,14 +367,6 @@ type IngestWAL struct {
 
 type objectWALCheckpointMeta struct {
 	Epoch int64 `json:"epoch,omitempty"`
-}
-
-func decodeObjectWALCheckpointMeta(payload []byte) objectWALCheckpointMeta {
-	var m objectWALCheckpointMeta
-	if len(payload) > 0 {
-		_ = json.Unmarshal(payload, &m)
-	}
-	return m
 }
 
 func encodeObjectWALCheckpointMeta(epoch int64) []byte {
@@ -472,10 +479,7 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 
 	ckptLSN, ckptSize, ckptFound, ckptErr := decodeObjectWALKey(context.Background(), objects, checkpointKey, func(rec IngestWALRecord) error {
 		if rec.Type == IngestWALCheckpointMeta {
-			meta := decodeObjectWALCheckpointMeta(rec.Payload)
-			if meta.Epoch > ckptEpoch {
-				ckptEpoch = meta.Epoch
-			}
+			ckptEpoch = max(ckptEpoch, rec.checkpointEpoch)
 			ckptWatermark = max(ckptWatermark, rec.LSN)
 			if !ckptHasLive {
 				// Watermark-only checkpoint (0 live records): preserve epoch & LSN
@@ -511,71 +515,21 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 		return nil, fmt.Errorf("%w: WAL stream epoch %d exceeded acquired lease epoch %d", ErrIngestWALLocked, max(ckptEpoch, maxSegEpoch), acquired.epoch)
 	}
 
+	tail := objectWALReplay{watermark: ckptWatermark, through: highestLSN, hasCheckpoint: hasCheckpoint, apply: applyAndTrack}
 	for _, seg := range parsed {
-		var segLastLSN uint64
-		var segBytes int64
-		var segFound bool
-		var decodeErr error
-		if seg.epoch < maxSegEpoch {
-			// Multi-epoch recovery: buffer older-epoch segment records so we can
-			// discard the entire segment if any record spills into a higher epoch's LSN range.
-			var segRecs []IngestWALRecord
-			_, segBytes, segFound, decodeErr = decodeObjectWALKey(withObjectSizeHint(context.Background(), seg.info.Key, seg.info.Size), objects, seg.info.Key, func(rec IngestWALRecord) error {
-				segLastLSN = max(segLastLSN, rec.LSN)
-				rec.Payload = append([]byte(nil), rec.Payload...)
-				segRecs = append(segRecs, rec)
-				return nil
-			})
-			if decodeErr != nil {
-				return nil, decodeErr
-			}
-			if !segFound {
-				continue
-			}
-			if hiMin, hasHi := higherMinLSN[seg.epoch]; hasHi && segLastLSN >= hiMin {
-				staleZombies = append(staleZombies, seg)
-				continue
-			}
-			for _, rec := range segRecs {
-				if rec.LSN <= ckptWatermark {
-					continue
-				}
-				if applyErr := applyAndTrack(rec); applyErr != nil {
-					return nil, applyErr
-				}
-			}
-		} else {
-			// Highest-epoch segment: stream directly without buffering payloads so
-			// recovery memory stays strictly bounded even with 128 MiB terminal history.
-			_, segBytes, segFound, decodeErr = decodeObjectWALKey(withObjectSizeHint(context.Background(), seg.info.Key, seg.info.Size), objects, seg.info.Key, func(rec IngestWALRecord) error {
-				segLastLSN = max(segLastLSN, rec.LSN)
-				if rec.LSN <= ckptWatermark {
-					return nil
-				}
-				return applyAndTrack(rec)
-			})
-			if decodeErr != nil {
-				return nil, decodeErr
-			}
-			if !segFound {
-				continue
-			}
+		meta, stale, err := tail.segment(context.Background(), objects, seg, higherMinLSN[seg.epoch])
+		if err != nil {
+			return nil, err
 		}
-		if segLastLSN == 0 {
-			segLastLSN = seg.firstLSN
+		if stale {
+			staleZombies = append(staleZombies, seg)
+			continue
 		}
-		highestLSN = max(highestLSN, segLastLSN)
 		highestSeq = max(highestSeq, seg.seq)
-		totalBytes += segBytes
-		segments = append(segments, objectWALSegmentMeta{
-			epoch:    seg.epoch,
-			seq:      seg.seq,
-			firstLSN: seg.firstLSN,
-			lastLSN:  segLastLSN,
-			key:      seg.info.Key,
-			bytes:    segBytes,
-		})
+		totalBytes += meta.bytes
+		segments = append(segments, meta)
 	}
+	highestLSN = tail.through
 	if highestLSN == math.MaxUint64 || highestSeq == math.MaxUint64 {
 		return nil, fmt.Errorf("%w: WAL sequence exhausted", ErrIngestWALCorrupt)
 	}
@@ -588,6 +542,7 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 		live:           liveState,
 		ckptMeta:       ckptMeta,
 		ckptBytes:      ckptBytes,
+		ckptLSN:        ckptWatermark,
 		ckptHasLive:    ckptHasLive,
 		totalBytes:     totalBytes,
 		nextLSN:        highestLSN + 1,
@@ -623,9 +578,7 @@ func probeObservedObjectWALEpoch(ctx context.Context, objects ObjectStore, check
 	var maxEpoch int64
 	_, _, _, ckptErr := decodeObjectWALKey(ctx, objects, checkpointKey, func(rec IngestWALRecord) error {
 		if rec.Type == IngestWALCheckpointMeta {
-			if meta := decodeObjectWALCheckpointMeta(rec.Payload); meta.Epoch > maxEpoch {
-				maxEpoch = meta.Epoch
-			}
+			maxEpoch = max(maxEpoch, rec.checkpointEpoch)
 		}
 		return nil
 	})
@@ -659,6 +612,11 @@ func ensureObjectWALLeaseAboveObservedEpochs(
 	if observedMaxEpoch < acquired.epoch {
 		return acquired, nil
 	}
+	nextEpoch, err := coord.AdvanceEpoch(observedMaxEpoch, 1)
+	if err != nil {
+		_ = releaseObjectWALStreamLease(ctx, objects, leaseKey, acquired)
+		return acquiredWALStreamLease{}, err
+	}
 	if cs := FindCoordinatedObjectStore(objects); cs != nil && acquired.fenceNS != "" {
 		if setter, ok := cs.Coord().(coord.EpochWatermarkSetter); ok {
 			if bumpErr := setter.EnsureMinEpoch(ctx, acquired.fenceNS, observedMaxEpoch); bumpErr != nil {
@@ -671,10 +629,14 @@ func ensureObjectWALLeaseAboveObservedEpochs(
 		if reErr != nil {
 			return acquiredWALStreamLease{}, reErr
 		}
+		if reacquired.epoch < nextEpoch {
+			_ = releaseObjectWALStreamLease(ctx, objects, leaseKey, reacquired)
+			return acquiredWALStreamLease{}, fmt.Errorf("%w: could not advance WAL epoch beyond %d", ErrIngestWALLocked, observedMaxEpoch)
+		}
 		return reacquired, nil
 	}
 	bumped := acquired
-	bumped.epoch = observedMaxEpoch + 1
+	bumped.epoch = nextEpoch
 	renewed, rErr := renewObjectWALStreamLease(ctx, objects, leaseKey, streamID, bumped, ttl)
 	if rErr != nil {
 		_ = releaseObjectWALStreamLease(ctx, objects, leaseKey, acquired)
@@ -909,7 +871,10 @@ func acquireObjectWALStreamLease(ctx context.Context, objects ObjectStore, key s
 			if existingSegs, listErr := objects.List(ctx, segPrefix); listErr == nil {
 				for _, seg := range existingSegs {
 					if ep, _, _, ok := parseObjectWALSegmentName(path.Base(seg.Key)); ok && ep >= next.FenceEpoch {
-						next.FenceEpoch = ep + 1
+						next.FenceEpoch, err = coord.AdvanceEpoch(ep, 1)
+						if err != nil {
+							return acquiredWALStreamLease{}, err
+						}
 					}
 				}
 			}
@@ -933,14 +898,18 @@ func acquireObjectWALStreamLease(ctx context.Context, objects ObjectStore, key s
 			return acquiredWALStreamLease{}, err
 		}
 		var current objectWALStreamLease
-		if json.Unmarshal(raw, &current) == nil {
-			if current.Token != "" && current.Token != ownerToken && !current.ExpiresAt.IsZero() && now.Before(current.ExpiresAt) {
-				return acquiredWALStreamLease{}, fmt.Errorf("%w: stream %q is owned until %s", ErrIngestWALLocked, streamID, current.ExpiresAt.Format(time.RFC3339))
-			}
-			if current.Token == ownerToken && current.FenceEpoch > 0 && !current.ExpiresAt.IsZero() && now.Before(current.ExpiresAt) {
-				next.FenceEpoch = current.FenceEpoch
-			} else if current.FenceEpoch >= next.FenceEpoch {
-				next.FenceEpoch = current.FenceEpoch + 1
+		if err := json.Unmarshal(raw, &current); err != nil || current.FenceEpoch < 0 {
+			return acquiredWALStreamLease{}, fmt.Errorf("%w: invalid stream lease in %q", ErrIngestWALCorrupt, key)
+		}
+		if current.Token != "" && current.Token != ownerToken && !current.ExpiresAt.IsZero() && now.Before(current.ExpiresAt) {
+			return acquiredWALStreamLease{}, fmt.Errorf("%w: stream %q is owned until %s", ErrIngestWALLocked, streamID, current.ExpiresAt.Format(time.RFC3339))
+		}
+		if current.Token == ownerToken && current.FenceEpoch > 0 && !current.ExpiresAt.IsZero() && now.Before(current.ExpiresAt) {
+			next.FenceEpoch = current.FenceEpoch
+		} else if current.FenceEpoch >= next.FenceEpoch {
+			next.FenceEpoch, err = coord.AdvanceEpoch(current.FenceEpoch, 1)
+			if err != nil {
+				return acquiredWALStreamLease{}, err
 			}
 		}
 		payload, err := json.Marshal(next)
@@ -1364,6 +1333,7 @@ type objectWALWriterState struct {
 	live            map[string]*objectWALLiveRecord
 	ckptMeta        ObjectMeta
 	ckptBytes       int64
+	ckptLSN         uint64
 	ckptHasLive     bool
 	totalBytes      int64
 	nextLSN         uint64
@@ -1549,6 +1519,10 @@ func (s *objectWALWriterState) flushGroup(requests []ingestWALAppendRequest) {
 		}
 		if s.nextLSN == 0 || uint64(len(admitted)) >= math.MaxUint64-s.nextLSN || s.nextSeq == 0 || s.nextSeq == math.MaxUint64 {
 			req.respCh <- ingestWALAppendResponse{err: fmt.Errorf("%w: WAL sequence exhausted", ErrIngestWALCorrupt)}
+			continue
+		}
+		if req.kind < IngestWALAccepted || req.kind > IngestWALFailed {
+			req.respCh <- ingestWALAppendResponse{err: fmt.Errorf("invalid WAL append type %d", req.kind)}
 			continue
 		}
 		frameBytes := int64(len(req.payload) + ingestWALHeaderBytes + ingestWALChecksumBytes)
@@ -1768,10 +1742,13 @@ func trackObjectWALLiveRecordOwned(live map[string]*objectWALLiveRecord, rec Ing
 					LSN:     rec.LSN,
 					Payload: singlePayload,
 				}
-				entry.latest = &cloned
+				entry.progress(&cloned)
 			}
 			return
 		}
+		// Legacy PREPARED envelopes are retained whole, unlike the batch
+		// above. A replay visitor can reuse its own input buffer.
+		rec.Payload = bytes.Clone(rec.Payload)
 	}
 	recordID := knownRecordID
 	if recordID == "" {
@@ -1800,12 +1777,15 @@ func trackObjectWALLiveRecordOwned(live map[string]*objectWALLiveRecord, rec Ing
 				LSN:     rec.LSN,
 				Payload: rec.Payload,
 			}
-			entry.latest = &owned
+			entry.progress(&owned)
 		}
 	}
 }
 
 func encodeIngestWALFrame(w io.Writer, kind IngestWALRecordType, lsn uint64, payload []byte) error {
+	if len(payload) > ingestWALMaxPayload {
+		return ErrIngestWALRecordTooLarge
+	}
 	var header [ingestWALHeaderBytes]byte
 	copy(header[0:4], ingestWALMagic)
 	binary.BigEndian.PutUint16(header[4:6], ingestWALFormatVersion)
@@ -1819,14 +1799,16 @@ func encodeIngestWALFrame(w io.Writer, kind IngestWALRecordType, lsn uint64, pay
 	var trailer [ingestWALChecksumBytes]byte
 	binary.BigEndian.PutUint32(trailer[:], crc)
 
-	if _, err := w.Write(header[:]); err != nil {
-		return err
+	for _, part := range [][]byte{header[:], payload, trailer[:]} {
+		n, err := w.Write(part)
+		if err != nil {
+			return err
+		}
+		if n != len(part) {
+			return io.ErrShortWrite
+		}
 	}
-	if _, err := w.Write(payload); err != nil {
-		return err
-	}
-	_, err := w.Write(trailer[:])
-	return err
+	return nil
 }
 
 func decodeIngestWALFrames(data []byte, segment string, visit func(IngestWALRecord) error) (uint64, error) {
@@ -1841,9 +1823,17 @@ func decodeIngestWALReader(r io.Reader, segment string, visit func(IngestWALReco
 		header  [ingestWALHeaderBytes]byte
 		trailer [ingestWALChecksumBytes]byte
 	)
+	base := path.Base(segment)
+	_, seq, first, numbered := parseObjectWALSegmentName(base)
+	isCheckpoint := base == ingestWALCheckpointObject
+	var hasWatermark bool
+	var lastKind IngestWALRecordType
 	for {
 		n, err := io.ReadFull(r, header[:])
 		if errors.Is(err, io.EOF) && n == 0 {
+			if (numbered && offset == 0) || (isCheckpoint && !hasWatermark) {
+				return 0, offset, fmt.Errorf("%w: incomplete WAL object %q", ErrIngestWALCorrupt, segment)
+			}
 			return lastLSN, offset, nil
 		}
 		if err != nil {
@@ -1861,6 +1851,21 @@ func decodeIngestWALReader(r io.Reader, segment string, visit func(IngestWALReco
 		}
 		kind := IngestWALRecordType(header[6])
 		lsn := binary.BigEndian.Uint64(header[8:16])
+		if hasWatermark || kind < IngestWALAccepted || kind > IngestWALCheckpointMeta || (lsn == 0 && kind != IngestWALCheckpointMeta) || lsn < lastLSN {
+			return 0, offset, fmt.Errorf("%w: invalid frame type %d or LSN %d in %q after %d", ErrIngestWALCorrupt, kind, lsn, segment, lastLSN)
+		}
+		// A checkpoint splits a batched plan into one PREPARED per live
+		// request. No other data frames can share a position in WAL order.
+		if isCheckpoint && offset != 0 && lsn == lastLSN && kind != IngestWALCheckpointMeta &&
+			(kind != IngestWALPrepared || lastKind != IngestWALPrepared) {
+			return 0, offset, fmt.Errorf("%w: ambiguous checkpoint LSN %d in %q", ErrIngestWALCorrupt, lsn, segment)
+		}
+		lastKind = kind
+		// Check the first LSN here. The replay frontier validates continuity
+		// after obsolete segments are removed. Checkpoints can be sparse.
+		if numbered && (seq == 0 || kind == IngestWALCheckpointMeta || (offset == 0 && lsn != first)) {
+			return 0, offset, fmt.Errorf("%w: inconsistent segment %q at LSN %d", ErrIngestWALCorrupt, segment, lsn)
+		}
 		payloadLen := int64(binary.BigEndian.Uint32(header[16:20]))
 		if payloadLen < 0 || payloadLen > ingestWALMaxPayload {
 			return 0, offset, fmt.Errorf("%w: invalid WAL payload size %d in %q", ErrIngestWALCorrupt, payloadLen, segment)
@@ -1890,6 +1895,14 @@ func decodeIngestWALReader(r io.Reader, segment string, visit func(IngestWALReco
 			Payload: payload,
 			Segment: segment,
 			Offset:  offset,
+		}
+		if kind == IngestWALCheckpointMeta {
+			var m *objectWALCheckpointMeta
+			if err := json.Unmarshal(payload, &m); err != nil || m == nil || m.Epoch < 0 {
+				return 0, offset, fmt.Errorf("%w: invalid checkpoint metadata in %q", ErrIngestWALCorrupt, segment)
+			}
+			rec.checkpointEpoch = m.Epoch
+			hasWatermark = true
 		}
 		if err := visit(rec); err != nil {
 			return 0, offset, err

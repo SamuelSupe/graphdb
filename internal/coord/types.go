@@ -3,6 +3,8 @@ package coord
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"strings"
 	"time"
 )
@@ -134,6 +136,18 @@ type Store interface {
 type Inspector interface {
 	Stats(ctx context.Context) (Stats, error)
 	ListLeases(ctx context.Context, namespacePrefix string) ([]Lease, error)
+}
+
+// MaxDurableRevision leaves the high bit for ephemeral entries.
+const MaxDurableRevision uint64 = 1<<63 - 1
+
+// AdvanceEpoch is shared by normal writer takeovers and recovery, which
+// may reserve a larger margin. An exhausted watermark must never wrap.
+func AdvanceEpoch(current, increment int64) (int64, error) {
+	if current < 0 || increment <= 0 || current > math.MaxInt64-increment {
+		return 0, fmt.Errorf("coord: cannot advance epoch %d by %d", current, increment)
+	}
+	return current + increment, nil
 }
 
 type EpochWatermarkSetter interface {

@@ -254,3 +254,118 @@ func assertEntityPageEqual(t *testing.T, actual []graph.Entity, actualCursor str
 		}
 	}
 }
+
+func TestEntityScanResumesInsideIDContainingSeparator(t *testing.T) {
+	ctx := context.Background()
+	g := graph.New()
+	g.Version = 3
+	shard := entityShardID("a\x00first")
+	var ids []string
+	for i := 0; i < 10000 && len(ids) < 3; i++ {
+		id := fmt.Sprintf("a\x00%05d", i)
+		if entityShardID(id) == shard {
+			ids = append(ids, id)
+			g.Entities.Set(id, graph.Entity{ID: id, Kind: "item"})
+		}
+	}
+	if len(ids) != 3 {
+		t.Fatal("fixture needs three IDs in the same shard")
+	}
+	cache := NewReaderCache(NewTenantStore(NewMemoryStore(), "test"), time.Minute)
+	manifest := Manifest{TenantID: "tenant-a", Version: g.Version}
+	if err := cache.storeEntryLocked("tenant-a", cacheEntry{graph: g, manifest: manifest, bytes: readerCacheEntryBytes(loadedGraph{Graph: g})}); err != nil {
+		t.Fatal(err)
+	}
+	for _, list := range []func(context.Context, string, *graph.Graph, Manifest, EntityScanOptions) (EntityScanResult, error){ListEntitiesFromGraph, cache.ListEntitiesFromReadView} {
+		options := EntityScanOptions{Limit: 1}
+		for i, want := range ids {
+			page, err := list(ctx, "tenant-a", g, manifest, options)
+			if err != nil || len(page.Entities) != 1 || page.Entities[0].ID != want || (page.NextCursor == "") != (i == len(ids)-1) {
+				t.Errorf("page %d got %+v err=%v want %q", i, page, err, want)
+				break
+			}
+			options.Cursor = page.NextCursor
+		}
+	}
+}
+
+func TestGraphScansRequireMatchingManifestVersion(t *testing.T) {
+	g := graph.New()
+	g.Version = 2
+	m := Manifest{Version: 3, TenantID: "tenant-a"}
+	if _, err := ListEntitiesFromGraph(context.Background(), "tenant-a", g, m, EntityScanOptions{MinVersion: 3}); err == nil {
+		t.Error("entity scan advertised a newer version than the data")
+	}
+	if _, err := ListEdgesFromGraph(context.Background(), "tenant-a", g, m, EdgeScanOptions{MinVersion: 3}); err == nil {
+		t.Error("edge scan advertised a newer version than the data")
+	}
+}
+
+func TestEdgePagesUseTheSameGroupOrderAsTheirCursor(t *testing.T) {
+	ctx := context.Background()
+	store := NewTenantStore(NewMemoryStore(), "test")
+	defer store.StopBackground()
+	// The second relation begins with the complete first group, followed
+	// by a byte smaller than the leading "e" of a canonical edge ID.
+	first := "uses"
+	second := first + "\x00" + edgeShardID("a") + "\x00!"
+	m := graph.Mutations{UpsertEntities: []graph.Entity{{ID: "a", Kind: "node"}, {ID: "b", Kind: "node"}},
+		UpsertRelationTypes: []graph.RelationType{{Name: first, FromKind: "node", ToKind: "node"}, {Name: second, FromKind: "node", ToKind: "node"}},
+		UpsertEdges:         []graph.Edge{{Type: first, From: "a", To: "b"}, {Type: second, From: "a", To: "b"}}}
+	if _, err := store.Commit(ctx, "tenant-a", m, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	g, manifest, err := store.Load(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := store.RebuildIndexes(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, list := range map[string]func(EdgeScanOptions) (EdgeScanResult, error){
+		"graph": func(o EdgeScanOptions) (EdgeScanResult, error) {
+			return ListEdgesFromGraph(ctx, "tenant-a", g, manifest, o)
+		},
+		"catalog": func(o EdgeScanOptions) (EdgeScanResult, error) {
+			return store.ListEdgesFromCatalog(ctx, "tenant-a", catalog, o)
+		},
+		"store": func(o EdgeScanOptions) (EdgeScanResult, error) { return store.ListEdges(ctx, "tenant-a", o) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			options := EdgeScanOptions{Limit: 1}
+			for i, want := range []string{first, second} {
+				page, err := list(options)
+				if err != nil || len(page.Edges) != 1 || page.Edges[0].Type != want || (page.NextCursor != "") != (i == 0) {
+					t.Fatalf("page %d got %+v, %v want %q", i, page, err, want)
+				}
+				options.Cursor = page.NextCursor
+			}
+		})
+	}
+}
+
+func TestScansRejectRepeatedCatalogShards(t *testing.T) {
+	ctx := context.Background()
+	store := NewTenantStore(NewMemoryStore(), "test")
+	defer store.StopBackground()
+	if _, err := store.Commit(ctx, "tenant-a", indexMutations(), CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := store.RebuildIndexes(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dup := catalog
+	dup.contentHash = ""
+	dup.EntityPages = append([]EntityPageSpec{catalog.EntityPages[0]}, catalog.EntityPages...)
+	if page, err := store.ListEntitiesFromCatalog(ctx, "tenant-a", dup, EntityScanOptions{Limit: 100}); err == nil {
+		t.Errorf("repeated entity shard returned %d rows", len(page.Entities))
+	}
+	dup = catalog
+	dup.contentHash = ""
+	dup.EdgeShards = append([]EdgeShard{catalog.EdgeShards[0]}, catalog.EdgeShards...)
+	if page, err := store.ListEdgesFromCatalog(ctx, "tenant-a", dup, EdgeScanOptions{Limit: 100}); err == nil {
+		t.Errorf("repeated edge shard returned %d rows", len(page.Edges))
+	}
+}

@@ -333,13 +333,24 @@ func indexCatalogRows(catalog IndexCatalog) ([]indexCatalogRow, error) {
 	for _, index := range catalog.Indexes {
 		count += len(index.Objects) + len(index.TopValues)
 	}
+	edges := make(map[[2]string]struct{}, len(catalog.EdgeShards))
 	for _, shard := range catalog.EdgeShards {
+		slot := [2]string{shard.RelationType, shard.Shard}
+		if _, duplicate := edges[slot]; duplicate || strings.IndexByte(shard.Shard, 0) >= 0 {
+			return nil, fmt.Errorf("duplicate or invalid edge shard %q for %q", shard.Shard, shard.RelationType)
+		}
+		edges[slot] = struct{}{}
 		count += len(shard.Objects)
 		if shard.AdjacencyRoot != nil {
 			count++
 		}
 	}
+	pages := make(map[string]struct{}, len(catalog.EntityPages))
 	for _, page := range catalog.EntityPages {
+		if _, duplicate := pages[page.Shard]; duplicate || strings.IndexByte(page.Shard, 0) >= 0 {
+			return nil, fmt.Errorf("duplicate or invalid entity shard %q", page.Shard)
+		}
+		pages[page.Shard] = struct{}{}
 		count += len(page.Objects)
 	}
 	rows := make([]indexCatalogRow, 0, count)

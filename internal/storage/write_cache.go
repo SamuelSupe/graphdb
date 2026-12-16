@@ -121,11 +121,7 @@ func (s *TenantStore) readerGraphForWrite(tenantID string, manifest Manifest, me
 			// ETag via publishWriterFence while keeping the exact same read set
 			// and logical graph digest. Adopt the freshly fetched manifest/meta
 			// so subsequent CAS publication preserves the new fence.
-			matched = sameManifestReadSet(entry.manifest, manifest) &&
-				entry.manifest.TenantID == manifest.TenantID &&
-				entry.manifest.HeadCommitID == manifest.HeadCommitID &&
-				entry.manifest.DataHash != "" &&
-				entry.manifest.DataHash == manifest.DataHash
+			matched = hasVerifiableGraphHash(manifest) && sameManifestReadSet(entry.manifest, manifest)
 		}
 		if matched {
 			// A legacy manifest can carry an older hash format; the writer's
@@ -160,6 +156,13 @@ func (loaded loadedGraph) legacyMergeThrough() int64 {
 
 func cachedManifestMatches(cached loadedGraph, manifest Manifest, meta ObjectMeta) bool {
 	if cached.Meta.Exists != meta.Exists || cached.Meta.ETag != meta.ETag {
+		return false
+	}
+	// putManifestMeta fills the fence on its private copy. An exact
+	// object ETag covers that metadata even when the publisher didn't
+	// retain it. Without an ETag we need the actual fence to agree.
+	if meta.ETag == "" && (cached.Manifest.WriterFence != manifest.WriterFence ||
+		cached.Manifest.WriterFenceEpoch != manifest.WriterFenceEpoch) {
 		return false
 	}
 	return sameManifestReadSet(cached.Manifest, manifest)

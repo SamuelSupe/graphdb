@@ -149,13 +149,20 @@ func (s *TenantStore) startTaskIDLocked(ctx context.Context, tenantID, taskType 
 		StartedAt:     now,
 		UpdatedAt:     now,
 	}
+	// Keep the caller's maps out of both the goroutine and the admission
+	// registry. The returned submission is safe for the caller to modify.
+	submission := task
+	task, err = taskSnapshot(task)
+	if err != nil {
+		return Task{}, fmt.Errorf("%w: invalid task data: %v", ErrInvalidArgument, err)
+	}
 	s.taskMu.Lock()
 	previous := s.taskActive[taskActiveKey(tenantID, taskType)]
 	s.taskMu.Unlock()
 	if active, reused, err := s.admitTaskMode(ctx, task, replace); err != nil {
 		return Task{}, err
 	} else if reused {
-		return active, nil
+		return taskSnapshot(active)
 	}
 	launchPending := true
 	defer func() {
@@ -187,7 +194,7 @@ func (s *TenantStore) startTaskIDLocked(ctx context.Context, tenantID, taskType 
 		defer s.taskWorkers.Done()
 		s.runTaskAdmitted(runCtx, cancel, task)
 	}()
-	return task, nil
+	return submission, nil
 }
 
 func (s *TenantStore) GetTask(ctx context.Context, tenantID string, taskID string) (Task, error) {
@@ -604,8 +611,12 @@ func validateTaskParams(taskType string, params map[string]any) error {
 		if value, exists := params["destination"]; exists && value != "" && value != "local" && value != "object" {
 			return fmt.Errorf("backup destination must be local or object")
 		}
-		if boolTaskParam(params, "automatic") && (intTaskParam(params, "keep_count") < 0 || intTaskParam(params, "keep_count") > 1000 || int64TaskParam(params, "max_age_seconds") < 0 || int64TaskParam(params, "max_age_seconds") > 10*365*86400) {
-			return fmt.Errorf("invalid automatic backup retention")
+		if boolTaskParam(params, "automatic") {
+			keep, _, keepErr := parseInt64TaskParam(params, "keep_count")
+			age, _, ageErr := parseInt64TaskParam(params, "max_age_seconds")
+			if keepErr != nil || ageErr != nil || keep < 0 || keep > 1000 || age < 0 || age > 10*365*86400 {
+				return fmt.Errorf("invalid automatic backup retention")
+			}
 		}
 	case TaskTypeTenantRestore:
 		if strings.TrimSpace(stringTaskParam(params, "backup_key")) == "" {
@@ -620,6 +631,9 @@ func validateTaskParams(taskType string, params map[string]any) error {
 	case TaskTypeBulkImport:
 		if strings.TrimSpace(stringTaskParam(params, "import_id")) == "" || strings.TrimSpace(stringTaskParam(params, "source_key")) == "" {
 			return fmt.Errorf("import_id and source_key are required for bulk_import task")
+		}
+		if _, _, err := parseInt64TaskParam(params, "batch_size"); err != nil {
+			return err
 		}
 		if _, err := normalizeImportOptions(ImportOptions{
 			Format: stringTaskParam(params, "format"), Source: stringTaskParam(params, "source"),
@@ -636,6 +650,11 @@ func validateTaskParams(taskType string, params map[string]any) error {
 		}
 		if present && val < 0 {
 			return fmt.Errorf("task numeric params must be non-negative")
+		}
+		// Task maps are JSON-normalized as float64 in Parquet. A changed
+		// integer could silently disable a deletion limit on retry.
+		if float64(val) >= float64(math.MaxInt64) || int64(float64(val)) != val {
+			return fmt.Errorf("%s cannot be stored exactly as a task parameter", key)
 		}
 	}
 	if dlAge, _, _ := parseInt64TaskParam(params, "deadletter_max_age_seconds"); dlAge > maxTaskDurationSeconds {

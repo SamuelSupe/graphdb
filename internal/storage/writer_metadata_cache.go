@@ -66,7 +66,16 @@ func (s *TenantStore) deleteCachedSourcePolicy(tenantID string) {
 }
 
 func (s *TenantStore) setCachedTenantConfig(tenant string, config TenantConfig, configured bool, meta ObjectMeta) {
-	cached := newCachedTenantConfig(config, configured, meta)
+	// Values supplied by PutTenantConfig/CreateTenant contain pointers owned
+	// by the caller. Cache the same independent values a fresh reader sees.
+	var owned TenantConfig
+	for _, entry := range tenantConfigEntries(config) {
+		if err := applyTenantConfigEntry(&owned, entry); err != nil {
+			s.deleteCachedTenantConfig(tenant)
+			return
+		}
+	}
+	cached := newCachedTenantConfig(owned, configured, meta)
 	s.lockMu.Lock()
 	evictOneCacheEntry(s.tenantConfigCache, tenant, maxWriterMetadataCacheEntries)
 	s.tenantConfigCache[tenant] = cached

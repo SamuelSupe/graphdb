@@ -83,6 +83,13 @@ func (g *Graph) ApplyCommitStorageCopyWithOptions(commit Commit, options ApplyOp
 // private storage COW graph. A no-op or invalid commit asks the caller to
 // discard the private graph and retry with per-commit isolation.
 func (g *Graph) ApplyCommitBatchStorageCopyWithOptions(commits []Commit, options []ApplyOptions) (*Graph, []ApplyReport, error) {
+	return g.ApplyCheckedCommitBatch(commits, options, nil)
+}
+
+// ApplyCheckedCommitBatch checks each logical version before applying its
+// successor to the same private graph. validate must neither retain nor mutate
+// the borrowed graph or report. An error discards the entire candidate batch.
+func (g *Graph) ApplyCheckedCommitBatch(commits []Commit, options []ApplyOptions, validate func(int, *Graph, ApplyReport) error) (*Graph, []ApplyReport, error) {
 	if len(commits) == 0 {
 		return g, nil, nil
 	}
@@ -146,6 +153,11 @@ func (g *Graph) ApplyCommitBatchStorageCopyWithOptions(commits []Commit, options
 		}
 		if !report.Changed {
 			return nil, reports, fmt.Errorf("%w: commit %d is a logical no-op", ErrBatchApplyRequiresIsolation, index)
+		}
+		if validate != nil {
+			if err := validate(index, next, report); err != nil {
+				return nil, reports, fmt.Errorf("%w: commit %d: %w", ErrBatchApplyRequiresIsolation, index, err)
+			}
 		}
 		reports = append(reports, report)
 	}
@@ -516,6 +528,9 @@ func (g *Graph) applyMutations(commit Commit, fieldsPrepared bool, legacyMerge b
 		}
 		previous, exists := g.Edges.Get(normalized.ID)
 		if exists {
+			if err := previous.checkIdentity(normalized.Type, normalized.From, normalized.To); err != nil {
+				return ApplyReport{}, err
+			}
 			var mergeReport ApplyReport
 			normalized, mergeReport = mergeEdgeForUpsertWithLegacy(previous, normalized, normalized.ID, incomingID, commit.Version, now, legacyMerge)
 			report.Suppressed = append(report.Suppressed, mergeReport.Suppressed...)

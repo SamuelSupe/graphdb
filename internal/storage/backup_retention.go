@@ -23,8 +23,14 @@ func (s *TenantStore) finishAutomaticBackup(ctx context.Context, task Task, entr
 			return nil, fmt.Errorf("automatic restore drill did not establish recoverability: %s", report.Proof.Message)
 		}
 		result["restore_drill"] = report
-	} else if _, err := s.Backups.Verify(ctx, entry.BackupKey); err != nil {
-		return nil, fmt.Errorf("verify uploaded backup: %w", err)
+	} else {
+		verified, err := s.Backups.Verify(ctx, entry.BackupKey)
+		if err != nil {
+			return nil, fmt.Errorf("verify uploaded backup: %w", err)
+		}
+		if !entry.Equal(backupstore.Entry{Manifest: verified, BackupKey: entry.BackupKey}) {
+			return nil, fmt.Errorf("uploaded backup changed before verification")
+		}
 	}
 	// Restore input already verifies the entire download; do not transfer it twice.
 	result["verified_at"] = mutationTime(ctx)
@@ -48,12 +54,26 @@ func (s *TenantStore) automaticBackupDrill(ctx context.Context, task Task, entry
 		defer admission.release()
 	}
 	task.Params = map[string]any{"backup_key": entry.BackupKey, "cleanup": true, "automatic": true, "target_tenant_id": "backup-verification"}
+	task.Checkpoint = mergeTaskMap(task.Checkpoint, map[string]any{"remote_snapshot_sha256": entry.SHA256})
 	return s.tenantRestoreDrillTask(ctx, task)
 }
 
-// Keep only a bounded newest set in memory. Listing or decoding errors stop
-// retention, and the freshly verified backup is always retained.
+type automaticBackupRepository interface {
+	List(ctx context.Context, tenant, cursor string, limit int) (backupstore.Page, error)
+	DeleteAutomatic(ctx context.Context, entry backupstore.Entry) error
+	ResumeAutomaticDeletion(ctx context.Context, entry backupstore.Entry) error
+}
+
 func (s *TenantStore) retainObjectBackups(ctx context.Context, task Task, verified backupstore.Entry) (int, error) {
+	return s.retainAutomaticBackups(ctx, task, verified, s.Backups)
+}
+
+// Collect the oldest bounded prefix before deleting anything. In ascending
+// order, entry i has exactly total-i-1 newer entries. One extra slot covers
+// the verified capture when it is itself among the oldest candidates.
+const backupDeletionLimit = 100
+
+func (s *TenantStore) retainAutomaticBackups(ctx context.Context, task Task, verified backupstore.Entry, repo automaticBackupRepository) (int, error) {
 	keep := intTaskParam(task.Params, "keep_count")
 	age := int64TaskParam(task.Params, "max_age_seconds")
 	if keep < 0 || keep > 1000 || age < 0 || age > 10*365*86400 {
@@ -62,97 +82,118 @@ func (s *TenantStore) retainObjectBackups(ctx context.Context, task Task, verifi
 	if keep == 0 && age == 0 {
 		return 0, nil
 	}
-	var newest []backupstore.Entry
-	walk := func(visit func(backupstore.Entry) (bool, error)) error {
-		cursor := ""
-		for {
-			page, err := s.Backups.List(ctx, task.TenantID, cursor, 100)
-			if err != nil {
-				return err
-			}
-			if page.InvalidManifests > 0 {
-				return fmt.Errorf("backup retention found %d invalid manifests", page.InvalidManifests)
-			}
-			for _, entry := range page.Backups {
-				if entry.Automatic {
-					if more, err := visit(entry); err != nil || !more {
-						return err
-					}
-				}
-			}
-			if page.NextCursor == "" {
-				return nil
-			}
-			if page.NextCursor <= cursor {
-				return fmt.Errorf("backup retention cursor did not advance")
-			}
-			cursor = page.NextCursor
+	var pending *backupstore.Entry
+	state := task
+	if task.ID != "" {
+		current, err := s.GetTask(ctx, task.TenantID, task.ID)
+		if err == nil {
+			state = current
+		} else if !errors.Is(err, ErrNotFound) {
+			return 0, fmt.Errorf("read backup retention checkpoint: %w", err)
 		}
 	}
-	newer := func(a, b backupstore.Entry) int {
-		if order := b.CreatedAt.Compare(a.CreatedAt); order != 0 {
+	if raw := state.Checkpoint["retention_pending"]; raw != nil {
+		encoded, err := json.Marshal(raw)
+		if err != nil {
+			return 0, err
+		}
+		if err := json.Unmarshal(encoded, &pending); err != nil {
+			return 0, err
+		}
+		if pending == nil || pending.BackupKey == "" || pending.TenantID != task.TenantID || !pending.Automatic {
+			return 0, fmt.Errorf("invalid automatic backup retention checkpoint")
+		}
+	}
+	older := func(a, b backupstore.Entry) int {
+		if order := a.CreatedAt.Compare(b.CreatedAt); order != 0 {
 			return order
 		}
-		return strings.Compare(b.BackupKey, a.BackupKey)
+		return strings.Compare(a.BackupKey, b.BackupKey)
 	}
-	if err := walk(func(entry backupstore.Entry) (bool, error) {
-		if i, _ := slices.BinarySearchFunc(newest, entry, newer); i < max(1, keep) {
-			newest = slices.Insert(newest, i, entry)
-			newest = newest[:min(len(newest), max(1, keep))]
+	var oldest []backupstore.Entry
+	var total int
+	var verifiedSeen, pendingSeen bool
+	cursor, previous := "", ""
+	for {
+		page, err := repo.List(ctx, task.TenantID, cursor, 100)
+		if err != nil {
+			return 0, err
 		}
-		return true, nil
-	}); err != nil {
-		return 0, err
+		if page.InvalidManifests > 0 {
+			return 0, fmt.Errorf("backup retention found %d invalid manifests", page.InvalidManifests)
+		}
+		for _, entry := range page.Backups {
+			if entry.BackupKey <= previous || entry.TenantID != task.TenantID {
+				return 0, fmt.Errorf("invalid automatic backup listing at %q", entry.BackupKey)
+			}
+			previous = entry.BackupKey
+			if pending != nil && entry.BackupKey == pending.BackupKey {
+				if !entry.Equal(*pending) {
+					return 0, fmt.Errorf("pending backup changed before retention")
+				}
+				pendingSeen = true
+			}
+			if !entry.Automatic {
+				continue
+			}
+			if entry.BackupKey == verified.BackupKey {
+				if !entry.Equal(verified) {
+					return 0, fmt.Errorf("verified automatic backup changed before retention")
+				}
+				verifiedSeen = true
+			}
+			total++
+			if i, _ := slices.BinarySearchFunc(oldest, entry, older); i <= backupDeletionLimit {
+				oldest = slices.Insert(oldest, i, entry)
+				oldest = oldest[:min(len(oldest), backupDeletionLimit+1)]
+			}
+		}
+		if page.NextCursor == "" {
+			break
+		}
+		if page.NextCursor <= cursor {
+			return 0, fmt.Errorf("backup retention cursor did not advance")
+		}
+		cursor = page.NextCursor
 	}
-	if len(newest) == 0 {
+	if !verifiedSeen {
 		return 0, fmt.Errorf("verified automatic backup missing from listing")
 	}
-	retained := make(map[string]bool, len(newest))
-	for _, entry := range newest {
-		retained[entry.BackupKey] = true
-	}
+
 	deleted := 0
-	remove := func(entry backupstore.Entry) error {
-		if entry.BackupKey == verified.BackupKey || entry.BackupKey == newest[0].BackupKey {
-			return nil
-		}
-		if entry.TenantID != task.TenantID {
-			return fmt.Errorf("retention checkpoint tenant mismatch")
-		}
+	remove := func(entry backupstore.Entry, apply func(context.Context, backupstore.Entry) error) error {
 		if err := s.updateTaskProgress(ctx, task, "backup_retention", deleted, 0, map[string]any{"retention_pending": taskResult(entry)}); err != nil {
 			return err
 		}
-		if err := s.Backups.DeleteAutomatic(ctx, entry); err != nil {
-			if errors.Is(err, backupstore.ErrBackupInUse) {
-				return nil
-			}
+		err := apply(ctx, entry)
+		if err == nil {
+			deleted++
+		} else if !errors.Is(err, backupstore.ErrBackupInUse) {
 			return err
 		}
-		deleted++
 		return s.updateTaskProgress(ctx, task, "backup_retention", deleted, 0, map[string]any{"retention_pending": nil})
 	}
-	state := s.taskStateOrLocal(ctx, task)
-	if raw := state.Checkpoint["retention_pending"]; raw != nil {
-		var entry backupstore.Entry
-		encoded, err := json.Marshal(raw)
-		if err != nil {
-			return deleted, err
-		}
-		if err := json.Unmarshal(encoded, &entry); err != nil {
-			return deleted, err
-		}
-		if err := remove(entry); err != nil {
+	// If the manifest is gone, finish payload cleanup. A still-visible
+	// pending entry participates in the current policy like any other.
+	if pending != nil && !pendingSeen {
+		if err := remove(*pending, repo.ResumeAutomaticDeletion); err != nil {
 			return deleted, err
 		}
 	}
 	cutoff := mutationTime(ctx).Add(-time.Duration(age) * time.Second)
-	err := walk(func(entry backupstore.Entry) (bool, error) {
-		if (keep > 0 && !retained[entry.BackupKey]) || (age > 0 && entry.CreatedAt.Before(cutoff)) {
-			if err := remove(entry); err != nil {
-				return false, err
+	for i, entry := range oldest {
+		newer := total - i - 1
+		if deleted == backupDeletionLimit || newer == 0 {
+			break
+		}
+		if entry.BackupKey == verified.BackupKey {
+			continue
+		}
+		if (keep > 0 && newer >= keep) || (age > 0 && entry.CreatedAt.Before(cutoff)) {
+			if err := remove(entry, repo.DeleteAutomatic); err != nil {
+				return deleted, err
 			}
 		}
-		return deleted < 100, nil
-	})
-	return deleted, err
+	}
+	return deleted, nil
 }

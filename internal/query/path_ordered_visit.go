@@ -23,11 +23,9 @@ func visitPathsInIdentityOrder(
 		}
 		depth = len(request.Path.Steps)
 	}
-	levelRequests := make([]Request, depth)
-	levelAllowed := make([]map[string]struct{}, depth)
-	for i := 0; i < depth; i++ {
-		levelRequests[i] = requestForPathLevel(request, i)
-		levelAllowed[i] = relationTypeSet(levelRequests[i])
+	levels, possible := pathLevels(request, depth)
+	if !possible {
+		return 0, nil
 	}
 	stack := graph.Path{
 		Entities: make([]graph.Entity, 1, depth+1),
@@ -43,8 +41,8 @@ func visitPathsInIdentityOrder(
 			return false, err
 		}
 		finalLevel := level+1 == depth
-		levelRequest := levelRequests[level]
-		allowed := levelAllowed[level]
+		levelRequest := levels[level].request
+		allowed := levels[level].allowed
 		processNeighbor := func(neighbor graph.Neighbor) (bool, error) {
 			budget.visited++
 			if pathContainsEntity(stack, neighbor.Entity.ID) {

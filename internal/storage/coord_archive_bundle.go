@@ -90,6 +90,26 @@ func decodeControlArchiveBundle(raw []byte) ([]controlArchiveBundleEntry, error)
 	return out, nil
 }
 
+// A CRC covers the encoded entries but not the revision in their object
+// name. Trust that revision for snapshot coverage only after binding both.
+func decodeNamedControlBundle(raw []byte, claimed uint64) ([]controlArchiveBundleEntry, error) {
+	entries, err := decodeControlArchiveBundle(raw)
+	if err != nil {
+		return nil, err
+	}
+	var last uint64
+	for _, entry := range entries {
+		if entry.Rev == 0 || entry.Rev > coord.MaxDurableRevision || entry.ObjectKey == "" || (entry.Deleted && len(entry.Data) > 0) {
+			return nil, fmt.Errorf("invalid control archive entry %q at revision %d", entry.ObjectKey, entry.Rev)
+		}
+		last = max(last, entry.Rev)
+	}
+	if last == 0 || last != claimed {
+		return nil, fmt.Errorf("control archive bundle revision mismatch: named %d, contains %d", claimed, last)
+	}
+	return entries, nil
+}
+
 func controlArchiveBundleKey(prefix string, maxRev uint64) string {
 	var nonce [6]byte
 	_, _ = rand.Read(nonce[:])
@@ -102,8 +122,8 @@ func parseControlArchiveBundleMaxRev(baseName string) (uint64, bool) {
 		return 0, false
 	}
 	stem := strings.TrimSuffix(strings.TrimPrefix(baseName, "r"), ".arc")
-	revStr, _, ok := strings.Cut(stem, "-")
-	if !ok || revStr == "" {
+	revStr, nonce, ok := strings.Cut(stem, "-")
+	if !ok || revStr == "" || nonce == "" || strings.Contains(stem, "/") {
 		return 0, false
 	}
 	rev, err := strconv.ParseUint(revStr, 10, 64)

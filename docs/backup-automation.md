@@ -74,4 +74,4 @@ The standalone built-in policy retains its count/age cleanup. The external worke
 
 Snapshots include committed tenant logical data, not pending WAL, all runtime state, ingestion identity history or shard-directory topology. Follow the existing offline archive procedure for complete cluster disaster recovery. This worker does not create a globally simultaneous multi-tenant snapshot or automatically restore production.
 
-Unreleased built-in scheduler correction: retries reuse the captured version within a bounded cycle (the store retry count, default3). When that cycle is exhausted, the next scheduled attempt captures a fresh backup instead of retrying a permanently damaged capture forever. This does not change the separate external worker policy or manually retried task identities.
+The built-in scheduler reuses the captured version for up to the configured number of store retries (three by default). When that cycle is exhausted, the next scheduled attempt captures a fresh backup instead of retrying a permanently damaged capture forever. This does not change the separate external worker policy or manually retried task identities.

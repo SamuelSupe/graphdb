@@ -57,39 +57,38 @@ func aliasConflictIssues(g *graph.Graph) []RepairIssue {
 }
 
 func duplicateCIIdentityIssues(g *graph.Graph) []RepairIssue {
-	owners := map[string][]string{}
+	owners := map[[3]string][]string{}
 	for id, entity := range g.Entities.All() {
 		ciType := g.CITypes[entity.Kind]
 		for _, key := range ciType.IdentityKeys {
-			signature, ok := repairIdentitySignature(entity, key)
+			signature, ok := graph.CIIdentitySignature(entity, key)
 			if !ok {
 				continue
 			}
-			owners[entity.Kind+"\x00"+key.Name+"\x00"+signature] = append(owners[entity.Kind+"\x00"+key.Name+"\x00"+signature], id)
+			tuple := [3]string{entity.Kind, key.Name, signature}
+			ids := owners[tuple]
+			if len(ids) == 0 || ids[len(ids)-1] != id {
+				owners[tuple] = append(ids, id)
+			}
 		}
 	}
 	issues := make([]RepairIssue, 0)
-	for signature, ids := range owners {
+	for parts, ids := range owners {
 		if len(ids) < 2 {
 			continue
 		}
 		sort.Strings(ids)
-		parts := strings.SplitN(signature, "\x00", 3)
 		issues = append(issues, RepairIssue{
 			Code:         "duplicate_ci_identity",
 			Severity:     "error",
 			ResourceType: "ci_identity",
-			ResourceID:   strings.ReplaceAll(signature, "\x00", "|"),
+			ResourceID:   strings.Join(parts[:], "|"),
 			Message:      "multiple entities share the same CI identity",
 			Repairable:   false,
 			Details:      map[string]any{"kind": parts[0], "identity_key": parts[1], "entities": ids},
 		})
 	}
 	return issues
-}
-
-func repairIdentitySignature(entity graph.Entity, key graph.IdentityKey) (string, bool) {
-	return graph.CIIdentitySignature(entity, key)
 }
 
 func edgeEndpointIssues(g *graph.Graph) []RepairIssue {

@@ -11,11 +11,11 @@ import (
 func (s *TenantStore) reuseUnchangedIndexCatalogObjects(tenantID string, catalog *IndexCatalog, previous IndexCatalog) {
 	previousIndexes := map[string]IndexSpec{}
 	for _, spec := range previous.Indexes {
-		previousIndexes[spec.Kind+"\x00"+spec.Field] = spec
+		previousIndexes[graph.IdentityTuple(spec.Kind, spec.Field)] = spec
 	}
 	for i := range catalog.Indexes {
 		spec := &catalog.Indexes[i]
-		previousSpec, ok := previousIndexes[spec.Kind+"\x00"+spec.Field]
+		previousSpec, ok := previousIndexes[graph.IdentityTuple(spec.Kind, spec.Field)]
 		if !ok {
 			continue
 		}
@@ -156,7 +156,7 @@ func (s *TenantStore) writeChangedParquetSecondaryIndexesFast(ctx context.Contex
 	}
 	var jobs []secondaryWriteJob
 	for _, index := range indexes {
-		spec, ok := specs[index.Kind+"\x00"+index.Field]
+		spec, ok := specs[graph.IdentityTuple(index.Kind, index.Field)]
 		if !ok {
 			continue
 		}
@@ -329,7 +329,7 @@ func (s *TenantStore) indexObjectUsesVersion(tenantID string, object IndexObject
 func indexCatalogSpecMap(catalog IndexCatalog) map[string]IndexSpec {
 	specs := make(map[string]IndexSpec, len(catalog.Indexes))
 	for _, spec := range catalog.Indexes {
-		specs[spec.Kind+"\x00"+spec.Field] = spec
+		specs[graph.IdentityTuple(spec.Kind, spec.Field)] = spec
 	}
 	return specs
 }

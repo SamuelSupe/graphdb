@@ -195,7 +195,7 @@ func (v *uniqueEntityValidator) conflictsWithAnyEntity(
 }
 
 func complexUniqueKey(value any) (string, bool) {
-	data, err := json.Marshal(value)
+	data, err := json.Marshal(EqualityValue(value))
 	if err != nil {
 		return "", false
 	}

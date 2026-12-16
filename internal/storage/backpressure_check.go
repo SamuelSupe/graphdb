@@ -219,7 +219,6 @@ func (s *TenantStore) objectStoreBackpressureError(err error) error {
 }
 
 func (s *TenantStore) checkQuotaAfterApply(ctx context.Context, tenantID string, previous *graph.Graph, next *graph.Graph) error {
-	_ = previous
 	if s.Backpressure == nil || next == nil {
 		return nil
 	}
@@ -227,19 +226,32 @@ func (s *TenantStore) checkQuotaAfterApply(ctx context.Context, tenantID string,
 	if err != nil {
 		return err
 	}
-	reasons := make([]BackpressureReason, 0, 2)
-	if config.MaxEntitiesPerTenant > 0 && next.Entities.Len() > config.MaxEntitiesPerTenant {
+	return checkGraphQuota(graphCounts(previous), graphCounts(next), config)
+}
+
+type graphCardinality struct{ entities, edges int }
+
+func graphCounts(g *graph.Graph) graphCardinality {
+	if g == nil {
+		return graphCardinality{}
+	}
+	return graphCardinality{entities: g.Entities.Len(), edges: g.Edges.Len()}
+}
+
+func checkGraphQuota(previous, next graphCardinality, config BackpressureConfig) error {
+	var reasons []BackpressureReason
+	if config.MaxEntitiesPerTenant > 0 && next.entities > config.MaxEntitiesPerTenant {
 		reasons = append(reasons, BackpressureReason{
 			Code:      "tenant_entity_quota_exceeded",
-			Current:   float64(next.Entities.Len()),
+			Current:   float64(next.entities),
 			Threshold: float64(config.MaxEntitiesPerTenant),
 			Message:   "tenant entity quota exceeded",
 		})
 	}
-	if config.MaxEdgesPerTenant > 0 && next.Edges.Len() > config.MaxEdgesPerTenant {
+	if config.MaxEdgesPerTenant > 0 && next.edges > config.MaxEdgesPerTenant {
 		reasons = append(reasons, BackpressureReason{
 			Code:      "tenant_edge_quota_exceeded",
-			Current:   float64(next.Edges.Len()),
+			Current:   float64(next.edges),
 			Threshold: float64(config.MaxEdgesPerTenant),
 			Message:   "tenant edge quota exceeded",
 		})
@@ -250,12 +262,9 @@ func (s *TenantStore) checkQuotaAfterApply(ctx context.Context, tenantID string,
 	return admission.NewError(reasons, config.RetryAfter)
 }
 
-func quotaDecreased(previous *graph.Graph, next *graph.Graph, config BackpressureConfig) bool {
-	if previous == nil || next == nil {
-		return false
-	}
-	entityOK := config.MaxEntitiesPerTenant <= 0 || next.Entities.Len() <= config.MaxEntitiesPerTenant || next.Entities.Len() < previous.Entities.Len()
-	edgeOK := config.MaxEdgesPerTenant <= 0 || next.Edges.Len() <= config.MaxEdgesPerTenant || next.Edges.Len() < previous.Edges.Len()
+func quotaDecreased(previous, next graphCardinality, config BackpressureConfig) bool {
+	entityOK := config.MaxEntitiesPerTenant <= 0 || next.entities <= config.MaxEntitiesPerTenant || next.entities < previous.entities
+	edgeOK := config.MaxEdgesPerTenant <= 0 || next.edges <= config.MaxEdgesPerTenant || next.edges < previous.edges
 	return entityOK && edgeOK
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 )
 
@@ -23,7 +24,7 @@ func (l *PersistedIndexLookup) StringSortKeys(ctx context.Context, kind, field s
 	if cache == nil || cache.max <= 0 || cache.maxBytes < int64(spec.EntryCount)*128 {
 		return nil, false, nil
 	}
-	cacheKey := "sort-key:" + l.TenantID + "\x00" + l.Catalog.contentHash + "\x00" + kind + "\x00" + field
+	cacheKey := "sort-key:" + l.TenantID + "\x00" + l.Catalog.contentHash + "\x00" + graph.IdentityTuple(kind, field)
 	byID, ok, err := cache.load(ctx, cacheKey, func() (map[string][]string, bool, error) {
 		return l.loadStringSortKeys(ctx, spec, ids, keep)
 	})

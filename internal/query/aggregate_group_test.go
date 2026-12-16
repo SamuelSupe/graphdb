@@ -77,3 +77,28 @@ func TestAggregateFiniteExtremes(t *testing.T) {
 		}
 	}
 }
+
+func TestNumericZeroHasOneBucketAcrossGroupingPaths(t *testing.T) {
+	g := graph.New()
+	row := func(id string, n float64) graph.Entity {
+		return graph.Entity{ID: id, Kind: "item", Fields: graph.Fields{
+			"zero": n, "nested": map[string]any{"v": []any{n, "-0"}},
+		}}
+	}
+	if err := g.ApplyCommit(graph.Commit{ID: "zeros", Version: 1, Mutations: graph.Mutations{
+		UpsertEntities: []graph.Entity{row("a", math.Copysign(0, -1)), row("b", 0)},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"zero", "nested"} {
+		resp, err := Execute(g, Request{Op: "match", Kind: "item", GroupBy: []string{field},
+			Aggregate: []Aggregation{{Op: "count"}, {Op: "count_by", Field: field, Name: "counts"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Groups) != 1 || resp.Groups[0].Aggregates["count"] != 2 || len(resp.Aggregates["counts"].(map[string]int)) != 1 {
+			t.Errorf("%s split equal values across buckets, groups=%v aggregate=%v", field, resp.Groups, resp.Aggregates)
+		}
+	}
+}

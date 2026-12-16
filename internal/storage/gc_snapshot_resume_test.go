@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
 
 // Flat snapshots sort by padded version, whereas sharded directories sort by
@@ -53,15 +55,12 @@ func TestLocalGCResumesSnapshotGroupsAcrossPages(t *testing.T) {
 				}
 			}
 			for version := int64(firstVersion); version <= versions; version++ {
-				keys := []string{store.snapshotKey("tenant-a", version)}
-				if version >= versions-1 {
-					keys = append(keys, store.snapshotCatalogKey("tenant-a", version))
-				}
-				for _, key := range keys {
-					put(key)
-					if version < versions-1 {
-						want[key] = true
-					}
+				key := store.snapshotKey("tenant-a", version)
+				put(key)
+				if version < versions-1 {
+					want[key] = true
+				} else if _, err := store.putShardedSnapshot(ctx, "tenant-a", graph.Snapshot{Version: version}); err != nil {
+					t.Fatal(err)
 				}
 			}
 			for i := range tt.children {
@@ -145,6 +144,9 @@ func TestS3GCSnapshotBatchResumesWithFreshRetention(t *testing.T) {
 		if err := files.Put(ctx, s.snapshotKey(tenant, v), []byte("snapshot fixture")); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := s.putShardedSnapshot(ctx, tenant, graph.Snapshot{Version: m.SnapshotVersion}); err != nil {
+		t.Fatal(err)
 	}
 	var children []string
 	for i := range 70 {

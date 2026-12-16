@@ -36,7 +36,7 @@ func NormalizeSourcePolicy(policy SourcePolicy) (SourcePolicy, error) {
 }
 
 func normalizeFieldAliasRules(rules []FieldAliasRule) ([]FieldAliasRule, error) {
-	seen := map[string]struct{}{}
+	seen := map[[3]string]struct{}{}
 	out := make([]FieldAliasRule, 0, len(rules))
 	for _, rule := range rules {
 		rule.Source = strings.TrimSpace(rule.Source)
@@ -54,7 +54,7 @@ func normalizeFieldAliasRules(rules []FieldAliasRule) ([]FieldAliasRule, error) 
 			if alias == canonical {
 				continue
 			}
-			key := rule.Source + "\x00" + rule.Kind + "\x00" + alias
+			key := [3]string{rule.Source, rule.Kind, alias}
 			if _, ok := seen[key]; ok {
 				return nil, fmt.Errorf("duplicate source policy field alias %q for source %q kind %q", alias, rule.Source, rule.Kind)
 			}
@@ -77,7 +77,7 @@ func normalizeFieldAliasRules(rules []FieldAliasRule) ([]FieldAliasRule, error) 
 }
 
 func normalizeFieldPriorityRules(rules []FieldPriorityRule) ([]FieldPriorityRule, error) {
-	seen := map[string]struct{}{}
+	seen := map[[3]string]struct{}{}
 	out := make([]FieldPriorityRule, 0, len(rules))
 	for _, rule := range rules {
 		rule.Source = strings.TrimSpace(rule.Source)
@@ -91,7 +91,7 @@ func normalizeFieldPriorityRules(rules []FieldPriorityRule) ([]FieldPriorityRule
 			if field == "" {
 				return nil, fmt.Errorf("source policy field priority field is required")
 			}
-			key := rule.Source + "\x00" + rule.Kind + "\x00" + field
+			key := [3]string{rule.Source, rule.Kind, field}
 			if _, ok := seen[key]; ok {
 				return nil, fmt.Errorf("duplicate source policy field priority %q for source %q kind %q", field, rule.Source, rule.Kind)
 			}
@@ -308,7 +308,7 @@ func applyPolicyToEntityIndexed(entity *Entity, idx *sourcePolicyIndex) {
 	entity.ExternalID = strings.TrimSpace(entity.ExternalID)
 	rawSources := entity.Sources
 	entity.Sources = make([]EntitySource, 0, len(rawSources))
-	seen := make(map[string]int, len(rawSources))
+	seen := make(map[[2]string]int, len(rawSources))
 	for _, item := range rawSources {
 		item.Source = strings.TrimSpace(item.Source)
 		item.ExternalID = strings.TrimSpace(item.ExternalID)
@@ -319,7 +319,7 @@ func applyPolicyToEntityIndexed(entity *Entity, idx *sourcePolicyIndex) {
 			item.Confidence = 0
 		}
 		item.Priority = idx.priorityFor(item.Source)
-		key := item.Source + "\x00" + item.ExternalID
+		key := [2]string{item.Source, item.ExternalID}
 		if pos, exists := seen[key]; exists {
 			if item.Priority > entity.Sources[pos].Priority ||
 				(item.Priority == entity.Sources[pos].Priority && item.Confidence > entity.Sources[pos].Confidence) {

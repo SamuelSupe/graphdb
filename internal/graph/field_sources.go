@@ -1,7 +1,6 @@
 package graph
 
 import (
-	"encoding/json"
 	"reflect"
 	"time"
 )
@@ -171,11 +170,10 @@ func appendUniqueArrayField(existing any, incoming any) ([]any, bool, bool) {
 			scalars[key] = struct{}{}
 			return exists
 		}
-		encoded, err := json.Marshal(value)
-		if err != nil {
+		key, indexed := complexUniqueKey(value)
+		if !indexed {
 			return arrayContainsValue(merged, value)
 		}
-		key := string(encoded)
 		// JSON narrows the candidates; DeepEqual preserves composite value
 		// semantics for callers whose values have not been JSON-normalized.
 		for _, previous := range objects[key] {

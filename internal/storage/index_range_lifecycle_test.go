@@ -130,6 +130,22 @@ func TestRangeMigrationDoesNotDuplicateLegacyBucketCandidates(t *testing.T) {
 	if _, ok, err := lookup.GetEntity(ctx, first, nil); err != nil || !ok {
 		t.Fatal("range candidate hid a legacy entity", err)
 	}
+	options := EntityScanOptions{Shard: entityShardID(first), Limit: 1}
+	var seen []string
+	for range 2 {
+		page, err := store.ListEntitiesFromCatalog(ctx, "tenant-a", catalog, options)
+		if err != nil || len(page.Entities) != 1 {
+			t.Fatalf("mixed-layout shard scan %v, err=%v", page, err)
+		}
+		seen = append(seen, page.Entities[0].ID)
+		options.Cursor = page.NextCursor
+		if options.Cursor == "" {
+			break
+		}
+	}
+	if len(seen) != 2 || seen[0] != second || seen[1] != first || options.Cursor != "" {
+		t.Fatalf("missing or repeated row across shard layouts, IDs=%q", seen)
+	}
 	store.WriteIndexRangePages = true
 	result, err := store.CommitWithReport(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: first, Kind: "host", Fields: graph.Fields{"updated": true}}}}, CommitOptions{})
 	if err != nil || len(result.IndexWarnings) != 0 {

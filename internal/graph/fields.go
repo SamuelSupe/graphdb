@@ -2,8 +2,10 @@ package graph
 
 import (
 	"encoding/json"
+	"maps"
 	"math"
 	"reflect"
+	"slices"
 	"strconv"
 )
 
@@ -161,4 +163,54 @@ func fieldValuesEqual(left any, right any) bool {
 		return leftKey == rightKey
 	}
 	return reflect.DeepEqual(left, right)
+}
+
+// EqualityValue returns a read-only view of a normalized JSON field for grouping
+// and uniqueness. Numeric equality ignores the sign of zero, including inside
+// arrays and objects. Storage and content hashes must keep the original bits.
+func EqualityValue(value any) any {
+	out, _ := coalesceSignedZeros(value)
+	return out
+}
+
+func coalesceSignedZeros(value any) (any, bool) {
+	switch v := value.(type) {
+	case float64:
+		if v == 0 && math.Signbit(v) {
+			return float64(0), true
+		}
+	case float32:
+		if v == 0 && math.Signbit(float64(v)) {
+			return float32(0), true
+		}
+	case []any:
+		var out []any
+		for i, item := range v {
+			if normalized, changed := coalesceSignedZeros(item); changed {
+				if out == nil {
+					out = slices.Clone(v)
+				}
+				out[i] = normalized
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+	case Fields:
+		return coalesceSignedZeros(map[string]any(v))
+	case map[string]any:
+		var out map[string]any
+		for key, item := range v {
+			if normalized, changed := coalesceSignedZeros(item); changed {
+				if out == nil {
+					out = maps.Clone(v)
+				}
+				out[key] = normalized
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+	}
+	return value, false
 }

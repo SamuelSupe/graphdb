@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -100,7 +102,18 @@ func (s *IngestService) Wait(ctx context.Context, acceptance IngestAcceptance) (
 	result, err = pending.result, pending.err
 	s.mu.RUnlock()
 	phase = "completed"
-	return result, err
+	return copyIngestResult(result), err
+}
+
+func copyIngestResult(result IngestResult) IngestResult {
+	result.Failures = slices.Clone(result.Failures)
+	result.Conflicts = slices.Clone(result.Conflicts)
+	for i := range result.Conflicts {
+		conflict := &result.Conflicts[i]
+		conflict.ExistingValue = graph.CopyFieldValue(conflict.ExistingValue)
+		conflict.IncomingValue = graph.CopyFieldValue(conflict.IncomingValue)
+	}
+	return result
 }
 
 func (s *IngestService) Status(ctx context.Context, tenantID string, source string, collectorID string, batchID string) (IngestBatchStatus, error) {
@@ -200,7 +213,7 @@ func ingestBatchStatusFromRecord(
 	record IngestBatchRecord,
 	state string,
 ) IngestBatchStatus {
-	result := record.Result
+	result := copyIngestResult(record.Result)
 	return IngestBatchStatus{
 		WriterID:    ownerID,
 		TenantID:    tenantID,
@@ -302,7 +315,7 @@ func statusFromPending(pending *ingestPending, ownerID string, durability string
 		RecoveryPending: pending.state != IngestStateCommitted && pending.state != IngestStateFailed,
 	}
 	if pending.state == IngestStateCommitted || pending.state == IngestStateFailed {
-		result := pending.result
+		result := copyIngestResult(pending.result)
 		status.Result = &result
 	}
 	if pending.err != nil {

@@ -37,10 +37,13 @@ func (s *TenantStore) compiledScanCatalog(tenantID string, catalog IndexCatalog,
 	compiled := &compiledScanCatalog{
 		contentHash: contentHash,
 		entitySpecs: make(map[string]*compiledEntitySpec, len(catalog.EntityPages)),
-		edgeSpecs:   edgeShardSpecMap(catalog),
+		edgeSpecs:   make(map[string]EdgeShard, len(catalog.EdgeShards)),
 	}
 	compiled.entityShards = make([]string, 0, len(catalog.EntityPages))
 	for _, page := range catalog.EntityPages {
+		if compiled.entitySpecs[page.Shard] != nil {
+			return nil, fmt.Errorf("duplicate entity shard %q", page.Shard)
+		}
 		if hasIndexRanges(page.Objects) {
 			if page.Codec != parquetEntityRangeCodec {
 				return nil, fmt.Errorf("unsupported entity range layout")
@@ -74,7 +77,11 @@ func (s *TenantStore) compiledScanCatalog(tenantID string, catalog IndexCatalog,
 			}
 		}
 		shard.Objects = cacheIndexRanges(shard.Objects)
-		compiled.edgeSpecs[edgeShardTargetKey(shard.RelationType, shard.Shard)] = shard
+		slot := edgeShardTargetKey(shard.RelationType, shard.Shard)
+		if _, exists := compiled.edgeSpecs[slot]; exists {
+			return nil, fmt.Errorf("duplicate edge shard %q for %q", shard.Shard, shard.RelationType)
+		}
+		compiled.edgeSpecs[slot] = shard
 		compiled.bytes += 256 + int64(len(shard.Shard)+len(shard.RelationType)) + rangeReferenceBytes(shard.Objects)
 		compiled.edgeTargets = append(compiled.edgeTargets, edgeShardTarget{RelationType: shard.RelationType, Shard: shard.Shard})
 	}
@@ -134,10 +141,16 @@ func (catalog *compiledScanCatalog) entitySpec(shard string) (EntityPageSpec, bo
 }
 
 func (catalog *compiledScanCatalog) entityTargets(requested string) []string {
-	if requested != "" {
-		return []string{requested}
+	if requested == "" {
+		return catalog.entityShards
 	}
-	return catalog.entityShards
+	var targets []string
+	for _, physical := range catalog.entityShards {
+		if scanShardMayMatch(physical, requested) {
+			targets = append(targets, physical)
+		}
+	}
+	return targets
 }
 
 func (catalog *compiledScanCatalog) edgeScanTargets(options EdgeScanOptions) []edgeShardTarget {
@@ -149,10 +162,10 @@ func (catalog *compiledScanCatalog) edgeScanTargets(options EdgeScanOptions) []e
 		if options.Type != "" && target.RelationType != options.Type {
 			continue
 		}
-		if options.FromShard != "" && target.Shard != options.FromShard {
+		if !scanShardMayMatch(target.Shard, options.FromShard) {
 			continue
 		}
-		if options.From != "" && !indexShardIDMatches(options.From, target.Shard) {
+		if options.From != "" && target.Shard != "default" && !indexShardIDMatches(options.From, target.Shard) {
 			continue
 		}
 		items = append(items, target)

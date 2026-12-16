@@ -16,6 +16,38 @@ func collectorFor(r IngestRequest) ingestCollectorKey {
 	return ingestCollectorKey{r.Source, r.CollectorID}
 }
 
+// A published graph cannot be rolled back when two fresh candidates later
+// compete for the same receipt. Replays have already been resolved by the caller.
+// A batch ID is an idempotency identity only if explicitly used as one.
+func validateFreshReceiptOwners(candidates []*ingestBatchCandidate) error {
+	if len(candidates) < 2 {
+		return nil
+	}
+	type key struct {
+		ingestCollectorKey
+		id          string
+		idempotency bool
+	}
+	seen := make(map[key]struct{}, len(candidates))
+	for _, c := range candidates {
+		if c.skipMetadata {
+			continue
+		}
+		r := c.request
+		collector := collectorFor(r)
+		for _, k := range [...]key{{collector, r.BatchID, false}, {collector, r.IdempotencyKey, true}} {
+			if k.id == "" {
+				continue
+			}
+			if _, exists := seen[k]; exists {
+				return fmt.Errorf("%w: multiple pending receipts for source %q collector %q batch %q", ErrIngestIdentityConflict, r.Source, r.CollectorID, r.BatchID)
+			}
+			seen[k] = struct{}{}
+		}
+	}
+	return nil
+}
+
 // Only fresh, independent creates share a pair of tenant fence checks.
 // Alias pairs remain separate conditional writes. Duplicate or overlapping
 // identities, recovery, partial failures and HA use the ordinary resolver.

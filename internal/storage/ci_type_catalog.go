@@ -44,13 +44,19 @@ type ciTypeCatalogLoadStats struct {
 // minVersion == 0 may use a stale in-memory result without reading the
 // manifest; callers that require a version force an authoritative refresh.
 func (s *TenantStore) ListCITypesAtLeast(ctx context.Context, tenantID string, minVersion int64) (items []graph.CIType, manifest Manifest, err error) {
-	return s.ListCITypesForRead(ctx, tenantID, minVersion, true)
+	items, manifest, err = s.ListCITypesForRead(ctx, tenantID, minVersion, true)
+	if err == nil && manifest.Version < minVersion {
+		return nil, manifest, fmt.Errorf("CI type catalog version %d is below required version %d", manifest.Version, minVersion)
+	}
+	return items, manifest, err
 }
 
 // ListCITypesForRead returns a lightweight CI type projection with explicit
 // freshness semantics. Without allowStale it validates the current manifest and
 // replays the schema commit tail, even when minVersion is zero. Best-effort reads
 // retain the cache/snapshot fast path only when no minimum version is required.
+// This method returns the actual visible version for callers that distinguish
+// lag from read errors. ListCITypesAtLeast also enforces the requested floor.
 func (s *TenantStore) ListCITypesForRead(ctx context.Context, tenantID string, minVersion int64, allowStale bool) (items []graph.CIType, manifest Manifest, err error) {
 	bestEffort := allowStale && minVersion == 0
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.load_ci_type_catalog",
@@ -124,6 +130,9 @@ func (s *TenantStore) ListCITypesForRead(ctx context.Context, tenantID string, m
 	if err != nil {
 		return nil, Manifest{}, err
 	}
+	if err := checkManifestCoverage(manifest); err != nil {
+		return nil, Manifest{}, err
+	}
 	stats.manifestVersion = manifest.Version
 	if cached, ok := s.getCachedCITypeCatalog(tenantID); ok &&
 		ciTypeCatalogMatchesManifest(cached, manifest, meta) {
@@ -169,11 +178,11 @@ func (s *TenantStore) ListCITypesForRead(ctx context.Context, tenantID string, m
 	if bestEffort && stats.baseVersion > 0 && stats.baseVersion < manifest.Version {
 		stats.tailSkipped = int(manifest.Version - stats.baseVersion)
 		stats.source = "snapshot_schema_best_effort"
-		manifest.Version = stats.baseVersion
+		manifest = schemaSnapshotManifest(manifest, stats.baseVersion)
 	}
 	stats.ciTypes = catalog.Len()
 	s.setCachedCITypeCatalog(tenantID, cachedCITypeCatalog{
-		manifest: cloneManifestForCITypeCatalog(manifest),
+		manifest: manifest,
 		meta:     meta,
 		catalog:  catalog.Clone(),
 		cachedAt: time.Now(),
@@ -217,31 +226,16 @@ func (s *TenantStore) loadSnapshotCITypeCatalog(ctx context.Context, tenantID st
 		if err != nil {
 			return graph.CITypeCatalog{}, 0, 2, err
 		}
-		if catalog.Schema.ContentHash != "" && snapshotSchemaContentHash(schema) != catalog.Schema.ContentHash {
-			return graph.CITypeCatalog{}, 0, 2, fmt.Errorf("snapshot schema content hash mismatch")
-		}
-		if schema.TenantID != "" && schema.TenantID != tenantID {
-			return graph.CITypeCatalog{}, 0, 2, fmt.Errorf("snapshot schema tenant mismatch: path tenant %q contains tenant %q", tenantID, schema.TenantID)
-		}
-		if schema.Version != catalog.Version {
-			return graph.CITypeCatalog{}, 0, 2, fmt.Errorf("snapshot schema version mismatch: catalog version %d schema version %d", catalog.Version, schema.Version)
+		if err := validateSnapshotSchema(tenantID, catalog, schema); err != nil {
+			return graph.CITypeCatalog{}, 0, 2, err
 		}
 		catalogResult, err = graph.NewCITypeCatalog(schema.CITypes)
 		return catalogResult, catalog.Version, 2, err
 	}
 	if manifest.SnapshotKey != "" {
-		if err := s.validateTenantObjectKey(tenantID, manifest.SnapshotKey); err != nil {
-			return graph.CITypeCatalog{}, 0, 0, err
-		}
-		record, err := s.loadSnapshotRecord(ctx, manifest.SnapshotKey)
+		record, err := s.loadTenantSnapshotRecord(ctx, tenantID, manifest.SnapshotKey)
 		if err != nil {
 			return graph.CITypeCatalog{}, 0, 0, err
-		}
-		if record.TenantID != "" && record.TenantID != tenantID {
-			return graph.CITypeCatalog{}, 0, 1, fmt.Errorf("snapshot tenant mismatch: path tenant %q contains tenant %q", tenantID, record.TenantID)
-		}
-		if err := validateSnapshotObjectIdentity(manifest.SnapshotKey, record.Snapshot); err != nil {
-			return graph.CITypeCatalog{}, 0, 1, err
 		}
 		if manifest.SnapshotVersion != 0 && record.Snapshot.Version != manifest.SnapshotVersion {
 			return graph.CITypeCatalog{}, 0, 1, fmt.Errorf("snapshot version mismatch: manifest snapshot version %d object version %d", manifest.SnapshotVersion, record.Snapshot.Version)
@@ -274,13 +268,13 @@ func (s *TenantStore) advanceCITypeCatalog(ctx context.Context, tenantID string,
 		endStorageSpan(span, err)
 	}()
 
-	nextVersion := baseVersion + 1
+	replayed := baseVersion
 	apply := func(key string, commit graph.Commit) error {
 		if commit.Version <= baseVersion || commit.Version > manifest.Version {
 			return nil
 		}
-		if commit.Version != nextVersion {
-			return fmt.Errorf("non-contiguous commit version %d after ci type catalog version %d in %q", commit.Version, nextVersion-1, key)
+		if commit.Version-1 != replayed {
+			return fmt.Errorf("non-contiguous commit version %d after ci type catalog version %d in %q", commit.Version, replayed, key)
 		}
 		if commit.TenantID != tenantID {
 			return errTenantCommitMismatch(tenantID, key, commit.TenantID)
@@ -292,7 +286,7 @@ func (s *TenantStore) advanceCITypeCatalog(ctx context.Context, tenantID string,
 			stats.ciTypeCommits++
 		}
 		stats.commitsReplayed++
-		nextVersion++
+		replayed = commit.Version
 		return nil
 	}
 	for _, segment := range manifest.CommitSegments {
@@ -301,6 +295,9 @@ func (s *TenantStore) advanceCITypeCatalog(ctx context.Context, tenantID string,
 		}
 		items, err := s.loadCommitSegment(ctx, tenantID, segment)
 		if err != nil {
+			return err
+		}
+		if err := checkSegmentHead(manifest, items); err != nil {
 			return err
 		}
 		stats.segmentsLoaded++
@@ -314,23 +311,17 @@ func (s *TenantStore) advanceCITypeCatalog(ctx context.Context, tenantID string,
 		if version, _, ok := commitIdentityFromKey(commitKey); ok && version <= baseVersion {
 			continue
 		}
-		if err := s.validateTenantObjectKey(tenantID, commitKey); err != nil {
-			return err
-		}
-		commit, err := s.getCommitObject(ctx, commitKey)
+		commit, err := s.loadTenantCommit(ctx, tenantID, commitKey)
 		if err != nil {
 			return fmt.Errorf("load commit %q: %w", commitKey, err)
 		}
 		stats.commitsLoaded++
-		if err := validateCommitObjectIdentity(commitKey, commit); err != nil {
-			return err
-		}
 		if err := apply(commitKey, commit); err != nil {
 			return err
 		}
 	}
-	if nextVersion-1 != manifest.Version {
-		return fmt.Errorf("manifest version mismatch: manifest version %d ci type catalog version %d", manifest.Version, nextVersion-1)
+	if replayed != manifest.Version {
+		return fmt.Errorf("manifest version mismatch: manifest version %d ci type catalog version %d", manifest.Version, replayed)
 	}
 	return nil
 }
@@ -395,6 +386,9 @@ func (s *TenantStore) refreshCITypeCatalogFromSnapshot(ctx context.Context, tena
 	if err != nil {
 		return err
 	}
+	if err := checkManifestCoverage(manifest); err != nil {
+		return err
+	}
 	if loaded, ok := s.getWriteCache(tenantID); ok && cachedManifestMatches(loaded, manifest, meta) {
 		catalog, catalogErr := graph.NewCITypeCatalog(loaded.Graph.ListCITypes())
 		err = catalogErr
@@ -404,7 +398,7 @@ func (s *TenantStore) refreshCITypeCatalogFromSnapshot(ctx context.Context, tena
 		source = "write_cache"
 		version = manifest.Version
 		s.setCachedCITypeCatalog(tenantID, cachedCITypeCatalog{
-			manifest: cloneManifestForCITypeCatalog(manifest),
+			manifest: manifest,
 			meta:     meta,
 			catalog:  catalog,
 			cachedAt: time.Now(),
@@ -412,17 +406,10 @@ func (s *TenantStore) refreshCITypeCatalogFromSnapshot(ctx context.Context, tena
 		return nil
 	}
 	if cached, ok := s.getCachedCITypeCatalog(tenantID); ok &&
-		cached.manifest.Version == manifest.Version &&
-		cached.manifest.SnapshotVersion == manifest.SnapshotVersion &&
-		cached.manifest.SnapshotKey == manifest.SnapshotKey &&
-		cached.manifest.SnapshotCatalogKey == manifest.SnapshotCatalogKey {
-		catalogVersion := cached.manifest.Version
-		cached.manifest = cloneManifestForCITypeCatalog(manifest)
-		cached.manifest.Version = catalogVersion
-		cached.meta = meta
+		ciTypeCatalogMatchesManifest(cached, manifest, meta) {
 		cached.cachedAt = time.Now()
 		source = "unchanged_snapshot"
-		version = catalogVersion
+		version = manifest.Version
 		s.setCachedCITypeCatalog(tenantID, cached)
 		return nil
 	}
@@ -431,21 +418,39 @@ func (s *TenantStore) refreshCITypeCatalogFromSnapshot(ctx context.Context, tena
 		return err
 	}
 	// A tenant without a snapshot has no cheap authoritative schema source.
-	// Keep an existing catalog rather than replacing it with an empty value.
+	// Keep a proven prefix. Drop an incompatible catalog so the next
+	// synchronous read can reconstruct the newly observed history.
 	if snapshotVersion == 0 && manifest.Version > 0 {
+		if cached, ok := s.getCachedCITypeCatalog(tenantID); ok && !ciTypeCatalogCanAdvance(cached.manifest, manifest) {
+			s.deleteCachedCITypeCatalog(tenantID)
+		}
 		source = "no_snapshot"
 		return nil
 	}
 	source = "snapshot_schema"
 	version = snapshotVersion
-	manifest.Version = snapshotVersion
+	manifest = schemaSnapshotManifest(manifest, snapshotVersion)
 	s.setCachedCITypeCatalog(tenantID, cachedCITypeCatalog{
-		manifest: cloneManifestForCITypeCatalog(manifest),
+		manifest: manifest,
 		meta:     meta,
 		catalog:  catalog,
 		cachedAt: time.Now(),
 	})
 	return nil
+}
+
+// Skipping a tail gives us the snapshot's schema only. No head identity
+// or digest from the later commits can describe that earlier projection.
+func schemaSnapshotManifest(m Manifest, version int64) Manifest {
+	if m.Version != version {
+		m.Version = version
+		m.SnapshotVersion = version
+		m.HeadCommitID, m.DataHash = "", ""
+		m.CommitSegments, m.CommitKeys = nil, nil
+		m.UpdatedAt = time.Time{}
+		m.LegacyMergeThrough = min(m.LegacyMergeThrough, version)
+	}
+	return m
 }
 
 func ciTypeCatalogMatchesManifest(cached cachedCITypeCatalog, manifest Manifest, meta ObjectMeta) bool {
@@ -487,6 +492,7 @@ func (s *TenantStore) getCachedCITypeCatalog(tenantID string) (cachedCITypeCatal
 	if element := s.ciTypeCatalogLRU[tenantID]; element != nil {
 		s.ciTypeCatalogOrder.MoveToBack(element)
 	}
+	cached.manifest = cloneManifest(cached.manifest)
 	cached.catalog = cached.catalog.Clone()
 	return cached, true
 }
@@ -499,6 +505,7 @@ func (s *TenantStore) setCachedCITypeCatalog(tenantID string, cached cachedCITyp
 		s.removeCITypeCatalogLRULocked(tenantID)
 		return
 	}
+	cached.manifest = cloneManifest(cached.manifest)
 	cached.catalog = cached.catalog.Clone()
 	s.ciTypeCatalogCache[tenantID] = cached
 	if element := s.ciTypeCatalogLRU[tenantID]; element != nil {
@@ -530,7 +537,10 @@ func (s *TenantStore) removeCITypeCatalogLRULocked(tenantID string) {
 }
 
 func ciTypeCatalogCanAdvance(cached Manifest, target Manifest) bool {
-	if cached.Version >= target.Version ||
+	// A purge can reuse a snapshot path and graph version. An unchanged
+	// writer fence distinguishes an append from a new tenant incarnation.
+	if cached.WriterFence == "" || cached.WriterFence != target.WriterFence || cached.WriterFenceEpoch != target.WriterFenceEpoch ||
+		cached.Version >= target.Version ||
 		cached.SnapshotVersion != target.SnapshotVersion ||
 		cached.SnapshotKey != target.SnapshotKey ||
 		cached.SnapshotCatalogKey != target.SnapshotCatalogKey ||
@@ -549,10 +559,4 @@ func ciTypeCatalogCanAdvance(cached Manifest, target Manifest) bool {
 		}
 	}
 	return true
-}
-
-func cloneManifestForCITypeCatalog(manifest Manifest) Manifest {
-	manifest.CommitSegments = append([]CommitSegmentRef(nil), manifest.CommitSegments...)
-	manifest.CommitKeys = append([]string(nil), manifest.CommitKeys...)
-	return manifest
 }

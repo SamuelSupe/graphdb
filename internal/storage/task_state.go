@@ -33,15 +33,27 @@ func (s *TenantStore) mutateTask(ctx context.Context, tenantID string, taskID st
 }
 
 func (s *TenantStore) rememberTaskState(task Task) {
+	key := taskActiveKey(task.TenantID, task.Type)
+	s.taskMu.Lock()
+	current, registered := s.taskActive[key]
+	s.taskMu.Unlock()
+	if !registered || current.ID != task.ID {
+		return
+	}
+	// A GetTask or CancelTask caller owns the returned maps. Snapshot them
+	// outside the registry lock, then recheck the active task and revision.
+	owned, err := taskSnapshot(task)
+	if err != nil {
+		return
+	}
 	s.taskMu.Lock()
 	defer s.taskMu.Unlock()
-	key := taskActiveKey(task.TenantID, task.Type)
 	if active, ok := s.taskActive[key]; ok && active.ID == task.ID {
 		// Durable updates can reach this lock out of order. Cancellation and
 		// newer progress must not be replaced by an earlier save.
 		if taskTerminal(active.Status) || active.UpdatedAt.After(task.UpdatedAt) {
 			return
 		}
-		s.taskActive[key] = task
+		s.taskActive[key] = owned
 	}
 }

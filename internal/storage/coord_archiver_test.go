@@ -135,7 +135,7 @@ func TestCoordRebuildRecoversFullControlPlaneAndDeletesWithBoundedDiscovery(t *t
 		path.Join("fullprod", "tenants", "tenant-a", "idempotency", "req-abc.json"):                         []byte(`{"version":1}`),
 		path.Join("fullprod", "tenants", "tenant-a", "queries", "saved-1.json"):                             []byte(`{"gql":"MATCH (n) RETURN n"}`),
 		path.Join("fullprod", "tenants", "tenant-a", "tasks", "task-1.json"):                                []byte(`{"status":"done"}`),
-		path.Join("fullprod", "wal", "writers", "writer-1", "checkpoint.wal"):                               []byte("GIWL-ckpt-bytes"),
+		path.Join("fullprod", "wal", "writers", "writer-1", "checkpoint.wal"):                               checkpointFrame(t, 42, encodeObjectWALCheckpointMeta(7)),
 	}
 	for k, v := range controlFixtures {
 		if err := cs.Put(ctx, k, v); err != nil {
@@ -471,7 +471,7 @@ func TestWALArchiveFailureRetainsSegmentsUntilRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer w.Close()
-	if _, err := w.Append(ctx, IngestWALAccepted, []byte(`{"record_id":"a"}`)); err != nil {
+	if _, err := w.Append(ctx, IngestWALAccepted, []byte(`{"record_id":"a","tenant_id":"t"}`)); err != nil {
 		t.Fatal(err)
 	}
 	blobs.remainingErr.Store(1)

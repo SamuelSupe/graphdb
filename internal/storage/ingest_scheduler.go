@@ -81,6 +81,7 @@ func (h *ingestDeadlineHeap) Pop() any {
 	old := *h
 	last := len(old) - 1
 	queue := old[last]
+	old[last] = nil
 	queue.index = -1
 	*h = old[:last]
 	return queue
@@ -138,7 +139,7 @@ func (s *IngestService) schedule(recovered ...*ingestPending) {
 			queue = &ingestTenantQueue{
 				burst:    busy[tenantID],
 				tenantID: tenantID,
-				deadline: pending.envelope.AcceptedAt.Add(interval),
+				deadline: pending.localAcceptedAt().Add(interval),
 				index:    -1,
 			}
 			if draining || pending.envelope.Request.FullSync {

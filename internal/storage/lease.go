@@ -167,7 +167,10 @@ func (s *TenantStore) acquireWriterLeaseMode(ctx context.Context, tenantID strin
 		}
 		lastEpoch := tenantPurgeFenceEpoch(metadata)
 		if exists && lastEpoch >= next.FenceEpoch {
-			next.FenceEpoch = lastEpoch + 1
+			next.FenceEpoch, err = coord.AdvanceEpoch(lastEpoch, 1)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	prev, _, hadPrev := s.getCachedWriterLeaseAny(tenantID)
@@ -205,7 +208,10 @@ func (s *TenantStore) acquireWriterLeaseMode(ctx context.Context, tenantID strin
 					candidate.FenceEpoch = current.FenceEpoch
 				}
 			} else if current.FenceEpoch >= candidate.FenceEpoch {
-				candidate.FenceEpoch = current.FenceEpoch + 1
+				candidate.FenceEpoch, err = coord.AdvanceEpoch(current.FenceEpoch, 1)
+				if err != nil {
+					return err
+				}
 			}
 			if meta, err := s.putLease(ctx, key, candidate, meta); err == nil {
 				if !sameOwner || !hadPrev || prev.FenceToken != candidate.FenceToken || prev.FenceEpoch != candidate.FenceEpoch || current.FenceToken != candidate.FenceToken {

@@ -529,13 +529,23 @@ func parquetTaskArrowSchema() *arrow.Schema {
 	return cachedParquetTaskSchema
 }
 
-func normalizeTaskForParquet(task Task) (Task, string, error) {
+// taskSnapshot detaches the mutable maps and nested slices using the same
+// value representation as the persisted task. Encoding rejects cycles.
+func taskSnapshot(task Task) (Task, error) {
 	payload, err := taskPayloadJSON(task)
 	if err != nil {
-		return Task{}, "", err
+		return Task{}, err
 	}
 	var normalized Task
 	if err := json.Unmarshal(payload, &normalized); err != nil {
+		return Task{}, err
+	}
+	return normalized, nil
+}
+
+func normalizeTaskForParquet(task Task) (Task, string, error) {
+	normalized, err := taskSnapshot(task)
+	if err != nil {
 		return Task{}, "", err
 	}
 	canonical, err := taskPayloadJSON(normalized)

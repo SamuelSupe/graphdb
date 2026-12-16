@@ -103,8 +103,7 @@ func existenceConflict(edgeID string, request EdgeDeleteRequest, existing FieldS
 }
 
 func mergeEdgeSet(edges *ShardedMap[Edge],
-	version int64, updatedAt time.Time) (*ShardedMap[Edge],
-	ApplyReport) {
+	version int64, updatedAt time.Time) (*ShardedMap[Edge], ApplyReport, error) {
 	items := make([]Edge, 0, edges.Len())
 	for _, edge := range edges.All() {
 		items = append(items, edge)
@@ -189,13 +188,11 @@ func mergeStoredEdge(existing Edge, incoming Edge, canonicalID string, incomingI
 	return merged, report
 }
 
-func mergeEdgeList(edges []Edge, version int64, updatedAt time.Time) (*ShardedMap[Edge],
-	ApplyReport) {
+func mergeEdgeList(edges []Edge, version int64, updatedAt time.Time) (*ShardedMap[Edge], ApplyReport, error) {
 	return mergeEdgeListWithLegacy(edges, version, updatedAt, false)
 }
 
-func mergeEdgeListWithLegacy(edges []Edge, version int64, updatedAt time.Time, legacyMerge bool) (*ShardedMap[Edge],
-	ApplyReport) {
+func mergeEdgeListWithLegacy(edges []Edge, version int64, updatedAt time.Time, legacyMerge bool) (*ShardedMap[Edge], ApplyReport, error) {
 	next := NewShardedMap[Edge]()
 	report := ApplyReport{}
 	for _, edge := range edges {
@@ -203,6 +200,9 @@ func mergeEdgeListWithLegacy(edges []Edge, version int64, updatedAt time.Time, l
 		incomingID := firstNonEmpty(edge.ID, edge.ExternalID)
 		edge = canonicalizeEdge(edge, firstNonZero(edge.Version, version), firstNonZeroTime(edge.UpdatedAt, updatedAt))
 		if existing, ok := next.Get(edge.ID); ok {
+			if err := existing.checkIdentity(edge.Type, edge.From, edge.To); err != nil {
+				return nil, ApplyReport{}, err
+			}
 			var mergeReport ApplyReport
 			if legacyMerge {
 				edge, mergeReport = mergeEdgeForUpsertWithLegacy(existing, edge, edge.ID, incomingID, firstNonZero(edge.Version, version), firstNonZeroTime(edge.UpdatedAt, updatedAt), true)
@@ -216,7 +216,7 @@ func mergeEdgeListWithLegacy(edges []Edge, version int64, updatedAt time.Time, l
 		}
 		next.Set(edge.ID, edge)
 	}
-	return next, report
+	return next, report, nil
 }
 
 func firstNonZero(left int64, right int64) int64 {

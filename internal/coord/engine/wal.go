@@ -173,10 +173,14 @@ func (w *walLog) WriteBatch(data []byte) error {
 	}
 	prevSize, started := w.fileSize.Load(), time.Now()
 	var err error
+	var n int
 	if w.writeFn != nil {
-		_, err = w.writeFn(data)
+		n, err = w.writeFn(data)
 	} else {
-		_, err = w.file.Write(data)
+		n, err = w.file.Write(data)
+	}
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
 	}
 	if err != nil {
 		w.rollbackTo(prevSize)
@@ -280,10 +284,10 @@ func replayWALFile(filePath string, allowTailTruncate bool, apply func(walRecord
 			return replayed, false, fmt.Errorf("%w: CRC mismatch at %d in %q", ErrWALCorrupt, offset, filePath)
 		}
 		rec, err := decodeWALPayload(walOpType(op), body[:payloadLen])
-		if err != nil || apply(rec) != nil {
-			if err == nil {
-				return replayed, false, apply(rec)
-			}
+		if err != nil {
+			return replayed, false, err
+		}
+		if err := apply(rec); err != nil {
 			return replayed, false, err
 		}
 		replayed++
@@ -376,6 +380,9 @@ func decodeSnapshotBinary(data []byte) (snapshotPayload, error) {
 		if r.Err != nil {
 			return snapshotPayload{}, r.Err
 		}
+		if _, exists := p.Leases[l.Namespace]; exists {
+			return snapshotPayload{}, fmt.Errorf("coord: duplicate snapshot lease %q", l.Namespace)
+		}
 		p.Leases[l.Namespace] = l
 	}
 	nEpochs := uint64(r.U32())
@@ -388,9 +395,52 @@ func decodeSnapshotBinary(data []byte) (snapshotPayload, error) {
 		if r.Err != nil {
 			return snapshotPayload{}, r.Err
 		}
+		if _, exists := p.MaxEpochs[ns]; exists {
+			return snapshotPayload{}, fmt.Errorf("coord: duplicate snapshot watermark %q", ns)
+		}
 		p.MaxEpochs[ns] = ep
 	}
-	return p, r.Err
+	if r.Pos != len(raw) {
+		return snapshotPayload{}, fmt.Errorf("coord: unexpected trailing snapshot data")
+	}
+	if err := validateSnapshotPayload(p); err != nil {
+		return snapshotPayload{}, err
+	}
+	return p, nil
+}
+
+// A snapshot replaces the entire live map. Check the prefix and ownership
+// before any key can be overwritten or any watcher can be closed.
+func validateSnapshotPayload(p snapshotPayload) error {
+	if !validCoordTime(p.CreatedAt) {
+		return fmt.Errorf("coord: snapshot timestamp is outside the durable time range")
+	}
+	if p.Revision > coord.MaxDurableRevision {
+		return fmt.Errorf("coord: invalid durable snapshot revision %d", p.Revision)
+	}
+	seen := make(map[string]struct{}, len(p.Entries))
+	for _, e := range p.Entries {
+		if e.Key == "" || e.Revision == 0 || e.Revision > p.Revision ||
+			!validCoordTime(e.CreatedAt) || !validCoordTime(e.UpdatedAt) || !validCoordTime(e.ExpiresAt) {
+			return fmt.Errorf("coord: invalid entry %q at revision %d in snapshot %d", e.Key, e.Revision, p.Revision)
+		}
+		if _, exists := seen[e.Key]; exists {
+			return fmt.Errorf("coord: duplicate snapshot entry %q", e.Key)
+		}
+		seen[e.Key] = struct{}{}
+	}
+	for ns, l := range p.Leases {
+		if ns == "" || ns != l.Namespace || l.FenceEpoch < 0 || !validCoordTime(l.ExpiresAt) ||
+			!validCoordTime(l.UpdatedAt) || (!l.UpdatedAt.IsZero() && l.UpdatedAt.UnixNano() < 0) {
+			return fmt.Errorf("coord: invalid snapshot lease %q", ns)
+		}
+	}
+	for ns, ep := range p.MaxEpochs {
+		if ns == "" || ep < 0 {
+			return fmt.Errorf("coord: invalid snapshot watermark %q", ns)
+		}
+	}
+	return nil
 }
 
 func DecodeSnapshot(data []byte) (DecodedSnapshot, error) { return decodeSnapshotBinary(data) }
@@ -445,7 +495,11 @@ func BuildSnapshotBytes(rev uint64, entries []coord.Entry, leases map[string]coo
 	if maxEpochs == nil {
 		maxEpochs = map[string]int64{}
 	}
-	return encodeSnapshotBinary(snapshotPayload{Revision: rev, CreatedAt: now, Entries: entries, Leases: leases, MaxEpochs: maxEpochs})
+	p := snapshotPayload{Revision: rev, CreatedAt: now, Entries: entries, Leases: leases, MaxEpochs: maxEpochs}
+	if err := validateSnapshotPayload(p); err != nil {
+		return nil, err
+	}
+	return encodeSnapshotBinary(p)
 }
 
 func (e *Engine) recoverLocal() error {
@@ -460,14 +514,26 @@ func (e *Engine) recoverLocal() error {
 		if err != nil {
 			return err
 		}
+		if p.Revision != snaps[len(snaps)-1].num {
+			return fmt.Errorf("coord: snapshot filename revision %d does not match contents %d", snaps[len(snaps)-1].num, p.Revision)
+		}
 		e.loadSnapshotPayload(p)
+	}
+	// A crash between publishing the snapshot and deleting sealed files
+	// can leave a covered prefix. Never skip a duplicate in the new suffix.
+	base := e.revision
+	apply := func(rec walRecord) error {
+		if e.revision == base && rec.Revision > 0 && rec.Revision <= base {
+			return nil
+		}
+		return e.applyWALRecordOnRecover(rec)
 	}
 	walFiles, err := listNumberedFiles(e.cfg.DataDir, walFilePrefix, walFileSuffix)
 	if err != nil {
 		return err
 	}
 	for i, wf := range walFiles {
-		replayed, truncated, err := replayWALFile(wf.path, i == len(walFiles)-1, e.applyWALRecordOnRecover)
+		replayed, truncated, err := replayWALFile(wf.path, i == len(walFiles)-1, apply)
 		if err != nil {
 			return err
 		}
@@ -632,13 +698,19 @@ func (e *Engine) restoreLatestS3Snapshot(ctx context.Context) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
+	if bestRev != p.Revision {
+		return 0, fmt.Errorf("coord: snapshot object revision %d does not match contents %d", bestRev, p.Revision)
+	}
 	e.loadSnapshotPayload(p)
 	now := e.now()
 	for ns, l := range e.leases {
 		e.maxEpochs[ns] = max(e.maxEpochs[ns], l.FenceEpoch)
 	}
 	for ns, ep := range e.maxEpochs {
-		bumped := ep + snapshotRestoreEpochSafetyMargin
+		bumped, err := coord.AdvanceEpoch(ep, snapshotRestoreEpochSafetyMargin)
+		if err != nil {
+			return 0, err
+		}
 		e.maxEpochs[ns] = bumped
 		if l, ok := e.leases[ns]; ok {
 			e.leases[ns] = coord.Lease{Namespace: ns, FenceEpoch: bumped, ExpiresAt: now.Add(-time.Nanosecond), UpdatedAt: now}

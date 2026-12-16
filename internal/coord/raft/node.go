@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"runtime"
 	"slices"
@@ -169,8 +170,13 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		return nil, err
 	}
 	hs := st.HardState()
+	lastIdx, lastTerm := st.LastIndexAndTerm()
+	if hs.CurrentTerm < lastTerm {
+		_ = st.Close()
+		return nil, fmt.Errorf("%w: hard state term %d precedes persisted log term %d", ErrRaftLogCorrupt, hs.CurrentTerm, lastTerm)
+	}
 	snapMeta, snapData := st.Snapshot()
-	if snapMeta.LastIncludedIndex > 0 && len(snapData) > 0 {
+	if snapMeta.LastIncludedIndex > 0 {
 		if err := cfg.FSM.Restore(snapData); err != nil {
 			_ = st.Close()
 			return nil, fmt.Errorf("coord raft: restore snapshot: %w", err)
@@ -193,7 +199,6 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 			}
 		}
 	}
-	lastIdx, _ := st.LastIndexAndTerm()
 	batchFSM, _ := cfg.FSM.(BatchStateMachine)
 	nodeCtx, nodeCancel := context.WithCancel(context.Background())
 	var initialLeaderContact time.Time
@@ -440,7 +445,7 @@ func (n *Node) runLoop() {
 
 func (n *Node) startElection() {
 	n.mu.Lock()
-	if n.closed || n.role == RoleLeader || !n.selfIsVoterLocked() ||
+	if n.closed || n.role == RoleLeader || !n.selfIsVoterLocked() || n.currentTerm == math.MaxUint64 ||
 		(!n.lastLeaderContact.IsZero() && time.Since(n.lastLeaderContact) < n.cfg.ElectionMin) {
 		n.mu.Unlock()
 		return
@@ -644,7 +649,7 @@ func (n *Node) HandleAppendEntries(req AppendEntriesRequest) AppendEntriesRespon
 		n.lastLeaderContact = time.Now()
 		return AppendEntriesResponse{Term: n.currentTerm, ConflictIndex: conflictIdx, ConflictTerm: conflictTerm}
 	}
-	n.persistedIndex = max(n.persistedIndex, persistedEnd)
+	n.persistedIndex = persistedEnd
 	hasConf := false
 	for _, e := range req.Entries {
 		if e.Kind == EntryConfChange {
@@ -1111,6 +1116,13 @@ func (n *Node) commitProposeBatch(batch []*proposeItem) {
 		confIdx       uint64
 	)
 	for _, it := range active {
+		if n.storage.poisoned.Load() || lastIdx >= maxRaftLogIndex-uint64(len(entries)) {
+			select {
+			case it.ch <- proposeResult{err: coord.ErrUnavailable}:
+			default:
+			}
+			continue
+		}
 		kind := it.kind
 		if kind == 0 {
 			kind = EntryCommand

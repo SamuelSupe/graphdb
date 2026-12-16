@@ -123,7 +123,7 @@ func secondaryIndexDefinitions(g *graph.Graph, version int64, definitions []Inde
 				UpdatedAt:     now,
 				hashCanonical: true,
 			}
-			indexes[index.Kind+"\x00"+index.Field] = index
+			indexes[graph.IdentityTuple(index.Kind, index.Field)] = index
 		}
 	}
 	for _, definition := range definitions {
@@ -137,19 +137,20 @@ func secondaryIndexDefinitions(g *graph.Graph, version int64, definitions []Inde
 			UpdatedAt:     now,
 			hashCanonical: true,
 		}
-		if existing, ok := indexes[index.Kind+"\x00"+index.Field]; ok && existing.Unique {
+		if existing, ok := indexes[graph.IdentityTuple(index.Kind, index.Field)]; ok && existing.Unique {
 			index.Unique = true
 		}
-		indexes[index.Kind+"\x00"+index.Field] = index
+		indexes[graph.IdentityTuple(index.Kind, index.Field)] = index
 	}
 	items := make([]SecondaryIndex, 0, len(indexes))
 	for _, index := range indexes {
 		items = append(items, index)
 	}
 	sort.Slice(items, func(i, j int) bool {
-		left := items[i].Kind + "\x00" + items[i].Field
-		right := items[j].Kind + "\x00" + items[j].Field
-		return left < right
+		if items[i].Kind != items[j].Kind {
+			return items[i].Kind < items[j].Kind
+		}
+		return items[i].Field < items[j].Field
 	})
 	return items, nil
 }
@@ -219,10 +220,8 @@ func secondaryIndexSpecUnique(spec IndexSpec) bool {
 }
 
 func splitShard(value string) (string, string) {
-	for i, ch := range value {
-		if ch == '\x00' {
-			return value[:i], value[i+1:]
-		}
+	if i := strings.LastIndexByte(value, 0); i >= 0 {
+		return value[:i], value[i+1:]
 	}
 	return value, "default"
 }

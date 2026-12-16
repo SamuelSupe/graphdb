@@ -412,6 +412,8 @@ func (s *TenantStore) CommitWithReport(ctx context.Context, tenantID string, mut
 	)
 	err = s.completeDirectCommit(completeCtx, reservation, result, finished)
 	endStorageSpan(completeSpan, err)
+	// The write cache and deferred index work retain the published slices.
+	result.Manifest = cloneManifest(result.Manifest)
 	if err != nil {
 		return result, fmt.Errorf("complete commit idempotency record: %w", err)
 	}
@@ -627,7 +629,10 @@ func (s *TenantStore) commitOnceLocked(ctx context.Context, tenantID string, mut
 	}
 	manifest := loaded.Manifest
 	span.SetAttributes(manifestTraceAttrs("graphdb.loaded_manifest", manifest)...)
-	version := manifest.Version + 1
+	version, err := nextGraphVersion(manifest.Version)
+	if err != nil {
+		return CommitResult{}, err
+	}
 	commitID, err := mutationID(ctx, "tenant_commit")
 	if err != nil {
 		return CommitResult{}, err

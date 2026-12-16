@@ -121,10 +121,31 @@ func DecodeFSMCommand(raw []byte) (FSMCommand, error) {
 	if r.Err != nil {
 		return FSMCommand{}, r.Err
 	}
+	if r.Pos != len(raw) {
+		return FSMCommand{}, fmt.Errorf("coord fsm: trailing data after op %d", c.Op)
+	}
 	return c, nil
 }
 
 func (e *Engine) applyFSMLocked(cmd FSMCommand, emitWatch bool) FSMResult {
+	if cmd.ProposedAt.IsZero() {
+		return FSMResult{Err: fmt.Errorf("coord fsm: proposed time is required")}
+	}
+	switch cmd.Op {
+	case FSMOpCAS, FSMOpDelete, FSMOpDeleteExpired:
+		if cmd.Key == "" || cmd.Cond.Ephemeral {
+			return FSMResult{Err: fmt.Errorf("coord fsm: expected a durable key")}
+		}
+	case FSMOpAcquireLease, FSMOpRenewLease, FSMOpReleaseLease:
+		if cmd.Namespace == "" || cmd.OwnerID == "" || (cmd.Op != FSMOpReleaseLease && cmd.TTL <= 0) ||
+			(cmd.Op != FSMOpAcquireLease && (cmd.Token == "" || cmd.Epoch <= 0)) {
+			return FSMResult{Err: fmt.Errorf("coord fsm: incomplete lease operation")}
+		}
+	case FSMOpEnsureMinEpoch:
+		if cmd.Namespace == "" || cmd.Epoch <= 0 {
+			return FSMResult{Err: fmt.Errorf("coord fsm: invalid epoch watermark")}
+		}
+	}
 	var req commitReq
 	switch cmd.Op {
 	case FSMOpCAS:
@@ -134,6 +155,9 @@ func (e *Engine) applyFSMLocked(cmd FSMCommand, emitWatch bool) FSMResult {
 	case FSMOpDeleteExpired:
 		req = commitReq{kind: cmdDeleteExpired, key: cmd.Key}
 	case FSMOpAcquireLease:
+		if cmd.GeneratedToken == "" {
+			return FSMResult{Err: fmt.Errorf("coord fsm: lease proposal lacks leader input")}
+		}
 		req = commitReq{kind: cmdAcquireLease, ns: cmd.Namespace, owner: cmd.OwnerID, ownerEndpoint: cmd.OwnerEndpoint, genToken: cmd.GeneratedToken, ttl: cmd.TTL}
 	case FSMOpRenewLease:
 		req = commitReq{kind: cmdRenewLease, ns: cmd.Namespace, owner: cmd.OwnerID, ownerEndpoint: cmd.OwnerEndpoint, token: cmd.Token, epoch: cmd.Epoch, ttl: cmd.TTL}
@@ -144,12 +168,8 @@ func (e *Engine) applyFSMLocked(cmd FSMCommand, emitWatch bool) FSMResult {
 	default:
 		return FSMResult{Err: fmt.Errorf("coord fsm: unknown op %d", cmd.Op)}
 	}
-	now := cmd.ProposedAt
-	if now.IsZero() {
-		now = e.now()
-	}
 	ov := batchOverlay{engine: e, rev: e.revision, singleOp: true}
-	if rec, mutated := e.stageReq(&ov, &req, now); mutated {
+	if rec, mutated := e.stageReq(&ov, &req, cmd.ProposedAt); mutated {
 		e.applyRecordLocked(rec, emitWatch)
 	}
 	return FSMResult{Entry: req.outEntry, Lease: req.outLease, Deleted: req.outDeleted, Revision: req.outRev, Err: req.err}

@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
@@ -14,20 +15,36 @@ type commitSegmentLoadResult struct {
 	err   error
 }
 
+// Capture the decoded head even when the commit payload is too large for
+// the tail cache. History readers need its original publication time.
+type replayedHead struct {
+	id string
+	at time.Time
+}
+
+type segmentReplay struct {
+	total int
+	head  replayedHead
+}
+
 func (s *TenantStore) applyCommitSegments(
 	ctx context.Context,
 	tenantID string,
-	refs []CommitSegmentRef,
+	manifest Manifest,
 	g *graph.Graph,
 	legacyMergeThrough int64,
-) (int, bool, error) {
+) (segmentReplay, bool, error) {
+	var replay segmentReplay
+	refs := manifest.CommitSegments
 	if len(refs) == 0 {
-		return 0, false, nil
+		return replay, false, nil
 	}
-	total := 0
 	sawUntagged := false
 	workers := parquetio.ControlLoadConcurrency(ctx, s.commitSegmentLoadConcurrency())
 	err := s.visitCommitSegments(ctx, tenantID, refs, workers, func(items []commitSegmentItem) error {
+		if err := checkSegmentHead(manifest, items); err != nil {
+			return err
+		}
 		for _, item := range items {
 			if item.Commit.Version > g.Version && item.Commit.MergeSemantics == 0 {
 				sawUntagged = true
@@ -36,10 +53,15 @@ func (s *TenantStore) applyCommitSegments(
 				return err
 			}
 		}
-		total += len(items)
+		if len(items) > 0 {
+			if last := items[len(items)-1].Commit; last.Version == manifest.Version && last.Version > manifest.SnapshotVersion {
+				replay.head = replayedHead{id: last.ID, at: last.CreatedAt}
+			}
+		}
+		replay.total += len(items)
 		return nil
 	})
-	return total, sawUntagged, err
+	return replay, sawUntagged, err
 }
 
 // A query may need both a schema prefix and a short delta. Bound its

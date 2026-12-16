@@ -176,11 +176,8 @@ func (s *TenantStore) ingestBatchSegmentItems(
 			items = append(items, loaded.CommitTail.items...)
 		} else {
 			for _, key := range loaded.Manifest.CommitKeys {
-				commit, err := s.getCommitObject(ctx, key)
+				commit, err := s.loadTenantCommit(ctx, tenantID, key)
 				if err != nil {
-					return nil, err
-				}
-				if err := validateCommitObjectIdentity(key, commit); err != nil {
 					return nil, err
 				}
 				items = append(items, commitSegmentItem{Key: key, Commit: commit})
@@ -207,6 +204,9 @@ func (s *TenantStore) preparedIngestPublished(
 	manifest, _, err := s.getManifest(ctx, tenantID)
 	if err != nil {
 		return false, false, err
+	}
+	if err := checkManifestCoverage(manifest); err != nil {
+		return false, false, fmt.Errorf("%w: %v", ErrIngestRepairRequired, err)
 	}
 	if manifest.Version == prepared.BaseVersion && manifest.HeadCommitID == prepared.BaseHeadCommitID {
 		return false, false, nil

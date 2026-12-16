@@ -53,7 +53,7 @@ func (l *PersistedIndexLookup) cachedFieldPostings(ctx context.Context, spec Ind
 		key = firstIndexObjectKey(spec.Objects, "postings", "")
 		hash, schema = spec.ContentHash, spec.SchemaHash
 	}
-	cacheKey := scope + l.TenantID + "\x00" + strconv.FormatInt(indexObjectVersion(l.Version, key), 10) + "\x00" + spec.Kind + "\x00" + spec.Field + "\x00" + key + "\x00" + hash + "\x00" + schema + "\x00" + strconv.FormatBool(secondaryIndexSpecUnique(spec))
+	cacheKey := scope + l.TenantID + "\x00" + strconv.FormatInt(indexObjectVersion(l.Version, key), 10) + "\x00" + graph.IdentityTuple(spec.Kind, spec.Field) + "\x00" + key + "\x00" + hash + "\x00" + schema + "\x00" + strconv.FormatBool(secondaryIndexSpecUnique(spec))
 	loaded := false
 	postings, found, loadErr := l.Store.fieldLookupCache.load(ctx, cacheKey, func() (map[string][]string, bool, error) {
 		loaded = true

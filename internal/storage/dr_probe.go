@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -62,7 +64,13 @@ func (s *TenantStore) LastShadowDRProbe() *ShadowDRProbeReport {
 	if s == nil {
 		return nil
 	}
-	return s.lastDRProbe.Load()
+	report := s.lastDRProbe.Load()
+	if report == nil {
+		return nil
+	}
+	out := *report
+	out.Tenants = slices.Clone(report.Tenants)
+	return &out
 }
 
 // RunShadowDRProbe executes a zero-mutation Shadow DR dry-run verification:
@@ -146,6 +154,12 @@ func (s *TenantStore) RunShadowDRProbe(ctx context.Context, opts ShadowDRProbeOp
 				if digest, ok := rebuildRep.walDigests[item.Key]; !ok || sha256.Sum256(data) != digest {
 					report.WALCheckpointsUnconfirmed++
 				}
+				delete(rebuildRep.walDigests, item.Key)
+			}
+			// Remaining keys exist only in the recovered image.
+			if rErr == nil {
+				report.WALCheckpointsChecked += len(rebuildRep.walDigests)
+				report.WALCheckpointsUnconfirmed += len(rebuildRep.walDigests)
 			}
 		}
 		if rErr != nil {
@@ -173,6 +187,7 @@ func (s *TenantStore) RunShadowDRProbe(ctx context.Context, opts ShadowDRProbeOp
 				report.MissingOrStaleTenants++
 			} else {
 				tp.RecoveredVersion = rec.Version
+				skipped := rec.skippedArchiveDetail()
 				switch {
 				case rec.Version > item.manifest.Version:
 					tp.Status = "diverged"
@@ -180,9 +195,13 @@ func (s *TenantStore) RunShadowDRProbe(ctx context.Context, opts ShadowDRProbeOp
 					tp.Detail = fmt.Sprintf("recovered v%d exceeds live v%d (control-plane divergence or stale live view)", rec.Version, item.manifest.Version)
 					report.MissingOrStaleTenants++
 				case rec.Version == item.manifest.Version:
-					if rec.SkippedInvalid > 0 {
+					if rec.differentHead(item.manifest) {
 						tp.Status = "diverged"
-						tp.Detail = fmt.Sprintf("recovered v%d after skipping %d invalid/dangling archive manifests", rec.Version, rec.SkippedInvalid)
+						tp.Detail = fmt.Sprintf("recovered v%d has a different head commit or graph digest", rec.Version)
+						report.MissingOrStaleTenants++
+					} else if skipped != "" {
+						tp.Status = "diverged"
+						tp.Detail = fmt.Sprintf("recovered v%d after skipping %s", rec.Version, skipped)
 						report.MissingOrStaleTenants++
 					} else {
 						tp.Status = "ok"
@@ -205,11 +224,11 @@ func (s *TenantStore) RunShadowDRProbe(ctx context.Context, opts ShadowDRProbeOp
 						tp.TimeLagSeconds = lagSec
 					}
 					tp.Detail = fmt.Sprintf("recovered v%d lags live v%d by %d versions", rec.Version, item.manifest.Version, tp.VersionLag)
-					if rec.SkippedInvalid == 0 && tp.VersionLag <= opts.MaxVersionLag && (opts.MaxTimeLagSeconds <= 0 || tp.TimeLagSeconds <= opts.MaxTimeLagSeconds) {
+					if skipped == "" && tp.VersionLag <= opts.MaxVersionLag && (opts.MaxTimeLagSeconds <= 0 || tp.TimeLagSeconds <= opts.MaxTimeLagSeconds) {
 						report.RecoverableTenants++
 					} else {
-						if rec.SkippedInvalid > 0 {
-							tp.Detail = fmt.Sprintf("%s (skipped %d invalid/dangling archive manifests)", tp.Detail, rec.SkippedInvalid)
+						if skipped != "" {
+							tp.Detail = fmt.Sprintf("%s (skipped %s)", tp.Detail, skipped)
 						}
 						report.MissingOrStaleTenants++
 					}
@@ -265,12 +284,18 @@ func (s *TenantStore) RunShadowDRProbe(ctx context.Context, opts ShadowDRProbeOp
 				RecoveredVersion: item.manifest.Version,
 				Status:           "ok",
 			}
-			missingKey := s.firstMissingManifestRef(ctx, rawObjects, item.manifest)
+			missingKey, err := firstMissingManifestRef(ctx, rawObjects, item.manifest, nil)
+			if err != nil {
+				report.DurationMS = time.Since(started).Milliseconds()
+				report.Error = err.Error()
+				s.storeDRProbeReport(report)
+				return report, err
+			}
 			if missingKey != "" {
 				tp.Status = "missing"
 				tp.RecoveredVersion = 0
 				tp.VersionLag = item.manifest.Version
-				tp.Detail = fmt.Sprintf("referenced object %q missing from object store", missingKey)
+				tp.Detail = fmt.Sprintf("referenced object %q is missing or inconsistent", missingKey)
 				report.MissingOrStaleTenants++
 				if tp.VersionLag > report.RPOVersionLagMax {
 					report.RPOVersionLagMax = tp.VersionLag
@@ -300,54 +325,28 @@ func (s *TenantStore) RunShadowDRProbe(ctx context.Context, opts ShadowDRProbeOp
 	return report, nil
 }
 
-func (s *TenantStore) storeDRProbeReport(report ShadowDRProbeReport) {
-	copyReport := report
-	s.lastDRProbe.Store(&copyReport)
+func (r CoordRebuildTenantSummary) skippedArchiveDetail() string {
+	var parts []string
+	if r.SkippedInvalid > 0 {
+		parts = append(parts, fmt.Sprintf("%d invalid/dangling archive manifests", r.SkippedInvalid))
+	}
+	if r.SkippedInvalidMetadata > 0 {
+		parts = append(parts, fmt.Sprintf("%d invalid or missing metadata snapshots", r.SkippedInvalidMetadata))
+	}
+	return strings.Join(parts, " and ")
 }
 
-func (s *TenantStore) firstMissingManifestRef(ctx context.Context, objects ObjectStore, manifest Manifest) string {
-	check := func(key string) bool {
-		if key == "" {
-			return true
-		}
-		ok, err := objectExists(withExpectedObjectNotFound(ctx), objects, key)
-		return err == nil && ok
+func (r CoordRebuildTenantSummary) differentHead(live Manifest) bool {
+	if live.HeadCommitID != "" && r.headCommitID != "" && r.headCommitID != live.HeadCommitID {
+		return true
 	}
-	if manifest.SnapshotCatalogKey != "" {
-		raw, err := objects.Get(withExpectedObjectNotFound(ctx), manifest.SnapshotCatalogKey)
-		if err != nil {
-			return manifest.SnapshotCatalogKey
-		}
-		cat, err := decodeShardedSnapshotCatalogObject(ctx, raw)
-		if err != nil {
-			return manifest.SnapshotCatalogKey
-		}
-		if !check(cat.Schema.Key) {
-			return cat.Schema.Key
-		}
-		for _, page := range cat.EntityPages {
-			if !check(page.Key) {
-				return page.Key
-			}
-		}
-		for _, shard := range cat.EdgeShards {
-			if !check(shard.Key) {
-				return shard.Key
-			}
-		}
-	}
-	if !check(manifest.SnapshotKey) {
-		return manifest.SnapshotKey
-	}
-	for _, seg := range manifest.CommitSegments {
-		if !check(seg.Key) {
-			return seg.Key
-		}
-	}
-	for _, ck := range manifest.CommitKeys {
-		if !check(ck) {
-			return ck
-		}
-	}
-	return ""
+	// Older manifests may predate content hashes or use another algorithm.
+	a, _, ok := strings.Cut(live.DataHash, ":")
+	b, _, otherOK := strings.Cut(r.dataHash, ":")
+	return ok && otherOK && a == b && r.dataHash != live.DataHash
+}
+
+func (s *TenantStore) storeDRProbeReport(report ShadowDRProbeReport) {
+	report.Tenants = slices.Clone(report.Tenants)
+	s.lastDRProbe.Store(&report)
 }

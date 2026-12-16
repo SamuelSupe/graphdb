@@ -123,7 +123,7 @@ func (c *ReaderCache) ListEntitiesFromReadView(ctx context.Context, tenantID str
 	afterGroup := ""
 	afterID := ""
 	if cursor.After != "" {
-		afterPos, valid := parseScanPosition(cursor.After)
+		afterPos, valid := parseEntityScanPosition(cursor.After)
 		if !valid {
 			return ListEntitiesFromGraph(ctx, tenantID, g, manifest, options)
 		}

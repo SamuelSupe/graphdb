@@ -855,10 +855,7 @@ func TestObjectIngestWALOrphanWriterStreamRecoveryOnS3(t *testing.T) {
 	var ckptEpoch int64
 	if _, ckptErr := decodeIngestWALFrames(rawCkpt, leftover[0].Key, func(rec IngestWALRecord) error {
 		if rec.Type == IngestWALCheckpointMeta {
-			meta := decodeObjectWALCheckpointMeta(rec.Payload)
-			if meta.Epoch > ckptEpoch {
-				ckptEpoch = meta.Epoch
-			}
+			ckptEpoch = max(ckptEpoch, rec.checkpointEpoch)
 			return nil
 		}
 		ckptLive++
@@ -1188,5 +1185,305 @@ func TestObjectIngestWALConcurrentCheckpointKeepsNewTail(t *testing.T) {
 	want := fmt.Sprintf(`[1/%d/{"record_id":"a"} 2/%d/{"record_id":"a"} 3/%d/{"record_id":"b"}]`, IngestWALAccepted, IngestWALFinalized, IngestWALAccepted)
 	if fmt.Sprint(got) != want {
 		t.Fatalf("replayed %v, want %s", got, want)
+	}
+}
+
+func TestObjectWALPartialPruneAfterTakeoverPreservesLiveTail(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultIngestWALConfig("stream")
+	cfg.Objects = NewMemoryStore()
+	cfg.FsyncInterval = time.Millisecond
+	open := func(replay func(IngestWALRecord) error) *IngestWAL {
+		w, err := openIngestWAL(cfg, replay, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := w.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		return w
+	}
+	first := open(nil)
+	retired := []byte(`{"record_id":"retired"}`)
+	pending := []byte(`{"record_id":"pending"}`)
+	for _, item := range []struct {
+		kind IngestWALRecordType
+		data []byte
+	}{
+		{IngestWALAccepted, retired}, {IngestWALFinalized, retired}, {IngestWALAccepted, pending},
+	} {
+		if _, err := first.Append(ctx, item.kind, item.data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	second := open(nil)
+	if second.leaseEpoch <= first.leaseEpoch {
+		t.Fatal("expected a new writer epoch")
+	}
+	if err := second.Prune(ctx, 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var accepted []uint64
+	third := open(func(rec IngestWALRecord) error {
+		if rec.Type == IngestWALAccepted {
+			accepted = append(accepted, rec.LSN)
+		}
+		return nil
+	})
+	if len(accepted) != 1 || accepted[0] != 3 {
+		t.Fatalf("recovered ACCEPTED LSNs %v, want [3]", accepted)
+	}
+	next, err := third.Append(ctx, IngestWALFinalized, pending)
+	if err != nil || next.LSN != 4 {
+		t.Fatalf("next append = %+v, %v, want LSN 4", next, err)
+	}
+}
+
+func TestObjectWALPartialPruneNeverRewindsPublishedWatermark(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultIngestWALConfig("partial")
+	cfg.Objects = NewMemoryStore()
+	cfg.FsyncInterval = time.Millisecond
+	w, err := openIngestWAL(cfg, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	for _, id := range []string{"a", "b", "c"} {
+		for _, kind := range []IngestWALRecordType{IngestWALAccepted, IngestWALFinalized} {
+			if _, err := w.Append(ctx, kind, []byte(fmt.Sprintf(`{"record_id":%q}`, id))); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// No live records remain. The checkpoint covers all six records,
+	// but this partial prune only retires the first two segments.
+	if err := w.Prune(ctx, 3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Append(ctx, IngestWALAccepted, []byte(`{"record_id":"d"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Prune(ctx, 4); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var seq []uint64
+	again, err := openIngestWAL(cfg, func(rec IngestWALRecord) error {
+		if rec.Type != IngestWALCheckpointMeta {
+			seq = append(seq, rec.LSN)
+		}
+		return nil
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Close()
+	if len(seq) != 1 || seq[0] != 7 {
+		t.Fatalf("replay %v, want [7] after checkpoint through LSN 6", seq)
+	}
+}
+
+func TestObjectWALGapCannotBeSilentlySkippedByWriterOrOrphan(t *testing.T) {
+	for _, orphan := range []bool{false, true} {
+		for _, checkpoint := range []bool{false, true} {
+			t.Run(fmt.Sprintf("orphan=%t/checkpoint=%t", orphan, checkpoint), func(t *testing.T) {
+				ctx := context.Background()
+				mem := NewMemoryStore()
+				cfg := DefaultIngestWALConfig("stream")
+				cfg.Objects = mem
+				cfg.FsyncInterval = 0
+				w, err := openIngestWAL(cfg, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer w.Close()
+				for _, name := range []string{"a", "b", "c"} {
+					if _, err := w.Append(ctx, IngestWALFinalized, []byte(fmt.Sprintf(`{"record_id":%q}`, name))); err != nil {
+						t.Fatal(err)
+					}
+					if name == "a" && checkpoint {
+						if err := w.Prune(ctx, 2); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if err := w.Close(); err != nil {
+					t.Fatal(err)
+				}
+				segments := path.Join(cfg.streamPrefix(), "segments") + "/"
+				if err := mem.Delete(ctx, segments+formatObjectWALSegmentName(w.leaseEpoch, 2, 2)); err != nil {
+					t.Fatal(err)
+				}
+				if orphan {
+					store := NewTenantStore(mem, "")
+					defer store.StopBackground()
+					sc := DefaultIngestServiceConfig("other")
+					sc.WAL.Objects = mem
+					service, err := OpenIngestService(store, sc)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer service.Close(ctx)
+					if _, err := service.recoverSingleOrphanWALStream(ctx, w.leaseKey); !errors.Is(err, ErrIngestWALCorrupt) {
+						t.Errorf("orphan recovery skipped missing segment 2: %v", err)
+					}
+				} else {
+					reopened, err := openIngestWAL(cfg, nil, nil)
+					if reopened != nil {
+						_ = reopened.Close()
+					}
+					if !errors.Is(err, ErrIngestWALCorrupt) {
+						t.Errorf("writer skipped missing segment 2: %v", err)
+					}
+				}
+				if _, err := mem.Get(ctx, segments+formatObjectWALSegmentName(w.leaseEpoch, 3, 3)); err != nil {
+					t.Errorf("lost remaining segment after failed recovery: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestObjectWALCheckpointPreservesPlanAcrossLegacyPublication(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultIngestWALConfig("legacy-plan")
+	cfg.Objects = NewMemoryStore()
+	cfg.FsyncInterval = 0
+	first, err := openIngestWAL(cfg, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	var expected ingestRecovery
+	for _, item := range []struct {
+		kind    IngestWALRecordType
+		payload string
+	}{
+		{IngestWALAccepted, `{"record_id":"r","tenant_id":"t","state":"accepted"}`},
+		{IngestWALPrepared, `{"items":[{"record_id":"r","prepared":{"flush_id":"f","base_version":2}}]}`},
+		{IngestWALPublished, `{"record_id":"r","state":"published"}`},
+	} {
+		payload := []byte(item.payload)
+		result, err := first.Append(ctx, item.kind, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := expected.apply(IngestWALRecord{Type: item.kind, LSN: result.LSN, Payload: payload}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := first.prune(ctx, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var got ingestRecovery
+	second, err := openIngestWAL(cfg, got.apply, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	want := expected.pending["r"].envelope
+	if p := got.pending["r"]; p == nil || p.state != IngestStatePublished || p.envelope.Prepared == nil || !reflect.DeepEqual(p.envelope, want) {
+		t.Fatalf("checkpoint lost prepared data: pending=%+v, want publication with plan %+v", p, want.Prepared)
+	}
+}
+
+func TestObjectWALCheckpointOwnsLegacyPreparedBytes(t *testing.T) {
+	ctx := t.Context()
+	cfg := DefaultIngestWALConfig("legacy-replay")
+	cfg.Objects = NewMemoryStore()
+	cfg.FsyncInterval = 0
+	writer, err := openIngestWAL(cfg, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	for _, rec := range []IngestWALRecord{
+		{Type: IngestWALAccepted, Payload: []byte(`{"record_id":"r","tenant_id":"t"}`)},
+		{Type: IngestWALPrepared, Payload: []byte(`{"record_id":"r","state":"prepared","prepared":{"flush_id":"f"}}`)},
+	} {
+		if _, err := writer.Append(ctx, rec.Type, rec.Payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := openIngestWAL(cfg, func(rec IngestWALRecord) error {
+		// Reusing scratch space after consuming a frame must not mutate the
+		// writer's independent representation of its next checkpoint.
+		clear(rec.Payload)
+		return nil
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Close()
+	if err := recovered.prune(ctx, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := recovered.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var replay ingestRecovery
+	last, err := openIngestWAL(cfg, replay.apply, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer last.Close()
+	if p := replay.pending["r"]; p == nil || p.envelope.Prepared == nil || p.envelope.Prepared.FlushID != "f" {
+		t.Fatalf("plan after checkpoint: %+v", p)
+	}
+}
+
+func TestRecoveryRequiresUnambiguousLiveRecords(t *testing.T) {
+	accepted := IngestWALRecord{Type: IngestWALAccepted, LSN: 1, Payload: []byte(`{"record_id":"r","tenant_id":"t"}`)}
+	reused := IngestWALRecord{Type: IngestWALAccepted, LSN: 2, Payload: []byte(`{"record_id":"r","tenant_id":"t2"}`)}
+	legacy := IngestWALRecord{Type: IngestWALPrepared, LSN: 2, Payload: []byte(`{"record_id":"r","state":"prepared","prepared":{"flush_id":"f"}}`)}
+	published := IngestWALRecord{Type: IngestWALPublished, LSN: 2, Payload: []byte(`{"record_id":"r","state":"published"}`)}
+	terminal := IngestWALRecord{Type: IngestWALFinalized, LSN: 3, Payload: []byte(`{"record_id":"r"}`)}
+	next := reused
+	next.LSN = 4
+	for _, tc := range []struct {
+		name    string
+		records []IngestWALRecord
+		wantErr bool
+	}{
+		{"two active owners", []IngestWALRecord{accepted, reused}, true},
+		{"legacy plan lost its owner", []IngestWALRecord{legacy}, true},
+		{"publication lost its owner", []IngestWALRecord{published}, true},
+		{"resolved plan", []IngestWALRecord{legacy, terminal}, false},
+		{"resolved publication", []IngestWALRecord{published, terminal}, false},
+		{"new lifecycle", []IngestWALRecord{accepted, terminal, next}, false},
+		{"no active after terminal", []IngestWALRecord{accepted, legacy, terminal}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var r ingestRecovery
+			var err error
+			for _, rec := range tc.records {
+				if err = r.apply(rec); err != nil {
+					break
+				}
+			}
+			if err == nil {
+				err = r.validate()
+			}
+			if tc.wantErr && !errors.Is(err, ErrIngestWALCorrupt) || !tc.wantErr && err != nil {
+				t.Fatalf("want corrupt=%t, got %v", tc.wantErr, err)
+			}
+		})
 	}
 }

@@ -318,8 +318,6 @@ func OpenIngestService(store IngestStore, config IngestServiceConfig) (*IngestSe
 		store:           store,
 		wal:             wal,
 		config:          config,
-		active:          map[string]*ingestPending{},
-		activeByStatus:  map[string]*ingestPending{},
 		accepting:       map[string]*ingestAcceptFlight{},
 		acceptingStatus: map[string]*ingestAcceptFlight{},
 
@@ -617,7 +615,7 @@ func (s *IngestService) observeQueueLocked() {
 	}
 	oldest := time.Duration(0)
 	if !s.oldestPending.IsZero() {
-		oldest = time.Since(s.oldestPending)
+		oldest = max(0, time.Since(s.oldestPending))
 	}
 	s.config.Observer.RecordIngestQueue(len(s.active), s.pendingBytes, oldest)
 }

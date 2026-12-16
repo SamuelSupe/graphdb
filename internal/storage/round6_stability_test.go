@@ -103,14 +103,16 @@ func TestProp_Round6_DRPurgedTenantNeverResurrectedAndGen1KeysEvicted(t *testing
 	writeRootPurge("t-recreated", tenantPurgePhaseCleared, purgeRev)
 
 	// Write a post-purge gen-2 manifest archive for t-recreated at rev = purgeRev + 5.
+	putEmptySnapshots(t, baseStore, "t-recreated", 2)
 	mRecGen2Bytes, err := marshalParquetManifest(ctx, Manifest{
 		LayoutVersion: CurrentObjectLayoutVersion, TenantID: "t-recreated", Version: 2,
+		SnapshotVersion: 2, SnapshotKey: baseStore.snapshotKey("t-recreated", 2),
 		WriterFence: "f2", WriterFenceEpoch: 2, UpdatedAt: time.Now().UTC(),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	gen2ManifestArch := path.Join(prefix, "tenants", "t-recreated", "manifests", fmt.Sprintf("%020d-r%020d-e2-s0-abcd.parquet", 2, purgeRev+5))
+	gen2ManifestArch := path.Join(prefix, "tenants", "t-recreated", "manifests", fmt.Sprintf("%020d-r%020d-e2-s2-abcd.parquet", 2, purgeRev+5))
 	if err := blobs.Put(ctx, gen2ManifestArch, mRecGen2Bytes); err != nil {
 		t.Fatalf("put gen-2 manifest archive: %v", err)
 	}
@@ -377,7 +379,7 @@ func TestProp_Round6_ObjectWALFencedCheckpointAndWatermarkOnPartialPrune(t *test
 	var metaEpoch int64
 	if _, err := decodeIngestWALFrames(rawCkpt, ckptKey, func(rec IngestWALRecord) error {
 		if rec.Type == IngestWALCheckpointMeta {
-			metaEpoch = decodeObjectWALCheckpointMeta(rec.Payload).Epoch
+			metaEpoch = rec.checkpointEpoch
 		}
 		return nil
 	}); err != nil || metaEpoch < 1 {
@@ -736,7 +738,7 @@ func TestProp_Round6_ControlArchivesTombstoneGCAndIdleLeaseRelease(t *testing.T)
 		}
 	}
 	// Put a real coordinator S3 snapshot at rev 25.
-	snapRaw, _, err := eng.SnapshotRaw(ctx)
+	snapRaw, err := coordengine.BuildSnapshotBytes(25, nil, nil, nil, time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}

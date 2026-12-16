@@ -14,7 +14,13 @@ func (g *Graph) resolveEdgeDeleteRequest(request EdgeDeleteRequest) (string, err
 		if request.Type == "" || request.From == "" || request.To == "" {
 			return "", fmt.Errorf("delete edge request requires type, from and to when using relation identity")
 		}
-		return CanonicalEdgeIDParts(request.Type, request.From, request.To), nil
+		id := CanonicalEdgeIDParts(request.Type, request.From, request.To)
+		if edge, ok := g.Edges.Get(id); ok {
+			if err := edge.checkIdentity(request.Type, request.From, request.To); err != nil {
+				return "", err
+			}
+		}
+		return id, nil
 	}
 	if request.ID == "" {
 		return "", fmt.Errorf("delete edge request requires id or type/from/to")

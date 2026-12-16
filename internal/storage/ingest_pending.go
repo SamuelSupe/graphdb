@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/storage/ingest"
@@ -42,8 +43,13 @@ func (s *IngestService) ingestRetryDelay(pending *ingestPending) time.Duration {
 	for attempt := 1; attempt < min(pending.retryAttempts, 8) && delay < maximum; attempt++ {
 		delay = min(maximum, delay*2)
 	}
-	jitterPercent := 80 + int((pending.acceptedLSN+uint64(pending.retryAttempts*17))%41)
-	return delay * time.Duration(jitterPercent) / 100
+	percent := 80 + time.Duration((pending.acceptedLSN+uint64(pending.retryAttempts)*17)%41)
+	// Compute floor(delay*percent/100) without overflowing the product.
+	whole, remainder := delay/100, (delay%100)*percent/100
+	if whole > (math.MaxInt64-remainder)/percent {
+		return math.MaxInt64
+	}
+	return max(time.Nanosecond, whole*percent+remainder)
 }
 
 func (s *IngestService) completePendingBatch(items []*ingestPending, results []IngestResult, generationFenced bool) {

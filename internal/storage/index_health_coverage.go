@@ -44,13 +44,13 @@ func expectedIndexCatalogCoverage(
 		}
 		for field, spec := range fields {
 			if spec.Indexed || spec.Unique {
-				key := fieldIndexHealthKey(ciType.Name, field)
+				key := graph.IdentityTuple(ciType.Name, field)
 				coverage.fields[key] = ciType.Name + "." + field
 			}
 		}
 	}
 	for _, definition := range definitions {
-		key := fieldIndexHealthKey(definition.Kind, definition.Field)
+		key := graph.IdentityTuple(definition.Kind, definition.Field)
 		coverage.fields[key] = definition.Kind + "." + definition.Field
 	}
 	for _, edge := range g.Edges.All() {
@@ -72,7 +72,7 @@ func checkFieldIndexCoverage(
 ) {
 	seen := make(map[string]struct{}, len(actual))
 	for _, spec := range actual {
-		key := fieldIndexHealthKey(spec.Kind, spec.Field)
+		key := graph.IdentityTuple(spec.Kind, spec.Field)
 		label := "field index " + spec.Kind + "." + spec.Field
 		if _, exists := expected[key]; !exists {
 			health.Issues = append(health.Issues, label+" is not expected")
@@ -166,10 +166,6 @@ func appendMissingCoverage(
 	}
 	sort.Strings(missing)
 	health.Issues = append(health.Issues, missing...)
-}
-
-func fieldIndexHealthKey(kind string, field string) string {
-	return kind + "\x00" + field
 }
 
 func edgeShardCatalogKey(relationType string, shard string) string {

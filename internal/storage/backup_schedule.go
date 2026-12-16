@@ -100,6 +100,9 @@ func (s *TenantStore) ResetBackupAutomation(ctx context.Context, tenant string) 
 			return state, err
 		}
 		if err == nil {
+			if !taskTerminal(previous.Status) {
+				return state, fmt.Errorf("%w: backup task %q is still active", ErrConflict, previous.ID)
+			}
 			if err := s.cleanupAutomaticBackupCapture(ctx, previous); err != nil {
 				return state, err
 			}
@@ -124,6 +127,10 @@ func (s *TenantStore) cleanupAutomaticBackupCapture(ctx context.Context, task Ta
 		return nil
 	}
 	return err
+}
+
+func isScheduledBackup(params map[string]any) bool {
+	return boolTaskParam(params, "automatic") && stringTaskParam(params, "destination") == "object"
 }
 
 // ScheduleObjectBackup performs only local admission and state persistence.
@@ -173,6 +180,12 @@ func (s *TenantStore) ScheduleObjectBackup(ctx context.Context, tenant string, n
 			return state, err
 		}
 		if err == nil {
+			if previous.Type != TaskTypeTenantBackup || !isScheduledBackup(previous.Params) {
+				return state, fmt.Errorf("scheduled backup task %q is not an automatic object backup", previous.ID)
+			}
+			if previous.Status == TaskStatusSucceeded && (previous.FinishedAt.IsZero() || stringTaskParam(previous.Result, "backup_key") == "") {
+				return state, fmt.Errorf("scheduled backup task %q is missing its completion time or backup key", previous.ID)
+			}
 			if !taskTerminal(previous.Status) {
 				return state, nil
 			}
@@ -188,7 +201,7 @@ func (s *TenantStore) ScheduleObjectBackup(ctx context.Context, tenant string, n
 					}
 					state.NextRun = previous.FinishedAt.Add(time.Duration(*policy.IntervalSeconds) * time.Second)
 				} else {
-					state.Failures = min(state.Failures+1, 64)
+					state.Failures = max(0, min(state.Failures, 63)) + 1
 					state.LastError = previous.Error
 					delay := *policy.RetryInitialSeconds
 					for n := 1; n < state.Failures && delay < *policy.RetryMaxSeconds; n++ {
@@ -240,6 +253,9 @@ func (s *TenantStore) ScheduleObjectBackup(ctx context.Context, tenant string, n
 		if err := s.saveBackupSchedule(ctx, tenant, state); err != nil {
 			return state, err
 		}
+	}
+	if !isScheduledBackup(state.PlannedParams) {
+		return state, fmt.Errorf("invalid scheduled backup plan for task %q", state.TaskID)
 	}
 	_, err = s.startTaskIDLocked(ctx, tenant, TaskTypeTenantBackup, cloneTaskParams(state.PlannedParams), false, state.TaskID)
 	return state, err

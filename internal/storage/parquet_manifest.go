@@ -259,6 +259,7 @@ func decodeParquetManifest(ctx context.Context, data []byte) (Manifest, error) {
 	if expectedHash == "" || expectedHash != hash {
 		return Manifest{}, fmt.Errorf("manifest content hash mismatch")
 	}
+	manifest.SnapshotVersion = manifestSnapshotBase(manifest)
 	return manifest, nil
 }
 

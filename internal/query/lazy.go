@@ -114,7 +114,7 @@ func RequiresReverseIndex(request Request) bool {
 
 func pathLevelsRequireReverse(target Request, depth int) bool {
 	for level := 0; level < depth; level++ {
-		if requestForPathLevel(target, level).Direction != "out" {
+		if r, _ := requestForPathLevel(target, level); r.Direction != "out" {
 			return true
 		}
 	}
@@ -126,7 +126,10 @@ func lazyImpactSupportedForDepth(request Request, depth int, stats PlannerStats)
 		return false
 	}
 	for level := 0; level < depth; level++ {
-		levelRequest := requestForPathLevel(request, level)
+		levelRequest, possible := requestForPathLevel(request, level)
+		if !possible {
+			return true
+		}
 		directions, ok := impactDirectionsForRequest(levelRequest, stats)
 		if !ok || !impactIndexesAvailable(directions, stats) {
 			return false

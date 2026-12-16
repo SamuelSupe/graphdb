@@ -26,6 +26,9 @@ func (s *TenantStore) directCommitPreparedPublished(ctx context.Context, tenantI
 	if err != nil {
 		return false, false, err
 	}
+	if err := checkManifestCoverage(manifest); err != nil {
+		return false, false, err
+	}
 	if manifest.Version < targetVersion {
 		return false, true, nil
 	}
@@ -45,6 +48,9 @@ func (s *TenantStore) directCommitPreparedPublished(ctx context.Context, tenantI
 		if err != nil {
 			return false, false, err
 		}
+		if err := checkSegmentHead(manifest, items); err != nil {
+			return false, false, err
+		}
 		for _, item := range items {
 			if item.Commit.Version != targetVersion {
 				continue
@@ -56,7 +62,7 @@ func (s *TenantStore) directCommitPreparedPublished(ctx context.Context, tenantI
 		}
 	}
 	for _, key := range manifest.CommitKeys {
-		commit, err := s.getCommitObject(ctx, key)
+		commit, err := s.loadTenantCommit(ctx, tenantID, key)
 		if err != nil {
 			return false, false, err
 		}

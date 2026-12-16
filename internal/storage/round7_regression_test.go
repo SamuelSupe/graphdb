@@ -36,7 +36,7 @@ func TestRound7GCProtectsLiveShardedSnapshotWhenMonolithicKeyEmpty(t *testing.T)
 
 	// 2. cleanupSnapshotsLocked must NOT delete live sharded/v5 objects even when monolithic v5 + future v6 exist.
 	liveShardedObj := store.snapshotVersionPrefix(tenant, 5) + "/catalog.parquet"
-	if err := mem.Put(ctx, liveShardedObj, []byte("live-sharded-v5")); err != nil {
+	if _, err := store.putShardedSnapshot(ctx, tenant, graph.Snapshot{Version: 5}); err != nil {
 		t.Fatal(err)
 	}
 	if err := mem.Put(ctx, store.snapshotKey(tenant, 5), []byte("old-mono-v5")); err != nil {

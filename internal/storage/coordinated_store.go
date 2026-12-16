@@ -79,6 +79,7 @@ type CoordinatedObjectStore struct {
 	ephemeralControlTTL time.Duration
 	archiver            *controlArchiver
 	gcOwnerID           string
+	gcMu                sync.Mutex
 	statusMu            sync.RWMutex
 	lastStatus          CoordinatorStatus
 	hasLastStatus       bool
@@ -367,7 +368,35 @@ func decodeBlobPointer(val []byte) (coordBlobPointer, bool, error) {
 		return coordBlobPointer{}, false, nil
 	}
 	var ptr coordBlobPointer
-	return ptr, true, json.Unmarshal(val[len(coordBlobPointerMagic):], &ptr)
+	if err := json.Unmarshal(val[len(coordBlobPointerMagic):], &ptr); err != nil {
+		return ptr, true, err
+	}
+	if ptr.BlobKey == "" || ptr.Size < 0 {
+		return ptr, true, fmt.Errorf("invalid coordinator blob pointer")
+	}
+	return ptr, true, nil
+}
+
+// A pointer names immutable content. An absent blob is a broken reference,
+// not an absent coordination key that a caller can safely recreate.
+func readCoordBlob(ctx context.Context, objects ObjectStore, ptr coordBlobPointer) ([]byte, error) {
+	data, err := objects.Get(ctx, ptr.BlobKey)
+	if errors.Is(err, ErrNotFound) {
+		return nil, fmt.Errorf("missing coordinator blob %q", ptr.BlobKey)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) != ptr.Size {
+		return nil, fmt.Errorf("coordinator blob %q size mismatch", ptr.BlobKey)
+	}
+	if ptr.SHA256 != "" {
+		sum := sha256.Sum256(data)
+		if hex.EncodeToString(sum[:]) != ptr.SHA256 {
+			return nil, fmt.Errorf("coordinator blob %q checksum mismatch", ptr.BlobKey)
+		}
+	}
+	return data, nil
 }
 
 func (s *CoordinatedObjectStore) spillIfLarge(ctx context.Context, key string, data []byte) ([]byte, error) {
@@ -569,7 +598,7 @@ func (s *CoordinatedObjectStore) GetWithMeta(ctx context.Context, key string) ([
 	if ptr, isPtr, err := decodeBlobPointer(data); err != nil {
 		return nil, ObjectMeta{Key: key}, err
 	} else if isPtr {
-		if data, err = s.blobs.Get(ctx, ptr.BlobKey); err != nil {
+		if data, err = readCoordBlob(ctx, s.blobs, ptr); err != nil {
 			return nil, ObjectMeta{Key: key}, err
 		}
 	}
@@ -1035,26 +1064,74 @@ type CoordBlobGCReport struct {
 	DeletedKeys    []string `json:"deleted_keys,omitempty"`
 }
 
+// A malformed pointer can hide an in-use blob. Complete the reference scan
+// before beginning retirement, even for a dry run.
+func collectCoordBlobRefs(entries []coord.Entry, referenced map[string]struct{}) error {
+	for _, entry := range entries {
+		ptr, isPtr, err := decodeBlobPointer(entry.Value)
+		if err != nil {
+			return fmt.Errorf("coord blob gc: invalid pointer at %q: %w", entry.Key, err)
+		}
+		if isPtr && referenced != nil {
+			referenced[ptr.BlobKey] = struct{}{}
+		}
+	}
+	return nil
+}
+
+func decodeCoordSnapshotAt(key string, raw []byte) (engine.DecodedSnapshot, error) {
+	decoded, err := engine.DecodeSnapshot(raw)
+	if err != nil {
+		return engine.DecodedSnapshot{}, err
+	}
+	if rev, ok := parseS3CoordSnapshotRev(path.Base(key)); !ok || rev != decoded.Revision {
+		return engine.DecodedSnapshot{}, fmt.Errorf("snapshot %q does not match revision %d", key, decoded.Revision)
+	}
+	return decoded, nil
+}
+
 func (s *CoordinatedObjectStore) CleanupCoordBlobs(ctx context.Context, minAge time.Duration, dryRun bool) (CoordBlobGCReport, error) {
 	var report CoordBlobGCReport
 	if err := objectContextErr(ctx); err != nil {
 		return report, err
 	}
+	if minAge < 0 {
+		return report, fmt.Errorf("%w: negative coordinator GC grace period", ErrInvalidArgument)
+	}
+	checkLease := func() error { return ctx.Err() }
 	// Serialize coordinator blob/archive GC across multi-writer fleets with a
 	// dedicated coordinator singleton lease so concurrent pods never clobber
 	// coord/blob-gc-candidates.json or double-scan snapshots.
 	if !dryRun && s.coord != nil {
+		// AcquireLease by the same owner renews the existing token.
+		if !s.gcMu.TryLock() {
+			return report, nil
+		}
+		defer s.gcMu.Unlock()
 		gcNS := coord.CoordMaintenanceLeaseNamespace(s.prefix, "coord-blob-gc")
 		ownerID := s.gcOwnerID
 		if ownerID == "" {
 			ownerID = "coord-gc"
 		}
-		gcLease, err := s.coord.AcquireLease(ctx, gcNS, ownerID, 2*time.Minute)
+		const leaseTTL = 2 * time.Minute
+		renewAt := time.Now().Add(leaseTTL / 2)
+		gcLease, err := s.coord.AcquireLease(ctx, gcNS, ownerID, leaseTTL)
 		if err != nil {
 			if errors.Is(err, coord.ErrLeaseHeld) {
 				return report, nil
 			}
 			return report, translateCoordErr(err)
+		}
+		checkLease = func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if time.Now().Before(renewAt) {
+				return nil
+			}
+			renewAt = time.Now().Add(leaseTTL / 2)
+			_, err := s.coord.RenewLease(ctx, gcNS, ownerID, gcLease.FenceToken, gcLease.FenceEpoch, leaseTTL)
+			return translateCoordErr(err)
 		}
 		defer func() {
 			relCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -1072,7 +1149,7 @@ func (s *CoordinatedObjectStore) CleanupCoordBlobs(ctx context.Context, minAge t
 		return report, err
 	}
 	var walCkptBlobs []ObjectInfo
-	walCkptArchivesByStream := make(map[string][]ObjectInfo)
+	walCkptArchivesByStream := make(map[string][]archiveMember)
 	walWritersPrefix := path.Join(s.prefix, "wal", "writers") + "/"
 	for _, info := range walItems {
 		rel := strings.TrimPrefix(info.Key, walWritersPrefix)
@@ -1080,10 +1157,10 @@ func (s *CoordinatedObjectStore) CleanupCoordBlobs(ctx context.Context, minAge t
 		if !ok || streamID == "" || !strings.HasPrefix(sub, "checkpoints/") {
 			continue
 		}
-		base := path.Base(info.Key)
-		if _, _, parsed := parseWALCheckpointArchive(base); parsed {
-			walCkptArchivesByStream[streamID] = append(walCkptArchivesByStream[streamID], info)
-		} else if strings.HasSuffix(base, ".wal") {
+		base := strings.TrimPrefix(sub, "checkpoints/")
+		if rev, del, parsed := parseWALCheckpointArchive(base); parsed {
+			walCkptArchivesByStream[streamID] = append(walCkptArchivesByStream[streamID], archiveMember{info, rev, del})
+		} else if isWALCheckpointSpill(base) {
 			walCkptBlobs = append(walCkptBlobs, info)
 		}
 	}
@@ -1102,26 +1179,20 @@ func (s *CoordinatedObjectStore) CleanupCoordBlobs(ctx context.Context, minAge t
 	}
 
 	referenced := make(map[string]struct{})
-	collect := func(entries []coord.Entry) {
-		for _, entry := range entries {
-			if ptr, isPtr, err := decodeBlobPointer(entry.Value); err == nil && isPtr && ptr.BlobKey != "" {
-				referenced[ptr.BlobKey] = struct{}{}
-			}
-		}
-	}
 	liveEntries, err := s.listAllControlEntries(ctx, coordKVPrefix, "")
 	if err != nil {
 		return report, err
 	}
-	collect(liveEntries)
+	if err := collectCoordBlobRefs(liveEntries, referenced); err != nil {
+		return report, err
+	}
 	snapItems, err := s.blobs.List(ctx, engine.S3SnapshotPrefix(s.prefix))
 	if err != nil {
 		return report, fmt.Errorf("coord blob gc: list coordinator snapshots: %w", err)
 	}
 	var latestSnapRev uint64
-	for _, snap := range snapItems {
-		rev, hasRev := parseS3CoordSnapshotRev(path.Base(snap.Key))
-		if !hasRev && !strings.HasSuffix(path.Base(snap.Key), ".snap.gz") {
+	for _, snap := range directArchiveChildren(snapItems, engine.S3SnapshotPrefix(s.prefix)) {
+		if !strings.HasSuffix(path.Base(snap.Key), ".snap.gz") {
 			continue
 		}
 		raw, err := s.blobs.Get(ctx, snap.Key)
@@ -1131,18 +1202,14 @@ func (s *CoordinatedObjectStore) CleanupCoordBlobs(ctx context.Context, minAge t
 		if err != nil {
 			return report, fmt.Errorf("coord blob gc: read coordinator snapshot %q: %w", snap.Key, err)
 		}
-		decoded, err := engine.DecodeSnapshot(raw)
+		decoded, err := decodeCoordSnapshotAt(snap.Key, raw)
 		if err != nil {
 			return report, fmt.Errorf("coord blob gc: decode coordinator snapshot %q: %w", snap.Key, err)
 		}
-		// Advance latestSnapRev ONLY after both Get and DecodeSnapshot succeed.
-		if hasRev && rev > latestSnapRev {
-			latestSnapRev = rev
+		if err := collectCoordBlobRefs(decoded.Entries, referenced); err != nil {
+			return report, err
 		}
-		if decoded.Revision > latestSnapRev {
-			latestSnapRev = decoded.Revision
-		}
-		collect(decoded.Entries)
+		latestSnapRev = max(latestSnapRev, decoded.Revision)
 	}
 
 	now := time.Now().UTC()
@@ -1150,161 +1217,120 @@ func (s *CoordinatedObjectStore) CleanupCoordBlobs(ctx context.Context, minAge t
 	candidates := make(map[string]time.Time)
 	var candMeta ObjectMeta
 	if minAge > 0 {
-		if raw, meta, err := s.blobs.GetWithMeta(ctx, candKey); err == nil {
+		raw, meta, err := s.blobs.GetWithMeta(ctx, candKey)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return report, fmt.Errorf("coord blob gc: read retirement times: %w", err)
+		}
+		if err == nil {
 			candMeta = meta
-			_ = json.Unmarshal(raw, &candidates)
+			if err := json.Unmarshal(raw, &candidates); err != nil {
+				// A partially decoded map is not evidence of a grace period.
+				// Restart all clocks and replace the damaged record together.
+				candidates = nil
+			}
 		}
 	}
 	nextCandidates := make(map[string]time.Time)
 
-	reclaimObject := func(info ObjectInfo) error {
-		if minAge > 0 {
-			// Gate deletion on time since the blob was first observed UNREFERENCED
-			// (retirement time) as well as LastModified, so long-lived blobs that
-			// were just overwritten remain readable by in-flight readers and local
-			// Raft snapshots for the full minAge grace window.
-			firstUnref, seen := candidates[info.Key]
-			if !seen {
-				nextCandidates[info.Key] = now
-				report.DeferredRecent++
-				return nil
-			}
-			if now.Sub(firstUnref) < minAge || gcObjectWithinGracePeriod(info.LastModified, now, minAge) {
-				nextCandidates[info.Key] = firstUnref
-				report.DeferredRecent++
-				return nil
-			}
-		}
-		if !dryRun {
-			if err := s.blobs.Delete(ctx, info.Key); err != nil && !errors.Is(err, ErrNotFound) {
-				return err
-			}
-		}
-		report.Deleted++
-		report.DeletedKeys = append(report.DeletedKeys, info.Key)
-		return nil
-	}
-
-	allBlobs := make([]ObjectInfo, 0, len(blobInfos)+len(walCkptBlobs))
-	allBlobs = append(allBlobs, blobInfos...)
-	allBlobs = append(allBlobs, walCkptBlobs...)
-	report.Scanned += len(allBlobs)
-	for _, info := range allBlobs {
-		if ctx.Err() != nil {
-			return report, ctx.Err()
-		}
+	// First plan the sweep without changing durable state. This also keeps
+	// the dry-run and applying paths on the same retention decisions.
+	var plan []string
+	retire := func(info ObjectInfo) bool {
 		if _, ok := referenced[info.Key]; ok {
 			report.Referenced++
-			continue
+			return false
 		}
-		if err := reclaimObject(info); err != nil {
-			return report, err
+		if minAge > 0 {
+			first := candidates[info.Key]
+			if first.IsZero() || first.After(now) || info.LastModified.After(first) {
+				first = now
+			}
+			if now.Sub(first) < minAge || gcObjectWithinGracePeriod(info.LastModified, now, minAge) {
+				nextCandidates[info.Key] = first
+				report.DeferredRecent++
+				return false
+			}
+		}
+		plan = append(plan, info.Key)
+		return true
+	}
+	for _, objects := range [][]ObjectInfo{blobInfos, walCkptBlobs} {
+		report.Scanned += len(objects)
+		for _, info := range objects {
+			if err := ctx.Err(); err != nil {
+				return report, err
+			}
+			retire(info)
 		}
 	}
-
-	pruneArchiveGroup := func(items []ObjectInfo) error {
-		if len(items) == 0 {
-			return nil
-		}
-		sort.Slice(items, func(i, j int) bool { return items[i].Key < items[j].Key })
-		report.Scanned += len(items)
-		safeCount := max(0, len(items)-defaultControlArchiveKeepPerKey)
-		lastObj := items[len(items)-1]
-		lastBase := path.Base(lastObj.Key)
-		rev, isDel, parsed := parseControlArchiveName(lastBase)
-		if !parsed {
-			rev, isDel, parsed = parseWALCheckpointArchive(lastBase)
-		}
-		var delTombstone *ObjectInfo
-		if parsed && isDel {
-			safeCount = max(0, len(items)-1)
-			if latestSnapRev > 0 && rev <= latestSnapRev {
-				tomb := lastObj
-				delTombstone = &tomb
-			}
-		}
-		if delTombstone == nil {
-			report.Referenced += len(items) - safeCount
-		}
-		allEarlierDeleted := true
-		for _, info := range items[:safeCount] {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if _, ok := referenced[info.Key]; ok {
-				report.Referenced++
-				allEarlierDeleted = false
-				continue
-			}
-			beforeDel := report.Deleted
-			if err := reclaimObject(info); err != nil {
-				return err
-			}
-			if report.Deleted == beforeDel {
-				allEarlierDeleted = false
-			}
-		}
-		if delTombstone != nil {
-			if !allEarlierDeleted {
-				report.Referenced++
-			} else if _, ok := referenced[delTombstone.Key]; ok {
-				report.Referenced++
-			} else if err := reclaimObject(*delTombstone); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
 	for _, items := range walCkptArchivesByStream {
-		if err := pruneArchiveGroup(items); err != nil {
-			return report, err
-		}
+		planArchiveGroup(items, latestSnapRev, &report, retire)
 	}
-	rootGroups := make(map[string][]ObjectInfo)
+
+	rootGroups := make(map[string][]archiveMember)
 	for _, info := range rootArchiveItems {
-		rel := strings.TrimPrefix(info.Key, rootArchivePrefix)
-		dir, _, ok := strings.Cut(rel, "/")
+		dir, name, ok := strings.Cut(strings.TrimPrefix(info.Key, rootArchivePrefix), "/")
 		if !ok || dir == "" {
 			continue
 		}
-		rootGroups[dir] = append(rootGroups[dir], info)
+		if rev, del, valid := parseControlArchiveName(name); valid {
+			rootGroups[dir] = append(rootGroups[dir], archiveMember{info, rev, del})
+		}
 	}
 	for _, items := range rootGroups {
-		if err := pruneArchiveGroup(items); err != nil {
-			return report, err
-		}
+		planArchiveGroup(items, latestSnapRev, &report, retire)
 	}
-	// Reclaim micro-batch archive bundles whose maxRev is safely covered by latest S3 snapshot.
+
 	report.Scanned += len(bundleArchiveItems)
 	for _, info := range bundleArchiveItems {
-		if ctx.Err() != nil {
-			return report, ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return report, err
 		}
-		maxRev, ok := parseControlArchiveBundleMaxRev(path.Base(info.Key))
-		if !ok || latestSnapRev == 0 || maxRev > latestSnapRev {
+		maxRev, ok := parseControlArchiveBundleMaxRev(strings.TrimPrefix(info.Key, bundleArchivePrefix))
+		if !ok || maxRev > latestSnapRev {
 			report.Referenced++
 			continue
 		}
-		if err := reclaimObject(info); err != nil {
-			return report, err
+		// Read each eligible bundle once, only after its grace period.
+		if !retire(info) {
+			continue
+		}
+		raw, err := s.blobs.Get(ctx, info.Key)
+		if errors.Is(err, ErrNotFound) {
+			plan = plan[:len(plan)-1]
+			continue
+		}
+		if err == nil {
+			_, err = decodeNamedControlBundle(raw, maxRev)
+		}
+		if err != nil {
+			return report, fmt.Errorf("coord blob gc: verify bundle %q: %w", info.Key, err)
 		}
 	}
-
-	if minAge > 0 && !dryRun {
-		if len(nextCandidates) == 0 {
-			if candMeta.Exists {
-				if err := s.blobs.DeleteConditional(ctx, candKey, PutCondition{IfMatch: candMeta.ETag}); errors.Is(err, ErrConditionalDeleteUnsupported) {
-					_ = s.blobs.Delete(ctx, candKey)
-				}
-			}
-		} else if raw, err := json.Marshal(nextCandidates); err == nil {
-			cond := PutCondition{IfNoneMatch: true}
-			if candMeta.Exists {
-				cond = PutCondition{IfMatch: candMeta.ETag}
-			}
-			_, _ = s.blobs.PutConditional(ctx, candKey, raw, cond)
+	if err := checkLease(); err != nil {
+		return report, err
+	}
+	if dryRun {
+		report.DeletedKeys = plan
+		report.Deleted = len(plan)
+		return report, nil
+	}
+	if minAge > 0 && (candMeta.Exists || len(nextCandidates) != 0) {
+		if err := s.saveRetirementTimes(ctx, candKey, candMeta, nextCandidates); err != nil {
+			return report, fmt.Errorf("coord blob gc: save retirement times: %w", err)
 		}
+	}
+	// If interrupted after the marker update, surviving objects must earn
+	// their grace period again. A prefix never removes a tombstone first.
+	for _, key := range plan {
+		if err := checkLease(); err != nil {
+			return report, err
+		}
+		if err := s.blobs.Delete(ctx, key); err != nil && !errors.Is(err, ErrNotFound) {
+			return report, err
+		}
+		report.Deleted++
+		report.DeletedKeys = plan[:report.Deleted]
 	}
 	return report, nil
 }

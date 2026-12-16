@@ -288,8 +288,12 @@ func (s *TenantStore) restoreDrillBackupInput(ctx context.Context, task Task) (t
 		if err := validateTenantRestoreSource(task, input.Record); err != nil {
 			return tenantBackupInput{}, backupKey, false, BackupManifestStats{}, err
 		}
+		if task.Type == TaskTypeTenantBackup && boolTaskParam(task.Params, "automatic") &&
+			(input.SHA256 == "" || input.SHA256 != taskCheckpointString(task, "remote_snapshot_sha256")) {
+			return tenantBackupInput{}, backupKey, false, BackupManifestStats{}, fmt.Errorf("uploaded backup changed before restore drill")
+		}
 		stats := BackupManifestStats{Entities: len(input.Record.Snapshot.Entities), Edges: len(input.Record.Snapshot.Edges)}
-		if input.ManifestKey != "" {
+		if input.ManifestKey != "" && input.SHA256 == "" {
 			if manifest, manifestErr := s.loadBackupManifest(ctx, input.ManifestKey); manifestErr == nil {
 				stats = manifest.Stats
 			}

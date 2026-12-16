@@ -18,6 +18,9 @@ func (s *TenantStore) loadManifestGraphDroppingMissingRelationTypeEdges(
 	manifest Manifest,
 	meta ObjectMeta,
 ) (loadedGraph, []graph.Edge, error) {
+	if err := checkManifestCoverage(manifest); err != nil {
+		return loadedGraph{}, nil, err
+	}
 	g := graph.New()
 	dropped := make([]graph.Edge, 0)
 	if manifest.SnapshotCatalogKey != "" {
@@ -51,22 +54,8 @@ func (s *TenantStore) loadManifestGraphDroppingMissingRelationTypeEdges(
 			return loadedGraph{}, dropped, err
 		}
 	} else if manifest.SnapshotKey != "" {
-		if err := s.validateTenantObjectKey(tenantID, manifest.SnapshotKey); err != nil {
-			return loadedGraph{}, nil, err
-		}
-		record, err := s.loadSnapshotRecord(ctx, manifest.SnapshotKey)
+		record, err := s.loadTenantSnapshotRecord(ctx, tenantID, manifest.SnapshotKey)
 		if err != nil {
-			return loadedGraph{}, nil, err
-		}
-		if record.TenantID != "" && record.TenantID != tenantID {
-			return loadedGraph{}, nil, fmt.Errorf(
-				"snapshot tenant mismatch: key tenant %q object %q contains tenant %q",
-				tenantID,
-				manifest.SnapshotKey,
-				record.TenantID,
-			)
-		}
-		if err := validateSnapshotObjectIdentity(manifest.SnapshotKey, record.Snapshot); err != nil {
 			return loadedGraph{}, nil, err
 		}
 		if manifest.SnapshotVersion != 0 && record.Snapshot.Version != manifest.SnapshotVersion {
@@ -92,6 +81,9 @@ func (s *TenantStore) loadManifestGraphDroppingMissingRelationTypeEdges(
 	for _, segment := range manifest.CommitSegments {
 		items, err := s.loadCommitSegment(ctx, tenantID, segment)
 		if err != nil {
+			return loadedGraph{}, dropped, err
+		}
+		if err := checkSegmentHead(manifest, items); err != nil {
 			return loadedGraph{}, dropped, err
 		}
 		for _, item := range items {
@@ -222,7 +214,10 @@ func (s *TenantStore) repairMissingRelationTypeEdges(ctx context.Context, tenant
 		return manifest, 0, nil
 	}
 
-	repairVersion := manifest.Version + 1
+	repairVersion, err := nextGraphVersion(manifest.Version)
+	if err != nil {
+		return Manifest{}, len(dropped), err
+	}
 	loaded.Graph.Version = repairVersion
 	dataMD5, logicalBytes, err := loaded.Graph.ContentHashWithLogicalSize()
 	if err != nil {

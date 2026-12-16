@@ -3,6 +3,8 @@ package storage
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
@@ -280,6 +282,17 @@ func (s *TenantStore) tryQueryOptionsWithDeltaOverlayForCatalog(
 	overlay := &DeltaOverlayLookup{Base: baseLookup, Delta: delta}
 	stats := baseOpts.PlannerStats
 	stats.Version = targetVersion
+	// A schema-only catalog otherwise looks like a fully materialized
+	// empty graph, even after the tail introduces its first entities.
+	if len(stats.EntityPages) == 0 && len(delta.UpsertedEntities) > 0 {
+		counts := make(map[string]int)
+		for id := range delta.UpsertedEntities {
+			counts[entityShardID(id)]++
+		}
+		for _, shard := range slices.Sorted(maps.Keys(counts)) {
+			stats.EntityPages = append(stats.EntityPages, query.PlannerEntityPageStat{Shard: shard, EntityCount: counts[shard]})
+		}
+	}
 	if len(delta.UpsertedEdges) > 0 {
 		// Ensure newly introduced edge relation types/shards in the commit tail are
 		// visible in PlannerStats so impact/traversal queries do not short-circuit to 0.

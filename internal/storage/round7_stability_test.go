@@ -181,8 +181,11 @@ func TestProp_Round7_DRRecreatedTenantPreservesControlPlaneWithoutPurgeRevInflat
 	if err != nil {
 		t.Fatal(err)
 	}
+	putEmptySnapshots(t, baseStore, "t-recreated", 2)
+	putEmptySnapshots(t, baseStore, "t-no-meta", 1)
 	recManBytes, err := marshalParquetManifest(ctx, Manifest{
 		LayoutVersion: CurrentObjectLayoutVersion, TenantID: "t-recreated", Version: 2,
+		SnapshotVersion: 2, SnapshotKey: baseStore.snapshotKey("t-recreated", 2),
 		WriterFence: "f2", WriterFenceEpoch: 6, UpdatedAt: now,
 	})
 	if err != nil {
@@ -190,6 +193,7 @@ func TestProp_Round7_DRRecreatedTenantPreservesControlPlaneWithoutPurgeRevInflat
 	}
 	noMetaManBytes, err := marshalParquetManifest(ctx, Manifest{
 		LayoutVersion: CurrentObjectLayoutVersion, TenantID: "t-no-meta", Version: 1,
+		SnapshotVersion: 1, SnapshotKey: baseStore.snapshotKey("t-no-meta", 1),
 		WriterFence: "f1", WriterFenceEpoch: 1, UpdatedAt: now,
 	})
 	if err != nil {
@@ -280,14 +284,18 @@ func TestProp_Round7_DROversizedEntrySpillsToCoordBlobsNotGCPrunedArchive(t *tes
 	const prefix = "prod-r7"
 	now := time.Now().UTC()
 
+	baseStore := NewTenantStore(blobs, prefix)
+	defer baseStore.StopBackground()
+	putEmptySnapshots(t, baseStore, "t-big", 1)
 	manBytes, err := marshalParquetManifest(ctx, Manifest{
 		LayoutVersion: CurrentObjectLayoutVersion, TenantID: "t-big", Version: 1,
+		SnapshotVersion: 1, SnapshotKey: baseStore.snapshotKey("t-big", 1),
 		WriterFence: "f1", WriterFenceEpoch: 1, UpdatedAt: now,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := blobs.Put(ctx, path.Join(prefix, "tenants", "t-big", "manifests", "00000000000000000001-r00000000000000000010-e1-s0-abcd.parquet"), manBytes); err != nil {
+	if err := blobs.Put(ctx, path.Join(prefix, "tenants", "t-big", "manifests", "00000000000000000001-r00000000000000000010-e1-s1-abcd.parquet"), manBytes); err != nil {
 		t.Fatal(err)
 	}
 	bigPayload := bytes.Repeat([]byte("INDEX_CATALOG_PAYLOAD_"), 400) // ~8.8 KiB > 4 KiB threshold
@@ -713,7 +721,7 @@ func TestProp_Round7_ObjectWALMaxSegEpochBumpOrphanEpochBumpAndSameEpochPrune(t 
 		var wmEpoch int64
 		_, _, found, decErr := decodeObjectWALKey(ctx, mem, path.Join(orphanPrefix, ingestWALCheckpointObject), func(rec IngestWALRecord) error {
 			if rec.Type == IngestWALCheckpointMeta {
-				wmEpoch = decodeObjectWALCheckpointMeta(rec.Payload).Epoch
+				wmEpoch = rec.checkpointEpoch
 			}
 			return nil
 		})

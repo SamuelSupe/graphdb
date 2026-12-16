@@ -146,15 +146,11 @@ func entityScanStart(shards []string, after string) int {
 }
 
 func edgeScanStart(targets []edgeShardTarget, after string) int {
-	first := strings.IndexByte(after, 0)
-	if first < 0 {
+	pos, ok := parseEdgeScanPosition(after)
+	if !ok {
 		return 0
 	}
-	secondOffset := strings.IndexByte(after[first+1:], 0)
-	if secondOffset < 0 {
-		return 0
-	}
-	group := after[:first+1+secondOffset]
+	group := pos.group
 	return sort.Search(len(targets), func(i int) bool {
 		return edgeShardTargetKey(targets[i].RelationType, targets[i].Shard) >= group
 	})

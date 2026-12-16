@@ -143,3 +143,78 @@ func TestFromSnapshotRepairDropsOnlyEdgesWithMissingRelationTypes(t *testing.T) 
 		}
 	}
 }
+
+func TestSnapshotValidatesEntitiesBeforePublication(t *testing.T) {
+	host := CIType{Name: "host", Fields: map[string]FieldSpec{"serial": {Type: "string", Required: true, Unique: true}}}
+	a := Entity{ID: "a", Kind: "host", Fields: Fields{"serial": "one"}}
+	b := Entity{ID: "b", Kind: "host", Fields: Fields{"serial": "one"}}
+	relation := RelationType{Name: "uses", AllowCrossKind: true}
+	for name, snapshot := range map[string]Snapshot{
+		"negative graph version":  {Version: -1},
+		"negative entity version": {Version: 1, Entities: []Entity{{ID: "a", Kind: "host", Version: -1}}},
+		"future entity":           {Version: 1, Entities: []Entity{{ID: "a", Kind: "host", Version: 2}}},
+		"future edge":             {Version: 1, Entities: []Entity{a, b}, RelationTypes: []RelationType{relation}, Edges: []Edge{{Type: relation.Name, From: a.ID, To: b.ID, Version: 2}}},
+		"normalized entity id":    {Entities: []Entity{a, {ID: " a ", Kind: "host", Fields: Fields{"serial": "other"}}}},
+		"normalized CI type":      {CITypes: []CIType{host, {Name: " host "}}},
+		"normalized relation":     {RelationTypes: []RelationType{relation, relation}},
+		"cyclic inheritance":      {CITypes: []CIType{{Name: "a", Extends: []string{"b"}}, {Name: "b", Extends: []string{"a"}}}},
+		"required":                {CITypes: []CIType{host}, Entities: []Entity{{ID: "a", Kind: "host"}}},
+		"unique":                  {CITypes: []CIType{host}, Entities: []Entity{a, b}},
+		"identity":                {CITypes: []CIType{{Name: "host", IdentityKeys: []IdentityKey{{Name: "serial", Fields: []string{"serial"}}}}}, Entities: []Entity{a, b}},
+		"conflicting source owners": {Entities: []Entity{
+			{ID: "a", Kind: "host", Source: "left", ExternalID: "one"},
+			{ID: "b", Kind: "host", Source: "right", ExternalID: "two"},
+			{ID: "c", Kind: "host", Sources: []EntitySource{{Source: "left", ExternalID: "one"}, {Source: "right", ExternalID: "two"}}},
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if g, err := FromSnapshot(snapshot); err == nil || g != nil {
+				t.Fatal("invalid snapshot became readable")
+			}
+			if g, _, err := FromSnapshotDroppingMissingRelationTypeEdges(snapshot); err == nil || g != nil {
+				t.Fatal("relation repair admitted invalid entity state")
+			}
+		})
+	}
+}
+
+func TestSnapshotResolvesSourceOnlyIDsAndOwnsItsMetadata(t *testing.T) {
+	owner := FieldSource{Source: "inventory"}
+	src := Snapshot{Version: 3, Entities: []Entity{
+		{Kind: "host", Source: "inventory", ExternalID: "one", ExistenceSource: &owner, MergedFrom: []string{"old"}},
+		{Kind: "host", Source: "inventory", ExternalID: "two"},
+	}}
+	g, err := FromSnapshot(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner.Source = "other"
+	src.Entities[0].MergedFrom[0] = "changed"
+	id := CanonicalEntityIDParts("host", "inventory", "one")
+	e, ok := g.GetEntity(id)
+	if !ok || g.Entities.Len() != 2 || e.ExistenceSource.Source != "inventory" || e.MergedFrom[0] != "old" || g.ResolveEntityReference("old") != id {
+		t.Fatalf("snapshot lost an entity or borrowed caller metadata, count=%d entity=%+v", g.Entities.Len(), e)
+	}
+}
+
+func TestSnapshotPreservesStoredFieldNamesAndOwners(t *testing.T) {
+	g := New()
+	if err := g.ApplyCommit(Commit{ID: "fields", Version: 1, Mutations: Mutations{
+		UpsertCITypes:  []CIType{{Name: "host", Fields: map[string]FieldSpec{"note!": {Type: "string", Default: "literal"}}}},
+		UpsertEntities: []Entity{{ID: "a", Kind: "host", Fields: Fields{" note ": "spaced", "note": "plain"}}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	want, err := g.ContentHash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := FromSnapshot(g.Snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := loaded.ContentHash()
+	if err != nil || got != want {
+		t.Fatalf("stored field or ownership changed on reload, before=%+v after=%+v err=%v", g.Entities.At("a"), loaded.Entities.At("a"), err)
+	}
+}

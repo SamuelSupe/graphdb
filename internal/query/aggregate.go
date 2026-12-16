@@ -194,7 +194,7 @@ func (s aggregateState) value(spec Aggregation) any {
 
 func formatAggregateKey(raw any) (string, error) {
 	var key string
-	switch v := raw.(type) {
+	switch v := graph.EqualityValue(raw).(type) {
 	case string:
 		key = v
 	case nil:
@@ -212,7 +212,7 @@ func formatAggregateKey(raw any) (string, error) {
 	case float64:
 		key = strconv.FormatFloat(v, 'g', -1, 64)
 	default:
-		key = fmt.Sprint(raw)
+		key = fmt.Sprint(v)
 	}
 	if len(key) > maxAggregateKeyBytes {
 		return "", fmt.Errorf("%w: count_by key exceeds %d bytes", ErrLimitExceeded, maxAggregateKeyBytes)

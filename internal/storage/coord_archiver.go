@@ -725,15 +725,15 @@ func (a *controlArchiver) Stats() CoordArchiveStats {
 }
 
 func parseRevOpFileName(fileName, ext string) (rev uint64, deleted bool, ok bool) {
-	if !strings.HasPrefix(fileName, "r") || !strings.HasSuffix(fileName, ext) {
+	if !strings.HasPrefix(fileName, "r") || !strings.HasSuffix(fileName, ext) || strings.Contains(fileName, "/") {
 		return 0, false, false
 	}
-	parts := strings.Split(strings.TrimSuffix(strings.TrimPrefix(fileName, "r"), ext), "-")
-	if len(parts) < 3 {
+	parts := strings.SplitN(strings.TrimSuffix(strings.TrimPrefix(fileName, "r"), ext), "-", 3)
+	if len(parts) < 3 || parts[2] == "" {
 		return 0, false, false
 	}
 	r, err := strconv.ParseUint(parts[0], 10, 64)
-	if err != nil {
+	if err != nil || r == 0 {
 		return 0, false, false
 	}
 	switch parts[1] {

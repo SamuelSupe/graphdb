@@ -207,11 +207,9 @@ func visitPaths(
 		}
 		depth = len(request.Path.Steps)
 	}
-	levelRequests := make([]Request, depth)
-	levelAllowed := make([]map[string]struct{}, depth)
-	for i := 0; i < depth; i++ {
-		levelRequests[i] = requestForPathLevel(request, i)
-		levelAllowed[i] = relationTypeSet(levelRequests[i])
+	levels, possible := pathLevels(request, depth)
+	if !possible {
+		return 0, nil
 	}
 	for level := 0; level < depth && len(queue) > 0; level++ {
 		if err := budget.check(); err != nil {
@@ -219,8 +217,8 @@ func visitPaths(
 		}
 		next := make([]*bfsPathNode, 0)
 		finalLevel := level+1 == depth
-		levelRequest := levelRequests[level]
-		allowed := levelAllowed[level]
+		levelRequest := levels[level].request
+		allowed := levels[level].allowed
 		for _, current := range queue {
 			limitReached := false
 			processNeighbor := func(
@@ -295,16 +293,35 @@ func visitPaths(
 	return matched, nil
 }
 
-func requestForPathLevel(request Request, level int) Request {
+type pathLevel struct {
+	request Request
+	allowed map[string]struct{}
+}
+
+func pathLevels(request Request, depth int) ([]pathLevel, bool) {
+	levels := make([]pathLevel, depth)
+	for i := range levels {
+		r, possible := requestForPathLevel(request, i)
+		if !possible {
+			return nil, false
+		}
+		levels[i] = pathLevel{request: r, allowed: relationTypeSet(r)}
+	}
+	return levels, true
+}
+
+// An empty intersection makes a required step impossible. It cannot be
+// encoded as a name, since even NUL is a legal relation type.
+func requestForPathLevel(request Request, level int) (Request, bool) {
 	if level >= len(request.Path.Steps) {
-		return request
+		return request, true
 	}
 	step := request.Path.Steps[level]
 	if step.Direction != "" {
 		request.Direction = step.Direction
 	}
 	if len(step.RelationTypes) == 0 {
-		return request
+		return request, true
 	}
 	allowed := relationTypeSet(request)
 	relations := make([]string, 0, len(step.RelationTypes))
@@ -318,10 +335,10 @@ func requestForPathLevel(request Request, level int) Request {
 		}
 	}
 	if len(relations) == 0 {
-		relations = []string{"\x00"}
+		return request, false
 	}
 	request.RelationType = ""
 	request.RelationTypes = relations
 	request.Path.RelationTypes = nil
-	return request
+	return request, true
 }

@@ -181,3 +181,51 @@ func TestSplitFieldEqualityIncludesLongerPrefix(t *testing.T) {
 		t.Errorf("server10 lookup lost existing entity")
 	}
 }
+
+func TestFieldIndexDistinguishesKindAndFieldComponents(t *testing.T) {
+	ctx := context.Background()
+	store := newParquetIndexTenantStore(NewMemoryStore(), "test")
+	defer store.ShutdownTasks(ctx)
+	var mutations graph.Mutations
+	for i, pair := range [][2]string{{"a", "b\x00c"}, {"a\x00b", "c"}} {
+		mutations.UpsertCITypes = append(mutations.UpsertCITypes, graph.CIType{Name: pair[0], Fields: map[string]graph.FieldSpec{pair[1]: {Type: "string", Indexed: true}}})
+		mutations.UpsertEntities = append(mutations.UpsertEntities, graph.Entity{ID: fmt.Sprintf("row:%d", i), Kind: pair[0], Fields: graph.Fields{pair[1]: "same"}})
+	}
+	if _, err := store.Commit(ctx, "tenant-a", mutations, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := store.RebuildIndexes(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(catalog.Indexes) != 2 {
+		t.Fatalf("only %d field indexes survived", len(catalog.Indexes))
+	}
+	lookup := &PersistedIndexLookup{Store: store, TenantID: "tenant-a", Version: catalog.Version, Catalog: catalog}
+	for _, entity := range mutations.UpsertEntities {
+		for field := range entity.Fields {
+			ids, ok, err := lookup.MatchFieldIndex(ctx, entity.Kind, field, []any{"same"})
+			if err != nil || !ok || len(ids) != 1 || ids[0] != entity.ID {
+				t.Fatalf("wrong posting for kind %q field %q, got %q ok=%v err=%v", entity.Kind, field, ids, ok, err)
+			}
+		}
+	}
+}
+
+func TestIndexShardFilterIncludesAllMatchingPhysicalBuckets(t *testing.T) {
+	// Exhaust all 256 possible first hash bytes, both placements and all
+	// filter values. For different high buckets, no row can match both.
+	for h := 0; h < 256; h++ {
+		for _, p := range []int{h, h % indexShardBuckets} {
+			for q := 0; q < 256; q++ {
+				got := scanShardMayMatch(indexShardHex[p], indexShardHex[q])
+				if (q == h || q == h%indexShardBuckets) && !got {
+					t.Fatalf("omitted hash %02x stored at %02x for %02x", h, p, q)
+				}
+				if p >= indexShardBuckets && q >= indexShardBuckets && p != q && got {
+					t.Fatalf("unrelated legacy buckets %02x %02x", p, q)
+				}
+			}
+		}
+	}
+}

@@ -219,6 +219,9 @@ func TestListCITypesBestEffortSkipsCommitTail(t *testing.T) {
 	if manifest.Version != 1 || len(items) != 1 || items[0].Name != "host" {
 		t.Fatalf("best-effort manifest=%#v items=%#v", manifest, items)
 	}
+	if manifest.HeadCommitID != "" || manifest.DataHash != "" || len(manifest.CommitKeys) != 0 || len(manifest.CommitSegments) != 0 {
+		t.Errorf("snapshot projection exposed later commits: %+v", manifest)
+	}
 	if got := reads.countContains("/commits/"); got != 0 {
 		t.Fatalf("best-effort commit reads = %d, want 0", got)
 	}
@@ -363,4 +366,80 @@ func (s *ciTypeCatalogReadStore) countContains(fragment string) int {
 		}
 	}
 	return total
+}
+
+func TestSchemaCacheCannotRelabelRecreatedTenant(t *testing.T) {
+	ctx := t.Context()
+	for _, compacted := range []bool{false, true} {
+		name := "reused version"
+		if compacted {
+			name = "reused snapshot path"
+		}
+		t.Run(name, func(t *testing.T) {
+			mem := NewMemoryStore()
+			w := NewTenantStore(mem, "test")
+			defer w.StopBackground()
+			const tenant = "tenant-a"
+			create := func(name string) {
+				t.Helper()
+				if _, err := w.CreateTenant(ctx, tenant, TenantCreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := w.Commit(ctx, tenant, graph.Mutations{UpsertCITypes: []graph.CIType{{Name: name}}}, CommitOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				if compacted {
+					if _, err := w.Compact(ctx, tenant); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			create("old")
+			// A second process can observe only persisted objects, without local change callbacks.
+			r := NewTenantStore(newCITypeCatalogReadStore(mem), "test")
+			defer r.StopBackground()
+			if _, _, err := r.ListCITypesAtLeast(ctx, tenant, 1); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.SetTenantStatus(ctx, tenant, TenantStatusDeleted); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.PurgeTenant(ctx, tenant, false); err != nil {
+				t.Fatal(err)
+			}
+			create("new")
+			want := int64(1)
+			if compacted {
+				if _, err := w.Commit(ctx, tenant, graph.Mutations{UpsertEntities: []graph.Entity{{ID: "x", Kind: "new"}}}, CommitOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				want++
+			} else if err := r.refreshCITypeCatalogFromSnapshot(ctx, tenant); err != nil {
+				t.Fatal(err)
+			}
+			items, visible, err := r.ListCITypesAtLeast(ctx, tenant, want)
+			if err != nil || visible.Version != want || len(items) != 1 || items[0].Name != "new" {
+				t.Errorf("wanted new schema v%d, got %+v v%d err=%v", want, items, visible.Version, err)
+			}
+			if _, _, err := r.ListCITypesAtLeast(ctx, tenant, want+1); err == nil {
+				t.Error("minimum version was not reached")
+			}
+		})
+	}
+}
+func TestCatalogReadSetOwnedByItsCaller(t *testing.T) {
+	ctx := t.Context()
+	s := NewTenantStore(NewMemoryStore(), "test")
+	defer s.StopBackground()
+	want, err := s.Commit(ctx, "t", graph.Mutations{UpsertCITypes: []graph.CIType{{Name: "host"}}}, CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		_, m, err := s.ListCITypesAtLeast(ctx, "t", 0)
+		if err != nil || !sameManifestReadSet(m, want) {
+			t.Fatalf("read %d got %+v want %+v err=%v", i, m, want, err)
+		}
+		m.CommitKeys[0] = "caller"
+	}
 }

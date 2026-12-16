@@ -90,7 +90,7 @@ func (s *TenantStore) auditManifestObject(ctx context.Context, tenantID string, 
 	if decoded.TenantID != "" && decoded.TenantID != tenantID {
 		report.addIssue("manifest_tenant_mismatch", "error", "manifest", "", key, "manifest tenant does not match request tenant")
 	}
-	if decoded.Version != manifest.Version || decoded.SnapshotVersion != manifest.SnapshotVersion || decoded.SnapshotCatalogKey != manifest.SnapshotCatalogKey {
+	if !sameManifestReadSet(decoded, manifest) {
 		report.addIssue("manifest_read_mismatch", "error", "manifest", "", key, "manifest object changed during audit")
 	}
 	contentHash, err := manifestContentHash(decoded)

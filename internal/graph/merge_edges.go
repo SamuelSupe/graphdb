@@ -46,7 +46,10 @@ func (g *Graph) redirectMergeEdges(
 			g.Edges.Delete(nextID)
 			candidates = []Edge{existing, redirected}
 		}
-		merged, _ := mergeEdgeList(candidates, version, now)
+		merged, _, err := mergeEdgeList(candidates, version, now)
+		if err != nil {
+			return err
+		}
 		next, ok := merged.Get(nextID)
 		if !ok {
 			return fmt.Errorf("merge edge %q did not produce canonical edge %q", edgeID, nextID)
@@ -93,7 +96,10 @@ func (g *Graph) redirectMergeEdgesLegacy(
 			g.Edges.Delete(nextID)
 			candidates = append(candidates, existing)
 		}
-		merged, _ := mergeEdgeListWithLegacy(candidates, version, now, true)
+		merged, _, err := mergeEdgeListWithLegacy(candidates, version, now, true)
+		if err != nil {
+			return err
+		}
 		next, ok := merged.Get(nextID)
 		if !ok {
 			return fmt.Errorf("merge edge %q did not produce canonical edge %q", edgeID, nextID)

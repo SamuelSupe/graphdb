@@ -3,6 +3,7 @@ package graph
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -14,6 +15,15 @@ func CanonicalEdgeID(edge Edge) string {
 func CanonicalEdgeIDParts(relationType string, from string, to string) string {
 	sum := sha256.Sum256([]byte(strings.TrimSpace(relationType) + "\x00" + strings.TrimSpace(from) + "\x00" + strings.TrimSpace(to)))
 	return "edge:" + hex.EncodeToString(sum[:])[:32]
+}
+
+// The persisted ID format joins components with NUL. Compare the original
+// triple before changing an existing edge, even when its ID matches.
+func (edge *Edge) checkIdentity(relationType, from, to string) error {
+	if edge.Type != relationType || edge.From != from || edge.To != to {
+		return fmt.Errorf("canonical edge id %q belongs to a different relation or endpoints", edge.ID)
+	}
+	return nil
 }
 
 func canonicalizeEdge(edge Edge, version int64, updatedAt time.Time) Edge {
@@ -45,7 +55,7 @@ func normalizeEdgeSources(edge Edge, incomingID string, observedAt time.Time) []
 
 func normalizeEdgeSourceList(sources []EdgeSource, observedAt time.Time) []EdgeSource {
 	out := make([]EdgeSource, 0, len(sources))
-	seen := map[string]struct{}{}
+	seen := map[[3]string]struct{}{}
 	for _, source := range sources {
 		source.Source = strings.TrimSpace(source.Source)
 		source.ExternalID = strings.TrimSpace(source.ExternalID)
@@ -59,7 +69,7 @@ func normalizeEdgeSourceList(sources []EdgeSource, observedAt time.Time) []EdgeS
 		if source.ObservedAt.IsZero() {
 			source.ObservedAt = observedAt
 		}
-		key := source.Source + "\x00" + source.ExternalID + "\x00" + source.EdgeID
+		key := [3]string{source.Source, source.ExternalID, source.EdgeID}
 		if _, ok := seen[key]; ok {
 			continue
 		}
@@ -71,12 +81,12 @@ func normalizeEdgeSourceList(sources []EdgeSource, observedAt time.Time) []EdgeS
 
 func mergeEdgeSources(left, right []EdgeSource) []EdgeSource {
 	out := append([]EdgeSource(nil), left...)
-	seen := map[string]int{}
+	seen := map[[3]string]int{}
 	for i, source := range out {
-		seen[source.Source+"\x00"+source.ExternalID+"\x00"+source.EdgeID] = i
+		seen[[3]string{source.Source, source.ExternalID, source.EdgeID}] = i
 	}
 	for _, source := range right {
-		key := source.Source + "\x00" + source.ExternalID + "\x00" + source.EdgeID
+		key := [3]string{source.Source, source.ExternalID, source.EdgeID}
 		if idx, ok := seen[key]; ok {
 			if sourceRankBetter(source.Priority, source.Confidence, out[idx].Priority, out[idx].Confidence) {
 				out[idx] = source

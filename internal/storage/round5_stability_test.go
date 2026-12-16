@@ -173,7 +173,16 @@ func TestProp_Round5_RebuildCoordFromS3BootstrapsRaftStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer eng.Close()
-	if _, err := eng.CompareAndSwap(ctx, coordKVKey("prod/tenants/t1/manifest.parquet"), []byte("manifest-v5"), 0, coord.CASCondition{}); err != nil {
+	store := NewTenantStore(blobs, "prod")
+	defer store.StopBackground()
+	putEmptySnapshots(t, store, "t1", 5)
+	manifest, err := marshalParquetManifest(ctx, Manifest{
+		TenantID: "t1", Version: 5, SnapshotVersion: 5, SnapshotKey: store.snapshotKey("t1", 5),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.CompareAndSwap(ctx, coordKVKey("prod/tenants/t1/manifest.parquet"), manifest, 0, coord.CASCondition{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := eng.AcquireLease(ctx, coord.TenantLeaseNamespace("prod", "t1"), "w1", time.Minute); err != nil {
@@ -205,7 +214,7 @@ func TestProp_Round5_RebuildCoordFromS3BootstrapsRaftStore(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	got, err := rs.Get(ctx, coordKVKey("prod/tenants/t1/manifest.parquet"))
-	if err != nil || string(got.Value) != "manifest-v5" {
+	if err != nil || !bytes.Equal(got.Value, manifest) {
 		t.Fatalf("Raft rebuilt Get = %+v, err=%v", got, err)
 	}
 	lease, err := rs.AcquireLease(ctx, coord.TenantLeaseNamespace("prod", "t1"), "w2", time.Minute)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -52,7 +53,7 @@ func (w *walScan) scan(key string, r io.Reader, size int64) error {
 	start, err := strconv.ParseUint(name, 10, 64)
 	if !ok || err != nil || len(name) != 20 || start == 0 ||
 		(w.next != 0 && start != w.next) ||
-		(w.next == 0 && w.through != 0 && start > w.through+1) {
+		(w.next == 0 && w.through != 0 && start-1 > w.through) {
 		return fmt.Errorf("invalid or discontinuous WAL segment %q", key)
 	}
 	w.next = start
@@ -63,6 +64,11 @@ func (w *walScan) scan(key string, r io.Reader, size int64) error {
 		}
 		if offset == uint64(size) {
 			break
+		}
+		// Zero denotes an uninitialized stream. After wrapping it would
+		// also allow the next segment to establish an unrelated new start.
+		if w.next == math.MaxUint64 {
+			return errors.New("ingest WAL sequence exhausted")
 		}
 		n, err := w.frame(r, uint64(size)-offset)
 		if err != nil {

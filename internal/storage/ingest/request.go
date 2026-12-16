@@ -17,6 +17,19 @@ func PrepareIngestRequest(tenantID string, request IngestRequest) (IngestRequest
 // PrepareRequestWithPathValidation retains legacy replay validation when validatePaths
 // is false. New submissions must validate their eventual storage paths.
 func PrepareRequestWithPathValidation(tenantID string, request IngestRequest, validatePaths bool) (IngestRequest, error) {
+	request, err := PrepareRequestMetadata(tenantID, request, validatePaths)
+	if err != nil {
+		return IngestRequest{}, err
+	}
+	if _, err := json.Marshal(request); err != nil {
+		return IngestRequest{}, fmt.Errorf("encode ingest request: %w", err)
+	}
+	return request, nil
+}
+
+// PrepareRequestMetadata validates and normalizes metadata. The caller must
+// still encode the payload successfully before admitting the request.
+func PrepareRequestMetadata(tenantID string, request IngestRequest, validatePaths bool) (IngestRequest, error) {
 	if err := identity.ValidateTenantID(tenantID); err != nil {
 		return IngestRequest{}, err
 	}
@@ -56,9 +69,6 @@ func PrepareRequestWithPathValidation(tenantID string, request IngestRequest, va
 		if err := ValidateStatusPathIdentifier("idempotency_key", request.IdempotencyKey); err != nil {
 			return IngestRequest{}, err
 		}
-	}
-	if _, err := json.Marshal(request); err != nil {
-		return IngestRequest{}, fmt.Errorf("encode ingest request: %w", err)
 	}
 	return request, nil
 }

@@ -209,11 +209,11 @@ func (l *PersistedIndexLookup) catalogFieldSpec(kind string, field string) (Inde
 		l.fieldCatalogByKey = make(map[string]IndexSpec, len(l.Catalog.Indexes))
 		for _, index := range l.Catalog.Indexes {
 			if index.Status == "ready" {
-				l.fieldCatalogByKey[index.Kind+"\x00"+index.Field] = index
+				l.fieldCatalogByKey[graph.IdentityTuple(index.Kind, index.Field)] = index
 			}
 		}
 	}
-	index, ok := l.fieldCatalogByKey[kind+"\x00"+field]
+	index, ok := l.fieldCatalogByKey[graph.IdentityTuple(kind, field)]
 	return index, ok
 }
 

@@ -40,15 +40,7 @@ func (s *TenantStore) computePITRAnchorSnapshotVersionLocked(ctx context.Context
 	}
 	var anchor int64
 	for _, obj := range objects {
-		var ver int64
-		var ok bool
-		if strings.HasPrefix(obj.Key, prefix+"sharded/") {
-			if strings.HasSuffix(obj.Key, "/catalog.parquet") {
-				ver, ok = shardedSnapshotVersionFromCursor(prefix, obj.Key)
-			}
-		} else {
-			ver, ok = snapshotIdentityFromKey(obj.Key)
-		}
+		ver, ok := s.snapshotAnchorVersion(tenantID, obj.Key)
 		if !ok || ver <= 0 || ver > manifest.Version {
 			continue
 		}
@@ -77,6 +69,9 @@ func (s *TenantStore) ListVersionHistory(ctx context.Context, tenantID string, l
 	if err != nil {
 		return nil, err
 	}
+	if err := checkManifestCoverage(manifest); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrHistoryUnavailable, err)
+	}
 	byVersion := make(map[int64]*VersionHistoryEntry)
 	ensure := func(ver int64) *VersionHistoryEntry {
 		e := byVersion[ver]
@@ -103,28 +98,20 @@ func (s *TenantStore) ListVersionHistory(ctx context.Context, tenantID string, l
 		return nil, err
 	}
 	for _, obj := range snapObjects {
-		if strings.HasPrefix(obj.Key, snapPrefix+"sharded/") {
-			if ver, ok := shardedSnapshotVersionFromCursor(snapPrefix, obj.Key); ok && ver > 0 && ver <= manifest.Version {
-				if strings.HasSuffix(obj.Key, "/catalog.parquet") {
-					e := ensure(ver)
-					e.HasSnapshot = true
-					e.SnapshotKey = obj.Key
-					if e.Timestamp.IsZero() && !obj.LastModified.IsZero() {
-						e.Timestamp = obj.LastModified.UTC()
-					}
-				}
-			}
+		ver, ok := s.snapshotAnchorVersion(tenantID, obj.Key)
+		if !ok || ver <= 0 || ver > manifest.Version {
 			continue
 		}
-		if ver, ok := snapshotIdentityFromKey(obj.Key); ok && ver > 0 && ver <= manifest.Version {
-			e := ensure(ver)
-			e.HasSnapshot = true
-			if e.SnapshotKey == "" {
-				e.SnapshotKey = obj.Key
-			}
-			if e.Timestamp.IsZero() && !obj.LastModified.IsZero() {
-				e.Timestamp = obj.LastModified.UTC()
-			}
+		e := ensure(ver)
+		// Prefer the same representation as loadBestSnapshotAtOrBefore.
+		// A flat copy and a catalog may have different modification times.
+		if e.HasSnapshot && !strings.HasSuffix(obj.Key, "/catalog.parquet") {
+			continue
+		}
+		e.HasSnapshot = true
+		e.SnapshotKey = obj.Key
+		if ver != manifest.Version || manifest.UpdatedAt.IsZero() {
+			e.Timestamp = obj.LastModified.UTC()
 		}
 	}
 
@@ -189,22 +176,28 @@ func (s *TenantStore) LoadAtVersion(ctx context.Context, tenantID string, target
 		}
 		// Compaction can advance manifest.UpdatedAt without changing the
 		// graph. Prefer the same commit time shown in version history.
-		if tail := loaded.CommitTail.items; len(tail) > 0 && tail[len(tail)-1].Commit.Version == targetVersion {
-			if ts := tail[len(tail)-1].Commit.CreatedAt; !ts.IsZero() {
-				loaded.Manifest.UpdatedAt = ts.UTC()
-			}
-		} else if liveManifest.SnapshotVersion > 0 {
+		head := loaded.replayedHead
+		if head.id == "" && liveManifest.SnapshotVersion > 0 {
 			commits, err := s.discoverRetainedCommitsRange(ctx, tenantID, liveManifest, targetVersion, targetVersion)
 			if err != nil {
 				return nil, Manifest{}, err
 			}
-			if ts := commits[targetVersion].Commit.CreatedAt; !ts.IsZero() {
-				loaded.Manifest.UpdatedAt = ts.UTC()
+			if item, ok := commits[targetVersion]; ok {
+				head = replayedHead{id: item.Commit.ID, at: item.Commit.CreatedAt}
 			}
+		}
+		if head.id != "" {
+			loaded.Manifest.HeadCommitID = head.id
+		}
+		if !head.at.IsZero() {
+			loaded.Manifest.UpdatedAt = head.at.UTC()
 		}
 		return loaded.Graph, loaded.Manifest, nil
 	}
 
+	if err := checkManifestCoverage(liveManifest); err != nil {
+		return nil, Manifest{}, fmt.Errorf("%w: %v", ErrHistoryUnavailable, err)
+	}
 	// Find highest available snapshot <= targetVersion (fast-pathing liveManifest
 	// directly without listing S3 when liveManifest.SnapshotVersion <= targetVersion).
 	baseGraph, baseVersion, baseSnapKey, baseCatKey, err := s.loadBestSnapshotAtOrBefore(ctx, tenantID, liveManifest, targetVersion)
@@ -403,10 +396,12 @@ func (s *TenantStore) cloneTenantFromHistory(ctx context.Context, srcTenantID st
 	}
 	// A retry after graph publication must only finish the pending lifecycle.
 	if manifest.Version == 0 && source.Version > 0 {
-		manifest, err = s.commitHistoryBranch(ctx, dstTenantID, histGraph)
+		manifest, err = s.publishHistoryBranch(ctx, dstTenantID, histGraph, source.DataHash)
 		if err != nil {
 			return Manifest{}, err
 		}
+	} else if manifest.Version > 0 && (source.Version == 0 || manifest.Version != 1 || manifest.DataHash != source.DataHash) {
+		return Manifest{}, fmt.Errorf("%w: unfinished branch %q does not match the requested graph", ErrConflict, dstTenantID)
 	}
 	// Clone tenant source policy & config best-effort if present on source tenant.
 	if policy, hasPolicy, pErr := s.GetSourcePolicy(ctx, srcTenantID); pErr == nil && hasPolicy {
@@ -415,7 +410,8 @@ func (s *TenantStore) cloneTenantFromHistory(ctx context.Context, srcTenantID st
 	if cfg, hasCfg, cErr := s.GetTenantConfig(ctx, srcTenantID); cErr == nil && hasCfg {
 		_, _ = s.PutTenantConfig(ctx, dstTenantID, cfg)
 	}
-	if manifest.Version > 0 {
+	if manifest.Version > 0 && !manifestCompacted(manifest, manifest.Version) {
+		// A branch started by an older writer may still have a commit tail.
 		if compacted, err := s.Compact(ctx, dstTenantID); err == nil {
 			manifest = compacted
 		}
@@ -475,27 +471,64 @@ func (s *TenantStore) reserveHistoryBranch(ctx context.Context, source Manifest,
 	return ctx, pending, meta, err
 }
 
-func (s *TenantStore) commitHistoryBranch(ctx context.Context, dstTenantID string, histGraph *graph.Graph) (Manifest, error) {
-	snap := histGraph.Snapshot()
-	mutations := graph.Mutations{
-		UpsertCITypes:       snap.CITypes,
-		UpsertRelationTypes: snap.RelationTypes,
-		UpsertEntities:      snap.Entities,
-		UpsertEdges:         snap.Edges,
-	}
-	// New graphs start with standard relations. A source may have removed
-	// some or all of them, which upserts alone cannot reproduce.
-	for _, rel := range graph.StandardRelationTypes() {
-		if _, present := histGraph.RelationTypes[rel.Name]; !present {
-			mutations.DeleteRelationTypes = append(mutations.DeleteRelationTypes, rel.Name)
+// Stored values have already been normalized. Re-submitting them as writes
+// interprets literal "!" fields, reapplies defaults and drops provenance and
+// aliases. Rebase only revision numbers, which the logical hash excludes.
+func historyBranchSnapshot(g *graph.Graph) graph.Snapshot {
+	snap := g.Snapshot()
+	snap.Version = 1
+	rebase := func(fields map[string]graph.FieldSource, existence *graph.FieldSource) {
+		for name, owner := range fields {
+			if owner.Version > 0 {
+				owner.Version = snap.Version
+				fields[name] = owner
+			}
+		}
+		if existence != nil && existence.Version > 0 {
+			existence.Version = snap.Version
 		}
 	}
-	zero := int64(0)
-	manifest, err := s.Commit(ctx, dstTenantID, mutations, CommitOptions{ExpectedVersion: &zero})
-	if errors.Is(err, ErrVersionConflict) {
-		return Manifest{}, fmt.Errorf("%w: destination tenant %q was concurrently created", ErrConflict, dstTenantID)
+	for i := range snap.Entities {
+		e := &snap.Entities[i]
+		e.Version = snap.Version
+		rebase(e.FieldSources, e.ExistenceSource)
 	}
-	return manifest, err
+	for i := range snap.Edges {
+		e := &snap.Edges[i]
+		e.Version = snap.Version
+		rebase(e.FieldSources, e.ExistenceSource)
+	}
+	return snap
+}
+
+func (s *TenantStore) publishHistoryBranch(ctx context.Context, dst string, histGraph *graph.Graph, dataHash string) (Manifest, error) {
+	unlock, err := s.lockTenantMaintenance(ctx, dst)
+	if err != nil {
+		return Manifest{}, err
+	}
+	defer unlock()
+	ctx, err = s.acquireAndBindWriterFence(ctx, dst)
+	if err != nil {
+		return Manifest{}, err
+	}
+	current, head, err := s.getManifest(ctx, dst)
+	if err != nil {
+		return Manifest{}, err
+	}
+	if !head.Exists || current.Version != 0 {
+		return Manifest{}, fmt.Errorf("%w: destination tenant %q changed during branch creation", ErrConflict, dst)
+	}
+	// The manifest CAS is the publication point. Staging is idempotent for
+	// the same immutable source and never overwrites a competing head.
+	manifest, err := s.stageRestoreSnapshot(ctx, dst, historyBranchSnapshot(histGraph), dataHash)
+	if err != nil {
+		return Manifest{}, err
+	}
+	defer s.deleteWriteCache(dst)
+	if _, err := s.putManifestMeta(ctx, dst, manifest, head); err != nil {
+		return Manifest{}, err
+	}
+	return manifest, nil
 }
 
 func (s *TenantStore) loadBestSnapshotAtOrBefore(ctx context.Context, tenantID string, liveManifest Manifest, targetVersion int64) (*graph.Graph, int64, string, string, error) {
@@ -510,7 +543,7 @@ func (s *TenantStore) loadBestSnapshotAtOrBefore(ctx context.Context, tenantID s
 			}
 		}
 		if liveManifest.SnapshotKey != "" {
-			if rec, err := s.loadSnapshotRecord(ctx, liveManifest.SnapshotKey); err == nil && rec.Snapshot.Version == liveManifest.SnapshotVersion {
+			if rec, err := s.loadTenantSnapshotRecord(ctx, tenantID, liveManifest.SnapshotKey); err == nil && rec.Snapshot.Version == liveManifest.SnapshotVersion {
 				if g, fromErr := graph.FromSnapshot(rec.Snapshot); fromErr == nil {
 					return g, liveManifest.SnapshotVersion, liveManifest.SnapshotKey, "", nil
 				}
@@ -527,13 +560,13 @@ func (s *TenantStore) loadBestSnapshotAtOrBefore(ctx context.Context, tenantID s
 	for _, obj := range objects {
 		if strings.HasPrefix(obj.Key, snapPrefix+"sharded/") {
 			if strings.HasSuffix(obj.Key, "/catalog.parquet") {
-				if ver, ok := shardedSnapshotVersionFromCursor(snapPrefix, obj.Key); ok && ver > 0 && ver <= targetVersion {
+				if ver, ok := shardedSnapshotVersionFromCursor(snapPrefix, obj.Key); ok && ver > 0 && ver <= targetVersion && obj.Key == s.snapshotCatalogKey(tenantID, ver) {
 					shardedCatalogs[ver] = obj.Key
 				}
 			}
 			continue
 		}
-		if ver, ok := snapshotIdentityFromKey(obj.Key); ok && ver > 0 && ver <= targetVersion {
+		if ver, ok := snapshotIdentityFromKey(obj.Key); ok && ver > 0 && ver <= targetVersion && obj.Key == s.snapshotKey(tenantID, ver) {
 			flatSnapshots[ver] = obj.Key
 		}
 	}
@@ -565,7 +598,7 @@ func (s *TenantStore) loadBestSnapshotAtOrBefore(ctx context.Context, tenantID s
 			}
 		}
 		if snapKey, ok := flatSnapshots[ver]; ok {
-			rec, err := s.loadSnapshotRecord(ctx, snapKey)
+			rec, err := s.loadTenantSnapshotRecord(ctx, tenantID, snapKey)
 			if err == nil && rec.Snapshot.Version == ver {
 				g, fromErr := graph.FromSnapshot(rec.Snapshot)
 				if fromErr == nil {
@@ -589,7 +622,7 @@ func (s *TenantStore) discoverRetainedCommitsRange(ctx context.Context, tenantID
 	if maxVersion < minVersion {
 		return out, nil
 	}
-	neededCount := int(maxVersion - minVersion + 1)
+	neededCount := maxVersion - minVersion + 1
 
 	// 0. Fast-path: reuse already-decoded immutable commit tail from writeCache when
 	// its manifest read set matches liveManifest (0 S3 GETs & 0 Parquet decodes).
@@ -599,7 +632,7 @@ func (s *TenantStore) discoverRetainedCommitsRange(ctx context.Context, tenantID
 				out[v] = item
 			}
 		}
-		if len(out) >= neededCount {
+		if int64(len(out)) >= neededCount {
 			return out, nil
 		}
 	}
@@ -612,6 +645,9 @@ func (s *TenantStore) discoverRetainedCommitsRange(ctx context.Context, tenantID
 		items, err := s.loadCommitSegment(ctx, tenantID, seg)
 		if err != nil {
 			return nil, historyReadError(err)
+		}
+		if err := checkSegmentHead(liveManifest, items); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrHistoryUnavailable, err)
 		}
 		for _, item := range items {
 			if v := item.Commit.Version; v >= minVersion && v <= maxVersion {
@@ -656,7 +692,7 @@ func (s *TenantStore) discoverRetainedCommitsRange(ctx context.Context, tenantID
 	for _, item := range results {
 		out[item.Commit.Version] = item
 	}
-	if len(out) >= neededCount {
+	if int64(len(out)) >= neededCount {
 		return out, nil
 	}
 
@@ -674,7 +710,7 @@ func (s *TenantStore) discoverRetainedCommitsRange(ctx context.Context, tenantID
 		if v == liveManifest.Version && liveManifest.HeadCommitID != "" && item.Commit.ID != liveManifest.HeadCommitID {
 			return nil
 		}
-		if previous, ok := candidates[v]; ok && previous.Commit.ID != item.Commit.ID {
+		if previous, ok := candidates[v]; ok && !sameRetainedCommit(previous.Commit, item.Commit) {
 			return fmt.Errorf("%w: conflicting retained commits at version %d", ErrHistoryUnavailable, v)
 		}
 		candidates[v] = item
@@ -688,7 +724,7 @@ func (s *TenantStore) discoverRetainedCommitsRange(ctx context.Context, tenantID
 	for _, obj := range objects {
 		if strings.HasPrefix(obj.Key, segPrefix) {
 			first, last, ok := commitSegmentIdentityFromKey(obj.Key)
-			if ok && (last < minVersion || first > maxVersion) {
+			if !ok || first <= 0 || last < minVersion || first > maxVersion || !directObjectChild(segPrefix, obj.Key) {
 				continue
 			}
 			items, err := s.loadCommitSegment(ctx, tenantID, CommitSegmentRef{Key: obj.Key})
@@ -703,7 +739,7 @@ func (s *TenantStore) discoverRetainedCommitsRange(ctx context.Context, tenantID
 			continue
 		}
 		ver, _, ok := commitIdentityFromKey(obj.Key)
-		if !ok || ver < minVersion || ver > maxVersion {
+		if !ok || ver < minVersion || ver > maxVersion || !directObjectChild(s.commitPrefix(tenantID), obj.Key) {
 			continue
 		}
 		if _, published := out[ver]; published {
@@ -724,17 +760,8 @@ func (s *TenantStore) discoverRetainedCommitsRange(ctx context.Context, tenantID
 }
 
 func (s *TenantStore) readHistoryCommit(ctx context.Context, tenantID, key string) (commitSegmentItem, error) {
-	if err := s.validateTenantObjectKey(tenantID, key); err != nil {
-		return commitSegmentItem{}, err
-	}
-	c, err := s.getCommitObject(ctx, key)
+	c, err := s.loadTenantCommit(ctx, tenantID, key)
 	if err != nil {
-		return commitSegmentItem{}, err
-	}
-	if c.TenantID != tenantID {
-		return commitSegmentItem{}, errTenantCommitMismatch(tenantID, key, c.TenantID)
-	}
-	if err := validateCommitObjectIdentity(key, c); err != nil {
 		return commitSegmentItem{}, err
 	}
 	return commitSegmentItem{Key: key, Commit: c}, nil

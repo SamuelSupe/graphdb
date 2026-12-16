@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/codec"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/ingest"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -16,11 +18,21 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 	ctx, span := startStorageSpan(ctx, "graphdb.storage.ingest.accept", tenantTraceAttr(tenantID))
 	defer func() { endStorageSpan(span, err) }()
 	_, prepareSpan := startStorageSpan(ctx, "graphdb.storage.ingest.accept.prepare", tenantTraceAttr(tenantID))
-	request, err = PrepareIngestRequest(tenantID, request)
+	request, err = ingest.PrepareRequestMetadata(tenantID, request, true)
 	endStorageSpan(prepareSpan, err)
 	if err != nil {
 		return IngestAcceptance{}, err
 	}
+	digestRequest := request
+	if digestRequest.IdempotencyKey != "" {
+		digestRequest.BatchID = ""
+	}
+	requestJSON, err := json.Marshal(codec.IngestRequestTimesUTC(digestRequest))
+	if err != nil {
+		return IngestAcceptance{}, fmt.Errorf("encode ingest request: %w", err)
+	}
+	digestSum := sha256.Sum256(requestJSON)
+	digest := hex.EncodeToString(digestSum[:])
 	if store, ok := s.store.(ingestAdmissionStore); ok {
 		release, err := store.beginIngestAcceptance(ctx, tenantID)
 		if err != nil {
@@ -44,16 +56,6 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 		attribute.Bool("graphdb.ingest.idempotency_key_present", request.IdempotencyKey != ""),
 		attribute.Int("graphdb.ingest.items", len(request.Items)),
 	)
-	digestRequest := request
-	if digestRequest.IdempotencyKey != "" {
-		digestRequest.BatchID = ""
-	}
-	requestJSON, err := json.Marshal(digestRequest)
-	if err != nil {
-		return IngestAcceptance{}, err
-	}
-	digestSum := sha256.Sum256(requestJSON)
-	digest := hex.EncodeToString(digestSum[:])
 	identity := ingestRequestIdentity(tenantID, request)
 	recordID := ingestRecordID(identity)
 	statusKey := ingestStatusKey(tenantID, request.Source, request.CollectorID, request.BatchID)
@@ -70,7 +72,8 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 			return IngestAcceptance{}, err
 		}
 		if pending := s.active[identity]; pending != nil {
-			if pending.envelope.Digest != digest {
+			// Earlier WALs hashed timestamps in their original offsets.
+			if pending.envelope.Digest != digest && !ingestRecordRequestEqualIgnoringBatch(pending.envelope.Request, request) {
 				s.mu.Unlock()
 				return IngestAcceptance{}, fmt.Errorf("%w for source %q collector %q batch %q", ErrIngestIdentityConflict, request.Source, request.CollectorID, request.BatchID)
 			}
@@ -139,6 +142,16 @@ func (s *IngestService) Accept(ctx context.Context, tenantID string, request Ing
 			s.failAcceptFlight(identity, statusKey, flight, generationErr)
 			return IngestAcceptance{}, generationErr
 		}
+		// Own the exact wire values through asynchronous flush and late WAL
+		// completion. The caller may immediately reuse every input buffer.
+		var owned IngestRequest
+		if decodeErr := json.Unmarshal(requestJSON, &owned); decodeErr != nil {
+			err := fmt.Errorf("decode ingest request: %w", decodeErr)
+			s.failAcceptFlight(identity, statusKey, flight, err)
+			return IngestAcceptance{}, err
+		}
+		owned.BatchID = request.BatchID
+		request = owned
 		acceptedAt := time.Now().UTC()
 		envelope := walIngestEnvelope{
 			RecordID:           recordID,

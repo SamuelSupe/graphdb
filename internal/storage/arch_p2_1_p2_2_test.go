@@ -667,7 +667,7 @@ func TestBranchPreservesDeletedStandardRelations(t *testing.T) {
 
 func TestBranchRetryOnlyResumesMatchingSourceVersion(t *testing.T) {
 	ctx := t.Context()
-	objects := &failPutOnceStore{ObjectStore: NewMemoryStore(), contains: "/copy/commits/"}
+	objects := &failPutOnceStore{ObjectStore: NewMemoryStore(), contains: "/copy/snapshots/"}
 	store := NewTenantStore(objects, "graphdb")
 	for _, id := range []string{"one", "two"} {
 		if _, err := store.Commit(ctx, "source", graph.Mutations{

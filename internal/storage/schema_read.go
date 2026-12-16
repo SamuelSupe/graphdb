@@ -132,6 +132,9 @@ func (s *TenantStore) readSchemaFromManifestAtVersion(ctx context.Context, tenan
 	if manifest.SnapshotVersion > targetVersion {
 		return nil, false, nil
 	}
+	if err := checkManifestCoverage(manifest); err != nil {
+		return nil, false, err
+	}
 	g := graph.New()
 	if manifest.SnapshotCatalogKey != "" {
 		catalog, err := s.getShardedSnapshotCatalog(ctx, tenant, manifest.SnapshotCatalogKey)
@@ -215,6 +218,9 @@ func (s *TenantStore) replaySchemaTail(ctx context.Context, tenant string, manif
 		}
 	}
 	err := s.visitCommitSegments(ctx, tenant, segments, s.querySegmentWorkers(ctx, segments), func(items []commitSegmentItem) error {
+		if err := checkSegmentHead(manifest, items); err != nil {
+			return err
+		}
 		for _, item := range items {
 			if item.Commit.Version <= g.Version {
 				continue

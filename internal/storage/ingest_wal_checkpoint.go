@@ -18,6 +18,7 @@ type objectWALCheckpoint struct {
 	ckptMeta            ObjectMeta
 	ckptHasLive         bool
 	ckptBytes           int64
+	ckptLSN             uint64
 	writtenLSN, nextLSN uint64
 }
 
@@ -39,7 +40,7 @@ func (s *objectWALWriterState) handlePrune(req ingestWALPruneRequest) error {
 	cut := len(s.segments)
 	frozen := objectWALCheckpoint{
 		wal: s.wal, segments: s.segments[:cut:cut], live: make([]objectWALLiveRecord, 0, len(s.live)),
-		ckptMeta: s.ckptMeta, ckptHasLive: s.ckptHasLive, ckptBytes: s.ckptBytes,
+		ckptMeta: s.ckptMeta, ckptHasLive: s.ckptHasLive, ckptBytes: s.ckptBytes, ckptLSN: s.ckptLSN,
 		nextLSN: s.nextLSN, writtenLSN: s.writtenLSN,
 	}
 	for _, entry := range s.live {
@@ -61,6 +62,7 @@ func (s *objectWALWriterState) handlePrune(req ingestWALPruneRequest) error {
 			s.handleAppendGroup(first)
 		case err := <-done:
 			s.ckptMeta, s.ckptHasLive, s.ckptBytes = frozen.ckptMeta, frozen.ckptHasLive, frozen.ckptBytes
+			s.ckptLSN = frozen.ckptLSN
 			if len(frozen.segments) != cut {
 				tail := s.segments[cut:]
 				if len(frozen.segments) == 0 && len(tail) == 0 {
@@ -191,7 +193,8 @@ func (s *objectWALCheckpoint) pruneBeforeLSN(ctx context.Context, beforeLSN uint
 		}
 	}
 	var toDelete []string
-	var maxPrunedLSN uint64
+	maxPrunedLSN := s.ckptLSN
+	var keptOlderEpoch bool
 	kept := make([]objectWALSegmentMeta, 0, len(s.segments))
 
 	for _, seg := range s.segments {
@@ -201,40 +204,36 @@ func (s *objectWALCheckpoint) pruneBeforeLSN(ctx context.Context, beforeLSN uint
 			continue
 		}
 		kept = append(kept, seg)
+		keptOlderEpoch = keptOlderEpoch || seg.epoch < s.wal.leaseEpoch
 	}
-	// Always rewrite checkpoint.wal before deleting segments whenever checkpoint.wal
-	// contains live records (even at the same leaseEpoch!), because segments being
-	// deleted may carry FINALIZED/FAILED tombstones for records still in checkpoint.wal;
-	// deleting those segments without rewriting checkpoint.wal would resurrect finalized
-	// records on restart (P1-R7-15).
-	if len(toDelete) > 0 && len(s.live) > 0 && s.ckptHasLive {
+	// A new checkpoint hides every older epoch. Fold retained old segments
+	// before advancing the epoch, and fold tombstones that supersede live
+	// checkpoint entries before deleting the segments that carry them.
+	if len(toDelete) > 0 && len(s.live) > 0 && (s.ckptHasLive || keptOlderEpoch) {
 		return s.writeCheckpointAndPrune(ctx)
 	}
-	flushWatermarkCkpt := (len(s.live) == 0 && (len(toDelete) > 0 || s.ckptHasLive)) ||
-		(len(toDelete) > 0 && !s.ckptHasLive)
-	if len(toDelete) == 0 && !flushWatermarkCkpt {
+	if len(toDelete) == 0 && (len(s.live) != 0 || !s.ckptHasLive) {
 		return nil
 	}
 	delCtx := s.wal.fencedContext(context.WithoutCancel(ctx))
 
-	if flushWatermarkCkpt {
-		watermarkLSN := maxPrunedLSN
-		if len(s.live) == 0 {
-			watermarkLSN = max(s.writtenLSN, maxPrunedLSN)
-		}
-		watermarkPayload := encodeObjectWALCheckpointMeta(s.wal.leaseEpoch)
-		var buf bytes.Buffer
-		if err := encodeIngestWALFrame(&buf, IngestWALCheckpointMeta, watermarkLSN, watermarkPayload); err != nil {
-			return err
-		}
-		ckptData := buf.Bytes()
-		if err := s.putCheckpointFenced(delCtx, ckptData); err != nil {
-			return err
-		}
-		s.ckptBytes = int64(len(ckptData))
-		s.ckptHasLive = false
-		s.wal.hasCheckpoint.Store(true)
+	watermarkLSN := maxPrunedLSN
+	if len(s.live) == 0 {
+		watermarkLSN = max(s.writtenLSN, maxPrunedLSN)
 	}
+	watermarkPayload := encodeObjectWALCheckpointMeta(s.wal.leaseEpoch)
+	var buf bytes.Buffer
+	if err := encodeIngestWALFrame(&buf, IngestWALCheckpointMeta, watermarkLSN, watermarkPayload); err != nil {
+		return err
+	}
+	ckptData := buf.Bytes()
+	if err := s.putCheckpointFenced(delCtx, ckptData); err != nil {
+		return err
+	}
+	s.ckptBytes = int64(len(ckptData))
+	s.ckptHasLive = false
+	s.ckptLSN = watermarkLSN
+	s.wal.hasCheckpoint.Store(true)
 	if err := s.retireSegments(delCtx, toDelete); err != nil {
 		return err
 	}
@@ -254,6 +253,9 @@ func (s *objectWALCheckpoint) writeCheckpointAndPrune(ctx context.Context) error
 	for _, entry := range s.live {
 		if entry.accepted != nil {
 			ordered = append(ordered, entry.accepted)
+		}
+		if entry.planBeforePublish != nil {
+			ordered = append(ordered, entry.planBeforePublish)
 		}
 		if entry.latest != nil {
 			ordered = append(ordered, entry.latest)
@@ -300,6 +302,7 @@ func (s *objectWALCheckpoint) writeCheckpointAndPrune(ctx context.Context) error
 	s.wal.hasCheckpoint.Store(true)
 	s.ckptHasLive = true
 	s.ckptBytes = int64(len(ckptPayload))
+	s.ckptLSN = watermarkLSN
 
 	var toDelete []string
 	for _, seg := range s.segments {

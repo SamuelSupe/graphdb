@@ -497,7 +497,7 @@ func (s *TenantStore) gcCursorAdvanced(tenant, previous, next string) bool {
 			return s.snapshotKey(tenant, version) + "/0/" + child
 		}
 		if strings.HasPrefix(cursor, prefix) && !strings.Contains(strings.TrimPrefix(cursor, prefix), "/") {
-			if _, ok := snapshotIdentityFromKey(cursor); ok {
+			if _, ok := flatSnapshotVersion(prefix, cursor); ok {
 				return cursor + "/1"
 			}
 		}

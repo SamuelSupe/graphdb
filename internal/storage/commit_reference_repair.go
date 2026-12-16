@@ -173,7 +173,11 @@ func (s *TenantStore) inspectTenantCommitReferences(ctx context.Context, tenantI
 		}
 		result.Status = "inconsistent"
 		result.GraphIssues = missingRelationTypeRepairIssues(dropped)
-		result.PlannedVersion = manifest.Version + 1
+		result.PlannedVersion, err = nextGraphVersion(manifest.Version)
+		if err != nil {
+			result.Status = "error"
+			result.Error = err.Error()
+		}
 		return result
 	}
 	result.Status = "inconsistent"

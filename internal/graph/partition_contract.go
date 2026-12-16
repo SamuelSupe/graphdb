@@ -46,7 +46,7 @@ func (g *Graph) PartitionEntityReferences(entity Entity, incoming bool) (Entity,
 	}
 	refs := make([]string, 0, len(signatures))
 	for _, signature := range signatures {
-		refs = append(refs, identityTuple("identity", entity.Kind, signature.Value))
+		refs = append(refs, IdentityTuple("identity", entity.Kind, signature.Value))
 	}
 	if fields == nil {
 		fields, err = g.EffectiveFields(entity.Kind)
@@ -64,13 +64,13 @@ func (g *Graph) PartitionEntityReferences(entity Entity, incoming bool) (Entity,
 		}
 		key, scalar := ScalarIndexKey(value)
 		if !scalar {
-			encoded, err := json.Marshal(value)
+			encoded, err := json.Marshal(EqualityValue(value))
 			if err != nil {
 				return Entity{}, nil, err
 			}
 			key = "json:" + string(encoded)
 		}
-		refs = append(refs, identityTuple("unique", entity.Kind, field, key))
+		refs = append(refs, IdentityTuple("unique", entity.Kind, field, key))
 	}
 	return entity, refs, nil
 }

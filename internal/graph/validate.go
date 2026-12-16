@@ -50,6 +50,30 @@ func normalizeEntityWithOptions(entity Entity, fieldsPrepared bool) (Entity, err
 	return entity, nil
 }
 
+// Snapshot fields are already stored names. Applying write markers again can
+// rename a schema default or overwrite a distinct field during recovery.
+func normalizeStoredEntity(entity Entity) (Entity, error) {
+	fields, err := normalizeFields(entity.Fields)
+	if err != nil {
+		return Entity{}, fmt.Errorf("entity %q fields: %w", entity.ID, err)
+	}
+	entity.Fields = fields
+	clearEntityWriteMetadata(&entity)
+	entity, err = normalizeEntityWithOptions(entity, true)
+	if err != nil {
+		return Entity{}, err
+	}
+	if entity.ID == "" {
+		entity.ID = canonicalEntityID(entity)
+	}
+	entity.MergedFrom = append([]string(nil), entity.MergedFrom...)
+	if entity.ExistenceSource != nil {
+		owner := *entity.ExistenceSource
+		entity.ExistenceSource = &owner
+	}
+	return entity, nil
+}
+
 func normalizeEdge(edge Edge) (Edge, error) {
 	edge.ID = strings.TrimSpace(edge.ID)
 	edge.Type = strings.TrimSpace(edge.Type)
@@ -92,7 +116,7 @@ func normalizeSources(entity Entity) []EntitySource {
 		})
 	}
 	out := make([]EntitySource, 0, len(sources))
-	seen := map[string]struct{}{}
+	seen := map[[2]string]struct{}{}
 	for _, source := range sources {
 		source.Source = strings.TrimSpace(source.Source)
 		source.ExternalID = strings.TrimSpace(source.ExternalID)
@@ -102,7 +126,7 @@ func normalizeSources(entity Entity) []EntitySource {
 		if invalidConfidence(source.Confidence) {
 			source.Confidence = 0
 		}
-		key := source.Source + "\x00" + source.ExternalID
+		key := [2]string{source.Source, source.ExternalID}
 		if _, ok := seen[key]; ok {
 			continue
 		}
@@ -150,8 +174,7 @@ func normalizeFieldSources(sources map[string]FieldSource) map[string]FieldSourc
 	}
 	out := make(map[string]FieldSource, len(sources))
 	for field, source := range sources {
-		field = strings.TrimSpace(field)
-		if field == "" {
+		if strings.TrimSpace(field) == "" {
 			continue
 		}
 		source.Source = strings.TrimSpace(source.Source)

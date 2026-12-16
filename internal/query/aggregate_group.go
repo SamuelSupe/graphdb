@@ -84,7 +84,7 @@ func (a *groupAccumulator) groupForRow(entity *graph.Entity, result *Result) (*a
 		if text, ok := val.(string); ok && len(text) > maxAggregateKeyBytes {
 			return nil, fmt.Errorf("%w: group_by key exceeds %d bytes", ErrLimitExceeded, maxAggregateKeyBytes)
 		}
-		a.row[2*i+1] = val
+		a.row[2*i+1] = graph.EqualityValue(val)
 	}
 	identityBytes, err := a.groupIdentityBytes()
 	if err != nil {

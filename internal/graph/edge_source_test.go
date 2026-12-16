@@ -552,7 +552,7 @@ func TestMergeEdgeSetUsesStableWriteOrderForDuplicateTriples(t *testing.T) {
 	newerAt := olderAt.Add(time.Minute)
 	canonicalID := CanonicalEdgeIDParts("runs_on", "service:api", "host:app-01")
 	for i := 0; i < 50; i++ {
-		merged, _ := mergeEdgeSet(ShardedMapFrom[Edge](map[string]Edge{
+		merged, _, err := mergeEdgeSet(ShardedMapFrom[Edge](map[string]Edge{
 			"legacy-new": {
 				ID: "legacy-new", Type: "runs_on", From: "service:api", To: "host:app-01",
 				Source: "agent", SourceRank: 100, Confidence: 0.5, Version: 2, UpdatedAt: newerAt,
@@ -564,6 +564,9 @@ func TestMergeEdgeSetUsesStableWriteOrderForDuplicateTriples(t *testing.T) {
 				Fields: Fields{"port": 8080},
 			},
 		}), 3, newerAt)
+		if err != nil {
+			t.Fatal(err)
+		}
 		edge, ok := merged.Get(canonicalID)
 		if !ok || merged.Len() != 1 {
 			t.Fatalf("merged edges = %#v", merged)
@@ -593,5 +596,41 @@ func edgePolicy() SourcePolicy {
 			{Name: "manual", Priority: 1000},
 			{Name: "agent", Priority: 100},
 		},
+	}
+}
+
+func TestEdgeOperationsCheckTheWholeTripleBeforeReplacing(t *testing.T) {
+	a := Edge{Type: "link", From: "a", To: "b\x00c"}
+	b := Edge{Type: "link", From: "a\x00b", To: "c"}
+	seed := Snapshot{Version: 1, RelationTypes: []RelationType{{Name: "link", AllowCrossKind: true}},
+		Entities: []Entity{{ID: "a", Kind: "item"}, {ID: "b\x00c", Kind: "item"}, {ID: "a\x00b", Kind: "item"}, {ID: "c", Kind: "item"}, {ID: "other", Kind: "item"}},
+		Edges:    []Edge{a, {Type: "link", From: "other", To: "c"}},
+	}
+	g, err := FromSnapshot(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, err := g.ContentHash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, m := range map[string]Mutations{
+		"upsert":   {UpsertEdges: []Edge{b}},
+		"delete":   {DeleteEdgeRequests: []EdgeDeleteRequest{{Type: b.Type, From: b.From, To: b.To}}},
+		"redirect": {MergeEntities: []MergeRequest{{SourceIDs: []string{"other"}, TargetID: b.From}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clone, _, err := g.ApplyCommitStorageCopyWithOptions(Commit{Version: 2, Mutations: m}, ApplyOptions{})
+			if err == nil || clone != nil {
+				t.Fatal("accepted an operation on a different triple with the same canonical ID")
+			}
+			if got, err := g.ContentHash(); err != nil || got != hash || g.Edges.Len() != 2 || len(g.Neighbors(a.From, "out", "link")) != 1 {
+				t.Fatal("failed mutation changed the prior version")
+			}
+		})
+	}
+	seed.Edges = append(seed.Edges, b)
+	if restored, err := FromSnapshot(seed); err == nil || restored != nil {
+		t.Fatal("snapshot combined unrelated edges")
 	}
 }

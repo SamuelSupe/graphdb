@@ -353,7 +353,10 @@ func estimateTraversalCost(g *graph.Graph, request Request, stats PlannerStats) 
 	}
 	fanouts := map[string]int{}
 	for i := 0; i < depth; i++ {
-		levelRequest := requestForPathLevel(request, i)
+		levelRequest, possible := requestForPathLevel(request, i)
+		if !possible {
+			return 1
+		}
 		fanout, known := estimateFanoutFromStats(g, levelRequest, stats)
 		if !known {
 			key := fmt.Sprint(levelRequest.Direction, relationTypeSet(levelRequest), levelRequest.Path.NodeKinds, levelRequest.Op, levelRequest.DirectionStrategy)
@@ -387,7 +390,8 @@ func traversalEdgeDirection(request Request, depth int) string {
 	out := false
 	in := false
 	for level := 0; level < depth; level++ {
-		switch requestForPathLevel(request, level).Direction {
+		r, _ := requestForPathLevel(request, level)
+		switch r.Direction {
 		case "out":
 			out = true
 		case "in":

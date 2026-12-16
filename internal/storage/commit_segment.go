@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -96,17 +97,8 @@ func (s *TenantStore) segmentCommitTailIfNeeded(
 func (s *TenantStore) putCommitSegmentFromKeys(ctx context.Context, tenantID string, keys []string) (CommitSegmentRef, error) {
 	items := make([]commitSegmentItem, 0, len(keys))
 	for _, key := range keys {
-		if err := s.validateTenantObjectKey(tenantID, key); err != nil {
-			return CommitSegmentRef{}, err
-		}
-		commit, err := s.getCommitObject(ctx, key)
+		commit, err := s.loadTenantCommit(ctx, tenantID, key)
 		if err != nil {
-			return CommitSegmentRef{}, err
-		}
-		if commit.TenantID != tenantID {
-			return CommitSegmentRef{}, errTenantCommitMismatch(tenantID, key, commit.TenantID)
-		}
-		if err := validateCommitObjectIdentity(key, commit); err != nil {
 			return CommitSegmentRef{}, err
 		}
 		items = append(items, commitSegmentItem{Key: key, Commit: commit})
@@ -149,8 +141,8 @@ func (s *TenantStore) prepareCommitSegment(
 	items []commitSegmentItem,
 	normalize bool,
 ) (preparedCommitSegment, error) {
-	if len(items) == 0 {
-		return preparedCommitSegment{}, fmt.Errorf("empty commit segment")
+	if err := validateCommitSegmentVersions(items); err != nil {
+		return preparedCommitSegment{}, err
 	}
 	hash, err := commitSegmentPayloadHash(items)
 	if err != nil {
@@ -233,12 +225,15 @@ func (s *TenantStore) loadCommitSegmentObjects(
 		s.commitSegmentPrefix(tenantID),
 		func(objects []ObjectInfo) error {
 			for _, object := range objects {
-				if _, ok := referenced[object.Key]; ok {
+				if _, ok := referenced[object.Key]; ok || !directObjectChild(s.commitSegmentPrefix(tenantID), object.Key) {
 					continue
 				}
-				if _, last, ok := commitSegmentIdentityFromKey(
-					object.Key,
-				); afterVersion > 0 && ok && last <= afterVersion {
+				first, last, ok := commitSegmentIdentityFromKey(object.Key)
+				if !ok || first <= 0 {
+					invalid = append(invalid, object.Key)
+					continue
+				}
+				if afterVersion > 0 && last <= afterVersion {
 					continue
 				}
 				data, err := s.Objects.Get(ctx, object.Key)
@@ -318,8 +313,11 @@ func validateCommitSegmentObject(object storedCommitSegment, items []commitSegme
 	if object.Count != len(items) || (ref.Count > 0 && ref.Count != len(items)) {
 		return storedCommitSegment{}, nil, fmt.Errorf("commit segment count mismatch")
 	}
-	if len(items) == 0 {
-		return storedCommitSegment{}, nil, fmt.Errorf("empty commit segment")
+	if err := validateCommitSegmentVersions(items); err != nil {
+		return storedCommitSegment{}, nil, err
+	}
+	if first, last, ok := commitSegmentIdentityFromKey(ref.Key); ok && (first != object.FirstVersion || last != object.LastVersion) {
+		return storedCommitSegment{}, nil, fmt.Errorf("commit segment key %q does not match its version range", ref.Key)
 	}
 	if object.FirstVersion != items[0].Commit.Version || object.LastVersion != items[len(items)-1].Commit.Version {
 		return storedCommitSegment{}, nil, fmt.Errorf("commit segment version range mismatch")
@@ -344,6 +342,36 @@ func validateCommitSegmentObject(object storedCommitSegment, items []commitSegme
 		}
 	}
 	return object, items, nil
+}
+
+// A segment can overlap a compacted base. Within the segment itself
+// versions still form a single positive, contiguous interval.
+func validateCommitSegmentVersions(items []commitSegmentItem) error {
+	if len(items) == 0 {
+		return fmt.Errorf("empty commit segment")
+	}
+	for i := range items {
+		v := items[i].Commit.Version
+		if v <= 0 || i > 0 && v-1 != items[i-1].Commit.Version {
+			return fmt.Errorf("invalid commit segment version %d at position %d", v, i)
+		}
+	}
+	return nil
+}
+
+// IDs alone cannot establish that a loose object and a segment carry the
+// same mutations. Compare the canonical payload only for actual duplicates.
+// This intentionally excludes optional Parquet-only read hints.
+func sameRetainedCommit(a, b graph.Commit) bool {
+	if a.Version != b.Version || a.ID != b.ID || a.TenantID != b.TenantID {
+		return false
+	}
+	left, err := codec.CommitPayloadJSON(a)
+	if err != nil {
+		return false
+	}
+	right, err := codec.CommitPayloadJSON(b)
+	return err == nil && bytes.Equal(left, right)
 }
 
 func commitSegmentPayloadHash(items []commitSegmentItem) (string, error) {

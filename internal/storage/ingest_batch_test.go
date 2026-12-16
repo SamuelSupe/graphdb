@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -2115,5 +2116,189 @@ func TestLocalDirectIngestDefersOversizedIndexUpdateWithoutBlockingWriters(t *te
 	store.indexUpdateMu.Unlock()
 	if leaked != 0 {
 		t.Fatalf("index queue leaked %d tail entries", leaked)
+	}
+}
+
+// A segment is a container for ordered logical commits. Each version can
+// be read separately and must obey the same rules as an isolated write.
+func TestIngestDurableBatchRequiresValidIntermediateVersions(t *testing.T) {
+	ctx := t.Context()
+	replay := func(t *testing.T, s *TenantStore, entries []IngestBatchEntry, want []IngestResult) {
+		t.Helper()
+		got, err := s.IngestDurableBatch(ctx, "tenant-a", entries)
+		if err != nil || len(got) != len(want) {
+			t.Fatalf("retry: %+v err=%v", got, err)
+		}
+		for i, r := range got {
+			if !r.Skipped || r.SkipReason != IngestSkipReasonIdempotentReplay || r.Version != want[i].Version || r.Failed != want[i].Failed || r.Applied != want[i].Applied || r.ErrorCode != want[i].ErrorCode {
+				t.Fatalf("changed receipt on replay: before=%+v after=%+v", want[i], r)
+			}
+		}
+		if v, err := s.CurrentVersion(ctx, "tenant-a"); err != nil || v != 2 {
+			t.Fatalf("version after replay: %d, err=%v", v, err)
+		}
+	}
+	t.Run("entity quota", func(t *testing.T) {
+		s := NewTenantStore(NewMemoryStore(), "test")
+		defer s.ShutdownTasks(ctx)
+		s.Backpressure = NewWritePressure(BackpressureConfig{MaxEntitiesPerTenant: 1})
+		if _, err := s.Commit(ctx, "tenant-a", graph.Mutations{UpsertEntities: []graph.Entity{{ID: "old", Kind: "host"}}}, CommitOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		del := ingestEntityRequest("delete", "old")
+		del.Items[0].Entity = nil
+		del.Items[0].DeleteEntity = &graph.EntityDeleteRequest{ID: "old"}
+		pair := []IngestBatchEntry{{Request: ingestEntityRequest("insert", "new")}, {Request: del}}
+		results, err := s.IngestDurableBatch(ctx, "tenant-a", pair)
+		if err != nil || len(results) != 2 {
+			t.Fatalf("results=%+v err=%v", results, err)
+		}
+		if results[0].Failed != 1 || results[0].Applied != 0 || results[1].Applied != 1 || results[1].Version != 2 {
+			t.Errorf("later delete concealed an over-quota commit: %+v", results)
+		}
+		g, _, err := s.LoadAtVersion(ctx, "tenant-a", 2)
+		if err != nil || g.Entities.Len() != 0 {
+			t.Fatalf("version 2 should contain the deletion alone: %v err=%v", g, err)
+		}
+		replay(t, s, pair, results)
+	})
+	t.Run("edge quota", func(t *testing.T) {
+		s := NewTenantStore(NewMemoryStore(), "test")
+		defer s.ShutdownTasks(ctx)
+		seedRelationSchemaGraph(t, ctx, s)
+		s.Backpressure = NewWritePressure(BackpressureConfig{MaxEdgesPerTenant: 1})
+		insert, del := ingestEntityRequest("insert", "e1"), ingestEntityRequest("delete", "e2")
+		insert.Items[0].Entity, del.Items[0].Entity = nil, nil
+		insert.Items[0].Edge = &graph.Edge{Type: "depends_on", From: "document:b", To: "document:a"}
+		del.Items[0].DeleteEdge = &graph.EdgeDeleteRequest{Type: "depends_on", From: "document:a", To: "document:b"}
+		pair := []IngestBatchEntry{{Request: insert}, {Request: del}}
+		results, err := s.IngestDurableBatch(ctx, "tenant-a", pair)
+		if err != nil || len(results) != 2 || results[0].Failed != 1 || results[1].Applied != 1 || results[1].Version != 2 {
+			t.Fatalf("later delete concealed an over-quota edge: %+v err=%v", results, err)
+		}
+		g, _, err := s.LoadAtVersion(ctx, "tenant-a", 2)
+		if err != nil || g.Edges.Len() != 0 {
+			t.Fatalf("version 2 should have no edges, err=%v", err)
+		}
+		replay(t, s, pair, results)
+	})
+	t.Run("required edge field", func(t *testing.T) {
+		s := NewTenantStore(NewMemoryStore(), "test")
+		defer s.ShutdownTasks(ctx)
+		seedRelationSchemaGraph(t, ctx, s)
+		_, err := s.PutRelationSchema(ctx, "tenant-a", RelationSchema{RelationType: "depends_on", Fields: map[string]graph.FieldSpec{"status": {Type: "string", Required: true}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		edge := func(batch string, fields graph.Fields) IngestBatchEntry {
+			return IngestBatchEntry{Request: IngestRequest{Source: "agent", CollectorID: "collector", BatchID: batch, Items: []IngestItem{{
+				ExternalID: "dependency", Edge: &graph.Edge{ID: "dependency", Type: "depends_on", From: "document:b", To: "document:a", Fields: fields},
+			}}}}
+		}
+		pair := []IngestBatchEntry{edge("missing", nil), edge("complete", graph.Fields{"status": "active"})}
+		results, err := s.IngestDurableBatch(ctx, "tenant-a", pair)
+		if err != nil || len(results) != 2 {
+			t.Fatalf("results=%+v err=%v", results, err)
+		}
+		if results[0].Failed != 1 || results[0].Applied != 0 || results[1].Applied != 1 || results[1].Version != 2 {
+			t.Errorf("later write concealed a missing required property: %+v", results)
+		}
+		g, _, err := s.LoadAtVersion(ctx, "tenant-a", 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, ok := g.GetEdge(graph.CanonicalEdgeIDParts("depends_on", "document:b", "document:a"))
+		if !ok || e.Fields["status"] != "active" {
+			t.Fatalf("invalid intermediate edge in history: %+v", e)
+		}
+		replay(t, s, pair, results)
+	})
+}
+
+func TestIngestDurableBatchReservesFreshReceiptsBeforePublication(t *testing.T) {
+	ctx := t.Context()
+	for _, scenario := range []string{"same batch", "same request", "same idempotency key", "implicit alias", "different collector", "distinct namespaces"} {
+		t.Run(scenario, func(t *testing.T) {
+			s := NewTenantStore(NewMemoryStore(), "test")
+			defer s.ShutdownTasks(ctx)
+			a, b := ingestEntityRequest("a", "one"), ingestEntityRequest("b", "two")
+			conflict := true
+			switch scenario {
+			case "same batch":
+				b.BatchID = " a "
+			case "same request":
+				b = a
+			case "same idempotency key":
+				a.IdempotencyKey, b.IdempotencyKey = "key", "key"
+			case "implicit alias":
+				a.IdempotencyKey, b.IdempotencyKey = a.BatchID, a.BatchID
+			case "different collector":
+				b.CollectorID, b.BatchID, conflict = "other", a.BatchID, false
+			case "distinct namespaces":
+				a.IdempotencyKey, b.IdempotencyKey, conflict = "k", a.BatchID, false
+			}
+			prepared, published := false, false
+			entries := []IngestBatchEntry{{Request: a}, {Request: b}}
+			results, err := s.IngestDurableBatchWithHooks(ctx, "tenant-a", entries, IngestBatchHooks{
+				Prepared:  func(context.Context, []*IngestPreparedRequest) error { prepared = true; return nil },
+				Published: func() { published = true },
+			})
+			m, readErr := s.CurrentManifest(ctx, "tenant-a")
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if !conflict {
+				if err != nil || len(results) != 2 || m.Version != 2 || !prepared || !published {
+					t.Fatalf("independent receipts: version=%d results=%+v err=%v", m.Version, results, err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrIngestIdentityConflict) || m.Version != 0 || prepared || published {
+				t.Fatalf("conflicting receipts: version=%d prepared=%v published=%v err=%v", m.Version, prepared, published, err)
+			}
+			if _, err := s.IngestDurableBatch(ctx, "tenant-a", entries[:1]); err != nil {
+				t.Fatal(err)
+			}
+			replays, err := s.IngestDurableBatch(ctx, "tenant-a", []IngestBatchEntry{entries[0], entries[0]})
+			if err != nil || len(replays) != 2 || !replays[0].Skipped || !replays[1].Skipped || replays[0].Version != 1 || replays[1].Version != 1 {
+				t.Fatalf("existing receipts should replay: %+v err=%v", replays, err)
+			}
+		})
+	}
+}
+
+func TestLastGraphVersionIsUsableOnce(t *testing.T) {
+	ctx := t.Context()
+	const tenant = "tenant-a"
+	mem := NewMemoryStore()
+	s := NewTenantStore(mem, "test")
+	defer s.StopBackground()
+	if _, err := s.InitTenant(ctx, tenant); err != nil {
+		t.Fatal(err)
+	}
+	const base = math.MaxInt64 - 1
+	putEmptySnapshots(t, s, tenant, base)
+	head := Manifest{LayoutVersion: CurrentObjectLayoutVersion, TenantID: tenant, Version: base, SnapshotVersion: base, SnapshotKey: s.snapshotKey(tenant, base)}
+	if err := putManifestFixture(ctx, s, tenant, head); err != nil {
+		t.Fatal(err)
+	}
+	entries := []IngestBatchEntry{{Request: ingestEntityRequest("last", "one")}, {Request: ingestEntityRequest("excess", "two")}}
+	for i := range 2 {
+		results, err := s.IngestDurableBatch(ctx, tenant, entries)
+		if err != nil || len(results) != 2 || results[0].Version != math.MaxInt64 || results[0].Applied != 1 || results[1].Failed != 1 || results[1].Applied != 0 || results[1].Version < 0 {
+			t.Fatalf("batch %d: %+v err=%v", i, results, err)
+		}
+	}
+	if _, err := s.Commit(ctx, tenant, graph.Mutations{UpsertEntities: []graph.Entity{{ID: "three", Kind: "host"}}}, CommitOptions{}); err == nil {
+		t.Error("direct commit wrapped")
+	}
+	r := NewTenantStore(mem, "test")
+	defer r.StopBackground()
+	g, visible, err := r.Load(ctx, tenant)
+	if err != nil || visible.Version != math.MaxInt64 || g.Version != visible.Version || g.Entities.Len() != 1 || !g.Entities.Has("one") {
+		t.Fatalf("wrong final head %+v err=%v", visible, err)
+	}
+	if _, m, err := r.ListCITypesAtLeast(ctx, tenant, math.MaxInt64); err != nil || m.Version != visible.Version {
+		t.Errorf("projection of last version=%d err=%v", m.Version, err)
 	}
 }

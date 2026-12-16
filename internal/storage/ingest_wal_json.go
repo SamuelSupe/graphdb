@@ -132,7 +132,7 @@ func (req *ingestWALAppendRequest) trackDurable(live map[string]*objectWALLiveRe
 				data = append(data, preparedBatchPrefix...)
 				data = append(data, req.payload[start:end]...)
 				data = append(data, preparedBatchSuffix...)
-				entry.latest = &IngestWALRecord{Type: IngestWALPrepared, LSN: lsn, Payload: data}
+				entry.progress(&IngestWALRecord{Type: IngestWALPrepared, LSN: lsn, Payload: data})
 			}
 			start = end + 1
 		}

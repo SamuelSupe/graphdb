@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 )
@@ -106,13 +107,18 @@ func (s *TenantStore) RecoverTenant(ctx context.Context, tenantID string) (Recov
 		version     int64
 	}
 	var indexSteps []recoveredIndexStep
-	for _, item := range scan.Items {
+	for index, item := range scan.Items {
 		if item.Commit.Version <= loaded.Manifest.Version {
 			report.Skipped++
 			report.StaleOrphans = append(report.StaleOrphans, item.Key)
 			continue
 		}
-		if item.Commit.Version != loaded.Manifest.Version+1 {
+		// The scan is ordered by version then key. A tie gives no evidence
+		// of publication order. Leave both candidates and their successors
+		// unapplied, including on retries.
+		competing := index > 0 && scan.Items[index-1].Commit.Version == item.Commit.Version ||
+			index+1 < len(scan.Items) && scan.Items[index+1].Commit.Version == item.Commit.Version
+		if competing || item.Commit.Version != loaded.Manifest.Version+1 {
 			report.Blocked++
 			report.UnappliedKeys = append(report.UnappliedKeys, item.Key)
 			continue
@@ -201,7 +207,12 @@ func (s *TenantStore) CleanupCommits(ctx context.Context, tenantID string) (Clea
 	if err := s.initHistoryRetentionLocked(ctx, tenantID, manifest, &options); err != nil {
 		return CleanupReport{}, err
 	}
-	return s.cleanupCommitsLocked(ctx, tenantID, manifest, newGCCheckpointRunner(options))
+	checkpoint := newGCCheckpointRunner(options)
+	checkpoint.readers = sync.OnceValues(func() (gcReaderWatermark, error) {
+		// This entry point only cleans commits. Leave expiry cleanup to RunGC.
+		return s.computeGCReaderWatermark(ctx, tenantID, GCOptions{DryRun: true})
+	})
+	return s.cleanupCommitsLocked(ctx, tenantID, manifest, checkpoint)
 }
 
 type commitObject struct {
@@ -262,11 +273,15 @@ func (s *TenantStore) appendCommitObject(
 	afterVersion int64,
 	scan *commitObjectScan,
 ) error {
-	if _, ok := referenced[object.Key]; ok {
+	if _, ok := referenced[object.Key]; ok || !directObjectChild(s.commitPrefix(tenantID), object.Key) {
 		return nil
 	}
-	if version, _, ok := commitIdentityFromKey(object.Key); afterVersion > 0 && ok &&
-		version <= afterVersion {
+	version, _, ok := commitIdentityFromKey(object.Key)
+	if !ok || version <= 0 {
+		scan.InvalidKeys = append(scan.InvalidKeys, object.Key)
+		return nil
+	}
+	if afterVersion > 0 && version <= afterVersion {
 		return nil
 	}
 	data, err := s.Objects.Get(ctx, object.Key)
@@ -320,6 +335,32 @@ func validateSnapshotObjectIdentity(key string, snapshot graph.Snapshot) error {
 	return nil
 }
 
+// Object listings are recursive. Discovery cannot grant a staging copy
+// the publication or retirement semantics of its basename.
+func directObjectChild(prefix, key string) bool {
+	name, ok := strings.CutPrefix(key, prefix)
+	return ok && name != "" && !strings.Contains(name, "/")
+}
+
+func flatSnapshotVersion(prefix, key string) (int64, bool) {
+	if !directObjectChild(prefix, key) {
+		return 0, false
+	}
+	return snapshotIdentityFromKey(key)
+}
+
+func (s *TenantStore) snapshotAnchorVersion(tenant, key string) (int64, bool) {
+	prefix := s.snapshotPrefix(tenant)
+	if v, ok := flatSnapshotVersion(prefix, key); ok {
+		return v, true
+	}
+	if !strings.HasSuffix(key, "/catalog.parquet") {
+		return 0, false
+	}
+	v, ok := shardedSnapshotVersionFromCursor(prefix, key)
+	return v, ok && key == s.snapshotCatalogKey(tenant, v)
+}
+
 func commitIdentityFromKey(key string) (int64, string, bool) {
 	name := path.Base(key)
 	const suffix = ".parquet"
@@ -327,7 +368,7 @@ func commitIdentityFromKey(key string) (int64, string, bool) {
 		return 0, "", false
 	}
 	base := strings.TrimSuffix(name, suffix)
-	if len(base) < 22 || base[20] != '-' {
+	if len(base) < 22 || base[0] != '0' || base[20] != '-' {
 		return 0, "", false
 	}
 	version, err := strconv.ParseInt(base[:20], 10, 64)
@@ -348,8 +389,7 @@ func commitSegmentIdentityFromKey(key string) (int64, int64, bool) {
 		return 0, 0, false
 	}
 	base := strings.TrimSuffix(name, suffix)
-	if len(base) < 43 || base[20] != '-' || base[41] != '-' ||
-		base[42:] == "" {
+	if len(base) < 43 || base[0] != '0' || base[20] != '-' || base[21] != '0' || base[41] != '-' {
 		return 0, 0, false
 	}
 	first, err := strconv.ParseInt(base[:20], 10, 64)
@@ -370,7 +410,7 @@ func snapshotIdentityFromKey(key string) (int64, bool) {
 		return 0, false
 	}
 	base := strings.TrimSuffix(name, suffix)
-	if len(base) != 20 {
+	if len(base) != 20 || base[0] != '0' {
 		return 0, false
 	}
 	version, err := strconv.ParseInt(base, 10, 64)

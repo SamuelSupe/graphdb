@@ -67,6 +67,31 @@ func validateFiniteSchemaValue(value any, depth int) error {
 	return nil
 }
 
+// A default and the same explicitly supplied value must compare equally after
+// storage. Preserve scalar integer defaults for Go callers. Composite values,
+// including named maps and typed slices, need the same JSON shape as fields.
+func normalizeSchemaValue(value any) (any, error) {
+	if err := validateFiniteSchemaValue(value, 0); err != nil {
+		return nil, err
+	}
+	switch value.(type) {
+	case int, int64, int32, int16, int8, uint, uint64, uint32, uint16, uint8:
+		return value, nil
+	}
+	if normalized, ok := normalizeJSONValueFast(value, 0); ok {
+		return normalized, nil
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	var decoded any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return nil, err
+	}
+	return decoded, validateFiniteSchemaValue(decoded, 0)
+}
+
 const (
 	FieldMergeReplace      = "replace"
 	FieldMergeAppendUnique = "append_unique"
@@ -115,6 +140,9 @@ func normalizeNamedFieldSpecs(resourceKind string, resourceName string, specs ma
 		if fieldName == "" {
 			return nil, fmt.Errorf("%s %q has empty field name", resourceKind, resourceName)
 		}
+		if _, exists := fields[fieldName]; exists {
+			return nil, fmt.Errorf("%s %q has duplicate field %q after normalization", resourceKind, resourceName, fieldName)
+		}
 		if spec.Type == "" {
 			spec.Type = "any"
 		}
@@ -129,23 +157,29 @@ func normalizeNamedFieldSpecs(resourceKind string, resourceName string, specs ma
 			return nil, fmt.Errorf("%s %q field %q append_unique merge_strategy requires array type", resourceKind, resourceName, fieldName)
 		}
 		if spec.Default != nil {
-			if err := validateFiniteSchemaValue(spec.Default, 0); err != nil {
+			var err error
+			spec.Default, err = normalizeSchemaValue(spec.Default)
+			if err != nil {
 				return nil, fmt.Errorf("%s %q field %q invalid default: %w", resourceKind, resourceName, fieldName, err)
 			}
 			if !valueMatchesType(spec.Default, spec.Type) {
 				return nil, fmt.Errorf("%s %q field %q default does not match type %q", resourceKind, resourceName, fieldName, spec.Type)
 			}
 		}
-		for _, value := range spec.Enum {
-			if err := validateFiniteSchemaValue(value, 0); err != nil {
+		values := spec.Enum
+		if values != nil {
+			spec.Enum = make([]any, len(values))
+		}
+		for i, original := range values {
+			value, err := normalizeSchemaValue(original)
+			if err != nil {
 				return nil, fmt.Errorf("%s %q field %q invalid enum value: %w", resourceKind, resourceName, fieldName, err)
 			}
 			if !valueMatchesType(value, spec.Type) {
 				return nil, fmt.Errorf("%s %q field %q enum value does not match type %q", resourceKind, resourceName, fieldName, spec.Type)
 			}
+			spec.Enum[i] = value
 		}
-		spec.Default = copyAny(spec.Default)
-		spec.Enum = copyAnySlice(spec.Enum)
 		fields[fieldName] = spec
 	}
 	return fields, nil
@@ -156,6 +190,9 @@ func normalizeIdentityKeys(ciType CIType) error {
 		key.Name = strings.TrimSpace(key.Name)
 		if key.Name == "" {
 			key.Name = fmt.Sprintf("identity_%d", i+1)
+		}
+		if invalidConfidence(key.ConfidenceThreshold) {
+			return fmt.Errorf("ci type %q identity key %q confidence threshold must be between 0 and 1", ciType.Name, key.Name)
 		}
 		if key.Strategy == "" {
 			key.Strategy = "merge"

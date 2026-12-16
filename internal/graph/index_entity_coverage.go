@@ -3,14 +3,14 @@ package graph
 // ScalarIndexCoversField uses counts maintained beside field postings; planning
 // must not scan the graph before admission, cancellation and query budgets.
 func (g *Graph) ScalarIndexCoversField(kind, field string) bool {
-	return g.Entities.Len() > 0 && g.nonScalarFields != nil && g.nonScalarFields.At(kind+"\x00"+field) == 0
+	return g.Entities.Len() > 0 && g.nonScalarFields != nil && g.nonScalarFields.At(IdentityTuple(kind, field)) == 0
 }
 func (g *Graph) adjustNonScalarField(kind, field string, delta int) {
 	if kind != "" {
 		g.invalidateFieldSortByField(kind, field)
 	}
 	for _, scope := range []string{kind, ""} {
-		key := scope + "\x00" + field
+		key := IdentityTuple(scope, field)
 		n := g.nonScalarFields.At(key) + delta
 		if n <= 0 {
 			g.nonScalarFields.Delete(key)

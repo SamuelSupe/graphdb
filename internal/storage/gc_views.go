@@ -3,7 +3,6 @@ package storage
 import (
 	"context"
 	"errors"
-	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -307,27 +306,13 @@ func (s *TenantStore) computeGCReaderWatermark(ctx context.Context, tenantID str
 	return wm, nil
 }
 
-// parseControlArchiveName parses "r<20-digit-rev>-<put|del>-<hash>.bin".
+// Only fixed-width archive names sort in revision order. Preserve unknown
+// objects without counting them as one of the newest recoverable revisions.
 func parseControlArchiveName(base string) (rev uint64, deleted bool, ok bool) {
-	if !strings.HasPrefix(base, "r") || !strings.HasSuffix(base, ".bin") {
+	if len(base) < 22 || base[21] != '-' || strings.Contains(base, "/") {
 		return 0, false, false
 	}
-	parts := strings.SplitN(strings.TrimPrefix(base, "r"), "-", 3)
-	if len(parts) != 3 {
-		return 0, false, false
-	}
-	parsedRev, err := strconv.ParseUint(parts[0], 10, 64)
-	if err != nil {
-		return 0, false, false
-	}
-	switch parts[1] {
-	case "del":
-		return parsedRev, true, true
-	case "put":
-		return parsedRev, false, true
-	default:
-		return 0, false, false
-	}
+	return parseRevOpFileName(base, ".bin")
 }
 
 // parseS3CoordSnapshotRev parses BOTH real engine.BackupSnapshotToS3 filenames
@@ -346,8 +331,7 @@ func parseS3CoordSnapshotRev(base string) (uint64, bool) {
 	return rev, err == nil
 }
 
-// latestCoordSnapshotRev returns the highest coordinator S3 snapshot revision
-// present under <prefix>/coord/snapshots/ (0 if none exist).
+// Only a readable, correctly named coordinator snapshot can retire tombstones.
 func latestCoordSnapshotRev(ctx context.Context, blobs ObjectStore, prefix string) uint64 {
 	if blobs == nil {
 		return 0
@@ -356,11 +340,17 @@ func latestCoordSnapshotRev(ctx context.Context, blobs ObjectStore, prefix strin
 	if err != nil {
 		return 0
 	}
-	var maxRev uint64
-	for _, item := range items {
-		if rev, ok := parseS3CoordSnapshotRev(path.Base(item.Key)); ok && rev > maxRev {
-			maxRev = rev
-		}
+	key := pickLatestS3CoordSnapshot(directArchiveChildren(items, engine.S3SnapshotPrefix(prefix)))
+	if key == "" {
+		return 0
 	}
-	return maxRev
+	raw, err := blobs.Get(ctx, key)
+	if err != nil {
+		return 0
+	}
+	decoded, err := decodeCoordSnapshotAt(key, raw)
+	if err != nil || collectCoordBlobRefs(decoded.Entries, nil) != nil {
+		return 0
+	}
+	return decoded.Revision
 }

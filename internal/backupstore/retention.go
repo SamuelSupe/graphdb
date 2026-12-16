@@ -55,6 +55,16 @@ func (r *Repository) Verify(ctx context.Context, uri string) (Manifest, error) {
 // durably checkpoint entry before calling, so an interrupted deletion can resume
 // even after its manifest disappeared. Manual backups are never eligible.
 func (r *Repository) DeleteAutomatic(ctx context.Context, entry Entry) error {
+	return r.deleteAutomatic(ctx, entry, false)
+}
+
+// ResumeAutomaticDeletion only completes payload removal. A missing entry
+// in a paged listing alone is not proof that its manifest has been removed.
+func (r *Repository) ResumeAutomaticDeletion(ctx context.Context, entry Entry) error {
+	return r.deleteAutomatic(ctx, entry, true)
+}
+
+func (r *Repository) deleteAutomatic(ctx context.Context, entry Entry, payloadOnly bool) error {
 	tenant, id, err := r.ParseURI(entry.BackupKey)
 	if err != nil {
 		return err
@@ -80,11 +90,13 @@ func (r *Repository) DeleteAutomatic(ctx context.Context, entry Entry) error {
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return err
 	}
-	if err == nil && !manifestsEqual(current, entry.Manifest) {
-		return fmt.Errorf("backup changed before retention")
-	}
-	if _, err := r.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(r.bucket), Key: aws.String(r.manifestKey(tenant, id))}); err != nil {
-		return err
+	if err == nil {
+		if payloadOnly || !manifestsEqual(current, entry.Manifest) {
+			return fmt.Errorf("backup changed before retention")
+		}
+		if _, err := r.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(r.bucket), Key: aws.String(r.manifestKey(tenant, id))}); err != nil {
+			return err
+		}
 	}
 	_, err = r.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(r.bucket), Key: aws.String(entry.SnapshotKey)})
 	return err

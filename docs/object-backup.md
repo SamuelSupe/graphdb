@@ -135,9 +135,12 @@ Reserve disk space and memory for a full restored graph and its rebuilt indexes.
 Retention applies **only to automatic backups**, after successful verification of
 the new backup. Either the count or age limit can make an old snapshot eligible;
 the newest automatic snapshot and the just-verified snapshot are always protected.
-Manual snapshots and in-process restores/verifications are protected. At most 100
-backups are removed per cycle. An interrupted deletion resumes from its durable
-checkpoint; listing or verification failures stop cleanup. Disabled retention
+Manual snapshots and in-process restores/verifications are protected. Each cycle
+completes one paged inventory before deleting up to 100 backups, oldest first by
+capture time and then backup key. A checkpoint read error, listing failure or
+missing or changed verified capture prevents deletion. On retry a visible pending
+backup must still qualify. If its manifest was already deleted, the repository
+confirms its absence before finishing payload cleanup. Disabled retention
 (`keep_count=0`, `max_age_seconds=0`) performs no remote deletion.
 
 Assign each installation a dedicated bucket/prefix if it runs retention. Read pins
@@ -241,4 +244,4 @@ requests through `/v1/tasks`. Scoped restore drills keep automatic isolated
 targets; custom targets and cross-tenant migration use the private platform
 lifecycle API without a tenant header. See [the security contract](security-deployment.md).
 
-Unreleased retention correction: task TTL does not delete metadata or results referenced by a local manual backup. Failed dead-letter replay remains pending unless publication committed. Snapshot downloads accept chunked responses without Content-Length, but always require the manifest byte count and SHA256; a supplied conflicting length is rejected.
+Task TTL does not delete metadata or results referenced by a local manual backup. Failed dead-letter replay remains pending unless publication committed. Snapshot downloads accept chunked responses without Content-Length, but always require the manifest byte count and SHA256; a supplied conflicting length is rejected.

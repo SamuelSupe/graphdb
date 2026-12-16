@@ -43,6 +43,11 @@ type Entry struct {
 	BackupKey string `json:"backup_key"`
 }
 
+// Equal compares the full published identity, independent of the timestamp's zone.
+func (e Entry) Equal(other Entry) bool {
+	return e.BackupKey == other.BackupKey && manifestsEqual(e.Manifest, other.Manifest)
+}
+
 type Page struct {
 	Backups          []Entry `json:"backups"`
 	NextCursor       string  `json:"next_cursor,omitempty"`

@@ -99,7 +99,17 @@ func (s *TenantStore) applyIngestBatchCandidateGroup(
 	commits := make([]graph.Commit, len(candidates))
 	nextVersion := loaded.Manifest.Version
 	for index, candidate := range candidates {
-		nextVersion++
+		version, err := nextGraphVersion(nextVersion)
+		if err != nil {
+			// A no-op or failed request need not consume a version. Resolve
+			// the group in order so the final available version is usable.
+			next, items, err := s.applyIngestBatchCandidatesIsolatedWithGuards(ctx, tenantID, loaded, candidates, casCohort)
+			if err == nil {
+				err = validatePreparedIngestResults(originalCandidates)
+			}
+			return next, items, true, err
+		}
+		nextVersion = version
 		if candidate.prepared {
 			if candidate.commit.TenantID != tenantID || candidate.commit.Version != nextVersion {
 				return nil, nil, false, fmt.Errorf("%w: prepared commit no longer follows the base manifest", ErrIngestRepairRequired)
@@ -122,41 +132,36 @@ func (s *TenantStore) applyIngestBatchCandidateGroup(
 		}
 		commits[index] = candidate.commit
 	}
-	if next, reports, err := loaded.Graph.ApplyCommitBatchStorageCopyWithOptions(commits, nil); err == nil {
+	if next, reports, err := s.applyCheckedIngestBatch(ctx, tenantID, loaded.Graph, commits, candidates); err == nil {
+		items := make([]commitSegmentItem, 0, len(candidates))
 		for index, candidate := range candidates {
 			reports[index].Suppressed = append(candidate.policyReport.Suppressed, reports[index].Suppressed...)
-		}
-		if validateIngestBatchRelationSchemas(next, candidates, reports, loaded.Manifest.Version) == nil &&
-			s.checkQuotaAfterApply(ctx, tenantID, loaded.Graph, next) == nil {
-			items := make([]commitSegmentItem, 0, len(candidates))
-			for index, candidate := range candidates {
-				candidate.report = reports[index]
-				candidate.changed = true
-				candidate.resultManifest = Manifest{
-					LayoutVersion: CurrentObjectLayoutVersion,
-					TenantID:      tenantID,
-					Version:       candidate.commit.Version,
-					HeadCommitID:  candidate.commit.ID,
-					UpdatedAt:     candidate.commit.CreatedAt,
-				}
-				applyCommitResultToIngest(&candidate.result, candidate.request, CommitResult{
-					Manifest:          candidate.resultManifest,
-					ReadableVersion:   candidate.commit.Version,
-					ReadAfterCommitID: candidate.commit.ID,
-					Suppressed:        reports[index].Suppressed,
-					CanonicalEntities: reports[index].CanonicalEntities,
-					CanonicalEdges:    reports[index].CanonicalEdges,
-				})
-				items = append(items, commitSegmentItem{
-					Key:    s.commitKey(tenantID, candidate.commit.Version, candidate.commit.ID),
-					Commit: withResolvedDelta(candidate.commit, candidate.report),
-				})
+			candidate.report = reports[index]
+			candidate.changed = true
+			candidate.resultManifest = Manifest{
+				LayoutVersion: CurrentObjectLayoutVersion,
+				TenantID:      tenantID,
+				Version:       candidate.commit.Version,
+				HeadCommitID:  candidate.commit.ID,
+				UpdatedAt:     candidate.commit.CreatedAt,
 			}
-			if err := validatePreparedIngestResults(originalCandidates); err != nil {
-				return nil, nil, false, err
-			}
-			return next, items, false, nil
+			applyCommitResultToIngest(&candidate.result, candidate.request, CommitResult{
+				Manifest:          candidate.resultManifest,
+				ReadableVersion:   candidate.commit.Version,
+				ReadAfterCommitID: candidate.commit.ID,
+				Suppressed:        reports[index].Suppressed,
+				CanonicalEntities: reports[index].CanonicalEntities,
+				CanonicalEdges:    reports[index].CanonicalEdges,
+			})
+			items = append(items, commitSegmentItem{
+				Key:    s.commitKey(tenantID, candidate.commit.Version, candidate.commit.ID),
+				Commit: withResolvedDelta(candidate.commit, candidate.report),
+			})
 		}
+		if err := validatePreparedIngestResults(originalCandidates); err != nil {
+			return nil, nil, false, err
+		}
+		return next, items, false, nil
 	}
 	var next *graph.Graph
 	var items []commitSegmentItem
@@ -179,63 +184,55 @@ type ingestRelationSchemaVersion struct {
 	etag         string
 }
 
-type ingestRelationSchemaValidation struct {
-	catalog     RelationSchemaCatalog
-	incremental bool
-	affected    []string
-	seen        map[string]struct{}
+func (c *ingestBatchCandidate) schemaVersion() ingestRelationSchemaVersion {
+	catalog := c.relationSchema
+	return ingestRelationSchemaVersion{tenantID: catalog.TenantID, revision: catalog.Revision, graphVersion: catalog.GraphVersion, etag: c.schemaMeta.ETag}
 }
 
-func validateIngestBatchRelationSchemas(
-	next *graph.Graph,
-	candidates []*ingestBatchCandidate,
-	reports []graph.ApplyReport,
-	baseVersion int64,
-) error {
-	validations := make([]ingestRelationSchemaValidation, 0)
-	byVersion := make(map[ingestRelationSchemaVersion]int)
-	for candidateIndex, candidate := range candidates {
-		catalog := candidate.relationSchema
-		if len(catalog.RelationSchemas) == 0 {
-			continue
-		}
-		version := ingestRelationSchemaVersion{
-			tenantID:     catalog.TenantID,
-			revision:     catalog.Revision,
-			graphVersion: catalog.GraphVersion,
-			etag:         candidate.schemaMeta.ETag,
-		}
-		index, ok := byVersion[version]
-		if !ok {
-			index = len(validations)
-			byVersion[version] = index
-			validations = append(validations, ingestRelationSchemaValidation{
-				catalog:     catalog,
-				incremental: relationSchemaCommitCanValidateIncrementally(catalog, baseVersion),
-				seen:        make(map[string]struct{}),
-			})
-		}
-		validation := &validations[index]
-		for _, edgeID := range reports[candidateIndex].AffectedEdgeIDs {
-			if _, exists := validation.seen[edgeID]; exists {
-				continue
-			}
-			validation.seen[edgeID] = struct{}{}
-			validation.affected = append(validation.affected, edgeID)
+// The manifest publishes a segment atomically, but each version in it can
+// be read independently. A later delete or repair must not conceal an invalid
+// prefix. Capture only the counts before the next in-place mutation.
+func (s *TenantStore) applyCheckedIngestBatch(ctx context.Context, tenantID string, base *graph.Graph, commits []graph.Commit, candidates []*ingestBatchCandidate) (*graph.Graph, []graph.ApplyReport, error) {
+	var limits BackpressureConfig
+	if s.Backpressure != nil {
+		var err error
+		limits, err = s.effectiveBackpressureConfig(ctx, tenantID)
+		if err != nil {
+			return nil, nil, err
 		}
 	}
-	for _, validation := range validations {
-		var err error
-		if validation.incremental {
-			err = validateRelationSchemaCommit(next, validation.catalog, validation.affected)
-		} else {
-			err = validateRelationSchemaGraph(next, validation.catalog)
-		}
-		if err != nil {
+	previous := graphCounts(base)
+	validate := func(i int, next *graph.Graph, report graph.ApplyReport) error {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
+		candidate := candidates[i]
+		catalog := candidate.relationSchema
+		if len(catalog.RelationSchemas) > 0 {
+			// Once the prior version was validated under this exact schema,
+			// only changed edges and relation references can invalidate it.
+			incremental := relationSchemaCommitCanValidateIncrementally(catalog, next.Version-1) ||
+				(i > 0 && len(candidates[i-1].relationSchema.RelationSchemas) > 0 && candidate.schemaVersion() == candidates[i-1].schemaVersion())
+			if !incremental {
+				if err := validateRelationSchemaGraph(next, catalog); err != nil {
+					return err
+				}
+			} else if i == 0 || len(report.AffectedEdgeIDs) != 0 || len(commits[i].Mutations.DeleteRelationTypes) != 0 {
+				if err := validateRelationSchemaCommit(next, catalog, report.AffectedEdgeIDs); err != nil {
+					return err
+				}
+			}
+		}
+		if limits.MaxEntitiesPerTenant > 0 || limits.MaxEdgesPerTenant > 0 {
+			current := graphCounts(next)
+			if err := checkGraphQuota(previous, current, limits); err != nil {
+				return err
+			}
+			previous = current
+		}
+		return nil
 	}
-	return nil
+	return base.ApplyCheckedCommitBatch(commits, nil, validate)
 }
 
 func (s *TenantStore) advanceIngestBatchRelationSchemaValidation(
@@ -250,12 +247,7 @@ func (s *TenantStore) advanceIngestBatchRelationSchemaValidation(
 		if len(catalog.RelationSchemas) == 0 {
 			continue
 		}
-		version := ingestRelationSchemaVersion{
-			tenantID:     catalog.TenantID,
-			revision:     catalog.Revision,
-			graphVersion: catalog.GraphVersion,
-			etag:         candidate.schemaMeta.ETag,
-		}
+		version := candidate.schemaVersion()
 		if _, ok := advanced[version]; ok {
 			continue
 		}
@@ -360,7 +352,14 @@ func (s *TenantStore) applyIngestBatchCandidatesIsolatedWithGuards(
 				continue
 			}
 		}
-		expectedVersion := current.Version + 1
+		expectedVersion, versionErr := nextGraphVersion(current.Version)
+		if versionErr != nil {
+			if candidate.prepared {
+				return nil, nil, fmt.Errorf("%w: %v", ErrIngestRepairRequired, versionErr)
+			}
+			markIngestCandidateFailure(candidate, versionErr)
+			continue
+		}
 		if candidate.prepared {
 			if candidate.commit.Version != expectedVersion {
 				return nil, nil, fmt.Errorf("%w: prepared commit version is no longer contiguous", ErrIngestRepairRequired)

@@ -288,13 +288,14 @@ func (s *TenantStore) BuildCommitTailDelta(
 			totalOps++
 		}
 		for _, edge := range m.UpsertEdges {
-			eid := strings.TrimSpace(edge.ID)
 			from := strings.TrimSpace(edge.From)
 			to := strings.TrimSpace(edge.To)
-			if eid == "" || from == "" || to == "" || (edge.ExternalID != "" && (!certified || edge.ExternalID != eid)) || len(edge.Sources) > 0 {
+			if from == "" || to == "" || strings.TrimSpace(edge.Type) == "" || (edge.ExternalID != "" && (!certified || edge.ExternalID != strings.TrimSpace(edge.ID))) || len(edge.Sources) > 0 {
 				return ineligible()
 			}
-			touchedEdgeIDs[eid] = struct{}{}
+			// Submitted edge IDs are aliases. Both merge and triple deletion
+			// resolve the persisted edge from the normalized endpoints and type.
+			touchedEdgeIDs[graph.CanonicalEdgeID(edge)] = struct{}{}
 			neededEntityIDs[from] = struct{}{}
 			neededEntityIDs[to] = struct{}{}
 			edgeSourceIDs[from] = struct{}{}
@@ -305,13 +306,12 @@ func (s *TenantStore) BuildCommitTailDelta(
 			return ineligible()
 		}
 		for _, req := range m.DeleteEdgeRequests {
-			eid := strings.TrimSpace(req.ID)
 			from := strings.TrimSpace(req.From)
 			to := strings.TrimSpace(req.To)
-			if eid == "" || from == "" || to == "" || req.Source != "" {
+			if strings.TrimSpace(req.Type) == "" || from == "" || to == "" || req.Source != "" {
 				return ineligible()
 			}
-			touchedEdgeIDs[eid] = struct{}{}
+			touchedEdgeIDs[graph.CanonicalEdgeIDParts(req.Type, from, to)] = struct{}{}
 			neededEntityIDs[from] = struct{}{}
 			neededEntityIDs[to] = struct{}{}
 			edgeSourceIDs[from] = struct{}{}
@@ -470,6 +470,9 @@ func (s *TenantStore) BuildCommitTailDelta(
 		return nil, false, nil
 	}
 	for _, c := range commits {
+		if !directDeltaDeletes(miniGraph, c.Mutations) {
+			return nil, false, nil
+		}
 		applyOpts := graph.ApplyOptions{
 			LegacyUntaggedMergeSemantics: manifest.LegacyMergeThrough >= c.Version,
 		}
@@ -553,9 +556,40 @@ func (s *TenantStore) BuildCommitTailDelta(
 	return delta, true, nil
 }
 
+// A missing point lookup may be the old name of an entity merged outside
+// the mini-graph. Require a direct target before each delete. A repeated
+// delete in the same commit could expose an alias after its namesake goes.
+func directDeltaDeletes(g *graph.Graph, m graph.Mutations) bool {
+	if len(m.DeleteEntityRequests)+len(m.DeleteEntities) == 0 {
+		return true
+	}
+	seen := make(map[string]struct{}, len(m.DeleteEntityRequests)+len(m.DeleteEntities))
+	direct := func(id string) bool {
+		if _, ok := seen[id]; ok || !g.Entities.Has(id) {
+			return false
+		}
+		seen[id] = struct{}{}
+		return true
+	}
+	for _, req := range m.DeleteEntityRequests {
+		if !direct(strings.TrimSpace(req.ID)) {
+			return false
+		}
+	}
+	for _, id := range m.DeleteEntities {
+		if !direct(id) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *TenantStore) loadContiguousCommitTailRange(ctx context.Context, tenantID string, manifest Manifest, startVer, endVer int64) ([]graph.Commit, bool, error) {
-	if startVer > endVer {
+	if startVer <= 0 || startVer > endVer {
 		return nil, false, nil
+	}
+	if err := checkManifestCoverage(manifest); err != nil {
+		return nil, false, err
 	}
 	var found []graph.Commit
 	var refs []CommitSegmentRef
@@ -565,6 +599,9 @@ func (s *TenantStore) loadContiguousCommitTailRange(ctx context.Context, tenantI
 		}
 	}
 	err := s.visitCommitSegments(ctx, tenantID, refs, s.querySegmentWorkers(ctx, refs), func(items []commitSegmentItem) error {
+		if err := checkSegmentHead(manifest, items); err != nil {
+			return err
+		}
 		for _, item := range items {
 			if item.Commit.Version >= startVer && item.Commit.Version <= endVer {
 				found = append(found, item.Commit)
@@ -583,10 +620,7 @@ func (s *TenantStore) loadContiguousCommitTailRange(ctx context.Context, tenantI
 		if ver, _, ok := commitIdentityFromKey(key); ok && (ver < startVer || ver > endVer) {
 			continue
 		}
-		if err := s.validateTenantObjectKey(tenantID, key); err != nil {
-			return nil, false, err
-		}
-		c, err := s.getCommitObject(ctx, key)
+		c, err := s.loadTenantCommit(ctx, tenantID, key)
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
 				return nil, false, nil
@@ -598,19 +632,15 @@ func (s *TenantStore) loadContiguousCommitTailRange(ctx context.Context, tenantI
 		}
 	}
 	sort.Slice(found, func(i, j int) bool { return found[i].Version < found[j].Version })
-	expected := startVer
-	out := make([]graph.Commit, 0, endVer-startVer+1)
-	for _, c := range found {
-		if c.Version != expected {
-			return nil, false, nil
-		}
-		out = append(out, c)
-		expected++
-	}
-	if expected != endVer+1 {
+	if int64(len(found)) != endVer-startVer+1 {
 		return nil, false, nil
 	}
-	return out, true, nil
+	for i, c := range found {
+		if c.Version != startVer+int64(i) {
+			return nil, false, nil
+		}
+	}
+	return found, true, nil
 }
 
 // --- DeltaOverlayLookup methods ---
@@ -620,6 +650,9 @@ func (d *DeltaOverlayLookup) GetEntity(ctx context.Context, id string, fields []
 		return graph.Entity{}, false, nil
 	}
 	if d.Delta != nil {
+		if err := ctx.Err(); err != nil {
+			return graph.Entity{}, false, err
+		}
 		if _, del := d.Delta.DeletedEntities[id]; del {
 			return graph.Entity{}, false, nil
 		}
@@ -640,6 +673,9 @@ func (d *DeltaOverlayLookup) BorrowEntities(ctx context.Context, ids []string, o
 	}
 	var baseIDs []string
 	for i, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		if _, deleted := d.Delta.DeletedEntities[id]; deleted {
 			return false, nil
 		}
@@ -689,6 +725,9 @@ func (d *DeltaOverlayLookup) getEntitiesBatch(ctx context.Context, ids []string,
 	out := make(map[string]graph.Entity, len(ids))
 	missing := make([]string, 0, len(ids))
 	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
 		if d.Delta != nil {
 			if _, del := d.Delta.DeletedEntities[id]; del {
 				if !existingOnly {
@@ -722,143 +761,120 @@ func (d *DeltaOverlayLookup) getEntitiesBatch(ctx context.Context, ids []string,
 	return out, true, nil
 }
 
-func (d *DeltaOverlayLookup) mergeEdges(base []graph.Edge, added []graph.Edge, allowed map[string]struct{}) []graph.Edge {
-	out := make([]graph.Edge, 0, len(base)+len(added))
-	for _, e := range base {
-		if d.Delta != nil {
-			if _, touched := d.Delta.TouchedEdgeIDs[e.ID]; touched {
-				continue
-			}
-			if _, delFrom := d.Delta.DeletedEntities[e.From]; delFrom {
-				continue
-			}
-			if _, delTo := d.Delta.DeletedEntities[e.To]; delTo {
-				continue
-			}
-		}
-		if relationAllowedForLookup(e.Type, allowed) {
-			out = append(out, e)
-		}
-	}
-	for _, e := range added {
-		if relationAllowedForLookup(e.Type, allowed) {
-			out = append(out, e)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out
-}
-
 func (d *DeltaOverlayLookup) OutEdges(ctx context.Context, from string, allowed map[string]struct{}) ([]graph.Edge, bool, error) {
-	if d == nil || d.Base == nil {
-		return nil, false, nil
-	}
-	if d.Delta != nil {
-		if _, del := d.Delta.DeletedEntities[from]; del {
-			return []graph.Edge{}, true, nil
-		}
-	}
-	base, ok, err := d.Base.OutEdges(ctx, from, allowed)
-	if err != nil || !ok {
-		return nil, ok, err
-	}
-	var added []graph.Edge
-	if d.Delta != nil {
-		added = d.Delta.OutEdgesAdded[from]
-	}
-	return d.mergeEdges(base, added, allowed), true, nil
+	return d.collectEdges(ctx, from, allowed, "out")
 }
 
 func (d *DeltaOverlayLookup) InEdges(ctx context.Context, to string, allowed map[string]struct{}) ([]graph.Edge, bool, error) {
-	if d == nil || d.Base == nil {
-		return nil, false, nil
-	}
-	if d.Delta != nil {
-		if _, del := d.Delta.DeletedEntities[to]; del {
-			return []graph.Edge{}, true, nil
-		}
-	}
-	base, ok, err := d.Base.InEdges(ctx, to, allowed)
-	if err != nil || !ok {
+	return d.collectEdges(ctx, to, allowed, "in")
+}
+
+func (d *DeltaOverlayLookup) collectEdges(ctx context.Context, id string, allowed map[string]struct{}, dir string) ([]graph.Edge, bool, error) {
+	edges := make([]graph.Edge, 0)
+	ok, err := d.visitEdges(ctx, id, allowed, "", dir, func(e graph.Edge, _ string) (bool, error) {
+		edges = append(edges, e)
+		return true, nil
+	})
+	if !ok || err != nil {
 		return nil, ok, err
 	}
-	var added []graph.Edge
-	if d.Delta != nil {
-		added = d.Delta.InEdgesAdded[to]
-	}
-	return d.mergeEdges(base, added, allowed), true, nil
+	return edges, true, nil
 }
 
 func (d *DeltaOverlayLookup) VisitOutEdges(ctx context.Context, from string, allowed map[string]struct{}, startEdgeID string, visit func(graph.Edge) (bool, error)) (bool, error) {
-	edges, ok, err := d.OutEdges(ctx, from, allowed)
-	if err != nil || !ok {
-		return ok, err
-	}
-	for _, e := range edges {
-		if startEdgeID != "" && e.ID < startEdgeID {
-			continue
-		}
-		keep, err := visit(e)
-		if err != nil || !keep {
-			return true, err
-		}
-	}
-	return true, nil
+	return d.visitEdges(ctx, from, allowed, startEdgeID, "out", func(e graph.Edge, _ string) (bool, error) { return visit(e) })
 }
 
 func (d *DeltaOverlayLookup) VisitInEdges(ctx context.Context, to string, allowed map[string]struct{}, startEdgeID string, visit func(graph.Edge) (bool, error)) (bool, error) {
-	edges, ok, err := d.InEdges(ctx, to, allowed)
-	if err != nil || !ok {
-		return ok, err
-	}
-	for _, e := range edges {
-		if startEdgeID != "" && e.ID < startEdgeID {
-			continue
-		}
-		keep, err := visit(e)
-		if err != nil || !keep {
-			return true, err
-		}
-	}
-	return true, nil
+	return d.visitEdges(ctx, to, allowed, startEdgeID, "in", func(e graph.Edge, _ string) (bool, error) { return visit(e) })
 }
 
 func (d *DeltaOverlayLookup) VisitBothEdges(ctx context.Context, entityID string, allowed map[string]struct{}, startEdgeID string, visit func(graph.Edge, string) (bool, error)) (bool, error) {
-	outEdges, ok, err := d.OutEdges(ctx, entityID, allowed)
-	if err != nil || !ok {
-		return ok, err
+	return d.visitEdges(ctx, entityID, allowed, startEdgeID, "both", visit)
+}
+
+// Merge only the bounded tail into the ordered base stream. A self loop
+// has two distinct directions. The cursor includes both for validation.
+func (d *DeltaOverlayLookup) visitEdges(ctx context.Context, id string, allowed map[string]struct{}, start, dir string, visit func(graph.Edge, string) (bool, error)) (bool, error) {
+	if d == nil || d.Base == nil {
+		return false, nil
 	}
-	inEdges, ok, err := d.InEdges(ctx, entityID, allowed)
-	if err != nil || !ok {
-		return ok, err
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
-	type dirEdge struct {
-		edge graph.Edge
-		dir  string
+	base := d.Base
+	if dir != "in" && base.Catalog.Version != base.Version {
+		return false, nil
 	}
-	merged := make([]dirEdge, 0, len(outEdges)+len(inEdges))
-	for _, e := range outEdges {
-		merged = append(merged, dirEdge{edge: e, dir: "out"})
+	if dir != "out" && (base.ReverseCatalog == nil || base.ReverseCatalog.Version != base.Version) {
+		return false, nil
 	}
-	for _, e := range inEdges {
-		merged = append(merged, dirEdge{edge: e, dir: "in"})
+	delta := d.Delta
+	if delta == nil {
+		return base.visitRangeEdges(ctx, id, allowed, start, dir, visit)
 	}
-	sort.Slice(merged, func(i, j int) bool {
-		if merged[i].edge.ID != merged[j].edge.ID {
-			return merged[i].edge.ID < merged[j].edge.ID
+	if _, deleted := delta.DeletedEntities[id]; deleted {
+		return true, nil
+	}
+	var out, in []graph.Edge
+	if dir != "in" {
+		out = delta.OutEdgesAdded[id]
+	}
+	if dir != "out" {
+		in = delta.InEdgesAdded[id]
+	}
+	// Both added lists were sorted by canonical ID when the delta was built.
+	// Emit all earlier insertions, or drain the remaining tail at EOF.
+	emitBefore := func(until *graph.Edge, untilDir string) (bool, error) {
+		for len(out)+len(in) > 0 {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			list, side := &out, "out"
+			if len(out) == 0 || len(in) > 0 && edgeVisitLess(&in[0], "in", &out[0], "out") {
+				list, side = &in, "in"
+			}
+			e := (*list)[0]
+			if until != nil && !edgeVisitLess(&e, side, until, untilDir) {
+				break
+			}
+			*list = (*list)[1:]
+			if e.ID < start || !relationAllowedForLookup(e.Type, allowed) {
+				continue
+			}
+			if more, err := visit(graph.CopyEdge(e), side); err != nil || !more {
+				return false, err
+			}
 		}
-		return merged[i].dir < merged[j].dir
+		return true, nil
+	}
+	stopped := false
+	ok, err := base.visitRangeEdges(ctx, id, allowed, start, dir, func(e graph.Edge, side string) (bool, error) {
+		if _, touched := delta.TouchedEdgeIDs[e.ID]; touched {
+			return true, nil
+		}
+		if _, deleted := delta.DeletedEntities[e.From]; deleted {
+			return true, nil
+		}
+		if _, deleted := delta.DeletedEntities[e.To]; deleted {
+			return true, nil
+		}
+		if more, err := emitBefore(&e, side); err != nil || !more {
+			stopped = true
+			return false, err
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		more, err := visit(e, side)
+		stopped = !more
+		return more, err
 	})
-	for _, item := range merged {
-		if startEdgeID != "" && item.edge.ID < startEdgeID {
-			continue
-		}
-		keep, err := visit(item.edge, item.dir)
-		if err != nil || !keep {
-			return true, err
-		}
+	if !ok || err != nil || stopped {
+		return ok, err
 	}
-	return true, nil
+	_, err = emitBefore(nil, "")
+	return true, err
 }
 
 func (d *DeltaOverlayLookup) MatchFieldIndex(ctx context.Context, kind, field string, values []any) ([]string, bool, error) {
@@ -1040,10 +1056,14 @@ func (d *DeltaOverlayLookup) VisitEntities(ctx context.Context, kind string, fie
 	}
 	upserted := make([]graph.Entity, 0, len(d.Delta.UpsertedEntities))
 	for _, ent := range d.Delta.UpsertedEntities {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		if kind != "" && ent.Kind != kind {
 			continue
 		}
-		if afterID != "" && !entityShardOrderLess(afterID, ent.ID) {
+		// The query engine must see the cursor row to validate it.
+		if afterID != "" && entityShardOrderLess(ent.ID, afterID) {
 			continue
 		}
 		upserted = append(upserted, ent)
@@ -1052,6 +1072,12 @@ func (d *DeltaOverlayLookup) VisitEntities(ctx context.Context, kind string, fie
 		return entityShardOrderLess(upserted[i].ID, upserted[j].ID)
 	})
 
+	emit := func(ent graph.Entity) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		return visit(trimEntityFields(ent, fields))
+	}
 	uIdx := 0
 	stopped := false
 	ok, err := d.Base.VisitEntities(ctx, kind, fields, afterID, func(ent graph.Entity) (bool, error) {
@@ -1059,12 +1085,15 @@ func (d *DeltaOverlayLookup) VisitEntities(ctx context.Context, kind string, fie
 			return true, nil
 		}
 		for uIdx < len(upserted) && entityShardOrderLess(upserted[uIdx].ID, ent.ID) {
-			keep, vErr := visit(trimEntityFields(upserted[uIdx], fields))
+			keep, vErr := emit(upserted[uIdx])
 			uIdx++
 			if vErr != nil || !keep {
 				stopped = true
 				return false, vErr
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
 		keep, vErr := visit(ent)
 		if !keep {
@@ -1076,7 +1105,7 @@ func (d *DeltaOverlayLookup) VisitEntities(ctx context.Context, kind string, fie
 		return ok, err
 	}
 	for ; uIdx < len(upserted); uIdx++ {
-		keep, vErr := visit(trimEntityFields(upserted[uIdx], fields))
+		keep, vErr := emit(upserted[uIdx])
 		if vErr != nil || !keep {
 			return true, vErr
 		}

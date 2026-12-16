@@ -62,7 +62,8 @@ func normalizedIngestAcceptedGeneration(entry IngestBatchEntry) int64 {
 
 // IngestDurableBatch flushes one tenant queue under one tenant lock. Each
 // request keeps its own logical commit and result while changed commits share a
-// commit segment and one manifest publication.
+// commit segment and one manifest publication. New requests must have unique
+// batch IDs and unique nonempty idempotency keys per source and collector.
 func (s *TenantStore) IngestDurableBatch(ctx context.Context, tenantID string, entries []IngestBatchEntry) ([]IngestResult, error) {
 	return s.IngestDurableBatchWithHooks(ctx, tenantID, entries, IngestBatchHooks{})
 }
@@ -318,6 +319,9 @@ func (s *TenantStore) ingestDurableBatchWithHooks(
 		candidates = append(candidates, candidate)
 	}
 
+	if err := validateFreshReceiptOwners(candidates); err != nil {
+		return nil, err
+	}
 	mutationCandidates := make([]*ingestBatchCandidate, 0, len(candidates))
 	for _, candidate := range candidates {
 		if !candidate.metadataOnly {

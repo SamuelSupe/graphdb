@@ -62,7 +62,7 @@ func (s *TenantStore) prefetchGCListing(ctx context.Context, tenantID string, op
 					page.next = ""
 					break
 				}
-				if _, ok := snapshotIdentityFromKey(item.Key); ok {
+				if _, ok := flatSnapshotVersion(request.prefix, item.Key); ok {
 					if !options.listBefore.IsZero() && !item.LastModified.IsZero() && item.LastModified.After(options.listBefore) {
 						continue
 					}

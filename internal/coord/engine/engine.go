@@ -27,7 +27,7 @@ const (
 	watchRingSize               = 4096
 	defaultWatchChannelBuffer   = 256
 	defaultSweepInterval        = 5 * time.Second
-	ephemeralRevMask            = uint64(1) << 63
+	ephemeralRevMask            = coord.MaxDurableRevision + 1
 )
 
 type BlobBackupStore interface {
@@ -465,6 +465,9 @@ func (e *Engine) mutateEphemeral(key string, value []byte, ttl time.Duration, co
 		}
 		return coord.Entry{}, nil
 	}
+	if e.ephemeralRev >= coord.MaxDurableRevision {
+		return coord.Entry{}, fmt.Errorf("coord: ephemeral revision exhausted")
+	}
 	e.ephemeralRev++
 	createdAt := now
 	if exists && !existing.CreatedAt.IsZero() {
@@ -518,7 +521,8 @@ func (e *Engine) AcquireLease(ctx context.Context, ns, owner string, ttl time.Du
 		return coord.Lease{}, fmt.Errorf("coord: lease namespace, ownerID, and ttl > 0 are required")
 	}
 	req := commitReq{ctx: ctx, kind: cmdAcquireLease, ns: ns, owner: owner, ownerEndpoint: coord.LeaseOwnerEndpointFromContext(ctx), ttl: ttl}
-	return req.outLease, e.submit(ctx, &req)
+	err := e.submit(ctx, &req)
+	return req.outLease, err
 }
 
 func (e *Engine) RenewLease(ctx context.Context, ns, owner, tok string, epoch int64, ttl time.Duration) (coord.Lease, error) {
@@ -529,7 +533,8 @@ func (e *Engine) RenewLease(ctx context.Context, ns, owner, tok string, epoch in
 		return coord.Lease{}, fmt.Errorf("coord: lease ttl must be > 0")
 	}
 	req := commitReq{ctx: ctx, kind: cmdRenewLease, ns: ns, owner: owner, ownerEndpoint: coord.LeaseOwnerEndpointFromContext(ctx), token: tok, epoch: epoch, ttl: ttl}
-	return req.outLease, e.submit(ctx, &req)
+	err := e.submit(ctx, &req)
+	return req.outLease, err
 }
 
 func (e *Engine) ReleaseLease(ctx context.Context, ns, owner, tok string, epoch int64) error {
@@ -832,15 +837,50 @@ func (ov *batchOverlay) getMaxEpoch(ns string) int64 {
 	return ov.engine.maxEpochs[ns]
 }
 
-func (ov *batchOverlay) stageLease(l coord.Lease, maxEp int64) walRecord {
+func (ov *batchOverlay) advance(req *commitReq) bool {
+	if ov.rev >= coord.MaxDurableRevision {
+		req.err = fmt.Errorf("coord: durable revision exhausted")
+		return false
+	}
 	ov.rev++
+	return true
+}
+
+func (ov *batchOverlay) stageLease(req *commitReq, l coord.Lease, maxEp int64) (walRecord, bool) {
+	if !ov.advance(req) {
+		return walRecord{}, false
+	}
+	if req.kind == cmdAcquireLease || req.kind == cmdRenewLease {
+		req.outLease = l
+	}
 	if !ov.singleOp {
 		ov.leases[l.Namespace], ov.maxEpochs[l.Namespace] = l, maxEp
 	}
-	return walRecord{Type: walOpLease, Revision: ov.rev, Lease: l, MaxEpoch: maxEp}
+	return walRecord{Type: walOpLease, Revision: ov.rev, Lease: l, MaxEpoch: maxEp}, true
+}
+
+// The on-disk zero denotes an unset time, and the high bit of lease
+// UpdatedAt is reserved. Validate before advancing the speculative revision.
+func validCoordTime(t time.Time) bool {
+	if t.IsZero() {
+		return true
+	}
+	ns := t.UnixNano()
+	return ns != 0 && time.Unix(0, ns).Equal(t)
 }
 
 func (e *Engine) stageReq(ov *batchOverlay, req *commitReq, now time.Time) (walRecord, bool) {
+	if now.IsZero() || !validCoordTime(now) || (req.ttl > 0 && !validCoordTime(now.Add(req.ttl))) {
+		req.err = fmt.Errorf("coord: timestamp or expiration is outside the durable time range")
+		return walRecord{}, false
+	}
+	switch req.kind {
+	case cmdAcquireLease, cmdRenewLease, cmdReleaseLease, cmdEnsureMinEpoch:
+		if now.UnixNano() <= 0 || ((req.kind == cmdReleaseLease || req.kind == cmdEnsureMinEpoch) && now.UnixNano() == 1) {
+			req.err = fmt.Errorf("coord: lease time is outside the durable time range")
+			return walRecord{}, false
+		}
+	}
 	switch req.kind {
 	case cmdCAS, cmdDelete:
 		existing, exists := ov.getEntry(req.key, now)
@@ -852,14 +892,18 @@ func (e *Engine) stageReq(ov *batchOverlay, req *commitReq, now time.Time) (walR
 			if !exists {
 				return walRecord{}, false
 			}
-			ov.rev++
+			if !ov.advance(req) {
+				return walRecord{}, false
+			}
 			if !ov.singleOp {
 				ov.entries[req.key] = nil
 			}
 			req.outDeleted, req.outRev = true, ov.rev
 			return walRecord{Type: walOpDelete, Revision: ov.rev, Key: req.key, Updated: now}, true
 		}
-		ov.rev++
+		if !ov.advance(req) {
+			return walRecord{}, false
+		}
 		createdAt := now
 		if exists && !existing.CreatedAt.IsZero() {
 			createdAt = existing.CreatedAt
@@ -889,7 +933,9 @@ func (e *Engine) stageReq(ov *batchOverlay, req *commitReq, now time.Time) (walR
 		if !exists || !raw.Expired(now) {
 			return walRecord{}, false
 		}
-		ov.rev++
+		if !ov.advance(req) {
+			return walRecord{}, false
+		}
 		if !ov.singleOp {
 			ov.entries[req.key] = nil
 		}
@@ -918,11 +964,15 @@ func (e *Engine) stageReq(ov *batchOverlay, req *commitReq, now time.Time) (walR
 					return walRecord{}, false
 				}
 			}
-			maxEp = max(maxEp, cur.FenceEpoch) + 1
+			var err error
+			maxEp, err = coord.AdvanceEpoch(max(maxEp, cur.FenceEpoch), 1)
+			if err != nil {
+				req.err = err
+				return walRecord{}, false
+			}
 			next = coord.Lease{Namespace: req.ns, OwnerID: req.owner, OwnerEndpoint: req.ownerEndpoint, FenceToken: tok, FenceEpoch: maxEp, ExpiresAt: now.Add(req.ttl), UpdatedAt: now}
 		}
-		req.outLease = next
-		return ov.stageLease(next, maxEp), true
+		return ov.stageLease(req, next, maxEp)
 
 	case cmdRenewLease:
 		cur, ok := ov.getLease(req.ns)
@@ -934,8 +984,7 @@ func (e *Engine) stageReq(ov *batchOverlay, req *commitReq, now time.Time) (walR
 		if req.ownerEndpoint != "" {
 			cur.OwnerEndpoint = req.ownerEndpoint
 		}
-		req.outLease = cur
-		return ov.stageLease(cur, max(ov.getMaxEpoch(req.ns), cur.FenceEpoch)), true
+		return ov.stageLease(req, cur, max(ov.getMaxEpoch(req.ns), cur.FenceEpoch))
 
 	case cmdReleaseLease:
 		cur, ok := ov.getLease(req.ns)
@@ -947,7 +996,7 @@ func (e *Engine) stageReq(ov *batchOverlay, req *commitReq, now time.Time) (walR
 			return walRecord{}, false
 		}
 		retired := coord.Lease{Namespace: req.ns, FenceToken: cur.FenceToken, FenceEpoch: cur.FenceEpoch, ExpiresAt: now.Add(-time.Nanosecond), UpdatedAt: now}
-		return ov.stageLease(retired, max(ov.getMaxEpoch(req.ns), cur.FenceEpoch)), true
+		return ov.stageLease(req, retired, max(ov.getMaxEpoch(req.ns), cur.FenceEpoch))
 
 	case cmdEnsureMinEpoch:
 		cur, hasCur := ov.getLease(req.ns)
@@ -960,7 +1009,7 @@ func (e *Engine) stageReq(ov *batchOverlay, req *commitReq, now time.Time) (walR
 		if hasCur && cur.FenceEpoch >= newMax {
 			updated = cur
 		}
-		return ov.stageLease(updated, newMax), true
+		return ov.stageLease(req, updated, newMax)
 	}
 	return walRecord{}, false
 }
@@ -988,8 +1037,8 @@ func (e *Engine) applyRecordLocked(rec walRecord, emitWatch bool) {
 }
 
 func (e *Engine) applyWALRecordOnRecover(rec walRecord) error {
-	if rec.Revision <= e.revision {
-		return nil
+	if rec.Revision != e.revision+1 || rec.Revision > coord.MaxDurableRevision {
+		return fmt.Errorf("%w: expected revision %d, got %d", ErrWALCorrupt, e.revision+1, rec.Revision)
 	}
 	if rec.Type == walOpPut {
 		rec.Entry = cloneEntry(rec.Entry)

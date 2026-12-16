@@ -69,3 +69,44 @@ func TestShortestPathAppliesDirectionForEachStep(t *testing.T) {
 		t.Fatalf("path entities = %#v", path.Entities)
 	}
 }
+
+func TestPathLevelWithDisjointFiltersNeverSelectsARealRelation(t *testing.T) {
+	g := graph.New()
+	if err := g.ApplyCommit(graph.Commit{ID: "one", Version: 1, Mutations: graph.Mutations{
+		UpsertEntities:      []graph.Entity{{ID: "a", Kind: "node"}, {ID: "b", Kind: "node"}},
+		UpsertRelationTypes: []graph.RelationType{{Name: "other", FromKind: "node", ToKind: "node"}, {Name: "\x00", FromKind: "node", ToKind: "node"}},
+		UpsertEdges:         []graph.Edge{{From: "a", To: "b", Type: "\x00"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	lazy := graph.New()
+	lazy.Version = g.Version
+	lookup := newDifferentialLookup(g, EntityPageOrderIdentity)
+	opts := ExecuteOptions{PlannerStats: buildDifferentialStats(g), IndexLookup: lookup, EntityLookup: lookup, AuthoritativeEntityLookup: true}
+	for _, op := range []string{"traverse", "shortest_path", "pattern"} {
+		for _, global := range []string{"other", "\x00"} {
+			req := Request{Op: op, ID: "a", Direction: "out", RelationType: global, Depth: 1, Limit: 5,
+				Path: PathFilter{Steps: []PathStep{{RelationTypes: []string{"\x00"}}}},
+			}
+			if op == "pattern" {
+				req.ID = ""
+				req.Kind = "node"
+			}
+			if op == "shortest_path" {
+				req.TargetID = "b"
+			}
+			assertDifferentialParity(t, op, g, lazy, req, ExecuteOptions{}, opts)
+			res, err := Execute(g, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 0
+			if global == "\x00" {
+				want = 1
+			}
+			if len(res.Results) != want {
+				t.Errorf("%s global=%q returned %d paths, want %d", op, global, len(res.Results), want)
+			}
+		}
+	}
+}

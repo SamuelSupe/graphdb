@@ -11,6 +11,16 @@ type walTenantLoad struct {
 	idle         chan struct{}
 }
 
+// A recovered frame can predate a wall clock rollback. Keep the durable
+// timestamp for preconditions and receipts, but start local timers by now.
+func (p *ingestPending) localAcceptedAt() time.Time {
+	at := p.envelope.AcceptedAt
+	if now := time.Now(); at.After(now) {
+		return now
+	}
+	return at
+}
+
 func (s *IngestService) trackWALPendingLocked(p *ingestPending) {
 	if s.loadByTenant == nil {
 		s.loadByTenant = make(map[string]walTenantLoad)
@@ -18,7 +28,7 @@ func (s *IngestService) trackWALPendingLocked(p *ingestPending) {
 	id := p.envelope.TenantID
 	load := s.loadByTenant[id]
 	if load.pending == 0 {
-		load.lastProgress = p.envelope.AcceptedAt
+		load.lastProgress = p.localAcceptedAt()
 	}
 	load.pending++
 	// Leave headroom for requests already admitted when the window shrinks.
@@ -72,7 +82,7 @@ func (s *IngestService) WALUnderPressure(tenantID string) bool {
 		busy = busy || b.used.Load() >= b.limit-b.limit/4
 	}
 	s.mu.RUnlock()
-	if busy || (load.pending > 0 && time.Since(load.lastProgress) > s.config.FlushInterval+500*time.Millisecond) {
+	if busy || (load.pending > 0 && max(0, time.Since(load.lastProgress))-500*time.Millisecond > s.config.FlushInterval) {
 		return true
 	}
 	store, ok := s.store.(*TenantStore)

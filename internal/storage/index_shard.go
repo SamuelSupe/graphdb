@@ -2,6 +2,7 @@ package storage
 
 import (
 	"crypto/sha256"
+	"strconv"
 	"strings"
 )
 
@@ -61,4 +62,25 @@ func indexShardIDMatches(value string, shardID string) bool {
 		}
 	}
 	return false
+}
+
+// A row can be stored under either h or h%64. A logical shard filter
+// accepts both names, so pruning must include every feasible physical page.
+// The row predicate still decides membership, including on unsharded pages.
+func scanShardMayMatch(physical, requested string) bool {
+	if requested == "" || physical == requested || physical == "default" {
+		return true
+	}
+	if len(physical) != 2 || len(requested) != 2 {
+		return false
+	}
+	p, err := strconv.ParseUint(physical, 16, 8)
+	if err != nil || indexShardHex[p] != physical {
+		return false
+	}
+	q, err := strconv.ParseUint(requested, 16, 8)
+	if err != nil || indexShardHex[q] != requested {
+		return false
+	}
+	return p%indexShardBuckets == q || q%indexShardBuckets == p
 }

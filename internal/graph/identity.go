@@ -16,6 +16,11 @@ func (g *Graph) resolveEntityID(entity Entity) (string, error) {
 			return id, nil
 		}
 		if id := canonicalEntityID(entity); id != "" {
+			// No lookup signature matched. An occupied generated ID alone
+			// cannot establish that this is the same source.
+			if _, exists := g.Entities.Get(id); exists {
+				return "", fmt.Errorf("generated entity id %q is already owned by a different identity", id)
+			}
 			return id, nil
 		}
 		return "", fmt.Errorf("entity id is required when no identity match exists")
@@ -128,8 +133,12 @@ func (g *Graph) ciIdentitySignatures(entity Entity, confidence float64) []identi
 	return signatures
 }
 
-// CIIdentitySignature uses the same tuple encoding as live entity matching.
+// CIIdentitySignature returns the active identity of a stored entity,
+// including the confidence of its recorded sources.
 func CIIdentitySignature(entity Entity, key IdentityKey) (string, bool) {
+	if key.ConfidenceThreshold > 0 && entityConfidence(entity) < key.ConfidenceThreshold {
+		return "", false
+	}
 	return ciIdentitySignature(entity, key, false)
 }
 
@@ -157,21 +166,24 @@ func ciIdentitySignature(entity Entity, key IdentityKey, legacy bool) (string, b
 	if legacy {
 		return "rule:" + key.Name + "|" + strings.Join(old, "|"), true
 	}
-	return identityTuple(parts...), true
+	return IdentityTuple(parts...), true
 }
 
-func identityTuple(parts ...string) string {
+// IdentityTuple frames each component by its byte length. Embedded delimiters
+// cannot move the boundary between two identifiers.
+func IdentityTuple(parts ...string) string {
 	var key strings.Builder
+	n := 0
+	for _, part := range parts {
+		n += len(part) + 4
+	}
+	key.Grow(n)
 	for _, part := range parts {
 		key.WriteString(strconv.Itoa(len(part)))
 		key.WriteByte(':')
 		key.WriteString(part)
 	}
 	return key.String()
-}
-
-func sourceIdentitySignatures(sources []EntitySource) []identitySignature {
-	return (&Graph{}).sourceIdentitySignatures(sources)
 }
 
 func (g *Graph) sourceIdentitySignatures(sources []EntitySource) []identitySignature {
@@ -183,7 +195,7 @@ func (g *Graph) sourceIdentitySignatures(sources []EntitySource) []identitySigna
 }
 
 func (g *Graph) sourceIdentitySignature(source EntitySource) identitySignature {
-	value := identityTuple("source", source.Source, source.ExternalID)
+	value := IdentityTuple("source", source.Source, source.ExternalID)
 	if g.legacyIdentity {
 		value = "source:" + source.Source + "|external_id=" + source.ExternalID
 	}
@@ -219,16 +231,25 @@ func (g *Graph) useCommitIdentity(commit Commit) error {
 	if g.legacyIdentity == legacy {
 		return nil
 	}
-	g.legacyIdentity = legacy
-	g.identityIndex = make(map[string]*ShardedMap[string])
+	// A legacy delimiter can collapse two distinct tuple owners. Never
+	// resolve a collision by the iteration order of a sharded map.
+	next := Graph{
+		CITypes: g.CITypes, legacyIdentity: legacy,
+		identityIndex: make(map[string]*ShardedMap[string]),
+	}
 	for id, entity := range g.Entities.All() {
-		if g.identityIndex[entity.Kind] == nil {
-			g.identityIndex[entity.Kind] = NewShardedMap[string]()
+		signatures := next.identitySignatures(entity)
+		if err := next.validateIdentityIndexAvailableWithSignatures(entity, signatures); err != nil {
+			return fmt.Errorf("cannot switch commit identity encoding: %w", err)
 		}
-		for _, signature := range g.identitySignatures(entity) {
-			g.identityIndex[entity.Kind].Set(signature.Value, id)
+		if next.identityIndex[entity.Kind] == nil {
+			next.identityIndex[entity.Kind] = NewShardedMap[string]()
+		}
+		for _, signature := range signatures {
+			next.identityIndex[entity.Kind].Set(signature.Value, id)
 		}
 	}
+	g.legacyIdentity, g.identityIndex = legacy, next.identityIndex
 	return nil
 }
 
@@ -362,12 +383,12 @@ func bestEntitySourceRank(entity Entity) (int, float64) {
 
 func mergeSources(left, right []EntitySource) []EntitySource {
 	out := append([]EntitySource(nil), left...)
-	seen := map[string]int{}
+	seen := map[[2]string]int{}
 	for i, source := range out {
-		seen[source.Source+"\x00"+source.ExternalID] = i
+		seen[[2]string{source.Source, source.ExternalID}] = i
 	}
 	for _, source := range right {
-		key := source.Source + "\x00" + source.ExternalID
+		key := [2]string{source.Source, source.ExternalID}
 		if idx, ok := seen[key]; ok {
 			if sourceRankBetter(source.Priority, source.Confidence, out[idx].Priority, out[idx].Confidence) {
 				out[idx] = source

@@ -705,11 +705,11 @@ func TestProp_Round4_DRRebuildTombstoneAdvancesRevisionAndClearsEmptyRegistry(t 
 	}
 	// Release lease (OwnerID == "") and upload a base coord snapshot BEFORE deleting t1.
 	store.ReleaseHeldWriterLeases(ctx)
-	snapRaw, _, err := eng.Snapshot(ctx)
+	snapRaw, snapRev, err := eng.Snapshot(ctx)
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
-	if err := blobs.Put(ctx, coordengine.S3SnapshotPrefix("dr4")+"snap-00000000000000000010.snap.gz", snapRaw); err != nil {
+	if err := blobs.Put(ctx, coordengine.S3SnapshotPrefix("dr4")+fmt.Sprintf("snap-%020d.snap.gz", snapRev), snapRaw); err != nil {
 		t.Fatalf("put coord snapshot: %v", err)
 	}
 

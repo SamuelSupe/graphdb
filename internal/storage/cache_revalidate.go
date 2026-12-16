@@ -250,13 +250,14 @@ func cloneCacheEntry(entry cacheEntry) (*graph.Graph, Manifest, error) {
 }
 
 func cacheEntryGraph(entry cacheEntry, shared bool) (*graph.Graph, Manifest, error) {
-	if entry.graph == nil {
-		return nil, entry.manifest, nil
-	}
 	if shared {
 		return entry.graph, entry.manifest, nil
 	}
-	return entry.graph.Clone(), entry.manifest, nil
+	manifest := cloneManifest(entry.manifest)
+	if entry.graph == nil {
+		return nil, manifest, nil
+	}
+	return entry.graph.Clone(), manifest, nil
 }
 
 // Keep the immutable graph as a catch-up base. Compaction can replace the
@@ -307,17 +308,19 @@ func (c *ReaderCache) InvalidateAll() {
 // to readers without decoding the same manifest again. Public cache loads still
 // clone the graph, and shared callbacks retain their read-only contract.
 func (c *ReaderCache) PublishFromWriteCache(tenantID string) bool {
+	// Invalidation can race the lookup itself as well as graph sizing.
+	generation := c.Store.readGeneration(tenantID)
 	loaded, ok := c.Store.getWriteCache(tenantID)
 	if !ok || loaded.Graph == nil {
 		c.Invalidate(tenantID)
 		return false
 	}
 
-	return c.publishGraphWithAdmission(tenantID, loaded, false)
+	return c.publishGraphWithAdmission(tenantID, loaded, false, generation)
 }
 
 func (c *ReaderCache) publishGraph(tenantID string, loaded loadedGraph) bool {
-	return c.publishGraphWithAdmission(tenantID, loaded, c.Store.s3IndexOptimizations)
+	return c.publishGraphWithAdmission(tenantID, loaded, c.Store.s3IndexOptimizations, c.Store.readGeneration(tenantID))
 }
 
 // A write-through publication is speculative for a tenant without readers.
@@ -336,8 +339,7 @@ func (c *ReaderCache) admitPublicationLocked(tenantID string, bytes int64, now t
 	return true
 }
 
-func (c *ReaderCache) publishGraphWithAdmission(tenantID string, loaded loadedGraph, speculative bool) bool {
-	generation := c.Store.readGeneration(tenantID)
+func (c *ReaderCache) publishGraphWithAdmission(tenantID string, loaded loadedGraph, speculative bool, generation uint64) bool {
 	entryBytes := prepareReaderCacheEntryBytes(context.Background(), tenantID, loaded)
 	now := time.Now()
 	c.mu.Lock()
@@ -469,7 +471,7 @@ func (c *ReaderCache) Status(tenantID string) ReaderCacheStatus {
 	}
 	status.Cached = true
 	status.Version = entry.manifest.Version
-	status.Manifest = entry.manifest
+	status.Manifest = cloneManifest(entry.manifest)
 	status.CachedAt = entry.cachedAt
 	status.ExpiresAt = entry.expiresAt
 	status.LastAccess = entry.lastAccessTime()

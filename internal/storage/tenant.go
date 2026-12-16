@@ -212,6 +212,8 @@ type loadedGraph struct {
 	DataHash   string
 	CommitTail commitTailCache
 	CacheBytes int64
+	// Used only by history reads immediately after replay, never for cache identity.
+	replayedHead replayedHead
 	// A digest-verified boundary discovered on load, before a writer persists it.
 	verifiedLegacyMergeThrough int64
 }
@@ -482,7 +484,7 @@ func (s *TenantStore) Compact(ctx context.Context, tenantID string) (Manifest, e
 	manifest, _, err = s.publishLocalCompaction(
 		ctx, tenantID, loaded, snapshotKey, snapshotCatalog, dataHash,
 	)
-	return manifest, err
+	return cloneManifest(manifest), err
 }
 
 // Version zero has no commit tail. A first no-op can register a tenant without

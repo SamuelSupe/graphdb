@@ -85,6 +85,22 @@ func TestIdentityComponentsCannotAliasThroughDelimiters(t *testing.T) {
 		if g.Entities.Len() != 1 || copy.Entities.Len() != 2 {
 			t.Fatalf("source=%v: counts %d / %d", source, g.Entities.Len(), copy.Entities.Len())
 		}
+		legacy := Commit{LayoutVersion: 1, Version: 3, Mutations: Mutations{UpsertEntities: []Entity{b}}}
+		if _, err := copy.WithCommitIdentity(legacy); err == nil {
+			t.Errorf("source=%v: ambiguous legacy identity index was published", source)
+		}
+		if _, _, err := copy.ApplyCommitStorageCopyWithOptions(legacy, ApplyOptions{}); err == nil {
+			t.Errorf("source=%v: ambiguous legacy write accepted", source)
+		}
+		if err := copy.ApplyCommit(legacy); err == nil || copy.Version != 2 {
+			t.Fatalf("source=%v: ambiguous transition committed version=%d, err=%v", source, copy.Version, err)
+		}
+		for _, entity := range []Entity{a, b} {
+			id, _, err := copy.findEntityByIdentity(entity)
+			if err != nil || id != entity.ID {
+				t.Fatalf("owner=%s resolved to %s, err=%v", entity.ID, id, err)
+			}
+		}
 		restored, err := FromSnapshot(copy.Snapshot())
 		if err != nil {
 			t.Fatal(err)
@@ -99,6 +115,37 @@ func TestIdentityComponentsCannotAliasThroughDelimiters(t *testing.T) {
 		first, _ := restored.GetEntity("first")
 		if first.Fields["a"] != a.Fields["a"] {
 			t.Fatalf("unrelated entity overwritten: %+v", first)
+		}
+	}
+}
+
+func TestCanonicalIDsCannotMergeUnrelatedSources(t *testing.T) {
+	g := New()
+	a := Entity{Kind: "host", Source: "a", ExternalID: "b\x00c"}
+	b := Entity{Kind: "host", Source: "a\x00b", ExternalID: "c"}
+	if err := g.ApplyCommit(Commit{Version: 1, Mutations: Mutations{UpsertEntities: []Entity{a}}}); err != nil {
+		t.Fatal(err)
+	}
+	// These tuples have identical bytes under the persisted ID encoding.
+	if err := g.ApplyCommit(Commit{Version: 2, Mutations: Mutations{UpsertEntities: []Entity{b}}}); err == nil || g.Version != 1 {
+		t.Fatalf("ambiguous implicit ID was published, version=%d err=%v", g.Version, err)
+	}
+	id := canonicalEntityID(a)
+	b.ID = id
+	if err := g.ApplyCommit(Commit{Version: 2, Mutations: Mutations{UpsertEntities: []Entity{b}}}); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := FromSnapshot(g.Snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Entities.At(id).Sources) != 2 {
+		t.Fatalf("lost distinct source tuples %v", loaded.Entities.At(id).Sources)
+	}
+	for _, source := range []Entity{a, b} {
+		got, err := loaded.resolveEntityDeleteRequest(EntityDeleteRequest{Kind: "host", Source: source.Source, ExternalID: source.ExternalID})
+		if err != nil || got != id {
+			t.Fatalf("source %q resolved to %q, err=%v", source.Source, got, err)
 		}
 	}
 }
