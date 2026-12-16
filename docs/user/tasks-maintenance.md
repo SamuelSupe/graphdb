@@ -1,6 +1,6 @@
 # Tasks And Maintenance
 
-This reference retains 2.x local-disk examples and includes the **3.2.1** rules for version-zero compaction. For 3.x object storage, follow the [deployment guide](release-deployment.md) and [OpenAPI contract](../openapi.yaml).
+This reference retains 2.x local-disk examples and includes the **3.3.0** rules for version-zero compaction. For 3.x object storage, follow the [deployment guide](release-deployment.md) and [OpenAPI contract](../openapi.yaml).
 
 [中文](tasks-maintenance.zh-CN.md)
 

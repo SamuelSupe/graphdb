@@ -2,7 +2,7 @@
 
 [中文](s3-performance.zh-CN.md) · [Deployment](release-deployment.md) · [Ingestion](write-ingest.md) · [Maintenance](tasks-maintenance.md)
 
-Use this guide with a 3.x branch build that includes the controls below. Keep the current durability and coordination settings while replaying a peak period in an isolated prefix. Expand the rollout only after verifying the contents of committed batches, index catch-up and successful maintenance.
+The controls below are available in v3.3.0. Keep the current durability and coordination settings while replaying a peak period in an isolated prefix. Expand the rollout only after verifying the contents of committed batches, index catch-up and successful maintenance.
 
 ## Choose how to write
 

@@ -1,6 +1,6 @@
 # Write And Ingest
 
-This reference retains 2.x local-disk examples and includes the **3.2.1** rules for WAL receipt recovery and writer takeover. For 3.x object storage, follow the [deployment guide](release-deployment.md) and [OpenAPI contract](../openapi.yaml).
+This reference retains 2.x local-disk examples and includes the **3.3.0** rules for WAL receipt recovery and writer takeover. For 3.x object storage, follow the [deployment guide](release-deployment.md) and [OpenAPI contract](../openapi.yaml).
 
 [中文](write-ingest.zh-CN.md)
 
@@ -379,7 +379,7 @@ rechecking them against versions created earlier in the same flush.
 
 ### WAL acceptance and status
 
-Version 3.2.1 persists WAL segments and checkpoints in object storage. References to local files and fsync below apply only to 2.x.
+Version 3.3.0 persists WAL segments and checkpoints in object storage. References to local files and fsync below apply only to 2.x.
 
 `graphdb serve` defaults to synchronous `200/207` ingestion. The standalone
 Compose configuration selects `GRAPHDB_INGEST_MODE=wal` with sync durability.

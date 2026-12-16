@@ -1,6 +1,6 @@
 # 写入与采集
 
-本文保留了 2.x 本地磁盘版示例，并补充 **3.2.1** 的WAL 回执恢复与写入节点接管规则。3.x 对象存储版的配置和接口请参照[部署指南](release-deployment.zh-CN.md)和 [OpenAPI](../openapi.yaml)。
+本文保留了 2.x 本地磁盘版示例，并补充 **3.3.0** 的WAL 回执恢复与写入节点接管规则。3.x 对象存储版的配置和接口请参照[部署指南](release-deployment.zh-CN.md)和 [OpenAPI](../openapi.yaml)。
 
 [English](write-ingest.md)
 
@@ -342,7 +342,7 @@ atomic，或没有 expected version 但带前置条件的请求作为隔离 barr
 
 ### WAL 受理与状态查询
 
-3.2.1 使用对象存储持久化 WAL 段和检查点。下文涉及本地文件和 fsync 的说明仅适用于 2.x。
+3.3.0 使用对象存储持久化 WAL 段和检查点。下文涉及本地文件和 fsync 的说明仅适用于 2.x。
 
 `graphdb serve` 默认同步接入并返回 `200/207`。单机 Compose 默认启用同步落盘的 WAL，
 直接运行单机二进制时可设置 `GRAPHDB_INGEST_MODE=wal` 启用同一路径。

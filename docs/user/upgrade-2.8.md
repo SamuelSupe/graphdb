@@ -2,7 +2,7 @@
 
 [简体中文](upgrade-2.8.zh-CN.md) · [Deployment and recovery](release-deployment.md) · [v2.8.2 offline archives](https://github.com/SamuelSupe/graphdb/blob/v2.8.2/docs/product-operations.zh-CN.md#完整运行状态灾备)
 
-Schedule a write outage. The source must be **standalone v2.8.2** in `direct` or `wal` mode. Use a fresh S3 bucket or prefix, the default `s3cas` coordinator and a 3.x binary with the `upgrade-2.8` command. **The published v3.2.1 binary predates this command.** To build from branch `3.0` with Go 1.27.3, run `go build -mod=readonly -o ./graphdb-3 ./cmd/graphdb` at the repository root. Check `./graphdb-3 help`.
+Schedule a write outage. The source must be **standalone v2.8.2** in `direct` or `wal` mode. Use a fresh S3 bucket or prefix, the default `s3cas` coordinator and a 3.x binary with the `upgrade-2.8` command. **The v3.3.0 release includes this command.** The examples refer to the extracted target binary as `./graphdb-3`. Check `./graphdb-3 version` and `./graphdb-3 help` before starting.
 
 Raft replica archives, in-place upgrades, mixed-version operation and live catch-up are unsupported. Never copy a 2.x data directory into the 3.x primary store. Rehearse with an isolated prefix and measure backup, verification, upload and index build time before scheduling production work.
 

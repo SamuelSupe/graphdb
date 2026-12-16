@@ -1,6 +1,6 @@
-# GGraphDB 3.2.1 对象存储架构
+# GGraphDB 3.3.0 对象存储架构
 
-适用于 **GGraphDB 3.2.1**（Go Module `github.com/SamuelSupe/graphdb/v3`，HTTP API 路径保持 `/v1`）。
+适用于 **GGraphDB 3.3.0**（Go Module `github.com/SamuelSupe/graphdb/v3`，HTTP API 路径保持 `/v1`）。
 
 [English](architecture.en.md) · [3.2 验证与性能对照](architecture-3.2-validation.zh-CN.md) · [部署指南](user/release-deployment.zh-CN.md) · [生产模板](../deploy/production/README.md)
 
@@ -115,6 +115,7 @@ flowchart LR
 - `POST /v1/tenants/{tenant_id}/branch-at` 将历史图写入新租户。源租户须已完成初始化且未删除，选择版本 0 会创建空分支。分支保留源版本对内置关系类型的删除，不会回退源租户，也不提供历史管理配置的完整还原。
 - 目标租户已存在时，即使版本为 0，也会返回 HTTP 409。创建中断后，如果目标仍处于 `initializing` 状态，可以用相同源租户、相同版本和相同图内容重试。完成前目标不接受其他写入。已受理的本地 WAL 写入会在检查目标是否可用前完成。
 - `GET /v1/ops/cost` 返回进程内累计对象操作量、字节数、缓存和租约争用数据。费用需自行按服务商单价计算。`GET /v1/ops/dr/probe` 应同时核对 `healthy` 和各租户的恢复差距。演练时把 `graphdb coord rebuild-from-s3` 指向隔离目录，使用新读节点核对图数据。
+- 协调器重建发现图版本回退、清单删除或租户清除记录时，只复用此后发布的正向和反向索引目录，跳过无法判断发布时间的旧版目录。若没有可复用目录，实体扫描可回退到图读取。切换前应重建缺失的索引并将扫描结果与完整读图结果核对。
 - `GET /v1/tenant-usage` 按对象统计用量。上次样本至少包含 1000 个对象时，缓存有效期过半后再次访问即可触发后台刷新。缓存过期时，HTTP 请求最多等待刷新 1 分钟，超时后返回标有 `stale`、`stale_reason` 和 `cache_age_ms` 的旧样本，并尝试在后台更新。首次统计和禁用缓存时仍需等待完整扫描。
 
 ## 6. 模块职责
@@ -129,7 +130,7 @@ flowchart LR
 | `internal/graph` / `internal/query` | 属性图数据模型、来源治理、JSON DSL 与 GraphQL 查询规划执行 |
 | `internal/httpapi` / `internal/adminui` | `/v1` HTTP API、读写准入背压、诊断指标与内嵌双语管理控制台 |
 | `internal/backupstore` | 跨桶／跨区域逻辑快照备份与无本地持久盘流式恢复 |
-| `sdk/go` / `sdk/python` | Go 与 Python 官方客户端 SDK（3.2.1） |
+| `sdk/go` / `sdk/python` | Go 与 Python 官方客户端 SDK（3.3.0） |
 
 ## 7. 3.2 写入、读取与资源预算
 

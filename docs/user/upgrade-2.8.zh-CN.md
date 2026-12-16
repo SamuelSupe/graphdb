@@ -2,7 +2,7 @@
 
 [English](upgrade-2.8.md) · [部署与恢复](release-deployment.zh-CN.md) · [v2.8.2 离线归档](https://github.com/SamuelSupe/graphdb/blob/v2.8.2/docs/product-operations.zh-CN.md#完整运行状态灾备)
 
-本流程需要停写。源端支持 **v2.8.2 单机版** 的 `direct` 和 `wal` 模式。目标使用新的 S3 存储桶或独立前缀、默认的 `s3cas` 协调方式，以及带有 `upgrade-2.8` 命令的 3.x 程序。**此命令尚未包含在 v3.2.1 发布包中。** 可在 `3.0` 分支根目录使用 Go 1.27.3 执行 `go build -mod=readonly -o ./graphdb-3 ./cmd/graphdb`，并运行 `./graphdb-3 help` 确认。
+本流程需要停写。源端支持 **v2.8.2 单机版** 的 `direct` 和 `wal` 模式。目标使用新的 S3 存储桶或独立前缀、默认的 `s3cas` 协调方式，以及带有 `upgrade-2.8` 命令的 3.x 程序。**v3.3.0 发布包已包含该命令。** 下文用 `./graphdb-3` 指代解压后的目标程序。迁移前运行 `./graphdb-3 version` 和 `./graphdb-3 help` 核对。
 
 此工具不接受 Raft 副本归档，也不支持原地替换、滚动升级或在线追增量。不要把 2.x 目录直接上传到 3.x 主存储。先用隔离的测试前缀演练，按实际备份、校验、上传和索引重建耗时安排维护窗口。
 

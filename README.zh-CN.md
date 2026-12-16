@@ -1,19 +1,19 @@
-# GGraphDB 3.2.1
+# GGraphDB 3.3.0
 
-[English](README.md) · [v3.2.1 发行版](https://github.com/SamuelSupe/graphdb/releases/tag/v3.2.1) · [用户指南](docs/user/README.zh-CN.md) · [OpenAPI](docs/openapi.yaml) · [架构](docs/architecture.md)
+[English](README.md) · [v3.3.0 发行版](https://github.com/SamuelSupe/graphdb/releases/tag/v3.3.0) · [用户指南](docs/user/README.zh-CN.md) · [OpenAPI](docs/openapi.yaml) · [架构](docs/architecture.md)
 
 GGraphDB 是多租户属性图数据库。实体、关系、快照和索引保存在 S3 兼容对象存储中，支持 JSON DSL、GraphQL 和内置中英文管理控制台。
 
 对象存储版本在 `3.0` 分支维护。请使用明确的 3.x 标签和 Go 模块 `github.com/SamuelSupe/graphdb/v3`。GitHub **Latest** 继续指向 `main` 上的 2.x 本地磁盘版本。HTTP API 路径仍为 `/v1`。
 
-## 3.2.1 更新
+## 3.3.0 更新
 
-- S3 写入节点在 WAL 续租响应丢失后可以恢复写入。[接管 WAL](docs/user/README.zh-CN.md#写入并读取版本) 时，较早的失败记录不会再掩盖后续重试成功的结果。
-- 空租户压实后重启仍可读取。创建历史分支时若发生中断，可用相同的源租户、版本和图内容继续创建。
-- 按创建或更新时间分组时，`having` 按纳秒精度比较时间。分页和聚合查询会把扫描的内存索引键计入查询限额。
-- 大租户的用量刷新缓慢时，接口可返回带有 `stale: true` 标记的上次采样。评估容量前请检查采样时间 `checked_at`。
+- 新增 `upgrade-2.8` 离线迁移命令。支持预检 v2.8.2 单机版运行时备份、导入新的 S3 前缀和中断续跑。
+- 合并 WAL 写入，打包小型快照分片，复用已校验的读取结果，减少 S3 请求和传输量。
+- 批量写入逐版本检查配额与关系约束，修复压实、版本回退和租户重建后的查询及历史读取问题。
+- 回收时保留活跃读者、已验证备份和恢复归档所需的数据。详见[不变量与回归用例](docs/invariants.zh-CN.md)。
 
-详见[版本说明](release/object-storage.md)和[架构与配置](docs/architecture.md)。从较早的 3.x 版本升级前请[排空写入并备份完整部署](docs/user/release-deployment.zh-CN.md#升级与恢复)。v2.8.2 单机版请使用本分支包含 `upgrade-2.8` 命令的构建，按[离线迁移指南](docs/user/upgrade-2.8.zh-CN.md)升级。
+详见[版本说明](release/object-storage.md)和[架构与配置](docs/architecture.md)。从较早的 3.x 版本升级前请[排空写入并备份完整部署](docs/user/release-deployment.zh-CN.md#升级与恢复)。v2.8.2 单机版请使用 v3.3.0 发布包中的 `upgrade-2.8` 命令，按[离线迁移指南](docs/user/upgrade-2.8.zh-CN.md)升级。
 
 在 S3 请求速率或带宽受限的环境中，参阅本分支的 [S3 性能调优与上线检查](docs/user/s3-performance.zh-CN.md)。
 

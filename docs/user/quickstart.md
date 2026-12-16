@@ -1,10 +1,10 @@
-# GGraphDB 3.2.1 quickstart
+# GGraphDB 3.3.0 quickstart
 
 [简体中文](quickstart.zh-CN.md) · [Release deployment](release-deployment.md) · [Go and Python SDKs](sdk.md)
 
 ## 1. Start one environment
 
-Run these commands from the 3.2.1 source checkout. Stopping the in-memory service discards all data.
+Run these commands from the 3.3.0 source checkout. Stopping the in-memory service discards all data.
 
 ```sh
 go build -mod=readonly -o bin/graphdb ./cmd/graphdb

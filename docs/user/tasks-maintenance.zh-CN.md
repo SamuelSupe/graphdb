@@ -1,6 +1,6 @@
 # 任务与维护
 
-本文保留了 2.x 本地磁盘版示例，并补充 **3.2.1** 的版本 0 压实规则。3.x 对象存储版的配置和接口请参照[部署指南](release-deployment.zh-CN.md)和 [OpenAPI](../openapi.yaml)。
+本文保留了 2.x 本地磁盘版示例，并补充 **3.3.0** 的版本 0 压实规则。3.x 对象存储版的配置和接口请参照[部署指南](release-deployment.zh-CN.md)和 [OpenAPI](../openapi.yaml)。
 
 [English](tasks-maintenance.md)
 

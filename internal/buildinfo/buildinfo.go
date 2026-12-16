@@ -3,7 +3,7 @@ package buildinfo
 import "runtime"
 
 var (
-	Version = "3.2.1"
+	Version = "3.3.0"
 	Commit  = "unknown"
 	Date    = "unknown"
 )

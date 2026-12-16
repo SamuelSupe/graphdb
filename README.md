@@ -1,19 +1,19 @@
-# GGraphDB 3.2.1
+# GGraphDB 3.3.0
 
-[简体中文](README.zh-CN.md) · [v3.2.1 release](https://github.com/SamuelSupe/graphdb/releases/tag/v3.2.1) · [User guide](docs/user/README.md) · [OpenAPI](docs/openapi.yaml) · [Architecture](docs/architecture.en.md)
+[简体中文](README.zh-CN.md) · [v3.3.0 release](https://github.com/SamuelSupe/graphdb/releases/tag/v3.3.0) · [User guide](docs/user/README.md) · [OpenAPI](docs/openapi.yaml) · [Architecture](docs/architecture.en.md)
 
 GGraphDB is a multi-tenant property graph database. Store entities, relationships, snapshots and indexes in S3-compatible storage. Query them using the JSON DSL, GraphQL or the built-in bilingual console.
 
 The `3.0` branch tracks object-storage releases. Use an explicit 3.x tag and the Go module `github.com/SamuelSupe/graphdb/v3`. GitHub **Latest** continues to follow the local-disk 2.x line on `main`. HTTP routes remain under `/v1`.
 
-## What's new in 3.2.1
+## What's new in 3.3.0
 
-- An S3 writer can recover from a lost WAL lease renewal response. During [WAL takeover](docs/user/README.md#write-and-read-a-version), an older failure can no longer hide a later successful retry.
-- Empty tenants remain readable after compaction and restart. Interrupted historical branches can resume with the same source, version and graph contents.
-- Queries grouped by creation or update time compare timestamps at nanosecond precision in `having`. Pagination and aggregation now count scanned in-memory index keys against query limits.
-- For large tenants, a slow usage refresh can return the previous sample with `stale: true`. Check `checked_at` before using a sample for capacity planning.
+- Migrate standalone v2.8.2 tenants offline with `upgrade-2.8`. Preflight a runtime backup, apply it to a fresh S3 prefix and resume interrupted imports.
+- Reduce S3 requests and transferred bytes through grouped WAL writes, packed snapshots and reuse of verified read results.
+- Check quotas and relation schemas at every readable batch version. Keep scans and historical reads consistent across compaction, rollback and tenant recreation.
+- Protect active readers, verified backups and recovery archives during cleanup. Review the [correctness models and regression cases](docs/invariants.zh-CN.md) in Chinese.
 
-Read the [release notes](release/object-storage.md) and [architecture](docs/architecture.en.md). Before upgrading from an earlier 3.x release, [drain writes and back up the complete deployment](docs/user/release-deployment.md#upgrade-and-recovery). For standalone v2.8.2, follow the [offline migration guide](docs/user/upgrade-2.8.md) using a build of this branch with `upgrade-2.8`.
+Read the [release notes](release/object-storage.md) and [architecture](docs/architecture.en.md). Before upgrading from an earlier 3.x release, [drain writes and back up the complete deployment](docs/user/release-deployment.md#upgrade-and-recovery). For standalone v2.8.2, follow the [offline migration guide](docs/user/upgrade-2.8.md) using `upgrade-2.8` from v3.3.0.
 
 For a deployment limited by S3 request rate or bandwidth, see [S3 performance and rollout checks](docs/user/s3-performance.md) for this branch.
 

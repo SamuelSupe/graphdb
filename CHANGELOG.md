@@ -3,7 +3,12 @@
 All notable GGraphDB changes are recorded here. Versions follow semantic
 versioning; release tags and binaries expose the exact build commit and date.
 
-## Unreleased
+## [3.3.0] - 2026-12-16
+
+- Validate each published version in a batch against quotas, schema rules and receipt identity. Reject ambiguous snapshot identities and conflicting commit histories before replay.
+- Keep scans, indexed queries and history reads consistent after compaction or tenant recreation. Preserve stored values and aliases when branching from a snapshot.
+- Retain reader and recovery dependencies during garbage collection. Protect verified backups and resume interrupted deletion without exposing old data.
+- Order recovery by coordinator revision across graph rollbacks. Discard obsolete forward and reverse index catalogs when a reset is visible. Validate WAL and local Raft recovery boundaries. See the [invariant ledger](docs/invariants.zh-CN.md).
 
 - Share validated manifest reads within scans and exports. Discard request-local S3 references after a reader invalidation and avoid repeated probes for missing catalogs.
 - Coalesce concurrent S3 WAL acceptances up to the configured interval, capped at 15 ms. A synchronous commit wait can include an in-flight acceptance for the same tenant without waiting for the usual flush interval.

@@ -1,4 +1,4 @@
-# GGraphDB 3.2.1 object-storage architecture
+# GGraphDB 3.3.0 object-storage architecture
 
 [中文](architecture.md) · [Deployment](user/release-deployment.md) · [OpenAPI](openapi.yaml)
 
@@ -55,6 +55,7 @@ Accepted local WAL writes drain before the destination check. An existing destin
 - `GET /v1/ops/cost` reports per-process object operations, bytes, cache metrics and lease contention. Apply your own provider prices if needed.
 - `GET /v1/tenant-usage` counts stored objects. For samples with at least 1,000 objects, a request after half the cache lifetime can start a background refresh. After expiry, the HTTP request waits up to one minute for a refresh. On timeout it can return the earlier sample marked with `stale`, `stale_reason` and `cache_age_ms` while a background refresh runs. Cold or uncached requests still require a complete scan.
 - `GET /v1/ops/dr/probe` evaluates recoverability. Inspect `healthy` and per-tenant lag even on HTTP 200. Rehearse `graphdb coord rebuild-from-s3` against an isolated recovery directory, then verify graph data with a fresh reader before cutover. Archive lag can affect the recovery point.
+- When recovery detects a graph version rollback, manifest deletion or tenant purge, it retains only forward and reverse index catalogs published after that boundary. Legacy catalogs without a coordinator revision are skipped. Entity scans can fall back to graph reads. Rebuild missing indexes and compare scans with a full graph read before cutover.
 
 For the earlier local-disk architecture, see the [2.x architecture on main](https://github.com/SamuelSupe/graphdb/blob/main/docs/architecture.en.md).
 
