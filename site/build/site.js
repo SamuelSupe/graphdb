@@ -2,7 +2,8 @@ import { clusters } from "./clusters.js";
 import { readFileSync } from "node:fs";
 import { landing } from "./home.js";
 import { documentation, searchDialog } from "./docs.js";
-import { base, escape, header, footer, home, help } from "./shared.js";
+import { escape, header, footer } from "./shared.js";
+import { base, editions, local, other } from "./editions.js";
 
 export function createSite() {
   const pages = new Map();
@@ -13,20 +14,33 @@ export function createSite() {
   );
   assets.set(base + "licenses.txt", licenses.join("\n\n"));
   clusters().forEach((svg, i) => assets.set(base + "cluster-" + i + ".svg", svg));
-  for (const zh of [false, true]) pages.set(home(zh), landing(zh));
+  assets.set(base + "license.txt", local.read("LICENSE"));
+  for (const edition of editions) {
+    for (const zh of [false, true]) pages.set(edition.home(zh), landing(zh, edition));
+    assets.set(edition.help(false) + "openapi.yaml", edition.read("docs/openapi.yaml"));
+  }
   documentation(pages, assets);
-  assets.set(help(false) + "openapi.yaml", readFileSync("../docs/openapi.yaml", "utf8"));
+  for (const [path, page] of pages) {
+    const { edition, zh } = page;
+    const target = other(edition);
+    const peer = path.replace(edition.home(zh), target.home(zh));
+    page.otherPath = pages.has(peer) ? peer : target.help(zh);
+    page.commonIds = page.docs
+      ? (page.ids || []).filter((id) => pages.get(peer)?.ids?.includes(id))
+      : ["top", "capabilities", "architecture", "queries", "quick-start"];
+  }
   return { pages, assets };
 }
 
 export function render(template, path, page) {
-  const { zh, title, description, docs, article, alternate, body } = page;
+  const { zh, title, description, docs, article, edition, body } = page;
   const origin = "https://samuelsupe.github.io";
   return template
     .replace('lang="en"', zh ? 'lang="zh-CN"' : 'lang="en"')
     .replace(
       "<!--metadata-->",
       () => `<title>${escape(title)}</title>
+    ${page.archive ? '<meta name="robots" content="noindex">' : ""}
     <meta name="description" content="${escape(description)}">
     <meta property="og:title" content="${escape(title)}">
     <meta property="og:description" content="${escape(description)}">
@@ -36,9 +50,9 @@ export function render(template, path, page) {
     .replace(
       "<!--content-->",
       () =>
-        header(zh, alternate, docs) +
+        header(page) +
         body +
-        (article ? "" : footer(zh)) +
-        (docs ? searchDialog(zh) : ""),
+        (article ? "" : footer(zh, edition)) +
+        (docs ? searchDialog(zh, edition) : ""),
     );
 }

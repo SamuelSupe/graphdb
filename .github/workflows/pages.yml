@@ -8,6 +8,16 @@ on:
       - "site/**"
       - "docs/**/*.md"
       - "docs/openapi.yaml"
+      - "README*.md"
+      - "CONTRIBUTING.md"
+      - "SECURITY.md"
+      - "LICENSE"
+      - "release/local-disk.md"
+      - "examples/**"
+      - "sdk/**/README.md"
+      - "internal/storage/README.md"
+      - "deploy/**"
+      - "docker-compose*.yml"
       - "VERSION"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
@@ -27,6 +37,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Node
         uses: actions/setup-node@v4

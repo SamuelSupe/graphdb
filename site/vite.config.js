@@ -1,6 +1,6 @@
 import { defineConfig } from "vite";
 import { createSite, render } from "./build/site.js";
-import { base } from "./build/shared.js";
+import { base } from "./build/editions.js";
 
 // Each article has its own HTML file for GitHub Pages deep links. Vite's
 // fingerprinted scripts and styles are shared by every route.

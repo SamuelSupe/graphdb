@@ -1,17 +1,10 @@
 import { readFileSync } from "node:fs";
 import MarkdownIt from "markdown-it";
+import { base, repo, editions, other } from "./editions.js";
 import hljs from "highlight.js";
 
 export const markdown = new MarkdownIt({ html: true });
 export const escape = markdown.utils.escapeHtml;
-export const version = readFileSync("../VERSION", "utf8").trim();
-export const repo = "https://github.com/SamuelSupe/graphdb";
-export const base = "/graphdb/";
-export const home = (zh) => (zh ? base + "zh/" : base);
-export const help = (zh) => home(zh) + "docs/";
-export const release = repo + "/releases/tag/v" + version;
-export const cloud = (zh) => repo + "/blob/3.0/README" + (zh ? ".zh-CN" : "") + ".md";
-
 const icons = new Map();
 export function icon(name) {
   if (!icons.has(name)) {
@@ -33,7 +26,7 @@ export function highlight(code, lang) {
     : escape(code);
 }
 
-function brand(zh) {
+function brand(zh, home) {
   return `<a class="brand" href="${home(zh)}"><img src="${base}mark.svg" width="36" height="36" alt="">GGraphDB</a>`;
 }
 
@@ -42,7 +35,20 @@ export function search(zh) {
   return `<button class="search" data-search aria-label="${text}">${icon("search")}<span>${text}</span><kbd>⌘ K</kbd></button>`;
 }
 
-export function header(zh, alternate, docs) {
+function versionSwitch({ edition, zh, otherPath, commonIds }) {
+  const links = editions.map((item) => {
+    const active = item === edition;
+    const label = item.major + " · " + item.name(zh) + " v" + item.version;
+    return active
+      ? `<span aria-current="true" aria-label="${label}" title="${label}">${item.major}</span>`
+      : `<a href="${otherPath}" title="${label}" aria-label="${label}" data-version-link="${escape(commonIds.join(" "))}">${item.major}</a>`;
+  });
+  return `<div class="version-switch" role="group" aria-label="${zh ? "产品版本" : "Edition"}">${links.join("")}</div>`;
+}
+
+export function header(page) {
+  const { zh, alternate, docs, edition } = page;
+  const { home, help, release, version } = edition;
   const t = (en, cn) => (zh ? cn : en);
   const nav = docs
     ? [
@@ -61,7 +67,7 @@ export function header(zh, alternate, docs) {
     <a href="#main" class="skip">${t("Skip to content", "跳到正文")}</a>
     <header class="masthead ${docs ? "docs-header" : ""}">
       <div class="wrap bar">
-        ${brand(zh)}
+        <div class="identity">${brand(zh, home)}${versionSwitch(page)}</div>
         <nav id="nav" aria-label="${t("Main", "主导航")}">
           ${nav.map(([url, label]) => `<a href="${url}">${label}</a>`).join("")}
           <a class="mobile-only" href="${repo}">${github} GitHub</a>
@@ -79,14 +85,16 @@ export function header(zh, alternate, docs) {
     </header>`;
 }
 
-export function footer(zh) {
+export function footer(zh, edition) {
+  const { home, help } = edition;
+  const target = other(edition);
   return `<footer><div class="wrap">
-    ${brand(zh)}
+    ${brand(zh, home)}
     <div class="links">
       <a href="${help(zh)}">${zh ? "帮助中心" : "Documentation"}</a>
-      <a href="${cloud(zh)}">${zh ? "3.x 对象存储版" : "3.x object storage"} ${icon("arrow-up-right")}</a>
-      <a href="${repo}/releases">${zh ? "版本记录" : "Releases"}</a>
+      <a href="${target.home(zh)}">${target.major} ${target.name(zh)}</a>
+      <a href="${help(zh)}release-notes/">${zh ? "版本记录" : "Releases"}</a>
       <a href="${repo}">GitHub</a>
-      <a href="${repo}/blob/main/LICENSE">Apache 2.0</a>
+      <a href="${base}license.txt">Apache 2.0</a>
     </div></div></footer>`;
 }

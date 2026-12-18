@@ -5,6 +5,18 @@ import { setupDocs } from "./docs.js";
 const zh = document.documentElement.lang === "zh-CN";
 const graph = document.querySelector(".network");
 if (graph) drawNetwork(graph);
+const switcher = document.querySelector("[data-version-link]");
+const destination = switcher.href;
+const sections = switcher.dataset.versionLink.split(" ");
+function keepSection() {
+  const hash = location.hash;
+  switcher.href = destination;
+  if (hash && sections.some((id) => "#" + encodeURIComponent(id) === hash || "#" + id === hash))
+    switcher.href += hash;
+}
+keepSection();
+window.addEventListener("hashchange", keepSection);
+
 const theme = document.querySelector(".theme");
 const root = document.documentElement;
 const media = window.matchMedia("(prefers-color-scheme: dark)");

@@ -1,7 +1,8 @@
 import path from "node:path";
 import GithubSlugger from "github-slugger";
 import { renderMermaidSVG } from "beautiful-mermaid";
-import { help, repo, escape, copyButton, highlight, markdown as md } from "./shared.js";
+import { local, object, snapshot, repo } from "./editions.js";
+import { escape, copyButton, highlight, markdown as md } from "./shared.js";
 
 const rules = md.renderer.rules;
 rules.table_open = (tokens, i, options, { article }) => {
@@ -9,20 +10,69 @@ rules.table_open = (tokens, i, options, { article }) => {
   return `<div class="table-wrap${type}" tabindex="0"><table>`;
 };
 rules.table_close = () => "</table></div>";
-rules.link_open = (tokens, i, options, { article, files }, renderer) => {
+function resolveLink(href, { article, catalogs, assets }) {
+  if (
+    href === "https://github.com/etcd-io/raft/blob/main/README.md" ||
+    href === "https://github.com/etcd-io/raft#features"
+  )
+    return "https://pkg.go.dev/go.etcd.io/raft/v3";
+  const [url, hash] = href.split("#");
+  if (!url) return href;
+  let { edition, archive, zh } = article;
+  let file;
+  const github = url.match(
+    /^https:\/\/github\.com\/SamuelSupe\/graphdb\/(?:blob|tree)\/([^/]+)\/(.+)$/i,
+  );
+  if (github) {
+    const [, ref, source] = github;
+    file = source;
+    if ([object.ref, "3.0"].includes(ref)) {
+      edition = object;
+      archive = null;
+    } else if (["main", "v" + local.version].includes(ref)) {
+      edition = local;
+      archive = null;
+    } else if (/^v2\.[\w.-]+$/.test(ref)) {
+      edition = local;
+      archive = ref;
+    } else return href;
+  } else {
+    if (/^(?:[a-z]+:|\/)/i.test(url)) return href;
+    file = path.posix.join(path.posix.dirname(article.file), url);
+  }
+  if (!/^[\w./-]+$/.test(file) || file.split("/").includes(".."))
+    throw new Error("Invalid linked file " + file);
+  const { files, historical } = catalogs.get(edition);
+  const suffix = hash ? "#" + hash : "";
+  if (file === "docs" || file === "docs/") {
+    if (!archive) return edition.help(zh) + suffix;
+    file = "docs/README.md";
+  }
+  if (file === "scripts/invariants/") return repo + "/tree/" + edition.ref + "/" + file;
+  if (file.endsWith("/")) file += "README.md";
+  if (file === "docs/openapi.yaml" && !archive)
+    return edition.help(false) + "openapi.yaml" + suffix;
+  if (!archive) {
+    const translated =
+      zh &&
+      /^(examples\/README|release\/)/.test(file) &&
+      files.get(file.replace(/\.md$/, ".zh-CN.md"));
+    const linked = translated || files.get(file);
+    if (linked) return linked.path + suffix;
+  }
+  if (archive && file.endsWith(".md")) return historical(archive, file).path + suffix;
+  if (/\.(json|ya?ml|example|sh|toml|txt)$/.test(file) || file === "LICENSE") {
+    const url = edition.help(false) + "files/" + (archive ? archive + "/" : "") + file;
+    if (!assets.has(url)) assets.set(url, archive ? snapshot(archive, file) : edition.read(file));
+    return url + suffix;
+  }
+  return repo + "/blob/" + (archive || edition.ref) + "/" + file + suffix;
+}
+
+rules.link_open = (tokens, i, options, env, renderer) => {
   const token = tokens[i];
   const href = token.attrGet("href");
-  if (href && !/^(?:[a-z]+:|#|\/)/i.test(href)) {
-    const [file, hash] = href.split("#");
-    const target = path.join(path.dirname(article.file), file);
-    const local = files.get(target)?.path;
-    const source = path.join("docs", target);
-    const url =
-      target === "openapi.yaml"
-        ? help(false) + target
-        : local || repo + (file.endsWith("/") ? "/tree/main/" : "/blob/main/") + source;
-    token.attrSet("href", url + (hash ? "#" + hash : ""));
-  }
+  if (href) token.attrSet("href", resolveLink(href, env));
   return renderer.renderToken(tokens, i, options);
 };
 
@@ -55,9 +105,9 @@ function plain(token) {
     .trim();
 }
 
-export function renderArticle(article, files, assets) {
+export function renderArticle(article, catalogs, assets) {
   const slugger = new GithubSlugger();
-  const env = { article, files, assets };
+  const env = { article, catalogs, assets };
   const source = article.md
     .replace(/^# .+\r?\n/, "")
     .replace(/^\[(English|中文|简体中文)\]\([^)]+\)\s*$/m, "");

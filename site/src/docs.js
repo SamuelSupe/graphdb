@@ -69,8 +69,7 @@ export function setupDocs(zh) {
     if (!docs) {
       results.textContent = zh ? "正在加载文档…" : "Loading docs…";
       try {
-        const url = import.meta.env.BASE_URL + (zh ? "zh/" : "") + "docs/search.json";
-        const response = await fetch(url);
+        const response = await fetch(dialog.dataset.index);
         if (!response.ok) throw new Error("Search index unavailable");
         docs = await response.json();
       } catch {
@@ -111,9 +110,9 @@ export function setupDocs(zh) {
   });
 
   const current = document.querySelector(".sidebar [aria-current]");
-  if (!current) return;
   const side = document.querySelector(".sidebar");
-  side.scrollTop = Math.max(0, current.offsetTop - side.clientHeight * 0.4);
+  if (!side) return;
+  if (current) side.scrollTop = Math.max(0, current.offsetTop - side.clientHeight * 0.4);
   const outline = document.querySelector(".outline");
   const links = [...outline.querySelectorAll("a:not(.back)")];
   const headings = links.map((link) =>
