@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 540">
+  <g fill="none" stroke="#376cff" stroke-width="1">
+    <g opacity=".24">
+      <ellipse cx="190" cy="246" rx="228" ry="148" transform="rotate(-32 190 246)"/>
+      <ellipse cx="190" cy="246" rx="224" ry="133" transform="rotate(13 190 246)"/>
+      <circle cx="190" cy="246" r="195" stroke-dasharray="2 5"/>
+      <path d="M43 26 302 90 254 200 388 218 378 333 242 378 131 225 302 90 378 333 254 200 43 26M2 355 254 200 242 378 495 490 378 333 131 225 125 16M19 231 195 30 302 90 388 218 242 378 19 231 254 200 195 30 388 218"/>
+      <path d="M56 8Q460 150 378 333Q328 496 85 470M43 26Q35 247 378 333M195 30Q270 2 495 490M0 446Q132 70 428 90"/>
+    </g>
+    <path stroke-opacity=".53" d="M21 43Q134 42 254 200Q331 310 378 333Q175 399 131 225Z"/>
+    <circle cx="254" cy="200" r="24" stroke-opacity=".28"/>
+    <circle cx="254" cy="200" r="33" stroke-opacity=".43" stroke-dasharray="1 5"/>
+  </g>
+  <defs><radialGradient id="blue" cx=".3" cy=".2" r=".86"><stop stop-color="#769eff"/><stop offset="1" stop-color="#2045f6"/></radialGradient></defs>
+  <g fill="url(#blue)">
+    <circle cx="254" cy="200" r="15"/><circle cx="302" cy="90" r="8"/>
+    <circle cx="388" cy="218" r="5"/><circle cx="378" cy="333" r="9"/>
+    <circle cx="242" cy="378" r="5"/><circle cx="131" cy="225" r="13"/>
+    <circle cx="195" cy="30" r="5"/><circle cx="346" cy="196" r="3"/>
+    <circle cx="412" cy="380" r="3"/><circle cx="195" cy="121" r="4"/>
+    <circle cx="285" cy="275" r="4"/><circle cx="329" cy="235" r="3"/>
+    <circle cx="419" cy="103" r="3"/><circle cx="200" cy="320" r="4"/>
+  </g>
+</svg>

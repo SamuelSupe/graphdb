@@ -2,7 +2,7 @@
 
 **多租户属性图数据库，内置中英文管理控制台。**
 
-[English](README.md) · [下载稳定版](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.2) · [文档中心](docs/README.zh-CN.md) · [发行说明](release/local-disk.md)
+[English](README.md) · [官网](https://samuelsupe.github.io/graphdb/zh/) · [帮助中心](https://samuelsupe.github.io/graphdb/zh/docs/) · [下载稳定版](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.2) · [文档中心](docs/README.zh-CN.md) · [发行说明](release/local-disk.md)
 
 管理实体、关系与来源治理，通过 JSON DSL 或 GraphQL 查询图数据。从一个进程、
 一块本地磁盘开始；需要高可用时增加独立 Raft 副本，需要横向扩展时使用租户分片。

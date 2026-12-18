@@ -1,171 +1,86 @@
-import "@primer/css/dist/base.css";
-import "@primer/css/dist/buttons.css";
 import "./styles.css";
+import { drawNetwork } from "./network.js";
+import { setupDocs } from "./docs.js";
 
-const queryExamples = {
-  graphql: `query FindPerson($request: QueryRequest!) {
-  graph(request: $request) {
-    version
-    results
-    stats
-  }
-}`,
-  json: `{
-  "op": "neighbors",
-  "id": "person:alice",
-  "direction": "out",
-  "relation_types": ["works_at"],
-  "project": ["id", "name"],
-  "limit": 10
-}`,
-  legacy: `TRAVERSE service:checkout OUT
-REL depends_on
-DEPTH 3
-PATH NODES service, host, database
-END KIND database
-LIMIT 50`,
-};
-
-const themeButton = document.querySelector("[data-theme-toggle]");
-const themeMedia = window.matchMedia("(prefers-color-scheme: dark)");
-
-function currentTheme() {
-  return (
-    document.documentElement.dataset.theme ||
-    (themeMedia.matches ? "dark" : "light")
-  );
+const zh = document.documentElement.lang === "zh-CN";
+const graph = document.querySelector(".network");
+if (graph) drawNetwork(graph);
+const theme = document.querySelector(".theme");
+const root = document.documentElement;
+const media = window.matchMedia("(prefers-color-scheme: dark)");
+function applyTheme(value) {
+  root.dataset.theme = value;
+  theme.setAttribute("aria-pressed", String(value === "dark"));
 }
-
-function updateThemeButton() {
-  if (!themeButton) return;
-  const nextTheme = currentTheme() === "dark" ? "light" : "dark";
-  themeButton.textContent =
-    nextTheme === "dark" ? "Dark mode" : "Light mode";
-  themeButton.setAttribute(
-    "aria-label",
-    `Switch to ${nextTheme} color theme`,
-  );
-}
-
-themeButton?.addEventListener("click", () => {
-  const nextTheme = currentTheme() === "dark" ? "light" : "dark";
-  document.documentElement.dataset.theme = nextTheme;
+function systemTheme() {
   try {
-    localStorage.setItem("ggraphdb-theme", nextTheme);
+    if (localStorage.getItem("ggraphdb-theme")) return;
   } catch {}
-  updateThemeButton();
-});
-
-themeMedia.addEventListener("change", () => {
-  if (!document.documentElement.dataset.theme) {
-    updateThemeButton();
-  }
-});
-
-updateThemeButton();
-
-const navToggle = document.querySelector(".nav-toggle");
-const primaryNav = document.querySelector(".primary-nav");
-
-function closeNavigation() {
-  navToggle?.setAttribute("aria-expanded", "false");
-  if (navToggle) navToggle.textContent = "Menu";
-  primaryNav?.removeAttribute("data-open");
+  applyTheme(media.matches ? "dark" : "light");
 }
-
-navToggle?.addEventListener("click", () => {
-  const expanded = navToggle.getAttribute("aria-expanded") === "true";
-  navToggle.setAttribute("aria-expanded", String(!expanded));
-  navToggle.textContent = expanded ? "Menu" : "Close";
-  primaryNav?.toggleAttribute("data-open", !expanded);
-});
-
-primaryNav?.querySelectorAll("a").forEach((link) => {
-  link.addEventListener("click", closeNavigation);
-});
-
-document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") closeNavigation();
-});
-
-const codeOutput = document.querySelector("[data-code-output]");
-const codeTabs = document.querySelectorAll("[data-code-tab]");
-
-function selectCodeExample(name) {
-  if (!codeOutput || !queryExamples[name]) return;
-  codeOutput.textContent = queryExamples[name];
-  codeTabs.forEach((tab) => {
-    tab.setAttribute(
-      "aria-selected",
-      String(tab.dataset.codeTab === name),
-    );
-  });
-}
-
-codeTabs.forEach((tab) => {
-  tab.addEventListener("click", () => {
-    selectCodeExample(tab.dataset.codeTab);
-    document.querySelector("[data-copy-status]").textContent = "";
-  });
-});
-
-selectCodeExample("graphql");
-
-async function copyText(text, button, statusNode) {
-  const originalLabel = button.textContent;
+if (root.dataset.theme) applyTheme(root.dataset.theme);
+else systemTheme();
+media.addEventListener("change", systemTheme);
+theme.addEventListener("click", () => {
+  applyTheme(root.dataset.theme === "dark" ? "light" : "dark");
   try {
-    await navigator.clipboard.writeText(text);
-    button.textContent = "Copied";
-    statusNode.textContent = "Copied to clipboard.";
-  } catch {
-    button.textContent = "Copy failed";
-    statusNode.textContent = "Clipboard access was unavailable. Select the text manually.";
+    localStorage.setItem("ggraphdb-theme", root.dataset.theme);
+  } catch {}
+});
+
+function closeMenus() {
+  document.querySelectorAll("[aria-expanded=true]").forEach((button) => {
+    button.setAttribute("aria-expanded", "false");
+    document.getElementById(button.getAttribute("aria-controls")).classList.remove("open");
+  });
+}
+document.addEventListener("click", (event) => {
+  const button = event.target.closest("button[aria-expanded]");
+  const wasOpen = button?.getAttribute("aria-expanded") === "true";
+  if (event.target.closest(".sidebar summary")) return;
+  closeMenus();
+  if (button && !wasOpen) {
+    button.setAttribute("aria-expanded", "true");
+    document.getElementById(button.getAttribute("aria-controls")).classList.add("open");
   }
-
-  window.setTimeout(() => {
-    button.textContent = originalLabel;
-    statusNode.textContent = "";
-  }, 1800);
-}
-
-const copyCodeButton = document.querySelector("[data-copy-code]");
-const copyCodeStatus = document.querySelector("[data-copy-status]");
-
-copyCodeButton?.addEventListener("click", () => {
-  copyText(codeOutput?.textContent || "", copyCodeButton, copyCodeStatus);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeMenus();
 });
 
-const copyCommandButton = document.querySelector("[data-copy-command]");
-const commandOutput = document.querySelector("[data-command]");
-const commandStatus = document.querySelector("[data-command-status]");
+const tabs = document.querySelectorAll(".query-options button");
+tabs.forEach((tab) =>
+  tab.addEventListener("click", () => {
+    tabs.forEach((button) => {
+      button.setAttribute("aria-pressed", String(button === tab));
+      document.getElementById(button.getAttribute("aria-controls")).hidden = button !== tab;
+    });
+  }),
+);
 
-copyCommandButton?.addEventListener("click", () => {
-  copyText(
-    commandOutput?.textContent || "",
-    copyCommandButton,
-    commandStatus,
-  );
+const notice = document.createElement("div");
+notice.setAttribute("role", "status");
+document.body.append(notice);
+let timeout;
+document.addEventListener("click", async (e) => {
+  const button = e.target.closest(".copy");
+  if (!button) return;
+  const code = button.closest(".workbench,.code-block").querySelector("pre:not([hidden] *) code");
+  try {
+    await navigator.clipboard.writeText(code.textContent);
+    button.classList.add("copied");
+    setTimeout(() => button.classList.remove("copied"), 1800);
+    notice.textContent = zh ? "已复制代码" : "Code copied";
+  } catch {
+    window.getSelection().selectAllChildren(code);
+    notice.textContent = zh ? "已选中代码，请手动复制" : "Code selected. Copy it manually.";
+  }
+  notice.className = "notice";
+  clearTimeout(timeout);
+  timeout = setTimeout(() => {
+    notice.textContent = "";
+    notice.className = "";
+  }, 2000);
 });
 
-const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
-const revealItems = document.querySelectorAll(".reveal");
-
-if (reducedMotion.matches || !("IntersectionObserver" in window)) {
-  revealItems.forEach((item) => item.classList.add("is-visible"));
-} else {
-  const revealObserver = new IntersectionObserver(
-    (entries) => {
-      entries.forEach((entry) => {
-        if (!entry.isIntersecting) return;
-        entry.target.classList.add("is-visible");
-        revealObserver.unobserve(entry.target);
-      });
-    },
-    { threshold: 0.16 },
-  );
-
-  revealItems.forEach((item) => revealObserver.observe(item));
-}
-
-document.querySelector("[data-year]").textContent =
-  new Date().getFullYear();
+if (document.querySelector(".finder")) setupDocs(zh);
