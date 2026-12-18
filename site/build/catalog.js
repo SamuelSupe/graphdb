@@ -129,7 +129,7 @@ export function catalog(edition) {
     let label = (zh ? group?.cn : group?.en) || md.split("\n")[0].replace(/^#\s+/, "");
     if (archive) label = archive + " · " + label;
     const path =
-      edition.help(zh) +
+      edition.docsRoot(zh) +
       (archive ? "archive/" + archive + "/" : "") +
       id.replace(/README$/, "index-guide") +
       "/";

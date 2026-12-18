@@ -1,17 +1,25 @@
 # GGraphDB website and help center
 
-The Pages workflow publishes both editions from `main`. The original URLs
-stay on the 2.x local-disk edition. The 3.x edition uses object storage.
+The Pages workflow publishes both editions from `main`. The unversioned
+website and help center open the 3.x object-storage edition in both languages.
+These entry points contain the full page and work without JavaScript.
 
-| Edition | English | Simplified Chinese |
+| Entry point | English | Simplified Chinese |
 | --- | --- | --- |
-| 2.x | [/graphdb/](https://samuelsupe.github.io/graphdb/) | [/graphdb/zh/](https://samuelsupe.github.io/graphdb/zh/) |
+| Default (3.x) | [/graphdb/](https://samuelsupe.github.io/graphdb/) | [/graphdb/zh/](https://samuelsupe.github.io/graphdb/zh/) |
 | 3.x | [/graphdb/v3/](https://samuelsupe.github.io/graphdb/v3/) | [/graphdb/v3/zh/](https://samuelsupe.github.io/graphdb/v3/zh/) |
+| 2.x | [/graphdb/v2/](https://samuelsupe.github.io/graphdb/v2/) | [/graphdb/v2/zh/](https://samuelsupe.github.io/graphdb/v2/zh/) |
 
-Append `docs/` to any URL for its help center. Each edition and language has
-a separate search index. The version switch keeps the language, article and
-shared heading when possible. A document unique to one edition links to the
-other edition's help directory.
+Append `docs/` to any URL above for its help directory. The 2.x directory
+at `/graphdb/v2/docs/` links to articles at their original addresses, such
+as `/graphdb/docs/user/quickstart/`. Chinese articles retain `/graphdb/zh/docs/`.
+Existing anchors, archives, search indexes and OpenAPI URLs follow the same
+rule. Keep `help` (the directory) separate from `docsRoot` (articles and assets)
+in `build/editions.js`.
+
+Each edition and language has a separate search index. The version switch
+keeps the language, article and shared heading when possible. A document
+unique to one edition links to the other edition's help directory.
 
 ## Local preview
 

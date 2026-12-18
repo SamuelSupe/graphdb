@@ -53,8 +53,8 @@ export function header(page) {
   const nav = docs
     ? [
         [help(zh), t("Docs", "帮助中心")],
-        [help(zh) + "user/quickstart/", t("Quick start", "快速开始")],
-        [help(zh) + "user/api-map/", t("API reference", "API 参考")],
+        [edition.docsRoot(zh) + "user/quickstart/", t("Quick start", "快速开始")],
+        [edition.docsRoot(zh) + "user/api-map/", t("API reference", "API 参考")],
         [home(zh), t("Website", "官网")],
       ]
     : [
@@ -93,7 +93,7 @@ export function footer(zh, edition) {
     <div class="links">
       <a href="${help(zh)}">${zh ? "帮助中心" : "Documentation"}</a>
       <a href="${target.home(zh)}">${target.major} ${target.name(zh)}</a>
-      <a href="${help(zh)}release-notes/">${zh ? "版本记录" : "Releases"}</a>
+      <a href="${edition.docsRoot(zh)}release-notes/">${zh ? "版本记录" : "Releases"}</a>
       <a href="${repo}">GitHub</a>
       <a href="${base}license.txt">Apache 2.0</a>
     </div></div></footer>`;

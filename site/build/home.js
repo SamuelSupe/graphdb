@@ -73,7 +73,7 @@ export function landing(zh, edition) {
   const { home, help, version } = edition;
   const cloud = edition === object;
   const t = (en, cn) => (zh ? cn : en);
-  const doc = help(zh);
+  const doc = edition.docsRoot(zh);
   const features = cloud
     ? [
         [
@@ -172,7 +172,7 @@ export function landing(zh, edition) {
             "Run three replicas with independent disks. A majority commits writes and elects a new leader after a failure.",
             "三个副本各自使用独立磁盘。写入经多数派确认，主节点故障后由集群重新选主。",
           ),
-          help(true) + "raft-ha/",
+          edition.docsRoot(true) + "raft-ha/",
         ],
         [
           t("Tenant sharding", "租户分片"),
@@ -180,7 +180,7 @@ export function landing(zh, edition) {
             "Distribute whole tenants across Raft groups and route requests by tenant ID.",
             "将不同租户分配到多个 Raft 组，由路由服务按租户 ID 转发请求。",
           ),
-          help(true) + "sharding/",
+          edition.docsRoot(true) + "sharding/",
         ],
       ];
   const title = cloud
@@ -212,7 +212,7 @@ docker compose up -d --build`;
             <p>${description}</p>
             <div class="actions">
               <a class="btn primary" href="#quick-start">${t("Get started", "快速开始")} ${icon("arrow-right")}</a>
-              <a class="btn secondary" href="${doc}">${icon("book-open")} ${t("Read the docs", "阅读文档")}</a>
+              <a class="btn secondary" href="${help(zh)}">${icon("book-open")} ${t("Read the docs", "阅读文档")}</a>
             </div>
             <a class="release" href="${doc}release-notes/">${icon("git-branch")} v${version} <span>·</span> ${edition.name(zh)} <span>·</span> ${t("Release notes", "发行说明")} ${icon("arrow-right")}</a>
           </div>

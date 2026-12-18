@@ -7,7 +7,7 @@ function directory(zh, groups, edition) {
   const { help, version } = edition;
   const target = other(edition);
   const t = (en, cn) => (zh ? cn : en);
-  const root = help(zh);
+  const root = edition.docsRoot(zh);
   const starts = [
     [
       "rocket",
@@ -78,7 +78,7 @@ function directory(zh, groups, edition) {
               ({ name, items, symbol }) => `<div class="shelf">
             <h2>${icon(symbol)}${name}</h2>
             <ul>${items.map((item) => `<li><a href="${item.path}">${escape(item.label)}</a></li>`).join("")}
-            ${symbol === "braces" ? `<li><a href="${help(false)}openapi.yaml">OpenAPI YAML ${icon("download")}</a></li>` : ""}
+            ${symbol === "braces" ? `<li><a href="${edition.docsRoot(false)}openapi.yaml">OpenAPI YAML ${icon("download")}</a></li>` : ""}
             </ul>
           </div>`,
             )
@@ -91,7 +91,7 @@ function directory(zh, groups, edition) {
 
 export function searchDialog(zh, edition) {
   const prompt = zh ? "搜索文档、命令或 API" : "Search docs, commands or APIs";
-  return `<dialog class="finder" data-index="${edition.help(zh)}search.json" aria-label="${prompt}">
+  return `<dialog class="finder" data-index="${edition.docsRoot(zh)}search.json" aria-label="${prompt}">
     <div class="search-form">${icon("search")}<input autofocus spellcheck="false" autocomplete="off" type="search" placeholder="${prompt}" aria-label="${prompt}">
       <button class="icon-button" aria-label="${zh ? "关闭" : "Close"}">${icon("x")}</button></div>
     <div class="results" aria-live="polite"></div>
@@ -167,7 +167,7 @@ export function documentation(pages, assets) {
   for (const [edition, { byPath, groups }] of catalogs) {
     for (const article of byPath.values())
       if (article.archive) renderArticle(article, catalogs, assets);
-    const { help } = edition;
+    const { help, docsRoot } = edition;
     for (const zh of [false, true]) {
       const sections = groups
         .map(({ symbol, names, items }) => ({
@@ -179,10 +179,10 @@ export function documentation(pages, assets) {
       const order = sections.flatMap((section) => section.items);
       pages.set(help(zh), directory(zh, sections, edition));
       const index = order.map(({ path, label, sections }) => ({ path, label, sections }));
-      assets.set(help(zh) + "search.json", JSON.stringify(index));
+      assets.set(docsRoot(zh) + "search.json", JSON.stringify(index));
       for (const article of byPath.values()) {
         if (article.zh !== zh) continue;
-        const counterpart = byPath.get(article.path.replace(help(zh), help(!zh)));
+        const counterpart = byPath.get(article.path.replace(docsRoot(zh), docsRoot(!zh)));
         pages.set(article.path, reader(article, sections, order, counterpart));
       }
     }

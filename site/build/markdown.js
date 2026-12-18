@@ -1,7 +1,7 @@
 import path from "node:path";
 import GithubSlugger from "github-slugger";
 import { renderMermaidSVG } from "beautiful-mermaid";
-import { local, object, snapshot, repo } from "./editions.js";
+import { entry, local, object, origin, snapshot, repo } from "./editions.js";
 import { escape, copyButton, highlight, markdown as md } from "./shared.js";
 
 const rules = md.renderer.rules;
@@ -19,6 +19,12 @@ function resolveLink(href, { article, catalogs, assets }) {
   const [url, hash] = href.split("#");
   if (!url) return href;
   let { edition, archive, zh } = article;
+  // Absolute homepage links in published READMEs should stay in this edition.
+  for (const language of [false, true]) {
+    const home = origin + entry(language);
+    if (url === home) return edition.home(language) + (hash ? "#" + hash : "");
+    if (url === home + "docs/") return edition.help(language) + (hash ? "#" + hash : "");
+  }
   let file;
   const github = url.match(
     /^https:\/\/github\.com\/SamuelSupe\/graphdb\/(?:blob|tree)\/([^/]+)\/(.+)$/i,
@@ -51,7 +57,7 @@ function resolveLink(href, { article, catalogs, assets }) {
   if (file === "scripts/invariants/") return repo + "/tree/" + edition.ref + "/" + file;
   if (file.endsWith("/")) file += "README.md";
   if (file === "docs/openapi.yaml" && !archive)
-    return edition.help(false) + "openapi.yaml" + suffix;
+    return edition.docsRoot(false) + "openapi.yaml" + suffix;
   if (!archive) {
     const translated =
       zh &&
@@ -62,7 +68,7 @@ function resolveLink(href, { article, catalogs, assets }) {
   }
   if (archive && file.endsWith(".md")) return historical(archive, file).path + suffix;
   if (/\.(json|ya?ml|example|sh|toml|txt)$/.test(file) || file === "LICENSE") {
-    const url = edition.help(false) + "files/" + (archive ? archive + "/" : "") + file;
+    const url = edition.docsRoot(false) + "files/" + (archive ? archive + "/" : "") + file;
     if (!assets.has(url)) assets.set(url, archive ? snapshot(archive, file) : edition.read(file));
     return url + suffix;
   }

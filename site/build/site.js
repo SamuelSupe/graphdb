@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { landing } from "./home.js";
 import { documentation, searchDialog } from "./docs.js";
 import { escape, header, footer } from "./shared.js";
-import { base, editions, local, other } from "./editions.js";
+import { base, editions, entry, local, object, origin, other } from "./editions.js";
 
 export function createSite() {
   const pages = new Map();
@@ -17,24 +17,36 @@ export function createSite() {
   assets.set(base + "license.txt", local.read("LICENSE"));
   for (const edition of editions) {
     for (const zh of [false, true]) pages.set(edition.home(zh), landing(zh, edition));
-    assets.set(edition.help(false) + "openapi.yaml", edition.read("docs/openapi.yaml"));
+    assets.set(edition.docsRoot(false) + "openapi.yaml", edition.read("docs/openapi.yaml"));
   }
   documentation(pages, assets);
   for (const [path, page] of pages) {
     const { edition, zh } = page;
     const target = other(edition);
-    const peer = path.replace(edition.home(zh), target.home(zh));
+    const peer = page.article
+      ? path.replace(edition.docsRoot(zh), target.docsRoot(zh))
+      : page.docs
+        ? target.help(zh)
+        : target.home(zh);
     page.otherPath = pages.has(peer) ? peer : target.help(zh);
     page.commonIds = page.docs
       ? (page.ids || []).filter((id) => pages.get(peer)?.ids?.includes(id))
       : ["top", "capabilities", "architecture", "queries", "quick-start"];
+  }
+  // Render the actual 3.x pages at the four public entry points. Bookmarked
+  // articles beneath the old directory URLs keep their original edition.
+  for (const zh of [false, true]) {
+    for (const suffix of ["", "docs/"]) {
+      const canonical = object.home(zh) + suffix;
+      pages.set(entry(zh) + suffix, { ...pages.get(canonical), canonical });
+    }
   }
   return { pages, assets };
 }
 
 export function render(template, path, page) {
   const { zh, title, description, docs, article, edition, body } = page;
-  const origin = "https://samuelsupe.github.io";
+  const canonical = origin + (page.canonical || path);
   return template
     .replace('lang="en"', zh ? 'lang="zh-CN"' : 'lang="en"')
     .replace(
@@ -44,8 +56,8 @@ export function render(template, path, page) {
     <meta name="description" content="${escape(description)}">
     <meta property="og:title" content="${escape(title)}">
     <meta property="og:description" content="${escape(description)}">
-    <meta property="og:url" content="${origin + path}">
-    <link rel="canonical" href="${origin + path}">`,
+    <meta property="og:url" content="${canonical}">
+    <link rel="canonical" href="${canonical}">`,
     )
     .replace(
       "<!--content-->",
