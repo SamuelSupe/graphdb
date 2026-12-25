@@ -386,28 +386,30 @@ func (c *Cluster) replicateRestore(ctx context.Context, task storage.Task, input
 	previous, err := c.App.Files.Get(ctx, prefix+"manifest.json")
 	c.App.mu.RUnlock()
 	var persisted restoreManifest
+	var permanentErr error
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		return err
+	}
 	if err == nil && (json.Unmarshal(previous, &persisted) != nil || persisted != manifest) {
-		err = fmt.Errorf("restore input changed during transfer")
+		permanentErr = fmt.Errorf("restore input changed during transfer")
 	} else if errors.Is(err, storage.ErrNotFound) {
-		err = nil
 		// Walk the directory outside App.mu.RLock so Raft applyLoop is not
 		// stalled behind a full-store scan; FileStore's own ioGate coordinates IO.
 		objects, listErr := c.App.Files.List(ctx, "")
 		if listErr != nil {
-			err = listErr
-		} else {
-			// Leave room for tar headers, padding and the staged part manifest.
-			total := manifest.Bytes + ((manifest.Bytes+restoreChunkBytes-1)/restoreChunkBytes)*1024 + 4096
-			for _, object := range objects {
-				total += object.Size + 1024
-			}
-			if total > maxSnapshotBytes {
-				err = fmt.Errorf("restore staging exceeds snapshot byte budget; increase GRAPHDB_RAFT_MAX_SNAPSHOT_BYTES on every replica")
-			}
+			return listErr
+		}
+		// Leave room for tar headers, padding and the staged part manifest.
+		total := manifest.Bytes + ((manifest.Bytes+restoreChunkBytes-1)/restoreChunkBytes)*1024 + 4096
+		for _, object := range objects {
+			total += object.Size + 1024
+		}
+		if total > maxSnapshotBytes {
+			permanentErr = fmt.Errorf("restore staging exceeds snapshot byte budget; increase GRAPHDB_RAFT_MAX_SNAPSHOT_BYTES on every replica")
 		}
 	}
-	if err != nil {
-		message := err.Error()
+	if permanentErr != nil {
+		message := permanentErr.Error()
 		cmd, err := newCommand("task")
 		if err != nil {
 			return err

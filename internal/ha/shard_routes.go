@@ -337,6 +337,11 @@ func (a *Application) checkCloneOwnership(ctx context.Context, body []byte, raw 
 	if err != nil || json.Unmarshal(body, &request) != nil || storage.ValidateTenantID(request.Target) != nil {
 		return fmt.Errorf("%w: clone target must be assigned through the router", storage.ErrConflict)
 	}
+	if _, err := a.graphDescriptorLocked(ctx, request.Target); err == nil {
+		return fmt.Errorf("%w: clone target uses partitioned graph commands", storage.ErrConflict)
+	} else if !errors.Is(err, storage.ErrNotFound) {
+		return err
+	}
 	valid, err := a.checkOwnership(ctx, request.Target, epoch)
 	if err != nil {
 		return err

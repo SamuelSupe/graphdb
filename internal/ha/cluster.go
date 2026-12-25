@@ -402,7 +402,7 @@ func (c *Cluster) ServeRoute(w http.ResponseWriter, r *http.Request, mutation, r
 	var expectedGeneration int64
 	if raw := r.Header.Get("X-GraphDB-Read-Generation"); raw != "" {
 		parsed, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || parsed <= 0 || tenant == "" {
+		if err != nil || parsed <= 0 || storage.ValidateTenantID(tenant) != nil {
 			http.Error(w, "invalid tenant read generation", http.StatusBadRequest)
 			return
 		}
@@ -513,6 +513,10 @@ func (c *Cluster) serveRead(ctx context.Context, w http.ResponseWriter, r *http.
 		}
 	}
 	if tenant != "" {
+		if err := storage.ValidateTenantID(tenant); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		generation, err := c.App.Store.ReplicationTenantGeneration(ctx, tenant)
 		if err != nil {
 			c.writeError(w, err)

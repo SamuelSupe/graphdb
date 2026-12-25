@@ -103,6 +103,10 @@ func (a *Application) trackTenantReceipt(tenant, key string) {
 
 func (a *Application) untrackTenantReceipt(key string) {
 	a.pendingDirty = true
+	a.evictTenantReceipt(key)
+}
+
+func (a *Application) evictTenantReceipt(key string) {
 	a.tenantReceiptsMu.Lock()
 	defer a.tenantReceiptsMu.Unlock()
 	if a.tenantReceipts == nil {
@@ -235,7 +239,7 @@ func (a *Application) visitTenantIngestReceipts(ctx context.Context, tenant stri
 	for _, key := range keys {
 		record, size, err := loadAcceptanceWithSize(ctx, a.Store.Objects, key)
 		if errors.Is(err, storage.ErrNotFound) {
-			a.untrackTenantReceipt(key)
+			a.evictTenantReceipt(key)
 			continue
 		}
 		if err != nil {

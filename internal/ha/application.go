@@ -592,8 +592,22 @@ func (a *Application) applyCommand(applyCtx context.Context, index uint64, cmd c
 		}
 	}
 	if cmd.ExpectedGeneration > 0 && cmd.Kind != "partition_accept" && cmd.Kind != "partition_ingest_complete" {
+		if err := storage.ValidateTenantID(cmd.Tenant); err != nil {
+			response, encodeErr := resultJSON(http.StatusBadRequest, map[string]any{"code": "bad_request", "error": err.Error()})
+			if encodeErr != nil {
+				return nil, encodeErr
+			}
+			return nil, &storage.ReplicationRejectedError{Response: response}
+		}
 		generation, err := a.Store.ReplicationTenantGeneration(applyCtx, cmd.Tenant)
 		if err != nil {
+			if errors.Is(err, storage.ErrInvalidArgument) {
+				response, encodeErr := resultJSON(http.StatusBadRequest, map[string]any{"code": "bad_request", "error": err.Error()})
+				if encodeErr != nil {
+					return nil, encodeErr
+				}
+				return nil, &storage.ReplicationRejectedError{Response: response}
+			}
 			return nil, err
 		}
 		if generation != cmd.ExpectedGeneration {
@@ -806,7 +820,7 @@ func (a *Application) applyCommand(applyCtx context.Context, index uint64, cmd c
 				return nil, err
 			}
 		}
-		if cmd.Tenant != "" && writer.Code < 400 {
+		if cmd.Tenant != "" && writer.Code < 400 && storage.ValidateTenantID(cmd.Tenant) == nil {
 			generation, err := a.Store.ReplicationTenantGeneration(applyCtx, cmd.Tenant)
 			if err != nil {
 				return nil, err

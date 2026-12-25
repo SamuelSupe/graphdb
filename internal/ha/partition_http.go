@@ -64,6 +64,14 @@ func (c *Cluster) servePartitionedGraph(w http.ResponseWriter, r *http.Request, 
 		return true
 	}
 	if r.Method == http.MethodGet && r.URL.Path == "/v1/tenants/"+tenant {
+		if storage.EnforceTenantScope(r.Context()) {
+			scope := r.Header.Get("X-Tenant-ID")
+			if (scope == "" && c.requireTenantScope && !storage.IsAdminAuthorized(r.Context())) || (scope != "" && scope != tenant) {
+				data, _ := resultJSON(http.StatusForbidden, map[string]any{"code": "operation_disabled", "error": "tenant scope does not authorize the requested tenant"})
+				writeResult(w, data)
+				return true
+			}
+		}
 		if raw := r.Header.Get("X-GraphDB-Read-Generation"); raw != "" {
 			generation, err := strconv.ParseInt(raw, 10, 64)
 			if err != nil || generation != g.Generation {

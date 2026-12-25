@@ -108,13 +108,13 @@ func (a *Application) applyFragmentBatch(ctx context.Context, cmd command, decod
 		}
 	}
 	if err := partition.ValidateFragmentBatch(actions); err != nil {
-		return resultJSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return resultJSON(http.StatusBadRequest, map[string]any{"code": "bad_request", "error": err.Error()})
 	}
 	if a.Catalog || a.ShardID == "" || actions[0].Tenant != cmd.Tenant {
-		return resultJSON(http.StatusConflict, map[string]string{"error": "fragment batch requires a matching data-group tenant"})
+		return resultJSON(http.StatusConflict, map[string]any{"code": "graph_conflict", "error": "fragment batch requires a matching data-group tenant"})
 	}
 	if storage.ValidateTenantID(cmd.Tenant) != nil || actions[0].Generation <= 0 {
-		return resultJSON(http.StatusBadRequest, map[string]string{"error": "invalid fragment batch scope"})
+		return resultJSON(http.StatusBadRequest, map[string]any{"code": "bad_request", "error": "invalid fragment batch scope"})
 	}
 	operation := actions[0].Operation
 	metric := "partition_fragment_" + operation
@@ -170,7 +170,7 @@ func (a *Application) applyFragmentBatch(ctx context.Context, cmd command, decod
 	}
 	if rejected != nil {
 		status, code := partitionErrorStatus(rejected)
-		response, err := resultJSON(status, map[string]string{"code": code, "error": rejected.Error()})
+		response, err := resultJSON(status, map[string]any{"code": code, "error": rejected.Error(), "retryable": status == 503 || status == 429 || code == "graph_layout_changed" || code == "graph_input_expired"})
 		if err != nil {
 			return nil, fmt.Errorf("encode fragment rejection: %w", err)
 		}

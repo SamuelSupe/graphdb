@@ -27,6 +27,12 @@ func (b *bufferedFragment) UnwrapObjectStore() storage.ObjectStore {
 	return b.FileStore
 }
 
+// JournalReplicatedObjects is deferred until flushBufferedFragments runs once
+// every fragment in the batch has validated without rejection.
+func (*bufferedFragment) JournalReplicatedObjects(context.Context, []string) error {
+	return nil
+}
+
 func (b *bufferedFragment) Get(ctx context.Context, key string) ([]byte, error) {
 	if data, ok := b.writes[key]; ok {
 		if data == nil {

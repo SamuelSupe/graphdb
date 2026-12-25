@@ -130,8 +130,8 @@ func (c *Cluster) scheduleHAMaintenanceOnce(ctx context.Context, now time.Time, 
 		)
 		c.App.mu.RLock()
 		if c.config.ShardID != "" {
-			if _, gErr := c.App.partitionStore().GetGraph(ctx, tenant); gErr == nil {
-				skip = true // Partitioned graphs have their own GC/compaction coordinator.
+			if _, gErr := c.App.partitionStore().GetGraph(ctx, tenant); !errors.Is(gErr, storage.ErrNotFound) {
+				skip = true // Partitioned graphs have their own GC/compaction coordinator (and fail closed on descriptor errors).
 			} else if owner, oErr := c.App.ownership(ctx, tenant); oErr != nil || owner.Epoch == 0 || owner.State != "active" {
 				skip = true
 			} else {
@@ -198,16 +198,20 @@ func (c *Cluster) scheduleHAMaintenanceOnce(ctx context.Context, now time.Time, 
 				if cfg.Maintenance.KeepSnapshots != nil && *cfg.Maintenance.KeepSnapshots >= 1 {
 					keepSnapshots = *cfg.Maintenance.KeepSnapshots
 				}
+				cleanupIndexOrphans := true
+				if cfg.Maintenance.CleanupIndexOrphans != nil {
+					cleanupIndexOrphans = *cfg.Maintenance.CleanupIndexOrphans
+				}
 				params := map[string]any{
 					"keep_snapshots":        keepSnapshots,
-					"cleanup_index_orphans": true,
+					"cleanup_index_orphans": cleanupIndexOrphans,
 					"max_deletes":           4096,
 				}
 				if cfg.Maintenance.IngestReceiptMaxAgeSeconds != nil && *cfg.Maintenance.IngestReceiptMaxAgeSeconds > 0 {
 					params["ingest_receipt_max_age_seconds"] = *cfg.Maintenance.IngestReceiptMaxAgeSeconds
 				}
 				if cfg.Maintenance.DeadLetterMaxAgeSeconds != nil && *cfg.Maintenance.DeadLetterMaxAgeSeconds > 0 {
-					params["dead_letter_max_age_seconds"] = *cfg.Maintenance.DeadLetterMaxAgeSeconds
+					params["deadletter_max_age_seconds"] = *cfg.Maintenance.DeadLetterMaxAgeSeconds
 				}
 				if cfg.Maintenance.TaskMaxAgeSeconds != nil && *cfg.Maintenance.TaskMaxAgeSeconds > 0 {
 					params["task_max_age_seconds"] = *cfg.Maintenance.TaskMaxAgeSeconds

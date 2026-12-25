@@ -547,13 +547,17 @@ func (c *Cluster) batchStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range segments {
 		decoded, err := url.PathUnescape(segments[i])
-		if err != nil {
+		if err != nil || decoded == "" {
 			http.Error(w, "invalid ingest status path", http.StatusBadRequest)
 			return
 		}
 		segments[i] = decoded
 	}
 	tenant := r.Header.Get("X-Tenant-ID")
+	if err := storage.ValidateTenantID(tenant); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	c.App.mu.RLock()
 	generation, err := c.App.Store.ReplicationTenantGeneration(r.Context(), tenant)
 	sourceGeneration := generation
