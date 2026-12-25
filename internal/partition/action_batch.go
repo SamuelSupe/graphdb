@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 	"golang.org/x/sync/errgroup"
@@ -25,7 +24,7 @@ type batchActor interface {
 }
 
 func estimateJSONStringBytes(s string) int {
-	return len(s) + 5*strings.Count(s, "\x00")
+	return jsonStringEscapedBytes(s)
 }
 
 func estimateBase64Bytes(n int) int {
@@ -124,7 +123,7 @@ func ValidateFragmentBatch(actions []Action) error {
 	var seen [256]bool
 	for _, a := range actions {
 		if a.Operation != first.Operation || a.Tenant != first.Tenant || a.Generation != first.Generation ||
-			a.Txn != first.Txn || a.Sequence != first.Sequence || a.Purpose != first.Purpose || seen[a.Partition] {
+			a.Txn != first.Txn || a.Sequence != first.Sequence || a.GCSequence != first.GCSequence || a.Purpose != first.Purpose || seen[a.Partition] {
 			return invalid("fragment batch crosses a transaction or repeats a partition")
 		}
 		seen[a.Partition] = true

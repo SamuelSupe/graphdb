@@ -12,6 +12,7 @@ import (
 
 type DataGC struct {
 	RecoverySequence uint64   `json:"recovery_sequence,omitempty"`
+	Sequence         uint64   `json:"sequence,omitempty"`
 	ID               string   `json:"id"`
 	Phase            string   `json:"phase"`
 	Stack            []Root   `json:"stack,omitempty"`
@@ -113,7 +114,14 @@ func (s Store) applyDataGCState(ctx context.Context, a Action, state DataState) 
 		return nil, conflict("partition GC ownership changed")
 	}
 	if state.LastGC == a.Txn && state.GC == nil {
+		if a.GCSequence > state.LastGCSequence {
+			state.LastGCSequence = a.GCSequence
+			return state, s.save(ctx, s.dataKey(a.Tenant, a.Generation, a.Partition), state)
+		}
 		return state, nil
+	}
+	if a.GCSequence > 0 && state.LastGCSequence > 0 && (a.GCSequence < state.LastGCSequence || a.GCSequence == state.LastGCSequence && state.LastGC != a.Txn) {
+		return nil, conflict("partition GC sequence is stale")
 	}
 	if a.GCSweep != nil {
 		if a.Revision < PlannedGCRevision || a.Operation != "data_gc_step" || a.Purpose == "cancel" {
@@ -142,11 +150,14 @@ func (s Store) applyDataGCState(ctx context.Context, a Action, state DataState) 
 		if state.Prepared != nil && state.Prepared.Root != state.Root {
 			roots = append(roots, state.Prepared.Root)
 		}
-		state.GC = &DataGC{ID: a.Txn, Phase: "mark", Stack: roots, Buffered: a.Revision >= BufferedGCRevision, RecoverySequence: a.Sequence}
+		state.GC = &DataGC{ID: a.Txn, Sequence: a.GCSequence, Phase: "mark", Stack: roots, Buffered: a.Revision >= BufferedGCRevision, RecoverySequence: a.Sequence}
 	} else {
 		if a.Operation == "data_gc_step" && a.Purpose == "cancel" {
 			if state.GC == nil {
 				state.LastGC = a.Txn
+				if a.GCSequence > state.LastGCSequence {
+					state.LastGCSequence = a.GCSequence
+				}
 				state.LastGCRecovery = a.Sequence != 0
 				return state, s.save(ctx, s.dataKey(a.Tenant, a.Generation, a.Partition), state)
 			}
@@ -286,6 +297,9 @@ func (s Store) applyDataGCState(ctx context.Context, a Action, state DataState) 
 			}
 			if len(objects) == 0 || gc.Buffered && next == "" {
 				state.LastGC = gc.ID
+				if gc.Sequence > state.LastGCSequence {
+					state.LastGCSequence = gc.Sequence
+				}
 				state.LastGCRecovery = gc.RecoverySequence != 0
 				state.GC = nil
 			}

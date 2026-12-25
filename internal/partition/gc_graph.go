@@ -15,6 +15,7 @@ import (
 
 type GraphGC struct {
 	RecoverySequence uint64    `json:"recovery_sequence,omitempty"`
+	Sequence         uint64    `json:"sequence,omitempty"`
 	FenceAt          time.Time `json:"fence_at,omitempty"`
 	Error            string    `json:"error,omitempty"`
 	ID               string    `json:"id"`
@@ -61,7 +62,8 @@ func (s Store) applyGraphGC(ctx context.Context, g Graph, a Action) (any, error)
 			return nil, conflict("graph is not ready for GC")
 		}
 		if g.GC == nil {
-			g.GC = &GraphGC{ID: a.Txn, BaseVersion: g.Version, Phase: "collect", ReclaimInputs: a.Revision >= InputGCRevision}
+			g.GCSequence++
+			g.GC = &GraphGC{ID: a.Txn, Sequence: g.GCSequence, BaseVersion: g.Version, Phase: "collect", ReclaimInputs: a.Revision >= InputGCRevision}
 		}
 		g.GC.RecoverySequence = a.Sequence
 		if a.Revision == 0 {

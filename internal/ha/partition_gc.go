@@ -123,7 +123,7 @@ func (c *Cluster) advancePartitionGC(ctx context.Context, g partition.Graph) (er
 		return nil
 	}
 	remote := sharding.GraphRemote{Client: c.shards}
-	base := partition.Action{Tenant: g.Tenant, Generation: g.Generation, Txn: g.GC.ID}
+	base := partition.Action{Tenant: g.Tenant, Generation: g.Generation, Txn: g.GC.ID, GCSequence: g.GC.Sequence}
 	if g.GC.Phase == "starting" && !g.GC.FenceAt.IsZero() {
 		defer func() {
 			if err == nil || errors.Is(ctx.Err(), context.Canceled) || time.Since(g.GC.FenceAt) < 30*time.Second {

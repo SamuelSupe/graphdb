@@ -128,6 +128,9 @@ func (s Store) createPin(ctx context.Context, g Graph, a Action) (PinnedView, er
 	}
 	pin.ExpiresAt = a.At.Add(CursorLifetime)
 	pin.KeepUntil = pin.ExpiresAt.Add(MaxQueryLifetime)
+	if !pin.KeepUntil.After(cutoff) {
+		return PinnedView{}, invalid("graph cursor expired")
+	}
 	updateGraph := shared && g.Version == pin.Version
 	if updateGraph {
 		g.ReadLease = &pin

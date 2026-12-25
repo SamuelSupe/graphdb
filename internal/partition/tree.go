@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 )
@@ -88,6 +89,30 @@ func validDigest(s string) bool {
 }
 
 func (t Tree) pageKey(hash string) string { return t.Prefix + "/" + hash[:2] + "/" + hash }
+
+func jsonStringEscapedBytes(s string) int {
+	n := len(s)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '\n' || c == '\r' || c == '\t' || c == '"' || c == '\\':
+			n++
+		case c < 0x20 || c == '<' || c == '>' || c == '&':
+			n += 5
+		case c == 0xe2 && i+2 < len(s) && s[i+1] == 0x80 && (s[i+2] == 0xa8 || s[i+2] == 0xa9):
+			n += 3
+		}
+	}
+	return n
+}
+
+func rowEncodedBytes(row Row) int {
+	return jsonStringEscapedBytes(row.Key) + len(row.Value)
+}
+
+func branchChildBytes(child Root) int {
+	return 112 + jsonStringEscapedBytes(child.First) + jsonStringEscapedBytes(child.Last)
+}
 
 func (root Root) validPageRef() bool {
 	return validDigest(root.Hash) && root.Count > 0 && root.First != "" && root.First <= root.Last
@@ -316,7 +341,7 @@ func (t Tree) updateRows(ctx context.Context, root Root, changes []Row, maxChang
 	bytes := 0
 	for i, row := range edits {
 		bytes += len(row.Key) + len(row.Value)
-		if row.Key == "" || len(row.Key) > 4096 || len(row.Value) > MaxValueBytes || len(row.Value) > 0 && !json.Valid(row.Value) || i > 0 && row.Key == edits[i-1].Key {
+		if row.Key == "" || len(row.Key) > 4096 || !utf8.ValidString(row.Key) || len(row.Value) > MaxValueBytes || len(row.Value) > 0 && !json.Valid(row.Value) || i > 0 && row.Key == edits[i-1].Key {
 			return Root{}, fmt.Errorf("%w: invalid fragment change", storage.ErrInvalidArgument)
 		}
 	}
@@ -435,7 +460,7 @@ func (t Tree) update(ctx context.Context, ref Root, edits []Row, depth int) ([]R
 	for len(rows) > 0 {
 		end, total := 0, 0
 		for end < len(rows) && end < pageEntries {
-			size := len(rows[end].Key) + len(rows[end].Value)
+			size := rowEncodedBytes(rows[end])
 			if end > 0 && total+size > pageBytes {
 				break
 			}
@@ -461,7 +486,7 @@ func balancedLeafSplit(rows []Row) int {
 	}
 	total := 0
 	for _, row := range rows {
-		total += len(row.Key) + len(row.Value)
+		total += rowEncodedBytes(row)
 	}
 	if len(rows) <= pageEntries && total <= pageBytes {
 		return 0
@@ -469,7 +494,7 @@ func balancedLeafSplit(rows []Row) int {
 	best, left := 0, 0
 	middle := (len(rows) + 1) / 2
 	for i, row := range rows[:len(rows)-1] {
-		left += len(row.Key) + len(row.Value)
+		left += rowEncodedBytes(row)
 		split := i + 1
 		rightCount := len(rows) - split
 		if split > pageEntries || rightCount > pageEntries ||
@@ -549,26 +574,35 @@ func (t Tree) coalesceUnderfullChildren(ctx context.Context, children []Root, to
 		if len(leftPage.Children) > 0 && len(rightPage.Children) > 0 &&
 			(len(leftPage.Children) <= pageEntries/4 || len(rightPage.Children) <= pageEntries/4) &&
 			len(leftPage.Children)+len(rightPage.Children) <= pageEntries {
-			combined := make([]Root, 0, len(leftPage.Children)+len(rightPage.Children))
-			combined = append(combined, leftPage.Children...)
-			combined = append(combined, rightPage.Children...)
-			ref, err := t.save(ctx, treePage{Children: combined})
-			if err != nil {
-				return nil, err
+			totalBytes := 0
+			for _, c := range leftPage.Children {
+				totalBytes += branchChildBytes(c)
 			}
-			merged[prevIdx] = ref
-			mergedTouched[prevIdx] = true
-			continue
+			for _, c := range rightPage.Children {
+				totalBytes += branchChildBytes(c)
+			}
+			if totalBytes <= pageBytes {
+				combined := make([]Root, 0, len(leftPage.Children)+len(rightPage.Children))
+				combined = append(combined, leftPage.Children...)
+				combined = append(combined, rightPage.Children...)
+				ref, err := t.save(ctx, treePage{Children: combined})
+				if err != nil {
+					return nil, err
+				}
+				merged[prevIdx] = ref
+				mergedTouched[prevIdx] = true
+				continue
+			}
 		}
 		if len(leftPage.Children) == 0 && len(rightPage.Children) == 0 &&
 			(len(leftPage.Rows) <= pageEntries/4 || len(rightPage.Rows) <= pageEntries/4) &&
 			len(leftPage.Rows)+len(rightPage.Rows) <= pageEntries {
 			totalBytes := 0
 			for _, row := range leftPage.Rows {
-				totalBytes += len(row.Key) + len(row.Value)
+				totalBytes += rowEncodedBytes(row)
 			}
 			for _, row := range rightPage.Rows {
-				totalBytes += len(row.Key) + len(row.Value)
+				totalBytes += rowEncodedBytes(row)
 			}
 			if totalBytes <= pageBytes {
 				combined := make([]Row, 0, len(leftPage.Rows)+len(rightPage.Rows))
@@ -593,10 +627,18 @@ func (t Tree) saveBranches(ctx context.Context, children []Root, allowUnwrap boo
 	if !t.balanceBranches {
 		var refs []Root
 		for len(children) > 0 {
-			end := min(pageEntries, len(children))
 			if len(children) == 1 {
 				refs = append(refs, children[0])
 				break
+			}
+			end, total := 0, 0
+			for end < len(children) && end < pageEntries {
+				size := branchChildBytes(children[end])
+				if end > 0 && total+size > pageBytes {
+					break
+				}
+				total += size
+				end++
 			}
 			ref, err := t.save(ctx, treePage{Children: children[:end]})
 			if err != nil {
@@ -623,19 +665,57 @@ func (t Tree) saveBranches(ctx context.Context, children []Root, allowUnwrap boo
 	groups := (len(children) + pageEntries - 1) / pageEntries
 	base := len(children) / groups
 	extra := len(children) % groups
-	refs := make([]Root, 0, groups)
+	fitsBalanced := true
 	offset := 0
 	for g := 0; g < groups; g++ {
 		size := base
 		if g < extra {
 			size++
 		}
-		ref, err := t.save(ctx, treePage{Children: children[offset : offset+size]})
+		total := 0
+		for _, child := range children[offset : offset+size] {
+			total += branchChildBytes(child)
+		}
+		if size > 1 && total > pageBytes {
+			fitsBalanced = false
+			break
+		}
+		offset += size
+	}
+	if fitsBalanced {
+		refs := make([]Root, 0, groups)
+		offset = 0
+		for g := 0; g < groups; g++ {
+			size := base
+			if g < extra {
+				size++
+			}
+			ref, err := t.save(ctx, treePage{Children: children[offset : offset+size]})
+			if err != nil {
+				return nil, err
+			}
+			refs = append(refs, ref)
+			offset += size
+		}
+		return refs, nil
+	}
+	var refs []Root
+	for len(children) > 0 {
+		end, total := 0, 0
+		for end < len(children) && end < pageEntries {
+			size := branchChildBytes(children[end])
+			if end > 0 && total+size > pageBytes {
+				break
+			}
+			total += size
+			end++
+		}
+		ref, err := t.save(ctx, treePage{Children: children[:end]})
 		if err != nil {
 			return nil, err
 		}
 		refs = append(refs, ref)
-		offset += size
+		children = children[end:]
 	}
 	return refs, nil
 }

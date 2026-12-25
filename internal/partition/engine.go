@@ -452,13 +452,17 @@ func (e Engine) resume(ctx context.Context, g Graph, txn Transaction, encoded []
 		if err != nil {
 			if errors.Is(err, storage.ErrInvalidArgument) || mutationBudgetExceeded(err) {
 				code := ""
+				ingestErr := err
 				if mutationBudgetExceeded(err) || strings.Contains(err.Error(), "budget") || strings.Contains(err.Error(), "fragment change count exceeded") {
 					code = storage.IngestErrorMutationBudget
+					if !mutationBudgetExceeded(err) {
+						ingestErr = &MutationBudgetError{Reason: err.Error()}
+					}
 				}
 				if txn.Purpose == "ingest" {
 					_ = decodeInput()
 				}
-				if abortErr := e.updateTransaction(ctx, g, Action{Operation: "abort", Txn: txn.ID, Sequence: txn.Sequence, Error: err.Error(), ErrorCode: code, IngestResult: failedIngestResult(input.Ingest, err)}, &txn); abortErr != nil {
+				if abortErr := e.updateTransaction(ctx, g, Action{Operation: "abort", Txn: txn.ID, Sequence: txn.Sequence, Error: err.Error(), ErrorCode: code, IngestResult: failedIngestResult(input.Ingest, ingestErr)}, &txn); abortErr != nil {
 					return txn, abortErr
 				}
 				return e.finish(ctx, g, txn)

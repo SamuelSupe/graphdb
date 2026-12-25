@@ -216,11 +216,27 @@ func (b *changeBuilder) entityDirectories(g *graph.Graph, entity graph.Entity, a
 	if err != nil {
 		return err
 	}
-	for _, ref := range refs {
-		b.directory(ConstraintKey(ref), entity.ID, add)
+	if len(refs) > 0 {
+		seen := make(map[string]struct{}, len(refs))
+		for _, ref := range refs {
+			key := ConstraintKey(ref)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			b.directory(key, entity.ID, add)
+		}
 	}
-	for _, alias := range graph.PartitionEntityAliases(entity) {
-		b.directory(EntityAliasKey(alias), entity.ID, add)
+	if aliases := graph.PartitionEntityAliases(entity); len(aliases) > 0 {
+		seen := make(map[string]struct{}, len(aliases))
+		for _, alias := range aliases {
+			key := EntityAliasKey(alias)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			b.directory(key, entity.ID, add)
+		}
 	}
 	return nil
 }
@@ -265,11 +281,26 @@ func (b *changeBuilder) entityUpdate(beforeG *graph.Graph, old graph.Entity, aft
 }
 
 func (b *changeBuilder) edgeDirectories(g *graph.Graph, edge graph.Edge, add bool) {
-	for _, alias := range graph.PartitionEdgeAliases(edge) {
-		b.directory(EdgeAliasKey(alias), edge.ID, add)
+	if aliases := graph.PartitionEdgeAliases(edge); len(aliases) > 0 {
+		seen := make(map[string]struct{}, len(aliases))
+		for _, alias := range aliases {
+			key := EdgeAliasKey(alias)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			b.directory(key, edge.ID, add)
+		}
 	}
-	for _, key := range cardinalityKeys(edge, g.RelationTypes) {
-		b.directory(key, edge.ID, add)
+	if keys := cardinalityKeys(edge, g.RelationTypes); len(keys) > 0 {
+		seen := make(map[string]struct{}, len(keys))
+		for _, key := range keys {
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			b.directory(key, edge.ID, add)
+		}
 	}
 }
 

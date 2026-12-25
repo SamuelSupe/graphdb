@@ -31,6 +31,7 @@ type Graph struct {
 	ReadLease              *Pin                          `json:"read_lease,omitempty"`
 	LastGCAt               time.Time                     `json:"last_gc_at,omitempty"`
 	LastRecoveryGCSequence uint64                        `json:"last_recovery_gc_sequence,omitempty"`
+	GCSequence             uint64                        `json:"gc_sequence,omitempty"`
 	GC                     *GraphGC                      `json:"gc,omitempty"`
 	Move                   *Move                         `json:"move,omitempty"`
 	SourceRetired          bool                          `json:"source_retired,omitempty"`
@@ -114,6 +115,7 @@ type DataState struct {
 	MoveVerify     *MoveVerification `json:"move_verify,omitempty"`
 	GC             *DataGC           `json:"gc,omitempty"`
 	LastGC         string            `json:"last_gc,omitempty"`
+	LastGCSequence uint64            `json:"last_gc_sequence,omitempty"`
 	LastGCRecovery bool              `json:"last_gc_recovery,omitempty"`
 	CaptureRoot    Root              `json:"capture_root"`
 	Capture        string            `json:"capture,omitempty"`
@@ -174,6 +176,7 @@ type IngestBegin struct {
 
 type Action struct {
 	ConversionAttempt uint64                `json:"conversion_attempt,omitempty"`
+	GCSequence        uint64                `json:"gc_sequence,omitempty"`
 	CatalogVersion    uint64                `json:"catalog_version,omitempty"`
 	Groups            map[string]Group      `json:"groups,omitempty"`
 	GCSweep           *GCSweepPlan          `json:"gc_sweep,omitempty"`
@@ -244,7 +247,7 @@ func Key(family string, parts ...string) string {
 		} else {
 			for i := 0; i < len(part); i++ {
 				if part[i] == 0 {
-					b.WriteString("\x00\xff")
+					b.WriteString("\x00\x01")
 				} else {
 					b.WriteByte(part[i])
 				}

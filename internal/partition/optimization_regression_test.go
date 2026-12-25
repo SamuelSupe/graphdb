@@ -224,7 +224,7 @@ func TestPartitionHelpersAndPrecomputation(t *testing.T) {
 	if !validTokenID("0123456789abcdef0123456789abcdef") || validTokenID("0123456789ABCDEF0123456789abcdef") {
 		t.Fatal("validTokenID check failed")
 	}
-	if Key("entity", "a\x00b", "c") != "entity\x00a\x00\xffb\x00\x00c\x00\x00" {
+	if Key("entity", "a\x00b", "c") != "entity\x00a\x00\x01b\x00\x00c\x00\x00" {
 		t.Fatalf("Key NUL escaping mismatch: %q", Key("entity", "a\x00b", "c"))
 	}
 	for cat := 0; cat < 4; cat++ {

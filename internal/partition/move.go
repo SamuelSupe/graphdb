@@ -179,6 +179,9 @@ func (s Store) applyDataMove(ctx context.Context, a Action) (any, error) {
 			if state.State != "active" || state.Capture != "" && state.Capture != a.Txn {
 				return nil, conflict("partition is already capturing another move")
 			}
+			if state.GC != nil {
+				return nil, conflict("resolve partition GC before move capture")
+			}
 			if state.Capture == "" && a.Purpose == "reachable" {
 				if len(a.Roots) == 0 || len(a.Roots) > 65536 || a.Roots[0] != state.Root {
 					return nil, conflict("move capture roots no longer match the source")
