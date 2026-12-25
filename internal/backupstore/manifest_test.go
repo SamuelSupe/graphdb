@@ -333,3 +333,54 @@ func TestDownloadChunkedSnapshotStillChecksLengthAndHash(t *testing.T) {
 		t.Fatal("oversized chunked response accepted")
 	}
 }
+
+func TestDownloadAndNamespaceRejectInvalidIdentityAndEmptyBucket(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	repo, err := New(context.Background(), Config{
+		Bucket: "test-bucket", Prefix: "backups", Endpoint: server.URL,
+		PathStyle: true, AccessKeyID: "test", SecretAccessKey: "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256([]byte("snapshot"))
+	digest := hex.EncodeToString(hash[:])
+	badManifests := []Manifest{
+		{
+			Format: Format, TenantID: "../other", BackupID: "backup-a", Version: 1,
+			CreatedAt: time.Now().UTC(), Bytes: 8, SHA256: digest,
+			SnapshotKey: "other/backup-a/" + digest + ".parquet",
+		},
+		{
+			Format: Format, TenantID: "tenant-a", BackupID: "../other", Version: 1,
+			CreatedAt: time.Now().UTC(), Bytes: 8, SHA256: digest,
+			SnapshotKey: "backups/other/" + digest + ".parquet",
+		},
+		{
+			Format: Format, TenantID: "tenant/a", BackupID: "backup-a", Version: 1,
+			CreatedAt: time.Now().UTC(), Bytes: 8, SHA256: digest,
+			SnapshotKey: "backups/tenant/a/backup-a/" + digest + ".parquet",
+		},
+	}
+	for _, m := range badManifests {
+		if err := repo.Download(context.Background(), m, io.Discard); !errors.Is(err, errInvalidManifest) {
+			t.Fatalf("Download(%q, %q) err = %v, want errInvalidManifest", m.TenantID, m.BackupID, err)
+		}
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("invalid manifest Download triggered %d HTTP requests", requests.Load())
+	}
+
+	var empty Namespace
+	if _, err := empty.URI("tenant-a", "backup-a"); err == nil {
+		t.Fatal("empty Namespace accepted URI")
+	}
+	if _, _, err := empty.ParseURI("s3:///tenant-a/backup-a/manifest.json"); err == nil {
+		t.Fatal("empty Namespace accepted empty-bucket URI")
+	}
+}

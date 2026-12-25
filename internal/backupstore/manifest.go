@@ -62,7 +62,7 @@ func (r *Repository) URI(tenant, id string) (string, error) {
 }
 
 func (n Namespace) URI(tenant, id string) (string, error) {
-	if !validID(tenant) || !validID(id) {
+	if n.Bucket == "" || !validID(tenant) || !validID(id) {
 		return "", fmt.Errorf("invalid backup identity")
 	}
 	return (&url.URL{Scheme: "s3", Host: n.Bucket, Path: "/" + path.Join(n.Prefix, tenant, id, "manifest.json")}).String(), nil
@@ -75,6 +75,9 @@ func (r *Repository) ParseURI(uri string) (tenant, id string, err error) {
 }
 
 func (n Namespace) ParseURI(uri string) (tenant, id string, err error) {
+	if n.Bucket == "" {
+		return "", "", fmt.Errorf("backup_key must identify a snapshot in the configured S3 backup repository")
+	}
 	u, err := url.Parse(uri)
 	if err != nil || u.Scheme != "s3" || u.Host != n.Bucket || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return "", "", fmt.Errorf("backup_key must identify a snapshot in the configured S3 backup repository")
@@ -92,6 +95,9 @@ func (n Namespace) ParseURI(uri string) (tenant, id string, err error) {
 }
 
 func (r *Repository) validate(m Manifest, tenant, id string) error {
+	if !validID(tenant) || !validID(id) {
+		return errInvalidManifest
+	}
 	hash, err := hex.DecodeString(m.SHA256)
 	if m.Format != Format || m.TenantID != tenant || m.BackupID != id || m.Version < 0 || m.CreatedAt.IsZero() || m.Bytes <= 0 || m.Bytes > 5<<40 || err != nil || len(hash) != sha256.Size || strings.ToLower(m.SHA256) != m.SHA256 {
 		return errInvalidManifest
