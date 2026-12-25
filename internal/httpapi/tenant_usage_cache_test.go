@@ -2,8 +2,12 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -220,4 +224,63 @@ type usageDoneObservedContext struct {
 func (c *usageDoneObservedContext) Done() <-chan struct{} {
 	c.once.Do(func() { close(c.observed) })
 	return c.Context.Done()
+}
+
+type failListTenantUsageStore struct {
+	storage.ObjectStore
+	fail bool
+	err  error
+}
+
+func (s *failListTenantUsageStore) ListPage(ctx context.Context, prefix, cursor string, limit int) ([]storage.ObjectInfo, string, error) {
+	if s.fail {
+		return nil, "", s.err
+	}
+	items, err := s.ObjectStore.List(ctx, prefix)
+	return items, "", err
+}
+
+func TestTenantUsageStaleReasonSanitizesInternalErrors(t *testing.T) {
+	objects := &failListTenantUsageStore{
+		ObjectStore: storage.NewMemoryStore(),
+		err:         errors.New("open /private/storage/secret-node/tenant-a: permission denied"),
+	}
+	store := storage.NewTenantStore(objects, "test")
+	cache := newTenantUsageCache(time.Millisecond)
+	srv := &Server{Store: store, usageCache: cache}
+	// Prime cache with an already-expired timestamp.
+	cache.mu.Lock()
+	cache.putLocked("tenant-a", storage.TenantUsageReport{TenantID: "tenant-a", ObjectCount: 3}, time.Now().UTC().Add(-time.Minute))
+	cache.mu.Unlock()
+
+	objects.fail = true
+	req := httptest.NewRequest(http.MethodGet, "/v1/tenant-usage", nil)
+	req.Header.Set("X-Tenant-ID", "tenant-a")
+	rr := httptest.NewRecorder()
+	srv.tenantUsage(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", rr.Code, rr.Body.String())
+	}
+	var report storage.TenantUsageReport
+	if err := json.Unmarshal(rr.Body.Bytes(), &report); err != nil {
+		t.Fatalf("decode usage: %v", err)
+	}
+	if !report.Stale || report.StaleReason != "internal storage error" || strings.Contains(report.StaleReason, "/private/") {
+		t.Fatalf("unexpected stale report: %+v", report)
+	}
+
+	// Classified storage errors preserve their safe message in stale_reason.
+	objects.err = fmt.Errorf("%w: backend busy", storage.ErrObjectStoreUnavailable)
+	rr2 := httptest.NewRecorder()
+	srv.tenantUsage(rr2, req)
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("classified status = %d, body=%s", rr2.Code, rr2.Body.String())
+	}
+	var report2 storage.TenantUsageReport
+	if err := json.Unmarshal(rr2.Body.Bytes(), &report2); err != nil {
+		t.Fatalf("decode classified usage: %v", err)
+	}
+	if !report2.Stale || !strings.Contains(report2.StaleReason, storage.ErrObjectStoreUnavailable.Error()) {
+		t.Fatalf("unexpected classified stale report: %+v", report2)
+	}
 }

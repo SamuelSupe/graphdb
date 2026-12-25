@@ -606,7 +606,7 @@ func queryTemplateNameFromPath(r *http.Request) (string, error) {
 		return "", nil
 	}
 	rawName := strings.TrimSuffix(strings.TrimPrefix(escaped, prefix), suffix)
-	if rawName == "" {
+	if rawName == "" || strings.Contains(rawName, "/") {
 		return "", nil
 	}
 	return url.PathUnescape(rawName)

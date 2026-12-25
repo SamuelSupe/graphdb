@@ -165,5 +165,97 @@ func TestScopedRestoreTaskCannotOverrideSource(t *testing.T) {
 		if response.Code != http.StatusForbidden {
 			t.Fatalf("explicit target %s = %d: %s", param, response.Code, response.Body.String())
 		}
+		response = serveJSON(handler, http.MethodPost, "/v1/tasks", "tenant-a", TaskStartRequest{
+			Type: "tenant_restore_drill", Params: map[string]any{param: 123},
+		})
+		if response.Code != http.StatusForbidden {
+			t.Fatalf("non-string explicit target %s = %d: %s", param, response.Code, response.Body.String())
+		}
+	}
+}
+
+func TestScopedRestoreDrillRetryRejectsExplicitTarget(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		params map[string]any
+	}{
+		{
+			name: "target_tenant_id",
+			params: map[string]any{
+				"backup_key":             "missing/backup.parquet",
+				"required_source_tenant": "tenant-a",
+				"target_tenant_id":       "tenant-b",
+			},
+		},
+		{
+			name: "target_prefix",
+			params: map[string]any{
+				"backup_key":             "missing/backup.parquet",
+				"required_source_tenant": "tenant-a",
+				"target_prefix":          "custom-prefix",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+			defer store.ShutdownTasks(ctx)
+			task, err := store.StartTask(ctx, "tenant-a", storage.TaskTypeTenantRestoreDrill, tc.params)
+			if err != nil {
+				t.Fatalf("start platform drill: %v", err)
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				current, err := store.GetTask(ctx, "tenant-a", task.ID)
+				if err != nil {
+					t.Fatalf("get task: %v", err)
+				}
+				if current.Status == storage.TaskStatusFailed || current.Status == storage.TaskStatusCanceled {
+					task = current
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if task.Status != storage.TaskStatusFailed && task.Status != storage.TaskStatusCanceled {
+				t.Fatalf("expected failed/canceled drill task, got %+v", task)
+			}
+
+			handler := (&Server{Store: store, Mode: "all"}).Handler()
+			rr := serveJSON(handler, http.MethodPost, "/v1/tasks/"+task.ID+"/retry", "tenant-a", nil)
+			if rr.Code != http.StatusForbidden {
+				t.Fatalf("retry with explicit %s = %d, want 403 (body=%s)", tc.name, rr.Code, rr.Body.String())
+			}
+			var failure ErrorResponse
+			decodeResponse(t, rr, &failure)
+			if failure.Code != ErrorCodeOperationDisabled {
+				t.Fatalf("error code = %q, want %q", failure.Code, ErrorCodeOperationDisabled)
+			}
+			tasks, err := store.ListTasks(ctx, "tenant-a", storage.TaskListOptions{})
+			if err != nil {
+				t.Fatalf("list tasks: %v", err)
+			}
+			if len(tasks) != 1 {
+				t.Fatalf("forbidden retry created extra task: %+v", tasks)
+			}
+		})
+	}
+}
+
+func TestHTTPRejectsMultiSegmentResourcePaths(t *testing.T) {
+	store := storage.NewTenantStore(storage.NewMemoryStore(), "test")
+	handler := (&Server{Store: store, Mode: "all"}).Handler()
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/v1/tasks/a/b"},
+		{http.MethodGet, "/v1/indexes/tasks/a/b"},
+		{http.MethodDelete, "/v1/queries/running/a/b"},
+		{http.MethodPost, "/v1/query/templates/a/b/run"},
+	} {
+		rr := serveJSON(handler, tc.method, tc.path, "tenant-a", nil)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("%s %s = %d, want 400 (body=%s)", tc.method, tc.path, rr.Code, rr.Body.String())
+		}
 	}
 }

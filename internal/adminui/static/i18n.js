@@ -43,7 +43,7 @@ export function readPreference(key, fallback) {
 export function savePreference(key, value) {
   try { localStorage.setItem(key, value); } catch { /* Private browsing may disable storage. */ }
 }
-export let language = readPreference('graphdb.language', navigator.language.startsWith('zh') ? 'zh' : 'en');
+export let language = readPreference('graphdb.language', typeof navigator !== 'undefined' && navigator.language?.startsWith('zh') ? 'zh' : 'en');
 export function setLanguage(value) {
   language = value === 'zh' ? 'zh' : 'en';
   document.documentElement.lang = language === 'zh' ? 'zh-CN' : 'en';

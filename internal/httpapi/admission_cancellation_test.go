@@ -33,3 +33,24 @@ func TestAdmissionsRejectAlreadyCanceledContext(t *testing.T) {
 		}
 	})
 }
+
+func TestWriteAdmissionLeaseOutlivesQueueTimeout(t *testing.T) {
+	admission := NewWriteAdmission(1, 1, 15*time.Millisecond)
+	release, _, err := admission.Acquire(context.Background(), "tenant-a")
+	if err != nil {
+		t.Fatalf("first acquire: %v", err)
+	}
+	defer release()
+	// Hold the lease past queueTimeout; a competing caller must time out,
+	// and releasing the first lease must cleanly allow a subsequent acquire.
+	if _, _, err := admission.Acquire(context.Background(), "tenant-a"); err == nil {
+		t.Fatal("expected second acquire to time out while lease held")
+	}
+	time.Sleep(25 * time.Millisecond)
+	release()
+	release2, _, err := admission.Acquire(context.Background(), "tenant-a")
+	if err != nil {
+		t.Fatalf("acquire after release: %v", err)
+	}
+	release2()
+}

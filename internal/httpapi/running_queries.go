@@ -170,9 +170,13 @@ func (s *Server) killRunningQuery(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	queryID := strings.TrimPrefix(r.URL.Path, "/v1/queries/running/")
-	queryID = strings.TrimSpace(queryID)
-	if queryID == "" || strings.Contains(queryID, "/") {
+	parts, err := escapedPathParts(r, "/v1/queries/running/", 1)
+	if err != nil || len(parts) != 1 {
+		writeError(w, http.StatusBadRequest, "query path must be /v1/queries/running/{id}")
+		return
+	}
+	queryID := strings.TrimSpace(parts[0])
+	if queryID == "" {
 		writeError(w, http.StatusBadRequest, "query path must be /v1/queries/running/{id}")
 		return
 	}

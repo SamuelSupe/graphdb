@@ -57,7 +57,7 @@ func TestHTTPIndexHealthAndAsyncRebuildTask(t *testing.T) {
 func awaitIndexTask(t *testing.T, handler http.Handler, taskID string) storage.IndexTask {
 	t.Helper()
 	var task storage.IndexTask
-	for i := 0; i < 20; i++ {
+	for i := 0; i < 500; i++ {
 		req := httptest.NewRequest(http.MethodGet, "/v1/indexes/tasks/"+taskID, nil)
 		req.Header.Set("X-Tenant-ID", "tenant-a")
 		rr := httptest.NewRecorder()

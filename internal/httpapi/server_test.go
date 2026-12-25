@@ -714,7 +714,7 @@ func TestHTTPTenantUsageFallsBackToStaleCache(t *testing.T) {
 	time.Sleep(time.Millisecond)
 	objects.setFail(true)
 	second := serveJSON(handler, http.MethodGet, "/v1/tenant-usage", "tenant-a", nil)
-	if second.Code != http.StatusOK || !strings.Contains(second.Body.String(), `"stale":true`) || !strings.Contains(second.Body.String(), "list failed") {
+	if second.Code != http.StatusOK || !strings.Contains(second.Body.String(), `"stale":true`) || !strings.Contains(second.Body.String(), `"stale_reason":"internal storage error"`) {
 		t.Fatalf("stale usage = %d body=%s", second.Code, second.Body.String())
 	}
 }

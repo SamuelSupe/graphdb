@@ -47,16 +47,15 @@ func (a *WriteAdmission) acquireLease(ctx context.Context, tenantID string, queu
 	a.waiting.Add(1)
 	defer a.waiting.Add(-1)
 	waitCtx, cancel := withWriteQueueTimeout(ctx, queueTimeout)
+	defer cancel()
 	tenant := a.retainTenant(tenantID)
 	if err := a.acquireSlotBlocking(ctx, waitCtx, tenantSlot(tenant)); err != nil {
 		a.releaseTenant(tenantID, tenant)
-		cancel()
 		return writeAdmissionLease{}, time.Since(start), err
 	}
 	if err := a.acquireSlotBlocking(ctx, waitCtx, a.global); err != nil {
 		releaseSlot(tenantSlot(tenant))
 		a.releaseTenant(tenantID, tenant)
-		cancel()
 		return writeAdmissionLease{}, time.Since(start), err
 	}
 	a.active.Add(1)
@@ -91,7 +90,6 @@ func (a *WriteAdmission) acquireLease(ctx context.Context, tenantID string, queu
 			releaseSlot(tenant.finishing)
 		}
 		a.releaseTenant(tenantID, tenant)
-		cancel()
 	})
 	return writeAdmissionLease{release: release, releaseTenant: releaseTenant}, time.Since(start), nil
 }

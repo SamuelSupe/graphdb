@@ -21,7 +21,7 @@ func (s *Server) tenantUsage(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	report, err := s.cachedTenantUsage(r.Context(), tenantID, now)
 	if err != nil {
-		if report, ok := s.usageCache.stale(tenantID, now, err.Error()); ok {
+		if report, ok := s.usageCache.stale(tenantID, now, sanitizeStaleUsageError(err)); ok {
 			writeJSON(w, http.StatusOK, report)
 			return
 		}
@@ -29,6 +29,14 @@ func (s *Server) tenantUsage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, report)
+}
+
+func sanitizeStaleUsageError(err error) string {
+	response := errorResponseFor(http.StatusInternalServerError, err, "", nil)
+	if response.Code == ErrorCodeInternal {
+		return "internal storage error"
+	}
+	return response.Message
 }
 
 func (s *Server) cachedTenantUsage(

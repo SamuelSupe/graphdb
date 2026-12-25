@@ -198,12 +198,12 @@ func (s *Server) indexTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	taskID := strings.TrimPrefix(r.URL.Path, "/v1/indexes/tasks/")
-	if taskID == "" || strings.Contains(taskID, "/") {
+	parts, err := escapedPathParts(r, "/v1/indexes/tasks/", 1)
+	if err != nil || len(parts) != 1 || parts[0] == "" {
 		writeError(w, http.StatusBadRequest, "task path must be /v1/indexes/tasks/{id}")
 		return
 	}
-	task, err := s.Store.GetIndexTask(r.Context(), tenantID, taskID)
+	task, err := s.Store.GetIndexTask(r.Context(), tenantID, parts[0])
 	if err != nil {
 		writeStorageError(w, err)
 		return
