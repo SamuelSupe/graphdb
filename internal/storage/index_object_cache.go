@@ -257,23 +257,25 @@ func (s *TenantStore) prefetchIndexObject(ctx context.Context, kind string, tena
 		s.indexCache.finishPrefetch(cacheKey)
 		return
 	}
-	go func() {
+	parent := ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	if !s.StartBackground(context.WithoutCancel(parent), func(bgCtx context.Context) {
 		defer s.indexCache.finishPrefetch(cacheKey)
-		parent := ctx
-		if parent == nil {
-			parent = context.Background()
-		}
 		timeout := s.IndexPrefetchTimeout
 		if timeout <= 0 {
 			timeout = defaultIndexObjectPrefetchTimeout
 		}
-		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), timeout)
+		loadCtx, cancel := context.WithTimeout(bgCtx, timeout)
 		defer cancel()
 		data, meta, err := s.Objects.GetWithMeta(loadCtx, objectKey)
 		if err == nil {
 			s.indexCache.putIfGeneration(gen, cacheKey, cachedIndexObject{data: data, meta: meta, validatedAt: time.Now()})
 		}
-	}()
+	}) {
+		s.indexCache.finishPrefetch(cacheKey)
+	}
 }
 
 func (s *TenantStore) prefetchParquetEntityPageObject(ctx context.Context, tenantID string, version int64, spec EntityPageSpec) {
@@ -313,6 +315,7 @@ func (c *indexObjectCache) getForContent(ctx context.Context, cacheKey string, o
 		return value, true, nil
 	}
 	disk := c.disk
+	gen := c.generation
 	c.mu.Unlock()
 	if disk == nil {
 		return cachedIndexObject{}, false, nil
@@ -321,7 +324,7 @@ func (c *indexObjectCache) getForContent(ctx context.Context, cacheKey string, o
 	if err != nil || !ok {
 		return cachedIndexObject{}, ok, err
 	}
-	c.putMemoryForContent(cacheKey, contentHash, entry)
+	c.putMemoryForContentWithGeneration(gen, true, cacheKey, contentHash, entry)
 	return entry, true, objectContextErr(ctx)
 }
 

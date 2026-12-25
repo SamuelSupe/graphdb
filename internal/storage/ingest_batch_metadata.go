@@ -208,6 +208,14 @@ func (s *TenantStore) trySavePackedIngestBatchMetadata(
 	metas, stored, err := files.putNewIngestReceiptBatch(packCtx, items)
 	done(err)
 	if err != nil {
+		if cache != nil {
+			for _, item := range items {
+				cache.invalidateMutation(item.batchKey)
+				if item.aliasKey != "" {
+					cache.invalidateMutation(item.aliasKey)
+				}
+			}
+		}
 		return true, fmt.Errorf("save ingest batch: save packed ingest receipts: %w", err)
 	}
 	if !stored {

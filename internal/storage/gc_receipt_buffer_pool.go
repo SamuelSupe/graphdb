@@ -60,7 +60,10 @@ type gcReceiptBufferLease struct {
 }
 
 func (p *gcReceiptBufferPool) acquire(size int) gcReceiptBufferLease {
-	if p == nil || size <= 0 || size > p.maxBlock || size > gcReceiptBufferPoolMaxBlock {
+	if size <= 0 {
+		return gcReceiptBufferLease{}
+	}
+	if p == nil || size > p.maxBlock || size > gcReceiptBufferPoolMaxBlock {
 		return gcReceiptBufferLease{data: make([]byte, size)}
 	}
 	shift := max(gcReceiptBufferMinShift, bits.Len(uint(size-1)))

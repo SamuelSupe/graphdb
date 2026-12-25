@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"syscall"
 
+	"github.com/SamuelSupe/graphdb/v2/internal/dirlock"
 	bolt "go.etcd.io/bbolt"
 	"golang.org/x/sync/semaphore"
 )
@@ -43,14 +44,12 @@ func openFileStore(root string, recovery bool, logger StartupCleanupLogger) (*Fi
 	if err := s.verifySafeParent(filepath.Join(root, ".graphdb.lock")); err != nil {
 		return nil, err
 	}
-	fd, err := syscall.Open(filepath.Join(root, ".graphdb.lock"), syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	f, err := dirlock.Acquire(filepath.Join(root, ".graphdb.lock"))
 	if err != nil {
+		if errors.Is(err, dirlock.ErrLocked) {
+			return nil, fmt.Errorf("%w: %s: %v", ErrDataDirectoryLocked, root, err)
+		}
 		return nil, err
-	}
-	f := os.NewFile(uintptr(fd), ".graphdb.lock")
-	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
-		return nil, fmt.Errorf("%w: %s: %v", ErrDataDirectoryLocked, root, err)
 	}
 	s.runtime = &fileRuntime{lock: f, ioGate: semaphore.NewWeighted(directoryIOCapacity), etags: make(map[string]string), views: make(map[string]*localViewGate)}
 	// With exclusive ownership, no export or install can still use these

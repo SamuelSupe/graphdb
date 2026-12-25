@@ -133,6 +133,7 @@ func (s *TenantStore) localFileChangedContext(ctx context.Context, key string) {
 	}
 	if metadata {
 		s.deleteCachedTenantMetadata(tenant)
+		s.deleteCachedCITypeCatalog(tenant)
 		s.invalidateTenantTaskHeaders(tenant)
 		s.taskMu.Lock()
 		delete(s.queuedTaskCatalogs, tenant)
@@ -195,6 +196,17 @@ func (s *TenantStore) ResetCaches() {
 		s.bumpReverseIndexCatalogGenerationLocked(tenantID)
 	}
 	clear(s.reverseIndexCatalogCache)
+	for tenantID := range s.ciTypeCatalogCache {
+		s.bumpCITypeCatalogGenerationLocked(tenantID)
+	}
+	for tenantID := range s.ciTypeCatalogLoading {
+		s.bumpCITypeCatalogGenerationLocked(tenantID)
+	}
+	clear(s.ciTypeCatalogCache)
+	clear(s.ciTypeCatalogLRU)
+	if s.ciTypeCatalogOrder != nil {
+		s.ciTypeCatalogOrder.Init()
+	}
 	clear(s.compiledScanCatalogCache)
 	s.lockMu.Unlock()
 

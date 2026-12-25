@@ -17,6 +17,7 @@ import (
 type indexDiskCache struct {
 	mu         sync.Mutex
 	ioLocks    [64]sync.Mutex
+	generation uint64
 	dir        string
 	maxEntries int
 	maxBytes   int64
@@ -134,6 +135,7 @@ func (c *indexDiskCache) get(cacheKey string, objectKey string) (cachedIndexObje
 	lock := c.idLock(id)
 	lock.Lock()
 	c.mu.Lock()
+	gen := c.generation
 	if tracked := c.entries[id]; tracked != nil && c.ttl > 0 && time.Since(tracked.modified) >= c.ttl {
 		c.removeLocked(id)
 		c.mu.Unlock()
@@ -152,6 +154,17 @@ func (c *indexDiskCache) get(cacheKey string, objectKey string) (cachedIndexObje
 		return cachedIndexObject{}, ok, err
 	}
 	c.mu.Lock()
+	if c.generation != gen {
+		if c.entries[id] == nil {
+			c.mu.Unlock()
+			c.removeFiles(id)
+			lock.Unlock()
+			return cachedIndexObject{}, false, nil
+		}
+		c.mu.Unlock()
+		lock.Unlock()
+		return cachedIndexObject{}, false, nil
+	}
 	var evicted []string
 	if tracked := c.entries[id]; tracked != nil {
 		c.lru.MoveToFront(tracked.elem)
@@ -163,6 +176,15 @@ func (c *indexDiskCache) get(cacheKey string, objectKey string) (cachedIndexObje
 	dataInfo, dataErr := os.Stat(filepath.Join(c.dir, id))
 	metaInfo, metaErr := os.Stat(filepath.Join(c.dir, id+".meta"))
 	c.mu.Lock()
+	if c.generation != gen {
+		stillAbsent := c.entries[id] == nil
+		c.mu.Unlock()
+		if stillAbsent {
+			c.removeFiles(id)
+		}
+		lock.Unlock()
+		return cachedIndexObject{}, false, nil
+	}
 	if tracked := c.entries[id]; tracked != nil {
 		c.lru.MoveToFront(tracked.elem)
 	} else if dataErr == nil && metaErr == nil {
@@ -189,6 +211,9 @@ func (c *indexDiskCache) put(cacheKey string, entry cachedIndexObject) error {
 	}
 	lock := c.idLock(id)
 	lock.Lock()
+	c.mu.Lock()
+	gen := c.generation
+	c.mu.Unlock()
 	if err := writeIndexObjectCacheFile(c.dir, id, entry); err != nil {
 		lock.Unlock()
 		return err
@@ -213,6 +238,15 @@ func (c *indexDiskCache) put(cacheKey string, entry cachedIndexObject) error {
 		return nil
 	}
 	c.mu.Lock()
+	if c.generation != gen {
+		stillAbsent := c.entries[id] == nil
+		c.mu.Unlock()
+		if stillAbsent {
+			c.removeFiles(id)
+		}
+		lock.Unlock()
+		return nil
+	}
 	if previous := c.entries[id]; previous != nil {
 		c.bytes -= previous.size
 		previous.size = size
@@ -272,6 +306,7 @@ func (c *indexDiskCache) clear() {
 		return
 	}
 	c.mu.Lock()
+	c.generation++
 	ids := make([]string, 0, len(c.entries))
 	for id := range c.entries {
 		ids = append(ids, id)

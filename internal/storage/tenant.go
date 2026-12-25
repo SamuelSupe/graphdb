@@ -86,6 +86,7 @@ type TenantStore struct {
 	ciTypeCatalogOrder      *list.List
 	ciTypeCatalogLRU        map[string]*list.Element
 	ciTypeCatalogLoading    map[string]chan struct{}
+	ciTypeCatalogGeneration map[string]uint64
 	ReplicationMode         bool
 	queryMu                 sync.Mutex
 	queryUnavailable        map[string]queryIndexFailure
@@ -210,6 +211,7 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		ciTypeCatalogOrder:      list.New(),
 		ciTypeCatalogLRU:        map[string]*list.Element{},
 		ciTypeCatalogLoading:    map[string]chan struct{}{},
+		ciTypeCatalogGeneration: map[string]uint64{},
 		MaxCITypeCatalogTenants: 4096,
 		CITypeCatalogTTL:        defaultCITypeCatalogTTL,
 		SnapshotLoadConcurrency: 8,

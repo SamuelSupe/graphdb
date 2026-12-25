@@ -26,7 +26,7 @@ func (s *TenantStore) loadForWriteLocked(ctx context.Context, tenantID string) (
 			s.recordIndexCache(tenantID, "write", cacheStatus)
 		}
 		if span.IsRecording() {
-			s.lockMu.Lock()
+			s.writeCacheMu.Lock()
 			span.SetAttributes(
 				attribute.Int("graphdb.write_cache.tenants", len(s.writeCache)),
 				attribute.Int64("graphdb.write_cache.bytes", s.writeCacheBytes),
@@ -35,7 +35,7 @@ func (s *TenantStore) loadForWriteLocked(ctx context.Context, tenantID string) (
 				attribute.Int64("graphdb.write_cache.capacity_evictions", int64(s.writeCacheEvictions)),
 				attribute.Int64("graphdb.write_cache.oversized_rejections", int64(s.writeCacheOversized)),
 			)
-			s.lockMu.Unlock()
+			s.writeCacheMu.Unlock()
 		}
 		if err == nil {
 			span.SetAttributes(manifestTraceAttrs("graphdb.manifest", loaded.Manifest)...)

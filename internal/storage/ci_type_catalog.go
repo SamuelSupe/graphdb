@@ -120,6 +120,7 @@ func (s *TenantStore) ListCITypesForRead(ctx context.Context, tenantID string, m
 		}
 	}
 
+	loadGen := s.ciTypeCatalogGen(tenantID)
 	manifest, meta, err := s.getManifest(ctx, tenantID)
 	if err != nil {
 		return nil, Manifest{}, err
@@ -132,7 +133,7 @@ func (s *TenantStore) ListCITypesForRead(ctx context.Context, tenantID string, m
 		stats.baseVersion = manifest.Version
 		stats.ciTypes = cached.catalog.Len()
 		cached.cachedAt = time.Now()
-		s.setCachedCITypeCatalog(tenantID, cached)
+		s.setCachedCITypeCatalogIfGeneration(tenantID, loadGen, cached)
 		return cached.catalog.List(), cached.manifest, nil
 	}
 
@@ -172,7 +173,7 @@ func (s *TenantStore) ListCITypesForRead(ctx context.Context, tenantID string, m
 		manifest.Version = stats.baseVersion
 	}
 	stats.ciTypes = catalog.Len()
-	s.setCachedCITypeCatalog(tenantID, cachedCITypeCatalog{
+	s.setCachedCITypeCatalogIfGeneration(tenantID, loadGen, cachedCITypeCatalog{
 		manifest: cloneManifestForCITypeCatalog(manifest),
 		meta:     meta,
 		catalog:  catalog.Clone(),
@@ -368,12 +369,23 @@ func (s *TenantStore) startCITypeCatalogSnapshotRefresh(parent context.Context, 
 	if !leader {
 		return false
 	}
-	go func() {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if !s.StartBackground(context.WithoutCancel(parent), func(bgCtx context.Context) {
 		defer s.finishCITypeCatalogLoad(tenantID, wait)
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), defaultCITypeCatalogRefreshTimeout)
+		ctx, cancel := context.WithTimeout(bgCtx, defaultCITypeCatalogRefreshTimeout)
 		defer cancel()
+		releaseView, err := s.PinReadView(ctx, tenantID)
+		if err != nil {
+			return
+		}
+		defer releaseView()
 		_ = s.refreshCITypeCatalogFromSnapshot(ctx, tenantID)
-	}()
+	}) {
+		s.finishCITypeCatalogLoad(tenantID, wait)
+		return false
+	}
 	return true
 }
 
@@ -391,6 +403,7 @@ func (s *TenantStore) refreshCITypeCatalogFromSnapshot(ctx context.Context, tena
 		endStorageSpan(span, err)
 	}()
 
+	loadGen := s.ciTypeCatalogGen(tenantID)
 	manifest, meta, err := s.getManifest(ctx, tenantID)
 	if err != nil {
 		return err
@@ -403,7 +416,7 @@ func (s *TenantStore) refreshCITypeCatalogFromSnapshot(ctx context.Context, tena
 		}
 		source = "write_cache"
 		version = manifest.Version
-		s.setCachedCITypeCatalog(tenantID, cachedCITypeCatalog{
+		s.setCachedCITypeCatalogIfGeneration(tenantID, loadGen, cachedCITypeCatalog{
 			manifest: cloneManifestForCITypeCatalog(manifest),
 			meta:     meta,
 			catalog:  catalog,
@@ -422,7 +435,7 @@ func (s *TenantStore) refreshCITypeCatalogFromSnapshot(ctx context.Context, tena
 		cached.cachedAt = time.Now()
 		source = "unchanged_snapshot"
 		version = catalogVersion
-		s.setCachedCITypeCatalog(tenantID, cached)
+		s.setCachedCITypeCatalogIfGeneration(tenantID, loadGen, cached)
 		return nil
 	}
 	catalog, snapshotVersion, _, err := s.loadSnapshotCITypeCatalog(ctx, tenantID, manifest)
@@ -438,7 +451,7 @@ func (s *TenantStore) refreshCITypeCatalogFromSnapshot(ctx context.Context, tena
 	source = "snapshot_schema"
 	version = snapshotVersion
 	manifest.Version = snapshotVersion
-	s.setCachedCITypeCatalog(tenantID, cachedCITypeCatalog{
+	s.setCachedCITypeCatalogIfGeneration(tenantID, loadGen, cachedCITypeCatalog{
 		manifest: cloneManifestForCITypeCatalog(manifest),
 		meta:     meta,
 		catalog:  catalog,
@@ -490,9 +503,35 @@ func (s *TenantStore) getCachedCITypeCatalog(tenantID string) (cachedCITypeCatal
 	return cached, true
 }
 
+func (s *TenantStore) ciTypeCatalogGen(tenantID string) uint64 {
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	return s.ciTypeCatalogGeneration[tenantID]
+}
+
+func (s *TenantStore) bumpCITypeCatalogGenerationLocked(tenantID string) {
+	if s.ciTypeCatalogGeneration == nil {
+		s.ciTypeCatalogGeneration = map[string]uint64{}
+	}
+	s.ciTypeCatalogGeneration[tenantID]++
+}
+
 func (s *TenantStore) setCachedCITypeCatalog(tenantID string, cached cachedCITypeCatalog) {
 	s.lockMu.Lock()
 	defer s.lockMu.Unlock()
+	s.setCachedCITypeCatalogLocked(tenantID, cached)
+}
+
+func (s *TenantStore) setCachedCITypeCatalogIfGeneration(tenantID string, expectedGen uint64, cached cachedCITypeCatalog) {
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	if s.ciTypeCatalogGeneration[tenantID] != expectedGen {
+		return
+	}
+	s.setCachedCITypeCatalogLocked(tenantID, cached)
+}
+
+func (s *TenantStore) setCachedCITypeCatalogLocked(tenantID string, cached cachedCITypeCatalog) {
 	if s.MaxCITypeCatalogTenants <= 0 {
 		delete(s.ciTypeCatalogCache, tenantID)
 		s.removeCITypeCatalogLRULocked(tenantID)
@@ -517,6 +556,7 @@ func (s *TenantStore) setCachedCITypeCatalog(tenantID string, cached cachedCITyp
 func (s *TenantStore) deleteCachedCITypeCatalog(tenantID string) {
 	s.lockMu.Lock()
 	defer s.lockMu.Unlock()
+	s.bumpCITypeCatalogGenerationLocked(tenantID)
 	delete(s.ciTypeCatalogCache, tenantID)
 	s.removeCITypeCatalogLRULocked(tenantID)
 }

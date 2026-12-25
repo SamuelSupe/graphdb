@@ -191,7 +191,13 @@ func (c *ReaderCache) loadStoreAtLeastFromEntry(
 		advanced, available, err := c.Store.advanceGraphToManifest(ctx, tenantID, cached.graph, cached.manifest, manifest)
 		if err == nil && available {
 			c.recordCache(tenantID, "incremental")
-			return loadedGraph{Graph: advanced, Manifest: manifest, Meta: manifestMeta, DataHash: manifest.DataHash}, nil
+			return loadedGraph{
+				Graph:                      advanced,
+				Manifest:                   manifest,
+				Meta:                       manifestMeta,
+				DataHash:                   manifest.DataHash,
+				verifiedLegacyMergeThrough: cached.verifiedLegacyMergeThrough,
+			}, nil
 		}
 	}
 	return c.loadStoreAtLeast(ctx, tenantID, minVersion)

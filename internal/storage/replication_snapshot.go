@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -93,8 +94,14 @@ func writeSnapshotArchive(ctx context.Context, root string, checkpoint Replicati
 		if err := archive.WriteHeader(&tar.Header{Name: "objects/" + filepath.ToSlash(relative), Mode: 0600, Size: info.Size()}); err != nil {
 			return err
 		}
-		_, err = io.Copy(archive, io.NewSectionReader(file, 0, info.Size()))
-		return err
+		written, err := io.Copy(archive, io.NewSectionReader(file, 0, info.Size()))
+		if err != nil {
+			return err
+		}
+		if written != info.Size() {
+			return fmt.Errorf("replication snapshot object %s truncated during read (%d of %d bytes)", relative, written, info.Size())
+		}
+		return nil
 	})
 	if err != nil {
 		return err
@@ -137,18 +144,30 @@ func (s *FileStore) InstallReplicationSnapshotReader(ctx context.Context, index 
 // InstallReplicationSnapshotValidated validates application-specific references
 // against the staged view before atomically replacing any live object.
 func (s *FileStore) InstallReplicationSnapshotValidated(ctx context.Context, index uint64, source io.ReadSeeker, maxBytes int64, prefix string, validate func(context.Context, ObjectStore) error) error {
+	if maxBytes <= 0 {
+		return fmt.Errorf("invalid replication snapshot max bytes: %d", maxBytes)
+	}
 	var checksum [sha256.Size]byte
 	if _, err := io.ReadFull(source, checksum[:]); err != nil {
 		return fmt.Errorf("truncated replication snapshot: %w", err)
 	}
 	digest := sha256.New()
-	input := &io.LimitedReader{R: source, N: maxBytes + (32 << 20) + 1}
+	const compressedSlop = int64(32 << 20)
+	inputLimit := int64(math.MaxInt64)
+	if maxBytes <= math.MaxInt64-compressedSlop-1 {
+		inputLimit = maxBytes + compressedSlop + 1
+	}
+	input := &io.LimitedReader{R: source, N: inputLimit}
 	compressed, err := gzip.NewReader(io.TeeReader(input, digest))
 	if err != nil {
 		return err
 	}
 	defer compressed.Close()
-	limited := &io.LimitedReader{R: compressed, N: maxBytes + 1}
+	uncompressedLimit := int64(math.MaxInt64)
+	if maxBytes < math.MaxInt64 {
+		uncompressedLimit = maxBytes + 1
+	}
+	limited := &io.LimitedReader{R: compressed, N: uncompressedLimit}
 	archive := tar.NewReader(limited)
 	staged, err := s.newObjectView(ctx)
 	if err != nil {
@@ -193,6 +212,9 @@ func (s *FileStore) InstallReplicationSnapshotValidated(ctx context.Context, ind
 			return fmt.Errorf("invalid snapshot entry %s", header.Name)
 		}
 		key := strings.TrimPrefix(header.Name, "objects/")
+		if err := validateObjectKey(key); err != nil {
+			return err
+		}
 		if err := validateFileStoreKey(key); err != nil {
 			return err
 		}

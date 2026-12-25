@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -452,12 +453,14 @@ func parseStrictPositiveVersion(raw string) (int64, error) {
 	if raw == "" {
 		return 0, fmt.Errorf("empty version")
 	}
-	var v int64
 	for i := 0; i < len(raw); i++ {
 		if raw[i] < '0' || raw[i] > '9' {
 			return 0, fmt.Errorf("invalid version %q", raw)
 		}
-		v = v*10 + int64(raw[i]-'0')
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid version %q: %w", raw, err)
 	}
 	return v, nil
 }

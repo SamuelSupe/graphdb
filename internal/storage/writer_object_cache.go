@@ -778,14 +778,8 @@ func (s *TenantStore) clearWriterObjectKey(key string) {
 }
 
 // invalidateMutation discards both the object and related list entries after a
-// failed mutation. A timeout or transport error does not prove that the remote
-// store rejected the mutation, so neither the old object nor an incrementally
-// edited list is safe to retain.
+// failed mutation, and bumps the key generation so any concurrent read/list
+// fill that started before the mutation cannot repopulate stale state.
 func (s *WriterObjectCache) invalidateMutation(key string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.removeObjectLocked(key)
-	for _, prefix := range writerObjectListPrefixes(key) {
-		s.removeListLocked(prefix)
-	}
+	s.invalidateKey(key)
 }

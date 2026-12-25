@@ -433,7 +433,7 @@ func (s *TenantStore) saveIngestBatchRecord(ctx context.Context, tenantID string
 	}
 
 	idempotencyKey := s.ingestIdempotencyKey(tenantID, record.Request.Source, record.Request.CollectorID, record.Request.IdempotencyKey)
-	if s.LocalReceiptPackingEnabled() {
+	if s.LocalReceiptPackingEnabled() && !IsReplicatedContext(ctx) && s.hasStandardLocalObjectChain() {
 		packCtx := ctx
 		done := func(error) {}
 		if metered := FindMeteredObjectStore(s.Objects); metered != nil {
@@ -450,6 +450,11 @@ func (s *TenantStore) saveIngestBatchRecord(ctx context.Context, tenantID string
 		meta, stored, err := s.localFileStore().putNewIngestReceiptPair(packCtx, batchKey, idempotencyKey, data)
 		done(err)
 		if err != nil {
+			if cache != nil {
+				for _, key := range keys {
+					cache.invalidateMutation(key)
+				}
+			}
 			return false, fmt.Errorf("save packed ingest receipts: %w", err)
 		}
 		if stored {

@@ -21,7 +21,10 @@ func (s *TenantStore) StartBackground(ctx context.Context, run func(context.Cont
 	s.taskWorkers.Add(1)
 	s.taskMu.Unlock()
 	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(s.backgroundCtx, cancel)
+	stop := func() bool { return false }
+	if s.backgroundCtx != nil {
+		stop = context.AfterFunc(s.backgroundCtx, cancel)
+	}
 	go func() {
 		defer s.taskWorkers.Done()
 		defer cancel()

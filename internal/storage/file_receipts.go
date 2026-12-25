@@ -68,6 +68,11 @@ func (s *FileStore) existsLocalIngestReceiptKeys(ctx context.Context, keys []str
 	if len(keys) == 0 {
 		return found, nil
 	}
+	releaseLifecycle, err := s.beginLifecycleOperation(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseLifecycle()
 	type packedProbe struct {
 		index int
 		key   string
@@ -86,14 +91,23 @@ func (s *FileStore) existsLocalIngestReceiptKeys(ctx context.Context, keys []str
 		if err != nil {
 			return nil, err
 		}
+		unlockIO, err := s.lockDirectoryIOForKey(ctx, key)
+		if err != nil {
+			return nil, err
+		}
 		parent := path.Dir(filename)
 		parentErr, seen := checkedParents[parent]
 		if !seen {
 			parentErr = s.verifySafeMutationParent(ctx, filename)
 			checkedParents[parent] = parentErr
 		}
+		var ok bool
+		var statErr error
 		if parentErr == nil {
-			_, ok, statErr := readFileStoreObjectState(filename, false)
+			_, ok, statErr = readFileStoreObjectState(filename, false)
+		}
+		unlockIO()
+		if parentErr == nil {
 			if statErr != nil {
 				return nil, statErr
 			}
@@ -111,7 +125,12 @@ func (s *FileStore) existsLocalIngestReceiptKeys(ctx context.Context, keys []str
 			if loc.database == database {
 				packed = append(packed, packedProbe{index: i, key: loc.key})
 			} else {
+				unlockPacked, err := s.lockDirectoryIOForKey(ctx, loc.database)
+				if err != nil {
+					return nil, err
+				}
 				_, pErr := s.packedReceipt(ctx, key)
+				unlockPacked()
 				if pErr == nil {
 					found[i] = true
 				} else if !errors.Is(pErr, ErrNotFound) {
@@ -123,11 +142,11 @@ func (s *FileStore) existsLocalIngestReceiptKeys(ctx context.Context, keys []str
 	if len(packed) == 0 || database == "" {
 		return found, nil
 	}
-	release, err := s.beginOperation(ctx, database)
+	unlockPacked, err := s.lockDirectoryIOForKey(ctx, database)
 	if err != nil {
 		return nil, err
 	}
-	defer release()
+	defer unlockPacked()
 	err = s.withReceiptDB(ctx, database, false, func(db *bolt.DB) error {
 		return db.View(func(tx *bolt.Tx) error {
 			bucket := tx.Bucket(receiptBucket)
@@ -203,6 +222,9 @@ func (s *FileStore) putReceiptIfPacked(ctx context.Context, key, filename string
 // A new ingest outcome and its idempotency alias share one transaction and
 // durability barrier. Existing loose or packed keys use the usual CAS path.
 func (s *FileStore) putNewIngestReceiptPair(ctx context.Context, batchKey, aliasKey string, data []byte) (ObjectMeta, bool, error) {
+	if batchKey == aliasKey {
+		return ObjectMeta{}, false, nil
+	}
 	batch, batchOK := s.receipt(batchKey)
 	alias, aliasOK := s.receipt(aliasKey)
 	if !batchOK || !aliasOK || !batch.ingest || !alias.ingest || batch.database != alias.database {
@@ -213,8 +235,11 @@ func (s *FileStore) putNewIngestReceiptPair(ctx context.Context, batchKey, alias
 		return ObjectMeta{}, false, err
 	}
 	defer release()
-	// Batch paths sort before idempotency paths, as in loose compaction.
-	for _, key := range []string{batchKey, aliasKey} {
+	lockKeys := [2]string{batchKey, aliasKey}
+	if lockKeys[0] > lockKeys[1] {
+		lockKeys[0], lockKeys[1] = lockKeys[1], lockKeys[0]
+	}
+	for _, key := range lockKeys {
 		unlock, err := s.lockObjectContext(ctx, key)
 		if err != nil {
 			return ObjectMeta{}, false, err
@@ -275,7 +300,7 @@ func (s *FileStore) putNewIngestReceiptBatch(ctx context.Context, items []packed
 	if len(items) == 0 {
 		return nil, true, nil
 	}
-	if len(items) == 1 && items[0].aliasKey != "" {
+	if len(items) == 1 && items[0].aliasKey != "" && items[0].aliasKey != items[0].batchKey {
 		meta, ok, err := s.putNewIngestReceiptPair(ctx, items[0].batchKey, items[0].aliasKey, items[0].data)
 		if !ok || err != nil {
 			return nil, ok, err

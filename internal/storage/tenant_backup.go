@@ -730,12 +730,11 @@ func (s *TenantStore) taskResultIdentityFromKey(key string) (string, string, boo
 	if !ok || ValidateTenantID(tenantID) != nil {
 		return "", "", false
 	}
-	name := path.Base(tail)
-	if !strings.HasSuffix(name, ".parquet") {
+	if strings.Contains(tail, "/") || !strings.HasSuffix(tail, ".parquet") {
 		return "", "", false
 	}
-	taskID, err := url.PathUnescape(strings.TrimSuffix(name, ".parquet"))
-	if err != nil || taskID == "" {
+	taskID, err := url.PathUnescape(strings.TrimSuffix(tail, ".parquet"))
+	if err != nil || taskID == "" || key != s.taskResultKey(tenantID, taskID) {
 		return "", "", false
 	}
 	return tenantID, taskID, true

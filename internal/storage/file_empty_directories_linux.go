@@ -3,6 +3,7 @@
 package storage
 
 import (
+	"errors"
 	"io"
 
 	"golang.org/x/sys/unix"
@@ -17,7 +18,14 @@ func seekEmptyDirectoryFrame(frame *emptyDirectoryFrame) error {
 
 func readEmptyDirectoryFrame(frame *emptyDirectoryFrame) ([]string, error) {
 	var buf [4096]byte
-	n, err := unix.ReadDirent(int(frame.file.Fd()), buf[:])
+	var n int
+	var err error
+	for {
+		n, err = unix.ReadDirent(int(frame.file.Fd()), buf[:])
+		if !errors.Is(err, unix.EINTR) {
+			break
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

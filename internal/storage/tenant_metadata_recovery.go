@@ -189,13 +189,14 @@ func (s *TenantStore) scheduleTenantMetadataRepair(tenant string) {
 	defer s.metadataRepairMu.Unlock()
 	if s.metadataRepairs == nil {
 		s.metadataRepairs = make(map[string]bool)
-		s.metadataRepairQueue = make(chan string, 64)
+		queue := make(chan string, 64)
+		s.metadataRepairQueue = queue
 		if !s.StartBackground(context.Background(), func(ctx context.Context) {
 			for {
 				select {
 				case <-ctx.Done():
 					return
-				case tenant := <-s.metadataRepairQueue:
+				case tenant := <-queue:
 					attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
 					source, err := s.repairLocalTenantMetadata(attempt, tenant)
 					cancel()

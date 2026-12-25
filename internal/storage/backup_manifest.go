@@ -140,10 +140,14 @@ func (s *TenantStore) validateBackupManifest(ctx context.Context, manifest Tenan
 		}
 		report.Objects++
 		report.Bytes += int64(len(data))
-		if ref.Bytes > 0 && int64(len(data)) != ref.Bytes {
+		if ref.Bytes <= 0 {
+			report.Issues = append(report.Issues, "object "+ref.Key+" bytes reference is missing")
+		} else if int64(len(data)) != ref.Bytes {
 			report.Issues = append(report.Issues, "object "+ref.Key+" bytes mismatch")
 		}
-		if ref.SHA256 != "" && codec.ContentHash(data) != ref.SHA256 {
+		if ref.SHA256 == "" {
+			report.Issues = append(report.Issues, "object "+ref.Key+" sha256 reference is missing")
+		} else if codec.ContentHash(data) != ref.SHA256 {
 			report.Issues = append(report.Issues, "object "+ref.Key+" sha256 mismatch")
 		}
 	}

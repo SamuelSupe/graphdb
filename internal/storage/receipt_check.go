@@ -1,12 +1,15 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path"
+	"runtime"
 	"runtime/debug"
+	"time"
 
 	bolt "go.etcd.io/bbolt"
 )
@@ -95,6 +98,11 @@ func CheckLocalReceiptDatabase(ctx context.Context, root, prefix, tenant string)
 				first = issue
 			}
 		}
+		// bbolt's Tx.Check runs in a child goroutine whose defer close(ch)
+		// unblocks this loop before a page-assertion panic terminates the
+		// process. Wait for the checker goroutine to exit before returning
+		// success or unmapping the database.
+		waitForBoltCheckGoroutineExit()
 		return errors.Join(first, ctx.Err())
 	})
 	if err != nil {
@@ -107,3 +115,26 @@ type receiptCheckStrings struct{}
 
 func (receiptCheckStrings) KeyToString([]byte) string   { return "<receipt key>" }
 func (receiptCheckStrings) ValueToString([]byte) string { return "<receipt value>" }
+
+func waitForBoltCheckGoroutineExit() {
+	buf := make([]byte, 16<<10)
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for spin := 0; ; spin++ {
+		n := runtime.Stack(buf, true)
+		for n == len(buf) && len(buf) < 1<<20 {
+			buf = make([]byte, len(buf)*2)
+			n = runtime.Stack(buf, true)
+		}
+		if !bytes.Contains(buf[:n], []byte("go.etcd.io/bbolt.(*Tx).Check.func")) {
+			return
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+		if spin < 8 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
