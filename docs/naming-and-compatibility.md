@@ -110,7 +110,7 @@ Standalone recovery is enabled by default for every tenant. Valid pending or bac
 
 ## Build toolchain
 
-Release binaries use Go1.27.3. The module toolchain, CI and Docker build pin that version; independent downloads check actual binary build information. The module language minimum is separate from the release compiler; HTTP/module namespaces stay unchanged.
+Release binaries use Go 1.27.5. The module toolchain, CI and Docker build pin that version; independent downloads check actual binary build information. The module language minimum is separate from the release compiler; HTTP/module namespaces stay unchanged.
 
 ## 2.4.4 identity matching and rollback
 

@@ -76,7 +76,7 @@ GraphQL 入口为 `POST /v1/query/graphql`；已弃用的文本 DSL 别名仍然
 
 ## 构建工具链
 
-本发行统一由 Go 1.27.3 编译；go.mod 的 toolchain、CI 和 Docker 构建固定此版本，独立下载核对实际 binary build info。Go 模块最低语言版本不是发行编译器版本，HTTP/模块命名空间不变。
+本发行统一由 Go 1.27.5 编译；go.mod 的 toolchain、CI 和 Docker 构建固定此版本，独立下载核对实际 binary build info。Go 模块最低语言版本不是发行编译器版本，HTTP/模块命名空间不变。
 
 ## 2.4.4 身份匹配与回退边界
 

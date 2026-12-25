@@ -2,7 +2,7 @@ module github.com/SamuelSupe/graphdb/v2
 
 go 1.26.0
 
-toolchain go1.27.3
+toolchain go1.27.5
 
 require (
 	github.com/apache/arrow-go/v18 v18.6.0
