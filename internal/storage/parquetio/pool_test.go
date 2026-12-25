@@ -63,3 +63,35 @@ func TestPooledAllocatorAlignmentZeroingAndRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestPooledAllocatorScrubsSlackCapacityOnFreeAndShrink(t *testing.T) {
+	alloc := newPooledAllocator()
+	first := alloc.Allocate(1024)
+	for i := range first {
+		first[i] = 0xAB
+	}
+	shrunk := alloc.Reallocate(64, first)
+	if len(shrunk) != 64 || cap(shrunk) < 1024 {
+		t.Fatalf("shrunk len=%d cap=%d", len(shrunk), cap(shrunk))
+	}
+	for i := 64; i < 1024; i++ {
+		if shrunk[:cap(shrunk)][i] != 0 {
+			t.Fatalf("Reallocate shrink left non-zero byte at %d: %#x", i, shrunk[:cap(shrunk)][i])
+		}
+	}
+	for i := range shrunk {
+		shrunk[i] = 0xCD
+	}
+	alloc.Free(shrunk)
+
+	// Reallocate a smaller slice from the same 1024-byte bucket and inspect
+	// slack capacity [len:cap] to verify no prior tenant data remains.
+	second := alloc.Allocate(700)
+	full := second[:cap(second)]
+	for i, b := range full {
+		if b != 0 {
+			t.Fatalf("recycled buffer byte %d (len=%d, cap=%d) = %#x, want 0", i, len(second), cap(second), b)
+		}
+	}
+	alloc.Free(second)
+}
