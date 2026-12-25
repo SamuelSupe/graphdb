@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import ssl
 from urllib import parse
 
@@ -7,12 +8,19 @@ from .ops import OpsMixin
 from .query import QueryMixin
 from .read import ReadMixin
 from .tenant import TenantMixin
-from .transport import TransportMixin, _ConnectionPool
+from .transport import TransportMixin, _ConnectionPool, _merge_headers
 from .write import WriteMixin
 
 SDK_VERSION = "2.8.2"
 DEFAULT_TIMEOUT_SECONDS = 60.0
 _MAX_POOLED_CONNECTIONS = 16
+
+
+def _validate_positive_timeout(value: float | None, name: str = "timeout") -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a positive finite number")
 
 
 class GraphDBClient(TenantMixin, WriteMixin, ReadMixin, QueryMixin, OpsMixin, TransportMixin):
@@ -26,21 +34,25 @@ class GraphDBClient(TenantMixin, WriteMixin, ReadMixin, QueryMixin, OpsMixin, Tr
         ssl_context: ssl.SSLContext | None = None,
         _pool: _ConnectionPool | None = None,
     ) -> None:
-        cleaned_url = base_url.strip().rstrip("/")
-        parsed = parse.urlsplit(cleaned_url)
+        raw_url = base_url.strip()
+        parsed = parse.urlsplit(raw_url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
             raise ValueError("base_url must use http or https with a host")
+        if parsed.query or parsed.fragment or "?" in raw_url or "#" in raw_url:
+            raise ValueError("base_url must not include query or fragment")
         # Eagerly validate port syntax (raises ValueError on non-numeric/out-of-range port).
         _ = parsed.port
+        _validate_positive_timeout(timeout, "timeout")
+        cleaned_url = raw_url.rstrip("/")
         self.base_url = cleaned_url
-        self._parsed_base = parsed
+        self._parsed_base = parse.urlsplit(cleaned_url)
         self.tenant_id = tenant_id
         self.timeout = timeout
         self._ssl_context = ssl_context
-        self.headers = {"User-Agent": f"graphdb-python-sdk/{SDK_VERSION}"}
+        base_headers = {"User-Agent": f"graphdb-python-sdk/{SDK_VERSION}"}
         if bearer_token and bearer_token.strip():
-            self.headers["Authorization"] = f"Bearer {bearer_token.strip()}"
-        self.headers.update(headers or {})
+            base_headers["Authorization"] = f"Bearer {bearer_token.strip()}"
+        self.headers = _merge_headers(base_headers, headers)
         self._owns_pool = _pool is None
         self._pool: _ConnectionPool = (
             _pool if _pool is not None else _ConnectionPool(maxsize=_MAX_POOLED_CONNECTIONS)

@@ -46,4 +46,5 @@ class ReadMixin:
         return query
 
     def _url_path(self, path: str, query: dict) -> str:
-        return path + ("?" + self._encode_query(query) if query else "")
+        encoded = self._encode_query(query)
+        return f"{path}?{encoded}" if encoded else path

@@ -28,10 +28,18 @@ class NDJSONStream:
                 if not isinstance(item, dict):
                     raise ValueError("expected JSON object in NDJSON stream")
                 done = done or item.get("done") is True
-                if item.get("done") is True and item.get("error"):
+                if item.get("done") is True and (item.get("error") or item.get("code")):
+                    raw_code = item.get("code")
+                    code = raw_code if isinstance(raw_code, str) else ""
+                    raw_msg = item.get("message") or item.get("error") or code
+                    message = raw_msg if isinstance(raw_msg, str) else str(raw_msg)
                     raise GraphDBAPIError(
-                        200, code=item.get("code", ""), message=item.get("message") or item["error"],
-                        retryable=bool(item.get("retryable")), detail=item.get("detail"), body=line,
+                        200,
+                        code=code,
+                        message=message,
+                        retryable=bool(item.get("retryable")),
+                        detail=item.get("detail"),
+                        body=line,
                     )
                 yield item
         if self._require_done and not done:

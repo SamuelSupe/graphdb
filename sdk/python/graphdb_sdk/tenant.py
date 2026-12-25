@@ -73,4 +73,6 @@ class TenantMixin:
         return self._json("POST", f"/v1/tenants/{self._escape(tenant_id)}/{action}", tenant_id=None)
 
     def _escape(self, value: str) -> str:
+        if not isinstance(value, str) or value in ("", ".", ".."):
+            raise ValueError(f"invalid path segment {value!r}")
         return parse.quote(value, safe="")
