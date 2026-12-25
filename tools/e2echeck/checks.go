@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -498,7 +499,7 @@ func (r *runner) checkIndexDDL(ctx context.Context) error {
 func (r *runner) waitIndexTask(ctx context.Context, taskID string) error {
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		resp, err := r.writer.do(ctx, http.MethodGet, "/v1/indexes/tasks/"+taskID, nil, http.StatusOK)
+		resp, err := r.writer.do(ctx, http.MethodGet, "/v1/indexes/tasks/"+url.PathEscape(taskID), nil, http.StatusOK)
 		if err != nil {
 			return err
 		}

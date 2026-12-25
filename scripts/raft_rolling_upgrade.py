@@ -9,21 +9,61 @@ the selected version pair must be qualified before executing an upgrade.
 import argparse
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f'HTTP redirects are disabled ({msg})', headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def validate_endpoint_url(raw_url):
+    if not isinstance(raw_url, str):
+        raise ValueError('endpoint url must be an http or https URL')
+    cleaned = raw_url.strip()
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme not in ('http', 'https') or not parsed.netloc or not parsed.hostname:
+        raise ValueError(f'endpoint url must use http or https with a host: {raw_url!r}')
+    if parsed.query or parsed.fragment or '?' in cleaned or '#' in cleaned:
+        raise ValueError(f'endpoint url must not include query or fragment: {raw_url!r}')
+    _ = parsed.port
+    return cleaned.rstrip('/')
+
+
+def _build_matches(current, target_version, target_commit):
+    build = current.get('build') if isinstance(current, dict) else None
+    if not isinstance(build, dict):
+        return False
+    return build.get('version') == target_version and (
+        not target_commit or build.get('commit') == target_commit
+    )
+
+
 def request(group, node, path, method='GET'):
+    base_url = validate_endpoint_url(node['url'])
     token = os.environ[group.get('token_env', 'GRAPHDB_RAFT_TOKEN')]
-    req = urllib.request.Request(node['url'].rstrip('/')+path, method=method,
+    req = urllib.request.Request(base_url+path, method=method,
         data=b'' if method == 'POST' else None,
         headers={'Authorization': 'Bearer '+token, 'X-Raft-Cluster': group['cluster_id']})
-    with urllib.request.urlopen(req, timeout=35) as response:
-        return json.loads(response.read() or b'{}')
+    try:
+        with _NO_REDIRECT_OPENER.open(req, timeout=35) as response:
+            return json.loads(response.read() or b'{}')
+    except urllib.error.HTTPError as err:
+        try:
+            err.close()
+        except Exception:
+            pass
+        raise
 
 
 def status(group, node):
@@ -61,8 +101,9 @@ def wait_group(group, timeout):
 
 def upgrade(inventory, execute, target_version, target_commit, timeout, emit, force=False):
     for group in inventory['groups']:
-        if group.get('protocol_version', 1) not in (1, 2, 3, 4):
-            parser.error('each group protocol_version must be 1, 2, 3 or 4')
+        protocol_version = group.get('protocol_version', 1)
+        if isinstance(protocol_version, bool) or protocol_version not in (1, 2, 3, 4):
+            raise ValueError('each group protocol_version must be 1, 2, 3 or 4')
         report = wait_group(group, timeout)
         emit(group['cluster_id'], 'preflight', leader_id=report['leader_id'])
     router_group = {'cluster_id': '', 'token_env': inventory.get('router_token_env', 'GRAPHDB_RAFT_TOKEN')}
@@ -79,8 +120,7 @@ def upgrade(inventory, execute, target_version, target_commit, timeout, emit, fo
         ordered = sorted(group['nodes'], key=lambda node: node['id'] == report['leader_id'])
         for node in ordered:
             current = status(group, node)
-            if (not force and current['build']['version'] == target_version and
-                    (not target_commit or current['build']['commit'] == target_commit)):
+            if not force and _build_matches(current, target_version, target_commit):
                 emit(group['cluster_id'], 'already_upgraded', node_id=node['id'])
                 continue
             wait_group(group, timeout)
@@ -93,8 +133,7 @@ def upgrade(inventory, execute, target_version, target_commit, timeout, emit, fo
             while True:
                 try:
                     current = status(group, node)
-                    if (current['build']['version'] == target_version and
-                            (not target_commit or current['build']['commit'] == target_commit) and
+                    if (_build_matches(current, target_version, target_commit) and
                             not current.get('draining') and not current.get('error') and
                             not current.get('snapshot_error') and current['applied_index'] >= current['commit_index']):
                         break
@@ -107,7 +146,7 @@ def upgrade(inventory, execute, target_version, target_commit, timeout, emit, fo
             emit(group['cluster_id'], 'rejoined', node_id=node['id'], build=current['build'])
     for router in inventory.get('routers', []):
         current = request(router_group, router, '/v1/health')
-        if not force and current['build']['version'] == target_version and (not target_commit or current['build']['commit'] == target_commit):
+        if not force and _build_matches(current, target_version, target_commit):
             emit('', 'already_upgraded', router_id=router['id'])
             continue
         for peer in inventory['routers']:
@@ -121,8 +160,7 @@ def upgrade(inventory, execute, target_version, target_commit, timeout, emit, fo
         while True:
             try:
                 current = request(router_group, router, '/v1/health')
-                if (current['build']['version'] == target_version and (not target_commit or current['build']['commit'] == target_commit)
-                        and not current.get('draining')):
+                if _build_matches(current, target_version, target_commit) and not current.get('draining'):
                     request(router_group, router, '/v1/readiness')
                     break
             except (OSError, urllib.error.URLError, TimeoutError):
@@ -144,25 +182,43 @@ def main():
     parser.add_argument('--timeout', type=float, default=180)
     parser.add_argument('--report', type=Path)
     args = parser.parse_args()
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error('--timeout must be a positive finite number')
     if args.execute and not args.target_version:
         parser.error('--execute requires --target-version')
     inventory = json.loads(args.inventory.read_text())
     seen = set()
-    if inventory.get('routers') and len(inventory['routers']) < 2:
-        parser.error('router upgrades require at least two routers behind a load balancer')
+    routers = inventory.get('routers', [])
+    if routers:
+        if len(routers) < 2:
+            parser.error('router upgrades require at least two routers behind a load balancer')
+        router_ids = [router.get('id') for router in routers]
+        if any(rid is None for rid in router_ids) or len(router_ids) != len(set(router_ids)):
+            parser.error('each router must have a distinct id')
     for group in inventory['groups']:
         if group['cluster_id'] in seen:
             parser.error('duplicate group')
         seen.add(group['cluster_id'])
+        protocol_version = group.get('protocol_version', 1)
+        if isinstance(protocol_version, bool) or protocol_version not in (1, 2, 3, 4):
+            parser.error('each group protocol_version must be 1, 2, 3 or 4')
         ids = [node['id'] for node in group['nodes']]
         if len(ids) < 3 or len(ids) != len(set(ids)):
             parser.error('each group needs at least three distinct voting nodes')
         for node in group['nodes']:
+            try:
+                validate_endpoint_url(node.get('url'))
+            except ValueError as err:
+                parser.error(str(err))
             restart = node.get('restart')
             if args.execute and (not isinstance(restart, list) or not restart or
                     not all(isinstance(arg, str) for arg in restart)):
                 parser.error('restart must be an argv array')
-    for router in inventory.get('routers', []):
+    for router in routers:
+        try:
+            validate_endpoint_url(router.get('url'))
+        except ValueError as err:
+            parser.error(str(err))
         if args.execute and (not isinstance(router.get('restart'), list) or not router['restart'] or
                 not all(isinstance(arg, str) for arg in router['restart'])):
             parser.error('router restart must be an argv array')

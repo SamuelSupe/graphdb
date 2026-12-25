@@ -69,7 +69,7 @@ echo "Reading tenants from the configured GGraphDB storage..."
 tenant_json="$("$graphdb_bin" "${list_args[@]}")"
 if ! jq -e '
   .tenants | type == "array" and
-  all(.[]; (.tenant_id | type == "string") and (.tenant_id | length > 0))
+  all(.[]; (.tenant_id | type == "string") and (.tenant_id | length > 0) and (.tenant_id | test("[\r\n]") | not))
 ' >/dev/null <<<"$tenant_json"; then
   echo "unexpected graphdb list-tenants response" >&2
   exit 1

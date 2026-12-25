@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -21,39 +22,49 @@ type storeFlags struct {
 }
 
 func main() {
-	if err := run(); err != nil {
+	if err := runWithArgs(os.Args[1:], os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
+func runWithArgs(args []string, stdout io.Writer) error {
 	var source storeFlags
 	var target storeFlags
-	tenantID := flag.String("tenant", "", "source tenant id")
-	targetTenantID := flag.String("target-tenant", "", "target tenant id; must match -tenant for byte-copy migration")
-	dryRun := flag.Bool("dry-run", false, "report planned copy without writing target objects")
-	overwrite := flag.Bool("overwrite", false, "replace existing target tenant after staging and validation")
+	fs := flag.NewFlagSet("tenantmigrate", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	tenantID := fs.String("tenant", "", "source tenant id")
+	targetTenantID := fs.String("target-tenant", "", "target tenant id; must match -tenant for byte-copy migration")
+	dryRun := fs.Bool("dry-run", false, "report planned copy without writing target objects")
+	overwrite := fs.Bool("overwrite", false, "replace existing target tenant after staging and validation")
 
-	addStoreFlags("source", &source)
-	addStoreFlags("target", &target)
-	flag.Parse()
+	addStoreFlags(fs, "source", &source)
+	addStoreFlags(fs, "target", &target)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
 	if strings.TrimSpace(*tenantID) == "" {
 		return fmt.Errorf("-tenant is required")
 	}
-	sourceStore, err := openStore(source)
+	sourceKind := strings.ToLower(strings.TrimSpace(source.kind))
+	targetKind := strings.ToLower(strings.TrimSpace(target.kind))
+	if err := validateStoreFlags("source", source, true); err != nil {
+		return err
+	}
+	if err := validateStoreFlags("target", target, false); err != nil {
+		return err
+	}
+	sourceStore, err := openStore(source, false)
 	if err != nil {
 		return fmt.Errorf("source store: %w", err)
 	}
 	defer sourceStore.Close()
-	sourceKind := strings.ToLower(strings.TrimSpace(source.kind))
-	targetKind := strings.ToLower(strings.TrimSpace(target.kind))
 	sourceRoot := canonicalLocalDir(source.dataDir)
 	targetRoot := canonicalLocalDir(target.dataDir)
 	targetStore := sourceStore
 	if sourceRoot != targetRoot || sourceKind != "local" || targetKind != "local" {
-		targetStore, err = openStore(target)
+		targetStore, err = openStore(target, *dryRun)
 		if err != nil {
 			return fmt.Errorf("target store: %w", err)
 		}
@@ -83,27 +94,54 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	encoder := json.NewEncoder(os.Stdout)
+	encoder := json.NewEncoder(stdout)
 	encoder.SetIndent("", "  ")
 	return encoder.Encode(report)
 }
 
-func addStoreFlags(prefix string, target *storeFlags) {
-	flag.StringVar(&target.kind, prefix+"-storage", "local", "storage kind: local")
-	flag.StringVar(&target.prefix, prefix+"-prefix", "graphdb", "GGraphDB object prefix")
-	flag.StringVar(&target.dataDir, prefix+"-data-dir", ".graphdb", "local data directory")
+func addStoreFlags(fs *flag.FlagSet, prefix string, target *storeFlags) {
+	fs.StringVar(&target.kind, prefix+"-storage", "local", "storage kind: local")
+	fs.StringVar(&target.prefix, prefix+"-prefix", "graphdb", "GGraphDB object prefix")
+	fs.StringVar(&target.dataDir, prefix+"-data-dir", ".graphdb", "local data directory")
 }
 
-func openStore(cfg storeFlags) (*storage.FileStore, error) {
+func validateStoreFlags(role string, cfg storeFlags, mustExist bool) error {
+	if strings.ToLower(strings.TrimSpace(cfg.kind)) != "local" {
+		return fmt.Errorf("%s store: unsupported storage kind %q", role, cfg.kind)
+	}
+	dir := strings.TrimSpace(cfg.dataDir)
+	if dir == "" {
+		return fmt.Errorf("%s store: -%s-data-dir must not be empty", role, role)
+	}
+	if mustExist {
+		info, err := os.Stat(dir)
+		if err != nil {
+			return fmt.Errorf("%s store: %w", role, err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%s store: %q is not a directory", role, dir)
+		}
+	}
+	return nil
+}
+
+func openStore(cfg storeFlags, readOnlyIfMissing bool) (*storage.FileStore, error) {
 	switch strings.ToLower(strings.TrimSpace(cfg.kind)) {
 	case "local":
-		return storage.OpenFileStore(cfg.dataDir)
+		dir := strings.TrimSpace(cfg.dataDir)
+		if readOnlyIfMissing {
+			if _, err := os.Stat(dir); os.IsNotExist(err) {
+				return storage.NewFileStore(dir), nil
+			}
+		}
+		return storage.OpenFileStore(dir)
 	default:
 		return nil, fmt.Errorf("unsupported storage kind %q", cfg.kind)
 	}
 }
 
 func canonicalLocalDir(dir string) string {
+	dir = strings.TrimSpace(dir)
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return filepath.Clean(dir)

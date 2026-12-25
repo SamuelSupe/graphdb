@@ -35,7 +35,12 @@ func newClient(baseURL string, tenant string, timeout time.Duration) *apiClient 
 	if timeout <= 0 {
 		timeout = 2 * time.Minute
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
 	transport.MaxIdleConns = 128
 	transport.MaxIdleConnsPerHost = 64
 	return &apiClient{
@@ -121,12 +126,9 @@ func (c *apiClient) runSavedQuery(ctx context.Context, metrics *registry) error 
 
 func (c *apiClient) rebuildIndexes(ctx context.Context, metrics *registry, timeout time.Duration) error {
 	if timeout <= 0 {
-		_, err := c.do(ctx, metrics, "rebuild-indexes", http.MethodPost, "/v1/indexes/rebuild", nil, http.StatusOK)
-		return err
+		timeout = c.timeout
 	}
-	child, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	_, err := c.do(child, metrics, "rebuild-indexes", http.MethodPost, "/v1/indexes/rebuild", nil, http.StatusOK)
+	_, err := c.doWithHeadersTimeout(ctx, metrics, "rebuild-indexes", http.MethodPost, "/v1/indexes/rebuild", nil, nil, timeout, http.StatusOK)
 	return err
 }
 
@@ -145,8 +147,12 @@ func (c *apiClient) do(ctx context.Context, metrics *registry, name string, meth
 }
 
 func (c *apiClient) doWithHeaders(ctx context.Context, metrics *registry, name string, method string, path string, body any, headers map[string]string, want ...int) (apiResponse, error) {
+	return c.doWithHeadersTimeout(ctx, metrics, name, method, path, body, headers, c.timeout, want...)
+}
+
+func (c *apiClient) doWithHeadersTimeout(ctx context.Context, metrics *registry, name string, method string, path string, body any, headers map[string]string, timeout time.Duration, want ...int) (apiResponse, error) {
 	start := time.Now()
-	resp, err := c.request(ctx, method, path, body, headers)
+	resp, err := c.requestWithTimeout(ctx, method, path, body, headers, timeout)
 	if err == nil && !statusAllowed(resp.status, want) {
 		err = fmt.Errorf("%s returned %d, want %v: %s", path, resp.status, want, string(resp.body))
 	}
@@ -155,9 +161,13 @@ func (c *apiClient) doWithHeaders(ctx context.Context, metrics *registry, name s
 }
 
 func (c *apiClient) request(ctx context.Context, method string, path string, body any, headers map[string]string) (apiResponse, error) {
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline && c.timeout > 0 {
+	return c.requestWithTimeout(ctx, method, path, body, headers, c.timeout)
+}
+
+func (c *apiClient) requestWithTimeout(ctx context.Context, method string, path string, body any, headers map[string]string, timeout time.Duration) (apiResponse, error) {
+	if timeout > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, c.timeout)
+		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
 	var reader io.Reader

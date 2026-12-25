@@ -54,7 +54,8 @@ import pathlib
 import sys
 
 root = pathlib.Path(sys.argv[1])
-reports = [json.loads(path.read_text()) for path in sorted(root.glob("*.json"))]
+report_paths = [path for path in sorted(root.glob("*.json")) if path.name != "summary.json"]
+reports = [json.loads(path.read_text()) for path in report_paths]
 summary = {
     "schema_version": 1,
     "profile": sys.argv[2],
@@ -65,7 +66,7 @@ summary = {
             "elapsed_ms": report.get("elapsed_ms"),
             "planned_graph": report.get("planned_graph"),
         }
-        for path, report in zip(sorted(root.glob("*.json")), reports)
+        for path, report in zip(report_paths, reports)
     ],
 }
 (root / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

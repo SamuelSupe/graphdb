@@ -29,7 +29,12 @@ type apiResponse struct {
 }
 
 func newClient(baseURL string, tenant string) *apiClient {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
 	transport.MaxIdleConns = 64
 	transport.MaxIdleConnsPerHost = 32
 	return &apiClient{

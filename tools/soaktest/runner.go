@@ -193,6 +193,13 @@ func (r *soakRunner) tryStartSnapshotExport(now time.Time) bool {
 	if !r.snapshotExportRunning.CompareAndSwap(false, true) {
 		return false
 	}
+	// Re-check cooldown after acquiring the running flag to avoid a TOCTOU race
+	// when another goroutine started and finished while we checked next.
+	next = r.nextSnapshotExportAt.Load()
+	if next > 0 && now.Before(time.Unix(0, next)) {
+		r.snapshotExportRunning.Store(false)
+		return false
+	}
 	if r.cfg.snapshotExportInterval > 0 {
 		r.nextSnapshotExportAt.Store(now.Add(r.cfg.snapshotExportInterval).UnixNano())
 	}

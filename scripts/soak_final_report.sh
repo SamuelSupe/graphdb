@@ -33,5 +33,5 @@ GOCACHE="${GOCACHE:-$ROOT/.gocache}" go run -mod=readonly ./tools/soakreport \
   -max-reader-unready-ratio "${SOAK_MAX_READER_UNREADY_RATIO:-0.20}" \
   -max-index-unhealthy-samples "${SOAK_MAX_INDEX_UNHEALTHY_SAMPLES:-3}" \
   -max-final-commit-tail "${SOAK_MAX_FINAL_COMMIT_TAIL:-300}" \
-  -require-reader-restart "${SOAK_REQUIRE_READER_RESTART:-true}" \
+  -require-reader-restart="${SOAK_REQUIRE_READER_RESTART:-true}" \
   -require-operation "$REQUIRED_OPERATIONS"

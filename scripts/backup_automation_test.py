@@ -247,6 +247,44 @@ class BackupAutomationTest(unittest.TestCase):
         self.assertEqual(self.worker().state["last_backup_version"], 1)
         self.assertEqual(len(self.client.started), 3)
 
+    def test_null_fields_and_invalid_backup_version_do_not_crash_or_corrupt_state(self):
+        # Null tasks list during unknown-outcome reconciliation raises AutomationError cleanly.
+        worker = self.worker()
+        worker.state["cycle"] = "null-tasks"
+        worker.prepare("backup")
+        worker.state["pending"]["outcome"] = "unknown"
+        worker.save()
+        with patch.object(self.client, "list_tasks", return_value={"tasks": None}):
+            with self.assertRaises(AutomationError):
+                self.worker().run(self.now + 5)
+
+        # Invalid backup version (bool/negative/missing) raises AutomationError without corrupting state file.
+        for path in self.directory.iterdir():
+            path.unlink()
+        for bad_result in (
+            None,
+            {"destination": "object", "backup_key": "s3://b/k", "version": True},
+            {"destination": "object", "backup_key": "s3://b/k", "version": -1},
+            {"destination": "object", "backup_key": None, "version": 1},
+        ):
+            with self.subTest(bad_result=bad_result):
+                for path in self.directory.iterdir():
+                    path.unlink()
+                self.client = FakeCluster()
+                orig_make = self.client.make_task
+
+                def make_bad(task_type, params, _orig=orig_make, _res=bad_result):
+                    task = _orig(task_type, params)
+                    task["result"] = _res
+                    return task
+
+                self.client.make_task = make_bad
+                w = self.worker()
+                self.fail_run(w)
+                # Reloading state must succeed (not permanently bricked by invalid backup_version).
+                reloaded = self.worker()
+                self.assertEqual(reloaded.state["phase"], "backup")
+
 
 if __name__ == "__main__":
     unittest.main()

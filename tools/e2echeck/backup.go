@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"reflect"
 	"time"
 
@@ -16,7 +17,8 @@ func (r *runner) checkBackupRestore(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	backup, err := r.writer.do(ctx, http.MethodPost, "/v1/tenants/"+r.cfg.tenant+"/backup", nil, http.StatusAccepted)
+	escapedTenant := url.PathEscape(r.cfg.tenant)
+	backup, err := r.writer.do(ctx, http.MethodPost, "/v1/tenants/"+escapedTenant+"/backup", nil, http.StatusAccepted)
 	if err != nil {
 		return err
 	}
@@ -36,7 +38,7 @@ func (r *runner) checkBackupRestore(ctx context.Context) error {
 	if _, err = r.reader.do(ctx, http.MethodGet, entityPath("backup-transient"), nil, http.StatusOK); err != nil {
 		return err
 	}
-	restore, err := r.writer.do(ctx, http.MethodPost, "/v1/tenants/"+r.cfg.tenant+"/restore", map[string]any{"backup_key": key, "overwrite": true}, http.StatusAccepted)
+	restore, err := r.writer.do(ctx, http.MethodPost, "/v1/tenants/"+escapedTenant+"/restore", map[string]any{"backup_key": key, "overwrite": true}, http.StatusAccepted)
 	if err != nil {
 		return err
 	}
@@ -59,7 +61,7 @@ func (r *runner) waitTask(ctx context.Context, id string) (apiResponse, error) {
 		return apiResponse{}, fmt.Errorf("missing task id")
 	}
 	for {
-		response, err := r.writer.do(ctx, http.MethodGet, "/v1/tasks/"+id, nil, http.StatusOK)
+		response, err := r.writer.do(ctx, http.MethodGet, "/v1/tasks/"+url.PathEscape(id), nil, http.StatusOK)
 		if err != nil {
 			return response, err
 		}

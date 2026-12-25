@@ -89,3 +89,32 @@ func TestSnapshotExportThrottle(t *testing.T) {
 		t.Fatal("export after cooldown was throttled")
 	}
 }
+
+func TestSnapshotExportThrottleConcurrentRace(t *testing.T) {
+	runner := newSoakRunner(config{snapshotExportInterval: time.Hour}, nil, nil, nil, nil, nil, 0)
+	now := time.Unix(1000, 0)
+	var started sync.WaitGroup
+	var wg sync.WaitGroup
+	wins := make(chan struct{}, 32)
+	gate := make(chan struct{})
+	for i := 0; i < 32; i++ {
+		started.Add(1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			started.Done()
+			<-gate
+			if runner.tryStartSnapshotExport(now) {
+				wins <- struct{}{}
+				runner.snapshotExportRunning.Store(false)
+			}
+		}()
+	}
+	started.Wait()
+	close(gate)
+	wg.Wait()
+	close(wins)
+	if len(wins) != 1 {
+		t.Fatalf("concurrent snapshot export wins = %d, want 1", len(wins))
+	}
+}

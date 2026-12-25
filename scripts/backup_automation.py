@@ -128,8 +128,12 @@ class BackupWorker:
         self.save()
 
     def matches(self, task):
+        if not isinstance(task, dict):
+            return False
         pending = self.state["pending"]
-        params = task.get("params", {})
+        params = task.get("params")
+        if not isinstance(params, dict):
+            params = {}
         expected = pending["params"]
         return (task.get("tenant_id") == self.client.tenant_id and task.get("type") == pending["type"]
                 and all(params.get(key) == value for key, value in expected.items())
@@ -143,7 +147,10 @@ class BackupWorker:
                 raise AutomationError("persisted task identity or input changed")
             return task
         if pending["outcome"] == "unknown":
-            tasks = self.client.list_tasks(type=pending["type"], limit=1000)["tasks"]
+            listed = self.client.list_tasks(type=pending["type"], limit=1000)
+            tasks = listed.get("tasks") if isinstance(listed, dict) else None
+            if not isinstance(tasks, list):
+                tasks = []
             matched = [task for task in tasks if self.matches(task)]
             if len(matched) != 1:
                 raise AutomationError("submission outcome unknown; no unique matching task in the bounded listing; refusing resubmission")
@@ -170,7 +177,10 @@ class BackupWorker:
                 raise
             if not self.matches(task):
                 raise AutomationError("task admission returned a different identity or input")
-        pending.update(task_id=task["id"], outcome="accepted")
+        task_id = task.get("id")
+        if not isinstance(task_id, str) or not task_id:
+            raise AutomationError("task admission returned an invalid task ID")
+        pending.update(task_id=task_id, outcome="accepted")
         self.save()
         return task
 
@@ -192,16 +202,26 @@ class BackupWorker:
             if task["status"] != "succeeded":
                 self.sleep(min(self.options.poll_interval, max(0, deadline - self.monotonic())))
                 continue
-            result = task.get("result", {})
+            result = task.get("result")
+            if not isinstance(result, dict):
+                result = {}
             phase = self.state["phase"]
             if phase == "backup":
-                key = result.get("backup_key", "")
-                if not key.startswith("s3://") or result.get("destination") != "object":
-                    raise AutomationError("backup succeeded without an object backup reference")
-                self.state.update(backup_key=key, backup_version=result["version"])
+                key = result.get("backup_key")
+                version = result.get("version")
+                if (
+                    not isinstance(key, str)
+                    or not key.startswith("s3://")
+                    or result.get("destination") != "object"
+                    or type(version) is not int
+                    or version < 0
+                ):
+                    raise AutomationError("backup succeeded without a valid object backup reference")
+                self.state.update(backup_key=key, backup_version=version)
                 self.prepare("verify")
             elif phase == "verify":
-                if result.get("dry_run") is not True or result.get("backup_integrity", {}).get("status") != "ok":
+                integrity = result.get("backup_integrity")
+                if result.get("dry_run") is not True or not isinstance(integrity, dict) or integrity.get("status") != "ok":
                     raise AutomationError("backup readback did not prove manifest and payload integrity")
                 if self.state["drill_due"]:
                     self.prepare("drill")
@@ -267,27 +287,30 @@ def main():
             return 1
         client = GraphDBClient(options.url, timeout=options.http_timeout,
                                bearer_token=os.environ.get("GRAPHDB_BACKUP_AUTOMATION_TOKEN"))
-        while True:
-            failed = False
-            for tenant in dict.fromkeys(options.tenant):
-                worker = None
-                try:
-                    worker = BackupWorker(client.for_tenant(tenant), options.state_dir, options)
-                    status = worker.run(time.monotonic() + options.max_run_seconds)
-                    message = worker.state.get("last_error", "")
-                except Exception as error:
-                    message = str(error)[:1000]
-                    if worker is not None:
-                        try:
-                            worker.failure(error)
-                        except Exception as state_error:
-                            message += "; state persistence failed: " + str(state_error)[:500]
-                    status, failed = "failed", True
-                print(json.dumps({"event": "backup_automation_run", "tenant": tenant, "status": status,
-                                  "state_file": str(worker.path) if worker else "", "last_error": message}), flush=True)
-            if not options.daemon:
-                return 1 if failed else 0
-            time.sleep(min(60, options.retry_initial))
+        try:
+            while True:
+                failed = False
+                for tenant in dict.fromkeys(options.tenant):
+                    worker = None
+                    try:
+                        worker = BackupWorker(client.for_tenant(tenant), options.state_dir, options)
+                        status = worker.run(time.monotonic() + options.max_run_seconds)
+                        message = worker.state.get("last_error", "")
+                    except Exception as error:
+                        message = str(error)[:1000]
+                        if worker is not None:
+                            try:
+                                worker.failure(error)
+                            except Exception as state_error:
+                                message += "; state persistence failed: " + str(state_error)[:500]
+                        status, failed = "failed", True
+                    print(json.dumps({"event": "backup_automation_run", "tenant": tenant, "status": status,
+                                      "state_file": str(worker.path) if worker else "", "last_error": message}), flush=True)
+                if not options.daemon:
+                    return 1 if failed else 0
+                time.sleep(min(60, options.retry_initial))
+        finally:
+            client.close()
 
 
 if __name__ == "__main__":
