@@ -375,7 +375,7 @@ func (m *Metrics) RecordQuery(tenantID string, op string, status string, duratio
 
 func normalizeQueryMetricOp(op string) string {
 	switch op {
-	case "match", "pattern", "neighbors", "traverse", "impact", "shortest_path", "graphql", "gql", "unknown":
+	case "match", "pattern", "neighbors", "neighbors_page", "neighbors_count", "traverse", "impact", "shortest_path", "explain", "profile", "graphql", "gql", "unknown":
 		return op
 	case "":
 		return "unknown"

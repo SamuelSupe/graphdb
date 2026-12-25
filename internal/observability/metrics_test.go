@@ -59,3 +59,20 @@ func TestWriteMetricsIgnoreUnknownPayloadSizes(t *testing.T) {
 		t.Fatalf("unexpected batch sample in:\n%s", body)
 	}
 }
+
+func TestQueryMetricsPreserveDistinctNeighborsAndWrapperOps(t *testing.T) {
+	metrics := NewMetrics()
+	for _, op := range []string{"neighbors_page", "neighbors_count", "explain", "profile"} {
+		metrics.RecordQuery("tenant-a", op, "ok", time.Millisecond, false)
+	}
+	body := string(metrics.SnapshotPrometheus())
+	for _, op := range []string{"neighbors_page", "neighbors_count", "explain", "profile"} {
+		want := fmt.Sprintf(`graphdb_queries_total{tenant="tenant-a",op=%q,status="ok"} 1`, op)
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics missing %q in:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, `op="invalid"`) {
+		t.Fatalf("valid ops recorded as invalid in:\n%s", body)
+	}
+}

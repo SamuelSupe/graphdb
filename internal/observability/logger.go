@@ -53,8 +53,11 @@ func NewBufferedLogWriter(out io.Writer, flushInterval time.Duration) *BufferedL
 
 func (w *BufferedLogWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	n, err := w.bw.Write(p)
-	w.mu.Unlock()
+	if err == nil && w.closed {
+		err = w.bw.Flush()
+	}
 	return n, err
 }
 
@@ -76,6 +79,11 @@ func (w *BufferedLogWriter) Close() error {
 	close(w.stopCh)
 	w.mu.Unlock()
 	<-w.doneCh
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.bw.Buffered() > 0 {
+		return w.bw.Flush()
+	}
 	return nil
 }
 

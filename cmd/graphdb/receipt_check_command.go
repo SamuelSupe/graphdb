@@ -1,14 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/config"
 	"github.com/SamuelSupe/graphdb/v2/internal/storage"
@@ -23,6 +26,7 @@ func runReceiptCheck(cfg config.Config, args []string) error {
 		if err != nil {
 			return err
 		}
+		waitForBoltCheckerExit()
 		return printJSON(map[string]any{"tenant_id": args[1], "receipts_checked": count})
 	}
 	if len(args) != 1 {
@@ -90,4 +94,24 @@ func receiptCheckDiagnostic(stderr []byte) string {
 		return "..." + tail[len(tail)-maxBytes:]
 	}
 	return tail
+}
+
+// bbolt's Tx.Check walks pages in an asynchronous goroutine whose defer closes
+// the error channel even while unwinding a fatal page assertion panic. Wait
+// until that goroutine disappears so a clean return cannot exit 0 before the
+// panic terminates the worker process.
+func waitForBoltCheckerExit() {
+	buf := make([]byte, 64<<10)
+	for {
+		n := runtime.Stack(buf, true)
+		for n == len(buf) {
+			buf = make([]byte, len(buf)*2)
+			n = runtime.Stack(buf, true)
+		}
+		if !bytes.Contains(buf[:n], []byte("go.etcd.io/bbolt.(*Tx).Check")) {
+			return
+		}
+		runtime.Gosched()
+		time.Sleep(time.Millisecond)
+	}
 }

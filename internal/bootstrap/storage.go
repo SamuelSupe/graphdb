@@ -116,11 +116,13 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 		},
 	})
 	if err := store.EnsureLocalWriterAllowed(ctx); err != nil {
+		store.StopBackground()
 		files.Close()
 		return nil, err
 	}
 	store.Backups, err = backupstore.New(ctx, cfg.Backup)
 	if err != nil {
+		store.StopBackground()
 		files.Close()
 		return nil, err
 	}
