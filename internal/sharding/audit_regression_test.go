@@ -11,6 +11,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/SamuelSupe/graphdb/v2/internal/partition"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage"
 )
 
 // Pause the transport's request length check until the client sees response
@@ -224,5 +227,136 @@ func TestRouterBusinessConflictKeepsPlacementCacheWarm(t *testing.T) {
 	router.mu.Unlock()
 	if stillCached {
 		t.Fatal("shard_epoch_changed 409 failed to invalidate placement cache")
+	}
+}
+
+func TestRouterRejectsCloneIntoPartitionedTarget(t *testing.T) {
+	var cloneForwarded atomic.Int64
+	shard := Shard{ID: "data", ClusterID: "data", Peers: map[uint64]string{}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/raft/status":
+			_ = json.NewEncoder(w).Encode(map[string]any{"leader_id": 1})
+		case "/cluster/placement/src-tenant":
+			_ = json.NewEncoder(w).Encode(Resolution{
+				Placement: Placement{Tenant: "src-tenant", Shard: "data", Epoch: 1, State: "active"},
+				Shard:     shard,
+			})
+		case "/cluster/placement/dst-part":
+			_ = json.NewEncoder(w).Encode(Resolution{
+				Placement: Placement{Tenant: "dst-part", Shard: "data", Epoch: 2, State: "active", Mode: "partitioned"},
+				Shard:     shard,
+			})
+		case "/cluster/action":
+			_, _ = io.WriteString(w, `{}`)
+		case "/cluster/data/v1/tenants/src-tenant/clone":
+			cloneForwarded.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	shard.Peers[1] = server.URL
+	router := NewRouter(shard, "secret")
+	router.AdminToken = "admin-secret"
+	defer router.Client.HTTP.CloseIdleConnections()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/tenants/src-tenant/clone", strings.NewReader(`{"target_tenant_id":"dst-part"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer admin-secret")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status=%d want=%d body=%s", rec.Code, http.StatusConflict, rec.Body.String())
+	}
+	if cloneForwarded.Load() != 0 {
+		t.Fatalf("router forwarded clone into partitioned target %d times", cloneForwarded.Load())
+	}
+}
+
+func TestRouterStripsClientSuppliedRaftForwardHopHeader(t *testing.T) {
+	var receivedHop atomic.Value
+	shard := Shard{ID: "data", ClusterID: "data", Peers: map[uint64]string{}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/raft/status":
+			_ = json.NewEncoder(w).Encode(map[string]any{"leader_id": 1})
+		case "/cluster/placement/tenant-a":
+			_ = json.NewEncoder(w).Encode(Resolution{
+				Placement: Placement{Tenant: "tenant-a", Shard: "data", Epoch: 1, State: "active"},
+				Shard:     shard,
+			})
+		case "/cluster/data/v1/entities":
+			receivedHop.Store(r.Header.Get("X-GraphDB-Raft-Forward-Hop"))
+			_, _ = io.WriteString(w, `{"entities":[]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	shard.Peers[1] = server.URL
+	router := NewRouter(shard, "secret")
+	defer router.Client.HTTP.CloseIdleConnections()
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/entities", nil)
+	req.Header.Set("X-Tenant-ID", "tenant-a")
+	req.Header.Set("X-GraphDB-Raft-Forward-Hop", "99")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got, _ := receivedHop.Load().(string); got != "" {
+		t.Fatalf("router forwarded client-supplied X-GraphDB-Raft-Forward-Hop=%q", got)
+	}
+}
+
+func TestWriteGraphErrorSetsErrorCodeHeaderForApplication503(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		wantCode  string
+		wantApp53 bool
+	}{
+		{
+			name:      "outcome_unknown",
+			err:       &partition.OutcomeUnknownError{Txn: "txn-1", Cause: context.DeadlineExceeded},
+			wantCode:  "write_outcome_unknown",
+			wantApp53: true,
+		},
+		{
+			name:      "version_not_ready",
+			err:       partition.ErrVersionNotReady,
+			wantCode:  "reader_not_fresh",
+			wantApp53: true,
+		},
+		{
+			name:      "shard_unavailable",
+			err:       partition.ErrShardUnavailable,
+			wantCode:  "shard_unavailable",
+			wantApp53: false,
+		},
+		{
+			name:      "conflict",
+			err:       storage.ErrConflict,
+			wantCode:  "graph_conflict",
+			wantApp53: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			graphError(rec, tc.err)
+			resp := rec.Result()
+			defer resp.Body.Close()
+			if got := resp.Header.Get("X-GraphDB-Error-Code"); got != tc.wantCode {
+				t.Fatalf("X-GraphDB-Error-Code=%q want=%q", got, tc.wantCode)
+			}
+			if got := isApplication503(resp); got != tc.wantApp53 {
+				t.Fatalf("isApplication503=%t want=%t (status=%d header=%q)", got, tc.wantApp53, resp.StatusCode, resp.Header.Get("X-GraphDB-Error-Code"))
+			}
+		})
 	}
 }

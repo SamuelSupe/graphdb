@@ -140,7 +140,8 @@ func (s *Runner) runIndexCandidateGC(ctx context.Context) {
 		wake := s.Store.IndexCandidateGCWake()
 		tenant, wait := "", time.Minute
 		var dispatch chan<- string
-		if len(schedule.running) < maintenanceIndexCandidateGCWorkers {
+		prevAfter := schedule.after
+		if len(schedule.running) < workerCount {
 			now := time.Now()
 			// Always read current queue state after a completion or wakeup. A
 			// worker's report may precede a publication or read-view release.
@@ -162,9 +163,12 @@ func (s *Runner) runIndexCandidateGC(ctx context.Context) {
 		case dispatch <- tenant:
 			schedule.running[tenant] = true
 		case result := <-results:
+			schedule.after = prevAfter
 			schedule.finish(result.tenant, result.finishedAt, result.report, result.err, result.skipped)
 		case <-wake:
+			schedule.after = prevAfter
 		case <-deadline:
+			schedule.after = prevAfter
 		}
 		if timer != nil {
 			timer.Stop()

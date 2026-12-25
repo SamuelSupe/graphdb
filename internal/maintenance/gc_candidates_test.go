@@ -599,3 +599,88 @@ func TestIndexCandidateGCDoesNotRedispatchTenantBeforeAdmission(t *testing.T) {
 		t.Fatalf("active=%d maximum=%d duplicate=%t", probe.active, probe.maximum, probe.duplicate)
 	}
 }
+
+func TestIndexCandidateGCWorkersHonorsConfiguredGCWorkers(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		gcWorkers int
+		tenants   []string
+		wantMax   int
+	}{
+		{
+			name:      "above_default",
+			gcWorkers: 8,
+			tenants:   []string{"tenant-a", "tenant-b", "tenant-c", "tenant-d", "tenant-e", "tenant-f", "tenant-g", "tenant-h"},
+			wantMax:   8,
+		},
+		{
+			name:      "below_default",
+			gcWorkers: 2,
+			tenants:   []string{"tenant-a", "tenant-b", "tenant-c", "tenant-d"},
+			wantMax:   2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, objects := indexCandidateFixture(t, tc.tenants...)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			probe := newIndexCandidateConcurrencyProbe()
+			objects.deletes = probe
+			unblock := sync.OnceFunc(func() { close(probe.release) })
+			defer unblock()
+			completed := make(chan string, len(tc.tenants)+2)
+			runner := &Runner{
+				Store:     store,
+				GCWorkers: tc.gcWorkers,
+				Audit: func(event, tenant string, err error, fields map[string]any) {
+					if event == "maintenance_index_candidate_gc_completed" && fields["pending"] == 0 {
+						completed <- tenant
+					}
+				},
+			}
+			if !store.StartBackground(ctx, runner.runIndexCandidateGC) {
+				t.Fatal("candidate dispatcher did not start")
+			}
+			seen := make(map[string]bool)
+			for range tc.wantMax {
+				select {
+				case tenant := <-probe.entered:
+					if seen[tenant] {
+						t.Fatalf("tenant %q dispatched concurrently", tenant)
+					}
+					seen[tenant] = true
+				case <-ctx.Done():
+					t.Fatalf("%d tenants did not reach deletion concurrently: %v", tc.wantMax, ctx.Err())
+				}
+			}
+			if len(tc.tenants) > tc.wantMax {
+				select {
+				case tenant := <-probe.entered:
+					t.Fatalf("more than %d configured workers reached deletion: %q", tc.wantMax, tenant)
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
+			unblock()
+			drained := make(map[string]bool)
+			for len(drained) < len(tc.tenants) {
+				select {
+				case tenant := <-completed:
+					drained[tenant] = true
+				case <-ctx.Done():
+					t.Fatalf("workers did not drain all tenants: %v", ctx.Err())
+				}
+			}
+			cancel()
+			shutdown, stop := context.WithTimeout(context.Background(), 3*time.Second)
+			defer stop()
+			if err := store.ShutdownTasks(shutdown); err != nil {
+				t.Fatalf("shutdown: %v", err)
+			}
+			probe.mu.Lock()
+			defer probe.mu.Unlock()
+			if probe.active != 0 || probe.maximum != tc.wantMax || probe.duplicate {
+				t.Fatalf("active=%d maximum=%d wantMax=%d duplicate=%t", probe.active, probe.maximum, tc.wantMax, probe.duplicate)
+			}
+		})
+	}
+}

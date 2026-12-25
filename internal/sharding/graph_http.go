@@ -30,6 +30,7 @@ func graphError(w http.ResponseWriter, err error) {
 func writeGraphError(w http.ResponseWriter, err error, conflictCode string) {
 	var unknown *partition.OutcomeUnknownError
 	if errors.As(err, &unknown) {
+		w.Header().Set("X-GraphDB-Error-Code", "write_outcome_unknown")
 		graphJSON(w, http.StatusServiceUnavailable, map[string]any{"code": "write_outcome_unknown", "error": unknown.Error(), "message": unknown.Error(), "retryable": false})
 		return
 	}
@@ -61,6 +62,7 @@ func writeGraphError(w http.ResponseWriter, err error, conflictCode string) {
 	case errors.Is(err, storage.ErrNotFound):
 		status, code = http.StatusNotFound, "not_found"
 	}
+	w.Header().Set("X-GraphDB-Error-Code", code)
 	graphJSON(w, status, map[string]any{"code": code, "error": err.Error(), "message": err.Error(), "retryable": status == 503 || code == "graph_busy" || code == "graph_layout_changed"})
 }
 func graphDecode(w http.ResponseWriter, r *http.Request, value any) bool {

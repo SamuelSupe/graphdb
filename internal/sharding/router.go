@@ -245,6 +245,10 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 			r.writeError(w, err)
 			return
 		}
+		if targetResolution.Placement.Mode == "partitioned" {
+			r.writeJSON(w, http.StatusConflict, map[string]any{"code": "conflict", "error": "clone target is already a partitioned graph", "message": "clone target is already a partitioned graph", "retryable": false})
+			return
+		}
 		request.Header.Set(TargetEpochHeader, fmt.Sprint(targetResolution.Placement.Epoch))
 	}
 	if strings.HasPrefix(request.URL.EscapedPath(), "/v1/ingest/writers/") {
@@ -459,6 +463,7 @@ func (r *Router) reverseProxyFor(origin string, target *url.URL) *httputil.Rever
 				p.Out.URL.RawPath = "/cluster/data" + p.In.URL.RawPath
 			}
 			p.Out.Header.Set("Authorization", "Bearer "+r.Client.Token)
+			p.Out.Header.Del("X-GraphDB-Raft-Forward-Hop")
 			if storage.IsAdminAuthorized(p.In.Context()) {
 				p.Out.Header.Set("X-GraphDB-Raft-Admin", "1")
 			} else {
