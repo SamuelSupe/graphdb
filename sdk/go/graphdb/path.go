@@ -1,7 +1,13 @@
 package graphdb
 
-import "net/url"
+import (
+	"fmt"
+	"net/url"
+)
 
-func pathEscape(value string) string {
-	return url.PathEscape(value)
+func escapePathSegment(value string) (string, error) {
+	if value == "" || value == "." || value == ".." {
+		return "", fmt.Errorf("graphdb: invalid path segment %q", value)
+	}
+	return url.PathEscape(value), nil
 }

@@ -177,7 +177,11 @@ func (c *Client) ListQueries(ctx context.Context) (out map[string][]SavedQuery, 
 }
 
 func (c *Client) RunSavedQuery(ctx context.Context, name string) (out QueryResponse, err error) {
-	err = c.doJSON(ctx, "POST", "/v1/query/templates/"+pathEscape(name)+"/run", "", nil, nil, &out)
+	escapedName, err := escapePathSegment(name)
+	if err != nil {
+		return out, err
+	}
+	err = c.doJSON(ctx, "POST", "/v1/query/templates/"+escapedName+"/run", "", nil, nil, &out)
 	return out, err
 }
 
@@ -187,5 +191,9 @@ func (c *Client) ListRunningQueries(ctx context.Context) (out map[string]any, er
 }
 
 func (c *Client) KillRunningQuery(ctx context.Context, id string) error {
-	return c.doJSON(ctx, "DELETE", "/v1/queries/running/"+pathEscape(id), "", nil, nil, nil)
+	escapedID, err := escapePathSegment(id)
+	if err != nil {
+		return err
+	}
+	return c.doJSON(ctx, "DELETE", "/v1/queries/running/"+escapedID, "", nil, nil, nil)
 }

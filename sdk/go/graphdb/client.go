@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -26,12 +27,22 @@ type Client struct {
 type Option func(*Client)
 
 func NewClient(baseURL string, options ...Option) (*Client, error) {
-	parsed, err := url.Parse(strings.TrimSpace(baseURL))
+	trimmed := strings.TrimSpace(baseURL)
+	parsed, err := url.Parse(trimmed)
 	if err != nil {
 		return nil, err
 	}
-	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
 		return nil, fmt.Errorf("base URL must include http or https scheme and host")
+	}
+	if port := parsed.Port(); port != "" {
+		portNum, err := strconv.Atoi(port)
+		if err != nil || portNum < 1 || portNum > 65535 {
+			return nil, fmt.Errorf("base URL has invalid port %q", port)
+		}
+	}
+	if parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || strings.Contains(trimmed, "#") {
+		return nil, fmt.Errorf("base URL must not include query or fragment")
 	}
 	client := &Client{
 		baseURL:   parsed,
@@ -39,7 +50,9 @@ func NewClient(baseURL string, options ...Option) (*Client, error) {
 		userAgent: defaultUserAgent,
 	}
 	for _, option := range options {
-		option(client)
+		if option != nil {
+			option(client)
+		}
 	}
 	if client.httpClient == nil {
 		var transport *http.Transport
@@ -132,6 +145,6 @@ func (c *Client) TenantID() string {
 }
 
 func (c *Client) Health(ctx context.Context) (out map[string]any, err error) {
-	err = c.doJSON(ctx, http.MethodGet, "/v1/health", "", nil, nil, &out)
+	err = c.doJSON(ctx, http.MethodGet, "/v1/health", platformTenant, nil, nil, &out)
 	return out, err
 }

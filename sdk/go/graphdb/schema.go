@@ -8,11 +8,19 @@ func (c *Client) ListRelationSchemas(ctx context.Context) (out RelationSchemaCat
 }
 
 func (c *Client) PutRelationSchema(ctx context.Context, schema RelationSchema) (out RelationSchemaCatalog, err error) {
-	err = c.doJSON(ctx, "PUT", "/v1/relation-schemas/"+pathEscape(schema.RelationType), "", nil, schema, &out)
+	escapedType, err := escapePathSegment(schema.RelationType)
+	if err != nil {
+		return out, err
+	}
+	err = c.doJSON(ctx, "PUT", "/v1/relation-schemas/"+escapedType, "", nil, schema, &out)
 	return out, err
 }
 
 func (c *Client) DeleteRelationSchema(ctx context.Context, relationType string) (out RelationSchemaCatalog, err error) {
-	err = c.doJSON(ctx, "DELETE", "/v1/relation-schemas/"+pathEscape(relationType), "", nil, nil, &out)
+	escapedType, err := escapePathSegment(relationType)
+	if err != nil {
+		return out, err
+	}
+	err = c.doJSON(ctx, "DELETE", "/v1/relation-schemas/"+escapedType, "", nil, nil, &out)
 	return out, err
 }

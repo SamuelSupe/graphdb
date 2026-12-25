@@ -47,7 +47,6 @@ func (c *Client) doJSONWithHeaders(
 		_ = resp.Body.Close()
 	}()
 	if out == nil {
-		_, _ = io.Copy(io.Discard, resp.Body)
 		return resp.StatusCode, resp.Header.Clone(), nil
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
@@ -66,7 +65,6 @@ func (c *Client) doText(ctx context.Context, method string, path string, tenantI
 		_ = resp.Body.Close()
 	}()
 	if out == nil {
-		_, _ = io.Copy(io.Discard, resp.Body)
 		return nil
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
@@ -86,8 +84,8 @@ func (c *Client) doWithHeaders(
 	contentType string,
 	requestHeaders http.Header,
 ) (*http.Response, error) {
-	if c == nil {
-		return nil, errors.New("nil GGraphDB client")
+	if c == nil || c.baseURL == nil || c.httpClient == nil {
+		return nil, errors.New("uninitialized GGraphDB client")
 	}
 	requestURL, err := c.url(path, query)
 	if err != nil {
@@ -108,7 +106,7 @@ func (c *Client) doWithHeaders(
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode >= 300 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
 		return nil, parseAPIError(resp)
 	}
@@ -154,5 +152,8 @@ func (c *Client) url(path string, query url.Values) (string, error) {
 	next.Path = decodedPath
 	next.RawPath = escapedPath
 	next.RawQuery = query.Encode()
+	next.ForceQuery = false
+	next.Fragment = ""
+	next.RawFragment = ""
 	return next.String(), nil
 }
