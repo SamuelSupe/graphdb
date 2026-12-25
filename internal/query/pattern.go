@@ -17,12 +17,12 @@ func executePattern(g *graph.Graph, request Request, plan Plan, cursor cursorSta
 	// A bounded prefix is sufficient only for one start in default path order.
 	collectionLimit := 0
 	if !complete {
-		collectionLimit = maxPathResults(request)
+		collectionLimit = maxPathResultsForVersion(g.Version, request, cursor)
 	}
 	paths := make([]graph.Path, 0, min(collectionLimit, maxQueryLimit+1))
 	var collector *pathResultCollector
 	if complete {
-		collector = newPathResultCollector(request)
+		collector = newPathResultCollectorForVersion(g.Version, request, cursor)
 	}
 	borrowStart := plan.Strategy == "kind-scan" && !lazyExecution(g, budget)
 	emit := func(path graph.Path) error {

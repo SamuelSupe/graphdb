@@ -116,4 +116,18 @@ func TestParseGraphQLRejectsPathologicalDocuments(t *testing.T) {
 	}); len(errs) == 0 {
 		t.Fatal("deeply nested GraphQL variable was accepted")
 	}
+
+	huge := make([]any, maxQueryValueNodes+100)
+	for i := range huge {
+		huge[i] = i
+	}
+	if _, errs := ParseGraphQL(GraphQLRequest{
+		Query: `query Find($request: QueryRequest!) { graph(request: $request) { version } }`,
+		Variables: map[string]any{
+			"request": map[string]any{"op": "match"},
+			"unused":  huge,
+		},
+	}); len(errs) == 0 {
+		t.Fatal("oversized unused GraphQL variable was accepted")
+	}
 }

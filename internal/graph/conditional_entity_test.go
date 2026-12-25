@@ -251,3 +251,76 @@ func TestConditionalEntityChronologicalTimestampsAndTypeSafety(t *testing.T) {
 		t.Fatalf("source policy aliases/field priorities not applied: %+v", got)
 	}
 }
+
+func TestApplySourcePolicyConditionalEntityAliasesDeterministic(t *testing.T) {
+	policy := SourcePolicy{
+		Sources: []SourcePolicyItem{{Name: "cmdb", Priority: 50}},
+		FieldAliases: []FieldAliasRule{{
+			Source: "cmdb",
+			Kind:   "service",
+			Aliases: map[string]string{
+				"a_status": "entity_status",
+				"z_status": "entity_status",
+				"a_unset":  "offline_at",
+				"z_unset":  "offline_at",
+			},
+		}},
+		FieldPriorities: []FieldPriorityRule{{
+			Source: "cmdb",
+			Kind:   "service",
+			Fields: map[string]int{"entity_status": 90},
+		}},
+	}
+	for i := 0; i < 100; i++ {
+		mutations, _, err := ApplySourcePolicy(Mutations{
+			ConditionalEntities: []ConditionalEntityMutation{{
+				ID:        "service:api",
+				Kind:      "service",
+				Source:    "cmdb",
+				Condition: &EntityCondition{Field: "entity_status", Op: "eq", Value: "offline"},
+				SetFields: Fields{
+					"z_status": "from_z",
+					"a_status": "from_a",
+				},
+				UnsetFields: []string{" a_unset ", "z_unset"},
+			}},
+		}, policy)
+		if err != nil {
+			t.Fatalf("iteration %d ApplySourcePolicy: %v", i, err)
+		}
+		got := mutations.ConditionalEntities[0]
+		if got.SetFields["entity_status"] != "from_a" || len(got.SetFields) != 1 {
+			t.Fatalf("iteration %d non-deterministic alias resolution: %+v", i, got.SetFields)
+		}
+		if got.FieldPriorities["entity_status"] != 90 {
+			t.Fatalf("iteration %d missing field priority: %+v", i, got.FieldPriorities)
+		}
+		if len(got.UnsetFields) != 1 || got.UnsetFields[0] != "offline_at" {
+			t.Fatalf("iteration %d unset_fields = %#v, want [offline_at]", i, got.UnsetFields)
+		}
+	}
+
+	// Explicit canonical field must win over aliases regardless of map order.
+	for i := 0; i < 50; i++ {
+		mutations, _, err := ApplySourcePolicy(Mutations{
+			ConditionalEntities: []ConditionalEntityMutation{{
+				ID:        "service:api",
+				Kind:      "service",
+				Source:    "cmdb",
+				Condition: &EntityCondition{Field: "entity_status", Op: "eq", Value: "offline"},
+				SetFields: Fields{
+					"a_status":      "from_a",
+					"entity_status": "canonical",
+					"z_status":      "from_z",
+				},
+			}},
+		}, policy)
+		if err != nil {
+			t.Fatalf("iteration %d canonical ApplySourcePolicy: %v", i, err)
+		}
+		got := mutations.ConditionalEntities[0]
+		if got.SetFields["entity_status"] != "canonical" || len(got.SetFields) != 1 {
+			t.Fatalf("iteration %d canonical lost to alias: %+v", i, got.SetFields)
+		}
+	}
+}

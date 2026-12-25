@@ -256,3 +256,41 @@ func TestDistinctNeighborsAppliesVisibilityBeforeCountingAndPaging(t *testing.T)
 		t.Fatalf("visible counts: %+v, %v", response, err)
 	}
 }
+
+type nonBatchEntityLookup struct {
+	entities map[string]graph.Entity
+}
+
+func (l *nonBatchEntityLookup) GetEntity(_ context.Context, id string, _ []string) (graph.Entity, bool, error) {
+	e, ok := l.entities[id]
+	return e, ok, nil
+}
+
+func TestDistinctNeighborsLazyNonAuthoritativeNonBatchReturnsUnavailable(t *testing.T) {
+	lookup := distinctFixture(3)
+	// Non-batch, non-authoritative entity lookup cannot prove absence in lazy mode.
+	opts := ExecuteOptions{
+		IndexLookup:  lookup,
+		EntityLookup: &nonBatchEntityLookup{entities: lookup.entities},
+		PlannerStats: PlannerStats{
+			ForwardEdgeIndexAvailable: true,
+			EntityPages:               []PlannerEntityPageStat{{Shard: "host", EntityCount: len(lookup.entities)}},
+		},
+	}
+	pageReq := distinctRequest("neighbors_page")
+	pageReq.ID = "parent"
+	if _, err := ExecuteContextWithOptions(context.Background(), graph.New(), pageReq, opts); !errors.Is(err, ErrIndexUnavailable) {
+		t.Fatalf("neighbors_page err = %v, want ErrIndexUnavailable", err)
+	}
+	countReq := distinctRequest("neighbors_count")
+	countReq.Where = []Filter{{Field: "id", Op: "in", Value: []string{"parent"}}}
+	if _, err := ExecuteContextWithOptions(context.Background(), graph.New(), countReq, opts); !errors.Is(err, ErrIndexUnavailable) {
+		t.Fatalf("neighbors_count err = %v, want ErrIndexUnavailable", err)
+	}
+	// Missing edge index lookup in lazy mode must also return ErrIndexUnavailable.
+	optsNoEdgeIndex := distinctOptions(lookup)
+	optsNoEdgeIndex.IndexLookup = nil
+	if _, err := ExecuteContextWithOptions(context.Background(), graph.New(), pageReq, optsNoEdgeIndex); !errors.Is(err, ErrIndexUnavailable) {
+		t.Fatalf("neighbors_page without edge lookup err = %v, want ErrIndexUnavailable", err)
+	}
+}

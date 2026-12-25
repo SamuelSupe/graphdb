@@ -45,10 +45,18 @@ func projectPathResult(result *Result, projection []string) {
 }
 
 func maxPathResults(request Request) int {
+	cursor, err := parseCursor(request.Cursor)
+	if err != nil {
+		return maxPathResultsForVersion(0, request, cursorState{})
+	}
+	return maxPathResultsForVersion(cursor.Version, request, cursor)
+}
+
+func maxPathResultsForVersion(version int64, request Request, cursor cursorState) int {
 	if request.Path.MaxPaths > 0 {
 		capLimit := maxQueryLimit + 1
 		if request.Cursor != "" {
-			capLimit = max(capLimit, pathPageResultLimit(request))
+			capLimit = max(capLimit, pathPageResultLimitForVersion(version, request, cursor))
 		}
 		if request.Path.MaxPaths > capLimit {
 			return capLimit
@@ -58,17 +66,26 @@ func maxPathResults(request Request) int {
 	if requiresCompletePathScan(request) {
 		return costResultLimit(request)
 	}
-	return pathPageResultLimit(request)
+	return pathPageResultLimitForVersion(version, request, cursor)
 }
 
 func pathPageResultLimit(request Request) int {
+	cursor, err := parseCursor(request.Cursor)
+	if err != nil {
+		return normalizedLimit(request.Limit) + 1
+	}
+	return pathPageResultLimitForVersion(cursor.Version, request, cursor)
+}
+
+func pathPageResultLimitForVersion(version int64, request Request, cursor cursorState) int {
 	page := normalizedLimit(request.Limit)
 	if request.Cursor == "" {
 		return page + 1
 	}
-	cursor, err := parseCursor(request.Cursor)
-	if err != nil {
-		return page + 1
+	if !cursor.Legacy && cursor.After != "" && cursor.Version != version {
+		// Insertions in a newer version can shift cursor.After beyond its
+		// previous offset; bounding by the stale offset would truncate pages.
+		return costResultLimit(request)
 	}
 	offset := cursor.Offset
 	if offset <= 0 && !cursor.Legacy {

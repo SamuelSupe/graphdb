@@ -21,7 +21,7 @@ func executeMatch(g *graph.Graph, request Request, plan Plan, cursor cursorState
 	if canPageMatchEarly(request) {
 		return executeMatchPage(g, request, plan, cursor, budget)
 	}
-	bounded := canBuildBoundedMatchPage(request, cursor)
+	bounded := canBuildBoundedMatchPage(g.Version, request, cursor)
 	if bounded && plan.Strategy == "kind-scan" && !lazyExecution(g, budget) {
 		return executeBoundedMatchPageByKindScan(g, request, plan, cursor, budget)
 	}
@@ -81,8 +81,8 @@ func executeMatch(g *graph.Graph, request Request, plan Plan, cursor cursorState
 	return buildResponse(g.Version, results, request, cursor, budget)
 }
 
-func canBuildBoundedMatchPage(request Request, cursor cursorState) bool {
-	hasBoundedCursor := cursor.After == "" || cursor.Offset > 0
+func canBuildBoundedMatchPage(version int64, request Request, cursor cursorState) bool {
+	hasBoundedCursor := cursor.After == "" || (cursor.Offset > 0 && cursor.Version == version)
 	return !cursor.Legacy && hasBoundedCursor &&
 		(len(request.Sort) > 0 ||
 			len(request.Aggregate) > 0 ||

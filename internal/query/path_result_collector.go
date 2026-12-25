@@ -11,7 +11,15 @@ type pathResultCollector struct {
 }
 
 func newPathResultCollector(request Request) *pathResultCollector {
-	keep := pathPageResultLimit(request)
+	cursor, err := parseCursor(request.Cursor)
+	if err != nil {
+		return newPathResultCollectorForVersion(0, request, cursorState{})
+	}
+	return newPathResultCollectorForVersion(cursor.Version, request, cursor)
+}
+
+func newPathResultCollectorForVersion(version int64, request Request, cursor cursorState) *pathResultCollector {
+	keep := pathPageResultLimitForVersion(version, request, cursor)
 	if request.Path.MaxPaths > 0 {
 		keep = min(keep, request.Path.MaxPaths)
 	}

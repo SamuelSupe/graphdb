@@ -357,23 +357,51 @@ func applyPolicyToConditionalEntity(mutation *ConditionalEntityMutation, idx *so
 	aliases := idx.aliasesFor(mutation.Source, mutation.Kind)
 	if len(aliases) > 0 {
 		if len(mutation.SetFields) > 0 {
+			keys := make([]string, 0, len(mutation.SetFields))
+			explicit := make(map[string]struct{}, len(mutation.SetFields))
+			for field := range mutation.SetFields {
+				keys = append(keys, field)
+				if trimmed := strings.TrimSpace(field); trimmed != "" {
+					explicit[trimmed] = struct{}{}
+				}
+			}
+			sort.Strings(keys)
 			rewritten := make(Fields, len(mutation.SetFields))
-			for field, value := range mutation.SetFields {
+			for _, field := range keys {
+				value := mutation.SetFields[field]
+				trimmed := strings.TrimSpace(field)
 				canonical := field
-				if mapped, ok := aliases[field]; ok && mapped != "" {
+				isAlias := false
+				if mapped, ok := aliases[trimmed]; ok && mapped != "" {
 					canonical = mapped
+					isAlias = mapped != trimmed
 				}
-				if _, exists := mutation.SetFields[canonical]; !exists || canonical == field {
-					rewritten[canonical] = value
+				if isAlias {
+					if _, exists := explicit[canonical]; exists {
+						continue
+					}
+					if _, alreadySet := rewritten[canonical]; alreadySet {
+						continue
+					}
 				}
+				rewritten[canonical] = value
 			}
 			mutation.SetFields = rewritten
 		}
 		if len(mutation.UnsetFields) > 0 {
 			rewrittenUnset := make([]string, 0, len(mutation.UnsetFields))
+			seenUnset := make(map[string]struct{}, len(mutation.UnsetFields))
 			for _, field := range mutation.UnsetFields {
-				if mapped, ok := aliases[field]; ok && mapped != "" {
+				trimmed := strings.TrimSpace(field)
+				if mapped, ok := aliases[trimmed]; ok && mapped != "" {
 					field = mapped
+					trimmed = mapped
+				}
+				if trimmed != "" {
+					if _, dup := seenUnset[trimmed]; dup {
+						continue
+					}
+					seenUnset[trimmed] = struct{}{}
 				}
 				rewrittenUnset = append(rewrittenUnset, field)
 			}
@@ -383,11 +411,12 @@ func applyPolicyToConditionalEntity(mutation *ConditionalEntityMutation, idx *so
 	mutation.FieldPriorities = nil
 	if mutation.Source != "" && len(mutation.SetFields) > 0 {
 		for field := range mutation.SetFields {
-			if p, ok := idx.fieldPriorityFor(mutation.Source, mutation.Kind, field); ok {
+			trimmed := strings.TrimSpace(field)
+			if p, ok := idx.fieldPriorityFor(mutation.Source, mutation.Kind, trimmed); ok {
 				if mutation.FieldPriorities == nil {
 					mutation.FieldPriorities = make(map[string]int, len(mutation.SetFields))
 				}
-				mutation.FieldPriorities[field] = p
+				mutation.FieldPriorities[trimmed] = p
 			}
 		}
 	}

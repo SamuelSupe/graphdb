@@ -200,6 +200,9 @@ func distinctNeighborEntities(g *graph.Graph, ids, fields []string, existenceOnl
 			}
 			return visibleDistinctEntities(entities, budget), nil
 		}
+		if !budget.authoritativeEntities {
+			return nil, ErrIndexUnavailable
+		}
 	}
 	result := make(map[string]graph.Entity, len(ids))
 	for _, id := range ids {
@@ -284,6 +287,9 @@ func visitDistinctNeighborEdges(g *graph.Graph, parent string, request Request, 
 		if lazyExecution(g, budget) {
 			return ErrIndexUnavailable
 		}
+	}
+	if lazyExecution(g, budget) {
+		return ErrIndexUnavailable
 	}
 	return g.VisitOutEdges(parent, consume)
 }

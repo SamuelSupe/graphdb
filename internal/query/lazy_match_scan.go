@@ -48,7 +48,7 @@ func executeLazyKindMaterialized(g *graph.Graph, request Request, plan Plan, cur
 		cursor.Order = matchPageOrder(cursor, EntityPageOrderIdentity)
 	}
 	shardOrder := len(request.Sort) == 0 && cursor.Order == EntityPageOrderShard
-	bounded := canBuildBoundedMatchPage(request, cursor)
+	bounded := canBuildBoundedMatchPage(g.Version, request, cursor)
 	keep := boundedMatchPageLimit(request, cursor)
 	var results []Result
 	var sorted *boundedResults

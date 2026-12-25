@@ -135,3 +135,183 @@ func TestStreamCursorPaginationAcrossVersions(t *testing.T) {
 		t.Fatalf("next cursor = %#v, err = %v", cursor, err)
 	}
 }
+
+func TestBoundedPaginationAcrossVersionsWithPriorInserts(t *testing.T) {
+	t.Run("match_sorted_and_aggregated", func(t *testing.T) {
+		g := graph.New()
+		if err := g.ApplyCommit(graph.Commit{ID: "v1", Version: 1, Mutations: graph.Mutations{
+			UpsertEntities: []graph.Entity{
+				{ID: "person:d", Kind: "person", Fields: graph.Fields{"name": "D"}},
+				{ID: "person:e", Kind: "person", Fields: graph.Fields{"name": "E"}},
+				{ID: "person:f", Kind: "person", Fields: graph.Fields{"name": "F"}},
+				{ID: "person:g", Kind: "person", Fields: graph.Fields{"name": "G"}},
+			},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		request := Request{
+			Op:        "match",
+			Kind:      "person",
+			Limit:     1,
+			Sort:      []SortSpec{{Field: "name"}},
+			Aggregate: []Aggregation{{Op: "count"}},
+		}
+		first, err := Execute(g, request)
+		if err != nil || len(first.Results) != 1 || first.Results[0].Entity.ID != "person:d" || first.NextCursor == "" {
+			t.Fatalf("first page = %+v, err=%v", first, err)
+		}
+		// Insert 3 entities sorting before person:d so cursor.After shifts past offset+limit+1.
+		if err := g.ApplyCommit(graph.Commit{ID: "v2", Version: 2, Mutations: graph.Mutations{
+			UpsertEntities: []graph.Entity{
+				{ID: "person:a", Kind: "person", Fields: graph.Fields{"name": "A"}},
+				{ID: "person:b", Kind: "person", Fields: graph.Fields{"name": "B"}},
+				{ID: "person:c", Kind: "person", Fields: graph.Fields{"name": "C"}},
+			},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		request.Cursor = first.NextCursor
+		var got []string
+		for {
+			page, err := Execute(g, request)
+			if err != nil {
+				t.Fatalf("cross-version page: %v", err)
+			}
+			for _, row := range page.Results {
+				got = append(got, row.Entity.ID)
+			}
+			if page.NextCursor == "" {
+				break
+			}
+			request.Cursor = page.NextCursor
+		}
+		want := []string{"person:e", "person:f", "person:g"}
+		if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+			t.Fatalf("remaining pages = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("neighbors_sorted", func(t *testing.T) {
+		g := graph.New()
+		if err := g.ApplyCommit(graph.Commit{ID: "v1", Version: 1, Mutations: graph.Mutations{
+			UpsertEntities: []graph.Entity{
+				{ID: "service:root", Kind: "service"},
+				{ID: "host:d", Kind: "host", Fields: graph.Fields{"name": "D"}},
+				{ID: "host:e", Kind: "host", Fields: graph.Fields{"name": "E"}},
+				{ID: "host:f", Kind: "host", Fields: graph.Fields{"name": "F"}},
+			},
+			UpsertEdges: []graph.Edge{
+				{ID: "e:d", Type: "runs_on", From: "service:root", To: "host:d"},
+				{ID: "e:e", Type: "runs_on", From: "service:root", To: "host:e"},
+				{ID: "e:f", Type: "runs_on", From: "service:root", To: "host:f"},
+			},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		request := Request{
+			Op: "neighbors", ID: "service:root", Direction: "out", Limit: 1,
+			Sort: []SortSpec{{Field: "name"}},
+		}
+		first, err := Execute(g, request)
+		if err != nil || len(first.Results) != 1 || first.Results[0].Entity.ID != "host:d" || first.NextCursor == "" {
+			t.Fatalf("first neighbors page = %+v, err=%v", first, err)
+		}
+		if err := g.ApplyCommit(graph.Commit{ID: "v2", Version: 2, Mutations: graph.Mutations{
+			UpsertEntities: []graph.Entity{
+				{ID: "host:a", Kind: "host", Fields: graph.Fields{"name": "A"}},
+				{ID: "host:b", Kind: "host", Fields: graph.Fields{"name": "B"}},
+				{ID: "host:c", Kind: "host", Fields: graph.Fields{"name": "C"}},
+			},
+			UpsertEdges: []graph.Edge{
+				{ID: "e:a", Type: "runs_on", From: "service:root", To: "host:a"},
+				{ID: "e:b", Type: "runs_on", From: "service:root", To: "host:b"},
+				{ID: "e:c", Type: "runs_on", From: "service:root", To: "host:c"},
+			},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		request.Cursor = first.NextCursor
+		var got []string
+		for {
+			page, err := Execute(g, request)
+			if err != nil {
+				t.Fatalf("cross-version neighbors page: %v", err)
+			}
+			for _, row := range page.Results {
+				got = append(got, row.Entity.ID)
+			}
+			if page.NextCursor == "" {
+				break
+			}
+			request.Cursor = page.NextCursor
+		}
+		if len(got) != 2 || got[0] != "host:e" || got[1] != "host:f" {
+			t.Fatalf("remaining neighbors = %v, want [host:e host:f]", got)
+		}
+	})
+
+	t.Run("traverse_and_pattern_sorted", func(t *testing.T) {
+		g := graph.New()
+		if err := g.ApplyCommit(graph.Commit{ID: "v1", Version: 1, Mutations: graph.Mutations{
+			UpsertEntities: []graph.Entity{
+				{ID: "service:root", Kind: "service"},
+				{ID: "host:d", Kind: "host"},
+				{ID: "host:e", Kind: "host"},
+				{ID: "host:f", Kind: "host"},
+			},
+			UpsertEdges: []graph.Edge{
+				{ID: "e:d", Type: "runs_on", From: "service:root", To: "host:d"},
+				{ID: "e:e", Type: "runs_on", From: "service:root", To: "host:e"},
+				{ID: "e:f", Type: "runs_on", From: "service:root", To: "host:f"},
+			},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		cases := []Request{
+			{Op: "traverse", ID: "service:root", Direction: "out", Depth: 1, Limit: 1, Sort: []SortSpec{{Field: "end_id"}}},
+			{Op: "pattern", Kind: "service", Where: []Filter{{Field: "id", Op: "eq", Value: "service:root"}}, Limit: 1, Sort: []SortSpec{{Field: "end_id"}}, Path: PathFilter{Steps: []PathStep{{Direction: "out", RelationTypes: []string{"runs_on"}}}}},
+		}
+		firstCursors := make([]string, len(cases))
+		for i, req := range cases {
+			first, err := Execute(g, req)
+			if err != nil || len(first.Results) != 1 || pathEnd(*first.Results[0].Path).ID != "host:d" || first.NextCursor == "" {
+				t.Fatalf("case %d first page = %+v, err=%v", i, first, err)
+			}
+			firstCursors[i] = first.NextCursor
+		}
+		if err := g.ApplyCommit(graph.Commit{ID: "v2", Version: 2, Mutations: graph.Mutations{
+			UpsertEntities: []graph.Entity{
+				{ID: "host:a", Kind: "host"},
+				{ID: "host:b", Kind: "host"},
+				{ID: "host:c", Kind: "host"},
+			},
+			UpsertEdges: []graph.Edge{
+				{ID: "e:a", Type: "runs_on", From: "service:root", To: "host:a"},
+				{ID: "e:b", Type: "runs_on", From: "service:root", To: "host:b"},
+				{ID: "e:c", Type: "runs_on", From: "service:root", To: "host:c"},
+			},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		for i, req := range cases {
+			req.Cursor = firstCursors[i]
+			var got []string
+			for {
+				page, err := Execute(g, req)
+				if err != nil {
+					t.Fatalf("case %d cross-version page: %v", i, err)
+				}
+				for _, row := range page.Results {
+					got = append(got, pathEnd(*row.Path).ID)
+				}
+				if page.NextCursor == "" {
+					break
+				}
+				req.Cursor = page.NextCursor
+			}
+			if len(got) != 2 || got[0] != "host:e" || got[1] != "host:f" {
+				t.Fatalf("case %d remaining paths = %v, want [host:e host:f]", i, got)
+			}
+		}
+	})
+}

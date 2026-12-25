@@ -267,14 +267,23 @@ func validateJSONValueShape(value any) error {
 		}
 		switch typed := item.value.(type) {
 		case map[string]any:
+			if len(typed) > maxQueryValueNodes-nodes-len(stack) {
+				return fmt.Errorf("contains more than %d values", maxQueryValueNodes)
+			}
 			for _, child := range typed {
 				stack = append(stack, pendingValue{value: child, depth: item.depth + 1})
 			}
 		case graph.Fields:
+			if len(typed) > maxQueryValueNodes-nodes-len(stack) {
+				return fmt.Errorf("contains more than %d values", maxQueryValueNodes)
+			}
 			for _, child := range typed {
 				stack = append(stack, pendingValue{value: child, depth: item.depth + 1})
 			}
 		case []any:
+			if len(typed) > maxQueryValueNodes-nodes-len(stack) {
+				return fmt.Errorf("contains more than %d values", maxQueryValueNodes)
+			}
 			for _, child := range typed {
 				stack = append(stack, pendingValue{value: child, depth: item.depth + 1})
 			}
