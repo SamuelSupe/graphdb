@@ -1,6 +1,6 @@
 # GGraphDB 2.x：quickstart
 
-适用于 **GGraphDB 2.8.2**；[发行验证](../release-checklist.md#282-qualification)与[版本边界](../naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.8.3**；[发行验证](../release-checklist.md#283-qualification)与[版本边界](../naming-and-compatibility.zh-CN.md)。
 
 [English](quickstart.md)
 
@@ -11,7 +11,7 @@
 准备好 Git、Docker Compose 和 curl，在新目录中执行以下命令。如果已有该版本源码，在仓库根目录执行最后一行即可。
 
 ```sh
-git clone --branch v2.8.2 https://github.com/SamuelSupe/graphdb.git
+git clone --branch v2.8.3 https://github.com/SamuelSupe/graphdb.git
 cd graphdb
 docker compose up -d --build
 ```

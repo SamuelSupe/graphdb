@@ -3,6 +3,33 @@
 All notable GGraphDB changes are recorded here. Versions follow semantic
 versioning; release tags and binaries expose the exact build commit and date.
 
+## [2.8.3] - 2026-12-26
+
+- Upgrade vulnerable Go module dependencies to eliminate all 39 Trivy CVEs and
+  pin the release Go toolchain to Go 1.27.5 across module, CI, Docker, and
+  verification scripts.
+- Harden storage, Parquet decoding, directory locking, and backup verification:
+  fix write-cache and catalog/metadata races, enforce cache generation fences,
+  resolve packed receipt cleanup deadlock and bbolt check race, scrub pooled
+  Parquet buffers, bound fast-read allocations, avoid caller mutation races in
+  commit tables, verify live lock inodes, and validate backup and snapshot
+  identities.
+- Close a tenant-scope bypass on restore-drill task retries, sanitize usage
+  error responses, tighten HTTP path/timer handling and console boundaries,
+  prevent cross-version pagination truncation, fix alias determinism and query
+  bounds, eliminate a receipt-check panic race, flush post-close logs, and
+  preserve query operation metrics.
+- Harden Raft HA, sharding, partitioned WAL, and maintenance: prevent
+  invalid-tenant Raft apply DoS, enforce partition scope, fix receipt races and
+  GC worker/config handling, reject partitioned clone targets and strip
+  hop-by-hop headers in the router, and harden partition key UTF-8 escaping,
+  alias deduplication, branch budgets, and GC fencing.
+- Harden the Go SDK, Python SDK, operational tools, and scripts: reject dot and
+  empty path segments, bound nil-out stream drains, harden URL, header, pool,
+  Retry-After, and stream parsing, enforce `loadtest` HTTP timeouts, and harden
+  `raft_rolling_upgrade.py`, `backup_automation.py`, `tenantmigrate`,
+  `e2echeck`, `soaktest`, and shell script flags.
+
 ## [2.8.2] - 2026-12-12
 
 - Read only the entity ranges needed for distinct-neighbor pages and counts.

@@ -4,6 +4,25 @@ Complete this checklist against the exact candidate binary and retained evidence
 A passing short test does not establish a performance claim. This is the default
 checklist. Check the release-specific evidence for completed items.
 
+## 2.8.3 qualification
+
+The [tag workflow](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml?query=branch%3Av2.8.3)
+runs with Go 1.27.5 across the Go race suite, SDK, console, and API checks,
+direct and WAL recovery, backup and restore, gateway checks, and standalone and
+Raft mixed workloads. It tests the packaged Linux AMD64 and ARM64 binaries on
+their respective architectures. See the
+[full archive](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.3) for
+reports under `release/evidence/`. The Raft and sharding fixtures use separate
+containers on one host.
+
+Dependency scanning (`trivy fs --scanners vuln go.mod`) verifies zero known
+Go module CVEs. Regression tests cover live lock inode verification, backup and
+snapshot identity validation, Parquet buffer scrubbing and bounded fast-read
+allocations, storage cache/receipt concurrency fixes, restore-drill retry scope
+enforcement, cross-version cursor pagination, Raft invalid-tenant apply and
+partition scope fencing, Go and Python SDK path/header/stream hardening, and
+rolling upgrade, backup automation, loadtest, and migration tool checks.
+
 ## 2.8.2 qualification
 
 The [tag workflow](https://github.com/SamuelSupe/graphdb/actions/workflows/release.yml?query=branch%3Av2.8.2)

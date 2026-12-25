@@ -1,6 +1,6 @@
 # GGraphDB 2.x: quickstart
 
-Applies to **GGraphDB 2.8.2**; see [release validation](../release-checklist.md#282-qualification) and [version boundaries](../naming-and-compatibility.md).
+Applies to **GGraphDB 2.8.3**; see [release validation](../release-checklist.md#283-qualification) and [version boundaries](../naming-and-compatibility.md).
 
 [中文](quickstart.zh-CN.md)
 
@@ -11,7 +11,7 @@ Start a standalone GGraphDB server and query a sample relationship. You will cre
 With Git, Docker Compose and curl installed, run the following commands in a new directory. If you already have the release source, run only the last command at the repository root.
 
 ```sh
-git clone --branch v2.8.2 https://github.com/SamuelSupe/graphdb.git
+git clone --branch v2.8.3 https://github.com/SamuelSupe/graphdb.git
 cd graphdb
 docker compose up -d --build
 ```
