@@ -1454,10 +1454,11 @@ func TestReaderCacheRefreshAndLoadShareTenantLoad(t *testing.T) {
 func TestReaderCacheInvalidationDuringSlowLoadPreventsStalePublish(t *testing.T) {
 	ctx := context.Background()
 	base := NewMemoryStore()
-	store := NewTenantStore(base, "test")
-	if _, err := store.Commit(ctx, "tenant-a", sampleMutations(), CommitOptions{}); err != nil {
+	writer := NewTenantStore(base, "test")
+	if _, err := writer.Commit(ctx, "tenant-a", sampleMutations(), CommitOptions{}); err != nil {
 		t.Fatalf("commit v1: %v", err)
 	}
+	store := NewTenantStore(base, "test")
 	cache := NewReaderCache(store, time.Nanosecond)
 	if _, _, err := cache.Load(ctx, "tenant-a"); err != nil {
 		t.Fatalf("warm cache: %v", err)
@@ -1483,7 +1484,7 @@ func TestReaderCacheInvalidationDuringSlowLoadPreventsStalePublish(t *testing.T)
 	case <-time.After(time.Second):
 		t.Fatal("cache load did not pause on commit read")
 	}
-	if _, err := store.Commit(ctx, "tenant-a", graph.Mutations{
+	if _, err := writer.Commit(ctx, "tenant-a", graph.Mutations{
 		UpsertEntities: []graph.Entity{{ID: "person:bob", Kind: "person"}},
 	}, CommitOptions{}); err != nil {
 		t.Fatalf("commit v2: %v", err)
