@@ -400,7 +400,7 @@ class TransportMixin:
             if resp.status < 200 or resp.status >= 300:
                 reusable = False
                 try:
-                    body = resp.read(_MAX_ERROR_BODY_BYTES)
+                    body = resp.read(getattr(self, "_max_error_body_bytes", _MAX_ERROR_BODY_BYTES))
                     reusable = (
                         resp.status >= 400
                         and not resp.will_close
@@ -437,7 +437,7 @@ class TransportMixin:
 
     def _api_error(self, exc: error.HTTPError) -> GraphDBAPIError:
         try:
-            body = exc.read(_MAX_ERROR_BODY_BYTES)
+            body = exc.read(getattr(self, "_max_error_body_bytes", _MAX_ERROR_BODY_BYTES))
         finally:
             exc.close()
         return self._api_error_from_parts(exc.code, str(exc.reason or ""), exc.headers, body)

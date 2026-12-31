@@ -334,7 +334,7 @@ func (t Tree) Update(ctx context.Context, root Root, changes []Row) (Root, error
 
 func (t Tree) updateRows(ctx context.Context, root Root, changes []Row, maxChanges int) (Root, error) {
 	if len(changes) > maxChanges {
-		return Root{}, fmt.Errorf("%w: fragment change count exceeded", storage.ErrInvalidArgument)
+		return Root{}, fmt.Errorf("%w: fragment change count exceeded", ErrFragmentChangeBudget)
 	}
 	edits := append([]Row(nil), changes...)
 	sort.Slice(edits, func(i, j int) bool { return edits[i].Key < edits[j].Key })
@@ -346,7 +346,7 @@ func (t Tree) updateRows(ctx context.Context, root Root, changes []Row, maxChang
 		}
 	}
 	if bytes > MaxChangeBytes {
-		return Root{}, fmt.Errorf("%w: fragment change byte budget exceeded", storage.ErrInvalidArgument)
+		return Root{}, fmt.Errorf("%w: fragment change byte budget exceeded", ErrFragmentChangeBudget)
 	}
 	if len(edits) == 0 {
 		return root, nil

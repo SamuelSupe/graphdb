@@ -1,6 +1,6 @@
 # 租户与配置
 
-适用于 **GGraphDB 2.8.3**；[发行验证](../release-checklist.md#283-qualification)与[版本边界](../naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.9.0**；[发行验证](../release-checklist.md#290-qualification)与[版本边界](../naming-and-compatibility.zh-CN.md)。
 
 [English](tenant-config.md)
 

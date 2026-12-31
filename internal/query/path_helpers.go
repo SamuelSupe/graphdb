@@ -54,7 +54,7 @@ func maxPathResults(request Request) int {
 
 func maxPathResultsForVersion(version int64, request Request, cursor cursorState) int {
 	if request.Path.MaxPaths > 0 {
-		capLimit := maxQueryLimit + 1
+		capLimit := ActiveLimits().MaxLimit + 1
 		if request.Cursor != "" {
 			capLimit = max(capLimit, pathPageResultLimitForVersion(version, request, cursor))
 		}
@@ -91,7 +91,7 @@ func pathPageResultLimitForVersion(version int64, request Request, cursor cursor
 	if offset <= 0 && !cursor.Legacy {
 		// Stable cursors emitted before offsets were added can only point into
 		// the first maximum-sized page.
-		offset = maxQueryLimit
+		offset = ActiveLimits().MaxLimit
 	}
 	required := offset + page + 1
 	if required < offset || required > costResultLimit(request) {
@@ -113,8 +113,9 @@ func normalizedDepth(depth int) int {
 	if depth <= 0 {
 		return 1
 	}
-	if depth > 16 {
-		return 16
+	maxDepth := ActiveLimits().MaxDepth
+	if depth > maxDepth {
+		return maxDepth
 	}
 	return depth
 }

@@ -54,6 +54,7 @@ type TenantCreateOptions struct {
 	Description  string              `json:"description,omitempty"`
 	Labels       map[string]string   `json:"labels,omitempty"`
 	Metadata     map[string]any      `json:"metadata,omitempty"`
+	SchemaPreset string              `json:"schema_preset,omitempty"`
 	Config       *TenantConfig       `json:"config,omitempty"`
 	SourcePolicy *graph.SourcePolicy `json:"source_policy,omitempty"`
 }
@@ -79,6 +80,11 @@ func (s *TenantStore) CreateTenant(ctx context.Context, tenantID string, options
 	defer func() { endStorageSpan(span, err) }()
 	if err := ValidateTenantID(tenantID); err != nil {
 		return TenantInfo{}, err
+	}
+	if options.SchemaPreset != "" {
+		if _, err := graph.ParseSchemaPreset(options.SchemaPreset); err != nil {
+			return TenantInfo{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+		}
 	}
 	if options.Config != nil {
 		if err := validateTenantConfig(*options.Config); err != nil {

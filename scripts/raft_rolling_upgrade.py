@@ -25,6 +25,21 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+MIN_PROTOCOL_VERSION = 1
+MAX_PROTOCOL_VERSION = 15
+
+
+def validate_protocol_version(protocol_version, max_protocol=MAX_PROTOCOL_VERSION):
+    if (
+        isinstance(protocol_version, bool)
+        or not isinstance(protocol_version, int)
+        or protocol_version < MIN_PROTOCOL_VERSION
+        or protocol_version > max_protocol
+    ):
+        raise ValueError(
+            f'each group protocol_version must be an integer between {MIN_PROTOCOL_VERSION} and {max_protocol}'
+        )
+    return protocol_version
 
 
 def validate_endpoint_url(raw_url):
@@ -72,6 +87,10 @@ def status(group, node):
         raise RuntimeError(f"wrong node identity: {group['cluster_id']}/{node['id']}")
     if value.get('protocol_version') != group.get('protocol_version', 1) or value.get('allow_legacy_protocol'):
         raise RuntimeError('requires the inventory protocol with the legacy bridge disabled')
+    protocol_max = value.get('protocol_max')
+    if isinstance(protocol_max, int) and not isinstance(protocol_max, bool) and protocol_max > 0:
+        if group.get('protocol_version', 1) > protocol_max:
+            raise RuntimeError(f"inventory protocol_version exceeds node protocol_max ({protocol_max})")
     return value
 
 
@@ -101,9 +120,7 @@ def wait_group(group, timeout):
 
 def upgrade(inventory, execute, target_version, target_commit, timeout, emit, force=False):
     for group in inventory['groups']:
-        protocol_version = group.get('protocol_version', 1)
-        if isinstance(protocol_version, bool) or protocol_version not in (1, 2, 3, 4):
-            raise ValueError('each group protocol_version must be 1, 2, 3 or 4')
+        validate_protocol_version(group.get('protocol_version', 1))
         report = wait_group(group, timeout)
         emit(group['cluster_id'], 'preflight', leader_id=report['leader_id'])
     router_group = {'cluster_id': '', 'token_env': inventory.get('router_token_env', 'GRAPHDB_RAFT_TOKEN')}
@@ -199,9 +216,10 @@ def main():
         if group['cluster_id'] in seen:
             parser.error('duplicate group')
         seen.add(group['cluster_id'])
-        protocol_version = group.get('protocol_version', 1)
-        if isinstance(protocol_version, bool) or protocol_version not in (1, 2, 3, 4):
-            parser.error('each group protocol_version must be 1, 2, 3 or 4')
+        try:
+            validate_protocol_version(group.get('protocol_version', 1))
+        except ValueError as err:
+            parser.error(str(err))
         ids = [node['id'] for node in group['nodes']]
         if len(ids) < 3 or len(ids) != len(set(ids)):
             parser.error('each group needs at least three distinct voting nodes')

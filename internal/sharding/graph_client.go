@@ -130,12 +130,18 @@ func (p GraphRemote) Describe(ctx context.Context, g partition.Group, tenant str
 		if p.Client.graphDescriptors == nil {
 			p.Client.graphDescriptors = make(map[string]cachedGraph)
 		}
+		descCap := p.Client.DescriptorCacheSize
+		if descCap <= 0 {
+			descCap = 128
+		}
 		existing, exists := p.Client.graphDescriptors[key]
-		if !exists && len(p.Client.graphDescriptors) >= 128 {
-			for id := range p.Client.graphDescriptors {
-				delete(p.Client.graphDescriptors, id)
-				break
+		if !exists {
+			for len(p.Client.graphDescriptors) >= descCap && len(p.Client.graphDescriptorOrd) > 0 {
+				evict := p.Client.graphDescriptorOrd[0]
+				p.Client.graphDescriptorOrd = p.Client.graphDescriptorOrd[1:]
+				delete(p.Client.graphDescriptors, evict)
 			}
+			p.Client.graphDescriptorOrd = append(p.Client.graphDescriptorOrd, key)
 		}
 		if !exists || graphNewerOrEqual(result, existing.graph) {
 			p.Client.graphDescriptors[key] = cachedGraph{graph: result, etag: etag}
@@ -196,8 +202,10 @@ func (p GraphRemote) FragmentBatch(ctx context.Context, g partition.Group, actio
 			return result, nil
 		}
 		var response *HTTPError
-		if !errors.As(err, &response) || (response.Status != http.StatusNotImplemented &&
-			(response.Status != http.StatusNotFound || response.Body != "404 page not found\n")) {
+		endpointMissing := errors.As(err, &response) && (response.Status == http.StatusNotImplemented ||
+			(response.Status == http.StatusNotFound && response.ErrorCode == "" &&
+				(response.Body == "404 page not found\n" || !json.Valid([]byte(response.Body)))))
+		if !endpointMissing {
 			return nil, graphRemoteError(err)
 		}
 	}

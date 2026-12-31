@@ -146,8 +146,9 @@ func ParseGraphQL(request GraphQLRequest) (GraphQLPlan, gqlerror.List) {
 }
 
 func validateGraphQLDocumentShape(document string) error {
-	if len(document) > maxTextQueryBytes {
-		return fmt.Errorf("GraphQL document exceeds %d bytes", maxTextQueryBytes)
+	maxBytes := ActiveLimits().MaxTextQueryBytes
+	if len(document) > maxBytes {
+		return fmt.Errorf("GraphQL document exceeds %d bytes", maxBytes)
 	}
 	depth := 0
 	for i := 0; i < len(document); i++ {

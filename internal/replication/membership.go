@@ -120,7 +120,7 @@ func (n *Node) changeMember(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "member does not exist", http.StatusNotFound)
 			return
 		}
-		if len(status.Config.Voters.IDs()) <= 3 && !status.Progress[change.ID].IsLearner {
+		if len(status.Config.Voters.IDs()) <= n.minVoters() && !status.Progress[change.ID].IsLearner {
 			http.Error(w, "add and promote a replacement before removing a voter", http.StatusConflict)
 			return
 		}
@@ -305,7 +305,7 @@ func (n *Node) applyMembership(change raftpb.ConfChangeV2, current raftpb.ConfSt
 			return reject()
 		}
 	case "remove":
-		if (!voter && !learner) || (voter && len(current.Voters) <= 3) {
+		if (!voter && !learner) || (voter && len(current.Voters) <= n.minVoters()) {
 			return reject()
 		}
 	default:

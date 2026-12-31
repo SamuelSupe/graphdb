@@ -70,24 +70,25 @@ func (s *Runner) discoverGC(ctx context.Context) {
 	}
 }
 
-func (s *state) gcInterval(configured time.Duration) time.Duration {
-	if s.gcInodePressure {
-		return min(configured, maintenanceGCPressureInterval)
+func (s *state) gcInterval(configured time.Duration, pressureInterval time.Duration) time.Duration {
+	if s.gcInodePressure && pressureInterval > 0 {
+		return min(configured, pressureInterval)
 	}
 	return configured
 }
 
 func (s *Runner) updateGCPressure(disk storage.DiskSpaceStatus) {
+	gc := s.gcConfig()
 	state := &s.maintenance
 	state.mu.Lock()
 	previous := state.gcInodePressure
 	pressure := false
-	if disk.InodesKnown && disk.MinimumFreeInodes > 0 {
-		// Enter before admission starts rejecting writes; leave with twice the
-		// headroom to avoid oscillation as individual files are added/removed.
-		margin := max(int64(1), disk.TotalInodes/100)
+	if gc.InodePressureInterval > 0 && disk.InodesKnown && disk.MinimumFreeInodes > 0 {
+		// Enter before admission starts rejecting writes; leave with
+		// InodePressureMultiplier headroom to avoid oscillation.
+		margin := max(int64(1), (disk.TotalInodes*gc.InodePressureMarginPercent)/100)
 		if previous {
-			margin *= 2
+			margin *= gc.InodePressureMultiplier
 		}
 		pressure = disk.AvailableInodes < disk.MinimumFreeInodes+margin
 	}
@@ -96,7 +97,7 @@ func (s *Runner) updateGCPressure(disk storage.DiskSpaceStatus) {
 		for tenant, work := range state.gcWork {
 			if work.periodic && !work.running && !work.dispatched && work.interval > 0 {
 				if last, ok := state.lastGC[tenant]; ok {
-					state.queuePeriodicGC(tenant, last.Add(state.gcInterval(work.interval)))
+					state.queuePeriodicGC(tenant, last.Add(state.gcInterval(work.interval, gc.InodePressureInterval)))
 				}
 			}
 		}
@@ -106,7 +107,7 @@ func (s *Runner) updateGCPressure(disk storage.DiskSpaceStatus) {
 		s.auditInfo("maintenance_gc_pressure_changed", "", map[string]any{
 			"inode_pressure": pressure, "available_inodes": disk.AvailableInodes,
 			"minimum_free_inodes":       disk.MinimumFreeInodes,
-			"pressure_interval_seconds": maintenanceGCPressureInterval.Seconds(),
+			"pressure_interval_seconds": gc.InodePressureInterval.Seconds(),
 		})
 	}
 }

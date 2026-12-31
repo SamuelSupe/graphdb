@@ -32,8 +32,9 @@ func newGroupAccumulator(groupBy []string, specs []Aggregation) *groupAccumulato
 	if len(specs) == 0 {
 		specs = []Aggregation{{Op: "count"}}
 	}
-	remaining := maxAggregateBuckets
-	remainingBytes := maxAggregateTotalKeyBytes
+	limits := ActiveLimits()
+	remaining := limits.MaxAggregateBuckets
+	remainingBytes := limits.MaxAggregateTotalKeyBytes
 	row := make([]any, len(groupBy)*2)
 	for i, field := range groupBy {
 		row[2*i] = field
@@ -74,6 +75,7 @@ func (a *groupAccumulator) addEntity(entity *graph.Entity) error {
 }
 
 func (a *groupAccumulator) groupForRow(entity *graph.Entity, result *Result) (*aggregateGroupState, error) {
+	limits := ActiveLimits()
 	for i, field := range a.groupBy {
 		var val any
 		if entity != nil {
@@ -81,8 +83,8 @@ func (a *groupAccumulator) groupForRow(entity *graph.Entity, result *Result) (*a
 		} else {
 			val = resultValue(*result, field)
 		}
-		if text, ok := val.(string); ok && len(text) > maxAggregateKeyBytes {
-			return nil, fmt.Errorf("%w: group_by key exceeds %d bytes", ErrLimitExceeded, maxAggregateKeyBytes)
+		if text, ok := val.(string); ok && len(text) > limits.MaxAggregateKeyBytes {
+			return nil, fmt.Errorf("%w: group_by key exceeds %d bytes", ErrLimitExceeded, limits.MaxAggregateKeyBytes)
 		}
 		a.row[2*i+1] = val
 	}
@@ -93,13 +95,13 @@ func (a *groupAccumulator) groupForRow(entity *graph.Entity, result *Result) (*a
 	if group := a.groups[string(identityBytes)]; group != nil {
 		return group, nil
 	}
-	if len(a.groups) >= maxAggregateBuckets || *a.remaining == 0 {
-		return nil, fmt.Errorf("%w: group_by supports at most %d buckets", ErrLimitExceeded, maxAggregateBuckets)
+	if len(a.groups) >= limits.MaxAggregateBuckets || *a.remaining == 0 {
+		return nil, fmt.Errorf("%w: group_by supports at most %d buckets", ErrLimitExceeded, limits.MaxAggregateBuckets)
 	}
 	cost := len(identityBytes) * 2
 	if a.remainingBytes != nil {
 		if *a.remainingBytes < cost {
-			return nil, fmt.Errorf("%w: group_by key memory exceeds %d bytes", ErrLimitExceeded, maxAggregateTotalKeyBytes)
+			return nil, fmt.Errorf("%w: group_by key memory exceeds %d bytes", ErrLimitExceeded, limits.MaxAggregateTotalKeyBytes)
 		}
 		*a.remainingBytes -= cost
 	}
@@ -117,6 +119,7 @@ func (a *groupAccumulator) groupForRow(entity *graph.Entity, result *Result) (*a
 }
 
 func (a *groupAccumulator) groupIdentityBytes() ([]byte, error) {
+	maxKeyBytes := ActiveLimits().MaxAggregateKeyBytes
 	encoded := append(a.encoded[:0], '[')
 	for i, value := range a.row {
 		if i != 0 {
@@ -128,26 +131,26 @@ func (a *groupAccumulator) groupIdentityBytes() ([]byte, error) {
 			data, err := json.Marshal(a.row)
 			if err != nil {
 				formatted := fmt.Sprintf("%#v", a.row)
-				if len(formatted) > maxAggregateKeyBytes {
-					return nil, fmt.Errorf("%w: group_by key exceeds %d bytes", ErrLimitExceeded, maxAggregateKeyBytes)
+				if len(formatted) > maxKeyBytes {
+					return nil, fmt.Errorf("%w: group_by key exceeds %d bytes", ErrLimitExceeded, maxKeyBytes)
 				}
 				return []byte(formatted), nil
 			}
-			if len(data) > maxAggregateKeyBytes {
-				return nil, fmt.Errorf("%w: group_by key exceeds %d bytes", ErrLimitExceeded, maxAggregateKeyBytes)
+			if len(data) > maxKeyBytes {
+				return nil, fmt.Errorf("%w: group_by key exceeds %d bytes", ErrLimitExceeded, maxKeyBytes)
 			}
 			return data, nil
 		}
-		if len(next) > maxAggregateKeyBytes {
+		if len(next) > maxKeyBytes {
 			a.encoded = encoded[:0]
-			return nil, fmt.Errorf("%w: group_by key exceeds %d bytes", ErrLimitExceeded, maxAggregateKeyBytes)
+			return nil, fmt.Errorf("%w: group_by key exceeds %d bytes", ErrLimitExceeded, maxKeyBytes)
 		}
 		encoded = next
 	}
 	encoded = append(encoded, ']')
-	if len(encoded) > maxAggregateKeyBytes {
+	if len(encoded) > maxKeyBytes {
 		a.encoded = encoded[:0]
-		return nil, fmt.Errorf("%w: group_by key exceeds %d bytes", ErrLimitExceeded, maxAggregateKeyBytes)
+		return nil, fmt.Errorf("%w: group_by key exceeds %d bytes", ErrLimitExceeded, maxKeyBytes)
 	}
 	a.encoded = encoded
 	return a.encoded, nil

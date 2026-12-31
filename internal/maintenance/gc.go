@@ -9,7 +9,6 @@ import (
 )
 
 const (
-	defaultMaintenanceGCMaxDeletes = 1024
 	maintenanceGCRunBudget         = 250 * time.Millisecond
 	maintenanceGCYield             = 10 * time.Millisecond
 	maintenanceGCBusyRetry         = time.Second
@@ -18,7 +17,6 @@ const (
 	maintenanceGCDeferredRetry     = 30 * time.Second
 	maintenanceGCDeferredRescan    = 5 * time.Minute
 	maintenanceGCDiscoveryInterval = 30 * time.Second
-	maintenanceGCPressureInterval  = time.Minute
 )
 
 type gcWorkState struct {
@@ -82,7 +80,7 @@ func (s *Runner) scheduleGC(ctx context.Context, tenant string, now time.Time, c
 		work.interval = time.Duration(*config.GCIntervalSeconds) * time.Second
 		if !work.running && !work.dispatched && (!work.queued || work.periodic) {
 			if last, completed := state.lastGC[tenant]; completed && state.gcCursor[tenant] == "" && !work.deferred {
-				state.queuePeriodicGC(tenant, last.Add(state.gcInterval(work.interval)))
+				state.queuePeriodicGC(tenant, last.Add(state.gcInterval(work.interval, s.gcConfig().InodePressureInterval)))
 			} else {
 				state.queueGC(tenant, max(0, time.Until(work.retryAt)))
 			}
@@ -105,7 +103,7 @@ func (s *Runner) claimGC(tenant string, now time.Time, interval time.Duration, p
 		return "", false
 	}
 	work.interval = interval
-	interval = state.gcInterval(interval)
+	interval = state.gcInterval(interval, s.gcConfig().InodePressureInterval)
 	// A sharded snapshot cursor authorizes finishing a previously selected
 	// group. Changed retention invalidates that selection, so start a fresh
 	// pass rather than deleting a snapshot the new policy intends to retain.
@@ -213,7 +211,7 @@ func (s *Runner) markGC(tenant string, now time.Time, checkpoint storage.GCCheck
 	work.readViewBarrier, work.rescanAt = nil, time.Time{}
 	work.retryAt = time.Time{}
 	if state.gcStarted && work.interval > 0 {
-		state.queuePeriodicGC(tenant, now.Add(state.gcInterval(work.interval)))
+		state.queuePeriodicGC(tenant, now.Add(state.gcInterval(work.interval, s.gcConfig().InodePressureInterval)))
 	}
 }
 

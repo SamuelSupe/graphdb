@@ -84,10 +84,12 @@ class BackupWorker:
             raise AutomationError("invalid state task ID")
         if "retry_of" in pending and (not isinstance(pending["retry_of"], str) or not pending["retry_of"]):
             raise AutomationError("invalid state retry identity")
+        destination = getattr(self.options, "destination", "object") or "object"
         if phase == "backup":
-            if params.get("destination") != "object":
+            if params.get("destination") != destination:
                 raise AutomationError("active backup destination changed")
-        elif (not isinstance(state.get("backup_key"), str) or not state["backup_key"].startswith("s3://")
+        elif (not isinstance(state.get("backup_key"), str) or not state["backup_key"]
+                or (destination == "object" and not state["backup_key"].startswith("s3://"))
                 or params.get("backup_key") != state["backup_key"] or params.get("cleanup") is not True
                 or params.get("dry_run") is not (phase == "verify") or type(state.get("backup_version")) is not int
                 or state["backup_version"] < 0 or type(state.get("drill_due")) is not bool):
@@ -119,7 +121,7 @@ class BackupWorker:
         params = {"backup_automation_cycle": state["cycle"], "backup_automation_phase": phase}
         if phase == "backup":
             task_type = "tenant_backup"
-            params["destination"] = "object"
+            params["destination"] = getattr(self.options, "destination", "object") or "object"
         else:
             task_type = "tenant_restore_drill"
             params.update(backup_key=state["backup_key"], cleanup=True, dry_run=phase == "verify")
@@ -209,14 +211,16 @@ class BackupWorker:
             if phase == "backup":
                 key = result.get("backup_key")
                 version = result.get("version")
+                destination = getattr(self.options, "destination", "object") or "object"
+                valid_key = isinstance(key, str) and bool(key) and (destination != "object" or key.startswith("s3://"))
+                actual_dest = result.get("destination") or ("local" if destination == "local" else "")
                 if (
-                    not isinstance(key, str)
-                    or not key.startswith("s3://")
-                    or result.get("destination") != "object"
+                    not valid_key
+                    or actual_dest != destination
                     or type(version) is not int
                     or version < 0
                 ):
-                    raise AutomationError("backup succeeded without a valid object backup reference")
+                    raise AutomationError(f"backup succeeded without a valid {destination} backup reference")
                 self.state.update(backup_key=key, backup_version=version)
                 self.prepare("verify")
             elif phase == "verify":
@@ -262,6 +266,7 @@ def arguments():
     parser.add_argument("--retry-max", type=int, default=3600)
     parser.add_argument("--http-timeout", type=float, default=30)
     parser.add_argument("--max-run-seconds", type=float, default=600, help="task polling budget per tenant per invocation")
+    parser.add_argument("--destination", choices=("object", "local"), default="object", help="backup destination (object or local)")
     parser.add_argument("--poll-interval", type=float, default=1)
     options = parser.parse_args()
     parsed = urlsplit(options.url)

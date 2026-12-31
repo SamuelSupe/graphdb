@@ -11,6 +11,7 @@ import (
 	"path"
 	"slices"
 	"sort"
+	"sync"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/partition"
 	"github.com/SamuelSupe/graphdb/v2/internal/sharding"
@@ -226,7 +227,7 @@ func (a *Application) applyCatalog(ctx context.Context, action sharding.Action) 
 				return resultJSON(http.StatusOK, placement)
 			}
 			if action.Target == "" {
-				action.Target = leastPopulatedShard(state)
+				action.Target = selectPlacementShard(state, a.PlacementStrategy)
 			}
 			if shard, ok := state.Shards[action.Target]; !ok || shard.Draining {
 				return conflict("register a data shard before assigning tenants")
@@ -317,6 +318,51 @@ func (a *Application) applyCatalog(ctx context.Context, action sharding.Action) 
 
 func matchesMove(p sharding.Placement, action sharding.Action, phase string) bool {
 	return p.Move != nil && p.Move.ID == action.MoveID && p.Move.Phase == phase
+}
+
+// PlacementStrategyFunc selects a target shard ID for a newly assigned tenant.
+type PlacementStrategyFunc func(state sharding.Catalog) string
+
+var (
+	placementStrategyMu sync.RWMutex
+	placementStrategies = map[string]PlacementStrategyFunc{
+		"tenant_count": leastPopulatedShard,
+		"round_robin":  roundRobinShard,
+	}
+)
+
+// RegisterPlacementStrategy registers a custom catalog shard placement strategy.
+func RegisterPlacementStrategy(name string, fn PlacementStrategyFunc) {
+	if name == "" || fn == nil {
+		return
+	}
+	placementStrategyMu.Lock()
+	placementStrategies[name] = fn
+	placementStrategyMu.Unlock()
+}
+
+func selectPlacementShard(state sharding.Catalog, strategy string) string {
+	placementStrategyMu.RLock()
+	fn := placementStrategies[strategy]
+	placementStrategyMu.RUnlock()
+	if fn != nil {
+		return fn(state)
+	}
+	return leastPopulatedShard(state)
+}
+
+func roundRobinShard(state sharding.Catalog) string {
+	ids := make([]string, 0, len(state.Shards))
+	for id, shard := range state.Shards {
+		if !shard.Draining {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return ""
+	}
+	sort.Strings(ids)
+	return ids[int(state.Version%uint64(len(ids)))]
 }
 
 func leastPopulatedShard(state sharding.Catalog) string {

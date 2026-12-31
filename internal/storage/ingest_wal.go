@@ -29,10 +29,11 @@ const (
 	ingestWALHeaderBytes    = 20
 	ingestWALChecksumBytes  = 4
 	ingestWALMaxPayload     = 64 * 1024 * 1024
-	ingestWALFileExtension  = ".wal"
-	ingestWALLockFile       = ".lock"
-	IngestWALDurabilitySync = "sync"
-	IngestWALDurabilityOS   = "os"
+	ingestWALFileExtension        = ".wal"
+	ingestWALLockFile             = ".lock"
+	IngestWALDurabilitySync       = "sync"
+	IngestWALDurabilityOS         = "os"
+	defaultIngestWALCoalesceWindow = 200 * time.Microsecond
 )
 
 var (
@@ -59,12 +60,13 @@ const (
 const ingestTerminalFrameBytes = 256
 
 type IngestWALConfig struct {
-	DiskSpace     DiskSpacePolicy
-	Dir           string
-	Durability    string
-	BufferBytes   int
-	FsyncInterval time.Duration
-	MaxBytes      int64
+	DiskSpace      DiskSpacePolicy
+	Dir            string
+	Durability     string
+	BufferBytes    int
+	FsyncInterval  time.Duration
+	CoalesceWindow time.Duration
+	MaxBytes       int64
 	// ControlReserveBytes keeps disk space available for PREPARED and terminal
 	// records after client admission has stopped. OpenIngestService derives a
 	// bounded reserve when this is zero.
@@ -78,14 +80,22 @@ type IngestWALConfig struct {
 
 func DefaultIngestWALConfig(dir string) IngestWALConfig {
 	return IngestWALConfig{
-		Dir:           dir,
-		Durability:    IngestWALDurabilitySync,
-		BufferBytes:   4 * 1024 * 1024,
-		FsyncInterval: 5 * time.Millisecond,
-		MaxBytes:      10 * 1024 * 1024 * 1024,
-		SegmentBytes:  256 * 1024 * 1024,
-		AppendQueue:   4096,
+		Dir:            dir,
+		Durability:     IngestWALDurabilitySync,
+		BufferBytes:    4 * 1024 * 1024,
+		FsyncInterval:  5 * time.Millisecond,
+		CoalesceWindow: defaultIngestWALCoalesceWindow,
+		MaxBytes:       10 * 1024 * 1024 * 1024,
+		SegmentBytes:   256 * 1024 * 1024,
+		AppendQueue:    4096,
 	}
+}
+
+func (c IngestWALConfig) effectiveCoalesceWindow() time.Duration {
+	if c.CoalesceWindow > 0 {
+		return min(c.FsyncInterval, c.CoalesceWindow)
+	}
+	return min(c.FsyncInterval, defaultIngestWALCoalesceWindow)
 }
 
 func (c IngestWALConfig) validate() error {
@@ -100,6 +110,9 @@ func (c IngestWALConfig) validate() error {
 	}
 	if c.BufferBytes <= 0 || c.FsyncInterval <= 0 || c.MaxBytes <= 0 || c.SegmentBytes <= 0 || c.AppendQueue <= 0 {
 		return fmt.Errorf("ingest WAL buffer, fsync interval, disk limits, and append queue must be positive")
+	}
+	if c.CoalesceWindow < 0 {
+		return fmt.Errorf("ingest WAL coalesce window must be non-negative")
 	}
 	if c.SegmentBytes > c.MaxBytes {
 		return fmt.Errorf("ingest WAL segment size must not exceed the WAL disk limit")

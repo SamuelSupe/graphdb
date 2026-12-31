@@ -83,14 +83,18 @@ class RaftRollingUpgradeTest(unittest.TestCase):
                     raft_rolling_upgrade.main()
             self.assertEqual(ctx.exception.code, 2)
 
-            # Invalid protocol_version
+            # Out-of-range protocol_version
             inv_path.write_text(json.dumps({
-                "groups": [{"cluster_id": "c1", "protocol_version": 9, "nodes": base_nodes}],
+                "groups": [{"cluster_id": "c1", "protocol_version": 16, "nodes": base_nodes}],
             }))
             with patch("sys.argv", ["raft_rolling_upgrade.py", "--inventory", str(inv_path)]):
                 with self.assertRaises(SystemExit) as ctx:
                     raft_rolling_upgrade.main()
             self.assertEqual(ctx.exception.code, 2)
+
+            # Protocol versions 1..15 are valid
+            for proto in (1, 4, 9, 15):
+                self.assertEqual(raft_rolling_upgrade.validate_protocol_version(proto), proto)
 
     def test_build_matches_handles_missing_or_malformed_build(self):
         self.assertFalse(raft_rolling_upgrade._build_matches({}, "2.8.2", "abc"))

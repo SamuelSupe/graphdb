@@ -115,8 +115,9 @@ func (f *shortestFrontier) expand(g *graph.Graph, request Request, budget *budge
 				budget.visited++
 				link, seen := f.links[neighborID]
 				if !seen {
-					if len(next) >= maxTraverseFrontier {
-						return false, fmt.Errorf("%w: traversal frontier limit %d exceeded", ErrLimitExceeded, maxTraverseFrontier)
+					frontierLimit := ActiveLimits().MaxTraverseFrontier
+					if len(next) >= frontierLimit {
+						return false, fmt.Errorf("%w: traversal frontier limit %d exceeded", ErrLimitExceeded, frontierLimit)
 					}
 					next = append(next, neighborID)
 				} else if !backwards || link.depth != f.depth ||
@@ -149,8 +150,9 @@ func (f *shortestFrontier) expand(g *graph.Graph, request Request, budget *budge
 			}
 			link, seen := f.links[neighbor.Entity.ID]
 			if !seen {
-				if len(next) >= maxTraverseFrontier {
-					return "", fmt.Errorf("%w: traversal frontier limit %d exceeded", ErrLimitExceeded, maxTraverseFrontier)
+				frontierLimit := ActiveLimits().MaxTraverseFrontier
+				if len(next) >= frontierLimit {
+					return "", fmt.Errorf("%w: traversal frontier limit %d exceeded", ErrLimitExceeded, frontierLimit)
 				}
 				next = append(next, neighbor.Entity.ID)
 			} else if !backwards || link.depth != f.depth ||

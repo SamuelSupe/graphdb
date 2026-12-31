@@ -100,13 +100,13 @@ func executeCompleteTraverse(
 func executeImpact(g *graph.Graph, request Request, cursor cursorState, budget *budget) (Response, error) {
 	request.DirectionStrategy = "impact"
 	if request.Depth <= 0 {
-		request.Depth = 4
+		request.Depth = ActiveLimits().DefaultImpactDepth
 	}
 	return executeTraverse(g, request, cursor, budget)
 }
 
 func collectPaths(g *graph.Graph, start graph.Entity, request Request, maxResults int, budget *budget) ([]graph.Path, error) {
-	results := make([]graph.Path, 0, min(maxResults, maxQueryLimit+1))
+	results := make([]graph.Path, 0, min(maxResults, ActiveLimits().MaxLimit+1))
 	_, err := visitPathsInIdentityOrder(
 		g, start, request, maxResults, budget,
 		func(path graph.Path) error {
@@ -263,8 +263,9 @@ func visitPaths(
 				if finalLevel {
 					return true, nil
 				}
-				if len(next) >= maxTraverseFrontier {
-					return false, fmt.Errorf("%w: traversal frontier limit %d exceeded", ErrLimitExceeded, maxTraverseFrontier)
+				frontierLimit := ActiveLimits().MaxTraverseFrontier
+				if len(next) >= frontierLimit {
+					return false, fmt.Errorf("%w: traversal frontier limit %d exceeded", ErrLimitExceeded, frontierLimit)
 				}
 				next = append(next, node)
 				return true, nil

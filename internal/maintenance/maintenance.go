@@ -36,21 +36,37 @@ type Runner struct {
 }
 
 type GCConfig struct {
-	MaxDeletes              int
-	RunBudget               time.Duration
-	ContinuationInterval    time.Duration
-	InodePressureInterval   time.Duration
-	InodePressureMultiplier int64
+	MaxDeletes                 int
+	RunBudget                  time.Duration
+	MaxDuration                time.Duration
+	ContinuationInterval       time.Duration
+	InodePressureInterval      time.Duration
+	InodePressureMultiplier    int64
+	InodePressureMarginPercent int64
+	CandidateMaxDeletes        int
+	CandidateMaxDuration       time.Duration
+	TenantTimeout              time.Duration
 }
 
 func DefaultGCConfig() GCConfig {
 	return GCConfig{
-		MaxDeletes:              4096,
-		RunBudget:               2 * time.Second,
-		ContinuationInterval:    time.Second,
-		InodePressureInterval:   30 * time.Second,
-		InodePressureMultiplier: 2,
+		MaxDeletes:                 4096,
+		RunBudget:                  2 * time.Second,
+		ContinuationInterval:       time.Second,
+		InodePressureInterval:      30 * time.Second,
+		InodePressureMultiplier:    2,
+		InodePressureMarginPercent: 1,
+		CandidateMaxDeletes:        maintenanceIndexCandidateGCMaxDeletes,
+		CandidateMaxDuration:       maintenanceGCRunBudget,
+		TenantTimeout:              2 * time.Minute,
 	}
+}
+
+func (c GCConfig) effectiveMaxDuration() time.Duration {
+	if c.MaxDuration > 0 {
+		return c.MaxDuration
+	}
+	return c.RunBudget
 }
 
 func (s *Runner) gcConfig() GCConfig {
@@ -64,6 +80,18 @@ func (s *Runner) gcConfig() GCConfig {
 	}
 	if config.InodePressureMultiplier <= 0 {
 		config.InodePressureMultiplier = defaults.InodePressureMultiplier
+	}
+	if config.InodePressureMarginPercent <= 0 {
+		config.InodePressureMarginPercent = defaults.InodePressureMarginPercent
+	}
+	if config.CandidateMaxDeletes <= 0 {
+		config.CandidateMaxDeletes = defaults.CandidateMaxDeletes
+	}
+	if config.CandidateMaxDuration <= 0 {
+		config.CandidateMaxDuration = defaults.CandidateMaxDuration
+	}
+	if config.TenantTimeout <= 0 {
+		config.TenantTimeout = defaults.TenantTimeout
 	}
 	return config
 }
@@ -347,7 +375,7 @@ func (s *Runner) continueGC(ctx context.Context, offset *int) {
 	if !ready {
 		return
 	}
-	opCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	opCtx, cancel := context.WithTimeout(ctx, s.gcConfig().TenantTimeout)
 	defer cancel()
 	tenants, err := s.Store.ListManagedTenants(opCtx)
 	if err != nil {
@@ -447,7 +475,7 @@ func (s *Runner) run(ctx context.Context, now time.Time, pressureOnly bool) (rep
 		if pressureOnly && s.gcCursor(tenantID) != "" {
 			continue
 		}
-		tenantCtx, cancelTenant := context.WithTimeout(ctx, 2*time.Minute)
+		tenantCtx, cancelTenant := context.WithTimeout(ctx, s.gcConfig().TenantTimeout)
 		tenantReport := s.maintainTenant(tenantCtx, tenantID, now, inodePressure, pressureOnly, &report)
 		cancelTenant()
 		report.TenantsChecked++
@@ -651,7 +679,7 @@ func (s *Runner) maybeRunGC(ctx context.Context, tenantID string, now time.Time,
 		CheckpointCursor:    cursor,
 		MaxDeletes:          gc.MaxDeletes,
 		RunBudget:           gc.RunBudget,
-		MaxDuration:         maintenanceGCRunBudget,
+		MaxDuration:         gc.effectiveMaxDuration(),
 	})
 	fields := map[string]any{
 		"gc_trace_id":     gcReport.TraceID,
@@ -683,7 +711,7 @@ func (s *Runner) maybeRunGC(ctx context.Context, tenantID string, now time.Time,
 		if gcTenantGone(err) {
 			s.forgetGC(tenantID)
 		}
-		if strings.Contains(err.Error(), "gc checkpoint") {
+		if errors.Is(err, storage.ErrGCCheckpointStuck) || strings.Contains(err.Error(), "gc checkpoint") {
 			s.clearGCCursor(tenantID)
 		}
 		report.addError(tenantID, "gc", err)
@@ -694,7 +722,7 @@ func (s *Runner) maybeRunGC(ctx context.Context, tenantID string, now time.Time,
 	s.maintenance.mu.Lock()
 	if work := s.maintenance.gcWork[tenantID]; work != nil {
 		fields["next_run_at"] = work.retryAt
-		fields["gc_interval_seconds"] = s.maintenance.gcInterval(work.interval).Seconds()
+		fields["gc_interval_seconds"] = s.maintenance.gcInterval(work.interval, gc.InodePressureInterval).Seconds()
 	}
 	fields["inode_pressure"] = s.maintenance.gcInodePressure
 	s.maintenance.mu.Unlock()

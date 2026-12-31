@@ -176,7 +176,7 @@ type streamRelationTypeItem struct {
 
 func (s *Server) streamGraphSnapshot(w http.ResponseWriter, r *http.Request, tenantID string, g *graph.Graph, version int64) {
 	w.Header().Set("Content-Type", "application/x-ndjson")
-	flusher := newBufferedStreamFlusher(w)
+	flusher := s.newBufferedStreamFlusher(w)
 	defer flusher.release()
 	defer flusher.clearDeadline()
 	encoder := json.NewEncoder(flusher.writer())

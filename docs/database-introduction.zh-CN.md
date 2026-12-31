@@ -1,6 +1,6 @@
 # GGraphDB 数据库简介
 
-适用于 **GGraphDB 2.8.3**；发行资格见[版本验证](release-checklist.md#283-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
+适用于 **GGraphDB 2.9.0**；发行资格见[版本验证](release-checklist.md#290-qualification)，升级约束见[版本边界](naming-and-compatibility.zh-CN.md)。
 
 [English](database-introduction.md)
 

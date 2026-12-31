@@ -217,11 +217,13 @@ func (n *Node) sendLoop(id uint64, sender peerSender) {
 				request.Header.Set(protocolHeader, fmt.Sprint(ProtocolVersion))
 				if endpoint == "/raft/snapshot" {
 					request.Header.Set(snapshotStreamHeader, "2")
+				} else if packet.snapshot {
+					request.Header.Set(raftMessageTypeHeader, raftMessageTypeInlineSnap)
 				}
 				client := n.client.Client
 				if packet.snapshot {
 					streamClient := *client
-					streamClient.Timeout = 10 * time.Minute
+					streamClient.Timeout = n.snapshotSendTimeout(contentLength)
 					client = &streamClient
 				} else if packet.control && n.controlClient.Client != nil {
 					client = n.controlClient.Client
@@ -288,8 +290,15 @@ func (n *Node) Handler() http.Handler {
 		if streaming && large {
 			reader := bufio.NewReaderSize(body, 32<<10)
 			body = reader
-			// GraphDB's raftpb encoders put the message type first.
-			if tag, _ := reader.Peek(2); len(tag) == 2 && tag[0] == 1<<3 && tag[1] == byte(raftpb.MsgSnap) {
+			// Prefer explicit header framing; fall back to protobuf wire tag
+			// peeking for rolling upgrades from older replicas.
+			isInlineSnap := r.Header.Get(raftMessageTypeHeader) == raftMessageTypeInlineSnap
+			if !isInlineSnap {
+				if tag, _ := reader.Peek(2); len(tag) == 2 && tag[0] == 1<<3 && tag[1] == byte(raftpb.MsgSnap) {
+					isInlineSnap = true
+				}
+			}
+			if isInlineSnap {
 				n.receiveInlineSnapshot(w, r, reader)
 				return
 			}

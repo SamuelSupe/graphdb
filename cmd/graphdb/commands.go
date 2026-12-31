@@ -58,6 +58,10 @@ func run(args []string) (err error) {
 		router.AuthToken = cfg.AuthToken
 		router.AdminToken = cfg.AdminToken
 		router.RequireTenantScope = cfg.RequireTenantScope
+		router.PlacementCacheSize = cfg.PlacementCacheSize
+		router.PlacementTTL = cfg.PlacementTTL
+		router.ProxyCacheSize = cfg.ProxyCacheSize
+		router.RequestTimeout = cfg.RequestTimeout
 		defer router.Client.HTTP.CloseIdleConnections()
 		return runHTTPServer(ctx, newHTTPServerWithHandler(cfg.Addr, router), httpShutdownTimeout)
 	}
@@ -120,9 +124,11 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		}
 	}()
 	shutdownTrace, err := observability.SetupOTLP(ctx, observability.TraceConfig{
-		Endpoint:    cfg.OTLPEndpoint,
-		Insecure:    cfg.OTLPInsecure,
-		ServiceName: cfg.ServiceName,
+		Endpoint:      cfg.OTLPEndpoint,
+		Insecure:      cfg.OTLPInsecure,
+		ServiceName:   cfg.ServiceName,
+		SampleRatio:   cfg.OTLPSampleRatio,
+		ExportTimeout: cfg.OTLPExportTimeout,
 	})
 	if err != nil {
 		return err
@@ -135,6 +141,9 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 	logOut := observability.NewBufferedLogWriter(os.Stdout, 50*time.Millisecond)
 	defer func() { _ = logOut.Close() }()
 	obs := observability.New(logOut, cfg.SlowQueryThreshold)
+	obs.MaxTrackedTenants = cfg.IndexHealthMaxTenants
+	obs.Metrics.MaxTenantLabels = cfg.MetricsMaxTenantLabels
+	obs.Metrics.MaxSourceLabels = cfg.MetricsMaxSourceLabels
 	store.TaskLogger = obs.Logger
 	store.MetadataRecoveryLogger = obs.Logger
 	cache := storage.NewReaderCache(store, cfg.PollInterval)
@@ -188,7 +197,13 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		Mode:                     cfg.Mode,
 		AuthToken:                cfg.AuthToken,
 		AdminToken:               cfg.AdminToken,
+		AllowAuthTokenForAdmin:   cfg.AllowAuthTokenForAdmin,
+		CORSAllowedOrigins:       cfg.CORSAllowedOrigins,
 		RequireTenantScope:       cfg.RequireTenantScope,
+		MaxWriteBodyBytes:        cfg.HTTPMaxWriteBodyBytes,
+		MaxQueryBodyBytes:        cfg.HTTPMaxQueryBodyBytes,
+		StreamMaxLifetime:        cfg.HTTPStreamMaxLifetime,
+		AcceptedIngestLogEvery:   uint64(max(0, cfg.AcceptedIngestLogEvery)),
 		Admission:                admission,
 		ReadAdmission:            readAdmission,
 		WriteAdmission:           writeAdmission,
@@ -269,7 +284,11 @@ func serveContext(ctx context.Context, cfg config.Config, runtime *bootstrap.Sto
 		"write_cache_max_tenants": cfg.WriteCacheMaxTenants,
 		"write_cache_max_bytes":   cfg.WriteCacheMaxBytes,
 	})
-	serverErr := runStagedHTTPServers(ctx, publicServers, privateServers, httpShutdownTimeout, func() error {
+	shutdownTimeout := cfg.HTTPShutdownTimeout
+	if shutdownTimeout <= 0 {
+		shutdownTimeout = httpShutdownTimeout
+	}
+	serverErr := runStagedHTTPServers(ctx, publicServers, privateServers, shutdownTimeout, func() error {
 		stopBg()
 		return closeCluster()
 	})
@@ -294,15 +313,32 @@ func isLoopbackListenAddr(addr string) bool {
 }
 
 func newHTTPServer(cfg config.Config, api *httpapi.Server) *http.Server {
-	return newHTTPServerWithHandler(cfg.Addr, api.Handler())
+	return newConfiguredHTTPServer(cfg.Addr, api.Handler(), cfg)
 }
 
 func newDataHTTPServer(cfg config.Config, api *httpapi.Server) *http.Server {
-	return newHTTPServerWithHandler(cfg.Addr, api.DataHandler())
+	return newConfiguredHTTPServer(cfg.Addr, api.DataHandler(), cfg)
 }
 
 func newAdminHTTPServer(cfg config.Config, api *httpapi.Server) *http.Server {
-	return newHTTPServerWithHandler(cfg.AdminAddr, api.AdminHandler(cfg.PprofEnabled))
+	return newConfiguredHTTPServer(cfg.AdminAddr, api.AdminHandler(cfg.PprofEnabled), cfg)
+}
+
+func newConfiguredHTTPServer(addr string, handler http.Handler, cfg config.Config) *http.Server {
+	srv := newHTTPServerWithHandler(addr, handler)
+	if cfg.HTTPReadHeaderTimeout > 0 {
+		srv.ReadHeaderTimeout = cfg.HTTPReadHeaderTimeout
+	}
+	if cfg.HTTPReadTimeout > 0 {
+		srv.ReadTimeout = cfg.HTTPReadTimeout
+	}
+	if cfg.HTTPWriteTimeout > 0 {
+		srv.WriteTimeout = cfg.HTTPWriteTimeout
+	}
+	if cfg.HTTPIdleTimeout > 0 {
+		srv.IdleTimeout = cfg.HTTPIdleTimeout
+	}
+	return srv
 }
 
 func newHTTPServerWithHandler(addr string, handler http.Handler) *http.Server {

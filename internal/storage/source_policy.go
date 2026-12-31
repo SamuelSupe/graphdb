@@ -8,6 +8,15 @@ import (
 	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 )
 
+const (
+	GovernanceModeReconciliation = "reconciliation"
+	GovernanceModeMinimal        = "minimal"
+)
+
+func (s *TenantStore) minimalGovernance() bool {
+	return s != nil && s.GovernanceMode == GovernanceModeMinimal
+}
+
 type sourcePolicyRecord struct {
 	TenantID string `json:"tenant_id,omitempty"`
 	graph.SourcePolicy
@@ -21,6 +30,9 @@ func (s *TenantStore) GetSourcePolicy(ctx context.Context, tenantID string) (gra
 func (s *TenantStore) getSourcePolicyWithMeta(ctx context.Context, tenantID string) (graph.SourcePolicy, bool, ObjectMeta, error) {
 	if err := ValidateTenantID(tenantID); err != nil {
 		return graph.SourcePolicy{}, false, ObjectMeta{}, err
+	}
+	if s.minimalGovernance() {
+		return graph.SourcePolicy{}, false, ObjectMeta{Key: s.sourcePolicyKey(tenantID)}, nil
 	}
 
 	var record sourcePolicyRecord

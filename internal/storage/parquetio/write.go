@@ -3,6 +3,9 @@ package parquetio
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"strings"
+	"sync/atomic"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -11,39 +14,82 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 )
 
+type writerPropsBundle struct {
+	codec      compress.Compression
+	dictionary bool
+	metadata   *parquet.WriterProperties
+	data       *parquet.WriterProperties
+	noStats    *parquet.WriterProperties
+}
+
 var (
-	defaultMetadataWriterProps = parquet.NewWriterProperties(
-		parquet.WithCompression(compress.Codecs.Snappy),
-		parquet.WithDictionaryDefault(false),
-		parquet.WithAllocator(PooledAllocator()),
-	)
-	defaultDataWriterProps = parquet.NewWriterProperties(
-		parquet.WithCompression(compress.Codecs.Snappy),
-		parquet.WithDictionaryDefault(false),
-		parquet.WithAllocator(PooledAllocator()),
-	)
-	defaultNoStatsDataWriterProps = parquet.NewWriterProperties(
-		parquet.WithCompression(compress.Codecs.Snappy),
-		parquet.WithDictionaryDefault(false),
-		parquet.WithStats(false),
-		parquet.WithAllocator(PooledAllocator()),
-	)
+	activeWriterProps       atomic.Pointer[writerPropsBundle]
 	defaultArrowWriterProps = pqarrow.NewArrowWriterProperties(
 		pqarrow.WithStoreSchema(),
 		pqarrow.WithAllocator(PooledAllocator()),
 	)
 )
 
-// DefaultMetadataWriterProperties returns cached Snappy writer properties for
-// small control/metadata Parquet tables.
-func DefaultMetadataWriterProperties() *parquet.WriterProperties {
-	return defaultMetadataWriterProps
+func init() {
+	b := buildWriterPropsBundle(compress.Codecs.Snappy, false)
+	activeWriterProps.Store(&b)
 }
 
-// NoStatsDataWriterProperties returns cached Snappy writer properties with
-// column statistics and dictionaries disabled.
+func buildWriterPropsBundle(codec compress.Compression, dictionary bool) writerPropsBundle {
+	return writerPropsBundle{
+		codec:      codec,
+		dictionary: dictionary,
+		metadata: parquet.NewWriterProperties(
+			parquet.WithCompression(codec),
+			parquet.WithDictionaryDefault(dictionary),
+			parquet.WithAllocator(PooledAllocator()),
+		),
+		data: parquet.NewWriterProperties(
+			parquet.WithCompression(codec),
+			parquet.WithDictionaryDefault(dictionary),
+			parquet.WithAllocator(PooledAllocator()),
+		),
+		noStats: parquet.NewWriterProperties(
+			parquet.WithCompression(codec),
+			parquet.WithDictionaryDefault(dictionary),
+			parquet.WithStats(false),
+			parquet.WithAllocator(PooledAllocator()),
+		),
+	}
+}
+
+// ConfigureWriter configures Parquet compression ("snappy", "zstd", "gzip",
+// or "none") and dictionary encoding for subsequently written Parquet objects.
+// Existing objects remain readable regardless of write settings.
+func ConfigureWriter(compression string, dictionary bool) error {
+	var codec compress.Compression
+	switch strings.ToLower(strings.TrimSpace(compression)) {
+	case "", "snappy":
+		codec = compress.Codecs.Snappy
+	case "zstd":
+		codec = compress.Codecs.Zstd
+	case "gzip":
+		codec = compress.Codecs.Gzip
+	case "none", "uncompressed":
+		codec = compress.Codecs.Uncompressed
+	default:
+		return fmt.Errorf("unsupported parquet compression %q (want snappy, zstd, gzip, or none)", compression)
+	}
+	b := buildWriterPropsBundle(codec, dictionary)
+	activeWriterProps.Store(&b)
+	return nil
+}
+
+// DefaultMetadataWriterProperties returns cached writer properties for
+// small control/metadata Parquet tables.
+func DefaultMetadataWriterProperties() *parquet.WriterProperties {
+	return activeWriterProps.Load().metadata
+}
+
+// NoStatsDataWriterProperties returns cached writer properties with
+// column statistics disabled.
 func NoStatsDataWriterProperties() *parquet.WriterProperties {
-	return defaultNoStatsDataWriterProps
+	return activeWriterProps.Load().noStats
 }
 
 // DefaultArrowWriterProperties returns cached Arrow writer properties with
@@ -53,13 +99,14 @@ func DefaultArrowWriterProperties() pqarrow.ArrowWriterProperties {
 }
 
 func DataWriterProperties(schema *arrow.Schema, extra ...parquet.WriterProperty) *parquet.WriterProperties {
+	b := activeWriterProps.Load()
 	if len(extra) == 0 {
-		return defaultDataWriterProps
+		return b.data
 	}
 	options := make([]parquet.WriterProperty, 0, 3+len(extra))
 	options = append(options,
-		parquet.WithCompression(compress.Codecs.Snappy),
-		parquet.WithDictionaryDefault(false),
+		parquet.WithCompression(b.codec),
+		parquet.WithDictionaryDefault(b.dictionary),
 		parquet.WithAllocator(PooledAllocator()),
 	)
 	return parquet.NewWriterProperties(append(options, extra...)...)
@@ -103,7 +150,7 @@ func WriteRecordTable(
 		rowGroupSize = 1
 	}
 	if writerProps == nil {
-		writerProps = defaultMetadataWriterProps
+		writerProps = DefaultMetadataWriterProperties()
 	}
 	var buf bytes.Buffer
 	buf.Grow(4096)

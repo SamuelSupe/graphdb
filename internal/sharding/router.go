@@ -30,12 +30,17 @@ type Router struct {
 	AuthToken            string
 	AdminToken           string
 	RequireTenantScope   bool
+	PlacementCacheSize   int
+	PlacementTTL         time.Duration
+	ProxyCacheSize       int
+	RequestTimeout       time.Duration
 	mu                   sync.RWMutex
 	placements           map[string]cachedPlacement
 	placementEpochs      map[string]uint64
 	placementGlobalEpoch uint64
 	placementFlight      singleflight.Group
 	proxies              map[string]*httputil.ReverseProxy
+	proxyOrder           []string
 	draining             atomic.Bool
 	metrics              *observability.OperationMetrics
 	catalogVerified      atomic.Bool
@@ -107,7 +112,11 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 		adminui.Handler().ServeHTTP(w, request)
 		return
 	}
-	ctx, cancel := context.WithTimeout(request.Context(), 10*time.Minute)
+	reqTimeout := r.RequestTimeout
+	if reqTimeout <= 0 {
+		reqTimeout = 10 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(request.Context(), reqTimeout)
 	defer cancel()
 	request = request.WithContext(ctx)
 	if request.URL.Path == "/metrics" || request.URL.Path == "/v1/metrics" || request.URL.Path == "/v1/diagnostics" {
@@ -322,7 +331,15 @@ func (r *Router) resolve(ctx context.Context, tenant string) (resolution Resolut
 			if r.placements == nil {
 				r.placements = make(map[string]cachedPlacement)
 			}
-			if _, exists := r.placements[tenant]; !exists && len(r.placements) >= 4096 {
+			cacheCap := r.PlacementCacheSize
+			if cacheCap <= 0 {
+				cacheCap = 4096
+			}
+			ttl := r.PlacementTTL
+			if ttl <= 0 {
+				ttl = 5 * time.Second
+			}
+			if _, exists := r.placements[tenant]; !exists && len(r.placements) >= cacheCap {
 				oldest := ""
 				var expiry time.Time
 				for id, entry := range r.placements {
@@ -333,7 +350,7 @@ func (r *Router) resolve(ctx context.Context, tenant string) (resolution Resolut
 				delete(r.placements, oldest)
 			}
 			now := time.Now()
-			r.placements[tenant] = cachedPlacement{resolution: res, expires: now.Add(5 * time.Second), retainUntil: now.Add(placementFallbackTTL)}
+			r.placements[tenant] = cachedPlacement{resolution: res, expires: now.Add(ttl), retainUntil: now.Add(placementFallbackTTL)}
 		}
 		r.mu.Unlock()
 		return res, nil
@@ -353,15 +370,28 @@ func (r *Router) bumpPlacementEpochLocked(tenant string) {
 	if r.placementEpochs == nil {
 		r.placementEpochs = make(map[string]uint64)
 	}
-	if _, exists := r.placementEpochs[tenant]; !exists && len(r.placementEpochs) >= 4096 {
-		// Bound memory under arbitrary/unknown X-Tenant-ID probing while keeping
-		// monotonic epoch fencing for all in-flight lookups.
-		clear(r.placementEpochs)
-		clear(r.placements)
-		r.placementGlobalEpoch++
-	} else {
-		r.placementEpochs[tenant]++
+	cacheCap := r.PlacementCacheSize
+	if cacheCap <= 0 {
+		cacheCap = 4096
 	}
+	if _, exists := r.placementEpochs[tenant]; !exists && len(r.placementEpochs) >= cacheCap {
+		// Evict epochs for inactive tenants before falling back to a full clear.
+		for id := range r.placementEpochs {
+			if _, active := r.placements[id]; !active {
+				delete(r.placementEpochs, id)
+				if len(r.placementEpochs) < cacheCap {
+					break
+				}
+			}
+		}
+		if len(r.placementEpochs) >= cacheCap {
+			clear(r.placementEpochs)
+			clear(r.placements)
+			r.placementGlobalEpoch++
+			return
+		}
+	}
+	r.placementEpochs[tenant]++
 }
 
 func (r *Router) forgetPlacement(tenant string) {
@@ -540,8 +570,17 @@ func (r *Router) reverseProxyFor(origin string, target *url.URL) *httputil.Rever
 	if r.proxies == nil {
 		r.proxies = make(map[string]*httputil.ReverseProxy)
 	}
-	if len(r.proxies) >= 256 {
-		clear(r.proxies)
+	proxyCap := r.ProxyCacheSize
+	if proxyCap <= 0 {
+		proxyCap = 256
+	}
+	if _, exists := r.proxies[origin]; !exists {
+		for len(r.proxies) >= proxyCap && len(r.proxyOrder) > 0 {
+			evict := r.proxyOrder[0]
+			r.proxyOrder = r.proxyOrder[1:]
+			delete(r.proxies, evict)
+		}
+		r.proxyOrder = append(r.proxyOrder, origin)
 	}
 	r.proxies[origin] = p
 	r.mu.Unlock()

@@ -89,6 +89,8 @@ type Application struct {
 	MaxSnapshotBytes           int64
 	MaxPendingBytes            int64
 	FlushInterval              time.Duration
+	ReadRevokeGrace            time.Duration
+	PlacementStrategy          string
 	ShardID                    string
 	Catalog                    bool
 	mu                         sync.RWMutex

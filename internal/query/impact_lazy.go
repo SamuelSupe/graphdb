@@ -6,7 +6,7 @@ func lazyImpactSupported(request Request, stats PlannerStats) bool {
 	}
 	depth := request.Depth
 	if depth <= 0 {
-		depth = 4
+		depth = ActiveLimits().DefaultImpactDepth
 	}
 	return lazyImpactSupportedForDepth(request, normalizedDepth(depth), stats)
 }

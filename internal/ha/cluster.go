@@ -40,6 +40,7 @@ type Cluster struct {
 	FlushMaxRequests         int
 	FlushMaxBytes            int64
 	MaintenanceInterval      time.Duration
+	PublicRouteTimeout       time.Duration
 	receiptRetention         time.Duration
 	ordinaryReceiptRetention time.Duration
 	flushWake                chan struct{}
@@ -67,7 +68,20 @@ type Cluster struct {
 
 func New(cfg config.Config, store *storage.TenantStore, files *storage.FileStore) *Cluster {
 	store.ReplicationMode = true
-	return &Cluster{flushWake: make(chan struct{}, 1), partitionWake: make(chan string, 1), requireTenantScope: cfg.RequireTenantScope, diskPolicy: cfg.DiskSpacePolicy(), MaintenanceInterval: cfg.MaintenanceInterval, receiptRetention: cfg.PartitionIngestReceiptRetention, ordinaryReceiptRetention: cfg.HAIngestReceiptRetention, App: &Application{Store: store, Files: files, MaxSnapshotBytes: cfg.Raft.MaxSnapshotBytes, MaxPendingBytes: cfg.IngestQueueMemoryBytes, FlushInterval: cfg.IngestFlushInterval, ShardID: cfg.Raft.ShardID, Catalog: cfg.Raft.Catalog}, WAL: cfg.IngestMode == "wal", FlushInterval: cfg.IngestFlushInterval, FlushMaxRequests: cfg.IngestFlushMaxRequests, FlushMaxBytes: cfg.IngestFlushMaxBytes}
+	return &Cluster{
+		flushWake: make(chan struct{}, 1), partitionWake: make(chan string, 1),
+		requireTenantScope: cfg.RequireTenantScope, diskPolicy: cfg.DiskSpacePolicy(),
+		MaintenanceInterval: cfg.MaintenanceInterval, PublicRouteTimeout: cfg.Raft.PublicRouteTimeout,
+		receiptRetention: cfg.PartitionIngestReceiptRetention, ordinaryReceiptRetention: cfg.HAIngestReceiptRetention,
+		App: &Application{
+			Store: store, Files: files, MaxSnapshotBytes: cfg.Raft.MaxSnapshotBytes,
+			MaxPendingBytes: cfg.IngestQueueMemoryBytes, FlushInterval: cfg.IngestFlushInterval,
+			ReadRevokeGrace: cfg.Raft.ReadRevokeGrace, PlacementStrategy: cfg.Raft.PlacementStrategy,
+			ShardID: cfg.Raft.ShardID, Catalog: cfg.Raft.Catalog,
+		},
+		WAL: cfg.IngestMode == "wal", FlushInterval: cfg.IngestFlushInterval,
+		FlushMaxRequests: cfg.IngestFlushMaxRequests, FlushMaxBytes: cfg.IngestFlushMaxBytes,
+	}
 }
 
 func (c *Cluster) Start(ctx context.Context, cfg config.RaftConfig) error {
@@ -95,9 +109,32 @@ func (c *Cluster) Start(ctx context.Context, cfg config.RaftConfig) error {
 	c.shards = sharding.NewClient(cfg.Token)
 	ctx, cancel := context.WithCancel(ctx)
 	c.cancel = cancel
-	node, err := replication.Open(ctx, replication.Config{Protocol: cfg.Protocol, ID: cfg.ID, ClusterID: cfg.ClusterID, Dir: cfg.Dir, Peers: cfg.Peers, Bootstrap: cfg.Bootstrap, Token: cfg.Token, Tick: cfg.Tick, ElectionTicks: cfg.ElectionTicks, SnapshotEntries: cfg.SnapshotEntries, MaxSnapshotBytes: cfg.MaxSnapshotBytes, AllowLegacyProtocol: cfg.AllowLegacyProtocol, StreamSnapshots: cfg.StreamSnapshots, SnapshotPreflight: func(ctx context.Context, bytes int64) error {
-		return replicationSnapshotError(storage.CheckDiskSpace(ctx, cfg.Dir, c.diskPolicy, bytes))
-	}}, c.App)
+	node, err := replication.Open(ctx, replication.Config{
+		Protocol:               cfg.Protocol,
+		ID:                     cfg.ID,
+		ClusterID:              cfg.ClusterID,
+		Dir:                    cfg.Dir,
+		Peers:                  cfg.Peers,
+		Bootstrap:              cfg.Bootstrap,
+		AllowSingleNode:        cfg.AllowSingleNode,
+		MinVoters:              cfg.MinVoters,
+		Token:                  cfg.Token,
+		Tick:                   cfg.Tick,
+		ElectionTicks:          cfg.ElectionTicks,
+		SnapshotEntries:        cfg.SnapshotEntries,
+		MaxSnapshotBytes:       cfg.MaxSnapshotBytes,
+		MaxSizePerMsg:          uint64(max(0, cfg.MaxSizePerMsg)),
+		MaxInflightMsgs:        cfg.MaxInflightMsgs,
+		ApplyLagLimit:          uint64(max(0, cfg.ApplyLagLimit)),
+		RetainLogTail:          uint64(max(0, cfg.RetainLogTail)),
+		SnapshotSendTimeout:    cfg.SnapshotSendTimeout,
+		SnapshotMinBytesPerSec: cfg.SnapshotMinBytesPerSec,
+		AllowLegacyProtocol:    cfg.AllowLegacyProtocol,
+		StreamSnapshots:        cfg.StreamSnapshots,
+		SnapshotPreflight: func(ctx context.Context, bytes int64) error {
+			return replicationSnapshotError(storage.CheckDiskSpace(ctx, cfg.Dir, c.diskPolicy, bytes))
+		},
+	}, c.App)
 	if err != nil {
 		cancel()
 		return err
@@ -361,7 +398,11 @@ func (c *Cluster) ServeRoute(w http.ResponseWriter, r *http.Request, mutation, r
 			r.Body = io.NopCloser(bytes.NewReader(body))
 		}
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	routeTimeout := c.PublicRouteTimeout
+	if routeTimeout <= 0 {
+		routeTimeout = 2 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), routeTimeout)
 	defer cancel()
 	shardWrite := mutation && c.App.ShardID != "" && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions
 	if !mutation || c.App.Catalog || (c.App.ShardID != "" && !shardWrite) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v2/internal/storage"
@@ -202,32 +203,47 @@ func cleanupCommits(ctx context.Context, args []string, store *storage.TenantSto
 }
 
 func runGC(ctx context.Context, args []string, store *storage.TenantStore) error {
-	if len(args) < 1 || len(args) > 4 {
-		return fmt.Errorf("usage: graphdb gc <tenant-id> [deadletter-max-age-seconds] [task-max-age-seconds] [ingest-receipt-max-age-seconds]")
-	}
 	options := storage.GCOptions{KeepSnapshots: 1, CleanupIndexOrphans: true}
-	if len(args) >= 2 {
-		seconds, err := strconv.ParseInt(args[1], 10, 64)
+	positional := make([]string, 0, len(args))
+	for _, arg := range args {
+		switch {
+		case strings.HasPrefix(arg, "--keep-snapshots="):
+			val, err := strconv.Atoi(strings.TrimPrefix(arg, "--keep-snapshots="))
+			if err != nil || val < 1 {
+				return fmt.Errorf("--keep-snapshots must be an integer >= 1")
+			}
+			options.KeepSnapshots = val
+		case arg == "--no-cleanup-index-orphans":
+			options.CleanupIndexOrphans = false
+		default:
+			positional = append(positional, arg)
+		}
+	}
+	if len(positional) < 1 || len(positional) > 4 {
+		return fmt.Errorf("usage: graphdb gc <tenant-id> [deadletter-max-age-seconds] [task-max-age-seconds] [ingest-receipt-max-age-seconds] [--keep-snapshots=N] [--no-cleanup-index-orphans]")
+	}
+	if len(positional) >= 2 {
+		seconds, err := strconv.ParseInt(positional[1], 10, 64)
 		if err != nil || seconds < 0 || seconds > storage.MaxDurationSeconds {
 			return fmt.Errorf("deadletter-max-age-seconds must be an integer between 0 and %d", storage.MaxDurationSeconds)
 		}
 		options.DeadLetterMaxAge = time.Duration(seconds) * time.Second
 	}
-	if len(args) >= 3 {
-		seconds, err := strconv.ParseInt(args[2], 10, 64)
+	if len(positional) >= 3 {
+		seconds, err := strconv.ParseInt(positional[2], 10, 64)
 		if err != nil || seconds < 0 || seconds > storage.MaxDurationSeconds {
 			return fmt.Errorf("task-max-age-seconds must be an integer between 0 and %d", storage.MaxDurationSeconds)
 		}
 		options.TaskMaxAge = time.Duration(seconds) * time.Second
 	}
-	if len(args) == 4 {
-		seconds, err := strconv.ParseInt(args[3], 10, 64)
+	if len(positional) == 4 {
+		seconds, err := strconv.ParseInt(positional[3], 10, 64)
 		if err != nil || seconds < 0 || seconds > storage.MaxIngestReceiptMaxAgeSeconds {
 			return fmt.Errorf("ingest-receipt-max-age-seconds is outside the supported duration range")
 		}
 		options.IngestReceiptMaxAge = time.Duration(seconds) * time.Second
 	}
-	report, err := store.RunGC(ctx, args[0], options)
+	report, err := store.RunGC(ctx, positional[0], options)
 	if err != nil {
 		return err
 	}

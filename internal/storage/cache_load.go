@@ -160,11 +160,11 @@ func (c *ReaderCache) loadStoreAtLeast(
 		return loadedGraph{}, err
 	}
 	if minVersion > 0 && loaded.Manifest.Version < minVersion {
-		return loadedGraph{}, fmt.Errorf(
-			"loaded graph version %d is below required version %d",
-			loaded.Manifest.Version,
-			minVersion,
-		)
+		return loadedGraph{}, &VersionBelowRequiredError{
+			Subject:         "loaded graph",
+			VisibleVersion:  loaded.Manifest.Version,
+			RequiredVersion: minVersion,
+		}
 	}
 	return loaded, nil
 }

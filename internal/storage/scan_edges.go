@@ -46,7 +46,11 @@ func (s *TenantStore) ListEdges(ctx context.Context, tenantID string, options Ed
 	cursorGraphFallback := false
 	if hasCursorVersion {
 		if options.MinVersion > 0 && cursorVersion < options.MinVersion {
-			return EdgeScanResult{}, fmt.Errorf("cursor version %d is below required version %d", cursorVersion, options.MinVersion)
+			return EdgeScanResult{}, &VersionBelowRequiredError{
+				Subject:         "cursor",
+				VisibleVersion:  cursorVersion,
+				RequiredVersion: options.MinVersion,
+			}
 		}
 		if catalog, err := s.GetIndexCatalogSnapshot(ctx, tenantID, cursorVersion, cursorCatalogHash); err == nil {
 			cursor, err := parseScanCursor(options.Cursor, cursorVersion, edgeScanQueryHash(options))

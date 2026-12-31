@@ -23,10 +23,12 @@ import (
 )
 
 type Client struct {
-	Token            string
-	HTTP             *http.Client
-	graphAdmission   graphAdmission
-	graphDescriptors map[string]cachedGraph
+	Token               string
+	HTTP                *http.Client
+	DescriptorCacheSize int
+	graphAdmission      graphAdmission
+	graphDescriptors    map[string]cachedGraph
+	graphDescriptorOrd  []string
 	mu                   sync.RWMutex
 	leaders              map[string]cachedLeader
 	discoveryEpochs      map[string]uint64
@@ -43,8 +45,9 @@ type cachedLeader struct {
 }
 
 type HTTPError struct {
-	Status int
-	Body   string
+	Status    int
+	Body      string
+	ErrorCode string
 }
 
 func (e *HTTPError) Error() string { return fmt.Sprintf("shard HTTP %d: %s", e.Status, e.Body) }
@@ -400,7 +403,11 @@ func (c *Client) JSON(ctx context.Context, shard Shard, method, path string, bod
 		return fmt.Errorf("shard response exceeds %d byte limit", maxShardJSONResponseBytes)
 	}
 	if response.StatusCode >= 400 {
-		return &HTTPError{Status: response.StatusCode, Body: string(data)}
+		return &HTTPError{
+			Status:    response.StatusCode,
+			Body:      string(data),
+			ErrorCode: strings.TrimSpace(response.Header.Get("X-GraphDB-Error-Code")),
+		}
 	}
 	if result != nil {
 		return json.Unmarshal(data, result)

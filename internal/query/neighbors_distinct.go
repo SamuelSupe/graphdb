@@ -14,19 +14,21 @@ import (
 // carries an exact count; budget/index failures return errors, never partial data.
 func distinctNeighborParents(request Request) ([]string, error) {
 	invalid := func(reason string) ([]string, error) { return nil, fmt.Errorf("%w: %s", ErrInvalid, reason) }
-	if request.Direction != "out" || request.DirectionStrategy != "" || request.Kind != "" || len(request.Filters) != 0 || request.WhereExpr != nil || request.TargetID != "" || request.Depth != 0 ||
+	if (request.Direction != "out" && request.Direction != "in" && request.Direction != "both") ||
+		request.DirectionStrategy != "" || request.TargetID != "" || request.Depth != 0 ||
 		len(request.Sort) != 0 || len(request.Aggregate) != 0 || len(request.GroupBy) != 0 || len(request.Having) != 0 || request.HavingExpr != nil ||
 		len(request.Path.Steps) != 0 || len(request.Path.NodeKinds) != 0 || request.Path.EndKind != "" || len(request.Path.EndWhere) != 0 || request.Path.EndWhereExpr != nil || len(request.Path.RelationTypes) != 0 || request.Path.MaxPaths != 0 {
-		return invalid("distinct neighbor queries require out direction and fixed ID order; unsupported query controls")
+		return invalid("distinct neighbor queries require direction out|in|both and fixed ID order; unsupported query controls")
 	}
+	limits := ActiveLimits()
 	if request.Op == "neighbors_page" {
-		if request.ID == "" || strings.TrimSpace(request.ID) != request.ID || len(request.Where) != 0 {
+		if request.ID == "" || strings.TrimSpace(request.ID) != request.ID {
 			return invalid("neighbors_page requires one canonical id")
 		}
 		if request.Cursor != "" {
 			offset, err := strconv.Atoi(request.Cursor)
-			if err != nil || offset < 0 || offset > 10000000 {
-				return invalid("neighbors_page cursor must be a nonnegative offset up to 10000000")
+			if err != nil || offset < 0 || offset > limits.MaxDistinctNeighborOffset {
+				return invalid(fmt.Sprintf("neighbors_page cursor must be a nonnegative offset up to %d", limits.MaxDistinctNeighborOffset))
 			}
 		}
 		return []string{request.ID}, nil
@@ -35,8 +37,8 @@ func distinctNeighborParents(request Request) ([]string, error) {
 		return invalid("neighbors_count requires where: id in [parent IDs], without pagination")
 	}
 	values := anySlice(request.Where[0].Value)
-	if len(values) < 1 || len(values) > 200 {
-		return invalid("neighbors_count requires 1 to 200 parent IDs")
+	if len(values) < 1 || len(values) > limits.MaxDistinctNeighborParents {
+		return invalid(fmt.Sprintf("neighbors_count requires 1 to %d parent IDs", limits.MaxDistinctNeighborParents))
 	}
 	ids := make([]string, 0, len(values))
 	seen := map[string]bool{}
@@ -71,12 +73,12 @@ func executeDistinctNeighbors(g *graph.Graph, request Request, cursor cursorStat
 			}
 			targets := map[string]struct{}{}
 			byParent[parent] = targets
-			err := visitDistinctNeighborEdges(g, parent, request, budget, func(edge graph.Edge) error {
-				if edge.To == "" || !requestEdgeMatches(request, edge) {
+			err := visitDistinctNeighborEdges(g, parent, request, budget, func(edge graph.Edge, neighborID string) error {
+				if neighborID == "" || !requestEdgeMatches(request, edge) {
 					return nil
 				}
-				targets[edge.To] = struct{}{}
-				allTargets[edge.To] = struct{}{}
+				targets[neighborID] = struct{}{}
+				allTargets[neighborID] = struct{}{}
 				return nil
 			})
 			if err != nil {
@@ -93,15 +95,25 @@ func executeDistinctNeighbors(g *graph.Graph, request Request, cursor cursorStat
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	needEntityFilter := distinctTargetFilterNeeded(request)
+	existenceFields := []string{"id"}
+	existenceOnly := true
+	if needEntityFilter {
+		existenceFields = nil
+		existenceOnly = false
+	}
 	existing := make(map[string]struct{}, len(ids))
 	err = budget.measure("distinct-neighbor-existence", "batched target identities", len(ids), func() (int, error) {
 		for start := 0; start < len(ids); start += 256 {
 			end := min(start+256, len(ids))
-			entities, err := distinctNeighborEntities(g, ids[start:end], []string{"id"}, true, budget)
+			entities, err := distinctNeighborEntities(g, ids[start:end], existenceFields, existenceOnly, budget)
 			if err != nil {
 				return 0, err
 			}
-			for id := range entities {
+			for id, entity := range entities {
+				if needEntityFilter && !distinctTargetMatches(request, &entity) {
+					continue
+				}
 				existing[id] = struct{}{}
 			}
 		}
@@ -242,54 +254,140 @@ func visibleDistinctEntities(entities map[string]graph.Entity, budget *budget) m
 	return visible
 }
 
-func visitDistinctNeighborEdges(g *graph.Graph, parent string, request Request, budget *budget, visit func(graph.Edge) error) error {
+func distinctTargetFilterNeeded(request Request) bool {
+	if request.Kind != "" || len(request.Filters) > 0 || request.WhereExpr != nil {
+		return true
+	}
+	return request.Op == "neighbors_page" && len(request.Where) > 0
+}
+
+func distinctTargetMatches(request Request, entity *graph.Entity) bool {
+	if request.Kind != "" && entity.Kind != request.Kind {
+		return false
+	}
+	if request.Op == "neighbors_page" && !entityMatches(entity, request.Where) {
+		return false
+	}
+	for field, expected := range request.Filters {
+		actual, exists := entityFilterValue(entity, field)
+		if !exists || !valuesEqual(actual, expected) {
+			return false
+		}
+	}
+	return entityExprMatches(entity, request.WhereExpr)
+}
+
+func visitDistinctNeighborEdges(g *graph.Graph, parent string, request Request, budget *budget, visit func(graph.Edge, string) error) error {
 	allowed := relationTypeSet(request)
-	consume := func(edge graph.Edge) (bool, error) {
-		if err := budget.add(1); err != nil {
-			return false, err
-		}
-		budget.scanned++
-		if edge.From != parent {
-			return true, nil
-		}
-		if len(allowed) > 0 {
-			if _, ok := allowed[edge.Type]; !ok {
+	visitOut := func() error {
+		consume := func(edge graph.Edge) (bool, error) {
+			if err := budget.add(1); err != nil {
+				return false, err
+			}
+			budget.scanned++
+			if edge.From != parent {
 				return true, nil
 			}
-		}
-		return true, visit(edge)
-	}
-	if visitor, ok := budget.lookup.(OutEdgeVisitLookup); ok {
-		available, err := visitor.VisitOutEdges(budget.ctx, parent, allowed, "", consume)
-		if err != nil {
-			return err
-		}
-		if available {
-			return nil
-		}
-		if lazyExecution(g, budget) {
-			return ErrIndexUnavailable
-		}
-	}
-	if budget.lookup != nil {
-		edges, available, err := budget.lookup.OutEdges(budget.ctx, parent, allowed)
-		if err != nil {
-			return err
-		}
-		if available {
-			for _, edge := range edges {
-				if _, err := consume(edge); err != nil {
-					return err
+			if len(allowed) > 0 {
+				if _, ok := allowed[edge.Type]; !ok {
+					return true, nil
 				}
 			}
-			return nil
+			return true, visit(edge, edge.To)
+		}
+		if visitor, ok := budget.lookup.(OutEdgeVisitLookup); ok {
+			available, err := visitor.VisitOutEdges(budget.ctx, parent, allowed, "", consume)
+			if err != nil {
+				return err
+			}
+			if available {
+				return nil
+			}
+			if lazyExecution(g, budget) {
+				return ErrIndexUnavailable
+			}
+		}
+		if budget.lookup != nil {
+			edges, available, err := budget.lookup.OutEdges(budget.ctx, parent, allowed)
+			if err != nil {
+				return err
+			}
+			if available {
+				for _, edge := range edges {
+					if _, err := consume(edge); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			if lazyExecution(g, budget) {
+				return ErrIndexUnavailable
+			}
 		}
 		if lazyExecution(g, budget) {
 			return ErrIndexUnavailable
 		}
+		return g.VisitOutEdges(parent, consume)
 	}
-	if lazyExecution(g, budget) {
-		return ErrIndexUnavailable
+	visitIn := func() error {
+		consume := func(edge graph.Edge) (bool, error) {
+			if err := budget.add(1); err != nil {
+				return false, err
+			}
+			budget.scanned++
+			if edge.To != parent {
+				return true, nil
+			}
+			if len(allowed) > 0 {
+				if _, ok := allowed[edge.Type]; !ok {
+					return true, nil
+				}
+			}
+			return true, visit(edge, edge.From)
+		}
+		if visitor, ok := budget.lookup.(InEdgeVisitLookup); ok {
+			available, err := visitor.VisitInEdges(budget.ctx, parent, allowed, "", consume)
+			if err != nil {
+				return err
+			}
+			if available {
+				return nil
+			}
+			if lazyExecution(g, budget) {
+				return ErrIndexUnavailable
+			}
+		}
+		if reverse, ok := budget.lookup.(ReverseIndexLookup); ok {
+			edges, available, err := reverse.InEdges(budget.ctx, parent, allowed)
+			if err != nil {
+				return err
+			}
+			if available {
+				for _, edge := range edges {
+					if _, err := consume(edge); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			if lazyExecution(g, budget) {
+				return ErrIndexUnavailable
+			}
+		}
+		if lazyExecution(g, budget) {
+			return ErrIndexUnavailable
+		}
+		return g.VisitInEdges(parent, consume)
 	}
-	return g.VisitOutEdges(parent, consume)
+	switch request.Direction {
+	case "in":
+		return visitIn()
+	case "both":
+		if err := visitOut(); err != nil {
+			return err
+		}
+		return visitIn()
+	default:
+		return visitOut()
+	}
 }

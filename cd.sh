@@ -69,10 +69,16 @@ do_cd() {
   IFS=$'\t' read -r api_url token cluster_id <<< "$rancher_config"
   url="${api_url}/k8s/clusters/${cluster_id}/apis/apps/v1/namespaces/${namespace}/${workload_type}/${workload}"
   image_path="${image_full_name}:${version}"
-  printf -v data '[{"op":"replace","path":"/spec/template/spec/containers/0/image","value":"%s"}]' "$image_path"
-
-  echo "Patching ${workload_type}/${workload} to ${image_path}"
-  curl -fsS -u "$token" -X PATCH -H 'Content-Type: application/json-patch+json' "$url" -d "$data"
+  if [[ -n "${DEPLOY_CONTAINER_NAME:-}" ]]; then
+    printf -v data '{"spec":{"template":{"spec":{"containers":[{"name":"%s","image":"%s"}]}}}}' "$DEPLOY_CONTAINER_NAME" "$image_path"
+    echo "Strategic-patching ${workload_type}/${workload} container ${DEPLOY_CONTAINER_NAME} to ${image_path}"
+    curl -fsS -u "$token" -X PATCH -H 'Content-Type: application/strategic-merge-patch+json' "$url" -d "$data"
+  else
+    local container_index="${DEPLOY_CONTAINER_INDEX:-0}"
+    printf -v data '[{"op":"replace","path":"/spec/template/spec/containers/%s/image","value":"%s"}]' "$container_index" "$image_path"
+    echo "Patching ${workload_type}/${workload} container[${container_index}] to ${image_path}"
+    curl -fsS -u "$token" -X PATCH -H 'Content-Type: application/json-patch+json' "$url" -d "$data"
+  fi
 }
 
 deploy_cluster() {
@@ -108,8 +114,8 @@ each_cluster() {
   require_env RANCHER_CLUSTER_IDS
 
   git fetch --tags
-  last_release_tag="$(latest_tag "^release_")"
-  last_deploy_tag="$(latest_tag "^deploy_")"
+  last_release_tag="$(latest_tag "${RELEASE_TAG_PATTERN:-^release_}")"
+  last_deploy_tag="$(latest_tag "${DEPLOY_TAG_PATTERN:-^deploy_}")"
 
   if [[ -z "$last_release_tag" ]]; then
     die "No release_* tag found"
@@ -133,8 +139,8 @@ do_trigger_tag() {
   local last_release_tag last_release_commit last_deploy_tag new_deploy_tag deploy_count deploy_prefix
 
   git fetch --tags
-  last_release_tag="$(latest_tag "^release_")"
-  last_deploy_tag="$(latest_tag "^deploy_")"
+  last_release_tag="$(latest_tag "${RELEASE_TAG_PATTERN:-^release_}")"
+  last_deploy_tag="$(latest_tag "${DEPLOY_TAG_PATTERN:-^deploy_}")"
 
   if [[ -z "$last_release_tag" ]]; then
     die "No release_* tag found"

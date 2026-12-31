@@ -125,13 +125,13 @@ func TestGCPressureReschedulesOnlyPeriodicWork(t *testing.T) {
 	retryAt := state.gcWork["retry"].retryAt
 	disk := storage.DiskSpaceStatus{TotalInodes: 10000, MinimumFreeInodes: 500, AvailableInodes: 590, InodesKnown: true}
 	runner.updateGCPressure(disk)
-	if !state.gcInodePressure || !state.gcWork["periodic"].retryAt.Equal(now.Add(time.Minute)) {
+	if !state.gcInodePressure || !state.gcWork["periodic"].retryAt.Equal(now.Add(DefaultGCConfig().InodePressureInterval)) {
 		t.Fatal("periodic GC not advanced as inode reserve approaches")
 	}
 	if !state.gcWork["retry"].retryAt.Equal(retryAt) {
 		t.Fatal("pressure bypassed failure backoff")
 	}
-	if got := state.gcInterval(10 * time.Second); got != 10*time.Second {
+	if got := state.gcInterval(10*time.Second, DefaultGCConfig().InodePressureInterval); got != 10*time.Second {
 		t.Fatalf("pressure slowed a shorter configured interval: %v", got)
 	}
 	disk.AvailableInodes = 650

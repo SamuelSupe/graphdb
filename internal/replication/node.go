@@ -40,20 +40,92 @@ type StateMachine interface {
 }
 
 type Config struct {
-	Protocol            int
-	ID                  uint64
-	ClusterID           string
-	Dir                 string
-	Peers               map[uint64]string
-	Bootstrap           bool
-	Token               string
-	Tick                time.Duration
-	ElectionTicks       int
-	SnapshotEntries     uint64
-	MaxSnapshotBytes    int64
-	StreamSnapshots     bool
-	SnapshotPreflight   func(context.Context, int64) error
-	AllowLegacyProtocol bool
+	Protocol                 int
+	ID                       uint64
+	ClusterID                string
+	Dir                      string
+	Peers                    map[uint64]string
+	Bootstrap                bool
+	AllowSingleNode          bool
+	MinVoters                int
+	Token                    string
+	Tick                     time.Duration
+	ElectionTicks            int
+	SnapshotEntries          uint64
+	MaxSnapshotBytes         int64
+	MaxSizePerMsg            uint64
+	MaxCommittedSizePerReady uint64
+	MaxInflightMsgs          int
+	MaxProposalBytes         int64
+	ApplyLagLimit            uint64
+	ApplyBacklogBytes        int64
+	RetainLogTail            uint64
+	SnapshotSendTimeout      time.Duration
+	SnapshotMinBytesPerSec   int64
+	StreamSnapshots          bool
+	SnapshotPreflight        func(context.Context, int64) error
+	AllowLegacyProtocol      bool
+}
+
+func (n *Node) minVoters() int {
+	if n.cfg.MinVoters > 0 {
+		return n.cfg.MinVoters
+	}
+	if n.cfg.AllowSingleNode {
+		return 1
+	}
+	return 3
+}
+
+func (n *Node) maxProposalBytes() int64 {
+	if n.cfg.MaxProposalBytes > 0 {
+		return n.cfg.MaxProposalBytes
+	}
+	return MaxProposalBytes
+}
+
+func (n *Node) applyLagLimit() uint64 {
+	if n.cfg.ApplyLagLimit > 0 {
+		return n.cfg.ApplyLagLimit
+	}
+	return 1024
+}
+
+func (n *Node) applyBacklogBytes() int64 {
+	if n.cfg.ApplyBacklogBytes > 0 {
+		return n.cfg.ApplyBacklogBytes
+	}
+	return 64 << 20
+}
+
+func (n *Node) retainLogTail() uint64 {
+	limit := n.cfg.RetainLogTail
+	if limit == 0 {
+		limit = 256
+	}
+	return min(n.cfg.SnapshotEntries/4, limit)
+}
+
+func (n *Node) snapshotSendTimeout(contentLength int64) time.Duration {
+	base := n.cfg.SnapshotSendTimeout
+	if base <= 0 {
+		base = 10 * time.Minute
+	}
+	minRate := n.cfg.SnapshotMinBytesPerSec
+	if minRate <= 0 {
+		minRate = 2 << 20 // 2 MiB/s conservative floor
+	}
+	size := contentLength
+	if size <= 0 {
+		size = n.cfg.MaxSnapshotBytes
+	}
+	if size > 0 {
+		scaled := time.Duration(size/minRate) * time.Second
+		if scaled > base {
+			return scaled
+		}
+	}
+	return base
 }
 
 type proposal struct {
@@ -285,16 +357,32 @@ func Open(parent context.Context, cfg Config, machine StateMachine) (*Node, erro
 	}}
 	n.receiveSnapshotSlots = make(chan struct{}, 2)
 	n.receiveLargeMessage = make(chan struct{}, 1)
-	rc := &raft.Config{ID: cfg.ID, ElectionTick: cfg.ElectionTicks, HeartbeatTick: 1, Storage: disk, Applied: applied, MaxSizePerMsg: 1 << 20, MaxCommittedSizePerReady: 4 << 20, MaxInflightMsgs: 64, MaxUncommittedEntriesSize: 64 << 20, CheckQuorum: true, PreVote: true, DisableProposalForwarding: true, ReadOnlyOption: raft.ReadOnlySafe, StepDownOnRemoval: true}
+	maxSizePerMsg := cfg.MaxSizePerMsg
+	if maxSizePerMsg == 0 {
+		maxSizePerMsg = 1 << 20
+	}
+	maxCommitted := cfg.MaxCommittedSizePerReady
+	if maxCommitted == 0 {
+		maxCommitted = 4 << 20
+	}
+	maxInflight := cfg.MaxInflightMsgs
+	if maxInflight <= 0 {
+		maxInflight = 64
+	}
+	rc := &raft.Config{ID: cfg.ID, ElectionTick: cfg.ElectionTicks, HeartbeatTick: 1, Storage: disk, Applied: applied, MaxSizePerMsg: maxSizePerMsg, MaxCommittedSizePerReady: maxCommitted, MaxInflightMsgs: maxInflight, MaxUncommittedEntriesSize: uint64(n.applyBacklogBytes()), CheckQuorum: true, PreVote: true, DisableProposalForwarding: true, ReadOnlyOption: raft.ReadOnlySafe, StepDownOnRemoval: true}
 	if existing || !cfg.Bootstrap {
 		n.raft = raft.RestartNode(rc)
 	} else {
 		var peers []raft.Peer
 		if cfg.Bootstrap {
-			if len(cfg.Peers) != 3 {
+			validCount := len(cfg.Peers) >= 3 && len(cfg.Peers)%2 == 1
+			if cfg.AllowSingleNode && len(cfg.Peers) == 1 {
+				validCount = true
+			}
+			if !validCount {
 				cancel()
 				disk.Close()
-				return nil, fmt.Errorf("bootstrap requires exactly three voting nodes")
+				return nil, fmt.Errorf("bootstrap requires an odd number of voting nodes (at least 3, or 1 with AllowSingleNode)")
 			}
 			for id := range cfg.Peers {
 				peers = append(peers, raft.Peer{ID: id})
@@ -648,8 +736,10 @@ func (n *Node) availableState(leader, checkBacklog bool) error {
 	// Request deadlines must not wait on Raft's synchronous status channel.
 	// Application can advance between the two atomic progress observations.
 	committed := n.committed.Load()
-	if leader && checkBacklog && (committed-min(committed, n.applied.Load()) > 1024 || n.applicationBacklogBytes() > 64<<20) {
-		return fmt.Errorf("%w: application backlog exceeds 1024 entries or 64 MiB", ErrUnavailable)
+	lagLimit := n.applyLagLimit()
+	backlogLimit := n.applyBacklogBytes()
+	if leader && checkBacklog && (committed-min(committed, n.applied.Load()) > lagLimit || n.applicationBacklogBytes() > backlogLimit) {
+		return fmt.Errorf("%w: application backlog exceeds %d entries or %d bytes", ErrUnavailable, lagLimit, backlogLimit)
 	}
 	if leader && (n.leader.Load() != n.cfg.ID || n.draining.Load()) {
 		return ErrNotLeader
@@ -696,7 +786,7 @@ func (n *Node) run() {
 				// Retain a bounded trailing log window behind the snapshot so
 				// slightly lagging followers catch up via MsgApp instead of
 				// triggering repeated full-snapshot transfers.
-				retainTail := min(n.cfg.SnapshotEntries/4, uint64(256))
+				retainTail := n.retainLogTail()
 				compactThrough := request.index
 				if request.index > retainTail {
 					compactThrough = request.index - retainTail

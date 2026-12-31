@@ -365,6 +365,10 @@ func errorResponseFor(status int, err error, message string, detail any) ErrorRe
 }
 
 func classifyError(err error, fallback ErrorCode, retryable bool) (ErrorCode, bool) {
+	var coded *storage.CodedError
+	if errors.As(err, &coded) && coded.Code != "" {
+		return ErrorCode(coded.Code), coded.Retryable
+	}
 	var notFresh *readerNotFreshError
 	if errors.As(err, &notFresh) {
 		return ErrorCodeReaderNotFresh, true
@@ -374,6 +378,10 @@ func classifyError(err error, fallback ErrorCode, retryable bool) (ErrorCode, bo
 		return backpressureErrorContract(pressure.Reasons)
 	}
 	switch {
+	case errors.Is(err, storage.ErrVersionBelowRequired):
+		return ErrorCodeReaderNotFresh, true
+	case errors.Is(err, storage.ErrManifestCASConflict):
+		return ErrorCodeManifestCASConflict, true
 	case errors.Is(err, storage.ErrTaskConflict):
 		return ErrorCodeTaskConflict, false
 	case errors.Is(err, storage.ErrLeaseHeld):

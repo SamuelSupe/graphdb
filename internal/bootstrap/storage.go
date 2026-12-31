@@ -9,8 +9,11 @@ import (
 
 	"github.com/SamuelSupe/graphdb/v2/internal/backupstore"
 	"github.com/SamuelSupe/graphdb/v2/internal/config"
+	"github.com/SamuelSupe/graphdb/v2/internal/graph"
 	"github.com/SamuelSupe/graphdb/v2/internal/observability"
+	"github.com/SamuelSupe/graphdb/v2/internal/query"
 	"github.com/SamuelSupe/graphdb/v2/internal/storage"
+	"github.com/SamuelSupe/graphdb/v2/internal/storage/parquetio"
 )
 
 type StorageRuntime struct {
@@ -49,6 +52,24 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 	if err := storage.SetDiskSyncMode(syncMode); err != nil {
 		return nil, err
 	}
+	if cfg.DefaultSchemaPreset != "" {
+		if err := graph.ConfigureDefaultSchemaPreset(graph.SchemaPreset(cfg.DefaultSchemaPreset)); err != nil {
+			return nil, err
+		}
+	}
+	graph.ConfigureAllowBangOverride(cfg.AllowBangOverride)
+	if cfg.GraphReadCacheMaxBytes > 0 {
+		graph.ConfigureReadOrderCacheMaxBytes(cfg.GraphReadCacheMaxBytes)
+	}
+	if err := query.ConfigureLimits(cfg.QueryLimits); err != nil {
+		return nil, err
+	}
+	if cfg.ParquetCompression != "" || cfg.ParquetDictionary {
+		if err := parquetio.ConfigureWriter(cfg.ParquetCompression, cfg.ParquetDictionary); err != nil {
+			return nil, err
+		}
+	}
+	storage.ConfigureTempDir(cfg.TempDir)
 	// Required recovery runs before serve initializes its logger/tracer. Report
 	// deferred full-tree cleanup on stderr, keeping CLI JSON stdout usable.
 	files, err := storage.OpenFileStoreWithStartupLogger(cfg.DataDir, observability.NewLogger(os.Stderr))
@@ -105,6 +126,8 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 		UseEntityRecordsForRead:       cfg.IndexEntityRecords,
 		EntityPagePackMaxBytes:        cfg.EntityPagePackMaxBytes,
 		MaterializeCollectorStatus:    cfg.IngestCollectorStatusMaterialized,
+		GovernanceMode:                cfg.GovernanceMode,
+		StrictContentHash:             cfg.StrictContentHash,
 		Backpressure:                  pressure,
 
 		IndexObjectCache: storage.IndexObjectCacheConfig{

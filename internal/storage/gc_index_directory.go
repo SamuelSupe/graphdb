@@ -6,7 +6,25 @@ import (
 	"context"
 	"os"
 	"sort"
+	"strings"
+	"sync/atomic"
 )
+
+var configuredTempDir atomic.Value
+
+// ConfigureTempDir sets the directory used for storage scratch spill files
+// (empty uses the OS temporary directory).
+func ConfigureTempDir(dir string) {
+	configuredTempDir.Store(strings.TrimSpace(dir))
+}
+
+// StorageTempDir returns the configured scratch directory, or "" for OS default.
+func StorageTempDir() string {
+	if v, ok := configuredTempDir.Load().(string); ok {
+		return v
+	}
+	return ""
+}
 
 // Oversized sorted name lists go in anonymous temporary files. Fixed-width
 // records allow a logical cursor to seek without reading the directory again.
@@ -96,7 +114,13 @@ func (l *gcEnumerationLease) keepIndexDirectory(ctx context.Context, dir string,
 }
 
 func (f *gcIndexDirectoryFile) write(ctx context.Context, entries []os.DirEntry) error {
-	file, err := os.CreateTemp("", "graphdb-gc-index-*")
+	tempDir := StorageTempDir()
+	if tempDir != "" {
+		if err := os.MkdirAll(tempDir, 0o700); err != nil {
+			return err
+		}
+	}
+	file, err := os.CreateTemp(tempDir, "graphdb-gc-index-*")
 	if err != nil {
 		return err
 	}

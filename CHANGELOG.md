@@ -3,6 +3,43 @@
 All notable GGraphDB changes are recorded here. Versions follow semantic
 versioning; release tags and binaries expose the exact build commit and date.
 
+## [2.9.0] - 2027-01-01
+
+- Generalize maintenance, WAL, Raft, sharding, and HTTP/storage limits into
+  runtime configuration while keeping 2.x defaults compatible: honor
+  `GRAPHDB_MAINTENANCE_GC_RUN_BUDGET` without a hardcoded 250 ms ceiling, unify
+  inode-pressure GC parameters, expose WAL coalesce window and control reserve,
+  preserve explicit `GRAPHDB_INSTANCE_ID` in Raft mode, allow `https://` peer
+  origins in sharding, and generalize rolling-upgrade protocol validation.
+- Decouple domain-specific CMDB/Kodo presets while keeping 2.x compatibility by
+  default: add `GRAPHDB_DEFAULT_SCHEMA_PRESET` (`cmdb-v1` default, `none` for
+  schema-free tenants), per-tenant `schema_preset` on create, configurable
+  source governance modes (`reconciliation` / `minimal`), optional `!`-prefix
+  field override control, bidirectional (`out` / `in` / `both`) distinct
+  neighbors with target filters, and dynamic schema-typed GraphQL
+  (`GET /v1/query/graphql/schema`, `POST /v1/query/graphql?schema=typed`).
+- Replace fragile error-substring matching across storage, HTTP freshness,
+  maintenance, partition, HA, and sharding with typed sentinel/structured
+  errors; add configurable query/scan limits and `GRAPHDB_QUERY_CLAMP_OVERSIZED`
+  (default `true` for compatibility, `false` to reject oversized limits/depth
+  with HTTP 400); replace full-map cache clears in graph read caches and router
+  proxy pools with bounded incremental eviction.
+- Harden HTTP admin authorization and browser/API controls: fail closed on admin
+  routes when `GRAPHDB_AUTH_TOKEN` is set without `GRAPHDB_ADMIN_TOKEN` (with
+  explicit opt-in `GRAPHDB_ALLOW_AUTH_TOKEN_FOR_ADMIN=true`), support multi-token
+  rotation (`GRAPHDB_AUTH_TOKENS` / `GRAPHDB_ADMIN_TOKENS`), configurable CORS
+  origins and browser-write `Sec-Fetch-Site` policies, and a machine-readable
+  `GET /v1/capabilities` discovery endpoint.
+- Expand Raft and HA flexibility: support 1/3/5/7 odd-node topologies with
+  opt-in single-node bootstrap (`GRAPHDB_RAFT_ALLOW_SINGLE_NODE`), configurable
+  minimum voters and Raft protocol/snapshot transfer budgets, size-scaled
+  snapshot send timeouts, explicit `X-GraphDB-Raft-Message-Type` inline-snapshot
+  framing with wire-tag fallback, pluggable shard placement strategies
+  (`tenant_count` / `round_robin`), and configurable S3 backup/OTLP/metrics
+  cardinality and admin UI/CLI/Python SDK parameters.
+- Fix a lock-free TOCTOU race in concurrent standalone direct commits when a
+  concurrent writer initializes tenant metadata and manifest simultaneously.
+
 ## [2.8.3] - 2026-12-26
 
 - Upgrade vulnerable Go module dependencies to eliminate all 39 Trivy CVEs and

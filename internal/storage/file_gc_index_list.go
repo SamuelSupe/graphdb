@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -111,8 +110,12 @@ func (s *FileStore) listGCIndexPage(ctx context.Context, scan *gcIndexListing, a
 			advance(key, true)
 			return nil
 		}
-		stat := info.Sys().(*syscall.Stat_t)
-		frame := emptyDirectoryFrame{Key: key, Device: uint64(stat.Dev), Inode: uint64(stat.Ino)}
+		dev, ino, ok := fileDeviceInode(info)
+		if !ok {
+			advance(key, true)
+			return nil
+		}
+		frame := emptyDirectoryFrame{Key: key, Device: dev, Inode: ino}
 		scan.steps++
 		scan.directories++
 		cacheKey := dir

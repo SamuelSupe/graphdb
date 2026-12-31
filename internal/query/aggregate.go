@@ -45,8 +45,9 @@ func newAggregateAccumulator(specs []Aggregation) *aggregateAccumulator {
 	if len(specs) == 0 {
 		return nil
 	}
-	remaining := maxAggregateBuckets
-	remainingBytes := maxAggregateTotalKeyBytes
+	limits := ActiveLimits()
+	remaining := limits.MaxAggregateBuckets
+	remainingBytes := limits.MaxAggregateTotalKeyBytes
 	return newAggregateAccumulatorWithLimits(specs, &remaining, &remainingBytes)
 }
 
@@ -94,12 +95,13 @@ func (a *aggregateAccumulator) addRow(entity *graph.Entity, result *Result) erro
 				return err
 			}
 			if _, exists := state.counts[key]; !exists {
+				limits := ActiveLimits()
 				if *a.remaining == 0 {
-					return fmt.Errorf("%w: aggregate supports at most %d buckets", ErrLimitExceeded, maxAggregateBuckets)
+					return fmt.Errorf("%w: aggregate supports at most %d buckets", ErrLimitExceeded, limits.MaxAggregateBuckets)
 				}
 				if a.remainingBytes != nil {
 					if *a.remainingBytes < len(key) {
-						return fmt.Errorf("%w: aggregate key memory exceeds %d bytes", ErrLimitExceeded, maxAggregateTotalKeyBytes)
+						return fmt.Errorf("%w: aggregate key memory exceeds %d bytes", ErrLimitExceeded, limits.MaxAggregateTotalKeyBytes)
 					}
 					*a.remainingBytes -= len(key)
 				}
@@ -214,8 +216,9 @@ func formatAggregateKey(raw any) (string, error) {
 	default:
 		key = fmt.Sprint(raw)
 	}
-	if len(key) > maxAggregateKeyBytes {
-		return "", fmt.Errorf("%w: count_by key exceeds %d bytes", ErrLimitExceeded, maxAggregateKeyBytes)
+	maxKeyBytes := ActiveLimits().MaxAggregateKeyBytes
+	if len(key) > maxKeyBytes {
+		return "", fmt.Errorf("%w: count_by key exceeds %d bytes", ErrLimitExceeded, maxKeyBytes)
 	}
 	return key, nil
 }

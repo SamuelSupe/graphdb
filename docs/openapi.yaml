@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: GGraphDB API
-  version: 2.8.3
+  version: 2.9.0
   description: GGraphDB 2.x local-disk, multi-tenant graph API. The default is single-process; optional Raft HA uses three independent replicas and majority durability. Optional tenant sharding uses an independent catalog group and multiple data groups, with stable placements and complete-tenant migration through serve-router. HA clients pair min_version with X-GraphDB-Read-Generation from the prior X-GraphDB-Tenant-Generation response header. Standalone 2.2 retains the 2.0/2.1 data format and optional S3 backup automation; Raft has separate replica-directory and protocol upgrade requirements. Stop the old process before reusing a 2.0/2.1 directory. Replacing 1.x requires a fresh directory; no 1.x migration is provided.
 servers:
   - url: http://localhost:8080
@@ -328,6 +328,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProcessHealth'
+  /v1/capabilities:
+    get:
+      security: []
+      summary: Report server capabilities, supported enum values, limits, and active defaults.
+      responses:
+        '200':
+          description: Machine-readable capability document for SDKs and the management console.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
   /v1/readiness:
     get:
       security: []
@@ -860,7 +872,7 @@ paths:
   /v1/query/graphql:
     post:
       summary: Execute a GraphQL query document.
-      description: Accepts one graph root field and returns a GraphQL data/errors envelope. Query execution errors are encoded in a 200 response.
+      description: Accepts one graph root field and returns a GraphQL data/errors envelope. Pass `?schema=typed` to query dynamically generated schema-typed fields. Query execution errors are encoded in a 200 response.
       requestBody:
         required: true
         content:
@@ -880,6 +892,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/GraphQLResponse'
+        '503':
+          $ref: '#/components/responses/RaftReadUnavailable'
+  /v1/query/graphql/schema:
+    get:
+      summary: Return dynamically generated GraphQL SDL for the tenant's entity and relation schema.
+      responses:
+        '200':
+          description: Generated GraphQL SDL document (`text/plain; charset=utf-8`).
+          content:
+            text/plain:
+              schema:
+                type: string
         '503':
           $ref: '#/components/responses/RaftReadUnavailable'
   /v1/query/gql:

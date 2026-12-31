@@ -26,6 +26,8 @@ type TenantStoreOptions struct {
 	UseEntityRecordsForRead       bool
 	EntityPagePackMaxBytes        int64
 	MaterializeCollectorStatus    bool
+	GovernanceMode                string
+	StrictContentHash             bool
 	Backpressure                  *WritePressure
 
 	IndexObjectCache IndexObjectCacheConfig
@@ -58,6 +60,13 @@ func NewTenantStoreWithOptions(objects ObjectStore, prefix string, options Tenan
 	store.UseEntityRecordsForRead = options.UseEntityRecordsForRead
 	store.EntityPagePackMaxBytes = options.EntityPagePackMaxBytes
 	store.MaterializeCollectorStatus = options.MaterializeCollectorStatus
+	if options.GovernanceMode != "" {
+		store.GovernanceMode = options.GovernanceMode
+		if options.GovernanceMode == GovernanceModeMinimal {
+			store.MaterializeCollectorStatus = false
+		}
+	}
+	store.StrictContentHash = options.StrictContentHash
 	store.Backpressure = options.Backpressure
 
 	store.ConfigureIndexObjectCache(options.IndexObjectCache)

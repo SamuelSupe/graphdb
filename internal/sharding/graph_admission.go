@@ -9,21 +9,31 @@ import (
 )
 
 const (
-	defaultGraphReads  = 32
-	defaultGraphWrites = 8
+	defaultGraphReads        = 32
+	defaultGraphWrites       = 8
+	defaultGraphTenantReads  = 8
+	defaultGraphTenantWrites = 1
 	// Keep a process-wide backstop while giving independent home groups room
 	// to proceed when one group uses all its slots.
 	graphProcessLimitFactor = 4
 )
 
 type GraphAdmissionLimits struct {
-	Reads  int
-	Writes int
-	Wait   time.Duration
+	Reads        int
+	Writes       int
+	TenantReads  int
+	TenantWrites int
+	Wait         time.Duration
 }
 
 func DefaultGraphAdmissionLimits() GraphAdmissionLimits {
-	return GraphAdmissionLimits{Reads: defaultGraphReads, Writes: defaultGraphWrites, Wait: 25 * time.Millisecond}
+	return GraphAdmissionLimits{
+		Reads:        defaultGraphReads,
+		Writes:       defaultGraphWrites,
+		TenantReads:  defaultGraphTenantReads,
+		TenantWrites: defaultGraphTenantWrites,
+		Wait:         25 * time.Millisecond,
+	}
 }
 
 func (l GraphAdmissionLimits) Validate() error {
@@ -32,6 +42,12 @@ func (l GraphAdmissionLimits) Validate() error {
 	}
 	if l.Writes < 1 || l.Writes > 256 {
 		return fmt.Errorf("GRAPHDB_ROUTER_GRAPH_WRITES_PER_SHARD must be between 1 and 256")
+	}
+	if l.TenantReads < 0 || l.TenantReads > 1024 {
+		return fmt.Errorf("GRAPHDB_ROUTER_GRAPH_TENANT_READS must be between 0 and 1024")
+	}
+	if l.TenantWrites < 0 || l.TenantWrites > 256 {
+		return fmt.Errorf("GRAPHDB_ROUTER_GRAPH_TENANT_WRITES must be between 0 and 256")
 	}
 	if l.Wait < 0 || l.Wait > time.Second {
 		return fmt.Errorf("GRAPHDB_ROUTER_GRAPH_QUEUE_WAIT must be between 0s and 1s")
@@ -67,15 +83,23 @@ type graphWaiter struct {
 
 func (a *graphAdmission) acquire(ctx context.Context, scope graphScope, write bool) func() {
 	lane := &a.read
-	limit, tenantLimit := a.limits.Reads, 8
+	limit := a.limits.Reads
 	if limit == 0 {
 		limit = defaultGraphReads
 	}
+	tenantLimit := a.limits.TenantReads
+	if tenantLimit == 0 {
+		tenantLimit = defaultGraphTenantReads
+	}
 	if write {
 		lane = &a.write
-		limit, tenantLimit = a.limits.Writes, 1
+		limit = a.limits.Writes
 		if limit == 0 {
 			limit = defaultGraphWrites
+		}
+		tenantLimit = a.limits.TenantWrites
+		if tenantLimit == 0 {
+			tenantLimit = defaultGraphTenantWrites
 		}
 	}
 	if ctx.Err() != nil {

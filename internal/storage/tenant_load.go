@@ -50,7 +50,11 @@ func (s *TenantStore) loadAtLeast(ctx context.Context, tenantID string, minVersi
 		return nil, Manifest{}, err
 	}
 	if minVersion > 0 && loaded.Manifest.Version < minVersion {
-		return nil, Manifest{}, fmt.Errorf("loaded graph version %d is below required version %d", loaded.Manifest.Version, minVersion)
+		return nil, Manifest{}, &VersionBelowRequiredError{
+			Subject:         "loaded graph",
+			VisibleVersion:  loaded.Manifest.Version,
+			RequiredVersion: minVersion,
+		}
 	}
 	return loaded.Graph, loaded.Manifest, nil
 }
@@ -462,6 +466,8 @@ func (s *TenantStore) loadManifestGraphThrough(
 			return loadedGraph{}, sawUntagged, fmt.Errorf("graph content hash mismatch for tenant %q at version %d", tenantID, manifest.Version)
 		}
 		logicalBytes = size
+	} else if s.StrictContentHash && manifest.DataHash != "" {
+		return loadedGraph{}, sawUntagged, fmt.Errorf("unsupported content hash algorithm for tenant %q at version %d", tenantID, manifest.Version)
 	}
 	commitTail := buildCommitTailCache(
 		looseCommits, manifest.CommitKeys,

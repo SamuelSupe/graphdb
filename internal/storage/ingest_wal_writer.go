@@ -159,7 +159,7 @@ drainReady:
 	// Only wait a tiny adaptive coalesce window when concurrent appends were
 	// observed in the previous group and only 1 request has arrived so far.
 	if len(requests) == 1 && s.lastGroupSize >= 2 && s.wal.config.FsyncInterval > 0 {
-		waitWindow := min(s.wal.config.FsyncInterval, 200*time.Microsecond)
+		waitWindow := s.wal.config.effectiveCoalesceWindow()
 		timer := time.NewTimer(waitWindow)
 	collect:
 		for payloadBytes < s.wal.config.BufferBytes {

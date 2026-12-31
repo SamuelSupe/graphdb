@@ -56,10 +56,12 @@ func normalizeEntityFieldWrites(entity Entity) (Fields, map[string]string, []Fie
 		return nil, nil, nil, err
 	}
 	hasOverride := false
-	for rawField := range fields {
-		if strings.HasSuffix(rawField, "!") {
-			hasOverride = true
-			break
+	if AllowBangOverride() {
+		for rawField := range fields {
+			if strings.HasSuffix(rawField, "!") {
+				hasOverride = true
+				break
+			}
 		}
 	}
 	if !hasOverride {

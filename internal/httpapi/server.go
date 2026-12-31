@@ -37,7 +37,13 @@ type Server struct {
 	Mode                     string
 	AuthToken                string
 	AdminToken               string
+	AllowAuthTokenForAdmin   bool
+	CORSAllowedOrigins       []string
 	RequireTenantScope       bool
+	MaxWriteBodyBytes        int64
+	MaxQueryBodyBytes        int64
+	StreamMaxLifetime        time.Duration
+	AcceptedIngestLogEvery   uint64
 	Admission                *QueryAdmission
 	ReadAdmission            *QueryAdmission
 	WriteAdmission           *WriteAdmission
@@ -79,6 +85,34 @@ type CommitRequest struct {
 	ExpectedVersion *int64          `json:"expected_version,omitempty"`
 	IdempotencyKey  string          `json:"idempotency_key,omitempty"`
 	Mutations       graph.Mutations `json:"mutations"`
+}
+
+func (s *Server) streamLifetime() time.Duration {
+	if s != nil && s.StreamMaxLifetime > 0 {
+		return s.StreamMaxLifetime
+	}
+	return streamMaxLifetime
+}
+
+func (s *Server) acceptedLogEvery() uint64 {
+	if s != nil && s.AcceptedIngestLogEvery > 0 {
+		return s.AcceptedIngestLogEvery
+	}
+	return acceptedHTTPLogEvery
+}
+
+func (s *Server) maxWriteBodyBytes() int64 {
+	if s != nil && s.MaxWriteBodyBytes > 0 {
+		return s.MaxWriteBodyBytes
+	}
+	return maxWriteRequestBytes
+}
+
+func (s *Server) maxQueryBodyBytes() int64 {
+	if s != nil && s.MaxQueryBodyBytes > 0 {
+		return s.MaxQueryBodyBytes
+	}
+	return maxQueryRequestBytes
 }
 
 func (s *Server) tenantUsageCacheTTL() time.Duration {
@@ -266,7 +300,7 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 	if recording {
 		_, decodeSpan = tracer.Start(r.Context(), "graphdb.commit.decode_request", trace.WithAttributes(attribute.String("graphdb.tenant", tenantID)))
 	}
-	if !decodeJSONBody(w, r, &request, maxWriteRequestBytes) {
+	if !decodeJSONBody(w, r, &request, s.maxWriteBodyBytes()) {
 		if recording {
 			span.SetAttributes(attribute.String("graphdb.commit.result", "decode_failed"))
 			endHTTPSpan(decodeSpan, traceError("decode commit request failed"))
@@ -664,7 +698,8 @@ func (s *Server) observeHTTP(next http.Handler) http.Handler {
 			logRequest := true
 			if route == "POST /v1/ingest/batches" && recorder.status == http.StatusAccepted {
 				n := s.acceptedHTTPLogCount.Add(1)
-				logRequest = n == 1 || n%acceptedHTTPLogEvery == 0
+				every := s.acceptedLogEvery()
+				logRequest = n == 1 || n%every == 0
 			}
 			if logRequest && obs.Logger.Enabled() {
 				obs.Logger.LogHTTPRequest(r.Context(), tenantID, r.Method, r.URL.Path, route, interrupted, recorder.status, float64(duration.Microseconds())/1000)

@@ -1,6 +1,6 @@
 # Tenant And Config
 
-Applies to **GGraphDB 2.8.3**; see [release validation](../release-checklist.md#283-qualification) and [version boundaries](../naming-and-compatibility.md).
+Applies to **GGraphDB 2.9.0**; see [release validation](../release-checklist.md#290-qualification) and [version boundaries](../naming-and-compatibility.md).
 
 [中文](tenant-config.zh-CN.md)
 

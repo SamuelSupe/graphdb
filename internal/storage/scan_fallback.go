@@ -65,7 +65,11 @@ func validateGraphScanInput(tenantID string, g *graph.Graph, manifest Manifest, 
 		return fmt.Errorf("graph manifest tenant mismatch: path tenant %q contains tenant %q", tenantID, manifest.TenantID)
 	}
 	if minVersion > 0 && manifest.Version < minVersion {
-		return fmt.Errorf("graph version %d is below required version %d", manifest.Version, minVersion)
+		return &VersionBelowRequiredError{
+			Subject:         "graph",
+			VisibleVersion:  manifest.Version,
+			RequiredVersion: minVersion,
+		}
 	}
 	return nil
 }

@@ -2,7 +2,7 @@
 
 **A multi-tenant property graph database, with a built-in management console.**
 
-[简体中文](README.zh-CN.md) · [Website](https://samuelsupe.github.io/graphdb/) · [Help center](https://samuelsupe.github.io/graphdb/docs/) · [Stable download](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.3) · [Documentation](docs/README.md) · [Release notes](release/local-disk.md)
+[简体中文](README.zh-CN.md) · [Website](https://samuelsupe.github.io/graphdb/) · [Help center](https://samuelsupe.github.io/graphdb/docs/) · [Stable download](https://github.com/SamuelSupe/graphdb/releases/tag/v2.9.0) · [Documentation](docs/README.md) · [Release notes](release/local-disk.md)
 
 Manage entities, relationships and source-governed ingestion; query the graph with
 JSON DSL or GraphQL. Start with one process and one local disk. Add independent
@@ -13,6 +13,8 @@ storage is optional for snapshot backups.
 [Start](#start) · [Write and query](#write-and-query) · [Choose a deployment](#deployment-options) · [Validation](#validation-and-limits)
 
 ## Releases
+
+**[2.9.0](https://github.com/SamuelSupe/graphdb/releases/tag/v2.9.0)** generalizes operational limits, CMDB/Kodo domain presets, query/cache/router bounds, Raft/sharding topologies, observability/backup parameters, and HTTP security controls (fail-closed admin auth, multi-token rotation, CORS, `/v1/capabilities`), adds dynamic schema-typed GraphQL and bidirectional distinct neighbors, and replaces cross-layer error string matching with typed sentinel errors.
 
 **[2.8.3](https://github.com/SamuelSupe/graphdb/releases/tag/v2.8.3)** upgrades Go dependencies to eliminate all 39 Trivy CVEs, pins release builds to Go 1.27.5, and hardens security, concurrency, and correctness across storage, Parquet/codec, directory locks, backups, HTTP/console, queries, Raft HA, sharding, partitioned WAL, Go/Python SDKs, and operational tools.
 
@@ -42,17 +44,17 @@ Version 2.8.1 also verifies legacy commit replay against the stored graph digest
 
 **[2.5.1](https://github.com/SamuelSupe/graphdb/releases/tag/v2.5.1)** enables durable asynchronous WAL ingestion in standalone Compose and splits oversized index catch-up into ordered incremental updates. Release binaries use **Go 1.27.5**.
 
-| Area | Capabilities in 2.8.3 |
+| Area | Capabilities in 2.9.0 |
 | --- | --- |
 | Management UI | Embedded English / Simplified Chinese console at `/ui/`; no separate frontend service |
 | Daily workflows | Chart overview, structured forms and details, query workbench, ingestion and maintenance |
 | Large tenant registries | Server-side tenant ID search and bounded pages for tenant selection and cluster placements |
-| Graph writes and queries | Atomic conditional entity mutations, distinct outgoing-neighbor pages and counts, and freshness-aware schema reads |
-| Local storage | Flat paths for new Parquet indexes, background WAL checkpoints, and resumable index and empty-directory cleanup |
-| Reliability | Durable receipt publication, WAL replay, manifest protection, and ReadIndex linearizable reads |
-| Deployment | Standalone direct/WAL, independent Raft replicas and tenant-sharded Raft groups, with opt-in large-graph partitioning and partitioned WAL |
+| Graph writes and queries | Atomic conditional entity mutations, bidirectional distinct-neighbor pages/counts, dynamic typed GraphQL, and freshness-aware schema reads |
+| Local storage | Flat paths for new Parquet indexes, background WAL checkpoints, configurable GC/WAL budgets, and resumable index and empty-directory cleanup |
+| Reliability | Durable receipt publication, WAL replay, manifest protection, ReadIndex linearizable reads, and fail-closed admin auth with token rotation |
+| Deployment | Standalone direct/WAL, 1/3/5/7-node Raft replicas and tenant-sharded Raft groups, with opt-in large-graph partitioning and partitioned WAL |
 
-See [release checks](docs/release-checklist.md#283-qualification) for evidence and [version boundaries](docs/naming-and-compatibility.md) for compatibility.
+See [release checks](docs/release-checklist.md#290-qualification) for evidence and [version boundaries](docs/naming-and-compatibility.md) for compatibility.
 
 ## Start
 
@@ -207,7 +209,7 @@ decoding and rollback still consume resources. See [architecture](docs/architect
 | Use the console | [Management UI](docs/management-ui.md) |
 | Build a query or client | [Query capabilities](docs/query_capabilities.md) · [GraphQL](docs/graphql.md) · [OpenAPI](docs/openapi.yaml) · [Go SDK](sdk/go/graphdb/README.md) · [Python SDK](sdk/python/README.md) |
 | Maintain the service | [Product operations](docs/product-operations.zh-CN.md) · [Raft operations](docs/raft-operations.zh-CN.md) · [Diagnostic metrics](docs/diagnostics-metrics.zh-CN.md) |
-| Check release evidence | [2.8.3 release checks](docs/release-checklist.md#283-qualification) · [Compatibility](docs/naming-and-compatibility.md) |
+| Check release evidence | [2.9.0 release checks](docs/release-checklist.md#290-qualification) · [Compatibility](docs/naming-and-compatibility.md) |
 
 Some cluster operations guides are currently Chinese-only; the user guide and console documentation are bilingual.
 

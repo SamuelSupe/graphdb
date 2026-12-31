@@ -453,7 +453,7 @@ func (e Engine) resume(ctx context.Context, g Graph, txn Transaction, encoded []
 			if errors.Is(err, storage.ErrInvalidArgument) || mutationBudgetExceeded(err) {
 				code := ""
 				ingestErr := err
-				if mutationBudgetExceeded(err) || strings.Contains(err.Error(), "budget") || strings.Contains(err.Error(), "fragment change count exceeded") {
+				if mutationBudgetExceeded(err) || errors.Is(err, ErrFragmentChangeBudget) || strings.Contains(err.Error(), "budget") || strings.Contains(err.Error(), "fragment change count exceeded") {
 					code = storage.IngestErrorMutationBudget
 					if !mutationBudgetExceeded(err) {
 						ingestErr = &MutationBudgetError{Reason: err.Error()}
@@ -509,7 +509,10 @@ func (e Engine) resume(ctx context.Context, g Graph, txn Transaction, encoded []
 		}
 		commitAction := Action{Operation: "commit", Txn: txn.ID, Sequence: txn.Sequence, PreparedBatch: preparedBatch, Result: &result, IngestResult: plan.IngestResult, CITypes: plan.CITypes, RelationTypes: plan.RelationTypes}
 		if err := e.updateTransaction(ctx, g, commitAction, &txn); err != nil {
-			if len(preparedBatch) > 0 && errors.Is(err, storage.ErrConflict) && strings.Contains(err.Error(), "batched prepare receipts require protocol") {
+			var protoErr *ProtocolFeatureError
+			needsLegacyPrepared := (errors.As(err, &protoErr) && protoErr.Feature == "batched_prepare_receipts") ||
+				(errors.Is(err, storage.ErrConflict) && strings.Contains(err.Error(), "batched prepare receipts require protocol"))
+			if len(preparedBatch) > 0 && needsLegacyPrepared {
 				// Home group runs protocol 5-7: register the already-prepared
 				// receipts via legacy "prepared" actions and commit without PreparedBatch.
 				if regErr := e.registerPreparedLegacy(ctx, g, txn, participants, preparedBatch); regErr != nil {

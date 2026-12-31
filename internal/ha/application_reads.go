@@ -39,7 +39,11 @@ func (a *Application) lockReaders() {
 	// The pending writer gates new reads. Leave readMu available for completed
 	// handlers to unregister before net/http flushes their buffered responses.
 	interrupted := make(chan struct{})
-	timer := time.AfterFunc(time.Second, func() {
+	grace := a.ReadRevokeGrace
+	if grace <= 0 {
+		grace = time.Second
+	}
+	timer := time.AfterFunc(grace, func() {
 		a.readMu.Lock()
 		for read := range a.activeReads {
 			// Mark the response first so a handler that returns on cancellation

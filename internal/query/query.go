@@ -182,11 +182,12 @@ const (
 )
 
 func normalizedLimit(limit int) int {
+	limits := ActiveLimits()
 	if limit <= 0 {
-		return defaultQueryLimit
+		return limits.DefaultLimit
 	}
-	if limit > maxQueryLimit {
-		return maxQueryLimit
+	if limit > limits.MaxLimit {
+		return limits.MaxLimit
 	}
 	return limit
 }

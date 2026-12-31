@@ -172,25 +172,11 @@ func entityConditionMatches(entity Entity, condition *EntityCondition) bool {
 }
 
 func conditionalEntityFieldValue(entity Entity, field string) (any, bool) {
-	switch field {
-	case "", "id":
-		return entity.ID, true
-	case "kind":
-		return entity.Kind, true
-	case "source":
-		return entity.Source, true
-	case "external_id":
-		return entity.ExternalID, true
-	case "confidence":
-		return entity.Confidence, true
-	case "source_priority":
-		return entity.SourceRank, true
-	case "version":
-		return entity.Version, true
-	case "created_at":
-		return entity.CreatedAt.Format(time.RFC3339Nano), true
-	case "updated_at":
-		return entity.UpdatedAt.Format(time.RFC3339Nano), true
+	if value, ok := ResolveEntityMetaField(entity, field); ok {
+		return value, true
+	}
+	if field == "labels" {
+		return nil, false
 	}
 	if strings.HasPrefix(field, "identity.") {
 		name := strings.TrimPrefix(field, "identity.")

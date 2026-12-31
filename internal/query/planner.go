@@ -66,6 +66,9 @@ func PlanQueryWithStats(g *graph.Graph, request Request, stats PlannerStats) Pla
 	}
 	if len(request.Sort) > 0 {
 		cost := max(plan.EstimatedRows, 1)
+		if ActiveLimits().SortCostModel == "nlogn" && cost > 1 {
+			cost = mulIntClamped(cost, int(math.Ceil(math.Log2(float64(cost)))))
+		}
 		plan.Steps = append(plan.Steps, PlanStep{Name: "sort", Cost: cost})
 		plan.EstimatedCost = addIntClamped(plan.EstimatedCost, cost)
 	}
@@ -103,9 +106,10 @@ func planPattern(plan *Plan, g *graph.Graph, request Request, stats PlannerStats
 		fanout = (edges + entities - 1) / entities
 	}
 	paths := startRows
+	maxEstimatedPaths := max(ActiveLimits().MaxCostLimit+1, request.CostLimit+1)
 	for range request.Path.Steps {
-		if paths > 100000/fanout {
-			paths = 100000
+		if paths > maxEstimatedPaths/fanout {
+			paths = maxEstimatedPaths
 			break
 		}
 		paths *= fanout
@@ -126,6 +130,16 @@ func addIntClamped(a, b int) int {
 		return math.MaxInt
 	}
 	return a + b
+}
+
+func mulIntClamped(a, b int) int {
+	if a <= 0 || b <= 0 {
+		return 0
+	}
+	if a > math.MaxInt/b {
+		return math.MaxInt
+	}
+	return a * b
 }
 
 func planMatch(plan *Plan, g *graph.Graph, request Request, stats PlannerStats) {
@@ -262,12 +276,19 @@ func estimateIndexCount(g *graph.Graph, kind string, field string, values []any,
 }
 
 func estimateIndexScanCount(g *graph.Graph, kind string, field string, stats PlannerStats) (int, string) {
+	selectivity := ActiveLimits().RangeScanSelectivity
+	scale := func(count int) int {
+		if count <= 1 || selectivity >= 1.0 {
+			return max(count, 1)
+		}
+		return max(int(math.Ceil(float64(count)*selectivity)), 1)
+	}
 	if stats.Version == g.Version {
 		if stat, ok := stats.field(kind, field); ok {
-			return max(stat.EntryCount, 1), "persisted-catalog"
+			return scale(stat.EntryCount), "persisted-catalog"
 		}
 	}
-	return max(g.KindCount(kind), 1), "runtime-index"
+	return scale(g.KindCount(kind)), "runtime-index"
 }
 
 func indexScanFilterSupported(filter Filter) bool {

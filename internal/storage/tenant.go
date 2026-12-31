@@ -179,7 +179,14 @@ type TenantStore struct {
 	WriteIndexAdjacencyPages   bool
 	UseEntityRecordsForRead    bool
 	MaterializeCollectorStatus bool
-	Backpressure               *WritePressure
+	// GovernanceMode selects "reconciliation" (default 2.x CMDB multi-source
+	// governance) or "minimal" (generic property graph, skips SourcePolicy
+	// object lookups and collector status materialization).
+	GovernanceMode string
+	// StrictContentHash rejects loading manifests whose DataHash does not use
+	// the verified sha256-shards-v2 algorithm when true.
+	StrictContentHash bool
+	Backpressure      *WritePressure
 	backpressureObserver       BackpressureObserver
 	cacheObserver              ReaderCacheObserver
 
@@ -270,6 +277,7 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		maintenance:                &maintenanceResources{builds: make(chan struct{}, defaultMaintenanceBuildConcurrent), encodes: make(chan struct{}, indexWriteConcurrency)},
 		IndexPrefetchTimeout:       defaultIndexObjectPrefetchTimeout,
 		MaterializeCollectorStatus: true,
+		GovernanceMode:             GovernanceModeReconciliation,
 	}
 	if files, ok := unwrapTenantMigrationStore(objects).(*FileStore); ok {
 		store.unsubscribe = files.onChangeContext(store.localFileChangedContext)

@@ -93,6 +93,15 @@ func (s *TenantStore) ensureTenantManagementMetadata(ctx context.Context, tenant
 			return err
 		}
 		if manifestMeta.Exists {
+			// Recheck metadata once: a concurrent first commit may have created
+			// both metadata and manifest between our metadata read and manifest read.
+			if rechecked, ok, _, recheckErr := s.getTenantMetadataForStatus(ctx, tenant); recheckErr == nil && ok {
+				resume, _ := ctx.Value(tenantInitializationKey{s, tenant}).(bool)
+				if rechecked.Status == TenantStatusInitializing && resume {
+					return nil
+				}
+				return tenantWritableStatus(rechecked.Status)
+			}
 			err := fmt.Errorf("%w: tenant %q; explicitly restore its lifecycle metadata before writing", ErrTenantMetadataMissing, tenant)
 			s.logTenantMetadata(ctx, "tenant_write_rejected", tenant, map[string]any{"reason": "metadata_missing"}, err)
 			return err

@@ -70,7 +70,8 @@ func (g *Graph) sortedNeighborRefs(id, selectedDirection string, charge func() e
 	}
 	// Bound both retained adjacency memory and the map copied by a commit.
 	bytes := int64(len(refs)) * 48
-	if bytes > 32<<20 {
+	cacheMax := ReadOrderCacheMaxBytes()
+	if bytes > cacheMax {
 		return refs, true, nil
 	}
 	if g.neighborOrder == nil {
@@ -80,7 +81,7 @@ func (g *Graph) sortedNeighborRefs(id, selectedDirection string, charge func() e
 		g.neighborOrder = maps.Clone(g.neighborOrder)
 		g.neighborOrderShared = false
 	}
-	for len(g.neighborOrder) > 0 && (len(g.neighborOrder) >= 256 || g.neighborOrderBytes+bytes > 32<<20) {
+	for len(g.neighborOrder) > 0 && (len(g.neighborOrder) >= 256 || g.neighborOrderBytes+bytes > cacheMax) {
 		for oldKey, old := range g.neighborOrder {
 			g.neighborOrderBytes = max(0, g.neighborOrderBytes-int64(len(old))*48)
 			delete(g.neighborOrder, oldKey)

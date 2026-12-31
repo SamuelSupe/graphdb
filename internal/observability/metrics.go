@@ -43,10 +43,12 @@ type Metrics struct {
 	objectMu     sync.Mutex
 	queryMu      sync.Mutex
 	ingestMu     sync.Mutex
-	labelMu      sync.RWMutex
-	forgetEpoch  atomic.Uint64
-	tenantLabels map[string]struct{}
-	sourceLabels map[string]struct{}
+	labelMu         sync.RWMutex
+	forgetEpoch     atomic.Uint64
+	MaxTenantLabels int
+	MaxSourceLabels int
+	tenantLabels    map[string]struct{}
+	sourceLabels    map[string]struct{}
 
 	httpRequests           map[httpMetricKey]float64
 	httpInterruptedStreams uint64
@@ -1250,7 +1252,11 @@ func (m *Metrics) metricTenant(tenant string) (string, uint64) {
 	if _, ok := m.tenantLabels[tenant]; ok {
 		return tenant, epoch
 	}
-	if len(m.tenantLabels) >= 1024 {
+	maxTenants := m.MaxTenantLabels
+	if maxTenants <= 0 {
+		maxTenants = 1024
+	}
+	if len(m.tenantLabels) >= maxTenants {
 		return "__other__", 0
 	}
 	if m.tenantLabels == nil {
@@ -1288,7 +1294,11 @@ func (m *Metrics) metricSource(source string) string {
 	if _, ok := m.sourceLabels[source]; ok {
 		return source
 	}
-	if len(m.sourceLabels) >= 256 {
+	maxSources := m.MaxSourceLabels
+	if maxSources <= 0 {
+		maxSources = 256
+	}
+	if len(m.sourceLabels) >= maxSources {
 		return "__other__"
 	}
 	if m.sourceLabels == nil {

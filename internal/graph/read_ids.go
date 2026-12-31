@@ -86,16 +86,24 @@ func (g *Graph) sortedEntityIDs(kind string) []string {
 		return existing
 	}
 	entryBytes := stringSliceBytes(ids)
-	if entryBytes > maxReadOrderCacheBytes {
+	cacheMax := ReadOrderCacheMaxBytes()
+	if entryBytes > cacheMax {
 		return ids
 	}
-	if g.entityOrder == nil || g.entityOrderBytes+entryBytes > maxReadOrderCacheBytes {
+	if g.entityOrder == nil {
 		g.entityOrder = map[string][]string{}
 		g.entityOrderBytes = 0
 		g.entityOrderShared = false
 	} else if g.entityOrderShared {
 		g.entityOrder = maps.Clone(g.entityOrder)
 		g.entityOrderShared = false
+	}
+	for len(g.entityOrder) > 0 && g.entityOrderBytes+entryBytes > cacheMax {
+		for oldKey, old := range g.entityOrder {
+			g.entityOrderBytes = max(0, g.entityOrderBytes-stringSliceBytes(old))
+			delete(g.entityOrder, oldKey)
+			break
+		}
 	}
 	g.entityOrder[kind] = ids
 	g.entityOrderBytes += entryBytes
@@ -376,16 +384,24 @@ func (g *Graph) SortedFieldIndexIDsByStringField(kind, filterField string, filte
 		return existing, true
 	}
 	entryBytes := stringSliceBytes(ids)
-	if entryBytes > maxReadOrderCacheBytes {
+	cacheMax := ReadOrderCacheMaxBytes()
+	if entryBytes > cacheMax {
 		return ids, true
 	}
-	if g.fieldSortOrder == nil || len(g.fieldSortOrder) >= 256 || g.fieldSortOrderBytes+entryBytes > maxReadOrderCacheBytes {
+	if g.fieldSortOrder == nil {
 		g.fieldSortOrder = map[fieldSortOrderKey][]string{}
 		g.fieldSortOrderBytes = 0
 		g.fieldSortOrderShared = false
 	} else if g.fieldSortOrderShared {
 		g.fieldSortOrder = maps.Clone(g.fieldSortOrder)
 		g.fieldSortOrderShared = false
+	}
+	for len(g.fieldSortOrder) > 0 && (len(g.fieldSortOrder) >= 256 || g.fieldSortOrderBytes+entryBytes > cacheMax) {
+		for oldKey, old := range g.fieldSortOrder {
+			g.fieldSortOrderBytes = max(0, g.fieldSortOrderBytes-stringSliceBytes(old))
+			delete(g.fieldSortOrder, oldKey)
+			break
+		}
 	}
 	g.fieldSortOrder[cacheKey] = ids
 	g.fieldSortOrderBytes += entryBytes
@@ -412,16 +428,24 @@ func (g *Graph) sortedFieldIndexIDs(kind, field, value string) []string {
 		return existing
 	}
 	entryBytes := stringSliceBytes(ids)
-	if entryBytes > maxReadOrderCacheBytes {
+	cacheMax := ReadOrderCacheMaxBytes()
+	if entryBytes > cacheMax {
 		return ids
 	}
-	if g.fieldIndexOrder == nil || len(g.fieldIndexOrder) >= 1024 || g.fieldIndexOrderBytes+entryBytes > maxReadOrderCacheBytes {
+	if g.fieldIndexOrder == nil {
 		g.fieldIndexOrder = map[fieldIndexOrderKey][]string{}
 		g.fieldIndexOrderBytes = 0
 		g.fieldIndexOrderShared = false
 	} else if g.fieldIndexOrderShared {
 		g.fieldIndexOrder = maps.Clone(g.fieldIndexOrder)
 		g.fieldIndexOrderShared = false
+	}
+	for len(g.fieldIndexOrder) > 0 && (len(g.fieldIndexOrder) >= 1024 || g.fieldIndexOrderBytes+entryBytes > cacheMax) {
+		for oldKey, old := range g.fieldIndexOrder {
+			g.fieldIndexOrderBytes = max(0, g.fieldIndexOrderBytes-stringSliceBytes(old))
+			delete(g.fieldIndexOrder, oldKey)
+			break
+		}
 	}
 	g.fieldIndexOrder[cacheKey] = ids
 	g.fieldIndexOrderBytes += entryBytes

@@ -175,9 +175,21 @@ func (r *Repository) Publish(ctx context.Context, m Manifest, source *io.Section
 	if _, err := source.Seek(0, io.SeekStart); err != nil {
 		return Entry{}, err
 	}
+	partSize := r.partSize
+	if partSize <= 0 {
+		partSize = 16 << 20
+	}
+	concurrency := r.concurrency
+	if concurrency <= 0 {
+		concurrency = 2
+	}
+	cleanupTimeout := r.cleanupTimeout
+	if cleanupTimeout <= 0 {
+		cleanupTimeout = 10 * time.Second
+	}
 	uploader := manager.NewUploader(r.client, func(u *manager.Uploader) {
-		u.PartSize = 16 << 20
-		u.Concurrency = 2
+		u.PartSize = partSize
+		u.Concurrency = concurrency
 	})
 	if _, err := uploader.Upload(ctx, &s3.PutObjectInput{
 		Bucket: aws.String(r.bucket), Key: aws.String(m.SnapshotKey), Body: source,
@@ -187,7 +199,7 @@ func (r *Repository) Publish(ctx context.Context, m Manifest, source *io.Section
 		if ctx.Err() != nil && errors.As(err, &failed) {
 			// The uploader aborts using its request context, which is already
 			// canceled here. Give cleanup a separate, bounded chance to finish.
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 			_, _ = r.client.AbortMultipartUpload(cleanup, &s3.AbortMultipartUploadInput{
 				Bucket: aws.String(r.bucket), Key: aws.String(m.SnapshotKey), UploadId: aws.String(failed.UploadID()),
 			})
@@ -208,12 +220,12 @@ func (r *Repository) Publish(ctx context.Context, m Manifest, source *io.Section
 		// identical manifest makes that ambiguous outcome safe to resume.
 		// Use a detached bounded context so a canceled/timed-out publish still
 		// detects a missing manifest and deletes the orphaned snapshot object.
-		checkCtx, checkCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		checkCtx, checkCancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 		previous, readErr := r.ReadManifest(checkCtx, uri)
 		checkCancel()
 		if readErr != nil || !manifestsEqual(previous, m) {
 			if errors.Is(readErr, ErrNotFound) || (readErr == nil && previous.SnapshotKey != m.SnapshotKey) {
-				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 				_, _ = r.client.DeleteObject(cleanup, &s3.DeleteObjectInput{
 					Bucket: aws.String(r.bucket), Key: aws.String(m.SnapshotKey),
 				})

@@ -22,6 +22,8 @@ import (
 const ProtocolVersion = 1
 const MaxProtocolVersion = 15
 const protocolHeader = "X-GraphDB-Raft-Protocol"
+const raftMessageTypeHeader = "X-GraphDB-Raft-Message-Type"
+const raftMessageTypeInlineSnap = "snap-inline-v1"
 
 type PeerStatus struct {
 	ID             uint64         `json:"node_id"`
