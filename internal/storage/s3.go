@@ -29,12 +29,13 @@ import (
 )
 
 const (
-	defaultS3MaxConns             = 128
-	defaultS3MaxAttempts          = 3
-	defaultS3DeleteBatchLimit     = 1000
-	defaultS3RangeBlockBytes      = 256 << 10 // 256 KiB tail/chunk prefetch
-	defaultS3MaxInlineObjectBytes = 512 << 10 // <= 512 KiB fetched in one GET
-	maxS3PreallocReadBytes        = 256 << 20 // cap single-shot ContentLength preallocation
+	defaultS3MaxConns              = 128
+	defaultS3MaxAttempts           = 3
+	defaultS3ResponseHeaderTimeout = 60 * time.Second
+	defaultS3DeleteBatchLimit      = 1000
+	defaultS3RangeBlockBytes       = 256 << 10 // 256 KiB tail/chunk prefetch
+	defaultS3MaxInlineObjectBytes  = 512 << 10 // <= 512 KiB fetched in one GET
+	maxS3PreallocReadBytes         = 256 << 20 // cap single-shot ContentLength preallocation
 )
 
 type S3Config struct {
@@ -50,8 +51,19 @@ type S3Config struct {
 	DisableIndexOptimizations   bool
 	DisableReceiptDirectory     bool
 	DisableConditionalWritesSet bool
+	DisableBatchDelete          bool
+	DisableDelimiter            bool
+	DisableConditionalGet       bool
+	DisableBucketHead           bool
+	MaxConns                    int
+	MaxAttempts                 int
+	ResponseHeaderTimeout       time.Duration
+	DeleteBatchLimit            int
 	RangeBlockBytes             int64
 	MaxInlineObjectBytes        int64
+	RangeReaderMaxCachedBlocks  int
+	MaxPreallocReadBytes        int64
+	ThrottleRetryBudget         time.Duration
 	HTTPClient                  *http.Client
 	BlockCache                  *ImmutableBlockCache
 }
@@ -66,6 +78,9 @@ func (c S3Config) Validate() error {
 	}
 	if (c.AccessKeyID == "") != (c.SecretAccessKey == "") || (c.SessionToken != "" && c.AccessKeyID == "") {
 		return fmt.Errorf("S3 static credentials require both access key ID and secret access key")
+	}
+	if c.MaxConns < 0 || c.MaxAttempts < 0 || c.ResponseHeaderTimeout < 0 || c.DeleteBatchLimit < 0 || c.RangeReaderMaxCachedBlocks < 0 || c.MaxPreallocReadBytes < 0 || c.ThrottleRetryBudget < 0 {
+		return fmt.Errorf("S3 transport and capability limits must be non-negative")
 	}
 	if c.Endpoint != "" {
 		u, err := url.Parse(strings.TrimRight(c.Endpoint, "/"))
@@ -94,8 +109,12 @@ type S3Store struct {
 	disableIngestOptimizations bool
 	disableIndexOptimizations  bool
 	disableReceiptDirectory    bool
+	deleteBatchLimit           int
 	rangeBlockBytes            int64
 	maxInlineObjectBytes       int64
+	rangeReaderMaxCachedBlocks int
+	maxPreallocReadBytes       int64
+	throttleRetryBudget        time.Duration
 	blockCache                 *ImmutableBlockCache
 
 	conditionalDeleteMu       sync.Mutex
@@ -113,6 +132,18 @@ func NewS3Store(ctx context.Context, cfg S3Config) (*S3Store, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	maxConns := cfg.MaxConns
+	if maxConns <= 0 {
+		maxConns = defaultS3MaxConns
+	}
+	maxAttempts := cfg.MaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = defaultS3MaxAttempts
+	}
+	responseHeaderTimeout := cfg.ResponseHeaderTimeout
+	if responseHeaderTimeout <= 0 {
+		responseHeaderTimeout = defaultS3ResponseHeaderTimeout
+	}
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
 		transport := &http.Transport{
@@ -122,13 +153,13 @@ func NewS3Store(ctx context.Context, cfg S3Config) (*S3Store, error) {
 				KeepAlive: 30 * time.Second,
 			}).DialContext,
 			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          defaultS3MaxConns * 2,
-			MaxIdleConnsPerHost:   defaultS3MaxConns,
-			MaxConnsPerHost:       defaultS3MaxConns,
+			MaxIdleConns:          maxConns * 2,
+			MaxIdleConnsPerHost:   maxConns,
+			MaxConnsPerHost:       maxConns,
 			IdleConnTimeout:       90 * time.Second,
 			TLSHandshakeTimeout:   15 * time.Second,
 			ExpectContinueTimeout: time.Second,
-			ResponseHeaderTimeout: 60 * time.Second,
+			ResponseHeaderTimeout: responseHeaderTimeout,
 		}
 		httpClient = &http.Client{Transport: transport}
 	}
@@ -139,7 +170,7 @@ func NewS3Store(ctx context.Context, cfg S3Config) (*S3Store, error) {
 	loadOpts := []func(*awsconfig.LoadOptions) error{
 		awsconfig.WithHTTPClient(httpClient),
 		awsconfig.WithRegion(region),
-		awsconfig.WithRetryMaxAttempts(defaultS3MaxAttempts),
+		awsconfig.WithRetryMaxAttempts(maxAttempts),
 	}
 	if cfg.AccessKeyID != "" {
 		loadOpts = append(loadOpts, awsconfig.WithCredentialsProvider(
@@ -159,6 +190,10 @@ func NewS3Store(ctx context.Context, cfg S3Config) (*S3Store, error) {
 		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
 	})
+	deleteBatchLimit := cfg.DeleteBatchLimit
+	if deleteBatchLimit <= 0 {
+		deleteBatchLimit = defaultS3DeleteBatchLimit
+	}
 	rangeBlock := cfg.RangeBlockBytes
 	if rangeBlock <= 0 {
 		rangeBlock = defaultS3RangeBlockBytes
@@ -167,7 +202,15 @@ func NewS3Store(ctx context.Context, cfg S3Config) (*S3Store, error) {
 	if maxInline <= 0 {
 		maxInline = defaultS3MaxInlineObjectBytes
 	}
-	return &S3Store{
+	maxCachedBlocks := cfg.RangeReaderMaxCachedBlocks
+	if maxCachedBlocks <= 0 {
+		maxCachedBlocks = s3RangeReaderMaxCachedBlocks
+	}
+	maxPrealloc := cfg.MaxPreallocReadBytes
+	if maxPrealloc <= 0 {
+		maxPrealloc = maxS3PreallocReadBytes
+	}
+	store := &S3Store{
 		client:                     client,
 		bucket:                     strings.TrimSpace(cfg.Bucket),
 		endpoint:                   endpoint,
@@ -175,15 +218,76 @@ func NewS3Store(ctx context.Context, cfg S3Config) (*S3Store, error) {
 		disableIngestOptimizations: cfg.DisableIngestOptimizations,
 		disableIndexOptimizations:  cfg.DisableIndexOptimizations,
 		disableReceiptDirectory:    cfg.DisableReceiptDirectory,
+		deleteBatchLimit:           deleteBatchLimit,
 		rangeBlockBytes:            rangeBlock,
 		maxInlineObjectBytes:       maxInline,
+		rangeReaderMaxCachedBlocks: maxCachedBlocks,
+		maxPreallocReadBytes:       maxPrealloc,
+		throttleRetryBudget:        cfg.ThrottleRetryBudget,
 		blockCache:                 cfg.BlockCache,
-	}, nil
+	}
+	if cfg.DisableBatchDelete {
+		store.deleteBatchUnsupported.Store(true)
+	}
+	if cfg.DisableDelimiter {
+		store.delimiterUnsupported.Store(true)
+	}
+	if cfg.DisableConditionalGet {
+		store.conditionalGetUnsupported.Store(true)
+	}
+	if cfg.DisableBucketHead {
+		store.bucketHeadUnsupported.Store(true)
+	}
+	return store, nil
 }
 
 func (s *S3Store) Bucket() string                   { return s.bucket }
 func (s *S3Store) Endpoint() string                 { return s.endpoint }
 func (s *S3Store) BlockCache() *ImmutableBlockCache { return s.blockCache }
+
+func (s *S3Store) StoreCapabilities() StoreCapabilities {
+	if s == nil {
+		return StoreCapabilities{}
+	}
+	condWrites := !s.disableConditionalWrites
+	return StoreCapabilities{
+		RemoteObjectStore:   true,
+		ConditionalWrites:   condWrites,
+		ConditionalGet:      !s.conditionalGetUnsupported.Load(),
+		BatchDelete:         !s.deleteBatchUnsupported.Load(),
+		DelimiterListing:    !s.delimiterUnsupported.Load(),
+		RangeRead:           true,
+		OptimizeIngest:      !s.disableIngestOptimizations,
+		OptimizeIndex:       !s.disableIndexOptimizations,
+		ReceiptDirectories:  !s.disableIngestOptimizations && condWrites && !s.disableReceiptDirectory,
+		PipelinedIndexBuild: true,
+	}
+}
+
+func (s *S3Store) effectiveDeleteBatchLimit() int {
+	if s != nil && s.deleteBatchLimit > 0 {
+		return s.deleteBatchLimit
+	}
+	return defaultS3DeleteBatchLimit
+}
+
+func (s *S3Store) effectiveMaxPreallocReadBytes() int64 {
+	if s != nil && s.maxPreallocReadBytes > 0 {
+		return s.maxPreallocReadBytes
+	}
+	return maxS3PreallocReadBytes
+}
+
+func (s *S3Store) effectiveRangeReaderMaxCachedBlocks() int {
+	if s != nil && s.rangeReaderMaxCachedBlocks > 0 {
+		return s.rangeReaderMaxCachedBlocks
+	}
+	return s3RangeReaderMaxCachedBlocks
+}
+
+func (s *S3Store) ListProofPage(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, string, error) {
+	return s.listPage(ctx, prefix, after, limit, true)
+}
 
 func (s *S3Store) Probe(ctx context.Context) error {
 	if err := objectContextErr(ctx); err != nil {
@@ -282,7 +386,7 @@ func (s *S3Store) getFromOriginWithCondition(ctx context.Context, key, etag stri
 		return nil, ObjectMeta{Key: key}, s.translateError(err)
 	}
 	defer out.Body.Close()
-	data, readErr := readS3Body(ctx, out.Body, aws.ToInt64(out.ContentLength), key)
+	data, readErr := readS3BodyWithLimit(ctx, out.Body, aws.ToInt64(out.ContentLength), key, s.effectiveMaxPreallocReadBytes())
 	if readErr != nil {
 		return nil, ObjectMeta{Key: key}, readErr
 	}
@@ -668,11 +772,12 @@ func (s *S3Store) DeleteBatch(ctx context.Context, keys []string) error {
 		}
 		return nil
 	}
-	for start := 0; start < len(keys); start += defaultS3DeleteBatchLimit {
+	batchLimit := s.effectiveDeleteBatchLimit()
+	for start := 0; start < len(keys); start += batchLimit {
 		if err := objectContextErr(ctx); err != nil {
 			return err
 		}
-		end := min(len(keys), start+defaultS3DeleteBatchLimit)
+		end := min(len(keys), start+batchLimit)
 		identifiers := make([]types.ObjectIdentifier, 0, end-start)
 		for _, key := range keys[start:end] {
 			identifiers = append(identifiers, types.ObjectIdentifier{Key: aws.String(key)})
@@ -769,7 +874,14 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 }
 
 func readS3Body(ctx context.Context, body io.Reader, contentLength int64, key string) ([]byte, error) {
-	if contentLength > 0 && contentLength <= maxS3PreallocReadBytes {
+	return readS3BodyWithLimit(ctx, body, contentLength, key, maxS3PreallocReadBytes)
+}
+
+func readS3BodyWithLimit(ctx context.Context, body io.Reader, contentLength int64, key string, maxPrealloc int64) ([]byte, error) {
+	if maxPrealloc <= 0 {
+		maxPrealloc = maxS3PreallocReadBytes
+	}
+	if contentLength > 0 && contentLength <= maxPrealloc {
 		buf := make([]byte, contentLength)
 		n, err := io.ReadFull(body, buf)
 		if err == nil {

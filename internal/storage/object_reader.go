@@ -149,7 +149,7 @@ func hasRandomAccessObjectStore(objects ObjectStore) bool {
 }
 
 func isS3BackedStore(objects ObjectStore) bool {
-	return underlyingS3Store(objects) != nil
+	return ResolveStoreCapabilities(objects).RemoteObjectStore
 }
 
 func (s *S3Store) optimizeIngest() bool {

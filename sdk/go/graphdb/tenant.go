@@ -13,6 +13,7 @@ type TenantInfo struct {
 	Description      string            `json:"description,omitempty"`
 	Labels           map[string]string `json:"labels,omitempty"`
 	Metadata         map[string]any    `json:"metadata,omitempty"`
+	SchemaPreset     string            `json:"schema_preset,omitempty"`
 	ClonedFrom       string            `json:"cloned_from,omitempty"`
 	ManifestVersion  int64             `json:"manifest_version"`
 	SnapshotVersion  int64             `json:"snapshot_version"`
@@ -30,6 +31,7 @@ type TenantCreateRequest struct {
 	Description  string            `json:"description,omitempty"`
 	Labels       map[string]string `json:"labels,omitempty"`
 	Metadata     map[string]any    `json:"metadata,omitempty"`
+	SchemaPreset string            `json:"schema_preset,omitempty"`
 	Config       map[string]any    `json:"config,omitempty"`
 	SourcePolicy *SourcePolicy     `json:"source_policy,omitempty"`
 }
@@ -109,12 +111,20 @@ func (c *Client) CreateTenant(ctx context.Context, request TenantCreateRequest) 
 }
 
 func (c *Client) GetTenant(ctx context.Context, tenantID string) (out TenantInfo, err error) {
-	err = c.doJSON(ctx, "GET", "/v1/tenants/"+pathEscape(tenantID), platformTenant, nil, nil, &out)
+	escapedID, err := escapePathSegment(tenantID)
+	if err != nil {
+		return out, err
+	}
+	err = c.doJSON(ctx, "GET", "/v1/tenants/"+escapedID, platformTenant, nil, nil, &out)
 	return out, err
 }
 
 func (c *Client) UpdateTenant(ctx context.Context, tenantID string, request TenantCreateRequest) (out TenantInfo, err error) {
-	err = c.doJSON(ctx, "PUT", "/v1/tenants/"+pathEscape(tenantID), platformTenant, nil, request, &out)
+	escapedID, err := escapePathSegment(tenantID)
+	if err != nil {
+		return out, err
+	}
+	err = c.doJSON(ctx, "PUT", "/v1/tenants/"+escapedID, platformTenant, nil, request, &out)
 	return out, err
 }
 
@@ -127,31 +137,51 @@ func (c *Client) EnableTenant(ctx context.Context, tenantID string) (TenantInfo,
 }
 
 func (c *Client) DeleteTenant(ctx context.Context, tenantID string) (out TenantInfo, err error) {
-	err = c.doJSON(ctx, "DELETE", "/v1/tenants/"+pathEscape(tenantID), platformTenant, nil, nil, &out)
+	escapedID, err := escapePathSegment(tenantID)
+	if err != nil {
+		return out, err
+	}
+	err = c.doJSON(ctx, "DELETE", "/v1/tenants/"+escapedID, platformTenant, nil, nil, &out)
 	return out, err
 }
 
 func (c *Client) PurgeTenant(ctx context.Context, tenantID string, force bool) (out TenantPurgeReport, err error) {
+	escapedID, err := escapePathSegment(tenantID)
+	if err != nil {
+		return out, err
+	}
 	values := url.Values{}
 	setBool(values, "force", force)
-	err = c.doJSON(ctx, "POST", "/v1/tenants/"+pathEscape(tenantID)+"/purge", platformTenant, values, nil, &out)
+	err = c.doJSON(ctx, "POST", "/v1/tenants/"+escapedID+"/purge", platformTenant, values, nil, &out)
 	return out, err
 }
 
 func (c *Client) CloneTenant(ctx context.Context, sourceTenantID string, request TenantCloneRequest) (out TenantInfo, err error) {
-	err = c.doJSON(ctx, "POST", "/v1/tenants/"+pathEscape(sourceTenantID)+"/clone", platformTenant, nil, request, &out)
+	escapedID, err := escapePathSegment(sourceTenantID)
+	if err != nil {
+		return out, err
+	}
+	err = c.doJSON(ctx, "POST", "/v1/tenants/"+escapedID+"/clone", platformTenant, nil, request, &out)
 	return out, err
 }
 
 func (c *Client) BackupTenant(ctx context.Context, tenantID string) (out Task, err error) {
-	err = c.doJSON(ctx, "POST", "/v1/tenants/"+pathEscape(tenantID)+"/backup", platformTenant, nil, nil, &out)
+	escapedID, err := escapePathSegment(tenantID)
+	if err != nil {
+		return out, err
+	}
+	err = c.doJSON(ctx, "POST", "/v1/tenants/"+escapedID+"/backup", platformTenant, nil, nil, &out)
 	return out, err
 }
 
 // BackupTenantToObjectStorage captures a committed snapshot in the server's
 // configured S3 repository. The completed task result contains its backup_key.
 func (c *Client) BackupTenantToObjectStorage(ctx context.Context, tenantID string) (out Task, err error) {
-	err = c.doJSON(ctx, "POST", "/v1/tenants/"+pathEscape(tenantID)+"/backup", platformTenant, nil, map[string]any{"destination": "object"}, &out)
+	escapedID, err := escapePathSegment(tenantID)
+	if err != nil {
+		return out, err
+	}
+	err = c.doJSON(ctx, "POST", "/v1/tenants/"+escapedID+"/backup", platformTenant, nil, map[string]any{"destination": "object"}, &out)
 	return out, err
 }
 
@@ -175,6 +205,10 @@ type ObjectBackupPage struct {
 }
 
 func (c *Client) ListObjectBackups(ctx context.Context, tenantID, cursor string, limit int) (out ObjectBackupPage, err error) {
+	escapedID, err := escapePathSegment(tenantID)
+	if err != nil {
+		return out, err
+	}
 	values := url.Values{}
 	if cursor != "" {
 		values.Set("cursor", cursor)
@@ -182,31 +216,47 @@ func (c *Client) ListObjectBackups(ctx context.Context, tenantID, cursor string,
 	if limit != 0 {
 		values.Set("limit", strconv.Itoa(limit))
 	}
-	err = c.doJSON(ctx, "GET", "/v1/tenants/"+pathEscape(tenantID)+"/backups", platformTenant, values, nil, &out)
+	err = c.doJSON(ctx, "GET", "/v1/tenants/"+escapedID+"/backups", platformTenant, values, nil, &out)
 	return out, err
 }
 
 func (c *Client) RestoreTenant(ctx context.Context, tenantID string, backupKey string, overwrite bool, dryRun bool) (out Task, err error) {
+	escapedID, err := escapePathSegment(tenantID)
+	if err != nil {
+		return out, err
+	}
 	request := map[string]any{"backup_key": backupKey, "overwrite": overwrite, "dry_run": dryRun}
-	err = c.doJSON(ctx, "POST", "/v1/tenants/"+pathEscape(tenantID)+"/restore", platformTenant, nil, request, &out)
+	err = c.doJSON(ctx, "POST", "/v1/tenants/"+escapedID+"/restore", platformTenant, nil, request, &out)
 	return out, err
 }
 
 // RestoreTenantFromSource declares the backup's source tenant for a cross-tenant
 // migration. It requires private platform access without a scoped tenant header.
 func (c *Client) RestoreTenantFromSource(ctx context.Context, tenantID, sourceTenantID, backupKey string, overwrite, dryRun bool) (out Task, err error) {
+	escapedID, err := escapePathSegment(tenantID)
+	if err != nil {
+		return out, err
+	}
 	request := map[string]any{"backup_key": backupKey, "source_tenant_id": sourceTenantID, "overwrite": overwrite, "dry_run": dryRun}
-	err = c.doJSON(ctx, "POST", "/v1/tenants/"+pathEscape(tenantID)+"/restore", platformTenant, nil, request, &out)
+	err = c.doJSON(ctx, "POST", "/v1/tenants/"+escapedID+"/restore", platformTenant, nil, request, &out)
 	return out, err
 }
 
 func (c *Client) RestoreDrillTenant(ctx context.Context, tenantID string, request map[string]any) (out Task, err error) {
-	err = c.doJSON(ctx, "POST", "/v1/tenants/"+pathEscape(tenantID)+"/restore-drill", platformTenant, nil, request, &out)
+	escapedID, err := escapePathSegment(tenantID)
+	if err != nil {
+		return out, err
+	}
+	err = c.doJSON(ctx, "POST", "/v1/tenants/"+escapedID+"/restore-drill", platformTenant, nil, request, &out)
 	return out, err
 }
 
 func (c *Client) tenantAction(ctx context.Context, tenantID string, action string) (out TenantInfo, err error) {
-	err = c.doJSON(ctx, "POST", "/v1/tenants/"+pathEscape(tenantID)+"/"+action, platformTenant, nil, nil, &out)
+	escapedID, err := escapePathSegment(tenantID)
+	if err != nil {
+		return out, err
+	}
+	err = c.doJSON(ctx, "POST", "/v1/tenants/"+escapedID+"/"+action, platformTenant, nil, nil, &out)
 	return out, err
 }
 

@@ -131,16 +131,24 @@ func (g *Graph) sortedFieldValues(kind, field string) fieldValueOrder {
 		return existing
 	}
 	entryBytes := fieldValueOrderSize(order)
-	if entryBytes > maxReadOrderCacheBytes {
+	cacheMax := ReadOrderCacheMaxBytes()
+	if entryBytes > cacheMax {
 		return order
 	}
-	if g.fieldValueOrder == nil || len(g.fieldValueOrder) >= 256 || g.fieldValueOrderBytes+entryBytes > maxReadOrderCacheBytes {
+	if g.fieldValueOrder == nil {
 		g.fieldValueOrder = make(map[fieldValueOrderKey]fieldValueOrder)
 		g.fieldValueOrderBytes = 0
 		g.fieldValueOrderShared = false
 	} else if g.fieldValueOrderShared {
 		g.fieldValueOrder = maps.Clone(g.fieldValueOrder)
 		g.fieldValueOrderShared = false
+	}
+	for len(g.fieldValueOrder) > 0 && (len(g.fieldValueOrder) >= 256 || g.fieldValueOrderBytes+entryBytes > cacheMax) {
+		for oldKey, old := range g.fieldValueOrder {
+			g.fieldValueOrderBytes = max(0, g.fieldValueOrderBytes-fieldValueOrderSize(old))
+			delete(g.fieldValueOrder, oldKey)
+			break
+		}
 	}
 	g.fieldValueOrder[key] = order
 	g.fieldValueOrderBytes += entryBytes

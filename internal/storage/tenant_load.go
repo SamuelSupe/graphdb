@@ -50,7 +50,11 @@ func (s *TenantStore) loadAtLeast(ctx context.Context, tenantID string, minVersi
 		return nil, Manifest{}, err
 	}
 	if minVersion > 0 && loaded.Manifest.Version < minVersion {
-		return nil, Manifest{}, fmt.Errorf("loaded graph version %d is below required version %d", loaded.Manifest.Version, minVersion)
+		return nil, Manifest{}, &VersionBelowRequiredError{
+			Subject:         "loaded graph",
+			VisibleVersion:  loaded.Manifest.Version,
+			RequiredVersion: minVersion,
+		}
 	}
 	return loaded.Graph, loaded.Manifest, nil
 }
@@ -412,21 +416,40 @@ func (s *TenantStore) loadManifestGraph(ctx context.Context, tenantID string, ma
 	if err := checkManifestCoverage(manifest); err != nil {
 		return loadedGraph{}, err
 	}
-	loaded, sawUntagged, err := s.loadManifestGraphThrough(ctx, tenantID, manifest, meta, manifest.LegacyMergeThrough)
+	basePreset, hasCachedPreset := s.cachedTenantSchemaPreset(tenantID)
+	loaded, sawUntagged, err := s.loadManifestGraphThroughWithPreset(ctx, tenantID, manifest, meta, manifest.LegacyMergeThrough, basePreset)
 	if err == nil {
 		return loaded, nil
+	}
+	if manifest.SnapshotCatalogKey == "" && manifest.SnapshotKey == "" && !hasCachedPreset &&
+		strings.HasPrefix(manifest.DataHash, graph.ContentHashAlgorithm+":") &&
+		!errors.Is(err, ErrNotFound) &&
+		!errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded) {
+		if metaInfo, configured, _, metaErr := s.getTenantMetadataWithMeta(ctx, tenantID); metaErr == nil && configured && metaInfo.SchemaPreset != "" {
+			if metaPreset, parseErr := graph.ParseSchemaPreset(metaInfo.SchemaPreset); parseErr == nil && metaPreset != graph.DefaultSchemaPreset() {
+				basePreset = metaPreset
+				if presetLoaded, presetUntagged, presetErr := s.loadManifestGraphThroughWithPreset(ctx, tenantID, manifest, meta, manifest.LegacyMergeThrough, basePreset); presetErr == nil {
+					return presetLoaded, nil
+				} else {
+					sawUntagged = presetUntagged
+					err = presetErr
+				}
+			}
+		}
 	}
 	if manifest.LegacyMergeThrough == 0 && sawUntagged &&
 		strings.HasPrefix(manifest.DataHash, graph.ContentHashAlgorithm+":") &&
 		!errors.Is(err, ErrNotFound) &&
 		!errors.Is(err, context.Canceled) &&
 		!errors.Is(err, context.DeadlineExceeded) {
-		fallbackLoaded, _, fallbackErr := s.loadManifestGraphThrough(
+		fallbackLoaded, _, fallbackErr := s.loadManifestGraphThroughWithPreset(
 			ctx,
 			tenantID,
 			manifest,
 			meta,
 			manifest.Version,
+			basePreset,
 		)
 		if fallbackErr == nil {
 			fallbackLoaded.verifiedLegacyMergeThrough = manifest.Version
@@ -444,7 +467,18 @@ func (s *TenantStore) loadManifestGraphThrough(
 	meta ObjectMeta,
 	legacyMergeThrough int64,
 ) (loadedGraph, bool, error) {
-	g := graph.New()
+	return s.loadManifestGraphThroughWithPreset(ctx, tenantID, manifest, meta, legacyMergeThrough, "")
+}
+
+func (s *TenantStore) loadManifestGraphThroughWithPreset(
+	ctx context.Context,
+	tenantID string,
+	manifest Manifest,
+	meta ObjectMeta,
+	legacyMergeThrough int64,
+	basePreset graph.SchemaPreset,
+) (loadedGraph, bool, error) {
+	g := graph.NewWithOptions(graph.GraphOptions{RelationPreset: basePreset})
 	if manifest.SnapshotCatalogKey != "" {
 		snapshotCtx, snapshotSpan := startStorageSpan(ctx, "graphdb.storage.load_snapshot_catalog",
 			tenantTraceAttr(tenantID),
@@ -580,6 +614,8 @@ func (s *TenantStore) loadManifestGraphThrough(
 			return loadedGraph{}, sawUntagged, fmt.Errorf("graph content hash mismatch for tenant %q at version %d", tenantID, manifest.Version)
 		}
 		logicalBytes = size
+	} else if s.StrictContentHash && manifest.DataHash != "" {
+		return loadedGraph{}, sawUntagged, fmt.Errorf("unsupported content hash algorithm for tenant %q at version %d", tenantID, manifest.Version)
 	}
 	head := segments.head
 	for i := len(looseCommits) - 1; i >= 0; i-- {

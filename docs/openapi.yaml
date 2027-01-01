@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: GGraphDB API
-  version: 3.3.0
+  version: 3.4.0
   description: GGraphDB 3.2 object-storage API. Graph data and WAL segments live on S3-compatible storage. The control plane uses S3 conditional writes, an embedded coordinator or a remote coordinator cluster. HTTP paths retain the /v1 namespace.
 servers:
   - url: http://localhost:8080
@@ -45,6 +45,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProcessHealth'
+  /v1/capabilities:
+    get:
+      security: []
+      summary: Report server capabilities, supported enum values, limits, and active defaults.
+      responses:
+        '200':
+          description: Machine-readable capability document for SDKs and the management console.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
   /v1/readiness:
     get:
       security: []
@@ -711,7 +723,7 @@ paths:
   /v1/query/graphql:
     post:
       summary: Execute a GraphQL query document.
-      description: Accepts one graph root field and returns a GraphQL data/errors envelope. Query execution errors are encoded in a 200 response.
+      description: Accepts one graph root field and returns a GraphQL data/errors envelope. Pass `?schema=typed` to query dynamically generated schema-typed fields. Query execution errors are encoded in a 200 response.
       requestBody:
         required: true
         content:
@@ -731,6 +743,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/GraphQLResponse'
+        '503':
+          $ref: '#/components/responses/ReadUnavailable'
+  /v1/query/graphql/schema:
+    get:
+      summary: Return dynamically generated GraphQL SDL for the tenant's entity and relation schema.
+      responses:
+        '200':
+          description: Generated GraphQL SDL document (`text/plain; charset=utf-8`).
+          content:
+            text/plain:
+              schema:
+                type: string
         '503':
           $ref: '#/components/responses/ReadUnavailable'
   /v1/query/gql:

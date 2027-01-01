@@ -81,7 +81,7 @@ func requestEntityMatches(request *Request, entity *graph.Entity) bool {
 
 func indexedField(field string) (string, bool) {
 	switch field {
-	case "", "id", "kind", "labels", "source", "external_id", "confidence", "source_priority", "created_at", "updated_at":
+	case "", "id", "kind", "version", "labels", "source", "external_id", "confidence", "source_priority", "created_at", "updated_at":
 		return "", false
 	}
 	if strings.HasPrefix(field, "identity.") {
@@ -382,6 +382,8 @@ func entityFilterValue(entity *graph.Entity, field string) (any, bool) {
 		return entity.ID, true
 	case "kind":
 		return entity.Kind, true
+	case "version":
+		return entity.Version, true
 	case "source":
 		return entity.Source, true
 	case "external_id":

@@ -52,7 +52,11 @@ func (s *TenantStore) ListEntities(ctx context.Context, tenantID string, options
 	stats.manifestVersion = manifestVersion
 	if hasCursorVersion {
 		if options.MinVersion > 0 && cursorVersion < options.MinVersion {
-			return EntityScanResult{}, fmt.Errorf("cursor version %d is below required version %d", cursorVersion, options.MinVersion)
+			return EntityScanResult{}, &VersionBelowRequiredError{
+				Subject:         "cursor",
+				VisibleVersion:  cursorVersion,
+				RequiredVersion: options.MinVersion,
+			}
 		}
 		catalogCtx, catalogSpan := startStorageSpan(ctx, "graphdb.storage.scan.entities.get_cursor_catalog",
 			tenantTraceAttr(tenantID),

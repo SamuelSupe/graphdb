@@ -69,11 +69,12 @@ func (s *Server) task(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	taskID := strings.TrimPrefix(r.URL.Path, "/v1/tasks/")
-	if taskID == "" || strings.Contains(taskID, "/") {
+	parts, err := escapedPathParts(r, "/v1/tasks/", 1)
+	if err != nil || len(parts) != 1 || parts[0] == "" {
 		writeError(w, http.StatusBadRequest, "task path must be /v1/tasks/{id}")
 		return
 	}
+	taskID := parts[0]
 	// Restore holds an exclusive graph read view and temporarily marks the
 	// tenant as purged. Its retained task record remains readable throughout.
 	status, err := s.Store.TenantStatus(r.Context(), tenantID)
@@ -135,9 +136,16 @@ func (s *Server) taskAction(w http.ResponseWriter, r *http.Request) {
 			writeStorageError(w, getErr)
 			return
 		}
-		if storage.EnforceTenantScope(r.Context()) && (previous.Type == storage.TaskTypeTenantRestoreDrill || previous.Type == storage.TaskTypeTenantRestore) && previous.Params["required_source_tenant"] != tenantID {
-			writeErrorDetail(w, http.StatusForbidden, ErrorCodeOperationDisabled, "platform restore must be restarted through the private tenant lifecycle API", false, nil)
-			return
+		if storage.EnforceTenantScope(r.Context()) && (previous.Type == storage.TaskTypeTenantRestoreDrill || previous.Type == storage.TaskTypeTenantRestore) {
+			if taskParamString(previous.Params, "required_source_tenant") != tenantID {
+				writeErrorDetail(w, http.StatusForbidden, ErrorCodeOperationDisabled, "platform restore must be restarted through the private tenant lifecycle API", false, nil)
+				return
+			}
+			if previous.Type == storage.TaskTypeTenantRestoreDrill &&
+				(hasNonEmptyTaskParam(previous.Params, "target_tenant_id") || hasNonEmptyTaskParam(previous.Params, "target_prefix")) {
+				writeErrorDetail(w, http.StatusForbidden, ErrorCodeOperationDisabled, "tenant-scoped restore drills require an automatically isolated target", false, nil)
+				return
+			}
 		}
 		task, err = s.Store.RetryTask(r.Context(), tenantID, parts[0])
 	default:
@@ -155,4 +163,27 @@ func (s *Server) taskAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, task)
+}
+
+func hasNonEmptyTaskParam(params map[string]any, key string) bool {
+	value, ok := params[key]
+	if !ok || value == nil {
+		return false
+	}
+	if s, ok := value.(string); ok {
+		return strings.TrimSpace(s) != ""
+	}
+	return true
+}
+
+func taskParamString(params map[string]any, key string) string {
+	value, ok := params[key]
+	if !ok || value == nil {
+		return ""
+	}
+	s, ok := value.(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(s)
 }

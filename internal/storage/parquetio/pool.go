@@ -67,7 +67,8 @@ func (a *pooledAllocator) Allocate(size int) []byte {
 	capacity := 1 << (poolMinShift + idx)
 	base := a.pools[idx].Get().(*byte)
 	buf := unsafe.Slice(base, capacity)
-	clear(buf[:size])
+	// Buffers from New are zero-initialized and Free scrubs full[:capacity],
+	// so both [:size] and slack capacity [size:capacity] are already zeroed.
 	return buf[:size:capacity]
 }
 
@@ -79,6 +80,8 @@ func (a *pooledAllocator) Reallocate(size int, b []byte) []byte {
 	if size <= cap(b) {
 		if size > len(b) {
 			clear(b[len(b):size])
+		} else if size < len(b) {
+			clear(b[size:len(b)])
 		}
 		return b[:size]
 	}
@@ -102,5 +105,8 @@ func (a *pooledAllocator) Free(b []byte) {
 	if idx < 0 || idx >= poolNumSizes {
 		return
 	}
+	// Scrub the entire pooled buffer before recycling so neither idle pool
+	// memory nor slack capacity [size:cap] can expose prior tenant data.
+	clear(full)
 	a.pools[idx].Put(base)
 }

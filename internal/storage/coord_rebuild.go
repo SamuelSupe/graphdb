@@ -35,6 +35,7 @@ type CoordRebuildOptions struct {
 	DryRun               bool
 	IgnoreCoordSnapshots bool
 	BlobThresholdBytes   int64
+	EpochSafetyMargin    int64
 }
 
 type CoordRebuildTenantSummary struct {
@@ -329,8 +330,12 @@ func RebuildCoordFromS3(ctx context.Context, opts CoordRebuildOptions) (CoordReb
 
 	var recoveredTenants []string
 	bumpedNamespaces := make(map[string]bool)
+	epochMargin := opts.EpochSafetyMargin
+	if epochMargin <= 0 {
+		epochMargin = rebuildEpochSafetyMargin
+	}
 	advanceRecoveryEpoch := func(ns string, observed int64) error {
-		bumped, err := coord.AdvanceEpoch(max(observed, leases[ns].FenceEpoch, maxEpochs[ns]), rebuildEpochSafetyMargin)
+		bumped, err := coord.AdvanceEpoch(max(observed, leases[ns].FenceEpoch, maxEpochs[ns]), epochMargin)
 		if err != nil {
 			return fmt.Errorf("coord rebuild: advance %q: %w", ns, err)
 		}

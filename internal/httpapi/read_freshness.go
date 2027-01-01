@@ -207,6 +207,7 @@ func (s *Server) recordReaderVisible(tenantID string, version int64) {
 
 func readCatchupFailed(ctx context.Context, err error) bool {
 	return (errors.Is(ctx.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded)) ||
+		errors.Is(err, storage.ErrVersionBelowRequired) ||
 		strings.Contains(err.Error(), "below required version")
 }
 
@@ -214,13 +215,17 @@ func readCatchupReason(ctx context.Context, err error) string {
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded) {
 		return "catchup_timeout"
 	}
-	if strings.Contains(err.Error(), "below required version") {
+	if errors.Is(err, storage.ErrVersionBelowRequired) || strings.Contains(err.Error(), "below required version") {
 		return "version_lag"
 	}
 	return "catchup_failed"
 }
 
 func visibleVersionFromError(err error, fallback int64) int64 {
+	var versionErr *storage.VersionBelowRequiredError
+	if errors.As(err, &versionErr) {
+		return versionErr.VisibleVersion
+	}
 	var visible, required int64
 	if _, scanErr := fmt.Sscanf(err.Error(), "loaded graph version %d is below required version %d", &visible, &required); scanErr == nil {
 		return visible

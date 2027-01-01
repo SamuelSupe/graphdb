@@ -69,6 +69,9 @@ type CoordinatedStoreConfig struct {
 	SyncArchive         bool
 	EphemeralControlTTL time.Duration
 	ArchiveBundleMax    int
+	ArchiveWorkers      int
+	ArchiveMaxQueue     int
+	ArchiveMaxAttempts  int
 }
 
 type CoordinatedObjectStore struct {
@@ -110,7 +113,15 @@ func NewCoordinatedObjectStore(cfg CoordinatedStoreConfig) (*CoordinatedObjectSt
 		blobs: cfg.Blobs, coord: cfg.Coord, prefix: prefix, blobThresholdBytes: threshold,
 		ephemeralControlTTL: cfg.EphemeralControlTTL,
 		gcOwnerID:           "coord-gc-" + hex.EncodeToString(ownerRand[:]),
-		archiver:            newControlArchiver(controlArchiverConfig{Blobs: cfg.Blobs, Prefix: prefix, SyncMode: cfg.SyncArchive, BundleMaxEntries: cfg.ArchiveBundleMax}),
+		archiver: newControlArchiver(controlArchiverConfig{
+			Blobs:            cfg.Blobs,
+			Prefix:           prefix,
+			Workers:          cfg.ArchiveWorkers,
+			MaxQueue:         cfg.ArchiveMaxQueue,
+			MaxAttempts:      cfg.ArchiveMaxAttempts,
+			SyncMode:         cfg.SyncArchive,
+			BundleMaxEntries: cfg.ArchiveBundleMax,
+		}),
 	}, nil
 }
 
@@ -138,6 +149,17 @@ func (s *CoordinatedObjectStore) ControlPlaneTierStats(ctx context.Context) (Con
 func (s *CoordinatedObjectStore) UnwrapObjectStore() ObjectStore { return s.blobs }
 func (s *CoordinatedObjectStore) Blobs() ObjectStore             { return s.blobs }
 func (s *CoordinatedObjectStore) Coord() coord.Store             { return s.coord }
+func (s *CoordinatedObjectStore) StoreCapabilities() StoreCapabilities {
+	if s == nil {
+		return StoreCapabilities{}
+	}
+	caps := ResolveStoreCapabilities(s.blobs)
+	caps.ConditionalWrites = true
+	caps.ConditionalGet = false
+	caps.DelimiterListing = false
+	caps.ReceiptDirectories = false
+	return caps
+}
 func (s *CoordinatedObjectStore) FlushArchive(ctx context.Context) error {
 	if s == nil || s.archiver == nil {
 		return nil

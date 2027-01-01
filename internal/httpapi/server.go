@@ -26,43 +26,52 @@ import (
 )
 
 type Server struct {
-	Store                  *storage.TenantStore
-	Cache                  *storage.ReaderCache
-	Mode                   string
-	StorageBackend         string
-	AuthToken              string
-	AdminToken             string
-	RequireTenantScope     bool
-	Admission              *QueryAdmission
-	ReadAdmission          *QueryAdmission
-	WriteAdmission         *WriteAdmission
-	WriteExecutionTimeout  time.Duration
-	ReaderCatchupTimeout   time.Duration
-	ReadinessTimeout       time.Duration
-	QueryRegistry          *RunningQueryRegistry
-	IngestService          IngestService
-	Observability          *observability.Observability
-	UsageCacheTTL          time.Duration
-	DisableUsageCache      bool
-	MaintenanceGC          maintenance.GCConfig
-	maintenance            *maintenance.Runner
-	maintenanceOnce        sync.Once
-	prepareOnce            sync.Once
-	usageCache             *tenantUsageCache
-	emptyProbeMu           sync.Mutex
-	emptyProbes            map[string]time.Time
-	GCWorkers              int
-	IngestReceiptGCEnabled *bool
-	IngestReceiptMaxAge    time.Duration
-	AdvertiseURL           string
-	WriterForwarding       bool
-	WriterForwardAllowlist []string
-	WriterForwardTimeout   time.Duration
-	forwardClientOnce      sync.Once
-	forwardClient          *http.Client
-	maintenanceWG          sync.WaitGroup
-	acceptedHTTPLogCount   atomic.Uint64
-	lazyUnavailable        sync.Map
+	Store                     *storage.TenantStore
+	Cache                     *storage.ReaderCache
+	Mode                      string
+	StorageBackend            string
+	AuthToken                 string
+	AdminToken                string
+	AllowAuthTokenForAdmin    bool
+	CORSAllowedOrigins        []string
+	RequireTenantScope        bool
+	MaxWriteBodyBytes         int64
+	MaxQueryBodyBytes         int64
+	StreamMaxLifetime         time.Duration
+	AcceptedIngestLogEvery    uint64
+	WriterForwardMaxBodyBytes int64
+	WriterForwardBlockedCIDRs []string
+	WriterForwardBlockedHosts []string
+	Admission                 *QueryAdmission
+	ReadAdmission             *QueryAdmission
+	WriteAdmission            *WriteAdmission
+	WriteExecutionTimeout     time.Duration
+	ReaderCatchupTimeout      time.Duration
+	ReadinessTimeout          time.Duration
+	QueryRegistry             *RunningQueryRegistry
+	IngestService             IngestService
+	Observability             *observability.Observability
+	UsageCacheTTL             time.Duration
+	DisableUsageCache         bool
+	MaintenanceGC             maintenance.GCConfig
+	maintenance               *maintenance.Runner
+	maintenanceOnce           sync.Once
+	prepareOnce               sync.Once
+	usageCache                *tenantUsageCache
+	emptyProbeMu              sync.Mutex
+	emptyProbes               map[string]time.Time
+	GCWorkers                 int
+	IngestReceiptGCEnabled    *bool
+	IngestReceiptMaxAge       time.Duration
+	AdvertiseURL              string
+	WriterForwarding          bool
+	WriterForwardAllowlist    []string
+	WriterForwardTimeout      time.Duration
+	forwardClientOnce         sync.Once
+	forwardClient             *http.Client
+	maintenanceWG             sync.WaitGroup
+	acceptedHTTPLogCount      atomic.Uint64
+	lazyUnavailable           sync.Map
 }
 
 type IngestService interface {
@@ -78,6 +87,41 @@ type CommitRequest struct {
 	ExpectedVersion *int64          `json:"expected_version,omitempty"`
 	IdempotencyKey  string          `json:"idempotency_key,omitempty"`
 	Mutations       graph.Mutations `json:"mutations"`
+}
+
+func (s *Server) streamLifetime() time.Duration {
+	if s != nil && s.StreamMaxLifetime > 0 {
+		return s.StreamMaxLifetime
+	}
+	return streamMaxLifetime
+}
+
+func (s *Server) acceptedLogEvery() uint64 {
+	if s != nil && s.AcceptedIngestLogEvery > 0 {
+		return s.AcceptedIngestLogEvery
+	}
+	return acceptedHTTPLogEvery
+}
+
+func (s *Server) maxWriteBodyBytes() int64 {
+	if s != nil && s.MaxWriteBodyBytes > 0 {
+		return s.MaxWriteBodyBytes
+	}
+	return maxWriteRequestBytes
+}
+
+func (s *Server) maxQueryBodyBytes() int64 {
+	if s != nil && s.MaxQueryBodyBytes > 0 {
+		return s.MaxQueryBodyBytes
+	}
+	return maxQueryRequestBytes
+}
+
+func (s *Server) maxWriterForwardBodyBytes() int64 {
+	if s != nil && s.WriterForwardMaxBodyBytes > 0 {
+		return s.WriterForwardMaxBodyBytes
+	}
+	return s.maxWriteBodyBytes()
 }
 
 func (s *Server) tenantUsageCacheTTL() time.Duration {
@@ -260,7 +304,7 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 	if recording {
 		_, decodeSpan = tracer.Start(r.Context(), "graphdb.commit.decode_request", trace.WithAttributes(attribute.String("graphdb.tenant", tenantID)))
 	}
-	if !decodeJSONBody(w, r, &request, maxWriteRequestBytes) {
+	if !decodeJSONBody(w, r, &request, s.maxWriteBodyBytes()) {
 		if recording {
 			span.SetAttributes(attribute.String("graphdb.commit.result", "decode_failed"))
 			endHTTPSpan(decodeSpan, traceError("decode commit request failed"))
@@ -664,7 +708,8 @@ func (s *Server) observeHTTP(next http.Handler) http.Handler {
 			logRequest := true
 			if route == "POST /v1/ingest/batches" && recorder.status == http.StatusAccepted {
 				n := s.acceptedHTTPLogCount.Add(1)
-				logRequest = n == 1 || n%acceptedHTTPLogEvery == 0
+				every := s.acceptedLogEvery()
+				logRequest = n == 1 || n%every == 0
 			}
 			if logRequest && obs.Logger.Enabled() {
 				obs.Logger.LogHTTPRequest(r.Context(), tenantID, r.Method, r.URL.Path, route, interrupted, recorder.status, float64(duration.Microseconds())/1000)

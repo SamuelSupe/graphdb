@@ -10,6 +10,28 @@ export const settings = { ...defaults, ...stored, token: '', routerToken: '', ra
 export let tenant = readPreference('graphdb.tenant', '');
 export function setTenant(value) { tenant = value; savePreference('graphdb.tenant', value); }
 
+const defaultCapabilities = {
+  max_import_bytes: 32 * 1024 * 1024,
+  schema_preset: 'cmdb-v1',
+  schema_presets: ['cmdb-v1', 'none'],
+  task_types: ['compact', 'gc', 'repair', 'export_snapshot', 'replay_deadletters', 'index_rebuild', 'tenant_backup', 'tenant_restore', 'tenant_restore_drill'],
+};
+let cachedCapabilities = null;
+let cachedCapabilitiesEndpoint = '';
+export async function loadCapabilities(signal) {
+  const endpoint = settings.admin || settings.data;
+  if (cachedCapabilities && cachedCapabilitiesEndpoint === endpoint) return cachedCapabilities;
+  try {
+    const result = await request('admin', '/v1/capabilities', { tenantID: '', signal });
+    if (result?.data && typeof result.data === 'object') {
+      cachedCapabilities = { ...defaultCapabilities, ...result.data };
+      cachedCapabilitiesEndpoint = endpoint;
+      return cachedCapabilities;
+    }
+  } catch { /* fall back to built-in defaults for older servers */ }
+  return defaultCapabilities;
+}
+
 export function endpointURL(value, optional = false) {
   if (!value && optional) return '';
   if (!value || (!value.startsWith('/') && !/^https?:\/\//i.test(value))) throw new Error(t('invalidURL'));
@@ -18,8 +40,9 @@ export function endpointURL(value, optional = false) {
   return url.href.replace(/\/$/, '');
 }
 export function saveSettings(values) {
-  const endpoints = { data: endpointURL(values.data), admin: endpointURL(values.admin), router: endpointURL(values.router, true), raft: endpointURL(values.raft, true), clusterID: values.clusterID };
-  Object.assign(settings, endpoints, { token: values.token.trim(), routerToken: values.routerToken.trim(), raftToken: values.raftToken.trim() });
+  const endpoints = { data: endpointURL(values.data), admin: endpointURL(values.admin), router: endpointURL(values.router, true), raft: endpointURL(values.raft, true), clusterID: values.clusterID || '' };
+  Object.assign(settings, endpoints, { token: (values.token || '').trim(), routerToken: (values.routerToken || '').trim(), raftToken: (values.raftToken || '').trim() });
+  cachedCapabilities = null;
   savePreference('graphdb.endpoints', JSON.stringify(endpoints));
 }
 

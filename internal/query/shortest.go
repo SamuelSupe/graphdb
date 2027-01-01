@@ -158,9 +158,10 @@ func shortestPathBFS(g *graph.Graph, start graph.Entity, target graph.Entity, re
 			} else {
 				seen[next.id] = struct{}{}
 			}
-			if len(queue)-head >= maxTraverseFrontier {
+			frontierLimit := ActiveLimits().MaxTraverseFrontier
+			if len(queue)-head >= frontierLimit {
 				delete(previous, next)
-				return false, fmt.Errorf("%w: shortest path frontier limit %d exceeded", ErrLimitExceeded, maxTraverseFrontier)
+				return false, fmt.Errorf("%w: shortest path frontier limit %d exceeded", ErrLimitExceeded, frontierLimit)
 			}
 			queue = append(queue, next)
 			return true, nil

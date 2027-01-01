@@ -24,6 +24,13 @@ type StoreConfig struct {
 	SnapshotThreshold                        uint64
 	SnapshotChunkBytes                       int
 	SnapshotRetentionCount                   int
+	MaxBatchEntries                          int
+	MaxBatchBytes                            int
+	MaxCommandBytes                          int
+	MaxStreamSnapshotBytes                   int64
+	WatchRingSize                            int
+	WatchChannelBuffer                       int
+	MaxSnapshotDecompressedBytes             int64
 	DisableReadLease                         bool
 	AllowFollowerWatch                       bool
 	BackupStore                              engine.BlobBackupStore
@@ -70,6 +77,8 @@ func OpenStore(cfg StoreConfig) (*Store, error) {
 	eng, err := engine.Open(engine.Config{
 		Storage: engine.StorageMemory, DisableBackgroundLoop: true, DisableS3AutoLifecycle: true,
 		BackupStore: cfg.BackupStore, BackupPrefix: cfg.BackupPrefix, SnapshotRetentionCount: cfg.SnapshotRetentionCount,
+		WatchRingSize: cfg.WatchRingSize, WatchChannelBuffer: cfg.WatchChannelBuffer,
+		MaxSnapshotDecompressedBytes: cfg.MaxSnapshotDecompressedBytes,
 	})
 	if err != nil {
 		return nil, err
@@ -84,6 +93,8 @@ func OpenStore(cfg StoreConfig) (*Store, error) {
 		FSM: engineFSMAdapter{eng: eng}, HeartbeatInterval: cfg.HeartbeatInterval,
 		ElectionMin: cfg.ElectionMin, ElectionMax: cfg.ElectionMax,
 		SnapshotThreshold: cfg.SnapshotThreshold, SnapshotChunkBytes: cfg.SnapshotChunkBytes,
+		MaxBatchEntries: cfg.MaxBatchEntries, MaxBatchBytes: cfg.MaxBatchBytes,
+		MaxCommandBytes: cfg.MaxCommandBytes, MaxStreamSnapshotBytes: cfg.MaxStreamSnapshotBytes,
 		DisableReadLease: cfg.DisableReadLease, AllowFollowerWatch: cfg.AllowFollowerWatch,
 		OnLeaderChange: func(isLeader bool, term uint64) {
 			if !isLeader {

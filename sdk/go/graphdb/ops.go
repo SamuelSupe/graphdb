@@ -52,7 +52,11 @@ func (c *Client) ListTasks(ctx context.Context, options TaskListOptions) ([]Task
 }
 
 func (c *Client) GetTask(ctx context.Context, id string) (out Task, err error) {
-	err = c.doJSON(ctx, "GET", "/v1/tasks/"+pathEscape(id), "", nil, nil, &out)
+	escapedID, err := escapePathSegment(id)
+	if err != nil {
+		return out, err
+	}
+	err = c.doJSON(ctx, "GET", "/v1/tasks/"+escapedID, "", nil, nil, &out)
 	return out, err
 }
 
@@ -65,7 +69,11 @@ func (c *Client) RetryTask(ctx context.Context, id string) (Task, error) {
 }
 
 func (c *Client) taskAction(ctx context.Context, id string, action string) (out Task, err error) {
-	err = c.doJSON(ctx, "POST", "/v1/tasks/"+pathEscape(id)+"/"+action, "", nil, nil, &out)
+	escapedID, err := escapePathSegment(id)
+	if err != nil {
+		return out, err
+	}
+	err = c.doJSON(ctx, "POST", "/v1/tasks/"+escapedID+"/"+action, "", nil, nil, &out)
 	return out, err
 }
 
@@ -94,7 +102,11 @@ func (c *Client) CreateIndex(ctx context.Context, definition IndexDefinition) (o
 }
 
 func (c *Client) DropIndex(ctx context.Context, name string) (out map[string]any, err error) {
-	err = c.doJSON(ctx, "DELETE", "/v1/indexes/definitions/"+pathEscape(name), "", nil, nil, &out)
+	escapedName, err := escapePathSegment(name)
+	if err != nil {
+		return out, err
+	}
+	err = c.doJSON(ctx, "DELETE", "/v1/indexes/definitions/"+escapedName, "", nil, nil, &out)
 	return out, err
 }
 

@@ -293,7 +293,8 @@ func (n *Node) stageSnapshotChunk(req InstallSnapshotRequest) ([]byte, bool, err
 		}
 		return req.Data, true, nil
 	}
-	if req.Offset < 0 || req.TotalBytes < 0 || req.TotalBytes > maxStreamSnapshotBytes {
+	maxStreamBytes := n.maxStreamSnapshotBytes()
+	if req.Offset < 0 || req.TotalBytes < 0 || req.TotalBytes > maxStreamBytes {
 		return nil, false, fmt.Errorf("coord raft: invalid snapshot chunk bounds offset=%d total=%d", req.Offset, req.TotalBytes)
 	}
 	if req.Offset == 0 {
@@ -333,10 +334,10 @@ func (n *Node) stageSnapshotChunk(req InstallSnapshotRequest) ([]byte, bool, err
 	if req.Offset != st.received {
 		return nil, false, fmt.Errorf("coord raft: out-of-order snapshot chunk offset=%d want=%d", req.Offset, st.received)
 	}
-	if st.received+int64(len(req.Data)) > maxStreamSnapshotBytes {
+	if st.received+int64(len(req.Data)) > maxStreamBytes {
 		st.cleanup()
 		n.snapStage = nil
-		return nil, false, fmt.Errorf("coord raft: snapshot exceeds max size %d", maxStreamSnapshotBytes)
+		return nil, false, fmt.Errorf("coord raft: snapshot exceeds max size %d", maxStreamBytes)
 	}
 	if st.file != nil {
 		if len(req.Data) > 0 {

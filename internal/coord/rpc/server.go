@@ -187,27 +187,37 @@ func isReaderHeartbeatKVKey(key string) bool {
 }
 
 type ServerConfig struct {
-	Store           coord.Store
-	RaftHandler     coordraft.RPCHandler // optional; when set, mounts /coord/raft/v1/* peer endpoints
-	ClusterID       string               // optional cluster identity reported via Stats for split-brain checks
-	AuthToken       string               // read-write / admin Bearer token
-	ReadAuthToken   string               // optional read-only Bearer token (readers + watch + ephemeral heartbeats)
-	TLSCertFile     string
-	TLSKeyFile      string
-	TLSClientCAFile string
-	TLSConfig       *tls.Config
+	Store                  coord.Store
+	RaftHandler            coordraft.RPCHandler // optional; when set, mounts /coord/raft/v1/* peer endpoints
+	ClusterID              string               // optional cluster identity reported via Stats for split-brain checks
+	AuthToken              string               // read-write / admin Bearer token
+	ReadAuthToken          string               // optional read-only Bearer token (readers + watch + ephemeral heartbeats)
+	TLSCertFile            string
+	TLSKeyFile             string
+	TLSClientCAFile        string
+	TLSConfig              *tls.Config
+	MaxBodyBytes           int64
+	WatchHeartbeatPeriod   time.Duration
+	ReadHeaderTimeout      time.Duration
+	IdleTimeout            time.Duration
+	ReadRoleWriteAllowFunc func(key string) bool // optional predicate for ephemeral writes under ReadAuthToken; defaults to reader heartbeat keys
 }
 
 type Server struct {
-	store         coord.Store
-	raftMode      bool
-	clusterID     string
-	authToken     string
-	readAuthToken string
-	tlsConfig     *tls.Config
-	mux           *http.ServeMux
-	closeOnce     sync.Once
-	closeCh       chan struct{}
+	store                coord.Store
+	raftMode             bool
+	clusterID            string
+	authToken            string
+	readAuthToken        string
+	tlsConfig            *tls.Config
+	maxBodyBytes         int64
+	watchHeartbeatPeriod time.Duration
+	readHeaderTimeout    time.Duration
+	idleTimeout          time.Duration
+	allowReadRoleWrite   func(key string) bool
+	mux                  *http.ServeMux
+	closeOnce            sync.Once
+	closeCh              chan struct{}
 }
 
 func NewServer(cfg ServerConfig) (*Server, error) {
@@ -229,10 +239,33 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 			raftHandler = rh
 		}
 	}
+	maxBody := cfg.MaxBodyBytes
+	if maxBody <= 0 {
+		maxBody = maxRPCBodyBytes
+	}
+	watchHB := cfg.WatchHeartbeatPeriod
+	if watchHB <= 0 {
+		watchHB = watchHeartbeatPeriod
+	}
+	readHeaderTimeout := cfg.ReadHeaderTimeout
+	if readHeaderTimeout <= 0 {
+		readHeaderTimeout = 10 * time.Second
+	}
+	idleTimeout := cfg.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = 120 * time.Second
+	}
+	allowReadWrite := cfg.ReadRoleWriteAllowFunc
+	if allowReadWrite == nil {
+		allowReadWrite = isReaderHeartbeatKVKey
+	}
 	s := &Server{
 		store: cfg.Store, raftMode: raftHandler != nil, clusterID: strings.TrimSpace(cfg.ClusterID),
 		authToken: authTok, readAuthToken: readTok,
-		tlsConfig: tlsCfg, mux: http.NewServeMux(), closeCh: make(chan struct{}),
+		tlsConfig: tlsCfg, maxBodyBytes: maxBody, watchHeartbeatPeriod: watchHB,
+		readHeaderTimeout: readHeaderTimeout, idleTimeout: idleTimeout,
+		allowReadRoleWrite: allowReadWrite,
+		mux:                http.NewServeMux(), closeCh: make(chan struct{}),
 	}
 	s.mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -265,13 +298,13 @@ func (s *Server) NewHTTPServer(addr string) *http.Server {
 	if s.tlsConfig != nil {
 		return &http.Server{
 			Addr: addr, Handler: s.mux, TLSConfig: s.tlsConfig.Clone(),
-			ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second,
+			ReadHeaderTimeout: s.readHeaderTimeout, IdleTimeout: s.idleTimeout,
 		}
 	}
 	var p http.Protocols
 	p.SetHTTP1(true)
 	p.SetUnencryptedHTTP2(true)
-	return &http.Server{Addr: addr, Handler: s.mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, Protocols: &p}
+	return &http.Server{Addr: addr, Handler: s.mux, ReadHeaderTimeout: s.readHeaderTimeout, IdleTimeout: s.idleTimeout, Protocols: &p}
 }
 
 func constantTimeTokenMatch(candidate, expected string) bool {
@@ -317,7 +350,7 @@ func (s *Server) handleBinOp(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Now().Add(30 * time.Second))
 	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
-	r.Body = http.MaxBytesReader(w, r.Body, maxRPCBodyBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, s.maxBodyBytes)
 	raw, err := io.ReadAll(r.Body)
 	_ = r.Body.Close()
 	if err != nil {
@@ -354,7 +387,10 @@ func (s *Server) handleBinOp(w http.ResponseWriter, r *http.Request) {
 				// Bound binary response payload strictly below maxRPCBodyBytes (32 MiB)
 				// so listing hundreds of 64 KiB inline control objects never overflows
 				// rpc.Client's frame limit; resume cleanly from the last emitted key.
-				const maxListRespBytes = maxRPCBodyBytes / 2
+				maxListRespBytes := int(s.maxBodyBytes / 2)
+				if maxListRespBytes <= 0 {
+					maxListRespBytes = maxRPCBodyBytes / 2
+				}
 				emitted := len(items)
 				usedBytes := 0
 				for i, item := range items {
@@ -379,7 +415,7 @@ func (s *Server) handleBinOp(w http.ResponseWriter, r *http.Request) {
 	case opCAS:
 		if k, v, ttl, c := rd.Str(), rd.Bytes(), time.Duration(int64(rd.U64())), rd.Cond(); rd.Err == nil {
 			if authRoleFromContext(ctx) < roleReadWrite {
-				if !c.Ephemeral || !isReaderHeartbeatKVKey(k) {
+				if !c.Ephemeral || !s.allowReadRoleWrite(k) {
 					opErr = fmt.Errorf("%w: write operation requires read-write token", coord.ErrForbidden)
 				} else if ttl <= 0 || ttl > maxReaderHeartbeatTTL || len(v) > maxReaderHeartbeatBytes {
 					opErr = fmt.Errorf("%w: reader heartbeat requires 0 < ttl <= %s and value <= %d bytes", coord.ErrForbidden, maxReaderHeartbeatTTL, maxReaderHeartbeatBytes)
@@ -396,7 +432,7 @@ func (s *Server) handleBinOp(w http.ResponseWriter, r *http.Request) {
 		}
 	case opDelete:
 		if k, c := rd.Str(), rd.Cond(); rd.Err == nil {
-			if authRoleFromContext(ctx) < roleReadWrite && !(c.Ephemeral && isReaderHeartbeatKVKey(k)) {
+			if authRoleFromContext(ctx) < roleReadWrite && !(c.Ephemeral && s.allowReadRoleWrite(k)) {
 				opErr = fmt.Errorf("%w: delete operation requires read-write token", coord.ErrForbidden)
 			} else if vd, ok := s.store.(coord.VersionedDeleter); ok {
 				deleted, rev, err := vd.DeleteIfWithRev(ctx, k, c)
@@ -641,7 +677,7 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	enc := json.NewEncoder(w)
 	send := func(f watchFrame) bool {
-		_ = rc.SetWriteDeadline(time.Now().Add(watchHeartbeatPeriod))
+		_ = rc.SetWriteDeadline(time.Now().Add(s.watchHeartbeatPeriod))
 		if enc.Encode(f) != nil {
 			return false
 		}
@@ -653,7 +689,7 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 	if !send(watchFrame{Heartbeat: true, Revision: anchorRev}) {
 		return
 	}
-	ticker := time.NewTicker(watchHeartbeatPeriod)
+	ticker := time.NewTicker(s.watchHeartbeatPeriod)
 	defer ticker.Stop()
 	for {
 		select {

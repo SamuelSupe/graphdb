@@ -26,8 +26,8 @@ func listObjectPage(ctx context.Context, objects ObjectStore, prefix string, aft
 func listProofPage(ctx context.Context, objects ObjectStore, prefix, after string, limit int) (items []ObjectInfo, next string, err error) {
 	err = withListPage(ctx, objects, prefix, func(ctx context.Context, inner ObjectStore) error {
 		var readErr error
-		if store, ok := inner.(*S3Store); ok {
-			items, next, readErr = store.listPage(ctx, prefix, after, limit, true)
+		if lister, ok := inner.(StrictPageLister); ok {
+			items, next, readErr = lister.ListProofPage(ctx, prefix, after, limit)
 		} else {
 			items, next, readErr = readObjectPage(ctx, inner, prefix, after, limit)
 		}

@@ -41,7 +41,7 @@ func (s *Server) startImport(w http.ResponseWriter, r *http.Request) {
 	if body == nil {
 		body = http.NoBody
 	}
-	r.Body = http.MaxBytesReader(w, body, maxWriteRequestBytes)
+	r.Body = http.MaxBytesReader(w, body, s.maxWriteBodyBytes())
 	var buf bytes.Buffer
 	if r.ContentLength > 0 {
 		const maxImportPreallocBytes = 1 << 20

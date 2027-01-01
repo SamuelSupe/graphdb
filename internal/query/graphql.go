@@ -91,6 +91,11 @@ func ParseGraphQL(request GraphQLRequest) (GraphQLPlan, gqlerror.List) {
 	if operation.Operation != ast.Query {
 		return GraphQLPlan{}, graphQLError(operation.Position, "only GraphQL query operations are supported")
 	}
+	if len(request.Variables) > 0 {
+		if err := validateJSONValueShape(request.Variables); err != nil {
+			return GraphQLPlan{}, graphQLError(operation.Position, "GraphQL variables %v", err)
+		}
+	}
 	variables, err := validator.VariableValues(parsedGraphQLSchema, operation, request.Variables)
 	if err != nil {
 		return GraphQLPlan{}, graphQLErrorFrom(err)
@@ -118,7 +123,11 @@ func ParseGraphQL(request GraphQLRequest) (GraphQLPlan, gqlerror.List) {
 	}
 	switch root.Name {
 	case "graph":
-		rawRequest, err := root.Arguments.ForName("request").Value.Value(variables)
+		arg := root.Arguments.ForName("request")
+		if arg == nil || arg.Value == nil {
+			return GraphQLPlan{}, graphQLError(root.Position, "graph field requires request argument")
+		}
+		rawRequest, err := arg.Value.Value(variables)
 		if err != nil {
 			return GraphQLPlan{}, graphQLErrorFrom(err)
 		}
@@ -137,8 +146,9 @@ func ParseGraphQL(request GraphQLRequest) (GraphQLPlan, gqlerror.List) {
 }
 
 func validateGraphQLDocumentShape(document string) error {
-	if len(document) > maxTextQueryBytes {
-		return fmt.Errorf("GraphQL document exceeds %d bytes", maxTextQueryBytes)
+	maxBytes := ActiveLimits().MaxTextQueryBytes
+	if len(document) > maxBytes {
+		return fmt.Errorf("GraphQL document exceeds %d bytes", maxBytes)
 	}
 	depth := 0
 	for i := 0; i < len(document); i++ {

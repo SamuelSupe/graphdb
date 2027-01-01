@@ -479,7 +479,7 @@ func (s *TenantStore) deleteTenantGenerationObject(ctx context.Context, tenantID
 }
 
 // conditionalWritesDisabledForKey returns true when key routes directly to an
-// S3Store configured with disableConditionalWrites=true (ignoring IfMatch/IfNoneMatch).
+// ObjectStore whose ConditionalWrites capability is disabled.
 func conditionalWritesDisabledForKey(store ObjectStore, key string) bool {
 	if cs := FindCoordinatedObjectStore(store); cs != nil {
 		if cs.isControlPlaneKey(key) {
@@ -487,22 +487,7 @@ func conditionalWritesDisabledForKey(store ObjectStore, key string) bool {
 		}
 		store = cs.Blobs()
 	}
-	cur := store
-	for cur != nil {
-		if s3s, ok := cur.(*S3Store); ok {
-			return s3s.disableConditionalWrites
-		}
-		wrapper, ok := cur.(interface{ UnwrapObjectStore() ObjectStore })
-		if !ok {
-			return false
-		}
-		next := wrapper.UnwrapObjectStore()
-		if next == nil || next == cur {
-			return false
-		}
-		cur = next
-	}
-	return false
+	return !ResolveStoreCapabilities(store).ConditionalWrites
 }
 
 func (s *TenantStore) rollbackTenantWrite(ctx context.Context, key string, published ObjectMeta, previous []byte, previousMeta ObjectMeta) error {

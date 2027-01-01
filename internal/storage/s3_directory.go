@@ -72,6 +72,11 @@ func (store *S3Store) listLevel(ctx context.Context, prefix, token string) (s3Le
 	return page, true, nil
 }
 
+func (store *S3Store) ListLevel(ctx context.Context, prefix, token string) (ObjectLevel, bool, error) {
+	level, ok, err := store.listLevel(ctx, prefix, token)
+	return ObjectLevel{Files: level.files, Dirs: level.dirs, Next: level.next}, ok, err
+}
+
 // The flat anchors precede snapshots/sharded/. A single shallow page
 // suffices for ordinary histories even when millions of shards exist.
 // Unknown layouts and long histories retain the original paged traversal.
@@ -79,20 +84,20 @@ func snapshotAnchorPage(ctx context.Context, objects ObjectStore, prefix string)
 	var anchors []ObjectInfo
 	var complete bool
 	err := withListPage(ctx, objects, prefix, func(ctx context.Context, inner ObjectStore) error {
-		store, ok := inner.(*S3Store)
+		lister, ok := inner.(LevelLister)
 		if !ok {
 			return nil
 		}
-		level, supported, err := store.listLevel(ctx, prefix, "")
-		if err != nil || !supported || level.next != "" {
+		level, supported, err := lister.ListLevel(ctx, prefix, "")
+		if err != nil || !supported || level.Next != "" {
 			return err
 		}
-		for _, dir := range level.dirs {
+		for _, dir := range level.Dirs {
 			if dir != prefix+"sharded/" {
 				return nil
 			}
 		}
-		anchors, complete = level.files, true
+		anchors, complete = level.Files, true
 		return nil
 	})
 	return anchors, complete, err

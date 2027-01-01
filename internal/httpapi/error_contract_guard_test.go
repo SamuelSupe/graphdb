@@ -289,8 +289,8 @@ func TestAuthTokenAndRequireTenantScopeMiddleware(t *testing.T) {
 		t.Fatalf("InternalHandler unexpectedly returned 401")
 	}
 
-	// GET /v1/tenants without X-Tenant-ID must be rejected when RequireTenantScope=true and caller is not admin.
-	scopedOnly := &Server{
+	// Fail-closed default: without AdminToken, data AuthToken cannot access admin routes.
+	failClosed := &Server{
 		Store:              store,
 		AuthToken:          "data-secret",
 		RequireTenantScope: true,
@@ -298,13 +298,28 @@ func TestAuthTokenAndRequireTenantScopeMiddleware(t *testing.T) {
 	req = httptest.NewRequest(http.MethodGet, "/v1/tenants", nil)
 	req.Header.Set("Authorization", "Bearer data-secret")
 	rr = httptest.NewRecorder()
+	failClosed.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("fail-closed data token on /v1/tenants without AdminToken = %d, want 401", rr.Code)
+	}
+
+	// Explicit legacy opt-in: GET /v1/tenants without X-Tenant-ID rejected with 403 when RequireTenantScope=true.
+	scopedOnly := &Server{
+		Store:                  store,
+		AuthToken:              "data-secret",
+		AllowAuthTokenForAdmin: true,
+		RequireTenantScope:     true,
+	}
+	req = httptest.NewRequest(http.MethodGet, "/v1/tenants", nil)
+	req.Header.Set("Authorization", "bearer data-secret")
+	rr = httptest.NewRecorder()
 	scopedOnly.Handler().ServeHTTP(rr, req)
 	if rr.Code != http.StatusForbidden {
 		t.Fatalf("non-admin GET /v1/tenants without X-Tenant-ID = %d, want 403", rr.Code)
 	}
 
 	// RequireTenantScope fails closed when X-Tenant-ID is missing on lifecycle route for non-admin.
-	srvScoped := &Server{Store: store, AuthToken: "data-secret", RequireTenantScope: true}
+	srvScoped := &Server{Store: store, AuthToken: "data-secret", AllowAuthTokenForAdmin: true, RequireTenantScope: true}
 	req = httptest.NewRequest(http.MethodGet, "/v1/tenants/t1", nil)
 	req.Header.Set("Authorization", "Bearer data-secret")
 	rr = httptest.NewRecorder()

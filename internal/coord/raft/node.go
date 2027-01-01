@@ -40,19 +40,51 @@ type SnapshotValidator interface {
 }
 
 type NodeConfig struct {
-	ID                 string
-	Peers              []Peer
-	DataDir            string
-	Transport          Transport
-	FSM                StateMachine
-	HeartbeatInterval  time.Duration
-	ElectionMin        time.Duration
-	ElectionMax        time.Duration
-	SnapshotThreshold  uint64
-	SnapshotChunkBytes int
-	DisableReadLease   bool
-	AllowFollowerWatch bool
-	OnLeaderChange     func(isLeader bool, term uint64)
+	ID                     string
+	Peers                  []Peer
+	DataDir                string
+	Transport              Transport
+	FSM                    StateMachine
+	HeartbeatInterval      time.Duration
+	ElectionMin            time.Duration
+	ElectionMax            time.Duration
+	SnapshotThreshold      uint64
+	SnapshotChunkBytes     int
+	MaxBatchEntries        int
+	MaxBatchBytes          int
+	MaxCommandBytes        int
+	MaxStreamSnapshotBytes int64
+	DisableReadLease       bool
+	AllowFollowerWatch     bool
+	OnLeaderChange         func(isLeader bool, term uint64)
+}
+
+func (n *Node) maxBatchEntries() int {
+	if n.cfg.MaxBatchEntries > 0 {
+		return n.cfg.MaxBatchEntries
+	}
+	return maxBatchEntries
+}
+
+func (n *Node) maxBatchBytes() int {
+	if n.cfg.MaxBatchBytes > 0 {
+		return n.cfg.MaxBatchBytes
+	}
+	return maxBatchBytes
+}
+
+func (n *Node) maxCommandBytes() int {
+	if n.cfg.MaxCommandBytes > 0 {
+		return n.cfg.MaxCommandBytes
+	}
+	return maxRaftCommandBytes
+}
+
+func (n *Node) maxStreamSnapshotBytes() int64 {
+	if n.cfg.MaxStreamSnapshotBytes > 0 {
+		return n.cfg.MaxStreamSnapshotBytes
+	}
+	return maxStreamSnapshotBytes
 }
 
 type proposeResult struct {
@@ -794,7 +826,7 @@ func (n *Node) replicateOnce(peer Peer) bool {
 	}
 	term, leaderID, leaderEP, commitIdx := n.currentTerm, n.self.ID, n.self.Endpoint, n.commitIndex
 	nextIdx := max(n.nextIndex[peer.ID], uint64(1))
-	needSnap, snapMeta, snapData, prevTerm, entries, ok := n.storage.ReadReplicationSlice(nextIdx, maxBatchEntries, maxBatchBytes)
+	needSnap, snapMeta, snapData, prevTerm, entries, ok := n.storage.ReadReplicationSlice(nextIdx, n.maxBatchEntries(), n.maxBatchBytes())
 	if !ok {
 		lastIdx, _ := n.storage.LastIndexAndTerm()
 		n.nextIndex[peer.ID] = max(n.matchIndex[peer.ID]+1, min(nextIdx, lastIdx+1))
@@ -988,8 +1020,9 @@ func (n *Node) advanceCommitIndexLocked() {
 }
 
 func (n *Node) Propose(ctx context.Context, cmdData []byte) (any, error) {
-	if len(cmdData) > maxRaftCommandBytes {
-		return nil, fmt.Errorf("coord raft: proposal size %d exceeds maximum %d bytes", len(cmdData), maxRaftCommandBytes)
+	maxCmd := n.maxCommandBytes()
+	if len(cmdData) > maxCmd {
+		return nil, fmt.Errorf("coord raft: proposal size %d exceeds maximum %d bytes", len(cmdData), maxCmd)
 	}
 	return n.proposeEntry(ctx, EntryCommand, append([]byte(nil), cmdData...))
 }
@@ -1037,8 +1070,9 @@ func (n *Node) proposeLoop() {
 				if len(batch) == 0 {
 					break
 				}
-				if len(batch) < maxBatchEntries && lastBatch >= 4 {
-					for tries := 0; tries < 8 && len(batch) < lastBatch && len(batch) < maxBatchEntries; tries++ {
+				maxEntries := n.maxBatchEntries()
+				if len(batch) < maxEntries && lastBatch >= 4 {
+					for tries := 0; tries < 8 && len(batch) < lastBatch && len(batch) < maxEntries; tries++ {
 						runtime.Gosched()
 						prev := len(batch)
 						batch = n.takeProposeBatch(batch)
@@ -1061,11 +1095,12 @@ func (n *Node) takeProposeBatch(dst []*proposeItem) []*proposeItem {
 		for _, it := range dst {
 			totalBytes += 21 + len(it.data)
 		}
-		maxTake := min(len(n.proposeInbox), maxBatchEntries-len(dst))
+		maxTake := min(len(n.proposeInbox), n.maxBatchEntries()-len(dst))
+		batchByteCap := n.maxBatchBytes()
 		take := 0
 		for take < maxTake {
 			itemBytes := 21 + len(n.proposeInbox[take].data)
-			if len(dst)+take > 0 && totalBytes+itemBytes > maxBatchBytes {
+			if len(dst)+take > 0 && totalBytes+itemBytes > batchByteCap {
 				break
 			}
 			totalBytes += itemBytes
@@ -1437,7 +1472,7 @@ func (n *Node) applyCommitted() {
 		nextApply, target, isLeader := n.appliedIndex+1, n.commitIndex, n.role == RoleLeader
 		emitWatch := isLeader || n.cfg.AllowFollowerWatch
 		n.mu.Unlock()
-		entries, ok := n.storage.EntriesFrom(nextApply, int(min(target-nextApply+1, maxBatchEntries)))
+		entries, ok := n.storage.EntriesFrom(nextApply, int(min(target-nextApply+1, uint64(n.maxBatchEntries()))))
 		if !ok || len(entries) == 0 {
 			return
 		}

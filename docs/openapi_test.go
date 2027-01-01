@@ -20,6 +20,7 @@ func TestOpenAPIContractIncludesProductAPIs(t *testing.T) {
 	required := []string{
 		"/openapi.yaml:",
 		"/v1/health:",
+		"/v1/capabilities:",
 		"/v1/readiness:",
 		"/v1/metrics:",
 		"/v1/commits:",
@@ -33,6 +34,7 @@ func TestOpenAPIContractIncludesProductAPIs(t *testing.T) {
 		"/v1/tenants:",
 		"/v1/query:",
 		"/v1/query/graphql:",
+		"/v1/query/graphql/schema:",
 		"/v1/query/gql:",
 		"/v1/query/gql/stream:",
 		"/v1/query/templates:",

@@ -72,6 +72,28 @@ const (
 
 const ingestTerminalFrameBytes = 256
 
+var configuredIngestWALMaxPayload atomic.Int64
+
+// ConfigureIngestWALMaxPayloadBytes sets the process-wide default maximum
+// payload size for object-WAL frame encoding and decoding. Values <= 0 restore
+// the default 64 MiB limit.
+func ConfigureIngestWALMaxPayloadBytes(maxBytes int) {
+	if maxBytes <= 0 {
+		configuredIngestWALMaxPayload.Store(0)
+		return
+	}
+	configuredIngestWALMaxPayload.Store(int64(maxBytes))
+}
+
+// ConfiguredIngestWALMaxPayloadBytes returns the active process-wide maximum
+// WAL payload size in bytes.
+func ConfiguredIngestWALMaxPayloadBytes() int {
+	if v := configuredIngestWALMaxPayload.Load(); v > 0 {
+		return int(v)
+	}
+	return ingestWALMaxPayload
+}
+
 type IngestWALConfig struct {
 	Objects             ObjectStore
 	Prefix              string
@@ -80,12 +102,16 @@ type IngestWALConfig struct {
 	Durability          string
 	BufferBytes         int
 	FsyncInterval       time.Duration // Group-commit coalescing window on object storage
+	CoalesceWindow      time.Duration // Optional explicit coalescing cap; 0 uses adaptive defaults
 	AcceptWindow        int           // Concurrent HTTP acceptances per tenant, zero when shared
 	MaxBytes            int64
 	ControlReserveBytes int64
 	SegmentBytes        int64
+	MaxPayloadBytes     int
 	AppendQueue         int
 	LeaseTTL            time.Duration
+	ThrottleRetryBudget time.Duration
+	ThrottleMaxAttempts int
 	Observer            IngestObserver
 	Logger              IngestLogger
 }
@@ -128,7 +154,17 @@ func (c IngestWALConfig) validate() error {
 	if c.ControlReserveBytes < 0 || c.ControlReserveBytes >= c.MaxBytes {
 		return fmt.Errorf("ingest WAL control reserve must be non-negative and smaller than the WAL capacity limit")
 	}
+	if c.CoalesceWindow < 0 || c.MaxPayloadBytes < 0 || c.ThrottleRetryBudget < 0 || c.ThrottleMaxAttempts < 0 {
+		return fmt.Errorf("ingest WAL coalesce window, max payload, and throttle retry settings must be non-negative")
+	}
 	return nil
+}
+
+func (c IngestWALConfig) maxPayloadBytes() int {
+	if c.MaxPayloadBytes > 0 {
+		return c.MaxPayloadBytes
+	}
+	return ConfiguredIngestWALMaxPayloadBytes()
 }
 
 func (c IngestWALConfig) controlReserveBytes() int64 {
@@ -403,10 +439,10 @@ func openIngestWAL(cfg IngestWALConfig, replay func(IngestWALRecord) error, live
 	checkpointKey := path.Join(streamPrefix, ingestWALCheckpointObject)
 	segmentsPrefix := path.Join(streamPrefix, "segments") + "/"
 
-	s3 := underlyingS3Store(objects)
+	caps := ResolveStoreCapabilities(objects)
 	w := &IngestWAL{
 		config:                cfg,
-		s3IngestOptimizations: s3 != nil && !s3.disableIngestOptimizations && (acquired.fenceNS != "" || !s3.disableConditionalWrites),
+		s3IngestOptimizations: caps.OptimizeIngest && (acquired.fenceNS != "" || caps.ConditionalWrites),
 		objects:               objects,
 		streamPrefix:          streamPrefix,
 		leaseKey:              leaseKey,
@@ -1113,7 +1149,7 @@ func (w *IngestWAL) append(ctx context.Context, kind IngestWALRecordType, payloa
 	// Append may return on cancellation while the writer still needs the
 	// payload. Leave oversized requests to appendInternal for error reporting
 	// without copying bytes that cannot enter the queue.
-	if len(payload) <= ingestWALMaxPayload {
+	if len(payload) <= w.config.maxPayloadBytes() {
 		payload = bytes.Clone(payload)
 	}
 	return w.appendInternal(ctx, ingestWALAppendRequest{kind: kind, payload: payload, ids: ids}, nil)
@@ -1164,7 +1200,7 @@ func (w *IngestWAL) appendInternal(ctx context.Context, req ingestWALAppendReque
 		endStorageSpan(span, err)
 	}()
 
-	if len(payload) > ingestWALMaxPayload {
+	if len(payload) > w.config.maxPayloadBytes() {
 		return ingestWALAppendResult{}, ErrIngestWALRecordTooLarge
 	}
 	if fatal := w.currentError(); fatal != nil {
@@ -1213,7 +1249,7 @@ func (w *IngestWAL) appendBatch(ctx context.Context, records []ingestWALBatchRec
 	queued := make([]bool, len(records))
 	started := time.Now()
 	for i, rec := range records {
-		if len(rec.payload) > ingestWALMaxPayload {
+		if len(rec.payload) > w.config.maxPayloadBytes() {
 			responses[i] = ingestWALAppendResponse{err: ErrIngestWALRecordTooLarge}
 			continue
 		}
@@ -1429,24 +1465,29 @@ drainReady:
 	// A prepared cohort or the last terminal frame already completes a batch.
 	// Accepts queued behind an earlier PUT have spent part of their window.
 	if !flush && s.wal.config.FsyncInterval > 0 && payloadBytes < s.wal.config.BufferBytes && !s.wal.fullAcceptWindow(requests) {
-		limit := 10 * time.Millisecond
-		if s.wal.s3IngestOptimizations && s.wal.config.AcceptWindow > 1 && requests[0].acceptTenant != "" {
-			// Give overlapping HTTP admissions the default window. A full
-			// tenant window still goes directly to durable storage.
-			limit = 15 * time.Millisecond
-		}
-		waitWindow := min(s.wal.config.FsyncInterval, limit)
-		// On S3 a late peer costs another full PUT. Use the configured
-		// coalescing window for acceptances arriving after an idle period.
-		if s.lastAccepts < 2 && len(s.wal.appendCh) == 0 && !s.wal.s3IngestOptimizations {
-			// A single sender immediately following its own acknowledgement
-			// cannot join the previous PUT. Probe again after an idle gap or
-			// when an arrival overlaps a PUT, and always drain ready peers.
-			gap := requests[0].queuedAt.Sub(s.lastAcceptAck)
-			if len(requests) == 1 && requests[0].kind == IngestWALAccepted && gap >= 0 && gap < waitWindow {
-				waitWindow = 0
-			} else {
-				waitWindow = min(waitWindow, 500*time.Microsecond)
+		var waitWindow time.Duration
+		if s.wal.config.CoalesceWindow > 0 {
+			waitWindow = min(s.wal.config.FsyncInterval, s.wal.config.CoalesceWindow)
+		} else {
+			limit := 10 * time.Millisecond
+			if s.wal.s3IngestOptimizations && s.wal.config.AcceptWindow > 1 && requests[0].acceptTenant != "" {
+				// Give overlapping HTTP admissions the default window. A full
+				// tenant window still goes directly to durable storage.
+				limit = 15 * time.Millisecond
+			}
+			waitWindow = min(s.wal.config.FsyncInterval, limit)
+			// On S3 a late peer costs another full PUT. Use the configured
+			// coalescing window for acceptances arriving after an idle period.
+			if s.lastAccepts < 2 && len(s.wal.appendCh) == 0 && !s.wal.s3IngestOptimizations {
+				// A single sender immediately following its own acknowledgement
+				// cannot join the previous PUT. Probe again after an idle gap or
+				// when an arrival overlaps a PUT, and always drain ready peers.
+				gap := requests[0].queuedAt.Sub(s.lastAcceptAck)
+				if len(requests) == 1 && requests[0].kind == IngestWALAccepted && gap >= 0 && gap < waitWindow {
+					waitWindow = 0
+				} else {
+					waitWindow = min(waitWindow, 500*time.Microsecond)
+				}
 			}
 		}
 		waitWindow -= time.Since(requests[0].queuedAt)
@@ -1578,7 +1619,7 @@ func (s *objectWALWriterState) flushGroup(requests []ingestWALAppendRequest) {
 			s.headTerminalIDs[req.ids[0]] = struct{}{}
 		}
 		lsn := s.nextLSN + uint64(len(admitted))
-		if err := encodeIngestWALFrame(&buf, req.kind, lsn, req.payload); err != nil {
+		if err := encodeIngestWALFrameWithLimit(&buf, req.kind, lsn, req.payload, s.wal.config.maxPayloadBytes()); err != nil {
 			req.respCh <- ingestWALAppendResponse{err: err}
 			continue
 		}
@@ -1783,7 +1824,14 @@ func trackObjectWALLiveRecordOwned(live map[string]*objectWALLiveRecord, rec Ing
 }
 
 func encodeIngestWALFrame(w io.Writer, kind IngestWALRecordType, lsn uint64, payload []byte) error {
-	if len(payload) > ingestWALMaxPayload {
+	return encodeIngestWALFrameWithLimit(w, kind, lsn, payload, ConfiguredIngestWALMaxPayloadBytes())
+}
+
+func encodeIngestWALFrameWithLimit(w io.Writer, kind IngestWALRecordType, lsn uint64, payload []byte, maxPayload int) error {
+	if maxPayload <= 0 {
+		maxPayload = ingestWALMaxPayload
+	}
+	if len(payload) > maxPayload {
 		return ErrIngestWALRecordTooLarge
 	}
 	var header [ingestWALHeaderBytes]byte
@@ -1866,8 +1914,9 @@ func decodeIngestWALReader(r io.Reader, segment string, visit func(IngestWALReco
 		if numbered && (seq == 0 || kind == IngestWALCheckpointMeta || (offset == 0 && lsn != first)) {
 			return 0, offset, fmt.Errorf("%w: inconsistent segment %q at LSN %d", ErrIngestWALCorrupt, segment, lsn)
 		}
+		maxDecodePayload := int64(max(ingestWALMaxPayload, ConfiguredIngestWALMaxPayloadBytes()))
 		payloadLen := int64(binary.BigEndian.Uint32(header[16:20]))
-		if payloadLen < 0 || payloadLen > ingestWALMaxPayload {
+		if payloadLen < 0 || payloadLen > maxDecodePayload {
 			return 0, offset, fmt.Errorf("%w: invalid WAL payload size %d in %q", ErrIngestWALCorrupt, payloadLen, segment)
 		}
 		payload := make([]byte, payloadLen)

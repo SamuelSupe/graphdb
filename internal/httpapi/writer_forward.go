@@ -51,6 +51,60 @@ func isMetadataOrUnspecifiedIP(ip net.IP) bool {
 	return false
 }
 
+func (s *Server) isBlockedForwardIP(ip net.IP) bool {
+	if isMetadataOrUnspecifiedIP(ip) {
+		return true
+	}
+	if s == nil || len(s.WriterForwardBlockedCIDRs) == 0 || ip == nil {
+		return false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, raw := range s.WriterForwardBlockedCIDRs {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if p, err := netip.ParsePrefix(raw); err == nil && p.Contains(addr) {
+			return true
+		}
+		if single, err := netip.ParseAddr(raw); err == nil && single.Unmap() == addr {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) isBlockedForwardHostname(host string) bool {
+	if isMetadataHostname(host) {
+		return true
+	}
+	if s == nil || len(s.WriterForwardBlockedHosts) == 0 {
+		return false
+	}
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	for _, entry := range s.WriterForwardBlockedHosts {
+		rule := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(entry)), ".")
+		if rule == "" {
+			continue
+		}
+		if strings.HasPrefix(rule, "*.") {
+			suffix := rule[1:]
+			if strings.HasSuffix(h, suffix) && len(h) > len(suffix) {
+				return true
+			}
+			continue
+		}
+		if h == rule {
+			return true
+		}
+	}
+	return false
+}
+
 func isMetadataHostname(host string) bool {
 	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	return h == "metadata.google.internal" || h == "metadata.goog" || h == "instance-data"
@@ -82,7 +136,7 @@ func (s *Server) writerForwardHTTPClient() *http.Client {
 					return nil, err
 				}
 				for _, ipAddr := range ips {
-					if isMetadataOrUnspecifiedIP(ipAddr.IP) && !s.isIPExplicitlyAllowlisted(ipAddr.IP) {
+					if s.isBlockedForwardIP(ipAddr.IP) && !s.isIPExplicitlyAllowlisted(ipAddr.IP) {
 						return nil, fmt.Errorf("blocked writer forward dial to metadata/unspecified IP %s", ipAddr.IP)
 					}
 					if len(s.WriterForwardAllowlist) > 0 && !s.isResolvedIPPermitted(host, ipAddr.IP) {
@@ -238,7 +292,7 @@ func (s *Server) isAllowedForwardTarget(target string) bool {
 	}
 	targetHostname := strings.ToLower(parsed.Hostname())
 	targetIP := net.ParseIP(targetHostname)
-	if isMetadataHostname(targetHostname) || (targetIP != nil && isMetadataOrUnspecifiedIP(targetIP) && !s.isIPExplicitlyAllowlisted(targetIP)) {
+	if s.isBlockedForwardHostname(targetHostname) || (targetIP != nil && s.isBlockedForwardIP(targetIP) && !s.isIPExplicitlyAllowlisted(targetIP)) {
 		return false
 	}
 	if len(s.WriterForwardAllowlist) == 0 {
@@ -340,9 +394,10 @@ func (s *Server) writerForwardMiddleware(allowForward bool, next http.Handler) h
 			canReplay    bool
 		)
 		reactiveEligible := forwardEnabled && !ownedBySelf && r.URL.Path != "/v1/ingest/batches"
-		if reactiveEligible && r.Body != nil && r.ContentLength <= maxWriterForwardBodyBytes {
+		maxForwardBytes := s.maxWriterForwardBodyBytes()
+		if reactiveEligible && r.Body != nil && r.ContentLength <= maxForwardBytes {
 			origBody := r.Body
-			limited, err := io.ReadAll(io.LimitReader(origBody, maxWriterForwardBodyBytes+1))
+			limited, err := io.ReadAll(io.LimitReader(origBody, maxForwardBytes+1))
 			if err != nil {
 				_ = origBody.Close()
 				if r.Context().Err() != nil {
@@ -352,7 +407,7 @@ func (s *Server) writerForwardMiddleware(allowForward bool, next http.Handler) h
 				}
 				return
 			}
-			if int64(len(limited)) <= maxWriterForwardBodyBytes {
+			if int64(len(limited)) <= maxForwardBytes {
 				_ = origBody.Close()
 				capturedBody = limited
 				canReplay = true

@@ -1,6 +1,6 @@
 import { objectEditor } from './forms.js';
 import { t } from './i18n.js';
-import { tenant, request, pathID, params, json, parseJSON, uuid } from './api.js';
+import { tenant, request, pathID, params, json, parseJSON, uuid, loadCapabilities } from './api.js';
 import { e, button, field, select, checkbox, tabs, table, badge, structuredView, taskView, dateView, notice, dialog, toast, objectInput, confirmRequest } from './ui.js';
 
 let tasksTab = 'tasks', governanceTab = 'sourcePolicy', ingestionTab = 'commit';
@@ -42,7 +42,10 @@ export async function tasksPage(ctx) {
       document.removeEventListener('visibilitychange', onVisibility);
     }
   }, { once: true });
-  const taskTypes = ['compact', 'gc', 'repair', 'export_snapshot', 'replay_deadletters', 'index_rebuild', 'tenant_backup', 'tenant_restore', 'tenant_restore_drill'];
+  const caps = await loadCapabilities(ctx.signal);
+  const basePollDelay = Number(ctx.pollIntervalMs) > 0 ? Number(ctx.pollIntervalMs) : 5000;
+  pollDelay = basePollDelay;
+  const taskTypes = Array.isArray(caps.task_types) && caps.task_types.length ? caps.task_types : ['compact', 'gc', 'repair', 'export_snapshot', 'replay_deadletters', 'index_rebuild', 'tenant_backup', 'tenant_restore', 'tenant_restore_drill'];
   function drawTasks() {
     clearTimeout(refreshTimer);
     ctx.html(`<div class="${selectedTask ? 'split' : ''}"><section class="workbench">${tabs(['tasks', 'maintenance', 'automation'], tasksTab)}<div class="toolbar">${button('newTask', 'create', 'primary')}${button('backup', 'backup')}${button('restore', 'restore')}${button('restoreDrill', 'drill')}</div><form class="toolbar" id="task-filter">${select('type', [['', t('type')], ...taskTypes.map(value => [value, t(value)])], filters.type)}${select('status', [['', t('status')], ...['queued', 'running', 'succeeded', 'failed', 'canceled'].map(value => [value, t(value)])], filters.status)}<button type="submit">${e(t('search'))}</button></form>${table([['id', (row, index) => `<button type="button" class="text-button code" title="${e(row.id)}" data-action="inspect:${index}">${e(row.id.length > 20 ? row.id.slice(0, 16) + '…' : row.id)}</button>`], ['type', row => e(t(row.type))], ['status', row => badge(row.status)], ['updated', row => dateView(row.updated_at)], ['phase', row => e(row.phase)]], rows, selectedTask)}</section>${selectedTask ? `<aside class="inspector">${taskView(selectedTask)}<div class="row-actions">${['queued', 'running'].includes(selectedTask.status) ? button('cancelTask', 'cancel:' + rows.indexOf(selectedTask)) : ''}${['failed', 'canceled'].includes(selectedTask.status) ? button('retry', 'retry:' + rows.indexOf(selectedTask)) : ''}</div></aside>` : ''}</div>`);
@@ -50,8 +53,8 @@ export async function tasksPage(ctx) {
     form.onsubmit = async event => { event.preventDefault(); filters = { ...filters, ...Object.fromEntries(new FormData(form)) }; try { await load(); } catch (error) { toast(error.message, true); } };
     if (rows.some(row => ['queued', 'running'].includes(row.status)) && !document.hidden) refreshTimer = setTimeout(async () => {
       if (!ctx.valid() || document.hidden) return;
-      try { await load(); pollDelay = 5000; } catch (error) {
-        pollDelay = Math.min(pollDelay * 2, 30000);
+      try { await load(); pollDelay = basePollDelay; } catch (error) {
+        pollDelay = Math.min(pollDelay * 2, Math.max(basePollDelay * 6, 30000));
         if (ctx.valid()) toast(error.message, true);
       }
     }, pollDelay);
@@ -172,8 +175,10 @@ export async function ingestionPage(ctx) {
     if (importForm) importForm.onsubmit = async event => {
       event.preventDefault();
       const values = Object.fromEntries(new FormData(importForm)), file = values.file;
-      if (file && file.size > 32 * 1024 * 1024) {
-        toast('Import file exceeds the 32 MiB upload limit', true);
+      const caps = await loadCapabilities(ctx.signal);
+      const maxImportBytes = Number(caps.max_import_bytes) > 0 ? Number(caps.max_import_bytes) : 32 * 1024 * 1024;
+      if (file && file.size > maxImportBytes) {
+        toast(`Import file exceeds the ${Math.round(maxImportBytes / (1024 * 1024))} MiB upload limit`, true);
         return;
       }
       const submit = importForm.querySelector('[type=submit]'); submit.disabled = true;

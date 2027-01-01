@@ -18,7 +18,7 @@ function setBounded(map, key, value) {
 const samples = {
   json: { op: 'match', limit: 50, timeout_ms: 10000, profile: true },
   graphql: { query: 'query Browse($request: QueryRequest!) { graph(request: $request) { version results stats } }', variables: { request: { op: 'match', limit: 50, timeout_ms: 10000 } } },
-  legacy: { query: 'FIND host\nLIMIT 50' },
+  legacy: { query: 'FIND entity\nLIMIT 50' },
 };
 
 export async function dataPage(ctx) {

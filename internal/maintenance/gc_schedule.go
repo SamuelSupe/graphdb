@@ -67,9 +67,9 @@ func (s *Runner) discoverGC(ctx context.Context) {
 	}
 }
 
-func (s *state) gcInterval(configured time.Duration) time.Duration {
-	if s.gcInodePressure {
-		return min(configured, maintenanceGCPressureInterval)
+func (s *state) gcInterval(configured time.Duration, pressureInterval time.Duration) time.Duration {
+	if s.gcInodePressure && pressureInterval > 0 {
+		return min(configured, pressureInterval)
 	}
 	return configured
 }

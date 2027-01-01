@@ -3,6 +3,7 @@ package graphdb
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 )
@@ -31,22 +32,28 @@ func (s *Stream) Next(v any) bool {
 		}
 		return false
 	}
-	if bytes.Contains(raw, []byte(`"done"`)) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		s.err = fmt.Errorf("graphdb: expected JSON object in NDJSON stream")
+		return false
+	}
+	if bytes.Contains(trimmed, []byte(`"done"`)) {
 		var meta struct {
 			Done  bool   `json:"done"`
 			Error string `json:"error"`
+			Code  string `json:"code"`
 		}
-		if err := json.Unmarshal(raw, &meta); err != nil {
+		if err := json.Unmarshal(trimmed, &meta); err != nil {
 			s.err = err
 			return false
 		}
 		s.done = s.done || meta.Done
-		if meta.Done && meta.Error != "" {
-			s.err = apiErrorFromBody(http.StatusOK, raw)
+		if meta.Done && (meta.Error != "" || meta.Code != "") {
+			s.err = apiErrorFromBody(http.StatusOK, trimmed)
 			return false
 		}
 	}
-	if err := json.Unmarshal(raw, v); err != nil {
+	if err := json.Unmarshal(trimmed, v); err != nil {
 		s.err = err
 		return false
 	}

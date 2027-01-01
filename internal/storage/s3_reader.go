@@ -106,7 +106,7 @@ func (s *S3Store) OpenReaderWithSize(ctx context.Context, key string, knownSize 
 		key:          key,
 		size:         knownSize,
 		blockBytes:   s.rangeBlockBytes,
-		blocks:       make(map[int64]*list.Element, s3RangeReaderMaxCachedBlocks),
+		blocks:       make(map[int64]*list.Element, s.effectiveRangeReaderMaxCachedBlocks()),
 		blockFlights: make(map[int64]*s3BlockFlight),
 		lru:          list.New(),
 	}
@@ -163,7 +163,7 @@ func (s *S3Store) openReaderViaHead(ctx context.Context, key string) (fileReader
 		modified:     meta.LastModified,
 		size:         size,
 		blockBytes:   s.rangeBlockBytes,
-		blocks:       make(map[int64]*list.Element, s3RangeReaderMaxCachedBlocks),
+		blocks:       make(map[int64]*list.Element, s.effectiveRangeReaderMaxCachedBlocks()),
 		blockFlights: make(map[int64]*s3BlockFlight),
 		lru:          list.New(),
 	}, nil
@@ -718,7 +718,8 @@ func (r *s3RangeReader) getOrLoadBlock(blockIdx int64) (s3CachedBlock, error) {
 		} else {
 			elem := r.lru.PushFront(block)
 			r.blocks[blockIdx] = elem
-			for len(r.blocks) > s3RangeReaderMaxCachedBlocks {
+			maxCachedBlocks := r.store.effectiveRangeReaderMaxCachedBlocks()
+			for len(r.blocks) > maxCachedBlocks {
 				back := r.lru.Back()
 				if back == nil {
 					break

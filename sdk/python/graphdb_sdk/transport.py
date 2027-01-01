@@ -4,6 +4,7 @@ import datetime
 import email.utils
 import http.client
 import json
+import math
 import selectors
 import socket
 import ssl
@@ -17,6 +18,30 @@ from .stream import NDJSONStream
 
 _MAX_ERROR_BODY_BYTES = 1 << 20
 _DEFAULT_IDLE_TTL_SECONDS = 60.0
+
+
+def _merge_headers(base: dict[str, str], overrides: dict[str, str] | None) -> dict[str, str]:
+    merged = dict(base)
+    for key, value in (overrides or {}).items():
+        lowered = key.lower()
+        for existing in [k for k in merged if k.lower() == lowered]:
+            del merged[existing]
+        merged[key] = value
+    return merged
+
+
+def _header_has_close(value: str | None) -> bool:
+    if not value:
+        return False
+    return "close" in {token.strip().lower() for token in value.split(",")}
+
+
+def _normalize_retry_after_ms(raw: Any) -> int | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    if not math.isfinite(raw) or raw <= 0:
+        return None
+    return int(raw)
 
 
 class _NoRedirectHandler(request.HTTPRedirectHandler):
@@ -152,10 +177,9 @@ class _PooledResponse:
         self._closed = True
         reusable = False
         try:
-            conn_hdr = (self._resp.getheader("Connection") or "").lower()
             reusable = (
                 not self._resp.will_close
-                and conn_hdr != "close"
+                and not _header_has_close(self._resp.getheader("Connection"))
                 and self._resp.isclosed()
                 and self._conn.sock is not None
             )
@@ -182,6 +206,9 @@ class _PooledResponse:
 class TransportMixin:
     def health(self) -> dict:
         return self._json("GET", "/v1/health", tenant_id=None)
+
+    def capabilities(self) -> dict:
+        return self._json("GET", "/v1/capabilities", tenant_id=None)
 
     def _json(
         self,
@@ -251,8 +278,7 @@ class TransportMixin:
         headers: dict,
         timeout: float | None = None,
     ):
-        req_headers = dict(self.headers)
-        req_headers.update(headers)
+        req_headers = _merge_headers(self.headers, headers)
         effective_tenant = self.tenant_id if tenant_id == "" else tenant_id
         if tenant_id is None or effective_tenant:
             for existing_key in [k for k in req_headers if k.lower() == "x-tenant-id"]:
@@ -374,15 +400,14 @@ class TransportMixin:
                     pass
                 raise
 
-            if resp.status >= 300:
+            if resp.status < 200 or resp.status >= 300:
                 reusable = False
                 try:
-                    body = resp.read(_MAX_ERROR_BODY_BYTES)
-                    conn_hdr = (resp.headers.get("Connection") or "").lower()
+                    body = resp.read(getattr(self, "_max_error_body_bytes", _MAX_ERROR_BODY_BYTES))
                     reusable = (
                         resp.status >= 400
                         and not resp.will_close
-                        and "close" not in conn_hdr
+                        and not _header_has_close(resp.headers.get("Connection"))
                         and resp.isclosed()
                     )
                 finally:
@@ -415,27 +440,33 @@ class TransportMixin:
 
     def _api_error(self, exc: error.HTTPError) -> GraphDBAPIError:
         try:
-            body = exc.read(_MAX_ERROR_BODY_BYTES)
+            body = exc.read(getattr(self, "_max_error_body_bytes", _MAX_ERROR_BODY_BYTES))
         finally:
             exc.close()
         return self._api_error_from_parts(exc.code, str(exc.reason or ""), exc.headers, body)
 
     def _api_error_from_parts(self, status: int, reason: str, headers: Any, body: bytes) -> GraphDBAPIError:
         envelope = self._decode_error(body)
-        retry_after_ms = envelope.get("retry_after_ms")
+        retry_after_ms = _normalize_retry_after_ms(envelope.get("retry_after_ms"))
         if retry_after_ms is None and headers and headers.get("Retry-After"):
             retry_after_ms = self._parse_retry_after_ms(headers["Retry-After"])
         writer_hint = ""
         if headers and headers.get("X-GraphDB-Writer-Hint"):
             writer_hint = str(headers["X-GraphDB-Writer-Hint"]).strip()
+        raw_code = envelope.get("code")
+        code = raw_code if isinstance(raw_code, str) else ""
+        raw_message = envelope.get("message") or envelope.get("error") or reason
+        message = raw_message if isinstance(raw_message, str) else str(raw_message)
+        raw_reasons = envelope.get("reasons")
+        reasons = raw_reasons if isinstance(raw_reasons, list) else None
         return GraphDBAPIError(
             status_code=status,
-            code=envelope.get("code", ""),
-            message=envelope.get("message") or envelope.get("error") or reason,
+            code=code,
+            message=message,
             retryable=bool(envelope.get("retryable", False)),
             retry_after_ms=retry_after_ms,
             detail=envelope.get("detail"),
-            reasons=envelope.get("reasons"),
+            reasons=reasons,
             body=body,
             writer_hint=writer_hint,
         )

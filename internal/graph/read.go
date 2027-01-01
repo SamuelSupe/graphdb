@@ -281,3 +281,22 @@ func (g *Graph) VisitOutEdges(id string, visit func(Edge) (bool, error)) error {
 	}
 	return nil
 }
+
+// VisitInEdges visits incoming edges in the reverse adjacency index without
+// materializing neighboring entities.
+func (g *Graph) VisitInEdges(id string, visit func(Edge) (bool, error)) error {
+	for edgeID := range g.in.At(id).Keys() {
+		edge, ok := g.Edges.Get(edgeID)
+		if !ok {
+			continue
+		}
+		more, err := visit(copyEdge(edge))
+		if err != nil {
+			return err
+		}
+		if !more {
+			break
+		}
+	}
+	return nil
+}

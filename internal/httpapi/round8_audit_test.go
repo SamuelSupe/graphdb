@@ -204,9 +204,10 @@ func TestProp_Round8_PITRBranchTenantScopeAndDRProbeQueryParams(t *testing.T) {
 	}
 
 	srvScoped := &Server{
-		Store:              store,
-		AuthToken:          "tenant-secret",
-		RequireTenantScope: true,
+		Store:                  store,
+		AuthToken:              "tenant-secret",
+		AllowAuthTokenForAdmin: true,
+		RequireTenantScope:     true,
 	}
 	scopedHandler := srvScoped.Handler()
 

@@ -56,19 +56,61 @@ func (s *Server) handler(data, admin, enablePprof, enforceAuth bool) http.Handle
 	if enablePprof {
 		s.registerPprofRoutes(mux, authRequired)
 	}
-	return s.observeHTTP(mux)
+	var root http.Handler = mux
+	if len(s.CORSAllowedOrigins) > 0 {
+		root = s.corsMiddleware(mux)
+	}
+	return s.observeHTTP(root)
+}
+
+func (s *Server) corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" && matchesAllowedOrigin(origin, s.CORSAllowedOrigins) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Add("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Tenant-ID, Idempotency-Key, Prefer, X-GraphDB-Min-Version, X-GraphDB-Allow-Stale")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func parseBearerToken(header string) string {
+	scheme, token, ok := strings.Cut(header, " ")
+	if !ok || !strings.EqualFold(strings.TrimSpace(scheme), "Bearer") {
+		return ""
+	}
+	return strings.TrimSpace(token)
+}
+
+func matchesAnyToken(token string, configured string) bool {
+	if token == "" || configured == "" {
+		return false
+	}
+	matched := false
+	for _, candidate := range strings.Split(configured, ",") {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "" {
+			continue
+		}
+		if subtle.ConstantTimeCompare([]byte(token), []byte(candidate)) == 1 {
+			matched = true
+		}
+	}
+	return matched
 }
 
 func (s *Server) routeAuthMiddleware(adminOnly bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		auth := r.Header.Get("Authorization")
-		token := ""
-		if strings.HasPrefix(auth, "Bearer ") {
-			token = strings.TrimPrefix(auth, "Bearer ")
-		}
-		adminMatch := s.AdminToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(s.AdminToken)) == 1
-		authMatch := s.AuthToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(s.AuthToken)) == 1
-		if adminOnly && s.AdminToken != "" {
+		token := parseBearerToken(r.Header.Get("Authorization"))
+		adminMatch := matchesAnyToken(token, s.AdminToken)
+		authMatch := matchesAnyToken(token, s.AuthToken)
+		if adminOnly && (s.AdminToken != "" || (s.AuthToken != "" && !s.AllowAuthTokenForAdmin)) {
 			if !adminMatch {
 				w.Header().Set("WWW-Authenticate", `Bearer realm="graphdb-admin"`)
 				writeError(w, http.StatusUnauthorized, "valid admin bearer token is required")
@@ -117,7 +159,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux, enforceAuth, defaultAdmin, a
 			handler = s.writerForwardMiddleware(allowForward, handler)
 		}
 		if route.mutation && (s.writeAllowed() || (allowForward && s.WriterForwarding) || route.runtimeOnly || route.readerActive) {
-			handler = ProtectBrowserWrite(handler)
+			handler = ProtectBrowserWriteWithOrigins(s.CORSAllowedOrigins, handler)
 		}
 		if enforceAuth {
 			handler = s.routeAuthMiddleware(route.adminOnly || defaultAdmin, handler)
@@ -145,6 +187,7 @@ func (s *Server) registerCommonRoutes(mux *http.ServeMux) {
 	s.registerRoutes(mux, false, false, false,
 		routeSpec{pattern: "GET /v1/health", handler: s.health, bypassTenantLifecycle: true, skipReadView: true},
 		routeSpec{pattern: "GET /v1/readiness", handler: s.readiness, bypassTenantLifecycle: true, skipReadView: true},
+		routeSpec{pattern: "GET /v1/capabilities", handler: s.capabilities, bypassTenantLifecycle: true, skipReadView: true},
 		routeSpec{pattern: "GET /openapi.yaml", handler: s.openAPI, bypassTenantLifecycle: true, skipReadView: true},
 	)
 }
@@ -175,6 +218,7 @@ func (s *Server) registerDataRoutes(mux *http.ServeMux, enforceAuth, defaultAdmi
 		routeSpec{pattern: "POST /v1/query", handler: s.query},
 		routeSpec{pattern: "POST /v1/query/stream", handler: s.queryStream, cancelableReadView: true},
 		routeSpec{pattern: "POST /v1/query/graphql", handler: s.queryGraphQL},
+		routeSpec{pattern: "GET /v1/query/graphql/schema", handler: s.queryGraphQLSchema},
 		routeSpec{pattern: "POST /v1/query/gql", handler: s.queryGQL},
 		routeSpec{pattern: "POST /v1/query/gql/stream", handler: s.queryGQLStream, cancelableReadView: true},
 		routeSpec{pattern: "GET /v1/query/templates", handler: s.listQueryTemplates},

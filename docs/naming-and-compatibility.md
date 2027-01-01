@@ -6,8 +6,8 @@
 
 | Identifier | Object-storage edition |
 | --- | --- |
-| Git branch and release tag | `3.0` and `v3.3.0` |
-| Product, Go SDK, Python SDK and OpenAPI version | `3.3.0` |
+| Git branch and release tag | `3.0` and `v3.4.0` |
+| Product, Go SDK, Python SDK and OpenAPI version | `3.4.0` |
 | Go module | `github.com/SamuelSupe/graphdb/v3` |
 | Go SDK import | `github.com/SamuelSupe/graphdb/v3/sdk/go/graphdb` |
 | HTTP API namespace | `/v1/...` |
@@ -28,11 +28,11 @@ versions. A shared API path or digest format does not imply storage compatibilit
   WAL shard counts and coordinator membership. Follow the
   [upgrade and recovery procedure](user/release-deployment.md#upgrade-and-recovery)
   for the shutdown order and post-upgrade checks. Mixed-version operation
-  and in-place downgrade are unverified. Version 3.3.0 records resolved WAL
+  and in-place downgrade are unverified. Version 3.4.0 records resolved WAL
   retries separately. On stores without conditional delete, an older writer
   can show an obsolete failure after rollback. Restore the pre-upgrade backup
   in isolation if you need to revert.
-- **From standalone v2.8.2.** Use `upgrade-2.8` from v3.3.0 to import an [offline archive into a new S3 prefix](user/upgrade-2.8.md).
+- **From standalone v2.8.2.** Use `upgrade-2.8` from v3.4.0 to import an [offline archive into a new S3 prefix](user/upgrade-2.8.md).
 - **Other 2.x or 1.x installations.** Plan a separate logical migration. A local data directory,
   replica directory or historical backup bucket cannot be used directly as
   the 3.x primary store. Retain the source installation until the migrated
@@ -66,7 +66,7 @@ apply to the builds they describe. In 3.x, Raft may coordinate metadata in
 
 ## Build toolchain
 
-The module declares Go 1.25.0 and selects Go 1.27.3 as its toolchain.
-Use Go 1.27.3 for release builds and check `graphdb version` for the product
+The module declares Go 1.26.0 and selects Go 1.27.5 as its toolchain.
+Use Go 1.27.5 for release builds and check `graphdb version` for the product
 version, commit, build date and compiler. The [Python SDK](../sdk/python/README.md)
 requires Python 3.10 or newer.

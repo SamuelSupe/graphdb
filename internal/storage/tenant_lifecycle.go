@@ -25,17 +25,18 @@ const (
 var ErrTenantMetadataMissing = errors.New("tenant management metadata missing")
 
 type TenantMetadata struct {
-	TenantID    string            `json:"tenant_id"`
-	Status      string            `json:"status"`
-	Name        string            `json:"name,omitempty"`
-	Description string            `json:"description,omitempty"`
-	Labels      map[string]string `json:"labels,omitempty"`
-	Metadata    map[string]any    `json:"metadata,omitempty"`
-	ClonedFrom  string            `json:"cloned_from,omitempty"`
-	CreatedAt   time.Time         `json:"created_at"`
-	UpdatedAt   time.Time         `json:"updated_at"`
-	DisabledAt  time.Time         `json:"disabled_at,omitempty"`
-	DeletedAt   time.Time         `json:"deleted_at,omitempty"`
+	TenantID     string            `json:"tenant_id"`
+	Status       string            `json:"status"`
+	Name         string            `json:"name,omitempty"`
+	Description  string            `json:"description,omitempty"`
+	Labels       map[string]string `json:"labels,omitempty"`
+	Metadata     map[string]any    `json:"metadata,omitempty"`
+	SchemaPreset string            `json:"schema_preset,omitempty"`
+	ClonedFrom   string            `json:"cloned_from,omitempty"`
+	CreatedAt    time.Time         `json:"created_at"`
+	UpdatedAt    time.Time         `json:"updated_at"`
+	DisabledAt   time.Time         `json:"disabled_at,omitempty"`
+	DeletedAt    time.Time         `json:"deleted_at,omitempty"`
 	// Internal completion marker. These fields are absent after publication.
 	InitializationOperation string `json:"initialization_operation,omitempty"`
 	InitializationHash      string `json:"initialization_hash,omitempty"`
@@ -55,6 +56,7 @@ type TenantCreateOptions struct {
 	Description  string              `json:"description,omitempty"`
 	Labels       map[string]string   `json:"labels,omitempty"`
 	Metadata     map[string]any      `json:"metadata,omitempty"`
+	SchemaPreset string              `json:"schema_preset,omitempty"`
 	Config       *TenantConfig       `json:"config,omitempty"`
 	SourcePolicy *graph.SourcePolicy `json:"source_policy,omitempty"`
 }
@@ -80,6 +82,14 @@ func (s *TenantStore) CreateTenant(ctx context.Context, tenantID string, options
 	defer func() { endStorageSpan(span, err) }()
 	if err := ValidateTenantID(tenantID); err != nil {
 		return TenantInfo{}, err
+	}
+	var requestedPreset graph.SchemaPreset
+	if options.SchemaPreset != "" {
+		parsedPreset, err := graph.ParseSchemaPreset(options.SchemaPreset)
+		if err != nil {
+			return TenantInfo{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+		}
+		requestedPreset = parsedPreset
 	}
 	if options.Config != nil {
 		if err := validateTenantConfig(*options.Config); err != nil {
@@ -149,14 +159,15 @@ func (s *TenantStore) CreateTenant(ctx context.Context, tenantID string, options
 	s.logTenantCreateState(ctx, tenantID, existing, configured, manifest, meta)
 	now := mutationTime(ctx)
 	metadata := TenantMetadata{
-		TenantID:    tenantID,
-		Status:      TenantStatusActive,
-		Name:        options.Name,
-		Description: options.Description,
-		Labels:      cloneStringMap(options.Labels),
-		Metadata:    cloneAnyMap(options.Metadata),
-		CreatedAt:   firstTime(existing.CreatedAt, now),
-		UpdatedAt:   now,
+		TenantID:     tenantID,
+		Status:       TenantStatusActive,
+		Name:         options.Name,
+		Description:  options.Description,
+		Labels:       cloneStringMap(options.Labels),
+		Metadata:     cloneAnyMap(options.Metadata),
+		SchemaPreset: string(requestedPreset),
+		CreatedAt:    firstTime(existing.CreatedAt, now),
+		UpdatedAt:    now,
 	}
 	ctx = s.initializingTenant(ctx, tenantID)
 	pending := initializingMetadata(metadata, "create")
@@ -165,7 +176,7 @@ func (s *TenantStore) CreateTenant(ctx context.Context, tenantID string, options
 		return TenantInfo{}, err
 	}
 	if !meta.Exists {
-		_, dataHash, _, err := newEmptyTenantGraph()
+		_, dataHash, _, err := newEmptyTenantGraphWithPreset(requestedPreset)
 		if err != nil {
 			return TenantInfo{}, err
 		}

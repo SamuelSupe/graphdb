@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -254,12 +256,22 @@ func normalizeEntityDirect(entity graph.Entity) (graph.Entity, bool) {
 	if len(out.FieldSources) == 0 {
 		out.FieldSources = nil
 	} else {
+		var cloned map[string]graph.FieldSource
 		for k, fs := range out.FieldSources {
 			if math.IsNaN(fs.Confidence) || math.IsInf(fs.Confidence, 0) {
 				return graph.Entity{}, false
 			}
-			fs.UpdatedAt = normalizeTimeUTC(fs.UpdatedAt)
-			out.FieldSources[k] = fs
+			normUpdated := normalizeTimeUTC(fs.UpdatedAt)
+			if normUpdated != fs.UpdatedAt {
+				if cloned == nil {
+					cloned = maps.Clone(out.FieldSources)
+				}
+				fs.UpdatedAt = normUpdated
+				cloned[k] = fs
+			}
+		}
+		if cloned != nil {
+			out.FieldSources = cloned
 		}
 	}
 	if out.ExistenceSource != nil {
@@ -276,12 +288,23 @@ func normalizeEntityDirect(entity graph.Entity) (graph.Entity, bool) {
 	if len(out.Sources) == 0 {
 		out.Sources = nil
 	} else {
+		var cloned []graph.EntitySource
 		for i := range out.Sources {
 			if math.IsNaN(out.Sources[i].Confidence) || math.IsInf(out.Sources[i].Confidence, 0) {
 				return graph.Entity{}, false
 			}
-			out.Sources[i].ObservedAt = normalizeTimeUTC(out.Sources[i].ObservedAt)
-			out.Sources[i].StaleAt = normalizeTimeUTC(out.Sources[i].StaleAt)
+			obs := normalizeTimeUTC(out.Sources[i].ObservedAt)
+			stale := normalizeTimeUTC(out.Sources[i].StaleAt)
+			if obs != out.Sources[i].ObservedAt || stale != out.Sources[i].StaleAt {
+				if cloned == nil {
+					cloned = slices.Clone(out.Sources)
+				}
+				cloned[i].ObservedAt = obs
+				cloned[i].StaleAt = stale
+			}
+		}
+		if cloned != nil {
+			out.Sources = cloned
 		}
 	}
 	out.MergedFrom = nilIfEmptyStrings(out.MergedFrom)
@@ -305,12 +328,22 @@ func normalizeEdgeDirect(edge graph.Edge) (graph.Edge, bool) {
 	if len(out.FieldSources) == 0 {
 		out.FieldSources = nil
 	} else {
+		var cloned map[string]graph.FieldSource
 		for k, fs := range out.FieldSources {
 			if math.IsNaN(fs.Confidence) || math.IsInf(fs.Confidence, 0) {
 				return graph.Edge{}, false
 			}
-			fs.UpdatedAt = normalizeTimeUTC(fs.UpdatedAt)
-			out.FieldSources[k] = fs
+			normUpdated := normalizeTimeUTC(fs.UpdatedAt)
+			if normUpdated != fs.UpdatedAt {
+				if cloned == nil {
+					cloned = maps.Clone(out.FieldSources)
+				}
+				fs.UpdatedAt = normUpdated
+				cloned[k] = fs
+			}
+		}
+		if cloned != nil {
+			out.FieldSources = cloned
 		}
 	}
 	if out.ExistenceSource != nil {
@@ -324,11 +357,21 @@ func normalizeEdgeDirect(edge graph.Edge) (graph.Edge, bool) {
 	if len(out.Sources) == 0 {
 		out.Sources = nil
 	} else {
+		var cloned []graph.EdgeSource
 		for i := range out.Sources {
 			if math.IsNaN(out.Sources[i].Confidence) || math.IsInf(out.Sources[i].Confidence, 0) {
 				return graph.Edge{}, false
 			}
-			out.Sources[i].ObservedAt = normalizeTimeUTC(out.Sources[i].ObservedAt)
+			obs := normalizeTimeUTC(out.Sources[i].ObservedAt)
+			if obs != out.Sources[i].ObservedAt {
+				if cloned == nil {
+					cloned = slices.Clone(out.Sources)
+				}
+				cloned[i].ObservedAt = obs
+			}
+		}
+		if cloned != nil {
+			out.Sources = cloned
 		}
 	}
 	return out, true

@@ -1,6 +1,9 @@
 package graphdb
 
-import "context"
+import (
+	"context"
+	"net/url"
+)
 
 type QueryRequest struct {
 	Op                string        `json:"op"`
@@ -144,6 +147,15 @@ func (c *Client) GraphQL(ctx context.Context, request GraphQLRequest) (out Graph
 	return out, err
 }
 
+func (c *Client) GraphQLTyped(ctx context.Context, request GraphQLRequest) (out GraphQLResponse, err error) {
+	err = c.doJSON(ctx, "POST", "/v1/query/graphql", "", url.Values{"schema": {"typed"}}, request, &out)
+	return out, err
+}
+
+func (c *Client) GraphQLSchema(ctx context.Context) (string, error) {
+	return c.doGetRawText(ctx, "/v1/query/graphql/schema", "", nil)
+}
+
 // GQL executes the legacy FIND/MATCH text DSL. It is not GraphQL.
 // Deprecated: use Query for the JSON DSL or GraphQL for GraphQL documents.
 func (c *Client) GQL(ctx context.Context, text string) (out QueryResponse, err error) {
@@ -177,7 +189,11 @@ func (c *Client) ListQueries(ctx context.Context) (out map[string][]SavedQuery, 
 }
 
 func (c *Client) RunSavedQuery(ctx context.Context, name string) (out QueryResponse, err error) {
-	err = c.doJSON(ctx, "POST", "/v1/query/templates/"+pathEscape(name)+"/run", "", nil, nil, &out)
+	escapedName, err := escapePathSegment(name)
+	if err != nil {
+		return out, err
+	}
+	err = c.doJSON(ctx, "POST", "/v1/query/templates/"+escapedName+"/run", "", nil, nil, &out)
 	return out, err
 }
 
@@ -187,5 +203,9 @@ func (c *Client) ListRunningQueries(ctx context.Context) (out map[string]any, er
 }
 
 func (c *Client) KillRunningQuery(ctx context.Context, id string) error {
-	return c.doJSON(ctx, "DELETE", "/v1/queries/running/"+pathEscape(id), "", nil, nil, nil)
+	escapedID, err := escapePathSegment(id)
+	if err != nil {
+		return err
+	}
+	return c.doJSON(ctx, "DELETE", "/v1/queries/running/"+escapedID, "", nil, nil, nil)
 }

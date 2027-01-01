@@ -183,9 +183,19 @@ func runCoordServe(ctx context.Context, args []string) error {
 	peersRaw := fs.String("peers", strings.TrimSpace(os.Getenv("GRAPHDB_COORD_PEERS")), "Raft peers id1=url1,id2=url2,id3=url3")
 	clusterIDFlag := fs.String("cluster-id", strings.TrimSpace(os.Getenv("GRAPHDB_COORD_CLUSTER_ID")), "shared Raft cluster ID")
 	allowFollowerWatch := fs.Bool("allow-follower-watch", strings.EqualFold(strings.TrimSpace(os.Getenv("GRAPHDB_COORD_ALLOW_FOLLOWER_WATCH")), "true"), "allow Raft followers to serve opt-in Watch fanout streams")
-	fsyncInterval := fs.Duration("fsync-interval", 2*time.Millisecond, "WAL fsync interval")
-	snapInterval := fs.Duration("snapshot-interval", 30*time.Second, "S3 snapshot interval")
+	fsyncInterval := fs.Duration("fsync-interval", envDurationOrDefault("GRAPHDB_COORD_FSYNC_INTERVAL", 2*time.Millisecond), "WAL fsync interval")
+	snapInterval := fs.Duration("snapshot-interval", envDurationOrDefault("GRAPHDB_COORD_SNAPSHOT_INTERVAL", 30*time.Second), "S3 snapshot interval")
 	snapRetention := fs.Int("snapshot-retention", envIntOrDefault("GRAPHDB_COORD_SNAPSHOT_RETENTION", 10), "max S3 snapshots")
+	heartbeatInterval := fs.Duration("heartbeat-interval", envDurationOrDefault("GRAPHDB_COORD_RAFT_HEARTBEAT_INTERVAL", 0), "Raft leader heartbeat interval (0 = default)")
+	electionMin := fs.Duration("election-min", envDurationOrDefault("GRAPHDB_COORD_RAFT_ELECTION_MIN", 0), "Raft minimum election timeout (0 = default)")
+	electionMax := fs.Duration("election-max", envDurationOrDefault("GRAPHDB_COORD_RAFT_ELECTION_MAX", 0), "Raft maximum election timeout (0 = default)")
+	snapshotThreshold := fs.Uint64("snapshot-threshold", envUint64OrDefault("GRAPHDB_COORD_RAFT_SNAPSHOT_THRESHOLD", 0), "Raft log entries before local snapshot compaction (0 = default)")
+	snapshotChunkBytes := fs.Int("snapshot-chunk-bytes", envIntOrDefault("GRAPHDB_COORD_RAFT_SNAPSHOT_CHUNK_BYTES", 0), "Raft streaming InstallSnapshot chunk size in bytes (0 = default)")
+	snapshotWALBytes := fs.Int64("snapshot-wal-bytes", envInt64OrDefault("GRAPHDB_COORD_SNAPSHOT_WAL_BYTES", 0), "Engine WAL bytes before local snapshot compaction (0 = default)")
+	sweepInterval := fs.Duration("sweep-interval", envDurationOrDefault("GRAPHDB_COORD_SWEEP_INTERVAL", 0), "Engine TTL/lease sweep interval (0 = default)")
+	maxBodyBytes := fs.Int64("max-body-bytes", envInt64OrDefault("GRAPHDB_COORD_RPC_MAX_BODY_BYTES", 0), "RPC maximum request body size in bytes (0 = default 32MiB)")
+	watchHeartbeat := fs.Duration("watch-heartbeat", envDurationOrDefault("GRAPHDB_COORD_WATCH_HEARTBEAT", 0), "Watch stream heartbeat interval (0 = default 15s)")
+	ownerTTL := fs.Duration("owner-ttl", envDurationOrDefault("GRAPHDB_COORD_OWNER_TTL", 0), "S3 coordinator owner marker TTL (0 = default 60s)")
 	prefix := fs.String("prefix", envOrDefault("GRAPHDB_PREFIX", "graphdb"), "S3 prefix")
 	s3f := bindCoordS3Flags(fs)
 	if err := fs.Parse(args); err != nil {
@@ -306,7 +316,7 @@ func runCoordServe(ctx context.Context, args []string) error {
 			}, func(c context.Context) (*storage.CoordOwnerGuard, error) {
 				return storage.ClaimCoordOwner(c, storage.CoordOwnerConfig{
 					Blobs: s3Store, Prefix: strings.TrimSpace(*prefix),
-					ClusterID: sharedClusterID, InstanceID: strings.TrimSpace(*nodeID), Mode: "raft", StartHeartbeat: true,
+					ClusterID: sharedClusterID, InstanceID: strings.TrimSpace(*nodeID), Mode: "raft", TTL: *ownerTTL, StartHeartbeat: true,
 					OnConflict: func(existing storage.CoordOwnerMarker) {
 						cErr := fmt.Errorf("coord serve: %w: S3 owner conflict with cluster=%q instance=%q",
 							storage.ErrCoordOwnerConflict, existing.ClusterID, existing.InstanceID)
@@ -328,6 +338,8 @@ func runCoordServe(ctx context.Context, args []string) error {
 			NodeID: strings.TrimSpace(*nodeID), ClusterID: sharedClusterID, Peers: peers, DataDir: raftDir,
 			AuthToken: *authToken, ClientTLSConfig: peerTLSCfg, BackupStore: backup,
 			BackupPrefix: strings.TrimSpace(*prefix), SnapshotInterval: *snapInterval, SnapshotRetentionCount: *snapRetention,
+			HeartbeatInterval: *heartbeatInterval, ElectionMin: *electionMin, ElectionMax: *electionMax,
+			SweepInterval: *sweepInterval, SnapshotThreshold: *snapshotThreshold, SnapshotChunkBytes: *snapshotChunkBytes,
 			AllowFollowerWatch: *allowFollowerWatch,
 			OnLeaderChange:     func(_ bool, _ uint64) { syncOwner() },
 		})
@@ -374,6 +386,7 @@ func runCoordServe(ctx context.Context, args []string) error {
 		eng, err := coordengine.Open(coordengine.Config{
 			Storage: modeNorm, DataDir: strings.TrimSpace(*dataDir),
 			FsyncInterval: *fsyncInterval, DisableFsyncInterval: *fsyncInterval == 0,
+			SnapshotWALBytes: *snapshotWALBytes, SweepInterval: *sweepInterval,
 			BackupStore: backup, BackupPrefix: strings.TrimSpace(*prefix),
 			SnapshotInterval: *snapInterval, SnapshotRetentionCount: *snapRetention,
 		})
@@ -396,7 +409,7 @@ func runCoordServe(ctx context.Context, args []string) error {
 		if s3Store != nil {
 			host, _ := os.Hostname()
 			g, claimErr := storage.ClaimCoordOwner(ctx, storage.CoordOwnerConfig{
-				Blobs: s3Store, Prefix: strings.TrimSpace(*prefix), ClusterID: cid, InstanceID: host, Mode: "remote", StartHeartbeat: true,
+				Blobs: s3Store, Prefix: strings.TrimSpace(*prefix), ClusterID: cid, InstanceID: host, Mode: "remote", TTL: *ownerTTL, StartHeartbeat: true,
 				OnConflict: func(existing storage.CoordOwnerMarker) {
 					cErr := fmt.Errorf("coord serve: %w: S3 owner conflict with %s cluster=%q instance=%q",
 						storage.ErrCoordOwnerConflict, existing.Mode, existing.ClusterID, existing.InstanceID)
@@ -426,6 +439,7 @@ func runCoordServe(ctx context.Context, args []string) error {
 		Store: coordStore, RaftHandler: raftHandler, ClusterID: serverClusterID,
 		AuthToken: *authToken, ReadAuthToken: *readAuthToken,
 		TLSCertFile: *tlsCert, TLSKeyFile: *tlsKey, TLSClientCAFile: *tlsClientCA,
+		MaxBodyBytes: *maxBodyBytes, WatchHeartbeatPeriod: *watchHeartbeat,
 	})
 	if err != nil {
 		return err
@@ -472,6 +486,7 @@ func runCoordRebuildFromS3(ctx context.Context, args []string) error {
 	prefix := fs.String("prefix", envOrDefault("GRAPHDB_PREFIX", "graphdb"), "S3 prefix")
 	dryRun := fs.Bool("dry-run", false, "dry run")
 	ignoreSnaps := fs.Bool("ignore-coord-snapshots", false, "ignore coord/snapshots/*")
+	epochMargin := fs.Int64("epoch-margin", envInt64OrDefault("GRAPHDB_COORD_REBUILD_EPOCH_MARGIN", 1000), "fence epoch safety margin added during S3 rebuild")
 	s3f := bindCoordS3Flags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -485,7 +500,7 @@ func runCoordRebuildFromS3(ctx context.Context, args []string) error {
 	}
 	report, err := storage.RebuildCoordFromS3(ctx, storage.CoordRebuildOptions{
 		Blobs: s3Store, Prefix: strings.TrimSpace(*prefix), DataDir: strings.TrimSpace(*dataDir),
-		DryRun: *dryRun, IgnoreCoordSnapshots: *ignoreSnaps,
+		DryRun: *dryRun, IgnoreCoordSnapshots: *ignoreSnaps, EpochSafetyMargin: *epochMargin,
 	})
 	if err != nil {
 		return err
@@ -606,6 +621,30 @@ func envIntOrDefault(key string, fallback int) int {
 	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil {
 			return n
+		}
+	}
+	return fallback
+}
+func envInt64OrDefault(key string, fallback int64) int64 {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			return n
+		}
+	}
+	return fallback
+}
+func envUint64OrDefault(key string, fallback uint64) uint64 {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if n, err := strconv.ParseUint(raw, 10, 64); err == nil {
+			return n
+		}
+	}
+	return fallback
+}
+func envDurationOrDefault(key string, fallback time.Duration) time.Duration {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil {
+			return d
 		}
 	}
 	return fallback

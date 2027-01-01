@@ -48,7 +48,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 	}
 	defer releaseOnce()
 	var request storage.IngestRequest
-	if !decodeJSONBody(w, r, &request, maxWriteRequestBytes) {
+	if !decodeJSONBody(w, r, &request, s.maxWriteBodyBytes()) {
 		return
 	}
 	mode := "direct"

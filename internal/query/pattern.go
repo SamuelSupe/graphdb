@@ -19,7 +19,7 @@ func executePattern(g *graph.Graph, request Request, plan Plan, cursor cursorSta
 	if !complete {
 		collectionLimit = maxPathResultsForVersion(g.Version, request)
 	}
-	paths := make([]graph.Path, 0, min(collectionLimit, maxQueryLimit+1))
+	paths := make([]graph.Path, 0, min(collectionLimit, ActiveLimits().MaxLimit+1))
 	var collector *pathResultCollector
 	if complete {
 		collector = newPathResultCollectorForVersion(g.Version, request)

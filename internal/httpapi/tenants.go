@@ -19,6 +19,7 @@ type tenantRequest struct {
 	Description  string                `json:"description,omitempty"`
 	Labels       map[string]string     `json:"labels,omitempty"`
 	Metadata     map[string]any        `json:"metadata,omitempty"`
+	SchemaPreset string                `json:"schema_preset,omitempty"`
 	Config       *storage.TenantConfig `json:"config,omitempty"`
 	SourcePolicy *graph.SourcePolicy   `json:"source_policy,omitempty"`
 }
@@ -178,7 +179,7 @@ func (s *Server) createTenant(w http.ResponseWriter, r *http.Request) {
 	s.auditInfo(r.Context(), "tenant_create_started", request.TenantID, requestFields)
 	storeCtx, storeSpan := startAPIPhase(r.Context(), "store", attribute.String("graphdb.tenant", request.TenantID))
 	info, err := s.Store.CreateTenant(storeCtx, request.TenantID, storage.TenantCreateOptions{
-		Name: request.Name, Description: request.Description, Labels: request.Labels, Metadata: request.Metadata, Config: request.Config, SourcePolicy: request.SourcePolicy,
+		Name: request.Name, Description: request.Description, Labels: request.Labels, Metadata: request.Metadata, SchemaPreset: request.SchemaPreset, Config: request.Config, SourcePolicy: request.SourcePolicy,
 	})
 	endHTTPSpan(storeSpan, err)
 	if err != nil {

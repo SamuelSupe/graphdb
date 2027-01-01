@@ -37,7 +37,7 @@ func (s *Server) query(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request query.Request
-	if !decodeJSONBody(w, r, &request, maxQueryRequestBytes) {
+	if !decodeJSONBody(w, r, &request, s.maxQueryBodyBytes()) {
 		return
 	}
 	if isAPITracing(r.Context()) {
@@ -67,7 +67,7 @@ func (s *Server) queryGQL(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	request, ok := decodeGQLQueryRequest(w, r)
+	request, ok := s.decodeGQLQueryRequest(w, r)
 	if !ok {
 		return
 	}
@@ -98,7 +98,7 @@ func (s *Server) queryGQLStream(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	request, ok := decodeGQLQueryRequest(w, r)
+	request, ok := s.decodeGQLQueryRequest(w, r)
 	if !ok {
 		return
 	}
@@ -108,17 +108,17 @@ func (s *Server) queryGQLStream(w http.ResponseWriter, r *http.Request) {
 	s.executeQueryStream(w, r, tenantID, request, "POST /v1/query/gql/stream")
 }
 
-func decodeGQLQueryRequest(w http.ResponseWriter, r *http.Request) (query.Request, bool) {
+func (s *Server) decodeGQLQueryRequest(w http.ResponseWriter, r *http.Request) (query.Request, bool) {
 	contentType := strings.ToLower(r.Header.Get("Content-Type"))
 	if strings.HasPrefix(contentType, "text/plain") || strings.HasPrefix(contentType, "application/gql") {
 		_, span := startAPIPhase(r.Context(), "decode_request")
 		if span != nil {
-			span.SetAttributes(traceRequestAttributes(r, maxQueryRequestBytes)...)
+			span.SetAttributes(traceRequestAttributes(r, s.maxQueryBodyBytes())...)
 		}
 		if r.Body == nil {
 			r.Body = http.NoBody
 		}
-		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxQueryRequestBytes))
+		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.maxQueryBodyBytes()))
 		if err != nil {
 			endHTTPSpan(span, err)
 			writeDecodeError(w, r, err)
@@ -139,7 +139,7 @@ func decodeGQLQueryRequest(w http.ResponseWriter, r *http.Request) (query.Reques
 		return request, true
 	}
 	var body GQLQueryRequest
-	if !decodeJSONBody(w, r, &body, maxQueryRequestBytes) {
+	if !decodeJSONBody(w, r, &body, s.maxQueryBodyBytes()) {
 		return query.Request{}, false
 	}
 	if strings.TrimSpace(body.Query) == "" {
@@ -175,7 +175,7 @@ func (s *Server) queryStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request query.Request
-	if !decodeJSONBody(w, r, &request, maxQueryRequestBytes) {
+	if !decodeJSONBody(w, r, &request, s.maxQueryBodyBytes()) {
 		return
 	}
 	if isAPITracing(r.Context()) {
@@ -205,7 +205,7 @@ func (s *Server) executeQueryStream(w http.ResponseWriter, r *http.Request, tena
 		return
 	}
 	defer release()
-	stream := queryStreamWriter{w: w}
+	stream := queryStreamWriter{w: w, lifetime: s.streamLifetime()}
 	defer stream.release()
 	target, err := s.readTarget(r, tenantID, queryReadFreshness(request))
 	var response query.Response
@@ -316,6 +316,7 @@ func (s *Server) tryLazyQueryStreamAdmitted(stream *queryStreamWriter, r *http.R
 
 type queryStreamWriter struct {
 	w           http.ResponseWriter
+	lifetime    time.Duration
 	encoder     *json.Encoder
 	flusher     *streamFlusher
 	started     bool
@@ -328,7 +329,7 @@ func (s *queryStreamWriter) write(ctx context.Context, item any) error {
 	}
 	if !s.started {
 		s.w.Header().Set("Content-Type", "application/x-ndjson")
-		s.flusher = newBufferedStreamFlusher(s.w)
+		s.flusher = newBufferedStreamFlusherWithLifetime(s.w, s.lifetime)
 		s.encoder = json.NewEncoder(s.flusher.writer())
 		s.started = true
 	}
@@ -423,20 +424,35 @@ type streamFlusher struct {
 }
 
 func newStreamFlusher(w http.ResponseWriter) *streamFlusher {
+	return newStreamFlusherWithLifetime(w, streamMaxLifetime)
+}
+
+func newStreamFlusherWithLifetime(w http.ResponseWriter, lifetime time.Duration) *streamFlusher {
+	if lifetime <= 0 {
+		lifetime = streamMaxLifetime
+	}
 	return &streamFlusher{
 		w:          w,
 		controller: http.NewResponseController(w),
-		streamEnd:  time.Now().Add(streamMaxLifetime),
+		streamEnd:  time.Now().Add(lifetime),
 		pending:    streamFlushEvery - 1,
 	}
 }
 
 func newBufferedStreamFlusher(w http.ResponseWriter) *streamFlusher {
+	return newBufferedStreamFlusherWithLifetime(w, streamMaxLifetime)
+}
+
+func newBufferedStreamFlusherWithLifetime(w http.ResponseWriter, lifetime time.Duration) *streamFlusher {
 	bw := streamBufWriterPool.Get().(*bufio.Writer)
 	bw.Reset(w)
-	f := newStreamFlusher(w)
+	f := newStreamFlusherWithLifetime(w, lifetime)
 	f.buf = bw
 	return f
+}
+
+func (s *Server) newBufferedStreamFlusher(w http.ResponseWriter) *streamFlusher {
+	return newBufferedStreamFlusherWithLifetime(w, s.streamLifetime())
 }
 
 func (f *streamFlusher) writer() io.Writer {
@@ -550,7 +566,7 @@ func (s *Server) saveQueryTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 	var saved storage.SavedQuery
-	if !decodeJSONBody(w, r, &saved, maxQueryRequestBytes) {
+	if !decodeJSONBody(w, r, &saved, s.maxQueryBodyBytes()) {
 		return
 	}
 	saved, err := s.Store.SaveQuery(r.Context(), tenantID, saved)

@@ -482,7 +482,7 @@ type streamIndexedSnapshotDone struct {
 
 func (s *Server) streamSnapshotRefs(w http.ResponseWriter, r *http.Request, tenantID string, catalog storage.ShardedSnapshotCatalog) {
 	w.Header().Set("Content-Type", "application/x-ndjson")
-	flusher := newBufferedStreamFlusher(w)
+	flusher := s.newBufferedStreamFlusher(w)
 	defer flusher.release()
 	defer flusher.clearDeadline()
 	encoder := json.NewEncoder(flusher.writer())
@@ -504,7 +504,7 @@ func (s *Server) streamSnapshotRefs(w http.ResponseWriter, r *http.Request, tena
 
 func (s *Server) streamIndexedSnapshot(w http.ResponseWriter, r *http.Request, tenantID string, catalog storage.IndexCatalog, schemaGraph *graph.Graph) {
 	w.Header().Set("Content-Type", "application/x-ndjson")
-	flusher := newBufferedStreamFlusher(w)
+	flusher := s.newBufferedStreamFlusher(w)
 	defer flusher.release()
 	defer flusher.clearDeadline()
 	encoder := json.NewEncoder(flusher.writer())

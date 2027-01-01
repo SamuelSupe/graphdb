@@ -88,7 +88,7 @@ func ConsumeIndexScanCost(ctx context.Context, cost int) error {
 
 func normalizedCostLimit(limit int) int {
 	if limit <= 0 {
-		return defaultQueryCostLimit
+		return ActiveLimits().DefaultCostLimit
 	}
 	return limit
 }

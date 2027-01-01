@@ -20,6 +20,11 @@ func neighborsForBudget(g *graph.Graph, entityID string, request Request, budget
 	var err error
 	if request.DirectionStrategy == "impact" {
 		neighbors, err = g.FilteredNeighbors(entityID, "both", relationTypeSet(request), request.Path.NodeKinds, true, charge)
+	} else if resolver, custom := resolveDirectionStrategy(request.DirectionStrategy); custom {
+		neighbors, err = g.FilteredNeighbors(entityID, "both", relationTypeSet(request), request.Path.NodeKinds, false, charge)
+		if err == nil {
+			neighbors = filterNeighborsByDirectionStrategy(g, neighbors, resolver)
+		}
 	} else {
 		neighbors, err = g.FilteredNeighbors(entityID, request.Direction, relationTypeSet(request), request.Path.NodeKinds, false, charge)
 	}
@@ -68,12 +73,16 @@ func visitNeighborsForBudget(
 	}
 	dir := request.Direction
 	impact := request.DirectionStrategy == "impact"
-	if impact {
+	customResolver, hasCustomStrategy := resolveDirectionStrategy(request.DirectionStrategy)
+	if impact || hasCustomStrategy {
 		dir = "both"
 	}
 	checkEdges := len(request.EdgeWhere) > 0 || request.EdgeWhereExpr != nil
 	checkPred := budget != nil && budget.entityPredicate != nil
 	return g.VisitFilteredNeighborsBorrowed(entityID, dir, allowed, request.Path.NodeKinds, impact, charge, func(entity graph.Entity, edge graph.Edge, direction string) (bool, error) {
+		if hasCustomStrategy && !impact && !directionStrategyAllowsEdge(g, edge.Type, direction, customResolver) {
+			return true, nil
+		}
 		if checkEdges && !requestEdgeMatches(request, edge) {
 			return true, nil
 		}

@@ -1026,8 +1026,10 @@ func FindImmutableBlockCache(objects ObjectStore) *ImmutableBlockCache {
 			if typed.Cache != nil {
 				return typed.Cache
 			}
-		case *S3Store:
-			return typed.blockCache
+		case BlockCacheProvider:
+			if cache := typed.BlockCache(); cache != nil {
+				return cache
+			}
 		}
 		u, ok := objects.(objectStoreUnwrapper)
 		if !ok {

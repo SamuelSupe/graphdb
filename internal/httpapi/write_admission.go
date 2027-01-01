@@ -65,6 +65,7 @@ func (a *WriteAdmission) acquireFor(ctx context.Context, tenantID string, queueT
 	a.waiting.Add(1)
 	defer a.waiting.Add(-1)
 	waitCtx, cancel := withWriteQueueTimeout(ctx, queueTimeout)
+	defer cancel()
 	pool := &a.slotAdmission
 	if walPressure != nil && a.wal != nil {
 		pool = a.wal
@@ -72,7 +73,6 @@ func (a *WriteAdmission) acquireFor(ctx context.Context, tenantID string, queueT
 	tenant := pool.retainTenant(tenantID)
 	if err := a.acquireSlotBlocking(ctx, waitCtx, tenantSlot(tenant)); err != nil {
 		pool.releaseTenant(tenantID, tenant)
-		cancel()
 		return writeAdmissionLease{}, time.Since(start), err
 	}
 	// Only a bounded set of requests samples pressure ahead of the global
@@ -90,7 +90,6 @@ func (a *WriteAdmission) acquireFor(ctx context.Context, tenantID string, queueT
 		if err := tenant.window.Acquire(waitCtx, weight); err != nil {
 			releaseSlot(tenant.slot)
 			pool.releaseTenant(tenantID, tenant)
-			cancel()
 			if ctx.Err() == nil {
 				err = errWriteAdmissionQueueTimeout
 			}
@@ -106,7 +105,6 @@ func (a *WriteAdmission) acquireFor(ctx context.Context, tenantID string, queueT
 		releaseWindow()
 		releaseSlot(tenantSlot(tenant))
 		pool.releaseTenant(tenantID, tenant)
-		cancel()
 		return writeAdmissionLease{}, time.Since(start), err
 	}
 	a.active.Add(1)
@@ -142,7 +140,6 @@ func (a *WriteAdmission) acquireFor(ctx context.Context, tenantID string, queueT
 			releaseSlot(tenant.finishing)
 		}
 		pool.releaseTenant(tenantID, tenant)
-		cancel()
 	})
 	return writeAdmissionLease{release: release, releaseTenant: releaseTenant}, time.Since(start), nil
 }

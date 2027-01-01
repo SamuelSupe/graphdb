@@ -258,3 +258,18 @@ test('3.0 overview and cluster pages render cloud-native object_store & coordina
   assert.match(html, /cloud-native-object-storage/);
   assert.doesNotMatch(html, /data-action="(raft-|router-|register|assign|move)/);
 });
+
+test('tenant list escapes total count markup', async () => {
+  const { tenantsPage } = await import('./static/tenants.js');
+  let rendered = '';
+  const ctx = {
+    valid: () => true,
+    root: { querySelector: () => ({}) },
+    html: value => { rendered = value; },
+    refresh: async () => {},
+    get: async () => ({ tenants: [], total: '<img src=x onerror=alert(1)>', next_cursor: '' }),
+  };
+  await tenantsPage(ctx);
+  assert.doesNotMatch(rendered, /<img src=x/);
+  assert.match(rendered, /&lt;img src=x onerror=alert\(1\)&gt;/);
+});

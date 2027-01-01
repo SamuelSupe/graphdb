@@ -3,6 +3,10 @@ package parquetio
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -11,27 +15,23 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 )
 
+type writerPropsBundle struct {
+	codec           compress.Compression
+	dictionary      bool
+	compactCodec    compress.Compression
+	compactLevel    int
+	metadata        *parquet.WriterProperties
+	data            *parquet.WriterProperties
+	noStats         *parquet.WriterProperties
+	compactNoStats  *parquet.WriterProperties
+	compactManifest *parquet.WriterProperties
+	compactPage     *parquet.WriterProperties
+	compactPageTime *parquet.WriterProperties
+}
+
 var (
-	defaultMetadataWriterProps = parquet.NewWriterProperties(
-		parquet.WithCompression(compress.Codecs.Snappy),
-		parquet.WithDictionaryDefault(false),
-		parquet.WithAllocator(PooledAllocator()),
-	)
-	defaultDataWriterProps = parquet.NewWriterProperties(
-		parquet.WithCompression(compress.Codecs.Snappy),
-		parquet.WithDictionaryDefault(false),
-		parquet.WithAllocator(PooledAllocator()),
-	)
-	compactNoStatsWriterProps     = newCompactWriterProperties(parquet.WithStats(false))
-	compactManifestProps          = newCompactWriterProperties(parquet.WithStats(false), parquet.WithCompressionLevelFor("segment_content_hash", 3))
-	compactPageProps              = newCompactPageProperties(false)
-	compactPageTimeProps          = newCompactPageProperties(true)
-	defaultNoStatsDataWriterProps = parquet.NewWriterProperties(
-		parquet.WithCompression(compress.Codecs.Snappy),
-		parquet.WithDictionaryDefault(false),
-		parquet.WithStats(false),
-		parquet.WithAllocator(PooledAllocator()),
-	)
+	configureWriterMu         sync.Mutex
+	activeWriterProps         atomic.Pointer[writerPropsBundle]
 	primitiveArrowWriterProps = pqarrow.NewArrowWriterProperties(pqarrow.WithAllocator(PooledAllocator()))
 	defaultArrowWriterProps   = pqarrow.NewArrowWriterProperties(
 		pqarrow.WithStoreSchema(),
@@ -39,21 +39,74 @@ var (
 	)
 )
 
-func newCompactWriterProperties(extra ...parquet.WriterProperty) *parquet.WriterProperties {
+func init() {
+	b := buildWriterPropsBundle(compress.Codecs.Snappy, false, compress.Codecs.Zstd, 1)
+	activeWriterProps.Store(&b)
+}
+
+func parseCompressionCodec(compression string, fallback compress.Compression) (compress.Compression, error) {
+	switch strings.ToLower(strings.TrimSpace(compression)) {
+	case "":
+		return fallback, nil
+	case "snappy":
+		return compress.Codecs.Snappy, nil
+	case "zstd":
+		return compress.Codecs.Zstd, nil
+	case "gzip":
+		return compress.Codecs.Gzip, nil
+	case "none", "uncompressed":
+		return compress.Codecs.Uncompressed, nil
+	default:
+		return 0, fmt.Errorf("unsupported parquet compression %q (want snappy, zstd, gzip, or none)", compression)
+	}
+}
+
+func buildWriterPropsBundle(codec compress.Compression, dictionary bool, compactCodec compress.Compression, compactLevel int) writerPropsBundle {
+	manifestExtra := []parquet.WriterProperty{parquet.WithStats(false)}
+	if compactCodec == compress.Codecs.Zstd {
+		manifestExtra = append(manifestExtra, parquet.WithCompressionLevelFor("segment_content_hash", max(compactLevel, 3)))
+	}
+	return writerPropsBundle{
+		codec:        codec,
+		dictionary:   dictionary,
+		compactCodec: compactCodec,
+		compactLevel: compactLevel,
+		metadata: parquet.NewWriterProperties(
+			parquet.WithCompression(codec),
+			parquet.WithDictionaryDefault(dictionary),
+			parquet.WithAllocator(PooledAllocator()),
+		),
+		data: parquet.NewWriterProperties(
+			parquet.WithCompression(codec),
+			parquet.WithDictionaryDefault(dictionary),
+			parquet.WithAllocator(PooledAllocator()),
+		),
+		noStats: parquet.NewWriterProperties(
+			parquet.WithCompression(codec),
+			parquet.WithDictionaryDefault(dictionary),
+			parquet.WithStats(false),
+			parquet.WithAllocator(PooledAllocator()),
+		),
+		compactNoStats:  newCompactWriterPropertiesWith(compactCodec, compactLevel, parquet.WithStats(false)),
+		compactManifest: newCompactWriterPropertiesWith(compactCodec, compactLevel, manifestExtra...),
+		compactPage:     newCompactPagePropertiesWith(compactCodec, compactLevel, false),
+		compactPageTime: newCompactPagePropertiesWith(compactCodec, compactLevel, true),
+	}
+}
+
+func newCompactWriterPropertiesWith(codec compress.Compression, level int, extra ...parquet.WriterProperty) *parquet.WriterProperties {
 	base := []parquet.WriterProperty{
-		parquet.WithCompression(compress.Codecs.Zstd),
-		parquet.WithCompressionLevel(1),
+		parquet.WithCompression(codec),
 		parquet.WithDictionaryDefault(false),
 		parquet.WithAllocator(PooledAllocator()),
+	}
+	if level > 0 && (codec == compress.Codecs.Zstd || codec == compress.Codecs.Gzip) {
+		base = append(base, parquet.WithCompressionLevel(level))
 	}
 	return parquet.NewWriterProperties(append(base, extra...)...)
 }
 
-// CompactManifestProperties spends extra compression effort only on the
-// long column of hexadecimal segment digests in a growing manifest.
-func CompactManifestProperties() *parquet.WriterProperties { return compactManifestProps }
-
-func newCompactPageProperties(dictionary bool) *parquet.WriterProperties {
+func newCompactPagePropertiesWith(codec compress.Compression, level int, dictionary bool) *parquet.WriterProperties {
 	opts := []parquet.WriterProperty{
 		parquet.WithDataPageVersion(parquet.DataPageV2),
 		parquet.WithStats(false),
@@ -78,28 +131,79 @@ func newCompactPageProperties(dictionary bool) *parquet.WriterProperties {
 			opts = append(opts, parquet.WithDictionaryFor(name, true))
 		}
 	}
-	return newCompactWriterProperties(opts...)
+	return newCompactWriterPropertiesWith(codec, level, opts...)
+}
+
+// ConfigureWriter configures Parquet compression ("snappy", "zstd", "gzip",
+// or "none") and dictionary encoding for subsequently written Parquet objects.
+// Existing objects remain readable regardless of write settings.
+func ConfigureWriter(compression string, dictionary bool) error {
+	codec, err := parseCompressionCodec(compression, compress.Codecs.Snappy)
+	if err != nil {
+		return err
+	}
+	configureWriterMu.Lock()
+	defer configureWriterMu.Unlock()
+	cur := activeWriterProps.Load()
+	b := buildWriterPropsBundle(codec, dictionary, cur.compactCodec, cur.compactLevel)
+	activeWriterProps.Store(&b)
+	return nil
+}
+
+// ConfigureCompactWriter configures compression ("zstd", "snappy", "gzip", or
+// "none") and optional compression level for compact Parquet pages and
+// manifests. Level <= 0 defaults to 1.
+func ConfigureCompactWriter(compression string, level int) error {
+	codec, err := parseCompressionCodec(compression, compress.Codecs.Zstd)
+	if err != nil {
+		return err
+	}
+	if level < 0 {
+		return fmt.Errorf("parquet compact compression level must be >= 0")
+	}
+	if level == 0 {
+		level = 1
+	}
+	configureWriterMu.Lock()
+	defer configureWriterMu.Unlock()
+	cur := activeWriterProps.Load()
+	b := buildWriterPropsBundle(cur.codec, cur.dictionary, codec, level)
+	activeWriterProps.Store(&b)
+	return nil
+}
+
+// DefaultMetadataWriterProperties returns cached writer properties for
+// small control/metadata Parquet tables.
+func DefaultMetadataWriterProperties() *parquet.WriterProperties {
+	return activeWriterProps.Load().metadata
+}
+
+// CompactManifestProperties spends extra compression effort only on the
+// long column of hexadecimal segment digests in a growing manifest.
+func CompactManifestProperties() *parquet.WriterProperties {
+	return activeWriterProps.Load().compactManifest
 }
 
 // CompactPageProperties keeps tiny pages free of dictionary headers.
 func CompactPageProperties(rows int64) *parquet.WriterProperties {
+	b := activeWriterProps.Load()
 	if rows < 512 {
-		return compactPageProps
+		return b.compactPage
 	}
-	return compactPageTimeProps
+	return b.compactPageTime
 }
 
 // CompactNoStatsWriterProperties is for primitive tables that are always
 // decoded in full. Keep the serialized Arrow schema for tables carrying
 // metadata such as per-commit fingerprints required by older readers.
 func CompactNoStatsWriterProperties() *parquet.WriterProperties {
-	return compactNoStatsWriterProps
+	return activeWriterProps.Load().compactNoStats
 }
 
-// NoStatsDataWriterProperties returns cached Snappy writer properties with
-// column statistics and dictionaries disabled.
+// NoStatsDataWriterProperties returns cached writer properties with
+// column statistics disabled.
 func NoStatsDataWriterProperties() *parquet.WriterProperties {
-	return defaultNoStatsDataWriterProps
+	return activeWriterProps.Load().noStats
 }
 
 // PrimitiveArrowWriterProperties omits the redundant serialized Arrow
@@ -115,13 +219,14 @@ func DefaultArrowWriterProperties() pqarrow.ArrowWriterProperties {
 }
 
 func DataWriterProperties(schema *arrow.Schema, extra ...parquet.WriterProperty) *parquet.WriterProperties {
+	b := activeWriterProps.Load()
 	if len(extra) == 0 {
-		return defaultDataWriterProps
+		return b.data
 	}
 	options := make([]parquet.WriterProperty, 0, 3+len(extra))
 	options = append(options,
-		parquet.WithCompression(compress.Codecs.Snappy),
-		parquet.WithDictionaryDefault(false),
+		parquet.WithCompression(b.codec),
+		parquet.WithDictionaryDefault(b.dictionary),
 		parquet.WithAllocator(PooledAllocator()),
 	)
 	return parquet.NewWriterProperties(append(options, extra...)...)
@@ -137,7 +242,7 @@ func MetadataRowGroupRows(rows int64) int64 {
 }
 
 // WriteRecordTable builds a single-batch Arrow table using fill and writes it
-// as a Parquet buffer. Nil properties select the usual Snappy encoding.
+// as a Parquet buffer. Nil properties select the configured metadata encoding.
 func WriteRecordTable(
 	ctx context.Context,
 	schema *arrow.Schema,
@@ -164,13 +269,14 @@ func WriteRecordTable(
 	} else if rowGroupSize < 1 {
 		rowGroupSize = 1
 	}
+	b := activeWriterProps.Load()
 	if writerProps == nil {
-		writerProps = defaultMetadataWriterProps
+		writerProps = b.metadata
 	}
 	var buf bytes.Buffer
 	buf.Grow(4096)
 	arrowProps := defaultArrowWriterProps
-	if (writerProps == compactNoStatsWriterProps || writerProps == compactManifestProps) && schema.Metadata().Len() == 0 {
+	if (writerProps == b.compactNoStats || writerProps == b.compactManifest) && schema.Metadata().Len() == 0 {
 		arrowProps = primitiveArrowWriterProps
 	}
 	if err := pqarrow.WriteTable(table, &buf, rowGroupSize, writerProps, arrowProps); err != nil {

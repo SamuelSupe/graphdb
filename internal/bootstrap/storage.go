@@ -18,7 +18,10 @@ import (
 	"github.com/SamuelSupe/graphdb/v3/internal/coord"
 	coordengine "github.com/SamuelSupe/graphdb/v3/internal/coord/engine"
 	coordrpc "github.com/SamuelSupe/graphdb/v3/internal/coord/rpc"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
+	"github.com/SamuelSupe/graphdb/v3/internal/query"
 	"github.com/SamuelSupe/graphdb/v3/internal/storage"
+	"github.com/SamuelSupe/graphdb/v3/internal/storage/parquetio"
 )
 
 type StorageRuntime struct {
@@ -57,6 +60,34 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 	if err := cfg.ValidateCoordination(); err != nil {
 		return nil, err
 	}
+	if cfg.DefaultSchemaPreset != "" {
+		if err := graph.ConfigureDefaultSchemaPreset(graph.SchemaPreset(cfg.DefaultSchemaPreset)); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.AllowBangOverrideSet || cfg.AllowBangOverride {
+		graph.ConfigureAllowBangOverride(cfg.AllowBangOverride)
+	}
+	if cfg.GraphReadCacheMaxBytes > 0 {
+		graph.ConfigureReadOrderCacheMaxBytes(cfg.GraphReadCacheMaxBytes)
+	}
+	if err := query.ConfigureLimits(cfg.QueryLimits); err != nil {
+		return nil, err
+	}
+	if cfg.ParquetCompression != "" || cfg.ParquetDictionary {
+		if err := parquetio.ConfigureWriter(cfg.ParquetCompression, cfg.ParquetDictionary); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.ParquetCompactCompression != "" || cfg.ParquetCompactLevel > 0 {
+		if err := parquetio.ConfigureCompactWriter(cfg.ParquetCompactCompression, cfg.ParquetCompactLevel); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.IngestWALMaxPayloadBytes > 0 {
+		storage.ConfigureIngestWALMaxPayloadBytes(int(cfg.IngestWALMaxPayloadBytes))
+	}
+	storage.ConfigureTempDir(cfg.TempDir)
 	storeKind := strings.ToLower(strings.TrimSpace(cfg.StoreKind))
 	if storeKind == "" {
 		storeKind = "s3"
@@ -138,6 +169,7 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 				ClusterID:      storage.S3CASCoordClusterID,
 				InstanceID:     readerID(cfg),
 				Mode:           "s3cas",
+				TTL:            cfg.CoordOwnerTTL,
 				StartHeartbeat: true,
 			})
 			if err != nil {
@@ -202,6 +234,7 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 				ClusterID:      clusterID,
 				InstanceID:     readerID(cfg),
 				Mode:           "embedded",
+				TTL:            cfg.CoordOwnerTTL,
 				StartHeartbeat: serve,
 				OnConflict: func(existing storage.CoordOwnerMarker) {
 					ownerConflicted.Store(true)
@@ -217,9 +250,13 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 			ownerClaimed.Store(true)
 		}
 		coordObjStore, err = storage.NewCoordinatedObjectStore(storage.CoordinatedStoreConfig{
-			Blobs:  rawBlobs,
-			Coord:  coordStore,
-			Prefix: cfg.Prefix,
+			Blobs:              rawBlobs,
+			Coord:              coordStore,
+			Prefix:             cfg.Prefix,
+			BlobThresholdBytes: cfg.CoordBlobThresholdBytes,
+			ArchiveWorkers:     cfg.CoordArchiverWorkers,
+			ArchiveMaxQueue:    cfg.CoordArchiverMaxQueue,
+			ArchiveMaxAttempts: cfg.CoordArchiverMaxAttempts,
 		})
 		if err != nil {
 			_ = coordStore.Close()
@@ -268,6 +305,7 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 					ClusterID:      remoteClusterID,
 					InstanceID:     readerID(cfg),
 					Mode:           "remote",
+					TTL:            cfg.CoordOwnerTTL,
 					StartHeartbeat: serve,
 					OnConflict: func(storage.CoordOwnerMarker) {
 						_ = coordStore.Close()
@@ -281,9 +319,13 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 			}
 		}
 		coordObjStore, err = storage.NewCoordinatedObjectStore(storage.CoordinatedStoreConfig{
-			Blobs:  rawBlobs,
-			Coord:  coordStore,
-			Prefix: cfg.Prefix,
+			Blobs:              rawBlobs,
+			Coord:              coordStore,
+			Prefix:             cfg.Prefix,
+			BlobThresholdBytes: cfg.CoordBlobThresholdBytes,
+			ArchiveWorkers:     cfg.CoordArchiverWorkers,
+			ArchiveMaxQueue:    cfg.CoordArchiverMaxQueue,
+			ArchiveMaxAttempts: cfg.CoordArchiverMaxAttempts,
 		})
 		if err != nil {
 			_ = coordStore.Close()
@@ -351,6 +393,8 @@ func newStorageRuntime(ctx context.Context, cfg config.Config, serve, mutate boo
 		UseEntityRecordsForRead:       cfg.IndexEntityRecords,
 		EntityPagePackMaxBytes:        cfg.EntityPagePackMaxBytes,
 		MaterializeCollectorStatus:    cfg.IngestCollectorStatusMaterialized,
+		GovernanceMode:                cfg.GovernanceMode,
+		StrictContentHash:             cfg.StrictContentHash,
 		Backpressure:                  pressure,
 
 		IndexObjectCache: storage.IndexObjectCacheConfig{

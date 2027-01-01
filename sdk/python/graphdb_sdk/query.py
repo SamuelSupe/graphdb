@@ -7,13 +7,24 @@ class QueryMixin:
     def query(self, body: dict) -> dict:
         return self._json("POST", "/v1/query", body=body)
 
-    def graphql(self, document: str, variables: dict | None = None, operation_name: str = "") -> dict:
+    def graphql(
+        self,
+        document: str,
+        variables: dict | None = None,
+        operation_name: str = "",
+        schema: str | None = None,
+    ) -> dict:
         body = {"query": document}
         if variables is not None:
             body["variables"] = variables
         if operation_name:
             body["operationName"] = operation_name
-        return self._json("POST", "/v1/query/graphql", body=body)
+        query = {"schema": schema} if schema else None
+        return self._json("POST", "/v1/query/graphql", query=query, body=body)
+
+    def graphql_schema(self) -> str:
+        with self._open("GET", "/v1/query/graphql/schema", "", None, None, {"Accept": "text/plain"}) as response:
+            return response.read().decode("utf-8")
 
     def gql(self, text: str) -> dict:
         """Execute the legacy FIND/MATCH text DSL. This is not GraphQL."""

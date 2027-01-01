@@ -809,7 +809,7 @@ func (s *TenantStore) resolveProtectedShardedSnapshotStateLocked(
 		complete := false
 		if after == "" && checkpoint.options.remoteCandidates {
 			limit = gcSnapshotFirstPage
-			if store := underlyingS3Store(s.Objects); store != nil && !store.delimiterUnsupported.Load() && s.coordStore() == nil {
+			if ResolveStoreCapabilities(s.Objects).DelimiterListing {
 				page, complete, err = snapshotAnchorPage(ctx, s.Objects, prefix)
 				if err != nil {
 					return nil, 0, err
@@ -1019,7 +1019,7 @@ func (s *TenantStore) deleteShardedSnapshotVersionObjectsLocked(ctx context.Cont
 	// operation, strictly after every eligible child has been handled.
 	keys := make([]string, 0, len(objects))
 	width := 128
-	if store := underlyingS3Store(s.Objects); store != nil && store.deleteBatchUnsupported.Load() {
+	if !ResolveStoreCapabilities(s.Objects).BatchDelete {
 		width = 1
 	}
 	for len(objects) != 0 {

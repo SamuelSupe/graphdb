@@ -27,6 +27,10 @@ type Config struct {
 	Bucket, Prefix, Endpoint, Region           string
 	AccessKeyID, SecretAccessKey, SessionToken string
 	PathStyle                                  bool
+	PartSize                                   int64
+	Concurrency                                int
+	CleanupTimeout                             time.Duration
+	HTTPTimeout                                time.Duration
 }
 
 func (c Config) Validate() error {
@@ -65,6 +69,9 @@ func (c Config) Validate() error {
 type Repository struct {
 	client         *s3.Client
 	bucket, prefix string
+	partSize       int64
+	concurrency    int
+	cleanupTimeout time.Duration
 	mu             sync.Mutex
 	readers        map[string]int
 }
@@ -89,6 +96,10 @@ func New(ctx context.Context, c Config) (*Repository, error) {
 	if c.Bucket == "" {
 		return nil, nil
 	}
+	httpTimeout := c.HTTPTimeout
+	if httpTimeout <= 0 {
+		httpTimeout = 60 * time.Second
+	}
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
@@ -101,7 +112,7 @@ func New(ctx context.Context, c Config) (*Repository, error) {
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ExpectContinueTimeout: 2 * time.Second,
-		ResponseHeaderTimeout: 60 * time.Second,
+		ResponseHeaderTimeout: httpTimeout,
 	}
 	opts := []func(*awsconfig.LoadOptions) error{
 		awsconfig.WithHTTPClient(&http.Client{Transport: transport}),
@@ -129,7 +140,14 @@ func New(ctx context.Context, c Config) (*Repository, error) {
 		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
 	})
-	return &Repository{client: client, bucket: c.Bucket, prefix: c.Prefix}, nil
+	return &Repository{
+		client:         client,
+		bucket:         c.Bucket,
+		prefix:         c.Prefix,
+		partSize:       c.PartSize,
+		concurrency:    c.Concurrency,
+		cleanupTimeout: c.CleanupTimeout,
+	}, nil
 }
 
 func isAPIError(err error, codes ...string) bool {

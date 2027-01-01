@@ -342,7 +342,7 @@ func (s *TenantStore) RunGC(ctx context.Context, tenantID string, options GCOpti
 		}
 		next := batch.Checkpoint.NextCursor
 		if next == "" || (!s.gcCursorAdvanced(tenantID, options.CheckpointCursor, next) && batch.Checkpoint.Deleted+batch.Checkpoint.Planned == 0) {
-			return report, fmt.Errorf("gc checkpoint did not advance from %q", options.CheckpointCursor)
+			return report, fmt.Errorf("%w: from %q", ErrGCCheckpointStuck, options.CheckpointCursor)
 		}
 		if options.RunBudget > 0 && time.Since(started) >= options.RunBudget {
 			sort.Strings(report.DeletedKeys)

@@ -49,6 +49,7 @@ const (
 	tenantMetadataRowLabel          = "label"
 	tenantMetadataRowValue          = "value"
 	tenantMetadataRowInitialization = "initialization"
+	tenantMetadataRowSchemaPreset   = "schema_preset"
 )
 
 const (
@@ -520,6 +521,12 @@ func tenantMetadataEntries(metadata TenantMetadata) ([]tenantMetadataEntry, erro
 			ValueKind: tenantMetadataKindString, StringValue: metadata.InitializationHash,
 		})
 	}
+	if metadata.SchemaPreset != "" {
+		entries = append(entries, tenantMetadataEntry{
+			RowKind: tenantMetadataRowSchemaPreset, Key: "schema_preset",
+			ValueKind: tenantMetadataKindString, StringValue: metadata.SchemaPreset,
+		})
+	}
 	labelKeys := make([]string, 0, len(metadata.Labels))
 	for key := range metadata.Labels {
 		labelKeys = append(labelKeys, key)
@@ -591,6 +598,11 @@ func applyTenantMetadataEntry(metadata *TenantMetadata, entry tenantMetadataEntr
 		}
 		metadata.InitializationOperation = entry.Key
 		metadata.InitializationHash = entry.StringValue
+	case tenantMetadataRowSchemaPreset:
+		if metadata.SchemaPreset != "" || entry.StringValue == "" {
+			return fmt.Errorf("invalid tenant schema preset metadata")
+		}
+		metadata.SchemaPreset = entry.StringValue
 	case tenantMetadataRowLabel:
 		if len(metadata.Labels) != entry.Ordinal {
 			return fmt.Errorf("tenant metadata label ordinal mismatch")

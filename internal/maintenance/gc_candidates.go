@@ -226,10 +226,11 @@ func (s *Runner) runIndexCandidateGCTenant(ctx context.Context, tenant string) (
 		return storage.IndexCandidateGCReport{}, err, ""
 	}
 	defer release()
+	gc := s.gcConfig()
 	report, err = s.Store.RunIndexCandidateGC(ctx, tenant, storage.GCOptions{
 		CleanupIndexOrphans: true,
-		MaxDeletes:          maintenanceIndexCandidateGCMaxDeletes,
-		MaxDuration:         maintenanceGCRunBudget,
+		MaxDeletes:          gc.CandidateMaxDeletes,
+		MaxDuration:         gc.CandidateMaxDuration,
 	})
 	if err == nil && report.IndexCleanupSkippedReason == "disabled" {
 		return report, nil, "disabled"

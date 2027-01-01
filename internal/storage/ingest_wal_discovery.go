@@ -40,18 +40,18 @@ func scanWALWriterPrefixes(ctx context.Context, objects ObjectStore, prefix stri
 				supported = true
 				return nil
 			}
-			store, ok := inner.(*S3Store)
+			lister, ok := inner.(LevelLister)
 			if !ok {
 				return nil
 			}
-			level, ok, err := store.listLevel(ctx, prefix, token)
+			level, ok, err := lister.ListLevel(ctx, prefix, token)
 			if err != nil || !ok {
 				return err
 			}
-			for _, dir := range level.dirs {
+			for _, dir := range level.Dirs {
 				page = append(page, ObjectInfo{Key: dir + ingestWALLeaseObject})
 			}
-			next = level.next
+			next = level.Next
 			supported = true
 			return nil
 		})

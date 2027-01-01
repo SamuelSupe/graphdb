@@ -45,20 +45,23 @@ type BlobBackupInfo struct {
 }
 
 type Config struct {
-	Storage                string
-	DataDir                string
-	FsyncInterval          time.Duration
-	DisableFsyncInterval   bool
-	DisableBackgroundLoop  bool
-	DisableS3AutoLifecycle bool // skip S3 auto-restore in Open and auto-backup in Close (managed by Raft leader)
-	SnapshotWALBytes       int64
-	SweepInterval          time.Duration
-	BackupStore            BlobBackupStore
-	BackupPrefix           string
-	SnapshotInterval       time.Duration
-	SnapshotRetentionCount int
-	Clock                  func() time.Time
-	Logger                 func(event string, fields map[string]any)
+	Storage                      string
+	DataDir                      string
+	FsyncInterval                time.Duration
+	DisableFsyncInterval         bool
+	DisableBackgroundLoop        bool
+	DisableS3AutoLifecycle       bool // skip S3 auto-restore in Open and auto-backup in Close (managed by Raft leader)
+	SnapshotWALBytes             int64
+	SweepInterval                time.Duration
+	WatchRingSize                int
+	WatchChannelBuffer           int
+	MaxSnapshotDecompressedBytes int64
+	BackupStore                  BlobBackupStore
+	BackupPrefix                 string
+	SnapshotInterval             time.Duration
+	SnapshotRetentionCount       int
+	Clock                        func() time.Time
+	Logger                       func(event string, fields map[string]any)
 }
 
 type watchSubscriber struct {
@@ -142,7 +145,7 @@ type Engine struct {
 	keysDirty         bool
 	leases            map[string]coord.Lease
 	maxEpochs         map[string]int64
-	watchRing         [watchRingSize]coord.WatchEvent
+	watchRing         []coord.WatchEvent
 	watchHead         int
 	watchCount        int
 	watchCompactedRev uint64
@@ -183,6 +186,15 @@ func Open(cfg Config) (*Engine, error) {
 	if cfg.SweepInterval <= 0 {
 		cfg.SweepInterval = defaultSweepInterval
 	}
+	if cfg.WatchRingSize <= 0 {
+		cfg.WatchRingSize = watchRingSize
+	}
+	if cfg.WatchChannelBuffer <= 0 {
+		cfg.WatchChannelBuffer = defaultWatchChannelBuffer
+	}
+	if cfg.MaxSnapshotDecompressedBytes <= 0 {
+		cfg.MaxSnapshotDecompressedBytes = maxSnapshotDecompressedBytes
+	}
 	if cfg.Clock == nil {
 		cfg.Clock = func() time.Time { return time.Now().UTC() }
 	}
@@ -190,7 +202,8 @@ func Open(cfg Config) (*Engine, error) {
 		cfg: cfg, now: cfg.Clock,
 		byKey: map[string]coord.Entry{}, ephemeral: map[string]coord.Entry{},
 		leases: map[string]coord.Lease{}, maxEpochs: map[string]int64{},
-		watchers: map[uint64]*watchSubscriber{}, inboxCh: make(chan struct{}, 1),
+		watchRing: make([]coord.WatchEvent, cfg.WatchRingSize),
+		watchers:  map[uint64]*watchSubscriber{}, inboxCh: make(chan struct{}, 1),
 	}
 	if mode == StorageLocal {
 		if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
@@ -1092,7 +1105,7 @@ func (e *Engine) Watch(ctx context.Context, prefix string, sinceRevision uint64)
 		prefix:     prefix,
 		leaderOnly: !coord.AllowFollowerWatchFromContext(ctx),
 		lastRev:    sinceRevision,
-		ch:         make(chan coord.WatchEvent, defaultWatchChannelBuffer),
+		ch:         make(chan coord.WatchEvent, e.watchChannelBuffer()),
 		done:       make(chan struct{}),
 	}
 	e.mu.Lock()
@@ -1106,8 +1119,9 @@ func (e *Engine) Watch(ctx context.Context, prefix string, sinceRevision uint64)
 	}
 	e.nextWatcherID++
 	sub.id = e.nextWatcherID
-	for i := 0; sinceRevision > 0 && i < e.watchCount; i++ {
-		ev := e.watchRing[(e.watchHead+i)%watchRingSize]
+	ringLen := len(e.watchRing)
+	for i := 0; sinceRevision > 0 && i < e.watchCount && ringLen > 0; i++ {
+		ev := e.watchRing[(e.watchHead+i)%ringLen]
 		if ev.Revision <= sinceRevision || (prefix != "" && !strings.HasPrefix(ev.Entry.Key, prefix)) {
 			continue
 		}
@@ -1132,14 +1146,33 @@ func (e *Engine) Watch(ctx context.Context, prefix string, sinceRevision uint64)
 	return sub.ch, nil
 }
 
+func (e *Engine) watchChannelBuffer() int {
+	if e.cfg.WatchChannelBuffer > 0 {
+		return e.cfg.WatchChannelBuffer
+	}
+	return defaultWatchChannelBuffer
+}
+
+func (e *Engine) maxSnapshotBytes() int64 {
+	if e.cfg.MaxSnapshotDecompressedBytes > 0 {
+		return e.cfg.MaxSnapshotDecompressedBytes
+	}
+	return maxSnapshotDecompressedBytes
+}
+
 func (e *Engine) publishWatchLocked(ev coord.WatchEvent, notifyWatchers bool) {
-	if e.watchCount < watchRingSize {
-		e.watchRing[(e.watchHead+e.watchCount)%watchRingSize] = ev
+	ringLen := len(e.watchRing)
+	if ringLen == 0 {
+		e.watchRing = make([]coord.WatchEvent, watchRingSize)
+		ringLen = watchRingSize
+	}
+	if e.watchCount < ringLen {
+		e.watchRing[(e.watchHead+e.watchCount)%ringLen] = ev
 		e.watchCount++
 	} else {
 		e.watchCompactedRev = max(e.watchCompactedRev, e.watchRing[e.watchHead].Revision)
 		e.watchRing[e.watchHead] = ev
-		e.watchHead = (e.watchHead + 1) % watchRingSize
+		e.watchHead = (e.watchHead + 1) % ringLen
 	}
 	if !notifyWatchers {
 		// If any live watchers remain registered while applying in follower mode

@@ -25,7 +25,7 @@ export async function connectionPage(ctx) {
   ctx.action = async action => {
     if (action === 'reference') ctx.result(await ctx.get('admin', '/openapi.yaml', { raw: true }));
     if (action === 'forget') {
-      settings.token = ''; settings.routerToken = ''; settings.raftToken = '';
+      settings.token = '';
       form.elements.namedItem('token').value = '';
       toast(t('noCredentials'));
     }

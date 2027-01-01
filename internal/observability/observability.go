@@ -11,6 +11,7 @@ type Observability struct {
 	Metrics            *Metrics
 	Logger             *Logger
 	SlowQueryThreshold time.Duration
+	MaxTrackedTenants  int
 
 	mu      sync.RWMutex
 	tenants map[string]struct{}
@@ -40,7 +41,11 @@ func (o *Observability) RegisterTenant(tenantID string) {
 	if _, exists := o.tenants[tenantID]; exists {
 		return
 	}
-	if len(o.tenants) >= 4096 {
+	maxTracked := o.MaxTrackedTenants
+	if maxTracked <= 0 {
+		maxTracked = 4096
+	}
+	if len(o.tenants) >= maxTracked {
 		return
 	}
 	o.tenants[tenantID] = struct{}{}

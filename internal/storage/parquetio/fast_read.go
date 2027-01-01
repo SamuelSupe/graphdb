@@ -20,6 +20,9 @@ import (
 
 const (
 	fastReadByteArrayBatch     = 1024
+	fastReadBoolBatch          = 4096
+	fastReadInitialCap         = 4096
+	fastReadMaxStatsZeroRows   = 65536
 	maxParquetDecodeRows       = int64(16_000_000)
 	maxParquetStreamingRows    = int64(256_000_000)
 	maxParquetDecodeAllocBytes = int64(256 << 20)
@@ -182,7 +185,11 @@ func ReadRowGroupsFast(ctx context.Context, pqReader *pqfile.Reader, rowGroups [
 			if rgIdx < 0 || rgIdx >= numRG {
 				return nil, false, nil
 			}
-			numRows += fileMeta.RowGroup(rgIdx).NumRows()
+			rgRows := fileMeta.RowGroup(rgIdx).NumRows()
+			if rgRows <= 0 || rgRows > math.MaxInt32 || numRows > math.MaxInt32-rgRows {
+				return nil, false, nil
+			}
+			numRows += rgRows
 		}
 	}
 	if numRows <= 0 || numRows > math.MaxInt32 {
@@ -271,7 +278,7 @@ func ReadRowGroupsFast(ctx context.Context, pqReader *pqfile.Reader, rowGroups [
 
 		for c := 0; c < numCols; c++ {
 			fieldType := arrowSchema.Field(c).Type.ID()
-			if colMeta, metaErr := rgMeta.ColumnChunk(c); metaErr == nil && columnStatsProveZero(colMeta, fieldType, parquetGoWriter) {
+			if colMeta, metaErr := rgMeta.ColumnChunk(c); metaErr == nil && columnStatsProveZero(colMeta, rgRows, fieldType, parquetGoWriter) {
 				var arr arrow.Array
 				switch fieldType {
 				case arrow.STRING:
@@ -340,10 +347,11 @@ func ReadRowGroupsFast(ctx context.Context, pqReader *pqfile.Reader, rowGroups [
 					fallback = true
 					break
 				}
-				if cap(boolBatch) < n {
-					boolBatch = make([]bool, n)
+				need := min(n, fastReadBoolBatch)
+				if cap(boolBatch) < need {
+					boolBatch = make([]bool, need)
 				}
-				arr, readErr = readBoolColumnFast(bcr, n, boolBatch[:n])
+				arr, readErr = readBoolColumnFast(bcr, n, boolBatch[:need])
 			}
 			if fallback {
 				releaseZeros()
@@ -377,8 +385,11 @@ func ReadRowGroupsFast(ctx context.Context, pqReader *pqfile.Reader, rowGroups [
 	return table, true, nil
 }
 
-func columnStatsProveZero(colMeta *metadata.ColumnChunkMetaData, fieldType arrow.Type, parquetGoWriter bool) bool {
-	if colMeta == nil || colMeta.TotalCompressedSize() <= 0 {
+func columnStatsProveZero(colMeta *metadata.ColumnChunkMetaData, rgRows int64, fieldType arrow.Type, parquetGoWriter bool) bool {
+	if colMeta == nil || rgRows <= 0 || rgRows > fastReadMaxStatsZeroRows {
+		return false
+	}
+	if colMeta.NumValues() != rgRows || colMeta.TotalCompressedSize() <= 0 || colMeta.TotalUncompressedSize() <= 0 {
 		return false
 	}
 	// Float64 is intentionally excluded so -0.0 or NaN never gets coerced to +0.0.
@@ -448,11 +459,20 @@ func newZeroBoolArray(n int) arrow.Array {
 }
 
 func readInt64ColumnFast(cr *pqfile.Int64ColumnChunkReader, n int) (arrow.Array, error) {
-	raw := make([]byte, n*8)
+	capVals := min(n, fastReadInitialCap)
+	raw := make([]byte, capVals*8)
 	vals := arrow.Int64Traits.CastFromBytes(raw)
 	offset := 0
 	for offset < n {
-		_, read, err := cr.ReadBatch(int64(n-offset), vals[offset:], nil, nil)
+		if offset == capVals {
+			nextCap := min(n, capVals*2)
+			nextRaw := make([]byte, nextCap*8)
+			copy(nextRaw, raw)
+			raw = nextRaw
+			capVals = nextCap
+			vals = arrow.Int64Traits.CastFromBytes(raw)
+		}
+		_, read, err := cr.ReadBatch(int64(capVals-offset), vals[offset:capVals], nil, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -464,7 +484,7 @@ func readInt64ColumnFast(cr *pqfile.Int64ColumnChunkReader, n int) (arrow.Array,
 	if offset != n {
 		return nil, arrow.ErrInvalid
 	}
-	buf := memory.NewBufferBytes(raw)
+	buf := memory.NewBufferBytes(raw[:n*8])
 	data := array.NewData(arrow.PrimitiveTypes.Int64, n, []*memory.Buffer{nil, buf}, nil, 0, 0)
 	arr := array.NewInt64Data(data)
 	data.Release()
@@ -473,11 +493,20 @@ func readInt64ColumnFast(cr *pqfile.Int64ColumnChunkReader, n int) (arrow.Array,
 }
 
 func readFloat64ColumnFast(cr *pqfile.Float64ColumnChunkReader, n int) (arrow.Array, error) {
-	raw := make([]byte, n*8)
+	capVals := min(n, fastReadInitialCap)
+	raw := make([]byte, capVals*8)
 	vals := arrow.Float64Traits.CastFromBytes(raw)
 	offset := 0
 	for offset < n {
-		_, read, err := cr.ReadBatch(int64(n-offset), vals[offset:], nil, nil)
+		if offset == capVals {
+			nextCap := min(n, capVals*2)
+			nextRaw := make([]byte, nextCap*8)
+			copy(nextRaw, raw)
+			raw = nextRaw
+			capVals = nextCap
+			vals = arrow.Float64Traits.CastFromBytes(raw)
+		}
+		_, read, err := cr.ReadBatch(int64(capVals-offset), vals[offset:capVals], nil, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -489,7 +518,7 @@ func readFloat64ColumnFast(cr *pqfile.Float64ColumnChunkReader, n int) (arrow.Ar
 	if offset != n {
 		return nil, arrow.ErrInvalid
 	}
-	buf := memory.NewBufferBytes(raw)
+	buf := memory.NewBufferBytes(raw[:n*8])
 	data := array.NewData(arrow.PrimitiveTypes.Float64, n, []*memory.Buffer{nil, buf}, nil, 0, 0)
 	arr := array.NewFloat64Data(data)
 	data.Release()
@@ -498,27 +527,36 @@ func readFloat64ColumnFast(cr *pqfile.Float64ColumnChunkReader, n int) (arrow.Ar
 }
 
 func readBoolColumnFast(cr *pqfile.BooleanColumnChunkReader, n int, scratch []bool) (arrow.Array, error) {
+	capBits := min(n, fastReadInitialCap)
+	raw := make([]byte, bitutil.BytesForBits(int64(capBits)))
 	offset := 0
 	for offset < n {
-		_, read, err := cr.ReadBatch(int64(n-offset), scratch[offset:], nil, nil)
+		want := min(n-offset, len(scratch))
+		_, read, err := cr.ReadBatch(int64(want), scratch[:want], nil, nil)
 		if err != nil {
 			return nil, err
 		}
 		if read == 0 {
 			break
 		}
+		if offset+read > capBits {
+			nextCap := min(n, max(offset+read, capBits*2))
+			nextRaw := make([]byte, bitutil.BytesForBits(int64(nextCap)))
+			copy(nextRaw, raw)
+			raw = nextRaw
+			capBits = nextCap
+		}
+		for i := 0; i < read; i++ {
+			if scratch[i] {
+				bitutil.SetBit(raw, offset+i)
+			}
+		}
 		offset += read
 	}
 	if offset != n {
 		return nil, arrow.ErrInvalid
 	}
-	raw := make([]byte, bitutil.BytesForBits(int64(n)))
-	for i, v := range scratch {
-		if v {
-			bitutil.SetBit(raw, i)
-		}
-	}
-	buf := memory.NewBufferBytes(raw)
+	buf := memory.NewBufferBytes(raw[:bitutil.BytesForBits(int64(n))])
 	data := array.NewData(arrow.FixedWidthTypes.Boolean, n, []*memory.Buffer{nil, buf}, nil, 0, 0)
 	arr := array.NewBooleanData(data)
 	data.Release()

@@ -12,19 +12,45 @@ import (
 	"time"
 
 	"github.com/SamuelSupe/graphdb/v3/internal/backupstore"
+	"github.com/SamuelSupe/graphdb/v3/internal/graph"
 	"github.com/SamuelSupe/graphdb/v3/internal/maintenance"
+	"github.com/SamuelSupe/graphdb/v3/internal/query"
 	"github.com/SamuelSupe/graphdb/v3/internal/storage"
 )
 
 type Config struct {
 	MemoryBudgetBytes                 int64
+	MemoryBudgetPoolRatio             float64
 	S3                                storage.S3Config
 	Backup                            backupstore.Config
 	Addr                              string
 	AdminAddr                         string
 	AuthToken                         string
 	AdminToken                        string
+	AllowAuthTokenForAdmin            bool
+	CORSAllowedOrigins                []string
 	RequireTenantScope                bool
+	HTTPReadHeaderTimeout             time.Duration
+	HTTPReadTimeout                   time.Duration
+	HTTPWriteTimeout                  time.Duration
+	HTTPIdleTimeout                   time.Duration
+	HTTPShutdownTimeout               time.Duration
+	HTTPMaxWriteBodyBytes             int64
+	HTTPMaxQueryBodyBytes             int64
+	HTTPStreamMaxLifetime             time.Duration
+	AcceptedIngestLogEvery            int
+	DefaultSchemaPreset               string
+	AllowBangOverride                 bool
+	AllowBangOverrideSet              bool
+	GovernanceMode                    string
+	StrictContentHash                 bool
+	ParquetCompression                string
+	ParquetCompactCompression         string
+	ParquetCompactLevel               int
+	ParquetDictionary                 bool
+	TempDir                           string
+	GraphReadCacheMaxBytes            int64
+	QueryLimits                       query.LimitsConfig
 	PprofEnabled                      bool
 	Mode                              string
 	Prefix                            string
@@ -68,13 +94,17 @@ type Config struct {
 	WriterObjectCacheMaxBytes         int64
 	WriterObjectCacheMaxKeys          int
 	WriterObjectCacheNegativeTTL      time.Duration
+	WriteBackpressureRetryAfter       time.Duration
 	IngestCollectorStatusMaterialized bool
 	IngestMode                        string
 	IngestWALDurability               string
 	IngestWALBufferBytes              int64
 	IngestWALFsyncInterval            time.Duration
+	IngestWALCoalesceWindow           time.Duration
+	IngestWALControlReserveBytes      int64
 	IngestWALMaxBytes                 int64
 	IngestWALSegmentBytes             int64
+	IngestWALMaxPayloadBytes          int64
 	IngestWALAppendQueue              int
 	IngestWALShards                   int
 	IngestWALMaxPerTenant             int
@@ -84,6 +114,7 @@ type Config struct {
 	IngestFlushMaxBytes               int64
 	IngestFlushWorkers                int
 	IngestFlushTimeout                time.Duration
+	IngestRetryInterval               time.Duration
 	IngestShutdownTimeout             time.Duration
 	SlowQueryThreshold                time.Duration
 	IndexHealthInterval               time.Duration
@@ -116,12 +147,20 @@ type Config struct {
 	FaultObjectReadDelay              time.Duration
 	OTLPEndpoint                      string
 	OTLPInsecure                      bool
+	OTLPSampleRatio                   float64
+	OTLPExportTimeout                 time.Duration
+	MetricsMaxTenantLabels            int
+	MetricsMaxSourceLabels            int
+	IndexHealthMaxTenants             int
 	ServiceName                       string
 	InstanceID                        string
 	AdvertiseURL                      string
 	WriterForwarding                  bool
 	WriterForwardAllowlist            []string
 	WriterForwardTimeout              time.Duration
+	WriterForwardMaxBodyBytes         int64
+	WriterForwardBlockedCIDRs         []string
+	WriterForwardBlockedHosts         []string
 	Coordination                      string
 	CoordMode                         string
 	CoordStorage                      string
@@ -136,6 +175,11 @@ type Config struct {
 	CoordSnapshotRetention            int
 	CoordFsyncInterval                time.Duration
 	CoordFsyncIntervalSet             bool
+	CoordBlobThresholdBytes           int64
+	CoordArchiverWorkers              int
+	CoordArchiverMaxQueue             int
+	CoordArchiverMaxAttempts          int
+	CoordOwnerTTL                     time.Duration
 	PostgresDSN                       string
 	PostgresSchema                    string
 	CoordinatorNamespace              string
@@ -169,12 +213,32 @@ func Load() (Config, error) {
 		defaultGCGrace = 5 * time.Minute
 	}
 	cfg := Config{
+		MemoryBudgetPoolRatio:             0.75,
 		S3:                                s3Cfg,
 		Backup:                            backup,
 		Addr:                              getenv("GRAPHDB_ADDR", ":8080"),
 		AdminAddr:                         strings.TrimSpace(os.Getenv("GRAPHDB_ADMIN_ADDR")),
-		AuthToken:                         strings.TrimSpace(os.Getenv("GRAPHDB_AUTH_TOKEN")),
-		AdminToken:                        strings.TrimSpace(os.Getenv("GRAPHDB_ADMIN_TOKEN")),
+		AuthToken:                         mergeTokenEnvs("GRAPHDB_AUTH_TOKEN", "GRAPHDB_AUTH_TOKENS"),
+		AdminToken:                        mergeTokenEnvs("GRAPHDB_ADMIN_TOKEN", "GRAPHDB_ADMIN_TOKENS"),
+		HTTPReadHeaderTimeout:             5 * time.Second,
+		HTTPReadTimeout:                   60 * time.Second,
+		HTTPWriteTimeout:                  10 * time.Minute,
+		HTTPIdleTimeout:                   2 * time.Minute,
+		HTTPShutdownTimeout:               10 * time.Second,
+		HTTPMaxWriteBodyBytes:             32 << 20,
+		HTTPMaxQueryBodyBytes:             4 << 20,
+		HTTPStreamMaxLifetime:             30 * time.Minute,
+		AcceptedIngestLogEvery:            1024,
+		DefaultSchemaPreset:               string(graph.SchemaPresetCMDBV1),
+		AllowBangOverride:                 true,
+		AllowBangOverrideSet:              true,
+		GovernanceMode:                    storage.GovernanceModeReconciliation,
+		ParquetCompression:                "snappy",
+		ParquetCompactCompression:         "zstd",
+		ParquetCompactLevel:               1,
+		TempDir:                           strings.TrimSpace(os.Getenv("GRAPHDB_TEMP_DIR")),
+		GraphReadCacheMaxBytes:            32 << 20,
+		QueryLimits:                       query.DefaultLimitsConfig(),
 		Mode:                              strings.ToLower(strings.TrimSpace(getenv("GRAPHDB_MODE", "all"))),
 		Prefix:                            getenv("GRAPHDB_PREFIX", "graphdb"),
 		PollInterval:                      2 * time.Second,
@@ -213,6 +277,7 @@ func Load() (Config, error) {
 		WriterObjectCacheMaxBytes:         512 * 1024 * 1024,
 		WriterObjectCacheMaxKeys:          200000,
 		WriterObjectCacheNegativeTTL:      5 * time.Minute,
+		WriteBackpressureRetryAfter:       2 * time.Second,
 		IngestCollectorStatusMaterialized: true,
 		IngestMode:                        strings.ToLower(strings.TrimSpace(getenv("GRAPHDB_INGEST_MODE", "direct"))),
 		IngestWALDurability:               strings.ToLower(strings.TrimSpace(getenv("GRAPHDB_INGEST_WAL_DURABILITY", storage.IngestWALDurabilitySync))),
@@ -228,6 +293,7 @@ func Load() (Config, error) {
 		IngestFlushMaxBytes:               8 * 1024 * 1024,
 		IngestFlushWorkers:                1,
 		IngestFlushTimeout:                90 * time.Second,
+		IngestRetryInterval:               time.Second,
 		IngestShutdownTimeout:             30 * time.Second,
 		SlowQueryThreshold:                500 * time.Millisecond,
 		IndexHealthInterval:               30 * time.Second,
@@ -253,11 +319,17 @@ func Load() (Config, error) {
 		CommitSegmentLoadConcurrency:      8,
 		EntityPagePackMaxBytes:            32 * 1024 * 1024,
 		OTLPEndpoint:                      os.Getenv("GRAPHDB_OTLP_ENDPOINT"),
+		OTLPSampleRatio:                   1.0,
+		MetricsMaxTenantLabels:            1024,
+		MetricsMaxSourceLabels:            256,
+		IndexHealthMaxTenants:             4096,
 		ServiceName:                       getenv("GRAPHDB_SERVICE_NAME", "graphdb"),
 		InstanceID:                        strings.TrimSpace(os.Getenv("GRAPHDB_INSTANCE_ID")),
 		AdvertiseURL:                      strings.TrimRight(strings.TrimSpace(os.Getenv("GRAPHDB_ADVERTISE_URL")), "/"),
 		WriterForwardAllowlist:            parseCSVEnv("GRAPHDB_WRITER_FORWARD_ALLOWLIST"),
 		WriterForwardTimeout:              30 * time.Second,
+		WriterForwardBlockedCIDRs:         parseCSVEnv("GRAPHDB_WRITER_FORWARD_BLOCKED_CIDRS"),
+		WriterForwardBlockedHosts:         parseCSVEnv("GRAPHDB_WRITER_FORWARD_BLOCKED_HOSTS"),
 		Coordination:                      normalizeCoordination(os.Getenv("GRAPHDB_COORDINATION")),
 		CoordMode:                         normalizeCoordMode(os.Getenv("GRAPHDB_COORD_MODE")),
 		CoordStorage:                      strings.ToLower(strings.TrimSpace(getenv("GRAPHDB_COORD_STORAGE", "local"))),
@@ -296,6 +368,10 @@ func Load() (Config, error) {
 		target *time.Duration
 	}
 	for _, e := range []boolEnv{
+		{"GRAPHDB_ALLOW_AUTH_TOKEN_FOR_ADMIN", &cfg.AllowAuthTokenForAdmin},
+		{"GRAPHDB_ALLOW_BANG_OVERRIDE", &cfg.AllowBangOverride},
+		{"GRAPHDB_STRICT_CONTENT_HASH", &cfg.StrictContentHash},
+		{"GRAPHDB_PARQUET_DICTIONARY", &cfg.ParquetDictionary},
 		{"GRAPHDB_S3_DISABLE_INGEST_OPTIMIZATIONS", &cfg.S3.DisableIngestOptimizations},
 		{"GRAPHDB_S3_DISABLE_INDEX_OPTIMIZATIONS", &cfg.S3.DisableIndexOptimizations},
 		{"GRAPHDB_S3_DISABLE_RECEIPT_DIRECTORY", &cfg.S3.DisableReceiptDirectory},
@@ -316,6 +392,55 @@ func Load() (Config, error) {
 		if err := loadBoolEnv(e.key, e.target); err != nil {
 			return Config{}, err
 		}
+	}
+	cfg.CORSAllowedOrigins = parseCSVEnv("GRAPHDB_CORS_ALLOWED_ORIGINS")
+	if rawPreset := strings.TrimSpace(os.Getenv("GRAPHDB_DEFAULT_SCHEMA_PRESET")); rawPreset != "" {
+		preset, err := graph.ParseSchemaPreset(rawPreset)
+		if err != nil {
+			return Config{}, fmt.Errorf("GRAPHDB_DEFAULT_SCHEMA_PRESET: %w", err)
+		}
+		cfg.DefaultSchemaPreset = string(preset)
+	}
+	if rawGov := strings.ToLower(strings.TrimSpace(os.Getenv("GRAPHDB_GOVERNANCE_MODE"))); rawGov != "" {
+		switch rawGov {
+		case storage.GovernanceModeReconciliation, storage.GovernanceModeMinimal:
+			cfg.GovernanceMode = rawGov
+		default:
+			return Config{}, fmt.Errorf("unsupported GRAPHDB_GOVERNANCE_MODE %q", rawGov)
+		}
+	}
+	if rawComp := strings.ToLower(strings.TrimSpace(os.Getenv("GRAPHDB_PARQUET_COMPRESSION"))); rawComp != "" {
+		switch rawComp {
+		case "snappy", "zstd", "gzip", "none", "uncompressed":
+			cfg.ParquetCompression = rawComp
+		default:
+			return Config{}, fmt.Errorf("unsupported GRAPHDB_PARQUET_COMPRESSION %q", rawComp)
+		}
+	}
+	if rawComp := strings.ToLower(strings.TrimSpace(os.Getenv("GRAPHDB_PARQUET_COMPACT_COMPRESSION"))); rawComp != "" {
+		switch rawComp {
+		case "snappy", "zstd", "gzip", "none", "uncompressed":
+			cfg.ParquetCompactCompression = rawComp
+		default:
+			return Config{}, fmt.Errorf("unsupported GRAPHDB_PARQUET_COMPACT_COMPRESSION %q", rawComp)
+		}
+	}
+	if rawRatio := strings.TrimSpace(os.Getenv("GRAPHDB_OTLP_SAMPLE_RATIO")); rawRatio != "" {
+		ratio, err := strconv.ParseFloat(rawRatio, 64)
+		if err != nil || math.IsNaN(ratio) || math.IsInf(ratio, 0) || ratio < -1 || ratio > 1 {
+			return Config{}, fmt.Errorf("GRAPHDB_OTLP_SAMPLE_RATIO must be a number between -1 and 1")
+		}
+		cfg.OTLPSampleRatio = ratio
+	}
+	if rawPoolRatio := strings.TrimSpace(os.Getenv("GRAPHDB_MEMORY_BUDGET_POOL_RATIO")); rawPoolRatio != "" {
+		ratio, err := strconv.ParseFloat(rawPoolRatio, 64)
+		if err != nil || math.IsNaN(ratio) || math.IsInf(ratio, 0) || ratio <= 0 || ratio >= 1 {
+			return Config{}, fmt.Errorf("GRAPHDB_MEMORY_BUDGET_POOL_RATIO must be in (0, 1)")
+		}
+		cfg.MemoryBudgetPoolRatio = ratio
+	}
+	if err := loadQueryLimitsEnv(&cfg.QueryLimits); err != nil {
+		return Config{}, err
 	}
 	// Keep an explicitly configured shared write limit unless the operator
 	// selects a separate WAL acceptance window.
@@ -354,6 +479,14 @@ func Load() (Config, error) {
 		{"GRAPHDB_SNAPSHOT_LOAD_CONCURRENCY", &cfg.SnapshotLoadConcurrency},
 		{"GRAPHDB_COMMIT_SEGMENT_LOAD_CONCURRENCY", &cfg.CommitSegmentLoadConcurrency},
 		{"GRAPHDB_COORD_SNAPSHOT_RETENTION", &cfg.CoordSnapshotRetention},
+		{"GRAPHDB_COORD_ARCHIVER_WORKERS", &cfg.CoordArchiverWorkers},
+		{"GRAPHDB_COORD_ARCHIVER_MAX_QUEUE", &cfg.CoordArchiverMaxQueue},
+		{"GRAPHDB_COORD_ARCHIVER_MAX_ATTEMPTS", &cfg.CoordArchiverMaxAttempts},
+		{"GRAPHDB_PARQUET_COMPACT_LEVEL", &cfg.ParquetCompactLevel},
+		{"GRAPHDB_ACCEPTED_INGEST_LOG_SAMPLE_RATE", &cfg.AcceptedIngestLogEvery},
+		{"GRAPHDB_METRICS_MAX_TENANT_LABELS", &cfg.MetricsMaxTenantLabels},
+		{"GRAPHDB_METRICS_MAX_SOURCE_LABELS", &cfg.MetricsMaxSourceLabels},
+		{"GRAPHDB_INDEX_HEALTH_MAX_TENANTS", &cfg.IndexHealthMaxTenants},
 	} {
 		if err := loadIntEnv(e.key, e.target); err != nil {
 			return Config{}, err
@@ -377,14 +510,21 @@ func Load() (Config, error) {
 		{"GRAPHDB_WRITE_CACHE_MAX_BYTES", &cfg.WriteCacheMaxBytes},
 		{"GRAPHDB_WRITER_OBJECT_CACHE_MAX_BYTES", &cfg.WriterObjectCacheMaxBytes},
 		{"GRAPHDB_INGEST_WAL_BUFFER_BYTES", &cfg.IngestWALBufferBytes},
+		{"GRAPHDB_INGEST_WAL_CONTROL_RESERVE_BYTES", &cfg.IngestWALControlReserveBytes},
 		{"GRAPHDB_INGEST_WAL_MAX_BYTES", &cfg.IngestWALMaxBytes},
 		{"GRAPHDB_INGEST_WAL_SEGMENT_BYTES", &cfg.IngestWALSegmentBytes},
+		{"GRAPHDB_INGEST_WAL_MAX_PAYLOAD_BYTES", &cfg.IngestWALMaxPayloadBytes},
 		{"GRAPHDB_INGEST_QUEUE_MEMORY_MAX_BYTES", &cfg.IngestQueueMemoryBytes},
 		{"GRAPHDB_INGEST_FLUSH_MAX_BYTES", &cfg.IngestFlushMaxBytes},
 		{"GRAPHDB_READER_INDEX_CACHE_MAX_BYTES", &cfg.ReaderIndexCacheMaxBytes},
 		{"GRAPHDB_BLOCK_CACHE_MAX_MEMORY_BYTES", &cfg.BlockCacheMaxMemoryBytes},
 		{"GRAPHDB_BLOCK_CACHE_MAX_DISK_BYTES", &cfg.BlockCacheMaxDiskBytes},
 		{"GRAPHDB_ENTITY_PAGE_PACK_MAX_BYTES", &cfg.EntityPagePackMaxBytes},
+		{"GRAPHDB_HTTP_MAX_WRITE_BODY_BYTES", &cfg.HTTPMaxWriteBodyBytes},
+		{"GRAPHDB_HTTP_MAX_QUERY_BODY_BYTES", &cfg.HTTPMaxQueryBodyBytes},
+		{"GRAPHDB_GRAPH_READ_CACHE_MAX_BYTES", &cfg.GraphReadCacheMaxBytes},
+		{"GRAPHDB_WRITER_FORWARD_MAX_BODY_BYTES", &cfg.WriterForwardMaxBodyBytes},
+		{"GRAPHDB_COORD_BLOB_THRESHOLD_BYTES", &cfg.CoordBlobThresholdBytes},
 	} {
 		if err := loadBytesEnv(e.key, e.target); err != nil {
 			return Config{}, err
@@ -406,9 +546,12 @@ func Load() (Config, error) {
 		{"GRAPHDB_WRITE_OBJECT_ERROR_WINDOW", &cfg.WriteObjectErrorWindow},
 		{"GRAPHDB_WRITE_CAS_CONFLICT_WINDOW", &cfg.WriteCASConflictWindow},
 		{"GRAPHDB_WRITER_OBJECT_CACHE_NEGATIVE_TTL", &cfg.WriterObjectCacheNegativeTTL},
+		{"GRAPHDB_WRITE_BACKPRESSURE_RETRY_AFTER", &cfg.WriteBackpressureRetryAfter},
 		{"GRAPHDB_INGEST_WAL_FSYNC_INTERVAL", &cfg.IngestWALFsyncInterval},
+		{"GRAPHDB_INGEST_WAL_COALESCE_WINDOW", &cfg.IngestWALCoalesceWindow},
 		{"GRAPHDB_INGEST_FLUSH_INTERVAL", &cfg.IngestFlushInterval},
 		{"GRAPHDB_INGEST_FLUSH_TIMEOUT", &cfg.IngestFlushTimeout},
+		{"GRAPHDB_INGEST_RETRY_INTERVAL", &cfg.IngestRetryInterval},
 		{"GRAPHDB_INGEST_SHUTDOWN_TIMEOUT", &cfg.IngestShutdownTimeout},
 		{"GRAPHDB_SLOW_QUERY_THRESHOLD", &cfg.SlowQueryThreshold},
 		{"GRAPHDB_INDEX_HEALTH_INTERVAL", &cfg.IndexHealthInterval},
@@ -419,7 +562,15 @@ func Load() (Config, error) {
 		{"GRAPHDB_FAULT_OBJECT_READ_DELAY", &cfg.FaultObjectReadDelay},
 		{"GRAPHDB_COORD_SNAPSHOT_INTERVAL", &cfg.CoordSnapshotInterval},
 		{"GRAPHDB_COORD_FSYNC_INTERVAL", &cfg.CoordFsyncInterval},
+		{"GRAPHDB_COORD_OWNER_TTL", &cfg.CoordOwnerTTL},
 		{"GRAPHDB_WRITER_FORWARD_TIMEOUT", &cfg.WriterForwardTimeout},
+		{"GRAPHDB_HTTP_READ_HEADER_TIMEOUT", &cfg.HTTPReadHeaderTimeout},
+		{"GRAPHDB_HTTP_READ_TIMEOUT", &cfg.HTTPReadTimeout},
+		{"GRAPHDB_HTTP_WRITE_TIMEOUT", &cfg.HTTPWriteTimeout},
+		{"GRAPHDB_HTTP_IDLE_TIMEOUT", &cfg.HTTPIdleTimeout},
+		{"GRAPHDB_HTTP_SHUTDOWN_TIMEOUT", &cfg.HTTPShutdownTimeout},
+		{"GRAPHDB_HTTP_STREAM_MAX_LIFETIME", &cfg.HTTPStreamMaxLifetime},
+		{"GRAPHDB_OTLP_EXPORT_TIMEOUT", &cfg.OTLPExportTimeout},
 	} {
 		if err := loadDurationEnv(e.key, e.target); err != nil {
 			return Config{}, err
@@ -520,8 +671,40 @@ func loadPrimaryS3Config() (storage.S3Config, error) {
 	if err := loadBytesEnv("GRAPHDB_S3_MAX_INLINE_OBJECT_BYTES", &cfg.MaxInlineObjectBytes); err != nil {
 		return cfg, err
 	}
-	if err := loadBoolEnv("GRAPHDB_S3_DISABLE_CAS", &cfg.DisableConditionalWrites); err != nil {
+	if err := loadBytesEnv("GRAPHDB_S3_MAX_PREALLOC_READ_BYTES", &cfg.MaxPreallocReadBytes); err != nil {
 		return cfg, err
+	}
+	if err := loadIntEnv("GRAPHDB_S3_MAX_CONNS", &cfg.MaxConns); err != nil {
+		return cfg, err
+	}
+	if err := loadIntEnv("GRAPHDB_S3_MAX_ATTEMPTS", &cfg.MaxAttempts); err != nil {
+		return cfg, err
+	}
+	if err := loadIntEnv("GRAPHDB_S3_DELETE_BATCH_LIMIT", &cfg.DeleteBatchLimit); err != nil {
+		return cfg, err
+	}
+	if err := loadIntEnv("GRAPHDB_S3_RANGE_READER_MAX_BLOCKS", &cfg.RangeReaderMaxCachedBlocks); err != nil {
+		return cfg, err
+	}
+	if err := loadDurationEnv("GRAPHDB_S3_RESPONSE_HEADER_TIMEOUT", &cfg.ResponseHeaderTimeout); err != nil {
+		return cfg, err
+	}
+	if err := loadDurationEnv("GRAPHDB_S3_THROTTLE_RETRY_BUDGET", &cfg.ThrottleRetryBudget); err != nil {
+		return cfg, err
+	}
+	for _, b := range []struct {
+		key    string
+		target *bool
+	}{
+		{"GRAPHDB_S3_DISABLE_CAS", &cfg.DisableConditionalWrites},
+		{"GRAPHDB_S3_DISABLE_BATCH_DELETE", &cfg.DisableBatchDelete},
+		{"GRAPHDB_S3_DISABLE_DELIMITER", &cfg.DisableDelimiter},
+		{"GRAPHDB_S3_DISABLE_CONDITIONAL_GET", &cfg.DisableConditionalGet},
+		{"GRAPHDB_S3_DISABLE_BUCKET_HEAD", &cfg.DisableBucketHead},
+	} {
+		if err := loadBoolEnv(b.key, b.target); err != nil {
+			return cfg, err
+		}
 	}
 	return cfg, nil
 }
@@ -578,7 +761,17 @@ func (cfg *Config) applyMemoryBudget() error {
 		}
 		total += *p
 	}
-	limit := cfg.MemoryBudgetBytes/4*3 - int64(len(pools))
+	ratio := cfg.MemoryBudgetPoolRatio
+	if ratio <= 0 || ratio >= 1 {
+		ratio = 0.75
+	}
+	var poolBudget int64
+	if ratio == 0.75 {
+		poolBudget = cfg.MemoryBudgetBytes / 4 * 3
+	} else {
+		poolBudget = int64(float64(cfg.MemoryBudgetBytes) * ratio)
+	}
+	limit := poolBudget - int64(len(pools))
 	if total > limit {
 		// Allocate proportionally without overflowing when multiplying byte counts.
 		for _, p := range pools {
@@ -611,18 +804,27 @@ func (cfg Config) validateIngest() error {
 }
 
 func (cfg Config) IngestServiceConfig() storage.IngestServiceConfig {
+	retryInterval := cfg.IngestRetryInterval
+	if retryInterval <= 0 {
+		retryInterval = time.Second
+	}
 	return storage.IngestServiceConfig{
 		OwnerID:   cfg.InstanceID,
 		WALShards: cfg.IngestWALShards,
 		WAL: storage.IngestWALConfig{
-			Durability:    cfg.IngestWALDurability,
-			BufferBytes:   int(cfg.IngestWALBufferBytes),
-			FsyncInterval: cfg.IngestWALFsyncInterval,
-			AcceptWindow:  cfg.IngestWALMaxPerTenant,
-			MaxBytes:      cfg.IngestWALMaxBytes,
-			SegmentBytes:  cfg.IngestWALSegmentBytes,
-			AppendQueue:   cfg.IngestWALAppendQueue,
-			LeaseTTL:      cfg.WriterLeaseTTL,
+			Durability:          cfg.IngestWALDurability,
+			BufferBytes:         int(cfg.IngestWALBufferBytes),
+			FsyncInterval:       cfg.IngestWALFsyncInterval,
+			CoalesceWindow:      cfg.IngestWALCoalesceWindow,
+			AcceptWindow:        cfg.IngestWALMaxPerTenant,
+			MaxBytes:            cfg.IngestWALMaxBytes,
+			ControlReserveBytes: cfg.IngestWALControlReserveBytes,
+			SegmentBytes:        cfg.IngestWALSegmentBytes,
+			MaxPayloadBytes:     int(cfg.IngestWALMaxPayloadBytes),
+			AppendQueue:         cfg.IngestWALAppendQueue,
+			LeaseTTL:            cfg.WriterLeaseTTL,
+			ThrottleRetryBudget: cfg.S3.ThrottleRetryBudget,
+			ThrottleMaxAttempts: cfg.S3.MaxAttempts,
 		},
 		QueueMemoryBytes: cfg.IngestQueueMemoryBytes,
 		AdaptiveFlush:    cfg.IngestWALMaxPerTenant > 1,
@@ -631,7 +833,7 @@ func (cfg Config) IngestServiceConfig() storage.IngestServiceConfig {
 		FlushMaxBytes:    cfg.IngestFlushMaxBytes,
 		FlushWorkers:     cfg.IngestFlushWorkers,
 		FlushTimeout:     cfg.IngestFlushTimeout,
-		RetryInterval:    time.Second,
+		RetryInterval:    retryInterval,
 	}
 }
 
@@ -731,6 +933,10 @@ func normalizeCoordination(value string) string {
 }
 
 func (cfg Config) BackpressureConfig() storage.BackpressureConfig {
+	retryAfter := cfg.WriteBackpressureRetryAfter
+	if retryAfter <= 0 {
+		retryAfter = 2 * time.Second
+	}
 	return storage.BackpressureConfig{
 		ObjectLatencyThreshold: cfg.WriteObjectLatencyThreshold,
 		ObjectErrorWindow:      cfg.WriteObjectErrorWindow,
@@ -742,7 +948,7 @@ func (cfg Config) BackpressureConfig() storage.BackpressureConfig {
 		MaxBytesPerTenant:      cfg.WriteMaxBytesPerTenant,
 		MaxEntitiesPerTenant:   cfg.WriteMaxEntitiesPerTenant,
 		MaxEdgesPerTenant:      cfg.WriteMaxEdgesPerTenant,
-		RetryAfter:             2 * time.Second,
+		RetryAfter:             retryAfter,
 	}
 }
 
@@ -762,21 +968,42 @@ func loadMaintenanceGCConfig(gc *maintenance.GCConfig) error {
 	if gc.MaxDeletes == 0 {
 		return fmt.Errorf("%sMAX_DELETES must be > 0", prefix)
 	}
+	if err := loadIntEnv(prefix+"CANDIDATE_MAX_DELETES", &gc.CandidateMaxDeletes); err != nil {
+		return err
+	}
+	if gc.CandidateMaxDeletes == 0 {
+		return fmt.Errorf("%sCANDIDATE_MAX_DELETES must be > 0", prefix)
+	}
 	for _, setting := range []struct {
-		name   string
+		key    string
 		value  *time.Duration
 		zeroOK bool
 	}{
-		{"RUN_BUDGET", &gc.RunBudget, false},
-		{"CONTINUATION_INTERVAL", &gc.ContinuationInterval, false},
+		{prefix + "RUN_BUDGET", &gc.RunBudget, false},
+		{prefix + "MAX_DURATION", &gc.MaxDuration, true},
+		{prefix + "CANDIDATE_MAX_DURATION", &gc.CandidateMaxDuration, false},
+		{prefix + "CONTINUATION_INTERVAL", &gc.ContinuationInterval, false},
+		{prefix + "INODE_PRESSURE_INTERVAL", &gc.InodePressureInterval, true},
+		{"GRAPHDB_MAINTENANCE_TENANT_TIMEOUT", &gc.TenantTimeout, false},
 	} {
-		key := prefix + setting.name
-		if err := loadDurationEnv(key, setting.value); err != nil {
+		if err := loadDurationEnv(setting.key, setting.value); err != nil {
 			return err
 		}
 		if !setting.zeroOK && *setting.value == 0 {
-			return fmt.Errorf("%s must be > 0", key)
+			return fmt.Errorf("%s must be > 0", setting.key)
 		}
+	}
+	if err := loadInt64Env(prefix+"INODE_PRESSURE_MULTIPLIER", &gc.InodePressureMultiplier); err != nil {
+		return err
+	}
+	if gc.InodePressureMultiplier == 0 {
+		return fmt.Errorf("%sINODE_PRESSURE_MULTIPLIER must be > 0", prefix)
+	}
+	if err := loadInt64Env(prefix+"INODE_PRESSURE_MARGIN_PERCENT", &gc.InodePressureMarginPercent); err != nil {
+		return err
+	}
+	if gc.InodePressureMarginPercent == 0 || gc.InodePressureMarginPercent > 100 {
+		return fmt.Errorf("%sINODE_PRESSURE_MARGIN_PERCENT must be between 1 and 100", prefix)
 	}
 	return nil
 }
@@ -938,6 +1165,64 @@ func normalizeObjectPrefix(prefix string) (string, error) {
 		}
 	}
 	return prefix, nil
+}
+
+func mergeTokenEnvs(keys ...string) string {
+	var parts []string
+	for _, key := range keys {
+		raw := strings.TrimSpace(os.Getenv(key))
+		if raw == "" {
+			continue
+		}
+		for _, tok := range strings.Split(raw, ",") {
+			if trimmed := strings.TrimSpace(tok); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+func loadQueryLimitsEnv(limits *query.LimitsConfig) error {
+	for _, e := range []struct {
+		key    string
+		target *int
+	}{
+		{"GRAPHDB_QUERY_DEFAULT_LIMIT", &limits.DefaultLimit},
+		{"GRAPHDB_QUERY_MAX_LIMIT", &limits.MaxLimit},
+		{"GRAPHDB_QUERY_MAX_DEPTH", &limits.MaxDepth},
+		{"GRAPHDB_QUERY_DEFAULT_IMPACT_DEPTH", &limits.DefaultImpactDepth},
+		{"GRAPHDB_QUERY_MAX_PATTERN_STEPS", &limits.MaxPatternSteps},
+		{"GRAPHDB_QUERY_DEFAULT_COST_LIMIT", &limits.DefaultCostLimit},
+		{"GRAPHDB_QUERY_MAX_COST_LIMIT", &limits.MaxCostLimit},
+		{"GRAPHDB_QUERY_MAX_TRAVERSE_FRONTIER", &limits.MaxTraverseFrontier},
+		{"GRAPHDB_QUERY_MAX_AGGREGATE_BUCKETS", &limits.MaxAggregateBuckets},
+		{"GRAPHDB_QUERY_MAX_DISTINCT_NEIGHBOR_PARENTS", &limits.MaxDistinctNeighborParents},
+		{"GRAPHDB_QUERY_MAX_DISTINCT_NEIGHBOR_OFFSET", &limits.MaxDistinctNeighborOffset},
+		{"GRAPHDB_QUERY_MAX_IN_FILTER_VALUES", &limits.MaxInFilterValues},
+	} {
+		if err := loadIntEnv(e.key, e.target); err != nil {
+			return err
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("GRAPHDB_QUERY_RANGE_SCAN_SELECTIVITY")); raw != "" {
+		v, err := strconv.ParseFloat(raw, 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || v > 1 {
+			return fmt.Errorf("GRAPHDB_QUERY_RANGE_SCAN_SELECTIVITY must be in (0, 1]")
+		}
+		limits.RangeScanSelectivity = v
+	}
+	if raw := strings.ToLower(strings.TrimSpace(os.Getenv("GRAPHDB_QUERY_SORT_COST_MODEL"))); raw != "" {
+		limits.SortCostModel = raw
+	}
+	if os.Getenv("GRAPHDB_QUERY_CLAMP_OVERSIZED") != "" {
+		clamp := true
+		if err := loadBoolEnv("GRAPHDB_QUERY_CLAMP_OVERSIZED", &clamp); err != nil {
+			return err
+		}
+		limits.ClampOversizedRequests = &clamp
+	}
+	return limits.Validate()
 }
 
 func getenv(key, fallback string) string {

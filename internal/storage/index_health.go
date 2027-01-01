@@ -589,7 +589,7 @@ func (s *TenantStore) checkEntityRecords(ctx context.Context, tenantID string, c
 					continue
 				}
 				if err != nil {
-					if strings.Contains(err.Error(), "tenant mismatch") {
+					if errors.Is(err, ErrTenantMismatch) || strings.Contains(err.Error(), "tenant mismatch") {
 						health.Issues = append(
 							health.Issues,
 							"entity record "+entityID+" tenant mismatch",

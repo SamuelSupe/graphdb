@@ -43,7 +43,7 @@ func normalizeCompiledRequest(request Request) Request {
 	case "impact":
 		request.DirectionStrategy = "impact"
 		if request.Depth <= 0 {
-			request.Depth = 4
+			request.Depth = ActiveLimits().DefaultImpactDepth
 		}
 	case "pattern":
 		request.Depth = len(request.Path.Steps)

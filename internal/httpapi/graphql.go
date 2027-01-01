@@ -22,7 +22,7 @@ func (s *Server) queryGraphQL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body query.GraphQLRequest
-	if !decodeJSONBody(w, r, &body, maxQueryRequestBytes) {
+	if !decodeJSONBody(w, r, &body, s.maxQueryBodyBytes()) {
 		return
 	}
 	start := time.Now()
@@ -46,7 +46,24 @@ func (s *Server) queryGraphQL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	plan, requestErrors := query.ParseGraphQL(body)
+	var (
+		plan          query.GraphQLPlan
+		requestErrors gqlerror.List
+	)
+	if r.URL.Query().Get("schema") == "typed" {
+		g, _, loadErr := s.loadGraphAtLeast(r.Context(), tenantID, 0)
+		if loadErr != nil {
+			s.observeQuery(r.Context(), tenantID, query.Request{Op: "graphql"}, query.Response{}, loadErr, time.Since(start))
+			status, apiError := queryErrorResponse(loadErr)
+			writeJSON(w, status, graphQLResponse{
+				Errors: gqlerror.List{&gqlerror.Error{Message: apiError.Message}},
+			})
+			return
+		}
+		plan, requestErrors = query.ParseTypedGraphQL(g, body)
+	} else {
+		plan, requestErrors = query.ParseGraphQL(body)
+	}
 	if len(requestErrors) > 0 {
 		s.observeQuery(r.Context(), tenantID, query.Request{Op: "graphql"}, query.Response{}, requestErrors[0], time.Since(start))
 		writeJSON(w, http.StatusBadRequest, graphQLResponse{Errors: requestErrors})
@@ -89,4 +106,20 @@ func (s *Server) queryGraphQL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, graphQLResponse{Data: plan.Data(response)})
+}
+
+func (s *Server) queryGraphQLSchema(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := tenantFromRequest(w, r)
+	if !ok {
+		return
+	}
+	g, _, err := s.loadGraphAtLeast(r.Context(), tenantID, 0)
+	if err != nil {
+		status, apiError := queryErrorResponse(err)
+		writeErrorDetail(w, status, apiError.Code, apiError.Message, apiError.Retryable, apiError.Detail)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(query.BuildTypedGraphQLSDL(g)))
 }

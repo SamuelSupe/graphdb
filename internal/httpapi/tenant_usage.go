@@ -33,7 +33,7 @@ func (s *Server) tenantUsage(w http.ResponseWriter, r *http.Request) {
 	report, err := s.cachedTenantUsage(ctx, tenantID, now)
 	if err != nil {
 		now = time.Now().UTC()
-		if report, ok := s.usageCache.stale(tenantID, now, err.Error()); ok {
+		if report, ok := s.usageCache.stale(tenantID, now, sanitizeStaleUsageError(err)); ok {
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) && r.Context().Err() == nil {
 				s.refreshTenantUsage(tenantID, now)
 			}
@@ -57,6 +57,14 @@ func (s *Server) cachedTenantUsage(
 		s.refreshTenantUsage(tenantID, now)
 	}
 	return report, err
+}
+
+func sanitizeStaleUsageError(err error) string {
+	response := errorResponseFor(http.StatusInternalServerError, err, "", nil)
+	if response.Code == ErrorCodeInternal {
+		return "internal storage error"
+	}
+	return response.Message
 }
 
 // Refresh at most one large tenant at a time. Start early enough for a

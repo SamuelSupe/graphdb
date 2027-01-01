@@ -1,25 +1,24 @@
-# GGraphDB 3.3.0
+# GGraphDB 3.4.0
 
-[English](README.md) · [v3.3.0 发行版](https://github.com/SamuelSupe/graphdb/releases/tag/v3.3.0) · [用户指南](docs/user/README.zh-CN.md) · [OpenAPI](docs/openapi.yaml) · [架构](docs/architecture.md)
+[English](README.md) · [v3.4.0 发行版](https://github.com/SamuelSupe/graphdb/releases/tag/v3.4.0) · [用户指南](docs/user/README.zh-CN.md) · [OpenAPI](docs/openapi.yaml) · [架构](docs/architecture.md)
 
 GGraphDB 是多租户属性图数据库。实体、关系、快照和索引保存在 S3 兼容对象存储中，支持 JSON DSL、GraphQL 和内置中英文管理控制台。
 
 对象存储版本在 `3.0` 分支维护。请使用明确的 3.x 标签和 Go 模块 `github.com/SamuelSupe/graphdb/v3`。GitHub **Latest** 继续指向 `main` 上的 2.x 本地磁盘版本。HTTP API 路径仍为 `/v1`。
 
-## 3.3.0 更新
+## 3.4.0 更新
 
-- 新增 `upgrade-2.8` 离线迁移命令。支持预检 v2.8.2 单机版运行时备份、导入新的 S3 前缀和中断续跑。
-- 合并 WAL 写入，打包小型快照分片，复用已校验的读取结果，减少 S3 请求和传输量。
-- 批量写入逐版本检查配额与关系约束，修复压实、版本回退和租户重建后的查询及历史读取问题。
-- 回收时保留活跃读者、已验证备份和恢复归档所需的数据。详见[不变量与回归用例](docs/invariants.zh-CN.md)。
+- 全面泛化 3.x 运行时并与 v2.9.0 默认行为对齐：支持 `cmdb-v1`（默认）/ `none` 关系模式预设（全局与租户级）、`minimal` 最小治理模式、动态 Typed GraphQL（`GET /v1/query/graphql/schema`、`POST /v1/query/graphql?schema=typed`）、`GET /v1/capabilities`、双向去重邻居查询、可配置查询上限与规划器代价模型，以及默认 fail-closed 管理鉴权、多 Token 轮换与 CORS 白名单。
+- 引入对象存储能力接口（`StoreCapabilities` / `LevelLister` / `StrictPageLister` / `BlockCacheProvider`）解耦具体 `*S3Store` 依赖，并全面参数化 S3 传输与能力开关、Object WAL 合并窗口/载荷上限/重试预算、Parquet 压缩编解码、Writer Forwarding 请求体上限与 SSRF 拦截列表、内存池预算比例及 Coordinator Raft/Engine/RPC 运行参数。
+- 升级至 Go 1.27.5 并清零 Trivy 依赖 CVE，移植 v2.8.3 存储、HTTP、GraphQL、管理控制台与 Go/Python SDK 安全与稳定性加固。
 
-详见[版本说明](release/object-storage.md)和[架构与配置](docs/architecture.md)。从较早的 3.x 版本升级前请[排空写入并备份完整部署](docs/user/release-deployment.zh-CN.md#升级与恢复)。v2.8.2 单机版请使用 v3.3.0 发布包中的 `upgrade-2.8` 命令，按[离线迁移指南](docs/user/upgrade-2.8.zh-CN.md)升级。
+详见[版本说明](release/object-storage.md)和[架构与配置](docs/architecture.md)。从较早的 3.x 版本升级前请[排空写入并备份完整部署](docs/user/release-deployment.zh-CN.md#升级与恢复)。v2.8.2 单机版请使用 v3.4.0 发布包中的 `upgrade-2.8` 命令，按[离线迁移指南](docs/user/upgrade-2.8.zh-CN.md)升级。
 
 在 S3 请求速率或带宽受限的环境中，参阅本分支的 [S3 性能调优与上线检查](docs/user/s3-performance.zh-CN.md)。
 
 ## 快速启动
 
-本地体验可用 Go 1.27.3 构建内存实例。进程退出后数据清空。
+本地体验可用 Go 1.27.5 构建内存实例。进程退出后数据清空。
 
 ```sh
 go build -mod=readonly -o bin/graphdb ./cmd/graphdb

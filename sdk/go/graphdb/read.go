@@ -20,6 +20,10 @@ func (o ReadOptions) values() url.Values {
 }
 
 func (c *Client) GetEntity(ctx context.Context, id string, options *ReadOptions) (out Entity, err error) {
+	escapedID, err := escapePathSegment(id)
+	if err != nil {
+		return out, err
+	}
 	values := url.Values{}
 	if options != nil {
 		values = options.values()
@@ -27,7 +31,7 @@ func (c *Client) GetEntity(ctx context.Context, id string, options *ReadOptions)
 	var response struct {
 		Entity Entity `json:"entity"`
 	}
-	err = c.doJSON(ctx, "GET", "/v1/entities/"+pathEscape(id), "", values, nil, &response)
+	err = c.doJSON(ctx, "GET", "/v1/entities/"+escapedID, "", values, nil, &response)
 	return response.Entity, err
 }
 

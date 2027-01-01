@@ -191,6 +191,8 @@ type TenantStore struct {
 	WriteIndexAdjacencyPages   bool
 	UseEntityRecordsForRead    bool
 	MaterializeCollectorStatus bool
+	GovernanceMode             string
+	StrictContentHash          bool
 	PipelinedIndexRebuild      bool
 	s3IngestOptimizations      bool
 	s3IndexOptimizations       bool
@@ -233,8 +235,8 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 	} else {
 		tracker = NewTenantCostTracker()
 	}
-	s3 := underlyingS3Store(objects)
-	standalone := s3.optimizeIngest() && FindCoordinatedObjectStore(objects) == nil
+	caps := ResolveStoreCapabilities(objects)
+	standalone := caps.OptimizeIngest && caps.ConditionalWrites && FindCoordinatedObjectStore(objects) == nil
 	store := &TenantStore{
 		costTracker:             tracker,
 		ciTypeCatalogCache:      map[string]cachedCITypeCatalog{},
@@ -246,10 +248,10 @@ func NewTenantStore(objects ObjectStore, prefix string) *TenantStore {
 		SnapshotLoadConcurrency: 8,
 		SegmentLoadConcurrency:  8,
 		backgroundCtx:           backgroundCtx, stopBackground: stopBackground,
-		PipelinedIndexRebuild: s3 != nil,
+		PipelinedIndexRebuild: caps.PipelinedIndexBuild,
 		s3IngestOptimizations: standalone,
-		s3IndexOptimizations:  s3 != nil && !s3.disableIndexOptimizations,
-		s3ReceiptDirectories:  standalone && !s3.disableReceiptDirectory,
+		s3IndexOptimizations:  caps.OptimizeIndex,
+		s3ReceiptDirectories:  standalone && caps.ReceiptDirectories,
 		Objects:               objects,
 		viewGateRuntime:       newViewRuntime(),
 		parquetIndexLayout: parquetIndexLayout{
@@ -370,12 +372,30 @@ func (s *TenantStore) InitTenant(ctx context.Context, tenantID string) (Manifest
 }
 
 func newEmptyTenantGraph() (*graph.Graph, string, int64, error) {
-	g := graph.New()
+	return newEmptyTenantGraphWithPreset("")
+}
+
+func newEmptyTenantGraphWithPreset(preset graph.SchemaPreset) (*graph.Graph, string, int64, error) {
+	g := graph.NewWithOptions(graph.GraphOptions{RelationPreset: preset})
 	if _, err := g.ContentFingerprint(); err != nil {
 		return nil, "", 0, err
 	}
 	dataHash, logicalBytes, err := g.ContentHashWithLogicalSize()
 	return g, dataHash, writeCacheBytesForGraph(g, logicalBytes), err
+}
+
+func (s *TenantStore) cachedTenantSchemaPreset(tenantID string) (graph.SchemaPreset, bool) {
+	s.lockMu.Lock()
+	cached, ok := s.tenantMetadataCache[tenantID]
+	s.lockMu.Unlock()
+	if !ok || cached == nil || !cached.configured || cached.metadata.SchemaPreset == "" {
+		return "", false
+	}
+	preset, err := graph.ParseSchemaPreset(cached.metadata.SchemaPreset)
+	if err != nil {
+		return "", false
+	}
+	return preset, true
 }
 
 func (s *TenantStore) Commit(ctx context.Context, tenantID string, mutations graph.Mutations, opts CommitOptions) (Manifest, error) {

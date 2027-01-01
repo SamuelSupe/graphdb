@@ -1,10 +1,21 @@
 from __future__ import annotations
 
+import math
+import re
 import time
 from typing import Any
 from urllib import parse
 
 from .errors import GraphDBAPIError
+
+_INVALID_PERCENT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+
+
+def _validate_positive_number(value: float | None, name: str) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be positive")
 
 
 def _ingest_result_api_error(result: dict, last_error: str = "") -> GraphDBAPIError:
@@ -59,8 +70,7 @@ class WriteMixin:
         return self._json("POST", "/v1/commits", query=query or None, body=body)
 
     def ingest(self, batch: dict, timeout: float | None = None) -> dict:
-        if timeout is not None and timeout <= 0:
-            raise ValueError("timeout must be positive")
+        _validate_positive_number(timeout, "timeout")
         effective_timeout = self.timeout if timeout is None else timeout
         deadline = time.monotonic() + effective_timeout if effective_timeout is not None else None
         submission = self._submit_ingest(batch, wait_committed=True, timeout=effective_timeout)
@@ -74,6 +84,9 @@ class WriteMixin:
         status = self.wait_ingest(submission, timeout=remaining)
         result = status.get("result")
         if not isinstance(result, dict):
+            last_error = status.get("last_error")
+            if isinstance(last_error, str) and last_error:
+                raise RuntimeError(f"terminal ingest status {status.get('state')!r} has no result: {last_error}")
             raise RuntimeError(f"terminal ingest status {status.get('state')!r} has no result")
         # Partial-failure batches (applied > 0, error_code == "") return 207
         # Multi-Status synchronously; preserve that contract on async polling.
@@ -84,6 +97,7 @@ class WriteMixin:
         return result
 
     def submit_ingest(self, batch: dict, timeout: float | None = None) -> dict:
+        _validate_positive_number(timeout, "timeout")
         return self._submit_ingest(batch, wait_committed=False, timeout=timeout)
 
     def _submit_ingest(self, batch: dict, wait_committed: bool, timeout: float | None = None) -> dict:
@@ -93,6 +107,8 @@ class WriteMixin:
         )
         if status != 202:
             return payload
+        if not isinstance(payload, dict):
+            raise ValueError("ingest acceptance response must be a JSON object")
         if not payload.get("status_url"):
             payload["status_url"] = self._response_header(response_headers, "Location")
         payload.setdefault("source", batch.get("source", ""))
@@ -109,10 +125,8 @@ class WriteMixin:
         poll_interval: float = 0.25,
         timeout: float | None = None,
     ) -> dict:
-        if poll_interval <= 0:
-            raise ValueError("poll_interval must be positive")
-        if timeout is not None and timeout <= 0:
-            raise ValueError("timeout must be positive")
+        _validate_positive_number(poll_interval, "poll_interval")
+        _validate_positive_number(timeout, "timeout")
         status_url = (
             status_or_acceptance.get("status_url", "")
             if isinstance(status_or_acceptance, dict)
@@ -134,7 +148,14 @@ class WriteMixin:
             except GraphDBAPIError as exc:
                 if exc.status_code in (429, 503):
                     attempt += 1
-                    delay = (exc.retry_after_ms / 1000.0) if exc.retry_after_ms else poll_interval
+                    delay = (
+                        (exc.retry_after_ms / 1000.0)
+                        if isinstance(exc.retry_after_ms, (int, float))
+                        and not isinstance(exc.retry_after_ms, bool)
+                        and math.isfinite(exc.retry_after_ms)
+                        and exc.retry_after_ms > 0
+                        else poll_interval
+                    )
                     if deadline is not None:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
@@ -168,6 +189,13 @@ class WriteMixin:
         if not isinstance(status_url, str):
             raise ValueError(f"invalid ingest status URL {status_url!r}")
         status_url = status_url.strip()
+        if (
+            not status_url
+            or "\\" in status_url
+            or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in status_url)
+            or _INVALID_PERCENT_RE.search(status_url)
+        ):
+            raise ValueError(f"invalid ingest status URL {status_url!r}")
         parsed = parse.urlsplit(status_url)
         if parsed.scheme or parsed.netloc or "#" in status_url:
             raise ValueError(f"invalid ingest status URL {status_url!r}")

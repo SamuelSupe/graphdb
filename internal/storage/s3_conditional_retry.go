@@ -70,8 +70,15 @@ func (s *TenantStore) retryFencedCreate(ctx context.Context, tenantID, key strin
 	if !ok {
 		return ctx
 	}
+	budget := min(time.Second, s.writerLeaseTTL()/4)
+	if origin := underlyingS3Store(s.Objects); origin != nil && origin.throttleRetryBudget > 0 {
+		budget = origin.throttleRetryBudget
+		if ttl := s.writerLeaseTTL(); ttl > 0 {
+			budget = min(budget, ttl/2)
+		}
+	}
 	return context.WithValue(ctx, s3CreateRetryKey{}, &s3CreateRetry{
-		key: key, maxAttempts: 2, budget: min(time.Second, s.writerLeaseTTL()/4),
+		key: key, maxAttempts: 2, budget: budget,
 		recheck: func(_ int, _ time.Duration) error {
 			return s.writerFenceStillCurrent(ctx, tenantID, bound.fence)
 		},

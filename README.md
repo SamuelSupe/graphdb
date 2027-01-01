@@ -1,25 +1,24 @@
-# GGraphDB 3.3.0
+# GGraphDB 3.4.0
 
-[简体中文](README.zh-CN.md) · [v3.3.0 release](https://github.com/SamuelSupe/graphdb/releases/tag/v3.3.0) · [User guide](docs/user/README.md) · [OpenAPI](docs/openapi.yaml) · [Architecture](docs/architecture.en.md)
+[简体中文](README.zh-CN.md) · [v3.4.0 release](https://github.com/SamuelSupe/graphdb/releases/tag/v3.4.0) · [User guide](docs/user/README.md) · [OpenAPI](docs/openapi.yaml) · [Architecture](docs/architecture.en.md)
 
 GGraphDB is a multi-tenant property graph database. Store entities, relationships, snapshots and indexes in S3-compatible storage. Query them using the JSON DSL, GraphQL or the built-in bilingual console.
 
 The `3.0` branch tracks object-storage releases. Use an explicit 3.x tag and the Go module `github.com/SamuelSupe/graphdb/v3`. GitHub **Latest** continues to follow the local-disk 2.x line on `main`. HTTP routes remain under `/v1`.
 
-## What's new in 3.3.0
+## What's new in 3.4.0
 
-- Migrate standalone v2.8.2 tenants offline with `upgrade-2.8`. Preflight a runtime backup, apply it to a fresh S3 prefix and resume interrupted imports.
-- Reduce S3 requests and transferred bytes through grouped WAL writes, packed snapshots and reuse of verified read results.
-- Check quotas and relation schemas at every readable batch version. Keep scans and historical reads consistent across compaction, rollback and tenant recreation.
-- Protect active readers, verified backups and recovery archives during cleanup. Review the [correctness models and regression cases](docs/invariants.zh-CN.md) in Chinese.
+- Generalize the 3.x runtime to match v2.9.0 defaults and controls: configurable schema presets (`cmdb-v1` / `none`, per-tenant and process default), `minimal` governance mode, dynamic Typed GraphQL (`GET /v1/query/graphql/schema`, `POST /v1/query/graphql?schema=typed`), `GET /v1/capabilities`, bidirectional distinct neighbors, configurable query limits/planner models, and fail-closed admin auth with multi-token rotation and CORS allowlists.
+- Decouple S3 storage fast paths behind `StoreCapabilities` / `LevelLister` / `StrictPageLister` / `BlockCacheProvider` interfaces, and make S3 transport/capability flags, Object WAL coalescing/payload/throttle budgets, Parquet codecs, Writer Forwarding limits/SSRF lists, memory budget pool ratio, and Coordinator Raft/Engine/RPC parameters configurable.
+- Upgrade to Go 1.27.5 with zero Trivy dependency CVEs and port v2.8.3 security and stability hardening across storage, HTTP, GraphQL, Admin UI, and Go/Python SDKs.
 
-Read the [release notes](release/object-storage.md) and [architecture](docs/architecture.en.md). Before upgrading from an earlier 3.x release, [drain writes and back up the complete deployment](docs/user/release-deployment.md#upgrade-and-recovery). For standalone v2.8.2, follow the [offline migration guide](docs/user/upgrade-2.8.md) using `upgrade-2.8` from v3.3.0.
+Read the [release notes](release/object-storage.md) and [architecture](docs/architecture.en.md). Before upgrading from an earlier 3.x release, [drain writes and back up the complete deployment](docs/user/release-deployment.md#upgrade-and-recovery). For standalone v2.8.2, follow the [offline migration guide](docs/user/upgrade-2.8.md) using `upgrade-2.8` from v3.4.0.
 
 For a deployment limited by S3 request rate or bandwidth, see [S3 performance and rollout checks](docs/user/s3-performance.md) for this branch.
 
 ## Start
 
-For a temporary instance, build with Go 1.27.3 and use the memory backend. Stopping it discards the data.
+For a temporary instance, build with Go 1.27.5 and use the memory backend. Stopping it discards the data.
 
 ```sh
 go build -mod=readonly -o bin/graphdb ./cmd/graphdb

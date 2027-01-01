@@ -58,14 +58,29 @@ type Graph struct {
 }
 
 func New() *Graph {
+	return NewWithOptions(GraphOptions{})
+}
+
+func NewWithOptions(opts GraphOptions) *Graph {
 	g := &Graph{
 		CITypes:       map[string]CIType{},
 		Entities:      NewShardedMap[Entity](),
 		RelationTypes: map[string]RelationType{},
 		Edges:         NewShardedMap[Edge](),
 	}
-	for _, relationType := range StandardRelationTypes() {
-		g.RelationTypes[relationType.Name] = relationType
+	preset := opts.RelationPreset
+	if preset == "" {
+		preset = DefaultSchemaPreset()
+	}
+	if preset == SchemaPresetCMDBV1 {
+		for _, relationType := range StandardRelationTypes() {
+			g.RelationTypes[relationType.Name] = relationType
+		}
+	}
+	for _, relationType := range opts.CustomRelationTypes {
+		if normalized, err := normalizeRelationType(relationType); err == nil {
+			g.RelationTypes[normalized.Name] = normalized
+		}
 	}
 	g.rebuildIndexes()
 	return g

@@ -38,15 +38,17 @@ type label3Key struct {
 }
 
 type Metrics struct {
-	mu           sync.Mutex
-	httpMu       sync.Mutex
-	objectMu     sync.Mutex
-	queryMu      sync.Mutex
-	ingestMu     sync.Mutex
-	labelMu      sync.RWMutex
-	forgetEpoch  atomic.Uint64
-	tenantLabels map[string]struct{}
-	sourceLabels map[string]struct{}
+	mu              sync.Mutex
+	httpMu          sync.Mutex
+	objectMu        sync.Mutex
+	queryMu         sync.Mutex
+	ingestMu        sync.Mutex
+	labelMu         sync.RWMutex
+	forgetEpoch     atomic.Uint64
+	tenantLabels    map[string]struct{}
+	sourceLabels    map[string]struct{}
+	MaxTenantLabels int
+	MaxSourceLabels int
 
 	httpRequests           map[httpMetricKey]float64
 	httpInterruptedStreams uint64
@@ -343,7 +345,7 @@ func (m *Metrics) RecordQuery(tenantID string, op string, status string, duratio
 
 func normalizeQueryMetricOp(op string) string {
 	switch op {
-	case "match", "pattern", "neighbors", "traverse", "impact", "shortest_path", "graphql", "gql", "unknown":
+	case "match", "pattern", "neighbors", "neighbors_page", "neighbors_count", "traverse", "impact", "shortest_path", "explain", "profile", "graphql", "gql", "unknown":
 		return op
 	case "":
 		return "unknown"
@@ -1212,7 +1214,11 @@ func (m *Metrics) metricTenant(tenant string) (string, uint64) {
 	if _, ok := m.tenantLabels[tenant]; ok {
 		return tenant, epoch
 	}
-	if len(m.tenantLabels) >= 1024 {
+	maxTenants := m.MaxTenantLabels
+	if maxTenants <= 0 {
+		maxTenants = 1024
+	}
+	if len(m.tenantLabels) >= maxTenants {
 		return "__other__", 0
 	}
 	if m.tenantLabels == nil {
@@ -1250,7 +1256,11 @@ func (m *Metrics) metricSource(source string) string {
 	if _, ok := m.sourceLabels[source]; ok {
 		return source
 	}
-	if len(m.sourceLabels) >= 256 {
+	maxSources := m.MaxSourceLabels
+	if maxSources <= 0 {
+		maxSources = 256
+	}
+	if len(m.sourceLabels) >= maxSources {
 		return "__other__"
 	}
 	if m.sourceLabels == nil {

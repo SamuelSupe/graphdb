@@ -297,14 +297,21 @@ func replayWALFile(filePath string, allowTailTruncate bool, apply func(walRecord
 }
 
 func encodeSnapshotBinary(p snapshotPayload) ([]byte, error) {
+	return encodeSnapshotBinaryWithLimit(p, maxSnapshotDecompressedBytes)
+}
+
+func encodeSnapshotBinaryWithLimit(p snapshotPayload, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = maxSnapshotDecompressedBytes
+	}
 	// Avoid allocating the entire buffer when the entries alone exceed the
 	// restore limit. Check the final payload too, including leases and epochs.
 	var entryBytes uint64
 	for _, e := range p.Entries {
 		entryBytes += minSnapshotEntryBytes + uint64(len(e.Key)) + uint64(len(e.Value))
 	}
-	if entryBytes > maxSnapshotDecompressedBytes {
-		return nil, errSnapshotTooLarge
+	if entryBytes > uint64(maxBytes) {
+		return nil, fmt.Errorf("%w (limit %d)", errSnapshotTooLarge, maxBytes)
 	}
 	w := coord.BinWriter{B: make([]byte, 0, 128+entryBytes)}
 	w.B = append(w.B, snapMagic...)
@@ -324,8 +331,8 @@ func encodeSnapshotBinary(p snapshotPayload) ([]byte, error) {
 		w.Str(ns)
 		w.U64(uint64(ep))
 	}
-	if len(w.B) > maxSnapshotDecompressedBytes {
-		return nil, errSnapshotTooLarge
+	if int64(len(w.B)) > maxBytes {
+		return nil, fmt.Errorf("%w (limit %d)", errSnapshotTooLarge, maxBytes)
 	}
 	var out bytes.Buffer
 	gz, err := gzip.NewWriterLevel(&out, gzip.BestSpeed)
@@ -343,17 +350,24 @@ func encodeSnapshotBinary(p snapshotPayload) ([]byte, error) {
 }
 
 func decodeSnapshotBinary(data []byte) (snapshotPayload, error) {
+	return decodeSnapshotBinaryWithLimit(data, maxSnapshotDecompressedBytes)
+}
+
+func decodeSnapshotBinaryWithLimit(data []byte, maxBytes int64) (snapshotPayload, error) {
+	if maxBytes <= 0 {
+		maxBytes = maxSnapshotDecompressedBytes
+	}
 	gz, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return snapshotPayload{}, err
 	}
 	defer gz.Close()
-	raw, err := io.ReadAll(io.LimitReader(gz, maxSnapshotDecompressedBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(gz, maxBytes+1))
 	if err != nil {
 		return snapshotPayload{}, err
 	}
-	if len(raw) > maxSnapshotDecompressedBytes {
-		return snapshotPayload{}, errSnapshotTooLarge
+	if int64(len(raw)) > maxBytes {
+		return snapshotPayload{}, fmt.Errorf("%w (limit %d)", errSnapshotTooLarge, maxBytes)
 	}
 	if len(raw) < 5 || string(raw[0:4]) != snapMagic || raw[4] != snapFormatVersion {
 		return snapshotPayload{}, fmt.Errorf("coord: invalid snapshot header")
@@ -510,7 +524,7 @@ func (e *Engine) recoverLocal() error {
 		if err != nil {
 			return err
 		}
-		p, err := decodeSnapshotBinary(data)
+		p, err := decodeSnapshotBinaryWithLimit(data, e.maxSnapshotBytes())
 		if err != nil {
 			return err
 		}
@@ -565,7 +579,7 @@ func (e *Engine) snapshotWithFilter(ctx context.Context, filterExpired bool) ([]
 	}
 	p := e.captureSnapshotLocked(e.now(), filterExpired)
 	e.mu.RUnlock()
-	raw, err := encodeSnapshotBinary(p)
+	raw, err := encodeSnapshotBinaryWithLimit(p, e.maxSnapshotBytes())
 	return raw, p.Revision, err
 }
 
@@ -579,7 +593,7 @@ func (e *Engine) CompactLocal(ctx context.Context) error {
 	if err := e.submit(ctx, &req); err != nil {
 		return err
 	}
-	data, err := encodeSnapshotBinary(req.compactSnap)
+	data, err := encodeSnapshotBinaryWithLimit(req.compactSnap, e.maxSnapshotBytes())
 	if err != nil {
 		return err
 	}
@@ -694,7 +708,7 @@ func (e *Engine) restoreLatestS3Snapshot(ctx context.Context) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	p, err := decodeSnapshotBinary(data)
+	p, err := decodeSnapshotBinaryWithLimit(data, e.maxSnapshotBytes())
 	if err != nil {
 		return 0, err
 	}

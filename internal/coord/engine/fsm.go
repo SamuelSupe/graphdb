@@ -223,7 +223,7 @@ func (e *Engine) ApplyFSMBatch(raws [][]byte, emitWatch bool) []FSMResult {
 }
 
 func (e *Engine) RestoreSnapshot(data []byte) error {
-	p, err := decodeSnapshotBinary(data)
+	p, err := decodeSnapshotBinaryWithLimit(data, e.maxSnapshotBytes())
 	if err != nil {
 		return err
 	}

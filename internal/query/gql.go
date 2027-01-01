@@ -8,8 +8,9 @@ import (
 
 // ParseGQL compiles the legacy FIND/MATCH text syntax into a JSON query request.
 func ParseGQL(input string) (Request, error) {
-	if len(input) > maxTextQueryBytes {
-		return Request{}, fmt.Errorf("%w: legacy text query exceeds %d bytes", ErrInvalid, maxTextQueryBytes)
+	maxBytes := ActiveLimits().MaxTextQueryBytes
+	if len(input) > maxBytes {
+		return Request{}, fmt.Errorf("%w: legacy text query exceeds %d bytes", ErrInvalid, maxBytes)
 	}
 	tokens, err := tokenizeGQL(input)
 	if err != nil {

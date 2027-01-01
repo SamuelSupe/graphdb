@@ -111,8 +111,9 @@ func validateRequest(request Request) error {
 		if len(request.Path.Steps) == 0 {
 			return fmt.Errorf("%w: pattern requires at least one path step", ErrInvalid)
 		}
-		if len(request.Path.Steps) > 8 {
-			return fmt.Errorf("%w: pattern supports at most 8 path steps", ErrInvalid)
+		maxSteps := ActiveLimits().MaxPatternSteps
+		if len(request.Path.Steps) > maxSteps {
+			return fmt.Errorf("%w: pattern supports at most %d path steps", ErrInvalid, maxSteps)
 		}
 		if request.Depth != 0 && request.Depth != len(request.Path.Steps) {
 			return fmt.Errorf("%w: pattern depth must equal its path step count", ErrInvalid)
@@ -179,8 +180,9 @@ func (v *requestShapeValidator) validateFilter(filter Filter) error {
 	}
 	if filter.Op == "in" {
 		count := reflect.ValueOf(filter.Value).Len()
-		if count > maxInFilterValues-v.inValues {
-			return fmt.Errorf("%w: in filters support at most %d total values", ErrInvalid, maxInFilterValues)
+		maxIn := ActiveLimits().MaxInFilterValues
+		if count > maxIn-v.inValues {
+			return fmt.Errorf("%w: in filters support at most %d total values", ErrInvalid, maxIn)
 		}
 		v.inValues += count
 	}
@@ -267,14 +269,23 @@ func validateJSONValueShape(value any) error {
 		}
 		switch typed := item.value.(type) {
 		case map[string]any:
+			if len(typed) > maxQueryValueNodes-nodes-len(stack) {
+				return fmt.Errorf("contains more than %d values", maxQueryValueNodes)
+			}
 			for _, child := range typed {
 				stack = append(stack, pendingValue{value: child, depth: item.depth + 1})
 			}
 		case graph.Fields:
+			if len(typed) > maxQueryValueNodes-nodes-len(stack) {
+				return fmt.Errorf("contains more than %d values", maxQueryValueNodes)
+			}
 			for _, child := range typed {
 				stack = append(stack, pendingValue{value: child, depth: item.depth + 1})
 			}
 		case []any:
+			if len(typed) > maxQueryValueNodes-nodes-len(stack) {
+				return fmt.Errorf("contains more than %d values", maxQueryValueNodes)
+			}
 			for _, child := range typed {
 				stack = append(stack, pendingValue{value: child, depth: item.depth + 1})
 			}
@@ -318,8 +329,12 @@ func validateRequestShapeLimits(request Request) error {
 }
 
 func validateRequestControls(request Request) error {
+	limits := ActiveLimits()
 	if request.Limit < 0 {
 		return fmt.Errorf("%w: limit must be >= 0", ErrInvalid)
+	}
+	if !limits.clampOversized() && request.Limit > limits.MaxLimit {
+		return fmt.Errorf("%w: limit must be <= %d", ErrInvalid, limits.MaxLimit)
 	}
 	if int64(request.TimeoutMS) > math.MaxInt64/int64(time.Millisecond) {
 		return fmt.Errorf("%w: timeout_ms exceeds duration range", ErrInvalid)
@@ -330,14 +345,20 @@ func validateRequestControls(request Request) error {
 	if request.CostLimit < 0 {
 		return fmt.Errorf("%w: cost_limit must be >= 0", ErrInvalid)
 	}
-	if request.CostLimit > maxQueryCostLimit {
-		return fmt.Errorf("%w: cost_limit must be <= %d", ErrInvalid, maxQueryCostLimit)
+	if request.CostLimit > limits.MaxCostLimit {
+		return fmt.Errorf("%w: cost_limit must be <= %d", ErrInvalid, limits.MaxCostLimit)
 	}
 	if request.Depth < 0 {
 		return fmt.Errorf("%w: depth must be >= 0", ErrInvalid)
 	}
+	if !limits.clampOversized() && request.Depth > limits.MaxDepth {
+		return fmt.Errorf("%w: depth must be <= %d", ErrInvalid, limits.MaxDepth)
+	}
 	if request.Path.MaxPaths < 0 {
 		return fmt.Errorf("%w: path.max_paths must be >= 0", ErrInvalid)
+	}
+	if !limits.clampOversized() && request.Path.MaxPaths > limits.MaxLimit+1 {
+		return fmt.Errorf("%w: path.max_paths must be <= %d", ErrInvalid, limits.MaxLimit+1)
 	}
 	if (len(request.Having) > 0 || request.HavingExpr != nil) && len(request.GroupBy) == 0 {
 		return fmt.Errorf("%w: having requires group_by", ErrInvalid)
@@ -346,12 +367,10 @@ func validateRequestControls(request Request) error {
 }
 
 func validateDirectionStrategy(strategy string) error {
-	switch strategy {
-	case "", "impact":
+	if isSupportedDirectionStrategy(strategy) {
 		return nil
-	default:
-		return fmt.Errorf("%w: unsupported direction_strategy %q", ErrInvalid, strategy)
 	}
+	return fmt.Errorf("%w: unsupported direction_strategy %q", ErrInvalid, strategy)
 }
 
 func validateFilter(filter Filter) error {

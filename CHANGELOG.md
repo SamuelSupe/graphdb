@@ -3,6 +3,13 @@
 All notable GGraphDB changes are recorded here. Versions follow semantic
 versioning; release tags and binaries expose the exact build commit and date.
 
+## [3.4.0] - 2027-01-01
+
+- **Runtime generalization & v2.9.0 parity**: Add configurable relation schema presets (`GRAPHDB_DEFAULT_SCHEMA_PRESET=cmdb-v1|none` plus persisted per-tenant `schema_preset` on `POST /v1/tenants`), toggleable `!` field override (`GRAPHDB_ALLOW_BANG_OVERRIDE`), `GRAPHDB_GOVERNANCE_MODE=reconciliation|minimal`, `GRAPHDB_STRICT_CONTENT_HASH`, dynamic Typed GraphQL (`GET /v1/query/graphql/schema` and `POST /v1/query/graphql?schema=typed`), machine-readable `GET /v1/capabilities`, bidirectional `neighbors_distinct`, pluggable query direction strategies, configurable query limits/clamping/planner models, and configurable graph read-order cache size.
+- **HTTP security & forwarding**: Enforce fail-closed admin authentication by default (`GRAPHDB_ALLOW_AUTH_TOKEN_FOR_ADMIN=false`), support comma-separated multi-token rotation (`GRAPHDB_AUTH_TOKENS` / `GRAPHDB_ADMIN_TOKENS`), add `GRAPHDB_CORS_ALLOWED_ORIGINS`, expose HTTP timeouts/body/stream limits and ingest log sampling, unify Writer Forwarding body limits with write request limits (32 MiB default, configurable via `GRAPHDB_WRITER_FORWARD_MAX_BODY_BYTES`), and allow custom blocked CIDRs/hosts.
+- **Object storage, WAL, Parquet & Coordinator generalization**: Decouple S3 fast paths behind `StoreCapabilities`, `LevelLister`, `StrictPageLister`, and `BlockCacheProvider` interfaces. Make S3 transport/capability flags, Object WAL coalescing window/max payload/throttle retry budgets, Parquet default & compact compression codecs, memory budget pool ratio (`GRAPHDB_MEMORY_BUDGET_POOL_RATIO`), maintenance GC duration/limits, observability label/sample caps, backup S3 upload parameters, and Coordinator Raft/Engine/RPC/rebuild flags configurable.
+- **Security & CVE remediation**: Upgrade toolchain to Go 1.27.5 and refresh Go dependencies (0 Trivy vulnerabilities). Port v2.8.3 security and stability hardening across Parquet buffer scrubbing & bounded fast-read allocations, commit table immutability, backup URI validation, restore-drill tenant scoping, sanitized stale usage errors, GraphQL variable validation, Admin UI XSS escaping, and Go/Python SDK path/URL/stream/header hardening.
+
 ## [3.3.0] - 2026-12-16
 
 - Validate each published version in a batch against quotas, schema rules and receipt identity. Reject ambiguous snapshot identities and conflicting commit histories before replay.
